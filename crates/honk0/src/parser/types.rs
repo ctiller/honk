@@ -1,0 +1,386 @@
+use crate::ast::*;
+use crate::parser::Parser;
+use crate::token::{ArrayKind, IntStorage, TType};
+
+impl<'a, 'b> Parser<'a, 'b> {
+    pub fn parse_length_storage(&mut self, context: &str) -> Option<IntStorage> {
+        let s = match self.lex.token {
+            TType::TU8 => Some(IntStorage::U8),
+            TType::TU16 => Some(IntStorage::U16),
+            TType::TU32 => Some(IntStorage::U32),
+            TType::TU64 => Some(IntStorage::U64),
+            TType::TVarint => Some(IntStorage::Varint),
+            _ => {
+                self.fail(format!(
+                    "unsigned integer storage type or varint expected in {context}, found '{}'",
+                    self.tok_str()
+                ));
+                None
+            }
+        };
+        if s.is_some() {
+            self.advance();
+        }
+        s
+    }
+
+    pub fn parse_type(&mut self, varmode: bool) -> TypeId {
+        let mut is_const = false;
+        let mut is_tracked = false;
+        loop {
+            if self.lex.token == TType::Const && !is_const {
+                self.advance();
+                is_const = true;
+            } else if self.is_contextual("tracked") && !is_tracked {
+                self.advance();
+                is_tracked = true;
+            } else {
+                break;
+            }
+        }
+
+        let mut t = self.parse_type_primary(varmode);
+        if is_tracked {
+            self.ast.types[t].tracked = true;
+        }
+
+        let mut constq = is_const;
+
+        loop {
+            let line = self.loc();
+            match self.lex.token {
+                TType::LBracket => {
+                    self.advance();
+                    if self.lex.token == TType::Colon {
+                        self.advance();
+                        self.expect_context(TType::RBracket, "slice type");
+                        let sl = self.ast.slice_of(t, line);
+                        if constq {
+                            self.ast.types[sl].cq = true;
+                            constq = false;
+                        }
+                        t = sl;
+                        continue;
+                    }
+                    let akind;
+                    let mut size_expr = None;
+                    let mut len_storage = None;
+
+                    if self.lex.token == TType::RBracket {
+                        self.advance();
+                        akind = ArrayKind::Var;
+                    } else if self.lex.token == TType::DotDot {
+                        self.advance();
+                        akind = ArrayKind::Limited;
+                        if self.lex.token != TType::RBracket {
+                            let saved = self.in_cond;
+                            self.in_cond = false;
+                            size_expr = Some(self.parse_expr());
+                            self.in_cond = saved;
+                        }
+                        self.expect_context(TType::RBracket, "array type");
+                    } else if self.lex.token == TType::Gt {
+                        self.advance();
+                        self.expect_context(TType::DotDot, "resizable array type");
+                        if self.lex.token == TType::Lt {
+                            self.advance();
+                            akind = ArrayKind::GrowShrink;
+                        } else {
+                            akind = ArrayKind::Grow;
+                        }
+                        self.expect_context(TType::RBracket, "array type");
+                    } else if self.lex.token.is_prim_type() {
+                        akind = ArrayKind::Var;
+                        len_storage = self.parse_length_storage("array length type");
+                        self.expect_context(TType::RBracket, "array type");
+                    } else {
+                        akind = ArrayKind::Fixed;
+                        let saved = self.in_cond;
+                        self.in_cond = false;
+                        size_expr = Some(self.parse_expr());
+                        self.in_cond = saved;
+                        self.expect_context(TType::RBracket, "array type");
+                    }
+
+                    let a = self.ast.new_type(
+                        TypeKind::Array {
+                            akind,
+                            sub: t,
+                            size_expr,
+                            len_storage,
+                        },
+                        line,
+                    );
+                    t = a;
+                    continue;
+                }
+                TType::BitAnd => {
+                    self.advance();
+                    let r = self.ast.ref_to(t, line, false);
+                    if constq {
+                        self.ast.types[r].cq = true;
+                        constq = false;
+                    }
+                    if self.lex.token == TType::Lt {
+                        self.advance();
+                        let len_storage = self.parse_length_storage("relative reference width");
+                        let mut pool_name = String::new();
+                        let mut pool_ns = String::new();
+                        if self.lex.token == TType::In {
+                            self.advance();
+                            let (ns, name) = self.parse_storage_name("relative reference pool");
+                            pool_name = name;
+                            pool_ns = ns;
+                        }
+                        self.expect_closing_angle();
+                        self.ast.types[r].kind = TypeKind::Ref {
+                            sub: t,
+                            optional: false,
+                            len_storage,
+                            pool_name,
+                            pool_ns,
+                        };
+                    }
+                    t = r;
+                    continue;
+                }
+                TType::Question => {
+                    self.advance();
+                    let is_ref_opt = match &mut self.ast.types[t].kind {
+                        TypeKind::Ref { optional, .. } => {
+                            let was_opt = *optional;
+                            *optional = true;
+                            Some(was_opt)
+                        }
+                        _ => None,
+                    };
+                    if let Some(was_opt) = is_ref_opt {
+                        if was_opt {
+                            self.fail("type is already optional");
+                        }
+                    } else {
+                        let o = self.ast.ref_to(t, line, true);
+                        if constq {
+                            self.ast.types[o].cq = true;
+                            constq = false;
+                        }
+                        t = o;
+                    }
+                    continue;
+                }
+                TType::DotDot => {
+                    self.advance();
+                    let vm_status = match &mut self.ast.types[t].kind {
+                        TypeKind::Unresolved { varmode: vm, .. }
+                        | TypeKind::Generic { varmode: vm, .. } => {
+                            let was_vm = *vm;
+                            *vm = true;
+                            Some(was_vm)
+                        }
+                        _ => None,
+                    };
+                    match vm_status {
+                        Some(true) => self.fail("type is already variable-mode"),
+                        Some(false) => {}
+                        None => self.fail("variable mode (..) applies only to ADT type names"),
+                    }
+                    continue;
+                }
+                TType::Dot => {
+                    self.advance();
+                    let name = self.expect_ident_context("variant type");
+                    t = self.ast.variant_of(t, name, line);
+                    continue;
+                }
+                _ => break,
+            }
+        }
+
+        if constq {
+            t = self.ast.const_of(t);
+        }
+
+        if self.is_contextual("where") {
+            let w_line = self.loc();
+            self.advance();
+            let saved_cond = self.in_cond;
+            self.in_cond = true;
+            let pred = self.parse_expr();
+            self.in_cond = saved_cond;
+            t = self
+                .ast
+                .new_type(TypeKind::Refined { base: t, pred }, w_line);
+        }
+
+        t
+    }
+
+    pub fn parse_type_primary(&mut self, varmode: bool) -> TypeId {
+        let line = self.loc();
+
+        if self.lex.token.is_prim_type() {
+            let tok = self.lex.token;
+            let t = self.ast.prim_type_for_token(tok, line);
+            self.advance();
+            let upto = self.is_contextual("upto");
+            if let TypeKind::PrimInt(storage) = self.ast.types[t].kind
+                && !varmode
+                && (self.lex.token == TType::In || upto)
+            {
+                if !storage.is_index_capable() {
+                    self.fail(format!(
+                        "an index type is unsigned (u8, u16, u32 or u64), not {}",
+                        storage.name()
+                    ));
+                }
+                self.advance();
+                let (ns, name) =
+                    self.parse_storage_name(if upto { "bound type" } else { "index type" });
+                let qname = Ast::qualified_name(&ns, &name);
+                let it = self.ast.new_type(
+                    TypeKind::Index {
+                        storage,
+                        upto,
+                        name,
+                        ns,
+                    },
+                    line,
+                );
+                if matches!(
+                    self.lex.token,
+                    TType::LBracket | TType::BitAnd | TType::Question | TType::DotDot | TType::Dot
+                ) {
+                    self.fail(format!(
+                        "an index type takes no postfix: parenthesize it, as in ({}{}{}){}",
+                        storage.name(),
+                        if upto { " upto " } else { " in " },
+                        qname,
+                        self.lex.token.name()
+                    ));
+                }
+                return it;
+            }
+            return t;
+        }
+
+        match self.lex.token {
+            TType::Ident | TType::ColonColon => {
+                let (ns, name) = self.parse_qualified_name();
+                let mut args = Vec::new();
+                if self.lex.token == TType::Lt {
+                    self.advance();
+                    loop {
+                        args.push(self.parse_type(false));
+                        if self.lex.token != TType::Comma {
+                            break;
+                        }
+                        self.advance();
+                        if self.lex.token == TType::Gt || self.lex.token == TType::Shr {
+                            break;
+                        }
+                    }
+                    self.expect_closing_angle();
+                }
+                let kind = if self.is_generic(&name) && ns.is_empty() {
+                    TypeKind::Generic {
+                        name,
+                        ns,
+                        args,
+                        varmode,
+                    }
+                } else {
+                    TypeKind::Unresolved {
+                        name,
+                        ns,
+                        args,
+                        varmode,
+                    }
+                };
+                self.ast.new_type(kind, line)
+            }
+            TType::Fn => {
+                self.advance();
+                let mut has_sig = false;
+                let mut args = Vec::new();
+                let mut rets = Vec::new();
+                if self.lex.token == TType::LParen {
+                    self.advance();
+                    has_sig = true;
+                    while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
+                        args.push(self.parse_type(false));
+                        if self.lex.token != TType::Comma {
+                            break;
+                        }
+                        self.advance();
+                    }
+                    self.expect_context(TType::RParen, "function type");
+                    if self.lex.token == TType::Arrow {
+                        self.advance();
+                        if self.lex.token == TType::LParen {
+                            self.advance();
+                            while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
+                                rets.push(self.parse_type(false));
+                                if self.lex.token != TType::Comma {
+                                    break;
+                                }
+                                self.advance();
+                            }
+                            self.expect_context(TType::RParen, "function type return list");
+                        } else {
+                            rets.push(self.parse_type(false));
+                        }
+                    }
+                }
+                let mut effects = Vec::new();
+                if self.lex.token == TType::Div {
+                    effects = self.parse_effect_row();
+                }
+                let tid = self.ast.new_type(
+                    TypeKind::Fn {
+                        has_sig,
+                        args,
+                        rets,
+                    },
+                    line,
+                );
+                self.ast.types[tid].effects = effects;
+                tid
+            }
+            TType::LParen => {
+                self.advance();
+                let t = self.parse_type(false);
+                self.expect_context(TType::RParen, "parenthesized type");
+                t
+            }
+            TType::LCurly => {
+                self.advance();
+                let _binder = self.expect_ident();
+                self.expect(TType::Colon);
+                let base = self.parse_type(false);
+                if self.is_contextual("where") {
+                    self.advance();
+                } else {
+                    self.fail("expected 'where' in refined type");
+                }
+                let saved_cond = self.in_cond;
+                self.in_cond = true;
+                let pred = self.parse_expr();
+                self.in_cond = saved_cond;
+                self.expect(TType::RCurly);
+                self.ast.new_type(TypeKind::Refined { base, pred }, line)
+            }
+            _ => {
+                self.fail(format!("type expected, found '{}'", self.tok_str()));
+                self.ast.new_type(
+                    TypeKind::Unresolved {
+                        name: "<error>".to_string(),
+                        ns: String::new(),
+                        args: Vec::new(),
+                        varmode: false,
+                    },
+                    line,
+                )
+            }
+        }
+    }
+}
