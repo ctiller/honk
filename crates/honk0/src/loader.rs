@@ -285,6 +285,7 @@ fn get_or_create_stdlib_pkg(ast: &mut Ast, dir: &str) -> usize {
         stdlib: true,
         cache_key: String::new(),
         builtin: -1,
+        ..Default::default()
     });
     idx
 }
@@ -345,6 +346,7 @@ pub fn parse_program(
         stdlib: false,
         cache_key: String::new(),
         builtin: -1,
+        ..Default::default()
     });
 
     let mut declared: HashMap<String, DeclaredPackage> = HashMap::new();
@@ -436,6 +438,7 @@ pub fn parse_program(
                                 String::new()
                             },
                             builtin: -1,
+                            ..Default::default()
                         });
                         declared.insert(
                             imp.path.clone(),

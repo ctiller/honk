@@ -1,17 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{AliasId, Ast, EnumId, GenericParam, NamespaceTable, StructId, TypeId, TypeKind};
+pub use crate::ast::split_name;
+use crate::ast::{
+    AliasId, Ast, EnumId, GenericParam, NamespaceTable, SStruct, StructId, TypeId, TypeKind,
+};
 use crate::diag::{Diagnostic, Line};
-
-pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
-    if let Some(rest) = name.strip_prefix("::") {
-        (rest, "", true)
-    } else if let Some(pos) = name.rfind("::") {
-        (&name[pos + 2..], &name[..pos], true)
-    } else {
-        (name, usens, false)
-    }
-}
 
 pub fn lookup_type_table<'a>(
     ast: &'a Ast,
@@ -26,39 +19,31 @@ pub fn lookup_type_table<'a>(
     table
 }
 
-pub fn lookup_struct_qualified(
-    ast: &Ast,
-    leaf: &str,
-    ns: &str,
-    qualified: bool,
-) -> Option<StructId> {
-    let table = lookup_type_table(ast, leaf, ns, qualified)?;
-    table.struct_map.get(leaf).copied()
+pub fn lookup_struct_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<StructId> {
+    lookup_type_table(a, l, ns, q)?.struct_map.get(l).copied()
 }
 
-pub fn lookup_enum_qualified(ast: &Ast, leaf: &str, ns: &str, qualified: bool) -> Option<EnumId> {
-    let table = lookup_type_table(ast, leaf, ns, qualified)?;
-    table.enum_map.get(leaf).copied()
+pub fn lookup_enum_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<EnumId> {
+    lookup_type_table(a, l, ns, q)?.enum_map.get(l).copied()
 }
 
-pub fn lookup_alias_qualified(ast: &Ast, leaf: &str, ns: &str, qualified: bool) -> Option<AliasId> {
-    let table = lookup_type_table(ast, leaf, ns, qualified)?;
-    table.alias_map.get(leaf).copied()
+pub fn lookup_alias_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<AliasId> {
+    lookup_type_table(a, l, ns, q)?.alias_map.get(l).copied()
 }
 
 pub fn lookup_struct(ast: &Ast, name: &str, ns: &str) -> Option<StructId> {
-    let (leaf, q_ns, qualified) = split_name(name, ns);
-    lookup_struct_qualified(ast, leaf, q_ns, qualified)
+    let (l, q, qual) = split_name(name, ns);
+    lookup_struct_qualified(ast, l, q, qual)
 }
 
 pub fn lookup_enum(ast: &Ast, name: &str, ns: &str) -> Option<EnumId> {
-    let (leaf, q_ns, qualified) = split_name(name, ns);
-    lookup_enum_qualified(ast, leaf, q_ns, qualified)
+    let (l, q, qual) = split_name(name, ns);
+    lookup_enum_qualified(ast, l, q, qual)
 }
 
 pub fn lookup_alias(ast: &Ast, name: &str, ns: &str) -> Option<AliasId> {
-    let (leaf, q_ns, qualified) = split_name(name, ns);
-    lookup_alias_qualified(ast, leaf, q_ns, qualified)
+    let (l, q, qual) = split_name(name, ns);
+    lookup_alias_qualified(ast, l, q, qual)
 }
 
 fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
@@ -67,14 +52,11 @@ fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
     }
     let content = &ast.sources[line.file_idx].1;
     let line_str = content.lines().nth(line.line - 1)?;
-    let col0 = line.col - 1;
-    if col0 >= line_str.len() {
-        return None;
-    }
-    let bytes = &line_str.as_bytes()[col0..];
+    let col0 = line.col.checked_sub(1)?;
+    let bytes = line_str.as_bytes().get(col0..)?;
     let mut i = 0;
     let mut has_colon_colon = false;
-    if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
+    if bytes.starts_with(b"::") {
         has_colon_colon = true;
         i += 2;
     }
@@ -90,7 +72,7 @@ fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
         while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
             j += 1;
         }
-        if j + 1 < bytes.len() && bytes[j] == b':' && bytes[j + 1] == b':' {
+        if bytes.get(j..)?.starts_with(b"::") {
             has_colon_colon = true;
             j += 2;
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
@@ -102,153 +84,190 @@ fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
         }
     }
     if has_colon_colon {
-        let text = std::str::from_utf8(&bytes[..i]).ok()?;
-        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        Some(clean)
+        let text = std::str::from_utf8(bytes.get(..i)?).ok()?;
+        Some(text.chars().filter(|c| !c.is_whitespace()).collect())
     } else {
         None
     }
 }
 
-fn add_error(errors: &mut Vec<Diagnostic>, line: Line, written: &str, msg: String) {
-    let col = line.col;
-    let end_col = if col > 0 && !written.is_empty() {
-        col + written.len()
-    } else {
-        col.saturating_add(1)
-    };
-    errors.push(Diagnostic {
-        file_idx: line.file_idx,
-        line: line.line,
-        col,
-        end_line: line.line,
-        end_col,
-        message: msg,
-        span: None,
-    });
+struct Resolver<'a> {
+    ast: &'a mut Ast,
+    errors: Vec<Diagnostic>,
+    reported: HashSet<usize>,
+    unknowns: HashMap<usize, StructId>,
 }
 
-fn check_unknownin(
-    ast: &Ast,
-    tid: TypeId,
-    generics: Option<&[GenericParam]>,
-    errors: &mut Vec<Diagnostic>,
-    seen: &mut HashSet<TypeId>,
-    depth: usize,
-) {
-    if depth > 200 || !seen.insert(tid) {
-        return;
+impl<'a> Resolver<'a> {
+    fn error(&mut self, detail_id: usize, line: Line, written: &str, msg: String) {
+        if !self.reported.insert(detail_id) {
+            return;
+        }
+        let end_col = if line.col > 0 && !written.is_empty() {
+            line.col + written.len()
+        } else {
+            line.col.saturating_add(1)
+        };
+        self.errors.push(Diagnostic {
+            file_idx: line.file_idx,
+            line: line.line,
+            col: line.col,
+            end_line: line.line,
+            end_col,
+            message: msg,
+            span: None,
+        });
     }
-    match &ast.types[tid].kind {
-        TypeKind::Generic { name, args, .. } => {
-            for arg in args {
-                check_unknownin(ast, *arg, generics, errors, seen, depth + 1);
-            }
-            if let Some(gens) = generics
-                && gens.iter().any(|g| g.name == *name)
-            {
-                return;
-            }
-            add_error(
-                errors,
-                ast.types[tid].line,
+
+    fn make_unknown(&mut self, tid: TypeId, name: &str) {
+        let (did, line) = (self.ast.types[tid].detail_id, self.ast.types[tid].line);
+        let sid = *self.unknowns.entry(did).or_insert_with(|| {
+            let sid = self.ast.structs.len();
+            self.ast.structs.push(SStruct {
+                name: name.to_string(),
+                ns: String::new(),
+                qname: name.to_string(),
+                is_root: false,
+                is_tracked: false,
+                generics: Vec::new(),
+                fields: Vec::new(),
+                discharge_req: None,
+                broken: true,
+                unknown: true,
+                insts: Vec::new(),
+                line,
+                end: line,
+                doc: String::new(),
+            });
+            sid
+        });
+        self.ast.types[tid].kind = TypeKind::Struct {
+            st: sid,
+            args: Vec::new(),
+            inst: None,
+        };
+    }
+
+    fn check_unknownin(
+        &mut self,
+        tid: TypeId,
+        generics: Option<&[GenericParam]>,
+        seen: &mut HashSet<TypeId>,
+        depth: usize,
+    ) {
+        if depth > 200 || !seen.insert(tid) {
+            return;
+        }
+        match self.ast.types[tid].kind.clone() {
+            TypeKind::Generic {
                 name,
-                format!("unknown type: {}", name),
-            );
-        }
-        TypeKind::Unresolved { args, .. } => {
-            for arg in args {
-                check_unknownin(ast, *arg, generics, errors, seen, depth + 1);
+                args,
+                expansion_binding,
+                ..
+            } => {
+                for a in args {
+                    self.check_unknownin(a, generics, seen, depth + 1);
+                }
+                if expansion_binding != 0
+                    || generics.is_some_and(|g| g.iter().any(|p| p.name == name))
+                {
+                    return;
+                }
+                let (did, l) = (self.ast.types[tid].detail_id, self.ast.types[tid].line);
+                self.error(did, l, &name, format!("unknown type: {}", name));
+                self.make_unknown(tid, &name);
             }
-        }
-        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
-            check_unknownin(ast, *sub, generics, errors, seen, depth + 1);
-        }
-        TypeKind::Variant { adt, .. } => {
-            check_unknownin(ast, *adt, generics, errors, seen, depth + 1);
-        }
-        TypeKind::Fn { args, rets, .. } => {
-            for a in args {
-                check_unknownin(ast, *a, generics, errors, seen, depth + 1);
+            TypeKind::Array { sub, .. }
+            | TypeKind::Slice { sub }
+            | TypeKind::Ref { sub, .. }
+            | TypeKind::Variant { adt: sub, .. }
+            | TypeKind::Refined { base: sub, .. } => {
+                self.check_unknownin(sub, generics, seen, depth + 1);
             }
-            for r in rets {
-                check_unknownin(ast, *r, generics, errors, seen, depth + 1);
+            TypeKind::Struct { args, .. }
+            | TypeKind::Enum { args, .. }
+            | TypeKind::Unresolved { args, .. } => {
+                for a in args {
+                    self.check_unknownin(a, generics, seen, depth + 1);
+                }
             }
+            TypeKind::Fn { args, rets, .. } => {
+                for a in args.into_iter().chain(rets) {
+                    self.check_unknownin(a, generics, seen, depth + 1);
+                }
+            }
+            _ => {}
         }
-        TypeKind::Refined { base, .. } => {
-            check_unknownin(ast, *base, generics, errors, seen, depth + 1);
-        }
-        _ => {}
     }
-}
 
-fn check_alias_cycles(
-    ast: &Ast,
-    tid: TypeId,
-    state: &mut HashMap<AliasId, u8>,
-    errors: &mut Vec<Diagnostic>,
-    cycle_reported: &mut HashSet<TypeId>,
-    depth: usize,
-) {
-    if depth > 500 {
-        return;
-    }
-    match &ast.types[tid].kind {
-        TypeKind::Unresolved { name, ns, args, .. } => {
-            if let Some(aid) = lookup_alias(ast, name, ns) {
-                if state.get(&aid) == Some(&1) {
-                    if cycle_reported.insert(tid) {
-                        add_error(
-                            errors,
-                            ast.types[tid].line,
-                            name,
+    fn check_alias_cycles(&mut self, tid: TypeId, state: &mut HashMap<AliasId, u8>, depth: usize) {
+        if depth > 500 {
+            return;
+        }
+        match self.ast.types[tid].kind.clone() {
+            TypeKind::Unresolved { name, ns, args, .. } => {
+                if let Some(aid) = lookup_alias(self.ast, &name, &ns) {
+                    if state.get(&aid) == Some(&1) {
+                        let (did, l) = (self.ast.types[tid].detail_id, self.ast.types[tid].line);
+                        self.error(
+                            did,
+                            l,
+                            &name,
                             format!("type alias cycle involving: {}", name),
                         );
+                        self.make_unknown(tid, &name);
+                        return;
                     }
-                    return;
+                    if state.get(&aid) == Some(&2) {
+                        return;
+                    }
+                    state.insert(aid, 1);
+                    let target_ty = self.ast.aliases[aid].ty;
+                    self.check_alias_cycles(target_ty, state, depth + 1);
+                    state.insert(aid, 2);
                 }
-                if state.get(&aid) == Some(&2) {
-                    return;
+                for a in args {
+                    self.check_alias_cycles(a, state, depth + 1);
                 }
-                state.insert(aid, 1);
-                let target_ty = ast.aliases[aid].ty;
-                check_alias_cycles(ast, target_ty, state, errors, cycle_reported, depth + 1);
-                state.insert(aid, 2);
             }
-            for a in args {
-                check_alias_cycles(ast, *a, state, errors, cycle_reported, depth + 1);
+            TypeKind::Array { sub, .. }
+            | TypeKind::Slice { sub }
+            | TypeKind::Ref { sub, .. }
+            | TypeKind::Variant { adt: sub, .. }
+            | TypeKind::Refined { base: sub, .. } => {
+                self.check_alias_cycles(sub, state, depth + 1);
             }
-        }
-        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
-            check_alias_cycles(ast, *sub, state, errors, cycle_reported, depth + 1);
-        }
-        TypeKind::Variant { adt, .. } => {
-            check_alias_cycles(ast, *adt, state, errors, cycle_reported, depth + 1);
-        }
-        TypeKind::Fn { args, rets, .. } => {
-            for a in args {
-                check_alias_cycles(ast, *a, state, errors, cycle_reported, depth + 1);
+            TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
+                for a in args {
+                    self.check_alias_cycles(a, state, depth + 1);
+                }
             }
-            for r in rets {
-                check_alias_cycles(ast, *r, state, errors, cycle_reported, depth + 1);
+            TypeKind::Fn { args, rets, .. } => {
+                for a in args.into_iter().chain(rets) {
+                    self.check_alias_cycles(a, state, depth + 1);
+                }
             }
+            _ => {}
         }
-        TypeKind::Refined { base, .. } => {
-            check_alias_cycles(ast, *base, state, errors, cycle_reported, depth + 1);
-        }
-        _ => {}
     }
 }
 
 pub fn resolve_type_names(ast: &mut Ast) {
-    let mut errors: Vec<Diagnostic> = Vec::new();
+    crate::expansion_bind::bind_expansion_names(ast);
 
-    for tid in 0..ast.types.len() {
-        let (leaf, q_ns, qualified, written_name) = match ast.types[tid].kind {
+    let mut r = Resolver {
+        ast,
+        errors: Vec::new(),
+        reported: HashSet::new(),
+        unknowns: HashMap::new(),
+    };
+
+    for tid in 0..r.ast.types.len() {
+        let (leaf, q_ns, qualified, written_name) = match r.ast.types[tid].kind {
             TypeKind::Unresolved {
                 ref name, ref ns, ..
             } => {
-                if let Some(w) = get_written_qualified(ast, ast.types[tid].line) {
+                if let Some(w) = get_written_qualified(r.ast, r.ast.types[tid].line) {
                     let (l, q, _) = split_name(&w, "");
                     (l.to_string(), q.to_string(), true, w)
                 } else {
@@ -268,202 +287,261 @@ pub fn resolve_type_names(ast: &mut Ast) {
             _ => continue,
         };
 
-        let varmode = match ast.types[tid].kind {
-            TypeKind::Unresolved { varmode, .. } => varmode,
-            _ => false,
+        let (varmode, args, exp_bind, exp_err) = match &mut r.ast.types[tid].kind {
+            TypeKind::Unresolved {
+                varmode,
+                args,
+                expansion_binding,
+                expansion_error,
+                ..
+            } => (
+                *varmode,
+                std::mem::take(args),
+                *expansion_binding,
+                std::mem::take(expansion_error),
+            ),
+            _ => continue,
         };
 
-        if let Some(_sid) = lookup_struct_qualified(ast, &leaf, &q_ns, qualified) {
+        let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
+
+        if let Some(sid) = lookup_struct_qualified(r.ast, &leaf, &q_ns, qualified) {
             if varmode {
-                add_error(
-                    &mut errors,
-                    ast.types[tid].line,
-                    &leaf,
-                    format!("struct {} has no variable mode (.. applies to enums)", leaf),
-                );
+                let msg = format!("struct {} has no variable mode (.. applies to enums)", leaf);
+                r.error(did, line, &leaf, msg);
             }
-        } else if let Some(_eid) = lookup_enum_qualified(ast, &leaf, &q_ns, qualified) {
-            // Valid enum
-        } else if let Some(_aid) = lookup_alias_qualified(ast, &leaf, &q_ns, qualified) {
-            // Valid alias use
+            r.ast.types[tid].kind = TypeKind::Struct {
+                st: sid,
+                args,
+                inst: None,
+            };
+        } else if let Some(eid) = lookup_enum_qualified(r.ast, &leaf, &q_ns, qualified) {
+            r.ast.types[tid].kind = TypeKind::Enum {
+                en: eid,
+                args,
+                varmode,
+                inst: None,
+            };
+        } else if lookup_alias_qualified(r.ast, &leaf, &q_ns, qualified).is_some() {
+            if let TypeKind::Unresolved {
+                args: ref mut a,
+                expansion_error: ref mut e,
+                ..
+            } = r.ast.types[tid].kind
+            {
+                *a = args;
+                *e = exp_err;
+            }
         } else if qualified {
-            add_error(
-                &mut errors,
-                ast.types[tid].line,
+            r.error(
+                did,
+                line,
                 &written_name,
                 format!("unknown type: {}", written_name),
             );
-        } else if let TypeKind::Unresolved { args, .. } = &mut ast.types[tid].kind {
-            let args = std::mem::take(args);
-            ast.types[tid].kind = TypeKind::Generic {
+            r.make_unknown(tid, &written_name);
+        } else {
+            r.ast.types[tid].kind = TypeKind::Generic {
                 name: leaf,
                 ns: q_ns,
                 args,
                 varmode,
+                expansion_binding: exp_bind,
+                expansion_error: exp_err,
+                opaque: false,
             };
         }
     }
 
     let mut unknownin_seen = HashSet::new();
-    for st in &ast.structs {
-        for f in &st.fields {
-            if let Some(ty) = f.ty {
-                check_unknownin(
-                    ast,
-                    ty,
-                    Some(&st.generics),
-                    &mut errors,
-                    &mut unknownin_seen,
-                    0,
-                );
-            }
+    for sid in 0..r.ast.structs.len() {
+        let st = &r.ast.structs[sid];
+        let (gens, tys) = (
+            st.generics.clone(),
+            st.fields.iter().filter_map(|f| f.ty).collect::<Vec<_>>(),
+        );
+        for ty in tys {
+            r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
         }
     }
-    for en in &ast.enums {
-        for v in &en.variants {
-            for f in &v.fields {
-                if let Some(ty) = f.ty {
-                    check_unknownin(
-                        ast,
-                        ty,
-                        Some(&en.generics),
-                        &mut errors,
-                        &mut unknownin_seen,
-                        0,
-                    );
-                }
-            }
+    for eid in 0..r.ast.enums.len() {
+        let en = &r.ast.enums[eid];
+        let (gens, tys) = (
+            en.generics.clone(),
+            en.variants
+                .iter()
+                .flat_map(|v| v.fields.iter().filter_map(|f| f.ty))
+                .collect::<Vec<_>>(),
+        );
+        for ty in tys {
+            r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
         }
     }
-    for a in &ast.aliases {
-        check_unknownin(ast, a.ty, None, &mut errors, &mut unknownin_seen, 0);
+    for aid in 0..r.ast.aliases.len() {
+        r.check_unknownin(r.ast.aliases[aid].ty, None, &mut unknownin_seen, 0);
     }
 
     let mut alias_state: HashMap<AliasId, u8> = HashMap::new();
-    let mut cycle_reported: HashSet<TypeId> = HashSet::new();
-    for a in 0..ast.aliases.len() {
-        check_alias_cycles(
-            ast,
-            ast.aliases[a].ty,
-            &mut alias_state,
-            &mut errors,
-            &mut cycle_reported,
-            0,
-        );
+    for aid in 0..r.ast.aliases.len() {
+        r.check_alias_cycles(r.ast.aliases[aid].ty, &mut alias_state, 0);
     }
 
-    for tid in 0..ast.types.len() {
-        let (name, ns, args, varmode) = match &ast.types[tid].kind {
+    for tid in 0..r.ast.types.len() {
+        let (name, ns, args, varmode) = match &r.ast.types[tid].kind {
             TypeKind::Unresolved {
                 name,
                 ns,
                 args,
                 varmode,
+                ..
             } => (name.clone(), ns.clone(), args.clone(), *varmode),
             _ => continue,
         };
-        let Some(aid) = lookup_alias(ast, &name, &ns) else {
+        let Some(aid) = lookup_alias(r.ast, &name, &ns) else {
             continue;
         };
 
+        let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
+
         if !args.is_empty() {
-            add_error(
-                &mut errors,
-                ast.types[tid].line,
+            r.error(
+                did,
+                line,
                 &name,
                 format!("type alias {} takes no type arguments", name),
             );
         }
 
-        let mut target_tid = ast.aliases[aid].ty;
+        let mut target_tid = r.ast.aliases[aid].ty;
         let mut depth = 0;
-        while depth <= ast.aliases.len() {
+        while depth <= r.ast.aliases.len() {
             if let TypeKind::Unresolved {
                 name: ref tn,
                 ns: ref tns,
                 ..
-            } = ast.types[target_tid].kind
-                && let Some(next_aid) = lookup_alias(ast, tn, tns)
+            } = r.ast.types[target_tid].kind
+                && let Some(next_aid) = lookup_alias(r.ast, tn, tns)
             {
-                target_tid = ast.aliases[next_aid].ty;
+                target_tid = r.ast.aliases[next_aid].ty;
                 depth += 1;
                 continue;
             }
             break;
         }
 
-        let target_kind = ast.types[target_tid].kind.clone();
-        let target_cq = ast.types[target_tid].cq;
-        let target_tracked = ast.types[target_tid].tracked;
+        let mut varmode = varmode;
+        let target_kind = r.ast.types[target_tid].kind.clone();
+        if varmode {
+            match &target_kind {
+                TypeKind::Enum {
+                    varmode: target_varmode,
+                    ..
+                } => {
+                    if *target_varmode {
+                        r.error(did, line, "", "type is already variable-mode".to_string());
+                        varmode = false;
+                    }
+                }
+                TypeKind::Struct { st, .. } if r.ast.structs[*st].unknown => {
+                    varmode = false;
+                }
+                _ => {
+                    r.error(
+                        did,
+                        line,
+                        "",
+                        "variable mode (..) requires an ADT type".to_string(),
+                    );
+                    varmode = false;
+                }
+            }
+        }
 
         if varmode {
-            let is_enum = match &target_kind {
-                TypeKind::Unresolved {
-                    name: tn, ns: tns, ..
-                } => lookup_enum(ast, tn, tns).is_some(),
-                _ => false,
-            };
-            if is_enum {
-                if matches!(&target_kind, TypeKind::Unresolved { varmode: true, .. }) {
-                    add_error(
-                        &mut errors,
-                        ast.types[tid].line,
-                        "",
-                        "type is already variable-mode".to_string(),
-                    );
-                }
-                let mut new_kind = target_kind;
-                if let TypeKind::Unresolved {
-                    ref mut varmode, ..
-                } = new_kind
-                {
-                    *varmode = true;
-                }
-                ast.types[tid].kind = new_kind;
-            } else {
-                add_error(
-                    &mut errors,
-                    ast.types[tid].line,
-                    "",
-                    "variable mode (..) requires an ADT type".to_string(),
-                );
-                ast.types[tid].kind = target_kind;
+            if let TypeKind::Enum { en, args, .. } = &target_kind {
+                r.ast.types[tid].kind = TypeKind::Enum {
+                    en: *en,
+                    args: args.clone(),
+                    varmode: true,
+                    inst: None,
+                };
             }
         } else {
-            ast.types[tid].kind = target_kind;
+            r.ast.types[tid].kind = target_kind;
         }
-        ast.types[tid].cq = ast.types[tid].cq || target_cq;
-        ast.types[tid].tracked = ast.types[tid].tracked || target_tracked;
+
+        let (tcq, ttrk, tix) = (
+            r.ast.types[target_tid].cq,
+            r.ast.types[target_tid].tracked,
+            r.ast.types[target_tid].ix.clone(),
+        );
+        let t = &mut r.ast.types[tid];
+        t.cq |= tcq;
+        t.tracked |= ttrk;
+        if t.ix.is_none() {
+            t.ix = tix;
+        }
+        t.alias_use = true;
     }
 
-    for tid in 0..ast.types.len() {
-        let (adt, name) = match &ast.types[tid].kind {
-            TypeKind::Variant { adt, name } => (*adt, name.clone()),
+    for tid in 0..r.ast.types.len() {
+        if let TypeKind::Refined { base, .. } = r.ast.types[tid].kind {
+            let (bcq, btrk, bix) = (
+                r.ast.types[base].cq,
+                r.ast.types[base].tracked,
+                r.ast.types[base].ix.clone(),
+            );
+            let t = &mut r.ast.types[tid];
+            t.cq |= bcq;
+            t.tracked |= btrk;
+            if t.ix.is_none() {
+                t.ix = bix;
+            }
+        }
+    }
+
+    for tid in 0..r.ast.types.len() {
+        let (adt, name) = match &r.ast.types[tid].kind {
+            TypeKind::Variant { adt, name, .. } => (*adt, name.clone()),
             _ => continue,
         };
-        if let TypeKind::Unresolved {
-            name: ref en_name,
-            ns: ref en_ns,
-            ..
-        } = ast.types[adt].kind
-            && let Some(en_id) = lookup_enum(ast, en_name, en_ns)
-        {
-            let en = &ast.enums[en_id];
-            if !en.variants.iter().any(|v| v.name == name) && !en.broken {
-                add_error(
-                    &mut errors,
-                    ast.types[tid].line,
-                    &name,
-                    format!("enum {} has no variant named {}", en.name, name),
-                );
+        let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
+
+        match &r.ast.types[adt].kind {
+            TypeKind::Struct { st, .. } if r.ast.structs[*st].unknown => {
+                let dummy_name = format!("{}.{}", r.ast.structs[*st].name, name);
+                r.make_unknown(tid, &dummy_name);
             }
+            TypeKind::Enum { en, .. } => {
+                let eid = *en;
+                if let Some(v_idx) = r.ast.enums[eid].find_variant(&name) {
+                    if let TypeKind::Variant {
+                        ref mut variant, ..
+                    } = r.ast.types[tid].kind
+                    {
+                        *variant = Some(v_idx);
+                    }
+                } else {
+                    if !r.ast.enums[eid].broken {
+                        let msg = format!(
+                            "enum {} has no variant named {}",
+                            r.ast.enums[eid].name, name
+                        );
+                        r.error(did, line, &name, msg);
+                    }
+                    let dummy_name = format!("{}.{}", r.ast.enums[eid].qname, name);
+                    r.make_unknown(tid, &dummy_name);
+                }
+            }
+            _ => {}
         }
     }
 
     let mut seen_diag = HashSet::new();
-    errors.retain(|d| seen_diag.insert((d.file_idx, d.line, d.col, d.message.clone())));
-    errors.sort_by_key(|a| (a.file_idx, a.line, a.col));
-    for d in errors {
-        ast.report(d);
+    r.errors
+        .retain(|d| seen_diag.insert((d.file_idx, d.line, d.col, d.message.clone())));
+    r.errors.sort_by_key(|a| (a.file_idx, a.line, a.col));
+    for d in r.errors {
+        r.ast.report(d);
     }
 }

@@ -108,6 +108,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             sub: t,
                             size_expr,
                             len_storage,
+                            size: -1,
                         },
                         line,
                     );
@@ -139,6 +140,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             len_storage,
                             pool_name,
                             pool_ns,
+                            pool: None,
                         };
                     }
                     t = r;
@@ -237,15 +239,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let (ns, name) =
                     self.parse_storage_name(if upto { "bound type" } else { "index type" });
                 let qname = Ast::qualified_name(&ns, &name);
-                let it = self.ast.new_type(
-                    TypeKind::Index {
-                        storage,
-                        upto,
-                        name,
-                        ns,
-                    },
-                    line,
-                );
+                let it = self.ast.new_type(TypeKind::PrimInt(storage), line);
+                self.ast.types[it].ix = Some(TypeIndex {
+                    name,
+                    ns,
+                    arr: None,
+                    upto,
+                });
                 if matches!(
                     self.lex.token,
                     TType::LBracket | TType::BitAnd | TType::Question | TType::DotDot | TType::Dot
@@ -287,6 +287,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                         ns,
                         args,
                         varmode,
+                        expansion_binding: 0,
+                        expansion_error: String::new(),
+                        opaque: false,
                     }
                 } else {
                     TypeKind::Unresolved {
@@ -294,6 +297,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                         ns,
                         args,
                         varmode,
+                        expansion_binding: 0,
+                        expansion_error: String::new(),
                     }
                 };
                 self.ast.new_type(kind, line)
@@ -377,6 +382,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                         ns: String::new(),
                         args: Vec::new(),
                         varmode: false,
+                        expansion_binding: 0,
+                        expansion_error: String::new(),
                     },
                     line,
                 )

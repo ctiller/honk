@@ -240,6 +240,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                     pat: None,
                     body: None,
                     expansion: Some(cf),
+                    generated: false,
+                    variants: Vec::new(),
+                    binder: None,
+                    ranges: Vec::new(),
                 });
             } else {
                 let pat = self.parse_pattern();
@@ -251,6 +255,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                     pat: Some(pat),
                     body: Some(body),
                     expansion: None,
+                    generated: false,
+                    variants: Vec::new(),
+                    binder: None,
+                    ranges: Vec::new(),
                 });
             }
             if self.lex.token != TType::Comma {
@@ -328,7 +336,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        PatItem { lo, hi }
+        PatItem {
+            lo,
+            hi,
+            variant_owner: None,
+        }
     }
 
     fn parse_pattern_bound(&mut self) -> NodeId {
@@ -460,6 +472,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                                 ns: ns.clone(),
                                 args: Vec::new(),
                                 varmode: false,
+                                expansion_binding: 0,
+                                expansion_error: String::new(),
                             },
                             self.ast.nodes[e].line,
                         );

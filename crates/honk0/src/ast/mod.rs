@@ -1,0 +1,575 @@
+pub mod decls;
+pub mod ir;
+pub mod nodes;
+pub mod types;
+
+pub use decls::*;
+pub use ir::*;
+pub use nodes::*;
+pub use types::*;
+
+use std::collections::HashMap;
+
+use crate::diag::{Diagnostic, Line};
+
+pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
+    if let Some(rest) = name.strip_prefix("::") {
+        (rest, "", true)
+    } else if let Some(pos) = name.rfind("::") {
+        (&name[pos + 2..], &name[..pos], true)
+    } else {
+        (name, usens, false)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DeclMark {
+    pub types_len: usize,
+    pub nodes_len: usize,
+    pub functions_len: usize,
+    pub structs_len: usize,
+    pub enums_len: usize,
+    pub aliases_len: usize,
+    pub effects_len: usize,
+    pub handlers_len: usize,
+    pub topdecls_len: usize,
+    pub globals_len: usize,
+    pub vardefs_len: usize,
+    pub structinsts_len: usize,
+    pub enuminsts_len: usize,
+    pub fnspecs_len: usize,
+}
+
+#[derive(Debug)]
+pub struct Ast {
+    pub types: Vec<TypeExpr>,
+    pub nodes: Vec<Node>,
+    pub functions: Vec<SFunction>,
+    pub structs: Vec<SStruct>,
+    pub enums: Vec<SEnum>,
+    pub aliases: Vec<SAlias>,
+    pub effects: Vec<SEffect>,
+    pub handlers: Vec<SHandler>,
+    pub topdecls: Vec<NodeId>,
+    pub globals: Vec<NodeId>,
+    pub namespaces: HashMap<String, NamespaceTable>,
+    pub sources: Vec<(String, String)>,
+    pub file_pkg: Vec<usize>,
+    pub packages: Vec<Package>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
+    pub int_types: [TypeId; 9],
+    pub flt_types: [TypeId; 2],
+    pub bool_type: TypeId,
+    pub void_type: TypeId,
+    pub next_detail_id: usize,
+    pub vardefs: Vec<VarDef>,
+    pub structinsts: Vec<StructInst>,
+    pub enuminsts: Vec<EnumInst>,
+    pub fnspecs: Vec<FnSpec>,
+    pub fvenvs: Vec<FnSpec>,
+    pub exemplarspecs: Vec<FnSpec>,
+    pub shaders: HashMap<String, String>,
+    pub imports: Vec<(Line, Line, String)>,
+    pub exemplars: bool,
+}
+
+impl Default for Ast {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ast {
+    pub fn new() -> Self {
+        let mut ast = Self {
+            types: Vec::new(),
+            nodes: Vec::new(),
+            functions: Vec::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            aliases: Vec::new(),
+            effects: Vec::new(),
+            handlers: Vec::new(),
+            topdecls: Vec::new(),
+            globals: Vec::new(),
+            namespaces: HashMap::new(),
+            sources: Vec::new(),
+            file_pkg: Vec::new(),
+            packages: Vec::new(),
+            diagnostics: Vec::new(),
+            warnings: Vec::new(),
+            int_types: [0; 9],
+            flt_types: [0; 2],
+            bool_type: 0,
+            void_type: 0,
+            next_detail_id: 0,
+            vardefs: Vec::new(),
+            structinsts: Vec::new(),
+            enuminsts: Vec::new(),
+            fnspecs: Vec::new(),
+            fvenvs: Vec::new(),
+            exemplarspecs: Vec::new(),
+            shaders: HashMap::new(),
+            imports: Vec::new(),
+            exemplars: false,
+        };
+
+        let storages = [
+            IntStorage::I8,
+            IntStorage::I16,
+            IntStorage::I32,
+            IntStorage::I64,
+            IntStorage::U8,
+            IntStorage::U16,
+            IntStorage::U32,
+            IntStorage::U64,
+            IntStorage::Varint,
+        ];
+        for (i, s) in storages.into_iter().enumerate() {
+            ast.int_types[i] = ast.new_type(TypeKind::PrimInt(s), Line::default());
+        }
+
+        ast.flt_types[0] = ast.new_type(TypeKind::PrimFloat { is_f32: true }, Line::default());
+        ast.flt_types[1] = ast.new_type(TypeKind::PrimFloat { is_f32: false }, Line::default());
+        ast.bool_type = ast.new_type(TypeKind::PrimBool, Line::default());
+        ast.void_type = ast.new_type(TypeKind::Void, Line::default());
+
+        ast
+    }
+
+    pub fn mark(&self) -> DeclMark {
+        DeclMark {
+            types_len: self.types.len(),
+            nodes_len: self.nodes.len(),
+            functions_len: self.functions.len(),
+            structs_len: self.structs.len(),
+            enums_len: self.enums.len(),
+            aliases_len: self.aliases.len(),
+            effects_len: self.effects.len(),
+            handlers_len: self.handlers.len(),
+            topdecls_len: self.topdecls.len(),
+            globals_len: self.globals.len(),
+            vardefs_len: self.vardefs.len(),
+            structinsts_len: self.structinsts.len(),
+            enuminsts_len: self.enuminsts.len(),
+            fnspecs_len: self.fnspecs.len(),
+        }
+    }
+
+    pub fn drop_since(&mut self, m: DeclMark) {
+        self.types.truncate(m.types_len);
+        self.nodes.truncate(m.nodes_len);
+        self.functions.truncate(m.functions_len);
+        self.structs.truncate(m.structs_len);
+        self.enums.truncate(m.enums_len);
+        self.aliases.truncate(m.aliases_len);
+        self.effects.truncate(m.effects_len);
+        self.handlers.truncate(m.handlers_len);
+        self.topdecls.truncate(m.topdecls_len);
+        self.globals.truncate(m.globals_len);
+        self.vardefs.truncate(m.vardefs_len);
+        self.structinsts.truncate(m.structinsts_len);
+        self.enuminsts.truncate(m.enuminsts_len);
+        self.fnspecs.truncate(m.fnspecs_len);
+    }
+
+    pub fn alloc_detail_id(&mut self) -> usize {
+        let id = self.next_detail_id;
+        self.next_detail_id += 1;
+        id
+    }
+
+    pub fn new_type(&mut self, kind: TypeKind, line: Line) -> TypeId {
+        let id = self.types.len();
+        let detail_id = self.alloc_detail_id();
+        self.types.push(TypeExpr {
+            kind,
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: None,
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn new_node(&mut self, kind: NodeKind, line: Line) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(Node::new(kind, line));
+        id
+    }
+
+    pub fn finish(&mut self, id: NodeId, end: Line) -> NodeId {
+        self.nodes[id].end = end;
+        id
+    }
+
+    pub fn const_of(&mut self, tid: TypeId) -> TypeId {
+        if self.types[tid].cq {
+            return tid;
+        }
+        let mut copy = self.types[tid].clone();
+        copy.cq = true;
+        let id = self.types.len();
+        self.types.push(copy);
+        id
+    }
+
+    pub fn plain_of(&mut self, tid: TypeId) -> TypeId {
+        if !self.types[tid].cq
+            || matches!(
+                self.types[tid].kind,
+                TypeKind::Ref { .. } | TypeKind::Slice { .. }
+            )
+        {
+            return tid;
+        }
+        let mut copy = self.types[tid].clone();
+        copy.cq = false;
+        let id = self.types.len();
+        self.types.push(copy);
+        id
+    }
+
+    pub fn no_index(&self, tid: TypeId) -> TypeId {
+        if let TypeKind::PrimInt(s) = self.types[tid].kind
+            && self.types[tid].ix.is_some()
+        {
+            self.int_types[s as usize]
+        } else {
+            tid
+        }
+    }
+
+    pub fn index_type_of(
+        &mut self,
+        s: IntStorage,
+        arr: VarDefId,
+        upto: bool,
+        line: Line,
+    ) -> TypeId {
+        let name = self.vardefs[arr].name.clone();
+        let detail_id = self.alloc_detail_id();
+        let id = self.types.len();
+        self.types.push(TypeExpr {
+            kind: TypeKind::PrimInt(s),
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: Some(TypeIndex {
+                name,
+                ns: String::new(),
+                arr: Some(arr),
+                upto,
+            }),
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn slice_of(&mut self, sub: TypeId, line: Line) -> TypeId {
+        self.new_type(TypeKind::Slice { sub }, line)
+    }
+
+    pub fn ref_to(&mut self, sub: TypeId, line: Line, optional: bool) -> TypeId {
+        self.new_type(
+            TypeKind::Ref {
+                sub,
+                optional,
+                len_storage: None,
+                pool_name: String::new(),
+                pool_ns: String::new(),
+                pool: None,
+            },
+            line,
+        )
+    }
+
+    pub fn array_of(&mut self, sub: TypeId, akind: ArrayKind, line: Line, size: i64) -> TypeId {
+        let detail_id = self.alloc_detail_id();
+        let id = self.types.len();
+        self.types.push(TypeExpr {
+            kind: TypeKind::Array {
+                akind,
+                sub,
+                size_expr: None,
+                len_storage: None,
+                size,
+            },
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: None,
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn struct_of(&mut self, st: StructId, args: Vec<TypeId>, line: Line) -> TypeId {
+        let detail_id = self.alloc_detail_id();
+        let id = self.types.len();
+        self.types.push(TypeExpr {
+            kind: TypeKind::Struct {
+                st,
+                args,
+                inst: None,
+            },
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: None,
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn enum_of(&mut self, en: EnumId, args: Vec<TypeId>, varmode: bool, line: Line) -> TypeId {
+        let detail_id = self.alloc_detail_id();
+        let id = self.types.len();
+        self.types.push(TypeExpr {
+            kind: TypeKind::Enum {
+                en,
+                args,
+                varmode,
+                inst: None,
+            },
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: None,
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn variant_of(&mut self, adt: TypeId, name: String, line: Line) -> TypeId {
+        self.new_type(
+            TypeKind::Variant {
+                adt,
+                name,
+                variant: None,
+            },
+            line,
+        )
+    }
+
+    pub fn variant_type_of(&mut self, enum_type: TypeId, v: usize, line: Line) -> TypeId {
+        let (en, args, varmode) = match &self.types[enum_type].kind {
+            TypeKind::Enum {
+                en, args, varmode, ..
+            } => (*en, args.clone(), *varmode),
+            _ => unreachable!("not an enum type"),
+        };
+        let base = if varmode {
+            self.enum_of(en, args, false, line)
+        } else {
+            enum_type
+        };
+        let vname = self.enums[en].variants[v].name.clone();
+        let detail_id = self.alloc_detail_id();
+        let id = self.types.len();
+        self.types.push(TypeExpr {
+            kind: TypeKind::Variant {
+                adt: base,
+                name: vname,
+                variant: Some(v),
+            },
+            cq: false,
+            alias_use: false,
+            tracked: false,
+            ix: None,
+            effects: Vec::new(),
+            line,
+            detail_id,
+        });
+        id
+    }
+
+    pub fn nominal_ns(&self, mut tid: TypeId) -> &str {
+        loop {
+            match &self.types[tid].kind {
+                TypeKind::Struct { st, .. } => return &self.structs[*st].ns,
+                TypeKind::Enum { en, .. } => return &self.enums[*en].ns,
+                TypeKind::Variant { adt, .. } => tid = *adt,
+                _ => return "",
+            }
+        }
+    }
+
+    pub fn lookup_type_ns<'a>(
+        &'a self,
+        name: &'a str,
+        usens: &'a str,
+    ) -> Option<(&'a NamespaceTable, &'a str)> {
+        let (leaf, ns, qualified) = split_name(name, usens);
+        let mut n = self.find_ns(ns);
+        if (!n.is_some_and(|t| t.type_name_exists(leaf))) && !qualified && !ns.is_empty() {
+            n = self.find_ns("");
+        }
+        n.map(|t| (t, leaf))
+    }
+
+    pub fn lookup_struct(&self, name: &str, usens: &str) -> Option<StructId> {
+        let (table, leaf) = self.lookup_type_ns(name, usens)?;
+        table.struct_map.get(leaf).copied()
+    }
+
+    pub fn lookup_enum(&self, name: &str, usens: &str) -> Option<EnumId> {
+        let (table, leaf) = self.lookup_type_ns(name, usens)?;
+        table.enum_map.get(leaf).copied()
+    }
+
+    pub fn lookup_alias(&self, name: &str, usens: &str) -> Option<AliasId> {
+        let (table, leaf) = self.lookup_type_ns(name, usens)?;
+        table.alias_map.get(leaf).copied()
+    }
+
+    pub fn lookup_global(&self, name: &str, usens: &str) -> Option<NodeId> {
+        let (leaf, ns, qualified) = split_name(name, usens);
+        if let Some(n) = self.find_ns(ns)
+            && let Some(&g) = n.global_map.get(leaf)
+        {
+            return Some(g);
+        }
+        if qualified || ns.is_empty() {
+            return None;
+        }
+        let n = self.find_ns("")?;
+        n.global_map.get(leaf).copied()
+    }
+
+    pub fn lookup_functions(&self, name: &str, usens: &str) -> &[FnId] {
+        let (leaf, ns, qualified) = split_name(name, usens);
+        if let Some(n) = self.find_ns(ns)
+            && let Some(fns) = n.function_map.get(leaf)
+        {
+            return fns;
+        }
+        if qualified || ns.is_empty() {
+            return &[];
+        }
+        if let Some(n) = self.find_ns("")
+            && let Some(fns) = n.function_map.get(leaf)
+        {
+            return fns;
+        }
+        &[]
+    }
+
+    pub fn lookup_methods(&self, name: &str, usens: &str, recv_type: TypeId) -> &[FnId] {
+        let tns = self.nominal_ns(recv_type);
+        if !tns.is_empty()
+            && let Some(n) = self.find_ns(tns)
+            && let Some(fns) = n.function_map.get(name)
+        {
+            return fns;
+        }
+        self.lookup_functions(name, usens)
+    }
+
+    pub fn main_function(&self) -> Option<FnId> {
+        let n = self.find_ns("")?;
+        let fns = n.function_map.get("main")?;
+        if fns.len() == 1 { Some(fns[0]) } else { None }
+    }
+
+    pub fn declares_main(&self) -> bool {
+        self.namespaces
+            .values()
+            .any(|n| n.function_map.contains_key("main"))
+    }
+
+    pub fn stdlib_file(&self, file_idx: usize) -> bool {
+        if file_idx >= self.file_pkg.len() {
+            return false;
+        }
+        let pkg = self.file_pkg[file_idx];
+        pkg < self.packages.len() && self.packages[pkg].stdlib
+    }
+
+    pub fn new_var_def(&mut self, name: String, line: Line) -> VarDefId {
+        let id = self.vardefs.len();
+        self.vardefs.push(VarDef::new(name, line));
+        id
+    }
+
+    pub fn new_struct_inst(&mut self, st: StructId, args: Vec<TypeId>) -> StructInstId {
+        let id = self.structinsts.len();
+        self.structinsts.push(StructInst::new(st, args));
+        id
+    }
+
+    pub fn new_enum_inst(&mut self, en: EnumId, args: Vec<TypeId>, varmode: bool) -> EnumInstId {
+        let id = self.enuminsts.len();
+        self.enuminsts.push(EnumInst::new(en, args, varmode));
+        id
+    }
+
+    pub fn new_fn_spec(&mut self, sf: FnId) -> FnSpecId {
+        let id = self.fnspecs.len();
+        self.fnspecs.push(FnSpec::new(id, sf));
+        id
+    }
+
+    pub fn new_fun_val_env(&mut self, sf: FnId) -> FnSpecId {
+        let id = self.fvenvs.len();
+        let mut sp = FnSpec::new(id, sf);
+        sp.is_fun_val = true;
+        self.fvenvs.push(sp);
+        id
+    }
+
+    pub fn prim_type_for_token(&mut self, tok: TType, line: Line) -> TypeId {
+        let kind = match tok {
+            TType::TBool => TypeKind::PrimBool,
+            TType::TVarint => TypeKind::PrimInt(IntStorage::Varint),
+            TType::TI8 => TypeKind::PrimInt(IntStorage::I8),
+            TType::TI16 => TypeKind::PrimInt(IntStorage::I16),
+            TType::TI32 => TypeKind::PrimInt(IntStorage::I32),
+            TType::TI64 => TypeKind::PrimInt(IntStorage::I64),
+            TType::TU8 => TypeKind::PrimInt(IntStorage::U8),
+            TType::TU16 => TypeKind::PrimInt(IntStorage::U16),
+            TType::TU32 => TypeKind::PrimInt(IntStorage::U32),
+            TType::TU64 => TypeKind::PrimInt(IntStorage::U64),
+            TType::TF32 => TypeKind::PrimFloat { is_f32: true },
+            TType::TF64 => TypeKind::PrimFloat { is_f32: false },
+            _ => unreachable!("not a primitive type token"),
+        };
+        self.new_type(kind, line)
+    }
+
+    pub fn qualified_name(ns: &str, name: &str) -> String {
+        if ns.is_empty() {
+            name.to_string()
+        } else {
+            format!("{ns}::{name}")
+        }
+    }
+
+    pub fn ns_mut(&mut self, ns: &str) -> &mut NamespaceTable {
+        self.namespaces.entry(ns.to_string()).or_default()
+    }
+
+    pub fn find_ns(&self, ns: &str) -> Option<&NamespaceTable> {
+        self.namespaces.get(ns)
+    }
+
+    pub fn report(&mut self, d: Diagnostic) {
+        self.diagnostics.push(d);
+    }
+
+    pub fn warn(&mut self, d: Diagnostic) {
+        self.warnings.push(d);
+    }
+}

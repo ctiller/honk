@@ -149,6 +149,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                             ns: ns.clone(),
                             args: tyargs,
                             varmode: false,
+                            expansion_binding: 0,
+                            expansion_error: String::new(),
                         },
                         line,
                     );
@@ -167,6 +169,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                             ns: ns.clone(),
                             args: Vec::new(),
                             varmode: false,
+                            expansion_binding: 0,
+                            expansion_error: String::new(),
                         },
                         line,
                     );
@@ -516,6 +520,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 inits.push(FieldInit {
                     name: String::new(),
                     val: cf,
+                    from_default: false,
+                    expansion_binding: 0,
+                    accessor_owner: None,
                 });
                 if self.lex.token != TType::Comma {
                     break;
@@ -530,7 +537,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.advance();
             }
             let val = self.parse_expr();
-            inits.push(FieldInit { name, val });
+            inits.push(FieldInit {
+                name,
+                val,
+                from_default: false,
+                expansion_binding: 0,
+                accessor_owner: None,
+            });
             if self.lex.token != TType::Comma {
                 break;
             }
