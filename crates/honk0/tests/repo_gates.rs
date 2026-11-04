@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,6 +121,7 @@ fn enforce_acceptance_test_frontmatter_links() {
     let tests_dir = root.join("tests");
     let mut files = Vec::new();
     walk_files(&tests_dir, &mut files);
+    let mut doc_cache: HashMap<String, String> = HashMap::new();
 
     for file in files {
         if file.extension().and_then(|e| e.to_str()) != Some("honk") {
@@ -139,18 +141,97 @@ fn enforce_acceptance_test_frontmatter_links() {
             "{} frontmatter must contain a `spec:` link to docs/design/",
             rel.display()
         );
+        let is_ok = frontmatter.contains("expect: \"ok\"");
+        let is_reject = frontmatter.contains("expect: \"reject\"");
+        let is_helper = frontmatter.contains("expect: \"helper\"");
+        assert!(
+            is_ok || is_reject || is_helper,
+            "{} frontmatter must declare expect: \"ok\", \"reject\", or \"helper\"",
+            rel.display()
+        );
+        if is_ok {
+            assert!(
+                frontmatter.contains("wrong_stdout:")
+                    || frontmatter.contains("wrong_stderr:")
+                    || frontmatter.contains("wrong_exit:"),
+                "{} (`expect: \"ok\"`) must declare a negative oracle control",
+                rel.display()
+            );
+        }
+        if is_reject {
+            for field in ["counterpart:", "phase:", "line:", "column:", "message:"] {
+                assert!(
+                    frontmatter.contains(field),
+                    "{} (`expect: \"reject\"`) missing required field `{field}`",
+                    rel.display()
+                );
+            }
+            let all_lines: Vec<&str> = content.lines().collect();
+            let fm_end_line = frontmatter.lines().count() + 2;
+            let mut line_num: Option<usize> = None;
+            let mut col_num: Option<usize> = None;
+            for line in frontmatter.lines() {
+                if let Some(v) = line.strip_prefix("line: ") {
+                    line_num = v.trim().parse().ok();
+                } else if let Some(v) = line.strip_prefix("column: ") {
+                    col_num = v.trim().parse().ok();
+                } else if let Some(v) = line.strip_prefix("phase: ") {
+                    assert!(
+                        matches!(v.trim(), "\"parse\"" | "\"typecheck\"" | "\"proof\""),
+                        "{} has invalid phase `{v}`",
+                        rel.display()
+                    );
+                }
+            }
+            let ln = line_num.unwrap_or(0);
+            let col = col_num.unwrap_or(0);
+            assert!(
+                ln > fm_end_line && ln <= all_lines.len(),
+                "{} line {ln} out of bounds (frontmatter ends at {fm_end_line}, total {})",
+                rel.display(),
+                all_lines.len()
+            );
+            let target = all_lines[ln - 1];
+            assert!(
+                !target.trim().is_empty() && col >= 1 && col <= target.len() + 1,
+                "{} line {ln} column {col} invalid for target line of len {}",
+                rel.display(),
+                target.len()
+            );
+        }
+        let mut spec_count = 0;
         for line in frontmatter.lines() {
+            if let Some(cp) = line.strip_prefix("counterpart: \"")
+                && let Some(cp_path) = cp.strip_suffix('"')
+            {
+                let cp_text = doc_cache.entry(cp_path.to_string()).or_insert_with(|| {
+                    let full_cp = root.join(cp_path);
+                    assert!(
+                        full_cp.exists(),
+                        "{} cites non-existent counterpart `{cp_path}`",
+                        rel.display()
+                    );
+                    fs::read_to_string(&full_cp).expect("read counterpart")
+                });
+                assert!(
+                    cp_text.contains("expect: \"ok\""),
+                    "{} counterpart `{cp_path}` must have `expect: \"ok\"`",
+                    rel.display()
+                );
+            }
             for part in line.split('"') {
                 if let Some((doc_path, section)) = part.split_once('#')
                     && doc_path.starts_with("docs/design/")
                 {
-                    let full_doc = root.join(doc_path);
-                    assert!(
-                        full_doc.exists(),
-                        "{} cites non-existent spec file `{doc_path}`",
-                        rel.display()
-                    );
-                    let doc_text = fs::read_to_string(&full_doc).expect("read spec file");
+                    let doc_text = doc_cache.entry(doc_path.to_string()).or_insert_with(|| {
+                        let full_doc = root.join(doc_path);
+                        assert!(
+                            full_doc.exists(),
+                            "{} cites non-existent spec file `{doc_path}`",
+                            rel.display()
+                        );
+                        fs::read_to_string(&full_doc).expect("read spec file")
+                    });
                     assert!(
                         doc_text
                             .lines()
@@ -158,8 +239,14 @@ fn enforce_acceptance_test_frontmatter_links() {
                         "{} cites missing heading `{section}` in `{doc_path}`",
                         rel.display()
                     );
+                    spec_count += 1;
                 }
             }
         }
+        assert!(
+            spec_count >= 1,
+            "{} must resolve at least one docs/design/#section link",
+            rel.display()
+        );
     }
 }

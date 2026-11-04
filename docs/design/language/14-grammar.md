@@ -104,8 +104,8 @@ binary     := (precedence climbing; tightest to loosest)
    postfixe:= primary ("(" args ")" trailingblock?
             | "[" sliceargs "]" | "." ident | "as" "!"? type)*
    unary   := ("-" | "!" | "~" | "&") unary | postfixe
-   levels  := * / %  ->  + -  ->  << >>  ->  &  ->  ^  ->  |
-            ->  < <= > >=  ->  == != .== .!=  ->  &&  ->  ||
+   levels  := * / % -> + - -> << >> -> & -> ^ -> |
+            -> < <= > >= -> == != .== .!= -> && -> ||
 primary    := literal | qname | "null" | "self" | "(" expr ")"
             | arraylit | structlit | genericcall
 literal    := intlit | floatlit | strlit | "true" | "false"
@@ -121,18 +121,13 @@ fieldinits := fieldinit ("," fieldinit)* ","?
 fieldinit  := (ident ":")? expr | constfor "{" fieldinits "}"
 ```
 
-### Parsing disambiguation rules
+### Disambiguation
 
-* **Block ambiguities**: struct literals and trailing blocks are forbidden in
-  `if`, `while`, `for`, `match`, and `guard` scrutinees.
+* **Blocks**: struct literals and trailing blocks are forbidden in `if`, `while`, `for`, `match`, and `guard` scrutinees.
 * **Statement endings**: block-ended statements (`}`) need no `;` (§2.3).
-* **Generic call vs `<`**: `f<` commits to type arguments only before `(`, `{`,
-  `.ident {`, or in `const for` iterators (`fields<...>`, `variants<...>`,
-  `types<...>`, §6.5, §7.7); otherwise `<` is comparison.
+* **Type arguments vs `<`**: `f<` commits to `tyargs` only before `(`, `{`, `.ident {`, or in `const for` iterators (`fields<...>`, `variants<...>`, `types<...>`, §6.5, §7.7); otherwise `<` is comparison.
 * **Relative references**: `T&<u8>` tokenizes as `&` `<` in type context only.
 * **Ranges**: `a..b` exists only in `for` headers, slice brackets, and `match` arms.
-* **Function types**: multiple return types in function types require parentheses:
-  `fn(i64) -> (i64, bool)`.
-* **Optionals**: `T&?` normalizes to `T?`; `T??` is a compile error.
-* **Contextual keywords**: `from`, `where`, and `by` remain valid identifiers;
-  `return E from f` is recognized by the identifier following `from`.
+* **Function types**: multiple return types in function types require parentheses: `fn(i64) -> (i64, bool)`.
+* **Optionals**: `T&?` normalizes to `T?`; `T??` is an error.
+* **Contextual keywords**: `from`, `where`, and `by` remain valid identifiers; `return E from f` is recognized by the identifier after `from`.
