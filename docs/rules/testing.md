@@ -1,0 +1,87 @@
+# Testing
+
+## Acceptance
+
+The durable assets are the specification/design (`docs/design/`) and reviewed
+language tests (`tests/`). Implementation follows a ladder of these tests; under
+[the rebuild rule](README.md#rebuild), it can be rewritten freely without rewriting
+the language to match it.
+
+| Directory | Role |
+|---|---|
+| `docs/design/`, `docs/rules/` | Durable language, effect, proof, target, and repository contracts |
+| `tests/` | Durable Honk inputs, handwritten oracles, negative controls, and rejection diagnostics |
+| `crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/` | Replaceable implementation and library code (<= 750 LOC per file) |
+
+Compiler code, internal APIs, and component checks are replaceable; acceptance behavior
+survives their rewrites. Retain useful checks or replace their evidence, moving
+behavioral regressions into the end-to-end corpus. Old unit tests are not an
+implementation contract.
+
+An acceptance case is a `.honk` file under `tests/` whose frontmatter
+([base language §2.1](../design/02-base-language.md#21-syntax-frontmatter-and-lexical-rules))
+links it to the specification sections it tests and states its oracle:
+
+```honk
+---
+spec: ["docs/design/02-base-language.md#2.1"]
+expect: "ok"
+stdout: """
+    42
+    """
+wrong_stdout: """
+    41
+    """
+---
+```
+
+Both `honk0 test` and `honkc test` implement the acceptance runner directly,
+passing each test case through the compiler, executing positive cases
+in-process via `libtcc` (`--jit`) or through emitted C99 and the native
+toolchain, and checking that every `spec` entry resolves to a heading in
+`docs/design/`. The contract is compilation acceptance or rejection and
+native exit status, stdout, stderr, and declared file effects. ASTs,
+generated C text, internal tables, and checker phases are not rewrite
+contracts.
+
+## Growing the corpus and rebuilding
+
+Every fix starts with a failing example, before implementation changes. Write
+a small source case and its intended frontmatter oracle, run it against the
+unchanged implementation, and observe the failure.
+
+Then rewrite the smallest subsystem that owns the problem, make that same
+example pass, and run the existing acceptance suite. A series of partial
+rewrites is the normal way forward: implementation, internal interfaces,
+representations, and unit tests are ephemeral. Replace a representation that
+causes repeated exceptions or duplicated work rather than preserving it with
+another patch. Keep every implementation file within the 750 LOC cap by simplifying
+first and splitting along clean module boundaries when needed. Write expectations
+from the language specification, never by blessing current compiler output.
+
+Every new success case has a meaningful negative oracle control (`wrong_stdout`,
+`wrong_stderr`, or `wrong_exit`) in its frontmatter. Capture the native or JIT
+run once; compare that capture with the correct expectation and the wrong one.
+Correct comparison must succeed and wrong comparison must fail.
+
+Rejection tests (`expect: "reject"`) declare `counterpart` (a valid neighbor test)
+along with `phase`, `line`, `column`, and `message` in frontmatter, requiring the
+valid counterpart to compile and the invalid input to exit 1 with an appropriate
+diagnostic and no partial C output emitted. Proof-only rejection tests use
+`phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
+phases and `honkc test` enforces.
+
+## Compiler stages
+
+Progress is measured deterministically across three stages:
+
+1. **`honk0`**: `cargo run --bin honk0 -- test` runs the acceptance suite through `honk0`
+   (with proof syntax parsed and erased under `--admit`).
+2. **`honkc0` (stage 1)**: `cargo run --bin honk0 -- build honkc/main.honk -o build/honkc0`
+   builds the Honk compiler from source, and `build/honkc0 test` runs the acceptance and
+   proof suites.
+3. **`honkc` fixed point (stages 2 and 3)**: `build/honkc0 build honkc/main.honk -o build/honkc`
+   and `build/honkc build honkc/main.honk -o build/honkc_stage3` must emit byte-identical C
+   and DAG-shared Lean kernel proof artifacts, verified by both `honkc` and `crates/lean-kernel`.
+
+Target under one second for the built acceptance workload via in-process `libtcc` JIT.

@@ -1,0 +1,165 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !dir.exists() {
+        return;
+    }
+    let entries = fs::read_dir(dir).expect("read_dir");
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            walk_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn enforce_doc_size_caps() {
+    let root = repo_root();
+    let docs_dir = root.join("docs");
+    let mut files = Vec::new();
+    walk_files(&docs_dir, &mut files);
+
+    for file in files {
+        let bytes = fs::metadata(&file).expect("metadata").len();
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        let is_design = rel.starts_with(Path::new("docs").join("design"));
+        let limit = if is_design { 7 * 1024 } else { 10 * 1024 };
+        assert!(
+            bytes <= limit,
+            "{} is {} bytes, exceeding cap of {} bytes",
+            rel.display(),
+            bytes,
+            limit
+        );
+    }
+}
+
+#[test]
+fn enforce_impl_loc_and_module_hygiene() {
+    let root = repo_root();
+    let impl_dirs = ["crates", "honkc", "stdlib"];
+    let mut files = Vec::new();
+    for d in impl_dirs {
+        walk_files(&root.join(d), &mut files);
+    }
+
+    for file in files {
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !matches!(ext, "rs" | "honk" | "c" | "h") {
+            continue;
+        }
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        assert!(
+            !stem.contains("_part"),
+            "{} uses banned numbered shard filename",
+            rel.display()
+        );
+        let content = fs::read_to_string(&file).expect("read source file");
+        let lines = content.lines().count();
+        assert!(
+            lines <= 750,
+            "{} has {} lines, exceeding cap of 750 LOC",
+            rel.display(),
+            lines
+        );
+        if matches!(ext, "c" | "h") {
+            assert!(
+                !content.contains(".inc\"") && !content.contains(".c\""),
+                "{} uses banned C .inc/.c #include stitching",
+                rel.display()
+            );
+        }
+        if ext == "rs" && !rel.ends_with("repo_gates.rs") {
+            for banned in [
+                "#[path",
+                "#![path",
+                "include!(",
+                "include_str!(",
+                "include_bytes!(",
+                "#[allow(",
+                "#![allow(",
+            ] {
+                assert!(
+                    !content.contains(banned),
+                    "{} uses banned construct `{banned}`",
+                    rel.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn enforce_rustfmt_clean() {
+    let status = Command::new("cargo")
+        .args(["fmt", "--all", "--", "--check"])
+        .current_dir(repo_root())
+        .status()
+        .expect("run cargo fmt");
+    assert!(status.success(), "cargo fmt --all -- --check failed");
+}
+
+#[test]
+fn enforce_acceptance_test_frontmatter_links() {
+    let root = repo_root();
+    let tests_dir = root.join("tests");
+    let mut files = Vec::new();
+    walk_files(&tests_dir, &mut files);
+
+    for file in files {
+        if file.extension().and_then(|e| e.to_str()) != Some("honk") {
+            continue;
+        }
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        let content = fs::read_to_string(&file).expect("read .honk test");
+        let rest = content
+            .strip_prefix("---\n")
+            .or_else(|| content.strip_prefix("---\r\n"))
+            .unwrap_or_else(|| panic!("{} must open with `---` frontmatter", rel.display()));
+        let (frontmatter, _) = rest
+            .split_once("\n---")
+            .unwrap_or_else(|| panic!("{} has unclosed `---` frontmatter", rel.display()));
+        assert!(
+            frontmatter.contains("spec:"),
+            "{} frontmatter must contain a `spec:` link to docs/design/",
+            rel.display()
+        );
+        for line in frontmatter.lines() {
+            for part in line.split('"') {
+                if let Some((doc_path, section)) = part.split_once('#')
+                    && doc_path.starts_with("docs/design/")
+                {
+                    let full_doc = root.join(doc_path);
+                    assert!(
+                        full_doc.exists(),
+                        "{} cites non-existent spec file `{doc_path}`",
+                        rel.display()
+                    );
+                    let doc_text = fs::read_to_string(&full_doc).expect("read spec file");
+                    assert!(
+                        doc_text
+                            .lines()
+                            .any(|l| l.starts_with('#') && l.contains(section)),
+                        "{} cites missing heading `{section}` in `{doc_path}`",
+                        rel.display()
+                    );
+                }
+            }
+        }
+    }
+}
