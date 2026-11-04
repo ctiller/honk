@@ -1,0 +1,116 @@
+# 10. Compilation model
+
+## 10.1 Whole program, call-graph order
+
+Honk is a closed-world, whole-program compiler. Functions are typechecked and
+specialized in call-graph order (callers before callees). Consequently, argument
+types, reference roots, writability provenances, destination stacks,
+static function values, and effect handlers are always concrete. Mutually
+recursive cycles form the sole annotated exception (`recursive fn`, §7.8).
+
+## 10.2 Monomorphization
+
+Each function is compiled once per unique tuple:
+```text
+(argument types, reference roots, writability provenances,
+ destination/target stacks and request kinds,
+ static function values, effect handlers)
+```
+Free variables of nested functions are treated as hidden parameters (§7.5).
+
+Inside each specialization, reference roots and assigned stack indices are
+compile-time constants. Array pushes compile to direct pointer bumps of
+statically known globals. Where code-size reduction is desired, the compiler
+may pass hidden runtime stack indices to share a single generated body across
+compatible contexts (§4.3, §7.4).
+
+## 10.3 Stack assignment
+
+Stack assignment uses a deterministic whole-program algorithm:
+
+1. **Traversal**: traverse specializations depth-first starting from `main` and
+   global initializers.
+2. **Environment**: each specialization maintains a compile-time stack
+   environment containing the watermark of stack indices in use on entry and a
+   mapping from active nonfixed locals, by-value parameters, and in-flight
+   returns to stack indices.
+3. **Allocation and reuse**: assign each newly live resizable container and
+   data-stack-resident variable value the lowest index currently unused.
+   Indices are released upon lexical scope exit, enabling sequential reuse
+   across sibling scopes and scratch buffers inside recursive cycles (§7.8).
+4. **Returns**: pending nonfixed return destinations remain in the active set
+   from the call site until consumed, guaranteeing safety across `return from`
+   unwinding (§7.9).
+5. **Stack count**: $N$ equals the maximum index reached anywhere plus one.
+   Worker thread programs compute $N'$ via the same algorithm (§11.2).
+
+### Frame layouts and large locals
+
+Fixed-size locals live in CPU registers or on the native stack. The C backend
+places fixed locals and temporaries larger than 4,096 bytes onto data stacks
+using scope watermarks, preventing native call stack exhaustion while
+preserving value semantics. Within functions in a recursive cycle (§7.8),
+large fixed locals remain on the native stack to avoid requiring per-activation
+data stacks.
+
+Variable-class locals live on data stacks (or native frames via stack
+allocation where proved safe). Resizable frame objects (§13.2) retain their
+fixed prefix and tail header in the native frame while storing resizable
+elements on the data stack.
+
+## 10.4 Runtime environment
+
+At process startup, the runtime reserves $N$ virtual address regions (several
+gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
+guard pages or kernel fault handlers. A global virtual-address budget (such as
+32 TB) bounds the maximum number of concurrent worker threads (§11.2).
+Targets lacking address-space reservation fall back to index-based references
+and checked bounds.
+
+### The 48-bit size limit
+
+A data stack reserves at most $2^{48}$ bytes. In every conforming implementation:
+* No single value exceeds $2^{48}$ bytes.
+* No array exceeds $2^{48}$ elements.
+* Lengths, capacities, indices, and byte offsets fall in $[0, 2^{48}]$;
+  `.len` and `.cap` are non-negative by construction.
+
+This provides three key invariants:
+* **Overflow-free arithmetic**: calculations such as `len - 1`, `i + 1`,
+  `len * 2`, and `i * sizeof(T)` cannot overflow 64-bit signed integers.
+* **Signed defaults**: `.len` returns `i64` (§3.1) without losing usable
+  range or triggering unsigned wraparound in differences.
+* **Type-level non-negativity**: loop ranges and mixed-sign comparisons are
+  valid without ad-hoc dynamic checks (§6.1).
+
+Target representation and calling conventions follow §13.
+
+## 10.5 Bounds-check elimination
+
+The bounds and capacity checks required by §9.3 (`Check::index`, `Check::range`,
+and `Check::capacity`) are elided wherever the compiler proves they cannot fail.
+Bounds-check elimination runs after optimization on each specialization and is
+required to be sound: any check not proved redundant remains in the emitted
+code. In `checkfree` functions (§7.14), eliminating all bounds and capacity
+checks is mandatory for successful compilation.
+
+The analysis leverages:
+* **Index types**: values of `I in a` are statically bounded by `a.len`
+  because `a` never shrinks (§3.11). An index of `a` used on `b` requires only
+  proving `a.len <= b.len`.
+* **Type disjointness**: array mutations through references affect only
+  arrays of the matching type.
+* **Monotonicity**: grow-only arrays (`[>..]`) shrink only via explicit `pop`,
+  `pop_n`, `resize`, or `clear` (§5.1); intervening `push` operations preserve
+  prior lower bounds.
+* **Static roots**: references carry static roots per specialization (§9.2);
+  callees without paths to a container cannot modify its length.
+* **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time
+  constants.
+* **Total operations**: Euclidean modulo (`%`) and completed `pop`/`pop_n`
+  operations introduce known non-negative and upper-bound relations.
+
+Whole-program compilation propagates facts across calls: call sites pass the
+meet of proved arguments to non-inlined callees. Callee effects are summarized
+via call-graph fixpoint analysis, ensuring calls invalidate only relations
+pertaining to reachable, mutable containers.

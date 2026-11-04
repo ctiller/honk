@@ -19,12 +19,12 @@ behavioral regressions into the end-to-end corpus. Old unit tests are not an
 implementation contract.
 
 An acceptance case is a `.honk` file under `tests/` whose frontmatter
-([base language §2.1](../design/02-base-language.md#21-syntax-frontmatter-and-lexical-rules))
+([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
 links it to the specification sections it tests and states its oracle:
 
 ```honk
 ---
-spec: ["docs/design/02-base-language.md#2.1"]
+spec: ["docs/design/language/02-lexical-structure.md#2.1"]
 expect: "ok"
 stdout: """
     42

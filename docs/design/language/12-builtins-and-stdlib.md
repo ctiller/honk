@@ -1,0 +1,69 @@
+# 12. Builtins and the standard library
+
+## Built-in functions
+
+The language defines the following built-in functions:
+
+| Function | Signature / Operation | Semantics |
+|---|---|---|
+| `print` | `print(a, b, ...)` | Emits argument text and a trailing newline to standard output (§3.7). |
+| `str` | `str(a, b, ...) -> u8[>..]` | Emits argument text formatted as a fresh string in destination storage (§3.7). |
+| `format` | `format(out, a, b, ...)` | Appends formatted argument text to `out`, any growable `u8` array (§3.7). |
+| `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
+| `abort` | `abort(msg: const u8[:])` | Prints diagnostic message and terminates execution without unwinding (§9.3). |
+| `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |
+| `copy` | `copy(x: T) -> T` | Produces an independent value copy of `x` (§4.1). |
+| `default` | `default<T>() -> T` | Returns the default value of fixed type `T`, applying declared field defaults recursively (§4.2). |
+| `hardware_threads` | `hardware_threads() -> i64` | Sizing recommendation bounded by data-stack address reservations (§11.2). |
+| `thread_spawn` | `thread_spawn(w, args...) -> i64` | Launches a concurrent worker thread program (§11.2). |
+| `thread_spawn_contained` | `thread_spawn_contained(w, args...) -> i64` | Launches an isolated worker that catches internal aborts (§11.2). |
+| `thread_wait` | `thread_wait(id) -> bool` | Blocks until worker `id` terminates (§11.2). |
+| `thread_wait` | `thread_wait(id, msg) -> bool` | Waits for worker `id` and retrieves abort diagnostic into `msg` (§11.2). |
+| `qput` | `qput(v: T) -> bool` | Enqueues a message into $T$'s typed queue without blocking (§11.2). |
+| `qget` | `qget<T>() -> T` | Blocks until dequeuing a message from $T$'s queue (§11.2). |
+| `qget` | `qget<T>(ms: i64) -> T, bool` | Timed dequeue waiting up to `ms` milliseconds (§11.2). |
+| `qpoll` | `qpoll<T>() -> T, bool` | Non-blocking poll on $T$'s queue (§11.2). |
+| `qlimit` | `qlimit<T>(n: i64)` | Sets maximum message limit for $T$'s queue (§11.2). |
+| `to_bytes` | `to_bytes(a) -> u8[>..]` | Serializes array `a` into a canonical binary image (§3.9). |
+| `to_bytes` | `to_bytes(a, out)` | Appends serialized image of `a` into growable byte array `out`. |
+| `bytes_of` | `bytes_of(a) -> const u8[:]` | Read-only byte view directly exposing the element region of `a` (§3.9, §9.5). |
+| `from_bytes` | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | Validates binary image `b` and constructs a verified container (§9.4). |
+| `embed_file` | `embed_file(path) -> const u8[:]` | Embeds external file contents into static read-only data. |
+
+## Array members
+
+Array types provide members invocable as methods via UFCS (`a.push(v)`):
+
+| Member | Applicable Types | Semantics |
+|---|---|---|
+| `.len` | All array kinds and slices | Element count (`i64`, non-negative) (§3.3). |
+| `.cap` | Limited arrays (`T[..k]`, `T[..]`) | Maximum element capacity (`i64`) (§3.3). |
+| `.push` | `T[..k]`, `T[..]`, `T[>..]`, `T[>..<]` | Constructs one element at the end and returns `T&` (§3.3). |
+| `.append` | `T[..k]`, `T[..]`, `T[>..]`, `T[>..<]` | Appends all elements from a source array or slice (§3.3). |
+| `.pop` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Pops and returns the last element (§3.3, §5.1). |
+| `.pop_n` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Removes `n` elements from the end (§3.3, §5.1). |
+| `.resize` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Resizes array to length `n`, filling growth with `v` (§3.3). |
+| `.clear` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Shrinks length to zero (§3.3, §5.1). |
+| `.index_of` | Fixed, limited, and resizables | Returns index of element referenced by `r` (`i64`) (§3.3). |
+| `.range_index` | Contained slices | Returns starting index of slice within base array (§3.3). |
+| `.check_length` | Resizables with fixed elements | Validates requested capacity without allocating (§3.3). |
+| `.move_from` | Slices with fixed elements | Checked equal-length copy safe for overlapping memory (§3.3). |
+
+## Serialization validation
+
+`from_bytes` enforces strict validation before exposing data to Honk:
+* Prefix byte length must match exactly the remaining input slice.
+* Element counts, field lengths, and discriminant tags must be in range.
+* Booleans must be encoded strictly as `0` or `1`.
+* Varints must use canonical ULEB128 encodings without redundant zero bytes.
+* Self-relative references must resolve to element starts within the payload.
+
+Validation failure returns an empty container and `false`, preventing
+unverified pointers or partial structures from escaping. Success constructs an
+independently owned copy.
+
+## Standard library
+
+Additional functionality resides in modules under `stdlib/` imported via
+`import` (§11.1). Mathematical vectors and matrices reside in `vec`; operating
+system and math library calls bind via `extern fn` (§7.10).
