@@ -1,0 +1,490 @@
+namespace regex;
+import std;
+import dictionary;
+
+// --- analysis --------------------------------------------------------------------
+
+// The bytes each of a match's leading positions can hold: element j is the
+// set of bytes at offset j, for every offset a match always reaches (up to
+// MAX_PREFIX of them). Empty when the empty string matches.
+fn prefix_sets(prog: Inst[:], sets: (bool[256])[:], entry: i32) -> (bool[256])[>..] {
+    var out:   (bool[256])[>..] = [];
+    var front: i32[>..]         = []; // the Byte instructions a thread can be at
+    var next:  i32[>..]         = [];
+    var seen:  i32[>..]         = [];
+    seen.resize(prog.len, -1);
+    var round: i32       = 0;
+    var stack: i32[>..<] = [];
+
+    // Adds the Byte instructions pc leads to without consuming a byte to
+    // `next`; true if it can reach a match that way.
+    fn reach(pc0: i32) -> bool {
+        var matched = false;
+        stack.push(pc0);
+        while stack.len > 0 {
+            let pc = stack.pop();
+            if seen[pc] == round { continue; }
+            seen[pc] = round;
+            match prog[pc] {
+                Byte => next.push(pc),
+                Split sp => { stack.push(sp.second); stack.push(sp.first); },
+                Save sv => stack.push(sv.next),
+                Match => { matched = true; },
+            }
+        }
+        return matched;
+    }
+
+    if reach(entry) { return out; }
+    while out.len < MAX_PREFIX {
+        front.clear();
+        front.append(next);
+        next.clear();
+        round++;
+        var s: bool[256] = [false; 256];
+        var matched = false;
+        for pc in front {
+            match prog[pc] {
+                Byte b => {
+                    for c in 256 { if sets[b.set][c] { s[c] = true; } }
+                    if reach(b.next) { matched = true; }
+                },
+                _ => {},
+            }
+        }
+        out.push(s);
+        if matched { break; }
+    }
+    return out;
+}
+
+// A rough share, in percent, of a byte in typical text, prose, code and
+// data alike: the digits rank with the letters, as in the byte-frequency
+// table the regex crate picks its prefilter bytes by.
+fn frequency(b: u8) -> f64 {
+    if b == ' ' { return 15.0; }
+    if b >= 'a' && b <= 'z' { return if position("etaoinsrhl", b) >= 0 { 5.0 } else { 1.0 }; }
+    if b >= '0' && b <= '9' { return 2.0; }
+    if b >= 'A' && b <= 'Z' { return 0.5; }
+    if b == '\n' || position(""".,-/:;"'()=_""", b) >= 0 { return 1.0; }
+    if b > ' ' && b < 0x7f { return 0.2; }
+    return 0.05;
+}
+
+// The prefix test for these prefix sets: the pair of positions, or the one
+// position, whose bytes are rarest by `frequency`, and the share of
+// positions it is expected to let through.
+fn choose_filter(prefix: (bool[256])[:]) -> Prefilter, f64 {
+    var share: f64[>..] = [];
+    for &s in prefix {
+        var f = 0.0;
+        for b in 256 { if s[b] { f += frequency(b as u8); } }
+        share.push(f / 100.0);
+    }
+    var best = 1.0;
+    var at1 = 0;
+    var at2 = 0;
+    for j in prefix.len {
+        for k in j..prefix.len {
+            let p = if j == k { share[j] } else { share[j] * share[k] };
+            if p < best { best = p; at1 = j; at2 = k; }
+        }
+    }
+    guard prefix.len > 0 else {
+        let none = byte_set([false; 256]);
+        return Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none }, 1.0;
+    }
+    return Prefilter { len: prefix.len, at1: at1, at2: at2, set1: byte_set(prefix[at1]),
+                       set2: byte_set(prefix[at2]) }, best;
+}
+
+// The byte classes of a program's sets: two bytes share a class when every
+// set treats them alike, so a DFA needs a column per class rather than per
+// byte. Classes are numbered in the order of their first byte.
+fn byte_classes(sets: (bool[256])[:]) -> u8[256] {
+    var classes: u8[256] = [0; 256];
+    for &s in sets {
+        var split: i32[512] = [-1; 512];    // (class, in s) -> refined class
+        var n:     i32      = 0;
+        for b in 256 {
+            let k = classes[b] as i64 * 2 + (if s[b] { 1 } else { 0 });
+            if split[k] < 0 { split[k] = n; n++; }
+            classes[b] = split[k] as u8;
+        }
+    }
+    return classes;
+}
+
+// --- the DFAs ----------------------------------------------------------------------
+
+// The DFA of a program, by subset construction. A state is the
+// priority-ordered list of the Byte instructions its threads wait at, and
+// whether a thread has matched. With `leftmost` the list ends at the first
+// match, which drops every thread of lower priority, as leftmost-first
+// semantics wants; without it every thread runs on, so that the reverse DFA
+// sees each place a match can start. `skip_start` makes the start state
+// special, for a search that hands it to a skip loop. A DFA that would be too
+// large to build sets `too_big` and comes back empty.
+fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i32,
+             leftmost: bool, skip_start: bool, too_big: bool&) -> Dfa {
+    var reps: u8[>..] = [];         // the first byte of each class
+    for b in 256 { if classes[b] == reps.len { reps.push(b as u8); } }
+    let stride = reps.len;
+
+    var lists:    i32[>..]  = [];   // every state's instructions, back to back
+    var bounds:   i64[>..]  = [0];  // state k's are lists[bounds[k]..bounds[k + 1]]
+    var matching: bool[>..] = [];
+    var keys:     u8[>..]   = [];   // the same lists, encoded as dictionary keys
+    var index = dictionary<const u8[:], i32> {};
+    var trans: i32[>..] = [];       // by state index, stride entries per state
+
+    var list: i32[>..] = [];        // the state being made
+    var matched = false;
+    var probe: u8[>..]  = [];
+    var seen:  i32[>..] = [];
+    seen.resize(prog.len, -1);
+    var round: i32       = 0;
+    var stack: i32[>..<] = [];
+
+    // Adds the threads pc leads to without consuming a byte, in priority
+    // order; true if a match cut the list short.
+    fn follow(pc0: i32) -> bool {
+        stack.push(pc0);
+        while stack.len > 0 {
+            let pc = stack.pop();
+            if seen[pc] == round { continue; }
+            seen[pc] = round;
+            match prog[pc] {
+                Byte => list.push(pc),
+                Split sp => { stack.push(sp.second); stack.push(sp.first); },
+                Save sv => stack.push(sv.next),
+                Match => {
+                    matched = true;
+                    if leftmost { stack.clear(); return true; }
+                },
+            }
+        }
+        return false;
+    }
+
+    // The state for `list` and `matched`, made if it is new.
+    fn intern() -> i32 {
+        probe.clear();
+        for pc in list { format_uleb(probe, pc); }
+        probe.push(if matched { 1 } else { 0 });
+        let known = index.get(probe);
+        if known { return known; }
+        let id = matching.len as i32;
+        let k = keys.len;
+        keys.append(probe);
+        index.insert(keys[k..], id);
+        lists.append(list);
+        bounds.push(lists.len);
+        matching.push(matched);
+        guard matching.len <= MAX_STATES && lists.len * stride <= MAX_WORK else {
+            too_big = true;
+            return Dfa { start: 0, match_end: 1, special: 1, trans: [0] } from build_dfa;
+        }
+        return id;
+    }
+
+    fn begin() {
+        list.clear();
+        matched = false;
+        round++;
+    }
+
+    begin();
+    intern();                       // 0: the dead state, with no threads
+    begin();
+    follow(start_pc);
+    let start = intern();
+    var k = 0;
+    while k < matching.len {
+        for c in stride {
+            begin();
+            for at in bounds[k]..bounds[k + 1] {
+                match prog[lists[at]] {
+                    Byte b => if sets[b.set][reps[c]] && follow(b.next) { break; },
+                    _ => {},
+                }
+            }
+            trans.push(intern());
+        }
+        k++;
+    }
+
+    // Renumbered: the dead state, the match states, the start state if it
+    // is special, then the rest.
+    var order: i32[>..] = [0];
+    for s in 1..matching.len { if matching[s] { order.push(s as i32); } }
+    let match_end = order.len;
+    let start_special = skip_start && !matching[start];
+    if start_special { order.push(start); }
+    let special = order.len;
+    for s in 1..matching.len {
+        if !matching[s] && !(start_special && s == start) { order.push(s as i32); }
+    }
+    var number: i32[>..] = [];
+    number.resize(order.len, 0);
+    for old, new in order { number[old] = new as i32; }
+    let width = stride as i32;
+    var table: i32[>..] = [];
+    for old in order {
+        for c in stride { table.push(number[trans[old * stride + c]] * width); }
+    }
+    return Dfa {
+        start:     number[start] * width,
+        match_end: match_end as i32 * width,
+        special:   special as i32 * width,
+        trans:     copy(table),
+    };
+}
+
+// --- searching ----------------------------------------------------------------------
+
+// The prefix test's next position at or after i where a match can start;
+// text.len if there is none.
+fn skip_prefix(f: Prefilter&, text: u8[:], i: i64) -> i64 {
+    let fits = text.len - f.len + 1;    // the positions a match fits at
+    assert(i >= 0);
+    guard i < fits else { return text.len; }
+    // The first position from i on whose bytes at1 and at2 on pass the tests.
+    let p = if f.at1 == f.at2 { find_any(text[i + f.at1..fits + f.at1], f.set1) }
+            else { find_pair(text[i + f.at1..fits + f.at2], f.set1, f.at2 - f.at1, f.set2) };
+    return if p >= 0 { i + p } else { text.len };
+}
+
+// The inner byte's next position at or after i where a match can start:
+// where the part before an inner byte starts, found by running its reverse
+// DFA back from the byte, no further than i or than the inner byte before.
+fn skip_inner(re: Regex&, text: u8[:], i: i64) -> i64 {
+    assert(i >= 0);
+    var lo = i;
+    var q = i;
+    while q < text.len {
+        let k = find_any(text[q..], re.inner);
+        if k < 0 { break; }
+        q += k;
+        let s = scan_back(re, re.before, text, lo, q);
+        if s >= 0 { return s; }
+        q++;
+        lo = q;
+    }
+    return text.len;
+}
+
+// Where the search goes on when the forward DFA is in its start state at
+// i, which no match starts before: the first position a match can start at.
+fn resume(re: Regex&, text: u8[:], i: i64) -> i64 {
+    match re.skip {
+        Prefix => skip_prefix(re.filter, text, i),
+        Inner => skip_inner(re, text, i),
+        Scan => i,
+    }
+}
+
+// The end of the leftmost-first match that starts at or after `at`, or -1.
+fn find_end(re: Regex&, text: u8[:], at: i64) -> i64 {
+    let trans = re.fwd.trans;
+    let start = re.fwd.start;
+    let special = re.fwd.special;
+    var s = start;
+    var last: i64 = -1;
+    if re.nullable { last = at; }
+    var i = resume(re, text, at);
+    while i < text.len {
+        s = trans[s + re.classes[text[i]]];
+        i++;
+        if s < special {
+            if s >= re.fwd.match_end {
+                // back at the start: no thread is alive but the search's own
+                i = resume(re, text, i);
+            } else if s == 0 {
+                return last;
+            } else {
+                last = i;
+            }
+        }
+    }
+    return last;
+}
+
+// Where the reverse DFA d, run back from `end` no further than `lo`, last
+// matches: the leftmost start of a match of its pattern that ends at
+// `end`; -1 if there is none.
+fn scan_back(re: Regex&, d: Dfa&, text: u8[:], lo: i64, end: i64) -> i64 {
+    let trans = d.trans;
+    let match_end = d.match_end;
+    var s = d.start;
+    var first: i64 = -1;
+    if s < match_end { first = end; }
+    assert(lo >= 0 && end <= text.len);
+    var i = end;
+    while i > lo {
+        s = trans[s + re.classes[text[i - 1]]];
+        i--;
+        if s < match_end {
+            if s == 0 { break; }
+            first = i;
+        }
+    }
+    return first;
+}
+
+// Where the match that ends at `end`, and starts at or after `at`, starts.
+fn find_start(re: Regex&, text: u8[:], at: i64, end: i64) -> i64 { scan_back(re, re.rev, text, at, end) }
+
+// The leftmost-first match: where it starts and where it ends; -1, -1 if
+// there is none.
+fn find(re: Regex&, text: u8[:]) -> i64, i64 {
+    let e = find_end(re, text, 0);
+    if e < 0 { return -1, -1; }
+    return find_start(re, text, 0, e), e;
+}
+
+// Whether text holds a match, as the crate's is_match: the reverse DFA,
+// which finds where a match starts, is not run.
+fn matches(re: Regex&, text: u8[:]) -> bool { find_end(re, text, 0) >= 0 }
+
+// F(start, end) for every match, left to right, as the regex crate's
+// find_iter yields them: no two overlap, and no empty match comes where the
+// previous match ended.
+fn each_match<F>(re: Regex&, text: u8[:]) {
+    var at = 0;
+    var last_end = -1;
+    while at <= text.len {
+        var e = find_end(re, text, at);
+        if e < 0 { break; }
+        var s = find_start(re, text, at, e);
+        if s == e && e == last_end {
+            if at == text.len { break; }
+            e = find_end(re, text, at + 1);
+            if e < 0 { break; }
+            s = find_start(re, text, at + 1, e);
+        }
+        F(s, e);
+        at = e;
+        last_end = e;
+    }
+}
+
+// The number of matches: what find_iter(text).count() counts. A match that
+// cannot be empty is counted from its end alone, as the crate's count()
+// does: only a match's start takes the reverse DFA.
+fn count(re: Regex&, text: u8[:]) -> i64 {
+    var n = 0;
+    if re.nullable {
+        each_match(re, text) { s, e => n++; };
+        return n;
+    }
+    var at = 0;
+    loop {
+        let e = find_end(re, text, at);
+        if e < 0 { break; }
+        n++;
+        at = e;
+    }
+    return n;
+}
+
+// --- capture groups --------------------------------------------------------------------
+
+// The capture groups of a match: group k spans slots[2k]..slots[2k + 1] of
+// the text, or both are -1 if it took no part in the match. Group 0 is the
+// match, and the others are numbered by their opening parentheses.
+struct Captures { text: const u8[:], slots: const i64[:] }
+
+// Group k's text; empty if the group took no part in the match.
+fn group(c: Captures, k: i64) -> const u8[:] {
+    let s = c.slots[2 * k];
+    if s < 0 { return c.text[0..0]; }
+    return c.text[s..c.slots[2 * k + 1]];
+}
+
+// A step of the backtracking search: a thread to explore, or a capture slot
+// to restore when the search backs out of the thread that set it.
+enum Frame { Explore { pc: i32, at: i64 }, Restore { slot: i32, old: i64 } }
+
+// The capture slots of the leftmost-first match [start, end), by
+// backtracking over the program from `start` in priority order: the first
+// thread to reach the match instruction is the one the match took. Each
+// (instruction, position) pair is explored once at most, which `visited`,
+// the caller's scratch, records.
+fn backtrack(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: bool[>..]&) {
+    let prog = re.prog;
+    let sets = re.sets;
+    let width = end - start + 1;
+    let need = prog.len * width;
+    if visited.len < need { visited.resize(need, false); }
+    fill(visited[..need], false);
+    var stack: Frame[>..<] = [];
+    fill(slots, -1);
+    stack.push(Frame.Explore { pc: re.entry, at: start });
+    while stack.len > 0 {
+        match stack.pop() {
+            Restore r => { slots[r.slot] = r.old; },
+            Explore x => {
+                var pc = x.pc;
+                var i = x.at;
+                loop {
+                    let k = pc * width + (i - start);
+                    if visited[k] { break; }
+                    visited[k] = true;
+                    match prog[pc] {
+                        Byte b => {
+                            guard i < end && sets[b.set][text[i]] else { break; }
+                            pc = b.next;
+                            i++;
+                        },
+                        Split sp => {
+                            stack.push(Frame.Explore { pc: sp.second, at: i });
+                            pc = sp.first;
+                        },
+                        Save sv => {
+                            stack.push(Frame.Restore { slot: sv.slot, old: slots[sv.slot] });
+                            slots[sv.slot] = i;
+                            pc = sv.next;
+                        },
+                        Match => { return; },
+                    }
+                }
+            },
+        }
+    }
+}
+
+// The capture slots of the match [start, end): from the groups' places
+// where every group has a fixed one, and by backtracking where not.
+fn captures(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: bool[>..]&) {
+    guard re.placed else { backtrack(re, text, start, end, slots, visited); return; }
+    for &p, k in re.places {
+        slots[2 * k] = if p.start_back { end - p.start } else { start + p.start };
+        slots[2 * k + 1] = if p.end_back { end - p.end } else { start + p.end };
+    }
+}
+
+// F(captures) for every match each_match finds, as the crate's
+// captures_iter yields them. The slots are reused from match to match.
+fn each_captures<F>(re: Regex&, text: u8[:]) {
+    var slots: i64[>..] = [];
+    slots.resize(2 * re.groups, -1);
+    var visited: bool[>..] = [];
+    each_match(re, text) { s, e =>
+        captures(re, text, s, e, slots, visited);
+        F(Captures { text: text, slots: slots });
+    };
+}
+
+// Appends text to out with every match replaced by F(captures), as the
+// crate's replace_all with a closure: the text between matches stays as it
+// is.
+fn format_replaced<F>(out: u8[>..]&, re: Regex&, text: u8[:]) {
+    var last = 0;
+    each_captures(re, text) { caps =>
+        out.append(text[last..caps.slots[0]]);
+        out.append(F(caps));
+        last = caps.slots[1];
+    };
+    out.append(text[last..]);
+}

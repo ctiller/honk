@@ -3,7 +3,8 @@
 ## 6.1 `honk0` (Rust bootstrap compiler)
 
 `crates/honk0` compiles the language needed to run the acceptance suite
-under `--admit` and to build `honkc`:
+under `--admit` and to build `honkc` (using `chumsky`, `miette`, and other
+Rust crates as appropriate):
 
 1. **`lexer` and `parser`**: parse core language, effect declarations and
    handlers, and proof syntax.

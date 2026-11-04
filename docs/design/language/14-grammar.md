@@ -130,4 +130,4 @@ fieldinit  := (ident ":")? expr | constfor "{" fieldinits "}"
 * **Ranges**: `a..b` exists only in `for` headers, slice brackets, and `match` arms.
 * **Function types**: multiple return types in function types require parentheses: `fn(i64) -> (i64, bool)`.
 * **Optionals**: `T&?` normalizes to `T?`; `T??` is an error.
-* **Contextual keywords**: `from`, `where`, and `by` remain valid identifiers; `return E from f` is recognized by the identifier after `from`.
+* **Contextual keywords**: `from`, `where`, `by`, `effect`, `handler`, and `with` remain valid identifiers outside their syntactic forms; `return E from f` is recognized by the identifier after `from`.

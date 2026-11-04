@@ -1,0 +1,404 @@
+namespace json;
+import std;
+
+// --- the document tree ----------------------------------------------------------
+
+// A document is one grow-only pool of fixed-size nodes in text order. A
+// node is a link to its next sibling, a link to its first child (null but
+// in a container), its key (empty in an array) and its value. Keys and
+// strings are views of the text they were parsed from, or of the caller's
+// buffer for those that held escapes, so nodes are all one size and nothing
+// is copied into them. Links are 4-byte self-relative offsets.
+struct Node { next: Node&<u32>?, first: Node&<u32>?, key: const u8[:], val: Value }
+
+enum Value {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Num { v: f64 },
+    Str { s: const u8[:] },
+    Arr { count: i64 },
+    Obj { count: i64 },
+}
+
+// A container the parser is inside of: its node, its last child so far and
+// how many it has, and whether it is an object.
+struct Open { node: Node?, last: Node?, count: i64, is_obj: bool }
+
+// parse's result for text that stops being JSON at byte pos.
+fn parse_error(what: const u8[:], pos: i64) -> Node?, u8[>..] { return null, str("json: ", what, " at byte ", pos); }
+
+// Parses text into doc and returns the root, or null and a message naming
+// the byte where the text stops being JSON. Strings with escapes are
+// decoded onto `decoded`. The parse is one loop over the values in text
+// order, with the innermost container in locals and the ones around it on
+// a stack. Each node is linked from its previous sibling, or its parent,
+// as it is pushed.
+fn parse(text: u8[:], doc: Node[>..]&, decoded: u8[>..]&) -> Node?, u8[>..] {
+    var pos = 0;
+    var root:   Node? = null;
+    var parent: Node? = null;       // the innermost container,
+    var last:   Node? = null;       // its last child so far,
+    var count = 0;                  // how many it has,
+    var is_obj = false;             // and whether it is an object
+    var outer: Open[>..<] = [];     // the containers around it, innermost last
+    var member = false;             // whether the value at the cursor has a key
+
+    // The string whose opening quote is at pos: a slice of the text, or of
+    // `decoded` when it holds escapes.
+    fn string() -> const u8[:] {
+        let start = pos + 1;
+        let end, escaped = scan_string(text, start);
+        if end >= 0 {
+            pos = end + 1;
+            if !escaped { return text[start..end]; }
+            let s, ok = decode_string(text, start, end, decoded);
+            if ok { return s; }
+        }
+        return parse_error("bad string", pos) from parse;
+    }
+
+    // An object member's key and its colon.
+    fn member_key() -> const u8[:] {
+        pos = skip_space(text, pos);
+        guard pos < text.len && text[pos] == '"' else { return parse_error("expected a key", pos) from parse; }
+        let k = string();
+        pos = skip_space(text, pos);
+        guard pos < text.len && text[pos] == ':' else { return parse_error("expected ':'", pos) from parse; }
+        pos++;
+        return k;
+    }
+
+    fn word(w: u8[:]) {
+        guard pos + w.len <= text.len && text[pos..pos + w.len] == w else { return parse_error("expected a value", pos) from parse; }
+        pos += w.len;
+    }
+
+    // The value at pos, c its first byte; a container's count is filled in
+    // when it closes.
+    fn value(c: u8) -> Value {
+        if c == '{' { return Value.Obj { count: 0 }; }
+        if c == '[' { return Value.Arr { count: 0 }; }
+        if c == '"' { return Value.Str { s: string() }; }
+        if c == 't' { word("true"); return Value.Bool { v: true }; }
+        if c == 'f' { word("false"); return Value.Bool { v: false }; }
+        if c == 'n' { word("null"); return Value.Null; }
+        let n = scan_number(text, pos);
+        guard n.end > pos else {
+            let what = if c == '-' || ascii::is_digit(c) { "bad number" } else { "expected a value" };
+            return parse_error(what, pos) from parse;
+        }
+        pos = n.end;
+        if n.is_int { return Value.Int { v: n.int }; }
+        return Value.Num { v: n.value };
+    }
+
+    loop {
+        let key = if member { member_key() } else { "" };
+        pos = skip_space(text, pos);
+        guard pos < text.len else { return parse_error("unexpected end of input", pos); }
+        let c = text[pos];
+        let val = value(c);
+        let node .= doc.push(Node { next: null, first: null, key: key, val: val });
+        if last { last.next .= node; } else if parent { parent.first .= node; } else { root .= node; }
+        last .= node;
+        count++;
+        if c == '{' || c == '[' {
+            outer.push(Open { node: parent, last: last, count: count, is_obj: is_obj });
+            parent .= node;
+            last .= null;
+            count = 0;
+            is_obj = c == '{';
+            pos = skip_space(text, pos + 1);
+            if pos >= text.len || text[pos] != (if is_obj { '}' } else { ']' }) {
+                member = is_obj;
+                continue;
+            }
+        } else {
+            pos = skip_space(text, pos);
+        }
+        // Past a value: each close bracket completes the innermost container,
+        // and a comma starts the next value.
+        var more = false;
+        while outer.len > 0 && pos < text.len {
+            let d = text[pos];
+            if d == ',' { pos++; more = true; break; }
+            guard d == (if is_obj { '}' } else { ']' }) else {
+                return parse_error(if is_obj { "expected ',' or '}'" } else { "expected ',' or ']'" }, pos);
+            }
+            pos++;
+            if parent { parent.val = if is_obj { Value.Obj { count: count } } else { Value.Arr { count: count } }; }
+            let o = outer[outer.len - 1];
+            outer.pop();
+            parent .= o.node;
+            last .= o.last;
+            count = o.count;
+            is_obj = o.is_obj;
+            pos = skip_space(text, pos);
+        }
+        if more { member = is_obj; continue; }
+        guard outer.len == 0 else { return parse_error(if is_obj { "unclosed object" } else { "unclosed array" }, pos); }
+        guard pos == text.len else { return parse_error("trailing input", pos); }
+        return root, str("");
+    }
+}
+
+// The first member of object n named key; null if there is none, or if n
+// is no object or null itself, so that lookups chain.
+fn member(n: Node?, key: u8[:]) -> Node? {
+    guard n else { return null; }
+    match n.val {
+        Obj => {},
+        _ => { return null; },
+    }
+    var c = n.first;
+    while c {
+        if c.key == key { return c; }
+        c .= c.next;
+    }
+    return null;
+}
+
+// F(child) for each element of an array or member of an object, in order.
+fn each<F>(n: Node&) {
+    var c = n.first;
+    while c {
+        F(c);
+        c .= c.next;
+    }
+}
+
+// A number's value as an f64; false for anything else.
+fn as_f64(n: Node?) -> f64, bool {
+    guard n else { return 0.0, false; }
+    match n.val {
+        Num x => { return x.v, true; },
+        Int i => { return i.v, true; },
+        _ => { return 0.0, false; },
+    }
+}
+
+// An integer's value; false for anything else, a number with a fraction or
+// an exponent included.
+fn as_i64(n: Node?) -> i64, bool {
+    guard n else { return 0, false; }
+    match n.val {
+        Int i => { return i.v, true; },
+        _ => { return 0, false; },
+    }
+}
+
+fn as_bool(n: Node?) -> bool, bool {
+    guard n else { return false, false; }
+    match n.val {
+        Bool b => { return b.v, true; },
+        _ => { return false, false; },
+    }
+}
+
+// A string's text, a view of the parsed text or of `decoded`; false for
+// anything else.
+fn as_string(n: Node?) -> const u8[:], bool {
+    guard n else { return "", false; }
+    match n.val {
+        Str t => { return t.s, true; },
+        _ => { return "", false; },
+    }
+}
+
+// --- reading into the caller's types --------------------------------------------
+
+// A cursor over JSON text for parsers that map it straight onto their own
+// types: `each_member` and `each_element` walk a container and hand each
+// member or element to a block, which reads it with `read_number`,
+// `read_string` and the rest, or passes it over with `skip`. A read that
+// meets malformed text records what it expected and where, and moves the
+// cursor to the end of the text, so that every read after it fails too and
+// every loop ends: the parser checks once, with `finish`, when it is done.
+struct Reader { text: const u8[:], pos: i64 = 0, error: const u8[:] = "", error_at: i64 = 0 }
+
+fn reader(text: const u8[:]) -> Reader { Reader { text: text, .. } }
+
+fn fail(r: Reader&, what: const u8[:]) {
+    if r.error.len == 0 {
+        r.error = what;
+        r.error_at = r.pos;
+    }
+    r.pos = r.text.len;
+}
+
+// Whether the text was read without an error and holds nothing but white
+// space after what was read; records "trailing input" if it holds more.
+fn finish(r: Reader&) -> bool {
+    if r.error.len > 0 { return false; }
+    peek(r);
+    if r.pos < r.text.len { fail(r, "trailing input"); return false; }
+    return true;
+}
+
+// The error as a message: "json: <what> at byte <n>".
+fn message(r: Reader&) -> u8[>..] { str("json: ", r.error, " at byte ", r.error_at) }
+
+// The next byte that is not white space, not consumed; 0 at the end.
+fn peek(r: Reader&) -> u8 {
+    r.pos = skip_space(r.text, r.pos);
+    return if r.pos < r.text.len { r.text[r.pos] } else { 0 };
+}
+
+fn read_number(r: Reader&) -> f64 {
+    let at = skip_space(r.text, r.pos);
+    let n = scan_number(r.text, at);
+    r.pos = at;
+    if n.end == at { fail(r, "expected a number"); return 0.0; }
+    r.pos = n.end;
+    return n.value;
+}
+
+// A number with neither a fraction nor an exponent that fits an i64.
+fn read_int(r: Reader&) -> i64 {
+    let at = skip_space(r.text, r.pos);
+    let n = scan_number(r.text, at);
+    r.pos = at;
+    if n.end == at || !n.is_int { fail(r, "expected an integer"); return 0; }
+    r.pos = n.end;
+    return n.int;
+}
+
+fn read_bool(r: Reader&) -> bool {
+    let c = peek(r);
+    if c == 't' { word(r, "true"); return r.error.len == 0; }
+    if c == 'f' { word(r, "false"); return false; }
+    fail(r, "expected true or false");
+    return false;
+}
+
+// A string without escapes as a slice of the text; one with escapes is
+// decoded onto `scratch` and returned as a slice of that.
+fn read_string(r: Reader&, scratch: u8[>..]&) -> const u8[:] {
+    if peek(r) != '"' { fail(r, "expected a string"); return ""; }
+    let start = r.pos + 1;
+    let end, escaped = scan_string(r.text, start);
+    if end < 0 { fail(r, "bad string"); return ""; }
+    r.pos = end + 1;
+    if !escaped { return r.text[start..end]; }
+    let s, ok = decode_string(r.text, start, end, scratch);
+    if !ok {
+        r.pos = start - 1;
+        fail(r, "bad escape");
+    }
+    return s;
+}
+
+// F(key) for each member of the object at the cursor; F reads the value.
+// Keys are handed over as written, so one with escapes in it never equals
+// a plain one.
+fn each_member<F>(r: Reader&) {
+    if peek(r) != '{' { fail(r, "expected '{'"); return; }
+    r.pos++;
+    if peek(r) == '}' { r.pos++; return; }
+    loop {
+        if peek(r) != '"' { fail(r, "expected a key"); return; }
+        let start = r.pos + 1;
+        let end, escaped = scan_string(r.text, start);
+        if end < 0 || (escaped && !valid_escapes(r.text, start, end)) { fail(r, "bad string"); return; }
+        r.pos = end + 1;
+        if peek(r) != ':' { fail(r, "expected ':'"); return; }
+        r.pos++;
+        F(r.text[start..end]);
+        let c = peek(r);
+        if c == ',' { r.pos++; continue; }
+        if c == '}' { r.pos++; } else { fail(r, "expected ',' or '}'"); }
+        return;
+    }
+}
+
+// F() for each element of the array at the cursor; F reads the element.
+fn each_element<F>(r: Reader&) {
+    if peek(r) != '[' { fail(r, "expected '['"); return; }
+    r.pos++;
+    if peek(r) == ']' { r.pos++; return; }
+    loop {
+        F();
+        let c = peek(r);
+        if c == ',' { r.pos++; continue; }
+        if c == ']' { r.pos++; } else { fail(r, "expected ',' or ']'"); }
+        return;
+    }
+}
+
+fn word(r: Reader&, w: u8[:]) {
+    if r.pos + w.len <= r.text.len && r.text[r.pos..r.pos + w.len] == w { r.pos += w.len; }
+    else { fail(r, "expected a value"); }
+}
+
+// Passes over the value at the cursor, checking that it is well formed.
+// A string, the value most often passed over, is scanned here; anything
+// else goes through skip_value's loop.
+fn skip(r: Reader&) {
+    if peek(r) != '"' { skip_value(r); return; }
+    let end, escaped = scan_string(r.text, r.pos + 1);
+    if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { fail(r, "bad string"); return; }
+    r.pos = end + 1;
+}
+
+// skip for any value: one loop over the values in it, with the containers
+// around the cursor on a stack.
+fn skip_value(r: Reader&) {
+    var open: bool[>..<] = [];      // the containers around the cursor, true for an object
+    var member = false;             // whether the value at the cursor has a key
+    loop {
+        if member {
+            if peek(r) != '"' { fail(r, "expected a key"); return; }
+            let end, escaped = scan_string(r.text, r.pos + 1);
+            if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { fail(r, "bad string"); return; }
+            r.pos = end + 1;
+            if peek(r) != ':' { fail(r, "expected ':'"); return; }
+            r.pos++;
+        }
+        let c = peek(r);
+        if c == '{' || c == '[' {
+            r.pos++;
+            open.push(c == '{');
+            if peek(r) != (if c == '{' { '}' } else { ']' }) {
+                member = c == '{';
+                continue;
+            }
+            r.pos++;
+            open.pop();
+        } else if c == '"' {
+            let end, escaped = scan_string(r.text, r.pos + 1);
+            if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { fail(r, "bad string"); return; }
+            r.pos = end + 1;
+        } else if c == 't' {
+            word(r, "true");
+        } else if c == 'f' {
+            word(r, "false");
+        } else if c == 'n' {
+            word(r, "null");
+        } else if c == '-' || ascii::is_digit(c) {
+            read_number(r);
+        } else {
+            fail(r, "expected a value");
+            return;
+        }
+        // Past a value: each close bracket ends the innermost container,
+        // and a comma starts the next value.
+        member = false;
+        loop {
+            if open.len == 0 { return; }
+            let in_obj = open[open.len - 1];
+            let d = peek(r);
+            if d == ',' {
+                r.pos++;
+                member = in_obj;
+                break;
+            }
+            if d != (if in_obj { '}' } else { ']' }) {
+                fail(r, if in_obj { "expected ',' or '}'" } else { "expected ',' or ']'" });
+                return;
+            }
+            r.pos++;
+            open.pop();
+        }
+    }
+}
