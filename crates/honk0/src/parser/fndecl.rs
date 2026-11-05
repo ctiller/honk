@@ -132,6 +132,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         self.expect_context(TType::Fn, "function declaration");
 
+        let name_at = self.loc();
         let (ns, name) = if nested {
             let n = self.expect_ident_context("function declaration");
             if self.lex.token == TType::ColonColon {
@@ -266,6 +267,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             broken_sig: false,
             specs: Vec::new(),
             line,
+            name_at,
             end: line,
             doc,
         });

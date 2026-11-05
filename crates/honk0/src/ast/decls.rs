@@ -154,6 +154,7 @@ pub struct SHandler {
     pub effect_name: String,
     pub effect_args: Vec<TypeId>,
     pub members: Vec<HandlerMember>,
+    pub is_default: bool,
     pub broken: bool,
     pub line: Line,
     pub end: Line,
@@ -192,6 +193,8 @@ pub struct SFunction {
     pub broken_sig: bool,
     pub specs: Vec<FnSpecId>,
     pub line: Line,
+    /// Where its name is written.
+    pub name_at: Line,
     pub end: Line,
     pub doc: String,
 }

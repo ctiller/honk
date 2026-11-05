@@ -7,6 +7,7 @@ pub mod impl_fmt;
 pub mod impl_io;
 pub mod os_core;
 pub mod os_net;
+pub mod os_process;
 pub mod threads;
 
 fn trim_leading_nl(s: &'static str) -> &'static str {
@@ -23,7 +24,11 @@ pub fn runtime_file_chunks(name: &str) -> &'static [&'static str] {
         ],
         "runtime_threads.h" => &[threads::RUNTIME_THREADS],
         "runtime_ext.h" => &[ext::RUNTIME_EXT],
-        "runtime_os.h" => &[os_core::RUNTIME_OS_CORE, os_net::RUNTIME_OS_NET],
+        "runtime_os.h" => &[
+            os_core::RUNTIME_OS_CORE,
+            os_net::RUNTIME_OS_NET,
+            os_process::RUNTIME_OS_PROCESS,
+        ],
         "goose.h" => &[c_headers::GOOSE_H],
         "jit_c.h" => &[c_headers::JIT_C_H],
         _ => &[],

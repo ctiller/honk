@@ -1,0 +1,453 @@
+//! Effect rows (effects §3.1, §3.5): what each function performs and does
+//! not handle, inferred over the call graph before typechecking, so calls are
+//! resolved by name (an overload set performs what any of its members does).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::ast::*;
+use crate::clone::children;
+
+/// An effect row: each effect's name, and how a diagnostic spells it.
+pub type Row = BTreeMap<String, String>;
+
+pub const FOREIGN: &str = "Foreign";
+pub const THREAD: &str = "Thread";
+pub const PLATFORM: [&str; 6] = ["Stdio", "Fs", "Env", "Process", "Clock", "Random"];
+pub const THREAD_BUILTINS: [&str; 8] = [
+    "thread_spawn",
+    "thread_spawn_contained",
+    "thread_wait",
+    "qput",
+    "qget",
+    "qpoll",
+    "qlimit",
+    "hardware_threads",
+];
+
+/// What a call's callee names.
+pub enum Callee {
+    /// An operation of a declared effect: the effect's qualified name and the operation.
+    Op(String, String),
+    Print,
+    Thread(String),
+    Fns(Vec<FnId>),
+    None,
+}
+
+pub enum SiteKind {
+    Effect(String, String),
+    Calls(Vec<FnId>),
+}
+
+/// A place in a function that performs effects: an operation, a builtin, a
+/// call, or a function value passed as an argument (effects §3.4).
+pub struct Site {
+    pub node: NodeId,
+    pub handled: Vec<String>,
+    pub kind: SiteKind,
+    pub what: String,
+}
+
+pub struct Rows {
+    pub effects: HashMap<String, EffectId>,
+    pub rows: Vec<Row>,
+    pub sites: Vec<Vec<Site>>,
+    pub global_sites: Vec<Site>,
+    nested: HashMap<String, Vec<FnId>>,
+}
+
+pub fn effect_qname(ast: &Ast, name: &str, ns: &str) -> String {
+    let (leaf, q_ns, _) = split_name(name, ns);
+    let q = Ast::qualified_name(q_ns, leaf);
+    if !q_ns.is_empty() && !ast.effects.iter().any(|e| e.qname == q) {
+        return leaf.to_string();
+    }
+    q
+}
+
+/// The effect a `with` handles, or None for `Check` and unknown handlers.
+pub fn with_effect(ast: &Ast, n: NodeId) -> Option<String> {
+    let NodeKind::WithExpr {
+        handler_name,
+        is_inline,
+        ..
+    } = &ast.nodes[n].kind
+    else {
+        return None;
+    };
+    if handler_name == "Check" {
+        return None;
+    }
+    if !is_inline && let Some(h) = named_handler(ast, handler_name) {
+        let e = &ast.handlers[h];
+        return Some(effect_qname(ast, &e.effect_name, ""));
+    }
+    Some(effect_qname(ast, handler_name, ""))
+}
+
+pub fn named_handler(ast: &Ast, name: &str) -> Option<HandlerId> {
+    let (leaf, ns, _) = split_name(name, "");
+    ast.find_ns(ns)?.handler_map.get(leaf).copied()
+}
+
+impl Rows {
+    pub fn new(ast: &Ast) -> Self {
+        let effects = (0..ast.effects.len())
+            .map(|e| (ast.effects[e].qname.clone(), e))
+            .collect();
+        let mut nested: HashMap<String, Vec<FnId>> = HashMap::new();
+        for (f, sf) in ast.functions.iter().enumerate() {
+            if sf.is_nested {
+                nested.entry(sf.name.clone()).or_default().push(f);
+            }
+        }
+        Rows {
+            effects,
+            rows: Vec::new(),
+            sites: Vec::new(),
+            global_sites: Vec::new(),
+            nested,
+        }
+    }
+
+    /// Whether `e` is a platform effect: the prelude's, read only when the
+    /// program names one, or, unnamed, the one `print` performs.
+    pub fn is_platform(&self, ast: &Ast, e: &str) -> bool {
+        PLATFORM.contains(&e)
+            && self
+                .effects
+                .get(e)
+                .is_none_or(|&id| ast.prelude_file == Some(ast.effects[id].line.file_idx))
+    }
+
+    /// Resolves a call's callee `name` (in namespace `ns`) from inside `ctx`.
+    pub fn resolve(&self, ast: &Ast, ctx: Option<FnId>, name: &str, ns: &str) -> Callee {
+        let (leaf, q_ns, qualified) = split_name(name, ns);
+        if qualified && !q_ns.is_empty() {
+            let eq = effect_qname(ast, q_ns, "");
+            if let Some(&e) = self.effects.get(&eq) {
+                if ast.effects[e].members.iter().any(|m| m.name == leaf) {
+                    return Callee::Op(eq, leaf.to_string());
+                }
+                return Callee::None;
+            }
+        }
+        if !qualified {
+            let mut c = ctx;
+            while let Some(f) = c {
+                if let Some(ns_fns) = self.nested.get(leaf) {
+                    let here: Vec<FnId> = ns_fns
+                        .iter()
+                        .copied()
+                        .filter(|&n| ast.functions[n].outer == Some(f))
+                        .collect();
+                    if !here.is_empty() {
+                        return Callee::Fns(here);
+                    }
+                }
+                c = ast.functions[f].outer;
+            }
+        }
+        if let Some(fns) = ast.find_ns(q_ns).and_then(|t| t.function_map.get(leaf)) {
+            return Callee::Fns(fns.clone());
+        }
+        if !qualified
+            && !q_ns.is_empty()
+            && let Some(fns) = ast.find_ns("").and_then(|t| t.function_map.get(leaf))
+        {
+            return Callee::Fns(fns.clone());
+        }
+        if !qualified || q_ns.is_empty() {
+            if leaf == "print" {
+                return Callee::Print;
+            }
+            if THREAD_BUILTINS.contains(&leaf) {
+                return Callee::Thread(leaf.to_string());
+            }
+        }
+        Callee::None
+    }
+
+    /// The row of an overload set: what any of its members performs.
+    pub fn row_of(&self, fns: &[FnId]) -> Row {
+        let mut r = Row::new();
+        for &f in fns {
+            if let Some(fr) = self.rows.get(f) {
+                for (k, v) in fr {
+                    r.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        r
+    }
+
+    pub fn analyze(&mut self, ast: &Ast) {
+        let n = ast.functions.len();
+        self.rows = vec![Row::new(); n];
+        self.sites = Vec::with_capacity(n);
+        for f in 0..n {
+            let sf = &ast.functions[f];
+            let mut sites = Vec::new();
+            if sf.is_extern {
+                if sf.has_effect_row {
+                    for e in &sf.effects {
+                        let q = effect_qname(ast, &e.name, &e.ns);
+                        let shown = super::checks::format_effect_name(ast, &q, &e.args);
+                        self.rows[f].insert(q, shown);
+                    }
+                } else {
+                    self.rows[f].insert(FOREIGN.into(), FOREIGN.into());
+                }
+            } else if let Some(body) = sf.body {
+                let mut w = SiteWalk::new(self, ast, Some(f));
+                w.walk(body, &mut Vec::new());
+                sites = w.sites;
+            }
+            self.sites.push(sites);
+        }
+        let globals = ast.globals.clone();
+        for g in globals {
+            let mut w = SiteWalk::new(self, ast, None);
+            w.walk(g, &mut Vec::new());
+            self.global_sites.extend(w.sites);
+        }
+        let written: Vec<HashMap<String, String>> = (0..n)
+            .map(|f| {
+                let sf = &ast.functions[f];
+                sf.effects
+                    .iter()
+                    .map(|e| {
+                        let q = effect_qname(ast, &e.name, &e.ns);
+                        let shown = super::checks::format_effect_name(ast, &q, &e.args);
+                        (q, shown)
+                    })
+                    .collect()
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for (f, wf) in written.iter().enumerate() {
+                if ast.functions[f].is_extern {
+                    continue;
+                }
+                let mut add = Row::new();
+                for s in &self.sites[f] {
+                    self.site_effects(s, |e, shown| {
+                        if !self.rows[f].contains_key(e) && !add.contains_key(e) {
+                            let shown = wf.get(e).cloned().unwrap_or(shown.to_string());
+                            add.insert(e.to_string(), shown);
+                        }
+                    });
+                }
+                if !add.is_empty() {
+                    changed = true;
+                    self.rows[f].extend(add);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// The sites of a body outside any function (a default handler's).
+    pub fn member_sites(&self, ast: &Ast, m: &HandlerMember) -> Vec<Site> {
+        let mut w = SiteWalk::new(self, ast, None);
+        let mut locals: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+        local_names(ast, m.body, &mut locals);
+        w.locals = Some(locals);
+        w.walk(m.body, &mut Vec::new());
+        w.sites
+    }
+
+    /// Calls `f` with each effect a site performs and does not handle.
+    pub fn site_effects(&self, s: &Site, mut f: impl FnMut(&str, &str)) {
+        match &s.kind {
+            SiteKind::Effect(e, shown) => {
+                if !s.handled.contains(e) {
+                    f(e, shown);
+                }
+            }
+            SiteKind::Calls(fns) => {
+                for &c in fns {
+                    if let Some(r) = self.rows.get(c) {
+                        for (e, shown) in r {
+                            if !s.handled.contains(e) {
+                                f(e, shown);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects one function's sites (or a global initializer's).
+struct SiteWalk<'r, 'a> {
+    rows: &'r Rows,
+    ast: &'a Ast,
+    ctx: Option<FnId>,
+    sites: Vec<Site>,
+    locals: Option<HashSet<String>>,
+}
+
+impl<'r, 'a> SiteWalk<'r, 'a> {
+    fn new(rows: &'r Rows, ast: &'a Ast, ctx: Option<FnId>) -> Self {
+        SiteWalk {
+            rows,
+            ast,
+            ctx,
+            sites: Vec::new(),
+            locals: None,
+        }
+    }
+
+    fn site(&mut self, node: NodeId, handled: &[String], kind: SiteKind, what: &str) {
+        self.sites.push(Site {
+            node,
+            handled: handled.to_vec(),
+            kind,
+            what: what.to_string(),
+        });
+    }
+
+    /// Whether `name` names a parameter, generic or local of the function
+    /// rather than a function.
+    fn is_local(&mut self, name: &str) -> bool {
+        if self.locals.is_none() {
+            self.locals = Some(locals_of(self.ast, self.ctx));
+        }
+        self.locals.as_ref().unwrap().contains(name)
+    }
+
+    fn walk(&mut self, n: NodeId, handled: &mut Vec<String>) {
+        let ast = self.ast;
+        match &ast.nodes[n].kind {
+            NodeKind::FnDecl(_) => return,
+            NodeKind::WithExpr {
+                handler_name,
+                handler_args,
+                inline_members,
+                is_inline,
+                body,
+                ..
+            } => {
+                for &a in handler_args {
+                    self.walk(a, handled);
+                }
+                for m in inline_members {
+                    self.walk(m.body, handled);
+                }
+                if !is_inline && let Some(h) = named_handler(ast, handler_name) {
+                    for m in &ast.handlers[h].members {
+                        self.walk(m.body, handled);
+                    }
+                }
+                let e = with_effect(ast, n);
+                let pushed = e.is_some_and(|e| {
+                    handled.push(e);
+                    true
+                });
+                self.walk(*body, handled);
+                if pushed {
+                    handled.pop();
+                }
+                return;
+            }
+            NodeKind::Call { callee, args, .. } => {
+                let mut spawn = false;
+                match &ast.nodes[*callee].kind {
+                    NodeKind::Ident { name, ns } => {
+                        match self.rows.resolve(ast, self.ctx, name, ns) {
+                            Callee::Op(e, op) => {
+                                let what = format!("{e}::{op}");
+                                self.site(n, handled, SiteKind::Effect(e.clone(), e), &what);
+                            }
+                            Callee::Print => {
+                                let k = SiteKind::Effect("Stdio".into(), "Stdio".into());
+                                self.site(n, handled, k, "print");
+                            }
+                            Callee::Thread(b) => {
+                                spawn = b.starts_with("thread_spawn");
+                                let k = SiteKind::Effect(THREAD.into(), THREAD.into());
+                                self.site(n, handled, k, &b);
+                            }
+                            Callee::Fns(fns) => {
+                                let (leaf, _, _) = split_name(name, ns);
+                                if !self.is_local(leaf) {
+                                    self.site(n, handled, SiteKind::Calls(fns), leaf);
+                                }
+                            }
+                            Callee::None => {}
+                        }
+                    }
+                    NodeKind::Dot { name, .. } => {
+                        if let Callee::Fns(fns) = self.rows.resolve(ast, self.ctx, name, "") {
+                            self.site(n, handled, SiteKind::Calls(fns), name);
+                        }
+                    }
+                    _ => {}
+                }
+                for (i, &a) in args.iter().enumerate() {
+                    if let NodeKind::Ident { name, ns } = &ast.nodes[a].kind
+                        && !(spawn && i == 0)
+                        && let Callee::Fns(fns) = self.rows.resolve(ast, self.ctx, name, ns)
+                        && !self.is_local(split_name(name, ns).0)
+                    {
+                        self.site(a, handled, SiteKind::Calls(fns), name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        children(ast, n, |c| kids.push(c));
+        for c in kids {
+            self.walk(c, handled);
+        }
+    }
+}
+
+/// The names `ctx` and the functions around it bind: parameters, generics,
+/// locals, loop variables, pattern binders and block parameters.
+pub fn locals_of(ast: &Ast, ctx: Option<FnId>) -> HashSet<String> {
+    let mut s = HashSet::new();
+    let mut c = ctx;
+    while let Some(g) = c {
+        let sf = &ast.functions[g];
+        s.extend(sf.params.iter().map(|p| p.name.clone()));
+        s.extend(sf.generics.iter().map(|p| p.name.clone()));
+        if let Some(b) = sf.body {
+            local_names(ast, b, &mut s);
+        }
+        c = sf.outer;
+    }
+    s
+}
+
+pub fn local_names(ast: &Ast, n: NodeId, out: &mut HashSet<String>) {
+    match &ast.nodes[n].kind {
+        NodeKind::VarDecl { names, .. } => out.extend(names.iter().cloned()),
+        NodeKind::FunVal { params, .. } => out.extend(params.iter().map(|p| p.name.clone())),
+        NodeKind::ForLoop { var, idx_var, .. } => {
+            out.insert(var.clone());
+            out.insert(idx_var.clone());
+        }
+        NodeKind::MatchExpr { arms, .. } => {
+            for a in arms {
+                if let Some(p) = &a.pat {
+                    out.insert(p.binder.clone());
+                }
+            }
+        }
+        NodeKind::WithExpr { inline_members, .. } => {
+            for m in inline_members {
+                out.extend(m.params.iter().map(|p| p.name.clone()));
+            }
+        }
+        NodeKind::FnDecl(_) => return,
+        _ => {}
+    }
+    children(ast, n, |c| local_names(ast, c, out));
+}
