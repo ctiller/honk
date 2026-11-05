@@ -102,7 +102,7 @@ static GS_UNUSED uint64_t gs_mul_u64(uint64_t a, uint64_t b) { return a * b; }
 static GS_UNUSED uint64_t gs_shl_u64(uint64_t a, int64_t n) { return a << (n & 63); }
 static GS_UNUSED uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
 
-#else  /* release: each operation is the expression the function returned */
+#else  /* GS_DEBUG=0: each operation is the expression the function returned */
 
 #define gs_add_i8(a, b, f, l)  ((int8_t)((int64_t)(a) + (int64_t)(b)))
 #define gs_sub_i8(a, b, f, l)  ((int8_t)((int64_t)(a) - (int64_t)(b)))
@@ -290,9 +290,9 @@ static GS_UNUSED int64_t gs_f2iwrap(double d) {
     return gs_f2iwrap_slow(d);
 }
 
-/* `as` conversion checks (§6.3): abort in debug builds whenever the
+/* `as` conversion checks (§6.3): abort under GS_DEBUG (the default) whenever the
    conversion would change the value, naming the value, the target type and
-   the cast's file and line; identity/plain casts in release, which drop all
+   the cast's file and line; identity/plain casts with GS_DEBUG=0, which drop all
    three unevaluated. A conversion to a float is a plain C cast in every build
    and has none. */
 #if GS_DEBUG
@@ -333,7 +333,7 @@ static GS_UNUSED uint64_t gs_f2uchk(double d, int f32, const char *file, int lin
 
 #define GS_RANGE(v, lo, hi, t, f, l) (v)
 #define GS_RANGE_U(v, hi, t, f, l)   (v)
-/* Deterministic truncation in release too. */
+/* Deterministic truncation with GS_DEBUG=0 too. */
 #define GS_F2I(d, s, lo, hi, t, f, l) gs_f2iwrap(d)
 #define GS_F2U(d, s, f, l)            ((uint64_t)gs_f2iwrap(d))
 
