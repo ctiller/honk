@@ -503,7 +503,7 @@ impl<'a> TypeCheck<'a> {
                     }
                     let name_lit = self.ast.new_node(
                         NodeKind::StrLit {
-                            val: f.name.clone(),
+                            val: f.name.as_bytes().to_vec(),
                             multiline: false,
                         },
                         line,
@@ -537,7 +537,7 @@ impl<'a> TypeCheck<'a> {
                     };
                     let name_lit = self.ast.new_node(
                         NodeKind::StrLit {
-                            val: v.name.clone(),
+                            val: v.name.as_bytes().to_vec(),
                             multiline: false,
                         },
                         line,

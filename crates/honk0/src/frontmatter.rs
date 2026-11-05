@@ -1,4 +1,20 @@
+use std::time::Duration;
+
 use chumsky::prelude::*;
+
+pub const TIMEOUT_TABLE: &[(&str, Duration)] = &[
+    ("short", Duration::from_secs(5)),
+    ("moderate", Duration::from_secs(30)),
+    ("long", Duration::from_secs(120)),
+    ("eternal", Duration::from_secs(3600)),
+];
+
+pub fn lookup_timeout(name: &str) -> Option<Duration> {
+    TIMEOUT_TABLE
+        .iter()
+        .find(|&&(k, _)| k == name)
+        .map(|&(_, d)| d)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frontmatter {
@@ -16,8 +32,18 @@ pub struct Frontmatter {
     pub line: Option<usize>,
     pub column: Option<usize>,
     pub message: Option<String>,
+    pub timeout: Option<String>,
     pub body_offset: usize,
     pub body_line: usize,
+}
+
+impl Frontmatter {
+    pub fn timeout_duration(&self) -> Duration {
+        self.timeout
+            .as_deref()
+            .and_then(lookup_timeout)
+            .unwrap_or(TIMEOUT_TABLE[0].1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +339,14 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("column", Value::Int(i)) => fm.column = Some(i as usize),
             ("column", Value::Str(s)) => fm.column = s.parse().ok(),
             ("message", Value::Str(s)) => fm.message = Some(s),
+            ("timeout", Value::Str(s)) => {
+                if lookup_timeout(&s).is_none() {
+                    return Err(format!(
+                        "invalid frontmatter timeout {s:?}; expected \"short\", \"moderate\", \"long\", or \"eternal\""
+                    ));
+                }
+                fm.timeout = Some(s);
+            }
             _ => {}
         }
     }

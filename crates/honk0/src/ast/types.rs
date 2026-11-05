@@ -505,18 +505,14 @@ pub struct EnumInst {
 }
 
 impl EnumInst {
-    pub fn new(en: EnumId, args: Vec<TypeId>, varmode: bool) -> Self {
+    pub fn new(en: EnumId, args: Vec<TypeId>, _varmode: bool) -> Self {
         Self {
             en,
             args,
             vftypes: Vec::new(),
             all_fixed: true,
             self_rel: false,
-            var_class: if varmode {
-                SizeClass::Variable
-            } else {
-                SizeClass::Fixed
-            },
+            var_class: SizeClass::Variable,
             flat: true,
             validated: false,
             failed: false,

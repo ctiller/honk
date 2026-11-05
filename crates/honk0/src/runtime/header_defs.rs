@@ -263,17 +263,6 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_UNREACHABLE(f, l) ((void)0)
 #endif
 
-/* simd functions (§7.12): the compiler writes each one's body once per
-   instruction-set level, the baseline under the function's name, and the
-   baseline calls the highest version the CPU supports. GS_SIMD is the
-   highest level built: 0 just the baseline, 1 adds an AVX2 version (with
-   FMA, BMI1, BMI2, LZCNT and POPCNT, which the check below asks for one by
-   one), 2 an AVX-512 one as well (F, BW, CD, DQ and VL: x86-64-v4). The
-   versions are built by clang on x86-64, through its target attribute and
-   inline assembly for cpuid; the contraction pragma above keeps their float
-   results the baseline's, though both have FMA: only math's mul_add uses
-   it (GS_MUL_ADD_MODE, below). Elsewhere the versions are left out, and so
-   is the choice. -DGS_SIMD=0 or 1 lowers the level; nothing raises it. */
 /* Whole-vector elementwise arithmetic (spec §6.1). Where the C compiler has
    GCC's vector extensions, an elementwise operation on a struct or fixed
    array of 2 to 16 floats of one width, 16, 32 or 64 bytes with no padding,
@@ -306,77 +295,8 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_VEC 0
 #endif
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
-#ifndef GS_SIMD
-#define GS_SIMD 2
-#endif
-#else
-#undef GS_SIMD
-#define GS_SIMD 0
-#endif
-#if GS_SIMD >= 1
-#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt")))
-#define GS_SIMD_TARGET2 \
-    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt")))
-
-static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
-    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
-}
-
-/* The highest level both the CPU and the operating system support (the OS
-   has to save the wider registers: XGETBV's XCR0), capped at GS_SIMD. */
-static inline int gs_simd_detect(void) {
-    uint32_t r[4], b7, xcr0, xhi;
-    gs_cpuid(0, r);
-    if (r[0] < 7) return 0;
-    gs_cpuid(1, r);
-    /* OSXSAVE, AVX, POPCNT, FMA. */
-    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12)) !=
-        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12))
-        return 0;
-    __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
-    (void)xhi;
-    if ((xcr0 & 0x6) != 0x6) return 0;                  /* XMM and YMM state. */
-    gs_cpuid(7, r);
-    b7 = r[1];
-    if ((b7 & (1u << 5 | 1u << 3 | 1u << 8)) != (1u << 5 | 1u << 3 | 1u << 8))
-        return 0;                                       /* AVX2, BMI1, BMI2. */
-    gs_cpuid(0x80000000u, r);
-    if (r[0] < 0x80000001u) return 0;
-    gs_cpuid(0x80000001u, r);
-    if (!(r[2] & (1u << 5))) return 0;                  /* LZCNT. */
-    if (GS_SIMD < 2 || (xcr0 & 0xe0) != 0xe0) return 1; /* Opmask and ZMM state. */
-    /* AVX512F, DQ, CD, BW, VL. */
-    if ((b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) !=
-        (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
-        return 1;
-    return 2;
-}
-
-/* Detected at the first call and kept. Every thread computes the same
-   level, so a relaxed atomic is all a race between two first calls needs. */
-static inline int gs_simd_level(void) {
-    static int level = -1;
-    int l = __atomic_load_n(&level, __ATOMIC_RELAXED);
-    if (l < 0) {
-        l = gs_simd_detect();
-        __atomic_store_n(&level, l, __ATOMIC_RELAXED);
-    }
-    return l;
-}
-#endif
-
 /* math's mul_add (runtime_ext.h): x * y + z, rounded once where the code
-   is built for FMA and twice where it is not, so its results are the
-   implementation's (§7.12). GS_MUL_ADD_BASE says which for code built for
-   the target as a whole: fused on arm64 and on x86-64 built for AVX2 or
-   past it (-march=x86-64-v3, clang-cl's /arch:AVX2), separate everywhere
-   else, under TinyCC and under MSVC. MSVC compiles fma() to a call into the
-   C library, even with /arch:AVX2, which also keeps a loop around it from
-   vectorizing: a matrix multiply ran 2.7x slower fused than separate. A
-   simd function's AVX2 and AVX-512 versions have FMA whatever the target,
-   so the compiler sets GS_MUL_ADD_MODE to fused around them, and back to
-   the base after (EmitSimdVersions). */
+   is built for FMA and twice where it is not. */
 #if !defined(__TINYC__) && !(defined(_MSC_VER) && !defined(__clang__)) && \
     (defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64))
 #define GS_MUL_ADD_BASE fused

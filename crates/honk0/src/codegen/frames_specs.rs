@@ -32,10 +32,20 @@ fn is_fat(cg: &CodeGen, d: &VarDef) -> bool {
 fn fat_glob(cg: &CodeGen, d: VarDefId) -> bool {
     cg.ast.vardefs[d].ty.is_some_and(|t| cg.holds_fat_ref(t))
 }
-fn sbind(a: &Ast, c: &BTreeSet<VarDefId>, sf: &mut VMap, h: &mut NSet, x: VarDefId, y: NodeId) {
-    if is_split_cand(a, c, x)
-        && a.vardefs[x].ty == a.nodes[y].expr_type
-        && let Some(p) = grp(a, sf, y)
+fn sbind(
+    cg: &CodeGen,
+    c: &BTreeSet<VarDefId>,
+    sf: &mut VMap,
+    h: &mut NSet,
+    x: VarDefId,
+    y: NodeId,
+) {
+    if is_split_cand(cg.ast, c, x)
+        && cg.ast.vardefs[x]
+            .ty
+            .zip(cg.ast.nodes[y].expr_type)
+            .is_some_and(|(xt, yt)| cg.t_eq(xt, yt))
+        && let Some(p) = grp(cg.ast, sf, y)
     {
         sf.insert(x, p);
         h.insert(y);
@@ -46,25 +56,6 @@ macro_rules! cond {
         if $c { $t } else { $e }
     };
 }
-
-fn pname(cg: &mut CodeGen, vd: VarDefId, pfx: &str, i: usize, d: bool) -> String {
-    cond!(d, cg.local_name(vd), format!("{pfx}{i}"))
-}
-fn pfields(p: &[(&str, &str)]) -> Vec<(String, String)> {
-    p.iter().map(|&(a, b)| (a.into(), b.into())).collect()
-}
-fn rl_ptr(cg: &mut CodeGen, t: TypeId) -> String {
-    let rz = cg.is_resz(t) && cg.is_frame_obj(t);
-    cond!(rz, cg.ct(t, true), "gs_i64".into())
-}
-
-const POOL_FIELDS: [(&str, &str); 4] = [
-    ("gs_rhdr *", "hdr"),
-    ("gs_stack *", "stk"),
-    ("gs_rhdr *", "fl"),
-    ("gs_stack *", "flstk"),
-];
-const SLICE_FIELDS: [(&str, &str); 2] = [("void *", "data"), ("int64_t ", "len")];
 
 fn admit_root(ast: &Ast, cap: &BTreeSet<VarDefId>, r: &mut RootMap, v: VarDefId, op: bool) -> bool {
     let d = &ast.vardefs[v];
@@ -89,7 +80,7 @@ fn walk_ast(ast: &Ast, root: Option<NodeId>, mut f: impl FnMut(NodeId)) {
     let mut stk = root.into_iter().collect::<Vec<_>>();
     while let Some(n) = stk.pop() {
         f(n);
-        crate::clone::children(ast, n, |c| stk.push(c));
+        crate::clone::walk::run_children(ast, n, |c| stk.push(c));
     }
 }
 fn walk_specs(ast: &Ast, specs: &[FnSpecId], mut f: impl FnMut(Option<FnSpecId>, NodeId)) {
@@ -145,22 +136,23 @@ impl<'a> CodeGen<'a> {
             && self.ast.types[spec.arg_types[i]].carries_pool(&self.ast.types)
     }
 
-    pub fn handed_stacks(&self, n: NodeId) -> String {
-        let (ast, mut c, mut comp) = (&self.ast, strip_bitand(self.ast, n), None);
-        while let NodeKind::Dot { obj, .. } = ast.nodes[c].kind {
-            if !ast.nodes[c].is_field() {
+    pub fn handed_stacks(&mut self, n: NodeId) -> String {
+        let (mut c, mut comp) = (strip_bitand(self.ast, n), None);
+        while let NodeKind::Dot { obj, .. } = self.ast.nodes[c].kind {
+            if !self.ast.nodes[c].is_field() {
                 return String::new();
             }
             comp = Some(c);
             c = obj;
-            let is_r = is_ref(ast, ast.nodes[c].expr_type);
-            if !matches!(ast.nodes[c].kind, NodeKind::Ident { .. }) && is_r {
+            if !matches!(self.ast.nodes[c].kind, NodeKind::Ident { .. })
+                && is_ref(self.ast, self.ast.nodes[c].expr_type)
+            {
                 return String::new();
             }
         }
-        let mut v = ident_vdef(ast, c);
+        let mut v = ident_vdef(self.ast, c);
         if let (Some(cur), Some(cp)) = (v, comp) {
-            let (vd, fi) = (&ast.vardefs[cur], ast.nodes[cp].field_idx);
+            let (vd, fi) = (&self.ast.vardefs[cur], self.ast.nodes[cp].field_idx);
             if fi >= 0 && vd.ty.is_some_and(|t| self.is_root(t)) {
                 v = vd.components.get(fi as usize).copied();
             }
@@ -168,41 +160,23 @@ impl<'a> CodeGen<'a> {
         while let Some(&tg) = v.and_then(|cur| self.refalias.get(&cur)) {
             v = Some(tg);
         }
-        let Some((v, vt)) = v.and_then(|v| ast.vardefs[v].ty.map(|t| (v, t))) else {
+        let Some((v, vt)) = v.and_then(|v| self.ast.vardefs[v].ty.map(|t| (v, t))) else {
             return String::new();
         };
-        let vd = &ast.vardefs[v];
-        let bad_v = !vd.is_global && !self.vnames.contains_key(&v);
-        let bad_t = !self.is_resz(vt) && (!self.is_fat_ref(vt) || vd.is_var);
-        if bad_v || bad_t {
+        let vd = &self.ast.vardefs[v];
+        if (!vd.is_global && !self.vnames.contains_key(&v))
+            || (!self.is_resz(vt) && (!self.is_fat_ref(vt) || vd.is_var))
+        {
             return String::new();
         }
-        let vn = self
-            .vnames
-            .get(&v)
-            .or(self.gnames.get(&v))
-            .map_or("", |s| s);
-        let vstk = self.vstk.get(&v).or(self.gstks.get(&v)).map_or("", |s| s);
-        let mut flstk = String::new();
-        let stk = if vd.reusable != 0 {
-            let pool = self.vpool.get(&v).or(self.gpools.get(&v));
-            flstk = pool.map_or_else(|| format!("{vn}.flstk"), |p| p.1.clone());
-            cond!(pool.is_some(), vstk.into(), format!("{vn}.stk"))
-        } else if self.is_resz(vt) {
-            vstk.into()
-        } else {
-            let pfx = match () {
-                _ if self.splitroots.contains(&v) => "(&",
-                _ if self.fvptr.contains(&v) => "(*",
-                _ => "",
-            };
-            let sfx = cond!(pfx.is_empty(), ".stk", ").stk");
-            format!("{pfx}{vn}{sfx}")
-        };
+        let mut lv = self.var_loc(v);
+        if lv.t.is_some_and(|t| is_ref(self.ast, Some(t))) {
+            self.deref_loc(&mut lv);
+        }
         cond!(
-            stk.is_empty(),
+            lv.stk.is_empty(),
             String::new(),
-            format!("{stk}\x01{flstk}\x01")
+            format!("{}\x01{}\x01", lv.stk, lv.flstk)
         )
     }
 
@@ -216,7 +190,12 @@ impl<'a> CodeGen<'a> {
             return "*".into();
         }
         let mut s = String::new();
-        for (i, &pt) in self.ast.fnspecs[callee].arg_types.iter().enumerate() {
+        for (i, &pt) in self.ast.fnspecs[callee]
+            .arg_types
+            .clone()
+            .iter()
+            .enumerate()
+        {
             if !self.is_pool_param(callee, i) && !self.holds_fat_ref(pt) {
                 continue;
             }
@@ -280,7 +259,7 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 if let Some(spec) = ci.spec.filter(|_| plain) {
-                    let an = ast.arg_nodes(n);
+                    let an = self.call_arg_nodes(n, ast.fnspecs[spec].params.len());
                     for (i, &p) in ast.fnspecs[spec].params.iter().enumerate() {
                         if admit_root(ast, cap, &mut roots, p, false) {
                             bindings.push((p, an.get(i).copied()));
@@ -351,7 +330,7 @@ impl<'a> CodeGen<'a> {
                 && ast.nodes[n].defs.len() == inits.len()
             {
                 for (&d, &init) in ast.nodes[n].defs.iter().zip(inits) {
-                    sbind(ast, cap, &mut standsfor, &mut handled, d, init);
+                    sbind(self, cap, &mut standsfor, &mut handled, d, init);
                 }
             }
             if let Some(ci) = ci {
@@ -359,7 +338,7 @@ impl<'a> CodeGen<'a> {
                     && let NodeKind::Call { args, .. } = kind
                 {
                     for (&p, &arg) in ci.fv_params.iter().zip(args) {
-                        sbind(ast, cap, &mut standsfor, &mut handled, p, arg);
+                        sbind(self, cap, &mut standsfor, &mut handled, p, arg);
                     }
                 }
                 let plain = ci.builtin < 0 && ci.dispatch.is_empty();
@@ -369,7 +348,7 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 if let Some(spec) = ci.spec.filter(|_| plain) {
-                    let an = ast.arg_nodes(n);
+                    let an = self.call_arg_nodes(n, ast.fnspecs[spec].params.len());
                     for (i, &p) in ast.fnspecs[spec].params.iter().enumerate() {
                         if let Some(g) = an
                             .get(i)
@@ -419,11 +398,13 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn named_root_desc(v: &str) -> String {
-        let s = v
+        let Some(s) = v
             .strip_prefix("(&")
             .and_then(|s| s.strip_suffix(')'))
             .or_else(|| v.strip_prefix('&'))
-            .unwrap_or(v);
+        else {
+            return String::new();
+        };
         let chk = s.strip_prefix("GS_GL->").unwrap_or(s);
         if !chk.is_empty() && Self::is_cname(chk) {
             s.into()
@@ -516,46 +497,129 @@ impl<'a> CodeGen<'a> {
         let mut callees: HashMap<FnSpecId, Vec<(FnSpecId, Option<NodeId>)>> = HashMap::new();
         for &sp in &self.livespecs.clone() {
             let mut calls = Vec::new();
-            let (mut seen, mut seencalls) = (HashSet::new(), HashSet::new());
-            let needssp = has_stk(self, &self.ast.fnspecs[sp]);
-            if needssp {
-                self.sinfo.get_mut(&sp).unwrap().needssp = true;
-            }
-            let body = self.ast.fnspecs[sp].body;
-            let mut stk = body.into_iter().collect::<Vec<_>>();
+            let (mut seen, mut namedtypes, mut seencalls) =
+                (HashSet::new(), HashSet::new(), HashSet::new());
+            let mut needssp = has_stk(self, &self.ast.fnspecs[sp]);
+            let mut readsalltops = false;
+            let mut stk = self.ast.fnspecs[sp].body.into_iter().collect::<Vec<_>>();
             while let Some(n) = stk.pop() {
-                if let Some(a) = self.ast.nodes[n]
-                    .expr_type
-                    .and_then(|t| self.ast.types[t].ix.as_ref()?.arr)
-                {
-                    self.sinfo.get_mut(&sp).unwrap().globals.insert(a);
-                }
+                crate::clone::walk::node_named_arrays(
+                    self.ast,
+                    n,
+                    &mut namedtypes,
+                    &mut |a, length| {
+                        if length {
+                            self.sinfo.get_mut(&sp).unwrap().globals.insert(a);
+                        }
+                    },
+                );
                 if let Some(v) = ident_vdef(self.ast, n) {
-                    let (owner_spec, is_global) = (
-                        self.ast.vardefs[v].owner_spec,
-                        self.ast.vardefs[v].is_global,
-                    );
-                    let fat = is_fat(self, &self.ast.vardefs[v]);
+                    let vd = &self.ast.vardefs[v];
+                    let fat = is_fat(self, vd);
                     let si = self.sinfo.get_mut(&sp).unwrap();
-                    if owner_spec.is_some_and(|os| os != sp) && !is_global && seen.insert(v) {
+                    if vd.owner_spec != Some(sp) && !vd.is_global && seen.insert(v) {
                         si.freevars.push(v);
                     }
                     if fat {
                         si.globals.insert(v);
                     }
                 }
-                if let Some(ci) = &self.ast.nodes[n].call_info {
+                if let Some(et) = self.ast.nodes[n].expr_type
+                    && !matches!(
+                        self.ast.types[et].kind,
+                        TypeKind::Void | TypeKind::Fn { .. } | TypeKind::Generic { .. }
+                    )
+                    && self.needs_stack(et)
+                {
+                    needssp = true;
+                }
+                if let NodeKind::ArrayLit { .. } = self.ast.nodes[n].kind
+                    && let Some(et) = self.ast.nodes[n].expr_type
+                    && let TypeKind::Slice { sub } = self.ast.types[et].kind
+                    && self.is_fix(sub)
+                {
+                    needssp |= self.lit_count(n) > NATIVE_VALUE_LIMIT / self.fixed_size(sub).max(1);
+                }
+                if let NodeKind::MatchExpr { arms, .. } = &self.ast.nodes[n].kind {
+                    for arm in arms.clone() {
+                        if let Some(bt) = arm.binder.and_then(|b| self.ast.vardefs[b].ty) {
+                            needssp |= self.needs_stack(bt);
+                        }
+                    }
+                }
+                if let Some(from) = self.adt_from(n) {
+                    needssp |= self.needs_stack(from);
+                }
+                if let Some(ci) = self.ast.nodes[n].call_info.clone() {
+                    if let Some(spec) = ci.spec {
+                        let f = &self.ast.functions[self.ast.fnspecs[spec].sf];
+                        readsalltops |= f.is_extern && f.reads_all_tops;
+                    }
                     let e = (!ci.fv_remap.is_empty()).then_some(n);
-                    for k in ci_callees(ci) {
+                    for k in ci_callees(&ci) {
                         let ext = k != sp && self.sinfo.contains_key(&k);
                         let ok = Some(k) != ci.spec || ci.builtin < 0;
                         if ext && ok && seencalls.insert((k, e)) {
                             calls.push((k, e));
                         }
                     }
+                    let bk = (ci.builtin >= 0)
+                        .then(|| crate::builtins::builtin_by_kind(ci.builtin).kind);
+                    needssp |= matches!(
+                        bk,
+                        Some(
+                            crate::builtins::BuiltinKind::Print
+                                | crate::builtins::BuiltinKind::ThreadSpawn
+                                | crate::builtins::BuiltinKind::ThreadSpawnContained
+                        )
+                    );
+                    for &rt in &ci.ret_types {
+                        needssp |= self.needs_stack(rt);
+                    }
+                    if bk == Some(crate::builtins::BuiltinKind::Format) {
+                        let an = self.ast.arg_nodes(n);
+                        if let Some(mut recv) =
+                            an.first().and_then(|&a| self.ast.nodes[a].expr_type)
+                        {
+                            if let TypeKind::Ref { sub, .. } = self.ast.types[recv].kind {
+                                recv = sub;
+                            }
+                            if self.ast.types[recv].is_array_kind(crate::token::ArrayKind::Limited)
+                            {
+                                for &a in &an[1..] {
+                                    let ctx = self.fmt_context(n, a);
+                                    let at = self.ast.nodes[a].expr_type.unwrap();
+                                    needssp |= !self.simple_text(ctx, at);
+                                }
+                            }
+                        }
+                    }
+                    if !ci.dispatch.is_empty() {
+                        let pos = ci.dispatch_arg.max(0) as usize;
+                        let nparams = self.ast.fnspecs[ci.dispatch[0]].params.len();
+                        let an = self.call_arg_nodes(n, nparams);
+                        if let Some(mut st) = an.get(pos).and_then(|&a| self.ast.nodes[a].expr_type)
+                        {
+                            if let TypeKind::Ref { sub, .. } = self.ast.types[st].kind {
+                                st = sub;
+                            }
+                            if matches!(
+                                self.ast.types[st].kind,
+                                TypeKind::Enum { varmode: true, .. }
+                            ) {
+                                for &d in &ci.dispatch {
+                                    needssp |=
+                                        !is_ref(self.ast, Some(self.ast.fnspecs[d].arg_types[pos]));
+                                }
+                            }
+                        }
+                    }
                 }
-                crate::clone::children(self.ast, n, |c| stk.push(c));
+                crate::clone::walk::run_children(self.ast, n, |c| stk.push(c));
             }
+            let si = self.sinfo.get_mut(&sp).unwrap();
+            si.needssp |= needssp;
+            si.readsalltops |= readsalltops;
             callees.insert(sp, calls);
         }
         let mut changed = true;
@@ -580,152 +644,6 @@ impl<'a> CodeGen<'a> {
                     si.readsalltops |= ki.readsalltops;
                 }
             }
-        }
-    }
-
-    pub fn param_fields(&mut self, t: TypeId, pool: bool) -> Vec<(String, String)> {
-        pfields(match () {
-            _ if pool => &POOL_FIELDS,
-            _ if self.is_fat_ref(t) => &POOL_FIELDS[..2],
-            _ if matches!(self.ast.types[t].kind, TypeKind::Slice { .. }) => &SLICE_FIELDS,
-            _ => &[],
-        })
-    }
-
-    pub fn push_arg(&mut self, args: &mut Vec<String>, t: TypeId, pool: bool, v: &str) {
-        let fs = self.param_fields(t, pool);
-        if fs.is_empty() {
-            return args.push(v.into());
-        }
-        let mut x = v.to_string();
-        if !Self::is_cname(v) {
-            let ty = cond!(pool, "gs_pref".into(), self.ct(t, false));
-            x = self.t();
-            self.l(format!("{ty} {x} = {v};"));
-        }
-        for (_, f) in fs {
-            args.push(format!("{x}.{f}"));
-        }
-    }
-
-    fn add_val(&mut self, p: &mut Vec<String>, t: TypeId, ct: &str, pn: &str, fl: (bool, bool)) {
-        let (pool, d) = fl;
-        let fs = self.param_fields(t, pool);
-        if fs.is_empty() {
-            return p.push(format!("{ct} {pn}"));
-        }
-        let mut sets = String::new();
-        for (f_ty, f_name) in fs {
-            let base = format!("{pn}_{f_name}");
-            let m = if d { self.unique2(&base) } else { base };
-            p.push(format!("{f_ty}{m}"));
-            let _ = write!(sets, " {pn}.{f_name} = {m};");
-        }
-        d.then(|| writeln!(self.paramcopies, "    {ct} {pn};{sets}"));
-    }
-
-    fn emit_split_root(&mut self, p: &mut Vec<String>, pt: TypeId, pn: &str, d: bool) {
-        let TypeKind::Ref { sub, .. } = self.ast.types[pt].kind else {
-            unreachable!()
-        };
-        let ri = self.si(sub);
-        let mut sets = String::new();
-        let (line, st) = (self.ast.types[pt].line, self.ast.structinsts[ri].st);
-        for (f, &ft_opt) in self.ast.structinsts[ri].ftypes.clone().iter().enumerate() {
-            let Some(ft) = ft_opt else { continue };
-            let rt = self.ast.ref_to(ft, line, false);
-            let fn_name = Self::sanitize(&self.ast.structs[st].fields[f].name);
-            let mut fs = self.param_fields(rt, false);
-            if fs.is_empty() {
-                fs.push((format!("{} ", self.ct(rt, true)), String::new()));
-            }
-            for (c_ty, member) in fs {
-                let (mut path, mut base) = (fn_name.clone(), format!("{pn}_{fn_name}"));
-                if !member.is_empty() {
-                    path = format!("{fn_name}.{member}");
-                    base = format!("{pn}_{fn_name}_{member}");
-                }
-                let m = if d { self.unique2(&base) } else { base };
-                p.push(format!("{c_ty}{m}"));
-                let _ = write!(sets, " {pn}.{path} = {m};");
-            }
-        }
-        if d {
-            let ct = self.ct(sub, false);
-            let _ = writeln!(self.paramcopies, "    {ct} {pn};{sets}");
-        }
-    }
-
-    fn emit_p(&mut self, p: &mut Vec<String>, n: &str, v: VarDefId, t: TypeId, fl: u8) {
-        let (d, is_fv, pool) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0);
-        if pool {
-            self.emit_core_types();
-            self.add_val(p, t, "gs_pref", n, (true, d));
-        } else if !is_fv && self.splitroots.contains(&v) {
-            self.emit_split_root(p, t, n, d);
-        } else if self.is_resz(t) {
-            self.emit_core_types();
-            let (st, star) = (format!("{n}_stk"), if is_fv { "*" } else { "" });
-            p.push(format!("{} {star}{n}", self.rz_ct(t)));
-            p.push(format!("gs_stack *{st}"));
-            if d {
-                self.vstk.insert(v, st);
-                is_fv.then(|| self.fvptr.insert(v));
-            }
-        } else if self.is_bytes_t(t) {
-            p.push(format!("uint8_t *{n}"));
-        } else if !is_fv && !self.is_large_fixed(t) {
-            let ct = self.ct(t, true);
-            self.add_val(p, t, &ct, n, (false, d));
-        } else {
-            let ty = cond!(is_fv, self.var_ct(v), self.ct(t, true));
-            p.push(format!("{ty} *{n}"));
-            d.then(|| self.fvptr.insert(v));
-        }
-    }
-
-    pub fn sig_params(&mut self, sp: FnSpecId, decls: bool, er: bool) -> String {
-        decls.then(|| self.paramcopies.clear());
-        let mut p = Vec::new();
-        let params = self.ast.fnspecs[sp].params.clone();
-        let arg_types = self.ast.fnspecs[sp].arg_types.clone();
-        for (i, (&vd, &pt)) in params.iter().zip(&arg_types).enumerate() {
-            let n = pname(self, vd, "p", i, decls);
-            let fl = decls as u8 | ((self.is_pool_param(sp, i) as u8) << 2);
-            self.emit_p(&mut p, &n, vd, pt, fl);
-        }
-        for (i, &fv) in self.sinfo[&sp].freevars.clone().iter().enumerate() {
-            let (reusable, fv_ty) = (
-                self.ast.vardefs[fv].reusable,
-                self.ast.vardefs[fv].ty.expect("fv type"),
-            );
-            let n = pname(self, fv, "fv", i, decls);
-            let fl = decls as u8 | 2 | (((reusable != 0) as u8) << 2);
-            self.emit_p(&mut p, &n, fv, fv_ty, fl);
-        }
-        let cret = self.sinfo[&sp].cret;
-        for (i, &rt) in self.ast.fnspecs[sp].rets.clone().iter().enumerate() {
-            let resz_or_er = self.is_resz(rt) || (er && i == 0);
-            (resz_or_er || self.is_bytes_t(rt)).then(|| p.push(format!("gs_stack *gs_dst{i}")));
-            if resz_or_er {
-                p.push(format!("{} *gs_rl{i}", rl_ptr(self, rt)));
-            } else if !self.is_bytes_t(rt) && (i as i32) != cret {
-                p.push(format!("{} *gs_r{i}", self.ct(rt, true)));
-            }
-        }
-        let si = &self.sinfo[&sp];
-        si.needssp.then(|| p.push("int64_t gs_sp".into()));
-        si.located.then(|| p.push("const gs_loc *gs_at".into()));
-        cond!(p.is_empty(), "void".into(), p.join(", "))
-    }
-
-    pub fn sig_ret(&mut self, sp: FnSpecId) -> String {
-        let c = self.sinfo[&sp].cret;
-        if c >= 0 {
-            let rt = self.ast.fnspecs[sp].rets[c as usize];
-            self.ct(rt, false)
-        } else {
-            "void".into()
         }
     }
 }

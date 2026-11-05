@@ -23,6 +23,7 @@ impl<'a> TypeCheck<'a> {
             let mut pn_node = *pn;
             self.ref_arg(&mut pn_node, &mut v);
             *pn = pn_node;
+            self.ast.nodes[pn_node].expr_type = v.ty;
             argnodes.push(pn_node);
             argvals.push(v);
         }
@@ -289,6 +290,7 @@ impl<'a> TypeCheck<'a> {
         for i in 0..paramtypes.len() {
             if i as isize == skip {
                 atskip(self);
+                self.set_arg_node(c, i, argnodes[i]);
                 continue;
             }
             self.unref_for_value_param(&mut argnodes[i], paramtypes[i]);

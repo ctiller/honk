@@ -435,7 +435,7 @@ impl<'a> Optimizer<'a> {
                         }
                         TypeKind::PrimFloat { is_f32: f32_ty } if !suns => {
                             let v = if f32_ty {
-                                ((val as f64) as f32) as f64
+                                (val as f32) as f64
                             } else {
                                 val as f64
                             };

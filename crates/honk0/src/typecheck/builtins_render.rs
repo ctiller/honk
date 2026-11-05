@@ -11,7 +11,7 @@ pub struct RenderCtx<'a> {
     pub out: &'a Val,
 }
 
-pub fn embedded_shader_path(from: &str, lit: &str) -> String {
+pub fn embedded_file_path(from: &str, lit: &str) -> String {
     let absolute = (!lit.is_empty() && (lit.starts_with('/') || lit.starts_with('\\')))
         || (lit.len() > 1 && lit.as_bytes()[1] == b':');
     if absolute {
@@ -21,15 +21,6 @@ pub fn embedded_shader_path(from: &str, lit: &str) -> String {
         format!("{}{lit}", &from[..=pos])
     } else {
         lit.to_string()
-    }
-}
-
-pub fn shader_stage_named(name: &str) -> i32 {
-    match name {
-        "vert" => 0,
-        "frag" => 1,
-        "comp" => 2,
-        _ => -1,
     }
 }
 
@@ -544,7 +535,7 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
-    pub fn embed_file(&mut self, c: NodeId, args: &mut [NodeId]) -> String {
+    pub fn embed_file(&mut self, c: NodeId, args: &mut [NodeId]) -> Vec<u8> {
         let callfile = if self.ast.nodes[c].line.file_idx < self.ast.sources.len() {
             self.ast.sources[self.ast.nodes[c].line.file_idx].0.clone()
         } else {
@@ -573,88 +564,17 @@ impl<'a> TypeCheck<'a> {
             );
         }
         self.ast.nodes[args[0]].expr_type = Some(self.cu8slice);
-        let path = embedded_shader_path(&callfile, &lit_val);
+        let lit_str = String::from_utf8_lossy(&lit_val);
+        let path = embedded_file_path(&callfile, &lit_str);
         let key = format!("file\n{path}");
-        if let Some(bytes) = self.ast.shaders.get(&key) {
+        if let Some(bytes) = self.ast.embedded_files.get(&key) {
             return bytes.clone();
         }
-        let bytes = match std::fs::read_to_string(&path) {
+        let bytes = match std::fs::read(&path) {
             Ok(s) => s,
             Err(_) => self.error(c, format!("embed_file: cannot open {path}")),
         };
-        self.ast.shaders.insert(key, bytes.clone());
+        self.ast.embedded_files.insert(key, bytes.clone());
         bytes
-    }
-
-    pub fn embed_shader(&mut self, c: NodeId, args: &mut [NodeId]) -> String {
-        let callfile = if self.ast.nodes[c].line.file_idx < self.ast.sources.len() {
-            self.ast.sources[self.ast.nodes[c].line.file_idx].0.clone()
-        } else {
-            String::new()
-        };
-        let mut lits = Vec::new();
-        let mut named = Vec::new();
-        for a in args.iter_mut() {
-            let lit_node = self.const_str_lit(*a);
-            let Some(lit) = lit_node else {
-                self.error(*a, "embed_shader takes string literals, and let or const globals initialized with one");
-            };
-            named.push(lit != *a);
-            let (lit_val, lit_multiline, lit_line) = match &self.ast.nodes[lit].kind {
-                NodeKind::StrLit { val, multiline } => {
-                    (val.clone(), *multiline, self.ast.nodes[lit].line)
-                }
-                _ => unreachable!(),
-            };
-            if lit != *a {
-                *a = self.ast.new_node(
-                    NodeKind::StrLit {
-                        val: lit_val.clone(),
-                        multiline: lit_multiline,
-                    },
-                    lit_line,
-                );
-            }
-            self.ast.nodes[*a].expr_type = Some(self.cu8slice);
-            lits.push((lit_val, lit_multiline, lit_line));
-        }
-        if lits.len() == 1 {
-            if lits[0].1 || lits[0].0.contains('\n') {
-                self.error(c, "embed_shader(\"x.frag\") takes a shader file's path; shader source follows its stage: embed_shader(\"frag\", source)");
-            }
-            let path = embedded_shader_path(&callfile, &lits[0].0);
-            if let Some(cached) = self.ast.shaders.get(&path) {
-                return cached.clone();
-            }
-            let src = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => self.error(c, format!("embed_shader: cannot open shader file: {path}")),
-            };
-            self.ast.shaders.insert(path, src.clone());
-            return src;
-        }
-        let stage = shader_stage_named(&lits[0].0);
-        if stage < 0 {
-            self.error(
-                args[0],
-                format!(
-                    "embed_shader: the stage is \"vert\", \"frag\" or \"comp\", not \"{}\"",
-                    lits[0].0
-                ),
-            );
-        }
-        let mut source = String::new();
-        for (i, lit) in lits.iter().enumerate().skip(1) {
-            if i > 1 {
-                source.push('\n');
-            }
-            source.push_str(&lit.0);
-        }
-        let key = format!("{callfile}\n{}\n{source}", lits[0].0);
-        if let Some(cached) = self.ast.shaders.get(&key) {
-            return cached.clone();
-        }
-        self.ast.shaders.insert(key, source.clone());
-        source
     }
 }

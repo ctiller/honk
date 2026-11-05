@@ -22,7 +22,7 @@ pub mod types_verify_eq;
 pub mod values_branch_spec;
 pub mod values_index_place;
 pub mod values_loc;
-pub mod values_ops_simd;
+pub mod values_ops;
 
 pub use state::*;
 
@@ -176,7 +176,15 @@ impl<'a> CodeGen<'a> {
         maxstacks: i64,
     ) -> Self {
         let mut cg = Self::new(ast, library, norfcheck, maxstacks);
-        cg.run(runtime_ext_text, headers);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cg.run(runtime_ext_text, headers);
+        }));
+        if let Err(payload) = res {
+            match payload.downcast::<CompileError>() {
+                Ok(ce) => cg.ast.diagnostics.extend(ce.diags),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
         cg
     }
 

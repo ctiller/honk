@@ -411,15 +411,28 @@ impl<'a> CodeGen<'a> {
                     c.l(format!("{ict} {ix} = ({ict}){gi};"));
                 }
                 let elems = if moves { c.array_view(&lv).elems } else { v.elems.clone() };
+                let ve = v.elem.unwrap();
                 let elem = if v.typedelems {
                     format!("{elems}[{gi}]")
                 } else {
-                    let ect = c.ct(v.elem.unwrap(), true);
+                    let ect = c.ct(ve, true);
                     format!("(*({ect} *)(({elems}) + {gi} * {esz}))")
                 };
                 if !c.ast.vardefs[vdef].copy_bind && !held {
                     let ect = c.ct(et, true);
                     c.l(format!("{ect} {iv} = &{elem};"));
+                } else if c.is_rel(ve) {
+                    let (fa, off, ect, rct) = (c.t(), c.t(), c.ct(et, true), c.rel_ct(ve));
+                    c.l(format!("uint8_t *{fa} = (uint8_t *)&{elem};"));
+                    c.l(format!("int64_t {off} = (int64_t)*({rct} *)({fa});"));
+                    let org = c.rel_origin(ve, &fa);
+                    let tgt = format!("({ect})({org} + {off})");
+                    let rhs = if c.is_optional(ve) {
+                        format!("{off} ? {tgt} : NULL")
+                    } else {
+                        tgt
+                    };
+                    c.l(format!("{ect} {iv} = {rhs};"));
                 } else {
                     c.fixed_local(et, &mut iv, &elem, true);
                     c.vnames.insert(vdef, iv.clone());
@@ -682,15 +695,56 @@ impl<'a> CodeGen<'a> {
             NodeKind::AssertStmt { .. } => self.cg_assert_stmt(n),
             NodeKind::StructDecl { .. }
             | NodeKind::EnumDecl { .. }
-            | NodeKind::AliasDecl { .. }
-            | NodeKind::FunVal { .. }
-            | NodeKind::SelfRef => {
-                self.fail(self.ast.nodes[n].line, "internal: decl/expr as stmt");
+            | NodeKind::AliasDecl { .. } => {}
+            NodeKind::FunVal { .. } | NodeKind::SelfRef => {
+                self.fail(self.ast.nodes[n].line, "internal: FunVal/self statement");
             }
             _ => {
-                let x = self.gen_x(n);
-                self.l(format!("{x};"));
+                self.gen_any(n, Dst::discard());
             }
         }
+    }
+
+    pub(crate) fn cast_int(
+        &mut self,
+        x: &str,
+        st: TypeId,
+        tt: TypeId,
+        is: IntStorage,
+        flat: bool,
+        ln: crate::diag::Line,
+    ) -> String {
+        let (tct, nm, a) = (
+            Self::int_ct(is, false),
+            self.int_storage_name(is),
+            self.loc_args(ln),
+        );
+        let (rlo, rhi) = self.int_range(is);
+        let (lo, hi) = (Self::int_str(rlo), Self::int_str(rhi));
+        if self.is_flt_t(st) {
+            let f = if self.is_f32_t(Some(st)) { "1" } else { "0" };
+            return match (flat, is == IntStorage::U64) {
+                (true, _) => format!("({tct})gs_f2iwrap({x})"),
+                (_, true) => format!("(uint64_t)GS_F2U({x}, {f}, {a})"),
+                _ => format!("({tct})GS_F2I({x}, {f}, {lo}, {hi}, \"{nm}\", {a})"),
+            };
+        }
+        let safe = match self.ast.types[st].kind {
+            TypeKind::PrimInt(s) => {
+                let (slo, shi) = self.int_range(s);
+                slo >= rlo && shi <= rhi
+            }
+            _ => false,
+        };
+        if flat || self.t_eq(st, tt) || safe {
+            return format!("({tct})({x})");
+        }
+        if self.is_u64(Some(st)) {
+            return match is == IntStorage::U64 {
+                true => format!("({x})"),
+                false => format!("({tct})GS_RANGE_U({x}, {}ULL, \"{nm}\", {a})", rhi as u64),
+            };
+        }
+        format!("({tct})GS_RANGE((int64_t)({x}), {lo}, {hi}, \"{nm}\", {a})")
     }
 }

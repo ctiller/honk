@@ -602,7 +602,6 @@ impl<'a> Optimizer<'a> {
             || self.ast.fnspecs[sp].in_cycle
             || self.ast.functions[sf].is_thread
             || self.ast.functions[sf].is_export
-            || self.ast.functions[sf].is_simd
             || self.ast.fnspecs[sp].rel_named_result;
         let multiret = self.ast.fnspecs[sp].rets.len() > 1;
         let (mut node_count, mut nest, mut nested_calls) = (0, 0, false);

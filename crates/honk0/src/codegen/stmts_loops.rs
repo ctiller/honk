@@ -38,7 +38,7 @@ fn as_cast_info(node: &Node) -> Option<(NodeId, TypeId, bool)> {
             expr,
             ty,
             unchecked,
-        } => Some((expr, ty, unchecked)),
+        } => Some((expr, node.to_type.unwrap_or(ty), unchecked)),
         _ => None,
     }
 }

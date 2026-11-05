@@ -183,6 +183,11 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_len_store(&mut self, stk: &str, ls: IntStorage, n: &str) {
+        if ls == IntStorage::Varint {
+            let top = self.top(stk);
+            self.bump(stk, &format!("gs_uleb_write({top}, (uint64_t)({n}))"));
+            return;
+        }
         self.emit_len_check(ls, n);
         let ct = Self::int_ct(ls, true);
         let top = self.top(stk);
@@ -191,33 +196,33 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_array_count(&mut self, stk: &str, at: TypeId, lenlv: &str, n: &str, check: bool) {
-        if check && !is_limited(self.ast, at) {
-            self.l(format!("if ({n} < 0) gs_abort(GS_E_BOUNDS, 0);"));
-        }
         if is_limited(self.ast, at) {
-            let ls = self.len_store(at);
             if check {
-                let sz = self.arr_size(at);
-                let (mn, mx) = if Self::int_size(ls) >= 8 {
-                    ("0".into(), format!("{sz}"))
-                } else {
-                    let c = Self::int_ct(ls, false);
-                    (format!("({c})0"), format!("({c}){sz}"))
-                };
-                self.l(format!(
-                    "if ({n} < {mn} || {n} > {mx}) gs_abort(GS_E_BOUNDS, 0);"
-                ));
+                self.emit_len_check(IntStorage::U32, n);
             }
-            self.emit_len_store(stk, ls, n);
+            let top = self.top(stk);
+            self.l(format!(
+                "*(gs_u32 *){top} = (uint32_t)({n});\n*(gs_u32 *)({top} + 4) = (uint32_t)({n});"
+            ));
+            self.bump(stk, "8");
             return;
         }
         if !lenlv.is_empty() {
             self.l(format!("{lenlv} = {n};"));
         } else {
-            self.emit_len_check(IntStorage::I64, n);
-            let top = self.top(stk);
-            self.l(format!("*(gs_u64 *){top} = (uint64_t)({n});"));
-            self.bump(stk, "8");
+            let ls = self.len_store(at);
+            if ls == IntStorage::Varint {
+                let top = self.top(stk);
+                self.bump(stk, &format!("gs_uleb_write({top}, (uint64_t)({n}))"));
+            } else {
+                if check {
+                    self.emit_len_check(ls, n);
+                }
+                let ct = Self::int_ct(ls, true);
+                let top = self.top(stk);
+                self.l(format!("*({ct} *){top} = ({ct})({n});"));
+                self.bump(stk, &Self::int_size(ls).to_string());
+            }
         }
     }
 
@@ -467,25 +472,31 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_src_elems(&mut self, n: NodeId) -> SrcElems {
+        if let NodeKind::StrLit { ref val, .. } = self.ast.nodes[n].kind {
+            let val = val.clone();
+            return SrcElems {
+                elems: self.str_raw(&val),
+                n: val.len().to_string(),
+            };
+        }
         let t = self.ast.nodes[n].expr_type.expect("expr_type missing");
+        if is_slice(self.ast, t) {
+            let x = self.gen_pure(n);
+            return SrcElems {
+                elems: format!("{x}.data"),
+                n: format!("{x}.len"),
+            };
+        }
         assert!(is_arr(self.ast, t) || crate::ast::types::is_plain_ref(&self.ast.types[t]));
         let mut lv = self.gen_loc(n);
         if lv.t.is_some_and(|lvt| is_ref(self.ast, lvt)) {
             self.deref_loc(&mut lv);
         }
-        if let Some(lvt) = lv.t {
-            if is_slice(self.ast, lvt) {
-                return SrcElems {
-                    elems: format!("{}.data", lv.s),
-                    n: format!("{}.len", lv.s),
-                };
-            }
-            if is_limited(self.ast, lvt) && !lv.val && !lv.stk.is_empty() {
-                return SrcElems {
-                    elems: format!("{}.base", lv.s),
-                    n: format!("{}.len", lv.s),
-                };
-            }
+        if lv.t.is_some_and(|lvt| is_slice(self.ast, lvt)) {
+            return SrcElems {
+                elems: format!("{}.data", lv.s),
+                n: format!("{}.len", lv.s),
+            };
         }
         let v = self.array_view(&lv);
         let nn = self.t();
@@ -549,10 +560,10 @@ impl<'a> CodeGen<'a> {
             return;
         }
         self.with_open_at(stk, |this| {
-            if let NodeKind::Call { args, .. } = &this.ast.nodes[n].kind
-                && call_bi(this.ast, n) == 15
+            if matches!(this.ast.nodes[n].kind, NodeKind::Call { .. })
+                && call_bi(this.ast, n) == crate::builtins::BuiltinKind::Copy as i32
             {
-                let arg0 = args[0];
+                let arg0 = this.ast.first_arg(n).unwrap();
                 let target = want.unwrap_or(et);
                 let lv = this.gen_loc(arg0);
                 if this.is_bytes_t(target) {

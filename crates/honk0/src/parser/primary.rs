@@ -84,7 +84,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.finish(id, self.prev_loc())
             }
             TType::StrLit => {
-                let (val, multiline) = (self.lex.attr.clone(), self.lex.multiline_str);
+                let (val, multiline) = (self.lex.bval.clone(), self.lex.multiline_str);
                 self.advance();
                 let id = self.ast.new_node(NodeKind::StrLit { val, multiline }, line);
                 self.ast.finish(id, self.prev_loc())

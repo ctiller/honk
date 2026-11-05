@@ -270,14 +270,10 @@ impl<'a> TypeCheck<'a> {
                 }
                 return first;
             }
-            BuiltinKind::EmbedShader | BuiltinKind::EmbedFile => {
-                let blob = if d.kind == BuiltinKind::EmbedFile {
-                    self.embed_file(c, args)
-                } else {
-                    self.embed_shader(c, args)
-                };
+            BuiltinKind::EmbedFile => {
+                let blob = self.embed_file(c, args);
                 let ci = self.ast.nodes[c].call_info.get_or_insert_with(Box::default);
-                ci.shader_blob = Some(blob);
+                ci.embedded_blob = Some(blob);
                 ci.ret_types.push(self.cu8slice);
                 let mut v = Val {
                     ty: Some(self.cu8slice),

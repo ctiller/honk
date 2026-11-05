@@ -13,7 +13,6 @@ pub const BLOCKREGION: &str = "{";
 pub const SUMBLOCK: i32 = 8;
 pub const MAXTRIPBOUND: i64 = 8;
 pub const MAXTRIPBODY: i32 = 48;
-pub const SIMD_LEVELS: i32 = 2;
 pub const MAXSTATICELEMS: i64 = 256;
 
 pub const SC_PLAIN: i32 = 0;
@@ -484,9 +483,9 @@ pub struct CodeGen<'a> {
     pub fieldviews: BTreeMap<(VarDefId, Vec<usize>), (String, String)>,
     pub fillvalues: HashMap<NodeId, Loc>,
     pub locnow: bool,
-    pub strdata: HashMap<String, String>,
-    pub strval: HashMap<String, String>,
-    pub blobdata: BTreeMap<String, String>,
+    pub strdata: HashMap<Vec<u8>, String>,
+    pub strval: HashMap<(String, Vec<u8>), String>,
+    pub blobdata: BTreeMap<Vec<u8>, String>,
     pub relrootmax: i64,
     pub termjump: bool,
     pub divmagic: HashMap<String, DivMagic>,

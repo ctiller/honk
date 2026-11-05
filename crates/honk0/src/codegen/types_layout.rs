@@ -183,7 +183,7 @@ impl<'a> CodeGen<'a> {
                 ..
             } if self.arr_size(t) < 0 => SizeClass::Variable,
             TypeKind::Array {
-                akind: ArrayKind::Grow,
+                akind: ArrayKind::Grow | ArrayKind::GrowShrink,
                 ..
             } => SizeClass::Resizable,
             TypeKind::Struct { .. } => self.ast.structinsts[self.si(t)].sclass,
@@ -302,6 +302,7 @@ impl<'a> CodeGen<'a> {
         match akind {
             ArrayKind::Var => len_storage.unwrap_or(IntStorage::U32),
             ArrayKind::Limited => match self.arr_size(t) {
+                k if k < 0 => IntStorage::U32,
                 k if k <= 255 => IntStorage::U8,
                 k if k <= 65535 => IntStorage::U16,
                 k if k <= u32::MAX as i64 => IntStorage::U32,

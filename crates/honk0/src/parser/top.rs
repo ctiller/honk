@@ -218,7 +218,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                     | TType::Fn
                     | TType::Extern
                     | TType::Export
-                    | TType::Simd
                     | TType::Recursive
                     | TType::ThreadFn
             ) || matches!(
@@ -335,12 +334,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         let at_fn = matches!(
             self.lex.token,
-            TType::Fn
-                | TType::ThreadFn
-                | TType::Export
-                | TType::Extern
-                | TType::Simd
-                | TType::Recursive
+            TType::Fn | TType::ThreadFn | TType::Export | TType::Extern | TType::Recursive
         ) || self.is_contextual("inline")
             || self.is_contextual("checkfree")
             || role != FnRole::Normal

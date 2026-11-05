@@ -633,7 +633,7 @@ impl<'a> CodeGen<'a> {
 
     fn exit_epilogue(&mut self) {
         self.emit_exit_restores(0);
-        self.mark_flush("");
+        self.mark_flush("*");
         let saves = self.fdstsaves.clone();
         for s in saves {
             self.l(s);

@@ -2,6 +2,17 @@ use super::Lexer;
 use crate::ast::Ast;
 use crate::token::TType;
 
+unsafe extern "C" {
+    fn strtod(nptr: *const std::ffi::c_char, endptr: *mut *mut std::ffi::c_char) -> f64;
+}
+
+fn parse_c_double(s: &str) -> f64 {
+    let Ok(cs) = std::ffi::CString::new(s) else {
+        return 0.0;
+    };
+    unsafe { strtod(cs.as_ptr(), std::ptr::null_mut()) }
+}
+
 impl<'a> Lexer<'a> {
     pub(super) fn lex_escape(&mut self, ast: &mut Ast, start: usize) -> Option<u8> {
         if self.pos >= self.source.len() {
@@ -80,6 +91,7 @@ impl<'a> Lexer<'a> {
                         "a multi-line string's text starts on the line after its opening \"\"\"",
                     );
                     self.next = TType::StrLit;
+                    self.nextbval = sval.as_bytes().to_vec();
                     self.nextattr = sval;
                     return;
                 }
@@ -93,6 +105,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 3;
             }
             self.next = TType::StrLit;
+            self.nextbval = sval.as_bytes().to_vec();
             self.nextattr = sval;
             return;
         }
@@ -111,6 +124,7 @@ impl<'a> Lexer<'a> {
             let col = start.saturating_sub(self.next_tok_line_start) + 1;
             self.error_at(ast, self.next_tokline, col, "unterminated \"\"\" string");
             self.next = TType::StrLit;
+            self.nextbval.clear();
             self.nextattr.clear();
             return;
         }
@@ -173,6 +187,7 @@ impl<'a> Lexer<'a> {
         self.line_start_pos = closestart;
         self.pos = close + 3;
         self.next = TType::StrLit;
+        self.nextbval = sval.as_bytes().to_vec();
         self.nextattr = sval;
     }
 
@@ -186,6 +201,7 @@ impl<'a> Lexer<'a> {
                 self.error_at(ast, self.next_tokline, col, "unterminated string literal");
                 self.next = TType::StrLit;
                 self.nextattr = String::from_utf8_lossy(&bytes).into_owned();
+                self.nextbval = bytes;
                 return;
             }
             if b == b'\\' {
@@ -197,6 +213,7 @@ impl<'a> Lexer<'a> {
                     self.error_at(ast, self.next_tokline, col, "unterminated string literal");
                     self.next = TType::StrLit;
                     self.nextattr = String::from_utf8_lossy(&bytes).into_owned();
+                    self.nextbval = bytes;
                     return;
                 }
             } else {
@@ -212,6 +229,7 @@ impl<'a> Lexer<'a> {
         }
         self.next = TType::StrLit;
         self.nextattr = String::from_utf8_lossy(&bytes).into_owned();
+        self.nextbval = bytes;
     }
 
     pub(super) fn lex_char_literal(&mut self, ast: &mut Ast, start: usize) {
@@ -406,7 +424,7 @@ impl<'a> Lexer<'a> {
                 let clean: String = text.chars().filter(|&ch| ch != '_').collect();
                 let _ = self.parse_suffix(ast);
                 self.next = TType::FltLit;
-                self.nextfval = clean.parse::<f64>().unwrap_or(0.0);
+                self.nextfval = parse_c_double(&clean);
                 self.nextattr = text.to_string();
                 return;
             }
@@ -538,11 +556,7 @@ impl<'a> Lexer<'a> {
                 .chars()
                 .filter(|&ch| ch != '_')
                 .collect();
-            let fval = clean.parse::<f64>().unwrap_or_else(|_| {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
-                self.error_at(ast, self.next_tokline, col, "invalid float literal");
-                0.0
-            });
+            let fval = parse_c_double(&clean);
             self.next = TType::FltLit;
             self.nextfval = fval;
             self.nextattr = std::str::from_utf8(&self.source[start..self.pos])

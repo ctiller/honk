@@ -144,15 +144,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.fail("extern fn cannot be checkfree: it has no body to check");
         }
 
-        let mut is_simd = false;
-        if self.lex.token == TType::Simd {
-            self.advance();
-            if is_extern {
-                self.fail("extern fn cannot be simd: it has no body to compile");
-            }
-            is_simd = true;
-        }
-
         let mut is_inline = false;
         if self.is_contextual("inline") {
             if is_extern {
@@ -160,9 +151,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             if is_export {
                 self.fail("export fn cannot be inline: its C wrapper calls it");
-            }
-            if is_simd {
-                self.fail("simd fn cannot be inline: its callers would run the baseline only");
             }
             self.advance();
             is_inline = true;
@@ -182,7 +170,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             if is_inline {
                 self.fail("thread_fn cannot be inline");
             }
-            if is_export || is_simd || is_recursive {
+            if is_export || is_recursive {
                 self.fail("thread_fn cannot have modifiers");
             }
             if nested {
@@ -309,7 +297,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_nested: nested,
             is_extern,
             is_export,
-            is_simd,
             is_inline,
             is_rec: is_recursive,
             is_thread: is_thread_fn,
@@ -581,9 +568,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         let end = self.prev_loc();
         self.ast.finish(node_id, end);
 
-        if is_global && let Some(first_name) = names.into_iter().next() {
-            self.ast.ns_mut(&ns).global_map.insert(first_name, node_id);
+        if is_global {
+            if let Some(first_name) = names.into_iter().next() {
+                self.ast.ns_mut(&ns).global_map.insert(first_name, node_id);
+            }
             self.ast.globals.push(node_id);
+            self.ast.topdecls.push(node_id);
         }
         node_id
     }

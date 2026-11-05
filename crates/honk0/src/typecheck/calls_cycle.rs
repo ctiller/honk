@@ -6,12 +6,13 @@ use crate::diag::Line;
 use crate::token::TType;
 
 use super::state::*;
+use crate::builtins::BuiltinKind;
 
-pub const B_PRINT: i32 = 0;
-pub const B_STR: i32 = 1;
-pub const B_FORMAT: i32 = 2;
-pub const B_PUSH: i32 = 27;
-pub const B_APPEND: i32 = 28;
+pub const B_PRINT: i32 = BuiltinKind::Print as i32;
+pub const B_STR: i32 = BuiltinKind::Str as i32;
+pub const B_FORMAT: i32 = BuiltinKind::Format as i32;
+pub const B_PUSH: i32 = BuiltinKind::Push as i32;
+pub const B_APPEND: i32 = BuiltinKind::Append as i32;
 
 impl<'a> TypeCheck<'a> {
     pub fn record_lit_adapt(&mut self, v: &Val, t: TypeId, at: Line) {

@@ -17,8 +17,8 @@ fn verify_entire_parse_suite_and_stdlib() {
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
     let (total, rejected) = run_parse_suite(&root, &dirs)
         .unwrap_or_else(|errs| panic!("parse suite failed:\n{}", errs.join("\n")));
-    assert_eq!(total, 2633, "expected 2613 test files + 20 stdlib files");
-    assert_eq!(rejected, 75, "expected 75 phase: \"parse\" rejection tests");
+    assert_eq!(total, 2629, "expected 2609 test files + 20 stdlib files");
+    assert_eq!(rejected, 73, "expected 73 phase: \"parse\" rejection tests");
 }
 
 #[test]

@@ -129,7 +129,7 @@ pub struct CallInfo {
     pub n_defaults: usize,
     pub pool_check: bool,
     pub qtype: Option<TypeId>,
-    pub shader_blob: Option<String>,
+    pub embedded_blob: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +144,7 @@ pub enum NodeKind {
         attr: String,
     },
     StrLit {
-        val: String,
+        val: Vec<u8>,
         multiline: bool,
     },
     BoolLit(bool),

@@ -148,38 +148,40 @@ impl<'a> CodeGen<'a> {
                 let t = self.ast.nodes[c].call_info.as_ref().unwrap().ret_types[0];
                 let mut tv = self.t();
                 self.fixed_local(t, &mut tv, "", false);
-                let def_init = self.ast.nodes[c]
-                    .call_info
-                    .as_ref()
-                    .unwrap()
-                    .default_init
-                    .expect("default_init missing");
                 if !self.has_field_defaults(t) {
                     self.emit_default_into(&tv, t);
-                } else if let TypeKind::Array { sub, .. } = self.ast.types[t].kind {
-                    let i = self.t();
-                    let arr_sz = self.arr_size(t);
-                    self.l(format!("for (int64_t {i} = 0; {i} < {arr_sz}; {i}++) {{"));
-                    self.ind += 1;
-                    self.push_sc(SC_PLAIN);
-                    self.gen_any(def_init, Dst::lvalue(format!("{tv}.e[{i}]"), Some(sub)));
-                    self.pop_sc();
-                    self.ind -= 1;
-                    self.l("}");
                 } else {
-                    self.gen_any(def_init, Dst::lvalue(tv.clone(), Some(t)));
+                    let def_init = self.ast.nodes[c]
+                        .call_info
+                        .as_ref()
+                        .unwrap()
+                        .default_init
+                        .expect("default_init missing");
+                    if let TypeKind::Array { sub, .. } = self.ast.types[t].kind {
+                        let i = self.t();
+                        let arr_sz = self.arr_size(t);
+                        self.l(format!("for (int64_t {i} = 0; {i} < {arr_sz}; {i}++) {{"));
+                        self.ind += 1;
+                        self.push_sc(SC_PLAIN);
+                        self.gen_any(def_init, Dst::lvalue(format!("{tv}.e[{i}]"), Some(sub)));
+                        self.pop_sc();
+                        self.ind -= 1;
+                        self.l("}");
+                    } else {
+                        self.gen_any(def_init, Dst::lvalue(tv.clone(), Some(t)));
+                    }
                 }
                 vec![tv]
             }
             BuiltinKind::HardwareThreads => vec!["gs_hardware_threads()".to_string()],
-            BuiltinKind::EmbedShader | BuiltinKind::EmbedFile => {
+            BuiltinKind::EmbedFile => {
                 let blob = self.ast.nodes[c]
                     .call_info
                     .as_ref()
                     .unwrap()
-                    .shader_blob
+                    .embedded_blob
                     .clone()
-                    .expect("shader_blob missing");
+                    .expect("embedded_blob missing");
                 let t = self.t();
                 let ret_t = self.ast.nodes[c].call_info.as_ref().unwrap().ret_types[0];
                 let ct = self.ct(ret_t, true);

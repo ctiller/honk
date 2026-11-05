@@ -40,9 +40,9 @@ impl<'a> CodeGen<'a> {
                     if !self.t_eq(dt_sub, at_sub) { return None; }
                     at = dt;
                 }
-                let (_, cur_sub, ls) = arr(self, at)?;
+                let (_, cur_sub, _) = arr(self, at)?;
                 if arr(self, ct).is_none_or(|x| !self.t_eq(x.1, cur_sub)) { return None; }
-                nd.prefix = true; nd.ls = ls.unwrap_or(IntStorage::Varint);
+                nd.prefix = true; nd.ls = self.len_store(at);
             }
             self.nrvo.insert(vd, nd);
             Some(vd)
@@ -462,35 +462,6 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn emit_simd_versions(&mut self, sp: FnSpecId, name: &str, params: &str, fnbody: &str) {
-        c! {
-            let mut args = Vec::new();
-            if params != "void" {
-                for part in params.split(',') {
-                    let p = part.trim();
-                    let nb = p.as_bytes().iter().rposition(|&c| !c.is_ascii_alphanumeric() && c != b'_').map_or(0, |x| x + 1);
-                    args.push(&p[nb..]);
-                }
-            }
-            let (args, ret) = (args.join(", "), self.sig_ret(sp));
-            let mut versions = vec![String::new(); (SIMD_LEVELS + 1) as usize];
-            for lv in (1..=SIMD_LEVELS).rev() {
-                let vname = self.unique(format!("{name}_simd{lv}"));
-                versions[lv as usize] = vname.clone();
-                let _ = write!(self.code, "#if GS_SIMD >= {lv}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused\nGS_SIMD_TARGET{lv} static {ret} {vname}({params}) {{\n{fnbody}}}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#endif\n");
-            }
-            let _ = write!(self.code, "static {ret} {name}({params}) {{\n#if GS_SIMD >= 1\n    switch (gs_simd_level()) {{\n");
-            for lv in (1..=SIMD_LEVELS).rev() {
-                if lv > 1 { let _ = writeln!(self.code, "#if GS_SIMD >= {lv}"); }
-                let call = format!("{}({args})", versions[lv as usize]);
-                let ret_stmt = if ret == "void" { format!("{call}; return;") } else { format!("return {call};") };
-                let _ = writeln!(self.code, "    case {lv}: {ret_stmt}");
-                if lv > 1 { let _ = writeln!(self.code, "#endif"); }
-            }
-            let _ = write!(self.code, "    }}\n#endif\n{fnbody}}}\n\n");
-        }
-    }
-
     pub fn emit_spec(&mut self, sp: FnSpecId, er: bool) {
         c! {
             self.curspec = Some(sp); self.emiter = er; self.reset_fn_state();
@@ -637,16 +608,11 @@ impl<'a> CodeGen<'a> {
         } else {
             self.sinfo[&sp].cname.clone()
         };
-        let sf = self.ast.fnspecs[sp].sf;
-        if self.ast.functions[sf].is_simd {
-            self.emit_simd_versions(sp, &name, &params, &fnbody);
-        } else {
-            let (attrs, ret) = (Self::fn_attrs(&self.ast.fnspecs[sp]), self.sig_ret(sp));
-            let _ = write!(
-                self.code,
-                "static {attrs}{ret} {name}({params}) {{\n{fnbody}}}\n\n"
-            );
-        }
+        let (attrs, ret) = (Self::fn_attrs(&self.ast.fnspecs[sp]), self.sig_ret(sp));
+        let _ = write!(
+            self.code,
+            "static {attrs}{ret} {name}({params}) {{\n{fnbody}}}\n\n"
+        );
         self.curspec = None;
         self.emiter = false;
         self.markers = false;

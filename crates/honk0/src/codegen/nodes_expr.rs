@@ -4,7 +4,11 @@ use crate::diag::Line;
 use crate::token::{IntStorage, TType};
 
 fn eq_str(op: TType, eq: &'static str, ne: &'static str) -> &'static str {
-    if op == TType::Eq { eq } else { ne }
+    if op == TType::Eq || op == TType::DotEq {
+        eq
+    } else {
+        ne
+    }
 }
 
 fn cmp_str(op: TType) -> &'static str {
@@ -117,15 +121,16 @@ impl<'a> CodeGen<'a> {
         if !self.is_resz(lt) {
             return None;
         }
-        if self.ast.nodes[lhs].expr_type != self.ast.nodes[rhs].expr_type
-            || !matches!(self.ast.types[lt].kind, TypeKind::Array { .. })
-        {
+        let (let_k, ret_k) = (
+            std::mem::discriminant(&self.ast.types[self.ast.nodes[lhs].expr_type.unwrap()].kind),
+            std::mem::discriminant(&self.ast.types[self.ast.nodes[rhs].expr_type.unwrap()].kind),
+        );
+        if let_k != ret_k || !matches!(self.ast.types[lt].kind, TypeKind::Array { .. }) {
             self.fail(ln, "comparing resizable structs is unsupported");
         }
-        let (mut la, mut ra) = (self.gen_loc(lhs), self.gen_loc(rhs));
+        let mut la = self.gen_loc(lhs);
         self.deref_if_ref(&mut la);
-        self.deref_if_ref(&mut ra);
-        let (lv, rv) = (self.array_view(&la), self.array_view(&ra));
+        let lv = self.array_view(&la);
         let (le, lvn) = (self.t(), self.t());
         let ect = match lv.typedelems {
             true => self.ct(lv.elem.unwrap(), true),
@@ -135,54 +140,14 @@ impl<'a> CodeGen<'a> {
             "{ect} *{le} = {};\nint64_t {lvn} = {};",
             lv.elems, lv.len
         ));
+        let mut ra = self.gen_loc(rhs);
+        self.deref_if_ref(&mut ra);
+        let rv = self.array_view(&ra);
         let eq = self.gen_range_eq(lv.elem.unwrap(), &le, &lvn, &rv.elems, &rv.len);
         Some(match op == TType::Eq {
             true => eq,
             false => format!("(uint8_t)(!{eq})"),
         })
-    }
-
-    fn cast_int(
-        &mut self,
-        x: &str,
-        st: TypeId,
-        tt: TypeId,
-        is: IntStorage,
-        flat: bool,
-        ln: Line,
-    ) -> String {
-        let (tct, nm, a) = (
-            Self::int_ct(is, false),
-            self.int_storage_name(is),
-            self.loc_args(ln),
-        );
-        let (rlo, rhi) = self.int_range(is);
-        let (lo, hi) = (Self::int_str(rlo), Self::int_str(rhi));
-        if self.is_flt_t(st) {
-            let f = if self.is_f32_t(Some(st)) { "1" } else { "0" };
-            return match (flat, is == IntStorage::U64) {
-                (true, _) => format!("({tct})gs_f2iwrap({x})"),
-                (_, true) => format!("(uint64_t)GS_F2U({x}, {f}, {a})"),
-                _ => format!("({tct})GS_F2I({x}, {f}, {lo}, {hi}, \"{nm}\", {a})"),
-            };
-        }
-        let safe = match self.ast.types[st].kind {
-            TypeKind::PrimInt(s) => {
-                let (slo, shi) = self.int_range(s);
-                slo >= rlo && shi <= rhi
-            }
-            _ => false,
-        };
-        if flat || self.t_eq(st, tt) || safe {
-            return format!("({tct})({x})");
-        }
-        if self.is_u64(Some(st)) {
-            return match is == IntStorage::U64 {
-                true => format!("({x})"),
-                false => format!("({tct})GS_RANGE_U({x}, {}ULL, \"{nm}\", {a})", rhi as u64),
-            };
-        }
-        format!("({tct})GS_RANGE((int64_t)({x}), {lo}, {hi}, \"{nm}\", {a})")
     }
 
     fn cg_binary_x(&mut self, n: NodeId) -> String {
@@ -192,8 +157,9 @@ impl<'a> CodeGen<'a> {
         };
         let ln = self.ast.nodes[n].line;
         if op == TType::DotEq || op == TType::DotNeq {
-            let (lx, rx, l) = (self.side_addr(lhs, ln), self.side_addr(rhs, ln), self.t());
+            let (lx, l) = (self.side_addr(lhs, ln), self.t());
             self.l(format!("void *{l} = (void *)({lx});"));
+            let rx = self.side_addr(rhs, ln);
             let c = eq_str(op, "==", "!=");
             return format!("(uint8_t)((void *)({l}) {c} (void *)({rx}))");
         }
@@ -371,8 +337,12 @@ impl<'a> CodeGen<'a> {
                 };
                 self.adapt_to_fixed(slv, et_id, ln)
             }
-            NodeKind::AsCast { expr, .. } => {
-                let to_type = et.unwrap();
+            NodeKind::AsCast {
+                expr,
+                ty,
+                unchecked,
+            } => {
+                let to_type = self.ast.nodes[n].to_type.unwrap_or(ty);
                 let nobc = self.ast.types[to_type].ix.is_some() && !self.ast.nodes[n].nobc;
                 let x = if nobc {
                     let px = self.gen_pure(expr);
@@ -382,7 +352,7 @@ impl<'a> CodeGen<'a> {
                 };
                 let st = self.ast.nodes[expr].expr_type.unwrap();
                 if let TypeKind::PrimInt(is) = self.ast.types[to_type].kind {
-                    return self.cast_int(&x, st, to_type, is, self.ast.nodes[n].flat, ln);
+                    return self.cast_int(&x, st, to_type, is, unchecked, ln);
                 }
                 let flt = if self.is_f32_t(Some(to_type)) {
                     "float"
@@ -571,17 +541,19 @@ impl<'a> CodeGen<'a> {
         let (binder, v) = (arm.binder.unwrap(), arm.variants[0]);
         let (vt, mut bn) = (self.variant_type(et, v), self.local_name(binder));
         let v_nm = Self::sanitize(&self.ast.enums[en].variants[v].name);
-        let (vm, ts, ct) = (
+        let (vm, ts) = (
             matches!(
                 self.ast.types[et].kind,
                 TypeKind::Enum { varmode: true, .. }
             ),
             self.tag_size(en),
-            self.ct(et, true),
         );
         let payload = match (vm, isref) {
             (true, _) => format!("({p} + {ts})"),
-            (false, true) => format!("((uint8_t *)&(({ct} *){p})->u.v_{v_nm})"),
+            (false, true) => {
+                let ct = self.ct(et, true);
+                format!("((uint8_t *)&(({ct} *){p})->u.v_{v_nm})")
+            }
             _ => String::new(),
         };
         if arm.pat.as_ref().is_some_and(|pt| pt.by_ref) {
@@ -646,6 +618,8 @@ impl<'a> CodeGen<'a> {
                         cg.gen_any(b, d.clone());
                     }
                 });
+            }
+            if !arms.is_empty() {
                 self.l("}");
             }
             self.termjump = false;
@@ -690,6 +664,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn cg_any(&mut self, n: NodeId, d: Dst) {
+        let (et, ln) = (self.ast.nodes[n].expr_type, self.ast.nodes[n].line);
         match self.ast.nodes[n].kind {
             NodeKind::Block { .. } => {
                 let f = self.gen_inline_args(n);
@@ -703,6 +678,49 @@ impl<'a> CodeGen<'a> {
             NodeKind::While { .. } => self.cg_while_any(n, &d),
             NodeKind::LoopExpr { .. } => self.cg_loop_expr_any(n, &d),
             NodeKind::ForLoop { .. } => self.cg_for_loop_any(n, &d),
+            NodeKind::Unary {
+                op: TType::Minus,
+                expr: child,
+            } if d.k == DstKind::LValue && self.is_aggr_t(et) => {
+                let v = self.gen_val(child);
+                self.gen_elemwise_neg_into(et.unwrap(), ln, &v, &d.s);
+            }
+            NodeKind::Binary { op, lhs, rhs } if d.k == DstKind::LValue && self.is_aggr_t(et) => {
+                let (l, r) = self.elemwise_operands(n);
+                let et_u = et.unwrap();
+                let lt = self.operand_t(self.ast.nodes[lhs].expr_type.unwrap());
+                let rt = self.operand_t(self.ast.nodes[rhs].expr_type.unwrap());
+                let ek = std::mem::discriminant(&self.ast.types[et_u].kind);
+                let ld = std::mem::discriminant(&self.ast.types[lt].kind) != ek;
+                let rd = std::mem::discriminant(&self.ast.types[rt].kind) != ek;
+                self.gen_elemwise_into(et_u, op, ln, (&l, &r), &d.s, (ld, rd));
+            }
+            NodeKind::SliceExpr { .. }
+                if d.k == DstKind::LValue
+                    && !d.pool
+                    && d.t.is_some_and(|dt| {
+                        matches!(self.ast.types[dt].kind, TypeKind::Slice { .. })
+                    })
+                    && et.is_some_and(|e| {
+                        matches!(self.ast.types[e].kind, TypeKind::Slice { .. })
+                    }) =>
+            {
+                if self.ct(d.t.unwrap(), true) == self.ct(et.unwrap(), true) && Self::is_cname(&d.s)
+                {
+                    self.gen_slice(n, &d.s);
+                } else {
+                    self.leaf_any(n, &d);
+                }
+            }
+            NodeKind::Return { .. }
+            | NodeKind::Break(_)
+            | NodeKind::Continue
+            | NodeKind::Defer(_)
+            | NodeKind::VarDecl { .. }
+            | NodeKind::Assign { .. }
+            | NodeKind::IncDec { .. }
+            | NodeKind::FnDecl(_)
+            | NodeKind::AssertStmt { .. } => self.gen_stmt2(n),
             _ => self.leaf_any(n, &d),
         }
     }

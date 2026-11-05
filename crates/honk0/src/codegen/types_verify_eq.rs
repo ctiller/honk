@@ -206,7 +206,7 @@ impl<'a> CodeGen<'a> {
                 }
                 ArrayKind::Var => {
                     let (ls, v) = (self.len_store(t), self.v_tmp());
-                    b.push_str("    {\n        int64_t {v}n;\n");
+                    let _ = writeln!(b, "    {{\n        int64_t {v}n;");
                     if ls == IntStorage::Varint {
                         let _ = writeln!(
                             b,
@@ -234,7 +234,7 @@ impl<'a> CodeGen<'a> {
                 }
                 ArrayKind::Limited => {
                     let (v, stat) = (self.v_tmp(), self.is_fix(t));
-                    b.push_str("    {\n        int64_t {v}s = {q}, {v}n;\n");
+                    let _ = writeln!(b, "    {{\n        int64_t {v}s = {q}, {v}n;");
                     let sz_step = if stat {
                         let (fsz, asz) = (self.fixed_size(t), self.arr_size(t));
                         let (ict, isz) = (

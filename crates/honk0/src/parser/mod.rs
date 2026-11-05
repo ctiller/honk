@@ -243,8 +243,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             | TType::Recursive
             | TType::ThreadFn
             | TType::Extern
-            | TType::Export
-            | TType::Simd => true,
+            | TType::Export => true,
             TType::Fn => self.lex.next == TType::Ident || self.lex.next == TType::ColonColon,
             TType::Import | TType::Namespace | TType::Struct | TType::Enum | TType::Type => {
                 declaration
@@ -562,7 +561,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     self.advance();
                     sz
                 } else {
-                    0
+                    -1
                 };
                 fields.push(Field {
                     name: String::new(),
@@ -602,7 +601,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     default_val,
                     is_const: constq || letq,
                     is_pad: false,
-                    pad_size: 0,
+                    pad_size: -1,
                     line: fline,
                     doc: fdoc,
                 });

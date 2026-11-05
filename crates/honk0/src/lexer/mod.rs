@@ -16,6 +16,8 @@ pub struct LexerState {
     pub next: TType,
     pub attr: String,
     pub nextattr: String,
+    pub bval: Vec<u8>,
+    pub nextbval: Vec<u8>,
     pub ival: i64,
     pub nextival: i64,
     pub is_uns: bool,
@@ -48,6 +50,8 @@ pub struct Lexer<'a> {
     pub next: TType,
     pub attr: String,
     pub nextattr: String,
+    pub bval: Vec<u8>,
+    pub nextbval: Vec<u8>,
     pub ival: i64,
     pub nextival: i64,
     pub is_uns: bool,
@@ -90,6 +94,8 @@ impl<'a> Lexer<'a> {
             next: TType::Eof,
             attr: String::new(),
             nextattr: String::new(),
+            bval: Vec::new(),
+            nextbval: Vec::new(),
             ival: 0,
             nextival: 0,
             is_uns: false,
@@ -130,6 +136,7 @@ impl<'a> Lexer<'a> {
         self.prev_col = self.tok_pos.saturating_sub(self.tok_line_start) + 1;
         self.token = self.next;
         self.attr = std::mem::take(&mut self.nextattr);
+        self.bval = std::mem::take(&mut self.nextbval);
         self.ival = self.nextival;
         self.is_uns = self.nextis_uns;
         self.fval = self.nextfval;
@@ -162,6 +169,8 @@ impl<'a> Lexer<'a> {
             next: self.next,
             attr: self.attr.clone(),
             nextattr: self.nextattr.clone(),
+            bval: self.bval.clone(),
+            nextbval: self.nextbval.clone(),
             ival: self.ival,
             nextival: self.nextival,
             is_uns: self.is_uns,
@@ -191,6 +200,8 @@ impl<'a> Lexer<'a> {
         self.next = s.next;
         self.attr = s.attr;
         self.nextattr = s.nextattr;
+        self.bval = s.bval;
+        self.nextbval = s.nextbval;
         self.ival = s.ival;
         self.nextival = s.nextival;
         self.is_uns = s.is_uns;
@@ -527,7 +538,6 @@ impl<'a> Lexer<'a> {
             "fn" => TType::Fn,
             "thread_fn" => TType::ThreadFn,
             "export" => TType::Export,
-            "simd" => TType::Simd,
             "recursive" => TType::Recursive,
             "let" => TType::Let,
             "var" => TType::Var,

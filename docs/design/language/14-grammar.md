@@ -35,7 +35,7 @@ fndecl     := verifiedattr? fnqual* fnkind declname generics?
               contract* (blockexpr | ("=" strlit)? ";")
 fnkind     := "fn" | "thread_fn"
 fnqual     := "property"? "spec" | "proof" | "checkfree" | "export" strlit?
-            | "extern" strlit? | "simd" | "inline" | "recursive"
+            | "extern" strlit? | "inline" | "recursive"
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
 effectlist := qname tyargs? ("," qname tyargs?)* ","?
 contract   := ("requires" | "ensures" | "decreases") expr ";"?

@@ -435,7 +435,7 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Dot { .. } => self.ast.nodes[n].variant.is_some(),
             NodeKind::Call { .. } => {
                 if let Some(ci) = &self.ast.nodes[n].call_info {
-                    if ci.builtin == 14 {
+                    if ci.builtin == crate::builtins::BuiltinKind::Default as i32 {
                         return true;
                     }
                     if let Some(tail) = ci.fv_body

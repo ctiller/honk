@@ -508,7 +508,7 @@ impl<'a> CodeGen<'a> {
         if let Some(m) = msg
             && let NodeKind::StrLit { val, .. } = &self.ast.nodes[m].kind
         {
-            let (cstr, sz) = (Self::c_str(val.as_bytes()), val.len());
+            let (cstr, sz) = (Self::c_str(val), val.len());
             return format!("gs_abort_msg((const uint8_t *){cstr}, {sz}, {largs})");
         }
         format!("gs_abort({error}, {largs})")

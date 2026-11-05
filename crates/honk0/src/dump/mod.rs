@@ -9,21 +9,27 @@ pub mod expr;
 pub use decl::*;
 pub use expr::*;
 
-pub fn escape_string(s: &mut String, v: &str, quote: char) {
+pub fn escape_string(s: &mut String, v: impl AsRef<[u8]>, quote: char) {
+    let v = v.as_ref();
     s.push(quote);
-    for c in v.chars() {
-        match c {
-            '\n' => s.push_str("\\n"),
-            '\t' => s.push_str("\\t"),
-            '\r' => s.push_str("\\r"),
-            '\0' => s.push_str("\\0"),
-            '\\' => s.push_str("\\\\"),
-            '"' => s.push_str("\\\""),
-            '\'' => s.push_str("\\\'"),
-            _ if (c as u32) < 32 || c as u32 == 127 => {
-                let _ = write!(s, "\\x{:02x}", c as u32);
+    for chunk in v.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' => s.push_str("\\n"),
+                '\t' => s.push_str("\\t"),
+                '\r' => s.push_str("\\r"),
+                '\0' => s.push_str("\\0"),
+                '\\' => s.push_str("\\\\"),
+                '"' => s.push_str("\\\""),
+                '\'' => s.push_str("\\\'"),
+                _ if (c as u32) < 32 || c as u32 == 127 => {
+                    let _ = write!(s, "\\x{:02x}", c as u32);
+                }
+                _ => s.push(c),
             }
-            _ => s.push(c),
+        }
+        for &b in chunk.invalid() {
+            let _ = write!(s, "\\x{b:02x}");
         }
     }
     s.push(quote);

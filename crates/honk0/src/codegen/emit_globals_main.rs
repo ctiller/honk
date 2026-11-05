@@ -110,8 +110,7 @@ impl<'a> CodeGen<'a> {
                         if k > MAXSTATICELEMS || !self.is_u8(sub) || val.len() as i64 != k {
                             return false;
                         }
-                        let bytes: Vec<String> =
-                            val.as_bytes().iter().map(|b| format!("{b}")).collect();
+                        let bytes: Vec<String> = val.iter().map(|b| format!("{b}")).collect();
                         *out = format!("{{ {{ {} }} }}", bytes.join(", "));
                         true
                     }
@@ -585,7 +584,7 @@ impl<'a> CodeGen<'a> {
             args.push(self.caller_loc(self.ast.nodes[c].line));
         }
         if grows {
-            self.mark_flush("");
+            self.mark_flush("*");
         }
         let argstr = args.join(", ");
         let mut ret = Vec::new();
@@ -597,7 +596,7 @@ impl<'a> CodeGen<'a> {
             self.l(format!("{callee}({argstr});"));
         }
         if grows {
-            self.mark_reload("");
+            self.mark_reload("*");
         }
         ret
     }

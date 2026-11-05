@@ -545,4 +545,183 @@ impl<'a> CodeGen<'a> {
             ""
         }
     }
+
+    pub fn param_fields(&mut self, t: TypeId, pool: bool) -> Vec<(String, String)> {
+        const POOL_FIELDS: [(&str, &str); 4] = [
+            ("gs_rhdr *", "hdr"),
+            ("gs_stack *", "stk"),
+            ("gs_rhdr *", "fl"),
+            ("gs_stack *", "flstk"),
+        ];
+        const SLICE_FIELDS: [(&str, &str); 2] = [("void *", "data"), ("int64_t ", "len")];
+        let p: &[(&str, &str)] = match () {
+            _ if pool => &POOL_FIELDS,
+            _ if self.is_fat_ref(t) => &POOL_FIELDS[..2],
+            _ if matches!(self.ast.types[t].kind, TypeKind::Slice { .. }) => &SLICE_FIELDS,
+            _ => &[],
+        };
+        p.iter().map(|&(a, b)| (a.into(), b.into())).collect()
+    }
+
+    pub fn push_arg(&mut self, args: &mut Vec<String>, t: TypeId, pool: bool, v: &str) {
+        let fs = self.param_fields(t, pool);
+        if fs.is_empty() {
+            return args.push(v.into());
+        }
+        let mut x = v.to_string();
+        if !Self::is_cname(v) {
+            let ty = if pool {
+                "gs_pref".into()
+            } else {
+                self.ct(t, false)
+            };
+            x = self.t();
+            self.l(format!("{ty} {x} = {v};"));
+        }
+        for (_, f) in fs {
+            args.push(format!("{x}.{f}"));
+        }
+    }
+
+    fn add_val(&mut self, p: &mut Vec<String>, t: TypeId, ct: &str, pn: &str, fl: (bool, bool)) {
+        let (pool, d) = fl;
+        let fs = self.param_fields(t, pool);
+        if fs.is_empty() {
+            return p.push(format!("{ct} {pn}"));
+        }
+        let mut sets = String::new();
+        for (f_ty, f_name) in fs {
+            let base = format!("{pn}_{f_name}");
+            let m = if d { self.unique2(&base) } else { base };
+            p.push(format!("{f_ty}{m}"));
+            let _ = write!(sets, " {pn}.{f_name} = {m};");
+        }
+        d.then(|| writeln!(self.paramcopies, "    {ct} {pn};{sets}"));
+    }
+
+    fn emit_split_root(&mut self, p: &mut Vec<String>, pt: TypeId, pn: &str, d: bool) {
+        let TypeKind::Ref { sub, .. } = self.ast.types[pt].kind else {
+            unreachable!()
+        };
+        let ri = self.si(sub);
+        let mut sets = String::new();
+        let (line, st) = (self.ast.types[pt].line, self.ast.structinsts[ri].st);
+        for (f, &ft_opt) in self.ast.structinsts[ri].ftypes.clone().iter().enumerate() {
+            let Some(ft) = ft_opt else { continue };
+            let rt = self.ast.ref_to(ft, line, false);
+            let fn_name = Self::sanitize(&self.ast.structs[st].fields[f].name);
+            let mut fs = self.param_fields(rt, false);
+            if fs.is_empty() {
+                fs.push((format!("{} ", self.ct(rt, true)), String::new()));
+            }
+            for (c_ty, member) in fs {
+                let (mut path, mut base) = (fn_name.clone(), format!("{pn}_{fn_name}"));
+                if !member.is_empty() {
+                    path = format!("{fn_name}.{member}");
+                    base = format!("{pn}_{fn_name}_{member}");
+                }
+                let m = if d { self.unique2(&base) } else { base };
+                p.push(format!("{c_ty}{m}"));
+                let _ = write!(sets, " {pn}.{path} = {m};");
+            }
+        }
+        if d {
+            let ct = self.ct(sub, false);
+            let _ = writeln!(self.paramcopies, "    {ct} {pn};{sets}");
+        }
+    }
+
+    fn emit_p(&mut self, p: &mut Vec<String>, n: &str, v: VarDefId, t: TypeId, fl: u8) {
+        let (d, is_fv, pool) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0);
+        if pool {
+            self.emit_core_types();
+            self.add_val(p, t, "gs_pref", n, (true, d));
+        } else if !is_fv && self.splitroots.contains(&v) {
+            self.emit_split_root(p, t, n, d);
+        } else if self.is_resz(t) {
+            self.emit_core_types();
+            let (st, star) = (format!("{n}_stk"), if is_fv { "*" } else { "" });
+            p.push(format!("{} {star}{n}", self.rz_ct(t)));
+            p.push(format!("gs_stack *{st}"));
+            if d {
+                self.vstk.insert(v, st);
+                is_fv.then(|| self.fvptr.insert(v));
+            }
+        } else if self.is_bytes_t(t) {
+            p.push(format!("uint8_t *{n}"));
+        } else if !is_fv && !self.is_large_fixed(t) {
+            let ct = self.ct(t, true);
+            self.add_val(p, t, &ct, n, (false, d));
+        } else {
+            let ty = if is_fv {
+                self.var_ct(v)
+            } else {
+                self.ct(t, true)
+            };
+            p.push(format!("{ty} *{n}"));
+            d.then(|| self.fvptr.insert(v));
+        }
+    }
+
+    pub fn sig_params(&mut self, sp: FnSpecId, decls: bool, er: bool) -> String {
+        decls.then(|| self.paramcopies.clear());
+        let mut p = Vec::new();
+        let params = self.ast.fnspecs[sp].params.clone();
+        let arg_types = self.ast.fnspecs[sp].arg_types.clone();
+        for (i, (&vd, &pt)) in params.iter().zip(&arg_types).enumerate() {
+            let n = if decls {
+                self.local_name(vd)
+            } else {
+                format!("p{i}")
+            };
+            let fl = decls as u8 | ((self.is_pool_param(sp, i) as u8) << 2);
+            self.emit_p(&mut p, &n, vd, pt, fl);
+        }
+        for (i, &fv) in self.sinfo[&sp].freevars.clone().iter().enumerate() {
+            let (reusable, fv_ty) = (
+                self.ast.vardefs[fv].reusable,
+                self.ast.vardefs[fv].ty.expect("fv type"),
+            );
+            let n = if decls {
+                self.local_name(fv)
+            } else {
+                format!("fv{i}")
+            };
+            let fl = decls as u8 | 2 | (((reusable != 0) as u8) << 2);
+            self.emit_p(&mut p, &n, fv, fv_ty, fl);
+        }
+        let cret = self.sinfo[&sp].cret;
+        for (i, &rt) in self.ast.fnspecs[sp].rets.clone().iter().enumerate() {
+            let resz_or_er = self.is_resz(rt) || (er && i == 0);
+            (resz_or_er || self.is_bytes_t(rt)).then(|| p.push(format!("gs_stack *gs_dst{i}")));
+            if resz_or_er {
+                let rl = if self.is_resz(rt) && self.is_frame_obj(rt) {
+                    self.ct(rt, true)
+                } else {
+                    "gs_i64".into()
+                };
+                p.push(format!("{rl} *gs_rl{i}"));
+            } else if !self.is_bytes_t(rt) && (i as i32) != cret {
+                p.push(format!("{} *gs_r{i}", self.ct(rt, true)));
+            }
+        }
+        let si = &self.sinfo[&sp];
+        si.needssp.then(|| p.push("int64_t gs_sp".into()));
+        si.located.then(|| p.push("const gs_loc *gs_at".into()));
+        if p.is_empty() {
+            "void".into()
+        } else {
+            p.join(", ")
+        }
+    }
+
+    pub fn sig_ret(&mut self, sp: FnSpecId) -> String {
+        let c = self.sinfo[&sp].cret;
+        if c >= 0 {
+            let rt = self.ast.fnspecs[sp].rets[c as usize];
+            self.ct(rt, false)
+        } else {
+            "void".into()
+        }
+    }
 }

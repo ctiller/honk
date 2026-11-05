@@ -128,9 +128,6 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
             if sf.checkfree && !(sf.is_nested && outer_cf) {
                 s.push_str("checkfree ");
             }
-            if sf.is_simd {
-                s.push_str("simd ");
-            }
             if sf.is_inline {
                 s.push_str("inline ");
             }

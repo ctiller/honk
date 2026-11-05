@@ -52,7 +52,7 @@ static GS_NORETURN void gs_end(int code);
 
 GS_API GS_NORETURN void gs_panic(const char *msg) {
     fprintf(stderr, "honk runtime error: %s\n", msg);
-    gs_end(1);
+    gs_end(70);
 }
 
 /* Where an abort in a contained worker returns to (gs_run_contained), and
@@ -81,7 +81,7 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
         fwrite(msg, 1, (size_t)len, stderr);
         if (file) fprintf(stderr, " (%s:%d)\n", file, line);
         else fputc('\n', stderr);
-        gs_end(1);
+        gs_end(70);
     }
     memcpy(text, lead, (size_t)pre);
     if (len) memcpy(text + pre, msg, (size_t)len);
@@ -95,7 +95,7 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
-    gs_end(1);
+    gs_end(70);
 }
 
 /* gs_fail with the message printf formats. */
@@ -277,7 +277,7 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
         if ((uintptr_t)at - (uintptr_t)r->base < r->size) {
             char msg[GS_OVERFLOW_TEXT];
             fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
-            gs_end(1);
+            gs_end(70);
         }
     }
     gs_panic("data stack overflow");
@@ -332,7 +332,7 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
         static const char msg[] = "honk runtime error: native call stack overflow\n";
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, sizeof(msg) - 1, &written, NULL);
-        ExitProcess(1);
+        ExitProcess(70);
     }
     if (code != STATUS_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -357,13 +357,13 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
                 DWORD written;
                 WriteFile(GetStdHandle(STD_ERROR_HANDLE), nomem, sizeof(nomem) - 1, &written,
                           NULL);
-                ExitProcess(1);
+                ExitProcess(70);
             }
             char msg[GS_OVERFLOW_TEXT];
             DWORD written;
             WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)gs_overflow_text(msg, r),
                       &written, NULL);
-            ExitProcess(1);
+            ExitProcess(70);
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -470,14 +470,14 @@ static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
             char msg[GS_OVERFLOW_TEXT];
             ssize_t w = write(2, msg, gs_overflow_text(msg, r));
             (void)w;
-            _exit(1);
+            _exit(70);
         }
     }
     if ((uintptr_t)hit - gs_native_lo < gs_native_hi - gs_native_lo) {
         static const char msg[] = "honk runtime error: native call stack overflow\n";
         ssize_t w = write(2, msg, sizeof(msg) - 1);
         (void)w;
-        _exit(1);
+        _exit(70);
     }
     /* Not ours: the access faults again under what handled it before, the
        default action or a sanitizer's report. */

@@ -588,6 +588,7 @@ impl<'a> CodeGen<'a> {
                 ty,
                 unchecked,
             } => {
+                let ty = self.ast.nodes[n].to_type.unwrap_or(ty);
                 let st = self.ast.nodes[expr].expr_type;
                 let no_bc = self.ast.types[ty].is_index_t() && !self.ast.nodes[n].nobc;
                 if !(is_int(self.ast, st) || is_flt(self.ast, st)) || no_bc {

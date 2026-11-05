@@ -203,7 +203,7 @@ impl Inliner {
                         n_defaults: ci.n_defaults,
                         pool_check: ci.pool_check,
                         qtype: ci.qtype,
-                        shader_blob: ci.shader_blob,
+                        embedded_blob: ci.embedded_blob,
                     }));
                 }
                 c

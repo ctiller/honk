@@ -258,11 +258,7 @@ pub fn verify_source_typecheck(
     }
 }
 
-pub fn run_typecheck_suite(
-    repo_root: &Path,
-    stdlib_dirs: &[PathBuf],
-    admit: bool,
-) -> Result<(usize, usize), Vec<String>> {
+pub fn collect_suite_files(repo_root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_honk_files(&repo_root.join("tests"), &mut files);
     let mut stdlib_files = Vec::new();
@@ -287,6 +283,15 @@ pub fn run_typecheck_suite(
         }
     }
     files.sort();
+    files
+}
+
+pub fn run_typecheck_suite(
+    repo_root: &Path,
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+) -> Result<(usize, usize), Vec<String>> {
+    let files = collect_suite_files(repo_root);
 
     let results: Vec<Result<bool, String>> = files
         .par_iter()

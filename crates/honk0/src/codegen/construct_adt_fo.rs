@@ -136,7 +136,9 @@ impl<'a> CodeGen<'a> {
                 if let Some(ci) = &self.ast.nodes[n].call_info {
                     if let Some(fb) = ci.fv_body {
                         from = self.ast.nodes[fb].expr_type;
-                    } else if ci.builtin != 15 && !ci.ret_types.is_empty() {
+                    } else if ci.builtin != crate::builtins::BuiltinKind::Copy as i32
+                        && !ci.ret_types.is_empty()
+                    {
                         from = Some(ci.ret_types[0]);
                     }
                 }

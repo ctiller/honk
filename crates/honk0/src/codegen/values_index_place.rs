@@ -562,9 +562,11 @@ impl<'a> CodeGen<'a> {
     pub fn field_loc_at(&mut self, mut lv: Loc, fieldidx: usize) -> Loc {
         let lvt = lv.t.expect("field_loc_at on untyped Loc");
         if let TypeKind::Struct { st, .. } = self.ast.types[lvt].kind {
+            let si = self.si(lvt);
             let is_root = self.ast.structs[st].is_root;
             let fields = self.ast.structs[st].fields.clone();
-            let ft = fields[fieldidx].ty.expect("field type missing");
+            let ftypes = self.ast.structinsts[si].ftypes.clone();
+            let ft = ftypes[fieldidx].expect("field type missing");
             let fname = Self::sanitize(&fields[fieldidx].name);
             let s = format!("{}.{fname}", lv.s);
             if is_root {
@@ -606,7 +608,6 @@ impl<'a> CodeGen<'a> {
                 lv.viaref = lv.viaref || matches!(self.ast.types[ft].kind, TypeKind::Ref { .. });
                 return lv;
             }
-            let ftypes: Vec<Option<TypeId>> = fields.iter().map(|f| f.ty).collect();
             let ptr = self.field_ptr(&lv.s, &fields, &ftypes, fieldidx);
             return self.bytes_loc(&ptr, ft, &lv);
         }
@@ -617,15 +618,16 @@ impl<'a> CodeGen<'a> {
             },
             _ => self.fail(Line::default(), "internal: field of a non-struct location"),
         };
+        let ei = self.ei_var(lvt);
         let vfields = self.ast.enums[en].variants[var_idx].fields.clone();
-        let ft = vfields[fieldidx].ty.expect("variant field ty missing");
+        let ftypes = self.ast.enuminsts[ei].vftypes[var_idx].clone();
+        let ft = ftypes[fieldidx].expect("variant field ty missing");
         if lv.val {
             lv.s = format!("{}.{}", lv.s, Self::sanitize(&vfields[fieldidx].name));
             lv.viaref = lv.viaref || matches!(self.ast.types[ft].kind, TypeKind::Ref { .. });
             lv.t = Some(ft);
             lv
         } else {
-            let ftypes: Vec<Option<TypeId>> = vfields.iter().map(|f| f.ty).collect();
             let ptr = self.field_ptr(&lv.s, &vfields, &ftypes, fieldidx);
             self.bytes_loc(&ptr, ft, &lv)
         }

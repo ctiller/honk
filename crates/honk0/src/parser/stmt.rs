@@ -84,7 +84,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::ThreadFn
                 | TType::Extern
                 | TType::Export
-                | TType::Simd
                 | TType::Defer => true,
                 _ => {
                     (self.is_contextual("tracked")
@@ -97,7 +96,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                                 self.lex.next,
                                 TType::Fn
                                     | TType::Recursive
-                                    | TType::Simd
                                     | TType::ThreadFn
                                     | TType::Extern
                                     | TType::Export
@@ -374,7 +372,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::ThreadFn
                 | TType::Extern
                 | TType::Export
-                | TType::Simd
         ) || (self.is_contextual("tracked")
             && matches!(self.lex.next, TType::Struct | TType::Enum))
             || ((self.is_contextual("inline")
@@ -383,12 +380,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 || self.is_contextual("proof"))
                 && (matches!(
                     self.lex.next,
-                    TType::Fn
-                        | TType::Recursive
-                        | TType::Simd
-                        | TType::ThreadFn
-                        | TType::Extern
-                        | TType::Export
+                    TType::Fn | TType::Recursive | TType::ThreadFn | TType::Extern | TType::Export
                 ) || self.is_next_contextual("inline")
                     || self.is_next_contextual("checkfree")))
             || (self.is_contextual("effect") && self.lex.next == TType::Ident)
@@ -428,8 +420,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::Recursive
                 | TType::ThreadFn
                 | TType::Extern
-                | TType::Export
-                | TType::Simd => {
+                | TType::Export => {
                     self.fail(format!(
                         "defer takes a statement or a block, not `{}`",
                         self.tok_str()

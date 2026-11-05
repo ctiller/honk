@@ -68,7 +68,7 @@ pub struct Ast {
     pub enuminsts: Vec<EnumInst>,
     pub fnspecs: FnSpecVec,
     pub exemplarspecs: Vec<FnSpec>,
-    pub shaders: HashMap<String, String>,
+    pub embedded_files: HashMap<String, Vec<u8>>,
     pub imports: Vec<(Line, Line, String)>,
     pub exemplars: bool,
 }
@@ -108,7 +108,7 @@ impl Ast {
             enuminsts: Vec::new(),
             fnspecs: FnSpecVec::new(),
             exemplarspecs: Vec::new(),
-            shaders: HashMap::new(),
+            embedded_files: HashMap::new(),
             imports: Vec::new(),
             exemplars: false,
         };

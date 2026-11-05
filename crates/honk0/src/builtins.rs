@@ -58,7 +58,6 @@ pub enum BuiltinKind {
     ToBytes,
     BytesOf,
     FromBytes,
-    EmbedShader,
     EmbedFile,
     Len,
     Cap,
@@ -108,7 +107,7 @@ macro_rules! def {
     };
 }
 
-pub const BUILTIN_DEFS: [BuiltinDef; 39] = [
+pub const BUILTIN_DEFS: [BuiltinDef; 38] = [
     def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
     def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
     def!(
@@ -238,17 +237,6 @@ pub const BUILTIN_DEFS: [BuiltinDef; 39] = [
         0,
         "",
         BF_TYARGS
-    ),
-    def!(
-        BuiltinKind::EmbedShader,
-        "embed_shader",
-        1,
-        99,
-        "",
-        "",
-        0,
-        "",
-        0
     ),
     def!(BuiltinKind::EmbedFile, "embed_file", 1, 1, "", "", 0, "", 0),
     def!(
@@ -462,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_builtins_table() {
-        assert_eq!(BUILTIN_DEFS.len(), 39);
+        assert_eq!(BUILTIN_DEFS.len(), 38);
         for (i, def) in BUILTIN_DEFS.iter().enumerate() {
             assert_eq!(def.kind as usize, i);
             assert_eq!(builtin_of(def.kind).name, def.name);

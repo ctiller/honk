@@ -62,16 +62,21 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn render_lit(&mut self, out: &mut Loc, text: &str) {
-        let (top, raw) = (self.top(&out.stk), self.str_raw(text));
-        let (len, lv) = (text.len(), &out.lenlv);
-        self.l(format!("GS_MEMCPY({top}, {raw}, {len});\n{lv} += {len};"));
+        let (top, raw, len) = (
+            self.top(&out.stk),
+            self.str_raw(text.as_bytes()),
+            text.len(),
+        );
+        self.l(format!("GS_MEMCPY({top}, {raw}, {len});"));
         self.bump(&out.stk, &len.to_string());
+        self.l(format!("{} += {len};", out.lenlv));
     }
 
     pub fn render_n(&mut self, out: &mut Loc, nexpr: &str) {
         let n = self.t();
-        self.l(format!("int64_t {n} = {nexpr};\n{} += {n};", out.lenlv));
+        self.l(format!("int64_t {n} = {nexpr};"));
         self.bump(&out.stk, &n);
+        self.l(format!("{} += {n};", out.lenlv));
     }
 
     fn fmt_prim_expr(k: &TypeKind, dst: &str, v: &str) -> String {
@@ -184,7 +189,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
             TK::Array { sub, .. } | TK::Slice { sub } => {
-                let (v, top) = (self.array_view(&lv), self.top(&out.stk));
+                let v = self.array_view(&lv);
                 if self.ast.types[sub].is_u8() {
                     if nested {
                         let (top, elems, len) = (self.top(&out.stk), &v.elems, &v.len);
@@ -194,15 +199,23 @@ impl<'a> CodeGen<'a> {
                         );
                     } else {
                         let (n, cp, elems, len) = (self.t(), Self::copy_fn(), &v.elems, &v.len);
-                        self.l(format!("int64_t {n} = {len};\n{cp}({top}, (const uint8_t *)({elems}), (size_t){n});\n{} += {n};", out.lenlv));
+                        self.l(format!("int64_t {n} = {len};"));
+                        let top = self.top(&out.stk);
+                        self.l(format!(
+                            "{cp}({top}, (const uint8_t *)({elems}), (size_t){n});"
+                        ));
                         self.bump(&out.stk, &n);
+                        self.l(format!("{} += {n};", out.lenlv));
                     }
                     return;
                 }
                 self.render_lit(out, "[");
                 let (i, cnt, p) = (self.t(), self.t(), self.t());
-                let ct = self.ct(sub, false);
-                let pty = if v.typedelems { &ct } else { "uint8_t" };
+                let pty = if v.typedelems {
+                    self.ct(sub, false)
+                } else {
+                    "uint8_t".to_string()
+                };
                 let (len, elems) = (&v.len, &v.elems);
                 self.l(format!("int64_t {cnt} = {len};\n{pty} *{p} = {elems};"));
                 self.l(format!("for (int64_t {i} = 0; {i} < {cnt}; {i}++) {{"));
@@ -233,24 +246,23 @@ impl<'a> CodeGen<'a> {
                 self.l("}");
                 self.render_lit(out, "]");
             }
-            TK::Struct { st, inst, .. } => {
+            TK::Struct { st, .. } => {
+                let si = self.si(t);
                 let mut name = String::new();
                 crate::dump::dump_type(self.ast, t, &mut name, usize::MAX);
                 self.render_lit(out, &format!("{name} {{ "));
                 let f = self.ast.structs[st].fields.clone();
-                let ft = self.ast.structinsts[inst.unwrap()].ftypes.clone();
+                let ft = self.ast.structinsts[si].ftypes.clone();
                 self.render_fields(out, lv, &f, &ft, c, ln);
             }
             TK::Variant { .. } => self.render_variant(out, lv, t, c, ln),
-            TK::Enum {
-                en, varmode, inst, ..
-            } => {
-                let (ei, ts) = (inst.unwrap(), self.tag_size(en));
+            TK::Enum { en, varmode, .. } => {
+                let (ei, ts) = (self.ei_of(t), self.tag_size(en));
                 let ict = Self::int_ct(self.tag_store(en), false);
                 let tag = if lv.val {
                     format!("{}.tag", lv.s)
                 } else if varmode {
-                    format!("*({ict} *)({}))", lv.s)
+                    format!("*({ict} *)({})", lv.s)
                 } else {
                     format!("(({} *)({}))->tag", self.ct(t, false), lv.s)
                 };
@@ -268,10 +280,10 @@ impl<'a> CodeGen<'a> {
                         if lv.val {
                             pl.s = format!("{}.u.v_{sn}", lv.s);
                         } else {
-                            let ct = self.ct(t, false);
                             let ptr = if varmode {
                                 format!("(({}) + {ts})", lv.s)
                             } else {
+                                let ct = self.ct(t, false);
                                 format!("((uint8_t *)&(({ct} *)({}))->u.v_{sn})", lv.s)
                             };
                             pl = self.bytes_loc(&ptr, vt, &lv);
@@ -301,13 +313,11 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn render_variant(&mut self, out: &mut Loc, lv: Loc, t: TypeId, c: NodeId, ln: Line) {
-        let (adt, vi) = match self.ast.types[t].kind {
-            TypeKind::Variant { adt, variant, .. } => (adt, variant.unwrap()),
+        let vi = match self.ast.types[t].kind {
+            TypeKind::Variant { variant, .. } => variant.unwrap(),
             _ => unreachable!(),
         };
-        let TypeKind::Enum { inst: Some(ei), .. } = self.ast.types[adt].kind else {
-            unreachable!()
-        };
+        let ei = self.ei_var(t);
         let en = self.ast.enuminsts[ei].en;
         let vname = self.ast.enums[en].variants[vi].name.clone();
         let f = self.ast.enums[en].variants[vi].fields.clone();
@@ -378,7 +388,7 @@ impl<'a> CodeGen<'a> {
         if self.is_large_fixed(pt) {
             arg = format!("&{}", self.snapshot(pt, &arg));
         }
-        self.mark_flush("");
+        self.mark_flush("*");
         let ki = self.sinfo.get(&sp).cloned().unwrap_or_default();
         if ki.needssp {
             self.no_stack_across_cycle_call(sp, ln);
@@ -394,7 +404,7 @@ impl<'a> CodeGen<'a> {
         args.extend(ki.needssp.then(|| self.sp_top()));
         args.extend(ki.located.then(|| self.caller_loc(ln)));
         self.l(format!("{}({});", ki.cname, args.join(", ")));
-        self.mark_reload("");
+        self.mark_reload("*");
         self.pop_sc();
     }
 
@@ -424,11 +434,12 @@ impl<'a> CodeGen<'a> {
 
     pub fn emit_render_call(&mut self, out: &mut Loc, lv: &Loc, t: TypeId, ln: Line) {
         assert!(!out.hdr.is_empty() && !out.stk.is_empty());
-        let (f, r) = (self.render_fn(t, ln), self.rref_of(&out.hdr, &out.stk));
+        let f = self.render_fn(t, ln);
+        self.mark_flush("*");
+        let r = self.rref_of(&out.hdr, &out.stk);
         let arg = self.ref_arg(lv, t, ln);
-        self.mark_flush("");
         self.l(format!("{f}({r}, {arg});"));
-        self.mark_reload("");
+        self.mark_reload("*");
     }
 
     pub fn emit_render_fn(&mut self, r: RenderFnReq) {
@@ -502,24 +513,6 @@ impl<'a> CodeGen<'a> {
         Self::fmt_prim_expr(&self.ast.types[t].kind, dst, &gx)
     }
 
-    fn fmt_chunk(&mut self, a: NodeId, c: NodeId, dst: &str, n: &str) -> (bool, String) {
-        let t = self.ast.nodes[a].expr_type.unwrap();
-        if !self.simple_text(c, t) {
-            let b = self.render_to_temp(a, c);
-            self.l(format!("int64_t {n} = {}.len;", b.hdr));
-            (true, format!("{}.base", b.hdr))
-        } else if self.ast.types[t].array_sub().is_some() || self.ast.types[t].slice_sub().is_some()
-        {
-            let se = self.gen_src_elems(a);
-            self.l(format!("int64_t {n} = {};", se.n));
-            (true, format!("(const uint8_t *)({})", se.elems))
-        } else {
-            let call = self.fmt_call(a, dst);
-            self.l(format!("int64_t {n} = {call};"));
-            (false, String::new())
-        }
-    }
-
     pub fn emit_format_into(&mut self, lv: Loc, a: NodeId, ln: Line, mut c: NodeId) {
         c = self.fmt_context(c, a);
         let (v, lvt) = (self.array_view(&lv), lv.t.expect("Loc t missing"));
@@ -537,22 +530,36 @@ impl<'a> CodeGen<'a> {
             self.render_loc(&mut out, rloc, t, false, c, ln);
             return;
         }
+        let mut bytes =
+            self.ast.types[t].array_sub().is_some() || self.ast.types[t].slice_sub().is_some();
         let n = self.t();
-        let buf = if limited { self.t() } else { self.top(&lv.stk) };
-        let ty = &self.ast.types[t];
-        let is_arr = ty.array_sub().is_some() || ty.slice_sub().is_some();
-        if limited && self.simple_text(c, t) && !is_arr {
-            self.l(format!("uint8_t {buf}[GS_FMT_MAX];"));
-        }
-        let (bytes, src) = self.fmt_chunk(a, c, &buf, &n);
-        if limited || bytes {
-            let s = if limited && !bytes { &buf } else { &src };
-            self.append_bytes(&lv, s, &n, ln);
+        let mut src = String::new();
+        if !self.simple_text(c, t) {
+            let b = self.render_to_temp(a, c);
+            self.l(format!("int64_t {n} = {}.len;", b.hdr));
+            src = format!("{}.base", b.hdr);
+            bytes = true;
+        } else if bytes {
+            let se = self.gen_src_elems(a);
+            self.l(format!("int64_t {n} = {};", se.n));
+            src = format!("(const uint8_t *)({})", se.elems);
+        } else if limited {
+            src = self.t();
+            self.l(format!("uint8_t {src}[GS_FMT_MAX];"));
+            let call = self.fmt_call(a, &src);
+            self.l(format!("int64_t {n} = {call};"));
         } else {
-            assert!(!lv.stk.is_empty());
-            self.bump(&lv.stk, &n);
-            self.l(format!("{} += {n};", v.lenlv));
+            let top = self.top(&lv.stk);
+            let call = self.fmt_call(a, &top);
+            self.l(format!("int64_t {n} = {call};"));
         }
+        if limited || bytes {
+            self.append_bytes(&lv, &src, &n, ln);
+            return;
+        }
+        assert!(!lv.stk.is_empty());
+        self.bump(&lv.stk, &n);
+        self.l(format!("{} += {n};", v.lenlv));
     }
 
     pub fn emit_str(&mut self, c: NodeId, an: &[NodeId], d0: Dst, ln: Line) -> Vec<String> {
@@ -578,11 +585,30 @@ impl<'a> CodeGen<'a> {
         let top = self.top(&stk);
         self.l(format!("uint8_t *{elems} = {top};\nint64_t {cnt} = 0;"));
         for &a in an {
-            let (ctx, n, top) = (self.fmt_context(c, a), self.t(), self.top(&stk));
-            let (bytes, src) = self.fmt_chunk(a, ctx, &top, &n);
-            if bytes {
-                let cp = Self::copy_fn();
-                self.l(format!("{cp}({top}, {src}, (size_t){n});"));
+            let (ctx, t, n) = (
+                self.fmt_context(c, a),
+                self.ast.nodes[a].expr_type.unwrap(),
+                self.t(),
+            );
+            if !self.simple_text(ctx, t) {
+                let b = self.render_to_temp(a, ctx);
+                self.l(format!("int64_t {n} = {}.len;", b.hdr));
+                let top = self.top(&stk);
+                self.l(format!("GS_MEMCPY({top}, {}.base, (size_t){n});", b.hdr));
+            } else if self.ast.types[t].array_sub().is_some()
+                || self.ast.types[t].slice_sub().is_some()
+            {
+                let se = self.gen_src_elems(a);
+                self.l(format!("int64_t {n} = {};", se.n));
+                let (cp, top) = (Self::copy_fn(), self.top(&stk));
+                self.l(format!(
+                    "{cp}({top}, (const uint8_t *)({}), (size_t){n});",
+                    se.elems
+                ));
+            } else {
+                let top = self.top(&stk);
+                let call = self.fmt_call(a, &top);
+                self.l(format!("int64_t {n} = {call};"));
             }
             self.bump(&stk, &n);
             self.l(format!("{cnt} += {n};"));
@@ -627,7 +653,11 @@ impl<'a> CodeGen<'a> {
             let nd = NrvoDest {
                 stk: format!("gs_dst{j}"),
                 prefix: rzarr,
-                ls: self.len_store(rt),
+                ls: if rzarr {
+                    self.len_store(rt)
+                } else {
+                    IntStorage::U32
+                },
                 lenlv: if !rzarr {
                     format!("(*gs_rl{j})")
                 } else {

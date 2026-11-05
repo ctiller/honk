@@ -27,7 +27,6 @@ fn new_function(
         is_nested,
         is_extern: false,
         is_export: false,
-        is_simd: false,
         is_inline: false,
         is_rec: false,
         is_thread: false,
