@@ -545,7 +545,9 @@ pub fn run_full_suite(
                     .map(|j| {
                         (
                             j.label.clone(),
-                            j.path.clone(),
+                            // Absolute: the worker runs elsewhere and derives
+                            // resource_dir() from it.
+                            std::path::absolute(&j.path).unwrap_or_else(|_| j.path.clone()),
                             j.jit_c_src.clone().unwrap(),
                             j.fm.timeout_duration(),
                         )

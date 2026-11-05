@@ -42,13 +42,13 @@ wrong_stdout: """
 ```
 
 Both `honk0 test` and `honkc test` implement the acceptance runner directly,
-passing each test case through the compiler, executing positive cases
-in-process via `libtcc` (`--jit`) or through emitted C99 and the native
-toolchain, and checking that every `spec` entry resolves to a heading in
-`docs/design/`. Each run gives its programs a fresh, empty working directory
-of its own, so concurrent runs share no scratch files. The contract is compilation acceptance or rejection and
-native exit status, stdout, stderr, and declared file effects. ASTs,
-generated C text, internal tables, and checker phases are not rewrite
+passing each test case through the compiler, executing positive cases in-process
+via `libtcc` (`--jit`) or through emitted C99 and the native toolchain, and
+checking that every `spec` entry resolves to a heading in `docs/design/`. Each
+run gives its programs a fresh, empty working directory of its own, so
+concurrent runs share no scratch files. The contract is compilation acceptance
+or rejection and native exit status, stdout, stderr, and declared file effects.
+ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
 
 ## Growing the corpus and rebuilding
