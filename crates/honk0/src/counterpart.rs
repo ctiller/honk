@@ -27,7 +27,7 @@ fn check_one(
     let cp = fm.counterpart.as_deref()?;
     let here = path.display();
     if !roots.contains(cp) {
-        return Some(Failure::new(
+        return Some(Failure::fatal(
             path,
             format!("{here}: counterpart `{cp}` is not an existing suite root"),
         ));
@@ -43,7 +43,7 @@ fn check_one(
         .and_then(|t| split_frontmatter(&t).ok())
         .is_some_and(|f| f.expect.as_deref() == Some("ok"));
     (!ok).then(|| {
-        Failure::new(
+        Failure::fatal(
             path,
             format!("{here}: counterpart `{cp}` must have `expect: \"ok\"`"),
         )

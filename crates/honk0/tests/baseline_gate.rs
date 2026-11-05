@@ -287,3 +287,32 @@ fn negative_oracles_fail_only_on_a_match() {
         );
     }
 }
+
+/// A baseline excuses a case's outcome, never its own form (testing.md): a
+/// listed case with an unresolved spec link or a missing counterpart still
+/// fails every mode.
+#[test]
+fn listing_does_not_excuse_a_cases_form() {
+    let bad_link =
+        "---\nspec: [\"docs/design/nowhere.md#1\"]\nexpect: \"ok\"\n---\nfn main() { }\n";
+    for (name, case) in [("badlink", 0), ("orphan", 1)] {
+        let root = Root::new(&format!("form-{name}"));
+        root.ok_case("tests/good.honk");
+        let rel = format!("tests/{name}.honk");
+        if case == 0 {
+            root.write(&rel, bad_link);
+        } else {
+            root.reject_case(&rel, "tests/nowhere.honk");
+        }
+        root.baseline(&format!("{rel}\n"));
+        for flags in [&[][..], &["--typecheck"], &["--parse"]] {
+            let out = root.run(flags);
+            let err = stderr(&out);
+            assert!(!out.status.success(), "{name} {flags:?}: {err}");
+            assert!(
+                !err.contains(&format!("KNOWN: {rel}")),
+                "{name} {flags:?}: {err}"
+            );
+        }
+    }
+}

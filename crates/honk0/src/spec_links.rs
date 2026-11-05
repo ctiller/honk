@@ -76,7 +76,7 @@ fn check_one(
             Some(_) => {}
         }
     }
-    errs.into_iter().map(|m| Failure::new(path, m)).collect()
+    errs.into_iter().map(|m| Failure::fatal(path, m)).collect()
 }
 
 /// The spec-link failures across a suite's files.
