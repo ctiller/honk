@@ -41,6 +41,9 @@ pub struct Lowerer<'a> {
     owner: Option<FnId>,
     next: usize,
     locals: HashMap<Option<FnId>, HashSet<String>>,
+    /// The nested functions declared around here, with the handlers their
+    /// declarations bound.
+    declared: Vec<(String, Env)>,
 }
 
 fn mangle(s: &str) -> String {
@@ -59,6 +62,7 @@ impl<'a> Lowerer<'a> {
             owner: None,
             next: 0,
             locals: HashMap::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -72,6 +76,7 @@ impl<'a> Lowerer<'a> {
             if let Some(b) = sf.body {
                 self.ctx = Some(f);
                 self.owner = Some(f);
+                self.declared.clear();
                 self.walk(b, &Vec::new());
             }
         }
@@ -108,9 +113,19 @@ impl<'a> Lowerer<'a> {
             Some(m) => m.row.clone(),
             None => self.rows.row_of(&fns),
         };
+        // A nested function's declaration already bound the handlers around
+        // it; only those installed since need a copy.
+        let bound: Env = match made {
+            None if fns.iter().all(|&f| self.ast.functions[f].is_nested) => {
+                let leaf = split_name(name, ns).0;
+                let d = self.declared.iter().rev().find(|(n, _)| n == leaf);
+                d.map(|(_, e)| e.clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         let sub: Env = env
             .iter()
-            .filter(|(e, _)| row.contains_key(e))
+            .filter(|h| row.contains_key(&h.0) && !bound.contains(h))
             .cloned()
             .collect();
         if sub.is_empty() {
@@ -169,6 +184,7 @@ impl<'a> Lowerer<'a> {
             },
         );
         let saved = (self.ctx, self.owner);
+        let depth = self.declared.len();
         for (i, &c) in made_fns.iter().enumerate() {
             self.ctx = if fns[i] < self.rows.rows.len() {
                 Some(fns[i])
@@ -179,6 +195,7 @@ impl<'a> Lowerer<'a> {
             if let Some(b) = self.ast.functions[c].body {
                 self.walk(b, &sub);
             }
+            self.declared.truncate(depth);
         }
         (self.ctx, self.owner) = saved;
         Some(copy)
@@ -199,13 +216,19 @@ impl<'a> Lowerer<'a> {
             NodeKind::WithExpr { .. } => return self.lower_with(n, env),
             NodeKind::FnDecl(f) => {
                 let f = *f;
+                let name = self.ast.functions[f].name.clone();
+                if !self.made.contains_key(&name) {
+                    self.declared.push((name, env.clone()));
+                }
                 if let Some(b) = self.ast.functions[f].body {
+                    let depth = self.declared.len();
                     let saved = (self.ctx, self.owner);
                     if f < self.rows.rows.len() {
                         self.ctx = Some(f);
                     }
                     self.owner = Some(f);
                     self.walk(b, env);
+                    self.declared.truncate(depth);
                     (self.ctx, self.owner) = saved;
                     if let Some(r) = self.rows.rows.get_mut(f) {
                         r.retain(|e, _| !env.iter().any(|(h, _)| h == e));

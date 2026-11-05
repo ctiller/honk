@@ -204,7 +204,7 @@ static DWORD WINAPI gs_os_pipe_worker(LPVOID arg) {
     } else {
         uint8_t buf[65536];
         DWORD n = 0;
-        while (ReadFile(j->h, buf, sizeof buf, &n, NULL) && n > 0)
+        while (ReadFile(j->h, buf, (DWORD)sizeof buf, &n, NULL) && n > 0)
             gs_bld_append(j->out, buf, (int64_t)n);
     }
     CloseHandle(j->h);
@@ -226,7 +226,7 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
         return -1;
     }
     free(cmd);
-    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
     HANDLE in_r, in_w, out_r, out_w, err_r, err_w;
     if (!CreatePipe(&in_r, &in_w, &sa, 0)) { free(wcmd); return -1; }
     if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
@@ -244,7 +244,7 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
-    si.cb = sizeof si;
+    si.cb = (DWORD)sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
