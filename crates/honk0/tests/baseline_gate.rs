@@ -225,3 +225,31 @@ fn counterparts_must_be_compiling_suite_roots() {
         stderr(&out)
     );
 }
+
+#[test]
+fn listed_front_end_failure_does_not_skip_execution() {
+    let root = Root::new("both");
+    root.ok_case("tests/good.honk");
+    root.ok_case("tests/counterpart.honk");
+    // A rejection test that does not reject: a front-end failure.
+    root.write(
+        "tests/no_reject.honk",
+        &format!("---\n{SPEC}\nexpect: \"reject\"\ncounterpart: \"tests/counterpart.honk\"\nphase: \"typecheck\"\nmessage: \"x\"\n---\nfn main() {{ }}\n"),
+    );
+    // A program whose exit code differs from its oracle: a runtime failure.
+    root.write(
+        "tests/wrong_exit.honk",
+        &format!("---\n{SPEC}\nexpect: \"ok\"\nexit: 3\n---\nfn main() {{ }}\n"),
+    );
+    root.baseline("tests/no_reject.honk\ntests/wrong_exit.honk\n");
+
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("KNOWN: tests/no_reject.honk: "));
+    assert!(stderr(&out).contains("KNOWN: tests/wrong_exit.honk: "));
+    assert!(
+        stdout(&out).contains("2 known failures"),
+        "{}",
+        stdout(&out)
+    );
+}
