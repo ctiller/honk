@@ -487,7 +487,7 @@ pub fn run_full_suite(
     let mut reject_verified = 0;
     let mut jit_jobs = Vec::new();
     let mut native_jobs = Vec::new();
-    let mut failures = Vec::new();
+    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
 
     for res in front_results {
         total_checked += 1;
