@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::diag::Line;
+use crate::token::IntStorage;
 
 use super::state::*;
 
@@ -168,7 +169,7 @@ impl<'a> CodeGen<'a> {
     pub fn stack_report_str(&self, cfg: &StackConfig) -> String {
         let mut out = String::new();
         let per = cfg.reserve + cfg.gap;
-        let total = if per != 0 { cfg.budget / per } else { 0 };
+        let total = cfg.budget.checked_div(per).unwrap_or(0);
         let _ = writeln!(
             out,
             "data stacks: {} reserved per stack, {} guard gap, {} budget: {} regions, GS_MAX_STACKS {}",
@@ -251,5 +252,297 @@ impl<'a> CodeGen<'a> {
             );
         }
         out
+    }
+
+    pub fn is_void_t(&self, t: Option<TypeId>) -> bool {
+        t.is_none_or(|tid| matches!(self.ast.types[tid].kind, TypeKind::Void))
+    }
+
+    pub fn int_size(s: IntStorage) -> i64 {
+        (int_bits(s) / 8) as i64
+    }
+
+    pub fn tag_store(&self, en: EnumId) -> IntStorage {
+        if self.ast.enums[en].variants.len() <= 256 {
+            IntStorage::U8
+        } else {
+            IntStorage::U16
+        }
+    }
+
+    pub fn tag_size(&self, en: EnumId) -> i64 {
+        Self::int_size(self.tag_store(en))
+    }
+
+    pub fn v_tmp(&mut self) -> String {
+        let n = self.vtmpn;
+        self.vtmpn += 1;
+        format!("v{n}")
+    }
+
+    pub fn note_stack_call(&mut self, callee: Option<FnSpecId>, ln: Line) {
+        let offset = self.stknext;
+        self.stackcalls
+            .entry(self.curspec)
+            .or_default()
+            .push(StackCall {
+                callee,
+                offset,
+                line: ln,
+            });
+    }
+
+    pub fn fl_entry_size(d: &VarDef) -> &'static str {
+        if d.reusable == RU_SLICES {
+            "GS_SPAN_NODE"
+        } else {
+            "8"
+        }
+    }
+
+    pub fn inc_open_at(&mut self, stk: &str) {
+        *self.openat.entry(stk.to_string()).or_default() += 1;
+    }
+
+    pub fn dec_open_at(&mut self, stk: &str) {
+        if let Some(v) = self.openat.get_mut(stk) {
+            *v -= 1;
+        }
+    }
+
+    pub fn with_open_at<R, F: FnOnce(&mut Self) -> R>(&mut self, stk: &str, f: F) -> R {
+        self.inc_open_at(stk);
+        let r = f(self);
+        self.dec_open_at(stk);
+        r
+    }
+
+    pub fn l(&mut self, s: impl AsRef<str>) {
+        for _ in 0..(self.ind * 4) {
+            self.body.push(' ');
+        }
+        self.body.push_str(s.as_ref());
+        self.body.push('\n');
+    }
+
+    pub fn t(&mut self) -> String {
+        let n = self.tmpn;
+        self.tmpn += 1;
+        format!("t{n}")
+    }
+
+    pub fn lbl(&mut self) -> String {
+        let n = self.tmpn;
+        self.tmpn += 1;
+        format!("L{n}")
+    }
+
+    pub fn sp_idx(&self, k: i32) -> String {
+        format!("GS({} + {k})", self.spexpr)
+    }
+
+    pub fn sp_top(&self) -> String {
+        format!("{} + {}", self.spexpr, self.stknext)
+    }
+
+    pub fn no_stack_across_cycle_call(&self, callee: FnSpecId, ln: Line) {
+        let Some(cur) = self.curspec else { return };
+        if !self.ast.fnspecs[cur].in_cycle
+            || !self.ast.fnspecs[callee].in_cycle
+            || self.stknext == 0
+        {
+            return;
+        }
+        let cycle = |ast: &Ast, mut s: FnSpecId| -> FnSpecId {
+            while let Some(link) = ast.fnspecs[s].cycle_link {
+                s = link;
+            }
+            s
+        };
+        if cycle(self.ast, callee) != cycle(self.ast, cur) {
+            return;
+        }
+        let cur_name = &self.ast.functions[self.ast.fnspecs[cur].sf].name;
+        let cal_name = &self.ast.functions[self.ast.fnspecs[callee].sf].name;
+        self.fail(
+            ln,
+            format!(
+                "internal: {cur_name} holds {} data stack(s) across its call into the recursive cycle through {cal_name} (§7.8)",
+                self.stknext
+            ),
+        );
+    }
+
+    pub fn large_fixed_on_stack(&self, t: TypeId) -> bool {
+        self.is_large_fixed(t) && !self.curspec.is_some_and(|sp| self.ast.fnspecs[sp].in_cycle)
+    }
+
+    pub fn mark_flush(&mut self, reach: &str) {
+        if self.markers {
+            self.l(format!("{FLUSHMARK}{reach}"));
+        }
+    }
+
+    pub fn mark_reload(&mut self, reach: &str) {
+        if self.markers {
+            self.l(format!("{RELOADMARK}{reach}"));
+        }
+    }
+
+    pub fn with_cons_region<R, F: FnOnce(&mut Self) -> R>(&mut self, stk: &str, f: F) -> R {
+        let id = self.mark_cons_begin(stk);
+        let r = f(self);
+        self.mark_loop_end(id);
+        r
+    }
+
+    pub fn copy_fn() -> &'static str {
+        "gs_memcpy"
+    }
+
+    pub fn elem_addr(&self, v: &ArrView, i: &str) -> String {
+        if v.typedelems {
+            format!("{} + {i}", v.elems)
+        } else {
+            let sz = self.fixed_size(v.elem.expect("ArrView elem missing"));
+            format!("({}) + {i} * {sz}", v.elems)
+        }
+    }
+
+    pub fn limited_cap(&self, lv: &Loc) -> String {
+        if lv.val {
+            self.arr_size(lv.t.expect("Loc t missing")).to_string()
+        } else {
+            format!("(int64_t)*(gs_u32 *)({})", lv.s)
+        }
+    }
+
+    pub fn with_view_scope<R, F: FnOnce(&mut Self) -> R>(
+        &mut self,
+        refs: &[VarDefId],
+        fields: &[FieldPath],
+        f: F,
+    ) -> R {
+        let mut added = Vec::new();
+        let mut addedfields = Vec::new();
+        for &vd in refs {
+            if self.add_view(vd) {
+                added.push(vd);
+            }
+        }
+        for fp in fields {
+            if self.add_field_view(fp) {
+                addedfields.push((self.field_root(fp.0), fp.1.clone()));
+            }
+        }
+        let r = f(self);
+        for vd in added {
+            self.views.remove(&vd);
+        }
+        for k in addedfields {
+            self.fieldviews.remove(&k);
+        }
+        r
+    }
+
+    pub fn with_fill_scope<R, F: FnOnce(&mut Self) -> R>(
+        &mut self,
+        n: NodeId,
+        t: TypeId,
+        f: F,
+    ) -> R {
+        let mut added = Vec::new();
+        self.freeze_fill(n, t, &mut added);
+        let r = f(self);
+        for node in added {
+            self.fillvalues.remove(&node);
+        }
+        r
+    }
+
+    pub fn gen_x(&mut self, n: NodeId) -> String {
+        if !self.substs.is_empty()
+            && let Some(s) = self.substs.get(&n)
+        {
+            return s.clone();
+        }
+        if let Some(lv) = self.fillvalues.get(&n).cloned() {
+            let line = self.ast.nodes[n].line;
+            let t = lv.t.expect("fillvalues Loc missing t");
+            return self.load_loc(lv, t, line);
+        }
+        self.cg_x(n)
+    }
+
+    pub fn gen_any(&mut self, n: NodeId, d: Dst) {
+        if self.fillvalues.contains_key(&n) {
+            self.leaf_any(n, &d);
+        } else {
+            self.cg_any(n, d);
+        }
+    }
+
+    pub fn gen_stmt2(&mut self, n: NodeId) {
+        self.cg_stmt(n);
+    }
+
+    pub fn bump(&mut self, stk: &str, n: &str) {
+        let tw = self.top_w(stk);
+        self.l(format!("{tw} += {n};"));
+    }
+
+    pub fn needs_result_location(&self, t: TypeId) -> bool {
+        self.is_fix(t)
+            && !matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
+            && self.has_rel_ref(t)
+    }
+
+    pub fn lit_count(&self, al: NodeId) -> i64 {
+        let NodeKind::ArrayLit {
+            elems,
+            fill_val,
+            fill_count,
+            ..
+        } = &self.ast.nodes[al].kind
+        else {
+            unreachable!("not an ArrayLit")
+        };
+        if fill_val.is_none() {
+            return elems.len() as i64;
+        }
+        let fc = fill_count.expect("fill_count missing");
+        let NodeKind::IntLit { val, .. } = self.ast.nodes[fc].kind else {
+            unreachable!("fill_count not evaluated to IntLit")
+        };
+        val
+    }
+
+    pub fn with_name_scope<R, F: FnOnce(&mut Self) -> R>(&mut self, f: F) -> R {
+        let vnames = self.vnames.clone();
+        let vstk = self.vstk.clone();
+        let vpool = self.vpool.clone();
+        let r = f(self);
+        self.vnames = vnames;
+        self.vstk = vstk;
+        self.vpool = vpool;
+        r
+    }
+
+    pub fn prefix_bytes(ls: IntStorage) -> i64 {
+        if ls == IntStorage::Varint {
+            1
+        } else {
+            Self::int_size(ls)
+        }
+    }
+
+    pub fn fn_attrs(sp: &FnSpec) -> &'static str {
+        if sp.out_of_line {
+            "GS_NOINLINE "
+        } else if sp.c_inline {
+            "GS_INLINE "
+        } else {
+            ""
+        }
     }
 }

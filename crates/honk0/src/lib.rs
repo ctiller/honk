@@ -19,6 +19,7 @@ pub mod resolve;
 pub mod runner;
 pub mod runtime;
 pub mod token;
+pub mod toolchain;
 pub mod type_queries;
 pub mod typecheck;
 

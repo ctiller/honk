@@ -90,6 +90,10 @@ impl Dst {
             ..Default::default()
         }
     }
+
+    pub fn val(s: impl Into<String>, t: Option<TypeId>) -> Self {
+        Self::lvalue(s, t)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,6 +209,13 @@ pub struct CScope {
     pub straight: bool,
 }
 
+impl CScope {
+    pub fn reset_close(&mut self) {
+        self.saves.clear();
+        self.defers.clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopRegion {
     pub stk: i32,
@@ -251,6 +262,17 @@ pub struct Loc {
     pub rootowner: Option<VarDefId>,
 }
 
+impl Loc {
+    pub fn val(t: TypeId, s: impl Into<String>) -> Self {
+        Self {
+            s: s.into(),
+            t: Some(t),
+            val: true,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ArrView {
     pub elems: String,
@@ -283,6 +305,16 @@ impl Default for OpenedLoop {
     }
 }
 
+impl OpenedLoop {
+    pub fn new(si: i32, loopid: i32, divisors: Vec<String>) -> Self {
+        Self {
+            si,
+            loopid,
+            divisors,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DivMagic {
     pub val: String,
@@ -292,12 +324,35 @@ pub struct DivMagic {
     pub zeronone: bool,
 }
 
+impl DivMagic {
+    pub fn new(val: String, magic: String, more: String, narrow: bool, zeronone: bool) -> Self {
+        Self {
+            val,
+            magic,
+            more,
+            narrow,
+            zeronone,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Division {
     pub op: TType,
     pub t: TypeId,
     pub divisor: NodeId,
     pub nonneg: bool,
+}
+
+impl Division {
+    pub fn new(op: TType, t: TypeId, divisor: NodeId, nonneg: bool) -> Self {
+        Self {
+            op,
+            t,
+            divisor,
+            nonneg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -448,4 +503,67 @@ pub struct CodeGen<'a> {
     pub gshared: BTreeSet<VarDefId>,
     pub head: String,
     pub result: String,
+}
+
+impl<'a> CodeGen<'a> {
+    pub fn is_rel_ref(&self, t: TypeId) -> bool {
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::Ref {
+                len_storage: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn is_plain_ref(&self, t: TypeId) -> bool {
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::Ref {
+                len_storage: None,
+                ..
+            }
+        )
+    }
+
+    pub fn un_plain_ref(&self, t: TypeId) -> TypeId {
+        match self.ast.types[t].kind {
+            TypeKind::Ref {
+                sub,
+                len_storage: None,
+                ..
+            } => sub,
+            _ => t,
+        }
+    }
+
+    pub fn is_optional(&self, t: TypeId) -> bool {
+        matches!(self.ast.types[t].kind, TypeKind::Ref { optional: true, .. })
+    }
+
+    pub fn is_varint_t(&self, t: TypeId) -> bool {
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::PrimInt(IntStorage::Varint)
+        )
+    }
+
+    pub fn is_u8(&self, t: TypeId) -> bool {
+        matches!(self.ast.types[t].kind, TypeKind::PrimInt(IntStorage::U8))
+    }
+
+    pub fn int_storage_of(&self, t: TypeId) -> IntStorage {
+        match self.ast.types[t].kind {
+            TypeKind::PrimInt(s) => s,
+            _ => unreachable!("not PrimInt"),
+        }
+    }
+
+    pub fn int_storage_name(&self, s: IntStorage) -> &'static str {
+        int_storage_name(s)
+    }
+
+    pub fn int_range(&self, s: IntStorage) -> (i64, i64) {
+        int_range(s)
+    }
 }
