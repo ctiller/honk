@@ -710,7 +710,7 @@ impl<'a> Bce<'a> {
                 let d = self.derived.get(&nid).copied();
                 cond(
                     self.mode != Mode::Kills && d.is_some_and(|(_, g)| g == self.next_gen),
-                    d.map_or_default(|(t, _)| t),
+                    d.map(|(t, _)| t).unwrap_or_default(),
                     Term::default(),
                 )
             }

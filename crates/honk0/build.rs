@@ -170,7 +170,11 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
 "#;
     fs::write(tcc_build.join("jit_runtime.h"), jit_runtime_h).unwrap();
 
-    let jit_runtime_c = r#"#include "jit_runtime.h"
+    let jit_runtime_c = r#"#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#endif
+#include "jit_runtime.h"
 #include <setjmp.h>
 #include <stdlib.h>
 
@@ -524,6 +528,67 @@ fn main() {
             .status()
             .unwrap();
         assert!(status.success());
+
+        let obj_dir = tcc_build.join("obj");
+        fs::create_dir_all(&obj_dir).unwrap();
+        let tcc1_srcs: &[&str] = if cfg!(target_arch = "aarch64") {
+            &[
+                "lib/lib-arm64.c",
+                "lib/armflush.c",
+                "lib/stdatomic.c",
+                "lib/atomic.S",
+                "lib/builtin.c",
+                "lib/alloca.S",
+                "lib/alloca-bt.S",
+                "lib/dsohandle.c",
+            ]
+        } else {
+            &[
+                "lib/libtcc1.c",
+                "lib/stdatomic.c",
+                "lib/atomic.S",
+                "lib/builtin.c",
+                "lib/alloca.S",
+                "lib/alloca-bt.S",
+                "lib/va_list.c",
+                "lib/dsohandle.c",
+            ]
+        };
+        let mut objs = Vec::new();
+        for src in tcc1_srcs {
+            let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
+            let obj = obj_dir.join(format!("{stem}.o"));
+            let status = Command::new(&tcc_exe)
+                .args([
+                    &format!("-B{}", tcc_stage.display()),
+                    "-nostdinc",
+                    "-nostdlib",
+                    "-Wl,-nostdlib",
+                    &format!("-I{}/include", tcc_stage.display()),
+                    &format!("-I{}", tcc_build.display()),
+                    &format!("-I{}", tcc_src.display()),
+                    "-c",
+                    &tcc_src.join(src).to_string_lossy(),
+                    "-o",
+                    &obj.to_string_lossy(),
+                ])
+                .status()
+                .expect("failed to run tcc for libtcc1");
+            assert!(status.success(), "tcc failed on {src}");
+            objs.push(obj);
+        }
+        let libtcc1_a = tcc_libdir.join("libtcc1.a");
+        let mut ar_cmd = Command::new(&tcc_exe);
+        ar_cmd.args(["-ar", "rcs", &libtcc1_a.to_string_lossy()]);
+        for o in &objs {
+            ar_cmd.arg(o);
+        }
+        let status = ar_cmd.status().expect("failed to run tcc -ar");
+        assert!(status.success(), "tcc -ar libtcc1.a failed");
+
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=pthread");
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
