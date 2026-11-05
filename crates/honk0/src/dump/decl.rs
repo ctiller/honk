@@ -163,6 +163,9 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
         }
         NodeKind::HandlerDecl(hid) => {
             let h = &ast.handlers[*hid];
+            if h.is_default {
+                s.push_str("default ");
+            }
             s.push_str("handler ");
             s.push_str(&h.qname);
             dump_generics(ast, s, &h.generics);
@@ -192,6 +195,9 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
 pub fn dump_ast(ast: &Ast, s: &mut String) {
     let mut open_lib = String::new();
     for &d in &ast.topdecls {
+        if ast.prelude_file == Some(ast.nodes[d].line.file_idx) {
+            continue;
+        }
         let lib = match &ast.nodes[d].kind {
             NodeKind::FnDecl(fn_id) if !ast.functions[*fn_id].dylib.is_empty() => {
                 ast.functions[*fn_id].dylib.as_str()
