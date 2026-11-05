@@ -401,3 +401,25 @@ fn known_failures_count_cases() {
         stdout(&out)
     );
 }
+
+/// Each run gives its programs a fresh working directory of their own
+/// (testing.md): a case that fails if its scratch file is already there
+/// passes on every run, though it never removes the file.
+#[test]
+fn programs_run_in_a_fresh_directory() {
+    let root = Root::new("fresh-cwd");
+    root.write(
+        "tests/scratch.honk",
+        &format!(
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\"\nwrong_stdout: \"leftover\"\n---\nimport os;\nfn main() {{ if file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ print(write_file(\"left.txt\", \"x\")); }} }}\n"
+        ),
+    );
+    for run in 0..2 {
+        let out = root.run(&[]);
+        assert!(out.status.success(), "run {run}: {}", stderr(&out));
+    }
+    assert!(
+        !root.0.join("left.txt").exists(),
+        "a program wrote into the root"
+    );
+}

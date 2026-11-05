@@ -428,7 +428,7 @@ fn execute_chunk(
     tc: &Toolchain,
     rt_obj: &Path,
     cache_dir: &Path,
-    repo_root: &Path,
+    cwd: &Path,
 ) -> Vec<Result<(), String>> {
     let sources: Vec<String> = chunk.iter().map(|j| j.c_src.clone()).collect();
     if let Ok(batch_exe) = compile_c_programs(tc, &sources, rt_obj, cache_dir) {
@@ -437,7 +437,7 @@ fn execute_chunk(
             .map(|k| {
                 let job = &chunk[k];
                 let mut cmd = Command::new(&batch_exe);
-                cmd.arg(k.to_string()).current_dir(repo_root);
+                cmd.arg(k.to_string()).current_dir(cwd);
                 let (code, stdout, stderr) =
                     run_command_bounded(&mut cmd, &job.label, job.fm.timeout_duration())?;
                 verify_job_output(job, code, &stdout, &stderr)
@@ -457,7 +457,7 @@ fn execute_chunk(
             compile_c_executable(tc, &c_path, Some(rt_obj), &exe_path, &dir)
                 .map_err(|e| format!("{}: {e}", job.label))?;
             let mut cmd = Command::new(&exe_path);
-            cmd.current_dir(repo_root);
+            cmd.current_dir(cwd);
             let (code, stdout, stderr) =
                 run_command_bounded(&mut cmd, &job.label, job.fm.timeout_duration())?;
             verify_job_output(job, code, &stdout, &stderr)
@@ -522,7 +522,14 @@ pub fn run_full_suite(
         return Err(baseline.settle(failures, false).err().unwrap_or_default());
     }
 
-    let cache_dir = repo_root.join("target").join("honk0-cache");
+    // Absolute, since programs run in a directory of their own.
+    let abs_root = std::path::absolute(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let cache_dir = abs_root.join("target").join("honk0-cache");
+    // A directory of this run's own: the programs' working directory and the
+    // JIT shards, so concurrent runs never share scratch files (testing.md).
+    let run_dir = run_scratch_dir(&abs_root);
+    let cwd = run_dir.join("cwd");
+    let _ = std::fs::create_dir_all(&cwd);
     let mut executed = 0;
 
     if !jit_jobs.is_empty() {
@@ -544,7 +551,7 @@ pub fn run_full_suite(
                         )
                     })
                     .collect();
-                let raw = execute_jit_shard(shard_id, &items, &cache_dir, repo_root);
+                let raw = execute_jit_shard(shard_id, &items, &run_dir, &cwd);
                 shard
                     .iter()
                     .zip(raw)
@@ -569,7 +576,7 @@ pub fn run_full_suite(
         let chunks: Vec<&[ExecJob]> = native_jobs.chunks(32).collect();
         let native_results: Vec<Result<(), String>> = chunks
             .par_iter()
-            .flat_map(|chunk| execute_chunk(chunk, tc, &rt_obj, &cache_dir, repo_root))
+            .flat_map(|chunk| execute_chunk(chunk, tc, &rt_obj, &cache_dir, &cwd))
             .collect();
         for (job, res) in native_jobs.iter().zip(native_results) {
             executed += 1;
@@ -579,6 +586,7 @@ pub fn run_full_suite(
         }
     }
 
+    let _ = std::fs::remove_dir_all(&run_dir);
     let known = baseline.settle(failures, true)?;
     Ok(SuiteStats {
         total: total_checked,
@@ -586,4 +594,15 @@ pub fn run_full_suite(
         executed,
         known,
     })
+}
+
+/// A fresh, empty directory for one run under target/honk0-runs.
+fn run_scratch_dir(repo_root: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    repo_root
+        .join("target")
+        .join("honk0-runs")
+        .join(format!("{}-{nanos}", std::process::id()))
 }

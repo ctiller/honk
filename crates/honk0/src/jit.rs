@@ -362,10 +362,10 @@ pub fn run_command_bounded(
 pub fn execute_jit_shard(
     shard_id: usize,
     items: &[(String, PathBuf, String, Duration)],
-    cache_dir: &Path,
-    repo_root: &Path,
+    run_dir: &Path,
+    cwd: &Path,
 ) -> Vec<JitRunResult> {
-    let shard_dir = cache_dir.join("jit-shards").join(format!("s{shard_id}"));
+    let shard_dir = run_dir.join("jit-shards").join(format!("s{shard_id}"));
     let _ = std::fs::create_dir_all(&shard_dir);
     let mut manifest = String::new();
     for (k, (_, prog_path, c_src, _)) in items.iter().enumerate() {
@@ -404,7 +404,7 @@ pub fn execute_jit_shard(
             .arg("jit-worker")
             .arg(&manifest_path)
             .arg(next_idx.to_string())
-            .current_dir(repo_root)
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
