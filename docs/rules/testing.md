@@ -88,8 +88,9 @@ per line, or `native: <path>` for a case that fails only through emitted C.
   phase-limited run (`--parse`, `--typecheck`) tolerates listed failures
   without that check.
 * A baseline excuses what the compiler does with a case, never the case's
-  own form: an unresolved `spec` link or an invalid `counterpart` fails the
-  run, listed or not.
+  own form: unparseable frontmatter, a key this document does not name or of
+  the wrong type, an unresolved `spec` link, or a missing or invalid
+  `counterpart` fails the run, listed or not.
 * Removing an entry needs no review. Adding one is a contract change,
   reviewed with the case it names ([review.md](review.md)).
 

@@ -295,26 +295,45 @@ fn negative_oracles_fail_only_on_a_match() {
 /// fails every mode.
 #[test]
 fn listing_does_not_excuse_a_cases_form() {
-    let bad_link =
-        "---\nspec: [\"docs/design/nowhere.md#1\"]\nexpect: \"ok\"\n---\nfn main() { }\n";
-    let bad_frontmatter =
-        format!("---\n{SPEC}\nexpect: \"ok\"\ntimeout: @\n---\nfn main() {{ }}\n");
-    let empty_wrong =
-        format!("---\n{SPEC}\nexpect: \"ok\"\nwrong_stderr: \"\"\n---\nfn main() {{ }}\n");
-    for (name, case) in [
-        ("badlink", 0),
-        ("orphan", 1),
-        ("badfm", 2),
-        ("emptywrong", 3),
-    ] {
+    let head = format!("---\n{SPEC}\n");
+    let cases = [
+        (
+            "badlink",
+            "---\nspec: [\"docs/design/nowhere.md#1\"]\nexpect: \"ok\"\n---\nfn main() { }\n"
+                .to_string(),
+        ),
+        ("orphan", String::new()),
+        (
+            "badfm",
+            format!("{head}expect: \"ok\"\ntimeout: @\n---\nfn main() {{ }}\n"),
+        ),
+        (
+            "emptywrong",
+            format!("{head}expect: \"ok\"\nwrong_stderr: \"\"\n---\nfn main() {{ }}\n"),
+        ),
+        (
+            "unknownkey",
+            format!("{head}expect: \"ok\"\nstdot: \"x\"\n---\nfn main() {{ }}\n"),
+        ),
+        (
+            "mistyped",
+            format!("{head}expect: \"ok\"\nexit: \"0\"\n---\nfn main() {{ }}\n"),
+        ),
+        (
+            "nocounterpart",
+            format!(
+                "{head}expect: \"reject\"\nphase: \"typecheck\"\nmessage: \"\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"
+            ),
+        ),
+    ];
+    for (name, text) in cases {
         let root = Root::new(&format!("form-{name}"));
         root.ok_case("tests/good.honk");
         let rel = format!("tests/{name}.honk");
-        match case {
-            0 => root.write(&rel, bad_link),
-            1 => root.reject_case(&rel, "tests/nowhere.honk"),
-            2 => root.write(&rel, &bad_frontmatter),
-            _ => root.write(&rel, &empty_wrong),
+        if name == "orphan" {
+            root.reject_case(&rel, "tests/nowhere.honk");
+        } else {
+            root.write(&rel, &text);
         }
         root.baseline(&format!("{rel}\n"));
         for flags in [&[][..], &["--typecheck"], &["--parse"]] {

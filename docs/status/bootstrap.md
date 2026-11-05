@@ -8,10 +8,10 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,622 suite roots (`tests/` + `stdlib/`) in ~5 s through
+* **`honk0 test`**: 2,624 suite roots (`tests/` + `stdlib/`) in ~5 s through
   the in-process `libtcc` JIT: 1,913 rejection tests matched, 675 programs run
-  against their oracles, every `spec` entry resolved; 9 known failures listed
-  in `tests/baseline/honk0.txt`, 99.7% passing.
+  against their oracles, every `spec` entry resolved; 11 known failures listed
+  in `tests/baseline/honk0.txt`, 99.6% passing.
 * **`honk0 test --native`**: the same programs through emitted C99 compiled
   with `-std=c99 -pedantic -Wall -Wextra -Werror`, with the same result
   (~11 s cold, ~5 s cached).
@@ -22,11 +22,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   [--parse|--admit|--nomain]`, `build`, `run`, `test [--parse|--typecheck|--admit|
   --native]`. It admits proof obligations without checking them, and has
   neither platform effects (operating-system access is `extern fn`) nor
-  suspending handlers (effects §3.2),
-  which have no cases yet; its other known gaps are the cases its baseline
-  lists.
+  suspending handlers (effects §3.2), which have no cases yet. Other gaps
+  found so far are cases its baseline lists, among them the overflow and
+  narrowing-conversion checks, which it compiles only under
+  `runtime-define: GS_DEBUG=1`.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,607 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,609 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`.
 * **`stdlib/`**: 20 `.honk` files, each `<= 750 LOC`.

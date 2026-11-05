@@ -42,6 +42,29 @@ fn check_one(
             )];
         }
     };
+    let in_tests = path
+        .strip_prefix(repo_root)
+        .unwrap_or(path)
+        .starts_with("tests");
+    if in_tests && !fm.unknown.is_empty() {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: unknown frontmatter key {}",
+                path.display(),
+                fm.unknown.join(", ")
+            ),
+        )];
+    }
+    if in_tests && fm.expect.as_deref() == Some("reject") && fm.counterpart.is_none() {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: a rejection case declares a counterpart",
+                path.display()
+            ),
+        )];
+    }
     if let Some(w) = &fm.wrong_stderr
         && w.lines().all(|l| l.trim().is_empty())
     {

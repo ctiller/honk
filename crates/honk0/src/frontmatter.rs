@@ -33,6 +33,8 @@ pub struct Frontmatter {
     pub column: Option<usize>,
     pub message: Option<String>,
     pub timeout: Option<String>,
+    /// Keys this parser does not know; an acceptance case may have none.
+    pub unknown: Vec<String>,
     pub body_offset: usize,
     pub body_line: usize,
 }
@@ -347,7 +349,13 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
                 }
                 fm.timeout = Some(s);
             }
-            _ => {}
+            (
+                "spec" | "expect" | "stdout" | "wrong_stdout" | "stderr" | "wrong_stderr" | "exit"
+                | "wrong_exit" | "counterpart" | "phase" | "line" | "column" | "message"
+                | "timeout",
+                _,
+            ) => return Err(format!("frontmatter key {k} has the wrong type")),
+            _ => fm.unknown.push(k),
         }
     }
 
