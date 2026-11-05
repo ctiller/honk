@@ -63,7 +63,9 @@ elements on the data stack.
 At process startup, the runtime reserves $N$ virtual address regions (several
 gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
-32 TB) bounds the maximum number of concurrent worker threads (§11.2).
+32 TB) bounds the maximum number of concurrent worker threads (§11.2). The main
+program and each worker run on a native stack of a size the runtime fixes;
+recursion checks against it (`Check::stack`, §9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
 
