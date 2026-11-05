@@ -24,12 +24,12 @@ fn has_step_or_sorry(ast: &Ast, bb_id: NodeId) -> bool {
         match &ast.nodes[curr].kind {
             NodeKind::Call { callee, .. } => {
                 if let NodeKind::Ident { ref name, .. } = ast.nodes[*callee].kind
-                    && name == "sorry"
+                    && (name == "sorry" || name == "fuzz")
                 {
                     return true;
                 }
             }
-            NodeKind::AssertStmt { .. } | NodeKind::CalcStmt(_) => {
+            NodeKind::AssertStmt { .. } | NodeKind::CalcStmt(_) | NodeKind::RevealStmt { .. } => {
                 return true;
             }
             _ => {}
@@ -51,6 +51,38 @@ fn is_unproved_assertion(ast: &Ast, by_block: Option<NodeId>) -> bool {
             !has_step_or_sorry(ast, bb_id)
         }
         _ => false,
+    }
+}
+
+fn check_by_block_tier(ast: &mut Ast, bb_id: NodeId, is_proven_only: bool, is_demand_decl: bool) {
+    let mut to_visit = vec![bb_id];
+    let mut bad = Vec::new();
+    while let Some(curr) = to_visit.pop() {
+        if let NodeKind::Call { callee, .. } = &ast.nodes[curr].kind
+            && let NodeKind::Ident { ref name, .. } = ast.nodes[*callee].kind
+        {
+            if name == "fuzz" && is_proven_only {
+                bad.push((curr, "verified(proven) forbids fuzz"));
+            } else if name == "sorry" && is_proven_only {
+                bad.push((curr, "verified(proven) forbids sorry"));
+            } else if name == "sorry" && is_demand_decl {
+                bad.push((curr, "demand cannot be discharged with sorry"));
+            }
+        }
+        children(ast, curr, |c| to_visit.push(c));
+    }
+    for (nid, msg) in bad {
+        let line = ast.nodes[nid].line;
+        let end = ast.nodes[nid].end;
+        ast.report(Diagnostic {
+            file_idx: line.file_idx,
+            line: line.line,
+            col: line.col,
+            end_line: end.line,
+            end_col: end.col,
+            message: msg.to_string(),
+            ..Default::default()
+        });
     }
 }
 
@@ -97,10 +129,201 @@ fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: 
     false
 }
 
+fn connect_demands_and_by_blocks(ast: &mut Ast) {
+    let fn_len = ast.functions.len();
+    for f in 0..fn_len {
+        if !ast.functions[f].is_by_only {
+            continue;
+        }
+        let ns = ast.functions[f].ns.clone();
+        let name = ast.functions[f].name.clone();
+        let is_proof = ast.functions[f].is_proof;
+        let is_spec = ast.functions[f].is_spec;
+        let bb = ast.functions[f].by_block;
+        let props = ast.functions[f].verified_props.clone();
+        let cf = ast.functions[f].checkfree;
+        let mut found = false;
+        for t in 0..fn_len {
+            if t != f
+                && !ast.functions[t].is_by_only
+                && ast.functions[t].ns == ns
+                && ast.functions[t].name == name
+                && ast.functions[t].is_proof == is_proof
+                && ast.functions[t].is_spec == is_spec
+            {
+                found = true;
+                if ast.functions[t].by_block.is_none() {
+                    ast.functions[t].by_block = bb;
+                }
+                ast.functions[t].checkfree |= cf;
+                for p in &props {
+                    if !ast.functions[t].verified_props.contains(p) {
+                        ast.functions[t].verified_props.push(p.clone());
+                    }
+                }
+            }
+        }
+        if !found {
+            let line = ast.functions[f].line;
+            let end = ast.functions[f].end;
+            let kind = if is_proof { "proof" } else { "function" };
+            let qname = ast.functions[f].qname.clone();
+            ast.report(Diagnostic {
+                file_idx: line.file_idx,
+                line: line.line,
+                col: line.col,
+                end_line: end.line,
+                end_col: end.col,
+                message: format!("out-of-line 'by' block for undeclared {kind} '{qname}'"),
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut unimplemented_fn_demands: Vec<usize> = Vec::new();
+    for d in 0..fn_len {
+        if !ast.functions[d].is_demand
+            || ast.functions[d].is_spec
+            || ast.functions[d].is_proof
+            || ast.functions[d].is_extern
+        {
+            continue;
+        }
+        let ns = ast.functions[d].ns.clone();
+        let name = ast.functions[d].name.clone();
+        let cf = ast.functions[d].checkfree;
+        let props = ast.functions[d].verified_props.clone();
+        let bb = ast.functions[d].by_block;
+        let mut implemented = false;
+        for t in 0..fn_len {
+            if t != d
+                && !ast.functions[t].is_demand
+                && !ast.functions[t].is_by_only
+                && !ast.functions[t].is_spec
+                && !ast.functions[t].is_proof
+                && ast.functions[t].ns == ns
+                && ast.functions[t].name == name
+            {
+                implemented = true;
+                ast.functions[t].checkfree |= cf;
+                for p in &props {
+                    if !ast.functions[t].verified_props.contains(p) {
+                        ast.functions[t].verified_props.push(p.clone());
+                    }
+                }
+                if ast.functions[t].by_block.is_none() {
+                    ast.functions[t].by_block = bb;
+                }
+            }
+        }
+        if !implemented {
+            unimplemented_fn_demands.push(d);
+        }
+    }
+
+    // Check calls to unimplemented executable demands and constructions of open structs
+    for f in 0..fn_len {
+        if ast.functions[f].is_spec
+            || ast.functions[f].is_proof
+            || ast.functions[f].is_demand
+            || ast.functions[f].is_by_only
+        {
+            continue;
+        }
+        let Some(body) = ast.functions[f].body else {
+            continue;
+        };
+        let fn_ns = ast.functions[f].ns.clone();
+        let mut to_visit = vec![body];
+        let mut errs = Vec::new();
+        while let Some(curr) = to_visit.pop() {
+            match &ast.nodes[curr].kind {
+                NodeKind::Call { callee, .. } => {
+                    if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind {
+                        let (leaf, qns, _) =
+                            split_name(name, if ns.is_empty() { &fn_ns } else { ns });
+                        for &d in &unimplemented_fn_demands {
+                            if ast.functions[d].name == leaf
+                                && (ast.functions[d].ns == qns || ast.functions[d].ns.is_empty())
+                            {
+                                errs.push((
+                                    curr,
+                                    format!(
+                                        "function {} is an unimplemented demand",
+                                        ast.functions[d].qname
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                NodeKind::StructLit { ty, .. } => {
+                    if let TypeKind::Struct { st, .. } = ast.types[*ty].kind
+                        && ast.structs[st].is_open
+                    {
+                        errs.push((
+                            curr,
+                            format!(
+                                "struct {} is an open demand struct with no concrete definition",
+                                ast.structs[st].qname
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            children(ast, curr, |c| to_visit.push(c));
+        }
+        for (nid, msg) in errs {
+            let line = ast.nodes[nid].line;
+            let end = ast.nodes[nid].end;
+            ast.report(Diagnostic {
+                file_idx: line.file_idx,
+                line: line.line,
+                col: line.col,
+                end_line: end.line,
+                end_col: end.col,
+                message: msg,
+                ..Default::default()
+            });
+        }
+    }
+}
+
 fn check_unproved_assertions(ast: &mut Ast) {
-    for f in 0..ast.functions.len() {
+    let fn_len = ast.functions.len();
+    for f in 0..fn_len {
+        let is_proven_only = ast.functions[f]
+            .verified_props
+            .iter()
+            .any(|p| p == "proven");
+        let is_demand_decl = ast.functions[f].is_proof || ast.functions[f].is_demand;
+        if let Some(bb) = ast.functions[f].by_block {
+            check_by_block_tier(ast, bb, is_proven_only, is_demand_decl);
+        }
+        if let Some(body) = ast.functions[f].body {
+            let mut to_visit = vec![body];
+            let mut by_blocks = Vec::new();
+            while let Some(nid) = to_visit.pop() {
+                match ast.nodes[nid].kind {
+                    NodeKind::AssertStmt {
+                        by_block: Some(bb), ..
+                    }
+                    | NodeKind::ProofBy { by_block: bb, .. } => {
+                        by_blocks.push(bb);
+                    }
+                    _ => {}
+                }
+                children(ast, nid, |c| to_visit.push(c));
+            }
+            for bb in by_blocks {
+                check_by_block_tier(ast, bb, is_proven_only, is_demand_decl);
+            }
+        }
+
         let is_verified = ast.functions[f].checkfree || !ast.functions[f].verified_props.is_empty();
-        if !is_verified {
+        if !is_verified || ast.functions[f].is_proof || ast.functions[f].is_spec {
             continue;
         }
         let Some(body) = ast.functions[f].body else {
@@ -185,17 +408,17 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
                             let line = ast.nodes[stmt_id].line;
                             let end = ast.nodes[stmt_id].end;
                             ast.report(Diagnostic {
-                                        file_idx: line.file_idx,
-                                        line: line.line,
-                                        col: line.col,
-                                        end_line: end.line,
-                                        end_col: end.col,
-                                        message: format!(
-                                            "tracked value {} of type {} is dropped without discharging its obligation",
-                                            vname, sname
-                                        ),
-                                        ..Default::default()
-                                    });
+                                file_idx: line.file_idx,
+                                line: line.line,
+                                col: line.col,
+                                end_line: end.line,
+                                end_col: end.col,
+                                message: format!(
+                                    "tracked value {} of type {} is dropped without discharging its obligation",
+                                    vname, sname
+                                ),
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -205,10 +428,29 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
 }
 
 pub fn erase_proofs(ast: &mut Ast, admit: bool) {
+    connect_demands_and_by_blocks(ast);
     if !admit {
         check_unproved_assertions(ast);
     }
     check_tracked_linear_obligations(ast);
+
+    let spec_field_names: HashSet<String> = ast
+        .structs
+        .iter()
+        .flat_map(|s| {
+            s.fields
+                .iter()
+                .filter(|f| f.is_spec)
+                .map(|f| f.name.clone())
+        })
+        .collect();
+    for s in &mut ast.structs {
+        s.fields.retain(|f| !f.is_spec);
+        s.invariants.clear();
+    }
+    for e in &mut ast.enums {
+        e.invariants.clear();
+    }
 
     // 1. Unwrap TypeKind::Refined in ast.types and aliases
     for tid in 0..ast.types.len() {
@@ -242,7 +484,7 @@ pub fn erase_proofs(ast: &mut Ast, admit: bool) {
         alias.ty = cur;
     }
 
-    // 2. Unwrap NodeKind::ProofBy in ast.nodes
+    // 2. Unwrap NodeKind::ProofBy and strip spec field initializers in ast.nodes
     for nid in 0..ast.nodes.len() {
         if matches!(ast.nodes[nid].kind, NodeKind::ProofBy { .. }) {
             let mut inner = nid;
@@ -254,31 +496,38 @@ pub fn erase_proofs(ast: &mut Ast, admit: bool) {
             ast.nodes[nid].kind = inner_kind;
             ast.nodes[nid].end = inner_end;
         }
+        if !spec_field_names.is_empty()
+            && let NodeKind::StructLit { ref mut inits, .. } = ast.nodes[nid].kind
+        {
+            inits.retain(|fi| !spec_field_names.contains(&fi.name));
+        }
     }
 
-    // 3. Remove ghost statements from blocks
+    // 3. Remove ghost statements and spec field assignments from blocks
     for nid in 0..ast.nodes.len() {
         let (mut stmts, mut tail) = match &ast.nodes[nid].kind {
             NodeKind::Block { stmts, tail, .. } => (stmts.clone(), *tail),
             _ => continue,
         };
-        stmts.retain(|&stmt_id| {
-            !matches!(
-                ast.nodes[stmt_id].kind,
+        let is_ghost_stmt = |ast: &Ast, stmt_id: NodeId| -> bool {
+            match &ast.nodes[stmt_id].kind {
                 NodeKind::AssertStmt { .. }
-                    | NodeKind::ContractStmt(_)
-                    | NodeKind::CalcStmt(_)
-                    | NodeKind::RevealStmt { .. }
-            )
-        });
+                | NodeKind::ContractStmt(_)
+                | NodeKind::CalcStmt(_)
+                | NodeKind::RevealStmt { .. } => true,
+                NodeKind::FnDecl(fid) => {
+                    let sf = &ast.functions[*fid];
+                    sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only
+                }
+                NodeKind::Assign { lhs, .. } if !spec_field_names.is_empty() => {
+                    matches!(&ast.nodes[*lhs].kind, NodeKind::Dot { name, .. } if spec_field_names.contains(name))
+                }
+                _ => false,
+            }
+        };
+        stmts.retain(|&stmt_id| !is_ghost_stmt(ast, stmt_id));
         if let Some(t) = tail
-            && matches!(
-                ast.nodes[t].kind,
-                NodeKind::AssertStmt { .. }
-                    | NodeKind::ContractStmt(_)
-                    | NodeKind::CalcStmt(_)
-                    | NodeKind::RevealStmt { .. }
-            )
+            && is_ghost_stmt(ast, t)
         {
             tail = None;
         }
@@ -293,12 +542,13 @@ pub fn erase_proofs(ast: &mut Ast, admit: bool) {
         }
     }
 
-    // 4. Remove is_spec, is_proof, and is_property functions from topdecls and namespaces
+    // 4. Remove is_spec, is_proof, is_property, is_demand, and is_by_only functions
+    let is_erased_fn = |sf: &SFunction| {
+        sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only
+    };
     ast.topdecls.retain(|&nid| {
         if let NodeKind::FnDecl(fid) = ast.nodes[nid].kind {
-            !ast.functions[fid].is_spec
-                && !ast.functions[fid].is_proof
-                && !ast.functions[fid].is_property
+            !is_erased_fn(&ast.functions[fid])
         } else {
             true
         }
@@ -306,19 +556,15 @@ pub fn erase_proofs(ast: &mut Ast, admit: bool) {
 
     for ns in ast.namespaces.values_mut() {
         for fns in ns.function_map.values_mut() {
-            fns.retain(|&fid| {
-                !ast.functions[fid].is_spec
-                    && !ast.functions[fid].is_proof
-                    && !ast.functions[fid].is_property
-            });
+            fns.retain(|&fid| !is_erased_fn(&ast.functions[fid]));
         }
         ns.function_map.retain(|_, fns| !fns.is_empty());
     }
 
-    // Clear contracts from functions and effect members
     for sf in &mut ast.functions {
         sf.contracts.clear();
-        if sf.is_spec || sf.is_proof || sf.is_property {
+        sf.by_block = None;
+        if is_erased_fn(sf) {
             sf.broken = true;
             sf.broken_sig = true;
         }

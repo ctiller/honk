@@ -46,7 +46,7 @@ and whose operations are omitted wherever proved unreachable.
 
 ## 1.3 Proofs and lowering
 
-Specifications (`spec fn`), lemmas (`proof fn`), contracts (`requires`,
+Specifications (`spec fn`), validation demands and lemmas (`proof`), contracts (`requires`,
 `ensures`, `invariant`, `decreases`), expression proofs (`e by { ... }`),
 refinements (`T where P(it)`), and linear `tracked` values are Honk
 constructs. In `honkc`, built-in proof automation (simplification,
