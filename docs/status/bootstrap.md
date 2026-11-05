@@ -1,11 +1,35 @@
 # Bootstrap status
 
-Dependencies: `rustc 1.98.1`, `cargo 1.98.1`, `git 2.53.0`, MSVC `cl.exe` / `lib.exe` (for embedded `libtcc` build).
+Dependencies, as last run (Linux x86_64): `rustc 1.97.1`, `cargo 1.97.1`,
+`git 2.51.0`, `gcc 15.2.0` (the `cc` toolchain; `clang` on that host is a
+wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
+`cl.exe` / `lib.exe`; not run since the Linux port.
 
-* **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `honk0 test` pass.
-* **`crates/honk0`**: Complete Rust bootstrap compiler implemented across `frontmatter`, `lexer`, `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`, `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`, `runner`, and `exec`, with every source file `<= 750 LOC`. CLI supports `honk0 version`, `honk0 check [--parse|--typecheck]`, `honk0 build`, `honk0 run`, and `honk0 test [--parse|--typecheck|--admit]`.
-* **Test suite (`honk0 test`)**: Verifies all 2,624 suite roots (`tests/` + `stdlib/`) in ~3.0 s using parallel sharded in-process `libtcc` JIT workers with completion-edge notification and frontmatter timeout tiers (`"short"`, `"moderate"`, `"long"`, `"eternal"`): 1,925 rejection tests matched (`phase: "parse"` and `phase: "typecheck"`) and 670 programs compiled and executed against `stdout` / `stderr` / `exit` oracles.
-* **`crates/lean-kernel`**: `Level` enum defined (proof obligations admitted in `honk0`).
-* **`tests/`**: 2,609 `.honk` files across `syntax/`, `typing/`, `lifetimes/`, `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`, `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`, all verified by `enforce_acceptance_test_frontmatter_links`.
-* **`stdlib/`**: 20 `.honk` standard library files (`std.honk`, `std/sort.honk`, `std/strings.honk`, `std/float_text.honk`, `json.honk`, `json/tree.honk`, `regex.honk`, `regex/engine.honk`, `dictionary.honk`, `binary.honk`, `base64.honk`, `math.honk`, `os.honk`, `vec.honk`, `csv.honk`, `slice_pool.honk`, `slice_pool_internal.honk`, `slot_pool.honk`, `exception.honk`, `ffi.honk`), each `<= 750 LOC`.
-* **`honkc/`**: index file only; 0 `.honk` source files present.
+* **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s, including
+  the strict-C gate) pass.
+* **`honk0 test`**: 2,612 suite roots (`tests/` + `stdlib/`) in ~5 s through
+  the in-process `libtcc` JIT: 1,912 rejection tests matched and 671 programs
+  run against their oracles; every `spec` entry resolves to a heading.
+* **`honk0 test --native`**: the same 671 programs through emitted C99 compiled
+  with `-std=c99 -pedantic -Wall -Wextra -Werror` pass (~11 s cold, ~3 s
+  cached).
+* **`crates/honk0`**: Rust bootstrap compiler (`frontmatter`, `lexer`,
+  `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`,
+  `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`,
+  `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`, `check
+  [--parse|--typecheck]`, `build`, `run`, `test [--parse|--typecheck|--admit|
+  --native]`. Where it falls short of the design:
+  * Proof obligations are admitted, never checked.
+  * `Check::stack` is only the guard fault: a `stack` handler operation never
+    runs, and a contained worker does not contain native stack exhaustion.
+  * A `Check` handler covers only `divide` and `index` failures written
+    directly in its `with` body, not in callees.
+  * Suspending handlers (effects §3.2 case 3) and platform effects (§3.5,
+    §3.6) are not implemented.
+* **`crates/lean-kernel`**: `Level` enum only.
+* **`tests/`**: 2,597 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+  `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
+  `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`.
+* **`stdlib/`**: 20 `.honk` files, each `<= 750 LOC`.
+* **`honkc/`**: index file only; no `.honk` sources.
