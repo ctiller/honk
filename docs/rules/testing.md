@@ -71,6 +71,22 @@ diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
 phases and `honkc test` enforces.
 
+## Baselines
+
+The tests are the backlog. A defect or missing feature is recorded as an
+acceptance case with its intended oracle plus an entry in its compiler's
+baseline, `tests/baseline/<compiler>.txt`: one repository-relative case path
+per line, or `native: <path>` for a case that fails only through emitted C.
+
+* A listed case that fails is a known failure and does not fail the run; an
+  unlisted case that fails does.
+* In a full run (`test` or `test --native`), a listed case that passes fails
+  the run until its entry is removed, so a baseline only shrinks. A
+  phase-limited run (`--parse`, `--typecheck`) tolerates listed failures
+  without that check.
+* Removing an entry needs no review. Adding one is a contract change,
+  reviewed with the case it names ([review.md](review.md)).
+
 ## Compiler stages
 
 Progress is measured deterministically across three stages:
