@@ -405,3 +405,53 @@ fn known_failures_count_cases() {
         stdout(&out)
     );
 }
+
+/// Each run gives its programs a fresh working directory of their own
+/// (testing.md): a case that fails if its scratch file is already there
+/// passes on every run, though it never removes the file.
+#[test]
+fn programs_run_in_a_fresh_directory() {
+    let root = Root::new("fresh-cwd");
+    root.write(
+        "tests/scratch.honk",
+        &format!(
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\"\nwrong_stdout: \"leftover\"\n---\nimport os;\nfn main() {{ if file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ print(write_file(\"left.txt\", \"x\")); }} }}\n"
+        ),
+    );
+    for flags in [&[][..], &["--native"]] {
+        for run in 0..2 {
+            let out = root.run(flags);
+            assert!(
+                out.status.success(),
+                "{flags:?} run {run}: {}",
+                stderr(&out)
+            );
+        }
+    }
+    assert!(
+        !root.0.join("left.txt").exists(),
+        "a program wrote into the root"
+    );
+}
+
+/// Under a relative --root, a JIT program still finds its resource_dir()
+/// (the entry source's directory, stdlib/os.honk) though it runs elsewhere.
+#[test]
+fn resource_dir_survives_a_relative_root() {
+    let root = Root::new("resources");
+    root.write("tests/a/data.txt", "hello");
+    root.write(
+        "tests/a/res.honk",
+        &format!(
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true hello\"\nwrong_stdout: \"false \"\n---\nimport os;\nfn main() {{ var t: u8[>..] = []; let ok = read_file(str(resource_dir(), \"data.txt\"), t); print(ok, \" \", t); }}\n"
+        ),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_honk0"))
+        .args(["test", "--root", "."])
+        .arg("--stdlib")
+        .arg(root.0.join("stdlib"))
+        .current_dir(&root.0)
+        .output()
+        .expect("run honk0 test");
+    assert!(out.status.success(), "{}", stderr(&out));
+}

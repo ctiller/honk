@@ -175,6 +175,18 @@ pub fn assemble_jit_c(filename: &str, cg: &CodeGen<'_>, cdefines: &[String]) -> 
 /// Flags every cc-style compile uses: the repository's C hygiene contract.
 pub const CC_STRICT: [&str; 5] = ["-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror"];
 
+/// A name no other process or call will pick: build output goes under it and
+/// is renamed into the shared cache only when complete, so concurrent runs
+/// never see a half-written file.
+pub fn unique_name(stem: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{stem}-{}-{nanos}-{k}", std::process::id())
+}
+
 pub fn fnv1a_hex8(s: &str) -> String {
     let mut h: u64 = 14695981039346656037u64;
     for b in s.bytes() {
@@ -398,10 +410,10 @@ pub fn ensure_runtime_object(tc: &Toolchain, cache_dir: &Path) -> Result<PathBuf
         return Ok(obj);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let src_path = dir.join("honk_runtime.c");
+    let src_path = dir.join(format!("{}.c", unique_name("honk_runtime")));
     std::fs::write(&src_path, runtime_object_source())
         .map_err(|e| format!("cannot write {}: {e}", src_path.display()))?;
-    let tmp_obj = dir.join(format!("honk_runtime.tmp.{ext}"));
+    let tmp_obj = dir.join(format!("{}.{ext}", unique_name("honk_runtime.tmp")));
     let _ = std::fs::remove_file(&tmp_obj);
     let mut cmd = Command::new(&tc.cc);
     cmd.envs(&tc.env_overrides);
@@ -416,10 +428,11 @@ pub fn ensure_runtime_object(tc: &Toolchain, cache_dir: &Path) -> Result<PathBuf
             .arg("-o")
             .arg(&tmp_obj);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run {}: {e}", tc.cc))?;
+    let out = cmd.output();
+    let _ = std::fs::remove_file(&src_path);
+    let out = out.map_err(|e| format!("failed to run {}: {e}", tc.cc))?;
     if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_obj);
         return Err(format!(
             "compiling runtime failed:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -506,9 +519,26 @@ pub fn compile_c_programs(
     }
     std::fs::create_dir_all(&batch_dir)
         .map_err(|e| format!("cannot create {}: {e}", batch_dir.display()))?;
+    let build_dir = batch_dir.join(unique_name("build"));
+    let built = build_batch(tc, c_sources, rt_obj, &build_dir, &exe_path);
+    let _ = std::fs::remove_dir_all(&build_dir);
+    built?;
+    Ok(exe_path)
+}
+
+/// Builds a batch in `build_dir` and renames the executable to `exe_path`.
+fn build_batch(
+    tc: &Toolchain,
+    c_sources: &[String],
+    rt_obj: &Path,
+    build_dir: &Path,
+    exe_path: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(build_dir)
+        .map_err(|e| format!("cannot create {}: {e}", build_dir.display()))?;
     let mut unit_paths = Vec::with_capacity(c_sources.len() + 1);
     for (k, src) in c_sources.iter().enumerate() {
-        let unit_path = batch_dir.join(format!("unit_{k}.c"));
+        let unit_path = build_dir.join(format!("unit_{k}.c"));
         let renamed = if let Some(pos) = src.rfind("\nint main(int argc, char **argv) {") {
             let mut s = String::with_capacity(src.len() + 32);
             s.push_str(&src[..pos]);
@@ -524,7 +554,7 @@ pub fn compile_c_programs(
             .map_err(|e| format!("cannot write {}: {e}", unit_path.display()))?;
         unit_paths.push(unit_path);
     }
-    let dispatch_path = batch_dir.join("dispatch.c");
+    let dispatch_path = build_dir.join("dispatch.c");
     let mut disp = String::from("#include <stdlib.h>\n");
     for k in 0..c_sources.len() {
         disp.push_str(&format!("int gs_multi_main_{k}(int, char **);\n"));
@@ -540,7 +570,7 @@ pub fn compile_c_programs(
     std::fs::write(&dispatch_path, disp)
         .map_err(|e| format!("cannot write {}: {e}", dispatch_path.display()))?;
     unit_paths.push(dispatch_path);
-    let tmp_exe = batch_dir.join(if cfg!(windows) {
+    let tmp_exe = build_dir.join(if cfg!(windows) {
         "batch_tmp.exe"
     } else {
         "batch_tmp"
@@ -551,7 +581,7 @@ pub fn compile_c_programs(
     if tc.style == "msvc" {
         cmd.args(["/nologo", "/O1", "/Ob0", "/w", "/we4717", "/MP"])
             .arg(format!("/Fe:{}", tmp_exe.display()))
-            .arg(format!("/Fo:{}\\", batch_dir.display()));
+            .arg(format!("/Fo:{}\\", build_dir.display()));
         for u in &unit_paths {
             cmd.arg(u);
         }
@@ -580,7 +610,38 @@ pub fn compile_c_programs(
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    std::fs::rename(&tmp_exe, &exe_path)
+    std::fs::rename(&tmp_exe, exe_path)
         .map_err(|e| format!("cannot publish {}: {e}", exe_path.display()))?;
-    Ok(exe_path)
+    Ok(())
+}
+
+/// Builds one program into `dir`'s cached executable, which it returns. The
+/// build happens in a directory of its own, removed whether or not it
+/// succeeds, and only the finished executable is renamed into `dir`, so a
+/// concurrent run never runs or overwrites a half-written program.
+pub fn build_single(
+    tc: &Toolchain,
+    c_src: &str,
+    rt_obj: &Path,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let exe_name = if cfg!(windows) { "prog.exe" } else { "prog" };
+    let exe_path = dir.join(exe_name);
+    if exe_path.is_file() {
+        return Ok(exe_path);
+    }
+    let build = dir.join(unique_name("build"));
+    let built = (|| {
+        std::fs::create_dir_all(&build)
+            .map_err(|e| format!("cannot create {}: {e}", build.display()))?;
+        let c_path = build.join("prog.c");
+        std::fs::write(&c_path, c_src)
+            .map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
+        let tmp = build.join(exe_name);
+        compile_c_executable(tc, &c_path, Some(rt_obj), &tmp, &build)?;
+        std::fs::rename(&tmp, &exe_path)
+            .map_err(|e| format!("cannot publish {}: {e}", exe_path.display()))
+    })();
+    let _ = std::fs::remove_dir_all(&build);
+    built.map(|()| exe_path)
 }
