@@ -449,13 +449,23 @@ fn execute_chunk(
         .map(|job| {
             let key = format!("{}|{}|{}", tc.id, runtime_version(), job.c_src);
             let dir = cache_dir.join("single").join(fnv1a_hex16(key.as_bytes()));
-            let _ = std::fs::create_dir_all(&dir);
-            let c_path = dir.join("prog.c");
-            let exe_path = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
-            std::fs::write(&c_path, &job.c_src)
-                .map_err(|e| format!("{}: cannot write C: {e}", job.label))?;
-            compile_c_executable(tc, &c_path, Some(rt_obj), &exe_path, &dir)
-                .map_err(|e| format!("{}: {e}", job.label))?;
+            let exe_name = if cfg!(windows) { "prog.exe" } else { "prog" };
+            let exe_path = dir.join(exe_name);
+            if !exe_path.is_file() {
+                // Built apart and renamed in whole, so a concurrent run never
+                // runs or overwrites a half-written program.
+                let build = dir.join(crate::toolchain::unique_name("build"));
+                let _ = std::fs::create_dir_all(&build);
+                let c_path = build.join("prog.c");
+                std::fs::write(&c_path, &job.c_src)
+                    .map_err(|e| format!("{}: cannot write C: {e}", job.label))?;
+                let built = build.join(exe_name);
+                compile_c_executable(tc, &c_path, Some(rt_obj), &built, &build)
+                    .map_err(|e| format!("{}: {e}", job.label))?;
+                std::fs::rename(&built, &exe_path)
+                    .map_err(|e| format!("{}: cannot publish: {e}", job.label))?;
+                let _ = std::fs::remove_dir_all(&build);
+            }
             let mut cmd = Command::new(&exe_path);
             cmd.current_dir(cwd);
             let (code, stdout, stderr) =
