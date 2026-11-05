@@ -61,6 +61,18 @@ fn check_one(
             ),
         )];
     }
+    if in_tests
+        && fm.expect.as_deref() == Some("reject")
+        && !matches!(fm.phase.as_deref(), Some("parse" | "typecheck" | "proof"))
+    {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: a rejection case's phase must be \"parse\", \"typecheck\", or \"proof\"",
+                path.display()
+            ),
+        )];
+    }
     if in_tests && !fm.unknown.is_empty() {
         return vec![Failure::fatal(
             path,

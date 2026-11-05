@@ -30,11 +30,12 @@ always handled. Handlers are installed over lexical regions with `with`
 and specialized per calling context, so every effect operation lowers
 AST-to-AST into core constructs:
 
-* **Tail-resumptive operations** (`resume(k, v)` in tail position) lower
-  to direct calls to nested functions.
-* **Aborting operations** (exiting a handler body without resuming) lower
-  to lexically targeted `return ... from` unwinding, running pending
-  `defer` blocks.
+* **Tail-resumptive operations** (a handler body without `k`, whose final
+  value is the result, or `resume(k, v)` in tail position) lower to direct
+  calls to nested functions.
+* **Aborting operations** (`return ... from`, or a body with `k` bound
+  that ends without resuming) lower to lexically targeted `return ... from`
+  unwinding, running pending `defer` blocks.
 * **Suspending operations** (storing or passing the one-shot tracked
   continuation `k: Task<A, R> / E`) lower to compile-time-sized
   state-machine frame structs and step functions.

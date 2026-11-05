@@ -68,7 +68,12 @@ The base language reference:
 
 ## effects, proofs, targets, and bootstrap
 
-* [Effects and AST-to-AST lowering](03-effects-and-lowering.md)
+* [3. Effects and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
+* [3.2 AST-to-AST lowering](03.2-ast-lowering.md)
+* [3.3 The `Check` effect](03.3-check-effect.md)
+* [3.4 Handler scope](03.4-handler-scope.md)
+* [3.5 Platform effects and `Foreign`](03.5-platform-effects.md)
+* [3.6 Entry points and default handlers](03.6-entry-points.md)
 * [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
