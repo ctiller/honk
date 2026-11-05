@@ -359,7 +359,7 @@ impl<'a> TypeCheck<'a> {
                         tc.error(
                             n,
                             format!(
-                                "thread programs cannot copy root global {oname} (named by a type reached from thread_fn {entry_name}); construct worker-local state instead"
+                                "thread programs cannot copy root global {oname} (named by a type reached from worker {entry_name}); construct worker-local state instead"
                             ),
                         );
                     }
@@ -374,7 +374,7 @@ impl<'a> TypeCheck<'a> {
                         tc.error(
                             n,
                             format!(
-                                "thread programs cannot copy root global {id_name} (reached from thread_fn {entry_name}); construct worker-local state instead"
+                                "thread programs cannot copy root global {id_name} (reached from worker {entry_name}); construct worker-local state instead"
                             ),
                         );
                     }
@@ -387,7 +387,7 @@ impl<'a> TypeCheck<'a> {
                         tc.error(
                             n,
                             format!(
-                                "thread programs may access only flat globals, and `let` globals whose references lead only to static data (§11.2): {id_name} holds references{var_str} (reached from thread_fn {entry_name})"
+                                "thread programs may access only flat globals, and `let` globals whose references lead only to static data (§11.2): {id_name} holds references{var_str} (reached from worker {entry_name})"
                             ),
                         );
                     }
@@ -408,7 +408,7 @@ impl<'a> TypeCheck<'a> {
                                 tc.error(
                                     n,
                                     format!(
-                                        "{stem} runs on the main thread only: {qname} is reached from thread_fn {entry_name}"
+                                        "{stem} runs on the main thread only: {qname} is reached from worker {entry_name}"
                                     ),
                                 );
                             }

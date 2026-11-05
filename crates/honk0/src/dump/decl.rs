@@ -126,15 +126,9 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
             }
             let outer_cf = sf.outer.is_some_and(|out| ast.functions[out].checkfree);
             if sf.checkfree && !(sf.is_nested && outer_cf) {
-                s.push_str("checkfree ");
+                s.push_str("verified(checkfree) ");
             }
-            if sf.is_inline {
-                s.push_str("inline ");
-            }
-            if sf.is_rec {
-                s.push_str("recursive ");
-            }
-            s.push_str(if sf.is_thread { "thread_fn " } else { "fn " });
+            s.push_str("fn ");
             s.push_str(if sf.is_nested { &sf.name } else { &sf.qname });
             dump_generics(ast, s, &sf.generics);
             s.push('(');

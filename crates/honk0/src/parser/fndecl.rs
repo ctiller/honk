@@ -92,12 +92,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.advance();
         }
 
-        let mut is_checkfree = false;
-        if self.is_contextual("checkfree") {
-            is_checkfree = true;
-            self.advance();
-        }
-
         let mut is_export = false;
         if self.lex.token == TType::Export {
             if is_extern {
@@ -136,51 +130,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
 
-        if !is_checkfree && self.is_contextual("checkfree") {
-            is_checkfree = true;
-            self.advance();
-        }
-        if is_checkfree && is_extern {
-            self.fail("extern fn cannot be checkfree: it has no body to check");
-        }
-
-        let mut is_inline = false;
-        if self.is_contextual("inline") {
-            if is_extern {
-                self.fail("extern fn cannot be inline: it has no body to copy");
-            }
-            if is_export {
-                self.fail("export fn cannot be inline: its C wrapper calls it");
-            }
-            self.advance();
-            is_inline = true;
-        }
-
-        let mut is_recursive = false;
-        if self.lex.token == TType::Recursive {
-            self.advance();
-            is_recursive = true;
-            if is_inline && is_recursive {
-                self.fail("recursive fn cannot be inline");
-            }
-        }
-
-        let mut is_thread_fn = false;
-        if self.lex.token == TType::ThreadFn {
-            if is_inline {
-                self.fail("thread_fn cannot be inline");
-            }
-            if is_export || is_recursive {
-                self.fail("thread_fn cannot have modifiers");
-            }
-            if nested {
-                self.fail("thread_fn must be declared at top level");
-            }
-            is_thread_fn = true;
-            self.advance();
-        } else {
-            self.expect_context(TType::Fn, "function declaration");
-        }
+        self.expect_context(TType::Fn, "function declaration");
 
         let (ns, name) = if nested {
             let n = self.expect_ident_context("function declaration");
@@ -229,9 +179,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.advance();
                 if ty.is_none() {
                     self.fail(format!("parameter {p_name} has a default but no type: an untyped parameter takes its type from its argument (§7.1)"));
-                }
-                if is_thread_fn {
-                    self.fail(format!("thread_fn parameter {p_name} cannot have a default: thread_spawn passes every argument (§11.2)"));
                 }
                 default_val = Some(self.parse_expr());
             } else if params.last().is_some_and(|prev| prev.default_val.is_some()) {
@@ -284,8 +231,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
 
         let outer = self.cur_fn;
-        let is_checkfree =
-            is_checkfree || (nested && outer.is_some_and(|o| self.ast.functions[o].checkfree));
+        let is_checkfree = verified_props.iter().any(|p| p == "checkfree")
+            || (nested && outer.is_some_and(|o| self.ast.functions[o].checkfree));
         let fn_id = self.ast.functions.len();
         self.ast.functions.push(SFunction {
             name: name.clone(),
@@ -297,9 +244,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_nested: nested,
             is_extern,
             is_export,
-            is_inline,
-            is_rec: is_recursive,
-            is_thread: is_thread_fn,
+            is_rec: false,
+            is_thread: false,
             is_spec,
             is_property,
             is_proof,

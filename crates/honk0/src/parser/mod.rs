@@ -237,13 +237,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     pub fn starts_next(&mut self, declaration: bool) -> bool {
         match self.lex.token {
-            TType::Let
-            | TType::Var
-            | TType::Const
-            | TType::Recursive
-            | TType::ThreadFn
-            | TType::Extern
-            | TType::Export => true,
+            TType::Let | TType::Var | TType::Const | TType::Extern | TType::Export => true,
             TType::Fn => self.lex.next == TType::Ident || self.lex.next == TType::ColonColon,
             TType::Import | TType::Namespace | TType::Struct | TType::Enum | TType::Type => {
                 declaration
@@ -259,17 +253,15 @@ impl<'a, 'b> Parser<'a, 'b> {
             | TType::Break
             | TType::Continue => !declaration,
             _ => {
-                self.is_contextual("inline")
-                    || self.is_contextual("checkfree")
-                    || (declaration
-                        && (self.is_contextual("pub")
-                            || self.is_contextual("tracked")
-                            || (self.is_contextual("effect") && self.lex.next == TType::Ident)
-                            || (self.is_contextual("handler") && self.lex.next == TType::Ident)
-                            || self.is_contextual("verified")
-                            || self.is_contextual("spec")
-                            || self.is_contextual("proof")
-                            || self.is_contextual("property")))
+                declaration
+                    && (self.is_contextual("pub")
+                        || self.is_contextual("tracked")
+                        || (self.is_contextual("effect") && self.lex.next == TType::Ident)
+                        || (self.is_contextual("handler") && self.lex.next == TType::Ident)
+                        || self.is_contextual("verified")
+                        || self.is_contextual("spec")
+                        || self.is_contextual("proof")
+                        || self.is_contextual("property"))
             }
         }
     }

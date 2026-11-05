@@ -268,7 +268,7 @@ impl<'a> Bce<'a> {
             return;
         };
         let qname = &self.ast.functions[sp.sf].qname;
-        let msg = format!("checkfree fn {qname} keeps a bounds check: {why}");
+        let msg = format!("verified(checkfree) fn {qname} keeps a bounds check: {why}");
         for f in &self.checkfree_fails {
             if f.line.file_idx == l.file_idx && f.line.line == l.line && f.why == msg {
                 return;

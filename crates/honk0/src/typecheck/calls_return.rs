@@ -199,29 +199,24 @@ impl<'a> TypeCheck<'a> {
         if self.ast.functions[sf].broken_sig {
             self.abandon();
         }
-        if !self.ast.functions[sf].specs.is_empty() {
-            let sp0 = self.ast.functions[sf].specs[0];
-            if self.ast.fnspecs[sp0].failed {
-                self.abandon();
-            }
-            return sp0;
-        }
         let sf_name = self.ast.functions[sf].name.clone();
         if !self.ast.functions[sf].generics.is_empty() {
-            self.error_line(l, format!("thread_fn {sf_name} cannot be generic"));
+            self.error_line(l, format!("worker {sf_name} cannot be generic"));
         }
         if self.ast.functions[sf].has_rets {
-            self.error_line(l, format!("thread_fn {sf_name} cannot return values"));
+            self.error_line(l, format!("worker {sf_name} cannot return values"));
         }
-        let spec = self.ast.new_fn_spec(sf);
+        self.ast.functions[sf].is_thread = true;
         let params = self.ast.functions[sf].params.clone();
         let sf_line = self.ast.functions[sf].line;
+        let mut arg_types = Vec::new();
         for p in &params {
+            if let Some(dv) = p.default_val {
+                let dl = self.ast.nodes[dv].line;
+                self.error_line(dl, format!("worker parameter {} cannot have a default: thread_spawn passes every argument (§11.2)", p.name));
+            }
             let Some(pty) = p.ty else {
-                self.error_line(
-                    l,
-                    format!("thread_fn {sf_name} needs fully typed parameters"),
-                );
+                self.error_line(l, format!("worker {sf_name} needs fully typed parameters"));
             };
             let t = self.subst(pty);
             self.validate_type(t, sf_line, ValidPos::Param);
@@ -229,11 +224,20 @@ impl<'a> TypeCheck<'a> {
                 let ts = self.type_str(t);
                 self.error_line(
                     l,
-                    format!("thread_fn parameters must be flat (§11.2), not {ts}"),
+                    format!("worker parameters must be flat (§11.2), not {ts}"),
                 );
             }
-            self.ast.fnspecs[spec].arg_types.push(t);
+            arg_types.push(t);
         }
+        if !self.ast.functions[sf].specs.is_empty() {
+            let sp0 = self.ast.functions[sf].specs[0];
+            if self.ast.fnspecs[sp0].failed {
+                self.abandon();
+            }
+            return sp0;
+        }
+        let spec = self.ast.new_fn_spec(sf);
+        self.ast.fnspecs[spec].arg_types = arg_types;
         let n_args = self.ast.fnspecs[spec].arg_types.len();
         self.ast.fnspecs[spec]
             .roots
@@ -406,7 +410,7 @@ impl<'a> TypeCheck<'a> {
                 let writer_desc = writer
                     .map(|w| format!("fn {}", self.ast.functions[w].name))
                     .unwrap_or_else(|| "a global initializer".to_string());
-                self.error(c, format!("checkfree fn {t_qname} calls a block written in {writer_desc}, which is not checkfree: the bounds checks left in it would run inside {t_qname} (§7.14)"));
+                self.error(c, format!("verified(checkfree) fn {t_qname} calls a block written in {writer_desc}, which is not checkfree: the bounds checks left in it would run inside {t_qname} (§4.1)"));
             }
         }
         let mut f = Frame::new();

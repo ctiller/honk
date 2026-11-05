@@ -170,7 +170,6 @@ pub struct SFunction {
     pub is_nested: bool,
     pub is_extern: bool,
     pub is_export: bool,
-    pub is_inline: bool,
     pub is_rec: bool,
     pub is_thread: bool,
     pub is_spec: bool,

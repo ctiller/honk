@@ -575,7 +575,7 @@ impl<'a> TypeCheck<'a> {
             self.check_root(
                 |tc| {
                     let f = &tc.ast.functions[msf];
-                    if !f.params.is_empty() || f.has_rets || !f.generics.is_empty() || f.is_thread {
+                    if !f.params.is_empty() || f.has_rets || !f.generics.is_empty() {
                         let l = f.line;
                         tc.error_line(l, "fn main() takes no parameters and returns nothing");
                     }
@@ -589,15 +589,7 @@ impl<'a> TypeCheck<'a> {
         }
         let mut i = 0;
         while i < self.ast.functions.len() {
-            if self.ast.functions[i].is_thread {
-                let l = self.ast.functions[i].line;
-                self.check_root(
-                    |tc| {
-                        tc.ensure_thread_spec(i, l);
-                    },
-                    true,
-                );
-            }
+            self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;
         }
         for sf in 0..self.ast.functions.len() {
@@ -607,11 +599,6 @@ impl<'a> TypeCheck<'a> {
                     self.check_root(|tc| tc.check_thread_globals(sp0), true);
                 }
             }
-        }
-        let mut i = 0;
-        while i < self.ast.functions.len() {
-            self.check_root(|tc| tc.check_unreached(i), true);
-            i += 1;
         }
         let mut exportcount = 0;
         for sf in 0..self.ast.functions.len() {
@@ -641,5 +628,27 @@ impl<'a> TypeCheck<'a> {
 }
 
 pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
-    let _tc = TypeCheck::new(ast, library, nomain);
+    // A call cycle (§7.8) is found while checking, but what a function's callers
+    // may assume depends on it being in one. So check again from the parsed
+    // program, with the cycles found so far marked, until no new one appears.
+    let parsed = ast.clone();
+    let n = parsed.functions.len();
+    let mut known = vec![false; n];
+    loop {
+        let _tc = TypeCheck::new(ast, library, nomain);
+        let mut grew = false;
+        for (f, k) in known.iter_mut().enumerate() {
+            if ast.functions[f].is_rec && !*k {
+                *k = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            return;
+        }
+        *ast = parsed.clone();
+        for (f, &k) in known.iter().enumerate() {
+            ast.functions[f].is_rec = k;
+        }
+    }
 }

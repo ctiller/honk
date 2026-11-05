@@ -104,7 +104,7 @@ impl<'a> TypeCheck<'a> {
         self.error(
             at,
             format!(
-                "checkfree fn {} calls {}, which is not checkfree: the bounds checks left in it would run inside {} (§7.14)",
+                "verified(checkfree) fn {} calls {}, which is not checkfree: the bounds checks left in it would run inside {} (§4.1)",
                 t_qname, callee_qname, t_qname
             ),
         );
@@ -291,10 +291,7 @@ impl<'a> TypeCheck<'a> {
         let sf_line = self.ast.functions[sf].line;
         let sf_name = self.ast.functions[sf].name.clone();
         let sf_cname = self.ast.functions[sf].cname.clone();
-        if self.ast.functions[sf].is_nested
-            || self.ast.functions[sf].is_thread
-            || self.ast.functions[sf].is_extern
-        {
+        if self.ast.functions[sf].is_nested || self.ast.functions[sf].is_extern {
             self.error_line(
                 sf_line,
                 format!("export fn {}: must be a top-level Goose function", sf_name),
