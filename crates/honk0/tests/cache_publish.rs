@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use honk0::toolchain::{compile_c_programs, ensure_runtime_object, find_toolchain};
+use honk0::toolchain::{build_single, compile_c_programs, ensure_runtime_object, find_toolchain};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -42,5 +42,64 @@ fn batch_build_publishes_only_the_executable() {
         vec![want.to_string()],
         "shared batch dir holds more than the executable"
     );
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The single-program fallback publishes only its executable too, and a
+/// build that fails, batch or single, leaves nothing in the shared cache.
+#[test]
+fn single_builds_publish_only_the_executable_and_failures_leave_nothing() {
+    let cache = repo_root()
+        .join("target")
+        .join("cache-publish-single")
+        .join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&cache);
+    let tc = find_toolchain(&cache).expect("a C toolchain");
+    let rt = ensure_runtime_object(tc, &cache).expect("runtime object");
+    let good =
+        "int main(int argc, char **argv) {\n    (void)argc;\n    (void)argv;\n    return 0;\n}\n";
+    let dir = cache.join("single").join("good");
+    let exe = build_single(tc, good, &rt, &dir).expect("single builds");
+    let want = if cfg!(windows) { "prog.exe" } else { "prog" };
+    assert_eq!(exe, dir.join(want));
+    assert_eq!(
+        names_in(&dir),
+        vec![want.to_string()],
+        "single dir holds more than the executable"
+    );
+
+    let bad = "int main(void) { return undeclared; }\n";
+    let dir = cache.join("single").join("bad");
+    assert!(build_single(tc, bad, &rt, &dir).is_err());
+    assert!(
+        names_in(&dir).is_empty(),
+        "a failed single build left {:?}",
+        names_in(&dir)
+    );
+    let bad_main =
+        "#include <stdio.h>\nint main(int argc, char **argv) {\n    return undeclared;\n}\n";
+    assert!(compile_c_programs(tc, &[bad_main.to_string()], &rt, &cache).is_err());
+    for entry in std::fs::read_dir(cache.join("batches"))
+        .expect("batches")
+        .flatten()
+    {
+        assert!(
+            names_in(&entry.path()).is_empty(),
+            "a failed batch left {:?}",
+            names_in(&entry.path())
+        );
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }

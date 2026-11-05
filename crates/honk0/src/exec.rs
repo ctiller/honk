@@ -151,24 +151,7 @@ pub fn run_file(
     let rt_obj = ensure_runtime_object(tc, cache_dir)?;
     let key = format!("{}|{}|{c_text}", tc.id, runtime_version());
     let run_dir = cache_dir.join("run").join(fnv1a_hex16(key.as_bytes()));
-    let exe_name = if cfg!(windows) { "prog.exe" } else { "prog" };
-    let exe_path = run_dir.join(exe_name);
-    if !exe_path.is_file() {
-        std::fs::create_dir_all(&run_dir)
-            .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
-        let c_path = run_dir.join("prog.c");
-        std::fs::write(&c_path, &c_text)
-            .map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
-        let tmp_exe = run_dir.join(if cfg!(windows) {
-            "prog_tmp.exe"
-        } else {
-            "prog_tmp"
-        });
-        let _ = std::fs::remove_file(&tmp_exe);
-        compile_c_executable(tc, &c_path, Some(&rt_obj), &tmp_exe, &run_dir)?;
-        std::fs::rename(&tmp_exe, &exe_path)
-            .map_err(|e| format!("cannot publish {}: {e}", exe_path.display()))?;
-    }
+    let exe_path = crate::toolchain::build_single(tc, &c_text, &rt_obj, &run_dir)?;
     let status = Command::new(&exe_path)
         .args(args)
         .status()
@@ -449,23 +432,8 @@ fn execute_chunk(
         .map(|job| {
             let key = format!("{}|{}|{}", tc.id, runtime_version(), job.c_src);
             let dir = cache_dir.join("single").join(fnv1a_hex16(key.as_bytes()));
-            let exe_name = if cfg!(windows) { "prog.exe" } else { "prog" };
-            let exe_path = dir.join(exe_name);
-            if !exe_path.is_file() {
-                // Built apart and renamed in whole, so a concurrent run never
-                // runs or overwrites a half-written program.
-                let build = dir.join(crate::toolchain::unique_name("build"));
-                let _ = std::fs::create_dir_all(&build);
-                let c_path = build.join("prog.c");
-                std::fs::write(&c_path, &job.c_src)
-                    .map_err(|e| format!("{}: cannot write C: {e}", job.label))?;
-                let built = build.join(exe_name);
-                compile_c_executable(tc, &c_path, Some(rt_obj), &built, &build)
-                    .map_err(|e| format!("{}: {e}", job.label))?;
-                std::fs::rename(&built, &exe_path)
-                    .map_err(|e| format!("{}: cannot publish: {e}", job.label))?;
-                let _ = std::fs::remove_dir_all(&build);
-            }
+            let exe_path = crate::toolchain::build_single(tc, &job.c_src, rt_obj, &dir)
+                .map_err(|e| format!("{}: {e}", job.label))?;
             let mut cmd = Command::new(&exe_path);
             cmd.current_dir(cwd);
             let (code, stdout, stderr) =
@@ -538,6 +506,7 @@ pub fn run_full_suite(
     // A directory of this run's own: the programs' working directory and the
     // JIT shards, so concurrent runs never share scratch files (testing.md).
     let run_dir = run_scratch_dir(&abs_root);
+    let _cleanup = RemoveOnDrop(run_dir.clone());
     let cwd = run_dir.join("cwd");
     let _ = std::fs::create_dir_all(&cwd);
     let mut executed = 0;
@@ -598,7 +567,6 @@ pub fn run_full_suite(
         }
     }
 
-    let _ = std::fs::remove_dir_all(&run_dir);
     let known = baseline.settle(failures, true)?;
     Ok(SuiteStats {
         total: total_checked,
@@ -617,4 +585,13 @@ fn run_scratch_dir(repo_root: &Path) -> PathBuf {
         .join("target")
         .join("honk0-runs")
         .join(format!("{}-{nanos}", std::process::id()))
+}
+
+/// Removes a run's directory however the run ends, early returns included.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
