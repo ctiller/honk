@@ -18,7 +18,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`,
   `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`,
   `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`, `check
-  [--parse|--typecheck]`, `build`, `run`, `test [--parse|--typecheck|--admit|
+  [--parse|--admit|--nomain]`, `build`, `run`, `test [--parse|--typecheck|--admit|
   --native]`. Where it falls short of the design:
   * Proof obligations are admitted, never checked.
   * `Check::stack` is only the guard fault: a `stack` handler operation never
