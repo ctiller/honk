@@ -38,19 +38,8 @@ use crate::token::{ArrayKind, IntStorage};
 
 impl<'a> CodeGen<'a> {
     pub fn new(ast: &'a mut Ast, library: bool, norfcheck: bool, maxstacks: i64) -> Self {
-        let file_line_offsets = ast
-            .sources
-            .iter()
-            .map(|(_, src)| {
-                split_frontmatter(src)
-                    .ok()
-                    .filter(|fm| fm.present)
-                    .map_or(0, |fm| fm.body_line.saturating_sub(1))
-            })
-            .collect();
         Self {
             ast,
-            file_line_offsets,
             predefs: String::new(),
             tdecls: String::new(),
             pdata: String::new(),
@@ -424,8 +413,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn runtime_line(&self, l: Line) -> usize {
-        let off = self.file_line_offsets.get(l.file_idx).copied().unwrap_or(0);
-        l.line.saturating_sub(off)
+        l.line
     }
 
     pub fn cur_info(&self) -> Option<&SpecInfo> {

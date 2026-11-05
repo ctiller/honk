@@ -386,7 +386,6 @@ impl Default for RzDest {
 
 pub struct CodeGen<'a> {
     pub ast: &'a mut Ast,
-    pub file_line_offsets: Vec<usize>,
     pub predefs: String,
     pub tdecls: String,
     pub pdata: String,
