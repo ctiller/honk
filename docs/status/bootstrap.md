@@ -18,11 +18,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **`crates/honk0`**: Rust bootstrap compiler (`frontmatter`, `lexer`,
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`,
   `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`,
-  `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`, `check
-  [--parse|--admit|--nomain]`, `build`, `run`, `test [--parse|--typecheck|--admit|
-  --native]`. It admits proof obligations without checking them, and has
-  neither platform effects (operating-system access is `extern fn`) nor
-  suspending handlers (effects §3.2), which have no cases yet. Other gaps
+  `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`,
+  `check [--parse|--admit|--nomain]`, `build`, `run`,
+  `test [--parse|--typecheck|--admit|--native]`. It admits proof obligations without checking them, and has
+  neither platform effects (operating-system access is `extern fn`), which
+  have no cases yet, nor suspending handlers that keep `k` past the operation
+  (effects §3.2 case 3). Other gaps
   found so far are cases its baseline lists, among them the overflow and
   narrowing-conversion checks, which it compiles only under a
   `// runtime-define: GS_DEBUG=1` line.

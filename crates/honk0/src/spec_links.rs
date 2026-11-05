@@ -46,6 +46,21 @@ fn check_one(
         .strip_prefix(repo_root)
         .unwrap_or(path)
         .starts_with("tests");
+    if in_tests && !fm.present {
+        return vec![Failure::fatal(
+            path,
+            format!("{}: an acceptance case needs frontmatter", path.display()),
+        )];
+    }
+    if in_tests && !matches!(fm.expect.as_deref(), Some("ok" | "reject" | "helper")) {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: expect must be \"ok\", \"reject\", or \"helper\"",
+                path.display()
+            ),
+        )];
+    }
     if in_tests && !fm.unknown.is_empty() {
         return vec![Failure::fatal(
             path,

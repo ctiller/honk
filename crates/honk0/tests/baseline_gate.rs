@@ -304,6 +304,17 @@ fn listing_does_not_excuse_a_cases_form() {
         ),
         ("orphan", String::new()),
         (
+            "specstring",
+            "---\nspec: \"docs/design/03-effects-and-lowering.md#3.1\"\nexpect: \"ok\"\n---\nfn main() { }\n".to_string(),
+        ),
+        (
+            "numline",
+            format!("{head}expect: \"reject\"\ncounterpart: \"tests/good.honk\"\nphase: \"typecheck\"\nline: \"5\"\nmessage: \"\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"),
+        ),
+        ("badexpect", format!("{head}expect: \"maybe\"\n---\nfn main() {{ }}\n")),
+        ("noexpect", format!("{head}---\nfn main() {{ }}\n")),
+        ("nofrontmatter", "fn main() { }\n".to_string()),
+        (
             "dotdot",
             "---\nspec: [\"docs/design/../rules/review.md#Review\"]\nexpect: \"ok\"\n---\nfn main() { }\n".to_string(),
         ),

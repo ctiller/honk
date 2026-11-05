@@ -326,7 +326,6 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
     for (k, v) in entries {
         match (k.as_str(), v) {
             ("spec", Value::List(l)) => fm.specs.extend(l),
-            ("spec", Value::Str(s)) => fm.specs.push(s),
             ("expect", Value::Str(s)) => fm.expect = Some(s),
             ("stdout", Value::Str(s)) => fm.stdout = Some(s),
             ("wrong_stdout", Value::Str(s)) => fm.wrong_stdout = Some(s),
@@ -337,19 +336,7 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("counterpart", Value::Str(s)) => fm.counterpart = Some(s),
             ("phase", Value::Str(s)) => fm.phase = Some(s),
             ("line", Value::Int(i)) => fm.line = Some(i as usize),
-            ("line", Value::Str(s)) => {
-                fm.line = Some(
-                    s.parse()
-                        .map_err(|_| format!("frontmatter line {s:?} is not a number"))?,
-                )
-            }
             ("column", Value::Int(i)) => fm.column = Some(i as usize),
-            ("column", Value::Str(s)) => {
-                fm.column = Some(
-                    s.parse()
-                        .map_err(|_| format!("frontmatter column {s:?} is not a number"))?,
-                )
-            }
             ("message", Value::Str(s)) => fm.message = Some(s),
             ("timeout", Value::Str(s)) => {
                 if lookup_timeout(&s).is_none() {
