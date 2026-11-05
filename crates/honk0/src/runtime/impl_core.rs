@@ -135,18 +135,18 @@ GS_API GS_NORETURN void gs_divovf(const char *file, int line) {
 
 GS_API GS_NORETURN void gs_ovf(int64_t a, const char *op, int64_t b, const char *type,
                                const char *file, int line) {
-    gs_failf(file, line, "integer overflow (debug): %lld %s %lld at %s", (long long)a, op,
+    gs_failf(file, line, "integer overflow: %lld %s %lld at %s", (long long)a, op,
              (long long)b, type);
 }
 
 GS_API GS_NORETURN void gs_ovf_neg(int64_t a, const char *type, const char *file, int line) {
-    gs_failf(file, line, "integer overflow (debug): -(%lld) at %s", (long long)a, type);
+    gs_failf(file, line, "integer overflow: -(%lld) at %s", (long long)a, type);
 }
 
 /* The message of a failing `as` check, with the source value as text. */
 static GS_UNUSED GS_NORETURN void gs_asfail(const char *why, const char *num, const char *type,
                                   const char *file, int line) {
-    gs_failf(file, line, "as conversion %s (debug): %s as %s", why, num, type);
+    gs_failf(file, line, "as conversion %s: %s as %s", why, num, type);
 }
 
 GS_API GS_NORETURN void gs_asfail_i(const char *why, int64_t v, const char *type,
