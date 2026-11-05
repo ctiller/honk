@@ -33,7 +33,6 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::diag::{CompileError, Diagnostic, Line};
-use crate::frontmatter::split_frontmatter;
 use crate::token::{ArrayKind, IntStorage};
 
 impl<'a> CodeGen<'a> {
