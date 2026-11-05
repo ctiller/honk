@@ -22,7 +22,7 @@ pub const RUNTIME_H_DEFS: &str = r#####"
      with every program. JIT uses the same interface to the runtime built
      into Goose. That object takes no configuration of its own: the
      program hands it the data stack sizes as it starts (gs_rt_init), it
-     always supports threads, and it holds the checks of debug and release
+     always supports threads, and it holds the checks of checked and GS_DEBUG=0
      builds alike, so one object serves every program a compiler emits.
      GS_RUNTIME_VERSION names gs_rt_start after the runtime's text, so a
      program linked with another compiler's runtime fails to link. */
@@ -106,7 +106,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_NEED_THREADS 0
 #endif
 #ifndef GS_DEBUG
-#define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (§9.3). */
+#define GS_DEBUG 1          /* 0 drops overflow, `as` range, and tag checks (§9.3). */
 #endif
 
 /* Configuration; all overridable from the compile command line. */
@@ -200,7 +200,7 @@ enum {
     GS_E_POP,          /* pop on empty array */
     GS_E_THREADID,     /* thread_wait on an unknown thread id */
     GS_E_THREADSELF,   /* a worker cannot wait for itself */
-    GS_E_TAG,          /* corrupt ADT tag (debug builds only) */
+    GS_E_TAG,          /* corrupt ADT tag (GS_DEBUG only) */
     GS_E_ENDIAN,       /* serialization on a big-endian host */
     GS_E_SLICELEN,     /* slice pool length negative or beyond any data stack */
     GS_E_POOLSLICE,    /* a slice handed to a slice pool is not one of its runs */
@@ -232,7 +232,7 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);
-/* The debug build's failing overflow and `as` checks. */
+/* The failing overflow and `as` checks (GS_DEBUG, on by default). */
 GS_API GS_NORETURN void gs_ovf(int64_t a, const char *op, int64_t b, const char *type,
                                const char *file, int line);
 GS_API GS_NORETURN void gs_ovf_neg(int64_t a, const char *type, const char *file, int line);
@@ -254,7 +254,7 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
                                    : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
-   in debug builds, an optimizer hint in release. */
+   under GS_DEBUG, an optimizer hint without it. */
 #if GS_DEBUG
 #define GS_UNREACHABLE(f, l) gs_abort(GS_E_TAG, (f), (l))
 #elif defined(_MSC_VER)
@@ -435,19 +435,19 @@ static GS_UNUSED int gs_memeq(const void *a, const void *b, size_t n) {
 /* ---------------------------------------------------------------------------
    Integer semantics (§6.2): every operation runs at its operands' type. The
    operations compute wide (so wrap is defined in C), truncate back, and — when
-   the generated C is compiled with -DGS_DEBUG=1 — abort when the wide result
+   GS_DEBUG is 1, the default — abort when the wide result
    does not fit the type. Shifts mask their count to the width; division is
    zero-checked always.
 
-   In a release build every operation is a macro whose body is the
-   expression the debug function would have returned. An optimizing backend
+   With GS_DEBUG=0 every operation is a macro whose body is the
+   expression the checked function would have returned. An optimizing backend
    inlines either form to the same instruction, but a backend that does not
    inline (libtcc, or any -O0 build) would otherwise pay a call for every
    arithmetic operation in the program — which measured as 13-37% of total
    runtime across the benchmarks.
 
    The signed types' add, sub, mul and neg also take the file and line of the
-   operation, for the debug build's overflow message; the release macros
+   operation, for the overflow message; the GS_DEBUG=0 macros
    drop them unevaluated. */
 
 /* Division and modulo, both builds: the zero check is not optional, `%` is
@@ -456,7 +456,7 @@ static GS_UNUSED int gs_memeq(const void *a, const void *b, size_t n) {
    compiler passes side-effect-free ones (as GS_IDX's index); a signed
    modulo also takes t, an int64_t of the caller's that holds the C
    remainder while its sign is fixed. Operands convert to the operation's
-   type first, as a function's parameters would. Only the debug build's
+   type first, as a function's parameters would. Only the checked build's
    narrow signed division, which also checks that the quotient fits (-128 /
    -1 in i8), is a function. */
 #define GS_DIVU(T, a, b, f, l) \
