@@ -29,10 +29,12 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 ```
 
 * `/ {}` is the empty effect row.
-* `pub` functions and entry points state their unhandled effect row
-  explicitly (omitting `/ ...` on a `pub fn` means `/ {}`).
-* Non-`pub` functions infer their effect row from the operations and
-  callees they invoke and do not handle locally.
+* `pub` functions state their unhandled effect row explicitly (omitting
+  `/ ...` on a `pub fn` means `/ {}`).
+* Other functions infer their effect row from the operations and callees
+  they invoke and do not handle locally.
+* A written row bounds its function: every effect the function performs
+  and does not handle appears in it.
 * The implicit `Check` effect is always permitted and is omitted from
   written effect rows.
 
@@ -65,9 +67,13 @@ let res2 = with Emit<i64> {
 Inside an operation body:
 * `resume(k, v)` (or `resume(k)` when the operation returns `()`) resumes
   the captured computation with `v` and returns the region's result.
-* Ending the operation body with a value `r` without calling `resume`
-  aborts the region with value `r` (requiring `abandon(k)` if `k` is
-  bound, which runs pending `defer` blocks from the operation site outward).
+* Without `k`, the body is tail-resumptive: its final value is the
+  operation's result (`fn get() { current }`).
+* `return r from f` (language §7.9) aborts: control leaves the region for
+  the enclosing function `f`, running pending `defer` blocks from the
+  operation site outward.
+* With `k` bound, ending the body with a value `r` without calling
+  `resume` aborts the region with `r` and requires `abandon(k)`.
 * Storing `k` into a collection (such as `Queue<Task<A, R> / E>`) parks
   the one-shot continuation as a `tracked` value.
 
@@ -104,3 +110,61 @@ Run-time checks perform operations on the prelude's `Check` effect:
 and `contract`. The default handler formats the failure and exits with status
 70. Any `Check` operation whose precondition is proved by bounds-check
 elimination or an explicit proof block is omitted before code generation.
+
+## 3.4 Handler scope
+
+* An operation inside a handler's operation body is handled outside the
+  `with` that installed that handler, never by the handler itself, so a
+  handler may wrap the enclosing handler of the same effect.
+* An operation performed by a function value (language §7.6), a block
+  literal or a named function passed as an argument, is handled where the
+  value is passed: it joins the row of the function containing the
+  argument, and handlers the receiving function installs do not handle it.
+
+## 3.5 Platform effects and `Foreign`
+
+Everything a program exchanges with the world outside it passes through
+the **platform effects**, which the standard library's `os` module
+declares, so that a handler can stand in for the platform: replay recorded
+results, inject failures, or record what happened.
+
+| Effect | Covers |
+|---|---|
+| `Stdio` | standard input, output, and error; the `print` builtin |
+| `Fs` | files and directories |
+| `Env` | arguments, environment variables, the resource directory |
+| `Process` | child processes |
+| `Clock` | wall and monotonic time, sleeping |
+| `Random` | entropy from the platform |
+| `Net` | sockets |
+| `Thread` | workers and typed queues (language §11.2) |
+
+Calling an `extern fn` (language §7.10) performs **`Foreign`**, an effect
+with no operations that no `with` handles; only entry points (§3.6)
+discharge it. A function whose row lacks `Foreign` therefore reaches native
+code only through handlers its callers install. An `extern fn` that writes
+a row performs that row instead: the declaration is a trusted assumption,
+as `sorry` is in a proof (`extern fn sqrt(x: f64) -> f64 / {};`).
+
+`exit` and `abort` end the program and perform no effect.
+
+## 3.6 Entry points and default handlers
+
+`main` and every worker (language §11.2) are **entry points**. An entry
+point's row, written or inferred, holds only platform effects and
+`Foreign`.
+
+```honk
+default handler NativeClock for Clock {
+    fn now_ns() { os_time_ns() }
+}
+```
+
+* A `default handler` takes no parameters. The compiler installs it for
+  its effect around each entry point whose row contains that effect.
+* A program has at most one default handler per effect; `os` declares one
+  for each platform effect.
+* A default handler's operations perform only `Foreign` and `Check`.
+* Each running worker has its own default handlers; no handler is shared
+  between threads.
+
