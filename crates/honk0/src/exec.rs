@@ -151,24 +151,7 @@ pub fn run_file(
     let rt_obj = ensure_runtime_object(tc, cache_dir)?;
     let key = format!("{}|{}|{c_text}", tc.id, runtime_version());
     let run_dir = cache_dir.join("run").join(fnv1a_hex16(key.as_bytes()));
-    let exe_name = if cfg!(windows) { "prog.exe" } else { "prog" };
-    let exe_path = run_dir.join(exe_name);
-    if !exe_path.is_file() {
-        std::fs::create_dir_all(&run_dir)
-            .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
-        let c_path = run_dir.join("prog.c");
-        std::fs::write(&c_path, &c_text)
-            .map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
-        let tmp_exe = run_dir.join(if cfg!(windows) {
-            "prog_tmp.exe"
-        } else {
-            "prog_tmp"
-        });
-        let _ = std::fs::remove_file(&tmp_exe);
-        compile_c_executable(tc, &c_path, Some(&rt_obj), &tmp_exe, &run_dir)?;
-        std::fs::rename(&tmp_exe, &exe_path)
-            .map_err(|e| format!("cannot publish {}: {e}", exe_path.display()))?;
-    }
+    let exe_path = crate::toolchain::build_single(tc, &c_text, &rt_obj, &run_dir)?;
     let status = Command::new(&exe_path)
         .args(args)
         .status()
@@ -428,7 +411,7 @@ fn execute_chunk(
     tc: &Toolchain,
     rt_obj: &Path,
     cache_dir: &Path,
-    repo_root: &Path,
+    cwd: &Path,
 ) -> Vec<Result<(), String>> {
     let sources: Vec<String> = chunk.iter().map(|j| j.c_src.clone()).collect();
     if let Ok(batch_exe) = compile_c_programs(tc, &sources, rt_obj, cache_dir) {
@@ -437,7 +420,7 @@ fn execute_chunk(
             .map(|k| {
                 let job = &chunk[k];
                 let mut cmd = Command::new(&batch_exe);
-                cmd.arg(k.to_string()).current_dir(repo_root);
+                cmd.arg(k.to_string()).current_dir(cwd);
                 let (code, stdout, stderr) =
                     run_command_bounded(&mut cmd, &job.label, job.fm.timeout_duration())?;
                 verify_job_output(job, code, &stdout, &stderr)
@@ -449,15 +432,10 @@ fn execute_chunk(
         .map(|job| {
             let key = format!("{}|{}|{}", tc.id, runtime_version(), job.c_src);
             let dir = cache_dir.join("single").join(fnv1a_hex16(key.as_bytes()));
-            let _ = std::fs::create_dir_all(&dir);
-            let c_path = dir.join("prog.c");
-            let exe_path = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
-            std::fs::write(&c_path, &job.c_src)
-                .map_err(|e| format!("{}: cannot write C: {e}", job.label))?;
-            compile_c_executable(tc, &c_path, Some(rt_obj), &exe_path, &dir)
+            let exe_path = crate::toolchain::build_single(tc, &job.c_src, rt_obj, &dir)
                 .map_err(|e| format!("{}: {e}", job.label))?;
             let mut cmd = Command::new(&exe_path);
-            cmd.current_dir(repo_root);
+            cmd.current_dir(cwd);
             let (code, stdout, stderr) =
                 run_command_bounded(&mut cmd, &job.label, job.fm.timeout_duration())?;
             verify_job_output(job, code, &stdout, &stderr)
@@ -522,7 +500,15 @@ pub fn run_full_suite(
         return Err(baseline.settle(failures, false).err().unwrap_or_default());
     }
 
-    let cache_dir = repo_root.join("target").join("honk0-cache");
+    // Absolute, since programs run in a directory of their own.
+    let abs_root = std::path::absolute(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let cache_dir = abs_root.join("target").join("honk0-cache");
+    // A directory of this run's own: the programs' working directory and the
+    // JIT shards, so concurrent runs never share scratch files (testing.md).
+    let run_dir = run_scratch_dir(&abs_root);
+    let _cleanup = RemoveOnDrop(run_dir.clone());
+    let cwd = run_dir.join("cwd");
+    let _ = std::fs::create_dir_all(&cwd);
     let mut executed = 0;
 
     if !jit_jobs.is_empty() {
@@ -538,13 +524,15 @@ pub fn run_full_suite(
                     .map(|j| {
                         (
                             j.label.clone(),
-                            j.path.clone(),
+                            // Absolute: the worker runs elsewhere and derives
+                            // resource_dir() from it.
+                            std::path::absolute(&j.path).unwrap_or_else(|_| j.path.clone()),
                             j.jit_c_src.clone().unwrap(),
                             j.fm.timeout_duration(),
                         )
                     })
                     .collect();
-                let raw = execute_jit_shard(shard_id, &items, &cache_dir, repo_root);
+                let raw = execute_jit_shard(shard_id, &items, &run_dir, &cwd);
                 shard
                     .iter()
                     .zip(raw)
@@ -569,7 +557,7 @@ pub fn run_full_suite(
         let chunks: Vec<&[ExecJob]> = native_jobs.chunks(32).collect();
         let native_results: Vec<Result<(), String>> = chunks
             .par_iter()
-            .flat_map(|chunk| execute_chunk(chunk, tc, &rt_obj, &cache_dir, repo_root))
+            .flat_map(|chunk| execute_chunk(chunk, tc, &rt_obj, &cache_dir, &cwd))
             .collect();
         for (job, res) in native_jobs.iter().zip(native_results) {
             executed += 1;
@@ -586,4 +574,24 @@ pub fn run_full_suite(
         executed,
         known,
     })
+}
+
+/// A fresh, empty directory for one run under target/honk0-runs.
+fn run_scratch_dir(repo_root: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    repo_root
+        .join("target")
+        .join("honk0-runs")
+        .join(format!("{}-{nanos}", std::process::id()))
+}
+
+/// Removes a run's directory however the run ends, early returns included.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
