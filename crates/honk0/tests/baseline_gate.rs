@@ -368,7 +368,7 @@ fn listing_does_not_excuse_a_cases_form() {
                     assert!(!out.status.success(), "{name} {flags:?}: {err}");
                     let failed = err
                         .lines()
-                        .any(|l| l.starts_with("FAIL: ") && l.contains(&rel));
+                        .any(|l| l.starts_with("FAIL: ") && l.replace('\\', "/").contains(&rel));
                     assert!(failed, "{name} {flags:?}: {err}");
                 }
             });
