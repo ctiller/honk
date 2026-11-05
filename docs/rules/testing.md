@@ -22,7 +22,8 @@ An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
 links it to the specification sections it tests and states its oracle. Its
 keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
-`"reject"`, or `"helper"` for a module other cases import, which must parse), `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings),
+`"reject"`, or `"helper"` for a module other cases import, which must parse), `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
+read as lists of lines),
 `exit`, `wrong_exit`, `line`, `column` (integers), `counterpart`, `phase`,
 `message` (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or
 `"eternal"`):

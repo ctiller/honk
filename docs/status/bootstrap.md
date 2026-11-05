@@ -6,7 +6,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 `cl.exe` / `lib.exe`; no Windows result is recorded.
 
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
-  --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s, including
+  --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s warm, including
   the strict-C gate) pass.
 * **`honk0 test`**: 2,624 suite roots (`tests/` + `stdlib/`) in ~5 s through
   the in-process `libtcc` JIT: 1,913 rejection tests matched, 677 programs run

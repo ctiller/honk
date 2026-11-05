@@ -17,9 +17,6 @@ fn check_one(
     baseline: &Baseline,
 ) -> Option<Failure> {
     let src = std::fs::read_to_string(path).ok()?;
-    if !src.contains("counterpart:") {
-        return None;
-    }
     let fm = split_frontmatter(&src).ok()?;
     if fm.expect.as_deref() != Some("reject") {
         return None;

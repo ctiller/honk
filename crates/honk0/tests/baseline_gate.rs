@@ -304,6 +304,10 @@ fn listing_does_not_excuse_a_cases_form() {
         ),
         ("orphan", String::new()),
         (
+            "spacedorphan",
+            format!("{head}expect: \"reject\"\ncounterpart : \"tests/nowhere.honk\"\nphase: \"typecheck\"\nmessage: \"\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"),
+        ),
+        (
             "specstring",
             "---\nspec: \"docs/design/03-effects-and-lowering.md#3.1\"\nexpect: \"ok\"\n---\nfn main() { }\n".to_string(),
         ),
