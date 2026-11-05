@@ -200,6 +200,12 @@ impl<'a> TypeCheck<'a> {
             self.abandon();
         }
         let sf_name = self.ast.functions[sf].name.clone();
+        if self.ast.functions[sf].is_extern {
+            self.error_line(
+                l,
+                format!("worker {sf_name} is an extern fn, which has no body to run (§11.2)"),
+            );
+        }
         if !self.ast.functions[sf].generics.is_empty() {
             self.error_line(l, format!("worker {sf_name} cannot be generic"));
         }
