@@ -40,7 +40,7 @@ pub struct DeclMark {
     pub fnspecs_len: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Ast {
     pub types: Vec<TypeExpr>,
     pub nodes: Vec<Node>,

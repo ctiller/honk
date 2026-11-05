@@ -251,11 +251,7 @@ impl<'a> TypeCheck<'a> {
                 }
                 continue;
             }
-            let mut s = if self.ast.functions[sf].is_thread {
-                "in thread_fn ".to_string()
-            } else {
-                "in fn ".to_string()
-            };
+            let mut s = "in fn ".to_string();
             if let Some(spec) = f.spec {
                 let argtypes = self.ast.fnspecs[spec].arg_types.clone();
                 let litparams = self.ast.fnspecs[spec].lit_params.clone();

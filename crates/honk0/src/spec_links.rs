@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use rayon::prelude::*;
 
+use crate::baseline::Failure;
 use crate::frontmatter::split_frontmatter;
 
 /// The section numbers (`7.1`, `3.10`, `14`) a design document's headings declare.
@@ -25,13 +26,65 @@ fn check_one(
     path: &Path,
     repo_root: &Path,
     docs: &Mutex<HashMap<String, Option<Vec<String>>>>,
-) -> Vec<String> {
-    let Ok(src) = std::fs::read_to_string(path) else {
-        return Vec::new(); // the suite itself reports unreadable files
+) -> Vec<Failure> {
+    // An unreadable file or unparseable frontmatter is the case's own form,
+    // which no baseline excuses (testing.md), so it is fatal here.
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => return vec![Failure::fatal(path, format!("{}: {e}", path.display()))],
     };
-    let Ok(fm) = split_frontmatter(&src) else {
-        return Vec::new(); // and frontmatter errors
+    let fm = match split_frontmatter(&src) {
+        Ok(fm) => fm,
+        Err(e) => {
+            return vec![Failure::fatal(
+                path,
+                format!("{}: frontmatter error: {e}", path.display()),
+            )];
+        }
     };
+    let in_tests = path
+        .strip_prefix(repo_root)
+        .unwrap_or(path)
+        .starts_with("tests");
+    if in_tests && !fm.present {
+        return vec![Failure::fatal(
+            path,
+            format!("{}: an acceptance case needs frontmatter", path.display()),
+        )];
+    }
+    if in_tests && !matches!(fm.expect.as_deref(), Some("ok" | "reject" | "helper")) {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: expect must be \"ok\", \"reject\", or \"helper\"",
+                path.display()
+            ),
+        )];
+    }
+    if in_tests && !fm.unknown.is_empty() {
+        return vec![Failure::fatal(
+            path,
+            format!(
+                "{}: unknown frontmatter key {}",
+                path.display(),
+                fm.unknown.join(", ")
+            ),
+        )];
+    }
+    if in_tests && fm.expect.as_deref() == Some("reject") && fm.counterpart.is_none() {
+        return vec![Failure::fatal(
+            path,
+            format!("{}: rejection case has no counterpart", path.display()),
+        )];
+    }
+    if let Some(w) = &fm.wrong_stderr
+        && w.lines().all(|l| l.trim().is_empty())
+    {
+        return vec![Failure::fatal(
+            path,
+            format!("{}: wrong_stderr has no line to match", path.display()),
+        )];
+    }
     let is_test = path
         .strip_prefix(repo_root)
         .unwrap_or(path)
@@ -45,7 +98,7 @@ fn check_one(
             errs.push(format!("{}: spec `{spec}` has no #section", path.display()));
             continue;
         };
-        if !doc.starts_with("docs/design/") {
+        if !doc.starts_with("docs/design/") || doc.split('/').any(|c| c == "..") {
             errs.push(format!(
                 "{}: spec `{spec}` is outside docs/design/",
                 path.display()
@@ -75,11 +128,11 @@ fn check_one(
             Some(_) => {}
         }
     }
-    errs
+    errs.into_iter().map(|m| Failure::fatal(path, m)).collect()
 }
 
 /// The spec-link failures across a suite's files.
-pub fn check_spec_links(repo_root: &Path, files: &[PathBuf]) -> Vec<String> {
+pub fn check_spec_links(repo_root: &Path, files: &[PathBuf]) -> Vec<Failure> {
     let docs = Mutex::new(HashMap::new());
     files
         .par_iter()

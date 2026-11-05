@@ -661,7 +661,10 @@ impl<'a> Bce<'a> {
                 {
                     return false;
                 }
-            } else if bi == BuiltinKind::Abort as i32 || bi == BuiltinKind::Exit as i32 {
+            } else if bi == BuiltinKind::Abort as i32
+                || bi == BuiltinKind::Exit as i32
+                || bi == BuiltinKind::NativeStackOverflowAbort as i32
+            {
                 return false;
             }
             return true;

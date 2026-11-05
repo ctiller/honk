@@ -33,6 +33,8 @@ pub struct Frontmatter {
     pub column: Option<usize>,
     pub message: Option<String>,
     pub timeout: Option<String>,
+    /// Keys this parser does not know; an acceptance case may have none.
+    pub unknown: Vec<String>,
     pub body_offset: usize,
     pub body_line: usize,
 }
@@ -324,7 +326,6 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
     for (k, v) in entries {
         match (k.as_str(), v) {
             ("spec", Value::List(l)) => fm.specs.extend(l),
-            ("spec", Value::Str(s)) => fm.specs.push(s),
             ("expect", Value::Str(s)) => fm.expect = Some(s),
             ("stdout", Value::Str(s)) => fm.stdout = Some(s),
             ("wrong_stdout", Value::Str(s)) => fm.wrong_stdout = Some(s),
@@ -335,9 +336,7 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("counterpart", Value::Str(s)) => fm.counterpart = Some(s),
             ("phase", Value::Str(s)) => fm.phase = Some(s),
             ("line", Value::Int(i)) => fm.line = Some(i as usize),
-            ("line", Value::Str(s)) => fm.line = s.parse().ok(),
             ("column", Value::Int(i)) => fm.column = Some(i as usize),
-            ("column", Value::Str(s)) => fm.column = s.parse().ok(),
             ("message", Value::Str(s)) => fm.message = Some(s),
             ("timeout", Value::Str(s)) => {
                 if lookup_timeout(&s).is_none() {
@@ -347,7 +346,13 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
                 }
                 fm.timeout = Some(s);
             }
-            _ => {}
+            (
+                "spec" | "expect" | "stdout" | "wrong_stdout" | "stderr" | "wrong_stderr" | "exit"
+                | "wrong_exit" | "counterpart" | "phase" | "line" | "column" | "message"
+                | "timeout",
+                _,
+            ) => return Err(format!("frontmatter key {k} has the wrong type")),
+            _ => fm.unknown.push(k),
         }
     }
 

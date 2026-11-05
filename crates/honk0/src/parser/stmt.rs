@@ -80,27 +80,14 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::Enum
                 | TType::Type
                 | TType::Fn
-                | TType::Recursive
-                | TType::ThreadFn
                 | TType::Extern
                 | TType::Export
                 | TType::Defer => true,
                 _ => {
                     (self.is_contextual("tracked")
                         && matches!(self.lex.next, TType::Struct | TType::Enum))
-                        || ((self.is_contextual("inline")
-                            || self.is_contextual("checkfree")
-                            || self.is_contextual("spec")
-                            || self.is_contextual("proof"))
-                            && (matches!(
-                                self.lex.next,
-                                TType::Fn
-                                    | TType::Recursive
-                                    | TType::ThreadFn
-                                    | TType::Extern
-                                    | TType::Export
-                            ) || self.is_next_contextual("inline")
-                                || self.is_next_contextual("checkfree")))
+                        || ((self.is_contextual("spec") || self.is_contextual("proof"))
+                            && matches!(self.lex.next, TType::Fn | TType::Extern | TType::Export))
                         || (self.is_contextual("effect") && self.lex.next == TType::Ident)
                         || (self.is_contextual("handler") && self.lex.next == TType::Ident)
                         || ((self.is_contextual("invariant") || self.is_contextual("decreases"))
@@ -364,25 +351,11 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         if matches!(
             self.lex.token,
-            TType::Struct
-                | TType::Enum
-                | TType::Type
-                | TType::Fn
-                | TType::Recursive
-                | TType::ThreadFn
-                | TType::Extern
-                | TType::Export
+            TType::Struct | TType::Enum | TType::Type | TType::Fn | TType::Extern | TType::Export
         ) || (self.is_contextual("tracked")
             && matches!(self.lex.next, TType::Struct | TType::Enum))
-            || ((self.is_contextual("inline")
-                || self.is_contextual("checkfree")
-                || self.is_contextual("spec")
-                || self.is_contextual("proof"))
-                && (matches!(
-                    self.lex.next,
-                    TType::Fn | TType::Recursive | TType::ThreadFn | TType::Extern | TType::Export
-                ) || self.is_next_contextual("inline")
-                    || self.is_next_contextual("checkfree")))
+            || ((self.is_contextual("spec") || self.is_contextual("proof"))
+                && matches!(self.lex.next, TType::Fn | TType::Extern | TType::Export))
             || (self.is_contextual("effect") && self.lex.next == TType::Ident)
             || (self.is_contextual("handler") && self.lex.next == TType::Ident)
         {
@@ -417,8 +390,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::Guard
                 | TType::Defer
                 | TType::Fn
-                | TType::Recursive
-                | TType::ThreadFn
                 | TType::Extern
                 | TType::Export => {
                     self.fail(format!(

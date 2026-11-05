@@ -20,7 +20,13 @@ implementation contract.
 
 An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
-links it to the specification sections it tests and states its oracle:
+links it to the specification sections it tests and states its oracle. Its
+keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
+`"reject"`, or `"helper"` for a module other cases import, which must parse), `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
+read as lists of lines),
+`exit`, `wrong_exit`, `line`, `column` (integers), `counterpart`, `phase`,
+`message` (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or
+`"eternal"`):
 
 ```honk
 ---
@@ -60,8 +66,11 @@ first and splitting along clean module boundaries when needed. Write expectation
 from the language specification, never by blessing current compiler output.
 
 Every new success case has a meaningful negative oracle control (`wrong_stdout`,
-`wrong_stderr`, or `wrong_exit`) in its frontmatter. Capture the native or JIT
-run once; compare that capture with the correct expectation and the wrong one.
+`wrong_stderr`, or `wrong_exit`) in its frontmatter. `stderr` and `wrong_stderr`
+are lists of lines: the first needs each non-empty line somewhere in stderr, and
+the second, which must have one, matches when all of its lines are there.
+Capture the native or JIT run once; compare that capture with the correct
+expectation and the wrong one.
 Correct comparison must succeed and wrong comparison must fail.
 
 Rejection tests (`expect: "reject"`) declare `counterpart` (a valid neighbor test)
@@ -70,6 +79,26 @@ valid counterpart to compile and the invalid input to exit 1 with an appropriate
 diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
 phases and `honkc test` enforces.
+
+## Baselines
+
+The tests are the backlog. A defect or missing feature is recorded as an
+acceptance case with its intended oracle plus an entry in its compiler's
+baseline, `tests/baseline/<compiler>.txt`: one repository-relative case path
+per line, or `native: <path>` for a case that fails only through emitted C.
+
+* A listed case that fails is a known failure and does not fail the run; an
+  unlisted case that fails does.
+* In a full run (`test` or `test --native`), a listed case that passes fails
+  the run until its entry is removed, so a baseline only shrinks. A
+  phase-limited run (`--parse`, `--typecheck`) tolerates listed failures
+  without that check.
+* A baseline excuses what the compiler does with a case, never the case's
+  own form: unparseable frontmatter, a key this document does not name or of
+  the wrong type, an unresolved `spec` link, or a missing or invalid
+  `counterpart` fails the run, listed or not.
+* Removing an entry needs no review. Adding one is a contract change,
+  reviewed with the case it names ([review.md](review.md)).
 
 ## Compiler stages
 

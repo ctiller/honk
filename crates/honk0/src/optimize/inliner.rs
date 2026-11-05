@@ -483,7 +483,6 @@ impl<'a> Optimizer<'a> {
             return None;
         }
         let k_sf = self.ast.fnspecs[k_spec_id].sf;
-        let k_is_inline = self.ast.functions[k_sf].is_inline;
         let k_uses = self.ast.fnspecs[k_spec_id].uses;
 
         let info = self
@@ -496,9 +495,7 @@ impl<'a> Optimizer<'a> {
         } else {
             self.ncu
         };
-        let small = (k_is_inline && self.nc > 0)
-            || info.node_count < self.nc
-            || info.node_count * k_uses < ncu_here;
+        let small = info.node_count < self.nc || info.node_count * k_uses < ncu_here;
         if info.no_inline {
             if info.c_inlinable && small && !self.ast.fnspecs[k_spec_id].out_of_line {
                 self.ast.fnspecs[k_spec_id].c_inline = true;

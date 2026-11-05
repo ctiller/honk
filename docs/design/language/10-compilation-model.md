@@ -5,8 +5,8 @@
 Honk is a closed-world, whole-program compiler. Functions are typechecked and
 specialized in call-graph order (callers before callees). Consequently, argument
 types, reference roots, writability provenances, destination stacks,
-static function values, and effect handlers are always concrete. Mutually
-recursive cycles form the sole annotated exception (`recursive fn`, §7.8).
+static function values, and effect handlers are always concrete. Recursive
+cycles, found in the call graph, are the sole exception (§7.8).
 
 ## 10.2 Monomorphization
 
@@ -63,7 +63,11 @@ elements on the data stack.
 At process startup, the runtime reserves $N$ virtual address regions (several
 gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
-32 TB) bounds the maximum number of concurrent worker threads (§11.2).
+32 TB) bounds the maximum number of concurrent worker threads (§11.2). The main
+program and each worker run on a native stack sized, within the address-space
+budget, to hold beyond their other calls the activations of each recursive
+cycle whose proved depth bound fits it (§7.8); recursion past it is
+`Check::stack` (§9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
 
@@ -91,8 +95,13 @@ The bounds and capacity checks required by §9.3 (`Check::index`, `Check::range`
 and `Check::capacity`) are elided wherever the compiler proves they cannot fail.
 Bounds-check elimination runs after optimization on each specialization and is
 required to be sound: any check not proved redundant remains in the emitted
-code. In `checkfree` functions (§7.14), eliminating all bounds and capacity
-checks is mandatory for successful compilation.
+code. In a `verified(checkfree)` function (proofs §4.1), any bounds or capacity
+check left after optimization and proof discharge is a compile error naming
+it. Bounds-check elimination discharges at least: constant indices and
+capacities within fixed or limited extents; index types within their array
+(§3.11); indices bounded by a `b.len >= a.len` assertion; `for` sequence
+indices; indices guarded by an enclosing `0 <= i < a.len`; and checks
+repeated along one path.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`

@@ -38,13 +38,6 @@ impl<'a> TypeCheck<'a> {
         if self.ast.functions[sf].broken_sig {
             self.abandon();
         }
-        if self.ast.functions[sf].is_thread {
-            let sf_name = &self.ast.functions[sf].name;
-            self.error(
-                callnode,
-                format!("thread_fn {sf_name} is spawned with thread_spawn, not called"),
-            );
-        }
         if self.ast.functions[sf].is_nested
             && self.lex_frame_sf(mi.env, sf) >= 0
             && !self.declsiteof.contains_key(&(mi.env, sf))

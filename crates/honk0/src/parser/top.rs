@@ -218,8 +218,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                     | TType::Fn
                     | TType::Extern
                     | TType::Export
-                    | TType::Recursive
-                    | TType::ThreadFn
             ) || matches!(
                 self.lex.nextattr.as_str(),
                 "tracked"
@@ -230,8 +228,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                     | "spec"
                     | "proof"
                     | "root"
-                    | "checkfree"
-                    | "inline"
             );
             if next_is_decl {
                 self.advance();
@@ -332,11 +328,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             role = FnRole::Proof;
         }
 
-        let at_fn = matches!(
-            self.lex.token,
-            TType::Fn | TType::ThreadFn | TType::Export | TType::Extern | TType::Recursive
-        ) || self.is_contextual("inline")
-            || self.is_contextual("checkfree")
+        let at_fn = matches!(self.lex.token, TType::Fn | TType::Export | TType::Extern)
             || role != FnRole::Normal
             || verified != VerifiedMode::None;
 

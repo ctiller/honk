@@ -1,10 +1,12 @@
 //! `honk0` bootstrap compiler library.
 
 pub mod ast;
+pub mod baseline;
 pub mod bce;
 pub mod builtins;
 pub mod clone;
 pub mod codegen;
+pub mod counterpart;
 pub mod diag;
 pub mod dump;
 pub mod erase_proofs;

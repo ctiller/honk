@@ -79,10 +79,10 @@ impl<'a> TypeCheck<'a> {
                 self.narrow_cond(args[0], true);
                 return self.void_val();
             }
-            BuiltinKind::Abort | BuiltinKind::Exit => {
+            BuiltinKind::Abort | BuiltinKind::Exit | BuiltinKind::NativeStackOverflowAbort => {
                 if d.kind == BuiltinKind::Abort {
                     self.check_arg(&mut args[0], Some(self.u8slice));
-                } else {
+                } else if d.kind == BuiltinKind::Exit {
                     self.check_int_any(args[0]);
                 }
                 self.reachable = false;
@@ -100,7 +100,7 @@ impl<'a> TypeCheck<'a> {
                     let not_local = wvd.is_none_or(|v| self.ast.vardefs[v].is_global);
                     if not_local && self.scope_name_kind(name).is_none() {
                         for &sf in self.ast.lookup_functions(name, ns) {
-                            if self.ast.functions[sf].is_thread {
+                            if !self.ast.functions[sf].is_nested {
                                 workers.push(sf);
                             }
                         }
@@ -112,15 +112,10 @@ impl<'a> TypeCheck<'a> {
                     {
                         fvb_exists = true;
                         fvb_named = fb.named;
-                        for &sf in &fb.set {
-                            if self.ast.functions[sf].is_thread {
+                        for &sf in fb.set.iter().chain(fb.named.iter()) {
+                            if !self.ast.functions[sf].is_nested && !workers.contains(&sf) {
                                 workers.push(sf);
                             }
-                        }
-                        if let Some(named) = fb.named
-                            && self.ast.functions[named].is_thread
-                        {
-                            workers.push(named);
                         }
                     }
                 }
@@ -129,12 +124,12 @@ impl<'a> TypeCheck<'a> {
                     let mut which = String::new();
                     for &sf in &workers {
                         which.push_str(&format!(
-                            "\n  candidate thread_fn {} at {}",
+                            "\n  candidate function {} at {}",
                             self.ast.functions[sf].name,
                             self.where_line(self.ast.functions[sf].line)
                         ));
                     }
-                    self.error(c, format!("ambiguous {} of {wid_name}: more than one thread_fn has that name (§11.2){which}", d.name));
+                    self.error(c, format!("ambiguous {} of {wid_name}: more than one function has that name (§11.2){which}", d.name));
                 }
                 let wsf = workers.first().copied();
                 if wsf.is_none() && fvb_exists {
@@ -145,13 +140,13 @@ impl<'a> TypeCheck<'a> {
                     self.error(
                         c,
                         format!(
-                            "{}'s first argument names a thread_fn: {wid_name} is bound to {b}",
+                            "{}'s first argument names a worker: {wid_name} is bound to {b}",
                             d.name
                         ),
                     );
                 }
                 let Some(wsf) = wsf else {
-                    self.error(c, format!("{}'s first argument names a thread_fn", d.name));
+                    self.error(c, format!("{}'s first argument names a worker", d.name));
                 };
                 self.ast.nodes[args[0]].fnref = Some(wsf);
                 self.ast.nodes[args[0]].expr_type = Some(self.fntype);

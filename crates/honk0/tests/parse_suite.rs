@@ -15,10 +15,34 @@ fn repo_root() -> PathBuf {
 fn verify_entire_parse_suite_and_stdlib() {
     let root = repo_root();
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
-    let (total, rejected) = run_parse_suite(&root, &dirs)
+    let stats = run_parse_suite(&root, &dirs)
         .unwrap_or_else(|errs| panic!("parse suite failed:\n{}", errs.join("\n")));
-    assert_eq!(total, 2629, "expected 2609 test files + 20 stdlib files");
-    assert_eq!(rejected, 73, "expected 73 phase: \"parse\" rejection tests");
+    // Ok means every case not listed in the baseline passed, parse-phase
+    // rejections included; what is left to check is that every file was seen.
+    assert_eq!(
+        stats.total,
+        count_honk_files(&root),
+        "the parse suite must visit every .honk file"
+    );
+}
+
+/// The `.honk` files under `tests/` and `stdlib/`, counted independently of
+/// the runner.
+fn count_honk_files(root: &Path) -> usize {
+    fn walk(dir: &Path, out: &mut usize) {
+        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "honk") {
+                *out += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(&root.join("tests"), &mut n);
+    walk(&root.join("stdlib"), &mut n);
+    n
 }
 
 #[test]

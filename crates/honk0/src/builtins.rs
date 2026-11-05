@@ -43,6 +43,7 @@ pub enum BuiltinKind {
     Format,
     Assert,
     Abort,
+    NativeStackOverflowAbort,
     Exit,
     HardwareThreads,
     ThreadSpawn,
@@ -107,7 +108,7 @@ macro_rules! def {
     };
 }
 
-pub const BUILTIN_DEFS: [BuiltinDef; 38] = [
+pub const BUILTIN_DEFS: [BuiltinDef; 39] = [
     def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
     def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
     def!(
@@ -123,6 +124,17 @@ pub const BUILTIN_DEFS: [BuiltinDef; 38] = [
     ),
     def!(BuiltinKind::Assert, "assert", 1, 1, "", "", 0, "", 0),
     def!(BuiltinKind::Abort, "abort", 1, 1, "", "", 0, "", 0),
+    def!(
+        BuiltinKind::NativeStackOverflowAbort,
+        "native_stack_overflow_abort",
+        0,
+        0,
+        "",
+        "",
+        0,
+        "",
+        0
+    ),
     def!(BuiltinKind::Exit, "exit", 1, 1, "", "", 0, "", 0),
     def!(
         BuiltinKind::HardwareThreads,
@@ -450,7 +462,7 @@ mod tests {
 
     #[test]
     fn test_builtins_table() {
-        assert_eq!(BUILTIN_DEFS.len(), 38);
+        assert_eq!(BUILTIN_DEFS.len(), 39);
         for (i, def) in BUILTIN_DEFS.iter().enumerate() {
             assert_eq!(def.kind as usize, i);
             assert_eq!(builtin_of(def.kind).name, def.name);

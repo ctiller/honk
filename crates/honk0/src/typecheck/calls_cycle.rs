@@ -116,10 +116,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn validate_cycle(&mut self, spec: FnSpecId, callnode: NodeId) {
         let sf = self.ast.fnspecs[spec].sf;
-        if !self.ast.functions[sf].is_rec {
-            let name = &self.ast.functions[sf].name;
-            self.error(callnode, format!("recursive call cycle through {name}, which is not declared `recursive fn` (§7.8)"));
-        }
+        self.ast.functions[sf].is_rec = true;
         let fi = self.frame_of_spec(Some(spec)).max(0) as usize;
         for i in fi..self.frames.len() {
             if self.frames[i].spec.is_none()
@@ -129,6 +126,7 @@ impl<'a> TypeCheck<'a> {
                 continue;
             }
             let frame_sf = self.frames[i].sf.unwrap();
+            self.ast.functions[frame_sf].is_rec = true;
             let params = self.ast.functions[frame_sf].params.clone();
             for p in &params {
                 if p.ty.is_none() {
