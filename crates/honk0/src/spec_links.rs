@@ -27,12 +27,29 @@ fn check_one(
     repo_root: &Path,
     docs: &Mutex<HashMap<String, Option<Vec<String>>>>,
 ) -> Vec<Failure> {
-    let Ok(src) = std::fs::read_to_string(path) else {
-        return Vec::new(); // the suite itself reports unreadable files
+    // An unreadable file or unparseable frontmatter is the case's own form,
+    // which no baseline excuses (testing.md), so it is fatal here.
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => return vec![Failure::fatal(path, format!("{}: {e}", path.display()))],
     };
-    let Ok(fm) = split_frontmatter(&src) else {
-        return Vec::new(); // and frontmatter errors
+    let fm = match split_frontmatter(&src) {
+        Ok(fm) => fm,
+        Err(e) => {
+            return vec![Failure::fatal(
+                path,
+                format!("{}: frontmatter error: {e}", path.display()),
+            )];
+        }
     };
+    if let Some(w) = &fm.wrong_stderr
+        && w.lines().all(|l| l.trim().is_empty())
+    {
+        return vec![Failure::fatal(
+            path,
+            format!("{}: wrong_stderr has no line to match", path.display()),
+        )];
+    }
     let is_test = path
         .strip_prefix(repo_root)
         .unwrap_or(path)

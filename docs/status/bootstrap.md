@@ -8,9 +8,9 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,621 suite roots (`tests/` + `stdlib/`) in ~5 s through
+* **`honk0 test`**: 2,622 suite roots (`tests/` + `stdlib/`) in ~5 s through
   the in-process `libtcc` JIT: 1,913 rejection tests matched, 675 programs run
-  against their oracles, every `spec` entry resolved; 8 known failures listed
+  against their oracles, every `spec` entry resolved; 9 known failures listed
   in `tests/baseline/honk0.txt`, 99.7% passing.
 * **`honk0 test --native`**: the same programs through emitted C99 compiled
   with `-std=c99 -pedantic -Wall -Wextra -Werror`, with the same result
@@ -26,7 +26,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   which have no cases yet; its other known gaps are the cases its baseline
   lists.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,606 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,607 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`.
 * **`stdlib/`**: 20 `.honk` files, each `<= 750 LOC`.

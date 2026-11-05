@@ -149,8 +149,9 @@ impl Baseline {
             let detail = first.strip_prefix(&shown).unwrap_or(first);
             let detail = detail.strip_prefix(": ").unwrap_or(detail);
             eprintln!("KNOWN: {rel}: {detail}");
-            failed.insert(rel);
-            known += 1;
+            if failed.insert(rel) {
+                known += 1; // a case, however many of its jobs failed
+            }
         }
         if full {
             let mut stale: Vec<&String> = self

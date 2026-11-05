@@ -81,6 +81,8 @@ impl Root {
             .args(flags)
             .arg("--root")
             .arg(&self.0)
+            .arg("--stdlib")
+            .arg(self.0.join("stdlib"))
             .output()
             .expect("run honk0 test")
     }
@@ -295,24 +297,60 @@ fn negative_oracles_fail_only_on_a_match() {
 fn listing_does_not_excuse_a_cases_form() {
     let bad_link =
         "---\nspec: [\"docs/design/nowhere.md#1\"]\nexpect: \"ok\"\n---\nfn main() { }\n";
-    for (name, case) in [("badlink", 0), ("orphan", 1)] {
+    let bad_frontmatter =
+        format!("---\n{SPEC}\nexpect: \"ok\"\ntimeout: @\n---\nfn main() {{ }}\n");
+    let empty_wrong =
+        format!("---\n{SPEC}\nexpect: \"ok\"\nwrong_stderr: \"\"\n---\nfn main() {{ }}\n");
+    for (name, case) in [
+        ("badlink", 0),
+        ("orphan", 1),
+        ("badfm", 2),
+        ("emptywrong", 3),
+    ] {
         let root = Root::new(&format!("form-{name}"));
         root.ok_case("tests/good.honk");
         let rel = format!("tests/{name}.honk");
-        if case == 0 {
-            root.write(&rel, bad_link);
-        } else {
-            root.reject_case(&rel, "tests/nowhere.honk");
+        match case {
+            0 => root.write(&rel, bad_link),
+            1 => root.reject_case(&rel, "tests/nowhere.honk"),
+            2 => root.write(&rel, &bad_frontmatter),
+            _ => root.write(&rel, &empty_wrong),
         }
         root.baseline(&format!("{rel}\n"));
         for flags in [&[][..], &["--typecheck"], &["--parse"]] {
             let out = root.run(flags);
             let err = stderr(&out);
             assert!(!out.status.success(), "{name} {flags:?}: {err}");
-            assert!(
-                !err.contains(&format!("KNOWN: {rel}")),
-                "{name} {flags:?}: {err}"
-            );
+            let failed = err
+                .lines()
+                .any(|l| l.starts_with("FAIL: ") && l.contains(&rel));
+            assert!(failed, "{name} {flags:?}: {err}");
         }
     }
+}
+
+/// Known failures count cases: a listed `// dump-runtime` case runs twice and
+/// fails twice, but is one known failure.
+#[test]
+fn known_failures_count_cases() {
+    let root = Root::new("count");
+    root.ok_case("tests/good.honk");
+    root.write(
+        "tests/twice.honk",
+        &format!("---\n{SPEC}\nexpect: \"ok\"\nstdout: \"never\"\n---\n// dump-runtime\nfn main() {{ print(\"x\"); }}\n"),
+    );
+    root.baseline("tests/twice.honk\n");
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out).matches("KNOWN: tests/twice.honk").count(),
+        2,
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains(", 1 known failure, "),
+        "{}",
+        stdout(&out)
+    );
 }
