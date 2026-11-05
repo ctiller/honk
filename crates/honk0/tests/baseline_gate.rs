@@ -304,6 +304,14 @@ fn listing_does_not_excuse_a_cases_form() {
         ),
         ("orphan", String::new()),
         (
+            "dotdot",
+            "---\nspec: [\"docs/design/../rules/review.md#Review\"]\nexpect: \"ok\"\n---\nfn main() { }\n".to_string(),
+        ),
+        (
+            "wordline",
+            format!("{head}expect: \"reject\"\ncounterpart: \"tests/good.honk\"\nphase: \"typecheck\"\nline: \"abc\"\nmessage: \"\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"),
+        ),
+        (
             "badfm",
             format!("{head}expect: \"ok\"\ntimeout: @\n---\nfn main() {{ }}\n"),
         ),
@@ -326,26 +334,31 @@ fn listing_does_not_excuse_a_cases_form() {
             ),
         ),
     ];
-    for (name, text) in cases {
-        let root = Root::new(&format!("form-{name}"));
-        root.ok_case("tests/good.honk");
-        let rel = format!("tests/{name}.honk");
-        if name == "orphan" {
-            root.reject_case(&rel, "tests/nowhere.honk");
-        } else {
-            root.write(&rel, &text);
+    // Independent roots: check them in parallel to keep the gate fast.
+    std::thread::scope(|scope| {
+        for (name, text) in &cases {
+            scope.spawn(move || {
+                let root = Root::new(&format!("form-{name}"));
+                root.ok_case("tests/good.honk");
+                let rel = format!("tests/{name}.honk");
+                if *name == "orphan" {
+                    root.reject_case(&rel, "tests/nowhere.honk");
+                } else {
+                    root.write(&rel, text);
+                }
+                root.baseline(&format!("{rel}\n"));
+                for flags in [&[][..], &["--typecheck"], &["--parse"]] {
+                    let out = root.run(flags);
+                    let err = stderr(&out);
+                    assert!(!out.status.success(), "{name} {flags:?}: {err}");
+                    let failed = err
+                        .lines()
+                        .any(|l| l.starts_with("FAIL: ") && l.contains(&rel));
+                    assert!(failed, "{name} {flags:?}: {err}");
+                }
+            });
         }
-        root.baseline(&format!("{rel}\n"));
-        for flags in [&[][..], &["--typecheck"], &["--parse"]] {
-            let out = root.run(flags);
-            let err = stderr(&out);
-            assert!(!out.status.success(), "{name} {flags:?}: {err}");
-            let failed = err
-                .lines()
-                .any(|l| l.starts_with("FAIL: ") && l.contains(&rel));
-            assert!(failed, "{name} {flags:?}: {err}");
-        }
-    }
+    });
 }
 
 /// Known failures count cases: a listed `// dump-runtime` case runs twice and

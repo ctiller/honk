@@ -59,10 +59,7 @@ fn check_one(
     if in_tests && fm.expect.as_deref() == Some("reject") && fm.counterpart.is_none() {
         return vec![Failure::fatal(
             path,
-            format!(
-                "{}: a rejection case declares a counterpart",
-                path.display()
-            ),
+            format!("{}: rejection case has no counterpart", path.display()),
         )];
     }
     if let Some(w) = &fm.wrong_stderr
@@ -86,7 +83,7 @@ fn check_one(
             errs.push(format!("{}: spec `{spec}` has no #section", path.display()));
             continue;
         };
-        if !doc.starts_with("docs/design/") {
+        if !doc.starts_with("docs/design/") || doc.split('/').any(|c| c == "..") {
             errs.push(format!(
                 "{}: spec `{spec}` is outside docs/design/",
                 path.display()
