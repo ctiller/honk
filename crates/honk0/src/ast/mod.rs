@@ -662,4 +662,85 @@ impl Ast {
             _ => None,
         }
     }
+
+    pub fn for_each_root_tree(&self, mut f: impl FnMut(NodeId)) {
+        for &g in &self.globals {
+            if let NodeKind::VarDecl { inits, .. } = &self.nodes[g].kind {
+                for &i in inits {
+                    f(i);
+                }
+            }
+        }
+    }
+
+    pub fn free_var_arg(&self, call: NodeId, v: VarDefId) -> VarDefId {
+        if let Some(ci) = &self.nodes[call].call_info {
+            for &(from, to) in &ci.fv_remap {
+                if from == v {
+                    return to;
+                }
+            }
+        }
+        v
+    }
+
+    pub fn first_arg(&self, call: NodeId) -> Option<NodeId> {
+        let NodeKind::Call { callee, args, .. } = &self.nodes[call].kind else {
+            return None;
+        };
+        if let NodeKind::Dot { obj, .. } = &self.nodes[*callee].kind {
+            return Some(*obj);
+        }
+        args.first().copied()
+    }
+
+    pub fn arg_nodes(&self, call: NodeId) -> Vec<NodeId> {
+        let mut an = Vec::new();
+        let NodeKind::Call { callee, args, .. } = &self.nodes[call].kind else {
+            return an;
+        };
+        if let NodeKind::Dot { obj, .. } = &self.nodes[*callee].kind {
+            an.push(*obj);
+        }
+        an.extend(args);
+        an
+    }
+
+    pub fn value_arg_nodes(&self, call: NodeId) -> Vec<NodeId> {
+        let mut an = self.arg_nodes(call);
+        while let Some(&last) = an.last() {
+            if let Some(et) = self.nodes[last].expr_type
+                && matches!(self.types[et].kind, TypeKind::Fn { .. })
+            {
+                an.pop();
+            } else {
+                break;
+            }
+        }
+        an
+    }
+
+    pub fn set_arg_node(&mut self, call: NodeId, mut i: usize, n: NodeId) {
+        let NodeKind::Call { callee, .. } = self.nodes[call].kind else {
+            return;
+        };
+        if let NodeKind::Dot { obj, .. } = &mut self.nodes[callee].kind {
+            if i == 0 {
+                *obj = n;
+                return;
+            }
+            i -= 1;
+        }
+        if let NodeKind::Call { args, .. } = &mut self.nodes[call].kind
+            && i < args.len()
+        {
+            args[i] = n;
+        }
+    }
+
+    pub fn set_arg_nodes(&mut self, call: NodeId, an: &[NodeId]) {
+        for (i, &n) in an.iter().enumerate() {
+            self.set_arg_node(call, i, n);
+        }
+    }
 }

@@ -430,4 +430,8 @@ impl Node {
             call_info: None,
         }
     }
+
+    pub fn is_field(&self) -> bool {
+        matches!(self.kind, NodeKind::Dot { .. }) && self.variant.is_none() && self.member < 0
+    }
 }

@@ -49,6 +49,15 @@ pub fn check_file(
         if ast.diagnostics.is_empty() {
             crate::typecheck::typecheck_program(&mut ast, library, nomain);
         }
+        if ast.diagnostics.is_empty() {
+            crate::optimize::Optimizer::run(&mut ast, 2);
+            let mut bce = crate::bce::Bce::new(&mut ast);
+            bce.run_all();
+            if !bce.checkfree_fails.is_empty() {
+                let err = bce.checkfree_error();
+                ast.diagnostics.extend(err.diags);
+            }
+        }
     }
     Ok((fm, ast))
 }
@@ -162,6 +171,25 @@ pub fn verify_source_typecheck(
     }
     if ast.diagnostics.is_empty() {
         crate::typecheck::typecheck_program(&mut ast, false, is_stdlib);
+    }
+    if ast.diagnostics.is_empty() {
+        let has_bce = src.contains("// bce:");
+        crate::optimize::Optimizer::run(&mut ast, if has_bce { 1 } else { 2 });
+        let mut bce = crate::bce::Bce::new(&mut ast);
+        bce.run_all();
+        if !bce.checkfree_fails.is_empty() {
+            let err = bce.checkfree_error();
+            ast.diagnostics.extend(err.diags);
+        } else if has_bce {
+            let fails = bce.verify_annotations();
+            if fails > 0 {
+                return Err(format!(
+                    "{}: bce-test: {} annotation failure(s)",
+                    path.display(),
+                    fails
+                ));
+            }
+        }
     }
 
     if expect == Some("reject") && (phase == Some("typecheck") || phase == Some("proof")) {

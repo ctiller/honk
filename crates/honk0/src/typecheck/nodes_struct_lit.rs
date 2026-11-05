@@ -64,13 +64,6 @@ impl<'a> TypeCheck<'a> {
             let tr = self.temp_root();
             v.set(Some(tr), false, None, false);
             self.holder_from_lit(&mut v, &deep);
-            if let NodeKind::StructLit {
-                inits: ref mut node_inits,
-                ..
-            } = self.ast.nodes[n].kind
-            {
-                *node_inits = inits;
-            }
             return v;
         }
 
@@ -198,13 +191,6 @@ impl<'a> TypeCheck<'a> {
             let tr = self.temp_root();
             v.set(Some(tr), false, None, false);
             self.holder_from_lit(&mut v, &deep);
-            if let NodeKind::StructLit {
-                inits: ref mut node_inits,
-                ..
-            } = self.ast.nodes[n].kind
-            {
-                *node_inits = inits;
-            }
             return v;
         }
         self.error(
