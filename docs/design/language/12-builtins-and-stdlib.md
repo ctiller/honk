@@ -67,5 +67,5 @@ independently owned copy.
 
 Additional functionality resides in modules under `stdlib/` imported via
 `import` (§11.1). Mathematical vectors and matrices reside in `vec`; `os`
-declares the platform effects and their default handlers (effects §3.5, §3.6);
+offers functions over the platform effects (effects §3.5);
 math library calls bind via `extern fn` with an empty row (§7.10).
