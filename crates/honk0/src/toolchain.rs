@@ -607,7 +607,7 @@ fn build_batch(
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    std::fs::rename(&tmp_exe, &exe_path)
+    std::fs::rename(&tmp_exe, exe_path)
         .map_err(|e| format!("cannot publish {}: {e}", exe_path.display()))?;
     Ok(())
 }
