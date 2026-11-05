@@ -32,7 +32,8 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 * `pub` functions state their unhandled effect row explicitly (omitting
   `/ ...` on a `pub fn` means `/ {}`).
 * Other functions infer their effect row from the operations and callees
-  they invoke and do not handle locally.
+  they invoke and do not handle locally. A call to an overloaded name
+  performs the row of the overload it resolves to.
 * A written row bounds its function: every effect the function performs
   and does not handle appears in it.
 * The implicit `Check` effect is always permitted and is omitted from
