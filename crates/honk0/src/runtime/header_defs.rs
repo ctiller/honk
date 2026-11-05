@@ -106,7 +106,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_NEED_THREADS 0
 #endif
 #ifndef GS_DEBUG
-#define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (§9.3). */
+#define GS_DEBUG 1          /* 0 drops overflow, `as` range, and tag checks (§9.3). */
 #endif
 
 /* Configuration; all overridable from the compile command line. */
