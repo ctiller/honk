@@ -42,7 +42,8 @@ code emission):
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   post-rewrite ghost model `Fn`:
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
-    in `Fn`.
+    in `Fn`, and every callee is itself `verified(checkfree)`, a builtin, or
+    an `extern fn`. Arithmetic checks and `assert` may remain.
   * `abortfree`: no unhandled `Check` operation remains in `Fn`.
   * `total`: empty effect row, `abortfree`, and termination.
 

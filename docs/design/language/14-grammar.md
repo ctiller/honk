@@ -30,12 +30,10 @@ effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract* 
 handlerdecl:= "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
 
-fndecl     := verifiedattr? fnqual* fnkind declname generics?
+fndecl     := verifiedattr? fnqual* "fn" declname generics?
               "(" params? ")" ("->" rettypes)? ("/" "{" effectlist? "}")?
               contract* (blockexpr | ("=" strlit)? ";")
-fnkind     := "fn" | "thread_fn"
-fnqual     := "property"? "spec" | "proof" | "checkfree" | "export" strlit?
-            | "extern" strlit? | "inline" | "recursive"
+fnqual     := "property"? "spec" | "proof" | "export" strlit? | "extern" strlit?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
 effectlist := qname tyargs? ("," qname tyargs?)* ","?
 contract   := ("requires" | "ensures" | "decreases") expr ";"?
