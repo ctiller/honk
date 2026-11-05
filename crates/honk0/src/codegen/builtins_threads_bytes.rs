@@ -6,6 +6,7 @@ use crate::diag::Line;
 use crate::token::{ArrayKind, IntStorage};
 
 use super::state::*;
+use super::unused::mark_unused_params;
 
 impl<'a> CodeGen<'a> {
     pub fn emit_rz_image(&mut self, mut src: Loc, t: TypeId, stk: &str, ln: Line) {
@@ -354,6 +355,8 @@ impl<'a> CodeGen<'a> {
         }
         let argstr = args.join(", ");
         let _ = writeln!(b, "    {}({argstr});\n}}\n", ki.cname);
+        let param = mark_unused_params("uint8_t *p", &b[b.find('\n').unwrap_or(0)..]);
+        let b = b.replacen("(uint8_t *p)", &format!("({param})"), 1);
         self.code.push_str(&b);
         self.thunkregions.insert(sp, regions);
     }
@@ -544,7 +547,7 @@ impl<'a> CodeGen<'a> {
             "const uint8_t *{pay} = {sl}.data;\nint64_t {pn} = 0;\nuint8_t {ok} = 0;\nuint64_t {uv} = 0;\nint64_t {kv} = gs_uleb_check({sl}.data, {sl}.data + {sl}.len, &{uv});"
         ));
         self.l(format!(
-            "if ({kv} && {uv} <= (uint64_t)INT64_MAX && (int64_t){uv} == {sl}.len - {kv}) {{"
+            "if ({kv} > 0 && {uv} <= (uint64_t)INT64_MAX && (int64_t){uv} == {sl}.len - {kv}) {{"
         ));
         self.ind += 1;
         self.l(format!("{pay} += {kv}; {pn} = (int64_t){uv}; {ok} = 1;"));

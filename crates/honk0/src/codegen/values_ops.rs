@@ -79,8 +79,7 @@ impl<'a> CodeGen<'a> {
         }
         let count = self.strdata.len();
         let name = self.unique(format!("gs_str{count}"));
-        let sz = if v.is_empty() { 1 } else { v.len() };
-        let cs = Self::c_str(v);
+        let (sz, cs) = Self::bytes_init(v);
         self.pdata
             .push_str(&format!("static const uint8_t {name}[{sz}] = {cs};\n"));
         let expr = format!("((uint8_t *){name})");
@@ -144,15 +143,13 @@ impl<'a> CodeGen<'a> {
             }
             enc.extend_from_slice(&lenbuf[..nn]);
             enc.extend_from_slice(&val);
-            let cs = Self::c_str(&enc);
-            let elen = enc.len();
+            let (elen, cs) = Self::bytes_init(&enc);
             self.pdata
                 .push_str(&format!("static const uint8_t {name}[{elen}] = {cs};\n"));
         } else {
             let ict = Self::int_ct(ls, false);
-            let sz = if val.is_empty() { 1 } else { val.len() };
             let vlen = val.len();
-            let cs = Self::c_str(&val);
+            let (sz, cs) = Self::bytes_init(&val);
             self.pdata.push_str(&format!("static const struct {{ {ict} len; uint8_t s[{sz}]; }} {name} = {{ {vlen}, {cs} }};\n"));
         }
         let expr = format!("((uint8_t *)&{name})");

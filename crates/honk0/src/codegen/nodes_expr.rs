@@ -1,3 +1,4 @@
+use super::match_range::{match_range, type_bounds};
 use super::state::*;
 use crate::ast::*;
 use crate::diag::Line;
@@ -29,15 +30,6 @@ fn sfx_hdr(s: String, cond: bool) -> String {
 
 fn is_en(ast: &Ast, t: TypeId) -> bool {
     matches!(ast.types[t].kind, TypeKind::Enum { .. })
-}
-
-fn match_range(xs: &str, sct: &str, r: &ArmRange) -> String {
-    let (lo, hi) = (CodeGen::int_str(r.lo), CodeGen::int_str(r.hi));
-    if r.hi == r.lo {
-        format!("{xs} == ({sct}){lo}")
-    } else {
-        format!("{xs} >= ({sct}){lo} && {xs} <= ({sct}){hi}")
-    }
 }
 
 fn is_narrower(ast: &Ast, e: Option<TypeId>, vt: Option<TypeId>) -> bool {
@@ -197,6 +189,8 @@ impl<'a> CodeGen<'a> {
         let isint =
             matches!(self.ast.types[lt].kind, TypeKind::PrimInt(s) if s != IntStorage::Varint);
         let isflt = self.is_flt_t(lt);
+        let is_zero = |n: NodeId| matches!(self.ast.nodes[n].kind, NodeKind::IntLit { val: 0, .. });
+        let (lzero, rzero) = (is_zero(lhs), is_zero(rhs));
         let (lc, rc) = if isint || isflt {
             let ct = self.ct(lt, true);
             (format!("({ct})({l})"), format!("({ct})({r})"))
@@ -204,6 +198,20 @@ impl<'a> CodeGen<'a> {
             (l, r)
         };
         let cmp = cmp_str(op);
+        if isint && is_unsigned(self.int_stg(lt)) {
+            // Always false or true, and spelled so, as a C compiler warns of
+            // such a comparison.
+            let fixed = match op {
+                TType::Lt if rzero => Some((&lc, 0)),
+                TType::GtEq if rzero => Some((&lc, 1)),
+                TType::Gt if lzero => Some((&rc, 0)),
+                TType::LtEq if lzero => Some((&rc, 1)),
+                _ => None,
+            };
+            if let Some((x, v)) = fixed {
+                return format!("((void)({x}), (uint8_t){v})");
+            }
+        }
         if !cmp.is_empty() && (isint || isflt) {
             return format!("(uint8_t)(({lc}) {cmp} ({rc}))");
         }
@@ -606,10 +614,11 @@ impl<'a> CodeGen<'a> {
                 if is_wild {
                     self.l(if i == 0 { "{" } else { "} else {" });
                 } else {
+                    let bounds = type_bounds(&self.ast.types[st].kind);
                     let conds: Vec<_> = arm
                         .ranges
                         .iter()
-                        .map(|r| match_range(&xs, &sct, r))
+                        .map(|r| match_range(&xs, &sct, r, bounds))
                         .collect();
                     self.l(format!("{pfx}if ({}) {{", conds.join(" || ")));
                 }

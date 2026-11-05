@@ -318,11 +318,13 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn l(&mut self, s: impl AsRef<str>) {
-        for _ in 0..(self.ind * 4) {
-            self.body.push(' ');
+        for line in s.as_ref().split('\n') {
+            if !line.is_empty() {
+                self.body.push_str(&" ".repeat(self.ind * 4));
+            }
+            self.body.push_str(line);
+            self.body.push('\n');
         }
-        self.body.push_str(s.as_ref());
-        self.body.push('\n');
     }
 
     pub fn t(&mut self) -> String {

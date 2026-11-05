@@ -508,9 +508,11 @@ impl<'a> CodeGen<'a> {
                 let ol = self.t();
                 let loc_args = self.loc_args(ln);
                 self.l(format!("int64_t {ol} = {};", v.len));
-                self.l(format!(
-                    "if ((uint64_t)({nn}) > (uint64_t){ol}) gs_abort(GS_E_POPN, {loc_args});"
-                ));
+                if nn != "0" {
+                    self.l(format!(
+                        "if ((uint64_t)({nn}) > (uint64_t){ol}) gs_abort(GS_E_POPN, {loc_args});"
+                    ));
+                }
                 let lencast = self.len_cast(&rlv);
                 self.l(format!(
                     "{} = ({lencast})({ol} - (int64_t)({nn}));",

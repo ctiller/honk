@@ -9,6 +9,7 @@ pub mod emit_globals_main;
 pub mod emit_spec;
 pub mod frames_specs;
 pub mod frames_tops_scopes;
+pub mod match_range;
 pub mod nodes_expr;
 pub mod nodes_stmt;
 pub mod render;
@@ -19,6 +20,7 @@ pub mod stmts_loops;
 pub mod types_ct_size;
 pub mod types_layout;
 pub mod types_verify_eq;
+pub mod unused;
 pub mod values_branch_spec;
 pub mod values_index_place;
 pub mod values_loc;
@@ -215,7 +217,15 @@ impl<'a> CodeGen<'a> {
             let params = self.sig_params(sp, false, false);
             let attrs = Self::fn_attrs(&self.ast.fnspecs[sp]);
             let cname = self.sinfo[&sp].cname.clone();
-            let _ = writeln!(self.protos, "static {attrs}{ret} {cname}({params});");
+            let unused = if self.er_capable(sp) {
+                "GS_UNUSED "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                self.protos,
+                "static {unused}{attrs}{ret} {cname}({params});"
+            );
         }
         for &sp in &live {
             self.emit_spec(sp, false);
@@ -366,6 +376,24 @@ impl<'a> CodeGen<'a> {
         });
     }
 
+    /// A byte-array initializer and the array size that holds it: a string
+    /// literal with room for its terminator, or a brace list where the
+    /// literal would exceed the 4095 characters C99 guarantees.
+    pub fn bytes_init(v: &[u8]) -> (usize, String) {
+        if v.len() <= 4000 {
+            return (v.len() + 1, Self::c_str(v));
+        }
+        let mut s = String::from("{");
+        for (i, &b) in v.iter().enumerate() {
+            if i % 24 == 0 {
+                s.push_str("\n   ");
+            }
+            let _ = write!(s, " {b},");
+        }
+        s.push_str("\n}");
+        (v.len(), s)
+    }
+
     pub fn c_str(v: &[u8]) -> String {
         let mut s = String::from("\"");
         let split = v.len() > 4000;
@@ -418,7 +446,7 @@ impl<'a> CodeGen<'a> {
         let name = self.unique(format!("gs_file{idx}"));
         let _ = writeln!(
             self.data,
-            "static const char {name}[] = {};",
+            "static const char GS_UNUSED {name}[] = {};",
             Self::c_str(f.as_bytes())
         );
         self.filerefs.insert(l.file_idx, name.clone());
@@ -465,7 +493,7 @@ impl<'a> CodeGen<'a> {
         let name = self.unique(format!("gs_loc{idx}"));
         let _ = writeln!(
             self.data,
-            "static const gs_loc {name} = {{ {file}, {rline} }};"
+            "static const gs_loc GS_UNUSED {name} = {{ {file}, {rline} }};"
         );
         self.locrefs.insert(key, name.clone());
         format!("&{name}")

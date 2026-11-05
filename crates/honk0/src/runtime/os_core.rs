@@ -37,7 +37,7 @@ typedef char gs_os_char;
 
 /* The native form of a path, or of an environment variable's name, in buf
    (GS_OS_PATH_MAX characters): its length, or -1 where it is refused. */
-static int gs_os_native(sl_u8 s, gs_os_char *buf) {
+static GS_UNUSED int gs_os_native(sl_u8 s, gs_os_char *buf) {
     if (s.len >= GS_OS_PATH_MAX || (s.len > 0 && memchr(s.data, 0, (size_t)s.len)))
         return -1;
     int n = (int)s.len;
@@ -58,7 +58,7 @@ static int gs_os_native(sl_u8 s, gs_os_char *buf) {
 #ifdef _WIN32
 /* Appends n UTF-16 units as UTF-8; where they are not valid UTF-16, appends
    nothing and returns 0. */
-static int gs_os_append_wide(gs_rref out, const wchar_t *w, int n) {
+static GS_UNUSED int gs_os_append_wide(gs_rref out, const wchar_t *w, int n) {
     if (n <= 0) return 1;
     int k = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, n, NULL, 0, NULL, NULL);
     char *s = k > 0 ? (char *)malloc((size_t)k) : NULL;
@@ -75,7 +75,7 @@ static int gs_os_append_wide(gs_rref out, const wchar_t *w, int n) {
    delete sharing (ERROR_SHARING_VIOLATION). Those failures are tried again
    for about a second, unless `to` is a directory or read-only, which no
    wait changes. */
-static int gs_os_replace(const wchar_t *from, const wchar_t *to) {
+static GS_UNUSED int gs_os_replace(const wchar_t *from, const wchar_t *to) {
     for (DWORD wait = 0;; wait = wait ? wait * 2 : 1) {
         if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 1;
         DWORD e = GetLastError(), a = GetFileAttributesW(to);
@@ -88,7 +88,7 @@ static int gs_os_replace(const wchar_t *from, const wchar_t *to) {
 #else
 /* An fsync that reaches the disk: on macOS a plain one stops at the drive's
    cache. */
-static int gs_os_fsync(int fd) {
+static GS_UNUSED int gs_os_fsync(int fd) {
     #ifdef F_FULLFSYNC
         if (fcntl(fd, F_FULLFSYNC) == 0) return 1;
     #endif
@@ -98,7 +98,7 @@ static int gs_os_fsync(int fd) {
 /* A rename is on the disk once the directory holding the new name is (what
    MOVEFILE_WRITE_THROUGH waits for on Windows). Best effort: the rename has
    happened either way. */
-static void gs_os_sync_dir(const char *path) {
+static GS_UNUSED void gs_os_sync_dir(const char *path) {
     char dir[GS_OS_PATH_MAX];
     const char *slash = strrchr(path, '/');
     size_t n = slash ? (size_t)(slash - path) : 0;
@@ -115,7 +115,7 @@ static void gs_os_sync_dir(const char *path) {
 
 /* What a native path names: 0 nothing that can be reached, 1 something
    other than a directory, 2 a directory. */
-static int gs_os_kind(const gs_os_char *p) {
+static GS_UNUSED int gs_os_kind(const gs_os_char *p) {
 #ifdef _WIN32
     DWORD a = GetFileAttributesW(p);
     if (a == INVALID_FILE_ATTRIBUTES) return 0;
@@ -152,7 +152,7 @@ GS_API uint8_t gs_os_read_file(sl_u8 path, gs_rref out) {
 }
 
 /* write_file and append_file. */
-static uint8_t gs_os_put_file(sl_u8 path, sl_u8 data, int append) {
+static GS_UNUSED uint8_t gs_os_put_file(sl_u8 path, sl_u8 data, int append) {
     gs_os_char p[GS_OS_PATH_MAX];
     if (gs_os_native(path, p) < 0) return 0;
     FILE *f = append ? gs_os_fopen(p, "ab") : gs_os_fopen(p, "wb");
@@ -305,7 +305,7 @@ typedef struct {
 
 /* A name with a newline in it cannot be a line of the listing, and is left
    out. */
-static int gs_os_names_add(gs_os_names *ns, const char *name, size_t n) {
+static GS_UNUSED int gs_os_names_add(gs_os_names *ns, const char *name, size_t n) {
     if (memchr(name, '\n', n)) return 1;
     if (ns->len + n + 1 > ns->cap) {
         size_t cap = ns->cap ? ns->cap * 2 : 4096;
@@ -322,12 +322,12 @@ static int gs_os_names_add(gs_os_names *ns, const char *name, size_t n) {
     return 1;
 }
 
-static int gs_os_name_order(const void *a, const void *b) {
+static GS_UNUSED int gs_os_name_order(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
 /* Appends the names in bytewise order, each followed by a newline. */
-static int gs_os_names_put(gs_os_names *ns, gs_rref out) {
+static GS_UNUSED int gs_os_names_put(gs_os_names *ns, gs_rref out) {
     if (!ns->count) return 1;
     const char **v = (const char **)malloc(ns->count * sizeof *v);
     if (!v) return 0;
@@ -474,7 +474,7 @@ GS_API int64_t gs_os_arg_count(void) { return gs_argc; }
    form with its final separator, NUL-terminated in buf (GS_OS_PATH_MAX
    characters): its length, or 0 where it is not known. JIT supplies its
    entry source directory; AOT discovers the running executable. */
-static int gs_os_resource_native(gs_os_char *buf) {
+static GS_UNUSED int gs_os_resource_native(gs_os_char *buf) {
 #ifdef GS_JIT_RESOURCE_DIR
     sl_u8 dir = { (uint8_t *)GS_JIT_RESOURCE_DIR, (int64_t)strlen(GS_JIT_RESOURCE_DIR) };
     int n = gs_os_native(dir, buf);
@@ -545,7 +545,7 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
    absolute, is under the resource directory; a bare one goes to the loader's
    search as it is. 0 where it does not fit or the resource directory is not
    known. */
-static int gs_dl_spelling(const gs_dllib *lib, char *buf) {
+static GS_UNUSED int gs_dl_spelling(const gs_dllib *lib, char *buf) {
 #ifdef _WIN32
     const char *s = lib->onwindows, *prefix = "", *suffix = ".dll";
 #elif defined(__APPLE__)

@@ -1,4 +1,5 @@
 use super::state::*;
+use super::unused::prune_dead_locals;
 use crate::ast::*;
 use crate::diag::Line;
 use crate::token::{ArrayKind, IntStorage};
@@ -228,13 +229,15 @@ impl<'a> CodeGen<'a> {
                         && self.static_init_x(inits[di], d_ty, &mut init)
                     {
                         let var_ct = self.var_ct(d);
-                        self.data
-                            .push_str(&format!("static const {var_ct} {name} = {init};\n"));
+                        self.data.push_str(&format!(
+                            "static const GS_UNUSED {var_ct} {name} = {init};\n"
+                        ));
                         self.gstatic.insert(d, inits[di]);
                         self.gnames.insert(d, format!("(*({var_ct} *)&{name})"));
                     } else if !is_var && cq && !pref && self.is_flat_fixed(d_ty) {
                         let var_ct = self.var_ct(d);
-                        self.data.push_str(&format!("static {var_ct} {name};\n"));
+                        self.data
+                            .push_str(&format!("static GS_UNUSED {var_ct} {name};\n"));
                         self.gshared.insert(d);
                         self.gnames.insert(d, name);
                     } else {
@@ -351,8 +354,7 @@ impl<'a> CodeGen<'a> {
         let decls = self.hoist_aggregate_decls(&mut body);
         self.body = body;
         let mut f = String::from("static void gs_init_globals(void) {\n");
-        f.push_str(&decls);
-        f.push_str(&self.body);
+        f.push_str(&prune_dead_locals(&format!("{decls}{}", self.body)));
         f.push_str("}\n\n");
         self.code.push_str(&f);
     }

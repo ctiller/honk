@@ -12,7 +12,7 @@ pub const RUNTIME_H_API: &str = r#####"
 
 #if GS_DEBUG
 #define GS_DIVOPS_S(SFX, T, MIN, MAX) \
-static T gs_div_##SFX(T a, T b, const char *file, int line) { \
+static GS_UNUSED T gs_div_##SFX(T a, T b, const char *file, int line) { \
     if (b == 0) gs_divfail(file, line); \
     int64_t r = (int64_t)a / (int64_t)b; \
     if (r < (MIN) || r > (MAX)) gs_ovf(a, "/", b, #SFX, file, line); \
@@ -31,36 +31,36 @@ GS_DIVOPS_S(i32, int32_t, INT32_MIN, INT32_MAX)
 /* Signed narrow types (8/16/32 bits): 64-bit signed math covers every
    intermediate result. */
 #define GS_INTOPS_S(SFX, T, MIN, MAX, BITS) \
-static T gs_add_##SFX(T a, T b, const char *file, int line) { \
+static GS_UNUSED T gs_add_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a + (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "+", b, #SFX, file, line); \
     return (T)r; } \
-static T gs_sub_##SFX(T a, T b, const char *file, int line) { \
+static GS_UNUSED T gs_sub_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a - (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "-", b, #SFX, file, line); \
     return (T)r; } \
-static T gs_mul_##SFX(T a, T b, const char *file, int line) { \
+static GS_UNUSED T gs_mul_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a * (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "*", b, #SFX, file, line); \
     return (T)r; } \
-static T gs_neg_##SFX(T a, const char *file, int line) { \
+static GS_UNUSED T gs_neg_##SFX(T a, const char *file, int line) { \
     int64_t r = -(int64_t)a; \
     if (r < MIN || r > MAX) gs_ovf_neg(a, #SFX, file, line); \
     return (T)r; } \
-static T gs_shl_##SFX(T a, int64_t n) { \
+static GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a << (n & (BITS - 1))); } \
-static T gs_shr_##SFX(T a, int64_t n) { \
+static GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
     return (T)((int64_t)a >> (n & (BITS - 1))); }
 
 /* Unsigned types wrap modulo 2^width by definition (§6.2) in every build:
    plain C unsigned arithmetic, truncated back to the width. */
 #define GS_INTOPS_U(SFX, T, MAX, BITS) \
-static T gs_add_##SFX(T a, T b) { return (T)(a + b); } \
-static T gs_sub_##SFX(T a, T b) { return (T)(a - b); } \
-static T gs_mul_##SFX(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); } \
-static T gs_shl_##SFX(T a, int64_t n) { \
+static GS_UNUSED T gs_add_##SFX(T a, T b) { return (T)(a + b); } \
+static GS_UNUSED T gs_sub_##SFX(T a, T b) { return (T)(a - b); } \
+static GS_UNUSED T gs_mul_##SFX(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); } \
+static GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a << (n & (BITS - 1))); } \
-static T gs_shr_##SFX(T a, int64_t n) { \
+static GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a >> (n & (BITS - 1))); }
 
 GS_INTOPS_S(i8,  int8_t,  -128, 127, 8)
@@ -71,36 +71,36 @@ GS_INTOPS_U(u16, uint16_t, 65535u, 16)
 GS_INTOPS_U(u32, uint32_t, 4294967295u, 32)
 
 /* The 64-bit types detect overflow on the value itself. */
-static int64_t gs_add_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_UNUSED int64_t gs_add_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);
     if (((a ^ r) & (b ^ r)) < 0) gs_ovf(a, "+", b, "i64", file, line);
     return r;
 }
-static int64_t gs_sub_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_UNUSED int64_t gs_sub_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);
     if (((a ^ b) & (a ^ r)) < 0) gs_ovf(a, "-", b, "i64", file, line);
     return r;
 }
-static int64_t gs_mul_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_UNUSED int64_t gs_mul_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
     if (a && b &&
         ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || r / b != a))
         gs_ovf(a, "*", b, "i64", file, line);
     return r;
 }
-static int64_t gs_neg_i64(int64_t a, const char *file, int line) {
+static GS_UNUSED int64_t gs_neg_i64(int64_t a, const char *file, int line) {
     if (a == INT64_MIN) gs_ovf_neg(a, "i64", file, line);
     return (int64_t)(0u - (uint64_t)a);
 }
-static int64_t gs_shl_i64(int64_t a, int64_t n) {
+static GS_UNUSED int64_t gs_shl_i64(int64_t a, int64_t n) {
     return (int64_t)((uint64_t)a << (n & 63));
 }
-static int64_t gs_shr_i64(int64_t a, int64_t n) { return a >> (n & 63); }
-static uint64_t gs_add_u64(uint64_t a, uint64_t b) { return a + b; }
-static uint64_t gs_sub_u64(uint64_t a, uint64_t b) { return a - b; }
-static uint64_t gs_mul_u64(uint64_t a, uint64_t b) { return a * b; }
-static uint64_t gs_shl_u64(uint64_t a, int64_t n) { return a << (n & 63); }
-static uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
+static GS_UNUSED int64_t gs_shr_i64(int64_t a, int64_t n) { return a >> (n & 63); }
+static GS_UNUSED uint64_t gs_add_u64(uint64_t a, uint64_t b) { return a + b; }
+static GS_UNUSED uint64_t gs_sub_u64(uint64_t a, uint64_t b) { return a - b; }
+static GS_UNUSED uint64_t gs_mul_u64(uint64_t a, uint64_t b) { return a * b; }
+static GS_UNUSED uint64_t gs_shl_u64(uint64_t a, int64_t n) { return a << (n & 63); }
+static GS_UNUSED uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
 
 #else  /* release: each operation is the expression the function returned */
 
@@ -171,20 +171,21 @@ static uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
 #define GS_HAVE_U128 0
 #elif defined(__SIZEOF_INT128__)
 #define GS_HAVE_U128 1
-static uint64_t gs_mulhi_u64(uint64_t a, uint64_t b) {
-    return (uint64_t)(((unsigned __int128)a * b) >> 64);
+__extension__ typedef unsigned __int128 gs_u128;
+static GS_UNUSED uint64_t gs_mulhi_u64(uint64_t a, uint64_t b) {
+    return (uint64_t)(((gs_u128)a * b) >> 64);
 }
 /* (hi * 2^64) / d and its remainder, for hi < d. Clang targeting the
    Microsoft ABI links no 128-bit division routine, so x86-64 divides with
    the instruction itself. */
-static uint64_t gs_div128_u64(uint64_t hi, uint64_t d, uint64_t *rem) {
+static GS_UNUSED uint64_t gs_div128_u64(uint64_t hi, uint64_t d, uint64_t *rem) {
 #if defined(__x86_64__)
     uint64_t q, r;
     __asm__("divq %[d]" : "=a"(q), "=d"(r) : [d] "r"(d), "a"((uint64_t)0), "d"(hi));
     *rem = r;
     return q;
 #else
-    unsigned __int128 n = (unsigned __int128)hi << 64;
+    gs_u128 n = (gs_u128)hi << 64;
     *rem = (uint64_t)(n % d);
     return (uint64_t)(n / d);
 #endif
@@ -192,15 +193,15 @@ static uint64_t gs_div128_u64(uint64_t hi, uint64_t d, uint64_t *rem) {
 #elif defined(_MSC_VER) && _MSC_VER >= 1920 && defined(_M_X64)
 #include <intrin.h>
 #define GS_HAVE_U128 1
-static uint64_t gs_mulhi_u64(uint64_t a, uint64_t b) { return __umulh(a, b); }
-static uint64_t gs_div128_u64(uint64_t hi, uint64_t d, uint64_t *rem) {
+static GS_UNUSED uint64_t gs_mulhi_u64(uint64_t a, uint64_t b) { return __umulh(a, b); }
+static GS_UNUSED uint64_t gs_div128_u64(uint64_t hi, uint64_t d, uint64_t *rem) {
     return _udiv128(hi, 0, d, rem);
 }
 #else
 #define GS_HAVE_U128 0
 #endif
 
-static uint64_t gs_divu_gen(uint64_t d, uint8_t *more) {
+static GS_UNUSED uint64_t gs_divu_gen(uint64_t d, uint8_t *more) {
 #if GS_HAVE_U128
     int k = 63;
     uint64_t rem, m;
@@ -226,7 +227,7 @@ static uint64_t gs_divu_gen(uint64_t d, uint8_t *more) {
 #endif
 }
 
-static uint64_t gs_divu_q(uint64_t x, uint64_t magic, uint8_t more) {
+static GS_UNUSED uint64_t gs_divu_q(uint64_t x, uint64_t magic, uint8_t more) {
 #if GS_HAVE_U128
     uint64_t q;
     if (!magic) return x >> more;
@@ -243,7 +244,7 @@ static uint64_t gs_divu_q(uint64_t x, uint64_t magic, uint8_t more) {
    magic: x / d is the high half of a 32x32 product, which a C compiler
    vectorizes where it keeps the 64x64 one scalar, and which needs no
    128-bit arithmetic, so only a zero divisor gets GS_DIVU_NONE. */
-static uint32_t gs_divu32_gen(uint32_t d, uint8_t *more) {
+static GS_UNUSED uint32_t gs_divu32_gen(uint32_t d, uint8_t *more) {
     int k = 31;
     uint64_t n;
     uint32_t m, rem;
@@ -264,7 +265,7 @@ static uint32_t gs_divu32_gen(uint32_t d, uint8_t *more) {
     return m + 1;
 }
 
-static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
+static GS_UNUSED uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
     uint32_t q;
     if (!magic) return x >> more;
     q = (uint32_t)(((uint64_t)magic * x) >> 32);
@@ -278,13 +279,13 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    the C cast truncates by itself (one hardware conversion, where trunc() is
    a libm call on baseline x86-64), so only NaN and the values beyond the
    range take the wrap, out of line. */
-static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
+static GS_UNUSED GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (d != d) return 0;
     d = fmod(trunc(d), 18446744073709551616.0);
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
 }
-static int64_t gs_f2iwrap(double d) {
+static GS_UNUSED int64_t gs_f2iwrap(double d) {
     if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t)d;
     return gs_f2iwrap_slow(d);
 }
@@ -296,18 +297,18 @@ static int64_t gs_f2iwrap(double d) {
    and has none. */
 #if GS_DEBUG
 
-static int64_t gs_rangechk(int64_t v, int64_t lo, int64_t hi, const char *type,
+static GS_UNUSED int64_t gs_rangechk(int64_t v, int64_t lo, int64_t hi, const char *type,
                            const char *file, int line) {
     if (v < lo || v > hi) gs_asfail_i("out of range", v, type, file, line);
     return v;
 }
-static uint64_t gs_rangechk_u(uint64_t v, uint64_t hi, const char *type, const char *file,
+static GS_UNUSED uint64_t gs_rangechk_u(uint64_t v, uint64_t hi, const char *type, const char *file,
                               int line) {
     if (v > hi) gs_asfail_u("out of range", v, type, file, line);
     return v;
 }
 /* To a signed type or a narrower unsigned one, whose range is lo..hi. */
-static int64_t gs_f2ichk(double d, int f32, int64_t lo, int64_t hi, const char *type,
+static GS_UNUSED int64_t gs_f2ichk(double d, int f32, int64_t lo, int64_t hi, const char *type,
                          const char *file, int line) {
     if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
         gs_asfail_f("out of range", d, f32, type, file, line);
@@ -316,7 +317,7 @@ static int64_t gs_f2ichk(double d, int f32, int64_t lo, int64_t hi, const char *
     if ((double)v != d) gs_asfail_f("changes the value", d, f32, type, file, line);
     return v;
 }
-static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
+static GS_UNUSED uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
     if (!(d >= 0 && d < 18446744073709551616.0))
         gs_asfail_f("out of range", d, f32, "u64", file, line);
     uint64_t v = (uint64_t)d;
@@ -404,6 +405,7 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
    Threads and typed queues (§11.2), runtime_threads.h. */
 
 GS_API int64_t gs_hardware_threads(void);
+#if GS_NEED_THREADS || defined(GS_SEPARATE_RUNTIME)
 /* Runs run(entry, args) and then release() on a new thread, args a copy of
    argsize bytes, and returns the worker's id. In a contained worker an
    abort ends run early. */
@@ -417,6 +419,7 @@ GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *),
 GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
                                const char *file, int line);
 GS_API void gs_free_msg(uint8_t *msg);
+#endif
 
 /* One queue per flat element type the program uses (the compiler emits a
    gs_queue global per type, which main sets up before anything can use it).
@@ -433,6 +436,7 @@ typedef struct gs_qnode {
 typedef struct gs_qstate *gs_queue;
 #define GS_QUEUE_INIT NULL
 
+#if GS_NEED_THREADS || defined(GS_SEPARATE_RUNTIME)
 GS_API void gs_qinit(gs_queue *q);
 GS_API uint8_t gs_qput(gs_queue *q, const void *data, int64_t size);
 GS_API gs_qnode *gs_qget(gs_queue *q);
@@ -442,6 +446,7 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
+#endif
 
 #ifndef GS_RUNTIME_OBJECT
 
@@ -460,13 +465,13 @@ static GS_TLS void *gs_gl;
 
 #define GS(i) (&gs_stks[i])
 
-static void gs_stack_init(gs_stack *s) {
+static GS_UNUSED void gs_stack_init(gs_stack *s) {
     s->top = gs_reserve_region(s);
 }
 
 /* The calling thread program's block of n stacks, each with its region:
    main's from gs_rt_init, a worker's from its entry thunk. */
-static void gs_stack_block(int64_t n) {
+static GS_UNUSED void gs_stack_block(int64_t n) {
     gs_stks = (gs_stack *)calloc((size_t)(n > 0 ? n : 1), sizeof(gs_stack));
     if (!gs_stks) gs_panic("out of memory allocating stack block");
     for (int64_t i = 0; i < n; i++) gs_stack_init(&gs_stks[i]);
@@ -476,7 +481,7 @@ static void gs_stack_block(int64_t n) {
 /* The compiler passes the main program's stack count and the most regions
    it and any one worker hold: their stacks plus the dedicated ones of the
    globals and of a worker's arguments. */
-static void gs_rt_init(int argc, char **argv, int64_t mainstacks, int64_t mainregions,
+static GS_UNUSED void gs_rt_init(int argc, char **argv, int64_t mainstacks, int64_t mainregions,
                        int64_t workerregions) {
     gs_rt_start(argc, argv, GS_STACK_RESERVE, GS_STACK_GAP, GS_STACK_BUDGET, mainregions,
                 workerregions);
@@ -484,7 +489,7 @@ static void gs_rt_init(int argc, char **argv, int64_t mainstacks, int64_t mainre
 }
 
 /* What a thread program reports as it ends under GS_STACK_STATS. */
-static void gs_rt_stats(void) {
+static GS_UNUSED void gs_rt_stats(void) {
 #if GS_STACK_STATS
     gs_stack_stats(gs_nstks);
 #endif
@@ -493,14 +498,14 @@ static void gs_rt_stats(void) {
 #if GS_NEED_THREADS
 /* A worker's thread program: its entry thunk opens the stack block, whose
    count the compiler knows, and allocates the globals instance. */
-static void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
+static GS_UNUSED void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
     entry(args);
     gs_rt_stats();
 }
 
 /* What the thread program holds once it has returned or aborted; the
    runtime releases the regions after this. */
-static void gs_thread_release(void) {
+static GS_UNUSED void gs_thread_release(void) {
     free(gs_gl);
     gs_gl = NULL;
     free(gs_stks);
@@ -508,7 +513,7 @@ static void gs_thread_release(void) {
     gs_nstks = 0;
 }
 
-static int64_t gs_thread_spawn(void (*entry)(uint8_t *), const void *args, int64_t argsize,
+static GS_UNUSED int64_t gs_thread_spawn(void (*entry)(uint8_t *), const void *args, int64_t argsize,
                                int contained) {
     return gs_thread_start(gs_thread_run, gs_thread_release, entry, args, argsize, contained);
 }
@@ -542,7 +547,7 @@ GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx,
 /* ---------------------------------------------------------------------------
    varint (§3.6): ULEB128; struct/payload/offset values additionally zigzag. */
 
-static int64_t gs_uleb_read(const uint8_t *p) {
+static GS_UNUSED int64_t gs_uleb_read(const uint8_t *p) {
     uint64_t v = 0;
     int shift = 0;
     for (;;) {
@@ -553,7 +558,7 @@ static int64_t gs_uleb_read(const uint8_t *p) {
     }
 }
 
-static int64_t gs_uleb_size(const uint8_t *p) {
+static GS_UNUSED int64_t gs_uleb_size(const uint8_t *p) {
     const uint8_t *q = p;
     while (*q & 0x80) q++;
     return (int64_t)(q - p) + 1;
@@ -569,18 +574,18 @@ static int64_t gs_uleb_size(const uint8_t *p) {
    program stored, so scalar fields and relative offsets keep the loop above
    inline, where the compilers peel the first byte themselves. */
 
-static GS_NOINLINE int64_t gs_uleb_read_slow(const uint8_t *p) {
+static GS_UNUSED GS_NOINLINE int64_t gs_uleb_read_slow(const uint8_t *p) {
     return gs_uleb_read(p);
 }
 
-static GS_NOINLINE int64_t gs_uleb_size_slow(const uint8_t *p) {
+static GS_UNUSED GS_NOINLINE int64_t gs_uleb_size_slow(const uint8_t *p) {
     return gs_uleb_size(p);
 }
 
 #define GS_ULEB_READ(p) ((*(p) & 0x80) ? gs_uleb_read_slow(p) : (int64_t)*(p))
 #define GS_ULEB_SIZE(p) ((*(p) & 0x80) ? gs_uleb_size_slow(p) : (int64_t)1)
 
-static int64_t gs_uleb_write(uint8_t *p, uint64_t v) {
+static GS_UNUSED int64_t gs_uleb_write(uint8_t *p, uint64_t v) {
     uint8_t *q = p;
     for (;;) {
         uint8_t b = v & 0x7f;
@@ -590,12 +595,12 @@ static int64_t gs_uleb_write(uint8_t *p, uint64_t v) {
     return (int64_t)(q - p);
 }
 
-static int64_t gs_zig_read(const uint8_t *p) {
+static GS_UNUSED int64_t gs_zig_read(const uint8_t *p) {
     uint64_t u = (uint64_t)gs_uleb_read(p);
     return (int64_t)((u >> 1) ^ (0u - (u & 1)));
 }
 
-static int64_t gs_zig_write(uint8_t *p, int64_t v) {
+static GS_UNUSED int64_t gs_zig_write(uint8_t *p, int64_t v) {
     return gs_uleb_write(p, ((uint64_t)v << 1) ^ (uint64_t)(v >> 63));
 }
 
@@ -607,7 +612,7 @@ static int64_t gs_zig_write(uint8_t *p, int64_t v) {
 
 /* The ULEB128 at p, or 0 if it runs past `end`, past ten bytes, or carries
    payload bits above the 64th, or is not shortest. The result is the byte count. */
-static int64_t gs_uleb_check(const uint8_t *p, const uint8_t *end, uint64_t *out) {
+static GS_UNUSED int64_t gs_uleb_check(const uint8_t *p, const uint8_t *end, uint64_t *out) {
     uint64_t v = 0;
     int shift = 0;
     const uint8_t *q = p;
@@ -629,7 +634,7 @@ static int64_t gs_uleb_check(const uint8_t *p, const uint8_t *end, uint64_t *out
 
 /* The same for a signed (zigzag) varint: a value field or a self-relative
    offset of varint width (3.6). */
-static int64_t gs_zig_check(const uint8_t *p, const uint8_t *end, int64_t *out) {
+static GS_UNUSED int64_t gs_zig_check(const uint8_t *p, const uint8_t *end, int64_t *out) {
     uint64_t u = 0;
     int64_t k = gs_uleb_check(p, end, &u);
     if (k) *out = (int64_t)((u >> 1) ^ (0u - (u & 1)));
@@ -650,7 +655,7 @@ static int64_t gs_zig_check(const uint8_t *p, const uint8_t *end, int64_t *out) 
    target this compiles for is. The test is a constant to any optimizer; it is
    here so that a big-endian host fails loudly instead of writing bytes that
    only it can read back. */
-static int gs_is_le(void) {
+static GS_UNUSED int gs_is_le(void) {
     const uint16_t one = 1;
     return *(const uint8_t *)&one == 1;
 }

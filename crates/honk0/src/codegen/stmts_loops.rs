@@ -381,7 +381,10 @@ impl<'a> CodeGen<'a> {
             true => format!("(gs_divfail({}), 0)", self.loc_args(line)),
             false => plain(self),
         };
-        format!("({ct})({} != GS_DIVU_NONE ? {fast} : {slow})", mg.more)
+        format!(
+            "({ct})({} != GS_DIVU_NONE ? {fast} : ({w})({slow}))",
+            mg.more
+        )
     }
 
     pub fn divisor_key(
