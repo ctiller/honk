@@ -18,6 +18,7 @@ pub mod lexer;
 pub mod loader;
 pub mod lower_effects;
 pub mod optimize;
+pub mod packages;
 pub mod parser;
 pub mod resolve;
 pub mod runner;

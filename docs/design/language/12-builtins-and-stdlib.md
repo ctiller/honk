@@ -6,7 +6,7 @@ The language defines the following built-in functions:
 
 | Function | Signature / Operation | Semantics |
 |---|---|---|
-| `print` | `print(a, b, ...)` | Emits argument text and a trailing newline to standard output (§3.7). |
+| `print` | `print(a, b, ...)` | Performs `Stdio::write_out` with its argument text and a trailing newline, which the default handler writes to standard output (§3.7, effects §3.5). |
 | `str` | `str(a, b, ...) -> u8[>..]` | Emits argument text formatted as a fresh string in destination storage (§3.7). |
 | `format` | `format(out, a, b, ...)` | Appends formatted argument text to `out`, any growable `u8` array (§3.7). |
 | `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
@@ -66,5 +66,6 @@ independently owned copy.
 ## Standard library
 
 Additional functionality resides in modules under `stdlib/` imported via
-`import` (§11.1). Mathematical vectors and matrices reside in `vec`; operating
-system and math library calls bind via `extern fn` (§7.10).
+`import` (§11.1). Mathematical vectors and matrices reside in `vec`; `os`
+offers functions over the platform effects (effects §3.5);
+math library calls bind via `extern fn` with an empty row (§7.10).

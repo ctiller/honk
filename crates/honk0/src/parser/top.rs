@@ -262,7 +262,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             return Some(self.parse_effect_decl(is_pub, is_local));
         }
         if self.is_contextual("handler") && self.lex.next == TType::Ident {
-            return Some(self.parse_handler_decl(is_pub, is_local));
+            return Some(self.parse_handler_decl(is_pub, is_local, None));
+        }
+        if self.is_contextual("default") && self.is_next_contextual("handler") {
+            self.advance();
+            return Some(self.parse_handler_decl(is_pub, is_local, Some(decl_line)));
         }
 
         if matches!(self.lex.token, TType::Const | TType::Var | TType::Let) {
@@ -589,9 +593,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         node_id
     }
 
-    pub fn parse_handler_decl(&mut self, is_pub: bool, is_local: bool) -> NodeId {
+    pub fn parse_handler_decl(
+        &mut self,
+        is_pub: bool,
+        is_local: bool,
+        default_at: Option<Line>,
+    ) -> NodeId {
         let first_type = self.ast.types.len();
-        let line = self.loc();
+        let line = default_at.unwrap_or_else(|| self.loc());
         self.advance();
         let (ns, name) = self.parse_decl_name("handler declaration");
         self.check_not_redeclared(&ns, &name, "handler", line);
@@ -668,6 +677,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             effect_name,
             effect_args,
             members,
+            is_default: default_at.is_some(),
             broken: false,
             line,
             end,

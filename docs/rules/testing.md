@@ -86,7 +86,8 @@ phases and `honkc test` enforces.
 The tests are the backlog. A defect or missing feature is recorded as an
 acceptance case with its intended oracle plus an entry in its compiler's
 baseline, `tests/baseline/<compiler>.txt`: one repository-relative case path
-per line, or `native: <path>` for a case that fails only through emitted C.
+per line, or `native: <path>` for a case that fails only through emitted C;
+blank lines and lines starting with `#` are ignored.
 
 * A listed case that fails is a known failure and does not fail the run; an
   unlisted case that fails does.
@@ -96,7 +97,8 @@ per line, or `native: <path>` for a case that fails only through emitted C.
   without that check.
 * A baseline excuses what the compiler does with a case, never the case's
   own form: unparseable frontmatter, a key this document does not name or of
-  the wrong type, an unresolved `spec` link, or a missing or invalid
+  the wrong type, an unresolved `spec` link, a rejection case without a
+  `phase` of `"parse"`, `"typecheck"`, or `"proof"`, or a missing or invalid
   `counterpart` fails the run, listed or not.
 * Removing an entry needs no review. Adding one is a contract change,
   reviewed with the case it names ([review.md](review.md)).

@@ -27,7 +27,7 @@ generics   := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 effectdecl := "effect" declname generics? "{" effectmember* "}"
 effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract* ";"
-handlerdecl:= "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
+handlerdecl:= "default"? "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
 
 fndecl     := verifiedattr? fnqual* "fn" declname generics?
@@ -39,7 +39,8 @@ effectlist := qname tyargs? ("," qname tyargs?)* ","?
 contract   := ("requires" | "ensures" | "decreases") expr ";"?
 
 externblock:= "extern" strlit "{" externmember* "}"
-externmember := "fn" declname "(" params? ")" ("->" rettypes)? ("=" strlit)? ";"
+externmember := "fn" declname "(" params? ")" ("->" rettypes)?
+              ("/" "{" effectlist? "}")? ("=" strlit)? ";"
 
 params     := param ("," param)* ","?
 param      := "var"? "tracked"? ident (":" type ("=" expr)?)?

@@ -131,7 +131,7 @@ fn generate_jit_runtime(manifest_dir: &Path, tcc_build: &Path, tcc_stage: &Path)
     let runtime_impl_h = join_chunks(manifest_dir, &["impl_core.rs", "impl_io.rs", "impl_fmt.rs"]);
     let runtime_threads_h = join_chunks(manifest_dir, &["threads.rs"]);
     let runtime_ext_h = join_chunks(manifest_dir, &["ext.rs"]);
-    let runtime_os_h = join_chunks(manifest_dir, &["os_core.rs", "os_net.rs"]);
+    let runtime_os_h = join_chunks(manifest_dir, &["os_core.rs", "os_net.rs", "os_process.rs"]);
 
     let c_headers_text = fs::read_to_string(manifest_dir.join("src/runtime/c_headers.rs")).unwrap();
     let jit_c_pos = c_headers_text.find("pub const JIT_C_H").unwrap();

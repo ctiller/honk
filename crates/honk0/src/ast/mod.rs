@@ -71,6 +71,7 @@ pub struct Ast {
     pub embedded_files: HashMap<String, Vec<u8>>,
     pub imports: Vec<(Line, Line, String)>,
     pub exemplars: bool,
+    pub prelude_file: Option<usize>,
 }
 
 impl Default for Ast {
@@ -111,6 +112,7 @@ impl Ast {
             embedded_files: HashMap::new(),
             imports: Vec::new(),
             exemplars: false,
+            prelude_file: None,
         };
 
         let storages = [
