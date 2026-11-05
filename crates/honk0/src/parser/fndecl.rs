@@ -226,10 +226,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         let is_spec = role == FnRole::Spec || role == FnRole::PropertySpec;
         let is_property = role == FnRole::PropertySpec;
         let is_proof = role == FnRole::Proof;
-        let verified_props = match verified {
+        let mut verified_props = match verified {
             VerifiedMode::None => Vec::new(),
             VerifiedMode::Verified(v) => v,
         };
+        for p in &self.file_verified {
+            if !verified_props.contains(p) {
+                verified_props.push(p.clone());
+            }
+        }
 
         let outer = self.cur_fn;
         let is_checkfree = verified_props.iter().any(|p| p == "checkfree")
@@ -250,6 +255,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_spec,
             is_property,
             is_proof,
+            is_demand: false,
+            is_by_only: false,
             checkfree: is_checkfree,
             reads_all_tops: false,
             takes_loc: false,
@@ -263,6 +270,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             effects,
             contracts,
             body: None,
+            by_block: None,
             broken: false,
             broken_sig: false,
             specs: Vec::new(),
@@ -273,6 +281,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         });
 
         let mut body = None;
+        let mut by_block = None;
+        let mut is_demand = false;
+        let mut is_by_only = false;
         if is_extern {
             if self.lex.token == TType::Assign {
                 self.advance();
@@ -299,8 +310,24 @@ impl<'a, 'b> Parser<'a, 'b> {
             );
             self.expect(TType::Semi);
         } else if self.lex.token == TType::Semi {
-            self.fail_at(line, "function declared without body or 'extern'");
             self.advance();
+            is_demand = true;
+        } else if !self.ast.functions[fn_id].contracts.is_empty()
+            && self.lex.token != TType::LCurly
+            && !(self.is_contextual("by") && self.lex.next == TType::LCurly)
+        {
+            is_demand = true;
+        } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
+            self.advance();
+            is_by_only = true;
+            self.fn_depth += 1;
+            let saved_fn = self.cur_fn.replace(fn_id);
+            by_block = Some(self.parse_block_expr());
+            self.cur_fn = saved_fn;
+            self.fn_depth -= 1;
+            if self.lex.token == TType::Semi {
+                self.advance();
+            }
         } else {
             if is_export && cname.is_empty() {
                 cname = name.clone();
@@ -308,6 +335,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.fn_depth += 1;
             let saved_fn = self.cur_fn.replace(fn_id);
             let b = self.parse_block_expr();
+            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                self.advance();
+                by_block = Some(self.parse_block_expr());
+                if self.lex.token == TType::Semi {
+                    self.advance();
+                }
+            }
             self.cur_fn = saved_fn;
             self.fn_depth -= 1;
             body = Some(b);
@@ -325,7 +359,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 "gs_slice_pool_place" | "gs_slice_pool_free" | "gs_slice_pool_regrow"
             );
         sf.cname = cname;
+        sf.is_demand = is_demand;
+        sf.is_by_only = is_by_only;
         sf.body = body;
+        sf.by_block = by_block;
         sf.end = end;
 
         if !nested && !(name == "main" && self.file_idx != 0) {
@@ -521,6 +558,169 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.ns_mut(&ns).global_map.insert(first_name, node_id);
             }
             self.ast.globals.push(node_id);
+            self.ast.topdecls.push(node_id);
+        }
+        node_id
+    }
+
+    pub fn parse_proof_decl(
+        &mut self,
+        nested: bool,
+        is_pub: bool,
+        verified: VerifiedMode,
+    ) -> NodeId {
+        let line = self.loc();
+        let doc = self.lex.leading_doc.clone();
+        self.advance();
+        if self.lex.token == TType::Fn {
+            self.fail("proof declarations do not take 'fn': write 'proof name(...) expr'");
+            self.advance();
+        }
+        let first_type = self.ast.types.len();
+        let saved = self.current_generics.len();
+        let (ns, name, generics) =
+            if self.lex.token == TType::Ident || self.lex.token == TType::ColonColon {
+                let (ns, name) = if nested {
+                    let n = self.expect_ident_context("proof declaration");
+                    (self.current_ns.clone(), n)
+                } else {
+                    self.parse_decl_name("proof declaration")
+                };
+                let generics = self.parse_generic_params();
+                (ns, name, generics)
+            } else {
+                (self.current_ns.clone(), String::new(), Vec::new())
+            };
+        let qname = Ast::qualified_name(&ns, &name);
+        let params = self.parse_params();
+        let mut contracts = self.parse_contracts();
+
+        let mut verified_props = match verified {
+            VerifiedMode::None => Vec::new(),
+            VerifiedMode::Verified(v) => v,
+        };
+        for p in &self.file_verified {
+            if !verified_props.contains(p) {
+                verified_props.push(p.clone());
+            }
+        }
+
+        let fn_id = self.ast.functions.len();
+        self.ast.functions.push(SFunction {
+            name: name.clone(),
+            ns: ns.clone(),
+            qname,
+            cname: String::new(),
+            dylib: String::new(),
+            is_pub,
+            is_nested: nested,
+            is_extern: false,
+            is_export: false,
+            is_rec: false,
+            is_thread: false,
+            is_spec: false,
+            is_property: false,
+            is_proof: true,
+            is_demand: false,
+            is_by_only: false,
+            checkfree: false,
+            reads_all_tops: false,
+            takes_loc: false,
+            verified_props,
+            outer: self.cur_fn,
+            generics: generics.clone(),
+            params,
+            has_rets: false,
+            rets: Vec::new(),
+            has_effect_row: false,
+            effects: Vec::new(),
+            contracts: Vec::new(),
+            body: None,
+            by_block: None,
+            broken: false,
+            broken_sig: false,
+            specs: Vec::new(),
+            line,
+            name_at: line,
+            end: line,
+            doc,
+        });
+
+        let mut body = None;
+        let mut by_block = None;
+        self.fn_depth += 1;
+        let saved_fn = self.cur_fn.replace(fn_id);
+        let at_by_or_semi = (self.is_contextual("by") && self.lex.next == TType::LCurly)
+            || self.lex.token == TType::Semi;
+        if at_by_or_semi {
+            let has_ensures = contracts.iter().any(|c| c.kind == ContractKind::Ensures);
+            if name.is_empty() && !has_ensures {
+                self.fail_at(line, "an unnamed proof must state a proposition");
+            }
+            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                self.advance();
+                by_block = Some(self.parse_block_expr());
+            }
+        } else {
+            let mut prop = self.parse_expr();
+            if let NodeKind::ProofBy {
+                expr: inner,
+                by_block: bb,
+            } = self.ast.nodes[prop].kind
+            {
+                prop = inner;
+                by_block = Some(bb);
+            }
+            let b = if matches!(self.ast.nodes[prop].kind, NodeKind::Block { .. }) {
+                prop
+            } else {
+                let blk = self.ast.new_node(
+                    NodeKind::Block {
+                        stmts: Vec::new(),
+                        tail: Some(prop),
+                        broken_at: -1,
+                    },
+                    line,
+                );
+                self.ast.finish(blk, self.prev_loc())
+            };
+            body = Some(b);
+            contracts.extend(self.parse_contracts());
+            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                self.advance();
+                by_block = Some(self.parse_block_expr());
+            }
+        }
+        if self.lex.token == TType::Semi {
+            self.advance();
+        }
+        self.cur_fn = saved_fn;
+        self.fn_depth -= 1;
+
+        let end = self.prev_loc();
+        self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
+
+        let is_by_only = body.is_none() && by_block.is_some() && !name.is_empty();
+        let sf = &mut self.ast.functions[fn_id];
+        sf.contracts = contracts;
+        sf.is_demand = body.is_some();
+        sf.is_by_only = is_by_only;
+        sf.body = body;
+        sf.by_block = by_block;
+        sf.end = end;
+
+        if !nested && !name.is_empty() {
+            self.ast
+                .ns_mut(&ns)
+                .function_map
+                .entry(name)
+                .or_default()
+                .push(fn_id);
+        }
+        let node_id = self.ast.new_node(NodeKind::FnDecl(fn_id), line);
+        self.ast.finish(node_id, end);
+        if !nested {
             self.ast.topdecls.push(node_id);
         }
         node_id
