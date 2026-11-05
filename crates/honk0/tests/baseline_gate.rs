@@ -1,0 +1,227 @@
+//! Gate: the runner honours `tests/baseline/honk0.txt` and checks rejection
+//! counterparts (testing.md "Baselines"), exercised on a tiny synthetic root.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SPEC: &str = "spec: [\"docs/design/03-effects-and-lowering.md#3.1\"]";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create dir");
+    for entry in std::fs::read_dir(from).expect("read dir").flatten() {
+        let dest = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), &dest).expect("copy file");
+        }
+    }
+}
+
+/// A scratch root with the repository's docs and stdlib, and no cases.
+struct Root(PathBuf);
+
+impl Root {
+    fn new(name: &str) -> Root {
+        let dir = repo_root()
+            .join("target")
+            .join("baseline-gate")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&repo_root().join("docs"), &dir.join("docs"));
+        copy_dir(&repo_root().join("stdlib"), &dir.join("stdlib"));
+        Root(dir)
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(path, text).expect("write file");
+    }
+
+    fn ok_case(&self, rel: &str) {
+        self.write(
+            rel,
+            &format!("---\n{SPEC}\nexpect: \"ok\"\n---\nfn main() {{ }}\n"),
+        );
+    }
+
+    /// An `expect: "ok"` case that does not typecheck.
+    fn broken_case(&self, rel: &str) {
+        self.write(
+            rel,
+            &format!("---\n{SPEC}\nexpect: \"ok\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"),
+        );
+    }
+
+    fn reject_case(&self, rel: &str, counterpart: &str) {
+        self.write(
+            rel,
+            &format!(
+                "---\n{SPEC}\nexpect: \"reject\"\ncounterpart: \"{counterpart}\"\nphase: \"typecheck\"\nmessage: \"\"\n---\nfn main() {{ let x: i32 = \"s\"; }}\n"
+            ),
+        );
+    }
+
+    fn baseline(&self, text: &str) {
+        self.write("tests/baseline/honk0.txt", text);
+    }
+
+    fn run(&self, flags: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_honk0"))
+            .arg("test")
+            .args(flags)
+            .arg("--root")
+            .arg(&self.0)
+            .output()
+            .expect("run honk0 test")
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn listed_failure_is_tolerated_and_unlisted_fails() {
+    let root = Root::new("tolerate");
+    root.ok_case("tests/good.honk");
+    root.broken_case("tests/bad.honk");
+
+    let out = root.run(&[]);
+    assert!(!out.status.success(), "unlisted failure must fail");
+    assert!(stderr(&out).contains("FAIL: "), "{}", stderr(&out));
+
+    root.baseline("# known\n\ntests/bad.honk\n");
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("KNOWN: tests/bad.honk: "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("1 known failure, "),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn listed_case_that_passes_fails_a_full_run_only() {
+    let root = Root::new("ratchet");
+    root.ok_case("tests/good.honk");
+    root.baseline("tests/good.honk\n");
+
+    let out = root.run(&[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "FAIL: tests/good.honk: listed in tests/baseline/honk0.txt but passes; remove the entry"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let out = root.run(&["--typecheck"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = root.run(&["--parse"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn bad_entries_fail_every_mode() {
+    let root = Root::new("entries");
+    root.ok_case("tests/good.honk");
+    for (text, want) in [
+        ("tests/missing.honk\n", "is not a suite root that exists"),
+        ("tests/good.honk\ntests/good.honk\n", "duplicate entry"),
+        ("native:tests/good.honk\n", "malformed entry"),
+        ("tests/good.honk extra\n", "malformed entry"),
+    ] {
+        root.baseline(text);
+        for flags in [&[][..], &["--typecheck"], &["--parse"], &["--native"]] {
+            let out = root.run(flags);
+            assert!(!out.status.success(), "{text:?} {flags:?}");
+            assert!(stderr(&out).contains(want), "{text:?}: {}", stderr(&out));
+        }
+    }
+}
+
+#[test]
+fn native_entries_apply_only_to_native_runs() {
+    let root = Root::new("native");
+    root.ok_case("tests/good.honk");
+    root.baseline("native: tests/good.honk\n");
+
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = root.run(&["--native"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("tests/good.honk: listed in tests/baseline/honk0.txt but passes"),
+        "{}",
+        stderr(&out)
+    );
+
+    root.broken_case("tests/good.honk");
+    let out = root.run(&["--native"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("KNOWN: tests/good.honk: "));
+    let out = root.run(&[]);
+    assert!(!out.status.success(), "the JIT run ignores native: entries");
+}
+
+#[test]
+fn counterparts_must_be_compiling_suite_roots() {
+    let root = Root::new("counterpart");
+    root.ok_case("tests/good.honk");
+    root.reject_case("tests/rejects.honk", "tests/good.honk");
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    root.reject_case("tests/rejects.honk", "tests/nowhere.honk");
+    for flags in [&[][..], &["--typecheck"], &["--parse"]] {
+        let out = root.run(flags);
+        assert!(!out.status.success(), "{flags:?}");
+        assert!(
+            stderr(&out).contains("counterpart `tests/nowhere.honk` is not an existing suite root"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    root.reject_case("tests/rejects.honk", "tests/other_reject.honk");
+    root.reject_case("tests/other_reject.honk", "tests/good.honk");
+    let out = root.run(&["--typecheck"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("must have `expect: \"ok\"`"));
+
+    root.reject_case("tests/rejects.honk", "tests/good.honk");
+    root.baseline("tests/good.honk\n");
+    root.broken_case("tests/good.honk");
+    let out = root.run(&["--typecheck"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("is a baselined case"),
+        "{}",
+        stderr(&out)
+    );
+}

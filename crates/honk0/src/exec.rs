@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ast::Ast;
+use crate::baseline::{Failure, SuiteStats};
 use crate::codegen::CodeGen;
 use crate::dump::dump_ast;
 use crate::frontmatter::{Frontmatter, split_frontmatter};
 use crate::jit::{execute_jit_shard, run_command_bounded, run_jit};
 use crate::loader::parse_program;
-use crate::runner::{check_file, collect_suite_files, verify_source_typecheck};
+use crate::runner::{check_file, collect_suite_files, load_rules, verify_source_typecheck};
 use crate::runtime::{runtime_file_text, runtime_version};
 use crate::toolchain::{
     Toolchain, assemble_c, assemble_jit_c, compile_c_executable, compile_c_programs,
@@ -469,8 +470,9 @@ pub fn run_full_suite(
     stdlib_dirs: &[PathBuf],
     admit: bool,
     native: bool,
-) -> Result<(usize, usize, usize), Vec<String>> {
+) -> Result<SuiteStats, Vec<String>> {
     let files = collect_suite_files(repo_root);
+    let (baseline, mut failures) = load_rules(repo_root, native, &files)?;
     let front_results: Vec<Result<(bool, Vec<ExecJob>), String>> = files
         .par_iter()
         .map(|path| {
@@ -497,9 +499,8 @@ pub fn run_full_suite(
     let mut reject_verified = 0;
     let mut jit_jobs = Vec::new();
     let mut native_jobs = Vec::new();
-    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
 
-    for res in front_results {
+    for (path, res) in files.iter().zip(front_results) {
         total_checked += 1;
         match res {
             Ok((is_reject, file_jobs)) => {
@@ -514,11 +515,11 @@ pub fn run_full_suite(
                     }
                 }
             }
-            Err(e) => failures.push(e),
+            Err(e) => failures.push(Failure::new(path, e)),
         }
     }
-    if !failures.is_empty() {
-        return Err(failures);
+    if baseline.has_unlisted(&failures) {
+        return Err(baseline.settle(failures, false).err().unwrap_or_default());
     }
 
     let cache_dir = repo_root.join("target").join("honk0-cache");
@@ -554,10 +555,10 @@ pub fn run_full_suite(
                     .collect::<Vec<_>>()
             })
             .collect();
-        for res in jit_results {
+        for (job, res) in jit_jobs.iter().zip(jit_results) {
             executed += 1;
             if let Err(e) = res {
-                failures.push(e);
+                failures.push(Failure::new(&job.path, e));
             }
         }
     }
@@ -570,17 +571,19 @@ pub fn run_full_suite(
             .par_iter()
             .flat_map(|chunk| execute_chunk(chunk, tc, &rt_obj, &cache_dir, repo_root))
             .collect();
-        for res in native_results {
+        for (job, res) in native_jobs.iter().zip(native_results) {
             executed += 1;
             if let Err(e) = res {
-                failures.push(e);
+                failures.push(Failure::new(&job.path, e));
             }
         }
     }
 
-    if failures.is_empty() {
-        Ok((total_checked, reject_verified, executed))
-    } else {
-        Err(failures)
-    }
+    let known = baseline.settle(failures, true)?;
+    Ok(SuiteStats {
+        total: total_checked,
+        rejected: reject_verified,
+        executed,
+        known,
+    })
 }

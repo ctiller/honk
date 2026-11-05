@@ -15,12 +15,15 @@ fn repo_root() -> PathBuf {
 fn verify_entire_parse_suite_and_stdlib() {
     let root = repo_root();
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
-    let (total, rejected) = run_parse_suite(&root, &dirs)
+    let stats = run_parse_suite(&root, &dirs)
         .unwrap_or_else(|errs| panic!("parse suite failed:\n{}", errs.join("\n")));
     let (files, parse_rejects) = count_honk_files(&root);
-    assert_eq!(total, files, "the parse suite must visit every .honk file");
     assert_eq!(
-        rejected, parse_rejects,
+        stats.total, files,
+        "the parse suite must visit every .honk file"
+    );
+    assert_eq!(
+        stats.rejected, parse_rejects,
         "every phase: \"parse\" rejection test must be matched"
     );
 }

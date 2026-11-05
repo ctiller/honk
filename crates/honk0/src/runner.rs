@@ -2,6 +2,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 use crate::ast::Ast;
+use crate::baseline::{Baseline, Failure, SuiteStats};
 use crate::frontmatter::{Frontmatter, split_frontmatter};
 use crate::loader::parse_program;
 
@@ -286,41 +287,58 @@ pub fn collect_suite_files(repo_root: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The baseline for a run, and the rule failures every mode reports
+/// (spec links, counterparts).
+pub fn load_rules(
+    repo_root: &Path,
+    native: bool,
+    files: &[PathBuf],
+) -> Result<(Baseline, Vec<Failure>), Vec<String>> {
+    let suite = collect_suite_files(repo_root);
+    let baseline = Baseline::load(repo_root, native, &suite)?;
+    let mut failures = crate::spec_links::check_spec_links(repo_root, files);
+    failures.extend(crate::counterpart::check_counterparts(
+        repo_root, &suite, &baseline,
+    ));
+    Ok((baseline, failures))
+}
+
+/// Folds per-file results (in `files` order) into failures and counts.
+fn tally(
+    files: &[PathBuf],
+    results: Vec<Result<bool, String>>,
+    failures: &mut Vec<Failure>,
+) -> (usize, usize) {
+    let mut rejected = 0;
+    for (path, res) in files.iter().zip(results) {
+        match res {
+            Ok(true) => rejected += 1,
+            Ok(false) => {}
+            Err(e) => failures.push(Failure::new(path, e)),
+        }
+    }
+    (files.len(), rejected)
+}
+
 pub fn run_typecheck_suite(
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
     admit: bool,
-) -> Result<(usize, usize), Vec<String>> {
+) -> Result<SuiteStats, Vec<String>> {
     let files = collect_suite_files(repo_root);
-
+    let (baseline, mut failures) = load_rules(repo_root, false, &files)?;
     let results: Vec<Result<bool, String>> = files
         .par_iter()
         .map(|path| verify_test_file_typecheck(path, repo_root, stdlib_dirs, admit))
         .collect();
-
-    let mut total_checked = 0;
-    let mut reject_verified = 0;
-    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
-
-    for res in results {
-        total_checked += 1;
-        match res {
-            Ok(is_reject) => {
-                if is_reject {
-                    reject_verified += 1;
-                }
-            }
-            Err(e) => {
-                failures.push(e);
-            }
-        }
-    }
-
-    if failures.is_empty() {
-        Ok((total_checked, reject_verified))
-    } else {
-        Err(failures)
-    }
+    let (total, rejected) = tally(&files, results, &mut failures);
+    let known = baseline.settle(failures, false)?;
+    Ok(SuiteStats {
+        total,
+        rejected,
+        executed: 0,
+        known,
+    })
 }
 
 pub fn verify_test_file_parse(
@@ -420,11 +438,12 @@ pub fn verify_source_parse(
 pub fn run_parse_suite(
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-) -> Result<(usize, usize), Vec<String>> {
+) -> Result<SuiteStats, Vec<String>> {
     let mut files = Vec::new();
     collect_honk_files(&repo_root.join("tests"), &mut files);
     collect_honk_files(&repo_root.join("stdlib"), &mut files);
     files.sort();
+    let (baseline, mut failures) = load_rules(repo_root, false, &files)?;
 
     let results: Vec<Result<bool, String>> = files
         .par_iter()
@@ -440,31 +459,16 @@ pub fn run_parse_suite(
             let is_parse_reject =
                 fm.expect.as_deref() == Some("reject") && fm.phase.as_deref() == Some("parse");
 
-            verify_test_file_parse(path, repo_root, stdlib_dirs).map(|()| is_parse_reject)
+            verify_source_parse(path, &src, repo_root, stdlib_dirs).map(|()| is_parse_reject)
         })
         .collect();
 
-    let mut total_checked = 0;
-    let mut parse_reject_verified = 0;
-    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
-
-    for res in results {
-        total_checked += 1;
-        match res {
-            Ok(is_reject) => {
-                if is_reject {
-                    parse_reject_verified += 1;
-                }
-            }
-            Err(e) => {
-                failures.push(e);
-            }
-        }
-    }
-
-    if failures.is_empty() {
-        Ok((total_checked, parse_reject_verified))
-    } else {
-        Err(failures)
-    }
+    let (total, rejected) = tally(&files, results, &mut failures);
+    let known = baseline.settle(failures, false)?;
+    Ok(SuiteStats {
+        total,
+        rejected,
+        executed: 0,
+        known,
+    })
 }

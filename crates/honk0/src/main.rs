@@ -187,59 +187,47 @@ fn main() -> ExitCode {
             root,
         } => {
             let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            if parse {
-                match run_parse_suite(&root, &dirs) {
-                    Ok((total, rejected)) => {
-                        println!(
-                            "honk0 test --parse: {total} files verified ({rejected} parse-rejection tests matched)"
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    Err(failures) => {
-                        for f in &failures {
-                            eprintln!("FAIL: {f}");
-                        }
-                        eprintln!("honk0 test --parse: {} failure(s)", failures.len());
-                        ExitCode::from(1)
-                    }
-                }
+            let (name, res) = if parse {
+                ("honk0 test --parse", run_parse_suite(&root, &dirs))
             } else if typecheck {
-                match run_typecheck_suite(&root, &dirs, admit) {
-                    Ok((total, rejected)) => {
-                        println!(
-                            "honk0 test --typecheck: {total} files verified ({rejected} rejection tests matched)"
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    Err(failures) => {
-                        for f in &failures {
-                            eprintln!("FAIL: {f}");
-                        }
-                        eprintln!("honk0 test --typecheck: {} failure(s)", failures.len());
-                        ExitCode::from(1)
-                    }
-                }
+                (
+                    "honk0 test --typecheck",
+                    run_typecheck_suite(&root, &dirs, admit),
+                )
             } else {
-                match run_full_suite(&root, &dirs, admit, native) {
-                    Ok((total, rejected, executed)) => {
-                        println!(
-                            "honk0 test: {total} files verified ({rejected} rejection tests matched, {executed} programs executed)"
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    Err(failures) => {
-                        for f in &failures {
-                            for (i, line) in f.lines().enumerate() {
-                                if i == 0 {
-                                    eprintln!("FAIL: {line}");
-                                } else {
-                                    eprintln!("  {line}");
-                                }
+                ("honk0 test", run_full_suite(&root, &dirs, admit, native))
+            };
+            match res {
+                Ok(st) => {
+                    let detail = if parse {
+                        format!("{} parse-rejection tests matched", st.rejected)
+                    } else if typecheck {
+                        format!("{} rejection tests matched", st.rejected)
+                    } else {
+                        format!(
+                            "{} rejection tests matched, {} programs executed",
+                            st.rejected, st.executed
+                        )
+                    };
+                    println!(
+                        "{name}: {} files verified ({detail}, {})",
+                        st.total,
+                        st.tail()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(failures) => {
+                    for f in &failures {
+                        for (i, line) in f.lines().enumerate() {
+                            if i == 0 {
+                                eprintln!("FAIL: {line}");
+                            } else {
+                                eprintln!("  {line}");
                             }
                         }
-                        eprintln!("honk0 test: {} failure(s)", failures.len());
-                        ExitCode::from(1)
                     }
+                    eprintln!("{name}: {} failure(s)", failures.len());
+                    ExitCode::from(1)
                 }
             }
         }

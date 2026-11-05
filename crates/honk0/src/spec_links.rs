@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use rayon::prelude::*;
 
+use crate::baseline::Failure;
 use crate::frontmatter::split_frontmatter;
 
 /// The section numbers (`7.1`, `3.10`, `14`) a design document's headings declare.
@@ -25,7 +26,7 @@ fn check_one(
     path: &Path,
     repo_root: &Path,
     docs: &Mutex<HashMap<String, Option<Vec<String>>>>,
-) -> Vec<String> {
+) -> Vec<Failure> {
     let Ok(src) = std::fs::read_to_string(path) else {
         return Vec::new(); // the suite itself reports unreadable files
     };
@@ -75,11 +76,11 @@ fn check_one(
             Some(_) => {}
         }
     }
-    errs
+    errs.into_iter().map(|m| Failure::new(path, m)).collect()
 }
 
 /// The spec-link failures across a suite's files.
-pub fn check_spec_links(repo_root: &Path, files: &[PathBuf]) -> Vec<String> {
+pub fn check_spec_links(repo_root: &Path, files: &[PathBuf]) -> Vec<Failure> {
     let docs = Mutex::new(HashMap::new());
     files
         .par_iter()
