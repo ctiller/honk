@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{Ast, Field, GenericParam, Import, Param, TypeId};
+use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct, TypeId};
 use crate::diag::{Diagnostic, Line};
 use crate::lexer::Lexer;
 use crate::token::TType;
@@ -32,6 +32,7 @@ pub struct Parser<'a, 'b> {
     pub bail_out: bool,
     pub imports: Vec<Import>,
     pub local_import_aliases: HashMap<String, String>,
+    pub file_verified: Vec<String>,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -54,6 +55,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             bail_out: false,
             imports: Vec::new(),
             local_import_aliases: HashMap::new(),
+            file_verified: Vec::new(),
         }
     }
 
@@ -540,7 +542,10 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_field_list(&mut self, context: &str) -> Vec<Field> {
         let mut fields = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-            if self.is_contextual("discharge") {
+            if self.is_contextual("discharge")
+                || self.is_contextual("invariant")
+                || self.lex.token == TType::DotDot
+            {
                 break;
             }
             let pos_before = self.lex.tok_pos;
@@ -560,6 +565,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     ty: None,
                     default_val: None,
                     is_const: false,
+                    is_spec: false,
                     is_pad: true,
                     pad_size,
                     line: fline,
@@ -568,7 +574,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 let constq = self.lex.token == TType::Const;
                 let letq = self.lex.token == TType::Let;
-                if constq || letq {
+                let is_spec = self.is_contextual("spec");
+                if constq || letq || is_spec {
                     self.advance();
                 }
                 let fline = self.loc();
@@ -592,6 +599,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     ty: Some(fty),
                     default_val,
                     is_const: constq || letq,
+                    is_spec,
                     is_pad: false,
                     pad_size: -1,
                     line: fline,
@@ -608,5 +616,121 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         fields
+    }
+
+    pub fn finish_struct_decl(&mut self, st_in: SStruct, name_loc: Line, is_local: bool) -> NodeId {
+        let SStruct {
+            name,
+            ns,
+            qname,
+            is_root,
+            is_tracked,
+            is_open,
+            generics,
+            fields,
+            invariants,
+            discharge_req,
+            line,
+            end,
+            doc,
+            ..
+        } = st_in;
+        if let Some(existing_id) = self
+            .ast
+            .find_ns(&ns)
+            .and_then(|t| t.struct_map.get(&name).copied())
+        {
+            let ex_open = self.ast.structs[existing_id].is_open;
+            if ex_open || is_open {
+                let (open_fields, concrete_fields, concrete_line) = if ex_open && !is_open {
+                    (
+                        self.ast.structs[existing_id].fields.clone(),
+                        fields.clone(),
+                        line,
+                    )
+                } else {
+                    (
+                        fields.clone(),
+                        self.ast.structs[existing_id].fields.clone(),
+                        self.ast.structs[existing_id].line,
+                    )
+                };
+                if ex_open != is_open {
+                    for df in &open_fields {
+                        if !df.is_pad
+                            && !df.is_spec
+                            && !concrete_fields
+                                .iter()
+                                .any(|cf| !cf.is_pad && cf.name == df.name)
+                        {
+                            self.fail_at(
+                                concrete_line,
+                                format!("struct {name} is missing demanded field '{}'", df.name),
+                            );
+                        }
+                    }
+                }
+                let st = &mut self.ast.structs[existing_id];
+                if ex_open && !is_open {
+                    let mut merged = fields;
+                    for df in &st.fields {
+                        if df.is_spec && !merged.iter().any(|f| f.name == df.name) {
+                            merged.push(df.clone());
+                        }
+                    }
+                    st.fields = merged;
+                    st.is_open = false;
+                    st.is_root |= is_root;
+                    st.is_tracked |= is_tracked;
+                    st.invariants.extend(invariants);
+                    if st.discharge_req.is_none() {
+                        st.discharge_req = discharge_req;
+                    }
+                    st.line = line;
+                    st.end = end;
+                } else {
+                    for df in fields {
+                        if !st.fields.iter().any(|f| f.name == df.name) {
+                            st.fields.push(df);
+                        }
+                    }
+                    st.invariants.extend(invariants);
+                    if st.discharge_req.is_none() {
+                        st.discharge_req = discharge_req;
+                    }
+                }
+                let node_id = self.ast.new_node(NodeKind::StructDecl(existing_id), line);
+                return self.ast.finish(node_id, end);
+            }
+        }
+
+        self.check_not_redeclared(&ns, &name, "type", name_loc);
+        let struct_id = self.ast.structs.len();
+        self.ast.structs.push(SStruct {
+            name: name.clone(),
+            ns: ns.clone(),
+            qname,
+            is_root,
+            is_tracked,
+            is_open,
+            generics,
+            fields,
+            invariants,
+            discharge_req,
+            broken: false,
+            unknown: false,
+            insts: Vec::new(),
+            line,
+            end,
+            doc,
+        });
+        self.ast.ns_mut(&ns).struct_map.insert(name, struct_id);
+
+        let node_id = self.ast.new_node(NodeKind::StructDecl(struct_id), line);
+        self.ast.finish(node_id, end);
+        if !is_local {
+            self.ast.topdecls.push(node_id);
+        }
+        node_id
     }
 }

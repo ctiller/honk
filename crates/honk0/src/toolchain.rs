@@ -382,7 +382,10 @@ fn describe_toolchain(name: &str, cc: &str, env_overrides: HashMap<String, Strin
     let desc = format!("{name} {version}");
     let id = format!(
         "{name}-{version}-{}",
-        fnv1a_hex8(&format!("{cc}|{style}|/we4717|{}", CC_STRICT.join(" ")))
+        fnv1a_hex8(&format!(
+            "{cc}|{style}|/Ob0|/we4717|{}",
+            CC_STRICT.join(" ")
+        ))
     );
     Toolchain {
         name: name.to_string(),
@@ -455,7 +458,7 @@ pub fn compile_c_executable(
     let mut cmd = Command::new(&tc.cc);
     cmd.envs(&tc.env_overrides);
     if tc.style == "msvc" {
-        cmd.args(["/nologo", "/O1", "/we4717"])
+        cmd.args(["/nologo", "/O1", "/Ob0", "/we4717"])
             .arg(format!("/Fe:{}", exe_path.display()))
             .arg(format!("/Fo:{}\\", build_dir.display()))
             .arg(c_path);
@@ -576,7 +579,7 @@ fn build_batch(
     let mut cmd = Command::new(&tc.cc);
     cmd.envs(&tc.env_overrides);
     if tc.style == "msvc" {
-        cmd.args(["/nologo", "/O1", "/w", "/we4717", "/MP"])
+        cmd.args(["/nologo", "/O1", "/Ob0", "/w", "/we4717", "/MP"])
             .arg(format!("/Fe:{}", tmp_exe.display()))
             .arg(format!("/Fo:{}\\", build_dir.display()));
         for u in &unit_paths {

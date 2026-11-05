@@ -60,7 +60,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.finish(id, self.prev_loc())
             }
             TType::LCurly => {
-                let b = self.parse_block_expr();
+                let mut b = self.parse_block_expr();
+                if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                    let by_line = self.loc();
+                    self.advance();
+                    let by_block = self.parse_block_expr();
+                    b = self
+                        .ast
+                        .new_node(NodeKind::ProofBy { expr: b, by_block }, by_line);
+                    b = self.ast.finish(b, self.prev_loc());
+                }
                 if self.stmt_level {
                     self.stmt_ended = true;
                 }
