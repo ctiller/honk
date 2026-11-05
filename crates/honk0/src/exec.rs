@@ -387,6 +387,16 @@ fn verify_job_output(
             }
         }
     }
+    if let Some(wrong_err) = &job.fm.wrong_stderr {
+        let mut markers = wrong_err.lines().map(str::trim).filter(|l| !l.is_empty());
+        if markers.clone().next().is_some() && markers.all(|m| stderr.contains(m)) {
+            return Err(format!(
+                "{}: matched negative oracle wrong_stderr\n--- got stderr:\n{}",
+                job.label,
+                preview_text(&stderr)
+            ));
+        }
+    }
     if let Some(want_out) = &job.fm.stdout {
         let want = want_out.trim_end_matches('\n');
         let got = stdout.trim_end_matches('\n');

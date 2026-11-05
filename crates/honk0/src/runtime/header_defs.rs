@@ -372,9 +372,9 @@ static GS_UNUSED uint64_t gs_bytemask(int64_t k) {
    on the length; as the C library's memcpy, it takes runs that do not
    overlap. */
 static GS_UNUSED void gs_memcpy(void *dst, const void *src, size_t n) {
-    /* Every size fits in 48 bits (§10.4); saying so keeps a C compiler that
-       lost a length's sign through inlining from reading it as huge. */
-    n &= ((size_t)1 << 48) - 1;
+    /* No size exceeds 2^48 (§10.4); saying so keeps a C compiler that lost a
+       length's sign through inlining from reading it as huge. */
+    n &= ((size_t)1 << 49) - 1;
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (n <= 16) {
