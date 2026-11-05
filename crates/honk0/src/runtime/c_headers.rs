@@ -1,0 +1,127 @@
+pub const GOOSE_H: &str = r#####"
+/* goose.h -- for C compiled on its own, a package's or a program's sidecar
+   C (docs/packages.md): the Goose values an extern fn hands it that C
+   cannot spell from the layouts alone (spec §7.10, C.2). A `T[>..]&`
+   parameter arrives as a gs_rref, the resizable's header and its data
+   stack. C may write its elements and append whole ones at the stack's
+   top, moving the top and the header's count together, as gs_bld_append
+   does for the bytes of a `u8[>..]&`; nothing else of it is C's to touch.
+
+   The compiler writes this header beside every native part it builds and
+   puts it on that part's include path, `#include "goose.h"`, and builds
+   the part again whenever the header changes. The generated program
+   defines all of it itself (runtime.h, runtime_ext.h), and GOOSE_H with
+   it, so an --include header may include this one too. */
+
+#ifndef GOOSE_H
+#define GOOSE_H
+
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t *top;
+} gs_stack;
+
+#pragma pack(push, 1)
+typedef struct { uint8_t *base; int64_t len; } gs_rhdr;
+typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;
+#pragma pack(pop)
+
+/* Appends n bytes to the u8[>..] a builder reference points at: the
+   resizable's elements top its stack, so the bytes go at the stack top and
+   the header's count grows. */
+static inline void gs_bld_append(gs_rref b, const void *p, int64_t n) {
+    if (n <= 0) return;
+    memcpy(b.stk->top, p, (size_t)n);
+    b.stk->top += n;
+    b.hdr->len += n;
+}
+
+#endif
+"#####;
+
+pub const JIT_C_H: &str = r#####"
+/* The C surface used by generated code in the embedded JIT. Platform types
+   and implementation headers belong to the runtime built into Goose. The
+   integer and pointer types follow TinyCC's target definitions. */
+#ifndef GOOSE_JIT_C_H
+#define GOOSE_JIT_C_H
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef unsigned __INT64_TYPE__ uint64_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+typedef __INTPTR_TYPE__ intptr_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+#define NULL ((void *)0)
+#define INT8_MIN (-128)
+#define INT8_MAX 127
+#define UINT8_MAX 255
+#define INT16_MIN (-32768)
+#define INT16_MAX 32767
+#define UINT16_MAX 65535
+#define INT32_MIN (-2147483647 - 1)
+#define INT32_MAX 2147483647
+#define UINT32_MAX 4294967295U
+#define INT64_MIN (-9223372036854775807LL - 1)
+#define INT64_MAX 9223372036854775807LL
+#define UINT64_MAX 18446744073709551615ULL
+#define INFINITY (1.0F / 0.0F)
+#define NAN (0.0F / 0.0F)
+
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
+size_t strlen(const char *);
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void *realloc(void *, size_t);
+void free(void *);
+int abs(int);
+
+#define GS_JIT_MATH1(fn) double fn(double); float fn##f(float);
+#define GS_JIT_MATH2(fn) double fn(double, double); float fn##f(float, float);
+GS_JIT_MATH1(sqrt)
+GS_JIT_MATH1(sin)
+GS_JIT_MATH1(cos)
+GS_JIT_MATH1(tan)
+GS_JIT_MATH1(asin)
+GS_JIT_MATH1(acos)
+GS_JIT_MATH1(atan)
+GS_JIT_MATH1(exp)
+GS_JIT_MATH1(log)
+GS_JIT_MATH1(log2)
+GS_JIT_MATH1(log10)
+GS_JIT_MATH1(floor)
+GS_JIT_MATH1(ceil)
+GS_JIT_MATH1(round)
+GS_JIT_MATH1(trunc)
+GS_JIT_MATH1(fabs)
+GS_JIT_MATH2(atan2)
+GS_JIT_MATH2(pow)
+GS_JIT_MATH2(fmod)
+GS_JIT_MATH1(cbrt)
+GS_JIT_MATH2(hypot)
+GS_JIT_MATH1(exp2)
+GS_JIT_MATH1(expm1)
+GS_JIT_MATH1(log1p)
+GS_JIT_MATH1(sinh)
+GS_JIT_MATH1(cosh)
+GS_JIT_MATH1(tanh)
+GS_JIT_MATH2(copysign)
+double ldexp(double, int);
+float ldexpf(float, int);
+double frexp(double, int *);
+float frexpf(float, int *);
+#undef GS_JIT_MATH1
+#undef GS_JIT_MATH2
+#endif
+"#####;
