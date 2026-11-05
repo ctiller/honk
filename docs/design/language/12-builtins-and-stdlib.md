@@ -11,6 +11,7 @@ The language defines the following built-in functions:
 | `format` | `format(out, a, b, ...)` | Appends formatted argument text to `out`, any growable `u8` array (§3.7). |
 | `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
 | `abort` | `abort(msg: const u8[:])` | Prints diagnostic message and terminates execution without unwinding (§9.3). |
+| `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Check` does (§9.3). |
 | `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |
 | `copy` | `copy(x: T) -> T` | Produces an independent value copy of `x` (§4.1). |
 | `default` | `default<T>() -> T` | Returns the default value of fixed type `T`, applying declared field defaults recursively (§4.2). |
