@@ -102,6 +102,12 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("gs_abort_msg({x}.data, {x}.len, {args});"));
                 vec![]
             }
+            BuiltinKind::NativeStackOverflowAbort => {
+                self.l(
+                    "gs_abort_msg((const uint8_t *)\"native call stack overflow\", 26, NULL, 0);",
+                );
+                vec![]
+            }
             BuiltinKind::Exit => {
                 let x = self.gen_x(an[0]);
                 self.l(format!("gs_exit({x});"));

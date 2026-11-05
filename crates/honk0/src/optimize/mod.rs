@@ -95,7 +95,9 @@ impl<'a> Optimizer<'a> {
         match &ast.nodes[st].kind {
             NodeKind::Return { .. } | NodeKind::Break(_) | NodeKind::Continue => true,
             NodeKind::Call { .. } => ast.nodes[st].call_info.as_ref().is_some_and(|ci| {
-                ci.builtin == BuiltinKind::Abort as i32 || ci.builtin == BuiltinKind::Exit as i32
+                ci.builtin == BuiltinKind::Abort as i32
+                    || ci.builtin == BuiltinKind::Exit as i32
+                    || ci.builtin == BuiltinKind::NativeStackOverflowAbort as i32
             }),
             _ => false,
         }

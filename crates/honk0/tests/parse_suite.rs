@@ -17,8 +17,38 @@ fn verify_entire_parse_suite_and_stdlib() {
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
     let (total, rejected) = run_parse_suite(&root, &dirs)
         .unwrap_or_else(|errs| panic!("parse suite failed:\n{}", errs.join("\n")));
-    assert_eq!(total, 2615, "expected 2595 test files + 20 stdlib files");
-    assert_eq!(rejected, 66, "expected 66 phase: \"parse\" rejection tests");
+    let (files, parse_rejects) = count_honk_files(&root);
+    assert_eq!(total, files, "the parse suite must visit every .honk file");
+    assert_eq!(
+        rejected, parse_rejects,
+        "every phase: \"parse\" rejection test must be matched"
+    );
+}
+
+/// The `.honk` files under `tests/` and `stdlib/`, and how many of them are
+/// parse-phase rejection tests, counted independently of the runner.
+fn count_honk_files(root: &Path) -> (usize, usize) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "honk") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&root.join("tests"), &mut files);
+    walk(&root.join("stdlib"), &mut files);
+    let rejects = files
+        .iter()
+        .filter(|p| {
+            let src = std::fs::read_to_string(p).unwrap_or_default();
+            src.contains("expect: \"reject\"") && src.contains("phase: \"parse\"")
+        })
+        .count();
+    (files.len(), rejects)
 }
 
 #[test]
