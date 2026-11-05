@@ -458,6 +458,7 @@ pub fn run_full_suite(
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
     admit: bool,
+    native: bool,
 ) -> Result<(usize, usize, usize), Vec<String>> {
     let files = collect_suite_files(repo_root);
     let front_results: Vec<Result<(bool, Vec<ExecJob>), String>> = files
@@ -486,7 +487,7 @@ pub fn run_full_suite(
     let mut reject_verified = 0;
     let mut jit_jobs = Vec::new();
     let mut native_jobs = Vec::new();
-    let mut failures = Vec::new();
+    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
 
     for res in front_results {
         total_checked += 1;
@@ -496,7 +497,7 @@ pub fn run_full_suite(
                     reject_verified += 1;
                 }
                 for job in file_jobs {
-                    if job.jit_c_src.is_some() {
+                    if job.jit_c_src.is_some() && !native {
                         jit_jobs.push(job);
                     } else {
                         native_jobs.push(job);

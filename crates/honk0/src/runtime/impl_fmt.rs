@@ -1,5 +1,5 @@
 pub const RUNTIME_IMPL_FMT: &str = r#####"
-static void gs_sp_near(gs_sppath *p, gs_sppath *q, int64_t idx, int64_t end, gs_spnear *s) {
+static GS_UNUSED void gs_sp_near(gs_sppath *p, gs_sppath *q, int64_t idx, int64_t end, gs_spnear *s) {
     int64_t l;
     s->k = gs_sp_find(p, idx);
     s->lf = GS_SPLEAF(p, p->node[p->h]);
@@ -30,7 +30,7 @@ static void gs_sp_near(gs_sppath *p, gs_sppath *q, int64_t idx, int64_t end, gs_
 
 /* [idx, idx + cnt) back on the freelist beside the spans gs_sp_near found
    around it, merged with the ones it touches. */
-static void gs_sp_release(gs_sppath *p, gs_spnear *s, int64_t idx, int64_t cnt) {
+static GS_UNUSED void gs_sp_release(gs_sppath *p, gs_spnear *s, int64_t idx, int64_t cnt) {
     gs_spleaf *lf = s->lf, *nl = s->nl;
     int64_t k = s->k, nk = s->nk;
     int prev = k >= 0 && lf->idx[k] + lf->cnt[k] == idx;
@@ -139,7 +139,7 @@ typedef struct {
 } GS_MAY_ALIAS gs_byteset;
 #pragma pack(pop)
 
-static int64_t gs_scan_any_bytes(const uint8_t *p, int64_t n, const gs_byteset *s) {
+static GS_UNUSED int64_t gs_scan_any_bytes(const uint8_t *p, int64_t n, const gs_byteset *s) {
     if (s->kind == 1 && !s->invert) {
         const uint8_t *q = (const uint8_t *)memchr(p, s->bytes[0], (size_t)n);
         return q ? (int64_t)(q - p) : -1;
@@ -150,7 +150,7 @@ static int64_t gs_scan_any_bytes(const uint8_t *p, int64_t n, const gs_byteset *
 }
 
 /* The first of the np positions i with p[i] in a and p[i + d] in b. */
-static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
+static GS_UNUSED int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
                                   const gs_byteset *b) {
     for (int64_t i = 0; i < np; i++)
         if (a->members[p[i]] & b->members[p[i + d]]) return i;
@@ -172,7 +172,7 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 #define gs_ctz32(x) __builtin_ctz(x)
 #else
 #define GS_SSSE3
-static int gs_ctz32(unsigned x) {
+static GS_UNUSED int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
     return (int)i;
@@ -181,7 +181,7 @@ static int gs_ctz32(unsigned x) {
 
 static int gs_cpu_ssse3;
 
-static void gs_scan_init(void) {
+static GS_UNUSED void gs_scan_init(void) {
 #ifdef _WIN32
     int r[4];
     __cpuid(r, 1);
@@ -232,7 +232,7 @@ static GS_INLINE __m128i gs_bsm_test(const gs_bsm *m, int k, __m128i x) {
 /* The same by the tables: pshufb looks up lo[x & 15] where x < 128 and
    hi[x & 15] where not (it gives 0 for an index with its top bit set), and
    the bit for x's bits 4 to 6, which the entry has or not. */
-static GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
+static GS_UNUSED GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
     __m128i lo = _mm_shuffle_epi8(m->a, x);
     __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8((char)0x80)));
     __m128i bit = _mm_shuffle_epi8(m->c, _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(7)));
@@ -282,7 +282,7 @@ static GS_INLINE int64_t gs_scan_any_k(const uint8_t *p, int64_t n, const gs_byt
     GS_ANY_LOOP(GS_TEST_S)
 }
 
-static GS_SSSE3 int64_t gs_scan_any_tables(const uint8_t *p, int64_t n, const gs_byteset *s) {
+static GS_UNUSED GS_SSSE3 int64_t gs_scan_any_tables(const uint8_t *p, int64_t n, const gs_byteset *s) {
     gs_bsm ms;
     gs_bsm_init(&ms, s, 1);
     GS_ANY_LOOP(GS_TABLES_S)
@@ -296,7 +296,7 @@ static GS_INLINE int64_t gs_scan_pair_k(const uint8_t *p, int64_t np, const gs_b
     GS_PAIR_LOOP(GS_TEST_A, GS_TEST_B)
 }
 
-static GS_SSSE3 int64_t gs_scan_pair_tables(const uint8_t *p, int64_t np, const gs_byteset *a,
+static GS_UNUSED GS_SSSE3 int64_t gs_scan_pair_tables(const uint8_t *p, int64_t np, const gs_byteset *a,
                                             int64_t d, const gs_byteset *b) {
     gs_bsm ma, mb;
     gs_bsm_init(&ma, a, 1);
@@ -305,7 +305,7 @@ static GS_SSSE3 int64_t gs_scan_pair_tables(const uint8_t *p, int64_t np, const 
 }
 
 /* A loop of its own for each kind, and for each pair of kinds, from 1 to 4. */
-static int64_t gs_scan_any_blocks(const uint8_t *p, int64_t n, const gs_byteset *s) {
+static GS_UNUSED int64_t gs_scan_any_blocks(const uint8_t *p, int64_t n, const gs_byteset *s) {
     switch (s->kind) {
         case 1: return gs_scan_any_k(p, n, s, 1);
         case 2: return gs_scan_any_k(p, n, s, 2);
@@ -317,7 +317,7 @@ static int64_t gs_scan_any_blocks(const uint8_t *p, int64_t n, const gs_byteset 
 #define GS_PAIR_CASE(ka, kb) \
     case (ka) * 4 + (kb): return gs_scan_pair_k(p, np, a, d, b, ka, kb);
 
-static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
+static GS_UNUSED int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
                                    const gs_byteset *b) {
     switch (a->kind * 4 + b->kind) {
         GS_PAIR_CASE(1, 1) GS_PAIR_CASE(1, 2) GS_PAIR_CASE(1, 3) GS_PAIR_CASE(1, 4)
@@ -329,7 +329,7 @@ static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_bytese
 }
 
 #else
-static void gs_scan_init(void) {}
+static GS_UNUSED void gs_scan_init(void) {}
 #endif
 
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
@@ -414,7 +414,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
    handling and the arguments. gs_rt_stop (runtime_threads.h) adds the
    thread programs' part; the JIT host calls this directly, since a program
    it runs may return from main with workers still running (jit_runtime.c). */
-static void gs_rt_release(void) {
+static GS_UNUSED void gs_rt_release(void) {
     gs_release_regions();
     gs_fault_uninstall();
     gs_argc = 0;
@@ -433,7 +433,7 @@ static const char gs_digit_pairs[201] =
     "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
-static int gs_fmt_digits(uint64_t v) {
+static GS_UNUSED int gs_fmt_digits(uint64_t v) {
     int n = 1;
     for (;;) {
         if (v < 10) return n;
@@ -486,7 +486,7 @@ GS_API int64_t gs_fmt_i64(uint8_t *dst, int64_t v) {
 typedef struct { int n; uint32_t d[36]; } gs_big;
 
 /* a = v << sh, for v > 0. */
-static void gs_big_set(gs_big *a, uint64_t v, int sh) {
+static GS_UNUSED void gs_big_set(gs_big *a, uint64_t v, int sh) {
     int w = sh >> 5, b = sh & 31, i;
     uint64_t lo = v << b, hi = b ? v >> (64 - b) : 0;
     for (i = 0; i < w; i++) a->d[i] = 0;
@@ -497,7 +497,7 @@ static void gs_big_set(gs_big *a, uint64_t v, int sh) {
     while (!a->d[a->n - 1]) a->n--;
 }
 
-static void gs_big_mul(gs_big *a, uint32_t m) {
+static GS_UNUSED void gs_big_mul(gs_big *a, uint32_t m) {
     uint64_t c = 0;
     for (int i = 0; i < a->n; i++) {
         c += (uint64_t)a->d[i] * m;
@@ -507,12 +507,12 @@ static void gs_big_mul(gs_big *a, uint32_t m) {
     if (c) a->d[a->n++] = (uint32_t)c;
 }
 
-static void gs_big_mul_pow10(gs_big *a, int k) {
+static GS_UNUSED void gs_big_mul_pow10(gs_big *a, int k) {
     for (; k >= 9; k -= 9) gs_big_mul(a, 1000000000u);
     for (; k > 0; k--) gs_big_mul(a, 10);
 }
 
-static int gs_big_cmp(const gs_big *a, const gs_big *b) {
+static GS_UNUSED int gs_big_cmp(const gs_big *a, const gs_big *b) {
     if (a->n != b->n) return a->n < b->n ? -1 : 1;
     for (int i = a->n - 1; i >= 0; i--)
         if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
@@ -520,7 +520,7 @@ static int gs_big_cmp(const gs_big *a, const gs_big *b) {
 }
 
 /* t = a + b */
-static void gs_big_add(gs_big *t, const gs_big *a, const gs_big *b) {
+static GS_UNUSED void gs_big_add(gs_big *t, const gs_big *a, const gs_big *b) {
     int n = a->n > b->n ? a->n : b->n;
     uint64_t c = 0;
     for (int i = 0; i < n; i++) {
@@ -533,7 +533,7 @@ static void gs_big_add(gs_big *t, const gs_big *a, const gs_big *b) {
 }
 
 /* a -= b, for a >= b. */
-static void gs_big_sub(gs_big *a, const gs_big *b) {
+static GS_UNUSED void gs_big_sub(gs_big *a, const gs_big *b) {
     uint64_t borrow = 0;
     for (int i = 0; i < a->n; i++) {
         uint64_t x = (uint64_t)a->d[i] - (i < b->n ? b->d[i] : 0) - borrow;
@@ -546,7 +546,7 @@ static void gs_big_sub(gs_big *a, const gs_big *b) {
 /* The shortest digits of f * 2^e (f > 0) as a float of `bits` significant
    bits and least exponent emin, into dig; returns their count and sets *k
    so that the value they spell is 0.d1d2... * 10^*k. */
-static int gs_float_digits(uint64_t f, int e, int bits, int emin, char *dig, int *k) {
+static GS_UNUSED int gs_float_digits(uint64_t f, int e, int bits, int emin, char *dig, int *k) {
     gs_big r, s, mp, mlo, t;
     /* Reading rounds a tie to the even significand, so the interval that
        reads back as f * 2^e includes its ends when f is even. */
@@ -615,7 +615,7 @@ static int gs_float_digits(uint64_t f, int e, int bits, int emin, char *dig, int
    significant bits and least exponent emin. The digits are laid out as C's
    %g lays them out at a precision of max(15, digits): in exponent form, with
    at least two exponent digits, below 1e-4 or from that power of ten up. */
-static int64_t gs_fmt_float(uint8_t *dst, int neg, uint64_t frac, int bexp, int bits,
+static GS_UNUSED int64_t gs_fmt_float(uint8_t *dst, int neg, uint64_t frac, int bexp, int bits,
                             int emin) {
     char dig[20], *p = (char *)dst;
     int k, n, x, i;

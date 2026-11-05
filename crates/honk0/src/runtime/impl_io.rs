@@ -8,7 +8,7 @@ pub const RUNTIME_IMPL_IO: &str = r#####"
    to give: its address space or an address-space limit exhausted, or
    strict overcommit accounting, which counts even a MAP_NORESERVE mapping.
    Commit-on-touch via overcommit; the gap at the end stays PROT_NONE. */
-static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+static GS_UNUSED uint8_t *gs_os_reserve(size_t usable, size_t size) {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS
                    #ifdef MAP_NORESERVE
@@ -28,12 +28,12 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
     return (uint8_t *)p;
 }
 
-static void gs_release_region(const gs_region *r) {
+static GS_UNUSED void gs_release_region(const gs_region *r) {
     if (munmap(r->base, r->size)) gs_panic("cannot release data stack address space");
 }
 
 /* Faults are handled as before gs_regions_init (gs_rt_stop). */
-static void gs_fault_uninstall(void) {
+static GS_UNUSED void gs_fault_uninstall(void) {
     if (gs_fault_installed & 1) sigaction(SIGSEGV, &gs_prev_segv, NULL);
     #ifdef SIGBUS
         if (gs_fault_installed & 2) sigaction(SIGBUS, &gs_prev_bus, NULL);
@@ -46,17 +46,17 @@ static void gs_fault_uninstall(void) {
 #ifndef __ATOMIC_SEQ_CST
 #define __ATOMIC_SEQ_CST 5
 #endif
-static int gs_end_first(void) {
+static GS_UNUSED int gs_end_first(void) {
     static int ended;
     return !__atomic_fetch_add(&ended, 1, __ATOMIC_SEQ_CST);
 }
-static GS_NORETURN void gs_park(void) {
+static GS_UNUSED GS_NORETURN void gs_park(void) {
     for (;;) pause();
 }
 
 #endif
 
-static GS_NORETURN void gs_end(int code) {
+static GS_UNUSED GS_NORETURN void gs_end(int code) {
 #ifdef GS_HOSTED_JIT
     gs_jit_exit(code);
 #else
@@ -202,7 +202,7 @@ typedef struct {
 #define GS_SPLEAF(p, i) ((gs_spleaf *)((p)->base + (i) * GS_SPAN_NODE))
 #define GS_SPINNER(p, i) ((gs_spinner *)((p)->base + (i) * GS_SPAN_NODE))
 
-static int64_t gs_sp_newnode(gs_sppath *p) {
+static GS_UNUSED int64_t gs_sp_newnode(gs_sppath *p) {
     int64_t i = GS_SPHEAD(p)->chain;
     if (i) {
         GS_SPHEAD(p)->chain = GS_SPLEAF(p, i)->link;
@@ -212,7 +212,7 @@ static int64_t gs_sp_newnode(gs_sppath *p) {
     return (*p->n)++;
 }
 
-static void gs_sp_dropnode(gs_sppath *p, int64_t i) {
+static GS_UNUSED void gs_sp_dropnode(gs_sppath *p, int64_t i) {
     GS_SPLEAF(p, i)->link = GS_SPHEAD(p)->chain;
     GS_SPHEAD(p)->chain = i;
 }
@@ -221,7 +221,7 @@ static void gs_sp_dropnode(gs_sppath *p, int64_t i) {
    those after s down onto it. A loop over the arrays together rather than
    a memmove of each: a node holds a few entries, and the call costs more
    than moving them. */
-static void gs_sp_open(gs_spleaf *lf, int64_t s) {
+static GS_UNUSED void gs_sp_open(gs_spleaf *lf, int64_t s) {
     int64_t j;
     for (j = lf->n; j > s; j--) {
         lf->idx[j] = lf->idx[j - 1];
@@ -230,7 +230,7 @@ static void gs_sp_open(gs_spleaf *lf, int64_t s) {
     lf->n++;
 }
 
-static void gs_sp_close(gs_spleaf *lf, int64_t s) {
+static GS_UNUSED void gs_sp_close(gs_spleaf *lf, int64_t s) {
     int64_t j;
     lf->n--;
     for (j = s; j < lf->n; j++) {
@@ -239,7 +239,7 @@ static void gs_sp_close(gs_spleaf *lf, int64_t s) {
     }
 }
 
-static void gs_sp_openin(gs_spinner *in, int64_t s) {
+static GS_UNUSED void gs_sp_openin(gs_spinner *in, int64_t s) {
     int64_t j;
     for (j = in->n; j > s; j--) {
         in->key[j] = in->key[j - 1];
@@ -249,7 +249,7 @@ static void gs_sp_openin(gs_spinner *in, int64_t s) {
     in->n++;
 }
 
-static void gs_sp_closein(gs_spinner *in, int64_t s) {
+static GS_UNUSED void gs_sp_closein(gs_spinner *in, int64_t s) {
     int64_t j;
     in->n--;
     for (j = s; j < in->n; j++) {
@@ -260,7 +260,7 @@ static void gs_sp_closein(gs_spinner *in, int64_t s) {
 }
 
 /* The largest of the w counts at v, or `stop` as soon as one reaches it. */
-static int64_t gs_sp_most(const int64_t *v, int64_t w, int64_t stop) {
+static GS_UNUSED int64_t gs_sp_most(const int64_t *v, int64_t w, int64_t stop) {
     int64_t m = 0, k;
     for (k = 0; k < w && m < stop; k++)
         if (v[k] > m) m = v[k];
@@ -269,12 +269,12 @@ static int64_t gs_sp_most(const int64_t *v, int64_t w, int64_t stop) {
 
 /* The largest count under node i, a leaf or an inner node, or `stop` as
    soon as one reaches it. */
-static int64_t gs_sp_max(gs_sppath *p, int64_t i, int leaf, int64_t stop) {
+static GS_UNUSED int64_t gs_sp_max(gs_sppath *p, int64_t i, int leaf, int64_t stop) {
     return leaf ? gs_sp_most(GS_SPLEAF(p, i)->cnt, GS_SPLEAF(p, i)->n, stop)
                 : gs_sp_most(GS_SPINNER(p, i)->max, GS_SPINNER(p, i)->n, stop);
 }
 
-static int64_t gs_sp_key(gs_sppath *p, int64_t i, int leaf) {
+static GS_UNUSED int64_t gs_sp_key(gs_sppath *p, int64_t i, int leaf) {
     return leaf ? GS_SPLEAF(p, i)->idx[0] : GS_SPINNER(p, i)->key[0];
 }
 
@@ -285,7 +285,7 @@ static int64_t gs_sp_key(gs_sppath *p, int64_t i, int leaf) {
    only where the count that held it shrank, and only until another as
    large turns up; a `was` of INT64_MAX rescans the node at level l whole,
    whatever changed in it. */
-static void gs_sp_fix(gs_sppath *p, int64_t l, int64_t was, int64_t now) {
+static GS_UNUSED void gs_sp_fix(gs_sppath *p, int64_t l, int64_t was, int64_t now) {
     for (; l > 0; l--) {
         gs_spinner *in = GS_SPINNER(p, p->node[l - 1]);
         int64_t k = p->pos[l - 1], c = p->node[l], m = in->max[k];
@@ -302,7 +302,7 @@ static void gs_sp_fix(gs_sppath *p, int64_t l, int64_t was, int64_t now) {
 
 /* Descends to the leaf holding the last span that starts at or before idx,
    and returns its position there, or -1 where no span does. */
-static int64_t gs_sp_find(gs_sppath *p, int64_t idx) {
+static GS_UNUSED int64_t gs_sp_find(gs_sppath *p, int64_t idx) {
     int64_t l, i = GS_SPHEAD(p)->root, k;
     gs_spleaf *lf;
     p->h = GS_SPHEAD(p)->height;
@@ -321,7 +321,7 @@ static int64_t gs_sp_find(gs_sppath *p, int64_t idx) {
 }
 
 /* A node full at the root splits under a new root of the two halves. */
-static void gs_sp_newroot(gs_sppath *p, int64_t a, int64_t b, int leaf) {
+static GS_UNUSED void gs_sp_newroot(gs_sppath *p, int64_t a, int64_t b, int leaf) {
     int64_t r = gs_sp_newnode(p);
     gs_spinner *rn = GS_SPINNER(p, r);
     rn->n = 2;
@@ -337,7 +337,7 @@ static void gs_sp_newroot(gs_sppath *p, int64_t a, int64_t b, int leaf) {
 
 /* Puts the entry for node `child` at position k of the inner node at level
    l of the path, splitting full nodes on the way up. */
-static void gs_sp_addchild(gs_sppath *p, int64_t l, int64_t k, int64_t child, int leaf) {
+static GS_UNUSED void gs_sp_addchild(gs_sppath *p, int64_t l, int64_t k, int64_t child, int leaf) {
     for (;;) {
         gs_spinner *in = GS_SPINNER(p, p->node[l]), *o = in;
         int64_t key = gs_sp_key(p, child, leaf), max = gs_sp_max(p, child, leaf, INT64_MAX);
@@ -380,7 +380,7 @@ static void gs_sp_addchild(gs_sppath *p, int64_t l, int64_t k, int64_t child, in
 }
 
 /* Puts span (idx, cnt) at position k of the path's leaf. */
-static void gs_sp_insert(gs_sppath *p, int64_t k, int64_t idx, int64_t cnt) {
+static GS_UNUSED void gs_sp_insert(gs_sppath *p, int64_t k, int64_t idx, int64_t cnt) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]), *o = lf;
     int64_t s = k, nn = 0;
     if (lf->n == GS_SPAN_LEAF) {
@@ -412,7 +412,7 @@ static void gs_sp_insert(gs_sppath *p, int64_t k, int64_t idx, int64_t cnt) {
 
 /* Removes the span at position k of the path's leaf. An emptied node
    leaves its parent, and a root left with one child hands the root down. */
-static void gs_sp_delete(gs_sppath *p, int64_t k) {
+static GS_UNUSED void gs_sp_delete(gs_sppath *p, int64_t k) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]);
     int64_t c = lf->cnt[k], l;
     gs_sp_close(lf, k);
@@ -443,7 +443,7 @@ static void gs_sp_delete(gs_sppath *p, int64_t k) {
 
 /* Takes cnt elements off the front of the span at position k of the path's
    leaf, or the whole span where it holds no more. */
-static void gs_sp_take(gs_sppath *p, int64_t k, int64_t cnt) {
+static GS_UNUSED void gs_sp_take(gs_sppath *p, int64_t k, int64_t cnt) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]);
     int64_t c = lf->cnt[k];
     if (c <= cnt) {

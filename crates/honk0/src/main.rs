@@ -74,6 +74,9 @@ enum Commands {
         /// Admit proof obligations without verifying them
         #[arg(long)]
         admit: bool,
+        /// Run every program through emitted C99 and the native toolchain instead of the JIT
+        #[arg(long)]
+        native: bool,
         /// Optional stdlib directory override
         #[arg(long)]
         stdlib: Option<String>,
@@ -179,6 +182,7 @@ fn main() -> ExitCode {
             parse,
             typecheck,
             admit,
+            native,
             stdlib,
             root,
         } => {
@@ -216,7 +220,7 @@ fn main() -> ExitCode {
                     }
                 }
             } else {
-                match run_full_suite(&root, &dirs, admit) {
+                match run_full_suite(&root, &dirs, admit, native) {
                     Ok((total, rejected, executed)) => {
                         println!(
                             "honk0 test: {total} files verified ({rejected} rejection tests matched, {executed} programs executed)"

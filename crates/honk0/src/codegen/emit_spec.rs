@@ -5,6 +5,7 @@ use crate::ast::*;
 use crate::token::{ArrayKind, IntStorage, TType};
 
 use super::state::*;
+use super::unused::{mark_unused_params, prune_dead_locals, without_return};
 
 macro_rules! c { ($($t:tt)*) => { $($t)* } }
 
@@ -370,14 +371,20 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Whether `sp` has an error-return variant, which callers may use
+    /// instead of the plain function.
+    pub fn er_capable(&self, sp: FnSpecId) -> bool {
+        let f = &self.ast.fnspecs[sp];
+        f.rets.len() == 1
+            && matches!(self.ast.types[f.rets[0]].kind, TypeKind::Array { akind, .. } if akind == ArrayKind::Var)
+            && f.body.is_some()
+            && !self.fromids.contains_key(&sp)
+    }
+
     pub fn ensure_er(&mut self, sp: FnSpecId) -> String {
         c! {
             if let Some(name) = self.ernames.get(&sp) { return name.clone(); }
-            let rets = self.ast.fnspecs[sp].rets.clone();
-            let has_body = self.ast.fnspecs[sp].body.is_some();
-            let is_var_arr = |t: TypeId| matches!(self.ast.types[t].kind, TypeKind::Array { akind, .. } if akind == ArrayKind::Var);
-            let ok = rets.len() == 1 && is_var_arr(rets[0]) && has_body && !self.fromids.contains_key(&sp);
-            if !ok { self.ernames.insert(sp, String::new()); return String::new(); }
+            if !self.er_capable(sp) { self.ernames.insert(sp, String::new()); return String::new(); }
             let name = self.unique(format!("{}_er", self.sinfo[&sp].cname));
             self.ernames.insert(sp, name.clone());
             let (ret, params, attrs) = (self.sig_ret(sp), self.sig_params(sp, false, true), Self::fn_attrs(&self.ast.fnspecs[sp]));
@@ -609,6 +616,12 @@ impl<'a> CodeGen<'a> {
             self.sinfo[&sp].cname.clone()
         };
         let (attrs, ret) = (Self::fn_attrs(&self.ast.fnspecs[sp]), self.sig_ret(sp));
+        let fnbody = prune_dead_locals(&fnbody);
+        let (fnbody, attrs) = match without_return(&fnbody) {
+            Some(b) => (format!("{b}\n"), format!("GS_NORETURN {attrs}")),
+            None => (fnbody, attrs.to_string()),
+        };
+        let params = mark_unused_params(&params, &fnbody);
         let _ = write!(
             self.code,
             "static {attrs}{ret} {name}({params}) {{\n{fnbody}}}\n\n"

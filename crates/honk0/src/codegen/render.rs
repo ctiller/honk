@@ -6,6 +6,7 @@ use crate::diag::Line;
 use crate::token::{ArrayKind, IntStorage};
 
 use super::state::*;
+use super::unused::prune_dead_locals;
 
 fn raw_loc(s: String, t: TypeId, val: bool) -> Loc {
     let mut l = Loc::default();
@@ -463,7 +464,8 @@ impl<'a> CodeGen<'a> {
         let mut body = std::mem::take(&mut self.body);
         let decls = self.hoist_aggregate_decls(&mut body);
         self.body = body;
-        let _ = writeln!(self.code, "{} {{\n{decls}{}}}\n", r.sig, self.body);
+        let body = prune_dead_locals(&format!("{decls}{}", self.body));
+        let _ = writeln!(self.code, "{} {{\n{body}}}\n", r.sig);
     }
 
     pub fn rendered_loc(&mut self, a: NodeId) -> Loc {

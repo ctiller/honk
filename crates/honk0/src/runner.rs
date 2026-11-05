@@ -300,7 +300,7 @@ pub fn run_typecheck_suite(
 
     let mut total_checked = 0;
     let mut reject_verified = 0;
-    let mut failures = Vec::new();
+    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
 
     for res in results {
         total_checked += 1;
@@ -446,7 +446,7 @@ pub fn run_parse_suite(
 
     let mut total_checked = 0;
     let mut parse_reject_verified = 0;
-    let mut failures = Vec::new();
+    let mut failures = crate::spec_links::check_spec_links(repo_root, &files);
 
     for res in results {
         total_checked += 1;

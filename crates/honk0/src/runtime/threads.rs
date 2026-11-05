@@ -15,7 +15,7 @@ pub const RUNTIME_THREADS: &str = r#####"
 #ifdef _WIN32
 /* The CPUs the process may run on, which `start /affinity` or a job object
    can make fewer than the machine has. */
-static int64_t gs_os_threads(void) {
+static GS_UNUSED int64_t gs_os_threads(void) {
     DWORD_PTR proc, sys;
     if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc) {
         int64_t n = 0;
@@ -34,7 +34,7 @@ static int64_t gs_os_threads(void) {
 /* The CPUs the process may run on, which taskset or a cgroup cpuset can make
    fewer than the machine has. Linux asks the system call itself: glibc
    declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. */
-static int64_t gs_os_threads(void) {
+static GS_UNUSED int64_t gs_os_threads(void) {
     #ifdef __linux__
         unsigned long mask[1024 / (8 * sizeof(unsigned long))];
         long len = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
@@ -148,7 +148,7 @@ typedef struct {
 static gs_abort_rec *gs_aborted;
 static int64_t gs_naborted, gs_abortedcap;
 
-static void gs_aborted_add(int64_t id, uint8_t *msg, int64_t len) {
+static GS_UNUSED void gs_aborted_add(int64_t id, uint8_t *msg, int64_t len) {
     if (id / 8 >= gs_abortbytes) {
         int64_t n = gs_abortbytes ? gs_abortbytes : 16;
         while (n <= id / 8) n *= 2;
@@ -173,7 +173,7 @@ static void gs_aborted_add(int64_t id, uint8_t *msg, int64_t len) {
 
 /* Runs a contained worker's thread program, to which an abort in it
    (gs_fail) returns: whether it aborted, its message then in `c`. */
-static int gs_run_contained(gs_thread *t, gs_contained *c) {
+static GS_UNUSED int gs_run_contained(gs_thread *t, gs_contained *c) {
     if (gs_setjmp(c->jump)) {
         gs_contain = NULL;
         return 1;
@@ -185,9 +185,9 @@ static int gs_run_contained(gs_thread *t, gs_contained *c) {
 }
 
 #ifdef _WIN32
-static DWORD WINAPI gs_thread_main(LPVOID p)
+static GS_UNUSED DWORD WINAPI gs_thread_main(LPVOID p)
 #else
-static void *gs_thread_main(void *p)
+static GS_UNUSED void *gs_thread_main(void *p)
 #endif
 {
     gs_thread *t = (gs_thread *)p;
@@ -322,7 +322,7 @@ struct gs_qstate {
 };
 
 /* A monotonic clock in nanoseconds, for a wait's deadline. */
-static int64_t gs_qclock_ns(void) {
+static GS_UNUSED int64_t gs_qclock_ns(void) {
     #ifdef _WIN32
         return (int64_t)GetTickCount64() * 1000000;
     #else
@@ -335,7 +335,7 @@ static int64_t gs_qclock_ns(void) {
 /* Waits on c until a signal, the deadline, or a spurious wakeup; 0 if the
    deadline had passed. macOS lacks pthread_condattr_setclock and waits a
    relative time, which a change to the date doesn't move either. */
-static int gs_cond_wait_until(gs_cond *c, gs_mutex *m, int64_t deadline) {
+static GS_UNUSED int gs_cond_wait_until(gs_cond *c, gs_mutex *m, int64_t deadline) {
     int64_t left = deadline - gs_qclock_ns();
     if (left <= 0) return 0;
     #ifdef _WIN32
@@ -395,7 +395,7 @@ GS_API uint8_t gs_qput(gs_queue *q, const void *data, int64_t size) {
 }
 
 /* Unlinks the head, under the lock. */
-static gs_qnode *gs_qtake(struct gs_qstate *s) {
+static GS_UNUSED gs_qnode *gs_qtake(struct gs_qstate *s) {
     gs_qnode *n = s->head;
     s->head = n->next;
     if (!s->head) s->tail = NULL;

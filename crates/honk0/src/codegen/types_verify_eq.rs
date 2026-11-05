@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::token::{ArrayKind, IntStorage};
 
 use super::state::*;
+use super::unused::mark_unused_params;
 
 impl<'a> CodeGen<'a> {
     pub fn emit_verify_link(
@@ -60,7 +61,7 @@ impl<'a> CodeGen<'a> {
         };
         let _ = writeln!(
             b,
-            "    {g}{{ int64_t {v} = {q}{sk}; if ({off} < -{v} || {off} >= n - {v}) return -1; {v} += {off}; if ({s_ck}) return -1;{v_ck} }}"
+            "    {g}{{ int64_t {v} = {q}{sk}; if ({off} < -{v} || {off} >= n - {v}) {{ return -1; }} {v} += {off}; if ({s_ck}) {{ return -1; }}{v_ck} }}"
         );
     }
 
@@ -153,14 +154,14 @@ impl<'a> CodeGen<'a> {
                     Self::v_need(b, q, &sz.to_string());
                     let _ = writeln!(
                         b,
-                        "    {{ {} {v}; GS_MEMCPY(&{v}, p + {q}, {sz}); if ((uint64_t){v}{op}(uint64_t){glen}) return -1; {q} += {sz}; }}",
+                        "    {{ {} {v}; GS_MEMCPY(&{v}, p + {q}, {sz}); if ((uint64_t){v}{op}(uint64_t){glen}) {{ return -1; }} {q} += {sz}; }}",
                         Self::int_ct(s, true)
                     );
                 } else {
                     let v = self.v_tmp();
                     let _ = writeln!(
                         b,
-                        "    {{ uint64_t {v}u; int64_t {v} = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}) return -1; {q} += {v}; }}"
+                        "    {{ uint64_t {v}u; int64_t {v} = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}) {{ return -1; }} {q} += {v}; }}"
                     );
                 }
             }
@@ -178,7 +179,7 @@ impl<'a> CodeGen<'a> {
                     } else {
                         let _ = writeln!(
                             b,
-                            "    uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}k) return -1; (void){v}u;"
+                            "    uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}k) {{ return -1; }} (void){v}u;"
                         );
                     }
                     format!("{v}k")
@@ -210,13 +211,13 @@ impl<'a> CodeGen<'a> {
                     if ls == IntStorage::Varint {
                         let _ = writeln!(
                             b,
-                            "        uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}k || {v}u > (uint64_t)INT64_MAX) return -1; {v}n = (int64_t){v}u; {q} += {v}k;"
+                            "        uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {q}, e, &{v}u); if (!{v}k || {v}u > (uint64_t)INT64_MAX) {{ return -1; }} {v}n = (int64_t){v}u; {q} += {v}k;"
                         );
                     } else {
                         let (sz, ict) = (Self::int_size(ls), Self::int_ct(ls, true));
                         let _ = writeln!(
                             b,
-                            "        if (n - {q} < {sz}) return -1; {v}n = (int64_t)*(const {ict} *)(p + {q}); {q} += {sz};"
+                            "        if (n - {q} < {sz}) {{ return -1; }} {v}n = (int64_t)*(const {ict} *)(p + {q}); {q} += {sz};"
                         );
                     }
                     let min_b = self.min_bytes(sub, false).max(1);
@@ -243,14 +244,14 @@ impl<'a> CodeGen<'a> {
                         );
                         let _ = writeln!(
                             b,
-                            "        if (n - {q} < {fsz}) return -1; {v}n = (int64_t)*(const {ict} *)(p + {q}); if ({v}n < 0 || {v}n > {asz}) return -1; {q} += {isz};"
+                            "        if (n - {q} < {fsz}) {{ return -1; }} {v}n = (int64_t)*(const {ict} *)(p + {q}); if ({v}n < 0 || {v}n > {asz}) {{ return -1; }} {q} += {isz};"
                         );
                         fsz.to_string()
                     } else {
                         let (fsz_sub, esz) = (self.fixed_size(sub), self.fixed_size(sub).max(1));
                         let _ = writeln!(
                             b,
-                            "        int64_t {v}c; if (n - {q} < 8) return -1; {v}c = (int64_t)*(const gs_u32 *)(p + {q}); {v}n = (int64_t)*(const gs_u32 *)(p + {q} + 4); if ({v}n > {v}c || {v}c > (n - {q} - 8) / {esz}) return -1; {q} += 8;"
+                            "        int64_t {v}c; if (n - {q} < 8) {{ return -1; }} {v}c = (int64_t)*(const gs_u32 *)(p + {q}); {v}n = (int64_t)*(const gs_u32 *)(p + {q} + 4); if ({v}n > {v}c || {v}c > (n - {q} - 8) / {esz}) {{ return -1; }} {q} += 8;"
                         );
                         format!("8 + {v}c * {fsz_sub}")
                     };
@@ -300,7 +301,7 @@ impl<'a> CodeGen<'a> {
                 let t_ct = Self::int_ct(self.tag_store(en), true);
                 let _ = writeln!(
                     b,
-                    "    {{ {start}if (n - {q} < {need_sz}) return -1; int64_t {v}t = (int64_t)*(const {t_ct} *)(p + {q}); if ((uint64_t){v}t >= {nv}u) return -1; {q} += {ts}; switch ({v}t) {{"
+                    "    {{ {start}if (n - {q} < {need_sz}) {{ return -1; }} int64_t {v}t = (int64_t)*(const {t_ct} *)(p + {q}); if ((uint64_t){v}t >= {nv}u) {{ return -1; }} {q} += {ts}; switch ({v}t) {{"
                 );
                 for i in 0..nv {
                     let vt = self.variant_type(t, i as usize);
@@ -493,14 +494,14 @@ impl<'a> CodeGen<'a> {
         };
         let sig = format!("static uint8_t {name}(const {cty} *a, const {cty} *b)");
         let _ = writeln!(self.protos, "{sig};");
-        let mut bo = format!("{sig} {{\n");
+        let mut bo = String::new();
         if self.is_bytes_t(t) {
             self.emit_eq_bytes(&mut bo, t);
         } else {
             self.emit_eq_fixed(&mut bo, t);
         }
-        bo.push_str("}\n\n");
-        self.code.push_str(&bo);
+        let params = mark_unused_params(&format!("const {cty} *a, const {cty} *b"), &bo);
+        let _ = write!(self.code, "static uint8_t {name}({params}) {{\n{bo}}}\n\n");
         name
     }
 

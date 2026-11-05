@@ -160,7 +160,7 @@ GS_API void gs_os_sleep_ms(int64_t ms) {
 /* Entropy for seeding a PRNG (not cryptographic): /dev/urandom where there
    is one; on Windows a splitmix64 mix of the clocks, the process id and an
    address, which needs no library beyond the runtime's. */
-static uint64_t gs_os_mix64(uint64_t x) {
+static GS_UNUSED uint64_t gs_os_mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15u;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebu;
@@ -234,7 +234,7 @@ typedef struct {
 #define GS_SPBADLEAF(p, i) (GS_SPBADNUM(p, i) || (uint64_t)GS_SPLEAF(p, i)->n > GS_SPAN_LEAF)
 #define GS_SPBADH(h) ((uint64_t)(h) >= GS_SPAN_DEPTH)
 
-static GS_NORETURN void gs_spc_corrupt(const gs_spcpath *p) {
+static GS_UNUSED GS_NORETURN void gs_spc_corrupt(const gs_spcpath *p) {
     gs_abort(GS_E_SPANTREE, p->at->file, p->at->line);
 }
 
@@ -242,7 +242,7 @@ static GS_NORETURN void gs_spc_corrupt(const gs_spcpath *p) {
     ((p)->hd = (gs_sphead *)(tree), (p)->base = (nodes).hdr->base, (p)->n = &(nodes).hdr->len, \
      (p)->top = &(nodes).stk->top, (p)->at = (loc))
 
-static int64_t gs_spc_newnode(gs_spcpath *p) {
+static GS_UNUSED int64_t gs_spc_newnode(gs_spcpath *p) {
     int64_t i = GS_SPCHEAD(p)->chain;
     if (i) {
         if (GS_SPBADNUM(p, i)) gs_spc_corrupt(p);
@@ -255,12 +255,12 @@ static int64_t gs_spc_newnode(gs_spcpath *p) {
     return i;
 }
 
-static void gs_spc_dropnode(gs_spcpath *p, int64_t i) {
+static GS_UNUSED void gs_spc_dropnode(gs_spcpath *p, int64_t i) {
     GS_SPLEAF(p, i)->link = GS_SPCHEAD(p)->chain;
     GS_SPCHEAD(p)->chain = i;
 }
 
-static void gs_spc_open(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
+static GS_UNUSED void gs_spc_open(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
     int64_t j;
     if ((uint64_t)lf->n >= GS_SPAN_LEAF || (uint64_t)s > (uint64_t)lf->n) gs_spc_corrupt(p);
     for (j = lf->n; j > s; j--) {
@@ -270,7 +270,7 @@ static void gs_spc_open(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
     lf->n++;
 }
 
-static void gs_spc_close(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
+static GS_UNUSED void gs_spc_close(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
     int64_t j;
     if ((uint64_t)s >= (uint64_t)lf->n) gs_spc_corrupt(p);
     lf->n--;
@@ -280,7 +280,7 @@ static void gs_spc_close(const gs_spcpath *p, gs_spleaf *lf, int64_t s) {
     }
 }
 
-static void gs_spc_openin(const gs_spcpath *p, gs_spinner *in, int64_t s) {
+static GS_UNUSED void gs_spc_openin(const gs_spcpath *p, gs_spinner *in, int64_t s) {
     int64_t j;
     if ((uint64_t)in->n >= GS_SPAN_FAN || (uint64_t)s > (uint64_t)in->n) gs_spc_corrupt(p);
     for (j = in->n; j > s; j--) {
@@ -291,7 +291,7 @@ static void gs_spc_openin(const gs_spcpath *p, gs_spinner *in, int64_t s) {
     in->n++;
 }
 
-static void gs_spc_closein(const gs_spcpath *p, gs_spinner *in, int64_t s) {
+static GS_UNUSED void gs_spc_closein(const gs_spcpath *p, gs_spinner *in, int64_t s) {
     int64_t j;
     if (in->n > GS_SPAN_FAN || (uint64_t)s >= (uint64_t)in->n) gs_spc_corrupt(p);
     in->n--;
@@ -302,16 +302,16 @@ static void gs_spc_closein(const gs_spcpath *p, gs_spinner *in, int64_t s) {
     }
 }
 
-static int64_t gs_spc_max(gs_spcpath *p, int64_t i, int leaf, int64_t stop) {
+static GS_UNUSED int64_t gs_spc_max(gs_spcpath *p, int64_t i, int leaf, int64_t stop) {
     return leaf ? gs_sp_most(GS_SPLEAF(p, i)->cnt, GS_SPLEAF(p, i)->n, stop)
                 : gs_sp_most(GS_SPINNER(p, i)->max, GS_SPINNER(p, i)->n, stop);
 }
 
-static int64_t gs_spc_key(gs_spcpath *p, int64_t i, int leaf) {
+static GS_UNUSED int64_t gs_spc_key(gs_spcpath *p, int64_t i, int leaf) {
     return leaf ? GS_SPLEAF(p, i)->idx[0] : GS_SPINNER(p, i)->key[0];
 }
 
-static void gs_spc_fix(gs_spcpath *p, int64_t l, int64_t was, int64_t now) {
+static GS_UNUSED void gs_spc_fix(gs_spcpath *p, int64_t l, int64_t was, int64_t now) {
     for (; l > 0; l--) {
         gs_spinner *in = GS_SPINNER(p, p->node[l - 1]);
         int64_t k = p->pos[l - 1], c = p->node[l], m = in->max[k];
@@ -326,7 +326,7 @@ static void gs_spc_fix(gs_spcpath *p, int64_t l, int64_t was, int64_t now) {
     }
 }
 
-static int64_t gs_spc_find(gs_spcpath *p, int64_t idx) {
+static GS_UNUSED int64_t gs_spc_find(gs_spcpath *p, int64_t idx) {
     int64_t l, i = GS_SPCHEAD(p)->root, k;
     gs_spleaf *lf;
     p->h = GS_SPCHEAD(p)->height;
@@ -348,7 +348,7 @@ static int64_t gs_spc_find(gs_spcpath *p, int64_t idx) {
     return k - 1;
 }
 
-static void gs_spc_newroot(gs_spcpath *p, int64_t a, int64_t b, int leaf) {
+static GS_UNUSED void gs_spc_newroot(gs_spcpath *p, int64_t a, int64_t b, int leaf) {
     int64_t r = gs_spc_newnode(p);
     gs_spinner *rn = GS_SPINNER(p, r);
     rn->n = 2;
@@ -362,7 +362,7 @@ static void gs_spc_newroot(gs_spcpath *p, int64_t a, int64_t b, int leaf) {
     GS_SPCHEAD(p)->height++;
 }
 
-static void gs_spc_addchild(gs_spcpath *p, int64_t l, int64_t k, int64_t child, int leaf) {
+static GS_UNUSED void gs_spc_addchild(gs_spcpath *p, int64_t l, int64_t k, int64_t child, int leaf) {
     for (;;) {
         gs_spinner *in = GS_SPINNER(p, p->node[l]), *o = in;
         int64_t key = gs_spc_key(p, child, leaf), max = gs_spc_max(p, child, leaf, INT64_MAX);
@@ -403,7 +403,7 @@ static void gs_spc_addchild(gs_spcpath *p, int64_t l, int64_t k, int64_t child, 
     }
 }
 
-static void gs_spc_insert(gs_spcpath *p, int64_t k, int64_t idx, int64_t cnt) {
+static GS_UNUSED void gs_spc_insert(gs_spcpath *p, int64_t k, int64_t idx, int64_t cnt) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]), *o = lf;
     int64_t s = k, nn = 0;
     if (lf->n == GS_SPAN_LEAF) {
@@ -434,7 +434,7 @@ static void gs_spc_insert(gs_spcpath *p, int64_t k, int64_t idx, int64_t cnt) {
     }
 }
 
-static void gs_spc_delete(gs_spcpath *p, int64_t k) {
+static GS_UNUSED void gs_spc_delete(gs_spcpath *p, int64_t k) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]);
     int64_t c = lf->cnt[k], l;
     gs_spc_close(p, lf, k);
@@ -465,7 +465,7 @@ static void gs_spc_delete(gs_spcpath *p, int64_t k) {
     }
 }
 
-static void gs_spc_take(gs_spcpath *p, int64_t k, int64_t cnt) {
+static GS_UNUSED void gs_spc_take(gs_spcpath *p, int64_t k, int64_t cnt) {
     gs_spleaf *lf = GS_SPLEAF(p, p->node[p->h]);
     int64_t c = lf->cnt[k];
     if (c <= cnt) {
@@ -567,7 +567,7 @@ typedef struct {
     gs_spcpath *np;
 } gs_spcnear;
 
-static void gs_spc_near(gs_spcpath *p, gs_spcpath *q, int64_t idx, int64_t end, gs_spcnear *s) {
+static GS_UNUSED void gs_spc_near(gs_spcpath *p, gs_spcpath *q, int64_t idx, int64_t end, gs_spcnear *s) {
     int64_t l;
     s->k = gs_spc_find(p, idx);
     s->lf = GS_SPLEAF(p, p->node[p->h]);
@@ -600,7 +600,7 @@ static void gs_spc_near(gs_spcpath *p, gs_spcpath *q, int64_t idx, int64_t end, 
     s->nk = 0;
 }
 
-static void gs_spc_release(gs_spcpath *p, gs_spcnear *s, int64_t idx, int64_t cnt) {
+static GS_UNUSED void gs_spc_release(gs_spcpath *p, gs_spcnear *s, int64_t idx, int64_t cnt) {
     gs_spleaf *lf = s->lf, *nl = s->nl;
     int64_t k = s->k, nk = s->nk;
     int prev = k >= 0 && GS_SPSUM(lf->idx[k], lf->cnt[k]) == idx;

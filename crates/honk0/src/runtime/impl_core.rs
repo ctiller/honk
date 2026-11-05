@@ -70,7 +70,7 @@ static GS_TLS gs_contained *gs_contain;
    with, and ends that worker; anything else's prints it and ends the
    process. A NULL file is a check the runtime makes on its own, which has
    no Goose location to print. */
-static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
+static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
     static const char lead[] = "honk runtime error: ";
     int64_t pre = sizeof lead - 1;
     int64_t loc = file ? snprintf(NULL, 0, " (%s:%d)\n", file, line) : 1;
@@ -99,7 +99,7 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
 }
 
 /* gs_fail with the message printf formats. */
-static GS_NORETURN void gs_failf(const char *file, int line, const char *fmt, ...) {
+static GS_UNUSED GS_NORETURN void gs_failf(const char *file, int line, const char *fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -144,7 +144,7 @@ GS_API GS_NORETURN void gs_ovf_neg(int64_t a, const char *type, const char *file
 }
 
 /* The message of a failing `as` check, with the source value as text. */
-static GS_NORETURN void gs_asfail(const char *why, const char *num, const char *type,
+static GS_UNUSED GS_NORETURN void gs_asfail(const char *why, const char *num, const char *type,
                                   const char *file, int line) {
     gs_failf(file, line, "as conversion %s (debug): %s as %s", why, num, type);
 }
@@ -219,7 +219,7 @@ static GS_TLS long gs_regions_cap;
 /* Text without stdio, which a fault handler may not call (nor malloc):
    decimal digits, a size in the largest unit that holds it exactly, and a
    string. Each returns the end of what it wrote. */
-static char *gs_dec(char *p, uint64_t v) {
+static GS_UNUSED char *gs_dec(char *p, uint64_t v) {
     char d[24];
     int n = 0;
     do {
@@ -229,7 +229,7 @@ static char *gs_dec(char *p, uint64_t v) {
     while (n) *p++ = d[--n];
     return p;
 }
-static char *gs_size(char *p, uint64_t bytes) {
+static GS_UNUSED char *gs_size(char *p, uint64_t bytes) {
     static const char *const units[] = { " bytes", " KB", " MB", " GB", " TB" };
     int u = 0;
     while (u < 4 && bytes && bytes % 1024 == 0) {
@@ -240,7 +240,7 @@ static char *gs_size(char *p, uint64_t bytes) {
     for (const char *s = units[u]; *s; s++) *p++ = *s;
     return p;
 }
-static char *gs_text(char *p, const char *s) {
+static GS_UNUSED char *gs_text(char *p, const char *s) {
     while (*s) *p++ = *s++;
     return p;
 }
@@ -249,7 +249,7 @@ static char *gs_text(char *p, const char *s) {
    for one write from the fault handler: whose stacks, past how much, and
    what raises it. Fits GS_OVERFLOW_TEXT. */
 #define GS_OVERFLOW_TEXT 320
-static size_t gs_overflow_text(char *buf, const gs_region *r) {
+static GS_UNUSED size_t gs_overflow_text(char *buf, const gs_region *r) {
     char *p = gs_text(buf, "honk runtime error: data stack overflow: a value on ");
     if (gs_current_thread_id < 0) {
         p = gs_text(p, "main's");
@@ -284,7 +284,7 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
 }
 
 /* The calling thread program's registry, empty, as it starts. */
-static void gs_regions_begin(int64_t capacity) {
+static GS_UNUSED void gs_regions_begin(int64_t capacity) {
     gs_regions_cap = (long)capacity;
     gs_regions = (gs_region *)calloc((size_t)(capacity > 0 ? capacity : 1), sizeof(gs_region));
     if (!gs_regions) gs_panic("out of memory allocating the data stack registry");
@@ -324,7 +324,7 @@ static void *gs_fault_handle;
    stack's overflow (gs_native_stack_init). */
 #define GS_STACK_GUARANTEE (64u << 10)
 
-static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
+static GS_UNUSED LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_STACK_OVERFLOW) {
         /* On the little stack the guarantee kept: WriteFile rather than
@@ -370,14 +370,14 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
 }
 
 /* The unit memory is committed and protected in. */
-static size_t gs_os_page_size(void) {
+static GS_UNUSED size_t gs_os_page_size(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwPageSize;
 }
 
 /* Installed by main as the runtime starts, before any worker can. */
-static void gs_regions_init(void) {
+static GS_UNUSED void gs_regions_init(void) {
     gs_page_size = gs_os_page_size();
     gs_fault_handle = AddVectoredExceptionHandler(1, gs_fault_filter);
     if (!gs_fault_handle)
@@ -386,7 +386,7 @@ static void gs_regions_init(void) {
 
 /* Run by each thread program's thread as it starts. TinyCC's kernel32.def
    does not list SetThreadStackGuarantee, so a program it builds looks it up. */
-static void gs_native_stack_init(void) {
+static GS_UNUSED void gs_native_stack_init(void) {
     ULONG room = GS_STACK_GUARANTEE;
     #ifdef __TINYC__
         BOOL (WINAPI *guarantee)(PULONG) = (BOOL (WINAPI *)(PULONG))GetProcAddress(
@@ -397,16 +397,16 @@ static void gs_native_stack_init(void) {
     #endif
 }
 
-static void gs_native_stack_free(void) {}
+static GS_UNUSED void gs_native_stack_free(void) {}
 
 /* Address space for one region, or NULL where the platform has none left
    to give: nothing is committed until the fault handler is asked. */
-static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+static GS_UNUSED uint8_t *gs_os_reserve(size_t usable, size_t size) {
     (void)usable;
     return (uint8_t *)VirtualAlloc(0, size, MEM_RESERVE, PAGE_READWRITE);
 }
 
-static void gs_release_region(const gs_region *r) {
+static GS_UNUSED void gs_release_region(const gs_region *r) {
     if (!VirtualFree(r->base, 0, MEM_RELEASE))
         gs_panic("cannot release data stack address space");
 }
@@ -414,7 +414,7 @@ static void gs_release_region(const gs_region *r) {
 /* Faults are handled as before gs_regions_init (gs_rt_stop). TinyCC's
    kernel32.def does not list RemoveVectoredExceptionHandler, so a program
    it builds looks it up, as gs_native_stack_init does. */
-static void gs_fault_uninstall(void) {
+static GS_UNUSED void gs_fault_uninstall(void) {
     if (gs_fault_handle) {
         #ifdef __TINYC__
             ULONG (WINAPI *remove)(PVOID) = (ULONG (WINAPI *)(PVOID))GetProcAddress(
@@ -428,11 +428,11 @@ static void gs_fault_uninstall(void) {
 }
 
 /* Whether this is the first call of gs_end; and where the later ones wait. */
-static int gs_end_first(void) {
+static GS_UNUSED int gs_end_first(void) {
     static volatile LONG ended;
     return !InterlockedExchange(&ended, 1);
 }
-static GS_NORETURN void gs_park(void) {
+static GS_UNUSED GS_NORETURN void gs_park(void) {
     for (;;) Sleep(INFINITE);
 }
 
@@ -461,7 +461,7 @@ static int gs_fault_installed;
 /* For gs_trim_memory, which discards whole pages only. */
 static size_t gs_page_size = 0;
 
-static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
+static GS_UNUSED void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
     (void)ctx;
     uint8_t *hit = (uint8_t *)info->si_addr;
     for (long i = 0; i < gs_nregions; i++) {
@@ -485,12 +485,12 @@ static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
 }
 
 /* The unit memory is mapped and protected in. */
-static size_t gs_os_page_size(void) {
+static GS_UNUSED size_t gs_os_page_size(void) {
     long n = sysconf(_SC_PAGESIZE);
     return n > 0 ? (size_t)n : 4096;
 }
 
-static void gs_regions_init(void) {
+static GS_UNUSED void gs_regions_init(void) {
     gs_page_size = gs_os_page_size();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -513,14 +513,14 @@ static void gs_regions_init(void) {
 int pthread_getattr_np(pthread_t, pthread_attr_t *);
 #endif
 
-static size_t gs_sigstack_size(void) {
+static GS_UNUSED size_t gs_sigstack_size(void) {
     return SIGSTKSZ > GS_SIGSTACK_MIN ? (size_t)SIGSTKSZ : (size_t)GS_SIGSTACK_MIN;
 }
 
 /* Run by each thread program's thread as it starts: an alternate stack for
    the fault handler, unless the thread has one (ASan gives every thread its
    own), and the bounds of the thread's stack. */
-static void gs_native_stack_init(void) {
+static GS_UNUSED void gs_native_stack_init(void) {
     stack_t ss;
     uintptr_t lo = 0, hi = 0;
     if (!sigaltstack(NULL, &ss) && (ss.ss_flags & SS_DISABLE)) {
@@ -553,7 +553,7 @@ static void gs_native_stack_init(void) {
 
 /* At a thread program's end, the alternate stack gs_native_stack_init gave
    it. */
-static void gs_native_stack_free(void) {
+static GS_UNUSED void gs_native_stack_free(void) {
     stack_t ss;
     if (!gs_sigstack) return;
     memset(&ss, 0, sizeof(ss));

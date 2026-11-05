@@ -172,6 +172,9 @@ pub fn assemble_jit_c(filename: &str, cg: &CodeGen<'_>, cdefines: &[String]) -> 
     out
 }
 
+/// Flags every cc-style compile uses: the repository's C hygiene contract.
+pub const CC_STRICT: [&str; 5] = ["-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror"];
+
 pub fn fnv1a_hex8(s: &str) -> String {
     let mut h: u64 = 14695981039346656037u64;
     for b in s.bytes() {
@@ -365,7 +368,10 @@ fn describe_toolchain(name: &str, cc: &str, env_overrides: HashMap<String, Strin
         })
         .unwrap_or_else(|| "unknown".to_string());
     let desc = format!("{name} {version}");
-    let id = format!("{name}-{version}-{}", fnv1a_hex8(&format!("{cc}|{style}")));
+    let id = format!(
+        "{name}-{version}-{}",
+        fnv1a_hex8(&format!("{cc}|{style}|{}", CC_STRICT.join(" ")))
+    );
     Toolchain {
         name: name.to_string(),
         style,
@@ -401,7 +407,8 @@ pub fn ensure_runtime_object(tc: &Toolchain, cache_dir: &Path) -> Result<PathBuf
             .arg(&src_path)
             .arg(format!("/Fo:{}", tmp_obj.display()));
     } else {
-        cmd.args(["-O2", "-c"])
+        cmd.args(CC_STRICT)
+            .args(["-O2", "-c"])
             .arg(&src_path)
             .arg("-o")
             .arg(&tmp_obj);
@@ -443,7 +450,7 @@ pub fn compile_c_executable(
             cmd.arg(rt);
         }
     } else {
-        cmd.arg("-O1").arg(c_path);
+        cmd.args(CC_STRICT).arg("-O1").arg(c_path);
         if let Some(rt) = rt_obj {
             cmd.arg(rt);
         }
@@ -548,7 +555,7 @@ pub fn compile_c_programs(
         cmd.arg(rt_obj);
         cmd.args(["/link", "/INCREMENTAL:NO"]);
     } else {
-        cmd.args(["-O1", "-w"]);
+        cmd.args(CC_STRICT).arg("-O1");
         for u in &unit_paths {
             cmd.arg(u);
         }

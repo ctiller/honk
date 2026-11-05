@@ -143,9 +143,11 @@ typedef double gs_f64 GS_ALIGN1;
 #ifdef _MSC_VER
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
+#define GS_UNUSED
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_UNUSED __attribute__((unused)) /* a header helper this unit may not call */
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -171,7 +173,7 @@ typedef double gs_f64 GS_ALIGN1;
 #ifdef GS_SEPARATE_RUNTIME
 #define GS_API extern
 #else
-#define GS_API static
+#define GS_API static GS_UNUSED
 #endif
 
 #define GS_CAT_(a, b) a##b
@@ -351,13 +353,13 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define gs_ld32(p) GS_AT(const uint32_t, p, 0)
 #define gs_ld64(p) GS_AT(const uint64_t, p, 0)
 #else
-static uint32_t gs_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static uint64_t gs_ld64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static GS_UNUSED uint32_t gs_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static GS_UNUSED uint64_t gs_ld64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 #endif
 
 /* The low k bytes of a word set (none for k <= 0, all for k >= 8): which
    bytes of a little-endian load lie within a length. */
-static uint64_t gs_bytemask(int64_t k) {
+static GS_UNUSED uint64_t gs_bytemask(int64_t k) {
     return k >= 8 ? ~(uint64_t)0 : k <= 0 ? 0 : ((uint64_t)1 << (k * 8)) - 1;
 }
 
@@ -369,7 +371,7 @@ static uint64_t gs_bytemask(int64_t k) {
    overlapping, where the library's memcpy would take a call and a dispatch
    on the length; as the C library's memcpy, it takes runs that do not
    overlap. */
-static void gs_memcpy(void *dst, const void *src, size_t n) {
+static GS_UNUSED void gs_memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (n <= 16) {
@@ -397,7 +399,7 @@ static void gs_memcpy(void *dst, const void *src, size_t n) {
     memcpy(dst, src, n);
 }
 
-static void gs_memmove(void *dst, const void *src, size_t n) {
+static GS_UNUSED void gs_memmove(void *dst, const void *src, size_t n) {
     if (n) memmove(dst, src, n);
 }
 
@@ -407,7 +409,7 @@ static void gs_memmove(void *dst, const void *src, size_t n) {
    that a call and memcmp's own dispatch cost more than the compare. The
    longer compares are a function of their own, so that gs_memeq stays small
    enough for the C compiler to inline where the length is known. */
-static GS_NOINLINE int gs_memeq_long(const uint8_t *p, const uint8_t *q, size_t n) {
+static GS_UNUSED GS_NOINLINE int gs_memeq_long(const uint8_t *p, const uint8_t *q, size_t n) {
     if (n > 256) return memcmp(p, q, n) == 0;
     for (size_t i = 0; i + 16 < n; i += 16)
         if ((gs_ld64(p + i) ^ gs_ld64(q + i)) | (gs_ld64(p + i + 8) ^ gs_ld64(q + i + 8)))
@@ -416,7 +418,7 @@ static GS_NOINLINE int gs_memeq_long(const uint8_t *p, const uint8_t *q, size_t 
             (gs_ld64(p + n - 8) ^ gs_ld64(q + n - 8))) == 0;
 }
 
-static int gs_memeq(const void *a, const void *b, size_t n) {
+static GS_UNUSED int gs_memeq(const void *a, const void *b, size_t n) {
     const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;
     if (n >= 8 && n <= 16)
         return ((gs_ld64(p) ^ gs_ld64(q)) | (gs_ld64(p + n - 8) ^ gs_ld64(q + n - 8))) == 0;
