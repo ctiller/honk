@@ -483,6 +483,7 @@ mod tests {
             effects: Vec::new(),
             line: dummy,
             detail_id: 0,
+            twin: None,
         };
         assert_eq!(recv_kind_of(&s), BR_SLICE);
         let a = TypeExpr {
@@ -500,6 +501,7 @@ mod tests {
             effects: Vec::new(),
             line: dummy,
             detail_id: 1,
+            twin: None,
         };
         assert_eq!(recv_kind_of(&a), BR_GROW);
     }

@@ -21,10 +21,13 @@ pub struct Parser<'a, 'b> {
     pub file_ns: String,
     pub current_ns: String,
     pub current_generics: Vec<String>,
+    pub cur_fn: Option<usize>,
     pub fn_depth: i32,
     pub loop_depth: i32,
     pub block_depth: i32,
     pub in_cond: bool,
+    pub stmt_level: bool,
+    pub stmt_ended: bool,
     pub had_error: bool,
     pub bail_out: bool,
     pub imports: Vec<Import>,
@@ -40,10 +43,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             file_ns: String::new(),
             current_ns: String::new(),
             current_generics: Vec::new(),
+            cur_fn: None,
             fn_depth: 0,
             loop_depth: 0,
             block_depth: 0,
             in_cond: false,
+            stmt_level: false,
+            stmt_ended: false,
             had_error: false,
             bail_out: false,
             imports: Vec::new(),
@@ -323,11 +329,43 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
+    pub fn bind_generic_names(&mut self, first_type: usize, generics: &[GenericParam]) {
+        for i in first_type..self.ast.types.len() {
+            let match_generic = match &self.ast.types[i].kind {
+                crate::ast::TypeKind::Unresolved { name, .. } => {
+                    generics.iter().any(|g| g.name == *name)
+                }
+                _ => false,
+            };
+            if match_generic
+                && let crate::ast::TypeKind::Unresolved {
+                    name,
+                    ns,
+                    args,
+                    varmode,
+                    expansion_binding,
+                    expansion_error,
+                } = std::mem::replace(&mut self.ast.types[i].kind, crate::ast::TypeKind::Void)
+            {
+                self.ast.types[i].kind = crate::ast::TypeKind::Generic {
+                    name,
+                    ns,
+                    args,
+                    varmode,
+                    expansion_binding,
+                    expansion_error,
+                    opaque: false,
+                };
+            }
+        }
+    }
+
     pub fn parse_qualified_name(&mut self) -> (String, String) {
+        let cur_ns = self.current_ns.clone();
         if self.lex.token == TType::ColonColon {
             self.advance();
             let name = self.expect_ident_context("qualified name");
-            (String::new(), name)
+            (cur_ns, format!("::{name}"))
         } else {
             let first = self.expect_ident_context("name");
             if self.lex.token == TType::ColonColon {
@@ -339,9 +377,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let name = segs.pop().unwrap();
                 let ns_raw = segs.join("::");
                 let ns = self.resolve_ns(&ns_raw);
-                (ns, name)
+                (cur_ns, format!("{ns}::{name}"))
             } else {
-                (self.resolve_ns(""), first)
+                (cur_ns, first)
             }
         }
     }
@@ -542,6 +580,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if constq || letq {
                     self.advance();
                 }
+                let fline = self.loc();
                 let fname = self.expect_ident_context(context);
                 if fields.iter().any(|f: &Field| !f.is_pad && f.name == fname) {
                     self.fail_at(fline, format!("duplicate field name: {fname}"));
@@ -561,7 +600,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     name: fname,
                     ty: Some(fty),
                     default_val,
-                    is_const: constq,
+                    is_const: constq || letq,
                     is_pad: false,
                     pad_size: 0,
                     line: fline,

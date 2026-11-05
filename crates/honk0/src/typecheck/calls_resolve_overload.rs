@@ -1,0 +1,406 @@
+use crate::ast::*;
+
+use super::state::*;
+
+impl<'a> TypeCheck<'a> {
+    pub fn resolve_call(
+        &mut self,
+        c: NodeId,
+        cands_env: (&[FnId], Option<FnSpecId>),
+        name: &str,
+        pre: (Option<&mut Val>, &mut Option<NodeId>),
+        entry_nomatch: (bool, Option<&mut bool>),
+        expected: Option<TypeId>,
+    ) -> Val {
+        let (cands, env) = cands_env;
+        let (preval, prenode) = pre;
+        let (entryreach, mut nomatch) = entry_nomatch;
+
+        let mut argnodes = Vec::new();
+        let mut argvals = Vec::new();
+        if let Some(pn) = prenode {
+            let mut v = preval.unwrap().clone();
+            let mut pn_node = *pn;
+            self.ref_arg(&mut pn_node, &mut v);
+            *pn = pn_node;
+            argnodes.push(pn_node);
+            argvals.push(v);
+        }
+        let c_args = match &self.ast.nodes[c].kind {
+            NodeKind::Call { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(pe) = self.cur.nodepath.last_mut()
+            && pe.node == c
+        {
+            pe.discovering = true;
+        }
+        for a in c_args {
+            let saved_argpath = self.argpath;
+            self.argpath = Some(a);
+            let mut v = self.check_v(a, None);
+            self.argpath = saved_argpath;
+            if nomatch.is_some() && self.is_pending_array(v.ty) {
+                if let Some(nm) = &mut nomatch {
+                    **nm = true;
+                }
+                if let Some(pe) = self.cur.nodepath.last_mut()
+                    && pe.node == c
+                {
+                    pe.discovering = false;
+                }
+                return Val::default();
+            }
+            let a_line = self.ast.nodes[a].line;
+            self.require_complete(v.ty.unwrap(), a_line);
+            let mut a_node = a;
+            self.ref_arg(&mut a_node, &mut v);
+            argnodes.push(a_node);
+            self.ast.nodes[a_node].expr_type = v.ty;
+            argvals.push(v);
+        }
+        if let Some(pe) = self.cur.nodepath.last_mut()
+            && pe.node == c
+        {
+            pe.discovering = false;
+        }
+
+        for &sf in cands {
+            if self.ast.functions[sf].broken_sig {
+                self.abandon();
+            }
+        }
+
+        let mut best = MatchInfo::default();
+        let (mut tied, mut converting) = (Vec::new(), Vec::new());
+        let mut failures = String::new();
+        self.match_candidates(
+            c,
+            (cands, env),
+            &mut argvals,
+            (&mut tied, &mut converting),
+            Some(&mut failures),
+            name,
+        );
+        if !tied.is_empty() {
+            best = tied[0].clone();
+        }
+
+        let ambiguous = |tc: &mut Self, set: &[MatchInfo]| -> ! {
+            let mut which = String::new();
+            for mi in set {
+                let sf = mi.sf.unwrap();
+                let where_str = tc.where_line(tc.ast.functions[sf].line);
+                which.push_str(&format!("\n  candidate {name} at {where_str}"));
+                for i in mi.nwritten..tc.ast.functions[sf].params.len() {
+                    let pname = &tc.ast.functions[sf].params[i].name;
+                    let extra = if i == mi.nwritten {
+                        format!(", taking the default of {pname}")
+                    } else {
+                        format!(", {pname}")
+                    };
+                    which.push_str(&extra);
+                }
+            }
+            tc.error(
+                c,
+                format!("ambiguous call to {name}: multiple overloads match equally well{which}"),
+            )
+        };
+
+        if tied.len() > 1 {
+            ambiguous(self, &tied);
+        }
+        if tied.is_empty() {
+            let v = self.try_dispatch(
+                c,
+                cands,
+                env,
+                (&mut argnodes, &mut argvals),
+                name,
+                entryreach,
+            );
+            if v.ty.is_some() {
+                return v;
+            }
+            if let Some(nm) = &mut nomatch {
+                **nm = true;
+                return Val::default();
+            }
+            if converting.is_empty() {
+                for av in &argvals {
+                    if let Some(t) = av.ty
+                        && self.has_opaque(t)
+                    {
+                        return Val {
+                            ty: Some(self.opaque_member()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                for av in &argvals {
+                    self.no_array_join(av);
+                }
+                if self.ast.structs.iter().any(|s| s.unknown) {
+                    for &sf in cands {
+                        for p in &self.ast.functions[sf].params {
+                            if let Some(pty) = p.ty
+                                && self.mentions_unknown(pty)
+                            {
+                                self.abandon();
+                            }
+                        }
+                    }
+                }
+                self.error(
+                    c,
+                    format!("no matching overload for call to {name}{failures}"),
+                );
+            }
+            if converting.len() > 1 {
+                ambiguous(self, &converting);
+            }
+            best = converting[0].clone();
+        }
+
+        let nm_is_some = nomatch.is_some();
+        self.judge_call_casts(cands, &best, &argnodes, &argvals, |tc, trial| {
+            let (mut ties, mut conv) = (Vec::new(), Vec::new());
+            tc.match_candidates(c, (cands, env), trial, (&mut ties, &mut conv), None, name);
+            if ties.len() == 1 {
+                return tc.same_match(&ties[0], &best);
+            }
+            let adt = trial.iter().any(|av| {
+                let t = av.ty.map(|ty| {
+                    if tc.is_plain_ref(ty) {
+                        tc.ast.types[ty].ref_sub().unwrap_or(ty)
+                    } else {
+                        ty
+                    }
+                });
+                matches!(
+                    t.map(|tid| &tc.ast.types[tid].kind),
+                    Some(TypeKind::Enum { .. })
+                )
+            });
+            ties.is_empty()
+                && conv.len() == 1
+                && !nm_is_some
+                && !adt
+                && tc.same_match(&conv[0], &best)
+        });
+
+        self.contextual_float_call(
+            c,
+            (cands, env),
+            (&argnodes, &mut argvals),
+            &mut best,
+            expected,
+            name,
+        );
+
+        let mut denv = None;
+        if best.nwritten < best.paramtypes.len() {
+            denv = self.param_default_env(&best);
+            self.add_param_defaults(
+                c,
+                &mut best,
+                &mut argnodes,
+                &mut argvals,
+                prenode.is_some(),
+                denv,
+            );
+        }
+        self.load_slice_args(&mut argvals, &best.paramtypes);
+        let cline = self.ast.nodes[c].line;
+        self.ref_slice_args(&mut argvals, &best.paramtypes, cline);
+
+        {
+            let saved_r = self.reachable;
+            self.reachable = entryreach;
+            self.bind_branches_by_ref(
+                &mut argnodes,
+                &mut argvals,
+                &best.paramtypes,
+                best.sf.unwrap(),
+                -1,
+                best.nwritten,
+            );
+            self.reachable = saved_r;
+        }
+
+        let spec = self.get_or_create_spec(&best, &mut argvals, c);
+        let opt_nodes: Vec<Option<NodeId>> = argnodes.iter().map(|&n| Some(n)).collect();
+        self.apply_callee_shrinks(c, spec, &argvals, name, &opt_nodes);
+        self.apply_callee_grows(c, spec, &argvals, name);
+
+        let argsreach = self.reachable;
+        self.reachable = entryreach;
+        self.recheck_args(c, (cands, denv), &mut best, &mut argnodes, -1, |_| {});
+
+        let best_sf = best.sf.unwrap();
+        if self.ast.functions[best_sf].is_extern {
+            let limit = best.paramtypes.len().min(argvals.len());
+            for i in 0..limit {
+                let pt = best.paramtypes[i];
+                if !self.ast.types[pt].is_ref_or_slice()
+                    || self.ast.types[pt].cq
+                    || argvals[i].prov.writable
+                {
+                    continue;
+                }
+                let (pname, pt_str) = (
+                    &self.ast.functions[best_sf].params[i].name,
+                    self.type_str(pt),
+                );
+                self.error(argnodes[i], format!("extern fn {name}: parameter {pname} of type {pt_str} takes a writable value; a read-only one needs the parameter declared const (§9.5)"));
+            }
+        }
+
+        self.set_arg_nodes(c, &argnodes);
+        if let Some(ci) = &mut self.ast.nodes[c].call_info {
+            ci.spec = Some(spec);
+        } else {
+            self.ast.nodes[c].call_info = Some(Box::new(CallInfo {
+                spec: Some(spec),
+                ..Default::default()
+            }));
+        }
+
+        self.check_callee_relative(c, spec, &argvals);
+        self.callees_return(c, &[spec], argsreach);
+        self.call_result(c, spec, &mut argvals)
+    }
+
+    pub fn recheck_args<F: FnMut(&mut Self)>(
+        &mut self,
+        c: NodeId,
+        cands_denv: (&[FnId], Option<FnSpecId>),
+        mi: &mut MatchInfo,
+        argnodes: &mut [NodeId],
+        skip: isize,
+        mut atskip: F,
+    ) {
+        let (cands, denv) = cands_denv;
+        let saved_curdst = std::mem::take(&mut self.curdst);
+        let sf = mi.sf.expect("MatchInfo must have a function");
+        let (paramtypes, nwritten) = (mi.paramtypes.clone(), mi.nwritten);
+
+        for i in 0..paramtypes.len() {
+            if i as isize == skip {
+                atskip(self);
+                continue;
+            }
+            self.unref_for_value_param(&mut argnodes[i], paramtypes[i]);
+            let p_type = self.ast.functions[sf].params[i].ty;
+            if i < nwritten
+                && self.user_ref_of(argnodes[i])
+                && cands.len() == 1
+                && let Some(pt) = p_type
+                && !self.has_generics(pt)
+                && matches!(self.ast.types[pt].kind, TypeKind::Ref { .. })
+            {
+                let sub = self.ast.types[pt].ref_sub().unwrap();
+                let loaded = self.load_type(sub);
+                if self.class_of(loaded) == SizeClass::Fixed {
+                    let child = match &self.ast.nodes[argnodes[i]].kind {
+                        NodeKind::Unary { expr, .. } => *expr,
+                        _ => argnodes[i],
+                    };
+                    let s = self.expr_str(child);
+                    self.warn(
+                        argnodes[i],
+                        format!("redundant &: {s} is passed by reference without it (§4.1)"),
+                    );
+                }
+            }
+            if i < nwritten {
+                let mut node = argnodes[i];
+                self.check_arg(&mut node, Some(paramtypes[i]));
+                argnodes[i] = node;
+            } else {
+                let mut node = argnodes[i];
+                let pt = paramtypes[i];
+                self.in_param_default(c, mi, denv, i, |tc| {
+                    tc.check_arg(&mut node, Some(pt));
+                });
+                argnodes[i] = node;
+            }
+            if self.class_of(paramtypes[i]) != SizeClass::Fixed {
+                self.ast.nodes[argnodes[i]].nf_temp = true;
+            }
+            self.set_arg_node(c, i, argnodes[i]);
+        }
+        self.curdst = saved_curdst;
+    }
+
+    pub fn callees_return(&mut self, c: NodeId, specs: &[FnSpecId], argsreach: bool) {
+        let mut mayreturn = false;
+        for &sp in specs {
+            let sf = self.ast.fnspecs[sp].sf;
+            self.checkfree_callee(c, sf);
+            self.apply_callee_rebinds(sp);
+            let rec = self.record_of(sp);
+            mayreturn = mayreturn || rec.is_none() || rec.unwrap().may_return;
+        }
+        self.reachable = self.reachable && argsreach && mayreturn;
+    }
+
+    pub fn bind_branches_by_ref(
+        &mut self,
+        argnodes: &mut [NodeId],
+        argvals: &mut [Val],
+        paramtypes: &[TypeId],
+        sf: FnId,
+        skip: isize,
+        end: usize,
+    ) {
+        let limit = paramtypes.len().min(argvals.len()).min(end);
+        for i in 0..limit {
+            if i as isize != skip {
+                let decl = self.ast.functions[sf].params[i].ty;
+                let (mut n, mut v) = (argnodes[i], argvals[i].clone());
+                self.bind_branch_by_ref(&mut n, &mut v, paramtypes[i], decl);
+                argnodes[i] = n;
+                argvals[i] = v;
+            }
+        }
+    }
+
+    pub fn bind_branch_by_ref(
+        &mut self,
+        n: &mut NodeId,
+        v: &mut Val,
+        pt: TypeId,
+        declared: Option<TypeId>,
+    ) {
+        let is_slice =
+            declared.is_some_and(|d| matches!(self.ast.types[d].kind, TypeKind::Slice { .. }));
+        if !is_slice {
+            self.no_array_join(v);
+        }
+        let byref = v.storagebranches
+            && matches!(
+                self.ast.types[pt].kind,
+                TypeKind::Ref {
+                    len_storage: None,
+                    ..
+                }
+            );
+        if !byref {
+            self.ref_copy_warnings(v);
+        }
+        if !byref && !self.viewed_whole(*n, v, pt) {
+            return;
+        }
+        let saved_curdst = std::mem::take(&mut self.curdst);
+        let saved_constslot = std::mem::replace(&mut self.constslot, false);
+        let saved_quiet = std::mem::replace(&mut self.quiet, true);
+
+        *v = self.check_value(n, Some(pt), true, false, false);
+
+        self.curdst = saved_curdst;
+        self.constslot = saved_constslot;
+        self.quiet = saved_quiet;
+    }
+}

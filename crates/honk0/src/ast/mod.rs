@@ -66,8 +66,7 @@ pub struct Ast {
     pub vardefs: Vec<VarDef>,
     pub structinsts: Vec<StructInst>,
     pub enuminsts: Vec<EnumInst>,
-    pub fnspecs: Vec<FnSpec>,
-    pub fvenvs: Vec<FnSpec>,
+    pub fnspecs: FnSpecVec,
     pub exemplarspecs: Vec<FnSpec>,
     pub shaders: HashMap<String, String>,
     pub imports: Vec<(Line, Line, String)>,
@@ -107,8 +106,7 @@ impl Ast {
             vardefs: Vec::new(),
             structinsts: Vec::new(),
             enuminsts: Vec::new(),
-            fnspecs: Vec::new(),
-            fvenvs: Vec::new(),
+            fnspecs: FnSpecVec::new(),
             exemplarspecs: Vec::new(),
             shaders: HashMap::new(),
             imports: Vec::new(),
@@ -159,6 +157,11 @@ impl Ast {
 
     pub fn drop_since(&mut self, m: DeclMark) {
         self.types.truncate(m.types_len);
+        for t in &mut self.types {
+            if t.twin.is_some_and(|tw| tw >= m.types_len) {
+                t.twin = None;
+            }
+        }
         self.nodes.truncate(m.nodes_len);
         self.functions.truncate(m.functions_len);
         self.structs.truncate(m.structs_len);
@@ -192,6 +195,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -211,9 +215,14 @@ impl Ast {
         if self.types[tid].cq {
             return tid;
         }
+        if let Some(tw) = self.types[tid].twin {
+            return tw;
+        }
         let mut copy = self.types[tid].clone();
         copy.cq = true;
+        copy.twin = Some(tid);
         let id = self.types.len();
+        self.types[tid].twin = Some(id);
         self.types.push(copy);
         id
     }
@@ -227,11 +236,64 @@ impl Ast {
         {
             return tid;
         }
+        if let Some(tw) = self.types[tid].twin {
+            return tw;
+        }
         let mut copy = self.types[tid].clone();
         copy.cq = false;
+        copy.twin = Some(tid);
         let id = self.types.len();
+        self.types[tid].twin = Some(id);
         self.types.push(copy);
         id
+    }
+
+    pub fn set_type_array_size(&mut self, tid: TypeId, v: i64) {
+        let twin = self.types[tid].twin;
+        if let TypeKind::Array { size, .. } = &mut self.types[tid].kind {
+            *size = v;
+        }
+        if let Some(tw) = twin
+            && let TypeKind::Array { size, .. } = &mut self.types[tw].kind
+        {
+            *size = v;
+        }
+    }
+
+    pub fn set_type_array_sub(&mut self, tid: TypeId, elem: TypeId) {
+        let twin = self.types[tid].twin;
+        if let TypeKind::Array { sub, .. } = &mut self.types[tid].kind {
+            *sub = elem;
+        }
+        if let Some(tw) = twin
+            && let TypeKind::Array { sub, .. } = &mut self.types[tw].kind
+        {
+            *sub = elem;
+        }
+    }
+
+    pub fn set_type_struct_inst(&mut self, tid: TypeId, inst_id: StructInstId) {
+        let twin = self.types[tid].twin;
+        if let TypeKind::Struct { inst, .. } = &mut self.types[tid].kind {
+            *inst = Some(inst_id);
+        }
+        if let Some(tw) = twin
+            && let TypeKind::Struct { inst, .. } = &mut self.types[tw].kind
+        {
+            *inst = Some(inst_id);
+        }
+    }
+
+    pub fn set_type_enum_inst(&mut self, tid: TypeId, inst_id: EnumInstId) {
+        let twin = self.types[tid].twin;
+        if let TypeKind::Enum { inst, .. } = &mut self.types[tid].kind {
+            *inst = Some(inst_id);
+        }
+        if let Some(tw) = twin
+            && let TypeKind::Enum { inst, .. } = &mut self.types[tw].kind
+        {
+            *inst = Some(inst_id);
+        }
     }
 
     pub fn no_index(&self, tid: TypeId) -> TypeId {
@@ -268,6 +330,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -308,6 +371,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -328,6 +392,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -349,6 +414,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -392,6 +458,7 @@ impl Ast {
             effects: Vec::new(),
             line,
             detail_id,
+            twin: None,
         });
         id
     }
@@ -523,30 +590,25 @@ impl Ast {
     }
 
     pub fn new_fun_val_env(&mut self, sf: FnId) -> FnSpecId {
-        let id = self.fvenvs.len();
-        let mut sp = FnSpec::new(id, sf);
-        sp.is_fun_val = true;
-        self.fvenvs.push(sp);
-        id
+        self.fnspecs.push_fvenv(FnSpec::new(0, sf))
     }
 
-    pub fn prim_type_for_token(&mut self, tok: TType, line: Line) -> TypeId {
-        let kind = match tok {
-            TType::TBool => TypeKind::PrimBool,
-            TType::TVarint => TypeKind::PrimInt(IntStorage::Varint),
-            TType::TI8 => TypeKind::PrimInt(IntStorage::I8),
-            TType::TI16 => TypeKind::PrimInt(IntStorage::I16),
-            TType::TI32 => TypeKind::PrimInt(IntStorage::I32),
-            TType::TI64 => TypeKind::PrimInt(IntStorage::I64),
-            TType::TU8 => TypeKind::PrimInt(IntStorage::U8),
-            TType::TU16 => TypeKind::PrimInt(IntStorage::U16),
-            TType::TU32 => TypeKind::PrimInt(IntStorage::U32),
-            TType::TU64 => TypeKind::PrimInt(IntStorage::U64),
-            TType::TF32 => TypeKind::PrimFloat { is_f32: true },
-            TType::TF64 => TypeKind::PrimFloat { is_f32: false },
+    pub fn prim_type_for_token(&mut self, tok: TType, _line: Line) -> TypeId {
+        match tok {
+            TType::TBool => self.bool_type,
+            TType::TVarint => self.int_types[IntStorage::Varint as usize],
+            TType::TI8 => self.int_types[IntStorage::I8 as usize],
+            TType::TI16 => self.int_types[IntStorage::I16 as usize],
+            TType::TI32 => self.int_types[IntStorage::I32 as usize],
+            TType::TI64 => self.int_types[IntStorage::I64 as usize],
+            TType::TU8 => self.int_types[IntStorage::U8 as usize],
+            TType::TU16 => self.int_types[IntStorage::U16 as usize],
+            TType::TU32 => self.int_types[IntStorage::U32 as usize],
+            TType::TU64 => self.int_types[IntStorage::U64 as usize],
+            TType::TF32 => self.flt_types[0],
+            TType::TF64 => self.flt_types[1],
             _ => unreachable!("not a primitive type token"),
-        };
-        self.new_type(kind, line)
+        }
     }
 
     pub fn qualified_name(ns: &str, name: &str) -> String {
@@ -565,11 +627,39 @@ impl Ast {
         self.namespaces.get(ns)
     }
 
-    pub fn report(&mut self, d: Diagnostic) {
+    pub fn diagnostic_text(&self, d: &Diagnostic, with_source: bool) -> String {
+        let known = d.file_idx < self.sources.len();
+        let filename = if known {
+            self.sources[d.file_idx].0.as_str()
+        } else {
+            ""
+        };
+        let src = if known && with_source {
+            Some(self.sources[d.file_idx].1.as_str())
+        } else {
+            None
+        };
+        crate::diag::render_diagnostic(d, filename, src, false)
+    }
+
+    pub fn report(&mut self, mut d: Diagnostic) {
+        d.warning = false;
+        if d.text.is_empty() {
+            d.text = self.diagnostic_text(&d, true);
+        }
         self.diagnostics.push(d);
     }
 
-    pub fn warn(&mut self, d: Diagnostic) {
+    pub fn warn(&mut self, mut d: Diagnostic) {
+        d.warning = true;
+        d.text = self.diagnostic_text(&d, false);
         self.warnings.push(d);
+    }
+
+    pub fn tail_of(&self, b: NodeId) -> Option<NodeId> {
+        match self.nodes[b].kind {
+            NodeKind::Block { tail, .. } => tail,
+            _ => None,
+        }
     }
 }

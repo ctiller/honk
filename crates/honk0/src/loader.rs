@@ -350,8 +350,33 @@ pub fn parse_program(
     });
 
     let mut declared: HashMap<String, DeclaredPackage> = HashMap::new();
-    let mut queue: Vec<(String, usize)> = vec![(norm_root.clone(), 0)];
+    let mut queue: Vec<(String, usize)> = Vec::new();
     let mut loaded: HashSet<String> = HashSet::from([norm_root.clone()]);
+    if let Some(parent) = root_path.parent()
+        && let Some(grand) = parent.parent()
+        && stdlib_dirs.iter().any(|sd| {
+            let a = norm_path(sd);
+            let b = norm_path(grand);
+            a.strip_prefix("./").unwrap_or(&a) == b.strip_prefix("./").unwrap_or(&b)
+        })
+    {
+        for p in collect_honk_files_sorted(parent).into_iter().rev() {
+            let np = norm_path(&p);
+            if loaded.insert(np.clone()) {
+                queue.push((np, 0));
+            }
+        }
+        if let Some(mod_name) = parent.file_name().and_then(|s| s.to_str()) {
+            let entry = grand.join(format!("{mod_name}.honk"));
+            if entry.is_file() {
+                let np = norm_path(&entry);
+                if loaded.insert(np.clone()) {
+                    queue.push((np, 0));
+                }
+            }
+        }
+    }
+    queue.push((norm_root.clone(), 0));
     let mut fileof: HashMap<String, usize> = HashMap::new();
     let mut importsof: Vec<Vec<String>> = Vec::new();
     let mut importedat: HashMap<String, (usize, Line, Line)> = HashMap::new();

@@ -242,6 +242,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         };
 
+        let decl_line = self.loc();
         let is_tracked = self.is_contextual("tracked")
             && (self.lex.next == TType::Struct || self.lex.next == TType::Enum)
             && {
@@ -254,7 +255,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
 
         if self.lex.token == TType::Struct {
-            return Some(self.parse_struct_decl(is_root, is_tracked, is_pub, is_local));
+            return Some(self.parse_struct_decl(decl_line, is_root, is_tracked, is_pub, is_local));
         }
         if self.lex.token == TType::Enum {
             return Some(self.parse_enum_decl(is_tracked, is_pub, is_local));
@@ -358,12 +359,13 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     pub fn parse_struct_decl(
         &mut self,
+        line: Line,
         is_root: bool,
         is_tracked: bool,
         _is_pub: bool,
         is_local: bool,
     ) -> NodeId {
-        let line = self.loc();
+        let first_type = self.ast.types.len();
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Struct);
         let (ns, name) = self.parse_decl_name("struct declaration");
@@ -389,6 +391,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
         let struct_id = self.ast.structs.len();
         self.ast.structs.push(SStruct {
@@ -418,6 +421,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_enum_decl(&mut self, is_tracked: bool, _is_pub: bool, is_local: bool) -> NodeId {
+        let first_type = self.ast.types.len();
         let line = self.loc();
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Enum);
@@ -472,6 +476,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
         let enum_id = self.ast.enums.len();
         self.ast.enums.push(SEnum {
@@ -530,6 +535,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_effect_decl(&mut self, is_pub: bool, is_local: bool) -> NodeId {
+        let first_type = self.ast.types.len();
         let line = self.loc();
         self.advance();
         let (ns, name) = self.parse_decl_name("effect declaration");
@@ -573,6 +579,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
         let eff_id = self.ast.effects.len();
         self.ast.effects.push(SEffect {
@@ -597,6 +604,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_handler_decl(&mut self, is_pub: bool, is_local: bool) -> NodeId {
+        let first_type = self.ast.types.len();
         let line = self.loc();
         self.advance();
         let (ns, name) = self.parse_decl_name("handler declaration");
@@ -617,7 +625,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
 
         let (eff_ns, eff_name) = self.parse_qualified_name();
-        let effect_name = Ast::qualified_name(&eff_ns, &eff_name);
+        let (eff_leaf, eff_qns, _) = crate::ast::split_name(&eff_name, &eff_ns);
+        let effect_name = Ast::qualified_name(eff_qns, eff_leaf);
         let mut effect_args = Vec::new();
         if self.lex.token == TType::Lt {
             effect_args = self.parse_tyargs();
@@ -660,6 +669,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
         let handler_id = self.ast.handlers.len();
         self.ast.handlers.push(SHandler {

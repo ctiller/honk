@@ -10,10 +10,12 @@ pub mod expansion_bind;
 pub mod frontmatter;
 pub mod lexer;
 pub mod loader;
+pub mod lower_effects;
 pub mod parser;
 pub mod resolve;
 pub mod runner;
 pub mod token;
 pub mod type_queries;
+pub mod typecheck;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

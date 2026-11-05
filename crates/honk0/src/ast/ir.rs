@@ -129,6 +129,10 @@ impl Roots {
         changed
     }
 
+    pub fn add(&mut self, o: &Roots) -> bool {
+        self.add_roots(o)
+    }
+
     pub fn weaken(&mut self) {
         for a in &mut self.alts {
             a.exact = false;
@@ -179,15 +183,15 @@ impl Roots {
         !self.alts.is_empty() && self.alts.iter().all(|a| a.slotread)
     }
 
-    pub fn has(&self, r: VarDefId) -> bool {
-        self.alts.iter().any(|a| a.root == Some(r))
+    pub fn has(&self, r: Option<VarDefId>) -> bool {
+        self.alts.iter().any(|a| a.root == r)
     }
 
-    pub fn any<F: Fn(&RootAlt) -> bool>(&self, f: F) -> bool {
+    pub fn any<F: FnMut(&RootAlt) -> bool>(&self, f: F) -> bool {
         self.alts.iter().any(f)
     }
 
-    pub fn all<F: Fn(&RootAlt) -> bool>(&self, f: F) -> bool {
+    pub fn all<F: FnMut(&RootAlt) -> bool>(&self, f: F) -> bool {
         self.alts.iter().all(f)
     }
 }
@@ -200,6 +204,19 @@ pub struct Prov {
     pub fresh_view: bool,
     pub reusable: i32,
     pub reached: Option<TypeId>,
+}
+
+impl std::ops::Deref for Prov {
+    type Target = Roots;
+    fn deref(&self) -> &Self::Target {
+        &self.roots
+    }
+}
+
+impl std::ops::DerefMut for Prov {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.roots
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -260,6 +277,19 @@ pub struct Val {
     pub holderset: bool,
     pub holderfrom: Option<VarDefId>,
     pub fnv: Option<FnValBind>,
+}
+
+impl std::ops::Deref for Val {
+    type Target = Prov;
+    fn deref(&self) -> &Self::Target {
+        &self.prov
+    }
+}
+
+impl std::ops::DerefMut for Val {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.prov
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -337,7 +367,7 @@ impl VarDef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone)]
 pub struct RootArg {
     pub cls: i32,
     pub owner_param: i32,
@@ -358,6 +388,51 @@ pub struct RootArg {
     pub pool: Option<VarDefId>,
     pub depth: i32,
     pub depth_key: i32,
+}
+
+impl PartialEq for RootArg {
+    fn eq(&self, o: &Self) -> bool {
+        self.cls == o.cls
+            && self.owner_param == o.owner_param
+            && self.owner_field == o.owner_field
+            && self.writable == o.writable
+            && self.reusable == o.reusable
+            && self.grow_shrink == o.grow_shrink
+            && self.gs_via == o.gs_via
+            && self.slot_read == o.slot_read
+            && self.byte_view == o.byte_view
+            && self.pool == o.pool
+            && self.held_exact == o.held_exact
+            && self.unknown == o.unknown
+    }
+}
+
+impl Eq for RootArg {}
+
+impl Default for RootArg {
+    fn default() -> Self {
+        Self {
+            cls: 0,
+            owner_param: -1,
+            owner_field: -1,
+            writable: true,
+            reusable: 0,
+            grow_shrink: false,
+            gs_via: false,
+            gs_elems: Vec::new(),
+            one_array: Vec::new(),
+            slot_read: false,
+            unknown: false,
+            byte_view: false,
+            exact: true,
+            held_exact: false,
+            concrete: false,
+            via: Vec::new(),
+            pool: None,
+            depth: 0,
+            depth_key: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -406,13 +481,44 @@ pub struct LiveShrink {
     pub in_place: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+impl Default for LiveShrink {
+    fn default() -> Self {
+        Self {
+            shrunk: None,
+            shrunk_exact: true,
+            bound: None,
+            live: None,
+            live_exact: true,
+            live_projected: false,
+            pointee: None,
+            byte_view: false,
+            grow_only: false,
+            name: String::new(),
+            contents: false,
+            in_place: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RetRoot {
     pub alts: Roots,
     pub writable: bool,
     pub byte_view: bool,
     pub fresh_view: bool,
     pub set: bool,
+}
+
+impl Default for RetRoot {
+    fn default() -> Self {
+        Self {
+            alts: Roots::default(),
+            writable: true,
+            byte_view: false,
+            fresh_view: false,
+            set: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +561,16 @@ pub struct RelativeStore {
     pub result: i32,
 }
 
+impl Default for RelativeStore {
+    fn default() -> Self {
+        Self {
+            source: Roots::default(),
+            destination: Roots::default(),
+            result: -1,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShrinkOrder {
     pub param: i32,
@@ -464,7 +580,19 @@ pub struct ShrinkOrder {
     pub kills: Vec<(usize, String)>,
 }
 
-#[derive(Debug, Clone, Default)]
+impl Default for ShrinkOrder {
+    fn default() -> Self {
+        Self {
+            param: -1,
+            external: None,
+            bound: None,
+            before: 0,
+            kills: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FnRecord {
     pub relative_stores: Vec<RelativeStore>,
     pub may_return: bool,
@@ -475,77 +603,32 @@ pub struct FnRecord {
     pub shrink_external_bounds: Vec<BoundShrink<VarDefId>>,
     pub shrink_param_bounds: Vec<BoundShrink<i32>>,
     pub live_shrinks: Vec<LiveShrink>,
-    pub grow_externals: Vec<(VarDefId, Vec<TypeId>)>,
-    pub grow_params: Vec<(i32, Vec<TypeId>)>,
+    pub grow_externals: Vec<(VarDefId, Vec<Option<TypeId>>)>,
+    pub grow_params: Vec<(i32, Vec<Option<TypeId>>)>,
     pub class_events: Vec<StoreEvent>,
     pub shrink_orders: Vec<ShrinkOrder>,
     pub event_start: usize,
     pub event_end: usize,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct FnSpec {
-    pub id: usize,
-    pub sf: FnId,
-    pub lex_parent: Option<FnSpecId>,
-    pub is_fun_val: bool,
-    pub arg_types: Vec<TypeId>,
-    pub roots: Vec<RootArg>,
-    pub views: Vec<RootArg>,
-    pub narrowed_env: Vec<VarDefId>,
-    pub env_reads: Vec<EnvRead>,
-    pub env_exits: Vec<EnvRead>,
-    pub outer_exits: Vec<OuterExit>,
-    pub lit_params: Vec<usize>,
-    pub lit_adapts: Vec<LitAdapt>,
-    pub lit_flows: Vec<LitFlow>,
-    pub fn_vals: Vec<(String, FnValBind)>,
-    pub bindings: Vec<(String, TypeId)>,
-    pub body: Option<NodeId>,
-    pub params: Vec<VarDefId>,
-    pub rets: Vec<TypeId>,
-    pub rets_known: bool,
-    pub in_progress: bool,
-    pub failed: bool,
-    pub exemplar: Option<FnId>,
-    pub in_cycle: bool,
-    pub cycle_link: Option<FnSpecId>,
-    pub cycle_members: Vec<FnSpecId>,
-    pub record: FnRecord,
-    pub prev: Option<Box<FnRecord>>,
-    pub rounds: i32,
-    pub stale: bool,
-    pub class_roots: Vec<VarDefId>,
-    pub joined_at: Line,
-    pub needs: Vec<FnSpecId>,
-    pub has_defer: bool,
-    pub need_edges: Vec<(NodeId, Vec<(FnId, FnSpecId)>)>,
-    pub stores_out: bool,
-    pub rel_named_result: bool,
-    pub uses: i32,
-    pub live: bool,
-    pub out_of_line: bool,
-    pub c_inline: bool,
-}
-
-impl FnSpec {
-    pub fn new(id: usize, sf: FnId) -> Self {
+impl Default for FnRecord {
+    fn default() -> Self {
         Self {
-            id,
-            sf,
-            ..Default::default()
+            relative_stores: Vec::new(),
+            may_return: true,
+            ret_roots: Vec::new(),
+            rebound_optionals: Vec::new(),
+            shrink_externals: Vec::new(),
+            shrink_params: Vec::new(),
+            shrink_external_bounds: Vec::new(),
+            shrink_param_bounds: Vec::new(),
+            live_shrinks: Vec::new(),
+            grow_externals: Vec::new(),
+            grow_params: Vec::new(),
+            class_events: Vec::new(),
+            shrink_orders: Vec::new(),
+            event_start: 0,
+            event_end: 0,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ExpansionArg {
-    pub name: String,
-    pub ty: Option<TypeId>,
-    pub node: Option<NodeId>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ExpansionClone {
-    pub args: Vec<ExpansionArg>,
 }

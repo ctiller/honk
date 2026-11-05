@@ -26,38 +26,71 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_expr_no_struct_lit(&mut self) -> NodeId {
-        let saved = self.in_cond;
-        self.in_cond = true;
+        let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+        (self.in_cond, self.stmt_level, self.stmt_ended) = (true, false, false);
         let e = self.parse_expr();
-        self.in_cond = saved;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
         e
     }
 
     pub fn parse_expr(&mut self) -> NodeId {
         let line = self.loc();
         match self.lex.token {
-            TType::If => self.parse_if(),
-            TType::Match => self.parse_match(),
+            TType::If => {
+                let e = self.parse_if();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
+                e
+            }
+            TType::Match => {
+                let e = self.parse_match();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
+                e
+            }
             TType::Block => {
                 self.advance();
                 let b = self.parse_block_expr();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
                 let id = self.ast.new_node(NodeKind::EarlyBlock(b), line);
                 self.ast.finish(id, self.prev_loc())
             }
-            TType::LCurly => self.parse_block_expr(),
+            TType::LCurly => {
+                let b = self.parse_block_expr();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
+                b
+            }
             TType::While => {
                 self.advance();
                 let (cond, body) = (self.parse_expr_no_struct_lit(), self.parse_block_expr());
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
                 let id = self.ast.new_node(NodeKind::While { cond, body }, line);
                 self.ast.finish(id, self.prev_loc())
             }
             TType::Loop => {
                 self.advance();
                 let body = self.parse_block_expr();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
                 let id = self.ast.new_node(NodeKind::LoopExpr { body }, line);
                 self.ast.finish(id, self.prev_loc())
             }
-            TType::For => self.parse_for(),
+            TType::For => {
+                let e = self.parse_for();
+                if self.stmt_level {
+                    self.stmt_ended = true;
+                }
+                e
+            }
             TType::Guard => {
                 self.fail("guard is a statement: it guards the rest of the block it is in");
                 let id = self.ast.new_node(NodeKind::NullLit, line);
@@ -70,6 +103,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::Return => {
                 self.advance();
+                let saved = (self.stmt_level, self.stmt_ended);
+                (self.stmt_level, self.stmt_ended) = (false, false);
                 let mut vals = Vec::new();
                 if self.lex.token != TType::Semi
                     && self.lex.token != TType::RCurly
@@ -90,6 +125,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     from = r_name;
                     ns = r_ns;
                 }
+                (self.stmt_level, self.stmt_ended) = saved;
                 let mut r = self.ast.new_node(NodeKind::Return { vals, from, ns }, line);
                 r = self.ast.finish(r, self.prev_loc());
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {
@@ -105,11 +141,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::Break => {
                 self.advance();
+                let saved = (self.stmt_level, self.stmt_ended);
+                (self.stmt_level, self.stmt_ended) = (false, false);
                 let val = if self.lex.token != TType::Semi && self.lex.token != TType::RCurly {
                     Some(self.parse_expr())
                 } else {
                     None
                 };
+                (self.stmt_level, self.stmt_ended) = saved;
                 let id = self.ast.new_node(NodeKind::Break(val), line);
                 self.ast.finish(id, self.prev_loc())
             }
@@ -231,8 +270,8 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_arms(&mut self, arms: &mut Vec<MatchArm>) {
-        let saved = self.in_cond;
-        self.in_cond = true;
+        let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+        (self.stmt_level, self.stmt_ended) = (false, false);
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             if self.lex.token == TType::Const && self.lex.next == TType::For {
                 let cf = self.parse_const_for_mode(false, true, self.loc());
@@ -248,9 +287,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 let pat = self.parse_pattern();
                 self.expect_context(TType::FatArrow, "match arm");
-                self.in_cond = false;
                 let body = self.parse_expr();
-                self.in_cond = true;
                 arms.push(MatchArm {
                     pat: Some(pat),
                     body: Some(body),
@@ -266,7 +303,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.advance();
         }
-        self.in_cond = saved;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
     }
 
     pub fn parse_pattern(&mut self) -> Pattern {
@@ -399,6 +436,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_binary(&mut self, min_prec: i32) -> NodeId {
         let mut l = self.parse_unary();
         loop {
+            if self.stmt_ended {
+                return l;
+            }
             let prec = bin_prec(self.lex.token);
             if prec < min_prec || prec == 0 {
                 return l;
@@ -406,7 +446,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             let op = self.lex.token;
             let line = self.loc();
             self.advance();
+            let (sl, se) = (self.stmt_level, self.stmt_ended);
+            self.stmt_level = false;
+            self.stmt_ended = false;
             let r = self.parse_binary(prec + 1);
+            self.stmt_level = sl;
+            self.stmt_ended = se;
             let id = self
                 .ast
                 .new_node(NodeKind::Binary { op, lhs: l, rhs: r }, line);
@@ -420,7 +465,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             TType::Minus | TType::Not | TType::BitNot | TType::BitAnd => {
                 let op = self.lex.token;
                 self.advance();
+                let (sl, se) = (self.stmt_level, self.stmt_ended);
+                self.stmt_level = false;
+                self.stmt_ended = false;
                 let expr = self.parse_unary();
+                self.stmt_level = sl;
+                self.stmt_ended = se;
                 let id = self.ast.new_node(NodeKind::Unary { op, expr }, line);
                 self.ast.finish(id, self.prev_loc())
             }
@@ -431,6 +481,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_postfix(&mut self) -> NodeId {
         let mut e = self.parse_primary();
         loop {
+            if self.stmt_ended {
+                return e;
+            }
             let line = self.loc();
             match self.lex.token {
                 TType::LParen => {
@@ -517,8 +570,10 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_call_rest(&mut self, callee: NodeId, tyargs: Vec<TypeId>, line: Line) -> NodeId {
-        let saved = self.in_cond;
+        let (saved, sl, se) = (self.in_cond, self.stmt_level, self.stmt_ended);
         self.in_cond = false;
+        self.stmt_level = false;
+        self.stmt_ended = false;
         let mut args = Vec::new();
         while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
             args.push(self.parse_expr());
@@ -529,8 +584,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.expect_context(TType::RParen, "call arguments");
         self.in_cond = saved;
+        self.stmt_level = sl;
+        self.stmt_ended = se;
         let trailing = if self.lex.token == TType::LCurly && !self.in_cond {
-            Some(self.parse_fun_val(self.loc(), false))
+            let fv = self.parse_fun_val(self.loc(), false);
+            if self.stmt_level {
+                self.stmt_ended = true;
+            }
+            Some(fv)
         } else {
             None
         };
@@ -548,8 +609,8 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     pub fn parse_index_or_slice(&mut self, obj: NodeId, line: Line) -> NodeId {
         self.advance();
-        let saved = self.in_cond;
-        self.in_cond = false;
+        let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+        (self.in_cond, self.stmt_level, self.stmt_ended) = (false, false, false);
         let mut lo = None;
         let mut lo_from_end = false;
         let mut is_slice = self.lex.token == TType::DotDot;
@@ -594,7 +655,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             )
         };
         self.expect_context(TType::RBracket, "indexing");
-        self.in_cond = saved;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
         self.ast.finish(res, self.prev_loc())
     }
 }

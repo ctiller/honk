@@ -110,6 +110,7 @@ pub struct TypeExpr {
     pub effects: Vec<EffectRef>,
     pub line: Line,
     pub detail_id: usize,
+    pub twin: Option<TypeId>,
 }
 
 pub fn int_storage_name(s: IntStorage) -> &'static str {
@@ -367,6 +368,90 @@ pub fn is_index_t(t: &TypeExpr) -> bool {
 
 pub fn is_f32(t: &TypeExpr) -> bool {
     matches!(t.kind, TypeKind::PrimFloat { is_f32: true })
+}
+
+impl TypeExpr {
+    pub fn is_ref_or_slice(&self) -> bool {
+        is_ref_or_slice(self)
+    }
+
+    pub fn is_optional(&self) -> bool {
+        is_optional(self)
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        is_opaque(self)
+    }
+
+    pub fn is_plain_ref(&self) -> bool {
+        is_plain_ref(self)
+    }
+
+    pub fn is_rel_ref(&self) -> bool {
+        is_rel_ref(self)
+    }
+
+    pub fn is_self_rel_ref(&self) -> bool {
+        is_self_rel_ref(self)
+    }
+
+    pub fn is_array_kind(&self, k: ArrayKind) -> bool {
+        is_array_kind(self, k)
+    }
+
+    pub fn carries_pool(&self, types: &[TypeExpr]) -> bool {
+        carries_pool(types, self)
+    }
+
+    pub fn is_int_t(&self) -> bool {
+        is_int_t(self)
+    }
+
+    pub fn is_varint_t(&self) -> bool {
+        is_varint_t(self)
+    }
+
+    pub fn is_u8(&self) -> bool {
+        is_u8(self)
+    }
+
+    pub fn is_index_t(&self) -> bool {
+        is_index_t(self)
+    }
+
+    pub fn is_f32(&self) -> bool {
+        is_f32(self)
+    }
+
+    pub fn ref_sub(&self) -> Option<TypeId> {
+        match self.kind {
+            TypeKind::Ref { sub, .. } => Some(sub),
+            _ => None,
+        }
+    }
+
+    pub fn slice_sub(&self) -> Option<TypeId> {
+        match self.kind {
+            TypeKind::Slice { sub } => Some(sub),
+            _ => None,
+        }
+    }
+
+    pub fn array_sub(&self) -> Option<TypeId> {
+        match self.kind {
+            TypeKind::Array { sub, .. } => Some(sub),
+            _ => None,
+        }
+    }
+
+    pub fn sub(&self) -> Option<TypeId> {
+        match self.kind {
+            TypeKind::Ref { sub, .. } | TypeKind::Slice { sub } | TypeKind::Array { sub, .. } => {
+                Some(sub)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]

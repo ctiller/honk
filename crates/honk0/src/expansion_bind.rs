@@ -150,6 +150,8 @@ impl ExpansionBinder {
             self.hide(&sf.name, false);
             for g in &sf.generics {
                 self.hide(&g.name, true);
+            }
+            for g in &sf.generics {
                 self.opt_type(ast, g.bound);
             }
             for p in &sf.params {
@@ -237,6 +239,8 @@ impl ExpansionBinder {
                     }
                     for p in &params {
                         self.hide(&p.name, false);
+                    }
+                    for p in &params {
                         self.opt_type(ast, p.ty);
                     }
                     self.walk(ast, body);

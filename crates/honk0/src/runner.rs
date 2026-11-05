@@ -30,6 +30,266 @@ pub fn check_file_parse(
     Ok((fm, ast))
 }
 
+pub fn check_file(
+    path: &Path,
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+    library: bool,
+    nomain: bool,
+) -> Result<(Frontmatter, Ast), String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let fm = split_frontmatter(&src)
+        .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    let mut ast = Ast::new();
+    if parse_program(path, &src, &mut ast, stdlib_dirs) {
+        crate::erase_proofs::erase_proofs(&mut ast, admit);
+        if ast.diagnostics.is_empty() {
+            crate::lower_effects::lower_effects(&mut ast);
+        }
+        if ast.diagnostics.is_empty() {
+            crate::typecheck::typecheck_program(&mut ast, library, nomain);
+        }
+    }
+    Ok((fm, ast))
+}
+
+pub fn verify_test_file_typecheck(
+    path: &Path,
+    repo_root: &Path,
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+) -> Result<bool, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    verify_source_typecheck(path, &src, repo_root, stdlib_dirs, admit)
+}
+
+pub fn verify_source_typecheck(
+    path: &Path,
+    src: &str,
+    _repo_root: &Path,
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+) -> Result<bool, String> {
+    let fm = split_frontmatter(src)
+        .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    let mut ast = Ast::new();
+    parse_program(path, src, &mut ast, stdlib_dirs);
+
+    let expect = fm.expect.as_deref();
+    let phase = fm.phase.as_deref();
+    if expect == Some("helper") {
+        if !ast.diagnostics.is_empty() {
+            let d = &ast.diagnostics[0];
+            return Err(format!(
+                "{}: helper failed in parse phase at {}:{}: {}",
+                path.display(),
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        return Ok(false);
+    }
+
+    if expect == Some("reject") && phase == Some("parse") {
+        let msg = fm.message.as_deref().unwrap_or("");
+        if ast.diagnostics.is_empty() {
+            return Err(format!(
+                "{}: expected parse rejection '{}', but parsed cleanly",
+                path.display(),
+                msg
+            ));
+        }
+        let d = &ast.diagnostics[0];
+        if let Some(exp_line) = fm.line
+            && d.line != exp_line
+        {
+            return Err(format!(
+                "{}: expected parse error at line {}, got {}:{}: {}",
+                path.display(),
+                exp_line,
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        if let Some(exp_col) = fm.column
+            && d.col != exp_col
+        {
+            return Err(format!(
+                "{}: expected parse error at column {}, got {}:{}: {}",
+                path.display(),
+                exp_col,
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        if let Some(exp_msg) = fm.message.as_deref()
+            && !d.message.contains(exp_msg)
+            && !d.text.contains(exp_msg)
+            && !d.related.iter().any(|r| r.message.contains(exp_msg))
+        {
+            return Err(format!(
+                "{}: expected error message containing {:?}, got {:?}",
+                path.display(),
+                exp_msg,
+                d.message
+            ));
+        }
+        return Ok(true);
+    }
+
+    if !ast.diagnostics.is_empty() {
+        let d = &ast.diagnostics[0];
+        return Err(format!(
+            "{}: unexpected parse error at {}:{}: {}",
+            path.display(),
+            d.line,
+            d.col,
+            d.message
+        ));
+    }
+
+    if src.contains("\n// parse-only:") || src.starts_with("// parse-only:") {
+        return Ok(false);
+    }
+
+    let is_stdlib = !fm.present;
+    crate::erase_proofs::erase_proofs(&mut ast, admit);
+    if ast.diagnostics.is_empty() {
+        crate::lower_effects::lower_effects(&mut ast);
+    }
+    if ast.diagnostics.is_empty() {
+        crate::typecheck::typecheck_program(&mut ast, false, is_stdlib);
+    }
+
+    if expect == Some("reject") && (phase == Some("typecheck") || phase == Some("proof")) {
+        if phase == Some("proof") && admit {
+            return Ok(false);
+        }
+        let msg = fm.message.as_deref().unwrap_or("");
+        if ast.diagnostics.is_empty() {
+            return Err(format!(
+                "{}: expected {:?} rejection '{}', but typechecked cleanly",
+                path.display(),
+                phase.unwrap_or("typecheck"),
+                msg
+            ));
+        }
+        let d = &ast.diagnostics[0];
+        if let Some(exp_line) = fm.line
+            && d.line != exp_line
+        {
+            return Err(format!(
+                "{}: expected error at line {}, got {}:{}: {}",
+                path.display(),
+                exp_line,
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        if let Some(exp_col) = fm.column
+            && d.col != exp_col
+        {
+            return Err(format!(
+                "{}: expected error at column {}, got {}:{}: {}",
+                path.display(),
+                exp_col,
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        if let Some(exp_msg) = fm.message.as_deref()
+            && !d.message.contains(exp_msg)
+            && !d.text.contains(exp_msg)
+            && !d.related.iter().any(|r| r.message.contains(exp_msg))
+        {
+            return Err(format!(
+                "{}: expected error message containing {:?}, got {:?}",
+                path.display(),
+                exp_msg,
+                d.message
+            ));
+        }
+        Ok(true)
+    } else {
+        if !ast.diagnostics.is_empty() {
+            let d = &ast.diagnostics[0];
+            return Err(format!(
+                "{}: expected ok, got typecheck error at {}:{}: {}",
+                path.display(),
+                d.line,
+                d.col,
+                d.message
+            ));
+        }
+        Ok(false)
+    }
+}
+
+pub fn run_typecheck_suite(
+    repo_root: &Path,
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+) -> Result<(usize, usize), Vec<String>> {
+    let mut files = Vec::new();
+    collect_honk_files(&repo_root.join("tests"), &mut files);
+    let mut stdlib_files = Vec::new();
+    collect_honk_files(&repo_root.join("stdlib"), &mut stdlib_files);
+    for p in stdlib_files {
+        let is_submodule = p.parent().is_some_and(|dir| {
+            let pkg_name = dir.file_name().and_then(|n| n.to_str());
+            let mod_file = pkg_name.map(|pkg| format!("{pkg}.honk"));
+            let is_mod = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "mod.honk" || Some(n) == mod_file.as_deref());
+            !is_mod
+                && (dir.join("mod.honk").is_file()
+                    || mod_file.as_deref().is_some_and(|mf| {
+                        dir.join(mf).is_file()
+                            || dir.parent().is_some_and(|gp| gp.join(mf).is_file())
+                    }))
+        });
+        if !is_submodule {
+            files.push(p);
+        }
+    }
+    files.sort();
+
+    let results: Vec<Result<bool, String>> = files
+        .par_iter()
+        .map(|path| verify_test_file_typecheck(path, repo_root, stdlib_dirs, admit))
+        .collect();
+
+    let mut total_checked = 0;
+    let mut reject_verified = 0;
+    let mut failures = Vec::new();
+
+    for res in results {
+        total_checked += 1;
+        match res {
+            Ok(is_reject) => {
+                if is_reject {
+                    reject_verified += 1;
+                }
+            }
+            Err(e) => {
+                failures.push(e);
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok((total_checked, reject_verified))
+    } else {
+        Err(failures)
+    }
+}
+
 pub fn verify_test_file_parse(
     path: &Path,
     repo_root: &Path,
@@ -86,6 +346,8 @@ pub fn verify_source_parse(
         }
         if let Some(exp_msg) = fm.message.as_deref()
             && !d.message.contains(exp_msg)
+            && !d.text.contains(exp_msg)
+            && !d.related.iter().any(|r| r.message.contains(exp_msg))
         {
             return Err(format!(
                 "{}: expected error message containing {:?}, got {:?}",

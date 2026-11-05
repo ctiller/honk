@@ -205,6 +205,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
         let qname = Ast::qualified_name(&ns, &name);
 
+        let first_type = self.ast.types.len();
         let saved = self.current_generics.len();
         let generics = self.parse_generic_params();
 
@@ -294,6 +295,48 @@ impl<'a, 'b> Parser<'a, 'b> {
             VerifiedMode::Verified(v) => v,
         };
 
+        let outer = self.cur_fn;
+        let is_checkfree =
+            is_checkfree || (nested && outer.is_some_and(|o| self.ast.functions[o].checkfree));
+        let fn_id = self.ast.functions.len();
+        self.ast.functions.push(SFunction {
+            name: name.clone(),
+            ns: ns.clone(),
+            qname,
+            cname: String::new(),
+            dylib,
+            is_pub,
+            is_nested: nested,
+            is_extern,
+            is_export,
+            is_simd,
+            is_inline,
+            is_rec: is_recursive,
+            is_thread: is_thread_fn,
+            is_spec,
+            is_property,
+            is_proof,
+            checkfree: is_checkfree,
+            reads_all_tops: false,
+            takes_loc: false,
+            verified_props,
+            outer,
+            generics: generics.clone(),
+            params,
+            has_rets,
+            rets,
+            has_effect_row,
+            effects,
+            contracts,
+            body: None,
+            broken: false,
+            broken_sig: false,
+            specs: Vec::new(),
+            line,
+            end: line,
+            doc,
+        });
+
         let mut body = None;
         if is_extern {
             if self.lex.token == TType::Assign {
@@ -328,52 +371,27 @@ impl<'a, 'b> Parser<'a, 'b> {
                 cname = name.clone();
             }
             self.fn_depth += 1;
+            let saved_fn = self.cur_fn.replace(fn_id);
             let b = self.parse_block_expr();
+            self.cur_fn = saved_fn;
             self.fn_depth -= 1;
             body = Some(b);
         }
 
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
-        let fn_id = self.ast.functions.len();
-        self.ast.functions.push(SFunction {
-            name: name.clone(),
-            ns: ns.clone(),
-            qname,
-            cname,
-            dylib,
-            is_pub,
-            is_nested: nested,
-            is_extern,
-            is_export,
-            is_simd,
-            is_inline,
-            is_rec: is_recursive,
-            is_thread: is_thread_fn,
-            is_spec,
-            is_property,
-            is_proof,
-            checkfree: is_checkfree,
-            reads_all_tops: false,
-            takes_loc: false,
-            verified_props,
-            outer: None,
-            generics,
-            params,
-            has_rets,
-            rets,
-            has_effect_row,
-            effects,
-            contracts,
-            body,
-            broken: false,
-            broken_sig: false,
-            specs: Vec::new(),
-            line,
-            end,
-            doc,
-        });
+        let sf = &mut self.ast.functions[fn_id];
+        sf.reads_all_tops = is_extern && cname == "gs_trim_memory";
+        sf.takes_loc = is_extern
+            && matches!(
+                cname.as_str(),
+                "gs_slice_pool_place" | "gs_slice_pool_free" | "gs_slice_pool_regrow"
+            );
+        sf.cname = cname;
+        sf.body = body;
+        sf.end = end;
 
         if !nested && !(name == "main" && self.file_idx != 0) {
             self.ast

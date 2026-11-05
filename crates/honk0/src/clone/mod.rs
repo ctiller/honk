@@ -22,6 +22,7 @@ pub struct ExpansionClone {
     pub trace: String,
     pub size: usize,
     pub max_nodes: usize,
+    pub pending_error: Option<(Line, String)>,
     pub error: Option<Box<dyn FnMut(Line, String)>>,
 }
 
@@ -34,6 +35,7 @@ impl ExpansionClone {
             trace,
             size: 0,
             max_nodes: Self::MAX_NODES,
+            pending_error: None,
             error: None,
         }
     }
@@ -41,6 +43,9 @@ impl ExpansionClone {
         self.args.iter().find(|a| a.binding == id)
     }
     pub fn report_error(&mut self, line: Line, msg: String) {
+        if self.pending_error.is_none() {
+            self.pending_error = Some((line, msg.clone()));
+        }
         if let Some(err) = &mut self.error {
             err(line, msg);
         }
@@ -153,6 +158,7 @@ pub fn clone_expansion_type(
                 *expansion_error = msg;
             }
             n.detail_id = ast.alloc_detail_id();
+            n.twin = None;
             let nid = ast.types.len();
             ast.types.push(n);
             nid
@@ -231,6 +237,7 @@ pub fn clone_expansion_type(
     }
 
     new_te.detail_id = ast.alloc_detail_id();
+    new_te.twin = None;
     let nid = ast.types.len();
     ast.types.push(new_te);
     nid
@@ -366,9 +373,9 @@ fn clone_node_kind(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClo
             then_b,
             else_b,
         } => {
-            *cond = clone_node(ast, *cond, exp);
-            *then_b = clone_node(ast, *then_b, exp);
             *else_b = else_b.map(|n| clone_node(ast, n, exp));
+            *then_b = clone_node(ast, *then_b, exp);
+            *cond = clone_node(ast, *cond, exp);
         }
         NodeKind::MatchExpr { scrutinee, arms } => {
             *scrutinee = clone_node(ast, *scrutinee, exp);
@@ -492,6 +499,9 @@ fn clone_node_kind(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClo
 
 pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClone>) -> NodeId {
     if let Some(ctx) = exp.as_deref_mut() {
+        if ctx.pending_error.is_some() {
+            return id;
+        }
         ctx.size += 1;
         if ctx.size > ctx.max_nodes {
             let line = ast.nodes[id].line;
@@ -502,6 +512,7 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
                     ctx.max_nodes
                 ),
             );
+            return id;
         }
     }
 

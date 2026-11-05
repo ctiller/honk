@@ -1,0 +1,561 @@
+use crate::ast::*;
+use crate::diag::Line;
+use crate::token::{ArrayKind, IntStorage};
+
+use super::state::*;
+
+impl<'a> TypeCheck<'a> {
+    pub fn check_node(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
+        match self.ast.nodes[n].kind {
+            NodeKind::IntLit { .. } => self.check_int_lit(n),
+            NodeKind::FltLit { .. } => self.check_flt_lit(n),
+            NodeKind::BoolLit(_) => self.check_bool_lit(n),
+            NodeKind::NullLit => self.check_null_lit(n, expected),
+            NodeKind::SelfRef => self.check_self_ref(n),
+            NodeKind::StrLit { .. } => self.check_str_lit(n, expected),
+            NodeKind::Ident { .. } => self.check_ident(n),
+            NodeKind::ArrayLit { .. } => self.check_array_lit(n, expected),
+            NodeKind::StructLit { .. } => self.check_struct_lit(n, expected),
+            NodeKind::Unary { .. } => self.check_unary(n),
+            NodeKind::Binary { .. } => self.check_binary(n),
+            NodeKind::Dot { .. } => self.check_dot(n),
+            NodeKind::Index { .. } => self.check_index(n),
+            NodeKind::SliceExpr { .. } => self.check_slice_expr(n),
+            NodeKind::AsCast { .. } => self.check_as_cast(n),
+            NodeKind::RangeExpr { .. } => self.check_range_expr(n),
+            NodeKind::ConstFor { .. } => self.check_const_for(n),
+            NodeKind::Call { .. } => self.check_call(n, expected),
+            NodeKind::FunVal { .. } => self.check_fun_val(n),
+            NodeKind::Block { .. } => self.check_block(n, expected),
+            NodeKind::IfExpr { .. } => self.check_if_expr(n, expected),
+            NodeKind::MatchExpr { .. } => self.check_match_expr(n, expected),
+            NodeKind::EarlyBlock(_) => self.check_early_block_node(n, expected),
+            NodeKind::While { .. } => self.check_while_node(n),
+            NodeKind::LoopExpr { .. } => self.check_loop_expr(n, expected),
+            NodeKind::ForLoop { .. } => self.check_for_loop_node(n),
+            NodeKind::Return { .. } => self.check_return_node(n),
+            NodeKind::Break(_) => self.check_break_node(n),
+            NodeKind::Continue => self.check_continue_node(n),
+            NodeKind::Defer(_) => self.check_defer_node(n),
+            NodeKind::VarDecl { .. } => self.check_var_decl_node(n),
+            NodeKind::Assign { .. } => self.check_assign_node(n),
+            NodeKind::IncDec { .. } => self.check_inc_dec_node(n),
+            NodeKind::FnDecl(_) => self.check_fn_decl(n),
+            NodeKind::StructDecl(_) => self.check_struct_decl(n),
+            NodeKind::EnumDecl(_) => self.check_enum_decl(n),
+            NodeKind::AliasDecl(_) => self.check_alias_decl(n),
+            NodeKind::EffectDecl(_) => self.check_effect_decl(n),
+            NodeKind::HandlerDecl(_) => self.check_handler_decl(n),
+            NodeKind::InlineBlock { .. } => self.check_inline_block(n),
+            NodeKind::WithExpr { .. } => self.check_with_expr(n),
+            NodeKind::ProofBy { .. } => self.check_proof_by(n),
+            NodeKind::AssertStmt { .. } => self.check_assert_stmt(n),
+            NodeKind::ContractStmt(_) => self.check_contract_stmt(n),
+            NodeKind::CalcStmt(_) => self.check_calc_stmt(n),
+            NodeKind::RevealStmt { .. } => self.check_reveal_stmt(n),
+        }
+    }
+
+    pub fn check_int_lit(&mut self, n: NodeId) -> Val {
+        let (val, is_uns) = match self.ast.nodes[n].kind {
+            NodeKind::IntLit { val, is_uns, .. } => (val, is_uns),
+            _ => unreachable!(),
+        };
+        let mut v = Val::default();
+        let s = if is_uns {
+            IntStorage::U64
+        } else {
+            IntStorage::I64
+        };
+        v.ty = Some(self.ast.int_types[s as usize]);
+        if let Some(ft) = self.ast.nodes[n].fixed_type {
+            v.ty = Some(ft);
+            v.nonneg = is_uns || val >= 0;
+            return v;
+        }
+        v.ck = ConstKind::Int;
+        v.ival = val;
+        v.uns = is_uns;
+        v.nonneg = is_uns || val >= 0;
+        v
+    }
+
+    pub fn check_flt_lit(&mut self, n: NodeId) -> Val {
+        let val = match self.ast.nodes[n].kind {
+            NodeKind::FltLit { val, .. } => val,
+            _ => unreachable!(),
+        };
+        if let Some(ft) = self.ast.nodes[n].fixed_type {
+            return Val {
+                ty: Some(ft),
+                ..Default::default()
+            };
+        }
+        Val {
+            ty: Some(self.ast.flt_types[1]),
+            ck: ConstKind::Flt,
+            fval: val,
+            ..Default::default()
+        }
+    }
+
+    pub fn check_bool_lit(&mut self, _n: NodeId) -> Val {
+        Val {
+            ty: Some(self.ast.bool_type),
+            ..Default::default()
+        }
+    }
+
+    pub fn check_null_lit(&mut self, _n: NodeId, expected: Option<TypeId>) -> Val {
+        let mut v = Val {
+            isnull: true,
+            ..Default::default()
+        };
+        v.prov.writable = true;
+        let is_opt = expected.is_some_and(|e| {
+            matches!(self.ast.types[e].kind, TypeKind::Ref { optional: true, .. })
+        });
+        v.ty = Some(if is_opt {
+            expected.unwrap()
+        } else {
+            self.nulltype
+        });
+        v
+    }
+
+    pub fn check_self_ref(&mut self, n: NodeId) -> Val {
+        self.error(n, "self is only valid as the initializer of a non-optional relative-reference field of the literal containing it (§3.9)");
+    }
+
+    pub fn check_str_lit(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
+        let len = match &self.ast.nodes[n].kind {
+            NodeKind::StrLit { val, .. } => val.len() as i64,
+            _ => unreachable!(),
+        };
+        let mut v = Val {
+            strlit: true,
+            ..Default::default()
+        };
+        v.set(None, true, None, false);
+        v.prov.writable = false;
+        if let Some(exp) = expected {
+            let tk = self.ast.types[exp].kind.clone();
+            match tk {
+                TypeKind::Array {
+                    akind,
+                    sub,
+                    size_expr,
+                    ..
+                } if is_u8(&self.ast.types[sub]) => {
+                    self.check_array_count(n, Some(exp), len);
+                    let sz = self.array_size(exp);
+                    if akind == ArrayKind::Fixed && sz != len {
+                        self.error(
+                            n,
+                            format!(
+                                "string literal of length {} does not fit {}",
+                                len,
+                                self.type_str(exp)
+                            ),
+                        );
+                    }
+                    if akind == ArrayKind::Limited && size_expr.is_some() && sz < len {
+                        self.error(
+                            n,
+                            format!(
+                                "string literal of length {} exceeds the capacity of {}",
+                                len,
+                                self.type_str(exp)
+                            ),
+                        );
+                    }
+                    v.ty = Some(exp);
+                    return v;
+                }
+                TypeKind::Slice { sub } if is_u8(&self.ast.types[sub]) => {
+                    v.ty = Some(self.cu8slice);
+                    return v;
+                }
+                _ => {}
+            }
+        }
+        v.ty = Some(self.cu8slice);
+        v
+    }
+
+    pub fn check_ident(&mut self, n: NodeId) -> Val {
+        let (name, ns) = match &self.ast.nodes[n].kind {
+            NodeKind::Ident { name, ns } => (name.clone(), ns.clone()),
+            _ => unreachable!(),
+        };
+        if !self.ast.nodes[n].expansion_error.is_empty() {
+            let err = self.ast.nodes[n].expansion_error.clone();
+            self.error(n, err);
+        }
+        if let Some(vd) = self.lookup_var(&name, &ns, Some(n)) {
+            self.ast.nodes[n].vdef = Some(vd);
+            if self.deferbodies != 0 {
+                self.note_defer_mention(vd);
+            }
+            self.require_assigned(vd, n);
+            let mut v = Val::default();
+            let t = self.ast.vardefs[vd]
+                .narrowed
+                .or(self.ast.vardefs[vd].ty)
+                .unwrap();
+            v.ty = Some(self.load_type(t));
+            if matches!(
+                self.ast.types[t].kind,
+                TypeKind::Ref { .. } | TypeKind::Slice { .. }
+            ) {
+                v.prov = self.ref_prov_of(vd);
+                v.lvalue = matches!(self.ast.types[t].kind, TypeKind::Slice { .. });
+                if v.lvalue {
+                    v.slot.set(Some(vd), true, None, false);
+                    let cq = self.ast.vardefs[vd]
+                        .ty
+                        .is_some_and(|vt| self.ast.types[vt].cq);
+                    v.slot.writable = v.prov.writable && !self.ast.vardefs[vd].copy_bind && !cq;
+                    v.hasslot = true;
+                }
+            } else if self.ast.vardefs[vd].r#unsized {
+                v.r#unsized = true;
+                v.unsized_param = self.ast.vardefs[vd].unsized_origin.or(Some(vd));
+            } else {
+                v.set(Some(vd), true, None, false);
+                v.prov.byte_view = self.ast.vardefs[vd].content_byte_view;
+                let cq = self.ast.vardefs[vd]
+                    .ty
+                    .is_some_and(|vt| self.ast.types[vt].cq);
+                v.prov.writable = !self.ast.vardefs[vd].copy_bind && !cq;
+                v.prov.reusable = self.ast.vardefs[vd].reusable;
+                v.nonneg = self.ast.vardefs[vd].nonneg;
+                if self.ast.vardefs[vd].nonneg {
+                    v.nonnegfrom = Some(vd);
+                }
+                let is_flt = self.ast.vardefs[vd].ty.is_some_and(|vt| {
+                    matches!(self.ast.types[vt].kind, TypeKind::PrimFloat { .. })
+                });
+                if self.ast.vardefs[vd].const_lit && is_flt {
+                    v.litfloat = true;
+                    if self.ast.vardefs[vd].const_flt {
+                        v.ck = ConstKind::Flt;
+                        v.fval = self.ast.vardefs[vd].const_fval;
+                    }
+                    v.constfrom = Some(vd);
+                } else if self.ast.vardefs[vd].const_not {
+                    v.flexint = true;
+                    v.notconst = true;
+                    let cval = self.ast.vardefs[vd].const_val;
+                    v.litlo = !cval;
+                    v.lithi = !cval;
+                    v.constfrom = Some(vd);
+                } else if self.ast.vardefs[vd].const_lit {
+                    v.ck = ConstKind::Int;
+                    v.ival = self.ast.vardefs[vd].const_val;
+                    v.uns = self.ast.vardefs[vd].const_uns;
+                    v.constfrom = Some(vd);
+                }
+                v.lvalue = true;
+                if self.holds_plain_ref(v.ty.unwrap()) {
+                    v.holderset = true;
+                    v.holderfrom = Some(vd);
+                    if self.ast.vardefs[vd].is_global {
+                        v.contents.set(None, false, None, false);
+                    } else {
+                        v.contents = self.ast.vardefs[vd].contents.clone();
+                    }
+                }
+            }
+            return v;
+        }
+        let mut fb = None;
+        if let Some(t) = self.lookup_type_param(&name, &mut fb) {
+            self.error(
+                n,
+                format!(
+                    "type parameter {} is bound to the type {}, not a value",
+                    name,
+                    self.type_str(t)
+                ),
+            );
+        }
+        if let Some(fb_val) = fb {
+            return Val {
+                ty: Some(self.fntype),
+                fnv: Some(fb_val),
+                ..Default::default()
+            };
+        }
+        let mut env = None;
+        let fns = self.lookup_local_fns(&name, &mut env);
+        if !fns.is_empty() {
+            self.ast.nodes[n].fnref = Some(fns[0]);
+            return Val {
+                ty: Some(self.fntype),
+                fnv: Some(self.local_fn_value(&fns, env)),
+                ..Default::default()
+            };
+        }
+        let cands = self.ast.lookup_functions(&name, &ns).to_vec();
+        if !cands.is_empty() {
+            self.ast.nodes[n].fnref = Some(cands[0]);
+            for &sf in &cands {
+                if self.ast.functions[sf].broken_sig {
+                    self.abandon();
+                }
+            }
+            let fnv = FnValBind {
+                named: Some(cands[0]),
+                set: if cands.len() > 1 { cands } else { Vec::new() },
+                ..Default::default()
+            };
+            return Val {
+                ty: Some(self.fntype),
+                fnv: Some(fnv),
+                ..Default::default()
+            };
+        }
+        self.error(n, format!("unknown identifier: {}", name));
+    }
+
+    pub fn natural_array_type(
+        &mut self,
+        elem: TypeId,
+        count: i64,
+        line: Line,
+        n: NodeId,
+    ) -> TypeId {
+        if elem == self.fntype {
+            self.error(n, "function values cannot be stored in arrays (§7.6)");
+        }
+        self.no_zero_size_element(elem, line);
+        if self.class_of(elem) == SizeClass::Fixed {
+            return self.ast.array_of(elem, ArrayKind::Fixed, line, count);
+        }
+        let t = self.ast.array_of(elem, ArrayKind::Var, line, 0);
+        self.validate_type(t, line, ValidPos::Local);
+        t
+    }
+
+    pub fn check_array_lit(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
+        let mut v = Val::default();
+        let mut deep = LitDeep::default();
+        let (elems, fill_val, fill_count, cap_expr) = match &self.ast.nodes[n].kind {
+            NodeKind::ArrayLit {
+                elems,
+                fill_val,
+                fill_count,
+                cap_expr,
+            } => (elems.clone(), *fill_val, *fill_count, *cap_expr),
+            _ => unreachable!(),
+        };
+        if let Some(cap) = cap_expr {
+            self.check_int_any(cap);
+            let valid = expected.is_some_and(|exp| match &self.ast.types[exp].kind {
+                TypeKind::Array {
+                    akind, size_expr, ..
+                } => *akind == ArrayKind::Limited && size_expr.is_none(),
+                _ => false,
+            });
+            if !valid {
+                self.error(n, "[..cap] constructs a limited array of construction-time capacity; it needs a T[..] destination");
+            }
+            v.ty = expected;
+            return v;
+        }
+        let mut litelems = true;
+        let (mut litlo, mut lithi) = (i64::MAX, i64::MIN);
+        let line = self.ast.nodes[n].line;
+        let mut elem: Option<TypeId> = None;
+        let (mut wantcount, mut capacity) = (-1i64, -1i64);
+        let atslice =
+            expected.is_some_and(|exp| matches!(self.ast.types[exp].kind, TypeKind::Slice { .. }));
+
+        if let Some(exp) = expected {
+            match self.ast.types[exp].kind {
+                TypeKind::Array {
+                    akind,
+                    sub,
+                    size_expr,
+                    ..
+                } => {
+                    elem = Some(sub);
+                    if akind == ArrayKind::Fixed {
+                        wantcount = self.array_size(exp);
+                    }
+                    if akind == ArrayKind::Limited && size_expr.is_some() {
+                        capacity = self.array_size(exp);
+                    }
+                }
+                TypeKind::Slice { sub } => elem = Some(sub),
+                _ => {}
+            }
+        }
+
+        if let Some(mut fv) = fill_val {
+            let fc = fill_count.unwrap();
+            let cnt = self.fill_count(fc);
+            if cnt < 0 {
+                self.error(n, "array fill count cannot be negative");
+            }
+            self.check_array_count(n, expected, cnt);
+            let fc_line = self.ast.nodes[fc].line;
+            let new_fc = self.ast.new_node(
+                NodeKind::IntLit {
+                    val: cnt,
+                    attr: String::new(),
+                    is_uns: false,
+                },
+                fc_line,
+            );
+            self.ast.nodes[new_fc].expr_type = Some(self.ast.int_types[IntStorage::I64 as usize]);
+            if let NodeKind::ArrayLit {
+                ref mut fill_count, ..
+            } = self.ast.nodes[n].kind
+            {
+                *fill_count = Some(new_fc);
+            }
+
+            let saved_slot = std::mem::replace(&mut self.constslot, true);
+            let ev = self.check_value(&mut fv, elem, false, false, false);
+            self.constslot = saved_slot;
+            if let NodeKind::ArrayLit {
+                ref mut fill_val, ..
+            } = self.ast.nodes[n].kind
+            {
+                *fill_val = Some(fv);
+            }
+
+            if elem.is_none() {
+                self.no_untyped_empty_array(&ev, fv, "the array literal around it");
+                elem = ev.ty;
+            }
+            if cnt != 0 {
+                self.note_lit_elem(&mut deep, fv, &ev, elem);
+            }
+            note_elem_lit(&ev, &mut litelems, &mut litlo, &mut lithi, self);
+            if wantcount >= 0 && cnt != wantcount {
+                self.error(
+                    n,
+                    format!("fill count {} does not match array size {}", cnt, wantcount),
+                );
+            }
+            if capacity >= 0 && cnt > capacity {
+                self.error(
+                    n,
+                    format!(
+                        "fill count {} exceeds the capacity of {}",
+                        cnt,
+                        self.type_str(expected.unwrap())
+                    ),
+                );
+            }
+            v.ty = if expected
+                .is_some_and(|exp| matches!(self.ast.types[exp].kind, TypeKind::Array { .. }))
+            {
+                expected
+            } else {
+                Some(self.natural_array_type(elem.unwrap(), cnt, line, n))
+            };
+            if atslice {
+                self.no_temporary_literal(n, v.ty.unwrap());
+            }
+            let tr = self.temp_root();
+            v.set(Some(tr), false, None, false);
+            self.holder_from_lit(&mut v, &deep);
+            v.litelems = litelems;
+            v.litlo = litlo;
+            v.lithi = lithi;
+            return v;
+        }
+
+        if elems.is_empty() && elem.is_none() {
+            v.emptyarr = true;
+            v.ty = Some(
+                self.ast
+                    .array_of(self.ast.void_type, ArrayKind::Fixed, line, 0),
+            );
+            return v;
+        }
+
+        self.check_array_count(n, expected, elems.len() as i64);
+        let mut updated = Vec::with_capacity(elems.len());
+        for mut e in elems {
+            let saved_slot = std::mem::replace(&mut self.constslot, true);
+            let ev = self.check_value(&mut e, elem, false, false, false);
+            self.constslot = saved_slot;
+            if elem.is_none() {
+                self.no_untyped_empty_array(&ev, e, "the array literal around it");
+                elem = ev.ty;
+            }
+            self.note_lit_elem(&mut deep, e, &ev, elem);
+            note_elem_lit(&ev, &mut litelems, &mut litlo, &mut lithi, self);
+            updated.push(e);
+        }
+        if let NodeKind::ArrayLit { ref mut elems, .. } = self.ast.nodes[n].kind {
+            *elems = updated;
+        }
+        let elem_ty = elem.unwrap();
+        if matches!(self.ast.types[elem_ty].kind, TypeKind::Void) {
+            self.error(n, "cannot infer array element type");
+        }
+        let cnt = match &self.ast.nodes[n].kind {
+            NodeKind::ArrayLit { elems, .. } => elems.len() as i64,
+            _ => unreachable!(),
+        };
+        if wantcount >= 0 && cnt != wantcount {
+            self.error(
+                n,
+                format!(
+                    "{} element(s) do not fill {}",
+                    cnt,
+                    self.type_str(expected.unwrap())
+                ),
+            );
+        }
+        if capacity >= 0 && cnt > capacity {
+            self.error(
+                n,
+                format!(
+                    "{} element(s) exceed the capacity of {}",
+                    cnt,
+                    self.type_str(expected.unwrap())
+                ),
+            );
+        }
+        v.ty = if expected
+            .is_some_and(|exp| matches!(self.ast.types[exp].kind, TypeKind::Array { .. }))
+        {
+            expected
+        } else {
+            Some(self.natural_array_type(elem_ty, cnt, line, n))
+        };
+        if atslice {
+            self.no_temporary_literal(n, v.ty.unwrap());
+        }
+        let tr = self.temp_root();
+        v.set(Some(tr), false, None, false);
+        self.holder_from_lit(&mut v, &deep);
+        v.litelems = litelems;
+        v.litlo = litlo;
+        v.lithi = lithi;
+        v
+    }
+}
+
+fn note_elem_lit(ev: &Val, litelems: &mut bool, litlo: &mut i64, lithi: &mut i64, tc: &TypeCheck) {
+    let (mut lo, mut hi) = (0, 0);
+    if ev.litelems {
+        lo = ev.litlo;
+        hi = ev.lithi;
+    } else if let Some((ilo, ihi)) = TypeCheck::int_consts(ev) {
+        lo = ilo;
+        hi = ihi;
+    } else if tc.lit_float(ev) {
+    } else {
+        *litelems = false;
+    }
+    *litlo = (*litlo).min(lo);
+    *lithi = (*lithi).max(hi);
+}

@@ -218,7 +218,7 @@ impl<'a> Lexer<'a> {
             end_line: self.next_tokline,
             end_col,
             message: msg.into(),
-            span: None,
+            ..Default::default()
         });
     }
 
@@ -230,7 +230,7 @@ impl<'a> Lexer<'a> {
             end_line: line,
             end_col: col + 1,
             message: msg.into(),
-            span: None,
+            ..Default::default()
         });
     }
 
@@ -249,7 +249,7 @@ impl<'a> Lexer<'a> {
             end_line: line,
             end_col: end_col.max(col + 1),
             message: msg.into(),
-            span: None,
+            ..Default::default()
         });
     }
 

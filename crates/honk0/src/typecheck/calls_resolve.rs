@@ -1,0 +1,584 @@
+use super::state::*;
+use crate::ast::*;
+use crate::builtins::{BF_MEMBER, BF_PROPERTY, lookup_builtin};
+use crate::clone::clone_node;
+
+fn global_leaf(name: &str) -> &str {
+    name.strip_prefix("::").unwrap_or(name)
+}
+
+fn add_outer_fn(tc: &mut TypeCheck<'_>, found: &mut Vec<OuterFn>, o: OuterFn) {
+    for f in found.iter() {
+        if tc.ast.functions[f.sf].params.len() != tc.ast.functions[o.sf].params.len() {
+            continue;
+        }
+        let mut same = true;
+        for i in 0..tc.ast.functions[f.sf].params.len() {
+            let (a, b) = (
+                tc.ast.functions[f.sf].params[i].ty,
+                tc.ast.functions[o.sf].params[i].ty,
+            );
+            same = match (a, b) {
+                (Some(ta), Some(tb)) => tc.type_eq(ta, tb),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                break;
+            }
+        }
+        if same {
+            return;
+        }
+    }
+    found.push(o);
+}
+
+impl<'a> TypeCheck<'a> {
+    pub fn arg_nodes(&self, c: NodeId) -> Vec<NodeId> {
+        let mut an = Vec::new();
+        let callee = match &self.ast.nodes[c].kind {
+            NodeKind::Call { callee, .. } => *callee,
+            _ => return an,
+        };
+        if let NodeKind::Dot { obj, .. } = &self.ast.nodes[callee].kind {
+            an.push(*obj);
+        }
+        if let NodeKind::Call { args, .. } = &self.ast.nodes[c].kind {
+            an.extend(args);
+        }
+        an
+    }
+
+    pub fn set_arg_node(&mut self, c: NodeId, mut i: usize, n: NodeId) {
+        let callee = match &self.ast.nodes[c].kind {
+            NodeKind::Call { callee, .. } => *callee,
+            _ => return,
+        };
+        if let NodeKind::Dot { obj, .. } = &mut self.ast.nodes[callee].kind {
+            if i == 0 {
+                *obj = n;
+                return;
+            }
+            i -= 1;
+        }
+        if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind
+            && i < args.len()
+        {
+            args[i] = n;
+        }
+    }
+
+    pub fn set_arg_nodes(&mut self, c: NodeId, an: &[NodeId]) {
+        for (i, &n) in an.iter().enumerate() {
+            self.set_arg_node(c, i, n);
+        }
+    }
+
+    pub fn check_call(&mut self, c: NodeId, expected: Option<TypeId>) -> Val {
+        let (first_def, n_def) = if let Some(ci) = &mut self.ast.nodes[c].call_info {
+            ci.spec = None;
+            ci.dispatch.clear();
+            ci.builtin = -1;
+            ci.ret_types.clear();
+            ci.fmt_specs.clear();
+            ci.fmt_contexts.clear();
+            let (fd, nd) = (ci.first_default, ci.n_defaults);
+            ci.first_default = 0;
+            ci.n_defaults = 0;
+            (fd, nd)
+        } else {
+            self.ast.nodes[c].call_info = Some(Box::new(CallInfo {
+                builtin: -1,
+                ..Default::default()
+            }));
+            (0, 0)
+        };
+        self.contextualfloats.remove(&c);
+        self.lastcallrets.clear();
+        if n_def > 0
+            && let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind
+            && first_def + n_def <= args.len()
+        {
+            args.drain(first_def..first_def + n_def);
+        }
+        let (callee, implicit, tyargs_list, trailing_fv) = match &self.ast.nodes[c].kind {
+            NodeKind::Call {
+                callee,
+                tyargs,
+                trailing,
+                ..
+            } => (
+                *callee,
+                self.ast.nodes[c].implicit,
+                tyargs.clone(),
+                *trailing,
+            ),
+            _ => unreachable!(),
+        };
+        if !implicit {
+            for t in tyargs_list {
+                self.const_names_in(t);
+            }
+        }
+        if let Some(fv) = trailing_fv
+            && let NodeKind::FunVal { params, .. } = &self.ast.nodes[fv].kind
+        {
+            let params = params.clone();
+            for p in &params {
+                if let Some(pty) = p.ty {
+                    self.const_names_in(pty);
+                }
+            }
+            self.signature_names(&params, &[], &[]);
+        }
+
+        let saved_results = std::mem::replace(
+            &mut self.callresultdsts,
+            if Some(c) == self.multidestnode {
+                self.multidests.clone()
+            } else {
+                vec![self.curdst.clone()]
+            },
+        );
+        let saved_resulttype = std::mem::replace(&mut self.callresulttype, expected);
+        let saved_forward =
+            std::mem::replace(&mut self.callforwarding, Some(c) == self.multidestnode);
+        let saved_curdst = std::mem::take(&mut self.curdst);
+        let saved_constslot = std::mem::replace(&mut self.constslot, false);
+
+        let res = match self.ast.nodes[callee].kind {
+            NodeKind::Dot { .. } => self.check_ufcs_call(c, callee, expected),
+            NodeKind::Ident { .. } => self.check_named_call(c, callee, expected),
+            _ => self.error(c, "this expression cannot be called"),
+        };
+        self.callresultdsts = saved_results;
+        self.callresulttype = saved_resulttype;
+        self.callforwarding = saved_forward;
+        self.curdst = saved_curdst;
+        self.constslot = saved_constslot;
+        res
+    }
+
+    pub fn check_named_call(&mut self, c: NodeId, id: NodeId, expected: Option<TypeId>) -> Val {
+        let (name, ns, exp_err) = match &self.ast.nodes[id].kind {
+            NodeKind::Ident { name, ns } => (
+                name.clone(),
+                ns.clone(),
+                self.ast.nodes[id].expansion_error.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        if !exp_err.is_empty() {
+            self.error(id, exp_err);
+        }
+        if let Some(vd) = self.lookup_var(&name, &ns, None)
+            && !self.ast.vardefs[vd].is_global
+        {
+            self.error(c, format!("{name} is a variable, not a function"));
+        }
+        let mut fb = None;
+        if let Some(t) = self.lookup_type_param(&name, &mut fb) {
+            let ts = self.type_str(t);
+            self.error(
+                c,
+                format!("type parameter {name} is bound to the type {ts}, not a function"),
+            );
+        }
+        if let Some(fb) = fb {
+            self.ast.nodes[id].vdef = None;
+            return self.check_fun_val_call(c, &fb, expected);
+        }
+        let mut env = None;
+        let mut cands = self.lookup_local_fns(&name, &mut env);
+        if cands.is_empty() {
+            self.default_scope_name(&name, c, false);
+            cands = self.ast.lookup_functions(&name, &ns).to_vec();
+        }
+        let bd = lookup_builtin(global_leaf(&name));
+        if !cands.is_empty() {
+            let mut nopre: Option<NodeId> = None;
+            let entryreach = self.reachable;
+            let mut nomatch = false;
+            let has_nomatch = bd.is_some();
+            let v = self.resolve_call(
+                c,
+                (&cands, env),
+                &name,
+                (None, &mut nopre),
+                (
+                    entryreach,
+                    if has_nomatch {
+                        Some(&mut nomatch)
+                    } else {
+                        None
+                    },
+                ),
+                expected,
+            );
+            if !nomatch {
+                return v;
+            }
+            let mut fallback = self.builtinfallback.clone();
+            if let NodeKind::Call { args, .. } = &self.ast.nodes[c].kind {
+                fallback.extend(args);
+            }
+            let saved_fallback = std::mem::replace(&mut self.builtinfallback, fallback);
+            self.reachable = entryreach;
+            let mut c_args = match &self.ast.nodes[c].kind {
+                NodeKind::Call { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            let ret = self.check_builtin(c, bd.unwrap(), &mut c_args, None);
+            if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind {
+                *args = c_args;
+            }
+            self.builtinfallback = saved_fallback;
+            return ret;
+        }
+        let Some(bd) = bd else {
+            if self.lookup_var(&name, &ns, None).is_some() {
+                self.error(c, format!("{name} is a variable, not a function"));
+            }
+            self.error(c, format!("unknown function: {name}"));
+        };
+        if (bd.flags & BF_PROPERTY) != 0 {
+            self.error(
+                c,
+                format!("{name} is a property (use a.{name}), not a call"),
+            );
+        }
+        let mut c_args = match &self.ast.nodes[c].kind {
+            NodeKind::Call { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let ret = self.check_builtin(c, bd, &mut c_args, None);
+        if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind {
+            *args = c_args;
+        }
+        ret
+    }
+
+    pub fn lookup_local_fns(&mut self, name: &str, env: &mut Option<FnSpecId>) -> Vec<FnId> {
+        let mut found: Vec<OuterFn> = Vec::new();
+        let top = self.frames.len() - 1;
+        let mut local = false;
+        let scopebase = self.frames[top].scopebase;
+        let mut i = self.localfns.len() as isize - 1;
+        while i >= 0 && self.localfns[i as usize].0 >= scopebase {
+            let (si, sf) = self.localfns[i as usize];
+            if self.ast.functions[sf].name == name {
+                *env = self.frames[top].lexspec;
+                local = true;
+                let mut j = i;
+                while j >= 0 && self.localfns[j as usize].0 >= si {
+                    let (sj, sfj) = self.localfns[j as usize];
+                    if sj == si && self.ast.functions[sfj].name == name {
+                        add_outer_fn(
+                            self,
+                            &mut found,
+                            OuterFn {
+                                sf: sfj,
+                                env: *env,
+                                scopeserial: 0,
+                                order: j as usize,
+                            },
+                        );
+                    }
+                    j -= 1;
+                }
+                break;
+            }
+            i -= 1;
+        }
+        if !local {
+            let (mut serial, mut first, mut target_env) = (0, true, None);
+            let name_owned = name.to_string();
+            self.for_outer_fns(top, |tc, o| {
+                if tc.ast.functions[o.sf].name != name_owned {
+                    return false;
+                }
+                if first {
+                    serial = o.scopeserial;
+                    target_env = o.env;
+                    first = false;
+                } else if o.scopeserial != serial {
+                    return false;
+                }
+                add_outer_fn(tc, &mut found, o);
+                false
+            });
+            if !first {
+                *env = target_env;
+            }
+        }
+        found.sort_by_key(|a| a.order);
+        found.into_iter().map(|f| f.sf).collect()
+    }
+
+    pub fn local_fn_value(&mut self, fns: &[FnId], env: Option<FnSpecId>) -> FnValBind {
+        let set = if fns.len() > 1 {
+            self.localfnsets.insert(fns.to_vec());
+            fns.to_vec()
+        } else {
+            Vec::new()
+        };
+        FnValBind {
+            named: Some(fns[0]),
+            env,
+            set,
+            ..Default::default()
+        }
+    }
+
+    pub fn check_ufcs_call(&mut self, c: NodeId, d: NodeId, expected: Option<TypeId>) -> Val {
+        if self.ast.nodes[d].accessor_owner.is_some() {
+            self.error(d, "const for field accessor is not callable");
+        }
+        let (d_obj, d_name, d_ns) = match &self.ast.nodes[d].kind {
+            NodeKind::Dot { obj, name, ns, .. } => (*obj, name.clone(), ns.clone()),
+            _ => unreachable!(),
+        };
+        let entryreach = self.reachable;
+        let saved_argpath = self.argpath;
+        self.argpath = Some(d_obj);
+        let mut ov = self.check_v(d_obj, None);
+        self.argpath = saved_argpath;
+        self.ast.nodes[d_obj].expr_type = ov.ty;
+        let mut rt = ov.ty.expect("receiver must have a type");
+        let optional = self.is_optional(rt);
+        if let TypeKind::Ref { sub, .. } = self.ast.types[rt].kind {
+            rt = sub;
+        }
+
+        let bd = lookup_builtin(&d_name);
+        if let Some(bd) = bd
+            && (bd.flags & BF_MEMBER) != 0
+            && (bd.flags & BF_PROPERTY) == 0
+            && matches!(self.ast.types[rt].kind, TypeKind::Array { .. })
+        {
+            if optional {
+                self.error(
+                    c,
+                    "optional value must be narrowed (if/guard/assert) before use",
+                );
+            }
+            if let Some(ic) = ov.implicitcopy {
+                self.implicit_copy_error(ic);
+            }
+            self.ref_copy_warnings(&ov);
+            let mut argnodes = self.arg_nodes(c);
+            self.ast.nodes[d].member = bd.kind as i32;
+            let v = self.check_builtin(c, bd, &mut argnodes, Some(&mut ov));
+            self.set_arg_nodes(c, &argnodes);
+            return v;
+        }
+        if let TypeKind::Struct { st, .. } = self.ast.types[rt].kind {
+            for f in &self.ast.structs[st].fields {
+                if !f.is_pad && f.name == d_name {
+                    self.error(c, format!("field {d_name} is not callable"));
+                }
+            }
+        }
+        let mut fb = None;
+        if let Some(t) = self.lookup_type_param(&d_name, &mut fb) {
+            let ts = self.type_str(t);
+            self.error(
+                c,
+                format!("type parameter {d_name} is bound to the type {ts}, not a function"),
+            );
+        }
+        if fb.is_some() {
+            self.error(c, format!("type parameter {d_name} is bound to a function value, which is called as {d_name}(...), not as a member"));
+        }
+        let mut env = None;
+        let mut cands = self.lookup_local_fns(&d_name, &mut env);
+        if cands.is_empty() {
+            self.default_scope_name(&d_name, c, true);
+            cands = self.ast.lookup_methods(&d_name, &d_ns, rt).to_vec();
+        }
+        if !cands.is_empty() {
+            let mut prenode = Some(d_obj);
+            return self.resolve_call(
+                c,
+                (&cands, env),
+                &d_name,
+                (Some(&mut ov), &mut prenode),
+                (entryreach, None),
+                expected,
+            );
+        }
+        self.no_array_join(&ov);
+        if let Some(bd) = bd
+            && (bd.flags & BF_PROPERTY) == 0
+        {
+            self.ref_copy_warnings(&ov);
+            let mut argnodes = self.arg_nodes(c);
+            let v = self.check_builtin(c, bd, &mut argnodes, Some(&mut ov));
+            self.set_arg_nodes(c, &argnodes);
+            return v;
+        }
+        if bd.is_some() {
+            self.error(c, format!(".{d_name} is a property, not a call"));
+        }
+        if self.lacks_by_error(rt) {
+            self.abandon();
+        }
+        self.error(c, format!("unknown function or member: {d_name}"));
+    }
+
+    pub fn ref_arg(&mut self, a: &mut NodeId, v: &mut Val) {
+        if self.is_non_fixed_lvalue(v) && !v.storagebranches && self.referenceable(*a, v) {
+            *a = self.auto_ref(*a, v, true);
+        } else if self.user_ref_of(*a) && self.is_non_fixed_ref(v) {
+            let child = match &self.ast.nodes[*a].kind {
+                NodeKind::Unary { expr, .. } => *expr,
+                _ => *a,
+            };
+            let s = self.expr_str(child);
+            self.warn(
+                *a,
+                format!("redundant &: {s} is passed by reference without it (§4.1)"),
+            );
+        }
+    }
+
+    pub fn param_default_env(&mut self, mi: &MatchInfo) -> Option<FnSpecId> {
+        let sf = mi.sf.expect("MatchInfo must have a function");
+        let env = self.ast.new_fun_val_env(sf);
+        self.ast.fnspecs[env].bindings = mi.bindings.clone();
+        let mut hidden: Vec<String> = self.ast.functions[sf]
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
+        let mut sp_opt = mi.env;
+        while let Some(sp) = sp_opt {
+            let bindings = self.ast.fnspecs[sp].bindings.clone();
+            for (name, ty) in &bindings {
+                if !hidden.iter().any(|h| h == name) {
+                    self.ast.fnspecs[env].bindings.push((name.clone(), *ty));
+                }
+            }
+            for (name, _) in &bindings {
+                hidden.push(name.clone());
+            }
+            let fnvals = self.ast.fnspecs[sp].fn_vals.clone();
+            for (name, _) in &fnvals {
+                hidden.push(name.clone());
+            }
+            sp_opt = self.ast.fnspecs[sp].lex_parent;
+        }
+        Some(env)
+    }
+
+    pub fn in_param_default<F: FnOnce(&mut Self)>(
+        &mut self,
+        c: NodeId,
+        mi: &MatchInfo,
+        env: Option<FnSpecId>,
+        param: usize,
+        f: F,
+    ) {
+        let sf = mi.sf.expect("MatchInfo must have a function");
+        self.each_default_in_place(|tc, fr| {
+            if fr.defaultfn == Some(sf) && fr.defaultparam == param as isize {
+                let pname = &tc.ast.functions[sf].params[param].name;
+                let qname = &tc.ast.functions[sf].qname;
+                tc.error(c, format!("the default of parameter {pname} of {qname} leads to this call, which takes it again (§7.1)"));
+            }
+        });
+        let cur_real_spec = self.cur_real_frame().spec;
+        let callline = self.ast.nodes[c].line;
+        let mut fr = Frame::new();
+        fr.spec = cur_real_spec;
+        fr.lexspec = env;
+        fr.isfunval = true;
+        fr.isdefault = true;
+        fr.scopebase = self.scopes.len();
+        fr.varbase = self.vars.len();
+        fr.callline = callline;
+        fr.bodyidx = self.outerbodies.len();
+        fr.defaultfn = Some(sf);
+        fr.defaultparam = param as isize;
+        if self.ast.functions[sf].is_nested
+            && let Some(&site) = self.declsiteof.get(&(mi.env, sf))
+        {
+            fr.defaultsite = Some(site);
+        }
+        self.frames.push(fr);
+        f(self);
+        self.frames.pop();
+    }
+
+    pub fn add_param_defaults(
+        &mut self,
+        c: NodeId,
+        best: &mut MatchInfo,
+        argnodes: &mut Vec<NodeId>,
+        argvals: &mut Vec<Val>,
+        receiver: bool,
+        env: Option<FnSpecId>,
+    ) {
+        let shift = if receiver { 1 } else { 0 };
+        let p_count = best.paramtypes.len();
+        if let Some(ci) = &mut self.ast.nodes[c].call_info {
+            ci.first_default = best.nwritten - shift;
+            ci.n_defaults = p_count - best.nwritten;
+        }
+        if let Some(pe) = self.cur.nodepath.last_mut()
+            && pe.node == c
+        {
+            pe.discovering = true;
+        }
+        for i in best.nwritten..p_count {
+            let sf = best.sf.unwrap();
+            let p_def = self.ast.functions[sf].params[i].default_val.unwrap();
+            let p_name = self.ast.functions[sf].params[i].name.clone();
+            let p_ty = self.ast.functions[sf].params[i].ty;
+            let pt = best.paramtypes[i];
+            let d = clone_node(self.ast, p_def, &mut None);
+            if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind {
+                args.insert(i - shift, d);
+            }
+            argnodes.insert(i, d);
+
+            let mut v = Val::default();
+            self.in_param_default(c, best, env, i, |tc| {
+                let saved_argpath = tc.argpath;
+                tc.argpath = Some(d);
+                v = tc.check_v(d, None);
+                tc.argpath = saved_argpath;
+                let d_line = tc.ast.nodes[d].line;
+                tc.require_complete(v.ty.unwrap(), d_line);
+                let mut d_node = argnodes[i];
+                tc.ref_arg(&mut d_node, &mut v);
+                argnodes[i] = d_node;
+                tc.ast.nodes[argnodes[i]].expr_type = v.ty;
+
+                let mut nobindings = Vec::new();
+                let mut tier = 0;
+                tc.fitfail.clear();
+                let is_slice = p_ty.is_some_and(|t| matches!(tc.ast.types[t].kind, TypeKind::Slice { .. }));
+                if !is_slice { tc.no_array_join(&v); }
+                if tc.unify_arg(pt, &mut v, &mut nobindings, &mut tier).is_none() {
+                    let pt_str = tc.type_str(pt);
+                    let v_str = if tc.fitfail.is_empty() { format!("it is {}", tc.type_str(v.ty.unwrap())) } else { tc.fitfail.clone() };
+                    tc.error(d, format!("the default of parameter {p_name} cannot be passed as {pt_str}: {v_str}"));
+                }
+                let mut d_node = argnodes[i];
+                tc.bind_branch_by_ref(&mut d_node, &mut v, pt, p_ty);
+                argnodes[i] = d_node;
+            });
+            if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind {
+                args[i - shift] = argnodes[i];
+            }
+            argvals.insert(i, v);
+        }
+        if let Some(pe) = self.cur.nodepath.last_mut()
+            && pe.node == c
+        {
+            pe.discovering = false;
+        }
+    }
+}

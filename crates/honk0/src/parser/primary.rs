@@ -113,10 +113,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             TType::LCurly => self.parse_fun_val(line, false),
             TType::LParen => {
                 self.advance();
-                let saved = self.in_cond;
+                let (saved, sl, se) = (self.in_cond, self.stmt_level, self.stmt_ended);
                 self.in_cond = false;
+                self.stmt_level = false;
+                self.stmt_ended = false;
                 let e = self.parse_expr();
                 self.in_cond = saved;
+                self.stmt_level = sl;
+                self.stmt_ended = se;
                 self.expect_context(TType::RParen, "parenthesized expression");
                 e
             }
@@ -352,8 +356,8 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     pub fn parse_array_lit(&mut self, line: Line) -> NodeId {
         self.advance();
-        let saved = self.in_cond;
-        self.in_cond = false;
+        let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+        (self.in_cond, self.stmt_level, self.stmt_ended) = (false, false, false);
         let (mut elems, mut fill_val, mut fill_count, mut cap_expr) =
             (Vec::new(), None, None, None);
         if self.lex.token == TType::DotDot {
@@ -377,7 +381,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         self.expect_context(TType::RBracket, "array literal");
-        self.in_cond = saved;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
         let id = self.ast.new_node(
             NodeKind::ArrayLit {
                 elems,
@@ -416,6 +420,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut types = Vec::new();
         let source = if self.lex.token == TType::LBracket {
             self.advance();
+            let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+            (self.in_cond, self.stmt_level, self.stmt_ended) = (false, false, false);
             while self.lex.token != TType::RBracket && self.lex.token != TType::Eof {
                 constants.push(self.parse_expr());
                 if self.lex.token != TType::Comma {
@@ -424,6 +430,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.advance();
             }
             self.expect_context(TType::RBracket, "const for constant list");
+            (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
             ExpansionSource::Constants
         } else {
             let query = self.expect_ident_context("const for source");
@@ -501,8 +508,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         default_all: &mut bool,
         fragment: bool,
     ) {
-        let saved = self.in_cond;
-        self.in_cond = false;
+        let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
+        (self.in_cond, self.stmt_level, self.stmt_ended) = (false, false, false);
         self.expect_context(TType::LCurly, "constructor initializers");
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             if self.lex.token == TType::DotDot {
@@ -550,7 +557,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.advance();
         }
         self.expect_context(TType::RCurly, "struct literal");
-        self.in_cond = saved;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
     }
 
     pub fn parse_struct_lit_body(&mut self, ty: TypeId, line: Line) -> NodeId {

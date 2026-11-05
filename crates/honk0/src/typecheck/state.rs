@@ -1,0 +1,574 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ast::*;
+use crate::diag::{CompileError, DiagRelated, Diagnostic, Line};
+use crate::type_queries::StableTypeGraph;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IterKind {
+    #[default]
+    Range,
+    Count,
+    Array,
+    Slice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidPos {
+    Local = 0,
+    Global = 1,
+    Param = 2,
+    Ret = 3,
+    Field = 4,
+    Elem = 5,
+    Pointee = 6,
+}
+
+impl From<ValidPos> for i32 {
+    fn from(p: ValidPos) -> Self {
+        p as i32
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadBack {
+    pub roots: Roots,
+    pub from: Option<VarDefId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LVal {
+    pub prov: Prov,
+    pub ty: Option<TypeId>,
+    pub var: Option<VarDefId>,
+    pub letbound: bool,
+    pub letname: String,
+    pub copyof: Option<VarDefId>,
+    pub fromstorage: bool,
+    pub throughref: bool,
+    pub isslot: bool,
+    pub fotail: bool,
+    pub isvarint: bool,
+    pub intemp: bool,
+    pub contents: ReadBack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OuterFn {
+    pub sf: FnId,
+    pub env: Option<FnSpecId>,
+    pub scopeserial: i32,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeclSite {
+    pub vars: Vec<VarDefId>,
+    pub fns: Vec<OuterFn>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BodyExits {
+    pub vars: Vec<VarDefId>,
+    pub assigned: Vec<bool>,
+    pub maybeassigned: Vec<bool>,
+    pub maybeonentry: Vec<bool>,
+    pub reached: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Frame {
+    pub sf: Option<FnId>,
+    pub spec: Option<FnSpecId>,
+    pub lexspec: Option<FnSpecId>,
+    pub lexframe: isize,
+    pub decl: Option<usize>,
+    pub scopebase: usize,
+    pub varbase: usize,
+    pub callline: Line,
+    pub expansiontrace: String,
+    pub isfunval: bool,
+    pub isdefault: bool,
+    pub tailvalue: bool,
+    pub defaultfn: Option<FnId>,
+    pub defaultparam: isize,
+    pub defaultsite: Option<usize>,
+    pub defaultfield: Option<Field>,
+    pub defaultlit: Option<NodeId>,
+    pub defaultowner: Option<TypeId>,
+    pub cyclecalls: i32,
+    pub cyclecall: Line,
+    pub bodyidx: usize,
+    pub exits: Option<BodyExits>,
+    pub argvals: Option<Vec<Val>>,
+    pub call: Option<NodeId>,
+}
+
+impl Frame {
+    pub fn new() -> Self {
+        Self {
+            lexframe: -1,
+            defaultparam: -1,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeKind {
+    #[default]
+    Plain = 0,
+    Fn = 1,
+    Loop = 2,
+    Block = 3,
+    Expansion = 4,
+    Defer = 5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Kill {
+    pub container: Option<VarDefId>,
+    pub base: Option<VarDefId>,
+    pub path: String,
+    pub at: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VarFlow {
+    pub assigned: bool,
+    pub maybeassigned: bool,
+    pub narrowed: Option<TypeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowEntry {
+    pub index: usize,
+    pub var: VarDefId,
+    pub state: VarFlow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowState {
+    pub locals: Vec<FlowEntry>,
+    pub globals: Vec<(VarDefId, TypeId)>,
+    pub reachable: bool,
+    pub kills: Vec<Kill>,
+}
+
+impl Default for FlowState {
+    fn default() -> Self {
+        Self {
+            locals: Vec::new(),
+            globals: Vec::new(),
+            reachable: true,
+            kills: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Dest {
+    pub roots: Roots,
+    pub result: Option<FnSpecId>,
+    pub resultindex: usize,
+    pub used: bool,
+    pub track_used: bool,
+    pub varbind: bool,
+    pub reached: Option<TypeId>,
+    pub unknown: bool,
+    pub slot: bool,
+    pub fill: bool,
+}
+
+impl Dest {
+    pub fn from_roots(r: Roots, vb: bool, re: Option<TypeId>) -> Self {
+        let unknown = r.none();
+        Self {
+            roots: r,
+            varbind: vb,
+            reached: re,
+            unknown,
+            ..Default::default()
+        }
+    }
+
+    pub fn from_var(vd: VarDefId, vb: bool) -> Self {
+        let mut roots = Roots::default();
+        roots.set(Some(vd), true, None, false);
+        Self {
+            roots,
+            varbind: vb,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    pub kind: ScopeKind,
+    pub serial: i32,
+    pub varbase: usize,
+    pub fnbase: usize,
+    pub node: Option<NodeId>,
+    pub breaktype: Option<TypeId>,
+    pub breakvalue: Val,
+    pub breakexpected: Option<TypeId>,
+    pub breakdest: Dest,
+    pub onargpath: bool,
+    pub onjoinpath: bool,
+    pub inreturn: bool,
+    pub hasbreak: bool,
+    pub valuelessbreak: bool,
+    pub breakflow: FlowState,
+    pub breakflows: bool,
+    pub backedge: FlowState,
+    pub backedges: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BlockPos {
+    pub block: NodeId,
+    pub idx: usize,
+    pub scopeidx: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PathEntry {
+    pub node: NodeId,
+    pub idx: isize,
+    pub pos: isize,
+    pub discovering: bool,
+    pub frame: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    None,
+    Value,
+    View,
+    Elems,
+    Receiver,
+    Location,
+    Sequence,
+}
+
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub node: NodeId,
+    pub v: Val,
+    pub location: bool,
+    pub render: Option<&'static str>,
+    pub elems: bool,
+    pub loop_node: Option<NodeId>,
+    pub reread: bool,
+    pub inplace: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Warning {
+    pub diag: Diagnostic,
+    pub at: Option<NodeId>,
+    pub cast: Option<NodeId>,
+    pub redundant: bool,
+    pub dependson: Option<NodeId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstUse {
+    pub at: NodeId,
+    pub what: &'static str,
+    pub named: Option<VarDefId>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoopPass {
+    pub scopeidx: usize,
+    pub firstbase: usize,
+    pub eventbase: usize,
+    pub settled: bool,
+    pub changed: bool,
+    pub sawunbound: bool,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CycleRound {
+    pub scopebase: usize,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NamedResultUse {
+    pub spec: FnSpecId,
+    pub at: NodeId,
+    pub var: VarDefId,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaterPointee {
+    pub t: TypeId,
+    pub l: Line,
+    pub chain: Vec<TypeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CastAlt {
+    pub cast: Option<NodeId>,
+    pub operand: Val,
+    pub raw: Val,
+    pub alt: Val,
+    pub pending: bool,
+    pub settle: Option<TypeId>,
+    pub reach: Option<TypeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatchInfo {
+    pub sf: Option<FnId>,
+    pub tier: i32,
+    pub bindings: Vec<(String, TypeId)>,
+    pub fnvals: Vec<(String, FnValBind)>,
+    pub paramtypes: Vec<TypeId>,
+    pub litparams: Vec<usize>,
+    pub env: Option<FnSpecId>,
+    pub nwritten: usize,
+}
+
+impl MatchInfo {
+    pub const INTTOFLOAT: i32 = 3;
+}
+
+#[derive(Debug, Clone)]
+pub struct LitCheck {
+    pub spec: FnSpecId,
+    pub param: usize,
+    pub lit: Val,
+    pub at: NodeId,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThreadedClass {
+    pub broken: bool,
+    pub why: String,
+    pub heirs: Vec<VarDefId>,
+    pub bounded: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LitDeep {
+    pub roots: Roots,
+    pub byteview: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderSeen {
+    pub path: Vec<TypeId>,
+    pub recurring: Vec<TypeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallOrder {
+    pub base: usize,
+    pub origins: Option<Vec<isize>>,
+    pub before: usize,
+    pub classorigins: Option<Vec<isize>>,
+    pub classbase: usize,
+}
+
+impl CallOrder {
+    pub fn new() -> Self {
+        Self {
+            base: usize::MAX,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Replay {
+    pub origin: isize,
+    pub classorigins: Option<Vec<isize>>,
+    pub classbase: usize,
+}
+
+impl Replay {
+    pub fn new() -> Self {
+        Self {
+            origin: -1,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClassUse {
+    pub roots: Roots,
+    pub src: Option<VarDefId>,
+    pub byteview: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalShrink {
+    pub arr: VarDefId,
+    pub bound: Option<TypeId>,
+    pub at: Line,
+    pub prefix: String,
+    pub chain: Vec<DiagRelated>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShrinkTarget {
+    pub root: Option<VarDefId>,
+    pub bound: bool,
+    pub viaclass: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveView {
+    pub p: Prov,
+    pub pointee: Option<TypeId>,
+    pub reached: bool,
+    pub contents: bool,
+    pub inplace: bool,
+}
+
+pub type TempHolds = Vec<(VarDefId, Roots)>;
+
+#[derive(Debug, Clone)]
+pub struct GrowEvent {
+    pub at: NodeId,
+    pub root: Option<VarDefId>,
+    pub exact: bool,
+    pub what: String,
+    pub shrink: bool,
+    pub arr: Option<TypeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BodyState {
+    pub nodepath: Vec<PathEntry>,
+    pub renderarg: Option<NodeId>,
+    pub renderwhere: Option<NodeId>,
+    pub rendering: Option<&'static str>,
+    pub renderwalks: Vec<Val>,
+    pub looppasses: Vec<LoopPass>,
+    pub pendingwarnings: Vec<Warning>,
+    pub joinprobes: i32,
+    pub growlog: Vec<GrowEvent>,
+    pub kills: Vec<Kill>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alias {
+    No,
+    Yes,
+    Defer,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrowConflict {
+    pub at: NodeId,
+    pub spec: Option<FnSpecId>,
+    pub grown: VarDefId,
+    pub built: VarDefId,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum TcAbort {
+    CompileError(CompileError),
+    Abandoned,
+}
+
+pub const MAXCHAIN: usize = 20;
+pub const MAXNESTEDSPECS: usize = 16;
+
+pub struct TypeCheck<'a> {
+    pub ast: &'a mut Ast,
+    pub stabletypes: StableTypeGraph,
+    pub arrayelements: HashMap<usize, Vec<TypeId>>,
+    pub cancontain: HashMap<(TypeId, TypeId), bool>,
+    pub reachesthrough: HashMap<(TypeId, TypeId), bool>,
+    pub library: bool,
+    pub nomain: bool,
+    pub frames: Vec<Frame>,
+    pub scopes: Vec<Scope>,
+    pub blockpos: Vec<BlockPos>,
+    pub expansionsize: usize,
+    pub nodevals: HashMap<NodeId, Val>,
+    pub vars: Vec<VarDefId>,
+    pub localfns: Vec<(usize, FnId)>,
+    pub localfnsets: BTreeSet<Vec<FnId>>,
+    pub scopeserial: i32,
+    pub declsites: Vec<DeclSite>,
+    pub declsiteof: HashMap<(Option<FnSpecId>, FnId), usize>,
+    pub reachable: bool,
+    pub narrowedglobals: Vec<VarDefId>,
+    pub inreturn: bool,
+    pub curdst: Dest,
+    pub callresultdsts: Vec<Dest>,
+    pub callforwarding: bool,
+    pub callresulttype: Option<TypeId>,
+    pub multidestnode: Option<NodeId>,
+    pub multidests: Vec<Dest>,
+    pub recordingrelative: bool,
+    pub rootinit: Option<NodeId>,
+    pub rootowner: Option<VarDefId>,
+    pub constslot: bool,
+    pub temproot: VarDefId,
+    pub fntype: TypeId,
+    pub u8slice: TypeId,
+    pub cu8slice: TypeId,
+    pub nulltype: TypeId,
+    pub quiet: bool,
+    pub warned: HashSet<(NodeId, String)>,
+    pub extrabindings: Option<Vec<(String, TypeId)>>,
+    pub bindonly: bool,
+    pub ownexclude: Option<Vec<GenericParam>>,
+    pub pendingpools: HashMap<TypeId, VarDefId>,
+    pub typesbuilding: i32,
+    pub typechain: Vec<TypeId>,
+    pub laterpointees: Vec<LaterPointee>,
+    pub pathslive: bool,
+    pub shrunkclass: Option<VarDefId>,
+    pub shrunkclasstype: Option<TypeId>,
+    pub rebuilding: bool,
+    pub cyclerounds: Vec<CycleRound>,
+    pub retvalnode: Option<NodeId>,
+    pub namedresultuses: Vec<NamedResultUse>,
+    pub namedcomponents: HashMap<(VarDefId, String), VarDefId>,
+    pub indexarrays: BTreeSet<VarDefId>,
+    pub poolglobals: BTreeSet<VarDefId>,
+    pub poolowners: BTreeSet<VarDefId>,
+    pub argpath: Option<NodeId>,
+    pub joinpath: Option<NodeId>,
+    pub fitfail: String,
+    pub unifytrial: bool,
+    pub castalts: HashMap<NodeId, CastAlt>,
+    pub casttyped: HashSet<NodeId>,
+    pub builtinfallback: HashSet<NodeId>,
+    pub castverdicts: Vec<Warning>,
+    pub lastcallrets: Vec<Val>,
+    pub litchecks: Vec<LitCheck>,
+    pub litrecord: bool,
+    pub contextualfloats: HashSet<NodeId>,
+    pub threadedclasses: HashMap<VarDefId, ThreadedClass>,
+    pub deferbodies: i32,
+    pub defermentions: HashMap<NodeId, Vec<VarDefId>>,
+    pub callorder: CallOrder,
+    pub replay: Replay,
+    pub storeevents: Vec<StoreEvent>,
+    pub fitnode: Option<NodeId>,
+    pub madestores: Vec<StoreEvent>,
+    pub classuses: HashMap<VarDefId, Vec<ClassUse>>,
+    pub globalshrinks: Vec<GlobalShrink>,
+    pub cur: BodyState,
+    pub outerbodies: Vec<BodyState>,
+    pub growconflicts: Vec<GrowConflict>,
+    pub namedoutside: HashMap<FnSpecId, Vec<VarDefId>>,
+    pub itemerrors: HashSet<String>,
+    pub failedglobals: HashSet<VarDefId>,
+    pub exemplarbase: isize,
+    pub opaquemember: Option<TypeId>,
+    pub dump_written: bool,
+}

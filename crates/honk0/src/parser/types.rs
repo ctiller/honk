@@ -41,7 +41,10 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         let mut t = self.parse_type_primary(varmode);
         if is_tracked {
-            self.ast.types[t].tracked = true;
+            let mut copy = self.ast.types[t].clone();
+            copy.tracked = true;
+            t = self.ast.types.len();
+            self.ast.types.push(copy);
         }
 
         let mut constq = is_const;
@@ -281,7 +284,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     }
                     self.expect_closing_angle();
                 }
-                let kind = if self.is_generic(&name) && ns.is_empty() {
+                let kind = if self.is_generic(&name) {
                     TypeKind::Generic {
                         name,
                         ns,

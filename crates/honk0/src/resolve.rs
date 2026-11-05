@@ -115,7 +115,7 @@ impl<'a> Resolver<'a> {
             end_line: line.line,
             end_col,
             message: msg,
-            span: None,
+            ..Default::default()
         });
     }
 

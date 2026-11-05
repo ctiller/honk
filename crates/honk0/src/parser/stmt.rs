@@ -31,7 +31,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_block_body(&mut self, line: Line) -> NodeId {
-        let saved_in_cond = self.in_cond;
+        let (saved_in_cond, saved_sl, saved_se) = (self.in_cond, self.stmt_level, self.stmt_ended);
         self.in_cond = false;
         let mut stmts = Vec::new();
         let mut tail = None;
@@ -39,6 +39,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.block_depth += 1;
 
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
+            self.stmt_level = false;
+            self.stmt_ended = false;
             let pos_before = self.lex.tok_pos;
             if self.lex.token == TType::Guard {
                 let g = self.parse_guard();
@@ -57,7 +59,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     stmts.push(g);
                 }
                 self.block_depth -= 1;
-                self.in_cond = saved_in_cond;
+                (self.in_cond, self.stmt_level, self.stmt_ended) =
+                    (saved_in_cond, saved_sl, saved_se);
                 let id = self.ast.new_node(
                     NodeKind::Block {
                         stmts,
@@ -126,45 +129,50 @@ impl<'a, 'b> Parser<'a, 'b> {
                 continue;
             }
 
-            let s_line = self.loc();
+            self.stmt_level = true;
+            self.stmt_ended = false;
             let e = self.parse_expr();
-            match self.lex.token {
-                TType::Assign
-                | TType::DotAssign
-                | TType::PlusEq
-                | TType::MinusEq
-                | TType::MulEq
-                | TType::DivEq
-                | TType::ModEq
-                | TType::AndEq
-                | TType::OrEq
-                | TType::XorEq
-                | TType::ShlEq
-                | TType::ShrEq => {
-                    let op = self.lex.token;
-                    self.advance();
-                    let rhs = self.parse_expr();
-                    self.expect_context(TType::Semi, "assignment statement");
-                    let id = self
-                        .ast
-                        .new_node(NodeKind::Assign { op, lhs: e, rhs }, s_line);
-                    stmts.push(self.ast.finish(id, self.prev_loc()));
-                    continue;
+            self.stmt_level = false;
+            let s_line = self.loc();
+            if !self.stmt_ended {
+                match self.lex.token {
+                    TType::Assign
+                    | TType::DotAssign
+                    | TType::PlusEq
+                    | TType::MinusEq
+                    | TType::MulEq
+                    | TType::DivEq
+                    | TType::ModEq
+                    | TType::AndEq
+                    | TType::OrEq
+                    | TType::XorEq
+                    | TType::ShlEq
+                    | TType::ShrEq => {
+                        let op = self.lex.token;
+                        self.advance();
+                        let rhs = self.parse_expr();
+                        self.expect_context(TType::Semi, "assignment statement");
+                        let id = self
+                            .ast
+                            .new_node(NodeKind::Assign { op, lhs: e, rhs }, s_line);
+                        stmts.push(self.ast.finish(id, self.prev_loc()));
+                        continue;
+                    }
+                    TType::Inc | TType::Dec => {
+                        let op = self.lex.token;
+                        self.advance();
+                        self.expect_context(TType::Semi, "increment statement");
+                        let id = self.ast.new_node(NodeKind::IncDec { op, lhs: e }, s_line);
+                        stmts.push(self.ast.finish(id, self.prev_loc()));
+                        continue;
+                    }
+                    TType::Comma => {
+                        let ma = self.parse_multi_assign_with_first(e, s_line);
+                        stmts.push(ma);
+                        continue;
+                    }
+                    _ => {}
                 }
-                TType::Inc | TType::Dec => {
-                    let op = self.lex.token;
-                    self.advance();
-                    self.expect_context(TType::Semi, "increment statement");
-                    let id = self.ast.new_node(NodeKind::IncDec { op, lhs: e }, s_line);
-                    stmts.push(self.ast.finish(id, self.prev_loc()));
-                    continue;
-                }
-                TType::Comma => {
-                    let ma = self.parse_multi_assign_with_first(e, s_line);
-                    stmts.push(ma);
-                    continue;
-                }
-                _ => {}
             }
             if self.lex.token == TType::Semi {
                 self.advance();
@@ -195,7 +203,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         self.expect_context(TType::RCurly, "block");
         self.block_depth -= 1;
-        self.in_cond = saved_in_cond;
+        (self.in_cond, self.stmt_level, self.stmt_ended) = (saved_in_cond, saved_sl, saved_se);
         let id = self.ast.new_node(
             NodeKind::Block {
                 stmts,
@@ -333,7 +341,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         if (is_rev || is_hide) && self.lex.next == TType::Ident {
             self.advance();
             let (ns, name) = self.parse_qualified_name();
-            let full_name = Ast::qualified_name(&ns, &name);
+            let (leaf, q_ns, _) = crate::ast::split_name(&name, &ns);
+            let full_name = Ast::qualified_name(q_ns, leaf);
             self.expect(TType::Semi);
             let id = self.ast.new_node(
                 NodeKind::RevealStmt {
@@ -565,8 +574,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_expr_statement(&mut self) -> NodeId {
-        let line = self.loc();
+        self.stmt_level = true;
+        self.stmt_ended = false;
         let e = self.parse_expr();
+        self.stmt_level = false;
+        let line = self.loc();
         match self.lex.token {
             TType::Assign
             | TType::DotAssign
