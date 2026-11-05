@@ -253,3 +253,37 @@ fn listed_front_end_failure_does_not_skip_execution() {
         stdout(&out)
     );
 }
+
+/// Every negative oracle (testing.md: `wrong_stdout`, `wrong_stderr`,
+/// `wrong_exit`) fails a run whose output it matches, and only then.
+#[test]
+fn negative_oracles_fail_only_on_a_match() {
+    let program = "fn main() { print(\"out\"); abort(\"boom\"); }\n";
+    let case = |extra: &str| {
+        format!(
+            "---\n{SPEC}\nexpect: \"ok\"\nexit: 70\nstdout: \"out\\n\"\nstderr: \"honk runtime error: boom\"\n{extra}\n---\n{program}"
+        )
+    };
+    for (oracle, matching, missing) in [
+        ("wrong_stdout", "\"out\\n\"", "\"other\\n\""),
+        ("wrong_stderr", "\"runtime error: boom (\"", "\"boom!\""),
+        ("wrong_exit", "70", "0"),
+    ] {
+        let root = Root::new(&format!("neg-{oracle}"));
+        root.write("tests/n.honk", &case(&format!("{oracle}: {missing}")));
+        let out = root.run(&[]);
+        assert!(
+            out.status.success(),
+            "{oracle} not matching: {}",
+            stderr(&out)
+        );
+        root.write("tests/n.honk", &case(&format!("{oracle}: {matching}")));
+        let out = root.run(&[]);
+        assert!(!out.status.success(), "{oracle} matching must fail");
+        assert!(
+            stderr(&out).contains(&format!("matched negative oracle {oracle}")),
+            "{oracle}: {}",
+            stderr(&out)
+        );
+    }
+}

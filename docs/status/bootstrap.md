@@ -8,27 +8,24 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,613 suite roots (`tests/` + `stdlib/`) in ~5 s through
-  the in-process `libtcc` JIT: 1,913 rejection tests matched and 671 programs
-  run against their oracles; every `spec` entry resolves to a heading.
-* **`honk0 test --native`**: the same 671 programs through emitted C99 compiled
-  with `-std=c99 -pedantic -Wall -Wextra -Werror` pass (~11 s cold, ~3 s
-  cached).
+* **`honk0 test`**: 2,620 suite roots (`tests/` + `stdlib/`) in ~5 s through
+  the in-process `libtcc` JIT: 1,913 rejection tests matched, 675 programs run
+  against their oracles, every `spec` entry resolved; 7 known failures listed
+  in `tests/baseline/honk0.txt`, 99.7% passing.
+* **`honk0 test --native`**: the same programs through emitted C99 compiled
+  with `-std=c99 -pedantic -Wall -Wextra -Werror`, with the same result
+  (~11 s cold, ~5 s cached).
 * **`crates/honk0`**: Rust bootstrap compiler (`frontmatter`, `lexer`,
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`,
   `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`,
   `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`, `check
   [--parse|--admit|--nomain]`, `build`, `run`, `test [--parse|--typecheck|--admit|
-  --native]`. Where it falls short of the design:
-  * Proof obligations are admitted, never checked.
-  * `Check::stack` is only the guard fault: a `stack` handler operation never
-    runs, and a contained worker does not contain native stack exhaustion.
-  * A `Check` handler covers only `divide` and `index` failures written
-    directly in its `with` body, not in callees.
-  * Suspending handlers (effects §3.2 case 3) and platform effects (§3.5,
-    §3.6) are not implemented.
+  --native]`. It admits proof obligations without checking them, and has
+  neither platform effects (effects §3.5, §3.6) nor suspending handlers (§3.2),
+  which have no cases yet; its other known gaps are the cases its baseline
+  lists.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,598 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,605 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`.
 * **`stdlib/`**: 20 `.honk` files, each `<= 750 LOC`.
