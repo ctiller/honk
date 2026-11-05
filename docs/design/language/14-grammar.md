@@ -2,122 +2,125 @@
 
 ```text
 sourcefile := frontmatter? program
-frontmatter:= "---" eol frontentry* "---" eol
+frontmatter := "---" eol frontentry* "---" eol
 frontentry := ident ":" frontval ("," | eol)?
-frontval   := literal | "[" (frontval ("," frontval)* ","?)? "]" | "{" frontentry* "}"
+frontval := literal | "[" (frontval ("," frontval)* ","?)? "]" | "{" frontentry* "}"
 
-program    := namespace? topdecl*
-namespace  := "namespace" ident ";"
-topdecl    := import | "pub"? (struct | enum | typealias | fndecl
-            | effectdecl | handlerdecl | globaldecl) | externblock
+program := namespace? topdecl*
+namespace := "namespace" ident ";"
+topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
+  | fndecl | proofdecl | effectdecl | handlerdecl | globaldecl) | externblock
 
-import     := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
-declname   := ident | ident "::" ident | "::" ident
-qname      := ident | ident "::" ident | "::" ident
-poolpath   := qname ("." ident)*
+import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
+declname := ident | ident "::" ident | "::" ident
+qname := ident | ident "::" ident | "::" ident
+poolpath := qname ("." ident)*
 
-struct     := "tracked"? "root"? "struct" declname generics? "{" fieldlist? dischreq? "}"
-dischreq   := "discharge" "requires" expr ";"
-enum       := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? "}"
-variant    := ident ("{" fieldlist? dischreq? "}")?
-fieldlist  := field ("," field)* ","?
-field      := ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
-typealias  := "type" declname "=" type ";"
-generics   := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
+struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
+structtail := "invariant" expr ";" | dischreq | ".."
+dischreq := "discharge" "requires" expr ";"
+enum := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? ("invariant" expr ";")* "}"
+variant := ident ("{" fieldlist? dischreq? "}")?
+fieldlist := field ("," field)* ","?
+field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
+typealias := "type" declname "=" type ";"
+generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 effectdecl := "effect" declname generics? "{" effectmember* "}"
 effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract* ";"
-handlerdecl:= "default"? "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
+handlerdecl := "default"? "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
 
-fndecl     := verifiedattr? fnqual* "fn" declname generics?
-              "(" params? ")" ("->" rettypes)? ("/" "{" effectlist? "}")?
-              contract* (blockexpr | ("=" strlit)? ";")
-fnqual     := "property"? "spec" | "proof" | "export" strlit? | "extern" strlit?
+fndecl := verifiedattr? fnqual* "fn" declname generics?
+  "(" params? ")" ("->" rettypes)? ("/" "{" effectlist? "}")?
+  contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
+fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
+proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
+  contract* (expr contract*)? ("by" blockexpr)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
 effectlist := qname tyargs? ("," qname tyargs?)* ","?
-contract   := ("requires" | "ensures" | "decreases") expr ";"?
+contract := ("requires" | "ensures" | "decreases") expr ";"?
 
-externblock:= "extern" strlit "{" externmember* "}"
+externblock := "extern" strlit "{" externmember* "}"
 externmember := "fn" declname "(" params? ")" ("->" rettypes)?
-              ("/" "{" effectlist? "}")? ("=" strlit)? ";"
+  ("/" "{" effectlist? "}")? ("=" strlit)? ";"
 
-params     := param ("," param)* ","?
-param      := "var"? "tracked"? ident (":" type ("=" expr)?)?
-rettypes   := type ("," type)*
+params := param ("," param)* ","?
+param := "var"? "tracked"? ident (":" type ("=" expr)?)?
+rettypes := type ("," type)*
 globaldecl := ("let" | "var" | "const") declname (":" type)? ("=" expr)? ";"
 
-type       := "const"? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
-            | "const"? indextype | type "where" expr
-indextype  := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
-prim       := "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
-            | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
-            | "fn" ("(" types? ")" ("->" (type | "(" types ")"))?)?
-types      := type ("," type)*
-tyargs     := "<" type ("," type)* ","? ">"
-uint       := "u8" | "u16" | "u32" | "u64" | "varint"
-postfix    := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
-            | "[" ">" ".." "<"? "]" | "[" ":" "]"
-            | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
-            | "/" (qname tyargs? | "{" effectlist? "}")
+type := "const"? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
+  | "const"? indextype | type "where" expr
+indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
+prim := "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
+  | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
+  | "fn" ("(" types? ")" ("->" (type | "(" types ")"))?)?
+types := type ("," type)*
+tyargs := "<" type ("," type)* ","? ">"
+uint := "u8" | "u16" | "u32" | "u64" | "varint"
+postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
+  | "[" ">" ".." "<"? "]" | "[" ":" "]"
+  | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
+  | "/" (qname tyargs? | "{" effectlist? "}")
 
-stmt       := fndecl | decl | assign | incdec | guardstmt | deferstmt
-            | contractstmt | assertstmt | calcstmt | revealstmt | exprstmt
-decl       := ("let" | "var" | "const") identlist (":" type)? (("=" | ".=") exprlist)? ";"
-identlist  := ident ("," ident)*
-exprlist   := expr ("," expr)*
-assign     := lvalue ("," lvalue)+ "=" exprlist ";" | lvalue assignop expr ";"
-lvalue     := postfixe
-assignop   := "=" | ".=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-incdec     := lvalue ("++" | "--") ";"
-exprstmt   := expr ";"?
-guardstmt  := "guard" expr ("else" blockexpr | ";")
-deferstmt  := "defer" (blockexpr | assign | incdec | exprstmt)
+stmt := fndecl | proofdecl | decl | assign | incdec | guardstmt | deferstmt
+  | contractstmt | assertstmt | calcstmt | revealstmt | exprstmt
+decl := ("let" | "var" | "const") identlist (":" type)? (("=" | ".=") exprlist)? ";"
+identlist := ident ("," ident)*
+exprlist := expr ("," expr)*
+assign := lvalue ("," lvalue)+ "=" exprlist ";" | lvalue assignop expr ";"
+lvalue := postfixe
+assignop := "=" | ".=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+incdec := lvalue ("++" | "--") ";"
+exprstmt := expr ";"?
+guardstmt := "guard" expr ("else" blockexpr | ";")
+deferstmt := "defer" (blockexpr | assign | incdec | exprstmt)
 contractstmt := ("invariant" | "decreases") expr ";"
 assertstmt := "assert" expr ("by" blockexpr)? ";"
-calcstmt   := "calc" "{" calcstep* "}"
-calcstep   := expr? ("==" | "<=" | "<" | ">=" | ">") expr ("by" blockexpr)? ";"
+calcstmt := "calc" "{" calcstep* "}"
+calcstep := expr? ("==" | "<=" | "<" | ">=" | ">") expr ("by" blockexpr)? ";"
 revealstmt := ("reveal" | "hide") qname ";"
 
-expr       := withexpr | proofexpr | control | binary
-withexpr   := "with" (qname ("(" args? ")")? | qname tyargs? "{" handlermember* "}") blockexpr
-proofexpr  := expr "by" blockexpr
+expr := withexpr | proofexpr | control | binary
+withexpr := "with" (qname ("(" args? ")")? | qname tyargs? "{" handlermember* "}") blockexpr
+proofexpr := expr "by" blockexpr
 
-control    := ifexpr | matchexpr | blockexpr | loops | jumps
-ifexpr     := "if" expr blockexpr ("else" (ifexpr | blockexpr))?
-loops      := ("while" expr | "for" forbind "in" iter | constfor | "loop") blockexpr
-forbind    := "&"? ident (":" type)? ("," ident (":" type)?)?
-iter       := expr | expr ".." expr
-constfor   := "const" "for" "<" ident ("," ident)* ","? ">" "in" constiter
-constiter  := ("fields" | "variants" | "types") tyargs | arraylit
-jumps      := "return" exprlist? ("from" qname)? | "break" expr? | "continue"
-matchexpr  := "match" expr "{" matchitem ("," matchitem)* ","? "}"
-matchitem  := arm | constfor "{" arm ("," arm)* ","? "}"
-arm        := pattern "=>" expr
-pattern    := ident "&"? ident | item ("," item)* | "_"
-item       := bound (".." bound)?
-bound      := "-"? (intlit | qname)
-blockexpr  := "block"? "{" stmt* expr? "}"
+control := ifexpr | matchexpr | blockexpr | loops | jumps
+ifexpr := "if" expr blockexpr ("else" (ifexpr | blockexpr))?
+loops := ("while" expr | "for" forbind "in" iter | constfor | "loop") blockexpr
+forbind := "&"? ident (":" type)? ("," ident (":" type)?)?
+iter := expr | expr ".." expr
+constfor := "const" "for" "<" ident ("," ident)* ","? ">" "in" constiter
+constiter := ("fields" | "variants" | "types") tyargs | arraylit
+jumps := "return" exprlist? ("from" qname)? | "break" expr? | "continue"
+matchexpr := "match" expr "{" matchitem ("," matchitem)* ","? "}"
+matchitem := arm | constfor "{" arm ("," arm)* ","? "}"
+arm := pattern "=>" expr
+pattern := ident "&"? ident | item ("," item)* | "_"
+item := bound (".." bound)?
+bound := "-"? (intlit | qname)
+blockexpr := "block"? "{" stmt* expr? "}"
 
-binary     := (precedence climbing; tightest to loosest)
-   postfixe:= primary ("(" args ")" trailingblock?
-            | "[" sliceargs "]" | "." ident | "as" "!"? type)*
-   unary   := ("-" | "!" | "~" | "&") unary | postfixe
-   levels  := * / % -> + - -> << >> -> & -> ^ -> |
-            -> < <= > >= -> == != .== .!= -> && -> ||
-primary    := literal | qname | "null" | "self" | "(" expr ")"
-            | arraylit | structlit | genericcall
-literal    := intlit | floatlit | strlit | "true" | "false"
-genericcall:= qname tyargs "(" args ")" trailingblock?
+binary := (precedence climbing; tightest to loosest)
+  postfixe := primary ("(" args ")" trailingblock?
+    | "[" sliceargs "]" | "." ident | "as" "!"? type)*
+  unary := ("-" | "!" | "~" | "&") unary | postfixe
+  levels := * / % -> + - -> << >> -> & -> ^ -> |
+    -> < <= > >= -> == != .== .!= -> && -> ||
+primary := literal | qname | "null" | "self" | "(" expr ")"
+  | arraylit | structlit | genericcall
+literal := intlit | floatlit | strlit | "true" | "false"
+genericcall := qname tyargs "(" args ")" trailingblock?
 trailingblock := "{" (params "=>")? stmt* expr? "}"
-sliceargs  := expr | slicebound? ".." slicebound?
+sliceargs := expr | slicebound? ".." slicebound?
 slicebound := "^"? expr
-args       := (expr ("," expr)* ","?)?
-arraylit   := "[" (exprlist ","? | expr ";" expr | ".." expr)? "]"
-structlit  := (qname tyargs? | varianttype) "{" (fieldinits | fieldinits? "..")? "}"
-varianttype:= qname tyargs? "." ident
+args := (expr ("," expr)* ","?)?
+arraylit := "[" (exprlist ","? | expr ";" expr | ".." expr)? "]"
+structlit := (qname tyargs? | varianttype) "{" (fieldinits | fieldinits? "..")? "}"
+varianttype := qname tyargs? "." ident
 fieldinits := fieldinit ("," fieldinit)* ","?
-fieldinit  := (ident ":")? expr | constfor "{" fieldinits "}"
+fieldinit := (ident ":")? expr | constfor "{" fieldinits "}"
 ```
 
 ### Disambiguation

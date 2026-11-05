@@ -316,7 +316,20 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 self.expect(TType::RParen);
             }
+            if !is_local && !is_pub && self.lex.token == TType::Semi {
+                self.advance();
+                for p in props {
+                    if !self.file_verified.contains(&p) {
+                        self.file_verified.push(p);
+                    }
+                }
+                return Some(self.ast.new_node(NodeKind::NullLit, decl_line));
+            }
             verified = VerifiedMode::Verified(props);
+        }
+
+        if self.is_contextual("proof") {
+            return Some(self.parse_proof_decl(is_local, is_pub, verified));
         }
 
         let mut role = FnRole::Normal;
@@ -327,9 +340,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else if self.is_contextual("spec") {
             self.advance();
             role = FnRole::Spec;
-        } else if self.is_contextual("proof") {
-            self.advance();
-            role = FnRole::Proof;
         }
 
         let at_fn = matches!(self.lex.token, TType::Fn | TType::Export | TType::Extern)
@@ -359,55 +369,74 @@ impl<'a, 'b> Parser<'a, 'b> {
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Struct);
         let (ns, name) = self.parse_decl_name("struct declaration");
-        self.check_not_redeclared(&ns, &name, "type", self.loc());
-        let qname = Ast::qualified_name(&ns, &name);
-
+        let name_loc = self.loc();
         let saved = self.current_generics.len();
         let generics = self.parse_generic_params();
-        self.expect(TType::LCurly);
-        let fields = self.parse_field_list("struct body");
 
+        let mut is_open = false;
+        let mut fields = Vec::new();
+        let mut invariants = Vec::new();
         let mut discharge_req = None;
-        if self.is_contextual("discharge") {
+        if self.lex.token == TType::Semi {
             self.advance();
-            if self.is_contextual("requires") {
-                self.advance();
-            } else {
-                self.fail("expected 'requires' after 'discharge'");
+            is_open = true;
+        } else {
+            self.expect(TType::LCurly);
+            fields = self.parse_field_list("struct body");
+            while self.is_contextual("invariant")
+                || self.is_contextual("discharge")
+                || self.lex.token == TType::DotDot
+            {
+                if self.is_contextual("invariant") {
+                    self.advance();
+                    invariants.push(self.parse_expr());
+                    self.expect(TType::Semi);
+                } else if self.is_contextual("discharge") {
+                    self.advance();
+                    if self.is_contextual("requires") {
+                        self.advance();
+                    } else {
+                        self.fail("expected 'requires' after 'discharge'");
+                    }
+                    discharge_req = Some(self.parse_expr());
+                    self.expect(TType::Semi);
+                } else {
+                    self.advance();
+                    is_open = true;
+                    if self.lex.token == TType::Comma {
+                        self.advance();
+                    }
+                }
             }
-            discharge_req = Some(self.parse_expr());
-            self.expect(TType::Semi);
+            self.expect(TType::RCurly);
         }
-        self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
         self.bind_generic_names(first_type, &generics);
 
-        let struct_id = self.ast.structs.len();
-        self.ast.structs.push(SStruct {
-            name: name.clone(),
-            ns: ns.clone(),
-            qname,
-            is_root,
-            is_tracked,
-            generics,
-            fields,
-            discharge_req,
-            broken: false,
-            unknown: false,
-            insts: Vec::new(),
-            line,
-            end,
-            doc,
-        });
-        self.ast.ns_mut(&ns).struct_map.insert(name, struct_id);
-
-        let node_id = self.ast.new_node(NodeKind::StructDecl(struct_id), line);
-        self.ast.finish(node_id, end);
-        if !is_local {
-            self.ast.topdecls.push(node_id);
-        }
-        node_id
+        let qname = Ast::qualified_name(&ns, &name);
+        self.finish_struct_decl(
+            SStruct {
+                name,
+                ns,
+                qname,
+                is_root,
+                is_tracked,
+                is_open,
+                generics,
+                fields,
+                invariants,
+                discharge_req,
+                broken: false,
+                unknown: false,
+                insts: Vec::new(),
+                line,
+                end,
+                doc,
+            },
+            name_loc,
+            is_local,
+        )
     }
 
     pub fn parse_enum_decl(&mut self, is_tracked: bool, _is_pub: bool, is_local: bool) -> NodeId {
@@ -423,7 +452,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         let generics = self.parse_generic_params();
         self.expect(TType::LCurly);
         let mut variants = Vec::new();
+        let mut invariants = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
+            if self.is_contextual("invariant")
+                && self.lex.next != TType::LCurly
+                && self.lex.next != TType::Comma
+            {
+                break;
+            }
             let vline = self.loc();
             let vdoc = self.lex.leading_doc.clone();
             let vname = self.expect_ident_context("enum variant");
@@ -463,6 +499,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 break;
             }
         }
+        while self.is_contextual("invariant") {
+            self.advance();
+            invariants.push(self.parse_expr());
+            self.expect(TType::Semi);
+        }
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
@@ -476,6 +517,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_tracked,
             generics,
             variants,
+            invariants,
             broken: false,
             insts: Vec::new(),
             line,

@@ -86,8 +86,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                 _ => {
                     (self.is_contextual("tracked")
                         && matches!(self.lex.next, TType::Struct | TType::Enum))
-                        || ((self.is_contextual("spec") || self.is_contextual("proof"))
+                        || (self.is_contextual("spec")
                             && matches!(self.lex.next, TType::Fn | TType::Extern | TType::Export))
+                        || (self.is_contextual("proof")
+                            && matches!(
+                                self.lex.next,
+                                TType::Ident | TType::LParen | TType::ColonColon | TType::Fn
+                            ))
                         || (self.is_contextual("effect") && self.lex.next == TType::Ident)
                         || (self.is_contextual("handler") && self.lex.next == TType::Ident)
                         || ((self.is_contextual("invariant") || self.is_contextual("decreases"))
@@ -354,8 +359,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             TType::Struct | TType::Enum | TType::Type | TType::Fn | TType::Extern | TType::Export
         ) || (self.is_contextual("tracked")
             && matches!(self.lex.next, TType::Struct | TType::Enum))
-            || ((self.is_contextual("spec") || self.is_contextual("proof"))
+            || (self.is_contextual("spec")
                 && matches!(self.lex.next, TType::Fn | TType::Extern | TType::Export))
+            || (self.is_contextual("proof")
+                && matches!(
+                    self.lex.next,
+                    TType::Ident | TType::LParen | TType::ColonColon | TType::Fn
+                ))
             || (self.is_contextual("effect") && self.lex.next == TType::Ident)
             || (self.is_contextual("handler") && self.lex.next == TType::Ident)
         {

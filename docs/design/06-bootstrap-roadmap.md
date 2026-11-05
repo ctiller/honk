@@ -9,8 +9,8 @@ Rust crates as appropriate):
 1. **`lexer` and `parser`**: parse core language, effect declarations and
    handlers, and proof syntax.
 2. **`resolve`**: resolve imports, namespaces, and type names.
-3. **`erase_proofs`**: erase ghost declarations (`spec fn`, `proof fn`)
-   and proof blocks (`by { ... }`).
+3. **`erase_proofs`**: erase ghost declarations (`spec fn`, `proof`),
+   demands, and proof blocks (`by { ... }`).
 4. **`typecheck`**: monomorphic specialization, reference roots, static
    writability, shrink rules, and effect row checking.
 5. **`lower_effects`**: lower `effect`, `handler`, `with`, and
