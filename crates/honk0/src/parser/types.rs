@@ -34,6 +34,28 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else if self.is_contextual("tracked") && !is_tracked {
                 self.advance();
                 is_tracked = true;
+            } else if (self.is_contextual("append") || self.is_contextual("excl"))
+                && matches!(
+                    self.lex.next,
+                    TType::Ident
+                        | TType::LParen
+                        | TType::Fn
+                        | TType::TBool
+                        | TType::TVarint
+                        | TType::TI8
+                        | TType::TI16
+                        | TType::TI32
+                        | TType::TI64
+                        | TType::TU8
+                        | TType::TU16
+                        | TType::TU32
+                        | TType::TU64
+                        | TType::TF32
+                        | TType::TF64
+                )
+            {
+                // Borrow rights (§9.6) are not modeled by honk0; accept and ignore.
+                self.advance();
             } else {
                 break;
             }

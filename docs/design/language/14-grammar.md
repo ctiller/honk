@@ -29,7 +29,8 @@ generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
-  ("requires" "termination")? contract* (";" | blockexpr)
+  exclmember? ("requires" "termination")? contract* (";" | blockexpr)
+exclmember := "excl" ("(" ident ("," ident)* ","? ")")?
 capgroup := "capability" declname "=" "{" rowlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := ("fn" | "effect") ident "(" params? ")" blockexpr
@@ -55,8 +56,9 @@ param := "var"? "tracked"? ident (":" type ("=" expr)?)?
 rettypes := type ("," type)*
 globaldecl := ("let" | "const" | "atomic") declname (":" type)? ("=" expr)? ";"
 
-type := "const"? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
+type := right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr
+right := "const" | "append" | "excl"
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
   | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
