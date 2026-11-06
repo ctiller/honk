@@ -62,4 +62,13 @@ fn dump_main_row(ast: &Ast, rows: &rows::Rows) {
     let row = rows.row_of(&mains);
     let names: Vec<&str> = row.keys().map(String::as_str).collect();
     eprintln!("MAIN_ROW: {}", names.join(","));
+    let mut others: Vec<usize> = bounds::workers(ast, rows).into_iter().collect();
+    others.extend((0..ast.functions.len()).filter(|&f| ast.functions[f].is_export));
+    others.sort();
+    others.dedup();
+    for f in others {
+        let row = rows.row_of(&[f]);
+        let names: Vec<&str> = row.keys().map(String::as_str).collect();
+        eprintln!("ENTRY_ROW {}: {}", ast.functions[f].name, names.join(","));
+    }
 }

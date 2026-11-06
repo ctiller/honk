@@ -63,7 +63,7 @@ pub fn may_exceed(ast: &Ast) -> bool {
 }
 
 /// The functions `thread_spawn` and `thread_spawn_contained` start.
-fn workers(ast: &Ast, rows: &Rows) -> HashSet<FnId> {
+pub(super) fn workers(ast: &Ast, rows: &Rows) -> HashSet<FnId> {
     let mut out = HashSet::new();
     let mut scan = |sites: &[Site]| {
         for s in sites {
