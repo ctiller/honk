@@ -105,5 +105,5 @@ else { abort("no") }`), and as `()` where nothing constrains it (language
 checked and assumed, not checked, in admit mode (proofs §4); the types never
 depend on it. A member that always resumes is a `fn` member.
 
-`with g = Arena(&mine) { ... }` names the handler instance it installs, for
+`with g = Arena([], []) { ... }` names the handler instance it installs, for
 types and generic arguments inside the region (§3.7).

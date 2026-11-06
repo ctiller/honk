@@ -13,9 +13,9 @@ Rust crates as appropriate):
    demands, and proof blocks (`by { ... }`).
 4. **`typecheck`**: monomorphic specialization, reference roots, static
    writability, shrink rules, and row checking.
-5. **`lower_effects`**: lower `effect`, `handler`, `with`, and
-   continuations AST-to-AST into core AST constructs (direct calls,
-   `return from`, and state-machine frame structs).
+5. **`lower_effects`**: lower `effect`, `handler`, `with`, and the
+   control-body exits AST-to-AST into core AST constructs (direct calls,
+   tail calls, and non-local exits).
 6. **`optimize` and `bce`**: inlining, constant folding, loop
    optimizations, and static bounds-check elimination.
 7. **`codegen` and `jit`**: emit C99 and either execute in-process via

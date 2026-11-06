@@ -59,8 +59,7 @@ before code emission):
 * **Linear `tracked` types**:
   `tracked struct` and `tracked enum` declare move-only values (exec or
   ghost) that cannot be implicitly dropped at scope exit and may carry
-  `discharge requires P(it);`. One-shot continuations `k: Task<A, R> / E` are
-  `tracked`.
+  `discharge requires P(it);`.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   post-rewrite ghost model `Fn`, plus built-in properties:
