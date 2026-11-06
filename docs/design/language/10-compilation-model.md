@@ -5,7 +5,7 @@
 Honk is a closed-world, whole-program compiler. Functions are typechecked and
 specialized in call-graph order (callers before callees). Consequently, argument
 types, reference roots, writability provenances, destination stacks,
-static function values, and effect handlers are always concrete. Recursive
+static function values, and capability handlers are always concrete. Recursive
 cycles, found in the call graph, are the sole exception (§7.8).
 
 ## 10.2 Monomorphization
@@ -14,7 +14,7 @@ Each function is compiled once per unique tuple:
 ```text
 (argument types, reference roots, writability provenances,
  destination/target stacks and request kinds,
- static function values, effect handlers)
+ static function values, capability handlers)
 ```
 Free variables of nested functions are treated as hidden parameters (§7.5).
 
