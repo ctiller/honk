@@ -103,7 +103,8 @@ blank lines and lines starting with `#` are ignored.
   listed: its failure is then known, and its rejection case stands on its
   own diagnostic until the counterpart compiles.
 * Removing an entry needs no review. Adding one is a contract change,
-  reviewed with the case it names ([review.md](review.md)).
+  reviewed with the case it names ([review.md](review.md)), or as a set in a
+  [large change](review.md#large-changes).
 
 ## Compiler stages
 
