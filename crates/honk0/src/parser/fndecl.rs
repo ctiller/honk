@@ -136,7 +136,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         let (ns, name) = if nested {
             let n = self.expect_ident_context("function declaration");
             if self.lex.token == TType::ColonColon {
-                self.fail("a nested function cannot be declared into a namespace");
+                self.fail_at(
+                    name_at,
+                    "a nested function cannot be declared into a namespace",
+                );
             }
             (self.current_ns.clone(), n)
         } else {
@@ -304,10 +307,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.expect_context(TType::Semi, "extern declaration");
         } else if self.lex.token == TType::Assign {
+            self.advance();
             self.fail_at(
                 self.loc(),
                 "only an extern fn takes a symbol after its signature: = \"symbol\" (§7.10)",
             );
+            if self.lex.token == TType::StrLit {
+                self.advance();
+            }
             self.expect(TType::Semi);
         } else if self.lex.token == TType::Semi {
             self.advance();
