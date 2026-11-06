@@ -28,8 +28,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   implements the platform effects, `Foreign`, `Thread`, and default handlers
   from `stdlib/prelude.honk`; `Process::run` is
   exercised on Linux, and its Windows path has not been compiled. It admits
-  proof obligations without checking them, and has no suspending handlers that
-  keep `k` past the operation (effects §3.2 case 3), which have no cases yet.
+  proof obligations without checking them. Suspending handlers are deferred in
+  the design (effects §3.2).
   Its other gaps found so far are cases its baseline lists.
 * **`crates/lean-kernel`**: `Level` enum only.
 * **`tests/`**: 2,626 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,

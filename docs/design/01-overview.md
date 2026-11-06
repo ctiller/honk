@@ -31,14 +31,13 @@ which any function may use and which are always handled. Handlers are
 installed over lexical regions with `with` and specialized per calling
 context, so every member call lowers AST-to-AST into core constructs:
 
-* **`fn` members and tail-resumptive operations** (`resume(k, v)` in tail
-  position) lower to direct calls to nested functions.
-* **Aborting operations** (`return ... from`, or a body that ends without
-  resuming) lower to lexically targeted `return ... from` unwinding,
-  running pending `defer` blocks.
-* **Suspending operations** (storing or passing the one-shot tracked
-  continuation `k: Task<A, R> / E`) lower to compile-time-sized
-  state-machine frame structs and step functions.
+* **`fn` members and resuming exits** (`resume v`, or `become` of a call)
+  lower to direct calls to nested functions.
+* **Unwinding exits** (`unwind v`, and `return ... from`, which is sugar for
+  one) lower to lexically targeted non-local exits, running pending `defer`
+  blocks.
+* **Suspending operations**, which keep an operation's continuation past its
+  body, are deferred to a later design.
 
 Bounds checks, arithmetic overflow, division by zero, and decidable
 contract checks perform the `Check` capability's operations, which

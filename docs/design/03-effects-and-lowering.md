@@ -51,17 +51,35 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 A **handler** implements every member of a capability, either as a named
 declaration or inline at a `with` expression. Each `fn` member's body is a
 function body: its value is the member's result, and it neither resumes nor
-aborts the region, nor returns from a function outside it (`return … from`),
-so a call returns unless, as with any call, something it calls aborts
-(§3.3). Each `effect` member receives its
-parameters followed by the tracked one-shot continuation `k` (`k` may be
-omitted when the body never resumes):
+unwinds the region, nor returns from a function outside it (`return … from`),
+so a call returns unless, as with any call, something it calls unwinds
+(§3.3). Each `effect` member's body is a **control body**: it receives the
+member's parameters, and every path through it ends in one of four exits:
+
+* `resume e` (or bare `resume` when the member returns `()`) ends the body
+  and returns `e` from the operation to its call site, which continues the
+  region. `resume` is a jump, like `return`: nothing in the body runs after
+  it.
+* `unwind e` (or bare `unwind` when the region's result is `()`) ends the
+  body and the region: the `with` expression's value is `e`, which has the
+  region's result type, and pending `defer` blocks run from the operation
+  site outward.
+* `become f(args)` ends the body and hands the operation to the call: if the
+  call returns `v`, the operation resumes with `v` (so the call's result type
+  is the member's); if it unwinds, the unwinding passes through this region.
+  The body's `defer` blocks run before the call. `become` takes any call: a
+  member of another capability (`become Abort::abort(msg)`, delegation) or a
+  function (`become fallback(x)`); it is also a tail call in function bodies
+  (language §7.12).
+* `return r from f` (language §7.9) unwinds to the enclosing function `f`.
+
+Falling off the end of a control body is a compile error.
 
 ```honk
 handler Counter(sum: i64&) for Emit<i64> {
-    effect emit(value, k) {
+    effect emit(value) {
         sum += value;
-        resume(k, true)
+        resume true
     }
     fn count() { sum }
 }
@@ -70,23 +88,22 @@ var total = 0;
 let res = with Counter(&total) { step() };
 ```
 
-Inside an `effect` member's body:
-* `resume(k, v)` (or `resume(k)` when the operation returns `()`) resumes
-  the captured computation with `v` and returns the region's result; in tail
-  position it makes the operation tail-resumptive.
-* A body that ends with a value `r` without calling `resume` aborts: the
-  `with` expression's value is `r`, which has the region's result type, and
-  pending `defer` blocks run from the operation site outward. A body without
-  `k` always aborts this way; with `k` bound it also requires `abandon(k)`.
-* `return r from f` (language §7.9) aborts to the enclosing function `f`
-  instead of the region.
-* Storing `k` into a collection (such as `Queue<Task<A, R> / E>`) parks
-  the one-shot continuation as a `tracked` value.
+A member's `ensures` clauses (proofs §4) state how its handlers may exit:
+`ensures P` holds whenever the operation resumes (with `result` naming the
+resumed value), so `ensures false` says it never resumes. The prelude's
+`Abort` member is declared so, with a result type its call site chooses:
 
-An `effect` member written `requires termination` (`effect abort(msg: const
-u8[:]) requires termination;`) has handlers that take no `k` and always
-abort, so a call of it never returns, and code after it is unreachable.
-Otherwise each handler chooses whether to resume.
+```honk
+capability Abort {
+    effect abort<T = ()>(msg: const u8[:]) -> T ensures false;
+}
+```
+
+`abort("no")` therefore types as whatever its position needs (`if c { x }
+else { abort("no") }`), and as `()` where nothing constrains it (language
+§7.1). Like every contract, `ensures false` is proved when proofs are
+checked and assumed, not checked, in admit mode (proofs §4); the types never
+depend on it. A member that always resumes is a `fn` member.
 
 `with g = Arena(&mine) { ... }` names the handler instance it installs, for
 types and generic arguments inside the region (§3.7).

@@ -25,15 +25,16 @@ variant := ident ("{" fieldlist? dischreq? "}")?
 fieldlist := field ("," field)* ","?
 field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
-generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
+generics := "<" gparam ("," gparam)* ","? ">"
+gparam := ident (":" type)? ("=" type)?
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
-  exclmember? ("requires" "termination")? contract* (";" | blockexpr)
+  exclmember? contract* (";" | blockexpr)
 exclmember := "excl" ("(" ident ("," ident)* ","? ")")?
 capgroup := "capability" declname "=" "{" rowlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
-handlermember := ("fn" | "effect") ident "(" params? ")" blockexpr
+handlermember := ("fn" | "effect") ident generics? "(" params? ")" blockexpr
 
 fndecl := verifiedattr? fnqual* "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?

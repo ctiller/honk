@@ -53,6 +53,7 @@ The base language reference:
 * [7.9 `return ... from`](language/07.9-return-from.md)
 * [7.10 `extern fn`](language/07.10-extern-fn.md)
 * [7.11 Exporting Honk functions to C](language/07.11-c-exports.md)
+* [7.12 Tail calls: `become`](language/07.12-tail-calls.md)
 * [8. ADTs in use](language/08-adts-in-use.md) (§8.1 `match`; §8.2 Case functions)
 * [9.1 The outlives rule](language/09.1-outlives-rule.md)
 * [9.2 Roots and the depth check](language/09.2-roots-and-depth-check.md)
