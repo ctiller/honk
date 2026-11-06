@@ -84,9 +84,9 @@ Inside an operation body:
 
 An operation may fix what its handlers do; unmarked, it is each handler's
 choice:
-* `resumes` (`fn get() -> T resumes;`): every handler body binds `k` and
-  resumes it exactly once on every path, so a call of the operation always
-  returns to its caller.
-* `aborts` (`fn abort(msg: const u8[:]) aborts;`): handler bodies take no
-  `k` and always abort, so a call of the operation never returns, and code
-  after it is unreachable.
+* `requires resumption` (`fn get() -> T requires resumption;`): every
+  handler body binds `k` and resumes it exactly once on every path, so a
+  call of the operation always returns to its caller.
+* `requires termination` (`fn abort(msg: const u8[:]) requires
+  termination;`): handler bodies take no `k` and always abort, so a call of
+  the operation never returns, and code after it is unreachable.

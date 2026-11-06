@@ -29,7 +29,7 @@ generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 effectdecl := "effect" declname generics? "{" effectmember* "}"
 effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)?
-  ("resumes" | "aborts")? contract* (";" | blockexpr)
+  ("requires" ("resumption" | "termination"))? contract* (";" | blockexpr)
 effectgroup := "effect" declname "=" "{" effectlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
