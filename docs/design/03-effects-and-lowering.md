@@ -40,8 +40,9 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
   overload it resolves to.
 * A written row bounds its function: every capability the function uses and
   does not handle appears in it.
-* An instance in a row may be marked `excl G` or `excl(nodes) G` when the
-  function calls an `excl` member of it (§3.7).
+* An instance in a row may be marked `excl G` or `excl(entries) G` when
+  the function calls an `excl` member of it (§3.7), for a pool `entries`
+  that no index type names.
 * The implicit `Check` and `Abort` capabilities (§3.3), and the implicit
   capability of `return … from` (language §7.9), are always permitted and are
   omitted from written rows.

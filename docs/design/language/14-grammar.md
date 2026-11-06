@@ -15,7 +15,7 @@ topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
 qname := ident | ident "::" ident | "::" ident
-poolpath := qname ("." ident)*
+poolpath := ident ("." ident)*     (an instance name, then members)
 
 struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
 structtail := "invariant" expr ";" | dischreq | ".."
@@ -40,6 +40,7 @@ fndecl := verifiedattr? fnqual* "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?
   contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
+  (an "extern" fndecl's row, if written, is "/" "{" "}", as in externmember)
 programdecl := "program" declname "(" params? ")" ("->" rettypes)?
   "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
@@ -56,7 +57,7 @@ externmember := "fn" declname "(" params? ")" ("->" rettypes)?
 params := param ("," param)* ","?
 param := "var"? "tracked"? ident (":" type ("=" expr)?)?
 rettypes := type ("," type)*
-globaldecl := ("let" | "const" | "atomic") declname (":" type)? ("=" expr)? ";"
+globaldecl := ("let" | "const" | "atomic") declname (":" type)? "=" expr ";"
 
 type := right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr

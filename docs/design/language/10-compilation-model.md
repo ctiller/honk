@@ -4,17 +4,18 @@
 
 Honk is a closed-world, whole-program compiler. Functions are typechecked and
 specialized in call-graph order (callers before callees). Consequently, argument
-types, reference roots, writability provenances, destination stacks,
-static function values, and capability handlers are always concrete. Recursive
-cycles, found in the call graph, are the sole exception (§7.8).
+types, reference roots, writability provenances, borrow rights, destination
+stacks, static function values, and capability handlers and instances are
+always concrete. Recursive cycles, found in the call graph, are the sole
+exception (§7.8).
 
 ## 10.2 Monomorphization
 
 Each function is compiled once per unique tuple:
 ```text
 (argument types, reference roots, writability provenances,
- destination/target stacks and request kinds,
- static function values, capability handlers)
+ borrow rights, destination/target stacks and request kinds,
+ static function values, capability handlers and instances)
 ```
 Free variables of nested functions are treated as hidden parameters (§7.5).
 
@@ -114,8 +115,8 @@ The analysis leverages:
 * **Type disjointness**: array mutations through references affect only
   arrays of the matching type.
 * **Monotonicity**: grow-only arrays (`[>..]`) shrink only via explicit `pop`,
-  `pop_n`, `resize`, or `clear` (§5.1); intervening `push` operations preserve
-  prior lower bounds.
+  `pop_n`, `resize`, `clear`, or whole assignment (§5.1); intervening `push`
+  operations preserve prior lower bounds.
 * **Static roots**: references carry static roots per specialization (§9.2);
   callees without paths to a container cannot modify its length.
 * **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time

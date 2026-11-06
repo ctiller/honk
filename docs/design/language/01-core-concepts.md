@@ -24,7 +24,7 @@ A Honk program's memory consists of:
 
 There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals or by a handler's owned (`var`) parameters (§3.4, effects §3.7). (The runtime itself may allocate internally for thread queues, §11.2.)
 
-Rewinding a data stack reclaims its storage for subsequent allocations, while normally keeping its pages committed. After a large workload, `trim_memory()` from `os` can ask the operating system to discard unused complete pages of the calling thread program's stacks. This preserves all live values and the virtual reservations; subsequent growth remains valid.
+Rewinding a data stack reclaims its storage for subsequent allocations, while normally keeping its pages committed. After a large workload, the runtime may return unused complete pages of a thread program's stacks to the operating system. This preserves all live values and the virtual reservations; subsequent growth remains valid.
 
 ## 1.3 The stack invariant
 
