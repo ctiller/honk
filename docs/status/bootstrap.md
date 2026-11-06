@@ -8,9 +8,9 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,566 suite roots (`tests/` + `stdlib/`) in ~2 s: 25
-  rejection tests matched, no programs run, every `spec` entry resolved; 2,510
-  known failures listed in `tests/baseline/honk0.txt`, 2.2% passing. The
+* **`honk0 test`**: 2,642 suite roots (`tests/` + `stdlib/`) in ~2 s: 25
+  rejection tests matched, no programs run, every `spec` entry resolved; 2,586
+  known failures listed in `tests/baseline/honk0.txt`, 2.1% passing. The
   suite is written to the current specification (capabilities, `program`,
   interpolated literals, constant and atomic globals), which honk0 does not
   implement yet, so nearly every case is a known failure.
@@ -32,7 +32,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   keep `k` past the operation (effects §3.2 case 3), which have no cases yet.
   Its other gaps found so far are cases its baseline lists.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,550 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,626 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `programs/`, `globals/`, `proofs/`, `errors/`, and
   `errors_tc/`.

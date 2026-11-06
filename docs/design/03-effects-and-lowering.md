@@ -49,8 +49,9 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 A **handler** implements every member of a capability, either as a named
 declaration or inline at a `with` expression. Each `fn` member's body is a
 function body: its value is the member's result, and it neither resumes nor
-aborts the region, so a call returns unless, as with any call, something it
-calls aborts (§3.3). Each `effect` member receives its
+aborts the region, nor returns from a function outside it (`return … from`),
+so a call returns unless, as with any call, something it calls aborts
+(§3.3). Each `effect` member receives its
 parameters followed by the tracked one-shot continuation `k` (`k` may be
 omitted when the body never resumes):
 
