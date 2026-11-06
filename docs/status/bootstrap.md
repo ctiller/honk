@@ -8,28 +8,33 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~11 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,656 suite roots (`tests/` + `stdlib/`) in ~5 s through
-  the in-process `libtcc` JIT: 1,928 rejection tests matched, 691 programs run
-  against their oracles, every `spec` entry resolved; 12 known failures listed
-  in `tests/baseline/honk0.txt`, 99.5% passing.
-* **`honk0 test --native`**: the same programs through emitted C99 compiled
-  with `-std=c99 -pedantic -Wall -Wextra -Werror`, with the same result
-  (~11 s cold, ~5 s cached).
+* **`honk0 test`**: 2,563 suite roots (`tests/` + `stdlib/`) in ~2 s: 25
+  rejection tests matched, no programs run, every `spec` entry resolved; 2,507
+  known failures listed in `tests/baseline/honk0.txt`, 2.2% passing. The
+  suite is written to the current specification (capabilities, `program`,
+  interpolated literals, constant and atomic globals), which honk0 does not
+  implement yet, so nearly every case is a known failure.
+* **`honk0 test --native`**: the same result; with no programs run, no
+  emitted C99 is compiled. The strict-C gate (`cargo test`) builds copies of
+  four cases, kept in `crates/honk0/tests/fixtures/` in the language honk0
+  compiles today, with `-std=c99 -pedantic -Wall -Wextra -Werror`.
 * **`crates/honk0`**: Rust bootstrap compiler (`frontmatter`, `lexer`,
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `lower_effects`,
   `typecheck`, `optimize`, `bce`, `codegen`, `runtime`, `toolchain`, `jit`,
   `runner`, `exec`), every file `<= 750 LOC`. CLI: `version`,
   `check [--parse|--admit|--nomain]`, `build`, `run`,
-  `test [--parse|--typecheck|--admit|--native]`. It infers effect rows and
+  `test [--parse|--typecheck|--admit|--native]`. It implements the earlier
+  effects design, not the current capabilities: it infers effect rows and
   implements the platform effects, `Foreign`, `Thread`, and default handlers
-  (effects §3.5, §3.6) from `stdlib/prelude.honk`; `Process::run` is
+  from `stdlib/prelude.honk`; `Process::run` is
   exercised on Linux, and its Windows path has not been compiled. It admits
   proof obligations without checking them, and has no suspending handlers that
   keep `k` past the operation (effects §3.2 case 3), which have no cases yet.
   Its other gaps found so far are cases its baseline lists.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,640 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,547 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
-  `packages/`, `effects/`, `proofs/`, `errors/`, and `errors_tc/`.
+  `packages/`, `effects/`, `programs/`, `globals/`, `proofs/`, `errors/`, and
+  `errors_tc/`.
 * **`stdlib/`**: 21 `.honk` files, including the prelude, each `<= 750 LOC`.
 * **`honkc/`**: index file only; no `.honk` sources.
