@@ -6,13 +6,13 @@
 under `--admit` and to build `honkc` (using `chumsky`, `miette`, and other
 Rust crates as appropriate):
 
-1. **`lexer` and `parser`**: parse core language, effect declarations and
+1. **`lexer` and `parser`**: parse core language, capability declarations and
    handlers, and proof syntax.
 2. **`resolve`**: resolve imports, namespaces, and type names.
 3. **`erase_proofs`**: erase ghost declarations (`spec fn`, `proof`),
    demands, and proof blocks (`by { ... }`).
 4. **`typecheck`**: monomorphic specialization, reference roots, static
-   writability, shrink rules, and effect row checking.
+   writability, shrink rules, and row checking.
 5. **`lower_effects`**: lower `effect`, `handler`, `with`, and
    continuations AST-to-AST into core AST constructs (direct calls,
    `return from`, and state-machine frame structs).
@@ -26,7 +26,7 @@ Rust crates as appropriate):
 `honkc/` is written in Honk and implements the complete language:
 
 * Full front end, static reference/writability/shrink checker, and
-  AST-to-AST effects lowerer.
+  AST-to-AST capability lowerer.
 * `ExecFn` representation, `fn_model`, verified library rewrites, and
   `lower(p, target)`.
 * Built-in proof automation (simplification, congruence closure, `omega`,

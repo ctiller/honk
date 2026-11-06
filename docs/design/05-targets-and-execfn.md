@@ -39,7 +39,7 @@ let spirv_bytes: const u8[:] = lower(my_shader_program, Target.SpirV);
 * A **backend** is a library function `fn(f: const ExecFn&) -> u8[:]` with
   a `requires` clause over `fn_model(f)`.
 * Calling `lower(p, target)` specializes `p` against the handlers in scope
-  and the target's platform effects, runs the verified rewrite passes to
+  and the target's platform capabilities, runs the verified rewrite passes to
   produce `f: ExecFn`, checks the backend's `requires` obligations over
   `fn_model(&f)`, and evaluates the backend to a compile-time `u8[:]`
   constant.

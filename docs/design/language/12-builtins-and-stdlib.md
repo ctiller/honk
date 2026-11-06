@@ -9,7 +9,7 @@ The language defines the following built-in functions:
 | `format` | `format(out, v)` | Appends the text of `v` to `out`, any growable `u8` array; types add overloads (§3.7). |
 | `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
 | `abort` | `abort(msg: const u8[:])` | Performs `Abort::abort(msg)`; unhandled, prints the message and terminates without unwinding (§9.3, effects §3.3). |
-| `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Abort` does, performing no effect (§9.3). |
+| `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Abort` does, using no capability (§9.3). |
 | `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |
 | `copy` | `copy(x: T) -> T` | Produces an independent value copy of `x` (§4.1). |
 | `default` | `default<T>() -> T` | Returns the default value of fixed type `T`, applying declared field defaults recursively (§4.2). |
@@ -65,7 +65,7 @@ independently owned copy.
 
 Additional functionality resides in modules under `stdlib/` imported via
 `import` (§11.1). Mathematical vectors and matrices reside in `vec`; `os`
-declares the platform effects and offers `print` and other functions over
+declares the platform capabilities and offers `print` and other functions over
 them (effects §3.5); the prelude, which every module sees without an import,
 declares `Check`, `Abort`, and `Result` (effects §3.3, §3.5);
 math library calls bind via `extern fn` with an empty row (§7.10).

@@ -2,7 +2,7 @@
 
 Honk is a systems language in which a program proves the claims that
 matter to its authors and leaves the rest to static or run-time checks.
-Specifications, proofs, effects, and executable code are one language with
+Specifications, proofs, capabilities, and executable code are one language with
 one set of types; what exists only for proof erases.
 
 ## 1.1 Memory and static safety
@@ -21,17 +21,18 @@ annotations and no run-time reader/writer reference counts. Where static
 flow analysis is too conservative to discharge an obligation, an
 in-language proof (`by { ... }`) discharges it statically.
 
-## 1.2 Lexical effects
+## 1.2 Lexical capabilities
 
-An effect is what a function does beyond computing its result. A
-function's signature lists its unhandled effects after `/` (`/ {}` is the
-empty row), except `Check` and `Abort`, which any function may perform and
-which are always handled. Handlers are installed over lexical regions with `with`
-and specialized per calling context, so every effect operation lowers
-AST-to-AST into core constructs:
+A capability is what a function may do beyond computing its result: calls
+(`fn` members) and operations that take control (`effect` members) that a
+handler answers. A function's signature lists the capabilities it leaves
+unhandled after `/` (`/ {}` is the empty row), except `Check` and `Abort`,
+which any function may use and which are always handled. Handlers are
+installed over lexical regions with `with` and specialized per calling
+context, so every member call lowers AST-to-AST into core constructs:
 
-* **Tail-resumptive operations** (`resume(k, v)` in tail position) lower
-  to direct calls to nested functions.
+* **`fn` members and tail-resumptive operations** (`resume(k, v)` in tail
+  position) lower to direct calls to nested functions.
 * **Aborting operations** (`return ... from`, or a body that ends without
   resuming) lower to lexically targeted `return ... from` unwinding,
   running pending `defer` blocks.
@@ -40,8 +41,9 @@ AST-to-AST into core constructs:
   state-machine frame structs and step functions.
 
 Bounds checks, arithmetic overflow, division by zero, and decidable
-contract checks perform the `Check` effect, whose default performs
-`Abort`, and whose operations are omitted wherever proved unreachable.
+contract checks perform the `Check` capability's operations, which
+unhandled perform `Abort`, and which are omitted wherever proved
+unreachable.
 
 ## 1.3 Proofs and lowering
 

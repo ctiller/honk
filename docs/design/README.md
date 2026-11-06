@@ -68,14 +68,15 @@ The base language reference:
 * [14. Grammar](language/14-grammar.md)
 * [14.1 Statements and expressions](language/14.1-statements-and-expressions.md)
 
-## effects, proofs, targets, and bootstrap
+## capabilities, proofs, targets, and bootstrap
 
-* [3. Effects and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
+* [3. Capabilities and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
 * [3.2 AST-to-AST lowering](03.2-ast-lowering.md)
-* [3.3 The `Check` and `Abort` effects](03.3-check-effect.md)
+* [3.3 The `Check` and `Abort` capabilities](03.3-check-effect.md)
 * [3.4 Handler scope](03.4-handler-scope.md)
-* [3.5 Platform effects and `Foreign`](03.5-platform-effects.md)
+* [3.5 Platform capabilities and `Foreign`](03.5-platform-effects.md)
 * [3.6 Entry points and defaults](03.6-entry-points.md)
+* [3.7 Capability instances and pools](03.7-capability-instances.md)
 * [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)

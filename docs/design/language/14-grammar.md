@@ -9,7 +9,7 @@ frontval := literal | "[" (frontval ("," frontval)* ","?)? "]" | "{" frontentry*
 module := namespace? topdecl*
 namespace := "namespace" ident ";"
 topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
-  | fndecl | programdecl | proofdecl | effectdecl | effectgroup | handlerdecl
+  | fndecl | programdecl | proofdecl | capdecl | capgroup | handlerdecl
   | globaldecl) | externblock
 
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
@@ -27,23 +27,23 @@ field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname "=" type ";"
 generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
-effectdecl := "effect" declname generics? "{" effectmember* "}"
-effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)?
-  ("requires" ("resumption" | "termination"))? contract* (";" | blockexpr)
-effectgroup := "effect" declname "=" "{" effectlist? "}" ";"
+capdecl := "capability" declname generics? "{" capmember* "}"
+capmember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
+  ("requires" "termination")? contract* (";" | blockexpr)
+capgroup := "capability" declname "=" "{" rowlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
-handlermember := "fn" ident "(" params? ")" blockexpr
+handlermember := ("fn" | "effect") ident "(" params? ")" blockexpr
 
 fndecl := verifiedattr? fnqual* "fn" declname generics?
-  "(" params? ")" ("->" rettypes)? ("/" "{" effectlist? "}")?
+  "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?
   contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
 programdecl := "program" declname "(" params? ")" ("->" rettypes)?
-  "/" "{" effectlist? "}" ("stack" "(" expr ")")? blockexpr
+  "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
   contract* (expr contract*)? ("by" blockexpr)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
-effectlist := qname tyargs? ("," qname tyargs?)* ","?
+rowlist := qname tyargs? ("," qname tyargs?)* ","?
 contract := ("requires" | "ensures" | "decreases") expr ";"?
 
 externblock := "extern" strlit "{" externmember* "}"
@@ -67,7 +67,7 @@ uint := "u8" | "u16" | "u32" | "u64" | "varint"
 postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"
   | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
-  | "/" (qname tyargs? | "{" effectlist? "}")
+  | "/" (qname tyargs? | "{" rowlist? "}")
 ```
 
 Statements, expressions, and disambiguation rules continue in
