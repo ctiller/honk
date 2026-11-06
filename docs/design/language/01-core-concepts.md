@@ -7,7 +7,7 @@ Every type belongs to exactly one *size class*:
 * **fixed**: byte size is a compile-time constant (after monomorphization).
 * **variable**: size is chosen at construction time and never changes afterwards.
 * **resizable**: size may change after construction. Two flavors: *grow-only* and *grow-shrink*.
-* **root**: an explicitly declared `root struct`, grouping independently stored fields under one owning lifetime. It has no contiguous value layout and may only be owned by a local or global declaration (§3.4).
+* **root**: an explicitly declared `root struct`, grouping independently stored fields under one owning lifetime. It has no contiguous value layout and may only be owned by a local, a constant global, or a handler parameter (§3.4).
 
 An ordinary compound type's class is the max over its parts (fixed < variable < resizable), subject to the placement rules in §3.4. Root structs retain their class regardless of their fields; references to them are fixed-size.
 
