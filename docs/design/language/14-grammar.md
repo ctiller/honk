@@ -34,7 +34,7 @@ capmember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
 exclmember := "excl" ("(" ident ("," ident)* ","? ")")?
 capgroup := "capability" declname "=" "{" rowlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
-handlermember := ("fn" | "effect") ident generics? "(" params? ")" blockexpr
+handlermember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)? contract* blockexpr
 
 fndecl := verifiedattr? fnqual* "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?

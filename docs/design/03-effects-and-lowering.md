@@ -73,7 +73,19 @@ member's parameters, and every path through it ends in one of four exits:
   (language §7.12).
 * `return r from f` (language §7.9) unwinds to the enclosing function `f`.
 
-Falling off the end of a control body is a compile error.
+Falling off the end of a control body is a compile error, except on a path
+that completion inference (language §7.3) shows does not continue: one that
+ends the process (`exit`), loops forever, or calls a function that never
+resumes its caller. A plain `return` and a bare `guard c;` are compile errors
+in a control body. `resume` and `unwind` belong to the nearest control body:
+they cannot appear in a nested function, block literal, or `defer` inside it.
+In a named handler or a capability's default (§3.6), `unwind e` is checked
+against the result type of each region the handler is installed at, and the
+handler specializes per installation (language §10.2).
+
+A handler member may restate its member's generics, parameter types, result
+types, and contracts; what it writes must match the capability's exactly,
+rights included (language §9.6).
 
 ```honk
 handler Counter(sum: i64&) for Emit<i64> {
@@ -103,7 +115,9 @@ capability Abort {
 else { abort("no") }`), and as `()` where nothing constrains it (language
 §7.1). Like every contract, `ensures false` is proved when proofs are
 checked and assumed, not checked, in admit mode (proofs §4); the types never
-depend on it. A member that always resumes is a `fn` member.
+depend on it. A member's `ensures` is a proof obligation only, never a
+run-time check (`Check::contract`, language §9.3). A member that always
+resumes is a `fn` member.
 
 `with g = Arena([], []) { ... }` names the handler instance it installs, for
 types and generic arguments inside the region (§3.7).
