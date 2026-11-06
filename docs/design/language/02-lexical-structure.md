@@ -13,7 +13,7 @@ Frontmatter is parsed by the standard lexer and literal parser and carries modul
 * **Integer**: decimal and `0x` hex; the full unsigned 64-bit range is accepted (a value above `i64.max` is a `u64` constant, §6.2). Character literals `'a'` are integer constants.
 * **Float**: with `.` and/or a decimal exponent (`1.5`, `2.5e-3`); C99-style hex floats with a mandatory binary exponent (`0x1.8p3`). A `.` starts a fraction only when a digit follows, so `1..2` lexes as a range.
 * **String**: `"..."`, with escapes `\n \t \r \0 \\ \" \' \xNN` (two hex digits).
-* **Interpolated string**: `f"..."`, a string with the same escapes in which `{` opens an expression ended by its matching `}`, and `{{` and `}}` are literal braces (§3.7).
+* **Interpolated string**: `f"..."`, a string with the same escapes in which `{` opens an expression ended by its matching `}` (braces inside the expression's own string and character literals do not count), and `{{` and `}}` are literal braces outside expressions (§3.7).
 * **Raw string**: `"""..."""`: no escapes, and the next `"""` ends it. On one line, its text is what lies between the delimiters (`"""a "quoted" C:\path"""`). For a multiline string, the opening `"""` must end its line. The closing `"""` must start its line after any indentation. The content is the lines between them, joined by `\n`, with the closing delimiter's indentation removed from each line. Every content line must start with that indentation; a whitespace-only line may be shorter and then becomes empty. The line breaks immediately after the opening delimiter and before the closing delimiter are excluded. To include a final newline, add an empty content line before the closing delimiter. Source line endings are normalized to `\n`.
 
   ```honk
