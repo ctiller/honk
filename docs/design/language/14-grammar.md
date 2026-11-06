@@ -44,7 +44,8 @@ programdecl := "program" declname "(" params? ")" ("->" rettypes)?
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
   contract* (expr contract*)? ("by" blockexpr)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
-rowlist := qname tyargs? ("," qname tyargs?)* ","?
+rowlist := rowitem ("," rowitem)* ","?
+rowitem := exclmember? qname tyargs?
 contract := ("requires" | "ensures" | "decreases") expr ";"?
 
 externblock := "extern" strlit "{" externmember* "}"
@@ -58,7 +59,7 @@ globaldecl := ("let" | "const" | "atomic") declname (":" type)? ("=" expr)? ";"
 
 type := right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr
-right := "const" | "append" | "excl"
+right := "const" | "append" | "excl"     (qualifies the first "&" postfix)
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
   | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
