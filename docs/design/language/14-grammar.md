@@ -28,8 +28,8 @@ typealias := "type" declname "=" type ";"
 generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 effectdecl := "effect" declname generics? "{" effectmember* "}"
-effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract*
-  (";" | blockexpr)
+effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)?
+  ("resumes" | "aborts")? contract* (";" | blockexpr)
 effectgroup := "effect" declname "=" "{" effectlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
@@ -53,7 +53,7 @@ externmember := "fn" declname "(" params? ")" ("->" rettypes)?
 params := param ("," param)* ","?
 param := "var"? "tracked"? ident (":" type ("=" expr)?)?
 rettypes := type ("," type)*
-globaldecl := ("let" | "var" | "const") declname (":" type)? ("=" expr)? ";"
+globaldecl := ("let" | "const" | "atomic") declname (":" type)? ("=" expr)? ";"
 
 type := "const"? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr

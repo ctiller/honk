@@ -34,7 +34,7 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   taken at that value; an array size may name the same kind of constant
   (§11.1). The name resolves lexically (§11.1): a local, type
   parameter, or nested function of that name hides the global and is not a
-  constant, and a `var` global is not a constant. A bare name is a
+  constant, and an `atomic` global is not a constant. A bare name is a
   variant when the scrutinee is an ADT, and a constant when it is an
   integer; as a constant it binds nothing.
 * **Selection and overlap**: every pattern must be able to select its arm.

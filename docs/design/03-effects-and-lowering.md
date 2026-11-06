@@ -81,3 +81,12 @@ Inside an operation body:
   instead of the region.
 * Storing `k` into a collection (such as `Queue<Task<A, R> / E>`) parks
   the one-shot continuation as a `tracked` value.
+
+An operation may fix what its handlers do; unmarked, it is each handler's
+choice:
+* `resumes` (`fn get() -> T resumes;`): every handler body binds `k` and
+  resumes it exactly once on every path, so a call of the operation always
+  returns to its caller.
+* `aborts` (`fn abort(msg: const u8[:]) aborts;`): handler bodies take no
+  `k` and always abort, so a call of the operation never returns, and code
+  after it is unreachable.
