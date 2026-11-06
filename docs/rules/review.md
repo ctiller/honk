@@ -75,7 +75,8 @@ reviewed in two phases, by the same fresh reviewer:
 2. **Cases.** Once every document claim survives, the reviewer splits the
    added, modified and deleted cases into batches of at most 100. It starts
    one fresh worker per batch, giving it only the repository path, its
-   batch, and [the worker prompt](#the-worker-prompt).
+   batch, and [the worker prompt](#the-worker-prompt). Workers may run in
+   waves when not all can start at once; every batch is reviewed.
    The reviewer then re-checks every case a worker flags, plus a random 2%
    of the rest, and decides by the verdict table.
 

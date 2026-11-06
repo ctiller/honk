@@ -24,7 +24,7 @@ enum := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? ("i
 variant := ident ("{" fieldlist? dischreq? "}")?
 fieldlist := field ("," field)* ","?
 field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
-typealias := "type" declname "=" type ";"
+typealias := "type" declname generics? "=" type ";"
 generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 capdecl := "capability" declname generics? "{" capmember* "}"
