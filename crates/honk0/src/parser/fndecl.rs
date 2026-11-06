@@ -179,11 +179,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             if self.lex.token == TType::Assign {
                 self.advance();
                 if ty.is_none() {
-                    self.fail(format!("parameter {p_name} has a default but no type: an untyped parameter takes its type from its argument (§7.1)"));
+                    self.fail_at(p_line, format!("parameter {p_name} has a default but no type: an untyped parameter takes its type from its argument (§7.1)"));
                 }
                 default_val = Some(self.parse_expr());
             } else if params.last().is_some_and(|prev| prev.default_val.is_some()) {
-                self.fail(format!("parameter {p_name} needs a default: only trailing parameters have defaults, and {} before it has one (§7.1)", params.last().unwrap().name));
+                self.fail_at(p_line, format!("parameter {p_name} needs a default: only trailing parameters have defaults, and {} before it has one (§7.1)", params.last().unwrap().name));
             }
             params.push(Param {
                 name: p_name,

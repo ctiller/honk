@@ -172,6 +172,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     continue;
                 }
                 TType::Question => {
+                    let q_loc = self.loc();
                     self.advance();
                     let is_ref_opt = match &mut self.ast.types[t].kind {
                         TypeKind::Ref { optional, .. } => {
@@ -183,7 +184,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     };
                     if let Some(was_opt) = is_ref_opt {
                         if was_opt {
-                            self.fail("type is already optional");
+                            self.fail_at(q_loc, "type is already optional");
                         }
                     } else {
                         let o = self.ast.ref_to(t, line, true);

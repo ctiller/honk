@@ -252,7 +252,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             let name = self.expect_ident_context("generic parameter list");
             if params.iter().any(|p: &GenericParam| p.name == name) {
-                self.fail(format!("duplicate type parameter name: {name}"));
+                self.fail_at(l, format!("duplicate type parameter name: {name}"));
             }
             let bound = if self.lex.token == TType::Colon {
                 self.advance();
