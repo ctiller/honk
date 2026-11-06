@@ -61,6 +61,7 @@ The base language reference:
 * [9.4 Type-safe reuse and stale references](language/09.4-type-safe-reuse.md)
 * [9.5 Writability](language/09.5-writability.md)
 * [9.6 Borrow rights](language/09.6-borrow-rights.md)
+* [9.7 Inferred and declared rights](language/09.7-inferred-and-declared-rights.md)
 * [10. Compilation model](language/10-compilation-model.md) (§10.1 Call-graph order; §10.2 Monomorphization; §10.3 Stack assignment; §10.4 Runtime environment; §10.5 Bounds-check elimination)
 * [11.1 Modules and globals](language/11.1-modules-and-globals.md)
 * [11.2 Concurrency](language/11.2-concurrency.md)
