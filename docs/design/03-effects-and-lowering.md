@@ -36,13 +36,16 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
   performs the row of the overload it resolves to.
 * A written row bounds its function: every effect the function performs
   and does not handle appears in it.
-* The implicit `Check` effect is always permitted and is omitted from
-  written effect rows.
+* The implicit `Check` and `Abort` effects (§3.3) are always permitted and
+  are omitted from written effect rows.
+* An **effect group** names a set of effects for rows:
+  `effect Os = { Stdio, Fs, Env, Process, Clock, Random };`. A group in a row
+  stands for its members; a group may name other groups.
 
 A **handler** implements every operation of an effect, either as a named
 declaration or inline at a `with` expression. Each operation receives its
 parameters followed by the tracked one-shot continuation `k` (`k` may be
-omitted when the body is tail-resumptive or aborting):
+omitted when the body never resumes):
 
 ```honk
 handler Counter(count: i64&) for Emit<i64> {
@@ -67,13 +70,14 @@ let res2 = with Emit<i64> {
 
 Inside an operation body:
 * `resume(k, v)` (or `resume(k)` when the operation returns `()`) resumes
-  the captured computation with `v` and returns the region's result.
-* Without `k`, the body is tail-resumptive: its final value is the
-  operation's result (`fn get() { current }`).
-* `return r from f` (language §7.9) aborts: control leaves the region for
-  the enclosing function `f`, running pending `defer` blocks from the
-  operation site outward.
-* With `k` bound, ending the body with a value `r` without calling
-  `resume` aborts the region with `r` and requires `abandon(k)`.
+  the captured computation with `v` and returns the region's result; in tail
+  position it makes the operation tail-resumptive (`fn get(k) { resume(k,
+  current) }`).
+* A body that ends with a value `r` without calling `resume` aborts: the
+  `with` expression's value is `r`, which has the region's result type, and
+  pending `defer` blocks run from the operation site outward. A body without
+  `k` always aborts this way; with `k` bound it also requires `abandon(k)`.
+* `return r from f` (language §7.9) aborts to the enclosing function `f`
+  instead of the region.
 * Storing `k` into a collection (such as `Queue<Task<A, R> / E>`) parks
   the one-shot continuation as a `tracked` value.

@@ -1,15 +1,16 @@
 # 14. Grammar
 
 ```text
-sourcefile := frontmatter? program
+sourcefile := frontmatter? module
 frontmatter := "---" eol frontentry* "---" eol
 frontentry := ident ":" frontval ("," | eol)?
 frontval := literal | "[" (frontval ("," frontval)* ","?)? "]" | "{" frontentry* "}"
 
-program := namespace? topdecl*
+module := namespace? topdecl*
 namespace := "namespace" ident ";"
 topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
-  | fndecl | proofdecl | effectdecl | handlerdecl | globaldecl) | externblock
+  | fndecl | programdecl | proofdecl | effectdecl | effectgroup | handlerdecl
+  | globaldecl) | externblock
 
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
@@ -27,14 +28,18 @@ typealias := "type" declname "=" type ";"
 generics := "<" ident (":" type)? ("," ident (":" type)?)* ","? ">"
 
 effectdecl := "effect" declname generics? "{" effectmember* "}"
-effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract* ";"
-handlerdecl := "default"? "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
+effectmember := "fn" ident generics? "(" params? ")" ("->" rettypes)? contract*
+  (";" | blockexpr)
+effectgroup := "effect" declname "=" "{" effectlist? "}" ";"
+handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := "fn" ident "(" params? ")" blockexpr
 
 fndecl := verifiedattr? fnqual* "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" effectlist? "}")?
   contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
+programdecl := "program" declname "(" params? ")" ("->" rettypes)?
+  "/" "{" effectlist? "}" ("stack" "(" expr ")")? blockexpr
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
   contract* (expr contract*)? ("by" blockexpr)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
@@ -43,7 +48,7 @@ contract := ("requires" | "ensures" | "decreases") expr ";"?
 
 externblock := "extern" strlit "{" externmember* "}"
 externmember := "fn" declname "(" params? ")" ("->" rettypes)?
-  ("/" "{" effectlist? "}")? ("=" strlit)? ";"
+  ("/" "{" "}")? ("=" strlit)? ";"
 
 params := param ("," param)* ","?
 param := "var"? "tracked"? ident (":" type ("=" expr)?)?
@@ -63,73 +68,7 @@ postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"
   | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
   | "/" (qname tyargs? | "{" effectlist? "}")
-
-stmt := fndecl | proofdecl | decl | assign | incdec | guardstmt | deferstmt
-  | contractstmt | assertstmt | calcstmt | revealstmt | exprstmt
-decl := ("let" | "var" | "const") identlist (":" type)? (("=" | ".=") exprlist)? ";"
-identlist := ident ("," ident)*
-exprlist := expr ("," expr)*
-assign := lvalue ("," lvalue)+ "=" exprlist ";" | lvalue assignop expr ";"
-lvalue := postfixe
-assignop := "=" | ".=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-incdec := lvalue ("++" | "--") ";"
-exprstmt := expr ";"?
-guardstmt := "guard" expr ("else" blockexpr | ";")
-deferstmt := "defer" (blockexpr | assign | incdec | exprstmt)
-contractstmt := ("invariant" | "decreases") expr ";"
-assertstmt := "assert" expr ("by" blockexpr)? ";"
-calcstmt := "calc" "{" calcstep* "}"
-calcstep := expr? ("==" | "<=" | "<" | ">=" | ">") expr ("by" blockexpr)? ";"
-revealstmt := ("reveal" | "hide") qname ";"
-
-expr := withexpr | proofexpr | control | binary
-withexpr := "with" (qname ("(" args? ")")? | qname tyargs? "{" handlermember* "}") blockexpr
-proofexpr := expr "by" blockexpr
-
-control := ifexpr | matchexpr | blockexpr | loops | jumps
-ifexpr := "if" expr blockexpr ("else" (ifexpr | blockexpr))?
-loops := ("while" expr | "for" forbind "in" iter | constfor | "loop") blockexpr
-forbind := "&"? ident (":" type)? ("," ident (":" type)?)?
-iter := expr | expr ".." expr
-constfor := "const" "for" "<" ident ("," ident)* ","? ">" "in" constiter
-constiter := ("fields" | "variants" | "types") tyargs | arraylit
-jumps := "return" exprlist? ("from" qname)? | "break" expr? | "continue"
-matchexpr := "match" expr "{" matchitem ("," matchitem)* ","? "}"
-matchitem := arm | constfor "{" arm ("," arm)* ","? "}"
-arm := pattern "=>" expr
-pattern := ident "&"? ident | item ("," item)* | "_"
-item := bound (".." bound)?
-bound := "-"? (intlit | qname)
-blockexpr := "block"? "{" stmt* expr? "}"
-
-binary := (precedence climbing; tightest to loosest)
-  postfixe := primary ("(" args ")" trailingblock?
-    | "[" sliceargs "]" | "." ident | "as" "!"? type)*
-  unary := ("-" | "!" | "~" | "&") unary | postfixe
-  levels := * / % -> + - -> << >> -> & -> ^ -> |
-    -> < <= > >= -> == != .== .!= -> && -> ||
-primary := literal | qname | "null" | "self" | "(" expr ")"
-  | arraylit | structlit | genericcall
-literal := intlit | floatlit | strlit | "true" | "false"
-genericcall := qname tyargs "(" args ")" trailingblock?
-trailingblock := "{" (params "=>")? stmt* expr? "}"
-sliceargs := expr | slicebound? ".." slicebound?
-slicebound := "^"? expr
-args := (expr ("," expr)* ","?)?
-arraylit := "[" (exprlist ","? | expr ";" expr | ".." expr)? "]"
-structlit := (qname tyargs? | varianttype) "{" (fieldinits | fieldinits? "..")? "}"
-varianttype := qname tyargs? "." ident
-fieldinits := fieldinit ("," fieldinit)* ","?
-fieldinit := (ident ":")? expr | constfor "{" fieldinits "}"
 ```
 
-### Disambiguation
-
-* **Blocks**: struct literals and trailing blocks are forbidden in `if`, `while`, `for`, `match`, and `guard` scrutinees.
-* **Statement endings**: block-ended statements (`}`) need no `;` (§2.3).
-* **Type arguments vs `<`**: `f<` commits to `tyargs` only before `(`, `{`, `.ident {`, or in `const for` iterators (`fields<...>`, `variants<...>`, `types<...>`, §6.5, §7.7); otherwise `<` is comparison.
-* **Relative references**: `T&<u8>` tokenizes as `&` `<` in type context only.
-* **Ranges**: `a..b` exists only in `for` headers, slice brackets, and `match` arms.
-* **Function types**: multiple return types in function types require parentheses: `fn(i64) -> (i64, bool)`.
-* **Optionals**: `T&?` normalizes to `T?`; `T??` is an error.
-* **Contextual keywords**: `from`, `where`, `by`, `effect`, `handler`, and `with` remain valid identifiers outside their syntactic forms; `return E from f` is recognized by the identifier after `from`.
+Statements, expressions, and disambiguation rules continue in
+[§14.1](14.1-statements-and-expressions.md).

@@ -25,24 +25,23 @@ in-language proof (`by { ... }`) discharges it statically.
 
 An effect is what a function does beyond computing its result. A
 function's signature lists its unhandled effects after `/` (`/ {}` is the
-empty row), except `Check`, which any function may perform and which is
-always handled. Handlers are installed over lexical regions with `with`
+empty row), except `Check` and `Abort`, which any function may perform and
+which are always handled. Handlers are installed over lexical regions with `with`
 and specialized per calling context, so every effect operation lowers
 AST-to-AST into core constructs:
 
-* **Tail-resumptive operations** (a handler body without `k`, whose final
-  value is the result, or `resume(k, v)` in tail position) lower to direct
-  calls to nested functions.
-* **Aborting operations** (`return ... from`, or a body with `k` bound
-  that ends without resuming) lower to lexically targeted `return ... from`
-  unwinding, running pending `defer` blocks.
+* **Tail-resumptive operations** (`resume(k, v)` in tail position) lower
+  to direct calls to nested functions.
+* **Aborting operations** (`return ... from`, or a body that ends without
+  resuming) lower to lexically targeted `return ... from` unwinding,
+  running pending `defer` blocks.
 * **Suspending operations** (storing or passing the one-shot tracked
   continuation `k: Task<A, R> / E`) lower to compile-time-sized
   state-machine frame structs and step functions.
 
 Bounds checks, arithmetic overflow, division by zero, and decidable
-contract checks perform the `Check` effect, whose default handler aborts
-and whose operations are omitted wherever proved unreachable.
+contract checks perform the `Check` effect, whose default performs
+`Abort`, and whose operations are omitted wherever proved unreachable.
 
 ## 1.3 Proofs and lowering
 

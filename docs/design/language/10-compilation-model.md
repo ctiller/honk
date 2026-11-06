@@ -28,8 +28,8 @@ compatible contexts (§4.3, §7.4).
 
 Stack assignment uses a deterministic whole-program algorithm:
 
-1. **Traversal**: traverse specializations depth-first starting from `main` and
-   global initializers.
+1. **Traversal**: traverse specializations depth-first starting from `main`
+   and from each other program (§11.3).
 2. **Environment**: each specialization maintains a compile-time stack
    environment containing the watermark of stack indices in use on entry and a
    mapping from active nonfixed locals, by-value parameters, and in-flight
@@ -63,11 +63,15 @@ elements on the data stack.
 At process startup, the runtime reserves $N$ virtual address regions (several
 gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
-32 TB) bounds the maximum number of concurrent worker threads (§11.2). The main
-program and each worker run on a native stack sized, within the address-space
-budget, to hold beyond their other calls the activations of each recursive
-cycle whose proved depth bound fits it (§7.8); recursion past it is
-`Check::stack` (§9.3).
+32 TB) bounds the maximum number of concurrent worker threads (§11.2). Each
+program (§11.3) and worker runs on a native stack that holds its **budget** of
+abstract frames (8 MiB for a worker). An activation's abstract frame size is
+the total size (§13.2) of its parameters and of the fixed locals and
+temporaries it keeps on the native stack, plus a per-target constant. The
+implementation sizes each real stack so that any chain of calls whose
+abstract frames fit the budget fits it; a backend that knows its real frame
+sizes may use them instead. A call into a recursive cycle past the budget is
+`Check::stack` (§7.8, §9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
 

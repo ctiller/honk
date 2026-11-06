@@ -62,18 +62,20 @@ The base language reference:
 * [10. Compilation model](language/10-compilation-model.md) (§10.1 Call-graph order; §10.2 Monomorphization; §10.3 Stack assignment; §10.4 Runtime environment; §10.5 Bounds-check elimination)
 * [11.1 Modules and globals](language/11.1-modules-and-globals.md)
 * [11.2 Concurrency](language/11.2-concurrency.md)
+* [11.3 Programs](language/11.3-programs.md)
 * [12. Builtins and the standard library](language/12-builtins-and-stdlib.md)
 * [13. Representation and calling convention](language/13-c-representation.md) (§13.1 Data stacks; §13.2 Value layouts; §13.3 Calling convention; §13.4 Guard pages)
 * [14. Grammar](language/14-grammar.md)
+* [14.1 Statements and expressions](language/14.1-statements-and-expressions.md)
 
 ## effects, proofs, targets, and bootstrap
 
 * [3. Effects and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
 * [3.2 AST-to-AST lowering](03.2-ast-lowering.md)
-* [3.3 The `Check` effect](03.3-check-effect.md)
+* [3.3 The `Check` and `Abort` effects](03.3-check-effect.md)
 * [3.4 Handler scope](03.4-handler-scope.md)
 * [3.5 Platform effects and `Foreign`](03.5-platform-effects.md)
-* [3.6 Entry points and default handlers](03.6-entry-points.md)
+* [3.6 Entry points and defaults](03.6-entry-points.md)
 * [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
