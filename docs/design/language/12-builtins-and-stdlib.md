@@ -41,7 +41,7 @@ Array types provide members invocable as methods via UFCS (`a.push(v)`):
 | `.append` | `T[..k]`, `T[..]`, `T[>..]`, `T[>..<]` | Appends all elements from a source array or slice (§3.3). |
 | `.pop` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Pops and returns the last element (§3.3, §5.1). |
 | `.pop_n` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Removes `n` elements from the end (§3.3, §5.1). |
-| `.resize` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Resizes array to length `n`, filling growth with `v` (§3.3). |
+| `.resize` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | `resize(n, v)` grows to length `n`, filling growth with `v`; `resize(n)` shrinks to `n` (§3.3). |
 | `.clear` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Shrinks length to zero (§3.3, §5.1). |
 | `.index_of` | Fixed, limited, and resizables | Returns index of element referenced by `r` (`i64`) (§3.3). |
 | `.range_index` | Contained slices | Returns starting index of slice within base array (§3.3). |
