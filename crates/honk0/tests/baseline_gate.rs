@@ -226,6 +226,15 @@ fn counterparts_must_be_compiling_suite_roots() {
         "{}",
         stderr(&out)
     );
+
+    // Both listed: the rejection waits on the same missing work.
+    root.baseline("tests/good.honk\ntests/rejects.honk\ntests/other_reject.honk\n");
+    let out = root.run(&["--typecheck"]);
+    assert!(
+        !stderr(&out).contains("is a baselined case"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

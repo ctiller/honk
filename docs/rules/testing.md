@@ -99,7 +99,8 @@ blank lines and lines starting with `#` are ignored.
   own form: unparseable frontmatter, a key this document does not name or of
   the wrong type, an unresolved `spec` link, a rejection case without a
   `phase` of `"parse"`, `"typecheck"`, or `"proof"`, or a missing or invalid
-  `counterpart` fails the run, listed or not.
+  `counterpart` fails the run, listed or not. A counterpart may be listed
+  only when its rejection case is listed too.
 * Removing an entry needs no review. Adding one is a contract change,
   reviewed with the case it names ([review.md](review.md)).
 

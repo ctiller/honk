@@ -1,6 +1,7 @@
 //! A rejection test's `counterpart` is a valid program that compiles
 //! (testing.md): it must be an existing suite root with `expect: "ok"`, and
-//! the run checks it like any other root, so it must not be baselined.
+//! the run checks it like any other root, so it is not baselined unless the
+//! rejection case is too.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,10 +30,12 @@ fn check_one(
             format!("{here}: counterpart `{cp}` is not an existing suite root"),
         ));
     }
-    if baseline.is_listed(cp) {
+    if baseline.is_listed(cp) && !baseline.is_listed(&rel_path(root, path)) {
         return Some(Failure::fatal(
             path,
-            format!("{here}: counterpart `{cp}` is a baselined case; it must compile"),
+            format!(
+                "{here}: counterpart `{cp}` is a baselined case; it must compile, or this case be baselined too"
+            ),
         ));
     }
     let ok = std::fs::read_to_string(root.join(cp))
