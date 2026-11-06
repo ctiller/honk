@@ -42,8 +42,9 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
   does not handle appears in it.
 * An instance in a row may be marked `excl G` or `excl(nodes) G` when the
   function calls an `excl` member of it (§3.7).
-* The implicit `Check` and `Abort` capabilities (§3.3) are always permitted
-  and are omitted from written rows.
+* The implicit `Check` and `Abort` capabilities (§3.3), and the implicit
+  capability of `return … from` (language §7.9), are always permitted and are
+  omitted from written rows.
 * A **capability group** names a set of capabilities for rows:
   `capability Os = { Stdio, Fs, Env, Process, Clock, Random };`. A group in
   a row stands for its members; a group may name other groups.

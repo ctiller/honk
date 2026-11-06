@@ -22,7 +22,7 @@ A Honk program's memory consists of:
 * **Static data**: string literals and constant globals, whose initializers run at compile time. This read-only storage is shared by all program instances (§11.1, §11.2).
 * **Atomic globals**: integers and `bool`s changed only by atomic operations, the one writable storage every thread shares (§11.1).
 
-There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals. (The runtime itself may allocate internally for thread queues, §11.2.)
+There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals or by a handler's owned (`var`) parameters (§3.4, effects §3.7). (The runtime itself may allocate internally for thread queues, §11.2.)
 
 Rewinding a data stack reclaims its storage for subsequent allocations, while normally keeping its pages committed. After a large workload, `trim_memory()` from `os` can ask the operating system to discard unused complete pages of the calling thread program's stacks. This preserves all live values and the virtual reservations; subsequent growth remains valid.
 
