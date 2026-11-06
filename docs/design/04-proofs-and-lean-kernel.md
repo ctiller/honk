@@ -69,7 +69,7 @@ before code emission):
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
     in `Fn`, and every callee is `verified(checkfree)`, a builtin, or
     `extern fn`. Arithmetic checks and `assert` may remain.
-  * `abortfree`: no unhandled `Check` operation remains in `Fn`.
+  * `abortfree`: no unhandled `Check` or `Abort` operation remains in `Fn`.
   * `total`: empty effect row, `abortfree`, and termination.
 
 ## 4.2 Proof automation
