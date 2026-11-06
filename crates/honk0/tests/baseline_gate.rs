@@ -216,22 +216,15 @@ fn counterparts_must_be_compiling_suite_roots() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("must have `expect: \"ok\"`"));
 
+    // A baselined counterpart is a known failure of its own; the rejection
+    // case still stands on its diagnostic.
     root.reject_case("tests/rejects.honk", "tests/good.honk");
     root.baseline("tests/good.honk\n");
     root.broken_case("tests/good.honk");
     let out = root.run(&["--typecheck"]);
-    assert!(!out.status.success());
+    assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("is a baselined case"),
-        "{}",
-        stderr(&out)
-    );
-
-    // Both listed: the rejection waits on the same missing work.
-    root.baseline("tests/good.honk\ntests/rejects.honk\ntests/other_reject.honk\n");
-    let out = root.run(&["--typecheck"]);
-    assert!(
-        !stderr(&out).contains("is a baselined case"),
+        stderr(&out).contains("KNOWN: tests/good.honk"),
         "{}",
         stderr(&out)
     );

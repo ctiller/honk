@@ -297,9 +297,7 @@ pub fn load_rules(
     let suite = collect_suite_files(repo_root);
     let baseline = Baseline::load(repo_root, native, &suite)?;
     let mut failures = crate::spec_links::check_spec_links(repo_root, files);
-    failures.extend(crate::counterpart::check_counterparts(
-        repo_root, &suite, &baseline,
-    ));
+    failures.extend(crate::counterpart::check_counterparts(repo_root, &suite));
     Ok((baseline, failures))
 }
 
