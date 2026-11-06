@@ -19,9 +19,10 @@ A Honk program's memory consists of:
 
 * The **native call stack** (and registers): holds fixed-size locals and temporaries whenever possible, plus variable-size locals via `alloca`-style allocation when profitable.
 * **N data stacks**: large virtual-address-space reservations (reserved up front, committed on use). N is computed statically by the compiler (§10.3). Each data stack is a bump pointer. Growth never moves memory; references into a data stack are stable for the life of the data beneath them.
-* **Static data**: string literals and `const` globals with compile-time initializers. This read-only storage is shared by all program instances (§11.2).
+* **Static data**: string literals and constant globals, whose initializers run at compile time. This read-only storage is shared by all program instances (§11.1, §11.2).
+* **Atomic globals**: integers and `bool`s changed only by atomic operations, the one writable storage every thread shares (§11.1).
 
-There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals (or globals). (The runtime itself may allocate internally for thread queues, §11.2.)
+There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals. (The runtime itself may allocate internally for thread queues, §11.2.)
 
 Rewinding a data stack reclaims its storage for subsequent allocations, while normally keeping its pages committed. After a large workload, `trim_memory()` from `os` can ask the operating system to discard unused complete pages of the calling thread program's stacks. This preserves all live values and the virtual reservations; subsequent growth remains valid.
 
