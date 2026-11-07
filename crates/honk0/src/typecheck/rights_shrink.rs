@@ -66,18 +66,24 @@ impl TypeCheck<'_> {
             // §9.7). A call's reference result is such a borrow.
             NodeKind::Dot { .. } | NodeKind::Index { .. } => {
                 let mut b = recv;
+                // A reference field on the way (`h.r` in `h.r.a`, or `h.r`
+                // itself) is such a borrow too.
+                let mut via_field = false;
                 while let NodeKind::Dot { obj, .. } | NodeKind::Index { obj, .. } =
                     self.ast.nodes[b].kind
                 {
+                    via_field |= self.ast.nodes[b].field_idx >= 0
+                        && self.below_excl(self.ast.nodes[b].expr_type);
                     b = obj;
                 }
-                let through = match &self.ast.nodes[b].kind {
-                    NodeKind::Call { .. } => self.below_excl(self.ast.nodes[b].expr_type),
-                    _ => self.ast.nodes[b].vdef.is_some_and(|v| {
-                        let d = &self.ast.vardefs[v];
-                        d.is_param && self.below_excl(d.ty)
-                    }),
-                };
+                let through = via_field
+                    || match &self.ast.nodes[b].kind {
+                        NodeKind::Call { .. } => self.below_excl(self.ast.nodes[b].expr_type),
+                        _ => self.ast.nodes[b].vdef.is_some_and(|v| {
+                            let d = &self.ast.vardefs[v];
+                            d.is_param && self.below_excl(d.ty)
+                        }),
+                    };
                 if !through {
                     return;
                 }

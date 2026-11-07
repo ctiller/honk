@@ -286,8 +286,10 @@ impl<'a> TypeCheck<'a> {
         }
         let target_rets = self.ast.fnspecs[t].rets.clone();
         if count == 1 && rets.len() > 1 {
+            // Forwarding more or fewer values than the function returns is
+            // the return's own error (§7.1), reported there.
             if target_rets.len() != rets.len() {
-                return false;
+                return true;
             }
             for r in 0..rets.len() {
                 if !self.type_eq(rets[r], target_rets[r]) {

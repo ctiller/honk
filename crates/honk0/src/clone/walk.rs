@@ -213,6 +213,19 @@ pub fn count_nodes(ast: &Ast, id: NodeId) -> usize {
     count
 }
 
+/// Whether `id` holds a call or a function value.
+fn has_call(ast: &Ast, id: NodeId) -> bool {
+    if matches!(
+        ast.nodes[id].kind,
+        NodeKind::Call { .. } | NodeKind::FunVal { .. }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    run_children(ast, id, |ch| found = found || has_call(ast, ch));
+    found
+}
+
 pub fn returns_to(ast: &Ast, id: NodeId, sf: FnId) -> bool {
     let node = &ast.nodes[id];
     if matches!(node.kind, NodeKind::Return { .. }) && node.target == Some(sf) {
@@ -228,7 +241,10 @@ pub fn returns_to(ast: &Ast, id: NodeId, sf: FnId) -> bool {
 }
 
 pub fn may_reach_local(ast: &Ast, id: NodeId, v: VarDefId) -> bool {
-    if ast.vardefs[v].captured {
+    // A captured local is reached by whatever calls the nested function
+    // capturing it, so by any call (§7.3: a value that does not access the
+    // local, such as `return []`, coexists with it).
+    if ast.vardefs[v].captured && has_call(ast, id) {
         return true;
     }
     let reaches = |r: &Roots| -> bool {

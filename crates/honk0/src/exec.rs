@@ -68,8 +68,24 @@ pub fn compile_ast_to_c(
 }
 
 /// The program's JIT C, if it compiles and the JIT can run it.
-pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<Option<String>, String> {
-    compile_ast_for_exec(path, src, ast).map(|(_, j)| j)
+/// The program as JIT C, to run its global initializers alone (language
+/// §11.1): also for a program that is not itself run under the JIT (one
+/// that uses threads or C defines), since only the initializers run.
+pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<String, String> {
+    let cdefines = extract_runtime_defines(src);
+    let stack_cfg = stack_config_of(&cdefines);
+    let runtime_ext = runtime_file_text("runtime_ext.h");
+    let fname = path.to_string_lossy().replace('\\', "/");
+    let cg = CodeGen::generate(ast, &runtime_ext, false, false, stack_cfg.maxstacks);
+    if !cg.ast.diagnostics.is_empty() {
+        return Err(format_ast_diags(cg.ast));
+    }
+    // The initializers run on one thread: no thread-local storage, which
+    // libtcc's `-run` cannot relocate.
+    Ok(format!(
+        "#define GS_TLS\n{}",
+        assemble_jit_c(&fname, &cg, &cdefines)
+    ))
 }
 
 pub fn compile_ast_for_exec(

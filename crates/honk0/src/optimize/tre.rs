@@ -36,10 +36,16 @@ pub struct TailRecursion<'a> {
     pub tails: HashMap<NodeId, Tail>,
     /// Each rebound parameter's variable holding the next activation's value.
     pub tmps: HashMap<VarDefId, VarDefId>,
-    /// The body's own loops a step leaves, each with whether another such
-    /// loop encloses it; and the flag the steps in them set.
-    pub loops: HashMap<NodeId, bool>,
+    /// The body's own loops a step leaves (for a loop that is a
+    /// declaration's initializer, that declaration), each with the loop
+    /// enclosing it if there is one, which the check after it leaves; and
+    /// the flag the steps in them set.
+    pub loops: HashMap<NodeId, Option<NodeId>>,
     pub go: Option<VarDefId>,
+    /// For each loop of a value a step leaves, a variable of its type the
+    /// `break` carries (declared, never set: the value is never used, as
+    /// the check after the declaration it initializes continues the frame).
+    pub dummies: HashMap<NodeId, VarDefId>,
 }
 
 /// What `collect` tracks on its way down.
@@ -52,6 +58,9 @@ pub struct Path {
     /// Inside an early-exit block within one of those loops (whose `break`
     /// it would take).
     early: bool,
+    /// Loops of a fixed value that initialize a declaration, which is a
+    /// block's statement: each with that declaration.
+    decls: HashMap<NodeId, NodeId>,
 }
 
 impl<'a> TailRecursion<'a> {
@@ -70,6 +79,7 @@ impl<'a> TailRecursion<'a> {
             tmps: HashMap::new(),
             loops: HashMap::new(),
             go: None,
+            dummies: HashMap::new(),
         }
     }
 
@@ -115,6 +125,15 @@ impl<'a> TailRecursion<'a> {
         vd
     }
 
+    /// `var v: T;`, a fixed variable declared without a value.
+    fn decl_uninit(&mut self, def: VarDefId, ln: Line) -> NodeId {
+        let vd = self.vardecl(def, 0, ln);
+        if let NodeKind::VarDecl { inits, .. } = &mut self.ast.nodes[vd].kind {
+            inits.clear();
+        }
+        vd
+    }
+
     fn ret(&mut self, val: NodeId, ln: Line) -> NodeId {
         let kind = NodeKind::Return {
             vals: vec![val],
@@ -153,11 +172,15 @@ impl<'a> TailRecursion<'a> {
         let pv = &self.ast.vardefs[p];
         let Some(ty) = pv.ty else { return false };
         match &self.ast.types[ty].kind {
+            // (A `varint` relative reference is written only at
+            // construction, §3.9; a fixed-width one re-encodes.)
             TypeKind::Ref {
-                len_storage: None, ..
+                len_storage: Some(crate::token::IntStorage::Varint),
+                ..
+            } => false,
+            TypeKind::Ref { .. } | TypeKind::Slice { .. } => {
+                pv.reusable == 0 && pv.ref_prov.reusable == 0
             }
-            | TypeKind::Slice { .. } => pv.reusable == 0 && pv.ref_prov.reusable == 0,
-            TypeKind::Ref { .. } => false,
             _ => super::basecase::fixed_type_of(self.ast, ty),
         }
     }
@@ -245,7 +268,8 @@ impl<'a> TailRecursion<'a> {
         if tl.in_loop {
             let go = self.go.unwrap();
             stmts.push(self.set_go(go, true, ln));
-            stmts.push(self.stmt(NodeKind::Break(None), ln));
+            let brk = self.break_of(tl.inner, ln);
+            stmts.push(brk);
         } else {
             stmts.push(self.stmt(NodeKind::Continue, ln));
         }
@@ -259,12 +283,20 @@ impl<'a> TailRecursion<'a> {
         self.assign(TType::Assign, lhs, rhs, ln)
     }
 
-    /// `if go { continue; }` after a loop a step leaves (`break` when the
-    /// loop is inside another).
-    fn go_check(&mut self, nested: bool, ln: Line) -> NodeId {
+    /// A `break` out of loop `l`, carrying its dummy if `l` has a value.
+    fn break_of(&mut self, l: NodeId, ln: Line) -> NodeId {
+        let val = self.dummies.get(&l).copied().map(|d| self.var_ref(d, ln));
+        self.stmt(NodeKind::Break(val), ln)
+    }
+
+    /// `if go { continue; }` after a loop a step leaves (`break` out of the
+    /// loop `outer` around it, if there is one).
+    fn go_check(&mut self, outer: Option<NodeId>, ln: Line) -> NodeId {
         let cond = self.var_ref(self.go.unwrap(), ln);
-        let jump = [NodeKind::Continue, NodeKind::Break(None)][nested as usize].clone();
-        let j = self.stmt(jump, ln);
+        let j = match outer {
+            Some(l) => self.break_of(l, ln),
+            None => self.stmt(NodeKind::Continue, ln),
+        };
         let then_b = self.block(vec![j], ln);
         self.stmt(
             NodeKind::IfExpr {
@@ -296,9 +328,9 @@ impl<'a> TailRecursion<'a> {
                 let mut moved_tail = false;
                 for (i, &s) in v.iter().enumerate() {
                     out.push(s);
-                    if let Some(&nested) = self.loops.get(&s) {
+                    if let Some(&outer) = self.loops.get(&s) {
                         let ln = self.ast.nodes[s].line;
-                        out.push(self.go_check(nested, ln));
+                        out.push(self.go_check(outer, ln));
                         moved_tail |= i == orig;
                     }
                 }
@@ -382,6 +414,23 @@ impl<'a> TailRecursion<'a> {
         }
     }
 
+    /// The loop declaration `s` is initialized by, if it declares one
+    /// variable and the loop's value is fixed (so a dummy of its type can
+    /// be declared without a value).
+    fn value_loop_init(&self, s: NodeId) -> Option<NodeId> {
+        let NodeKind::VarDecl { inits, .. } = &self.ast.nodes[s].kind else {
+            return None;
+        };
+        let (&[l], 1) = (&inits[..], self.ast.nodes[s].defs.len()) else {
+            return None;
+        };
+        let lt = self.ast.nodes[l].expr_type?;
+        (matches!(self.ast.nodes[l].kind, NodeKind::LoopExpr { .. })
+            && !matches!(self.ast.types[lt].kind, TypeKind::Void)
+            && super::basecase::fixed_type_of(self.ast, lt))
+        .then_some(l)
+    }
+
     /// The `become` self calls of the body, outside function values; the
     /// loops of its own they are in are recorded in `self.loops`.
     pub fn collect(&mut self, n: NodeId, path: &mut Path, found: &mut Vec<(NodeId, Tail)>) {
@@ -391,10 +440,20 @@ impl<'a> TailRecursion<'a> {
             let ok = path.loops.iter().all(|l| path.stmts.contains(l)) && !path.early;
             if ok {
                 for (i, &l) in path.loops.iter().enumerate() {
-                    self.loops.insert(l, i > 0);
+                    let at = path.decls.get(&l).copied().unwrap_or(l);
+                    self.loops
+                        .insert(at, i.checked_sub(1).map(|o| path.loops[o]));
                 }
-                let in_loop = !path.loops.is_empty();
-                found.push((n, Tail { call, in_loop }));
+                let (in_loop, inner) = (!path.loops.is_empty(), path.loops.last().copied());
+                let inner = inner.unwrap_or_default();
+                found.push((
+                    n,
+                    Tail {
+                        call,
+                        in_loop,
+                        inner,
+                    },
+                ));
             }
             return;
         }
@@ -418,6 +477,10 @@ impl<'a> TailRecursion<'a> {
                 );
                 if lp && void {
                     path.stmts.insert(s);
+                }
+                if let Some(l) = self.value_loop_init(s) {
+                    path.stmts.insert(l);
+                    path.decls.insert(l, s);
                 }
             }
         }
@@ -520,6 +583,33 @@ impl<'a> TailRecursion<'a> {
             self.ast.nodes[init].expr_type = Some(self.ast.bool_type);
             pre.push(self.vardecl(go, init, body_ln));
             top.push(self.set_go(go, false, body_ln));
+        }
+        let mut vloops: Vec<NodeId> = self.loops.values().flatten().copied().collect();
+        vloops.extend(
+            cands
+                .iter()
+                .filter(|(_, t)| t.in_loop)
+                .map(|(_, t)| t.inner),
+        );
+        vloops.sort();
+        vloops.dedup();
+        for l in vloops {
+            let Some(ty) = self.ast.nodes[l].expr_type else {
+                continue;
+            };
+            if matches!(self.ast.types[ty].kind, TypeKind::Void) {
+                continue;
+            }
+            let d = self.ast.vardefs.len();
+            self.ast.vardefs.push(VarDef {
+                name: "__become_val".into(),
+                ty: Some(ty),
+                is_var: true,
+                owner_spec: Some(self.sp),
+                ..Default::default()
+            });
+            pre.push(self.decl_uninit(d, body_ln));
+            self.dummies.insert(l, d);
         }
         self.tails.extend(cands);
         self.rw_walk(body);

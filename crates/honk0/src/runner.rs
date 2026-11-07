@@ -145,6 +145,9 @@ pub fn check_files(
     let mut lap = Lap::new();
     if crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs) {
         lap.mark("parse");
+        // A run that skips functions only looks for their later errors: the
+        // program without them is never optimized or built.
+        let skipping = !SKIP_FNS.lock().unwrap().is_empty();
         for &f in SKIP_FNS.lock().unwrap().iter() {
             if f < ast.functions.len() {
                 ast.functions[f].broken = true;
@@ -164,7 +167,7 @@ pub fn check_files(
         }
         lap.mark("typecheck");
         dump_after(&ast, "typecheck");
-        if ast.diagnostics.is_empty() {
+        if ast.diagnostics.is_empty() && !skipping {
             crate::optimize::Optimizer::run(&mut ast, 2);
             lap.mark("optimize");
             dump_after(&ast, "optimize");
@@ -177,7 +180,7 @@ pub fn check_files(
             lap.mark("bce");
             dump_after(&ast, "bce");
         }
-        if ast.diagnostics.is_empty() && !library {
+        if ast.diagnostics.is_empty() && !library && !skipping {
             crate::global_eval::eval_global_initializers(path, &src, &mut ast);
             lap.mark("global_eval");
         }

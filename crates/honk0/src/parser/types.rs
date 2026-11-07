@@ -49,6 +49,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     TType::Ident
                         | TType::Const
                         | TType::LParen
+                        | TType::ColonColon
                         | TType::Fn
                         | TType::TBool
                         | TType::TVarint

@@ -1,8 +1,9 @@
 //! Global initializers are evaluated at compile time (language §11.1).
 //! honk0 still initializes globals when a program starts, so it checks them
 //! by generating the program and running its initialization alone under
-//! libtcc (`gs_eval_globals_entry`): an initializer that aborts, fails a
-//! check, or changes an atomic is a compile error at that initializer.
+//! libtcc (`gs_eval_globals_entry`), also for a program that itself runs
+//! natively: an initializer that aborts, fails a check, or changes an atomic
+//! is a compile error at that initializer.
 
 use std::path::Path;
 
@@ -20,7 +21,7 @@ pub fn eval_global_initializers(path: &Path, src: &str, ast: &mut Ast) {
     if !may_fail || ast.main_function().is_none() {
         return;
     }
-    let Ok(Some(jit_c)) = crate::exec::jit_c_for(path, src, ast) else {
+    let Ok(jit_c) = crate::exec::jit_c_for(path, src, ast) else {
         return;
     };
     let Ok(Some((g, msg, kind))) = crate::jit::eval_globals(&jit_c, path) else {

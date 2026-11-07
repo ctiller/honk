@@ -19,7 +19,10 @@ impl CodeGen<'_> {
             return eq;
         }
         if let_k == ret_k
-            && matches!(self.ast.types[lt].kind, TypeKind::Struct { .. })
+            && matches!(
+                self.ast.types[lt].kind,
+                TypeKind::Struct { .. } | TypeKind::Enum { .. }
+            )
             && !self.is_frame_obj(lt)
         {
             return self.rz_walked_eq(op, lhs, rhs, lt, ln);
@@ -162,12 +165,13 @@ impl CodeGen<'_> {
             self.l(format!("{r} = {r} && {e};"));
             return;
         }
-        if !matches!(self.ast.types[t].kind, TypeKind::Struct { .. }) {
-            self.fail(ln, "comparing resizable structs is unsupported");
+        if let TypeKind::Enum { en, .. } = self.ast.types[t].kind {
+            self.walk_enum_eq(t, en, (a, b), lens, r, ln);
+            return;
         }
-        let si = self.si(t);
-        let ftypes = self.ast.structinsts[si].ftypes.clone();
-        let fields = self.ast.structs[self.ast.structinsts[si].st].fields.clone();
+        let Some((fields, ftypes)) = self.adt_fields(t) else {
+            self.fail(ln, "comparing resizable structs is unsupported");
+        };
         let Some(last) = last_real_field(&fields) else {
             return;
         };
@@ -179,7 +183,7 @@ impl CodeGen<'_> {
                 self.field_ptr(a, &fields, &ftypes, i),
                 self.field_ptr(b, &fields, &ftypes, i),
             );
-            let e = self.image_value_eq(ft, &pa, &pb, ln);
+            let e = self.image_value_eq(ft, &pa, &pb);
             self.l(format!("{r} = {r} && {e};"));
         }
         let Some(tail_t) = ftypes[last] else { return };
@@ -190,12 +194,49 @@ impl CodeGen<'_> {
         self.walk_eq(tail_t, &ta, &tb, lens, r, ln);
     }
 
+    /// A resizable enum tail (§3.5): equal tags, then the payloads of the
+    /// variant both hold (§4.5 "ADTs: compared by tag, then variant
+    /// payload").
+    fn walk_enum_eq(
+        &mut self,
+        t: TypeId,
+        en: EnumId,
+        (a, b): (&str, &str),
+        lens: (&str, &str),
+        r: &str,
+        ln: Line,
+    ) {
+        let ei = self.ei_of(t);
+        let ts = self.tag_size(en);
+        let tt = Self::int_ct(self.tag_store(en), true);
+        let (ta, tb) = (format!("*({tt} *)({a})"), format!("*({tt} *)({b})"));
+        self.l(format!("{r} = {r} && {ta} == {tb};"));
+        self.l(format!("if ({r}) switch ({ta}) {{"));
+        for vi in 0..self.ast.enums[en].variants.len() {
+            let vt = self.variant_type(t, vi);
+            let tc = self.tag_const(ei, vi);
+            self.l(format!("case {tc}: {{"));
+            self.ind += 1;
+            let (pa, pb) = (format!("(({a}) + {ts})"), format!("(({b}) + {ts})"));
+            if self.is_resz(vt) {
+                self.walk_eq(vt, &pa, &pb, lens, r, ln);
+            } else {
+                let e = self.image_value_eq(vt, &pa, &pb);
+                self.l(format!("{r} = {r} && {e};"));
+            }
+            self.l("break;");
+            self.ind -= 1;
+            self.l("}");
+        }
+        self.l("}");
+    }
+
     /// `==` of two values of type `t` held in images at `pa` and `pb`
     /// (`uint8_t *`): a fixed value by value, a variable-size array by its
     /// length and then its elements, a variable-size struct member by member
     /// (§4.5: floats by IEEE rules, so never by bytes). A varint is
     /// compared by its bytes, which are canonical.
-    fn image_value_eq(&mut self, t: TypeId, pa: &str, pb: &str, ln: Line) -> String {
+    fn image_value_eq(&mut self, t: TypeId, pa: &str, pb: &str) -> String {
         if self.is_fix(t) {
             let ct = self.ct(t, true);
             return self.gen_equality(
@@ -249,7 +290,7 @@ impl CodeGen<'_> {
                         self.field_ptr(pa, &fields, &ftypes, i),
                         self.field_ptr(pb, &fields, &ftypes, i),
                     );
-                    let e = self.image_value_eq(ft, &fa, &fb, ln);
+                    let e = self.image_value_eq(ft, &fa, &fb);
                     self.l(format!("{r} = {r} && {e};"));
                 }
                 r
@@ -258,7 +299,12 @@ impl CodeGen<'_> {
                 let (sa, sb) = (self.size_x(t, pa), self.size_x(t, pb));
                 format!("(({sa}) == ({sb}) && gs_memeq({pa}, {pb}, (size_t)({sa})))")
             }
-            _ => self.fail(ln, "comparing resizable structs is unsupported"),
+            // Any other variable-size value (`u8[][]`, a variable-mode
+            // enum): its walked image comparison.
+            _ => {
+                let f = self.eq_fn(t);
+                format!("{f}((const uint8_t *)({pa}), (const uint8_t *)({pb}))")
+            }
         }
     }
 
