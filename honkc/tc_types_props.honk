@@ -1,0 +1,466 @@
+// Port of honk0 crates/honk0/src/typecheck/types_props.rs: properties of a
+// type computed from its fields: size class, flatness, reachability, image
+// safety, default values.
+//
+// honk0's `field_type_runs` (a Vec of Vecs of Option<TypeId>) is the pair
+// (run_count(t), run_ftypes(t, r)): a run is a struct's fields, one enum
+// variant's fields, or the fields of a variant type; an Option<TypeId> is -1
+// for none. `field_runs` (with the field declarations) is run_count with
+// run_fields(t, r). A `why: &mut String` is an `i64&` symbol.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .tc_state;
+
+// The number of field runs of t: 1 for a struct, one per variant for an
+// enum, 1 for a variant type, else 0.
+fn run_count(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Struct s => { get_struct_inst(t); return 1; },
+        Enum e => {
+            let inst_id = get_enum_inst(t);
+            return core::len(core::Core::enuminsts()[inst_id].vftypes);
+        },
+        Variant v => {
+            let inst_id = get_enum_inst(v.adt);
+            let en = core::Core::enuminsts()[inst_id].en;
+            var vi = v.variant;
+            if vi < 0 { vi = 0; }
+            if vi < core::len(core::Core::enums()[en].variants) { return 1; }
+            return 0;
+        },
+        _ => { return 0; },
+    }
+    return 0;
+}
+
+// The field types of run r of t (-1 for a padding field or no type).
+fn run_ftypes(t: i64, r: i64) -> core::List {
+    match core::Core::types()[t].kind {
+        Struct s => {
+            let inst_id = get_struct_inst(t);
+            return core::Core::structinsts()[inst_id].ftypes;
+        },
+        Enum e => {
+            let inst_id = get_enum_inst(t);
+            return core::pair_list(core::at(core::Core::enuminsts()[inst_id].vftypes, r));
+        },
+        Variant v => {
+            let inst_id = get_enum_inst(v.adt);
+            var vi = v.variant;
+            if vi < 0 { vi = 0; }
+            let vf = core::Core::enuminsts()[inst_id].vftypes;
+            if vi < core::len(vf) { return core::pair_list(core::at(vf, vi)); }
+            return core::empty();
+        },
+        _ => { return core::empty(); },
+    }
+    return core::empty();
+}
+
+// The field declarations of run r of t, parallel to run_ftypes.
+fn run_fields(t: i64, r: i64) -> core::List {
+    match core::Core::types()[t].kind {
+        Struct s => { return core::Core::structs()[s.st].fields; },
+        Enum e => {
+            return core::Core::variants()[core::at(core::Core::enums()[e.en].variants, r)].fields;
+        },
+        Variant v => {
+            let inst_id = get_enum_inst(v.adt);
+            let en = core::Core::enuminsts()[inst_id].en;
+            var vi = v.variant;
+            if vi < 0 { vi = 0; }
+            return core::Core::variants()[core::at(core::Core::enums()[en].variants, vi)].fields;
+        },
+        _ => { return core::empty(); },
+    }
+    return core::empty();
+}
+
+fn any_field<F>(t: i64) -> bool {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fts) {
+            let ft = core::at(fts, i);
+            if ft >= 0 {
+                if F(ft) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn each_field<F>(t: i64) {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fts) {
+            let ft = core::at(fts, i);
+            if ft >= 0 { F(ft); }
+        }
+    }
+}
+
+fn class_of(t: i64) -> core::SizeClass {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint { return core::SizeClass.Variable; }
+            return core::SizeClass.Fixed;
+        },
+        Ref r => {
+            if r.has_len && r.len_storage == core::IntStorage.Varint { return core::SizeClass.Variable; }
+            return core::SizeClass.Fixed;
+        },
+        PrimFloat f => { return core::SizeClass.Fixed; },
+        PrimBool => { return core::SizeClass.Fixed; },
+        Slice s => { return core::SizeClass.Fixed; },
+        Struct s => {
+            let inst_id = get_struct_inst(t);
+            if !core::Core::structinsts()[inst_id].validated {
+                let st_name = core::Core::structs()[s.st].name;
+                let line = core::Core::types()[t].line;
+                var m: u8[>..] = [];
+                format(m, f"struct {core::text(st_name)} contains itself by value");
+                error_line(line, m);
+            }
+            return core::Core::structinsts()[inst_id].sclass;
+        },
+        Enum e => {
+            if !e.varmode { return core::SizeClass.Fixed; }
+            let inst_id = get_enum_inst(t);
+            if !core::Core::enuminsts()[inst_id].validated {
+                let en_name = core::Core::enums()[e.en].name;
+                let line = core::Core::types()[t].line;
+                var m: u8[>..] = [];
+                format(m, f"enum {core::text(en_name)} contains itself by value");
+                error_line(line, m);
+            }
+            return core::Core::enuminsts()[inst_id].var_class;
+        },
+        Array a => {
+            match a.akind {
+                Fixed => { return core::SizeClass.Fixed; },
+                Var => { return core::SizeClass.Variable; },
+                Limited => {
+                    if array_size(t) >= 0 { return core::SizeClass.Fixed; }
+                    return core::SizeClass.Variable;
+                },
+                _ => { return core::SizeClass.Resizable; },
+            }
+        },
+        Variant v => {
+            var c = core::SizeClass.Fixed;
+            let nr = run_count(t);
+            for r in 0..nr {
+                let fts = run_ftypes(t, r);
+                for i in 0..core::len(fts) {
+                    let ft = core::at(fts, i);
+                    if ft >= 0 {
+                        let k = class_of(ft);
+                        if core::size_class_rank(k) > core::size_class_rank(c) { c = k; }
+                    }
+                }
+            }
+            return c;
+        },
+        _ => { return core::SizeClass.Fixed; },
+    }
+    return core::SizeClass.Fixed;
+}
+
+fn is_flat(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return false; },
+        Slice s => { return false; },
+        Struct s => {
+            let i = get_struct_inst(t);
+            return core::Core::structinsts()[i].flat;
+        },
+        Enum e => {
+            let i = get_enum_inst(t);
+            return core::Core::enuminsts()[i].flat;
+        },
+        Array a => { return is_flat(a.sub); },
+        Variant v => { return !any_field(t) { ft => !is_flat(ft) }; },
+        _ => { return true; },
+    }
+    return true;
+}
+
+// The seen-set key of an instance for walk_reach: 0 struct, 1 enum, 2 variant.
+fn reach_key(kind: i64, inst: i64, v: i64) -> i64 {
+    return ((inst * 65536 + v) * 4) + kind;
+}
+
+// Marks key seen in search `seed`; false if it already was.
+fn reach_insert(seed: i64, key: i64) -> bool {
+    if core::map_has(core::TAG_TC_REACH_SEEN, seed, key) { return false; }
+    core::map_set(core::TAG_TC_REACH_SEEN, seed, key, 1);
+    return true;
+}
+
+fn walk_reach<F>(t: i64, seed: i64) -> bool {
+    if F(t) { return true; }
+    match core::Core::types()[t].kind {
+        Ref r => { return walk_reach(r.sub, seed); },
+        Slice s => { return walk_reach(s.sub, seed); },
+        Array a => { return walk_reach(a.sub, seed); },
+        Struct s => {
+            let inst = get_struct_inst(t);
+            if !reach_insert(seed, reach_key(0, inst, 0)) { return false; }
+            return any_field(t) { ft => walk_reach(ft, seed) };
+        },
+        Enum e => {
+            let inst = get_enum_inst(t);
+            if !reach_insert(seed, reach_key(1, inst, 0)) { return false; }
+            return any_field(t) { ft => walk_reach(ft, seed) };
+        },
+        Variant v => {
+            var vi = v.variant;
+            if vi < 0 { vi = 0; }
+            let inst = get_enum_inst(v.adt);
+            if !reach_insert(seed, reach_key(2, inst, vi)) { return false; }
+            return any_field(t) { ft => walk_reach(ft, seed) };
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// Whether F holds for t or a type it reaches through references, slices,
+// arrays and fields; each instance is visited once.
+fn reaches<F>(t: i64) -> bool {
+    var seed = core::map_get(core::TAG_TC_REACH_SEEN, -1, 0) + 1;
+    if seed < 1 { seed = 1; }
+    core::map_set(core::TAG_TC_REACH_SEEN, -1, 0, seed);
+    return walk_reach(t, seed) { x => F(x) };
+}
+
+fn is_prim_int(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return true; },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn holds_index_t(t: i64) -> bool {
+    return reaches(t) { tid =>
+        core::Core::types()[tid].ix >= 0 && is_prim_int(tid)
+    };
+}
+
+// Whether a value of type t holds a plain reference or a slice, directly or
+// in a field or element. Memoized per struct and enum instance.
+fn holds_plain_ref(t: i64) -> bool {
+    var kind = -1;
+    var inst = -1;
+    match core::Core::types()[t].kind {
+        Ref r => { return !r.has_len; },
+        Slice s => { return true; },
+        Array a => { return holds_plain_ref(a.sub); },
+        Struct s => { kind = 0; inst = get_struct_inst(t); },
+        Enum e => { kind = 1; inst = get_enum_inst(t); },
+        _ => { return any_field(t) { ft => holds_plain_ref(ft) }; },
+    }
+    let m = core::map_get(core::TAG_TC_PLAIN_REF_MEMO, kind, inst);
+    if m >= 0 { return m == 1; }
+    let b = any_field(t) { ft => holds_plain_ref(ft) };
+    core::map_set(core::TAG_TC_PLAIN_REF_MEMO, kind, inst, if b { 1 } else { 0 });
+    return b;
+}
+
+fn image_safe(t: i64, why: i64&) -> bool {
+    if class_of(t) == core::SizeClass.Root {
+        why = core::intern("a root owner has no contiguous byte image; serialize its fields separately");
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Slice s => {
+            let ts = type_str(t);
+            var m: u8[>..] = [];
+            format(m, f"{core::text(ts)} is a slice, which is an address");
+            why = core::intern(m);
+            return false;
+        },
+        Ref r => {
+            if !r.has_len {
+                let ts = type_str(t);
+                var m: u8[>..] = [];
+                format(m, f"{core::text(ts)} is a plain reference, which is an address");
+                why = core::intern(m);
+                return false;
+            }
+            if r.pool >= 0 {
+                let ts = type_str(t);
+                let pname = core::Core::vardefs()[r.pool].name;
+                var m: u8[>..] = [];
+                format(m, f"{core::text(ts)} is measured from {core::text(pname)}, not from the image");
+                why = core::intern(m);
+                return false;
+            }
+            return true;
+        },
+        Array a => { return image_safe(a.sub, why); },
+        Fn f => {
+            why = core::intern("function values are addresses");
+            return false;
+        },
+        _ => {
+            let nr = run_count(t);
+            for r in 0..nr {
+                let fts = run_ftypes(t, r);
+                for i in 0..core::len(fts) {
+                    let ft = core::at(fts, i);
+                    if ft >= 0 && !image_safe(ft, why) { return false; }
+                }
+            }
+            return true;
+        },
+    }
+    return true;
+}
+
+fn verifiable_elem(t: i64, elem: i64, why: i64&) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if !image_safe(t, why) { return false; }
+            if type_eq(r.sub, elem) { return true; }
+            match core::Core::types()[r.sub].kind {
+                Variant sv => {
+                    match core::Core::types()[elem].kind {
+                        Enum ee => {
+                            if same_adt(sv.adt, elem) { return true; }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            let ts = type_str(t);
+            let ps = type_str(r.sub);
+            var m: u8[>..] = [];
+            format(m, f"{core::text(ts)} points at {core::text(ps)}, not at an element of the array or one of its variants");
+            why = core::intern(m);
+            return false;
+        },
+        Struct s => { return verifiable_runs(t, elem, why); },
+        Enum e => { return verifiable_runs(t, elem, why); },
+        Variant v => { return verifiable_runs(t, elem, why); },
+        Array a => { return verifiable_elem(a.sub, elem, why); },
+        _ => { return image_safe(t, why); },
+    }
+    return true;
+}
+
+fn verifiable_runs(t: i64, elem: i64, why: i64&) -> bool {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fts) {
+            let ft = core::at(fts, i);
+            if ft >= 0 && !verifiable_elem(ft, elem, why) { return false; }
+        }
+    }
+    return true;
+}
+
+fn holds_rel_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return r.has_len; },
+        Struct s => { return any_field(t) { ft => holds_rel_ref(ft) }; },
+        Enum e => { return any_field(t) { ft => holds_rel_ref(ft) }; },
+        Variant v => { return any_field(t) { ft => holds_rel_ref(ft) }; },
+        Array a => { return holds_rel_ref(a.sub); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// Whether t has a default value; if not, why is the reason (a symbol).
+fn has_default(t: i64) -> bool, i64 {
+    var why = 0;
+    let ok = has_default_rec(t, why);
+    return ok, why;
+}
+
+fn has_default_rec(t: i64, why: i64&) -> bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            let ix = core::Core::types()[t].ix;
+            if ix >= 0 {
+                let ts = type_str(t);
+                let tix = core::Core::typeindexes()[ix];
+                let aname = if tix.arr >= 0 { core::Core::vardefs()[tix.arr].name } else { tix.name };
+                var m: u8[>..] = [];
+                format(m, f"{core::text(ts)} has no value every state of {core::text(aname)} allows");
+                why = core::intern(m);
+                return false;
+            }
+            return true;
+        },
+        PrimFloat f => { return true; },
+        PrimBool => { return true; },
+        Slice s => { return true; },
+        Ref r => {
+            if r.optional { return true; }
+            let ts = type_str(t);
+            var m: u8[>..] = [];
+            format(m, f"{core::text(ts)} is a non-optional reference");
+            why = core::intern(m);
+            return false;
+        },
+        Struct s => { return has_default_runs(t, false, why); },
+        Enum e => { return has_default_runs(t, true, why); },
+        Variant v => { return has_default_runs(t, false, why); },
+        Array a => {
+            if a.akind != core::ArrayKind.Fixed { return true; }
+            return has_default_rec(a.sub, why);
+        },
+        _ => {
+            let ts = type_str(t);
+            var m: u8[>..] = [];
+            format(m, f"{core::text(ts)} has no default value");
+            why = core::intern(m);
+            return false;
+        },
+    }
+    return true;
+}
+
+fn has_default_runs(t: i64, is_enum: bool, why: i64&) -> bool {
+    var nr = run_count(t);
+    if is_enum {
+        if nr == 0 {
+            let ts = type_str(t);
+            var m: u8[>..] = [];
+            format(m, f"{core::text(ts)} has no variants");
+            why = core::intern(m);
+            return false;
+        }
+        nr = 1;
+    }
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = core::Core::fields()[core::at(fields, i)];
+            if f.is_pad || f.default_val >= 0 { continue; }
+            let ft = core::at(fts, i);
+            if ft >= 0 && !has_default_rec(ft, why) {
+                var m: u8[>..] = [];
+                format(m, f"field {core::text(f.name)} has no declared default and {core::text(why)}");
+                why = core::intern(m);
+                return false;
+            }
+        }
+    }
+    return true;
+}

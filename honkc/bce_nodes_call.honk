@@ -1,0 +1,297 @@
+// Port of honk0 crates/honk0/src/bce/nodes_mark_expr.rs, second half:
+// walk_call. honk0 keeps three Vecs while it walks the arguments (the
+// integer terms, the slice-length terms and the post-argument generations);
+// they are one run of rows on Bc::scratch() here, ROW words per walked node
+// (the receiver first): the int Term (5 words), the slice-length Term (5)
+// and the generation (1). Every path out of walk_call trims the run.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .builtins;
+import .bce_sets;
+import .bce_state;
+
+let ROW: i64 = 11;
+
+fn kind_from_num(k: i64) -> BaseKind {
+    if k == 1 { return BaseKind.Var; }
+    if k == 2 { return BaseKind.Len; }
+    if k == 3 { return BaseKind.Tmp; }
+    return BaseKind.Zero;
+}
+
+fn tm_push(t: Term) {
+    bce::Bc::scratch().push(if t.ok { 1 } else { 0 });
+    bce::Bc::scratch().push(kind_num(t.b.kind));
+    bce::Bc::scratch().push(t.b.id);
+    bce::Bc::scratch().push(t.b.g);
+    bce::Bc::scratch().push(t.off);
+}
+
+fn tm_at(i: i64) -> Term {
+    return Term {
+        ok: bce::Bc::scratch()[i] != 0,
+        b: Base { kind: kind_from_num(bce::Bc::scratch()[i + 1]), id: bce::Bc::scratch()[i + 2], g: bce::Bc::scratch()[i + 3] },
+        off: bce::Bc::scratch()[i + 4],
+    };
+}
+
+fn tm_set(i: i64, t: Term) {
+    bce::Bc::scratch()[i] = if t.ok { 1 } else { 0 };
+    bce::Bc::scratch()[i + 1] = kind_num(t.b.kind);
+    bce::Bc::scratch()[i + 2] = t.b.id;
+    bce::Bc::scratch()[i + 3] = t.b.g;
+    bce::Bc::scratch()[i + 4] = t.off;
+}
+
+// Rows of terms, as record_call_site reads them.
+fn row_int(rb: i64, r: i64) -> Term { return tm_at(rb + r * ROW); }
+fn row_slen(rb: i64, r: i64) -> Term { return tm_at(rb + r * ROW + 5); }
+
+fn bki(k: core::BuiltinKind) -> i64 { return core::kind_index(k); }
+
+// walk_arg: walk a, and (at a site) push its row.
+fn call_walk_arg(a: i64, site: bool) {
+    walk(a);
+    var it = term_default();
+    var slen = term_default();
+    if site {
+        let t = core::Core::nodes()[a].expr_type;
+        let is_int = is_machine_int(t);
+        if is_int { it = term_of(a); }
+        var fits = false;
+        if is_int {
+            match core::Core::types()[t].kind {
+                PrimInt p => { fits = no_wrap(it, p.v); },
+                _ => {},
+            }
+        }
+        if !fits { it = term_default(); }
+        var is_sl = false;
+        match core::Core::nodes()[a].kind { SliceExpr s => { is_sl = true; }, _ => {} }
+        if is_sl {
+            let d, found = derived_lookup(a);
+            if found && d.i == bce::Bc::st().next_gen { slen = d.t; }
+        }
+    }
+    tm_push(it);
+    tm_push(slen);
+    bce::Bc::scratch().push(-1);
+}
+
+fn walk_call(n: i64) -> bool {
+    let rb = bce::Bc::scratch().len;
+    let r = walk_call_in(n, rb);
+    bce::Bc::trim_scratch(rb);
+    return r;
+}
+
+// pin: the receiver place and its length base's generation, as Bc scalars
+// are not needed: returned.
+fn pin_place(rn: i64) -> i64, i64 {
+    let pid = place_of(rn);
+    var g = 0;
+    if pid >= 0 { g = len_base(pid).g; }
+    return pid, g;
+}
+
+fn walk_call_in(n: i64, rb: i64) -> bool {
+    var callee = -1;
+    var args = core::empty();
+    match core::Core::nodes()[n].kind {
+        Call c => { callee = c.callee; args = c.args; },
+        _ => { return true; },
+    }
+    var spec_ = -1;
+    var dispatch = core::empty();
+    var builtin = -1;
+    var fv_body = -1;
+    var default_init = -1;
+    var fv_params = core::empty();
+    var ret_types = core::empty();
+    var fmt_specs = core::empty();
+    let ci = core::Core::nodes()[n].call_info;
+    if ci >= 0 {
+        let c = core::Core::callinfos()[ci];
+        spec_ = c.spec_;
+        dispatch = c.dispatch;
+        builtin = c.builtin;
+        fv_body = c.fv_body;
+        default_init = c.default_init;
+        fv_params = c.fv_params;
+        ret_types = c.ret_types;
+        fmt_specs = c.fmt_specs;
+    }
+    var recv = -1;
+    let site = bce::Bc::st().mode == Mode.Judge && builtin < 0 && fv_body < 0 && (spec_ >= 0 || core::len(dispatch) > 0);
+    let gen0 = bce::Bc::st().next_gen;
+    let has_fmt = core::len(fmt_specs) > 0;
+
+    match core::Core::nodes()[callee].kind {
+        Dot d => {
+            recv = d.obj;
+            call_walk_arg(d.obj, site);
+            if has_fmt && builtin != bki(core::BuiltinKind.Format) { kill_rendering(); }
+        },
+        _ => {},
+    }
+    let nrecv = if recv >= 0 { 1 } else { 0 };
+
+    let pin_recv = bce::Bc::st().mode != Mode.Kills
+        && (builtin == bki(core::BuiltinKind.Push) || builtin == bki(core::BuiltinKind.Append)
+            || builtin == bki(core::BuiltinKind.Resize) || builtin == bki(core::BuiltinKind.PopN));
+    var recv_pid = -1;
+    var recv_gen = 0;
+    if pin_recv && recv >= 0 {
+        let p, g = pin_place(recv);
+        recv_pid = p;
+        recv_gen = g;
+    }
+
+    let nargs = core::len(args);
+    for j in 0..nargs {
+        let a = core::at(args, j);
+        call_walk_arg(a, site);
+        if has_fmt { kill_rendering(); }
+        bce::Bc::scratch()[rb + (nrecv + j) * ROW + 10] = bce::Bc::st().next_gen;
+        if pin_recv && recv < 0 && j == 0 {
+            let p, g = pin_place(a);
+            recv_pid = p;
+            recv_gen = g;
+        }
+    }
+
+    let recv_moved = recv_pid >= 0 && len_base(recv_pid).g != recv_gen;
+    let moved = site && bce::Bc::st().next_gen != gen0;
+    if moved {
+        let rows = nrecv + nargs;
+        for r in 0..rows {
+            tm_set(rb + r * ROW, term_default());
+            tm_set(rb + r * ROW + 5, term_default());
+        }
+    }
+
+    if builtin >= 0 {
+        if default_init >= 0 {
+            var is_array_ret = false;
+            if core::len(ret_types) > 0 { is_array_ret = is_arr(core::at(ret_types, 0)); }
+            if builtin != bki(core::BuiltinKind.Default) || is_array_ret {
+                if bce::Bc::st().mode != Mode.Kills {
+                    let saved = bce::Bc::st().flow;
+                    bce::Bc::st().flow = flow_default();
+                    bce::Bc::st().loop_depth += 1;
+                    walk(default_init);
+                    bce::Bc::st().loop_depth -= 1;
+                    bce::Bc::st().flow = saved;
+                }
+                strip_kills(default_init);
+            } else {
+                walk(default_init);
+            }
+        }
+        var rn = -1;
+        if recv >= 0 { rn = recv; } else if nargs > 0 { rn = core::at(args, 0); }
+        var arg0 = -1;
+        if recv >= 0 {
+            if nargs > 0 { arg0 = core::at(args, 0); }
+        } else if nargs > 1 {
+            arg0 = core::at(args, 1);
+        }
+        return walk_builtin(n, builtin, rn, arg0, recv, args, recv_moved, rb);
+    }
+
+    if fv_body >= 0 {
+        if bce::Bc::st().mode != Mode.Kills {
+            let saved = bce::Bc::st().flow;
+            bce::Bc::st().flow = flow_default();
+            bce::Bc::st().loop_depth += 1;
+            for i in 0..core::len(fv_params) { bump_var(core::at(fv_params, i), false); }
+            walk(fv_body);
+            bce::Bc::st().loop_depth -= 1;
+            bce::Bc::st().flow = saved;
+        }
+        for i in 0..core::len(fv_params) { bump_var(core::at(fv_params, i), false); }
+        strip_kills(fv_body);
+        return true;
+    }
+
+    if site {
+        let an = arg_nodes(n);
+        record_call_site(n, an, rb, moved);
+    }
+    call_kills(n);
+    return true;
+}
+
+// The builtin cases of walk_call. rn: the receiver, else the first
+// argument; arg0: the argument after it.
+fn walk_builtin(n: i64, bi: i64, rn: i64, arg0: i64, recv: i64, args: core::List, recv_moved: bool, rb: i64) -> bool {
+    let mode = bce::Bc::st().mode;
+    if bi == bki(core::BuiltinKind.MoveFrom) {
+        if arg0 >= 0 && has_kill_effects(arg0) {
+            storage_write_kill(UltKind.Opaque, -1, -1, -1);
+        } else if rn >= 0 {
+            kill_arg_storage(rn);
+        }
+    } else if bi == bki(core::BuiltinKind.Push) {
+        if recv_moved { grow_shrink_kill(rn, 0, false, 0); } else { grow_shrink_kill(rn, 1, true, 1); }
+    } else if bi == bki(core::BuiltinKind.Append) {
+        var st = term_default();
+        if arg0 >= 0 { st = len_term_of(arg0); }
+        if recv_moved {
+            grow_shrink_kill(rn, 0, false, 0);
+        } else {
+            let has_step = st.ok && st.b.kind == BaseKind.Zero;
+            grow_shrink_kill(rn, 1, has_step, if has_step { st.off } else { 0 });
+        }
+    } else if bi == bki(core::BuiltinKind.Format) {
+        grow_shrink_kill(rn, 1, false, 0);
+    } else if bi == bki(core::BuiltinKind.ToBytes) || bi == bki(core::BuiltinKind.ThreadWait) {
+        if arg0 >= 0 { grow_shrink_kill(arg0, 1, false, 0); }
+    } else if bi == bki(core::BuiltinKind.Pop) {
+        var lt = term_default();
+        if rn >= 0 && mode != Mode.Kills { lt = len_term_of(rn); }
+        if mode == Mode.Judge && lt.ok && query(base_default(), lt.b, sat_sub(lt.off, 1)) {
+            core::Core::nodes()[n].nobc = true;
+        }
+        grow_shrink_kill(rn, -1, true, -1);
+        if lt.ok && lt.b.kind != BaseKind.Zero { add_fact_b(base_default(), lt.b, lt.off - 1); }
+    } else if bi == bki(core::BuiltinKind.PopN) {
+        let fresh = mode != Mode.Kills && rn >= 0 && !recv_moved;
+        var lt = term_default();
+        if fresh { lt = len_term_of(rn); }
+        var nt = term_default();
+        if fresh && arg0 >= 0 { nt = term_of(arg0); }
+        let has_k = nt.ok && nt.b.kind == BaseKind.Zero && nt.off >= 0;
+        grow_shrink_kill(rn, -1, has_k, if has_k { -nt.off } else { 0 });
+        checked_facts(nt, lt, 0);
+    } else if bi == bki(core::BuiltinKind.Clear) {
+        let pid = grow_shrink_kill(rn, -1, false, 0);
+        if pid >= 0 { exact_len_is(pid, zterm(0)); }
+    } else if bi == bki(core::BuiltinKind.Resize) {
+        let ai = if recv >= 0 { 0 } else { 1 };
+        let nrecv = if recv >= 0 { 1 } else { 0 };
+        let countmoved = ai < core::len(args) && bce::Bc::scratch()[rb + (nrecv + ai) * ROW + 10] != bce::Bc::st().next_gen;
+        var nt = term_default();
+        if !(mode == Mode.Kills || countmoved || recv_moved || arg0 < 0) { nt = term_of(arg0); }
+        let pid = grow_shrink_kill(rn, 0, false, 0);
+        if pid >= 0 { exact_len_is(pid, nt); }
+    } else if bi == bki(core::BuiltinKind.Assert) {
+        var cond = -1;
+        if recv >= 0 { cond = recv; } else { cond = core::at(args, 0); }
+        if mode != Mode.Kills && !has_kill_effects(cond) { cond_facts(cond, true); }
+        match core::Core::nodes()[cond].kind {
+            BoolLit b => { if !b.v { return false; } },
+            _ => {},
+        }
+    } else if bi == bki(core::BuiltinKind.Abort) || bi == bki(core::BuiltinKind.Exit)
+        || bi == bki(core::BuiltinKind.NativeStackOverflowAbort) {
+        return false;
+    }
+    return true;
+}

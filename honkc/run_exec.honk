@@ -1,0 +1,312 @@
+// Producing and running the programs of the suite (honk0 exec.rs, without
+// the JIT: every program runs as emitted C through the host compiler, as
+// `honk0 test --native` does). A program's C text goes to a file of the run's
+// scratch directory (R::st().run_dir/jobs/N.c), not memory. Programs run
+// one after another, in batches of 32 behind one dispatching main as honk0
+// does. Gaps: no per-program timeout (Process::run has none), no
+// parallelism, output not repaired for invalid UTF-8, `// dump-runtime`
+// and `// parse-only` dump roundtrips not made (the loader reads files).
+namespace run;
+import os;
+import .core_all;
+import .load_path;
+import .clone;
+import .run_state;
+import .run_util;
+import .run_fm;
+import .run_cli;
+import .run_toolchain;
+import .run_cc;
+import .run_baseline;
+import .run_pipeline;
+import .run_verify;
+
+// ---- the front phase, one file (exec::check_file_for_suite) ----
+
+fn suite_after_parse(path: const u8[:]) -> bool {
+    if core::error_count() > 0 {
+        let d = first_diag();
+        var m: u8[>..] = [];
+        format(m, f"{path}: unexpected parse error at {d.line}:{d.col}: {core::text(d.message)}");
+        verdict(m);
+        return true;
+    }
+    return false;
+}
+
+fn suite_tail(path: const u8[:], src: const u8[:], fm: Fm) {
+    if core::error_count() == 0 {
+        let has_bce = contains(src, "// bce:");
+        let fails = opt_bce(if has_bce { 1 } else { 2 }, has_bce);
+        if fails > 0 {
+            var m: u8[>..] = [];
+            format(m, f"{path}: bce-test: {fails} annotation failure(s)");
+            verdict(m);
+            return;
+        }
+    }
+    if core::error_count() > 0 {
+        let d = first_diag();
+        var m: u8[>..] = [];
+        format(m, f"{path}: expected ok, got typecheck error at {d.line}:{d.col}: {core::text(d.message)}");
+        verdict(m);
+        return;
+    }
+    if !compile_to_c(path, src, false, true) {
+        var e: u8[>..] = [];
+        format_ast_diags(e);
+        var m: u8[>..] = [];
+        format(m, f"{path}: codegen error: {e}");
+        verdict(m);
+        return;
+    }
+    let n = run::R::jobs().len;
+    var cf: u8[>..] = [];
+    format(cf, f"{str_text(run::R::st().run_dir)}/jobs/{n}.c");
+    if !write_all(cf, run::R::cbuf()) {
+        var m: u8[>..] = [];
+        format(m, f"{path}: cannot write {cf}");
+        verdict(m);
+        return;
+    }
+    run::R::jobs().push(Job { label: str_of(path), path: str_of(path), c_file: str_of(cf), fm: fm });
+}
+
+// check_file_for_suite: appends the file's job, if it makes one; the
+// verdict (failure text, rejection matched) as verify_source_typecheck's.
+fn check_file_for_suite(path: const u8[:], stdlib: const u8[:]) -> i64, bool {
+    run::R::st().v_err = -1;
+    run::R::st().v_reject = false;
+    var src: u8[>..] = [];
+    var re: u8[>..] = [];
+    if !read_source(path, src, re) {
+        var m: u8[>..] = [];
+        format(m, f"{path}: cannot read the file");
+        return str_of(m), false;
+    }
+    let fm, ferr = fm_extract(src);
+    if ferr >= 0 {
+        var m: u8[>..] = [];
+        format(m, f"{path}: frontmatter error: {str_text(ferr)}");
+        return str_of(m), false;
+    }
+    let parse_only = has_marker(src, "// parse-only:");
+    if !fm.present || !str_is(fm.expect, "ok") || parse_only {
+        return verify_source_typecheck(path, src, stdlib);
+    }
+    var none_buf: i64[>..] = []; let none: const i64[:] = none_buf[..];
+    var known: bool[>..] = [];
+    var pass = 0;
+    var again = true;
+    while again {
+        again = false;
+        with core::Own(core::State {}) {
+            let ok = front_parse(path, none, stdlib);
+            var stop = false;
+            if pass == 0 { stop = suite_after_parse(path); }
+            if !stop {
+                again = front_rest(ok, pass, false, false, known);
+                if !again { suite_tail(path, src, fm); }
+            }
+        }
+        pass++;
+    }
+    return run::R::st().v_err, false;
+}
+
+// ---- running ----
+
+// exec::preview_text: at most 2048 bytes, cut at a character boundary.
+fn preview_text(s: const u8[:], out: u8[>..]&) {
+    if s.len <= 2048 { out.append(s); return; }
+    var end = 2048;
+    while end > 0 && (s[end] & 0xC0) == 0x80 { end--; }
+    format(out, f"{s[..end]}... (truncated, {s.len} bytes total)");
+}
+
+// exec::decode_bounded, with \r\n as \n.
+fn decode_bounded(raw: const u8[:], out: u8[>..]&) {
+    if raw.len <= 262144 { replace_crlf(raw, out); return; }
+    replace_crlf(raw[..4096], out);
+    format(out, f"... (truncated from {raw.len} bytes)");
+}
+
+fn trim_nl(t: const u8[:]) -> const u8[:] {
+    var e = t.len;
+    while e > 0 && t[e - 1] == '\n' { e--; }
+    return t[..e];
+}
+
+// exec::verify_job_output: the failure text of a finished program, else -1.
+fn verify_job_output(job: Job, exit_code: i64, raw_out: const u8[:], raw_err: const u8[:]) -> i64 {
+    var stdout: u8[>..] = [];
+    var stderr: u8[>..] = [];
+    decode_bounded(raw_out, stdout);
+    decode_bounded(raw_err, stderr);
+    let fm = job.fm;
+    let label = str_text(job.label);
+    let want_exit = if fm.has_exit { fm.exit } else { 0 };
+    var m: u8[>..] = [];
+    if exit_code != want_exit {
+        var po: u8[>..] = [];
+        var pe: u8[>..] = [];
+        preview_text(stdout, po);
+        preview_text(stderr, pe);
+        format(m, f"{label}: expected exit code {want_exit}, got {exit_code}\n--- stdout:\n{po}\n--- stderr:\n{pe}");
+        return str_of(m);
+    }
+    if fm.has_wrong_exit && exit_code == fm.wrong_exit {
+        format(m, f"{label}: matched negative oracle wrong_exit {fm.wrong_exit}");
+        return str_of(m);
+    }
+    if fm.stderr >= 0 {
+        let want = str_text(fm.stderr);
+        var pos = 0;
+        loop {
+            let l, ok = next_line(want, pos);
+            if !ok { break; }
+            let marker = trim(l);
+            if marker.len == 0 { continue; }
+            if !contains(stderr, marker) {
+                var dm: u8[>..] = [];
+                var pe: u8[>..] = [];
+                debug_str(marker, dm);
+                preview_text(stderr, pe);
+                format(m, f"{label}: stderr missing expected substring {dm}\n--- got stderr:\n{pe}");
+                return str_of(m);
+            }
+        }
+    }
+    if fm.wrong_stderr >= 0 {
+        let wrong = str_text(fm.wrong_stderr);
+        var any = false;
+        var all = true;
+        var pos = 0;
+        loop {
+            let l, ok = next_line(wrong, pos);
+            if !ok { break; }
+            let marker = trim(l);
+            if marker.len == 0 { continue; }
+            any = true;
+            if !contains(stderr, marker) { all = false; }
+        }
+        if any && all {
+            var pe: u8[>..] = [];
+            preview_text(stderr, pe);
+            format(m, f"{label}: matched negative oracle wrong_stderr\n--- got stderr:\n{pe}");
+            return str_of(m);
+        }
+    }
+    if fm.stdout >= 0 {
+        let want = trim_nl(str_text(fm.stdout));
+        let got = trim_nl(stdout);
+        if got != want {
+            var pg: u8[>..] = [];
+            var pw: u8[>..] = [];
+            preview_text(got, pg);
+            preview_text(want, pw);
+            format(m, f"{label}: stdout mismatch\n--- got:\n{pg}\n--- want:\n{pw}");
+            return str_of(m);
+        }
+    }
+    if fm.wrong_stdout >= 0 {
+        if trim_nl(stdout) == trim_nl(str_text(fm.wrong_stdout)) {
+            format(m, f"{label}: matched negative oracle wrong_stdout");
+            return str_of(m);
+        }
+    }
+    return -1;
+}
+
+// Runs exe (with batch index k unless -1) in cwd and verifies it against
+// job; the failure text, else -1.
+fn run_job(exe: const u8[:], k: i64, job: Job, cwd: const u8[:]) -> i64 {
+    var a: i64[>..] = [];
+    av(a, exe);
+    if k >= 0 {
+        var t: u8[>..] = [];
+        format(t, f"{k}");
+        av(a, t);
+    }
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_in(cwd, a, "", so, se);
+    if st < 0 {
+        var m: u8[>..] = [];
+        format(m, f"{str_text(job.label)}: failed to spawn: {exe}");
+        return str_of(m);
+    }
+    return verify_job_output(job, if st > 128 { 1 } else { st }, so, se);
+}
+
+// The key a single program is cached under (`single/<hash>`): the
+// toolchain, the runtime and the C text.
+fn single_key(c_file: const u8[:], out: u8[>..]&) -> bool {
+    var src: u8[>..] = [];
+    guard read_all(c_file, src) else { return false; }
+    var h = fnv_bytes(fnv_start(), str_text(run::R::st().tool.id));
+    h = fnv_bytes(h, "|");
+    h = fnv_bytes(h, str_text(runtime_version()));
+    h = fnv_bytes(h, "|");
+    h = fnv_bytes(h, src);
+    hex_digits(out, h, 16);
+    return true;
+}
+
+// execute_chunk over jobs [lo, hi): a failure per failing program. The
+// number of programs run is added to `executed`.
+fn execute_chunk(lo: i64, hi: i64, rt_obj: i64, cwd: const u8[:]) {
+    let exe, ok = compile_c_programs(lo, hi, rt_obj);
+    if ok {
+        for k in lo..hi {
+            let job = run::R::jobs()[k];
+            let e = run_job(str_text(exe), k - lo, job, cwd);
+            if e >= 0 { run::R::fails().push(Fail { path: job.path, msg: e, fatal: false }); }
+        }
+        return;
+    }
+    for k in lo..hi {
+        let job = run::R::jobs()[k];
+        var key: u8[>..] = [];
+        var e = -1;
+        if !single_key(str_text(job.c_file), key) {
+            var m: u8[>..] = [];
+            format(m, f"{str_text(job.label)}: cannot read {str_text(job.c_file)}");
+            e = str_of(m);
+        } else {
+            var d1: u8[>..] = [];
+            var dir: u8[>..] = [];
+            join_path(str_text(cache_root()), "single", d1);
+            join_path(d1, key, dir);
+            let exe1, ok1 = build_single(str_text(job.c_file), rt_obj, dir);
+            if !ok1 {
+                var m: u8[>..] = [];
+                format(m, f"{str_text(job.label)}: {str_text(exe1)}");
+                e = str_of(m);
+            } else {
+                e = run_job(str_text(exe1), -1, job, cwd);
+            }
+        }
+        if e >= 0 { run::R::fails().push(Fail { path: job.path, msg: e, fatal: false }); }
+    }
+}
+
+// Runs every job; false with R::errors() if there is no compiler or runtime.
+fn execute_jobs(cwd: const u8[:]) -> bool {
+    if !find_toolchain() {
+        run::R::errors().push(run::R::st().tool.err);
+        return false;
+    }
+    let rt_obj, ok = ensure_runtime_object();
+    if !ok {
+        run::R::errors().push(rt_obj);
+        return false;
+    }
+    var lo = 0;
+    while lo < run::R::jobs().len {
+        let hi = if lo + 32 < run::R::jobs().len { lo + 32 } else { run::R::jobs().len };
+        execute_chunk(lo, hi, rt_obj, cwd);
+        lo = hi;
+    }
+    return true;
+}

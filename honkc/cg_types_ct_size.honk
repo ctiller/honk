@@ -1,0 +1,535 @@
+// Port of honk0 crates/honk0/src/codegen/types_ct_size.rs: C type names and
+// their declarations, enum tags, the size functions and the minimum byte
+// counts. A buffer `d` / `b` that a walk appends to is a run of Strs on
+// Cg::scratch() from the caller's mark (honkc/cg_stacks.honk, `bw`).
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .core_ast;
+import .core_ast_ints;
+import .core_ast_names;
+import .core_ast_types;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+
+fn emit_core_types() {
+    if cg::Cg::st().corebuiltins { return; }
+    cg::Cg::st().corebuiltins = true;
+    cg::Cg::tdecls().append("typedef struct { uint8_t *base; int64_t len; } gs_rhdr;\ntypedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;\n\n");
+    sset_insert(core::TAG_CG_USED, "gs_rhdr");
+    sset_insert(core::TAG_CG_USED, "gs_rref");
+}
+
+// The C text of a reference's pointee: bytes, a struct-like name, or the
+// unaligned type.
+fn ct_ref_sub(sub: i64) -> i64 {
+    if is_bytes_t(sub) { return lits("uint8_t"); }
+    if struct_like(sub) { return name_ct(sub); }
+    return ct(sub, true);
+}
+
+fn ct_cdefined(m: i64) -> bool { return core::map_has(core::TAG_CG_CDEFINED, core::intern(str_text(m)), 0); }
+
+fn ct(t: i64, unaligned: bool) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint { abort("ct of a varint"); }
+            return int_ct(p.v, unaligned);
+        },
+        PrimFloat f => {
+            if f.is_f32 { return if unaligned { lits("gs_f32") } else { lits("float") }; }
+            return if unaligned { lits("gs_f64") } else { lits("double") };
+        },
+        PrimBool => { return lits("uint8_t"); },
+        Void => { return lits("void"); },
+        Ref r => {
+            if r.has_len {
+                if r.len_storage == core::IntStorage.Varint { abort("ct of a varint length"); }
+                return int_ct(r.len_storage, unaligned);
+            }
+            emit_core_types();
+            if is_resz(r.sub) { return lits("gs_rref"); }
+            if !unaligned {
+                let sub_str = ct_ref_sub(r.sub);
+                return str_of(f"{str_text(sub_str)} *");
+            }
+            let name = name_ct(t);
+            let m = mangle(t);
+            if sset_insert(core::TAG_CG_CDEFINED, str_text(m)) {
+                let sub_str = ct_ref_sub(r.sub);
+                format(cg::Cg::tdecls(), f"typedef {str_text(sub_str)} *{str_text(name)} GS_ALIGN1;\n");
+            }
+            return name;
+        },
+        _ => {},
+    }
+
+    let name = name_ct(t);
+    let m = mangle(t);
+    if ct_cdefined(m) { return name; }
+
+    match core::Core::types()[t].kind {
+        Variant v => {
+            let ei = ei_var(t);
+            if core::Core::enuminsts()[ei].all_fixed {
+                ct(v.adt, true);
+                if ct_cdefined(m) { return name; }
+            }
+        },
+        _ => {},
+    }
+
+    sset_insert(core::TAG_CG_CDEFINED, str_text(m));
+    let dm = cg::Cg::scratch().len;
+
+    match core::Core::types()[t].kind {
+        Slice s => {
+            let sub = s.sub;
+            if struct_like(sub) && !is_bytes_t(sub) {
+                let sub_name = name_ct(sub);
+                format(cg::Cg::tdecls(), f"typedef struct {{ {str_text(sub_name)} *data; int64_t len; }} {str_text(name)};\n\n");
+                sset_insert(core::TAG_CG_SLICECTS, str_text(name));
+                ct(sub, true);
+                return name;
+            }
+            var e: i64 = 0;
+            if is_bytes_t(sub) { e = lits("uint8_t"); } else { e = ct(sub, true); }
+            bw(f"typedef struct {{ {str_text(e)} *data; int64_t len; }} {str_text(name)};\n");
+            sset_insert(core::TAG_CG_SLICECTS, str_text(name));
+        },
+        Array a => {
+            let e = ct(a.sub, false);
+            if a.akind == core::ArrayKind.Fixed {
+                let k = arr_size(t);
+                let kk = if k != 0 { k } else { 1 };
+                bw(f"typedef struct {{ {str_text(e)} e[{kk}]; }} {str_text(name)};\n");
+            } else {
+                if !(a.akind == core::ArrayKind.Limited && arr_size(t) >= 0) { abort("ct of an array kind"); }
+                let ls_str = int_ct(len_store(t), false);
+                let k = arr_size(t);
+                let kk = if k != 0 { k } else { 1 };
+                bw(f"typedef struct {{ {str_text(ls_str)} len; {str_text(e)} e[{kk}]; }} {str_text(name)};\n");
+            }
+        },
+        Struct s => {
+            let sinst = si(t);
+            let st = core::Core::structinsts()[sinst].st;
+            bw(f"struct {str_text(name)} {{\n");
+            let fields = core::Core::structs()[st].fields;
+            if empty_layout(fields) {
+                bw("    uint8_t gs_empty;\n");
+            } else if core::Core::structs()[st].is_root {
+                let ln = core::Core::types()[t].line;
+                let ftypes = core::Core::structinsts()[sinst].ftypes;
+                for i in 0..core::len(ftypes) {
+                    let ft = core::at(ftypes, i);
+                    if ft < 0 { continue; }
+                    let ref_ty = core::ref_to(ft, ln, false);
+                    let cty = ct(ref_ty, true);
+                    let sname = sanitize(core::text(ty_field(fields, i).name));
+                    bw(f"    {str_text(cty)} {str_text(sname)};\n");
+                }
+            } else {
+                emit_c_fields(fields, core::Core::structinsts()[sinst].ftypes);
+            }
+            bw("};\n");
+        },
+        Variant v => {
+            let ei = ei_var(t);
+            let en = core::Core::enuminsts()[ei].en;
+            if v.variant < 0 { abort("resolved variant"); }
+            let vi = v.variant;
+            bw(f"struct {str_text(name)} {{\n");
+            let vfields = core::Core::variants()[ty_variant(en, vi)].fields;
+            if empty_layout(vfields) {
+                bw("    uint8_t gs_empty;\n");
+            } else {
+                emit_c_fields(vfields, core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, vi)));
+            }
+            bw("};\n");
+        },
+        Enum e => {
+            if e.varmode { abort("ct of a varmode enum"); }
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            ensure_tag_enum(ei);
+            let tag_store_ct = int_ct(tag_store(en), false);
+            bw(f"struct {str_text(name)} {{\n    {str_text(tag_store_ct)} tag;\n");
+            let nv = core::len(core::Core::enums()[en].variants);
+            var any = false;
+            for vi in 0..nv {
+                if !empty_layout(core::Core::variants()[ty_variant(en, vi)].fields) { any = true; }
+            }
+            if any { bw("    union {\n"); }
+            for vi in 0..nv {
+                let vd = core::Core::variants()[ty_variant(en, vi)];
+                if empty_layout(vd.fields) { continue; }
+                let vt = variant_type(t, vi);
+                let vt_ct = ct(vt, true);
+                let vname = sanitize(core::text(vd.name));
+                bw(f"        {str_text(vt_ct)} v_{str_text(vname)};\n");
+            }
+            if any { bw("    } u;\n"); }
+            bw("};\n");
+        },
+        _ => { abort("ct of a type with no C name"); },
+    }
+
+    bw_to_tdecls(dm);
+    cg::Cg::tdecls().push('\n');
+    return name;
+}
+
+fn struct_like(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Struct s => { return true; },
+        Variant v => { return true; },
+        Enum e => { return !e.varmode; },
+        _ => { return false; },
+    }
+}
+
+fn name_ct(t: i64) -> i64 {
+    let m = mangle(t);
+    let mk = core::intern(str_text(m));
+    let n = core::map_get(core::TAG_CG_CTYPES, mk, 0);
+    if n >= 0 { return n; }
+    emit_core_types();
+    let name = unique(str_text(m));
+    core::map_set(core::TAG_CG_CTYPES, mk, 0, name);
+    if struct_like(t) {
+        format(cg::Cg::tdecls(), f"typedef struct {str_text(name)} {str_text(name)};\n");
+    }
+    return name;
+}
+
+fn emit_c_fields(fields: core::List, ftypes: core::List) {
+    let nf = core::len(fields);
+    var n = nf;
+    while n > 0 {
+        let ft = core::at(ftypes, n - 1);
+        if ft >= 0 && is_resz(ft) { n -= 1; } else { break; }
+    }
+    let pre = core::List { first: fields.first, n: n };
+    let pret = core::List { first: ftypes.first, n: n };
+    let lo = layout_fields(pre, pret);
+    var npad: i64 = 0;
+    for i in 0..n {
+        let f = ty_field(fields, i);
+        if f.is_pad {
+            let next = if i + 1 < n { core::at(lo.offs, i + 1) } else { lo.size };
+            let sz = next - core::at(lo.offs, i);
+            if sz > 0 {
+                bw(f"    uint8_t gs_pad{npad}[{sz}];\n");
+                npad += 1;
+            }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if ft < 0 { abort("ftype missing"); }
+        let cty = ct(ft, false);
+        let sname = sanitize(core::text(f.name));
+        bw(f"    {str_text(cty)} {str_text(sname)};\n");
+    }
+    for i in n..nf {
+        emit_core_types();
+        let ft = core::at(ftypes, i);
+        if ft < 0 { abort("ftype missing"); }
+        let rz = rz_ct(ft);
+        let sname = sanitize(core::text(ty_field(fields, i).name));
+        bw(f"    {str_text(rz)} {str_text(sname)};\n");
+    }
+}
+
+fn ensure_tag_enum(ei: i64) {
+    if set_has(core::TAG_CG_TAGENUMS, ei) { return; }
+    set_insert(core::TAG_CG_TAGENUMS, ei);
+    let en = core::Core::enuminsts()[ei].en;
+    let ed = core::Core::enums()[en];
+    var raw = sanitize_ns(core::text(ed.ns), core::text(ed.name));
+    let args = core::Core::enuminsts()[ei].args;
+    for i in 0..core::len(args) {
+        let m = mangle(core::at(args, i));
+        raw = str_of(f"{str_text(raw)}_{str_text(m)}");
+    }
+    var base = raw;
+    var n: i64 = 1;
+    while !sset_insert(core::TAG_CG_TAGBASES, str_text(base)) {
+        base = str_of(f"{str_text(raw)}_m{n}");
+        n += 1;
+    }
+    core::map_set(core::TAG_CG_TAGPREFIX, ei, 0, base);
+    cg::Cg::tdecls().append("enum {\n");
+    for vi in 0..core::len(ed.variants) {
+        let vname = sanitize(core::text(core::Core::variants()[ty_variant(en, vi)].name));
+        format(cg::Cg::tdecls(), f"    {str_text(base)}_{str_text(vname)}_k = {vi},\n");
+    }
+    cg::Cg::tdecls().append("};\n\n");
+}
+
+fn tag_const(ei: i64, vi: i64) -> i64 {
+    ensure_tag_enum(ei);
+    let en = core::Core::enuminsts()[ei].en;
+    let vname = sanitize(core::text(core::Core::variants()[ty_variant(en, vi)].name));
+    let pre = core::map_get(core::TAG_CG_TAGPREFIX, ei, 0);
+    return str_of(f"{str_text(pre)}_{str_text(vname)}_k");
+}
+
+fn variant_type(enumtype: i64, vi: i64) -> i64 {
+    let ei = ei_of(enumtype);
+    let cached = core::map_get(core::TAG_CG_VARIANTTYPES, ei, vi);
+    if cached >= 0 { return cached; }
+    let line = core::Core::types()[enumtype].line;
+    let t = core::variant_type_of(enumtype, vi, line);
+    match core::Core::types()[t].kind {
+        Variant v => {
+            if v.adt != enumtype {
+                match core::Core::types()[v.adt].kind {
+                    Enum e => { core::set_type_enum_inst(v.adt, ei); },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    core::map_set(core::TAG_CG_VARIANTTYPES, ei, vi, t);
+    return t;
+}
+
+fn size_x(t: i64, ptr: i64) -> i64 {
+    if is_fix(t) { return str_of(f"{fixed_size(t)}"); }
+    let fn_name = size_fn(t);
+    return str_of(f"{str_text(fn_name)}({str_text(ptr)})");
+}
+
+fn size_fn(t: i64) -> i64 {
+    let m = mangle(t);
+    let name = str_of(f"gs_size_{str_text(m)}");
+    if !sset_insert(core::TAG_CG_SIZEFNS, str_text(m)) { return name; }
+    format(cg::Cg::protos(), f"static int64_t {str_text(name)}(const uint8_t *p);\n");
+    let bm = cg::Cg::scratch().len;
+    bw(f"static int64_t {str_text(name)}(const uint8_t *p) {{\n    const uint8_t *q = p;\n");
+    emit_size_walk(t, lits("q"));
+    bw("    return q - p;\n}\n\n");
+    bw_to_code(bm);
+    return name;
+}
+
+fn emit_size_walk(t: i64, q: i64) {
+    let qs = str_text(q);
+    if is_fix(t) {
+        bw(f"    {qs} += {fixed_size(t)};\n");
+        return;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v != core::IntStorage.Varint { abort("emit_size_walk"); }
+            bw(f"    {qs} += gs_uleb_size({qs});\n");
+        },
+        Ref r => {
+            if !(r.has_len && r.len_storage == core::IntStorage.Varint) { abort("emit_size_walk"); }
+            bw(f"    {qs} += gs_uleb_size({qs});\n");
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Var {
+                let ls = len_store(t);
+                if ls == core::IntStorage.Varint {
+                    bw(f"    {{ int64_t n = GS_ULEB_READ({qs}); {qs} += GS_ULEB_SIZE({qs});\n");
+                } else {
+                    let cty = str_text(int_ct(ls, true));
+                    let sz = int_size(ls);
+                    bw(f"    {{ int64_t n = (int64_t)*({cty} *){qs}; {qs} += {sz};\n");
+                }
+                emit_size_elems(a.sub, q);
+                bw("    }\n");
+            } else if a.akind == core::ArrayKind.Limited {
+                let fsz = fixed_size(a.sub);
+                bw(f"    {qs} += 8 + (int64_t)*(gs_u32 *){qs} * {fsz};\n");
+            } else {
+                abort("emit_size_walk");
+            }
+        },
+        Struct s => { emit_size_runs(t, q); },
+        Variant v => { emit_size_runs(t, q); },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            let ts = tag_size(en);
+            let tag_store_ct = str_text(int_ct(tag_store(en), true));
+            bw(f"    switch (*({tag_store_ct} *){qs}) {{\n");
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                bw(f"    case {vi}: {{ {qs} += {ts};\n");
+                let vt = variant_type(t, vi);
+                emit_size_walk(vt, q);
+                bw("    } break;\n");
+            }
+            bw("    }\n");
+        },
+        _ => { abort("emit_size_walk"); },
+    }
+}
+
+fn emit_size_runs(t: i64, q: i64) {
+    let qs = str_text(q);
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = ty_field(fields, i);
+            if f.is_pad {
+                if f.pad_size > 0 { bw(f"    {qs} += {f.pad_size};\n"); }
+                continue;
+            }
+            let ft = core::at(fts, i);
+            if ft < 0 { abort("ftype missing"); }
+            emit_size_walk(ft, q);
+        }
+    }
+}
+
+fn emit_size_elems(elem: i64, q: i64) {
+    let qs = str_text(q);
+    if is_fix(elem) {
+        let fsz = fixed_size(elem);
+        bw(f"    {qs} += n * {fsz};\n");
+    } else {
+        let sfn = size_fn(elem);
+        bw(f"    for (int64_t i = 0; i < n; i++) {qs} += {str_text(sfn)}({qs});\n");
+    }
+}
+
+// The bytes variant vi of an enum instance takes at least; z: zero values.
+fn ct_variant_min(ei: i64, en: i64, vi: i64, z: bool) -> i64 {
+    var n: i64 = 0;
+    let fields = core::Core::variants()[ty_variant(en, vi)].fields;
+    let fts = core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, vi));
+    for i in 0..core::len(fields) {
+        let f = ty_field(fields, i);
+        if f.is_pad {
+            if f.pad_size > 0 { n += f.pad_size; }
+            continue;
+        }
+        let ft = core::at(fts, i);
+        if ft >= 0 { n += min_bytes(ft, z); }
+    }
+    return n;
+}
+
+fn min_bytes(t: i64, zero: bool) -> i64 {
+    if is_fix(t) { return fixed_size(t); }
+    match core::Core::types()[t].kind {
+        PrimInt p => { return 1; },
+        Ref r => { return 1; },
+        Array a => {
+            if a.akind == core::ArrayKind.Var {
+                let ls = len_store(t);
+                if ls == core::IntStorage.Varint { return 1; }
+                return int_size(ls);
+            }
+            if a.akind == core::ArrayKind.Limited { return 8; }
+            return 0;
+        },
+        Struct s => { return ct_runs_min(t, zero); },
+        Variant v => { return ct_runs_min(t, zero); },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            let ts = tag_size(en);
+            if zero { return ts + ct_variant_min(ei, en, 0, true); }
+            var m: i64 = 9223372036854775807;
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let x = ct_variant_min(ei, en, vi, false);
+                if x < m { m = x; }
+            }
+            return ts + m;
+        },
+        _ => { return 0; },
+    }
+}
+
+fn ct_runs_min(t: i64, zero: bool) -> i64 {
+    var n: i64 = 0;
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = ty_field(fields, i);
+            if f.is_pad {
+                if f.pad_size > 0 { n += f.pad_size; }
+                continue;
+            }
+            let ft = core::at(fts, i);
+            if ft < 0 { abort("ftype missing"); }
+            n += min_bytes(ft, zero);
+        }
+    }
+    return n;
+}
+
+fn has_rel_ref_any(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if r.has_len { return true; }
+        },
+        Array a => { return has_rel_ref_any(a.sub); },
+        _ => {},
+    }
+    return any_field(t) { ft => has_rel_ref_any(ft) };
+}
+
+fn needs_verify_walk(t: i64) -> bool {
+    if !is_fix(t) { return true; }
+    match core::Core::types()[t].kind {
+        PrimBool => { return true; },
+        PrimInt p => { return core::Core::types()[t].ix >= 0; },
+        Ref r => { return r.has_len; },
+        Enum e => { return true; },
+        Array a => { return a.akind == core::ArrayKind.Limited || needs_verify_walk(a.sub); },
+        Struct s => { return any_field(t) { ft => needs_verify_walk(ft) }; },
+        Variant v => { return any_field(t) { ft => needs_verify_walk(ft) }; },
+        _ => { return false; },
+    }
+}
+
+fn v_need(q: i64, bytes: const u8[:]) {
+    bw(f"    if (n - {str_text(q)} < {bytes}) return -1;\n");
+}
+
+fn verify_fn(elem: i64) -> i64 {
+    let m = mangle(elem);
+    let name = str_of(f"gs_verify_{str_text(m)}");
+    if !sset_insert(core::TAG_CG_VERIFYFNS, str_text(m)) { return name; }
+    format(cg::Cg::protos(), f"static int64_t {str_text(name)}(const uint8_t *p, int64_t n, uint8_t *bm);\n");
+    cg::Cg::st().vtmpn = 0;
+    let bm = cg::Cg::scratch().len;
+    bw(f"static int64_t {str_text(name)}(const uint8_t *p, int64_t n, uint8_t *bm) {{\n");
+    let fixed = is_fix(elem);
+    let rel = has_rel_ref_any(elem);
+    bw("    const uint8_t *e = p + n;\n");
+    bw("    int64_t q = 0, cnt = 0;\n");
+    bw("    (void)e; (void)bm;\n");
+    bw("    while (q < n) {\n");
+    if !fixed && rel { bw("        GS_BM_SET(bm, q);\n"); }
+    emit_verify_walk(elem, elem, lits("q"), fixed && rel);
+    bw("        cnt++;\n    }\n");
+    bw("    if (q != n) return -1;\n");
+    if !fixed && rel {
+        bw("    q = 0;\n    while (q < n) {\n");
+        emit_verify_walk(elem, elem, lits("q"), true);
+        bw("    }\n");
+    }
+    bw("    return cnt;\n}\n\n");
+    bw_to_code(bm);
+    return name;
+}

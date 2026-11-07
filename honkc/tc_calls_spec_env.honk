@@ -1,0 +1,309 @@
+// What a specialization reads and leaves in its enclosing environment:
+// narrowed optionals, environment reads, exits, rebinds (honk0
+// typecheck/calls_spec_env.rs).
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+// Whether v is a narrowed optional reference.
+fn r12_narrowed_optional(v: i64) -> bool {
+    let vd = core::Core::vardefs()[v];
+    if vd.narrowed < 0 || vd.ty < 0 { return false; }
+    match core::Core::types()[vd.ty].kind {
+        Ref r => { return r.optional; },
+        _ => { return false; },
+    }
+}
+
+// One environment of narrowed_optionals: the variables of the lexical
+// frames out from fi, then those of the function values the environment
+// binds. The result list is under construction on core scratch.
+fn narrowed_addenv(e: i64, fi0: i64, seenvars: i64, seenenvs: i64) {
+    if e >= 0 && !nodeset_insert(seenenvs, e) { return; }
+    var fi = fi0;
+    while fi >= 0 {
+        let end = if fi + 1 < tc::Tc::frames().len { tc::Tc::frames()[fi + 1].varbase } else { tc::Tc::vars().len };
+        for i in tc::Tc::frames()[fi].varbase..end {
+            let v = tc::Tc::vars()[i];
+            if r12_narrowed_optional(v) && nodeset_insert(seenvars, v) {
+                core::Core::scratch().push(v);
+            }
+        }
+        fi = tc::Tc::frames()[fi].lexframe;
+    }
+    var sp = e;
+    while sp >= 0 {
+        let fvs = core::spec_at(sp).fn_vals;
+        for k in 0..core::len(fvs) {
+            let fb = core::Core::fnvalbinds()[core::Core::pairs()[core::at(fvs, k)].b];
+            narrowed_addenv(fb.env, lex_frame_fb(fb), seenvars, seenenvs);
+        }
+        sp = core::spec_at(sp).lex_parent;
+    }
+}
+
+fn narrowed_optionals(mi: MatchInfo) -> core::List {
+    let mark = core::Core::scratch().len;
+    let seenvars = nodeset_new();
+    let seenenvs = nodeset_new();
+    for i in 0..tc::Tc::narrowedglobals().len {
+        let v = tc::Tc::narrowedglobals()[i];
+        if r12_narrowed_optional(v) && nodeset_insert(seenvars, v) { core::Core::scratch().push(v); }
+    }
+    let fi = lex_frame_sf(mi.env, mi.sf);
+    narrowed_addenv(mi.env, fi, seenvars, seenenvs);
+    for k in 0..core::len(mi.fnvals) {
+        let fb = core::Core::fnvalbinds()[core::Core::pairs()[core::at(mi.fnvals, k)].b];
+        narrowed_addenv(fb.env, lex_frame_fb(fb), seenvars, seenenvs);
+    }
+    return core::close(mark);
+}
+
+fn env_read_of(vd: i64) -> core::EnvRead {
+    let v = core::Core::vardefs()[vd];
+    return core::EnvRead {
+        var_: vd,
+        assigned: v.assigned,
+        maybe_assigned: v.maybe_assigned,
+        ref_root_known: v.ref_root_known,
+        ref_prov: v.ref_prov,
+        contents: v.contents,
+        content_byte_view: v.content_byte_view,
+        slot_ref: v.slot_ref,
+    };
+}
+
+// Adds the record to a spec's env_reads / env_exits list; the new list.
+fn r12_add_envread(l: core::List, er: core::EnvRead) -> core::List {
+    core::Core::envreads().push(er);
+    return core::push(l, core::Core::envreads().len - 1);
+}
+
+fn r12_has_envread(l: core::List, v: i64) -> bool {
+    for i in 0..core::len(l) {
+        if core::Core::envreads()[core::at(l, i)].var_ == v { return true; }
+    }
+    return false;
+}
+
+fn note_env_read(vd: i64) {
+    let spec = cur_real_frame().spec_;
+    if spec < 0 { return; }
+    if core::Core::vardefs()[vd].is_global || core::Core::vardefs()[vd].owner_spec == spec { return; }
+    if r12_has_envread(core::spec_at(spec).env_reads, vd) { return; }
+    core::spec_at(spec).env_reads = r12_add_envread(core::spec_at(spec).env_reads, env_read_of(vd));
+}
+
+fn note_callee_env_reads(callee: i64) {
+    let spec = cur_real_frame().spec_;
+    if spec < 0 { return; }
+    if spec == callee { return; }
+    let callee_reads = core::spec_at(callee).env_reads;
+    for i in 0..core::len(callee_reads) {
+        let r = core::Core::envreads()[core::at(callee_reads, i)];
+        if core::Core::vardefs()[r.var_].owner_spec == spec { continue; }
+        if !r12_has_envread(core::spec_at(spec).env_reads, r.var_) {
+            core::spec_at(spec).env_reads = r12_add_envread(core::spec_at(spec).env_reads, r);
+        }
+    }
+}
+
+fn env_is(vd: i64, r: core::EnvRead) -> bool {
+    let v = core::Core::vardefs()[vd];
+    return v.assigned == r.assigned
+        && (v.is_var || v.maybe_assigned == r.maybe_assigned)
+        && v.ref_root_known == r.ref_root_known
+        && core::prov_eq(v.ref_prov, r.ref_prov)
+        && core::roots_eq(v.contents, r.contents)
+        && v.content_byte_view == r.content_byte_view
+        && v.slot_ref == r.slot_ref;
+}
+
+fn env_unchanged(spec: i64) -> bool {
+    let reads = core::spec_at(spec).env_reads;
+    for i in 0..core::len(reads) {
+        let r = core::Core::envreads()[core::at(reads, i)];
+        if !env_is(r.var_, r) { return false; }
+    }
+    return true;
+}
+
+fn record_env_exits(spec: i64) {
+    core::spec_at(spec).env_exits = core::empty();
+    let reads = core::spec_at(spec).env_reads;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(reads) {
+        let er = env_read_of(core::Core::envreads()[core::at(reads, i)].var_);
+        core::Core::envreads().push(er);
+        core::Core::scratch().push(core::Core::envreads().len - 1);
+    }
+    core::spec_at(spec).env_exits = core::close(mark);
+}
+
+fn replay_env_exits(spec: i64) {
+    let exits = core::spec_at(spec).env_exits;
+    for i in 0..core::len(exits) {
+        let x = core::Core::envreads()[core::at(exits, i)];
+        let v = x.var_;
+        core::Core::vardefs()[v].assigned = x.assigned;
+        core::Core::vardefs()[v].maybe_assigned = core::Core::vardefs()[v].maybe_assigned || x.maybe_assigned;
+        if env_is(v, x) { continue; }
+        core::Core::vardefs()[v].ref_root_known = x.ref_root_known;
+        core::Core::vardefs()[v].ref_prov = x.ref_prov;
+        core::Core::vardefs()[v].contents = x.contents;
+        core::Core::vardefs()[v].content_byte_view = x.content_byte_view;
+        core::Core::vardefs()[v].slot_ref = core::Core::vardefs()[v].slot_ref || x.slot_ref;
+        note_fact(v, 0);
+    }
+}
+
+fn r12_exit_assigned(v: i64, added: i64) -> bool {
+    return core::Core::vardefs()[v].assigned || (added >= 0 && core::contains(core::Core::outerexits()[added].assigned, v));
+}
+
+fn r12_exit_maybe(v: i64, added: i64) -> bool {
+    return core::Core::vardefs()[v].maybe_assigned || (added >= 0 && core::contains(core::Core::outerexits()[added].maybe_assigned, v));
+}
+
+// A list of 0/1 ints, as a list of bools.
+fn r12_flag(b: bool) -> i64 { return if b { 1 } else { 0 }; }
+
+// Notes an exit from the frame tf: what the code up to it assigned
+// (`added`: an OuterExit pool id of a replayed exit, -1 = none).
+fn note_exit(tf: i64, added: i64) {
+    if !tc::Tc::st().reachable || tc::Tc::frames()[tf].exits < 0 { return; }
+    let target = tc::Tc::frames()[tf].spec_;
+    let ex = tc::Tc::frames()[tf].exits;
+    let e = tc::Tc::bodyexits()[ex];
+    let n = core::len(e.vars);
+    let amark = core::Core::scratch().len;
+    for i in 0..n {
+        let v = core::at(e.vars, i);
+        core::Core::scratch().push(r12_flag((!e.reached || core::at(e.assigned, i) != 0) && r12_exit_assigned(v, added)));
+    }
+    let new_assigned = core::close(amark);
+    let mmark = core::Core::scratch().len;
+    for i in 0..n {
+        let v = core::at(e.vars, i);
+        core::Core::scratch().push(r12_flag((e.reached && core::at(e.maybeassigned, i) != 0) || r12_exit_maybe(v, added)));
+    }
+    let new_maybe = core::close(mmark);
+    tc::Tc::bodyexits()[ex].assigned = new_assigned;
+    tc::Tc::bodyexits()[ex].maybeassigned = new_maybe;
+    tc::Tc::bodyexits()[ex].reached = true;
+
+    for k in (tf + 1)..tc::Tc::frames().len {
+        let mx = tc::Tc::frames()[k].exits;
+        if mx < 0 { continue; }
+        let mine = tc::Tc::bodyexits()[mx];
+        let xamark = core::Core::scratch().len;
+        for i in 0..n {
+            let v = core::at(e.vars, i);
+            if core::index_of(mine.vars, v) < 0 { continue; }
+            if r12_exit_assigned(v, added) { core::Core::scratch().push(v); }
+        }
+        let x_assigned = core::close(xamark);
+        let xmmark = core::Core::scratch().len;
+        for i in 0..n {
+            let v = core::at(e.vars, i);
+            let pos = core::index_of(mine.vars, v);
+            if pos < 0 { continue; }
+            if r12_exit_maybe(v, added) && core::at(mine.maybeonentry, pos) == 0 { core::Core::scratch().push(v); }
+        }
+        let x_maybe = core::close(xmmark);
+        let k_spec = tc::Tc::frames()[k].spec_;
+        if k_spec < 0 { continue; }
+        var known = false;
+        let outs = core::spec_at(k_spec).outer_exits;
+        for oi in 0..core::len(outs) {
+            let oid = core::at(outs, oi);
+            if core::Core::outerexits()[oid].target != target { continue; }
+            let o = core::Core::outerexits()[oid];
+            let rmark = core::Core::scratch().len;
+            for j in 0..core::len(o.assigned) {
+                let v = core::at(o.assigned, j);
+                if core::contains(x_assigned, v) { core::Core::scratch().push(v); }
+            }
+            core::Core::outerexits()[oid].assigned = core::close(rmark);
+            var mlist = o.maybe_assigned;
+            for j in 0..core::len(x_maybe) {
+                let v = core::at(x_maybe, j);
+                if !core::contains(mlist, v) { mlist = core::push(mlist, v); }
+            }
+            core::Core::outerexits()[oid].maybe_assigned = mlist;
+            known = true;
+        }
+        if !known {
+            core::Core::outerexits().push(core::OuterExit { target: target, assigned: x_assigned, maybe_assigned: x_maybe });
+            core::spec_at(k_spec).outer_exits = core::push(core::spec_at(k_spec).outer_exits, core::Core::outerexits().len - 1);
+        }
+    }
+}
+
+fn replay_outer_exits(spec: i64) {
+    let outs = core::spec_at(spec).outer_exits;
+    for oi in 0..core::len(outs) {
+        let oid = core::at(outs, oi);
+        let target = core::Core::outerexits()[oid].target;
+        var i = tc::Tc::frames().len - 1;
+        while i >= 0 {
+            if !tc::Tc::frames()[i].isfunval && tc::Tc::frames()[i].spec_ == target {
+                note_exit(i, oid);
+                break;
+            }
+            i--;
+        }
+    }
+}
+
+fn share_cycle_env_reads(head: i64) {
+    let members = core::spec_at(head).cycle_members;
+    // The reads of the members' outside variables, one per variable.
+    let amark = core::Core::scratch().len;
+    for mi in 0..core::len(members) {
+        let reads = core::spec_at(core::at(members, mi)).env_reads;
+        for i in 0..core::len(reads) {
+            let rid = core::at(reads, i);
+            let r = core::Core::envreads()[rid];
+            let owner = core::Core::vardefs()[r.var_].owner_spec;
+            if !core::contains(members, owner) {
+                var dup = false;
+                for k in amark..core::Core::scratch().len {
+                    if core::Core::envreads()[core::Core::scratch()[k]].var_ == r.var_ { dup = true; }
+                }
+                if !dup { core::Core::scratch().push(rid); }
+            }
+        }
+    }
+    let all = core::close(amark);
+    for mi in 0..core::len(members) {
+        let m = core::at(members, mi);
+        for i in 0..core::len(all) {
+            let r = core::Core::envreads()[core::at(all, i)];
+            if !r12_has_envread(core::spec_at(m).env_reads, r.var_) {
+                core::spec_at(m).env_reads = r12_add_envread(core::spec_at(m).env_reads, r);
+            }
+        }
+    }
+}
+
+fn apply_callee_rebinds(spec: i64) {
+    let rec, has_rec = record_of(spec);
+    if !has_rec { return; }
+    let rebound = rec.rebound_optionals;
+    let caller = cur_real_frame().spec_;
+    for i in 0..core::len(rebound) {
+        let v = core::at(rebound, i);
+        core::Core::vardefs()[v].narrowed = -1;
+        if caller >= 0 && core::Core::vardefs()[v].owner_spec != caller
+            && !core::contains(core::spec_at(caller).record.rebound_optionals, v) {
+            core::spec_at(caller).record.rebound_optionals = core::push(core::spec_at(caller).record.rebound_optionals, v);
+        }
+    }
+}

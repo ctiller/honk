@@ -1,0 +1,497 @@
+// Port of honk0 crates/honk0/src/codegen/emit_spec.rs: emitting a function
+// spec: reference aliases, the top-cache classes, named result placement,
+// the per-function state reset, and `emit_spec` itself. (open_ib_nrvo and the aliases are in
+// cg_emit_spec_alias.honk, the top classes in cg_emit_spec_tops.honk.) Option<T> results
+// are -1; a `&mut Option<NodeId>` is an `i64&`.
+namespace cg;
+import .core;
+import .core_ast_display;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .core_ast_diag;
+import .core_ast_token;
+import .core_ast_types;
+import .core_ast_vec;
+import .core_ast_nodes;
+import .core_ast_decls;
+import .core_ast_ir;
+import .clone_walk;
+import .clone_named;
+import .cg_state;
+import .cg_mod;
+import .cg_unused;
+import .cg_frames_tops_scopes;
+
+// The element type and kind of an array type, (-1, Fixed) for any other.
+import .cg_emit_spec_alias;
+import .cg_emit_spec_tops;
+
+// Clears a tag's entries made since the last reset (all of them are).
+fn tag_clear(tag: i64, from: i64) {
+    var e = core::map_scan(tag, from);
+    while e >= 0 {
+        let nx = core::map_scan(tag, e + 1);
+        core::Core::entries()[e].tag = -1;
+        e = nx;
+    }
+}
+
+// The entries length at the last reset_fn_state: a function's own map
+// entries lie after it.
+fn fn_start() -> i64 {
+    let v = core::map_get(core::TAG_CG_SEEN_SERIAL, 1, 0);
+    return if v < 0 { 0 } else { v };
+}
+
+fn reset_fn_state() {
+    cg::Cg::trim_toporder(0);
+    cg::Cg::trim_lenslots(0);
+    cg::Cg::trim_growth(0);
+    cg::Cg::trim_loopparent(0);
+    cg::Cg::trim_loopcons(0);
+    cg::Cg::trim_loopstack(0);
+    let from = fn_start();
+    tag_clear(core::TAG_CG_REFSTKEXPRS, from);
+    tag_clear(core::TAG_CG_CAPSTKEXPRS, from);
+    tag_clear(core::TAG_CG_VNAMES, from);
+    tag_clear(core::TAG_CG_REFALIAS, from);
+    tag_clear(core::TAG_CG_ALIASPATH, from);
+    tag_clear(core::TAG_CG_ALIASBOUND, from);
+    tag_clear(core::TAG_CG_VIEWS, from);
+    tag_clear(core::TAG_CG_FIELDVIEWS, from);
+    tag_clear(core::TAG_CG_VSTK, from);
+    cg::Cg::trim_poolbases(0);
+    tag_clear(core::TAG_CG_FVPTR, from);
+    tag_clear(core::TAG_CG_FNUSED, from);
+    tag_clear(core::TAG_CG_FNNEXTSUFFIX, from);
+    tag_clear(core::TAG_CG_NRVO, from);
+    cg::Cg::trim_fdstsaves(0);
+    tag_clear(core::TAG_CG_OPENAT, from);
+    cg::Cg::trim_dsttop0(0);
+    cg::Cg::trim_cscopes(0);
+    cg::Cg::trim_body(0);
+    tag_clear(core::TAG_CG_STKFROZEN, from);
+    core::map_set(core::TAG_CG_SEEN_SERIAL, 1, 0, core::Core::entries().len);
+    let st = cg::Cg::st();
+    st.markers = false;
+    st.cachetops = false;
+    st.reftops = false;
+    st.topown = false;
+    st.topglob = false;
+    st.topcap = false;
+    st.topdst = false;
+    st.termjump = false;
+    st.tmpn = 0;
+    st.stknext = 0;
+    st.stkmax = 0;
+    st.ind = 1;
+}
+
+// Whether `sp` has an error-return variant, which callers may use instead
+// of the plain function.
+fn er_capable(sp: i64) -> bool {
+    let f = core::Core::fnspecs()[sp];
+    if core::len(f.rets) != 1 || f.body < 0 || core::map_has(core::TAG_CG_FROMIDS, sp, 0) { return false; }
+    match core::Core::types()[core::at(f.rets, 0)].kind {
+        Array a => { return a.akind == core::ArrayKind.Var; },
+        _ => { return false; },
+    }
+}
+
+fn ensure_er(sp: i64) -> i64 {
+    if core::map_has(core::TAG_CG_ERNAMES, sp, 0) { return core::map_get(core::TAG_CG_ERNAMES, sp, 0); }
+    if !er_capable(sp) {
+        core::map_set(core::TAG_CG_ERNAMES, sp, 0, 0);
+        return 0;
+    }
+    let name = unique(f"{str_text(sinfo_of(sp).cname)}_er");
+    core::map_set(core::TAG_CG_ERNAMES, sp, 0, name);
+    let ret = sig_ret(sp);
+    let params = sig_params(sp, false, true);
+    let attrs = fn_attrs(core::Core::fnspecs()[sp]);
+    format(cg::Cg::protos(), f"static {str_text(attrs)}{str_text(ret)} {str_text(name)}({str_text(params)});\n");
+    cg::Cg::erqueue().push(sp);
+    return name;
+}
+
+// The member names of a C type that initializes by braces: (a, b, 2),
+// or ("", "", 0).
+fn brace_fields(ct_: const u8[:]) -> const u8[:], const u8[:], i64 {
+    if ct_ == "gs_rref" { return "hdr", "stk", 2; }
+    if ct_ == "gs_rhdr" { return "base", "len", 2; }
+    if sset_has(core::TAG_CG_SLICECTS, ct_) { return "data", "len", 2; }
+    return "", "", 0;
+}
+
+fn trim_spaces(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && is_ws_byte(s[a]) { a += 1; }
+    while b > a && is_ws_byte(s[b - 1]) { b -= 1; }
+    return s[a..b];
+}
+
+// The top-level comma-separated parts of a `{ ... }` initializer, as
+// (start, end) offsets into it; none if it is not one or a part is empty.
+fn split_brace_init(init: const u8[:], starts: i64[>..]&, ends: i64[>..]&) {
+    let s = trim_spaces(init);
+    if s.len < 2 || s[0] != '{' || s[s.len - 1] != '}' { return; }
+    // `s` starts inside `init`: offsets are relative to s.
+    let body = s[1..s.len - 1];
+    var depth = 0;
+    var start = 0;
+    var i = 0;
+    while i < body.len {
+        let c = body[i];
+        if c == '(' || c == '[' || c == '{' { depth += 1; }
+        else if c == ')' || c == ']' || c == '}' { depth -= 1; }
+        else if c == ',' && depth == 0 {
+            starts.push(start);
+            ends.push(i);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    starts.push(start);
+    ends.push(body.len);
+    for k in 0..starts.len {
+        if trim_spaces(body[starts[k]..ends[k]]).len == 0 {
+            starts.clear();
+            ends.clear();
+            return;
+        }
+    }
+}
+
+fn is_keep_word(w: const u8[:]) -> bool {
+    return w == "int8_t" || w == "int16_t" || w == "int32_t" || w == "int64_t" || w == "uint8_t" ||
+        w == "uint16_t" || w == "uint32_t" || w == "uint64_t" || w == "float" || w == "double" ||
+        w == "int" || w == "char" || w == "size_t" || w == "void" || w == "return" || w == "goto" ||
+        w == "break" || w == "continue" || w == "else" || w == "do" || w == "case" || w == "default" ||
+        w == "static" || w == "const" || w == "extern" || w == "volatile" || w == "register" ||
+        w == "unsigned" || w == "signed" || w == "long" || w == "short" || w == "struct" || w == "union" ||
+        w == "enum" || w == "typedef" || w == "if" || w == "for" || w == "while" || w == "switch";
+}
+
+// Moves the declarations of aggregate locals in b out into `decls`
+// (declared at the top of the function), leaving their assignments.
+fn hoist_aggregate_decls(b: u8[>..]&, decls: u8[>..]&) {
+    var out: u8[>..] = [];
+    var pos = 0;
+    while pos < b.len {
+        var e = pos;
+        while e < b.len && b[e] != '\n' { e += 1; }
+        let line = b[pos..e];
+        pos = if e < b.len { e + 1 } else { e };
+        var ls = 0;
+        while ls < line.len && line[ls] == ' ' { ls += 1; }
+        let trimmed = line[ls..];
+        let indent_n = ls;
+        var ty_end = 0;
+        while ty_end < trimmed.len && is_id_byte(trimmed[ty_end]) { ty_end += 1; }
+        let ty = trimmed[..ty_end];
+        var hoist = false;
+        var name: const u8[:] = "";
+        var init: const u8[:] = "";
+        if ty.len > 0 && !is_digit_byte(ty[0]) && !is_keep_word(ty) && ty_end < trimmed.len && trimmed[ty_end] == ' ' {
+            let after = trimmed[ty_end + 1..];
+            var n_end = 0;
+            while n_end < after.len && is_id_byte(after[n_end]) { n_end += 1; }
+            let n = after[..n_end];
+            if n.len > 0 && !is_digit_byte(n[0]) {
+                let rest = after[n_end..];
+                if rest == ";" {
+                    name = n;
+                    hoist = true;
+                } else if starts_with_text(rest, " = ") && ends_with_text(rest, ";") {
+                    name = n;
+                    init = rest[3..rest.len - 1];
+                    hoist = true;
+                }
+            }
+        }
+        if !hoist {
+            out.append(line);
+            out.push('\n');
+            continue;
+        }
+        format(decls, f"    {ty} {name};\n");
+        if init.len > 0 {
+            for i in 0..indent_n { out.push(' '); }
+            let f1, f2, nf = brace_fields(ty);
+            var starts: i64[>..] = [];
+            var ends: i64[>..] = [];
+            if init[0] == '{' && nf != 0 { split_brace_init(init, starts, ends); }
+            if init[0] != '{' {
+                format(out, f"{name} = {init};\n");
+            } else if nf == 0 || starts.len != nf {
+                format(out, f"{name} = ({ty}){init};\n");
+            } else {
+                let s = trim_spaces(init);
+                let body = s[1..s.len - 1];
+                let v1 = trim_spaces(body[starts[0]..ends[0]]);
+                let v2 = trim_spaces(body[starts[1]..ends[1]]);
+                format(out, f"{name}.{f1} = {v1}; {name}.{f2} = {v2};\n");
+            }
+        }
+    }
+    b.clear();
+    b.append(out);
+}
+
+fn emit_spec(sp: i64, er: bool) {
+    cg::Cg::st().curspec = sp;
+    cg::Cg::st().emiter = er;
+    reset_fn_state();
+    var needs_sp = false;
+    if sinfo_has(sp) { needs_sp = sinfo_of(sp).needssp; }
+    cg::Cg::trim_spexpr(0);
+    cg::Cg::spexpr().append(if needs_sp { "gs_sp" } else { "0" });
+    find_ref_aliases(sp);
+    plan_top_classes(sp);
+    cg::Cg::st().markers = true;
+    push_sc(SC_FN);
+    let params = sig_params(sp, true, er);
+    let arg_types = core::Core::fnspecs()[sp].arg_types;
+    let sp_params = core::Core::fnspecs()[sp].params;
+    if cg::Cg::st().reftops {
+        for i in 0..core::len(arg_types) {
+            let pt = core::at(arg_types, i);
+            var sub = -1;
+            match core::Core::types()[pt].kind {
+                Ref r => { sub = r.sub; },
+                _ => {},
+            }
+            if sub >= 0 && is_root(sub) {
+                var owner = var_loc(core::at(sp_params, i));
+                deref_loc(owner);
+                let si_ = si(owner.t);
+                let ftypes = core::Core::structinsts()[si_].ftypes;
+                // honk0 numbers the fields after dropping the absent ones.
+                var f = 0;
+                for k in 0..core::len(ftypes) {
+                    let ft = core::at(ftypes, k);
+                    if ft < 0 { continue; }
+                    if is_resz(ft) {
+                        let fl = field_loc_at(owner, f);
+                        sset_insert(core::TAG_CG_REFSTKEXPRS, str_text(fl.stk));
+                    }
+                    f += 1;
+                }
+                continue;
+            }
+            if is_fat_ref(pt) {
+                let pn = local_name(core::at(sp_params, i));
+                sset_insert(core::TAG_CG_REFSTKEXPRS, str_text(str_of(f"{str_text(pn)}.stk")));
+            }
+        }
+    }
+    if cg::Cg::st().topcap {
+        var fvs = core::empty();
+        if sinfo_has(sp) { fvs = sinfo_of(sp).freevars; }
+        for i in 0..core::len(fvs) {
+            let fv = core::at(fvs, i);
+            let ty = core::Core::vardefs()[fv].ty;
+            if ty >= 0 && is_resz(ty) {
+                let stk = core::map_get(core::TAG_CG_VSTK, fv, 0);
+                if stk >= 0 { sset_insert(core::TAG_CG_CAPSTKEXPRS, str_text(stk)); }
+            }
+        }
+    }
+    if !er { detect_nrvo(sp); }
+    let rets = core::Core::fnspecs()[sp].rets;
+    let tid = core::map_get(core::TAG_CG_FROMIDS, sp, 0);
+    if tid >= 0 {
+        ensure_from_channels(sp);
+        for i in 0..core::len(rets) {
+            let rt = core::at(rets, i);
+            if needs_result_location(rt) {
+                let sav = t();
+                let chan = str_of(f"gs_lret_{tid}_{i}");
+                let rt_ct = ct(rt, false);
+                l(f"{str_text(rt_ct)} *{str_text(sav)} = {str_text(chan)};\n{str_text(chan)} = gs_r{i};");
+                cg::Cg::fdstsaves().push(str_of(f"{str_text(chan)} = {str_text(sav)};"));
+            } else if is_bytes_t(rt) {
+                let sav = t();
+                l(f"gs_stack *{str_text(sav)} = gs_fdst_{tid}_{i};\ngs_fdst_{tid}_{i} = gs_dst{i};");
+                cg::Cg::fdstsaves().push(str_of(f"gs_fdst_{tid}_{i} = {str_text(sav)};"));
+            }
+        }
+    }
+    let body_node = core::Core::fnspecs()[sp].body;
+    if body_node < 0 { abort("codegen: fn spec body"); }
+    var stmts = core::empty();
+    var tail = body_node;
+    match core::Core::nodes()[body_node].kind {
+        Block b => { stmts = b.stmts; tail = b.tail; },
+        _ => {},
+    }
+    for i in 0..core::len(stmts) { gen_stmt(core::at(stmts, i)); }
+    if tail >= 0 {
+        var is_if_no_else = false;
+        match core::Core::nodes()[tail].kind {
+            IfExpr ie => { is_if_no_else = ie.else_b < 0; },
+            _ => {},
+        }
+        let asval = core::len(rets) != 0 && !is_if_no_else && !is_void_t(core::Core::nodes()[tail].expr_type);
+        if asval {
+            gen_normal_return(core::one(tail));
+        } else {
+            gen_stmt(tail);
+        }
+    }
+    if !cg::Cg::st().termjump {
+        var cret = -1;
+        if sinfo_has(sp) { cret = sinfo_of(sp).cret; }
+        if cret >= 0 {
+            let loc = loc_args(core::Core::functions()[core::Core::fnspecs()[sp].sf].line);
+            let d = t();
+            let cts = ct(core::at(rets, cret), false);
+            l(f"GS_UNREACHABLE({str_text(loc)});\n{str_text(cts)} {str_text(d)} = {{0}};\nreturn {str_text(d)};");
+        } else {
+            epilogue(0);
+        }
+    }
+    cg::Cg::trim_cscopes(0);
+    if cg::Cg::st().stkmax > 0 && !needs_sp {
+        let line = core::Core::functions()[core::Core::fnspecs()[sp].sf].line;
+        fail(line, f"internal: {str_text(sinfo_of(sp).cname)} uses data stacks without gs_sp");
+    }
+    var cur_own = core::map_get(core::TAG_CG_STACKOWN, sp, 0);
+    if cur_own < 0 { cur_own = 0; }
+    core::map_set(core::TAG_CG_STACKOWN, sp, 0, if cur_own > cg::Cg::st().stkmax { cur_own } else { cg::Cg::st().stkmax });
+    var plan = TopPlan {};
+    plan_top_caches(plan);
+    var body_copy: u8[>..] = [];
+    body_copy.append(cg::Cg::body());
+    var bodyout: u8[>..] = [];
+    expand_top_markers(body_copy, plan, bodyout);
+    if core::find_from(bodyout, "@@gs", 0) >= 0 { abort("codegen: a top marker is left in the body"); }
+    var decls: u8[>..] = [];
+    hoist_aggregate_decls(bodyout, decls);
+    var fnbody: u8[>..] = [];
+    fnbody.append(cg::Cg::paramcopies());
+    fnbody.append(decls);
+    for i in 0..cg::Cg::toporder().len {
+        if i < plan.fnlocals.len && str_text(plan.fnlocals[i]).len != 0 {
+            format(fnbody, f"    uint8_t *{str_text(plan.fnlocals[i])} = {str_text(cg::Cg::toporder()[i])}->top;\n");
+        }
+    }
+    fnbody.append(plan.fnlens);
+    for i in 0..cg::Cg::poolbases().len {
+        let pb = cg::Cg::poolbases()[i];
+        format(fnbody, f"    uint8_t *{str_text(pb.b)} = {str_text(core::map_get(core::TAG_CG_GNAMES, pb.a, 0))}.base;\n");
+    }
+    fnbody.append(bodyout);
+    var name = 0;
+    if er { name = core::map_get(core::TAG_CG_ERNAMES, sp, 0); } else { name = sinfo_of(sp).cname; }
+    var attrs: u8[>..] = [];
+    attrs.append(str_text(fn_attrs(core::Core::fnspecs()[sp])));
+    let ret = sig_ret(sp);
+    var pruned: u8[>..] = [];
+    prune_dead_locals(fnbody, pruned);
+    let wr, has_wr = without_return(pruned);
+    var finalbody: u8[>..] = [];
+    if has_wr {
+        finalbody.append(wr);
+        finalbody.push('\n');
+        var na: u8[>..] = [];
+        na.append("GS_NORETURN ");
+        na.append(attrs);
+        attrs.clear();
+        attrs.append(na);
+    } else {
+        finalbody.append(pruned);
+    }
+    var params2: u8[>..] = [];
+    mark_unused_params(str_text(params), finalbody, params2);
+    let budget, has_budget = program_budget(sp);
+    let use_budget = has_budget && !er;
+    var body_name: u8[>..] = [];
+    body_name.append(str_text(name));
+    if use_budget { body_name.append("_stk"); }
+    format(cg::Cg::code(), f"static {attrs}{str_text(ret)} {body_name}({params2}) {{\n{finalbody}}}\n\n");
+    if use_budget {
+        let wrapper = budget_wrapper(str_text(name), str_text(ret), params2, budget);
+        cg::Cg::code().append(str_text(wrapper));
+    }
+    cg::Cg::st().curspec = -1;
+    cg::Cg::st().emiter = false;
+    cg::Cg::st().markers = false;
+}
+
+fn is_null(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        NullLit => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn is_ref_t(t: i64) -> bool { return fs_is_ref(t); }
+
+fn is_flt_t(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        PrimFloat f => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn is_lim_t(t: i64) -> bool {
+    return core::type_is_array_kind(core::Core::types()[t], core::ArrayKind.Limited);
+}
+
+fn is_u64(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v == core::IntStorage.U64; },
+        _ => { return false; },
+    }
+}
+
+fn is_f32_t(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimFloat f => { return f.is_f32; },
+        _ => { return false; },
+    }
+}
+
+fn is_aggr_t(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        Struct s => { return true; },
+        _ => { return false; },
+    }
+}
+
+// The index of the reference's length storage in IntStorage's order, -1
+// for a plain reference.
+fn ref_len_stg(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Ref r => { if r.has_len { return core::intstorage_index(r.len_storage); } return -1; },
+        _ => { return -1; },
+    }
+}
+
+fn is_resz_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return is_resz(r.sub); },
+        _ => { return false; },
+    }
+}
+
+fn int_stg(t: i64) -> core::IntStorage {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v; },
+        _ => { return core::IntStorage.I64; },
+    }
+}
+
+fn deref_if_ref(lv: Loc&) {
+    if fs_is_ref(lv.t) { deref_loc(lv); }
+}

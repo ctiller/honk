@@ -1,0 +1,374 @@
+// Growth and shrink events recorded while a body is checked, and what a
+// callee's growth does at its call (honk0 typecheck/builtins_grows_record.rs).
+//
+// Records: FnRecord.grow_params / grow_externals are Lists of ids in
+// core::Core::pairs(): entry {a: the parameter index or VarDefId, b: a
+// core::list_pair of the arrays grown, -1 = honk0's None}. BodyState's
+// growlog is a List of ids in Tc::growevents().
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .tc;
+import .clone;
+import .tc_shrink_msg;
+
+// Whether arr (-1 = none) is among the arrays an entry holds.
+fn gr_has_arr(arrs: core::List, arr: i64) -> bool {
+    for i in 0..core::len(arrs) {
+        let u = core::at(arrs, i);
+        if u >= 0 && arr >= 0 {
+            if tc::type_eq(u, arr) { return true; }
+        } else if u < 0 && arr < 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Records that key's entry of the list grows arr; returns the new list.
+fn gr_add_entry(entries: core::List, key: i64, arr: i64) -> core::List {
+    for idx in 0..core::len(entries) {
+        let e = core::at(entries, idx);
+        if core::Core::pairs()[e].a == key {
+            let existing = core::pair_list(core::Core::pairs()[e].b);
+            if !gr_has_arr(existing, arr) {
+                core::Core::pairs()[e].b = core::list_pair(core::push(existing, arr));
+            }
+            return entries;
+        }
+    }
+    core::Core::pairs().push(core::Pair { a: key, b: core::list_pair(core::one(arr)) });
+    return core::push(entries, core::Core::pairs().len - 1);
+}
+
+fn note_grow(at_: i64, roots: core::Roots, what: i64, t: i64) {
+    let arr = if t >= 0 { tc::sole_resizable_in(t) } else { -1 };
+    for i in 0..core::len(roots.alts) {
+        let a = core::Core::rootalts()[core::at(roots.alts, i)];
+        let root = a.root;
+        if root < 0 { continue; }
+        if tc::is_temp(root) { continue; }
+        tc::Tc::growevents().push(GrowEvent { at: at_, root: root, exact: a.exact, what: what, shrink: false, arr: arr });
+        let ev = tc::Tc::growevents().len - 1;
+        tc::Tc::st().cur.growlog = core::push(tc::Tc::st().cur.growlog, ev);
+        note_root_event(root) { external, s, idx =>
+            if !external {
+                let l = gr_add_entry(core::Core::fnspecs()[s].record.grow_params, idx, arr);
+                core::Core::fnspecs()[s].record.grow_params = l;
+            } else {
+                let l = gr_add_entry(core::Core::fnspecs()[s].record.grow_externals, root, arr);
+                core::Core::fnspecs()[s].record.grow_externals = l;
+            }
+        };
+    }
+}
+
+fn note_shrink_event(at_: i64, root: i64, bound: i64, what: i64, t: i64) {
+    if tc::is_temp(root) { return; }
+    let arr = if t >= 0 { tc::sole_resizable_in(t) } else { -1 };
+    tc::Tc::growevents().push(GrowEvent { at: at_, root: root, exact: bound < 0, what: what, shrink: true, arr: arr });
+    let ev = tc::Tc::growevents().len - 1;
+    tc::Tc::st().cur.growlog = core::push(tc::Tc::st().cur.growlog, ev);
+}
+
+fn check_grows_since(base: i64, built: core::Roots, what: i64, t: i64) {
+    let arr = if t >= 0 { tc::sole_resizable_in(t) } else { -1 };
+    let log_len = core::len(tc::Tc::st().cur.growlog);
+    for i in base..log_len {
+        let e = tc::Tc::growevents()[core::at(tc::Tc::st().cur.growlog, i)];
+        if arr >= 0 && e.arr >= 0 && !tc::top_const_eq(arr, e.arr) { continue; }
+        for j in 0..core::len(built.alts) {
+            let b = core::Core::rootalts()[core::at(built.alts, j)];
+            let may = tc::may_alias_roots(e.root, e.exact, b.root, b.exact);
+            if may == Alias.No || grows_through_capture(e.at, b.root) { continue; }
+            let reason: const u8[:] = if e.shrink { "shrink would free the storage it is built in" } else { "growth would land inside it" };
+            let msg = core::intern(f"cannot {core::text(e.what)}: {core::text(what)} is still under construction, and the {reason} (§1.3)");
+            // A shrink of a push's or append's receiver is §9.6's
+            // receiver conflict (§5.1 rule 2, §1.3).
+            if e.shrink && may == Alias.Yes {
+                var rl = core::Line { line: 0, file_idx: 0, col: 0 };
+                var rmsg = 0;
+                if receiver_conflict(e, what, rl, rmsg) {
+                    tc::error_line(rl, rmsg);
+                }
+            }
+            if may == Alias.Yes {
+                tc::error(e.at, msg);
+            }
+            if e.root >= 0 && b.root >= 0 {
+                tc::Tc::growconflicts().push(GrowConflict { at: e.at, spec_: tc::cur_real_frame().spec_, grown: e.root, built: b.root, msg: msg });
+            }
+        }
+    }
+}
+
+// The named name, as text, of a spec's function.
+fn gr_spec_name(spec: i64) -> const u8[:] {
+    return core::text(core::Core::functions()[core::Core::fnspecs()[spec].sf].name);
+}
+
+fn apply_callee_grows(at_: i64, spec: i64, argvals: core::List, name: i64) {
+    apply_callee_grows(at_, spec, argvals, core::text(name));
+}
+
+fn apply_callee_grows(at_: i64, spec: i64, argvals: core::List, name: const u8[:]) {
+    let is_extern = core::Core::functions()[core::Core::fnspecs()[spec].sf].is_extern;
+    let arg_types = core::Core::fnspecs()[spec].arg_types;
+    if is_extern {
+        for i in 0..core::len(arg_types) {
+            let pt = core::at(arg_types, i);
+            if tc::is_plain_ref(pt) {
+                match core::Core::types()[pt].kind {
+                    Ref r => {
+                        if tc::class_of(r.sub) == core::SizeClass.Resizable {
+                            note_callee_growth(at_, spec, argvals, name, i, "may grow", r.sub);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return;
+    }
+    let rec, has_rec = tc::record_of(spec);
+    if !has_rec { return; }
+    for pi in 0..core::len(rec.grow_params) {
+        let e = core::Core::pairs()[core::at(rec.grow_params, pi)];
+        let arrs = core::pair_list(e.b);
+        for k in 0..core::len(arrs) {
+            note_callee_growth(at_, spec, argvals, name, e.a, "grows", core::at(arrs, k));
+        }
+    }
+    for vi in 0..core::len(rec.grow_externals) {
+        let e = core::Core::pairs()[core::at(rec.grow_externals, vi)];
+        let arrs = core::pair_list(e.b);
+        for k in 0..core::len(arrs) {
+            let mapped = tc::map_class(spec, e.a, argvals);
+            let what = core::intern(f"call {name}, which grows {core::text(core::Core::vardefs()[e.a].name)}");
+            note_grow(at_, mapped, what, core::at(arrs, k));
+        }
+    }
+}
+
+fn note_callee_growth(at_: i64, spec: i64, argvals: core::List, name: const u8[:], i0: i64, how: const u8[:], arr: i64) {
+    var i = i0;
+    let n_params = core::len(core::Core::fnspecs()[spec].params);
+    let view = i >= n_params;
+    if view { i -= n_params; }
+    if i >= core::len(argvals) { return; }
+    let argv = core::Core::vals()[core::at(argvals, i)];
+    var roots = core::roots_default();
+    if view {
+        roots = argv.held.roots;
+    } else {
+        let pt = core::at(core::Core::fnspecs()[spec].arg_types, i);
+        roots = tc::class_arg_roots(pt, argv);
+    }
+    let root = core::roots_root(roots);
+    if root < 0 { return; }
+    if tc::is_temp(root) { return; }
+    let what = core::intern(f"call {name}, which {how} {core::text(core::Core::vardefs()[root].name)}");
+    note_grow(at_, roots, what, arr);
+}
+
+// Whether the walked set (gr4, from mark) holds sp.
+fn gr_walked(mark: i64, sp: i64) -> bool {
+    for i in mark..tc::Tc::gr4().len {
+        if tc::Tc::gr4()[i] == sp { return true; }
+    }
+    return false;
+}
+
+// Adds v and its components to out (an open run on core::Core::scratch()
+// from omark) unless already in it.
+fn gr_add_named(omark: i64, v: i64) {
+    gr_add_one(omark, v);
+    let comps = core::Core::vardefs()[v].components;
+    for i in 0..core::len(comps) { gr_add_one(omark, core::at(comps, i)); }
+}
+
+fn gr_add_one(omark: i64, v: i64) {
+    for i in omark..core::Core::scratch().len {
+        if core::Core::scratch()[i] == v { return; }
+    }
+    core::Core::scratch().push(v);
+}
+
+// The variables the function (and what it calls) names that are declared
+// outside it; true if some callee is still being checked, so the answer
+// is only a bound.
+fn named_outside(spec: i64, out: core::List&) -> bool {
+    let cached = core::map_get(core::TAG_TC_NAMEDOUTSIDE, spec, 0);
+    if cached >= 0 {
+        out = core::pair_list(cached);
+        return false;
+    }
+    let wmark = tc::Tc::gr4().len;   // walked
+    let smark = tc::Tc::gr2().len;   // to_visit
+    let nmark = tc::Tc::gr3().len;   // named
+    var pending = false;
+    tc::Tc::gr2().push(spec);
+    while tc::Tc::gr2().len > smark {
+        let sp = tc::Tc::gr2()[tc::Tc::gr2().len - 1];
+        tc::Tc::trim_gr2(tc::Tc::gr2().len - 1);
+        if core::Core::functions()[core::Core::fnspecs()[sp].sf].is_extern || gr_walked(wmark, sp) { continue; }
+        tc::Tc::gr4().push(sp);
+        let rec, has_rec = tc::record_of(sp);
+        if !has_rec {
+            pending = true;
+            continue;
+        }
+        let body = core::Core::fnspecs()[sp].body;
+        if body >= 0 {
+            each_use(body) { is_call, x, node => if is_call { tc::Tc::gr2().push(x); } else { tc::Tc::gr3().push(x); } };
+        }
+    }
+
+    let omark = core::Core::scratch().len;
+    for i in nmark..tc::Tc::gr3().len {
+        let v = tc::Tc::gr3()[i];
+        let is_global = core::Core::vardefs()[v].is_global;
+        let os = core::Core::vardefs()[v].owner_spec;
+        let outside_owner = os < 0 || !gr_walked(wmark, os);
+        if is_global || outside_owner { gr_add_named(omark, v); }
+    }
+    if pending {
+        for gi in 0..core::globals_len() {
+            let g = core::globals_at(gi);
+            match core::Core::nodes()[g].kind {
+                VarDecl vd => {
+                    let defs = core::Core::nodes()[g].defs;
+                    for k in 0..core::len(defs) { gr_add_named(omark, core::at(defs, k)); }
+                },
+                _ => {},
+            }
+        }
+        for i in 0..tc::Tc::vars().len { gr_add_named(omark, tc::Tc::vars()[i]); }
+    }
+    out = core::close(omark);
+    tc::Tc::trim_gr3(nmark);
+    tc::Tc::trim_gr4(wmark);
+    if !pending {
+        core::map_set(core::TAG_TC_NAMEDOUTSIDE, spec, 0, core::list_pair(out));
+    }
+    return pending;
+}
+
+// Inside a nested function, two variables it captures are disjoint
+// when one is taken exclusively (§9.6, §9.7): judged at its call.
+fn captures_apart(v: i64, b: i64) -> bool {
+    let f = tc::cur_real_frame();
+    if f.sf < 0 || f.spec_ < 0 { return false; }
+    if v == b || !core::Core::functions()[f.sf].is_nested { return false; }
+    return gr_outside(v, f.spec_) && gr_outside(b, f.spec_);
+}
+
+fn gr_outside(x: i64, spec: i64) -> bool {
+    let d = core::Core::vardefs()[x];
+    return !d.is_global && d.ty >= 0 && d.owner_spec >= 0 && d.owner_spec != spec;
+}
+
+// A growth in a nested function's call, made through what it captures
+// other than the built variable `b`, which its body does not name.
+fn grows_through_capture(at_: i64, b: i64) -> bool {
+    if b < 0 { return false; }
+    let f = tc::cur_real_frame();
+    if f.sf < 0 || f.spec_ < 0 { return false; }
+    let d = core::Core::vardefs()[b];
+    if !core::Core::functions()[f.sf].is_nested || d.is_global || d.owner_spec == f.spec_ { return false; }
+    var callee = -1;
+    match core::Core::nodes()[at_].kind {
+        Call c => { callee = c.callee; },
+        _ => { return false; },
+    }
+    var name = 0;
+    match core::Core::nodes()[callee].kind {
+        Ident id => { name = id.name; },
+        _ => { return false; },
+    }
+    for g in 0..core::Core::functions().len {
+        let gf = core::Core::functions()[g];
+        if gf.is_nested && gf.name == name && gf.body >= 0 && !mentions(gf.body, d.name) { return true; }
+    }
+    return false;
+}
+
+// The receiver conflict a shrink event e makes with the push or append
+// whose value `what` names, and where it is reported.
+fn receiver_conflict(e: GrowEvent, what: i64, at_: core::Line&, msg: i64&) -> bool {
+    let w = core::text(what);
+    var method: const u8[:] = "append";
+    var recv: const u8[:] = "";
+    if tc::text_starts(w, "the element pushed into ") {
+        method = "push";
+        recv = w[24..];
+    } else if tc::text_starts(w, "the run appended to ") {
+        recv = w[20..];
+    } else {
+        return false;
+    }
+    let ew = core::text(e.what);
+    let at_node = core::Core::nodes()[e.at];
+    var cargs = core::empty();
+    var is_call = false;
+    var callee_n = -1;
+    match at_node.kind {
+        Call c => { is_call = true; cargs = c.args; callee_n = c.callee; },
+        _ => {},
+    }
+    if tc::text_starts(ew, "call ") && is_call {
+        let rest = ew[5..];
+        let sp = tc::text_find(rest, ", which ", 0);
+        if sp >= 0 {
+            let callee = rest[..sp];
+            // Lent `excl` at the call, or shrunk by what the callee captures.
+            for i in 0..core::len(cargs) {
+                let a = core::at(cargs, i);
+                let lent = tc::lent(a);
+                var x = core::Core::nodes()[a].excl_at;
+                if x.line == 0 { x = core::Core::nodes()[lent].excl_at; }
+                if x.line != 0 {
+                    match core::Core::nodes()[lent].kind {
+                        Ident id => {
+                            if core::text(id.name) == recv {
+                                at_ = x;
+                                msg = core::intern(f"cannot lend {recv} exclusively: it is the receiver of {method}, borrowed until the call (§9.6)");
+                                return true;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            at_ = tc::callee_name_at(e.at);
+            msg = core::intern(f"cannot call {callee}: it shrinks {recv}, the receiver of {method}, borrowed until the call (§9.6)");
+            return true;
+        }
+    }
+    // A direct shrink, at its receiver.
+    var l = at_node.line;
+    if is_call {
+        match core::Core::nodes()[callee_n].kind {
+            Dot dt => { l = core::Core::nodes()[dt.obj].line; },
+            _ => {},
+        }
+    }
+    at_ = l;
+    msg = core::intern(f"cannot {ew}: it is the receiver of {method}, borrowed until the call (§9.6)");
+    return true;
+}
+
+fn mentions(n: i64, x: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident id => { if id.name == x { return true; } },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) { c => if mentions(c, x) { found = true; } };
+    return found;
+}

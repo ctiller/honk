@@ -1,0 +1,323 @@
+// Port of honk0 crates/honk0/src/codegen/builtins_core.rs, the first half:
+// the queue names, receiver locations, and `emit_builtin`'s dispatch with its
+// small arms (the larger arms are bi_* in honkc/cg_builtins_core2.honk).
+// A Vec<String> result is a List of Strs. emit_builtin is in the gen_x
+// cycle: every call into it is made in a statement of its own, and no
+// f-string temporary or growable local is live across one.
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .builtins;
+import .core_ast;
+import .core_ast_ints;
+import .core_ast_names;
+import .core_ast_types;
+import .core_ast_vec;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+import .cg_types_ct_size;
+import .cg_types_eq;
+
+fn bi_empty(s: i64) -> bool { return str_text(s).len == 0; }
+
+fn queue_for(t: i64) -> i64 {
+    cg::Cg::st().usesthreads = true;
+    let m = mangle(t);
+    let mk = core::intern(str_text(m));
+    let q = core::map_get(core::TAG_CG_QUEUES, mk, 0);
+    if q >= 0 { return q; }
+    let name = unique(f"gs_q_{str_text(m)}");
+    format(cg::Cg::data(), f"static gs_queue {str_text(name)} = GS_QUEUE_INIT;\n");
+    core::map_set(core::TAG_CG_QUEUES, mk, 0, name);
+    return name;
+}
+
+fn recv_loc(n: i64) -> Loc {
+    var lv = gen_loc(n);
+    let t = lv.t;
+    if t < 0 { abort("Loc t missing"); }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            var orig = lv;
+            deref_loc(orig);
+            if lv.viaref && lv.val && !r.has_len && (bi_empty(orig.stk) || !cacheable_stk(orig.stk)) {
+                lv.s = snapshot(t, lv.s);
+                deref_loc(lv);
+            } else {
+                lv = orig;
+            }
+            return lv;
+        },
+        _ => {},
+    }
+    if !lv.viaref || (!bi_empty(lv.stk) && cacheable_stk(lv.stk)) { return lv; }
+    pin_loc(lv);
+    return lv;
+}
+
+fn len_cast(lv: Loc) -> i64 {
+    let t = lv.t;
+    if t < 0 { abort("Loc t missing"); }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Limited && !lv.val { return lits("uint32_t"); }
+            if a.akind == core::ArrayKind.Limited || a.akind == core::ArrayKind.Var {
+                return int_ct(len_store(t), false);
+            }
+        },
+        _ => {},
+    }
+    return lits("int64_t");
+}
+
+// The i-th argument node, or -1.
+fn bi_arg(an: core::List, i: i64) -> i64 {
+    if i < core::len(an) { return core::at(an, i); }
+    return -1;
+}
+
+fn bi_embed_file(c: i64, ci: i64) -> core::List {
+    let blob = core::Core::callinfos()[ci].embedded_blob;
+    if core::is_none(blob) { abort("embedded_blob missing"); }
+    let tt = t();
+    let ret_t = core::at(core::Core::callinfos()[ci].ret_types, 0);
+    let cty = ct(ret_t, true);
+    var bytes: u8[>..] = [];
+    bytes_of_list(blob, bytes);
+    let raw = blob_raw(bytes);
+    let sz = core::len(blob);
+    l(f"{str_text(cty)} {str_text(tt)} = {{ {str_text(raw)}, {sz} }};");
+    return core::one(tt);
+}
+
+fn bi_default(ci: i64) -> core::List {
+    let ty = core::at(core::Core::callinfos()[ci].ret_types, 0);
+    var tv = t();
+    fixed_local(ty, tv, 0, false);
+    if !has_field_defaults(ty) {
+        emit_default_into(tv, ty);
+        return core::one(tv);
+    }
+    let def_init = core::Core::callinfos()[ci].default_init;
+    if def_init < 0 { abort("default_init missing"); }
+    var sub: i64 = -1;
+    match core::Core::types()[ty].kind {
+        Array a => { sub = a.sub; },
+        _ => {},
+    }
+    if sub >= 0 {
+        let i = t();
+        let arr_sz = arr_size(ty);
+        l(f"for (int64_t {str_text(i)} = 0; {str_text(i)} < {arr_sz}; {str_text(i)}++) {{");
+        cg::Cg::st().ind += 1;
+        push_sc(SC_PLAIN);
+        let lvs = str_of(f"{str_text(tv)}.e[{str_text(i)}]");
+        gen_any(def_init, dst_lvalue(lvs, sub));
+        pop_sc();
+        cg::Cg::st().ind -= 1;
+        l("}");
+    } else {
+        gen_any(def_init, dst_lvalue(tv, ty));
+    }
+    return core::one(tv);
+}
+
+fn bi_thread_wait(an: core::List, ln: core::Line) -> core::List {
+    cg::Cg::st().usesthreads = true;
+    let tv = t();
+    let la = loc_args(ln);
+    let id = gen_x(core::at(an, 0));
+    if core::len(an) == 1 {
+        l(f"uint8_t {str_text(tv)} = gs_thread_wait({str_text(id)}, NULL, NULL, {str_text(la)});");
+        return core::one(tv);
+    }
+    let m = t();
+    let n = t();
+    l(f"uint8_t *{str_text(m)};\nint64_t {str_text(n)};");
+    l(f"uint8_t {str_text(tv)} = gs_thread_wait({str_text(id)}, &{str_text(m)}, &{str_text(n)}, {str_text(la)});\nif ({str_text(m)}) {{");
+    cg::Cg::st().ind += 1;
+    let rlv = recv_loc(core::at(an, 1));
+    append_bytes(rlv, m, n, ln);
+    l(f"gs_free_msg({str_text(m)});");
+    cg::Cg::st().ind -= 1;
+    l("}");
+    return core::one(tv);
+}
+
+fn bi_qput(an: core::List, ln: core::Line) -> core::List {
+    let a0 = core::at(an, 0);
+    let t0 = core::Core::nodes()[a0].expr_type;
+    let q = queue_for(t0);
+    let ok = t();
+    if is_resz(t0) {
+        var src = gen_loc(a0);
+        match core::Core::types()[src.t].kind {
+            Ref r => { deref_loc(src); },
+            _ => {},
+        }
+        var stk: i64 = 0;
+        let base = bytes_temp(stk);
+        emit_rz_image(src, t0, stk, ln);
+        let tp = top(stk);
+        l(f"uint8_t {str_text(ok)} = gs_qput(&{str_text(q)}, {str_text(base)}, {str_text(tp)} - {str_text(base)});");
+    } else if is_bytes_t(t0) {
+        var pstk: i64 = 0;
+        let p = gen_ptr(a0, pstk);
+        let szx = size_x(t0, p);
+        l(f"uint8_t {str_text(ok)} = gs_qput(&{str_text(q)}, {str_text(p)}, {str_text(szx)});");
+    } else {
+        var tv = t();
+        let x = gen_x(a0);
+        fixed_local(t0, tv, x, false);
+        let fsz = fixed_size(t0);
+        l(f"uint8_t {str_text(ok)} = gs_qput(&{str_text(q)}, &{str_text(tv)}, {fsz});");
+    }
+    return core::one(ok);
+}
+
+fn bi_move_from(an: core::List, ln: core::Line) -> core::List {
+    let rlv = recv_loc(core::at(an, 0));
+    let dst = array_view(rlv);
+    let base = t();
+    let count = t();
+    l(f"uint8_t *{str_text(base)} = (uint8_t *)({str_text(dst.elems)});\nint64_t {str_text(count)} = {str_text(dst.len)};");
+    let src = gen_pure(core::at(an, 1));
+    let la = loc_args(ln);
+    l(f"if ({str_text(count)} != {str_text(src)}.len) gs_abort_msg((const uint8_t *)\"move_from lengths differ\", sizeof(\"move_from lengths differ\") - 1, {str_text(la)});");
+    if dst.elem < 0 { abort("dst elem missing"); }
+    let size = fixed_size(dst.elem);
+    if size != 0 {
+        l(f"if ({str_text(count)}) memmove({str_text(base)}, {str_text(src)}.data, (size_t){str_text(count)} * {size});");
+    }
+    return core::empty();
+}
+
+fn bi_assert(an: core::List, ln: core::Line) -> core::List {
+    let a0 = core::at(an, 0);
+    if branch_chain(a0) {
+        let ok = lbl();
+        gen_branch(a0, true, ok, -1);
+        let args = loc_args(ln);
+        l(f"gs_abort(GS_E_ASSERT, {str_text(args)});\n{str_text(ok)}:;");
+        return core::empty();
+    }
+    let x = gen_truth(a0);
+    let args = loc_args(ln);
+    l(f"if (!({str_text(x)})) gs_abort(GS_E_ASSERT, {str_text(args)});");
+    return core::empty();
+}
+
+fn bi_copy(c: i64, an: core::List, ci: i64, ln: core::Line) -> core::List {
+    let et = core::Core::nodes()[c].expr_type;
+    if et < 0 { abort("Copy expr_type missing"); }
+    var is_slice = false;
+    match core::Core::types()[et].kind {
+        Slice s => { is_slice = true; },
+        _ => {},
+    }
+    if !is_slice {
+        let lv = gen_loc(core::at(an, 0));
+        return core::one(load_loc(lv, et, ln));
+    }
+    let ret_type = core::at(core::Core::callinfos()[ci].ret_types, 0);
+    core::Core::nodes()[c].expr_type = ret_type;
+    let lv = gen_loc(c);
+    core::Core::nodes()[c].expr_type = et;
+    return core::one(load_loc(lv, et, ln));
+}
+
+fn emit_builtin(c: i64, d0: Dst) -> core::List {
+    let an = core::arg_nodes(c);
+    let ln = core::Core::nodes()[c].line;
+    let ci = core::Core::nodes()[c].call_info;
+    let bdef = core::builtin_by_kind(core::Core::callinfos()[ci].builtin);
+    match bdef.kind {
+        Print => {
+            let b = temp_builder();
+            for i in 0..core::len(an) { emit_format_into(b, core::at(an, i), ln, c); }
+            render_lit(b, lits("\n"));
+            l(f"gs_out_bytes({str_text(b.hdr)}.base, {str_text(b.hdr)}.len);");
+            return core::empty();
+        },
+        Str => { return emit_str(c, an, d0, ln); },
+        Format => {
+            let lv = recv_loc(core::at(an, 0));
+            for i in 1..core::len(an) { emit_format_into(lv, core::at(an, i), ln, c); }
+            return core::empty();
+        },
+        Assert => { return bi_assert(an, ln); },
+        Abort => {
+            let x = gen_pure(core::at(an, 0));
+            let args = loc_args(ln);
+            l(f"gs_abort_msg({str_text(x)}.data, {str_text(x)}.len, {str_text(args)});");
+            return core::empty();
+        },
+        NativeStackOverflowAbort => {
+            l("gs_abort_msg((const uint8_t *)\"native call stack overflow\", 26, NULL, 0);");
+            return core::empty();
+        },
+        Exit => {
+            let x = gen_x(core::at(an, 0));
+            l(f"gs_exit({str_text(x)});");
+            return core::empty();
+        },
+        Copy => { return bi_copy(c, an, ci, ln); },
+        MoveFrom => { return bi_move_from(an, ln); },
+        ToBytes => { return emit_to_bytes(an, d0, ln); },
+        BytesOf => { return emit_bytes_of(c, an, ln); },
+        FromBytes => { return emit_from_bytes(c, an, d0, ln); },
+        Default => { return bi_default(ci); },
+        HardwareThreads => { return core::one(lits("gs_hardware_threads()")); },
+        EmbedFile => { return bi_embed_file(c, ci); },
+        ThreadWait => { return bi_thread_wait(an, ln); },
+        ThreadSpawn => { return emit_thread_spawn(c, an); },
+        ThreadSpawnContained => { return emit_thread_spawn(c, an); },
+        QPut => { return bi_qput(an, ln); },
+        QLimit => {
+            let qtype = core::Core::callinfos()[ci].qtype;
+            if qtype < 0 { abort("qtype missing"); }
+            let q = queue_for(qtype);
+            let n = gen_x(core::at(an, 0));
+            let la = loc_args(ln);
+            l(f"gs_qlimit(&{str_text(q)}, {str_text(n)}, {str_text(la)});");
+            return core::empty();
+        },
+        QGet => { return bi_qget(c, an, d0, false, ln); },
+        QPoll => { return bi_qget(c, an, d0, true, ln); },
+        Push => { return emit_push(an, ln); },
+        Append => {
+            emit_append(an, ln);
+            return core::empty();
+        },
+        IndexOf => {
+            let rlv = recv_loc(core::at(an, 0));
+            let v = array_view(rlv);
+            let rx = gen_x(core::at(an, 1));
+            if v.elem < 0 { abort("v.elem missing"); }
+            let esz = fixed_size(v.elem);
+            return core::one(str_of(f"(((uint8_t *)({str_text(rx)}) - (uint8_t *)({str_text(v.elems)})) / {esz})"));
+        },
+        CheckLength => {
+            let rlv = recv_loc(core::at(an, 0));
+            let v = array_view(rlv);
+            if v.elem < 0 { abort("v.elem missing"); }
+            let r = slice_len(core::at(an, 1), v.elem, ln, "GS_E_ARRAYLEN", bi_arg(an, 2));
+            return core::one(r);
+        },
+        RangeIndex => { return bi_range_index(c, an, ci, ln); },
+        Pop => { return bi_pop(c, an, ci, ln); },
+        PopN => { return bi_pop_n(an, ln); },
+        Resize => { return bi_resize(an, ln); },
+        Clear => { return bi_clear(an); },
+        _ => { return fail(ln, f"builtin not implemented: {bdef.name}"); },
+    }
+}

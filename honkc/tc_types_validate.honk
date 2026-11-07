@@ -1,0 +1,614 @@
+// Port of honk0 crates/honk0/src/typecheck/types_validate.rs: validating a
+// type where it is written, pending arrays, loading relative references,
+// self-relative copies.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .builtins;
+import .tc_state;
+
+fn pending_array(l: core::Line) -> i64 {
+    let void_t = core::new_type(core::TypeKind.Void, l);
+    return core::array_of(void_t, core::ArrayKind.Grow, l, -1);
+}
+
+fn is_pending_array(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind != core::ArrayKind.Grow { return false; }
+            match core::Core::types()[a.sub].kind {
+                Void => { return true; },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn is_untyped_empty_array(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind != core::ArrayKind.Fixed { return false; }
+            match core::Core::types()[a.sub].kind {
+                Void => { return true; },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn no_untyped_empty_array(v: core::Val, pat: i64, use_what: const u8[:]) {
+    if is_untyped_empty_array(v.ty) {
+        var m: u8[>..] = [];
+        format(m, f"cannot infer the element type of []: {use_what} gives it none (§4.2)");
+        error(pat, m);
+    }
+}
+
+fn is_void_type(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Void => { return true; },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn pending_elem_from(av: core::Val, pat: i64) -> i64 {
+    let av_ty = if av.ty >= 0 { av.ty } else { core::Core::sc().void_type };
+    if av.emptyarr || av.isnull || is_void_type(av_ty) || av_ty == tc::Tc::st().fntype {
+        error(pat, "cannot infer the element type of this array from this value");
+    }
+    if av.strlit {
+        let u8_t = core::at(core::Core::sc().int_types, 4);
+        return core::array_of(u8_t, core::ArrayKind.Var, core::Core::nodes()[pat].line, -1);
+    }
+    return av_ty;
+}
+
+fn pending_elem_from_seq(av: core::Val, pat: i64) -> i64 {
+    var elem = -1;
+    if av.ty >= 0 {
+        match core::Core::types()[av.ty].kind {
+            Array a => { elem = a.sub; },
+            Slice s => { elem = s.sub; },
+            _ => {},
+        }
+    }
+    if av.strlit { elem = core::at(core::Core::sc().int_types, 4); }
+    if elem < 0 {
+        error(pat, "cannot infer the element type of this array from this value");
+    }
+    if av.emptyarr {
+        error(pat, "cannot infer the element type of this array from this value");
+    }
+    return elem;
+}
+
+fn complete_pending(arrt: i64, elem: i64, l: core::Line) {
+    core::set_type_array_sub(arrt, elem);
+    validate_type(arrt, l, ValidPos.Local);
+    let pv = core::map_get(core::TAG_TC_PENDINGPOOLS, arrt, 0);
+    if pv >= 0 && class_of(elem) != core::SizeClass.Fixed {
+        let kw = if core::Core::vardefs()[pv].reusable == core::RU_SLICES { "reusable[]" } else { "reusable" };
+        let vn = core::Core::vardefs()[pv].name;
+        let ts = type_str(arrt);
+        var m: u8[>..] = [];
+        format(m, f"{kw} applies to grow-only arrays of fixed-size elements (§5.4), and this makes {core::text(vn)} a {core::text(ts)}");
+        error_line(l, m);
+    }
+}
+
+fn require_complete(t: i64, l: core::Line) {
+    if is_pending_array(t) {
+        error_line(l, "the element type of this array is not known yet (it was declared with `= []`): push or append into it first, or annotate the declaration");
+    }
+}
+
+// Report at the type as written when it is on the declaration's line.
+fn written_at(ty: i64, l: core::Line) -> core::Line {
+    let tl = core::Core::types()[ty].line;
+    if tl.col > 0 && tl.line == l.line && tl.file_idx == l.file_idx { return tl; }
+    return l;
+}
+
+// honk0 accepts the position as a ValidPos or its i32.
+fn valid_pos_of(i: i64) -> ValidPos {
+    if i == 0 { return ValidPos.Local; }
+    if i == 1 { return ValidPos.Global; }
+    if i == 2 { return ValidPos.Param; }
+    if i == 3 { return ValidPos.Ret; }
+    if i == 4 { return ValidPos.Field; }
+    if i == 5 { return ValidPos.Elem; }
+    return ValidPos.Pointee;
+}
+
+fn validate_type(t: i64, l: core::Line, pos: i64) {
+    validate_type(t, l, valid_pos_of(pos));
+}
+
+fn validate_type(t: i64, l: core::Line, pos: ValidPos) {
+    match core::Core::types()[t].kind {
+        Generic g => {
+            if g.opaque { return; }
+            var m: u8[>..] = [];
+            format(m, f"unknown type: {core::text(g.name)}");
+            error_line(written_at(t, l), m);
+        },
+        Unresolved u => { abort("unresolved type in validate_type"); },
+        PrimInt p => {
+            let compound = pos == ValidPos.Field || pos == ValidPos.Elem || pos == ValidPos.Pointee;
+            if p.v == core::IntStorage.Varint && !compound {
+                error_line(written_at(t, l), "varint is a storage type: only fields and array elements");
+            }
+            return;
+        },
+        PrimFloat f => { return; },
+        PrimBool => { return; },
+        Void => { error_line(l, "expression has no value here"); },
+        Fn f => { error_line(l, "function value types are compile-time only and cannot be stored"); },
+        Struct s => {
+            if core::Core::structs()[s.st].is_root && pos != ValidPos.Local && pos != ValidPos.Global && pos != ValidPos.Pointee {
+                let ts = type_str(t);
+                let detail = if pos == ValidPos.Param {
+                    "pass it by reference instead"
+                } else if pos == ValidPos.Ret {
+                    "return a reference instead"
+                } else {
+                    "nested root owners are not supported"
+                };
+                var m: u8[>..] = [];
+                format(m, f"root struct {core::text(ts)} can only be owned by a local or global variable; {detail}");
+                error_line(l, m);
+            }
+            get_struct_inst(t);
+            return;
+        },
+        Enum e => {
+            let saved = tc::Tc::st().inst_site;
+            tc::Tc::st().inst_site = written_at(t, l);
+            let inst_id = get_enum_inst(t);
+            tc::Tc::st().inst_site = saved;
+            let inst = core::Core::enuminsts()[inst_id];
+            let en_name = core::Core::enums()[e.en].name;
+            if !inst.validated && !e.varmode {
+                var m: u8[>..] = [];
+                format(m, f"enum {core::text(en_name)} contains itself by value");
+                error_line(l, m);
+            }
+            if inst.validated && !e.varmode && !inst.all_fixed {
+                var m: u8[>..] = [];
+                format(m, f"enum {core::text(en_name)} has non-fixed-size payloads and can only be used in variable mode ({core::text(en_name)}..)");
+                error_line(l, m);
+            }
+            if inst.validated && !e.varmode && inst.self_rel {
+                var m: u8[>..] = [];
+                format(m, f"enum {core::text(en_name)} has payloads holding self-relative references, which a copy does not keep (§3.9), and a fixed-mode {core::text(en_name)} binds its payloads only by value (§3.5): use it in variable mode ({core::text(en_name)}..), whose payloads bind by reference, or make the references `in pool`");
+                error_line(l, m);
+            }
+            return;
+        },
+        Variant v => {
+            var adt_is_enum = false;
+            match core::Core::types()[v.adt].kind {
+                Enum e => { adt_is_enum = true; },
+                _ => {},
+            }
+            if !adt_is_enum {
+                let ts = type_str(v.adt);
+                // At the type the variant is named on.
+                var pat = core::Core::types()[v.adt].line;
+                if pat.line <= 0 { pat = l; }
+                var m: u8[>..] = [];
+                format(m, f"variant type of non-ADT type {core::text(ts)}");
+                error_line(pat, m);
+            }
+            let inst_id = get_enum_inst(v.adt);
+            if !core::Core::enuminsts()[inst_id].validated {
+                var vi = v.variant;
+                if vi < 0 { vi = 0; }
+                let vb = core::Core::enuminsts()[inst_id].vbuilt;
+                if vi < core::len(vb) && core::at(vb, vi) == 1 {
+                    let en = core::Core::enuminsts()[inst_id].en;
+                    let en_name = core::Core::enums()[en].name;
+                    var m: u8[>..] = [];
+                    format(m, f"variant {core::text(en_name)}.{core::text(v.name)} contains itself by value");
+                    error_line(written_at(v.adt, l), m);
+                }
+                build_variant(inst_id, vi);
+            }
+        },
+        Array a => {
+            require_complete(t, l);
+            validate_type(a.sub, l, ValidPos.Elem);
+            let ec = class_of(a.sub);
+            match a.akind {
+                Fixed => {
+                    array_size(t);
+                    if ec != core::SizeClass.Fixed {
+                        let ts = type_str(a.sub);
+                        var m: u8[>..] = [];
+                        format(m, f"fixed array elements must be fixed-size: {core::text(ts)}");
+                        error_line(l, m);
+                    }
+                },
+                Limited => {
+                    if a.size_expr >= 0 { array_size(t); }
+                    if ec != core::SizeClass.Fixed {
+                        let ts = type_str(a.sub);
+                        var m: u8[>..] = [];
+                        format(m, f"limited array elements must be fixed-size: {core::text(ts)}");
+                        error_line(l, m);
+                    }
+                },
+                GrowShrink => {
+                    if ec != core::SizeClass.Fixed {
+                        let ts = type_str(a.sub);
+                        var m: u8[>..] = [];
+                        format(m, f"grow-shrink array elements must be fixed-size: {core::text(ts)}");
+                        error_line(l, m);
+                    }
+                },
+                _ => {
+                    if ec == core::SizeClass.Resizable {
+                        let ts = type_str(a.sub);
+                        var m: u8[>..] = [];
+                        format(m, f"array elements may not be resizable: {core::text(ts)}");
+                        error_line(l, m);
+                    }
+                },
+            }
+        },
+        Slice s => {
+            validate_pointee_later(t, l);
+            return;
+        },
+        Ref r => {
+            validate_pointee_later(t, l);
+            return;
+        },
+        Refined r => {
+            validate_type(r.base, l, pos);
+            return;
+        },
+    }
+    if pos == ValidPos.Elem {
+        // Where the element type as written starts.
+        var b = t;
+        var go = true;
+        while go {
+            match core::Core::types()[b].kind {
+                Array a => { b = a.sub; },
+                Slice s => { b = s.sub; },
+                Ref r => { b = r.sub; },
+                _ => { go = false; },
+            }
+        }
+        let bl = core::Core::types()[b].line;
+        let tl = core::Core::types()[t].line;
+        let bl_on = bl.line == l.line && bl.file_idx == l.file_idx;
+        let tl_on = tl.line == l.line && tl.file_idx == l.file_idx;
+        // A specialization's element is where the declaration writes it.
+        var pat = l;
+        if bl.line > 0 && (bl_on || tl_on || l.col == 0) {
+            let s = name_start(bl);
+            pat = if s.line > 0 { s } else { bl };
+        } else if bl.line == 0 {
+            let s = name_start(tl);
+            pat = if s.line > 0 { s } else { l };
+        } else {
+            let s = name_start(l);
+            pat = if s.line > 0 { s } else { l };
+        }
+        no_zero_size_element(t, pat);
+    }
+}
+
+fn validate_pointee_later(t: i64, l: core::Line) {
+    if tc::Tc::st().typesbuilding > 0 {
+        tc::Tc::laterpointees().push(LaterPointee { t: t, l: l, chain: typechain_list() });
+    } else {
+        validate_pointee(t, l);
+    }
+}
+
+fn validate_pointee(t: i64, l: core::Line) {
+    match core::Core::types()[t].kind {
+        Slice s => {
+            validate_type(s.sub, l, ValidPos.Elem);
+            return;
+        },
+        Ref r => {
+            if r.pool >= 0 && core::Core::vardefs()[r.pool].ty >= 0 && !has_generics(r.sub) {
+                validate_pool(t);
+            }
+            validate_type(r.sub, l, ValidPos.Pointee);
+            if r.has_len && class_of(r.sub) == core::SizeClass.Root {
+                error_line(l, "root struct references must be plain references, not relative references");
+            }
+        },
+        _ => {},
+    }
+}
+
+fn grow_u8_array(l: core::Line) -> i64 {
+    let u8_t = core::at(core::Core::sc().int_types, 4);
+    return core::array_of(u8_t, core::ArrayKind.Grow, l, -1);
+}
+
+fn load_type(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint { return core::at(core::Core::sc().int_types, 3); }
+        },
+        _ => {},
+    }
+    if core::Core::types()[t].cq && !core::is_ref_or_slice(core::Core::types()[t]) {
+        return core::plain_of(t);
+    }
+    if core::is_rel_ref(core::Core::types()[t]) {
+        var sub = -1;
+        var optional = false;
+        match core::Core::types()[t].kind {
+            Ref r => { sub = r.sub; optional = r.optional; },
+            _ => {},
+        }
+        let line = core::Core::types()[t].line;
+        let cq = core::Core::types()[t].cq;
+        let r = core::ref_to(sub, line, optional);
+        if cq { return core::const_of(r); }
+        return r;
+    }
+    return t;
+}
+
+fn loaded_type_eq(t: i64, of: i64) -> bool {
+    let lt = load_type(t);
+    return type_eq(lt, of);
+}
+
+fn value_type(t: i64) -> i64 {
+    if core::is_rel_ref(core::Core::types()[t]) { return load_type(t); }
+    return t;
+}
+
+fn decl_type(t: i64, s: i64) -> i64 {
+    if core::is_rel_ref(core::Core::types()[t]) { return s; }
+    return value_type(s);
+}
+
+fn implicit_int(from: core::IntStorage, to: core::IntStorage) -> bool {
+    if from == core::IntStorage.Varint || to == core::IntStorage.Varint { return false; }
+    if from == to { return true; }
+    if core::int_bits(from) >= core::int_bits(to) { return false; }
+    if core::is_unsigned(to) { return core::is_unsigned(from); }
+    return true;
+}
+
+fn check_int_any(n: i64) -> core::Val {
+    let v = operand(n);
+    if !(v.ty >= 0 && core::is_int_t(core::Core::types()[v.ty])) {
+        let ts = if v.ty >= 0 { type_str(v.ty) } else { core::intern("an unresolved type") };
+        var m: u8[>..] = [];
+        format(m, f"an integer is expected here, got {core::text(ts)}");
+        error(n, m);
+    }
+    return v;
+}
+
+fn has_rel_ref_t(t: i64, inpool: bool) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return r.has_len && (inpool || r.pool < 0); },
+        Array a => { return has_rel_ref_t(a.sub, inpool); },
+        _ => { return any_field(t) { ft => has_rel_ref_t(ft, inpool) }; },
+    }
+    return false;
+}
+
+// Whether every break of n built its value where it was received.
+fn breaks_built_where_received(n: i64, result: i64) -> bool {
+    let breaks = core::Core::nodes()[n].breaks;
+    for i in 0..core::len(breaks) {
+        let b = core::at(breaks, i);
+        match core::Core::nodes()[b].kind {
+            Break bk => {
+                if bk.v >= 0 && !built_where_received(bk.v, result) { return false; }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+fn built_where_received(n: i64, result: i64) -> bool {
+    let et = core::Core::nodes()[n].expr_type;
+    if et >= 0 && is_void_type(et) { return true; }
+    match core::Core::nodes()[n].kind {
+        Block b => {
+            return b.tail < 0 || built_where_received(b.tail, result);
+        },
+        IfExpr i => {
+            return built_where_received(i.then_b, result) && (i.else_b < 0 || built_where_received(i.else_b, result));
+        },
+        MatchExpr m => {
+            for k in 0..core::len(m.arms) {
+                let body = core::Core::arms()[core::at(m.arms, k)].body;
+                if body >= 0 && !built_where_received(body, result) { return false; }
+            }
+            return true;
+        },
+        LoopExpr lp => { return breaks_built_where_received(n, result); },
+        EarlyBlock eb => {
+            let breaks_ok = breaks_built_where_received(n, result);
+            var tail_ok = true;
+            match core::Core::nodes()[eb.v].kind {
+                Block b => {
+                    if b.tail >= 0 { tail_ok = built_where_received(b.tail, result); }
+                },
+                _ => {},
+            }
+            return breaks_ok && tail_ok;
+        },
+        StructLit sl => { return true; },
+        ArrayLit al => { return true; },
+        Dot d => { return core::Core::nodes()[n].variant >= 0; },
+        Call c => {
+            let cii = core::Core::nodes()[n].call_info;
+            if cii >= 0 {
+                let ci = core::Core::callinfos()[cii];
+                if ci.builtin == core::kind_index(core::BuiltinKind.Default) { return true; }
+                if ci.fv_body >= 0 && result == 0 {
+                    var tail_node = ci.fv_body;
+                    match core::Core::nodes()[ci.fv_body].kind {
+                        Block b => {
+                            if b.tail >= 0 { tail_node = b.tail; }
+                        },
+                        _ => {},
+                    }
+                    return built_where_received(tail_node, 0);
+                }
+                if ci.builtin < 0 && result < core::len(ci.ret_types) && !core::is_ref_or_slice(core::Core::types()[core::at(ci.ret_types, result)]) {
+                    if core::len(ci.dispatch) == 0 {
+                        return user_spec(ci.spec_);
+                    }
+                    for k in 0..core::len(ci.dispatch) {
+                        if !user_spec(core::at(ci.dispatch, k)) { return false; }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// A spec whose function is not extern.
+fn user_spec(sp: i64) -> bool {
+    if sp < 0 { return false; }
+    return !core::Core::functions()[core::spec_at(sp).sf].is_extern;
+}
+
+// src: the Val's pool id, or -1.
+fn no_rel_ref_copy(n: i64, t: i64, result: i64, bind: i64, src: i64) {
+    if !tc::Tc::st().reachable || core::is_ref_or_slice(core::Core::types()[t]) || !has_rel_ref_t(t, false) || built_where_received(n, result) {
+        return;
+    }
+    var is_ident = false;
+    match core::Core::nodes()[n].kind {
+        Ident i => { is_ident = true; },
+        _ => {},
+    }
+    if is_ident && tc::Tc::st().retvalnode == n && allow_named_result(n, t) { return; }
+    let ts = type_str(t);
+    var refcall = false;
+    let cii = core::Core::nodes()[n].call_info;
+    if cii >= 0 {
+        let ci = core::Core::callinfos()[cii];
+        refcall = result < core::len(ci.ret_types) && core::is_plain_ref(core::Core::types()[core::at(ci.ret_types, result)]);
+    }
+    var path = false;
+    match core::Core::nodes()[n].kind {
+        Ident i => { path = true; },
+        Dot d => { path = true; },
+        Index x => { path = true; },
+        _ => {},
+    }
+    var msg: u8[>..] = [];
+    format(msg, f"copying a value of type {core::text(ts)}, which contains self-relative references, is not supported; construct it in place");
+    if bind >= 0 && src >= 0 {
+        let s = core::Core::vals()[src];
+        if (path && (s.lvalue || s.pointee)) || refcall {
+            match core::Core::nodes()[bind].kind {
+                VarDecl vd => {
+                    var names_str: u8[>..] = [];
+                    var first = true;
+                    for i in 0..core::len(vd.names) {
+                        if core::len(vd.inits) == 1 || (i < core::len(vd.inits) && core::at(vd.inits, i) == n) {
+                            if !first { format(names_str, ", "); }
+                            format(names_str, f"{core::text(core::at(vd.names, i))}");
+                            first = false;
+                        }
+                    }
+                    let kw = if vd.is_var { "var " } else { "let " };
+                    let es = expr_str(n);
+                    format(msg, f", or bind a reference to it with .=: {kw}{names_str} .= {core::text(es)}");
+                },
+                _ => {},
+            }
+        }
+    }
+    error(n, msg);
+}
+
+fn no_rel_ref_temp_read(base: i64, t: i64, member: i64) {
+    if !tc::Tc::st().reachable { return; }
+    match core::Core::nodes()[base].kind {
+        Ident i => { return; },
+        Dot d => { return; },
+        Index x => { return; },
+        _ => {},
+    }
+    if !has_rel_ref_t(member, false) || built_where_received(base, 0) { return; }
+    let ts = type_str(t);
+    var m: u8[>..] = [];
+    format(m, f"copying a value of type {core::text(ts)}, which contains self-relative references, is not supported: its links, read out of this copy, would be measured from the copy; read them where the value is stored");
+    error(base, m);
+}
+
+fn types_is_alnum(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+}
+
+// The text of line number ln (1-based) of source file, without its newline;
+// found is false past the end.
+fn source_line(file: i64, ln: i64) -> const u8[:], bool {
+    if file < 0 || file >= core::sources_len() { return "", false; }
+    let src = core::text(core::source_text(file));
+    var start = 0;
+    var k = 1;
+    var i = 0;
+    while i < src.len && k < ln {
+        if src[i] == '\n' { k += 1; start = i + 1; }
+        i += 1;
+    }
+    if k < ln { return "", false; }
+    var end = start;
+    while end < src.len && src[end] != '\n' { end += 1; }
+    if end > start && src[end - 1] == '\r' { end -= 1; }
+    if start >= src.len && k == ln && start > 0 && src[start - 1] != '\n' { return "", false; }
+    return src[start..end], true;
+}
+
+// Where the name written just before position l starts (`i64` in
+// `i64[0]`, `Mode.Off` in `Mode.Off[:]`); line 0 for none.
+fn name_start(l: core::Line) -> core::Line {
+    var none = l;
+    none.line = 0;
+    if l.line == 0 { return none; }
+    let text, found = source_line(l.file_idx, l.line);
+    if !found { return none; }
+    var i = core::byte_of_col(text, l.col);
+    if i < 0 { return none; }
+    // At the name itself, or at the `[` after it.
+    while i > 0 && i < text.len && (text[i] == '.' || text[i] == '[') && !types_is_alnum(text[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && (types_is_alnum(text[i - 1]) || text[i - 1] == '_' || text[i - 1] == '.') {
+        i -= 1;
+    }
+    var r = l;
+    r.col = core::col_of_byte(text, i);
+    return r;
+}

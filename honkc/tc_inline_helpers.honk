@@ -1,0 +1,364 @@
+// Helpers shared by the checker: depths, temporaries, reference roots,
+// outer variables and functions, narrowing, loop discovery, contents and
+// holders (honk0 typecheck/inline_helpers.rs; Val's methods are in
+// tc_inline_val.honk). BodyState.looppasses is the flat list of
+// tc_flow_loops.honk: seven ids per LoopPass.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+fn record_val(n: i64, v: core::Val) {
+    if !core::val_none(v) || v.holderset {
+        core::Core::vals().push(v);
+        core::map_set(core::TAG_TC_NODEVALS, n, 0, core::Core::vals().len - 1);
+    }
+}
+
+fn result_dest(spec: i64, index: i64) -> Dest {
+    var d = dest_default();
+    d.result = spec;
+    d.resultindex = index;
+    return d;
+}
+
+fn uninit_ok(t: i64) -> bool {
+    return class_of(t) == core::SizeClass.Fixed;
+}
+
+fn cur_depth() -> i64 {
+    return tc::Tc::scopes().len;
+}
+
+fn depth(v: i64) -> i64 {
+    if v < 0 { return 0; }
+    return core::Core::vardefs()[v].depth;
+}
+
+fn roots_of(v: i64) -> core::Roots {
+    var r = core::roots_default();
+    core::roots_set(r, v, true, -1, false);
+    return r;
+}
+
+fn temp_root() -> i64 {
+    let d = cur_depth() + 1;
+    let t = core::new_var_def(core::intern("<temporary>"), core::line_default());
+    core::Core::vardefs()[t].is_temp = true;
+    core::Core::vardefs()[t].depth = d;
+    return t;
+}
+
+fn is_temp(v: i64) -> bool {
+    return v >= 0 && core::Core::vardefs()[v].is_temp;
+}
+
+fn ref_root_of(vd: i64) -> i64 {
+    if core::Core::vardefs()[vd].ref_root_known {
+        return core::roots_root(core::Core::vardefs()[vd].ref_prov.roots);
+    }
+    return tc::Tc::st().temproot;
+}
+
+fn ref_roots_of(vd: i64) -> core::Roots {
+    if core::Core::vardefs()[vd].ref_root_known {
+        return core::Core::vardefs()[vd].ref_prov.roots;
+    }
+    var r = core::roots_default();
+    if unbound_is_bottom() {
+        core::roots_set_unknown(r);
+    } else {
+        core::roots_set(r, tc::Tc::st().temproot, false, -1, false);
+    }
+    return r;
+}
+
+fn shrunk_type(root: i64, bound: i64) -> i64 {
+    if bound >= 0 { return bound; }
+    let rt = core::Core::vardefs()[root].ty;
+    if rt >= 0 { return load_type(rt); }
+    if tc::Tc::st().shrunkclass == root { return tc::Tc::st().shrunkclasstype; }
+    return -1;
+}
+
+fn needs_cycle_stack(t: i64) -> bool {
+    if class_of(t) == core::SizeClass.Root {
+        return any_field(t) { ft => class_of(ft) != core::SizeClass.Fixed };
+    }
+    return class_of(t) != core::SizeClass.Fixed;
+}
+
+fn different_components(a: i64, within_a: bool, b: i64, within_b: bool) -> bool {
+    if a < 0 || b < 0 { return false; }
+    if !within_a || !within_b { return false; }
+    let ba = core::Core::vardefs()[a].component_base;
+    let bb = core::Core::vardefs()[b].component_base;
+    if ba < 0 || bb < 0 { return false; }
+    return core::Core::vardefs()[a].component_field != core::Core::vardefs()[b].component_field && type_eq(ba, bb);
+}
+
+fn projected_from(root0: i64, base: i64) -> bool {
+    if base < 0 { return false; }
+    var root = root0;
+    while root >= 0 {
+        if root == base { return true; }
+        root = core::Core::vardefs()[root].component_owner;
+    }
+    return false;
+}
+
+// f over the variables of the enclosing functions, innermost first, until
+// it answers true.
+fn for_outer_vars<F>(fi0: i64) -> bool {
+    var fi = fi0;
+    loop {
+        let decl_idx = tc::Tc::frames()[fi].decl;
+        if decl_idx >= 0 {
+            let vars = tc::Tc::declsites()[decl_idx].vars;
+            for i in 0..core::len(vars) {
+                if F(core::at(vars, i)) { return true; }
+            }
+            return false;
+        }
+        let p = tc::Tc::frames()[fi].lexframe;
+        if p < 0 { return false; }
+        let start = tc::Tc::frames()[p].varbase;
+        let end = tc::Tc::frames()[p + 1].varbase;
+        var i = end - 1;
+        while i >= start {
+            if F(tc::Tc::vars()[i]) { return true; }
+            i = i - 1;
+        }
+        fi = p;
+    }
+}
+
+// f over the local functions of the enclosing functions, innermost first,
+// until it answers true.
+fn for_outer_fns<F>(fi0: i64) -> bool {
+    var fi = fi0;
+    loop {
+        let decl_idx = tc::Tc::frames()[fi].decl;
+        if decl_idx >= 0 {
+            let fns = tc::Tc::declsites()[decl_idx].fns;
+            for k in 0..core::len(fns) {
+                if F(tc::Tc::outerfns()[core::at(fns, k)]) { return true; }
+            }
+            return false;
+        }
+        let p = tc::Tc::frames()[fi].lexframe;
+        if p < 0 { return false; }
+        let sb = tc::Tc::frames()[p].scopebase;
+        let se = tc::Tc::frames()[p + 1].scopebase;
+        let env = tc::Tc::frames()[p].lexspec;
+        var i = tc::Tc::localfns().len - 1;
+        while i >= 0 {
+            let lf = tc::Tc::localfns()[i];
+            if lf.a >= sb && lf.a < se {
+                let serial = tc::Tc::scopes()[lf.a].serial;
+                let o = OuterFn { sf: lf.b, env: env, scopeserial: serial, order: i };
+                if F(o) { return true; }
+            }
+            i = i - 1;
+        }
+        fi = p;
+    }
+}
+
+fn in_scope(v: i64, idx: i64) -> bool {
+    return idx >= 0 && idx < tc::Tc::vars().len && tc::Tc::vars()[idx] == v;
+}
+
+// f over the indices of the variables of the frames named by (fi, spec).
+fn each_named_var<F>(fi: i64, spec: i64) {
+    let named = named_frames(fi, spec);
+    for j in 0..core::len(named) {
+        let k = core::at(named, j);
+        let end = if k + 1 < tc::Tc::frames().len { tc::Tc::frames()[k + 1].varbase } else { tc::Tc::vars().len };
+        let start = tc::Tc::frames()[k].varbase;
+        for i in start..end { F(i); }
+    }
+}
+
+fn kill_narrow(vd: i64) {
+    core::Core::vardefs()[vd].narrowed = -1;
+}
+
+fn note_narrowed(vd: i64) {
+    if !core::Core::vardefs()[vd].is_global { return; }
+    let gidx = core::Core::vardefs()[vd].global_index;
+    // narrowedglobals is sorted by global_index: find the insertion point
+    // (the first entry past gidx) unless an entry has it already.
+    let n = tc::Tc::narrowedglobals().len;
+    var idx = n;
+    for i in 0..n {
+        let g = core::Core::vardefs()[tc::Tc::narrowedglobals()[i]].global_index;
+        if g == gidx { return; }
+        if g > gidx { idx = i; break; }
+    }
+    tc::Tc::narrowedglobals().push(vd);
+    var j = n;
+    while j > idx {
+        tc::Tc::narrowedglobals()[j] = tc::Tc::narrowedglobals()[j - 1];
+        j = j - 1;
+    }
+    tc::Tc::narrowedglobals()[idx] = vd;
+}
+
+fn set_narrowed(vd: i64, t: i64) {
+    note_narrowed(vd);
+    core::Core::vardefs()[vd].narrowed = t;
+}
+
+fn in_discovery() -> bool {
+    for i in 0..looppass_count() {
+        if !looppass_get(i).settled { return true; }
+    }
+    return false;
+}
+
+fn unbound_is_bottom() -> bool {
+    if !in_discovery() { return false; }
+    let n = looppass_count();
+    if n > 0 {
+        var lp = looppass_get(n - 1);
+        lp.sawunbound = true;
+        looppass_set(n - 1, lp);
+    }
+    return true;
+}
+
+fn verdict_deferred() -> bool {
+    if !in_discovery() { return false; }
+    for i in 0..looppass_count() {
+        var lp = looppass_get(i);
+        if !lp.settled {
+            lp.deferred = true;
+            looppass_set(i, lp);
+        }
+    }
+    return true;
+}
+
+// A looppasses list with `changed` set on every pass whose scope index is
+// at least d's... (d <= scopeidx && scopeidx >= floor).
+fn lps_mark_changed(l: core::List, d: i64, floor: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for j in 0..core::len(l) { core::Core::scratch().push(core::at(l, j)); }
+    var b = 0;
+    while b + 6 < core::len(l) {
+        let scopeidx = core::at(l, b);
+        if d <= scopeidx && scopeidx >= floor { core::Core::scratch()[mark + b + 4] = 1; }
+        b = b + 7;
+    }
+    return core::close(mark);
+}
+
+fn note_fact(vd: i64, floor: i64) {
+    let d = depth(vd);
+    for i in 0..looppass_count() {
+        var lp = looppass_get(i);
+        if d <= lp.scopeidx && lp.scopeidx >= floor {
+            lp.changed = true;
+            looppass_set(i, lp);
+        }
+    }
+    for i in 0..tc::Tc::outerbodies().len {
+        tc::Tc::outerbodies()[i].looppasses = lps_mark_changed(tc::Tc::outerbodies()[i].looppasses, d, floor);
+    }
+    for i in 0..tc::Tc::cyclerounds().len {
+        if d <= tc::Tc::cyclerounds()[i].scopebase && tc::Tc::cyclerounds()[i].scopebase >= floor {
+            tc::Tc::cyclerounds()[i].changed = true;
+        }
+    }
+}
+
+fn activation_floor(root: i64) -> i64 {
+    if !is_class_root(root) { return 0; }
+    var r = root;
+    while core::Core::vardefs()[r].component_owner >= 0 {
+        r = core::Core::vardefs()[r].component_owner;
+    }
+    var i = tc::Tc::frames().len - 1;
+    while i >= 0 {
+        let f = tc::Tc::frames()[i];
+        if !f.isfunval {
+            if f.spec_ >= 0 && core::contains(core::Core::fnspecs()[f.spec_].class_roots, r) {
+                return f.scopebase;
+            }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn live_event_base(holder: i64) -> i64 {
+    let d = depth(holder);
+    var i = looppass_count() - 1;
+    while i >= 0 {
+        let lp = looppass_get(i);
+        if d > lp.scopeidx { return lp.eventbase; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn carried_event(i: i64) -> bool {
+    for k in 0..looppass_count() {
+        let lp = looppass_get(k);
+        if lp.firstbase <= i && i < lp.eventbase { return true; }
+    }
+    return false;
+}
+
+fn contents_of(v: core::Val) -> core::Roots {
+    if v.holderset { return v.contents; }
+    if v.ty >= 0 && !core::is_ref_or_slice(core::Core::types()[v.ty]) && !holds_plain_ref(v.ty) {
+        return core::roots_default();
+    }
+    if v.ty < 0 || core::is_ref_or_slice(core::Core::types()[v.ty]) {
+        return v.prov.roots;
+    }
+    return bounds(v.prov.roots);
+}
+
+fn bounds(at: core::Roots) -> core::Roots {
+    var r = at;
+    core::roots_weaken(r);
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(r.alts) {
+        var a = core::roots_alt(r, i);
+        a.from_ = -1;
+        core::Core::scratch().push(core::new_alt(a));
+    }
+    r.alts = core::close(mark);
+    return r;
+}
+
+fn holder_source(at: core::Roots) -> i64 {
+    if core::roots_exact(at) && !is_temp(core::roots_alt(at, 0).root) {
+        return core::roots_alt(at, 0).root;
+    }
+    return -1;
+}
+
+fn held_at(at: core::Roots, keepfrom: bool) -> core::Roots {
+    let src = holder_source(at);
+    if src >= 0 {
+        let hh = core::Core::vardefs()[src].held_holder;
+        if hh >= 0 { return core::Core::vardefs()[hh].contents; }
+        let st = core::Core::vardefs()[src].ty;
+        if st >= 0 && !core::Core::vardefs()[src].is_global && !core::is_ref_or_slice(core::Core::types()[st]) {
+            return core::Core::vardefs()[src].contents;
+        }
+    }
+    if !keepfrom { return bounds(at); }
+    var r = at;
+    core::roots_weaken(r);
+    return r;
+}

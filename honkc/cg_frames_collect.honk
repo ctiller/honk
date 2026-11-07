@@ -1,0 +1,239 @@
+// Port of honk0 codegen/frames_specs.rs (part): collect_specs, the spec table.
+namespace cg;
+import .core;
+import .core_ast_display;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .core_ast_diag;
+import .core_ast_token;
+import .core_ast_types;
+import .core_ast_vec;
+import .core_ast_nodes;
+import .core_ast_names;
+import .clone_walk;
+import .clone_named;
+import .builtins;
+import .cg_state;
+import .cg_mod;
+import .cg_frames_specs;
+
+fn collect_specs() {
+    for sp in 0..core::Core::fnspecs().len {
+        if core::Core::fnspecs()[sp].live && core::Core::fnspecs()[sp].body >= 0 { cg::Cg::livespecs().push(sp); }
+    }
+    let nlive = cg::Cg::livespecs().len;
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let qn = core::Core::functions()[core::Core::fnspecs()[sp].sf].qname;
+        let c = core::map_get(core::TAG_CG_CS_NC, qn, 0);
+        core::map_set(core::TAG_CG_CS_NC, qn, 0, if c < 0 { 1 } else { c + 1 });
+    }
+    let mainsf = core::main_function();
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let sf = core::Core::fnspecs()[sp].sf;
+        let needs = core::Core::fnspecs()[sp].needs;
+        let rets = core::Core::fnspecs()[sp].rets;
+        let decl = core::Core::functions()[sf];
+        var base = sanitize_ns(core::text(decl.ns), core::text(decl.name));
+        if core::map_get(core::TAG_CG_CS_NC, decl.qname, 0) > 1 { base = str_of(f"{str_text(base)}_{sp}"); }
+        let located = core::stdlib_file(decl.line.file_idx) && !decl.is_export && sf != mainsf;
+        var cret = -1;
+        for k in 0..core::len(rets) {
+            if cret < 0 && is_sf(core::at(rets, k)) { cret = k; }
+        }
+        for k in 0..core::len(needs) {
+            let t = core::at(needs, k);
+            counted_insert(core::TAG_CG_FROMIDS, t, 0, counted_len(core::TAG_CG_FROMIDS) + 1);
+        }
+        let cname = unique(str_text(base));
+        var s = specinfo_default();
+        s.cname = cname;
+        s.hasrf = core::len(core::Core::fnspecs()[sp].needs) != 0;
+        s.located = located;
+        s.cret = cret;
+        sinfo_set(sp, s);
+    }
+    // callees, in order: (spec, callee, call node or -1)
+    var csp: i64[>..] = [];
+    var ck: i64[>..] = [];
+    var ce: i64[>..] = [];
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let namedtypes = fresh_set();
+        var needssp = has_stk(sp);
+        var readsalltops = false;
+        var stk: i64[>..] = [];
+        let body = core::Core::fnspecs()[sp].body;
+        if body >= 0 { stk.push(body); }
+        while stk.len > 0 {
+            let n = stk[stk.len - 1];
+            stk.resize(stk.len - 1);
+            clone::node_named_arrays(n, namedtypes) { a, length => if length { sinfo_add_global_of(sp, a); } };
+            let v = ident_vdef(n);
+            if v >= 0 {
+                let vd = core::Core::vardefs()[v];
+                let fat = is_fat(vd);
+                if vd.owner_spec != sp && !vd.is_global && !core::map_has(core::TAG_CG_CS_SEEN, sp, v) {
+                    core::map_set(core::TAG_CG_CS_SEEN, sp, v, 1);
+                    var s = cg::Cg::sinfos()[sinfo_ix(sp)];
+                    s.freevars = core::push(s.freevars, v);
+                    cg::Cg::sinfos()[sinfo_ix(sp)] = s;
+                }
+                if fat { sinfo_add_global_of(sp, v); }
+            }
+            let et = core::Core::nodes()[n].expr_type;
+            if et >= 0 {
+                var skip = false;
+                match core::Core::types()[et].kind {
+                    Void => { skip = true; },
+                    Fn f => { skip = true; },
+                    Generic g => { skip = true; },
+                    _ => {},
+                }
+                if !skip && needs_stack(et) { needssp = true; }
+            }
+            match core::Core::nodes()[n].kind {
+                ArrayLit a => {
+                    if et >= 0 {
+                        match core::Core::types()[et].kind {
+                            Slice sl => {
+                                if is_fix(sl.sub) {
+                                    let fs = fixed_size(sl.sub);
+                                    if lit_count(n) > NATIVE_VALUE_LIMIT / (if fs > 1 { fs } else { 1 }) { needssp = true; }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                MatchExpr m => {
+                    for k in 0..core::len(m.arms) {
+                        let arm = core::Core::arms()[core::at(m.arms, k)];
+                        if arm.binder >= 0 {
+                            let bt = core::Core::vardefs()[arm.binder].ty;
+                            if bt >= 0 && needs_stack(bt) { needssp = true; }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let from = adt_from(n);
+            if from >= 0 && needs_stack(from) { needssp = true; }
+            let cix = core::Core::nodes()[n].call_info;
+            if cix >= 0 {
+                let ci = core::Core::callinfos()[cix];
+                if ci.spec_ >= 0 {
+                    let f = core::Core::functions()[core::Core::fnspecs()[ci.spec_].sf];
+                    if f.is_extern && f.reads_all_tops { readsalltops = true; }
+                }
+                let e = if core::len(ci.fv_remap) != 0 { n } else { -1 };
+                var cs: i64[>..] = [];
+                ci_callees(ci, cs);
+                for j in 0..cs.len {
+                    let k = cs[j];
+                    let ext = k != sp && sinfo_has(k);
+                    let ok = k != ci.spec_ || ci.builtin < 0;
+                    if ext && ok && !core::map_has(core::TAG_CG_CS_SEENCALLS, sp, k * 4294967296 + e + 1) {
+                        core::map_set(core::TAG_CG_CS_SEENCALLS, sp, k * 4294967296 + e + 1, 1);
+                        csp.push(sp);
+                        ck.push(k);
+                        ce.push(e);
+                    }
+                }
+                var is_fmt = false;
+                if ci.builtin >= 0 {
+                    let bk = core::builtin_by_kind(ci.builtin).kind;
+                    if bk == core::BuiltinKind.Print || bk == core::BuiltinKind.ThreadSpawn || bk == core::BuiltinKind.ThreadSpawnContained {
+                        needssp = true;
+                    }
+                    is_fmt = bk == core::BuiltinKind.Format;
+                }
+                for k in 0..core::len(ci.ret_types) {
+                    if needs_stack(core::at(ci.ret_types, k)) { needssp = true; }
+                }
+                if is_fmt {
+                    let an = core::arg_nodes(n);
+                    if core::len(an) > 0 && core::Core::nodes()[core::at(an, 0)].expr_type >= 0 {
+                        var recv = core::Core::nodes()[core::at(an, 0)].expr_type;
+                        match core::Core::types()[recv].kind {
+                            Ref r => { recv = r.sub; },
+                            _ => {},
+                        }
+                        if core::type_is_array_kind(core::Core::types()[recv], core::ArrayKind.Limited) {
+                            for k in 1..core::len(an) {
+                                let a = core::at(an, k);
+                                let ctx = fmt_context(n, a);
+                                let aty = core::Core::nodes()[a].expr_type;
+                                if !simple_text(ctx, aty) { needssp = true; }
+                            }
+                        }
+                    }
+                }
+                if core::len(ci.dispatch) != 0 {
+                    let pos = if ci.dispatch_arg > 0 { ci.dispatch_arg } else { 0 };
+                    let nparams = core::len(core::Core::fnspecs()[core::at(ci.dispatch, 0)].params);
+                    let an = call_arg_nodes(n, nparams);
+                    if pos < core::len(an) && core::Core::nodes()[core::at(an, pos)].expr_type >= 0 {
+                        var st = core::Core::nodes()[core::at(an, pos)].expr_type;
+                        match core::Core::types()[st].kind {
+                            Ref r => { st = r.sub; },
+                            _ => {},
+                        }
+                        var varmode = false;
+                        match core::Core::types()[st].kind {
+                            Enum en => { varmode = en.varmode; },
+                            _ => {},
+                        }
+                        if varmode {
+                            for k in 0..core::len(ci.dispatch) {
+                                let d = core::at(ci.dispatch, k);
+                                if !fs_is_ref(core::at(core::Core::fnspecs()[d].arg_types, pos)) { needssp = true; }
+                            }
+                        }
+                    }
+                }
+            }
+            clone::run_children(n) { c => stk.push(c); };
+        }
+        var s = cg::Cg::sinfos()[sinfo_ix(sp)];
+        if needssp { s.needssp = true; }
+        if readsalltops { s.readsalltops = true; }
+        cg::Cg::sinfos()[sinfo_ix(sp)] = s;
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0..nlive {
+            let sp = cg::Cg::livespecs()[i];
+            for q in 0..csp.len {
+                if csp[q] != sp { continue; }
+                let callee = ck[q];
+                let call_n = ce[q];
+                let ki = sinfo_of(callee);
+                for k in 0..core::len(ki.freevars) {
+                    let v = fv_remap_of(call_n, core::at(ki.freevars, k));
+                    var s = sinfo_of(sp);
+                    if core::Core::vardefs()[v].owner_spec != sp && !core::contains(s.freevars, v) {
+                        s.freevars = core::push(s.freevars, v);
+                        cg::Cg::sinfos()[sinfo_ix(sp)] = s;
+                        changed = true;
+                    }
+                }
+                for k in 0..core::len(ki.globals) {
+                    if sinfo_add_global_of(sp, core::at(ki.globals, k)) { changed = true; }
+                }
+                var s = sinfo_of(sp);
+                if !s.needssp && ki.needssp { changed = true; }
+                if ki.needssp { s.needssp = true; }
+                if !s.readsalltops && ki.readsalltops { changed = true; }
+                if ki.readsalltops { s.readsalltops = true; }
+                cg::Cg::sinfos()[sinfo_ix(sp)] = s;
+            }
+        }
+    }
+}

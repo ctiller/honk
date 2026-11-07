@@ -1,0 +1,328 @@
+// Port of honk0 crates/honk0/src/bce/nodes_mark_expr.rs, first half: term
+// constructors, bce_mark (the marking pass over a body), and the walk
+// dispatcher with the expression walks. walk_call is in bce_nodes_call.honk.
+//
+// Recursion (7.8): walk and its callees are one cycle, so no growable local
+// lives across a call into it; the lists a walk gathers go on core scratch.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .builtins;
+import .clone_walk;
+import .core_ast_types;
+import .bce_sets;
+import .bce_state;
+
+fn zterm(off: i64) -> Term { return Term { ok: true, b: base_default(), off: off }; }
+fn zterm_b(b: Base) -> Term { return Term { ok: true, b: b, off: 0 }; }
+
+fn adm_term(n: i64) -> Term {
+    let t = term_of(n);
+    if cmp_admissible(t) { return t; }
+    return term_default();
+}
+
+// matches!(types[t].kind, PrimInt(s)) with s not U64/Varint.
+fn is_machine_int(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v != core::IntStorage.U64 && p.v != core::IntStorage.Varint; },
+        _ => { return false; },
+    }
+}
+
+fn is_arr(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    match core::Core::types()[ty].kind { Array a => { return true; }, _ => { return false; } }
+}
+
+fn is_slice(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    match core::Core::types()[ty].kind { Slice s => { return true; }, _ => { return false; } }
+}
+
+fn ref_sub(ty: i64) -> i64 {
+    if ty < 0 { return -1; }
+    match core::Core::types()[ty].kind { Ref r => { return r.sub; }, _ => { return -1; } }
+}
+
+fn is_ref_type(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    match core::Core::types()[ty].kind { Ref r => { return true; }, _ => { return false; } }
+}
+
+fn slice_len_term(lot: Term, hit: Term) -> Term {
+    if !lot.ok || !hit.ok { return term_default(); }
+    if base_eq(lot.b, hit.b) { return zterm(sat_sub(hit.off, lot.off)); }
+    if lot.b.kind == BaseKind.Zero && lot.off == 0 { return hit; }
+    return term_default();
+}
+
+// The nodes a call passes: the method receiver first, then the arguments.
+fn arg_nodes(call: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    match core::Core::nodes()[call].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => { core::Core::scratch().push(d.obj); },
+                _ => {},
+            }
+            for i in 0..core::len(c.args) { core::Core::scratch().push(core::at(c.args, i)); }
+        },
+        _ => {},
+    }
+    return core::close(mark);
+}
+
+fn wk_set(v: i64, which: i64) {
+    let i = wkinds_entry(v);
+    if which == 0 { bce::Bc::wkind_v()[i].setw = true; }
+    else if which == 1 { bce::Bc::wkind_v()[i].inc = true; }
+    else { bce::Bc::wkind_v()[i].dec = true; }
+}
+
+fn mark_inline_block(spec: i64, body: i64) {
+    let cr = core::Core::fnspecs()[spec].class_roots;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(cr) {
+        let r = core::at(cr, i);
+        if r >= 0 { core::Core::scratch().push(r); }
+    }
+    let roots = core::close(mark);
+    let locals = om_new();
+    inline_decls(body, locals);
+    bce::Bc::inl_locals().push(core::Pair { a: core::list_pair(roots), b: locals });
+}
+
+fn mark_assign(n: i64, op: core::TType, lhs: i64, rhs: i64) {
+    var lhs_ident = false;
+    match core::Core::nodes()[lhs].kind { Ident x => { lhs_ident = true; }, _ => {} }
+    let v = core::Core::nodes()[lhs].vdef;
+    let pointee = core::Core::nodes()[n].pointee;
+    if !(lhs_ident && !pointee && v >= 0) { return; }
+    var is_lit = false;
+    var lit_val = 0;
+    var lit_uns = false;
+    match core::Core::nodes()[rhs].kind {
+        IntLit l => { is_lit = true; lit_val = l.val; lit_uns = l.is_uns; },
+        _ => {},
+    }
+    let compound = op == core::TType.PlusEq || op == core::TType.MinusEq;
+    if op == core::TType.Assign {
+        wk_set(v, 0);
+    } else if compound && is_lit && !lit_uns && small_off(lit_val) {
+        let c = if op == core::TType.PlusEq { lit_val } else { -lit_val };
+        if c >= 0 { wk_set(v, 1); } else { wk_set(v, 2); }
+    } else if is_unit_step(n, v) {
+        wk_set(v, 1);
+    } else if compound && !writes_var(rhs, v) {
+        wk_set(v, 0);
+    } else {
+        om_add(core::TAG_BCE_WBAD, v);
+    }
+}
+
+fn bce_mark(n: i64) {
+    var is_ident = false;
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            is_ident = true;
+            let v = core::Core::nodes()[n].vdef;
+            if v >= 0 { note_var(v); }
+        },
+        InlineBlock ib => { mark_inline_block(ib.spec_, ib.body); },
+        Unary u => {
+            if u.op == core::TType.BitAnd { mark_addr(u.expr); }
+        },
+        Dot d => {
+            if core::Core::nodes()[n].member == core::kind_index(core::BuiltinKind.Len) { note_place(d.obj); }
+        },
+        Index x => {
+            note_place(x.obj);
+            note_rel(x.obj, x.idx);
+        },
+        SliceExpr s => {
+            note_place(s.obj);
+            if s.lo >= 0 { note_rel(s.obj, s.lo); }
+            if s.hi >= 0 { note_rel(s.obj, s.hi); }
+        },
+        Call c => {
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 {
+                let fvp = core::Core::callinfos()[ci].fv_params;
+                for i in 0..core::len(fvp) { om_add(core::TAG_BCE_OWN_VARS, core::at(fvp, i)); }
+            }
+        },
+        MatchExpr m => {
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                if arm.pat >= 0 && core::Core::patterns()[arm.pat].by_ref { mark_addr(m.scrutinee); }
+                if arm.binder >= 0 {
+                    note_var(arm.binder);
+                    om_add(core::TAG_BCE_OWN_VARS, arm.binder);
+                }
+            }
+        },
+        ForLoop f => {
+            let iter_kind = core::Core::nodes()[n].iter_kind;
+            let vdef = core::Core::nodes()[n].vdef;
+            let idx_def = core::Core::nodes()[n].idx_def;
+            if (iter_kind == 2 || iter_kind == 3) && vdef >= 0 && !core::Core::vardefs()[vdef].copy_bind {
+                mark_addr(f.iter);
+            }
+            if vdef >= 0 {
+                note_var(vdef);
+                om_add(core::TAG_BCE_OWN_VARS, vdef);
+            }
+            if idx_def >= 0 {
+                note_var(idx_def);
+                om_add(core::TAG_BCE_OWN_VARS, idx_def);
+            }
+        },
+        VarDecl vd => {
+            let defs = core::Core::nodes()[n].defs;
+            let nd = core::len(defs);
+            for i in 0..nd {
+                note_var(core::at(defs, i));
+                om_add(core::TAG_BCE_OWN_VARS, core::at(defs, i));
+            }
+            if nd == 1 && core::len(vd.inits) == 1 {
+                om_add(core::TAG_BCE_WDECL, core::at(defs, 0));
+                alias_inlined_ref(n, core::at(defs, 0));
+            } else {
+                for i in 0..nd { om_add(core::TAG_BCE_WBAD, core::at(defs, i)); }
+            }
+        },
+        Assign a => { mark_assign(n, a.op, a.lhs, a.rhs); },
+        IncDec d => {
+            let lhs = d.lhs;
+            var lhs_ident = false;
+            match core::Core::nodes()[lhs].kind { Ident x => { lhs_ident = true; }, _ => {} }
+            let v = core::Core::nodes()[lhs].vdef;
+            if lhs_ident && v >= 0 {
+                if !is_ref_type(core::Core::vardefs()[v].ty) {
+                    if d.op == core::TType.Inc { wk_set(v, 1); } else { wk_set(v, 2); }
+                }
+            }
+        },
+        _ => {},
+    }
+    if !is_ident {
+        clone::run_children(n) { ch => bce_mark(ch); };
+    }
+}
+
+fn walk(n: i64) -> bool { return bce_walk(n); }
+
+fn bce_walk(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident x => { return true; },
+        Unary u => { walk(u.expr); return true; },
+        Binary b => { return walk_binary(n, b.op, b.lhs, b.rhs); },
+        AsCast a => { return walk_as_cast(n, a.expr, a.ty); },
+        Dot d => { walk(d.obj); return true; },
+        Index x => { return walk_index(n, x.obj, x.idx); },
+        SliceExpr s => { return walk_slice_expr(n); },
+        Call c => { return walk_call(n); },
+        FunVal f => { return true; },
+        Block b => { return walk_block(n); },
+        InlineBlock i => { return walk_inline_block(n); },
+        EarlyBlock e => { return walk_early_block(n); },
+        IfExpr i => { return walk_if_expr(n); },
+        MatchExpr m => { return walk_match_expr(n); },
+        While w => { return walk_while(n); },
+        LoopExpr l => { return walk_loop_expr(n); },
+        ForLoop f => { return walk_for_loop(n); },
+        VarDecl v => { return walk_var_decl(n); },
+        Assign a => { return walk_assign(n); },
+        IncDec i => { return walk_inc_dec(n); },
+        Return r => { return walk_return(n); },
+        Break b => { return walk_break(n); },
+        Continue => { return false; },
+        Defer d => { return walk_defer(n); },
+        _ => {},
+    }
+    var fell = true;
+    clone::children(n) { ch => if fell { fell = walk(ch); } };
+    return true;
+}
+
+fn walk_binary(n: i64, op: core::TType, left: i64, right: i64) -> bool {
+    if (op == core::TType.AndAnd || op == core::TType.OrOr) && bce::Bc::st().mode != Mode.Kills {
+        walk(left);
+        let after = bce::Bc::st().flow;
+        if bce::Bc::st().mode == Mode.Judge && !bce::Bc::st().probing { probe_right(n); }
+        if !bce::Bc::st().probing && !has_kill_effects(left) { cond_facts(left, op == core::TType.AndAnd); }
+        walk(right);
+        let cur_flow = bce::Bc::st().flow;
+        bce::Bc::st().flow = flow_default();
+        bce::Bc::st().flow = meet(after, cur_flow, false, phi_default());
+        return true;
+    }
+    walk(left);
+    let start_gen = bce::Bc::st().next_gen;
+    walk(right);
+    if bce::Bc::st().mode != Mode.Kills && bce::Bc::st().next_gen != start_gen {
+        om_add(core::TAG_BCE_EFFECTFUL_TERMS, n);
+    }
+    if op == core::TType.Div || op == core::TType.Mod || op == core::TType.Shr { judge_unsigned(n); }
+    return true;
+}
+
+fn walk_as_cast(n: i64, expr: i64, ty: i64) -> bool {
+    walk(expr);
+    var to_type = core::Core::nodes()[n].to_type;
+    if to_type < 0 { to_type = ty; }
+    if core::Core::types()[to_type].ix >= 0 { judge_index_cast(n); }
+    return true;
+}
+
+fn walk_index(n: i64, obj: i64, idx: i64) -> bool {
+    walk(obj);
+    var lent = term_default();
+    if bce::Bc::st().mode != Mode.Kills { lent = len_term_of(obj); }
+    walk(idx);
+    if lent.b.kind == BaseKind.Len && !base_eq(lent.b, len_base(lent.b.id)) { lent = term_default(); }
+    judge_index(n, lent);
+    return true;
+}
+
+fn walk_slice_expr(n: i64) -> bool {
+    var obj = -1;
+    var lo = -1;
+    var hi = -1;
+    var lo_from_end = false;
+    var hi_from_end = false;
+    match core::Core::nodes()[n].kind {
+        SliceExpr s => { obj = s.obj; lo = s.lo; hi = s.hi; lo_from_end = s.lo_from_end; hi_from_end = s.hi_from_end; },
+        _ => { return true; },
+    }
+    let kills = bce::Bc::st().mode == Mode.Kills;
+    walk(obj);
+    var lent = term_default();
+    if !kills { lent = len_term_of(obj); }
+    om_del(core::TAG_BCE_DERIVED, n);
+    if lo >= 0 { walk(lo); }
+    var lot = term_default();
+    if !kills { lot = slice_bound(lo, lo_from_end, lent, zterm(0)); }
+    let start_gen = bce::Bc::st().next_gen;
+    if hi >= 0 { walk(hi); }
+    var hit = term_default();
+    if !kills { hit = slice_bound(hi, hi_from_end, lent, lent); }
+    if bce::Bc::st().next_gen != start_gen { lot = term_default(); }
+    var slicelen = term_default();
+    if !kills { slicelen = slice_len_term(lot, hit); }
+    if bce::Bc::st().mode == Mode.Judge { judge_slice(n, lent, lot, hit); }
+    if !kills {
+        checked_facts(lot, term_default(), 0);
+        checked_facts(hit, lent, 0);
+        if lot.ok && hit.ok { add_fact_b(lot.b, hit.b, sat_sub(hit.off, lot.off)); }
+        derived_insert(n, slicelen, bce::Bc::st().next_gen);
+    }
+    return true;
+}

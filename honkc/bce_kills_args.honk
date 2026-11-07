@@ -1,0 +1,290 @@
+// Port of honk0 crates/honk0/src/bce/kills_effects.rs, second half: what a
+// type can hold, the kills an argument takes, and a call's effects.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .core_ast_types;
+import .bce_sets;
+import .bce_state;
+
+// Whether the enum instance's variant field types hold lengths/refs
+// (an unknown instance does).
+fn enum_inst_holds(inst: i64, refs: bool, lens: bool, depth: i64) -> bool {
+    if inst < 0 { return true; }
+    let vf = core::Core::enuminsts()[inst].vftypes;
+    for i in 0..core::len(vf) {
+        let inner = core::pair_list(core::at(vf, i));
+        for j in 0..core::len(inner) {
+            if holds_len(core::at(inner, j), refs, lens, depth + 1) { return true; }
+        }
+    }
+    return false;
+}
+
+// holds_len: a type (-1 is unknown) that may hold a length (a slice, a
+// non-fixed array) and/or a reference.
+fn holds_len(t: i64, refs: bool, lens: bool, depth: i64) -> bool {
+    if t < 0 { return true; }
+    if depth > 32 { return true; }
+    match core::Core::types()[t].kind {
+        Slice s => { return lens; },
+        Ref r => { return refs; },
+        Array a => {
+            if lens && a.akind != core::ArrayKind.Fixed { return true; }
+            return holds_len(a.sub, refs, lens, depth + 1);
+        },
+        Struct s => {
+            if s.inst >= 0 {
+                let ft = core::Core::structinsts()[s.inst].ftypes;
+                for i in 0..core::len(ft) {
+                    if holds_len(core::at(ft, i), refs, lens, depth + 1) { return true; }
+                }
+                return false;
+            }
+            let fl = core::Core::structs()[s.st].fields;
+            for i in 0..core::len(fl) {
+                if holds_len(core::Core::fields()[core::at(fl, i)].ty, refs, lens, depth + 1) { return true; }
+            }
+            return false;
+        },
+        Enum e => { return enum_inst_holds(e.inst, refs, lens, depth); },
+        Variant vt => {
+            var inst = -1;
+            match core::Core::types()[vt.adt].kind {
+                Enum e => { inst = e.inst; },
+                _ => {},
+            }
+            return enum_inst_holds(inst, refs, lens, depth);
+        },
+        Generic g => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn holds_ref(t: i64) -> bool { return holds_len(t, true, false, 0); }
+
+fn arg_slot(a: i64, lv: i64) -> UltKind, i64 {
+    let vd = core::Core::nodes()[lv].vdef;
+    if vd >= 0 { return ult_of_w(vd, true); }
+    if lv != a {
+        let et = core::Core::nodes()[lv].expr_type;
+        if et >= 0 {
+            match core::Core::types()[et].kind {
+                Slice s => { return chain_ult(lv, true); },
+                _ => {},
+            }
+        }
+    }
+    return UltKind.Opaque, -1;
+}
+
+fn kill_slice_arg(a: i64, lv: i64) -> bool {
+    let t = core::Core::nodes()[a].expr_type;
+    var st = t;
+    if is_slice_ref(t) {
+        st = -1;
+        if t >= 0 { st = core::type_ref_sub(core::Core::types()[t]); }
+    }
+    var sub = -1;
+    if st >= 0 {
+        match core::Core::types()[st].kind {
+            Slice s => { sub = s.sub; },
+            _ => {},
+        }
+    }
+    if sub < 0 { return false; }
+    if st != t {
+        let k, u = arg_slot(a, lv);
+        slot_write_kill(k, u);
+    }
+    let lens = holds_len(sub, false, true, 0);
+    let refs = holds_ref(sub);
+    if lens || refs {
+        let k, u = chain_ult(lv, false);
+        if lens { element_write_kill(k, u); }
+        if refs { ref_slot_write_kill(k, u, -1); }
+    }
+    return true;
+}
+
+fn unwrap_ref_arg(a: i64) -> i64 {
+    match core::Core::nodes()[a].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd { return u.expr; }
+        },
+        _ => {},
+    }
+    return a;
+}
+
+fn kill_arg_storage(a: i64) {
+    let lv = unwrap_ref_arg(a);
+    if !is_slice_expr_node(lv) && kill_slice_arg(a, lv) { return; }
+    let t = arg_target(a);
+    note_storage(t);
+    let et = core::Core::nodes()[lv].expr_type;
+    var at_ = -1;
+    if et >= 0 {
+        at_ = core::type_ref_sub(core::Core::types()[et]);
+        if at_ < 0 { at_ = et; }
+    }
+    var sub = -1;
+    if at_ >= 0 {
+        match core::Core::types()[at_].kind {
+            Array ar => { sub = ar.sub; },
+            _ => {},
+        }
+    }
+    var only = -1;
+    if sub >= 0 && !holds_len(sub, true, true, 0) { only = at_; }
+    match t.kind {
+        Own, Var => {
+            var pid = -1;
+            if !is_slice_expr_node(lv) { pid = place_of(lv); }
+            if pid >= 0 {
+                kill_place_write(pid, only);
+            } else {
+                storage_write_kill(UltKind.Owned, t.v, t.v, only);
+            }
+        },
+        Class => {
+            if t.v >= 0 { kill_class_write(t.v, only); }
+        },
+        _ => { storage_write_kill(UltKind.Opaque, -1, -1, only); },
+    }
+}
+
+fn kill_int_var(uv: i64) {
+    note_int(owner_target(uv));
+    if bce::Bc::st().mode == Mode.Record {
+        let c = cand_of(uv);
+        if c >= 0 {
+            bce::Bc::cand_v()[c].ge0 = false;
+            bce::Bc::cand_v()[c].le = core::empty();
+        }
+    }
+    bump_var(uv, true);
+}
+
+fn kill_arg_int(a: i64) {
+    let lv = unwrap_ref_arg(a);
+    let v = core::Core::nodes()[lv].vdef;
+    if v >= 0 {
+        if int_base_var(v) {
+            kill_int_var(v);
+            return;
+        }
+        if !is_ref_type(core::Core::vardefs()[v].ty) { return; }
+        let k, u = ult_of_w(v, false);
+        if k == UltKind.Owned {
+            if u >= 0 && int_base_var(u) { kill_int_var(u); }
+            return;
+        }
+        note_int(ult_target(k, u));
+        kill_reachable_ints();
+        return;
+    }
+    let t = expr_target(lv, false);
+    if t.kind == TargetKind.Opaque || t.kind == TargetKind.Class {
+        note_int(t);
+        kill_reachable_ints();
+    }
+}
+
+// Whether any index of the set o is out of the argument list.
+fn bad_params(o: i64, an: core::List) -> bool {
+    let ps = om_sorted(o);
+    for i in 0..core::len(ps) {
+        let j = core::at(ps, i);
+        if j < 0 || j >= core::len(an) { return true; }
+    }
+    return false;
+}
+
+fn apply_effects(e: Effects, an: core::List) {
+    if e.opaque || bad_params(e.params, an) {
+        kill_by_call();
+        return;
+    }
+    let ps = om_sorted(e.params);
+    for i in 0..core::len(ps) { kill_arg_storage(core::at(an, core::at(ps, i))); }
+    let vs = om_sorted(e.vars);
+    for i in 0..core::len(vs) {
+        let v = core::at(vs, i);
+        storage_write_kill(UltKind.Owned, v, v, -1);
+    }
+    if e.int_opaque || bad_params(e.int_params, an) {
+        opaque_int_write_kill();
+        return;
+    }
+    let ips = om_sorted(e.int_params);
+    for i in 0..core::len(ips) { kill_arg_int(core::at(an, core::at(ips, i))); }
+    let ivs = om_sorted(e.int_vars);
+    for i in 0..core::len(ivs) {
+        let v = core::at(ivs, i);
+        note_int(owner_target(v));
+        bump_var(v, true);
+    }
+}
+
+// The set s with each variable replaced by what the first matching pair of
+// fv_remap maps it to.
+fn remap_set(s: i64, remap: core::List) -> i64 {
+    let ks = om_sorted(s);
+    let r = om_new();
+    for i in 0..core::len(ks) {
+        let v = core::at(ks, i);
+        var m = v;
+        var found = false;
+        for j in 0..core::len(remap) {
+            let p = core::at(remap, j);
+            if !found && pair_a(p) == v {
+                m = pair_b(p);
+                found = true;
+            }
+        }
+        om_add(r, m);
+    }
+    return r;
+}
+
+fn call_kills(c: i64) {
+    var e = effects_default();
+    var known = false;
+    let ci = core::Core::nodes()[c].call_info;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        known = info.spec_ >= 0 || core::len(info.dispatch) > 0;
+        if info.spec_ >= 0 {
+            let eff, has = effects_lookup(info.spec_);
+            if has { effects_merge(e, eff); } else { known = false; }
+        }
+        for i in 0..core::len(info.dispatch) {
+            let eff, has = effects_lookup(core::at(info.dispatch, i));
+            if has { effects_merge(e, eff); } else { known = false; }
+        }
+        if core::len(info.fv_remap) > 0 {
+            e.vars = remap_set(e.vars, info.fv_remap);
+            e.int_vars = remap_set(e.int_vars, info.fv_remap);
+        }
+    }
+    if !known {
+        kill_by_call();
+        return;
+    }
+    let mark = core::Core::scratch().len;
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            for i in 0..core::len(k.args) { core::Core::scratch().push(core::at(k.args, i)); }
+            if k.trailing >= 0 { core::Core::scratch().push(k.trailing); }
+        },
+        _ => {},
+    }
+    let an = core::close(mark);
+    apply_effects(e, an);
+}

@@ -1,0 +1,270 @@
+// Port of honk0 crates/honk0/src/codegen/types_verify_eq.rs, the first half:
+// the C code that verifies a byte image (`verify_fn`'s walk). The buffer `b`
+// is a run of Strs on Cg::scratch() from the caller's mark (`bw`); a `&str`
+// of generated code is a Str. (The defaults and equality half is
+// honkc/cg_types_eq.honk.)
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .core_ast;
+import .core_ast_ints;
+import .core_ast_names;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+import .cg_types_ct_size;
+
+// The check for a relative reference at q, with offset `off`, into `elem`.
+fn emit_verify_link(rt: i64, elem: i64, q: i64, off: i64) {
+    let v = v_tmp();
+    var pt: i64 = -1;
+    var optional = false;
+    match core::Core::types()[rt].kind {
+        Ref r => { pt = r.sub; optional = r.optional; },
+        _ => { abort("emit_verify_link: not a ref"); },
+    }
+    var variant = false;
+    match core::Core::types()[pt].kind {
+        Variant pv => {
+            match core::Core::types()[elem].kind {
+                Enum ee => { variant = true; },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var skip: i64 = 0;
+    var vi: i64 = 0;
+    var ts = core::IntStorage.U8;
+    if variant {
+        let en = core::Core::enuminsts()[ei_var(pt)].en;
+        match core::Core::types()[pt].kind {
+            Variant pv => {
+                if pv.variant < 0 { abort("resolved variant"); }
+                vi = pv.variant;
+            },
+            _ => {},
+        }
+        ts = tag_store(en);
+        skip = int_size(ts);
+    }
+    var g: i64 = 0;
+    if optional { g = str_of(f"if ({str_text(off)} != 0) "); }
+    var sk: i64 = 0;
+    if skip != 0 { sk = str_of(f" - {skip}"); }
+    var s_ck: i64 = 0;
+    if is_fix(elem) {
+        var fs = fixed_size(elem);
+        if fs < 1 { fs = 1; }
+        s_ck = str_of(f"{str_text(v)} % {fs}");
+    } else {
+        s_ck = str_of(f"!GS_BM_GET(bm, {str_text(v)})");
+    }
+    var v_ck: i64 = 0;
+    if variant {
+        let ic = int_ct(ts, true);
+        v_ck = str_of(f" if (n - {str_text(v)} < {skip} || *(const {str_text(ic)} *)(p + {str_text(v)}) != {vi}) return -1;");
+    }
+    let vs = str_text(v);
+    let os = str_text(off);
+    bw(f"    {str_text(g)}{{ int64_t {vs} = {str_text(q)}{str_text(sk)}; if ({os} < -{vs} || {os} >= n - {vs}) {{ return -1; }} {vs} += {os}; if ({str_text(s_ck)}) {{ return -1; }}{str_text(v_ck)} }}\n");
+}
+
+// lo is the fixed layout of the fields when has_lo.
+fn emit_verify_fields(fields: core::List, ftypes: core::List, has_lo: bool, lo: Layout, total: i64, elem: i64, q: i64, links: bool) {
+    var start: i64 = 0;
+    let qs = str_text(q);
+    if has_lo {
+        start = v_tmp();
+        bw(f"    int64_t {str_text(start)} = {qs};\n");
+        v_need(q, f"{total}");
+    }
+    for i in 0..core::len(fields) {
+        let f = ty_field(fields, i);
+        if f.is_pad {
+            if !has_lo && f.pad_size > 0 { bw(f"    {qs} += {f.pad_size};\n"); }
+        } else {
+            let ft = core::at(ftypes, i);
+            if !has_lo || needs_verify_walk(ft) {
+                if has_lo { bw(f"    {qs} = {str_text(start)} + {core::at(lo.offs, i)};\n"); }
+                emit_verify_walk(ft, elem, q, links);
+            }
+        }
+    }
+    if has_lo { bw(f"    {qs} = {str_text(start)} + {total};\n"); }
+}
+
+fn emit_verify_sub_loop(sub: i64, elem: i64, q: i64, links: bool, count: i64) {
+    let i = str_text(v_tmp());
+    bw(f"        for (int64_t {i} = 0; {i} < {str_text(count)}; {i}++) {{\n");
+    emit_verify_walk(sub, elem, q, links);
+    bw("        }\n");
+}
+
+fn emit_verify_walk(t: i64, elem: i64, q: i64, links: bool) {
+    let qs = str_text(q);
+    if !needs_verify_walk(t) {
+        let sz = fixed_size(t);
+        if sz > 0 {
+            v_need(q, f"{sz}");
+            bw(f"    {qs} += {sz};\n");
+        }
+        return;
+    }
+    match core::Core::types()[t].kind {
+        PrimBool => {
+            v_need(q, "1");
+            bw(f"    if (p[{qs}] > 1) return -1;\n    {qs}++;\n");
+        },
+        PrimInt p => {
+            let ix = core::Core::types()[t].ix;
+            if ix >= 0 {
+                let sz = int_size(p.v);
+                let v = str_text(v_tmp());
+                let upto = core::Core::typeindexes()[ix].upto;
+                let op: const u8[:] = if upto { " > " } else { " >= " };
+                let av = core::Core::typeindexes()[ix].arr;
+                if av < 0 { abort("index without an array"); }
+                let at = core::Core::vardefs()[av].ty;
+                if at < 0 { abort("index array without a type"); }
+                var gn: i64 = 0;
+                if core::map_has(core::TAG_CG_GNAMES, av, 0) {
+                    gn = core::map_get(core::TAG_CG_GNAMES, av, 0);
+                } else {
+                    gn = str_of(core::text(core::Core::vardefs()[av].name));
+                }
+                var glen = gn;
+                if !is_frame_obj(at) { glen = str_of(f"{str_text(gn)}.len"); }
+                v_need(q, f"{sz}");
+                let ic = str_text(int_ct(p.v, true));
+                bw(f"    {{ {ic} {v}; GS_MEMCPY(&{v}, p + {qs}, {sz}); if ((uint64_t){v}{op}(uint64_t){str_text(glen)}) {{ return -1; }} {qs} += {sz}; }}\n");
+            } else {
+                let v = str_text(v_tmp());
+                bw(f"    {{ uint64_t {v}u; int64_t {v} = gs_uleb_check(p + {qs}, e, &{v}u); if (!{v}) {{ return -1; }} {qs} += {v}; }}\n");
+            }
+        },
+        Ref r => {
+            if !r.has_len { abort("emit_verify_walk"); }
+            let w = r.len_storage;
+            let v = str_text(v_tmp());
+            var adv: i64 = 0;
+            if w == core::IntStorage.Varint {
+                if links {
+                    bw(f"    int64_t {v}o, {v}k = gs_zig_check(p + {qs}, e, &{v}o); if (!{v}k) return -1;\n");
+                } else {
+                    bw(f"    uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {qs}, e, &{v}u); if (!{v}k) {{ return -1; }} (void){v}u;\n");
+                }
+                adv = str_of(f"{v}k");
+            } else {
+                let sz = int_size(w);
+                bw(f"    if (n - {qs} < {sz}) return -1;\n");
+                if links {
+                    let rc = str_text(rel_ct(t));
+                    bw(f"    int64_t {v}o = (int64_t)*(const {rc} *)(p + {qs});\n");
+                }
+                adv = str_of(f"{sz}");
+            }
+            if links { emit_verify_link(t, elem, q, str_of(f"{v}o")); }
+            bw(f"    {qs} += {str_text(adv)};\n");
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed {
+                let cnt = str_of(f"{arr_size(t)}");
+                emit_verify_sub_loop(a.sub, elem, q, links, cnt);
+            } else if a.akind == core::ArrayKind.Var {
+                let ls = len_store(t);
+                let v = str_text(v_tmp());
+                bw(f"    {{\n        int64_t {v}n;\n");
+                if ls == core::IntStorage.Varint {
+                    bw(f"        uint64_t {v}u; int64_t {v}k = gs_uleb_check(p + {qs}, e, &{v}u); if (!{v}k || {v}u > (uint64_t)INT64_MAX) {{ return -1; }} {v}n = (int64_t){v}u; {qs} += {v}k;\n");
+                } else {
+                    let sz = int_size(ls);
+                    let ict = str_text(int_ct(ls, true));
+                    bw(f"        if (n - {qs} < {sz}) {{ return -1; }} {v}n = (int64_t)*(const {ict} *)(p + {qs}); {qs} += {sz};\n");
+                }
+                var min_b = min_bytes(a.sub, false);
+                if min_b < 1 { min_b = 1; }
+                bw(f"        if ({v}n < 0 || {v}n > (n - {qs}) / {min_b}) return -1;\n");
+                if !needs_verify_walk(a.sub) {
+                    bw(f"        {qs} += {v}n * {fixed_size(a.sub)};\n");
+                } else {
+                    let cnt = str_of(f"{v}n");
+                    emit_verify_sub_loop(a.sub, elem, q, links, cnt);
+                }
+                bw("    }\n");
+            } else if a.akind == core::ArrayKind.Limited {
+                let v = str_text(v_tmp());
+                let stat = is_fix(t);
+                bw(f"    {{\n        int64_t {v}s = {qs}, {v}n;\n");
+                var sz_step: i64 = 0;
+                if stat {
+                    let fsz = fixed_size(t);
+                    let asz = arr_size(t);
+                    let ict = str_text(int_ct(len_store(t), true));
+                    let isz = int_size(len_store(t));
+                    bw(f"        if (n - {qs} < {fsz}) {{ return -1; }} {v}n = (int64_t)*(const {ict} *)(p + {qs}); if ({v}n < 0 || {v}n > {asz}) {{ return -1; }} {qs} += {isz};\n");
+                    sz_step = str_of(f"{fsz}");
+                } else {
+                    let fsz_sub = fixed_size(a.sub);
+                    let esz = if fsz_sub < 1 { 1 } else { fsz_sub };
+                    bw(f"        int64_t {v}c; if (n - {qs} < 8) {{ return -1; }} {v}c = (int64_t)*(const gs_u32 *)(p + {qs}); {v}n = (int64_t)*(const gs_u32 *)(p + {qs} + 4); if ({v}n > {v}c || {v}c > (n - {qs} - 8) / {esz}) {{ return -1; }} {qs} += 8;\n");
+                    sz_step = str_of(f"8 + {v}c * {fsz_sub}");
+                }
+                if needs_verify_walk(a.sub) {
+                    let cnt = str_of(f"{v}n");
+                    emit_verify_sub_loop(a.sub, elem, q, links, cnt);
+                }
+                bw(f"        {qs} = {v}s + {str_text(sz_step)};\n    }}\n");
+            } else {
+                abort("emit_verify_walk");
+            }
+        },
+        Struct s => { emit_verify_struct(t, elem, q, links); },
+        Variant vv => { emit_verify_struct(t, elem, q, links); },
+        Enum e => {
+            let ei = ei_of(t);
+            let v = str_text(v_tmp());
+            let en = core::Core::enuminsts()[ei].en;
+            let ts = tag_size(en);
+            let nv = core::len(core::Core::enums()[en].variants);
+            let fix = !e.varmode;
+            var start: i64 = 0;
+            if fix { start = str_of(f"int64_t {v}s = {qs}; "); }
+            let need_sz = if fix { fixed_size(t) } else { ts };
+            let t_ct = str_text(int_ct(tag_store(en), true));
+            bw(f"    {{ {str_text(start)}if (n - {qs} < {need_sz}) {{ return -1; }} int64_t {v}t = (int64_t)*(const {t_ct} *)(p + {qs}); if ((uint64_t){v}t >= {nv}u) {{ return -1; }} {qs} += {ts}; switch ({v}t) {{\n");
+            for i in 0..nv {
+                let vt = variant_type(t, i);
+                bw(f"        case {i}: {{\n");
+                if !fix || needs_verify_walk(vt) { emit_verify_walk(vt, elem, q, links); }
+                bw("        } break;\n");
+            }
+            var end: i64 = 0;
+            if fix { end = str_of(f" {qs} = {v}s + {fixed_size(t)};"); }
+            bw(f"        default: return -1; }}{str_text(end)} }}\n");
+        },
+        _ => { abort("emit_verify_walk"); },
+    }
+}
+
+// A struct or variant: its one run, at its fixed layout if t is fixed.
+fn emit_verify_struct(t: i64, elem: i64, q: i64, links: bool) {
+    let fix = is_fix(t);
+    var lo = layout_default();
+    if fix {
+        match run_key(t, 0) {
+            Struct s => { lo = struct_layout(s.v); },
+            Variant v => { lo = variant_layout(v.inst, v.variant); },
+        }
+    }
+    let total = if fix { fixed_size(t) } else { 0 };
+    emit_verify_fields(run_fields(t, 0), run_ftypes(t, 0), fix, lo, total, elem, q, links);
+}

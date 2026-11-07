@@ -1,0 +1,655 @@
+// Port of honk0 crates/honk0/src/bce/mod.rs: the entry point (`run_bce`, which
+// is runner.rs's `Bce::new` + `run_all` + `checkfree_error`) and the impl
+// block's helpers: saturating arithmetic, variable/place ids, facts.
+// Place<->path conventions: a path is a List of i32 (see bce_state.honk).
+// Option<&mut bool> out-parameters of place_of: `place_of_with` returns the
+// two flags it would set (false when it sets nothing); `place_of(n)` is the
+// call with all three options None.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .clone;
+import .clone_walk;
+import .core_ast_ints;
+import .core_ast_types;
+import .core_ast_ir;
+import .bce_sets;
+import .bce_state;
+
+// runner.rs: Bce::new(&mut ast); bce.run_all(); then the CheckFree failures, if any, are reported.
+fn run_bce() {
+    let sc = bcscalars_new();
+    with Own(State {}, sc) {
+        run_all();
+        if bce::Bc::checkfree_fails().len > 0 { checkfree_error(); }
+    }
+}
+
+// ---- type shape helpers (matches!(types[t].kind, ..)) ----
+
+fn ty_is_ref(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn ty_is_slice(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; },
+    }
+}
+
+// An array that is not Fixed.
+fn ty_is_var_array(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return a.akind != core::ArrayKind.Fixed; },
+        _ => { return false; },
+    }
+}
+
+fn ty_is_generic(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Generic g => { return true; },
+        _ => { return false; },
+    }
+}
+
+// is_ref_or_slice of Option<TypeId>.
+fn ty_ref_or_slice(t: i64) -> bool {
+    return t >= 0 && core::type_is_ref_or_slice(core::Core::types()[t]);
+}
+
+// Ref { sub } -> sub, else -1 (types[t].kind matched against Ref).
+fn ty_ref_sub(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Ref r => { return r.sub; },
+        _ => { return -1; },
+    }
+}
+
+fn index_in_range_by_type(ix: i64) -> bool {
+    var obj = -1;
+    var idx = -1;
+    match core::Core::nodes()[ix].kind {
+        Index x => { obj = x.obj; idx = x.idx; },
+        _ => { return false; },
+    }
+    var aty = core::Core::nodes()[obj].expr_type;
+    if aty >= 0 && core::type_is_plain_ref(core::Core::types()[aty]) {
+        aty = core::type_ref_sub(core::Core::types()[aty]);
+    }
+    if aty < 0 { return false; }
+    var n = 0;
+    match core::Core::types()[aty].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed && a.size > 0 { n = a.size; } else { return false; }
+        },
+        _ => { return false; },
+    }
+    match core::Core::nodes()[idx].kind {
+        IntLit l => {
+            if !l.is_uns { return l.val >= 0 && l.val < n; }
+        },
+        _ => {},
+    }
+    let it = core::Core::nodes()[idx].expr_type;
+    if it < 0 { return false; }
+    if !core::type_is_int_t(core::Core::types()[it]) { return false; }
+    match core::Core::types()[it].kind {
+        PrimInt p => {
+            let lo, hi = core::int_range(p.v);
+            return lo >= 0 && hi < n;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn checkfree_spans() {
+    for sf_idx in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[sf_idx];
+        if !sf.checkfree { continue; }
+        let body = sf.body;
+        if body < 0 { continue; }
+        let file = sf.line.file_idx;
+        let lo = sf.line.line;
+        var hi = lo;
+        var stack: i64[>..] = [];
+        stack.push(body);
+        while stack.len > 0 {
+            let curr = stack[stack.len - 1];
+            stack.resize(stack.len - 1);
+            let nl = core::Core::nodes()[curr].line;
+            if nl.file_idx == file && nl.line > hi { hi = nl.line; }
+            clone::children(curr) { ch => stack.push(ch); };
+        }
+        bce::Bc::checkfree_spans().push(Span { sf: sf_idx, file: file, lo: lo, hi: hi });
+    }
+}
+
+fn sat_add(a: i64, b: i64) -> i64 {
+    if a == INF || b == INF { return INF; }
+    if b > 0 && a > INF - 1 - b { return INF; }
+    if b < 0 && a < I64_MIN_ - b { return -CCAP; }
+    let r = a + b;
+    return if r < -CCAP { -CCAP } else { r };
+}
+
+fn sat_sub(a: i64, b: i64) -> i64 {
+    if b == I64_MIN_ {
+        return if a >= 0 { INF } else { (a + INF) + 1 };
+    }
+    return sat_add(a, -b);
+}
+
+fn small_off(c: i64) -> bool { return c > -OFF_CAP && c < OFF_CAP; }
+
+fn sadd(a: i64, b: i64) -> i64 { return sat_add(a, b); }
+fn ssub(a: i64, b: i64) -> i64 { return sat_sub(a, b); }
+
+// honk0's `cond(c, t, f)` helper, for integers.
+fn cond(c: bool, t: i64, f: i64) -> i64 { return if c { t } else { f }; }
+
+fn zero() -> Base { return Base { kind: BaseKind.Zero, id: 0, g: 0 }; }
+fn z() -> Base { return zero(); }
+
+fn cap_range(lo: i64, hi: i64) -> bool {
+    return hi != INF && lo != INF && hi <= CCAP && lo >= -CCAP && lo <= hi;
+}
+
+// valid_quot_s: s != U64 && s != Varint && int_bits(s) <= 64.
+fn valid_quot_s(s: core::IntStorage) -> bool {
+    return s != core::IntStorage.U64 && s != core::IntStorage.Varint && core::int_bits(s) <= 64;
+}
+
+// Self::bin_args: the lhs, rhs and op of a Binary node, lhs -1 when it is not one.
+fn bin_args(b: i64) -> i64, i64, core::TType {
+    match core::Core::nodes()[b].kind {
+        Binary x => { return x.lhs, x.rhs, x.op; },
+        _ => { return -1, -1, core::TType.Eof; },
+    }
+}
+
+// Self::prim_int: the storage of an integer type, and whether it is one.
+fn prim_int(t: i64) -> core::IntStorage, bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v, true; },
+        _ => { return core::IntStorage.I64, false; },
+    }
+}
+
+fn var_id(v: i64) -> i64 {
+    let id = var_id_get(v);
+    if id >= 0 { return id; }
+    let nid = bce::Bc::var_of().len;
+    core::map_set(core::TAG_BCE_VAR_ID, v, 0, nid);
+    bce::Bc::var_of().push(v);
+    return nid;
+}
+
+fn tmp_base() -> Base {
+    let id = bce::Bc::st().next_tmp;
+    bce::Bc::st().next_tmp += 1;
+    return Base { kind: BaseKind.Tmp, id: id, g: 0 };
+}
+
+fn var_base(v: i64) -> Base {
+    let id = var_id(v);
+    return Base { kind: BaseKind.Var, id: id, g: gens_get(bce::Bc::st().flow.vgen, id) };
+}
+
+fn var_base_for(v: i64) -> Base {
+    var id = var_id_get(v);
+    if id < 0 { id = 0; }
+    return Base { kind: BaseKind.Var, id: id, g: gens_get(bce::Bc::st().flow.vgen, id) };
+}
+
+fn len_base(pid: i64) -> Base {
+    return Base { kind: BaseKind.Len, id: pid, g: gens_get(bce::Bc::st().flow.pgen, pid) };
+}
+
+fn add_fact_b(l: Base, r: Base, c0: i64) {
+    if base_eq(l, r) || c0 >= CCAP { return; }
+    var c = c0;
+    if c < -CCAP { c = -CCAP; }
+    var facts = bce::Bc::st().flow.facts;
+    let n = core::len(facts);
+    for i in 0..n {
+        let f = fact_at(facts, i);
+        if base_eq(f.l, l) && base_eq(f.r, r) {
+            if c < f.c {
+                let nf = fact_new(Fact { l: l, r: r, c: c });
+                bce::Bc::st().flow.facts = core::set_at(facts, i, nf);
+            }
+            return;
+        }
+    }
+    if n >= MAX_FACTS { facts = ids_remove(facts, 0); }
+    bce::Bc::st().flow.facts = ids_push(facts, fact_new(Fact { l: l, r: r, c: c }));
+}
+
+// ult_of(v, slot): the ultimate kind and root (-1 = None) a reference chain ends at.
+fn ult_of(v0: i64, slot: bool) -> UltKind, i64 {
+    var v = v0;
+    for it in 0..16 {
+        if v < 0 { return UltKind.Static, -1; }
+        let vd = core::Core::vardefs()[v];
+        if vd.ty < 0 { return UltKind.Opaque, v; }
+        let t = core::Core::types()[vd.ty];
+        if !core::type_is_ref_or_slice(t) || (slot && ty_is_slice(vd.ty)) { return UltKind.Owned, v; }
+        if !vd.ref_root_known || !core::roots_exact(vd.ref_prov.roots) { return UltKind.Opaque, -1; }
+        v = core::roots_root(vd.ref_prov.roots);
+    }
+    return UltKind.Opaque, -1;
+}
+
+// Self::is_slice_ref: a reference to a slice.
+fn is_slice_ref(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return ty_is_slice(r.sub); },
+        _ => { return false; },
+    }
+}
+
+fn reads_stored_ref(cur: i64) -> bool {
+    if ty_ref_or_slice(core::Core::nodes()[cur].expr_type) { return true; }
+    var obj = -1;
+    var is_dot = false;
+    var is_idx = false;
+    match core::Core::nodes()[cur].kind {
+        Dot d => { obj = d.obj; is_dot = true; },
+        Index x => { obj = x.obj; is_idx = true; },
+        _ => {},
+    }
+    if obj < 0 { return false; }
+    var t = core::Core::nodes()[obj].expr_type;
+    if ty_is_ref(t) { t = ty_ref_sub(t); }
+    if t < 0 { return false; }
+    if is_idx {
+        match core::Core::types()[t].kind {
+            Array a => { return ty_ref_or_slice(a.sub); },
+            Slice s => { return ty_ref_or_slice(s.sub); },
+            _ => { return false; },
+        }
+    }
+    if is_dot {
+        let ft = field_type_of(cur);
+        return ft >= 0 && (ty_ref_or_slice(ft) || ty_is_generic(ft));
+    }
+    return false;
+}
+
+// The declared type of the field a Dot node reads, or -1.
+fn field_type_of(d: i64) -> i64 {
+    let fidx = core::Core::nodes()[d].field_idx;
+    if fidx < 0 { return -1; }
+    var obj = -1;
+    match core::Core::nodes()[d].kind {
+        Dot x => { obj = x.obj; },
+        _ => { return -1; },
+    }
+    var t = core::Core::nodes()[obj].expr_type;
+    if t < 0 { return -1; }
+    if core::type_is_plain_ref(core::Core::types()[t]) {
+        t = core::type_ref_sub(core::Core::types()[t]);
+        if t < 0 { return -1; }
+    }
+    match core::Core::types()[t].kind {
+        Struct s => {
+            if s.inst >= 0 {
+                let ft = core::Core::structinsts()[s.inst].ftypes;
+                if fidx < core::len(ft) { return core::at(ft, fidx); }
+                return -1;
+            }
+            let fl = core::Core::structs()[s.st].fields;
+            if fidx < core::len(fl) { return core::Core::fields()[core::at(fl, fidx)].ty; }
+            return -1;
+        },
+        Variant vt => {
+            let adt = vt.adt;
+            let vi = vt.variant;
+            match core::Core::types()[adt].kind {
+                Enum e => {
+                    if vi >= 0 {
+                        if e.inst >= 0 {
+                            let vf = core::Core::enuminsts()[e.inst].vftypes;
+                            if vi < core::len(vf) {
+                                let vfts = core::pair_list(core::at(vf, vi));
+                                if fidx < core::len(vfts) { return core::at(vfts, fidx); } else { return -1; }
+                            }
+                        }
+                        let vs = core::Core::enums()[e.en].variants;
+                        if vi < core::len(vs) {
+                            let fl = core::Core::variants()[core::at(vs, vi)].fields;
+                            if fidx < core::len(fl) { return core::Core::fields()[core::at(fl, fidx)].ty; }
+                        }
+                        return -1;
+                    }
+                },
+                _ => {},
+            }
+            return -1;
+        },
+        _ => { return -1; },
+    }
+}
+
+// decl_cap: the capacity of a Limited array a node names, else -1.
+fn decl_cap(n0: i64) -> i64 {
+    var n = n0;
+    match core::Core::nodes()[n].kind {
+        Unary u => { if u.op == core::TType.BitAnd { n = u.expr; } },
+        _ => {},
+    }
+    var t = -1;
+    match core::Core::nodes()[n].kind {
+        Ident i => {
+            let vd = core::Core::nodes()[n].vdef;
+            if vd >= 0 { t = core::Core::vardefs()[vd].ty; }
+        },
+        Dot d => { t = field_type_of(n); },
+        _ => {},
+    }
+    if ty_is_ref(t) { t = ty_ref_sub(t); }
+    if t < 0 { return -1; }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Limited { return a.size; }
+            return -1;
+        },
+        _ => { return -1; },
+    }
+}
+
+fn place_for(root: i64, path: core::List, t0: i64, reads_ref: bool) -> i64 {
+    var t = t0;
+    if ty_is_ref(t) { t = ty_ref_sub(t); }
+    if t < 0 { return -1; }
+    let is_slice = ty_is_slice(t);
+    let is_arr = ty_is_var_array(t);
+    if !is_slice && !is_arr { return -1; }
+    let arr_ty = if is_arr { t } else { -1 };
+    let root_ty = core::Core::vardefs()[root].ty;
+    let root_is_ref = ty_is_ref(root_ty);
+    let rootcross = core::len(path) > 0 && core::at(path, 0) == -1 && root_is_ref;
+    let skip = if rootcross { 1 } else { 0 };
+    var midcross = false;
+    for i in skip..core::len(path) { if core::at(path, i) == -1 { midcross = true; } }
+    let refcrossed = midcross || root_is_ref;
+    var ultkind = UltKind.Owned;
+    var ultv = root;
+    if !refcrossed {
+        ultkind = UltKind.Owned;
+        ultv = root;
+    } else if midcross {
+        ultkind = UltKind.Opaque;
+        ultv = -1;
+    } else {
+        let k, v = ult_of(root, is_slice);
+        ultkind = k;
+        ultv = v;
+    }
+    return intern_place(root, path, t, arr_ty, refcrossed, reads_ref, ultkind, ultv);
+}
+
+// intern_place with honk0's `own` closure written out: it sets ref_crossed, reads_ref, ult_kind, ult_v.
+fn intern_place(root: i64, path: core::List, t: i64, arr: i64, ref_crossed: bool, reads_ref: bool, ult_kind: UltKind, ult_v: i64) -> i64 {
+    let ex = place_ids_get(root, path);
+    if ex >= 0 { return ex; }
+    var is_arr = false;
+    var akind = core::ArrayKind.Fixed;
+    var sz = -1;
+    match core::Core::types()[t].kind {
+        Array a => { is_arr = true; akind = a.akind; sz = a.size; },
+        _ => {},
+    }
+    var p = Place {
+        root_v: root,
+        path: path,
+        ult_v: ult_v,
+        ult_kind: ult_kind,
+        ref_crossed: ref_crossed,
+        reads_ref: reads_ref,
+        len_mut: false,
+        slice: false,
+        in_elem: false,
+        cap: -1,
+        arr: arr,
+    };
+    p.len_mut = is_arr && akind != core::ArrayKind.Var;
+    if is_arr && akind == core::ArrayKind.Limited && sz >= 0 { p.cap = sz; }
+    p.slice = !is_arr;
+    p.in_elem = !is_arr || (akind != core::ArrayKind.Grow && akind != core::ArrayKind.GrowShrink);
+    let id = bce::Bc::places().len;
+    bce::Bc::places().push(p);
+    place_ids_insert(root, path, id);
+    return id;
+}
+
+fn place_of(n: i64) -> i64 {
+    let pid, fi, cr = place_of_with(n, -1);
+    return pid;
+}
+
+// place_of(n, fail_idx, crossed, as_ty): the place id (-1 none), and the
+// values the fail_idx and crossed out-parameters would be set to.
+fn place_of_with(n: i64, as_ty: i64) -> i64, bool, bool {
+    var path: i64[>..] = [];
+    var root = -1;
+    var reads_ref = false;
+    var fail_idx = false;
+    var crossed = false;
+    var cur = n;
+    while true {
+        let t = inlined_value(cur);
+        if t >= 0 { cur = t; continue; }
+        match core::Core::nodes()[cur].kind {
+            Unary u => {
+                if u.op == core::TType.BitAnd { cur = u.expr; continue; }
+            },
+            _ => {},
+        }
+        match core::Core::nodes()[cur].kind {
+            Ident id => { root = core::Core::nodes()[cur].vdef; break; },
+            _ => {},
+        }
+        var is_dot = false;
+        var dobj = -1;
+        match core::Core::nodes()[cur].kind {
+            Dot d => { is_dot = true; dobj = d.obj; },
+            _ => {},
+        }
+        if is_dot {
+            let field_idx = core::Core::nodes()[cur].field_idx;
+            if field_idx >= 0 {
+                let is_cur_n = cur == n;
+                var reads_stored = false;
+                if as_ty >= 0 && is_cur_n {
+                    reads_stored = core::type_is_ref_or_slice(core::Core::types()[as_ty]);
+                } else {
+                    reads_stored = reads_stored_ref(cur);
+                }
+                if reads_stored {
+                    path.push(-1);
+                    crossed = true;
+                    var ft = -1;
+                    if is_cur_n {
+                        ft = if as_ty >= 0 { as_ty } else { field_type_of(cur) };
+                    }
+                    if !ty_is_slice(ft) { reads_ref = true; }
+                }
+                path.push(field_idx);
+                if ty_is_ref(core::Core::nodes()[dobj].expr_type) { path.push(-1); }
+                cur = dobj;
+                continue;
+            }
+        }
+        match core::Core::nodes()[cur].kind {
+            Index x => {
+                fail_idx = true;
+                if reads_stored_ref(cur) { crossed = true; }
+            },
+            _ => {},
+        }
+        return -1, fail_idx, crossed;
+    }
+    if root < 0 { return -1, fail_idx, crossed; }
+    // path.reverse()
+    let m = path.len;
+    let mark = core::Core::scratch().len;
+    for i in 0..m { core::Core::scratch().push(path[m - 1 - i]); }
+    let pl = core::close(mark);
+    var ty = as_ty;
+    if ty < 0 { ty = core::Core::nodes()[n].expr_type; }
+    return place_for(root, pl, ty, reads_ref), fail_idx, crossed;
+}
+
+fn place_of_var(v: i64) -> i64 {
+    if v < 0 { return -1; }
+    var cur_v = v;
+    let t = core::Core::vardefs()[cur_v].ty;
+    var path: i64[>..] = [];
+    while core::Core::vardefs()[cur_v].component_owner >= 0 {
+        path.push(core::Core::vardefs()[cur_v].component_field);
+        cur_v = core::Core::vardefs()[cur_v].component_owner;
+    }
+    let m = path.len;
+    let mark = core::Core::scratch().len;
+    for i in 0..m { core::Core::scratch().push(path[m - 1 - i]); }
+    let pl = core::close(mark);
+    return place_for(cur_v, pl, t, false);
+}
+
+fn elem_place_of(n: i64) -> i64 {
+    var obj = -1;
+    match core::Core::nodes()[n].kind {
+        Index x => { obj = x.obj; },
+        _ => { return -1; },
+    }
+    let tid = core::Core::nodes()[n].expr_type;
+    if tid < 0 { return -1; }
+    let is_slice = ty_is_slice(tid);
+    let is_var_arr = ty_is_var_array(tid);
+    if !is_slice && !is_var_arr { return -1; }
+    var aty = core::Core::nodes()[obj].expr_type;
+    if ty_is_ref(aty) { aty = ty_ref_sub(aty); }
+    if aty < 0 { return -1; }
+    if !ty_is_var_array(aty) { return -1; }
+    let apid = place_of(obj);
+    if apid < 0 { return -1; }
+    let ap = bce::Bc::places()[apid];
+    let root = ap.root_v;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(ap.path) { core::Core::scratch().push(core::at(ap.path, i)); }
+    core::Core::scratch().push(-2);
+    let path = core::close(mark);
+    let arr = if is_var_arr { tid } else { -1 };
+    return intern_place(root, path, tid, arr, true, ap.reads_ref, ap.ult_kind, ap.ult_v);
+}
+
+// fresh_len_of: the length term of a fresh array/string initializer.
+fn fresh_len_of(init: i64) -> Term {
+    match core::Core::nodes()[init].kind {
+        ArrayLit a => {
+            if a.cap_expr >= 0 { return ok_term(zero(), 0); }
+            if a.fill_val >= 0 { return term_of(a.fill_count); }
+            return ok_term(zero(), core::len(a.elems));
+        },
+        StrLit s => { return ok_term(zero(), core::len(s.val)); },
+        _ => { return term_default(); },
+    }
+}
+
+fn global_cand(v: i64) -> bool { return om_get(core::TAG_BCE_GGE0, v) == 1; }
+
+fn ge0(v: i64) -> bool {
+    return om_has(core::TAG_BCE_GE0, v) || (bce::Bc::st().seed_globals && global_cand(v));
+}
+
+// cand_of(v): the index in Bc::cand_v() of v's candidate, -1 for None.
+fn cand_of(v: i64) -> i64 {
+    if om_has(core::TAG_BCE_CANDS, v) { return om_get(core::TAG_BCE_CANDS, v); }
+    if !bce::Bc::st().seed_globals || !global_cand(v) { return -1; }
+    let i = cand_entry(v);
+    bce::Bc::cand_v()[i].decl_seen = true;
+    return i;
+}
+
+fn reach(v: i64) -> bool {
+    if v < 0 { return false; }
+    let vd = core::Core::vardefs()[v];
+    return vd.is_global || vd.captured || om_has(core::TAG_BCE_ADDROF, v);
+}
+
+fn index_places() {
+    om_clear(core::TAG_BCE_IX_PID);
+    tmp_len_clear();
+    let arrays = om_sorted(core::TAG_BCE_INDEX_ARRAYS);
+    for i in 0..core::len(arrays) {
+        let a = core::at(arrays, i);
+        let pid = place_of_var(a);
+        om_set(core::TAG_BCE_IX_PID, a, pid);
+    }
+}
+
+// index_bound_of(b): (place id, 0 or -1), (-1, 0) when there is none.
+fn index_bound_of(b: Base) -> i64, i64 {
+    if b.kind == BaseKind.Tmp {
+        if tmp_len_has(b.id) { return tmp_len_get(b.id); }
+        return -1, 0;
+    }
+    if b.kind != BaseKind.Var { return -1, 0; }
+    let vid = bce::Bc::var_of()[b.id];
+    let ty = core::Core::vardefs()[vid].ty;
+    if ty < 0 { return -1, 0; }
+    let ix = core::Core::types()[ty].ix;
+    if ix < 0 { return -1, 0; }
+    let tix = core::Core::typeindexes()[ix];
+    let pid = if tix.arr >= 0 { om_get(core::TAG_BCE_IX_PID, tix.arr) } else { -1 };
+    return pid, cond(tix.upto, 0, -1);
+}
+
+fn index_type_term(t: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    if t < 0 { return term_default(); }
+    let te = core::Core::types()[t];
+    if !core::type_is_index_t(te) { return term_default(); }
+    if te.ix < 0 { return term_default(); }
+    let tix = core::Core::typeindexes()[te.ix];
+    if tix.arr < 0 { return term_default(); }
+    let pid = om_get(core::TAG_BCE_IX_PID, tix.arr);
+    if pid < 0 { return term_default(); }
+    var storage = core::IntStorage.I64;
+    match te.kind {
+        PrimInt p => { storage = p.v; },
+        _ => { return term_default(); },
+    }
+    let upto = tix.upto;
+    let m = tmp_base();
+    var hi = LEN_MAX;
+    if storage != core::IntStorage.U64 {
+        let lo2, hi2 = core::int_range(storage);
+        hi = if hi2 < LEN_MAX { hi2 } else { LEN_MAX };
+    }
+    tmp_ival_set(m.id, 0, hi);
+    tmp_len_set(m.id, pid, cond(upto, 0, -1));
+    return ok_term(m, 0);
+}
+
+// push_uniq(nodes, b): appends b unless it is already there.
+fn push_uniq(nodes: Base[>..]&, b: Base) {
+    for i in 0..nodes.len { if base_eq(nodes[i], b) { return; } }
+    nodes.push(b);
+}

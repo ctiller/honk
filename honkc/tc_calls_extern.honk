@@ -1,0 +1,526 @@
+// extern and export functions, and the rounds of a recursive cycle's body
+// checks (honk0 typecheck/calls_extern.rs). The cycle record comparison
+// reads FnRecord lists as: shrink_externals / shrink_params Pair ids
+// {a: key, b: balance as i64}; grow_externals / grow_params Pair ids
+// {a: key, b: core::list_pair of the Vec<Option<TypeId>> (-1 = None)}.
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .tc;
+import .core_ast_vec;
+import .clone_walk;
+
+fn cx_digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
+fn cx_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+// Whether the symbol's text starts with p.
+fn cx_starts(s: i64, p: const u8[:]) -> bool {
+    let t = core::text(s);
+    return t.len >= p.len && t[..p.len] == p;
+}
+
+fn is_c_keyword(n: i64) -> bool {
+    let kws = " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert _Thread_local ";
+    let w = core::text(n);
+    if w.len == 0 { return false; }
+    var i = 0;
+    while i < kws.len {
+        // Words are separated by single spaces; compare the one at i + 1.
+        if kws[i] == ' ' {
+            var j = i + 1;
+            while j < kws.len && kws[j] != ' ' { j += 1; }
+            if j < kws.len && j - (i + 1) == w.len && kws[i + 1..j] == w { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Looks in n for a `return ... from` that leaves the nested functions it
+// names: the names are Tc scratch from nb, `foreign` is set at the first
+// one that does not.
+fn scan_foreign_from(n: i64, nb: i64, foreign: bool&) {
+    if foreign { return; }
+    var from = 0;
+    var is_ret = false;
+    var fn_id = -1;
+    match core::Core::nodes()[n].kind {
+        Return r => { is_ret = true; from = r.from_; },
+        FnDecl d => { fn_id = d.v; },
+        _ => {},
+    }
+    if is_ret {
+        if from != 0 {
+            var known = false;
+            for k in nb..tc::Tc::scratch().len { if tc::Tc::scratch()[k] == from { known = true; } }
+            if !known { foreign = true; }
+        }
+        return;
+    }
+    if fn_id >= 0 {
+        tc::Tc::scratch().push(core::Core::functions()[fn_id].name);
+        let body = core::Core::functions()[fn_id].body;
+        if body >= 0 { scan_foreign_from(body, nb, foreign); }
+    }
+    clone::children(n) { c => scan_foreign_from(c, nb, foreign) };
+}
+
+fn text_fn() -> i64 {
+    var i = tc::Tc::frames().len - 1;
+    while i >= 0 {
+        if tc::Tc::frames()[i].sf >= 0 { return tc::Tc::frames()[i].sf; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn checkfree_callee(atn: i64, callee: i64) {
+    let t = text_fn();
+    if t < 0 { return; }
+    if !core::Core::functions()[t].checkfree { return; }
+    if core::Core::functions()[callee].checkfree || core::Core::functions()[callee].is_extern { return; }
+    // A capability member is checkfree only as its capability declares
+    // it (effects §3.1), whatever a handler's body for it does.
+    let t_qname = core::Core::functions()[t].qname;
+    var callee_qname = core::Core::functions()[callee].qname;
+    if cx_starts(callee_qname, "__honk_op_") { callee_qname = tc::callee_written(atn); }
+    tc::error(atn, core::intern(f"verified(checkfree) fn {core::text(t_qname)} calls {core::text(callee_qname)}, which is not checkfree: the bounds checks left in it would run inside {core::text(t_qname)} (§4.1)"));
+}
+
+fn extern_value_ok(t: i64, why: i64&) -> bool {
+    if tc::holds_index_t(t) {
+        why = core::intern("C code is not checked against the array an index type names (§3.11)");
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint {
+                why = core::intern("varints have no C form");
+                return false;
+            }
+            return true;
+        },
+        PrimFloat f => { return true; },
+        PrimBool => { return true; },
+        Ref r => {
+            why = core::intern("nested references and slices do not cross");
+            return false;
+        },
+        Slice s => {
+            why = core::intern("nested references and slices do not cross");
+            return false;
+        },
+        _ => {},
+    }
+    if tc::class_of(t) != core::SizeClass.Fixed {
+        why = core::intern("only fixed-size values cross by value");
+        return false;
+    }
+    if !tc::is_flat(t) {
+        why = core::intern("values holding references do not cross");
+        return false;
+    }
+    return true;
+}
+
+fn extern_param_ok(t: i64, why: i64&) -> bool {
+    var is_ref = false;
+    var is_slice = false;
+    var sub = -1;
+    var plain = true;
+    match core::Core::types()[t].kind {
+        Ref r => { is_ref = true; sub = r.sub; plain = !(r.optional || r.has_len); },
+        Slice s => { is_slice = true; sub = s.sub; },
+        _ => {},
+    }
+    if is_ref {
+        if !plain {
+            why = core::intern("only plain references cross");
+            return false;
+        }
+        match core::Core::types()[sub].kind {
+            Array a => {
+                if a.akind == core::ArrayKind.Grow { return extern_value_ok(a.sub, why); }
+            },
+            _ => {},
+        }
+        return extern_value_ok(sub, why);
+    }
+    if is_slice { return extern_value_ok(sub, why); }
+    return extern_value_ok(t, why);
+}
+
+// Whether tid is a struct with a pad field.
+fn cx_has_pad(tid: i64) -> bool {
+    match core::Core::types()[tid].kind {
+        Struct s => {
+            let fl = core::Core::structs()[s.st].fields;
+            for i in 0..core::len(fl) { if core::Core::fields()[core::at(fl, i)].is_pad { return true; } }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn dylib_value_ok(sf: i64, t: i64, why: i64&) -> bool {
+    var is_rs = false;
+    match core::Core::types()[t].kind {
+        Ref r => { is_rs = true; },
+        Slice s => { is_rs = true; },
+        _ => {},
+    }
+    if core::Core::functions()[sf].dylib == 0 || is_rs { return true; }
+    let padded = tc::reaches(t) { tid => cx_has_pad(tid) };
+    if !padded { return true; }
+    why = core::intern("a struct with pad passes by value unlike the library's own struct, whose padding the calling convention leaves out; pass it by reference (§7.10)");
+    return false;
+}
+
+fn check_extern_spec(spec: i64) {
+    let sf = core::Core::fnspecs()[spec].sf;
+    let sf_line = core::Core::functions()[sf].line;
+    let sf_name = core::Core::functions()[sf].name;
+    let sf_cname = core::Core::functions()[sf].cname;
+    if core::len(core::Core::functions()[sf].generics) != 0 {
+        tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)} cannot be generic"));
+    }
+    let cn = core::text(sf_cname);
+    var ident = cn.len > 0 && !cx_digit(cn[0]);
+    for c in cn {
+        if !(cx_alpha(c) || cx_digit(c) || c == '_') { ident = false; }
+    }
+    if !ident {
+        tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)}: C symbol \"{core::text(sf_cname)}\" is not a C identifier"));
+    } else if is_c_keyword(sf_cname) {
+        tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)}: C symbol {core::text(sf_cname)} is a C keyword"));
+    }
+    let params = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.ty < 0 {
+            tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)}: parameter {core::text(p.name)} needs a type"));
+        }
+        let pt = core::at(core::Core::fnspecs()[spec].arg_types, i);
+        tc::validate_type(pt, sf_line, ValidPos.Param);
+        var why = 0;
+        if !extern_param_ok(pt, why) || !dylib_value_ok(sf, pt, why) {
+            let pt_str = tc::type_str(pt);
+            tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)}: parameter {core::text(p.name)} of type {core::text(pt_str)} cannot cross to C: {core::text(why)}"));
+        }
+        let p_line = if p.line.line != 0 { p.line } else { sf_line };
+        let vd = core::new_var_def(p.name, p_line);
+        core::Core::vardefs()[vd].ty = pt;
+        core::Core::vardefs()[vd].is_param = true;
+        core::Core::vardefs()[vd].owner_spec = spec;
+        core::Core::fnspecs()[spec].params = core::push(core::Core::fnspecs()[spec].params, vd);
+    }
+    if core::len(core::Core::functions()[sf].rets) > 1 {
+        tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)} returns at most one value"));
+    }
+    core::Core::fnspecs()[spec].rets = core::empty();
+    let rets = core::Core::functions()[sf].rets;
+    for k in 0..core::len(rets) {
+        let t = tc::subst(core::at(rets, k));
+        tc::validate_type(t, sf_line, ValidPos.Local);
+        var why = 0;
+        if !extern_value_ok(t, why) || !dylib_value_ok(sf, t, why) {
+            let t_str = tc::type_str(t);
+            tc::error_line(sf_line, core::intern(f"extern fn {core::text(sf_name)} cannot return {core::text(t_str)}: {core::text(why)}"));
+        }
+        core::Core::fnspecs()[spec].rets = core::push(core::Core::fnspecs()[spec].rets, t);
+    }
+    core::Core::fnspecs()[spec].rets_known = true;
+    core::Core::fnspecs()[spec].in_progress = false;
+}
+
+// A C identifier for an export: starts with a letter, then letters, digits, `_`.
+fn cx_valid_ident(n: i64) -> bool {
+    let t = core::text(n);
+    if t.len == 0 || !cx_alpha(t[0]) { return false; }
+    for c in t { if !(cx_alpha(c) || cx_digit(c) || c == '_') { return false; } }
+    return true;
+}
+
+fn check_export(sf: i64) {
+    if core::Core::functions()[sf].broken_sig { tc::abandon(); }
+    let sf_line = core::Core::functions()[sf].line;
+    let sf_name = core::Core::functions()[sf].name;
+    let sf_cname = core::Core::functions()[sf].cname;
+    let nm = core::text(sf_name);
+    if core::Core::functions()[sf].is_nested || core::Core::functions()[sf].is_extern {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: must be a top-level Goose function"));
+    }
+    if core::len(core::Core::functions()[sf].generics) != 0 {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: cannot be generic"));
+    }
+    let cn = core::text(sf_cname);
+    if cn.len == 0 { tc::error_line(sf_line, core::intern(f"export fn {nm}: needs a C symbol")); }
+    if cn == "main" || cn == "goose_init" || cn == "goose_exit" {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: C symbol {cn} is reserved"));
+    }
+    if cx_starts(sf_cname, "gs_") {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: C symbols beginning with gs_ are reserved for Goose internals"));
+    }
+    if !cx_valid_ident(sf_cname) {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: C symbol must be a C identifier"));
+    }
+    if is_c_keyword(sf_cname) {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: C symbol cannot be a C keyword"));
+    }
+    for idx in 0..core::Core::functions().len {
+        if idx != sf && core::Core::functions()[idx].is_export && core::Core::functions()[idx].cname == sf_cname {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: C symbol {cn} is exported more than once"));
+        }
+    }
+    let params = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.ty < 0 {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {core::text(p.name)} needs a type"));
+        }
+        if p.default_val >= 0 {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {core::text(p.name)} cannot have a default"));
+        }
+    }
+    let nb = tc::Tc::scratch().len;
+    tc::Tc::scratch().push(sf_name);
+    var foreign = false;
+    let body = core::Core::functions()[sf].body;
+    if body >= 0 { scan_foreign_from(body, nb, foreign); }
+    tc::Tc::trim_scratch(nb);
+    if foreign {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: cannot use return ... from across the C boundary"));
+    }
+    if core::len(core::Core::functions()[sf].specs) != 1 {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: could not resolve one concrete function signature"));
+    }
+    let spec = core::at(core::Core::functions()[sf].specs, 0);
+    if core::Core::fnspecs()[spec].failed { tc::abandon(); }
+    if core::len(core::Core::fnspecs()[spec].params) != core::len(params) {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: could not resolve one concrete function signature"));
+    }
+    let arg_types = core::Core::fnspecs()[spec].arg_types;
+    for i in 0..core::len(arg_types) {
+        let t = core::at(arg_types, i);
+        let pname = core::text(core::Core::params()[core::at(params, i)].name);
+        tc::validate_type(t, sf_line, ValidPos.Param);
+        var why = 0;
+        if !extern_param_ok(t, why) {
+            let t_str = tc::type_str(t);
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {pname} of type {core::text(t_str)} cannot cross to C: {core::text(why)}"));
+        }
+        var pointee = t;
+        match core::Core::types()[t].kind { Ref r => { pointee = r.sub; }, _ => {}, }
+        var resizable = false;
+        match core::Core::types()[pointee].kind {
+            Array a => { resizable = a.akind == core::ArrayKind.Grow || a.akind == core::ArrayKind.GrowShrink; },
+            _ => {},
+        }
+        if resizable {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {pname} is a resizable array, which is prohibited at the export boundary (§7.11)"));
+        } else if core::type_carries_pool(core::Core::types()[t]) {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {pname} uses a reusable pool and has no public C representation"));
+        }
+        var is_builder = false;
+        match core::Core::types()[t].kind {
+            Ref r => {
+                match core::Core::types()[r.sub].kind {
+                    Array a => {
+                        if a.akind == core::ArrayKind.Grow && core::is_u8(core::Core::types()[a.sub]) { is_builder = true; }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if is_builder {
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: parameter {pname} is a Goose string builder and cannot be passed from C"));
+        }
+    }
+    if core::len(core::Core::fnspecs()[spec].rets) > 1 {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: returns at most one value"));
+    }
+    if !core::Core::functions()[sf].has_rets && core::len(core::Core::fnspecs()[spec].rets) != 0 {
+        tc::error_line(sf_line, core::intern(f"export fn {nm}: a returned value needs an explicit return type"));
+    }
+    let spec_rets = core::Core::fnspecs()[spec].rets;
+    for k in 0..core::len(spec_rets) {
+        let t = core::at(spec_rets, k);
+        tc::validate_type(t, sf_line, ValidPos.Local);
+        var slice_u8 = false;
+        match core::Core::types()[t].kind {
+            Slice s => { slice_u8 = core::is_u8(core::Core::types()[s.sub]); },
+            _ => {},
+        }
+        if slice_u8 {
+            if !core::Core::types()[t].cq {
+                tc::error_line(sf_line, core::intern(f"export fn {nm}: a returned u8 slice must be read-only (const u8[:])"));
+            }
+            continue;
+        }
+        var why = 0;
+        if !extern_value_ok(t, why) {
+            let t_str = tc::type_str(t);
+            tc::error_line(sf_line, core::intern(f"export fn {nm}: cannot return {core::text(t_str)} to C: {core::text(why)}"));
+        }
+    }
+}
+
+// The number of threaded classes that are broken.
+fn cx_broken_count() -> i64 {
+    var n = 0;
+    for i in 0..tc::Tc::threadedclasses().len { if tc::Tc::threadedclasses()[i].broken { n += 1; } }
+    return n;
+}
+
+fn check_spec_body(spec: i64, argvals: core::List, callline: core::Line, call: i64) {
+    let cur_d = tc::cur_depth();
+    tc::Tc::cyclerounds().push(CycleRound { scopebase: cur_d, changed: false });
+    check_spec_body_once(spec, argvals, callline, call);
+    while core::Core::fnspecs()[spec].in_cycle && cycle_head(spec) == spec {
+        // The rounds repeat "until roots and writability stabilize"
+        // (§7.8). Each round can only add roots, and a result's roots
+        // are drawn from its function's parameters, so the union settles
+        // within a round per parameter and result; more means honk0's
+        // rounds are not monotone.
+        var height = 0;
+        let cm = core::Core::fnspecs()[spec].cycle_members;
+        for k in 0..core::len(cm) {
+            let f = core::Core::functions()[core::Core::fnspecs()[core::at(cm, k)].sf];
+            height += (core::len(f.params) + 1) * (core::len(f.rets) + 1);
+        }
+        if core::Core::fnspecs()[spec].rounds >= 8 + height {
+            let sf_name = core::Core::functions()[core::Core::fnspecs()[spec].sf].name;
+            tc::error_line(callline, core::intern(f"the recursive cycle through {core::text(sf_name)} does not settle (honk0's rounds are not monotone)"));
+        }
+        var broken = cx_broken_count();
+        let members = core::Core::fnspecs()[spec].cycle_members;
+        for k in 0..core::len(members) {
+            let m = core::at(members, k);
+            core::Core::fnrecords().push(core::Core::fnspecs()[m].record);
+            core::Core::fnspecs()[m].record = core::fnrecord_default();
+            core::Core::fnspecs()[m].prev = core::Core::fnrecords().len - 1;
+            core::Core::fnspecs()[m].stale = m != spec;
+        }
+        let last = tc::Tc::cyclerounds().len - 1;
+        tc::Tc::cyclerounds()[last].changed = false;
+        check_spec_body_once(spec, argvals, callline, call);
+        broken -= cx_broken_count();
+        broken = -broken;
+        let outer = tc::Tc::cyclerounds()[tc::Tc::cyclerounds().len - 1].changed;
+        var settled = broken == 0 && !outer;
+        for k in 0..core::len(members) {
+            let m = core::at(members, k);
+            if !core::Core::fnspecs()[m].stale {
+                let rec = core::Core::fnspecs()[m].record;
+                var prev_rec = core::fnrecord_default();
+                let pv = core::Core::fnspecs()[m].prev;
+                if pv >= 0 { prev_rec = core::Core::fnrecords()[pv]; }
+                settled = settled && same_record(rec, prev_rec, m);
+            }
+        }
+        for k in 0..core::len(members) { core::Core::fnspecs()[core::at(members, k)].prev = -1; }
+        if settled { break; }
+    }
+    tc::Tc::trim_cyclerounds(tc::Tc::cyclerounds().len - 1);
+    if core::Core::fnspecs()[spec].in_cycle && cycle_head(spec) == spec { tc::share_cycle_env_reads(spec); }
+}
+
+// x and y, both optional types (-1), name the same type.
+fn cx_same_type(x: i64, y: i64) -> bool {
+    if x >= 0 && y >= 0 { return tc::type_eq(x, y); }
+    return x < 0 && y < 0;
+}
+
+// Two Vec<(key, Vec<Option<TypeId>>)> are the same.
+fn cx_same_grows(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) {
+        let x = core::Core::pairs()[core::at(a, i)];
+        let y = core::Core::pairs()[core::at(b, i)];
+        let xt = core::pair_list(x.b);
+        let yt = core::pair_list(y.b);
+        if x.a != y.a || core::len(xt) != core::len(yt) { return false; }
+        for k in 0..core::len(xt) {
+            if !cx_same_type(core::at(xt, k), core::at(yt, k)) { return false; }
+        }
+    }
+    return true;
+}
+
+// Two Vec<(key, balance)> are the same.
+fn cx_same_pairs(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) {
+        let x = core::Core::pairs()[core::at(a, i)];
+        let y = core::Core::pairs()[core::at(b, i)];
+        if x.a != y.a || x.b != y.b { return false; }
+    }
+    return true;
+}
+
+fn same_record(a: core::FnRecord, b: core::FnRecord, spec: i64) -> bool {
+    if core::len(a.relative_stores) != core::len(b.relative_stores) { return false; }
+    for i in 0..core::len(a.relative_stores) {
+        let p = core::Core::relstores()[core::at(a.relative_stores, i)];
+        var any = false;
+        for k in 0..core::len(b.relative_stores) {
+            let q = core::Core::relstores()[core::at(b.relative_stores, k)];
+            if p.result == q.result && core::roots_same(p.source, q.source, core::CompareMode.Cycle)
+                && core::roots_same(p.destination, q.destination, core::CompareMode.Cycle) { any = true; break; }
+        }
+        if !any { return false; }
+    }
+    if a.may_return != b.may_return { return false; }
+    if core::len(a.ret_roots) != core::len(b.ret_roots) { return false; }
+    for i in 0..core::len(a.ret_roots) {
+        let p = core::Core::retroots()[core::at(a.ret_roots, i)];
+        let q = core::Core::retroots()[core::at(b.ret_roots, i)];
+        if !core::roots_same(p.alts, q.alts, core::CompareMode.Cycle) || p.writable != q.writable
+            || p.byte_view != q.byte_view || p.fresh_view != q.fresh_view || p.set != q.set { return false; }
+    }
+    if !cx_same_pairs(a.shrink_externals, b.shrink_externals) || !cx_same_pairs(a.shrink_params, b.shrink_params) { return false; }
+    if !cx_same_grows(a.grow_externals, b.grow_externals) { return false; }
+    if !cx_same_grows(a.grow_params, b.grow_params) { return false; }
+    if !core::list_eq(a.rebound_optionals, b.rebound_optionals) { return false; }
+    if core::len(a.shrink_external_bounds) != core::len(b.shrink_external_bounds)
+        || core::len(a.shrink_param_bounds) != core::len(b.shrink_param_bounds) { return false; }
+    for i in 0..core::len(a.shrink_external_bounds) {
+        let p = core::Core::boundshrinks()[core::at(a.shrink_external_bounds, i)];
+        let q = core::Core::boundshrinks()[core::at(b.shrink_external_bounds, i)];
+        if p.key != q.key || p.balance != q.balance || !cx_same_type(p.ty, q.ty) { return false; }
+    }
+    for i in 0..core::len(a.shrink_param_bounds) {
+        let p = core::Core::boundshrinks()[core::at(a.shrink_param_bounds, i)];
+        let q = core::Core::boundshrinks()[core::at(b.shrink_param_bounds, i)];
+        if p.key != q.key || p.balance != q.balance || !cx_same_type(p.ty, q.ty) { return false; }
+    }
+    if core::len(a.live_shrinks) != core::len(b.live_shrinks) { return false; }
+    for i in 0..core::len(a.live_shrinks) {
+        let p = core::Core::liveshrinks()[core::at(a.live_shrinks, i)];
+        let q = core::Core::liveshrinks()[core::at(b.live_shrinks, i)];
+        if p.shrunk != q.shrunk || p.shrunk_exact != q.shrunk_exact || p.live != q.live
+            || p.live_exact != q.live_exact || p.live_projected != q.live_projected
+            || p.byte_view != q.byte_view || p.grow_only != q.grow_only || p.contents != q.contents
+            || p.in_place != q.in_place || !cx_same_type(p.bound, q.bound) || !cx_same_type(p.pointee, q.pointee) {
+            return false;
+        }
+    }
+    if core::len(a.class_events) != core::len(b.class_events) { return false; }
+    for i in 0..core::len(a.class_events) {
+        let p = core::Core::storeevents()[core::at(a.class_events, i)];
+        let q = core::Core::storeevents()[core::at(b.class_events, i)];
+        if p.container != q.container || p.root != q.root || p.src != q.src || p.exact != q.exact
+            || p.byte_view != q.byte_view || p.bound != q.bound || p.slot != q.slot
+            || p.slice_ref != q.slice_ref || p.class_read != q.class_read
+            || !cx_same_type(p.pointee, q.pointee) || !cx_same_type(p.reached, q.reached) {
+            return false;
+        }
+    }
+    return true;
+}

@@ -1,0 +1,539 @@
+// Primary expressions, `with`, array literals, const for, constructors and
+// function values (honk0 parser/primary.rs).
+namespace p0;
+import .core;
+import .demand.core;
+import .core_ast;
+import .core_ast_nodes;
+import .core_ast_vec;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .token;
+import .p0_state;
+import .p0_lex;
+import .p0_recover;
+import .p0_util;
+import .p0_mod;
+import .p0_types;
+import .p0_expr;
+
+// A speculative parse of `<types>` after a name: the arguments, and whether
+// they are those of a call or a constructor.
+fn try_parse_tyargs() -> core::List, bool {
+    let sn = snap_begin();
+    advance();
+    let mark = core::Core::scratch().len;
+    while true {
+        let ty = parse_type(false);
+        if snap_reported(sn) {
+            core::Core::trim(mark);
+            snap_revert(sn);
+            return core::empty(), false;
+        }
+        core::Core::scratch().push(ty);
+        if !at(tok::Kind.Comma) { break; }
+        advance();
+        if at(tok::Kind.Gt) || at(tok::Kind.Shr) { break; }
+    }
+    if at(tok::Kind.Shr) {
+        s().lx.over = true;
+    } else if at(tok::Kind.Gt) {
+        advance();
+    } else {
+        core::Core::trim(mark);
+        snap_revert(sn);
+        return core::empty(), false;
+    }
+    if at(tok::Kind.LParen) || (at(tok::Kind.LCurly) && !s().in_cond) {
+        let l = core::close(mark);
+        snap_keep();
+        return l, true;
+    }
+    if at(tok::Kind.Dot) && !s().in_cond {
+        let s2 = save_state();
+        advance();
+        if at(tok::Kind.Ident) {
+            advance();
+            if at(tok::Kind.LCurly) {
+                restore_state(s2);
+                let l = core::close(mark);
+                snap_keep();
+                return l, true;
+            }
+        }
+        restore_state(s2);
+    }
+    core::Core::trim(mark);
+    snap_revert(sn);
+    return core::empty(), false;
+}
+
+fn unresolved(name: i64, ns: i64, args: core::List, line: core::Line) -> i64 {
+    return core::new_type(core::TypeKind.Unresolved { name: name, ns: ns, args: args, varmode: false,
+        expansion_binding: 0, expansion_error: 0 }, line);
+}
+
+fn parse_primary() -> i64 {
+    let line = loc();
+    let k = tt();
+    if k == tok::Kind.IntLit {
+        let val = ival();
+        let attr = attr_sym();
+        let uns = is_uns();
+        advance();
+        let id = core::new_node(core::NodeKind.IntLit { val: val, attr: attr, is_uns: uns }, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.FltLit {
+        let val = fval();
+        let attr = attr_sym();
+        advance();
+        let id = core::new_node(core::NodeKind.FltLit { val: val, attr: attr }, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.StrLit {
+        let val = strval();
+        let ml = multiline_str();
+        advance();
+        let id = core::new_node(core::NodeKind.StrLit { val: val, multiline: ml }, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.FStrLit { return parse_fstr(line); }
+    if k == tok::Kind.True || k == tok::Kind.False {
+        advance();
+        let id = core::new_node(core::NodeKind.BoolLit { v: k == tok::Kind.True }, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.NullLit {
+        advance();
+        let id = core::new_node(core::NodeKind.NullLit, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.SelfKw {
+        advance();
+        let id = core::new_node(core::NodeKind.SelfRef, line);
+        return core::finish(id, prev_loc());
+    }
+    if k == tok::Kind.Const && nt() == tok::Kind.For { return parse_const_for(line); }
+    if k == tok::Kind.LCurly { return parse_fun_val(line, false); }
+    if k == tok::Kind.LParen && nt() == tok::Kind.RParen {
+        advance();
+        advance();
+        return unit_value(line);
+    }
+    if k == tok::Kind.LParen {
+        advance();
+        let saved = s().in_cond;
+        let sl = s().stmt_level;
+        let se = s().stmt_ended;
+        s().in_cond = false;
+        s().stmt_level = false;
+        s().stmt_ended = false;
+        let e = parse_expr();
+        s().in_cond = saved;
+        s().stmt_level = sl;
+        s().stmt_ended = se;
+        expect_context(tok::Kind.RParen, "parenthesized expression");
+        return e;
+    }
+    if k == tok::Kind.LBracket { return parse_array_lit(line); }
+    if k == tok::Kind.Ident || k == tok::Kind.ColonColon {
+        if is_contextual("with") && (nt() == tok::Kind.Ident || nt() == tok::Kind.ColonColon) {
+            return parse_with_expr(line);
+        }
+        let ns, name = parse_qualified_name();
+        if at(tok::Kind.Lt) {
+            let tyargs, ok = try_parse_tyargs();
+            if ok {
+                if at(tok::Kind.LParen) {
+                    advance();
+                    let callee = core::new_node(core::NodeKind.Ident { name: name, ns: ns }, line);
+                    core::finish(callee, prev_loc());
+                    return parse_call_rest(callee, tyargs, line);
+                }
+                let t = unresolved(name, ns, tyargs, line);
+                if at(tok::Kind.Dot) {
+                    advance();
+                    let vname = expect_ident_context("variant literal");
+                    let vt = core::variant_of(t, vname, line);
+                    return parse_struct_lit_body(vt, line);
+                }
+                return parse_struct_lit_body(t, line);
+            }
+        }
+        if at(tok::Kind.LCurly) && !s().in_cond {
+            let t = unresolved(name, ns, core::empty(), line);
+            return parse_struct_lit_body(t, line);
+        }
+        let id = core::new_node(core::NodeKind.Ident { name: name, ns: ns }, line);
+        return core::finish(id, prev_loc());
+    }
+    fail_found("expression expected, found '");
+    let id = core::new_node(core::NodeKind.NullLit, line);
+    return core::finish(id, prev_loc());
+}
+
+fn parse_with_expr(line: core::Line) -> i64 {
+    advance();
+    var instance: i64 = -1;
+    if at(tok::Kind.Ident) && nt() == tok::Kind.Assign {
+        instance = expect_ident();
+        advance();
+    }
+    let name_at = loc();
+    let ns, name = parse_qualified_name();
+    // Language §11.1: a qualified name is used as written (`::X` names the
+    // global namespace's X); an unqualified prelude name (`Check`, `Abort`)
+    // resolves before the current namespace (step 4); any other in the
+    // current namespace, which later resolution falls back from.
+    let nt_text = core::text(name);
+    var handler_name = name;
+    if nt_text.len >= 2 && nt_text[..2] == "::" {
+        handler_name = core::intern(nt_text[2..]);
+    } else if has_path_sep(name) || nt_text == "Check" || nt_text == "Abort" {
+        handler_name = name;
+    } else {
+        handler_name = core::qualified(ns, name);
+    }
+    var inline_tyargs = core::empty();
+    if at(tok::Kind.Lt) { inline_tyargs = parse_tyargs(); }
+    var handler_args = core::empty();
+    var inline_members = core::empty();
+    var is_inline = false;
+    if at(tok::Kind.LParen) {
+        advance();
+        let mark = core::Core::scratch().len;
+        while tt() != tok::Kind.RParen && tt() != tok::Kind.Eof {
+            let a = parse_expr();
+            core::Core::scratch().push(a);
+            if !at(tok::Kind.Comma) { break; }
+            advance();
+        }
+        handler_args = core::close(mark);
+        expect(tok::Kind.RParen);
+    } else if at(tok::Kind.LCurly)
+        && (nt() == tok::Kind.Fn || (next_attr_is("effect") && nnt() == tok::Kind.Ident)) {
+        advance();
+        is_inline = true;
+        let mark = core::Core::scratch().len;
+        while tt() != tok::Kind.RCurly && tt() != tok::Kind.Eof {
+            let m = parse_handler_member();
+            if m >= 0 { core::Core::scratch().push(m); }
+        }
+        inline_members = core::close(mark);
+        expect(tok::Kind.RCurly);
+    }
+    if tt() != tok::Kind.LCurly {
+        fail_found("'{' or '(' expected after with handler, found '");
+        let id = core::new_node(core::NodeKind.NullLit, line);
+        return core::finish(id, prev_loc());
+    }
+    let body = parse_block_expr();
+    let id = core::new_node(core::NodeKind.WithExpr { handler_name: handler_name, handler_args: handler_args,
+        inline_tyargs: inline_tyargs, inline_members: inline_members, is_inline: is_inline, body: body }, line);
+    core::map_set(core::TAG_WITH_NAME_AT, id, 0, core::line_pair(name_at));
+    if instance >= 0 { core::map_set(core::TAG_WITH_INSTANCES, id, 0, instance); }
+    return core::finish(id, prev_loc());
+}
+
+fn parse_array_lit(line: core::Line) -> i64 {
+    advance();
+    let sc = s().in_cond;
+    let sl = s().stmt_level;
+    let se = s().stmt_ended;
+    s().in_cond = false;
+    s().stmt_level = false;
+    s().stmt_ended = false;
+    var elems = core::empty();
+    var fill_val: i64 = -1;
+    var fill_count: i64 = -1;
+    var cap_expr: i64 = -1;
+    if at(tok::Kind.DotDot) {
+        advance();
+        cap_expr = parse_expr();
+    } else if !at(tok::Kind.RBracket) {
+        let first = parse_expr();
+        if at(tok::Kind.Semi) {
+            advance();
+            fill_val = first;
+            fill_count = parse_expr();
+        } else {
+            let mark = core::Core::scratch().len;
+            core::Core::scratch().push(first);
+            while at(tok::Kind.Comma) {
+                advance();
+                if at(tok::Kind.RBracket) { break; }
+                let e = parse_expr();
+                core::Core::scratch().push(e);
+            }
+            elems = core::close(mark);
+        }
+    }
+    expect_context(tok::Kind.RBracket, "array literal");
+    s().in_cond = sc;
+    s().stmt_level = sl;
+    s().stmt_ended = se;
+    let id = core::new_node(core::NodeKind.ArrayLit { elems: elems, fill_val: fill_val, fill_count: fill_count,
+        cap_expr: cap_expr }, line);
+    return core::finish(id, prev_loc());
+}
+
+fn fail_arity(l: core::Line, arity: i64) {
+    var ab: u8[>..] = [];
+    format(ab, f"{arity}");
+    fail_at7(l, "const for source requires exactly ", ab, " binding(s)", "", "", "", "");
+}
+
+fn parse_const_for(line: core::Line) -> i64 { return parse_const_for_mode(false, false, line); }
+
+fn parse_const_for_mode(initializers: bool, arms: bool, line: core::Line) -> i64 {
+    expect_context(tok::Kind.Const, "const for");
+    expect_context(tok::Kind.For, "const for");
+    expect_context(tok::Kind.Lt, "const for bindings");
+    let nmark = core::Core::scratch().len;
+    var nn = 0;
+    while true {
+        let name_at = loc();
+        let name = expect_ident_context("const for binding");
+        for k in 0..nn {
+            if gathered(nmark, k) == name { fail_name_at(name_at, "duplicate const for binding: ", name, ""); }
+        }
+        core::Core::scratch().push(name);
+        nn++;
+        if !at(tok::Kind.Comma) { break; }
+        advance();
+    }
+    let names = core::close(nmark);
+    expect_closing_angle();
+    expect_context(tok::Kind.In, "const for");
+    var constants = core::empty();
+    var types = core::empty();
+    var source_at = loc();
+    var source = core::ExpansionSource.Types;
+    if at(tok::Kind.LBracket) {
+        advance();
+        let sc = s().in_cond;
+        let sl = s().stmt_level;
+        let se = s().stmt_ended;
+        s().in_cond = false;
+        s().stmt_level = false;
+        s().stmt_ended = false;
+        let mark = core::Core::scratch().len;
+        while tt() != tok::Kind.RBracket && tt() != tok::Kind.Eof {
+            let c = parse_expr();
+            core::Core::scratch().push(c);
+            if !at(tok::Kind.Comma) { break; }
+            advance();
+        }
+        constants = core::close(mark);
+        expect_context(tok::Kind.RBracket, "const for constant list");
+        s().in_cond = sc;
+        s().stmt_level = sl;
+        s().stmt_ended = se;
+        source = core::ExpansionSource.Constants;
+    } else {
+        source_at = loc();
+        let query = expect_ident_context("const for source");
+        let q = core::text(query);
+        if q == "fields" {
+            source = core::ExpansionSource.Fields;
+        } else if q == "variants" {
+            source = core::ExpansionSource.Variants;
+        } else if q == "types" {
+            source = core::ExpansionSource.Types;
+        } else {
+            fail_at(source_at, "const for source must be fields<T>, variants<E>, types<...>, or [constants]");
+            source = core::ExpansionSource.Types;
+        }
+        expect_context(tok::Kind.Lt, "const for source");
+        let mark = core::Core::scratch().len;
+        while tt() != tok::Kind.Gt && tt() != tok::Kind.Shr && tt() != tok::Kind.Eof {
+            let t = parse_type(false);
+            core::Core::scratch().push(t);
+            if !at(tok::Kind.Comma) { break; }
+            advance();
+        }
+        types = core::close(mark);
+        expect_closing_angle();
+        if source == core::ExpansionSource.Fields && core::len(types) != 1 { fail("fields requires exactly one type"); }
+        if source == core::ExpansionSource.Variants && core::len(types) != 1 { fail("variants requires exactly one type"); }
+    }
+    let arity = if source == core::ExpansionSource.Fields || source == core::ExpansionSource.Variants { 2 } else { 1 };
+    if core::len(names) != arity {
+        fail_arity(source_at, arity);
+    }
+    var inits = core::empty();
+    var arm_list = core::empty();
+    var body: i64 = -1;
+    var arm_fragments = false;
+    if initializers {
+        let l, d = parse_init_list(true);
+        inits = l;
+    } else if arms {
+        arm_fragments = true;
+        expect_context(tok::Kind.LCurly, "const for arms");
+        arm_list = parse_arms();
+        expect_context(tok::Kind.RCurly, "const for arms");
+    } else {
+        body = parse_block_expr();
+    }
+    let id = core::new_node(core::NodeKind.ConstFor { names: names, source: source, source_at: source_at,
+        constants: constants, types: types, inits: inits, arms: arm_list, arm_fragments: arm_fragments,
+        body: body }, line);
+    return core::finish(id, prev_loc());
+}
+
+// The initializers of a constructor, to its closing brace: the FieldInit
+// ids, and whether a trailing `..` takes the rest from defaults.
+fn parse_init_list(fragment: bool) -> core::List, bool {
+    let sc = s().in_cond;
+    let sl = s().stmt_level;
+    let se = s().stmt_ended;
+    s().in_cond = false;
+    s().stmt_level = false;
+    s().stmt_ended = false;
+    expect_context(tok::Kind.LCurly, "constructor initializers");
+    let mark = core::Core::scratch().len;
+    var default_all = false;
+    while tt() != tok::Kind.RCurly && tt() != tok::Kind.Eof {
+        if at(tok::Kind.DotDot) {
+            let dots = loc();
+            advance();
+            if fragment {
+                fail_at(dots, "trailing .. belongs to the whole constructor, not a const for fragment");
+            }
+            default_all = true;
+            break;
+        }
+        if at(tok::Kind.Const) && nt() == tok::Kind.For {
+            let cf = parse_const_for_mode(true, false, loc());
+            core::Core::inits().push(core::FieldInit { name: 0, val: cf, from_default: false, expansion_binding: 0,
+                accessor_owner: -1, name_at: no_line() });
+            core::Core::scratch().push(core::Core::inits().len - 1);
+            if !at(tok::Kind.Comma) { break; }
+            advance();
+            continue;
+        }
+        var name: i64 = 0;
+        var name_at = no_line();
+        if tt() == tok::Kind.Ident && nt() == tok::Kind.Colon {
+            name_at = loc();
+            name = ident_sym();
+            advance();
+            advance();
+        }
+        let val = parse_expr();
+        core::Core::inits().push(core::FieldInit { name: name, val: val, from_default: false, expansion_binding: 0,
+            accessor_owner: -1, name_at: name_at });
+        core::Core::scratch().push(core::Core::inits().len - 1);
+        if !at(tok::Kind.Comma) { break; }
+        advance();
+    }
+    expect_context(tok::Kind.RCurly, "struct literal");
+    s().in_cond = sc;
+    s().stmt_level = sl;
+    s().stmt_ended = se;
+    return core::close(mark), default_all;
+}
+
+fn parse_struct_lit_body(ty: i64, line: core::Line) -> i64 {
+    let inits, default_all = parse_init_list(false);
+    var named_count = 0;
+    let n = core::len(inits);
+    for i in 0..n {
+        let fi = core::Core::inits()[core::at(inits, i)];
+        var is_cf = false;
+        match core::Core::nodes()[fi.val].kind {
+            ConstFor c => { is_cf = true; },
+            _ => {},
+        }
+        if is_cf {
+            let id = core::new_node(core::NodeKind.StructLit { ty: ty, inits: inits, default_all: default_all }, line);
+            return core::finish(id, prev_loc());
+        }
+        if fi.name != 0 { named_count++; }
+    }
+    if named_count > 0 && named_count != n {
+        // At the first initializer that differs from the first's form.
+        let first_named = core::Core::inits()[core::at(inits, 0)].name != 0;
+        var at_l = loc();
+        var found = false;
+        for i in 0..n {
+            let fi = core::Core::inits()[core::at(inits, i)];
+            if !found && (fi.name == 0) == first_named {
+                found = true;
+                at_l = if fi.name_at.line != 0 { fi.name_at } else { core::Core::nodes()[fi.val].line };
+            }
+        }
+        fail_at(at_l, "struct literal mixes named and positional initializers");
+    }
+    let id = core::new_node(core::NodeKind.StructLit { ty: ty, inits: inits, default_all: default_all }, line);
+    return core::finish(id, prev_loc());
+}
+
+fn parse_fun_val(line: core::Line, has_explicit_params: bool) -> i64 {
+    expect_context(tok::Kind.LCurly, "function value");
+    var params = core::empty();
+    var explicit_params = false;
+    if at(tok::Kind.Ident) || at(tok::Kind.Var) {
+        let sn = snap_begin();
+        let mark = core::Core::scratch().len;
+        var n = 0;
+        var ok = true;
+        var has_dup = false;
+        var dup_line = no_line();
+        var dup_name: i64 = 0;
+        while true {
+            var is_var = false;
+            if at(tok::Kind.Var) {
+                advance();
+                is_var = true;
+            }
+            if !at(tok::Kind.Ident) {
+                ok = false;
+                break;
+            }
+            let p_line = loc();
+            let pname = ident_sym();
+            for k in 0..n {
+                if core::Core::params()[gathered(mark, k)].name == pname && !has_dup {
+                    has_dup = true;
+                    dup_line = p_line;
+                    dup_name = pname;
+                }
+            }
+            advance();
+            var ty: i64 = -1;
+            if at(tok::Kind.Colon) {
+                advance();
+                let t = parse_type(false);
+                if snap_reported(sn) {
+                    ok = false;
+                    break;
+                }
+                ty = t;
+            }
+            core::Core::params().push(core::Param { name: pname, ty: ty, default_val: -1, is_var: is_var,
+                is_tracked: false, line: p_line });
+            core::Core::scratch().push(core::Core::params().len - 1);
+            n++;
+            if !at(tok::Kind.Comma) { break; }
+            advance();
+        }
+        if ok && at(tok::Kind.FatArrow) {
+            advance();
+            if has_dup { fail_name_at(dup_line, "duplicate parameter name: ", dup_name, ""); }
+            params = core::close(mark);
+            explicit_params = true;
+            snap_keep();
+        } else {
+            core::Core::trim(mark);
+            snap_revert(sn);
+        }
+    }
+    let body = parse_block_body(line);
+    let id = core::new_node(core::NodeKind.FunVal { params: params, explicit_params: explicit_params, body: body }, line);
+    return core::finish(id, prev_loc());
+}

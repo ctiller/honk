@@ -1,0 +1,561 @@
+// What a call does to the arrays its callee shrinks (honk0
+// typecheck/builtins_callee_shrinks.rs).
+//
+// honk0's Hit is eight i64 on Tc::gr6(): root, bound (-1 none), arr (-1
+// none), growonly (0/1), balance (0 Balanced, 1 Unbalanced), how (0
+// "shrinks", 1 "may shrink"), order (a ShrinkOrder id, -1 none), viaclass
+// (0/1). FnRecord.shrink_params / shrink_externals entries are Pair ids
+// {a: key, b: 1 if Unbalanced else 0}; shrink_orders hold ShrinkOrder ids,
+// shrink_param_bounds / shrink_external_bounds BoundShrink ids, and a
+// ShrinkOrder's kills Pair ids {a: param, b: path sym}.
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .tc;
+import .tc_shrink_msg;
+
+fn cs_bal_int(b: core::ShrinkBalance) -> i64 {
+    return if b == core::ShrinkBalance.Unbalanced { 1 } else { 0 };
+}
+
+fn cs_bal_of(i: i64) -> core::ShrinkBalance {
+    return if i == 1 { core::ShrinkBalance.Unbalanced } else { core::ShrinkBalance.Balanced };
+}
+
+// Pushes a Hit for each target the roots' shrink reaches.
+fn collect_callee_shrink(roots: core::Roots, arr: i64, how: i64, balance: i64, order: i64, classbound: bool) {
+    var growonly = false;
+    if arr >= 0 {
+        growonly = tc::grow_only_tail(arr);
+    } else if core::roots_root(roots) >= 0 {
+        growonly = tc::is_grow_only_root_var(core::roots_root(roots));
+    }
+    let targets = tc::shrink_targets(roots, arr, false, classbound && growonly);
+    for i in 0..core::len(targets) {
+        let t = tc::Tc::shrinktargets()[core::at(targets, i)];
+        let r = t.root;
+        if r < 0 { continue; }
+        let root_exact = core::roots_exact(roots) && core::roots_root(roots) == r;
+        tc::Tc::gr6().push(r);
+        tc::Tc::gr6().push(if t.bound { arr } else { -1 });
+        tc::Tc::gr6().push(arr);
+        tc::Tc::gr6().push(if growonly { 1 } else { 0 });
+        tc::Tc::gr6().push(if growonly { 1 } else { balance });
+        tc::Tc::gr6().push(if root_exact { how } else { 1 });
+        tc::Tc::gr6().push(order);
+        tc::Tc::gr6().push(if t.viaclass { 1 } else { 0 });
+    }
+}
+
+// The shrink order the callee records for (param, external, bound), or -1.
+fn cs_find_order(rec: core::FnRecord, ordered: bool, param: i64, external: i64, bound: i64) -> i64 {
+    if !ordered { return -1; }
+    for i in 0..core::len(rec.shrink_orders) {
+        let id = core::at(rec.shrink_orders, i);
+        let o = core::Core::shrinkorders()[id];
+        if o.param != param || o.external != external { continue; }
+        if o.bound >= 0 && bound >= 0 {
+            if tc::type_eq(o.bound, bound) { return id; }
+        } else if o.bound < 0 && bound < 0 {
+            return id;
+        }
+    }
+    return -1;
+}
+
+// The pair {a == key} among entries, or -1.
+fn cs_find_pair(entries: core::List, key: i64) -> i64 {
+    for i in 0..core::len(entries) {
+        let p = core::at(entries, i);
+        if core::Core::pairs()[p].a == key { return p; }
+    }
+    return -1;
+}
+
+fn apply_callee_shrinks(at_: i64, spec: i64, argvals: core::List, name: i64, argnodes: core::List) {
+    apply_callee_shrinks(at_, spec, argvals, core::text(name), argnodes);
+}
+
+// Gives back what the stores of the call left changed: the variables'
+// reference provenance (entries v, val id on gr3 from amark) and the store
+// events set aside (sn of them from core storeevents index sfirst).
+fn restore_after_stores(amark: i64, sfirst: i64, sn: i64) {
+    var i = amark;
+    while i < tc::Tc::gr3().len {
+        let v = tc::Tc::gr3()[i];
+        let snap = core::Core::vals()[tc::Tc::gr3()[i + 1]];
+        core::Core::vardefs()[v].ref_prov = snap.prov;
+        core::Core::vardefs()[v].ref_root_known = snap.lvalue;
+        i += 2;
+    }
+    tc::Tc::trim_gr3(amark);
+    for k in 0..sn { tc::Tc::storeevents().push(core::Core::storeevents()[sfirst + k]); }
+}
+
+fn apply_callee_shrinks(at_: i64, spec: i64, argvals: core::List, name: const u8[:], argnodes: core::List) {
+    // The kills the callee may write are forgotten.
+    let prev_kills = tc::Tc::st().cur.kills;
+    let kmark = core::Core::scratch().len;
+    for i in 0..core::len(prev_kills) {
+        let kid = core::at(prev_kills, i);
+        if !tc::call_may_write(spec, argvals, tc::Tc::kills()[kid]) { core::Core::scratch().push(kid); }
+    }
+    tc::Tc::st().cur.kills = core::close(kmark);
+
+    captured_shrink_lends(at_, spec, argvals, name);
+    let hmark = tc::Tc::gr6().len;
+    let storesbase = tc::Tc::storeevents().len;
+    var origins = core::empty();
+    let current = tc::cur_real_frame().spec_;
+    let classbase = if current >= 0 { core::len(core::Core::fnspecs()[current].record.class_events) } else { 0 };
+    let saved_replay = tc::Tc::st().replay;
+    tc::Tc::st().replay = Replay { origin: -1, classorigins: core::empty(), classbase: classbase };
+    // A callee's shrinks under what the caller holds are judged before
+    // the stores the call makes (which come after them in the callee),
+    // where the call's order is known: outside a recursive cycle.
+    let sp = core::Core::fnspecs()[spec];
+    let replay_first = !sp.in_progress && !sp.in_cycle && !tc::fn_is_rec(sp.sf) && !sp.is_fun_val;
+    if replay_first {
+        tc::apply_callee_live_shrinks(at_, spec, argvals, name);
+    }
+    // A call of the function itself is judged, for the shrinks it
+    // makes, against what holds what before its stores: its body
+    // judges a store before a shrink where it makes them (§7.8).
+    let self_call = tc::cur_real_frame().sf == sp.sf;
+    let bmark = tc::Tc::gr2().len;
+    if self_call {
+        tc::visible_vars() { v =>
+            var snap = core::val_default();
+            snap.prov = core::Core::vardefs()[v].ref_prov;
+            snap.lvalue = core::Core::vardefs()[v].ref_root_known;
+            core::Core::vals().push(snap);
+            tc::Tc::gr2().push(v);
+            tc::Tc::gr2().push(core::Core::vals().len - 1);
+        };
+    }
+    tc::apply_callee_stores(spec, argvals, at_, origins);
+    let amark = tc::Tc::gr3().len;
+    var sfirst = 0;
+    var sn = 0;
+    if self_call {
+        var i = bmark;
+        while i < tc::Tc::gr2().len {
+            let v = tc::Tc::gr2()[i];
+            let before = core::Core::vals()[tc::Tc::gr2()[i + 1]];
+            var cur = core::val_default();
+            cur.prov = core::Core::vardefs()[v].ref_prov;
+            cur.lvalue = core::Core::vardefs()[v].ref_root_known;
+            core::Core::vals().push(cur);
+            tc::Tc::gr3().push(v);
+            tc::Tc::gr3().push(core::Core::vals().len - 1);
+            core::Core::vardefs()[v].ref_prov = before.prov;
+            core::Core::vardefs()[v].ref_root_known = before.lvalue;
+            i += 2;
+        }
+        let from = if storesbase < tc::Tc::storeevents().len { storesbase } else { tc::Tc::storeevents().len };
+        sfirst = core::Core::storeevents().len;
+        sn = tc::Tc::storeevents().len - from;
+        for k in from..tc::Tc::storeevents().len { core::Core::storeevents().push(tc::Tc::storeevents()[k]); }
+        tc::Tc::trim_storeevents(from);
+    }
+    tc::Tc::trim_gr2(bmark);
+    var classorigins = tc::Tc::st().replay.classorigins;
+    if classorigins.n < 0 { classorigins = core::empty(); }
+    tc::Tc::st().replay = saved_replay;
+
+    let rec, has_rec = tc::record_of(spec);
+    if !has_rec {
+        restore_after_stores(amark, sfirst, sn);
+        return;
+    }
+
+    let ordered = !sp.in_progress && !sp.in_cycle && !tc::fn_is_rec(sp.sf) && !sp.is_fun_val;
+    let n_types = core::len(sp.arg_types);
+    let n_params = core::len(sp.params);
+
+    for i in 0..core::len(argvals) {
+        if i >= n_types { break; }
+        let arg_val = core::Core::vals()[core::at(argvals, i)];
+        let vi = n_params + i;
+        let pe = cs_find_pair(rec.shrink_params, vi);
+        if pe >= 0 {
+            let bal = core::Core::pairs()[pe].b;
+            let order = cs_find_order(rec, ordered, vi, -1, -1);
+            collect_callee_shrink(arg_val.held.roots, -1, 0, bal, order, false);
+        }
+        let pt = core::at(sp.arg_types, i);
+        let recorded = cs_find_pair(rec.shrink_params, i);
+        if recorded < 0 { continue; }
+        let bal = core::Core::pairs()[recorded].b;
+        if !core::is_ref_or_slice(core::Core::types()[pt]) {
+            let roots = tc::class_arg_roots(pt, arg_val);
+            let order = cs_find_order(rec, ordered, i, -1, -1);
+            collect_callee_shrink(roots, -1, 0, bal, order, false);
+            continue;
+        }
+        if core::val_root(arg_val) < 0 { continue; }
+        match core::Core::types()[pt].kind {
+            Ref r => {
+                if tc::class_of(r.sub) == core::SizeClass.Resizable {
+                    let order = cs_find_order(rec, ordered, i, -1, -1);
+                    let loaded = tc::load_type(r.sub);
+                    collect_callee_shrink(arg_val.prov.roots, loaded, 0, bal, order, false);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    for bi in 0..core::len(rec.shrink_param_bounds) {
+        let b = core::Core::boundshrinks()[core::at(rec.shrink_param_bounds, bi)];
+        if b.key >= n_params {
+            let p = b.key - n_params;
+            if p < core::len(argvals) {
+                var roots = core::Core::vals()[core::at(argvals, p)].held.roots;
+                core::roots_weaken(roots);
+                let order = cs_find_order(rec, ordered, b.key, -1, b.ty);
+                collect_callee_shrink(roots, b.ty, 1, cs_bal_int(b.balance), order, true);
+            }
+            continue;
+        }
+        if b.key >= core::len(argvals) { continue; }
+        let pt = core::at(sp.arg_types, b.key);
+        let argv = core::Core::vals()[core::at(argvals, b.key)];
+        var roots = tc::class_arg_roots(pt, argv);
+        core::roots_weaken(roots);
+        bound_param_roots(roots, b, pt, argv);
+        let order = cs_find_order(rec, ordered, b.key, -1, b.ty);
+        collect_callee_shrink(roots, b.ty, 1, cs_bal_int(b.balance), order, true);
+    }
+
+    let ocmark = tc::Tc::gr4().len;
+    for ei in 0..core::len(rec.shrink_externals) {
+        let pe = core::at(rec.shrink_externals, ei);
+        let vd = core::Core::pairs()[pe].a;
+        let balance = core::Core::pairs()[pe].b;
+        var storage = -1;
+        let base = core::Core::vardefs()[vd].component_base;
+        if base >= 0 {
+            let si = tc::get_struct_inst(base);
+            let ft = core::at(core::Core::structinsts()[si].ftypes, core::Core::vardefs()[vd].component_field);
+            if ft >= 0 { storage = tc::load_type(ft); }
+        }
+        // A variable the running function reaches itself (an outer one it
+        // captures too) is the one shrunk, not a parameter's class (§9.7).
+        var own = false;
+        if tc::Tc::frames().len > 0 {
+            let f = tc::Tc::frames()[tc::Tc::frames().len - 1];
+            let d = core::Core::vardefs()[vd];
+            own = f.sf >= 0 && d.ty >= 0 && !d.is_global && d.owner_spec != f.spec_ && tc::depth(vd) <= f.scopebase;
+        }
+        var mapped = core::roots_default();
+        if own {
+            core::roots_set(mapped, vd, true, -1, false);
+            tc::Tc::gr4().push(vd);
+        } else {
+            mapped = tc::map_class(spec, vd, argvals);
+        }
+        let order = cs_find_order(rec, ordered, -1, vd, -1);
+        collect_callee_shrink(mapped, storage, 0, balance, order, false);
+    }
+
+    for bi in 0..core::len(rec.shrink_external_bounds) {
+        let b = core::Core::boundshrinks()[core::at(rec.shrink_external_bounds, bi)];
+        var one = tc::map_class(spec, b.key, argvals);
+        core::roots_weaken(one);
+        let order = cs_find_order(rec, ordered, -1, b.key, b.ty);
+        collect_callee_shrink(one, b.ty, 1, cs_bal_int(b.balance), order, false);
+    }
+
+    judge_hits(at_, name, hmark, ocmark, storesbase, origins, classorigins, classbase, argnodes, argvals);
+
+    restore_after_stores(amark, sfirst, sn);
+    tc::Tc::trim_gr4(ocmark);
+    tc::Tc::trim_gr6(hmark);
+    if !replay_first {
+        tc::apply_callee_live_shrinks(at_, spec, argvals, name);
+    }
+}
+
+// Narrows a class bound's roots to what the holder behind the argument holds.
+fn bound_param_roots(roots: core::Roots&, b: core::BoundShrink, pt: i64, argv: core::Val) {
+    var holder = -1;
+    if core::is_ref_or_slice(core::Core::types()[pt]) { holder = tc::holder_source(argv.prov.roots); }
+    var valid_holder = -1;
+    if holder >= 0 {
+        let hty = core::Core::vardefs()[holder].ty;
+        if hty >= 0 && !core::Core::vardefs()[holder].is_global && !core::is_ref_or_slice(core::Core::types()[hty]) {
+            valid_holder = holder;
+        }
+    }
+    var held = core::roots_default();
+    if valid_holder >= 0 { held = tc::held_at(argv.prov.roots, false); }
+    let own = tc::cur_real_frame().spec_;
+    if core::roots_none(held) || held.unknown { return; }
+    var all_ok = true;
+    for i in 0..core::len(held.alts) {
+        let a = core::roots_alt(held, i);
+        var ok = false;
+        if a.exact {
+            if a.root >= 0 {
+                let rt = core::Core::vardefs()[a.root].ty;
+                ok = rt >= 0 && !core::is_ref_or_slice(core::Core::types()[rt]);
+            }
+        } else {
+            ok = cs_ownclass(own, a.root) || a.root == valid_holder;
+        }
+        if !ok { all_ok = false; }
+    }
+    if !all_ok { return; }
+    core::roots_clear(roots);
+    for i in 0..core::len(held.alts) {
+        var a = core::roots_alt(held, i);
+        a.from_ = -1;
+        a.classread = false;
+        if !a.exact && cs_ownclass(own, a.root) {
+            core::roots_add_alt(roots, a);
+            continue;
+        }
+        if a.root == valid_holder && !a.exact {
+            if b.ty >= 0 {
+                let holder_ty = tc::load_type(core::Core::vardefs()[valid_holder].ty);
+                if !tc::may_hold_value_of(holder_ty, b.ty) { continue; }
+            }
+            a.exact = true;
+        }
+        if a.root >= 0 && core::Core::vardefs()[a.root].ty >= 0 {
+            let rt = tc::load_type(core::Core::vardefs()[a.root].ty);
+            let reached = tc::reached_through_refs(rt);
+            var leads = false;
+            if b.ty >= 0 {
+                for k in 0..core::len(reached) {
+                    if tc::may_hold_value_of(core::at(reached, k), b.ty) { leads = true; }
+                }
+            }
+            if !leads && b.ty >= 0 && !tc::may_hold_value_of(rt, b.ty) { continue; }
+            a.exact = !leads && b.ty >= 0 && tc::can_contain(rt, b.ty);
+            core::roots_add_alt(roots, a);
+        }
+    }
+}
+
+fn cs_ownclass(own: i64, r: i64) -> bool {
+    if own < 0 || r < 0 { return false; }
+    return tc::is_class_root(r) && core::contains(core::Core::fnspecs()[own].class_roots, r);
+}
+
+fn cs_hit(hmark: i64, k: i64, field: i64) -> i64 {
+    return tc::Tc::gr6()[hmark + k * 8 + field];
+}
+
+fn cs_is_own_capture(ocmark: i64, v: i64) -> bool {
+    for i in ocmark..tc::Tc::gr4().len {
+        if tc::Tc::gr4()[i] == v { return true; }
+    }
+    return false;
+}
+
+// Judges each Hit collected (gr6 from hmark): the shrink it is, and
+// reports or records it.
+fn judge_hits(at_: i64, name: const u8[:], hmark: i64, ocmark: i64, storesbase: i64, origins: core::List, classorigins: core::List, classbase: i64, argnodes: core::List, argvals: core::List) {
+    let nh = (tc::Tc::gr6().len - hmark) / 8;
+    for hi in 0..nh {
+        let root = cs_hit(hmark, hi, 0);
+        let bound = cs_hit(hmark, hi, 1);
+        let arr = cs_hit(hmark, hi, 2);
+        let growonly = cs_hit(hmark, hi, 3) == 1;
+        let hbal = cs_hit(hmark, hi, 4);
+        let how_may = cs_hit(hmark, hi, 5) == 1;
+        let order = cs_hit(hmark, hi, 6);
+        let viaclass = cs_hit(hmark, hi, 7) == 1;
+        var judged = 1;
+        if !(growonly || hbal == 1) {
+            var bal = hbal;
+            for ui in 0..nh {
+                let uroot = cs_hit(hmark, ui, 0);
+                // A capture the callee shrinks is disjoint from its
+                // parameters' targets (§9.7).
+                if cs_is_own_capture(ocmark, uroot) != cs_is_own_capture(ocmark, root) { continue; }
+                if cs_hit(hmark, ui, 3) == 1 { continue; }
+                if tc::may_alias_roots(root, bound < 0, uroot, cs_hit(hmark, ui, 1) < 0) == Alias.No { continue; }
+                if cs_hit(hmark, ui, 4) == 1 {
+                    bal = 1;
+                    break;
+                }
+            }
+            judged = bal;
+        }
+
+        let how: const u8[:] = if how_may { "may shrink" } else { "shrinks" };
+        let what = core::intern(f"call {name}, which {how}");
+        let root_name = cap_storage_name(root);
+        let op = core::intern(f"{core::text(what)} {core::text(root_name)}");
+
+        if growonly {
+            let saved_callorder = tc::Tc::st().callorder;
+            let saved_kills = tc::Tc::st().cur.kills;
+            if order >= 0 {
+                let o = core::Core::shrinkorders()[order];
+                tc::Tc::st().callorder = CallOrder { base: storesbase, origins: origins, before: o.before, classorigins: classorigins, classbase: classbase };
+                // The callee empties these after the stores it made
+                // before the shrink: the kill follows those (§5.1).
+                var pos = 0;
+                var oi = core::len(origins) - 1;
+                while oi >= 0 {
+                    let og = core::at(origins, oi);
+                    if og >= 0 && og < o.before {
+                        pos = oi + 1;
+                        break;
+                    }
+                    oi--;
+                }
+                let kill_at = storesbase + pos;
+                let kmark = core::Core::scratch().len;
+                for ki in 0..core::len(o.kills) {
+                    let pr = core::Core::pairs()[core::at(o.kills, ki)];
+                    let k = process_arg_kill(pr.a, pr.b, argnodes, argvals, kill_at);
+                    if k >= 0 { core::Core::scratch().push(k); }
+                }
+                let added = core::close(kmark);
+                var l = saved_kills;
+                for ai in 0..core::len(added) { l = core::push(l, core::at(added, ai)); }
+                tc::Tc::st().cur.kills = l;
+            }
+            tc::grow_only_shrink_at(at_, what, root, GrowShrinkTarget { what: root_name, bound: bound, arr: arr, viaclass: viaclass });
+            tc::Tc::st().callorder = saved_callorder;
+            tc::Tc::st().cur.kills = saved_kills;
+        } else if judged == 1 {
+            tc::shrink_grow_shrink(at_, op, root, root_name, bound, core::ShrinkBalance.Unbalanced);
+        } else {
+            tc::note_shrink(root, bound, cs_bal_of(judged));
+        }
+
+        tc::note_shrink_event(at_, root, bound, op, arr);
+    }
+}
+
+// The Kill id the callee's emptying of param p's path makes at the call, or -1.
+fn process_arg_kill(p: i64, path: i64, argnodes: core::List, argvals: core::List, storesbase: i64) -> i64 {
+    if p < 0 { return -1; }
+    let pu = p;
+    if pu >= core::len(argnodes) || pu >= core::len(argvals) { return -1; }
+    let v = core::Core::vals()[core::at(argvals, pu)];
+    if !core::val_exact(v) { return -1; }
+    let x = core::val_root(v);
+    if x < 0 { return -1; }
+    if core::Core::vardefs()[x].is_global || tc::is_temp(x) || core::Core::vardefs()[x].captured { return -1; }
+    var n = core::at(argnodes, pu);
+    if n < 0 { return -1; }
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd { n = u.expr; }
+        },
+        _ => {},
+    }
+    var base = -1;
+    var bpath = 0;
+    if !tc::kill_path(n, base, bpath) { return -1; }
+    if base < 0 { return -1; }
+    let bty = core::Core::vardefs()[base].ty;
+    var ok = false;
+    if bty >= 0 {
+        if core::is_ref_or_slice(core::Core::types()[bty]) {
+            ok = core::roots_exact(core::Core::vardefs()[base].ref_prov.roots)
+                && core::roots_root(core::Core::vardefs()[base].ref_prov.roots) == x;
+        } else {
+            ok = base == x;
+        }
+    } else {
+        ok = base == x;
+    }
+    if !ok { return -1; }
+    tc::Tc::kills().push(Kill { container: x, base: base, path: core::intern(f"{core::text(bpath)}{core::text(path)}"), at: storesbase });
+    return tc::Tc::kills().len - 1;
+}
+
+// A call of a function that shrinks a variable it captures is an excl
+// use of that variable (§7.5, §9.7): an argument viewing it is lent for
+// the whole call beside the shrink (§9.6).
+fn captured_shrink_lends(at_: i64, spec: i64, argvals: core::List, name: const u8[:]) {
+    let sf = core::Core::fnspecs()[spec].sf;
+    if !core::Core::functions()[sf].is_nested { return; }
+    let smark = core::Core::scratch().len;
+    let ext = core::Core::fnspecs()[spec].record.shrink_externals;
+    for i in 0..core::len(ext) {
+        let v = core::Core::pairs()[core::at(ext, i)].a;
+        if !core::Core::vardefs()[v].is_global && !tc::is_class_root(v) { core::Core::scratch().push(v); }
+    }
+    let shrunk = core::close(smark);
+    // What the function reaches through its other captures may be the
+    // storage it takes exclusively (§9.6, §9.7).
+    // (A handler's operation reaches its own storage by design.)
+    var named = core::empty();
+    if !tc::text_starts(core::text(core::Core::functions()[sf].qname), "__honk_op_") {
+        tc::named_outside(spec, named);
+    }
+    let cut = tc::text_find(name, "__with", 0);
+    let callee = if cut >= 0 { name[..cut] } else { name };
+    for si in 0..core::len(shrunk) {
+        let x = core::at(shrunk, si);
+        for ni in 0..core::len(named) {
+            let g = core::at(named, ni);
+            let gt = core::Core::vardefs()[g].ty;
+            if gt < 0 { continue; }
+            let gd = core::Core::vardefs()[g];
+            // (Nor an instance's storage, a `with` region's own, which
+            // a handler's lend binds under the lent array's name.)
+            let storage = tc::text_starts(core::text(gd.name), "__i")
+                || gd.name == core::Core::vardefs()[x].name
+                || core::surface_local_display_has(gd.line, gd.name);
+            if g == x || storage || gd.is_param || !core::is_ref_or_slice(core::Core::types()[gt]) { continue; }
+            if !core::roots_has(gd.ref_prov.roots, x) { continue; }
+            let gn = core::text(tc::var_display(g));
+            let xn = core::text(tc::var_display(x));
+            let l = tc::callee_name_at(at_);
+            tc::error_line(l, core::intern(f"cannot call {callee}: it shrinks {xn} while {gn} is still used, and {gn} may refer into {xn} (§9.6)"));
+        }
+    }
+    for si in 0..core::len(shrunk) {
+        let x = core::at(shrunk, si);
+        for i in 0..core::len(argvals) {
+            if i >= core::len(core::Core::fnspecs()[spec].arg_types) { continue; }
+            let pt = core::at(core::Core::fnspecs()[spec].arg_types, i);
+            if !core::is_ref_or_slice(core::Core::types()[pt]) { continue; }
+            let a = core::Core::vals()[core::at(argvals, i)];
+            if core::roots_has(a.prov.roots, x) && i < core::len(core::Core::fnspecs()[spec].params) {
+                let p = core::at(core::Core::fnspecs()[spec].params, i);
+                let pn = core::text(core::Core::vardefs()[p].name);
+                let xn = core::text(tc::var_display(x));
+                tc::error(at_, core::intern(f"cannot call {callee}: it shrinks {xn} while {pn} is still used, and {pn} may refer into {xn} (§9.6)"));
+            }
+        }
+    }
+}
+
+// How the function running names storage `r` a callee shrinks: an
+// instance's storage it reaches through the bare capability its row names is
+// that capability's (`Store.g`), else as the instance's `with` names it.
+fn cap_storage_name(r: i64) -> i64 {
+    let shown = tc::var_display(r);
+    let st = core::text(shown);
+    let dot = tc::text_find(st, ".", 0);
+    if dot < 0 { return shown; }
+    let inst = st[..dot];
+    let rest = st[dot + 1..];
+    let cap = core::surface_inst_cap(core::intern(inst));
+    if cap < 0 { return shown; }
+    let sf = tc::cur_real_frame().sf;
+    if sf < 0 { return shown; }
+    let fname0 = core::text(core::Core::functions()[sf].name);
+    let cut = tc::text_find(fname0, "__", 0);
+    let fname = core::intern(if cut >= 0 { fname0[..cut] } else { fname0 });
+    if core::surface_bare_rows_has(fname) && core::contains(core::surface_bare_rows(fname), cap) {
+        return core::intern(f"{core::text(cap)}.{rest}");
+    }
+    return shown;
+}

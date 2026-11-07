@@ -1,0 +1,561 @@
+// Port of honk0 crates/honk0/src/codegen/types_layout.rs: type equality,
+// instance lookup, size classes, layouts and sizes, C names. (The type
+// mangling is honkc/cg_types_mangle.honk.) A TypeId or id that is an
+// `Option` is -1 for None; a `&'static str` result is a Str.
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .core_ast_types;
+import .core_ast;
+import .core_ast_ints;
+import .core_ast_names;
+import .cg_state;
+import .cg_stacks;
+
+// The i-th variant record id of enum en.
+fn ty_variant(en: i64, vi: i64) -> i64 { return core::at(core::Core::enums()[en].variants, vi); }
+
+// The i-th Field record of a Vec<Field>.
+fn ty_field(fields: core::List, i: i64) -> core::Field { return core::Core::fields()[core::at(fields, i)]; }
+
+fn empty_layout(fields: core::List) -> bool {
+    for i in 0..core::len(fields) {
+        let f = ty_field(fields, i);
+        if !(f.is_pad && f.pad_size <= 0) { return false; }
+    }
+    return true;
+}
+
+// Equality of two Option<IntStorage> length storages.
+fn ty_ls_eq(ha: bool, la: core::IntStorage, hb: bool, lb: core::IntStorage) -> bool {
+    if ha != hb { return false; }
+    return !ha || la == lb;
+}
+
+fn t_eq(a: i64, b: i64) -> bool {
+    if a == b { return true; }
+    match core::Core::types()[a].kind {
+        PrimInt x => {
+            match core::Core::types()[b].kind {
+                PrimInt y => { return x.v == y.v; },
+                _ => { return false; },
+            }
+        },
+        PrimFloat x => {
+            match core::Core::types()[b].kind {
+                PrimFloat y => { return x.is_f32 == y.is_f32; },
+                _ => { return false; },
+            }
+        },
+        PrimBool => {
+            match core::Core::types()[b].kind { PrimBool => { return true; }, _ => { return false; } }
+        },
+        Void => {
+            match core::Core::types()[b].kind { Void => { return true; }, _ => { return false; } }
+        },
+        Fn x => {
+            match core::Core::types()[b].kind { Fn y => { return true; }, _ => { return false; } }
+        },
+        Struct x => {
+            match core::Core::types()[b].kind {
+                Struct y => { return si(a) == si(b); },
+                _ => { return false; },
+            }
+        },
+        Enum x => {
+            match core::Core::types()[b].kind {
+                Enum y => { return x.varmode == y.varmode && ei_of(a) == ei_of(b); },
+                _ => { return false; },
+            }
+        },
+        Slice x => {
+            match core::Core::types()[b].kind {
+                Slice y => { return t_eq(x.sub, y.sub); },
+                _ => { return false; },
+            }
+        },
+        Array x => {
+            match core::Core::types()[b].kind {
+                Array y => {
+                    if x.akind != y.akind || !t_eq(x.sub, y.sub) { return false; }
+                    if x.akind == core::ArrayKind.Fixed || x.akind == core::ArrayKind.Limited {
+                        return arr_size(a) == arr_size(b);
+                    }
+                    if x.akind == core::ArrayKind.Var { return len_store(a) == len_store(b); }
+                    return true;
+                },
+                _ => { return false; },
+            }
+        },
+        Ref x => {
+            match core::Core::types()[b].kind {
+                Ref y => {
+                    return x.optional == y.optional && ty_ls_eq(x.has_len, x.len_storage, y.has_len, y.len_storage)
+                        && t_eq(x.sub, y.sub);
+                },
+                _ => { return false; },
+            }
+        },
+        Variant x => {
+            match core::Core::types()[b].kind {
+                Variant y => { return x.variant == y.variant && t_eq(x.adt, y.adt); },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+}
+
+// Whether two Vec<TypeId> hold t_eq types, pairwise.
+fn ty_args_eq(x: core::List, y: core::List) -> bool {
+    if core::len(x) != core::len(y) { return false; }
+    for i in 0..core::len(x) {
+        if !t_eq(core::at(x, i), core::at(y, i)) { return false; }
+    }
+    return true;
+}
+
+fn si(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Struct s => {
+            if s.inst >= 0 { return s.inst; }
+            let insts = core::Core::structs()[s.st].insts;
+            for i in 0..core::len(insts) {
+                let id = core::at(insts, i);
+                if ty_args_eq(core::Core::structinsts()[id].args, s.args) { return id; }
+            }
+            return abort("struct instance not found");
+        },
+        _ => { return abort("unreachable"); },
+    }
+}
+
+fn ei_of(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Enum e => {
+            if e.inst >= 0 { return e.inst; }
+            let insts = core::Core::enums()[e.en].insts;
+            for i in 0..core::len(insts) {
+                let id = core::at(insts, i);
+                if ty_args_eq(core::Core::enuminsts()[id].args, e.args) { return id; }
+            }
+            return abort("enum instance not found");
+        },
+        _ => { return abort("unreachable"); },
+    }
+}
+
+fn ei_var(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Variant v => { return ei_of(v.adt); },
+        _ => { return abort("not a variant type"); },
+    }
+}
+
+// The Vec<Field> (a List of Field ids) of layout run i of t; run_count and
+// run_ftypes (cg_mod.honk) give the runs and their field types.
+fn run_fields(t: i64, i: i64) -> core::List {
+    match core::Core::types()[t].kind {
+        Struct s => { return core::Core::structs()[core::Core::structinsts()[si(t)].st].fields; },
+        Enum e => { return core::Core::variants()[ty_variant(core::Core::enuminsts()[ei_of(t)].en, i)].fields; },
+        Variant v => {
+            let en = core::Core::enuminsts()[ei_var(t)].en;
+            return core::Core::variants()[ty_variant(en, v.variant)].fields;
+        },
+        _ => { return core::empty(); },
+    }
+}
+
+// The LayoutKey of run i of t.
+fn run_key(t: i64, i: i64) -> LayoutKey {
+    match core::Core::types()[t].kind {
+        Struct s => { return LayoutKey.Struct { v: si(t) }; },
+        Enum e => { return LayoutKey.Variant { inst: ei_of(t), variant: i }; },
+        Variant v => { return LayoutKey.Variant { inst: ei_var(t), variant: v.variant }; },
+        _ => { return abort("run_key of a non-ADT"); },
+    }
+}
+
+// The shared-map key of a LayoutKey (honkc/maptags.honk TAG_CG_LAYOUTS).
+fn layout_key1(k: LayoutKey) -> i64 {
+    match k { Struct s => { return s.v; }, Variant v => { return v.inst; } }
+}
+
+fn layout_key2(k: LayoutKey) -> i64 {
+    match k { Struct s => { return -1; }, Variant v => { return v.variant; } }
+}
+
+fn ty_rank(c: core::SizeClass) -> i64 {
+    match c { Fixed => { return 0; }, Variable => { return 1; }, Resizable => { return 2; }, Root => { return 3; } }
+}
+
+fn ty_class(r: i64) -> core::SizeClass {
+    if r == 0 { return core::SizeClass.Fixed; }
+    if r == 1 { return core::SizeClass.Variable; }
+    if r == 2 { return core::SizeClass.Resizable; }
+    return core::SizeClass.Root;
+}
+
+fn cls(t: i64) -> core::SizeClass {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint { return core::SizeClass.Variable; }
+            return core::SizeClass.Fixed;
+        },
+        Ref r => {
+            if r.has_len && r.len_storage == core::IntStorage.Varint { return core::SizeClass.Variable; }
+            return core::SizeClass.Fixed;
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Var { return core::SizeClass.Variable; }
+            if a.akind == core::ArrayKind.Limited && arr_size(t) < 0 { return core::SizeClass.Variable; }
+            if a.akind == core::ArrayKind.Grow || a.akind == core::ArrayKind.GrowShrink { return core::SizeClass.Resizable; }
+            return core::SizeClass.Fixed;
+        },
+        Struct s => { return core::Core::structinsts()[si(t)].sclass; },
+        Enum e => {
+            if e.varmode { return core::Core::enuminsts()[ei_of(t)].var_class; }
+            return core::SizeClass.Fixed;
+        },
+        Variant v => {
+            var c: i64 = 0;
+            let nr = run_count(t);
+            for r in 0..nr {
+                let fts = run_ftypes(t, r);
+                for k in 0..core::len(fts) {
+                    let ft = core::at(fts, k);
+                    if ft >= 0 {
+                        let x = ty_rank(cls(ft));
+                        if x > c { c = x; }
+                    }
+                }
+            }
+            return ty_class(c);
+        },
+        _ => { return core::SizeClass.Fixed; },
+    }
+}
+
+// The index of the last real (non-pad) field, -1 if none.
+fn ty_last_real(fields: core::List) -> i64 {
+    var i = core::len(fields) - 1;
+    while i >= 0 {
+        if !ty_field(fields, i).is_pad { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn fo_tail_hdr(t: i64, obj: i64) -> i64 {
+    let sinst = si(t);
+    let fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+    let ti = ty_last_real(fields);
+    if ti < 0 { abort("no real field"); }
+    let fname = sanitize(core::text(ty_field(fields, ti).name));
+    let s = str_of(f"{str_text(obj)}.{str_text(fname)}");
+    let ft = core::at(core::Core::structinsts()[sinst].ftypes, ti);
+    if ft < 0 { abort("ftype missing"); }
+    if is_frame_obj(ft) { return fo_tail_hdr(ft, s); }
+    return s;
+}
+
+fn fo_tail_arr(t: i64) -> i64 {
+    let sinst = si(t);
+    let fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+    let ti = ty_last_real(fields);
+    if ti < 0 { abort("no real field"); }
+    let ft = core::at(core::Core::structinsts()[sinst].ftypes, ti);
+    if ft < 0 { abort("ftype missing"); }
+    if is_frame_obj(ft) { return fo_tail_arr(ft); }
+    return ft;
+}
+
+fn fo_prefix_size(t: i64) -> i64 {
+    let c = ct(t, true);
+    return str_of(f"(sizeof({str_text(c)}) - sizeof(gs_rhdr))");
+}
+
+fn fo_bytes_prefix(t: i64) -> i64 {
+    let sinst = si(t);
+    let fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+    let ftypes = core::Core::structinsts()[sinst].ftypes;
+    var n: i64 = 0;
+    for i in 0..core::len(fields) {
+        let f = ty_field(fields, i);
+        if f.is_pad {
+            if f.pad_size > 0 { n += f.pad_size; }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if ft < 0 { abort("ftype missing"); }
+        if is_resz(ft) {
+            if is_frame_obj(ft) { return n + fo_bytes_prefix(ft); }
+            return n;
+        }
+        n += fixed_size(ft);
+    }
+    return abort("a frame object ends in its tail");
+}
+
+fn is_fat_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return !r.has_len && is_resz(r.sub); },
+        _ => { return false; },
+    }
+}
+
+// holds_fat_ref's `open` set lives in the shared map under a fresh search
+// serial: (serial * 2 + 0/1 struct/variant, instance[, variant]).
+fn hfr_insert(search: i64, k: LayoutKey) -> bool {
+    var k1: i64 = search * 2;
+    var k2: i64 = 0;
+    match k {
+        Struct s => { k2 = s.v; },
+        Variant v => { k1 += 1; k2 = v.inst * 4294967296 + v.variant; },
+    }
+    if core::map_has(core::TAG_CG_HFR_OPEN, k1, k2) { return false; }
+    core::map_set(core::TAG_CG_HFR_OPEN, k1, k2, 1);
+    return true;
+}
+
+fn holds_fat_ref(t: i64) -> bool {
+    let s0 = core::map_get(core::TAG_CG_HFR_OPEN, -1, -1);
+    let search = (if s0 < 0 { 0 } else { s0 }) + 1;
+    core::map_set(core::TAG_CG_HFR_OPEN, -1, -1, search);
+    return holds_fat_ref_in(t, search);
+}
+
+fn holds_fat_ref_in(t: i64, search: i64) -> bool {
+    if is_root(t) { return true; }
+    match core::Core::types()[t].kind {
+        Ref r => { return is_fat_ref(t) || holds_fat_ref_in(r.sub, search); },
+        Slice s => { return holds_fat_ref_in(s.sub, search); },
+        Array a => { return holds_fat_ref_in(a.sub, search); },
+        _ => {
+            let nr = run_count(t);
+            for r in 0..nr {
+                if hfr_insert(search, run_key(t, r)) {
+                    let fts = run_ftypes(t, r);
+                    for k in 0..core::len(fts) {
+                        let ft = core::at(fts, k);
+                        if ft >= 0 && holds_fat_ref_in(ft, search) { return true; }
+                    }
+                }
+            }
+            return false;
+        },
+    }
+}
+
+fn len_store(t: i64) -> core::IntStorage {
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Var {
+                if a.has_len { return a.len_storage; }
+                return core::IntStorage.U32;
+            }
+            if a.akind == core::ArrayKind.Limited {
+                let k = arr_size(t);
+                if k < 0 { return core::IntStorage.U32; }
+                if k <= 255 { return core::IntStorage.U8; }
+                if k <= 65535 { return core::IntStorage.U16; }
+                if k <= 4294967295 { return core::IntStorage.U32; }
+                return core::IntStorage.U64;
+            }
+            return abort("invalid array kind for len_store");
+        },
+        _ => { return abort("not an array"); },
+    }
+}
+
+fn int_ct(s: core::IntStorage, unaligned: bool) -> i64 {
+    if unaligned {
+        match s {
+            I8 => { return lits("int8_t"); },
+            U8 => { return lits("uint8_t"); },
+            I16 => { return lits("gs_i16"); },
+            I32 => { return lits("gs_i32"); },
+            U16 => { return lits("gs_u16"); },
+            U32 => { return lits("gs_u32"); },
+            U64 => { return lits("gs_u64"); },
+            _ => { return lits("gs_i64"); },
+        }
+    }
+    match s {
+        I8 => { return lits("int8_t"); },
+        U8 => { return lits("uint8_t"); },
+        I16 => { return lits("int16_t"); },
+        I32 => { return lits("int32_t"); },
+        U16 => { return lits("uint16_t"); },
+        U32 => { return lits("uint32_t"); },
+        U64 => { return lits("uint64_t"); },
+        _ => { return lits("int64_t"); },
+    }
+}
+
+fn int_sfx(s: core::IntStorage) -> i64 {
+    match s {
+        I8 => { return lits("i8"); },
+        I16 => { return lits("i16"); },
+        I32 => { return lits("i32"); },
+        U8 => { return lits("u8"); },
+        U16 => { return lits("u16"); },
+        U32 => { return lits("u32"); },
+        U64 => { return lits("u64"); },
+        _ => { return lits("i64"); },
+    }
+}
+
+fn rel_ct_storage(s: core::IntStorage, uns: bool) -> i64 {
+    let sz = int_size(s);
+    if sz == 1 { return if uns { lits("uint8_t") } else { lits("int8_t") }; }
+    if sz == 2 { return if uns { lits("gs_u16") } else { lits("gs_i16") }; }
+    if sz == 4 { return if uns { lits("gs_u32") } else { lits("gs_i32") }; }
+    return if uns { lits("gs_u64") } else { lits("gs_i64") };
+}
+
+fn rel_ct(rt: i64) -> i64 {
+    match core::Core::types()[rt].kind {
+        Ref r => {
+            if r.has_len { return rel_ct_storage(r.len_storage, r.pool >= 0); }
+            return abort("not a relative ref");
+        },
+        _ => { return abort("not a relative ref"); },
+    }
+}
+
+fn pad_align(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint { return 1; }
+            return int_size(p.v);
+        },
+        Ref r => {
+            if r.has_len {
+                if r.len_storage == core::IntStorage.Varint { return 1; }
+                return int_size(r.len_storage);
+            }
+            return 8;
+        },
+        PrimFloat f => { return if f.is_f32 { 4 } else { 8 }; },
+        Slice s => { return 8; },
+        _ => { return 1; },
+    }
+}
+
+fn layout_fields(fields: core::List, ftypes: core::List) -> Layout {
+    let mark = core::Core::scratch().len;
+    var off: i64 = 0;
+    let n = core::len(fields);
+    for i in 0..n {
+        core::Core::scratch().push(off);
+        let f = ty_field(fields, i);
+        if f.is_pad {
+            if f.pad_size >= 0 {
+                off += f.pad_size;
+            } else {
+                var j = i + 1;
+                while j < n && ty_field(fields, j).is_pad { j += 1; }
+                var a: i64 = 1;
+                if j < n {
+                    let nt = core::at(ftypes, j);
+                    if nt >= 0 { a = pad_align(nt); }
+                }
+                off = (off + a - 1) / a * a;
+            }
+        } else {
+            let ft = core::at(ftypes, i);
+            if ft < 0 { abort("ftype missing"); }
+            off += fixed_size(ft);
+        }
+    }
+    return Layout { offs: core::close(mark), size: off };
+}
+
+fn struct_layout(sinst: i64) -> Layout {
+    let ix = core::map_get(core::TAG_CG_LAYOUTS, sinst, -1);
+    if ix >= 0 { return cg::Cg::layouts()[ix]; }
+    let st = core::Core::structinsts()[sinst].st;
+    return layout_fields(core::Core::structs()[st].fields, core::Core::structinsts()[sinst].ftypes);
+}
+
+fn variant_layout(ei: i64, vi: i64) -> Layout {
+    let ix = core::map_get(core::TAG_CG_LAYOUTS, ei, vi);
+    if ix >= 0 { return cg::Cg::layouts()[ix]; }
+    let en = core::Core::enuminsts()[ei].en;
+    let ft = core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, vi));
+    return layout_fields(core::Core::variants()[ty_variant(en, vi)].fields, ft);
+}
+
+fn fixed_size(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return int_size(p.v); },
+        PrimFloat f => { return if f.is_f32 { 4 } else { 8 }; },
+        PrimBool => { return 1; },
+        Ref r => {
+            if r.has_len { return int_size(r.len_storage); }
+            return if is_resz(r.sub) { 16 } else { 8 };
+        },
+        Slice s => { return 16; },
+        Struct s => {
+            let sz = struct_layout(si(t)).size;
+            return if sz == 0 { 1 } else { sz };
+        },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            var maxp: i64 = 0;
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let sz = variant_layout(ei, vi).size;
+                if sz > maxp { maxp = sz; }
+            }
+            return tag_size(en) + maxp;
+        },
+        Variant v => {
+            if v.variant < 0 { abort("resolved variant"); }
+            return variant_layout(ei_var(t), v.variant).size;
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed { return arr_size(t) * fixed_size(a.sub); }
+            if a.akind == core::ArrayKind.Limited {
+                return int_size(len_store(t)) + arr_size(t) * fixed_size(a.sub);
+            }
+            return 0;
+        },
+        _ => { return 0; },
+    }
+}
+
+fn sanitize(name: const u8[:]) -> i64 {
+    var b: u8[>..] = [];
+    if name.len == 0 {
+        b.push('_');
+    } else {
+        for c in name { b.push(if c == '#' { '_' } else { c }); }
+    }
+    b.append("_g");
+    return str_of(b);
+}
+
+fn sanitize_ns(ns: const u8[:], name: const u8[:]) -> i64 {
+    if ns.len == 0 { return sanitize(name); }
+    return str_of(f"{ns}_{name}_g{ns.len}");
+}
+
+// A C name from base that nothing else has used.
+fn unique(base: const u8[:]) -> i64 {
+    if sset_insert(core::TAG_CG_USED, base) { return str_of(base); }
+    var n: i64 = 2;
+    while true {
+        let cand = str_of(f"{base}_{n}");
+        if sset_insert(core::TAG_CG_USED, str_text(cand)) { return cand; }
+        n += 1;
+    }
+    return 0;
+}

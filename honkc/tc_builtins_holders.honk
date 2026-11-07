@@ -1,0 +1,498 @@
+// Which holders may point into an array, and the notes a shrink leaves
+// (honk0 typecheck/builtins_holders.rs).
+//
+// honk0's HolderSeenQuery (its optional `where_line`, `hit` and `via` out
+// parameters and the shared `seen` set) is HolderSeen below, passed by
+// reference down the recursion; a sub-query that does not report a field
+// gets a copy and the caller copies back only the fields honk0 shares.
+// `holder_may_point_into` keeps honk0's out parameters as plain references:
+// a caller that passed None passes a local it ignores.
+// note_root_event takes ONE block, F(external, spec, param): honk0's two
+// closures (`param(spec, i)`, `external(spec)`) are the false and true
+// cases (a block cannot be given twice); external events pass param -1.
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .list;
+import .map;
+import .maptags;
+import .tc;
+
+struct HolderSeen {
+    where_line: core::Line,
+    set: i64,    // the HashSet<VarDefId> `seen`: a set id of TAG_TCB_SEEN
+    hit: i64,
+    via: i64,    // -1 = none
+}
+
+// A fresh set id.
+fn tcb_seen_new() -> i64 {
+    let s = core::map_get(core::TAG_TCB_SERIAL, 0, 0) + 1;
+    core::map_set(core::TAG_TCB_SERIAL, 0, 0, s);
+    return s;
+}
+
+// HashSet::insert: true if v was not in the set.
+fn tcb_seen_insert(set: i64, v: i64) -> bool {
+    if core::map_has(core::TAG_TCB_SEEN, set, v) { return false; }
+    core::map_set(core::TAG_TCB_SEEN, set, v, 1);
+    return true;
+}
+
+fn tcb_is_ref(t: i64) -> bool {
+    var r = false;
+    match core::Core::types()[t].kind {
+        Ref x => { r = true; },
+        _ => {},
+    }
+    return r;
+}
+
+fn tcb_is_slice(t: i64) -> bool {
+    var r = false;
+    match core::Core::types()[t].kind {
+        Slice x => { r = true; },
+        _ => {},
+    }
+    return r;
+}
+
+// A (type, slice?) pair of honk0's `slots`, as a pair id.
+fn tcb_slot_pair(t: i64, slice: bool) -> i64 {
+    core::Core::pairs().push(core::Pair { a: t, b: if slice { 1 } else { 0 } });
+    return core::Core::pairs().len - 1;
+}
+
+fn tcb_pointee_fits(arrtype: i64, pointee: i64) -> bool {
+    return pointee < 0 || arrtype < 0 || tc::can_contain(arrtype, pointee);
+}
+
+// Whether holder may point into array arr (of type arrtype), judged by the
+// store events from index `from`; where_line, hit and via report what was
+// found (honk0's Option<&mut _> out parameters).
+fn holder_may_point_into(holder: i64, arr: i64, arrtype: i64, from: i64, where_line: core::Line&, hit: i64&, via: i64&) -> bool {
+    var q = tc::HolderSeen { where_line: where_line, set: tcb_seen_new(), hit: hit, via: via };
+    let r = holder_may_point_into_seen(holder, arr, arrtype, from, q);
+    where_line = q.where_line;
+    hit = q.hit;
+    via = q.via;
+    return r;
+}
+
+fn holder_may_point_into_seen(holder: i64, arr: i64, arrtype: i64, from: i64, q: HolderSeen&) -> bool {
+    if !tcb_seen_insert(q.set, holder) { return false; }
+    let hty = core::Core::vardefs()[holder].ty;
+    if hty >= 0 && tc::class_of(hty) == core::SizeClass.Root {
+        let comps = core::Core::vardefs()[holder].components;
+        for ci in 0..core::len(comps) {
+            let c = core::at(comps, ci);
+            var start = from;
+            var since = 0;
+            let c_ty = core::Core::vardefs()[c].ty;
+            if !tc::Tc::st().pathslive && c_ty >= 0 {
+                let loaded = tc::load_type(c_ty);
+                if tc::killed_for(c, c, loaded, arrtype, since) {
+                    if since > start { start = since; }
+                }
+            }
+            if holder_may_point_into_seen(c, arr, arrtype, start, q) { return true; }
+        }
+    }
+    if !tc::Tc::st().pathslive && hty >= 0 && !tc::is_ref_or_slice(hty) {
+        let loaded = tc::load_type(hty);
+        if !can_hold_view_into(loaded, arrtype) { return false; }
+    }
+    let store_count = tc::Tc::storeevents().len;
+    for i in from..store_count {
+        let e = tc::Tc::storeevents()[i];
+        if e.container != holder || tc::stored_later(i) { continue; }
+        var is_hit = false;
+        if e.src >= 0 {
+            let src = e.src;
+            if core::Core::vardefs()[src].is_global {
+                is_hit = tc::depth(arr) == 0 && tcb_pointee_fits(arrtype, e.pointee);
+                if is_hit { q.where_line = e.at; }
+            } else if core::Core::vardefs()[src].ty < 0 && e.class_read && src == arr && excl_param_class(arr) {
+                // What a function reads out of its own `excl` storage
+                // links where the caller's stores into that storage did:
+                // its shrink is judged here (§5.1, §9.6).
+                let caller = core::Core::vardefs()[src].class_from;
+                if caller >= 0 {
+                    var sub = tc::HolderSeen { where_line: core::line_default(), set: q.set, hit: -1, via: -1 };
+                    is_hit = holder_may_point_into_seen(caller, caller, arrtype, 0, sub);
+                }
+                if is_hit { q.where_line = e.at; }
+            } else if core::Core::vardefs()[src].ty < 0 && e.class_read {
+                var sub = tc::HolderSeen { where_line: q.where_line, set: q.set, hit: -1, via: q.via };
+                is_hit = holder_may_point_into_seen(src, arr, arrtype, 0, sub);
+                q.where_line = sub.where_line;
+                q.via = sub.via;
+            } else if core::Core::vardefs()[src].ty < 0 {
+                // Another parameter's storage is disjoint from the
+                // function's `excl` parameter's target (§9.6).
+                is_hit = !(src != arr && excl_param_class(arr))
+                    && tc::depth(arr) <= tc::depth(src)
+                    && tcb_pointee_fits(arrtype, e.pointee);
+                if is_hit { q.where_line = e.at; }
+            } else {
+                var sub = tc::HolderSeen { where_line: q.where_line, set: q.set, hit: -1, via: q.via };
+                is_hit = holder_may_point_into_seen(src, arr, arrtype, 0, sub);
+                q.where_line = sub.where_line;
+                q.via = sub.via;
+            }
+        } else if e.exact {
+            is_hit = e.root == arr;
+        } else if e.root >= 0 {
+            let root = e.root;
+            is_hit = !(root != arr && core::Core::vardefs()[root].ty < 0 && excl_param_class(arr))
+                && tc::depth(arr) <= tc::depth(root)
+                && tcb_pointee_fits(arrtype, e.pointee);
+        }
+
+        if is_hit {
+            if e.src < 0 || core::Core::vardefs()[e.src].is_global { q.where_line = e.at; }
+            q.hit = i;
+            return true;
+        }
+    }
+
+    for i in from..store_count {
+        let e = tc::Tc::storeevents()[i];
+        if e.container != holder || tc::stored_later(i) { continue; }
+        if e.src >= 0 && (core::Core::vardefs()[e.src].ty >= 0 || core::Core::vardefs()[e.src].is_global) {
+            continue;
+        }
+        var target_r = e.root;
+        var target_exact = e.exact;
+        if e.src >= 0 {
+            target_r = e.src;
+            target_exact = e.class_read;
+        }
+        let through = stored_slot_may_point_into(holder, e.pointee, e.slice_ref, target_r, target_exact, arr, arrtype, q);
+        if through >= 0 {
+            q.where_line = e.at;
+            q.hit = i;
+            q.via = through;
+            return true;
+        }
+    }
+    return false;
+}
+
+// honk0 stored_slot_may_point_into (its StoredSlotQuery: the arguments here,
+// its where_line and seen in q); the slot type through which holder may
+// reach arr, or -1.
+fn stored_slot_may_point_into(holder: i64, pointee: i64, sliceref: bool, r: i64, exact: bool, arr: i64, arrtype: i64, q: HolderSeen&) -> i64 {
+    if r < 0 { return -1; }
+    if core::Core::vardefs()[r].is_global { return -1; }
+    var slots = core::empty();
+    if pointee >= 0 {
+        slots = core::one(tcb_slot_pair(pointee, sliceref));
+    } else if core::Core::vardefs()[holder].ty >= 0 {
+        slots = ref_slots(core::Core::vardefs()[holder].ty);
+    }
+    let rty = core::Core::vardefs()[r].ty;
+    let r_byteview = core::Core::vardefs()[r].content_byte_view
+        || (rty >= 0 && tc::is_ref_or_slice(rty) && core::Core::vardefs()[r].ref_prov.byte_view);
+
+    var via = -1;
+    var slicevia = -1;
+    var contentsvia = -1;
+
+    for si in 0..core::len(slots) {
+        let sp = core::Core::pairs()[core::at(slots, si)];
+        let st = sp.a;
+        let slice = sp.b != 0;
+        let kind_set = if slice { slicevia >= 0 } else { contentsvia >= 0 };
+        if kind_set || !tcb_slot_reaches(st, arrtype, r_byteview) { continue; }
+        if slice { slicevia = st; } else { contentsvia = st; }
+        if via < 0 { via = st; }
+    }
+
+    if via < 0 { return -1; }
+    if exact && rty >= 0 && !tc::is_ref_or_slice(rty) {
+        var sub = tc::HolderSeen { where_line: q.where_line, set: q.set, hit: -1, via: -1 };
+        let hit = holder_may_point_into_seen(r, arr, arrtype, 0, sub);
+        q.where_line = sub.where_line;
+        return if hit { via } else { -1 };
+    }
+
+    if exact && tc::is_class_root(r) {
+        let dep_arr = tc::depth(arr);
+        let dep_r = tc::depth(r);
+        if slicevia >= 0 && dep_arr <= dep_r { return slicevia; }
+        if contentsvia >= 0 {
+            var sub = tc::HolderSeen { where_line: q.where_line, set: q.set, hit: -1, via: -1 };
+            let hit = holder_may_point_into_seen(r, arr, arrtype, 0, sub);
+            q.where_line = sub.where_line;
+            if hit { return contentsvia; }
+        }
+        return -1;
+    }
+
+    // A slice or reference slot leads to what its record binds it to.
+    if exact && core::Core::vardefs()[r].ref_root_known && rty >= 0 && tc::is_ref_or_slice(rty) {
+        return if tc::ref_may_point_into(r, arr, true, -1) { via } else { -1 };
+    }
+    if tc::depth(arr) <= tc::depth(r) { return via; }
+    return -1;
+}
+
+fn tcb_slot_reaches(st: i64, arrtype: i64, byteview: bool) -> bool {
+    if !tc::holds_plain_ref(st) { return false; }
+    let ps = tc::reached_through_refs(st);
+    for i in 0..core::len(ps) {
+        let pt = core::at(ps, i);
+        if arrtype < 0 || tc::can_contain(arrtype, pt) { return true; }
+        if byteview && tc::is_u8(pt) && tc::viewable(arrtype) { return true; }
+    }
+    return false;
+}
+
+// honk0 ref_pointees: the pointee types t reaches, as a list (honk0
+// appends to an out Vec).
+fn ref_pointees(t: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    ref_pointees_into(t);
+    return core::close(mark);
+}
+
+fn ref_pointees_into(t: i64) {
+    var done = false;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if !r.has_len {
+                let loaded = tc::load_type(r.sub);
+                core::Core::scratch().push(loaded);
+                done = true;
+            }
+        },
+        Slice s => {
+            core::Core::scratch().push(s.sub);
+            done = true;
+        },
+        Array a => {
+            ref_pointees_into(a.sub);
+            done = true;
+        },
+        _ => {},
+    }
+    if !done {
+        tc::each_field(t) { ft => ref_pointees_into(ft); };
+    }
+}
+
+// honk0 ref_slots: the (slot type, is a slice) pairs t reaches, as a list
+// of pair ids (a = type, b = 1 for a slice).
+fn ref_slots(t: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    ref_slots_into(t);
+    return core::close(mark);
+}
+
+fn ref_slots_into(t: i64) {
+    var done = false;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if !r.has_len {
+                let st = tc::load_type(r.sub);
+                let p = tcb_slot_pair(st, tcb_is_slice(st));
+                core::Core::scratch().push(p);
+                done = true;
+            }
+        },
+        Slice s => {
+            let p = tcb_slot_pair(s.sub, false);
+            core::Core::scratch().push(p);
+            done = true;
+        },
+        Array a => {
+            ref_slots_into(a.sub);
+            done = true;
+        },
+        _ => {},
+    }
+    if !done {
+        tc::each_field(t) { ft => ref_slots_into(ft); };
+    }
+}
+
+fn refs_beside_tail(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return false; },
+        _ => {},
+    }
+    return tc::any_field(t) { ft => if tc::resizable_array_in(ft) >= 0 { refs_beside_tail(ft) } else { tc::holds_plain_ref(ft) } };
+}
+
+fn can_hold_view_into(t: i64, arr: i64) -> bool {
+    let ps = tc::reached_through_refs(t);
+    for i in 0..core::len(ps) {
+        let pt = core::at(ps, i);
+        if tc::class_of(pt) != core::SizeClass.Resizable
+            && (arr < 0 || tc::can_contain(arr, pt) || (tc::is_u8(pt) && tc::viewable(arr))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn grow_only_tail(t: i64) -> bool {
+    let arr = tc::resizable_array_in(t);
+    if arr < 0 { return false; }
+    var r = false;
+    match core::Core::types()[arr].kind {
+        Array a => { r = a.akind == core::ArrayKind.Grow; },
+        _ => {},
+    }
+    return r;
+}
+
+fn is_grow_only_root_var(r: i64) -> bool {
+    var v = r;
+    while v >= 0 {
+        if core::Core::vardefs()[v].ty >= 0 { break; }
+        v = core::Core::vardefs()[v].class_from;
+    }
+    if v < 0 { return false; }
+    let ty = core::Core::vardefs()[v].ty;
+    if ty < 0 { return false; }
+    let loaded = tc::load_type(ty);
+    return grow_only_tail(loaded);
+}
+
+// honk0 note_root_event, with its two closures as the one block
+// F(external, spec, param): F(false, spec, i) for each parameter of an
+// active function that is root's reference (or, at param_count + i, whose
+// view class it is), F(true, current, -1) for a root outside the running
+// function.
+fn note_root_event<F>(root: i64) {
+    let current = tc::cur_real_frame().spec_;
+    if current < 0 { return; }
+    if core::Core::vardefs()[root].component_owner >= 0 && tc::is_class_root(root) {
+        F(true, current, -1);
+        return;
+    }
+    if core::Core::vardefs()[root].ty >= 0 {
+        if core::Core::vardefs()[root].is_global || core::Core::vardefs()[root].owner_spec != current {
+            F(true, current, -1);
+        }
+        return;
+    }
+    var fi = tc::Tc::frames().len - 1;
+    while fi >= 0 {
+        let spec = tc::Tc::frames()[fi].spec_;
+        fi--;
+        if spec < 0 { continue; }
+        var found = false;
+        let params = core::Core::fnspecs()[spec].params;
+        let param_count = core::len(params);
+        for i in 0..param_count {
+            let p_var = core::at(params, i);
+            if tc::ref_root_of(p_var) == root {
+                F(false, spec, i);
+                found = true;
+            }
+            if tc::view_class_of(spec, i) == root {
+                F(false, spec, param_count + i);
+                found = true;
+            }
+        }
+        if found {
+            if spec != current { F(true, current, -1); }
+            return;
+        }
+    }
+}
+
+fn tcb_bal_int(b: core::ShrinkBalance) -> i64 {
+    return if b == core::ShrinkBalance.Unbalanced { 1 } else { 0 };
+}
+
+fn tcb_bal_of(i: i64) -> core::ShrinkBalance {
+    return if i == 1 { core::ShrinkBalance.Unbalanced } else { core::ShrinkBalance.Balanced };
+}
+
+fn note_shrink(root: i64, bound: i64, balance: core::ShrinkBalance) {
+    note_root_event(root) { external, s, i =>
+        if !external {
+            if bound >= 0 {
+                note_bound_param(s, i, bound, balance);
+            } else {
+                let l = mark_entry(core::Core::fnspecs()[s].record.shrink_params, i, balance);
+                core::Core::fnspecs()[s].record.shrink_params = l;
+            }
+        } else {
+            if bound >= 0 {
+                note_bound_external(s, root, bound, balance);
+            } else {
+                let l = mark_entry(core::Core::fnspecs()[s].record.shrink_externals, root, balance);
+                core::Core::fnspecs()[s].record.shrink_externals = l;
+            }
+        }
+    };
+}
+
+fn tcb_bound_same(ty: i64, bound: i64) -> bool {
+    if ty >= 0 && bound >= 0 { return tc::type_eq(ty, bound); }
+    return ty < 0 && bound < 0;
+}
+
+// The list of BoundShrink ids l with the entry for (key, bound) marked at
+// least `balance`, or a new entry.
+fn tcb_mark_bound(l: core::List, key: i64, bound: i64, balance: core::ShrinkBalance) -> core::List {
+    for idx in 0..core::len(l) {
+        let id = core::at(l, idx);
+        let b = core::Core::boundshrinks()[id];
+        if b.key == key && tcb_bound_same(b.ty, bound) {
+            let nb = tcb_bal_of(if tcb_bal_int(balance) > tcb_bal_int(b.balance) { tcb_bal_int(balance) } else { tcb_bal_int(b.balance) });
+            core::Core::boundshrinks().push(core::BoundShrink { key: key, ty: b.ty, balance: nb });
+            return core::set_at(l, idx, core::Core::boundshrinks().len - 1);
+        }
+    }
+    core::Core::boundshrinks().push(core::BoundShrink { key: key, ty: bound, balance: balance });
+    return core::push(l, core::Core::boundshrinks().len - 1);
+}
+
+fn note_bound_param(s: i64, key: i64, bound: i64, balance: core::ShrinkBalance) {
+    let l = tcb_mark_bound(core::Core::fnspecs()[s].record.shrink_param_bounds, key, bound, balance);
+    core::Core::fnspecs()[s].record.shrink_param_bounds = l;
+}
+
+fn note_bound_external(s: i64, key: i64, bound: i64, balance: core::ShrinkBalance) {
+    let l = tcb_mark_bound(core::Core::fnspecs()[s].record.shrink_external_bounds, key, bound, balance);
+    core::Core::fnspecs()[s].record.shrink_external_bounds = l;
+}
+
+// honk0 mark_entry over a Vec<(K, ShrinkBalance)>: a list of pair ids
+// (a = key, b = balance as 0/1). Returns the list with key's entry marked
+// at least `balance`, or a new entry.
+fn mark_entry(entries: core::List, key: i64, balance: core::ShrinkBalance) -> core::List {
+    for idx in 0..core::len(entries) {
+        let p = core::Core::pairs()[core::at(entries, idx)];
+        if p.a == key {
+            let nb = if tcb_bal_int(balance) > p.b { tcb_bal_int(balance) } else { p.b };
+            core::Core::pairs().push(core::Pair { a: key, b: nb });
+            return core::set_at(entries, idx, core::Core::pairs().len - 1);
+        }
+    }
+    core::Core::pairs().push(core::Pair { a: key, b: tcb_bal_int(balance) });
+    return core::push(entries, core::Core::pairs().len - 1);
+}
+
+// Whether r is the storage behind an `excl` reference parameter of the
+// running function.
+fn excl_param_class(r: i64) -> bool {
+    let spec = tc::cur_real_frame().spec_;
+    if spec < 0 { return false; }
+    let ps = core::Core::fnspecs()[spec].params;
+    for i in 0..core::len(ps) {
+        let p = core::at(ps, i);
+        let t = core::Core::vardefs()[p].ty;
+        if t >= 0 && core::Core::types()[t].excl_ && tcb_is_ref(t) && tc::ref_root_of(p) == r {
+            return true;
+        }
+    }
+    return false;
+}

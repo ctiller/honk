@@ -1,0 +1,324 @@
+// Statement blocks and the questions asked of what follows a statement:
+// whether a variable is mentioned, exposed or used later (honk0
+// typecheck/exprs_init_stmt.rs). honk0's `HashSet<FnId>` is a nodeset id
+// (exprs_const.honk).
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+fn check_stmts(b: i64) {
+    var broken_at = -1;
+    var stmts = core::empty();
+    match core::Core::nodes()[b].kind {
+        Block x => { broken_at = x.broken_at; stmts = x.stmts; },
+        _ => {},
+    }
+    let total = core::len(stmts);
+    let mark = core::Core::scratch().len;
+    var cnt = 0;
+    for i in 0..total {
+        if !tc::Tc::st().reachable { break; }
+        if i == broken_at { tc::abandon(); }
+        let nbp = tc::Tc::blockpos().len;
+        if nbp > 0 { tc::Tc::blockpos()[nbp - 1].idx = i; }
+        var s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            ConstFor cf => { s = tc::expand_statements(s); },
+            _ => {},
+        }
+        core::Core::scratch().push(s);
+        cnt++;
+        tc::check_stmt(s);
+    }
+    if cnt == broken_at { tc::abandon(); }
+    let l = core::close(mark);
+    match core::Core::nodes()[b].kind {
+        Block x => {
+            core::Core::nodes()[b].kind = core::NodeKind.Block { stmts: l, tail: if tc::Tc::st().reachable { x.tail } else { -1 }, broken_at: x.broken_at };
+        },
+        _ => {},
+    }
+    let nbp = tc::Tc::blockpos().len;
+    if nbp > 0 { tc::Tc::blockpos()[nbp - 1].idx = cnt; }
+}
+
+fn mentions_name(n: i64, name: i64, seen: i64) -> bool {
+    if n == 0 { return false; }
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Ident x => { if x.name == name { return true; } },
+        FnDecl d => {
+            let body = core::Core::functions()[d.v].body;
+            if body >= 0 && nodeset_insert(seen, d.v) && mentions_name(body, name, seen) { return true; }
+        },
+        Call c => {
+            var cname = -1;
+            match core::Core::nodes()[c.callee].kind {
+                Ident x => { cname = x.name; },
+                Dot x => { cname = x.name; },
+                _ => {},
+            }
+            if cname >= 0 {
+                for i in 0..tc::Tc::localfns().len {
+                    let sf = tc::Tc::localfns()[i].b;
+                    let f = core::Core::functions()[sf];
+                    if f.name != cname || !f.is_nested { continue; }
+                    var shadow = false;
+                    for j in 0..core::len(f.params) {
+                        if core::Core::params()[core::at(f.params, j)].name == name { shadow = true; }
+                    }
+                    // Only a nested function can name the caller's variable,
+                    // and not under a parameter of that name.
+                    if !shadow && f.body >= 0 && nodeset_insert(seen, sf) && mentions_name(f.body, name, seen) { return true; }
+                }
+            }
+        },
+        _ => {},
+    }
+    var hit = false;
+    clone::children(n) { ch => if !hit { hit = mentions_name(ch, name, seen); } };
+    return hit;
+}
+
+fn escaping_continue(n: i64) -> bool {
+    if n == 0 { return false; }
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        FnDecl x => { return false; },
+        FunVal x => { return false; },
+        Continue => { return true; },
+        While w => { body = w.body; },
+        LoopExpr l => { body = l.body; },
+        ForLoop f => { body = f.body; },
+        _ => {},
+    }
+    var hit = false;
+    clone::children(n) { ch => if !hit { hit = ch != body && escaping_continue(ch); } };
+    return hit;
+}
+
+// The type of the field path `n` (a.b.c rooted at v), or -1.
+fn xs_field_type(v: i64, n0: i64) -> i64 {
+    let mark = tc::Tc::scratch().len;
+    var n = n0;
+    loop {
+        match core::Core::nodes()[n].kind {
+            Dot d => { tc::Tc::scratch().push(d.name); n = d.obj; },
+            _ => { break; },
+        }
+    }
+    var root_name = -1;
+    match core::Core::nodes()[n].kind {
+        Ident x => { root_name = x.name; },
+        _ => { tc::Tc::trim_scratch(mark); return -1; },
+    }
+    let nnames = tc::Tc::scratch().len - mark;
+    if root_name != core::Core::vardefs()[v].name || nnames == 0 { tc::Tc::trim_scratch(mark); return -1; }
+    var t = core::Core::vardefs()[v].ty;
+    if t < 0 { tc::Tc::trim_scratch(mark); return -1; }
+    var i = nnames - 1;
+    while i >= 0 {
+        let name_i = tc::Tc::scratch()[mark + i];
+        match core::Core::types()[t].kind {
+            Ref r => { t = r.sub; },
+            _ => {},
+        }
+        var is_struct = false;
+        match core::Core::types()[t].kind {
+            Struct s => { is_struct = true; },
+            _ => {},
+        }
+        if !is_struct { tc::Tc::trim_scratch(mark); return -1; }
+        let inst = tc::get_struct_inst(t);
+        let si = core::Core::structinsts()[inst];
+        let st_fields = core::Core::structs()[si.st].fields;
+        var ft = -1;
+        for k in 0..core::len(st_fields) {
+            if core::Core::fields()[core::at(st_fields, k)].name == name_i && k < core::len(si.ftypes) {
+                ft = core::at(si.ftypes, k);
+                break;
+            }
+        }
+        if ft < 0 { tc::Tc::trim_scratch(mark); return -1; }
+        t = ft;
+        i--;
+    }
+    tc::Tc::trim_scratch(mark);
+    return t;
+}
+
+fn xs_exposes(n: i64, v: i64) -> bool {
+    let v_name = core::Core::vardefs()[v].name;
+    let seen = nodeset_new();
+    if n == 0 || !mentions_name(n, v_name, seen) { return false; }
+    let ft = xs_field_type(v, n);
+    if ft >= 0 { return tc::holds_plain_ref(ft); }
+    match core::Core::nodes()[n].kind {
+        Ident x => { return true; },
+        _ => {},
+    }
+    var in_child = false;
+    var any = false;
+    let mark = tc::Tc::scratch().len;
+    clone::children(n) { ch => tc::Tc::scratch().push(ch); };
+    let end = tc::Tc::scratch().len;
+    var i = mark;
+    while i < end {
+        let ch = tc::Tc::scratch()[i];
+        let s = nodeset_new();
+        if mentions_name(ch, v_name, s) {
+            in_child = true;
+            any = any || xs_exposes(ch, v);
+        }
+        i++;
+    }
+    tc::Tc::trim_scratch(mark);
+    return any || !in_child;
+}
+
+fn exposed_later(v: i64) -> bool {
+    let v_depth = tc::depth(v);
+    let vframe = tc::frame_of_scope(if v_depth - 1 > 0 { v_depth - 1 } else { 0 });
+    var exposed = false;
+    tc::later_operands() { n, fi => exposed = exposed || (tc::names_frame(fi, vframe) && xs_exposes(n, v)); };
+    return exposed;
+}
+
+// Whether a function lexically between frame `fi` and `target` has a
+// parameter `name`, so that `name` in `fi` is not `target`'s.
+fn shadowed_between(fi0: i64, target: i64, name: i64) -> bool {
+    var fi = fi0;
+    while fi != target {
+        let sf = tc::Tc::frames()[fi].sf;
+        if sf >= 0 {
+            let params = core::Core::functions()[sf].params;
+            for j in 0..core::len(params) {
+                if core::Core::params()[core::at(params, j)].name == name { return true; }
+            }
+        }
+        let lf = tc::Tc::frames()[fi].lexframe;
+        if lf < 0 { return false; }
+        fi = lf;
+    }
+    return false;
+}
+
+fn xs_mentions(n: i64, fi: i64, vframe: i64, v_name: i64, seen: i64) -> bool {
+    return tc::names_frame(fi, vframe) && !shadowed_between(fi, vframe, v_name) && mentions_name(n, v_name, seen);
+}
+
+fn used_after(v0: i64) -> bool {
+    var v = v0;
+    let owner = core::Core::vardefs()[v].component_owner;
+    if owner >= 0 && core::Core::vardefs()[v].ty >= 0 { v = owner; }
+    let v_depth = tc::depth(v);
+    let vframe = tc::frame_of_scope(if v_depth - 1 > 0 { v_depth - 1 } else { 0 });
+    let v_name = core::Core::vardefs()[v].name;
+    let seen = nodeset_new();
+    var later = false;
+    tc::later_operands() { n, fi => later = later || xs_mentions(n, fi, vframe, v_name, seen); };
+    if later { return true; }
+
+    var cut = tc::Tc::scopes().len;
+    var exitat = -1;
+    let nbp0 = tc::Tc::blockpos().len;
+    if nbp0 > 0 {
+        let bp = tc::Tc::blockpos()[nbp0 - 1];
+        var stmts = core::empty();
+        var tail0 = -1;
+        match core::Core::nodes()[bp.block_].kind {
+            Block x => { stmts = x.stmts; tail0 = x.tail; },
+            _ => {},
+        }
+        let frameidx = tc::Tc::frames().len - 1;
+        if bp.scopeidx == tc::Tc::scopes().len - 1 && tc::frame_of_scope(bp.scopeidx) == frameidx
+            && bp.idx < core::len(stmts) && !escaping_continue(core::at(stmts, bp.idx)) {
+            var i = bp.idx + 1;
+            while i <= core::len(stmts) {
+                let s_node = if i < core::len(stmts) { core::at(stmts, i) } else { tail0 };
+                if s_node < 0 { break; }
+                if escaping_continue(s_node) { break; }
+                var to = -1;
+                match core::Core::nodes()[s_node].kind {
+                    Return r => { to = tc::Tc::frames()[frameidx].scopebase; },
+                    Break b => { to = tc::find_break_scope(false); },
+                    _ => {},
+                }
+                if to >= 0 {
+                    cut = to;
+                    exitat = i;
+                    break;
+                }
+                i++;
+            }
+        }
+    }
+    let nscopes = tc::Tc::scopes().len;
+    for i in 0..(if nscopes < cut { nscopes } else { cut }) {
+        if tc::Tc::scopes()[i].kind != ScopeKind.Loop { continue; }
+        let node = tc::Tc::scopes()[i].node;
+        if node >= 0 {
+            match core::Core::nodes()[node].kind {
+                ForLoop fl => {
+                    if core::Core::nodes()[node].vdef == v || core::Core::nodes()[node].idx_def == v { return true; }
+                },
+                _ => {},
+            }
+            if v_depth <= i && xs_mentions(node, tc::frame_of_scope(i), vframe, v_name, seen) { return true; }
+        }
+    }
+    let blockpos_len = tc::Tc::blockpos().len;
+    for k in 0..blockpos_len {
+        let bp = tc::Tc::blockpos()[k];
+        if bp.scopeidx < v_depth - 1 { continue; }
+        let fi = tc::frame_of_scope(bp.scopeidx);
+        let fr = tc::Tc::frames()[fi];
+        if fr.isfunval && !fr.isdefault && bp.scopeidx == fr.scopebase && v_depth - 1 < bp.scopeidx
+            && xs_mentions(bp.block_, fi, vframe, v_name, seen) { return true; }
+        var stmts = core::empty();
+        var tail = -1;
+        match core::Core::nodes()[bp.block_].kind {
+            Block x => { stmts = x.stmts; tail = x.tail; },
+            _ => {},
+        }
+        let nst = core::len(stmts);
+        let exits = k + 1 == blockpos_len && exitat >= 0;
+        if bp.scopeidx >= cut && !exits { continue; }
+        var end = nst;
+        if exits { end = if exitat + 1 < nst { exitat + 1 } else { nst }; }
+        if bp.idx + 1 < end {
+            for si in (bp.idx + 1)..end {
+                if xs_mentions(core::at(stmts, si), fi, vframe, v_name, seen) { return true; }
+            }
+        }
+        if (!exits || exitat == nst) && bp.idx < nst && tail >= 0 && xs_mentions(tail, fi, vframe, v_name, seen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn check_stmt(n: i64) {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let saved_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = false;
+    let pushed = tc::descend(n);
+    match core::Core::nodes()[n].kind {
+        VarDecl x => { tc::check_var_decl(n, false); },
+        Assign x => { tc::check_assign(n); },
+        IncDec x => { tc::check_inc_dec(n); },
+        FnDecl x => { tc::declare_local_fn(n); },
+        Defer x => { tc::check_defer(n); },
+        _ => { tc::check_stmt_expr(n); },
+    }
+    if pushed { tc::ascend(n); }
+    tc::Tc::st().inreturn = saved_inreturn;
+    tc::Tc::st().curdst = saved_dst;
+}

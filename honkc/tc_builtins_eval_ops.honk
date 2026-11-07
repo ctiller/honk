@@ -1,0 +1,445 @@
+// Type checking of the builtins that are members of arrays and slices
+// (honk0 typecheck/builtins_eval_ops.rs). Conventions: see
+// tc_builtins_eval.honk.
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .list;
+import .builtins;
+import .tc;
+
+fn bi_is_plain_ref(t: i64) -> bool {
+    return core::type_is_plain_ref(core::Core::types()[t]);
+}
+
+// The pointee of a plain reference type, else t.
+fn bi_unref(t: i64) -> i64 {
+    if bi_is_plain_ref(t) {
+        match core::Core::types()[t].kind {
+            Ref r => { return r.sub; },
+            _ => {},
+        }
+    }
+    return t;
+}
+
+fn bi_is_slice(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; },
+    }
+}
+
+// The element type of a slice type, -1 if t is not one.
+fn bi_slice_sub(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Slice s => { return s.sub; },
+        _ => { return -1; },
+    }
+}
+
+// The element read out of a reference-or-slice element (honk0's heldread
+// closure): v gets the loaded type and the provenance of the read.
+fn bi_heldread(c: i64, rv: core::Val, elem: i64, v: core::Val&) {
+    var lv = tc::lval_default();
+    lv.prov = rv.prov;
+    lv.ty = elem;
+    lv.fromstorage = true;
+    lv.isslot = true;
+    let read_v = tc::container_read(lv);
+    v.ty = tc::load_type(elem);
+    v.prov = read_v.prov;
+    push_builtin_ret(c, v.ty);
+}
+
+// The roots with every alternative marked slotread, as a fresh list.
+fn bi_slotread_roots(r: core::Roots) -> core::Roots {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(r.alts) {
+        var a = core::Core::rootalts()[core::at(r.alts, i)];
+        a.slotread = true;
+        core::Core::rootalts().push(a);
+        core::Core::scratch().push(core::Core::rootalts().len - 1);
+    }
+    return core::Roots { alts: core::close(mark), unknown: r.unknown };
+}
+
+fn check_builtin_member(c: i64, d: core::BuiltinDef, args: core::List, precv: core::Val&, has_precv: bool) -> core::Val {
+    let c_line = core::Core::nodes()[c].line;
+    let nargs = core::len(args);
+    var rv = core::val_default();
+    var elem = 0;
+    var recvarr = -1;
+    var ak = core::ArrayKind.Fixed;
+    let k = d.kind;
+    if (d.flags & core::BF_MEMBER) != 0 {
+        if has_precv {
+            rv = precv;
+        } else {
+            rv = tc::check_v(core::at(args, 0), -1);
+            core::Core::nodes()[core::at(args, 0)].expr_type = rv.ty;
+        }
+        tc::no_untyped_empty_array(rv, core::at(args, 0), d.name);
+        var rt = rv.ty;
+        if bi_is_plain_ref(rt) {
+            rt = bi_unref(rt);
+            if bi_is_slice(rt) {
+                var sv = tc::slot_view(rv.prov, rt);
+                sv.reached = -1;
+                rv.prov = sv;
+            } else {
+                core::val_clear_reads(rv);
+                rv.prov.reached = tc::load_type(rt);
+            }
+        }
+        match core::Core::types()[rt].kind {
+            Array a => { ak = a.akind; elem = a.sub; recvarr = rt; },
+            Slice s => { elem = s.sub; },
+            _ => {},
+        }
+        if (core::recv_kind_of(core::Core::types()[rt]) & d.recv) == 0 {
+            tc::error(c, core::intern(f".{d.name} is not available on {bi_ts(rv.ty)}"));
+        }
+        if (d.flags & core::BF_WRITE) != 0 && !rv.prov.writable {
+            tc::error(c, core::intern(f"cannot .{d.name} through a non-writable value (let, const, or a read-only instantiation, §9.5)"));
+        }
+    }
+
+    if k == core::BuiltinKind.MoveFrom {
+        if tc::class_of(elem) != core::SizeClass.Fixed {
+            tc::error(c, core::intern(".move_from requires fixed-size elements"));
+        }
+        let sv = tc::check_v(core::at(args, 1), -1);
+        core::Core::nodes()[core::at(args, 1)].expr_type = sv.ty;
+        let ssub = bi_slice_sub(sv.ty);
+        if ssub < 0 || !tc::type_eq(ssub, elem) {
+            tc::error(c, core::intern(f".move_from takes a slice of {bi_ts(elem)}, got {bi_ts(sv.ty)}"));
+        }
+        if tc::has_rel_ref_t(elem, false) {
+            tc::error(c, core::intern(".move_from cannot copy elements containing self-relative references"));
+        }
+        tc::appended_copies(core::at(args, 1), sv, elem, rv);
+        return tc::void_val();
+    }
+
+    var elem_void = false;
+    if elem != 0 {
+        match core::Core::types()[elem].kind {
+            Void => { elem_void = true; },
+            _ => {},
+        }
+    }
+    if elem_void {
+        let rt = bi_unref(rv.ty);
+        if d.args.len > 0 && d.args[0] == 'e' {
+            let av_raw = tc::check_v(core::at(args, 1), -1);
+            let av = tc::decay_ref(av_raw);
+            tc::judge_cast_at(core::at(args, 1), -1, av);
+            let pending = tc::pending_elem_from(av, core::at(args, 1));
+            tc::complete_pending(rt, pending, c_line);
+        } else if d.args.len > 0 && d.args[0] == 'a' {
+            let av_raw = tc::check_v(core::at(args, 1), -1);
+            let av = tc::decay_ref(av_raw);
+            let pending = tc::pending_elem_from_seq(av, c);
+            tc::complete_pending(rt, pending, c_line);
+        } else if k == core::BuiltinKind.Format {
+            let u8_t = core::at(core::Core::sc().int_types, 4);
+            tc::complete_pending(rt, u8_t, c_line);
+        } else {
+            tc::require_complete(rt, c_line);
+        }
+        match core::Core::types()[rt].kind {
+            Array a => { elem = a.sub; },
+            _ => {},
+        }
+    }
+
+    if d.grows.len > 0 && (d.flags & core::BF_OUTARG) == 0 {
+        let grows_str = core::intern(f"{d.grows} {core::text(tc::expr_str(core::at(args, 0)))}");
+        tc::note_grow(c, rv.prov.roots, grows_str, recvarr);
+    }
+
+    if k == core::BuiltinKind.ToBytes || k == core::BuiltinKind.BytesOf {
+        var why = 0;
+        if !tc::image_safe(elem, why) {
+            tc::error(c, core::intern(f"{d.name} cannot write {bi_ts(rv.ty)} out: {core::text(why)}"));
+        }
+        if k == core::BuiltinKind.BytesOf {
+            tc::no_temporary_literal(core::at(args, 0), rv.ty);
+            var v = bi_typed_val(tc::Tc::st().cu8slice);
+            v.prov = rv.prov;
+            v.prov.writable = false;
+            v.prov.reusable = 0;
+            v.prov.byte_view = true;
+            v.prov.fresh_view = true;
+            push_builtin_ret(c, v.ty);
+            return v;
+        }
+        if nargs == 2 {
+            tc::check_byte_out(c, core::at(args, 1), "to_bytes(a, out)");
+            return tc::void_val();
+        }
+        let t = tc::grow_u8_array(c_line);
+        push_builtin_ret(c, t);
+        var v = bi_typed_val(t);
+        let tr = tc::temp_root();
+        core::val_set(v, tr, false, -1, false);
+        return v;
+    }
+
+    if k == core::BuiltinKind.Format {
+        if !tc::is_u8(elem) {
+            tc::error(c, core::intern(f".format appends text to u8 arrays, not {bi_ts(rv.ty)}"));
+        }
+        for i in 1..nargs { tc::check_printable(c, d.name, args, i, rv, true); }
+        return tc::void_val();
+    }
+
+    let shrink = (d.flags & core::BF_SHRINKS) != 0;
+    let grow_or_gs = ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink;
+    if k == core::BuiltinKind.Push || k == core::BuiltinKind.Append || (k == core::BuiltinKind.Resize && nargs == 3) {
+        tc::check_grow_right(core::at(args, 0));
+    }
+    if shrink && grow_or_gs && (k == core::BuiltinKind.Pop || k == core::BuiltinKind.PopN || k == core::BuiltinKind.Clear) {
+        tc::check_shrink_right(c, core::at(args, 0));
+        let op: const u8[:] = if k == core::BuiltinKind.Clear { "clear" } else { "pop" };
+        tc::check_whole_borrows(c, core::at(args, 0), core::intern(op));
+    }
+    // `resize(n)` shrinks unless it goes back to a length a grow-shrink
+    // array recorded (§5.2).
+    if k == core::BuiltinKind.Resize && nargs == 2 && grow_or_gs
+        && !(ak == core::ArrayKind.GrowShrink && tc::resizes_to_mark(c, core::at(args, 0), core::at(args, 1))) {
+        tc::check_shrink_right(c, core::at(args, 0));
+    }
+    if ak == core::ArrayKind.Grow && shrink {
+        tc::check_grow_shrink(c, core::intern(d.name), core::at(args, 0), rv);
+        if k != core::BuiltinKind.Clear && tc::class_of(elem) != core::SizeClass.Fixed {
+            tc::error(c, core::intern(f".{d.name} needs fixed-size elements: {bi_ts(rv.ty)} is sequential (§3.3)"));
+        }
+    }
+    if ak == core::ArrayKind.GrowShrink && shrink {
+        let unref_t = bi_unref(rv.ty);
+        var bal = core::ShrinkBalance.Unbalanced;
+        if k == core::BuiltinKind.Resize && tc::resizes_to_mark(c, core::at(args, 0), core::at(args, 1)) {
+            bal = core::ShrinkBalance.Balanced;
+        }
+        let expr = tc::expr_str(core::at(args, 0));
+        tc::shrink_through(c, core::intern(d.name), expr, rv.prov.roots, unref_t, bal);
+    }
+
+    if k == core::BuiltinKind.Resize {
+        tc::check_int_any(core::at(args, 1));
+        if nargs == 3 {
+            bi_elem_arg(args, 2, elem, rv, true);
+            var lit = false;
+            match core::Core::nodes()[core::at(args, 2)].kind {
+                StructLit s => { lit = true; },
+                ArrayLit a => { lit = true; },
+                _ => {},
+            }
+            if tc::has_rel_ref_t(elem, false) && lit {
+                tc::error(core::at(args, 2), core::intern(f".resize copies its fill value into every slot it adds: copying a value of type {bi_ts(elem)}, which contains self-relative references, is not supported; push the elements, which constructs each in place"));
+            }
+        }
+        return tc::void_val();
+    }
+
+    if k == core::BuiltinKind.IndexOf {
+        bi_check_index_of(c, d, args, rv, elem);
+    }
+
+    if k == core::BuiltinKind.RangeIndex || k == core::BuiltinKind.CheckLength {
+        if tc::class_of(elem) != core::SizeClass.Fixed {
+            tc::error(c, core::intern(f".{d.name} needs fixed-size elements: {bi_ts(rv.ty)} is sequential (§3.3)"));
+        }
+        if k == core::BuiltinKind.RangeIndex {
+            let sv = tc::check_v(core::at(args, 1), -1);
+            core::Core::nodes()[core::at(args, 1)].expr_type = sv.ty;
+            let ssub = bi_slice_sub(sv.ty);
+            if ssub < 0 || !tc::type_eq(ssub, elem) {
+                tc::error(c, core::intern(f".range_index takes a slice of {bi_ts(rv.ty)}, got {bi_ts(sv.ty)}"));
+            }
+            let ci = bi_call_info(c);
+            core::Core::callinfos()[ci].pool_check = !tc::rooted_at_receiver(rv, sv, elem);
+        }
+        if nargs == 3 {
+            bi_arg(args, 2, tc::Tc::st().u8slice);
+            var is_str = false;
+            match core::Core::nodes()[core::at(args, 2)].kind {
+                StrLit s => { is_str = true; },
+                _ => {},
+            }
+            if !is_str {
+                tc::error(core::at(args, 2), core::intern(f".{d.name} takes its abort message as a string literal"));
+            }
+        }
+    }
+
+    let base = if (d.flags & core::BF_MEMBER) != 0 { 1 } else { 0 };
+    for i in 0..d.args.len {
+        let ch = d.args[i];
+        if ch == 'i' {
+            tc::check_int_any(core::at(args, base + i));
+        } else if ch == 'e' {
+            let logbase = core::len(tc::Tc::st().cur.growlog);
+            bi_elem_arg(args, base + i, elem, rv, false);
+            if tc::built_in_place(elem) {
+                let action: const u8[:] = if k == core::BuiltinKind.Push { "pushed into " } else { "allocated in " };
+                let what_str = core::intern(f"the element {action}{core::text(tc::receiver_str(core::at(args, 0), rv))}");
+                tc::check_grows_since(logbase, rv.prov.roots, what_str, recvarr);
+            }
+        } else if ch == 'a' {
+            bi_check_append_arg(c, d, args, base + i, rv, elem, ak, recvarr);
+        } else {
+            abort("bad builtin argument kind");
+        }
+    }
+
+    var v = tc::void_val();
+    var ret_ch: u8 = 0;
+    if d.rets.len > 0 { ret_ch = d.rets[0]; }
+    if ret_ch == 0 {
+    } else if ret_ch == 'i' {
+        v.ty = bi_i64_type();
+    } else if ret_ch == 'e' {
+        if core::type_is_ref_or_slice(core::Core::types()[elem]) {
+            bi_heldread(c, rv, elem, v);
+        } else {
+            v.ty = tc::load_type(elem);
+            core::val_set(v, tc::temp_root(), false, -1, false);
+            if tc::holds_plain_ref(v.ty) {
+                v.contents = bi_slotread_roots(tc::held_at(rv.prov.roots, false));
+                v.holderset = true;
+                v.holderfrom = tc::holder_source(rv.prov.roots);
+                tc::mark_class_copy(v);
+            }
+            push_builtin_ret(c, v.ty);
+        }
+    } else if ret_ch == 'r' {
+        var is_ref = false;
+        match core::Core::types()[elem].kind {
+            Ref r => { is_ref = true; },
+            _ => {},
+        }
+        if is_ref {
+            bi_heldread(c, rv, elem, v);
+        } else {
+            v.ty = core::ref_to(elem, c_line, false);
+            core::roots_take_alts(v.prov.roots, rv.prov.roots);
+            core::roots_clear_reads(v.prov.roots);
+            v.prov.writable = rv.prov.writable;
+            push_builtin_ret(c, v.ty);
+        }
+    } else if ret_ch == 's' {
+        v.ty = core::slice_of(elem, c_line);
+        core::roots_take_alts(v.prov.roots, rv.prov.roots);
+        core::roots_clear_reads(v.prov.roots);
+        v.prov.writable = rv.prov.writable;
+        push_builtin_ret(c, v.ty);
+    } else {
+        abort("bad builtin return kind");
+    }
+    return v;
+}
+
+// elem_arg on args[i], storing a rewritten node back.
+fn bi_elem_arg(args: core::List, i: i64, elem: i64, rv: core::Val&, fill: bool) {
+    var a = core::at(args, i);
+    tc::elem_arg(a, elem, rv, fill);
+    core::Core::kids()[args.first + i] = a;
+}
+
+fn bi_check_index_of(c: i64, d: core::BuiltinDef, args: core::List, rv: core::Val&, elem: i64) {
+    if tc::class_of(elem) != core::SizeClass.Fixed {
+        tc::error(c, core::intern(f".index_of needs fixed-size elements: {bi_ts(rv.ty)} is sequential (§3.3)"));
+    }
+    var av = tc::check_v(core::at(args, 1), -1);
+    var is_ref = false;
+    match core::Core::types()[av.ty].kind {
+        Ref r => { is_ref = true; },
+        _ => {},
+    }
+    var same_storage = false;
+    if av.lvalue && !is_ref {
+        let st = tc::storage_type(av);
+        same_storage = st >= 0 && tc::type_eq(st, elem);
+    }
+    if same_storage {
+        var a1 = core::at(args, 1);
+        a1 = tc::auto_ref(a1, av, false);
+        core::Core::kids()[args.first + 1] = a1;
+    } else if tc::user_ref_of(core::at(args, 1)) {
+        var ch = core::at(args, 1);
+        match core::Core::nodes()[ch].kind {
+            Unary u => { ch = u.expr; },
+            _ => {},
+        }
+        let es = tc::expr_str(ch);
+        tc::warn(core::at(args, 1), core::intern(f"redundant &: {core::text(es)} is passed by reference without it (§4.1)"));
+    }
+    core::Core::nodes()[core::at(args, 1)].expr_type = av.ty;
+    var bad = !bi_is_plain_ref(av.ty);
+    if !bad {
+        match core::Core::types()[av.ty].kind {
+            Ref r => { bad = !tc::type_eq(r.sub, elem); },
+            _ => { bad = true; },
+        }
+    }
+    if bad {
+        var stt = tc::storage_type(av);
+        if stt < 0 { stt = av.ty; }
+        tc::error(c, core::intern(f".index_of takes a reference to an element of {bi_ts(rv.ty)}, got {bi_ts(stt)}"));
+    }
+    tc::check_rooted_at_receiver(c, d.name, rv, av, elem, "a reference", "§3.3");
+}
+
+fn bi_check_append_arg(c: i64, d: core::BuiltinDef, args: core::List, idx: i64, rv: core::Val&, elem: i64, ak: core::ArrayKind, recvarr: i64) {
+    let logbase = core::len(tc::Tc::st().cur.growlog);
+    let an0 = core::at(args, idx);
+    var is_al = false;
+    match core::Core::nodes()[an0].kind {
+        ArrayLit al => { is_al = al.cap_expr < 0; },
+        _ => {},
+    }
+    var av = core::val_default();
+    if is_al {
+        let run_t = tc::appended_run(elem, an0);
+        let dst = tc::dest_from_roots(rv.prov.roots, false, rv.prov.reached);
+        var a = an0;
+        av = tc::check_value_at(a, run_t, dst, false);
+        core::Core::kids()[args.first + idx] = a;
+    } else {
+        av = tc::check_v(an0, -1);
+    }
+    let an = core::at(args, idx);
+    core::Core::nodes()[an].expr_type = av.ty;
+    let t2 = bi_unref(av.ty);
+    var selem = -1;
+    match core::Core::types()[t2].kind {
+        Array a => { selem = a.sub; },
+        Slice s => { selem = s.sub; },
+        _ => {},
+    }
+    if av.strlit { selem = core::at(core::Core::sc().int_types, 4); }
+    if selem < 0 || !tc::type_eq(selem, elem) {
+        tc::error(c, core::intern(f".{d.name} takes an array or slice of {bi_ts(elem)}, got {bi_ts(av.ty)}"));
+    }
+    if !is_al { tc::appended_copies(an, av, elem, rv); }
+    var inplace = false;
+    if is_al {
+        inplace = tc::class_of(elem) != core::SizeClass.Fixed || tc::has_rel_ref_t(elem, true);
+    } else {
+        var is_call = false;
+        match core::Core::nodes()[an].kind {
+            Call cl => { is_call = true; },
+            _ => {},
+        }
+        inplace = is_call && ak != core::ArrayKind.Limited && tc::class_of(t2) != core::SizeClass.Fixed;
+    }
+    if inplace {
+        let what_str = core::intern(f"the run appended to {core::text(tc::receiver_str(core::at(args, 0), rv))}");
+        tc::check_grows_since(logbase, rv.prov.roots, what_str, recvarr);
+    }
+}
