@@ -19,6 +19,38 @@ fn collect_honk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The phase after which `check --dump-after` prints the program (a honk0
+/// debugging aid, not contract): parse (names resolved), erase,
+/// lower_effects, typecheck, optimize, or bce.
+pub static DUMP_AFTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The phases `--dump-after` names; `resolve` is the same point as `parse`.
+pub const DUMP_PHASES: [&str; 7] = [
+    "parse",
+    "resolve",
+    "erase",
+    "lower_effects",
+    "typecheck",
+    "optimize",
+    "bce",
+];
+
+fn dump_after(ast: &Ast, phase: &str) {
+    let Some(want) = DUMP_AFTER.get() else {
+        return;
+    };
+    let want = if want == "resolve" {
+        "parse"
+    } else {
+        want.as_str()
+    };
+    if want == phase {
+        let mut s = String::new();
+        crate::dump::dump_ast(ast, &mut s);
+        print!("{s}");
+    }
+}
+
 /// Phase timings on stderr when `HONK0_TIME` is set.
 pub struct Lap(Option<std::time::Instant>);
 
@@ -89,18 +121,23 @@ pub fn check_files(
     let mut lap = Lap::new();
     if crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs) {
         lap.mark("parse");
+        dump_after(&ast, "parse");
         crate::erase_proofs::erase_proofs(&mut ast);
+        dump_after(&ast, "erase");
         if ast.diagnostics.is_empty() {
             crate::lower_effects::lower_effects(&mut ast);
         }
         lap.mark("lower_effects");
+        dump_after(&ast, "lower_effects");
         if ast.diagnostics.is_empty() {
             crate::typecheck::typecheck_program(&mut ast, library, nomain);
         }
         lap.mark("typecheck");
+        dump_after(&ast, "typecheck");
         if ast.diagnostics.is_empty() {
             crate::optimize::Optimizer::run(&mut ast, 2);
             lap.mark("optimize");
+            dump_after(&ast, "optimize");
             let mut bce = crate::bce::Bce::new(&mut ast);
             bce.run_all();
             if !bce.checkfree_fails.is_empty() {
@@ -108,6 +145,7 @@ pub fn check_files(
                 ast.diagnostics.extend(err.diags);
             }
             lap.mark("bce");
+            dump_after(&ast, "bce");
         }
         if ast.diagnostics.is_empty() && !library {
             crate::global_eval::eval_global_initializers(path, &src, &mut ast);

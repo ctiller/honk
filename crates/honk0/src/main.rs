@@ -43,6 +43,11 @@ enum Commands {
         /// Only lex and parse (a honk0 debugging aid)
         #[arg(long)]
         parse: bool,
+        /// Print the program after this phase on standard output (a honk0
+        /// debugging aid): parse, resolve, erase, lower_effects, typecheck,
+        /// optimize, or bce
+        #[arg(long, value_name = "phase", value_parser = clap::builder::PossibleValuesParser::new(honk0::runner::DUMP_PHASES))]
+        dump_after: Option<String>,
         #[arg(required = true, value_name = "files")]
         files: Vec<PathBuf>,
     },
@@ -159,7 +164,14 @@ fn run(cli: Cli) -> ExitCode {
             manifest,
             start_idx,
         } => status(honk0::jit::run_jit_worker(&manifest, start_idx)),
-        Commands::Check { parse, files } => {
+        Commands::Check {
+            parse,
+            dump_after,
+            files,
+        } => {
+            if let Some(p) = dump_after {
+                let _ = honk0::runner::DUMP_AFTER.set(p);
+            }
             ExitCode::from(honk0::cli::check_files(&files, &dirs, parse))
         }
         Commands::Build {
