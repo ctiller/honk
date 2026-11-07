@@ -35,16 +35,16 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `errors_tc/`.
 * **`stdlib/`**: 21 `.honk` files, including the prelude, each `<= 750 LOC`.
 * **`honkc/`**: Honk sources, admit mode only, built by `honk0 build
-  honkc/main.honk -o build/honkc0` (12–17 s); `honk0 check honkc/main.honk`
-  passes. CLI: `version`, `lex`, `parse`, `dump`, `generate-fuzzers`. Demands
+  honkc/main.honk -o build/honkc0` (~7 s); `honk0 check honkc/main.honk`
+  passes (~0.8 s). CLI: `version`, `lex`, `parse`, `dump`, `generate-fuzzers`. Demands
   in `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
-  `generate-fuzzers`. Over the 2,696 files of `tests/` and `stdlib/`, checked
-  against each file's frontmatter: `build/honkc0 lex` (1.3–2.0 s) reports
-  errors in exactly the 6 parse rejections whose diagnostic is a lexer's, each
-  at their line, column and message; `build/honkc0 parse` parses the 2,621
-  other cases and matches 54 of the 75 parse rejections (the other 21 need
+  `generate-fuzzers`. Over the 2,880 files of `tests/` and `stdlib/`, checked
+  against each file's frontmatter: `build/honkc0 lex` (~1.5 s) reports
+  errors in exactly the 12 parse rejections whose diagnostic is a lexer's, each
+  at their line, column and message; `build/honkc0 parse` parses the 2,778
+  other cases and matches 79 of the 102 parse rejections (the other 23 need
   checks honk0 makes after parsing). `build/honkc0 dump` output re-parses and
-  dumps identically for all 2,675 files of `tests/`, `stdlib/` and `honkc/`
+  dumps identically for all 2,834 files of `tests/`, `stdlib/` and `honkc/`
   that parse. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
   fuzzers over 33 files, one by `fuzz(gen)` with its 2 generator demands
-  unproved; built (16–30 s) and run with `all 20000`, all 12 pass (4–11 s).
+  unproved; built (~9 s) and run with `all 20000`, all 12 pass (~4.5 s).
