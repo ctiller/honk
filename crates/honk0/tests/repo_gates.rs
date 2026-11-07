@@ -129,6 +129,8 @@ fn enforce_acceptance_test_frontmatter_links() {
         }
         let rel = file.strip_prefix(&root).unwrap_or(&file);
         let content = fs::read_to_string(&file).expect("read .honk test");
+        // A source may open with a byte-order mark, which the language ignores (§2).
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let rest = content
             .strip_prefix("---\n")
             .or_else(|| content.strip_prefix("---\r\n"))
