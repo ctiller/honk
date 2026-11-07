@@ -22,38 +22,27 @@ impl<'a> TypeCheck<'a> {
             Some(o) => o,
             None => return,
         };
-        let owned = if let Some(lit_node) = lit {
-            if matches!(self.ast.types[owner].kind, TypeKind::Variant { .. }) {
+        let owned = match (lit, &self.ast.types[owner].kind) {
+            (Some(lit_node), TypeKind::Variant { adt, variant, .. }) => {
+                // A variant literal carries its variant and enum instance.
+                let (adt, variant) = (*adt, *variant);
                 let lit_var = self.ast.nodes[lit_node].variant;
                 let lit_einst = self.ast.nodes[lit_node].einst;
-                if let TypeKind::Variant { adt, variant, .. } = &self.ast.types[owner].kind {
-                    if let (Some(lv), Some(ov)) = (lit_var, *variant) {
-                        if lv == ov {
-                            if let (Some(le), TypeKind::Enum { args, .. }) =
-                                (lit_einst, &self.ast.types[*adt].kind)
-                            {
-                                let args_clone = args.clone();
-                                let einst_args = self.ast.enuminsts[le].args.clone();
-                                self.type_args_eq(&args_clone, &einst_args)
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                let (Some(lv), Some(ov), Some(le), TypeKind::Enum { args, .. }) =
+                    (lit_var, variant, lit_einst, &self.ast.types[adt].kind)
+                else {
+                    unreachable!()
+                };
+                lv == ov && {
+                    let args_clone = args.clone();
+                    let einst_args = self.ast.enuminsts[le].args.clone();
+                    self.type_args_eq(&args_clone, &einst_args)
                 }
-            } else {
+            }
+            _ => {
                 let plain = self.ast.plain_of(t);
                 self.type_eq(plain, owner)
             }
-        } else {
-            let plain = self.ast.plain_of(t);
-            self.type_eq(plain, owner)
         };
         if !owned {
             let ostr = self.type_str(owner);
@@ -71,10 +60,7 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Dot { name, .. } => name.clone(),
             _ => unreachable!(),
         };
-        let t = match lv.ty {
-            Some(t) => t,
-            None => self.error(d, "no field access on untyped value"),
-        };
+        let t = lv.ty.expect("a checked lvalue has a type");
         if matches!(self.ast.types[t].kind, TypeKind::Struct { .. }) {
             let inst_id = self.get_struct_inst(t);
             let st_id = self.ast.structinsts[inst_id].st;
@@ -163,19 +149,6 @@ impl<'a> TypeCheck<'a> {
                 d,
                 format!("variant {en_name}.{var_name} has no field {d_name}"),
             );
-        }
-        if is_opaque(&self.ast.types[t]) {
-            if self.ast.types[t].cq {
-                lv.prov.writable = false;
-            }
-            lv.letbound = false;
-            lv.fotail = false;
-            lv.isvarint = false;
-            lv.ty = Some(self.opaque_member());
-            lv.var = None;
-            lv.fromstorage = true;
-            lv.isslot = true;
-            return;
         }
         let tstr = self.type_str(t);
         self.error(d, format!("no field access on a value of type {tstr}"));

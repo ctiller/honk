@@ -64,7 +64,7 @@ pub mod rights;
 mod rights_capture;
 mod rights_shrink;
 mod rights_source;
-pub mod roots_exemplars;
+pub mod roots_unreached;
 pub mod shrink_msg;
 pub mod state;
 pub mod subst_types;
@@ -158,15 +158,13 @@ impl<'a> TypeCheck<'a> {
     pub fn checkpoint(&self) -> Checkpoint {
         let mut globals = Vec::new();
         for &g in &self.ast.globals {
-            if matches!(self.ast.nodes[g].kind, NodeKind::VarDecl { .. }) {
-                for &v in &self.ast.nodes[g].defs {
-                    globals.push(GlobalFlow {
-                        v,
-                        assigned: self.ast.vardefs[v].assigned,
-                        maybe_assigned: self.ast.vardefs[v].maybe_assigned,
-                        narrowed: self.ast.vardefs[v].narrowed,
-                    });
-                }
+            for &v in &self.ast.nodes[g].defs {
+                globals.push(GlobalFlow {
+                    v,
+                    assigned: self.ast.vardefs[v].assigned,
+                    maybe_assigned: self.ast.vardefs[v].maybe_assigned,
+                    narrowed: self.ast.vardefs[v].narrowed,
+                });
             }
         }
         Checkpoint {
@@ -319,15 +317,8 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// `e` is always made from a diagnostic (`CompileError::from_diag`).
     pub fn report_error(&mut self, e: &CompileError) {
-        if e.diags.is_empty() {
-            let d = Diagnostic {
-                message: e.message.clone(),
-                text: e.message.clone(),
-                ..Default::default()
-            };
-            self.ast.report(d);
-        }
         for d in &e.diags {
             self.ast.report(d.clone());
         }
@@ -375,6 +366,7 @@ impl<'a> TypeCheck<'a> {
             localfnsets: BTreeSet::new(),
             scopeserial: 0,
             declsites: Vec::new(),
+            declsite_fn_names: Default::default(),
             declsiteof: HashMap::new(),
             reachable: true,
             narrowedglobals: Vec::new(),
@@ -445,8 +437,6 @@ impl<'a> TypeCheck<'a> {
             namedoutside: HashMap::new(),
             itemerrors: HashSet::new(),
             failedglobals: HashSet::new(),
-            exemplarbase: -1,
-            opaquemember: None,
             dump_written: false,
         };
 
@@ -476,6 +466,7 @@ impl<'a> TypeCheck<'a> {
             |tc| {
                 tc.resolve_pools();
                 tc.resolve_index_types();
+                tc.no_root_struct_pads();
                 for st in 0..tc.ast.structs.len() {
                     if tc.ast.structs[st].generics.is_empty() && !tc.ast.structs[st].unknown {
                         let sline = tc.ast.structs[st].line;
@@ -532,11 +523,7 @@ impl<'a> TypeCheck<'a> {
         let globals = self.ast.globals.clone();
         for g in globals {
             let ok = self.check_root(|tc| tc.check_var_decl(g, true), true);
-            let defs = if matches!(self.ast.nodes[g].kind, NodeKind::VarDecl { .. }) {
-                self.ast.nodes[g].defs.clone()
-            } else {
-                Vec::new()
-            };
+            let defs = self.ast.nodes[g].defs.clone();
             if ok {
                 for d in defs {
                     self.ast.vardefs[d].assigned = true;
@@ -617,14 +604,6 @@ impl<'a> TypeCheck<'a> {
             self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;
         }
-        for sf in 0..self.ast.functions.len() {
-            if self.ast.functions[sf].is_thread && !self.ast.functions[sf].specs.is_empty() {
-                let sp0 = self.ast.functions[sf].specs[0];
-                if !self.ast.fnspecs[sp0].failed {
-                    self.check_root(|tc| tc.check_thread_globals(sp0), true);
-                }
-            }
-        }
         let mut exportcount = 0;
         for sf in 0..self.ast.functions.len() {
             if !self.ast.functions[sf].is_export {
@@ -646,9 +625,6 @@ impl<'a> TypeCheck<'a> {
         self.check_root(|tc| tc.verify_literals(), true);
         self.check_root(|tc| tc.report_redundant_casts(), true);
         self.check_root(|tc| tc.check_defers(), true);
-        if self.ast.exemplars {
-            self.check_exemplars();
-        }
     }
 }
 

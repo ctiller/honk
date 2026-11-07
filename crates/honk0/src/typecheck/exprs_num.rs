@@ -29,9 +29,6 @@ impl<'a> TypeCheck<'a> {
         let TypeKind::PrimInt(s) = self.ast.types[out_ty].kind else {
             return;
         };
-        if s == IntStorage::Varint {
-            return;
-        }
         if (op == TType::Div || op == TType::Mod) && r.ival == 0 {
             if r.constfrom.is_some() {
                 return;
@@ -412,22 +409,6 @@ impl<'a> TypeCheck<'a> {
         self.no_untyped_empty_array(rv, r, op.name());
         let mut lt = self.load_type(lv.ty.unwrap());
         let mut rt = self.load_type(rv.ty.unwrap());
-        if is_opaque(&self.ast.types[lt]) || is_opaque(&self.ast.types[rt]) {
-            let cmp = matches!(
-                op,
-                TType::Eq | TType::Neq | TType::Lt | TType::Gt | TType::LtEq | TType::GtEq
-            );
-            return Val {
-                ty: Some(if cmp {
-                    self.ast.bool_type
-                } else if is_opaque(&self.ast.types[lt]) {
-                    lt
-                } else {
-                    rt
-                }),
-                ..Default::default()
-            };
-        }
         if self.class_of(lt) == SizeClass::Root || self.class_of(rt) == SizeClass::Root {
             self.error(
                 b,

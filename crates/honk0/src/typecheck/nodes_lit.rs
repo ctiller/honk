@@ -22,10 +22,8 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Index { .. } => self.check_index(n),
             NodeKind::SliceExpr { .. } => self.check_slice_expr(n),
             NodeKind::AsCast { .. } => self.check_as_cast(n),
-            NodeKind::RangeExpr { .. } => self.check_range_expr(n),
             NodeKind::ConstFor { .. } => self.check_const_for(n),
             NodeKind::Call { .. } => self.check_call(n, expected),
-            NodeKind::FunVal { .. } => self.check_fun_val(n),
             NodeKind::Block { .. } => self.check_block(n, expected),
             NodeKind::IfExpr { .. } => self.check_if_expr(n, expected),
             NodeKind::MatchExpr { .. } => self.check_match_expr(n, expected),
@@ -36,23 +34,30 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Return { .. } => self.check_return_node(n),
             NodeKind::Break(_) => self.check_break_node(n),
             NodeKind::Continue => self.check_continue_node(n),
-            NodeKind::Defer(_) => self.check_defer_node(n),
-            NodeKind::VarDecl { .. } => self.check_var_decl_node(n),
-            NodeKind::Assign { .. } => self.check_assign_node(n),
-            NodeKind::IncDec { .. } => self.check_inc_dec_node(n),
-            NodeKind::FnDecl(_) => self.check_fn_decl(n),
-            NodeKind::StructDecl(_) => self.check_struct_decl(n),
-            NodeKind::EnumDecl(_) => self.check_enum_decl(n),
-            NodeKind::AliasDecl(_) => self.check_alias_decl(n),
-            NodeKind::EffectDecl(_) => self.check_effect_decl(n),
-            NodeKind::HandlerDecl(_) => self.check_handler_decl(n),
-            NodeKind::InlineBlock { .. } => self.check_inline_block(n),
-            NodeKind::WithExpr { .. } => self.check_with_expr(n),
-            NodeKind::ProofBy { .. } => self.check_proof_by(n),
-            NodeKind::AssertStmt { .. } => self.check_assert_stmt(n),
-            NodeKind::ContractStmt(_) => self.check_contract_stmt(n),
-            NodeKind::CalcStmt(_) => self.check_calc_stmt(n),
-            NodeKind::RevealStmt { .. } => self.check_reveal_stmt(n),
+            NodeKind::StructDecl(_)
+            | NodeKind::EnumDecl(_)
+            | NodeKind::AliasDecl(_)
+            | NodeKind::HandlerDecl(_) => self.check_decl_node(n),
+            // The parser puts none of these where a value is checked: ranges
+            // live in for headers, slices and match arms; a function value is
+            // a trailing block; statements are checked as statements; `with`
+            // is lowered before typechecking; proof statements are erased;
+            // InlineBlock is made by the optimizer.
+            NodeKind::RangeExpr { .. }
+            | NodeKind::FunVal { .. }
+            | NodeKind::Defer(_)
+            | NodeKind::VarDecl { .. }
+            | NodeKind::Assign { .. }
+            | NodeKind::IncDec { .. }
+            | NodeKind::FnDecl(_)
+            | NodeKind::EffectDecl(_)
+            | NodeKind::InlineBlock { .. }
+            | NodeKind::WithExpr { .. }
+            | NodeKind::ProofBy { .. }
+            | NodeKind::AssertStmt { .. }
+            | NodeKind::ContractStmt(_)
+            | NodeKind::CalcStmt(_)
+            | NodeKind::RevealStmt { .. } => unreachable!("statement node in value position"),
         }
     }
 

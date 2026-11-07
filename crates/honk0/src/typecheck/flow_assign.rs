@@ -357,7 +357,7 @@ impl<'a> TypeCheck<'a> {
 
             let is_optional = match self.ast.types[target].kind {
                 TypeKind::Ref { optional, .. } => optional,
-                _ => false,
+                _ => unreachable!(),
             };
             if is_optional {
                 let spec = self.cur_real_frame().spec;
@@ -637,34 +637,6 @@ impl<'a> TypeCheck<'a> {
                 };
                 self.error(at, format!(
                     "re-binding {vd_name} to a reference that may point into a grow-shrink array ({gs_str}), where it pointed into none, is not supported; declare a new variable (§5.2)"
-                ));
-            }
-        }
-
-        let vd_reusable = self.ast.vardefs[vd].ref_prov.reusable;
-        let rv_reusable = rv.prov.reusable;
-        if (vd_reusable & !rv_reusable) != 0 {
-            if vd_reusable == (RU_SLOTS | RU_SLICES) {
-                self.ast.vardefs[vd].ref_prov.reusable &= rv_reusable;
-                self.note_fact(vd, 0);
-                changed = true;
-            } else {
-                let kind = |ru: i32| {
-                    if ru == RU_SLICES {
-                        "reusable[]"
-                    } else {
-                        "reusable"
-                    }
-                };
-                let vd_name = &self.ast.vardefs[vd].name;
-                let rv_kind_str = if rv_reusable != 0 {
-                    format!("to a {} pool", kind(rv_reusable))
-                } else {
-                    "that is not a pool reference".to_string()
-                };
-                let vd_kind_str = kind(vd_reusable);
-                self.error(at, format!(
-                    "re-binding {vd_name} to a reference {rv_kind_str}, where it was bound to a {vd_kind_str} pool, is not supported; declare a new variable (§5.4)"
                 ));
             }
         }

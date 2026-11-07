@@ -83,6 +83,24 @@ impl<'a> TypeCheck<'a> {
         self.error_line(line, s);
     }
 
+    /// "`pad` is forbidden on root struct declarations" (§3.4), generic
+    /// ones included.
+    pub fn no_root_struct_pads(&mut self) {
+        for st in 0..self.ast.structs.len() {
+            let s = &self.ast.structs[st];
+            if !s.is_root {
+                continue;
+            }
+            if let Some(p) = s.fields.iter().find(|f| f.is_pad) {
+                let at = if p.line.line > 0 { p.line } else { s.line };
+                self.error_line(
+                    at,
+                    "root structs have no packed byte layout; padding belongs inside a component",
+                );
+            }
+        }
+    }
+
     pub fn get_struct_inst(&mut self, t: TypeId) -> StructInstId {
         let (st, args, inst_opt) = match &self.ast.types[t].kind {
             TypeKind::Struct { st, args, inst } => (*st, args.clone(), *inst),
@@ -136,12 +154,6 @@ impl<'a> TypeCheck<'a> {
         self.typechain.push(t);
         self.begin_type_build();
         for (i, f) in fields.iter().enumerate() {
-            if is_root && f.is_pad {
-                self.error_line(
-                    st_line,
-                    "root structs have no packed byte layout; padding belongs inside a component",
-                );
-            }
             if f.is_pad {
                 continue;
             }
@@ -500,10 +512,8 @@ impl<'a> TypeCheck<'a> {
         Some(c)
     }
 
+    /// An omitted optional field is `null` before this is asked (§4.2).
     pub fn default_value(&mut self, t: TypeId, line: Line) -> Option<NodeId> {
-        if matches!(self.ast.types[t].kind, TypeKind::Ref { .. }) {
-            return Some(self.ast.new_node(NodeKind::NullLit, line));
-        }
         if self.class_of(t) == SizeClass::Fixed {
             return self.default_call(t, line);
         }

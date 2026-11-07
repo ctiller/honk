@@ -191,10 +191,7 @@ impl<'a> TypeCheck<'a> {
         render: Option<&'static str>,
         f: &mut F,
     ) {
-        let t = match v.ty {
-            Some(t) => t,
-            None => return,
-        };
+        let t = v.ty.expect("a checked value has a type");
         if kind == HoldKind::None {
             return;
         }
@@ -213,11 +210,8 @@ impl<'a> TypeCheck<'a> {
                 },
             ),
             HoldKind::Elems => {
-                let mut d = if is_plain_ref(&self.ast.types[t]) {
-                    self.decay_ref(v)
-                } else {
-                    v.clone()
-                };
+                // The value held for an Index or SliceExpr is the container.
+                let mut d = v.clone();
                 let elem = match self.ast.types[d.ty.unwrap()].kind {
                     TypeKind::Array { sub, .. } | TypeKind::Slice { sub } => Some(sub),
                     _ => None,

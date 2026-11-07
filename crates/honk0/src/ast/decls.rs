@@ -263,7 +263,6 @@ pub struct Package {
     pub cmake_target: String,
     pub cmake_options: Vec<String>,
     pub exclude: Vec<String>,
-    pub main_thread_only: bool,
     pub output: String,
     pub required: Vec<usize>,
 }
@@ -319,7 +318,6 @@ pub struct FnSpec {
     pub rets_known: bool,
     pub in_progress: bool,
     pub failed: bool,
-    pub exemplar: Option<FnId>,
     pub in_cycle: bool,
     pub cycle_link: Option<FnSpecId>,
     pub cycle_members: Vec<FnSpecId>,
@@ -419,7 +417,10 @@ impl std::ops::IndexMut<usize> for FnSpecVec {
 
 pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
     if let Some(rest) = name.strip_prefix("::") {
-        (rest, "", true)
+        match rest.rfind("::") {
+            Some(pos) => (&rest[pos + 2..], &rest[..pos], true),
+            None => (rest, "", true),
+        }
     } else if let Some(pos) = name.rfind("::") {
         (&name[pos + 2..], &name[..pos], true)
     } else {

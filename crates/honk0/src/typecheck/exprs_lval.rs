@@ -72,12 +72,7 @@ impl<'a> TypeCheck<'a> {
                 }
                 lv
             }
-            NodeKind::Dot {
-                obj, incomplete, ..
-            } => {
-                if incomplete {
-                    self.incomplete_dot(n);
-                }
+            NodeKind::Dot { obj, .. } => {
                 let mut lv = self.lvalue_base(obj, false);
                 let base = lv.ty;
                 self.deref_lvalue(&mut lv, obj);
@@ -385,10 +380,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn container_read(&mut self, mut lv: LVal) -> Val {
         let mut v = Val::default();
-        let ty = match lv.ty {
-            Some(t) => t,
-            None => return v,
-        };
+        let ty = lv.ty.expect("a checked lvalue has a type");
         if matches!(self.ast.types[ty].kind, TypeKind::Slice { .. }) {
             v.slot = lv.prov.clone();
             v.hasslot = true;

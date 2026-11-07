@@ -130,16 +130,6 @@ impl<'a> TypeCheck<'a> {
             }
             if converting.is_empty() {
                 for av in &argvals {
-                    if let Some(t) = av.ty
-                        && self.has_opaque(t)
-                    {
-                        return Val {
-                            ty: Some(self.opaque_member()),
-                            ..Default::default()
-                        };
-                    }
-                }
-                for av in &argvals {
                     self.no_array_join(av);
                 }
                 if self.ast.structs.iter().any(|s| s.unknown) {

@@ -8,9 +8,6 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn init_order_store_safe(&mut self, n: NodeId, dest: TypeId) -> bool {
-        if n == 0 || dest == self.ast.void_type {
-            return true;
-        }
         if self.has_rel_ref_t(dest, true) {
             return matches!(self.ast.nodes[n].kind, NodeKind::NullLit);
         }
@@ -74,9 +71,6 @@ impl<'a> TypeCheck<'a> {
         visiting: &mut HashSet<FnSpecId>,
         callee: Option<FnSpecId>,
     ) -> bool {
-        if n == 0 {
-            return true;
-        }
         match self.ast.nodes[n].kind.clone() {
             NodeKind::IntLit { .. }
             | NodeKind::FltLit { .. }
@@ -351,20 +345,17 @@ impl<'a> TypeCheck<'a> {
                 if idx < 0 && self.lacks_by_error(selft) {
                     self.abandon();
                 }
+                // An initializer the parser or a const for expansion wrote
+                // has its name's position; the ones made for omitted fields
+                // name a field once each.
                 if idx < 0 {
                     let msg = format!("{what} has no field {}", fi.name);
-                    match fi.name_at {
-                        Some(at) => self.error_line(at, msg),
-                        None => self.error(fi.val, msg),
-                    }
+                    self.error_line(fi.name_at.expect("a written initializer"), msg);
                 }
                 let uidx = idx as usize;
                 if got[uidx] {
                     let msg = format!("duplicate initializer for field {}", fi.name);
-                    match fi.name_at {
-                        Some(l) => self.error_line(l, msg),
-                        None => self.error(fi.val, msg),
-                    }
+                    self.error_line(fi.name_at.expect("a written initializer"), msg);
                 }
                 got[uidx] = true;
                 field_indices.push(uidx);

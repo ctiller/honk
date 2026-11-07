@@ -79,10 +79,7 @@ impl<'a> TypeCheck<'a> {
         self.localfns
             .iter()
             .any(|&(_, sf)| self.ast.functions[sf].name == name)
-            || self
-                .declsites
-                .iter()
-                .any(|ds| ds.fns.iter().any(|o| self.ast.functions[o.sf].name == name))
+            || self.declsite_fn_names.contains(name)
     }
 
     pub fn scope_name_kind(&self, name: &str) -> Option<&'static str> {
@@ -218,7 +215,7 @@ impl<'a> TypeCheck<'a> {
             }
             let stmts = match &self.ast.nodes[bp.block].kind {
                 NodeKind::Block { stmts, .. } => stmts.clone(),
-                _ => Vec::new(),
+                _ => unreachable!(),
             };
             let serial = self.scopes[bp.scopeidx].serial;
             let at = (bp.idx as isize).min(stmts.len() as isize - 1);
@@ -252,6 +249,12 @@ impl<'a> TypeCheck<'a> {
             false
         });
         let site_idx = self.declsites.len();
+        for o in &site.fns {
+            let n = &self.ast.functions[o.sf].name;
+            if !self.declsite_fn_names.contains(n) {
+                self.declsite_fn_names.insert(n.clone());
+            }
+        }
         self.declsites.push(site);
         self.declsiteof
             .insert((self.frames[top].lexspec, sf), site_idx);
@@ -332,10 +335,6 @@ impl<'a> TypeCheck<'a> {
             env = self.ast.fnspecs[sp].lex_parent;
         }
         env
-    }
-
-    pub fn lookup_local_fn(&mut self, name: &str) -> bool {
-        self.has_local_fn(name)
     }
 
     pub fn named_frames(&self, fi: isize, spec: Option<FnSpecId>) -> Vec<usize> {

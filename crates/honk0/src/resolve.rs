@@ -352,7 +352,6 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 varmode,
                 expansion_binding: exp_bind,
                 expansion_error: exp_err,
-                opaque: false,
             };
         }
     }

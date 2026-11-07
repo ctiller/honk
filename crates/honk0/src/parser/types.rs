@@ -25,6 +25,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_type(&mut self, varmode: bool) -> TypeId {
+        let type_start = self.loc();
         let mut is_const = false;
         let mut is_tracked = false;
         let mut excl = false;
@@ -236,10 +237,17 @@ impl<'a, 'b> Parser<'a, 'b> {
                         }
                         _ => None,
                     };
+                    // At the type (a primitive one has no position of its own).
+                    let at = match self.ast.types[t].line {
+                        l if l.line > 0 => l,
+                        _ => type_start,
+                    };
                     match vm_status {
-                        Some(true) => self.fail("type is already variable-mode"),
+                        Some(true) => self.fail_at(at, "type is already variable-mode"),
                         Some(false) => {}
-                        None => self.fail("variable mode (..) applies only to ADT type names"),
+                        None => {
+                            self.fail_at(at, "variable mode (..) applies only to ADT type names")
+                        }
                     }
                     continue;
                 }
@@ -356,7 +364,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                         varmode,
                         expansion_binding: 0,
                         expansion_error: String::new(),
-                        opaque: false,
                     }
                 } else {
                     TypeKind::Unresolved {

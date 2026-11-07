@@ -4,10 +4,7 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn decay_ref(&mut self, v: &Val) -> Val {
-        let vt = match v.ty {
-            Some(t) => t,
-            None => return v.clone(),
-        };
+        let vt = v.ty.expect("a checked value has a type");
         if !is_plain_ref(&self.ast.types[vt]) {
             return v.clone();
         }
@@ -44,17 +41,11 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn keeps_ref(&mut self, v: &Val, dt: Option<TypeId>) -> bool {
-        let vt = match v.ty {
-            Some(t) => t,
-            None => return true,
-        };
+        let vt = v.ty.expect("a checked value has a type");
         if !is_plain_ref(&self.ast.types[vt]) {
             return true;
         }
-        let dt = match dt {
-            Some(t) => t,
-            None => return false,
-        };
+        let dt = dt.expect("every caller passes the destination type");
         if matches!(self.ast.types[dt].kind, TypeKind::Ref { .. }) {
             return true;
         }
@@ -128,10 +119,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn binds_ref(&mut self, v: &Val, dt: Option<TypeId>) -> bool {
-        let dt = match dt {
-            Some(t) => t,
-            None => return false,
-        };
+        let dt = dt.expect("every caller passes the destination type");
         if matches!(self.ast.types[dt].kind, TypeKind::Ref { .. })
             && v.lvalue
             && v.ty
@@ -179,10 +167,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn is_non_fixed_ref(&mut self, v: &Val) -> bool {
-        let vt = match v.ty {
-            Some(t) => t,
-            None => return false,
-        };
+        let vt = v.ty.expect("a checked value has a type");
         if is_plain_ref(&self.ast.types[vt])
             && let TypeKind::Ref { sub, .. } = self.ast.types[vt].kind
         {
@@ -213,10 +198,7 @@ impl<'a> TypeCheck<'a> {
             _ => return false,
         };
         let ot_opt = self.ast.nodes[obj].expr_type;
-        let mut ot = match ot_opt {
-            Some(t) => t,
-            None => return false,
-        };
+        let mut ot = ot_opt.expect("a checked field access's object has a type");
         let pointee = matches!(self.ast.types[ot].kind, TypeKind::Ref { .. });
         if pointee {
             ot = match self.ast.types[ot].kind {
@@ -268,10 +250,7 @@ impl<'a> TypeCheck<'a> {
         if self.class_of(dt) == SizeClass::Fixed {
             return false;
         }
-        let vt = match v.ty {
-            Some(t) => t,
-            None => return false,
-        };
+        let vt = v.ty.expect("a checked value has a type");
         let src = if is_plain_ref(&self.ast.types[vt]) {
             match self.ast.types[vt].kind {
                 TypeKind::Ref { sub, .. } => sub,
@@ -321,10 +300,7 @@ impl<'a> TypeCheck<'a> {
             || v.ty.is_some_and(|t| is_plain_ref(&self.ast.types[t]));
         out.implicitcopy = v.implicitcopy;
         out.refcopies = v.refcopies.clone();
-        let dt = match dt {
-            Some(t) => t,
-            None => return,
-        };
+        let dt = dt.expect("every caller passes the destination type");
         if !self.implicit_copy(v, n, dt) {
             return;
         }

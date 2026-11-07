@@ -49,7 +49,6 @@ pub enum TypeKind {
         varmode: bool,
         expansion_binding: usize,
         expansion_error: String,
-        opaque: bool,
     },
     Struct {
         st: StructId,
@@ -296,10 +295,6 @@ pub fn is_optional(t: &TypeExpr) -> bool {
     matches!(t.kind, TypeKind::Ref { optional: true, .. })
 }
 
-pub fn is_opaque(t: &TypeExpr) -> bool {
-    matches!(t.kind, TypeKind::Generic { opaque: true, .. })
-}
-
 pub fn is_plain_ref(t: &TypeExpr) -> bool {
     matches!(
         t.kind,
@@ -377,10 +372,6 @@ impl TypeExpr {
 
     pub fn is_optional(&self) -> bool {
         is_optional(self)
-    }
-
-    pub fn is_opaque(&self) -> bool {
-        is_opaque(self)
     }
 
     pub fn is_plain_ref(&self) -> bool {

@@ -23,9 +23,7 @@ impl<'a> TypeCheck<'a> {
         }
         let loaded_st = self.load_type(st);
         let mut rhs_mut = rhs;
-        if self.is_opaque(loaded_st) {
-            self.operand(rhs);
-        } else if matches!(self.ast.types[st].kind, TypeKind::PrimInt(is) if is != IntStorage::Varint)
+        if matches!(self.ast.types[st].kind, TypeKind::PrimInt(is) if is != IntStorage::Varint)
             && isshift
         {
             self.check_int_any(rhs);
@@ -115,7 +113,7 @@ impl<'a> TypeCheck<'a> {
         let ts = self.type_str(st);
         let is_name = match self.ast.types[st].kind {
             TypeKind::PrimInt(is) => int_storage_name(is),
-            _ => "integer",
+            _ => unreachable!(),
         };
         self.error(
             at,

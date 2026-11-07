@@ -79,6 +79,10 @@ fn consider_var(
     }
 }
 
+/// What a relative reference's pool and an index type's array name (§3.9,
+/// §3.11).
+const POOL_MEMBER: &str = "a pool must be a pool member of a capability instance (§3.9, §3.11)";
+
 impl<'a> TypeCheck<'a> {
     pub fn named_array_component(&mut self, global: VarDefId, name: &str, line: Line) -> VarDefId {
         let Some(dot) = name.find('.') else {
@@ -88,7 +92,7 @@ impl<'a> TypeCheck<'a> {
         if field.contains('.') {
             self.error_line(
                 line,
-                format!("in {name}: a named array component must be a direct field of a global root owner"),
+                format!("in {name}: {POOL_MEMBER}, and {name} is not a member of one"),
             );
         }
         let key = (global, field.to_string());
@@ -118,7 +122,7 @@ impl<'a> TypeCheck<'a> {
             let Some(t) = t_opt else {
                 self.error_line(
                     c_line,
-                    format!("in {c_name}: a named array component must be a direct field of a global root owner"),
+                    format!("in {c_name}: {POOL_MEMBER}, and {c_name} is not a member of one"),
                 );
             };
             let (st, t_cq) = match &self.ast.types[t].kind {
@@ -128,7 +132,7 @@ impl<'a> TypeCheck<'a> {
                 _ => {
                     self.error_line(
                         c_line,
-                        format!("in {c_name}: a named array component must be a direct field of a global root owner"),
+                        format!("in {c_name}: {POOL_MEMBER}, and {c_name} is not a member of one"),
                     );
                 }
             };
@@ -137,7 +141,7 @@ impl<'a> TypeCheck<'a> {
                 let st_name = self.ast.structs[st].name.clone();
                 self.error_line(
                     c_line,
-                    format!("in {c_name}: root struct {st_name} has no field {field}"),
+                    format!("in {c_name}: {POOL_MEMBER}, and {st_name} has no member {field}"),
                 );
             }
             let f_const = self.ast.structs[st].fields[comp_field as usize].is_const;

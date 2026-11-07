@@ -417,6 +417,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             let eline = self.loc();
             let (ns, name) = self.parse_qualified_name();
+            // `::C` names the global namespace's C (language §11.1).
+            let (ns, name) = match name.strip_prefix("::") {
+                Some(g) => (String::new(), g.to_string()),
+                None => (ns, name),
+            };
             let mut args = Vec::new();
             if self.lex.token == TType::Lt {
                 args = self.parse_tyargs();
@@ -554,7 +559,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.fail("atomic global declarations require an initializer (§11.1)");
             }
             if names.len() != 1 {
-                self.fail("global declarations declare a single name");
+                let at = names_at.get(1).copied().unwrap_or(line);
+                self.fail_at(at, "global declarations declare a single name");
             }
             if let Some(first_name) = names.first() {
                 self.check_not_redeclared(&ns, first_name, "global", line);

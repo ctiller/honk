@@ -203,10 +203,7 @@ impl<'a> TypeCheck<'a> {
         }
         if ak == ArrayKind::GrowShrink && shrink {
             let unref_t = if self.ast.types[rv.ty.unwrap()].is_plain_ref() {
-                match self.ast.types[rv.ty.unwrap()].kind {
-                    TypeKind::Ref { sub, .. } => sub,
-                    _ => rv.ty.unwrap(),
-                }
+                self.ast.types[rv.ty.unwrap()].ref_sub().unwrap()
             } else {
                 rv.ty.unwrap()
             };
@@ -328,14 +325,12 @@ impl<'a> TypeCheck<'a> {
                 'e' => {
                     let logbase = self.cur.growlog.len();
                     self.elem_arg(an, elem, &mut rv, false);
+                    // Only `push` takes an element argument.
                     if self.built_in_place(elem) {
-                        let action = if d.kind == BuiltinKind::Push {
-                            "pushed into "
-                        } else {
-                            "allocated in "
-                        };
-                        let what_str =
-                            format!("the element {action}{}", self.receiver_str(args[0], &rv));
+                        let what_str = format!(
+                            "the element pushed into {}",
+                            self.receiver_str(args[0], &rv)
+                        );
                         self.check_grows_since(logbase, &rv, &what_str, recvarr);
                     }
                 }
@@ -444,13 +439,6 @@ impl<'a> TypeCheck<'a> {
                     v.writable = rv.writable;
                     self.push_builtin_ret(c, v.ty.unwrap());
                 }
-            }
-            's' => {
-                v.ty = Some(self.ast.slice_of(elem, c_line));
-                v.prov.roots.take_alts(&rv.prov.roots);
-                v.prov.roots.clear_reads();
-                v.writable = rv.writable;
-                self.push_builtin_ret(c, v.ty.unwrap());
             }
             _ => unreachable!(),
         }

@@ -138,22 +138,9 @@ impl<'a> TypeCheck<'a> {
                     Next::Done(false)
                 }
             }
-            (
-                TypeKind::Generic {
-                    name: na,
-                    opaque: oa,
-                    ..
-                },
-                TypeKind::Generic {
-                    name: nb,
-                    opaque: ob,
-                    ..
-                },
-            ) => Next::Done(if *oa || *ob {
-                self.ast.types[a].detail_id == self.ast.types[b].detail_id
-            } else {
-                na == nb
-            }),
+            (TypeKind::Generic { name: na, .. }, TypeKind::Generic { name: nb, .. }) => {
+                Next::Done(na == nb)
+            }
             _ => Next::Done(false),
         };
         match next {
@@ -287,12 +274,8 @@ impl<'a> TypeCheck<'a> {
                 args,
                 varmode,
                 expansion_error,
-                opaque,
                 ..
             } => {
-                if opaque {
-                    return t;
-                }
                 if !expansion_error.is_empty() {
                     self.error_line(line, expansion_error);
                 }
@@ -474,7 +457,6 @@ impl<'a> TypeCheck<'a> {
                     line,
                 )
             }
-            TypeKind::Refined { base, .. } => self.subst(base),
             _ => t,
         }
     }

@@ -229,28 +229,10 @@ impl<'a> TypeCheck<'a> {
         std::panic::panic_any(TcAbort::CompileError(CompileError::from_diag(d)))
     }
 
-    pub fn incomplete_dot(&mut self, d: NodeId) -> ! {
-        let obj = match &self.ast.nodes[d].kind {
-            NodeKind::Dot { obj, .. } => *obj,
-            _ => unreachable!(),
-        };
-        let mut is_enum = false;
-        if let NodeKind::Ident { name, ns } = &self.ast.nodes[obj].kind
-            && self.ast.nodes[obj].expansion_error.is_empty()
-        {
-            let name = name.clone();
-            let ns = ns.clone();
-            let mut fb = None;
-            is_enum = self.lookup_var(&name, &ns, None).is_none()
-                && self.lookup_type_param(&name, &mut fb).is_none()
-                && fb.is_none()
-                && self.ast.lookup_enum(&name, &ns).is_some();
-        }
-        if !is_enum {
-            let ov = self.check_v(obj, None);
-            self.ast.nodes[obj].expr_type = ov.ty;
-        }
-        self.abandon()
+    /// Only parser recovery builds an incomplete `x.`, and a program with a
+    /// parse error is never checked.
+    pub fn incomplete_dot(&mut self, _d: NodeId) -> ! {
+        unreachable!("an incomplete field access is a parse error")
     }
 
     pub fn chain(&self, trace: &str) -> Vec<DiagRelated> {
@@ -538,7 +520,7 @@ impl<'a> TypeCheck<'a> {
             TypeKind::Array {
                 size, size_expr, ..
             } => (size, size_expr),
-            _ => return -1,
+            _ => unreachable!("array_size of a non-array"),
         };
         if size < 0
             && let Some(expr) = size_expr

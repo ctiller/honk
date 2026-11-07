@@ -341,10 +341,7 @@ impl<'a> TypeCheck<'a> {
             return out;
         };
         let r = q.p.roots.root(&self.ast.vardefs);
-        if matches!(self.ast.types[sub].kind, TypeKind::Slice { .. }) {
-            let TypeKind::Slice { sub: slice_sub } = self.ast.types[sub].kind else {
-                unreachable!()
-            };
+        if let TypeKind::Slice { sub: slice_sub } = self.ast.types[sub].kind {
             let sv = if let Some(r_id) = r
                 && q.p.roots.exact()
                 && self.ast.vardefs[r_id]
@@ -672,17 +669,6 @@ impl<'a> TypeCheck<'a> {
                 f(self, &e_mod);
             }
         }
-    }
-
-    pub fn each_holder_root<F: FnMut(&mut Self, Option<VarDefId>, bool, bool, bool)>(
-        &mut self,
-        holder: VarDefId,
-        from: usize,
-        f: &mut F,
-    ) {
-        self.each_holder_event(holder, from, &mut |tc, e| {
-            f(tc, e.root, e.exact, e.slice_ref, e.byte_view);
-        });
     }
 
     /// The parameter of `spec` that is `r`, or whose storage `r` is.

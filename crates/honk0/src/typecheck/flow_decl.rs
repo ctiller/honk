@@ -43,27 +43,28 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn check_var_decl(&mut self, vd: NodeId, global: bool) {
-        let (is_var, is_const, by_ref, results, names, ty, inits) = match &self.ast.nodes[vd].kind {
-            NodeKind::VarDecl {
-                is_var,
-                is_const,
-                by_ref,
-                results,
-                names,
-                ty,
-                inits,
-                ..
-            } => (
-                *is_var,
-                *is_const,
-                *by_ref,
-                *results,
-                names.clone(),
-                *ty,
-                inits.clone(),
-            ),
-            _ => unreachable!(),
-        };
+        let (is_var, is_const, by_ref, results, names, ty, mut inits) =
+            match &self.ast.nodes[vd].kind {
+                NodeKind::VarDecl {
+                    is_var,
+                    is_const,
+                    by_ref,
+                    results,
+                    names,
+                    ty,
+                    inits,
+                    ..
+                } => (
+                    *is_var,
+                    *is_const,
+                    *by_ref,
+                    *results,
+                    names.clone(),
+                    *ty,
+                    inits.clone(),
+                ),
+                _ => unreachable!(),
+            };
         let line = self.ast.nodes[vd].line;
         let reusable = self.ast.nodes[vd].reusable;
 
@@ -168,29 +169,6 @@ impl<'a> TypeCheck<'a> {
                     tc.note_holder_binding(d, val, init.unwrap());
                 }
             }
-            if reusable != 0 {
-                let kw = if reusable == RU_SLICES {
-                    "reusable[]"
-                } else {
-                    "reusable"
-                };
-                if !is_var {
-                    tc.error(vd, format!("{kw} requires var"));
-                }
-                let fixed_elem = match tc.ast.types[t].kind {
-                    TypeKind::Array { sub, .. } => tc.class_of(sub) == SizeClass::Fixed,
-                    _ => false,
-                };
-                if !tc.ast.types[t].is_array_kind(ArrayKind::Grow) || !fixed_elem {
-                    tc.error(
-                        vd,
-                        format!("{kw} applies to grow-only arrays of fixed-size elements (§5.4)"),
-                    );
-                }
-                if tc.is_pending_array(Some(t)) {
-                    tc.pendingpools.insert(t, d);
-                }
-            }
             if !global {
                 tc.check_cycle_init(d, fi, calls);
                 tc.vars.push(d);
@@ -200,33 +178,6 @@ impl<'a> TypeCheck<'a> {
                 }
             }
         };
-
-        let mut inits = inits;
-        if global
-            && inits.is_empty()
-            && let Some(ann_ty) = ann
-        {
-            let mut why = String::new();
-            if !self.has_default(ann_ty, &mut why) {
-                let ts = self.type_str(ann_ty);
-                self.error(
-                    vd,
-                    format!(
-                        "global {} needs an initializer, since {ts} has no default value: {why}",
-                        names[0]
-                    ),
-                );
-            }
-            if let Some(def_val) = self.default_value(ann_ty, line) {
-                inits.push(def_val);
-                if let NodeKind::VarDecl {
-                    inits: vd_inits, ..
-                } = &mut self.ast.nodes[vd].kind
-                {
-                    vd_inits.push(def_val);
-                }
-            }
-        }
 
         if inits.is_empty() {
             if ann.is_none() {

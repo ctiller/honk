@@ -7,10 +7,7 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn fits_at(&mut self, v: &mut Val, dt: TypeId) -> bool {
-        let mut t = match v.ty {
-            Some(t) => t,
-            None => return false,
-        };
+        let mut t = v.ty.expect("a checked value has a type");
         if self.binds_ref(v, Some(dt)) {
             self.slot_roots(v);
             let st = self.storage_type(v).unwrap();
@@ -52,18 +49,14 @@ impl<'a> TypeCheck<'a> {
                 TypeKind::Slice { sub } => *sub,
                 _ => unreachable!(),
             };
-            let at = if self.ast.types[t].is_plain_ref() {
-                if let Some(sub) = self.ast.types[t].ref_sub() {
-                    if matches!(self.ast.types[sub].kind, TypeKind::Array { .. }) {
-                        sub
-                    } else {
-                        t
-                    }
-                } else {
-                    t
+            let at = match self.ast.types[t].ref_sub() {
+                Some(sub)
+                    if self.ast.types[t].is_plain_ref()
+                        && matches!(self.ast.types[sub].kind, TypeKind::Array { .. }) =>
+                {
+                    sub
                 }
-            } else {
-                t
+                _ => t,
             };
             if let TypeKind::Array { sub: arr_sub, .. } = self.ast.types[at].kind
                 && self.type_eq(arr_sub, dt_sub)
@@ -349,14 +342,11 @@ impl<'a> TypeCheck<'a> {
                     self.int_to_float(v, dt);
                     return true;
                 }
-                let TypeKind::PrimFloat { is_f32: t_f32 } = self.ast.types[t].kind else {
+                let TypeKind::PrimFloat { .. } = self.ast.types[t].kind else {
                     return false;
                 };
-                if dt_f32 {
-                    if !self.lit_float(v) {
-                        return false;
-                    }
-                } else if !t_f32 {
+                // f64 to f64 took the same-type shortcut above.
+                if dt_f32 && !self.lit_float(v) {
                     return false;
                 }
                 if v.r#unsized {
@@ -372,7 +362,6 @@ impl<'a> TypeCheck<'a> {
             TypeKind::Array {
                 akind: dt_akind,
                 sub: dt_sub,
-                size: dt_size,
                 ..
             } => {
                 let selem = match self.ast.types[t].kind {
@@ -380,13 +369,8 @@ impl<'a> TypeCheck<'a> {
                     TypeKind::Slice { sub } => sub,
                     _ => return false,
                 };
-                if v.emptyarr {
-                    if dt_akind == ArrayKind::Fixed && dt_size != 0 {
-                        return false;
-                    }
-                    v.ty = Some(dt);
-                    return true;
-                }
+                // An untyped `[]` reaching a typed slot took the slot's
+                // element type when it was checked.
                 if dt_akind == ArrayKind::Fixed || !self.type_eq(selem, dt_sub) {
                     return false;
                 }
@@ -501,13 +485,8 @@ impl<'a> TypeCheck<'a> {
             }
             TypeKind::Enum { .. } => {
                 let adt = match &self.ast.types[t].kind {
-                    TypeKind::Variant { adt, .. } => {
-                        if matches!(self.ast.types[*adt].kind, TypeKind::Enum { .. }) {
-                            Some(*adt)
-                        } else {
-                            None
-                        }
-                    }
+                    // A variant's ADT is an enum.
+                    TypeKind::Variant { adt, .. } => Some(*adt),
                     TypeKind::Enum { .. } => Some(t),
                     _ => None,
                 };
@@ -524,9 +503,8 @@ impl<'a> TypeCheck<'a> {
                     }
                     _ => return false,
                 };
-                if !varmode && !allfixed {
-                    return false;
-                }
+                // A fixed-mode enum with non-fixed payloads fails validation.
+                debug_assert!(varmode || allfixed);
                 v.ty = Some(dt);
                 true
             }

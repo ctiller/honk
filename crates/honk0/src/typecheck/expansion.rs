@@ -137,9 +137,6 @@ fn walk_shape(
                 }
                 return false;
             }
-            if types.is_empty() {
-                return false;
-            }
             let t = resolve_shape(tc, Some(Shape::Real(types[0])), bindings);
             let Some(sh) = t else {
                 return false;
@@ -326,7 +323,7 @@ impl<'a> TypeCheck<'a> {
                     NodeKind::VarDecl {
                         is_var, inits, ty, ..
                     } => (*is_var, inits.clone(), self.ast.nodes[g].defs.clone(), *ty),
-                    _ => (false, Vec::new(), Vec::new(), None),
+                    _ => unreachable!(),
                 };
                 if !is_var && inits.len() == 1 && !defs.is_empty() {
                     if !visiting.insert(g) {
@@ -585,7 +582,7 @@ impl<'a> TypeCheck<'a> {
                 node.expansion_trace.clone(),
                 match &node.kind {
                     NodeKind::ConstFor { body, .. } => *body,
-                    _ => None,
+                    _ => unreachable!(),
                 },
             )
         };

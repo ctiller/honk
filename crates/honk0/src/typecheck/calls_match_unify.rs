@@ -198,23 +198,9 @@ impl<'a> TypeCheck<'a> {
         Some(rebuild(self, av.ty.unwrap(), d))
     }
 
-    pub fn has_opaque(&self, t: TypeId) -> bool {
-        match &self.ast.types[t].kind {
-            TypeKind::Generic { opaque, .. } => *opaque,
-            TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
-                args.iter().any(|&a| self.has_opaque(a))
-            }
-            TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
-                self.has_opaque(*sub)
-            }
-            TypeKind::Variant { adt, .. } => self.has_opaque(*adt),
-            _ => false,
-        }
-    }
-
     pub fn has_generics(&self, t: TypeId) -> bool {
         match &self.ast.types[t].kind {
-            TypeKind::Generic { opaque, .. } => !*opaque,
+            TypeKind::Generic { .. } => true,
             TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
                 args.iter().any(|&a| self.has_generics(a))
             }
