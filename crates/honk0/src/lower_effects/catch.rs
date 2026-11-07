@@ -208,11 +208,9 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
     let mut stmts = Vec::new();
     let region = format!("__region_c{k}");
     stmts.push(b.func(&region, Vec::new(), body, owner));
-    let mut members: Vec<(String, usize)> = Vec::new();
     for m in &inline_members {
         let name = format!("__catch{k}_{}", m.name);
         let mut params = m.params.clone();
-        let arity = CHECK.iter().find(|c| c.0 == m.name).map_or(1, |c| c.1);
         for (i, p) in params.iter_mut().enumerate() {
             if p.ty.is_none() {
                 let text = !check || (m.name == "contract" && i == 0);
@@ -222,7 +220,6 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
         let mb = crate::clone::clone_tree(b.ast, m.body);
         super::exits::rewrite_exits(b.ast, mb, "");
         stmts.push(b.func(&name, params, mb, owner));
-        members.push((m.name.clone(), arity));
     }
     let depth = format!("__catch_depth_{k}");
     let dcall = b.call("catch_depth", "platform", Vec::new());
@@ -239,7 +236,7 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
     let rcall = b.call(&region, "", Vec::new());
     let then_b = b.block(Vec::new(), Some(rcall));
     let else_b = if check {
-        check_dispatch(&mut b, k, &members)
+        check_dispatch(&mut b, k)
     } else {
         let mut es = Vec::new();
         let m = b.caught_msg(k, &mut es);
@@ -259,16 +256,13 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
     };
 }
 
-/// `if kind == 1 { __catchK_index(arg0, arg1) } else if ...`: each member
-/// the handler declares, by the runtime's kind number.
-fn check_dispatch(b: &mut B, k: usize, members: &[(String, usize)]) -> NodeId {
+/// `if kind == 1 { __catchK_index(arg0, arg1) } else if ...`: each member,
+/// by the runtime's kind number (a handler for Check implements them all).
+fn check_dispatch(b: &mut B, k: usize) -> NodeId {
     let mut stmts = Vec::new();
     let m = b.caught_msg(k, &mut stmts);
     let mut chain = b.call("abort", "", vec![m]);
     for (i, (cname, arity)) in CHECK.iter().enumerate().rev() {
-        if !members.iter().any(|m| m.0 == *cname) {
-            continue;
-        }
         let args: Vec<NodeId> = if *cname == "contract" {
             vec![b.ident(&format!("__caught_{k}"), "")]
         } else {

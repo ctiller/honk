@@ -66,6 +66,18 @@ pub fn clone_tree(ast: &mut Ast, id: NodeId) -> NodeId {
     clone_node(ast, id, &mut None)
 }
 
+/// A copy of function `f`, as an expansion copies it: the copy's FnDecl node
+/// (at `line`) and the copy.
+pub fn clone_fn(ast: &mut Ast, f: FnId, line: Line) -> (NodeId, FnId) {
+    let decl = ast.new_node(NodeKind::FnDecl(f), line);
+    let mut ctx = ExpansionClone::new(String::new());
+    let copied = clone_node(ast, decl, &mut Some(&mut ctx));
+    match ast.nodes[copied].kind {
+        NodeKind::FnDecl(c) => (copied, c),
+        _ => unreachable!("a FnDecl clones to a FnDecl"),
+    }
+}
+
 pub fn clone_field_init(
     ast: &mut Ast,
     fi: &FieldInit,

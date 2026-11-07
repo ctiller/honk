@@ -194,13 +194,7 @@ pub fn copy_receivers(ast: &mut Ast) {
             };
             next += 1;
             let line = ast.nodes[call].line;
-            let decl = ast.new_node(NodeKind::FnDecl(f), line);
-            let mut ctx = crate::clone::ExpansionClone::new(String::new());
-            let copied = crate::clone::clone_node(ast, decl, &mut Some(&mut ctx));
-            let NodeKind::FnDecl(c) = ast.nodes[copied].kind else {
-                i += 1;
-                continue;
-            };
+            let (copied, c) = crate::clone::clone_fn(ast, f, line);
             let name = format!("{}__fv{next}", ast.functions[f].name);
             let sf = &mut ast.functions[c];
             sf.name = name.clone();

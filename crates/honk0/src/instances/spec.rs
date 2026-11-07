@@ -88,8 +88,10 @@ impl Ctx<'_> {
             changed = true;
         }
         match &mut te.kind {
-            TypeKind::Unresolved { name, ns, args, .. }
-            | TypeKind::Generic { name, ns, args, .. } => {
+            // By lowering, other names with arguments are resolved to Struct
+            // or Enum, and a type parameter takes none: what is left names an
+            // instance as its argument.
+            TypeKind::Unresolved { name, ns, args, .. } => {
                 let q = Ast::qualified_name(ns, name);
                 let generic = self.generic_types.get(&q).map(|e| (e.0, e.1));
                 let mut out = Vec::new();
@@ -102,34 +104,13 @@ impl Ctx<'_> {
                         target = Some((d, k));
                         continue;
                     }
-                    let a2 = self.subst(a, env);
-                    changed |= a2 != a;
-                    out.push(a2);
+                    out.push(a);
                 }
                 *args = out;
                 if let Some((d, k)) = target {
-                    let s = self.spec(d, k);
-                    *name = s;
+                    *name = self.spec(d, k);
                     ns.clear();
                     changed = true;
-                    if matches!(te.kind, TypeKind::Generic { .. })
-                        && let TypeKind::Generic {
-                            name,
-                            ns,
-                            args,
-                            varmode,
-                            ..
-                        } = te.kind.clone()
-                    {
-                        te.kind = TypeKind::Unresolved {
-                            name,
-                            ns,
-                            args,
-                            varmode,
-                            expansion_binding: 0,
-                            expansion_error: String::new(),
-                        };
-                    }
                 }
             }
             TypeKind::Struct { st, args, inst } => {
@@ -189,18 +170,8 @@ impl Ctx<'_> {
                 changed |= a2 != *adt;
                 *adt = a2;
             }
-            TypeKind::Fn { args, rets, .. } => {
-                for a in args.iter_mut().chain(rets.iter_mut()) {
-                    let a2 = self.subst(*a, env);
-                    changed |= a2 != *a;
-                    *a = a2;
-                }
-            }
-            TypeKind::Refined { base, .. } => {
-                let b2 = self.subst(*base, env);
-                changed |= b2 != *base;
-                *base = b2;
-            }
+            // (A function type occurs only as a bound, which is not
+            // substituted; refinements are erased before lowering.)
             _ => {}
         }
         if !changed {

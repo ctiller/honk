@@ -41,9 +41,6 @@ pub fn lower_effects(ast: &mut Ast) {
         return;
     }
     let mut rows = rows::Rows::new(ast);
-    if bounds::check_default_handlers(ast, &rows) {
-        return;
-    }
     let has_with = ast
         .nodes
         .iter()

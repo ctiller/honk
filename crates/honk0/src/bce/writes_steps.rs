@@ -669,9 +669,6 @@ impl<'a> Bce<'a> {
             tk = k;
             tu = u;
         }
-        if tk == UltKind::Static {
-            return;
-        }
         if slice {
             self.slot_write_kill(tk, tu);
             return;

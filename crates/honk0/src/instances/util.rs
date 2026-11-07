@@ -157,21 +157,8 @@ pub(super) fn adopt_type(ast: &mut Ast, a: NodeId, t: TypeId) {
     let NodeKind::StructLit { ty, .. } = &ast.nodes[a].kind else {
         return;
     };
+    // (Both are resolved to structs by now.)
     let same = match (&ast.types[*ty].kind, &ast.types[t].kind) {
-        (
-            TypeKind::Unresolved {
-                name: n1, args: a1, ..
-            },
-            TypeKind::Unresolved {
-                name: n2, args: a2, ..
-            },
-        ) => n1 == n2 && a1.is_empty() && !a2.is_empty(),
-        (
-            TypeKind::Unresolved {
-                name: n1, args: a1, ..
-            },
-            TypeKind::Struct { st, args: a2, .. },
-        ) => *n1 == ast.structs[*st].name && a1.is_empty() && !a2.is_empty(),
         (
             TypeKind::Struct {
                 st: s1, args: a1, ..

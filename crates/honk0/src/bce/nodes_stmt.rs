@@ -684,11 +684,7 @@ impl<'a> Bce<'a> {
             self.storage_write_kill(UltKind::Owned, ch.root, ch.root, None);
         } else if ch.root_only_cross {
             let (k, u) = self.ult_of_w(ch.root, false);
-            if k != UltKind::Static {
-                self.storage_write_kill(k, u, ch.root, None);
-            } else if let Some(r) = ch.root {
-                self.rebind_kill(r);
-            }
+            self.storage_write_kill(k, u, ch.root, None);
         } else {
             self.storage_write_kill(UltKind::Opaque, None, ch.root, None);
         }

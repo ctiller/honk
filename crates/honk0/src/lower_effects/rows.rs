@@ -205,14 +205,9 @@ impl Rows {
         for f in 0..n {
             let sf = &ast.functions[f];
             let mut sites = Vec::new();
+            // (An extern's written row is empty, parser/capability.rs.)
             if sf.is_extern {
-                if sf.has_effect_row {
-                    for e in &sf.effects {
-                        let q = effect_qname(ast, &e.name, &e.ns);
-                        let shown = super::checks::format_effect_name(ast, &q, &e.args);
-                        self.rows[f].insert(q, shown);
-                    }
-                } else {
+                if !sf.has_effect_row {
                     self.rows[f].insert(FOREIGN.into(), FOREIGN.into());
                 }
             } else if let Some(body) = sf.body {

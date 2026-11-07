@@ -373,9 +373,6 @@ impl<'a> Optimizer<'a> {
 
     pub fn setup_base_case(&mut self, sp: FnSpecId) {
         self.base_case = BaseCaseState::default();
-        if !self.can_inline {
-            return;
-        }
         let sf = self.ast.fnspecs[sp].sf;
         if !self.ast.functions[sf].is_rec || self.ast.fnspecs[sp].body.is_none() {
             return;

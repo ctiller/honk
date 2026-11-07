@@ -165,39 +165,6 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn slice_len_term(lot: Term, hit: Term) -> Term {
-        if !lot.ok || !hit.ok {
-            return Term::default();
-        }
-        let d = Self::sat_sub(hit.off, lot.off);
-        if !Self::small_off(d) {
-            return Term::default();
-        }
-        if lot.b == hit.b {
-            return if d < 0 {
-                Term::default()
-            } else {
-                Term {
-                    ok: true,
-                    b: Base {
-                        kind: BaseKind::Zero,
-                        id: 0,
-                        g: 0,
-                    },
-                    off: d,
-                }
-            };
-        }
-        if lot.b.kind == BaseKind::Zero {
-            return Term {
-                ok: true,
-                b: hit.b,
-                off: d,
-            };
-        }
-        Term::default()
-    }
-
     pub fn judge_slice(&mut self, se: NodeId, lent: Term, lot: Term, hit: Term) {
         if self.probing {
             self.probe_fail = true;

@@ -75,14 +75,6 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn grow_place(&mut self, pid: i32) {
-        self.bump_place(pid, 1, false);
-    }
-
-    pub fn shrink_place(&mut self, pid: i32) {
-        self.bump_place(pid, -1, false);
-    }
-
     pub fn exact_len_step(&mut self, pid: i32, delta: i64) {
         if self.mode == Mode::Kills {
             return self.bump_place(pid, if delta >= 0 { 1 } else { -1 }, false);
@@ -114,9 +106,6 @@ impl<'a> Bce<'a> {
         chainroot: Option<VarDefId>,
     ) -> bool {
         let p = &self.places[ppid as usize];
-        if p.ult_kind == UltKind::Static {
-            return false;
-        }
         if chainroot.is_some() && p.root_v == chainroot {
             return true;
         }
@@ -195,13 +184,7 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn grow_shrink_kill(
-        &mut self,
-        recv: Option<NodeId>,
-        dir: i32,
-        exact: Option<i64>,
-        alloc: bool,
-    ) -> i32 {
+    pub fn grow_shrink_kill(&mut self, recv: Option<NodeId>, dir: i32, exact: Option<i64>) -> i32 {
         if let Some(r) = recv {
             self.note_storage(self.expr_target(r, false))
         }
@@ -234,7 +217,8 @@ impl<'a> Bce<'a> {
         }
         if let Some(TypeKind::Array { akind, sub, .. }) = rt.map(|t| &self.ast.types[t].kind)
             && Self::holds_len(self.ast, Some(*sub), false, true, 0)
-            && (alloc || (dir >= 0 && *akind == ArrayKind::Limited))
+            && dir >= 0
+            && *akind == ArrayKind::Limited
             && let Some(rcv) = recv
         {
             let (k, u) = self.chain_ult(rcv, false);
@@ -257,12 +241,10 @@ impl<'a> Bce<'a> {
     }
 
     pub fn slot_write_kill(&mut self, tk: UltKind, tu: Option<VarDefId>) {
-        if tk != UltKind::Static {
-            self.note_storage(self.ult_target(tk, tu));
-            self.kill_places_matching(|s, i| {
-                s.places[i].slice && s.affected_by_write(i as i32, -1, tk, tu, None)
-            });
-        }
+        self.note_storage(self.ult_target(tk, tu));
+        self.kill_places_matching(|s, i| {
+            s.places[i].slice && s.affected_by_write(i as i32, -1, tk, tu, None)
+        });
     }
 
     pub fn rebind_kill(&mut self, root: VarDefId) {
@@ -287,12 +269,10 @@ impl<'a> Bce<'a> {
         tu: Option<VarDefId>,
         chainroot: Option<VarDefId>,
     ) {
-        if tk != UltKind::Static {
-            self.note_storage(self.ult_target(tk, tu));
-            self.kill_places_matching(|s, i| {
-                s.places[i].reads_ref && s.affected_by_write(i as i32, -1, tk, tu, chainroot)
-            });
-        }
+        self.note_storage(self.ult_target(tk, tu));
+        self.kill_places_matching(|s, i| {
+            s.places[i].reads_ref && s.affected_by_write(i as i32, -1, tk, tu, chainroot)
+        });
     }
 
     pub fn kill_by_call(&mut self) {
@@ -332,10 +312,6 @@ impl<'a> Bce<'a> {
 
     pub fn ult_target(&self, k: UltKind, u: Option<VarDefId>) -> Target {
         match k {
-            UltKind::Static => Target {
-                kind: TargetKind::None,
-                v: None,
-            },
             UltKind::Owned => self.owner_target(u),
             _ => Target {
                 kind: if u.is_some() {
@@ -371,10 +347,6 @@ impl<'a> Bce<'a> {
     }
 
     pub fn arg_target(&self, a: NodeId) -> Target {
-        let none = Target {
-            kind: TargetKind::None,
-            v: None,
-        };
         match self.ast.nodes[a].kind {
             NodeKind::Unary {
                 op: TType::BitAnd,
@@ -382,7 +354,6 @@ impl<'a> Bce<'a> {
             } => self.expr_target(expr, false),
             NodeKind::Ident { .. } => self.expr_target(a, false),
             NodeKind::SliceExpr { obj, .. } => self.expr_target(obj, false),
-            NodeKind::ArrayLit { .. } | NodeKind::StrLit { .. } => none,
             _ => Target {
                 kind: TargetKind::Opaque,
                 v: None,
@@ -480,13 +451,11 @@ impl<'a> Bce<'a> {
     }
 
     pub fn element_write_kill(&mut self, tk: UltKind, tu: Option<VarDefId>) {
-        if tk != UltKind::Static {
-            self.note_storage(self.ult_target(tk, tu));
-            self.kill_places_matching(|s, i| {
-                let p = &s.places[i];
-                p.ref_crossed && p.in_elem && s.affected_by_write(i as i32, -1, tk, tu, None)
-            });
-        }
+        self.note_storage(self.ult_target(tk, tu));
+        self.kill_places_matching(|s, i| {
+            let p = &s.places[i];
+            p.ref_crossed && p.in_elem && s.affected_by_write(i as i32, -1, tk, tu, None)
+        });
     }
 
     pub fn element_lval_kill(&mut self, lval: NodeId) {
@@ -560,10 +529,6 @@ impl<'a> Bce<'a> {
         }) else {
             return false;
         };
-        let k = &self.ast.nodes[lv].kind;
-        if matches!(k, NodeKind::ArrayLit { .. } | NodeKind::StrLit { .. }) {
-            return true;
-        }
         if st != t {
             let (k, u) = self.arg_slot(a, lv);
             self.slot_write_kill(k, u);
@@ -614,7 +579,6 @@ impl<'a> Bce<'a> {
             .filter(|&s| !Self::holds_len(self.ast, Some(s), true, true, 0))
             .and(at);
         match t.kind {
-            TargetKind::None => {}
             TargetKind::Own | TargetKind::Var => {
                 let is_sl = matches!(self.ast.nodes[lv].kind, NodeKind::SliceExpr { .. });
                 let pid = if !is_sl {
@@ -660,9 +624,6 @@ impl<'a> Bce<'a> {
                 return;
             }
             let (k, u) = self.ult_of_w(Some(v), false);
-            if k == UltKind::Static {
-                return;
-            }
             if k == UltKind::Owned {
                 if let Some(uv) = u.filter(|&uv| Self::int_base_var(self.ast, Some(uv))) {
                     kill_int_var(self, uv);
@@ -739,9 +700,5 @@ impl<'a> Bce<'a> {
             _ => Vec::new(),
         };
         self.apply_effects(&e, &an);
-    }
-
-    pub fn call_effects(&mut self, c: NodeId) {
-        self.call_kills(c);
     }
 }

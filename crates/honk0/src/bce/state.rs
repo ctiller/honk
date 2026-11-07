@@ -246,7 +246,6 @@ pub enum Mode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TargetKind {
-    None,
     Own,
     Var,
     Class,

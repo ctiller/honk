@@ -594,23 +594,23 @@ impl<'a> Bce<'a> {
                 }
             } else if bi == BuiltinKind::Push as i32 {
                 if recv_moved {
-                    self.grow_shrink_kill(rn, 0, None, false);
+                    self.grow_shrink_kill(rn, 0, None);
                 } else {
-                    self.grow_shrink_kill(rn, 1, Some(1), false);
+                    self.grow_shrink_kill(rn, 1, Some(1));
                 }
             } else if bi == BuiltinKind::Append as i32 {
                 let st = arg0.map_or(Term::default(), |a| self.len_term_of(a));
                 if recv_moved {
-                    self.grow_shrink_kill(rn, 0, None, false);
+                    self.grow_shrink_kill(rn, 0, None);
                 } else {
                     let step = (st.ok && st.b.kind == BaseKind::Zero).then_some(st.off);
-                    self.grow_shrink_kill(rn, 1, step, false);
+                    self.grow_shrink_kill(rn, 1, step);
                 }
             } else if bi == BuiltinKind::Format as i32 {
-                self.grow_shrink_kill(rn, 1, None, false);
+                self.grow_shrink_kill(rn, 1, None);
             } else if bi == BuiltinKind::ToBytes as i32 || bi == BuiltinKind::ThreadWait as i32 {
                 if let Some(arg0) = arg0 {
-                    self.grow_shrink_kill(Some(arg0), 1, None, false);
+                    self.grow_shrink_kill(Some(arg0), 1, None);
                 }
             } else if bi == BuiltinKind::Pop as i32 {
                 let lt = match rn.filter(|_| self.mode != Mode::Kills) {
@@ -623,7 +623,7 @@ impl<'a> Bce<'a> {
                 {
                     self.ast.nodes[n].nobc = true;
                 }
-                self.grow_shrink_kill(rn, -1, Some(-1), false);
+                self.grow_shrink_kill(rn, -1, Some(-1));
                 if lt.ok && lt.b.kind != BaseKind::Zero {
                     self.add_fact_b(Base::default(), lt.b, lt.off - 1);
                 }
@@ -640,10 +640,10 @@ impl<'a> Bce<'a> {
                     Term::default()
                 };
                 let k = (nt.ok && nt.b.kind == BaseKind::Zero && nt.off >= 0).then_some(-nt.off);
-                self.grow_shrink_kill(rn, -1, k, false);
+                self.grow_shrink_kill(rn, -1, k);
                 self.checked_facts(nt, lt, 0);
             } else if bi == BuiltinKind::Clear as i32 {
-                let pid = self.grow_shrink_kill(rn, -1, None, false);
+                let pid = self.grow_shrink_kill(rn, -1, None);
                 if pid >= 0 {
                     self.exact_len_is(pid, &zterm(0));
                 }
@@ -655,7 +655,7 @@ impl<'a> Bce<'a> {
                 } else {
                     self.term_of(arg0)
                 };
-                let pid = self.grow_shrink_kill(rn, 0, None, false);
+                let pid = self.grow_shrink_kill(rn, 0, None);
                 if pid >= 0 {
                     self.exact_len_is(pid, &nt);
                 }

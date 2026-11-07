@@ -545,8 +545,6 @@ impl<'a> TailRecursion<'a> {
 
 impl<'a> Optimizer<'a> {
     pub fn tail_recurse(&mut self, sp: FnSpecId) {
-        if self.nc != 0 {
-            TailRecursion::new(self.ast, sp, &mut self.facts, &mut self.tail_loops).run();
-        }
+        TailRecursion::new(self.ast, sp, &mut self.facts, &mut self.tail_loops).run();
     }
 }

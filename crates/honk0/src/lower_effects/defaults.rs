@@ -98,9 +98,6 @@ pub fn install_defaults(ast: &mut Ast, rows: &Rows) {
         let Some(&h) = defaults.get(&e) else {
             continue;
         };
-        if !rows.is_platform(ast, &e) {
-            continue;
-        }
         let key = (e.clone(), leaf.to_string());
         let target = match made.get(&key) {
             Some(t) => t.clone(),

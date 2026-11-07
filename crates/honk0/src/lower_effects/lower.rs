@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use super::handlers::op_function;
 use super::rows::*;
 use crate::ast::*;
-use crate::clone::{ExpansionClone, children, clone_node};
+use crate::clone::{children, clone_fn, clone_node};
 
 /// The handlers around a point: each effect, and the `with` handling it.
 type Env = Vec<(String, usize)>;
@@ -188,12 +188,7 @@ impl<'a> Lowerer<'a> {
                 None => f,
             };
             let line = self.ast.functions[f].line;
-            let decl = self.ast.new_node(NodeKind::FnDecl(src), line);
-            let mut ctx = ExpansionClone::new(String::new());
-            let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
-            let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind else {
-                continue;
-            };
+            let (copied, c) = clone_fn(self.ast, src, line);
             let orig = self.ast.functions[f].name.clone();
             let sf = &mut self.ast.functions[c];
             sf.name = copy.clone();
@@ -266,12 +261,8 @@ impl<'a> Lowerer<'a> {
                         self.pristine_rows.insert(f, r.clone());
                     }
                     let line = self.ast.functions[f].line;
-                    let decl = self.ast.new_node(NodeKind::FnDecl(f), line);
-                    let mut ctx = ExpansionClone::new(String::new());
-                    let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
-                    if let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind {
-                        self.pristine.insert(f, c);
-                    }
+                    let (_, c) = clone_fn(self.ast, f, line);
+                    self.pristine.insert(f, c);
                 }
                 if let Some(b) = self.ast.functions[f].body {
                     let depth = self.declared.len();

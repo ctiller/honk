@@ -21,13 +21,6 @@ fn report(ast: &mut Ast, line: Line, end: Line, message: String) {
     });
 }
 
-/// Checks the default handler declarations; true if one is wrong. A
-/// capability's defaults are its members' bodies (effects §3.6), so there is
-/// nothing to check.
-pub fn check_default_handlers(_ast: &mut Ast, _rows: &Rows) -> bool {
-    false
-}
-
 /// Whether a row could exceed its bound: some row is written, or some
 /// effect is not the prelude's, or some default handler is the program's.
 pub fn may_exceed(ast: &Ast) -> bool {

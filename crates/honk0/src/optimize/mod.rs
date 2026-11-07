@@ -18,11 +18,7 @@ pub use state::*;
 
 impl<'a> Optimizer<'a> {
     pub fn run(ast: &mut Ast, level: i32) -> Optimizer<'_> {
-        let (nc, ncu) = match level {
-            0 => (0, 0),
-            1 => (8, 48),
-            _ => (16, 96),
-        };
+        let (nc, ncu) = if level == 1 { (8, 48) } else { (16, 96) };
         let mut opt = Optimizer {
             ast,
             nc,
@@ -66,7 +62,7 @@ impl<'a> Optimizer<'a> {
             opt.opt_global(g);
         }
 
-        opt.can_inline = opt.nc > 0;
+        opt.can_inline = true;
         for sp in opt.postorder.clone() {
             opt.cur_spec = Some(sp);
             opt.setup_base_case(sp);
