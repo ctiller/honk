@@ -33,7 +33,7 @@ impl<'a> TypeCheck<'a> {
             }
         }
         self.vars.truncate(varbase);
-        self.localfns.truncate(fnbase);
+        self.truncate_localfns(fnbase);
         self.scopes.pop();
     }
 

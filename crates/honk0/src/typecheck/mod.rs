@@ -217,7 +217,7 @@ impl<'a> TypeCheck<'a> {
         self.frames.truncate(cp.frames);
         self.scopes.truncate(cp.scopes);
         self.vars.truncate(cp.vars);
-        self.localfns.truncate(cp.localfns);
+        self.truncate_localfns(cp.localfns);
         self.blockpos.truncate(cp.blockpos);
         self.outerbodies.truncate(cp.outerbodies);
         self.cyclerounds.truncate(cp.cyclerounds);
@@ -360,6 +360,8 @@ impl<'a> TypeCheck<'a> {
             nodevals: HashMap::with_capacity(nodes_cap),
             vars: Vec::new(),
             localfns: Vec::new(),
+            localfns_version: Default::default(),
+            mention_memo: Default::default(),
             inst_site: None,
             rebuild_rhs: None,
             plain_ref_memo: Default::default(),

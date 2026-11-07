@@ -51,7 +51,39 @@ impl<'a> TypeCheck<'a> {
     /// Whether `n` names `name`: an identifier of that name, or a nested
     /// function `n` declares or calls (one that can see the caller's
     /// variable) whose body does.
+    pub fn truncate_localfns(&mut self, len: usize) {
+        if len < self.localfns.len() {
+            self.localfns.truncate(len);
+            self.localfns_version.set(self.localfns_version.get() + 1);
+        }
+    }
+
+    /// Memoized by (node, name) while the functions in scope stay the same:
+    /// `seen` only skips nested functions already found not to name `name`,
+    /// so a fresh walk gives the same answer.
     pub fn mentions_name(&self, n: NodeId, name: &str, seen: &mut HashSet<FnId>) -> bool {
+        let version = self.localfns_version.get();
+        {
+            let mut memo = self.mention_memo.borrow_mut();
+            if memo.0 != version {
+                memo.0 = version;
+                memo.1.clear();
+            }
+            if let Some(&b) = memo.1.get(&(n, name.to_string())) {
+                return b;
+            }
+        }
+        let _ = seen;
+        let b = self.mentions_name_fresh(n, name);
+        self.mention_memo
+            .borrow_mut()
+            .1
+            .insert((n, name.to_string()), b);
+        b
+    }
+
+    fn mentions_name_fresh(&self, n: NodeId, name: &str) -> bool {
+        let mut seen = HashSet::new();
         // The nested functions in scope by name, looked up per call below.
         let mut nested: std::collections::HashMap<&str, Vec<FnId>> = Default::default();
         for &(_, sf) in &self.localfns {
@@ -60,7 +92,7 @@ impl<'a> TypeCheck<'a> {
                 nested.entry(f.name.as_str()).or_default().push(sf);
             }
         }
-        self.mentions_name_in(n, name, seen, &nested)
+        self.mentions_name_in(n, name, &mut seen, &nested)
     }
 
     fn mentions_name_in(

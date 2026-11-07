@@ -259,6 +259,7 @@ impl<'a> TypeCheck<'a> {
         self.declsiteof
             .insert((self.frames[top].lexspec, sf), site_idx);
         self.localfns.push((self.scopes.len() - 1, sf));
+        self.localfns_version.set(self.localfns_version.get() + 1);
     }
 
     pub fn frame_of_spec(&self, sp: Option<FnSpecId>) -> isize {

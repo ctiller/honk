@@ -1,5 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// mentions_name answers by (node, name), for one `localfns_version`.
+pub type MentionMemo = (u64, HashMap<(NodeId, String), bool>);
+
 use crate::ast::*;
 use crate::diag::{CompileError, DiagRelated, Diagnostic, Line};
 use crate::type_queries::StableTypeGraph;
@@ -499,6 +502,10 @@ pub struct TypeCheck<'a> {
     pub nodevals: HashMap<NodeId, Val>,
     pub vars: Vec<VarDefId>,
     pub localfns: Vec<(usize, FnId)>,
+    /// Bumped whenever `localfns` changes; `mention_memo` holds for one value.
+    pub localfns_version: std::cell::Cell<u64>,
+    /// mentions_name answers by (node, name), for one `localfns_version`.
+    pub mention_memo: std::cell::RefCell<MentionMemo>,
     /// Where the generic enum being instantiated is written, if known.
     pub inst_site: Option<Line>,
     /// While a whole assignment's shrink is judged: its right-hand side and
