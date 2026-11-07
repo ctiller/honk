@@ -687,8 +687,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut lo = None;
         let mut lo_from_end = false;
         let mut is_slice = self.lex.token == TType::DotDot;
+        let mut caret = None;
         if !is_slice {
             if self.lex.token == TType::Xor {
+                caret = Some(self.loc());
                 self.advance();
                 lo_from_end = true;
             }
@@ -716,8 +718,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 line,
             )
         } else {
-            if lo_from_end {
-                self.fail("'^' bounds are only valid in slices");
+            if let Some(at) = caret {
+                self.fail_at(at, "'^' bounds are only valid in slices");
             }
             self.ast.new_node(
                 NodeKind::Index {

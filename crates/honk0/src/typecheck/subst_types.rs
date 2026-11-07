@@ -439,7 +439,8 @@ impl<'a> TypeCheck<'a> {
                 }
                 let TypeKind::Enum { en, .. } = self.ast.types[sadt].kind else {
                     let s = self.type_str(sadt);
-                    self.error_line(line, format!("variant type of non-ADT type {s}"));
+                    let at = self.ast.types[adt].line;
+                    self.error_line(at, format!("variant type of non-ADT type {s}"));
                 };
                 let Some(found) = self.ast.enums[en].variant_index(&name) else {
                     if self.ast.enums[en].broken {

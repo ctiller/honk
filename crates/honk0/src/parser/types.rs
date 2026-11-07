@@ -245,8 +245,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 TType::Dot => {
                     self.advance();
+                    // A variant type is at its variant's name.
+                    let at = self.loc();
                     let name = self.expect_ident_context("variant type");
-                    t = self.ast.variant_of(t, name, line);
+                    t = self.ast.variant_of(t, name, at);
                     continue;
                 }
                 _ => break,
