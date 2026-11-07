@@ -207,7 +207,17 @@ impl<'a, 'b> Parser<'a, 'b> {
             None
         };
         let (ns, name) = self.parse_qualified_name();
-        let handler_name = Ast::qualified_name(&ns, &name);
+        // Language §11.1: a qualified name is used as written (`::X` names
+        // the global namespace's X); an unqualified prelude name (`Check`,
+        // `Abort`) resolves before the current namespace (step 4); any other
+        // in the current namespace, which later resolution falls back from.
+        let handler_name = if let Some(global) = name.strip_prefix("::") {
+            global.to_string()
+        } else if name.contains("::") || matches!(name.as_str(), "Check" | "Abort") {
+            name.clone()
+        } else {
+            Ast::qualified_name(&ns, &name)
+        };
         let inline_tyargs = if self.lex.token == TType::Lt {
             self.parse_tyargs()
         } else {
