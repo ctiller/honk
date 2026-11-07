@@ -18,6 +18,12 @@ impl CodeGen<'_> {
         {
             return eq;
         }
+        if let_k == ret_k
+            && matches!(self.ast.types[lt].kind, TypeKind::Struct { .. })
+            && !self.is_frame_obj(lt)
+        {
+            return self.rz_walked_eq(op, lhs, rhs, lt, ln);
+        }
         if let_k != ret_k || !matches!(self.ast.types[lt].kind, TypeKind::Array { .. }) {
             self.fail(ln, "comparing resizable structs is unsupported");
         }
@@ -64,11 +70,22 @@ impl CodeGen<'_> {
             let mut lv = self.gen_loc(n);
             self.deref_if_ref(&mut lv);
             if fo {
-                let obj = if lv.val {
+                let mut obj = if lv.val {
                     lv.s.clone()
                 } else {
                     self.fo_view(&lv).s
                 };
+                // `x == x`: the same object on both sides is read through a
+                // pointer, so the C compares two names, which a C compiler
+                // takes for a mistake (and a float member may be NaN).
+                if sides
+                    .first()
+                    .is_some_and(|s: &(String, String, String)| s.0 == obj)
+                {
+                    let (q, sct) = (self.t(), self.ct(lt, true));
+                    self.l(format!("{sct} *{q} = &({obj});"));
+                    obj = format!("(*{q})");
+                }
                 let th = self.fo_tail_hdr(lt, &obj);
                 sides.push((obj, format!("(({ect} *)({th}.base))"), format!("{th}.len")));
             } else {
@@ -102,6 +119,85 @@ impl CodeGen<'_> {
             TType::Eq => r,
             _ => format!("(uint8_t)(!{r})"),
         })
+    }
+
+    /// `==` on resizable structs whose prefix holds variable-size members
+    /// (`u8[]`, `varint`): both images are walked member by member, a
+    /// fixed member compared by value (§4.5, floats by IEEE rules), a
+    /// variable-size one by its measured bytes, then the tails.
+    fn rz_walked_eq(
+        &mut self,
+        op: TType,
+        lhs: NodeId,
+        rhs: NodeId,
+        lt: TypeId,
+        ln: Line,
+    ) -> String {
+        let mut sides = Vec::new();
+        for n in [lhs, rhs] {
+            let mut lv = self.gen_loc(n);
+            self.deref_if_ref(&mut lv);
+            let (p, len) = (self.t(), self.t());
+            self.l(format!(
+                "uint8_t *{p} = (uint8_t *)({});\nint64_t {len} = {};",
+                lv.s, lv.lenlv
+            ));
+            sides.push((p, len));
+        }
+        let r = self.t();
+        self.l(format!("uint8_t {r} = 1;"));
+        let ((a, an), (b, bn)) = (sides[0].clone(), sides[1].clone());
+        self.walk_eq(lt, &a, &b, (&an, &bn), &r, ln);
+        match op {
+            TType::Eq => r,
+            _ => format!("(uint8_t)(!{r})"),
+        }
+    }
+
+    fn walk_eq(&mut self, t: TypeId, a: &str, b: &str, lens: (&str, &str), r: &str, ln: Line) {
+        if let TypeKind::Array { sub, .. } = self.ast.types[t].kind {
+            let ect = self.ct(sub, true);
+            let (ae, be) = (format!("(({ect} *)({a}))"), format!("(({ect} *)({b}))"));
+            let e = self.gen_range_eq(sub, &ae, lens.0, &be, lens.1);
+            self.l(format!("{r} = {r} && {e};"));
+            return;
+        }
+        if !matches!(self.ast.types[t].kind, TypeKind::Struct { .. }) {
+            self.fail(ln, "comparing resizable structs is unsupported");
+        }
+        let si = self.si(t);
+        let ftypes = self.ast.structinsts[si].ftypes.clone();
+        let fields = self.ast.structs[self.ast.structinsts[si].st].fields.clone();
+        let Some(last) = last_real_field(&fields) else {
+            return;
+        };
+        for i in 0..last {
+            let Some(ft) = ftypes[i].filter(|_| !fields[i].is_pad) else {
+                continue;
+            };
+            let (pa, pb) = (
+                self.field_ptr(a, &fields, &ftypes, i),
+                self.field_ptr(b, &fields, &ftypes, i),
+            );
+            let e = if self.is_fix(ft) {
+                let ct = self.ct(ft, true);
+                self.gen_equality(
+                    ft,
+                    &format!("(*({ct} *)({pa}))"),
+                    &format!("(*({ct} *)({pb}))"),
+                )
+            } else {
+                let (sa, sb) = (self.size_x(ft, &pa), self.size_x(ft, &pb));
+                format!("(({sa}) == ({sb}) && gs_memeq({pa}, {pb}, (size_t)({sa})))")
+            };
+            self.l(format!("{r} = {r} && {e};"));
+        }
+        let Some(tail_t) = ftypes[last] else { return };
+        let (ta, tb) = (
+            self.field_ptr(a, &fields, &ftypes, last),
+            self.field_ptr(b, &fields, &ftypes, last),
+        );
+        self.walk_eq(tail_t, &ta, &tb, lens, r, ln);
     }
 
     /// The prefix members of resizable struct `t`, outermost first and

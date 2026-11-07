@@ -182,7 +182,10 @@ impl<'a> TypeCheck<'a> {
             TypeKind::Variant { adt, name, variant } => {
                 if !matches!(self.ast.types[adt].kind, TypeKind::Enum { .. }) {
                     let ts = self.type_str(adt);
-                    self.error_line(l, format!("variant type of non-ADT type {ts}"));
+                    // At the type the variant is named on.
+                    let at = self.ast.types[adt].line;
+                    let at = if at.line > 0 { at } else { l };
+                    self.error_line(at, format!("variant type of non-ADT type {ts}"));
                 }
                 let inst_id = self.get_enum_inst(adt);
                 if !self.ast.enuminsts[inst_id].validated {
