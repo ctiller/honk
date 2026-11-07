@@ -24,6 +24,30 @@ fn collect_honk_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// lower_effects, typecheck, optimize, or bce.
 pub static DUMP_AFTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Functions `check` treats as broken while it looks for further errors:
+/// a call of one is abandoned silently, so each error found after the
+/// first stands on its own (tools §7.2).
+pub static SKIP_FNS: std::sync::Mutex<Vec<crate::ast::FnId>> = std::sync::Mutex::new(Vec::new());
+
+/// The innermost function whose declaration spans diagnostic `d`.
+pub fn function_at(ast: &Ast, d: &crate::diag::Diagnostic) -> Option<crate::ast::FnId> {
+    let mut best: Option<crate::ast::FnId> = None;
+    for (f, sf) in ast.functions.iter().enumerate() {
+        if sf.line.line == 0
+            || sf.body.is_none()
+            || sf.line.file_idx != d.file_idx
+            || d.line < sf.line.line
+            || d.line > sf.end.line
+        {
+            continue;
+        }
+        if best.is_none_or(|b| ast.functions[b].line.line <= sf.line.line) {
+            best = Some(f);
+        }
+    }
+    best
+}
+
 /// The phases `--dump-after` names; `resolve` is the same point as `parse`.
 pub const DUMP_PHASES: [&str; 7] = [
     "parse",
@@ -121,6 +145,12 @@ pub fn check_files(
     let mut lap = Lap::new();
     if crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs) {
         lap.mark("parse");
+        for &f in SKIP_FNS.lock().unwrap().iter() {
+            if f < ast.functions.len() {
+                ast.functions[f].broken = true;
+                ast.functions[f].broken_sig = true;
+            }
+        }
         dump_after(&ast, "parse");
         crate::erase_proofs::erase_proofs(&mut ast);
         dump_after(&ast, "erase");

@@ -48,46 +48,64 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// Whether `n` names `name`: an identifier of that name, or a nested
+    /// function `n` declares or calls (one that can see the caller's
+    /// variable) whose body does.
     pub fn mentions_name(&self, n: NodeId, name: &str, seen: &mut HashSet<FnId>) -> bool {
-        if let NodeKind::Ident {
-            name: ref id_name, ..
-        } = self.ast.nodes[n].kind
-            && id_name == name
-        {
-            return true;
+        // The nested functions in scope by name, looked up per call below.
+        let mut nested: std::collections::HashMap<&str, Vec<FnId>> = Default::default();
+        for &(_, sf) in &self.localfns {
+            let f = &self.ast.functions[sf];
+            if f.is_nested && !f.params.iter().any(|p| p.name == name) {
+                nested.entry(f.name.as_str()).or_default().push(sf);
+            }
         }
-        if let NodeKind::FnDecl(sf) = self.ast.nodes[n].kind
-            && let Some(body) = self.ast.functions[sf].body
-            && seen.insert(sf)
-            && self.mentions_name(body, name, seen)
-        {
-            return true;
-        }
-        if let NodeKind::Call { callee, .. } = self.ast.nodes[n].kind {
-            let callee_name = match &self.ast.nodes[callee].kind {
-                NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            if let Some(cname) = callee_name {
-                for &(_, sf) in &self.localfns {
-                    // Only a nested function can name the caller's
-                    // variable, and not under a parameter of that name.
-                    let f = &self.ast.functions[sf];
-                    if f.name == cname
-                        && f.is_nested
-                        && !f.params.iter().any(|p| p.name == name)
-                        && let Some(body) = self.ast.functions[sf].body
-                        && seen.insert(sf)
-                        && self.mentions_name(body, name, seen)
-                    {
-                        return true;
+        self.mentions_name_in(n, name, seen, &nested)
+    }
+
+    fn mentions_name_in(
+        &self,
+        n: NodeId,
+        name: &str,
+        seen: &mut HashSet<FnId>,
+        nested: &std::collections::HashMap<&str, Vec<FnId>>,
+    ) -> bool {
+        match &self.ast.nodes[n].kind {
+            NodeKind::Ident { name: id_name, .. } if id_name == name => return true,
+            NodeKind::FnDecl(sf) => {
+                let sf = *sf;
+                if let Some(body) = self.ast.functions[sf].body
+                    && seen.insert(sf)
+                    && self.mentions_name_in(body, name, seen, nested)
+                {
+                    return true;
+                }
+            }
+            NodeKind::Call { callee, .. } => {
+                // Only a nested function can name the caller's variable, and
+                // not under a parameter of that name.
+                let cname = match &self.ast.nodes[*callee].kind {
+                    NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(fs) = cname.and_then(|c| nested.get(c)) {
+                    for &sf in fs {
+                        if let Some(body) = self.ast.functions[sf].body
+                            && seen.insert(sf)
+                            && self.mentions_name_in(body, name, seen, nested)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
+            _ => {}
         }
         let mut hit = false;
         children(self.ast, n, |ch| {
-            hit = hit || self.mentions_name(ch, name, seen)
+            hit = hit || self.mentions_name_in(ch, name, seen, nested)
         });
         hit
     }
