@@ -290,12 +290,6 @@ impl<'a> Bce<'a> {
         self.flow.lins.push(l);
     }
 
-    pub fn lin_relate(&mut self, x: Term, m: i64, quot: bool, exact: bool) -> Base {
-        let tmp = self.tmp_base().id;
-        self.lin_relate_lin(lin!(tmp, x, m, quot, exact));
-        Self::tmp_b(tmp)
-    }
-
     pub fn lin_relate_lin(&mut self, mut l: Lin) {
         let (mut to, mut who) = (Vec::new(), Vec::new());
         if self.lin_exact(&l) {

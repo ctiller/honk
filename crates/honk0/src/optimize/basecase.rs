@@ -40,33 +40,6 @@ impl<'a> Optimizer<'a> {
         k
     }
 
-    pub fn calls_self(&self, n: NodeId, sp: FnSpecId) -> bool {
-        self.self_calls(n, sp) > 0
-    }
-
-    pub fn reads_written_ref_or_slice(&self, n: NodeId) -> bool {
-        let node = &self.ast.nodes[n];
-        if let NodeKind::Ident { .. } = &node.kind
-            && let Some(v) = node.vdef
-            && let Some(ty) = self.ast.vardefs[v].ty
-            && matches!(
-                self.ast.types[ty].kind,
-                TypeKind::Ref { .. } | TypeKind::Slice { .. }
-            )
-            && let Some(fact) = self.facts.get(&v)
-            && fact.writes > 0
-        {
-            return true;
-        }
-        let mut reads = false;
-        run_children(self.ast, n, |ch| {
-            if !reads && self.reads_written_ref_or_slice(ch) {
-                reads = true;
-            }
-        });
-        reads
-    }
-
     pub fn guard_cond_ok(&self, n: NodeId, sp: FnSpecId) -> bool {
         let node = &self.ast.nodes[n];
         match &node.kind {

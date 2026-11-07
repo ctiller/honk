@@ -5,7 +5,6 @@ use crate::builtins::BuiltinKind;
 use crate::token::{IntStorage, TType};
 
 pub mod basecase;
-pub mod dump;
 pub mod fold;
 pub mod inline_bind;
 pub mod inliner;

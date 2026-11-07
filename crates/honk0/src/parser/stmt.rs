@@ -428,12 +428,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.finish(id, self.prev_loc())
     }
 
-    pub fn parse_multi_assign(&mut self) -> NodeId {
-        let line = self.loc();
-        let first = self.parse_expr();
-        self.parse_multi_assign_with_first(first, line)
-    }
-
     pub fn parse_multi_assign_with_first(&mut self, first: NodeId, line: Line) -> NodeId {
         let mut targets = vec![first];
         while self.lex.token == TType::Comma {

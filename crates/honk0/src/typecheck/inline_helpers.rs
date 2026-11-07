@@ -114,9 +114,6 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn ref_roots_of(&mut self, vd: VarDefId) -> Roots {
-        if self.bound_anywhere(vd) && self.cur_real_frame().spec.is_some() {
-            return self.global_var_read(vd).roots;
-        }
         if self.ast.vardefs[vd].ref_root_known {
             return self.ast.vardefs[vd].ref_prov.roots.clone();
         }

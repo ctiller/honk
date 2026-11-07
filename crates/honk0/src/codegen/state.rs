@@ -79,20 +79,6 @@ impl Dst {
             ..Default::default()
         }
     }
-
-    pub fn branch(s: impl Into<String>, when: bool, exitscope: i32) -> Self {
-        Self {
-            k: DstKind::Branch,
-            s: s.into(),
-            when,
-            exitscope,
-            ..Default::default()
-        }
-    }
-
-    pub fn val(s: impl Into<String>, t: Option<TypeId>) -> Self {
-        Self::lvalue(s, t)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

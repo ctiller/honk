@@ -490,11 +490,6 @@ impl Ast {
         n.map(|t| (t, leaf))
     }
 
-    pub fn lookup_struct(&self, name: &str, usens: &str) -> Option<StructId> {
-        let (table, leaf) = self.lookup_type_ns(name, usens)?;
-        table.struct_map.get(leaf).copied()
-    }
-
     pub fn lookup_enum(&self, name: &str, usens: &str) -> Option<EnumId> {
         let (table, leaf) = self.lookup_type_ns(name, usens)?;
         table.enum_map.get(leaf).copied()

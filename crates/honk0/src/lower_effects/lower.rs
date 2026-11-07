@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::handlers::{lower_check_handler, op_function};
+use super::handlers::op_function;
 use super::rows::*;
 use crate::ast::*;
 use crate::clone::{ExpansionClone, children, clone_node};
@@ -494,7 +494,6 @@ impl<'a> Lowerer<'a> {
         };
         let line = self.ast.nodes[n].line;
         let Some(effect) = with_effect(self.ast, n) else {
-            lower_check_handler(self.ast, n, &inline_members, body, line);
             return self.walk(n, env);
         };
         let mut stmts = Vec::new();

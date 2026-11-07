@@ -36,7 +36,7 @@ pub fn lower_effects(ast: &mut Ast) {
     crate::ast::surface::expand_groups(ast);
     exits::lower_become(ast);
     catch::lower_catches(ast);
-    if check_continuation_multi_shot(ast) || checks::check_excl_results(ast) {
+    if checks::check_excl_results(ast) {
         return;
     }
     let mut rows = rows::Rows::new(ast);

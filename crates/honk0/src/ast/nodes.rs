@@ -19,16 +19,6 @@ pub struct PatItem {
     pub variant_owner: Option<TypeId>,
 }
 
-impl PatItem {
-    pub fn new(lo: NodeId, hi: Option<NodeId>) -> Self {
-        Self {
-            lo,
-            hi,
-            variant_owner: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Pattern {
     pub is_wildcard: bool,
@@ -54,32 +44,6 @@ pub struct MatchArm {
     pub variants: Vec<usize>,
     pub binder: Option<VarDefId>,
     pub ranges: Vec<ArmRange>,
-}
-
-impl MatchArm {
-    pub fn new(pat: Option<Pattern>, body: Option<NodeId>) -> Self {
-        Self {
-            pat,
-            body,
-            expansion: None,
-            generated: false,
-            variants: Vec::new(),
-            binder: None,
-            ranges: Vec::new(),
-        }
-    }
-
-    pub fn expansion(expansion: NodeId) -> Self {
-        Self {
-            pat: None,
-            body: None,
-            expansion: Some(expansion),
-            generated: false,
-            variants: Vec::new(),
-            binder: None,
-            ranges: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

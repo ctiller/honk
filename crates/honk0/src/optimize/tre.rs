@@ -14,10 +14,6 @@ pub struct TailRecursion<'a> {
     pub facts: &'a mut HashMap<VarDefId, VarFacts>,
     pub tail_loops: &'a mut i32,
     pub rt: Option<TypeId>,
-    pub acc: Option<VarDefId>,
-    pub op: TType,
-    pub comp: TType,
-    pub identity: i64,
     pub tails: HashMap<NodeId, Tail>,
     pub bound: HashMap<VarDefId, NodeId>,
 }
@@ -35,10 +31,6 @@ impl<'a> TailRecursion<'a> {
             facts,
             tail_loops,
             rt: None,
-            acc: None,
-            op: TType::Plus,
-            comp: TType::PlusEq,
-            identity: 0,
             tails: HashMap::new(),
             bound: HashMap::new(),
         }
@@ -101,21 +93,6 @@ impl<'a> TailRecursion<'a> {
         let id = self.ast.new_node(NodeKind::Binary { op, lhs, rhs }, ln);
         self.ast.nodes[id].expr_type = self.rt;
         id
-    }
-
-    fn int_lit(&mut self, val: i64, is_uns: bool, ln: Line) -> NodeId {
-        let kind = NodeKind::IntLit {
-            val,
-            attr: "".into(),
-            is_uns,
-        };
-        let id = self.ast.new_node(kind, ln);
-        self.ast.nodes[id].expr_type = self.rt;
-        id
-    }
-
-    pub fn assoc_op(op: TType) -> Option<(TType, i64)> {
-        assoc_op(op)
     }
 
     pub fn compound_base(comp: TType) -> Option<TType> {
@@ -330,33 +307,8 @@ impl<'a> TailRecursion<'a> {
             return false;
         }
         if let Some(c) = self.self_call(v) {
-            *t = Tail {
-                call: c,
-                e: None,
-                op: TType::Plus,
-            };
+            *t = Tail { call: c };
             return true;
-        }
-        if let NodeKind::Binary { op, lhs, rhs } = self.ast.nodes[v].kind {
-            let same = |t| Optimizer::same_type(self.ast, t, self.rt);
-            if Self::assoc_op(op).is_some()
-                && same(self.ast.nodes[lhs].expr_type)
-                && same(self.ast.nodes[rhs].expr_type)
-            {
-                let e = match (self.self_call(rhs), self.self_call(lhs)) {
-                    (Some(c), _) => Some((c, lhs)),
-                    (_, Some(c)) if self.pure(rhs) => Some((c, rhs)),
-                    _ => None,
-                };
-                if let Some((call, e_val)) = e {
-                    *t = Tail {
-                        call,
-                        e: Some(e_val),
-                        op,
-                    };
-                    return true;
-                }
-            }
         }
         false
     }
@@ -380,16 +332,6 @@ impl<'a> TailRecursion<'a> {
         (nv.is_param, nv.is_var, nv.captured, nv.owner_spec) = (false, false, false, Some(self.sp));
         let id = self.ast.vardefs.len();
         self.ast.vardefs.push(nv);
-        id
-    }
-
-    fn create_acc(&mut self) -> VarDefId {
-        let sf = self.ast.fnspecs[self.sp].sf;
-        let mut acc = VarDef::new("acc".to_string(), self.ast.functions[sf].line);
-        (acc.ty, acc.is_var, acc.assigned, acc.owner_spec) = (self.rt, true, true, Some(self.sp));
-        let id = self.ast.vardefs.len();
-        self.ast.vardefs.push(acc);
-        self.facts.entry(id).or_default().writes = 1;
         id
     }
 
@@ -468,10 +410,6 @@ impl<'a> TailRecursion<'a> {
     pub fn step(&mut self, r: NodeId, tl: Tail) -> NodeId {
         let ln = self.ast.nodes[r].line;
         let mut stmts = Vec::new();
-        if let Some(e) = tl.e {
-            let target = self.var_ref(self.acc.unwrap(), ln);
-            stmts.push(self.assign(self.comp, target, e, ln));
-        }
         let mut rb = Vec::new();
         self.rebinds(tl.call, &mut rb);
         let mut tmps = Vec::new();
@@ -539,29 +477,6 @@ impl<'a> TailRecursion<'a> {
             }
             _ => self.chs(n).into_iter().for_each(|ch| self.rw_walk(ch)),
         }
-    }
-
-    pub fn fold_returns(&mut self, n: NodeId) {
-        let (node, sf) = (&self.ast.nodes[n], self.ast.fnspecs[self.sp].sf);
-        let ret = match node.kind {
-            NodeKind::Return { ref vals, .. } if node.target == Some(sf) && vals.len() == 1 => {
-                Some((vals[0], node.line))
-            }
-            _ => None,
-        };
-        if let Some((val, ln)) = ret {
-            self.fold_returns(val);
-            let acc = self.var_ref(self.acc.unwrap(), ln);
-            let nv = match self.ast.nodes[val].kind {
-                NodeKind::IntLit { val: v, .. } if v == self.identity => acc,
-                _ => self.bin(self.op, acc, val, ln),
-            };
-            if let NodeKind::Return { vals, .. } = &mut self.ast.nodes[n].kind {
-                vals[0] = nv;
-            }
-            return;
-        }
-        self.chs(n).into_iter().for_each(|ch| self.fold_returns(ch));
     }
 
     pub fn diverges(ast: &Ast, n: NodeId) -> bool {
@@ -668,16 +583,7 @@ impl<'a> TailRecursion<'a> {
             .filter(|&(_, tl)| self.rebinds(tl.call, &mut Vec::new()))
             .collect();
 
-        let have_op = cands.iter().find_map(|(_, tl)| tl.e.map(|_| tl.op));
-        if let Some(op) = have_op {
-            self.op = op;
-            if let Some((comp, ident)) = Self::assoc_op(op) {
-                (self.comp, self.identity) = (comp, ident);
-            }
-        }
-        let self_op = self.op;
-        let usable = move |tl: &Tail| tl.e.is_none() || tl.op == self_op;
-        if !cands.iter().any(|(_, tl)| usable(tl)) {
+        if cands.is_empty() {
             return;
         }
 
@@ -690,15 +596,8 @@ impl<'a> TailRecursion<'a> {
             }
             self.ast.nodes[body].expr_type = Some(self.ast.void_type);
         }
-        self.tails
-            .extend(cands.into_iter().filter(|(_, tl)| usable(tl)));
-        if have_op.is_some() {
-            self.acc = Some(self.create_acc());
-        }
+        self.tails.extend(cands);
         self.rw_walk(body);
-        if self.acc.is_some() {
-            self.fold_returns(body);
-        }
 
         let body_ln = self.ast.nodes[body].line;
         let mut inner_stmts = match &mut self.ast.nodes[body].kind {
@@ -714,13 +613,7 @@ impl<'a> TailRecursion<'a> {
         let inner = self.block(inner_stmts, body_ln);
         let loop_expr = self.stmt(NodeKind::LoopExpr { body: inner }, body_ln);
 
-        let mut new_stmts = Vec::new();
-        if let Some(acc) = self.acc {
-            let val = crate::ast::types::wrap_storage(self.identity, storage);
-            let init = self.int_lit(val, storage == IntStorage::U64 && val < 0, body_ln);
-            new_stmts.push(self.vardecl(acc, init, true, body_ln));
-        }
-        new_stmts.push(loop_expr);
+        let new_stmts = vec![loop_expr];
         if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[body].kind {
             *stmts = new_stmts;
             *tail = None;

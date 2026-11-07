@@ -475,24 +475,10 @@ fn clone_node_kind(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClo
             }
             *body = clone_node(ast, *body, exp);
         }
-        NodeKind::ProofBy { expr, by_block } => {
-            *expr = clone_node(ast, *expr, exp);
-            *by_block = clone_node(ast, *by_block, exp);
-        }
-        NodeKind::AssertStmt { expr, by_block } => {
-            *expr = clone_node(ast, *expr, exp);
-            *by_block = by_block.map(|n| clone_node(ast, n, exp));
-        }
-        NodeKind::ContractStmt(contract) => {
-            contract.expr = clone_node(ast, contract.expr, exp);
-        }
-        NodeKind::CalcStmt(steps) => {
-            for s in steps {
-                s.lhs = s.lhs.map(|n| clone_node(ast, n, exp));
-                s.rhs = clone_node(ast, s.rhs, exp);
-                s.by_block = s.by_block.map(|n| clone_node(ast, n, exp));
-            }
-        }
+        NodeKind::ProofBy { .. }
+        | NodeKind::AssertStmt { .. }
+        | NodeKind::ContractStmt(_)
+        | NodeKind::CalcStmt(_) => unreachable!("proofs are erased before cloning"),
     }
     kind
 }

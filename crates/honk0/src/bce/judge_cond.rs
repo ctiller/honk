@@ -122,15 +122,6 @@ impl<'a> Bce<'a> {
         self.checked_facts(xt, lent, slack);
     }
 
-    pub fn judge_pop(&mut self, call: NodeId, lt: Term) {
-        if self.mode == Mode::Judge
-            && lt.ok
-            && self.query(Self::zero(), lt.b, Self::sat_sub(lt.off, 1))
-        {
-            self.ast.nodes[call].nobc = true;
-        }
-    }
-
     pub fn checked_facts(&mut self, x: Term, lent: Term, slack: i64) {
         if !x.ok {
             return;
@@ -608,36 +599,6 @@ impl<'a> Bce<'a> {
         let pid = self.place_of(obj, None, None, None);
         if pid >= 0 {
             self.rel_pids.entry(v).or_default().insert(pid);
-        }
-    }
-
-    pub fn prescan(&mut self, n: NodeId) {
-        match &self.ast.nodes[n].kind {
-            NodeKind::VarDecl { .. } => {
-                let defs = self.ast.nodes[n].defs.clone();
-                for d in defs {
-                    self.note_var(d);
-                }
-            }
-            NodeKind::Index { obj, idx } => {
-                let obj = *obj;
-                let idx = *idx;
-                self.note_rel(obj, Some(idx));
-                self.note_place(obj);
-            }
-            NodeKind::Unary {
-                op: TType::BitAnd,
-                expr,
-            } => {
-                let expr = *expr;
-                self.note_addr(expr);
-            }
-            _ => {}
-        }
-        let mut children_nodes = Vec::new();
-        crate::clone::walk::children(self.ast, n, |ch| children_nodes.push(ch));
-        for ch in children_nodes {
-            self.prescan(ch);
         }
     }
 }

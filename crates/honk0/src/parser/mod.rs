@@ -82,10 +82,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.lex.prev_loc()
     }
 
-    pub fn end_loc(&self) -> Line {
-        Line::new(self.lex.loc().line, self.file_idx, self.lex.tok_end_col())
-    }
-
     pub fn advance(&mut self) {
         self.lex.advance(self.ast);
     }
@@ -313,13 +309,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.expect_closing_angle();
         params
-    }
-
-    pub fn parse_generics(&mut self) -> (Vec<String>, Vec<Option<TypeId>>) {
-        let params = self.parse_generic_params();
-        let names = params.iter().map(|p| p.name.clone()).collect();
-        let bounds = params.into_iter().map(|p| p.bound).collect();
-        (names, bounds)
     }
 
     pub fn parse_tyargs(&mut self) -> Vec<TypeId> {

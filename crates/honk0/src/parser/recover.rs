@@ -36,26 +36,6 @@ impl Parser<'_, '_> {
         }
     }
 
-    pub fn fail_at_span(
-        &mut self,
-        l: Line,
-        end_line: usize,
-        end_col: usize,
-        msg: impl Into<String>,
-    ) {
-        self.had_error = true;
-        let mut d = Diagnostic::new(l.file_idx, l.line, l.col, msg);
-        d.end_line = end_line;
-        d.end_col = end_col;
-        self.ast.report(d);
-        self.stop_if_stuck();
-    }
-
-    pub fn warn_at(&mut self, l: Line, msg: impl Into<String>) {
-        self.ast
-            .warn(Diagnostic::new(l.file_idx, l.line, l.col, msg));
-    }
-
     pub fn expect(&mut self, t: TType) {
         if self.lex.token == t {
             self.advance();
@@ -140,10 +120,6 @@ impl Parser<'_, '_> {
         }
     }
 
-    pub fn can_recover_at_semi(&self) -> bool {
-        self.block_depth == 0
-    }
-
     pub fn starts_next(&mut self, declaration: bool) -> bool {
         match self.lex.token {
             TType::Let | TType::Var | TType::Const | TType::Extern | TType::Export => true,
@@ -199,28 +175,6 @@ impl Parser<'_, '_> {
                 }
                 _ => {
                     if depth == 0 && self.lex.tok_pos != start_pos && self.starts_next(true) {
-                        return;
-                    }
-                }
-            }
-            self.advance();
-        }
-    }
-
-    pub fn skip_body(&mut self) {
-        let mut depth: i32 = 1;
-        while self.lex.token != TType::Eof && depth > 0 {
-            match self.lex.token {
-                TType::LCurly => depth += 1,
-                TType::RCurly => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.advance();
-                        return;
-                    }
-                }
-                _ => {
-                    if depth == 1 && self.starts_next(true) {
                         return;
                     }
                 }

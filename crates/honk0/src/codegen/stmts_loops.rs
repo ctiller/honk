@@ -274,22 +274,6 @@ impl<'a> CodeGen<'a> {
         ok
     }
 
-    pub fn calls_recursive(&self, n: Option<NodeId>) -> bool {
-        let Some(n) = n else { return false };
-        let is_rec = |sp: FnSpecId| self.ast.functions[self.ast.fnspecs[sp].sf].is_rec;
-        let mut rec = self.ast.nodes[n].call_info.as_ref().is_some_and(|ci| {
-            ci.spec.is_some_and(is_rec) || ci.dispatch.iter().copied().any(is_rec)
-        });
-        if !rec {
-            crate::clone::walk::run_children(self.ast, n, |ch| {
-                if self.calls_recursive(Some(ch)) {
-                    rec = true;
-                }
-            });
-        }
-        rec
-    }
-
     pub fn in_straight_loop(&self) -> bool {
         self.cscopes
             .iter()

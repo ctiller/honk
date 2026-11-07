@@ -520,33 +520,10 @@ impl<'a> CodeGen<'a> {
 
     pub fn dl_spelling(&self, sp: FnSpecId) -> DylibSpelling {
         let sf = self.ast.fnspecs[sp].sf;
-        let mut r = DylibSpelling {
+        DylibSpelling {
             name: self.ast.functions[sf].dylib.clone(),
             ..Default::default()
-        };
-        let pkg = self.ast.file_pkg[self.ast.functions[sf].line.file_idx];
-        for p in [pkg, 0] {
-            for d in &self.ast.packages[p].dylibs {
-                if d.name != r.name {
-                    continue;
-                }
-                for plat in ["_windows", "_macos", "_linux"] {
-                    let s = if d.on(plat).is_empty() {
-                        &d.any
-                    } else {
-                        d.on(plat)
-                    };
-                    if !s.is_empty() {
-                        match plat {
-                            "_windows" => r.on_windows = s.to_string(),
-                            "_macos" => r.on_macos = s.to_string(),
-                            _ => r.on_linux = s.to_string(),
-                        }
-                    }
-                }
-            }
         }
-        r
     }
 
     pub fn same_dylib(a: &DylibSpelling, b: &DylibSpelling) -> bool {

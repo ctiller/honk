@@ -241,20 +241,9 @@ pub struct Import {
 #[derive(Debug, Clone, Default)]
 pub struct DylibSpelling {
     pub name: String,
-    pub any: String,
     pub on_windows: String,
     pub on_macos: String,
     pub on_linux: String,
-}
-
-impl DylibSpelling {
-    pub fn on<'a>(&'a self, platform: &str) -> &'a str {
-        match platform {
-            "_windows" => &self.on_windows,
-            "_macos" => &self.on_macos,
-            _ => &self.on_linux,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -277,7 +266,6 @@ pub struct Package {
     pub cmake_options: Vec<String>,
     pub exclude: Vec<String>,
     pub main_thread_only: bool,
-    pub dylibs: Vec<DylibSpelling>,
     pub output: String,
     pub required: Vec<usize>,
 }

@@ -8,21 +8,9 @@ pub enum Loc {
     Out,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Tail {
     pub call: NodeId,
-    pub e: Option<NodeId>,
-    pub op: TType,
-}
-
-impl Default for Tail {
-    fn default() -> Self {
-        Self {
-            call: 0,
-            e: None,
-            op: TType::Eof,
-        }
-    }
 }
 
 pub fn assoc_op(op: TType) -> Option<(TType, i64)> {

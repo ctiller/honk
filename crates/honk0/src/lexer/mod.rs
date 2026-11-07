@@ -127,11 +127,6 @@ impl<'a> Lexer<'a> {
         Line::new(self.prev_line, self.file_idx, self.prev_col)
     }
 
-    pub fn tok_end_col(&self) -> usize {
-        let col = self.tok_pos.saturating_sub(self.tok_line_start) + 1;
-        col + self.attr.len().max(1)
-    }
-
     pub fn advance(&mut self, ast: &mut Ast) {
         self.prev_line = self.tokline;
         self.prev_col = self.tok_pos.saturating_sub(self.tok_line_start) + 1;
@@ -241,25 +236,6 @@ impl<'a> Lexer<'a> {
             col,
             end_line: line,
             end_col: col + 1,
-            message: msg.into(),
-            ..Default::default()
-        });
-    }
-
-    pub fn error_range(
-        &self,
-        ast: &mut Ast,
-        line: usize,
-        col: usize,
-        end_col: usize,
-        msg: impl Into<String>,
-    ) {
-        ast.report(Diagnostic {
-            file_idx: self.file_idx,
-            line,
-            col,
-            end_line: line,
-            end_col: end_col.max(col + 1),
             message: msg.into(),
             ..Default::default()
         });

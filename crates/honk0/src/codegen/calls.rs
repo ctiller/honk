@@ -249,9 +249,9 @@ impl<'a> CodeGen<'a> {
     ) -> Vec<String> {
         let ki = self.sinfo[&sp].clone();
         let an = self.call_arg_nodes(c, self.ast.fnspecs[sp].params.len());
-        let (mut ername, mut slidebase) = (String::new(), String::new());
+        let mut ername = String::new();
         let (mut repbase, mut repcnt) = (String::new(), String::new());
-        let (mut slide, mut reprefix) = (Dst::default(), Dst::default());
+        let mut reprefix = Dst::default();
         let mut args = Vec::new();
         let mut later = vec![false; an.len() + 1];
         for i in (0..an.len()).rev() {
@@ -275,15 +275,8 @@ impl<'a> CodeGen<'a> {
                 args.extend([stk, format!("&{len}")]);
             } else if is_s0 && !dd.lenlv.is_empty() && self.is_var_arr(rt) {
                 let er = self.ensure_er(sp);
-                if er.is_empty() {
-                    let (sb, top) = (self.t(), self.top(&dd.s));
-                    self.l(format!("uint8_t *{sb} = {top};"));
-                    args.push(dd.s.clone());
-                    (slide, slidebase) = (dd, sb);
-                } else {
-                    args.extend([dd.s.clone(), format!("&{}", dd.lenlv)]);
-                    ername = er;
-                }
+                args.extend([dd.s.clone(), format!("&{}", dd.lenlv)]);
+                ername = er;
             } else if is_s0 && self.needs_reprefix(&dd, rt) {
                 let (rpb, er, top) = (self.t(), self.ensure_er(sp), self.top(&dd.s));
                 self.l(format!("uint8_t *{rpb} = {top};"));
@@ -340,10 +333,6 @@ impl<'a> CodeGen<'a> {
         }
         if !repbase.is_empty() {
             self.emit_reprefix(sp, &reprefix, &repbase, &repcnt);
-        }
-        if !slidebase.is_empty() {
-            let ls = self.len_store(sp_rets[0]);
-            self.emit_slide_prefix(&slidebase, ls, &slide.s, &slide.lenlv);
         }
         retex
     }

@@ -377,16 +377,11 @@ impl<'a> TypeCheck<'a> {
                                 let (id_name, id_ns) = (name.clone(), ns.clone());
                                 tc.const_name(target_node, "match pattern");
                                 let g = tc.ast.lookup_global(&id_name, &id_ns);
-                                let Some(g_node) = g else {
+                                if g.is_none() {
                                     tc.error(
                                         n,
                                         format!("unknown constant {id_name} in an integer match"),
                                     );
-                                };
-                                if let NodeKind::VarDecl { is_var: true, .. } =
-                                    tc.ast.nodes[g_node].kind
-                                {
-                                    tc.error(n, format!("match pattern {id_name} names a var global, not a constant"));
                                 }
                             }
                             let mut v = Val::default();

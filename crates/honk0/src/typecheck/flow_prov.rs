@@ -477,36 +477,7 @@ impl<'a> TypeCheck<'a> {
         self.bind_prov(vd, &v.prov);
     }
 
-    pub fn bound_anywhere(&self, vd: VarDefId) -> bool {
-        let is_global = self.ast.vardefs[vd].is_global;
-        let is_var = self.ast.vardefs[vd].is_var;
-        let Some(t) = self.ast.vardefs[vd].ty else {
-            return false;
-        };
-        is_global
-            && is_var
-            && is_ref_or_slice(&self.ast.types[t])
-            && !is_self_rel_ref(&self.ast.types[t])
-    }
-
-    pub fn global_var_read(&mut self, vd: VarDefId) -> Prov {
-        let t = self.ast.vardefs[vd].ty.unwrap();
-        let mut p = self.ast.vardefs[vd].ref_prov.clone();
-        let mut self_roots = Roots::default();
-        self_roots.set(Some(vd), true, None, false);
-        let slotread = self.slot_readable(t);
-        let rb = self.read_back_root(t, &self_roots, p.byte_view, None, slotread, false);
-        p.roots.take_alts(&rb);
-        for a in &mut p.roots.alts {
-            a.slotread = slotread;
-        }
-        p
-    }
-
     pub fn ref_prov_of(&mut self, vd: VarDefId) -> Prov {
-        if self.bound_anywhere(vd) && self.cur_real_frame().spec.is_some() {
-            return self.global_var_read(vd);
-        }
         let mut p = self.ast.vardefs[vd].ref_prov.clone();
         if !self.ast.vardefs[vd].ref_root_known {
             if self.unbound_is_bottom() {

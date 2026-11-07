@@ -287,13 +287,8 @@ impl<'a> TypeCheck<'a> {
             return String::new();
         };
         let n = r.alts.len();
-        let global = self.bound_anywhere(from);
         let from_name = &self.ast.vardefs[from].name;
-        let mut s = if global {
-            format!("{from_name} is a global var, which any function may bind, and may point into ")
-        } else {
-            format!("it was read out of {from_name} and may point into ")
-        };
+        let mut s = format!("it was read out of {from_name} and may point into ");
         for (i, a) in r.alts.iter().enumerate() {
             if i > 0 {
                 if i + 1 == n {
@@ -310,10 +305,6 @@ impl<'a> TypeCheck<'a> {
                 }
                 continue;
             };
-            if global && a.root == Some(from) {
-                s.push_str("any global");
-                continue;
-            }
             if !a.exact
                 && self.ast.vardefs[aroot].ty.is_none()
                 && !self.ast.vardefs[aroot].is_global

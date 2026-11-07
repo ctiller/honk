@@ -44,10 +44,6 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn cg_early_block_x(&mut self, n: NodeId) -> String {
-        self.ctl_val_x(n)
-    }
-
     pub fn cg_early_block_any(&mut self, n: NodeId, d: &Dst) {
         if let NodeKind::EarlyBlock(body) = self.ast.nodes[n].kind {
             self.push_sc(SC_BLOCK);
@@ -67,10 +63,6 @@ impl<'a> CodeGen<'a> {
             }
             self.termjump = false;
         }
-    }
-
-    pub fn cg_inline_block_x(&mut self, n: NodeId) -> String {
-        self.ctl_val_x(n)
     }
 
     pub fn cg_inline_block_emit_body(&mut self, n: NodeId, d: &Dst) {
@@ -197,10 +189,6 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn cg_while_x(&mut self, n: NodeId) -> String {
-        self.fail(self.ast.nodes[n].line, "internal: While as value")
-    }
-
     pub fn cg_while_any(&mut self, n: NodeId, _d: &Dst) {
         self.gen_stmt2(n);
     }
@@ -248,10 +236,6 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn cg_loop_expr_x(&mut self, n: NodeId) -> String {
-        self.ctl_val_x(n)
-    }
-
     pub fn cg_loop_expr_any(&mut self, n: NodeId, d: &Dst) {
         let (hoist_refs, hoist_fields) = (
             self.ast.nodes[n].hoist_refs.clone(),
@@ -263,10 +247,6 @@ impl<'a> CodeGen<'a> {
                 cg.gen_loop_body(|_| {}, body, d, "", (None, 0), Vec::new());
             });
         }
-    }
-
-    pub fn cg_for_loop_x(&mut self, n: NodeId) -> String {
-        self.fail(self.ast.nodes[n].line, "internal: ForLoop as value")
     }
 
     pub fn cg_for_loop_any(&mut self, n: NodeId, _d: &Dst) {
@@ -673,13 +653,6 @@ impl<'a> CodeGen<'a> {
         self.register_defer(n);
     }
 
-    pub fn cg_assert_stmt(&mut self, n: NodeId) {
-        if let NodeKind::AssertStmt { expr, .. } = self.ast.nodes[n].kind {
-            let (x, loc_a) = (self.gen_truth(expr), self.loc_args(self.ast.nodes[n].line));
-            self.l(format!("if (!({x})) gs_abort(GS_E_ASSERT, {loc_a});"));
-        }
-    }
-
     pub fn cg_stmt(&mut self, n: NodeId) {
         match self.ast.nodes[n].kind {
             NodeKind::VarDecl { .. } => self.cg_var_decl_stmt(n),
@@ -692,7 +665,6 @@ impl<'a> CodeGen<'a> {
             NodeKind::Break(_) => self.cg_break_stmt(n),
             NodeKind::Continue => self.cg_continue_stmt(n),
             NodeKind::Defer(_) => self.cg_defer_stmt(n),
-            NodeKind::AssertStmt { .. } => self.cg_assert_stmt(n),
             NodeKind::StructDecl { .. }
             | NodeKind::EnumDecl { .. }
             | NodeKind::AliasDecl { .. } => {}

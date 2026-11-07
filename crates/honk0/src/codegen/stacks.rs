@@ -7,16 +7,6 @@ use crate::token::IntStorage;
 
 use super::state::*;
 
-pub fn fmt_size(mut bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
-    let mut u = 0;
-    while u < 4 && bytes != 0 && bytes.is_multiple_of(1024) {
-        bytes /= 1024;
-        u += 1;
-    }
-    format!("{bytes} {}", UNITS[u])
-}
-
 impl<'a> CodeGen<'a> {
     pub fn bound_stacks(&mut self) {
         struct Tarjan {
@@ -164,94 +154,6 @@ impl<'a> CodeGen<'a> {
                 ),
             );
         }
-    }
-
-    pub fn stack_report_str(&self, cfg: &StackConfig) -> String {
-        let mut out = String::new();
-        let per = cfg.reserve + cfg.gap;
-        let total = cfg.budget.checked_div(per).unwrap_or(0);
-        let _ = writeln!(
-            out,
-            "data stacks: {} reserved per stack, {} guard gap, {} budget: {} regions, GS_MAX_STACKS {}",
-            fmt_size(cfg.reserve),
-            fmt_size(cfg.gap),
-            fmt_size(cfg.budget),
-            total,
-            cfg.maxstacks
-        );
-        let mut describe = |what: &str, stacks: i64, regions: i32, extra: &str| -> i64 {
-            let sum = stacks + regions as i64;
-            let _ = writeln!(
-                out,
-                "{what}: {stacks} data stacks + {regions} {extra} = {sum} regions"
-            );
-            sum
-        };
-        let main_roots = self.main_roots();
-        let mainregions = describe(
-            "main program",
-            self.program_stacks(&main_roots),
-            self.globalregions,
-            "global stacks",
-        );
-        let workers = self.worker_entries();
-        let mut workerregions: i64 = 0;
-        for (name, sp) in &workers {
-            let r = describe(
-                &format!("worker `{name}`"),
-                self.program_stacks(&[*sp]),
-                self.thunkregions.get(sp).copied().unwrap_or(0),
-                "argument and global stacks",
-            );
-            workerregions = workerregions.max(r);
-        }
-        if workers.is_empty() {
-            let _ = writeln!(out, "thread cap: none, no workers");
-        } else if workerregions == 0 {
-            let _ = writeln!(out, "thread cap: none, no worker holds a region");
-        } else {
-            let spare = (total.min(i64::MAX as u64) as i64) - mainregions;
-            let cap = if spare > workerregions {
-                spare / workerregions
-            } else {
-                1
-            };
-            let _ = writeln!(
-                out,
-                "thread cap: {cap} workers (({total} - {mainregions}) / {workerregions}), what hardware_threads() reports at most"
-            );
-        }
-        let mut fns: Vec<(String, FnSpecId)> = self
-            .livespecs
-            .iter()
-            .copied()
-            .filter(|&sp| self.stackneed.get(&Some(sp)).copied().unwrap_or(0) != 0)
-            .map(|sp| {
-                (
-                    self.ast.functions[self.ast.fnspecs[sp].sf].qname.clone(),
-                    sp,
-                )
-            })
-            .collect();
-        fns.sort_by(|a, b| {
-            let na = self.stackneed.get(&Some(a.1)).copied().unwrap_or(0);
-            let nb = self.stackneed.get(&Some(b.1)).copied().unwrap_or(0);
-            nb.cmp(&na).then_with(|| a.0.cmp(&b.0))
-        });
-        for (name, sp) in fns {
-            let own = self.stackown.get(&Some(sp)).copied().unwrap_or(0);
-            let need = self.stackneed.get(&Some(sp)).copied().unwrap_or(0);
-            let _ = writeln!(out, "fn {name}: {own} own, {need} with callees");
-        }
-        let init_need = self.stackneed.get(&None).copied().unwrap_or(0);
-        if init_need != 0 {
-            let init_own = self.stackown.get(&None).copied().unwrap_or(0);
-            let _ = writeln!(
-                out,
-                "global initializers: {init_own} own, {init_need} with callees"
-            );
-        }
-        out
     }
 
     pub fn is_void_t(&self, t: Option<TypeId>) -> bool {
