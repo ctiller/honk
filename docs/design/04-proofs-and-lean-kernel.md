@@ -66,7 +66,8 @@ before code emission):
   * `proven`: requires a Lean-kernel proof (forbidding `fuzz` and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
-    in `Fn`, and every callee is `verified(checkfree)`, a builtin, or
+    in `Fn`, and every callee is `verified(checkfree)` (a function or a
+    capability member, effects §3.1), a builtin, or
     `extern fn`. Arithmetic checks and `assert` may remain.
   * `abortfree`: no unhandled `Check` or `Abort` operation remains in `Fn`.
   * `total`: empty row, `abortfree`, and termination.

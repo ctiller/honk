@@ -121,5 +121,11 @@ depend on it. A member's `ensures` is a proof obligation only, never a
 run-time check (`Check::contract`, language §9.3). A member that always
 resumes is a `fn` member.
 
+A member may also be declared with whole-function properties
+(`verified(checkfree) fn nodes() -> T[>..]&;`, proofs §4.1). Every handler's
+body for that member must have them, as a `verified` function's body must,
+and a call of the member counts as a call of a function that has them, so a
+`verified(checkfree)` function may call it.
+
 `with g = Arena([], []) { ... }` names the handler instance it installs, for
 types and generic arguments inside the region (§3.7).

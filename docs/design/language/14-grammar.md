@@ -30,7 +30,7 @@ generics := "<" gparam ("," gparam)* ","? ">"
 gparam := ident (":" type)? ("=" type)?
 
 capdecl := "capability" declname generics? "{" capmember* "}"
-capmember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
+capmember := verifiedattr? ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
   exclmember? contract* (";" | blockexpr)
 exclmember := "excl" ("(" ident ("," ident)* ","? ")")?
 capgroup := "capability" declname "=" "{" rowlist? "}" ";"
