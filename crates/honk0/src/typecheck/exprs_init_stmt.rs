@@ -49,9 +49,6 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn mentions_name(&self, n: NodeId, name: &str, seen: &mut HashSet<FnId>) -> bool {
-        if n == 0 {
-            return false;
-        }
         if let NodeKind::Ident {
             name: ref id_name, ..
         } = self.ast.nodes[n].kind

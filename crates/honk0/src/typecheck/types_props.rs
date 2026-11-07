@@ -33,19 +33,7 @@ impl<'a> TypeCheck<'a> {
             }
             TypeKind::Variant { adt, variant, .. } => {
                 let inst_id = self.get_enum_inst(adt);
-                let en = self.ast.enuminsts[inst_id].en;
-                let vi = variant.unwrap_or(0);
-                if vi < self.ast.enums[en].variants.len() {
-                    vec![
-                        self.ast.enuminsts[inst_id]
-                            .vftypes
-                            .get(vi)
-                            .cloned()
-                            .unwrap_or_default(),
-                    ]
-                } else {
-                    Vec::new()
-                }
+                vec![self.ast.enuminsts[inst_id].vftypes[variant.unwrap_or(0)].clone()]
             }
             _ => Vec::new(),
         }
@@ -83,17 +71,9 @@ impl<'a> TypeCheck<'a> {
                 let inst_id = self.get_enum_inst(adt);
                 let en = self.ast.enuminsts[inst_id].en;
                 let vi = variant.unwrap_or(0);
-                if vi < self.ast.enums[en].variants.len() {
-                    let fields = self.ast.enums[en].variants[vi].fields.clone();
-                    let ftypes = self.ast.enuminsts[inst_id]
-                        .vftypes
-                        .get(vi)
-                        .cloned()
-                        .unwrap_or_default();
-                    vec![FieldRun { fields, ftypes }]
-                } else {
-                    Vec::new()
-                }
+                let fields = self.ast.enums[en].variants[vi].fields.clone();
+                let ftypes = self.ast.enuminsts[inst_id].vftypes[vi].clone();
+                vec![FieldRun { fields, ftypes }]
             }
             _ => Vec::new(),
         }
@@ -272,12 +252,9 @@ impl<'a> TypeCheck<'a> {
         b
     }
 
+    /// Root owners and function values are never array elements (§3.4,
+    /// §7.6), so the arrays `to_bytes` takes hold neither.
     pub fn image_safe(&mut self, t: TypeId, why: &mut String) -> bool {
-        if self.class_of(t) == SizeClass::Root {
-            *why = "a root owner has no contiguous byte image; serialize its fields separately"
-                .to_string();
-            return false;
-        }
         match &self.ast.types[t].kind.clone() {
             TypeKind::Slice { .. } => {
                 let ts = self.type_str(t);
@@ -302,10 +279,6 @@ impl<'a> TypeCheck<'a> {
             TypeKind::Array { sub, .. } => {
                 let s = *sub;
                 self.image_safe(s, why)
-            }
-            TypeKind::Fn { .. } => {
-                *why = "function values are addresses".to_string();
-                false
             }
             _ => {
                 for run in self.field_type_runs(t) {

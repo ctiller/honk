@@ -226,13 +226,13 @@ impl TypeCheck<'_> {
                     arg,
                     format!("lending {what} to an excl parameter needs excl (§9.6)"),
                 );
-            } else {
-                // At the `excl` written.
-                let msg = format!("excl lend of {what} to a destination without excl (§9.6)");
-                match marked {
-                    Some(at) => self.error_line(at, msg),
-                    None => self.error(arg, msg),
-                }
+            } else if let Some(at) = marked {
+                // At the `excl` written (only a marked argument lends to a
+                // destination without excl).
+                self.error_line(
+                    at,
+                    format!("excl lend of {what} to a destination without excl (§9.6)"),
+                );
             }
         }
     }

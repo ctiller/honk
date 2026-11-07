@@ -123,14 +123,9 @@ impl<'a> TypeCheck<'a> {
                         if !self.bind_types(fty, nt, &mut b)
                             && matches!(self.ast.types[fty].kind, TypeKind::Slice { .. })
                         {
-                            let at = if self.ast.types[nt].is_plain_ref() {
-                                if let TypeKind::Ref { sub, .. } = self.ast.types[nt].kind {
-                                    sub
-                                } else {
-                                    nt
-                                }
-                            } else {
-                                nt
+                            let at = match self.ast.types[nt].ref_sub() {
+                                Some(sub) if self.ast.types[nt].is_plain_ref() => sub,
+                                _ => nt,
                             };
                             if let (
                                 TypeKind::Slice { sub: fs },

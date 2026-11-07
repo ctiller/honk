@@ -87,17 +87,6 @@ impl<'a> TypeCheck<'a> {
     pub fn complete_pending(&mut self, arrt: TypeId, elem: TypeId, l: Line) {
         self.ast.set_type_array_sub(arrt, elem);
         self.validate_type(arrt, l, ValidPos::Local as i32);
-        if let Some(&pv) = self.pendingpools.get(&arrt)
-            && self.class_of(elem) != SizeClass::Fixed
-        {
-            let kw = if self.ast.vardefs[pv].reusable == RU_SLICES {
-                "reusable[]"
-            } else {
-                "reusable"
-            };
-            let (vn, ts) = (&self.ast.vardefs[pv].name, self.type_str(arrt));
-            self.error_line(l, format!("{kw} applies to grow-only arrays of fixed-size elements (§5.4), and this makes {vn} a {ts}"));
-        }
     }
 
     pub fn require_complete(&mut self, t: TypeId, l: Line) {
@@ -118,13 +107,13 @@ impl<'a> TypeCheck<'a> {
             }
         };
         match self.ast.types[t].kind.clone() {
-            TypeKind::Generic { opaque, name, .. } => {
-                if opaque {
-                    return;
-                }
+            TypeKind::Generic { name, .. } => {
                 self.error_line(written(self, t), format!("unknown type: {name}"));
             }
-            TypeKind::Unresolved { .. } => panic!("unresolved type in validate_type"),
+            // Proof erasure unwraps every `T where P` before checking.
+            TypeKind::Unresolved { .. } | TypeKind::Refined { .. } => {
+                panic!("unresolved or refined type in validate_type")
+            }
             TypeKind::PrimInt(s) => {
                 let compound = pos == ValidPos::Field as i32
                     || pos == ValidPos::Elem as i32
@@ -140,7 +129,7 @@ impl<'a> TypeCheck<'a> {
             TypeKind::PrimFloat { .. } | TypeKind::PrimBool => return,
             TypeKind::Void => self.error_line(l, "expression has no value here"),
             TypeKind::Fn { .. } => self.error_line(
-                l,
+                written(self, t),
                 "function value types are compile-time only and cannot be stored",
             ),
             TypeKind::Struct { st, .. } => {
@@ -267,10 +256,6 @@ impl<'a> TypeCheck<'a> {
                 }
                 return;
             }
-            TypeKind::Refined { base, .. } => {
-                self.validate_type(base, l, pos);
-                return;
-            }
         }
         if pos == ValidPos::Elem as i32 {
             // Where the element type as written starts.
@@ -370,23 +355,6 @@ impl<'a> TypeCheck<'a> {
             s
         } else {
             self.value_type(s)
-        }
-    }
-
-    pub fn implicit_int(from: IntStorage, to: IntStorage) -> bool {
-        if from == IntStorage::Varint || to == IntStorage::Varint {
-            return false;
-        }
-        if from == to {
-            return true;
-        }
-        if crate::ast::types::int_bits(from) >= crate::ast::types::int_bits(to) {
-            return false;
-        }
-        if crate::ast::types::is_unsigned(to) {
-            crate::ast::types::is_unsigned(from)
-        } else {
-            true
         }
     }
 

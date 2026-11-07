@@ -84,7 +84,6 @@ impl ExpansionBinder {
                             varmode,
                             expansion_binding,
                             expansion_error,
-                            opaque: false,
                         };
                     }
                 }

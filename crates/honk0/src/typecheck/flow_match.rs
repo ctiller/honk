@@ -167,11 +167,11 @@ impl<'a> TypeCheck<'a> {
                     let id_name = match &self.ast.nodes[pi.lo].kind {
                         NodeKind::Ident { name, .. } => name.clone(),
                         _ => {
-                            self.error(arm_body, "ADT match arms are variant names (or _)");
+                            self.error(pi.lo, "ADT match arms are variant names (or _)");
                         }
                     };
                     if pi.hi.is_some() || id_name.contains("::") {
-                        self.error(arm_body, "ADT match arms are variant names (or _)");
+                        self.error(pi.lo, "ADT match arms are variant names (or _)");
                     }
                     let found = self.ast.enums[en].find_variant(&id_name);
                     if found.is_none() && self.ast.enums[en].broken {
@@ -180,7 +180,7 @@ impl<'a> TypeCheck<'a> {
                     let Some(vi) = found else {
                         let en_name = &self.ast.enums[en].name;
                         self.error(
-                            arm_body,
+                            pi.lo,
                             format!("enum {en_name} has no variant named {id_name}"),
                         );
                     };
@@ -238,7 +238,7 @@ impl<'a> TypeCheck<'a> {
                     if byref {
                         let varmode = match self.ast.types[enum_ty].kind {
                             TypeKind::Enum { varmode, .. } => varmode,
-                            _ => false,
+                            _ => unreachable!(),
                         };
                         let en_name = self.ast.enums[en].name.clone();
                         let pat_at = items.first().map_or(arm_body, |pi| pi.lo);
@@ -611,7 +611,7 @@ impl<'a> TypeCheck<'a> {
         let mut v = self.void_val();
         let tail = match self.ast.nodes[body].kind {
             NodeKind::Block { tail, .. } => tail,
-            _ => None,
+            _ => unreachable!(),
         };
         if let Some(mut t_node) = tail {
             if wantvalue {

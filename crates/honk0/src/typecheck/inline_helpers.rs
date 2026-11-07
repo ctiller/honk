@@ -25,14 +25,6 @@ impl Val {
         self.prov.roots.add_roots(o)
     }
 
-    pub fn add_alt(&mut self, a: RootAlt) -> bool {
-        self.prov.roots.add_alt(a)
-    }
-
-    pub fn weaken(&mut self) {
-        self.prov.roots.weaken();
-    }
-
     pub fn clear_reads(&mut self) {
         self.prov.roots.clear_reads();
     }
@@ -45,16 +37,8 @@ impl Val {
         self.prov.roots.root(vardefs)
     }
 
-    pub fn from(&self, vardefs: &[VarDef]) -> Option<VarDefId> {
-        self.prov.roots.from(vardefs)
-    }
-
     pub fn as_roots(&self) -> &Roots {
         &self.prov.roots
-    }
-
-    pub fn as_prov(&self) -> &Prov {
-        &self.prov
     }
 }
 
@@ -316,18 +300,6 @@ impl<'a> TypeCheck<'a> {
         }
         if let Some(last) = self.cur.looppasses.last_mut() {
             last.sawunbound = true;
-        }
-        true
-    }
-
-    pub fn verdict_deferred(&mut self) -> bool {
-        if !self.in_discovery() {
-            return false;
-        }
-        for lp in &mut self.cur.looppasses {
-            if !lp.settled {
-                lp.deferred = true;
-            }
         }
         true
     }

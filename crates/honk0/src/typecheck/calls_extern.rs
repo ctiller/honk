@@ -116,12 +116,10 @@ impl<'a> TypeCheck<'a> {
         );
     }
 
+    // No index type reaches a foreign boundary (§3.11): one names an
+    // instance, which is in scope only inside a body (effects §3.7), and
+    // extern and export functions are top-level and not generic.
     pub fn extern_value_ok(&mut self, t: TypeId, why: &mut String) -> bool {
-        if self.holds_index_t(t) {
-            *why =
-                "C code is not checked against the array an index type names (§3.11)".to_string();
-            return false;
-        }
         match &self.ast.types[t].kind {
             TypeKind::PrimInt(storage) => {
                 if *storage == IntStorage::Varint {
@@ -297,17 +295,8 @@ impl<'a> TypeCheck<'a> {
         let sf_line = self.ast.functions[sf].line;
         let sf_name = self.ast.functions[sf].name.clone();
         let sf_cname = self.ast.functions[sf].cname.clone();
-        if self.ast.functions[sf].is_nested || self.ast.functions[sf].is_extern {
-            self.error_line(
-                sf_line,
-                format!("export fn {}: must be a top-level Goose function", sf_name),
-            );
-        }
         if !self.ast.functions[sf].generics.is_empty() {
             self.error_line(sf_line, format!("export fn {}: cannot be generic", sf_name));
-        }
-        if sf_cname.is_empty() {
-            self.error_line(sf_line, format!("export fn {}: needs a C symbol", sf_name));
         }
         if sf_cname == "main" || sf_cname == "goose_init" || sf_cname == "goose_exit" {
             self.error_line(
@@ -389,27 +378,9 @@ impl<'a> TypeCheck<'a> {
                 ),
             );
         }
-        if self.ast.functions[sf].specs.len() != 1 {
-            self.error_line(
-                sf_line,
-                format!(
-                    "export fn {}: could not resolve one concrete function signature",
-                    sf_name
-                ),
-            );
-        }
         let spec = self.ast.functions[sf].specs[0];
         if self.ast.fnspecs[spec].failed {
             self.abandon();
-        }
-        if self.ast.fnspecs[spec].params.len() != params.len() {
-            self.error_line(
-                sf_line,
-                format!(
-                    "export fn {}: could not resolve one concrete function signature",
-                    sf_name
-                ),
-            );
         }
         let arg_types = self.ast.fnspecs[spec].arg_types.clone();
         for (i, &t) in arg_types.iter().enumerate() {
@@ -443,24 +414,6 @@ impl<'a> TypeCheck<'a> {
                     sf_line,
                     format!("export fn {sf_name}: parameter {} is a resizable array, which is prohibited at the export boundary (§7.11)", params[i].name),
                 );
-            } else if self.ast.types[t].carries_pool(&self.ast.types) {
-                self.error_line(
-                    sf_line,
-                    format!("export fn {}: parameter {} uses a reusable pool and has no public C representation", sf_name, params[i].name),
-                );
-            }
-            if let TypeKind::Ref { sub, .. } = &self.ast.types[t].kind
-                && let TypeKind::Array {
-                    akind: ArrayKind::Grow,
-                    sub: arr_sub,
-                    ..
-                } = &self.ast.types[*sub].kind
-                && is_u8(&self.ast.types[*arr_sub])
-            {
-                self.error_line(
-                            sf_line,
-                            format!("export fn {}: parameter {} is a Goose string builder and cannot be passed from C", sf_name, params[i].name),
-                        );
             }
         }
         if self.ast.fnspecs[spec].rets.len() > 1 {

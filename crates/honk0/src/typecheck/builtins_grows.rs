@@ -237,10 +237,7 @@ impl<'a> TypeCheck<'a> {
             return Alias::No;
         }
         let isref = matches!(self.ast.types[t].kind, TypeKind::Ref { .. });
-        if isref {
-            let TypeKind::Ref { sub, .. } = self.ast.types[t].kind else {
-                unreachable!()
-            };
+        if let TypeKind::Ref { sub, .. } = self.ast.types[t].kind {
             if !self.may_hold_built(sub, lval, target) {
                 return Alias::No;
             }

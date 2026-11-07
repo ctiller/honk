@@ -60,10 +60,8 @@ pub struct Ast {
     pub structinsts: Vec<StructInst>,
     pub enuminsts: Vec<EnumInst>,
     pub fnspecs: FnSpecVec,
-    pub exemplarspecs: Vec<FnSpec>,
     pub embedded_files: HashMap<String, Vec<u8>>,
     pub imports: Vec<(Line, Line, String)>,
-    pub exemplars: bool,
     pub prelude_file: Option<usize>,
 }
 
@@ -102,10 +100,8 @@ impl Ast {
             structinsts: Vec::new(),
             enuminsts: Vec::new(),
             fnspecs: FnSpecVec::new(),
-            exemplarspecs: Vec::new(),
             embedded_files: HashMap::new(),
             imports: Vec::new(),
-            exemplars: false,
             prelude_file: None,
         };
 

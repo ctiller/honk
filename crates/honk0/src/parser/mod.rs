@@ -172,7 +172,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                     varmode,
                     expansion_binding,
                     expansion_error,
-                    opaque: false,
                 };
             }
         }

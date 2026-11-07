@@ -218,7 +218,7 @@ impl<'a> TypeCheck<'a> {
             }
             let stmts = match &self.ast.nodes[bp.block].kind {
                 NodeKind::Block { stmts, .. } => stmts.clone(),
-                _ => Vec::new(),
+                _ => unreachable!(),
             };
             let serial = self.scopes[bp.scopeidx].serial;
             let at = (bp.idx as isize).min(stmts.len() as isize - 1);
@@ -332,10 +332,6 @@ impl<'a> TypeCheck<'a> {
             env = self.ast.fnspecs[sp].lex_parent;
         }
         env
-    }
-
-    pub fn lookup_local_fn(&mut self, name: &str) -> bool {
-        self.has_local_fn(name)
     }
 
     pub fn named_frames(&self, fi: isize, spec: Option<FnSpecId>) -> Vec<usize> {

@@ -581,7 +581,5 @@ pub struct TypeCheck<'a> {
     pub namedoutside: HashMap<FnSpecId, Vec<VarDefId>>,
     pub itemerrors: HashSet<String>,
     pub failedglobals: HashSet<VarDefId>,
-    pub exemplarbase: isize,
-    pub opaquemember: Option<TypeId>,
     pub dump_written: bool,
 }

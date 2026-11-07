@@ -485,9 +485,6 @@ impl<'a> TypeCheck<'a> {
 
         let specs = self.ast.functions[sf].specs.clone();
         for &spec in &specs {
-            if (self.ast.fnspecs[spec].id as isize) < self.exemplarbase {
-                continue;
-            }
             if self.ast.fnspecs[spec].lex_parent != mi.env {
                 continue;
             }

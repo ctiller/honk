@@ -51,9 +51,6 @@ impl<'a> TypeCheck<'a> {
     pub fn note_lit_args(&mut self, spec: FnSpecId, argvals: &[Val], at: NodeId) {
         let lit_params = self.ast.fnspecs[spec].lit_params.clone();
         for li in lit_params {
-            if li >= argvals.len() {
-                continue;
-            }
             let av = &argvals[li];
             if av.ck != ConstKind::None {
                 self.rely_on_named(av, at);
@@ -251,15 +248,11 @@ impl<'a> TypeCheck<'a> {
                     .call_info
                     .as_ref()
                     .map_or(-1, |c| c.builtin);
-                if (builtin == B_PRINT || builtin == B_STR)
-                    && self.render_name(n, if builtin == B_PRINT { "print" } else { "str" })
-                        != if builtin == B_PRINT { "print" } else { "str" }
-                {
+                // Only an interpolated literal builds text; a plain argument
+                // of print is a value passed through (§7.8).
+                let name = if builtin == B_PRINT { "print" } else { "str" };
+                if (builtin == B_PRINT || builtin == B_STR) && self.render_name(n, name) != name {
                     Some("an interpolated literal, whose text")
-                } else if builtin == B_PRINT {
-                    Some("the arguments of print(...), whose text")
-                } else if builtin == B_STR {
-                    Some("the arguments of str(...), whose text")
                 } else {
                     None
                 }

@@ -25,11 +25,9 @@ impl<'a> TypeCheck<'a> {
         }
         let globals = self.ast.globals.clone();
         for g in globals {
-            if matches!(self.ast.nodes[g].kind, NodeKind::VarDecl { .. }) {
-                for &v in &self.ast.nodes[g].defs {
-                    if self.ast.vardefs[v].is_var {
-                        self.ast.vardefs[v].narrowed = None;
-                    }
+            for &v in &self.ast.nodes[g].defs {
+                if self.ast.vardefs[v].is_var {
+                    self.ast.vardefs[v].narrowed = None;
                 }
             }
         }

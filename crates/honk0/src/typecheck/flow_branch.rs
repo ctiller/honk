@@ -350,7 +350,7 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Block { .. } => {
                 let tail = match self.ast.nodes[x].kind {
                     NodeKind::Block { tail, .. } => tail,
-                    _ => None,
+                    _ => unreachable!(),
                 };
                 if let Some(mut tail_node) = tail
                     && self.ast.nodes[x]
@@ -399,7 +399,7 @@ impl<'a> TypeCheck<'a> {
             NodeKind::MatchExpr { .. } => {
                 let mut arms = match &self.ast.nodes[x].kind {
                     NodeKind::MatchExpr { arms, .. } => arms.clone(),
-                    _ => Vec::new(),
+                    _ => unreachable!(),
                 };
                 for arm in &mut arms {
                     if let Some(mut b) = arm.body {
@@ -609,10 +609,6 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn check_block_val(&mut self, b: NodeId, expected: Option<TypeId>, wantvalue: bool) -> Val {
-        let tail = match &self.ast.nodes[b].kind {
-            NodeKind::Block { tail, .. } => *tail,
-            _ => unreachable!(),
-        };
         let expansion_boundary = self.ast.nodes[b].expansion_boundary;
         let onpath = self.argpath == Some(b);
         let onjoin = self.joinpath == Some(b);
@@ -633,7 +629,7 @@ impl<'a> TypeCheck<'a> {
         let mut v = self.void_val();
         let mut final_tail = match &self.ast.nodes[b].kind {
             NodeKind::Block { tail, .. } => *tail,
-            _ => tail,
+            _ => unreachable!(),
         };
         if let Some(mut t_node) = final_tail {
             if wantvalue {

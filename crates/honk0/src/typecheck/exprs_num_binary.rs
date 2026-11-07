@@ -25,48 +25,15 @@ impl<'a> TypeCheck<'a> {
         let TypeKind::PrimInt(s) = self.ast.types[xt].kind else {
             return;
         };
-        if s == IntStorage::Varint {
-            return;
-        }
         let (lo, hi) = int_range(s);
         let hiknown = s != IntStorage::U64;
+        // The constant has been unified into the type, so lo <= k <= hi:
+        // only an end of the range decides a comparison.
         let r = match op {
-            TType::Lt => {
-                if lo >= k {
-                    0
-                } else if hiknown && hi < k {
-                    1
-                } else {
-                    -1
-                }
-            }
-            TType::LtEq => {
-                if lo > k {
-                    0
-                } else if hiknown && hi <= k {
-                    1
-                } else {
-                    -1
-                }
-            }
-            TType::Gt => {
-                if lo > k {
-                    1
-                } else if hiknown && hi <= k {
-                    0
-                } else {
-                    -1
-                }
-            }
-            TType::GtEq => {
-                if lo >= k {
-                    1
-                } else if hiknown && hi < k {
-                    0
-                } else {
-                    -1
-                }
-            }
+            TType::Lt if lo >= k => 0,
+            TType::LtEq if hiknown && hi <= k => 1,
+            TType::Gt if hiknown && hi <= k => 0,
+            TType::GtEq if lo >= k => 1,
             _ => -1,
         };
         if r < 0 {
@@ -232,9 +199,8 @@ impl<'a> TypeCheck<'a> {
                         self.ast.nodes[lhs].expr_type = v.ty;
                     }
                     lv.ty = v.ty;
-                    if !self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, true)) {
-                        return Val::default();
-                    }
+                    // Only `/` and `%` fail to fold.
+                    self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, true));
                     v
                 }
                 TType::BitAnd | TType::BitOr | TType::Xor => {
@@ -387,19 +353,14 @@ impl<'a> TypeCheck<'a> {
                     }
                 } else if self.elementwise_ok(t) {
                     if let Some(leaf) = self.unsigned_leaf(t) {
+                        // A cast's operand is numeric, so no trial gets here.
                         let (ts, ls) = (self.type_str(t), self.type_str(leaf));
-                        if !trial {
-                            self.error(u, format!("cannot negate a value of type {ts}, which holds the unsigned type {ls}"));
-                        }
-                        return Val::default();
+                        self.error(u, format!("cannot negate a value of type {ts}, which holds the unsigned type {ls}"));
                     }
                     r.ty = Some(t);
                 } else {
                     let ts = self.type_str(t);
-                    if !trial {
-                        self.error(u, format!("cannot negate a value of type {ts}"));
-                    }
-                    return Val::default();
+                    self.error(u, format!("cannot negate a value of type {ts}"));
                 }
                 r
             }

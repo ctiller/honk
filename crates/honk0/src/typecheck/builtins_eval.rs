@@ -173,10 +173,9 @@ impl<'a> TypeCheck<'a> {
                     );
                 }
                 let saved_dst = std::mem::take(&mut self.curdst);
+                // A worker's parameter types name no capability instance
+                // (§11.2), so none holds an index type (§3.11).
                 for (i, &at) in spec_arg_types.iter().enumerate() {
-                    if self.holds_index_t(at) {
-                        self.thread_index_error(c, at);
-                    }
                     self.check_arg(&mut args[1 + i], Some(at));
                 }
                 self.curdst = saved_dst;

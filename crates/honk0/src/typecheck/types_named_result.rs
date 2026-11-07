@@ -156,10 +156,8 @@ impl<'a> TypeCheck<'a> {
             && self.class_of(tail) == SizeClass::Resizable
         {
             let mut fts = Vec::new();
+            // A resizable struct has a field: its resizable one.
             self.each_field(tail, |_tc, ft| fts.push(ft));
-            if fts.is_empty() {
-                break;
-            }
             head.extend(&fts[..fts.len() - 1]);
             tail = *fts.last().unwrap();
         }

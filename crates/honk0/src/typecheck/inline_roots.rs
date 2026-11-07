@@ -1,5 +1,4 @@
 use crate::ast::*;
-use crate::diag::fmt_f64;
 use crate::dump::dump_node;
 use crate::token::{ArrayKind, IntStorage};
 
@@ -330,11 +329,6 @@ impl<'a> TypeCheck<'a> {
         &self.frames[idx]
     }
 
-    pub fn cur_real_frame_mut(&mut self) -> &mut Frame {
-        let idx = self.real_frame_index();
-        &mut self.frames[idx]
-    }
-
     pub fn array_leaf(&self, mut t: TypeId) -> TypeId {
         while let TypeKind::Array { sub, .. } = self.ast.types[t].kind {
             t = sub;
@@ -475,19 +469,10 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
-    pub fn state_of_mut(&mut self, fi: usize) -> &mut BodyState {
-        let b = self.frames[fi].bodyidx;
-        if b < self.outerbodies.len() {
-            &mut self.outerbodies[b]
-        } else {
-            &mut self.cur
-        }
-    }
-
+    /// An integer constant as written: every caller formats one that does
+    /// not fit an integer type.
     pub fn const_str(v: &Val) -> String {
-        if v.ck == ConstKind::Flt {
-            fmt_f64(v.fval)
-        } else if v.uns {
+        if v.uns {
             (v.ival as u64).to_string()
         } else {
             v.ival.to_string()
@@ -510,44 +495,16 @@ impl<'a> TypeCheck<'a> {
         self.ast.types[t].is_optional()
     }
 
-    pub fn is_opaque(&self, t: TypeId) -> bool {
-        self.ast.types[t].is_opaque()
-    }
-
     pub fn is_plain_ref(&self, t: TypeId) -> bool {
         self.ast.types[t].is_plain_ref()
-    }
-
-    pub fn is_rel_ref(&self, t: TypeId) -> bool {
-        self.ast.types[t].is_rel_ref()
-    }
-
-    pub fn is_self_rel_ref(&self, t: TypeId) -> bool {
-        self.ast.types[t].is_self_rel_ref()
-    }
-
-    pub fn is_array_kind(&self, t: TypeId, k: ArrayKind) -> bool {
-        self.ast.types[t].is_array_kind(k)
-    }
-
-    pub fn carries_pool(&self, t: TypeId) -> bool {
-        self.ast.types[t].carries_pool(&self.ast.types)
     }
 
     pub fn is_int_t(&self, t: TypeId) -> bool {
         self.ast.types[t].is_int_t()
     }
 
-    pub fn is_varint_t(&self, t: TypeId) -> bool {
-        self.ast.types[t].is_varint_t()
-    }
-
     pub fn is_u8(&self, t: TypeId) -> bool {
         self.ast.types[t].is_u8()
-    }
-
-    pub fn is_index_t(&self, t: TypeId) -> bool {
-        self.ast.types[t].is_index_t()
     }
 
     pub fn is_f32(&self, t: TypeId) -> bool {

@@ -356,7 +356,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                         varmode,
                         expansion_binding: 0,
                         expansion_error: String::new(),
-                        opaque: false,
                     }
                 } else {
                     TypeKind::Unresolved {

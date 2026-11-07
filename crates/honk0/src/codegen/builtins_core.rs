@@ -66,9 +66,26 @@ impl<'a> CodeGen<'a> {
         let bdef = builtin_by_kind(bkind_id);
         match bdef.kind {
             BuiltinKind::Print => {
+                // A text slice is evaluated before the buffer for it and the
+                // newline is claimed, so a call in it holds no data stack
+                // (language §7.8).
+                let slice = match an[..] {
+                    [a] => self.ast.nodes[a].expr_type.is_some_and(|t| {
+                        self.simple_text(self.fmt_context(c, a), t)
+                            && self.ast.types[t].slice_sub().is_some()
+                    }),
+                    _ => false,
+                };
+                let text = slice.then(|| self.gen_src_elems(an[0]));
                 let mut b = self.temp_builder();
-                for &a in &an {
-                    self.emit_format_into(b.clone(), a, ln, c);
+                if let Some(se) = text {
+                    let n = self.t();
+                    self.l(format!("int64_t {n} = {};", se.n));
+                    self.append_bytes(&b, &format!("(const uint8_t *)({})", se.elems), &n, ln);
+                } else {
+                    for &a in &an {
+                        self.emit_format_into(b.clone(), a, ln, c);
+                    }
                 }
                 self.render_lit(&mut b, "\n");
                 self.l(format!("gs_out_bytes({}.base, {}.len);", b.hdr, b.hdr));

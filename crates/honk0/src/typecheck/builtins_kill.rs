@@ -478,6 +478,13 @@ impl<'a> TypeCheck<'a> {
         vd: VarDefId,
         target: GrowShrinkTarget<'_>,
     ) {
+        // A pool an index type names is never lent `excl`: no `excl` or
+        // `excl(p)` member may cover it (effects §3.7), and callers get
+        // its members' results, which are never `excl`. So it is not among
+        // the candidates an inexact shrink may reach (§5.1).
+        if self.indexarrays.contains(&vd) {
+            return;
+        }
         let what = target.what;
         let bound = target.bound;
         let arr = target.arr;
@@ -493,35 +500,6 @@ impl<'a> TypeCheck<'a> {
                 c,
                 format!("cannot {op} {what} in a global initializer (§5.1)"),
             );
-        }
-        if self.ast.vardefs[vd].reusable != 0 {
-            self.error(
-                c,
-                format!(
-                    "cannot {op} reusable pool {what}: its slots stay live for the freelist (§5.4)"
-                ),
-            );
-        }
-        let indexarrays = self.indexarrays.clone();
-        for ia in indexarrays {
-            let same_bound = if let Some(b_ty) = bound
-                && !self.ast.vardefs[vd].is_global
-                && let Some(iat) = self.ast.vardefs[ia].ty
-            {
-                let loaded = self.load_type(iat);
-                self.type_eq(loaded, b_ty)
-            } else {
-                false
-            };
-            if ia == vd || same_bound {
-                let ia_name = self.ast.vardefs[ia].name.clone();
-                let extra = if ia == vd {
-                    String::new()
-                } else {
-                    format!(", which may be {ia_name}")
-                };
-                self.error(c, format!("cannot {op} {what}{extra}: an index type names {ia_name}, so its length never goes down (§3.11)"));
-            }
         }
         let arrtype = self.shrunk_type(vd, bound);
         self.check_held_shrinks(c, op, vd, what, true, bound);

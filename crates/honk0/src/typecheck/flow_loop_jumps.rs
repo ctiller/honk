@@ -120,12 +120,7 @@ impl<'a> TypeCheck<'a> {
                 self.scopes[si].breaktype = v.ty;
             }
             if let Some(sn) = self.scopes[si].node {
-                match self.ast.nodes[sn].kind {
-                    NodeKind::EarlyBlock(_) | NodeKind::LoopExpr { .. } => {
-                        self.ast.nodes[sn].breaks.push(b);
-                    }
-                    _ => {}
-                }
+                self.ast.nodes[sn].breaks.push(b);
             }
         } else {
             if self.scopes[si].breaktype.is_some() {

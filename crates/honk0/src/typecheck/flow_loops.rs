@@ -16,7 +16,7 @@ impl<'a> TypeCheck<'a> {
         self.check_stmts(body);
         let tail = match &self.ast.nodes[body].kind {
             NodeKind::Block { tail, .. } => *tail,
-            _ => None,
+            _ => unreachable!(),
         };
         if let Some(t) = tail {
             self.check_stmt_expr(t);
@@ -152,7 +152,7 @@ impl<'a> TypeCheck<'a> {
     fn pastend(&mut self, end: NodeId, vartype: TypeId) -> bool {
         let intstorage = match self.ast.types[vartype].kind {
             TypeKind::PrimInt(is) => is,
-            _ => return false,
+            _ => unreachable!(),
         };
         if int_bits(intstorage) >= 64 {
             return false;

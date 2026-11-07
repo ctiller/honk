@@ -29,13 +29,6 @@ impl<'a> TypeCheck<'a> {
                 ..Default::default()
             };
         }
-        let t = self.load_type(v.ty.unwrap());
-        if is_opaque(&self.ast.types[t]) {
-            return Val {
-                ty: Some(t),
-                ..Default::default()
-            };
-        }
         let r = self.numeric_unary(n, &v, false);
         self.judge_unary_cast(n, child, &r);
         r
@@ -62,18 +55,10 @@ impl<'a> TypeCheck<'a> {
 
     pub fn check_dot(&mut self, n: NodeId) -> Val {
         let saved_dst = std::mem::take(&mut self.curdst);
-        let (obj, name, _ns, incomplete) = match &self.ast.nodes[n].kind {
-            NodeKind::Dot {
-                obj,
-                name,
-                ns,
-                incomplete,
-            } => (*obj, name.clone(), ns.clone(), *incomplete),
+        let (obj, name) = match &self.ast.nodes[n].kind {
+            NodeKind::Dot { obj, name, .. } => (*obj, name.clone()),
             _ => unreachable!(),
         };
-        if incomplete {
-            self.incomplete_dot(n);
-        }
         if let NodeKind::Ident {
             name: id_name,
             ns: id_ns,
@@ -231,16 +216,6 @@ impl<'a> TypeCheck<'a> {
         let cv = self.decay_ref(&raw);
         self.ast.nodes[child].expr_type = cv.ty;
         let st = self.load_type(cv.ty.unwrap());
-        if is_opaque(&self.ast.types[st]) {
-            let subst_t = self.subst(ty);
-            self.ast.nodes[n].to_type = Some(subst_t);
-            let ov = Val {
-                ty: Some(subst_t),
-                ..Default::default()
-            };
-            self.curdst = saved_dst;
-            return ov;
-        }
         let is_int_src = matches!(self.ast.types[st].kind, TypeKind::PrimInt(_));
         let is_flt_src = matches!(self.ast.types[st].kind, TypeKind::PrimFloat { .. });
         if !is_int_src && !is_flt_src {
@@ -248,15 +223,6 @@ impl<'a> TypeCheck<'a> {
             self.error(n, msg);
         }
         let tt = self.subst(ty);
-        if is_opaque(&self.ast.types[tt]) {
-            self.ast.nodes[n].to_type = Some(tt);
-            let ov = Val {
-                ty: Some(tt),
-                ..Default::default()
-            };
-            self.curdst = saved_dst;
-            return ov;
-        }
         if let TypeKind::PrimInt(IntStorage::Varint) = self.ast.types[tt].kind {
             self.error(
                 n,
@@ -301,19 +267,11 @@ impl<'a> TypeCheck<'a> {
         v
     }
 
-    pub fn check_range_expr(&mut self, n: NodeId) -> Val {
-        self.error(n, "range expressions are only valid in for headers");
-    }
-
     pub fn check_const_for(&mut self, n: NodeId) -> Val {
         self.error(
             n,
             "const for is only valid in statement or constructor initializer lists",
         );
-    }
-
-    pub fn check_fun_val(&mut self, n: NodeId) -> Val {
-        self.error(n, "function values can only be passed to calls (§7.6)");
     }
 
     pub fn check_block(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
@@ -368,72 +326,9 @@ impl<'a> TypeCheck<'a> {
         self.void_val()
     }
 
-    pub fn check_defer_node(&mut self, n: NodeId) -> Val {
-        self.check_defer(n);
-        self.void_val()
-    }
-
-    pub fn check_var_decl_node(&mut self, n: NodeId) -> Val {
+    /// A local type or handler declaration parsed where a value is wanted
+    /// (the tail of a block, or a statement checked as an expression).
+    pub fn check_decl_node(&mut self, n: NodeId) -> Val {
         self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_assign_node(&mut self, n: NodeId) -> Val {
-        self.error(n, "an assignment is a statement, not a value");
-    }
-
-    pub fn check_inc_dec_node(&mut self, n: NodeId) -> Val {
-        self.error(n, "an increment is a statement, not a value");
-    }
-
-    pub fn check_fn_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_struct_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_enum_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_alias_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_effect_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_handler_decl(&mut self, n: NodeId) -> Val {
-        self.error(n, "a declaration is a statement, not a value");
-    }
-
-    pub fn check_inline_block(&mut self, n: NodeId) -> Val {
-        self.error(n, "internal: optimizer node reached the typechecker");
-    }
-
-    pub fn check_proof_by(&mut self, n: NodeId) -> Val {
-        self.error(n, "a proof statement is not a value");
-    }
-
-    pub fn check_assert_stmt(&mut self, n: NodeId) -> Val {
-        self.error(n, "an assert is a statement, not a value");
-    }
-
-    pub fn check_contract_stmt(&mut self, n: NodeId) -> Val {
-        self.error(n, "a contract is a statement, not a value");
-    }
-
-    pub fn check_calc_stmt(&mut self, n: NodeId) -> Val {
-        self.error(n, "a calculation block is a statement, not a value");
-    }
-
-    pub fn check_reveal_stmt(&mut self, n: NodeId) -> Val {
-        self.error(n, "a reveal statement is not a value");
-    }
-
-    pub fn check_with_expr(&mut self, n: NodeId) -> Val {
-        self.error(n, "with is a statement, not a value");
     }
 }

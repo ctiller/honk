@@ -139,15 +139,11 @@ impl<'a> TypeCheck<'a> {
                 let Some(g) = self.ast.lookup_global(&name, &ns) else {
                     return false;
                 };
-                let (is_var, inits, g_ty) = match &self.ast.nodes[g].kind {
-                    NodeKind::VarDecl {
-                        is_var, inits, ty, ..
-                    } => (*is_var, inits.clone(), *ty),
+                let (inits, g_ty) = match &self.ast.nodes[g].kind {
+                    NodeKind::VarDecl { inits, ty, .. } => (inits.clone(), *ty),
                     _ => return false,
                 };
-                if is_var || inits.len() != 1 {
-                    return false;
-                }
+                // A `var` global and a multi-name global are rejected first.
                 self.forward_global_use(n, g, visiting);
                 if !visiting.insert(g) {
                     self.const_cycle_error(n, &name);
