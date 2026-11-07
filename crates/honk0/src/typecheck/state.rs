@@ -509,6 +509,8 @@ pub struct TypeCheck<'a> {
     pub localfnsets: BTreeSet<Vec<FnId>>,
     pub scopeserial: i32,
     pub declsites: Vec<DeclSite>,
+    /// The names of every function a `declsites` entry lists (it only grows).
+    pub declsite_fn_names: std::collections::HashSet<String>,
     pub declsiteof: HashMap<(Option<FnSpecId>, FnId), usize>,
     pub reachable: bool,
     pub narrowedglobals: Vec<VarDefId>,

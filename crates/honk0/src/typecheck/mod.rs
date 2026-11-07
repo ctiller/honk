@@ -366,6 +366,7 @@ impl<'a> TypeCheck<'a> {
             localfnsets: BTreeSet::new(),
             scopeserial: 0,
             declsites: Vec::new(),
+            declsite_fn_names: Default::default(),
             declsiteof: HashMap::new(),
             reachable: true,
             narrowedglobals: Vec::new(),

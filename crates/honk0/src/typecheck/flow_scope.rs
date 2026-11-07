@@ -79,10 +79,7 @@ impl<'a> TypeCheck<'a> {
         self.localfns
             .iter()
             .any(|&(_, sf)| self.ast.functions[sf].name == name)
-            || self
-                .declsites
-                .iter()
-                .any(|ds| ds.fns.iter().any(|o| self.ast.functions[o.sf].name == name))
+            || self.declsite_fn_names.contains(name)
     }
 
     pub fn scope_name_kind(&self, name: &str) -> Option<&'static str> {
@@ -252,6 +249,12 @@ impl<'a> TypeCheck<'a> {
             false
         });
         let site_idx = self.declsites.len();
+        for o in &site.fns {
+            let n = &self.ast.functions[o.sf].name;
+            if !self.declsite_fn_names.contains(n) {
+                self.declsite_fn_names.insert(n.clone());
+            }
+        }
         self.declsites.push(site);
         self.declsiteof
             .insert((self.frames[top].lexspec, sf), site_idx);
