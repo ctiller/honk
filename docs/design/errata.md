@@ -30,6 +30,10 @@ its entry, and its review checks the fix.
   open whether a command or option §7.1 never names (as in
   `tests/tools/usage_error.honk` and `bad_option.honk`) falls outside it.
   Fix: "whose command or options are §7.1's that this subset leaves out".
+* Language §14.1: `matchitem := arm | constfor "{" arm ("," arm)* ","? "}"`
+  allows only arms in a `const for` body, yet `tests/typing/const_for_arm_tails.honk`
+  and `tests/coverage/tcf_const_for_valueless_tail.honk` nest a `const for`
+  there and expect ok. Fix: let the body hold `matchitem`s.
 
 ## Cases
 
@@ -62,3 +66,12 @@ its entry, and its review checks the fix.
   `wrong_stdout` "5 7" is reached by neither misreading. Fix: install both
   handlers around each call (`with core::Core {7} { with ::Core {5} { ... }
   }`), so the misreading prints "5 5".
+* `tests/coverage/tce_size_global_method.honk`: `G` is `i64[3]`, which has no
+  `.push` (§3.3), so a conforming compiler may report the missing member
+  instead of the case's message. Fix: name a value `G` has that §3.3 does
+  not count as constant.
+* `tests/coverage/tcf_branch_adaptable_lets.honk`: it quotes §6.4 rule 1
+  (floats adapt to `f32` when paired with `f32` branches), but neither branch
+  is `f32`; its acceptance rests only on a branch tail being a use (§6.3).
+* `tests/coverage/tcf_pending_push_string.honk`: its comment cites
+  "questions_cov1 Q27", a file not in the repository.
