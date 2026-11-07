@@ -4,7 +4,7 @@
 //! to that function's copy for the handlers around the call, declared in the
 //! innermost one's block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::handlers::op_function;
 use super::rows::*;
@@ -43,7 +43,9 @@ pub struct Lowerer<'a> {
     ctx: Option<FnId>,
     owner: Option<FnId>,
     next: usize,
-    locals: HashMap<Option<FnId>, HashSet<String>>,
+    locals: HashMap<Option<FnId>, super::rows::Locals>,
+    /// The call being lowered: a local counts only if bound before it.
+    at: crate::diag::Line,
     /// The nested functions declared around here, with the handlers their
     /// declarations bound.
     declared: Vec<(String, Env)>,
@@ -70,6 +72,7 @@ impl<'a> Lowerer<'a> {
             owner: None,
             next: 0,
             locals: HashMap::new(),
+            at: crate::diag::Line::default(),
             declared: Vec::new(),
             pristine: HashMap::new(),
             pristine_rows: HashMap::new(),
@@ -243,13 +246,18 @@ impl<'a> Lowerer<'a> {
     /// walking a copy, whose `ctx` may be its caller's) count as well as
     /// those of `ctx`.
     fn is_local(&mut self, name: &str) -> bool {
-        let leaf = split_name(name, "").0;
-        let ast = &*self.ast;
+        // A qualified name (`tc::depth`) never names a local.
+        let (leaf, _, qualified) = split_name(name, "");
+        if qualified {
+            return false;
+        }
+        let (ast, at) = (&*self.ast, self.at);
         [self.ctx, self.owner].into_iter().any(|c| {
-            self.locals
+            let l = self
+                .locals
                 .entry(c)
-                .or_insert_with(|| locals_of(ast, c))
-                .contains(leaf)
+                .or_insert_with(|| super::rows::local_positions_of(ast, c));
+            super::rows::bound_before(l, leaf, at)
         })
     }
 
@@ -378,6 +386,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_call(&mut self, n: NodeId, env: &Env) {
+        self.at = self.ast.nodes[n].line;
         self.spell_defaults(n, env);
         let NodeKind::Call { callee, args, .. } = self.ast.nodes[n].kind.clone() else {
             return;

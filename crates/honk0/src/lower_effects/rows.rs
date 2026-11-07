@@ -281,8 +281,12 @@ impl Rows {
     /// The sites of a body outside any function (a default handler's).
     pub fn member_sites(&self, ast: &Ast, m: &HandlerMember) -> Vec<Site> {
         let mut w = SiteWalk::new(self, ast, None);
-        let mut locals: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
-        local_names(ast, m.body, &mut locals);
+        let mut locals: Locals = m
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), crate::diag::Line::default()))
+            .collect();
+        local_positions(ast, m.body, &mut locals);
         w.locals = Some(locals);
         w.walk(m.body, &mut Vec::new());
         w.sites
@@ -317,7 +321,9 @@ struct SiteWalk<'r, 'a> {
     ast: &'a Ast,
     ctx: Option<FnId>,
     sites: Vec<Site>,
-    locals: Option<HashSet<String>>,
+    locals: Option<Locals>,
+    /// The call being walked: a local counts only if bound before it.
+    at: crate::diag::Line,
 }
 
 impl<'r, 'a> SiteWalk<'r, 'a> {
@@ -328,6 +334,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
             ctx,
             sites: Vec::new(),
             locals: None,
+            at: crate::diag::Line::default(),
         }
     }
 
@@ -437,9 +444,9 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
     /// rather than a function.
     fn is_local(&mut self, name: &str) -> bool {
         if self.locals.is_none() {
-            self.locals = Some(locals_of(self.ast, self.ctx));
+            self.locals = Some(local_positions_of(self.ast, self.ctx));
         }
-        self.locals.as_ref().unwrap().contains(name)
+        bound_before(self.locals.as_ref().unwrap(), name, self.at)
     }
 
     fn walk(&mut self, n: NodeId, handled: &mut Vec<String>) {
@@ -473,6 +480,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                 return;
             }
             NodeKind::Call { callee, args, .. } => {
+                self.at = ast.nodes[n].line;
                 let mut spawn = false;
                 match &ast.nodes[*callee].kind {
                     NodeKind::Ident { name, ns } => {
@@ -492,9 +500,11 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                                 self.site(n, handled, k, &b);
                             }
                             Callee::Fns(fns) => {
-                                let (leaf, _, _) = split_name(name, ns);
+                                // A qualified call (`tc::depth(..)`) never
+                                // names a local of its leaf's name.
+                                let (leaf, _, qualified) = split_name(name, ns);
                                 let fns = self.narrow(fns, args);
-                                if !self.is_local(leaf) {
+                                if qualified || !self.is_local(leaf) {
                                     self.site(n, handled, SiteKind::Calls(fns), leaf);
                                 }
                             }
@@ -543,6 +553,70 @@ pub fn locals_of(ast: &Ast, ctx: Option<FnId>) -> HashSet<String> {
         c = sf.outer;
     }
     s
+}
+
+/// The names `locals_of` gives, each with where it is first bound (the
+/// start, line 0, for parameters and generics): a local hides a function of
+/// its name only after its declaration (language §11.1).
+pub type Locals = HashMap<String, crate::diag::Line>;
+
+pub fn local_positions_of(ast: &Ast, ctx: Option<FnId>) -> Locals {
+    let mut out = Locals::new();
+    let mut c = ctx;
+    while let Some(g) = c {
+        let sf = &ast.functions[g];
+        for n in sf
+            .params
+            .iter()
+            .map(|p| &p.name)
+            .chain(sf.generics.iter().map(|p| &p.name))
+        {
+            out.insert(n.clone(), crate::diag::Line::default());
+        }
+        if let Some(b) = sf.body {
+            local_positions(ast, b, &mut out);
+        }
+        c = sf.outer;
+    }
+    out
+}
+
+fn local_positions(ast: &Ast, n: NodeId, out: &mut Locals) {
+    let mut own = Vec::new();
+    match &ast.nodes[n].kind {
+        NodeKind::FnDecl(_) => return,
+        NodeKind::VarDecl { names, .. } => own.extend(names.iter().cloned()),
+        NodeKind::FunVal { params, .. } => own.extend(params.iter().map(|p| p.name.clone())),
+        NodeKind::ForLoop { var, idx_var, .. } => {
+            own.push(var.clone());
+            own.push(idx_var.clone());
+        }
+        NodeKind::MatchExpr { arms, .. } => own.extend(
+            arms.iter()
+                .filter_map(|a| a.pat.as_ref().map(|p| p.binder.clone())),
+        ),
+        NodeKind::WithExpr { inline_members, .. } => {
+            for m in inline_members {
+                own.extend(m.params.iter().map(|p| p.name.clone()));
+            }
+        }
+        _ => {}
+    }
+    let at = ast.nodes[n].line;
+    for name in own {
+        let e = out.entry(name).or_insert(at);
+        if (at.line, at.col) < (e.line, e.col) {
+            *e = at;
+        }
+    }
+    children(ast, n, |c| local_positions(ast, c, out));
+}
+
+/// Whether `name` is bound in `locals` before position `at`.
+pub fn bound_before(locals: &Locals, name: &str, at: crate::diag::Line) -> bool {
+    locals.get(name).is_some_and(|l| {
+        l.line == 0 || l.file_idx != at.file_idx || (l.line, l.col) < (at.line, at.col)
+    })
 }
 
 pub fn local_names(ast: &Ast, n: NodeId, out: &mut HashSet<String>) {
