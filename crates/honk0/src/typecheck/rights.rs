@@ -269,7 +269,7 @@ impl TypeCheck<'_> {
         {
             let l = self.ast.nodes[obj].line;
             let at = crate::diag::Line {
-                col: l.col + self.expr_str(obj).len() + 1,
+                col: l.col + self.expr_str(obj).chars().count() + 1,
                 ..l
             };
             self.error_line(at, format!("growing {name} needs the append right (§9.6)"));

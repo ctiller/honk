@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 use crate::baseline::Failure;
-use crate::frontmatter::split_frontmatter;
+use crate::frontmatter::{Frontmatter, split_frontmatter};
 
 /// The section numbers (`7.1`, `3.10`, `14`) a design document's headings declare.
 fn heading_sections(text: &str) -> Vec<String> {
@@ -20,6 +20,44 @@ fn heading_sections(text: &str) -> Vec<String> {
             Some(word.trim_end_matches('.').to_string())
         })
         .collect()
+}
+
+/// What is wrong with a case's tool-case form (testing.md, "Tool cases"):
+/// a tool case lives under `tests/tools/`, has a `command`, and has the
+/// `wrong_` control of each comparison the runner makes (the status always,
+/// stdout, stderr and the writes when given); only a tool case has the
+/// tool-case keys.
+fn tool_form_error(path: &Path, repo_root: &Path, fm: &Frontmatter) -> Option<String> {
+    if fm.expect.as_deref() != Some("tool") {
+        let keys = fm.tool_keys();
+        return (!keys.is_empty()).then(|| {
+            format!(
+                "{} only for a tool case (expect: \"tool\")",
+                if keys.len() == 1 {
+                    format!("key {} is", keys[0])
+                } else {
+                    format!("keys {} are", keys.join(", "))
+                }
+            )
+        });
+    }
+    let rel = path.strip_prefix(repo_root).unwrap_or(path);
+    if !rel.starts_with("tests/tools") {
+        return Some("a tool case lives under tests/tools/".into());
+    }
+    if fm.command.as_ref().is_none_or(Vec::is_empty) {
+        return Some("a tool case needs a command".into());
+    }
+    let controls = [
+        ("exit", true, fm.wrong_exit.is_some()),
+        ("stdout", fm.stdout.is_some(), fm.wrong_stdout.is_some()),
+        ("stderr", fm.stderr.is_some(), fm.wrong_stderr.is_some()),
+        ("writes", fm.writes.is_some(), fm.wrong_writes.is_some()),
+    ];
+    controls
+        .iter()
+        .find(|(_, compared, control)| *compared && !*control)
+        .map(|(k, _, _)| format!("a tool case comparing {k} needs wrong_{k}"))
 }
 
 fn check_one(
@@ -52,14 +90,22 @@ fn check_one(
             format!("{}: an acceptance case needs frontmatter", path.display()),
         )];
     }
-    if in_tests && !matches!(fm.expect.as_deref(), Some("ok" | "reject" | "helper")) {
+    if in_tests
+        && !matches!(
+            fm.expect.as_deref(),
+            Some("ok" | "reject" | "helper" | "tool")
+        )
+    {
         return vec![Failure::fatal(
             path,
             format!(
-                "{}: expect must be \"ok\", \"reject\", or \"helper\"",
+                "{}: expect must be \"ok\", \"reject\", \"helper\", or \"tool\"",
                 path.display()
             ),
         )];
+    }
+    if in_tests && let Some(why) = tool_form_error(path, repo_root, &fm) {
+        return vec![Failure::fatal(path, format!("{}: {why}", path.display()))];
     }
     if in_tests
         && fm.expect.as_deref() == Some("reject")

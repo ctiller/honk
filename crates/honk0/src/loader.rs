@@ -21,7 +21,7 @@ pub(crate) fn clean_path(p: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn norm_path(p: &Path) -> String {
+pub fn norm_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 fn norm_str(s: &str) -> String {
@@ -140,6 +140,19 @@ fn next_file(
 pub fn parse_program(
     root_path: &Path,
     root_src: &str,
+    ast: &mut Ast,
+    stdlib_dirs: &[PathBuf],
+) -> bool {
+    parse_program_files(root_path, root_src, &[], ast, stdlib_dirs)
+}
+
+/// Loads the program whose package root is `root_path` and whose other
+/// modules include `extras`: the files of one command line (tools §7.1),
+/// read in that order right after the root, before any import.
+pub fn parse_program_files(
+    root_path: &Path,
+    root_src: &str,
+    extras: &[PathBuf],
     ast: &mut Ast,
     stdlib_dirs: &[PathBuf],
 ) -> bool {
@@ -505,6 +518,14 @@ pub fn parse_program(
                     if !pkg_name.is_empty() && !declared.contains_key(&pkg_name) {
                         failedpkgs.insert(pkg_name);
                     }
+                }
+            }
+        }
+        if file_idx == 0 {
+            for p in extras.iter().rev() {
+                let np = norm_path(p);
+                if loaded.insert(np.clone()) {
+                    queue.push((np, 0));
                 }
             }
         }

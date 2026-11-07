@@ -591,7 +591,7 @@ impl TypeCheck<'_> {
             .sources
             .get(l.file_idx)
             .and_then(|(_, src)| src.lines().nth(l.line.saturating_sub(1)))
-            .and_then(|t| t.get(l.col.saturating_sub(1)..))
+            .and_then(|t| t.get(crate::diag::byte_of_col(t, l.col)?..))
             .unwrap_or("");
         text.chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')

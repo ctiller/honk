@@ -7,6 +7,12 @@ use crate::ast::{NodeId, NodeKind};
 use crate::diag::Line;
 use crate::token::TType;
 
+/// How many Unicode scalar values the UTF-8 bytes hold: a column count
+/// (tools §7.2).
+fn scalars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+}
+
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
@@ -42,7 +48,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // The escape's own column: the literal is on one line,
                     // after `f"`.
                     let at = Line {
-                        col: line.col + 2 + i,
+                        col: line.col + 2 + scalars(&raw[..i]),
                         ..line
                     };
                     i += 2;
@@ -87,7 +93,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 b'{' => {
                     self.fstr_text(std::mem::take(&mut text), line, &mut parts);
                     let hole = Line {
-                        col: line.col + 2 + i,
+                        col: line.col + 2 + scalars(&raw[..i]),
                         ..line
                     };
                     let (e, end) = self.parse_fstr_expr(base + i + 1, tline, tstart, hole);

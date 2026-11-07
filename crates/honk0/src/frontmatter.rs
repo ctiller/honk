@@ -33,13 +33,41 @@ pub struct Frontmatter {
     pub column: Option<usize>,
     pub message: Option<String>,
     pub timeout: Option<String>,
+    /// A tool case's command line after the tool's name (testing.md).
+    pub command: Option<Vec<String>>,
+    /// A tool case's files, repository paths copied beside it.
+    pub files: Option<Vec<String>>,
+    /// The files a tool case's command makes, and a set it must not.
+    pub writes: Option<Vec<String>>,
+    pub wrong_writes: Option<Vec<String>>,
+    /// A tool case's standard input.
+    pub stdin: Option<String>,
     /// Keys this parser does not know; an acceptance case may have none.
     pub unknown: Vec<String>,
     pub body_offset: usize,
     pub body_line: usize,
 }
 
+/// The keys only a tool case may have (testing.md).
+pub const TOOL_KEYS: &[&str] = &["command", "files", "writes", "wrong_writes", "stdin"];
+
 impl Frontmatter {
+    /// The tool-case keys this frontmatter has.
+    pub fn tool_keys(&self) -> Vec<&'static str> {
+        let has = [
+            self.command.is_some(),
+            self.files.is_some(),
+            self.writes.is_some(),
+            self.wrong_writes.is_some(),
+            self.stdin.is_some(),
+        ];
+        TOOL_KEYS
+            .iter()
+            .zip(has)
+            .filter_map(|(k, h)| h.then_some(*k))
+            .collect()
+    }
+
     pub fn timeout_duration(&self) -> Duration {
         self.timeout
             .as_deref()
@@ -338,6 +366,11 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("line", Value::Int(i)) => fm.line = Some(i as usize),
             ("column", Value::Int(i)) => fm.column = Some(i as usize),
             ("message", Value::Str(s)) => fm.message = Some(s),
+            ("command", Value::List(l)) => fm.command = Some(l),
+            ("files", Value::List(l)) => fm.files = Some(l),
+            ("writes", Value::List(l)) => fm.writes = Some(l),
+            ("wrong_writes", Value::List(l)) => fm.wrong_writes = Some(l),
+            ("stdin", Value::Str(s)) => fm.stdin = Some(s),
             ("timeout", Value::Str(s)) => {
                 if lookup_timeout(&s).is_none() {
                     return Err(format!(
@@ -349,7 +382,7 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             (
                 "spec" | "expect" | "stdout" | "wrong_stdout" | "stderr" | "wrong_stderr" | "exit"
                 | "wrong_exit" | "counterpart" | "phase" | "line" | "column" | "message"
-                | "timeout",
+                | "timeout" | "command" | "files" | "writes" | "wrong_writes" | "stdin",
                 _,
             ) => return Err(format!("frontmatter key {k} has the wrong type")),
             _ => fm.unknown.push(k),

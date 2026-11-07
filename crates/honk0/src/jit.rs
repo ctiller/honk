@@ -366,12 +366,34 @@ pub fn run_command_bounded(
     label: &str,
     timeout: Duration,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
-    cmd.stdin(Stdio::null())
+    run_command_with_input(cmd, label, timeout, &[])
+}
+
+/// As run_command_bounded, with `input` as the command's standard input.
+pub fn run_command_with_input(
+    cmd: &mut Command,
+    label: &str,
+    timeout: Duration,
+    input: &[u8],
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{label}: failed to spawn: {e}"))?;
+    if let Some(mut w) = child.stdin.take() {
+        let bytes = input.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = w.write_all(&bytes);
+        });
+    }
     let (shared, out_h, err_h) =
         spawn_notifying_readers(child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (lock, cvar) = &*shared;

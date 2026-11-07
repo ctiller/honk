@@ -60,7 +60,7 @@ impl<'a> Lexer<'a> {
         }
         let end = self.pos.min(src.len());
         if !ok {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(
                 ast,
                 self.next_tokline,

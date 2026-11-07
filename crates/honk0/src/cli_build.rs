@@ -1,0 +1,217 @@
+//! `build` and `run` (tools §7.1). They write only the outputs the
+//! command names: intermediate files go in a temporary directory removed
+//! afterwards, and what is cached goes under `toolchain::cache_root`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::cli::{first_error, plain_error, read_error, warning_lines, write_error};
+use crate::exec::{compile_ast_for_exec, compile_ast_to_c};
+use crate::jit::run_jit;
+use crate::runner::check_file;
+use crate::runtime::runtime_version;
+use crate::toolchain::{
+    CC_STRICT, Toolchain, cache_root, compile_c_executable, ensure_runtime_object, find_toolchain,
+    fnv1a_hex16, scratch_dir,
+};
+
+pub struct BuildOptions<'a> {
+    pub out: Option<&'a Path>,
+    /// `--lib`: a static archive for a C host.
+    pub lib: bool,
+    /// `--header <h>`: a library, and its header (language §7.11).
+    pub header: Option<&'a Path>,
+    /// honk0's own `--release`: the host C compiler rather than the
+    /// embedded tcc.
+    pub release: bool,
+}
+
+/// The file's name without `.honk` (tools §7.1).
+fn base_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| "main".to_string(), |n| n.to_string_lossy().into_owned());
+    name.strip_suffix(".honk").unwrap_or(&name).to_string()
+}
+
+/// `build`'s default output (tools §7.1): the file's name without
+/// `.honk`, or for a library `lib`, that, and `.a`, in the working
+/// directory.
+pub fn default_output(path: &Path, lib: bool) -> PathBuf {
+    let name = base_name(path);
+    if lib {
+        PathBuf::from(format!("lib{name}.a"))
+    } else {
+        PathBuf::from(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
+}
+
+/// Whether the default output would be the input file itself, a usage
+/// error (tools §7.1): the same path, before any file is read.
+pub fn default_is_input(path: &Path, lib: bool) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).ok().map(|a| crate::cli::normal(&a));
+    let out = default_output(path, lib);
+    abs(&out).is_some_and(|o| abs(path) == Some(o))
+        || matches!((out.canonicalize(), path.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+fn write_output(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| write_error(path, &e))
+}
+
+/// A C compiler's failure, its output on the lines after (tools §7.2).
+fn cc_failed(detail: &str) -> String {
+    plain_error("the C compiler failed", detail)
+}
+
+fn toolchain() -> Result<&'static Toolchain, String> {
+    find_toolchain(&cache_root()).map_err(|e| plain_error(&e, ""))
+}
+
+fn runtime_object(tc: &Toolchain) -> Result<PathBuf, String> {
+    ensure_runtime_object(tc, &cache_root()).map_err(|e| cc_failed(&e))
+}
+
+/// Whether `HONK_CC` names the compiler to use (tools §7.1).
+fn honk_cc_set() -> bool {
+    std::env::var_os("HONK_CC").is_some_and(|v| !v.is_empty())
+}
+
+fn run_tool(cmd: &mut Command, what: &str) -> Result<(), String> {
+    let out = cmd
+        .output()
+        .map_err(|e| plain_error(&format!("cannot run {what}: {}", e.kind()), ""))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(cc_failed(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )))
+}
+
+/// Compiles the library's C and the runtime into the static archive `out`.
+fn build_archive(tc: &Toolchain, c_text: &str, rt_obj: &Path, out: &Path) -> Result<(), String> {
+    let scratch = scratch_dir("lib")?;
+    let msvc = tc.style == "msvc";
+    let c_path = scratch.path().join("lib.c");
+    let obj = scratch.path().join(if msvc { "lib.obj" } else { "lib.o" });
+    std::fs::write(&c_path, c_text).map_err(|e| write_error(&c_path, &e))?;
+    let mut cc = Command::new(&tc.cc);
+    cc.envs(&tc.env_overrides);
+    if msvc {
+        cc.args(["/nologo", "/O1", "/c"])
+            .arg(&c_path)
+            .arg(format!("/Fo:{}", obj.display()));
+    } else {
+        cc.args(CC_STRICT)
+            .args(["-O1", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&obj);
+    }
+    run_tool(&mut cc, &tc.cc)?;
+    let staged = scratch.path().join("out.a");
+    let mut ar = if msvc {
+        let mut c = Command::new("lib");
+        c.envs(&tc.env_overrides)
+            .arg("/nologo")
+            .arg(format!("/OUT:{}", staged.display()));
+        c
+    } else {
+        let mut c = Command::new("ar");
+        c.arg("rcs").arg(&staged);
+        c
+    };
+    run_tool(ar.arg(&obj).arg(rt_obj), "the archiver")?;
+    std::fs::copy(&staged, out).map_err(|e| write_error(out, &e))?;
+    Ok(())
+}
+
+/// `build <file> [-o <out>]`, `--lib`, `--header <h>` (tools §7.1).
+pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> Result<(), String> {
+    crate::cli::set_named(&[path.to_path_buf()]);
+    let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
+    let lib = opts.lib || opts.header.is_some();
+    let (_, mut ast) = check_file(path, stdlib_dirs, true, lib, lib)?;
+    for w in warning_lines(&ast) {
+        eprintln!("{w}");
+    }
+    if let Some(e) = first_error(&ast) {
+        return Err(e);
+    }
+    let name = base_name(path);
+    let out = opts
+        .out
+        .map_or_else(|| default_output(path, lib), Path::to_path_buf);
+    let to_c = out.extension().is_some_and(|e| e == "c");
+    let (c_text, header) = compile_ast_to_c(path, &src, &mut ast, lib, !to_c)?;
+    if let Some(h) = opts.header {
+        write_output(h, &header)?;
+    }
+    if to_c {
+        return write_output(&out, &c_text);
+    }
+    if !lib && !opts.release && !honk_cc_set() && crate::tcc_exe::available() {
+        // A development build compiles with the embedded tcc (tcc_exe.rs).
+        let rt_obj = runtime_object(toolchain()?)?;
+        return crate::tcc_exe::build_exe(&c_text, &rt_obj, &out).map_err(|e| cc_failed(&e));
+    }
+    let tc = toolchain()?;
+    let rt_obj = runtime_object(tc)?;
+    if lib {
+        return build_archive(tc, &c_text, &rt_obj, &out);
+    }
+    let scratch = scratch_dir("build")?;
+    let c_path = scratch.path().join(format!("{name}.c"));
+    std::fs::write(&c_path, &c_text).map_err(|e| write_error(&c_path, &e))?;
+    compile_c_executable(tc, &c_path, Some(&rt_obj), &out, scratch.path()).map_err(|e| {
+        // Its first line names the temporary file; the rest is the output.
+        cc_failed(e.split_once('\n').map_or("", |(_, rest)| rest))
+    })
+}
+
+/// An exit status as a shell reports it: a signal `n` as `128 + n`.
+fn status_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// `run <file> [-- <args>]`: the program's status once it is built (tools
+/// §7.3), its standard streams those of the command.
+pub fn run_file(path: &Path, args: &[String], stdlib_dirs: &[PathBuf]) -> Result<i32, String> {
+    crate::cli::set_named(&[path.to_path_buf()]);
+    let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
+    let (_, mut ast) = check_file(path, stdlib_dirs, true, false, false)?;
+    for w in warning_lines(&ast) {
+        eprintln!("{w}");
+    }
+    if let Some(e) = first_error(&ast) {
+        return Err(e);
+    }
+    let (c_text, jit_text) = match compile_ast_for_exec(path, &src, &mut ast) {
+        Ok(r) => r,
+        Err(e) => return Err(first_error(&ast).unwrap_or_else(|| plain_error(&e, ""))),
+    };
+    if let Some(jit_c) = jit_text {
+        return run_jit(&jit_c, path, args).map_err(|e| plain_error(&e, ""));
+    }
+    let tc = toolchain()?;
+    let rt_obj = runtime_object(tc)?;
+    let key = format!("{}|{}|{c_text}", tc.id, runtime_version());
+    let run_dir = cache_root().join("run").join(fnv1a_hex16(key.as_bytes()));
+    let exe_path = crate::toolchain::build_single(tc, &c_text, &rt_obj, &run_dir)
+        .map_err(|e| cc_failed(&e))?;
+    let status = Command::new(&exe_path)
+        .args(args)
+        .status()
+        .map_err(|e| plain_error(&format!("cannot run the program: {}", e.kind()), ""))?;
+    Ok(status_code(status))
+}

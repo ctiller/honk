@@ -47,7 +47,7 @@ fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
     }
     let content = &ast.sources[line.file_idx].1;
     let line_str = content.lines().nth(line.line - 1)?;
-    let col0 = line.col.checked_sub(1)?;
+    let col0 = crate::diag::byte_of_col(line_str, line.col)?;
     let bytes = line_str.as_bytes().get(col0..)?;
     let mut i = 0;
     let mut has_colon_colon = false;
@@ -99,7 +99,7 @@ impl<'a> Resolver<'a> {
             return;
         }
         let end_col = if line.col > 0 && !written.is_empty() {
-            line.col + written.len()
+            line.col + written.chars().count()
         } else {
             line.col.saturating_add(1)
         };

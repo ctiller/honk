@@ -1,248 +1,259 @@
+//! honk0's command line: tools §7.6's subset of §7.1 to §7.3.
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser as ClapParser, Subcommand};
-use honk0::exec::{build_file, run_file, run_full_suite};
+use clap::{Parser as ClapParser, Subcommand, ValueEnum};
+use honk0::cli_build::{BuildOptions, build_file, run_file};
+use honk0::exec::run_full_suite;
 use honk0::loader::stdlib_dirs;
-use honk0::runner::{check_file, check_file_parse, run_parse_suite, run_typecheck_suite};
+use honk0::runner::{run_parse_suite, run_typecheck_suite};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
 
 #[derive(ClapParser)]
-#[command(name = "honk0", version = honk0::VERSION, about = "Honk bootstrap compiler")]
+#[command(
+    name = "honk0",
+    version = honk0::VERSION,
+    about = "Honk bootstrap compiler"
+)]
 struct Cli {
+    /// Every proof is assumed (stages §6.2); honk0 always runs this way
+    #[arg(long, global = true)]
+    admit: bool,
+    /// The standard library to resolve against
+    #[arg(long, global = true, value_name = "dir")]
+    stdlib: Option<String>,
+    /// Colored diagnostics (honk0's are never colored)
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: Color,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile a .honk file to a native executable or C source (-o out.c)
-    Build {
-        /// Output executable or .c file path
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        /// Build as a library with honk_init / honk_exit entrypoints
+    /// Parse, resolve and check the files, which need not hold a program
+    Check {
+        /// Only lex and parse (a honk0 debugging aid)
         #[arg(long)]
-        library: bool,
-        /// Compile the generated C with the host C compiler (-O1) instead of
-        /// the embedded tcc
+        parse: bool,
+        #[arg(required = true, value_name = "files")]
+        files: Vec<PathBuf>,
+    },
+    /// Compile a program to a native executable, or to C99 when <out> ends in .c
+    Build {
+        /// The output (default: the file's name without .honk, here)
+        #[arg(short = 'o', value_name = "out")]
+        out: Option<PathBuf>,
+        /// Build a static library for a C host (default: lib<name>.a)
+        #[arg(long, alias = "library")]
+        lib: bool,
+        /// Build a library as --lib does and also write its header
+        #[arg(long, value_name = "h")]
+        header: Option<PathBuf>,
+        /// Compile with the host C compiler (-O1) rather than the embedded tcc
         #[arg(long)]
         release: bool,
-        /// Admit proof obligations without verifying them
-        #[arg(long, default_value_t = true)]
-        admit: bool,
-        /// Optional stdlib directory override
-        #[arg(long)]
-        stdlib: Option<String>,
-        /// Input .honk file
         file: PathBuf,
     },
-    /// Compile and run a .honk file
+    /// Build a program and run it with <args>
     Run {
-        /// Admit proof obligations without verifying them
-        #[arg(long, default_value_t = true)]
-        admit: bool,
-        /// Optional stdlib directory override
-        #[arg(long)]
-        stdlib: Option<String>,
-        /// Input .honk file
         file: PathBuf,
-        /// Arguments passed to the compiled program
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        /// The program's arguments, after --
+        #[arg(last = true, value_name = "args")]
         args: Vec<String>,
     },
-    /// Typecheck (or parse with --parse) without codegen
-    Check {
-        /// Only run the lexer and parser
-        #[arg(long)]
-        parse: bool,
-        /// Admit proof obligations without verifying them
-        #[arg(long)]
-        admit: bool,
-        /// Allow checking a file without main()
-        #[arg(long)]
-        nomain: bool,
-        /// Optional stdlib directory override
-        #[arg(long)]
-        stdlib: Option<String>,
-        /// Input .honk file
-        file: PathBuf,
-    },
-    /// Run the language acceptance test suite
+    /// Run the repository's acceptance suite
     Test {
-        /// Only verify the parse phase across the test suite and stdlib
+        /// Stop each case after parsing
         #[arg(long)]
         parse: bool,
-        /// Only verify the parse, proof, and typecheck phases across the test suite and stdlib
+        /// Stop each case after type checking
         #[arg(long)]
         typecheck: bool,
-        /// Admit proof obligations without verifying them
-        #[arg(long)]
-        admit: bool,
-        /// Run every program through emitted C99 and the native toolchain instead of the JIT
+        /// Run programs through emitted C99 and the host C compiler
         #[arg(long)]
         native: bool,
-        /// Optional stdlib directory override
-        #[arg(long)]
-        stdlib: Option<String>,
-        /// Repository root directory (defaults to current working directory)
-        #[arg(long, default_value = ".")]
+        /// The repository's root
+        #[arg(long, default_value = ".", value_name = "dir")]
         root: PathBuf,
     },
-    /// Print compiler version
-    Version,
     #[command(hide = true)]
     JitWorker { manifest: PathBuf, start_idx: usize },
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
+fn status(code: i32) -> ExitCode {
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+fn report(res: Result<(), String>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn test(root: &Path, dirs: &[PathBuf], parse: bool, typecheck: bool, native: bool) -> ExitCode {
+    let (name, res) = if parse {
+        ("honk0 test --parse", run_parse_suite(root, dirs))
+    } else if typecheck {
+        (
+            "honk0 test --typecheck",
+            run_typecheck_suite(root, dirs, true),
+        )
+    } else {
+        ("honk0 test", run_full_suite(root, dirs, true, native))
+    };
+    match res {
+        Ok(st) => {
+            let detail = if parse {
+                format!("{} parse-rejection tests matched", st.rejected)
+            } else if typecheck {
+                format!("{} rejection tests matched", st.rejected)
+            } else {
+                format!(
+                    "{} rejection tests matched, {} programs executed, {} tool cases run",
+                    st.rejected, st.executed, st.tools
+                )
+            };
+            println!(
+                "{name}: {} files verified ({detail}, {})",
+                st.total,
+                st.tail()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(failures) => {
+            for f in &failures {
+                for (i, line) in f.lines().enumerate() {
+                    if i == 0 {
+                        eprintln!("FAIL: {line}");
+                    } else {
+                        eprintln!("  {line}");
+                    }
+                }
+            }
+            // Failures on standard error, then the summary line on standard
+            // output (tools §7.1).
+            println!("{name}: {} failure(s)", failures.len());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run(cli: Cli) -> ExitCode {
+    // Diagnostics are never colored, so every --color value prints the same.
+    let _ = cli.color;
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cache_dir = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("target")
-        .join("honk0-cache");
-
+    let dirs = stdlib_dirs(cli.stdlib.as_deref(), exe_dir.as_deref());
     match cli.command {
         Commands::JitWorker {
             manifest,
             start_idx,
-        } => {
-            let code = honk0::jit::run_jit_worker(&manifest, start_idx);
-            ExitCode::from(code.clamp(0, 255) as u8)
-        }
-        Commands::Version => {
-            println!("honk0 {}", honk0::VERSION);
-            ExitCode::SUCCESS
+        } => status(honk0::jit::run_jit_worker(&manifest, start_idx)),
+        Commands::Check { parse, files } => {
+            ExitCode::from(honk0::cli::check_files(&files, &dirs, parse))
         }
         Commands::Build {
             out,
-            library,
+            lib,
+            header,
             release,
-            admit,
-            stdlib,
             file,
         } => {
-            let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            match build_file(
-                &file,
-                out.as_deref(),
-                &dirs,
-                admit,
-                library,
+            let lib = lib || header.is_some();
+            if out.is_none() && honk0::cli_build::default_is_input(&file, lib) {
+                use clap::CommandFactory;
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::ValueValidation,
+                        format!(
+                            "the default output of {} is the file itself; name one with -o",
+                            file.display()
+                        ),
+                    )
+                    .exit();
+            }
+            let opts = BuildOptions {
+                out: out.as_deref(),
+                lib,
+                header: header.as_deref(),
                 release,
-                &cache_dir,
-            ) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Commands::Run {
-            admit,
-            stdlib,
-            file,
-            args,
-        } => {
-            let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            match run_file(&file, &args, &dirs, admit, &cache_dir) {
-                Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Commands::Check {
-            parse,
-            admit,
-            nomain,
-            stdlib,
-            file,
-        } => {
-            let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            let res = if parse {
-                check_file_parse(&file, &dirs)
-            } else {
-                check_file(&file, &dirs, admit, false, nomain)
             };
-            match res {
-                Ok((_, ast)) => {
-                    if ast.diagnostics.is_empty() {
-                        ExitCode::SUCCESS
-                    } else {
-                        for d in &ast.diagnostics {
-                            let fname = ast
-                                .sources
-                                .get(d.file_idx)
-                                .map(|(n, _)| n.as_str())
-                                .unwrap_or("<input>");
-                            eprintln!("{}:{}:{}: error: {}", fname, d.line, d.col, d.message);
-                        }
-                        ExitCode::from(1)
-                    }
-                }
-                Err(e) => {
-                    eprintln!("honk0: {e}");
-                    ExitCode::from(1)
-                }
-            }
+            report(build_file(&file, &opts, &dirs))
         }
+        Commands::Run { file, args } => match run_file(&file, &args, &dirs) {
+            Ok(code) => status(code),
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
         Commands::Test {
             parse,
             typecheck,
-            admit,
             native,
-            stdlib,
             root,
-        } => {
-            let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            let (name, res) = if parse {
-                ("honk0 test --parse", run_parse_suite(&root, &dirs))
-            } else if typecheck {
-                (
-                    "honk0 test --typecheck",
-                    run_typecheck_suite(&root, &dirs, admit),
-                )
-            } else {
-                ("honk0 test", run_full_suite(&root, &dirs, admit, native))
-            };
-            match res {
-                Ok(st) => {
-                    let detail = if parse {
-                        format!("{} parse-rejection tests matched", st.rejected)
-                    } else if typecheck {
-                        format!("{} rejection tests matched", st.rejected)
-                    } else {
-                        format!(
-                            "{} rejection tests matched, {} programs executed",
-                            st.rejected, st.executed
-                        )
-                    };
-                    println!(
-                        "{name}: {} files verified ({detail}, {})",
-                        st.total,
-                        st.tail()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(failures) => {
-                    for f in &failures {
-                        for (i, line) in f.lines().enumerate() {
-                            if i == 0 {
-                                eprintln!("FAIL: {line}");
-                            } else {
-                                eprintln!("  {line}");
-                            }
-                        }
-                    }
-                    eprintln!("{name}: {} failure(s)", failures.len());
-                    ExitCode::from(1)
-                }
+        } => test(&root, &dirs, parse, typecheck, native),
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".to_string()
+    }
+}
+
+fn main() -> ExitCode {
+    // `--version` (or `-V`) after any command prints `honk0 <version>`
+    // (tools §7.1, §7.6); words after `--` are a program's.
+    if std::env::args()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("honk0 {}", honk0::VERSION);
+        return ExitCode::SUCCESS;
+    }
+    let cli = Cli::parse();
+    // A panic is an internal compiler error: `internal error: <message>` and
+    // status 101 (tools §7.3), never a bare panic trace. The hook only
+    // records where it happened; the test runner catches its own cases'.
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(l) = info.location()
+            && let Ok(mut at) = PANIC_AT.lock()
+        {
+            *at = format!("{}:{}", l.file(), l.line());
+        }
+    }));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli))) {
+        Ok(code) => code,
+        Err(payload) => {
+            eprintln!("internal error: {}", panic_message(payload.as_ref()));
+            if let Ok(at) = PANIC_AT.lock()
+                && !at.is_empty()
+            {
+                eprintln!("  at {at}");
             }
+            ExitCode::from(101)
         }
     }
 }
+
+/// Where the last panic happened, for the line after the internal error.
+static PANIC_AT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

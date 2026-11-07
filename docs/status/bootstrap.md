@@ -8,9 +8,10 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,950 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,058
-  rejection tests matched, 862 programs run through the embedded `libtcc` JIT,
-  every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
+* **`honk0 test`**: 2,950 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,051
+  rejection tests matched (the 7 of `phase: "proof"` skipped, since honk0
+  always runs as `--admit`), 862 programs run through the embedded `libtcc`
+  JIT, every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
   lists none), 100.0% passing.
 * **`honk0 test --native`**: the same result in ~14 s: each of the 862
   programs is emitted as C99 and compiled with the host `cc` instead of the JIT.
@@ -20,10 +21,16 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **`crates/honk0`**: Rust bootstrap compiler (`frontmatter`, `lexer`,
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `instances`,
   `lower_effects`, `typecheck`, `optimize`, `bce`, `codegen`, `runtime`,
-  `toolchain`, `jit`, `runner`, `exec`), every file `<= 750 LOC`. CLI:
-  `version`, `check [--parse|--admit|--nomain]`, `build [--release]` (the embedded
-  tcc on Linux; `--release` uses the host `cc -O1`), `run`,
-  `test [--parse|--typecheck|--admit|--native]`. It implements the current
+  `toolchain`, `jit`, `runner`, `exec`, `cli`, `cli_build`, `tool_cases`),
+  every file `<= 750 LOC`. CLI: tools §7.6's subset, `check <files>`,
+  `build [-o|--lib|--header]`, `run [-- args]`,
+  `test [--root|--parse|--typecheck|--native]` and `help`, with `--version`,
+  `--admit`, `--stdlib` and `--color` (never colored), plus `check --parse`
+  and `build --release` as its own extras: `build` uses the embedded tcc on
+  Linux, and the host `cc -O1` under `--release`, for `--lib`, or when
+  `HONK_CC` names a compiler. It reports a rejected input's first error,
+  caches under the user's cache directory (`~/.cache/honk0`), and leaves
+  nothing in the working directory but the outputs it names. It implements the current
   specification as the suite exercises it (capabilities and instances,
   `program`, borrow rights, interpolated literals, constant and atomic
   globals); `stdlib/` is written to it. No running case calls the real

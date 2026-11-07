@@ -8,6 +8,26 @@ pub struct Line {
     pub col: usize,
 }
 
+/// The byte offset in `line` of 1-based column `col`, columns counting
+/// Unicode scalar values (tools §7.2); `line.len()` just past its end.
+pub fn byte_of_col(line: &str, col: usize) -> Option<usize> {
+    let k = col.checked_sub(1)?;
+    line.char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(line.len()))
+        .nth(k)
+}
+
+/// The 1-based column of byte offset `byte` in `line`.
+pub fn col_of_byte(line: &str, byte: usize) -> usize {
+    1 + line
+        .as_bytes()
+        .iter()
+        .take(byte)
+        .filter(|&&b| b & 0xC0 != 0x80)
+        .count()
+}
+
 impl Line {
     pub const fn new(line: usize, file_idx: usize, col: usize) -> Self {
         Self {
@@ -177,10 +197,10 @@ pub fn render_diagnostic(
         let line_clean = line_str.trim_end_matches('\r');
         s.push('\n');
         s.push_str(line_clean);
-        if caret && d.col > 0 && d.col - 1 <= line_clean.len() {
+        if caret && d.col > 0 && d.col - 1 <= line_clean.chars().count() {
             s.push('\n');
-            for b in line_clean.as_bytes().iter().take(d.col - 1) {
-                s.push(if *b == b'\t' { '\t' } else { ' ' });
+            for c in line_clean.chars().take(d.col - 1) {
+                s.push(if c == '\t' { '\t' } else { ' ' });
             }
             s.push('^');
         }

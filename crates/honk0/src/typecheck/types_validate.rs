@@ -586,7 +586,7 @@ impl<'a> TypeCheck<'a> {
         let (_, src) = self.ast.sources.get(l.file_idx)?;
         let text = src.lines().nth(l.line - 1)?;
         let bytes = text.as_bytes();
-        let mut i = l.col.checked_sub(1)?;
+        let mut i = crate::diag::byte_of_col(text, l.col)?;
         // At the name itself, or at the `[` after it.
         while i > 0
             && matches!(bytes.get(i), Some(b'.') | Some(b'['))
@@ -601,6 +601,9 @@ impl<'a> TypeCheck<'a> {
         {
             i -= 1;
         }
-        Some(Line { col: i + 1, ..l })
+        Some(Line {
+            col: crate::diag::col_of_byte(text, i),
+            ..l
+        })
     }
 }

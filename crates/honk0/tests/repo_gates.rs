@@ -146,9 +146,10 @@ fn enforce_acceptance_test_frontmatter_links() {
         let is_ok = frontmatter.contains("expect: \"ok\"");
         let is_reject = frontmatter.contains("expect: \"reject\"");
         let is_helper = frontmatter.contains("expect: \"helper\"");
+        let is_tool = frontmatter.contains("expect: \"tool\"");
         assert!(
-            is_ok || is_reject || is_helper,
-            "{} frontmatter must declare expect: \"ok\", \"reject\", or \"helper\"",
+            is_ok || is_reject || is_helper || is_tool,
+            "{} frontmatter must declare expect: \"ok\", \"reject\", \"helper\", or \"tool\"",
             rel.display()
         );
         if is_ok {

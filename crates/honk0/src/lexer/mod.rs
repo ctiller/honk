@@ -118,8 +118,20 @@ impl<'a> Lexer<'a> {
         l
     }
 
+    /// The column of byte `pos` on the line starting at byte `line_start`:
+    /// from 1, counting Unicode scalar values (tools §7.2), so a UTF-8
+    /// continuation byte adds nothing.
+    pub fn col_of(&self, pos: usize, line_start: usize) -> usize {
+        let end = pos.min(self.source.len());
+        let start = line_start.min(end);
+        1 + self.source[start..end]
+            .iter()
+            .filter(|&&b| b & 0xC0 != 0x80)
+            .count()
+    }
+
     pub fn loc(&self) -> Line {
-        let col = self.tok_pos.saturating_sub(self.tok_line_start) + 1;
+        let col = self.col_of(self.tok_pos, self.tok_line_start);
         Line::new(self.tokline, self.file_idx, col)
     }
 
@@ -129,7 +141,7 @@ impl<'a> Lexer<'a> {
 
     pub fn advance(&mut self, ast: &mut Ast) {
         self.prev_line = self.tokline;
-        self.prev_col = self.tok_pos.saturating_sub(self.tok_line_start) + 1;
+        self.prev_col = self.col_of(self.tok_pos, self.tok_line_start);
         self.token = self.next;
         self.attr = std::mem::take(&mut self.nextattr);
         self.bval = std::mem::take(&mut self.nextbval);
@@ -216,7 +228,7 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn error(&self, ast: &mut Ast, msg: impl Into<String>) {
-        let col = self.next_tok_pos.saturating_sub(self.next_tok_line_start) + 1;
+        let col = self.col_of(self.next_tok_pos, self.next_tok_line_start);
         let end_col = col + self.nextattr.len().max(1);
         ast.report(Diagnostic {
             file_idx: self.file_idx,
@@ -351,7 +363,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     let mut nest = 1;
                     let cline = self.curline;
-                    let ccol = start.saturating_sub(self.line_start_pos) + 1;
+                    let ccol = self.col_of(start, self.line_start_pos);
                     while nest > 0 {
                         if self.pos >= self.source.len() {
                             self.error_at(ast, cline, ccol, "unterminated /* comment");
@@ -481,7 +493,7 @@ impl<'a> Lexer<'a> {
                 b'f' if self.source.get(self.pos) == Some(&b'"') => self.lex_fstring(ast, start),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(start, c),
                 _ => {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(
                         ast,
                         self.next_tokline,

@@ -33,7 +33,7 @@ impl<'a> Lexer<'a> {
                     || !self.source[self.pos].is_ascii_hexdigit()
                     || !self.source[self.pos + 1].is_ascii_hexdigit()
                 {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(
                         ast,
                         self.next_tokline,
@@ -50,7 +50,7 @@ impl<'a> Lexer<'a> {
             }
             _ => {
                 // At the backslash.
-                let col = (self.pos - 2).saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(self.pos - 2, self.next_tok_line_start);
                 let _ = start;
                 self.error_at(
                     ast,
@@ -85,7 +85,7 @@ impl<'a> Lexer<'a> {
                         && self.pos + 1 < self.source.len()
                         && self.source[self.pos + 1] == b'\n')
                 {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(
                         ast,
                         self.next_tokline,
@@ -101,7 +101,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             if self.pos + 2 >= self.source.len() {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(ast, self.next_tokline, col, "unterminated \"\"\" string");
             } else {
                 self.pos += 3;
@@ -123,7 +123,7 @@ impl<'a> Lexer<'a> {
             close += 1;
         }
         if close + 2 >= self.source.len() {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(ast, self.next_tokline, col, "unterminated \"\"\" string");
             self.next = TType::StrLit;
             self.nextbval.clear();
@@ -143,7 +143,7 @@ impl<'a> Lexer<'a> {
         let closing_line = self.curline + 1 + nl_count;
 
         if margin.iter().any(|&b| b != b' ' && b != b'\t') {
-            let col = close.saturating_sub(closestart) + 1;
+            let col = self.col_of(close, closestart);
             self.error_at(
                 ast,
                 closing_line,
@@ -178,7 +178,7 @@ impl<'a> Lexer<'a> {
                 while bad - l < margin.len() && bad < e && self.source[bad] == margin[bad - l] {
                     bad += 1;
                 }
-                let bad_col = bad.saturating_sub(l) + 1;
+                let bad_col = self.col_of(bad, l);
                 self.error_at(ast, self.curline, bad_col, "a line of a multi-line string must start with the indentation of its closing \"\"\"");
             }
             self.curline += 1;
@@ -199,7 +199,7 @@ impl<'a> Lexer<'a> {
         while self.pos < self.source.len() && self.source[self.pos] != b'"' {
             let b = self.source[self.pos];
             if b == b'\n' {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(ast, self.next_tokline, col, "unterminated string literal");
                 self.next = TType::StrLit;
                 self.nextattr = String::from_utf8_lossy(&bytes).into_owned();
@@ -211,7 +211,7 @@ impl<'a> Lexer<'a> {
                 if let Some(esc) = self.lex_escape(ast, start) {
                     bytes.push(esc);
                 } else {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(ast, self.next_tokline, col, "unterminated string literal");
                     self.next = TType::StrLit;
                     self.nextattr = String::from_utf8_lossy(&bytes).into_owned();
@@ -224,7 +224,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if self.pos >= self.source.len() {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(ast, self.next_tokline, col, "unterminated string literal");
         } else {
             self.pos += 1;
@@ -236,7 +236,7 @@ impl<'a> Lexer<'a> {
 
     pub(super) fn lex_char_literal(&mut self, ast: &mut Ast, start: usize) {
         if self.pos < self.source.len() && self.source[self.pos] == b'\'' {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(ast, self.next_tokline, col, "empty character literal");
             self.pos += 1;
             self.next = TType::IntLit;
@@ -251,7 +251,7 @@ impl<'a> Lexer<'a> {
             if let Some(esc) = self.lex_escape(ast, start) {
                 esc as i64
             } else {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(
                     ast,
                     self.next_tokline,
@@ -263,7 +263,7 @@ impl<'a> Lexer<'a> {
         } else if self.pos < self.source.len() {
             let b = self.source[self.pos];
             if b == b'\n' {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(
                     ast,
                     self.next_tokline,
@@ -284,7 +284,7 @@ impl<'a> Lexer<'a> {
                 ch as u32 as i64
             }
         } else {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(
                 ast,
                 self.next_tokline,
@@ -295,7 +295,7 @@ impl<'a> Lexer<'a> {
         };
 
         if self.pos >= self.source.len() || self.source[self.pos] != b'\'' {
-            let col = start.saturating_sub(self.next_tok_line_start) + 1;
+            let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(
                 ast,
                 self.next_tokline,
@@ -332,7 +332,7 @@ impl<'a> Lexer<'a> {
         match s.as_str() {
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => Some(s),
             _ => {
-                let col = sstart.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(sstart, self.next_tok_line_start);
                 self.error_at(
                     ast,
                     self.next_tokline,
@@ -363,7 +363,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             if digits.is_empty() {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(
                     ast,
                     self.next_tokline,
@@ -403,7 +403,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 if self.pos == exp_start {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(
                         ast,
                         self.next_tokline,
@@ -412,7 +412,7 @@ impl<'a> Lexer<'a> {
                     );
                 }
             } else if is_hex_float {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(
                     ast,
                     self.next_tokline,
@@ -434,7 +434,7 @@ impl<'a> Lexer<'a> {
             let val = match u64::from_str_radix(&digits, 16) {
                 Ok(v) => v,
                 Err(_) => {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(ast, self.next_tokline, col, "integer literal overflow");
                     0
                 }
@@ -470,13 +470,13 @@ impl<'a> Lexer<'a> {
                 }
             }
             if digits.is_empty() {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                let col = self.col_of(start, self.next_tok_line_start);
                 self.error_at(ast, self.next_tokline, col, "binary literal has no digits");
             }
             let val = match u64::from_str_radix(&digits, 2) {
                 Ok(v) => v,
                 Err(_) => {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(ast, self.next_tokline, col, "integer literal overflow");
                     0
                 }
@@ -568,7 +568,7 @@ impl<'a> Lexer<'a> {
             let val = match digits.parse::<u64>() {
                 Ok(v) => v,
                 Err(_) => {
-                    let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                    let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(ast, self.next_tokline, col, "integer literal overflow");
                     0
                 }

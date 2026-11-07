@@ -211,6 +211,55 @@ pub fn fnv1a_hex16(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// Where honk0 keeps what it caches between runs (the runtime object,
+/// built programs): the user's cache directory, else the OS temp
+/// directory, never the working directory, which a command leaves as the
+/// table of tools §7.1 says.
+pub fn cache_root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let env_dir = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let cands = [
+            env_dir("XDG_CACHE_HOME").map(|d| d.join("honk0")),
+            env_dir("HOME").map(|d| d.join(".cache").join("honk0")),
+            env_dir("LOCALAPPDATA").map(|d| d.join("honk0")),
+        ];
+        cands
+            .into_iter()
+            .flatten()
+            .find(|d| std::fs::create_dir_all(d).is_ok())
+            .unwrap_or_else(|| std::env::temp_dir().join("honk0-cache"))
+    })
+    .clone()
+}
+
+/// A fresh directory for one command's temporary files under the OS temp
+/// directory, removed when the returned guard drops.
+pub fn scratch_dir(what: &str) -> Result<ScratchDir, String> {
+    let dir = std::env::temp_dir().join(unique_name(&format!("honk0-{what}")));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(ScratchDir(dir))
+}
+
+/// A directory removed however its owner ends, early returns included.
+pub struct ScratchDir(pub PathBuf);
+
+impl ScratchDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn find_on_path(name: &str, path_var: &str) -> Option<String> {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
@@ -324,10 +373,15 @@ pub fn find_toolchain(cache_dir: &Path) -> Result<&'static Toolchain, String> {
 
 fn discover_toolchain(cache_dir: &Path) -> Result<Toolchain, String> {
     let inherited_path = std::env::var("PATH").unwrap_or_default();
+    // HONK_CC names the C compiler (tools §7.1), a path or a name on PATH.
     if let Ok(req) = std::env::var("HONK_CC")
         && !req.is_empty()
-        && let Some(cc) = find_on_path(&req, &inherited_path)
     {
+        let as_path = Path::new(&req);
+        let cc = (as_path.components().count() > 1 && as_path.is_file())
+            .then(|| req.clone())
+            .or_else(|| find_on_path(&req, &inherited_path))
+            .ok_or_else(|| format!("HONK_CC names no C compiler: {req}"))?;
         return Ok(describe_toolchain(&req, &cc, HashMap::new()));
     }
     #[cfg(windows)]

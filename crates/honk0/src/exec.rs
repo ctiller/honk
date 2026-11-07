@@ -7,14 +7,13 @@ use crate::baseline::{Failure, SuiteStats};
 use crate::codegen::CodeGen;
 use crate::dump::dump_ast;
 use crate::frontmatter::{Frontmatter, split_frontmatter};
-use crate::jit::{execute_jit_shard, run_command_bounded, run_jit};
+use crate::jit::{execute_jit_shard, run_command_bounded};
 use crate::loader::parse_program;
-use crate::runner::{check_file, collect_suite_files, load_rules, verify_source_typecheck};
+use crate::runner::{collect_suite_files, load_rules, verify_source_typecheck};
 use crate::runtime::{runtime_file_text, runtime_version};
 use crate::toolchain::{
-    Toolchain, assemble_c, assemble_jit_c, compile_c_executable, compile_c_programs,
-    ensure_runtime_object, extract_runtime_defines, find_toolchain, fnv1a_hex8, fnv1a_hex16,
-    stack_config_of,
+    Toolchain, assemble_c, assemble_jit_c, compile_c_programs, ensure_runtime_object,
+    extract_runtime_defines, find_toolchain, fnv1a_hex16, stack_config_of,
 };
 
 pub struct ExecJob {
@@ -50,17 +49,22 @@ pub fn compile_ast_to_c(
     ast: &mut Ast,
     library: bool,
     separate: bool,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let cdefines = extract_runtime_defines(src);
     let stack_cfg = stack_config_of(&cdefines);
     let runtime_ext = runtime_file_text("runtime_ext.h");
     let fname = path.to_string_lossy().replace('\\', "/");
     let cg = CodeGen::generate(ast, &runtime_ext, &[], false, library, stack_cfg.maxstacks);
     let c_text = assemble_c(&fname, &cg, &cdefines, separate);
-    if !cg.ast.diagnostics.is_empty() {
-        return Err(format_ast_diags(cg.ast));
+    let header = if library {
+        cg.export_header()
+    } else {
+        String::new()
+    };
+    if let Some(e) = crate::cli::first_error(cg.ast) {
+        return Err(e);
     }
-    Ok(c_text)
+    Ok((c_text, header))
 }
 
 /// The program's JIT C, if it compiles and the JIT can run it.
@@ -68,7 +72,7 @@ pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<Option<String>
     compile_ast_for_exec(path, src, ast).map(|(_, j)| j)
 }
 
-fn compile_ast_for_exec(
+pub fn compile_ast_for_exec(
     path: &Path,
     src: &str,
     ast: &mut Ast,
@@ -85,96 +89,6 @@ fn compile_ast_for_exec(
         return Err(format_ast_diags(cg.ast));
     }
     Ok((c_text, jit_text))
-}
-
-pub fn build_file(
-    path: &Path,
-    out: Option<&Path>,
-    stdlib_dirs: &[PathBuf],
-    admit: bool,
-    library: bool,
-    release: bool,
-    cache_dir: &Path,
-) -> Result<PathBuf, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (_, mut ast) = check_file(path, stdlib_dirs, admit, library, library)?;
-    if !ast.diagnostics.is_empty() {
-        return Err(format_ast_diags(&ast));
-    }
-    if let Some(out_path) = out
-        && out_path.extension().is_some_and(|e| e == "c")
-    {
-        let mut lap = crate::runner::Lap::new();
-        let c_text = compile_ast_to_c(path, &src, &mut ast, library, false)?;
-        lap.mark("codegen");
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(out_path, c_text)
-            .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
-        return Ok(out_path.to_path_buf());
-    }
-    let exe_path = match out {
-        Some(p) => p.to_path_buf(),
-        None => path.with_extension(if cfg!(windows) { "exe" } else { "" }),
-    };
-    let tc = find_toolchain(cache_dir)?;
-    let rt_obj = ensure_runtime_object(tc, cache_dir)?;
-    let mut lap = crate::runner::Lap::new();
-    let c_text = compile_ast_to_c(path, &src, &mut ast, library, true)?;
-    lap.mark("codegen");
-    // A development build compiles with the embedded tcc (tcc_exe.rs);
-    // `--release` and libraries use the host compiler.
-    if !release && !library && crate::tcc_exe::available() {
-        crate::tcc_exe::build_exe(&c_text, &rt_obj, &exe_path)?;
-        lap.mark("tcc");
-        return Ok(exe_path);
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("program");
-    let build_dir = cache_dir
-        .join("build")
-        .join(format!("{stem}-{}", fnv1a_hex8(&c_text)));
-    std::fs::create_dir_all(&build_dir)
-        .map_err(|e| format!("cannot create {}: {e}", build_dir.display()))?;
-    let c_path = build_dir.join(format!("{stem}.c"));
-    std::fs::write(&c_path, &c_text)
-        .map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
-    compile_c_executable(tc, &c_path, Some(&rt_obj), &exe_path, &build_dir)?;
-    lap.mark("cc");
-    Ok(exe_path)
-}
-
-pub fn run_file(
-    path: &Path,
-    args: &[String],
-    stdlib_dirs: &[PathBuf],
-    admit: bool,
-    cache_dir: &Path,
-) -> Result<i32, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (_, mut ast) = check_file(path, stdlib_dirs, admit, false, false)?;
-    if !ast.diagnostics.is_empty() {
-        return Err(format_ast_diags(&ast));
-    }
-    let (c_text, jit_text) = compile_ast_for_exec(path, &src, &mut ast)?;
-    if let Some(jit_c) = jit_text {
-        return run_jit(&jit_c, path, args);
-    }
-    let tc = find_toolchain(cache_dir)?;
-    let rt_obj = ensure_runtime_object(tc, cache_dir)?;
-    let key = format!("{}|{}|{c_text}", tc.id, runtime_version());
-    let run_dir = cache_dir.join("run").join(fnv1a_hex16(key.as_bytes()));
-    let exe_path = crate::toolchain::build_single(tc, &c_text, &rt_obj, &run_dir)?;
-    let status = Command::new(&exe_path)
-        .args(args)
-        .status()
-        .map_err(|e| format!("failed to execute {}: {e}", exe_path.display()))?;
-    Ok(status.code().unwrap_or(1))
 }
 
 fn verify_roundtrip_and_compile_dump(
@@ -523,11 +437,11 @@ pub fn run_full_suite(
 
     // Absolute, since programs run in a directory of their own.
     let abs_root = std::path::absolute(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let cache_dir = abs_root.join("target").join("honk0-cache");
+    let cache_dir = crate::toolchain::cache_root();
     // A directory of this run's own: the programs' working directory and the
     // JIT shards, so concurrent runs never share scratch files (testing.md).
-    let run_dir = run_scratch_dir(&abs_root);
-    let _cleanup = RemoveOnDrop(run_dir.clone());
+    let scratch = crate::toolchain::scratch_dir("run").map_err(|e| vec![e])?;
+    let run_dir = scratch.path().to_path_buf();
     let cwd = run_dir.join("cwd");
     let _ = std::fs::create_dir_all(&cwd);
     let mut executed = 0;
@@ -588,31 +502,15 @@ pub fn run_full_suite(
         }
     }
 
+    let (tools, tool_failures) = crate::tool_cases::run_tool_cases(&abs_root, &files);
+    failures.extend(tool_failures);
+
     let known = baseline.settle(failures, true)?;
     Ok(SuiteStats {
         total: total_checked,
         rejected: reject_verified,
         executed,
+        tools,
         known,
     })
-}
-
-/// A fresh, empty directory for one run under target/honk0-runs.
-fn run_scratch_dir(repo_root: &Path) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    repo_root
-        .join("target")
-        .join("honk0-runs")
-        .join(format!("{}-{nanos}", std::process::id()))
-}
-
-/// Removes a run's directory however the run ends, early returns included.
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }

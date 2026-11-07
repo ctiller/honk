@@ -44,11 +44,21 @@ pub fn check_file_parse(
     path: &Path,
     stdlib_dirs: &[PathBuf],
 ) -> Result<(Frontmatter, Ast), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    let fm = split_frontmatter(&src)
-        .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    check_files_parse(std::slice::from_ref(&path.to_path_buf()), stdlib_dirs)
+}
+
+/// Parses the files of one command line as one program (tools §7.1).
+pub fn check_files_parse(
+    files: &[PathBuf],
+    stdlib_dirs: &[PathBuf],
+) -> Result<(Frontmatter, Ast), String> {
+    let (path, extras) = files.split_first().ok_or("error: no input file")?;
+    let path = path.as_path();
+    let src = std::fs::read_to_string(path).map_err(|e| crate::cli::read_error(path, &e))?;
+    // A malformed frontmatter is a rejection the loader reports at 1:1.
+    let fm = split_frontmatter(&src).unwrap_or_default();
     let mut ast = Ast::new();
-    parse_program(path, &src, &mut ast, stdlib_dirs);
+    crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs);
     Ok((fm, ast))
 }
 
@@ -59,12 +69,27 @@ pub fn check_file(
     library: bool,
     nomain: bool,
 ) -> Result<(Frontmatter, Ast), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    let fm = split_frontmatter(&src)
-        .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    let files = [path.to_path_buf()];
+    check_files(&files, stdlib_dirs, admit, library, nomain)
+}
+
+/// Checks the files of one command line as one program: the first names
+/// the package root, the rest are modules of it (tools §7.1).
+pub fn check_files(
+    files: &[PathBuf],
+    stdlib_dirs: &[PathBuf],
+    admit: bool,
+    library: bool,
+    nomain: bool,
+) -> Result<(Frontmatter, Ast), String> {
+    let (path, extras) = files.split_first().ok_or("error: no input file")?;
+    let path = path.as_path();
+    let src = std::fs::read_to_string(path).map_err(|e| crate::cli::read_error(path, &e))?;
+    // A malformed frontmatter is a rejection the loader reports at 1:1.
+    let fm = split_frontmatter(&src).unwrap_or_default();
     let mut ast = Ast::new();
     let mut lap = Lap::new();
-    if parse_program(path, &src, &mut ast, stdlib_dirs) {
+    if crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs) {
         lap.mark("parse");
         crate::erase_proofs::erase_proofs(&mut ast, admit);
         if ast.diagnostics.is_empty() {
@@ -113,6 +138,10 @@ pub fn verify_source_typecheck(
 ) -> Result<bool, String> {
     let fm = split_frontmatter(src)
         .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    if fm.expect.as_deref() == Some("tool") {
+        // A tool case runs as its command says, in a full run alone.
+        return Ok(false);
+    }
     let mut ast = Ast::new();
     parse_program(path, src, &mut ast, stdlib_dirs);
 
@@ -369,6 +398,7 @@ pub fn run_typecheck_suite(
         total,
         rejected,
         executed: 0,
+        tools: 0,
         known,
     })
 }
@@ -390,6 +420,10 @@ pub fn verify_source_parse(
 ) -> Result<(), String> {
     let fm = split_frontmatter(src)
         .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
+    if fm.expect.as_deref() == Some("tool") {
+        // A tool case runs as its command says, in a full run alone.
+        return Ok(());
+    }
     let mut ast = Ast::new();
     parse_program(path, src, &mut ast, stdlib_dirs);
 
@@ -501,6 +535,7 @@ pub fn run_parse_suite(
         total,
         rejected,
         executed: 0,
+        tools: 0,
         known,
     })
 }

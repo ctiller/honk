@@ -39,6 +39,8 @@ pub struct SuiteStats {
     pub total: usize,
     pub rejected: usize,
     pub executed: usize,
+    /// Tool cases run (testing.md), those honk0 skips left out.
+    pub tools: usize,
     pub known: usize,
 }
 
