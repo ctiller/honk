@@ -602,7 +602,13 @@ fn local_positions(ast: &Ast, n: NodeId, out: &mut Locals) {
         }
         _ => {}
     }
-    let at = ast.nodes[n].line;
+    // A `let`'s names are bound after its initializer (`let depth =
+    // depth(1);` calls the function), so from its last position on.
+    let at = if matches!(ast.nodes[n].kind, NodeKind::VarDecl { .. }) {
+        last_position(ast, n)
+    } else {
+        ast.nodes[n].line
+    };
     for name in own {
         let e = out.entry(name).or_insert(at);
         if (at.line, at.col) < (e.line, e.col) {
@@ -610,6 +616,17 @@ fn local_positions(ast: &Ast, n: NodeId, out: &mut Locals) {
         }
     }
     children(ast, n, |c| local_positions(ast, c, out));
+}
+
+fn last_position(ast: &Ast, n: NodeId) -> crate::diag::Line {
+    let mut last = ast.nodes[n].line;
+    children(ast, n, |c| {
+        let l = last_position(ast, c);
+        if l.file_idx == last.file_idx && (l.line, l.col) > (last.line, last.col) {
+            last = l;
+        }
+    });
+    last
 }
 
 /// Whether `name` is bound in `locals` before position `at`.
