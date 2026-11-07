@@ -23,7 +23,8 @@ An acceptance case is a `.honk` file under `tests/` whose frontmatter
 links it to the specification sections it tests and states its oracle. Its
 keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 `"reject"`, `"helper"` for a module other cases import, which must parse, or
-`"tool"`, below), `command` and `files` (lists of strings), `stdin`,
+`"tool"`, below), `command`, `files`, `writes`, and `wrong_writes` (lists of
+strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
 `counterpart`, `phase`, `message` (strings), and `timeout` (`"short"`,
@@ -57,14 +58,15 @@ contracts.
 A tool case tests the tool interface ([tools §7](../design/07-tools.md)): a
 `.honk` file under `tests/tools/` with `expect: "tool"`, whose `command` (a
 list of strings) is the command line after the tool's name, `{case}`
-standing for the case file's name. Its optional `stdin` (a string) is the
-command's standard input, and `files` (a list of repository paths) are
-copied beside the case. The runner copies the case and its files into a
-fresh working directory, runs the command there with the compiler under
-test, and compares its standard output with `stdout` exactly, its standard
-error with `stderr` as above, and its status with `exit` (0 when absent);
-every tool case has a `wrong_` control. A runner skips a case whose
-command its compiler does not implement (tools §7.6).
+standing for the case file's name. Its optional `stdin` is the command's
+standard input, and `files` (repository paths) are copied beside the case.
+The runner copies the case and its files into a fresh working directory,
+runs the command there with the compiler under test, and compares its
+standard output with `stdout` exactly, its standard error with `stderr` as
+for other cases (below), its status with `exit` (0 when absent), and, when
+`writes` is given, the files new in the directory afterwards with `writes`
+exactly. Every tool case has a `wrong_` control. A runner skips a case
+whose command or options its compiler does not implement (tools §7.6).
 
 ## Growing the corpus and rebuilding
 
