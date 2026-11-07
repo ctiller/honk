@@ -432,8 +432,10 @@ impl<'a> TypeCheck<'a> {
                     } else {
                         links_root
                     };
-                    let fits = if dt_pool.is_some() {
-                        want.is_some() && links.exact() && have == want
+                    let fits = if let Some(p) = dt_pool {
+                        want.is_some()
+                            && links.exact()
+                            && (have == want || self.borrowed_pool_at(p, links_root))
                     } else {
                         let curdst = self.curdst.clone();
                         let fitnode = self.fitnode.unwrap_or(0);
