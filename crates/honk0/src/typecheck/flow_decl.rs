@@ -607,6 +607,9 @@ impl<'a> TypeCheck<'a> {
             *rhs = rhs_mut;
         }
         self.constslot = saved_constslot;
+        if arr.is_some() {
+            self.rhs_rebinds_target(lhs, rhs_mut);
+        }
         if arr.is_some() && !built.none() {
             let lhs_str = self.expr_str(lhs);
             self.check_grows_since(

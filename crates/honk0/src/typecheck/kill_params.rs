@@ -154,6 +154,54 @@ impl TypeCheck<'_> {
 }
 
 impl TypeCheck<'_> {
+    /// A whole assignment through reference `lhs` whose right-hand side
+    /// rebinds `lhs` (`r = { r .= excl b; [..] }`): the value may not access
+    /// the array or any reference to it, the one assigned through included
+    /// (§4.4).
+    pub fn rhs_rebinds_target(&mut self, lhs: NodeId, rhs: NodeId) {
+        let NodeKind::Ident { name, .. } = &self.ast.nodes[lhs].kind else {
+            return;
+        };
+        if !self.ast.nodes[lhs]
+            .expr_type
+            .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
+        {
+            return;
+        }
+        let (name, vd) = (name.clone(), self.ast.nodes[lhs].vdef);
+        fn find(ast: &Ast, n: NodeId, name: &str, vd: Option<VarDefId>) -> Option<NodeId> {
+            match &ast.nodes[n].kind {
+                NodeKind::FnDecl(_) | NodeKind::FunVal { .. } => return None,
+                NodeKind::Assign {
+                    op: crate::token::TType::DotAssign,
+                    lhs,
+                    ..
+                } if matches!(&ast.nodes[*lhs].kind, NodeKind::Ident { name: m, .. } if m == name)
+                    && (vd.is_none()
+                        || ast.nodes[*lhs].vdef.is_none()
+                        || ast.nodes[*lhs].vdef == vd) =>
+                {
+                    return Some(*lhs);
+                }
+                _ => {}
+            }
+            let mut found = None;
+            crate::clone::children(ast, n, |c| {
+                if found.is_none() {
+                    found = find(ast, c, name, vd);
+                }
+            });
+            found
+        }
+        if let Some(at) = find(self.ast, rhs, &name, vd) {
+            let line = self.ast.nodes[at].line;
+            self.error_line(
+                line,
+                format!("cannot use {name} in the value assigned to {name}: a whole assignment's value may not rebind the reference it is assigned through (§4.4)"),
+            );
+        }
+    }
+
     /// Where the stores behind parameter `v` (class `cr`) that may still
     /// be there begin: after each field of its pointee that can hold a view
     /// into `arr` was last emptied (`s.refs = []`), if every one was.
