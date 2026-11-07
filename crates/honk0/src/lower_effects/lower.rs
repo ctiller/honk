@@ -239,13 +239,18 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `name` is a local, parameter or generic here, not a function.
+    /// The locals of the function being walked (`owner`, a copy's own when
+    /// walking a copy, whose `ctx` may be its caller's) count as well as
+    /// those of `ctx`.
     fn is_local(&mut self, name: &str) -> bool {
-        let ctx = self.ctx;
+        let leaf = split_name(name, "").0;
         let ast = &*self.ast;
-        self.locals
-            .entry(ctx)
-            .or_insert_with(|| locals_of(ast, ctx))
-            .contains(split_name(name, "").0)
+        [self.ctx, self.owner].into_iter().any(|c| {
+            self.locals
+                .entry(c)
+                .or_insert_with(|| locals_of(ast, c))
+                .contains(leaf)
+        })
     }
 
     fn walk(&mut self, n: NodeId, env: &Env) {
