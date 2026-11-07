@@ -87,6 +87,7 @@ The base language reference:
 * [4.5 Fuzzing](04.5-fuzzing.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
+* [7. Tools](07-tools.md) (§7.1 Commands; §7.2 Diagnostics; §7.3 Exit status; §7.4 Language server; §7.5 Obligations; §7.6 `honk0`'s subset)
 
 ## errata
 
