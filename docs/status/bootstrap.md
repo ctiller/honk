@@ -58,9 +58,10 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   3,000 files of `tests/` and `stdlib/`, the lexer reports errors in 21, each
   a parse rejection matched at its line, column and message; the parser parses
   2,871 of the 2,872 other cases (not `excl &xs`, in
-  `tests/coverage/syn_excl_lend_reference.honk`) and matches 100 of the 128
-  parse rejections (the other 28 need checks honk0 makes after parsing, or
-  that honkc's parser does not make yet); and all 2,933 files of `tests/`,
+  `tests/coverage/syn_excl_lend_reference.honk`) and matches 95 of the 128
+  parse rejections (the other 33 need checks honk0 makes after parsing, or
+  that honkc's parser does not make yet, or honkc reports them at the token
+  after the construct rather than the one the message names); and all 2,933 files of `tests/`,
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
   identically. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
   fuzzers over 35 files, one by `fuzz(gen)` with its 2 generator demands

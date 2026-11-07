@@ -441,7 +441,13 @@ impl<'a> TypeCheck<'a> {
         if self.lacks_by_error(rt) {
             self.abandon();
         }
-        self.error(c, format!("unknown function or member: {d_name}"));
+        // At the member's name, where `a.m` ends.
+        let msg = format!("unknown function or member: {d_name}");
+        let at = self.ast.nodes[d].end;
+        if at.line > 0 {
+            self.error_line(at, msg);
+        }
+        self.error(c, msg)
     }
 
     pub fn ref_arg(&mut self, a: &mut NodeId, v: &mut Val) {

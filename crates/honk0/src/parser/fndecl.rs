@@ -554,7 +554,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.fail("atomic global declarations require an initializer (§11.1)");
             }
             if names.len() != 1 {
-                self.fail("global declarations declare a single name");
+                let at = names_at.get(1).copied().unwrap_or(line);
+                self.fail_at(at, "global declarations declare a single name");
             }
             if let Some(first_name) = names.first() {
                 self.check_not_redeclared(&ns, first_name, "global", line);

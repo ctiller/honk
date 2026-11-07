@@ -382,10 +382,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.expect_closing_angle();
             if src == ExpansionSource::Fields && types.len() != 1 {
-                self.fail("fields requires exactly one type");
+                self.fail_at(source_at, "fields requires exactly one type");
             }
             if src == ExpansionSource::Variants && types.len() != 1 {
-                self.fail("variants requires exactly one type");
+                self.fail_at(source_at, "variants requires exactly one type");
             }
             src
         };
