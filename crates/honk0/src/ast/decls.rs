@@ -179,6 +179,9 @@ pub struct SHandler {
     pub broken: bool,
     pub line: Line,
     pub end: Line,
+    /// Where the handler's name and its capability's are written.
+    pub name_at: Line,
+    pub effect_at: Line,
 }
 
 #[derive(Debug, Clone)]

@@ -206,6 +206,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
+        let name_at = self.loc();
         let (ns, name) = self.parse_qualified_name();
         // Language §11.1: a qualified name is used as written (`::X` names
         // the global namespace's X); an unqualified prelude name (`Check`,
@@ -269,6 +270,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             },
             line,
         );
+        self.ast.surface.with_name_at.insert(id, name_at);
         if let Some(g) = instance {
             self.ast.surface.with_instances.insert(id, g);
         }

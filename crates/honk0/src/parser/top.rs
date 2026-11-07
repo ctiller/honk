@@ -621,6 +621,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let first_type = self.ast.types.len();
         let line = default_at.unwrap_or_else(|| self.loc());
         self.advance();
+        let name_at = self.loc();
         let (ns, name) = self.parse_decl_name("handler declaration");
         self.check_not_redeclared(&ns, &name, "handler", line);
         let qname = Ast::qualified_name(&ns, &name);
@@ -638,6 +639,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.fail("expected 'for' in handler declaration");
         }
 
+        let effect_at = self.loc();
         let (eff_ns, eff_name) = self.parse_qualified_name();
         let (eff_leaf, eff_qns, _) = crate::ast::split_name(&eff_name, &eff_ns);
         let effect_name = Ast::qualified_name(eff_qns, eff_leaf);
@@ -676,6 +678,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             broken: false,
             line,
             end,
+            name_at,
+            effect_at,
         });
         self.ast.ns_mut(&ns).handler_map.insert(name, handler_id);
 

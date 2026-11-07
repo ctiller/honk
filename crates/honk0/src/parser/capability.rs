@@ -234,6 +234,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 broken: false,
                 line,
                 end,
+                name_at: line,
+                effect_at: line,
             });
             self.ast.ns_mut(&ns).handler_map.insert(hname, handler_id);
             let hn = self.ast.new_node(NodeKind::HandlerDecl(handler_id), line);
