@@ -51,13 +51,15 @@ pub fn check_completeness(ast: &mut Ast) -> bool {
         if hd.is_default || hd.broken {
             continue;
         }
-        let (name, cap, at) = (hd.name.clone(), hd.effect_name.clone(), hd.line);
+        let (name, cap) = (hd.name.clone(), hd.effect_name.clone());
         let Some(want) = members(ast, &cap) else {
             let msg = format!("handler {name} is for {cap}, which names no capability");
+            let at = ast.handlers[h].effect_at;
             return report(ast, at, msg);
         };
         if let Some(m) = missing(&want, &ast.handlers[h].members) {
             let msg = format!("handler {name} for {cap} does not implement {m}");
+            let at = ast.handlers[h].name_at;
             return report(ast, at, msg);
         }
     }
@@ -71,7 +73,13 @@ pub fn check_completeness(ast: &mut Ast) -> bool {
         else {
             continue;
         };
-        let at = ast.nodes[n].line;
+        // At the handler's or capability's name.
+        let at = ast
+            .surface
+            .with_name_at
+            .get(&n)
+            .copied()
+            .unwrap_or(ast.nodes[n].line);
         let name = handler_name.clone();
         if !is_inline {
             if super::rows::named_handler(ast, &name).is_some() {
@@ -92,10 +100,6 @@ pub fn check_completeness(ast: &mut Ast) -> bool {
             return report(ast, at, msg);
         };
         if let Some(m) = missing(&want, inline_members) {
-            let at = Line {
-                col: at.col + 5,
-                ..at
-            };
             let msg = format!("handler for {name} does not implement {m}");
             return report(ast, at, msg);
         }

@@ -35,8 +35,3 @@ its entry, and its review checks the fix.
   calling `fn pick(i: i64) -> i64 / {} { let a: i64[3] = [7, 8, 9]; a[i] }`
   leaves `Check` unhandled and is valid). The oracle still follows. Fix: add
   "other than `Check` and `Abort`" to the comment.
-* Rejection columns on a keyword, not the token their message names:
-  `tests/coverage/eff_with_capability_no_members.honk` (21:5 is `with`;
-  `Log` is 21:10), `eff_with_check_no_members` (19:5; `Check` is 19:10),
-  `eff_handler_for_no_capability` (15:1 is `handler`; `Nope` is 15:15), and
-  `eff_handler_named_incomplete` (21:1; `H` is 21:9).

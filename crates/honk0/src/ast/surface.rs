@@ -7,6 +7,8 @@ use super::{EffectRef, FnId, NodeId};
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
+    /// Where each `with` writes its handler's or capability's name.
+    pub with_name_at: HashMap<super::NodeId, super::Line>,
     /// The `str` calls that interpolated literals parse to.
     pub fliterals: HashSet<NodeId>,
     /// By the call's own position: where the interpolated literal of a
