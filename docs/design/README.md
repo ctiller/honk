@@ -80,7 +80,11 @@ The base language reference:
 * [3.5 Platform capabilities and `Foreign`](03.5-platform-effects.md)
 * [3.6 Entry points and defaults](03.6-entry-points.md)
 * [3.7 Capability instances and pools](03.7-capability-instances.md)
-* [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
+* [4. Proofs and the Lean kernel](04-proofs-and-lean-kernel.md) (§4.1 Surface proof language)
+* [4.2 Proof automation](04.2-proof-automation.md)
+* [4.3 DAG-shared proof artifact and Lean kernel checkers](04.3-proof-artifact.md)
+* [4.4 Validation demands and evidence hierarchy](04.4-demands-and-evidence.md)
+* [4.5 Fuzzing](04.5-fuzzing.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
 
