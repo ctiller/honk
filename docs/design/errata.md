@@ -10,9 +10,9 @@ its entry, and its review checks the fix.
 
 ## Cases
 
-* `tests/globals/global_init_effect_reject.honk`: its comment says an
-  initializer may call only functions whose row is empty, and its message
-  ("calls noisy, whose row is not empty") states that rule, which §11.1 no
-  longer makes. The rejection still follows: `Stdio` is not handled inside
-  the initializer. Fix: state the comment and message as an unhandled
-  capability.
+* `tests/globals/global_init_effect_reject.honk`: its comment says every
+  capability a function the initializer calls uses must be handled by a
+  `with` inside it, but §11.1 excepts `Check` and `Abort` (an initializer
+  calling `fn pick(i: i64) -> i64 / {} { let a: i64[3] = [7, 8, 9]; a[i] }`
+  leaves `Check` unhandled and is valid). The oracle still follows. Fix: add
+  "other than `Check` and `Abort`" to the comment.
