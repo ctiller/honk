@@ -26,17 +26,17 @@ its entry, and its review checks the fix.
 * Tools §7.1 `build foo` with no file `foo`: whether the default output
   equal to the input is a usage error (2) or an unreadable input (1) is not
   ordered.
+* Tools §7.6: "whose command or options fall outside this subset" leaves
+  open whether a command or option §7.1 never names (as in
+  `tests/tools/usage_error.honk` and `bad_option.honk`) falls outside it.
+  Fix: "whose command or options are §7.1's that this subset leaves out".
 
 ## Cases
 
-* `tests/globals/global_init_effect_reject.honk`: its comment says every
-  capability a function the initializer calls uses must be handled by a
-  `with` inside it, but §11.1 excepts `Check` and `Abort` (an initializer
-  calling `fn pick(i: i64) -> i64 / {} { let a: i64[3] = [7, 8, 9]; a[i] }`
-  leaves `Check` unhandled and is valid). The oracle still follows. Fix: add
-  "other than `Check` and `Abort`" to the comment.
-* `tests/coverage/cgn_eq_resizable_self.honk`: its comment concludes "a
-  resizable struct equals itself", which §4.5's `NaN != NaN` refutes in
-  general (with an `f64` member holding NaN, `x == x` is false). The oracle
-  holds, since this case's struct has no float member. Fix: "so this
-  resizable struct equals itself".
+* `tests/tools/check_accept.honk`: its comment says `check` "writes
+  nothing", but the case has no `writes` oracle (with `build` in place of
+  `check` it still passes). Fix: `writes: []` with a `wrong_writes`.
+* `tests/tools/check_reject_diagnostic.honk`: its comment claims the path
+  "as named on the command line", but stderr lines match as substrings, so
+  a `./`-prefixed path passes too. Fix: drop the claim, or a `wrong_stderr`
+  of `/check_reject_diagnostic.honk:`.
