@@ -33,6 +33,14 @@ Rust crates as appropriate):
   `bv_decide`) and DAG-shared Lean kernel proof export.
 * Self-hosted Lean kernel checker.
 
+### Admit mode
+
+`honk0` throws the proof language away (`erase_proofs`, §6.1). `honkc`'s admit
+mode (`--admit`) keeps it and treats every proof as `by sorry`: each `by
+{ ... }`, `assert P by`, `calc` step, and `fuzz` discharge is assumed, not
+checked, while contracts keep their meaning and are assumed wherever a proof
+would establish them (proofs §4).
+
 ### Demands and evidence
 
 Each `honkc` pass has a demand file (its structs, functions, and contracts;
