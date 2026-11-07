@@ -8,10 +8,10 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,691 suite roots (`tests/` + `stdlib/`) in ~6 s: 1,910
+* **`honk0 test`**: 2,691 suite roots (`tests/` + `stdlib/`) in ~6 s: 1,909
   rejection tests matched, 750 programs run through the embedded `libtcc` JIT,
-  every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
-  lists none), 100.0% passing.
+  every `spec` entry resolved; 1 known failure listed in
+  `tests/baseline/honk0.txt`, 100.0% passing.
 * **`honk0 test --native`**: the same result in ~14 s: each of the 750
   programs is emitted as C99 and compiled with the host `cc` instead of the JIT.
   The strict-C gate (`cargo test`) builds copies of four cases, kept in
