@@ -99,8 +99,9 @@ pub struct SAlias {
     pub name: String,
     pub ns: String,
     pub qname: String,
-    /// Only an instance's (`type Id<G: Pool> = u32 in G.nodes;`), which
-    /// honk0 specializes away before typechecking.
+    /// Plain type generics (`type B<T> = Box<T>;`), substituted at each use
+    /// while resolving, or an instance's (`type Id<G: Pool> = u32 in G.nodes;`),
+    /// which honk0 specializes away before typechecking.
     pub generics: Vec<GenericParam>,
     pub ty: TypeId,
     pub line: Line,
