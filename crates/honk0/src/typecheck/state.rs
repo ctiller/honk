@@ -526,6 +526,9 @@ pub struct TypeCheck<'a> {
     pub callresultdsts: Vec<Dest>,
     pub callforwarding: bool,
     pub callresulttype: Option<TypeId>,
+    /// Calls whose result type a generic's default chose (language §7.1),
+    /// which a sibling branch of known type may still place.
+    pub defaulted_calls: std::collections::HashSet<NodeId>,
     pub multidestnode: Option<NodeId>,
     pub multidests: Vec<Dest>,
     pub recordingrelative: bool,

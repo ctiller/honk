@@ -377,6 +377,7 @@ impl<'a> TypeCheck<'a> {
             callresultdsts: Vec::new(),
             callforwarding: false,
             callresulttype: None,
+            defaulted_calls: Default::default(),
             multidestnode: None,
             multidests: Vec::new(),
             recordingrelative: false,
