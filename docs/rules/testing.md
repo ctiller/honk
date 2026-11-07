@@ -58,15 +58,23 @@ contracts.
 A tool case tests the tool interface ([tools §7](../design/07-tools.md)): a
 `.honk` file under `tests/tools/` with `expect: "tool"`, whose `command` (a
 list of strings) is the command line after the tool's name, `{case}`
-standing for the case file's name. Its optional `stdin` is the command's
-standard input, and `files` (repository paths) are copied beside the case.
-The runner copies the case and its files into a fresh working directory,
-runs the command there with the compiler under test, and compares its
-standard output with `stdout` exactly, its standard error with `stderr` as
-for other cases (below), its status with `exit` (0 when absent), and, when
-`writes` is given, the files new in the directory afterwards with `writes`
-exactly. Every tool case has a `wrong_` control. A runner skips a case
-whose command or options its compiler does not implement (tools §7.6).
+standing for the case file's name. The runner copies the case, and each of
+its `files` (repository paths) under its file name, into a fresh working
+directory, and runs the command there with the compiler under test,
+`HONK_STDLIB` naming the repository's `stdlib/`, `stdin` (empty when
+absent) as standard input, and standard error not a terminal. It then
+compares:
+
+* standard output with `stdout`, exactly, when given;
+* standard error with `stderr`, as for other cases (below), when given;
+* the status with `exit` (0 when absent);
+* when `writes` is given, the names of the files new in the directory with
+  `writes`, as a set.
+
+Each comparison it makes has a `wrong_` control that must not match
+(`wrong_writes` fails to match when its set differs). Only `honk0` skips
+cases, those whose command or options tools §7.6 leaves out of its subset;
+`honkc` runs every tool case.
 
 ## Growing the corpus and rebuilding
 
