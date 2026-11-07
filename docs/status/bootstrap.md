@@ -39,13 +39,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   honkc/main.honk -o build/honkc0` (~7 s); `honk0 check honkc/main.honk`
   passes (~0.8 s). Of tools §7's interface it implements `help`, `--version`,
   `--message-format json`, `--color` (`auto` never colors), the diagnostic
-  forms and exit statuses, and `generate-fuzzers`, which writes a module per
-  namespace beside `fuzz_main.honk` rather than one file; `--stdlib` is
-  accepted and unused, and `check`, `build`, `run`, `test`, `obligations` and
-  `lsp` exit 101, not yet implemented. `lex`, `parse` and `dump` are its
-  debugging aids. Demands
-  in `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
-  `generate-fuzzers`. Over the 2,907 files of `tests/` and `stdlib/`, checked
+  forms and exit statuses, and `generate-fuzzers`, which writes one file
+  (`fuzz_main.honk` by default); `--stdlib` is accepted and unused, `check`,
+  `build`, `run`, `test` and `obligations` without `--admit` are usage errors,
+  and with it, like `lsp`, exit 101, not yet implemented. `lex`, `parse` and
+  `dump` are its debugging aids. Demands in `honkc/demand/` cover tokens,
+  the lexer, the AST, the parser and dump, and `generate-fuzzers`. Over the 2,907 files of `tests/` and `stdlib/`, checked
   against each file's frontmatter: `build/honkc0 lex` (~1.5 s) reports
   errors in exactly the 12 parse rejections whose diagnostic is a lexer's, each
   at their line, column and message; `build/honkc0 parse` parses the 2,805
