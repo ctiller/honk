@@ -93,6 +93,7 @@ pub fn build_file(
     stdlib_dirs: &[PathBuf],
     admit: bool,
     library: bool,
+    release: bool,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -124,6 +125,13 @@ pub fn build_file(
     let mut lap = crate::runner::Lap::new();
     let c_text = compile_ast_to_c(path, &src, &mut ast, library, true)?;
     lap.mark("codegen");
+    // A development build compiles with the embedded tcc (tcc_exe.rs);
+    // `--release` and libraries use the host compiler.
+    if !release && !library && crate::tcc_exe::available() {
+        crate::tcc_exe::build_exe(&c_text, &rt_obj, &exe_path)?;
+        lap.mark("tcc");
+        return Ok(exe_path);
+    }
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())

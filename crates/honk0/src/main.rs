@@ -23,6 +23,10 @@ enum Commands {
         /// Build as a library with honk_init / honk_exit entrypoints
         #[arg(long)]
         library: bool,
+        /// Compile the generated C with the host C compiler (-O1) instead of
+        /// the embedded tcc
+        #[arg(long)]
+        release: bool,
         /// Admit proof obligations without verifying them
         #[arg(long, default_value_t = true)]
         admit: bool,
@@ -115,12 +119,21 @@ fn main() -> ExitCode {
         Commands::Build {
             out,
             library,
+            release,
             admit,
             stdlib,
             file,
         } => {
             let dirs = stdlib_dirs(stdlib.as_deref(), exe_dir.as_deref());
-            match build_file(&file, out.as_deref(), &dirs, admit, library, &cache_dir) {
+            match build_file(
+                &file,
+                out.as_deref(),
+                &dirs,
+                admit,
+                library,
+                release,
+                &cache_dir,
+            ) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");

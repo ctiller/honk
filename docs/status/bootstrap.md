@@ -21,7 +21,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `parser`, `expansion_bind`, `resolve`, `erase_proofs`, `instances`,
   `lower_effects`, `typecheck`, `optimize`, `bce`, `codegen`, `runtime`,
   `toolchain`, `jit`, `runner`, `exec`), every file `<= 750 LOC`. CLI:
-  `version`, `check [--parse|--admit|--nomain]`, `build`, `run`,
+  `version`, `check [--parse|--admit|--nomain]`, `build [--release]` (the embedded
+  tcc on Linux; `--release` uses the host `cc -O1`), `run`,
   `test [--parse|--typecheck|--admit|--native]`. It implements the current
   specification as the suite exercises it (capabilities and instances,
   `program`, borrow rights, interpolated literals, constant and atomic

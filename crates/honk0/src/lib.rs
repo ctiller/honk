@@ -26,6 +26,7 @@ pub mod resolve;
 pub mod runner;
 pub mod runtime;
 pub mod spec_links;
+pub mod tcc_exe;
 pub mod token;
 pub mod toolchain;
 pub mod type_queries;
