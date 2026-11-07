@@ -352,7 +352,11 @@ impl<'a> TypeCheck<'a> {
                     self.abandon();
                 }
                 if idx < 0 {
-                    self.error(fi.val, format!("{what} has no field {}", fi.name));
+                    let msg = format!("{what} has no field {}", fi.name);
+                    match fi.name_at {
+                        Some(at) => self.error_line(at, msg),
+                        None => self.error(fi.val, msg),
+                    }
                 }
                 let uidx = idx as usize;
                 if got[uidx] {

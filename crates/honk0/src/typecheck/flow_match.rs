@@ -551,7 +551,10 @@ impl<'a> TypeCheck<'a> {
                 }
             } else {
                 let st_str = self.type_str(st);
-                self.error(m, format!("cannot match on a value of type {st_str}"));
+                self.error(
+                    scrutinee,
+                    format!("cannot match on a value of type {st_str}"),
+                );
             }
         }
 

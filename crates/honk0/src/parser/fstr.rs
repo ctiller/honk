@@ -39,6 +39,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             match b {
                 b'\\' if i + 1 < raw.len() => {
                     let e = raw[i + 1];
+                    // The escape's own column: the literal is on one line,
+                    // after `f"`.
+                    let at = Line {
+                        col: line.col + 2 + i,
+                        ..line
+                    };
                     i += 2;
                     text.push(match e {
                         b'n' => b'\n',
@@ -51,14 +57,14 @@ impl<'a, 'b> Parser<'a, 'b> {
                             match v {
                                 Some(v) => v,
                                 None => {
-                                    self.fail_at(line, "\\x escape requires two hex digits");
+                                    self.fail_at(at, "\\x escape requires two hex digits");
                                     0
                                 }
                             }
                         }
                         b'\\' | b'"' | b'\'' => e,
                         _ => {
-                            self.fail_at(line, format!("unknown escape sequence: \\{}", e as char));
+                            self.fail_at(at, format!("unknown escape sequence: \\{}", e as char));
                             e
                         }
                     });
@@ -80,7 +86,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 b'{' => {
                     self.fstr_text(std::mem::take(&mut text), line, &mut parts);
-                    let (e, end) = self.parse_fstr_expr(base + i + 1, tline, tstart, line);
+                    let hole = Line {
+                        col: line.col + 2 + i,
+                        ..line
+                    };
+                    let (e, end) = self.parse_fstr_expr(base + i + 1, tline, tstart, hole);
                     parts.push(e);
                     i = end.saturating_sub(base) + 1;
                 }
