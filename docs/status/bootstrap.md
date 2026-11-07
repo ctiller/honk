@@ -36,7 +36,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `errors_tc/`.
 * **`stdlib/`**: 21 `.honk` files, including the prelude, each `<= 750 LOC`.
 * **`honkc/`**: Honk sources, admit mode only, built by `honk0 build
-  honkc/main.honk -o build/honkc0` (~7 s); `honk0 check honkc/main.honk`
+  honkc/main.honk -o build/honkc0` (~1.2 s); `honk0 check honkc/main.honk`
   passes (~0.8 s). Of tools §7's interface it implements `help`, `--version`,
   `--message-format json`, `--color` (`auto` never colors), the diagnostic
   forms and exit statuses, and `generate-fuzzers`, which writes a module per
@@ -45,13 +45,15 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `lsp` exit 101, not yet implemented. `lex`, `parse` and `dump` are its
   debugging aids. Demands
   in `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
-  `generate-fuzzers`. Over the 2,907 files of `tests/` and `stdlib/`, checked
+  `generate-fuzzers`. Over the 2,950 files of `tests/` and `stdlib/`, checked
   against each file's frontmatter: `build/honkc0 lex` (~1.5 s) reports
   errors in exactly the 12 parse rejections whose diagnostic is a lexer's, each
-  at their line, column and message; `build/honkc0 parse` parses the 2,805
-  other cases and matches 79 of the 102 parse rejections (the other 23 need
-  checks honk0 makes after parsing). `build/honkc0 dump` output re-parses and
-  dumps identically for all 2,862 files of `tests/`, `stdlib/` and `honkc/`
+  at their line, column and message; `build/honkc0 parse` parses 2,846 of
+  the 2,847 other cases (not `excl &xs`, in
+  `tests/coverage/syn_excl_lend_reference.honk`) and matches 79 of the 103
+  parse rejections (the other 24 need checks honk0 makes after parsing, or
+  that honkc's parser does not make yet). `build/honkc0 dump` output re-parses and
+  dumps identically for all 2,904 files of `tests/`, `stdlib/` and `honkc/`
   that parse. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
   fuzzers over 34 files, one by `fuzz(gen)` with its 2 generator demands
   unproved; built (~9 s) and run with `all 20000`, all 12 pass (~4.5 s).
