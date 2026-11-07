@@ -32,11 +32,3 @@ its entry, and its review checks the fix.
   Fix: "whose command or options are §7.1's that this subset leaves out".
 
 ## Cases
-
-* `tests/tools/check_accept.honk`: its comment says `check` "writes
-  nothing", but the case has no `writes` oracle (with `build` in place of
-  `check` it still passes). Fix: `writes: []` with a `wrong_writes`.
-* `tests/tools/check_reject_diagnostic.honk`: its comment claims the path
-  "as named on the command line", but stderr lines match as substrings, so
-  a `./`-prefixed path passes too. Fix: drop the claim, or a `wrong_stderr`
-  of `/check_reject_diagnostic.honk:`.
