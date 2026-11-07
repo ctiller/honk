@@ -4,88 +4,6 @@ use crate::ast::*;
 use crate::clone::children;
 use crate::diag::Diagnostic;
 
-fn dump_assertion_expr(ast: &Ast, nid: NodeId) -> String {
-    let mut s = String::new();
-    if let NodeKind::Binary { op, lhs, rhs } = &ast.nodes[nid].kind {
-        crate::dump::dump_operand(ast, &mut s, *lhs, 0, false, false);
-        s.push(' ');
-        s.push_str(op.name());
-        s.push(' ');
-        crate::dump::dump_operand(ast, &mut s, *rhs, 0, false, false);
-    } else {
-        crate::dump::dump_node(ast, nid, &mut s, 0, false);
-    }
-    s
-}
-
-fn has_step_or_sorry(ast: &Ast, bb_id: NodeId) -> bool {
-    let mut to_visit = vec![bb_id];
-    while let Some(curr) = to_visit.pop() {
-        match &ast.nodes[curr].kind {
-            NodeKind::Call { callee, .. } => {
-                if let NodeKind::Ident { ref name, .. } = ast.nodes[*callee].kind
-                    && (name == "sorry" || name == "fuzz")
-                {
-                    return true;
-                }
-            }
-            NodeKind::AssertStmt { .. } | NodeKind::CalcStmt(_) | NodeKind::RevealStmt { .. } => {
-                return true;
-            }
-            _ => {}
-        }
-        children(ast, curr, |c| to_visit.push(c));
-    }
-    false
-}
-
-fn is_unproved_assertion(ast: &Ast, by_block: Option<NodeId>) -> bool {
-    let Some(bb_id) = by_block else {
-        return true;
-    };
-    match &ast.nodes[bb_id].kind {
-        NodeKind::Block { stmts, tail, .. } => {
-            if stmts.is_empty() && tail.is_none() {
-                return true;
-            }
-            !has_step_or_sorry(ast, bb_id)
-        }
-        _ => false,
-    }
-}
-
-fn check_by_block_tier(ast: &mut Ast, bb_id: NodeId, is_proven_only: bool, is_demand_decl: bool) {
-    let mut to_visit = vec![bb_id];
-    let mut bad = Vec::new();
-    while let Some(curr) = to_visit.pop() {
-        if let NodeKind::Call { callee, .. } = &ast.nodes[curr].kind
-            && let NodeKind::Ident { ref name, .. } = ast.nodes[*callee].kind
-        {
-            if name == "fuzz" && is_proven_only {
-                bad.push((curr, "verified(proven) forbids fuzz"));
-            } else if name == "sorry" && is_proven_only {
-                bad.push((curr, "verified(proven) forbids sorry"));
-            } else if name == "sorry" && is_demand_decl {
-                bad.push((curr, "demand cannot be discharged with sorry"));
-            }
-        }
-        children(ast, curr, |c| to_visit.push(c));
-    }
-    for (nid, msg) in bad {
-        let line = ast.nodes[nid].line;
-        let end = ast.nodes[nid].end;
-        ast.report(Diagnostic {
-            file_idx: line.file_idx,
-            line: line.line,
-            col: line.col,
-            end_line: end.line,
-            end_col: end.col,
-            message: msg.to_string(),
-            ..Default::default()
-        });
-    }
-}
-
 fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
     let mut cur = nid;
     loop {
@@ -301,71 +219,6 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
     }
 }
 
-fn check_unproved_assertions(ast: &mut Ast) {
-    let fn_len = ast.functions.len();
-    for f in 0..fn_len {
-        let is_proven_only = ast.functions[f]
-            .verified_props
-            .iter()
-            .any(|p| p == "proven");
-        let is_demand_decl = ast.functions[f].is_proof || ast.functions[f].is_demand;
-        if let Some(bb) = ast.functions[f].by_block {
-            check_by_block_tier(ast, bb, is_proven_only, is_demand_decl);
-        }
-        if let Some(body) = ast.functions[f].body {
-            let mut to_visit = vec![body];
-            let mut by_blocks = Vec::new();
-            while let Some(nid) = to_visit.pop() {
-                match ast.nodes[nid].kind {
-                    NodeKind::AssertStmt {
-                        by_block: Some(bb), ..
-                    }
-                    | NodeKind::ProofBy { by_block: bb, .. } => {
-                        by_blocks.push(bb);
-                    }
-                    _ => {}
-                }
-                children(ast, nid, |c| to_visit.push(c));
-            }
-            for bb in by_blocks {
-                check_by_block_tier(ast, bb, is_proven_only, is_demand_decl);
-            }
-        }
-
-        let is_verified = ast.functions[f].checkfree || !ast.functions[f].verified_props.is_empty();
-        if !is_verified || ast.functions[f].is_proof || ast.functions[f].is_spec {
-            continue;
-        }
-        let Some(body) = ast.functions[f].body else {
-            continue;
-        };
-        let mut unproved = Vec::new();
-        let mut to_visit = vec![body];
-        while let Some(nid) = to_visit.pop() {
-            if let NodeKind::AssertStmt { expr, by_block } = ast.nodes[nid].kind
-                && is_unproved_assertion(ast, by_block)
-            {
-                unproved.push((nid, expr));
-            }
-            children(ast, nid, |c| to_visit.push(c));
-        }
-        for (nid, expr) in unproved {
-            let dumped = dump_assertion_expr(ast, expr);
-            let line = ast.nodes[nid].line;
-            let end = ast.nodes[nid].end;
-            ast.report(Diagnostic {
-                file_idx: line.file_idx,
-                line: line.line,
-                col: line.col,
-                end_line: end.line,
-                end_col: end.col,
-                message: format!("failed to prove assertion: {}", dumped),
-                ..Default::default()
-            });
-        }
-    }
-}
-
 fn check_tracked_linear_obligations(ast: &mut Ast) {
     let tracked_struct_indices: HashSet<usize> = ast
         .structs
@@ -469,13 +322,10 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
     }
 }
 
-pub fn erase_proofs(ast: &mut Ast, admit: bool) {
+/// honk0 always runs as `--admit` (tools §7.6): every proof is assumed,
+/// so none is checked here.
+pub fn erase_proofs(ast: &mut Ast) {
     connect_demands_and_by_blocks(ast);
-    if !admit {
-        check_unproved_assertions(ast);
-        // (Before the members' contracts are erased.)
-        crate::lower_effects::check_resume_ensures_false(ast);
-    }
     check_tracked_linear_obligations(ast);
 
     let spec_field_names: HashSet<String> = ast

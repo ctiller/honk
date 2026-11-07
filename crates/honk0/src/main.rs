@@ -106,12 +106,9 @@ fn test(root: &Path, dirs: &[PathBuf], parse: bool, typecheck: bool, native: boo
     let (name, res) = if parse {
         ("honk0 test --parse", run_parse_suite(root, dirs))
     } else if typecheck {
-        (
-            "honk0 test --typecheck",
-            run_typecheck_suite(root, dirs, true),
-        )
+        ("honk0 test --typecheck", run_typecheck_suite(root, dirs))
     } else {
-        ("honk0 test", run_full_suite(root, dirs, true, native))
+        ("honk0 test", run_full_suite(root, dirs, native))
     };
     match res {
         Ok(st) => {
@@ -231,6 +228,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cli = Cli::parse();
+    let _ = cli.admit; // accepted as written; honk0 always admits (stages §6.2)
     // A panic is an internal compiler error: `internal error: <message>` and
     // status 101 (tools §7.3), never a bare panic trace. The hook only
     // records where it happened; the test runner catches its own cases'.

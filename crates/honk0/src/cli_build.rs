@@ -134,7 +134,7 @@ pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> 
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
     let lib = opts.lib || opts.header.is_some();
-    let (_, mut ast) = check_file(path, stdlib_dirs, true, lib, lib)?;
+    let (_, mut ast) = check_file(path, stdlib_dirs, lib, lib)?;
     for w in warning_lines(&ast) {
         eprintln!("{w}");
     }
@@ -189,7 +189,7 @@ fn status_code(status: std::process::ExitStatus) -> i32 {
 pub fn run_file(path: &Path, args: &[String], stdlib_dirs: &[PathBuf]) -> Result<i32, String> {
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
-    let (_, mut ast) = check_file(path, stdlib_dirs, true, false, false)?;
+    let (_, mut ast) = check_file(path, stdlib_dirs, false, false)?;
     for w in warning_lines(&ast) {
         eprintln!("{w}");
     }

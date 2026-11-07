@@ -97,7 +97,6 @@ fn verify_roundtrip_and_compile_dump(
     dumped: &str,
     fm: &Frontmatter,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
     run_dump: bool,
 ) -> Result<Option<ExecJob>, String> {
     let mut again = Ast::new();
@@ -119,7 +118,7 @@ fn verify_roundtrip_and_compile_dump(
     if !run_dump {
         return Ok(None);
     }
-    crate::erase_proofs::erase_proofs(&mut again, admit);
+    crate::erase_proofs::erase_proofs(&mut again);
     if again.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut again);
     }
@@ -157,7 +156,6 @@ fn check_file_for_suite(
     path: &Path,
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
 ) -> Result<(bool, Vec<ExecJob>), String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let fm = split_frontmatter(&src)
@@ -166,13 +164,13 @@ fn check_file_for_suite(
     let is_dump_runtime = src.contains("\n// dump-runtime") || src.starts_with("// dump-runtime");
 
     if !fm.present || fm.expect.as_deref() != Some("ok") || is_parse_only {
-        let is_reject = verify_source_typecheck(path, &src, repo_root, stdlib_dirs, admit)?;
+        let is_reject = verify_source_typecheck(path, &src, repo_root, stdlib_dirs)?;
         if is_parse_only && fm.expect.as_deref() == Some("ok") {
             let mut ast = Ast::new();
             parse_program(path, &src, &mut ast, stdlib_dirs);
             let mut dumped = String::new();
             dump_ast(&ast, &mut dumped);
-            verify_roundtrip_and_compile_dump(path, &src, &dumped, &fm, stdlib_dirs, admit, false)?;
+            verify_roundtrip_and_compile_dump(path, &src, &dumped, &fm, stdlib_dirs, false)?;
         }
         return Ok((is_reject, Vec::new()));
     }
@@ -193,7 +191,7 @@ fn check_file_for_suite(
     if is_dump_runtime {
         dump_ast(&ast, &mut dumped);
     }
-    crate::erase_proofs::erase_proofs(&mut ast, admit);
+    crate::erase_proofs::erase_proofs(&mut ast);
     if ast.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut ast);
     }
@@ -239,7 +237,7 @@ fn check_file_for_suite(
     }];
     if is_dump_runtime
         && let Some(dump_job) =
-            verify_roundtrip_and_compile_dump(path, &src, &dumped, &fm, stdlib_dirs, admit, true)?
+            verify_roundtrip_and_compile_dump(path, &src, &dumped, &fm, stdlib_dirs, true)?
     {
         jobs.push(dump_job);
     }
@@ -381,7 +379,6 @@ fn execute_chunk(
 pub fn run_full_suite(
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
     native: bool,
 ) -> Result<SuiteStats, Vec<String>> {
     let files = collect_suite_files(repo_root);
@@ -390,7 +387,7 @@ pub fn run_full_suite(
         .par_iter()
         .map(|path| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                check_file_for_suite(path, repo_root, stdlib_dirs, admit)
+                check_file_for_suite(path, repo_root, stdlib_dirs)
             }));
             match res {
                 Ok(r) => r,

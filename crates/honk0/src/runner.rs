@@ -65,12 +65,11 @@ pub fn check_files_parse(
 pub fn check_file(
     path: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
     library: bool,
     nomain: bool,
 ) -> Result<(Frontmatter, Ast), String> {
     let files = [path.to_path_buf()];
-    check_files(&files, stdlib_dirs, admit, library, nomain)
+    check_files(&files, stdlib_dirs, library, nomain)
 }
 
 /// Checks the files of one command line as one program: the first names
@@ -78,7 +77,6 @@ pub fn check_file(
 pub fn check_files(
     files: &[PathBuf],
     stdlib_dirs: &[PathBuf],
-    admit: bool,
     library: bool,
     nomain: bool,
 ) -> Result<(Frontmatter, Ast), String> {
@@ -91,7 +89,7 @@ pub fn check_files(
     let mut lap = Lap::new();
     if crate::loader::parse_program_files(path, &src, extras, &mut ast, stdlib_dirs) {
         lap.mark("parse");
-        crate::erase_proofs::erase_proofs(&mut ast, admit);
+        crate::erase_proofs::erase_proofs(&mut ast);
         if ast.diagnostics.is_empty() {
             crate::lower_effects::lower_effects(&mut ast);
         }
@@ -123,10 +121,9 @@ pub fn verify_test_file_typecheck(
     path: &Path,
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
 ) -> Result<bool, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    verify_source_typecheck(path, &src, repo_root, stdlib_dirs, admit)
+    verify_source_typecheck(path, &src, repo_root, stdlib_dirs)
 }
 
 pub fn verify_source_typecheck(
@@ -134,7 +131,6 @@ pub fn verify_source_typecheck(
     src: &str,
     _repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
 ) -> Result<bool, String> {
     let fm = split_frontmatter(src)
         .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
@@ -226,7 +222,7 @@ pub fn verify_source_typecheck(
     }
 
     let is_stdlib = !fm.present;
-    crate::erase_proofs::erase_proofs(&mut ast, admit);
+    crate::erase_proofs::erase_proofs(&mut ast);
     if ast.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut ast);
     }
@@ -257,7 +253,7 @@ pub fn verify_source_typecheck(
         crate::global_eval::eval_global_initializers(path, src, &mut ast);
     }
     if expect == Some("reject") && (phase == Some("typecheck") || phase == Some("proof")) {
-        if phase == Some("proof") && admit {
+        if phase == Some("proof") {
             return Ok(false);
         }
         let msg = fm.message.as_deref().unwrap_or("");
@@ -384,13 +380,12 @@ fn tally(
 pub fn run_typecheck_suite(
     repo_root: &Path,
     stdlib_dirs: &[PathBuf],
-    admit: bool,
 ) -> Result<SuiteStats, Vec<String>> {
     let files = collect_suite_files(repo_root);
     let (baseline, mut failures) = load_rules(repo_root, false, &files)?;
     let results: Vec<Result<bool, String>> = files
         .par_iter()
-        .map(|path| verify_test_file_typecheck(path, repo_root, stdlib_dirs, admit))
+        .map(|path| verify_test_file_typecheck(path, repo_root, stdlib_dirs))
         .collect();
     let (total, rejected) = tally(&files, results, &mut failures);
     let known = baseline.settle(failures, false)?;

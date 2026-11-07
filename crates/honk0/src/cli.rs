@@ -171,7 +171,7 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
     let res = if parse_only {
         crate::runner::check_files_parse(files, stdlib_dirs)
     } else {
-        crate::runner::check_files(files, stdlib_dirs, true, false, true)
+        crate::runner::check_files(files, stdlib_dirs, false, true)
     };
     match res {
         Ok((_, ast)) => {
