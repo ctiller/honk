@@ -8,8 +8,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,690 suite roots (`tests/` + `stdlib/`) in ~2 s: 24
-  rejection tests matched, no programs run, every `spec` entry resolved; 2,635
+* **`honk0 test`**: 2,691 suite roots (`tests/` + `stdlib/`) in ~2 s: 24
+  rejection tests matched, no programs run, every `spec` entry resolved; 2,636
   known failures listed in `tests/baseline/honk0.txt`, 2.0% passing. `tests/`
   is written to the current specification (capabilities, `program`,
   interpolated literals, constant and atomic globals), which honk0 does not
@@ -33,7 +33,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   proof obligations without checking them.
   Its other gaps found so far are cases its baseline lists.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,674 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,675 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `programs/`, `globals/`, `proofs/`, `errors/`, and
   `errors_tc/`.
