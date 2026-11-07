@@ -34,7 +34,7 @@ context, so every member call lowers AST-to-AST into core constructs:
 * **`fn` members and resuming exits** (`resume v`, or `become` of a call)
   lower to direct calls to nested functions.
 * **Unwinding exits** (`unwind v`, and `return ... from`, which is sugar for
-  one) lower to lexically targeted non-local exits, running pending `defer`
+  one) lower to non-local exits to their region or target, running pending `defer`
   blocks.
 * **No suspending operations**: no surface form keeps an operation's
   continuation past its body.

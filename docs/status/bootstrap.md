@@ -28,8 +28,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   implements the platform effects, `Foreign`, `Thread`, and default handlers
   from `stdlib/prelude.honk`; no running case calls the real `Process::run`
   (only a fake handler), and its Windows path has not been compiled. It admits
-  proof obligations without checking them. Suspending handlers are deferred in
-  the design (effects §3.2).
+  proof obligations without checking them.
   Its other gaps found so far are cases its baseline lists.
 * **`crates/lean-kernel`**: `Level` enum only.
 * **`tests/`**: 2,682 `.honk` files across `syntax/`, `typing/`, `lifetimes/`,
