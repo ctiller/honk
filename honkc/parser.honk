@@ -1,10 +1,398 @@
-// The parser (demand/parser.honk): stub.
+// The parser (demand/parser.honk): entry, state and token helpers. It
+// follows honk0's parser (crates/honk0/src/parser) and accepts the same
+// language; the first diagnostic aborts the parse. The rest is in
+// parse_types, parse_expr, parse_primary, parse_stmt, parse_top and
+// parse_fn.
 namespace parse;
 import .demand.parser;
 import .ast;
+import .token;
+import .lexer;
+import .parse_types;
+import .parse_expr;
+import .parse_primary;
+import .parse_stmt;
+import .parse_top;
+import .parse_fn;
+import .parse_decls;
+
+// Parser state. `i` is the current token and is never an Error token
+// (lexer errors are reported through `first_err`); `pe` is where the token
+// before it ended. `half` is the token whose first `>` a `>>` has closed.
+// `tent` counts the speculative parses in progress: a failure inside one
+// parks the cursor on Eof and sets `failed` instead of aborting.
+struct Parser {
+    src: const u8[:],
+    i: i64 = 0,
+    pe: i64 = 0,
+    half: i64 = -1,
+    eofi: i64 = 0,
+    first_err: i64 = -1,
+    tent: i64 = 0,
+    failed: bool = false,
+    in_cond: bool = false,
+    stmt_level: bool = false,
+    stmt_ended: bool = false,
+    no_exit: bool = false,
+    exit_pos: i64 = -1,
+    exit_resume: bool = false,
+    varmode_off: bool = false,
+}
+
+// --- tokens ------------------------------------------------------------------
+
+fn p_kind(a: ast::Ast&, p: Parser&) -> tok::Kind {
+    if p.half == p.i { return tok::Kind.Gt; }
+    return a.toks[p.i].kind;
+}
+
+fn p_pos(a: ast::Ast&, p: Parser&) -> i64 { return a.toks[p.i].pos; }
+
+// The token after the current one, skipping Error tokens.
+fn p_nx(a: ast::Ast&, p: Parser&) -> i64 {
+    if a.toks[p.i].kind == tok::Kind.Eof { return p.i; }
+    var j = p.i + 1;
+    while a.toks[j].kind == tok::Kind.Error { j++; }
+    return j;
+}
+
+fn p_nkind(a: ast::Ast&, p: Parser&) -> tok::Kind { return a.toks[p_nx(a, p)].kind; }
+
+fn p_n2kind(a: ast::Ast&, p: Parser&) -> tok::Kind {
+    let j = p_nx(a, p);
+    if a.toks[j].kind == tok::Kind.Eof { return tok::Kind.Eof; }
+    var k = j + 1;
+    while a.toks[k].kind == tok::Kind.Error { k++; }
+    return a.toks[k].kind;
+}
+
+fn p_adv(a: ast::Ast&, p: Parser&) {
+    if a.toks[p.i].kind == tok::Kind.Eof { return; }
+    p.pe = a.toks[p.i].end;
+    p.half = -1;
+    p.i = p_nx(a, p);
+}
+
+fn p_is(a: ast::Ast&, p: Parser&, w: const u8[:]) -> bool {
+    if a.toks[p.i].kind != tok::Kind.Ident { return false; }
+    return ast::text(a, p.src, p.i) == w;
+}
+
+fn p_nis(a: ast::Ast&, p: Parser&, w: const u8[:]) -> bool {
+    let j = p_nx(a, p);
+    if a.toks[j].kind != tok::Kind.Ident { return false; }
+    return ast::text(a, p.src, j) == w;
+}
+
+fn p_tok_is(a: ast::Ast&, p: Parser&, t: i64, w: const u8[:]) -> bool {
+    if a.toks[t].kind != tok::Kind.Ident { return false; }
+    return ast::text(a, p.src, t) == w;
+}
+
+fn p_is_prim(k: tok::Kind) -> bool {
+    match k {
+        TBool, TVarint, TI8, TI16, TI32, TI64, TU8, TU16, TU32, TU64, TF32, TF64 => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Whether the identifier text is one of the reserved words honk0 refuses
+// as a name.
+fn p_reserved(w: const u8[:]) -> bool {
+    return w == "excl" || w == "resume" || w == "unwind" || w == "become";
+}
+
+fn p_empty() -> ast::List { return ast::List { first: 0, n: 0 }; }
+fn p_noname() -> ast::QName { return ast::QName { tok: -1, parts: 0, global: false }; }
+
+// Node and type constructors ending at the previous token.
+fn mk(a: ast::Ast&, p: Parser&, e: ast::Expr, pos: i64) -> i64 { return ast::node(a, e, pos, p.pe); }
+fn mk_t(a: ast::Ast&, p: Parser&, t: ast::Type, pos: i64) -> i64 { return ast::type_node(a, t, pos); }
+fn mk_d(a: ast::Ast&, p: Parser&, d: ast::Decl, is_pub: bool, pos: i64) -> i64 { return ast::decl(a, d, is_pub, pos, p.pe); }
+
+// --- failing -------------------------------------------------------------------
+
+// Reports the first lexer error as the diagnostic.
+fn lex_error(a: ast::Ast&, p: Parser&) {
+    let t = a.toks[p.first_err];
+    var buf: u8[>..] = [];
+    lex::message(p.src, t, buf);
+    ast::diag(a, t.pos, buf);
+}
+
+// Fails at pos. Inside a speculative parse it parks the cursor on Eof and
+// returns -1; otherwise it records the diagnostic (a lexer error that
+// honk0's lexer would already have reported comes first) and ends the
+// parse.
+fn fail_at(a: ast::Ast&, p: Parser&, pos: i64, msg: const u8[:]) -> i64 {
+    if p.tent > 0 {
+        p.failed = true;
+        p.i = p.eofi;
+        p.half = -1;
+        return -1;
+    }
+    if p.first_err >= 0 && p.first_err < p_nx(a, p) {
+        lex_error(a, p);
+    } else {
+        ast::diag(a, pos, msg);
+    }
+    return -1 from parse_file;
+}
+
+fn fail(a: ast::Ast&, p: Parser&, msg: const u8[:]) -> i64 { return fail_at(a, p, p_pos(a, p), msg); }
+
+// How honk0 shows the current token in a message.
+fn tok_str(a: ast::Ast&, p: Parser&, out: u8[>..]&) {
+    let k = p_kind(a, p);
+    if k == tok::Kind.Ident || k == tok::Kind.IntLit || k == tok::Kind.FltLit || k == tok::Kind.CharLit {
+        out.append(ast::text(a, p.src, p.i));
+    } else {
+        out.append(tok::name(k));
+    }
+}
+
+// `<head>, found '<token>'` at the current token.
+fn fail_found(a: ast::Ast&, p: Parser&, head: const u8[:]) -> i64 {
+    if p.tent > 0 { return fail_at(a, p, 0, ""); }
+    var buf: u8[>..] = [];
+    buf.append(head);
+    buf.append(", found '");
+    tok_str(a, p, buf);
+    buf.push('\'');
+    return fail_at(a, p, p_pos(a, p), buf);
+}
+
+fn expect(a: ast::Ast&, p: Parser&, k: tok::Kind) {
+    if p_kind(a, p) == k { p_adv(a, p); return; }
+    if p.tent > 0 { fail_at(a, p, 0, ""); return; }
+    var buf: u8[>..] = [];
+    format(buf, f"expected '{tok::name(k)}'");
+    fail_found(a, p, buf);
+}
+
+fn expect_ctx(a: ast::Ast&, p: Parser&, k: tok::Kind, ctx: const u8[:]) {
+    if p_kind(a, p) == k { p_adv(a, p); return; }
+    if p.tent > 0 { fail_at(a, p, 0, ""); return; }
+    var buf: u8[>..] = [];
+    format(buf, f"expected '{tok::name(k)}' in {ctx}");
+    fail_found(a, p, buf);
+}
+
+// `>`, or the first half of a `>>`.
+fn expect_closing_angle(a: ast::Ast&, p: Parser&) {
+    if p.half != p.i && a.toks[p.i].kind == tok::Kind.Shr {
+        p.half = p.i;
+    } else if p_kind(a, p) == tok::Kind.Gt {
+        p_adv(a, p);
+    } else {
+        fail_found(a, p, "expected '>'");
+    }
+}
+
+// An identifier token's index; ctx may be empty.
+fn expect_ident_ctx(a: ast::Ast&, p: Parser&, ctx: const u8[:]) -> i64 {
+    if a.toks[p.i].kind == tok::Kind.Ident {
+        let t = p.i;
+        if p_reserved(ast::text(a, p.src, t)) {
+            if p.tent > 0 { return fail_at(a, p, 0, ""); }
+            var buf: u8[>..] = [];
+            format(buf, f"expected identifier, found '{ast::text(a, p.src, t)}'");
+            return fail_at(a, p, p_pos(a, p), buf);
+        }
+        p_adv(a, p);
+        return t;
+    }
+    if p.tent > 0 { return fail_at(a, p, 0, ""); }
+    if ctx.len == 0 { return fail_found(a, p, "expected identifier"); }
+    var buf: u8[>..] = [];
+    format(buf, f"expected identifier in {ctx}");
+    return fail_found(a, p, buf);
+}
+
+// The last name token of a qualified name.
+fn q_last(q: ast::QName) -> i64 { return q.tok + 2 * (q.parts - 1); }
+
+// A name token's text.
+fn p_ttext(a: ast::Ast&, p: Parser&, t: i64) -> const u8[:] { return ast::text(a, p.src, t); }
+
+// Appends the text of src[a..b] to out.
+fn p_range(a: ast::Ast&, p: Parser&, from: i64, to: i64) -> const u8[:] { return p.src[from..to]; }
+
+// --- names ----------------------------------------------------------------------
+
+// `a`, `ns::a`, `::a`, `::A::b`: first is the context for the first
+// identifier. With push, each identifier token also goes onto scratch.
+fn parse_qname_x(a: ast::Ast&, p: Parser&, first: const u8[:], push: bool) -> ast::QName {
+    var q = ast::QName { tok: p.i, parts: 1, global: false };
+    if p_kind(a, p) == tok::Kind.ColonColon {
+        p_adv(a, p);
+        q.global = true;
+        q.tok = p.i;
+        let t = expect_ident_ctx(a, p, "qualified name");
+        if push { a.scratch.push(t); }
+        while p_kind(a, p) == tok::Kind.ColonColon && p_nkind(a, p) == tok::Kind.Ident {
+            p_adv(a, p);
+            let u = expect_ident_ctx(a, p, "qualified name");
+            if push { a.scratch.push(u); }
+            q.parts++;
+        }
+        return q;
+    }
+    let t = expect_ident_ctx(a, p, first);
+    if push { a.scratch.push(t); }
+    while p_kind(a, p) == tok::Kind.ColonColon {
+        p_adv(a, p);
+        let u = expect_ident_ctx(a, p, "qualified name");
+        if push { a.scratch.push(u); }
+        q.parts++;
+    }
+    return q;
+}
+
+fn parse_qname(a: ast::Ast&, p: Parser&) -> ast::QName { return parse_qname_x(a, p, "name", false); }
+
+// A declared name: `a`, `ns::a`, `::a`, all in context what.
+fn parse_decl_name(a: ast::Ast&, p: Parser&, what: const u8[:]) -> ast::QName {
+    var q = ast::QName { tok: p.i, parts: 1, global: false };
+    if p_kind(a, p) == tok::Kind.ColonColon {
+        p_adv(a, p);
+        q.global = true;
+        q.tok = p.i;
+        expect_ident_ctx(a, p, what);
+        return q;
+    }
+    expect_ident_ctx(a, p, what);
+    while p_kind(a, p) == tok::Kind.ColonColon {
+        p_adv(a, p);
+        expect_ident_ctx(a, p, what);
+        q.parts++;
+    }
+    return q;
+}
+
+// A pool or bound name, `a::b.c`: its identifier tokens as a list.
+fn parse_storage_name(a: ast::Ast&, p: Parser&, ctx: const u8[:]) -> ast::List {
+    let mark = a.scratch.len;
+    parse_qname_x(a, p, "name", true);
+    while p_kind(a, p) == tok::Kind.Dot {
+        p_adv(a, p);
+        let t = expect_ident_ctx(a, p, ctx);
+        a.scratch.push(t);
+    }
+    let l = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l;
+}
+
+// --- speculation ------------------------------------------------------------------
+
+struct Save { i: i64, pe: i64, half: i64, in_cond: bool, stmt_level: bool, stmt_ended: bool }
+
+fn p_save(p: Parser&) -> Save {
+    return Save { i: p.i, pe: p.pe, half: p.half,
+                  in_cond: p.in_cond, stmt_level: p.stmt_level, stmt_ended: p.stmt_ended };
+}
+
+fn p_restore(p: Parser&, s: Save) {
+    p.i = s.i;
+    p.pe = s.pe;
+    p.half = s.half;
+    p.in_cond = s.in_cond;
+    p.stmt_level = s.stmt_level;
+    p.stmt_ended = s.stmt_ended;
+}
+
+fn p_spec_begin(p: Parser&) -> Save {
+    p.tent++;
+    return p_save(p);
+}
+
+// Ends a speculative parse: true if it did not fail. A failed one is
+// undone, except for scratch: the caller shrinks it to its own mark.
+fn p_spec_end(p: Parser&, s: Save) -> bool {
+    p.tent--;
+    if p.failed {
+        p.failed = false;
+        p_restore(p, s);
+        return false;
+    }
+    return true;
+}
+
+// --- entry ----------------------------------------------------------------------------
+
+fn starts(s: const u8[:], at: i64, lit: const u8[:]) -> bool {
+    return at + lit.len <= s.len && s[at..at + lit.len] == lit;
+}
+
+// Where the module text starts: after the frontmatter block (§2.1), if
+// there is one; -1 and a diagnostic if it is not closed.
+fn frontmatter_end(a: ast::Ast&, src: const u8[:], start: i64) -> i64 {
+    var bom = 0;
+    if starts(src, start, "\xEF\xBB\xBF") { bom = 3; }
+    let at = start + bom;
+    var open = 0;
+    if starts(src, at, "---\r\n") { open = 5; }
+    else if starts(src, at, "---\n") { open = 4; }
+    else { return start; }
+    let rest = src[at + open..];
+    let n = rest.len;
+    var i = 0;
+    var close_end = -1;
+    if starts(rest, 0, "---\r\n") { close_end = 5; }
+    else if starts(rest, 0, "---\n") { close_end = 4; }
+    else if rest == "---" { close_end = 3; }
+    else {
+        while i < n && close_end < 0 {
+            if starts(rest, i, "\"\"\"") {
+                i += 3;
+                while i + 2 < n && !starts(rest, i, "\"\"\"") { i++; }
+                if i + 2 < n { i += 3; }
+            } else if rest[i] == '"' {
+                i++;
+                while i < n && rest[i] != '"' && rest[i] != '\n' {
+                    if rest[i] == '\\' && i + 1 < n { i += 2; } else { i++; }
+                }
+                if i < n && rest[i] == '"' { i++; }
+            } else if rest[i] == '\n' {
+                let after = i + 1;
+                if starts(rest, after, "---") {
+                    let ad = after + 3;
+                    if ad == n { close_end = ad; }
+                    else if starts(rest, ad, "\r\n") { close_end = ad + 2; }
+                    else if starts(rest, ad, "\n") { close_end = ad + 1; }
+                }
+                i++;
+            } else {
+                i++;
+            }
+        }
+    }
+    if close_end < 0 {
+        ast::diag(a, start, "unclosed frontmatter block: missing closing ---");
+        return -1;
+    }
+    return at + open + close_end;
+}
 
 fn parse_file(a: ast::Ast&, src: const u8[:], start: i64) -> i64 {
-    lex::lex(src, start, a.toks);
-    ast::diag(a, start, "parser not implemented");
-    return -1;
+    let body = frontmatter_end(a, src, start);
+    if body < 0 { return -1; }
+    let tok0 = a.toks.len;
+    lex::lex(src, body, a.toks);
+    var p = Parser { src: src };
+    var j = tok0;
+    var first_err = -1;
+    while a.toks[j].kind != tok::Kind.Eof {
+        if a.toks[j].kind == tok::Kind.Error && first_err < 0 { first_err = j; }
+        j++;
+    }
+    p.eofi = j;
+    p.first_err = first_err;
+    p.i = tok0;
+    while a.toks[p.i].kind == tok::Kind.Error { p.i++; }
+    let ns, decls = parse_top(a, p);
+    if p.first_err >= 0 { lex_error(a, p); return -1; }
+    a.modules.push(ast::Module { start: body, end: src.len, ns: ns, decls: decls });
+    return a.modules.len - 1;
 }
