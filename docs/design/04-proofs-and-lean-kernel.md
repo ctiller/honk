@@ -42,8 +42,9 @@ before code emission):
     assignment or `by` block.
 * **Quantifiers**: `forall x: T, y: U, P` and `exists x: T, P` are boolean
   spec expressions (in `spec fn`s, contracts, and proofs), whose body `P`
-  extends as far as it can. A `by` block proves an `exists` goal with `use
-  e;`, which leaves `P` to prove with `e` for the bound name.
+  extends as far as it can. A `by` block proves an `exists` goal with the
+  statement `use e;`, which leaves `P` to prove with `e` for the bound name;
+  outside a `by` block `use` is an ordinary name (language §14.1).
 * **Proof statements and blocks**:
   * `assert P;`, `assert P by { ... };`, and
     `calc { a == b by { ... }; <= c by { ... }; }`.
