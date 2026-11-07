@@ -428,9 +428,8 @@ pub fn run_full_suite(
             Err(e) => failures.push(Failure::new(path, e)),
         }
     }
-    if baseline.has_unlisted(&failures) {
-        return Err(baseline.settle(failures, false).err().unwrap_or_default());
-    }
+    // Every failure is reported: the programs and tool cases still run when
+    // a case failed its checks (a program that failed them has no job).
 
     // Absolute, since programs run in a directory of their own.
     let abs_root = std::path::absolute(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());

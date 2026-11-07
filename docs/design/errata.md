@@ -36,19 +36,6 @@ its entry, and its review checks the fix.
   there and expect ok. Fix: let the body hold `matchitem`s.
 
 ## Cases
-
-* `tests/coverage/eff_member_call_shadow.honk`: its stdout cannot show that
-  `::Core::syms()` and `/ { ::Core }` name the global `Core`: a compiler
-  reading every `::Core` as `core::Core` also prints "7 5", and its
-  `wrong_stdout` "5 7" is reached by neither misreading. Fix: install both
-  handlers around each call (`with core::Core {7} { with ::Core {5} { ... }
-  }`), so the misreading prints "5 5".
-* `tests/coverage/tce_size_global_method.honk`: `G` is `i64[3]`, which has no
-  `.push` (§3.3), so a conforming compiler may report the missing member
-  instead of the case's message. Fix: name a value `G` has that §3.3 does
-  not count as constant.
-* `tests/coverage/tcf_branch_adaptable_lets.honk`: it quotes §6.4 rule 1
-  (floats adapt to `f32` when paired with `f32` branches), but neither branch
-  is `f32`; its acceptance rests only on a branch tail being a use (§6.3).
-* `tests/coverage/tcf_pending_push_string.honk`: its comment cites
-  "questions_cov1 Q27", a file not in the repository.
+* `tests/coverage/tce_size_global_method.honk`: its name says a global's
+  method, but its size is now an element (`G[0]`). Fix: rename it (e.g.
+  `tce_size_global_element`).

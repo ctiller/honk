@@ -8,7 +8,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 3,121 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,171
+* **`honk0 test`**: 3,122 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,172
   rejection tests matched (the 7 of `phase: "proof"` skipped, since honk0
   always runs as `--admit`), 903 programs run through the embedded `libtcc`
   JIT, 9 tool cases run (`tests/tools/`), every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
@@ -37,7 +37,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `Process::run` (only a fake handler), and its Windows path has not been
   compiled. It admits proof obligations without checking them.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 3,105 `.honk` files across `coverage/`, `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 3,106 `.honk` files across `coverage/`, `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `programs/`, `globals/`, `proofs/`, `errors/`,
   `errors_tc/`, and `tools/`.
@@ -55,12 +55,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `generate-fuzzers`. `build/honkc0 selftest` (~1 s) measures the front end
   over the cases, reading frontmatter values as Honk literals and a
   rejection's `message` as contained in its diagnostic (testing.md): of the
-  3,126 files of `tests/` and `stdlib/`, the lexer reports errors in 21, each
+  3,127 files of `tests/` and `stdlib/`, the lexer reports errors in 21, each
   a parse rejection matched at its line, column and message; the parser parses
   2,996 of the 2,998 other cases (not `excl &xs`, in
   `tests/coverage/syn_excl_lend_reference.honk` and
-  `tests/coverage/tcf_excl_lend_forms_ok.honk`) and matches 95 of the 128
-  parse rejections (the other 33 need checks honk0 makes after parsing, or
+  `tests/coverage/tcf_excl_lend_forms_ok.honk`) and matches 95 of the 129
+  parse rejections (the other 34 need checks honk0 makes after parsing, or
   that honkc's parser does not make yet, or honkc reports them at the token
   after the construct rather than the one the message names); and all 3,058 files of `tests/`,
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps

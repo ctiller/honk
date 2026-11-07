@@ -557,7 +557,7 @@ impl<'a> TypeCheck<'a> {
                     self.frames.truncate(fi + 1);
                     self.scopes.truncate(nscopes);
                     self.vars.truncate(nvars);
-                    self.localfns.truncate(nlocalfns);
+                    self.truncate_localfns(nlocalfns);
                     self.blockpos.truncate(nblockpos);
                     self.typechain.truncate(ntypechain);
                     self.laterpointees.truncate(nlater);
