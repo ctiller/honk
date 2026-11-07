@@ -179,17 +179,7 @@ impl CodeGen<'_> {
                 self.field_ptr(a, &fields, &ftypes, i),
                 self.field_ptr(b, &fields, &ftypes, i),
             );
-            let e = if self.is_fix(ft) {
-                let ct = self.ct(ft, true);
-                self.gen_equality(
-                    ft,
-                    &format!("(*({ct} *)({pa}))"),
-                    &format!("(*({ct} *)({pb}))"),
-                )
-            } else {
-                let (sa, sb) = (self.size_x(ft, &pa), self.size_x(ft, &pb));
-                format!("(({sa}) == ({sb}) && gs_memeq({pa}, {pb}, (size_t)({sa})))")
-            };
+            let e = self.image_value_eq(ft, &pa, &pb, ln);
             self.l(format!("{r} = {r} && {e};"));
         }
         let Some(tail_t) = ftypes[last] else { return };
@@ -198,6 +188,78 @@ impl CodeGen<'_> {
             self.field_ptr(b, &fields, &ftypes, last),
         );
         self.walk_eq(tail_t, &ta, &tb, lens, r, ln);
+    }
+
+    /// `==` of two values of type `t` held in images at `pa` and `pb`
+    /// (`uint8_t *`): a fixed value by value, a variable-size array by its
+    /// length and then its elements, a variable-size struct member by member
+    /// (§4.5: floats by IEEE rules, so never by bytes). A varint is
+    /// compared by its bytes, which are canonical.
+    fn image_value_eq(&mut self, t: TypeId, pa: &str, pb: &str, ln: Line) -> String {
+        if self.is_fix(t) {
+            let ct = self.ct(t, true);
+            return self.gen_equality(
+                t,
+                &format!("(*({ct} *)({pa}))"),
+                &format!("(*({ct} *)({pb}))"),
+            );
+        }
+        match self.ast.types[t].kind {
+            TypeKind::Array {
+                akind: crate::token::ArrayKind::Var,
+                sub,
+                ..
+            } if self.is_fix(sub) => {
+                let ls = self.len_store(t);
+                let side = |cg: &mut Self, p: &str| {
+                    let (n, d) = (cg.t(), cg.t());
+                    if ls == crate::token::IntStorage::Varint {
+                        cg.l(format!(
+                            "int64_t {n} = GS_ULEB_READ({p});\nuint8_t *{d} = (uint8_t *)({p}) + GS_ULEB_SIZE({p});"
+                        ));
+                    } else {
+                        let (ct, sz) = (Self::int_ct(ls, true), Self::int_size(ls));
+                        cg.l(format!(
+                            "int64_t {n} = (int64_t)*({ct} *)({p});\nuint8_t *{d} = (uint8_t *)({p}) + {sz};"
+                        ));
+                    }
+                    (n, d)
+                };
+                let ((na, da), (nb, db)) = (side(self, pa), side(self, pb));
+                let ect = self.ct(sub, true);
+                self.gen_range_eq(
+                    sub,
+                    &format!("(({ect} *)({da}))"),
+                    &na,
+                    &format!("(({ect} *)({db}))"),
+                    &nb,
+                )
+            }
+            TypeKind::Struct { .. } => {
+                let si = self.si(t);
+                let ftypes = self.ast.structinsts[si].ftypes.clone();
+                let fields = self.ast.structs[self.ast.structinsts[si].st].fields.clone();
+                let r = self.t();
+                self.l(format!("uint8_t {r} = 1;"));
+                for i in 0..fields.len() {
+                    let Some(ft) = ftypes[i].filter(|_| !fields[i].is_pad) else {
+                        continue;
+                    };
+                    let (fa, fb) = (
+                        self.field_ptr(pa, &fields, &ftypes, i),
+                        self.field_ptr(pb, &fields, &ftypes, i),
+                    );
+                    let e = self.image_value_eq(ft, &fa, &fb, ln);
+                    self.l(format!("{r} = {r} && {e};"));
+                }
+                r
+            }
+            TypeKind::PrimInt(crate::token::IntStorage::Varint) => {
+                let (sa, sb) = (self.size_x(t, pa), self.size_x(t, pb));
+                format!("(({sa}) == ({sb}) && gs_memeq({pa}, {pb}, (size_t)({sa})))")
+            }
+            _ => self.fail(ln, "comparing resizable structs is unsupported"),
+        }
     }
 
     /// The prefix members of resizable struct `t`, outermost first and
