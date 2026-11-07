@@ -36,8 +36,8 @@ context, so every member call lowers AST-to-AST into core constructs:
 * **Unwinding exits** (`unwind v`, and `return ... from`, which is sugar for
   one) lower to lexically targeted non-local exits, running pending `defer`
   blocks.
-* **Suspending operations**, which keep an operation's continuation past its
-  body, are deferred to a later design.
+* **No suspending operations**: no surface form keeps an operation's
+  continuation past its body.
 
 Bounds checks, arithmetic overflow, division by zero, and decidable
 contract checks perform the `Check` capability's operations, which
