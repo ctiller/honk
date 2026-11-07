@@ -36,6 +36,3 @@ its entry, and its review checks the fix.
   there and expect ok. Fix: let the body hold `matchitem`s.
 
 ## Cases
-* `tests/coverage/tce_size_global_method.honk`: its name says a global's
-  method, but its size is now an element (`G[0]`). Fix: rename it (e.g.
-  `tce_size_global_element`).
