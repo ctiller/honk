@@ -42,15 +42,17 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   forms and exit statuses, and `generate-fuzzers`, which writes one file
   (`fuzz_main.honk` by default); `--stdlib` is accepted and unused, `check`,
   `build`, `run`, `test` and `obligations` without `--admit` are usage errors,
-  and with it, like `lsp`, exit 101, not yet implemented. `lex`, `parse` and
-  `dump` are its debugging aids. Demands in `honkc/demand/` cover tokens,
-  the lexer, the AST, the parser and dump, and `generate-fuzzers`. Over the 2,907 files of `tests/` and `stdlib/`, checked
-  against each file's frontmatter: `build/honkc0 lex` (~1.5 s) reports
-  errors in exactly the 12 parse rejections whose diagnostic is a lexer's, each
-  at their line, column and message; `build/honkc0 parse` parses the 2,805
-  other cases and matches 79 of the 102 parse rejections (the other 23 need
-  checks honk0 makes after parsing). `build/honkc0 dump` output re-parses and
-  dumps identically for all 2,862 files of `tests/`, `stdlib/` and `honkc/`
-  that parse. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
-  fuzzers over 34 files, one by `fuzz(gen)` with its 2 generator demands
+  and with it, like `lsp`, exit 101, not yet implemented. `lex`, `parse`,
+  `dump` and `selftest` are its debugging aids. Demands in `honkc/demand/`
+  cover tokens, the lexer, the AST, the parser and dump, and
+  `generate-fuzzers`. `build/honkc0 selftest` (~1 s) measures the front end
+  over the cases, reading frontmatter values as Honk literals and a
+  rejection's `message` as contained in its diagnostic (testing.md): of the
+  2,907 files of `tests/` and `stdlib/`, the lexer reports errors in 12, each
+  a parse rejection matched at its line, column and message; the parser parses
+  all 2,805 other cases and matches 79 of the 102 parse rejections (the other
+  23 need checks honk0 makes after parsing); and all 2,863 files of `tests/`,
+  `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
+  identically. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
+  fuzzers over 35 files, one by `fuzz(gen)` with its 2 generator demands
   unproved; built (~9 s) and run with `all 20000`, all 12 pass (~4.5 s).

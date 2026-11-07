@@ -1,0 +1,159 @@
+// `honkc selftest [--root <dir>] [-v]`, a debugging aid (tools §7): measures
+// the front end over the repository's cases, as testing.md reads them. A
+// parse rejection (`phase: "parse"`) matches when the first diagnostic is
+// at its `line` and `column` and contains its `message`, read as the Honk
+// string literal it is; every other case of tests/ and stdlib/ must
+// parse. The lexer's errors are counted by file, and those matching a
+// parse rejection. Every file of tests/, stdlib/ and honkc/ that parses
+// must dump to text that parses and dumps identically.
+namespace cli;
+import os;
+import .lexer;
+import .parser;
+import .dump;
+import .cli_args;
+import .cli_fuzz;
+
+// The frontmatter fields the measurement reads; the message is
+// msgs[msg_first..msg_first + msg_n].
+struct Front { parse_phase: bool, line: i64, column: i64, msg_first: i64, msg_n: i64 }
+
+fn contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 { return true; }
+    var i = 0;
+    while i + needle.len <= hay.len {
+        if hay[i..i + needle.len] == needle { return true; }
+        i++;
+    }
+    return false;
+}
+
+// src's frontmatter (language §2.1), lexed as Honk literals.
+fn front(src: const u8[:], msgs: u8[>..]&) -> Front {
+    var f = Front { parse_phase: false, line: -1, column: -1, msg_first: 0, msg_n: 0 };
+    var s = 0;
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { s = 3; }
+    guard src.len >= s + 4 && src[s..s + 4] == "---\n" else { return f; }
+    var e = s + 3;
+    var end = -1;
+    while e + 4 <= src.len {
+        if src[e..e + 4] == "\n---" { end = e + 1; break; }
+        e++;
+    }
+    guard end > 0 else { return f; }
+    var toks: tok::Tok[>..] = [];
+    lex::lex(src[..end], s + 3, toks);
+    var i = 0;
+    while i + 2 < toks.len {
+        if toks[i].kind == tok::Kind.Ident && toks[i + 1].kind == tok::Kind.Colon {
+            let key = src[toks[i].pos..toks[i].end];
+            let v = toks[i + 2];
+            if v.kind == tok::Kind.StrLit {
+                var val: u8[>..] = [];
+                lex::str_value(src, v, val);
+                if key == "phase" { f.parse_phase = val == "parse"; }
+                if key == "message" { f.msg_first = msgs.len; msgs.append(val); f.msg_n = val.len; }
+            } else if v.kind == tok::Kind.IntLit {
+                let n, fits = lex::int_value(src, v);
+                if key == "line" { f.line = n as! i64; }
+                if key == "column" { f.column = n as! i64; }
+            }
+            i += 3;
+        } else {
+            i++;
+        }
+    }
+    return f;
+}
+
+// Whether a diagnostic at offset pos of src with message msg is f's.
+fn matches(f: Front, msgs: const u8[:], src: const u8[:], pos: i64, msg: const u8[:]) -> bool {
+    let line, col = position(src, pos);
+    return line == f.line && col == f.column && contains(msg, msgs[f.msg_first..f.msg_first + f.msg_n]);
+}
+
+// Whether src parses to a module whose dump parses and dumps the same.
+fn roundtrips(a: ast::Ast&, src: const u8[:], m: i64) -> bool {
+    var out: u8[>..] = [];
+    parse::dump(a, src, m, out);
+    var b = ast::Ast {};
+    let m2 = parse::parse_file(b, out, 0);
+    guard m2 >= 0 else { return false; }
+    var again: u8[>..] = [];
+    parse::dump(b, out, m2, again);
+    return again == out;
+}
+
+fn selftest(o: Opts, args: u8[:][:], verbose: bool) -> i64 {
+    var root: u8[>..] = [];
+    root.append(if o.root >= 0 { args[o.root] } else { "." });
+    var names: u8[>..] = [];
+    var spans: i64[>..] = [];
+    var dnames: u8[>..] = [];
+    var dspans: i64[>..] = [];
+    for sub in ["tests", "stdlib", "honkc"] { add_path(dnames, dspans, f"{root}/{sub}"); }
+    var d = 0;
+    while d < dspans.len / 2 {
+        var dir: u8[>..] = [];
+        dir.append(dnames[dspans[2 * d]..dspans[2 * d + 1]]);
+        add_dir(names, spans, dir, dnames, dspans, "");
+        d++;
+    }
+    let honkc_dir = f"{root}/honkc/";
+    var cases = 0;
+    var rejections = 0;
+    var rej_matched = 0;
+    var others = 0;
+    var others_parsed = 0;
+    var lex_files = 0;
+    var lex_matched = 0;
+    var parsed = 0;
+    var dumped = 0;
+    var msgs: u8[>..] = [];
+    for k in 0..spans.len / 2 {
+        var path: u8[>..] = [];
+        path.append(names[spans[2 * k]..spans[2 * k + 1]]);
+        let src, ok = read(o, path);
+        guard ok else { return 1; }
+        let is_case = !(path.len >= honkc_dir.len && path[..honkc_dir.len] == honkc_dir);
+        msgs.clear();
+        let f = front(src, msgs);
+        if is_case {
+            cases++;
+            var toks: tok::Tok[>..] = [];
+            lex::lex(src, 0, toks);
+            for t in toks {
+                if t.kind == tok::Kind.Error {
+                    lex_files++;
+                    var msg: u8[>..] = [];
+                    lex::message(src, t, msg);
+                    if f.parse_phase && matches(f, msgs, src, t.pos, msg) { lex_matched++; }
+                    else if verbose { print(f"{path}: a lexer error no parse rejection names: {msg}"); }
+                    break;
+                }
+            }
+        }
+        var a = ast::Ast {};
+        let m = parse::parse_file(a, src, 0);
+        if is_case && f.parse_phase {
+            rejections++;
+            if m < 0 {
+                let dg = a.diags[0];
+                if matches(f, msgs, src, dg.pos, a.bytes[dg.msg.first..dg.msg.first + dg.msg.n]) { rej_matched++; }
+                else if verbose { print(f"{path}: rejected, but not at the case's line, column and message"); }
+            } else if verbose { print(f"{path}: parsed, but the case is a parse rejection"); }
+        } else if is_case {
+            others++;
+            if m >= 0 { others_parsed++; } else if verbose { print(f"{path}: does not parse"); }
+        }
+        if m >= 0 {
+            parsed++;
+            if roundtrips(a, src, m) { dumped++; } else if verbose { print(f"{path}: its dump does not round-trip"); }
+        }
+    }
+    print(f"cases: {cases} files of tests/ and stdlib/");
+    print(f"lex: errors in {lex_files} files, {lex_matched} of them parse rejections matched at their line, column and message");
+    print(f"parse: {others_parsed} of {others} other cases parse; {rej_matched} of {rejections} parse rejections matched");
+    print(f"dump: {dumped} of {parsed} parsed files of tests/, stdlib/ and honkc/ round-trip");
+    return 0;
+}
