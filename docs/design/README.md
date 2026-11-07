@@ -83,3 +83,7 @@ The base language reference:
 * [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
+
+## errata
+
+* [Known defects](errata.md)
