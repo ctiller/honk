@@ -42,7 +42,7 @@ pub fn default_output(path: &Path, lib: bool) -> PathBuf {
     if lib {
         PathBuf::from(format!("lib{name}.a"))
     } else {
-        PathBuf::from(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        PathBuf::from(name)
     }
 }
 
@@ -165,11 +165,14 @@ pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> 
     }
     let scratch = scratch_dir("build")?;
     let c_path = scratch.path().join(format!("{name}.c"));
+    let staged = scratch.path().join("out.exe");
     std::fs::write(&c_path, &c_text).map_err(|e| write_error(&c_path, &e))?;
-    compile_c_executable(tc, &c_path, Some(&rt_obj), &out, scratch.path()).map_err(|e| {
+    compile_c_executable(tc, &c_path, Some(&rt_obj), &staged, scratch.path()).map_err(|e| {
         // Its first line names the temporary file; the rest is the output.
         cc_failed(e.split_once('\n').map_or("", |(_, rest)| rest))
-    })
+    })?;
+    std::fs::copy(&staged, &out).map_err(|e| write_error(&out, &e))?;
+    Ok(())
 }
 
 /// An exit status as a shell reports it: a signal `n` as `128 + n`.

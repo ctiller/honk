@@ -12,13 +12,18 @@ GS_API void gs_stack_check(void) {
 }
 
 /* The stacks gs_on_stack entered and has not left, innermost first, which a
-   catch region's jump out of them releases (gs_onst_unwind). */
+   catch region's jump out of them releases (gs_onst_longjmp). */
 typedef struct gs_onst {
     struct gs_onst *prev;
     uint8_t *base;
     size_t size;
     uintptr_t lo, hi, limit;
-#if !defined(_WIN32) && defined(__linux__)
+#ifdef _WIN32
+    void *back, *fib;
+    size_t need;
+    void (*f)(void *);
+    void *arg;
+#elif defined(__linux__)
     ucontext_t back, ctx;
     void (*f)(void *);
     void *arg;
@@ -28,22 +33,96 @@ static GS_TLS gs_onst *gs_onst_head;
 
 static void gs_onst_leave(gs_onst *s) {
     gs_onst_head = s->prev;
-    #ifndef _WIN32
+    #ifdef _WIN32
+        DeleteFiber(s->fib);
+    #else
         gs_native_lo = s->lo;
         gs_native_hi = s->hi;
+        #ifdef __linux__
+            munmap(s->base, s->size);
+        #endif
     #endif
     gs_stack_limit = s->limit;
-    #if !defined(_WIN32) && defined(__linux__)
-        munmap(s->base, s->size);
+}
+
+#ifdef _WIN32
+static GS_TLS void *gs_root_fiber;
+static GS_TLS gs_onst *gs_unwind_to;
+static GS_TLS jmp_buf *gs_unwind_jb;
+
+/* A jump out to the region entered when `to` was the innermost stack.
+   Windows's longjmp unwinds SEH frames within the active TEB stack bounds,
+   so a cross-stack jump switches back to `to`'s fiber first. */
+static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
+    if (gs_onst_head != to) {
+        gs_unwind_to = to;
+        gs_unwind_jb = jb;
+        SwitchToFiber(gs_onst_head->back);
+    }
+    gs_longjmp(*jb, 1);
+}
+
+static VOID WINAPI gs_onst_entry(LPVOID p) {
+    gs_onst *s = (gs_onst *)p;
+    uintptr_t lo = 0, hi = 0;
+    gs_win_stack_bounds(&lo, &hi);
+    if (hi > lo) {
+        uintptr_t floor = lo + GS_STACK_HEADROOM;
+        uintptr_t want = hi > s->need ? hi - s->need : 0;
+        gs_stack_limit = want > floor ? want : floor;
+    }
+    s->f(s->arg);
+    SwitchToFiber(s->back);
+}
+
+GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    size_t page = gs_page_size ? gs_page_size : 4096;
+    size_t need = budget > 0 ? (size_t)budget : 0;
+    if (need > ((size_t)1 << 46)) gs_panic("the program's stack budget is too large");
+    size_t total = (page + GS_STACK_HEADROOM + need + page - 1) & ~(page - 1);
+    if (!gs_root_fiber) {
+        gs_root_fiber = ConvertThreadToFiber(NULL);
+        if (!gs_root_fiber) gs_root_fiber = GetCurrentFiber();
+        if (!gs_root_fiber) gs_panic("cannot convert thread to fiber");
+    }
+    gs_onst s;
+    s.prev = gs_onst_head;
+    s.limit = gs_stack_limit;
+    s.back = gs_onst_head ? gs_onst_head->fib : gs_root_fiber;
+    s.need = need;
+    s.f = f;
+    s.arg = arg;
+    #ifdef __TINYC__
+        LPVOID (WINAPI *create_ex)(SIZE_T, SIZE_T, DWORD, LPFIBER_START_ROUTINE, LPVOID) =
+            (LPVOID (WINAPI *)(SIZE_T, SIZE_T, DWORD, LPFIBER_START_ROUTINE, LPVOID))
+            GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateFiberEx");
+    #else
+        LPVOID (WINAPI *create_ex)(SIZE_T, SIZE_T, DWORD, LPFIBER_START_ROUTINE, LPVOID) =
+            CreateFiberEx;
     #endif
+    s.fib = NULL;
+    for (size_t res = total; create_ex; res /= 2) {
+        s.fib = create_ex(page, res, 0, gs_onst_entry, &s);
+        if (s.fib || res <= (256u << 20)) break;
+    }
+    if (!s.fib) gs_panic("cannot reserve the program's native stack");
+    gs_onst_head = &s;
+    SwitchToFiber(s.fib);
+    gs_onst_leave(&s);
+    if (gs_unwind_jb) {
+        jmp_buf *jb = gs_unwind_jb;
+        gs_unwind_jb = NULL;
+        gs_onst_longjmp(gs_unwind_to, jb);
+    }
 }
-
+#else
 /* A jump out to the region entered when `to` was the innermost stack. */
-static void gs_onst_unwind(gs_onst *to) {
+static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
     while (gs_onst_head != to) gs_onst_leave(gs_onst_head);
+    gs_longjmp(*jb, 1);
 }
 
-#if !defined(_WIN32) && defined(__linux__)
+#ifdef __linux__
 static void gs_onst_entry(void) {
     gs_onst *s = gs_onst_head;
     s->f(s->arg);
@@ -89,5 +168,6 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     f(arg);
     gs_stack_limit = saved;
 }
+#endif
 #endif
 "#####;

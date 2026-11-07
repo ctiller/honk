@@ -1,6 +1,7 @@
 //! Gate: `honk0 build` (the embedded tcc) and `honk0 build --release` (the
 //! host C compiler) give executables that behave alike on suite programs,
 //! threads and floating-point formatting included.
+#![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,7 +37,6 @@ fn build_and_run(root: &Path, case: &str, exe: &Path, release: bool) -> (i32, Ve
     (run.status.code().unwrap_or(-1), run.stdout)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn tcc_and_release_builds_agree() {
     let root = repo_root();
