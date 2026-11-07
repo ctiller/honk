@@ -14,7 +14,8 @@ topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
 
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
-qname := ident | ident "::" ident | "::" ident
+qname := "::"? ident ("::" ident)?     (a name, ns::name or ::name)
+  | "::"? (ident "::")? ident "::" ident     (a capability member: C::m, ns::C::m, ::C::m)
 poolpath := ident ("." ident)*     (an instance name, then members)
 
 struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
