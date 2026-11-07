@@ -37,29 +37,6 @@ its entry, and its review checks the fix.
 
 ## Cases
 
-* `tests/tools/check_reject_diagnostic.honk`: its `wrong_stderr`
-  `/check_reject_diagnostic.honk:` matches anywhere in standard error,
-  including the indented lines §7.2 makes non-contract, so a conforming
-  compiler whose source excerpt reads `--> /work/check_reject_diagnostic.honk:19:12`
-  fails it. Fix: match contract lines anchored at line start, or drop the
-  "as named" claim.
-* Front-end coverage cases whose column lands on the token after the
-  construct, not one the message names: `tests/coverage/syn_varmode_scalar`
-  (14 is `)`; the type is 9), `syn_global_two_names` (16 is `;`; `,` 6 or
-  `b` 8), `syn_match_no_arms` (23 is `;`; `match` 13 or `}` 22),
-  `syn_fields_one_type` (38 is `{`), `syn_atomic_no_member` (5 is the
-  receiver; `sub` is 7).
-* `tests/coverage/syn_fields_one_type.honk` misquotes §6.5 (it reads "field
-  name string `N` and field accessor `A` for concrete struct or variant
-  payloads").
-* `tests/coverage/syn_variants_one_type.honk`: `<V> in variants<A, B>` also
-  has the earlier one-binder error that `tests/errors/const_for_variants_arity`
-  rejects (17:22), which §7.2 reports first; and its column 37 is the `{`.
-  Fix: `<N, V>`, the column on `variants` or `B`.
-* `tests/coverage/syn_decl_forms.honk`: `property spec fn ps(x: i64) -> bool`
-  does not take §4.1's `(f: Fn)` form. Fix: `ps(f: Fn)`.
-* `tests/coverage/syn_eof_char_escape.honk`: its comment says character
-  literals take the string escapes, which §2.2 does not say.
 * `tests/coverage/eff_member_call_shadow.honk`: its stdout cannot show that
   `::Core::syms()` and `/ { ::Core }` name the global `Core`: a compiler
   reading every `::Core` as `core::Core` also prints "7 5", and its

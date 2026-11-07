@@ -275,7 +275,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.parse_arms(&mut arms);
         self.expect_context(TType::RCurly, "match expression");
         if arms.is_empty() {
-            self.fail("match must have at least one arm");
+            self.fail_at(line, "match must have at least one arm");
         }
         let id = self
             .ast
