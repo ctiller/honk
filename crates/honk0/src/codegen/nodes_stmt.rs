@@ -618,7 +618,9 @@ impl<'a> CodeGen<'a> {
                 if !vals.is_empty() {
                     self.gen_exit_value(vals[0], i);
                 }
+                self.returning = true;
                 self.emit_exit_restores(i as i32);
+                self.returning = false;
                 self.cscopes[i].usedbrk = true;
                 let brklbl = self.cscopes[i].brklbl.clone();
                 self.l(format!("goto {brklbl};"));

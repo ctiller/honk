@@ -92,6 +92,16 @@ pub fn with_effect(ast: &Ast, n: NodeId) -> Option<String> {
     Some(effect_qname(ast, handler_name, ""))
 }
 
+/// Every effect a `with` handles: its own, and for an instance's own
+/// capability `C__iK` also `C`, as bare `C::m` calls reach it.
+pub fn with_effects(ast: &Ast, n: NodeId) -> Vec<String> {
+    let Some(e) = with_effect(ast, n) else {
+        return Vec::new();
+    };
+    let alias = ast.surface.cap_alias.get(&e).cloned();
+    std::iter::once(e).chain(alias).collect()
+}
+
 pub fn named_handler(ast: &Ast, name: &str) -> Option<HandlerId> {
     let (leaf, ns, _) = split_name(name, "");
     ast.find_ns(ns)?.handler_map.get(leaf).copied()
@@ -455,15 +465,11 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                         self.walk(m.body, handled);
                     }
                 }
-                let e = with_effect(ast, n);
-                let pushed = e.is_some_and(|e| {
-                    handled.push(e);
-                    true
-                });
+                let es = with_effects(ast, n);
+                let pushed = es.len();
+                handled.extend(es);
                 self.walk(*body, handled);
-                if pushed {
-                    handled.pop();
-                }
+                handled.truncate(handled.len() - pushed);
                 return;
             }
             NodeKind::Call { callee, args, .. } => {

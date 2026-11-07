@@ -165,7 +165,7 @@ impl<'a> TypeCheck<'a> {
         let made_const = self.read_refs.contains(&x)
             || lv.var.is_some_and(|vd| {
                 let d = &self.ast.vardefs[vd];
-                d.is_global && !d.is_var
+                (d.is_global && !d.is_var) || self.adaptable_let(vd)
             });
         let mut writable = lv.prov.writable
             && !lv.isvarint
@@ -189,6 +189,17 @@ impl<'a> TypeCheck<'a> {
             self.ast.vardefs[sv].slot_ref = true;
         }
         v
+    }
+
+    /// A local `let` of an adaptable float expression (flow_decl:
+    /// `const_lit`) that no use has adapted yet: "A writable reference to
+    /// such a `let` is a compile error" (§6.3), so a reference to it is
+    /// read-only, as one to a `const` variable is (§9.6). Once a use has
+    /// adapted it, binding a reference at all is the error
+    /// note_writable_ref reports.
+    pub fn adaptable_let(&self, d: VarDefId) -> bool {
+        let vd = &self.ast.vardefs[d];
+        vd.const_lit && vd.const_use.is_none()
     }
 
     pub fn note_writable_ref(&mut self, d: VarDefId, at: NodeId) {

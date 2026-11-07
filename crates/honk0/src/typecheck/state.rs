@@ -555,7 +555,6 @@ pub struct TypeCheck<'a> {
     pub retvalnode: Option<NodeId>,
     pub namedresultuses: Vec<NamedResultUse>,
     pub namedcomponents: HashMap<(VarDefId, String), VarDefId>,
-    pub indexarrays: BTreeSet<VarDefId>,
     pub poolglobals: BTreeSet<VarDefId>,
     pub poolowners: BTreeSet<VarDefId>,
     pub argpath: Option<NodeId>,

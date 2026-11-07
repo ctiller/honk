@@ -233,7 +233,6 @@ impl<'a> TypeCheck<'a> {
             if let Some(ix) = &mut self.ast.types[tid].ix {
                 ix.arr = Some(arr_vd);
             }
-            self.indexarrays.insert(arr_vd);
         }
     }
 

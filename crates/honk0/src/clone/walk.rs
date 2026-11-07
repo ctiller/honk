@@ -295,11 +295,11 @@ pub struct NamedResultStop {
 }
 
 /// The single-name locals a function body declares in its own frame: in its
-/// blocks and the blocks of its `if` and `match` arms, at any depth
-/// (language §7.3: a named result is any local the returns name), but not in
-/// nested functions or blocks passed to calls. honk0 leaves out loop bodies:
-/// it does not rebuild a named result declared in one at each pass, so it
-/// copies such a local on return instead.
+/// blocks and the blocks of its `if` and `match` arms and loop bodies, at
+/// any depth (language §7.3: a named result is any local the returns name),
+/// but not in nested functions or blocks passed to calls. A named result
+/// declared in a loop body is rebuilt at the destination on each pass
+/// (codegen: `decl_stack_local`).
 pub fn frame_locals(ast: &Ast, fn_body: NodeId) -> HashSet<VarDefId> {
     fn walk(ast: &Ast, n: NodeId, out: &mut HashSet<VarDefId>) {
         match &ast.nodes[n].kind {
@@ -327,6 +327,9 @@ pub fn frame_locals(ast: &Ast, fn_body: NodeId) -> HashSet<VarDefId> {
                     walk(ast, b, out);
                 }
             }
+            NodeKind::While { body, .. }
+            | NodeKind::LoopExpr { body }
+            | NodeKind::ForLoop { body, .. } => walk(ast, *body, out),
             _ => {}
         }
     }

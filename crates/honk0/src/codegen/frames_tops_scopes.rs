@@ -531,6 +531,9 @@ impl<'a> CodeGen<'a> {
     pub fn emit_restores(&mut self, s: &CScope) {
         if s.defers.is_empty() {
             for i in (0..s.saves.len()).rev() {
+                if self.returning && self.nrvo_bases.contains(&s.saves[i].1) {
+                    continue;
+                }
                 let top_expr = self.top(&s.saves[i].0);
                 self.l(format!("{top_expr} = {};", s.saves[i].1));
             }
@@ -550,7 +553,7 @@ impl<'a> CodeGen<'a> {
                 }
                 di -= 1;
             }
-            if k > 0 {
+            if k > 0 && !(self.returning && self.nrvo_bases.contains(&saves[k - 1].1)) {
                 let top_expr = self.top(&saves[k - 1].0);
                 self.l(format!("{top_expr} = {};", saves[k - 1].1));
             }

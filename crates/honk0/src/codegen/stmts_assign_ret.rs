@@ -236,11 +236,24 @@ impl<'a> CodeGen<'a> {
             stk
         };
         self.vstk.insert(d, stk.clone());
-        let own = !is_nrvo;
+        // A named result declared in a loop body is built at the
+        // destination again on each pass (§7.3): the pass's end gives the
+        // destination back, as it does an own local's stack.
+        let in_loop = is_nrvo
+            && self
+                .cscopes
+                .iter()
+                .rev()
+                .take_while(|s| s.kind != SC_IB && s.kind != SC_FN)
+                .any(|s| s.kind == SC_LOOP);
+        let own = !is_nrvo || in_loop;
         if !resz {
             let top = self.top(&stk);
             self.l(format!("uint8_t *{name} = {top};"));
             if own {
+                if in_loop {
+                    self.nrvo_bases.insert(name.clone());
+                }
                 self.save_base(forlocal, &stk, &name);
             }
             return Dst::stack(stk, Some(t), "");
@@ -255,7 +268,16 @@ impl<'a> CodeGen<'a> {
             (format!("{name}.base"), format!("{name}.len"))
         };
         if own {
-            self.save_base(forlocal, &stk, &hdr_base);
+            // (A named result's length prefix, when it has one, starts it.)
+            let pref = self
+                .nrvo
+                .get(&d)
+                .map_or(String::new(), |nd| nd.pref.clone());
+            let base = if pref.is_empty() { hdr_base } else { pref };
+            if in_loop {
+                self.nrvo_bases.insert(base.clone());
+            }
+            self.save_base(forlocal, &stk, &base);
         }
         Dst::stack(stk, Some(t), lenlv)
     }
@@ -562,7 +584,9 @@ impl<'a> CodeGen<'a> {
     }
 
     fn exit_epilogue(&mut self) {
+        self.returning = true;
         self.emit_exit_restores(0);
+        self.returning = false;
         self.mark_flush("*");
         let saves = self.fdstsaves.clone();
         for s in saves {

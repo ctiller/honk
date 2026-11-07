@@ -478,13 +478,6 @@ impl<'a> TypeCheck<'a> {
         vd: VarDefId,
         target: GrowShrinkTarget<'_>,
     ) {
-        // A pool an index type names is never lent `excl`: no `excl` or
-        // `excl(p)` member may cover it (effects §3.7), and callers get
-        // its members' results, which are never `excl`. So it is not among
-        // the candidates an inexact shrink may reach (§5.1).
-        if self.indexarrays.contains(&vd) {
-            return;
-        }
         let what = target.what;
         let bound = target.bound;
         let arr = target.arr;

@@ -252,7 +252,7 @@ impl Ctx<'_> {
         inner.insert(g, k);
         let orig =
             crate::lower_effects::effect_qname(self.ast, &self.ast.handlers[h].effect_name, "");
-        if self.insts[k].cap != orig {
+        if !self.ast.surface.cap_alias.contains_key(&self.insts[k].cap) {
             self.renamed.entry(orig.clone()).or_default().push(k);
             inner.insert(orig, k);
         }
@@ -289,10 +289,8 @@ impl Ctx<'_> {
             pools: Default::default(),
         });
         let own: Env = Env::from([("Self".to_string(), k)]);
-        if let Some(c) = cap_id
-            && self.mentions_self(c)
-        {
-            let c2 = self.spec_cap(c, k, &own);
+        if let Some(c) = cap_id {
+            let c2 = self.own_cap(c, k, &own);
             self.insts[k].cap = c2.clone();
             if let NodeKind::WithExpr { handler_name, .. } = &mut self.ast.nodes[n].kind {
                 *handler_name = c2;

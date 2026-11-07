@@ -64,10 +64,13 @@ impl<'a> TypeCheck<'a> {
         }
         if let NodeKind::Ident { .. } = self.ast.nodes[n].kind
             && let Some(vd) = self.ast.nodes[n].vdef
-            && writes
-            && v.prov.writable
         {
-            self.note_writable_ref(vd, n);
+            if self.adaptable_let(vd) {
+                v.prov.writable = false;
+            }
+            if writes && v.prov.writable {
+                self.note_writable_ref(vd, n);
+            }
         }
         let line = self.ast.nodes[n].line;
         let u = self.ast.new_node(

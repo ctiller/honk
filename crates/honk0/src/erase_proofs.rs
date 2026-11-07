@@ -16,6 +16,32 @@ fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
     }
 }
 
+/// Whether every function `name` may call takes a reference at parameter
+/// `pos`: an argument there is lent, not moved, written with `&` or not
+/// (language §4.1: a reference parameter binds its argument by reference,
+/// and the `&` is redundant there).
+fn lends_at(ast: &Ast, name: &str, ns: &str, pos: usize) -> bool {
+    let (leaf, q_ns, _) = split_name(name, ns);
+    let fns = ast
+        .find_ns(q_ns)
+        .and_then(|t| t.function_map.get(leaf))
+        .or_else(|| ast.find_ns("").and_then(|t| t.function_map.get(leaf)));
+    let mut any = false;
+    for &f in fns.into_iter().flatten() {
+        let Some(p) = ast.functions[f].params.get(pos) else {
+            continue;
+        };
+        any = true;
+        if !p
+            .ty
+            .is_some_and(|t| matches!(ast.types[t].kind, TypeKind::Ref { .. }))
+        {
+            return false;
+        }
+    }
+    any
+}
+
 fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: &str) -> bool {
     let mut to_visit = Vec::new();
     for &s in stmts {
@@ -32,13 +58,19 @@ fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: 
         match &ast.nodes[curr].kind {
             NodeKind::Call { args, callee, .. } => {
                 // `h.run()` consumes `h` as its receiver.
-                if let NodeKind::Dot { obj, .. } = &ast.nodes[*callee].kind
-                    && is_expr_ident_name(ast, *obj, vname)
-                {
-                    return true;
-                }
-                for &arg in args {
-                    if is_expr_ident_name(ast, arg, vname) {
+                let (fname, fns, first) = match &ast.nodes[*callee].kind {
+                    NodeKind::Dot { obj, name, .. } => {
+                        if is_expr_ident_name(ast, *obj, vname) && !lends_at(ast, name, "", 0) {
+                            return true;
+                        }
+                        (name.as_str(), "", 1)
+                    }
+                    NodeKind::Ident { name, ns } => (name.as_str(), ns.as_str(), 0),
+                    _ => ("", "", 0),
+                };
+                for (i, &arg) in args.iter().enumerate() {
+                    if is_expr_ident_name(ast, arg, vname) && !lends_at(ast, fname, fns, first + i)
+                    {
                         return true;
                     }
                 }

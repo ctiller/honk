@@ -177,3 +177,43 @@ pub(super) fn adopt_type(ast: &mut Ast, a: NodeId, t: TypeId) {
 pub(super) fn is_array(ast: &Ast, t: Option<TypeId>) -> bool {
     t.is_some_and(|t| matches!(ast.types[t].kind, TypeKind::Array { .. }))
 }
+
+/// Where type `t` names instance `g` (`u32 in g.nodes`, `T&<u32 in g.p>`,
+/// `Node<g>`), if it does.
+pub(super) fn names_at(ast: &Ast, t: TypeId, g: &str) -> Option<crate::diag::Line> {
+    let te = &ast.types[t];
+    let root = |p: &str| p.split('.').next() == Some(g);
+    let or_line = |l: crate::diag::Line| if l.line > 0 { l } else { te.line };
+    if let Some(ix) = &te.ix
+        && ix.ns.is_empty()
+        && root(&ix.name)
+    {
+        return Some(or_line(ix.at));
+    }
+    match &te.kind {
+        TypeKind::Unresolved { name, ns, args, .. } | TypeKind::Generic { name, ns, args, .. } => {
+            if ns.is_empty() && name == g && args.is_empty() {
+                return Some(te.line);
+            }
+            args.iter().find_map(|&a| names_at(ast, a, g))
+        }
+        TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
+            args.iter().find_map(|&a| names_at(ast, a, g))
+        }
+        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } => names_at(ast, *sub, g),
+        TypeKind::Ref {
+            sub,
+            pool_name,
+            pool_ns,
+            ..
+        } => {
+            if pool_ns.is_empty() && root(pool_name) {
+                let at = ast.surface.pool_at.get(&t).copied().unwrap_or(te.line);
+                return Some(or_line(at));
+            }
+            names_at(ast, *sub, g)
+        }
+        TypeKind::Variant { adt, .. } => names_at(ast, *adt, g),
+        _ => None,
+    }
+}

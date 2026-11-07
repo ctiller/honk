@@ -419,6 +419,10 @@ pub struct CodeGen<'a> {
     pub vstk: HashMap<VarDefId, String>,
     pub fvptr: BTreeSet<VarDefId>,
     pub nrvo: HashMap<VarDefId, NrvoDest>,
+    /// The bases of named results declared in loop bodies, whose scope's
+    /// end gives the destination back except on a return (§7.3).
+    pub nrvo_bases: std::collections::HashSet<String>,
+    pub returning: bool,
     pub fdstsaves: Vec<String>,
     pub openat: HashMap<String, i32>,
     pub dsttop0: Vec<String>,
