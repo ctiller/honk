@@ -26,8 +26,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `test [--parse|--typecheck|--admit|--native]`. It implements the earlier
   effects design, not the current capabilities: it infers effect rows and
   implements the platform effects, `Foreign`, `Thread`, and default handlers
-  from `stdlib/prelude.honk`; `Process::run` is
-  exercised on Linux, and its Windows path has not been compiled. It admits
+  from `stdlib/prelude.honk`; no running case calls the real `Process::run`
+  (only a fake handler), and its Windows path has not been compiled. It admits
   proof obligations without checking them. Suspending handlers are deferred in
   the design (effects §3.2).
   Its other gaps found so far are cases its baseline lists.
