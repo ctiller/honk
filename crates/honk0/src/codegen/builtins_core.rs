@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::builtins::{BuiltinKind, builtin_by_kind};
-use crate::token::{ArrayKind, IntStorage};
+use crate::token::ArrayKind;
 
 use super::state::*;
 
@@ -28,7 +28,6 @@ impl<'a> CodeGen<'a> {
             if lv.viaref
                 && lv.val
                 && len_storage.is_none()
-                && !lv.ispref
                 && (orig.stk.is_empty() || !self.cacheable_stk(&orig.stk))
             {
                 lv.s = self.snapshot(t, &lv.s);
@@ -431,12 +430,7 @@ impl<'a> CodeGen<'a> {
                 let i = self.t();
                 self.l(format!("int64_t {i} = 0;"));
                 let pool_check = self.ast.nodes[c].call_info.as_ref().unwrap().pool_check;
-                if esz == 0 {
-                    self.l(format!(
-                        "if ((uint64_t){sv}.len > (uint64_t)({})) {fail};",
-                        v.len
-                    ));
-                } else if !pool_check {
+                if !pool_check {
                     self.l(format!(
                         "if ({sv}.len) {i} = ((uint8_t *){sv}.data - (uint8_t *)({})) / {esz};",
                         v.elems
@@ -463,9 +457,7 @@ impl<'a> CodeGen<'a> {
                 let v = self.array_view(&rlv);
                 let elem = v.elem.expect("v.elem missing");
                 let esz = self.fixed_size(elem);
-                let TypeKind::Array { akind: ak, .. } = self.ast.types[rlv.t.unwrap()].kind else {
-                    unreachable!()
-                };
+                let ak = self.array_kind(rlv.t.unwrap());
                 let nobc = self.ast.nodes[c].nobc;
 
                 let at: String = if ak == ArrayKind::GrowShrink || ak == ArrayKind::Grow {
@@ -504,9 +496,7 @@ impl<'a> CodeGen<'a> {
             BuiltinKind::PopN => {
                 let rlv = self.recv_loc(an[0]);
                 let v = self.array_view(&rlv);
-                let TypeKind::Array { akind: ak, .. } = self.ast.types[rlv.t.unwrap()].kind else {
-                    unreachable!()
-                };
+                let ak = self.array_kind(rlv.t.unwrap());
                 if ak != ArrayKind::Limited {
                     self.note_len(&rlv.stk, &v.lenlv, &rlv.lenroot);
                 }
@@ -537,9 +527,7 @@ impl<'a> CodeGen<'a> {
                 let v = self.array_view(&rlv);
                 let elem = v.elem.expect("v.elem missing");
                 let esz = self.fixed_size(elem);
-                let TypeKind::Array { akind: ak, .. } = self.ast.types[rlv.t.unwrap()].kind else {
-                    unreachable!()
-                };
+                let ak = self.array_kind(rlv.t.unwrap());
                 let relref = self.is_rel_ref(elem);
                 if ak != ArrayKind::Limited {
                     self.note_len(&rlv.stk, &v.lenlv, &rlv.lenroot);
@@ -584,16 +572,8 @@ impl<'a> CodeGen<'a> {
                             "if ({nn} > {cap}) gs_abort(GS_E_CAPACITY, {loc_args});"
                         ));
                     }
-                    let is_varint_ref = relref
-                        && matches!(
-                            self.ast.types[elem].kind,
-                            TypeKind::Ref {
-                                len_storage: Some(IntStorage::Varint),
-                                ..
-                            }
-                        );
                     let mut cur = String::new();
-                    if ak != ArrayKind::Limited && !is_varint_ref {
+                    if ak != ArrayKind::Limited {
                         cur = self.t();
                         let top = self.top(&rlv.stk);
                         self.l(format!("uint8_t *{cur} = {top};"));
@@ -623,8 +603,6 @@ impl<'a> CodeGen<'a> {
                                     true,
                                     RelFacts::default(),
                                 );
-                            } else if cur.is_empty() {
-                                self.emit_rel_store(&rlv.stk, elem, &fv, ln, RelFacts::default());
                             } else {
                                 self.emit_rel_store_at(
                                     &cur,
@@ -665,9 +643,7 @@ impl<'a> CodeGen<'a> {
             BuiltinKind::Clear => {
                 let rlv = self.recv_loc(an[0]);
                 let v = self.array_view(&rlv);
-                let TypeKind::Array { akind: ak, .. } = self.ast.types[rlv.t.unwrap()].kind else {
-                    unreachable!()
-                };
+                let ak = self.array_kind(rlv.t.unwrap());
                 if ak == ArrayKind::GrowShrink || ak == ArrayKind::Grow {
                     self.note_len(&rlv.stk, &v.lenlv, &rlv.lenroot);
                     let top_w = self.top_w(&rlv.stk);

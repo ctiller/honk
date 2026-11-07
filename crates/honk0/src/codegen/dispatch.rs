@@ -172,16 +172,13 @@ impl CodeGen<'_> {
                 }
                 let pt = self.ast.fnspecs[sp].arg_types[i];
                 if self.is_resz(pt) {
-                    if rz_len.is_empty() {
-                        self.fail(ln, "resizable by-value dispatch payloads are unsupported");
-                    }
                     args.extend(self.rz_payload_arg(&p, ts, &rz_len));
                     continue;
                 }
                 if self.is_large_fixed(pt) {
                     args.push(format!("&{varg}"));
                 } else {
-                    self.push_arg(&mut args, pt, self.is_pool_param(sp, i), &varg);
+                    self.push_arg(&mut args, pt, &varg);
                 }
             }
             for &fv in &ki.freevars {
@@ -198,12 +195,8 @@ impl CodeGen<'_> {
                 }
             }
             if ki.needssp {
-                self.no_stack_across_cycle_call(sp, ln);
                 self.note_stack_call(Some(sp), ln);
                 args.push(self.sp_top());
-            }
-            if ki.located {
-                args.push(self.caller_loc(ln));
             }
             self.cycle_stack_check(sp);
             let argstr = args.join(", ");

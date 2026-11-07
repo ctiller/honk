@@ -4,13 +4,6 @@ use crate::codegen::state::*;
 use crate::token::{ArrayKind, IntStorage};
 
 impl<'a> CodeGen<'a> {
-    pub fn pref_var(&self, vd: VarDefId) -> bool {
-        let v = &self.ast.vardefs[vd];
-        v.ty.is_some_and(|ty| {
-            self.ast.types[ty].carries_pool(&self.ast.types) && v.ref_prov.reusable != 0
-        })
-    }
-
     pub fn needs_deref(&self, have: Option<TypeId>, want: Option<TypeId>) -> bool {
         match (have, want) {
             (Some(h), Some(w)) => {
@@ -60,8 +53,6 @@ impl<'a> CodeGen<'a> {
             s,
             stk: from.stk.clone(),
             lenlv: from.lenlv.clone(),
-            fl: from.fl.clone(),
-            flstk: from.flstk.clone(),
             viaref: from.viaref || is_ref,
             ..Default::default()
         }
@@ -166,16 +157,6 @@ impl<'a> CodeGen<'a> {
                 hlen: lv.hlen.clone(),
                 viaref: lv.viaref,
                 stk: format!("{rv}.stk"),
-                fl: if lv.ispref {
-                    format!("(*{rv}.fl)")
-                } else {
-                    lv.fl.clone()
-                },
-                flstk: if lv.ispref {
-                    format!("{rv}.flstk")
-                } else {
-                    lv.flstk.clone()
-                },
                 ..Default::default()
             };
             return;
@@ -283,33 +264,6 @@ impl<'a> CodeGen<'a> {
             l.hbase = b.clone();
             l.hlen = len.clone();
         }
-        let p = self
-            .vpool
-            .get(&vd)
-            .cloned()
-            .or_else(|| self.gpools.get(&vd).cloned());
-        if let Some(p) = p {
-            let hdr = if self.fvptr.contains(&vd) {
-                format!("(*{name})")
-            } else {
-                name
-            };
-            l.hdr = hdr.clone();
-            l.s = self.pool_base_or(Some(vd), &format!("{hdr}.base"));
-            l.lenlv = format!("{hdr}.len");
-            l.stk = self.v_stk_of(vd);
-            l.fl = p.0;
-            l.flstk = p.1;
-            return l;
-        } else if self.ast.vardefs[vd].reusable != 0 {
-            l.hdr = format!("(*{name}.hdr)");
-            l.s = format!("{name}.hdr->base");
-            l.lenlv = format!("{name}.hdr->len");
-            l.stk = format!("{name}.stk");
-            l.fl = format!("(*{name}.fl)");
-            l.flstk = format!("{name}.flstk");
-            return l;
-        }
         let ty_val = ty.unwrap_or(0);
         if self.is_resz(ty_val) {
             let hdr = if self.fvptr.contains(&vd) {
@@ -344,11 +298,6 @@ impl<'a> CodeGen<'a> {
         let is_var = self.ast.vardefs[vd].is_var;
         let is_ref = matches!(self.ast.types[ty_val].kind, TypeKind::Ref { .. });
         l.viaref = is_var && is_ref;
-        if self.pref_var(vd) {
-            l.ispref = true;
-            l.fl = format!("(*{}.fl)", l.s);
-            l.flstk = format!("{}.flstk", l.s);
-        }
         l
     }
 
@@ -362,13 +311,8 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn var_ct(&mut self, vd: VarDefId) -> String {
-        if self.pref_var(vd) {
-            self.emit_core_types();
-            "gs_pref".to_string()
-        } else {
-            let ty = self.ast.vardefs[vd].ty.expect("var_ct on untyped vardef");
-            self.ct(ty, true)
-        }
+        let ty = self.ast.vardefs[vd].ty.expect("var_ct on untyped vardef");
+        self.ct(ty, true)
     }
 
     pub fn v_stk_of(&self, vd: VarDefId) -> String {

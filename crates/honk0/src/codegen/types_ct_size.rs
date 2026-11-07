@@ -13,12 +13,10 @@ impl<'a> CodeGen<'a> {
         self.corebuiltins = true;
         self.tdecls.push_str(
             "typedef struct { uint8_t *base; int64_t len; } gs_rhdr;\n\
-             typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;\n\
-             typedef struct { gs_rhdr *hdr; gs_stack *stk; gs_rhdr *fl; gs_stack *flstk; } gs_pref;\n\n",
+             typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;\n\n",
         );
         self.used.insert("gs_rhdr".to_string());
         self.used.insert("gs_rref".to_string());
-        self.used.insert("gs_pref".to_string());
     }
 
     pub fn ct(&mut self, t: TypeId, unaligned: bool) -> String {
@@ -168,12 +166,7 @@ impl<'a> CodeGen<'a> {
                 let ei = self.ei_var(t);
                 let en = self.ast.enuminsts[ei].en;
                 let vi = match self.ast.types[t].kind {
-                    TypeKind::Variant {
-                        variant: Some(vi), ..
-                    } => vi,
-                    TypeKind::Variant { ref name, .. } => self.ast.enums[en]
-                        .find_variant(name)
-                        .expect("variant not found"),
+                    TypeKind::Variant { variant, .. } => variant.expect("resolved variant"),
                     _ => unreachable!(),
                 };
                 let _ = writeln!(d, "struct {name} {{");
@@ -550,11 +543,6 @@ impl<'a> CodeGen<'a> {
         );
         self.vtmpn = 0;
         let mut b = format!("static int64_t {name}(const uint8_t *p, int64_t n, uint8_t *bm) {{\n");
-        if self.min_bytes(elem, false) <= 0 {
-            b.push_str("    (void)p; (void)bm;\n    return n == 0 ? 0 : -1;\n}\n\n");
-            self.code.push_str(&b);
-            return name;
-        }
         let fixed = self.is_fix(elem);
         let rel = self.has_rel_ref_any(elem);
         b.push_str("    const uint8_t *e = p + n;\n");

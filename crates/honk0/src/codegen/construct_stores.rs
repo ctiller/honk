@@ -12,16 +12,6 @@ fn is_limited(ast: &Ast, t: TypeId) -> bool {
 fn is_var_arr(ast: &Ast, t: TypeId) -> bool {
     ast.types[t].is_array_kind(ArrayKind::Var)
 }
-fn has_self_rel(ast: &Ast, t: TypeId) -> bool {
-    matches!(
-        ast.types[t].kind,
-        TypeKind::Ref {
-            len_storage: Some(_),
-            pool: None,
-            ..
-        }
-    )
-}
 fn is_agg_lit(ast: &Ast, n: NodeId) -> bool {
     matches!(
         ast.nodes[n].kind,
@@ -183,11 +173,6 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_len_store(&mut self, stk: &str, ls: IntStorage, n: &str) {
-        if ls == IntStorage::Varint {
-            let top = self.top(stk);
-            self.bump(stk, &format!("gs_uleb_write({top}, (uint64_t)({n}))"));
-            return;
-        }
         self.emit_len_check(ls, n);
         let ct = Self::int_ct(ls, true);
         let top = self.top(stk);
@@ -329,24 +314,12 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn emit_rel_self_at(
-        &mut self,
-        fa: &str,
-        rt: TypeId,
-        fieldoff: i64,
-        ln: Line,
-        inroot: bool,
-    ) {
+    pub fn emit_rel_self_at(&mut self, fa: &str, rt: TypeId, fieldoff: i64, ln: Line) {
         let (w, pool, _) = ref_info(self.ast, rt);
         assert!(w != IntStorage::Varint);
         let bits = Self::int_size(w) * 8;
         let wn = crate::ast::types::int_storage_name(w);
-        if let Some(p) = pool {
-            let pn = &self.ast.vardefs[p].name;
-            if !inroot {
-                let msg = format!("self in {wn} in {pn} needs final address");
-                self.fail(ln, &msg);
-            }
+        if pool.is_some() {
             let (off, org) = (self.t(), self.rel_origin(rt, fa));
             self.l(format!(
                 "int64_t {off} = (int64_t)(({fa}) - {fieldoff} - ({org}));"
@@ -365,7 +338,7 @@ impl<'a> CodeGen<'a> {
 
     pub fn emit_rel_self_store(&mut self, stk: &str, rt: TypeId, fieldoff: i64, ln: Line) {
         let top = self.top(stk);
-        self.emit_rel_self_at(&top, rt, fieldoff, ln, true);
+        self.emit_rel_self_at(&top, rt, fieldoff, ln);
         self.bump(stk, &Self::int_size(ref_info(self.ast, rt).0).to_string());
     }
 
@@ -415,28 +388,6 @@ impl<'a> CodeGen<'a> {
                 TypeKind::Enum { .. } => false,
                 _ => self.is_fix(t) && !self.has_rel_ref(t),
             },
-        }
-    }
-
-    pub fn has_self_rel_ref(&self, t: TypeId) -> bool {
-        if has_self_rel(self.ast, t) {
-            true
-        } else if let Some(sub) = arr_sub(self.ast, t) {
-            self.has_self_rel_ref(sub)
-        } else {
-            self.any_field(t, |cg, ft| cg.has_self_rel_ref(ft))
-        }
-    }
-
-    pub fn no_self_rel_copy(&self, val: NodeId) {
-        if let (Some(vd), NodeKind::Ident { .. }) =
-            (self.ast.nodes[val].vdef, &self.ast.nodes[val].kind)
-            && self.ast.vardefs[vd]
-                .ty
-                .is_some_and(|ty| self.has_self_rel_ref(ty))
-        {
-            let n = &self.ast.vardefs[vd].name;
-            self.fail(self.ast.nodes[val].line, format!("internal error: {n} holds self-relative references and is not built where it is returned"));
         }
     }
 

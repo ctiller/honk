@@ -66,21 +66,16 @@ impl<'a> CodeGen<'a> {
                 };
                 optional == bo && len_storage == bl && self.t_eq(*sub, *bs)
             }
-            TypeKind::Variant { adt, variant, name } => {
+            TypeKind::Variant { adt, variant, .. } => {
                 let TypeKind::Variant {
                     adt: ba,
                     variant: bv,
-                    name: bn,
+                    ..
                 } = &tb.kind
                 else {
                     return false;
                 };
-                let sv = if variant.is_some() && bv.is_some() {
-                    variant == bv
-                } else {
-                    name == bn
-                };
-                sv && self.t_eq(*adt, *ba)
+                variant == bv && self.t_eq(*adt, *ba)
             }
             _ => false,
         }
@@ -151,12 +146,10 @@ impl<'a> CodeGen<'a> {
                     })
                     .collect()
             }
-            TypeKind::Variant { variant, name, .. } => {
+            TypeKind::Variant { variant, .. } => {
                 let ei = self.ei_var(t);
                 let en = ast.enuminsts[ei].en;
-                let vi = variant.unwrap_or_else(|| {
-                    ast.enums[en].find_variant(name).expect("variant not found")
-                });
+                let vi = variant.expect("resolved variant");
                 vec![CgFieldRun {
                     key: LayoutKey::Variant(ei, vi),
                     fields: ast.enums[en].variants[vi].fields.clone(),
@@ -489,13 +482,10 @@ impl<'a> CodeGen<'a> {
                     .unwrap_or(0);
                 self.tag_size(en) + maxp
             }
-            TypeKind::Variant { variant, name, .. } => {
+            TypeKind::Variant { variant, .. } => {
                 let ei = self.ei_var(t);
-                let en = ast.enuminsts[ei].en;
-                let vi = variant.unwrap_or_else(|| {
-                    ast.enums[en].find_variant(name).expect("variant not found")
-                });
-                self.variant_layout(ei, vi).size
+                self.variant_layout(ei, variant.expect("resolved variant"))
+                    .size
             }
             TypeKind::Array {
                 akind: ArrayKind::Fixed,
@@ -604,19 +594,12 @@ impl<'a> CodeGen<'a> {
                 } => en == be && varmode == bv && same_args(args, ba),
                 _ => false,
             },
-            TypeKind::Variant { adt, variant, name } => match &tb.kind {
+            TypeKind::Variant { adt, variant, .. } => match &tb.kind {
                 TypeKind::Variant {
                     adt: ba,
                     variant: bv,
-                    name: bn,
-                } => {
-                    let sv = if variant.is_some() && bv.is_some() {
-                        variant == bv
-                    } else {
-                        name == bn
-                    };
-                    sv && self.same_mangle(*adt, *ba)
-                }
+                    ..
+                } => variant == bv && self.same_mangle(*adt, *ba),
                 _ => false,
             },
             TypeKind::Slice { sub } => {

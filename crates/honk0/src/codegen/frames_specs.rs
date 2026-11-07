@@ -130,12 +130,6 @@ fn fv_remap(ast: &Ast, n: Option<NodeId>, fv: VarDefId) -> VarDefId {
 }
 
 impl<'a> CodeGen<'a> {
-    pub fn is_pool_param(&self, sp: FnSpecId, i: usize) -> bool {
-        let spec = &self.ast.fnspecs[sp];
-        spec.roots.get(i).is_some_and(|r| r.reusable != 0)
-            && self.ast.types[spec.arg_types[i]].carries_pool(&self.ast.types)
-    }
-
     pub fn handed_stacks(&mut self, n: NodeId) -> String {
         let (mut c, mut comp) = (strip_bitand(self.ast, n), None);
         while let NodeKind::Dot { obj, .. } = self.ast.nodes[c].kind {
@@ -173,11 +167,7 @@ impl<'a> CodeGen<'a> {
         if lv.t.is_some_and(|t| is_ref(self.ast, Some(t))) {
             self.deref_loc(&mut lv);
         }
-        cond!(
-            lv.stk.is_empty(),
-            String::new(),
-            format!("{}\x01{}\x01", lv.stk, lv.flstk)
-        )
+        cond!(lv.stk.is_empty(), String::new(), format!("{}\x01", lv.stk))
     }
 
     pub fn sync_reach(&mut self, callee: Callee, args: &[String], an: &[NodeId]) -> String {
@@ -185,7 +175,7 @@ impl<'a> CodeGen<'a> {
             return "*".into();
         };
         let ki = &self.sinfo[&callee];
-        let d_fat = |&d: &VarDefId| self.ast.vardefs[d].reusable != 0 || fat_glob(self, d);
+        let d_fat = |&d: &VarDefId| fat_glob(self, d);
         if !self.cachetops || ki.readsalltops || ki.freevars.iter().any(d_fat) {
             return "*".into();
         }
@@ -196,7 +186,7 @@ impl<'a> CodeGen<'a> {
             .iter()
             .enumerate()
         {
-            if !self.is_pool_param(callee, i) && !self.holds_fat_ref(pt) {
+            if !self.holds_fat_ref(pt) {
                 continue;
             }
             let is_plain = matches!(self.ast.types[pt].kind, TypeKind::Ref { sub, .. } if !self.holds_fat_ref(sub));
@@ -220,7 +210,6 @@ impl<'a> CodeGen<'a> {
         }
         for &d in &ki.globals {
             let _ = self.gstks.get(&d).map(|stk| write!(s, "{stk}\x01"));
-            let _ = self.gpools.get(&d).map(|p| write!(s, "{}\x01", p.1));
         }
         s
     }
@@ -433,7 +422,7 @@ impl<'a> CodeGen<'a> {
             let name = Self::sanitize(&self.ast.structs[st].fields[f].name);
             let m = format!("{desc}.{name}");
             let rt = self.ast.ref_to(ft, line, false);
-            let fs = self.param_fields(rt, false);
+            let fs = self.param_fields(rt);
             if fs.is_empty() {
                 args.push(m);
             } else {

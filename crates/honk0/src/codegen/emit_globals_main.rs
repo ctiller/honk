@@ -162,11 +162,7 @@ impl<'a> CodeGen<'a> {
             for (di, &d) in defs.iter().enumerate() {
                 let name = self.unique(Self::sanitize_ns(&ns, &self.ast.vardefs[d].name));
                 self.gnames.insert(d, format!("GS_GL->{name}"));
-                let (d_ty, is_var, reusable) = (
-                    self.ast.vardefs[d].ty.unwrap(),
-                    self.ast.vardefs[d].is_var,
-                    self.ast.vardefs[d].reusable != 0,
-                );
+                let (d_ty, is_var) = (self.ast.vardefs[d].ty.unwrap(), self.ast.vardefs[d].is_var);
                 if self.is_root(d_ty) {
                     let ct = self.ct(d_ty, true);
                     self.gblock.push_str(&format!("    {ct} {name};\n"));
@@ -200,18 +196,6 @@ impl<'a> CodeGen<'a> {
                     let sexpr = format!("(&GS_GL->{stk})");
                     self.gstks.insert(d, sexpr.clone());
                     self.gstkexprs.insert(sexpr);
-                    if reusable {
-                        let (fln, flstk) = (
-                            self.unique(format!("{name}_fl")),
-                            self.unique(format!("gs_gstk_{name}_fl")),
-                        );
-                        self.gblock
-                            .push_str(&format!("    gs_rhdr {fln};\n    gs_stack {flstk};\n"));
-                        let fl_expr = format!("(&GS_GL->{flstk})");
-                        self.gpools
-                            .insert(d, (format!("GS_GL->{fln}"), fl_expr.clone()));
-                        self.gstkexprs.insert(fl_expr);
-                    }
                 } else if self.is_bytes_t(d_ty) {
                     let stk = self.unique(format!("gs_gstk_{name}"));
                     self.gblock
@@ -221,10 +205,9 @@ impl<'a> CodeGen<'a> {
                     self.gstkexprs.insert(sexpr);
                 } else {
                     let mut init = String::new();
-                    let (cq, pref) = (self.ast.types[d_ty].cq, self.pref_var(d));
+                    let cq = self.ast.types[d_ty].cq;
                     if !is_var
                         && cq
-                        && !pref
                         && di < inits.len()
                         && self.static_init_x(inits[di], d_ty, &mut init)
                     {
@@ -234,7 +217,7 @@ impl<'a> CodeGen<'a> {
                         ));
                         self.gstatic.insert(d, inits[di]);
                         self.gnames.insert(d, format!("(*({var_ct} *)&{name})"));
-                    } else if !is_var && cq && !pref && self.is_flat_fixed(d_ty) {
+                    } else if !is_var && cq && self.is_flat_fixed(d_ty) {
                         let var_ct = self.var_ct(d);
                         self.data
                             .push_str(&format!("static GS_UNUSED {var_ct} {name};\n"));
@@ -301,10 +284,6 @@ impl<'a> CodeGen<'a> {
             self.init_global_stack(d);
             let stk = self.gstks[&d].clone();
             self.gen_construct(init, &stk, Some(ty), "");
-        } else if self.pref_var(d) {
-            let p = self.gen_pref_val(init);
-            let gn = self.gnames[&d].clone();
-            self.l(format!("{gn} = {p};"));
         } else if self.is_rel_ref(ty) {
             let (gn, gx, ln, rv) = (
                 self.gnames[&d].clone(),
@@ -329,9 +308,6 @@ impl<'a> CodeGen<'a> {
                 NodeKind::VarDecl { inits, .. } => (self.ast.nodes[g].defs.clone(), inits.clone()),
                 _ => continue,
             };
-            if inits.is_empty() {
-                continue;
-            }
             self.push_sc(SC_STMT);
             if defs.iter().any(|d| !self.gstatic.contains_key(d)) {
                 self.l(format!("gs_eval_at = {g};"));
@@ -396,13 +372,6 @@ impl<'a> CodeGen<'a> {
             } else {
                 self.l(format!("{gn} = {top};"));
             }
-        }
-        if self.ast.vardefs[d].reusable != 0 {
-            let p = self.gpools[&d].clone();
-            self.globalregions += 1;
-            self.l(format!("gs_stack_init({});", p.1));
-            let top = self.top(&p.1);
-            self.l(format!("{}.base = {top};\n{}.len = 0;", p.0, p.0));
         }
     }
 
@@ -481,12 +450,6 @@ impl<'a> CodeGen<'a> {
             if !sf.is_export {
                 continue;
             }
-            if sf.specs.len() != 1 || !self.sinfo.contains_key(&sf.specs[0]) {
-                self.fail(
-                    sf.line,
-                    format!("export fn {} has no emitted specialization", sf.name),
-                );
-            }
             let sp = sf.specs[0];
             let (si, spec) = (self.sinfo[&sp].clone(), &self.ast.fnspecs[sp]);
             let (arg_types, rets) = (spec.arg_types.clone(), spec.rets.clone());
@@ -497,8 +460,7 @@ impl<'a> CodeGen<'a> {
             for (i, &at) in arg_types.iter().enumerate() {
                 let arg = self.unique(format!("gs_export_arg{i}"));
                 params.push(format!("{} {arg}", self.ct(at, true)));
-                let is_pool = self.is_pool_param(sp, i);
-                self.push_arg(&mut argv, at, is_pool, &arg);
+                self.push_arg(&mut argv, at, &arg);
             }
             let outlen = self.unique("gs_export_len");
             if rslice {

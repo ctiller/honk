@@ -4,16 +4,6 @@ use crate::codegen::state::*;
 use crate::diag::Line;
 use crate::token::{ArrayKind, IntStorage};
 
-fn sanitize(name: &str) -> String {
-    let mut s = if name.is_empty() {
-        "_".to_string()
-    } else {
-        name.replace('#', "_")
-    };
-    s.push_str("_g");
-    s
-}
-
 fn last_real_field(fields: &[Field]) -> Option<usize> {
     fields.iter().rposition(|f| !f.is_pad)
 }
@@ -111,10 +101,7 @@ impl<'a> CodeGen<'a> {
             elems, fill_val, ..
         } = self.ast.nodes[n].kind.clone()
         {
-            let elem = match self.ast.types[et].kind {
-                TypeKind::Array { sub, .. } => sub,
-                _ => unreachable!(),
-            };
+            let elem = self.ast.types[et].array_sub().expect("an array");
             let count = self.lit_count(n);
             let is_limited = matches!(
                 self.ast.types[et].kind,
@@ -229,10 +216,7 @@ impl<'a> CodeGen<'a> {
 
     pub fn fixed_array_lit_at(&mut self, al: NodeId, base: &str, inroot: bool) {
         let et = self.ast.nodes[al].expr_type.unwrap();
-        let elem = match self.ast.types[et].kind {
-            TypeKind::Array { sub, .. } => sub,
-            _ => unreachable!(),
-        };
+        let elem = self.ast.types[et].array_sub().expect("an array");
         let rel = self.is_rel_ref(elem);
         let count = self.lit_count(al);
         let is_limited = matches!(
@@ -324,7 +308,7 @@ impl<'a> CodeGen<'a> {
             }
             let init = init_for(self.ast, sl, i);
             let ft = ftypes[i].unwrap();
-            let fname = sanitize(&field.name);
+            let fname = Self::sanitize(&field.name);
             let path = format!("{b}.{fname}");
             let Some(init) = init else {
                 self.l(format!("GS_MEMZERO(&{path}, sizeof({path}));"));
@@ -333,7 +317,7 @@ impl<'a> CodeGen<'a> {
             if self.is_rel_ref(ft) {
                 if matches!(self.ast.nodes[init].kind, NodeKind::SelfRef) {
                     let off = baseoff + lo.offs[i];
-                    self.emit_rel_self_at(&format!("(uint8_t *)&{path}"), ft, off, line, inroot);
+                    self.emit_rel_self_at(&format!("(uint8_t *)&{path}"), ft, off, line);
                 } else {
                     let mut f = self.rel_value(init);
                     f.apart = self.rel_slot_apart(ft, et, baseoff + lo.offs[i]);
@@ -365,9 +349,6 @@ impl<'a> CodeGen<'a> {
             let st = self.ast.structinsts[si].st;
             let fields = self.ast.structs[st].fields.clone();
             let ftypes = self.ast.structinsts[si].ftypes.clone();
-            if last_real_field(&fields).is_none() {
-                self.l(format!("GS_MEMZERO(&{base}, sizeof({base}));"));
-            }
             let lo = self.struct_layout(si);
             self.emit_field_set(base, &fields, &ftypes, (&lo, 0), (sl, et), (line, inroot));
             return;
@@ -396,7 +377,7 @@ impl<'a> CodeGen<'a> {
         let fields = self.ast.enums[en].variants[vi].fields.clone();
         if !empty_layout(&fields) {
             let ftypes = self.ast.enuminsts[ei].vftypes[vi].clone();
-            let vname = sanitize(&self.ast.enums[en].variants[vi].name);
+            let vname = Self::sanitize(&self.ast.enums[en].variants[vi].name);
             let sub_base = format!("{base}.u.v_{vname}");
             let lo = self.variant_layout(ei, vi);
             let tag_sz = self.tag_size(en);
@@ -421,10 +402,7 @@ impl<'a> CodeGen<'a> {
 
     pub fn gen_array_lit(&mut self, al: NodeId, stk: &str, lenlv: &str, as_ty: Option<TypeId>) {
         let et = as_ty.or(self.ast.nodes[al].expr_type).unwrap();
-        let elem = match self.ast.types[et].kind {
-            TypeKind::Array { sub, .. } => sub,
-            _ => unreachable!(),
-        };
+        let elem = self.ast.types[et].array_sub().expect("an array");
         let line = self.ast.nodes[al].line;
         let (cap_expr, fill_val, elems) = match &self.ast.nodes[al].kind {
             NodeKind::ArrayLit {
@@ -538,10 +516,6 @@ impl<'a> CodeGen<'a> {
         }
         let si = self.si(et);
         if self.is_frame_obj(et) {
-            if !selfbase.is_empty() {
-                let line = self.ast.nodes[sl].line;
-                self.fail(line, "self references in a frame object are unsupported");
-            }
             self.gen_frame_obj_lit(sl, si, stk, lenlv);
             return;
         }
@@ -563,7 +537,7 @@ impl<'a> CodeGen<'a> {
             }
             let init = init_for(self.ast, sl, i);
             let ft = ftypes[i].unwrap();
-            let fname = sanitize(&field.name);
+            let fname = Self::sanitize(&field.name);
             let flv = format!("{obj}.{fname}");
             if self.is_resz(ft) {
                 let init = init.expect("resizable field must have init");

@@ -147,11 +147,7 @@ impl<'a> CodeGen<'a> {
                 }
             };
             let x = self.load_loc(lv, want_t, ln);
-            if d.k == DstKind::LValue {
-                self.l(format!("{} = {x};", d.s));
-            } else {
-                self.emit_val_store(&d.s, want_t, &x);
-            }
+            self.l(format!("{} = {x};", d.s));
             return;
         }
         self.cg_inline_block_emit_body(n, d);
@@ -485,13 +481,9 @@ impl<'a> CodeGen<'a> {
             }
             let t = lv.t.unwrap();
             if lv.val {
-                if !quiet && (lv.viaref || lv.ispref || !self.stable_dest(lhs)) {
+                if !quiet && (lv.viaref || !self.stable_dest(lhs)) {
                     let (p, lvs) = (self.t(), &lv.s);
-                    let ct = if lv.ispref {
-                        "gs_pref".into()
-                    } else {
-                        self.ct(t, true)
-                    };
+                    let ct = self.ct(t, true);
                     self.l(format!("{ct} *{p} = &({lvs});"));
                     lv.s = format!("(*{p})");
                 }
@@ -567,10 +559,7 @@ impl<'a> CodeGen<'a> {
                     "if ({nn} > {cap}) gs_abort(GS_E_CAPACITY, {loc_a});"
                 ));
                 self.l(format!("*(gs_u32 *)(({}) + 4) = (uint32_t){nn};", lv.s));
-                let sub_ty = match self.ast.types[t].kind {
-                    TypeKind::Array { sub, .. } => sub,
-                    _ => t,
-                };
+                let sub_ty = self.ast.types[t].array_sub().expect("a limited array");
                 let fsz = self.fixed_size(sub_ty);
                 self.l(format!(
                     "GS_MEMCPY(({}) + 8, {src} + 8, (size_t)({nn} * {fsz}));",
@@ -579,7 +568,6 @@ impl<'a> CodeGen<'a> {
                 return;
             }
             if matches!(self.ast.nodes[rhs].kind, NodeKind::Ident { .. })
-                && !lv.ispref
                 && self.whole_store(t)
                 && (self.is_fixed_arr(t)
                     || !matches!(self.ast.types[t].kind, TypeKind::Array { .. }))
@@ -686,9 +674,6 @@ impl<'a> CodeGen<'a> {
             NodeKind::Break(_) => self.cg_break_stmt(n),
             NodeKind::Continue => self.cg_continue_stmt(n),
             NodeKind::Defer(_) => self.cg_defer_stmt(n),
-            NodeKind::StructDecl { .. }
-            | NodeKind::EnumDecl { .. }
-            | NodeKind::AliasDecl { .. } => {}
             NodeKind::FunVal { .. } | NodeKind::SelfRef => {
                 self.fail(self.ast.nodes[n].line, "internal: FunVal/self statement");
             }
@@ -722,21 +707,13 @@ impl<'a> CodeGen<'a> {
                 _ => format!("({tct})GS_F2I({x}, {f}, {lo}, {hi}, \"{nm}\", {a})"),
             };
         }
-        let safe = match self.ast.types[st].kind {
-            TypeKind::PrimInt(s) => {
-                let (slo, shi) = self.int_range(s);
-                slo >= rlo && shi <= rhi
-            }
-            _ => false,
-        };
+        let (slo, shi) = self.int_range(self.int_storage_of(st));
+        let safe = slo >= rlo && shi <= rhi;
         if flat || self.t_eq(st, tt) || safe {
             return format!("({tct})({x})");
         }
         if self.is_u64(Some(st)) {
-            return match is == IntStorage::U64 {
-                true => format!("({x})"),
-                false => format!("({tct})GS_RANGE_U({x}, {}ULL, \"{nm}\", {a})", rhi as u64),
-            };
+            return format!("({tct})GS_RANGE_U({x}, {}ULL, \"{nm}\", {a})", rhi as u64);
         }
         format!("({tct})GS_RANGE((int64_t)({x}), {lo}, {hi}, \"{nm}\", {a})")
     }

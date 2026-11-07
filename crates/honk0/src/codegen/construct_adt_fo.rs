@@ -12,21 +12,6 @@ fn is_arr_or_slice(ast: &Ast, t: TypeId) -> bool {
         TypeKind::Array { .. } | TypeKind::Slice { .. }
     )
 }
-fn arr_sub(ast: &Ast, t: TypeId) -> Option<TypeId> {
-    match ast.types[t].kind {
-        TypeKind::Array { sub, .. } => Some(sub),
-        _ => None,
-    }
-}
-fn sanitize(name: &str) -> String {
-    let mut s = if name.is_empty() {
-        "_".to_string()
-    } else {
-        name.replace('#', "_")
-    };
-    s.push_str("_g");
-    s
-}
 fn last_real_field(fields: &[Field]) -> Option<usize> {
     fields.iter().rposition(|f| !f.is_pad)
 }
@@ -51,10 +36,8 @@ impl<'a> CodeGen<'a> {
         lenlv: &str,
     ) {
         let line = self.ast.nodes[c].line;
-        let (ci_builtin, rt0, fv_body) = match &self.ast.nodes[c].call_info {
-            Some(ci) => (ci.builtin, ci.ret_types.first().copied(), ci.fv_body),
-            None => (-1, None, None),
-        };
+        let ci = self.ast.nodes[c].call_info.as_ref().expect("call_info");
+        let (ci_builtin, rt0, fv_body) = (ci.builtin, ci.ret_types.first().copied(), ci.fv_body);
         let delivered = fv_body.and_then(|fb| self.ast.nodes[fb].expr_type).or(rt0);
         if ci_builtin < 0
             && delivered.is_some_and(|d| self.needs_result_location(d) && self.t_eq(d, et))
@@ -133,14 +116,13 @@ impl<'a> CodeGen<'a> {
         let mut from: Option<TypeId> = None;
         match &self.ast.nodes[n].kind {
             NodeKind::Call { .. } => {
-                if let Some(ci) = &self.ast.nodes[n].call_info {
-                    if let Some(fb) = ci.fv_body {
-                        from = self.ast.nodes[fb].expr_type;
-                    } else if ci.builtin != crate::builtins::BuiltinKind::Copy as i32
-                        && !ci.ret_types.is_empty()
-                    {
-                        from = Some(ci.ret_types[0]);
-                    }
+                let ci = self.ast.nodes[n].call_info.as_ref().expect("call_info");
+                if let Some(fb) = ci.fv_body {
+                    from = self.ast.nodes[fb].expr_type;
+                } else if ci.builtin != crate::builtins::BuiltinKind::Copy as i32
+                    && !ci.ret_types.is_empty()
+                {
+                    from = Some(ci.ret_types[0]);
                 }
             }
             NodeKind::InlineBlock { spec, .. } => {
@@ -176,14 +158,10 @@ impl<'a> CodeGen<'a> {
         ln: Line,
         gen_fn: F,
     ) {
-        if d.k == DstKind::Discard {
-            gen_fn(self, d);
-            return;
-        }
-        let to_varmode = match &self.ast.types[to].kind {
-            TypeKind::Enum { varmode, .. } => *varmode,
-            _ => false,
-        };
+        let to_varmode = matches!(
+            self.ast.types[to].kind,
+            TypeKind::Enum { varmode: true, .. }
+        );
         if to_varmode {
             assert!(d.k == DstKind::Stack);
             if matches!(self.ast.types[from].kind, TypeKind::Variant { .. }) {
@@ -201,10 +179,6 @@ impl<'a> CodeGen<'a> {
             };
             gen_fn(self, &Dst::lvalue(&lvs, Some(from)));
             self.gen_var_enum_from_loc(lv, to, &d.s);
-            if !d.lenlv.is_empty() {
-                let d_lenlv = &d.lenlv;
-                self.l(format!("{d_lenlv} = 0;"));
-            }
             return;
         }
         if matches!(self.ast.types[from].kind, TypeKind::Variant { .. })
@@ -228,7 +202,7 @@ impl<'a> CodeGen<'a> {
             let tc = self.tag_const(ei, vi);
             self.l(format!("{base}.tag = {tc};"));
             let vname = &self.ast.enums[self.ast.enuminsts[ei].en].variants[vi].name;
-            let sname = sanitize(vname);
+            let sname = Self::sanitize(vname);
             gen_fn(
                 self,
                 &Dst::lvalue(format!("{base}.u.v_{sname}"), Some(from)),
@@ -308,7 +282,7 @@ impl<'a> CodeGen<'a> {
         let v_len = v.len;
         self.l(format!("int64_t {nn} = {v_len};"));
         self.emit_array_count(stk, et, lenlv, &nn, true);
-        let sub = arr_sub(self.ast, et).expect("arr sub missing");
+        let sub = self.ast.types[et].array_sub().expect("arr sub missing");
         self.emit_copy_elems(stk, sub, &v.elems, &nn);
     }
 
@@ -326,7 +300,9 @@ impl<'a> CodeGen<'a> {
             let sh = self.fo_tail_hdr(et, &src);
             let top = self.top(stk);
             self.l(format!("{dh}.base = {top};"));
-            let sub = arr_sub(self.ast, self.fo_tail_arr(et)).expect("tail sub missing");
+            let sub = self.ast.types[self.fo_tail_arr(et)]
+                .array_sub()
+                .expect("tail sub missing");
             self.emit_copy_elems(stk, sub, &format!("{sh}.base"), &format!("{sh}.len"));
             return;
         }
@@ -363,7 +339,7 @@ impl<'a> CodeGen<'a> {
                 continue;
             }
             let ft = ftypes[i].expect("field type missing");
-            let sname = sanitize(&fields[i].name);
+            let sname = Self::sanitize(&fields[i].name);
             let flv = format!("{obj}.{sname}");
             if self.is_resz(ft) {
                 if self.is_frame_obj(ft) {
@@ -501,7 +477,7 @@ impl<'a> CodeGen<'a> {
             if psz != 0 {
                 let top = self.top(stk);
                 let vname = &self.ast.enums[en].variants[vi].name;
-                let sname = sanitize(vname);
+                let sname = Self::sanitize(vname);
                 self.l(format!("GS_MEMCPY({top}, &{sv}.u.v_{sname}, {psz});"));
                 self.bump(stk, &psz.to_string());
             }
@@ -551,7 +527,7 @@ impl<'a> CodeGen<'a> {
                 cap_expr,
                 ..
             } = &self.ast.nodes[n].kind
-                && let Some(sub) = arr_sub(self.ast, t)
+                && let Some(sub) = self.ast.types[t].array_sub()
             {
                 let cap = *cap_expr;
                 let fv = *fill_val;
@@ -584,13 +560,7 @@ impl<'a> CodeGen<'a> {
             t: Some(t),
             ..Default::default()
         };
-        if self.is_resz(t) {
-            let mut stk = String::new();
-            let h = self.rz_temp(t, &mut stk);
-            let rz_len = self.rz_len_lv(t, &h);
-            self.gen_any(n, Dst::stack(&stk, Some(t), &rz_len));
-            lv = self.rz_temp_loc(t, &h, &stk);
-        } else if self.is_bytes_t(t) {
+        if self.is_bytes_t(t) {
             let mut stk = String::new();
             lv.s = self.bytes_temp(&mut stk);
             lv.stk = stk.clone();

@@ -25,9 +25,7 @@ impl<'a> CodeGen<'a> {
             self.l(format!("GS_MEMCPY({top}, &{}, {pre});", src.s));
             self.bump(stk, &pre.to_string());
             let tail_sub = self.fo_tail_arr(t);
-            let TypeKind::Array { sub: elem, .. } = self.ast.types[tail_sub].kind else {
-                unreachable!()
-            };
+            let elem = self.ast.types[tail_sub].array_sub().expect("an array");
             self.emit_copy_elems(stk, elem, &format!("{th}.base"), &format!("{th}.len"));
             return;
         }
@@ -180,24 +178,8 @@ impl<'a> CodeGen<'a> {
             self.bump(&stk, "8");
             let lv = self.var_loc(d);
             let d_type = self.ast.vardefs[d].ty.unwrap();
-            let d_reusable = self.ast.vardefs[d].reusable != 0;
             if self.is_resz(d_type) {
                 self.emit_rz_image(lv, d_type, &stk, self.ast.nodes[c].line);
-                if d_reusable {
-                    let p = self.gpools[&d].clone();
-                    let flsz = Self::fl_entry_size(&self.ast.vardefs[d]);
-                    self.emit_val_store(
-                        &stk,
-                        self.ast.int_types[IntStorage::I64 as usize],
-                        &format!("{}.len", p.0),
-                    );
-                    let top = self.top(&stk);
-                    self.l(format!(
-                        "GS_MEMCPY({top}, {}.base, (size_t)({}.len * {flsz}));",
-                        p.0, p.0
-                    ));
-                    self.bump(&stk, &format!("{}.len * {flsz}", p.0));
-                }
             } else if self.is_bytes_t(d_type) {
                 let n = self.t();
                 let szx = self.size_x(d_type, &lv.s);
@@ -304,15 +286,11 @@ impl<'a> CodeGen<'a> {
                 let ct = self.ct(pt, true);
                 let fsz = self.fixed_size(pt);
                 let _ = writeln!(b, "    {ct} a{i} = *({ct} *)p; p += {fsz};");
-                self.push_arg(&mut args, pt, self.is_pool_param(sp, i), &format!("a{i}"));
+                self.push_arg(&mut args, pt, &format!("a{i}"));
             }
         }
         if ki.needssp {
             args.push("0".to_string());
-        }
-        if ki.located {
-            let fn_line = self.ast.functions[self.ast.fnspecs[sp].sf].line;
-            args.push(self.caller_loc(fn_line));
         }
         let _ = writeln!(
             b,
@@ -326,7 +304,6 @@ impl<'a> CodeGen<'a> {
                 "    {{\n        int64_t sz = *(gs_i64 *)p; p += 8; uint8_t *img = p; p += sz;"
             );
             let d_type = self.ast.vardefs[d].ty.unwrap();
-            let d_reusable = self.ast.vardefs[d].reusable != 0;
             if self.is_resz(d_type) {
                 let stk = self.gstks[&d].clone();
                 regions += 1;
@@ -337,19 +314,6 @@ impl<'a> CodeGen<'a> {
                     let _ = writeln!(
                         b,
                         "        GS_MEMCPY(&{gn}, img + 8, {pre});\n        {th}.base = {stk}->top;\n        {th}.len = *(gs_i64 *)img;\n        GS_MEMCPY({stk}->top, img + 8 + {pre}, (size_t)(sz - 8 - {pre}));\n        {stk}->top += sz - 8 - {pre};"
-                    );
-                } else if d_reusable {
-                    let p = self.gpools[&d].clone();
-                    let TypeKind::Array { sub: elem, .. } = self.ast.types[d_type].kind else {
-                        unreachable!()
-                    };
-                    let esz = self.fixed_size(elem);
-                    let flsz = Self::fl_entry_size(&self.ast.vardefs[d]);
-                    regions += 1;
-                    let _ = writeln!(
-                        b,
-                        "        int64_t cnt = *(gs_i64 *)img, ebytes = cnt * {esz};\n        {gn}.base = {stk}->top;\n        {gn}.len = cnt;\n        GS_MEMCPY({stk}->top, img + 8, (size_t)ebytes);\n        {stk}->top += ebytes;\n        gs_stack_init({});\n        {}.base = {}->top;\n        {}.len = *(gs_i64 *)(img + 8 + ebytes);\n        GS_MEMCPY({}->top, img + 16 + ebytes, (size_t)({}.len * {flsz}));\n        {}->top += {}.len * {flsz};",
-                        p.1, p.0, p.1, p.0, p.1, p.0, p.1, p.0
                     );
                 } else {
                     let _ = writeln!(
@@ -426,9 +390,7 @@ impl<'a> CodeGen<'a> {
 
     pub fn append_bytes(&mut self, lv: &Loc, src: &str, n: &str, ln: Line) {
         let v = self.array_view(lv);
-        let TypeKind::Array { akind, .. } = self.ast.types[lv.t.unwrap()].kind else {
-            unreachable!()
-        };
+        let akind = self.array_kind(lv.t.unwrap());
         let copy_fn = Self::copy_fn();
         if akind == ArrayKind::Limited {
             let (ol, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(lv));
@@ -553,9 +515,7 @@ impl<'a> CodeGen<'a> {
     pub fn emit_from_bytes(&mut self, c: NodeId, an: &[NodeId], d0: Dst, ln: Line) -> Vec<String> {
         self.emit_le_check(ln);
         let t = self.ast.nodes[c].call_info.as_ref().unwrap().ret_types[0];
-        let TypeKind::Array { sub: elem, .. } = self.ast.types[t].kind else {
-            unreachable!()
-        };
+        let elem = self.ast.types[t].array_sub().expect("an array");
         let sl = self.gen_pure(an[0]);
         let vf = self.verify_fn(elem);
         let (pay, pn, ok, uv, kv) = (self.t(), self.t(), self.t(), self.t(), self.t());

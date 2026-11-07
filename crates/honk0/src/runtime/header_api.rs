@@ -382,11 +382,10 @@ GS_API void gs_rt_stop(void);
    name, and the functions it calls through them, bound by name as the
    program starts (docs/design/dynamic_externs.md). */
 
-/* A library: the name its block gives and, where the sidecar spells it for
-   a platform, that spelling; NULL where the platform derives its own
-   (name.dll, libname.dylib, libname.so). */
+/* A library: the name its block gives, from which the platform derives
+   its spelling (name.dll, libname.dylib, libname.so). */
 typedef struct gs_dllib {
-    const char *name, *onwindows, *onmacos, *onlinux;
+    const char *name;
 } gs_dllib;
 /* One function: its library's index in the table, the symbol the library
    is asked for, and the pointer the generated code calls through. */
@@ -521,28 +520,10 @@ static GS_UNUSED int64_t gs_thread_spawn(void (*entry)(uint8_t *), const void *a
 
 #endif  /* GS_RUNTIME_OBJECT */
 
-/* ---------------------------------------------------------------------------
-   Slice pools (§5.4, `reusable[]`). A pool's freelist is a tree of its free
-   (index, count) spans, kept on a data stack of its own in nodes of
-   GS_SPAN_NODE bytes (runtime_impl.h). The emitted code grows the element
-   region and fills elements; these only keep the spans, and each takes the
-   freelist's base, its node count and its stack's top, which stays past the
-   last node. Indices and counts are in elements. */
+/* The size of a span tree's node (runtime_impl.h), which std's slice_pool
+   keeps on a node[>..]. */
 
 #define GS_SPAN_NODE 512
-
-/* Where a run of cnt elements goes in a pool of len elements, taken off the
-   freelist: for alloc_slice, and for a slice realloc_slice moves. */
-GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                              int64_t cnt);
-/* realloc_slice growing the non-empty slice [idx, idx + ol), which does not
-   end the array, to cnt elements: where it starts now. The caller copies
-   the elements where that moved. */
-GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                               int64_t idx, int64_t ol, int64_t cnt);
-/* free_slice, and what realloc_slice lets go of: [idx, idx + cnt) back on
-   the freelist. */
-GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx, int64_t cnt);
 
 /* ---------------------------------------------------------------------------
    varint (§3.6): ULEB128; struct/payload/offset values additionally zigzag. */

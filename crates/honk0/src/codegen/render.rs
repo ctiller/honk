@@ -33,10 +33,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn fmt_context(&self, c: NodeId, arg: NodeId) -> NodeId {
-        let ci = match self.ast.nodes[c].call_info.as_ref() {
-            Some(ci) if !ci.fmt_contexts.is_empty() => ci,
-            _ => return c,
-        };
+        let ci = self.ast.nodes[c].call_info.as_ref().expect("call_info");
         let s = (ci.builtin == BuiltinKind::Format as i32) as usize;
         let pos = self.ast.arg_nodes(c)[s..].iter().position(|&a| a == arg);
         pos.and_then(|i| ci.fmt_contexts.get(i).copied())
@@ -171,9 +168,6 @@ impl<'a> CodeGen<'a> {
             }
             TK::Ref { sub, optional, .. } => {
                 let lvt = lv.t.expect("Loc t missing");
-                if !matches!(self.ast.types[lvt].kind, TK::Ref { .. }) {
-                    self.fail(ln, "internal: reference render of a value");
-                }
                 if optional {
                     let x = self.load_loc(lv.clone(), lvt, ln);
                     let rz = self.is_resz(sub);
@@ -335,12 +329,7 @@ impl<'a> CodeGen<'a> {
 
     pub fn ref_arg(&mut self, lv: &Loc, sub: TypeId, ln: Line) -> String {
         if self.is_resz(sub) {
-            let (h, s) = (&lv.hdr, &lv.stk);
-            let msg = "a format overload by reference needs a resizable with its own header";
-            if h.is_empty() || s.is_empty() {
-                self.fail(ln, msg);
-            }
-            return self.rref_of(h, s);
+            return self.rref_of(&lv.hdr, &lv.stk);
         }
         if self.is_bytes_t(sub) {
             let p = if lv.val { "(uint8_t *)&" } else { "" };
@@ -359,32 +348,12 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn pref_arg(&mut self, lv: &Loc, ln: Line) -> String {
-        if lv.hdr.is_empty() || lv.stk.is_empty() || lv.fl.is_empty() || lv.flstk.is_empty() {
-            self.fail(ln, "internal: a pool reference to storage that is no pool");
-        }
-        let p = self.t();
-        self.l(format!(
-            "gs_pref {p} = {{ &{}, {}, &{}, {} }};",
-            lv.hdr, lv.stk, lv.fl, lv.flstk
-        ));
-        p
-    }
-
     pub fn emit_user_format(&mut self, out: &mut Loc, lv: Loc, sp: FnSpecId, ln: Line) {
         assert!(!out.hdr.is_empty() && !out.stk.is_empty());
         self.push_sc(SC_PLAIN);
-        let (outp, pool) = (self.is_pool_param(sp, 0), self.is_pool_param(sp, 1));
-        let (h, s) = (&out.hdr, &out.stk);
-        let r = if outp {
-            self.pref_arg(out, ln)
-        } else {
-            self.rref_of(h, s)
-        };
+        let r = self.rref_of(&out.hdr, &out.stk);
         let pt = self.ast.fnspecs[sp].arg_types[1];
-        let mut arg = if pool {
-            self.pref_arg(&lv, ln)
-        } else if let TypeKind::Ref { sub, .. } = self.ast.types[pt].kind {
+        let mut arg = if let TypeKind::Ref { sub, .. } = self.ast.types[pt].kind {
             self.ref_arg(&lv, sub, ln)
         } else {
             self.load_loc(lv, pt, ln)
@@ -395,15 +364,14 @@ impl<'a> CodeGen<'a> {
         self.mark_flush("*");
         let ki = self.sinfo.get(&sp).cloned().unwrap_or_default();
         if ki.needssp {
-            self.no_stack_across_cycle_call(sp, ln);
             self.note_stack_call(Some(sp), ln);
         }
         let mut args = Vec::new();
-        self.push_arg(&mut args, self.ast.fnspecs[sp].arg_types[0], outp, &r);
+        self.push_arg(&mut args, self.ast.fnspecs[sp].arg_types[0], &r);
         if self.is_large_fixed(pt) {
             args.push(arg);
         } else {
-            self.push_arg(&mut args, pt, pool, &arg);
+            self.push_arg(&mut args, pt, &arg);
         }
         // A nested overload (a handler-bound copy) takes its captures.
         for &fv in &ki.freevars {
@@ -532,9 +500,6 @@ impl<'a> CodeGen<'a> {
         if !self.simple_text(c, t) && !limited {
             let mut out = lv.clone();
             out.lenlv = v.lenlv;
-            if out.hdr.is_empty() {
-                self.fail(ln, "internal: format destination without a header");
-            }
             let rloc = self.rendered_loc(a);
             self.render_loc(&mut out, rloc, t, false, c, ln);
             return;

@@ -1,4 +1,4 @@
-use super::match_range::{match_range, type_bounds};
+use super::match_range::match_range;
 use super::state::*;
 use crate::ast::*;
 use crate::diag::Line;
@@ -307,10 +307,7 @@ impl<'a> CodeGen<'a> {
                 if !self.is_static_limited(et_id) {
                     return s;
                 }
-                let sub = match self.ast.types[et_id].kind {
-                    TypeKind::Array { sub, .. } => sub,
-                    _ => et_id,
-                };
+                let sub = self.ast.types[et_id].array_sub().expect("a limited array");
                 let slv = Loc {
                     val: true,
                     s,
@@ -601,11 +598,11 @@ impl<'a> CodeGen<'a> {
                 if is_wild {
                     self.l(if i == 0 { "{" } else { "} else {" });
                 } else {
-                    let bounds = type_bounds(&self.ast.types[st].kind);
+                    let min = int_range(self.int_storage_of(st)).0;
                     let conds: Vec<_> = arm
                         .ranges
                         .iter()
-                        .map(|r| match_range(&xs, &sct, r, bounds))
+                        .map(|r| match_range(&xs, &sct, r, min))
                         .collect();
                     self.l(format!("{pfx}if ({}) {{", conds.join(" || ")));
                 }
@@ -693,7 +690,6 @@ impl<'a> CodeGen<'a> {
             }
             NodeKind::SliceExpr { .. }
                 if d.k == DstKind::LValue
-                    && !d.pool
                     && d.t.is_some_and(|dt| {
                         matches!(self.ast.types[dt].kind, TypeKind::Slice { .. })
                     })

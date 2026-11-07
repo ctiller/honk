@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::diag::Line;
-use crate::token::{IntStorage, TType};
+use crate::token::IntStorage;
 
 use super::state::*;
 
@@ -87,9 +87,6 @@ impl<'a> CodeGen<'a> {
         if d.k == DstKind::Branch {
             return self.gen_branch(val, d.when, d.s, d.exitscope);
         }
-        if d.k != DstKind::Stack || self.nrvo_bound_at(val, &d.s, &d.lenlv).is_none() {
-            self.no_self_rel_copy(val);
-        }
         let start = if d.k == DstKind::Stack {
             self.exit_start(val, &d.s, &d.lenlv, self.cscopes[si].open0)
         } else {
@@ -175,10 +172,6 @@ impl<'a> CodeGen<'a> {
             let vct = self.var_ct(d);
             return self.l(format!("{vct} {name};"));
         };
-        if self.pref_var(d) {
-            let pv = self.gen_pref_val(init);
-            return self.l(format!("gs_pref {name} = {pv};"));
-        }
         let (nk, tk) = (&self.ast.nodes[init].kind, &self.ast.types[t].kind);
         let in_place = self.is_ctl(init)
             || matches!(nk, NodeKind::Call { .. })
@@ -235,14 +228,12 @@ impl<'a> CodeGen<'a> {
                 *self.openat.entry(stk.clone()).or_default() += 1;
             }
             stk
-        } else if self.ast.vardefs[d].reusable == 0 {
+        } else {
             let stk = self.alloc_stk_frozen(forlocal);
             if self.ast.vardefs[d].is_var {
                 self.stkpending = None;
             }
             stk
-        } else {
-            self.alloc_stk(forlocal)
         };
         self.vstk.insert(d, stk.clone());
         let own = !is_nrvo;
@@ -266,73 +257,7 @@ impl<'a> CodeGen<'a> {
         if own {
             self.save_base(forlocal, &stk, &hdr_base);
         }
-        if self.ast.vardefs[d].reusable != 0 {
-            let flstk = self.alloc_stk(forlocal);
-            let (fln, fl_top) = (self.unique2(&format!("{name}_fl")), self.top(&flstk));
-            self.l(format!("gs_rhdr {fln} = {{ {fl_top}, 0 }};"));
-            self.save_base(forlocal, &flstk, &format!("{fln}.base"));
-            self.vpool.insert(d, (fln, flstk));
-        }
         Dst::stack(stk, Some(t), lenlv)
-    }
-
-    pub fn gen_pref_val(&mut self, n: NodeId) -> String {
-        if self.is_ctl(n) {
-            let t = self.t();
-            self.l(format!("gs_pref {t};"));
-            let mut d = Dst::lvalue(&t, self.ast.nodes[n].expr_type);
-            d.pool = true;
-            self.gen_any(n, d);
-            return t;
-        }
-        if let NodeKind::Unary {
-            op: TType::BitAnd,
-            expr,
-        } = self.ast.nodes[n].kind
-        {
-            if let Some(vd) = self.ast.nodes[expr].vdef.filter(|&v| {
-                matches!(self.ast.nodes[expr].kind, NodeKind::Ident { .. })
-                    && self.ast.vardefs[v].reusable != 0
-            }) {
-                let pl = self
-                    .vpool
-                    .get(&vd)
-                    .or_else(|| self.gpools.get(&vd))
-                    .cloned();
-                let Some((p0, p1)) = pl else {
-                    return self.v_name(vd);
-                };
-                let (t, hlv, vstk) = (self.t(), self.hdr_lv(vd), self.v_stk_of(vd));
-                self.l(format!("gs_pref {t} = {{ &{hlv}, {vstk}, &{p0}, {p1} }};"));
-                return t;
-            }
-            let lv = self.gen_loc(expr);
-            let bad = !lv.ispref
-                || !lv
-                    .t
-                    .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }));
-            if bad {
-                self.fail(
-                    self.ast.nodes[n].line,
-                    "cannot form a reusable pool reference here",
-                );
-            }
-            return lv.s;
-        }
-        if let Some(vd) = self.ast.nodes[n].vdef.filter(|&v| {
-            matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. }) && self.pref_var(v)
-        }) {
-            let vname = self.v_name(vd);
-            return if self.fvptr.contains(&vd) {
-                format!("(*{vname})")
-            } else {
-                vname
-            };
-        }
-        self.fail(
-            self.ast.nodes[n].line,
-            "cannot form a reusable pool reference from this expression",
-        );
     }
 
     pub fn gen_rel_assign(&mut self, lv: Loc, lval: NodeId, rhs: NodeId, ln: Line) {
@@ -374,11 +299,7 @@ impl<'a> CodeGen<'a> {
             };
             return self.l(s);
         }
-        let val_str = if lv.ispref {
-            self.gen_pref_val(rhs)
-        } else {
-            self.gen_x(rhs)
-        };
+        let val_str = self.gen_x(rhs);
         self.l(format!("{} = {val_str};", lv.s));
     }
 
@@ -558,7 +479,6 @@ impl<'a> CodeGen<'a> {
                     }
                     continue;
                 }
-                self.no_self_rel_copy(val);
                 let lenlv = if is_resz_case {
                     format!("(*gs_rl{i})")
                 } else {

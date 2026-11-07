@@ -213,9 +213,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn adapts_to_limited(&self, n: NodeId, want: TypeId) -> bool {
-        let Some(nt) = self.ast.nodes[n].expr_type else {
-            return false;
-        };
+        let nt = self.ast.nodes[n].expr_type.expect("typed node");
         if !self.is_static_limited(want) || self.fillvalues.contains_key(&n) {
             return false;
         }
@@ -229,9 +227,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_into_limited(&mut self, n: NodeId, want: TypeId, dst: &str, overlap: bool) -> bool {
-        let Some(nt) = self.ast.nodes[n].expr_type else {
-            return false;
-        };
+        let nt = self.ast.nodes[n].expr_type.expect("typed node");
         if !self.is_static_limited(want) || self.fillvalues.contains_key(&n) {
             return false;
         }
@@ -677,11 +673,6 @@ impl<'a> CodeGen<'a> {
             return self.gen_construct(n, &d.s, d.t, &d.lenlv);
         }
         if d.k == DstKind::LValue {
-            if d.pool {
-                let pv = self.gen_pref_val(n);
-                self.l(format!("{} = {pv};", d.s));
-                return;
-            }
             if self.gen_into_limited(n, d.t.unwrap(), &d.s, true) {
                 return;
             }
@@ -697,9 +688,6 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let et = self.ast.nodes[n].expr_type;
-        if self.is_void_t(et) {
-            self.fail(self.ast.nodes[n].line, "internal: valueless leaf");
-        }
         let val = if self.is_resz(et.unwrap()) {
             self.gen_loc(n).s
         } else {

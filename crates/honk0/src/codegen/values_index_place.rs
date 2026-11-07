@@ -181,11 +181,7 @@ impl<'a> CodeGen<'a> {
         if matches!(self.ast.types[lvt].kind, TypeKind::Slice { .. }) {
             let p = self.t();
             let elem = v.elem.unwrap();
-            let ct = if self.is_bytes_t(elem) {
-                "uint8_t".into()
-            } else {
-                self.ct(elem, true)
-            };
+            let ct = self.ct(elem, true);
             self.l(format!("{ct} *{p} = {};", v.elems));
             v.elems = p;
         }
@@ -716,11 +712,6 @@ impl<'a> CodeGen<'a> {
             && matches!(self.ast.types[lvt].kind, TypeKind::Variant { .. });
         if (self.is_static_limited(et) && is_sl_arr) || is_var_enum {
             return self.adapt_to_fixed(lv, et, ln);
-        }
-        if lv.ispref && matches!(self.ast.types[et].kind, TypeKind::Ref { .. }) {
-            let t = self.t();
-            self.l(format!("gs_rref {t} = {{ {}.hdr, {}.stk }};", lv.s, lv.s));
-            return t;
         }
         lv.s
     }

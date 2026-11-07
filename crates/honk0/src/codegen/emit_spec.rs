@@ -64,8 +64,8 @@ impl<'a> CodeGen<'a> {
             self.ast.types[d_ty].kind,
             TypeKind::Ref { optional: true, .. }
         );
-        let skip = d_vd.is_var || d_vd.is_global || d_vd.reusable != 0 || !cache_ref(self, d_ty);
-        if skip || opt || self.pref_var(d) || d_vd.captured || self.capturedvars.contains(&d) {
+        let skip = d_vd.is_var || d_vd.is_global || !cache_ref(self, d_ty);
+        if skip || opt || d_vd.captured || self.capturedvars.contains(&d) {
             return None;
         }
         let fixedref = |cg: &Self, t: VarDefId| -> Option<VarDefId> {
@@ -75,7 +75,7 @@ impl<'a> CodeGen<'a> {
                 if cg.refalias.contains_key(&t) { return Some(t); }
                 let v = &cg.ast.vardefs[t];
                 let in_p = cg.ast.fnspecs[cur].params.contains(&t) || cg.cur_info().is_some_and(|i| i.freevars.contains(&t));
-                let bad = v.is_var || v.is_global || v.reusable != 0 || cg.pref_var(t);
+                let bad = v.is_var || v.is_global;
                 if in_p && !bad { Some(t) } else { None }
             }
         };
@@ -91,7 +91,7 @@ impl<'a> CodeGen<'a> {
                 if self.ast.nodes[child].expr_type.is_none_or(|ct| !self.t_eq(d_sub, ct)) { return None; }
                 if let NodeKind::Ident { .. } = self.ast.nodes[child].kind {
                     let (t, ty) = (self.ast.nodes[child].vdef?, self.ast.vardefs[self.ast.nodes[child].vdef?].ty?);
-                    return if self.ast.vardefs[t].reusable != 0 || (!self.is_resz(ty) && !self.is_root(ty)) { None } else { Some(t) };
+                    return if !self.is_resz(ty) && !self.is_root(ty) { None } else { Some(t) };
                 }
                 let (mut n, mut comp) = (child, None);
                 while let NodeKind::Dot { obj, .. } = self.ast.nodes[n].kind {
@@ -109,7 +109,7 @@ impl<'a> CodeGen<'a> {
                         t_id = self.ast.vardefs[t_id].components[fi as usize]; ty = self.ast.vardefs[t_id].ty?;
                     } else { return None; }
                 }
-                let bad = if self.is_resz(ty) { self.ast.vardefs[t_id].reusable != 0 } else { fixedref(self, t_id).is_none() };
+                let bad = !self.is_resz(ty) && fixedref(self, t_id).is_none();
                 if bad { return None; }
                 *path = Some(child);
                 return Some(t_id);
@@ -119,7 +119,7 @@ impl<'a> CodeGen<'a> {
             let t = match self.ast.nodes[init].kind { NodeKind::Ident { .. } => self.ast.nodes[init].vdef, _ => None }?;
             let (ty, init_et) = (self.ast.vardefs[t].ty?, self.ast.nodes[init].expr_type?);
             if !self.t_eq(init_et, d_ty) { return None; }
-            if (self.is_resz(ty) || self.is_root(ty)) && self.ast.vardefs[t].reusable == 0 && self.t_eq(d_sub, ty) { return Some(t); }
+            if (self.is_resz(ty) || self.is_root(ty)) && self.t_eq(d_sub, ty) { return Some(t); }
             if !self.t_eq(ty, d_ty) { return None; }
             if let Some(&target) = self.refalias.get(&t) {
                 *path = self.aliaspath.get(&t).copied();
@@ -202,20 +202,20 @@ impl<'a> CodeGen<'a> {
             .map(|i| i.freevars.clone())
             .unwrap_or_default();
         let carries = |cg: &Self, v: VarDefId| {
-            cg.pref_var(v) || cg.ast.vardefs[v].ty.is_some_and(|t| matches!(cg.ast.types[t].kind, TypeKind::Ref { sub, .. } if cg.is_resz(sub) || cg.is_root(sub)))
+            cg.ast.vardefs[v].ty.is_some_and(|t| matches!(cg.ast.types[t].kind, TypeKind::Ref { sub, .. } if cg.is_resz(sub) || cg.is_root(sub)))
         };
         let (mut fatparam, mut fatfv, mut capresz, mut globals, mut unknown) =
             (false, false, false, false, false);
-        for (i, &p) in self.ast.fnspecs[sp].params.iter().enumerate() {
+        for &p in &self.ast.fnspecs[sp].params {
             if self.knownrootparams.contains_key(&p) {
                 globals = true;
-            } else if carries(self, p) || self.is_pool_param(sp, i) {
+            } else if carries(self, p) {
                 fatparam = true;
             }
         }
         for &fv in &fvs {
             let v = &self.ast.vardefs[fv];
-            if v.reusable != 0 || carries(self, fv) {
+            if carries(self, fv) {
                 fatfv = true;
             } else if v.ty.is_some_and(|t| self.is_resz(t) || self.is_root(t)) {
                 capresz = true;
@@ -319,7 +319,7 @@ impl<'a> CodeGen<'a> {
         let bad_fv2 = self.sinfo.get(&sp).is_some_and(|i| {
             i.freevars.iter().any(|&fv| {
                 let vd = &self.ast.vardefs[fv];
-                vd.reusable != 0 || vd.ty.is_some_and(|t| self.is_resz(t) || self.is_fat_ref(t))
+                vd.ty.is_some_and(|t| self.is_resz(t) || self.is_fat_ref(t))
             })
         });
         if fatparams.is_empty()
@@ -377,7 +377,7 @@ impl<'a> CodeGen<'a> {
             self.toporder.clear(); self.lenslots.clear(); self.growth.clear(); self.loopparent.clear();
             self.loopcons.clear(); self.loopstack.clear(); self.refstkexprs.clear(); self.capstkexprs.clear();
             self.vnames.clear(); self.refalias.clear(); self.aliaspath.clear(); self.aliasbound.clear();
-            self.views.clear(); self.fieldviews.clear(); self.vstk.clear(); self.vpool.clear();
+            self.views.clear(); self.fieldviews.clear(); self.vstk.clear();
             self.poolbases.clear(); self.fvptr.clear(); self.fnused.clear(); self.fnnextsuffix.clear();
             self.nrvo.clear(); self.fdstsaves.clear(); self.openat.clear(); self.dsttop0.clear();
             self.cscopes.clear(); self.body.clear();
@@ -427,13 +427,7 @@ impl<'a> CodeGen<'a> {
             let (mut parts, mut depth, mut start, mut i) = (Vec::new(), 0i32, 0, 0);
             while i < bytes.len() {
                 let c = bytes[i];
-                if c == b'"' || c == b'\'' {
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != c {
-                        if bytes[i] == b'\\' { i += 1; }
-                        i += 1;
-                    }
-                } else if c == b'(' || c == b'[' || c == b'{' { depth += 1; }
+                if c == b'(' || c == b'[' || c == b'{' { depth += 1; }
                 else if c == b')' || c == b']' || c == b'}' { depth -= 1; }
                 else if c == b',' && depth == 0 {
                     parts.push(body[start..i].trim().to_string()); start = i + 1;
@@ -518,7 +512,6 @@ impl<'a> CodeGen<'a> {
                     c! {
                         let pn = self.local_name(sp_params[i]);
                         self.refstkexprs.insert(format!("{pn}.stk"));
-                        if self.is_pool_param(sp, i) { self.refstkexprs.insert(format!("{pn}.flstk")); }
                     }
                 }
             }
@@ -532,7 +525,7 @@ impl<'a> CodeGen<'a> {
             for fv in fvs {
                 c! {
                     let v = &self.ast.vardefs[fv];
-                    if v.ty.is_some_and(|t| self.is_resz(t)) && v.reusable == 0
+                    if v.ty.is_some_and(|t| self.is_resz(t))
                         && let Some(stk) = self.vstk.get(&fv).cloned() { self.capstkexprs.insert(stk); }
                 }
             }

@@ -66,23 +66,6 @@ impl<'a> CodeGen<'a> {
                 };
                 for c in calls {
                     if members.contains(&c.callee) {
-                        if c.offset != 0 {
-                            let m_name = m.map_or_else(
-                                || "<init>".to_string(),
-                                |sp| cg.ast.functions[cg.ast.fnspecs[sp].sf].name.clone(),
-                            );
-                            let c_name = c.callee.map_or_else(
-                                || "<init>".to_string(),
-                                |sp| cg.ast.functions[cg.ast.fnspecs[sp].sf].name.clone(),
-                            );
-                            cg.fail(
-                                c.line,
-                                format!(
-                                    "internal: {m_name} holds {} data stack(s) across its call into the recursive cycle through {c_name} (§7.8)",
-                                    c.offset
-                                ),
-                            );
-                        }
                         continue;
                     }
                     let callee_need = cg.stackneed.get(&c.callee).copied().unwrap_or(0);
@@ -194,14 +177,6 @@ impl<'a> CodeGen<'a> {
             });
     }
 
-    pub fn fl_entry_size(d: &VarDef) -> &'static str {
-        if d.reusable == RU_SLICES {
-            "GS_SPAN_NODE"
-        } else {
-            "8"
-        }
-    }
-
     pub fn inc_open_at(&mut self, stk: &str) {
         *self.openat.entry(stk.to_string()).or_default() += 1;
     }
@@ -247,34 +222,6 @@ impl<'a> CodeGen<'a> {
 
     pub fn sp_top(&self) -> String {
         format!("{} + {}", self.spexpr, self.stknext)
-    }
-
-    pub fn no_stack_across_cycle_call(&self, callee: FnSpecId, ln: Line) {
-        let Some(cur) = self.curspec else { return };
-        if !self.ast.fnspecs[cur].in_cycle
-            || !self.ast.fnspecs[callee].in_cycle
-            || self.stknext == 0
-        {
-            return;
-        }
-        let cycle = |ast: &Ast, mut s: FnSpecId| -> FnSpecId {
-            while let Some(link) = ast.fnspecs[s].cycle_link {
-                s = link;
-            }
-            s
-        };
-        if cycle(self.ast, callee) != cycle(self.ast, cur) {
-            return;
-        }
-        let cur_name = &self.ast.functions[self.ast.fnspecs[cur].sf].name;
-        let cal_name = &self.ast.functions[self.ast.fnspecs[callee].sf].name;
-        self.fail(
-            ln,
-            format!(
-                "internal: {cur_name} holds {} data stack(s) across its call into the recursive cycle through {cal_name} (§7.8)",
-                self.stknext
-            ),
-        );
     }
 
     pub fn large_fixed_on_stack(&self, t: TypeId) -> bool {
@@ -424,11 +371,9 @@ impl<'a> CodeGen<'a> {
     pub fn with_name_scope<R, F: FnOnce(&mut Self) -> R>(&mut self, f: F) -> R {
         let vnames = self.vnames.clone();
         let vstk = self.vstk.clone();
-        let vpool = self.vpool.clone();
         let r = f(self);
         self.vnames = vnames;
         self.vstk = vstk;
-        self.vpool = vpool;
         r
     }
 
@@ -450,35 +395,25 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn param_fields(&mut self, t: TypeId, pool: bool) -> Vec<(String, String)> {
-        const POOL_FIELDS: [(&str, &str); 4] = [
-            ("gs_rhdr *", "hdr"),
-            ("gs_stack *", "stk"),
-            ("gs_rhdr *", "fl"),
-            ("gs_stack *", "flstk"),
-        ];
+    pub fn param_fields(&mut self, t: TypeId) -> Vec<(String, String)> {
+        const FAT_FIELDS: [(&str, &str); 2] = [("gs_rhdr *", "hdr"), ("gs_stack *", "stk")];
         const SLICE_FIELDS: [(&str, &str); 2] = [("void *", "data"), ("int64_t ", "len")];
         let p: &[(&str, &str)] = match () {
-            _ if pool => &POOL_FIELDS,
-            _ if self.is_fat_ref(t) => &POOL_FIELDS[..2],
+            _ if self.is_fat_ref(t) => &FAT_FIELDS,
             _ if matches!(self.ast.types[t].kind, TypeKind::Slice { .. }) => &SLICE_FIELDS,
             _ => &[],
         };
         p.iter().map(|&(a, b)| (a.into(), b.into())).collect()
     }
 
-    pub fn push_arg(&mut self, args: &mut Vec<String>, t: TypeId, pool: bool, v: &str) {
-        let fs = self.param_fields(t, pool);
+    pub fn push_arg(&mut self, args: &mut Vec<String>, t: TypeId, v: &str) {
+        let fs = self.param_fields(t);
         if fs.is_empty() {
             return args.push(v.into());
         }
         let mut x = v.to_string();
         if !Self::is_cname(v) {
-            let ty = if pool {
-                "gs_pref".into()
-            } else {
-                self.ct(t, false)
-            };
+            let ty = self.ct(t, false);
             x = self.t();
             self.l(format!("{ty} {x} = {v};"));
         }
@@ -487,9 +422,8 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    fn add_val(&mut self, p: &mut Vec<String>, t: TypeId, ct: &str, pn: &str, fl: (bool, bool)) {
-        let (pool, d) = fl;
-        let fs = self.param_fields(t, pool);
+    fn add_val(&mut self, p: &mut Vec<String>, t: TypeId, ct: &str, pn: &str, d: bool) {
+        let fs = self.param_fields(t);
         if fs.is_empty() {
             return p.push(format!("{ct} {pn}"));
         }
@@ -514,7 +448,7 @@ impl<'a> CodeGen<'a> {
             let Some(ft) = ft_opt else { continue };
             let rt = self.ast.ref_to(ft, line, false);
             let fn_name = Self::sanitize(&self.ast.structs[st].fields[f].name);
-            let mut fs = self.param_fields(rt, false);
+            let mut fs = self.param_fields(rt);
             if fs.is_empty() {
                 fs.push((format!("{} ", self.ct(rt, true)), String::new()));
             }
@@ -535,12 +469,9 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    fn emit_p(&mut self, p: &mut Vec<String>, n: &str, v: VarDefId, t: TypeId, fl: u8) {
-        let (d, is_fv, pool) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0);
-        if pool {
-            self.emit_core_types();
-            self.add_val(p, t, "gs_pref", n, (true, d));
-        } else if !is_fv && self.splitroots.contains(&v) {
+    fn emit_p(&mut self, p: &mut Vec<String>, n: &str, v: VarDefId, t: TypeId, fl: (bool, bool)) {
+        let (d, is_fv) = fl;
+        if !is_fv && self.splitroots.contains(&v) {
             self.emit_split_root(p, t, n, d);
         } else if self.is_resz(t) {
             self.emit_core_types();
@@ -555,7 +486,7 @@ impl<'a> CodeGen<'a> {
             p.push(format!("uint8_t *{n}"));
         } else if !is_fv && !self.is_large_fixed(t) {
             let ct = self.ct(t, true);
-            self.add_val(p, t, &ct, n, (false, d));
+            self.add_val(p, t, &ct, n, d);
         } else {
             let ty = if is_fv {
                 self.var_ct(v)
@@ -578,21 +509,16 @@ impl<'a> CodeGen<'a> {
             } else {
                 format!("p{i}")
             };
-            let fl = decls as u8 | ((self.is_pool_param(sp, i) as u8) << 2);
-            self.emit_p(&mut p, &n, vd, pt, fl);
+            self.emit_p(&mut p, &n, vd, pt, (decls, false));
         }
         for (i, &fv) in self.sinfo[&sp].freevars.clone().iter().enumerate() {
-            let (reusable, fv_ty) = (
-                self.ast.vardefs[fv].reusable,
-                self.ast.vardefs[fv].ty.expect("fv type"),
-            );
+            let fv_ty = self.ast.vardefs[fv].ty.expect("fv type");
             let n = if decls {
                 self.local_name(fv)
             } else {
                 format!("fv{i}")
             };
-            let fl = decls as u8 | 2 | (((reusable != 0) as u8) << 2);
-            self.emit_p(&mut p, &n, fv, fv_ty, fl);
+            self.emit_p(&mut p, &n, fv, fv_ty, (decls, true));
         }
         let cret = self.sinfo[&sp].cret;
         for (i, &rt) in self.ast.fnspecs[sp].rets.clone().iter().enumerate() {

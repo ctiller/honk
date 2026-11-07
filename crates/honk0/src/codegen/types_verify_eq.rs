@@ -28,10 +28,7 @@ impl<'a> CodeGen<'a> {
         if variant {
             let en = self.ast.enuminsts[self.ei_var(pt)].en;
             vi = match &self.ast.types[pt].kind {
-                TypeKind::Variant {
-                    variant: Some(v), ..
-                } => *v,
-                TypeKind::Variant { name, .. } => self.ast.enums[en].find_variant(name).unwrap(),
+                TypeKind::Variant { variant, .. } => variant.expect("resolved variant"),
                 _ => unreachable!(),
             };
             ts = self.tag_store(en);

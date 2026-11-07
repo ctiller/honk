@@ -37,7 +37,6 @@ pub struct Dst {
     pub s: String,
     pub t: Option<TypeId>,
     pub lenlv: String,
-    pub pool: bool,
     pub when: bool,
     pub exitscope: i32,
 }
@@ -49,7 +48,6 @@ impl Default for Dst {
             s: String::new(),
             t: None,
             lenlv: String::new(),
-            pool: false,
             when: false,
             exitscope: -1,
         }
@@ -232,12 +230,9 @@ pub struct Loc {
     pub s: String,
     pub t: Option<TypeId>,
     pub val: bool,
-    pub ispref: bool,
     pub viaref: bool,
     pub stk: String,
     pub lenlv: String,
-    pub fl: String,
-    pub flstk: String,
     pub lenroot: String,
     pub hdr: String,
     pub hbase: String,
@@ -278,16 +273,6 @@ pub struct OpenedLoop {
     pub si: i32,
     pub loopid: i32,
     pub divisors: Vec<String>,
-}
-
-impl Default for OpenedLoop {
-    fn default() -> Self {
-        Self {
-            si: -1,
-            loopid: -1,
-            divisors: Vec::new(),
-        }
-    }
 }
 
 impl OpenedLoop {
@@ -432,7 +417,6 @@ pub struct CodeGen<'a> {
     pub fnnextsuffix: HashMap<String, i32>,
     pub vnames: HashMap<VarDefId, String>,
     pub vstk: HashMap<VarDefId, String>,
-    pub vpool: HashMap<VarDefId, (String, String)>,
     pub fvptr: BTreeSet<VarDefId>,
     pub nrvo: HashMap<VarDefId, NrvoDest>,
     pub fdstsaves: Vec<String>,
@@ -457,7 +441,6 @@ pub struct CodeGen<'a> {
     pub loopcons: Vec<String>,
     pub gnames: HashMap<VarDefId, String>,
     pub gstks: HashMap<VarDefId, String>,
-    pub gpools: HashMap<VarDefId, (String, String)>,
     pub poolbases: Vec<(VarDefId, String)>,
     pub poolglobals: BTreeSet<VarDefId>,
     pub refalias: HashMap<VarDefId, VarDefId>,
@@ -539,6 +522,13 @@ impl<'a> CodeGen<'a> {
 
     pub fn is_u8(&self, t: TypeId) -> bool {
         matches!(self.ast.types[t].kind, TypeKind::PrimInt(IntStorage::U8))
+    }
+
+    pub fn array_kind(&self, t: TypeId) -> ArrayKind {
+        match self.ast.types[t].kind {
+            TypeKind::Array { akind, .. } => akind,
+            _ => unreachable!("not an array"),
+        }
     }
 
     pub fn int_storage_of(&self, t: TypeId) -> IntStorage {

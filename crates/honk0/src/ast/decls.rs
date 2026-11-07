@@ -245,14 +245,6 @@ pub struct Import {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct DylibSpelling {
-    pub name: String,
-    pub on_windows: String,
-    pub on_macos: String,
-    pub on_linux: String,
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct Package {
     pub name: String,
     pub root: String,

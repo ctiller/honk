@@ -171,9 +171,7 @@ impl<'a> CodeGen<'a> {
         let lv = self.recv_loc(an[0]);
         let v = self.array_view(&lv);
         let elem = v.elem.expect("v.elem missing");
-        let TypeKind::Array { akind: ak, .. } = self.ast.types[lv.t.unwrap()].kind else {
-            unreachable!()
-        };
+        let ak = self.array_kind(lv.t.unwrap());
         let ev = self.elem_value(an[1], elem);
         let r#ref = if ak == ArrayKind::Limited {
             let (nl, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(&lv));
@@ -211,10 +209,8 @@ impl<'a> CodeGen<'a> {
             if self.is_rel_ref(elem) {
                 let facts = self.rel_value(an[1]);
                 self.emit_rel_store(&lv.stk, elem, &ev, ln, facts);
-            } else if ev.is_empty() {
-                self.gen_construct(an[1], &lv.stk, Some(elem), "");
             } else {
-                self.emit_val_store(&lv.stk, elem, &ev);
+                self.gen_construct(an[1], &lv.stk, Some(elem), "");
             }
             self.l(format!("{}++;", v.lenlv));
             e
@@ -241,9 +237,7 @@ impl<'a> CodeGen<'a> {
         let lv = self.recv_loc(an[0]);
         let v = self.array_view(&lv);
         let elem = v.elem.expect("v.elem missing");
-        let TypeKind::Array { akind: ak, .. } = self.ast.types[lv.t.unwrap()].kind else {
-            unreachable!()
-        };
+        let ak = self.array_kind(lv.t.unwrap());
         let mut src = an[1];
         if let NodeKind::Call { .. } = self.ast.nodes[src].kind
             && self.ast.nodes[src]
@@ -363,13 +357,9 @@ impl<'a> CodeGen<'a> {
         let (nv, x) = (self.t(), self.gen_x(n));
         self.l(format!("int64_t {nv} = (int64_t)({x});"));
         let (esz, fail) = (self.fixed_size(elem), self.fail_call(error, msg, ln));
-        if esz != 0 {
-            self.l(format!(
-                "if ((uint64_t){nv} > GS_STACK_RESERVE / {esz}) {fail};"
-            ));
-        } else {
-            self.l(format!("if ({nv} < 0) {fail};"));
-        }
+        self.l(format!(
+            "if ((uint64_t){nv} > GS_STACK_RESERVE / {esz}) {fail};"
+        ));
         nv
     }
 

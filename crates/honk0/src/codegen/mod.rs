@@ -105,7 +105,6 @@ impl<'a> CodeGen<'a> {
             fnnextsuffix: HashMap::new(),
             vnames: HashMap::new(),
             vstk: HashMap::new(),
-            vpool: HashMap::new(),
             fvptr: BTreeSet::new(),
             nrvo: HashMap::new(),
             fdstsaves: Vec::new(),
@@ -130,7 +129,6 @@ impl<'a> CodeGen<'a> {
             loopcons: Vec::new(),
             gnames: HashMap::new(),
             gstks: HashMap::new(),
-            gpools: HashMap::new(),
             poolbases: Vec::new(),
             poolglobals: BTreeSet::new(),
             refalias: HashMap::new(),
@@ -169,14 +167,13 @@ impl<'a> CodeGen<'a> {
     pub fn generate(
         ast: &'a mut Ast,
         runtime_ext_text: &str,
-        headers: &[String],
         norfcheck: bool,
         library: bool,
         maxstacks: i64,
     ) -> Self {
         let mut cg = Self::new(ast, library, norfcheck, maxstacks);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cg.run(runtime_ext_text, headers);
+            cg.run(runtime_ext_text);
         }));
         if let Err(payload) = res {
             match payload.downcast::<CompileError>() {
@@ -187,7 +184,7 @@ impl<'a> CodeGen<'a> {
         cg
     }
 
-    pub fn run(&mut self, runtime_ext_text: &str, headers: &[String]) {
+    pub fn run(&mut self, runtime_ext_text: &str) {
         for t in &self.ast.types {
             if let TypeKind::Ref { pool: Some(p), .. } = t.kind {
                 self.poolglobals.insert(p);
@@ -197,10 +194,8 @@ impl<'a> CodeGen<'a> {
         self.collect_specs();
         let live = self.livespecs.clone();
         for sp in &live {
-            if let Some(info) = self.sinfo.get(sp) {
-                for &fv in &info.freevars {
-                    self.capturedvars.insert(fv);
-                }
+            for &fv in &self.sinfo[sp].freevars {
+                self.capturedvars.insert(fv);
             }
         }
         self.find_known_root_params();
@@ -301,23 +296,9 @@ impl<'a> CodeGen<'a> {
         }
         let dllibs = self.dl_libs();
         if !dllibs.is_empty() {
-            let spelling = |s: &str| {
-                if s.is_empty() {
-                    "0".to_string()
-                } else {
-                    Self::c_str(s.as_bytes())
-                }
-            };
             externs.push_str("static const gs_dllib gs_dllibs[] = {\n");
             for lib in &dllibs {
-                let _ = writeln!(
-                    externs,
-                    "    {{ {}, {}, {}, {} }},",
-                    Self::c_str(lib.name.as_bytes()),
-                    spelling(&lib.on_windows),
-                    spelling(&lib.on_macos),
-                    spelling(&lib.on_linux)
-                );
+                let _ = writeln!(externs, "    {{ {} }},", Self::c_str(lib.as_bytes()));
             }
             externs.push_str("};\nstatic const gs_dlbind gs_dlbinds[] = {\n");
             let mut n = 0;
@@ -328,21 +309,13 @@ impl<'a> CodeGen<'a> {
                 }
                 n += 1;
                 assert!(n <= self.dlbinds);
-                let d = self.dl_spelling(sp);
-                let lib_idx = dllibs
-                    .iter()
-                    .position(|l| Self::same_dylib(l, &d))
-                    .unwrap_or(0);
+                let d = &self.ast.functions[sf].dylib;
+                let lib_idx = dllibs.iter().position(|l| l == d).unwrap_or(0);
                 let cname = Self::c_str(self.ast.functions[sf].cname.as_bytes());
                 let slot = self.dl_slot(sp);
                 let _ = writeln!(externs, "    {{ {lib_idx}, {cname}, (void **)&{slot} }},");
             }
             externs.push_str("};\n");
-        }
-        let mut includes = String::new();
-        for inc in headers {
-            let inc_slash = inc.replace('\\', "/");
-            let _ = writeln!(includes, "#include \"{inc_slash}\"");
         }
         let _ = write!(
             self.head,
@@ -352,8 +325,7 @@ impl<'a> CodeGen<'a> {
         );
         let _ = write!(
             self.result,
-            "\n/* ---- includes ---- */\n{includes}\
-             \n/* ---- extern prototypes ---- */\n{externs}\
+            "\n/* ---- extern prototypes ---- */\n{externs}\
              \n/* ---- prototypes ---- */\n{}\
              \n/* ---- code ---- */\n{}",
             self.protos, self.code
@@ -432,12 +404,7 @@ impl<'a> CodeGen<'a> {
         if let Some(name) = self.filerefs.get(&l.file_idx) {
             return name.clone();
         }
-        let mut f = if l.file_idx < self.ast.sources.len() {
-            self.ast.sources[l.file_idx].0.clone()
-        } else {
-            "?".to_string()
-        };
-        f = f.replace('\\', "/");
+        let f = self.ast.sources[l.file_idx].0.replace('\\', "/");
         let idx = self.filerefs.len();
         let name = self.unique(format!("gs_file{idx}"));
         let _ = writeln!(
@@ -518,31 +485,18 @@ impl<'a> CodeGen<'a> {
         format!("{}_call", self.dl_slot(sp))
     }
 
-    pub fn dl_spelling(&self, sp: FnSpecId) -> DylibSpelling {
-        let sf = self.ast.fnspecs[sp].sf;
-        DylibSpelling {
-            name: self.ast.functions[sf].dylib.clone(),
-            ..Default::default()
-        }
-    }
-
-    pub fn same_dylib(a: &DylibSpelling, b: &DylibSpelling) -> bool {
-        a.name == b.name
-            && a.on_windows == b.on_windows
-            && a.on_macos == b.on_macos
-            && a.on_linux == b.on_linux
-    }
-
-    pub fn dl_libs(&self) -> Vec<DylibSpelling> {
-        let mut firsts: Vec<(Line, DylibSpelling)> = Vec::new();
+    /// The libraries the used extern blocks name, in the order of their
+    /// first declarations.
+    pub fn dl_libs(&self) -> Vec<String> {
+        let mut firsts: Vec<(Line, String)> = Vec::new();
         for &sp in &self.usedexterns {
             let sf = self.ast.fnspecs[sp].sf;
             if self.ast.functions[sf].dylib.is_empty() {
                 continue;
             }
             let l = self.ast.functions[sf].line;
-            let d = self.dl_spelling(sp);
-            if let Some(existing) = firsts.iter_mut().find(|f| Self::same_dylib(&f.1, &d)) {
+            let d = self.ast.functions[sf].dylib.clone();
+            if let Some(existing) = firsts.iter_mut().find(|f| f.1 == d) {
                 if (l.file_idx, l.line) < (existing.0.file_idx, existing.0.line) {
                     existing.0 = l;
                 }

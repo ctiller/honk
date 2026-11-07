@@ -154,10 +154,6 @@ impl<'a> CodeGen<'a> {
         later: bool,
     ) {
         let pt = self.ast.fnspecs[sp].arg_types[i];
-        if self.is_pool_param(sp, i) {
-            let pv = self.gen_pref_val(node);
-            return self.push_arg(args, pt, true, &pv);
-        }
         if self.is_resz(pt) {
             let mut stk = String::new();
             let h = self.rz_temp(pt, &mut stk);
@@ -189,7 +185,7 @@ impl<'a> CodeGen<'a> {
         } else if is_split {
             self.push_root_members(args, pt, val);
         } else {
-            self.push_arg(args, pt, false, &val);
+            self.push_arg(args, pt, &val);
         }
     }
 
@@ -197,19 +193,6 @@ impl<'a> CodeGen<'a> {
         let (name, ty) = (self.v_name(fv), self.ast.vardefs[fv].ty.expect("fv.ty"));
         let ours = self.ast.vardefs[fv].owner_spec == self.curspec;
         let ptr = self.fvptr.contains(&fv);
-        if self.ast.vardefs[fv].reusable != 0 {
-            if ours {
-                let (p, t, vstk) = (self.vpool[&fv].clone(), self.t(), self.vstk[&fv].clone());
-                self.l(format!(
-                    "gs_pref {t} = {{ &{name}, {vstk}, &{}, {} }};",
-                    p.0, p.1
-                ));
-                self.push_arg(args, ty, true, &t);
-            } else {
-                self.push_arg(args, ty, true, &name);
-            }
-            return;
-        }
         let ref_name = if ptr {
             name.clone()
         } else {
@@ -315,7 +298,6 @@ impl<'a> CodeGen<'a> {
         }
         let ln = self.ast.nodes[c].line;
         if ki.needssp {
-            self.no_stack_across_cycle_call(sp, ln);
             self.note_stack_call(Some(sp), ln);
             args.push(self.sp_top());
         }

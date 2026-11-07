@@ -196,9 +196,9 @@ GS_API uint64_t gs_os_random_u64(void) {
 }
 
 /* ---------------------------------------------------------------------------
-   std's slice_pool (stdlib/slice_pool_internal.goose) keeps the span tree
-   of runtime_impl.h's gs_spans_* in nodes of its own and a `tree` field for
-   the header, both of which the program can write. These are those
+   std's slice_pool (stdlib/slice_pool_internal.goose) keeps a span tree
+   (runtime_impl.h) in nodes of its own and a `tree` field for the header,
+   both of which the program can write. These are those
    functions, taking the nodes as its externs pass them and the header
    apart from them, as `hd`, and with everything read from the tree checked
    before it is used: a node number must be one of the nodes past node 0
@@ -211,10 +211,9 @@ GS_API uint64_t gs_os_random_u64(void) {
    they are read. Sums of stored indices and counts wrap. A check that fails
    aborts (GS_E_SPANTREE); a wrong tree that passes them hands out wrong
    spans, which slice_pool checks against its length. New nodes start
-   zeroed, as a pushed `node { .. }` would. reusable[]'s freelist is out of
-   the program's reach, so it keeps the unchecked functions, and this copy
-   goes when reusable[] does. It is here, not beside them, because the
-   externs take a gs_rref, which runtime_ext.h defines. */
+   zeroed, as a pushed `node { .. }` would. They are here, not beside the
+   tree's layout, because the externs take a gs_rref, which runtime_ext.h
+   defines. */
 
 typedef struct {
     gs_sphead *hd;

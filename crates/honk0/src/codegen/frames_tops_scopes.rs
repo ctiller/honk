@@ -579,7 +579,7 @@ impl<'a> CodeGen<'a> {
             NodeKind::Block { stmts, tail, .. } => (stmts.clone(), *tail),
             _ => (Vec::new(), Some(body)),
         };
-        let saved = (self.vnames.clone(), self.vstk.clone(), self.vpool.clone());
+        let saved = (self.vnames.clone(), self.vstk.clone());
         self.push_sc(SC_PLAIN);
         self.l("{");
         self.ind += 1;
@@ -592,7 +592,7 @@ impl<'a> CodeGen<'a> {
         self.pop_sc();
         self.ind -= 1;
         self.l("}");
-        (self.vnames, self.vstk, self.vpool, self.termjump) = (saved.0, saved.1, saved.2, tj);
+        (self.vnames, self.vstk, self.termjump) = (saved.0, saved.1, tj);
     }
 
     pub fn pop_sc(&mut self) {

@@ -429,18 +429,9 @@ impl<'a> CodeGen<'a> {
         let Some((expr, ty, unchecked)) = as_cast_info(&self.ast.nodes[n]) else {
             return self.gen_x(n);
         };
-        if self.ast.types[ty].ix.is_some() {
-            return self.gen_x(n);
-        }
         let x = self.divisor_value(expr, ok);
         let st = self.ast.nodes[expr].expr_type.expect("expr type");
-        let TypeKind::PrimInt(is) = self.ast.types[ty].kind else {
-            return self.gen_x(n);
-        };
-        let st_is = match self.ast.types[st].kind {
-            TypeKind::PrimInt(s) => s,
-            _ => is,
-        };
+        let (is, st_is) = (self.int_storage_of(ty), self.int_storage_of(st));
         if !unchecked && !self.t_eq(st, ty) {
             let (lo, hi) = int_range(is);
             let mut cond = String::new();
@@ -576,11 +567,7 @@ impl<'a> CodeGen<'a> {
         let Some(v) = v else { return true };
         let vd = &self.ast.vardefs[v];
         vd.ty.is_some_and(|t| {
-            self.is_fix(t)
-                && !self.is_large_fixed(t)
-                && !vd.captured
-                && vd.reusable == 0
-                && !self.nrvo.contains_key(&v)
+            self.is_fix(t) && !self.is_large_fixed(t) && !vd.captured && !self.nrvo.contains_key(&v)
         })
     }
 

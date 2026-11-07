@@ -539,21 +539,21 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
 /* ---- Dynamic externs: the libraries the program's extern blocks name ---- */
 
 /* The spelling this platform opens for a library, UTF-8 in buf (GS_OS_PATH_MAX
-   bytes): the sidecar's for the platform, else the block's name. A last
+   bytes), from the block's name. A last
    component without a dot takes the platform's library form (SDL2 is
    SDL2.dll, libSDL2.dylib, libSDL2.so); a spelling with a separator, unless
    absolute, is under the resource directory; a bare one goes to the loader's
    search as it is. 0 where it does not fit or the resource directory is not
    known. */
 static GS_UNUSED int gs_dl_spelling(const gs_dllib *lib, char *buf) {
+    const char *s = lib->name;
 #ifdef _WIN32
-    const char *s = lib->onwindows, *prefix = "", *suffix = ".dll";
+    const char *prefix = "", *suffix = ".dll";
 #elif defined(__APPLE__)
-    const char *s = lib->onmacos, *prefix = "lib", *suffix = ".dylib";
+    const char *prefix = "lib", *suffix = ".dylib";
 #else
-    const char *s = lib->onlinux, *prefix = "lib", *suffix = ".so";
+    const char *prefix = "lib", *suffix = ".so";
 #endif
-    if (!s) s = lib->name;
     size_t len = strlen(s), dir = 0;
     for (size_t i = 0; i < len; i++) {
         int sep = s[i] == '/';
