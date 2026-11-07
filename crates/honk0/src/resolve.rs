@@ -36,6 +36,34 @@ pub fn lookup_alias(ast: &Ast, name: &str, ns: &str) -> Option<AliasId> {
     lookup_alias_qualified(ast, l, q, qual)
 }
 
+/// Alias `aid`'s target, its generics replaced by `args` (a generic alias
+/// over plain types is transparent too, language §3.2).
+fn alias_target(ast: &mut Ast, aid: AliasId, args: &[TypeId]) -> TypeId {
+    let al = &ast.aliases[aid];
+    let ty = al.ty;
+    if al.generics.is_empty() {
+        return ty;
+    }
+    let map: Vec<(String, TypeId)> = al
+        .generics
+        .iter()
+        .map(|g| g.name.clone())
+        .zip(args.iter().copied())
+        .collect();
+    crate::resolve_alias::subst_generics(ast, ty, &map)
+}
+
+/// Whether type `t` (a generic's bound) names a capability.
+pub fn names_capability(ast: &Ast, t: TypeId) -> bool {
+    let (TypeKind::Unresolved { name, ns, .. } | TypeKind::Generic { name, ns, .. }) =
+        &ast.types[t].kind
+    else {
+        return false;
+    };
+    let (l, q, qual) = split_name(name, ns);
+    lookup_type_table(ast, l, q, qual).is_some_and(|t| t.effect_map.contains_key(l))
+}
+
 fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
     if line.file_idx >= ast.sources.len() || line.line == 0 || line.col == 0 {
         return None;
@@ -380,8 +408,19 @@ pub fn resolve_type_names(ast: &mut Ast) {
             r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
         }
     }
+    // (An alias's instance generics, bound by a capability, may be named in
+    // its target, as effects §3.7's instances are: it is specialized per
+    // instance before typechecking.)
     for aid in 0..r.ast.aliases.len() {
-        r.check_unknownin(r.ast.aliases[aid].ty, None, &mut unknownin_seen, 0);
+        let ty = r.ast.aliases[aid].ty;
+        let gens: Vec<GenericParam> = (r.ast.aliases[aid].generics.iter())
+            .filter(|g| {
+                g.bound.is_some_and(|b| names_capability(r.ast, b))
+                    || crate::resolve_alias::plain_generics(r.ast, aid)
+            })
+            .cloned()
+            .collect();
+        r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
     }
 
     let mut alias_state: HashMap<AliasId, u8> = HashMap::new();
@@ -389,7 +428,12 @@ pub fn resolve_type_names(ast: &mut Ast) {
         r.check_alias_cycles(r.ast.aliases[aid].ty, &mut alias_state, 0);
     }
 
-    for tid in 0..r.ast.types.len() {
+    // A worklist: a generic alias's use clones its target, whose own alias
+    // uses are resolved in turn.
+    let mut tid = 0;
+    while tid < r.ast.types.len() {
+        tid += 1;
+        let tid = tid - 1;
         let (name, ns, args, varmode) = match &r.ast.types[tid].kind {
             TypeKind::Unresolved {
                 name,
@@ -403,33 +447,48 @@ pub fn resolve_type_names(ast: &mut Ast) {
         let Some(aid) = lookup_alias(r.ast, &name, &ns) else {
             continue;
         };
+        let plain = crate::resolve_alias::plain_generics(r.ast, aid);
         // An instance's alias is specialized before typechecking.
-        if !r.ast.aliases[aid].generics.is_empty() {
+        if !r.ast.aliases[aid].generics.is_empty() && !plain {
             continue;
         }
 
         let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
 
-        if !args.is_empty() {
-            r.error(
-                did,
-                line,
-                &name,
-                format!("type alias {} takes no type arguments", name),
-            );
+        let want = r.ast.aliases[aid].generics.len();
+        if args.len() != want {
+            let msg = if want == 0 {
+                format!("type alias {} takes no type arguments", name)
+            } else {
+                format!(
+                    "type alias {name} takes {want} type argument{}, given {}",
+                    if want == 1 { "" } else { "s" },
+                    args.len()
+                )
+            };
+            r.error(did, line, &name, msg);
+            if want > 0 {
+                r.make_unknown(tid, &name);
+                continue;
+            }
         }
 
-        let mut target_tid = r.ast.aliases[aid].ty;
+        let mut target_tid = alias_target(r.ast, aid, &args);
         let mut depth = 0;
         while depth <= r.ast.aliases.len() {
             if let TypeKind::Unresolved {
                 name: ref tn,
                 ns: ref tns,
+                args: ref targs,
                 ..
             } = r.ast.types[target_tid].kind
                 && let Some(next_aid) = lookup_alias(r.ast, tn, tns)
+                && (r.ast.aliases[next_aid].generics.is_empty()
+                    || crate::resolve_alias::plain_generics(r.ast, next_aid)
+                        && targs.len() == r.ast.aliases[next_aid].generics.len())
             {
-                target_tid = r.ast.aliases[next_aid].ty;
+                let targs = targs.clone();
+                target_tid = alias_target(r.ast, next_aid, &targs);
                 depth += 1;
                 continue;
             }

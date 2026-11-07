@@ -1,0 +1,290 @@
+// Port of honk0 codegen/emit_spec.rs (part): named result placement in an inline block
+// (open_ib_nrvo) and reference aliases (alias_target, find_ref_aliases).
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .core_ast_diag;
+import .core_ast_token;
+import .core_ast_types;
+import .core_ast_vec;
+import .core_ast_nodes;
+import .core_ast_decls;
+import .core_ast_ir;
+import .clone_walk;
+import .clone_named;
+import .cg_state;
+import .cg_mod;
+import .cg_unused;
+import .cg_frames_tops_scopes;
+
+fn arr_info(t: i64) -> i64, core::ArrayKind {
+    match core::Core::types()[t].kind {
+        Array a => { return a.sub, a.akind; },
+        _ => { return -1, core::ArrayKind.Fixed; },
+    }
+}
+
+fn is_array_t(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        _ => { return false; },
+    }
+}
+
+// The variable the inline block's result is built in place in, or -1.
+fn open_ib_nrvo(ib: i64, d: Dst) -> i64 {
+    var sf = -1;
+    var spec = -1;
+    var body = -1;
+    match core::Core::nodes()[ib].kind {
+        InlineBlock b => { sf = b.sf; spec = b.spec_; body = b.body; },
+        _ => { return -1; },
+    }
+    if d.k != DstKind.Stack || core::len(core::Core::fnspecs()[spec].rets) != 1 { return -1; }
+    var stop = clone::named_result_stop_new();
+    let vd = clone::named_result_of(body, sf, 1, 0, stop, false);
+    if vd < 0 { return -1; }
+    let ct_ = core::Core::vardefs()[vd].ty;
+    if ct_ < 0 { return -1; }
+    if !is_bytes_t(ct_) || core::map_has(core::TAG_CG_NRVO, vd, 0) { return -1; }
+    var nd = nrvodest_default();
+    nd.stk = d.s;
+    nd.inlined = true;
+    if !is_resz(ct_) {
+        if str_text(d.lenlv).len != 0 || d.t < 0 || !t_eq(ct_, d.t) { return -1; }
+        nrvo_set(vd, nd);
+        return vd;
+    }
+    if str_text(d.lenlv).len != 0 {
+        let dt = d.t;
+        if dt < 0 { return -1; }
+        let c_sub, ck = arr_info(ct_);
+        let d_sub, dk = arr_info(dt);
+        let c_some = is_array_t(ct_);
+        let d_some = is_array_t(dt);
+        var elem_ok = false;
+        if d_some { elem_ok = (is_resz(dt) || dk == core::ArrayKind.Var) && c_some && t_eq(c_sub, d_sub); }
+        if !t_eq(ct_, dt) && !(c_some && elem_ok) { return -1; }
+        nd.lenlv = d.lenlv;
+        nd.fo = is_frame_obj(ct_);
+    } else {
+        var at_ = core::at(core::Core::fnspecs()[spec].rets, 0);
+        let at_sub, atk = arr_info(at_);
+        if !is_array_t(at_) || atk != core::ArrayKind.Var { return -1; }
+        if d.t >= 0 {
+            let dt_sub, dtk = arr_info(d.t);
+            if !is_array_t(d.t) || dtk != core::ArrayKind.Var { return -1; }
+            if !t_eq(dt_sub, at_sub) { return -1; }
+            at_ = d.t;
+        }
+        let cur_sub, ck2 = arr_info(at_);
+        if !is_array_t(at_) { return -1; }
+        let c_sub, ck = arr_info(ct_);
+        if !is_array_t(ct_) || !t_eq(c_sub, cur_sub) { return -1; }
+        nd.prefix = true;
+        nd.ls = len_store(at_);
+    }
+    nrvo_set(vd, nd);
+    return vd;
+}
+
+fn cache_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return is_resz(r.sub) || is_root(r.sub); },
+        _ => { return false; },
+    }
+}
+
+fn is_ident_node(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident x => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn expr_is_ref(n: i64) -> bool {
+    let et = core::Core::nodes()[n].expr_type;
+    return et >= 0 && fs_is_ref(et);
+}
+
+// A reference the spec being emitted takes as parameter or captures, and
+// never reassigns, or that is itself an alias; else -1.
+fn fixedref(t: i64, cur: i64) -> i64 {
+    let ty = core::Core::vardefs()[t].ty;
+    if ty < 0 || !cache_ref(ty) { return -1; }
+    if core::map_has(core::TAG_CG_REFALIAS, t, 0) { return t; }
+    let v = core::Core::vardefs()[t];
+    var in_p = core::contains(core::Core::fnspecs()[cur].params, t);
+    let ci = cur_info();
+    if !in_p && ci >= 0 { in_p = core::contains(cg::Cg::sinfos()[ci].freevars, t); }
+    if in_p && !(v.is_var || v.is_global) { return t; }
+    return -1;
+}
+
+fn alias_target(d: i64, init: i64, path: i64&) -> i64 {
+    path = -1;
+    let cur = cg::Cg::st().curspec;
+    if cur < 0 { return -1; }
+    let d_vd = core::Core::vardefs()[d];
+    let d_ty = d_vd.ty;
+    if d_ty < 0 { return -1; }
+    var opt = false;
+    var d_sub = -1;
+    match core::Core::types()[d_ty].kind {
+        Ref r => { opt = r.optional; d_sub = r.sub; },
+        _ => {},
+    }
+    let skip = d_vd.is_var || d_vd.is_global || !cache_ref(d_ty);
+    if skip || opt || d_vd.captured || set_has(core::TAG_CG_CAPTUREDVARS, d) { return -1; }
+    if d_sub < 0 { return -1; }
+    var child = -1;
+    match core::Core::nodes()[init].kind {
+        Unary u => { if u.op == core::TType.BitAnd { child = u.expr; } },
+        _ => {},
+    }
+    if child >= 0 {
+        let cet = core::Core::nodes()[child].expr_type;
+        if cet < 0 || !t_eq(d_sub, cet) { return -1; }
+        if is_ident_node(child) {
+            let t = core::Core::nodes()[child].vdef;
+            if t < 0 { return -1; }
+            let ty = core::Core::vardefs()[t].ty;
+            if ty < 0 { return -1; }
+            if !is_resz(ty) && !is_root(ty) { return -1; }
+            return t;
+        }
+        var n = child;
+        var comp = -1;
+        while true {
+            var obj = -1;
+            match core::Core::nodes()[n].kind {
+                Dot dd => { obj = dd.obj; },
+                _ => {},
+            }
+            if obj < 0 { break; }
+            if !core::node_is_field(core::Core::nodes()[n]) || core::Core::nodes()[obj].expr_type < 0 { return -1; }
+            comp = n;
+            n = obj;
+            if !is_ident_node(n) && expr_is_ref(n) { return -1; }
+        }
+        if !is_ident_node(n) { return -1; }
+        let t = core::Core::nodes()[n].vdef;
+        if t < 0 { return -1; }
+        if n == child { return -1; }
+        var t_id = t;
+        var ty = core::Core::vardefs()[t].ty;
+        if ty < 0 { return -1; }
+        if comp >= 0 && is_root(ty) {
+            let fi = core::Core::nodes()[comp].field_idx;
+            if fi >= 0 && fi < core::len(core::Core::vardefs()[t_id].components) {
+                t_id = core::at(core::Core::vardefs()[t_id].components, fi);
+                ty = core::Core::vardefs()[t_id].ty;
+                if ty < 0 { return -1; }
+            } else {
+                return -1;
+            }
+        }
+        let bad = !is_resz(ty) && fixedref(t_id, cur) < 0;
+        if bad { return -1; }
+        path = child;
+        return t_id;
+    }
+    if !is_ident_node(init) { return -1; }
+    let t = core::Core::nodes()[init].vdef;
+    if t < 0 { return -1; }
+    let ty = core::Core::vardefs()[t].ty;
+    let init_et = core::Core::nodes()[init].expr_type;
+    if ty < 0 || init_et < 0 { return -1; }
+    if !t_eq(init_et, d_ty) { return -1; }
+    if (is_resz(ty) || is_root(ty)) && t_eq(d_sub, ty) { return t; }
+    if !t_eq(ty, d_ty) { return -1; }
+    let target = core::map_get(core::TAG_CG_REFALIAS, t, 0);
+    if target >= 0 {
+        path = core::map_get(core::TAG_CG_ALIASPATH, t, 0);
+        return target;
+    }
+    return fixedref(t, cur);
+}
+
+fn handed_ref(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            if u.op != core::TType.BitAnd { return false; }
+            let r = field_chain_root(u.expr, false);
+            return r >= 0 && is_ident_node(r);
+        },
+        _ => { return false; },
+    }
+}
+
+fn field_chain_root(n0: i64, typed: bool) -> i64 {
+    var n = n0;
+    while true {
+        var obj = -1;
+        match core::Core::nodes()[n].kind {
+            Dot dd => { obj = dd.obj; },
+            _ => {},
+        }
+        if obj < 0 { break; }
+        if !core::node_is_field(core::Core::nodes()[n]) || (typed && core::Core::nodes()[obj].expr_type < 0) { return -1; }
+        n = obj;
+        if !is_ident_node(n) && expr_is_ref(n) { return -1; }
+    }
+    return n;
+}
+
+fn find_ref_aliases(sp: i64) {
+    let ps = core::Core::fnspecs()[sp].params;
+    for i in 0..core::len(ps) {
+        let p = core::at(ps, i);
+        let t = core::map_get(core::TAG_CG_KNOWNROOTPARAMS, p, 0);
+        if t >= 0 { core::map_set(core::TAG_CG_REFALIAS, p, 0, t); }
+    }
+    let body = core::Core::fnspecs()[sp].body;
+    if body < 0 { return; }
+    var stack: i64[>..] = [];
+    stack.push(body);
+    while stack.len > 0 {
+        let n = stack[stack.len - 1];
+        stack.resize(stack.len - 1);
+        var defs = core::empty();
+        var inits = core::empty();
+        var have = false;
+        match core::Core::nodes()[n].kind {
+            VarDecl vd => {
+                if core::len(core::Core::nodes()[n].defs) == core::len(vd.inits) {
+                    defs = core::Core::nodes()[n].defs;
+                    inits = vd.inits;
+                    have = true;
+                }
+            },
+            Call c => {
+                let ci = core::Core::nodes()[n].call_info;
+                if ci >= 0 && core::Core::callinfos()[ci].fv_body >= 0 {
+                    defs = core::Core::callinfos()[ci].fv_params;
+                    inits = c.args;
+                    have = true;
+                }
+            },
+            _ => {},
+        }
+        if have {
+            let m = if core::len(defs) < core::len(inits) { core::len(defs) } else { core::len(inits) };
+            for i in 0..m {
+                let d = core::at(defs, i);
+                var p = -1;
+                let t = alias_target(d, core::at(inits, i), p);
+                if t >= 0 {
+                    core::map_set(core::TAG_CG_REFALIAS, d, 0, t);
+                    if p >= 0 { core::map_set(core::TAG_CG_ALIASPATH, d, 0, p); }
+                }
+            }
+        }
+        clone::run_children(n) { c => stack.push(c); };
+    }
+}

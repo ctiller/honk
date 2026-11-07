@@ -1,0 +1,670 @@
+// Checking one function spec's body once (honk0 typecheck/calls_body.rs):
+// binds the parameters and their root classes, checks the statements and the
+// tail, and restores what the body disturbed. honk0 catches a TcAbort here
+// to abandon a broken function's body; the port's abort ends the check, so
+// that branch is gone (see the report).
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .tc;
+
+// Pushes (v, narrowed) of the named variable at index i of Tc::vars().
+fn body_note_narrowed(i: i64) {
+    let v = tc::Tc::vars()[i];
+    tc::Tc::scratch().push(v);
+    tc::Tc::scratch().push(core::Core::vardefs()[v].narrowed);
+}
+
+// Pushes (v, maybe_assigned) when the variable is assigned already.
+fn body_note_assigned(i: i64) {
+    let v = tc::Tc::vars()[i];
+    if core::Core::vardefs()[v].assigned {
+        tc::Tc::scratch().push(v);
+        tc::Tc::scratch().push(if core::Core::vardefs()[v].maybe_assigned { 1 } else { 0 });
+    }
+}
+
+// Pushes v on Core's scratch when it is not assigned yet (an exit variable).
+fn body_note_exit_var(i: i64) {
+    let v = tc::Tc::vars()[i];
+    if !core::Core::vardefs()[v].assigned { core::Core::scratch().push(v); }
+}
+
+fn body_note_exit_maybe(i: i64) {
+    let v = tc::Tc::vars()[i];
+    if !core::Core::vardefs()[v].assigned {
+        core::Core::scratch().push(if core::Core::vardefs()[v].maybe_assigned { 1 } else { 0 });
+    }
+}
+
+// A list of n zeros (honk0's `resize(n, false)`).
+fn body_zeros(n: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..n { core::Core::scratch().push(0); }
+    return core::close(mark);
+}
+
+// Moves the Vec<Dest> a pool holds aside (honk0's mem::take) onto
+// Tc::dstsave(); returns the base to restore it from.
+fn body_stash_callresults() -> i64 {
+    let base = tc::Tc::dstsave().len;
+    for i in 0..tc::Tc::callresultdsts().len { tc::Tc::dstsave().push(tc::Tc::callresultdsts()[i]); }
+    tc::Tc::trim_callresultdsts(0);
+    return base;
+}
+
+fn body_unstash_callresults(base: i64) {
+    tc::Tc::trim_callresultdsts(0);
+    for i in base..tc::Tc::dstsave().len { tc::Tc::callresultdsts().push(tc::Tc::dstsave()[i]); }
+    tc::Tc::trim_dstsave(base);
+}
+
+fn body_stash_multidests() -> i64 {
+    let base = tc::Tc::dstsave().len;
+    for i in 0..tc::Tc::multidests().len { tc::Tc::dstsave().push(tc::Tc::multidests()[i]); }
+    tc::Tc::trim_multidests(0);
+    return base;
+}
+
+fn body_unstash_multidests(base: i64) {
+    tc::Tc::trim_multidests(0);
+    for i in base..tc::Tc::dstsave().len { tc::Tc::multidests().push(tc::Tc::dstsave()[i]); }
+    tc::Tc::trim_dstsave(base);
+}
+
+fn body_is_void(t: i64) -> bool {
+    return match core::Core::types()[t].kind { Void => true, _ => false };
+}
+
+// roots with every alt whose root is `old` pointing at `new` instead
+// (alt records are shared between copies, so changed ones are copied).
+fn body_retarget(r: core::Roots, old: i64, new: i64) -> core::Roots {
+    var out = r;
+    let mark = core::Core::scratch().len;
+    var changed = false;
+    for k in 0..core::len(r.alts) {
+        let a = core::at(r.alts, k);
+        if core::Core::rootalts()[a].root == old {
+            var na = core::Core::rootalts()[a];
+            na.root = new;
+            core::Core::rootalts().push(na);
+            core::Core::scratch().push(core::Core::rootalts().len - 1);
+            changed = true;
+        } else {
+            core::Core::scratch().push(a);
+        }
+    }
+    let l = core::close(mark);
+    if changed { out.alts = l; }
+    return out;
+}
+
+// A class-root variable for parameter `i` (named after it), unset fields.
+fn body_new_class_root(sf: i64, i: i64) -> i64 {
+    let p = core::at(core::Core::functions()[sf].params, i);
+    return core::new_var_def(core::Core::params()[p].name, core::line_default());
+}
+
+// honk0's `readthrough` closure: whether class k is only read through
+// non-exact threaded references.
+fn body_readthrough(spec: i64, sf: i64, argvals: core::List, k: i64) -> bool {
+    if argvals.n < 0 { return false; }
+    var any = false;
+    var n_params = core::len(core::Core::functions()[sf].params);
+    if core::len(argvals) < n_params { n_params = core::len(argvals); }
+    for i in 0..n_params {
+        let av = core::Core::vals()[core::at(argvals, i)];
+        let sp = core::Core::fnspecs()[spec];
+        if i < core::len(sp.views) {
+            if core::Core::rootargs()[core::at(sp.views, i)].cls == k { return false; }
+        }
+        if i < core::len(sp.roots) {
+            if core::Core::rootargs()[core::at(sp.roots, i)].cls == k {
+                if !core::type_is_ref_or_slice(core::Core::types()[core::at(sp.arg_types, i)]) { return false; }
+                if core::len(av.prov.roots.alts) != 1 { return false; }
+                let alt = core::Core::rootalts()[core::at(av.prov.roots.alts, 0)];
+                if alt.exact { return false; }
+                let r = alt.root;
+                if r < 0 { return false; }
+                if core::Core::vardefs()[r].class_from < 0 { return false; }
+                if !core::Core::vardefs()[r].pool_class {
+                    let te = tc::threaded_of(r);
+                    if te < 0 { return false; }
+                    if tc::Tc::threadedclasses()[te].broken || tc::Tc::threadedclasses()[te].bounded { return false; }
+                }
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+// honk0's reached_through_refs(t, &mut out): the pointee types t reaches
+// through references, added to `out` unless it already holds an equal one.
+fn body_reach_into(t: i64, out: core::List) -> core::List {
+    let omark = core::Core::scratch().len;
+    for i in 0..core::len(out) { core::Core::scratch().push(core::at(out, i)); }
+    let wbase = tc::Tc::scratch().len;
+    let first = tc::ref_pointees(t);
+    for i in 0..core::len(first) { tc::Tc::scratch().push(core::at(first, i)); }
+    while tc::Tc::scratch().len > wbase {
+        let p = tc::Tc::scratch()[tc::Tc::scratch().len - 1];
+        tc::Tc::trim_scratch(tc::Tc::scratch().len - 1);
+        var again = false;
+        for i in omark..core::Core::scratch().len {
+            if !again && tc::type_eq(core::Core::scratch()[i], p) { again = true; }
+        }
+        if again { continue; }
+        core::Core::scratch().push(p);
+        let ps = tc::ref_pointees(p);
+        for i in 0..core::len(ps) { tc::Tc::scratch().push(core::at(ps, i)); }
+    }
+    return core::close(omark);
+}
+
+// Binds the parameters of spec to fresh variables, rooting the reference
+// ones in class roots. Class roots are gathered on Core's scratch from
+// `cb`, the exactness flags on Tc's scratch from `eb`.
+fn body_bind_params(spec: i64, sf: i64, argvals: core::List, oldparams: core::List, cb: i64, eb: i64) {
+    let params = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        let pt = core::at(core::Core::fnspecs()[spec].arg_types, i);
+        let sf_line = core::Core::functions()[sf].line;
+        tc::validate_type(pt, sf_line, ValidPos.Param);
+        let prev = if i < core::len(oldparams) { core::at(oldparams, i) } else { -1 };
+        let p_line = if p.line.line != 0 { p.line } else { sf_line };
+        let vd = tc::new_var(p.name, pt, p_line, p.is_var, prev);
+        core::Core::vardefs()[vd].is_param = true;
+        core::Core::vardefs()[vd].assigned = true;
+        core::Core::vardefs()[vd].maybe_assigned = true;
+        if core::contains(core::Core::fnspecs()[spec].lit_params, i) { core::Core::vardefs()[vd].unsized = true; }
+        if core::type_is_ref_or_slice(core::Core::types()[pt]) {
+            let ra = core::Core::rootargs()[core::at(core::Core::fnspecs()[spec].roots, i)];
+            if ra.unknown {
+                core::roots_set_unknown(core::Core::vardefs()[vd].ref_prov.roots);
+            } else if ra.cls == 0 {
+                core::roots_set(core::Core::vardefs()[vd].ref_prov.roots, -1, true, -1, false);
+            } else {
+                let cls_idx = ra.cls;
+                if core::Core::scratch()[cb + cls_idx] == -1 {
+                    let rv = body_new_class_root(sf, i);
+                    core::Core::vardefs()[rv].depth = ra.depth;
+                    var from = -1;
+                    if argvals.n >= 0 { from = core::roots_root(core::Core::vals()[core::at(argvals, i)].prov.roots); }
+                    core::Core::vardefs()[rv].class_from = from;
+                    core::Core::vardefs()[rv].pool_class = true;
+                    core::Core::vardefs()[rv].class_pool = ra.pool;
+                    core::Core::vardefs()[rv].grow_shrink = ra.grow_shrink;
+                    core::Core::vardefs()[rv].gs_via = ra.gs_via;
+                    core::Core::vardefs()[rv].gs_elems = ra.gs_elems;
+                    core::Core::vardefs()[rv].one_array = ra.one_array;
+                    core::Core::scratch()[cb + cls_idx] = rv;
+                }
+                let cr = core::Core::scratch()[cb + cls_idx];
+                core::Core::vardefs()[cr].class_reach = body_reach_into(pt, core::Core::vardefs()[cr].class_reach);
+                if ra.pool < 0 { core::Core::vardefs()[cr].class_pool = -1; }
+                var is_ref = false;
+                var sub_ty = -1;
+                match core::Core::types()[pt].kind {
+                    Ref r => { is_ref = true; sub_ty = r.sub; },
+                    _ => {},
+                }
+                var non_res = true;
+                if sub_ty >= 0 {
+                    let c = tc::class_of(sub_ty);
+                    non_res = c != core::SizeClass.Resizable
+                        && !(c == core::SizeClass.Root && tc::needs_cycle_stack(sub_ty));
+                }
+                if !is_ref || non_res || !ra.exact { core::Core::vardefs()[cr].pool_class = false; }
+                if !ra.exact { tc::Tc::scratch()[eb + cls_idx] = 0; }
+                core::roots_set(core::Core::vardefs()[vd].ref_prov.roots, cr, true, -1, ra.slot_read);
+                if ra.byte_view { core::Core::vardefs()[cr].content_byte_view = true; }
+            }
+            core::Core::vardefs()[vd].ref_root_known = true;
+            core::Core::vardefs()[vd].ref_prov.writable = ra.writable;
+            core::Core::vardefs()[vd].ref_prov.reusable = ra.reusable;
+            core::Core::vardefs()[vd].ref_prov.byte_view = ra.byte_view;
+        } else if tc::holds_plain_ref(pt) {
+            let ra = core::Core::rootargs()[core::at(core::Core::fnspecs()[spec].roots, i)];
+            if ra.unknown {
+                core::roots_clear(core::Core::vardefs()[vd].ref_prov.roots);
+                core::Core::vardefs()[vd].ref_root_known = true;
+                core::roots_set_unknown(core::Core::vardefs()[vd].contents);
+                core::Core::fnspecs()[spec].params = core::push(core::Core::fnspecs()[spec].params, vd);
+                continue;
+            }
+            var cr = -1;
+            if ra.cls != 0 {
+                let cls_idx = ra.cls;
+                if core::Core::scratch()[cb + cls_idx] == -1 {
+                    let rv = body_new_class_root(sf, i);
+                    core::Core::vardefs()[rv].depth = ra.depth;
+                    var from = -1;
+                    if argvals.n >= 0 { from = tc::holder_root_of(core::Core::vals()[core::at(argvals, i)]); }
+                    core::Core::vardefs()[rv].class_from = from;
+                    core::Core::vardefs()[rv].grow_shrink = ra.grow_shrink;
+                    core::Core::vardefs()[rv].gs_via = ra.gs_via;
+                    core::Core::vardefs()[rv].gs_elems = ra.gs_elems;
+                    core::Core::vardefs()[rv].one_array = ra.one_array;
+                    core::Core::scratch()[cb + cls_idx] = rv;
+                }
+                let cr_id = core::Core::scratch()[cb + cls_idx];
+                core::Core::vardefs()[cr_id].pool_class = false;
+                core::Core::vardefs()[cr_id].class_reach = body_reach_into(pt, core::Core::vardefs()[cr_id].class_reach);
+                tc::Tc::scratch()[eb + cls_idx] = 0;
+                cr = cr_id;
+            }
+            core::Core::vardefs()[vd].content_byte_view = ra.byte_view;
+            core::roots_set(core::Core::vardefs()[vd].ref_prov.roots, cr, ra.held_exact, -1, false);
+            core::Core::vardefs()[vd].ref_root_known = true;
+            var held = core::roots_default();
+            core::roots_set(held, cr, ra.held_exact, -1, ra.slot_read);
+            tc::record_store(vd, held, ra.byte_view, -1, -1, -1, false, false, false);
+        }
+        core::Core::fnspecs()[spec].params = core::push(core::Core::fnspecs()[spec].params, vd);
+    }
+}
+
+// Roots of a parameter owned by another parameter's component.
+fn body_bind_owned_roots(spec: i64) {
+    for i in 0..core::len(core::Core::fnspecs()[spec].roots) {
+        let ra = core::Core::rootargs()[core::at(core::Core::fnspecs()[spec].roots, i)];
+        if ra.owner_param < 0 { continue; }
+        let op = ra.owner_param;
+        let parent = tc::ref_root_of(core::at(core::Core::fnspecs()[spec].params, op));
+        var t = -1;
+        match core::Core::types()[core::at(core::Core::fnspecs()[spec].arg_types, op)].kind {
+            Ref r => { t = r.sub; },
+            _ => {},
+        }
+        if parent >= 0 && t >= 0 {
+            let comp_id = tc::root_component(parent, t, ra.owner_field);
+            let cls_idx = ra.cls;
+            let old = core::at(core::Core::fnspecs()[spec].class_roots, cls_idx);
+            core::Core::fnspecs()[spec].class_roots = core::set_at(core::Core::fnspecs()[spec].class_roots, cls_idx, comp_id);
+            let ps = core::Core::fnspecs()[spec].params;
+            for k in 0..core::len(ps) {
+                let p = core::at(ps, k);
+                core::Core::vardefs()[p].ref_prov.roots = body_retarget(core::Core::vardefs()[p].ref_prov.roots, old, comp_id);
+            }
+        }
+    }
+}
+
+// The held-view classes of the parameters (their holder/slice variables).
+// Set bookkeeping (honk0's `heldset`) is the Tc scratch region from `hb`.
+fn body_bind_views(spec: i64, sf: i64, argvals: core::List, eb: i64, hb: i64) {
+    let sf_params_len = core::len(core::Core::functions()[sf].params);
+    let views_len = core::len(core::Core::fnspecs()[spec].views);
+    let n = if sf_params_len < views_len { sf_params_len } else { views_len };
+    for i in 0..n {
+        let va = core::Core::rootargs()[core::at(core::Core::fnspecs()[spec].views, i)];
+        if va.cls < 0 { continue; }
+        let pt = core::at(core::Core::fnspecs()[spec].arg_types, i);
+        let vd = core::at(core::Core::fnspecs()[spec].params, i);
+        var pt_sub = -1;
+        match core::Core::types()[pt].kind {
+            Ref r => { pt_sub = r.sub; },
+            _ => {},
+        }
+        if pt_sub < 0 { continue; }
+        var pt_is_slice = false;
+        match core::Core::types()[pt_sub].kind {
+            Slice s => { pt_is_slice = true; },
+            _ => {},
+        }
+        var vr = -1;
+        if va.cls > 0 {
+            let cls_idx = va.cls;
+            if core::at(core::Core::fnspecs()[spec].class_roots, cls_idx) == -1 {
+                let rv = body_new_class_root(sf, i);
+                core::Core::vardefs()[rv].depth = va.depth;
+                var from = -1;
+                if argvals.n >= 0 { from = core::roots_root(core::Core::vals()[core::at(argvals, i)].held.roots); }
+                core::Core::vardefs()[rv].class_from = from;
+                core::Core::vardefs()[rv].class_pool = va.pool;
+                core::Core::vardefs()[rv].grow_shrink = va.grow_shrink;
+                core::Core::vardefs()[rv].gs_via = va.gs_via;
+                core::Core::vardefs()[rv].gs_elems = va.gs_elems;
+                core::Core::fnspecs()[spec].class_roots = core::set_at(core::Core::fnspecs()[spec].class_roots, cls_idx, rv);
+            }
+            let rv_id = core::at(core::Core::fnspecs()[spec].class_roots, cls_idx);
+            core::Core::vardefs()[rv_id].class_reach = body_reach_into(pt_sub, core::Core::vardefs()[rv_id].class_reach);
+            core::Core::vardefs()[rv_id].pool_class = false;
+            if va.pool < 0 { core::Core::vardefs()[rv_id].class_pool = -1; }
+            if va.byte_view { core::Core::vardefs()[rv_id].content_byte_view = true; }
+            if pt_is_slice || !va.held_exact { tc::Tc::scratch()[eb + cls_idx] = 0; }
+            vr = rv_id;
+        }
+        let slot_id = tc::ref_root_of(vd);
+        if slot_id < 0 { continue; }
+        var seen = false;
+        for k in hb..tc::Tc::scratch().len { if tc::Tc::scratch()[k] == slot_id { seen = true; } }
+        if seen { continue; }
+        tc::Tc::scratch().push(slot_id);
+        let holder = !pt_is_slice;
+        let pname = core::Core::params()[core::at(core::Core::functions()[sf].params, i)].name;
+        var h = -1;
+        if holder {
+            let sh = core::Core::vardefs()[slot_id].held_holder;
+            if sh >= 0 {
+                h = tc::reset_local(sh);
+            } else {
+                h = core::new_var_def(pname, core::line_default());
+                core::Core::vardefs()[slot_id].held_holder = h;
+            }
+        } else {
+            let ss = core::Core::vardefs()[slot_id].held_slice;
+            if ss >= 0 {
+                h = tc::reset_local(ss);
+            } else {
+                h = core::new_var_def(pname, core::line_default());
+                core::Core::vardefs()[slot_id].held_slice = h;
+            }
+        }
+        core::Core::vardefs()[h].name = pname;
+        core::Core::vardefs()[h].ty = pt_sub;
+        core::Core::vardefs()[h].line = core::Core::functions()[sf].line;
+        core::Core::vardefs()[h].depth = core::Core::vardefs()[vd].depth;
+        core::Core::vardefs()[h].owner_spec = spec;
+        core::Core::vardefs()[h].assigned = true;
+        core::Core::vardefs()[h].ref_root_known = true;
+        if holder {
+            if va.unknown {
+                core::roots_set_unknown(core::Core::vardefs()[h].contents);
+            } else {
+                core::roots_set(core::Core::vardefs()[h].contents, vr, va.held_exact, -1, false);
+            }
+            core::Core::vardefs()[h].content_byte_view = va.byte_view;
+            continue;
+        }
+        if va.unknown {
+            core::roots_set_unknown(core::Core::vardefs()[h].ref_prov.roots);
+        } else {
+            core::roots_set(core::Core::vardefs()[h].ref_prov.roots, vr, true, -1, va.slot_read);
+        }
+        core::Core::vardefs()[h].ref_prov.writable = va.writable;
+        core::Core::vardefs()[h].ref_prov.reusable = va.reusable;
+        core::Core::vardefs()[h].ref_prov.byte_view = va.byte_view;
+        core::Core::vardefs()[h].ref_prov.fresh_view = va.byte_view;
+    }
+}
+
+// The result types of a function with written results.
+fn body_declare_rets(spec: i64, sf: i64) {
+    let sf_line = core::Core::functions()[sf].line;
+    let rets = core::Core::functions()[sf].rets;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        var ct = tc::subst(rt);
+        if core::is_rel_ref(core::Core::types()[rt]) {
+            let sf_name = core::Core::functions()[sf].name;
+            let ct_str = tc::type_str(ct);
+            let loaded = tc::load_type(ct);
+            let load_str = tc::type_str(loaded);
+            tc::error_line(sf_line, core::intern(f"function {core::text(sf_name)} cannot return {core::text(ct_str)}: a result is a value, never a relative reference (§3.9); return {core::text(load_str)}, which a relative slot receiving it encodes"));
+        }
+        ct = tc::value_type(ct);
+        tc::validate_type(ct, sf_line, ValidPos.Ret);
+        core::Core::fnspecs()[spec].rets = core::push(core::Core::fnspecs()[spec].rets, ct);
+    }
+    core::Core::fnspecs()[spec].rets_known = true;
+}
+
+// The tail expression of the body, checked as the function's value (or
+// as a statement when the function yields nothing).
+fn body_check_tail(spec: i64, sf: i64, fi: i64, body_node: i64, tail0: i64) {
+    var tail_node = tail0;
+    let rets_known = core::Core::fnspecs()[spec].rets_known;
+    let n_rets0 = core::len(core::Core::fnspecs()[spec].rets);
+    let asvalue = !(rets_known && n_rets0 == 0) && !tc::is_valueless_tail(tail_node);
+    if !asvalue {
+        tc::check_stmt_expr(tail_node);
+        if tc::Tc::st().reachable && core::Core::fnspecs()[spec].rets_known && core::len(core::Core::fnspecs()[spec].rets) != 0 {
+            let atn = core::Core::functions()[sf].name_at;
+            tc::error_line(atn, core::intern(f"function {core::text(core::Core::functions()[sf].name)} must return value(s)"));
+        }
+        return;
+    }
+    var expected = -1;
+    if rets_known && n_rets0 == 1 { expected = core::at(core::Core::fnspecs()[spec].rets, 0); }
+    let save_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = true;
+    let save_retvalnode = tc::Tc::st().retvalnode;
+    tc::Tc::st().retvalnode = tail_node;
+    let rdest0 = tc::result_dest(spec, 0);
+    let save_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = rdest0;
+    let save_multidestnode = tc::Tc::st().multidestnode;
+    tc::Tc::st().multidestnode = tail_node;
+    var n_rets = core::len(core::Core::fnspecs()[spec].rets);
+    if n_rets < 1 { n_rets = 1; }
+    let md_base = body_stash_multidests();
+    for i in 0..n_rets { tc::Tc::multidests().push(tc::result_dest(spec, i)); }
+    var tv = core::val_default();
+    if core::Core::fnspecs()[spec].rets_known {
+        tv = tc::check_value(tail_node, expected, false, false, false);
+    } else {
+        tv = tc::check_inferred_result(tail_node, spec);
+    }
+    match core::Core::nodes()[body_node].kind {
+        Block b => { core::Core::nodes()[body_node].kind = core::NodeKind.Block { stmts: b.stmts, tail: tail_node, broken_at: b.broken_at }; },
+        _ => {},
+    }
+    body_unstash_multidests(md_base);
+    tc::Tc::st().multidestnode = save_multidestnode;
+    tc::Tc::st().curdst = save_curdst;
+    tc::Tc::st().retvalnode = save_retvalnode;
+    tc::Tc::st().inreturn = save_inreturn;
+    if tc::Tc::st().reachable {
+        if tv.ty >= 0 && body_is_void(tv.ty) {
+            if core::Core::fnspecs()[spec].rets_known && core::len(core::Core::fnspecs()[spec].rets) != 0 {
+                // At the tail that yields nothing.
+                let atn = core::Core::nodes()[tail_node].line;
+                tc::error_line(atn, core::intern(f"function {core::text(core::Core::functions()[sf].name)} must return value(s)"));
+            }
+        } else {
+            core::Core::vals().push(tv);
+            let vals = core::one(core::Core::vals().len - 1);
+            tc::record_return(spec, vals, tail_node);
+            tc::note_exit(fi, -1);
+            tc::Tc::st().reachable = false;
+        }
+    }
+}
+
+fn check_spec_body_once(spec: i64, argvals: core::List, callline: core::Line, call: i64) {
+    core::Core::fnspecs()[spec].in_progress = true;
+    var depth = 0;
+    for i in 0..tc::Tc::frames().len {
+        let fr = tc::Tc::frames()[i];
+        if fr.sf >= 0 && !fr.isfunval { depth++; }
+    }
+    if depth > 500 {
+        tc::error_line(callline, core::intern(f"compile-time call path too deep for the compiler's stack ({depth} nested calls)"));
+    }
+    let sf = core::Core::fnspecs()[spec].sf;
+    if core::Core::functions()[sf].is_extern {
+        tc::check_extern_spec(spec);
+        return;
+    }
+    core::Core::fnspecs()[spec].record.event_start = tc::Tc::storeevents().len;
+    core::Core::fnspecs()[spec].env_reads = core::empty();
+    let oldparams = core::Core::fnspecs()[spec].params;
+    core::Core::fnspecs()[spec].params = core::empty();
+    let lexframe = tc::lex_frame_sf(core::Core::fnspecs()[spec].lex_parent, sf);
+
+    // outernarrowed: (v, narrowed) pairs on Tc's scratch from na; outerassigned
+    // (v, maybe_assigned) pairs from nb; both until the body is done.
+    let na = tc::Tc::scratch().len;
+    tc::each_named_var(lexframe, spec) { i => body_note_narrowed(i) };
+    for gi in 0..core::globals_len() {
+        let defs = core::Core::nodes()[core::globals_at(gi)].defs;
+        for k in 0..core::len(defs) {
+            let v = core::at(defs, k);
+            tc::Tc::scratch().push(v);
+            tc::Tc::scratch().push(core::Core::vardefs()[v].narrowed);
+        }
+    }
+    let nb = tc::Tc::scratch().len;
+    tc::each_named_var(lexframe, spec) { i => body_note_assigned(i) };
+    let nc = tc::Tc::scratch().len;
+    let m1 = core::Core::scratch().len;
+    tc::each_named_var(lexframe, spec) { i => body_note_exit_var(i) };
+    let exit_vars = core::close(m1);
+    let m2 = core::Core::scratch().len;
+    tc::each_named_var(lexframe, spec) { i => body_note_exit_maybe(i) };
+    let exit_maybeonentry = core::close(m2);
+    var exits = BodyExits {
+        vars: exit_vars,
+        assigned: body_zeros(core::len(exit_vars)),
+        maybeassigned: body_zeros(core::len(exit_vars)),
+        maybeonentry: exit_maybeonentry,
+        reached: false,
+    };
+
+    var f = tc::frame_new();
+    f.sf = sf;
+    f.spec_ = spec;
+    f.lexspec = spec;
+    f.lexframe = lexframe;
+    if f.lexframe >= 0 {
+        let parent = core::Core::fnspecs()[spec].lex_parent;
+        let d = core::map_get(core::TAG_TC_DECLSITEOF, parent, sf);
+        if d >= 0 { f.decl = d; }
+    }
+    f.scopebase = tc::Tc::scopes().len;
+    f.varbase = tc::Tc::vars().len;
+    f.callline = callline;
+    f.expansiontrace = tc::active_expansion_trace();
+    f.argvals = argvals;
+    f.call = call;
+    tc::Tc::bodyexits().push(exits);
+    f.exits = tc::Tc::bodyexits().len - 1;
+    tc::Tc::frames().push(f);
+    let fi = tc::Tc::frames().len - 1;
+    tc::Tc::outerbodies().push(tc::Tc::st().cur);
+    tc::Tc::st().cur = tc::bodystate_default();
+    tc::Tc::frames()[fi].bodyidx = tc::Tc::outerbodies().len;
+    let savereach = tc::Tc::st().reachable;
+    let save_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = tc::dest_default();
+    let crd_base = body_stash_callresults();
+    let save_callresulttype = tc::Tc::st().callresulttype;
+    tc::Tc::st().callresulttype = -1;
+    let save_constslot = tc::Tc::st().constslot;
+    tc::Tc::st().constslot = false;
+    let save_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = false;
+    tc::Tc::st().reachable = true;
+    tc::push_scope(ScopeKind.Fn, -1);
+
+    var nclasses = 0;
+    let sp0 = core::Core::fnspecs()[spec];
+    for i in 0..core::len(sp0.roots) {
+        let c = core::Core::rootargs()[core::at(sp0.roots, i)].cls;
+        if c > nclasses { nclasses = c; }
+    }
+    for i in 0..core::len(sp0.views) {
+        let c = core::Core::rootargs()[core::at(sp0.views, i)].cls;
+        if c > nclasses { nclasses = c; }
+    }
+    // classroots on Core's scratch from cb (-1 = unset); exactrefs on Tc's from eb.
+    let classroots0 = sp0.class_roots;
+    core::Core::fnspecs()[spec].class_roots = core::empty();
+    let cb = core::Core::scratch().len;
+    let ncr = if core::len(classroots0) < nclasses + 1 { nclasses + 1 } else { core::len(classroots0) };
+    for k in 0..ncr { core::Core::scratch().push(if k < core::len(classroots0) { core::at(classroots0, k) } else { -1 }); }
+    let eb = tc::Tc::scratch().len;
+    for k in 0..ncr { tc::Tc::scratch().push(1); }
+    body_bind_params(spec, sf, argvals, oldparams, cb, eb);
+    core::Core::fnspecs()[spec].class_roots = core::close(cb);
+    body_bind_owned_roots(spec);
+    let hb = tc::Tc::scratch().len;
+    body_bind_views(spec, sf, argvals, eb, hb);
+    tc::Tc::trim_scratch(hb);
+
+    if core::Core::fnspecs()[spec].rounds == 0 {
+        let crl = core::Core::fnspecs()[spec].class_roots;
+        for k in 1..core::len(crl) {
+            let cr = core::at(crl, k);
+            if cr == -1 || core::Core::vardefs()[cr].pool_class { continue; }
+            if eb + k < tc::Tc::scratch().len && tc::Tc::scratch()[eb + k] == 1 {
+                tc::note_threaded_class(cr);
+            } else if body_readthrough(spec, sf, argvals, k) {
+                tc::note_threaded_class(cr);
+                let te = tc::threaded_of(cr);
+                if te >= 0 { tc::Tc::threadedclasses()[te].bounded = true; }
+            }
+        }
+    }
+    tc::Tc::trim_scratch(eb);
+
+    if core::Core::functions()[sf].has_rets && !core::Core::fnspecs()[spec].rets_known { body_declare_rets(spec, sf); }
+
+    if core::Core::fnspecs()[spec].body < 0 {
+        let body_node0 = core::Core::functions()[sf].body;
+        core::Core::fnspecs()[spec].body = clone::clone_tree(body_node0);
+    }
+    let body_node = core::Core::fnspecs()[spec].body;
+    tc::Tc::blockpos().push(BlockPos { block_: body_node, idx: 0, scopeidx: tc::Tc::scopes().len - 1 });
+    tc::check_stmts(body_node);
+    let tail = core::tail_of(body_node);
+    if tail >= 0 { body_check_tail(spec, sf, fi, body_node, tail); }
+    tc::Tc::trim_blockpos(tc::Tc::blockpos().len - 1);
+
+    if tc::Tc::st().reachable {
+        tc::note_exit(fi, -1);
+        if core::Core::fnspecs()[spec].rets_known && core::len(core::Core::fnspecs()[spec].rets) != 0 {
+            let atn = core::Core::functions()[sf].name_at;
+            tc::error_line(atn, core::intern(f"function {core::text(core::Core::functions()[sf].name)} can fall off the end without returning value(s)"));
+        }
+    }
+    let exits_id = tc::Tc::frames()[fi].exits;
+    exits = tc::Tc::bodyexits()[exits_id];
+    tc::Tc::frames()[fi].exits = -1;
+    tc::Tc::trim_bodyexits(exits_id);
+    core::Core::fnspecs()[spec].rets_known = true;
+    tc::named_result_copy_warning(spec);
+    tc::check_named_result_uses(spec);
+    tc::pop_scope();
+    tc::Tc::trim_frames(tc::Tc::frames().len - 1);
+    var k = na;
+    while k < nb {
+        core::Core::vardefs()[tc::Tc::scratch()[k]].narrowed = tc::Tc::scratch()[k + 1];
+        k += 2;
+    }
+    k = nb;
+    while k < nc {
+        core::Core::vardefs()[tc::Tc::scratch()[k]].maybe_assigned = tc::Tc::scratch()[k + 1] == 1;
+        k += 2;
+    }
+    tc::Tc::trim_scratch(na);
+    if exits.reached {
+        for i in 0..core::len(exits.vars) {
+            let v = core::at(exits.vars, i);
+            core::Core::vardefs()[v].assigned = core::at(exits.assigned, i) == 1;
+            core::Core::vardefs()[v].maybe_assigned = core::at(exits.maybeassigned, i) == 1;
+        }
+    }
+    core::Core::fnspecs()[spec].record.may_return = exits.reached;
+    tc::Tc::st().reachable = savereach;
+    tc::record_env_exits(spec);
+    core::Core::fnspecs()[spec].in_progress = false;
+    core::Core::fnspecs()[spec].record.event_end = tc::Tc::storeevents().len;
+    core::Core::fnspecs()[spec].rounds += 1;
+    let ob = tc::Tc::outerbodies().len - 1;
+    tc::Tc::st().cur = tc::Tc::outerbodies()[ob];
+    tc::Tc::trim_outerbodies(ob);
+    tc::Tc::st().curdst = save_curdst;
+    body_unstash_callresults(crd_base);
+    tc::Tc::st().callresulttype = save_callresulttype;
+    tc::Tc::st().constslot = save_constslot;
+    tc::Tc::st().inreturn = save_inreturn;
+}

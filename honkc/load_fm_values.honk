@@ -1,0 +1,233 @@
+// The values of a frontmatter block (honk0 frontmatter.rs): the entries
+// `key: value` of its text, read with the standard lexer (honkc/lexer.honk)
+// instead of honk0's combinator parser. A value is a string (regular or
+// """ multi-line), an integer, a list of strings, or a bare word taken as
+// a string. A `#` comment is blanked by split_frontmatter before lexing,
+// and an entry may end in `,` or `;`.
+namespace load;
+import .core;
+import .demand.core;
+import .sym;
+import .list;
+import .token;
+import .lexer;
+import .load_path;
+
+// honk0 frontmatter.rs Frontmatter. Optional strings are a symbol, -1 for
+// None; optional numbers have a has_ flag; optional lists have n -1.
+struct Frontmatter {
+    present: bool,
+    specs: core::List,          // syms
+    expect: i64,
+    stdout: i64,
+    wrong_stdout: i64,
+    stderr: i64,
+    wrong_stderr: i64,
+    has_exit: bool,
+    exit: i64,
+    has_wrong_exit: bool,
+    wrong_exit: i64,
+    counterpart: i64,
+    phase: i64,
+    line: i64,                  // -1 = none
+    column: i64,                // -1 = none
+    message: i64,
+    timeout: i64,
+    command: core::List,        // n -1 = none
+    files: core::List,
+    writes: core::List,
+    wrong_writes: core::List,
+    stdin: i64,
+    unknown: core::List,        // syms
+    body_offset: i64,
+    body_line: i64,
+}
+
+fn fm_empty() -> Frontmatter {
+    return Frontmatter {
+        present: false, specs: core::empty(), expect: -1, stdout: -1, wrong_stdout: -1,
+        stderr: -1, wrong_stderr: -1, has_exit: false, exit: 0, has_wrong_exit: false,
+        wrong_exit: 0, counterpart: -1, phase: -1, line: -1, column: -1, message: -1,
+        timeout: -1, command: core::none(), files: core::none(), writes: core::none(),
+        wrong_writes: core::none(), stdin: -1, unknown: core::empty(), body_offset: 0,
+        body_line: 0,
+    };
+}
+
+// honk0's Value.
+struct FmValue {
+    kind: i64,       // 0 string, 1 integer, 2 list; -1 with err set
+    s: i64,          // sym
+    n: i64,
+    l: core::List,
+    next: i64,       // the next token
+    err: i64,        // sym, 0 = none
+}
+
+fn fm_err(msg: i64, at: i64) -> FmValue {
+    return FmValue { kind: -1, s: 0, n: 0, l: core::empty(), next: at, err: msg };
+}
+
+fn error_text(src: const u8[:], t: tok::Tok) -> i64 {
+    var m: u8[>..] = [];
+    lex::message(src, t, m);
+    return core::intern(f"frontmatter parse error: {m}");
+}
+
+fn is_word_text(t: const u8[:]) -> bool {
+    guard t.len > 0 else { return false; }
+    let c = t[0];
+    guard (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' else { return false; }
+    for d in t {
+        if !((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || d == '_' || (d >= '0' && d <= '9')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The value at token p: a string literal, an integer (an optional '-' right
+// before its digits), or a bare word.
+fn scalar_value(src: const u8[:], toks: const tok::Tok[:], p: i64) -> FmValue {
+    let t = toks[p];
+    if t.kind == tok::Kind.Error { return fm_err(error_text(src, t), p); }
+    if t.kind == tok::Kind.StrLit {
+        var b: u8[>..] = [];
+        lex::str_value(src, t, b);
+        return FmValue { kind: 0, s: core::intern(b), n: 0, l: core::empty(), next: p + 1, err: 0 };
+    }
+    var q = p;
+    var neg = false;
+    if t.kind == tok::Kind.Minus && toks[p + 1].kind == tok::Kind.IntLit && toks[p + 1].pos == t.end {
+        neg = true;
+        q = p + 1;
+    }
+    if toks[q].kind == tok::Kind.IntLit {
+        let v, ok = lex::int_value(src, toks[q]);
+        if !ok || v > 9223372036854775807 {
+            return fm_err(core::intern("frontmatter parse error: number too large to fit in target type"), p);
+        }
+        let n = v as! i64;
+        return FmValue { kind: 1, s: 0, n: if neg { 0 - n } else { n }, l: core::empty(), next: q + 1, err: 0 };
+    }
+    if !neg && is_word_text(src[t.pos..t.end]) {
+        return FmValue { kind: 0, s: core::intern(src[t.pos..t.end]), n: 0, l: core::empty(), next: p + 1, err: 0 };
+    }
+    return fm_err(core::intern("frontmatter parse error: expected a value"), p);
+}
+
+// The value at token p: a scalar, or a list of strings.
+fn parse_value(src: const u8[:], toks: const tok::Tok[:], p: i64) -> FmValue {
+    guard toks[p].kind == tok::Kind.LBracket else { return scalar_value(src, toks, p); }
+    let mark = core::Core::scratch().len;
+    var q = p + 1;
+    loop {
+        if toks[q].kind == tok::Kind.RBracket { q++; break; }
+        let v = scalar_value(src, toks, q);
+        if v.err != 0 || toks[q].kind != tok::Kind.StrLit {
+            core::Core::trim(mark);
+            if v.err != 0 { return v; }
+            return fm_err(core::intern("frontmatter parse error: expected a string in a list"), q);
+        }
+        core::Core::scratch().push(v.s);
+        q = v.next;
+        if toks[q].kind == tok::Kind.Comma { q++; }
+        else if toks[q].kind != tok::Kind.RBracket {
+            core::Core::trim(mark);
+            return fm_err(core::intern("frontmatter parse error: expected , or ] in a list"), q);
+        }
+    }
+    let l = core::close(mark);
+    return FmValue { kind: 2, s: 0, n: 0, l: l, next: q, err: 0 };
+}
+
+fn wrong_type(k: const u8[:]) -> i64 {
+    return core::intern(f"frontmatter key {k} has the wrong type");
+}
+
+// Timeout names and their seconds (honk0's TIMEOUT_TABLE): -1 for none.
+fn lookup_timeout(name: const u8[:]) -> i64 {
+    if name == "short" { return 5; }
+    if name == "moderate" { return 30; }
+    if name == "long" { return 120; }
+    if name == "eternal" { return 3600; }
+    return -1;
+}
+
+// Sets the frontmatter field of key k to v; an error symbol or 0.
+fn assign(fm: Frontmatter&, key: i64, v: FmValue) -> i64 {
+    let k = core::text(key);
+    if k == "spec" || k == "command" || k == "files" || k == "writes" || k == "wrong_writes" {
+        guard v.kind == 2 else { return wrong_type(k); }
+        if k == "spec" {
+            for i in 0..core::len(v.l) { fm.specs = core::push(fm.specs, core::at(v.l, i)); }
+        } else if k == "command" { fm.command = v.l; }
+        else if k == "files" { fm.files = v.l; }
+        else if k == "writes" { fm.writes = v.l; }
+        else { fm.wrong_writes = v.l; }
+        return 0;
+    }
+    if k == "exit" || k == "wrong_exit" || k == "line" || k == "column" {
+        guard v.kind == 1 else { return wrong_type(k); }
+        if k == "exit" { fm.has_exit = true; fm.exit = v.n; }
+        else if k == "wrong_exit" { fm.has_wrong_exit = true; fm.wrong_exit = v.n; }
+        else if k == "line" { fm.line = v.n; }
+        else { fm.column = v.n; }
+        return 0;
+    }
+    if k == "expect" || k == "stdout" || k == "wrong_stdout" || k == "stderr" || k == "wrong_stderr"
+        || k == "counterpart" || k == "phase" || k == "message" || k == "stdin" || k == "timeout" {
+        guard v.kind == 0 else { return wrong_type(k); }
+        if k == "expect" { fm.expect = v.s; }
+        else if k == "stdout" { fm.stdout = v.s; }
+        else if k == "wrong_stdout" { fm.wrong_stdout = v.s; }
+        else if k == "stderr" { fm.stderr = v.s; }
+        else if k == "wrong_stderr" { fm.wrong_stderr = v.s; }
+        else if k == "counterpart" { fm.counterpart = v.s; }
+        else if k == "phase" { fm.phase = v.s; }
+        else if k == "message" { fm.message = v.s; }
+        else if k == "stdin" { fm.stdin = v.s; }
+        else {
+            if lookup_timeout(core::text(v.s)) < 0 {
+                return core::intern(f"invalid frontmatter timeout \"{core::text(v.s)}\"; expected \"short\", \"moderate\", \"long\", or \"eternal\"");
+            }
+            fm.timeout = v.s;
+        }
+        return 0;
+    }
+    fm.unknown = core::push(fm.unknown, key);
+    return 0;
+}
+
+// Reads every entry of the (comment-blanked) frontmatter text: a parse
+// error is returned before anything is assigned (apply false checks only,
+// true also assigns, in order, as honk0 does after parsing).
+fn parse_entries(src: const u8[:], fm: Frontmatter&, apply: bool) -> i64 {
+    var toks: tok::Tok[>..] = [];
+    lex::lex(src, 0, toks);
+    var p = 0;
+    loop {
+        let t = toks[p];
+        if t.kind == tok::Kind.Eof { return 0; }
+        if t.kind == tok::Kind.Error { return error_text(src, t); }
+        guard is_word_text(src[t.pos..t.end]) else {
+            return core::intern("frontmatter parse error: expected a key");
+        }
+        let key = core::intern(src[t.pos..t.end]);
+        p++;
+        guard toks[p].kind == tok::Kind.Colon else {
+            if toks[p].kind == tok::Kind.Error { return error_text(src, toks[p]); }
+            return core::intern("frontmatter parse error: expected :");
+        }
+        p++;
+        let v = parse_value(src, toks, p);
+        if v.err != 0 { return v.err; }
+        p = v.next;
+        if toks[p].kind == tok::Kind.Comma || toks[p].kind == tok::Kind.Semi { p++; }
+        if apply {
+            let e = assign(fm, key, v);
+            if e != 0 { return e; }
+        }
+    }
+    return 0;
+}

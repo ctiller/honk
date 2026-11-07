@@ -1,0 +1,299 @@
+// `build` and `run` (honk0 cli_build.rs; tools §7.1, §7.3). They write only
+// the outputs the command names: intermediate files go in a scratch
+// directory removed afterwards, and what is cached goes under the cache
+// root. Entry points `run::build_cmd` and `run::run_cmd`, which install the
+// runner state and report errors on stderr. Not ported: `--release` (every
+// build uses the host C compiler anyway), the tcc path, the Windows
+// forms. Gap: `run` captures the program's output and writes it after the
+// program ends (Process::run does not stream), and gives it no standard
+// input.
+namespace run;
+import os;
+import .core_all;
+import .load_path;
+import .clone;
+import .run_state;
+import .run_util;
+import .run_toolchain;
+import .run_cc;
+import .run_cli;
+import .run_pipeline;
+
+// The file's name without `.honk`.
+fn base_name(path: const u8[:], out: u8[>..]&) {
+    let name = file_name(path);
+    if name.len == 0 { out.append("main"); }
+    else if load::ends_with(name, ".honk") { out.append(name[..name.len - 5]); }
+    else { out.append(name); }
+}
+
+// `build`'s default output: the name without `.honk`, or for a library
+// `lib<name>.a`, in the working directory.
+fn default_output(path: const u8[:], lib: bool, out: u8[>..]&) {
+    var n: u8[>..] = [];
+    base_name(path, n);
+    if lib { format(out, f"lib{n}.a"); } else { out.append(n); }
+}
+
+// Whether the default output would be the input file itself (a usage
+// error), by the paths' lexical forms.
+fn default_is_input(path: const u8[:], lib: bool) -> bool {
+    var same = false;
+    with core::Own(core::State {}) { with clone::Own(clone::State {}) { with inst::Own(inst::State {}) {
+        var o: u8[>..] = [];
+        default_output(path, lib, o);
+        var cwd: u8[>..] = [];
+        if env_text("PWD", cwd) {
+            var a: u8[>..] = [];
+            var b: u8[>..] = [];
+            join_path(cwd, o, a);
+            join_path(cwd, path, b);
+            same = core::text(load::lexical(core::intern(a))) == core::text(load::lexical(core::intern(b)));
+        }
+    } } }
+    return same;
+}
+
+// `error: the C compiler failed` and the detail lines after it.
+fn cc_failed(detail: const u8[:]) -> i64 {
+    var m: u8[>..] = [];
+    plain_error("the C compiler failed", detail, m);
+    return str_of(m);
+}
+
+fn plain_str(message: const u8[:]) -> i64 {
+    var m: u8[>..] = [];
+    plain_error(message, "", m);
+    return str_of(m);
+}
+
+// Runs a tool; -1 on success, else the C-compiler-failed error.
+fn run_tool(argv: const i64[:], what: const u8[:]) -> i64 {
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_strs(argv, "", so, se);
+    if st < 0 {
+        var m: u8[>..] = [];
+        format(m, f"cannot run {what}: NotFound");
+        return plain_str(m);
+    }
+    if st == 0 { return -1; }
+    var d: u8[>..] = [];
+    format(d, f"{so}\n{se}");
+    return cc_failed(d);
+}
+
+// Compiles the library's C and the runtime into the static archive `out`.
+fn build_archive(c_text: const u8[:], rt_obj: i64, out: const u8[:]) -> i64 {
+    var dir: u8[>..] = [];
+    var derr: u8[>..] = [];
+    if !scratch_dir("lib", dir, derr) { return plain_str(derr); }
+    var c_path: u8[>..] = [];
+    var obj: u8[>..] = [];
+    var staged: u8[>..] = [];
+    join_path(dir, "lib.c", c_path);
+    join_path(dir, "lib.o", obj);
+    join_path(dir, "out.a", staged);
+    var err = -1;
+    if !write_all(c_path, c_text) {
+        var m: u8[>..] = [];
+        write_error(c_path, m);
+        err = str_of(m);
+    } else {
+        var a: i64[>..] = [];
+        cc_argv(a);
+        av(a, "-O1");
+        av(a, "-c");
+        av(a, c_path);
+        av(a, "-o");
+        av(a, obj);
+        err = run_tool(a, str_text(run::R::st().tool.cc));
+        if err < 0 {
+            var b: i64[>..] = [];
+            av(b, "ar");
+            av(b, "rcs");
+            av(b, staged);
+            av(b, obj);
+            b.push(rt_obj);
+            err = run_tool(b, "the archiver");
+        }
+        if err < 0 {
+            var data: u8[>..] = [];
+            if !read_all(staged, data) || !write_all(out, data) {
+                var m: u8[>..] = [];
+                write_error(out, m);
+                err = str_of(m);
+            }
+        }
+    }
+    remove_dir_all(dir);
+    return err;
+}
+
+// The check and codegen of one program for build and run, in its core
+// region: the failure text as v_err, else the C text is in R::cbuf().
+fn compile_stage(path: const u8[:], src: const u8[:], lib: bool, separate: bool, named: const i64[:]) {
+    set_named(named);
+    check_tail(path, src, lib);
+    print_warnings();
+    var e: u8[>..] = [];
+    if first_error(e) { run::R::st().v_err = str_of(e); return; }
+    if !compile_to_c(path, src, lib, separate) {
+        var e2: u8[>..] = [];
+        if first_error(e2) { run::R::st().v_err = str_of(e2); }
+        else { run::R::st().v_err = plain_str("codegen failed"); }
+    }
+}
+
+// Reads path and compiles it to C (R::cbuf(), R::hbuf()): -1, or the error.
+fn compile_file(path: const u8[:], stdlib: const u8[:], lib: bool, separate: bool) -> i64 {
+    var src: u8[>..] = [];
+    var re: u8[>..] = [];
+    if !read_source(path, src, re) { return str_of(re); }
+    run::R::st().v_err = -1;
+    var named: i64[>..] = [];
+    named.push(str_of(path));
+    var none_buf: i64[>..] = [];
+    let none: const i64[:] = none_buf[..];
+    var known: bool[>..] = [];
+    var pass = 0;
+    var again = true;
+    while again {
+        again = false;
+        with core::Own(core::State {}) { with clone::Own(clone::State {}) { with inst::Own(inst::State {}) {
+            let ok = front_parse(path, none, stdlib);
+            again = front_rest(ok, pass, lib, lib, known);
+            if !again { compile_stage(path, src, lib, separate, named); }
+        } } }
+        pass++;
+    }
+    return run::R::st().v_err;
+}
+
+fn build_inner(path: const u8[:], out_opt: const u8[:], lib0: bool, header: const u8[:], stdlib: const u8[:]) -> i64 {
+    let lib = lib0 || header.len > 0;
+    var name: u8[>..] = [];
+    base_name(path, name);
+    var out: u8[>..] = [];
+    if out_opt.len > 0 { out.append(out_opt); } else { default_output(path, lib, out); }
+    let to_c = out.len > 2 && load::ends_with(out, ".c");
+    let e = compile_file(path, stdlib, lib, !to_c);
+    if e >= 0 { return e; }
+    if header.len > 0 && !write_all(header, run::R::hbuf()) {
+        var m: u8[>..] = [];
+        write_error(header, m);
+        return str_of(m);
+    }
+    if to_c {
+        if write_all(out, run::R::cbuf()) { return -1; }
+        var m: u8[>..] = [];
+        write_error(out, m);
+        return str_of(m);
+    }
+    if !find_toolchain() { return plain_str(str_text(run::R::st().tool.err)); }
+    let rt_obj, ok = ensure_runtime_object();
+    if !ok { return cc_failed(str_text(rt_obj)); }
+    if lib { return build_archive(run::R::cbuf(), rt_obj, out); }
+    var dir: u8[>..] = [];
+    var derr: u8[>..] = [];
+    if !scratch_dir("build", dir, derr) { return plain_str(derr); }
+    var c_path: u8[>..] = [];
+    var cn: u8[>..] = [];
+    format(cn, f"{name}.c");
+    join_path(dir, cn, c_path);
+    var err = -1;
+    if !write_all(c_path, run::R::cbuf()) {
+        var m: u8[>..] = [];
+        write_error(c_path, m);
+        err = str_of(m);
+    } else {
+        let ce = compile_c_executable(c_path, rt_obj, out, dir);
+        if ce >= 0 {
+            // Its first line names the temporary file; the rest is the output.
+            let t = str_text(ce);
+            let nl = load::find_byte(t, '\n', 0);
+            err = cc_failed(if nl < 0 { "" } else { t[nl + 1..] });
+        }
+    }
+    remove_dir_all(dir);
+    return err;
+}
+
+// `build <file> [-o <out>] [--lib] [--header <h>]`: out and header are ""
+// when not given. 0, 1 on an error (reported on stderr), 2 for the usage
+// error of a default output that is the input.
+fn build_in(path: const u8[:], out: const u8[:], lib: bool, header: const u8[:], stdlib: const u8[:]) -> i64 {
+    let l = lib || header.len > 0;
+    if out.len == 0 && default_is_input(path, l) {
+        Stdio::write_err(f"error: the default output of {path} is the file itself; name one with -o\n");
+        return 2;
+    }
+    var status = 0;
+    {
+        let e = build_inner(path, out, lib, header, stdlib);
+        if e >= 0 {
+            Stdio::write_err(f"{str_text(e)}\n");
+            status = 1;
+        }
+    }
+    return status;
+}
+
+fn run_inner(path: const u8[:], args: u8[:][:], stdlib: const u8[:], status: i64&) -> i64 {
+    let e = compile_file(path, stdlib, false, true);
+    if e >= 0 { return e; }
+    if !find_toolchain() { return plain_str(str_text(run::R::st().tool.err)); }
+    let rt_obj, ok = ensure_runtime_object();
+    if !ok { return cc_failed(str_text(rt_obj)); }
+    var h = fnv_bytes(fnv_start(), str_text(run::R::st().tool.id));
+    h = fnv_bytes(h, "|");
+    h = fnv_bytes(h, str_text(runtime_version()));
+    h = fnv_bytes(h, "|");
+    h = fnv_bytes(h, run::R::cbuf());
+    var hex: u8[>..] = [];
+    hex_digits(hex, h, 16);
+    var d1: u8[>..] = [];
+    var dir: u8[>..] = [];
+    join_path(str_text(cache_root()), "run", d1);
+    join_path(d1, hex, dir);
+    var exe_path: u8[>..] = [];
+    join_path(dir, "prog", exe_path);
+    if !Fs::file_exists(exe_path) {
+        let ig = make_dirs(dir);
+        var src_path: u8[>..] = [];
+        join_path(dir, "prog_src.c", src_path);
+        if !write_all(src_path, run::R::cbuf()) {
+            var m: u8[>..] = [];
+            write_error(src_path, m);
+            return str_of(m);
+        }
+        let exe, built = build_single(src_path, rt_obj, dir);
+        remove_file(src_path);
+        if !built { return cc_failed(str_text(exe)); }
+    }
+    var a: i64[>..] = [];
+    av(a, exe_path);
+    for x in args { av(a, x); }
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_strs(a, "", so, se);
+    if st < 0 { return plain_str("cannot run the program: NotFound"); }
+    Stdio::write_out(so);
+    Stdio::write_err(se);
+    status = st;
+    return -1;
+}
+
+// `run <file> [-- <args>]`: the program's status once it is built, its
+// standard output and error written when it ends; 1 on a compile error.
+fn run_in_cmd(path: const u8[:], args: u8[:][:], stdlib: const u8[:]) -> i64 {
+    var status = 0;
+    {
+        let e = run_inner(path, args, stdlib, status);
+        if e >= 0 {
+            Stdio::write_err(f"{str_text(e)}\n");
+            status = 1;
+        }
+    }
+    return status;
+}

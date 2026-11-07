@@ -1,0 +1,363 @@
+// The lowering pass's state and shared helpers (honk0 lower_effects). Its
+// Vec fields are the pools of the Le capability; its HashMaps are tags of
+// the shared map (honkc/maptags.honk, 250..299); its scalars are LeScalars.
+namespace le;
+import .core;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .core_ast_vec;
+
+// A place in a function that performs effects (honk0 rows.rs Site): kind 0
+// is SiteKind::Effect(e, shown), kind 1 is SiteKind::Calls(fns).
+let SITE_EFFECT: i64 = 0;
+let SITE_CALLS: i64 = 1;
+struct Site { node: i64, handled: core::List, kind: i64, e: i64, shown: i64, fns: core::List, what: i64 }
+
+// A function this pass made (lower.rs Made).
+struct Made { row: core::List, fns: core::List, bound: bool }
+
+// lower.rs With: its other fields (ops, decls, beside) are map entries.
+struct With { owner: i64 }
+
+// The nested functions declared around here, as a stack through `prev`
+// (lower.rs Lowerer::declared).
+struct Declared { name: i64, env: core::List, prev: i64 }
+
+struct LeScalars {
+    global_sites: core::List,   // Rows::global_sites, a range of Le::sites()
+    ctx: i64,                   // Lowerer::ctx, -1 = none
+    owner: i64,                 // Lowerer::owner, -1 = none
+    next: i64,                  // Lowerer::next
+    declared_top: i64,          // top of the Declared stack, -1 = empty
+    sw_ctx: i64,                // SiteWalk::ctx, -1 = none
+    sw_locals: i64,             // SiteWalk::locals: a set id, -1 = not computed
+    next_set: i64,              // the next free set id of TAG_LE_LOCALS
+}
+
+root struct State {
+    sites: Site[>..] = [],
+    site_ranges: core::List[>..] = [],   // Rows::sites: by function, a range of sites
+    rows: core::List[>..] = [],          // Rows::rows: by function, a Row
+    written: core::List[>..] = [],       // Rows::analyze's written rows, by function
+    mades: Made[>..] = [],
+    withs: With[>..] = [],
+    declared: Declared[>..] = [],
+    owners: i64[>..] = [],               // catch.rs: the function owning each node
+    sc: LeScalars = LeScalars {
+        global_sites: core::List { first: 0, n: 0 }, ctx: -1, owner: -1, next: 0, declared_top: -1,
+        sw_ctx: -1, sw_locals: -1, next_set: 0,
+    },
+}
+
+capability Le {
+    fn sites() -> append Site[>..]&;
+    fn site_ranges() -> append core::List[>..]&;
+    fn rows() -> append core::List[>..]&;
+    fn written() -> append core::List[>..]&;
+    fn mades() -> append Made[>..]&;
+    fn withs() -> append With[>..]&;
+    fn declared() -> append Declared[>..]&;
+    fn owners() -> append i64[>..]&;
+    fn st() -> LeScalars&;
+}
+
+handler Own(var s: State) for Le {
+    fn sites() { s.sites }
+    fn site_ranges() { s.site_ranges }
+    fn rows() { s.rows }
+    fn written() { s.written }
+    fn mades() { s.mades }
+    fn withs() { s.withs }
+    fn declared() { s.declared }
+    fn owners() { s.owners }
+    fn st() { s.sc }
+}
+
+// ---- text
+
+fn is(s: i64, lit: const u8[:]) -> bool { return core::text(s) == lit; }
+
+fn starts(s: i64, lit: const u8[:]) -> bool {
+    let t = core::text(s);
+    return t.len >= lit.len && t[..lit.len] == lit;
+}
+
+// The text of s, up to (not including) the first occurrence of sep, as a
+// symbol; s itself if there is none.
+fn before_first(s: i64, sep: const u8[:]) -> i64 {
+    let t = core::text(s);
+    var i = 0;
+    while i + sep.len <= t.len {
+        if t[i..i + sep.len] == sep { return core::intern(t[..i]); }
+        i++;
+    }
+    return s;
+}
+
+// The text of s after the last occurrence of sep; s itself if there is none.
+fn after_last(s: i64, sep: const u8[:]) -> i64 {
+    let t = core::text(s);
+    var i = t.len - sep.len;
+    while i >= 0 {
+        if t[i..i + sep.len] == sep { return core::intern(t[i + sep.len..]); }
+        i--;
+    }
+    return s;
+}
+
+// Whether the text of a sorts before that of b (byte order).
+fn sym_lt(a: i64, b: i64) -> bool {
+    let x = core::text(a);
+    let y = core::text(b);
+    var i = 0;
+    while i < x.len && i < y.len {
+        if x[i] != y[i] { return x[i] < y[i]; }
+        i++;
+    }
+    return x.len < y.len;
+}
+
+// ---- pairs, lists and vectors in the shared map
+
+fn pair_new(a: i64, b: i64) -> i64 {
+    core::Core::pairs().push(core::Pair { a: a, b: b });
+    return core::Core::pairs().len - 1;
+}
+
+// The entries of a multimap key (map_add), oldest first: honk0's Vec.
+fn vec_entries(tag: i64, k1: i64, k2: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    var e = core::map_find(tag, k1, k2);
+    while e >= 0 {
+        core::Core::scratch().push(core::Core::entries()[e].v);
+        e = core::map_next(e);
+    }
+    let n = core::Core::scratch().len - mark;
+    // reversed: the entries came newest first
+    let first = core::Core::kids().len;
+    var i = n - 1;
+    while i >= 0 {
+        core::Core::kids().push(core::Core::scratch()[mark + i]);
+        i--;
+    }
+    core::Core::trim(mark);
+    return core::List { first: first, n: n };
+}
+
+// The children of node n, as a list (honk0 clone::children).
+fn kids_of(n: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    clone::children(n) { c => core::Core::scratch().push(c); };
+    return core::close(mark);
+}
+
+fn node_line(n: i64) -> core::Line { return core::Core::nodes()[n].line; }
+
+// ---- rows: a BTreeMap<String, String> as a list of Pair ids (key, shown)
+// sorted by the key's text.
+
+fn row_empty() -> core::List { return core::empty(); }
+
+fn row_find(r: core::List, key: i64) -> i64 {
+    for i in 0..core::len(r) {
+        let p = core::Core::pairs()[core::at(r, i)];
+        if p.a == key { return core::at(r, i); }
+    }
+    return -1;
+}
+
+fn row_has(r: core::List, key: i64) -> bool { return row_find(r, key) >= 0; }
+
+// The shown text of key, or -1.
+fn row_shown(r: core::List, key: i64) -> i64 {
+    let p = row_find(r, key);
+    if p < 0 { return -1; }
+    return core::Core::pairs()[p].b;
+}
+
+// BTreeMap::insert: sets key's shown text, replacing one.
+fn row_put(r: core::List, key: i64, shown: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    var placed = false;
+    for i in 0..core::len(r) {
+        let id = core::at(r, i);
+        let p = core::Core::pairs()[id];
+        if p.a == key {
+            core::Core::scratch().push(pair_new(key, shown));
+            placed = true;
+        } else {
+            if !placed && sym_lt(key, p.a) {
+                core::Core::scratch().push(pair_new(key, shown));
+                placed = true;
+            }
+            core::Core::scratch().push(id);
+        }
+    }
+    if !placed { core::Core::scratch().push(pair_new(key, shown)); }
+    return core::close(mark);
+}
+
+// entry(key).or_insert(shown): keeps an existing entry.
+fn row_add(r: core::List, key: i64, shown: i64) -> core::List {
+    if row_has(r, key) { return r; }
+    return row_put(r, key, shown);
+}
+
+fn row_remove(r: core::List, key: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(r) {
+        let id = core::at(r, i);
+        if core::Core::pairs()[id].a != key { core::Core::scratch().push(id); }
+    }
+    return core::close(mark);
+}
+
+// The pairs of r sorted by key, for iteration: r itself.
+fn row_len(r: core::List) -> i64 { return core::len(r); }
+fn row_key(r: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(r, i)].a; }
+fn row_val(r: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(r, i)].b; }
+
+// The row stored for function f by Rows::analyze, empty if none.
+fn fn_row(f: i64) -> core::List {
+    if f < 0 || f >= le::Le::rows().len { return core::empty(); }
+    return le::Le::rows()[f];
+}
+
+// ---- environments: a Vec<(String, usize)> as a list of Pair ids
+
+fn env_effect(env: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(env, i)].a; }
+fn env_with(env: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(env, i)].b; }
+
+// ---- diagnostics
+
+// ast.report(Diagnostic::new(at.file_idx, at.line, at.col, msg)).
+fn report_at(at: core::Line, msg: i64) {
+    core::report(core::diag_new(at.file_idx, at.line, at.col, msg));
+}
+
+// A diagnostic with an end position, as honk0 builds in bounds.rs.
+fn report_span(at: core::Line, end: core::Line, msg: i64) {
+    core::report(core::Diagnostic {
+        warning: false, file_idx: at.file_idx, line: at.line, col: at.col,
+        end_line: end.line, end_col: end.col, message: msg,
+        related: core::empty(), text: 0, span: -1,
+    });
+}
+
+// ---- surface tables (honk0 Ast::surface), read and written through the
+// shared map's tags.
+
+fn surf_with_name_at(n: i64) -> core::Line {
+    let p = core::map_get(core::TAG_WITH_NAME_AT, n, 0);
+    if p < 0 { return core::Line { line: 0, file_idx: 0, col: 0 }; }
+    return core::pair_line(p);
+}
+
+fn surf_fliteral(n: i64) -> bool { return core::map_has(core::TAG_FLITERALS, n, 0); }
+fn surf_atomic(s: i64) -> bool { return core::map_has(core::TAG_ATOMICS, s, 0); }
+fn surf_append_ref(t: i64) -> bool { return core::map_has(core::TAG_APPEND_REFS, t, 0); }
+fn surf_is_program(f: i64) -> bool { return core::map_has(core::TAG_PROGRAMS, f, 0); }
+
+// The instance name of `with g = H(..)` at node n, or -1.
+fn surf_with_instance(n: i64) -> i64 { return core::map_get(core::TAG_WITH_INSTANCES, n, 0); }
+
+fn surf_set_render_copies(n: i64, fns: core::List) {
+    core::map_set(core::TAG_RENDER_COPIES, n, 0, core::list_pair(fns));
+}
+fn surf_render_copies(n: i64) -> core::List {
+    let p = core::map_get(core::TAG_RENDER_COPIES, n, 0);
+    if p < 0 { return core::none(); }
+    return core::pair_list(p);
+}
+fn surf_set_render_copies_in(f: i64, fns: core::List) {
+    core::map_set(core::TAG_RENDER_COPIES_IN, f, 0, core::list_pair(fns));
+}
+fn surf_set_checkfree_body(name: i64, shown: i64) {
+    core::map_set(core::TAG_CHECKFREE_BODIES, name, 0, shown);
+}
+
+// surface.local_display[(line, name)] = shown.
+fn surf_set_local_display(at: core::Line, name: i64, shown: i64) {
+    core::map_set(core::TAG_LOCAL_DISPLAY, at.line * 4294967296 + at.col, at.file_idx * 4294967296 + name, shown);
+}
+
+// surface.bare_rows[name].extend(effects).
+fn surf_extend_bare_rows(name: i64, effs: core::List) {
+    var l = core::pair_list(core::map_get(core::TAG_BARE_ROWS, name, 0));
+    for i in 0..core::len(effs) { l = core::push(l, core::at(effs, i)); }
+    core::map_set(core::TAG_BARE_ROWS, name, 0, core::list_pair(l));
+}
+
+// ---- namespace tables (honk0 Ast::find_ns(ns)?.x_map.get(name))
+
+fn ns_effect(ns: i64, name: i64) -> i64 { return core::map_get(core::TAG_NS_EFFECT, ns, name); }
+fn ns_handler(ns: i64, name: i64) -> i64 { return core::map_get(core::TAG_NS_HANDLER, ns, name); }
+fn ns_global(ns: i64, name: i64) -> i64 { return core::map_get(core::TAG_NS_GLOBAL, ns, name); }
+fn ns_has_function(ns: i64, name: i64) -> bool { return core::map_has(core::TAG_NS_FUNCTION, ns, name); }
+// The functions of function_map[name]; n is -1 when there is no entry.
+fn ns_functions(ns: i64, name: i64) -> core::List {
+    let p = core::map_get(core::TAG_NS_FUNCTION, ns, name);
+    if p < 0 { return core::none(); }
+    return core::pair_list(p);
+}
+
+// ast.main_function(): the one `main` of the global namespace, or -1.
+fn main_function() -> i64 {
+    let fns = ns_functions(0, core::intern("main"));
+    if core::len(fns) == 1 { return core::at(fns, 0); }
+    return -1;
+}
+
+// Ast::qualified_name(ns, name) is core::qualified.
+
+// ---- node builders (honk0 Ast::new_node with a kind)
+
+fn mk(kind: core::NodeKind, line: core::Line) -> i64 { return core::new_node(kind, line); }
+
+fn ident_node(name: i64, ns: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.Ident { name: name, ns: ns }, line);
+}
+
+fn call_node(callee: i64, args: core::List, line: core::Line) -> i64 {
+    return mk(core::NodeKind.Call { callee: callee, tyargs: core::empty(), args: args, trailing: -1 }, line);
+}
+
+fn block_node(stmts: core::List, tail: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: -1 }, line);
+}
+
+fn bool_node(v: bool, line: core::Line) -> i64 {
+    return mk(core::NodeKind.BoolLit { v: v }, line);
+}
+
+// A `let`/`var` of one name.
+fn decl_node(name: i64, is_var: bool, ty: i64, init: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.VarDecl {
+        is_var: is_var, is_const: false, is_global: false, is_pub: false, by_ref: false, results: false,
+        names: core::one(name), ns: 0, ty: ty, inits: core::one(init), doc: 0,
+    }, line);
+}
+
+fn list2(a: i64, b: i64) -> core::List { return core::push(core::one(a), b); }
+
+// A node of the kind Return { vals, from, ns }.
+fn return_node(vals: core::List, from_: i64, ns: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.Return { vals: vals, from_: from_, ns: ns }, line);
+}
+
+fn assign_node(lhs: i64, rhs: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.Assign { op: core::TType.Assign, lhs: lhs, rhs: rhs }, line);
+}
+
+// ---- sets of local names (rows.rs locals_of / local_names)
+
+fn new_set() -> i64 {
+    let id = le::Le::st().next_set;
+    le::Le::st().next_set = id + 1;
+    return id;
+}
+
+fn set_has(set: i64, name: i64) -> bool { return core::map_has(core::TAG_LE_LOCALS, set, name); }
+fn set_insert(set: i64, name: i64) { core::map_set(core::TAG_LE_LOCALS, set, name, 1); }

@@ -1,0 +1,294 @@
+// Conditions, branch unification, `&x`, and the bookkeeping that keeps a
+// value's reliance on a constant, a non-negative bound or an array extent
+// honest (honk0 typecheck/exprs_fit_bounds.rs).
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+fn check_cond(n: i64) -> core::Val {
+    let prev_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let prev_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = false;
+    var v = tc::check_v(n, -1);
+    tc::Tc::st().inreturn = prev_inreturn;
+    tc::Tc::st().curdst = prev_dst;
+
+    var narrowed_opt = false;
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            let vd = core::Core::nodes()[n].vdef;
+            if vd >= 0 {
+                let t = core::Core::vardefs()[vd].ty;
+                narrowed_opt = t >= 0 && core::is_optional(core::Core::types()[t]) && core::Core::vardefs()[vd].narrowed >= 0;
+            }
+        },
+        _ => {},
+    }
+    if !narrowed_opt { v = tc::decay_ref(v); }
+    core::Core::nodes()[n].expr_type = v.ty;
+    if v.ty >= 0 && !narrowed_opt && !core::is_optional(core::Core::types()[v.ty]) {
+        var is_bool = false;
+        match core::Core::types()[v.ty].kind {
+            PrimBool => { is_bool = true; },
+            _ => {},
+        }
+        if !is_bool {
+            tc::error(n, core::intern(f"condition must be bool or an optional, got {core::text(tc::type_str(v.ty))}"));
+        }
+    }
+    return v;
+}
+
+fn unify_branch(a0: i64, b0: i64, at: i64, wantvalue: bool) -> i64 {
+    if a0 < 0 || b0 < 0 { return if a0 >= 0 { a0 } else { b0 }; }
+    let a = a0;
+    let b = b0;
+    if tc::type_eq(a, b) { return a; }
+    if tc::top_const_eq(a, b) { return if core::Core::types()[a].cq { a } else { b }; }
+    let ta = core::Core::types()[a];
+    let tb = core::Core::types()[b];
+    var a_int = false;
+    var b_int = false;
+    var a_flt = false;
+    var b_flt = false;
+    var as_storage = core::IntStorage.I64;
+    var bs_storage = core::IntStorage.I64;
+    match ta.kind {
+        PrimInt p => { a_int = true; as_storage = p.v; },
+        PrimFloat f => { a_flt = true; },
+        _ => {},
+    }
+    match tb.kind {
+        PrimInt p => { b_int = true; bs_storage = p.v; },
+        PrimFloat f => { b_flt = true; },
+        _ => {},
+    }
+    if a_int && b_int {
+        if ta.ix >= 0 || tb.ix >= 0 {
+            if ta.ix >= 0 && tb.ix >= 0 {
+                let aix = core::Core::typeindexes()[ta.ix];
+                let bix = core::Core::typeindexes()[tb.ix];
+                if aix.arr >= 0 && aix.arr == bix.arr {
+                    let upto = aix.upto || bix.upto;
+                    let line = core::Core::nodes()[at].line;
+                    if tc::implicit_int(as_storage, bs_storage) {
+                        return core::index_type_of(bs_storage, bix.arr, upto, line);
+                    }
+                    if tc::implicit_int(bs_storage, as_storage) {
+                        return core::index_type_of(as_storage, bix.arr, upto, line);
+                    }
+                }
+            }
+            return unify_branch(core::no_index(a), core::no_index(b), at, wantvalue);
+        }
+        if tc::implicit_int(as_storage, bs_storage) { return b; }
+        if tc::implicit_int(bs_storage, as_storage) { return a; }
+    }
+    if a_flt && b_flt { return core::at(core::Core::sc().flt_types, 1); }
+    if a_int && b_flt { return b; }
+    if a_flt && b_int { return a; }
+    if !wantvalue { return core::Core::sc().void_type; }
+    tc::error(at, core::intern(f"branches have mismatched types: {core::text(tc::type_str(a))} vs {core::text(tc::type_str(b))}"));
+    return -1;
+}
+
+fn void_val() -> core::Val {
+    var v = core::val_default();
+    v.ty = core::Core::sc().void_type;
+    return v;
+}
+
+fn check_ref_of(x: i64) -> core::Val {
+    var child = -1;
+    match core::Core::nodes()[x].kind {
+        Unary u => { child = u.expr; },
+        _ => {},
+    }
+    let prev_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let lv = tc::check_lvalue(child);
+    tc::Tc::st().curdst = prev_dst;
+    if lv.var_ >= 0 { tc::require_assigned(lv.var_, x); }
+    let lv_ty = lv.ty;
+    var lv_is_ref = false;
+    var is_slice = false;
+    match core::Core::types()[lv_ty].kind {
+        Ref r => { lv_is_ref = true; },
+        Slice s => { is_slice = true; },
+        _ => {},
+    }
+    if lv.var_ < 0 && !lv.fotail && !lv_is_ref && tc::class_of(lv_ty) == core::SizeClass.Resizable {
+        tc::no_resizable_ref(x);
+    }
+    if lv_is_ref {
+        if lv.var_ < 0 { return tc::container_read(lv); }
+        var out = core::val_default();
+        out.ty = tc::load_type(lv_ty);
+        out.prov = tc::ref_prov_of(lv.var_);
+        return out;
+    }
+    let line = core::Core::nodes()[x].line;
+    let plain = core::plain_of(lv_ty);
+    let ref_ty = core::ref_to(plain, line, false);
+    var v = core::val_default();
+    v.ty = ref_ty;
+    v.prov = lv.prov;
+    // An implicit `&` made for a read-only destination stays read-only.
+    // So is `&K` of a `let` global, a named constant (§11.1, §9.5).
+    var made_const = core::map_has(core::TAG_TC_READ_REFS, x, 0);
+    if lv.var_ >= 0 {
+        let d = core::Core::vardefs()[lv.var_];
+        if d.is_global && !d.is_var { made_const = true; }
+    }
+    var writable = lv.prov.writable && !lv.isvarint && !made_const && (is_slice || !core::Core::types()[lv_ty].cq);
+    if lv.var_ >= 0 && is_slice {
+        writable = writable && tc::ref_prov_of(lv.var_).writable;
+    }
+    v.prov.writable = writable;
+    if v.ty >= 0 { core::Core::types()[v.ty].cq = !writable; }
+    if lv.var_ >= 0 && writable { note_writable_ref(lv.var_, x); }
+    let sv = tc::slice_var_of(lv.var_);
+    if sv >= 0 { core::Core::vardefs()[sv].slot_ref = true; }
+    return v;
+}
+
+fn note_writable_ref(d: i64, use_at: i64) {
+    if core::Core::vardefs()[d].ref_write < 0 { core::Core::vardefs()[d].ref_write = use_at; }
+    let vd = core::Core::vardefs()[d];
+    let name = core::text(vd.name);
+    if vd.nonneg_use >= 0 {
+        let nu_line = core::text(tc::where_line(core::Core::nodes()[vd.nonneg_use].line));
+        tc::error(use_at, core::intern(f"{name} is bound to a writable reference here, through which it may become negative, while the comparison with a u64 at {nu_line} relies on its value being non-negative (§4.4, §6.1); convert the signed side with `as` there"));
+    }
+    if vd.mark_use >= 0 {
+        // The resize is then no shrink back: through a parameter, it
+        // needs excl (§9.6).
+        if vd.mark_call >= 0 {
+            let call = vd.mark_call;
+            match core::Core::nodes()[call].kind {
+                Call c => {
+                    var recv = -1;
+                    match core::Core::nodes()[c.callee].kind {
+                        Dot dd => { recv = dd.obj; },
+                        _ => { if core::len(c.args) > 0 { recv = core::at(c.args, 0); } },
+                    }
+                    if recv >= 0 { tc::check_shrink_right(call, recv); }
+                },
+                _ => {},
+            }
+        }
+        let mu_line = core::text(tc::where_line(core::Core::nodes()[vd.mark_use].line));
+        tc::error(use_at, core::intern(f"{name} is bound to a writable reference here, through which it may change, while the resize at {mu_line} relies on it still holding the length it was bound to (§4.4, §5.2); bind the reference to a copy of it, or make {name} a var"));
+    }
+    if vd.const_use >= 0 {
+        let cu_line = core::text(tc::where_line(core::Core::nodes()[vd.const_use].line));
+        let cw = core::text(vd.const_what);
+        tc::error(use_at, core::intern(f"{name} is bound to a writable reference here, through which it may change, while the {cw} at {cu_line} relies on it keeping its initializer's value, as a named constant (§4.4, §11.1); bind the reference to a copy of it, or declare {name} const"));
+    }
+    if vd.extent_use >= 0 && !type_fixes_extent(d, vd.extent_cap) {
+        let what = if vd.extent_cap { "capacity" } else { "length" };
+        let ew = core::text(vd.extent_what);
+        let eu_line = core::text(tc::where_line(core::Core::nodes()[vd.extent_use].line));
+        tc::error(use_at, core::intern(f"{name} is bound to a writable reference here, through which its {what} may change, while the {ew} at {eu_line} relies on it keeping its initializer's (§3.3, §4.4, §11.1); bind the reference to a copy of it, or give {name} a type that fixes its {what}"));
+    }
+}
+
+fn rely_on_nonneg(v: core::Val, at: i64) -> i64 {
+    var cur = v.nonnegfrom;
+    while cur >= 0 {
+        let d = cur;
+        if core::Core::vardefs()[d].ref_write >= 0 { return d; }
+        if core::Core::vardefs()[d].nonneg_use < 0 { core::Core::vardefs()[d].nonneg_use = at; }
+        cur = core::Core::vardefs()[d].nonneg_from;
+    }
+    return -1;
+}
+
+// use_ctx is a ConstUse in Tc::constuses().
+fn rely_on_constant(use_ctx: i64, d: i64) {
+    let cu = tc::Tc::constuses()[use_ctx];
+    let rw = core::Core::vardefs()[d].ref_write;
+    if rw >= 0 {
+        let named_name = if cu.named >= 0 { core::text(core::Core::vardefs()[cu.named].name) } else { core::text(0) };
+        let d_name = core::text(core::Core::vardefs()[d].name);
+        let rw_line = core::text(tc::where_line(core::Core::nodes()[rw].line));
+        let uwhat = core::text(cu.what);
+        if d != cu.named {
+            tc::error(cu.at, core::intern(f"the {uwhat} relies on {named_name} keeping its initializer's value, which rests on {d_name}'s, but a writable reference bound to {d_name} at {rw_line} may change it (§4.4, §11.1); bind that reference to a copy of it, or declare {d_name} const"));
+        }
+        tc::error(cu.at, core::intern(f"the {uwhat} relies on {named_name} keeping its initializer's value, but a writable reference bound to {d_name} at {rw_line} may change it (§4.4, §11.1); bind that reference to a copy of it, or declare {d_name} const"));
+    }
+    if core::Core::vardefs()[d].const_use < 0 {
+        core::Core::vardefs()[d].const_use = cu.at;
+        core::Core::vardefs()[d].const_what = cu.what;
+    }
+}
+
+fn rely_on_named(v: core::Val, at: i64) {
+    if tc::Tc::st().unifytrial || v.constfrom < 0 { return; }
+    let mark = tc::Tc::constuses().len;
+    tc::Tc::constuses().push(ConstUse { at: at, what: core::intern("use as a literal"), named: v.constfrom });
+    var cur = v.constfrom;
+    while cur >= 0 {
+        let d = cur;
+        rely_on_constant(mark, d);
+        cur = core::Core::vardefs()[d].const_from;
+    }
+    tc::Tc::trim_constuses(mark);
+}
+
+fn type_fixes_extent(d: i64, cap: bool) -> bool {
+    let t = core::Core::vardefs()[d].ty;
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if cap { return a.akind == core::ArrayKind.Limited && a.size_expr >= 0; }
+            return a.akind == core::ArrayKind.Fixed;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn rely_on_extent(use_id: i64, d: i64, cap: bool) {
+    if use_id < 0 { return; }
+    if type_fixes_extent(d, cap) { return; }
+    let cu = tc::Tc::constuses()[use_id];
+    let what = if cap { "capacity" } else { "length" };
+    let named_name = if cu.named >= 0 { core::text(core::Core::vardefs()[cu.named].name) } else { core::text(0) };
+    let vd = core::Core::vardefs()[d];
+    let d_name = core::text(vd.name);
+    let rests = if d != cu.named { f", which rests on {d_name}'s" } else { f"" };
+    let uwhat = core::text(cu.what);
+    if vd.ty >= 0 && vd.is_var {
+        let t_str = core::text(tc::type_str(vd.ty));
+        tc::error(cu.at, core::intern(f"the {uwhat} relies on {named_name} keeping its initializer's {what}{rests}, but {d_name} is a var of type {t_str}, which does not fix it (§3.3); declare {d_name} let, or give it a type that fixes its {what}"));
+    }
+    if vd.ref_write >= 0 {
+        let rw_line = core::text(tc::where_line(core::Core::nodes()[vd.ref_write].line));
+        tc::error(cu.at, core::intern(f"the {uwhat} relies on {named_name} keeping its initializer's {what}{rests}, but a writable reference bound to {d_name} at {rw_line} may change it (§3.3, §4.4, §11.1); bind that reference to a copy of it, or give {d_name} a type that fixes its {what}"));
+    }
+    if vd.extent_use < 0 {
+        core::Core::vardefs()[d].extent_use = cu.at;
+        core::Core::vardefs()[d].extent_what = cu.what;
+        core::Core::vardefs()[d].extent_cap = cap;
+    }
+}
+
+fn check_var_extent(d: i64, at: i64) {
+    let vd = core::Core::vardefs()[d];
+    if !vd.is_var || vd.extent_use < 0 || type_fixes_extent(d, vd.extent_cap) { return; }
+    let what = if vd.extent_cap { "capacity" } else { "length" };
+    let eu_line = core::text(tc::where_line(core::Core::nodes()[vd.extent_use].line));
+    let t_str = if vd.ty >= 0 { core::text(tc::type_str(vd.ty)) } else { core::text(0) };
+    let name = core::text(vd.name);
+    let ew = core::text(vd.extent_what);
+    tc::error(at, core::intern(f"{name} is a var of type {t_str}, which does not fix its {what}, while the {ew} at {eu_line} relies on it keeping its initializer's (§3.3); declare {name} let, or give it a type that fixes its {what}"));
+}

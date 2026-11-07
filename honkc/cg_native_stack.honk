@@ -1,0 +1,122 @@
+// Port of honk0 crates/honk0/src/codegen/native_stack.rs: the native call
+// stack (language §9.3, §10.4, §11.3): the Check::stack a call into a
+// recursive cycle performs, and the stack a program with `stack(n)` runs on.
+namespace cg;
+import .core;
+import .core_ast_display;
+import .demand.core;
+import .cg;
+import .map;
+import .maptags;
+import .core_ast_ints;
+import .core_ast_names;
+import .core_ast_decls;
+
+// A program's `stack(n)` budget when it is a constant expression of
+// integers: the value and whether it is one.
+fn budget_value(n: i64) -> i64, bool {
+    match core::Core::nodes()[n].kind {
+        IntLit il => { return il.val, true; },
+        Binary b => {
+            let a, aok = budget_value(b.lhs);
+            if !aok { return 0, false; }
+            let c, cok = budget_value(b.rhs);
+            if !cok { return 0, false; }
+            match b.op {
+                Plus => { let r, ov = core::add_ov(a, c); if ov { return 0, false; } return r, true; },
+                Minus => { let r, ov = core::sub_ov(a, c); if ov { return 0, false; } return r, true; },
+                Mul => { let r, ov = core::mul_ov(a, c); if ov { return 0, false; } return r, true; },
+                Div => {
+                    if c == 0 || (a == core::I64_MIN && c == -1) { return 0, false; }
+                    return a / c, true;
+                },
+                Shl => {
+                    if c < 0 || c > 4294967295 || c >= 64 { return 0, false; }
+                    return ((a as! u64) << (c as! u64)) as! i64, true;
+                },
+                BitOr => { return a | c, true; },
+                _ => { return 0, false; },
+            }
+        },
+        _ => { return 0, false; },
+    }
+}
+
+fn cycle_head(s0: i64) -> i64 {
+    var s = s0;
+    while core::Core::fnspecs()[s].cycle_link >= 0 { s = core::Core::fnspecs()[s].cycle_link; }
+    return s;
+}
+
+// Whether a call from the function being emitted to `callee` re-enters the
+// recursive cycle both belong to.
+fn enters_own_cycle(callee: i64) -> bool {
+    let cur = cg::Cg::st().curspec;
+    if cur < 0 { return false; }
+    return core::Core::fnspecs()[cur].in_cycle && core::Core::fnspecs()[callee].in_cycle &&
+        cycle_head(callee) == cycle_head(cur);
+}
+
+// Check::stack before a call that re-enters its own cycle (§9.3).
+fn cycle_stack_check(callee: i64) {
+    if enters_own_cycle(callee) { l("gs_stack_check();"); }
+}
+
+// The `stack(n)` budget of the program `sp` is, and whether it has one.
+fn program_budget(sp: i64) -> i64, bool {
+    let sf = core::Core::fnspecs()[sp].sf;
+    let node = core::map_get(core::TAG_PROGRAMS, sf, 0);
+    if node < 0 { return 0, false; }
+    let f = core::Core::functions()[sf];
+    if core::text(f.name) == "main" && core::text(f.ns).len == 0 { return 0, false; }
+    return budget_value(node);
+}
+
+// The C function `name`, a program with a budget, as a wrapper running
+// `name_stk` (its body, `ret name_stk(params)`) on a stack of its own: a Str.
+fn budget_wrapper(name: const u8[:], ret: const u8[:], params: const u8[:], budget: i64) -> i64 {
+    var fields: u8[>..] = [];
+    var names: u8[>..] = [];
+    var sets: u8[>..] = [];
+    var nargs = 0;
+    if params != "void" {
+        var pos = 0;
+        while true {
+            var e = core::find_from(params, ", ", pos);
+            var last = false;
+            if e < 0 { e = params.len; last = true; }
+            let p = params[pos..e];
+            var end = p.len;
+            while end > 0 && (p[end - 1] == ' ' || p[end - 1] == '\n' || p[end - 1] == '\t') { end -= 1; }
+            var at_ = 0;
+            var k = end;
+            while k > 0 {
+                let c = p[k - 1];
+                if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { at_ = k; break; }
+                k -= 1;
+            }
+            let an = p[at_..end];
+            format(fields, f"    {p};\n");
+            if nargs > 0 { names.append(", "); }
+            format(names, f"f->{an}");
+            format(sets, f"    gs_f.{an} = {an};\n");
+            nargs += 1;
+            if last { break; }
+            pos = e + 2;
+        }
+    }
+    let is_void = ret == "void";
+    if !is_void {
+        format(fields, f"    {ret} gs_ret;\n");
+    } else if nargs == 0 {
+        fields.append("    char gs_none;\n");
+    }
+    var call: u8[>..] = [];
+    format(call, f"{name}_stk({names})");
+    var run: u8[>..] = [];
+    if is_void { format(run, f"{call};"); } else { format(run, f"f->gs_ret = {call};"); }
+    let back: const u8[:] = if is_void { "" } else { "    return gs_f.gs_ret;\n" };
+    var out: u8[>..] = [];
+    format(out, f"typedef struct {{\n{fields}}} {name}_frame;\n\nstatic void {name}_thunk(void *gs_v) {{\n    {name}_frame *f = ({name}_frame *)gs_v;\n    (void)f;\n    {run}\n}}\n\nstatic {ret} {name}({params}) {{\n    {name}_frame gs_f;\n    memset(&gs_f, 0, sizeof gs_f);\n{sets}    gs_on_stack({budget}, {name}_thunk, &gs_f);\n{back}}}\n\n");
+    return str_of(out);
+}

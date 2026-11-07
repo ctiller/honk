@@ -4,7 +4,7 @@
 //! to that function's copy for the handlers around the call, declared in the
 //! innermost one's block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::handlers::op_function;
 use super::rows::*;
@@ -43,7 +43,8 @@ pub struct Lowerer<'a> {
     ctx: Option<FnId>,
     owner: Option<FnId>,
     next: usize,
-    locals: HashMap<Option<FnId>, HashSet<String>>,
+    locals: HashMap<Option<FnId>, super::rows::Locals>,
+    /// The call being lowered: a local counts only if bound before it.
     /// The nested functions declared around here, with the handlers their
     /// declarations bound.
     declared: Vec<(String, Env)>,
@@ -239,13 +240,23 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `name` is a local, parameter or generic here, not a function.
-    fn is_local(&mut self, name: &str) -> bool {
-        let ctx = self.ctx;
+    /// The locals of the function being walked (`owner`, a copy's own when
+    /// walking a copy, whose `ctx` may be its caller's) count as well as
+    /// those of `ctx`.
+    fn is_local(&mut self, name: &str, at: crate::diag::Line) -> bool {
+        // A qualified name (`tc::depth`) never names a local.
+        let (leaf, _, qualified) = split_name(name, "");
+        if qualified {
+            return false;
+        }
         let ast = &*self.ast;
-        self.locals
-            .entry(ctx)
-            .or_insert_with(|| locals_of(ast, ctx))
-            .contains(split_name(name, "").0)
+        [self.ctx, self.owner].into_iter().any(|c| {
+            let l = self
+                .locals
+                .entry(c)
+                .or_insert_with(|| super::rows::local_positions_of(ast, c));
+            super::rows::bound_before(l, leaf, at)
+        })
     }
 
     fn walk(&mut self, n: NodeId, env: &Env) {
@@ -294,6 +305,7 @@ impl<'a> Lowerer<'a> {
     /// Writes out the defaults of a call's omitted arguments, which are
     /// evaluated at the call, so the handlers around it handle them.
     fn spell_defaults(&mut self, n: NodeId, env: &Env) {
+        let at = self.ast.nodes[n].line;
         let NodeKind::Call {
             callee,
             args,
@@ -306,7 +318,7 @@ impl<'a> Lowerer<'a> {
         let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
             return;
         };
-        if env.is_empty() || self.is_local(&name) {
+        if env.is_empty() || self.is_local(&name, at) {
             return;
         }
         let (Callee::Fns(fns), None) = self.callee(&name, &ns) else {
@@ -373,6 +385,8 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_call(&mut self, n: NodeId, env: &Env) {
+        // Fixed here: lowering a callee's copy walks other bodies.
+        let at = self.ast.nodes[n].line;
         self.spell_defaults(n, env);
         let NodeKind::Call { callee, args, .. } = self.ast.nodes[n].kind.clone() else {
             return;
@@ -385,7 +399,7 @@ impl<'a> Lowerer<'a> {
                 NodeKind::Ident { name, ns } => {
                     ns.is_empty()
                         && matches!(name.as_str(), "print" | "str" | "format")
-                        && !self.is_local(&name)
+                        && !self.is_local(&name, at)
                         && !self.rows.nested_here(self.ast, self.ctx, &name)
                 }
                 _ => false,
@@ -421,7 +435,7 @@ impl<'a> Lowerer<'a> {
                         };
                     }
                 }
-                Callee::Print if !self.is_local("print") => {
+                Callee::Print if !self.is_local("print", at) => {
                     if let Some(&(_, w)) = env.iter().find(|(h, _)| h == "Stdio")
                         && let Some(target) = self.withs[w].ops.get("write_out")
                     {
@@ -431,7 +445,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Callee::Fns(_) => {
                     if !env.is_empty()
-                        && !self.is_local(&name)
+                        && !self.is_local(&name, at)
                         && let Some(c) = self.copy_for(&name, &ns, env)
                     {
                         self.ast.nodes[callee].kind = NodeKind::Ident {
@@ -468,7 +482,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if let NodeKind::Ident { name, ns } = self.ast.nodes[a].kind.clone()
-                && !self.is_local(&name)
+                && !self.is_local(&name, at)
                 && let Some(c) = self.copy_for(&name, &ns, env)
             {
                 self.ast.nodes[a].kind = NodeKind::Ident {
@@ -595,11 +609,8 @@ impl<'a> Lowerer<'a> {
         inner.extend(es.into_iter().map(|e| (e, idx)));
         self.walk(body, &inner);
         stmts.append(&mut self.withs[idx].decls);
-        for (f, d) in std::mem::take(&mut self.withs[idx].beside) {
-            if !place_beside(self.ast, body, f, d) {
-                stmts.push(d);
-            }
-        }
+        let beside = std::mem::take(&mut self.withs[idx].beside);
+        super::placement::place_copies(self.ast, body, &mut stmts, beside);
         if unwinds {
             let call = region_function(self.ast, &region, body, self.owner, line);
             stmts.push(call.0);
@@ -707,39 +718,4 @@ fn names_any(ast: &Ast, n: NodeId, names: &[GenericParam]) -> bool {
     let mut found = hit;
     children(ast, n, |c| found |= names_any(ast, c, names));
     found
-}
-
-/// Declares `d` right after nested function `f`'s declaration, in its
-/// block within `region`; false if `f` is not declared there.
-fn place_beside(ast: &mut Ast, region: NodeId, f: FnId, d: NodeId) -> bool {
-    let mut blocks = Vec::new();
-    fn collect(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
-        if matches!(
-            ast.nodes[n].kind,
-            NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
-        ) {
-            return;
-        }
-        if matches!(ast.nodes[n].kind, NodeKind::Block { .. }) {
-            out.push(n);
-        }
-        children(ast, n, |c| collect(ast, c, out));
-    }
-    collect(ast, region, &mut blocks);
-    for b in blocks {
-        let NodeKind::Block { stmts, .. } = &ast.nodes[b].kind else {
-            continue;
-        };
-        let Some(i) = stmts
-            .iter()
-            .position(|&s| matches!(ast.nodes[s].kind, NodeKind::FnDecl(g) if g == f))
-        else {
-            continue;
-        };
-        if let NodeKind::Block { stmts, .. } = &mut ast.nodes[b].kind {
-            stmts.insert(i + 1, d);
-        }
-        return true;
-    }
-    false
 }

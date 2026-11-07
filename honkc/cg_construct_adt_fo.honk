@@ -1,0 +1,598 @@
+// Codegen: constructing calls, ADT adaptation, frame-object bytes, resizable
+// shapes, filled values and call results (honk0 codegen/construct_adt_fo.rs).
+// The fillvalues map (NodeId -> Loc) keeps its Locs in Cg::locs().
+namespace cg;
+import .core;
+import .demand.core;
+import .demand.cg;
+import .cg;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .cg_vals_util;
+
+// self.fillvalues
+fn fillvalues_has(n: i64) -> bool { return core::map_has(core::TAG_CG_FILLVALUES, n, 0); }
+
+fn fillvalues_get(n: i64) -> cg::Loc {
+    let ix = core::map_get(core::TAG_CG_FILLVALUES, n, 0);
+    if ix < 0 { abort("fillvalues: no Loc for the node"); }
+    return cg::Cg::locs()[ix];
+}
+
+fn fillvalues_insert(n: i64, lv: cg::Loc) {
+    let ix = core::map_get(core::TAG_CG_FILLVALUES, n, 0);
+    if ix >= 0 {
+        cg::Cg::locs()[ix] = lv;
+    } else {
+        cg::Cg::locs().push(lv);
+        core::map_set(core::TAG_CG_FILLVALUES, n, 0, cg::Cg::locs().len - 1);
+    }
+}
+
+fn fillvalues_remove(n: i64) { core::map_del(core::TAG_CG_FILLVALUES, n, 0); }
+
+// last_real_field: the index of the last non-pad field of a Field list, or -1.
+fn caf_last_real_field(fields: core::List) -> i64 {
+    var i: i64 = core::len(fields) - 1;
+    while i >= 0 {
+        if !core::Core::fields()[core::at(fields, i)].is_pad { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn caf_is_arr_or_slice(t: i64) -> bool { return vu_is_array(t) || vu_is_slice(t); }
+
+fn caf_has_rel_ref_any(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return r.has_len; },
+        Struct s => { return any_field(t) { ft => caf_has_rel_ref_any(ft) }; },
+        Variant s => { return any_field(t) { ft => caf_has_rel_ref_any(ft) }; },
+        Enum s => { return any_field(t) { ft => caf_has_rel_ref_any(ft) }; },
+        Array a => { return caf_has_rel_ref_any(a.sub); },
+        _ => { return false; },
+    }
+}
+
+fn construct_call(c: i64, et: i64, stk: i64, want: i64, lenlv: i64) {
+    let line = vu_line(c);
+    let ci = core::Core::nodes()[c].call_info;
+    let ci_builtin = core::Core::callinfos()[ci].builtin;
+    var rt0: i64 = -1;
+    if core::len(core::Core::callinfos()[ci].ret_types) > 0 { rt0 = core::at(core::Core::callinfos()[ci].ret_types, 0); }
+    let fv_body = core::Core::callinfos()[ci].fv_body;
+    var delivered = rt0;
+    if fv_body >= 0 && vu_nt(fv_body) >= 0 { delivered = vu_nt(fv_body); }
+    if ci_builtin < 0 && delivered >= 0 && needs_result_location(delivered) && t_eq(delivered, et) {
+        let p = t();
+        let cty = ct(et, true);
+        let tp = top(stk);
+        l(f"{str_text(cty)} *{str_text(p)} = ({str_text(cty)} *){str_text(tp)};");
+        let sz = fixed_size(et);
+        bump(stk, str_of(f"{sz}"));
+        let d = dst_lvalue(str_of(f"(*{str_text(p)})"), et);
+        emit_call(c, d, -1);
+        return;
+    }
+    var own = false;
+    if rt0 >= 0 {
+        own = is_bytes_t(rt0) && (!is_bytes_t(et) || !call_builds_at(c, rt0, et, lenlv));
+    }
+    var d = dst_discard();
+    if !own { d = dst_stack(stk, want, lenlv); }
+    let rets = emit_call(c, d, -1);
+    if core::len(rets) == 0 || vu_is_void(et) { return; }
+    let slot = if want >= 0 { want } else { et };
+    if vu_is_rel_ref(slot) {
+        let v = call_val0(c, core::at(rets, 0), slot);
+        emit_rel_store(stk, slot, v, line, RelFacts { nonnull: false, apart: false });
+        return;
+    }
+    if rt0 >= 0 && is_resz(rt0) && vu_is_array(rt0) && vu_empty(lenlv) && vu_is_array(et)
+        && !vu_empty(core::at(rets, 0)) {
+        let r0 = core::at(rets, 0);
+        var lv = vu_loc_default();
+        lv.t = rt0;
+        lv.s = str_of(f"{str_text(r0)}.base");
+        lv.lenlv = str_of(f"{str_text(r0)}.len");
+        gen_array_from_loc(lv, et, stk, line, lenlv);
+        return;
+    }
+    let fixarr = rt0 >= 0 && is_fix(rt0) && caf_is_arr_or_slice(rt0);
+    let plainref = rt0 >= 0 && vu_is_plain_ref(rt0);
+    if rt0 >= 0 && is_bytes_t(et) && (plainref || fixarr || own) {
+        let lv = call_res_loc(c, core::at(rets, 0));
+        construct_from_loc(lv, et, stk, lenlv, line);
+        return;
+    }
+    if !is_bytes_t(et) {
+        let v = call_val0(c, core::at(rets, 0), et);
+        emit_val_store(stk, et, v);
+    }
+}
+
+// adt_from: the ADT type a node's value comes in as when it differs from its
+// own type, or -1.
+fn adt_from(n: i64) -> i64 {
+    let et = vu_nt(n);
+    if et < 0 { return -1; }
+    if !vu_is_enum(et) { return -1; }
+    var from: i64 = -1;
+    match core::Core::nodes()[n].kind {
+        Call cx => {
+            let ci = core::Core::nodes()[n].call_info;
+            let fb = core::Core::callinfos()[ci].fv_body;
+            if fb >= 0 {
+                from = vu_nt(fb);
+            } else if core::Core::callinfos()[ci].builtin != core::kind_index(core::BuiltinKind.Copy)
+                && core::len(core::Core::callinfos()[ci].ret_types) > 0 {
+                from = core::at(core::Core::callinfos()[ci].ret_types, 0);
+            }
+        },
+        InlineBlock ib => {
+            let rets = core::Core::fnspecs()[ib.spec_].rets;
+            if core::len(rets) > 0 { from = core::at(rets, 0); }
+        },
+        _ => {},
+    }
+    if from >= 0 && vu_is_plain_ref(from) { from = vu_ref_sub(from); }
+    if from < 0 { return -1; }
+    let is_adt = vu_is_variant(from) || vu_is_enum(from);
+    if !is_adt || t_eq(from, et) { return -1; }
+    return from;
+}
+
+fn gen_adt_adapted<F>(from: i64, to: i64, d: cg::Dst, ln: core::Line) {
+    var to_varmode = false;
+    match core::Core::types()[to].kind {
+        Enum e => { to_varmode = e.varmode; },
+        _ => {},
+    }
+    if to_varmode {
+        if d.k != cg::DstKind.Stack { abort("gen_adt_adapted: varmode needs a stack destination"); }
+        if vu_is_variant(from) {
+            let d2 = variant_behind_tag(from, to, d);
+            F(d2);
+            return;
+        }
+        var lvs = t();
+        fixed_local(from, lvs, 0, false);
+        var lv = vu_loc_default();
+        lv.t = from;
+        lv.val = true;
+        lv.s = lvs;
+        F(dst_lvalue(lvs, from));
+        gen_var_enum_from_loc(lv, to, d.s);
+        return;
+    }
+    if vu_is_variant(from) && needs_result_location(from) {
+        var base = d.s;
+        if d.k == cg::DstKind.Stack {
+            let p = t();
+            let cty = ct(to, true);
+            let tp = top(d.s);
+            l(f"{str_text(cty)} *{str_text(p)} = ({str_text(cty)} *){str_text(tp)};");
+            let sz = fixed_size(to);
+            bump(d.s, str_of(f"{sz}"));
+            base = str_of(f"(*{str_text(p)})");
+        }
+        let ei = ei_of(to);
+        var vi: i64 = -1;
+        match core::Core::types()[from].kind {
+            Variant v => { vi = v.variant; },
+            _ => {},
+        }
+        if vi < 0 { abort("variant missing"); }
+        let tc = tag_const(ei, vi);
+        l(f"{str_text(base)}.tag = {str_text(tc)};");
+        let en = core::Core::enuminsts()[ei].en;
+        let sname = sanitize(core::text(core::Core::variants()[vu_variant(en, vi)].name));
+        F(dst_lvalue(str_of(f"{str_text(base)}.u.v_{str_text(sname)}"), from));
+        return;
+    }
+    var lv = vu_loc_default();
+    lv.t = from;
+    if is_bytes_t(from) {
+        var stk: i64 = 0;
+        lv.s = bytes_temp(stk);
+        lv.stk = stk;
+        F(dst_stack(stk, from, 0));
+    } else {
+        lv.val = true;
+        var lvs = t();
+        fixed_local(from, lvs, 0, false);
+        lv.s = lvs;
+        F(dst_lvalue(lvs, from));
+    }
+    let x = adapt_to_fixed(lv, to, ln);
+    if d.k == cg::DstKind.LValue {
+        l(f"{str_text(d.s)} = {str_text(x)};");
+    } else {
+        emit_val_store(d.s, to, x);
+    }
+}
+
+fn variant_behind_tag(from: i64, to: i64, d: cg::Dst) -> cg::Dst {
+    if d.k != cg::DstKind.Stack { abort("variant_behind_tag: not a stack destination"); }
+    let ei = ei_of(to);
+    let en = core::Core::enuminsts()[ei].en;
+    var vi: i64 = -1;
+    match core::Core::types()[from].kind {
+        Variant v => { vi = v.variant; },
+        _ => {},
+    }
+    if vi < 0 { abort("variant index missing"); }
+    let ts = tag_store(en);
+    let tc = tag_const(ei, vi);
+    emit_val_store_tag(d.s, ts, tc);
+    let rz = is_resz(from);
+    if !vu_empty(d.lenlv) && !rz {
+        l(f"{str_text(d.lenlv)} = 0;");
+    }
+    return dst_stack(d.s, from, if rz { d.lenlv } else { 0 });
+}
+
+fn gen_call_as(c: i64, ty: i64, d: cg::Dst) {
+    if d.k == cg::DstKind.Stack {
+        construct_call(c, ty, d.s, d.t, d.lenlv);
+        return;
+    }
+    let rets = emit_call(c, d, -1);
+    if d.k != cg::DstKind.LValue || core::len(rets) == 0 { return; }
+    let r0 = call_val0(c, core::at(rets, 0), ty);
+    if str_text(r0) != str_text(d.s) {
+        l(f"{str_text(d.s)} = {str_text(r0)};");
+    }
+}
+
+fn gen_array_from_loc(lv: cg::Loc, et: i64, stk: i64, ln: core::Line, lenlv: i64) {
+    if is_static_limited(et) {
+        if !vu_empty(lenlv) { abort("gen_array_from_loc: limited array with a length slot"); }
+        let ad = adapt_to_fixed(lv, et, ln);
+        emit_val_store(stk, et, ad);
+        return;
+    }
+    let v = array_view(lv);
+    let nn = t();
+    l(f"int64_t {str_text(nn)} = {str_text(v.len)};");
+    emit_array_count(stk, et, lenlv, nn, true);
+    let sub = core::type_array_sub(core::Core::types()[et]);
+    if sub < 0 { abort("arr sub missing"); }
+    emit_copy_elems(stk, sub, v.elems, nn);
+}
+
+fn emit_rz_copy(lv0: cg::Loc, et: i64, stk: i64, lenlv: i64, ln: core::Line) {
+    var lv = lv0;
+    if vu_empty(lenlv) { abort("emit_rz_copy: no length slot"); }
+    if is_frame_obj(et) {
+        if !lv.val { lv = fo_view(lv); }
+        let src = t();
+        let cty = ct(et, false);
+        l(f"{str_text(cty)} {str_text(src)} = {str_text(lv.s)};\n{str_text(lenlv)} = {str_text(src)};");
+        let dh = fo_tail_hdr(et, lenlv);
+        let sh = fo_tail_hdr(et, src);
+        let tp = top(stk);
+        l(f"{str_text(dh)}.base = {str_text(tp)};");
+        let sub = core::type_array_sub(core::Core::types()[fo_tail_arr(et)]);
+        if sub < 0 { abort("tail sub missing"); }
+        emit_copy_elems(stk, sub, str_of(f"{str_text(sh)}.base"), str_of(f"{str_text(sh)}.len"));
+        return;
+    }
+    let lvs = lv.s;
+    let llen = lv.lenlv;
+    if vu_is_enum(et) {
+        emit_rz_enum_copy(et, lvs, llen, stk, lenlv, ln);
+        return;
+    }
+    let len = t();
+    l(f"int64_t {str_text(len)} = {str_text(llen)};");
+    emit_rz_image_copy(et, lvs, len, stk, ln);
+    l(f"{str_text(lenlv)} = {str_text(len)};");
+}
+
+fn fo_bytes(ty: i64, obj: i64, p: i64, tobytes: bool) {
+    let sinst = si(ty);
+    let st_id = core::Core::structinsts()[sinst].st;
+    let ftypes = core::Core::structinsts()[sinst].ftypes;
+    let fields = core::Core::structs()[st_id].fields;
+    var off: i64 = 0;
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        var atp = p;
+        if off != 0 { atp = str_of(f"({str_text(p)} + {off})"); }
+        if f.is_pad {
+            if f.pad_size > 0 {
+                if tobytes {
+                    l(f"GS_MEMZERO({str_text(atp)}, {f.pad_size});");
+                }
+                off = off + f.pad_size;
+            }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if ft < 0 { abort("field type missing"); }
+        let sname = sanitize(core::text(f.name));
+        let flv = str_of(f"{str_text(obj)}.{str_text(sname)}");
+        if is_resz(ft) {
+            if is_frame_obj(ft) { fo_bytes(ft, flv, atp, tobytes); }
+            return;
+        }
+        let cty = ct(ft, true);
+        if tobytes {
+            l(f"*({str_text(cty)} *){str_text(atp)} = {str_text(flv)};");
+        } else {
+            l(f"{str_text(flv)} = *({str_text(cty)} *){str_text(atp)};");
+        }
+        off = off + fixed_size(ft);
+    }
+}
+
+fn fo_view(lv: cg::Loc) -> cg::Loc {
+    let lvt = lv.t;
+    if lvt < 0 { abort("lv.t missing"); }
+    if lv.val || vu_empty(lv.lenlv) { abort("fo_view: bad location"); }
+    let rs = t();
+    let cty = ct(lvt, false);
+    l(f"{str_text(cty)} {str_text(rs)};");
+    fo_bytes(lvt, rs, lv.s, false);
+    let th = fo_tail_hdr(lvt, rs);
+    let pre = fo_bytes_prefix(lvt);
+    l(f"{str_text(th)}.base = ({str_text(lv.s)}) + {pre};");
+    l(f"{str_text(th)}.len = {str_text(lv.lenlv)};");
+    var r = vu_loc_default();
+    r.t = lvt;
+    r.val = true;
+    r.s = rs;
+    return r;
+}
+
+fn caf_fo_body(n: i64, stk: i64, ty: i64, lenlv: i64) {
+    var done = false;
+    if vu_is_kind_struct_lit(n) && vu_nt(n) >= 0 && t_eq(vu_nt(n), ty) && !fillvalues_has(n) {
+        let sinst = si(ty);
+        let fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+        let ftypes = core::Core::structinsts()[sinst].ftypes;
+        gen_field_inits(n, fields, ftypes, stk, lenlv, 0);
+        done = true;
+    }
+    if done { return; }
+    let pre = fo_bytes_prefix(ty);
+    var p: i64 = 0;
+    if pre != 0 {
+        p = t();
+        let tp = top(stk);
+        l(f"uint8_t *{str_text(p)} = {str_text(tp)};");
+        bump(stk, str_of(f"{pre}"));
+    }
+    let h = t();
+    let cty = ct(ty, false);
+    l(f"{str_text(cty)} {str_text(h)};");
+    gen_construct(n, stk, ty, h);
+    if pre != 0 { fo_bytes(ty, h, p, true); }
+    let th = fo_tail_hdr(ty, h);
+    l(f"{str_text(lenlv)} = {str_text(th)}.len;");
+}
+
+fn gen_fo_as_bytes(n: i64, stk: i64, ty: i64, lenlv: i64) {
+    with_open_at(stk) { caf_fo_body(n, stk, ty, lenlv); };
+}
+
+// rz_shape: (prefix size, element type, some).
+fn rz_shape(ty: i64) -> i64, i64, bool {
+    match core::Core::types()[ty].kind {
+        Array a => { return 0, a.sub, true; },
+        Struct s => {
+            let sinst = si(ty);
+            let st = core::Core::structinsts()[sinst].st;
+            let fields = core::Core::structs()[st].fields;
+            let ftypes = core::Core::structinsts()[sinst].ftypes;
+            let last = caf_last_real_field(fields);
+            if last < 0 { return 0, -1, false; }
+            for i in 0..last {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 && !is_fix(ft) { return 0, -1, false; }
+            }
+            let lo = layout_fields(core::List { first: fields.first, n: last }, core::List { first: ftypes.first, n: last });
+            let last_t = core::at(ftypes, last);
+            if last_t < 0 { return 0, -1, false; }
+            let sub, elem, ok = rz_shape(last_t);
+            if !ok { return 0, -1, false; }
+            return lo.size + sub, elem, true;
+        },
+        _ => { return 0, -1, false; },
+    }
+}
+
+fn gen_var_enum_from_loc(lv: cg::Loc, et: i64, stk: i64) {
+    let ei = ei_of(et);
+    let en = core::Core::enuminsts()[ei].en;
+    let ts = tag_store(en);
+    let lvt = lv.t;
+    if vu_is_variant(lvt) {
+        var vi: i64 = -1;
+        match core::Core::types()[lvt].kind {
+            Variant v => { vi = v.variant; },
+            _ => {},
+        }
+        if vi < 0 { abort("variant index missing"); }
+        let tc = tag_const(ei, vi);
+        emit_val_store_tag(stk, ts, tc);
+        if !lv.val {
+            let sz = t();
+            let sx = size_x(lvt, lv.s);
+            let tp = top(stk);
+            l(f"int64_t {str_text(sz)} = {str_text(sx)};\nGS_MEMCPY({str_text(tp)}, {str_text(lv.s)}, (size_t){str_text(sz)});");
+            bump(stk, sz);
+        } else {
+            emit_val_store(stk, lvt, lv.s);
+        }
+        return;
+    }
+    var sv = t();
+    fixed_local(lvt, sv, lv.s, false);
+    emit_val_store_tag(stk, ts, str_of(f"(int64_t){str_text(sv)}.tag"));
+    l(f"switch ({str_text(sv)}.tag) {{");
+    let nvars = core::len(core::Core::enums()[en].variants);
+    for vi in 0..nvars {
+        let psz = variant_layout(ei, vi).size;
+        let tc = tag_const(ei, vi);
+        l(f"case {str_text(tc)}:");
+        vu_ind_up();
+        if psz != 0 {
+            let tp = top(stk);
+            let sname = sanitize(core::text(core::Core::variants()[vu_variant(en, vi)].name));
+            l(f"GS_MEMCPY({str_text(tp)}, &{str_text(sv)}.u.v_{str_text(sname)}, {psz});");
+            bump(stk, str_of(f"{psz}"));
+        }
+        l("break;");
+        vu_ind_down();
+    }
+    l("}");
+}
+
+// freeze_fill: pushes each node it freezes onto Cg::scratch() (honk0's
+// `added` Vec); the caller marks scratch().len before and trims after.
+fn freeze_fill(n: i64, t0: i64) {
+    var ty = t0;
+    if vu_is_kind_self(n) || fillvalues_has(n) { return; }
+    if caf_has_rel_ref_any(ty) {
+        match core::Core::nodes()[n].kind {
+            StructLit sl => {
+                var ftypes = core::empty();
+                match core::Core::types()[ty].kind {
+                    Struct s => { ftypes = core::Core::structinsts()[si(ty)].ftypes; },
+                    Variant v => {
+                        let ei = ei_var(ty);
+                        ftypes = core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, v.variant));
+                    },
+                    Enum e => {
+                        let ei = ei_of(ty);
+                        let vi = core::Core::nodes()[n].variant;
+                        if vi < 0 { abort("struct lit variant missing"); }
+                        ftypes = core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, vi));
+                    },
+                    _ => { abort("freeze_fill: unexpected type"); },
+                }
+                let indices = core::Core::nodes()[n].field_indices;
+                for i in 0..core::len(sl.inits) {
+                    let ft = core::at(ftypes, core::at(indices, i));
+                    if ft >= 0 { freeze_fill(core::Core::inits()[core::at(sl.inits, i)].val, ft); }
+                }
+                return;
+            },
+            ArrayLit al => {
+                let sub = core::type_array_sub(core::Core::types()[ty]);
+                if sub >= 0 {
+                    if al.cap_expr >= 0 {
+                        let i64_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+                        freeze_fill(al.cap_expr, i64_t);
+                    }
+                    if al.fill_val >= 0 {
+                        freeze_fill(al.fill_val, sub);
+                    } else {
+                        for i in 0..core::len(al.elems) { freeze_fill(core::at(al.elems, i), sub); }
+                    }
+                    return;
+                }
+            },
+            _ => {},
+        }
+    }
+    if vu_is_varint_t(ty) {
+        ty = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+    }
+    if vu_is_rel_ref(ty) {
+        let sub = vu_ref_sub(ty);
+        let opt = vu_is_optional(ty);
+        ty = core::ref_to(sub, vu_line(n), opt);
+    }
+    var lv = vu_loc_default();
+    lv.t = ty;
+    if is_bytes_t(ty) {
+        var stk: i64 = 0;
+        lv.s = bytes_temp(stk);
+        lv.stk = stk;
+        gen_construct(n, stk, ty, 0);
+    } else {
+        lv.val = true;
+        let gxd = gen_xd(n, ty);
+        lv.s = snapshot(ty, gxd);
+    }
+    fillvalues_insert(n, lv);
+    cg::Cg::scratch().push(n);
+}
+
+fn ensure_from_channels(spec: i64) {
+    if !set_insert(core::TAG_CG_FROMEMITTED, spec) { return; }
+    let tid = core::map_get(core::TAG_CG_FROMIDS, spec, 0);
+    let rets = core::Core::fnspecs()[spec].rets;
+    for i in 0..core::len(rets) {
+        let rt = core::at(rets, i);
+        if is_fix(rt) {
+            let cty = ct(rt, true);
+            let p: const u8[:] = if needs_result_location(rt) { " *" } else { " " };
+            format(cg::Cg::data(), f"static GS_TLS {str_text(cty)}{p}gs_lret_{tid}_{i};\n");
+        } else {
+            format(cg::Cg::data(), f"static GS_TLS gs_stack *gs_fdst_{tid}_{i};\nstatic GS_TLS uint8_t *gs_fval_{tid}_{i};\n");
+            if is_resz(rt) {
+                var lt: i64 = 0;
+                if is_frame_obj(rt) { lt = ct(rt, true); } else { lt = str_of("int64_t"); }
+                format(cg::Cg::data(), f"static GS_TLS {str_text(lt)} gs_lret_{tid}_{i};\n");
+            }
+        }
+    }
+}
+
+fn call_val0(c: i64, r0: i64, want: i64) -> i64 {
+    let ci = core::Core::nodes()[c].call_info;
+    var rt: i64 = -1;
+    if core::len(core::Core::callinfos()[ci].ret_types) > 0 { rt = core::at(core::Core::callinfos()[ci].ret_types, 0); }
+    let et = if want >= 0 { want } else { vu_nt(c) };
+    if core::Core::callinfos()[ci].builtin == core::kind_index(core::BuiltinKind.Copy) { return r0; }
+    var st: i64 = -1;
+    if rt >= 0 { st = un_plain_ref(rt); }
+    if st >= 0 && et >= 0 {
+        if is_static_limited(et) && caf_is_arr_or_slice(st) && !t_eq(st, et) {
+            let lv = call_res_loc(c, r0);
+            return adapt_to_fixed(lv, et, vu_line(c));
+        }
+        if vu_is_array(st) && vu_is_slice(et) {
+            var lv = call_res_loc(c, r0);
+            if lv.val && st == rt {
+                var tv = t();
+                fixed_local(rt, tv, r0, false);
+                lv.s = tv;
+            }
+            return load_loc(lv, et, vu_line(c));
+        }
+    }
+    if rt >= 0 && et >= 0 {
+        var plain_sub: i64 = -1;
+        match core::Core::types()[rt].kind {
+            Ref r => { if !r.has_len { plain_sub = r.sub; } },
+            _ => {},
+        }
+        if plain_sub >= 0 && !vu_is_ref(et) && !vu_is_void(et) {
+            if is_varint_t(plain_sub) { return str_of(f"gs_zig_read({str_text(r0)})"); }
+            if is_resz(plain_sub) || is_bytes_t(plain_sub) { return r0; }
+            return pointee_lv(r0, plain_sub);
+        }
+    }
+    return r0;
+}
+
+fn call_res_loc(c: i64, r0: i64) -> cg::Loc {
+    let ci = core::Core::nodes()[c].call_info;
+    let rt = core::at(core::Core::callinfos()[ci].ret_types, 0);
+    if is_plain_ref(rt) {
+        let sub = un_plain_ref(rt);
+        if is_resz(sub) { return fat_ref_loc(r0, sub); }
+        if is_bytes_t(sub) { return bytes_loc(r0, sub, vu_loc_default()); }
+        return loc_val(sub, pointee_lv(r0, sub));
+    }
+    if is_resz(rt) { return rz_temp_loc(rt, r0, 0); }
+    if is_bytes_t(rt) { return bytes_loc(r0, rt, vu_loc_default()); }
+    return loc_val(rt, r0);
+}

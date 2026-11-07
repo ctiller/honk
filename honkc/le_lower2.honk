@@ -1,0 +1,241 @@
+// Part 2 of honk0 lower_effects/lower.rs: calls and `with` expressions.
+namespace le;
+import .core;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .le_state;
+import .le_rows;
+import .le_sitewalk;
+import .le_handlers;
+import .le_exits;
+import .le_defaults;
+import .le_excl_touch;
+import .le_lower;
+
+// Runs the lowering over every function body and global (Lowerer::run).
+fn lowerer_run() {
+    let n = core::Core::functions().len;
+    for f in 0..n {
+        let sf = core::Core::functions()[f];
+        if sf.is_nested || sf.is_extern { continue; }
+        if sf.body >= 0 {
+            le::Le::st().ctx = f;
+            le::Le::st().owner = f;
+            le::Le::st().declared_top = -1;
+            lw_walk(sf.body, core::empty());
+        }
+    }
+    le::Le::st().ctx = -1;
+    le::Le::st().owner = -1;
+    for i in 0..core::globals_len() { lw_walk(core::globals_at(i), core::empty()); }
+}
+
+fn lower_call(n: i64, env: core::List) {
+    spell_defaults(n, env);
+    var callee = -1;
+    var cargs = core::empty();
+    match core::Core::nodes()[n].kind {
+        Call c => { callee = c.callee; cargs = c.args; },
+        _ => { return; },
+    }
+    var spawn = false;
+    var method_format = false;
+    match core::Core::nodes()[callee].kind {
+        Dot d => { method_format = is(d.name, "format"); },
+        _ => {},
+    }
+    var render = method_format;
+    var builtin_format = false;
+    if !render {
+        match core::Core::nodes()[callee].kind {
+            Ident id => {
+                render = id.ns == 0 && (is(id.name, "print") || is(id.name, "str") || is(id.name, "format"))
+                    && !is_local_here(id.name) && !nested_here(le::Le::st().ctx, id.name);
+            },
+            _ => {},
+        }
+    }
+    // A call of `format` renders through the builtin, which finds the
+    // overloads (and their copies) itself.
+    match core::Core::nodes()[callee].kind {
+        Ident id => { builtin_format = render && is(id.name, "format"); },
+        _ => {},
+    }
+    if render && core::len(env) > 0 {
+        let cp = copy_for(core::intern("format"), 0, env);
+        if cp >= 0 {
+            let m = core::map_get(core::TAG_LE_MADE, cp, 0);
+            if m >= 0 {
+                let fns = le::Le::mades()[m].fns;
+                let owner = le::Le::st().owner;
+                if owner >= 0 { surf_set_render_copies_in(owner, fns); }
+                surf_set_render_copies(n, fns);
+            }
+        }
+    }
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            if builtin_format && is(id.name, "format") && id.ns == 0 {
+                // nothing
+            } else {
+                let r, made = callee_of(id.name, id.ns);
+                if r.kind == CALLEE_THREAD {
+                    spawn = starts(r.a, "thread_spawn");
+                } else if r.kind == CALLEE_OP {
+                    let w = env_find(env, r.a);
+                    if w >= 0 {
+                        let target = core::map_get(core::TAG_LE_OPS, w, r.b);
+                        if target >= 0 {
+                            core::Core::nodes()[callee].kind = core::NodeKind.Ident { name: target, ns: 0 };
+                        }
+                    }
+                } else if r.kind == CALLEE_PRINT {
+                    if !is_local_here(core::intern("print")) {
+                        let w = env_find(env, core::intern("Stdio"));
+                        if w >= 0 {
+                            let target = core::map_get(core::TAG_LE_OPS, w, core::intern("write_out"));
+                            if target >= 0 { print_to(n, target); }
+                        }
+                    }
+                } else if r.kind == CALLEE_FNS {
+                    if core::len(env) > 0 && !is_local_here(id.name) {
+                        let cp = copy_for(id.name, id.ns, env);
+                        if cp >= 0 {
+                            core::Core::nodes()[callee].kind = core::NodeKind.Ident { name: cp, ns: 0 };
+                        }
+                    }
+                }
+            }
+        },
+        Dot d => {
+            if !method_format {
+                let cp = copy_for(d.name, 0, env);
+                if cp >= 0 {
+                    core::Core::nodes()[callee].kind = core::NodeKind.Dot { obj: d.obj, name: cp, ns: 0, incomplete: d.incomplete };
+                }
+            }
+        },
+        _ => {},
+    }
+    for i in 0..core::len(cargs) {
+        if core::len(env) == 0 { break; }
+        if spawn && i == 0 { continue; }
+        let a = core::at(cargs, i);
+        match core::Core::nodes()[a].kind {
+            Ident id => {
+                if !is_local_here(id.name) {
+                    let cp = copy_for(id.name, id.ns, env);
+                    if cp >= 0 { core::Core::nodes()[a].kind = core::NodeKind.Ident { name: cp, ns: 0 }; }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn lower_with(n: i64, env: core::List) {
+    match core::Core::nodes()[n].kind {
+        WithExpr w => {
+            let line = core::Core::nodes()[n].line;
+            let effect = with_effect(n);
+            if effect < 0 { return; }
+            let mark = core::Core::scratch().len;
+            var members = core::empty();
+            var tyargs = core::empty();
+            var h = -1;
+            if !w.is_inline { h = named_handler(w.handler_name); }
+            if h >= 0 {
+                let hd = core::Core::handlers()[h];
+                var i = 0;
+                while i < core::len(hd.params) && i < core::len(w.handler_args) {
+                    let p = core::Core::params()[core::at(hd.params, i)];
+                    let a = core::at(w.handler_args, i);
+                    lw_walk(a, env);
+                    let g = surf_with_instance(n);
+                    if g >= 0 {
+                        surf_set_local_display(line, p.name, core::intern(f"{core::text(g)}.{core::text(p.name)}"));
+                    }
+                    core::Core::scratch().push(decl_node(p.name, p.is_var, p.ty, a, line));
+                    i++;
+                }
+                let eff = rows_effect(effect);
+                members = touch_own_storage(eff, hd.params, hd.members);
+                tyargs = hd.effect_args;
+            } else {
+                members = w.inline_members;
+                tyargs = w.inline_tyargs;
+            }
+            let idx = le::Le::withs().len;
+            le::Le::withs().push(With { owner: le::Le::st().owner });
+            let eff = rows_effect(effect);
+            var unwinds = false;
+            for i in 0..core::len(members) {
+                if has_exit(core::Core::hmembers()[core::at(members, i)].body, exit_unwind()) { unwinds = true; }
+            }
+            le::Le::st().next = le::Le::st().next + 1;
+            var region = 0;
+            if unwinds { region = core::intern(f"__region_{le::Le::st().next}"); }
+            for i in 0..core::len(members) {
+                let m = core::Core::hmembers()[core::at(members, i)];
+                le::Le::st().next = le::Le::st().next + 1;
+                let name = core::intern(f"__honk_op_{core::text(mangle(effect))}_{core::text(m.name)}_{le::Le::st().next}");
+                let g = surf_with_instance(n);
+                if g >= 0 { core::display_push(name, core::intern(f"{core::text(g)}::{core::text(m.name)}")); }
+                let f = op_function(eff, tyargs, m, name, false, region);
+                core::Core::functions()[f].outer = le::Le::st().owner;
+                if core::Core::functions()[f].checkfree {
+                    let cap, cq, cqd = core::split_name(effect, 0);
+                    let hl, hq, hqd = core::split_name(w.handler_name, 0);
+                    surf_set_checkfree_body(name, core::intern(f"{core::text(hl)}'s body for {core::text(cap)}::{core::text(m.name)}"));
+                }
+                core::map_set(core::TAG_LE_OPS, idx, m.name, name);
+                le::Le::mades().push(Made { row: row_empty(), fns: core::one(f), bound: true });
+                core::map_set(core::TAG_LE_MADE, name, 0, le::Le::mades().len - 1);
+                let decl = mk(core::NodeKind.FnDecl { v: f }, line);
+                core::Core::scratch().push(decl);
+                // An operation's own operations are handled outside this with (§3.4).
+                let b = core::Core::functions()[f].body;
+                if b >= 0 {
+                    let saved = le::Le::st().owner;
+                    le::Le::st().owner = f;
+                    lw_walk(b, env);
+                    le::Le::st().owner = saved;
+                }
+            }
+            // inner = env without `effect`, plus (effect, idx)
+            let im = core::Core::scratch().len;
+            for i in 0..core::len(env) {
+                if env_effect(env, i) != effect { core::Core::scratch().push(core::at(env, i)); }
+            }
+            core::Core::scratch().push(pair_new(effect, idx));
+            let inner = core::close(im);
+            lw_walk(w.body, inner);
+            let decls = vec_entries(core::TAG_LE_WITH_DECLS, idx, 0);
+            for i in 0..core::len(decls) { core::Core::scratch().push(core::at(decls, i)); }
+            let beside = vec_entries(core::TAG_LE_WITH_BESIDE, idx, 0);
+            for i in 0..core::len(beside) {
+                let pr = core::Core::pairs()[core::at(beside, i)];
+                if !place_beside(w.body, pr.a, pr.b) { core::Core::scratch().push(pr.b); }
+            }
+            if unwinds {
+                let rd, rc = region_function(region, w.body, le::Le::st().owner, line);
+                core::Core::scratch().push(rd);
+                let stmts = core::close(mark);
+                core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: rc, broken_at: -1 };
+                return;
+            }
+            var body_stmts = core::one(w.body);
+            var tail = -1;
+            match core::Core::nodes()[w.body].kind {
+                Block b => { body_stmts = b.stmts; tail = b.tail; },
+                _ => { body_stmts = core::one(w.body); },
+            }
+            for i in 0..core::len(body_stmts) { core::Core::scratch().push(core::at(body_stmts, i)); }
+            let stmts = core::close(mark);
+            core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: -1 };
+        },
+        _ => {},
+    }
+}

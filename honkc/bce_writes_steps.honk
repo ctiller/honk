@@ -1,0 +1,485 @@
+// Port of honk0 crates/honk0/src/bce/writes_steps.rs, second half: what a
+// write to an integer variable does to the facts, the candidates recorded in
+// Record mode, loop step counters, assignment chains and pointee writes.
+//
+// Flow.facts and Flow.lins are shared by every copy of a Flow, so a fact or
+// lin that changes is a new record (copy on write), never edited in place.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .clone_walk;
+import .core_ast_ints;
+import .core_ast_nodes;
+import .bce_sets;
+import .bce_state;
+
+fn var_storage(v: i64) -> core::IntStorage {
+    let t = core::Core::vardefs()[v].ty;
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            PrimInt p => { return p.v; },
+            _ => {},
+        }
+    }
+    return core::IntStorage.I64;
+}
+
+// The pairs (p, b) of le that still hold: query(vb, len_base(p), b - c).
+fn le_keep_shift(le: core::List, vb: Base, c: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(le) {
+        let pr = core::at(le, i);
+        if query(vb, len_base(pair_a(pr)), sat_sub(pair_b(pr), c)) { core::Core::scratch().push(pr); }
+    }
+    return core::close(mark);
+}
+
+fn record_shift(v: i64, c: i64) {
+    let lo, hi = core::int_range(var_storage(v));
+    let vb = var_base(v);
+    let z = zero();
+    if c > 0 {
+        let nw = query(vb, z, sat_sub(hi, c));
+        var has_keep = false;
+        var keep = core::empty();
+        if om_has(core::TAG_BCE_CANDS, v) {
+            has_keep = true;
+            keep = le_keep_shift(bce::Bc::cand_v()[om_get(core::TAG_BCE_CANDS, v)].le, vb, c);
+        }
+        let ci = cand_of(v);
+        if ci >= 0 {
+            bce::Bc::cand_v()[ci].wrap_free = bce::Bc::cand_v()[ci].wrap_free && nw;
+            bce::Bc::cand_v()[ci].ge0 = bce::Bc::cand_v()[ci].ge0 && nw;
+            if has_keep { bce::Bc::cand_v()[ci].le = keep; }
+        }
+    } else if c < 0 {
+        let nw = query(z, vb, sat_sub(c, lo));
+        let ge0q = query(z, vb, c);
+        let ci = cand_of(v);
+        if ci >= 0 {
+            bce::Bc::cand_v()[ci].wrap_free = bce::Bc::cand_v()[ci].wrap_free && nw;
+            bce::Bc::cand_v()[ci].ge0 = bce::Bc::cand_v()[ci].ge0 && ge0q;
+            if !nw { bce::Bc::cand_v()[ci].le = core::empty(); }
+        }
+    }
+}
+
+fn record_set(v: i64, t: Term, isdecl: bool) {
+    let exact = no_wrap(t, var_storage(v));
+    let ci0 = om_get(core::TAG_BCE_CANDS, v);
+    let decl_seen = ci0 >= 0 && bce::Bc::cand_v()[ci0].decl_seen;
+    var new_le = core::empty();
+    if isdecl && !decl_seen && ci0 >= 0 {
+        let old_le = bce::Bc::cand_v()[ci0].le;
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(old_le) {
+            let p = pair_a(core::at(old_le, i));
+            var d = INF;
+            if exact { d = dist(t.b, len_base(p)); }
+            if d != INF {
+                let need = sat_add(d, t.off);
+                if small_off(need) {
+                    core::Core::scratch().push(pair_new(p, if need > 0 { need } else { 0 }));
+                    if need < 0 { core::Core::scratch().push(pair_new(p, -1)); }
+                }
+            }
+        }
+        new_le = core::close(mark);
+    }
+    let q_ge0 = exact && query(zero(), t.b, t.off);
+    var has_keep = false;
+    var keep = core::empty();
+    if ci0 >= 0 {
+        has_keep = true;
+        var target = bce::Bc::cand_v()[ci0].le;
+        if isdecl && !decl_seen { target = new_le; }
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(target) {
+            let pr = core::at(target, i);
+            if exact && query(t.b, len_base(pair_a(pr)), sat_sub(pair_b(pr), t.off)) { core::Core::scratch().push(pr); }
+        }
+        keep = core::close(mark);
+    }
+    let ci = cand_of(v);
+    if ci >= 0 {
+        if isdecl {
+            bce::Bc::cand_v()[ci].le = new_le;
+            bce::Bc::cand_v()[ci].decl_seen = true;
+        }
+        bce::Bc::cand_v()[ci].ge0 = bce::Bc::cand_v()[ci].ge0 && q_ge0;
+        if has_keep { bce::Bc::cand_v()[ci].le = keep; }
+    }
+}
+
+fn record_set_dir(v: i64, t: Term) {
+    let exact = t.ok && no_wrap(t, var_storage(v));
+    let vb = var_base(v);
+    let q_dec = exact && query(t.b, vb, sat_sub(0, t.off));
+    let q_inc = exact && query(vb, t.b, t.off);
+    let ci = cand_of(v);
+    if ci >= 0 {
+        bce::Bc::cand_v()[ci].set_dec = bce::Bc::cand_v()[ci].set_dec && q_dec;
+        bce::Bc::cand_v()[ci].set_inc = bce::Bc::cand_v()[ci].set_inc && q_inc;
+    }
+}
+
+fn materialize(v: i64) {
+    if bce::Bc::st().mode != Mode.Judge { return; }
+    let vb = var_base(v);
+    if ge0(v) { add_fact_b(zero(), vb, 0); }
+    let le = map_list_get(core::TAG_BCE_LE_LEN, v);
+    for i in 0..core::len(le) {
+        let pid = pair_a(core::at(le, i));
+        let c = pair_b(core::at(le, i));
+        if le_len_holds(vb, v, pid) { add_fact_b(vb, len_base(pid), c); }
+    }
+}
+
+fn shift_core(v: i64, c: i64) {
+    if !small_off(c) {
+        bump_var(v, false);
+        return;
+    }
+    let lo, hi = core::int_range(var_storage(v));
+    let vb = var_base(v);
+    var ok = false;
+    if c > 0 { ok = query(vb, zero(), sat_sub(hi, c)); } else { ok = query(zero(), vb, sat_sub(c, lo)); }
+    if !ok {
+        bump_var(v, true);
+        return;
+    }
+    materialize(v);
+    bce::Bc::st().next_gen += 1;
+    let vb2 = var_base(v);
+    let fl = bce::Bc::st().flow.facts;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(fl) {
+        let f = fact_at(fl, i);
+        let l = base_eq(f.l, vb2);
+        let r = base_eq(f.r, vb2);
+        if l != r {
+            core::Core::scratch().push(fact_new(Fact { l: f.l, r: f.r, c: sat_add(f.c, if l { c } else { -c }) }));
+        } else {
+            core::Core::scratch().push(core::at(fl, i));
+        }
+    }
+    bce::Bc::st().flow.facts = core::close(mark);
+    let ln = bce::Bc::st().flow.lins;
+    let mark2 = core::Core::scratch().len;
+    for i in 0..core::len(ln) {
+        var l = lin_at(ln, i);
+        var id = core::at(ln, i);
+        if base_eq(l.x.b, vb2) {
+            l.x.off = sat_sub(l.x.off, c);
+            id = lin_new(l);
+        }
+        if small_off(l.x.off) { core::Core::scratch().push(id); }
+    }
+    bce::Bc::st().flow.lins = core::close(mark2);
+}
+
+fn shift_write(v: i64, c: i64) {
+    note_int(owner_target(v));
+    if bce::Bc::st().mode == Mode.Record { record_shift(v, c); }
+    if bce::Bc::st().mode == Mode.Kills {
+        bump_var(v, true);
+        return;
+    }
+    if c != 0 { shift_core(v, c); }
+}
+
+fn shift_var(v: i64, c: i64) { shift_write(v, c); }
+
+fn set_write(v: i64, rhs: i64, isdecl: bool) {
+    note_int(owner_target(v));
+    // What a nested function shares is judged by the invariants the
+    // functions together keep (`gge0`), not by the value one write left.
+    let shared = core::Core::vardefs()[v].captured;
+    var t = term_default();
+    if !(bce::Bc::st().mode == Mode.Kills || shared) { t = term_of(rhs); }
+    let vb = var_base(v);
+    if bce::Bc::st().mode == Mode.Record {
+        if t.ok && base_eq(t.b, vb) {
+            record_shift(v, t.off);
+        } else {
+            record_set(v, t, isdecl);
+        }
+        if !isdecl { record_set_dir(v, t); }
+    }
+    if bce::Bc::st().mode == Mode.Kills {
+        bump_var(v, !isdecl);
+        return;
+    }
+    if t.ok && base_eq(t.b, vb) {
+        shift_core(v, t.off);
+        return;
+    }
+    bump_var(v, !isdecl);
+    if no_wrap(t, var_storage(v)) {
+        let nb = var_base(v);
+        add_fact_b(nb, t.b, t.off);
+        add_fact_b(t.b, nb, sat_sub(0, t.off));
+    }
+    if bce::Bc::st().mode == Mode.Judge { state_le_len(v); }
+}
+
+fn set_var(v: i64, rhs: i64, isdecl: bool) { set_write(v, rhs, isdecl); }
+
+fn state_le_len(v: i64) {
+    if !om_has(core::TAG_BCE_LE_LEN, v) { return; }
+    let bounds = map_list_get(core::TAG_BCE_LE_LEN, v);
+    let id = var_id(v);
+    let ls = bce::Bc::st().flow.le_stated;
+    for i in 0..core::len(ls) {
+        if core::at(ls, i) == id {
+            bce::Bc::st().flow.le_stated = ids_remove(ls, i);
+            break;
+        }
+    }
+    let vb = var_base(v);
+    for i in 0..core::len(bounds) {
+        let p = pair_a(core::at(bounds, i));
+        let c = pair_b(core::at(bounds, i));
+        if om_has(core::TAG_BCE_REBOUND, p) && !query(vb, len_base(p), c) { return; }
+    }
+    let l2 = bce::Bc::st().flow.le_stated;
+    var idx = 0;
+    var found = false;
+    while idx < core::len(l2) && core::at(l2, idx) < id { idx += 1; }
+    if idx < core::len(l2) && core::at(l2, idx) == id { found = true; }
+    if !found { bce::Bc::st().flow.le_stated = core::insert(l2, idx, id); }
+}
+
+fn compound_sum(a: i64) -> i64 {
+    if om_has(core::TAG_BCE_COMPOUND_SUMS, a) { return om_get(core::TAG_BCE_COMPOUND_SUMS, a); }
+    var op = core::TType.PlusEq;
+    var lhs = -1;
+    var rhs = -1;
+    match core::Core::nodes()[a].kind {
+        Assign x => { op = x.op; lhs = x.lhs; rhs = x.rhs; },
+        _ => { abort("compound_sum: not an assignment"); },
+    }
+    let bop = if op == core::TType.PlusEq { core::TType.Plus } else { core::TType.Minus };
+    var bin = core::node_new(core::NodeKind.Binary { op: bop, lhs: lhs, rhs: rhs }, core::Core::nodes()[a].line);
+    bin.expr_type = core::Core::nodes()[lhs].expr_type;
+    core::Core::nodes().push(bin);
+    let bin_id = core::Core::nodes().len - 1;
+    om_set(core::TAG_BCE_COMPOUND_SUMS, a, bin_id);
+    return bin_id;
+}
+
+fn var_kill_write(v: i64) {
+    if int_base_var(v) { note_int(owner_target(v)); }
+    if bce::Bc::st().mode == Mode.Record { record_set(v, term_default(), false); }
+    bump_var(v, false);
+}
+
+fn in_unit(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IntLit l => { return !l.is_uns && (l.val == 0 || l.val == 1); },
+        Block b => { return core::len(b.stmts) == 0 && b.tail >= 0 && in_unit(b.tail); },
+        IfExpr i => { return i.else_b >= 0 && in_unit(i.then_b) && in_unit(i.else_b); },
+        _ => { return false; },
+    }
+}
+
+fn writes_var(n: i64, v: i64) -> bool {
+    var is_w = false;
+    match core::Core::nodes()[n].kind {
+        Assign a => { is_w = core::Core::nodes()[a.lhs].vdef == v; },
+        IncDec d => { is_w = core::Core::nodes()[d.lhs].vdef == v; },
+        VarDecl vd => { is_w = core::contains(core::Core::nodes()[n].defs, v); },
+        _ => {},
+    }
+    if is_w { return true; }
+    var found = false;
+    clone::children(n) { ch => if !found && writes_var(ch, v) { found = true; } };
+    return found;
+}
+
+fn is_unit_step(a: i64, v: i64) -> bool {
+    match core::Core::nodes()[a].kind {
+        Assign x => {
+            if x.op == core::TType.PlusEq {
+                return !core::Core::nodes()[a].pointee && in_unit(x.rhs) && !writes_var(x.rhs, v);
+            }
+            return false;
+        },
+        _ => { return false; },
+    }
+}
+
+fn steps_of(n: i64, v: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Assign a => {
+            if core::Core::nodes()[a.lhs].vdef == v {
+                if is_unit_step(n, v) { return 1; }
+                return INF;
+            }
+        },
+        IncDec d => {
+            if core::Core::nodes()[d.lhs].vdef == v {
+                if d.op == core::TType.Inc { return 1; }
+                return INF;
+            }
+        },
+        VarDecl vd => {
+            if core::contains(core::Core::nodes()[n].defs, v) { return INF; }
+        },
+        While w => { return if writes_var(n, v) { INF } else { 0 }; },
+        LoopExpr l => { return if writes_var(n, v) { INF } else { 0 }; },
+        ForLoop f => { return if writes_var(n, v) { INF } else { 0 }; },
+        FunVal f => { return if writes_var(n, v) { INF } else { 0 }; },
+        IfExpr i => {
+            var arms = steps_of(i.then_b, v);
+            if i.else_b >= 0 {
+                let e = steps_of(i.else_b, v);
+                if e > arms { arms = e; }
+            }
+            return sat_add(steps_of(i.cond, v), arms);
+        },
+        MatchExpr m => {
+            var best = 0;
+            for j in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, j)];
+                if arm.body >= 0 {
+                    let s = steps_of(arm.body, v);
+                    if s > best { best = s; }
+                }
+            }
+            return sat_add(steps_of(m.scrutinee, v), best);
+        },
+        _ => {},
+    }
+    var s = 0;
+    clone::children(n) { ch => s = sat_add(s, steps_of(ch, v)); };
+    return s;
+}
+
+fn step_write(v: i64) {
+    note_int(owner_target(v));
+    if bce::Bc::st().mode == Mode.Record { record_shift(v, 1); }
+    if bce::Bc::st().mode == Mode.Kills {
+        bump_var(v, true);
+        return;
+    }
+    let lo, hi = core::int_range(var_storage(v));
+    let old = var_base(v);
+    let nowrap = query(old, zero(), sat_sub(hi, 1));
+    bump_var(v, false);
+    if nowrap {
+        let nw = var_base(v);
+        add_fact_b(old, nw, 0);
+        add_fact_b(nw, old, 1);
+    }
+}
+
+// The variables the body writes, each at most one unit step per iteration.
+fn step_counters(body: i64) -> core::List {
+    var written: i64[>..] = [];
+    var stack: i64[>..] = [];
+    stack.push(body);
+    while stack.len > 0 {
+        let n = stack[stack.len - 1];
+        stack.pop();
+        var lhs = -1;
+        match core::Core::nodes()[n].kind {
+            Assign a => { lhs = a.lhs; },
+            IncDec d => { lhs = d.lhs; },
+            _ => {},
+        }
+        if lhs >= 0 {
+            let v = core::Core::nodes()[lhs].vdef;
+            if v >= 0 {
+                var seen = false;
+                for i in 0..written.len { if written[i] == v { seen = true; } }
+                if !seen { written.push(v); }
+            }
+        }
+        clone::children(n) { ch => stack.push(ch); };
+    }
+    let first = core::Core::kids().len;
+    var cnt = 0;
+    for i in 0..written.len {
+        let v = written[i];
+        let vd = core::Core::vardefs()[v];
+        if int_base_var(v) && !vd.captured && !vd.is_global && !om_has(core::TAG_BCE_ADDROF, v) && steps_of(body, v) <= 1 {
+            core::Core::kids().push(v);
+            cnt += 1;
+        }
+    }
+    return core::List { first: first, n: cnt };
+}
+
+fn chain_of(n: i64) -> Chain {
+    var ch = chain_default();
+    var midcross = false;
+    var cur = n;
+    while true {
+        var is_id = false;
+        match core::Core::nodes()[cur].kind { Ident x => { is_id = true; }, _ => {} }
+        if is_id {
+            let root = core::Core::nodes()[cur].vdef;
+            if root < 0 { return ch; }
+            let rref = is_ref_or_slice_t(core::Core::vardefs()[root].ty);
+            ch.root = root;
+            ch.any_cross = midcross || rref;
+            ch.root_only_cross = rref && !midcross;
+            ch.kind = ChainKind.Ok;
+            return ch;
+        }
+        var obj = -1;
+        match core::Core::nodes()[cur].kind {
+            Dot d => { if core::Core::nodes()[cur].field_idx >= 0 { obj = d.obj; } },
+            _ => {},
+        }
+        if obj >= 0 {
+            if cur != n && reads_stored_ref(cur) { midcross = true; }
+            cur = obj;
+        } else {
+            match core::Core::nodes()[cur].kind {
+                Index x => { ch.kind = ChainKind.Index; },
+                _ => {},
+            }
+            return ch;
+        }
+    }
+    return ch;
+}
+
+fn pointee_write_kill(lval: i64, pt: i64) {
+    let slice = is_slice(pt);
+    var tk = UltKind.Opaque;
+    var tu = -1;
+    let lv = core::Core::nodes()[lval].vdef;
+    if lv >= 0 {
+        let k, u = ult_of_w(lv, slice);
+        tk = k;
+        tu = u;
+    }
+    if slice {
+        slot_write_kill(tk, tu);
+        return;
+    }
+    if holds_len(pt, true, true, 0) { storage_write_kill(tk, tu, -1, -1); }
+    if is_prim_int_t(pt) {
+        if tk == UltKind.Owned {
+            if tu >= 0 && is_prim_int_t(core::Core::vardefs()[tu].ty) {
+                note_int(owner_target(tu));
+                if bce::Bc::st().mode == Mode.Record { record_set(tu, term_default(), false); }
+                bump_var(tu, false);
+            }
+        } else {
+            note_int(ult_target(tk, tu));
+            let vars = om_sorted(core::TAG_BCE_INT_VARS);
+            for i in 0..core::len(vars) {
+                if reach(core::at(vars, i)) { bump_var(core::at(vars, i), false); }
+            }
+        }
+    }
+}

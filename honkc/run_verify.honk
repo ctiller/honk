@@ -1,0 +1,236 @@
+// Checking one case against its frontmatter without running it (honk0
+// runner.rs verify_source_typecheck, verify_source_parse). A verdict is
+// R::st().v_err (the failure text as a Str, -1 for none) and v_reject
+// (a rejection case that matched). Needs the runner state.
+namespace run;
+import os;
+import .core_all;
+import .load_path;
+import .clone;
+import .run_state;
+import .run_util;
+import .run_fm;
+import .run_cli;
+import .run_pipeline;
+
+// Rust's `{:?}` of a str.
+fn debug_str(t: const u8[:], out: u8[>..]&) {
+    out.push('"');
+    for c in t {
+        if c == '"' { out.append("\\\""); }
+        else if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c == 0 { out.append("\\0"); }
+        else if c < 0x20 || c == 0x7f {
+            out.append("\\u{");
+            if c >= 16 { out.push(HEX[(c >> 4) as i64]); }
+            out.push(HEX[(c & 15) as i64]);
+            out.push('}');
+        } else { out.push(c); }
+    }
+    out.push('"');
+}
+
+fn verdict(err: const u8[:]) { run::R::st().v_err = str_of(err); }
+
+fn contains(hay: const u8[:], needle: const u8[:]) -> bool { return load::contains_text(hay, needle); }
+
+fn has_marker(src: const u8[:], marker: const u8[:]) -> bool {
+    var m: u8[>..] = [];
+    format(m, f"\n{marker}");
+    return load::contains_text(src, m) || load::starts_with(src, marker);
+}
+
+// The first error as a Diagnostic.
+fn first_diag() -> core::Diagnostic {
+    return core::Core::diagnostics()[core::error_at(0)];
+}
+
+// Whether message `exp` is in d's message, its text, or a related message.
+fn diag_has(d: core::Diagnostic, exp: const u8[:]) -> bool {
+    if contains(core::text(d.message), exp) || contains(core::text(d.text), exp) { return true; }
+    for i in 0..core::len(d.related) {
+        if contains(core::text(core::Core::diagrelated()[core::at(d.related, i)].message), exp) { return true; }
+    }
+    return false;
+}
+
+// The line, column and message checks of a rejection case against the first
+// error; the failure text, else -1. `kind`: "parse error" or "error".
+fn check_diag(path: const u8[:], fm: Fm, kind: const u8[:]) -> i64 {
+    let d = first_diag();
+    if fm.line >= 0 && d.line != fm.line {
+        var m: u8[>..] = [];
+        format(m, f"{path}: expected {kind} at line {fm.line}, got {d.line}:{d.col}: {core::text(d.message)}");
+        return str_of(m);
+    }
+    if fm.column >= 0 && d.col != fm.column {
+        var m: u8[>..] = [];
+        format(m, f"{path}: expected {kind} at column {fm.column}, got {d.line}:{d.col}: {core::text(d.message)}");
+        return str_of(m);
+    }
+    if fm.message >= 0 && !diag_has(d, str_text(fm.message)) {
+        var m: u8[>..] = [];
+        var a: u8[>..] = [];
+        var b: u8[>..] = [];
+        debug_str(str_text(fm.message), a);
+        debug_str(core::text(d.message), b);
+        format(m, f"{path}: expected error message containing {a}, got {b}");
+        return str_of(m);
+    }
+    return -1;
+}
+
+// The first diagnostic's `line:col: message`.
+fn diag_pos(d: core::Diagnostic, out: u8[>..]&) {
+    format(out, f"{d.line}:{d.col}: {core::text(d.message)}");
+}
+
+// What follows parse for verify_source_typecheck, in the first pass: true
+// when the verdict is already known.
+fn typecheck_after_parse(path: const u8[:], src: const u8[:], fm: Fm) -> bool {
+    let expect = fm.expect;
+    let errs = core::error_count();
+    if str_is(expect, "helper") {
+        if errs > 0 {
+            var m: u8[>..] = [];
+            var p: u8[>..] = [];
+            diag_pos(first_diag(), p);
+            let d = first_diag();
+            format(m, f"{path}: helper failed in parse phase at {d.line}:{d.col}: {core::text(d.message)}");
+            verdict(m);
+        }
+        return true;
+    }
+    if str_is(expect, "reject") && str_is(fm.phase, "parse") {
+        let msg = if fm.message >= 0 { str_text(fm.message) } else { "" };
+        if errs == 0 {
+            var m: u8[>..] = [];
+            format(m, f"{path}: expected parse rejection '{msg}', but parsed cleanly");
+            verdict(m);
+            return true;
+        }
+        let e = check_diag(path, fm, "parse error");
+        if e >= 0 { run::R::st().v_err = e; } else { run::R::st().v_reject = true; }
+        return true;
+    }
+    if errs > 0 {
+        let d = first_diag();
+        var m: u8[>..] = [];
+        format(m, f"{path}: unexpected parse error at {d.line}:{d.col}: {core::text(d.message)}");
+        verdict(m);
+        return true;
+    }
+    return has_marker(src, "// parse-only:");
+}
+
+// The tail of verify_source_typecheck: optimize, bce, the verdict.
+fn typecheck_tail(path: const u8[:], src: const u8[:], fm: Fm) {
+    let reject = str_is(fm.expect, "reject");
+    if core::error_count() == 0 {
+        let has_bce = contains(src, "// bce:");
+        let fails = opt_bce(if has_bce { 1 } else { 2 }, has_bce);
+        if fails > 0 {
+            var m: u8[>..] = [];
+            format(m, f"{path}: bce-test: {fails} annotation failure(s)");
+            verdict(m);
+            return;
+        }
+    }
+    if reject && core::error_count() == 0 {
+        with clone::Own(clone::State {}) { global_eval::eval_global_initializers(path, src); }
+    }
+    if reject && (str_is(fm.phase, "typecheck") || str_is(fm.phase, "proof")) {
+        if str_is(fm.phase, "proof") { return; }
+        let msg = if fm.message >= 0 { str_text(fm.message) } else { "" };
+        if core::error_count() == 0 {
+            var m: u8[>..] = [];
+            format(m, f"{path}: expected \"typecheck\" rejection '{msg}', but typechecked cleanly");
+            verdict(m);
+            return;
+        }
+        let e = check_diag(path, fm, "error");
+        if e >= 0 { run::R::st().v_err = e; } else { run::R::st().v_reject = true; }
+    } else if core::error_count() > 0 {
+        let d = first_diag();
+        var m: u8[>..] = [];
+        format(m, f"{path}: expected ok, got typecheck error at {d.line}:{d.col}: {core::text(d.message)}");
+        verdict(m);
+    }
+}
+
+// verify_source_typecheck: the verdict of the file at path with text src.
+// Returns (failure text Str or -1, whether a rejection case matched).
+fn verify_source_typecheck(path: const u8[:], src: const u8[:], stdlib: const u8[:]) -> i64, bool {
+    run::R::st().v_err = -1;
+    run::R::st().v_reject = false;
+    let fm, ferr = fm_extract(src);
+    if ferr >= 0 {
+        var m: u8[>..] = [];
+        format(m, f"{path}: frontmatter error: {str_text(ferr)}");
+        return str_of(m), false;
+    }
+    if str_is(fm.expect, "tool") { return -1, false; }
+    let is_stdlib = !fm.present;
+    var none_buf: i64[>..] = []; let none: const i64[:] = none_buf[..];
+    var known: bool[>..] = [];
+    var pass = 0;
+    var again = true;
+    while again {
+        again = false;
+        with core::Own(core::State {}) { with clone::Own(clone::State {}) { with inst::Own(inst::State {}) {
+            let ok = front_parse(path, none, stdlib);
+            var stop = false;
+            if pass == 0 { stop = typecheck_after_parse(path, src, fm); }
+            if !stop {
+                again = front_rest(ok, pass, false, is_stdlib, known);
+                if !again { typecheck_tail(path, src, fm); }
+            }
+        } } }
+        pass++;
+    }
+    return run::R::st().v_err, run::R::st().v_reject;
+}
+
+// verify_source_parse (`test --parse`): the parse of the file against its
+// frontmatter; the failure text Str or -1.
+fn verify_source_parse(path: const u8[:], src: const u8[:], stdlib: const u8[:]) -> i64 {
+    let fm, ferr = fm_extract(src);
+    if ferr >= 0 {
+        var m: u8[>..] = [];
+        format(m, f"{path}: frontmatter error: {str_text(ferr)}");
+        return str_of(m);
+    }
+    if str_is(fm.expect, "tool") { return -1; }
+    var res = -1;
+    var none_buf: i64[>..] = []; let none: const i64[:] = none_buf[..];
+    with core::Own(core::State {}) { with clone::Own(clone::State {}) { with inst::Own(inst::State {}) {
+        let ok = front_parse(path, none, stdlib);
+        let errs = core::error_count();
+        if str_is(fm.expect, "reject") && str_is(fm.phase, "parse") {
+            let msg = if fm.message >= 0 { str_text(fm.message) } else { "" };
+            if errs == 0 {
+                var m: u8[>..] = [];
+                format(m, f"{path}: expected parse rejection '{msg}', but parsed cleanly");
+                res = str_of(m);
+            } else {
+                res = check_diag(path, fm, "parse error");
+            }
+        } else if str_is(fm.expect, "reject") && str_is(fm.phase, "typecheck") {
+            if errs > 0 {
+                let d = first_diag();
+                var m: u8[>..] = [];
+                format(m, f"{path}: phase is 'typecheck' but failed in parse phase at {d.line}:{d.col}: {core::text(d.message)}");
+                res = str_of(m);
+            }
+        } else if errs > 0 {
+            let d = first_diag();
+            var m: u8[>..] = [];
+            format(m, f"{path}: expected ok, got parse error at {d.line}:{d.col}: {core::text(d.message)}");
+            res = str_of(m);
+        }
+    } } }
+    return res;
+}

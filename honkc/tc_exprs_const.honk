@@ -1,0 +1,590 @@
+// Constant integer evaluation: names that must be constants, `const_int_value`
+// and the array extents behind `.len`/`.cap` (honk0 typecheck/exprs_const.rs).
+//
+// honk0's `HashSet<NodeId>` of globals being visited is a set id (nodeset_new());
+// its `Option<&mut ConstUse>` a pool id in Tc::constuses(), -1 = none.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .builtins;
+
+// A set of ids: membership, and the insertion stack (small, scanned).
+fn nodeset_new() -> i64 {
+    let id = core::map_get(core::TAG_TC_SETS, 0, 0) + 1;
+    core::map_set(core::TAG_TC_SETS, 0, 0, id);
+    return id;
+}
+
+fn nodeset_len(s: i64) -> i64 {
+    let n = core::map_get(core::TAG_TC_SETN, s, 0);
+    return if n < 0 { 0 } else { n };
+}
+
+fn nodeset_has(s: i64, x: i64) -> bool { return core::map_has(core::TAG_TC_SETIN, s, x); }
+
+// Whether x was added (false if present).
+fn nodeset_insert(s: i64, x: i64) -> bool {
+    if nodeset_has(s, x) { return false; }
+    let n = nodeset_len(s);
+    core::map_set(core::TAG_TC_SETIN, s, x, 1);
+    core::map_set(core::TAG_TC_SETSTK, s, n, x);
+    core::map_set(core::TAG_TC_SETN, s, 0, n + 1);
+    return true;
+}
+
+fn nodeset_remove(s: i64, x: i64) {
+    if !nodeset_has(s, x) { return; }
+    core::map_del(core::TAG_TC_SETIN, s, x);
+    let n = nodeset_len(s);
+    var i = n - 1;
+    while i >= 0 && core::map_get(core::TAG_TC_SETSTK, s, i) != x { i--; }
+    while i + 1 < n {
+        core::map_set(core::TAG_TC_SETSTK, s, i, core::map_get(core::TAG_TC_SETSTK, s, i + 1));
+        i++;
+    }
+    core::map_set(core::TAG_TC_SETN, s, 0, n - 1);
+}
+
+// The largest id in the set, -1 if empty.
+fn nodeset_max(s: i64) -> i64 {
+    var m = -1;
+    for i in 0..nodeset_len(s) {
+        let x = core::map_get(core::TAG_TC_SETSTK, s, i);
+        if x > m { m = x; }
+    }
+    return m;
+}
+
+// "{what} {name} {tail}" as a symbol.
+fn xk_msg(what: i64, name: i64, tail: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    format(t, f"{core::text(what)} {core::text(name)} {tail}");
+    return core::intern(t);
+}
+
+fn const_name(id: i64, what: i64) {
+    let node = core::Core::nodes()[id];
+    var name = 0;
+    var ns = 0;
+    match node.kind {
+        Ident x => { name = x.name; ns = x.ns; },
+        _ => { return; },
+    }
+    if node.expansion_error != 0 { tc::error(id, node.expansion_error); }
+    let vd = tc::lookup_var(name, ns, -1);
+    if vd >= 0 && !core::Core::vardefs()[vd].is_global {
+        tc::error(id, xk_msg(what, name, "names a local variable, not a constant"));
+    }
+    let kind = tc::scope_name_kind(name);
+    if kind >= 0 {
+        var t: u8[>..] = [];
+        format(t, f"{core::text(what)} {core::text(name)} names a {core::text(kind)}, not a constant");
+        tc::error(id, core::intern(t));
+    }
+    tc::default_scope_name(name, id, false);
+}
+
+fn const_names(n: i64, what: i64) {
+    tc::const_expr_names(n, what) { id, w => const_name(id, w) };
+}
+
+fn const_names_in(t: i64) {
+    tc::size_names(t) { id, w => const_name(id, w) };
+}
+
+// Errors if the identifier id names one of the params (a size may not).
+fn xk_not_param(id: i64, what: i64, params: core::List) {
+    match core::Core::nodes()[id].kind {
+        Ident x => {
+            for j in 0..core::len(params) {
+                if core::Core::params()[core::at(params, j)].name == x.name {
+                    tc::error(id, xk_msg(what, x.name, "names a parameter, not a constant"));
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn xk_not_generic(id: i64, what: i64, generics: core::List) {
+    match core::Core::nodes()[id].kind {
+        Ident x => {
+            for j in 0..core::len(generics) {
+                if core::Core::generics()[core::at(generics, j)].name == x.name {
+                    tc::error(id, xk_msg(what, x.name, "names a type parameter, not a constant"));
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn signature_names(params: core::List, rets: core::List, generics: core::List) {
+    for i in 0..core::len(params) {
+        let pt = core::Core::params()[core::at(params, i)].ty;
+        if pt >= 0 {
+            tc::size_names(pt) { id, what => xk_not_param(id, what, params) };
+            type_param_sizes(pt, generics);
+        }
+    }
+    for i in 0..core::len(rets) {
+        let t = core::at(rets, i);
+        tc::size_names(t) { id, what => xk_not_param(id, what, params) };
+        type_param_sizes(t, generics);
+    }
+}
+
+fn type_param_sizes(t: i64, generics: core::List) {
+    tc::size_names(t) { id, what => xk_not_generic(id, what, generics) };
+}
+
+fn fill_count(n: i64) -> i64 {
+    const_names(n, core::intern("array fill count"));
+    return tc::const_int_or_error(n, core::intern("array fill count"));
+}
+
+// A global read from another global's initializer, and declared after
+// it, has no value yet: initializers run in declaration order (§11.1).
+fn xk_forward_global_use(n: i64, g: i64, visiting: i64) {
+    if nodeset_len(visiting) > 0 && g > nodeset_max(visiting) {
+        let defs = core::Core::nodes()[g].defs;
+        if core::len(defs) > 0 { tc::require_assigned(core::at(defs, 0), n); }
+    }
+}
+
+// A cycle among constants; through a length (`b.len` in an array size), a
+// cycle among sizes (§3.3).
+fn xk_const_cycle_error(n: i64, name: i64) {
+    var through_len = false;
+    let len_sym = core::intern("len");
+    for m in 0..core::Core::nodes().len {
+        match core::Core::nodes()[m].kind {
+            Dot d => { if d.obj == n && d.name == len_sym { through_len = true; } },
+            _ => {},
+        }
+    }
+    var t: u8[>..] = [];
+    if through_len {
+        format(t, f"cycle among sizes: {core::text(name)}.len");
+    } else {
+        format(t, f"cycle in constant initializer: {core::text(name)}");
+    }
+    tc::error(n, core::intern(t));
+}
+
+fn const_int_value(n: i64, v: core::Val&, literal: bool&, visiting: i64, use_ctx: i64) -> bool {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        IntLit il => {
+            let fixed = node.fixed_type;
+            if fixed >= 0 {
+                v.ty = fixed;
+            } else {
+                v.ty = core::at(core::Core::sc().int_types, core::intstorage_index(if il.is_uns { core::IntStorage.U64 } else { core::IntStorage.I64 }));
+            }
+            v.ck = core::ConstKind.Int;
+            v.ival = il.val;
+            v.uns = il.is_uns;
+            literal = fixed < 0;
+            return true;
+        },
+        Ident id => {
+            let g = core::lookup_global(id.name, id.ns);
+            if g < 0 { return false; }
+            var is_var = false;
+            var inits = core::empty();
+            var g_ty = -1;
+            match core::Core::nodes()[g].kind {
+                VarDecl vd => { is_var = vd.is_var; inits = vd.inits; g_ty = vd.ty; },
+                _ => { return false; },
+            }
+            if is_var || core::len(inits) != 1 { return false; }
+            xk_forward_global_use(n, g, visiting);
+            if !nodeset_insert(visiting, g) { xk_const_cycle_error(n, id.name); }
+            if use_ctx >= 0 {
+                let def0 = core::at(core::Core::nodes()[g].defs, 0);
+                if nodeset_len(visiting) == 1 { tc::Tc::constuses()[use_ctx].named = def0; }
+                tc::rely_on_constant(use_ctx, def0);
+            }
+            let ok = const_int_value(core::at(inits, 0), v, literal, visiting, use_ctx);
+            nodeset_remove(visiting, g);
+            if !ok { return false; }
+            if g_ty >= 0 {
+                if !core::is_int_t(core::Core::types()[g_ty]) { return false; }
+                var s = core::IntStorage.I64;
+                match core::Core::types()[g_ty].kind {
+                    PrimInt p => { s = p.v; },
+                    _ => { return false; },
+                }
+                if v.notconst {
+                    if !core::fits_int_storage(v.litlo, false, s) {
+                        tc::error(n, tc::consts_no_fit(v, g_ty));
+                    }
+                    v.ival = core::wrap_storage(v.ival, s);
+                    v.uns = s == core::IntStorage.U64 && v.ival < 0;
+                    v.notconst = false;
+                }
+                if !core::fits_int_storage(v.ival, v.uns, s) {
+                    let cs = core::text(tc::const_str(v));
+                    let ts = core::text(tc::type_str(g_ty));
+                    var t: u8[>..] = [];
+                    format(t, f"constant {cs} does not fit {ts}");
+                    tc::error(n, core::intern(t));
+                }
+                v.ty = core::plain_of(g_ty);
+                v.uns = s == core::IntStorage.U64 && v.ival < 0;
+            }
+            literal = false;
+            return true;
+        },
+        Unary u => {
+            if u.op != core::TType.Minus && u.op != core::TType.BitNot { return false; }
+            let child = u.expr;
+            if !const_int_value(child, v, literal, visiting, use_ctx) { return false; }
+            var adapts = literal;
+            match core::Core::nodes()[child].kind {
+                Ident cid => {
+                    let g = core::lookup_global(cid.name, cid.ns);
+                    if g >= 0 {
+                        match core::Core::nodes()[g].kind {
+                            VarDecl gd => { adapts = gd.ty < 0; },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            var s = core::IntStorage.I64;
+            match core::Core::types()[v.ty].kind {
+                PrimInt p => { s = p.v; },
+                _ => { return false; },
+            }
+            if u.op == core::TType.Minus {
+                if v.uns && (!literal || v.ival != xk_i64_min()) {
+                    tc::error(n, core::intern("negated constant too large for i64"));
+                }
+                if !literal && core::is_unsigned(s) {
+                    var t: u8[>..] = [];
+                    format(t, f"cannot negate a value of unsigned type {core::text(tc::type_str(v.ty))}");
+                    tc::error(n, core::intern(t));
+                }
+                if !v.uns && v.ival == xk_i64_min() {
+                    tc::error(n, core::intern("signed overflow in constant expression"));
+                }
+                let zero: u64 = 0;
+                v.ival = (zero - (v.ival as! u64)) as! i64;
+                if literal { v.ty = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64)); }
+                v.uns = false;
+                v.notconst = false;
+            } else if adapts && s == core::IntStorage.I64 && !v.notconst && v.ival >= 0 {
+                v.notconst = true;
+                v.litlo = v.ival;
+                v.lithi = v.ival;
+                v.ival = ~v.ival;
+            } else {
+                v.ival = ~v.ival;
+                let bits = core::int_bits(s);
+                if core::is_unsigned(s) && bits < 64 {
+                    let one: u64 = 1;
+                    v.ival = ((v.ival as! u64) & ((one << (bits as! u64)) - one)) as! i64;
+                }
+                v.uns = s == core::IntStorage.U64 && v.ival < 0;
+                v.notconst = false;
+            }
+            var cur_s = core::IntStorage.I64;
+            match core::Core::types()[v.ty].kind {
+                PrimInt p => { cur_s = p.v; },
+                _ => { return false; },
+            }
+            if !core::fits_int_storage(v.ival, v.uns, cur_s) {
+                tc::error(n, core::intern("signed overflow in constant expression"));
+            }
+            return true;
+        },
+        Binary b => {
+            let op = b.op;
+            if !(op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul || op == core::TType.Div
+                || op == core::TType.Mod || op == core::TType.BitAnd || op == core::TType.BitOr || op == core::TType.Xor
+                || op == core::TType.Shl || op == core::TType.Shr) { return false; }
+            var l = core::val_default();
+            var r = core::val_default();
+            var llit = false;
+            var rlit = false;
+            if !const_int_value(b.lhs, l, llit, visiting, use_ctx) || !const_int_value(b.rhs, r, rlit, visiting, use_ctx) {
+                return false;
+            }
+            if op == core::TType.Shl || op == core::TType.Shr {
+                v.ty = l.ty;
+            } else {
+                var lf = l;
+                var rf = r;
+                if !llit { lf.ck = core::ConstKind.None; }
+                if !rlit { rf.ck = core::ConstKind.None; }
+                v.ty = tc::unify_numeric(n, op, lf, rf, l.ty, r.ty, false);
+            }
+            if v.ty < 0 { return false; }
+            var vs = core::IntStorage.I64;
+            match core::Core::types()[v.ty].kind {
+                PrimInt p => { vs = p.v; },
+                _ => { return false; },
+            }
+            if op == core::TType.Div && !core::is_unsigned(vs) && l.ival == xk_i64_min() && r.ival == -1 {
+                tc::error(n, core::intern("constant division overflow"));
+            }
+            tc::fold_int(op, l, r, v, n);
+            if v.ck != core::ConstKind.Int {
+                tc::error(n, core::intern("signed overflow in constant expression"));
+            }
+            literal = llit && rlit;
+            return true;
+        },
+        Dot d => {
+            let bi = core::lookup_builtin(d.name);
+            if bi < 0 { return false; }
+            let bd = core::builtin_def(bi);
+            if bd.kind != core::BuiltinKind.Len && bd.kind != core::BuiltinKind.Cap { return false; }
+            var obj_ident = false;
+            match core::Core::nodes()[d.obj].kind {
+                Ident oi => { obj_ident = true; },
+                _ => {},
+            }
+            if !obj_ident { return false; }
+            var extent: i64 = 0;
+            if !const_extent(d.obj, bd.kind == core::BuiltinKind.Cap, extent, visiting, use_ctx) { return false; }
+            v.ty = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+            v.ck = core::ConstKind.Int;
+            v.ival = extent;
+            v.uns = false;
+            literal = false;
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn const_extent(id: i64, cap: bool, extent: i64&, visiting: i64, use_ctx: i64) -> bool {
+    var name = 0;
+    var ns = 0;
+    match core::Core::nodes()[id].kind {
+        Ident x => { name = x.name; ns = x.ns; },
+        _ => { return false; },
+    }
+    let g = core::lookup_global(name, ns);
+    if g < 0 { return false; }
+    var by_ref = false;
+    var names_len = 0;
+    var inits = core::empty();
+    var ty = -1;
+    match core::Core::nodes()[g].kind {
+        VarDecl vd => { by_ref = vd.by_ref; names_len = core::len(vd.names); inits = vd.inits; ty = vd.ty; },
+        _ => { return false; },
+    }
+    if by_ref || core::Core::nodes()[g].reusable != 0 || names_len != 1 || core::len(inits) > 1 { return false; }
+    xk_forward_global_use(id, g, visiting);
+    if !nodeset_insert(visiting, g) { xk_const_cycle_error(id, name); }
+    if use_ctx >= 0 && nodeset_len(visiting) == 1 {
+        tc::Tc::constuses()[use_ctx].named = core::at(core::Core::nodes()[g].defs, 0);
+    }
+    var ok = false;
+    var v = core::val_default();
+    var literal = false;
+    if ty >= 0 {
+        match core::Core::types()[ty].kind {
+            Array a => {
+                let want = if cap { core::ArrayKind.Limited } else { core::ArrayKind.Fixed };
+                if a.size_expr >= 0 && a.akind == want && const_int_value(a.size_expr, v, literal, visiting, use_ctx) {
+                    extent = v.ival;
+                    ok = true;
+                }
+            },
+            _ => {},
+        }
+    } else if core::len(inits) > 0 {
+        let init = core::at(inits, 0);
+        var init_ident = false;
+        match core::Core::nodes()[init].kind {
+            Ident ii => { init_ident = true; },
+            _ => {},
+        }
+        if cap {
+            if init_ident { ok = const_extent(init, cap, extent, visiting, use_ctx); }
+        } else {
+            match core::Core::nodes()[init].kind {
+                ArrayLit al => {
+                    if al.cap_expr < 0 {
+                        if al.fill_count < 0 {
+                            extent = core::len(al.elems);
+                            ok = true;
+                        } else if const_int_value(al.fill_count, v, literal, visiting, use_ctx) {
+                            extent = v.ival;
+                            ok = true;
+                        }
+                    }
+                },
+                StrLit sl => {
+                    extent = core::len(sl.val);
+                    ok = true;
+                },
+                _ => {
+                    if init_ident { ok = const_extent(init, cap, extent, visiting, use_ctx); }
+                },
+            }
+        }
+        if ok {
+            let def0 = core::at(core::Core::nodes()[g].defs, 0);
+            tc::rely_on_extent(use_ctx, def0, cap);
+        }
+    }
+    nodeset_remove(visiting, g);
+    return ok;
+}
+
+// Whether t is a struct or array of one kind of scalar, all fixed arrays
+// and plain (no varint, no index types): is_int is -1 (not seen), 0 float, 1 int.
+fn xk_elementwise_rec(t2: i64, is_int: i64&) -> bool {
+    match core::Core::types()[t2].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint || core::Core::types()[t2].ix >= 0 { return false; }
+            if is_int == 0 { return false; }
+            is_int = 1;
+            return true;
+        },
+        PrimFloat f => {
+            if is_int == 1 { return false; }
+            is_int = 0;
+            return true;
+        },
+        Struct s => {
+            let inst = tc::get_struct_inst(t2);
+            let ftypes = core::Core::structinsts()[inst].ftypes;
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 && !xk_elementwise_rec(ft, is_int) { return false; }
+            }
+            return true;
+        },
+        Array a => {
+            return a.akind == core::ArrayKind.Fixed && xk_elementwise_rec(a.sub, is_int);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn elementwise_ok(t: i64) -> bool {
+    var agg = false;
+    match core::Core::types()[t].kind {
+        Struct s => { agg = true; },
+        Array a => { agg = true; },
+        _ => {},
+    }
+    var is_int: i64 = -1;
+    return agg && xk_elementwise_rec(t, is_int);
+}
+
+fn unsigned_leaf(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if core::is_unsigned(p.v) { return t; }
+            return -1;
+        },
+        Struct s => {
+            let inst = tc::get_struct_inst(t);
+            let ftypes = core::Core::structinsts()[inst].ftypes;
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 {
+                    let leaf = unsigned_leaf(ft);
+                    if leaf >= 0 { return leaf; }
+                }
+            }
+            return -1;
+        },
+        Array a => { return unsigned_leaf(a.sub); },
+        _ => {},
+    }
+    return -1;
+}
+
+fn xk_scalar_rec(tt: i64, leaf: i64&) -> bool {
+    match core::Core::types()[tt].kind {
+        Struct s => {
+            let inst = tc::get_struct_inst(tt);
+            let ftypes = core::Core::structinsts()[inst].ftypes;
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 && !xk_scalar_rec(ft, leaf) { return false; }
+            }
+            return true;
+        },
+        Array a => { return xk_scalar_rec(a.sub, leaf); },
+        _ => {
+            if leaf >= 0 { return tc::top_const_eq(leaf, tt); }
+            leaf = tc::load_type(tt);
+            return true;
+        },
+    }
+    return true;
+}
+
+fn elementwise_scalar_type(t: i64) -> i64 {
+    if !elementwise_ok(t) { return -1; }
+    var leaf: i64 = -1;
+    if xk_scalar_rec(t, leaf) { return leaf; }
+    return -1;
+}
+
+fn check_variant_const(d: i64, en: i64) -> core::Val {
+    var name = 0;
+    match core::Core::nodes()[d].kind {
+        Dot x => { name = x.name; },
+        _ => {},
+    }
+    let line = core::Core::nodes()[d].line;
+    let en_decl = core::Core::enums()[en];
+    if core::len(en_decl.generics) != 0 {
+        var t: u8[>..] = [];
+        format(t, f"generic enum {core::text(en_decl.name)} needs type arguments to name a variant");
+        tc::error(d, core::intern(t));
+    }
+    let t = core::enum_of(en, core::empty(), false, line);
+    let inst = tc::get_enum_inst(t);
+    let found = core::enum_variant_index(core::Core::enums()[en], name);
+    if found < 0 && core::Core::enums()[en].broken { tc::abandon(); }
+    if found < 0 {
+        var m: u8[>..] = [];
+        format(m, f"enum {core::text(core::Core::enums()[en].name)} has no variant named {core::text(name)}");
+        tc::error(d, core::intern(m));
+        return core::val_default();
+    }
+    let variants = core::Core::enums()[en].variants;
+    if core::Core::variants()[core::at(variants, found)].has_payload {
+        let en_name = core::text(core::Core::enums()[en].name);
+        let vn = core::text(name);
+        var m: u8[>..] = [];
+        format(m, f"variant {en_name}.{vn} has a payload; construct it with {en_name}.{vn} {{ ... }}");
+        tc::error(d, core::intern(m));
+    }
+    core::Core::nodes()[d].variant = found;
+    core::Core::nodes()[d].einst = inst;
+    if !core::Core::enuminsts()[inst].all_fixed || core::Core::enuminsts()[inst].self_rel {
+        match core::Core::types()[t].kind {
+            Enum e => {
+                core::Core::types()[t].kind = core::TypeKind.Enum { en: e.en, args: e.args, varmode: true, inst: e.inst };
+            },
+            _ => {},
+        }
+    }
+    var out = core::val_default();
+    out.ty = t;
+    return out;
+}
+
+fn xk_i64_min() -> i64 { return -9223372036854775807 - 1; }

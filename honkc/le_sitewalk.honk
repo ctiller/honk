@@ -1,0 +1,258 @@
+// Collecting one function's sites (honk0 lower_effects/rows.rs SiteWalk and
+// the names a function binds): the walk's function and local names are in
+// LeScalars (sw_ctx, sw_locals), as one walk runs at a time.
+namespace le;
+import .core;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .le_state;
+import .le_rows;
+
+// Starts a walk of the code of function ctx (-1: outside any function).
+fn walk_begin(ctx: i64) {
+    le::Le::st().sw_ctx = ctx;
+    le::Le::st().sw_locals = -1;
+}
+
+fn add_site(node: i64, handled: core::List, kind: i64, e: i64, shown: i64, fns: core::List, what: i64) {
+    le::Le::sites().push(Site { node: node, handled: handled, kind: kind, e: e, shown: shown, fns: fns, what: what });
+}
+
+fn add_calls_site(node: i64, handled: core::List, fns: core::List, what: i64) {
+    add_site(node, handled, SITE_CALLS, 0, 0, fns, what);
+}
+
+// The names `ctx` and the functions around it bind: parameters, generics,
+// locals, loop variables, pattern binders and block parameters, into set.
+fn locals_into(set: i64, ctx: i64) {
+    var c = ctx;
+    while c >= 0 {
+        let sf = core::Core::functions()[c];
+        for i in 0..core::len(sf.params) { set_insert(set, core::Core::params()[core::at(sf.params, i)].name); }
+        for i in 0..core::len(sf.generics) { set_insert(set, core::Core::generics()[core::at(sf.generics, i)].name); }
+        if sf.body >= 0 { local_names(sf.body, set); }
+        c = sf.outer;
+    }
+}
+
+fn local_names(n: i64, set: i64) {
+    match core::Core::nodes()[n].kind {
+        VarDecl d => {
+            for i in 0..core::len(d.names) { set_insert(set, core::at(d.names, i)); }
+        },
+        FunVal f => {
+            for i in 0..core::len(f.params) { set_insert(set, core::Core::params()[core::at(f.params, i)].name); }
+        },
+        ForLoop f => {
+            set_insert(set, f.var_);
+            set_insert(set, f.idx_var);
+        },
+        MatchExpr m => {
+            for i in 0..core::len(m.arms) {
+                let a = core::Core::arms()[core::at(m.arms, i)];
+                if a.pat >= 0 { set_insert(set, core::Core::patterns()[a.pat].binder); }
+            }
+        },
+        WithExpr w => {
+            for i in 0..core::len(w.inline_members) {
+                let m = core::Core::hmembers()[core::at(w.inline_members, i)];
+                for k in 0..core::len(m.params) { set_insert(set, core::Core::params()[core::at(m.params, k)].name); }
+            }
+        },
+        FnDecl f => { return; },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { local_names(core::at(kids, i), set); }
+}
+
+// Whether `name` names a parameter, generic or local of the function
+// rather than a function.
+fn sw_is_local(name: i64) -> bool {
+    if le::Le::st().sw_locals < 0 {
+        let set = new_set();
+        locals_into(set, le::Le::st().sw_ctx);
+        le::Le::st().sw_locals = set;
+    }
+    return set_has(le::Le::st().sw_locals, name);
+}
+
+// A call of `print` or `str` renders through the user `format` overloads,
+// so a function with an inferred row performs theirs.
+fn render_site(n: i64, name: i64, ns: i64, handled: core::List) {
+    if ns != 0 || !(is(name, "print") || is(name, "str")) { return; }
+    let ctx = le::Le::st().sw_ctx;
+    if ctx < 0 { return; }
+    // A local, parameter, generic or nested function of that name shadows
+    // os's (language §7.5).
+    if sw_is_local(name) || nested_here(ctx, name) { return; }
+    var fns = ns_functions(0, core::intern("format"));
+    if fns.n < 0 { return; }
+    // A written row admits the overloads whose written rows it covers.
+    if core::Core::functions()[ctx].has_effect_row {
+        let mark = core::Core::scratch().len;
+        let mine = core::Core::functions()[ctx].effects;
+        for i in 0..core::len(mine) {
+            let e = core::Core::effectrefs()[core::at(mine, i)];
+            core::Core::scratch().push(effect_qname(e.name, e.ns));
+        }
+        let mine_l = core::close(mark);
+        let m2 = core::Core::scratch().len;
+        for i in 0..core::len(fns) {
+            let f = core::at(fns, i);
+            let sf = core::Core::functions()[f];
+            var keep = sf.has_effect_row && core::len(sf.effects) > 0;
+            if keep {
+                for k in 0..core::len(sf.effects) {
+                    let e = core::Core::effectrefs()[core::at(sf.effects, k)];
+                    if !core::contains(mine_l, effect_qname(e.name, e.ns)) { keep = false; }
+                }
+            }
+            if keep { core::Core::scratch().push(f); }
+        }
+        fns = core::close(m2);
+        if core::len(fns) == 0 { return; }
+    }
+    add_calls_site(n, handled, fns, core::intern("format"));
+}
+
+// The obvious kind of a value, for ruling overloads out before
+// typechecking: 0 int, 1 bool, 2 sequence, -1 none.
+fn type_kind(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return 0; },
+        PrimBool => { return 1; },
+        Slice s => { return 2; },
+        Array a => { return 2; },
+        _ => { return -1; },
+    }
+}
+
+fn arg_kind(a: i64) -> i64 {
+    match core::Core::nodes()[a].kind {
+        IntLit x => { return 0; },
+        BoolLit x => { return 1; },
+        StrLit x => { return 2; },
+        Ident id => {
+            if id.ns != 0 { return -1; }
+            var c = le::Le::st().sw_ctx;
+            while c >= 0 {
+                let sf = core::Core::functions()[c];
+                for i in 0..core::len(sf.params) {
+                    let p = core::Core::params()[core::at(sf.params, i)];
+                    if p.name == id.name {
+                        if p.ty >= 0 { return type_kind(p.ty); }
+                        return -1;
+                    }
+                }
+                c = sf.outer;
+            }
+            return -1;
+        },
+        _ => { return -1; },
+    }
+}
+
+// The overloads of a call that its arguments do not plainly rule out: the
+// arity and the obvious kind of each argument (a literal, or a parameter of
+// the function around the call). All of them if none fit.
+fn narrow(fns: core::List, args: core::List) -> core::List {
+    if core::len(fns) < 2 { return fns; }
+    let mark = core::Core::scratch().len;
+    for fi in 0..core::len(fns) {
+        let f = core::at(fns, fi);
+        let ps = core::Core::functions()[f].params;
+        var required = 0;
+        for i in 0..core::len(ps) {
+            if core::Core::params()[core::at(ps, i)].default_val < 0 { required++; }
+        }
+        var keep = core::len(args) <= core::len(ps) && core::len(args) >= required;
+        if keep {
+            for i in 0..core::len(args) {
+                let p = core::Core::params()[core::at(ps, i)];
+                let x = arg_kind(core::at(args, i));
+                var y = -1;
+                if p.ty >= 0 { y = type_kind(p.ty); }
+                if x >= 0 && y >= 0 && x != y { keep = false; }
+            }
+        }
+        if keep { core::Core::scratch().push(f); }
+    }
+    let kept = core::close(mark);
+    if core::len(kept) == 0 { return fns; }
+    return kept;
+}
+
+fn sw_walk(n: i64, handled: core::List) {
+    match core::Core::nodes()[n].kind {
+        FnDecl f => { return; },
+        WithExpr w => {
+            for i in 0..core::len(w.handler_args) { sw_walk(core::at(w.handler_args, i), handled); }
+            for i in 0..core::len(w.inline_members) {
+                sw_walk(core::Core::hmembers()[core::at(w.inline_members, i)].body, handled);
+            }
+            if !w.is_inline {
+                let h = named_handler(w.handler_name);
+                if h >= 0 {
+                    let ms = core::Core::handlers()[h].members;
+                    for i in 0..core::len(ms) { sw_walk(core::Core::hmembers()[core::at(ms, i)].body, handled); }
+                }
+            }
+            let e = with_effect(n);
+            var inner = handled;
+            if e >= 0 { inner = core::push(handled, e); }
+            sw_walk(w.body, inner);
+            return;
+        },
+        Call c => {
+            var spawn = false;
+            let ctx = le::Le::st().sw_ctx;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    render_site(n, id.name, id.ns, handled);
+                    let r = resolve(ctx, id.name, id.ns);
+                    if r.kind == CALLEE_OP {
+                        add_site(n, handled, SITE_EFFECT, r.a, r.a, core::empty(), core::qualified(r.a, r.b));
+                    } else if r.kind == CALLEE_PRINT {
+                        if !sw_is_local(core::intern("print")) {
+                            let io = core::intern("Stdio");
+                            add_site(n, handled, SITE_EFFECT, io, io, core::empty(), core::intern("print"));
+                        }
+                    } else if r.kind == CALLEE_THREAD {
+                        spawn = starts(r.a, "thread_spawn");
+                        add_site(n, handled, SITE_EFFECT, thread(), thread(), core::empty(), r.a);
+                    } else if r.kind == CALLEE_FNS {
+                        let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+                        let fns = narrow(r.fns, c.args);
+                        if !sw_is_local(leaf) { add_calls_site(n, handled, fns, leaf); }
+                    }
+                },
+                Dot d => {
+                    let r = resolve(ctx, d.name, 0);
+                    if r.kind == CALLEE_FNS { add_calls_site(n, handled, r.fns, d.name); }
+                },
+                _ => {},
+            }
+            for i in 0..core::len(c.args) {
+                let a = core::at(c.args, i);
+                match core::Core::nodes()[a].kind {
+                    Ident id => {
+                        if !(spawn && i == 0) {
+                            let r = resolve(ctx, id.name, id.ns);
+                            if r.kind == CALLEE_FNS {
+                                let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+                                if !sw_is_local(leaf) { add_calls_site(a, handled, r.fns, id.name); }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { sw_walk(core::at(kids, i), handled); }
+}

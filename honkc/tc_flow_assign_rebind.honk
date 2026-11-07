@@ -1,0 +1,275 @@
+// Port of honk0 typecheck/flow_assign.rs (second half): stores into slots,
+// re-binding references, and the let and copy checks.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+fn store_into_slot(at: i64, r: i64, bound: bool, slice: i64, v: core::Val, via: const u8[:]) -> bool {
+    if bound {
+        return false;
+    }
+    let sv0 = tc::slice_var_of(r);
+    if sv0 >= 0 {
+        return tc::rebind_slice_var(at, sv0, v, via);
+    }
+    if !tc::is_class_root(r) {
+        return false;
+    }
+    var nv = v;
+    {
+        let mark = core::Core::scratch().len;
+        let alts = nv.prov.roots.alts;
+        for i in 0..core::len(alts) {
+            let id = core::at(alts, i);
+            let a = core::Core::rootalts()[id];
+            if a.exact || a.from_ != r {
+                core::Core::scratch().push(id);
+            }
+        }
+        nv.prov.roots.alts = core::close(mark);
+    }
+    if core::val_none(nv) {
+        return false;
+    }
+    var changed = false;
+    let r_depth = tc::depth(r);
+    let cmark = core::Core::scratch().len;
+    tc::visible_vars() { x =>
+        let sv = tc::slice_var_of(x);
+        if sv >= 0
+            && core::Core::vardefs()[sv].slot_ref
+            && !core::Core::vardefs()[sv].is_global
+            && tc::depth(sv) <= r_depth
+            && slice >= 0
+            && core::Core::vardefs()[sv].ty >= 0
+            && tc::type_eq(core::Core::vardefs()[sv].ty, slice) {
+            core::Core::scratch().push(sv);
+        }
+    };
+    let candidates = core::close(cmark);
+    for i in 0..core::len(candidates) {
+        let sv = core::at(candidates, i);
+        let c = tc::rebind_slice_var(at, sv, nv, " through a reference that may name it");
+        changed = c || changed;
+    }
+    return changed;
+}
+
+fn rebind_slice_var(at: i64, sv: i64, v: core::Val, via: const u8[:]) -> bool {
+    if !core::Core::vardefs()[sv].ref_root_known || core::roots_unknown(core::Core::vardefs()[sv].ref_prov.roots) {
+        return false;
+    }
+    tc::note_env_read(sv);
+    return tc::check_ref_rebind_root(at, sv, v, via);
+}
+
+// A root's name, or "static data".
+fn far_rootname(r: i64) -> i64 {
+    if r < 0 { return core::intern("static data"); }
+    return core::Core::vardefs()[r].name;
+}
+
+// How a root reads in the re-binding error.
+fn far_describe(r: i64) -> i64 {
+    if r < 0 { return core::intern("static data"); }
+    if tc::is_temp(r) { return core::intern("a temporary"); }
+    if !tc::is_class_root(r) { return core::Core::vardefs()[r].name; }
+    let from = tc::ultimate_root(r);
+    var from_str = 0;
+    if from >= 0 {
+        if core::Core::vardefs()[from].ty >= 0 && !core::Core::vardefs()[from].is_global {
+            var t: u8[>..] = [];
+            format(t, f" ({core::text(core::Core::vardefs()[from].name)})");
+            from_str = core::intern(t);
+        }
+    }
+    var m: u8[>..] = [];
+    format(m, f"the caller's storage behind {core::text(core::Core::vardefs()[r].name)}{core::text(from_str)}");
+    return core::intern(m);
+}
+
+// Whether r outlives the function: static data, the caller's storage behind
+// a parameter, a global, or a variable of a function this one is nested in.
+fn far_outlives(r: i64, spec: i64) -> bool {
+    if r < 0 { return true; }
+    let d = core::Core::vardefs()[r];
+    return tc::is_class_root(r)
+        || d.is_global
+        || (!d.is_temp && d.ty >= 0 && d.owner_spec >= 0 && d.owner_spec != spec);
+}
+
+// Whether variable vd was declared with a written type.
+fn declared_with_type(vd: i64) -> bool {
+    let d = core::Core::vardefs()[vd];
+    for i in 0..core::Core::nodes().len {
+        let n = core::Core::nodes()[i];
+        match n.kind {
+            VarDecl x => {
+                if x.ty >= 0 && n.line.file_idx == d.line.file_idx && n.line.line == d.line.line {
+                    for j in 0..core::len(x.names) {
+                        if core::at(x.names, j) == d.name { return true; }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn far_reusable_kind(ru: i64) -> const u8[:] {
+    if ru == core::RU_SLICES { return "reusable[]"; }
+    return "reusable";
+}
+
+fn check_ref_rebind_root(at: i64, vd: i64, rv: core::Val, via: const u8[:]) -> bool {
+    var changed = false;
+    if rv.prov.byte_view && !core::Core::vardefs()[vd].ref_prov.byte_view {
+        core::Core::vardefs()[vd].ref_prov.byte_view = true;
+        tc::note_fact(vd, 0);
+        changed = true;
+    }
+    if rv.prov.fresh_view && !core::Core::vardefs()[vd].ref_prov.fresh_view {
+        core::Core::vardefs()[vd].ref_prov.fresh_view = true;
+        tc::note_fact(vd, 0);
+        changed = true;
+    }
+
+    var added = false;
+    for i in 0..core::len(rv.prov.roots.alts) {
+        if !core::roots_has(core::Core::vardefs()[vd].ref_prov.roots, core::roots_alt(rv.prov.roots, i).root) {
+            added = true;
+        }
+    }
+    let nr = core::roots_root(rv.prov.roots);
+    let old_r = core::roots_root(core::Core::vardefs()[vd].ref_prov.roots);
+
+    if added && tc::depth(nr) != tc::depth(old_r) {
+        let vd_name = core::text(core::Core::vardefs()[vd].name);
+        if via.len > 0 {
+            let nr_str = core::text(far_rootname(nr));
+            let old_str = core::text(far_rootname(old_r));
+            // Stored by a format overload the literal runs: the store is the
+            // literal's rendering call (§3.7).
+            let lit, func, param, ok = tc::rendering_store(at, vd);
+            if ok {
+                var m: u8[>..] = [];
+                format(m, f"storing a slice rooted at {nr_str} into {vd_name} through {core::text(func)}'s parameter {core::text(param)}: {vd_name} is bound to one rooted at {old_str}, at a different scope depth (§9.2)");
+                tc::error_line(lit, m);
+            }
+            var m: u8[>..] = [];
+            format(m, f"storing a slice rooted at {nr_str} into {vd_name}{via}: {vd_name} is bound to one rooted at {old_str}, at a different scope depth (§9.2)");
+            tc::error(at, m);
+        }
+        let old_desc = core::text(far_describe(old_r));
+        let nr_desc = core::text(far_describe(nr));
+        // A slice variable declared with its type is re-pointed by a plain
+        // assignment, whatever depth its first binding had.
+        var declared_slice = false;
+        let vty = core::Core::vardefs()[vd].ty;
+        if vty >= 0 && fa_is_slice(vty) {
+            match core::Core::nodes()[at].kind {
+                Assign x => {
+                    if x.op == core::TType.Assign && tc::declared_with_type(vd) { declared_slice = true; }
+                },
+                _ => {},
+            }
+        }
+        // From static data or a global to what still outlives the function.
+        let spec = tc::cur_real_frame().spec_;
+        var both_outside = false;
+        match core::Core::nodes()[at].kind {
+            Assign x => {
+                if (x.op == core::TType.Assign || x.op == core::TType.DotAssign)
+                    && (old_r < 0 || core::Core::vardefs()[old_r].is_global)
+                    && far_outlives(nr, spec) {
+                    both_outside = true;
+                }
+            },
+            _ => {},
+        }
+        if !declared_slice && !both_outside {
+            var m: u8[>..] = [];
+            format(m, f"re-binding {vd_name} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {vd_name} is bound to one rooted at {old_desc}, and this one is rooted at {nr_desc}");
+            tc::error(at, m);
+        }
+    }
+
+    let vd_ty = core::Core::vardefs()[vd].ty;
+    let vd_ref_prov = core::Core::vardefs()[vd].ref_prov;
+    var reach0 = false;
+    let was = tc::grow_shrink_taint(vd_ref_prov, vd_ty, reach0);
+    if was < 0 {
+        var reach = false;
+        let gs = tc::grow_shrink_taint(rv.prov, vd_ty, reach);
+        if gs >= 0 {
+            let vd_name = core::text(core::Core::vardefs()[vd].name);
+            var gs_str = core::Core::vardefs()[gs].name;
+            if reach {
+                gs_str = tc::reached_through_str(gs);
+            }
+            var m: u8[>..] = [];
+            format(m, f"re-binding {vd_name} to a reference that may point into a grow-shrink array ({core::text(gs_str)}), where it pointed into none, is not supported; declare a new variable (§5.2)");
+            tc::error(at, m);
+        }
+    }
+
+    let vd_reusable = core::Core::vardefs()[vd].ref_prov.reusable;
+    let rv_reusable = rv.prov.reusable;
+    if (vd_reusable & !rv_reusable) != 0 {
+        if vd_reusable == (core::RU_SLOTS | core::RU_SLICES) {
+            core::Core::vardefs()[vd].ref_prov.reusable = core::Core::vardefs()[vd].ref_prov.reusable & rv_reusable;
+            tc::note_fact(vd, 0);
+            changed = true;
+        } else {
+            let vd_name = core::text(core::Core::vardefs()[vd].name);
+            var rv_kind: u8[>..] = [];
+            if rv_reusable != 0 {
+                format(rv_kind, f"to a {far_reusable_kind(rv_reusable)} pool");
+            } else {
+                rv_kind.append("that is not a pool reference");
+            }
+            var m: u8[>..] = [];
+            format(m, f"re-binding {vd_name} to a reference {rv_kind}, where it was bound to a {far_reusable_kind(vd_reusable)} pool, is not supported; declare a new variable (§5.4)");
+            tc::error(at, m);
+        }
+    }
+
+    let ab = tc::add_binding(vd, rv.prov.roots);
+    return ab || changed;
+}
+
+fn no_let_assign(at: i64, lv: LVal) {
+    if lv.letbound && lv.copyof < 0 {
+        var m: u8[>..] = [];
+        format(m, f"cannot assign to let {core::text(lv.letname)} (§4.4)");
+        tc::error(at, m);
+    }
+}
+
+fn no_let_reassign(at: i64, vd: i64, verb: const u8[:], done: const u8[:]) {
+    if !core::Core::vardefs()[vd].is_var && core::Core::vardefs()[vd].maybe_assigned {
+        var m: u8[>..] = [];
+        format(m, f"cannot {verb} let {core::text(core::Core::vardefs()[vd].name)}, which may be {done} already (§4.4)");
+        tc::error(at, m);
+    }
+}
+
+fn no_copy_write(at: i64, lv: LVal) {
+    if lv.copyof >= 0 {
+        let name = core::text(core::Core::vardefs()[lv.copyof].name);
+        var m: u8[>..] = [];
+        format(m, f"cannot write {name}: a by-value binding is a copy of the element; bind it by reference (&{name}) to write the element (§6.5)");
+        tc::error(at, m);
+    }
+}
+
+fn whole_writable(lv: LVal) -> bool {
+    return lv.var_ >= 0 || lv.prov.writable;
+}

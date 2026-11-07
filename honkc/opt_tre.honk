@@ -1,0 +1,307 @@
+// Port of honk0 crates/honk0/src/optimize/tre.rs, the construction half: a
+// `become` self call reuses the frame (language §7.12), the function's body
+// becomes a loop, and each such `become f(args)` evaluates its arguments into
+// the next activation's parameters and continues it (see tre.rs's header for
+// the shape). The analysis and the driver are in opt_tre_run.honk.
+//
+// TailRecursion is a record of map ids (demand/opt.honk): tails, tmps and
+// loops are entries of the shared map keyed by those ids (TAG_OPT_TRE_*),
+// `go` a variable or -1. It is passed by value; `go` is set before the
+// rewriting starts. `ast` is core::Core, `facts` and `tail_loops` the Opt
+// capability's. Path.loops is the pool Opt::tre_loops(), Path.stmts
+// TAG_OPT_TRE_STMTS keyed by `tails`, and Path.early a parameter.
+namespace opt;
+import .core;
+import .demand.core;
+import .opt;
+import .demand.opt;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .clone_walk;
+import .core_ast;
+import .core_ast_nodes;
+import .opt_state;
+import .opt_mod;
+import .opt_basecase;
+import .opt_tre_analysis;
+
+fn tails_call(tr: TailRecursion, n: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_TAILS, tr.tails, n); }
+fn tails_in_loop(tr: TailRecursion, n: i64) -> bool { return core::map_get(core::TAG_OPT_TRE_TAILS_LOOP, tr.tails, n) == 1; }
+fn tails_insert(tr: TailRecursion, n: i64, call: i64, in_loop: bool) {
+    core::map_set(core::TAG_OPT_TRE_TAILS, tr.tails, n, call);
+    core::map_set(core::TAG_OPT_TRE_TAILS_LOOP, tr.tails, n, if in_loop { 1 } else { 0 });
+}
+fn tmps_get(tr: TailRecursion, p: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_TMPS, tr.tmps, p); }
+fn loops_get(tr: TailRecursion, n: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_LOOPS, tr.loops, n); }
+fn loops_insert(tr: TailRecursion, n: i64, nested: bool) {
+    core::map_set(core::TAG_OPT_TRE_LOOPS, tr.loops, n, if nested { 1 } else { 0 });
+    core::map_set(core::TAG_OPT_TRE_ANYLOOP, tr.loops, 0, 1);
+}
+
+fn tr_stmt(kind: core::NodeKind, ln: core::Line) -> i64 {
+    let id = core::new_node(kind, ln);
+    core::Core::nodes()[id].expr_type = core::Core::sc().void_type;
+    return id;
+}
+
+fn tr_assign(op: core::TType, lhs: i64, rhs: i64, ln: core::Line) -> i64 {
+    return tr_stmt(core::NodeKind.Assign { op: op, lhs: lhs, rhs: rhs }, ln);
+}
+
+fn tr_block(stmts: core::List, ln: core::Line) -> i64 {
+    return tr_stmt(core::NodeKind.Block { stmts: stmts, tail: -1, broken_at: 0 }, ln);
+}
+
+fn tr_vardecl(def: i64, init: i64, ln: core::Line) -> i64 {
+    let name = core::Core::vardefs()[def].name;
+    let ty = core::Core::vardefs()[def].ty;
+    let vd = tr_stmt(core::NodeKind.VarDecl {
+        is_var: true, is_const: false, is_global: false, is_pub: false, by_ref: false, results: false,
+        names: core::one(name), ns: 0, ty: ty, inits: core::one(init), doc: 0,
+    }, ln);
+    core::Core::nodes()[vd].defs = core::one(def);
+    return vd;
+}
+
+fn tr_ret(tr: TailRecursion, val: i64, ln: core::Line) -> i64 {
+    let r = tr_stmt(core::NodeKind.Return { vals: core::one(val), from_: 0, ns: 0 }, ln);
+    core::Core::nodes()[r].target = core::spec_at(tr.sp).sf;
+    core::Core::nodes()[r].target_spec = tr.sp;
+    return r;
+}
+
+// TailRecursion::self_call: n itself if it is a self call, else -1.
+fn self_call(tr: TailRecursion, n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 { return -1; }
+    let info = core::Core::callinfos()[ci];
+    if info.builtin < 0 && core::len(info.dispatch) == 0 && info.spec_ == tr.sp { return n; }
+    return -1;
+}
+
+// A reference or slice parameter is rebound (`.=`), any other assigned.
+fn is_view(p: i64) -> bool {
+    let t = core::Core::vardefs()[p].ty;
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        Slice s => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn bind_op(p: i64) -> core::TType {
+    return if is_view(p) { core::TType.DotAssign } else { core::TType.Assign };
+}
+
+// Whether the loop can carry parameter p: a fixed value (what a `become`
+// passes by value, §7.12), or a reference or slice, whose argument typecheck
+// has shown is rooted outside the frame.
+fn rebindable(p: i64) -> bool {
+    let pv = core::Core::vardefs()[p];
+    if pv.ty < 0 { return false; }
+    match core::Core::types()[pv.ty].kind {
+        Ref r => {
+            if !r.has_len { return pv.reusable == 0 && pv.ref_prov.reusable == 0; }
+            return false;
+        },
+        Slice s => { return pv.reusable == 0 && pv.ref_prov.reusable == 0; },
+        _ => { return fixed_type(pv.ty); },
+    }
+}
+
+fn abandons(tr: TailRecursion, n: i64, breaks: bool) -> bool {
+    let node = core::Core::nodes()[n];
+    let sf = core::spec_at(tr.sp).sf;
+    match node.kind {
+        Return r => { if node.target == sf { return true; } },
+        Break b => { if breaks { return true; } },
+        _ => {},
+    }
+    match node.kind {
+        ForLoop f => { return abandons(tr, f.iter, breaks) || abandons(tr, f.body, false); },
+        _ => {},
+    }
+    var lp = false;
+    match node.kind {
+        While w => { lp = true; },
+        LoopExpr l => { lp = true; },
+        EarlyBlock e => { lp = true; },
+        _ => {},
+    }
+    var found = false;
+    clone::run_children(n) { ch => { found = found || abandons(tr, ch, breaks && !lp); } };
+    return found;
+}
+
+// TailRecursion::rebinds: whether the loop can carry every parameter self
+// call c passes anew; with `out`, the (param, argument) pairs are pushed on
+// the Opt scratch.
+fn rebinds(tr: TailRecursion, c: i64, out: bool) -> bool {
+    let an = core::value_arg_nodes(c);
+    let params = core::spec_at(tr.sp).params;
+    if core::len(an) != core::len(params) || abandons(tr, c, true) { return false; }
+    for i in 0..core::len(params) {
+        let p = core::at(params, i);
+        let arg = core::at(an, i);
+        // (A parameter passed on unchanged; no argument rebinds a view.)
+        if core::Core::nodes()[arg].vdef == p && (is_view(p) || unwritten(p)) { continue; }
+        if !rebindable(p) { return false; }
+        if out {
+            opt::Opt::scratch().push(p);
+            opt::Opt::scratch().push(arg);
+        }
+    }
+    return true;
+}
+
+fn var_ref(v: i64, ln: core::Line) -> i64 {
+    let name = core::Core::vardefs()[v].name;
+    let ty = core::Core::vardefs()[v].ty;
+    let id = core::new_node(core::NodeKind.Ident { name: name, ns: 0 }, ln);
+    core::Core::nodes()[id].vdef = v;
+    core::Core::nodes()[id].expr_type = ty;
+    return id;
+}
+
+fn clone_tmp_var(tr: TailRecursion, p: i64) -> i64 {
+    var nv = core::Core::vardefs()[p];
+    nv.is_param = false;
+    nv.is_var = true;
+    nv.captured = false;
+    nv.owner_spec = tr.sp;
+    nv.name = core::concat(nv.name, "__next");
+    let id = core::Core::vardefs().len;
+    core::Core::vardefs().push(nv);
+    return id;
+}
+
+// TailRecursion::step: the block replacing the become node r.
+fn step(tr: TailRecursion, r: i64, call: i64, in_loop: bool) -> i64 {
+    let ln = core::Core::nodes()[r].line;
+    let mark = opt::Opt::scratch().len;
+    rebinds(tr, call, true);
+    let m2 = opt::Opt::scratch().len;
+    for i in 0..((m2 - mark) / 2) {
+        let p = opt::Opt::scratch()[mark + 2 * i];
+        let arg = opt::Opt::scratch()[mark + 2 * i + 1];
+        let t = tmps_get(tr, p);
+        let target = var_ref(t, ln);
+        let op = bind_op(p);
+        opt::Opt::scratch().push(tr_assign(op, target, arg, ln));
+    }
+    if in_loop {
+        opt::Opt::scratch().push(set_go(tr.go, true, ln));
+        opt::Opt::scratch().push(tr_stmt(core::NodeKind.Break { v: -1 }, ln));
+    } else {
+        opt::Opt::scratch().push(tr_stmt(core::NodeKind.Continue, ln));
+    }
+    let stmts = close(m2);
+    opt::Opt::trim_scratch(mark);
+    return tr_block(stmts, ln);
+}
+
+fn set_go(go: i64, v: bool, ln: core::Line) -> i64 {
+    let lhs = var_ref(go, ln);
+    let rhs = core::new_node(core::NodeKind.BoolLit { v: v }, ln);
+    core::Core::nodes()[rhs].expr_type = core::Core::sc().bool_type;
+    return tr_assign(core::TType.Assign, lhs, rhs, ln);
+}
+
+// `if go { continue; }` after a loop a step leaves (`break` when the loop
+// is inside another).
+fn go_check(tr: TailRecursion, nested: bool, ln: core::Line) -> i64 {
+    let cond = var_ref(tr.go, ln);
+    var jump: core::NodeKind = core::NodeKind.Continue;
+    if nested { jump = core::NodeKind.Break { v: -1 }; }
+    let j = tr_stmt(jump, ln);
+    let then_b = tr_block(core::one(j), ln);
+    return tr_stmt(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: -1 }, ln);
+}
+
+// TailRecursion::rw_slot: the node that takes the slot holding n.
+fn rw_slot(tr: TailRecursion, slot: i64) -> i64 {
+    let call = tails_call(tr, slot);
+    var s = slot;
+    if call >= 0 { s = step(tr, slot, call, tails_in_loop(tr, slot)); }
+    rw_walk(tr, s);
+    return s;
+}
+
+fn rw_walk(tr: TailRecursion, n: i64) {
+    match core::Core::nodes()[n].kind {
+        Block bl => {
+            let orig = core::len(bl.stmts);
+            let had_tail = bl.tail >= 0;
+            let mark = opt::Opt::scratch().len;
+            for i in 0..orig { opt::Opt::scratch().push(core::at(bl.stmts, i)); }
+            if had_tail { opt::Opt::scratch().push(bl.tail); }
+            let nv = opt::Opt::scratch().len - mark;
+            for i in 0..nv {
+                let s = opt::Opt::scratch()[mark + i];
+                let ns = rw_slot(tr, s);
+                opt::Opt::scratch()[mark + i] = ns;
+            }
+            // A loop a step leaves is followed by the check of `go`.
+            let m2 = opt::Opt::scratch().len;
+            var moved_tail = false;
+            for i in 0..nv {
+                let s = opt::Opt::scratch()[mark + i];
+                opt::Opt::scratch().push(s);
+                let nested = loops_get(tr, s);
+                if nested >= 0 {
+                    let ln = core::Core::nodes()[s].line;
+                    opt::Opt::scratch().push(go_check(tr, nested == 1, ln));
+                    if i == orig { moved_tail = true; }
+                }
+            }
+            var new_tail = -1;
+            if had_tail && !moved_tail {
+                new_tail = opt::Opt::scratch()[opt::Opt::scratch().len - 1];
+                opt::Opt::trim_scratch(opt::Opt::scratch().len - 1);
+            }
+            let stmts = close(m2);
+            opt::Opt::trim_scratch(mark);
+            match core::Core::nodes()[n].kind {
+                Block b2 => {
+                    core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: new_tail, broken_at: b2.broken_at };
+                },
+                _ => {},
+            }
+        },
+        IfExpr f => {
+            rw_walk(tr, f.then_b);
+            var eb = f.else_b;
+            if eb >= 0 { eb = rw_slot(tr, eb); }
+            core::Core::nodes()[n].kind = core::NodeKind.IfExpr { cond: f.cond, then_b: f.then_b, else_b: eb };
+        },
+        MatchExpr m => {
+            let mark = opt::Opt::scratch().len;
+            for i in 0..core::len(m.arms) {
+                let b = core::Core::arms()[core::at(m.arms, i)].body;
+                if b >= 0 { opt::Opt::scratch().push(b); }
+            }
+            let nb = opt::Opt::scratch().len - mark;
+            rw_walk(tr, m.scrutinee);
+            for i in 0..nb {
+                let s = opt::Opt::scratch()[mark + i];
+                let ns = rw_slot(tr, s);
+                opt::Opt::scratch()[mark + i] = ns;
+            }
+            var k = 0;
+            for i in 0..core::len(m.arms) {
+                let aid = core::at(m.arms, i);
+                if core::Core::arms()[aid].body >= 0 {
+                    core::Core::arms()[aid].body = opt::Opt::scratch()[mark + k];
+                    k += 1;
+                }
+            }
+            opt::Opt::trim_scratch(mark);
+        },
+        _ => {
+            clone::run_children(n) { ch => rw_walk(tr, ch); };
+        },
+    }
+}

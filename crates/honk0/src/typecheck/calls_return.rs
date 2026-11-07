@@ -605,6 +605,19 @@ impl<'a> TypeCheck<'a> {
             if (!isrs && !self.holds_plain_ref(pt)) || v.isnull {
                 continue;
             }
+            // A value that is no place, bound to a reference parameter,
+            // lives in a temporary of this frame (`n * 2` for `i64&`).
+            if matches!(self.ast.types[pt].kind, TypeKind::Ref { .. })
+                && !v.lvalue
+                && !v.strlit
+                && v.ty.is_some_and(|t| !self.ast.types[t].is_ref_or_slice())
+            {
+                let at = args.get(i).copied().unwrap_or(callnode);
+                self.error(
+                    at,
+                    "become cannot pass a temporary: it is rooted in this frame",
+                );
+            }
             let roots = if isrs {
                 v.as_roots().clone()
             } else {

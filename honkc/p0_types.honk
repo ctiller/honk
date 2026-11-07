@@ -1,0 +1,404 @@
+// Types (honk0 parser/types.rs).
+namespace p0;
+import .core;
+import .demand.core;
+import .core_ast;
+import .core_ast_token;
+import .core_ast_types;
+import .core_ast_vec;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .token;
+import .p0_state;
+import .p0_lex;
+import .p0_recover;
+import .p0_util;
+import .p0_mod;
+
+// An unsigned storage or varint, for an array length or a relative
+// reference width: the storage and whether there is one.
+fn parse_length_storage(context: const u8[:]) -> core::IntStorage, bool {
+    var st = core::len_none();
+    var has = false;
+    let k = tt();
+    match k {
+        TU8 => { st = core::IntStorage.U8; has = true; },
+        TU16 => { st = core::IntStorage.U16; has = true; },
+        TU32 => { st = core::IntStorage.U32; has = true; },
+        TU64 => { st = core::IntStorage.U64; has = true; },
+        TVarint => { st = core::IntStorage.Varint; has = true; },
+        _ => {
+            fail7("unsigned integer storage type or varint expected in ", context, ", found '", tok_str(), "'", "", "");
+        },
+    }
+    if has { advance(); }
+    return st, has;
+}
+
+fn right_name(r: i64) -> const u8[:] {
+    if r == 1 { return "const"; }
+    if r == 2 { return "append"; }
+    return "excl";
+}
+
+fn is_type_start_after_right(k: tok::Kind) -> bool {
+    return k == tok::Kind.Ident || k == tok::Kind.Const || k == tok::Kind.LParen
+        || k == tok::Kind.ColonColon || k == tok::Kind.Fn
+        || is_prim(k);
+}
+
+// Marks a reference type optional: -1 if t is no reference, else whether it
+// already was.
+fn make_optional(t: i64) -> i64 {
+    var res: i64 = -1;
+    var r = core::TypeKind.Void;
+    match core::Core::types()[t].kind {
+        Ref x => {
+            res = if x.optional { 1 } else { 0 };
+            r = core::TypeKind.Ref { sub: x.sub, optional: true, len_storage: x.len_storage, has_len: x.has_len,
+                pool_name: x.pool_name, pool_ns: x.pool_ns, pool: x.pool };
+        },
+        _ => {},
+    }
+    if res >= 0 { core::Core::types()[t].kind = r; }
+    return res;
+}
+
+// Marks a type name variable-mode: -1 if t is no type name, else whether it
+// already was.
+fn make_varmode(t: i64) -> i64 {
+    var res: i64 = -1;
+    var r = core::TypeKind.Void;
+    match core::Core::types()[t].kind {
+        Unresolved x => {
+            res = if x.varmode { 1 } else { 0 };
+            r = core::TypeKind.Unresolved { name: x.name, ns: x.ns, args: x.args, varmode: true,
+                expansion_binding: x.expansion_binding, expansion_error: x.expansion_error };
+        },
+        Generic x => {
+            res = if x.varmode { 1 } else { 0 };
+            r = core::TypeKind.Generic { name: x.name, ns: x.ns, args: x.args, varmode: true,
+                expansion_binding: x.expansion_binding, expansion_error: x.expansion_error, opaque: x.opaque };
+        },
+        _ => {},
+    }
+    if res >= 0 { core::Core::types()[t].kind = r; }
+    return res;
+}
+
+fn parse_type(varmode: bool) -> i64 {
+    var is_const = false;
+    var is_tracked = false;
+    var exr = false;
+    var append = false;
+    // `right?` (§14): one of const, append and excl: 0 none, 1 const, 2 append, 3 excl.
+    var right = 0;
+    while true {
+        if at(tok::Kind.Const) && !is_const {
+            if right != 0 { fail7("a type takes one right, not ", right_name(right), " and const (§14)", "", "", "", ""); }
+            right = 1;
+            advance();
+            is_const = true;
+        } else if is_contextual("tracked") && !is_tracked {
+            advance();
+            is_tracked = true;
+        } else if (is_contextual("append") || is_contextual("excl")) && is_type_start_after_right(nt()) {
+            // Borrow rights (§9.6): honk0 keeps `excl`, on the first `&`.
+            let this = if is_contextual("excl") { 3 } else { 2 };
+            if right != 0 {
+                fail7("a type takes one right, not ", right_name(right), " and ", right_name(this), " (§14)", "", "");
+            }
+            right = this;
+            if this == 3 { exr = true; }
+            if this == 2 { append = true; }
+            advance();
+        } else {
+            break;
+        }
+    }
+
+    var t = parse_type_primary(varmode);
+    if is_tracked {
+        var copy = core::Core::types()[t];
+        copy.tracked = true;
+        core::Core::types().push(copy);
+        t = core::Core::types().len - 1;
+    }
+
+    var constq = is_const;
+
+    while true {
+        let line = loc();
+        let k = tt();
+        if k == tok::Kind.LBracket {
+            advance();
+            if at(tok::Kind.Colon) {
+                advance();
+                expect_context(tok::Kind.RBracket, "slice type");
+                let sl = core::slice_of(t, line);
+                if constq {
+                    core::Core::types()[sl].cq = true;
+                    constq = false;
+                }
+                t = sl;
+                continue;
+            }
+            var akind = core::ArrayKind.Var;
+            var size_expr: i64 = -1;
+            var len_storage = core::len_none();
+            var has_len = false;
+            if at(tok::Kind.RBracket) {
+                advance();
+                akind = core::ArrayKind.Var;
+            } else if at(tok::Kind.DotDot) {
+                advance();
+                akind = core::ArrayKind.Limited;
+                if !at(tok::Kind.RBracket) {
+                    let saved = s().in_cond;
+                    s().in_cond = false;
+                    size_expr = parse_expr();
+                    s().in_cond = saved;
+                }
+                expect_context(tok::Kind.RBracket, "array type");
+            } else if at(tok::Kind.Gt) {
+                advance();
+                expect_context(tok::Kind.DotDot, "resizable array type");
+                if at(tok::Kind.Lt) {
+                    advance();
+                    akind = core::ArrayKind.GrowShrink;
+                } else {
+                    akind = core::ArrayKind.Grow;
+                }
+                expect_context(tok::Kind.RBracket, "array type");
+            } else if is_prim(tt()) {
+                akind = core::ArrayKind.Var;
+                len_storage, has_len = parse_length_storage("array length type");
+                expect_context(tok::Kind.RBracket, "array type");
+            } else {
+                akind = core::ArrayKind.Fixed;
+                let saved = s().in_cond;
+                s().in_cond = false;
+                size_expr = parse_expr();
+                s().in_cond = saved;
+                expect_context(tok::Kind.RBracket, "array type");
+            }
+            t = core::new_type(core::TypeKind.Array { akind: akind, sub: t, size_expr: size_expr,
+                len_storage: len_storage, has_len: has_len, size: -1 }, line);
+            continue;
+        }
+        if k == tok::Kind.BitAnd {
+            advance();
+            let r = core::ref_to(t, line, false);
+            core::Core::types()[r].excl_ = exr;
+            exr = false;
+            if append {
+                core::map_set(core::TAG_APPEND_REFS, r, 0, 1);
+                append = false;
+            }
+            if constq {
+                core::Core::types()[r].cq = true;
+                constq = false;
+            }
+            if at(tok::Kind.Lt) {
+                advance();
+                let len_storage, has_len = parse_length_storage("relative reference width");
+                var pool_name: i64 = 0;
+                var pool_ns: i64 = 0;
+                var has_pool_at = false;
+                var pool_at = no_line();
+                if at(tok::Kind.In) {
+                    advance();
+                    pool_at = loc();
+                    has_pool_at = true;
+                    let ns, name = parse_storage_name("relative reference pool");
+                    pool_name = name;
+                    pool_ns = ns;
+                }
+                expect_closing_angle();
+                core::Core::types()[r].kind = core::TypeKind.Ref { sub: t, optional: false, len_storage: len_storage,
+                    has_len: has_len, pool_name: pool_name, pool_ns: pool_ns, pool: -1 };
+                if has_pool_at { core::map_set(core::TAG_POOL_AT, r, 0, core::line_pair(pool_at)); }
+            }
+            t = r;
+            continue;
+        }
+        if k == tok::Kind.Question {
+            let q_loc = loc();
+            advance();
+            let was = make_optional(t);
+            if was >= 0 {
+                if was == 1 { fail_at(q_loc, "type is already optional"); }
+            } else {
+                let o = core::ref_to(t, line, true);
+                if constq {
+                    core::Core::types()[o].cq = true;
+                    constq = false;
+                }
+                t = o;
+            }
+            continue;
+        }
+        if k == tok::Kind.DotDot {
+            advance();
+            let vm = make_varmode(t);
+            if vm == 1 { fail("type is already variable-mode"); }
+            else if vm < 0 { fail("variable mode (..) applies only to ADT type names"); }
+            continue;
+        }
+        if k == tok::Kind.Dot {
+            advance();
+            // A variant type is at its variant's name.
+            let at_l = loc();
+            let name = expect_ident_context("variant type");
+            t = core::variant_of(t, name, at_l);
+            continue;
+        }
+        break;
+    }
+
+    if constq { t = core::const_of(t); }
+
+    if is_contextual("where") {
+        let w_line = loc();
+        advance();
+        let saved_cond = s().in_cond;
+        s().in_cond = true;
+        let pred = parse_expr();
+        s().in_cond = saved_cond;
+        t = core::new_type(core::TypeKind.Refined { base: t, pred: pred }, w_line);
+    }
+
+    return t;
+}
+
+fn parse_type_primary(varmode: bool) -> i64 {
+    let line = loc();
+
+    if is_prim(tt()) {
+        let kd = tt();
+        let t = core::prim_type_for_token(ttype_of(kd), line);
+        advance();
+        let upto = is_contextual("upto");
+        var storage = core::len_none();
+        var is_int = false;
+        match core::Core::types()[t].kind {
+            PrimInt p => { storage = p.v; is_int = true; },
+            _ => {},
+        }
+        if is_int && !varmode && (at(tok::Kind.In) || upto) {
+            if !core::intstorage_is_index_capable(storage) {
+                fail_at7(line, "an index type is u8, u16, u32, u64 or i64, not ", core::intstorage_name(storage), "", "", "", "", "");
+            }
+            advance();
+            let at_l = loc();
+            let ns, name = parse_storage_name(if upto { "bound type" } else { "index type" });
+            let qname = core::qualified(ns, name);
+            let it = core::new_type(core::TypeKind.PrimInt { v: storage }, line);
+            core::Core::typeindexes().push(core::TypeIndex { name: name, ns: ns, arr: -1, upto: upto, at: at_l });
+            core::Core::types()[it].ix = core::Core::typeindexes().len - 1;
+            let pk = tt();
+            if pk == tok::Kind.LBracket || pk == tok::Kind.BitAnd || pk == tok::Kind.Question
+                || pk == tok::Kind.DotDot || pk == tok::Kind.Dot {
+                fail7("an index type takes no postfix: parenthesize it, as in (", core::intstorage_name(storage),
+                    if upto { " upto " } else { " in " }, core::text(qname), ")", tok::name(pk), "");
+            }
+            return it;
+        }
+        return t;
+    }
+
+    let k = tt();
+    if k == tok::Kind.LParen && nt() == tok::Kind.RParen {
+        advance();
+        advance();
+        return unit_type(line);
+    }
+    if k == tok::Kind.Ident || k == tok::Kind.ColonColon {
+        let ns, name = parse_qualified_name();
+        var args = core::empty();
+        if at(tok::Kind.Lt) {
+            advance();
+            let mark = core::Core::scratch().len;
+            while true {
+                let a = parse_type(false);
+                core::Core::scratch().push(a);
+                if !at(tok::Kind.Comma) { break; }
+                advance();
+                if at(tok::Kind.Gt) || at(tok::Kind.Shr) { break; }
+            }
+            args = core::close(mark);
+            expect_closing_angle();
+        }
+        if is_generic(name) {
+            return core::new_type(core::TypeKind.Generic { name: name, ns: ns, args: args, varmode: varmode,
+                expansion_binding: 0, expansion_error: 0, opaque: false }, line);
+        }
+        return core::new_type(core::TypeKind.Unresolved { name: name, ns: ns, args: args, varmode: varmode,
+            expansion_binding: 0, expansion_error: 0 }, line);
+    }
+    if k == tok::Kind.Fn {
+        advance();
+        var has_sig = false;
+        var args = core::empty();
+        var rets = core::empty();
+        if at(tok::Kind.LParen) {
+            advance();
+            has_sig = true;
+            let mark = core::Core::scratch().len;
+            while tt() != tok::Kind.RParen && tt() != tok::Kind.Eof {
+                let a = parse_type(false);
+                core::Core::scratch().push(a);
+                if !at(tok::Kind.Comma) { break; }
+                advance();
+            }
+            args = core::close(mark);
+            expect_context(tok::Kind.RParen, "function type");
+            if at(tok::Kind.Arrow) {
+                advance();
+                if at(tok::Kind.LParen) {
+                    advance();
+                    let mark2 = core::Core::scratch().len;
+                    while tt() != tok::Kind.RParen && tt() != tok::Kind.Eof {
+                        let r = parse_type(false);
+                        core::Core::scratch().push(r);
+                        if !at(tok::Kind.Comma) { break; }
+                        advance();
+                    }
+                    rets = core::close(mark2);
+                    expect_context(tok::Kind.RParen, "function type return list");
+                } else {
+                    rets = core::one(parse_type(false));
+                }
+            }
+        }
+        var effects = core::empty();
+        if at(tok::Kind.Div) { effects = parse_effect_row(); }
+        let tid = core::new_type(core::TypeKind.Fn { has_sig: has_sig, args: args, rets: rets }, line);
+        core::Core::types()[tid].effects = effects;
+        return tid;
+    }
+    if k == tok::Kind.LParen {
+        advance();
+        let t = parse_type(false);
+        expect_context(tok::Kind.RParen, "parenthesized type");
+        return t;
+    }
+    if k == tok::Kind.LCurly {
+        advance();
+        let binder = expect_ident();
+        expect(tok::Kind.Colon);
+        let base = parse_type(false);
+        if is_contextual("where") { advance(); } else { fail("expected 'where' in refined type"); }
+        let saved_cond = s().in_cond;
+        s().in_cond = true;
+        let pred = parse_expr();
+        s().in_cond = saved_cond;
+        expect(tok::Kind.RCurly);
+        return core::new_type(core::TypeKind.Refined { base: base, pred: pred }, line);
+    }
+    fail_found("type expected, found '");
+    return core::new_type(core::TypeKind.Unresolved { name: core::intern("<error>"), ns: 0, args: core::empty(),
+        varmode: false, expansion_binding: 0, expansion_error: 0 }, line);
+}

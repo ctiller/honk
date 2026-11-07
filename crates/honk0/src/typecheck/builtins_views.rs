@@ -142,16 +142,39 @@ impl<'a> TypeCheck<'a> {
         true
     }
 
+    /// Whether `n` is a variable that is neither `var` nor a reference,
+    /// or a value field of one: nothing can rebind a reference slot in it.
+    fn fixed_holder(&self, n: NodeId) -> bool {
+        let node = &self.ast.nodes[n];
+        if node
+            .expr_type
+            .is_none_or(|t| is_ref_or_slice(&self.ast.types[t]))
+        {
+            return false;
+        }
+        match node.kind {
+            NodeKind::Dot { obj, .. } => node.field_idx >= 0 && self.fixed_holder(obj),
+            NodeKind::Ident { .. } => node.vdef.is_some_and(|v| {
+                let d = &self.ast.vardefs[v];
+                !d.is_var && d.ty.is_some_and(|t| !is_ref_or_slice(&self.ast.types[t]))
+            }),
+            _ => false,
+        }
+    }
+
     pub fn same_path(&self, a: NodeId, b: NodeId) -> bool {
         let is_dot_a = matches!(self.ast.nodes[a].kind, NodeKind::Dot { .. });
         let is_dot_b = matches!(self.ast.nodes[b].kind, NodeKind::Dot { .. });
         if is_dot_a || is_dot_b {
+            // A reference field is an immutable step only where its holder
+            // cannot rebind it: a path of value fields from a variable that
+            // is no `var` and no reference (§5.2 rule 1, §7.1).
             let field_ok = |id: NodeId| -> bool {
                 let node = &self.ast.nodes[id];
-                node.field_idx >= 0
-                    && node
-                        .expr_type
-                        .is_some_and(|et| !is_ref_or_slice(&self.ast.types[et]))
+                node.field_idx >= 0 && node.expr_type.is_some_and(|et| {
+                    !is_ref_or_slice(&self.ast.types[et])
+                        || matches!(node.kind, NodeKind::Dot { obj, .. } if self.fixed_holder(obj))
+                })
             };
             if !field_ok(a) || !field_ok(b) {
                 return false;

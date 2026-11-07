@@ -1,0 +1,547 @@
+// Numeric typing: implicit integer conversions, constant folding, operand
+// unification, retyping of operands, reference identity, logical and
+// binary results (honk0 typecheck/exprs_num.rs).
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+// implicit_int (honk0 exprs_num.rs) is defined in tc_types_validate.honk.
+
+// The storage of an integer type, and whether t is one (honk0 `let
+// TypeKind::PrimInt(s) = ..kind`).
+fn int_storage_of(t: i64) -> core::IntStorage, bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v, true; },
+        _ => { return core::IntStorage.I8, false; },
+    }
+}
+
+// matches!(types[t].kind, TypeKind::PrimFloat { .. })
+fn is_prim_float(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        PrimFloat p => { return true; },
+        _ => { return false; },
+    }
+}
+
+// The type id of an integer storage (honk0 `ast.int_types[s as usize]`).
+fn int_type_of(s: core::IntStorage) -> i64 {
+    return core::at(core::Core::sc().int_types, core::intstorage_index(s));
+}
+
+// The ids gathered on tc::Tc::scratch() since mark, as a list; the scratch
+// is trimmed back to mark.
+fn tc_close(mark: i64) -> core::List {
+    let first = core::Core::kids().len;
+    core::Core::kids().append(tc::Tc::scratch()[mark..]);
+    let n = tc::Tc::scratch().len - mark;
+    tc::Tc::trim_scratch(mark);
+    return core::List { first: first, n: n };
+}
+
+// A value of type ty with every other field at its default.
+fn val_typed(ty: i64) -> core::Val {
+    var v = core::val_default();
+    v.ty = ty;
+    return v;
+}
+
+// The (op, lhs, rhs) of a Binary node.
+fn nbin_parts(b: i64) -> core::TType, i64, i64 {
+    match core::Core::nodes()[b].kind {
+        Binary x => { return x.op, x.lhs, x.rhs; },
+        _ => { return core::TType.Eof, -1, -1; },
+    }
+}
+
+// Store the operands of a Binary node.
+fn nbin_set(b: i64, l: i64, r: i64) {
+    let k = core::Core::nodes()[b].kind;
+    match k {
+        Binary x => { core::Core::nodes()[b].kind = core::NodeKind.Binary { op: x.op, lhs: l, rhs: r }; },
+        _ => {},
+    }
+}
+
+// Set the target type of an implicit AsCast node; false if n is not one.
+fn nbin_set_cast_ty(n: i64, t: i64) -> bool {
+    let k = core::Core::nodes()[n].kind;
+    match k {
+        AsCast c => {
+            core::Core::nodes()[n].kind = core::NodeKind.AsCast { expr: c.expr, ty: t, unchecked: c.unchecked };
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+
+fn fold_int(op: core::TType, l: core::Val, r: core::Val, out: core::Val&, at: i64) {
+    if l.ck != core::ConstKind.Int || r.ck != core::ConstKind.Int { return; }
+    if out.ty < 0 { return; }
+    let s, ok = int_storage_of(out.ty);
+    if !ok { return; }
+    if s == core::IntStorage.Varint { return; }
+    if (op == core::TType.Div || op == core::TType.Mod) && r.ival == 0 {
+        if r.constfrom >= 0 { return; }
+        error(at, core::intern("constant division by zero"));
+    }
+    let res, folded = core::fold_int_op(op, l.ival, r.ival, s);
+    if !folded { return; }
+    out.ck = core::ConstKind.Int;
+    out.ival = res;
+    out.uns = s == core::IntStorage.U64 && res < 0;
+    if l.constfrom >= 0 && r.constfrom >= 0 { rely_on_named(r, at); }
+    out.constfrom = if l.constfrom >= 0 { l.constfrom } else { r.constfrom };
+}
+
+// The operand a diagnostic about a constant is about: a computed constant
+// (`-1 << k`) is named itself, while a literal operand is part of the
+// expression it appears in.
+fn binary_operand(at: i64, left: bool) -> i64 {
+    match core::Core::nodes()[at].kind {
+        Binary x => { return if left { x.lhs } else { x.rhs }; },
+        _ => { return at; },
+    }
+}
+
+fn val_negative(x: core::Val) -> bool {
+    if x.litint || x.flexint { return x.litlo < 0; }
+    return !x.uns && x.ival < 0;
+}
+
+// Whether constant c fits integer type t.
+fn const_fits(c: core::Val, t: i64) -> bool {
+    let s, ok = int_storage_of(t);
+    if !ok { return false; }
+    if c.flexint { return flex_fits(c, s); }
+    if c.litint { return consts_fit(c, s); }
+    return core::fits_int_storage(c.ival, c.uns, s);
+}
+
+fn is_u64_t(t: i64) -> bool {
+    let s, ok = int_storage_of(t);
+    return ok && s == core::IntStorage.U64;
+}
+
+fn type_str_or_q(t: i64) -> i64 {
+    if t < 0 { return core::intern("?"); }
+    return type_str(t);
+}
+
+// The comparison of an unsigned 64-bit side with a signed one: whether
+// this decided the unification, and its result (-1 = none). sv is the
+// signed side.
+fn unify_u64_cmp(at: i64, sv: core::Val&, lt: i64, rt: i64, st: i64) -> bool, i64 {
+    let ss, ok = int_storage_of(st);
+    if !ok { return true, -1; }
+    if core::is_unsigned(ss) { return false, -1; }
+    if sv.nonneg {
+        if tc::Tc::st().unifytrial {
+            var d = sv.nonnegfrom;
+            while d >= 0 {
+                if core::Core::vardefs()[d].ref_write >= 0 { return true, -1; }
+                d = core::Core::vardefs()[d].nonneg_from;
+            }
+            return true, int_type_of(core::IntStorage.U64);
+        }
+        let w = rely_on_nonneg(sv, at);
+        if w >= 0 {
+            let d = sv.nonnegfrom;
+            let m = block {
+                var t: u8[>..] = [];
+                let d_name = core::Core::vardefs()[d].name;
+                let w_name = core::Core::vardefs()[w].name;
+                format(t, f"comparing {core::text(type_str(lt))} with {core::text(type_str(rt))} relies on {core::text(d_name)} being non-negative");
+                if w != d { format(t, f", which rests on {core::text(w_name)}"); }
+                let rw_node = core::Core::vardefs()[w].ref_write;
+                let where_s = where_line(core::Core::nodes()[rw_node].line);
+                format(t, f", but a writable reference bound to {core::text(w_name)} at {core::text(where_s)} may make it negative (§4.4, §6.1); convert it with `as`");
+                core::intern(t)
+            };
+            error(at, m);
+        }
+        return true, int_type_of(core::IntStorage.U64);
+    }
+    if !tc::Tc::st().unifytrial {
+        let m = block {
+            var t: u8[>..] = [];
+            format(t, f"comparing {core::text(type_str(lt))} with {core::text(type_str(rt))} needs the signed side to be known non-negative (a literal, .len/.cap, or a `let` bound to one); convert it with `as` otherwise");
+            core::intern(t)
+        };
+        error(at, m);
+    }
+    return true, -1;
+}
+
+fn unify_numeric(site: i64, op: core::TType, lv: core::Val&, rv: core::Val&, lt: i64, rt: i64, cmp: bool) -> i64 {
+    if core::is_int_t(core::Core::types()[lt]) && core::is_int_t(core::Core::types()[rt]) {
+        if type_eq(lt, rt) { return lt; }
+        let lconst = lv.ck == core::ConstKind.Int || lv.litint || lv.flexint;
+        let rconst = rv.ck == core::ConstKind.Int || rv.litint || rv.flexint;
+        let line = core::Core::nodes()[site].line;
+        if lv.unsized && !rv.unsized && !rconst {
+            record_lit_adapt(lv, rt, line);
+            return rt;
+        }
+        if rv.unsized && !lv.unsized && !lconst {
+            record_lit_adapt(rv, lt, line);
+            return lt;
+        }
+        if lconst && rconst {
+            if lv.uns || rv.uns {
+                if val_negative(lv) || val_negative(rv) {
+                    if !tc::Tc::st().unifytrial {
+                        error(site, core::intern("constant operands have no common type (one is above i64.max, the other negative)"));
+                    }
+                    return -1;
+                }
+                return int_type_of(core::IntStorage.U64);
+            }
+            return int_type_of(core::IntStorage.I64);
+        }
+        if lconst {
+            if !const_fits(lv, rt) {
+                let msg = consts_no_fit(lv, rt);
+                if !tc::Tc::st().unifytrial { error(binary_operand(site, true), msg); }
+                return -1;
+            }
+            rely_on_named(lv, site);
+            return rt;
+        }
+        if rconst {
+            if !const_fits(rv, lt) {
+                let msg = consts_no_fit(rv, lt);
+                if !tc::Tc::st().unifytrial { error(binary_operand(site, false), msg); }
+                return -1;
+            }
+            rely_on_named(rv, site);
+            return lt;
+        }
+        let ls, lok = int_storage_of(lt);
+        if !lok { return -1; }
+        let rs, rok = int_storage_of(rt);
+        if !rok { return -1; }
+        if implicit_int(ls, rs) { return rt; }
+        if implicit_int(rs, ls) { return lt; }
+        if cmp {
+            if is_u64_t(lt) != is_u64_t(rt) {
+                var decided = false;
+                var res: i64 = -1;
+                if is_u64_t(lt) {
+                    decided, res = unify_u64_cmp(site, rv, lt, rt, rt);
+                } else {
+                    decided, res = unify_u64_cmp(site, lv, lt, rt, lt);
+                }
+                if decided { return res; }
+            }
+        }
+        if !tc::Tc::st().unifytrial {
+            let m = block {
+                var t: u8[>..] = [];
+                format(t, f"operands of {core::ttype_name(op)} have no common type: {core::text(type_str(lt))} and {core::text(type_str(rt))} (convert one with `as`)");
+                core::intern(t)
+            };
+            error(site, m);
+        }
+        return -1;
+    }
+    if is_prim_float(lt) && is_prim_float(rt) {
+        if type_eq(lt, rt) { return lt; }
+        if core::is_f32(core::Core::types()[lt]) {
+            // the right side is the wide one
+            if lit_float(rv) {
+                let line = core::Core::nodes()[site].line;
+                record_lit_adapt(rv, lt, line);
+                rely_on_named(rv, site);
+                return lt;
+            }
+        } else {
+            if lit_float(lv) {
+                let line = core::Core::nodes()[site].line;
+                record_lit_adapt(lv, rt, line);
+                rely_on_named(lv, site);
+                return rt;
+            }
+        }
+        return core::at(core::Core::sc().flt_types, 1);
+    }
+    if is_prim_float(lt) && core::is_int_t(core::Core::types()[rt]) { return lt; }
+    if core::is_int_t(core::Core::types()[lt]) && is_prim_float(rt) { return rt; }
+    return -1;
+}
+
+fn retype_operand(n: i64&, v: core::Val&, ct: i64) {
+    let t = load_type(v.ty);
+    if is_prim_float(ct) && core::is_int_t(core::Core::types()[t]) {
+        to_float(n, t, ct);
+    } else {
+        if v.litfloat && !type_eq(v.ty, ct) {
+            retype_flex(n, ct);
+        } else if v.flexint && !type_eq(v.ty, ct) {
+            retype_flex_int(n, ct);
+        } else if v.litint && !type_eq(v.ty, ct) {
+            retype_branches(n, ct);
+        }
+        core::Core::nodes()[n].expr_type = ct;
+    }
+    retype_val(v, ct);
+}
+
+fn retype_operands(left: i64&, right: i64&, lv: core::Val&, rv: core::Val&, ct: i64) {
+    retype_operand(left, lv, ct);
+    retype_operand(right, rv, ct);
+}
+
+fn retype_val(v: core::Val&, ct: i64) {
+    let loaded = load_type(v.ty);
+    if is_prim_float(ct) && core::is_int_t(core::Core::types()[loaded]) {
+        int_to_float(v, ct);
+    } else {
+        v.ty = ct;
+    }
+}
+
+fn check_ref_identity(b: i64) -> core::Val {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let op, l0, r0 = nbin_parts(b);
+    var left = l0;
+    var right = r0;
+    var lv = check_v(left, -1);
+    if lv.lvalue && !(lv.ty >= 0 && core::is_ref_or_slice(core::Core::types()[lv.ty])) {
+        left = auto_ref(left, lv, false);
+        record_val(left, lv);
+    }
+    var rv = check_v(right, -1);
+    if rv.lvalue && !(rv.ty >= 0 && core::is_ref_or_slice(core::Core::types()[rv.ty])) {
+        right = auto_ref(right, rv, false);
+    }
+    core::Core::nodes()[left].expr_type = lv.ty;
+    core::Core::nodes()[right].expr_type = rv.ty;
+    nbin_set(b, left, right);
+    let lis = lv.isnull || (lv.ty >= 0 && is_ref_t(lv.ty));
+    let ris = rv.isnull || (rv.ty >= 0 && is_ref_t(rv.ty));
+    if !lis || !ris {
+        let m = block {
+            var t: u8[>..] = [];
+            format(t, f"{core::ttype_name(op)} compares references by address; got {core::text(type_str_or_q(lv.ty))} and {core::text(type_str_or_q(rv.ty))}");
+            core::intern(t)
+        };
+        error(b, m);
+    }
+    if !lv.isnull && !rv.isnull {
+        let l_sub = ref_sub(lv.ty);
+        let r_sub = ref_sub(rv.ty);
+        if !type_eq(l_sub, r_sub) {
+            let m = block {
+                var t: u8[>..] = [];
+                format(t, f"{core::ttype_name(op)} needs references to the same type, got {core::text(type_str(lv.ty))} and {core::text(type_str(rv.ty))}");
+                core::intern(t)
+            };
+            error(b, m);
+        }
+    }
+    tc::Tc::st().curdst = saved_dst;
+    return val_typed(core::Core::sc().bool_type);
+}
+
+fn is_ref_t(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn ref_sub(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Ref r => { return r.sub; },
+        _ => { return -1; },
+    }
+}
+
+fn check_logical(b: i64) -> core::Val {
+    let op, lhs, rhs = nbin_parts(b);
+    check_cond(lhs);
+    let snap = save_flow();
+    narrow_cond(lhs, op == core::TType.AndAnd);
+    let mid = save_flow();
+    check_cond(rhs);
+
+    core::Core::nodes()[b].right_kills = core::empty();
+    // variables that may be assigned: scratch of the pass, trimmed below
+    let mark = tc::Tc::scratch().len;
+    for i in 0..core::len(mid.locals) {
+        let e = tc::Tc::flowentries()[core::at(mid.locals, i)];
+        if !in_scope(e.var_, e.index) { continue; }
+        if e.state.narrowed >= 0 && core::Core::vardefs()[e.var_].narrowed < 0 {
+            core::Core::nodes()[b].right_kills = core::push(core::Core::nodes()[b].right_kills, e.var_);
+        }
+        if core::Core::vardefs()[e.var_].maybe_assigned {
+            tc::Tc::scratch().push(e.var_);
+        }
+    }
+    for i in 0..core::len(mid.globals) {
+        let g = core::Core::pairs()[core::at(mid.globals, i)];
+        if g.b != 0 && core::Core::vardefs()[g.a].narrowed < 0 {
+            core::Core::nodes()[b].right_kills = core::push(core::Core::nodes()[b].right_kills, g.a);
+        }
+    }
+    let rightkills = tc::Tc::st().cur.kills;
+    restore_flow(snap);
+    // cur.kills.retain(|k| rightkills has a kill with the same container, base, path)
+    let kmark = tc::Tc::scratch().len;
+    let ck = tc::Tc::st().cur.kills;
+    for i in 0..core::len(ck) {
+        let kid = core::at(ck, i);
+        let k = tc::Tc::kills()[kid];
+        var keep = false;
+        for j in 0..core::len(rightkills) {
+            let l = tc::Tc::kills()[core::at(rightkills, j)];
+            if l.container == k.container && l.base == k.base && l.path == k.path { keep = true; break; }
+        }
+        if keep { tc::Tc::scratch().push(kid); }
+    }
+    tc::Tc::st().cur.kills = tc_close(kmark);
+    let rk = core::Core::nodes()[b].right_kills;
+    for i in 0..core::len(rk) {
+        core::Core::vardefs()[core::at(rk, i)].narrowed = -1;
+    }
+    let n = tc::Tc::scratch().len;
+    for i in mark..n {
+        core::Core::vardefs()[tc::Tc::scratch()[i]].maybe_assigned = true;
+    }
+    tc::Tc::trim_scratch(mark);
+    return val_typed(core::Core::sc().bool_type);
+}
+
+fn is_numeric_t(t: i64) -> bool {
+    return core::is_int_t(core::Core::types()[t]) || is_prim_float(t);
+}
+
+// The element type of a slice or array type, -1 for any other.
+fn elem_of(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Slice s => { return s.sub; },
+        Array a => { return a.sub; },
+        _ => { return -1; },
+    }
+}
+
+fn is_slice_t(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Convert the scalar operand sn (value sv) of `scalar * aggregate` to the
+// aggregate's scalar type.
+fn fit_scalar_operand(sn: i64&, sv: core::Val&, scalar: i64) {
+    var fitted = sv;
+    must_fit(fitted, sn, scalar);
+    retype_operand(sn, sv, scalar);
+}
+
+fn check_binary_result(b: i64, lv: core::Val&, rv: core::Val&) -> core::Val {
+    let op, l0, r0 = nbin_parts(b);
+    var l = l0;
+    var r = r0;
+    no_untyped_empty_array(lv, l, core::ttype_name(op));
+    no_untyped_empty_array(rv, r, core::ttype_name(op));
+    var lt = load_type(lv.ty);
+    var rt = load_type(rv.ty);
+    if core::is_opaque(core::Core::types()[lt]) || core::is_opaque(core::Core::types()[rt]) {
+        let cmp = op == core::TType.Eq || op == core::TType.Neq || op == core::TType.Lt || op == core::TType.Gt || op == core::TType.LtEq || op == core::TType.GtEq;
+        if cmp { return val_typed(core::Core::sc().bool_type); }
+        if core::is_opaque(core::Core::types()[lt]) { return val_typed(lt); }
+        return val_typed(rt);
+    }
+    if class_of(lt) == core::SizeClass.Root || class_of(rt) == core::SizeClass.Root {
+        error(b, core::intern("root owners do not support value operators; operate on their fields instead"));
+    }
+    if op == core::TType.Eq || op == core::TType.Neq {
+        if lv.isnull || rv.isnull {
+            let other_node = if lv.isnull { r } else { l };
+            let other = if lv.isnull { rt } else { lt };
+            var narrowed_opt = false;
+            match core::Core::nodes()[other_node].kind {
+                Ident x => {
+                    let vd = core::Core::nodes()[other_node].vdef;
+                    if vd >= 0 {
+                        let vt = core::Core::vardefs()[vd].ty;
+                        narrowed_opt = vt >= 0 && core::is_optional(core::Core::types()[vt]);
+                    }
+                },
+                _ => {},
+            }
+            if !core::is_optional(core::Core::types()[other]) && !narrowed_opt && !(lv.isnull && rv.isnull) {
+                let m = block {
+                    var t: u8[>..] = [];
+                    format(t, f"only optionals compare against null, not {core::text(type_str(other))}");
+                    core::intern(t)
+                };
+                error(b, m);
+            }
+            return val_typed(core::Core::sc().bool_type);
+        }
+        if !is_numeric_t(lt) || !is_numeric_t(rt) {
+            match core::Core::types()[lt].kind {
+                Fn f => { error(b, core::intern("these values cannot be compared")); },
+                Void => { error(b, core::intern("these values cannot be compared")); },
+                _ => {},
+            }
+            if !type_eq(lt, rt) && elem_of(lt) >= 0 && elem_of(rt) >= 0 && type_eq(elem_of(lt), elem_of(rt)) {
+                if !is_slice_t(lt) {
+                    l = whole_slice(l);
+                    nbin_set(b, l, r);
+                    lv = operand(l);
+                    lt = load_type(lv.ty);
+                }
+                if !is_slice_t(rt) {
+                    r = whole_slice(r);
+                    nbin_set(b, l, r);
+                }
+                rv = operand(r);
+                rt = load_type(rv.ty);
+            }
+            if !top_const_eq(lt, rt) {
+                let m = block {
+                    var t: u8[>..] = [];
+                    format(t, f"== requires operands of the same type, got {core::text(type_str(lt))} and {core::text(type_str(rt))}");
+                    core::intern(t)
+                };
+                error(b, m);
+            }
+            return val_typed(core::Core::sc().bool_type);
+        }
+    }
+    if (op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul || op == core::TType.Div || op == core::TType.Mod)
+        && (!is_numeric_t(lt) || !is_numeric_t(rt)) {
+        if type_eq(lt, rt) && elementwise_ok(lt) { return val_typed(lt); }
+        if (op == core::TType.Mul || op == core::TType.Div) && is_numeric_t(lt) != is_numeric_t(rt) {
+            let aggregate = if is_numeric_t(lt) { rt } else { lt };
+            let scalar = elementwise_scalar_type(aggregate);
+            if scalar >= 0 {
+                if is_numeric_t(lt) { fit_scalar_operand(l, lv, scalar); } else { fit_scalar_operand(r, rv, scalar); }
+                nbin_set(b, l, r);
+                return val_typed(aggregate);
+            }
+        }
+        let m = block {
+            var t: u8[>..] = [];
+            format(t, f"operator {core::ttype_name(op)} cannot be applied to {core::text(type_str(lt))} and {core::text(type_str(rt))}");
+            core::intern(t)
+        };
+        error(b, m);
+    }
+    var ct: i64 = -1;
+    let v = numeric_binary(b, lv, rv, ct, false);
+    judge_binary_casts(b, l, r, lv, rv, v, ct);
+    return v;
+}

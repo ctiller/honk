@@ -573,6 +573,11 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_defer_body(&mut self, d: NodeId) {
+        if let Some(restore) = self.poolrestores.get(&d) {
+            let restore = restore.clone();
+            self.l(restore);
+            return;
+        }
         let body = match self.ast.nodes[d].kind {
             NodeKind::Defer(b) => b,
             _ => d,
@@ -658,7 +663,8 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn pool_base(&mut self, pool: VarDefId) -> String {
-        if self.curspec.is_none() {
+        // (A borrowed pool's base is where its region binds it, read there.)
+        if self.curspec.is_none() || self.gpoolrefs.contains_key(&pool) {
             return format!("{}.base", self.gnames[&pool]);
         }
         if let Some((_, name)) = self.poolbases.iter().find(|(p, _)| *p == pool) {

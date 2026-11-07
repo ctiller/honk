@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::clone::children;
@@ -40,6 +40,61 @@ fn lends_at(ast: &Ast, name: &str, ns: &str, pos: usize) -> bool {
         }
     }
     any
+}
+
+/// Where `vname` is next named after a statement of `stmts` that surely
+/// moves it (one that is not a branch or a loop, so the move always
+/// happens): that use reads a value that is gone.
+fn used_after_move(
+    ast: &Ast,
+    stmts: &[NodeId],
+    tail: Option<NodeId>,
+    vname: &str,
+) -> Option<crate::diag::Line> {
+    let straight = |n: NodeId| {
+        !matches!(
+            ast.nodes[n].kind,
+            NodeKind::IfExpr { .. }
+                | NodeKind::While { .. }
+                | NodeKind::ForLoop { .. }
+                | NodeKind::LoopExpr { .. }
+                | NodeKind::MatchExpr { .. }
+                | NodeKind::Block { .. }
+                | NodeKind::WithExpr { .. }
+                | NodeKind::FnDecl(_)
+        )
+    };
+    let moved = stmts
+        .iter()
+        .position(|&s| straight(s) && is_var_consumed_in(ast, &[s], None, vname))?;
+    for &s in stmts[moved + 1..].iter().chain(tail.iter()) {
+        // A new declaration of the name ends the moved value's scope.
+        if let NodeKind::VarDecl { names, .. } = &ast.nodes[s].kind
+            && names.iter().any(|n| n == vname)
+        {
+            return None;
+        }
+        if let Some(at) = first_mention(ast, s, vname) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn first_mention(ast: &Ast, n: NodeId, vname: &str) -> Option<crate::diag::Line> {
+    if let NodeKind::Ident { name, ns } = &ast.nodes[n].kind
+        && name == vname
+        && ns.is_empty()
+    {
+        return Some(ast.nodes[n].line);
+    }
+    let mut found = None;
+    children(ast, n, |c| {
+        if found.is_none() {
+            found = first_mention(ast, c, vname);
+        }
+    });
+    found
 }
 
 fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: &str) -> bool {
@@ -251,18 +306,65 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
     }
 }
 
-fn check_tracked_linear_obligations(ast: &mut Ast) {
-    let tracked_struct_indices: HashSet<usize> = ast
-        .structs
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_tracked)
-        .map(|(i, _)| i)
-        .collect();
+/// The tracked struct a literal of type `ty` builds, if any.
+fn tracked_struct_name(ast: &Ast, ty: TypeId) -> Option<String> {
+    match &ast.types[ty].kind {
+        TypeKind::Struct { st, .. } if ast.structs[*st].is_tracked => {
+            Some(ast.structs[*st].name.clone())
+        }
+        TypeKind::Unresolved { name, .. } | TypeKind::Generic { name, .. } => ast
+            .structs
+            .iter()
+            .find(|s| s.name == *name && s.is_tracked)
+            .map(|s| s.name.clone()),
+        _ => None,
+    }
+}
 
-    if tracked_struct_indices.is_empty() {
+/// Struct literals typed by a `const for <S> in types<...>` binder, with the
+/// types it takes: the fragment unrolls once per entry (language §6.5), so
+/// `S { ... }` builds each of them.
+fn binder_literal_types(ast: &Ast) -> HashMap<NodeId, Vec<TypeId>> {
+    let mut out = HashMap::new();
+    for nid in 0..ast.nodes.len() {
+        let NodeKind::ConstFor {
+            names,
+            source: ExpansionSource::Types,
+            types,
+            ..
+        } = &ast.nodes[nid].kind
+        else {
+            continue;
+        };
+        let Some(binder) = names.first() else {
+            continue;
+        };
+        let mut stack = Vec::new();
+        children(ast, nid, |c| stack.push(c));
+        while let Some(c) = stack.pop() {
+            match &ast.nodes[c].kind {
+                NodeKind::ConstFor { names, .. } if names.contains(binder) => continue,
+                NodeKind::StructLit { ty, .. } => {
+                    if let TypeKind::Generic { name, .. } | TypeKind::Unresolved { name, .. } =
+                        &ast.types[*ty].kind
+                        && name == binder
+                    {
+                        out.insert(c, types.clone());
+                    }
+                }
+                _ => {}
+            }
+            children(ast, c, |g| stack.push(g));
+        }
+    }
+    out
+}
+
+fn check_tracked_linear_obligations(ast: &mut Ast) {
+    if !ast.structs.iter().any(|s| s.is_tracked) {
         return;
     }
+    let binder_types = binder_literal_types(ast);
 
     for nid in 0..ast.nodes.len() {
         let (stmts, tail) = match &ast.nodes[nid].kind {
@@ -306,25 +408,19 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
                     continue;
                 }
                 if let NodeKind::StructLit { ty, .. } = ast.nodes[unwrapped_init].kind {
-                    let struct_opt = match &ast.types[ty].kind {
-                        TypeKind::Struct { st, .. } if tracked_struct_indices.contains(st) => {
-                            Some(ast.structs[*st].name.clone())
-                        }
-                        TypeKind::Unresolved { name, .. } | TypeKind::Generic { name, .. } => {
-                            if let Some(st) = ast
-                                .structs
-                                .iter()
-                                .position(|s| s.name == *name && s.is_tracked)
-                            {
-                                Some(ast.structs[st].name.clone())
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+                    let struct_opt = match binder_types.get(&unwrapped_init) {
+                        Some(ts) => ts.iter().find_map(|&t| tracked_struct_name(ast, t)),
+                        None => tracked_struct_name(ast, ty),
                     };
                     if let Some(sname) = struct_opt {
                         let remaining_stmts = &stmts[i + 1..];
+                        if let Some(at) = used_after_move(ast, remaining_stmts, tail, vname) {
+                            let msg = format!(
+                                "tracked value {vname} is used after it was moved (proofs §4.1: a tracked value is move-only)"
+                            );
+                            ast.report(Diagnostic::new(at.file_idx, at.line, at.col, msg));
+                            continue;
+                        }
                         if !is_var_consumed_in(ast, remaining_stmts, tail, vname) {
                             let line = ast
                                 .surface

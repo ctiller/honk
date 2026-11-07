@@ -1,0 +1,644 @@
+// Port of honk0 typecheck/flow_match.rs: match expressions and early blocks.
+namespace tc;
+import .core;
+import .demand.core;
+import .tc;
+import .demand.tc;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+
+// What check_match's `do_arm` closure captures.
+struct MatchCtx {
+    m: i64,
+    expected: i64,   // -1 = none
+    wantvalue: bool,
+    onpath: bool,
+    onjoin: bool,
+    entry: tc::FlowState,
+}
+
+// What the closure updates.
+struct MatchAcc {
+    result: core::Val,
+    resultreach: bool,
+    first: bool,
+    acc: tc::FlowState,
+}
+
+// closure do_arm
+fn match_do_arm(c: MatchCtx, a: MatchAcc&, arm: i64, binder: i64) {
+    tc::restore_flow(c.entry);
+    tc::push_scope(tc::ScopeKind.Plain, -1);
+    if binder >= 0 { tc::Tc::vars().push(binder); }
+    var arm_body = core::Core::arms()[arm].body;
+    var av = core::val_default();
+    if c.wantvalue {
+        let saved_arg = tc::Tc::st().argpath;
+        if c.onpath { tc::Tc::st().argpath = arm_body; }
+        let saved_join = tc::Tc::st().joinpath;
+        if c.onjoin { tc::Tc::st().joinpath = arm_body; }
+        av = tc::check_value(arm_body, c.expected, false, tc::copies_branch(c.expected), false);
+        tc::Tc::st().argpath = saved_arg;
+        tc::Tc::st().joinpath = saved_join;
+    } else {
+        tc::check_stmt_expr(arm_body);
+        av = tc::void_val();
+    }
+    core::Core::arms()[arm].body = arm_body;
+    let aflow = tc::save_flow();
+    if !tc::Tc::st().reachable { av.ty = -1; }
+    tc::pop_scope();
+    tc::check_branch_root(av, tc::cur_depth(), arm_body, "match arm");
+    if a.first {
+        a.result = av;
+        a.resultreach = aflow.reachable;
+        a.acc = aflow;
+        a.first = false;
+    } else {
+        a.result = tc::join_branches(a.result, a.resultreach, av, aflow.reachable, c.m, c.wantvalue, c.onjoin);
+        a.resultreach = a.resultreach || aflow.reachable;
+        a.acc = tc::join_flow(a.acc, aflow);
+    }
+}
+
+fn fm_has_colons(s: i64) -> bool {
+    let t = core::text(s);
+    var i = 0;
+    while i + 1 < t.len {
+        if t[i] == ':' && t[i + 1] == ':' { return true; }
+        i++;
+    }
+    return false;
+}
+
+// The text of a pattern item as written: `lo` or `lo..hi`.
+fn fm_written(item: core::PatItem) -> i64 {
+    let lo_s = tc::expr_str(item.lo);
+    if item.hi < 0 { return lo_s; }
+    let hi_s = tc::expr_str(item.hi);
+    var t: u8[>..] = [];
+    t.append(core::text(lo_s));
+    t.append("..");
+    t.append(core::text(hi_s));
+    return core::intern(t);
+}
+
+fn fm_is_lit(item: core::PatItem) -> bool {
+    var lit = false;
+    match core::Core::nodes()[item.lo].kind {
+        IntLit x => { lit = true; },
+        _ => {},
+    }
+    if lit && item.hi >= 0 {
+        lit = false;
+        match core::Core::nodes()[item.hi].kind {
+            IntLit x => { lit = true; },
+            _ => {},
+        }
+    }
+    return lit;
+}
+
+fn fm_num(v: i64, sit: core::IntStorage) -> i64 {
+    var t: u8[>..] = [];
+    if sit == core::IntStorage.U64 { format(t, f"{v as! u64}"); } else { format(t, f"{v}"); }
+    return core::intern(t);
+}
+
+// closure shown
+fn fm_shown(item: core::PatItem, lo: i64, hi: i64, sit: core::IntStorage) -> i64 {
+    if fm_is_lit(item) { return fm_written(item); }
+    let w = fm_written(item);
+    let lo_s = fm_num(lo, sit);
+    var hi_s = 0;
+    if item.hi >= 0 { hi_s = fm_num(((hi as! u64) + 1) as! i64, sit); }
+    var t: u8[>..] = [];
+    if item.hi >= 0 {
+        format(t, f"{core::text(w)} ({core::text(lo_s)}..{core::text(hi_s)})");
+    } else {
+        format(t, f"{core::text(w)} ({core::text(lo_s)})");
+    }
+    return core::intern(t);
+}
+
+// closure key
+fn fm_key(v: i64, sit: core::IntStorage) -> u64 {
+    if sit == core::IntStorage.U64 { return v as! u64; }
+    return (v as! u64) ^ 0x8000000000000000;
+}
+
+// closure pattern_value; uns is the `uns` out-parameter.
+fn fm_pattern_value(n: i64, sit: core::IntStorage, uns: bool&) -> i64 {
+    var target_node = n;
+    match core::Core::nodes()[n].kind {
+        Unary u => { target_node = u.expr; },
+        _ => {},
+    }
+    match core::Core::nodes()[target_node].kind {
+        Ident id => {
+            tc::const_name(target_node, core::intern("match pattern"));
+            let g = core::lookup_global(id.name, id.ns);
+            if g < 0 {
+                var m: u8[>..] = [];
+                format(m, f"unknown constant {core::text(id.name)} in an integer match");
+                tc::error(n, m);
+            }
+        },
+        _ => {},
+    }
+    var v = core::val_default();
+    var literal = false;
+    let ub = tc::Tc::constuses().len;
+    tc::Tc::constuses().push(tc::ConstUse { at: n, what: core::intern("match pattern"), named: -1 });
+    if !tc::const_int_value(n, v, literal, tc::nodeset_new(), ub) {
+        tc::error(n, "constant integer expression expected for match pattern");
+    }
+    tc::Tc::trim_constuses(ub);
+    if v.notconst && core::fits_int_storage(v.litlo, false, sit) {
+        v.ival = core::wrap_storage(v.ival, sit);
+        v.uns = sit == core::IntStorage.U64 && v.ival < 0;
+    }
+    uns = v.uns;
+    return v.ival;
+}
+
+// The (lo, hi) key pairs on tc scratch from base, sorted and merged in place.
+fn fm_normalize(base: i64) {
+    let cnt = (tc::Tc::scratch().len - base) / 2;
+    for i in 1..cnt {
+        let klo = tc::Tc::scratch()[base + 2 * i];
+        let khi = tc::Tc::scratch()[base + 2 * i + 1];
+        var j = i;
+        while j > 0 {
+            let plo = tc::Tc::scratch()[base + 2 * (j - 1)];
+            let phi = tc::Tc::scratch()[base + 2 * (j - 1) + 1];
+            let less = (klo as! u64) < (plo as! u64) || (klo == plo && (khi as! u64) < (phi as! u64));
+            if !less { break; }
+            tc::Tc::scratch()[base + 2 * j] = plo;
+            tc::Tc::scratch()[base + 2 * j + 1] = phi;
+            j--;
+        }
+        tc::Tc::scratch()[base + 2 * j] = klo;
+        tc::Tc::scratch()[base + 2 * j + 1] = khi;
+    }
+    var w = 0;   // merged pairs written
+    for i in 0..cnt {
+        let klo = tc::Tc::scratch()[base + 2 * i];
+        let khi = tc::Tc::scratch()[base + 2 * i + 1];
+        var push = w == 0;
+        if w > 0 {
+            let lhi = tc::Tc::scratch()[base + 2 * (w - 1) + 1];
+            push = (lhi as! u64) != 0xFFFFFFFFFFFFFFFF && (klo as! u64) > (lhi as! u64) + 1;
+        }
+        if push {
+            tc::Tc::scratch()[base + 2 * w] = klo;
+            tc::Tc::scratch()[base + 2 * w + 1] = khi;
+            w++;
+        } else {
+            let lhi = tc::Tc::scratch()[base + 2 * (w - 1) + 1];
+            if (khi as! u64) > (lhi as! u64) { tc::Tc::scratch()[base + 2 * (w - 1) + 1] = khi; }
+        }
+    }
+    tc::Tc::trim_scratch(base + 2 * w);
+}
+
+// An error at the pattern's binder if it has a position, else at `site`.
+fn fm_error_binder(binder_at: core::Line, site: i64, msg: const u8[:]) {
+    if binder_at.line != 0 { tc::error_line(binder_at, msg); }
+    tc::error(site, msg);
+}
+
+fn check_match(m: i64, expected: i64, wantvalue: bool) -> core::Val {
+    var scrutinee = -1;
+    var arms = core::empty();
+    match core::Core::nodes()[m].kind {
+        MatchExpr x => { scrutinee = x.scrutinee; arms = x.arms; },
+        _ => {},
+    }
+    arms = tc::expand_arms(arms);
+    if core::len(arms) == 0 {
+        tc::error(m, "match has no arms: its const for generated none");
+    }
+    let onpath = tc::Tc::st().argpath == m;
+    let onjoin = tc::Tc::st().joinpath == m;
+
+    let saved_inret = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = false;
+    let saved_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = tc::dest_default();
+    var sv = tc::check_v(scrutinee, -1);
+    tc::Tc::st().curdst = saved_curdst;
+    tc::Tc::st().inreturn = saved_inret;
+
+    if sv.ty >= 0 && tc::is_plain_ref(sv.ty) {
+        match core::Core::types()[sv.ty].kind {
+            Ref r => {
+                let loaded_sub = tc::load_type(r.sub);
+                if tc::is_int_t(loaded_sub) { sv = tc::decay_ref(sv); }
+            },
+            _ => {},
+        }
+    }
+    core::Core::nodes()[scrutinee].expr_type = sv.ty;
+    let st = sv.ty;
+
+    var enumtype = -1;
+    match core::Core::types()[st].kind {
+        Ref r => {
+            if r.optional {
+                tc::error(m, "optional value must be narrowed (if/guard/assert), not matched");
+            }
+            match core::Core::types()[r.sub].kind {
+                Enum e => { enumtype = r.sub; },
+                _ => {},
+            }
+        },
+        Enum e => { enumtype = st; },
+        _ => {},
+    }
+
+    for ai in 0..core::len(arms) {
+        let pat = core::Core::arms()[core::at(arms, ai)].pat;
+        if pat < 0 { continue; }
+        let items = core::Core::patterns()[pat].items;
+        for k in 0..core::len(items) {
+            let pi = core::Core::patitems()[core::at(items, k)];
+            if pi.variant_owner >= 0 && (enumtype < 0 || !tc::same_adt(pi.variant_owner, enumtype)) {
+                let pi_lo_str = tc::expr_str(pi.lo);
+                let owner_str = tc::type_str(pi.variant_owner);
+                let st_str = tc::type_str(if enumtype >= 0 { enumtype } else { st });
+                var msg: u8[>..] = [];
+                format(msg, f"const for variant {core::text(pi_lo_str)} belongs to {core::text(owner_str)}, not {core::text(st_str)}");
+                tc::error(pi.lo, msg);
+            }
+        }
+    }
+
+    let c = MatchCtx { m: m, expected: expected, wantvalue: wantvalue, onpath: onpath, onjoin: onjoin,
+        entry: tc::save_flow() };
+    var acc = MatchAcc { result: core::val_default(), resultreach: false, first: true, acc: tc::flowstate_default() };
+
+    for ai in 0..core::len(arms) - 1 {
+        let pat = core::Core::arms()[core::at(arms, ai)].pat;
+        if pat >= 0 && core::Core::patterns()[pat].is_wildcard {
+            tc::error_line(core::Core::patterns()[pat].at, "_ must be the last match arm");
+        }
+    }
+
+    if enumtype >= 0 {
+        let inst_id = tc::get_enum_inst(enumtype);
+        let en = core::Core::enuminsts()[inst_id].en;
+        let n_vars = core::len(core::Core::enums()[en].variants);
+        let cb = tc::Tc::scratch().len;   // covered[i] at cb + i
+        for i in 0..n_vars { tc::Tc::scratch().push(0); }
+        var haswild = false;
+
+        for ai in 0..core::len(arms) {
+            let arm = core::at(arms, ai);
+            let pat = core::Core::arms()[arm].pat;
+            let is_wild = pat >= 0 && core::Core::patterns()[pat].is_wildcard;
+            if is_wild {
+                haswild = true;
+                match_do_arm(c, acc, arm, -1);
+                continue;
+            }
+            core::Core::arms()[arm].variants = core::empty();
+            let items = if pat >= 0 { core::Core::patterns()[pat].items } else { core::empty() };
+            let arm_body = core::Core::arms()[arm].body;
+
+            for k in 0..core::len(items) {
+                let pi = core::Core::patitems()[core::at(items, k)];
+                var id_name = -1;
+                match core::Core::nodes()[pi.lo].kind {
+                    Ident id => { id_name = id.name; },
+                    _ => { tc::error(arm_body, "ADT match arms are variant names (or _)"); },
+                }
+                if pi.hi >= 0 || fm_has_colons(id_name) {
+                    tc::error(arm_body, "ADT match arms are variant names (or _)");
+                }
+                let found = core::enum_find_variant(core::Core::enums()[en], id_name);
+                if found < 0 && core::Core::enums()[en].broken { tc::abandon(); }
+                if found < 0 {
+                    var msg: u8[>..] = [];
+                    format(msg, f"enum {core::text(core::Core::enums()[en].name)} has no variant named {core::text(id_name)}");
+                    tc::error(arm_body, msg);
+                }
+                let vi = found;
+                if tc::Tc::scratch()[cb + vi] != 0 {
+                    var msg: u8[>..] = [];
+                    if core::contains(core::Core::arms()[arm].variants, vi) {
+                        format(msg, f"variant {core::text(id_name)} is listed twice");
+                    } else {
+                        format(msg, f"variant {core::text(id_name)} is already matched by an earlier arm");
+                    }
+                    tc::error(pi.lo, msg);
+                }
+                tc::Tc::scratch()[cb + vi] = 1;
+                core::Core::arms()[arm].variants = core::push(core::Core::arms()[arm].variants, vi);
+            }
+
+            let vi0 = core::at(core::Core::arms()[arm].variants, 0);
+            var binder = -1;
+            let pat_binder = if pat >= 0 { core::Core::patterns()[pat].binder } else { 0 };
+
+            if pat_binder != 0 {
+                let vrec = core::Core::variants()[core::at(core::Core::enums()[en].variants, vi0)];
+                let has_payload = vrec.has_payload;
+                let generated = core::Core::arms()[arm].generated;
+                let vi0_name = vrec.name;
+                if !has_payload && !generated {
+                    var msg: u8[>..] = [];
+                    format(msg, f"variant {core::text(vi0_name)} has no payload to bind");
+                    tc::error(arm_body, msg);
+                }
+                let m_line = core::Core::nodes()[m].line;
+                let binder_at = core::Core::patterns()[pat].binder_at;
+                let vt = core::variant_type_of(enumtype, vi0, m_line);
+                var b_vd = -1;
+                if core::Core::arms()[arm].binder >= 0 {
+                    b_vd = tc::reset_local(core::Core::arms()[arm].binder);
+                } else {
+                    b_vd = core::new_var_def(pat_binder, m_line);
+                }
+                let cur_depth = tc::cur_depth();
+                let top = tc::Tc::frames().len - 1;
+                core::Core::vardefs()[b_vd].name = pat_binder;
+                core::Core::vardefs()[b_vd].line = m_line;
+                core::Core::vardefs()[b_vd].depth = cur_depth + 1;
+                core::Core::vardefs()[b_vd].owner_spec = tc::Tc::frames()[top].spec_;
+                core::Core::vardefs()[b_vd].assigned = true;
+                core::Core::vardefs()[b_vd].maybe_assigned = true;
+
+                if core::Core::patterns()[pat].by_ref {
+                    var varmode = false;
+                    match core::Core::types()[enumtype].kind {
+                        Enum e => { varmode = e.varmode; },
+                        _ => {},
+                    }
+                    let en_name = core::Core::enums()[en].name;
+                    let pat_at = if core::len(items) > 0 { core::Core::patitems()[core::at(items, 0)].lo } else { arm_body };
+                    if !varmode {
+                        var msg: u8[>..] = [];
+                        format(msg, f"cannot bind the payload of fixed-mode {core::text(en_name)} by reference (§3.5); bind by value: {core::text(vi0_name)} {core::text(pat_binder)}");
+                        fm_error_binder(binder_at, pat_at, msg);
+                    }
+                    if tc::class_of(enumtype) == core::SizeClass.Resizable {
+                        var msg: u8[>..] = [];
+                        format(msg, f"cannot bind the payload of resizable {core::text(en_name)} by reference: a whole assignment may replace its variant (§3.5); bind by value: {core::text(vi0_name)} {core::text(pat_binder)}");
+                        fm_error_binder(binder_at, arm_body, msg);
+                    }
+                    core::Core::vardefs()[b_vd].ty = core::ref_to(vt, m_line, false);
+                    tc::bind_prov(b_vd, sv.prov);
+                    var held = tc::readback_default();
+                    if tc::temp_contents(sv, held) {
+                        tc::no_rel_ref_temp_read(scrutinee, enumtype, vt);
+                    }
+                } else {
+                    if tc::has_rel_ref_t(vt, false) {
+                        var msg: u8[>..] = [];
+                        format(msg, f"payload of {core::text(vi0_name)} contains self-relative references; bind it by reference (&{core::text(pat_binder)})");
+                        fm_error_binder(binder_at, arm_body, msg);
+                    }
+                    core::Core::vardefs()[b_vd].ty = vt;
+                    core::Core::vardefs()[b_vd].is_var = false;
+                    core::Core::vardefs()[b_vd].copy_bind = true;
+                    if tc::holds_plain_ref(vt) {
+                        var contents = tc::readback_default();
+                        let intemp = tc::temp_contents(sv, contents);
+                        var held = if intemp { contents.roots } else { tc::held_at(sv.prov.roots, true) };
+                        if !intemp {
+                            // each alternative read through the slot: copies, as held_at's are its own
+                            let mark = core::Core::scratch().len;
+                            for q in 0..core::len(held.alts) {
+                                var ra = core::Core::rootalts()[core::at(held.alts, q)];
+                                ra.slotread = true;
+                                core::Core::rootalts().push(ra);
+                                core::Core::scratch().push(core::Core::rootalts().len - 1);
+                            }
+                            held = core::Roots { alts: core::close(mark), unknown: held.unknown };
+                        }
+                        let saved = tc::Tc::st().fitnode;
+                        tc::Tc::st().fitnode = m;
+                        let hsrc = if intemp { contents.from_ } else { tc::holder_source(sv.prov.roots) };
+                        tc::record_store(b_vd, held, sv.prov.byte_view, -1, hsrc, -1, false, false, false);
+                        tc::Tc::st().fitnode = saved;
+                    }
+                }
+                binder = b_vd;
+                core::Core::arms()[arm].binder = binder;
+            }
+            match_do_arm(c, acc, arm, binder);
+        }
+        if !haswild {
+            for i in 0..n_vars {
+                if tc::Tc::scratch()[cb + i] == 0 {
+                    let en_name = core::Core::enums()[en].name;
+                    let vname = core::Core::variants()[core::at(core::Core::enums()[en].variants, i)].name;
+                    var msg: u8[>..] = [];
+                    format(msg, f"match does not cover variant {core::text(en_name)}.{core::text(vname)}");
+                    tc::error(m, msg);
+                }
+            }
+        }
+        tc::Tc::trim_scratch(cb);
+    } else {
+        let loaded_st = tc::load_type(st);
+        if tc::is_int_t(loaded_st) {
+            var sit = core::IntStorage.I64;
+            match core::Core::types()[loaded_st].kind {
+                PrimInt p => { sit = p.v; },
+                _ => {},
+            }
+            var haswild = false;
+            let eb = tc::Tc::scratch().len;   // earlier: merged (lo, hi) key pairs from eb
+
+            for ai in 0..core::len(arms) {
+                let arm = core::at(arms, ai);
+                let pat = core::Core::arms()[arm].pat;
+                let is_wild = pat >= 0 && core::Core::patterns()[pat].is_wildcard;
+                if is_wild {
+                    haswild = true;
+                    match_do_arm(c, acc, arm, -1);
+                    continue;
+                }
+                let pat_binder = if pat >= 0 { core::Core::patterns()[pat].binder } else { 0 };
+                if pat_binder != 0 {
+                    let p0 = core::Core::patitems()[core::at(core::Core::patterns()[pat].items, 0)].lo;
+                    let p0_str = tc::expr_str(p0);
+                    var msg: u8[>..] = [];
+                    format(msg, f"constant pattern {core::text(p0_str)} has no payload to bind");
+                    tc::error(p0, msg);
+                }
+                core::Core::arms()[arm].ranges = core::empty();
+                let items = if pat >= 0 { core::Core::patterns()[pat].items } else { core::empty() };
+
+                for k in 0..core::len(items) {
+                    let pi = core::Core::patitems()[core::at(items, k)];
+                    var ul = false;
+                    var uh = false;
+                    let r_lo = fm_pattern_value(pi.lo, sit, ul);
+                    var end = r_lo;
+                    if pi.hi >= 0 { end = fm_pattern_value(pi.hi, sit, uh); }
+
+                    if sit != core::IntStorage.U64
+                        && (!core::fits_int_storage(r_lo, ul, sit)
+                            || (pi.hi >= 0 && !core::fits_int_storage(end, uh, sit))) {
+                        let st_str = tc::type_str(st);
+                        var msg: u8[>..] = [];
+                        format(msg, f"match pattern does not fit the scrutinee type {core::text(st_str)}");
+                        tc::error(pi.lo, msg);
+                    }
+
+                    var r_hi = r_lo;
+                    if pi.hi >= 0 {
+                        let is_empty = if sit == core::IntStorage.U64 { (end as! u64) <= (r_lo as! u64) } else { end <= r_lo };
+                        if is_empty { tc::error(pi.lo, "empty range in match pattern"); }
+                        r_hi = if sit == core::IntStorage.U64 { ((end as! u64) - 1) as! i64 } else { end - 1 };
+                    }
+
+                    let klo = fm_key(r_lo, sit);
+                    let khi = fm_key(r_hi, sit);
+
+                    let ecnt = (tc::Tc::scratch().len - eb) / 2;
+                    for e in 0..ecnt {
+                        let ea = tc::Tc::scratch()[eb + 2 * e] as! u64;
+                        let ebb = tc::Tc::scratch()[eb + 2 * e + 1] as! u64;
+                        if ea <= klo && khi <= ebb {
+                            let sh = fm_shown(pi, r_lo, r_hi, sit);
+                            var msg: u8[>..] = [];
+                            format(msg, f"match pattern {core::text(sh)} never matches: earlier arms match all of its values");
+                            tc::error(pi.lo, msg);
+                        }
+                    }
+
+                    let rngs = core::Core::arms()[arm].ranges;
+                    for j in 0..core::len(rngs) {
+                        let rj = core::Core::armranges()[core::at(rngs, j)];
+                        let pj = core::Core::patitems()[core::at(items, j)];
+                        let kjlo = fm_key(rj.lo, sit);
+                        let kjhi = fm_key(rj.hi, sit);
+                        let lo_max = if klo > kjlo { klo } else { kjlo };
+                        let hi_min = if khi < kjhi { khi } else { kjhi };
+                        if lo_max > hi_min { continue; }
+                        let w_pi = fm_written(pi);
+                        let w_pj = fm_written(pj);
+                        if w_pi == w_pj {
+                            var msg: u8[>..] = [];
+                            format(msg, f"match pattern {core::text(w_pi)} is listed twice");
+                            tc::error(pi.lo, msg);
+                        }
+                        if fm_is_lit(pi) && fm_is_lit(pj) {
+                            var msg: u8[>..] = [];
+                            format(msg, f"match patterns {core::text(w_pj)} and {core::text(w_pi)} overlap");
+                            tc::error(pi.lo, msg);
+                        }
+                    }
+                    core::Core::armranges().push(core::ArmRange { lo: r_lo, hi: r_hi });
+                    core::Core::arms()[arm].ranges = core::push(core::Core::arms()[arm].ranges, core::Core::armranges().len - 1);
+                }
+
+                let rngs = core::Core::arms()[arm].ranges;
+                for j in 0..core::len(rngs) {
+                    let r = core::Core::armranges()[core::at(rngs, j)];
+                    tc::Tc::scratch().push(fm_key(r.lo, sit) as! i64);
+                    tc::Tc::scratch().push(fm_key(r.hi, sit) as! i64);
+                }
+                fm_normalize(eb);
+                match_do_arm(c, acc, arm, -1);
+            }
+            if !haswild { tc::error(m, "integer match requires a _ arm"); }
+            tc::Tc::trim_scratch(eb);
+        } else {
+            let st_str = tc::type_str(st);
+            var msg: u8[>..] = [];
+            format(msg, f"cannot match on a value of type {core::text(st_str)}");
+            tc::error(scrutinee, msg);
+        }
+    }
+
+    core::Core::nodes()[m].kind = core::NodeKind.MatchExpr { scrutinee: scrutinee, arms: arms };
+
+    if !acc.first { tc::restore_flow(acc.acc); }
+    tc::Tc::st().reachable = acc.resultreach;
+    if !wantvalue { return tc::void_val(); }
+    if onjoin { return acc.result; }
+    return tc::temp_copy(acc.result);
+}
+
+fn check_early_block(x: i64, expected: i64, wantvalue: bool) -> core::Val {
+    var body = -1;
+    match core::Core::nodes()[x].kind {
+        EarlyBlock e => { body = e.v; },
+        _ => {},
+    }
+    let onpath = tc::Tc::st().argpath == x;
+    let onjoin = tc::Tc::st().joinpath == x;
+    core::Core::nodes()[x].breaks = core::empty();
+    tc::push_scope(tc::ScopeKind.Block, x);
+    if wantvalue {
+        let last = tc::Tc::scopes().len - 1;
+        tc::Tc::scopes()[last].breakexpected = expected;
+        tc::Tc::scopes()[last].breakdest = tc::Tc::st().curdst;
+        tc::Tc::scopes()[last].onargpath = onpath;
+        tc::Tc::scopes()[last].onjoinpath = onjoin;
+        tc::Tc::scopes()[last].inreturn = tc::Tc::st().inreturn;
+    }
+    tc::Tc::blockpos().push(tc::BlockPos { block_: body, idx: 0, scopeidx: tc::Tc::scopes().len - 1 });
+    tc::check_stmts(body);
+    var v = tc::void_val();
+    var tail = -1;
+    match core::Core::nodes()[body].kind {
+        Block b => { tail = b.tail; },
+        _ => {},
+    }
+    if tail >= 0 {
+        var t_node = tail;
+        if wantvalue {
+            let saved_arg = tc::Tc::st().argpath;
+            if onpath { tc::Tc::st().argpath = t_node; }
+            let saved_join = tc::Tc::st().joinpath;
+            if onjoin { tc::Tc::st().joinpath = t_node; }
+            v = tc::check_value(t_node, expected, false, tc::copies_branch(expected), false);
+            tc::Tc::st().argpath = saved_arg;
+            tc::Tc::st().joinpath = saved_join;
+        } else {
+            tc::check_stmt_expr(t_node);
+        }
+        match core::Core::nodes()[body].kind {
+            Block b => {
+                core::Core::nodes()[body].kind = core::NodeKind.Block { stmts: b.stmts, tail: t_node, broken_at: b.broken_at };
+            },
+            _ => {},
+        }
+    } else if wantvalue && tc::Tc::st().reachable && expected >= 0 {
+        var is_void = false;
+        match core::Core::types()[expected].kind {
+            Void => { is_void = true; },
+            _ => {},
+        }
+        if !is_void { tc::error(body, "block used as a value must end in an expression"); }
+    }
+    if !tc::Tc::st().reachable { v.ty = -1; }
+    tc::Tc::trim_blockpos(tc::Tc::blockpos().len - 1);
+    let sc = tc::Tc::scopes()[tc::Tc::scopes().len - 1];
+    tc::pop_scope();
+    core::Core::nodes()[body].expr_type = if v.ty >= 0 { v.ty } else { core::Core::sc().void_type };
+    tc::join_break_flow(sc, true);
+    tc::Tc::st().reachable = tc::Tc::st().reachable || sc.hasbreak;
+    if !wantvalue { return tc::void_val(); }
+    if tail >= 0 {
+        tc::check_branch_root(v, tc::cur_depth(), tail, "block");
+    }
+    if sc.breaktype >= 0 {
+        tc::check_branch_root(sc.breakvalue, tc::cur_depth(), x, "block");
+    }
+    var r = v;
+    if sc.breaktype >= 0 {
+        r = tc::join_branches(v, v.ty >= 0, sc.breakvalue, true, x, wantvalue, onjoin);
+    }
+    if r.ty < 0 { r.ty = core::Core::sc().void_type; }
+    if onjoin { return r; }
+    return tc::temp_copy(r);
+}

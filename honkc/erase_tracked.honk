@@ -1,0 +1,207 @@
+// Tracked values that are dropped without being consumed (honk0
+// erase_proofs.rs check_tracked_linear_obligations).
+namespace erase;
+import .core;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .core_ast_vec;
+import .core_ast_diag;
+import .core_ast;
+import .core_ast_surface;
+import .core_ast_decls;
+import .clone;
+import .clone_walk;
+import .erase_demands;
+
+// Whether `nid` names `vname`, looking through `&t` (ProofBy).
+fn is_expr_ident_name(nid: i64, vname: i64) -> bool {
+    var cur = nid;
+    while true {
+        match core::Core::nodes()[cur].kind {
+            Ident id => { return id.name == vname; },
+            // `&t` only borrows `t`: a move names the value itself.
+            ProofBy p => { cur = p.expr; },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
+// Whether `vname` is consumed in stmts[from..] and the tail: moved into a
+// call or return, received by a method, or the block's own value.
+fn is_var_consumed_in(stmts: core::List, from: i64, tail: i64, vname: i64) -> bool {
+    let top = core::Core::scratch().len;
+    for i in from..core::len(stmts) { core::Core::scratch().push(core::at(stmts, i)); }
+    if tail >= 0 {
+        // A block's trailing value is moved out of it (proofs §4.1).
+        if is_expr_ident_name(tail, vname) { core::Core::trim(top); return true; }
+        core::Core::scratch().push(tail);
+    }
+    while core::Core::scratch().len > top {
+        let curr = core::Core::scratch()[core::Core::scratch().len - 1];
+        core::Core::trim(core::Core::scratch().len - 1);
+        match core::Core::nodes()[curr].kind {
+            Call c => {
+                // `h.run()` consumes `h` as its receiver.
+                match core::Core::nodes()[c.callee].kind {
+                    Dot d => {
+                        if is_expr_ident_name(d.obj, vname) { core::Core::trim(top); return true; }
+                    },
+                    _ => {},
+                }
+                for i in 0..core::len(c.args) {
+                    if is_expr_ident_name(core::at(c.args, i), vname) { core::Core::trim(top); return true; }
+                }
+            },
+            Return r => {
+                for i in 0..core::len(r.vals) {
+                    if is_expr_ident_name(core::at(r.vals, i), vname) { core::Core::trim(top); return true; }
+                }
+            },
+            _ => {},
+        }
+        clone::children(curr) { child => core::Core::scratch().push(child); };
+    }
+    return false;
+}
+
+// Where the name `vname` of declaration `stmt_id` is written, else the
+// declaration's own position.
+fn decl_name_line(stmt_id: i64, names: core::List, vname: i64) -> core::Line {
+    let pos = core::index_of(names, vname);
+    let lines = core::pair_list(core::map_get(core::TAG_DECL_NAMES_AT, stmt_id, 0));
+    if pos >= 0 && pos < core::len(lines) { return core::pair_line(core::at(lines, pos)); }
+    return core::Core::nodes()[stmt_id].line;
+}
+
+fn msg_dropped_program(vname: i64, qprog: i64) -> i64 {
+    var t: u8[>..] = [];
+    t.append("tracked value ");
+    t.append(core::text(vname));
+    t.append(" of type Program<");
+    t.append(core::text(qprog));
+    t.append("> is dropped without being consumed");
+    return core::intern(t);
+}
+
+fn msg_dropped_struct(vname: i64, sname: i64) -> i64 {
+    var t: u8[>..] = [];
+    t.append("tracked value ");
+    t.append(core::text(vname));
+    t.append(" of type ");
+    t.append(core::text(sname));
+    t.append(" is dropped without discharging its obligation");
+    return core::intern(t);
+}
+
+// Whether program `qprog` is declared (`program name`, surface.programs).
+fn is_program(qprog: i64) -> bool {
+    var e = core::map_scan(core::TAG_PROGRAMS, 0);
+    while e >= 0 {
+        let f = core::Core::entries()[e].k1;
+        if core::Core::functions()[f].qname == qprog { return true; }
+        e = core::map_scan(core::TAG_PROGRAMS, e + 1);
+    }
+    return false;
+}
+
+// The name of the tracked struct that type `ty` of a literal names, or -1.
+fn tracked_struct_name(ty: i64) -> i64 {
+    match core::Core::types()[ty].kind {
+        Struct s => {
+            if core::Core::structs()[s.st].is_tracked { return core::Core::structs()[s.st].name; }
+            return -1;
+        },
+        Unresolved u => { return tracked_named(u.name); },
+        Generic g => { return tracked_named(g.name); },
+        _ => { return -1; },
+    }
+}
+
+fn tracked_named(name: i64) -> i64 {
+    for st in 0..core::Core::structs().len {
+        if core::Core::structs()[st].name == name && core::Core::structs()[st].is_tracked {
+            return core::Core::structs()[st].name;
+        }
+    }
+    return -1;
+}
+
+fn check_tracked_stmt(stmt_id: i64, stmts: core::List, i: i64, tail: i64) {
+    match core::Core::nodes()[stmt_id].kind {
+        VarDecl vd => {
+            let n = if core::len(vd.names) < core::len(vd.inits) { core::len(vd.names) } else { core::len(vd.inits) };
+            let build = core::intern("build");
+            for j in 0..n {
+                let vname = core::at(vd.names, j);
+                var unwrapped_init = core::at(vd.inits, j);
+                var going = true;
+                while going {
+                    match core::Core::nodes()[unwrapped_init].kind {
+                        ProofBy p => { unwrapped_init = p.expr; },
+                        _ => { going = false; },
+                    }
+                }
+                // A program's handle, as `p.build(...)` returns it (§11.3).
+                var program_q = -1;
+                match core::Core::nodes()[unwrapped_init].kind {
+                    Call c => {
+                        match core::Core::nodes()[c.callee].kind {
+                            Dot d => {
+                                if d.name == build {
+                                    match core::Core::nodes()[d.obj].kind {
+                                        Ident id => {
+                                            let q = core::qualified(id.ns, id.name);
+                                            if is_program(q) && !is_var_consumed_in(stmts, i + 1, tail, vname) {
+                                                program_q = q;
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                if program_q >= 0 {
+                    let line = decl_name_line(stmt_id, vd.names, vname);
+                    core::report(core::diag_new(line.file_idx, line.line, line.col, msg_dropped_program(vname, program_q)));
+                    continue;
+                }
+                match core::Core::nodes()[unwrapped_init].kind {
+                    StructLit sl => {
+                        let sname = tracked_struct_name(sl.ty);
+                        if sname >= 0 && !is_var_consumed_in(stmts, i + 1, tail, vname) {
+                            let line = decl_name_line(stmt_id, vd.names, vname);
+                            let end = core::Core::nodes()[stmt_id].end;
+                            report_range(line, end, msg_dropped_struct(vname, sname));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_tracked_linear_obligations() {
+    var any_tracked = false;
+    for s in 0..core::Core::structs().len {
+        if core::Core::structs()[s].is_tracked { any_tracked = true; }
+    }
+    if !any_tracked { return; }
+
+    for nid in 0..core::Core::nodes().len {
+        match core::Core::nodes()[nid].kind {
+            Block b => {
+                for i in 0..core::len(b.stmts) { check_tracked_stmt(core::at(b.stmts, i), b.stmts, i, b.tail); }
+            },
+            _ => {},
+        }
+    }
+}

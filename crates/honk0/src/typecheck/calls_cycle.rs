@@ -470,17 +470,31 @@ impl<'a> TypeCheck<'a> {
                             return false;
                         }
                     }
-                    NodeKind::IfExpr { cond, .. } => {
-                        if child == *cond {
+                    // A branch's or block's value is its tail; a statement's
+                    // value, and a loop body's, is discarded (§6.4).
+                    NodeKind::IfExpr { then_b, else_b, .. } => {
+                        if !self.ends_in(*then_b, child)
+                            && !else_b.is_some_and(|e| self.ends_in(e, child))
+                        {
                             return false;
                         }
                     }
-                    NodeKind::MatchExpr { scrutinee, .. } => {
-                        if child == *scrutinee {
+                    NodeKind::MatchExpr { arms, .. } => {
+                        if !arms.iter().any(|a| {
+                            [a.body, a.expansion]
+                                .into_iter()
+                                .flatten()
+                                .any(|b| self.ends_in(b, child))
+                        }) {
                             return false;
                         }
                     }
-                    NodeKind::EarlyBlock(_) | NodeKind::LoopExpr { .. } => {}
+                    NodeKind::EarlyBlock(body) => {
+                        if !self.ends_in(*body, child) {
+                            return false;
+                        }
+                    }
+                    NodeKind::LoopExpr { .. } => return false,
                     NodeKind::Return { vals, .. } => {
                         let at = vals.iter().position(|&v| v == child).unwrap_or(vals.len());
                         return self.returned_target(
@@ -524,6 +538,20 @@ impl<'a> TypeCheck<'a> {
             self.returned_target(Some(spec), 0, 1, rets)
         } else {
             false
+        }
+    }
+
+    /// Whether `n` is `b` or the tail value `b` ends in.
+    fn ends_in(&self, b: NodeId, n: NodeId) -> bool {
+        let mut t = b;
+        loop {
+            if t == n {
+                return true;
+            }
+            match self.ast.tail_of(t) {
+                Some(x) => t = x,
+                None => return false,
+            }
         }
     }
 

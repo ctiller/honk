@@ -548,7 +548,11 @@ pub(super) fn arg_path(ast: &Ast, n: NodeId) -> Option<Vec<String>> {
             Some(p)
         }
         NodeKind::Index { obj, .. } => arg_path(ast, *obj),
-        NodeKind::Unary { expr, .. } => arg_path(ast, *expr),
+        // Only a borrow names its operand's storage: `-s.n` is a new value.
+        NodeKind::Unary {
+            op: crate::token::TType::BitAnd,
+            expr,
+        } => arg_path(ast, *expr),
         _ => None,
     }
 }

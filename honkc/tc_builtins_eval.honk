@@ -1,0 +1,447 @@
+// Type checking of the builtin calls (honk0 typecheck/builtins_eval.rs):
+// the entry point, and the builtins that are not array members.
+//
+// Conventions of this port: a Rust `&mut [NodeId]` args slice is the call's
+// List; an element the checker may rewrite (check_arg and friends take a
+// `&mut NodeId`) is read into a local, passed by reference, and stored
+// back by bi_arg / bi_value. An `Option<&mut Val>` argument is a `Val&`
+// plus a bool. A `&'static str` is a `const u8[:]`; a `String` is a symbol.
+namespace tc;
+import .core;
+import .demand.core;
+import .demand.tc;
+import .sym;
+import .map;
+import .maptags;
+import .list;
+import .builtins;
+import .tc;
+
+// The node's CallInfo pool id, made (as CallInfo::default()) if absent.
+fn bi_call_info(c: i64) -> i64 {
+    let ci = core::Core::nodes()[c].call_info;
+    if ci >= 0 { return ci; }
+    let d = core::CallInfo {
+        spec_: -1, dispatch: core::empty(), dispatch_arg: 0, builtin: 0,
+        fv_body: -1, default_init: -1, fv_params: core::empty(),
+        ret_types: core::empty(), fv_remap: core::empty(), fmt_specs: core::empty(),
+        fmt_contexts: core::empty(), first_default: 0, n_defaults: 0,
+        pool_check: false, qtype: -1, embedded_blob: core::none(),
+    };
+    core::Core::callinfos().push(d);
+    let id = core::Core::callinfos().len - 1;
+    core::Core::nodes()[c].call_info = id;
+    return id;
+}
+
+fn push_builtin_ret(c: i64, t: i64) {
+    let ci = bi_call_info(c);
+    core::Core::callinfos()[ci].ret_types = core::push(core::Core::callinfos()[ci].ret_types, t);
+}
+
+// check_arg on args[i], storing a rewritten node back.
+fn bi_arg(args: core::List, i: i64, expected: i64) -> core::Val {
+    var a = core::at(args, i);
+    let v = tc::check_arg(a, expected);
+    core::Core::kids()[args.first + i] = a;
+    return v;
+}
+
+// check_value(&mut args[i], expected, a, b, c), storing a rewritten node back.
+fn bi_value(args: core::List, i: i64, expected: i64, a1: bool, a2: bool, a3: bool) -> core::Val {
+    var a = core::at(args, i);
+    let v = tc::check_value(a, expected, a1, a2, a3);
+    core::Core::kids()[args.first + i] = a;
+    return v;
+}
+
+fn bi_bool_val() -> core::Val {
+    var v = core::val_default();
+    v.ty = core::Core::sc().bool_type;
+    return v;
+}
+
+fn bi_typed_val(t: i64) -> core::Val {
+    var v = core::val_default();
+    v.ty = t;
+    return v;
+}
+
+fn bi_i64_type() -> i64 {
+    return core::at(core::Core::sc().int_types, 3);
+}
+
+// The type's name, as text, in a message.
+fn bi_ts(t: i64) -> const u8[:] {
+    return core::text(tc::type_str(t));
+}
+
+fn bi_fail(c: i64, msg: const u8[:]) {
+    tc::error(c, core::intern(msg));
+}
+
+fn bi_name_of(sf: i64) -> const u8[:] {
+    return core::text(core::Core::functions()[sf].name);
+}
+
+fn check_builtin(c: i64, d: core::BuiltinDef, args: core::List, precv: core::Val&, has_precv: bool) -> core::Val {
+    let c_line = core::Core::nodes()[c].line;
+    var c_tyargs = core::empty();
+    var c_trailing = -1;
+    match core::Core::nodes()[c].kind {
+        Call k => { c_tyargs = k.tyargs; c_trailing = k.trailing; },
+        _ => {},
+    }
+    let ci0 = bi_call_info(c);
+    core::Core::callinfos()[ci0].builtin = core::kind_index(d.kind);
+    let nargs = core::len(args);
+    if c_trailing >= 0 {
+        tc::error(c, core::intern(f"{d.name} takes no function value"));
+    }
+    if (d.flags & core::BF_TYARGS) == 0 && core::len(c_tyargs) > 0 {
+        tc::error(c, core::intern(f"{d.name} takes no type arguments"));
+    }
+    if nargs < d.min_args || nargs > d.max_args {
+        var r: u8[>..] = [];
+        if d.min_args != d.max_args { format(r, f"-{d.max_args}"); }
+        tc::error(c, core::intern(f"{d.name} takes {d.min_args}{r} argument(s), {nargs} given"));
+    }
+    let k = d.kind;
+
+    if k == core::BuiltinKind.Print {
+        for i in 0..nargs { tc::check_printable(c, d.name, args, i, precv, false); }
+        return tc::void_val();
+    }
+    if k == core::BuiltinKind.Str {
+        for i in 0..nargs { tc::check_printable(c, d.name, args, i, precv, false); }
+        let t = tc::grow_u8_array(c_line);
+        push_builtin_ret(c, t);
+        var v = bi_typed_val(t);
+        core::val_set(v, tc::temp_root(), false, -1, false);
+        return v;
+    }
+    if k == core::BuiltinKind.Assert {
+        tc::check_cond(core::at(args, 0));
+        tc::narrow_cond(core::at(args, 0), true);
+        return tc::void_val();
+    }
+    if k == core::BuiltinKind.Abort || k == core::BuiltinKind.Exit || k == core::BuiltinKind.NativeStackOverflowAbort {
+        if k == core::BuiltinKind.Abort {
+            bi_arg(args, 0, tc::Tc::st().u8slice);
+        } else if k == core::BuiltinKind.Exit {
+            tc::check_int_any(core::at(args, 0));
+        }
+        // An abort written as a statement is assumed to resume
+        // (language §7.3); one in a value position types as needed.
+        let orig = clone::origin_of(c);
+        if !(k == core::BuiltinKind.Abort && core::map_has(core::TAG_ABORT_STMTS, orig, 0)) {
+            tc::Tc::st().reachable = false;
+        }
+        return tc::void_val();
+    }
+    if k == core::BuiltinKind.ThreadSpawn || k == core::BuiltinKind.ThreadSpawnContained {
+        return check_thread_spawn(c, d, args, c_line);
+    }
+    if k == core::BuiltinKind.ThreadWait {
+        tc::check_int_any(core::at(args, 0));
+        if nargs == 2 {
+            tc::check_byte_out(c, core::at(args, 1), "thread_wait(id, msg)");
+        }
+        return bi_bool_val();
+    }
+    if k == core::BuiltinKind.QPut {
+        let av = bi_value(args, 0, -1, false, false, false);
+        tc::no_untyped_empty_array(av, core::at(args, 0), d.name);
+        let av_ty = av.ty;
+        var bad = !tc::is_flat(av_ty);
+        match core::Core::types()[av_ty].kind {
+            Void => { bad = true; },
+            Fn f => { bad = true; },
+            _ => {},
+        }
+        if bad {
+            tc::error(c, core::intern(f"queue elements must be flat (§11.2), not {bi_ts(av_ty)}"));
+        }
+        if tc::holds_index_t(av_ty) { tc::thread_index_error(c, av_ty); }
+        return bi_bool_val();
+    }
+    if k == core::BuiltinKind.QGet || k == core::BuiltinKind.QPoll || k == core::BuiltinKind.QLimit {
+        return check_queue_op(c, d, args, c_tyargs, c_line);
+    }
+    if k == core::BuiltinKind.EmbedFile {
+        let blob = tc::embed_file(c, args);
+        let ci = bi_call_info(c);
+        core::Core::callinfos()[ci].embedded_blob = blob;
+        core::Core::callinfos()[ci].ret_types = core::push(core::Core::callinfos()[ci].ret_types, tc::Tc::st().cu8slice);
+        var v = bi_typed_val(tc::Tc::st().cu8slice);
+        core::val_set(v, -1, true, -1, false);
+        v.prov.writable = false;
+        return v;
+    }
+    if k == core::BuiltinKind.Copy {
+        let av = tc::check_v(core::at(args, 0), -1);
+        core::Core::nodes()[core::at(args, 0)].expr_type = av.ty;
+        var v = tc::decay_ref(av);
+        let vt = v.ty;
+        if tc::class_of(vt) == core::SizeClass.Root {
+            tc::error(c, core::intern("root owners cannot be copied; bind a reference instead"));
+        }
+        match core::Core::types()[vt].kind {
+            Slice s => { tc::error(c, core::intern("copy takes a value or a reference, not a slice")); },
+            _ => {},
+        }
+        if !av.lvalue && !core::type_is_plain_ref(core::Core::types()[av.ty]) {
+            tc::error(c, core::intern("copy of a temporary: the value is fresh already"));
+        }
+        tc::no_rel_ref_copy(core::at(args, 0), vt, 0, -1, -1);
+        v.lvalue = false;
+        if !v.holderset && tc::holds_plain_ref(vt) {
+            v.contents = tc::bounds(v.prov.roots);
+            v.holderfrom = tc::holder_source(v.prov.roots);
+            v.holderset = true;
+        }
+        let tr = tc::temp_root();
+        core::val_set(v, tr, true, -1, false);
+        v.prov.writable = false;
+        push_builtin_ret(c, vt);
+        return v;
+    }
+    if k == core::BuiltinKind.FromBytes {
+        return check_from_bytes(c, args, c_tyargs, c_line);
+    }
+    if k == core::BuiltinKind.Default {
+        return check_default(c, c_tyargs, c_line);
+    }
+    return tc::check_builtin_member(c, d, args, precv, has_precv);
+}
+
+fn check_thread_spawn(c: i64, d: core::BuiltinDef, args: core::List, c_line: core::Line) -> core::Val {
+    var wid_name = 0;
+    var wid_ns = 0;
+    var has_wid = false;
+    match core::Core::nodes()[core::at(args, 0)].kind {
+        Ident id => { wid_name = id.name; wid_ns = id.ns; has_wid = true; },
+        _ => {},
+    }
+    // The workers found go on the tc scratch pool.
+    let mark = tc::Tc::scratch().len;
+    var fvb_named = -1;
+    var fvb_exists = false;
+    if has_wid {
+        let wvd = tc::lookup_var(wid_name, wid_ns, -1);
+        let not_local = wvd < 0 || core::Core::vardefs()[wvd].is_global;
+        var tp = -1;
+        let hidden = tc::lookup_type_param(wid_name, tp) >= 0 || tp >= 0
+            || tc::has_local_fn(wid_name);
+        if not_local && !hidden {
+            let fns = core::lookup_functions(wid_name, wid_ns);
+            for i in 0..core::len(fns) {
+                let sf = core::at(fns, i);
+                if !core::Core::functions()[sf].is_nested { tc::Tc::scratch().push(sf); }
+            }
+        }
+        var fvb = -1;
+        if not_local && tc::lookup_type_param(wid_name, fvb) < 0 && fvb >= 0 {
+            fvb_exists = true;
+            fvb_named = core::Core::fnvalbinds()[fvb].named;
+            let set = core::Core::fnvalbinds()[fvb].set;
+            let nn = core::Core::fnvalbinds()[fvb].named;
+            for i in 0..core::len(set) + (if nn >= 0 { 1 } else { 0 }) {
+                let sf = if i < core::len(set) { core::at(set, i) } else { nn };
+                if core::Core::functions()[sf].is_nested { continue; }
+                var seen = false;
+                for j in mark..tc::Tc::scratch().len {
+                    if tc::Tc::scratch()[j] == sf { seen = true; }
+                }
+                if !seen { tc::Tc::scratch().push(sf); }
+            }
+        }
+    }
+    let nworkers = tc::Tc::scratch().len - mark;
+    if nworkers > 1 {
+        var which: u8[>..] = [];
+        for j in mark..tc::Tc::scratch().len {
+            let sf = tc::Tc::scratch()[j];
+            format(which, f"\n  candidate function {bi_name_of(sf)} at {core::text(tc::where_line(core::Core::functions()[sf].line))}");
+        }
+        tc::error(c, core::intern(f"ambiguous {d.name} of {core::text(wid_name)}: more than one function has that name (§11.2){which}"));
+    }
+    let wsf = if nworkers > 0 { tc::Tc::scratch()[mark] } else { -1 };
+    tc::Tc::trim_scratch(mark);
+    if wsf < 0 && fvb_exists {
+        var b: u8[>..] = [];
+        if fvb_named >= 0 {
+            format(b, f"{bi_name_of(fvb_named)}, which is not one");
+        } else {
+            b.append("a block");
+        }
+        tc::error(c, core::intern(f"{d.name}'s first argument names a worker: {core::text(wid_name)} is bound to {b}"));
+    }
+    if wsf < 0 {
+        tc::error(c, core::intern(f"{d.name}'s first argument names a worker"));
+    }
+    let a0 = core::at(args, 0);
+    core::Core::nodes()[a0].fnref = wsf;
+    core::Core::nodes()[a0].expr_type = tc::Tc::st().fntype;
+    let spec = tc::ensure_thread_spec(wsf, c_line, core::Core::nodes()[a0].line);
+    let spec_arg_types = core::Core::fnspecs()[spec].arg_types;
+    let nspec = core::len(spec_arg_types);
+    if core::len(args) != 1 + nspec {
+        tc::error(c, core::intern(f"{d.name}({bi_name_of(wsf)}, ...) takes {nspec} worker argument(s)"));
+    }
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = tc::dest_default();
+    for i in 0..nspec {
+        let spt = core::at(spec_arg_types, i);
+        if tc::holds_index_t(spt) { tc::thread_index_error(c, spt); }
+        bi_arg(args, 1 + i, spt);
+    }
+    tc::Tc::st().curdst = saved_dst;
+    let ci = bi_call_info(c);
+    core::Core::callinfos()[ci].spec_ = spec;
+    return bi_typed_val(bi_i64_type());
+}
+
+fn check_queue_op(c: i64, d: core::BuiltinDef, args: core::List, c_tyargs: core::List, c_line: core::Line) -> core::Val {
+    let k = d.kind;
+    let nargs = core::len(args);
+    if core::len(c_tyargs) != 1 {
+        var u: const u8[:] = "<T>(ms)";
+        if k == core::BuiltinKind.QLimit {
+            u = "<T>(n)";
+        } else if nargs == 0 {
+            u = "<T>()";
+        }
+        tc::error(c, core::intern(f"{d.name}{u} needs exactly one explicit type argument"));
+    }
+    let t = tc::subst(core::at(c_tyargs, 0));
+    tc::validate_type(t, c_line, ValidPos.Local);
+    if !tc::is_flat(t) {
+        tc::error(c, core::intern(f"queue elements must be flat (§11.2), not {bi_ts(t)}"));
+    }
+    if tc::holds_index_t(t) { tc::thread_index_error(c, t); }
+    if nargs > 0 { bi_arg(args, 0, bi_i64_type()); }
+    if k == core::BuiltinKind.QLimit {
+        let ci = bi_call_info(c);
+        core::Core::callinfos()[ci].qtype = t;
+        return tc::void_val();
+    }
+    push_builtin_ret(c, t);
+    var first = bi_typed_val(t);
+    let tr = tc::temp_root();
+    core::val_set(first, tr, false, -1, false);
+    tc::Tc::trim_lastcallrets(0);
+    tc::Tc::lastcallrets().push(first);
+    if k == core::BuiltinKind.QPoll || nargs > 0 {
+        push_builtin_ret(c, core::Core::sc().bool_type);
+        tc::Tc::lastcallrets().push(bi_bool_val());
+    }
+    return first;
+}
+
+fn check_from_bytes(c: i64, args: core::List, c_tyargs: core::List, c_line: core::Line) -> core::Val {
+    if core::len(c_tyargs) != 1 {
+        tc::error(c, core::intern("from_bytes<T[>..]>(bytes) needs exactly one explicit type argument"));
+    }
+    let t = tc::subst(core::at(c_tyargs, 0));
+    tc::validate_type(t, c_line, ValidPos.Local);
+    var ak = core::ArrayKind.Fixed;
+    var is_arr = false;
+    var el = 0;
+    match core::Core::types()[t].kind {
+        Array a => { ak = a.akind; is_arr = true; el = a.sub; },
+        _ => {},
+    }
+    if !is_arr || !(ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink || ak == core::ArrayKind.Var) {
+        tc::error(c, core::intern(f"from_bytes builds a resizable or variable array (T[>..], T[>..<], T[]), not {bi_ts(t)}"));
+    }
+    var why = 0;
+    if !tc::verifiable_elem(el, el, why) {
+        tc::error(c, core::intern(f"from_bytes<{bi_ts(t)}> has no verifier: {core::text(why)}"));
+    }
+    if ak == core::ArrayKind.GrowShrink && tc::holds_rel_ref(el) {
+        tc::error(c, core::intern(f"from_bytes<{bi_ts(t)}> cannot hold relative references: a shrink would free what they still name"));
+    }
+    bi_arg(args, 0, tc::Tc::st().u8slice);
+    push_builtin_ret(c, t);
+    push_builtin_ret(c, core::Core::sc().bool_type);
+    var first = bi_typed_val(t);
+    let tr = tc::temp_root();
+    core::val_set(first, tr, false, -1, false);
+    tc::Tc::trim_lastcallrets(0);
+    tc::Tc::lastcallrets().push(first);
+    tc::Tc::lastcallrets().push(bi_bool_val());
+    return first;
+}
+
+fn check_default(c: i64, c_tyargs: core::List, c_line: core::Line) -> core::Val {
+    if core::len(c_tyargs) != 1 {
+        tc::error(c, core::intern("default<T>() needs exactly one explicit type argument"));
+    }
+    let t = tc::subst(core::at(c_tyargs, 0));
+    tc::validate_type(t, c_line, ValidPos.Local);
+    let vt = tc::value_type(t);
+    if tc::class_of(vt) != core::SizeClass.Fixed {
+        tc::error(c, core::intern(f"default<T>() needs a fixed-size type, not {bi_ts(t)}"));
+    }
+    let has_def, why = tc::has_default(t);
+    if !has_def {
+        tc::error(c, core::intern(f"default<{bi_ts(t)}>() does not exist: {core::text(why)}"));
+    }
+    push_builtin_ret(c, vt);
+    var dinit = -1;
+    let ci0 = core::Core::nodes()[c].call_info;
+    if ci0 >= 0 { dinit = core::Core::callinfos()[ci0].default_init; }
+    if dinit < 0 {
+        var new_init = -1;
+        var is_adt = false;
+        var is_enum = false;
+        var fixed_sub = -1;
+        match core::Core::types()[t].kind {
+            Struct s => { is_adt = true; },
+            Enum e => { is_adt = true; is_enum = true; },
+            Variant vr => { is_adt = true; },
+            Array a => {
+                if a.akind == core::ArrayKind.Fixed && a.size > 0 { fixed_sub = a.sub; }
+            },
+            _ => {},
+        }
+        if is_adt {
+            let st = if is_enum { core::variant_type_of(t, 0, c_line) } else { t };
+            let sl = core::new_node(core::NodeKind.StructLit { ty: st, inits: core::empty(), default_all: true }, c_line);
+            core::Core::nodes()[sl].implicit = true;
+            new_init = sl;
+        } else if fixed_sub >= 0 {
+            new_init = tc::default_call(fixed_sub, c_line);
+        }
+        if new_init >= 0 {
+            let ci = bi_call_info(c);
+            core::Core::callinfos()[ci].default_init = new_init;
+        }
+        dinit = new_init;
+    }
+    if dinit >= 0 {
+        var exp = t;
+        match core::Core::types()[t].kind {
+            Array a => { exp = a.sub; },
+            _ => {},
+        }
+        var init = dinit;
+        var v = tc::check_value(init, exp, false, false, false);
+        let ci = bi_call_info(c);
+        core::Core::callinfos()[ci].default_init = init;
+        v.ty = t;
+        var is_arr = false;
+        match core::Core::types()[t].kind {
+            Array a => { is_arr = true; },
+            _ => {},
+        }
+        if is_arr { v = tc::temp_copy(v); }
+        return v;
+    }
+    var v = bi_typed_val(vt);
+    core::val_set(v, -1, true, -1, false);
+    v.prov.writable = true;
+    if !core::type_is_ref_or_slice(core::Core::types()[vt]) { v = tc::temp_copy(v); }
+    return v;
+}

@@ -25,6 +25,7 @@ pub mod optimize;
 pub mod packages;
 pub mod parser;
 pub mod resolve;
+pub mod resolve_alias;
 pub mod runner;
 pub mod runtime;
 pub mod spec_links;

@@ -1,3 +1,4 @@
+pub mod borrowed_pools;
 pub mod builtins_arr_pool;
 pub mod builtins_core;
 pub mod builtins_threads_bytes;
@@ -131,6 +132,8 @@ impl<'a> CodeGen<'a> {
             loopcons: Vec::new(),
             gnames: HashMap::new(),
             gstks: HashMap::new(),
+            gpoolrefs: HashMap::new(),
+            poolrestores: HashMap::new(),
             poolbases: Vec::new(),
             poolglobals: BTreeSet::new(),
             refalias: HashMap::new(),

@@ -1,0 +1,251 @@
+// Program loading (honk0 loader.rs parse_program_files): reads the root
+// file and, breadth by the import graph, every file it imports, parses each
+// with p0::parse_file, orders the globals by import order, and resolves
+// type names. The importing program must import the p0 files.
+namespace load;
+import os;
+import .core;
+import .demand.core;
+import .sym;
+import .list;
+import .map;
+import .maptags;
+import .load_path;
+import .load_packages;
+import .load_frontmatter;
+import .load_state;
+import .load_import;
+
+fn report_at(file_idx: i64, line: i64, col: i64, end_line: i64, end_col: i64, msg: i64) {
+    var d = core::diag_new(file_idx, line, col, msg);
+    if end_line > 0 {
+        d.end_line = end_line;
+        d.end_col = end_col;
+    }
+    core::report(d);
+}
+
+// Reports an import's error where honk0 does: a missing requirement or a
+// source mismatch of a package's file at the root's line.
+fn report_import_error(imp: core::Import, file_idx: i64, path_str: i64, err: i64) {
+    let et = core::text(err);
+    var rf = file_idx;
+    var line = imp.line.line;
+    var col = imp.line.col;
+    var el = imp.end.line;
+    var ec = imp.end.col;
+    if file_idx != 0 && contains_text(et, "needs the package") {
+        if contains_text(et, "declared from a different source") {
+            let di = core::map_get(core::TAG_LOAD_DECLARED, imp.path, 0);
+            if di >= 0 {
+                let dl = load::L::declared()[di].line;
+                rf = 0; line = dl; col = 1; el = dl; ec = 2;
+            }
+        } else {
+            let ia = core::map_get(core::TAG_LOAD_IMPORTEDAT, path_str, 0);
+            if ia >= 0 {
+                let a = load::L::importedat()[ia];
+                rf = a.importer; line = a.line.line; col = a.line.col; el = a.end.line; ec = a.end.col;
+            }
+        }
+    }
+    report_at(rf, line, col, el, ec, err);
+}
+
+fn cannot_open(path_str: i64) {
+    let msg = core::intern(f"cannot open file: {core::text(path_str)}");
+    let ia = core::map_get(core::TAG_LOAD_IMPORTEDAT, path_str, 0);
+    if ia >= 0 {
+        let a = load::L::importedat()[ia];
+        report_at(a.importer, a.line.line, a.line.col, a.end.line, a.end.col, msg);
+    } else {
+        core::report(core::diag_new(0, 1, 1, msg));
+    }
+}
+
+fn strip_dot_slash(t: const u8[:]) -> const u8[:] {
+    return if starts_with(t, "./") { t[2..] } else { t };
+}
+
+// Queues the .honk files beside a stdlib module's root file (honk0: a root
+// file of dir/mod/ that sits in a stdlib directory).
+fn queue_stdlib_siblings(root_path: i64, norm_root: i64) {
+    let parent, pok = parent_of(root_path);
+    guard pok else { return; }
+    let grand, gok = parent_of(parent);
+    guard gok else { return; }
+    var matched = false;
+    let b = strip_dot_slash(core::text(norm_path(grand)));
+    for k in 0..load::L::dirs().len {
+        if strip_dot_slash(core::text(norm_path(load::L::dirs()[k]))) == b { matched = true; }
+    }
+    guard matched else { return; }
+    var files: i64[>..] = [];
+    collect_honk_files_sorted(parent, files);
+    var i = files.len - 1;
+    while i >= 0 {
+        if loaded_insert(files[i]) { load::L::queue().push(QItem { path: files[i], pkg: 0 }); }
+        i--;
+    }
+    let mod_name = file_name_of(parent);
+    if mod_name.len > 0 {
+        let entry = norm_path(join(grand, f"{mod_name}.honk"));
+        if is_file(entry) && loaded_insert(entry) { load::L::queue().push(QItem { path: entry, pkg: 0 }); }
+    }
+}
+
+// Finds the prelude (effects §3.5) in the stdlib directories.
+fn find_prelude(root_path: i64, norm_root: i64) {
+    for k in 0..load::L::dirs().len {
+        let d = load::L::dirs()[k];
+        if is_file(join(d, "prelude.honk")) {
+            let dir_norm = norm_dir(d);
+            var prelude = core::intern(f"{core::text(dir_norm)}prelude.honk");
+            if clean_path(prelude) == clean_path(root_path) {
+                prelude = norm_root;
+            } else if loaded_insert(prelude) {
+                load::L::st().prelude_dir = dir_norm;
+            }
+            load::L::st().prelude = prelude;
+            return;
+        }
+    }
+}
+
+// Reads one file of the queue: parses it and queues what it imports.
+fn load_file(path_str: i64, pkg: i64, extras: u8[:][:]) {
+    var contents = 0;
+    if path_str == programs_source() {
+        let s = core::synthetic();
+        contents = if s >= 0 { s } else { 0 };
+    } else {
+        let c, ok = read_text(path_str);
+        if !ok { cannot_open(path_str); return; }
+        contents = c;
+    }
+    let fm, ferr = split_frontmatter(core::text(contents));
+    var body_offset = fm.body_offset;
+    if ferr != 0 {
+        report_at(core::sources_len(), 1, 1, 0, 0, core::intern(f"frontmatter error: {core::text(ferr)}"));
+        body_offset = 0;
+    }
+    let file_idx = core::sources_len();
+    if path_str == load::L::st().prelude { core::Core::sc().prelude_file = file_idx; }
+    core::sources_push(path_str, contents);
+    core::file_pkg_push(pkg);
+    core::map_set(core::TAG_LOAD_FILEOF, path_str, 0, file_idx);
+    load::L::importsof().push(core::empty());
+
+    let first_imp = core::Core::imports().len;
+    p0::parse_file(core::text(contents), file_idx, body_offset);
+    let last_imp = core::Core::imports().len;
+
+    for i in first_imp..last_imp {
+        let imp = core::Core::imports()[i];
+        let r = resolve_import(imp, file_idx, pkg, path_str);
+        if r.err == 0 {
+            for t in 0..core::len(r.targets) {
+                let target = core::at(r.targets, t);
+                load::L::importsof()[file_idx] = core::push(load::L::importsof()[file_idx], target);
+                if loaded_insert(target) {
+                    load::L::queue().push(QItem { path: target, pkg: r.pkg });
+                    load::L::importedat().push(ImpAt { importer: file_idx, line: imp.line, end: imp.end });
+                    core::map_set(core::TAG_LOAD_IMPORTEDAT, target, 0, load::L::importedat().len - 1);
+                }
+            }
+        } else {
+            report_import_error(imp, file_idx, path_str, r.err);
+            if r.pkg_name != 0 && !core::map_has(core::TAG_LOAD_DECLARED, r.pkg_name, 0) {
+                core::map_set(core::TAG_LOAD_FAILEDPKGS, r.pkg_name, 0, 1);
+            }
+        }
+    }
+    if file_idx == 0 {
+        var i = extras.len - 1;
+        while i >= 0 {
+            let np = norm_path(core::intern(extras[i]));
+            if loaded_insert(np) { load::L::queue().push(QItem { path: np, pkg: 0 }); }
+            i--;
+        }
+    }
+}
+
+// Depth-first post-order of the files by import: rank[f] (honk0's visit).
+fn visit(f: i64, next: i64&) {
+    if load::L::vstate()[f] != 0 { return; }
+    load::L::vstate()[f] = 1;
+    let imps = load::L::importsof()[f];
+    for k in 0..core::len(imps) {
+        let t = core::map_get(core::TAG_LOAD_FILEOF, core::at(imps, k), 0);
+        if t >= 0 { visit(t, next); }
+    }
+    load::L::vstate()[f] = 2;
+    load::L::rank()[f] = next;
+    next++;
+}
+
+// Orders the globals by the rank of their file, keeping the order within a
+// file (honk0's stable sort_by_key), by counting.
+fn sort_globals(n_files: i64) {
+    let n = core::globals_len();
+    var key: i64[>..] = [];
+    var count: i64[>..] = [];
+    count.resize(n_files + 1, 0);
+    for i in 0..n {
+        let f = core::Core::nodes()[core::globals_at(i)].line.file_idx;
+        let r = if f >= 0 && f < n_files { load::L::rank()[f] } else { 0 };
+        key.push(r);
+        count[r + 1] += 1;
+    }
+    for r in 0..n_files { count[r + 1] += count[r]; }
+    var out: i64[>..] = [];
+    out.resize(n, 0);
+    for i in 0..n {
+        out[count[key[i]]] = core::globals_at(i);
+        count[key[i]] += 1;
+    }
+    for i in 0..n { core::vec_set(core::V_GLOBALS, i, out[i]); }
+}
+
+fn run(root_path: i64, extras: u8[:][:], stdlib: const u8[:]) -> bool {
+    stdlib_dirs(stdlib, load::L::dirs());
+    let norm_root = norm_path(root_path);
+    load::L::st().norm_root = norm_root;
+    load::L::st().root_dir = dir_of(norm_root);
+    var stem = core::intern(stem_of(file_name_of(root_path)));
+    if stem == 0 { stem = core::intern("main"); }
+    core::Core::packages().push(package_new(stem, load::L::st().root_dir, false));
+    loaded_insert(norm_root);
+    queue_stdlib_siblings(root_path, norm_root);
+    find_prelude(root_path, norm_root);
+    load::L::queue().push(QItem { path: norm_root, pkg: 0 });
+
+    loop {
+        let item, more = next_file();
+        if !more { break; }
+        load_file(item.path, item.pkg, extras);
+    }
+
+    let n = core::sources_len();
+    load::L::rank().resize(n, 0);
+    load::L::vstate().resize(n, 0);
+    var next = 0;
+    for i in 0..n { visit(i, next); }
+    sort_globals(n);
+
+    if core::error_count() == 0 { resolve::resolve_type_names(); }
+    return core::error_count() == 0;
+}
+
+// honk0's parse_program_files: loads the program whose root file is
+// root_path and whose other modules include extras (the files of one
+// command line, read in that order right after the root, before any
+// import). stdlib is the --stdlib directory, "" if none (see
+// load_path.honk's stdlib_dirs for the rest of the search). Needs
+// core::Core installed; true if no error was reported.
+fn parse_program(root_path: const u8[:], extras: u8[:][:], stdlib: const u8[:]) -> bool {
+    let root = core::intern(root_path);
+    return with load::Own(load::State {}, load::LScalars { norm_root: 0, root_dir: 0, prelude: 0, prelude_dir: -1 }) {
+        run(root, extras, stdlib)
+    };
+}

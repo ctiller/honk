@@ -1,0 +1,130 @@
+// Port of honk0 crates/honk0/src/codegen/rz_adt_copy.rs: an explicit copy of
+// a resizable ADT or variant (language §4.1, §3.5): a fresh value with
+// storage of its own. A `&str` of generated code is a Str.
+namespace cg;
+import .core;
+import .demand.core;
+import .cg;
+import .demand.cg;
+import .list;
+import .map;
+import .maptags;
+import .sym;
+import .core_ast;
+import .core_ast_decls;
+import .core_ast_ints;
+import .core_ast_names;
+import .core_ast_vec;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+import .cg_types_ct_size;
+
+// The first tail element of the resizable image at `base` (a `uint8_t *`)
+// and the tail's element type (-1 when the tail is not an array honk0 lays
+// out, the Str is then 0).
+fn rz_tail_at(ty: i64, base: i64) -> i64, i64 {
+    var fields = core::empty();
+    var ftypes = core::empty();
+    match core::Core::types()[ty].kind {
+        Array a => { return base, a.sub; },
+        Struct s => {
+            let sinst = si(ty);
+            fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+            ftypes = core::Core::structinsts()[sinst].ftypes;
+        },
+        Variant v => {
+            if v.variant < 0 { return 0, -1; }
+            let ei = ei_var(ty);
+            let en = core::Core::enuminsts()[ei].en;
+            fields = core::Core::variants()[ty_variant(en, v.variant)].fields;
+            ftypes = core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, v.variant));
+        },
+        _ => { return 0, -1; },
+    }
+    let last = core::last_real_field(fields);
+    if last < 0 { return 0, -1; }
+    let last_t = core::at(ftypes, last);
+    if last_t < 0 { return 0, -1; }
+    let atp = field_ptr(base, fields, ftypes, last);
+    return rz_tail_at(last_t, atp);
+}
+
+// Copies the resizable value at `src` (whose tail has `len` elements) onto
+// `stk`: its prefix bytes, then its tail's elements.
+fn emit_rz_image_copy(ty: i64, src: i64, len: i64, stk: i64, ln: core::Line) {
+    let b = t();
+    l(f"uint8_t *{str_text(b)} = (uint8_t *)({str_text(src)});");
+    let tail, elem = rz_tail_at(ty, b);
+    if elem < 0 { fail(ln, "copying this resizable value is unsupported"); }
+    let e = t();
+    let pre = t();
+    let tp = top(stk);
+    l(f"uint8_t *{str_text(e)} = {str_text(tail)};\nint64_t {str_text(pre)} = (int64_t)({str_text(e)} - {str_text(b)});\nGS_MEMCPY({str_text(tp)}, {str_text(b)}, (size_t){str_text(pre)});");
+    bump(stk, pre);
+    emit_copy_elems(stk, elem, e, len);
+}
+
+// Copies resizable enum `src` (its bytes, and its tail's length `src_len`)
+// onto `stk`, setting `lenlv`.
+fn emit_rz_enum_copy(et: i64, src: i64, src_len: i64, stk: i64, lenlv: i64, ln: core::Line) {
+    var en: i64 = -1;
+    match core::Core::types()[et].kind {
+        Enum e => { en = e.en; },
+        _ => { abort("a resizable enum copy of a non-enum"); },
+    }
+    let ei = ei_of(et);
+    let ts = tag_size(en);
+    let tag_ct = int_ct(tag_store(en), false);
+    let nvars = core::len(core::Core::enums()[en].variants);
+    let len = t();
+    l(f"int64_t {str_text(len)} = {str_text(src_len)};");
+    l(f"switch (*({str_text(tag_ct)} *)({str_text(src)})) {{");
+    for vi in 0..nvars {
+        let vt = variant_type(et, vi);
+        let tc = tag_const(ei, vi);
+        l(f"case {str_text(tc)}: {{");
+        cg::Cg::st().ind = cg::Cg::st().ind + 1;
+        let tp = top(stk);
+        l(f"GS_MEMCPY({str_text(tp)}, {str_text(src)}, {ts});");
+        bump(stk, str_of(f"{ts}"));
+        let payload = str_of(f"(({str_text(src)}) + {ts})");
+        if is_resz(vt) {
+            emit_rz_image_copy(vt, payload, len, stk, ln);
+        } else {
+            var sz: i64 = 0;
+            if is_fix(vt) { sz = str_of(f"{variant_layout(ei, vi).size}"); } else { sz = size_x(vt, payload); }
+            let tp2 = top(stk);
+            l(f"GS_MEMCPY({str_text(tp2)}, {str_text(payload)}, (size_t)({str_text(sz)}));");
+            bump(stk, sz);
+        }
+        l("break;");
+        cg::Cg::st().ind = cg::Cg::st().ind - 1;
+        l("}");
+    }
+    l("}");
+    l(f"{str_text(lenlv)} = {str_text(len)};");
+}
+
+// A resizable scrutinee's bytes and its tail's length.
+fn rz_scrutinee(sn: i64, et: i64) -> i64, i64 {
+    var lv = gen_loc(sn);
+    deref_if_ref(lv);
+    let len = rz_len_lv(et, lv.hdr);
+    let tv = t();
+    l(f"uint8_t *{str_text(tv)} = (uint8_t *)({str_text(lv.s)});");
+    return tv, len;
+}
+
+// A by-value variant parameter of a resizable scrutinee `p`, bound as a
+// match binder is: a header over the payload in place (§8.2, §3.5). The
+// header's and the stack's names.
+fn rz_payload_arg(p: i64, ts: i64, len: i64) -> i64, i64 {
+    emit_core_types();
+    let stk = alloc_stk(false);
+    let h = t();
+    l(f"gs_rhdr {str_text(h)} = {{ ({str_text(p)} + {ts}), {str_text(len)} }};");
+    return h, stk;
+}

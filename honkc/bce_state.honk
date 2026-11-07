@@ -1,0 +1,441 @@
+// Port of honk0 crates/honk0/src/bce/state.rs: the impl blocks (Gens, Effects)
+// and Bce::new, plus the storage conventions of the Bce struct's fields.
+//
+// Conventions (read with honkc/bce.honk, honkc/bce_sets.honk, maptags.honk):
+// - A BTreeSet/BTreeMap/HashSet/HashMap field is an owner of the ordered
+//   collections of bce_sets.honk: `bce::om_has(core::TAG_BCE_ADDROF, v)`,
+//   `om_add`, `om_set`, `om_get` (-1 absent), `om_del`, `om_clear`,
+//   `om_sorted` (a List of the keys ascending: honk0 iterates these in order).
+//   A map whose value is a record keeps the record in a Bc pool and the
+//   pool index as value (the TAG_BCE_* comments name the pool). A set that
+//   is a value (Effects.params, the *sum sets) is an `om_new()` owner.
+// - Flow.facts is a List of ids into Bc::facts() (a Fact record per id),
+//   Flow.lins a List of ids into Bc::lins(), Flow.le_stated a List of i32,
+//   each Gens.gens a List of core::Core::pairs() ids (a = id, b = g).
+//   Lists are immutable; `ids_push` appends to the end in place when the list
+//   ends the shared pool (an older copy of the handle stays valid).
+// - Base, Term, Fact, Lin compare with base_eq, term_eq, fact_eq, lin_eq;
+//   base_lt orders Bases as honk0's derived Ord does.
+// - Option<VarDefId> and the like are -1 for None; Option<Effects> is a pool
+//   id (Bc::effect_v()) or -1.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .bce_sets;
+
+let INF: i64 = 9223372036854775807;
+let I64_MIN_: i64 = -9223372036854775807 - 1;
+let LEN_MAX: i64 = 1 << 48;
+let OFF_CAP: i64 = 1 << 32;
+let CCAP: i64 = 1 << 60;
+let MAX_FACTS: i64 = 200;
+
+// ---- Base, Term, Fact, Lin ----
+
+fn base_eq(a: Base, b: Base) -> bool {
+    return a.kind == b.kind && a.id == b.id && a.g == b.g;
+}
+
+fn kind_num(k: BaseKind) -> i64 {
+    match k {
+        Zero => { return 0; },
+        Var => { return 1; },
+        Len => { return 2; },
+        Tmp => { return 3; },
+    }
+}
+
+// Base < Base: kind, then id, then g.
+fn base_lt(a: Base, b: Base) -> bool {
+    let ka = kind_num(a.kind);
+    let kb = kind_num(b.kind);
+    if ka != kb { return ka < kb; }
+    if a.id != b.id { return a.id < b.id; }
+    return a.g < b.g;
+}
+
+fn term_eq(a: Term, b: Term) -> bool {
+    return a.ok == b.ok && base_eq(a.b, b.b) && a.off == b.off;
+}
+
+fn fact_eq(a: Fact, b: Fact) -> bool {
+    return base_eq(a.l, b.l) && base_eq(a.r, b.r) && a.c == b.c;
+}
+
+fn lin_eq(a: Lin, b: Lin) -> bool {
+    return a.tmp == b.tmp && term_eq(a.x, b.x) && a.m == b.m && a.quot == b.quot && a.exact == b.exact;
+}
+
+fn base_default() -> Base { return Base { kind: BaseKind.Zero, id: 0, g: 0 }; }
+fn term_default() -> Term { return Term { ok: false, b: base_default(), off: 0 }; }
+fn ival_default() -> Ival { return Ival { ok: false, lo: 0, hi: 0 }; }
+fn lin_default() -> Lin { return Lin { tmp: 0, x: term_default(), m: 0, quot: false, exact: false }; }
+fn phi_default() -> Phi { return Phi { p: base_default(), ta: term_default(), tb: term_default() }; }
+fn target_default() -> Target { return Target { kind: TargetKind.Opaque, v: -1 }; }
+fn chain_default() -> Chain { return Chain { kind: ChainKind.Fail, root: -1, any_cross: false, root_only_cross: false }; }
+
+fn ok_term(b: Base, off: i64) -> Term { return Term { ok: true, b: b, off: off }; }
+fn ok_ival(lo: i64, hi: i64) -> Ival { return Ival { ok: true, lo: lo, hi: hi }; }
+
+// Pool ids of records: Bc::facts() / Bc::lins().
+fn fact_new(f: Fact) -> i64 {
+    bce::Bc::facts().push(f);
+    return bce::Bc::facts().len - 1;
+}
+fn fact_at(l: core::List, i: i64) -> Fact { return bce::Bc::facts()[core::at(l, i)]; }
+fn lin_new(x: Lin) -> i64 {
+    bce::Bc::lins().push(x);
+    return bce::Bc::lins().len - 1;
+}
+fn lin_at(l: core::List, i: i64) -> Lin { return bce::Bc::lins()[core::at(l, i)]; }
+
+// l with x appended. If l is the last run in the shared id pool the new
+// element goes after it in place; otherwise l is copied first.
+fn ids_push(l: core::List, x: i64) -> core::List {
+    let n = core::len(l);
+    if n > 0 && l.first + n == core::Core::kids().len {
+        core::Core::kids().push(x);
+        return core::List { first: l.first, n: n + 1 };
+    }
+    return core::push(l, x);
+}
+
+// l without element i.
+fn ids_remove(l: core::List, i: i64) -> core::List {
+    let first = core::Core::kids().len;
+    for j in 0..core::len(l) {
+        if j != i { core::Core::kids().push(core::at(l, j)); }
+    }
+    return core::List { first: first, n: core::len(l) - 1 };
+}
+
+// ---- Gens (state.rs impl Gens) ----
+
+fn gen_pair_a(l: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(l, i)].a; }
+fn gen_pair_b(l: core::List, i: i64) -> i64 { return core::Core::pairs()[core::at(l, i)].b; }
+
+// partition_point(|g| g.id < id)
+fn gens_at(g: Gens, id: i64) -> i64 {
+    var lo = 0;
+    var hi = core::len(g.gens);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if gen_pair_a(g.gens, mid) < id { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn gens_get(g: Gens, id: i64) -> i64 {
+    let i = gens_at(g, id);
+    if i < core::len(g.gens) && gen_pair_a(g.gens, i) == id { return gen_pair_b(g.gens, i); }
+    return 0;
+}
+
+// Gens::set, as a new value.
+fn gens_with(g: Gens, id: i64, gv: i64) -> Gens {
+    let i = gens_at(g, id);
+    let n = core::len(g.gens);
+    core::Core::pairs().push(core::Pair { a: id, b: gv });
+    let p = core::Core::pairs().len - 1;
+    let first = core::Core::kids().len;
+    if i < n && gen_pair_a(g.gens, i) == id {
+        for j in 0..n { core::Core::kids().push(if j == i { p } else { core::at(g.gens, j) }); }
+        return Gens { gens: core::List { first: first, n: n } };
+    }
+    for j in 0..n {
+        if j == i { core::Core::kids().push(p); }
+        core::Core::kids().push(core::at(g.gens, j));
+    }
+    if i >= n { core::Core::kids().push(p); }
+    return Gens { gens: core::List { first: first, n: n + 1 } };
+}
+
+// Gens::max: the merge of two sorted runs, taking the larger g for a shared id.
+fn gens_max(a: Gens, b: Gens) -> Gens {
+    let na = core::len(a.gens);
+    let nb = core::len(b.gens);
+    let first = core::Core::kids().len;
+    var cnt = 0;
+    var i = 0;
+    var j = 0;
+    while i < na || j < nb {
+        let ai = if i < na { gen_pair_a(a.gens, i) } else { INF };
+        let bj = if j < nb { gen_pair_a(b.gens, j) } else { INF };
+        if ai < bj {
+            core::Core::kids().push(core::at(a.gens, i));
+            i++;
+        } else if bj < ai {
+            core::Core::kids().push(core::at(b.gens, j));
+            j++;
+        } else {
+            let ga = gen_pair_b(a.gens, i);
+            let gb = gen_pair_b(b.gens, j);
+            core::Core::pairs().push(core::Pair { a: ai, b: if ga > gb { ga } else { gb } });
+            core::Core::kids().push(core::Core::pairs().len - 1);
+            i++;
+            j++;
+        }
+        cnt++;
+    }
+    return Gens { gens: core::List { first: first, n: cnt } };
+}
+
+fn gens_default() -> Gens { return Gens { gens: core::empty() }; }
+
+fn flow_default() -> Flow {
+    return Flow { facts: core::empty(), vgen: gens_default(), pgen: gens_default(), lins: core::empty(), le_stated: core::empty() };
+}
+
+// ---- Records with Default impls ----
+
+fn cand_default() -> Cand {
+    return Cand { ge0: true, wrap_free: true, set_dec: true, set_inc: true, le: core::empty(), decl_seen: false };
+}
+
+fn wkinds_default() -> WKinds { return WKinds { inc: false, dec: false, setw: false }; }
+
+fn sites_default() -> Sites { return Sites { seen: 0, viable: true, c: core::empty() }; }
+
+fn iface_default() -> Iface { return Iface { bases: core::empty() }; }
+
+// Effects::default(): four fresh empty sets.
+fn effects_default() -> Effects {
+    return Effects { params: om_new(), int_params: om_new(), vars: om_new(), int_vars: om_new(), opaque: false, int_opaque: false };
+}
+
+// A copy of e with its own sets (Effects::clone).
+fn effects_clone(e: Effects) -> Effects {
+    return Effects {
+        params: om_clone(e.params),
+        int_params: om_clone(e.int_params),
+        vars: om_clone(e.vars),
+        int_vars: om_clone(e.int_vars),
+        opaque: e.opaque,
+        int_opaque: e.int_opaque,
+    };
+}
+
+// Effects::merge(&mut self, o): self's sets take o's members.
+fn effects_merge(e: Effects&, o: Effects) {
+    om_extend(e.params, o.params);
+    om_extend(e.int_params, o.int_params);
+    om_extend(e.vars, o.vars);
+    om_extend(e.int_vars, o.int_vars);
+    e.opaque = e.opaque || o.opaque;
+    e.int_opaque = e.int_opaque || o.int_opaque;
+}
+
+// Effects PartialEq.
+fn effects_eq(a: Effects, b: Effects) -> bool {
+    return om_eq(a.params, b.params) && om_eq(a.int_params, b.int_params)
+        && om_eq(a.vars, b.vars) && om_eq(a.int_vars, b.int_vars)
+        && a.opaque == b.opaque && a.int_opaque == b.int_opaque;
+}
+
+// ---- Map fields with composite or record values ----
+
+// line_out: BTreeMap<(usize, usize), (i32, i32)>; entry(..).or_insert((0, 0)).
+fn line_out_has(a: i64, b: i64) -> bool { return core::map_has(core::TAG_BCE_LINE_OUT_A, a, b); }
+fn line_out_get(a: i64, b: i64) -> i64, i64 {
+    if !line_out_has(a, b) { return 0, 0; }
+    return core::map_get(core::TAG_BCE_LINE_OUT_A, a, b), core::map_get(core::TAG_BCE_LINE_OUT_B, a, b);
+}
+fn line_out_set(a: i64, b: i64, x: i64, y: i64) {
+    core::map_set(core::TAG_BCE_LINE_OUT_A, a, b, x);
+    core::map_set(core::TAG_BCE_LINE_OUT_B, a, b, y);
+}
+
+// tmp_ival: HashMap<i32, (i64, i64)>
+fn tmp_ival_has(id: i64) -> bool { return core::map_has(core::TAG_BCE_TMP_LO, id, 0); }
+fn tmp_ival_get(id: i64) -> i64, i64 {
+    return core::map_get(core::TAG_BCE_TMP_LO, id, 0), core::map_get(core::TAG_BCE_TMP_HI, id, 0);
+}
+fn tmp_ival_set(id: i64, lo: i64, hi: i64) {
+    core::map_set(core::TAG_BCE_TMP_LO, id, 0, lo);
+    core::map_set(core::TAG_BCE_TMP_HI, id, 0, hi);
+}
+
+// tmp_len: BTreeMap<i32, (i32, i32)>, cleared by index_places.
+fn tmp_len_has(id: i64) -> bool { return om_has(core::TAG_BCE_TMP_LEN_A, id); }
+fn tmp_len_get(id: i64) -> i64, i64 {
+    return om_get(core::TAG_BCE_TMP_LEN_A, id), om_get(core::TAG_BCE_TMP_LEN_B, id);
+}
+fn tmp_len_set(id: i64, a: i64, b: i64) {
+    om_set(core::TAG_BCE_TMP_LEN_A, id, a);
+    om_set(core::TAG_BCE_TMP_LEN_B, id, b);
+}
+fn tmp_len_clear() {
+    om_clear(core::TAG_BCE_TMP_LEN_A);
+    om_clear(core::TAG_BCE_TMP_LEN_B);
+}
+
+// A place's path as a node of a trie (children by element), so that
+// (root, path) is a two-integer key. Node 0 is the empty path.
+fn path_node(path: core::List) -> i64 {
+    var node = 0;
+    for i in 0..core::len(path) {
+        let e = core::at(path, i);
+        let c = core::map_get(core::TAG_BCE_TRIE, node, e);
+        if c >= 0 {
+            node = c;
+        } else {
+            bce::Bc::st().trie_seq += 1;
+            core::map_set(core::TAG_BCE_TRIE, node, e, bce::Bc::st().trie_seq);
+            node = bce::Bc::st().trie_seq;
+        }
+    }
+    return node;
+}
+
+// place_ids: BTreeMap<(VarDefId, Vec<i32>), i32>; cleared by an epoch in the key.
+fn place_ids_epoch() -> i64 {
+    let e = core::map_get(core::TAG_BCE_PLACE_IDS, -1, -1);
+    return if e < 0 { 0 } else { e };
+}
+fn place_ids_key(root: i64) -> i64 { return place_ids_epoch() * 4294967296 + root; }
+// The place id of (root, path), or -1.
+fn place_ids_get(root: i64, path: core::List) -> i64 {
+    return core::map_get(core::TAG_BCE_PLACE_IDS, place_ids_key(root), path_node(path));
+}
+fn place_ids_insert(root: i64, path: core::List, id: i64) {
+    core::map_set(core::TAG_BCE_PLACE_IDS, place_ids_key(root), path_node(path), id);
+}
+fn place_ids_clear() {
+    core::map_set(core::TAG_BCE_PLACE_IDS, -1, -1, place_ids_epoch() + 1);
+}
+
+// var_id: HashMap<VarDefId, i32>; -1 when absent.
+fn var_id_get(v: i64) -> i64 { return core::map_get(core::TAG_BCE_VAR_ID, v, 0); }
+
+// A list of Pair ids as a value in a map: (i32, i64) pairs, built by pair_new.
+fn pair_new(a: i64, b: i64) -> i64 {
+    core::Core::pairs().push(core::Pair { a: a, b: b });
+    return core::Core::pairs().len - 1;
+}
+fn pair_a(p: i64) -> i64 { return core::Core::pairs()[p].a; }
+fn pair_b(p: i64) -> i64 { return core::Core::pairs()[p].b; }
+
+// A Vec stored as a map value: a Pair id of the List (core::list_pair); -1 absent.
+fn map_list_get(tag: i64, k: i64) -> core::List {
+    let p = om_get(tag, k);
+    if p < 0 { return core::empty(); }
+    return core::pair_list(p);
+}
+fn map_list_set(tag: i64, k: i64, l: core::List) { om_set(tag, k, core::list_pair(l)); }
+
+// ---- Record values (pool index in the map) ----
+
+// cands.entry(v).or_default(): the pool index.
+fn cand_entry(v: i64) -> i64 {
+    let i = om_get(core::TAG_BCE_CANDS, v);
+    if i >= 0 { return i; }
+    bce::Bc::cand_v().push(cand_default());
+    om_set(core::TAG_BCE_CANDS, v, bce::Bc::cand_v().len - 1);
+    return bce::Bc::cand_v().len - 1;
+}
+
+fn wkinds_entry(v: i64) -> i64 {
+    let i = om_get(core::TAG_BCE_WKINDS, v);
+    if i >= 0 { return i; }
+    bce::Bc::wkind_v().push(wkinds_default());
+    om_set(core::TAG_BCE_WKINDS, v, bce::Bc::wkind_v().len - 1);
+    return bce::Bc::wkind_v().len - 1;
+}
+
+fn sites_entry(sp: i64) -> i64 {
+    let i = om_get(core::TAG_BCE_SITES, sp);
+    if i >= 0 { return i; }
+    bce::Bc::site_v().push(sites_default());
+    om_set(core::TAG_BCE_SITES, sp, bce::Bc::site_v().len - 1);
+    return bce::Bc::site_v().len - 1;
+}
+
+// effects.insert(sp, e) / effects.get(&sp): the Effects record is stored by value in the pool.
+fn effects_insert(sp: i64, e: Effects) {
+    bce::Bc::effect_v().push(e);
+    om_set(core::TAG_BCE_EFFECTS, sp, bce::Bc::effect_v().len - 1);
+}
+// The stored Effects of sp (its sets are shared with the store; clone before changing), and whether there is one.
+fn effects_lookup(sp: i64) -> Effects, bool {
+    let i = om_get(core::TAG_BCE_EFFECTS, sp);
+    if i < 0 { return effects_default(), false; }
+    return bce::Bc::effect_v()[i], true;
+}
+
+fn ifaces_insert(sp: i64, f: Iface) {
+    bce::Bc::iface_v().push(f);
+    om_set(core::TAG_BCE_IFACES, sp, bce::Bc::iface_v().len - 1);
+}
+fn ifaces_lookup(sp: i64) -> Iface, bool {
+    let i = om_get(core::TAG_BCE_IFACES, sp);
+    if i < 0 { return iface_default(), false; }
+    return bce::Bc::iface_v()[i], true;
+}
+
+fn alias_ult_insert(v: i64, kind: UltKind, root: i64) {
+    bce::Bc::alias_v().push(AliasUlt { kind: kind, v: root });
+    om_set(core::TAG_BCE_ALIAS_ULT, v, bce::Bc::alias_v().len - 1);
+}
+fn alias_ult_lookup(v: i64) -> AliasUlt, bool {
+    let i = om_get(core::TAG_BCE_ALIAS_ULT, v);
+    if i < 0 { return AliasUlt { kind: UltKind.Opaque, v: -1 }, false; }
+    return bce::Bc::alias_v()[i], true;
+}
+
+fn derived_insert(n: i64, t: Term, i: i64) {
+    // A new record every time: a clone of the map (probe_right) shares the old ones.
+    bce::Bc::derived_v().push(DerivedV { t: t, i: i });
+    om_set(core::TAG_BCE_DERIVED, n, bce::Bc::derived_v().len - 1);
+}
+fn derived_lookup(n: i64) -> DerivedV, bool {
+    let i = om_get(core::TAG_BCE_DERIVED, n);
+    if i < 0 { return DerivedV { t: term_default(), i: 0 }, false; }
+    return bce::Bc::derived_v()[i], true;
+}
+
+// ---- Bce::new ----
+
+// The fields of Bce::new that are not pools or maps (the pools and maps start empty).
+fn bcscalars_new() -> BcScalars {
+    var s = default<BcScalars>();
+    s.flow = flow_default();
+    s.eff_sum = -1;
+    s.mode = Mode.Judge;
+    s.ksum = -1;
+    s.shsum = -1;
+    s.rbsum = -1;
+    s.vksum = -1;
+    s.fresh_vars = -1;
+    return s;
+}
+
+// walks_driver.rs's `clear_fields!`: places place_ids addrof int_vars wdecl wbad wkinds
+// rel_pids derived effectful_terms cands ge0 le_len rebound mono own_vars class_params
+// own_classes inl_locals alias_ult are emptied.
+fn clear_fields() {
+    bce::Bc::trim_places(0);
+    place_ids_clear();
+    om_clear(core::TAG_BCE_ADDROF);
+    om_clear(core::TAG_BCE_INT_VARS);
+    om_clear(core::TAG_BCE_WDECL);
+    om_clear(core::TAG_BCE_WBAD);
+    om_clear(core::TAG_BCE_WKINDS);
+    om_clear(core::TAG_BCE_REL_PIDS);
+    om_clear(core::TAG_BCE_DERIVED);
+    om_clear(core::TAG_BCE_EFFECTFUL_TERMS);
+    om_clear(core::TAG_BCE_CANDS);
+    om_clear(core::TAG_BCE_GE0);
+    om_clear(core::TAG_BCE_LE_LEN);
+    om_clear(core::TAG_BCE_REBOUND);
+    om_clear(core::TAG_BCE_MONO);
+    om_clear(core::TAG_BCE_OWN_VARS);
+    om_clear(core::TAG_BCE_CLASS_PARAMS);
+    om_clear(core::TAG_BCE_OWN_CLASSES);
+    bce::Bc::trim_inl_locals(0);
+    om_clear(core::TAG_BCE_ALIAS_ULT);
+}

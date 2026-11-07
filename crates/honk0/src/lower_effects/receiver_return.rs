@@ -6,7 +6,7 @@
 use crate::ast::*;
 use crate::clone::children;
 
-fn ident(ast: &mut Ast, name: &str, line: crate::diag::Line) -> NodeId {
+pub fn ident(ast: &mut Ast, name: &str, line: crate::diag::Line) -> NodeId {
     ast.new_node(
         NodeKind::Ident {
             name: name.to_string(),
@@ -54,6 +54,15 @@ fn var_decl(
     )
 }
 
+/// `let name = init;`
+pub fn let_decl(ast: &mut Ast, name: &str, init: NodeId, line: crate::diag::Line) -> NodeId {
+    let d = var_decl(ast, name, None, init, line);
+    if let NodeKind::VarDecl { is_var, .. } = &mut ast.nodes[d].kind {
+        *is_var = false;
+    }
+    d
+}
+
 fn assign(ast: &mut Ast, name: &str, rhs: NodeId, line: crate::diag::Line) -> NodeId {
     let lhs = ident(ast, name, line);
     ast.new_node(
@@ -72,7 +81,7 @@ fn assign(ast: &mut Ast, name: &str, rhs: NodeId, line: crate::diag::Line) -> No
 pub struct Escape {
     pub flag: String,
     pub values: Vec<String>,
-    pub copy_ret: Option<TypeId>,
+    pub copy_ret: Vec<TypeId>,
 }
 
 /// Rewrites each `return v` in `n` (not in nested functions or blocks) to
@@ -127,8 +136,9 @@ pub fn rewrite_returns(ast: &mut Ast, n: NodeId, e: &Escape) {
     stmts.push(assign(ast, &e.flag, t, line));
     let leave_vals = e
         .copy_ret
-        .map(|r| vec![default_of(ast, r, line)])
-        .unwrap_or_default();
+        .iter()
+        .map(|&r| default_of(ast, r, line))
+        .collect();
     let leave = ast.new_node(
         NodeKind::Return {
             vals: leave_vals,

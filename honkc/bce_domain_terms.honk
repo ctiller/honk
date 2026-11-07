@@ -1,0 +1,440 @@
+// Port of honk0 crates/honk0/src/bce/domain.rs, second half: the terms of
+// quotients, lengths, blocks and casts, the `derived` cache, and `term_of`.
+// `derived(n, f)` is `derived_probe` (true when the answer is already known:
+// Kills mode, or a term cached this generation) followed by `derived_store`.
+// term_of is the head of a recursive cycle: nothing growable is live across
+// a call back into it.
+namespace bce;
+import .core;
+import .demand.core;
+import .bce;
+import .demand.bce;
+import .list;
+import .map;
+import .maptags;
+import .clone;
+import .clone_walk;
+import .builtins;
+import .core_ast_ints;
+import .core_ast_types;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain;
+
+fn quot_term_node(b: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let tid = op_type(b);
+    if tid < 0 { return term_default(); }
+    let s, isint = prim_int(tid);
+    if !isint || !valid_quot_s(s) { return term_default(); }
+    let lhs, rhs, op = bin_args(b);
+    if lhs < 0 { return term_default(); }
+    let shift = op == core::TType.Shr;
+    let xt = term_of(lhs);
+    if !xt.ok { return term_default(); }
+    let nonneg = no_wrap(xt, s) && query(z(), xt.b, xt.off);
+    let kt = term_of(rhs);
+    if !kt.ok || kt.b.kind != BaseKind.Zero {
+        let kt_ok = kt.ok && no_wrap(kt, s) && query(z(), kt.b, kt.off);
+        if !(nonneg && (shift || kt_ok)) { return term_default(); }
+        let q = tmp_base();
+        ge_zero(q);
+        fact(q, xt.b, xt.off);
+        return ok_term(q, 0);
+    }
+    let k = if shift { kt.off & (core::int_bits(s) - 1) } else { kt.off };
+    let id_k = if shift { 0 } else { 1 };
+    let bad_k = (!shift && k < 1) || k >= 60;
+    if bad_k || k == id_k {
+        return if k == id_k { xt } else { term_default() };
+    }
+    let iv = bounds_of(xt);
+    let bounded = iv.ok && (shift || iv.lo >= 0);
+    let m = if shift { 1 << k } else { k };
+    let lin_case = m >= 2 && m < CCAP && xt.b.kind != BaseKind.Zero && (shift || nonneg);
+    if !(nonneg || bounded || lin_case) { return term_default(); }
+    let exact = if shift { no_wrap(xt, s) } else { nonneg };
+    if lin_case {
+        let lins = bce::Bc::st().flow.lins;
+        for i in 0..core::len(lins) {
+            let e = lin_at(lins, i);
+            if !e.quot || e.m != m || !base_eq(e.x.b, xt.b) { continue; }
+            let d = xt.off - e.x.off;
+            if d == 0 || (exact && lin_exact(e) && d % m == 0) { return ok_term(tmp_b(e.tmp), d / m); }
+        }
+    }
+    let q = tmp_base();
+    if bounded {
+        if shift { tmp_ival_set(q.id, iv.lo >> k, iv.hi >> k); } else { tmp_ival_set(q.id, iv.lo / k, iv.hi / k); }
+    }
+    if nonneg {
+        ge_zero(q);
+        let off_sub = (shift || k >= 2) && query(z(), xt.b, ssub(xt.off, 1));
+        fact(q, xt.b, if off_sub { ssub(xt.off, 1) } else { xt.off });
+    }
+    if lin_case { lin_relate_lin(Lin { tmp: q.id, x: xt, m: m, quot: true, exact: exact }); }
+    return ok_term(q, 0);
+}
+
+fn len_term_of(obj: i64) -> Term {
+    var t = core::Core::nodes()[obj].expr_type;
+    if t >= 0 {
+        let s = ty_ref_sub(t);
+        if s >= 0 { t = s; }
+    }
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            Array a => {
+                if a.akind == core::ArrayKind.Fixed && a.size >= 0 { return ok_term(z(), a.size); }
+            },
+            _ => {},
+        }
+    }
+    let pid = place_of(obj);
+    if pid >= 0 { return ok_term(len_base(pid), 0); }
+    return term_default();
+}
+
+fn type_range_term(n: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let t = core::Core::nodes()[n].expr_type;
+    if t < 0 { return term_default(); }
+    let s, isint = prim_int(t);
+    if !isint { return term_default(); }
+    if !(s != core::IntStorage.Varint && core::int_bits(s) < 64) { return term_default(); }
+    let lo, hi = core::int_range(s);
+    return ival_term(t, lo, hi);
+}
+
+fn is_return_node(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Return r => { return true; },
+        _ => { return false; },
+    }
+}
+
+// block_value_term(b, sf): sf -1 for None.
+fn block_value_term(b: i64, sf: i64) -> Term {
+    var stmts = core::empty();
+    var tail = -1;
+    match core::Core::nodes()[b].kind {
+        Block bl => { stmts = bl.stmts; tail = bl.tail; },
+        _ => { return term_default(); },
+    }
+    let ns = core::len(stmts);
+    if sf >= 0 {
+        var last = -1;
+        if tail < 0 && ns > 0 && is_return_node(core::at(stmts, ns - 1)) { last = core::at(stmts, ns - 1); }
+        var bad = false;
+        for i in 0..ns {
+            let s = core::at(stmts, i);
+            if s != last && clone::returns_to(s, sf) { bad = true; }
+        }
+        if tail >= 0 && clone::returns_to(tail, sf) { bad = true; }
+        if bad { return term_default(); }
+        if last >= 0 {
+            match core::Core::nodes()[last].kind {
+                Return r => {
+                    for i in 0..core::len(r.vals) {
+                        if clone::returns_to(core::at(r.vals, i), sf) { return term_default(); }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for i in 0..ns {
+        match core::Core::nodes()[core::at(stmts, i)].kind {
+            Defer d => { return term_default(); },
+            _ => {},
+        }
+    }
+    if tail >= 0 { return term_of(tail); }
+    if ns == 0 { return term_default(); }
+    let l = core::at(stmts, ns - 1);
+    let tgt = core::Core::nodes()[l].target;
+    match core::Core::nodes()[l].kind {
+        Return r => {
+            if tgt == sf && sf >= 0 && core::len(r.vals) == 1 { return term_of(core::at(r.vals, 0)); }
+            return term_default();
+        },
+        _ => { return term_default(); },
+    }
+}
+
+// derived(n, f) when not in Kills mode: the cached term of this generation, if any.
+fn derived_probe(n: i64) -> bool, Term {
+    if bce::Bc::st().mode == Mode.Kills { return true, term_default(); }
+    let d, found = derived_lookup(n);
+    if found && d.i == bce::Bc::st().next_gen { return true, d.t; }
+    return false, term_default();
+}
+
+fn derived_store(n: i64, t: Term) -> Term {
+    derived_insert(n, t, bce::Bc::st().next_gen);
+    return t;
+}
+
+fn ranged_op_term(b: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let ot = op_type(b);
+    if ot < 0 { return term_default(); }
+    let s, isint = prim_int(ot);
+    if isint && s == core::IntStorage.Varint { return term_default(); }
+    let lhs, rhs, op = bin_args(b);
+    if lhs < 0 { return term_default(); }
+    let rt = term_of(rhs);
+    if !rt.ok { return term_default(); }
+    let m = tmp_base();
+    let pos = query(z(), rt.b, rt.off);
+    if op == core::TType.Mod {
+        ge_zero(m);
+        let c = if pos { rt.off - 1 } else { ssub(-rt.off, 1) };
+        let target = if pos { rt.b } else { z() };
+        if pos || (rt.b.kind == BaseKind.Zero && rt.off < 0) { fact(m, target, c); }
+    } else if cmp_admissible(rt) && pos {
+        ge_zero(m);
+        fact(m, rt.b, rt.off);
+    }
+    return ok_term(m, 0);
+}
+
+fn non_neg(n: i64) -> bool {
+    let t = term_of(n);
+    if t.ok && cmp_admissible(t) && query(z(), t.b, t.off) { return true; }
+    let lhs, rhs, op = bin_args(n);
+    if lhs < 0 { return false; }
+    let ok_op = op == core::TType.Minus && !om_has(core::TAG_BCE_EFFECTFUL_TERMS, n);
+    if !(ok_op && machine_int(op_type(n))) { return false; }
+    let lt = term_of(lhs);
+    if !lt.ok { return false; }
+    let rt = term_of(rhs);
+    if !rt.ok { return false; }
+    let le = query(rt.b, lt.b, ssub(lt.off, rt.off));
+    let both_adm = cmp_admissible(lt) && cmp_admissible(rt);
+    return both_adm && query(z(), rt.b, rt.off) && le;
+}
+
+fn judge_unsigned(b: i64) {
+    if !(bce::Bc::st().mode == Mode.Judge && !om_has(core::TAG_BCE_EFFECTFUL_TERMS, b)) { return; }
+    let ot = op_type(b);
+    if ot < 0 { return; }
+    let s, isint = prim_int(ot);
+    if !isint { return; }
+    if !(s != core::IntStorage.Varint && !core::is_unsigned(s)) { return; }
+    let lhs, rhs, op = bin_args(b);
+    if lhs < 0 { return; }
+    if !non_neg(lhs) { return; }
+    var bad_rhs = false;
+    if op != core::TType.Shr {
+        let rt = term_of(rhs);
+        if rt.ok { bad_rhs = !cmp_admissible(rt) || !query(z(), rt.b, ssub(rt.off, 1)); }
+    }
+    if bad_rhs { return; }
+    core::Core::nodes()[b].nonneg = true;
+}
+
+// The range of a non-varint integer type, and whether t is one.
+fn range_of_type(t: i64) -> i64, i64, bool {
+    if t < 0 { return 0, 0, false; }
+    let s, isint = prim_int(t);
+    if isint && s != core::IntStorage.Varint {
+        let lo, hi = core::int_range(s);
+        return lo, hi, true;
+    }
+    return 0, 0, false;
+}
+
+fn cast_term(ac: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    var expr = -1;
+    var ty = -1;
+    match core::Core::nodes()[ac].kind {
+        AsCast c => { expr = c.expr; ty = c.ty; },
+        _ => { return term_default(); },
+    }
+    let slo, shi, ok_s = range_of_type(core::Core::nodes()[expr].expr_type);
+    if !ok_s { return term_default(); }
+    let tlo, thi, ok_t = range_of_type(ty);
+    if !ok_t { return term_default(); }
+    let ct = term_of(expr);
+    if !ct.ok { return term_default(); }
+    let ok1 = slo >= tlo || query(z(), ct.b, ssub(ct.off, tlo));
+    let ok2 = shi <= thi || query(ct.b, z(), ssub(thi, ct.off));
+    return if ok1 && ok2 { ct } else { term_default() };
+}
+
+fn cmp_admissible(t: Term) -> bool {
+    let is_base = t.b.kind == BaseKind.Zero || t.b.kind == BaseKind.Len;
+    return t.ok && (is_base || t.off == 0 || no_wrap(t, core::IntStorage.I64));
+}
+
+fn no_wrap(t: Term, s: core::IntStorage) -> bool {
+    if !t.ok || t.off == 0 || t.b.kind == BaseKind.Zero { return t.ok; }
+    let lo, hi = core::int_range(s);
+    let c_lo = if lo > 1 - CCAP { lo } else { 1 - CCAP };
+    let c_hi = if hi < CCAP - 1 { hi } else { CCAP - 1 };
+    if t.off > 0 { return query(t.b, z(), ssub(c_hi, t.off)); }
+    return query(z(), t.b, ssub(t.off, c_lo));
+}
+
+fn le_len_holds(vb: Base, v: i64, pid: i64) -> bool {
+    if !om_has(core::TAG_BCE_REBOUND, pid) { return true; }
+    let vid = var_id_get(v);
+    if vid < 0 { return false; }
+    if !base_eq(vb, var_base_for(v)) { return false; }
+    // le_stated.binary_search(&vid).is_ok()
+    let ls = bce::Bc::st().flow.le_stated;
+    var lo = 0;
+    var hi = core::len(ls);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let x = core::at(ls, mid);
+        if x == vid { return true; }
+        if x < vid { lo = mid + 1; } else { hi = mid; }
+    }
+    return false;
+}
+
+fn int_base_var(v: i64) -> bool {
+    if v < 0 { return false; }
+    let t = core::Core::vardefs()[v].ty;
+    if t < 0 { return false; }
+    return machine_int(t) || core::type_is_index_t(core::Core::types()[t]);
+}
+
+fn add_term(nid: i64, op: core::TType, lhs: i64, rhs: i64) -> Term {
+    let t = op_type(nid);
+    if t < 0 || !machine_int(t) { return term_default(); }
+    var lt = term_of(lhs);
+    if !lt.ok { return term_default(); }
+    var rt = term_of(rhs);
+    if !rt.ok { return term_default(); }
+    if op == core::TType.Plus && lt.b.kind == BaseKind.Zero {
+        let tmp = lt;
+        lt = rt;
+        rt = tmp;
+    }
+    if rt.b.kind != BaseKind.Zero {
+        let done, c = derived_probe(nid);
+        if done { return c; }
+        return derived_store(nid, ival_sum_term(nid, lt, rt));
+    }
+    let s, isint = prim_int(t);
+    if !isint { return term_default(); }
+    if s != core::IntStorage.I64 {
+        let d = if op == core::TType.Plus { rt.off } else { ssub(0, rt.off) };
+        let done, c = derived_probe(nid);
+        if done { return c; }
+        return derived_store(nid, narrow_step_term(t, lt, d));
+    }
+    let off = if op == core::TType.Plus { sadd(lt.off, rt.off) } else { ssub(lt.off, rt.off) };
+    let ok = off != INF && (lt.b.kind == BaseKind.Zero || small_off(off));
+    return if ok { ok_term(lt.b, off) } else { term_default() };
+}
+
+// derived(nid, d_ix): the index-type term of et when is_ix.
+fn derived_ix(nid: i64, et: i64, is_ix: bool) -> Term {
+    let done, c = derived_probe(nid);
+    if done { return c; }
+    return derived_store(nid, if is_ix { index_type_term(et) } else { term_default() });
+}
+
+fn term_of(nid: i64) -> Term {
+    if nid < 0 { return term_default(); }
+    if om_has(core::TAG_BCE_EFFECTFUL_TERMS, nid) { return term_default(); }
+    let et = core::Core::nodes()[nid].expr_type;
+    let is_ix = et >= 0 && core::type_is_index_t(core::Core::types()[et]);
+    let m_idx = core::Core::nodes()[nid].member;
+    match core::Core::nodes()[nid].kind {
+        IntLit l => {
+            if !l.is_uns && l.val >= -CCAP && l.val < CCAP { return ok_term(z(), l.val); }
+            return derived_ix(nid, et, is_ix);
+        },
+        Ident i => {
+            let v = core::Core::nodes()[nid].vdef;
+            if v >= 0 && int_base_var(v) { return ok_term(var_base(v), 0); }
+            return term_default();
+        },
+        Dot d => {
+            if m_idx == core::kind_index(core::BuiltinKind.Len) { return len_term_of(d.obj); }
+            return derived_index_like(nid, et, is_ix);
+        },
+        Binary bn => {
+            match bn.op {
+                Plus => { return add_term(nid, bn.op, bn.lhs, bn.rhs); },
+                Minus => { return add_term(nid, bn.op, bn.lhs, bn.rhs); },
+                Mul => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, mul_term(nid));
+                },
+                Shl => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, shl_term(nid));
+                },
+                Mod => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, ranged_op_term(nid));
+                },
+                BitAnd => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, ranged_op_term(nid));
+                },
+                Div => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, quot_term_node(nid));
+                },
+                Shr => {
+                    let done, c = derived_probe(nid);
+                    if done { return c; }
+                    return derived_store(nid, quot_term_node(nid));
+                },
+                _ => { return derived_ix(nid, et, is_ix); },
+            }
+        },
+        AsCast ac => {
+            let done, c = derived_probe(nid);
+            if done { return c; }
+            let t = cast_term(nid);
+            let alt = index_type_term(ac.ty);
+            return derived_store(nid, if t.ok { t } else { alt });
+        },
+        InlineBlock ib => {
+            let t = block_value_term(ib.body, ib.sf);
+            let alt = derived_ix(nid, et, is_ix);
+            return if t.ok { t } else { alt };
+        },
+        Block bl => {
+            let t = block_value_term(nid, -1);
+            let alt = derived_ix(nid, et, is_ix);
+            return if t.ok { t } else { alt };
+        },
+        Index x => { return derived_index_like(nid, et, is_ix); },
+        Call c => { return derived_index_like(nid, et, is_ix); },
+        IfExpr ie => {
+            if !is_ix {
+                if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+                let d, found = derived_lookup(nid);
+                if found && d.i == bce::Bc::st().next_gen { return d.t; }
+                return term_default();
+            }
+            return derived_ix(nid, et, is_ix);
+        },
+        _ => { return derived_ix(nid, et, is_ix); },
+    }
+}
+
+// The Index | Dot | Call arm: derived(nid, cond(is_ix, index_type_term(et), type_range_term(nid))).
+fn derived_index_like(nid: i64, et: i64, is_ix: bool) -> Term {
+    let done, c = derived_probe(nid);
+    if done { return c; }
+    let a = index_type_term(et);
+    let b = type_range_term(nid);
+    return derived_store(nid, if is_ix { a } else { b });
+}

@@ -1,0 +1,296 @@
+// honk0 ast/programs.rs: programs other than `main` (language §11.3), as
+// honk0 runs them. Each program p gets a handle struct `__program_p`, built
+// as Honk source (handle_source) the loader parses after the program's own
+// files. Calls into other ports, by honk0's names: `d0::dump_type(out, t)` and
+// `d0::dump_type_list(out, ts)` (dump), `resolve::lookup_struct_qualified`,
+// `resolve::lookup_enum_qualified`, `resolve::lookup_alias_qualified`
+// `(name, ns, false) -> id or -1` (resolve), `clone::children(n) { c => .. }`.
+namespace core;
+import .core;
+import .demand.core;
+import .sym;
+import .list;
+import .core_ast_vec;
+import .core_ast_diag;
+import .core_ast_nodes;
+import .core_ast_surface;
+import .core_ast;
+import .d0_type;
+import .clone_walk;
+
+// The synthetic file's name.
+fn programs_source_name() -> i64 { return intern("<programs>"); }
+
+// handle(name): `__program_` and the name with `::` as `_`.
+fn handle(name: i64) -> i64 {
+    var t: u8[>..] = [];
+    t.append("__program_");
+    let n = text(name);
+    var i = 0;
+    while i < n.len {
+        if i + 1 < n.len && n[i] == ':' && n[i + 1] == ':' { t.push('_'); i += 2; } else { t.push(n[i]); i++; }
+    }
+    return intern(t);
+}
+
+fn sep(out: u8[>..]&, s: const u8[:]) {
+    if out.len > 0 { out.append(s); }
+}
+
+// The Honk source declaring every program's handle, or -1 if there are no
+// programs other than `main`.
+fn handle_source() -> i64 {
+    let progs = surface_programs_sorted();
+    let main = intern("main");
+    var s: u8[>..] = [];
+    for k in 0..len(progs) {
+        let sf = core::Core::functions()[at(progs, k)];
+        if sf.name == main && sf.ns == 0 { continue; }
+        let h = text(handle(sf.qname));
+        var fields: u8[>..] = [];
+        var args: u8[>..] = [];
+        var inits: u8[>..] = [];
+        for i in 0..len(sf.params) {
+            let p = core::Core::params()[at(sf.params, i)];
+            sep(fields, ", ");
+            sep(args, ", ");
+            sep(inits, ", ");
+            fields.append(text(p.name));
+            fields.append(": ");
+            if p.ty >= 0 { d0::dump_type(fields, p.ty); }
+            args.append("h.");
+            args.append(text(p.name));
+            inits.append(text(p.name));
+            inits.append(": ");
+            inits.append(text(p.name));
+        }
+        var ret: u8[>..] = [];
+        if sf.has_rets {
+            ret.append(" -> ");
+            d0::dump_type_list(ret, sf.rets);
+        }
+        format(s, f"tracked struct {h} {{ {fields} }}\nfn {h}_build({fields}) -> {h} {{ {h} {{ {inits} }} }}\nfn run(h: {h}){ret} {{ {text(sf.qname)}({args}) }}\nfn abandon(h: {h}) {{ }}\n");
+    }
+    if s.len == 0 { return -1; }
+    return intern(s);
+}
+
+// A set of the program functions' qualified names, indexed by symbol.
+fn program_names() -> bool[>..] {
+    var names: bool[>..] = [];
+    names.resize(core::Core::syms().len, false);
+    let progs = surface_programs_sorted();
+    for k in 0..len(progs) { names[core::Core::functions()[at(progs, k)].qname] = true; }
+    return names;
+}
+
+fn in_names(names: bool[>..]&, q: i64) -> bool { return q >= 0 && q < names.len && names[q]; }
+
+// lower_program_types: `Program<p>` to `__program_p` (language §11.3), before
+// type names resolve, unless a type named `Program` is in scope.
+fn lower_program_types() {
+    if surface_programs_empty() { return; }
+    var names = program_names();
+    let program = intern("Program");
+    for t in 0..core::Core::types().len {
+        var name = 0;
+        var ns = 0;
+        var args = empty();
+        var varmode = false;
+        var eb = 0;
+        var ee = 0;
+        match core::Core::types()[t].kind {
+            Unresolved u => { name = u.name; ns = u.ns; args = u.args; varmode = u.varmode; eb = u.expansion_binding; ee = u.expansion_error; },
+            _ => { continue; },
+        }
+        if name != program || len(args) != 1 { continue; }
+        if resolve::lookup_struct_qualified(name, ns, false) >= 0 ||
+            resolve::lookup_enum_qualified(name, ns, false) >= 0 ||
+            resolve::lookup_alias_qualified(name, ns, false) >= 0 { continue; }
+        var p = 0;
+        var pns = 0;
+        match core::Core::types()[at(args, 0)].kind {
+            Unresolved u => { p = u.name; pns = u.ns; },
+            _ => { continue; },
+        }
+        var q = qualified_name(pns, p);
+        if !in_names(names, q) {
+            if in_names(names, p) { q = p; } else { continue; }
+        }
+        core::Core::types()[t].kind = TypeKind.Unresolved { name: handle(q), ns: 0, args: empty(),
+            varmode: varmode, expansion_binding: eb, expansion_error: ee };
+    }
+}
+
+// lower_programs: `p.build(args)` to `__program_p_build(args)`.
+fn lower_programs() {
+    if surface_programs_empty() { return; }
+    var names = program_names();
+    let build = intern("build");
+    for n in 0..core::Core::nodes().len {
+        var callee = -1;
+        match core::Core::nodes()[n].kind {
+            Call c => { callee = c.callee; },
+            _ => { continue; },
+        }
+        var obj = -1;
+        match core::Core::nodes()[callee].kind {
+            Dot d => { if d.name != build { continue; } obj = d.obj; },
+            _ => { continue; },
+        }
+        var name = 0;
+        var ns = 0;
+        match core::Core::nodes()[obj].kind {
+            Ident i => { name = i.name; ns = i.ns; },
+            _ => { continue; },
+        }
+        let q = qualified_name(ns, name);
+        if !in_names(names, q) { continue; }
+        core::Core::nodes()[callee].kind = NodeKind.Ident { name: concat(handle(q), "_build"), ns: 0 };
+    }
+}
+
+fn is_unit(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Unresolved u => { return u.name == intern("Unit") && u.ns == intern("platform"); },
+        Struct s => { return core::Core::structs()[s.st].qname == intern("platform::Unit"); },
+        _ => { return false; },
+    }
+}
+
+fn unit_value(t: i64, line: Line) -> i64 {
+    return new_node(NodeKind.StructLit { ty: t, inits: empty(), default_all: false }, line);
+}
+
+fn is_call(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Call c => { return true; },
+        _ => { return false; },
+    }
+}
+
+// lower_unit_inits: `let u: () = f();` is the call, then the unit value
+// (language §3.1), since honk0 compiles a `()` result as none.
+fn lower_unit_inits() {
+    let total = core::Core::nodes().len;
+    for b in 0..total {
+        var stmts = empty();
+        match core::Core::nodes()[b].kind {
+            Block k => { stmts = k.stmts; },
+            _ => { continue; },
+        }
+        let mark = core::Core::scratch().len;
+        var changed = false;
+        for i in 0..len(stmts) {
+            let s = at(stmts, i);
+            match core::Core::nodes()[s].kind {
+                VarDecl v => {
+                    if v.ty >= 0 && len(v.inits) == 1 && is_unit(v.ty) && is_call(at(v.inits, 0)) {
+                        let call = at(v.inits, 0);
+                        let unit = unit_value(v.ty, core::Core::nodes()[s].line);
+                        core::Core::nodes()[s].kind = NodeKind.VarDecl { is_var: v.is_var, is_const: v.is_const,
+                            is_global: v.is_global, is_pub: v.is_pub, by_ref: v.by_ref, results: v.results,
+                            names: v.names, ns: v.ns, ty: v.ty, inits: one(unit), doc: v.doc };
+                        core::Core::scratch().push(call);
+                        changed = true;
+                    }
+                },
+                _ => {},
+            }
+            core::Core::scratch().push(s);
+        }
+        let out = close(mark);
+        if changed {
+            match core::Core::nodes()[b].kind {
+                Block k => { core::Core::nodes()[b].kind = NodeKind.Block { stmts: out, tail: k.tail, broken_at: k.broken_at }; },
+                _ => {},
+            }
+        }
+    }
+    for f in 0..core::Core::functions().len {
+        if core::Core::functions()[f].is_nested { continue; }
+        unit_assigns_in_fn(f);
+    }
+}
+
+fn scope_len() -> i64 { return vec_len(V_UNIT_SCOPE_NAME); }
+fn scope_push(name: i64, t: i64) {
+    vec_push(V_UNIT_SCOPE_NAME, name);
+    vec_push(V_UNIT_SCOPE_TYPE, t);
+}
+fn scope_truncate(n: i64) {
+    vec_truncate(V_UNIT_SCOPE_NAME, n);
+    vec_truncate(V_UNIT_SCOPE_TYPE, n);
+}
+
+fn unit_assigns_in_fn(f: i64) {
+    let mark = scope_len();
+    let ps = core::Core::functions()[f].params;
+    for i in 0..len(ps) {
+        let p = core::Core::params()[at(ps, i)];
+        scope_push(p.name, if p.ty >= 0 && is_unit(p.ty) { p.ty } else { -1 });
+    }
+    let body = core::Core::functions()[f].body;
+    if body >= 0 { unit_assigns(body); }
+    scope_truncate(mark);
+}
+
+// The unit type of the innermost name in scope, -1 for none.
+fn scope_unit(name: i64) -> i64 {
+    var i = scope_len() - 1;
+    while i >= 0 {
+        if vec_get(V_UNIT_SCOPE_NAME, i) == name { return vec_get(V_UNIT_SCOPE_TYPE, i); }
+        i--;
+    }
+    return -1;
+}
+
+// `x = f();` where `x` is declared `()`: the call, then `x = ()`.
+fn unit_assigns(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Block blk => {
+            let mark = scope_len();
+            let om = core::Core::scratch().len;
+            for i in 0..len(blk.stmts) {
+                let s = at(blk.stmts, i);
+                var handled = false;
+                match core::Core::nodes()[s].kind {
+                    VarDecl v => {
+                        for k in 0..len(v.inits) { unit_assigns(at(v.inits, k)); }
+                        let t = if v.ty >= 0 && is_unit(v.ty) { v.ty } else { -1 };
+                        for k in 0..len(v.names) { scope_push(at(v.names, k), t); }
+                        handled = true;
+                    },
+                    Assign a => {
+                        if a.op == TType.Assign && is_call(a.rhs) {
+                            var unit_t = -1;
+                            match core::Core::nodes()[a.lhs].kind {
+                                Ident id => { if id.ns == 0 { unit_t = scope_unit(id.name); } },
+                                _ => {},
+                            }
+                            unit_assigns(a.rhs);
+                            if unit_t >= 0 {
+                                let unit = unit_value(unit_t, core::Core::nodes()[s].line);
+                                core::Core::nodes()[s].kind = NodeKind.Assign { op: a.op, lhs: a.lhs, rhs: unit };
+                                core::Core::scratch().push(a.rhs);
+                            }
+                            handled = true;
+                        }
+                    },
+                    FnDecl g => { unit_assigns_in_fn(g.v); handled = true; },
+                    _ => {},
+                }
+                if !handled { unit_assigns(s); }
+                core::Core::scratch().push(s);
+            }
+            if blk.tail >= 0 { unit_assigns(blk.tail); }
+            let out = close(om);
+            core::Core::nodes()[n].kind = NodeKind.Block { stmts: out, tail: blk.tail, broken_at: blk.broken_at };
+            scope_truncate(mark);
+        },
+        FnDecl g => { unit_assigns_in_fn(g.v); },
+        _ => {
+            clone::children(n) { c => unit_assigns(c) };
+        },
+    }
+}
