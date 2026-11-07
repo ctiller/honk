@@ -40,6 +40,10 @@ before code emission):
     Multi-assignment (`x.a, x.b = ...;`) and block proofs (`{ ... } by { ... }`)
     defer the invariant check and allow ghost updates until the end of the
     assignment or `by` block.
+* **Quantifiers**: `forall x: T, y: U, P` and `exists x: T, P` are boolean
+  spec expressions (in `spec fn`s, contracts, and proofs), whose body `P`
+  extends as far as it can. A `by` block proves an `exists` goal with `use
+  e;`, which leaves `P` to prove with `e` for the bound name.
 * **Proof statements and blocks**:
   * `assert P;`, `assert P by { ... };`, and
     `calc { a == b by { ... }; <= c by { ... }; }`.
