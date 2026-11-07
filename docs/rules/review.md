@@ -42,6 +42,11 @@ requires review.
 > * Emphatic authenticity ("genuine", "VERIFIED", `..._proves_...`) tells
 >   you where to attack first.
 
+For the tool interface ([tools §7](../design/07-tools.md)), they are a
+command's output, status, and files on invocations you invent, set against
+§7 and the tool cases: a statement two commands or two compilers could read
+differently is as refuted as one they contradict.
+
 For documents, the observations are a statement contradicted by another,
 by the source it cites, or by the tree, or a violation of [ontology](README.md#ontology),
 [size caps and code hygiene](README.md#size-caps-and-code-hygiene), or [neutrality](README.md#neutrality).
@@ -142,8 +147,8 @@ its specification under docs/design/; docs/rules/testing.md defines a case.
 Your cases are listed in <batch>. For each added or modified case, check
 that its oracle follows from the specification, that a rejection's line
 and column land on the token its message names, that its counterpart is a
-valid neighbour, and that it still tests what its comment and spec links
-claim. For each deleted case, read it on main and check that its claim is
+valid neighbour, that a tool case's command and oracles follow from tools
+§7, and that it still tests what its comment and spec links claim. For each deleted case, read it on main and check that its claim is
 gone from the specification. Change nothing. Reply with one line per case:
 ok, or flagged with the evidence.
 ```

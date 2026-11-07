@@ -22,11 +22,13 @@ An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
 links it to the specification sections it tests and states its oracle. Its
 keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
-`"reject"`, or `"helper"` for a module other cases import, which must parse), `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
-read as lists of lines),
-`exit`, `wrong_exit`, `line`, `column` (integers), `counterpart`, `phase`,
-`message` (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or
-`"eternal"`):
+`"reject"`, `"helper"` for a module other cases import, which must parse, or
+`"tool"`, below), `command`, `files`, `writes`, and `wrong_writes` (lists of
+strings, on tool cases only), `stdin` (on tool cases only),
+`stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
+read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
+`counterpart`, `phase`, `message` (strings), and `timeout` (`"short"`,
+`"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
 ---
@@ -50,6 +52,30 @@ concurrent runs share no scratch files, and an empty standard input. The contrac
 or rejection and native exit status, stdout, stderr, and declared file effects.
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
+
+## Tool cases
+
+A tool case tests the tool interface ([tools §7](../design/07-tools.md)): a
+`.honk` file under `tests/tools/` with `expect: "tool"`, whose `command` (a
+list of strings) is the command line after the tool's name, `{case}`
+standing for the case file's name. The runner copies the case, and each of
+its `files` (repository paths) under its file name, into a fresh working
+directory, and runs the command there with the compiler under test,
+`HONK_STDLIB` naming the repository's `stdlib/`, `stdin` (empty when
+absent) as standard input, and standard error not a terminal. It then
+compares:
+
+* standard output with `stdout`, exactly, when given;
+* standard error with `stderr`, as for other cases (below), when given;
+* the status with `exit` (0 when absent);
+* when `writes` is given, the files new in the directory or below it, named
+  by their paths relative to it (directories are not listed), with `writes`,
+  as a set.
+
+Each comparison it makes has a `wrong_` control that must not match
+(`wrong_writes` fails to match when its set differs). Only `honk0` skips
+cases, those whose command or options tools §7.6 leaves out of its subset;
+`honkc` runs every tool case.
 
 ## Growing the corpus and rebuilding
 
