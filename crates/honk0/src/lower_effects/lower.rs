@@ -595,11 +595,8 @@ impl<'a> Lowerer<'a> {
         inner.extend(es.into_iter().map(|e| (e, idx)));
         self.walk(body, &inner);
         stmts.append(&mut self.withs[idx].decls);
-        for (f, d) in std::mem::take(&mut self.withs[idx].beside) {
-            if !place_beside(self.ast, body, f, d) {
-                stmts.push(d);
-            }
-        }
+        let beside = std::mem::take(&mut self.withs[idx].beside);
+        super::placement::place_copies(self.ast, body, &mut stmts, beside);
         if unwinds {
             let call = region_function(self.ast, &region, body, self.owner, line);
             stmts.push(call.0);
@@ -707,39 +704,4 @@ fn names_any(ast: &Ast, n: NodeId, names: &[GenericParam]) -> bool {
     let mut found = hit;
     children(ast, n, |c| found |= names_any(ast, c, names));
     found
-}
-
-/// Declares `d` right after nested function `f`'s declaration, in its
-/// block within `region`; false if `f` is not declared there.
-fn place_beside(ast: &mut Ast, region: NodeId, f: FnId, d: NodeId) -> bool {
-    let mut blocks = Vec::new();
-    fn collect(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
-        if matches!(
-            ast.nodes[n].kind,
-            NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
-        ) {
-            return;
-        }
-        if matches!(ast.nodes[n].kind, NodeKind::Block { .. }) {
-            out.push(n);
-        }
-        children(ast, n, |c| collect(ast, c, out));
-    }
-    collect(ast, region, &mut blocks);
-    for b in blocks {
-        let NodeKind::Block { stmts, .. } = &ast.nodes[b].kind else {
-            continue;
-        };
-        let Some(i) = stmts
-            .iter()
-            .position(|&s| matches!(ast.nodes[s].kind, NodeKind::FnDecl(g) if g == f))
-        else {
-            continue;
-        };
-        if let NodeKind::Block { stmts, .. } = &mut ast.nodes[b].kind {
-            stmts.insert(i + 1, d);
-        }
-        return true;
-    }
-    false
 }

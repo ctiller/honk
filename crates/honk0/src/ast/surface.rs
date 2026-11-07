@@ -48,6 +48,11 @@ pub struct Surface {
     /// A handler parameter that `with g = H(...)` declares as a local, by
     /// where and under what name: shown as `g.name`.
     pub local_display: HashMap<(super::Line, String), String>,
+    /// A pool its handler borrows (effects §3.7), by the region's
+    /// reference to it: the global that index types name for it, which
+    /// codegen keeps as a reference the region binds (`__i0_nodes__b` binds
+    /// `__i0_nodes`).
+    pub borrowed_pools: HashMap<String, String>,
     /// Defaults written out at a call (their copy), and that call.
     pub spelled_defaults: Vec<(NodeId, NodeId)>,
     /// For a rendering call (`print`, `str`, `format`) inside a `with`:

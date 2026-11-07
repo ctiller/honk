@@ -161,6 +161,9 @@ impl<'a> CodeGen<'a> {
             };
             for (di, &d) in defs.iter().enumerate() {
                 let name = self.unique(Self::sanitize_ns(&ns, &self.ast.vardefs[d].name));
+                if self.borrowed_pool_decl(d, &name) {
+                    continue;
+                }
                 self.gnames.insert(d, format!("GS_GL->{name}"));
                 let (d_ty, is_var) = (self.ast.vardefs[d].ty.unwrap(), self.ast.vardefs[d].is_var);
                 if self.is_root(d_ty) {
@@ -313,7 +316,8 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("gs_eval_at = {g};"));
             }
             for (i, &d) in defs.iter().enumerate() {
-                if !self.gstatic.contains_key(&d) {
+                // (A borrowed pool's slot is bound by its region.)
+                if !self.gstatic.contains_key(&d) && !self.gpoolrefs.contains_key(&d) {
                     self.init_global_value(d, inits[i]);
                 }
             }

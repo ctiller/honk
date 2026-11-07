@@ -174,6 +174,21 @@ pub(super) fn adopt_type(ast: &mut Ast, a: NodeId, t: TypeId) {
     }
 }
 
+/// The grow-only array a reference type `T[>..]&` refers to.
+pub(super) fn grow_ref(ast: &Ast, t: Option<TypeId>) -> Option<TypeId> {
+    let TypeKind::Ref { sub, .. } = ast.types[t?].kind else {
+        return None;
+    };
+    matches!(
+        ast.types[sub].kind,
+        TypeKind::Array {
+            akind: crate::token::ArrayKind::Grow,
+            ..
+        }
+    )
+    .then_some(sub)
+}
+
 pub(super) fn is_array(ast: &Ast, t: Option<TypeId>) -> bool {
     t.is_some_and(|t| matches!(ast.types[t].kind, TypeKind::Array { .. }))
 }

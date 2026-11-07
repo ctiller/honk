@@ -13,8 +13,14 @@
 //! (`f<g>` calls `f__iK`), with `G.m` naming instance K's pool and `G::m`
 //! calling `C__iK::m`. The originals are dropped.
 //!
+//! A borrowed grow-only array a member returns is a pool as well: it gets a
+//! global `__iK_p` for types to name, which codegen keeps as a reference
+//! the region binds to the lent array, while `H__iK`'s members use the
+//! region's reference (`__iK_p__b`) as they used the parameter.
+//!
 //! This is not re-entrant: an instance's storage is one global, so a `with`
-//! that recursion reaches again shares it.
+//! that recursion reaches again shares it. (A borrowed pool's reference is
+//! put back as it was when its region ends.)
 
 mod spec;
 mod util;

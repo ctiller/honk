@@ -42,6 +42,61 @@ fn lends_at(ast: &Ast, name: &str, ns: &str, pos: usize) -> bool {
     any
 }
 
+/// Where `vname` is next named after a statement of `stmts` that surely
+/// moves it (one that is not a branch or a loop, so the move always
+/// happens): that use reads a value that is gone.
+fn used_after_move(
+    ast: &Ast,
+    stmts: &[NodeId],
+    tail: Option<NodeId>,
+    vname: &str,
+) -> Option<crate::diag::Line> {
+    let straight = |n: NodeId| {
+        !matches!(
+            ast.nodes[n].kind,
+            NodeKind::IfExpr { .. }
+                | NodeKind::While { .. }
+                | NodeKind::ForLoop { .. }
+                | NodeKind::LoopExpr { .. }
+                | NodeKind::MatchExpr { .. }
+                | NodeKind::Block { .. }
+                | NodeKind::WithExpr { .. }
+                | NodeKind::FnDecl(_)
+        )
+    };
+    let moved = stmts
+        .iter()
+        .position(|&s| straight(s) && is_var_consumed_in(ast, &[s], None, vname))?;
+    for &s in stmts[moved + 1..].iter().chain(tail.iter()) {
+        // A new declaration of the name ends the moved value's scope.
+        if let NodeKind::VarDecl { names, .. } = &ast.nodes[s].kind
+            && names.iter().any(|n| n == vname)
+        {
+            return None;
+        }
+        if let Some(at) = first_mention(ast, s, vname) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn first_mention(ast: &Ast, n: NodeId, vname: &str) -> Option<crate::diag::Line> {
+    if let NodeKind::Ident { name, ns } = &ast.nodes[n].kind
+        && name == vname
+        && ns.is_empty()
+    {
+        return Some(ast.nodes[n].line);
+    }
+    let mut found = None;
+    children(ast, n, |c| {
+        if found.is_none() {
+            found = first_mention(ast, c, vname);
+        }
+    });
+    found
+}
+
 fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: &str) -> bool {
     let mut to_visit = Vec::new();
     for &s in stmts {
@@ -325,6 +380,13 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
                     };
                     if let Some(sname) = struct_opt {
                         let remaining_stmts = &stmts[i + 1..];
+                        if let Some(at) = used_after_move(ast, remaining_stmts, tail, vname) {
+                            let msg = format!(
+                                "tracked value {vname} is used after it was moved (proofs §4.1: a tracked value is move-only)"
+                            );
+                            ast.report(Diagnostic::new(at.file_idx, at.line, at.col, msg));
+                            continue;
+                        }
                         if !is_var_consumed_in(ast, remaining_stmts, tail, vname) {
                             let line = ast
                                 .surface

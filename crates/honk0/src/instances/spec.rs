@@ -448,12 +448,33 @@ impl Ctx<'_> {
                 p
             })
             .collect();
+        // A grow-only array the handler borrows is a pool too when a member
+        // returns it (effects §3.7): it gets a global as well, which stands
+        // for the lent array (codegen keeps it as a reference the region
+        // binds), so index types and specializations name it as they name
+        // an owned pool. The handler's members keep the reference.
+        let pooled: Vec<Param> = hoisted
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                p.is_var |= grow_ref(self.ast, p.ty).is_some();
+                p
+            })
+            .collect();
         let mut pools = HashMap::new();
         for m in &hd.members {
-            if let Some(p) = member_path(self.ast, m, &hoisted, k) {
+            if let Some(p) = member_path(self.ast, m, &pooled, k) {
                 pools.insert(m.name.clone(), p);
             }
         }
+        let borrowed: Vec<bool> = hoisted
+            .iter()
+            .zip(&pooled)
+            .map(|(p, q)| {
+                let s = storage(k, &p.name);
+                !p.is_var && q.is_var && pools.values().any(|v| v.split('.').next() == Some(&s))
+            })
+            .collect();
         let cap_leaf = split_name(&cap_q, "").0.to_string();
         self.ast.surface.inst_caps.insert(g.clone(), cap_leaf);
         self.insts.push(Inst {
@@ -477,8 +498,25 @@ impl Ctx<'_> {
         let mut rest = Vec::new();
         let mut entry = Vec::new();
         let mut kept = Vec::new();
+        let mut renames = HashMap::new();
         for (i, p) in hoisted.iter().enumerate() {
             let arg = args.get(i).copied();
+            if borrowed[i] {
+                let gname = storage(k, &p.name);
+                let local = format!("{gname}__b");
+                self.show(gname.clone(), format!("{g}.{}", p.name));
+                self.show(local.clone(), p.name.clone());
+                let mut kp = hd.params[i].clone();
+                kp.name = local.clone();
+                kept.push(kp);
+                rest.extend(arg);
+                renames.insert(p.name.clone(), local.clone());
+                self.ast.surface.borrowed_pools.insert(local, gname.clone());
+                let ty = grow_ref(self.ast, p.ty).map(|t| self.subst(t, &env));
+                let init = empty_like(self.ast, arg.unwrap_or(0));
+                self.hoist(gname, ty, init);
+                continue;
+            }
             if !p.is_var {
                 kept.push(hd.params[i].clone());
                 rest.extend(arg);
@@ -495,35 +533,7 @@ impl Ctx<'_> {
                 Some(a) => (empty_like(self.ast, a), Some(a)),
                 None => (empty_like(self.ast, 0), None),
             };
-            let line = self.ast.nodes[init].line;
-            let decl = self.ast.new_node(
-                NodeKind::VarDecl {
-                    is_var: true,
-                    is_const: false,
-                    is_global: true,
-                    is_pub: false,
-                    by_ref: false,
-                    results: false,
-                    names: vec![gname.clone()],
-                    ns: String::new(),
-                    ty,
-                    inits: vec![init],
-                    doc: String::new(),
-                },
-                line,
-            );
-            // Before the global whose initializer installs the instance; an
-            // instance in a function, which any global's initializer may
-            // call, before every global (its storage starts empty, §11.1).
-            let before =
-                |v: &Vec<NodeId>| self.cur_global.and_then(|g| v.iter().position(|&x| x == g));
-            let i = before(&self.ast.globals).unwrap_or(0);
-            self.ast.globals.insert(i, decl);
-            match before(&self.ast.topdecls) {
-                Some(i) => self.ast.topdecls.insert(i, decl),
-                None => self.ast.topdecls.push(decl),
-            }
-            self.ast.ns_mut("").global_map.insert(gname.clone(), decl);
+            self.hoist(gname.clone(), ty, init);
             if let Some(a) = start {
                 entry.push(append_to(self.ast, &gname, a));
             }
@@ -534,11 +544,12 @@ impl Ctx<'_> {
         h2.qname = Ast::qualified_name(&hd.ns, &h2.name);
         h2.effect_name = self.insts[k].cap.clone();
         h2.params = self.params(kept, &env);
-        let renames: HashMap<String, String> = hoisted
-            .iter()
-            .filter(|p| p.is_var)
-            .map(|p| (p.name.clone(), storage(k, &p.name)))
-            .collect();
+        renames.extend(
+            hoisted
+                .iter()
+                .filter(|p| p.is_var)
+                .map(|p| (p.name.clone(), storage(k, &p.name))),
+        );
         for m in &mut h2.members {
             let b = clone_tree(self.ast, m.body);
             rename_idents(self.ast, b, &renames);
@@ -556,6 +567,38 @@ impl Ctx<'_> {
             self.walk(b, &env);
         }
         (hq, rest, entry)
+    }
+
+    /// A global `var gname: ty = init` holding an instance's storage.
+    fn hoist(&mut self, gname: String, ty: Option<TypeId>, init: NodeId) {
+        let line = self.ast.nodes[init].line;
+        let decl = self.ast.new_node(
+            NodeKind::VarDecl {
+                is_var: true,
+                is_const: false,
+                is_global: true,
+                is_pub: false,
+                by_ref: false,
+                results: false,
+                names: vec![gname.clone()],
+                ns: String::new(),
+                ty,
+                inits: vec![init],
+                doc: String::new(),
+            },
+            line,
+        );
+        // Before the global whose initializer installs the instance; an
+        // instance in a function, which any global's initializer may
+        // call, before every global (its storage starts empty, §11.1).
+        let before = |v: &Vec<NodeId>| self.cur_global.and_then(|g| v.iter().position(|&x| x == g));
+        let i = before(&self.ast.globals).unwrap_or(0);
+        self.ast.globals.insert(i, decl);
+        match before(&self.ast.topdecls) {
+            Some(i) => self.ast.topdecls.insert(i, decl),
+            None => self.ast.topdecls.push(decl),
+        }
+        self.ast.ns_mut("").global_map.insert(gname, decl);
     }
 
     /// Instance K's own capability: `g::m(...)` reaches its handler only,

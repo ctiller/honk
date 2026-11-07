@@ -12,6 +12,7 @@ mod freeze;
 mod handlers;
 mod index_pools;
 mod lower;
+mod placement;
 mod receiver;
 mod receiver_return;
 mod rows;

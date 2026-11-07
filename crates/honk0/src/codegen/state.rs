@@ -445,6 +445,12 @@ pub struct CodeGen<'a> {
     pub loopcons: Vec<String>,
     pub gnames: HashMap<VarDefId, String>,
     pub gstks: HashMap<VarDefId, String>,
+    /// A borrowed pool's global (effects §3.7): the `gs_rref` slot its
+    /// region binds to the lent array.
+    pub gpoolrefs: HashMap<VarDefId, String>,
+    /// A synthetic deferred node and the C that puts a borrowed pool's slot
+    /// back as it was before its region.
+    pub poolrestores: HashMap<NodeId, String>,
     pub poolbases: Vec<(VarDefId, String)>,
     pub poolglobals: BTreeSet<VarDefId>,
     pub refalias: HashMap<VarDefId, VarDefId>,

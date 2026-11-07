@@ -448,6 +448,7 @@ impl<'a> CodeGen<'a> {
             for (i, &d) in defs.iter().enumerate() {
                 let init = inits.get(i).copied();
                 self.bind_local(d, init, !inline_arg);
+                self.bind_borrowed_pool(d, self.ast.nodes[n].line);
             }
         }
     }
