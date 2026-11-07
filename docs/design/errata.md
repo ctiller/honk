@@ -56,3 +56,9 @@ its entry, and its review checks the fix.
   does not take §4.1's `(f: Fn)` form. Fix: `ps(f: Fn)`.
 * `tests/coverage/syn_eof_char_escape.honk`: its comment says character
   literals take the string escapes, which §2.2 does not say.
+* `tests/coverage/eff_member_call_shadow.honk`: its stdout cannot show that
+  `::Core::syms()` and `/ { ::Core }` name the global `Core`: a compiler
+  reading every `::Core` as `core::Core` also prints "7 5", and its
+  `wrong_stdout` "5 7" is reached by neither misreading. Fix: install both
+  handlers around each call (`with core::Core {7} { with ::Core {5} { ... }
+  }`), so the misreading prints "5 5".
