@@ -45,7 +45,6 @@ pub struct Lowerer<'a> {
     next: usize,
     locals: HashMap<Option<FnId>, super::rows::Locals>,
     /// The call being lowered: a local counts only if bound before it.
-    at: crate::diag::Line,
     /// The nested functions declared around here, with the handlers their
     /// declarations bound.
     declared: Vec<(String, Env)>,
@@ -72,7 +71,6 @@ impl<'a> Lowerer<'a> {
             owner: None,
             next: 0,
             locals: HashMap::new(),
-            at: crate::diag::Line::default(),
             declared: Vec::new(),
             pristine: HashMap::new(),
             pristine_rows: HashMap::new(),
@@ -245,13 +243,13 @@ impl<'a> Lowerer<'a> {
     /// The locals of the function being walked (`owner`, a copy's own when
     /// walking a copy, whose `ctx` may be its caller's) count as well as
     /// those of `ctx`.
-    fn is_local(&mut self, name: &str) -> bool {
+    fn is_local(&mut self, name: &str, at: crate::diag::Line) -> bool {
         // A qualified name (`tc::depth`) never names a local.
         let (leaf, _, qualified) = split_name(name, "");
         if qualified {
             return false;
         }
-        let (ast, at) = (&*self.ast, self.at);
+        let ast = &*self.ast;
         [self.ctx, self.owner].into_iter().any(|c| {
             let l = self
                 .locals
@@ -307,6 +305,7 @@ impl<'a> Lowerer<'a> {
     /// Writes out the defaults of a call's omitted arguments, which are
     /// evaluated at the call, so the handlers around it handle them.
     fn spell_defaults(&mut self, n: NodeId, env: &Env) {
+        let at = self.ast.nodes[n].line;
         let NodeKind::Call {
             callee,
             args,
@@ -319,7 +318,7 @@ impl<'a> Lowerer<'a> {
         let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
             return;
         };
-        if env.is_empty() || self.is_local(&name) {
+        if env.is_empty() || self.is_local(&name, at) {
             return;
         }
         let (Callee::Fns(fns), None) = self.callee(&name, &ns) else {
@@ -386,7 +385,8 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_call(&mut self, n: NodeId, env: &Env) {
-        self.at = self.ast.nodes[n].line;
+        // Fixed here: lowering a callee's copy walks other bodies.
+        let at = self.ast.nodes[n].line;
         self.spell_defaults(n, env);
         let NodeKind::Call { callee, args, .. } = self.ast.nodes[n].kind.clone() else {
             return;
@@ -399,7 +399,7 @@ impl<'a> Lowerer<'a> {
                 NodeKind::Ident { name, ns } => {
                     ns.is_empty()
                         && matches!(name.as_str(), "print" | "str" | "format")
-                        && !self.is_local(&name)
+                        && !self.is_local(&name, at)
                         && !self.rows.nested_here(self.ast, self.ctx, &name)
                 }
                 _ => false,
@@ -435,7 +435,7 @@ impl<'a> Lowerer<'a> {
                         };
                     }
                 }
-                Callee::Print if !self.is_local("print") => {
+                Callee::Print if !self.is_local("print", at) => {
                     if let Some(&(_, w)) = env.iter().find(|(h, _)| h == "Stdio")
                         && let Some(target) = self.withs[w].ops.get("write_out")
                     {
@@ -445,7 +445,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Callee::Fns(_) => {
                     if !env.is_empty()
-                        && !self.is_local(&name)
+                        && !self.is_local(&name, at)
                         && let Some(c) = self.copy_for(&name, &ns, env)
                     {
                         self.ast.nodes[callee].kind = NodeKind::Ident {
@@ -482,7 +482,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if let NodeKind::Ident { name, ns } = self.ast.nodes[a].kind.clone()
-                && !self.is_local(&name)
+                && !self.is_local(&name, at)
                 && let Some(c) = self.copy_for(&name, &ns, env)
             {
                 self.ast.nodes[a].kind = NodeKind::Ident {
