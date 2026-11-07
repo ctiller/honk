@@ -26,8 +26,9 @@ in-language proof (`by { ... }`) discharges it statically.
 A capability is what a function may do beyond computing its result: calls
 (`fn` members) and operations that take control (`effect` members) that a
 handler answers. A function's signature lists the capabilities it leaves
-unhandled after `/` (`/ {}` is the empty row), except `Check` and `Abort`,
-which any function may use and which are always handled. Handlers are
+unhandled after `/` (`/ {}` is the empty row), except `Check`, `Abort`, and
+the implicit capability of `return ... from`, which any function may use and
+which are always handled. Handlers are
 installed over lexical regions with `with` and specialized per calling
 context, so every member call lowers AST-to-AST into core constructs:
 

@@ -73,7 +73,8 @@ member's parameters, and every path through it ends in one of four exits:
   member of another capability (`become Abort::abort(msg)`, delegation) or a
   function (`become fallback(x)`); it is also a tail call in function bodies
   (language §7.12).
-* `return r from f` (language §7.9) unwinds to the enclosing function `f`.
+* `return r from f` unwinds to the innermost invocation of `f` active outside
+  this handler's `with` (§3.4, language §7.9).
 
 Falling off the end of a control body is a compile error, except on a path
 that completion inference (language §7.3) shows does not continue: one that
