@@ -252,6 +252,7 @@ impl<'a> CodeGen<'a> {
         let mut ername = String::new();
         let (mut repbase, mut repcnt) = (String::new(), String::new());
         let mut reprefix = Dst::default();
+        let mut unprefix = None;
         let mut args = Vec::new();
         let mut later = vec![false; an.len() + 1];
         for i in (0..an.len()).rev() {
@@ -275,8 +276,18 @@ impl<'a> CodeGen<'a> {
                 args.extend([stk, format!("&{len}")]);
             } else if is_s0 && !dd.lenlv.is_empty() && self.is_var_arr(rt) {
                 let er = self.ensure_er(sp);
-                args.extend([dd.s.clone(), format!("&{}", dd.lenlv)]);
-                ername = er;
+                if er.is_empty() {
+                    // No elements-only variant (a `return … from` target):
+                    // the callee writes its `T[]` image, whose length prefix
+                    // the call strips afterwards.
+                    let (b, top) = (self.t(), self.top(&dd.s));
+                    self.l(format!("uint8_t *{b} = {top};"));
+                    args.push(dd.s.clone());
+                    unprefix = Some((dd.clone(), b));
+                } else {
+                    args.extend([dd.s.clone(), format!("&{}", dd.lenlv)]);
+                    ername = er;
+                }
             } else if is_s0 && self.needs_reprefix(&dd, rt) {
                 let (rpb, er, top) = (self.t(), self.ensure_er(sp), self.top(&dd.s));
                 self.l(format!("uint8_t *{rpb} = {top};"));
@@ -334,7 +345,32 @@ impl<'a> CodeGen<'a> {
         if !repbase.is_empty() {
             self.emit_reprefix(sp, &reprefix, &repbase, &repcnt);
         }
+        if let Some((dd, base)) = unprefix {
+            self.emit_unprefix(sp, &dd, &base);
+        }
         retex
+    }
+
+    /// Turns the `T[]` image a call wrote at `base` on `dd`'s stack into the
+    /// elements of resizable destination `dd`, setting its length.
+    fn emit_unprefix(&mut self, sp: FnSpecId, dd: &Dst, base: &str) {
+        let srcls = self.len_store(self.ast.fnspecs[sp].rets[0]);
+        let (count, oms) = (self.t(), self.t());
+        if srcls == IntStorage::Varint {
+            self.l(format!(
+                "int64_t {count} = GS_ULEB_READ({base});\nint64_t {oms} = GS_ULEB_SIZE({base});"
+            ));
+        } else {
+            let (ct, sz) = (Self::int_ct(srcls, true), Self::int_size(srcls));
+            self.l(format!(
+                "int64_t {count} = (int64_t)*({ct} *){base};\nint64_t {oms} = {sz};"
+            ));
+        }
+        let (top, tw) = (self.top(&dd.s), self.top_w(&dd.s));
+        self.l(format!(
+            "memmove({base}, {base} + {oms}, (size_t)({top} - {base} - {oms}));\n{tw} -= {oms};\n{} = {count};",
+            dd.lenlv
+        ));
     }
 
     pub fn needs_reprefix(&self, d: &Dst, rt: TypeId) -> bool {

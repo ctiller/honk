@@ -410,10 +410,9 @@ impl<'a> TypeCheck<'a> {
                 self.has_rel_ref_t(sub, inpool)
             }
             _ => {
-                let runs = self.field_runs(t);
+                let runs = self.field_type_runs(t);
                 runs.into_iter().any(|run| {
-                    run.ftypes
-                        .into_iter()
+                    run.into_iter()
                         .flatten()
                         .any(|ft| self.has_rel_ref_t(ft, inpool))
                 })

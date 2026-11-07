@@ -19,6 +19,38 @@ enum ReachKey {
 }
 
 impl<'a> TypeCheck<'a> {
+    /// The field types of each run of `t` (its struct, each variant of its
+    /// enum, or its variant), without the field declarations.
+    pub fn field_type_runs(&mut self, t: TypeId) -> Vec<Vec<Option<TypeId>>> {
+        match self.ast.types[t].kind {
+            TypeKind::Struct { .. } => {
+                let inst_id = self.get_struct_inst(t);
+                vec![self.ast.structinsts[inst_id].ftypes.clone()]
+            }
+            TypeKind::Enum { .. } => {
+                let inst_id = self.get_enum_inst(t);
+                self.ast.enuminsts[inst_id].vftypes.clone()
+            }
+            TypeKind::Variant { adt, variant, .. } => {
+                let inst_id = self.get_enum_inst(adt);
+                let en = self.ast.enuminsts[inst_id].en;
+                let vi = variant.unwrap_or(0);
+                if vi < self.ast.enums[en].variants.len() {
+                    vec![
+                        self.ast.enuminsts[inst_id]
+                            .vftypes
+                            .get(vi)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn field_runs(&mut self, t: TypeId) -> Vec<FieldRun> {
         match &self.ast.types[t].kind.clone() {
             TypeKind::Struct { st, .. } => {
@@ -68,8 +100,8 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn any_field<F: FnMut(&mut Self, TypeId) -> bool>(&mut self, t: TypeId, mut f: F) -> bool {
-        for run in self.field_runs(t) {
-            for ft in run.ftypes.into_iter().flatten() {
+        for run in self.field_type_runs(t) {
+            for ft in run.into_iter().flatten() {
                 if f(self, ft) {
                     return true;
                 }
@@ -79,8 +111,8 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn each_field<F: FnMut(&mut Self, TypeId)>(&mut self, t: TypeId, mut f: F) {
-        for run in self.field_runs(t) {
-            for ft in run.ftypes.into_iter().flatten() {
+        for run in self.field_type_runs(t) {
+            for ft in run.into_iter().flatten() {
                 f(self, ft);
             }
         }
@@ -139,8 +171,8 @@ impl<'a> TypeCheck<'a> {
             },
             TypeKind::Variant { .. } => {
                 let mut c = SizeClass::Fixed;
-                for run in self.field_runs(t) {
-                    for ft in run.ftypes.into_iter().flatten() {
+                for run in self.field_type_runs(t) {
+                    for ft in run.into_iter().flatten() {
                         c = c.max(self.class_of(ft));
                     }
                 }
@@ -220,16 +252,24 @@ impl<'a> TypeCheck<'a> {
         })
     }
 
+    /// Whether a value of type `t` holds a plain reference or a slice,
+    /// directly or in a field or element. Memoized per struct and enum
+    /// instance, whose field types are fixed once made.
     pub fn holds_plain_ref(&mut self, t: TypeId) -> bool {
-        match &self.ast.types[t].kind {
-            TypeKind::Ref { len_storage, .. } => len_storage.is_none(),
-            TypeKind::Slice { .. } => true,
-            TypeKind::Array { sub, .. } => {
-                let s = *sub;
-                self.holds_plain_ref(s)
-            }
-            _ => self.any_field(t, |tc, ft| tc.holds_plain_ref(ft)),
+        let key = match self.ast.types[t].kind {
+            TypeKind::Ref { len_storage, .. } => return len_storage.is_none(),
+            TypeKind::Slice { .. } => return true,
+            TypeKind::Array { sub, .. } => return self.holds_plain_ref(sub),
+            TypeKind::Struct { .. } => (0, self.get_struct_inst(t)),
+            TypeKind::Enum { .. } => (1, self.get_enum_inst(t)),
+            _ => return self.any_field(t, |tc, ft| tc.holds_plain_ref(ft)),
+        };
+        if let Some(&b) = self.plain_ref_memo.get(&key) {
+            return b;
         }
+        let b = self.any_field(t, |tc, ft| tc.holds_plain_ref(ft));
+        self.plain_ref_memo.insert(key, b);
+        b
     }
 
     pub fn image_safe(&mut self, t: TypeId, why: &mut String) -> bool {
@@ -268,8 +308,8 @@ impl<'a> TypeCheck<'a> {
                 false
             }
             _ => {
-                for run in self.field_runs(t) {
-                    for ft in run.ftypes.into_iter().flatten() {
+                for run in self.field_type_runs(t) {
+                    for ft in run.into_iter().flatten() {
                         if !self.image_safe(ft, why) {
                             return false;
                         }
@@ -303,8 +343,8 @@ impl<'a> TypeCheck<'a> {
                 false
             }
             TypeKind::Struct { .. } | TypeKind::Enum { .. } | TypeKind::Variant { .. } => {
-                for run in self.field_runs(t) {
-                    for ft in run.ftypes.into_iter().flatten() {
+                for run in self.field_type_runs(t) {
+                    for ft in run.into_iter().flatten() {
                         if !self.verifiable_elem(ft, elem, why) {
                             return false;
                         }

@@ -332,8 +332,7 @@ impl<'a> TypeCheck<'a> {
             let mut elems = Vec::new();
             for (j, r) in roots.iter().enumerate() {
                 if r.cls == ra_cls {
-                    let mut open = Vec::new();
-                    self.array_elems_reached(mi.paramtypes[j], &mut elems, &mut open);
+                    self.append_array_elems_reached(mi.paramtypes[j], &mut elems);
                 }
             }
             for e in elems {

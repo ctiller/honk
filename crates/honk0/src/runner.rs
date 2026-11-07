@@ -19,6 +19,27 @@ fn collect_honk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Phase timings on stderr when `HONK0_TIME` is set.
+pub struct Lap(Option<std::time::Instant>);
+
+impl Lap {
+    pub fn new() -> Self {
+        Lap(std::env::var_os("HONK0_TIME").map(|_| std::time::Instant::now()))
+    }
+    pub fn mark(&mut self, what: &str) {
+        if let Some(t) = self.0 {
+            eprintln!("time {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+}
+
+impl Default for Lap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn check_file_parse(
     path: &Path,
     stdlib_dirs: &[PathBuf],
@@ -42,25 +63,32 @@ pub fn check_file(
     let fm = split_frontmatter(&src)
         .map_err(|e| format!("{}: frontmatter error: {}", path.display(), e))?;
     let mut ast = Ast::new();
+    let mut lap = Lap::new();
     if parse_program(path, &src, &mut ast, stdlib_dirs) {
+        lap.mark("parse");
         crate::erase_proofs::erase_proofs(&mut ast, admit);
         if ast.diagnostics.is_empty() {
             crate::lower_effects::lower_effects(&mut ast);
         }
+        lap.mark("lower_effects");
         if ast.diagnostics.is_empty() {
             crate::typecheck::typecheck_program(&mut ast, library, nomain);
         }
+        lap.mark("typecheck");
         if ast.diagnostics.is_empty() {
             crate::optimize::Optimizer::run(&mut ast, 2);
+            lap.mark("optimize");
             let mut bce = crate::bce::Bce::new(&mut ast);
             bce.run_all();
             if !bce.checkfree_fails.is_empty() {
                 let err = bce.checkfree_error();
                 ast.diagnostics.extend(err.diags);
             }
+            lap.mark("bce");
         }
         if ast.diagnostics.is_empty() && !library {
             crate::global_eval::eval_global_initializers(path, &src, &mut ast);
+            lap.mark("global_eval");
         }
     }
     Ok((fm, ast))

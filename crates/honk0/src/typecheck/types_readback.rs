@@ -413,7 +413,8 @@ impl<'a> TypeCheck<'a> {
                 });
             }
         }
-        open.pop();
+        // `open` keeps every type visited, not only the current path: `out`
+        // is a union, so a type shared by several fields is walked once.
     }
 
     pub fn append_array_elems_reached(&mut self, t: TypeId, out: &mut Vec<TypeId>) {
@@ -437,9 +438,9 @@ impl<'a> TypeCheck<'a> {
             ..
         } = self.ast.types[root].kind
         {
-            inst_id
+            (true, inst_id)
         } else {
-            t
+            (false, t)
         };
         if !self.arrayelements.contains_key(&key) {
             let mut elems = Vec::new();

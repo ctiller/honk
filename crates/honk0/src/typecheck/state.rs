@@ -486,7 +486,8 @@ pub const MAXNESTEDSPECS: usize = 16;
 pub struct TypeCheck<'a> {
     pub ast: &'a mut Ast,
     pub stabletypes: StableTypeGraph,
-    pub arrayelements: HashMap<usize, Vec<TypeId>>,
+    /// array_elems_reached per struct instance (true) or type (false).
+    pub arrayelements: HashMap<(bool, usize), Vec<TypeId>>,
     pub cancontain: HashMap<(TypeId, TypeId), bool>,
     pub reachesthrough: HashMap<(TypeId, TypeId), bool>,
     pub library: bool,
@@ -503,6 +504,8 @@ pub struct TypeCheck<'a> {
     /// While a whole assignment's shrink is judged: its right-hand side and
     /// left-hand side.
     pub rebuild_rhs: Option<(NodeId, NodeId)>,
+    /// holds_plain_ref per (0 struct / 1 enum, instance).
+    pub plain_ref_memo: std::collections::HashMap<(u8, usize), bool>,
     pub localfnsets: BTreeSet<Vec<FnId>>,
     pub scopeserial: i32,
     pub declsites: Vec<DeclSite>,

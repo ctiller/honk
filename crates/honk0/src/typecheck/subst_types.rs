@@ -11,14 +11,36 @@ impl<'a> TypeCheck<'a> {
         if self.ast.types[a].cq != self.ast.types[b].cq {
             return false;
         }
-        let ka = self.ast.types[a].kind.clone();
-        let kb = self.ast.types[b].kind.clone();
-        match (ka, kb) {
-            (TypeKind::PrimInt(sa), TypeKind::PrimInt(sb)) => sa == sb && self.same_index(a, b),
-            (TypeKind::PrimFloat { is_f32: fa }, TypeKind::PrimFloat { is_f32: fb }) => fa == fb,
+        // What the kinds leave to compare, read without cloning them.
+        enum Next {
+            Done(bool),
+            Index,
+            Args(Vec<TypeId>, Vec<TypeId>),
+            Sub(TypeId, TypeId),
+            Array(
+                ArrayKind,
+                TypeId,
+                TypeId,
+                bool,
+                bool,
+                Option<IntStorage>,
+                Option<IntStorage>,
+            ),
+        }
+        let next = match (&self.ast.types[a].kind, &self.ast.types[b].kind) {
+            (TypeKind::PrimInt(sa), TypeKind::PrimInt(sb)) => {
+                if sa == sb {
+                    Next::Index
+                } else {
+                    Next::Done(false)
+                }
+            }
+            (TypeKind::PrimFloat { is_f32: fa }, TypeKind::PrimFloat { is_f32: fb }) => {
+                Next::Done(fa == fb)
+            }
             (TypeKind::PrimBool, TypeKind::PrimBool)
             | (TypeKind::Void, TypeKind::Void)
-            | (TypeKind::Fn { .. }, TypeKind::Fn { .. }) => true,
+            | (TypeKind::Fn { .. }, TypeKind::Fn { .. }) => Next::Done(true),
             (
                 TypeKind::Struct {
                     st: sta, args: aa, ..
@@ -26,7 +48,13 @@ impl<'a> TypeCheck<'a> {
                 TypeKind::Struct {
                     st: stb, args: ab, ..
                 },
-            ) => sta == stb && self.type_args_eq(&aa, &ab),
+            ) => {
+                if sta == stb && aa.len() == ab.len() {
+                    Next::Args(aa.clone(), ab.clone())
+                } else {
+                    Next::Done(false)
+                }
+            }
             (
                 TypeKind::Enum {
                     en: ena,
@@ -40,7 +68,13 @@ impl<'a> TypeCheck<'a> {
                     varmode: vb,
                     ..
                 },
-            ) => ena == enb && va == vb && self.type_args_eq(&aa, &ab),
+            ) => {
+                if ena == enb && va == vb && aa.len() == ab.len() {
+                    Next::Args(aa.clone(), ab.clone())
+                } else {
+                    Next::Done(false)
+                }
+            }
             (
                 TypeKind::Array {
                     akind: ka,
@@ -57,31 +91,13 @@ impl<'a> TypeCheck<'a> {
                     ..
                 },
             ) => {
-                if ka != kb || !self.type_eq(sa, sb) {
-                    return false;
-                }
-                match ka {
-                    ArrayKind::Fixed => self.array_size(a) == self.array_size(b),
-                    ArrayKind::Var => {
-                        lsa.unwrap_or(IntStorage::U32) == lsb.unwrap_or(IntStorage::U32)
-                    }
-                    ArrayKind::Limited => {
-                        let xs = if sea.is_some() {
-                            self.array_size(a)
-                        } else {
-                            -1
-                        };
-                        let ys = if seb.is_some() {
-                            self.array_size(b)
-                        } else {
-                            -1
-                        };
-                        xs == ys
-                    }
-                    _ => true,
+                if ka == kb {
+                    Next::Array(*ka, *sa, *sb, sea.is_some(), seb.is_some(), *lsa, *lsb)
+                } else {
+                    Next::Done(false)
                 }
             }
-            (TypeKind::Slice { sub: sa }, TypeKind::Slice { sub: sb }) => self.type_eq(sa, sb),
+            (TypeKind::Slice { sub: sa }, TypeKind::Slice { sub: sb }) => Next::Sub(*sa, *sb),
             (
                 TypeKind::Ref {
                     sub: sa,
@@ -97,7 +113,13 @@ impl<'a> TypeCheck<'a> {
                     pool: pb,
                     ..
                 },
-            ) => oa == ob && lsa == lsb && pa == pb && self.type_eq(sa, sb),
+            ) => {
+                if oa == ob && lsa == lsb && pa == pb {
+                    Next::Sub(*sa, *sb)
+                } else {
+                    Next::Done(false)
+                }
+            }
             (
                 TypeKind::Variant {
                     adt: aa,
@@ -109,7 +131,13 @@ impl<'a> TypeCheck<'a> {
                     variant: vb,
                     ..
                 },
-            ) => va == vb && self.type_eq(aa, ab),
+            ) => {
+                if va == vb {
+                    Next::Sub(*aa, *ab)
+                } else {
+                    Next::Done(false)
+                }
+            }
             (
                 TypeKind::Generic {
                     name: na,
@@ -121,14 +149,35 @@ impl<'a> TypeCheck<'a> {
                     opaque: ob,
                     ..
                 },
-            ) => {
-                if oa || ob {
-                    self.ast.types[a].detail_id == self.ast.types[b].detail_id
-                } else {
-                    na == nb
+            ) => Next::Done(if *oa || *ob {
+                self.ast.types[a].detail_id == self.ast.types[b].detail_id
+            } else {
+                na == nb
+            }),
+            _ => Next::Done(false),
+        };
+        match next {
+            Next::Done(r) => r,
+            Next::Index => self.same_index(a, b),
+            Next::Args(aa, ab) => self.type_args_eq(&aa, &ab),
+            Next::Sub(sa, sb) => self.type_eq(sa, sb),
+            Next::Array(k, sa, sb, sea, seb, lsa, lsb) => {
+                if !self.type_eq(sa, sb) {
+                    return false;
+                }
+                match k {
+                    ArrayKind::Fixed => self.array_size(a) == self.array_size(b),
+                    ArrayKind::Var => {
+                        lsa.unwrap_or(IntStorage::U32) == lsb.unwrap_or(IntStorage::U32)
+                    }
+                    ArrayKind::Limited => {
+                        let xs = if sea { self.array_size(a) } else { -1 };
+                        let ys = if seb { self.array_size(b) } else { -1 };
+                        xs == ys
+                    }
+                    _ => true,
                 }
             }
-            _ => false,
         }
     }
 

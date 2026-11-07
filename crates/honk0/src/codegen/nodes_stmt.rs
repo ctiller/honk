@@ -427,6 +427,13 @@ impl<'a> CodeGen<'a> {
         if let NodeKind::VarDecl { ref inits, .. } = self.ast.nodes[n].kind {
             let inits = inits.clone();
             if defs.len() > 1 && inits.len() == 1 {
+                // A long-distance return through the call writes none of its
+                // results (§7.9): start them zeroed so no C path reads one unset.
+                let init = if self.call_may_unwind(inits[0]) {
+                    "{0}"
+                } else {
+                    ""
+                };
                 let mut dsts = Vec::new();
                 for &d in &defs {
                     let ty = self.ast.vardefs[d].ty.unwrap();
@@ -434,7 +441,7 @@ impl<'a> CodeGen<'a> {
                         dsts.push(self.decl_stack_local(d, true));
                     } else {
                         let mut name = self.local_name(d);
-                        self.fixed_local(ty, &mut name, "", true);
+                        self.fixed_local(ty, &mut name, init, true);
                         self.vnames.insert(d, name.clone());
                         dsts.push(Self::dst_lv(name, ty));
                     }
@@ -446,6 +453,20 @@ impl<'a> CodeGen<'a> {
                 let init = inits.get(i).copied();
                 self.bind_local(d, init, !inline_arg);
             }
+        }
+    }
+
+    /// Whether a long-distance return may leave through call `c`.
+    fn call_may_unwind(&self, c: NodeId) -> bool {
+        let Some(ci) = self.ast.nodes[c].call_info.as_ref() else {
+            return true;
+        };
+        match ci.spec {
+            _ if ci.builtin >= 0 => false,
+            Some(sp) if ci.fv_body.is_none() && ci.dispatch.is_empty() => {
+                self.sinfo.get(&sp).is_none_or(|i| i.hasrf)
+            }
+            _ => true,
         }
     }
 

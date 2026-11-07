@@ -83,6 +83,48 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// The functions no call from `main` reached, in call-graph order
+    /// (§7.9): first those no other unreached function names, so each one's
+    /// callees are checked on the call paths that lead to them; then the rest
+    /// (cycles no root reaches) in declaration order.
+    pub fn unreached_order(&self) -> Vec<FnId> {
+        let unreached: Vec<FnId> = (0..self.ast.functions.len())
+            .filter(|&sf| self.ast.functions[sf].specs.is_empty())
+            .collect();
+        let mut named: HashSet<&str> = HashSet::new();
+        for &sf in &unreached {
+            let f = &self.ast.functions[sf];
+            if let Some(body) = f.body {
+                self.names_in(body, &f.name, &mut named);
+            }
+        }
+        let (roots, rest): (Vec<FnId>, Vec<FnId>) = unreached
+            .into_iter()
+            .partition(|&sf| !named.contains(self.ast.functions[sf].name.as_str()));
+        roots.into_iter().chain(rest).collect()
+    }
+
+    /// The names `n` mentions as identifiers or members, other than `own`.
+    fn names_in<'s>(&'s self, n: NodeId, own: &str, out: &mut HashSet<&'s str>) {
+        match &self.ast.nodes[n].kind {
+            NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } if name != own => {
+                out.insert(name);
+            }
+            NodeKind::FnDecl(sf) => {
+                if let Some(body) = self.ast.functions[*sf].body {
+                    self.names_in(body, own, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        children(self.ast, n, |c| kids.push(c));
+        for c in kids {
+            self.names_in(c, own, out);
+        }
+    }
+
     pub fn check_unreached(&mut self, sf: FnId) {
         let f = &self.ast.functions[sf];
         if !f.specs.is_empty() || f.is_thread || f.is_nested || f.broken_sig || f.is_generic() {
@@ -314,7 +356,12 @@ impl<'a> TypeCheck<'a> {
         let Some(gt) = self.ast.vardefs[g].ty else {
             return false;
         };
-        if self.reaches(gt, &|tc, t| tc.ast.types[t].is_rel_ref()) {
+        // A self-relative reference "Points strictly within the same
+        // enclosing array or storage root" (§3.9): the constant's own data.
+        let pool_rel = |tc: &mut Self, t: TypeId| {
+            tc.ast.types[t].is_rel_ref() && !tc.ast.types[t].is_self_rel_ref()
+        };
+        if self.reaches(gt, &pool_rel) {
             return false;
         }
         // Static data, or another constant global, which no one writes and

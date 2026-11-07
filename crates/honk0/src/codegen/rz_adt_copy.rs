@@ -5,75 +5,92 @@
 
 use crate::ast::*;
 use crate::codegen::CodeGen;
+use crate::diag::Line;
 
 impl CodeGen<'_> {
-    /// A resizable variant's shape: its fixed prefix's size and its tail's
-    /// element type.
-    pub fn rz_variant_shape(&self, t: TypeId) -> Option<(i64, TypeId)> {
-        let TypeKind::Variant {
-            variant: Some(vi), ..
-        } = self.ast.types[t].kind
-        else {
-            return None;
+    /// The first tail element of the resizable image at `base` (a
+    /// `uint8_t *`) and the tail's element type: the prefix is walked field
+    /// by field, so variable-size members (`u8[]`, `varint`) are measured
+    /// at run time. None if the tail is not an array honk0 lays out.
+    pub fn rz_tail_at(&mut self, t: TypeId, base: &str) -> Option<(String, TypeId)> {
+        let (fields, ftypes) = match self.ast.types[t].kind {
+            TypeKind::Array { sub, .. } => return Some((base.to_string(), sub)),
+            TypeKind::Struct { .. } => {
+                let si = self.si(t);
+                let st = &self.ast.structinsts[si];
+                (self.ast.structs[st.st].fields.clone(), st.ftypes.clone())
+            }
+            TypeKind::Variant {
+                variant: Some(vi), ..
+            } => {
+                let ei = self.ei_var(t);
+                let en = self.ast.enuminsts[ei].en;
+                let fields = self.ast.enums[en].variants[vi].fields.clone();
+                (fields, self.ast.enuminsts[ei].vftypes[vi].clone())
+            }
+            _ => return None,
         };
-        let ei = self.ei_var(t);
-        let en = self.ast.enuminsts[ei].en;
-        let fields = &self.ast.enums[en].variants[vi].fields;
-        let ftypes = &self.ast.enuminsts[ei].vftypes[vi];
-        let last = last_real_field(fields)?;
-        if ftypes[..last].iter().flatten().any(|&ft| !self.is_fix(ft)) {
-            return None;
-        }
-        let lo = self.layout_fields(&fields[..last], &ftypes[..last]);
-        let (sub, elem) = self.rz_shape(ftypes[last]?)?;
-        Some((lo.size + sub, elem))
+        let last = last_real_field(&fields)?;
+        let last_t = ftypes[last]?;
+        let at = self.field_ptr(base, &fields, &ftypes, last);
+        self.rz_tail_at(last_t, &at)
+    }
+
+    /// Copies the resizable value at `src` (whose tail has `len` elements)
+    /// onto `stk`: its prefix bytes, then its tail's elements.
+    pub fn emit_rz_image_copy(&mut self, t: TypeId, src: &str, len: &str, stk: &str, ln: Line) {
+        let b = self.t();
+        self.l(format!("uint8_t *{b} = (uint8_t *)({src});"));
+        let Some((tail, elem)) = self.rz_tail_at(t, &b) else {
+            self.fail(ln, "copying this resizable value is unsupported");
+        };
+        let (e, pre, top) = (self.t(), self.t(), self.top(stk));
+        self.l(format!(
+            "uint8_t *{e} = {tail};\nint64_t {pre} = (int64_t)({e} - {b});\nGS_MEMCPY({top}, {b}, (size_t){pre});"
+        ));
+        self.bump(stk, &pre);
+        self.emit_copy_elems(stk, elem, &e, len);
     }
 
     /// Copies resizable enum `src` (its bytes, and its tail's length
-    /// `src_len`) onto `stk`, setting `lenlv`. False if a variant's shape is
-    /// not one honk0 lays out.
+    /// `src_len`) onto `stk`, setting `lenlv`.
     pub fn emit_rz_enum_copy(
         &mut self,
         et: TypeId,
         (src, src_len): (&str, &str),
         stk: &str,
         lenlv: &str,
-    ) -> bool {
+        ln: Line,
+    ) {
         let TypeKind::Enum { en, .. } = self.ast.types[et].kind else {
-            return false;
+            unreachable!("a resizable enum copy of a non-enum");
         };
         let ei = self.ei_of(et);
         let ts = self.tag_size(en);
         let tag_ct = Self::int_ct(self.tag_store(en), false);
         let nvars = self.ast.enums[en].variants.len();
-        let mut shapes = Vec::new();
-        for vi in 0..nvars {
-            let vt = self.variant_type(et, vi);
-            if self.is_resz(vt) {
-                let Some(shape) = self.rz_variant_shape(vt) else {
-                    return false;
-                };
-                shapes.push(Some(shape));
-            } else {
-                shapes.push(None);
-            }
-        }
         let len = self.t();
         self.l(format!("int64_t {len} = {src_len};"));
         self.l(format!("switch (*({tag_ct} *)({src})) {{"));
-        for (vi, shape) in shapes.into_iter().enumerate() {
+        for vi in 0..nvars {
+            let vt = self.variant_type(et, vi);
             let tc = self.tag_const(ei, vi);
             self.l(format!("case {tc}: {{"));
             self.ind += 1;
-            let head = match shape {
-                Some((prefix, _)) => ts + prefix,
-                None => ts + self.variant_layout(ei, vi).size,
-            };
             let top = self.top(stk);
-            self.l(format!("GS_MEMCPY({top}, {src}, {head});"));
-            self.bump(stk, &head.to_string());
-            if let Some((_, elem)) = shape {
-                self.emit_copy_elems(stk, elem, &format!("({src}) + {head}"), &len);
+            self.l(format!("GS_MEMCPY({top}, {src}, {ts});"));
+            self.bump(stk, &ts.to_string());
+            let payload = format!("(({src}) + {ts})");
+            if self.is_resz(vt) {
+                self.emit_rz_image_copy(vt, &payload, &len, stk, ln);
+            } else {
+                let sz = match self.is_fix(vt) {
+                    true => self.variant_layout(ei, vi).size.to_string(),
+                    false => self.size_x(vt, &payload),
+                };
+                let top = self.top(stk);
+                self.l(format!("GS_MEMCPY({top}, {payload}, (size_t)({sz}));"));
+                self.bump(stk, &sz);
             }
             self.l("break;");
             self.ind -= 1;
@@ -81,7 +98,6 @@ impl CodeGen<'_> {
         }
         self.l("}");
         self.l(format!("{lenlv} = {len};"));
-        true
     }
 
     /// A resizable scrutinee's bytes and its tail's length.

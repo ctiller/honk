@@ -54,17 +54,10 @@ impl CodeGen<'_> {
             return None;
         }
         let (prefix, elem) = self.rz_shape(lt)?;
-        let si = self.si(lt);
-        let ftypes = self.ast.structinsts[si].ftypes.clone();
-        let fields = self.ast.structs[self.ast.structinsts[si].st].fields.clone();
-        let last = last_real_field(&fields)?;
-        let lo = self.layout_fields(&fields[..last], &ftypes[..last]);
+        let members = self.rz_prefix_members(lt);
         // Each side: how to name a prefix member, and the tail's elements
         // and length.
         let fo = self.is_frame_obj(lt);
-        if fo && ftypes[last].is_some_and(|t| self.is_frame_obj(t)) {
-            return None;
-        }
         let ect = self.ct(elem, true);
         let mut sides = Vec::new();
         for n in [lhs, rhs] {
@@ -91,19 +84,14 @@ impl CodeGen<'_> {
         let ((a, ae, an), (b, be, bn)) = (sides[0].clone(), sides[1].clone());
         let r = self.t();
         self.l(format!("uint8_t {r} = 1;"));
-        for i in 0..last {
-            let Some(ft) = ftypes[i].filter(|_| !fields[i].is_pad) else {
-                continue;
-            };
-            let (ct, off) = (self.ct(ft, true), lo.offs[i]);
-            let (x, y) = if fo {
-                let m = Self::sanitize(&fields[i].name);
-                (format!("{a}.{m}"), format!("{b}.{m}"))
-            } else {
-                (
+        for (path, off, ft) in members {
+            let ct = self.ct(ft, true);
+            let (x, y) = match fo {
+                true => (format!("{a}.{path}"), format!("{b}.{path}")),
+                false => (
                     format!("(*({ct} *)({a} + {off}))"),
                     format!("(*({ct} *)({b} + {off}))"),
-                )
+                ),
             };
             let e = self.gen_equality(ft, &x, &y);
             self.l(format!("{r} = {r} && {e};"));
@@ -114,5 +102,33 @@ impl CodeGen<'_> {
             TType::Eq => r,
             _ => format!("(uint8_t)(!{r})"),
         })
+    }
+
+    /// The prefix members of resizable struct `t`, outermost first and
+    /// down through a resizable struct tail: each one's C member path, byte
+    /// offset in the image, and type. Pad fields are left out (§4.5).
+    fn rz_prefix_members(&self, t: TypeId) -> Vec<(String, i64, TypeId)> {
+        let mut out = Vec::new();
+        let (mut cur, mut path, mut base) = (t, String::new(), 0i64);
+        while matches!(self.ast.types[cur].kind, TypeKind::Struct { .. }) {
+            let si = self.si(cur);
+            let ftypes = &self.ast.structinsts[si].ftypes;
+            let fields = &self.ast.structs[self.ast.structinsts[si].st].fields;
+            let Some(last) = last_real_field(fields) else {
+                break;
+            };
+            let lo = self.layout_fields(&fields[..last], &ftypes[..last]);
+            for i in 0..last {
+                if let Some(ft) = ftypes[i].filter(|_| !fields[i].is_pad) {
+                    let m = Self::sanitize(&fields[i].name);
+                    out.push((format!("{path}{m}"), base + lo.offs[i], ft));
+                }
+            }
+            let Some(lt) = ftypes[last] else { break };
+            path = format!("{path}{}.", Self::sanitize(&fields[last].name));
+            base += lo.size;
+            cur = lt;
+        }
+        out
     }
 }

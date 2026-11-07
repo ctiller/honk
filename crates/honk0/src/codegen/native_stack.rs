@@ -107,7 +107,7 @@ impl CodeGen<'_> {
             "    return gs_f.gs_ret;\n"
         };
         format!(
-            "typedef struct {{\n{fields}}} {name}_frame;\n\nstatic void {name}_thunk(void *gs_v) {{\n    {name}_frame *f = ({name}_frame *)gs_v;\n    {run}\n}}\n\nstatic {ret} {name}({params}) {{\n    {name}_frame gs_f;\n    memset(&gs_f, 0, sizeof gs_f);\n{sets}    gs_on_stack({budget}, {name}_thunk, &gs_f);\n{back}}}\n\n"
+            "typedef struct {{\n{fields}}} {name}_frame;\n\nstatic void {name}_thunk(void *gs_v) {{\n    {name}_frame *f = ({name}_frame *)gs_v;\n    (void)f;\n    {run}\n}}\n\nstatic {ret} {name}({params}) {{\n    {name}_frame gs_f;\n    memset(&gs_f, 0, sizeof gs_f);\n{sets}    gs_on_stack({budget}, {name}_thunk, &gs_f);\n{back}}}\n\n"
         )
     }
 }

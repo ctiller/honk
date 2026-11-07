@@ -369,6 +369,7 @@ impl<'a> TypeCheck<'a> {
             localfns: Vec::new(),
             inst_site: None,
             rebuild_rhs: None,
+            plain_ref_memo: Default::default(),
             localfnsets: BTreeSet::new(),
             scopeserial: 0,
             declsites: Vec::new(),
@@ -604,7 +605,11 @@ impl<'a> TypeCheck<'a> {
                 true,
             );
         }
-        let mut i = 0;
+        let mut i = self.ast.functions.len();
+        for sf in self.unreached_order() {
+            self.check_root(|tc| tc.check_unreached(sf), true);
+        }
+        // Functions the checks above declared.
         while i < self.ast.functions.len() {
             self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;

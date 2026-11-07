@@ -330,30 +330,14 @@ impl<'a> CodeGen<'a> {
             self.emit_copy_elems(stk, sub, &format!("{sh}.base"), &format!("{sh}.len"));
             return;
         }
+        let (lvs, llen) = (lv.s.clone(), lv.lenlv.clone());
         if matches!(self.ast.types[et].kind, TypeKind::Enum { .. }) {
-            let (lvs, llen) = (lv.s.clone(), lv.lenlv.clone());
-            if self.emit_rz_enum_copy(et, (&lvs, &llen), stk, lenlv) {
-                return;
-            }
+            self.emit_rz_enum_copy(et, (&lvs, &llen), stk, lenlv, ln);
+            return;
         }
-        let shape = self.rz_shape(et).or_else(|| self.rz_variant_shape(et));
-        let Some((prefix, elem)) = shape else {
-            self.fail(
-                ln,
-                "copying this resizable value is unsupported (variable-size prefix)",
-            );
-        };
         let len = self.t();
-        let llen = &lv.lenlv;
         self.l(format!("int64_t {len} = {llen};"));
-        if prefix != 0 {
-            let top = self.top(stk);
-            let lvs = &lv.s;
-            self.l(format!("GS_MEMCPY({top}, {lvs}, {prefix});"));
-            self.bump(stk, &prefix.to_string());
-        }
-        let lvs = &lv.s;
-        self.emit_copy_elems(stk, elem, &format!("({lvs}) + {prefix}"), &len);
+        self.emit_rz_image_copy(et, &lvs, &len, stk, ln);
         self.l(format!("{lenlv} = {len};"));
     }
 

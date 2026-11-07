@@ -103,7 +103,9 @@ pub fn build_file(
     if let Some(out_path) = out
         && out_path.extension().is_some_and(|e| e == "c")
     {
+        let mut lap = crate::runner::Lap::new();
         let c_text = compile_ast_to_c(path, &src, &mut ast, library, false)?;
+        lap.mark("codegen");
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -119,7 +121,9 @@ pub fn build_file(
     };
     let tc = find_toolchain(cache_dir)?;
     let rt_obj = ensure_runtime_object(tc, cache_dir)?;
+    let mut lap = crate::runner::Lap::new();
     let c_text = compile_ast_to_c(path, &src, &mut ast, library, true)?;
+    lap.mark("codegen");
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -133,6 +137,7 @@ pub fn build_file(
     std::fs::write(&c_path, &c_text)
         .map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
     compile_c_executable(tc, &c_path, Some(&rt_obj), &exe_path, &build_dir)?;
+    lap.mark("cc");
     Ok(exe_path)
 }
 
