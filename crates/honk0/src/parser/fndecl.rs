@@ -236,6 +236,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         let stack_budget = self.parse_program_tail(is_program, has_effect_row);
 
         let contracts = self.parse_contracts();
+        // `programdecl := ... blockexpr` (§14): a program is never a demand.
+        if is_program && self.lex.token != TType::LCurly {
+            self.fail("a program needs a body (§14)");
+        }
         let is_spec = role == FnRole::Spec || role == FnRole::PropertySpec;
         let is_property = role == FnRole::PropertySpec;
         let is_proof = role == FnRole::Proof;

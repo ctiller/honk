@@ -159,7 +159,10 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_INLINE inline
 #endif
 
-#if GS_NEED_THREADS
+#ifdef GS_TLS
+/* Predefined: the compile-time run of a program's global initializers,
+   which runs on one thread (language §11.1). */
+#elif GS_NEED_THREADS
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
 #else

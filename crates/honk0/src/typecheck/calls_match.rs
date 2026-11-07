@@ -400,15 +400,31 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
 
-        // A parameter neither written nor inferred takes its default
-        // (language §7.1), when the default names no other parameter.
+        // A parameter neither written nor inferred takes its type from the
+        // call's position where that supplies an expected type, and its
+        // default anywhere else (language §7.1), when the default names no
+        // other parameter.
         let generics = self.ast.functions[sf].generics.clone();
+        let ret = match self.ast.functions[sf].rets[..] {
+            [r] => Some(r),
+            _ => None,
+        };
         for g in &generics {
             if let Some(d) = g.default
                 && !mi.bindings.iter().any(|(n, _)| n == &g.name)
                 && !generics.iter().any(|o| names_generic(self.ast, d, &o.name))
             {
-                mi.bindings.push((g.name.clone(), d));
+                let mut trial = mi.bindings.clone();
+                let placed = match (ret, self.callresulttype) {
+                    (Some(r), Some(exp))
+                        if names_generic(self.ast, r, &g.name)
+                            && self.bind_types(r, exp, &mut trial) =>
+                    {
+                        trial.iter().find(|(n, _)| n == &g.name).map(|&(_, t)| t)
+                    }
+                    _ => None,
+                };
+                mi.bindings.push((g.name.clone(), placed.unwrap_or(d)));
             }
         }
         let mut unbound = Vec::new();
