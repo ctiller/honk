@@ -10,6 +10,7 @@ import .ast;
 import .lexer;
 import .parser;
 import .fuzzgen;
+import .cli_args;
 
 // The directory part of path, with its trailing slash, or "".
 fn dir_of(path: const u8[:]) -> const u8[:] {
@@ -19,7 +20,7 @@ fn dir_of(path: const u8[:]) -> const u8[:] {
 }
 
 // Writes each `path NUL text NUL` entry of files.
-fn write_files(files: const u8[:]) -> bool {
+fn write_files(o: Opts, files: const u8[:]) -> bool {
     var i = 0;
     while i < files.len {
         var j = i;
@@ -28,7 +29,7 @@ fn write_files(files: const u8[:]) -> bool {
         while files[k] != 0 { k++; }
         match Fs::write_file(files[i..j], files[j + 1..k]) {
             Ok v => {},
-            Err e => { Stdio::write_err(f"honkc: cannot write {files[i..j]}\n"); return false; },
+            Err e => { error_at(o, files[i..j], "", -1, "cannot write the file"); return false; },
         }
         i = k + 1;
     }
@@ -72,7 +73,7 @@ fn add_dir(names: u8[>..]&, spans: i64[>..]&, dir: const u8[:], dnames: u8[>..]&
                 }
             }
         },
-        Err e => { Stdio::write_err(f"honkc: cannot list {dir}\n"); },
+        Err e => { Stdio::write_err(f"{dir}: error: cannot list the directory\n"); },
     }
 }
 
@@ -107,22 +108,28 @@ fn add_imports(a: ast::Ast&, src: const u8[:], m: i64, file: const u8[:], root: 
     }
 }
 
-fn fuzz_cmd(args: u8[:][:]) -> i64 {
-    var out: u8[>..] = [];
-    var first = 2;
-    if args.len > 3 && args[2] == "-o" { out.append(args[3]); first = 4; }
-    guard first < args.len else { usage(); return 2; }
-    // root: the first argument's directory, or the first argument if it is one.
+// Reports an error at offset pos of the loaded text, in module m's file.
+fn ob_error(o: Opts, names: const u8[:], spans: const i64[:], bounds: const i64[:], text: const u8[:], m: i64, pos: i64, msg: const u8[:]) {
+    let base = bounds[2 * m];
+    error_at(o, names[spans[2 * m]..spans[2 * m + 1]], text[base..bounds[2 * m + 1]], pos - base, msg);
+}
+
+fn fuzz_cmd(o: Opts, args: u8[:][:], inputs: const i64[:]) -> i64 {
+    guard inputs.len > 0 else { error_at(o, "", "", -1, "no input files"); usage(true); return 2; }
+    let first = inputs[0];
+    // root, for imports without a leading dot: the first argument's
+    // directory, or the first argument if it is one.
     var root: u8[>..] = [];
     if Fs::is_dir(args[first]) { root.append(args[first]); root.push('/'); } else { root.append(dir_of(args[first])); }
-    if out.len == 0 { out.append(root); out.append("fuzz_main.honk"); }
+    var out: u8[>..] = [];
+    out.append(if o.out >= 0 { args[o.out] } else { "fuzz_main.honk" });
     let dir = dir_of(out);
     let mine = fuzzgen::stem(out);
     var names: u8[>..] = [];
     var spans: i64[>..] = [];
     var dnames: u8[>..] = [];
     var dspans: i64[>..] = [];
-    for i in first..args.len {
+    for i in inputs {
         if Fs::is_dir(args[i]) { add_path(dnames, dspans, args[i]); } else { add_path(names, spans, args[i]); }
     }
     var d = 0;
@@ -132,7 +139,7 @@ fn fuzz_cmd(args: u8[:][:]) -> i64 {
         add_dir(names, spans, dir, dnames, dspans, mine);
         d++;
     }
-    guard spans.len > 0 else { Stdio::write_err("honkc: no .honk files given\n"); return 2; }
+    guard spans.len > 0 else { error_at(o, "", "", -1, "no .honk files given"); return 1; }
     // Load the import closure, one file at a time: module k is file k.
     var text: u8[>..] = [];
     var bounds: i64[>..] = [];
@@ -141,14 +148,14 @@ fn fuzz_cmd(args: u8[:][:]) -> i64 {
     while k < spans.len / 2 {
         var path: u8[>..] = [];
         path.append(names[spans[2 * k]..spans[2 * k + 1]]);
-        let src, ok = read(path);
+        let src, ok = read(o, path);
         guard ok else { return 1; }
         bounds.push(text.len);
         text.append(src);
         bounds.push(text.len);
         let m = parse::parse_file(a, text[..bounds[2 * k + 1]], bounds[2 * k]);
         if m < 0 {
-            report(path, text[bounds[2 * k]..bounds[2 * k + 1]], a, bounds[2 * k]);
+            report(o, path, text[bounds[2 * k]..bounds[2 * k + 1]], a, bounds[2 * k]);
             return 1;
         }
         add_imports(a, text, m, path, root, names, spans);
@@ -162,8 +169,8 @@ fn fuzz_cmd(args: u8[:][:]) -> i64 {
         let path = names[spans[2 * j]..spans[2 * j + 1]];
         if !has_main(a, text, j) {
             guard path.len > dir.len + 5 && path[..dir.len] == dir else {
-                Stdio::write_err(f"honkc: {path} is not under {dir}, where the fuzz program goes\n");
-                return 2;
+                error_at(o, path, "", -1, f"not under {dir}, where the fuzz program goes, so it cannot import the file");
+                return 1;
             }
             rel.push('.');
             for c in path[dir.len..path.len - 5] { rel.push(if c == '/' { '.' } else { c }); }
@@ -172,8 +179,21 @@ fn fuzz_cmd(args: u8[:][:]) -> i64 {
     var obs: fuzzgen::Obligation[>..] = [];
     fuzzgen::find(a, text, obs);
     var files: u8[>..] = [];
-    let count = fuzzgen::emit(a, text, obs, out, rel, files);
-    guard write_files(files) else { return 1; }
+    var skipped: i64[>..] = [];
+    let count = fuzzgen::emit(a, text, obs, out, rel, files, skipped);
+    guard write_files(o, files) else { return 1; }
+    for ob in obs {
+        if ob.claim < 0 {
+            var nm: u8[>..] = [];
+            fuzzgen::name(a, text, ob, nm);
+            ob_error(o, names, spans, bounds, text, ob.module, a.decls[ob.by].pos, f"fuzz discharges {nm}, but no proof of that name has a body to check");
+        }
+    }
+    for j in skipped {
+        var nm: u8[>..] = [];
+        fuzzgen::name(a, text, obs[j], nm);
+        ob_error(o, names, spans, bounds, text, obs[j].module, a.decls[obs[j].claim].pos, f"cannot generate inputs for {nm}, so it has no fuzzer");
+    }
     var gens = 0;
     var with_gen = 0;
     for j in 0..obs.len {
