@@ -328,6 +328,25 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// Whether `root` is the array pool `pool`'s handler borrows (effects
+    /// §3.7: the pool may be "a parameter the handler owns or borrows"):
+    /// the region's reference to it (`__iK_p__b`) is rooted exactly there.
+    pub fn borrowed_pool_at(&self, pool: VarDefId, root: Option<VarDefId>) -> bool {
+        let Some(root) = root else { return false };
+        let gname = &self.ast.vardefs[pool].name;
+        let Some(local) = (self.ast.surface.borrowed_pools.iter())
+            .find(|(_, g)| *g == gname)
+            .map(|(l, _)| l)
+        else {
+            return false;
+        };
+        self.ast.vardefs.iter().any(|v| {
+            v.name == *local
+                && v.ref_prov.roots.exact()
+                && v.ref_prov.roots.root(&self.ast.vardefs) == Some(root)
+        })
+    }
+
     pub fn pool_of(&mut self, r: Option<VarDefId>) -> Option<VarDefId> {
         let r = r?;
         if self.ast.vardefs[r].is_global {
