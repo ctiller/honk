@@ -376,8 +376,8 @@ fn become_frame_arg(ast: &Ast, n: NodeId, ref_params: &[String]) -> Option<(Line
         .find_map(|c| become_frame_arg(ast, c, ref_params))
 }
 
-/// A constant global is never modified, and its initializer calls only
-/// functions whose row is empty (language §11.1).
+/// A constant global is never modified, and its initializer handles every
+/// capability it uses other than `Check` and `Abort` (language §11.1).
 fn constants(ast: &mut Ast) -> bool {
     const GROWS: [&str; 8] = [
         "push",
@@ -400,10 +400,10 @@ fn constants(ast: &mut Ast) -> bool {
         {
             consts.extend(names.iter().cloned());
             if let Some(&init) = inits.first()
-                && let Some((at, f)) = effectful_call(ast, init)
+                && let Some((at, f, e)) = effectful_call(ast, init, &[])
             {
                 let msg = format!(
-                    "the initializer of {} calls {f}, whose row is not empty",
+                    "the initializer of {} calls {f}, which uses {e}, and nothing inside the initializer handles it",
                     names[0]
                 );
                 return report(ast, at, msg);
@@ -451,23 +451,47 @@ fn constants(ast: &mut Ast) -> bool {
 }
 
 /// A call in `n` of a function whose written row is not empty.
-fn effectful_call(ast: &Ast, n: NodeId) -> Option<(Line, String)> {
+/// The first call in an initializer of a function whose written row uses a
+/// capability, other than `Check` or `Abort`, that no `with` inside the
+/// initializer handles (language §11.1): its line, the function, and the
+/// capability.
+fn effectful_call(ast: &Ast, n: NodeId, handled: &[String]) -> Option<(Line, String, String)> {
     if let NodeKind::Call { callee, .. } = &ast.nodes[n].kind
         && let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind
     {
         let (leaf, q_ns, _) = split_name(name, ns);
+        let unhandled = |f: FnId| {
+            let sf = &ast.functions[f];
+            if !sf.has_effect_row {
+                return None;
+            }
+            sf.effects.iter().find_map(|e| {
+                let q = super::effect_qname(ast, &e.name, &e.ns);
+                (!matches!(e.name.as_str(), "Check" | "Abort") && !handled.contains(&q))
+                    .then(|| e.name.clone())
+            })
+        };
         if let Some(fs) = ast.find_ns(q_ns).and_then(|t| t.function_map.get(leaf))
-            && fs
-                .iter()
-                .all(|&f| ast.functions[f].has_effect_row && !ast.functions[f].effects.is_empty())
             && !fs.is_empty()
+            && fs.iter().all(|&f| unhandled(f).is_some())
+            && let Some(e) = unhandled(fs[0])
         {
-            return Some((ast.nodes[n].line, leaf.to_string()));
+            return Some((ast.nodes[n].line, leaf.to_string(), e));
         }
     }
+    let mut inner;
+    let handled = match super::rows::with_effect(ast, n) {
+        Some(e) => {
+            inner = handled.to_vec();
+            inner.push(e);
+            &inner[..]
+        }
+        None => handled,
+    };
     let mut kids = Vec::new();
     children(ast, n, |c| kids.push(c));
-    kids.into_iter().find_map(|c| effectful_call(ast, c))
+    kids.into_iter()
+        .find_map(|c| effectful_call(ast, c, handled))
 }
 
 /// `str(...)` is gone: an interpolated literal builds text (§3.7).

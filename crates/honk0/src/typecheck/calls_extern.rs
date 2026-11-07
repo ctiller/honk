@@ -425,7 +425,25 @@ impl<'a> TypeCheck<'a> {
                     ),
                 );
             }
-            if self.ast.types[t].carries_pool(&self.ast.types) {
+            let resizable = |k: &TypeKind| {
+                matches!(
+                    k,
+                    TypeKind::Array {
+                        akind: ArrayKind::Grow | ArrayKind::GrowShrink,
+                        ..
+                    }
+                )
+            };
+            let pointee = match &self.ast.types[t].kind {
+                TypeKind::Ref { sub, .. } => *sub,
+                _ => t,
+            };
+            if resizable(&self.ast.types[pointee].kind) {
+                self.error_line(
+                    sf_line,
+                    format!("export fn {sf_name}: parameter {} is a resizable array, which is prohibited at the export boundary (§7.11)", params[i].name),
+                );
+            } else if self.ast.types[t].carries_pool(&self.ast.types) {
                 self.error_line(
                     sf_line,
                     format!("export fn {}: parameter {} uses a reusable pool and has no public C representation", sf_name, params[i].name),
