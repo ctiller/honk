@@ -35,3 +35,8 @@ its entry, and its review checks the fix.
   calling `fn pick(i: i64) -> i64 / {} { let a: i64[3] = [7, 8, 9]; a[i] }`
   leaves `Check` unhandled and is valid). The oracle still follows. Fix: add
   "other than `Check` and `Abort`" to the comment.
+* `tests/coverage/cgn_eq_resizable_self.honk`: its comment concludes "a
+  resizable struct equals itself", which §4.5's `NaN != NaN` refutes in
+  general (with an `f64` member holding NaN, `x == x` is false). The oracle
+  holds, since this case's struct has no float member. Fix: "so this
+  resizable struct equals itself".
