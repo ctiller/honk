@@ -255,6 +255,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             let _ = self.parse_excl_clause();
             let eline = self.loc();
             let (ns, name) = self.parse_qualified_name();
+            // `::C` names the global namespace's C (language §11.1).
+            let (ns, name) = match name.strip_prefix("::") {
+                Some(g) => (String::new(), g.to_string()),
+                None => (ns, name),
+            };
             let args = self.parse_tyargs();
             effects.push(EffectRef {
                 name,

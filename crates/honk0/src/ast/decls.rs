@@ -417,7 +417,10 @@ impl std::ops::IndexMut<usize> for FnSpecVec {
 
 pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
     if let Some(rest) = name.strip_prefix("::") {
-        (rest, "", true)
+        match rest.rfind("::") {
+            Some(pos) => (&rest[pos + 2..], &rest[..pos], true),
+            None => (rest, "", true),
+        }
     } else if let Some(pos) = name.rfind("::") {
         (&name[pos + 2..], &name[..pos], true)
     } else {

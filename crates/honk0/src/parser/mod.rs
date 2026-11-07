@@ -189,7 +189,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                     self.advance();
                     segs.push(self.expect_ident_context("qualified name"));
                 }
-                return (cur_ns, segs.join("::"));
+                // Kept absolute: `::A::b` is b in the global namespace's A
+                // (language §11.1), never the current namespace's A.
+                return (cur_ns, format!("::{}", segs.join("::")));
             }
             (cur_ns, format!("::{name}"))
         } else {
