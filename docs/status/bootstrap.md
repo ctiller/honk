@@ -8,11 +8,11 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 2,875 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,037
-  rejection tests matched, 808 programs run through the embedded `libtcc` JIT,
+* **`honk0 test`**: 2,902 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,037
+  rejection tests matched, 835 programs run through the embedded `libtcc` JIT,
   every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
   lists none), 100.0% passing.
-* **`honk0 test --native`**: the same result in ~14 s: each of the 808
+* **`honk0 test --native`**: the same result in ~14 s: each of the 835
   programs is emitted as C99 and compiled with the host `cc` instead of the JIT.
   The strict-C gate (`cargo test`) builds copies of four cases, kept in
   `crates/honk0/tests/fixtures/`, with `-std=c99 -pedantic -Wall -Wextra
@@ -30,7 +30,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `Process::run` (only a fake handler), and its Windows path has not been
   compiled. It admits proof obligations without checking them.
 * **`crates/lean-kernel`**: `Level` enum only.
-* **`tests/`**: 2,859 `.honk` files across `coverage/`, `syntax/`, `typing/`, `lifetimes/`,
+* **`tests/`**: 2,886 `.honk` files across `coverage/`, `syntax/`, `typing/`, `lifetimes/`,
   `codegen/`, `optimizer/`, `runtime/`, `storage/`, `stdlib/`, `threads/`,
   `packages/`, `effects/`, `programs/`, `globals/`, `proofs/`, `errors/`, and
   `errors_tc/`.
@@ -39,13 +39,13 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   honkc/main.honk -o build/honkc0` (~7 s); `honk0 check honkc/main.honk`
   passes (~0.8 s). CLI: `version`, `lex`, `parse`, `dump`, `generate-fuzzers`. Demands
   in `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
-  `generate-fuzzers`. Over the 2,880 files of `tests/` and `stdlib/`, checked
+  `generate-fuzzers`. Over the 2,907 files of `tests/` and `stdlib/`, checked
   against each file's frontmatter: `build/honkc0 lex` (~1.5 s) reports
   errors in exactly the 12 parse rejections whose diagnostic is a lexer's, each
-  at their line, column and message; `build/honkc0 parse` parses the 2,778
+  at their line, column and message; `build/honkc0 parse` parses the 2,805
   other cases and matches 79 of the 102 parse rejections (the other 23 need
   checks honk0 makes after parsing). `build/honkc0 dump` output re-parses and
-  dumps identically for all 2,834 files of `tests/`, `stdlib/` and `honkc/`
+  dumps identically for all 2,861 files of `tests/`, `stdlib/` and `honkc/`
   that parse. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
   fuzzers over 33 files, one by `fuzz(gen)` with its 2 generator demands
   unproved; built (~9 s) and run with `all 20000`, all 12 pass (~4.5 s).
