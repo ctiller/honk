@@ -158,7 +158,7 @@ impl<'a> CodeGen<'a> {
                 let size = self.fixed_size(elem);
                 if size != 0 {
                     self.l(format!(
-                        "if ({count}) memmove({base}, {src}.data, (size_t){count} * {size});"
+                        "if ({count} && {src}.data) memmove({base}, {src}.data, (size_t){count} * {size});"
                     ));
                 }
                 vec![]

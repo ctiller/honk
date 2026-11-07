@@ -79,7 +79,7 @@ typedef struct {
 static GS_TLS gs_contained *gs_contain;
 /* Releases the program stacks (native.rs) a jump out of them leaves. */
 struct gs_onst;
-static void gs_onst_unwind(struct gs_onst *to);
+static GS_NORETURN void gs_onst_longjmp(struct gs_onst *to, jmp_buf *jb);
 
 /* The end of a failed check or abort(msg) (§9.3), whose message is `len`
    bytes at `msg` and the location after it. A contained worker's keeps the
@@ -109,8 +109,7 @@ static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const ch
         memmove(text, text + pre, (size_t)(len + loc - 1));
         gs_contain->msg = text;
         gs_contain->len = len + loc - 1;
-        gs_onst_unwind(NULL);
-        gs_longjmp(gs_contain->jump, 1);
+        gs_onst_longjmp(NULL, &gs_contain->jump);
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
@@ -414,17 +413,36 @@ static GS_UNUSED void gs_regions_init(void) {
         gs_panic("cannot install data stack fault handler");
 }
 
-/* Run by each thread program's thread as it starts. TinyCC's kernel32.def
-   does not list SetThreadStackGuarantee, so a program it builds looks it up. */
-static GS_UNUSED void gs_native_stack_init(void) {
+/* Sets the calling stack's fault guarantee and returns its [lo, hi) bounds.
+   TinyCC's kernel32.def lists neither, so a program it builds looks them up. */
+static GS_UNUSED void gs_win_stack_bounds(uintptr_t *lo, uintptr_t *hi) {
     ULONG room = GS_STACK_GUARANTEE;
+    ULONG_PTR low = 0, high = 0;
     #ifdef __TINYC__
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
         BOOL (WINAPI *guarantee)(PULONG) = (BOOL (WINAPI *)(PULONG))GetProcAddress(
-            GetModuleHandleA("kernel32.dll"), "SetThreadStackGuarantee");
+            k32, "SetThreadStackGuarantee");
+        void (WINAPI *limits)(PULONG_PTR, PULONG_PTR) =
+            (void (WINAPI *)(PULONG_PTR, PULONG_PTR))GetProcAddress(
+                k32, "GetCurrentThreadStackLimits");
         if (guarantee) guarantee(&room);
+        if (limits) limits(&low, &high);
     #else
         SetThreadStackGuarantee(&room);
+        GetCurrentThreadStackLimits(&low, &high);
     #endif
+    *lo = (uintptr_t)low;
+    *hi = (uintptr_t)high;
+}
+
+/* Run by each thread program's thread as it starts. */
+static GS_UNUSED void gs_native_stack_init(void) {
+    uintptr_t lo = 0, hi = 0;
+    gs_win_stack_bounds(&lo, &hi);
+    if (hi > lo) {
+        size_t room = hi - lo < 4 * (size_t)GS_STACK_HEADROOM ? (hi - lo) / 4 : GS_STACK_HEADROOM;
+        gs_stack_limit = lo + room;
+    }
 }
 
 static GS_UNUSED void gs_native_stack_free(void) {}

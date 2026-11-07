@@ -36,10 +36,26 @@ impl<'a> TypeCheck<'a> {
         {
             pe.discovering = true;
         }
-        for a in c_args {
+        // A call argument of an already resolved callee takes its expected
+        // type from the parameter, so a defaulted generic of its own binds
+        // from there (language §7.1).
+        let (single, off) = (
+            if cands.len() == 1 {
+                Some(cands[0])
+            } else {
+                None
+            },
+            argnodes.len(),
+        );
+        for (i, a) in c_args.into_iter().enumerate() {
+            let want = single
+                .filter(|_| matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
+                .and_then(|f| self.ast.functions[f].params.get(i + off).and_then(|p| p.ty))
+                .map(|pt| self.ast.types[pt].ref_sub().unwrap_or(pt))
+                .filter(|&pt| !self.has_generics(pt));
             let saved_argpath = self.argpath;
             self.argpath = Some(a);
-            let mut v = self.check_v(a, None);
+            let mut v = self.check_v(a, want);
             self.argpath = saved_argpath;
             if nomatch.is_some() && self.is_pending_array(v.ty) {
                 if let Some(nm) = &mut nomatch {

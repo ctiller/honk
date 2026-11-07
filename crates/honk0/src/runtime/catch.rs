@@ -55,8 +55,7 @@ static void gs_catch_throw(const void *msg, int64_t len) {
     gs_caught_fail_k = kind;
     for (int i = 0; i < 3; i++) gs_caught_a[i] = gs_fail_args[i];
     gs_ncatch = at;
-    gs_onst_unwind(gs_catches[at].onst);
-    gs_longjmp(gs_catches[at].jump, 1);
+    gs_onst_longjmp(gs_catches[at].onst, &gs_catches[at].jump);
 }
 
 GS_API int64_t gs_caught_kind(void) { return gs_caught_k; }

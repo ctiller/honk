@@ -424,6 +424,9 @@ impl<'a> TypeCheck<'a> {
                     }
                     _ => None,
                 };
+                if placed.is_none() && ret.is_some_and(|r| names_generic(self.ast, r, &g.name)) {
+                    self.defaulted_calls.insert(c);
+                }
                 mi.bindings.push((g.name.clone(), placed.unwrap_or(d)));
             }
         }

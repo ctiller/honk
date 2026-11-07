@@ -485,6 +485,15 @@ impl<'a> TypeCheck<'a> {
         self.joinpath = saved_joinpath;
         self.cur.joinprobes -= 1;
 
+        // A branch whose value is a call typed by a generic's default takes
+        // its type from a sibling branch of known type instead (§7.1).
+        if let Some(t) = self.sibling_for_default(x) {
+            self.restore_flow(&entry);
+            self.cur.pendingwarnings.truncate(warnbase);
+            self.cur.growlog.truncate(growbase);
+            return check(self, Some(t));
+        }
+
         if v.joinslice && !v.joinhasslice {
             if self.argpath != Some(x) {
                 self.no_array_join(&v);
@@ -521,6 +530,41 @@ impl<'a> TypeCheck<'a> {
             self.retype_branches(x, vt);
         }
         self.temp_copy(v)
+    }
+
+    /// For an `if` or `match` with a branch valued by a call whose generic
+    /// fell back to its default: the type of a sibling branch that is known.
+    fn sibling_for_default(&self, x: NodeId) -> Option<TypeId> {
+        let mut tails = Vec::new();
+        self.branch_tails(x, &mut tails);
+        let defaulted = |n: NodeId| self.defaulted_calls.contains(&n);
+        if !tails.iter().any(|&t| defaulted(t)) {
+            return None;
+        }
+        tails.into_iter().filter(|&t| !defaulted(t)).find_map(|t| {
+            let ty = self.ast.nodes[t].expr_type?;
+            let ty = self.ast.types[ty].ref_sub().unwrap_or(ty);
+            (!matches!(self.ast.types[ty].kind, TypeKind::Void)).then_some(ty)
+        })
+    }
+
+    fn branch_tails(&self, x: NodeId, out: &mut Vec<NodeId>) {
+        match &self.ast.nodes[x].kind {
+            NodeKind::IfExpr { then_b, else_b, .. } => {
+                self.branch_tails(*then_b, out);
+                if let Some(e) = else_b {
+                    self.branch_tails(*e, out);
+                }
+            }
+            NodeKind::MatchExpr { arms, .. } => {
+                for b in arms.iter().filter_map(|a| a.body) {
+                    self.branch_tails(b, out);
+                }
+            }
+            NodeKind::Block { tail: Some(t), .. } => out.push(*t),
+            NodeKind::Block { .. } => {}
+            _ => out.push(x),
+        }
     }
 
     pub fn check_if(&mut self, x: NodeId, expected: Option<TypeId>, wantvalue: bool) -> Val {

@@ -205,7 +205,8 @@ static void gs_jit_exit(int code);
 
 static void gs_jit_exit(int code) {
     gs_jit_status = code;
-    longjmp(gs_jit_jump, 1);
+    gs_ncatch = 0;
+    gs_onst_longjmp(NULL, &gs_jit_jump);
 }
 
 const GooseJitSymbol *goose_jit_symbols(void) {
@@ -226,9 +227,7 @@ const GooseJitSymbol *goose_jit_symbols(void) {
             GS_JIT_SYMBOL(realloc)
             GS_JIT_SYMBOL(free)
             GS_JIT_SYMBOL(abs)
-#ifndef _WIN32
             GS_JIT_SYMBOL(_setjmp)
-#endif
 #define GS_JIT_MATH(fn) GS_JIT_SYMBOL(fn) GS_JIT_SYMBOL(fn##f)
             GS_JIT_MATH(sqrt)
             GS_JIT_MATH(sin)
