@@ -23,10 +23,11 @@ regression. Compress or simplify before splitting a file.
 | status | `docs/status/` | what is |
 | history | git | what was, and why it changed |
 
-* **Design** is the thing itself, in the present tense: "a reference is
-  stable for the life of the value beneath it", not "we decided" or
-  "will be". No history, no "currently". A rejected alternative may stay
-  when it stops someone re-proposing it.
+* **Design** is the thing itself, with no history: "a reference is stable
+  for the life of the value beneath it", not "we decided" or "used to".
+  Forward-looking notes are fine, such as a design debt and the candidate
+  designs for paying it. A rejected alternative may stay when it stops
+  someone re-proposing it.
 * **Status** is a summary: per component, what exists, the command that
   checks it, and the last result. No plans. It never describes what code
   or tests do; they say that themselves. Replace status; don't append to it.
