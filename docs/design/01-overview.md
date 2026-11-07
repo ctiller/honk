@@ -16,8 +16,8 @@ elements, so a reference into a data stack is stable for the life of the
 value beneath it.
 
 Memory safety is enforced statically through reference root tracking,
-shrink rules, and `const` writability rules, with no manual lifetime
-annotations and no run-time reader/writer reference counts. Where static
+shrink rules, borrow rights, and `const` writability rules, with no
+run-time reader/writer reference counts. Where static
 flow analysis is too conservative to discharge an obligation, an
 in-language proof (`by { ... }`) discharges it statically.
 
