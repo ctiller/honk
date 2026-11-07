@@ -24,7 +24,7 @@ bounds-check elimination) are library functions from `ExecFn` to `ExecFn`:
   `fn_model(input)` and `fn_model(result)` under the obligations proved at
   each eliminated `Check` site.
 * Whole-function properties (`verified(checkfree)`, `verified(abortfree)`,
-  `verified(total)`) are checked against `fn_model(&output)` of the
+  `verified(total)`) are checked against `fn_model(output)` of the
   rewritten `ExecFn` before backend emission.
 
 ## 5.3 Invocable lowering (`lower(p, target)`)
@@ -41,7 +41,7 @@ let spirv_bytes: const u8[:] = lower(my_shader_program, Target.SpirV);
 * Calling `lower(p, target)` specializes `p` against the handlers in scope
   and the target's platform capabilities, runs the verified rewrite passes to
   produce `f: ExecFn`, checks the backend's `requires` obligations over
-  `fn_model(&f)`, and evaluates the backend to a compile-time `u8[:]`
+  `fn_model(f)`, and evaluates the backend to a compile-time `u8[:]`
   constant.
 * **Host C99 and `libtcc` JIT** form the built-in baseline backend shared
   by `honk0` and `honkc`. `honk0` omits `lower(p, target)` and emits host

@@ -40,9 +40,9 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
   overload it resolves to.
 * A written row bounds its function: every capability the function uses and
   does not handle appears in it.
-* An instance in a row may be marked `excl G` or `excl(entries) G` when
-  the function calls an `excl` member of it (§3.7), for a member `entries`
-  that no index type names.
+* A bare capability or an instance in a row may be marked `excl G` or
+  `excl(entries) G` when the function calls an `excl` member of it (§3.7),
+  for a member `entries` that no index type names.
 * The implicit `Check` and `Abort` capabilities (§3.3), and the implicit
   capability of `return … from` (language §7.9), are always permitted and are
   omitted from written rows.
@@ -77,9 +77,8 @@ member's parameters, and every path through it ends in one of four exits:
   this handler's `with` (§3.4, language §7.9).
 
 Falling off the end of a control body is a compile error, except on a path
-that completion inference (language §7.3) shows does not continue: one that
-ends the process (`exit`), loops forever, or calls a function that never
-resumes its caller. A plain `return` and a bare `guard c;` are compile errors
+that completion inference (language §7.3) shows does not continue, such as a
+call of `exit` or `native_stack_overflow_abort`. A plain `return` and a bare `guard c;` are compile errors
 in a control body. `resume` and `unwind` belong to the nearest control body:
 they cannot appear in a nested function, block literal, or `defer` inside it.
 In a named handler or a capability's default (§3.6), `unwind e` is checked
@@ -100,7 +99,7 @@ handler Counter(sum: i64&) for Emit<i64> {
 }
 
 var total = 0;
-let res = with Counter(&total) { step() };
+let res = with Counter(total) { step() };
 ```
 
 A member's `ensures` clauses (proofs §4) state how its handlers may exit:

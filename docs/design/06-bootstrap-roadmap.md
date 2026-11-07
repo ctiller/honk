@@ -33,30 +33,14 @@ Rust crates as appropriate):
   `bv_decide`) and DAG-shared Lean kernel proof export.
 * Self-hosted Lean kernel checker.
 
-### Build order: demands and evidence before code generation
+### Demands and evidence
 
-`honkc` is built with its evidence ahead of its back end, so demands
-constrain each pass as it is written (proofs §4.4):
-
-1. **Demands first.** Each pass gets a demand file (its structs, functions,
-   and contracts) before its implementation; `honkc check` on the demand
-   alone verifies well-typedness.
-2. **Front end, then evidence.** The front end comes first, then the evidence
-   machinery, then `ExecFn`, lowering, and code generation, written against
-   demands that already have evidence. Until `honkc` generates code, `honk0`
-   builds and runs it (§6.3 stage 1).
-3. **Fuzzing before proof.** The first evidence tier is `fuzz` (proofs §4.4):
-   `honkc generate-fuzzers <files>` writes one ordinary admit-mode Honk
-   program containing a fuzzer per obligation discharged by `fuzz()` or
-   `fuzz(gen)`, and `honk0` builds it; run with a fuzzer's name, the program
-   runs that one fuzzer and reports its samples and any counterexample.
-   Built-in proof automation and the kernel checker follow and replace
-   fuzzing one obligation at a time.
-4. **Generator demands during the bootstrap.** A custom generator's
-   soundness and retraction demands (`verified(proven)`, proofs §4.4) cannot
-   be proved before the prover exists: until it does, `honkc` accepts them at
-   `sorry`, counts them in the `check` report, and keeps forbidding `sorry`
-   for every other demand.
+Each `honkc` pass has a demand file (its structs, functions, and contracts;
+proofs §4.4), and `honkc check` on the demand alone verifies
+well-typedness. `honkc generate-fuzzers <files>` writes one admit-mode Honk
+program with a fuzzer per obligation discharged by `fuzz()` or `fuzz(gen)`;
+run with a fuzzer's name, it runs that fuzzer and reports its samples and
+any counterexample. Obligations take the evidence tiers of proofs §4.4.
 
 ## 6.3 Stage chain and fixed point
 

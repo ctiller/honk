@@ -7,11 +7,11 @@ Every type belongs to exactly one *size class*:
 * **fixed**: byte size is a compile-time constant (after monomorphization).
 * **variable**: size is chosen at construction time and never changes afterwards.
 * **resizable**: size may change after construction. Two flavors: *grow-only* and *grow-shrink*.
-* **root**: an explicitly declared `root struct`, grouping independently stored fields under one owning lifetime. It has no contiguous value layout and may only be owned by a local, a constant global, or a handler parameter (§3.4).
+* **root**: an explicitly declared `root struct`, grouping independently stored fields under one owning lifetime. It has no contiguous value layout and may only be owned by a local, a constant global, or an owned (`var`) handler parameter (§3.4).
 
 An ordinary compound type's class is the max over its parts (fixed < variable < resizable), subject to the placement rules in §3.4. Root structs retain their class regardless of their fields; references to them are fixed-size.
 
-Additionally, a type is **flat** if it contains no references, slices, or relative references at any depth and is not a root struct. Only flat values may cross thread boundaries (§11.2).
+Additionally, a type is **flat** if it contains no references, slices, or relative references at any depth and is not a root struct. Only flat values, of types naming no capability instance (§3.11, effects §3.7), may cross thread boundaries (§11.2).
 
 ## 1.2 Memory model
 
@@ -22,7 +22,7 @@ A Honk program's memory consists of:
 * **Static data**: string literals and constant globals, whose initializers run at compile time. This read-only storage is shared by all program instances (§11.1, §11.2).
 * **Atomic globals**: integers and `bool`s changed only by atomic operations, the one writable storage every thread shares (§11.1).
 
-There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals or by a handler's owned (`var`) parameters (§3.4, effects §3.7). (The runtime itself may allocate internally for thread queues, §11.2.)
+There is no general-purpose heap and no `malloc`. All dynamic allocation is expressed as values living on data stacks, owned by locals, by-value parameters (§7.2), owned (`var`) handler parameters (§3.4, effects §3.7), or a program's storage (§11.3). (The runtime itself may allocate internally for thread queues, §11.2.)
 
 Rewinding a data stack reclaims its storage for subsequent allocations, while normally keeping its pages committed. After a large workload, the runtime may return unused complete pages of a thread program's stacks to the operating system. This preserves all live values and the virtual reservations; subsequent growth remains valid.
 

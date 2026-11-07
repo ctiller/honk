@@ -10,10 +10,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   the strict-C gate) pass.
 * **`honk0 test`**: 2,698 suite roots (`tests/` + `stdlib/`) in ~2 s: 24
   rejection tests matched, no programs run, every `spec` entry resolved; 2,643
-  known failures listed in `tests/baseline/honk0.txt`, 2.0% passing. The
-  suite is written to the current specification (capabilities, `program`,
+  known failures listed in `tests/baseline/honk0.txt`, 2.0% passing. `tests/`
+  is written to the current specification (capabilities, `program`,
   interpolated literals, constant and atomic globals), which honk0 does not
-  implement yet, so nearly every case is a known failure.
+  implement yet, so nearly every case is a known failure; `stdlib/` is
+  honk0's and still uses the earlier effects forms (prelude `effect`
+  declarations, `default handler`s).
 * **`honk0 test --native`**: the same result; with no programs run, no
   emitted C99 is compiled. The strict-C gate (`cargo test`) builds copies of
   four cases, kept in `crates/honk0/tests/fixtures/` in the language honk0
