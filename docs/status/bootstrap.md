@@ -59,7 +59,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   reports errors in 21, each a parse rejection matched at its line, column and
   message; the parser parses all 3,115 other cases and matches 103 of the 131
   parse rejections (the other 28 need checks honk0 makes after parsing); and
-  all 3,458 files of `tests/`, `stdlib/` and `honkc/` that parse dump to text
+  all 3,460 files of `tests/`, `stdlib/` and `honkc/` that parse dump to text
   that re-parses and dumps identically. `build/honkc0 generate-fuzzers
   honkc/main.honk` writes 12 fuzzers over 35 files, one by `fuzz(gen)` with
   its 2 generator demands unproved; built (~9 s) and run with `all 20000`, all
