@@ -140,6 +140,47 @@ pub fn diag_line(ast: &Ast, d: &Diagnostic) -> String {
 /// The report of a rejected input: its first error, the one acceptance
 /// cases fix (tools §7.2). honk0 stops at it, so no later report is only a
 /// consequence of it.
+/// Errors after the first, each standing on its own (tools §7.2): the
+/// function holding each error found is treated as broken, so its callers
+/// are not checked past it, and the program is checked again. Only errors
+/// after the first in source order are kept, so it stays the first.
+fn later_errors(files: &[PathBuf], stdlib_dirs: &[PathBuf], first: &Ast) -> Vec<String> {
+    const MAX_ERRORS: usize = 20;
+    let key = |d: &crate::diag::Diagnostic| (d.file_idx, d.line, d.col);
+    let Some(d0) = first.diagnostics.first() else {
+        return Vec::new();
+    };
+    let start = key(d0);
+    let mut found: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(diag_line(first, d0));
+    let mut at = crate::runner::function_at(first, d0);
+    while let Some(f) = at {
+        if found.len() + 1 >= MAX_ERRORS {
+            break;
+        }
+        crate::runner::SKIP_FNS.lock().unwrap().push(f);
+        let Ok((_, ast)) = crate::runner::check_files(files, stdlib_dirs, false, true) else {
+            break;
+        };
+        let Some(d) = ast.diagnostics.first() else {
+            break;
+        };
+        let line = diag_line(&ast, d);
+        let next = crate::runner::function_at(&ast, d);
+        if !seen.insert(line.clone()) || next == Some(f) {
+            break;
+        }
+        if key(d) > start {
+            found.push((d.file_idx, d.line, d.col, line));
+        }
+        at = next;
+    }
+    crate::runner::SKIP_FNS.lock().unwrap().clear();
+    found.sort();
+    found.into_iter().map(|e| e.3).collect()
+}
+
 pub fn first_error(ast: &Ast) -> Option<String> {
     ast.diagnostics.first().map(|d| diag_line(ast, d))
 }
@@ -181,6 +222,11 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
             match first_error(&ast) {
                 Some(e) => {
                     eprintln!("{e}");
+                    if !parse_only {
+                        for later in later_errors(files, stdlib_dirs, &ast) {
+                            eprintln!("{later}");
+                        }
+                    }
                     1
                 }
                 None => 0,
