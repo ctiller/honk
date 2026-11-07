@@ -55,7 +55,10 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   (§3.5). Matching a fixed-mode ADT (even through a reference) offers
   by-value binding only. Matching a resizable ADT likewise provides
   by-value binding only, since whole assignment can replace its variant
-  (§4.4). A variant can never be reassigned through an `&`-binder. A
+  (§4.4). Such a binder of a non-fixed payload binds in place, never
+  copying: matching a variable names that variable's storage, a borrow of
+  it for the arm (so a whole assignment of the variable there conflicts with
+  it, §9.6), and matching a temporary binds its payload directly. A variant can never be reassigned through an `&`-binder. A
   payload holding self-relative references binds by reference only (§3.9).
 * **Arm expansions**: an arm list may hold `const for` expansions (§6.5)
   beside written arms; their arms flatten first and must obey all pattern

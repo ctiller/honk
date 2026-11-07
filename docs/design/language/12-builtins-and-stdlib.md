@@ -11,6 +11,7 @@ The language defines the following built-in functions:
 | `abort` | `abort<T = ()>(msg: const u8[:]) -> T` | Performs `Abort::abort(msg)`, so it types as whatever its position needs (§7.1); unhandled, prints `honk runtime error: ` and the message and terminates without unwinding (§9.3, effects §3.3). |
 | `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Abort` does, using no capability (§9.3). |
 | `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |
+| `trim_memory` | `trim_memory()` | Asks the runtime to return the unused complete pages of the calling thread's data stacks to the operating system (§1). |
 | `copy` | `copy(x: T) -> T` | Produces an independent value copy of `x` (§4.1). |
 | `default` | `default<T>() -> T` | Returns the default value of fixed type `T`, applying declared field defaults recursively (§4.2). |
 | `hardware_threads` | `hardware_threads() -> i64` | Sizing recommendation bounded by data-stack address reservations (§11.2). |
