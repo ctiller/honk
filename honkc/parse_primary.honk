@@ -1,0 +1,602 @@
+// Parsing primary expressions: literals, names, struct literals, array
+// literals, `with`, `const for`, function values and interpolated
+// literals (honk0 parser/primary.rs, fstr.rs).
+namespace parse;
+import .demand.parser;
+import .ast;
+import .token;
+import .lexer;
+
+// `<T, U>` after a name, if what follows makes it type arguments (before
+// `(`, `{`, or `.name {`): the list, and whether it was one. Otherwise
+// nothing is consumed.
+fn try_parse_tyargs(a: ast::Ast&, p: Parser&) -> ast::List {
+    let mark = a.scratch.len;
+    let s = p_spec_begin(p);
+    p_adv(a, p);
+    var ok = true;
+    loop {
+        let t = parse_type(a, p, false);
+        if p.failed { ok = false; break; }
+        a.scratch.push(t);
+        if p_kind(a, p) != tok::Kind.Comma { break; }
+        p_adv(a, p);
+        if p_kind(a, p) == tok::Kind.Gt || p_kind(a, p) == tok::Kind.Shr { break; }
+    }
+    if ok {
+        if p.half != p.i && a.toks[p.i].kind == tok::Kind.Shr { p.half = p.i; }
+        else if p_kind(a, p) == tok::Kind.Gt { p_adv(a, p); }
+        else { ok = false; }
+    }
+    if ok {
+        let k = p_kind(a, p);
+        var good = k == tok::Kind.LParen || (k == tok::Kind.LCurly && !p.in_cond);
+        if !good && k == tok::Kind.Dot && !p.in_cond {
+            let s2 = p_save(p);
+            p_adv(a, p);
+            if p_kind(a, p) == tok::Kind.Ident {
+                p_adv(a, p);
+                if p_kind(a, p) == tok::Kind.LCurly { good = true; }
+            }
+            p_restore(p, s2);
+        }
+        ok = good;
+    }
+    let fine = p_spec_end(p, s);
+    if !ok || !fine {
+        p_restore(p, s);
+        a.scratch.resize(mark);
+        return ast::List { first: 0, n: -1 };
+    }
+    let l = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l;
+}
+
+fn parse_primary(a: ast::Ast&, p: Parser&) -> i64 {
+    let pos = p_pos(a, p);
+    let k = p_kind(a, p);
+    if k == tok::Kind.IntLit || k == tok::Kind.CharLit {
+        let t = p.i;
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.IntLit { tok: t }, pos);
+    }
+    if k == tok::Kind.FltLit {
+        let t = p.i;
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.FltLit { tok: t }, pos);
+    }
+    if k == tok::Kind.StrLit {
+        let t = p.i;
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.StrLit { tok: t }, pos);
+    }
+    if k == tok::Kind.FStrLit { return parse_fstr(a, p); }
+    if k == tok::Kind.True || k == tok::Kind.False {
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.BoolLit { v: k == tok::Kind.True }, pos);
+    }
+    if k == tok::Kind.NullLit {
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.NullLit, pos);
+    }
+    if k == tok::Kind.SelfKw {
+        p_adv(a, p);
+        return mk(a, p, ast::Expr.SelfRef, pos);
+    }
+    if k == tok::Kind.Const && p_nkind(a, p) == tok::Kind.For { return parse_const_for_mode(a, p, 0, pos); }
+    if k == tok::Kind.LCurly { return parse_fun_val(a, p, pos); }
+    if k == tok::Kind.LParen && p_nkind(a, p) == tok::Kind.RParen {
+        p_adv(a, p);
+        p_adv(a, p);
+        let ty = mk_t(a, p, ast::Type.Unit, pos);
+        return mk(a, p, ast::Expr.StructLit { ty: ty, inits: p_empty(), rest: false }, pos);
+    }
+    if k == tok::Kind.LParen {
+        p_adv(a, p);
+        let sc = p.in_cond;
+        let sl = p.stmt_level;
+        let se = p.stmt_ended;
+        p.in_cond = false;
+        p.stmt_level = false;
+        p.stmt_ended = false;
+        let e = parse_expr(a, p);
+        p.in_cond = sc;
+        p.stmt_level = sl;
+        p.stmt_ended = se;
+        expect_ctx(a, p, tok::Kind.RParen, "parenthesized expression");
+        return e;
+    }
+    if k == tok::Kind.LBracket { return parse_array_lit(a, p, pos); }
+    if k == tok::Kind.Ident || k == tok::Kind.ColonColon {
+        if p_is(a, p, "with") && (p_nkind(a, p) == tok::Kind.Ident || p_nkind(a, p) == tok::Kind.ColonColon) {
+            return parse_with_expr(a, p, pos);
+        }
+        let q = parse_qname(a, p);
+        if p_kind(a, p) == tok::Kind.Lt {
+            let tyargs = try_parse_tyargs(a, p);
+            if tyargs.n >= 0 {
+                if p_kind(a, p) == tok::Kind.LParen {
+                    p_adv(a, p);
+                    let callee = mk(a, p, ast::Expr.Ident { name: q }, pos);
+                    return parse_call_rest(a, p, callee, tyargs, pos);
+                }
+                var t = mk_t(a, p, ast::Type.Named { name: q, args: tyargs }, pos);
+                if p_kind(a, p) == tok::Kind.Dot {
+                    p_adv(a, p);
+                    let vname = expect_ident_ctx(a, p, "variant literal");
+                    t = mk_t(a, p, ast::Type.Variant { adt: t, name: vname }, pos);
+                }
+                return parse_struct_lit_body(a, p, t, pos);
+            }
+        }
+        if p_kind(a, p) == tok::Kind.LCurly && !p.in_cond {
+            let t = mk_t(a, p, ast::Type.Named { name: q, args: p_empty() }, pos);
+            return parse_struct_lit_body(a, p, t, pos);
+        }
+        return mk(a, p, ast::Expr.Ident { name: q }, pos);
+    }
+    fail_found(a, p, "expression expected");
+    return dummy_expr(a, p, pos);
+}
+
+// `with [g =] Handler(args) { body }` or `with Handler<T> { members } { body }`.
+fn parse_with_expr(a: ast::Ast&, p: Parser&, pos: i64) -> i64 {
+    p_adv(a, p);
+    var binder = -1;
+    if p_kind(a, p) == tok::Kind.Ident && p_nkind(a, p) == tok::Kind.Assign {
+        binder = expect_ident_ctx(a, p, "");
+        p_adv(a, p);
+    }
+    let handler = parse_qname(a, p);
+    var tyargs = p_empty();
+    if p_kind(a, p) == tok::Kind.Lt { tyargs = parse_tyargs(a, p); }
+    var args = p_empty();
+    var members = p_empty();
+    var inline = false;
+    if p_kind(a, p) == tok::Kind.LParen {
+        p_adv(a, p);
+        let mark = a.scratch.len;
+        while p_kind(a, p) != tok::Kind.RParen && p_kind(a, p) != tok::Kind.Eof {
+            let e = parse_expr(a, p);
+            a.scratch.push(e);
+            if p_kind(a, p) != tok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        expect(a, p, tok::Kind.RParen);
+        args = ast::close_list(a, mark);
+        a.scratch.resize(mark);
+    } else if p_kind(a, p) == tok::Kind.LCurly
+        && (p_nkind(a, p) == tok::Kind.Fn || (p_nis(a, p, "effect") && p_n2kind(a, p) == tok::Kind.Ident)) {
+        p_adv(a, p);
+        inline = true;
+        let mark = a.scratch.len;
+        while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+            let m = parse_handler_member(a, p);
+            if m >= 0 { a.scratch.push(m); }
+        }
+        expect(a, p, tok::Kind.RCurly);
+        members = ast::close_list(a, mark);
+        a.scratch.resize(mark);
+    }
+    if p_kind(a, p) != tok::Kind.LCurly {
+        fail_found(a, p, "'{' or '(' expected after with handler");
+        return dummy_expr(a, p, pos);
+    }
+    let body = parse_block_expr(a, p);
+    return mk(a, p, ast::Expr.With { binder: binder, handler: handler, tyargs: tyargs, args: args,
+                                     members: members, inline: inline, body: body }, pos);
+}
+
+fn parse_array_lit(a: ast::Ast&, p: Parser&, pos: i64) -> i64 {
+    p_adv(a, p);
+    let sc = p.in_cond;
+    let sl = p.stmt_level;
+    let se = p.stmt_ended;
+    p.in_cond = false;
+    p.stmt_level = false;
+    p.stmt_ended = false;
+    var fill = -1;
+    var count = -1;
+    var cap = -1;
+    let mark = a.scratch.len;
+    if p_kind(a, p) == tok::Kind.DotDot {
+        p_adv(a, p);
+        cap = parse_expr(a, p);
+    } else if p_kind(a, p) != tok::Kind.RBracket {
+        let first = parse_expr(a, p);
+        if p_kind(a, p) == tok::Kind.Semi {
+            p_adv(a, p);
+            fill = first;
+            count = parse_expr(a, p);
+        } else {
+            a.scratch.push(first);
+            while p_kind(a, p) == tok::Kind.Comma {
+                p_adv(a, p);
+                if p_kind(a, p) == tok::Kind.RBracket { break; }
+                let e = parse_expr(a, p);
+                a.scratch.push(e);
+            }
+        }
+    }
+    expect_ctx(a, p, tok::Kind.RBracket, "array literal");
+    p.in_cond = sc;
+    p.stmt_level = sl;
+    p.stmt_ended = se;
+    let elems = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return mk(a, p, ast::Expr.ArrayLit { elems: elems, fill: fill, count: count, cap: cap }, pos);
+}
+
+// `const for <a, b> in source { ... }`. mode: 0 a block body, 1 field
+// initializers, 2 match arms.
+fn parse_const_for_mode(a: ast::Ast&, p: Parser&, mode: i64, pos: i64) -> i64 {
+    expect_ctx(a, p, tok::Kind.Const, "const for");
+    expect_ctx(a, p, tok::Kind.For, "const for");
+    expect_ctx(a, p, tok::Kind.Lt, "const for bindings");
+    let nmark = a.scratch.len;
+    loop {
+        let npos = p_pos(a, p);
+        let name = expect_ident_ctx(a, p, "const for binding");
+        if name >= 0 {
+            for j in nmark..a.scratch.len {
+                if p_ttext(a, p, a.scratch[j]) == p_ttext(a, p, name) {
+                    var buf: u8[>..] = [];
+                    format(buf, f"duplicate const for binding: {p_ttext(a, p, name)}");
+                    fail_at(a, p, npos, buf);
+                }
+            }
+        }
+        a.scratch.push(name);
+        if p_kind(a, p) != tok::Kind.Comma { break; }
+        p_adv(a, p);
+    }
+    let nbind = a.scratch.len - nmark;
+    expect_closing_angle(a, p);
+    expect_ctx(a, p, tok::Kind.In, "const for");
+    let amark = a.scratch.len;
+    var source = ast::Expansion.Constants;
+    var source_pos = p_pos(a, p);
+    if p_kind(a, p) == tok::Kind.LBracket {
+        p_adv(a, p);
+        let sc = p.in_cond;
+        let sl = p.stmt_level;
+        let se = p.stmt_ended;
+        p.in_cond = false;
+        p.stmt_level = false;
+        p.stmt_ended = false;
+        while p_kind(a, p) != tok::Kind.RBracket && p_kind(a, p) != tok::Kind.Eof {
+            let e = parse_expr(a, p);
+            a.scratch.push(e);
+            if p_kind(a, p) != tok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        expect_ctx(a, p, tok::Kind.RBracket, "const for constant list");
+        p.in_cond = sc;
+        p.stmt_level = sl;
+        p.stmt_ended = se;
+    } else {
+        source_pos = p_pos(a, p);
+        let q = expect_ident_ctx(a, p, "const for source");
+        source = ast::Expansion.Types;
+        var known = false;
+        if q >= 0 {
+            let w = p_ttext(a, p, q);
+            if w == "fields" { source = ast::Expansion.Fields; known = true; }
+            else if w == "variants" { source = ast::Expansion.Variants; known = true; }
+            else if w == "types" { known = true; }
+        }
+        if !known { fail_at(a, p, source_pos, "const for source must be fields<T>, variants<E>, types<...>, or [constants]"); }
+        expect_ctx(a, p, tok::Kind.Lt, "const for source");
+        while p_kind(a, p) != tok::Kind.Gt && p_kind(a, p) != tok::Kind.Shr && p_kind(a, p) != tok::Kind.Eof {
+            let t = parse_type(a, p, false);
+            a.scratch.push(t);
+            if p_kind(a, p) != tok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        expect_closing_angle(a, p);
+        let ntypes = a.scratch.len - amark;
+        if source == ast::Expansion.Fields && ntypes != 1 { fail(a, p, "fields requires exactly one type"); }
+        if source == ast::Expansion.Variants && ntypes != 1 { fail(a, p, "variants requires exactly one type"); }
+    }
+    var arity = 1;
+    if source == ast::Expansion.Fields || source == ast::Expansion.Variants { arity = 2; }
+    if nbind != arity {
+        var buf: u8[>..] = [];
+        format(buf, f"const for source requires exactly {arity} binding(s)");
+        fail_at(a, p, source_pos, buf);
+    }
+    var body = -1;
+    var arms = p_empty();
+    var inits = p_empty();
+    if mode == 1 {
+        let il, unused = parse_init_list(a, p, true);
+        inits = il;
+    } else if mode == 2 {
+        expect_ctx(a, p, tok::Kind.LCurly, "const for arms");
+        arms = parse_arms(a, p);
+        expect_ctx(a, p, tok::Kind.RCurly, "const for arms");
+    } else {
+        body = parse_block_expr(a, p);
+    }
+    // names sit under args on scratch: close args first, then names
+    let args = ast::close_list(a, amark);
+    a.scratch.resize(amark);
+    let names = ast::close_list(a, nmark);
+    a.scratch.resize(nmark);
+    return mk(a, p, ast::Expr.ConstFor { names: names, source: source, args: args, body: body,
+                                         arms: arms, inits: inits }, pos);
+}
+
+// `{ name: expr, expr, .. }`: FieldInit ids, and whether `..` ended it.
+fn parse_init_list(a: ast::Ast&, p: Parser&, fragment: bool) -> ast::List, bool {
+    let sc = p.in_cond;
+    let sl = p.stmt_level;
+    let se = p.stmt_ended;
+    p.in_cond = false;
+    p.stmt_level = false;
+    p.stmt_ended = false;
+    expect_ctx(a, p, tok::Kind.LCurly, "constructor initializers");
+    let mark = a.scratch.len;
+    var rest = false;
+    while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+        let ipos = p_pos(a, p);
+        if p_kind(a, p) == tok::Kind.DotDot {
+            p_adv(a, p);
+            if fragment { fail_at(a, p, ipos, "trailing .. belongs to the whole constructor, not a const for fragment"); }
+            rest = true;
+            break;
+        }
+        if p_kind(a, p) == tok::Kind.Const && p_nkind(a, p) == tok::Kind.For {
+            let cf = parse_const_for_mode(a, p, 1, ipos);
+            a.inits.push(ast::FieldInit { name: -1, val: -1, expansion: cf, pos: ipos });
+            a.scratch.push(a.inits.len - 1);
+            if p_kind(a, p) != tok::Kind.Comma { break; }
+            p_adv(a, p);
+            continue;
+        }
+        var name = -1;
+        if p_kind(a, p) == tok::Kind.Ident && p_nkind(a, p) == tok::Kind.Colon {
+            name = p.i;
+            p_adv(a, p);
+            p_adv(a, p);
+        }
+        let val = parse_expr(a, p);
+        var fpos = ipos;
+        if name < 0 { fpos = a.nodes[val].pos; }
+        a.inits.push(ast::FieldInit { name: name, val: val, expansion: -1, pos: fpos });
+        a.scratch.push(a.inits.len - 1);
+        if p_kind(a, p) != tok::Kind.Comma { break; }
+        p_adv(a, p);
+    }
+    expect_ctx(a, p, tok::Kind.RCurly, "struct literal");
+    p.in_cond = sc;
+    p.stmt_level = sl;
+    p.stmt_ended = se;
+    let l = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l, rest;
+}
+
+fn parse_struct_lit_body(a: ast::Ast&, p: Parser&, ty: i64, pos: i64) -> i64 {
+    let inits, rest = parse_init_list(a, p, false);
+    var named = 0;
+    var expand = false;
+    for j in 0..inits.n {
+        let fi = a.inits[ast::at(a, inits, j)];
+        if fi.expansion >= 0 { expand = true; }
+        if fi.name >= 0 { named++; }
+    }
+    if !expand && named > 0 && named != inits.n {
+        let first_named = a.inits[ast::at(a, inits, 0)].name >= 0;
+        var at = p_pos(a, p);
+        var found = false;
+        for j in 0..inits.n {
+            let fi = a.inits[ast::at(a, inits, j)];
+            if !found && (fi.name < 0) == first_named {
+                at = fi.pos;
+                found = true;
+            }
+        }
+        fail_at(a, p, at, "struct literal mixes named and positional initializers");
+    }
+    return mk(a, p, ast::Expr.StructLit { ty: ty, inits: inits, rest: rest }, pos);
+}
+
+// `{ [params =>] statements }` as a function value.
+fn parse_fun_val(a: ast::Ast&, p: Parser&, pos: i64) -> i64 {
+    expect_ctx(a, p, tok::Kind.LCurly, "function value");
+    var params = p_empty();
+    var explicit = false;
+    if p_kind(a, p) == tok::Kind.Ident || p_kind(a, p) == tok::Kind.Var {
+        let mark = a.scratch.len;
+        let s = p_spec_begin(p);
+        var ok = true;
+        var dup_pos = -1;
+        var dup_tok = -1;
+        loop {
+            var is_var = false;
+            if p_kind(a, p) == tok::Kind.Var { p_adv(a, p); is_var = true; }
+            if p_kind(a, p) != tok::Kind.Ident { ok = false; break; }
+            let ppos = p_pos(a, p);
+            let pname = p.i;
+            for j in mark..a.scratch.len {
+                if p_ttext(a, p, a.params[a.scratch[j]].name) == p_ttext(a, p, pname) && dup_pos < 0 {
+                    dup_pos = ppos;
+                    dup_tok = pname;
+                }
+            }
+            p_adv(a, p);
+            var ty = -1;
+            if p_kind(a, p) == tok::Kind.Colon {
+                p_adv(a, p);
+                ty = parse_type(a, p, false);
+                if p.failed { ok = false; break; }
+            }
+            a.params.push(ast::Param { name: pname, ty: ty, default: -1, is_var: is_var, tracked: false, pos: ppos });
+            a.scratch.push(a.params.len - 1);
+            if p_kind(a, p) != tok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        let fine = p_spec_end(p, s);
+        if ok && fine && p_kind(a, p) == tok::Kind.FatArrow {
+            p_adv(a, p);
+            if dup_pos >= 0 {
+                var buf: u8[>..] = [];
+                format(buf, f"duplicate parameter name: {p_ttext(a, p, dup_tok)}");
+                fail_at(a, p, dup_pos, buf);
+            }
+            params = ast::close_list(a, mark);
+            explicit = true;
+        } else {
+            p_restore(p, s);
+        }
+        a.scratch.resize(mark);
+    }
+    let body = parse_block_body(a, p, pos, false);
+    return mk(a, p, ast::Expr.FunVal { params: params, explicit: explicit, body: body }, pos);
+}
+
+// --- interpolated literals -----------------------------------------------------
+
+fn is_hex_byte(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+fn fail_escape(a: ast::Ast&, p: Parser&, pos: i64, e: u8) {
+    if p.tent > 0 { fail_at(a, p, 0, ""); return; }
+    var buf: u8[>..] = [];
+    buf.append("unknown escape sequence: \\");
+    if e < 0x80 { buf.push(e); } else { buf.push(0xC0 | (e >> 6)); buf.push(0x80 | (e & 0x3F)); }
+    fail_at(a, p, pos, buf);
+}
+
+// The offset just past the `}` matching the `{` before from.
+fn fstr_close(src: const u8[:], from: i64) -> i64 {
+    var q = from;
+    var depth = 1;
+    while q < src.len && src[q] != '\n' {
+        let c = src[q];
+        if c == '"' || c == '\'' {
+            q++;
+            while q < src.len && src[q] != c && src[q] != '\n' {
+                if src[q] == '\\' { q++; }
+                q++;
+            }
+        } else if c == '{' {
+            depth++;
+        } else if c == '}' {
+            depth--;
+            if depth == 0 { return q + 1; }
+        }
+        q++;
+    }
+    if q > src.len { return src.len; }
+    return q;
+}
+
+// The expression of the hole whose text starts at offset, and the offset
+// of its closing `}`.
+struct Hole { e: i64, end: i64 }
+
+fn parse_fstr_hole(a: ast::Ast&, p: Parser&, offset: i64, fpos: i64) -> Hole {
+    let close = fstr_close(p.src, offset);
+    let first = a.toks.len;
+    lex::lex(p.src[..close], offset, a.toks);
+    let ri = p.i;
+    let rpe = p.pe;
+    let rhalf = p.half;
+    let reof = p.eofi;
+    let rerr = p.first_err;
+    let sc = p.in_cond;
+    let sl = p.stmt_level;
+    let se = p.stmt_ended;
+    p.eofi = a.toks.len - 1;
+    p.half = -1;
+    p.first_err = -1;
+    var j = first;
+    while a.toks[j].kind != tok::Kind.Eof {
+        if a.toks[j].kind == tok::Kind.Error && p.first_err < 0 { p.first_err = j; }
+        j++;
+    }
+    p.i = first;
+    while a.toks[p.i].kind == tok::Kind.Error { p.i++; }
+    p.in_cond = false;
+    p.stmt_level = false;
+    p.stmt_ended = false;
+    var e = -1;
+    if p_kind(a, p) == tok::Kind.RCurly {
+        fail_at(a, p, fpos, "an interpolated literal's '{}' holds no expression");
+        e = dummy_expr(a, p, fpos);
+    } else {
+        e = parse_expr(a, p);
+    }
+    if p_kind(a, p) != tok::Kind.RCurly { fail_found(a, p, "expected '}' in interpolated literal"); }
+    let end = p_pos(a, p);
+    if p.first_err >= 0 && p.tent == 0 {
+        lex_error(a, p);
+        return -1 from parse_file;
+    }
+    p.i = ri;
+    p.pe = rpe;
+    p.half = rhalf;
+    p.eofi = reof;
+    p.first_err = rerr;
+    p.in_cond = sc;
+    p.stmt_level = sl;
+    p.stmt_ended = se;
+    return Hole { e: e, end: end };
+}
+
+fn fstr_text(a: ast::Ast&, p: Parser&, from: i64, to: i64) {
+    if to <= from { return; }
+    let t = ast::node(a, ast::Expr.FStrText { pos: from, end: to }, from, to);
+    a.scratch.push(t);
+}
+
+fn parse_fstr(a: ast::Ast&, p: Parser&) -> i64 {
+    let ft = p.i;
+    let fpos = a.toks[ft].pos;
+    let cs = fpos + 2;
+    var ce = a.toks[ft].end;
+    if ce - 1 >= cs && p.src[ce - 1] == '"' { ce = ce - 1; }
+    p_adv(a, p);
+    let mark = a.scratch.len;
+    var i = cs;
+    var run = cs;
+    while i < ce {
+        let b = p.src[i];
+        if b == '\\' && i + 1 < ce {
+            let e = p.src[i + 1];
+            i += 2;
+            if e == 'n' || e == 't' || e == 'r' || e == '0' || e == '\\' || e == '"' || e == '\'' {
+            } else if e == 'x' && i + 1 < ce {
+                if !is_hex_byte(p.src[i]) || !is_hex_byte(p.src[i + 1]) {
+                    fail_at(a, p, fpos, "\\x escape requires two hex digits");
+                }
+                i += 2;
+            } else {
+                fail_escape(a, p, fpos, e);
+            }
+        } else if b == '{' && i + 1 < ce && p.src[i + 1] == '{' {
+            i += 2;
+        } else if b == '}' && i + 1 < ce && p.src[i + 1] == '}' {
+            i += 2;
+        } else if b == '}' {
+            fail_at(a, p, fpos, "a lone '}' in an interpolated literal is written '}}'");
+            i++;
+        } else if b == '{' {
+            fstr_text(a, p, run, i);
+            let h = parse_fstr_hole(a, p, i + 1, fpos);
+            a.scratch.push(h.e);
+            i = h.end + 1;
+            run = i;
+        } else {
+            i++;
+        }
+    }
+    if run < ce { fstr_text(a, p, run, ce); }
+    let parts = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return mk(a, p, ast::Expr.FStr { tok: ft, parts: parts }, fpos);
+}
