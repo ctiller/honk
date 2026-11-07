@@ -134,7 +134,13 @@ impl Rows {
     pub fn resolve(&self, ast: &Ast, ctx: Option<FnId>, name: &str, ns: &str) -> Callee {
         let (leaf, q_ns, qualified) = split_name(name, ns);
         if qualified && !q_ns.is_empty() {
-            let eq = effect_qname(ast, q_ns, "");
+            // `C::m`: C resolves in the current namespace before the global
+            // one (language §11.1); `::C::m` names the global C.
+            let local = (!ns.is_empty() && !name.starts_with("::") && !q_ns.contains("::"))
+                .then(|| Ast::qualified_name(ns, q_ns));
+            let eq = local
+                .filter(|l| self.effects.contains_key(l))
+                .unwrap_or_else(|| effect_qname(ast, q_ns, ""));
             if let Some(&e) = self.effects.get(&eq) {
                 if ast.effects[e].members.iter().any(|m| m.name == leaf) {
                     return Callee::Op(eq, leaf.to_string());
