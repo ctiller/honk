@@ -29,7 +29,7 @@ impl CodeGen<'_> {
             return Some(t);
         }
         if self.is_bytes_t(sub) {
-            return None;
+            return Some(self.gen_ptr(n, None));
         }
         let x = self.gen_x(n);
         let v = self.snapshot(sub, &x);

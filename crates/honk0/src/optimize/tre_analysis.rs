@@ -6,6 +6,8 @@ pub struct Tail {
     pub call: NodeId,
     /// Inside a loop of the body's own, which the step leaves by `break`.
     pub in_loop: bool,
+    /// The innermost such loop.
+    pub inner: NodeId,
 }
 
 pub fn diverges(ast: &Ast, n: NodeId) -> bool {

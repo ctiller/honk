@@ -8,7 +8,8 @@
 //! This applies to the shape honk0 can copy: a top-level receiver generic
 //! over that one parameter, which calls the parameter by name and passes it
 //! nowhere else; a block literal that may `return` is copied as a statement
-//! of a function whose results are written (`receiver_return`).
+//! of a function whose results are written (`receiver_return`), or as the
+//! tail of its block when it is that call.
 
 use crate::ast::*;
 use crate::clone::{children, clone_tree};
@@ -133,7 +134,7 @@ pub fn copy_receivers(ast: &mut Ast) {
             continue;
         };
         let mut i = 0;
-        let mut stmts = stmts;
+        let (mut stmts, mut tail) = (stmts, tail);
         // The statements, then the tail (the copy goes before it).
         while i <= stmts.len() {
             let Some(at) = stmts
@@ -167,19 +168,31 @@ pub fn copy_receivers(ast: &mut Ast) {
                         .iter()
                         .all(|&k| k == r.len() || (k == 1 && r.len() > 1))
                 });
-                let (Some(rets), true) =
-                    (rets, i < stmts.len() && ast.functions[f].rets.len() <= 1)
-                else {
+                // (A tail that is the call itself becomes a statement, its
+                // value, if it has one, named for the tail.)
+                let nrets = ast.functions[f].rets.len();
+                let as_stmt = i < stmts.len() || (at == call && nrets <= 1);
+                let (Some(rets), true) = (rets, as_stmt) else {
                     i += 1;
                     continue;
                 };
+                if i == stmts.len() {
+                    let line = ast.nodes[call].line;
+                    let name = format!("__fv_tail{}", next + 1);
+                    stmts.push(if nrets == 0 {
+                        call
+                    } else {
+                        super::receiver_return::let_decl(ast, &name, call, line)
+                    });
+                    tail = (nrets > 0).then(|| super::receiver_return::ident(ast, &name, line));
+                }
                 escape = Some((
                     super::receiver_return::Escape {
                         flag: format!("__fv_returned{}", next + 1),
                         values: (0..rets.len())
                             .map(|k| format!("__fv_value{}_{k}", next + 1))
                             .collect(),
-                        copy_ret: ast.functions[f].rets.first().copied(),
+                        copy_ret: ast.functions[f].rets.clone(),
                     },
                     rets,
                 ));
@@ -235,8 +248,11 @@ pub fn copy_receivers(ast: &mut Ast) {
                 i += 1 + n;
             }
         }
-        if let NodeKind::Block { stmts: s, .. } = &mut ast.nodes[blk].kind {
-            *s = stmts;
+        if let NodeKind::Block {
+            stmts: s, tail: t, ..
+        } = &mut ast.nodes[blk].kind
+        {
+            (*s, *t) = (stmts, tail);
         }
     }
 }

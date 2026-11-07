@@ -19,7 +19,8 @@ pub fn format_effect_name(ast: &Ast, name: &str, args: &[TypeId]) -> String {
 
 /// A result's `excl` right (language §9.7): a capability member's result
 /// cannot be `excl`, and a function's must be derived from an `excl`
-/// parameter, so one with none cannot declare it.
+/// parameter, so one with none cannot declare it. A format overload's
+/// parameters cannot be `excl` at all (§3.7).
 pub fn check_excl_results(ast: &mut Ast) -> bool {
     let is_excl = |ast: &Ast, t: TypeId| {
         matches!(ast.types[t].kind, TypeKind::Ref { .. }) && ast.types[t].excl
@@ -38,6 +39,22 @@ pub fn check_excl_results(ast: &mut Ast) -> bool {
                 break 'eff;
             }
         }
+    }
+    // "An overload's parameters cannot be `excl` (§9.6)" (language §3.7).
+    if bad.is_none() {
+        bad = ast
+            .functions
+            .iter()
+            .filter(|f| f.name == "format" && f.params.len() == 2 && !f.is_extern)
+            .flat_map(|f| &f.params)
+            .find(|p| p.ty.is_some_and(|t| is_excl(ast, t)))
+            .map(|p| {
+                let msg = format!(
+                    "a format overload's parameter {} cannot be excl (§3.7, §9.6)",
+                    p.name
+                );
+                (p.line, msg)
+            });
     }
     if bad.is_none() {
         for f in &ast.functions {

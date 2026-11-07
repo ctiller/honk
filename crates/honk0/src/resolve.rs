@@ -36,6 +36,17 @@ pub fn lookup_alias(ast: &Ast, name: &str, ns: &str) -> Option<AliasId> {
     lookup_alias_qualified(ast, l, q, qual)
 }
 
+/// Whether type `t` (a generic's bound) names a capability.
+fn names_capability(ast: &Ast, t: TypeId) -> bool {
+    let (TypeKind::Unresolved { name, ns, .. } | TypeKind::Generic { name, ns, .. }) =
+        &ast.types[t].kind
+    else {
+        return false;
+    };
+    let (l, q, qual) = split_name(name, ns);
+    lookup_type_table(ast, l, q, qual).is_some_and(|t| t.effect_map.contains_key(l))
+}
+
 fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
     if line.file_idx >= ast.sources.len() || line.line == 0 || line.col == 0 {
         return None;
@@ -380,8 +391,16 @@ pub fn resolve_type_names(ast: &mut Ast) {
             r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
         }
     }
+    // (An alias's instance generics, bound by a capability, may be named in
+    // its target, as effects §3.7's instances are: it is specialized per
+    // instance before typechecking.)
     for aid in 0..r.ast.aliases.len() {
-        r.check_unknownin(r.ast.aliases[aid].ty, None, &mut unknownin_seen, 0);
+        let ty = r.ast.aliases[aid].ty;
+        let gens: Vec<GenericParam> = (r.ast.aliases[aid].generics.iter())
+            .filter(|g| g.bound.is_some_and(|b| names_capability(r.ast, b)))
+            .cloned()
+            .collect();
+        r.check_unknownin(ty, Some(&gens), &mut unknownin_seen, 0);
     }
 
     let mut alias_state: HashMap<AliasId, u8> = HashMap::new();

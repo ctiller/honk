@@ -212,7 +212,15 @@ impl<'a> TypeCheck<'a> {
             HoldKind::Elems => {
                 // The value held for an Index or SliceExpr is the container.
                 let mut d = v.clone();
-                let elem = match self.ast.types[d.ty.unwrap()].kind {
+                // (Through a reference to the container: `a[i]` for
+                // `a: T[>..]&`, §5.1 rule 1's indexing receiver.)
+                let mut ct = d.ty.unwrap();
+                if is_plain_ref(&self.ast.types[ct])
+                    && let TypeKind::Ref { sub, .. } = self.ast.types[ct].kind
+                {
+                    ct = sub;
+                }
+                let elem = match self.ast.types[ct].kind {
                     TypeKind::Array { sub, .. } | TypeKind::Slice { sub } => Some(sub),
                     _ => None,
                 };
