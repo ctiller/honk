@@ -1,4 +1,6 @@
 pub mod domain;
+pub mod global_inv;
+pub mod inline_alias;
 pub mod judge_cond;
 pub mod kills_effects;
 pub mod nodes_mark_expr;
@@ -427,6 +429,18 @@ impl<'a> Bce<'a> {
         let mut reads_ref = false;
         let mut cur = n;
         loop {
+            if let Some(t) = self.inlined_value(cur) {
+                cur = t;
+                continue;
+            }
+            if let NodeKind::Unary {
+                op: TType::BitAnd,
+                expr,
+            } = self.ast.nodes[cur].kind
+            {
+                cur = expr;
+                continue;
+            }
             if let NodeKind::Ident { .. } = self.ast.nodes[cur].kind {
                 root = self.ast.nodes[cur].vdef;
                 break;
@@ -597,12 +611,6 @@ impl<'a> Bce<'a> {
         let Some(vid) = v else { return false };
         let vd = &self.ast.vardefs[vid];
         vd.is_global || vd.captured || self.addrof.contains(&vid)
-    }
-
-    pub fn handed_apart(&self, p: &Place, v: Option<VarDefId>) -> bool {
-        p.ult_kind == UltKind::Opaque
-            && p.ult_v.is_some_and(|uv| self.own_classes.contains(&uv))
-            && self.owner_target(v).kind == TargetKind::Own
     }
 
     pub fn index_places(&mut self) {

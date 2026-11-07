@@ -1,6 +1,8 @@
 pub mod decls;
 pub mod ir;
 pub mod nodes;
+pub mod programs;
+pub mod surface;
 pub mod types;
 
 pub use decls::*;
@@ -11,16 +13,6 @@ pub use types::*;
 use std::collections::HashMap;
 
 use crate::diag::{Diagnostic, Line};
-
-pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
-    if let Some(rest) = name.strip_prefix("::") {
-        (rest, "", true)
-    } else if let Some(pos) = name.rfind("::") {
-        (&name[pos + 2..], &name[..pos], true)
-    } else {
-        (name, usens, false)
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeclMark {
@@ -42,6 +34,7 @@ pub struct DeclMark {
 
 #[derive(Debug, Clone)]
 pub struct Ast {
+    pub surface: surface::Surface,
     pub types: Vec<TypeExpr>,
     pub nodes: Vec<Node>,
     pub functions: Vec<SFunction>,
@@ -83,6 +76,7 @@ impl Default for Ast {
 impl Ast {
     pub fn new() -> Self {
         let mut ast = Self {
+            surface: Default::default(),
             types: Vec::new(),
             nodes: Vec::new(),
             functions: Vec::new(),
@@ -165,6 +159,7 @@ impl Ast {
             }
         }
         self.nodes.truncate(m.nodes_len);
+        self.surface.drop_since(m.nodes_len);
         self.functions.truncate(m.functions_len);
         self.structs.truncate(m.structs_len);
         self.enums.truncate(m.enums_len);
@@ -191,6 +186,7 @@ impl Ast {
         self.types.push(TypeExpr {
             kind,
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -315,19 +311,20 @@ impl Ast {
         upto: bool,
         line: Line,
     ) -> TypeId {
-        let name = self.vardefs[arr].name.clone();
         let detail_id = self.alloc_detail_id();
         let id = self.types.len();
         self.types.push(TypeExpr {
             kind: TypeKind::PrimInt(s),
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: Some(TypeIndex {
-                name,
+                name: self.vardefs[arr].name.clone(),
                 ns: String::new(),
                 arr: Some(arr),
                 upto,
+                at: line,
             }),
             effects: Vec::new(),
             line,
@@ -367,6 +364,7 @@ impl Ast {
                 size,
             },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -388,6 +386,7 @@ impl Ast {
                 inst: None,
             },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -410,6 +409,7 @@ impl Ast {
                 inst: None,
             },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -454,6 +454,7 @@ impl Ast {
                 variant: Some(v),
             },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -646,6 +647,7 @@ impl Ast {
 
     pub fn report(&mut self, mut d: Diagnostic) {
         d.warning = false;
+        d.message = surface::display_names(&d.message, &self.surface.display);
         if d.text.is_empty() {
             d.text = self.diagnostic_text(&d, true);
         }

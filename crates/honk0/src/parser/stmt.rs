@@ -95,6 +95,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                             ))
                         || (self.is_contextual("effect") && self.lex.next == TType::Ident)
                         || (self.is_contextual("handler") && self.lex.next == TType::Ident)
+                        || (self.is_contextual("verified")
+                            && matches!(self.lex.next, TType::LParen | TType::Fn))
                         || ((self.is_contextual("invariant") || self.is_contextual("decreases"))
                             && self.lex.next != TType::Assign
                             && self.lex.next != TType::Colon
@@ -368,6 +370,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 ))
             || (self.is_contextual("effect") && self.lex.next == TType::Ident)
             || (self.is_contextual("handler") && self.lex.next == TType::Ident)
+            || (self.is_contextual("verified")
+                && matches!(self.lex.next, TType::LParen | TType::Fn))
         {
             return self.parse_top_decl(true);
         }

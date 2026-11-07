@@ -85,7 +85,12 @@ impl<'a> TypeCheck<'a> {
                 } else if d.kind == BuiltinKind::Exit {
                     self.check_int_any(args[0]);
                 }
-                self.reachable = false;
+                // An abort written as a statement is assumed to resume
+                // (language §7.3); one in a value position types as needed.
+                let at = crate::clone::origin_of(self.ast, c);
+                if !(d.kind == BuiltinKind::Abort && self.ast.surface.abort_stmts.contains(&at)) {
+                    self.reachable = false;
+                }
                 return self.void_val();
             }
             BuiltinKind::ThreadSpawn | BuiltinKind::ThreadSpawnContained => {
@@ -98,7 +103,11 @@ impl<'a> TypeCheck<'a> {
                 if let Some((name, ns)) = &wid_info {
                     let wvd = self.lookup_var(name, ns, None);
                     let not_local = wvd.is_none_or(|v| self.ast.vardefs[v].is_global);
-                    if not_local && self.scope_name_kind(name).is_none() {
+                    let mut tp = None;
+                    let hidden = self.lookup_type_param(name, &mut tp).is_some()
+                        || tp.is_some()
+                        || !self.lookup_local_fns(name, &mut None).is_empty();
+                    if not_local && !hidden {
                         for &sf in self.ast.lookup_functions(name, ns) {
                             if !self.ast.functions[sf].is_nested {
                                 workers.push(sf);
@@ -150,7 +159,7 @@ impl<'a> TypeCheck<'a> {
                 };
                 self.ast.nodes[args[0]].fnref = Some(wsf);
                 self.ast.nodes[args[0]].expr_type = Some(self.fntype);
-                let spec = self.ensure_thread_spec(wsf, c_line);
+                let spec = self.ensure_thread_spec(wsf, c_line, self.ast.nodes[args[0]].line);
                 let spec_arg_types = self.ast.fnspecs[spec].arg_types.clone();
                 if args.len() != 1 + spec_arg_types.len() {
                     self.error(
@@ -293,13 +302,6 @@ impl<'a> TypeCheck<'a> {
                     self.error(c, "copy of a temporary: the value is fresh already");
                 }
                 self.no_rel_ref_copy(args[0], vt, 0, None, None);
-                if matches!(
-                    self.ast.types[vt].kind,
-                    TypeKind::Enum { .. } | TypeKind::Variant { .. }
-                ) && self.class_of(vt) == SizeClass::Resizable
-                {
-                    self.error(c, "copying a resizable ADT or variant is not supported by the C backend yet; construct a fresh value or pass the owning value by reference");
-                }
                 v.lvalue = false;
                 if !v.holderset && self.holds_plain_ref(vt) {
                     v.contents = Self::bounds(&v.prov.roots);

@@ -340,7 +340,7 @@ impl<'a> TypeCheck<'a> {
         let mut field_indices = Vec::new();
         for fi in &inits {
             let mut idx = -1isize;
-            self.check_accessor_owner(fi.val, fi.accessor_owner, selft, Some(sl));
+            self.check_accessor_owner(fi.val, fi.accessor_owner, selft, Some(sl), fi.name_at);
             if named {
                 for (i, f) in fields.iter().enumerate() {
                     if !f.is_pad && f.name == fi.name {
@@ -356,10 +356,11 @@ impl<'a> TypeCheck<'a> {
                 }
                 let uidx = idx as usize;
                 if got[uidx] {
-                    self.error(
-                        fi.val,
-                        format!("duplicate initializer for field {}", fi.name),
-                    );
+                    let msg = format!("duplicate initializer for field {}", fi.name);
+                    match fi.name_at {
+                        Some(l) => self.error_line(l, msg),
+                        None => self.error(fi.val, msg),
+                    }
                 }
                 got[uidx] = true;
                 field_indices.push(uidx);

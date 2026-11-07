@@ -71,9 +71,17 @@ impl<'a> TypeCheck<'a> {
             self.const_names_in(type_id);
             let subst_t = self.subst(type_id);
             let mut dt = self.decl_type(type_id, subst_t);
+            // A primitive type is shared, so only the declaration knows where it was written.
+            let type_line = match self.ast.types[dt].kind {
+                TypeKind::PrimInt(_) => self.ast.surface.decl_type_at.get(&line).copied(),
+                // A specialization's type: where it is written.
+                _ if dt != type_id => Some(self.ast.types[type_id].line)
+                    .filter(|w| w.line == line.line && w.file_idx == line.file_idx),
+                _ => None,
+            };
             self.validate_type(
                 dt,
-                line,
+                type_line.unwrap_or(line),
                 if global {
                     ValidPos::Global as i32
                 } else {
@@ -573,6 +581,10 @@ impl<'a> TypeCheck<'a> {
             let saved_rebuilding = self.rebuilding;
             self.rebuilding = true;
             let lhs_str = self.expr_str(lhs);
+            self.shrink_by_path = self.ast.nodes[lhs]
+                .expr_type
+                .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }));
+            let saved_rhs = self.rebuild_rhs.replace((rhs, lhs));
             self.shrink_through(
                 a,
                 "assign",
@@ -581,6 +593,8 @@ impl<'a> TypeCheck<'a> {
                 target,
                 ShrinkBalance::Unbalanced,
             );
+            self.rebuild_rhs = saved_rhs;
+            self.shrink_by_path = false;
             self.rebuilding = saved_rebuilding;
             self.note_grow(a, built, &format!("assign {lhs_str}"), Some(target));
         }

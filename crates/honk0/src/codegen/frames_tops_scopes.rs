@@ -540,7 +540,14 @@ impl<'a> CodeGen<'a> {
         let mut di = defers.len() as i32 - 1;
         for k in (0..=saves.len()).rev() {
             while di >= 0 && defers[di as usize].0 == k {
-                self.emit_defer_body(defers[di as usize].1);
+                let d = defers[di as usize].1;
+                if !self.defers_done.contains(&d) {
+                    let done = self.defers_done.len();
+                    self.defers_done
+                        .extend(defers[di as usize..].iter().map(|x| x.1));
+                    self.emit_defer_body(d);
+                    self.defers_done.truncate(done);
+                }
                 di -= 1;
             }
             if k > 0 {
@@ -603,8 +610,28 @@ impl<'a> CodeGen<'a> {
 
     pub fn alloc_stk(&mut self, forlocal: bool) -> String {
         let k = self.stknext;
+        self.stkfrozen.remove(&k);
         self.stknext += 1;
         self.stkmax = self.stkmax.max(self.stknext);
+        self.keep_stk(forlocal);
+        self.sp_idx(k)
+    }
+
+    /// A stack for an immutable local: one already holding only finished
+    /// immutable values (nothing grows there any more) is shared, else a
+    /// fresh one. The stack stays out of `stkfrozen`, and so unshared, while
+    /// the local is built; the caller freezes it via `stkpending` after.
+    pub fn alloc_stk_frozen(&mut self, forlocal: bool) -> String {
+        if let Some(k) = (0..self.stknext).find(|k| self.stkfrozen.contains(k)) {
+            self.stkfrozen.remove(&k);
+            self.stkpending = Some(k);
+            return self.sp_idx(k);
+        }
+        self.stkpending = Some(self.stknext);
+        self.alloc_stk(forlocal)
+    }
+
+    fn keep_stk(&mut self, forlocal: bool) {
         if forlocal {
             for s in self
                 .cscopes
@@ -615,7 +642,6 @@ impl<'a> CodeGen<'a> {
                 s.stkbase = s.stkbase.max(self.stknext);
             }
         }
-        self.sp_idx(k)
     }
 
     pub fn save_base(&mut self, forlocal: bool, stk: &str, basevar: &str) {

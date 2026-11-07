@@ -37,6 +37,7 @@ impl<'a> TypeCheck<'a> {
             .filter(|k| !self.call_may_write(spec, argvals, k))
             .collect();
 
+        self.captured_shrink_lends(at, spec, argvals, name);
         let mut hits: Vec<Hit> = Vec::new();
         let storesbase = self.storeevents.len();
         let mut origins: Vec<isize> = Vec::new();
@@ -49,11 +50,49 @@ impl<'a> TypeCheck<'a> {
             classorigins: Some(Vec::new()),
             classbase,
         };
+        // A callee's shrinks under what the caller holds are judged before
+        // the stores the call makes (which come after them in the callee),
+        // where the call's order is known: outside a recursive cycle.
+        let replay_first = !self.ast.fnspecs[spec].in_progress
+            && !self.ast.fnspecs[spec].in_cycle
+            && !self.ast.functions[self.ast.fnspecs[spec].sf].is_rec
+            && !self.ast.fnspecs[spec].is_fun_val;
+        if replay_first {
+            self.apply_callee_live_shrinks(at, spec, argvals, name);
+        }
+        // A call of the function itself is judged, for the shrinks it
+        // makes, against what holds what before its stores: its body
+        // judges a store before a shrink where it makes them (§7.8).
+        let self_call = self.cur_real_frame().sf == Some(self.ast.fnspecs[spec].sf);
+        let mut before = Vec::new();
+        if self_call {
+            self.visible_vars(|tc, v| {
+                let d = &tc.ast.vardefs[v];
+                before.push((v, d.ref_prov.clone(), d.ref_root_known));
+            });
+        }
         self.apply_callee_stores(spec, argvals, at, Some(&mut origins));
+        let mut after = Vec::new();
+        let mut stashed = Vec::new();
+        if self_call {
+            for (v, p, k) in &before {
+                let d = &mut self.ast.vardefs[*v];
+                after.push((
+                    *v,
+                    std::mem::replace(&mut d.ref_prov, p.clone()),
+                    d.ref_root_known,
+                ));
+                d.ref_root_known = *k;
+            }
+            stashed = self
+                .storeevents
+                .split_off(storesbase.min(self.storeevents.len()));
+        }
         let classorigins = self.replay.classorigins.take().unwrap_or_default();
         self.replay = saved_replay;
 
         let Some(rec) = self.record_of(spec) else {
+            self.restore_after_stores(after, stashed);
             return;
         };
 
@@ -264,6 +303,7 @@ impl<'a> TypeCheck<'a> {
             );
         }
 
+        let mut own_captures: Vec<VarDefId> = Vec::new();
         for (vd, balance) in &rec.shrink_externals {
             let storage = if let Some(base) = self.ast.vardefs[*vd].component_base {
                 let si = self.get_struct_inst(base);
@@ -272,7 +312,25 @@ impl<'a> TypeCheck<'a> {
             } else {
                 None
             };
-            let mapped = self.map_class(spec, *vd, argvals);
+            // A variable the running function reaches itself (an outer one it
+            // captures too) is the one shrunk, not a parameter's class (§9.7).
+            let own = self.frames.last().is_some_and(|f| {
+                f.sf.is_some()
+                    && self.ast.vardefs[*vd].ty.is_some()
+                    && !self.ast.vardefs[*vd].is_global
+                    && self.ast.vardefs[*vd].owner_spec != f.spec
+                    && self.depth(Some(*vd)) <= f.scopebase as i32
+            });
+            let mapped = if own {
+                let mut r = Roots::default();
+                r.set(Some(*vd), true, None, false);
+                r
+            } else {
+                self.map_class(spec, *vd, argvals)
+            };
+            if own {
+                own_captures.push(*vd);
+            }
             let order = find_order(&rec, -1, Some(*vd), None, self);
             self.collect_callee_shrink(
                 &mapped,
@@ -311,6 +369,11 @@ impl<'a> TypeCheck<'a> {
             } else {
                 let mut bal = h.balance;
                 for u in &hits_clone {
+                    // A capture the callee shrinks is disjoint from its
+                    // parameters' targets (§9.7).
+                    if own_captures.contains(&u.root) != own_captures.contains(&h.root) {
+                        continue;
+                    }
                     if u.growonly
                         || self.may_alias_roots(
                             Some(h.root),
@@ -331,7 +394,7 @@ impl<'a> TypeCheck<'a> {
             };
 
             let what = format!("call {name}, which {}", h.how);
-            let root_name = self.ast.vardefs[h.root].name.clone();
+            let root_name = self.cap_storage_name(h.root);
             let op = format!("{what} {root_name}");
 
             if h.growonly {
@@ -346,13 +409,20 @@ impl<'a> TypeCheck<'a> {
                         classorigins: Some(classorigins.clone()),
                         classbase,
                     };
+                    // The callee empties these after the stores it made
+                    // before the shrink: the kill follows those (§5.1).
+                    let kill_at = storesbase
+                        + origins
+                            .iter()
+                            .rposition(|&o| o >= 0 && (o as usize) < order.before)
+                            .map_or(0, |i| i + 1);
                     for (p, path) in &order.kills {
                         self.process_arg_kill(
                             *p as i32,
                             path,
                             argnodes,
                             argvals,
-                            storesbase,
+                            kill_at,
                             &mut kills_to_add,
                         );
                     }
@@ -388,7 +458,22 @@ impl<'a> TypeCheck<'a> {
             self.note_shrink_event(at, h.root, h.bound, &op, h.arr);
         }
 
-        self.apply_callee_live_shrinks(at, spec, argvals, name);
+        self.restore_after_stores(after, stashed);
+        if !replay_first {
+            self.apply_callee_live_shrinks(at, spec, argvals, name);
+        }
+    }
+
+    fn restore_after_stores(
+        &mut self,
+        after: Vec<(VarDefId, Prov, bool)>,
+        stashed: Vec<StoreEvent>,
+    ) {
+        for (v, p, k) in after {
+            self.ast.vardefs[v].ref_prov = p;
+            self.ast.vardefs[v].ref_root_known = k;
+        }
+        self.storeevents.extend(stashed);
     }
 
     fn process_arg_kill(
@@ -494,6 +579,104 @@ impl<'a> TypeCheck<'a> {
                 order: order.clone(),
                 viaclass: t.viaclass,
             });
+        }
+    }
+
+    /// A call of a function that shrinks a variable it captures is an excl
+    /// use of that variable (§7.5, §9.7): an argument viewing it is lent for
+    /// the whole call beside the shrink (§9.6).
+    fn captured_shrink_lends(&mut self, at: NodeId, spec: FnSpecId, argvals: &[Val], name: &str) {
+        let sf = self.ast.fnspecs[spec].sf;
+        if !self.ast.functions[sf].is_nested {
+            return;
+        }
+        let shrunk: Vec<VarDefId> = self.ast.fnspecs[spec]
+            .record
+            .shrink_externals
+            .iter()
+            .map(|e| e.0)
+            .filter(|&v| !self.ast.vardefs[v].is_global && !self.is_class_root(Some(v)))
+            .collect();
+        // What the function reaches through its other captures may be the
+        // storage it takes exclusively (§9.6, §9.7).
+        // (A handler's operation reaches its own storage by design.)
+        let mut named = Vec::new();
+        if !self.ast.functions[sf].qname.starts_with("__honk_op_") {
+            self.named_outside(spec, &mut named);
+        }
+        for &x in &shrunk {
+            for &g in &named {
+                let Some(gt) = self.ast.vardefs[g].ty else {
+                    continue;
+                };
+                let gd = &self.ast.vardefs[g];
+                // (Nor an instance's storage, a `with` region's own, which
+                // a handler's lend binds under the lent array's name.)
+                let storage = gd.name.starts_with("__i")
+                    || gd.name == self.ast.vardefs[x].name
+                    || self
+                        .ast
+                        .surface
+                        .local_display
+                        .contains_key(&(gd.line, gd.name.clone()));
+                if g == x
+                    || storage
+                    || self.ast.vardefs[g].is_param
+                    || !self.ast.types[gt].is_ref_or_slice()
+                    || !self.ast.vardefs[g]
+                        .ref_prov
+                        .roots
+                        .any(|a| a.root == Some(x))
+                {
+                    continue;
+                }
+                let (gn, xn) = (self.var_display(g), self.var_display(x));
+                let callee = name.split("__with").next().unwrap_or(name).to_string();
+                let l = self.callee_name_at(at);
+                self.error_line(l, format!("cannot call {callee}: it shrinks {xn} while {gn} is still used, and {gn} may refer into {xn} (§9.6)"));
+            }
+        }
+        for x in shrunk {
+            for (i, a) in argvals.iter().enumerate() {
+                let Some(&pt) = self.ast.fnspecs[spec].arg_types.get(i) else {
+                    continue;
+                };
+                if !self.ast.types[pt].is_ref_or_slice() {
+                    continue;
+                }
+                if a.prov.roots.alts.iter().any(|r| r.root == Some(x))
+                    && let Some(&p) = self.ast.fnspecs[spec].params.get(i)
+                {
+                    let (pn, xn) = (self.ast.vardefs[p].name.clone(), self.var_display(x));
+                    let callee = name.split("__with").next().unwrap_or(name).to_string();
+                    self.error(
+                        at,
+                        format!("cannot call {callee}: it shrinks {xn} while {pn} is still used, and {pn} may refer into {xn} (§9.6)"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// How the function running names storage `r` a callee shrinks: an instance's storage it reaches through the bare
+    /// capability its row names is that capability's (`Store.g`), else as
+    /// the instance's `with` names it.
+    fn cap_storage_name(&self, r: VarDefId) -> String {
+        let shown = self.var_display(r);
+        let Some((inst, rest)) = shown.split_once('.') else {
+            return shown;
+        };
+        let Some(cap) = self.ast.surface.inst_caps.get(inst) else {
+            return shown;
+        };
+        let Some(sf) = self.cur_real_frame().sf else {
+            return shown;
+        };
+        let fname = &self.ast.functions[sf].name;
+        let fname = fname.split("__").next().unwrap_or(fname);
+        match self.ast.surface.bare_rows.get(fname) {
+            Some(caps) if caps.contains(cap) => format!("{cap}.{rest}"),
+            _ => shown,
         }
     }
 }

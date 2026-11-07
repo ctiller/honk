@@ -322,6 +322,9 @@ impl<'a> CodeGen<'a> {
             deref_all(self, &mut lv);
             return self.adapt_to_fixed(lv, want, self.ast.nodes[n].line);
         }
+        if let Some(x) = self.temp_ref_arg(n, want) {
+            return x;
+        }
         let nt = self.ast.nodes[n].expr_type;
         if !self.needs_deref(nt, Some(want)) {
             return self.gen_x(n);

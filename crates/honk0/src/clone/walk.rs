@@ -552,13 +552,25 @@ fn leftmost_col(ast: &Ast, n_line: Line, start: &mut Line, c_id: NodeId) {
     if c.line.col > 0 && (start.col == 0 || c.line.col < start.col) {
         start.col = c.line.col;
     }
-    children(ast, c_id, |child| leftmost_col(ast, n_line, start, child));
+    leftmost_children(ast, c_id, |child| leftmost_col(ast, n_line, start, child));
+}
+
+// A constructor's filled-in defaults are cloned from the field declaration and say
+// nothing about where the constructor itself starts.
+fn leftmost_children(ast: &Ast, id: NodeId, mut f: impl FnMut(NodeId)) {
+    if let NodeKind::StructLit { inits, .. } = &ast.nodes[id].kind {
+        for fi in inits.iter().filter(|fi| !fi.from_default) {
+            f(fi.val);
+        }
+    } else {
+        children(ast, id, f);
+    }
 }
 
 pub fn loc_of_node(ast: &Ast, id: NodeId) -> (Line, Line) {
     let n = &ast.nodes[id];
     let mut start = n.line;
-    children(ast, id, |child| {
+    leftmost_children(ast, id, |child| {
         leftmost_col(ast, n.line, &mut start, child);
     });
     let end = if n.end.line > 0 && n.end.file_idx == n.line.file_idx {

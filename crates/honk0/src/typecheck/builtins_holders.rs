@@ -106,6 +106,27 @@ impl<'a> TypeCheck<'a> {
                     if is_hit && let Some(w) = query.where_line.as_deref_mut() {
                         *w = e.at;
                     }
+                } else if self.ast.vardefs[src].ty.is_none()
+                    && e.class_read
+                    && src == arr
+                    && self.excl_param_class(arr)
+                {
+                    // What a function reads out of its own `excl` storage
+                    // links where the caller's stores into that storage did:
+                    // its shrink is judged here (§5.1, §9.6).
+                    let caller = self.ast.vardefs[src].class_from;
+                    let mut sub = HolderSeenQuery {
+                        where_line: None,
+                        seen: query.seen,
+                        hit: None,
+                        via: None,
+                    };
+                    is_hit = caller.is_some_and(|r| {
+                        self.holder_may_point_into_seen(r, r, arrtype, 0, &mut sub)
+                    });
+                    if is_hit && let Some(w) = query.where_line.as_deref_mut() {
+                        *w = e.at;
+                    }
                 } else if self.ast.vardefs[src].ty.is_none() && e.class_read {
                     let mut sub = HolderSeenQuery {
                         where_line: query.where_line.as_deref_mut(),
@@ -115,7 +136,10 @@ impl<'a> TypeCheck<'a> {
                     };
                     is_hit = self.holder_may_point_into_seen(src, arr, arrtype, 0, &mut sub);
                 } else if self.ast.vardefs[src].ty.is_none() {
-                    is_hit = self.depth(Some(arr)) <= self.depth(Some(src))
+                    // Another parameter's storage is disjoint from the
+                    // function's `excl` parameter's target (§9.6).
+                    is_hit = !(src != arr && self.excl_param_class(arr))
+                        && self.depth(Some(arr)) <= self.depth(Some(src))
                         && (e.pointee.is_none()
                             || arrtype.is_none()
                             || arrtype.is_some_and(|at| self.can_contain(at, e.pointee.unwrap())));
@@ -134,7 +158,10 @@ impl<'a> TypeCheck<'a> {
             } else if e.exact {
                 is_hit = e.root == Some(arr);
             } else if let Some(root) = e.root {
-                is_hit = self.depth(Some(arr)) <= self.depth(Some(root))
+                is_hit = !(root != arr
+                    && self.ast.vardefs[root].ty.is_none()
+                    && self.excl_param_class(arr))
+                    && self.depth(Some(arr)) <= self.depth(Some(root))
                     && (e.pointee.is_none()
                         || arrtype.is_none()
                         || arrtype.is_some_and(|at| self.can_contain(at, e.pointee.unwrap())));
@@ -273,6 +300,17 @@ impl<'a> TypeCheck<'a> {
             return None;
         }
 
+        // A slice or reference slot leads to what its record binds it to.
+        if query.exact
+            && self.ast.vardefs[r_id].ref_root_known
+            && self.ast.vardefs[r_id]
+                .ty
+                .is_some_and(|rt| is_ref_or_slice(&self.ast.types[rt]))
+        {
+            return self
+                .ref_may_point_into(r_id, query.arr, true, None)
+                .then_some(via);
+        }
         if self.depth(Some(query.arr)) <= self.depth(Some(r_id)) {
             Some(via)
         } else {
@@ -557,4 +595,19 @@ fn mark_entry<K: Copy + Eq>(entries: &mut Vec<(K, ShrinkBalance)>, key: K, balan
         }
     }
     entries.push((key, balance));
+}
+
+impl TypeCheck<'_> {
+    /// Whether `r` is the storage behind an `excl` reference parameter of the
+    /// running function.
+    pub fn excl_param_class(&self, r: VarDefId) -> bool {
+        let Some(spec) = self.cur_real_frame().spec else {
+            return false;
+        };
+        self.ast.fnspecs[spec].params.iter().any(|&p| {
+            self.ast.vardefs[p].ty.is_some_and(|t| {
+                self.ast.types[t].excl && matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
+            }) && self.ref_root_of(p) == Some(r)
+        })
+    }
 }

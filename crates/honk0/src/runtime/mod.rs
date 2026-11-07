@@ -1,10 +1,13 @@
 pub mod c_headers;
+pub mod catch;
+pub mod catch_ext;
 pub mod ext;
 pub mod header_api;
 pub mod header_defs;
 pub mod impl_core;
 pub mod impl_fmt;
 pub mod impl_io;
+pub mod native;
 pub mod os_core;
 pub mod os_net;
 pub mod os_process;
@@ -21,9 +24,11 @@ pub fn runtime_file_chunks(name: &str) -> &'static [&'static str] {
             impl_core::RUNTIME_IMPL_CORE,
             impl_io::RUNTIME_IMPL_IO,
             impl_fmt::RUNTIME_IMPL_FMT,
+            native::RUNTIME_NATIVE,
+            catch::RUNTIME_CATCH,
         ],
         "runtime_threads.h" => &[threads::RUNTIME_THREADS],
-        "runtime_ext.h" => &[ext::RUNTIME_EXT],
+        "runtime_ext.h" => &[ext::RUNTIME_EXT, catch_ext::RUNTIME_CATCH_EXT],
         "runtime_os.h" => &[
             os_core::RUNTIME_OS_CORE,
             os_net::RUNTIME_OS_NET,

@@ -226,6 +226,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.lex.nextattr.as_str(),
                 "tracked"
                     | "effect"
+                    | "capability"
+                    | "program"
+                    | "atomic"
                     | "handler"
                     | "verified"
                     | "property"
@@ -262,18 +265,20 @@ impl<'a, 'b> Parser<'a, 'b> {
         if self.lex.token == TType::Type {
             return Some(self.parse_type_alias(is_pub, is_local));
         }
-        if self.is_contextual("effect") && self.lex.next == TType::Ident {
-            return Some(self.parse_effect_decl(is_pub, is_local));
+        if self.is_contextual("capability")
+            && matches!(self.lex.next, TType::Ident | TType::ColonColon)
+        {
+            return Some(self.parse_capability_decl(is_pub, is_local));
         }
-        if self.is_contextual("handler") && self.lex.next == TType::Ident {
+        if self.is_contextual("handler")
+            && matches!(self.lex.next, TType::Ident | TType::ColonColon)
+        {
             return Some(self.parse_handler_decl(is_pub, is_local, None));
         }
-        if self.is_contextual("default") && self.is_next_contextual("handler") {
-            self.advance();
-            return Some(self.parse_handler_decl(is_pub, is_local, Some(decl_line)));
-        }
 
-        if matches!(self.lex.token, TType::Const | TType::Var | TType::Let) {
+        if matches!(self.lex.token, TType::Const | TType::Var | TType::Let)
+            || (!is_local && self.is_contextual("atomic") && self.lex.next == TType::Ident)
+        {
             let id = self.parse_var_decl(!is_local, is_pub);
             self.expect(TType::Semi);
             return Some(id);
@@ -344,6 +349,19 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else if self.is_contextual("spec") {
             self.advance();
             role = FnRole::Spec;
+        }
+
+        if !is_local
+            && self.is_contextual("program")
+            && matches!(self.lex.next, TType::Ident | TType::ColonColon)
+        {
+            self.advance();
+            self.parsing_program = true;
+            let d = self.parse_fn_decl(false, None, is_pub, role, verified);
+            if let NodeKind::FnDecl(f) = self.ast.nodes[d].kind {
+                self.ast.surface.program_at.insert(f, decl_line);
+            }
+            return Some(d);
         }
 
         let at_fn = matches!(self.lex.token, TType::Fn | TType::Export | TType::Extern)
@@ -435,6 +453,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 unknown: false,
                 insts: Vec::new(),
                 line,
+                name_at: name_loc,
                 end,
                 doc,
             },
@@ -450,7 +469,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::Enum);
         let name_loc = self.loc();
         let (ns, name) = self.parse_decl_name("enum declaration");
-        self.check_not_redeclared(&ns, &name, "type", name_loc);
+        // A module's own declaration shadows the prelude's (`Result`).
+        let shadowed = self.ast.prelude_file == Some(self.file_idx)
+            && self
+                .ast
+                .find_ns(&ns)
+                .is_some_and(|t| t.type_name_exists(&name));
+        if !shadowed {
+            self.check_not_redeclared(&ns, &name, "type", name_loc);
+        }
         let qname = Ast::qualified_name(&ns, &name);
 
         let saved = self.current_generics.len();
@@ -529,7 +556,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             end,
             doc,
         });
-        self.ast.ns_mut(&ns).enum_map.insert(name, enum_id);
+        if self.ast.prelude_file == Some(self.file_idx) && ns.is_empty() {
+            // The stdlib names the prelude's own as `platform::Name`.
+            let alias = name.clone();
+            self.ast.ns_mut("platform").enum_map.insert(alias, enum_id);
+        }
+        if !shadowed {
+            self.ast.ns_mut(&ns).enum_map.insert(name, enum_id);
+        }
 
         let node_id = self.ast.new_node(NodeKind::EnumDecl(enum_id), line);
         self.ast.finish(node_id, end);
@@ -547,16 +581,22 @@ impl<'a, 'b> Parser<'a, 'b> {
         let (ns, name) = self.parse_decl_name("type alias");
         self.check_not_redeclared(&ns, &name, "type", name_loc);
         let qname = Ast::qualified_name(&ns, &name);
+        let first_type = self.ast.types.len();
+        let saved = self.current_generics.len();
+        let generics = self.parse_generic_params();
         self.expect(TType::Assign);
         let ty = self.parse_type(false);
         self.expect(TType::Semi);
         let end = self.prev_loc();
+        self.current_generics.truncate(saved);
+        self.bind_generic_names(first_type, &generics);
 
         let alias_id = self.ast.aliases.len();
         self.ast.aliases.push(SAlias {
             name: name.clone(),
             ns: ns.clone(),
             qname,
+            generics,
             ty,
             line,
             end,
@@ -565,75 +605,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.ns_mut(&ns).alias_map.insert(name, alias_id);
 
         let node_id = self.ast.new_node(NodeKind::AliasDecl(alias_id), line);
-        self.ast.finish(node_id, end);
-        if !is_local {
-            self.ast.topdecls.push(node_id);
-        }
-        node_id
-    }
-
-    pub fn parse_effect_decl(&mut self, is_pub: bool, is_local: bool) -> NodeId {
-        let first_type = self.ast.types.len();
-        let line = self.loc();
-        self.advance();
-        let (ns, name) = self.parse_decl_name("effect declaration");
-        self.check_not_redeclared(&ns, &name, "effect", line);
-        let qname = Ast::qualified_name(&ns, &name);
-
-        let saved = self.current_generics.len();
-        let generics = self.parse_generic_params();
-
-        self.expect(TType::LCurly);
-        let mut members = Vec::new();
-        while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-            let mline = self.loc();
-            self.expect(TType::Fn);
-            let mname = self.expect_ident_context("effect operation");
-            let mgenerics = self.parse_generic_params();
-            let mparams = self.parse_params();
-            let mut mrets = Vec::new();
-            if self.lex.token == TType::Arrow {
-                self.advance();
-                loop {
-                    mrets.push(self.parse_type(false));
-                    if self.lex.token == TType::Comma {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let mcontracts = self.parse_contracts();
-            self.expect(TType::Semi);
-            members.push(EffectMember {
-                name: mname,
-                generics: mgenerics,
-                params: mparams,
-                rets: mrets,
-                contracts: mcontracts,
-                line: mline,
-            });
-        }
-        self.expect(TType::RCurly);
-        let end = self.prev_loc();
-        self.current_generics.truncate(saved);
-        self.bind_generic_names(first_type, &generics);
-
-        let eff_id = self.ast.effects.len();
-        self.ast.effects.push(SEffect {
-            name: name.clone(),
-            ns: ns.clone(),
-            qname,
-            is_pub,
-            generics,
-            members,
-            broken: false,
-            line,
-            end,
-        });
-        self.ast.ns_mut(&ns).effect_map.insert(name, eff_id);
-
-        let node_id = self.ast.new_node(NodeKind::EffectDecl(eff_id), line);
         self.ast.finish(node_id, end);
         if !is_local {
             self.ast.topdecls.push(node_id);
@@ -681,33 +652,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::LCurly);
         let mut members = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-            let mline = self.loc();
-            let mname = if self.lex.token == TType::Return {
-                self.advance();
-                "return".to_string()
-            } else if self.lex.token == TType::Fn {
-                self.advance();
-                self.expect_ident_context("handler operation")
-            } else if self.lex.token == TType::Ident {
-                self.expect_ident_context("handler operation")
-            } else {
-                self.fail("expected handler member ('return', 'fn op', or 'op')");
-                self.advance();
-                continue;
-            };
-
-            let mparams = self.parse_params();
-            if self.lex.token == TType::Arrow {
-                self.advance();
-                self.parse_type(false);
+            if let Some(m) = self.parse_handler_member() {
+                members.push(m);
             }
-            let body = self.parse_block_expr();
-            members.push(HandlerMember {
-                name: mname,
-                params: mparams,
-                body,
-                line: mline,
-            });
         }
         self.expect(TType::RCurly);
         let end = self.prev_loc();

@@ -71,8 +71,8 @@ impl<'a> Optimizer<'a> {
         for sp in opt.postorder.clone() {
             opt.cur_spec = Some(sp);
             opt.setup_base_case(sp);
-            opt.opt_body(sp);
             opt.tail_recurse(sp);
+            opt.opt_body(sp);
             opt.scan(sp);
         }
         opt.cur_spec = None;
@@ -387,7 +387,12 @@ impl<'a> Optimizer<'a> {
     }
 
     pub fn opt(&mut self, n: NodeId) -> NodeId {
-        self.opt_node(n)
+        let r = self.opt_node(n);
+        // What replaces a temporary a const reference names is one too.
+        if r != n && self.ast.surface.temp_refs.contains(&n) {
+            self.ast.surface.temp_refs.insert(r);
+        }
+        r
     }
 
     pub fn opt_in(&mut self, n: NodeId, mut ch: NodeId) -> NodeId {

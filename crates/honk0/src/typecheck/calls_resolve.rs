@@ -160,6 +160,19 @@ impl<'a> TypeCheck<'a> {
         res
     }
 
+    /// The main program's `args` parameter (bound as its first local) is
+    /// the program's own, and hides no function of its name.
+    fn is_program_param(&self, vd: VarDefId) -> bool {
+        let v = &self.ast.vardefs[vd];
+        v.name == "args"
+            && v.owner_spec.is_some_and(|s| {
+                self.ast
+                    .surface
+                    .programs
+                    .contains_key(&self.ast.fnspecs[s].sf)
+            })
+    }
+
     pub fn check_named_call(&mut self, c: NodeId, id: NodeId, expected: Option<TypeId>) -> Val {
         let (name, ns, exp_err) = match &self.ast.nodes[id].kind {
             NodeKind::Ident { name, ns } => (
@@ -174,6 +187,7 @@ impl<'a> TypeCheck<'a> {
         }
         if let Some(vd) = self.lookup_var(&name, &ns, None)
             && !self.ast.vardefs[vd].is_global
+            && !self.is_program_param(vd)
         {
             self.error(c, format!("{name} is a variable, not a function"));
         }
@@ -237,7 +251,10 @@ impl<'a> TypeCheck<'a> {
             return ret;
         }
         let Some(bd) = bd else {
-            if self.lookup_var(&name, &ns, None).is_some() {
+            if self
+                .lookup_var(&name, &ns, None)
+                .is_some_and(|vd| !self.is_program_param(vd))
+            {
                 self.error(c, format!("{name} is a variable, not a function"));
             }
             self.error(c, format!("unknown function: {name}"));

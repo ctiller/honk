@@ -50,6 +50,20 @@ static GS_NORETURN void gs_end(int code);
 #define gs_longjmp    _longjmp
 #endif
 
+/* The lowest stack address the thread's calls may reach (native.rs), 0 where
+   it is not known. */
+#define GS_STACK_HEADROOM (128u << 10)
+static GS_TLS uintptr_t gs_stack_limit;
+
+/* The failed check a gs_fail reports (effects §3.3): its Check member
+   (gs_catch.rs's GS_K_*, 0 for an abort) and arguments, for a with Check
+   or with Abort region to catch (gs_catch_throw). */
+static GS_TLS int gs_fail_kind;
+static GS_TLS int64_t gs_fail_args[3];
+static void gs_catch_throw(const void *msg, int64_t len);
+#define GS_FAIL_KIND(k, a, b, c) \
+    (gs_fail_kind = (k), gs_fail_args[0] = (a), gs_fail_args[1] = (b), gs_fail_args[2] = (c))
+
 GS_API GS_NORETURN void gs_panic(const char *msg) {
     fprintf(stderr, "honk runtime error: %s\n", msg);
     gs_end(70);
@@ -63,6 +77,9 @@ typedef struct {
     int64_t len;
 } gs_contained;
 static GS_TLS gs_contained *gs_contain;
+/* Releases the program stacks (native.rs) a jump out of them leaves. */
+struct gs_onst;
+static void gs_onst_unwind(struct gs_onst *to);
 
 /* The end of a failed check or abort(msg) (§9.3), whose message is `len`
    bytes at `msg` and the location after it. A contained worker's keeps the
@@ -73,6 +90,7 @@ static GS_TLS gs_contained *gs_contain;
 static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
     static const char lead[] = "honk runtime error: ";
     int64_t pre = sizeof lead - 1;
+    gs_catch_throw(msg, len);
     int64_t loc = file ? snprintf(NULL, 0, " (%s:%d)\n", file, line) : 1;
     uint8_t *text = (uint8_t *)malloc((size_t)(pre + len + loc + 1));
     if (!text) {
@@ -91,6 +109,7 @@ static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const ch
         memmove(text, text + pre, (size_t)(len + loc - 1));
         gs_contain->msg = text;
         gs_contain->len = len + loc - 1;
+        gs_onst_unwind(NULL);
         gs_longjmp(gs_contain->jump, 1);
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
@@ -109,6 +128,9 @@ static GS_UNUSED GS_NORETURN void gs_failf(const char *file, int line, const cha
 }
 
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
+    if (err == GS_E_CAPACITY) GS_FAIL_KIND(3, 0, 0, 0);
+    else if (err == GS_E_SLICE) GS_FAIL_KIND(2, 0, 0, 0);
+    else if (err == GS_E_ASSERT) GS_FAIL_KIND(8, 0, 0, 0);
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }
 
@@ -122,24 +144,29 @@ GS_API GS_NORETURN void gs_exit(int64_t code) {
 }
 
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
+    GS_FAIL_KIND(1, i, n, 0);
     gs_failf(file, line, "index %lld out of bounds (length %lld)", (long long)i, (long long)n);
 }
 
 GS_API GS_NORETURN void gs_divfail(const char *file, int line) {
+    GS_FAIL_KIND(5, 0, 0, 0);
     gs_failf(file, line, "division by zero");
 }
 
 GS_API GS_NORETURN void gs_divovf(const char *file, int line) {
+    GS_FAIL_KIND(4, 0, 0, 0);
     gs_failf(file, line, "integer overflow in division");
 }
 
 GS_API GS_NORETURN void gs_ovf(int64_t a, const char *op, int64_t b, const char *type,
                                const char *file, int line) {
+    GS_FAIL_KIND(4, 0, 0, 0);
     gs_failf(file, line, "integer overflow: %lld %s %lld at %s", (long long)a, op,
              (long long)b, type);
 }
 
 GS_API GS_NORETURN void gs_ovf_neg(int64_t a, const char *type, const char *file, int line) {
+    GS_FAIL_KIND(4, 0, 0, 0);
     gs_failf(file, line, "integer overflow: -(%lld) at %s", (long long)a, type);
 }
 
@@ -152,6 +179,7 @@ static GS_UNUSED GS_NORETURN void gs_asfail(const char *why, const char *num, co
 GS_API GS_NORETURN void gs_asfail_i(const char *why, int64_t v, const char *type,
                                     const char *file, int line) {
     char num[24];
+    GS_FAIL_KIND(6, v, 0, 0);
     snprintf(num, sizeof(num), "%lld", (long long)v);
     gs_asfail(why, num, type, file, line);
 }
@@ -159,6 +187,7 @@ GS_API GS_NORETURN void gs_asfail_i(const char *why, int64_t v, const char *type
 GS_API GS_NORETURN void gs_asfail_u(const char *why, uint64_t v, const char *type,
                                     const char *file, int line) {
     char num[24];
+    GS_FAIL_KIND(6, (int64_t)v, 0, 0);
     snprintf(num, sizeof(num), "%llu", (unsigned long long)v);
     gs_asfail(why, num, type, file, line);
 }
@@ -166,6 +195,7 @@ GS_API GS_NORETURN void gs_asfail_u(const char *why, uint64_t v, const char *typ
 GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const char *type,
                                     const char *file, int line) {
     uint8_t num[32];
+    GS_FAIL_KIND(6, (int64_t)d, 0, 0);
     num[f32 ? gs_fmt_f32(num, (float)d) : gs_fmt_f64(num, d)] = 0;
     gs_asfail(why, (const char *)num, type, file, line);
 }
@@ -440,6 +470,9 @@ static GS_UNUSED GS_NORETURN void gs_park(void) {
 
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <ucontext.h>
+#endif
 #include <signal.h>
 #include <pthread.h>
 
@@ -548,6 +581,9 @@ static GS_UNUSED void gs_native_stack_init(void) {
     if (lo > GS_NATIVE_SLOP) {
         gs_native_lo = lo - GS_NATIVE_SLOP;
         gs_native_hi = hi;
+        /* A thread stack too small for the headroom keeps a quarter. */
+        size_t room = hi - lo < 4 * (size_t)GS_STACK_HEADROOM ? (hi - lo) / 4 : GS_STACK_HEADROOM;
+        gs_stack_limit = lo + room;
     }
 }
 

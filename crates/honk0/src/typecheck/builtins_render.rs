@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub struct RenderCtx<'a> {
     pub c: NodeId,
     pub what: &'static str,
+    pub shown: &'static str,
     pub at: NodeId,
     pub out: &'a Val,
 }
@@ -73,7 +74,8 @@ impl<'a> TypeCheck<'a> {
     ) {
         let mut av = self.check_value(&mut args[i], None, false, false, false);
         let a = args[i];
-        self.no_untyped_empty_array(&av, a, what);
+        let shown = self.render_name(c, what);
+        self.no_untyped_empty_array(&av, a, shown);
         let av_ty = av.ty.unwrap();
         if !av.lvalue && !av.pointee {
             self.no_rel_ref_temp_read(a, av_ty, av_ty);
@@ -108,7 +110,7 @@ impl<'a> TypeCheck<'a> {
         let saved_renderwalks = std::mem::take(&mut self.cur.renderwalks);
         self.cur.renderarg = Some(a);
         self.cur.renderwhere = None;
-        self.cur.rendering = Some(what);
+        self.cur.rendering = Some(shown);
         self.cur.renderwalks.clear();
 
         let buffer = self.temp_root();
@@ -141,6 +143,7 @@ impl<'a> TypeCheck<'a> {
         let ctx = RenderCtx {
             c: context,
             what,
+            shown,
             at: a,
             out: &builder,
         };
@@ -150,7 +153,7 @@ impl<'a> TypeCheck<'a> {
             if let Some(part) = self.overloaded_part(context, t, &mut walked) {
                 let ts = self.type_str(t);
                 let ps = self.type_str(part);
-                self.error(a, format!("{what} cannot render {ts}, which reaches itself through references, around the format overload for {ps}: give {ts} a format overload of its own (§3.7)"));
+                self.error(a, format!("{shown} cannot render {ts}, which reaches itself through references, around the format overload for {ps}: give {ts} a format overload of its own (§3.7)"));
             }
         }
         self.cur.renderarg = saved_renderarg;
@@ -349,7 +352,7 @@ impl<'a> TypeCheck<'a> {
                 let ts = self.type_str(t);
                 self.error(
                     ctx.at,
-                    format!("{} cannot render a value of type {ts}", ctx.what),
+                    format!("{} cannot render a value of type {ts}", ctx.shown),
                 );
             }
         }
@@ -387,8 +390,30 @@ impl<'a> TypeCheck<'a> {
         out: &Val,
         arg: NodeId,
     ) -> Option<FnSpecId> {
-        let n = self.ast.find_ns(ns)?;
-        let fns = n.function_map.get("format")?.clone();
+        // Inside a with, the overloads bound to its handlers.
+        let at = crate::clone::origin_of(self.ast, c);
+        let owner = self
+            .frames
+            .last()
+            .and_then(|f| f.spec)
+            .map(|sp| self.ast.fnspecs[sp].sf);
+        let copies = self
+            .ast
+            .surface
+            .render_copies
+            .get(&at)
+            .cloned()
+            .or_else(|| owner.and_then(|f| self.ast.surface.render_copies_in.get(&f).cloned()));
+
+        let mut copy_env = None;
+        let fns = match &copies {
+            Some(f) if ns.is_empty() && !f.is_empty() => {
+                let name = self.ast.functions[f[0]].name.clone();
+                let found = self.lookup_local_fns(&name, &mut copy_env);
+                if found.is_empty() { f.clone() } else { found }
+            }
+            _ => self.ast.find_ns(ns)?.function_map.get("format")?.clone(),
+        };
         for sf in fns {
             let (p0_ty, p1_ty) = {
                 let fn_data = &self.ast.functions[sf];
@@ -396,7 +421,7 @@ impl<'a> TypeCheck<'a> {
                     || fn_data.params[0].ty.is_none()
                     || fn_data.params[1].ty.is_none()
                     || !fn_data.generics.is_empty()
-                    || fn_data.is_nested
+                    || (fn_data.is_nested && copies.is_none())
                 {
                     continue;
                 }
@@ -442,7 +467,7 @@ impl<'a> TypeCheck<'a> {
             }
             let mut mi = MatchInfo {
                 sf: Some(sf),
-                env: None,
+                env: copy_env,
                 ..Default::default()
             };
             let mut why = String::new();
@@ -472,11 +497,11 @@ impl<'a> TypeCheck<'a> {
             }
             if !self.ast.types[pt1].is_ref_or_slice() && self.class_of(pt1) != SizeClass::Fixed {
                 let ts = self.type_str(t);
-                self.error(c, format!("{ts} is not fixed-size and is not copied implicitly into the format overload taking it by value (§4.1): take it by reference"));
+                self.error(if arg != 0 { arg } else { self.cur.renderarg.unwrap_or(c) }, format!("{ts} is not fixed-size and is not copied implicitly into the format overload taking it by value (§4.1): take it by reference"));
             }
             if !self.ast.types[pt1].is_ref_or_slice() && self.has_rel_ref_t(pt1, false) {
                 let ts = self.type_str(t);
-                self.error(c, format!("copying a value of type {ts}, which contains self-relative references, into the format overload taking it by value is not supported; take it by reference"));
+                self.error(if arg != 0 { arg } else { self.cur.renderarg.unwrap_or(c) }, format!("copying a value of type {ts}, which contains self-relative references, into the format overload taking it by value is not supported; take it by reference"));
             }
             let sp = self.get_or_create_spec(&mi, &mut argvals, c);
             self.apply_callee_shrinks(

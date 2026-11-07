@@ -160,8 +160,17 @@ impl<'a> TypeCheck<'a> {
             ..Default::default()
         };
         let is_slice = matches!(self.ast.types[lv_ty].kind, TypeKind::Slice { .. });
-        let mut writable =
-            lv.prov.writable && !lv.isvarint && (is_slice || !self.ast.types[lv_ty].cq);
+        // An implicit `&` made for a read-only destination stays read-only.
+        // So is `&K` of a `let` global, a named constant (§11.1, §9.5).
+        let made_const = self.read_refs.contains(&x)
+            || lv.var.is_some_and(|vd| {
+                let d = &self.ast.vardefs[vd];
+                d.is_global && !d.is_var
+            });
+        let mut writable = lv.prov.writable
+            && !lv.isvarint
+            && !made_const
+            && (is_slice || !self.ast.types[lv_ty].cq);
         if let Some(vd) = lv.var
             && is_slice
         {
@@ -213,6 +222,19 @@ impl<'a> TypeCheck<'a> {
             self.error(at, format!("{name} is bound to a writable reference here, through which it may become negative, while the comparison with a u64 at {nu_line} relies on its value being non-negative (§4.4, §6.1); convert the signed side with `as` there"));
         }
         if let Some(mu) = mark_use {
+            // The resize is then no shrink back: through a parameter, it
+            // needs excl (§9.6).
+            if let Some(call) = self.ast.vardefs[d].mark_call
+                && let NodeKind::Call { args, callee, .. } = &self.ast.nodes[call].kind
+            {
+                let recv = match &self.ast.nodes[*callee].kind {
+                    NodeKind::Dot { obj, .. } => Some(*obj),
+                    _ => args.first().copied(),
+                };
+                if let Some(r) = recv {
+                    self.check_shrink_right(call, r);
+                }
+            }
             let mu_line = self.where_line(self.ast.nodes[mu].line);
             self.error(at, format!("{name} is bound to a writable reference here, through which it may change, while the resize at {mu_line} relies on it still holding the length it was bound to (§4.4, §5.2); bind the reference to a copy of it, or make {name} a var"));
         }

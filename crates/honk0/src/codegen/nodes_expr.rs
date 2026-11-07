@@ -113,33 +113,7 @@ impl<'a> CodeGen<'a> {
         if !self.is_resz(lt) {
             return None;
         }
-        let (let_k, ret_k) = (
-            std::mem::discriminant(&self.ast.types[self.ast.nodes[lhs].expr_type.unwrap()].kind),
-            std::mem::discriminant(&self.ast.types[self.ast.nodes[rhs].expr_type.unwrap()].kind),
-        );
-        if let_k != ret_k || !matches!(self.ast.types[lt].kind, TypeKind::Array { .. }) {
-            self.fail(ln, "comparing resizable structs is unsupported");
-        }
-        let mut la = self.gen_loc(lhs);
-        self.deref_if_ref(&mut la);
-        let lv = self.array_view(&la);
-        let (le, lvn) = (self.t(), self.t());
-        let ect = match lv.typedelems {
-            true => self.ct(lv.elem.unwrap(), true),
-            false => "uint8_t".into(),
-        };
-        self.l(format!(
-            "{ect} *{le} = {};\nint64_t {lvn} = {};",
-            lv.elems, lv.len
-        ));
-        let mut ra = self.gen_loc(rhs);
-        self.deref_if_ref(&mut ra);
-        let rv = self.array_view(&ra);
-        let eq = self.gen_range_eq(lv.elem.unwrap(), &le, &lvn, &rv.elems, &rv.len);
-        Some(match op == TType::Eq {
-            true => eq,
-            false => format!("(uint8_t)(!{eq})"),
-        })
+        Some(self.rz_eq(op, lhs, rhs, lt, ln))
     }
 
     fn cg_binary_x(&mut self, n: NodeId) -> String {
@@ -519,9 +493,13 @@ impl<'a> CodeGen<'a> {
             };
             return (String::new(), snap.clone(), format!("{snap}.tag"));
         }
+        let mut rz_len = String::new();
         let ptr = if self.is_resz(et) {
             let mut lv = self.gen_loc(scr);
             self.deref_if_ref(&mut lv);
+            if !lv.hdr.is_empty() {
+                rz_len = self.rz_len_lv(et, &lv.hdr);
+            }
             lv.s
         } else if isref {
             let x = self.gen_pure(scr);
@@ -534,7 +512,9 @@ impl<'a> CodeGen<'a> {
         } else {
             format!("(({} *){ptr})->tag", self.ct(et, true))
         };
-        (ptr, String::new(), tg)
+        // A resizable scrutinee's tail length, which its payload's binder
+        // takes (language §3.5).
+        (ptr, rz_len, tg)
     }
 
     fn bind_match_arm(
@@ -564,7 +544,14 @@ impl<'a> CodeGen<'a> {
             }
             _ => String::new(),
         };
-        if arm.pat.as_ref().is_some_and(|pt| pt.by_ref) {
+        if vm && self.is_resz(vt) && !sv.is_empty() && !arm.pat.as_ref().is_some_and(|pt| pt.by_ref)
+        {
+            // A resizable payload binds by value as a header over the
+            // payload in place: its layout is a resizable struct's.
+            self.l(format!(
+                "gs_rhdr {bn};\n{bn}.base = {payload};\n{bn}.len = {sv};"
+            ));
+        } else if arm.pat.as_ref().is_some_and(|pt| pt.by_ref) {
             let ty = if self.is_bytes_t(vt) {
                 "uint8_t".into()
             } else {

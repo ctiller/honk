@@ -438,6 +438,8 @@ pub struct CodeGen<'a> {
     pub ind: usize,
     pub tmpn: i32,
     pub stknext: i32,
+    pub stkfrozen: HashSet<i32>,
+    pub stkpending: Option<i32>,
     pub stkmax: i32,
     pub spexpr: String,
     pub fnused: HashSet<String>,
@@ -487,6 +489,9 @@ pub struct CodeGen<'a> {
     pub blobdata: BTreeMap<Vec<u8>, String>,
     pub relrootmax: i64,
     pub termjump: bool,
+    /// Defer bodies already running: an exit out of one (a `return ... from`
+    /// in a call it makes, inlined) must not run them again (§6.6).
+    pub defers_done: Vec<NodeId>,
     pub divmagic: HashMap<String, DivMagic>,
     pub refdlocals: BTreeSet<VarDefId>,
     pub refdspec: Option<FnSpecId>,

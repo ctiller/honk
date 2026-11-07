@@ -24,6 +24,14 @@ pub const THREAD_BUILTINS: [&str; 8] = [
     "hardware_threads",
 ];
 
+/// The obvious kind of a value, for ruling overloads out before typechecking.
+#[derive(PartialEq, Clone, Copy)]
+enum Kind {
+    Int,
+    Bool,
+    Seq,
+}
+
 /// What a call's callee names.
 pub enum Callee {
     /// An operation of a declared effect: the effect's qualified name and the operation.
@@ -54,6 +62,8 @@ pub struct Rows {
     pub sites: Vec<Vec<Site>>,
     pub global_sites: Vec<Site>,
     nested: HashMap<String, Vec<FnId>>,
+    /// The capabilities with defaults (effects §3.6).
+    pub defaulted: HashSet<String>,
 }
 
 pub fn effect_qname(ast: &Ast, name: &str, ns: &str) -> String {
@@ -101,7 +111,14 @@ impl Rows {
                 nested.entry(sf.name.clone()).or_default().push(f);
             }
         }
+        let defaulted = ast
+            .handlers
+            .iter()
+            .filter(|h| h.is_default)
+            .map(|h| effect_qname(ast, &h.effect_name, ""))
+            .collect();
         Rows {
+            defaulted,
             effects,
             rows: Vec::new(),
             sites: Vec::new(),
@@ -112,12 +129,8 @@ impl Rows {
 
     /// Whether `e` is a platform effect: the prelude's, read only when the
     /// program names one, or, unnamed, the one `print` performs.
-    pub fn is_platform(&self, ast: &Ast, e: &str) -> bool {
-        PLATFORM.contains(&e)
-            && self
-                .effects
-                .get(e)
-                .is_none_or(|&id| ast.prelude_file == Some(ast.effects[id].line.file_idx))
+    pub fn is_platform(&self, _ast: &Ast, e: &str) -> bool {
+        self.defaulted.contains(e) || (PLATFORM.contains(&e) && !self.effects.contains_key(e))
     }
 
     /// Resolves a call's callee `name` (in namespace `ns`) from inside `ctx`.
@@ -312,6 +325,97 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
         });
     }
 
+    /// A call of `print` or `str` renders through the user `format`
+    /// overloads, so a function with an inferred row performs theirs.
+    fn render_site(&mut self, n: NodeId, name: &str, ns: &str, handled: &[String]) {
+        if !ns.is_empty() || !matches!(name, "print" | "str") {
+            return;
+        }
+        let Some(ctx) = self.ctx else { return };
+        if self.is_local(name) {
+            return;
+        }
+        let Some(mut fns) = self
+            .ast
+            .find_ns("")
+            .and_then(|t| t.function_map.get("format"))
+            .cloned()
+        else {
+            return;
+        };
+        // A written row admits the overloads whose written rows it covers.
+        if self.ast.functions[ctx].has_effect_row {
+            let ast = self.ast;
+            let q = |e: &EffectRef| effect_qname(ast, &e.name, &e.ns);
+            let mine: HashSet<String> = ast.functions[ctx].effects.iter().map(q).collect();
+            fns.retain(|&f| {
+                let sf = &ast.functions[f];
+                sf.has_effect_row
+                    && !sf.effects.is_empty()
+                    && sf.effects.iter().all(|e| mine.contains(&q(e)))
+            });
+            if fns.is_empty() {
+                return;
+            }
+        }
+        self.site(n, handled, SiteKind::Calls(fns), "format");
+    }
+
+    /// The overloads of a call that its arguments do not plainly rule out:
+    /// the arity and the obvious kind of each argument (a literal, or a
+    /// parameter of the function around the call). All of them if none fit.
+    fn narrow(&self, fns: Vec<FnId>, args: &[NodeId]) -> Vec<FnId> {
+        if fns.len() < 2 {
+            return fns;
+        }
+        let kept: Vec<FnId> = fns
+            .iter()
+            .copied()
+            .filter(|&f| {
+                let ps = &self.ast.functions[f].params;
+                let required = ps.iter().filter(|p| p.default_val.is_none()).count();
+                args.len() <= ps.len()
+                    && args.len() >= required
+                    && args.iter().zip(ps).all(|(&a, p)| {
+                        match (self.arg_kind(a), p.ty.and_then(|t| self.type_kind(t))) {
+                            (Some(x), Some(y)) => x == y,
+                            _ => true,
+                        }
+                    })
+            })
+            .collect();
+        if kept.is_empty() { fns } else { kept }
+    }
+
+    fn arg_kind(&self, a: NodeId) -> Option<Kind> {
+        match &self.ast.nodes[a].kind {
+            NodeKind::IntLit { .. } => Some(Kind::Int),
+            NodeKind::BoolLit(_) => Some(Kind::Bool),
+            NodeKind::StrLit { .. } => Some(Kind::Seq),
+            NodeKind::Ident { name, ns } if ns.is_empty() => {
+                let mut c = self.ctx;
+                while let Some(f) = c {
+                    let sf = &self.ast.functions[f];
+                    if let Some(p) = sf.params.iter().find(|p| p.name == *name) {
+                        return p.ty.and_then(|t| self.type_kind(t));
+                    }
+                    c = sf.outer;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn type_kind(&self, t: TypeId) -> Option<Kind> {
+        match &self.ast.types[t].kind {
+            TypeKind::PrimInt(_) => Some(Kind::Int),
+            TypeKind::PrimBool => Some(Kind::Bool),
+            TypeKind::Slice { .. } | TypeKind::Array { .. } => Some(Kind::Seq),
+            _ => None,
+        }
+    }
+
     /// Whether `name` names a parameter, generic or local of the function
     /// rather than a function.
     fn is_local(&mut self, name: &str) -> bool {
@@ -359,6 +463,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                 let mut spawn = false;
                 match &ast.nodes[*callee].kind {
                     NodeKind::Ident { name, ns } => {
+                        self.render_site(n, name, ns, handled);
                         match self.rows.resolve(ast, self.ctx, name, ns) {
                             Callee::Op(e, op) => {
                                 let what = format!("{e}::{op}");
@@ -375,6 +480,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                             }
                             Callee::Fns(fns) => {
                                 let (leaf, _, _) = split_name(name, ns);
+                                let fns = self.narrow(fns, args);
                                 if !self.is_local(leaf) {
                                     self.site(n, handled, SiteKind::Calls(fns), leaf);
                                 }

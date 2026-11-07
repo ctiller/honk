@@ -9,6 +9,24 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Assign { op, lhs, rhs } => (*op, *lhs, *rhs),
             _ => unreachable!(),
         };
+        // Assigning a resizable array whole releases its elements, a shrink
+        // its right must allow (§4.4, §5.2, §9.6).
+        if op == TType::Assign
+            && let NodeKind::Ident { name, ns } = self.ast.nodes[lhs].kind.clone()
+            && let Some(vd) = self.lookup_var(&name, &ns, None)
+            && let Some(t) = self.ast.vardefs[vd].ty
+            && let TypeKind::Ref { sub, .. } = self.ast.types[t].kind
+            && matches!(
+                self.ast.types[sub].kind,
+                TypeKind::Array {
+                    akind: crate::token::ArrayKind::Grow | crate::token::ArrayKind::GrowShrink,
+                    ..
+                }
+            )
+        {
+            self.ast.nodes[lhs].vdef = Some(vd);
+            self.check_shrink_right(lhs, lhs);
+        }
 
         if let NodeKind::Ident { name, ns } = self.ast.nodes[rhs].kind.clone() {
             let r = self.lookup_var(&name, &ns, None);
@@ -130,6 +148,7 @@ impl<'a> TypeCheck<'a> {
         }
 
         if op == TType::DotAssign {
+            self.excl_param_escape(a);
             self.check_rebind(a, &mut lv);
             return;
         }
@@ -365,7 +384,11 @@ impl<'a> TypeCheck<'a> {
     pub fn pointee_writable(&mut self, lv: &mut LVal, at: NodeId) -> bool {
         if let Some(vd) = lv.var {
             self.require_assigned(vd, at);
-            return self.ast.vardefs[vd].ref_prov.writable;
+            // A const reference's slot is read-only whatever it holds.
+            let cq = self.ast.vardefs[vd]
+                .ty
+                .is_some_and(|t| self.ast.types[t].cq);
+            return self.ast.vardefs[vd].ref_prov.writable && !cq;
         }
         let ty = lv.ty.unwrap();
         !self.ast.types[ty].cq
@@ -377,6 +400,36 @@ impl<'a> TypeCheck<'a> {
             _ => unreachable!(),
         };
         if !self.pointee_writable(lv, a) {
+            let roots = lv.var.map(|vd| self.ast.vardefs[vd].ref_prov.roots.clone());
+            let named_const = roots.is_some_and(|roots| {
+                roots.any(|r| {
+                    r.root.is_some_and(|r| {
+                        let d = &self.ast.vardefs[r];
+                        if d.is_global && !d.is_var {
+                            return true;
+                        }
+                        // A parameter's class root names the caller's root:
+                        // the constant passed whole.
+                        d.class_from.is_some_and(|g| {
+                            let gd = &self.ast.vardefs[g];
+                            gd.is_global
+                                && !gd.is_var
+                                && gd.ty.is_some_and(|gt| {
+                                    let (gt, pt) = (self.load_type(gt), self.load_type(pt));
+                                    self.type_eq(gt, pt)
+                                })
+                        })
+                    })
+                })
+            });
+            // (Or a path through a reference whose own type is const.)
+            let const_path = lv.var.is_none() && lv.ty.is_some_and(|t| self.ast.types[t].cq);
+            if named_const || const_path {
+                self.error(
+                    a,
+                    "cannot assign through this path (const, or a read-only instantiation, §9.5)",
+                );
+            }
             self.error(
                 a,
                 "cannot write through this reference: non-writable provenance (§9.5)",
@@ -492,6 +545,13 @@ impl<'a> TypeCheck<'a> {
             if !via.is_empty() {
                 let nr_str = rootname(self, nr);
                 let old_str = rootname(self, old_r);
+                // Stored by a format overload the literal runs: the store is
+                // the literal's rendering call (§3.7).
+                if let Some((lit, func, param)) = self.rendering_store(at, vd) {
+                    self.error_line(lit, format!(
+                        "storing a slice rooted at {nr_str} into {vd_name} through {func}'s parameter {param}: {vd_name} is bound to one rooted at {old_str}, at a different scope depth (§9.2)"
+                    ));
+                }
                 self.error(at, format!(
                     "storing a slice rooted at {nr_str} into {vd_name}{via}: {vd_name} is bound to one rooted at {old_str}, at a different scope depth (§9.2)"
                 ));
@@ -523,9 +583,46 @@ impl<'a> TypeCheck<'a> {
             };
             let old_desc = describe(self, old_r);
             let nr_desc = describe(self, nr);
-            self.error(at, format!(
-                "re-binding {vd_name} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {vd_name} is bound to one rooted at {old_desc}, and this one is rooted at {nr_desc}"
-            ));
+            // A slice variable declared with its type is re-pointed by a
+            // plain assignment, whatever depth its first binding had.
+            let declared_slice = matches!(
+                self.ast.vardefs[vd].ty.map(|t| &self.ast.types[t].kind),
+                Some(TypeKind::Slice { .. })
+            ) && matches!(
+                &self.ast.nodes[at].kind,
+                NodeKind::Assign {
+                    op: TType::Assign,
+                    ..
+                }
+            ) && self.declared_with_type(vd);
+            // From static data or a global to what still outlives the
+            // function: the caller's storage behind a parameter, a global,
+            // or a variable of a function this one is nested in.
+            let spec = self.cur_real_frame().spec;
+            let outlives = |tc: &Self, r: Option<VarDefId>| {
+                r.is_none_or(|r| {
+                    let d = &tc.ast.vardefs[r];
+                    tc.is_class_root(Some(r))
+                        || d.is_global
+                        || (!d.is_temp
+                            && d.ty.is_some()
+                            && d.owner_spec.is_some()
+                            && d.owner_spec != spec)
+                })
+            };
+            let both_outside = matches!(
+                &self.ast.nodes[at].kind,
+                NodeKind::Assign {
+                    op: TType::Assign | TType::DotAssign,
+                    ..
+                }
+            ) && old_r.is_none_or(|r| self.ast.vardefs[r].is_global)
+                && outlives(self, nr);
+            if !declared_slice && !both_outside {
+                self.error(at, format!(
+                    "re-binding {vd_name} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {vd_name} is bound to one rooted at {old_desc}, and this one is rooted at {nr_desc}"
+                ));
+            }
         }
 
         let vd_ty = self.ast.vardefs[vd].ty.unwrap();
@@ -604,5 +701,15 @@ impl<'a> TypeCheck<'a> {
 
     pub fn whole_writable(&self, lv: &LVal) -> bool {
         lv.var.is_some() || lv.prov.writable
+    }
+
+    /// Whether variable `vd` was declared with a written type.
+    fn declared_with_type(&self, vd: VarDefId) -> bool {
+        let d = &self.ast.vardefs[vd];
+        self.ast.nodes.iter().any(|n| {
+            matches!(&n.kind, NodeKind::VarDecl { names, ty: Some(_), .. } if names.contains(&d.name))
+                && n.line.file_idx == d.line.file_idx
+                && n.line.line == d.line.line
+        })
     }
 }

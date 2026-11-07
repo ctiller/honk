@@ -104,11 +104,21 @@ fn is_var_consumed_in(ast: &Ast, stmts: &[NodeId], tail: Option<NodeId>, vname: 
         to_visit.push(s);
     }
     if let Some(t) = tail {
+        // A block's trailing value is moved out of it (proofs §4.1).
+        if is_expr_ident_name(ast, t, vname) {
+            return true;
+        }
         to_visit.push(t);
     }
     while let Some(curr) = to_visit.pop() {
         match &ast.nodes[curr].kind {
-            NodeKind::Call { args, .. } => {
+            NodeKind::Call { args, callee, .. } => {
+                // `h.run()` consumes `h` as its receiver.
+                if let NodeKind::Dot { obj, .. } = &ast.nodes[*callee].kind
+                    && is_expr_ident_name(ast, *obj, vname)
+                {
+                    return true;
+                }
                 for &arg in args {
                     if is_expr_ident_name(ast, arg, vname) {
                         return true;
@@ -164,7 +174,7 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
             }
         }
         if !found {
-            let line = ast.functions[f].line;
+            let line = ast.functions[f].name_at;
             let end = ast.functions[f].end;
             let kind = if is_proof { "proof" } else { "function" };
             let qname = ast.functions[f].qname.clone();
@@ -384,6 +394,32 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
                 while let NodeKind::ProofBy { expr, .. } = ast.nodes[unwrapped_init].kind {
                     unwrapped_init = expr;
                 }
+                // A program's handle, as `p.build(...)` returns it (§11.3).
+                if let NodeKind::Call { callee, .. } = &ast.nodes[unwrapped_init].kind
+                    && let NodeKind::Dot { obj, name, .. } = &ast.nodes[*callee].kind
+                    && name == "build"
+                    && let NodeKind::Ident { name: prog, ns } = &ast.nodes[*obj].kind
+                    && ast
+                        .surface
+                        .programs
+                        .keys()
+                        .any(|&f| ast.functions[f].qname == Ast::qualified_name(ns, prog))
+                    && !is_var_consumed_in(ast, &stmts[i + 1..], tail, vname)
+                {
+                    let line = ast
+                        .surface
+                        .decl_names_at
+                        .get(&stmt_id)
+                        .and_then(|v| v.get(names.iter().position(|n| n == vname)?))
+                        .copied()
+                        .unwrap_or(ast.nodes[stmt_id].line);
+                    let msg = format!(
+                        "tracked value {vname} of type Program<{}> is dropped without being consumed",
+                        Ast::qualified_name(ns, prog)
+                    );
+                    ast.report(Diagnostic::new(line.file_idx, line.line, line.col, msg));
+                    continue;
+                }
                 if let NodeKind::StructLit { ty, .. } = ast.nodes[unwrapped_init].kind {
                     let struct_opt = match &ast.types[ty].kind {
                         TypeKind::Struct { st, .. } if tracked_struct_indices.contains(st) => {
@@ -405,7 +441,13 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
                     if let Some(sname) = struct_opt {
                         let remaining_stmts = &stmts[i + 1..];
                         if !is_var_consumed_in(ast, remaining_stmts, tail, vname) {
-                            let line = ast.nodes[stmt_id].line;
+                            let line = ast
+                                .surface
+                                .decl_names_at
+                                .get(&stmt_id)
+                                .and_then(|v| v.get(names.iter().position(|n| n == vname)?))
+                                .copied()
+                                .unwrap_or(ast.nodes[stmt_id].line);
                             let end = ast.nodes[stmt_id].end;
                             ast.report(Diagnostic {
                                 file_idx: line.file_idx,
@@ -431,6 +473,8 @@ pub fn erase_proofs(ast: &mut Ast, admit: bool) {
     connect_demands_and_by_blocks(ast);
     if !admit {
         check_unproved_assertions(ast);
+        // (Before the members' contracts are erased.)
+        crate::lower_effects::check_resume_ensures_false(ast);
     }
     check_tracked_linear_obligations(ast);
 

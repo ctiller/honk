@@ -29,6 +29,20 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// An inferred result never carries excl: its right matches the
+    /// returned expression up to append (§9.7).
+    pub fn inferred_right(&mut self, ty: TypeId) -> TypeId {
+        if !(matches!(self.ast.types[ty].kind, TypeKind::Ref { .. }) && self.ast.types[ty].excl) {
+            return ty;
+        }
+        let mut t = self.ast.types[ty].clone();
+        t.excl = false;
+        let id = self.ast.types.len();
+        self.ast.types.push(t);
+        self.ast.surface.append_refs.insert(id);
+        id
+    }
+
     pub fn record_return(&mut self, tspec: FnSpecId, vals: &mut [Val], at: NodeId) {
         for v in vals.iter() {
             if v.ty == Some(self.fntype) {
@@ -43,6 +57,7 @@ impl<'a> TypeCheck<'a> {
                 if matches!(self.ast.types[ty].kind, TypeKind::Void) {
                     self.error(at, "cannot return a valueless expression");
                 }
+                let ty = self.inferred_right(ty);
                 self.ast.fnspecs[tspec].rets.push(ty);
             }
             self.ast.fnspecs[tspec].rets_known = true;
@@ -69,8 +84,20 @@ impl<'a> TypeCheck<'a> {
                 .ret_roots
                 .resize(n_rets, RetRoot::default());
         }
+        let ret_nodes = match &self.ast.nodes[at].kind {
+            NodeKind::Return { vals, .. } => vals.clone(),
+            _ => Vec::new(),
+        };
         for (i, val) in vals.iter().enumerate() {
             let rt = self.ast.fnspecs[tspec].rets[i];
+            if let Some(p) = ret_nodes
+                .get(i)
+                .and_then(|&n| self.returned_param(tspec, n))
+                && let Some(rr) = self.ast.fnspecs[tspec].record.ret_roots.get_mut(i)
+                && !rr.params.contains(&p)
+            {
+                rr.params.push(p);
+            }
             let isrs = self.ast.types[rt].is_ref_or_slice();
             let holder = !isrs && self.holds_plain_ref(rt);
             if (!isrs && !holder) || val.isnull {
@@ -204,5 +231,21 @@ impl<'a> TypeCheck<'a> {
             }
         }
         v
+    }
+
+    /// The parameter of `spec` that return operand `n` names as it is.
+    fn returned_param(&self, spec: FnSpecId, mut n: NodeId) -> Option<usize> {
+        while let NodeKind::Unary {
+            op: TType::BitAnd,
+            expr,
+        } = self.ast.nodes[n].kind
+        {
+            n = expr;
+        }
+        let NodeKind::Ident { .. } = self.ast.nodes[n].kind else {
+            return None;
+        };
+        let vd = self.ast.nodes[n].vdef?;
+        self.ast.fnspecs[spec].params.iter().position(|&p| p == vd)
     }
 }

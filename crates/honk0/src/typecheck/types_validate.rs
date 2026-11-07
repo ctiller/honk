@@ -108,12 +108,21 @@ impl<'a> TypeCheck<'a> {
 
     pub fn validate_type(&mut self, t: TypeId, l: Line, pos: impl Into<i32>) {
         let pos = pos.into();
+        let written = |tc: &Self, ty: TypeId| {
+            // Report at the type as written when it is on the declaration's line.
+            let tl = tc.ast.types[ty].line;
+            if tl.col > 0 && tl.line == l.line && tl.file_idx == l.file_idx {
+                tl
+            } else {
+                l
+            }
+        };
         match self.ast.types[t].kind.clone() {
             TypeKind::Generic { opaque, name, .. } => {
                 if opaque {
                     return;
                 }
-                self.error_line(l, format!("unknown type: {name}"));
+                self.error_line(written(self, t), format!("unknown type: {name}"));
             }
             TypeKind::Unresolved { .. } => panic!("unresolved type in validate_type"),
             TypeKind::PrimInt(s) => {
@@ -122,7 +131,7 @@ impl<'a> TypeCheck<'a> {
                     || pos == ValidPos::Pointee as i32;
                 if s == IntStorage::Varint && !compound {
                     self.error_line(
-                        l,
+                        written(self, t),
                         "varint is a storage type: only fields and array elements",
                     );
                 }
@@ -154,7 +163,9 @@ impl<'a> TypeCheck<'a> {
                 return;
             }
             TypeKind::Enum { en, varmode, .. } => {
+                let saved = self.inst_site.replace(written(self, t));
                 let inst_id = self.get_enum_inst(t);
+                self.inst_site = saved;
                 let inst = &self.ast.enuminsts[inst_id];
                 let en_name = &self.ast.enums[en].name;
                 if !inst.validated && !varmode {
@@ -182,7 +193,7 @@ impl<'a> TypeCheck<'a> {
                         let en = self.ast.enuminsts[inst_id].en;
                         let en_name = &self.ast.enums[en].name;
                         self.error_line(
-                            l,
+                            written(self, adt),
                             format!("variant {en_name}.{name} contains itself by value"),
                         );
                     }
@@ -259,7 +270,26 @@ impl<'a> TypeCheck<'a> {
             }
         }
         if pos == ValidPos::Elem as i32 {
-            self.no_zero_size_element(t, l);
+            // Where the element type as written starts.
+            let mut b = t;
+            while let TypeKind::Array { sub, .. }
+            | TypeKind::Slice { sub }
+            | TypeKind::Ref { sub, .. } = self.ast.types[b].kind
+            {
+                b = sub;
+            }
+            let bl = self.ast.types[b].line;
+            let on_decl = |x: Line| x.line == l.line && x.file_idx == l.file_idx;
+            let tl = self.ast.types[t].line;
+            // A specialization's element is where the declaration writes it.
+            let at = if bl.line > 0 && (on_decl(bl) || on_decl(tl) || l.col == 0) {
+                self.name_start(bl).unwrap_or(bl)
+            } else if bl.line == 0 {
+                self.name_start(tl).unwrap_or(l)
+            } else {
+                self.name_start(l).unwrap_or(l)
+            };
+            self.no_zero_size_element(t, at);
         }
     }
 
@@ -543,5 +573,32 @@ impl<'a> TypeCheck<'a> {
         }
         let ts = self.type_str(t);
         self.error(base, format!("copying a value of type {ts}, which contains self-relative references, is not supported: its links, read out of this copy, would be measured from the copy; read them where the value is stored"));
+    }
+
+    /// Where the name written just before position `l` starts (`i64` in
+    /// `i64[0]`, `Mode.Off` in `Mode.Off[:]`).
+    fn name_start(&self, l: Line) -> Option<Line> {
+        if l.line == 0 {
+            return None;
+        }
+        let (_, src) = self.ast.sources.get(l.file_idx)?;
+        let text = src.lines().nth(l.line - 1)?;
+        let bytes = text.as_bytes();
+        let mut i = l.col.checked_sub(1)?;
+        // At the name itself, or at the `[` after it.
+        while i > 0
+            && matches!(bytes.get(i), Some(b'.') | Some(b'['))
+            && !bytes[i - 1].is_ascii_alphanumeric()
+        {
+            i -= 1;
+        }
+        while i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'.')
+        {
+            i -= 1;
+        }
+        Some(Line { col: i + 1, ..l })
     }
 }

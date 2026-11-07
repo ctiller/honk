@@ -25,6 +25,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             && (self.lex.next == TType::Ident || self.lex.next == TType::ColonColon)
     }
 
+    fn parse_exit_ahead(&self) -> bool {
+        self.is_contextual("resume") || self.is_contextual("unwind") || self.is_contextual("become")
+    }
+
     pub fn parse_expr_no_struct_lit(&mut self) -> NodeId {
         let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
         (self.in_cond, self.stmt_level, self.stmt_ended) = (true, false, false);
@@ -166,6 +170,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let id = self.ast.new_node(NodeKind::Continue, line);
                 self.ast.finish(id, self.prev_loc())
             }
+            TType::Ident if self.parse_exit_ahead() => self.parse_exit(line).unwrap(),
             _ => {
                 let mut lhs = self.parse_binary(1);
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {
@@ -316,16 +321,19 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_pattern(&mut self) -> Pattern {
+        let at = self.loc();
         if self.lex.token == TType::Ident && self.lex.attr == "_" {
             self.advance();
             if self.lex.token == TType::Comma {
-                self.fail("_ cannot be listed with other patterns");
+                self.fail_at(at, "_ cannot be listed with other patterns");
             }
             return Pattern {
                 is_wildcard: true,
                 items: Vec::new(),
                 by_ref: false,
                 binder: String::new(),
+                at,
+                binder_at: at,
             };
         }
         let mut items = Vec::new();
@@ -342,6 +350,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if items.len() > 1 {
                     self.fail(in_list);
                 }
+                let binder_at = self.loc();
                 let by_ref = if self.lex.token == TType::BitAnd {
                     self.advance();
                     true
@@ -357,6 +366,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     items,
                     by_ref,
                     binder,
+                    at,
+                    binder_at,
                 };
             }
             if self.lex.token != TType::Comma {
@@ -365,6 +376,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     items,
                     by_ref: false,
                     binder: String::new(),
+                    at,
+                    binder_at: at,
                 };
             }
             self.advance();
@@ -492,7 +505,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                     ) =>
             {
                 self.advance();
-                self.parse_unary()
+                let e = self.parse_unary();
+                self.ast.nodes[e].excl_at = Some(line);
+                e
             }
             _ => self.parse_postfix(),
         }
@@ -551,7 +566,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                             self.ast.nodes[e].line,
                         );
                         let vty = self.ast.variant_of(base_ty, name, line);
-                        e = self.parse_struct_lit_body(vty, line);
+                        // A variant literal starts at its enum's name.
+                        let start = self.ast.nodes[e].line;
+                        e = self.parse_struct_lit_body(vty, start);
                         continue;
                     }
                     let id = self.ast.new_node(
@@ -603,6 +620,16 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.advance();
         }
         self.expect_context(TType::RParen, "call arguments");
+        let fliteral_at = self.splice_fliterals(callee, &mut args);
+        if let NodeKind::Dot { name, obj, .. } = &self.ast.nodes[callee].kind
+            && name == "format"
+            && let [lit] = args.as_slice()
+            && self.ast.surface.fliterals.contains(lit)
+        {
+            let at = self.ast.nodes[*lit].line;
+            let start = self.ast.nodes[*obj].line;
+            self.ast.surface.format_call_at.insert(at, start);
+        }
         self.in_cond = saved;
         self.stmt_level = sl;
         self.stmt_ended = se;
@@ -624,7 +651,33 @@ impl<'a, 'b> Parser<'a, 'b> {
             },
             line,
         );
+        if let Some(l) = fliteral_at {
+            self.ast.surface.fliteral_at.insert(line, l);
+        }
         self.ast.finish(id, self.prev_loc())
+    }
+
+    /// `print(f"…")` and `format(out, f"…")` take the literal's parts.
+    fn splice_fliterals(&mut self, callee: NodeId, args: &mut Vec<NodeId>) -> Option<Line> {
+        let NodeKind::Ident { name, ns } = &self.ast.nodes[callee].kind else {
+            return None;
+        };
+        let at = match (name.as_str(), ns.is_empty()) {
+            ("print", true) => 0,
+            ("format", true) => 1,
+            _ => return None,
+        };
+        if args.len() != at + 1 || !self.ast.surface.fliterals.contains(&args[at]) {
+            return None;
+        }
+        if let NodeKind::Call { args: parts, .. } = &self.ast.nodes[args[at]].kind {
+            let parts = parts.clone();
+            let start = self.ast.nodes[args[at]].line;
+            args.truncate(at);
+            args.extend(parts);
+            return Some(start);
+        }
+        None
     }
 
     pub fn parse_index_or_slice(&mut self, obj: NodeId, line: Line) -> NodeId {

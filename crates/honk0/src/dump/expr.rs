@@ -41,6 +41,19 @@ pub fn dump_operand(
     }
 }
 
+/// A block `{ stmts tail }`.
+pub fn dump_block(
+    ast: &Ast,
+    stmts: &[NodeId],
+    tail: Option<NodeId>,
+    s: &mut String,
+    ind: usize,
+    written_only: bool,
+) {
+    s.push('{');
+    dump_block_body(ast, stmts, tail, s, ind, written_only);
+}
+
 fn dump_block_body(
     ast: &Ast,
     stmts: &[NodeId],
@@ -264,6 +277,7 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
         NodeKind::ConstFor {
             names,
             source,
+            source_at: _,
             constants,
             types,
             inits,
@@ -342,6 +356,10 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
             args,
             trailing,
         } => {
+            if ast.surface.fliterals.contains(&nid) {
+                dump_fliteral(ast, s, args, ind, written_only);
+                return;
+            }
             dump_operand(ast, s, *callee, ind, true, written_only);
             if !tyargs.is_empty() {
                 s.push('<');
@@ -477,12 +495,13 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
             dump_node(ast, *body, s, ind, written_only);
         }
         NodeKind::Return { vals, from, .. } => {
-            s.push_str("return");
+            let exit = from.strip_prefix('#');
+            s.push_str(exit.unwrap_or("return"));
             for (i, &v) in vals.iter().enumerate() {
                 s.push_str(if i > 0 { ", " } else { " " });
                 dump_node(ast, v, s, ind, written_only);
             }
-            if !from.is_empty() {
+            if !from.is_empty() && exit.is_none() {
                 s.push_str(" from ");
                 s.push_str(from);
             }
@@ -560,8 +579,14 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
                     "reusable "
                 });
             }
+            let atomic = *is_global
+                && names
+                    .first()
+                    .is_some_and(|n| ast.surface.atomics.contains(&Ast::qualified_name(ns, n)));
             s.push_str(if *is_const {
                 "const "
+            } else if atomic {
+                "atomic "
             } else if *is_var {
                 "var "
             } else {
@@ -686,6 +711,24 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
             s.push_str(name);
         }
     }
+}
+
+/// An interpolated literal as it was written: `f"n = {n}"`.
+fn dump_fliteral(ast: &Ast, s: &mut String, parts: &[NodeId], ind: usize, written_only: bool) {
+    s.push_str("f\"");
+    for &p in parts {
+        if let NodeKind::StrLit { val, .. } = &ast.nodes[p].kind {
+            let mut t = String::new();
+            escape_string(&mut t, val, '"');
+            let inner = &t[1..t.len() - 1];
+            s.push_str(&inner.replace('{', "{{").replace('}', "}}"));
+        } else {
+            s.push('{');
+            dump_node(ast, p, s, ind, written_only);
+            s.push('}');
+        }
+    }
+    s.push('"');
 }
 
 pub fn expr_str(ast: &Ast, nid: NodeId) -> String {

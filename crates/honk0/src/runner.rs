@@ -59,6 +59,9 @@ pub fn check_file(
                 ast.diagnostics.extend(err.diags);
             }
         }
+        if ast.diagnostics.is_empty() && !library {
+            crate::global_eval::eval_global_initializers(path, &src, &mut ast);
+        }
     }
     Ok((fm, ast))
 }
@@ -193,6 +196,9 @@ pub fn verify_source_typecheck(
         }
     }
 
+    if expect == Some("reject") && ast.diagnostics.is_empty() {
+        crate::global_eval::eval_global_initializers(path, src, &mut ast);
+    }
     if expect == Some("reject") && (phase == Some("typecheck") || phase == Some("proof")) {
         if phase == Some("proof") && admit {
             return Ok(false);

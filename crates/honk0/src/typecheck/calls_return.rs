@@ -65,6 +65,7 @@ impl<'a> TypeCheck<'a> {
             }
         }
         let mut vals = Vec::new();
+        let mut diverged = false;
         let rets_known = self.ast.fnspecs[tspec].rets_known;
         let tspec_rets = self.ast.fnspecs[tspec].rets.clone();
         let expectone = |i: usize| -> Option<TypeId> {
@@ -129,6 +130,9 @@ impl<'a> TypeCheck<'a> {
                         self.must_fit(&mut vals[i], vals_nodes[0], rt);
                     }
                 }
+            } else if v.ty == Some(self.ast.void_type) && !self.reachable {
+                // `return abort(..)` never returns: it types as the result.
+                diverged = true;
             } else {
                 if v.ty == Some(self.ast.void_type) {
                     self.error(r, "cannot return a valueless expression");
@@ -151,7 +155,13 @@ impl<'a> TypeCheck<'a> {
                 vals.push(v);
             }
         }
-        if let NodeKind::Return {
+        if diverged {
+            self.ast.nodes[r].kind = NodeKind::Block {
+                stmts: vals_nodes,
+                tail: None,
+                broken_at: -1,
+            };
+        } else if let NodeKind::Return {
             vals: ref mut r_vals,
             ..
         } = self.ast.nodes[r].kind
@@ -160,15 +170,23 @@ impl<'a> TypeCheck<'a> {
         }
         self.inreturn = prev_inreturn;
         self.constslot = prev_constslot;
-        if vals.is_empty() && rets_known && !tspec_rets.is_empty() {
+        if vals.is_empty() && rets_known && !tspec_rets.is_empty() && !diverged {
             let sf_name = &self.ast.functions[self.frames[tf_idx].sf.unwrap()].name;
             self.error(r, format!("function {sf_name} must return value(s)"));
         }
         if !vals.is_empty() || !rets_known {
             if tf_idx != self.frames.len() - 1 {
-                for v in &mut vals {
+                for (i, v) in vals.iter_mut().enumerate() {
                     if self.frames.last().is_some_and(|f| f.isfunval) {
                         self.return_through_calls(v, tf_idx, r);
+                        continue;
+                    }
+                    // A reference adapted to a value result is copied out.
+                    if rets_known
+                        && let Some(&rt) = tspec_rets.get(i)
+                        && !self.ast.types[rt].is_ref_or_slice()
+                        && !self.holds_plain_ref(rt)
+                    {
                         continue;
                     }
                     let isrs = v.ty.is_some_and(|t| self.ast.types[t].is_ref_or_slice());
@@ -183,7 +201,7 @@ impl<'a> TypeCheck<'a> {
                     if roots
                         .alts
                         .iter()
-                        .any(|a| a.root.is_some_and(|rt| !self.ast.vardefs[rt].is_global))
+                        .any(|a| a.root.is_some_and(|rt| !self.outlives_frame(rt, tf_idx)))
                     {
                         self.error(r, "a long-distance return may only carry references to globals or static data");
                     }
@@ -195,14 +213,14 @@ impl<'a> TypeCheck<'a> {
         self.reachable = false;
     }
 
-    pub fn ensure_thread_spec(&mut self, sf: FnId, l: Line) -> FnSpecId {
+    pub fn ensure_thread_spec(&mut self, sf: FnId, l: Line, worker_at: Line) -> FnSpecId {
         if self.ast.functions[sf].broken_sig {
             self.abandon();
         }
         let sf_name = self.ast.functions[sf].name.clone();
         if self.ast.functions[sf].is_extern {
             self.error_line(
-                l,
+                worker_at,
                 format!("worker {sf_name} is an extern fn, which has no body to run (§11.2)"),
             );
         }
@@ -414,7 +432,14 @@ impl<'a> TypeCheck<'a> {
             if Some(t) != writer && self.ast.functions[t].checkfree && !writer_is_cf {
                 let t_qname = &self.ast.functions[t].name;
                 let writer_desc = writer
-                    .map(|w| format!("fn {}", self.ast.functions[w].name))
+                    .map(|w| {
+                        let kind = if self.ast.surface.programs.contains_key(&w) {
+                            "program"
+                        } else {
+                            "fn"
+                        };
+                        format!("{kind} {}", self.ast.functions[w].name)
+                    })
                     .unwrap_or_else(|| "a global initializer".to_string());
                 self.error(c, format!("verified(checkfree) fn {t_qname} calls a block written in {writer_desc}, which is not checkfree: the bounds checks left in it would run inside {t_qname} (§4.1)"));
             }
@@ -520,5 +545,14 @@ impl<'a> TypeCheck<'a> {
         self.frames.pop();
         self.cur.kills.clear();
         self.temp_copy(v)
+    }
+
+    /// Whether storage rooted at `rt` outlives the call in frame `fi`: it
+    /// is not a local of that call or of one the return unwinds (a
+    /// parameter of that call is its caller's storage).
+    fn outlives_frame(&self, rt: VarDefId, fi: usize) -> bool {
+        let vd = &self.ast.vardefs[rt];
+        let depth = usize::try_from(vd.depth).unwrap_or(0);
+        vd.is_global || depth < fi || (depth == fi && vd.is_param)
     }
 }

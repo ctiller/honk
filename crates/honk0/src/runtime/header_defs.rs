@@ -229,6 +229,10 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
+/* A call into a recursive cycle (Check::stack), and a program's `stack(n)`
+   budget: f(arg) runs on a native stack of n bytes. */
+GS_API void gs_stack_check(void);
+GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);
 GS_API GS_NORETURN void gs_divovf(const char *file, int line);

@@ -401,10 +401,11 @@ impl<'a> TypeCheck<'a> {
         cf: NodeId,
         mut emit: F,
     ) {
-        let (source, constants, raw_types, line, cf_trace, bindings) =
+        let (source, constants, raw_types, line, cf_trace, bindings, source_at) =
             match &self.ast.nodes[cf].kind {
                 NodeKind::ConstFor {
                     source,
+                    source_at,
                     constants,
                     types,
                     ..
@@ -415,6 +416,7 @@ impl<'a> TypeCheck<'a> {
                     self.ast.nodes[cf].line,
                     self.ast.nodes[cf].expansion_trace.clone(),
                     self.ast.nodes[cf].bindings.clone(),
+                    *source_at,
                 ),
                 _ => unreachable!(),
             };
@@ -450,8 +452,8 @@ impl<'a> TypeCheck<'a> {
                         TypeKind::Struct { .. } | TypeKind::Variant { .. }
                     )
                 {
-                    self.error(
-                        cf,
+                    self.error_line(
+                        source_at,
                         format!(
                             "fields requires a concrete struct or variant type, got {}",
                             self.type_str(t)
@@ -462,8 +464,8 @@ impl<'a> TypeCheck<'a> {
                 if source == ExpansionSource::Variants
                     && !matches!(self.ast.types[plain_t].kind, TypeKind::Enum { .. })
                 {
-                    self.error(
-                        cf,
+                    self.error_line(
+                        source_at,
                         format!(
                             "variants requires a concrete ADT type, got {}",
                             self.type_str(t)

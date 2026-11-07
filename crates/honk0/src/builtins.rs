@@ -477,6 +477,7 @@ mod tests {
         let s = TypeExpr {
             kind: TypeKind::Slice { sub: 0 },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,
@@ -495,6 +496,7 @@ mod tests {
                 size: -1,
             },
             cq: false,
+            excl: false,
             alias_use: false,
             tracked: false,
             ix: None,

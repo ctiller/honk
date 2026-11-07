@@ -317,7 +317,14 @@ impl<'a> TypeCheck<'a> {
         if self.reaches(gt, &|tc, t| tc.ast.types[t].is_rel_ref()) {
             return false;
         }
-        let statics = |r: &Roots| !r.unknown && r.all(|a| a.root.is_none() && a.exact);
+        // Static data, or another constant global, which no one writes and
+        // every worker shares (§11.1, §11.2).
+        let constant = |tc: &Self, r: Option<VarDefId>| {
+            r.is_none_or(|r| tc.ast.vardefs[r].is_global && !tc.ast.vardefs[r].is_var)
+        };
+        let statics = |r: &Roots| {
+            !r.unknown && r.all(|a| constant(self, a.root) && (a.exact || a.root.is_some()))
+        };
         if self.ast.types[gt].is_ref_or_slice() {
             statics(&self.ast.vardefs[g].ref_prov.roots)
         } else {

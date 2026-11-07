@@ -138,6 +138,7 @@ impl<'a> Resolver<'a> {
                 unknown: true,
                 insts: Vec::new(),
                 line,
+                name_at: line,
                 end: line,
                 doc: String::new(),
             });
@@ -269,7 +270,11 @@ pub fn resolve_type_names(ast: &mut Ast) {
             TypeKind::Unresolved {
                 ref name, ref ns, ..
             } => {
-                if let Some(w) = get_written_qualified(r.ast, r.ast.types[tid].line) {
+                // The source's spelling, unless this type was renamed since
+                // (an instance's specialization).
+                if let Some(w) = get_written_qualified(r.ast, r.ast.types[tid].line)
+                    .filter(|w| split_name(w, "").0 == split_name(name, ns).0)
+                {
                     let (l, q, _) = split_name(&w, "");
                     (l.to_string(), q.to_string(), true, w)
                 } else {
@@ -334,7 +339,13 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 *a = args;
                 *e = exp_err;
             }
-        } else if qualified {
+        } else if qualified
+            && !r
+                .ast
+                .find_ns(&q_ns)
+                .is_some_and(|t| t.effect_map.contains_key(&leaf))
+        {
+            // A capability names a generic's bound (effects §3.7), not a type.
             r.error(
                 did,
                 line,
@@ -402,6 +413,10 @@ pub fn resolve_type_names(ast: &mut Ast) {
         let Some(aid) = lookup_alias(r.ast, &name, &ns) else {
             continue;
         };
+        // An instance's alias is specialized before typechecking.
+        if !r.ast.aliases[aid].generics.is_empty() {
+            continue;
+        }
 
         let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
 

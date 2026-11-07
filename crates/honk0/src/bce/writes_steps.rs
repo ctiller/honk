@@ -386,7 +386,10 @@ impl<'a> Bce<'a> {
     pub fn set_write(&mut self, v: VarDefId, rhs: Option<NodeId>, isdecl: bool) {
         let target = self.owner_target(Some(v));
         self.note_int(target);
-        let t = if self.mode == Mode::Kills {
+        // What a nested function shares is judged by the invariants the
+        // functions together keep (`gge0`), not by the value one write left.
+        let shared = self.ast.vardefs[v].captured;
+        let t = if self.mode == Mode::Kills || shared {
             Term::default()
         } else {
             self.term_of(rhs)
@@ -662,7 +665,7 @@ impl<'a> Bce<'a> {
         let slice = is_slice(self.ast, pt);
         let (mut tk, mut tu) = (UltKind::Opaque, None);
         if let Some(v) = self.ast.nodes[lval].vdef {
-            let (k, u) = self.ult_of(Some(v), slice);
+            let (k, u) = self.ult_of_w(Some(v), slice);
             tk = k;
             tu = u;
         }

@@ -99,8 +99,14 @@ impl<'a> TypeCheck<'a> {
         if self.ast.functions[callee].checkfree || self.ast.functions[callee].is_extern {
             return;
         }
+        // A capability member is checkfree only as its capability declares
+        // it (effects §3.1), whatever a handler's body for it does.
         let t_qname = self.ast.functions[t].qname.clone();
-        let callee_qname = self.ast.functions[callee].qname.clone();
+        let callee_qname = if self.ast.functions[callee].qname.starts_with("__honk_op_") {
+            self.callee_written(at)
+        } else {
+            self.ast.functions[callee].qname.clone()
+        };
         self.error(
             at,
             format!(

@@ -134,7 +134,9 @@ impl<'a> TailRecursion<'a> {
     pub fn rebindable(&self, p: VarDefId) -> bool {
         let pv = &self.ast.vardefs[p];
         let Some(ty) = pv.ty else { return false };
-        if pv.captured {
+        // A scalar a nested function captures is read there within this
+        // activation, so the loop's current value is the one it reads.
+        if pv.captured && !Optimizer::scalar_type(self.ast, Some(ty)) {
             return false;
         }
         if Optimizer::scalar_type(self.ast, Some(ty)) {
@@ -218,7 +220,13 @@ impl<'a> TailRecursion<'a> {
                     } else if vd.is_param {
                         self.through(Some(ty), Loc::HoldsOut, v)
                     } else if let Some(&init) = self.bound.get(&vdef) {
-                        if vd.is_var {
+                        // (A `var` never written after its binding is as a
+                        // `let`; a reference `var` is written by rebinding.)
+                        let fixed = match self.ast.types[ty].kind {
+                            TypeKind::Ref { .. } => !self.rebound(vdef),
+                            _ => Optimizer::unwritten(self.ast, self.facts, vdef),
+                        };
+                        if vd.is_var && !fixed {
                             Loc::Any
                         } else {
                             match self.ast.types[ty].kind {
@@ -237,6 +245,27 @@ impl<'a> TailRecursion<'a> {
             },
             _ => Loc::Any,
         }
+    }
+
+    /// Whether the body rebinds reference variable `v` (`v .= x`).
+    fn rebound(&self, v: VarDefId) -> bool {
+        let Some(body) = self.ast.fnspecs[self.sp].body else {
+            return true;
+        };
+        let mut work = vec![body];
+        while let Some(n) = work.pop() {
+            if let NodeKind::Assign {
+                op: TType::DotAssign,
+                lhs,
+                ..
+            } = self.ast.nodes[n].kind
+                && self.ast.nodes[lhs].vdef == Some(v)
+            {
+                return true;
+            }
+            run_children(self.ast, n, |c| work.push(c));
+        }
+        false
     }
 
     pub fn abandons(&self, n: NodeId, breaks: bool) -> bool {
@@ -276,9 +305,14 @@ impl<'a> TailRecursion<'a> {
         }
         for (&p, &arg) in params.iter().zip(&an) {
             let (is_id, is_r) = (self.ast.nodes[arg].vdef == Some(p), self.is_ref(p));
+            // (A reference or slice parameter passed on unchanged.)
+            let is_view = is_r
+                || self.ast.vardefs[p]
+                    .ty
+                    .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Slice { .. }));
             if is_id
                 && (Optimizer::unwritten(self.ast, self.facts, p)
-                    || (is_r && !self.ast.vardefs[p].is_var))
+                    || (is_view && !self.ast.vardefs[p].is_var))
             {
                 continue;
             }
@@ -558,7 +592,8 @@ impl<'a> TailRecursion<'a> {
         let (node, sf) = (&self.ast.nodes[n], self.ast.fnspecs[self.sp].sf);
         if tailok && node.target == Some(sf) {
             let mut tl = Tail::default();
-            if let NodeKind::Return { vals, .. } = &node.kind
+            if let NodeKind::Return { vals, ns, .. } = &node.kind
+                && ns == crate::parser::capability::EXIT_BECOME
                 && matches!(vals.as_slice(), [val] if self.classify(*val, &mut tl))
             {
                 found.push((n, tl));
@@ -633,16 +668,7 @@ impl<'a> TailRecursion<'a> {
             .filter(|&(_, tl)| self.rebinds(tl.call, &mut Vec::new()))
             .collect();
 
-        let mut tail_tl = Tail::default();
-        let tail_is_tail = tail_is_val
-            && tail.is_some_and(|t| {
-                self.classify(t, &mut tail_tl) && self.rebinds(tail_tl.call, &mut Vec::new())
-            });
-
-        let have_op = cands
-            .iter()
-            .find_map(|(_, tl)| tl.e.map(|_| tl.op))
-            .or_else(|| (tail_is_tail && tail_tl.e.is_some()).then_some(tail_tl.op));
+        let have_op = cands.iter().find_map(|(_, tl)| tl.e.map(|_| tl.op));
         if let Some(op) = have_op {
             self.op = op;
             if let Some((comp, ident)) = Self::assoc_op(op) {
@@ -651,8 +677,7 @@ impl<'a> TailRecursion<'a> {
         }
         let self_op = self.op;
         let usable = move |tl: &Tail| tl.e.is_none() || tl.op == self_op;
-        let tail_usable = tail_is_tail && usable(&tail_tl);
-        if !tail_usable && !cands.iter().any(|(_, tl)| usable(tl)) {
+        if !cands.iter().any(|(_, tl)| usable(tl)) {
             return;
         }
 
@@ -664,9 +689,6 @@ impl<'a> TailRecursion<'a> {
                 *tail = None;
             }
             self.ast.nodes[body].expr_type = Some(self.ast.void_type);
-            if tail_usable {
-                self.tails.insert(r, tail_tl);
-            }
         }
         self.tails
             .extend(cands.into_iter().filter(|(_, tl)| usable(tl)));

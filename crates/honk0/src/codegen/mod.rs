@@ -5,18 +5,24 @@ pub mod calls;
 pub mod construct_adt_fo;
 pub mod construct_lits;
 pub mod construct_stores;
+pub mod dispatch;
 pub mod emit_globals_main;
 pub mod emit_spec;
+pub mod eval_entry;
 pub mod frames_specs;
 pub mod frames_tops_scopes;
 pub mod match_range;
+pub mod native_stack;
 pub mod nodes_expr;
 pub mod nodes_stmt;
 pub mod render;
+pub mod rz_adt_copy;
+pub mod rz_eq;
 pub mod stacks;
 pub mod state;
 pub mod stmts_assign_ret;
 pub mod stmts_loops;
+pub mod temp_refs;
 pub mod types_ct_size;
 pub mod types_layout;
 pub mod types_verify_eq;
@@ -91,6 +97,8 @@ impl<'a> CodeGen<'a> {
             ind: 1,
             tmpn: 0,
             stknext: 0,
+            stkfrozen: HashSet::new(),
+            stkpending: None,
             stkmax: 0,
             spexpr: String::new(),
             fnused: HashSet::new(),
@@ -140,6 +148,7 @@ impl<'a> CodeGen<'a> {
             blobdata: BTreeMap::new(),
             relrootmax: 0,
             termjump: false,
+            defers_done: Vec::new(),
             divmagic: HashMap::new(),
             refdlocals: BTreeSet::new(),
             refdspec: None,

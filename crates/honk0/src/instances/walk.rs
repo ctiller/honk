@@ -1,0 +1,267 @@
+//! The rewrite of code under instance names: types, calls `f<g>` and
+//! `g::m(...)`, and each `with g = H(...)` installing an instance.
+
+use super::{Ctx, Decl, Env};
+use crate::ast::*;
+use crate::clone::children;
+
+impl Ctx<'_> {
+    /// The instance a type argument names, if it names one in `env`.
+    pub fn inst_arg(&self, t: TypeId, env: &Env) -> Option<usize> {
+        match &self.ast.types[t].kind {
+            TypeKind::Unresolved { name, ns, args, .. }
+            | TypeKind::Generic { name, ns, args, .. }
+                if args.is_empty() && (ns.is_empty() || !self.declares_type(ns, name)) =>
+            {
+                env.get(name).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether namespace `ns` declares a type `name`: if not, `ns::name`
+    /// is the file's own spelling of a generic or `Self`.
+    pub fn declares_type(&self, ns: &str, name: &str) -> bool {
+        self.ast.find_ns(ns).is_some_and(|t| {
+            t.struct_map.contains_key(name)
+                || t.enum_map.contains_key(name)
+                || t.alias_map.contains_key(name)
+                || t.effect_map.contains_key(name)
+        })
+    }
+
+    pub fn walk(&mut self, n: NodeId, env: &Env) {
+        if let Some(g) = self.ast.surface.with_instances.get(&n).cloned() {
+            return self.install(n, g, env);
+        }
+        let kind = self.ast.nodes[n].kind.clone();
+        match kind {
+            NodeKind::FnDecl(f) => {
+                self.fn_types(f, env);
+                if let Some(b) = self.ast.functions[f].body {
+                    self.walk(b, env);
+                }
+                return;
+            }
+            NodeKind::Call { callee, tyargs, .. } => self.call(n, callee, tyargs, env),
+            NodeKind::VarDecl { ty: Some(t), .. } => {
+                let t2 = self.subst(t, env);
+                if let NodeKind::VarDecl { ty, .. } = &mut self.ast.nodes[n].kind {
+                    *ty = Some(t2);
+                }
+            }
+            NodeKind::AsCast { ty, .. } => {
+                let t2 = self.subst(ty, env);
+                if let NodeKind::AsCast { ty, .. } = &mut self.ast.nodes[n].kind {
+                    *ty = t2;
+                }
+            }
+            NodeKind::StructLit { ty, .. } => {
+                let t2 = self.subst(ty, env);
+                if let NodeKind::StructLit { ty, .. } = &mut self.ast.nodes[n].kind {
+                    *ty = t2;
+                }
+            }
+            NodeKind::ForLoop {
+                var_type, idx_type, ..
+            } => {
+                let v = var_type.map(|t| self.subst(t, env));
+                let i = idx_type.map(|t| self.subst(t, env));
+                if let NodeKind::ForLoop {
+                    var_type, idx_type, ..
+                } = &mut self.ast.nodes[n].kind
+                {
+                    *var_type = v;
+                    *idx_type = i;
+                }
+            }
+            NodeKind::FunVal { params, .. } => {
+                let ps = self.params(params, env);
+                if let NodeKind::FunVal { params, .. } = &mut self.ast.nodes[n].kind {
+                    *params = ps;
+                }
+            }
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        children(self.ast, n, |c| kids.push(c));
+        for c in kids {
+            self.walk(c, env);
+        }
+    }
+
+    pub fn params(&mut self, mut ps: Vec<Param>, env: &Env) -> Vec<Param> {
+        for p in &mut ps {
+            p.ty = p.ty.map(|t| self.subst(t, env));
+        }
+        ps
+    }
+
+    /// A nested function's signature under `env`.
+    pub fn fn_types(&mut self, f: FnId, env: &Env) {
+        let params = self.params(self.ast.functions[f].params.clone(), env);
+        let rets: Vec<TypeId> = self.ast.functions[f].rets.clone();
+        let rets = rets.into_iter().map(|t| self.subst(t, env)).collect();
+        let effects = self.row(self.ast.functions[f].effects.clone(), env);
+        let sf = &mut self.ast.functions[f];
+        sf.params = params;
+        sf.rets = rets;
+        sf.effects = effects;
+    }
+
+    /// A row with each instance name replaced by its capability.
+    pub fn row(&mut self, row: Vec<EffectRef>, env: &Env) -> Vec<EffectRef> {
+        row.into_iter()
+            .map(|mut e| {
+                // A namespace's file names its generics with the namespace.
+                let own = e.ns.is_empty()
+                    || !self
+                        .ast
+                        .effects
+                        .iter()
+                        .any(|x| x.qname == Ast::qualified_name(&e.ns, &e.name));
+                if own && let Some(&k) = env.get(&e.name) {
+                    let (leaf, ns, _) = split_name(&self.insts[k].cap, "");
+                    e.name = leaf.to_string();
+                    e.ns = ns.to_string();
+                }
+                e
+            })
+            .collect()
+    }
+
+    fn call(&mut self, n: NodeId, callee: NodeId, tyargs: Vec<TypeId>, env: &Env) {
+        let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
+            let t2: Vec<TypeId> = tyargs.iter().map(|&t| self.subst(t, env)).collect();
+            if let NodeKind::Call { tyargs, .. } = &mut self.ast.nodes[n].kind {
+                *tyargs = t2;
+            }
+            self.method_call(callee, env);
+            return;
+        };
+        let (leaf, q_ns, _) = split_name(&name, &ns);
+        let (leaf, q_ns) = (leaf.to_string(), q_ns.to_string());
+        // g::m(...) and G::m(...): a member of the instance's capability.
+        if let Some(&k) = env.get(&q_ns) {
+            let cap = self.insts[k].cap.clone();
+            self.ast.nodes[callee].kind = NodeKind::Ident {
+                name: format!("{cap}::{leaf}"),
+                ns: String::new(),
+            };
+        }
+        let mut new_tyargs = Vec::new();
+        let mut target = None;
+        let q = Ast::qualified_name(&q_ns, &leaf);
+        let cands = self.generic_fns.get(&q).cloned().unwrap_or_default();
+        for (i, &t) in tyargs.iter().enumerate() {
+            if let Some(k) = self.inst_arg(t, env)
+                && cands.iter().any(|c| c.1 == i)
+            {
+                target = Some((i, k));
+                continue;
+            }
+            new_tyargs.push(self.subst(t, env));
+        }
+        // An instance the arguments carry is the one in scope, when one is.
+        if target.is_none() && !cands.is_empty() {
+            let mut ks: Vec<usize> = env.values().copied().collect();
+            ks.sort();
+            ks.dedup();
+            if let [k] = ks[..]
+                && cands.iter().all(|c| c.1 >= tyargs.len())
+            {
+                target = Some((cands[0].1, k));
+            }
+        }
+        if let Some((i, k)) = target {
+            let mut spec = String::new();
+            for &(f, _, _) in cands.iter().filter(|c| c.1 == i) {
+                spec = self.spec(Decl::Fn(f), k);
+            }
+            self.ast.nodes[callee].kind = NodeKind::Ident {
+                name: spec,
+                ns: String::new(),
+            };
+        }
+        if let NodeKind::Call { tyargs, .. } = &mut self.ast.nodes[n].kind {
+            *tyargs = new_tyargs;
+        }
+    }
+
+    /// `x.f(...)` for an `f` generic over an instance, with one in scope.
+    fn method_call(&mut self, callee: NodeId, env: &Env) {
+        let NodeKind::Dot {
+            name,
+            ns,
+            obj,
+            incomplete,
+        } = self.ast.nodes[callee].kind.clone()
+        else {
+            return;
+        };
+        let cands = self.generic_fns.get(&name).cloned().unwrap_or_default();
+        let mut ks: Vec<usize> = env.values().copied().collect();
+        ks.sort();
+        ks.dedup();
+        let (Some(&(_, i, _)), [k]) = (cands.first(), &ks[..]) else {
+            return;
+        };
+        let mut spec = String::new();
+        for &(f, _, _) in cands.iter().filter(|c| c.1 == i) {
+            spec = self.spec(Decl::Fn(f), *k);
+        }
+        self.ast.nodes[callee].kind = NodeKind::Dot {
+            obj,
+            name: spec,
+            ns,
+            incomplete,
+        };
+    }
+
+    /// `with g = H(args) { body }`: instance K.
+    fn install(&mut self, n: NodeId, g: String, env: &Env) {
+        let NodeKind::WithExpr {
+            handler_name,
+            handler_args,
+            body,
+            ..
+        } = self.ast.nodes[n].kind.clone()
+        else {
+            return;
+        };
+        let Some(h) = crate::lower_effects::named_handler(self.ast, &handler_name) else {
+            // An inline instance: honk0 does not specialize it.
+            let mut inner = env.clone();
+            inner.remove(&g);
+            for &a in &handler_args {
+                self.walk(a, &inner);
+            }
+            return self.walk(body, &inner);
+        };
+        let k = self.insts.len();
+        let (h2, args, entry) = self.instance(h, g.clone(), handler_args, env);
+        if let NodeKind::WithExpr {
+            handler_name,
+            handler_args,
+            ..
+        } = &mut self.ast.nodes[n].kind
+        {
+            *handler_name = h2;
+            *handler_args = args;
+        }
+        if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[body].kind {
+            for (i, s) in entry.into_iter().enumerate() {
+                stmts.insert(i, s);
+            }
+        }
+        let mut inner = env.clone();
+        inner.insert(g, k);
+        let orig =
+            crate::lower_effects::effect_qname(self.ast, &self.ast.handlers[h].effect_name, "");
+        if self.insts[k].cap != orig {
+            self.renamed.entry(orig.clone()).or_default().push(k);
+            inner.insert(orig, k);
+        }
+        self.walk(body, &inner);
+    }
+}

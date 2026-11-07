@@ -94,6 +94,7 @@ pub fn op_function(
     m: &HandlerMember,
     name: String,
     top: bool,
+    region: &str,
 ) -> FnId {
     let decl = eff.and_then(|e| {
         ast.effects[e]
@@ -102,13 +103,8 @@ pub fn op_function(
             .find(|d| d.name == m.name)
             .cloned()
     });
-    let has_k = m.params.iter().any(|p| p.is_tracked || p.name == "k");
-    let mut params: Vec<Param> = m
-        .params
-        .iter()
-        .filter(|p| !p.is_tracked && p.name != "k")
-        .cloned()
-        .collect();
+    let has_k = m.params.iter().any(|p| p.is_tracked);
+    let mut params: Vec<Param> = m.params.iter().filter(|p| !p.is_tracked).cloned().collect();
     let mut rets = Vec::new();
     if let (Some(e), Some(d)) = (eff, &decl) {
         for (i, p) in params.iter_mut().enumerate() {
@@ -117,10 +113,17 @@ pub fn op_function(
                     .params
                     .get(i)
                     .and_then(|dp| dp.ty)
-                    .and_then(|t| subst(ast, e, args, t));
+                    .and_then(|t| subst(ast, e, args, t))
+                    .filter(|&t| !mentions(ast, t, &d.generics));
             }
         }
-        let r: Vec<Option<TypeId>> = d.rets.iter().map(|&t| subst(ast, e, args, t)).collect();
+        // A result naming the member's own generics (`-> T`, effects §3.3)
+        // is the call site's to choose: honk0 leaves it to inference.
+        let r: Vec<Option<TypeId>> = d
+            .rets
+            .iter()
+            .map(|&t| subst(ast, e, args, t).filter(|&t| !mentions(ast, t, &d.generics)))
+            .collect();
         if r.iter().all(|t| t.is_some()) {
             rets = r.into_iter().flatten().collect();
         }
@@ -129,7 +132,10 @@ pub fn op_function(
     if has_k {
         rewrite_resume_to_return(ast, body, m.line);
     }
-    let sf = new_function(name, params, rets, Some(body), !top, m.line);
+    super::exits::rewrite_exits(ast, body, region);
+    let mut sf = new_function(name, params, rets, Some(body), !top, m.line);
+    // A body for a member declared checkfree must be (proofs §4.1).
+    sf.checkfree = decl.as_ref().is_some_and(|d| d.checkfree);
     let fid = ast.functions.len();
     ast.functions.push(sf);
     fid

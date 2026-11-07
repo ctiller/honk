@@ -4,6 +4,7 @@ use super::state::*;
 use crate::ast::*;
 
 struct LiveViewCtx<'a> {
+    at: NodeId,
     prefix: &'a str,
     root: VarDefId,
     what: &'a str,
@@ -67,6 +68,7 @@ impl<'a> TypeCheck<'a> {
         self.held_operands(|_tc, h| held_items.push(h.clone()));
 
         let ctx = LiveViewCtx {
+            at,
             prefix,
             root,
             what,
@@ -178,6 +180,22 @@ impl<'a> TypeCheck<'a> {
             if !self.view_judges(w, a, ctx.root, ctx.growonly, ctx.arrtype) {
                 continue;
             }
+            let frame = self
+                .frames
+                .iter()
+                .rposition(|f| f.spec == Some(ctx.current));
+            // An instance's storage, which only its row reaches.
+            let rd = &self.ast.vardefs[ctx.root];
+            let instance = (rd.is_global && rd.name.starts_with("__i"))
+                || self
+                    .ast
+                    .surface
+                    .local_display
+                    .contains_key(&(rd.line, rd.name.clone()));
+            let by_param = instance
+                && a.root
+                    .zip(frame)
+                    .is_some_and(|(r, fi)| self.param_beside_in(r, ctx.root, fi));
             let ls = LiveShrink {
                 shrunk: Some(ctx.root),
                 shrunk_exact: ctx.bound.is_none(),
@@ -188,17 +206,50 @@ impl<'a> TypeCheck<'a> {
                 pointee: w.pointee,
                 byte_view: w.p.byte_view,
                 grow_only: ctx.growonly,
-                name: name.to_string(),
+                name: if by_param {
+                    self.param_named(ctx.current, a.root)
+                        .unwrap_or_else(|| name.to_string())
+                } else {
+                    name.to_string()
+                },
                 contents: w.contents,
                 in_place: w.inplace,
+                by_param,
             };
+            // What the caller stored behind an excl parameter, read back
+            // with the caller's precision, is the callee's to judge (§5.1
+            // rule 4, §9.5, §9.6).
+            if w.contents
+                && a.root == Some(ctx.root)
+                && let Some(holder) = self.caller_stored_holder(ctx.current, ctx.root, ctx.what)
+            {
+                // As the shrink writes its target: `t.r.clear()`, `s.path = ..`.
+                let written = match &self.ast.nodes[ctx.at].kind {
+                    NodeKind::Call { callee, .. } => match &self.ast.nodes[*callee].kind {
+                        NodeKind::Dot { obj, .. } => Some(self.expr_str(*obj)),
+                        _ => None,
+                    },
+                    NodeKind::Assign { lhs, .. } => Some(self.expr_str(*lhs)),
+                    _ => None,
+                }
+                .unwrap_or_else(|| ctx.what.to_string());
+                let prefix = ctx
+                    .prefix
+                    .strip_suffix(ctx.what)
+                    .map_or(ctx.prefix.to_string(), |p| format!("{p}{written}"));
+                errors.push((
+                    holder.clone(),
+                    format!("{prefix} while {holder} is still used: what it holds may refer into {written} (§5.1)"),
+                ));
+                continue;
+            }
             if !self.note_live_shrink(ls, ctx.current) {
                 let section = if ctx.growonly { " (§5.1)" } else { " (§5.2)" };
                 errors.push((
                     name.to_string(),
                     format!(
-                        "{} while {} is still used: it may refer into {}{section}",
-                        ctx.prefix, name, ctx.what
+                        "{}{section}",
+                        super::shrink_msg::shrink_conflict(ctx.prefix, name, ctx.what)
                     ),
                 ));
             }
@@ -632,5 +683,15 @@ impl<'a> TypeCheck<'a> {
         self.each_holder_event(holder, from, &mut |tc, e| {
             f(tc, e.root, e.exact, e.slice_ref, e.byte_view);
         });
+    }
+
+    /// The parameter of `spec` that is `r`, or whose storage `r` is.
+    fn param_named(&self, spec: FnSpecId, r: Option<VarDefId>) -> Option<String> {
+        let r = r?;
+        let params = &self.ast.fnspecs[spec].params;
+        params
+            .iter()
+            .find(|&&p| p == r || self.ref_root_of(p) == Some(r))
+            .map(|&p| self.ast.vardefs[p].name.clone())
     }
 }

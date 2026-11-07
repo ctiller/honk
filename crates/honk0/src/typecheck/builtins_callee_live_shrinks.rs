@@ -171,10 +171,12 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
+        // Each conflict found, and whether what stays live is known to
+        // hold anything into the shrunk storage: that one is reported.
+        let mut found: Vec<(bool, String)> = Vec::new();
         let n_live = record.live_shrinks.len();
         for k in 0..n_live {
             let orig = record.live_shrinks[k].clone();
-            let livename = orig.name.clone();
 
             let shrunk =
                 self.map_callee_roots(spec, orig.shrunk, orig.shrunk_exact, false, &args, &views);
@@ -201,6 +203,30 @@ impl<'a> TypeCheck<'a> {
             let slotsafe = liveparam && !orig.grow_only && !orig.in_place && !orig.contents;
 
             for sa in &shrunk.alts {
+                let mut blameless = Vec::new();
+                if live.alts.len() > 1 {
+                    let mut holds = Vec::new();
+                    for la in &live.alts {
+                        let h = match (la.root, sa.root) {
+                            (Some(l), Some(sr))
+                                if self.ast.vardefs[l]
+                                    .ty
+                                    .is_some_and(|t| !self.ast.types[t].is_ref_or_slice()) =>
+                            {
+                                Some(self.holder_may_point_into((l, sr), None, 0, None, None, None))
+                            }
+                            _ => None,
+                        };
+                        holds.push((la.root, h));
+                    }
+                    if holds.iter().any(|(_, h)| *h == Some(true)) {
+                        blameless = holds
+                            .iter()
+                            .filter(|(_, h)| *h == Some(false))
+                            .map(|(r, _)| *r)
+                            .collect();
+                    }
+                }
                 for la in &live.alts {
                     if slotsafe && la.slotread {
                         continue;
@@ -217,7 +243,7 @@ impl<'a> TypeCheck<'a> {
                     if ls.shrunk.is_none() || ls.live.is_none() {
                         continue;
                     }
-                    if ls.live != orig.live && self.is_class_root(ls.live) {
+                    if ls.live != orig.live {
                         ls.name = self.ast.vardefs[ls.live.unwrap()].name.clone();
                     }
 
@@ -282,6 +308,12 @@ impl<'a> TypeCheck<'a> {
                         if caller.is_some_and(|c| self.note_live_shrink(x.clone(), c)) {
                             continue;
                         }
+                        // Of holder alternatives, one that holds nothing
+                        // into the shrunk array is not to blame beside one
+                        // that may.
+                        if blameless.contains(&x.live) {
+                            continue;
+                        }
                         let mut arr = if x.shrunk_exact || !x.live_exact {
                             x.shrunk
                         } else {
@@ -310,13 +342,16 @@ impl<'a> TypeCheck<'a> {
                             }
                         }
 
+                        if liveparam {
+                            self.report_param_overlap(at, spec, (orig.shrunk, orig.live));
+                        }
                         let what = if unnamed {
                             let s_name = x
                                 .shrunk
                                 .map_or("".to_string(), |s| self.ast.vardefs[s].name.clone());
                             format!("an array {s_name} leads to")
                         } else {
-                            arr.map_or("".to_string(), |a| self.ast.vardefs[a].name.clone())
+                            arr.map_or("".to_string(), |a| self.var_display(a))
                         };
 
                         let shrink_verb = if x.bound.is_some() || !shrunk.exact() {
@@ -324,15 +359,137 @@ impl<'a> TypeCheck<'a> {
                         } else {
                             "shrinks "
                         };
+                        // The caller's own name for the live variable, unless the callee
+                        // named a parameter itself.
+                        let named_param = self.ast.fnspecs[spec]
+                            .params
+                            .iter()
+                            .any(|&p| self.ast.vardefs[p].name == orig.name);
+                        let passed = self.passed_variable(at, spec, &orig.name).or_else(|| {
+                            // Live through what a parameter's argument holds.
+                            let p = self.ast.fnspecs[spec].params.iter().copied().find(|&p| {
+                                orig.live.is_some() && self.ref_root_of(p) == orig.live
+                            })?;
+                            let pn = self.ast.vardefs[p].name.clone();
+                            (pn != orig.name)
+                                .then(|| self.passed_variable(at, spec, &pn))
+                                .flatten()
+                        });
+                        // Else the argument that reaches the live root:
+                        // whose storage it is, or what that storage views or
+                        // holds, other than the shrunk array's own lend.
+                        let reaching = |tc: &mut Self| -> Option<String> {
+                            let lr = la.root?;
+                            let q = (0..args.len()).find(|&q| {
+                                let roots: Vec<VarDefId> =
+                                    args[q].alts.iter().filter_map(|a| a.root).collect();
+                                if roots.contains(&sa.root.unwrap_or(usize::MAX)) {
+                                    return false;
+                                }
+                                roots.iter().any(|&r| {
+                                    r == lr
+                                        || tc.ast.vardefs[r]
+                                            .ref_prov
+                                            .roots
+                                            .any(|a| a.root == Some(lr))
+                                        || tc.holder_may_point_into(
+                                            (r, lr),
+                                            None,
+                                            0,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                })
+                            })?;
+                            let p = *tc.ast.fnspecs[spec].params.get(q)?;
+                            let pn = tc.ast.vardefs[p].name.clone();
+                            tc.passed_variable(at, spec, &pn)
+                        };
+                        let usable0 = |n: &String| *n != what && !n.starts_with('<');
+                        let passed = if orig.by_param {
+                            passed
+                        } else {
+                            match reaching(self) {
+                                Some(n) if usable0(&n) => Some(n),
+                                _ => passed,
+                            }
+                        };
+                        // The caller's own name for what stays live, unless
+                        // that is the shrunk array itself or a temporary: then
+                        // the callee's parameter (§9.6).
+                        let _ = named_param;
+                        let usable = |n: &String| *n != what && !n.starts_with('<');
+                        let livename = match &passed {
+                            _ if orig.by_param => &orig.name,
+                            Some(n) if usable(n) => n,
+                            _ if usable(&x.name) && passed.is_none() => &x.name,
+                            _ => &orig.name,
+                        };
                         let ref_target = if unnamed { "it" } else { &what };
                         let section = if x.grow_only { " (§5.1)" } else { " (§5.2)" };
-                        self.error(at, format!(
+                        let msg = format!(
                             "cannot call {name}: it {shrink_verb}{what} while {livename} is still used, and {livename} may refer into {ref_target}{section}"
-                        ));
+                        );
+                        let evidence = match (x.live, x.shrunk) {
+                            (Some(l), Some(sr)) => {
+                                self.ast.vardefs[l]
+                                    .ty
+                                    .is_none_or(|t| self.ast.types[t].is_ref_or_slice())
+                                    || self.holder_may_point_into(
+                                        (l, sr),
+                                        None,
+                                        0,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                            }
+                            _ => true,
+                        };
+                        found.push((evidence, msg));
                     }
                 }
             }
         }
+        let pick = found
+            .iter()
+            .position(|f| f.0)
+            .or((!found.is_empty()).then_some(0));
+        if let Some(i) = pick {
+            let msg = found.swap_remove(i).1;
+            self.error_call(at, msg);
+        }
+    }
+
+    /// The caller's variable passed for callee parameter `pname`, if the
+    /// argument is a plain variable.
+    fn passed_variable(&self, call: NodeId, spec: FnSpecId, pname: &str) -> Option<String> {
+        let NodeKind::Call { args, .. } = &self.ast.nodes[call].kind else {
+            return None;
+        };
+        let params = &self.ast.fnspecs[spec].params;
+        let pi = params
+            .iter()
+            .position(|&p| self.ast.vardefs[p].name == pname)?;
+        let mut arg = self.lent(*args.get(pi)?);
+        // A field or a whole slice of a variable is that variable's.
+        loop {
+            match self.ast.nodes[arg].kind {
+                NodeKind::Dot { obj, .. } => arg = obj,
+                NodeKind::SliceExpr {
+                    obj,
+                    lo: None,
+                    hi: None,
+                    ..
+                } => arg = obj,
+                _ => break,
+            }
+        }
+        let NodeKind::Ident { name, .. } = &self.ast.nodes[arg].kind else {
+            return None;
+        };
+        Some(name.clone())
     }
 
     fn map_callee_roots(

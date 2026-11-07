@@ -101,6 +101,14 @@ pub(crate) fn dump_type_inner(ast: &Ast, tid: TypeId, s: &mut String, limit: usi
     if t.cq && !skip_cq {
         s.push_str("const ");
     }
+    // A reference's right (language §9.6) is part of its type.
+    if matches!(t.kind, TypeKind::Ref { .. }) {
+        if t.excl {
+            s.push_str("excl ");
+        } else if ast.surface.append_refs.contains(&tid) {
+            s.push_str("append ");
+        }
+    }
     let sub_dump = |ast: &Ast, inner_id: TypeId, s: &mut String| {
         let inner = &ast.types[inner_id];
         let p = matches!(inner.kind, TypeKind::Fn { .. } | TypeKind::Refined { .. })

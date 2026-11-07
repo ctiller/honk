@@ -101,6 +101,16 @@ impl<'a> TypeCheck<'a> {
         self.const_int_or_error(n, "array fill count")
     }
 
+    /// A global read from another global's initializer, and declared after
+    /// it, has no value yet: initializers run in declaration order (§11.1).
+    fn forward_global_use(&mut self, n: NodeId, g: NodeId, visiting: &HashSet<NodeId>) {
+        if visiting.iter().max().is_some_and(|&cur| g > cur)
+            && let Some(&def) = self.ast.nodes[g].defs.first()
+        {
+            self.require_assigned(def, n);
+        }
+    }
+
     pub fn const_int_value(
         &mut self,
         n: NodeId,
@@ -138,8 +148,9 @@ impl<'a> TypeCheck<'a> {
                 if is_var || inits.len() != 1 {
                     return false;
                 }
+                self.forward_global_use(n, g, visiting);
                 if !visiting.insert(g) {
-                    self.error(n, format!("cycle in constant initializer: {name}"));
+                    self.const_cycle_error(n, &name);
                 }
                 if let Some(use_ref) = use_ctx.as_deref_mut() {
                     let def0 = self.ast.nodes[g].defs[0];
@@ -357,8 +368,9 @@ impl<'a> TypeCheck<'a> {
         if by_ref || self.ast.nodes[g].reusable != 0 || names_len != 1 || inits.len() > 1 {
             return false;
         }
+        self.forward_global_use(id, g, visiting);
         if !visiting.insert(g) {
-            self.error(id, format!("cycle in constant initializer: {name}"));
+            self.const_cycle_error(id, &name);
         }
         if let Some(use_ref) = use_ctx.as_deref_mut()
             && visiting.len() == 1
@@ -573,5 +585,17 @@ impl<'a> TypeCheck<'a> {
             ty: Some(t),
             ..Default::default()
         }
+    }
+
+    /// A cycle among constants; through a length (`b.len` in an array
+    /// size), a cycle among sizes (§3.3).
+    fn const_cycle_error(&mut self, n: NodeId, name: &str) -> ! {
+        let through_len = self.ast.nodes.iter().any(
+            |m| matches!(&m.kind, NodeKind::Dot { obj, name: f, .. } if *obj == n && f == "len"),
+        );
+        if through_len {
+            self.error(n, format!("cycle among sizes: {name}.len"));
+        }
+        self.error(n, format!("cycle in constant initializer: {name}"))
     }
 }

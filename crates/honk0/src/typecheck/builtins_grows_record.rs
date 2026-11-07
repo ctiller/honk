@@ -104,7 +104,7 @@ impl<'a> TypeCheck<'a> {
             }
             for b in &built.alts {
                 let may = self.may_alias_roots(e.root, e.exact, b.root, b.exact);
-                if may == Alias::No {
+                if may == Alias::No || self.grows_through_capture(e.at, b.root) {
                     continue;
                 }
                 let reason = if e.shrink {
@@ -116,6 +116,14 @@ impl<'a> TypeCheck<'a> {
                     "cannot {}: {what} is still under construction, and the {reason} (§1.3)",
                     e.what
                 );
+                // A shrink of a push's or append's receiver is §9.6's
+                // receiver conflict (§5.1 rule 2, §1.3).
+                if e.shrink
+                    && may == Alias::Yes
+                    && let Some((at, rmsg)) = self.receiver_conflict(&e, what)
+                {
+                    self.error_line(at, rmsg);
+                }
                 if may == Alias::Yes {
                     self.error(e.at, msg.clone());
                 }
@@ -298,4 +306,91 @@ impl<'a> TypeCheck<'a> {
         }
         pending
     }
+
+    /// Inside a nested function, two variables it captures are disjoint
+    /// when one is taken exclusively (§9.6, §9.7): judged at its call.
+    pub fn captures_apart(&self, v: VarDefId, b: VarDefId) -> bool {
+        let f = self.cur_real_frame();
+        let (Some(sf), Some(spec)) = (f.sf, f.spec) else {
+            return false;
+        };
+        let outside = |x: VarDefId| {
+            let d = &self.ast.vardefs[x];
+            !d.is_global && d.ty.is_some() && d.owner_spec.is_some() && d.owner_spec != Some(spec)
+        };
+        v != b && self.ast.functions[sf].is_nested && outside(v) && outside(b)
+    }
+
+    /// A growth in a nested function's call, made through what it captures
+    /// other than the built variable `b`, which its body does not name.
+    fn grows_through_capture(&self, at: NodeId, b: Option<VarDefId>) -> bool {
+        let Some(b) = b else { return false };
+        let f = self.cur_real_frame();
+        let (Some(sf), Some(spec)) = (f.sf, f.spec) else {
+            return false;
+        };
+        let d = &self.ast.vardefs[b];
+        if !self.ast.functions[sf].is_nested || d.is_global || d.owner_spec == Some(spec) {
+            return false;
+        }
+        let NodeKind::Call { callee, .. } = &self.ast.nodes[at].kind else {
+            return false;
+        };
+        let NodeKind::Ident { name, .. } = &self.ast.nodes[*callee].kind else {
+            return false;
+        };
+        let bname = d.name.clone();
+        self.ast.functions.iter().any(|g| {
+            g.is_nested
+                && g.name == *name
+                && g.body.is_some_and(|body| !mentions(self.ast, body, &bname))
+        })
+    }
+
+    /// The receiver conflict a shrink event `e` makes with the push or
+    /// append whose value `what` names, and where it is reported.
+    fn receiver_conflict(&self, e: &GrowEvent, what: &str) -> Option<(crate::diag::Line, String)> {
+        let (method, recv) = match what.strip_prefix("the element pushed into ") {
+            Some(r) => ("push", r),
+            None => ("append", what.strip_prefix("the run appended to ")?),
+        };
+        let tail = format!("the receiver of {method}, borrowed until the call (§9.6)");
+        let at_node = &self.ast.nodes[e.at];
+        if let Some(rest) = e.what.strip_prefix("call ")
+            && let Some((callee, _)) = rest.split_once(", which ")
+            && let NodeKind::Call { args, .. } = &at_node.kind
+        {
+            // Lent `excl` at the call, or shrunk by what the callee captures.
+            for &a in args {
+                let lent = self.lent(a);
+                if let Some(x) = self.ast.nodes[a].excl_at.or(self.ast.nodes[lent].excl_at)
+                    && matches!(&self.ast.nodes[lent].kind, NodeKind::Ident { name, .. } if name == recv)
+                {
+                    return Some((x, format!("cannot lend {recv} exclusively: it is {tail}")));
+                }
+            }
+            let l = self.callee_name_at(e.at);
+            return Some((
+                l,
+                format!("cannot call {callee}: it shrinks {recv}, {tail}"),
+            ));
+        }
+        // A direct shrink, at its receiver.
+        let mut l = at_node.line;
+        if let NodeKind::Call { callee, .. } = &at_node.kind
+            && let NodeKind::Dot { obj, .. } = &self.ast.nodes[*callee].kind
+        {
+            l = self.ast.nodes[*obj].line;
+        }
+        Some((l, format!("cannot {}: it is {tail}", e.what)))
+    }
+}
+
+fn mentions(ast: &Ast, n: NodeId, x: &str) -> bool {
+    if matches!(&ast.nodes[n].kind, NodeKind::Ident { name, .. } if name == x) {
+        return true;
+    }
+    let mut found = false;
+    crate::clone::children(ast, n, |c| found |= mentions(ast, c, x));
+    found
 }

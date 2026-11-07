@@ -91,6 +91,13 @@ impl<'a> TypeCheck<'a> {
             rv.lvalue = false;
             return self.unify_arg_raw(pt, &mut rv, b, tier);
         }
+        // A temporary passed down to a const reference parameter (§9.2).
+        if self.temp_binds_const_ref(av, pt_subst) {
+            let mut rv = av.clone();
+            let st = av.ty.unwrap();
+            rv.ty = Some(self.ast.ref_to(st, self.ast.types[pt_subst].line, false));
+            return self.unify_arg_raw(pt, &mut rv, b, tier);
+        }
         let at = self.natural_type(av)?;
         let hadgen = self.has_generics(pt_subst);
         if hadgen

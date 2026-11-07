@@ -83,7 +83,9 @@ impl<'a> TypeCheck<'a> {
                     continue;
                 }
                 if a.root == Some(root)
-                    || (!a.exact && self.depth(a.root) >= self.depth(Some(root)))
+                    || (!a.exact
+                        && self.depth(a.root) >= self.depth(Some(root))
+                        && !(self.is_class_root(a.root) && self.is_class_root(Some(root))))
                 {
                     return true;
                 }
@@ -100,6 +102,17 @@ impl<'a> TypeCheck<'a> {
         inplace: bool,
     ) -> bool {
         let arrtype = self.shrunk_type(root, bound);
+        // Read out of the function's own `excl` storage: it links where the
+        // caller's stores into that storage did (§5.1, §9.6).
+        if cls == root
+            && self.excl_param_class(root)
+            && let Some(r) = self.ast.vardefs[cls].class_from
+        {
+            let mut wl = Line::default();
+            if self.holder_may_point_into((r, r), arrtype, 0, Some(&mut wl), None, None) {
+                return true;
+            }
+        }
         let mut where_loc = Line::default();
         let saved = self.pathslive;
         self.pathslive = saved || inplace;
@@ -118,11 +131,25 @@ impl<'a> TypeCheck<'a> {
 
     pub fn ref_may_retarget(&mut self, v: VarDefId, root: VarDefId) -> bool {
         if !self.ast.vardefs[v].ref_root_known {
-            return !self.unbound_is_bottom() && self.depth(Some(v)) >= self.depth(Some(root));
+            return !self.unbound_is_bottom()
+                && self.depth(Some(v)) >= self.depth(Some(root))
+                && !self.bindings_avoid(v, root);
         }
+        // A record of exact bindings is complete as checking goes: a later
+        // rebind is checked where it is made, a loop's on its next pass.
+        let roots = &self.ast.vardefs[v].ref_prov.roots;
+        if roots.exact() && roots.alts.iter().all(|a| !a.slotread) {
+            return false;
+        }
+        // A slot declared before the array views only what is on its record
+        // (§5.1): nothing binds it to the array before the array exists.
+        let (vl, rl) = (self.ast.vardefs[v].line, self.ast.vardefs[root].line);
+        let before = vl.file_idx == rl.file_idx && (vl.line, vl.col) < (rl.line, rl.col);
         self.ast.vardefs[v].is_var
+            && !before
             && self.depth(self.ast.vardefs[v].ref_prov.roots.root(&self.ast.vardefs))
                 == self.depth(Some(root))
+            && !self.bindings_avoid(v, root)
     }
 
     pub fn slot_readable(&mut self, t: TypeId) -> bool {
@@ -522,5 +549,98 @@ impl<'a> TypeCheck<'a> {
             }
         }
         p
+    }
+}
+
+impl<'a> TypeCheck<'a> {
+    /// The path a diagnostic names for a reference parameter `v` to a
+    /// struct when what is shrunk is one of its fields: the first other
+    /// field that holds references (`s.refs`), else `v` itself.
+    pub fn holder_field_path(&mut self, v: VarDefId, what: &str) -> String {
+        let name = self.ast.vardefs[v].name.clone();
+        let Some(t) = self.ast.vardefs[v].ty else {
+            return name;
+        };
+        if !what.starts_with(&format!("{name}.")) {
+            return name;
+        }
+        let TypeKind::Ref { sub, .. } = self.ast.types[t].kind else {
+            return name;
+        };
+        if !matches!(self.ast.types[sub].kind, TypeKind::Struct { .. }) {
+            return name;
+        }
+        for run in self.field_runs(sub) {
+            for (f, ft) in run.fields.iter().zip(run.ftypes.iter()) {
+                let path = format!("{name}.{}", f.name);
+                if what == path || what.starts_with(&format!("{path}.")) {
+                    continue;
+                }
+                if let Some(ft) = *ft
+                    && self.holds_plain_ref(ft)
+                {
+                    return path;
+                }
+            }
+        }
+        name
+    }
+
+    /// Whether every binding of reference or slice variable `v` the program
+    /// writes (`null`, a literal, or a path into another plain variable)
+    /// avoids `root`: no same-depth rebinding can target it there (§5.1
+    /// rule 3), whichever function, checked yet or not, makes it.
+    fn bindings_avoid(&self, v: VarDefId, root: VarDefId) -> bool {
+        let d = &self.ast.vardefs[v];
+        let (vname, rname) = (d.name.clone(), self.ast.vardefs[root].name.clone());
+        let Some(owner) = d.owner_spec.map(|s| self.ast.fnspecs[s].sf) else {
+            return false;
+        };
+        let (lo, hi) = (
+            self.ast.functions[owner].line,
+            self.ast.functions[owner].end,
+        );
+        let within = |l: crate::diag::Line| {
+            l.file_idx == lo.file_idx
+                && (lo.line, lo.col) <= (l.line, l.col)
+                && (l.line, l.col) <= (hi.line, hi.col)
+        };
+        // A path into a plain variable other than `root`, or null.
+        let plain = |n: NodeId| -> bool {
+            let mut b = n;
+            loop {
+                match &self.ast.nodes[b].kind {
+                    NodeKind::NullLit | NodeKind::StrLit { .. } => return true,
+                    NodeKind::Index { obj, .. } | NodeKind::Dot { obj, .. } => b = *obj,
+                    NodeKind::Unary { expr, .. } => b = *expr,
+                    NodeKind::Ident { name, .. } => {
+                        return *name != rname
+                            && b != n
+                            && self.ast.nodes[b].vdef.is_none_or(|x| {
+                                self.ast.vardefs[x]
+                                    .ty
+                                    .is_some_and(|t| !self.ast.types[t].is_ref_or_slice())
+                            });
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        self.ast.nodes.iter().all(|n| {
+            if !within(n.line) {
+                return true;
+            }
+            match &n.kind {
+                NodeKind::Assign { lhs, rhs, .. }
+                    if matches!(&self.ast.nodes[*lhs].kind, NodeKind::Ident { name, .. } if *name == vname) =>
+                {
+                    plain(*rhs)
+                }
+                NodeKind::VarDecl { names, inits, .. } if names.contains(&vname) => {
+                    inits.iter().all(|&i| plain(i))
+                }
+                _ => true,
+            }
+        })
     }
 }

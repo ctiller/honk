@@ -343,6 +343,8 @@ pub struct VarDef {
     pub captured: bool,
     pub nonneg_use: Option<NodeId>,
     pub mark_use: Option<NodeId>,
+    /// The `resize` call that shrinks back to this recorded length.
+    pub mark_call: Option<NodeId>,
     pub const_use: Option<NodeId>,
     pub const_what: String,
     pub ref_write: Option<NodeId>,
@@ -479,6 +481,9 @@ pub struct LiveShrink {
     pub name: String,
     pub contents: bool,
     pub in_place: bool,
+    /// Live through a parameter the callee shrinks beside: the message names
+    /// the parameter (effects §3.7).
+    pub by_param: bool,
 }
 
 impl Default for LiveShrink {
@@ -496,6 +501,7 @@ impl Default for LiveShrink {
             name: String::new(),
             contents: false,
             in_place: false,
+            by_param: false,
         }
     }
 }
@@ -507,6 +513,10 @@ pub struct RetRoot {
     pub byte_view: bool,
     pub fresh_view: bool,
     pub set: bool,
+    /// Parameters returned as they are: a call's result is rooted where its
+    /// arguments for them are, as a recursive call's may be elsewhere than
+    /// the body's own binding of them (§7.8).
+    pub params: Vec<usize>,
 }
 
 impl Default for RetRoot {
@@ -517,6 +527,7 @@ impl Default for RetRoot {
             byte_view: false,
             fresh_view: false,
             set: false,
+            params: Vec::new(),
         }
     }
 }

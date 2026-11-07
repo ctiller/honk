@@ -28,6 +28,8 @@ pub struct TypeIndex {
     pub ns: String,
     pub arr: Option<VarDefId>,
     pub upto: bool,
+    /// Where the array's name begins.
+    pub at: Line,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +106,8 @@ pub enum TypeKind {
 pub struct TypeExpr {
     pub kind: TypeKind,
     pub cq: bool,
+    /// A reference declared `excl` (language §9.6).
+    pub excl: bool,
     pub alias_use: bool,
     pub tracked: bool,
     pub ix: Option<TypeIndex>,

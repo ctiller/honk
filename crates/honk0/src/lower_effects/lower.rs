@@ -17,6 +17,9 @@ type Env = Vec<(String, usize)>;
 struct With {
     ops: HashMap<String, String>,
     decls: Vec<NodeId>,
+    /// Copies of nested functions, declared beside their originals (which
+    /// may capture locals the region declares).
+    beside: Vec<(FnId, NodeId)>,
     owner: Option<FnId>,
 }
 
@@ -44,6 +47,11 @@ pub struct Lowerer<'a> {
     /// The nested functions declared around here, with the handlers their
     /// declarations bound.
     declared: Vec<(String, Env)>,
+    /// A nested function as written, before its declaration's handlers were
+    /// bound into its body: copies for later handlers start from it.
+    pristine: HashMap<FnId, FnId>,
+    /// Such a function's row before the handlers around it were removed.
+    pristine_rows: HashMap<FnId, Row>,
 }
 
 fn mangle(s: &str) -> String {
@@ -63,6 +71,8 @@ impl<'a> Lowerer<'a> {
             next: 0,
             locals: HashMap::new(),
             declared: Vec::new(),
+            pristine: HashMap::new(),
+            pristine_rows: HashMap::new(),
         }
     }
 
@@ -111,7 +121,15 @@ impl<'a> Lowerer<'a> {
         let row = match made {
             Some(m) if m.bound => return None,
             Some(m) => m.row.clone(),
-            None => self.rows.row_of(&fns),
+            None => {
+                let mut r = self.rows.row_of(&fns);
+                for f in &fns {
+                    if let Some(p) = self.pristine_rows.get(f) {
+                        r.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                }
+                r
+            }
         };
         // A nested function's declaration already bound the handlers around
         // it; only those installed since need a copy.
@@ -148,9 +166,23 @@ impl<'a> Lowerer<'a> {
         let at = sub.iter().map(|&(_, w)| w).max().unwrap();
         let owner = self.withs[at].owner;
         let mut made_fns = Vec::new();
+        let mut walk_env = sub.clone();
         for &f in &fns {
+            let src = match self.pristine.get(&f) {
+                Some(&p) => {
+                    walk_env = sub.clone();
+                    walk_env.extend(
+                        bound
+                            .iter()
+                            .filter(|b| !sub.iter().any(|s| s.0 == b.0))
+                            .cloned(),
+                    );
+                    p
+                }
+                None => f,
+            };
             let line = self.ast.functions[f].line;
-            let decl = self.ast.new_node(NodeKind::FnDecl(f), line);
+            let decl = self.ast.new_node(NodeKind::FnDecl(src), line);
             let mut ctx = ExpansionClone::new(String::new());
             let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
             let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind else {
@@ -172,7 +204,11 @@ impl<'a> Lowerer<'a> {
             if let Some(b) = sf.body {
                 retarget_returns(self.ast, b, &orig, &copy);
             }
-            self.withs[at].decls.push(copied);
+            if self.ast.functions[f].is_nested {
+                self.withs[at].beside.push((f, copied));
+            } else {
+                self.withs[at].decls.push(copied);
+            }
             made_fns.push(c);
         }
         self.made.insert(
@@ -193,7 +229,7 @@ impl<'a> Lowerer<'a> {
             };
             self.owner = Some(c);
             if let Some(b) = self.ast.functions[c].body {
-                self.walk(b, &sub);
+                self.walk(b, &walk_env);
             }
             self.declared.truncate(depth);
         }
@@ -219,6 +255,18 @@ impl<'a> Lowerer<'a> {
                 let name = self.ast.functions[f].name.clone();
                 if !self.made.contains_key(&name) {
                     self.declared.push((name, env.clone()));
+                    if !env.is_empty() && !self.pristine.contains_key(&f) {
+                        if let Some(r) = self.rows.rows.get(f) {
+                            self.pristine_rows.insert(f, r.clone());
+                        }
+                        let line = self.ast.functions[f].line;
+                        let decl = self.ast.new_node(NodeKind::FnDecl(f), line);
+                        let mut ctx = ExpansionClone::new(String::new());
+                        let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
+                        if let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind {
+                            self.pristine.insert(f, c);
+                        }
+                    }
                 }
                 if let Some(b) = self.ast.functions[f].body {
                     let depth = self.declared.len();
@@ -237,6 +285,7 @@ impl<'a> Lowerer<'a> {
                 return;
             }
             NodeKind::Call { .. } => self.lower_call(n, env),
+            NodeKind::StructLit { .. } => self.spell_field_defaults(n, env),
             _ => {}
         }
         let mut kids = Vec::new();
@@ -246,12 +295,120 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Writes out the defaults of a call's omitted arguments, which are
+    /// evaluated at the call, so the handlers around it handle them.
+    fn spell_defaults(&mut self, n: NodeId, env: &Env) {
+        let NodeKind::Call {
+            callee,
+            args,
+            trailing: None,
+            ..
+        } = self.ast.nodes[n].kind.clone()
+        else {
+            return;
+        };
+        let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
+            return;
+        };
+        if env.is_empty() || self.is_local(&name) {
+            return;
+        }
+        let (Callee::Fns(fns), None) = self.callee(&name, &ns) else {
+            return;
+        };
+        let [f] = fns[..] else {
+            return;
+        };
+        let defaults: Vec<NodeId> = self.ast.functions[f]
+            .params
+            .iter()
+            .skip(args.len())
+            .map_while(|p| p.default_val)
+            .collect();
+        if defaults.is_empty() || args.len() + defaults.len() != self.ast.functions[f].params.len()
+        {
+            return;
+        }
+        let mut args = args;
+        for d in defaults {
+            let c = clone_node(self.ast, d, &mut None);
+            self.ast.surface.spelled_defaults.push((c, n));
+            args.push(c);
+        }
+        if let NodeKind::Call { args: a, .. } = &mut self.ast.nodes[n].kind {
+            *a = args;
+        }
+    }
+
+    /// Writes out the calling defaults of a literal's omitted fields, which
+    /// are evaluated at the literal, so the handlers around it handle them.
+    fn spell_field_defaults(&mut self, n: NodeId, env: &Env) {
+        let NodeKind::StructLit { ty, inits, .. } = self.ast.nodes[n].kind.clone() else {
+            return;
+        };
+        let TypeKind::Struct { st, args, .. } = &self.ast.types[ty].kind else {
+            return;
+        };
+        let st = *st;
+        if env.is_empty() || inits.iter().any(|fi| fi.name.is_empty()) {
+            return;
+        }
+        // A generic struct's default is spelled here only if it does not
+        // name a type parameter, which only the struct's instance binds.
+        let generic = !args.is_empty();
+        let tparams: Vec<String> = self.ast.structs[st]
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
+        let mut add = Vec::new();
+        for f in &self.ast.structs[st].fields {
+            if let Some(d) = f.default_val
+                && !f.is_pad
+                && !inits.iter().any(|fi| fi.name == f.name)
+                && calls_something(self.ast, d)
+                && (!generic || !names_any(self.ast, d, &tparams))
+            {
+                add.push((f.name.clone(), d));
+            }
+        }
+        for (name, d) in add {
+            let val = clone_node(self.ast, d, &mut None);
+            if let NodeKind::StructLit { inits, .. } = &mut self.ast.nodes[n].kind {
+                inits.push(FieldInit::new(name, val));
+            }
+        }
+    }
+
     fn lower_call(&mut self, n: NodeId, env: &Env) {
+        self.spell_defaults(n, env);
         let NodeKind::Call { callee, args, .. } = self.ast.nodes[n].kind.clone() else {
             return;
         };
         let mut spawn = false;
+        let method_format =
+            matches!(&self.ast.nodes[callee].kind, NodeKind::Dot { name, .. } if name == "format");
+        let render = method_format
+            || matches!(&self.ast.nodes[callee].kind, NodeKind::Ident { name, ns }
+                if ns.is_empty() && matches!(name.as_str(), "print" | "str" | "format"));
+        // A call of `format` renders through the builtin, which finds the
+        // overloads (and their copies) itself.
+        let builtin_format = render
+            && matches!(&self.ast.nodes[callee].kind, NodeKind::Ident { name, .. } if name == "format");
+        if render
+            && !env.is_empty()
+            && let Some(c) = self.copy_for("format", "", env)
+            && let Some(m) = self.made.get(&c)
+        {
+            let fns = m.fns.clone();
+            if let Some(o) = self.owner {
+                self.ast.surface.render_copies_in.insert(o, fns.clone());
+            }
+            self.ast.surface.render_copies.insert(n, fns);
+        }
         match self.ast.nodes[callee].kind.clone() {
+            NodeKind::Ident { name, ns } if builtin_format && name == "format" && ns.is_empty() => {
+            }
             NodeKind::Ident { name, ns } => match self.callee(&name, &ns).0 {
                 Callee::Thread(b) => spawn = b.starts_with("thread_spawn"),
                 Callee::Op(e, op) => {
@@ -292,7 +449,8 @@ impl<'a> Lowerer<'a> {
                 incomplete,
                 ..
             } => {
-                if let Some(c) = self.copy_for(&name, "", env) {
+                if method_format {
+                } else if let Some(c) = self.copy_for(&name, "", env) {
                     self.ast.nodes[callee].kind = NodeKind::Dot {
                         obj,
                         name: c,
@@ -359,9 +517,19 @@ impl<'a> Lowerer<'a> {
                         inits: vec![a],
                         doc: String::new(),
                     };
+                    if let Some(g) = self.ast.surface.with_instances.get(&n) {
+                        let shown = format!("{g}.{}", p.name);
+                        self.ast
+                            .surface
+                            .local_display
+                            .insert((line, p.name.clone()), shown);
+                    }
                     stmts.push(self.ast.new_node(decl, line));
                 }
-                (hd.members, hd.effect_args)
+                let mut members = hd.members;
+                let eff = self.rows.effects.get(&effect).copied();
+                super::excl_touch::touch_own_storage(self.ast, eff, &hd.params, &mut members);
+                (members, hd.effect_args)
             }
             None => (inline_members, inline_tyargs),
         };
@@ -369,14 +537,40 @@ impl<'a> Lowerer<'a> {
         self.withs.push(With {
             ops: HashMap::new(),
             decls: Vec::new(),
+            beside: Vec::new(),
             owner: self.owner,
         });
         let eff = self.rows.effects.get(&effect).copied();
+        let unwinds = members.iter().any(|m| {
+            super::exits::has_exit(self.ast, m.body, crate::parser::capability::EXIT_UNWIND)
+        });
+        self.next += 1;
+        let region = if unwinds {
+            format!("__region_{}", self.next)
+        } else {
+            String::new()
+        };
         for m in &members {
             self.next += 1;
             let name = format!("__honk_op_{}_{}_{}", mangle(&effect), m.name, self.next);
-            let f = op_function(self.ast, eff, &tyargs, m, name.clone(), false);
+            if let Some(g) = self.ast.surface.with_instances.get(&n).cloned() {
+                let shown = format!("{g}::{}", m.name);
+                self.ast.surface.display.push((name.clone(), shown));
+            }
+            let f = op_function(self.ast, eff, &tyargs, m, name.clone(), false, &region);
             self.ast.functions[f].outer = self.owner;
+            if self.ast.functions[f].checkfree {
+                let (cap, _, _) = crate::ast::split_name(&effect, "");
+                let shown = format!(
+                    "{}'s body for {cap}::{}",
+                    split_name(&handler_name, "").0,
+                    m.name
+                );
+                self.ast
+                    .surface
+                    .checkfree_bodies
+                    .insert(name.clone(), shown);
+            }
             self.withs[idx].ops.insert(m.name.clone(), name.clone());
             let made = Made {
                 row: Row::new(),
@@ -398,6 +592,21 @@ impl<'a> Lowerer<'a> {
         inner.push((effect, idx));
         self.walk(body, &inner);
         stmts.append(&mut self.withs[idx].decls);
+        for (f, d) in std::mem::take(&mut self.withs[idx].beside) {
+            if !place_beside(self.ast, body, f, d) {
+                stmts.push(d);
+            }
+        }
+        if unwinds {
+            let call = region_function(self.ast, &region, body, self.owner, line);
+            stmts.push(call.0);
+            self.ast.nodes[n].kind = NodeKind::Block {
+                stmts,
+                tail: Some(call.1),
+                broken_at: -1,
+            };
+            return;
+        }
         let (mut body_stmts, tail) = match &self.ast.nodes[body].kind {
             NodeKind::Block { stmts, tail, .. } => (stmts.clone(), *tail),
             _ => (vec![body], None),
@@ -411,8 +620,48 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// The region of a `with` whose handler unwinds, as a nested function
+/// `name` (effects §3.2 case 2): its declaration, and a call of it.
+fn region_function(
+    ast: &mut Ast,
+    name: &str,
+    body: NodeId,
+    owner: Option<FnId>,
+    line: crate::diag::Line,
+) -> (NodeId, NodeId) {
+    let mut sf = super::handlers::new_function(
+        name.to_string(),
+        Vec::new(),
+        Vec::new(),
+        Some(body),
+        true,
+        line,
+    );
+    sf.outer = owner;
+    let f = ast.functions.len();
+    ast.functions.push(sf);
+    let decl = ast.new_node(NodeKind::FnDecl(f), line);
+    let callee = ast.new_node(
+        NodeKind::Ident {
+            name: name.to_string(),
+            ns: String::new(),
+        },
+        line,
+    );
+    let call = ast.new_node(
+        NodeKind::Call {
+            callee,
+            tyargs: Vec::new(),
+            args: Vec::new(),
+            trailing: None,
+        },
+        line,
+    );
+    (decl, call)
+}
+
 /// `return v from orig` inside a copy returns from the copy.
-fn retarget_returns(ast: &mut Ast, n: NodeId, orig: &str, copy: &str) {
+pub fn retarget_returns(ast: &mut Ast, n: NodeId, orig: &str, copy: &str) {
     if let NodeKind::Return { from, ns, .. } = &mut ast.nodes[n].kind
         && from == orig
     {
@@ -430,4 +679,63 @@ fn retarget_returns(ast: &mut Ast, n: NodeId, orig: &str, copy: &str) {
     for c in kids {
         retarget_returns(ast, c, orig, copy);
     }
+}
+
+/// Whether the expression at `n` calls anything.
+fn calls_something(ast: &Ast, n: NodeId) -> bool {
+    let mut found = matches!(ast.nodes[n].kind, NodeKind::Call { .. });
+    children(ast, n, |c| found = found || calls_something(ast, c));
+    found
+}
+
+/// Whether `n` names any of `names` (as an identifier or a callee's
+/// qualifier), or writes a type at all.
+fn names_any(ast: &Ast, n: NodeId, names: &[String]) -> bool {
+    let hit = match &ast.nodes[n].kind {
+        NodeKind::Ident { name, .. } => {
+            let first = name.split("::").next().unwrap_or(name);
+            names.iter().any(|g| g == first)
+        }
+        NodeKind::AsCast { .. } | NodeKind::StructLit { .. } => true,
+        NodeKind::Call { tyargs, .. } => !tyargs.is_empty(),
+        _ => false,
+    };
+    let mut found = hit;
+    children(ast, n, |c| found |= names_any(ast, c, names));
+    found
+}
+
+/// Declares `d` right after nested function `f`'s declaration, in its
+/// block within `region`; false if `f` is not declared there.
+fn place_beside(ast: &mut Ast, region: NodeId, f: FnId, d: NodeId) -> bool {
+    let mut blocks = Vec::new();
+    fn collect(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+        if matches!(
+            ast.nodes[n].kind,
+            NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
+        ) {
+            return;
+        }
+        if matches!(ast.nodes[n].kind, NodeKind::Block { .. }) {
+            out.push(n);
+        }
+        children(ast, n, |c| collect(ast, c, out));
+    }
+    collect(ast, region, &mut blocks);
+    for b in blocks {
+        let NodeKind::Block { stmts, .. } = &ast.nodes[b].kind else {
+            continue;
+        };
+        let Some(i) = stmts
+            .iter()
+            .position(|&s| matches!(ast.nodes[s].kind, NodeKind::FnDecl(g) if g == f))
+        else {
+            continue;
+        };
+        if let NodeKind::Block { stmts, .. } = &mut ast.nodes[b].kind {
+            stmts.insert(i + 1, d);
+        }
+        return true;
+    }
+    false
 }

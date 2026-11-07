@@ -5,9 +5,12 @@ use crate::diag::Line;
 use crate::lexer::Lexer;
 use crate::token::TType;
 
+pub mod capability;
 pub mod expr;
 pub mod fndecl;
+mod fstr;
 pub mod primary;
+mod proof_decl;
 mod recover;
 pub mod stmt;
 pub mod top;
@@ -27,6 +30,8 @@ pub struct Parser<'a, 'b> {
     pub loop_depth: i32,
     pub block_depth: i32,
     pub in_cond: bool,
+    /// Parsing the fields of a struct or enum body.
+    pub in_fields: bool,
     pub stmt_level: bool,
     pub stmt_ended: bool,
     pub had_error: bool,
@@ -36,6 +41,8 @@ pub struct Parser<'a, 'b> {
     pub imports: Vec<Import>,
     pub local_import_aliases: HashMap<String, String>,
     pub file_verified: Vec<String>,
+    pub parsing_program: bool,
+    pub parsing_atomic: bool,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -52,6 +59,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             loop_depth: 0,
             block_depth: 0,
             in_cond: false,
+            in_fields: false,
             stmt_level: false,
             stmt_ended: false,
             had_error: false,
@@ -61,6 +69,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             imports: Vec::new(),
             local_import_aliases: HashMap::new(),
             file_verified: Vec::new(),
+            parsing_program: false,
+            parsing_atomic: false,
         }
     }
 
@@ -182,6 +192,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         if self.lex.token == TType::ColonColon {
             self.advance();
             let name = self.expect_ident_context("qualified name");
+            // `::A::b`: b in the global namespace's A.
+            if self.lex.token == TType::ColonColon && self.lex.next == TType::Ident {
+                let mut segs = vec![name];
+                while self.lex.token == TType::ColonColon && self.lex.next == TType::Ident {
+                    self.advance();
+                    segs.push(self.expect_ident_context("qualified name"));
+                }
+                return (cur_ns, segs.join("::"));
+            }
             (cur_ns, format!("::{name}"))
         } else {
             let first = self.expect_ident_context("name");
@@ -260,10 +279,30 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 None
             };
+            let default = if self.lex.token == TType::Assign {
+                self.advance();
+                Some(self.parse_type(false))
+            } else {
+                if params.iter().any(|p: &GenericParam| p.default.is_some()) {
+                    let d = params
+                        .iter()
+                        .rev()
+                        .find(|p: &&GenericParam| p.default.is_some())
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    // A typecheck-phase error (§7.1), reported after parsing.
+                    let msg = format!(
+                        "generic parameter {name} has no default but follows the defaulted {d} (§7.1)"
+                    );
+                    self.ast.surface.deferred.push((l, msg));
+                }
+                None
+            };
             self.current_generics.push(name.clone());
             params.push(GenericParam {
                 name,
                 bound,
+                default,
                 line: l,
             });
             if self.lex.token == TType::Comma {
@@ -364,6 +403,13 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_field_list(&mut self, context: &str) -> Vec<Field> {
+        let saved = std::mem::replace(&mut self.in_fields, true);
+        let fields = self.parse_fields(context);
+        self.in_fields = saved;
+        fields
+    }
+
+    fn parse_fields(&mut self, context: &str) -> Vec<Field> {
         let mut fields = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             if self.is_contextual("discharge")
@@ -470,13 +516,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                     (
                         self.ast.structs[existing_id].fields.clone(),
                         fields.clone(),
-                        line,
+                        name_loc,
                     )
                 } else {
                     (
                         fields.clone(),
                         self.ast.structs[existing_id].fields.clone(),
-                        self.ast.structs[existing_id].line,
+                        self.ast.structs[existing_id].name_at,
                     )
                 };
                 if ex_open != is_open {
@@ -545,6 +591,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             unknown: false,
             insts: Vec::new(),
             line,
+            name_at: name_loc,
             end,
             doc,
         });

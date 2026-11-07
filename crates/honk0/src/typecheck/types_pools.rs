@@ -172,6 +172,7 @@ impl<'a> TypeCheck<'a> {
                 ),
                 _ => continue,
             };
+            let line = self.ast.surface.pool_at.get(&tid).copied().unwrap_or(line);
             let base_name = pool_name.split('.').next().unwrap_or(&pool_name);
             let g = self.ast.lookup_global(base_name, &pool_ns);
             let g_def = g.and_then(|gid| self.ast.nodes[gid].defs.first().copied());
@@ -181,7 +182,7 @@ impl<'a> TypeCheck<'a> {
                 self.error_line(
                     line,
                     format!(
-                        "in {pool_name}: a relative reference's pool must be a global variable; a local or parameter pool has no name at this declaration, so use the self-relative form {ts}&<{ls_name}> instead (§3.9)"
+                        "in {pool_name}: a relative reference's pool must be a pool member of a capability instance, and no {pool_name} is in scope at this declaration; use the self-relative form {ts}&<{ls_name}> instead (§3.9)"
                     ),
                 );
             };
@@ -203,7 +204,7 @@ impl<'a> TypeCheck<'a> {
                 TypeKind::PrimInt(_) => {
                     if let Some(ix) = &self.ast.types[tid].ix {
                         if ix.arr.is_none() {
-                            (ix.name.clone(), ix.ns.clone(), self.ast.types[tid].line)
+                            (ix.name.clone(), ix.ns.clone(), ix.at)
                         } else {
                             continue;
                         }
@@ -220,7 +221,7 @@ impl<'a> TypeCheck<'a> {
                 self.error_line(
                     line,
                     format!(
-                        "in {name}: the array of an index type must be a global variable; a local or parameter has no name where a type is declared (§3.11)"
+                        "the array of an index type must be a pool member of a capability instance, and {name} is a local array: a local or parameter has no name where a type is declared (§3.11)"
                     ),
                 );
             };
@@ -233,10 +234,10 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn validate_index_type(&mut self, t: TypeId) {
-        let line = self.ast.types[t].line;
         let Some(ix) = &self.ast.types[t].ix else {
             return;
         };
+        let name_at = ix.at;
         let Some(a) = ix.arr else { return };
         let at_opt = self.ast.vardefs[a].ty;
         let is_grow = at_opt.is_some_and(|at| {
@@ -250,13 +251,61 @@ impl<'a> TypeCheck<'a> {
         });
         let is_var = self.ast.vardefs[a].is_var;
         let a_name = self.ast.vardefs[a].name.clone();
+        let full_name = self.ast.types[t]
+            .ix
+            .as_ref()
+            .map_or(a_name.clone(), |ix| ix.name.clone());
+        if is_grow && !is_var {
+            self.error_line(
+                name_at,
+                format!("the array of an index type must be a pool member of a capability instance, and {full_name} is a let constant"),
+            );
+        }
+        if at_opt.is_some_and(|at| {
+            matches!(
+                self.ast.types[at].kind,
+                TypeKind::Array {
+                    akind: ArrayKind::Fixed,
+                    ..
+                }
+            )
+        }) {
+            let ts = self.type_str(at_opt.unwrap());
+            self.error_line(
+                name_at,
+                format!("the array of an index type must be a pool member of a capability instance returning a grow-only array (T[>..]&), and {full_name} returns {ts}&"),
+            );
+        }
         if !is_grow || !is_var {
             let ts =
                 at_opt.map_or_else(|| "an unresolved type".to_string(), |at| self.type_str(at));
+            // A member's return type, as its capability declares it.
+            // (An instance's storage is the global `__iK_<member>`.)
+            let member = full_name
+                .strip_prefix("__i")
+                .and_then(|r| r.split_once('_'))
+                .map(|(_, m)| m)
+                .or_else(|| full_name.split_once('.').map(|(_, m)| m));
+            let ret = member.map(|member| {
+                self.ast
+                    .effects
+                    .iter()
+                    .flat_map(|e| e.members.iter())
+                    .find(|d| d.name == member)
+                    .and_then(|d| d.rets.first().copied())
+            });
+            if let Some(Some(r)) = ret {
+                let mut shown = String::new();
+                crate::dump::dump_type(self.ast, r, &mut shown, usize::MAX);
+                self.error_line(
+                    name_at,
+                    format!("the array of an index type must be a pool member of a capability instance returning a grow-only array (T[>..]&), and {full_name} returns {shown} (§3.11)"),
+                );
+            }
             self.error_line(
-                line,
+                name_at,
                 format!(
-                    "in {a_name}: the array of an index type must be a grow-only resizable global var ({a_name}: T[>..]), not {ts}, since the type relies on its length never going down (§3.11)"
+                    "the array of an index type must be a grow-only resizable pool member ({a_name}: T[>..]), not {ts}, since the type relies on its length never going down (§3.11)"
                 ),
             );
         }
@@ -268,7 +317,7 @@ impl<'a> TypeCheck<'a> {
         if self.class_of(sub) != SizeClass::Fixed {
             let ts = self.type_str(at);
             self.error_line(
-                line,
+                name_at,
                 format!(
                     "in {a_name}: {ts} holds variable-size elements, which cannot be indexed, so nothing can be an index of it (§3.11)"
                 ),
@@ -309,7 +358,13 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn validate_pool(&mut self, t: TypeId) {
-        let line = self.ast.types[t].line;
+        let line = self
+            .ast
+            .surface
+            .pool_at
+            .get(&t)
+            .copied()
+            .unwrap_or(self.ast.types[t].line);
         let (pool_vd, sub) = match &self.ast.types[t].kind {
             TypeKind::Ref { pool, sub, .. } => (pool.unwrap(), *sub),
             _ => return,
@@ -330,15 +385,21 @@ impl<'a> TypeCheck<'a> {
                 pt_opt.map_or_else(|| "an unresolved type".to_string(), |pt| self.type_str(pt));
             self.error_line(
                 line,
-                format!(
-                    "in {pname}: a relative reference's pool must be a grow-only resizable global ({pname}: T[>..]), not {ts} (§3.9)"
-                ),
+                if pt_opt.is_some_and(|pt| matches!(self.ast.types[pt].kind, TypeKind::Array { .. })) {
+                    self.declared_generically(format!(
+                        "in {pname}: a relative reference's pool must be a grow-only resizable pool member ({pname}: T[>..]), not {ts} (§3.9)"
+                    ))
+                } else {
+                    format!(
+                        "in {pname}: a relative reference's pool must be a pool member returning a grow-only array, and {pname} returns {ts}& (§3.9)"
+                    )
+                },
             );
         }
         if !self.ast.vardefs[pool_vd].is_var {
             self.error_line(
                 line,
-                format!("in {pname}: a relative reference's pool must be a var (§3.9)"),
+                format!("in {pname}: a relative reference's pool must be a pool member of a capability instance, and {pname} is not a var (§3.9)"),
             );
         }
         let pt = pt_opt.unwrap();
@@ -347,7 +408,7 @@ impl<'a> TypeCheck<'a> {
             let subs = self.type_str(sub);
             self.error_line(
                 line,
-                format!("in {pname}: {pts} cannot hold a value of type {subs}, so nothing in it can be pointed at (§3.9)"),
+                self.declared_generically(format!("in {pname}: {pts} cannot hold a value of type {subs}, so nothing in it can be pointed at (§3.9)")),
             );
         }
     }

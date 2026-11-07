@@ -27,8 +27,16 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_type(&mut self, varmode: bool) -> TypeId {
         let mut is_const = false;
         let mut is_tracked = false;
+        let mut excl = false;
+        let mut append = false;
+        // `right?` (§14): one of const, append and excl.
+        let mut right: Option<String> = None;
         loop {
             if self.lex.token == TType::Const && !is_const {
+                if let Some(r) = &right {
+                    self.fail(format!("a type takes one right, not {r} and const (§14)"));
+                }
+                right = Some("const".into());
                 self.advance();
                 is_const = true;
             } else if self.is_contextual("tracked") && !is_tracked {
@@ -38,6 +46,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 && matches!(
                     self.lex.next,
                     TType::Ident
+                        | TType::Const
                         | TType::LParen
                         | TType::Fn
                         | TType::TBool
@@ -54,7 +63,18 @@ impl<'a, 'b> Parser<'a, 'b> {
                         | TType::TF64
                 )
             {
-                // Borrow rights (§9.6) are not modeled by honk0; accept and ignore.
+                // Borrow rights (§9.6): honk0 keeps `excl`, on the first `&`.
+                let this = if self.is_contextual("excl") {
+                    "excl"
+                } else {
+                    "append"
+                };
+                if let Some(r) = &right {
+                    self.fail(format!("a type takes one right, not {r} and {this} (§14)"));
+                }
+                right = Some(this.into());
+                excl |= this == "excl";
+                append |= this == "append";
                 self.advance();
             } else {
                 break;
@@ -143,6 +163,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 TType::BitAnd => {
                     self.advance();
                     let r = self.ast.ref_to(t, line, false);
+                    self.ast.types[r].excl = std::mem::take(&mut excl);
+                    if std::mem::take(&mut append) {
+                        self.ast.surface.append_refs.insert(r);
+                    }
                     if constq {
                         self.ast.types[r].cq = true;
                         constq = false;
@@ -152,8 +176,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                         let len_storage = self.parse_length_storage("relative reference width");
                         let mut pool_name = String::new();
                         let mut pool_ns = String::new();
+                        let mut pool_at = None;
                         if self.lex.token == TType::In {
                             self.advance();
+                            pool_at = Some(self.loc());
                             let (ns, name) = self.parse_storage_name("relative reference pool");
                             pool_name = name;
                             pool_ns = ns;
@@ -167,6 +193,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                             pool_ns,
                             pool: None,
                         };
+                        if let Some(l) = pool_at {
+                            self.ast.surface.pool_at.insert(r, l);
+                        }
                     }
                     t = r;
                     continue;
@@ -256,12 +285,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                 && (self.lex.token == TType::In || upto)
             {
                 if !storage.is_index_capable() {
-                    self.fail(format!(
-                        "an index type is unsigned (u8, u16, u32 or u64), not {}",
-                        storage.name()
-                    ));
+                    self.fail_at(
+                        line,
+                        format!(
+                            "an index type is u8, u16, u32, u64 or i64, not {}",
+                            storage.name()
+                        ),
+                    );
                 }
                 self.advance();
+                let at = self.loc();
                 let (ns, name) =
                     self.parse_storage_name(if upto { "bound type" } else { "index type" });
                 let qname = Ast::qualified_name(&ns, &name);
@@ -271,6 +304,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     ns,
                     arr: None,
                     upto,
+                    at,
                 });
                 if matches!(
                     self.lex.token,
@@ -290,6 +324,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
 
         match self.lex.token {
+            TType::LParen if self.lex.next == TType::RParen => {
+                self.advance();
+                self.advance();
+                self.unit_type(line)
+            }
             TType::Ident | TType::ColonColon => {
                 let (ns, name) = self.parse_qualified_name();
                 let mut args = Vec::new();

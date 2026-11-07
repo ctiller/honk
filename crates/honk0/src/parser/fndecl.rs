@@ -130,7 +130,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
 
-        self.expect_context(TType::Fn, "function declaration");
+        let is_program = std::mem::take(&mut self.parsing_program);
+        if !is_program {
+            self.expect_context(TType::Fn, "function declaration");
+        }
 
         let name_at = self.loc();
         let (ns, name) = if nested {
@@ -207,7 +210,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut rets = Vec::new();
         if self.lex.token == TType::Arrow {
             self.advance();
-            has_rets = true;
             loop {
                 rets.push(self.parse_type(false));
                 if self.lex.token == TType::Comma {
@@ -216,6 +218,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     break;
                 }
             }
+            self.drop_unit_rets(&mut rets);
+            has_rets = !rets.is_empty();
         }
 
         let mut has_effect_row = false;
@@ -223,7 +227,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         if self.lex.token == TType::Div {
             has_effect_row = true;
             effects = self.parse_effect_row();
+            self.check_extern_row(is_extern, &effects, name_at, &name);
         }
+
+        let stack_budget = self.parse_program_tail(is_program, has_effect_row);
 
         let contracts = self.parse_contracts();
         let is_spec = role == FnRole::Spec || role == FnRole::PropertySpec;
@@ -371,8 +378,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         sf.body = body;
         sf.by_block = by_block;
         sf.end = end;
+        if is_program {
+            self.ast.surface.programs.insert(fn_id, stack_budget);
+            if name == "main" && ns.is_empty() {
+                self.bind_main_args(fn_id);
+            }
+        }
 
-        if !nested && !(name == "main" && self.file_idx != 0) {
+        if !nested && !(name == "main" && ns.is_empty() && self.file_idx != 0) {
             self.ast
                 .ns_mut(&ns)
                 .function_map
@@ -396,26 +409,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.advance();
         let mut effects = Vec::new();
         if self.lex.token == TType::LCurly {
-            self.advance();
-            while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-                let eline = self.loc();
-                let (ns, name) = self.parse_qualified_name();
-                let mut args = Vec::new();
-                if self.lex.token == TType::Lt {
-                    args = self.parse_tyargs();
-                }
-                effects.push(EffectRef {
-                    name,
-                    ns,
-                    args,
-                    line: eline,
-                });
-                if self.lex.token != TType::Comma {
-                    break;
-                }
-                self.advance();
-            }
-            self.expect(TType::RCurly);
+            effects = self.parse_row_braces();
         } else {
             let eline = self.loc();
             let (ns, name) = self.parse_qualified_name();
@@ -474,6 +468,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut is_var = false;
         let mut is_const = false;
         if self.lex.token == TType::Var {
+            if is_global {
+                self.check_global_var();
+            }
             is_var = true;
             self.advance();
         } else if self.lex.token == TType::Let {
@@ -481,13 +478,20 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else if self.lex.token == TType::Const {
             is_const = true;
             self.advance();
+        } else if is_global && self.is_contextual("atomic") {
+            // honk0 keeps an atomic as a variable its methods rewrite to.
+            is_var = true;
+            self.advance();
+            self.parsing_atomic = true;
         } else {
             self.fail("let, var or const expected");
         }
 
         let mut names = Vec::new();
+        let mut names_at = Vec::new();
         let mut ns = self.current_ns.clone();
         loop {
+            names_at.push(self.loc());
             if is_global {
                 let (decl_ns, name) = self.parse_decl_name("global declaration");
                 ns = decl_ns;
@@ -502,8 +506,16 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
 
+        let atomic = std::mem::take(&mut self.parsing_atomic);
+        if atomic {
+            for n in &names {
+                self.ast.surface.atomics.insert(Ast::qualified_name(&ns, n));
+            }
+        }
+        let mut type_at = None;
         let ty = if self.lex.token == TType::Colon {
             self.advance();
+            type_at = Some(self.loc());
             Some(self.parse_type(false))
         } else {
             None
@@ -533,6 +545,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             if inits.is_empty() && !is_var {
                 self.fail("let and const global declarations require an initializer");
             }
+            // Every global has one, an atomic included (§11.1).
+            if inits.is_empty() && atomic {
+                self.fail("atomic global declarations require an initializer (§11.1)");
+            }
             if names.len() != 1 {
                 self.fail("global declarations declare a single name");
             }
@@ -559,175 +575,16 @@ impl<'a, 'b> Parser<'a, 'b> {
         );
         let end = self.prev_loc();
         self.ast.finish(node_id, end);
+        self.ast.surface.decl_names_at.insert(node_id, names_at);
+        if let Some(l) = type_at {
+            self.ast.surface.decl_type_at.insert(line, l);
+        }
 
         if is_global {
-            if let Some(first_name) = names.into_iter().next() {
-                self.ast.ns_mut(&ns).global_map.insert(first_name, node_id);
-            }
+            let first = names.into_iter().next();
+            first.map(|n| self.ast.ns_mut(&ns).global_map.insert(n, node_id));
+            self.note_global_init(node_id);
             self.ast.globals.push(node_id);
-            self.ast.topdecls.push(node_id);
-        }
-        node_id
-    }
-
-    pub fn parse_proof_decl(
-        &mut self,
-        nested: bool,
-        is_pub: bool,
-        verified: VerifiedMode,
-    ) -> NodeId {
-        let line = self.loc();
-        let doc = self.lex.leading_doc.clone();
-        self.advance();
-        if self.lex.token == TType::Fn {
-            self.fail("proof declarations do not take 'fn': write 'proof name(...) expr'");
-            self.advance();
-        }
-        let first_type = self.ast.types.len();
-        let saved = self.current_generics.len();
-        let (ns, name, generics) =
-            if self.lex.token == TType::Ident || self.lex.token == TType::ColonColon {
-                let (ns, name) = if nested {
-                    let n = self.expect_ident_context("proof declaration");
-                    (self.current_ns.clone(), n)
-                } else {
-                    self.parse_decl_name("proof declaration")
-                };
-                let generics = self.parse_generic_params();
-                (ns, name, generics)
-            } else {
-                (self.current_ns.clone(), String::new(), Vec::new())
-            };
-        let qname = Ast::qualified_name(&ns, &name);
-        let params = self.parse_params();
-        let mut contracts = self.parse_contracts();
-
-        let mut verified_props = match verified {
-            VerifiedMode::None => Vec::new(),
-            VerifiedMode::Verified(v) => v,
-        };
-        for p in &self.file_verified {
-            if !verified_props.contains(p) {
-                verified_props.push(p.clone());
-            }
-        }
-
-        let fn_id = self.ast.functions.len();
-        self.ast.functions.push(SFunction {
-            name: name.clone(),
-            ns: ns.clone(),
-            qname,
-            cname: String::new(),
-            dylib: String::new(),
-            is_pub,
-            is_nested: nested,
-            is_extern: false,
-            is_export: false,
-            is_rec: false,
-            is_thread: false,
-            is_spec: false,
-            is_property: false,
-            is_proof: true,
-            is_demand: false,
-            is_by_only: false,
-            checkfree: false,
-            reads_all_tops: false,
-            takes_loc: false,
-            verified_props,
-            outer: self.cur_fn,
-            generics: generics.clone(),
-            params,
-            has_rets: false,
-            rets: Vec::new(),
-            has_effect_row: false,
-            effects: Vec::new(),
-            contracts: Vec::new(),
-            body: None,
-            by_block: None,
-            broken: false,
-            broken_sig: false,
-            specs: Vec::new(),
-            line,
-            name_at: line,
-            end: line,
-            doc,
-        });
-
-        let mut body = None;
-        let mut by_block = None;
-        self.fn_depth += 1;
-        let saved_fn = self.cur_fn.replace(fn_id);
-        let at_by_or_semi = (self.is_contextual("by") && self.lex.next == TType::LCurly)
-            || self.lex.token == TType::Semi;
-        if at_by_or_semi {
-            let has_ensures = contracts.iter().any(|c| c.kind == ContractKind::Ensures);
-            if name.is_empty() && !has_ensures {
-                self.fail_at(line, "an unnamed proof must state a proposition");
-            }
-            if self.is_contextual("by") && self.lex.next == TType::LCurly {
-                self.advance();
-                by_block = Some(self.parse_block_expr());
-            }
-        } else {
-            let mut prop = self.parse_expr();
-            if let NodeKind::ProofBy {
-                expr: inner,
-                by_block: bb,
-            } = self.ast.nodes[prop].kind
-            {
-                prop = inner;
-                by_block = Some(bb);
-            }
-            let b = if matches!(self.ast.nodes[prop].kind, NodeKind::Block { .. }) {
-                prop
-            } else {
-                let blk = self.ast.new_node(
-                    NodeKind::Block {
-                        stmts: Vec::new(),
-                        tail: Some(prop),
-                        broken_at: -1,
-                    },
-                    line,
-                );
-                self.ast.finish(blk, self.prev_loc())
-            };
-            body = Some(b);
-            contracts.extend(self.parse_contracts());
-            if self.is_contextual("by") && self.lex.next == TType::LCurly {
-                self.advance();
-                by_block = Some(self.parse_block_expr());
-            }
-        }
-        if self.lex.token == TType::Semi {
-            self.advance();
-        }
-        self.cur_fn = saved_fn;
-        self.fn_depth -= 1;
-
-        let end = self.prev_loc();
-        self.current_generics.truncate(saved);
-        self.bind_generic_names(first_type, &generics);
-
-        let is_by_only = body.is_none() && by_block.is_some() && !name.is_empty();
-        let sf = &mut self.ast.functions[fn_id];
-        sf.contracts = contracts;
-        sf.is_demand = body.is_some();
-        sf.is_by_only = is_by_only;
-        sf.body = body;
-        sf.by_block = by_block;
-        sf.end = end;
-
-        if !nested && !name.is_empty() {
-            self.ast
-                .ns_mut(&ns)
-                .function_map
-                .entry(name)
-                .or_default()
-                .push(fn_id);
-        }
-        let node_id = self.ast.new_node(NodeKind::FnDecl(fn_id), line);
-        self.ast.finish(node_id, end);
-        if !nested {
             self.ast.topdecls.push(node_id);
         }
         node_id

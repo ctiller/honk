@@ -91,6 +91,9 @@ impl<'a> TypeCheck<'a> {
         let plain = self.ast.plain_of(self.storage_type(v).unwrap());
         let rty = self.ast.ref_to(plain, line, false);
         self.ast.types[rty].cq = !v.prov.writable;
+        if !writes {
+            self.read_refs.insert(u);
+        }
         v.ty = Some(rty);
         v.lvalue = false;
         self.ast.nodes[u].expr_type = Some(rty);
@@ -140,6 +143,32 @@ impl<'a> TypeCheck<'a> {
             return self.type_eq(st, sub);
         }
         false
+    }
+
+    /// Whether temporary `v` binds const reference destination `dt`: a
+    /// reference into a temporary may be passed down to a callee, read-only
+    /// (§9.2, §9.5).
+    pub fn temp_binds_const_ref(&mut self, v: &Val, dt: TypeId) -> bool {
+        let TypeKind::Ref {
+            sub,
+            len_storage: None,
+            ..
+        } = self.ast.types[dt].kind
+        else {
+            return false;
+        };
+        if v.lvalue || v.storagebranches || v.isnull || v.emptyarr || v.hasslot {
+            return false;
+        }
+        let Some(t) = v.ty else { return false };
+        if t == self.fntype
+            || is_ref_or_slice(&self.ast.types[t])
+            || self.has_generics(sub)
+            || !(self.ast.types[dt].cq || self.ast.types[sub].cq)
+        {
+            return false;
+        }
+        self.top_const_eq(t, sub)
     }
 
     pub fn is_non_fixed_lvalue(&mut self, v: &Val) -> bool {

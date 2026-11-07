@@ -156,8 +156,12 @@ impl<'a> CodeGen<'a> {
             return;
         }
         if self.is_resz(t) || self.is_bytes_t(t) {
+            self.stkpending = None;
             let dst = self.decl_stack_local(d, forlocal);
-            return self.gen_construct(init.expect("resz/bytes init"), &dst.s, dst.t, &dst.lenlv);
+            let frozen = self.stkpending.take();
+            self.gen_construct(init.expect("resz/bytes init"), &dst.s, dst.t, &dst.lenlv);
+            self.stkfrozen.extend(frozen);
+            return;
         }
         if self.large_fixed_on_stack(t) {
             self.fixed_local(t, &mut name, "", forlocal);
@@ -229,6 +233,12 @@ impl<'a> CodeGen<'a> {
             }
             if !inlined {
                 *self.openat.entry(stk.clone()).or_default() += 1;
+            }
+            stk
+        } else if self.ast.vardefs[d].reusable == 0 {
+            let stk = self.alloc_stk_frozen(forlocal);
+            if self.ast.vardefs[d].is_var {
+                self.stkpending = None;
             }
             stk
         } else {

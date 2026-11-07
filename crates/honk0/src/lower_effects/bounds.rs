@@ -21,39 +21,17 @@ fn report(ast: &mut Ast, line: Line, end: Line, message: String) {
     });
 }
 
-/// Checks the default handler declarations; true if one is wrong.
-pub fn check_default_handlers(ast: &mut Ast, rows: &Rows) -> bool {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut order: Vec<HandlerId> = (0..ast.handlers.len())
-        .filter(|&h| ast.handlers[h].is_default)
-        .collect();
-    // The prelude's come first, so that a program's own is the one reported.
-    order.sort_by_key(|&h| ast.prelude_file != Some(ast.handlers[h].line.file_idx));
-    for h in order {
-        let (line, end) = (ast.handlers[h].line, ast.handlers[h].end);
-        let e = effect_qname(ast, &ast.handlers[h].effect_name, "");
-        let message = if !rows.is_platform(ast, &e) {
-            format!("a default handler is declared only for a platform effect, and {e} is not one")
-        } else if !seen.insert(e.clone()) {
-            format!("{e} already has a default handler")
-        } else if !ast.handlers[h].params.is_empty() {
-            format!(
-                "the default handler {} takes no parameters",
-                ast.handlers[h].name
-            )
-        } else {
-            continue;
-        };
-        report(ast, line, end, message);
-        return true;
-    }
+/// Checks the default handler declarations; true if one is wrong. A
+/// capability's defaults are its members' bodies (effects §3.6), so there is
+/// nothing to check.
+pub fn check_default_handlers(_ast: &mut Ast, _rows: &Rows) -> bool {
     false
 }
 
 /// Whether a row could exceed its bound: some row is written, or some
 /// effect is not the prelude's, or some default handler is the program's.
 pub fn may_exceed(ast: &Ast) -> bool {
-    let theirs = |l: Line| ast.prelude_file != Some(l.file_idx);
+    let theirs = |l: Line| !ast.stdlib_file(l.file_idx);
     ast.effects.iter().any(|e| theirs(e.line))
         || ast.handlers.iter().any(|h| h.is_default && theirs(h.line))
         || ast
@@ -97,7 +75,7 @@ fn check_sites(ast: &mut Ast, rows: &Rows, sites: &[Site], bound: &HashSet<Strin
         });
         if let Some(shown) = bad {
             let (line, end) = (ast.nodes[s.node].line, ast.nodes[s.node].end);
-            let message = format!("unhandled effect {shown} in call to {}", s.what);
+            let message = format!("unhandled capability {shown} in call to {}", s.what);
             report(ast, line, end, message);
             return true;
         }
@@ -114,13 +92,14 @@ pub fn check_bounds(ast: &mut Ast, rows: &Rows) -> bool {
         .collect();
     entry_bound.insert(FOREIGN.into());
     entry_bound.insert(THREAD.into());
+    entry_bound.extend(rows.defaulted.iter().cloned());
     let workers = workers(ast, rows);
     let main = ast.main_function();
     let n = rows.sites.len();
     let mut bounds: Vec<Option<HashSet<String>>> = vec![None; n];
     for (f, bound) in bounds.iter_mut().enumerate() {
         let sf = &ast.functions[f];
-        if sf.is_extern || sf.body.is_none() {
+        if sf.is_extern || sf.body.is_none() || (sf.broken && sf.broken_sig) {
             continue;
         }
         let entry = Some(f) == main || workers.contains(&f) || sf.is_export;
@@ -140,12 +119,18 @@ pub fn check_bounds(ast: &mut Ast, rows: &Rows) -> bool {
             if let Some(e) = extra.first() {
                 let (line, end) = (sf.name_at, sf.name_at);
                 let message = format!(
-                    "entry point {} leaves {e} unhandled, and only platform effects, Thread and Foreign reach an entry point",
+                    "entry point {} leaves {e} unhandled, and only capabilities with defaults, Thread and Foreign reach an entry point",
                     sf.name
                 );
                 report(ast, line, end, message);
                 return true;
             }
+        }
+        if entry
+            && let Some(w) = &written
+            && entry_defaults_unnamed(ast, rows, f, w)
+        {
+            return true;
         }
         *bound = written.or_else(|| entry.then(|| entry_bound.clone()));
     }
@@ -159,10 +144,11 @@ pub fn check_bounds(ast: &mut Ast, rows: &Rows) -> bool {
             return true;
         }
     }
-    let foreign: HashSet<String> = [FOREIGN.to_string()].into();
+    let mut foreign: HashSet<String> = [FOREIGN.to_string(), THREAD.to_string()].into();
+    foreign.extend(rows.defaulted.iter().cloned());
     for h in 0..ast.handlers.len() {
         let l = ast.handlers[h].line;
-        if !ast.handlers[h].is_default || ast.prelude_file == Some(l.file_idx) {
+        if !ast.handlers[h].is_default || ast.stdlib_file(l.file_idx) {
             continue;
         }
         let mut w = Vec::new();
@@ -171,6 +157,39 @@ pub fn check_bounds(ast: &mut Ast, rows: &Rows) -> bool {
         }
         if check_sites(ast, rows, &w, &foreign) {
             return true;
+        }
+    }
+    false
+}
+
+/// An entry point's row names what the defaults it installs use (effects
+/// §3.6): `Log`'s default printing needs `Stdio`, and the platform defaults
+/// need `Foreign`.
+fn entry_defaults_unnamed(ast: &mut Ast, rows: &Rows, f: FnId, written: &HashSet<String>) -> bool {
+    let used = rows.row_of(&[f]);
+    for h in 0..ast.handlers.len() {
+        if !ast.handlers[h].is_default {
+            continue;
+        }
+        let e = effect_qname(ast, &ast.handlers[h].effect_name, "");
+        if !used.contains_key(&e) || !written.contains(&e) {
+            continue;
+        }
+        for m in ast.handlers[h].members.clone() {
+            let mut needs = Vec::new();
+            for s in rows.member_sites(ast, &m) {
+                rows.site_effects(&s, |d, _| needs.push(d.to_string()));
+            }
+            if let Some(d) = needs.into_iter().find(|d| *d != e && !written.contains(d)) {
+                let sf = &ast.functions[f];
+                let line = sf.name_at;
+                let msg = format!(
+                    "entry point {} installs the default of {e}::{}, which uses {d}, and its row does not name {d}",
+                    sf.name, m.name
+                );
+                report(ast, line, line, msg);
+                return true;
+            }
         }
     }
     false

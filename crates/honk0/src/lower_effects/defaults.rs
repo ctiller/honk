@@ -36,6 +36,9 @@ pub fn print_to(ast: &mut Ast, n: NodeId, target: &str) {
         },
         line,
     );
+    if let Some(fns) = ast.surface.render_copies.get(&n).cloned() {
+        ast.surface.render_copies.insert(text, fns);
+    }
     let var = format!("__honk_line_{n}");
     let decl = ast.new_node(
         NodeKind::VarDecl {
@@ -108,11 +111,17 @@ pub fn install_defaults(ast: &mut Ast, rows: &Rows) {
                     .find(|m| m.name == leaf)
                     .cloned()
                 else {
-                    continue;
+                    // A member without a default (effects §3.6).
+                    let l = ast.nodes[n].line;
+                    let msg = format!(
+                        "entry point main leaves {e}::{leaf} unhandled, and it has no default"
+                    );
+                    ast.report(crate::diag::Diagnostic::new(l.file_idx, l.line, l.col, msg));
+                    return;
                 };
                 let target = format!("__honk_default_{e}_{leaf}");
                 let eff = rows.effects.get(&e).copied();
-                let f = op_function(ast, eff, &[], &m, target.clone(), true);
+                let f = op_function(ast, eff, &[], &m, target.clone(), true, "main");
                 ast.functions[f].line = ast.handlers[h].line;
                 ast.ns_mut("")
                     .function_map

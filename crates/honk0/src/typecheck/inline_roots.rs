@@ -87,6 +87,13 @@ impl<'a> TypeCheck<'a> {
             );
         }
         self.note_temp(n, &v, cyclecalls);
+        if let Some(at) = self.ast.nodes[n].excl_at {
+            self.excl_lend_conflicts(n, at);
+            // (A lend through a path needs the right its references grant.)
+            if matches!(self.ast.nodes[self.lent(n)].kind, NodeKind::Dot { .. }) {
+                self.check_shrink_right_at(at, n);
+            }
+        }
         self.record_val(n, &v);
         if pushed {
             self.ascend(n);
@@ -392,6 +399,46 @@ impl<'a> TypeCheck<'a> {
 
     pub fn may_point_wording(roots: &Roots, gs: VarDefId) -> bool {
         !(roots.alts.len() == 1 && roots.alts[0].root == Some(gs))
+    }
+
+    /// What a diagnostic calls the rendering call `c` (`print`, `str`,
+    /// `format`): the interpolated literal, when that is what the source wrote.
+    pub fn render_name(&self, c: NodeId, name: &'static str) -> &'static str {
+        let surface = &self.ast.surface;
+        let literal = match name {
+            "print" => surface.fliteral_at.contains_key(&self.ast.nodes[c].line),
+            "str" => surface.fliterals.contains(&c),
+            _ => false,
+        };
+        if literal {
+            "the interpolated literal"
+        } else {
+            name
+        }
+    }
+
+    /// A builtin's receiver in a message: a local that only names a global
+    /// (`let P .= Graph::nodes()`) is shown as the global, which is what the
+    /// message's other parts call it.
+    pub fn receiver_str(&self, n: NodeId, v: &Val) -> String {
+        if matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
+            && let Some(r) = v.root(&self.ast.vardefs)
+            && self.ast.vardefs[r].is_global
+        {
+            return self.var_display(r);
+        }
+        self.expr_str(n)
+    }
+
+    /// A variable's name as the source writes it.
+    pub fn var_display(&self, v: VarDefId) -> String {
+        let d = &self.ast.vardefs[v];
+        self.ast
+            .surface
+            .local_display
+            .get(&(d.line, d.name.clone()))
+            .cloned()
+            .unwrap_or_else(|| d.name.clone())
     }
 
     pub fn expr_str(&self, n: NodeId) -> String {

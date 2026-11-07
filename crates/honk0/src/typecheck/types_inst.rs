@@ -149,8 +149,9 @@ impl<'a> TypeCheck<'a> {
             self.validate_type(ft, st_line, ValidPos::Field as i32);
             if let Some(zs) = self.zero_size_kind(ft) {
                 let ts = self.type_str(ft);
+                let at = if f.line.line > 0 { f.line } else { st_line };
                 self.error_line(
-                    st_line,
+                    at,
                     format!(
                         "field {} of struct {st_name} cannot be {zs}: {ts} (§3.4)",
                         f.name
@@ -324,8 +325,17 @@ impl<'a> TypeCheck<'a> {
             self.validate_type(ft, en_line, ValidPos::Field as i32);
             if let Some(zs) = self.zero_size_kind(ft) {
                 let ts = self.type_str(ft);
+                let at = if f.line.line > 0 { f.line } else { en_line };
+                // A type argument's: where the enum is instantiated.
+                let from_arg = f
+                    .ty
+                    .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Generic { .. }));
+                let at = match self.inst_site {
+                    Some(site) if from_arg && site.line > 0 => site,
+                    _ => at,
+                };
                 self.error_line(
-                    en_line,
+                    at,
                     format!(
                         "field {} of variant {en_name}.{v_name} cannot be {zs}: {ts} (§3.4)",
                         f.name
@@ -410,7 +420,22 @@ impl<'a> TypeCheck<'a> {
                 && df.name == field_name {
                     let (dlit, downer) = (fr.defaultlit.unwrap_or(sl), fr.defaultowner.unwrap_or(owner));
                     let (prev_str, curr_str) = (tc.lit_type_str(dlit, downer), tc.lit_type_str(sl, owner));
-                    tc.error(sl, format!("the default of field {field_name} of {prev_str} leads to this construction of {curr_str}, which takes it again (§3.2)"));
+                    let msg = format!("the default of field {field_name} of {prev_str} leads to this construction of {curr_str}, which takes it again (§3.2)");
+                    // A variant literal starts at its enum name, not at the dot.
+                    let start = match &tc.ast.nodes[sl].kind {
+                        NodeKind::StructLit { ty, .. } => match tc.ast.types[*ty].kind {
+                            TypeKind::Variant { adt, .. } => Some(tc.ast.types[adt].line),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let dot = tc.ast.nodes[sl].line;
+                    match start {
+                        Some(l) if l.file_idx == dot.file_idx && l.line == dot.line => {
+                            tc.error_line(l, msg)
+                        }
+                        _ => tc.error(sl, msg),
+                    }
                 }
         });
         let t = match &self.ast.types[owner].kind {

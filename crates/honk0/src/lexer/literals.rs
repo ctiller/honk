@@ -49,7 +49,9 @@ impl<'a> Lexer<'a> {
                 }
             }
             _ => {
-                let col = start.saturating_sub(self.next_tok_line_start) + 1;
+                // At the backslash.
+                let col = (self.pos - 2).saturating_sub(self.next_tok_line_start) + 1;
+                let _ = start;
                 self.error_at(
                     ast,
                     self.next_tokline,

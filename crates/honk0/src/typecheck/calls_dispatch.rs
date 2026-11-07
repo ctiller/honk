@@ -158,10 +158,6 @@ impl<'a> TypeCheck<'a> {
             alike
         });
 
-        if self.class_of(et) == SizeClass::Resizable {
-            self.error(c, "dispatching a resizable ADT payload is not supported by the C backend yet; match its tag without a payload binder, or use a standalone resizable struct");
-        }
-
         let (en, varmode) = match &self.ast.types[et].kind {
             TypeKind::Enum { en, varmode, .. } => (*en, *varmode),
             _ => unreachable!(),
@@ -178,6 +174,13 @@ impl<'a> TypeCheck<'a> {
                     let en_name = &self.ast.enums[en].name;
                     let vt_str = self.type_str(vt);
                     self.error(c, format!("cannot pass the payload of fixed-mode {en_name} by reference to a case of {name} (§3.5); take it by value: {vt_str}"));
+                }
+                // A whole assignment may replace a resizable ADT's variant
+                // while the case runs (§3.5, §8.2).
+                if self.class_of(et) == SizeClass::Resizable {
+                    let en_name = &self.ast.enums[en].name;
+                    let vt_str = self.type_str(vt);
+                    self.error(c, format!("cannot pass the payload of resizable {en_name} by reference to a case of {name} (§3.5, §8.2); take it by value: {vt_str}"));
                 }
             } else if self.has_rel_ref_t(vt, false) {
                 let var_name = &self.ast.enums[en].variants[vi].name;
@@ -225,6 +228,10 @@ impl<'a> TypeCheck<'a> {
         self.load_slice_args(argvals, &matches[0].paramtypes);
         let cline = self.ast.nodes[c].line;
         self.ref_slice_args(argvals, &matches[0].paramtypes, cline);
+        // The call lends its arguments once, before tag selection, as its
+        // cases declare them (§8.2, §9.6).
+        self.check_excl_lends(c, argnodes, argvals, &matches[0].paramtypes);
+        self.check_lend_markers(c, argnodes, &matches[0].paramtypes);
 
         let mut armvals = argvals.to_vec();
         let mut first: Option<FnSpecId> = None;

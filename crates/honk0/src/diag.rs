@@ -1,7 +1,7 @@
 use miette::{Diagnostic as MietteDiagnostic, SourceSpan};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Line {
     pub line: usize,
     pub file_idx: usize,

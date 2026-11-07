@@ -89,7 +89,42 @@ impl<'a> TypeCheck<'a> {
         self.error_in(DiagLoc::from(l), msg.into(), chain)
     }
 
+    /// Reports at a `print`/`format` call's interpolated literal when it
+    /// has one, else at the call.
+    pub fn error_call(&mut self, n: NodeId, msg: impl Into<String>) -> ! {
+        let msg = msg.into();
+        // A default written out at a call is that call's (§7.1).
+        if let Some(outer) = self.spelled_default_call(n)
+            && let Some(rest) = msg.strip_prefix("cannot call ")
+            && let Some(i) = [rest.find(": "), rest.find(", ")]
+                .into_iter()
+                .flatten()
+                .min()
+        {
+            let callee = self.callee_written(outer);
+            let l = self.callee_name_at(outer);
+            self.error_line(l, format!("cannot call {callee}{}", &rest[i..]));
+        }
+        match self
+            .ast
+            .surface
+            .fliteral_at
+            .get(&self.ast.nodes[n].line)
+            .copied()
+        {
+            Some(l) => self.error_line(l, msg),
+            None => self.error(n, msg),
+        }
+    }
+
     pub fn error(&mut self, n: NodeId, msg: impl Into<String>) -> ! {
+        let msg = msg.into();
+        // A shrink the literal of `out.format(f"…")` runs is the call's.
+        if msg.starts_with("cannot call ")
+            && let Some(&l) = self.ast.surface.format_call_at.get(&self.ast.nodes[n].line)
+        {
+            self.error_line(l, msg);
+        }
         let trace = if self.ast.nodes[n].expansion_trace.is_empty() {
             self.active_expansion_trace()
         } else {
@@ -97,7 +132,7 @@ impl<'a> TypeCheck<'a> {
         };
         let chain = self.chain(&trace);
         let loc = loc_of_node(self.ast, n);
-        self.error_in(loc.into(), msg.into(), chain)
+        self.error_in(loc.into(), msg, chain)
     }
 
     pub fn stdlib_location(&self, at: DiagLoc) -> bool {
@@ -126,6 +161,60 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// Inside a specialization of `fn f<G: Cap>`, the instance's storage
+    /// and types are named as the source names them: `G.cells`, `T<G>`.
+    fn generic_names(&self, msg: String) -> String {
+        for f in self.frames.iter().rev() {
+            let Some(spec) = f.spec else { continue };
+            let name = &self.ast.functions[self.ast.fnspecs[spec].sf].name;
+            let Some((k, g)) = self
+                .ast
+                .surface
+                .fn_inst
+                .iter()
+                .find(|(base, _)| {
+                    name.strip_prefix(base.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+                })
+                .map(|(_, v)| v)
+            else {
+                continue;
+            };
+            let key = format!("__i{k}");
+            let mut out = String::new();
+            let mut rest = msg.as_str();
+            while let Some(i) = rest.find(&key) {
+                out.push_str(&rest[..i]);
+                rest = &rest[i + key.len()..];
+                if rest.starts_with("__") || rest.starts_with(|c: char| c.is_ascii_digit()) {
+                    out.push_str(&key);
+                } else if let Some(r) = rest.strip_prefix('_') {
+                    out.push_str(&format!("{g}."));
+                    rest = r;
+                } else {
+                    out.push_str(&key);
+                }
+            }
+            out.push_str(rest);
+            return out;
+        }
+        msg
+    }
+
+    /// A message about a generic type's declaration, in the source's names:
+    /// `T<G>`, `G.cells`.
+    pub fn declared_generically(&self, mut msg: String) -> String {
+        for (base, (k, g)) in &self.ast.surface.fn_inst {
+            if let Some(stem) = base.split("__i").next()
+                && msg.contains(base.as_str())
+            {
+                msg = msg.replace(base.as_str(), &format!("{stem}<{g}>"));
+                msg = msg.replace(&format!("__i{k}_"), &format!("{g}."));
+            }
+        }
+        msg
+    }
+
     pub fn error_in(&mut self, where_loc: DiagLoc, msg: String, chain: Vec<DiagRelated>) -> ! {
         let pending = std::mem::take(&mut self.cur.pendingwarnings);
         for w in pending {
@@ -133,6 +222,7 @@ impl<'a> TypeCheck<'a> {
                 self.print_warning(&w);
             }
         }
+        let msg = self.generic_names(msg);
         let mut d = Diagnostic::from_loc(where_loc, msg, chain);
         self.library_call_location(&mut d);
         d.text = self.ast.diagnostic_text(&d, true);
@@ -264,10 +354,12 @@ impl<'a> TypeCheck<'a> {
             }
             s.push_str(" instantiated from ");
             s.push_str(&self.where_line(f.callline));
-            out.push(DiagRelated {
-                loc: DiagLoc::from(f.callline),
-                message: s,
-            });
+            // At the start of the call expression, where a receiver is written.
+            let loc = match f.call {
+                Some(c) if self.ast.nodes[c].line == f.callline => loc_of_node(self.ast, c).into(),
+                _ => DiagLoc::from(f.callline),
+            };
+            out.push(DiagRelated { loc, message: s });
         }
     }
 
@@ -492,7 +584,7 @@ impl<'a> TypeCheck<'a> {
     pub fn no_zero_size_element(&mut self, tid: TypeId, l: Line) {
         if let Some(zs) = self.zero_size_kind(tid) {
             let ts = self.type_str(tid);
-            self.error_line(l, format!("an element cannot be {zs}: {ts} (Â§3.4)"));
+            self.error_line(l, format!("an element cannot be {zs}: {ts} (§3.4)"));
         }
     }
 

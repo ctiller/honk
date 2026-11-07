@@ -1,3 +1,4 @@
+mod fstr;
 mod literals;
 
 use crate::ast::Ast;
@@ -501,6 +502,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'0'..=b'9' => self.lex_number(ast, start, c),
+                b'f' if self.source.get(self.pos) == Some(&b'"') => self.lex_fstring(ast, start),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(start, c),
                 _ => {
                     let col = start.saturating_sub(self.next_tok_line_start) + 1;

@@ -206,6 +206,35 @@ impl<'a> TypeCheck<'a> {
         }
 
         let shrink = (d.flags & BF_SHRINKS) != 0;
+        if matches!(d.kind, BuiltinKind::Push | BuiltinKind::Append)
+            || (d.kind == BuiltinKind::Resize && args.len() == 3)
+        {
+            self.check_grow_right(args[0]);
+        }
+        if shrink
+            && matches!(ak, ArrayKind::Grow | ArrayKind::GrowShrink)
+            && matches!(
+                d.kind,
+                BuiltinKind::Pop | BuiltinKind::PopN | BuiltinKind::Clear
+            )
+        {
+            self.check_shrink_right(c, args[0]);
+            let op = if d.kind == BuiltinKind::Clear {
+                "clear"
+            } else {
+                "pop"
+            };
+            self.check_whole_borrows(c, args[0], op);
+        }
+        // `resize(n)` shrinks unless it goes back to a length a grow-shrink
+        // array recorded (§5.2).
+        if d.kind == BuiltinKind::Resize
+            && args.len() == 2
+            && matches!(ak, ArrayKind::Grow | ArrayKind::GrowShrink)
+            && !(ak == ArrayKind::GrowShrink && self.resizes_to_mark(c, args[0], args[1]))
+        {
+            self.check_shrink_right(c, args[0]);
+        }
         if ak == ArrayKind::Grow && shrink {
             self.check_grow_shrink(c, d.name, args[0], &rv);
             if d.kind != BuiltinKind::Clear && self.class_of(elem) != SizeClass::Fixed {
@@ -228,7 +257,8 @@ impl<'a> TypeCheck<'a> {
             } else {
                 rv.ty.unwrap()
             };
-            let bal = if d.kind == BuiltinKind::Resize && self.resizes_to_mark(args[0], args[1]) {
+            let bal = if d.kind == BuiltinKind::Resize && self.resizes_to_mark(c, args[0], args[1])
+            {
                 ShrinkBalance::Balanced
             } else {
                 ShrinkBalance::Unbalanced
@@ -432,7 +462,8 @@ impl<'a> TypeCheck<'a> {
                         } else {
                             "allocated in "
                         };
-                        let what_str = format!("the element {action}{}", self.expr_str(args[0]));
+                        let what_str =
+                            format!("the element {action}{}", self.receiver_str(args[0], &rv));
                         self.check_grows_since(logbase, &rv, &what_str, recvarr);
                     }
                 }
@@ -484,7 +515,8 @@ impl<'a> TypeCheck<'a> {
                             && self.class_of(t2) != SizeClass::Fixed
                     };
                     if inplace {
-                        let what_str = format!("the run appended to {}", self.expr_str(args[0]));
+                        let what_str =
+                            format!("the run appended to {}", self.receiver_str(args[0], &rv));
                         self.check_grows_since(logbase, &rv, &what_str, recvarr);
                     }
                 }

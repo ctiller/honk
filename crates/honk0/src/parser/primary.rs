@@ -89,6 +89,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let id = self.ast.new_node(NodeKind::StrLit { val, multiline }, line);
                 self.ast.finish(id, self.prev_loc())
             }
+            TType::FStrLit => self.parse_fstr(line),
             TType::True => {
                 self.advance();
                 let id = self.ast.new_node(NodeKind::BoolLit(true), line);
@@ -111,6 +112,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::Const if self.lex.next == TType::For => self.parse_const_for(line),
             TType::LCurly => self.parse_fun_val(line, false),
+            TType::LParen if self.lex.next == TType::RParen => {
+                self.advance();
+                self.advance();
+                self.unit_value(line)
+            }
             TType::LParen => {
                 self.advance();
                 let (saved, sl, se) = (self.in_cond, self.stmt_level, self.stmt_ended);
@@ -193,33 +199,25 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     pub fn parse_with_expr(&mut self, line: Line) -> NodeId {
         self.advance();
-        let is_handler_kw = self.is_contextual("handler");
-        let (ns, name) = if is_handler_kw {
+        let instance = if self.lex.token == TType::Ident && self.lex.next == TType::Assign {
+            let g = self.expect_ident();
             self.advance();
-            (String::new(), String::new())
+            Some(g)
         } else {
-            self.parse_qualified_name()
+            None
         };
-
-        let mut inline_tyargs = Vec::new();
-        if self.lex.token == TType::Lt {
-            self.advance();
-            while self.lex.token != TType::Gt
-                && self.lex.token != TType::Shr
-                && self.lex.token != TType::Eof
-            {
-                inline_tyargs.push(self.parse_type(false));
-                if self.lex.token != TType::Comma {
-                    break;
-                }
-                self.advance();
-            }
-            self.expect_closing_angle();
-        }
-
+        let (ns, name) = self.parse_qualified_name();
+        let handler_name = Ast::qualified_name(&ns, &name);
+        let inline_tyargs = if self.lex.token == TType::Lt {
+            self.parse_tyargs()
+        } else {
+            Vec::new()
+        };
+        let mut handler_args = Vec::new();
+        let mut inline_members = Vec::new();
+        let mut is_inline = false;
         if self.lex.token == TType::LParen {
             self.advance();
-            let mut handler_args = Vec::new();
             while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
                 handler_args.push(self.parse_expr());
                 if self.lex.token != TType::Comma {
@@ -228,129 +226,42 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.advance();
             }
             self.expect(TType::RParen);
-            let body = self.parse_block_expr();
-            let id = self.ast.new_node(
-                NodeKind::WithExpr {
-                    handler_name: Ast::qualified_name(&ns, &name),
-                    handler_args,
-                    inline_tyargs: Vec::new(),
-                    inline_members: Vec::new(),
-                    is_inline: false,
-                    body,
-                },
-                line,
-            );
+        } else if self.lex.token == TType::LCurly
+            && (self.lex.next == TType::Fn
+                || (self.lex.nextattr == "effect" && self.peek_next_next_type() == TType::Ident))
+        {
+            self.advance();
+            is_inline = true;
+            while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
+                if let Some(m) = self.parse_handler_member() {
+                    inline_members.push(m);
+                }
+            }
+            self.expect(TType::RCurly);
+        }
+        if self.lex.token != TType::LCurly {
+            self.fail(format!(
+                "'{{' or '(' expected after with handler, found '{}'",
+                self.tok_str()
+            ));
+            let id = self.ast.new_node(NodeKind::NullLit, line);
             return self.ast.finish(id, self.prev_loc());
         }
-
-        if self.lex.token == TType::LCurly {
-            let is_inline_members = is_handler_kw
-                || self.lex.next == TType::Fn
-                || (self.lex.next == TType::Return && self.peek_next_next_type() == TType::LParen);
-            if is_inline_members {
-                self.expect(TType::LCurly);
-                let mut inline_members = Vec::new();
-                while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-                    let m_line = self.loc();
-                    if self.lex.token == TType::Fn {
-                        self.advance();
-                    }
-                    let name = if self.lex.token == TType::Return {
-                        self.advance();
-                        "return".to_string()
-                    } else {
-                        self.expect_ident()
-                    };
-                    self.expect(TType::LParen);
-                    let mut params = Vec::new();
-                    while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
-                        let p_line = self.loc();
-                        let is_var = if self.lex.token == TType::Var {
-                            self.advance();
-                            true
-                        } else {
-                            false
-                        };
-                        let is_tracked = if self.is_contextual("tracked") {
-                            self.advance();
-                            true
-                        } else {
-                            false
-                        };
-                        let pname = self.expect_ident();
-                        let ty = if self.lex.token == TType::Colon {
-                            self.advance();
-                            Some(self.parse_type(false))
-                        } else {
-                            None
-                        };
-                        params.push(Param {
-                            name: pname,
-                            ty,
-                            default_val: None,
-                            is_var,
-                            is_tracked,
-                            line: p_line,
-                        });
-                        if self.lex.token != TType::Comma {
-                            break;
-                        }
-                        self.advance();
-                    }
-                    self.expect(TType::RParen);
-                    if self.lex.token == TType::Arrow {
-                        self.advance();
-                        self.parse_type(false);
-                    }
-                    let body = self.parse_block_expr();
-                    inline_members.push(HandlerMember {
-                        name,
-                        params,
-                        body,
-                        line: m_line,
-                    });
-                }
-                self.expect(TType::RCurly);
-                let body = self.parse_block_expr();
-                let handler_name = if is_handler_kw {
-                    String::new()
-                } else {
-                    Ast::qualified_name(&ns, &name)
-                };
-                let id = self.ast.new_node(
-                    NodeKind::WithExpr {
-                        handler_name,
-                        handler_args: Vec::new(),
-                        inline_tyargs,
-                        inline_members,
-                        is_inline: true,
-                        body,
-                    },
-                    line,
-                );
-                return self.ast.finish(id, self.prev_loc());
-            } else {
-                let body = self.parse_block_expr();
-                let id = self.ast.new_node(
-                    NodeKind::WithExpr {
-                        handler_name: Ast::qualified_name(&ns, &name),
-                        handler_args: Vec::new(),
-                        inline_tyargs: Vec::new(),
-                        inline_members: Vec::new(),
-                        is_inline: false,
-                        body,
-                    },
-                    line,
-                );
-                return self.ast.finish(id, self.prev_loc());
-            }
+        let body = self.parse_block_expr();
+        let id = self.ast.new_node(
+            NodeKind::WithExpr {
+                handler_name,
+                handler_args,
+                inline_tyargs,
+                inline_members,
+                is_inline,
+                body,
+            },
+            line,
+        );
+        if let Some(g) = instance {
+            self.ast.surface.with_instances.insert(id, g);
         }
-
-        self.fail(format!(
-            "'{{' or '(' expected after with handler, found '{}'",
-            self.tok_str()
-        ));
-        let id = self.ast.new_node(NodeKind::NullLit, line);
         self.ast.finish(id, self.prev_loc())
     }
 
@@ -404,9 +315,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect_context(TType::Lt, "const for bindings");
         let mut names = Vec::new();
         loop {
+            let name_at = self.loc();
             let name = self.expect_ident_context("const for binding");
             if names.contains(&name) {
-                self.fail(format!("duplicate const for binding: {name}"));
+                self.fail_at(name_at, format!("duplicate const for binding: {name}"));
             }
             names.push(name);
             if self.lex.token != TType::Comma {
@@ -418,6 +330,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect_context(TType::In, "const for");
         let mut constants = Vec::new();
         let mut types = Vec::new();
+        let mut source_at = self.loc();
         let source = if self.lex.token == TType::LBracket {
             self.advance();
             let saved = (self.in_cond, self.stmt_level, self.stmt_ended);
@@ -433,13 +346,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             (self.in_cond, self.stmt_level, self.stmt_ended) = saved;
             ExpansionSource::Constants
         } else {
+            source_at = self.loc();
             let query = self.expect_ident_context("const for source");
             let src = match query.as_str() {
                 "fields" => ExpansionSource::Fields,
                 "variants" => ExpansionSource::Variants,
                 "types" => ExpansionSource::Types,
                 _ => {
-                    self.fail("const for source must be fields<T>, variants<E>, types<...>, or [constants]");
+                    self.fail_at(source_at, "const for source must be fields<T>, variants<E>, types<...>, or [constants]");
                     ExpansionSource::Types
                 }
             };
@@ -469,9 +383,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             1
         };
         if names.len() != arity {
-            self.fail(format!(
-                "const for source requires exactly {arity} binding(s)"
-            ));
+            self.fail_at(
+                source_at,
+                format!("const for source requires exactly {arity} binding(s)"),
+            );
         }
         let (mut inits, mut arm_list, mut body, mut arm_fragments) =
             (Vec::new(), Vec::new(), None, false);
@@ -490,6 +405,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             NodeKind::ConstFor {
                 names,
                 source,
+                source_at,
                 constants,
                 types,
                 inits,
@@ -513,9 +429,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect_context(TType::LCurly, "constructor initializers");
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             if self.lex.token == TType::DotDot {
+                let dots = self.loc();
                 self.advance();
                 if fragment {
-                    self.fail(
+                    self.fail_at(
+                        dots,
                         "trailing .. belongs to the whole constructor, not a const for fragment",
                     );
                 }
@@ -530,6 +448,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     from_default: false,
                     expansion_binding: 0,
                     accessor_owner: None,
+                    name_at: None,
                 });
                 if self.lex.token != TType::Comma {
                     break;
@@ -538,7 +457,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 continue;
             }
             let mut name = String::new();
+            let mut name_at = None;
             if self.lex.token == TType::Ident && self.lex.next == TType::Colon {
+                name_at = Some(self.loc());
                 name = self.lex.attr.clone();
                 self.advance();
                 self.advance();
@@ -550,6 +471,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 from_default: false,
                 expansion_binding: 0,
                 accessor_owner: None,
+                name_at,
             });
             if self.lex.token != TType::Comma {
                 break;
@@ -582,7 +504,15 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         if named_count > 0 && named_count != inits.len() {
-            self.fail("struct literal mixes named and positional initializers");
+            // At the first initializer that differs from the first's form.
+            let first_named = !inits[0].name.is_empty();
+            let at = inits
+                .iter()
+                .find(|fi| fi.name.is_empty() == first_named)
+                .map_or(self.loc(), |fi| {
+                    fi.name_at.unwrap_or(self.ast.nodes[fi.val].line)
+                });
+            self.fail_at(at, "struct literal mixes named and positional initializers");
         }
         let id = self.ast.new_node(
             NodeKind::StructLit {

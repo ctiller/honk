@@ -62,8 +62,9 @@ impl<'a> TypeCheck<'a> {
                         let pi_lo_str = self.expr_str(pi.lo);
                         let owner_str = self.type_str(owner);
                         let st_str = self.type_str(enumtype.unwrap_or(st));
+                        let _ = arm_body;
                         self.error(
-                            arm_body,
+                            pi.lo,
                             format!(
                                 "const for variant {pi_lo_str} belongs to {owner_str}, not {st_str}"
                             ),
@@ -134,10 +135,9 @@ impl<'a> TypeCheck<'a> {
             }
         };
 
-        for i in 0..arms.len().saturating_sub(1) {
-            if arms[i].pat.as_ref().is_some_and(|p| p.is_wildcard) {
-                let next_body = arms[i + 1].body.unwrap();
-                self.error(next_body, "_ must be the last match arm");
+        for arm in arms.iter().take(arms.len().saturating_sub(1)) {
+            if let Some(p) = arm.pat.as_ref().filter(|p| p.is_wildcard) {
+                self.error_line(p.at, "_ must be the last match arm");
             }
         }
 
@@ -186,10 +186,10 @@ impl<'a> TypeCheck<'a> {
                     };
                     if covered[vi] {
                         if arm.variants.contains(&vi) {
-                            self.error(arm_body, format!("variant {id_name} is listed twice"));
+                            self.error(pi.lo, format!("variant {id_name} is listed twice"));
                         } else {
                             self.error(
-                                arm_body,
+                                pi.lo,
                                 format!("variant {id_name} is already matched by an earlier arm"),
                             );
                         }
@@ -217,10 +217,8 @@ impl<'a> TypeCheck<'a> {
                         );
                     }
                     let m_line = self.ast.nodes[m].line;
+                    let binder_at = arm.pat.as_ref().map(|p| p.binder_at);
                     let vt = self.ast.variant_type_of(enum_ty, vi0, m_line);
-                    if self.class_of(vt) == SizeClass::Resizable {
-                        self.error(arm_body, "binding a resizable ADT payload is not supported by the C backend yet; match its tag without a payload binder, or use a standalone resizable struct");
-                    }
                     let b_vd = if let Some(prev) = arm.binder {
                         self.reset_local(prev)
                     } else {
@@ -243,11 +241,24 @@ impl<'a> TypeCheck<'a> {
                             _ => false,
                         };
                         let en_name = self.ast.enums[en].name.clone();
+                        let pat_at = items.first().map_or(arm_body, |pi| pi.lo);
                         if !varmode {
-                            self.error(arm_body, format!("cannot bind the payload of fixed-mode {en_name} by reference (§3.5); bind by value: {vi0_name} {pat_binder}"));
+                            let msg = format!(
+                                "cannot bind the payload of fixed-mode {en_name} by reference (§3.5); bind by value: {vi0_name} {pat_binder}"
+                            );
+                            match binder_at {
+                                Some(l) => self.error_line(l, msg),
+                                None => self.error(pat_at, msg),
+                            }
                         }
                         if self.class_of(enum_ty) == SizeClass::Resizable {
-                            self.error(arm_body, format!("cannot bind the payload of resizable {en_name} by reference: a whole assignment may replace its variant (§3.5); bind by value: {vi0_name} {pat_binder}"));
+                            let msg = format!(
+                                "cannot bind the payload of resizable {en_name} by reference: a whole assignment may replace its variant (§3.5); bind by value: {vi0_name} {pat_binder}"
+                            );
+                            match binder_at {
+                                Some(l) => self.error_line(l, msg),
+                                None => self.error(arm_body, msg),
+                            }
                         }
                         self.ast.vardefs[b_vd].ty = Some(self.ast.ref_to(vt, m_line, false));
                         self.bind_prov(b_vd, &sv.prov);
@@ -257,7 +268,13 @@ impl<'a> TypeCheck<'a> {
                         }
                     } else {
                         if self.has_rel_ref_t(vt, false) {
-                            self.error(arm_body, format!("payload of {vi0_name} contains self-relative references; bind it by reference (&{pat_binder})"));
+                            let msg = format!(
+                                "payload of {vi0_name} contains self-relative references; bind it by reference (&{pat_binder})"
+                            );
+                            match binder_at {
+                                Some(l) => self.error_line(l, msg),
+                                None => self.error(arm_body, msg),
+                            }
                         }
                         self.ast.vardefs[b_vd].ty = Some(vt);
                         self.ast.vardefs[b_vd].is_var = false;
@@ -323,7 +340,6 @@ impl<'a> TypeCheck<'a> {
                         do_arm(self, arm, None);
                         continue;
                     }
-                    let arm_body = arm.body.unwrap();
                     let pat_binder = arm
                         .pat
                         .as_ref()
@@ -414,7 +430,7 @@ impl<'a> TypeCheck<'a> {
                         {
                             let st_str = self.type_str(st);
                             self.error(
-                                arm_body,
+                                pi.lo,
                                 format!("match pattern does not fit the scrutinee type {st_str}"),
                             );
                         }
@@ -427,7 +443,7 @@ impl<'a> TypeCheck<'a> {
                                 end <= r_lo
                             };
                             if is_empty {
-                                self.error(arm_body, "empty range in match pattern");
+                                self.error(pi.lo, "empty range in match pattern");
                             }
                             r.hi = ((end as u64).wrapping_sub(1)) as i64;
                         }

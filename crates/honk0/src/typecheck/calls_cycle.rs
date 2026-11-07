@@ -240,7 +240,12 @@ impl<'a> TypeCheck<'a> {
                     .call_info
                     .as_ref()
                     .map_or(-1, |c| c.builtin);
-                if builtin == B_PRINT {
+                if (builtin == B_PRINT || builtin == B_STR)
+                    && self.render_name(n, if builtin == B_PRINT { "print" } else { "str" })
+                        != if builtin == B_PRINT { "print" } else { "str" }
+                {
+                    Some("an interpolated literal, whose text")
+                } else if builtin == B_PRINT {
                     Some("the arguments of print(...), whose text")
                 } else if builtin == B_STR {
                     Some("the arguments of str(...), whose text")
@@ -263,7 +268,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn find_temp(&mut self, n: NodeId, self_node: bool) -> Option<NodeId> {
-        if self_node && self.ast.nodes[n].nf_temp {
+        if self_node && (self.ast.nodes[n].nf_temp || self.nonfixed_copy(n)) {
             return Some(n);
         }
         match self.ast.nodes[n].kind.clone() {
@@ -524,11 +529,11 @@ impl<'a> TypeCheck<'a> {
             return;
         }
         let rets = self.ast.fnspecs[spec].rets.clone();
-        for rt in rets {
-            if self.ast.types[rt].is_plain_ref() {
-                let name = &self.ast.functions[sf].name;
-                self.error_line(at, format!("function {name} is in a recursive cycle and returns a reference, which needs an explicit result type (§7.8)"));
-            }
+        let name = self.ast.functions[sf].name.clone();
+        if rets.iter().any(|&rt| self.ast.types[rt].is_plain_ref()) {
+            self.error_line(at, format!("function {name} is in a recursive cycle and returns a reference, which needs an explicit result type (§7.8)"));
+        } else if rets.iter().any(|&rt| !self.unit_like(rt)) {
+            self.error_line(at, format!("function {name} is in a recursive cycle and needs an explicit result type (§7.8)"));
         }
     }
 
@@ -539,5 +544,37 @@ impl<'a> TypeCheck<'a> {
             }
         }
         "global initialization".to_string()
+    }
+
+    /// Whether a result type carries no value: none, or the unit type.
+    fn unit_like(&self, t: TypeId) -> bool {
+        match &self.ast.types[t].kind {
+            TypeKind::Void => true,
+            TypeKind::Struct { st, .. } => self.ast.structs[*st].qname == "platform::Unit",
+            _ => false,
+        }
+    }
+
+    /// A `copy(x)` of a non-fixed `x`: a fresh temporary, whatever its
+    /// destination views it as.
+    fn nonfixed_copy(&mut self, n: NodeId) -> bool {
+        let NodeKind::Call { args, .. } = &self.ast.nodes[n].kind else {
+            return false;
+        };
+        let Some(&a) = args.first() else {
+            return false;
+        };
+        let is_copy = self.ast.nodes[n]
+            .call_info
+            .as_ref()
+            .is_some_and(|c| c.builtin == crate::builtins::BuiltinKind::Copy as i32);
+        let Some(t) = self.ast.nodes[a].expr_type else {
+            return false;
+        };
+        let t = match self.ast.types[t].kind {
+            TypeKind::Ref { sub, .. } => sub,
+            _ => t,
+        };
+        is_copy && self.needs_cycle_stack(t)
     }
 }

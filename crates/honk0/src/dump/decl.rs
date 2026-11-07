@@ -39,7 +39,7 @@ pub fn dump_fields(ast: &Ast, fields: &[Field], s: &mut String, ind: usize, writ
 
 fn dump_eff_member(ast: &Ast, s: &mut String, m: &EffectMember, ind: usize, written_only: bool) {
     nl(s, ind + 1);
-    s.push_str("fn ");
+    s.push_str(if m.is_effect { "effect " } else { "fn " });
     s.push_str(&m.name);
     dump_generics(ast, s, &m.generics);
     s.push('(');
@@ -49,7 +49,34 @@ fn dump_eff_member(ast: &Ast, s: &mut String, m: &EffectMember, ind: usize, writ
         s.push_str(" -> ");
         dump_type_list(ast, s, &m.rets, usize::MAX);
     }
-    s.push(';');
+    if let Some(pools) = &m.excl {
+        s.push_str(" excl");
+        if !pools.is_empty() {
+            let _ = write!(s, "({})", pools.join(", "));
+        }
+    }
+    match m.default {
+        Some(b) => {
+            s.push(' ');
+            dump_node(ast, b, s, ind + 1, written_only);
+        }
+        None => s.push(';'),
+    }
+}
+
+/// A row, ` / { A, B<T> }`.
+pub fn dump_row(ast: &Ast, s: &mut String, row: &[EffectRef]) {
+    s.push_str(" / {");
+    for (i, e) in row.iter().enumerate() {
+        s.push_str(if i > 0 { ", " } else { " " });
+        s.push_str(&Ast::qualified_name(&e.ns, &e.name));
+        if !e.args.is_empty() {
+            s.push('<');
+            dump_type_list(ast, s, &e.args, usize::MAX);
+            s.push('>');
+        }
+    }
+    s.push_str(if row.is_empty() { "}" } else { " }" });
 }
 
 pub(crate) fn dump_handler_member(
@@ -60,7 +87,7 @@ pub(crate) fn dump_handler_member(
     written_only: bool,
 ) {
     nl(s, ind + 1);
-    s.push_str("fn ");
+    s.push_str(if m.is_effect { "effect " } else { "fn " });
     s.push_str(&m.name);
     s.push('(');
     dump_params(ast, s, &m.params, ind + 1, written_only);
@@ -128,15 +155,36 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
             if sf.checkfree && !(sf.is_nested && outer_cf) {
                 s.push_str("verified(checkfree) ");
             }
-            s.push_str("fn ");
+            let program = ast.surface.programs.get(fn_id);
+            s.push_str(if program.is_some() { "program " } else { "fn " });
             s.push_str(if sf.is_nested { &sf.name } else { &sf.qname });
             dump_generics(ast, s, &sf.generics);
             s.push('(');
-            dump_params(ast, s, &sf.params, ind, written_only);
+            let main_args = ast.surface.main_args.get(fn_id);
+            match main_args {
+                Some((p, _)) => dump_params(ast, s, std::slice::from_ref(p), ind, written_only),
+                None => dump_params(ast, s, &sf.params, ind, written_only),
+            }
             s.push(')');
             if sf.has_rets {
                 s.push_str(" -> ");
                 dump_type_list(ast, s, &sf.rets, usize::MAX);
+            }
+            if sf.has_effect_row || program.is_some() {
+                dump_row(ast, s, &sf.effects);
+            }
+            if let Some(Some(n)) = program {
+                s.push_str(" stack(");
+                dump_node(ast, *n, s, ind, written_only);
+                s.push(')');
+            }
+            if let (Some((_, decl)), Some(body)) = (main_args, sf.body)
+                && let NodeKind::Block { stmts, tail, .. } = &ast.nodes[body].kind
+            {
+                let stmts: Vec<NodeId> = stmts.iter().copied().filter(|n| n != decl).collect();
+                s.push(' ');
+                super::expr::dump_block(ast, &stmts, *tail, s, ind, written_only);
+                return;
             }
             if sf.is_extern {
                 if sf.cname != sf.name {
@@ -151,7 +199,7 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
         }
         NodeKind::EffectDecl(eff_id) => {
             let eff = &ast.effects[*eff_id];
-            s.push_str("effect ");
+            s.push_str("capability ");
             s.push_str(&eff.qname);
             dump_generics(ast, s, &eff.generics);
             s.push_str(" {");
@@ -164,7 +212,7 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
         NodeKind::HandlerDecl(hid) => {
             let h = &ast.handlers[*hid];
             if h.is_default {
-                s.push_str("default ");
+                return;
             }
             s.push_str("handler ");
             s.push_str(&h.qname);
@@ -217,11 +265,21 @@ pub fn dump_ast(ast: &Ast, s: &mut String) {
         if !open_lib.is_empty() {
             s.push_str("    ");
         }
+        if matches!(&ast.nodes[d].kind, NodeKind::HandlerDecl(h) if ast.handlers[*h].is_default) {
+            continue;
+        }
         dump_node(ast, d, s, 0, false);
         if matches!(ast.nodes[d].kind, NodeKind::VarDecl { .. }) {
             s.push(';');
         }
         s.push('\n');
+    }
+    let mut groups: Vec<_> = ast.surface.groups.iter().collect();
+    groups.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, row) in groups {
+        let mut r = String::new();
+        dump_row(ast, &mut r, row);
+        let _ = writeln!(s, "capability {name} ={};", &r[2..]);
     }
     if !open_lib.is_empty() {
         s.push_str("}\n");

@@ -63,6 +63,11 @@ pub fn compile_ast_to_c(
     Ok(c_text)
 }
 
+/// The program's JIT C, if it compiles and the JIT can run it.
+pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<Option<String>, String> {
+    compile_ast_for_exec(path, src, ast).map(|(_, j)| j)
+}
+
 fn compile_ast_for_exec(
     path: &Path,
     src: &str,
@@ -170,6 +175,9 @@ fn verify_roundtrip_and_compile_dump(
 ) -> Result<Option<ExecJob>, String> {
     let mut again = Ast::new();
     if !parse_program(path, dumped, &mut again, stdlib_dirs) || !again.diagnostics.is_empty() {
+        if std::env::var_os("HONK0_SHOW_DUMP").is_some() {
+            eprintln!("{dumped}");
+        }
         return Err(format!(
             "{}: the dump does not parse again:\n{}",
             path.display(),

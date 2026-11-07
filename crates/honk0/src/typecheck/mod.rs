@@ -42,6 +42,7 @@ pub mod exprs_num_binary;
 pub mod exprs_value;
 pub mod exprs_value_ref;
 pub mod flow_assign;
+mod flow_assign_render;
 pub mod flow_branch;
 pub mod flow_compound;
 pub mod flow_decl;
@@ -55,10 +56,14 @@ pub mod flow_prov;
 pub mod flow_scope;
 pub mod inline_helpers;
 pub mod inline_roots;
+mod kill_params;
 pub mod nodes_lit;
 pub mod nodes_ops;
 pub mod nodes_struct_lit;
+pub mod rights;
+mod rights_capture;
 pub mod roots_exemplars;
+pub mod shrink_msg;
 pub mod state;
 pub mod subst_types;
 pub mod types_inst;
@@ -362,6 +367,8 @@ impl<'a> TypeCheck<'a> {
             nodevals: HashMap::with_capacity(nodes_cap),
             vars: Vec::new(),
             localfns: Vec::new(),
+            inst_site: None,
+            rebuild_rhs: None,
             localfnsets: BTreeSet::new(),
             scopeserial: 0,
             declsites: Vec::new(),
@@ -397,6 +404,7 @@ impl<'a> TypeCheck<'a> {
             shrunkclass: None,
             shrunkclasstype: None,
             rebuilding: false,
+            shrink_by_path: false,
             cyclerounds: Vec::new(),
             retvalnode: None,
             namedresultuses: Vec::new(),
@@ -417,6 +425,7 @@ impl<'a> TypeCheck<'a> {
             litrecord: true,
             contextualfloats: HashSet::new(),
             threadedclasses: HashMap::new(),
+            read_refs: Default::default(),
             deferbodies: 0,
             defermentions: HashMap::new(),
             callorder: CallOrder::new(),
@@ -554,17 +563,20 @@ impl<'a> TypeCheck<'a> {
         let mainsf = self.ast.main_function();
         if mainsf.is_none() && !self.library && !(self.nomain && !self.ast.declares_main()) {
             let mut d = Diagnostic::default();
-            if let Some(sf) = self
+            // At the declaration of a namespaced main, if there is one.
+            if let Some(f) = self
                 .ast
                 .functions
                 .iter()
-                .find(|f| !f.is_nested && f.name == "main" && f.line.file_idx == 0)
+                .position(|f| !f.is_nested && f.name == "main" && f.line.file_idx == 0)
             {
-                d.file_idx = sf.line.file_idx;
-                d.line = sf.line.line;
-                d.col = sf.line.col;
+                let at = (self.ast.surface.program_at.get(&f).copied())
+                    .unwrap_or(self.ast.functions[f].line);
+                d.file_idx = at.file_idx;
+                d.line = at.line;
+                d.col = at.col;
             }
-            d.message = "program needs exactly one global fn main()".to_string();
+            d.message = "a program needs exactly one global program main".to_string();
             d.text = d.message.clone();
             self.ast.report(d);
             return;
@@ -575,9 +587,14 @@ impl<'a> TypeCheck<'a> {
             self.check_root(
                 |tc| {
                     let f = &tc.ast.functions[msf];
-                    if !f.params.is_empty() || f.has_rets || !f.generics.is_empty() {
+                    let i64_ret = f.rets.len() == 1
+                        && matches!(
+                            tc.ast.types[f.rets[0]].kind,
+                            TypeKind::PrimInt(IntStorage::I64)
+                        );
+                    if !f.params.is_empty() || (f.has_rets && !i64_ret) || !f.generics.is_empty() {
                         let l = f.line;
-                        tc.error_line(l, "fn main() takes no parameters and returns nothing");
+                        tc.error_line(l, "program main's result is () or i64 (language §11.3)");
                     }
                     let l = f.line;
                     let mainspec = tc.ast.new_fn_spec(msf);
@@ -644,6 +661,15 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
             }
         }
         if !grew {
+            // A temporary a const reference names keeps its value's type;
+            // the call materializes it (§9.2).
+            for &t in &ast.surface.temp_refs.clone() {
+                if let Some(et) = ast.nodes[t].expr_type
+                    && let TypeKind::Ref { sub, .. } = ast.types[et].kind
+                {
+                    ast.nodes[t].expr_type = Some(sub);
+                }
+            }
             return;
         }
         *ast = parsed.clone();

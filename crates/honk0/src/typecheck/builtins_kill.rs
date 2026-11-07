@@ -160,7 +160,7 @@ impl<'a> TypeCheck<'a> {
             let mut expr = tc.expr_str(node);
             if let Some(render_str) = render {
                 if expr.contains('\n') { expr = "its argument".to_string(); }
-                tc.error(at, format!("{shrink}{render_str} runs it in the middle of rendering {expr}, which may refer into {what}{sec}"));
+                tc.error_call(at, format!("{shrink}{render_str} runs it in the middle of rendering {expr}, which may refer into {what}{sec}"));
             }
             if let Some(ln) = loop_node {
                 if expr.contains('\n') {
@@ -525,6 +525,7 @@ impl<'a> TypeCheck<'a> {
         }
         let arrtype = self.shrunk_type(vd, bound);
         self.check_held_shrinks(c, op, vd, what, true, bound);
+        self.stored_behind_slot_params(c, (op, what), vd, arrtype);
         self.shrink_scan_vars(|tc, v| {
             if tc.ast.vardefs[v].ty.is_none() || (v == vd && (bound.is_some() || !arrtype.is_some_and(|at| tc.refs_beside_tail(at)))) {
                 return;
@@ -547,6 +548,7 @@ impl<'a> TypeCheck<'a> {
                 let ref_prov = tc.ast.vardefs[v].ref_prov.clone();
                 let via = !into && tc.holds_plain_ref(held) && tc.held_refs_may_point_into(Some(v), &ref_prov, t, vd, bound, true);
                 if (!into && !via) || !tc.used_after(v) {
+                    tc.stored_behind_param(c, (op, what), v, vd, t, arrtype);
                     tc.pathslive = saved_paths_live;
                     return;
                 }
@@ -558,10 +560,45 @@ impl<'a> TypeCheck<'a> {
                     } else {
                         "what it refers to may hold a reference or slice into it"
                     };
-                    tc.error(c, format!("cannot {op} {what} while {} is still used: {msg} (§5.1)", tc.ast.vardefs[v].name));
+                    let vname = tc.holder_field_path(v, what);
+                    // A store this function made there is named as such.
+                    if tc.ast.vardefs[v].is_param
+                        && matches!(tc.ast.types[t].kind, TypeKind::Ref { .. })
+                        && let Some(cr) = tc.ref_root_of(v)
+                    {
+                        let mut wl = Line::default();
+                        if tc.holder_may_point_into((cr, vd), arrtype, 0, Some(&mut wl), None, None)
+                            && wl.line > 0
+                        {
+                            let where_str = tc.where_line(wl);
+                            tc.error(c, format!("cannot {op} {what} while {vname} is still used: a reference into it was stored there at {where_str} (§5.1)"));
+                        }
+                    }
+                    if let Some((call, callee)) = tc.member_call_outside(v) {
+                        let at = tc.callee_name_at(call);
+                        tc.error_line(at, format!("cannot call {callee}: it shrinks {what} while {vname} is still used: {msg} (§9.6)"));
+                    }
+                    tc.error(c, format!("cannot {op} {what} while {vname} is still used: {msg} (§5.1)"));
                 }
             } else {
-                if !tc.holds_plain_ref(t) {
+                // Another parameter holding references is disjoint from the
+                // function's `excl` parameter's target; the call judges it (§9.6).
+                // Stores this function's own body made into the holder.
+                let own_store = tc.cur_real_frame().sf.is_none_or(|sf| {
+                    let (lo, hi) = (tc.ast.functions[sf].line, tc.ast.functions[sf].end);
+                    tc.storeevents.iter().any(|e| {
+                        (e.container == Some(v) || e.root == Some(vd) || e.src == Some(vd))
+                            && e.at.file_idx == lo.file_idx
+                            && (lo.line, lo.col) <= (e.at.line, e.at.col)
+                            && (e.at.line, e.at.col) <= (hi.line, hi.col)
+                    })
+                });
+                // (So is a variable the function captures.)
+                let outside = tc.ast.vardefs[v].is_param
+                    || tc.frames.last().is_some_and(|f| {
+                        f.sf.is_some() && tc.depth(Some(v)) <= f.scopebase as i32
+                    });
+                if !tc.holds_plain_ref(t) || (outside && !own_store && tc.excl_param_class(vd)) {
                     tc.pathslive = saved_paths_live;
                     return;
                 }
@@ -593,10 +630,21 @@ impl<'a> TypeCheck<'a> {
                 if tc.carried_event(hit) {
                     tc.error(c, format!("cannot {op} {what} while {} is in scope: {stored} is stored there at {where_str}, which the next iteration reaches (§5.1)", tc.ast.vardefs[v].name));
                 }
-                tc.error(c, format!("cannot {op} {what} while {} is still used: {stored} was stored there at {where_str} (§5.1)", tc.ast.vardefs[v].name));
+                tc.rhs_names_holder(v);
+                if let Some((call, _)) = tc.member_call_outside(v) {
+                    let (at, written) = (tc.callee_name_at(call), tc.callee_written(call));
+                    let vn = tc.ast.vardefs[v].name.clone();
+                    tc.error_line(at, format!("cannot call {written}: it shrinks {what} while {vn} is still used: {stored} was stored there at {where_str} (§9.6)"));
+                }
+                tc.error_call(c, format!("cannot {op} {what} while {} is still used: {stored} was stored there at {where_str} (§5.1)", tc.ast.vardefs[v].name));
             }
             let why = if tc.ast.vardefs[v].ref_prov.roots.exact() { String::new() } else { tc.read_back_why(&tc.ast.vardefs[v].ref_prov.roots) };
             let why_suffix = if why.is_empty() { String::new() } else { format!("; {why}") };
+            if let Some((call, callee)) = tc.member_call_outside(v) {
+                let vn = tc.ast.vardefs[v].name.clone();
+                let at = tc.callee_name_at(call);
+                tc.error_line(at, format!("cannot call {callee}: it shrinks {what} while {vn} is still used, and {vn} may refer into {what} (§9.6)"));
+            }
             tc.error(c, format!("cannot {op} {what} while {} is still used: it may hold a reference or slice into it{why_suffix} (§5.1)", tc.ast.vardefs[v].name));
         });
         if viaclass {

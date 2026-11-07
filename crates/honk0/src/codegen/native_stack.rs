@@ -1,0 +1,113 @@
+//! The native call stack (language §9.3, §10.4, §11.3): the Check::stack a
+//! call into a recursive cycle performs, and the stack a program with
+//! `stack(n)` runs on.
+
+use crate::ast::*;
+use crate::token::TType;
+
+use super::state::*;
+
+/// A program's `stack(n)` budget when it is a constant expression of
+/// integers.
+fn budget_value(ast: &Ast, n: NodeId) -> Option<i64> {
+    match &ast.nodes[n].kind {
+        NodeKind::IntLit { val, .. } => Some(*val),
+        NodeKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (budget_value(ast, *lhs)?, budget_value(ast, *rhs)?);
+            match op {
+                TType::Plus => a.checked_add(b),
+                TType::Minus => a.checked_sub(b),
+                TType::Mul => a.checked_mul(b),
+                TType::Div => a.checked_div(b),
+                TType::Shl => u32::try_from(b).ok().and_then(|s| a.checked_shl(s)),
+                TType::BitOr => Some(a | b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+impl CodeGen<'_> {
+    /// Whether a call from the function being emitted to `callee` re-enters
+    /// the recursive cycle both belong to.
+    pub fn enters_own_cycle(&self, callee: FnSpecId) -> bool {
+        let Some(cur) = self.curspec else {
+            return false;
+        };
+        let head = |mut s: FnSpecId| {
+            while let Some(link) = self.ast.fnspecs[s].cycle_link {
+                s = link;
+            }
+            s
+        };
+        self.ast.fnspecs[cur].in_cycle
+            && self.ast.fnspecs[callee].in_cycle
+            && head(callee) == head(cur)
+    }
+
+    /// Check::stack before a call that re-enters its own cycle (§9.3).
+    pub fn cycle_stack_check(&mut self, callee: FnSpecId) {
+        if self.enters_own_cycle(callee) {
+            self.l("gs_stack_check();");
+        }
+    }
+
+    /// The `stack(n)` budget of the program `sp` is, when it has one.
+    pub fn program_budget(&self, sp: FnSpecId) -> Option<i64> {
+        let sf = self.ast.fnspecs[sp].sf;
+        let node = (*self.ast.surface.programs.get(&sf)?)?;
+        let sf = &self.ast.functions[sf];
+        (!(sf.name == "main" && sf.ns.is_empty()))
+            .then(|| budget_value(self.ast, node))
+            .flatten()
+    }
+
+    /// The C function `name`, a program with a budget, as a wrapper running
+    /// `name_stk` (its body, `ret name_stk(params)`) on a stack of its own.
+    pub fn budget_wrapper(&self, name: &str, ret: &str, params: &str, budget: i64) -> String {
+        let args: Vec<(String, String)> = if params == "void" {
+            Vec::new()
+        } else {
+            params
+                .split(", ")
+                .map(|p| {
+                    let end = p.trim_end();
+                    let at = end
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .map_or(0, |i| i + 1);
+                    (end[at..].to_string(), p.to_string())
+                })
+                .collect()
+        };
+        let mut fields: String = args
+            .iter()
+            .map(|(_, decl)| format!("    {decl};\n"))
+            .collect();
+        let void = ret == "void";
+        if !void {
+            fields.push_str(&format!("    {ret} gs_ret;\n"));
+        } else if args.is_empty() {
+            fields.push_str("    char gs_none;\n");
+        }
+        let names: Vec<String> = args.iter().map(|(n, _)| format!("f->{n}")).collect();
+        let call = format!("{name}_stk({})", names.join(", "));
+        let run = if void {
+            format!("{call};")
+        } else {
+            format!("f->gs_ret = {call};")
+        };
+        let sets: String = args
+            .iter()
+            .map(|(n, _)| format!("    gs_f.{n} = {n};\n"))
+            .collect();
+        let back = if void {
+            ""
+        } else {
+            "    return gs_f.gs_ret;\n"
+        };
+        format!(
+            "typedef struct {{\n{fields}}} {name}_frame;\n\nstatic void {name}_thunk(void *gs_v) {{\n    {name}_frame *f = ({name}_frame *)gs_v;\n    {run}\n}}\n\nstatic {ret} {name}({params}) {{\n    {name}_frame gs_f;\n    memset(&gs_f, 0, sizeof gs_f);\n{sets}    gs_on_stack({budget}, {name}_thunk, &gs_f);\n{back}}}\n\n"
+        )
+    }
+}

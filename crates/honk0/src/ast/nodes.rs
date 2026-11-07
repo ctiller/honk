@@ -35,6 +35,8 @@ pub struct Pattern {
     pub items: Vec<PatItem>,
     pub by_ref: bool,
     pub binder: String,
+    pub at: Line,
+    pub binder_at: Line,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +89,7 @@ pub struct FieldInit {
     pub from_default: bool,
     pub expansion_binding: usize,
     pub accessor_owner: Option<TypeId>,
+    pub name_at: Option<Line>,
 }
 
 impl FieldInit {
@@ -97,6 +100,7 @@ impl FieldInit {
             from_default: false,
             expansion_binding: 0,
             accessor_owner: None,
+            name_at: None,
         }
     }
 }
@@ -245,6 +249,7 @@ pub enum NodeKind {
     ConstFor {
         names: Vec<String>,
         source: ExpansionSource,
+        source_at: Line,
         constants: Vec<NodeId>,
         types: Vec<TypeId>,
         inits: Vec<FieldInit>,
@@ -320,6 +325,8 @@ pub enum NodeKind {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub kind: NodeKind,
+    /// Lent `excl e` (language §9.6): where the keyword is.
+    pub excl_at: Option<Line>,
     pub line: Line,
     pub end: Line,
     pub expr_type: Option<TypeId>,
@@ -376,6 +383,7 @@ pub struct Node {
 impl Node {
     pub fn new(kind: NodeKind, line: Line) -> Self {
         Self {
+            excl_at: None,
             kind,
             line,
             end: line,

@@ -77,7 +77,11 @@ impl<'a> TypeCheck<'a> {
             } else {
                 entry.clone()
             };
-            let changed = lp.changed || !self.same_flow(&next, head);
+            // A first pass that stored into a slice or excl parameter's
+            // storage runs once more: the next iteration may read it back,
+            // and that storage is live until the function returns (§5.1).
+            let stored = passes == 1 && self.stored_behind_view_or_excl_param(lp.eventbase);
+            let changed = lp.changed || !self.same_flow(&next, head) || stored;
             *head = next;
             if changed {
                 continue;
@@ -395,6 +399,14 @@ impl<'a> TypeCheck<'a> {
                         || (akind == ArrayKind::Limited && size_expr.is_some()))
                 {
                     len = self.array_size(t);
+                } else if let TypeKind::Array {
+                    len_storage: Some(ls),
+                    ..
+                } = self.ast.types[t].kind
+                    && ls != IntStorage::Varint
+                {
+                    // A declared length type bounds the count (§13.2).
+                    len = len.min(int_range(ls).1.saturating_add(1));
                 }
                 let it_is = match self.ast.types[it].kind {
                     TypeKind::PrimInt(is) => is,
@@ -535,5 +547,25 @@ impl<'a> TypeCheck<'a> {
 
     pub fn jump_leaves_defer(&mut self, at: NodeId, what: &str) -> ! {
         self.error(at, format!("{what} cannot leave a defer body (§6.6)"));
+    }
+
+    fn stored_behind_view_or_excl_param(&self, base: usize) -> bool {
+        let Some(spec) = self.cur_real_frame().spec else {
+            return false;
+        };
+        let behind: Vec<VarDefId> = self.ast.fnspecs[spec]
+            .params
+            .iter()
+            .filter(|&&p| {
+                self.ast.vardefs[p].ty.is_some_and(|t| {
+                    matches!(self.ast.types[t].kind, TypeKind::Slice { .. })
+                        || self.ast.types[t].excl
+                })
+            })
+            .filter_map(|&p| self.ref_root_of(p))
+            .collect();
+        self.storeevents[base.min(self.storeevents.len())..]
+            .iter()
+            .any(|e| e.container.is_some_and(|c| behind.contains(&c)))
     }
 }

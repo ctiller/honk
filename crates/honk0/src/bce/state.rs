@@ -319,6 +319,13 @@ pub struct Bce<'a> {
     pub own_vars: BTreeSet<VarDefId>,
     pub class_params: BTreeMap<VarDefId, Vec<i32>>,
     pub own_classes: BTreeSet<VarDefId>,
+    /// For each inlined call, the class roots of the callee's reference
+    /// parameters and the variables its body declares: what the callee was
+    /// handed cannot be one of those.
+    /// Where an inlined call's reference parameter, never reassigned, points
+    /// as a write target: where its argument does.
+    pub alias_ult: BTreeMap<VarDefId, (UltKind, Option<VarDefId>)>,
+    pub inl_locals: Vec<(Vec<VarDefId>, BTreeSet<VarDefId>)>,
     pub callees: BTreeMap<FnSpecId, Vec<FnSpecId>>,
     pub nsites: BTreeMap<FnSpecId, i32>,
     pub opaque_sites: BTreeSet<FnSpecId>,
@@ -387,6 +394,8 @@ impl<'a> Bce<'a> {
             own_vars: BTreeSet::new(),
             class_params: BTreeMap::new(),
             own_classes: BTreeSet::new(),
+            inl_locals: Vec::new(),
+            alias_ult: BTreeMap::new(),
             callees: BTreeMap::new(),
             nsites: BTreeMap::new(),
             opaque_sites: BTreeSet::new(),

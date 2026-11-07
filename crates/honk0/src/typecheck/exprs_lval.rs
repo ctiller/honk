@@ -4,6 +4,17 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn check_lvalue(&mut self, n: NodeId) -> LVal {
+        // An `excl` lend named as a place, as a branch is at a reference
+        // destination, lends it all the same (§9.6); a call judges its own.
+        if let Some(at) = self.ast.nodes[n].excl_at {
+            let an_arg = self.cur.nodepath.iter().any(|e| {
+                matches!(&self.ast.nodes[e.node].kind, NodeKind::Call { args, .. }
+                    if args.iter().any(|&a| a == n || self.lent(a) == n))
+            });
+            if !an_arg {
+                self.excl_lend_conflicts(n, at);
+            }
+        }
         let saved_dst = std::mem::take(&mut self.curdst);
         let pushed = self.descend(n);
         let lv = match self.ast.nodes[n].kind.clone() {
@@ -74,6 +85,7 @@ impl<'a> TypeCheck<'a> {
                     n,
                     self.ast.nodes[n].accessor_owner,
                     lv.ty.unwrap(),
+                    None,
                     None,
                 );
                 self.resolve_member_lvalue(&mut lv, n);
@@ -219,6 +231,22 @@ impl<'a> TypeCheck<'a> {
         if self.failedglobals.contains(&vd) {
             self.abandon();
         }
+        // A global array's length is fixed by its type (§3.3): reading it is
+        // no use of the value, unless that size is itself still being found.
+        let len_of = self.ast.nodes.iter().any(
+            |m| matches!(&m.kind, NodeKind::Dot { obj, name: f, .. } if *obj == at && f == "len"),
+        );
+        if len_of
+            && self.ast.vardefs[vd].is_global
+            && let Some(t) = self.ast.vardefs[vd].ty
+            && let TypeKind::Array { size, .. } = self.ast.types[t].kind
+        {
+            if size >= 0 {
+                return;
+            }
+            let name = self.ast.vardefs[vd].name.clone();
+            self.error(at, format!("cycle among sizes: {name}.len (§3.3)"));
+        }
         let name = &self.ast.vardefs[vd].name;
         let order = if self.ast.vardefs[vd].is_global {
             let where_str = self.where_line(self.ast.vardefs[vd].line);
@@ -298,7 +326,13 @@ impl<'a> TypeCheck<'a> {
         lv.prov.fresh_view = false;
         lv.prov.reached = None;
         lv.intemp = false;
-        lv.prov.writable = if lv.isslot {
+        // A `const (T[:])&` is read-only as a slot, but the slice it leads
+        // to keeps that slot's writability: `const` is shallow (§9.5).
+        let shallow = matches!(self.ast.types[ty].kind, TypeKind::Ref { sub, .. }
+            if matches!(self.ast.types[sub].kind, TypeKind::Slice { .. }) && !self.ast.types[sub].cq);
+        lv.prov.writable = if shallow {
+            lv.prov.writable
+        } else if lv.isslot {
             self.slot_load_writable(ty, lv.prov.writable)
         } else {
             lv.prov.writable && !self.ast.types[ty].cq

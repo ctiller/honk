@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::builtins::BuiltinKind;
+use crate::diag::Line;
 use crate::token::ArrayKind;
 
 use super::state::*;
@@ -15,6 +16,7 @@ impl<'a> TypeCheck<'a> {
         owner: Option<TypeId>,
         t: TypeId,
         lit: Option<NodeId>,
+        name_at: Option<Line>,
     ) {
         let owner = match owner {
             Some(o) => o,
@@ -56,10 +58,11 @@ impl<'a> TypeCheck<'a> {
         if !owned {
             let ostr = self.type_str(owner);
             let tstr = self.type_str(t);
-            self.error(
-                at,
-                format!("const for accessor belongs to {ostr}, not {tstr}"),
-            );
+            let msg = format!("const for accessor belongs to {ostr}, not {tstr}");
+            match name_at {
+                Some(l) => self.error_line(l, msg),
+                None => self.error(at, msg),
+            }
         }
     }
 

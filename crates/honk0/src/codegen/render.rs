@@ -63,6 +63,9 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn render_lit(&mut self, out: &mut Loc, text: &str) {
+        // A type specialized for an instance renders as its declaration
+        // does, the instance left out (language §3.7).
+        let text = &strip_instance(text);
         let (top, raw, len) = (
             self.top(&out.stk),
             self.str_raw(text.as_bytes()),
@@ -402,6 +405,10 @@ impl<'a> CodeGen<'a> {
         } else {
             self.push_arg(&mut args, pt, pool, &arg);
         }
+        // A nested overload (a handler-bound copy) takes its captures.
+        for &fv in &ki.freevars {
+            self.emit_fv_arg(fv, &mut args);
+        }
         args.extend(ki.needssp.then(|| self.sp_top()));
         args.extend(ki.located.then(|| self.caller_loc(ln)));
         self.l(format!("{}({});", ki.cname, args.join(", ")));
@@ -671,4 +678,20 @@ impl<'a> CodeGen<'a> {
             self.nrvo.insert(cd, nd);
         }
     }
+}
+
+/// `PN__i0` as `PN`.
+fn strip_instance(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("__i") {
+        let digits = rest[i + 3..].bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(&rest[..i]);
+        if digits == 0 {
+            out.push_str("__i");
+        }
+        rest = &rest[i + 3 + digits..];
+    }
+    out.push_str(rest);
+    out
 }

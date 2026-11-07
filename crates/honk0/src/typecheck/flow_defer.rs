@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::ast::*;
 use crate::clone::walk::{named_result_of, run_children};
 
@@ -110,9 +108,6 @@ impl<'a> TypeCheck<'a> {
             return;
         }
 
-        let mut callees: HashMap<FnSpecId, Vec<FnSpecId>> = HashMap::new();
-        let mut rfvia: HashMap<FnSpecId, FnSpecId> = HashMap::new();
-
         fn add(to: &mut Vec<FnSpecId>, k: Option<FnSpecId>) {
             if let Some(spec) = k
                 && !to.contains(&spec)
@@ -133,35 +128,6 @@ impl<'a> TypeCheck<'a> {
                 }
             }
             run_children(ast, n, |ch| collect(ast, ch, to));
-        }
-
-        for sp in 0..self.ast.fnspecs.len() {
-            let Some(body) = self.ast.fnspecs[sp].body else {
-                continue;
-            };
-            let mut to = Vec::new();
-            collect(self.ast, body, &mut to);
-            callees.insert(sp, to);
-            if !self.ast.fnspecs[sp].needs.is_empty() {
-                rfvia.insert(sp, sp);
-            }
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (&sp, ks) in &callees {
-                if rfvia.contains_key(&sp) {
-                    continue;
-                }
-                for &k in ks {
-                    if rfvia.contains_key(&k) {
-                        rfvia.insert(sp, k);
-                        changed = true;
-                        break;
-                    }
-                }
-            }
         }
 
         for &sp in &withdefers {
@@ -194,27 +160,6 @@ impl<'a> TypeCheck<'a> {
                 self.check_item(|tc| {
                     let mut ks = Vec::new();
                     collect(tc.ast, defer_body, &mut ks);
-                    for &k in &ks {
-                        if !rfvia.contains_key(&k) {
-                            continue;
-                        }
-                        let mut chain = String::new();
-                        let mut s = k;
-                        while rfvia[&s] != s {
-                            let next = rfvia[&s];
-                            let qname = &tc.ast.functions[tc.ast.fnspecs[next].sf].qname;
-                            chain.push_str(&format!(" calls {qname}, which"));
-                            s = next;
-                        }
-                        let k_qname = &tc.ast.functions[tc.ast.fnspecs[k].sf].qname;
-                        tc.error(
-                            d,
-                            format!(
-                                "defer body calls {k_qname}, which{chain} uses a long-distance return (a `return ... from` site, a frame one passes through, or a catch, §7.9): a defer body runs while such a return may be in flight (§6.6)"
-                            ),
-                        );
-                    }
-
                     let sp_qname = tc.ast.functions[sf].qname.clone();
                     let why = |tc: &Self, v: VarDefId| -> String {
                         let v_name = &tc.ast.vardefs[v].name;

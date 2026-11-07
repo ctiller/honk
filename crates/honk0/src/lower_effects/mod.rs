@@ -2,18 +2,41 @@
 //! bounded, handlers bound statically, and the default handlers installed.
 
 mod bounds;
+mod catch;
 mod checks;
 mod defaults;
+mod excl_touch;
+mod exits;
+mod freeze;
 mod handlers;
+mod index_pools;
 mod lower;
+mod receiver;
+mod receiver_return;
 mod rows;
+mod surface_checks;
 
 pub use checks::*;
+pub use lower::retarget_returns;
+pub use rows::{effect_qname, named_handler};
 
-use crate::ast::{Ast, NodeKind};
+use crate::ast::{Ast, NodeKind, split_name};
 
 pub fn lower_effects(ast: &mut Ast) {
-    if check_continuation_multi_shot(ast) {
+    if print_without_os(ast) || surface_checks::check_surface(ast) || freeze::check_freezing(ast) {
+        return;
+    }
+    crate::ast::surface::note_abort_statements(ast);
+    receiver::copy_receivers(ast);
+    note_bare_rows(ast);
+    crate::instances::lower_instances(ast);
+    crate::ast::surface::lower_atomics(ast);
+    crate::ast::programs::lower_programs(ast);
+    crate::ast::programs::lower_unit_inits(ast);
+    crate::ast::surface::expand_groups(ast);
+    exits::lower_become(ast);
+    catch::lower_catches(ast);
+    if check_continuation_multi_shot(ast) || checks::check_excl_results(ast) {
         return;
     }
     let mut rows = rows::Rows::new(ast);
@@ -70,5 +93,54 @@ fn dump_main_row(ast: &Ast, rows: &rows::Rows) {
         let row = rows.row_of(&[f]);
         let names: Vec<&str> = row.keys().map(String::as_str).collect();
         eprintln!("ENTRY_ROW {}: {}", ast.functions[f].name, names.join(","));
+    }
+}
+
+/// `print` is os's (effects §3.5): without os, and with no function of the
+/// program's own by that name, a call of it names nothing.
+fn print_without_os(ast: &mut Ast) -> bool {
+    if ast
+        .find_ns("")
+        .is_some_and(|t| t.effect_map.contains_key("Stdio") || t.function_map.contains_key("print"))
+    {
+        return false;
+    }
+    let at = (0..ast.nodes.len()).find(|&n| {
+        matches!(&ast.nodes[n].kind, NodeKind::Call { callee, .. }
+            if matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "print" && ns.is_empty()))
+    });
+    let Some(n) = at else {
+        return false;
+    };
+    let l = ast.nodes[n].line;
+    ast.report(crate::diag::Diagnostic::new(
+        l.file_idx,
+        l.line,
+        l.col,
+        "unknown function: print".to_string(),
+    ));
+    true
+}
+
+/// Records the capabilities each function's row names bare (effects §3.7),
+/// which diagnostics about the storage it reaches use.
+fn note_bare_rows(ast: &mut Ast) {
+    for f in 0..ast.functions.len() {
+        let sf = &ast.functions[f];
+        let bare: Vec<String> = sf
+            .effects
+            .iter()
+            .filter(|e| !sf.generics.iter().any(|g| g.name == e.name))
+            .filter(|e| {
+                let (leaf, q_ns, _) = split_name(&e.name, &e.ns);
+                ast.find_ns(q_ns)
+                    .is_some_and(|t| t.effect_map.contains_key(leaf))
+            })
+            .map(|e| split_name(&e.name, &e.ns).0.to_string())
+            .collect();
+        if !bare.is_empty() {
+            let name = sf.name.clone();
+            ast.surface.bare_rows.entry(name).or_default().extend(bare);
+        }
     }
 }

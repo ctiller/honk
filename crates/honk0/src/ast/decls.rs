@@ -8,6 +8,8 @@ use crate::diag::Line;
 pub struct GenericParam {
     pub name: String,
     pub bound: Option<TypeId>,
+    /// `<T = ()>` (language §7.1).
+    pub default: Option<TypeId>,
     pub line: Line,
 }
 
@@ -60,6 +62,8 @@ pub struct SStruct {
     pub unknown: bool,
     pub insts: Vec<StructInstId>,
     pub line: Line,
+    /// Where its name is written.
+    pub name_at: Line,
     pub end: Line,
     pub doc: String,
 }
@@ -95,6 +99,9 @@ pub struct SAlias {
     pub name: String,
     pub ns: String,
     pub qname: String,
+    /// Only an instance's (`type Id<G: Pool> = u32 in G.nodes;`), which
+    /// honk0 specializes away before typechecking.
+    pub generics: Vec<GenericParam>,
     pub ty: TypeId,
     pub line: Line,
     pub end: Line,
@@ -124,6 +131,15 @@ pub struct EffectMember {
     pub rets: Vec<TypeId>,
     pub contracts: Vec<Contract>,
     pub line: Line,
+    /// An `effect` member (a control body handles it), not a `fn` one.
+    pub is_effect: bool,
+    /// `excl` (Some(empty)) or `excl(p, ...)` (effects §3.7).
+    pub excl: Option<Vec<String>>,
+    /// The default body (effects §3.6).
+    pub default: Option<NodeId>,
+    /// Declared `verified(checkfree)`: every handler's body for it is
+    /// checkfree, and a call of it is a checkfree callee (proofs §4.1).
+    pub checkfree: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +161,7 @@ pub struct HandlerMember {
     pub params: Vec<Param>,
     pub body: NodeId,
     pub line: Line,
+    pub is_effect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -433,5 +450,15 @@ impl<'a> IntoIterator for &'a mut FnSpecVec {
     type IntoIter = std::slice::IterMut<'a, FnSpec>;
     fn into_iter(self) -> Self::IntoIter {
         self.specs.iter_mut()
+    }
+}
+
+pub fn split_name<'a>(name: &'a str, usens: &'a str) -> (&'a str, &'a str, bool) {
+    if let Some(rest) = name.strip_prefix("::") {
+        (rest, "", true)
+    } else if let Some(pos) = name.rfind("::") {
+        (&name[pos + 2..], &name[..pos], true)
+    } else {
+        (name, usens, false)
     }
 }

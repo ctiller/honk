@@ -125,6 +125,9 @@ impl<'a> Bce<'a> {
                 return true;
             }
             let r = &self.places[recvpid as usize];
+            if let Some(hit) = self.excl_write_hits(r, p) {
+                return hit;
+            }
             (r.ult_kind, r.ult_v)
         } else {
             (tk, tu)
@@ -349,7 +352,7 @@ impl<'a> Bce<'a> {
         let mut cur = n;
         loop {
             if let Some(vd) = self.ast.nodes[cur].vdef {
-                return self.ult_of(Some(vd), slot && cur == n);
+                return self.ult_of_w(Some(vd), slot && cur == n);
             }
             let obj = match self.ast.nodes[cur].kind {
                 NodeKind::Dot { obj, .. } | NodeKind::Index { obj, .. } => obj,
@@ -532,7 +535,7 @@ impl<'a> Bce<'a> {
 
     pub fn arg_slot(&self, a: NodeId, lv: NodeId) -> (UltKind, Option<VarDefId>) {
         if let Some(vd) = self.ast.nodes[lv].vdef {
-            return self.ult_of(Some(vd), true);
+            return self.ult_of_w(Some(vd), true);
         }
         if lv != a
             && self.ast.nodes[lv]
@@ -656,7 +659,7 @@ impl<'a> Bce<'a> {
             {
                 return;
             }
-            let (k, u) = self.ult_of(Some(v), false);
+            let (k, u) = self.ult_of_w(Some(v), false);
             if k == UltKind::Static {
                 return;
             }

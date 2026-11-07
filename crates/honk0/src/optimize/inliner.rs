@@ -99,6 +99,7 @@ impl Inliner {
                         from_default: fi.from_default,
                         expansion_binding: fi.expansion_binding,
                         accessor_owner: fi.accessor_owner,
+                        name_at: fi.name_at,
                     })
                     .collect();
                 let c = opt.ast.new_node(
@@ -316,6 +317,8 @@ impl Inliner {
                                 items,
                                 by_ref: p.by_ref,
                                 binder: p.binder,
+                                at: p.at,
+                                binder_at: p.binder_at,
                             }
                         });
                         let binder = self.remap_opt(opt, arm.binder);
@@ -483,6 +486,24 @@ impl<'a> Optimizer<'a> {
             return None;
         }
         let k_sf = self.ast.fnspecs[k_spec_id].sf;
+        // A checkfree body is judged on its own, not with the arguments of
+        // a call from code that is not checkfree (proofs §4.1).
+        let into_checkfree = self
+            .cur_spec
+            .is_some_and(|c| self.ast.functions[self.ast.fnspecs[c].sf].checkfree);
+        if self.ast.functions[k_sf].checkfree && !into_checkfree {
+            return None;
+        }
+        // A program with a `stack(n)` budget runs on a stack of its own.
+        if self
+            .ast
+            .surface
+            .programs
+            .get(&k_sf)
+            .is_some_and(Option::is_some)
+        {
+            return None;
+        }
         let k_uses = self.ast.fnspecs[k_spec_id].uses;
 
         let info = self
@@ -520,7 +541,12 @@ impl<'a> Optimizer<'a> {
         }
         let arg_nodes = self.ast.value_arg_nodes(c);
         let k_params = self.ast.fnspecs[k_spec_id].params.clone();
-        if arg_nodes.len() != k_params.len() {
+        // (A temporary a const reference names is materialized at the call.)
+        if arg_nodes.len() != k_params.len()
+            || arg_nodes
+                .iter()
+                .any(|a| self.ast.surface.temp_refs.contains(a))
+        {
             return None;
         }
         if !small && self.defer_once && self.branch_depth > 0 && self.loop_depth == 0 {

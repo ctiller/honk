@@ -478,10 +478,8 @@ impl<'a> TypeCheck<'a> {
                         && !self.ast.fnspecs[spec].rets.is_empty()
                     {
                         let sf_name = &self.ast.functions[sf].name;
-                        self.error(
-                            tail_node,
-                            format!("function {sf_name} must return value(s)"),
-                        );
+                        let at = self.ast.functions[sf].name_at;
+                        self.error_line(at, format!("function {sf_name} must return value(s)"));
                     }
                 } else {
                     let expected = if self.ast.fnspecs[spec].rets_known
@@ -529,9 +527,11 @@ impl<'a> TypeCheck<'a> {
                             if self.ast.fnspecs[spec].rets_known
                                 && !self.ast.fnspecs[spec].rets.is_empty()
                             {
+                                // At the tail that yields nothing.
                                 let sf_name = &self.ast.functions[sf].name;
-                                self.error(
-                                    tail_node,
+                                let at = self.ast.nodes[tail_node].line;
+                                self.error_line(
+                                    at,
                                     format!("function {sf_name} must return value(s)"),
                                 );
                             }
@@ -587,9 +587,9 @@ impl<'a> TypeCheck<'a> {
             self.note_exit(fi, None);
             if self.ast.fnspecs[spec].rets_known && !self.ast.fnspecs[spec].rets.is_empty() {
                 let sf_name = &self.ast.functions[sf].name;
-                let body_id = self.ast.functions[sf].body.unwrap();
-                self.error(
-                    body_id,
+                let at = self.ast.functions[sf].name_at;
+                self.error_line(
+                    at,
                     format!("function {sf_name} can fall off the end without returning value(s)"),
                 );
             }

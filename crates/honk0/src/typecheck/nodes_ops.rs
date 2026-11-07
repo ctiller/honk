@@ -19,9 +19,8 @@ impl<'a> TypeCheck<'a> {
         let v = self.operand(child);
         if op == TType::Not {
             let t = self.load_type(v.ty.unwrap());
-            if !matches!(self.ast.types[t].kind, TypeKind::PrimBool)
-                && !is_optional(&self.ast.types[t])
-            {
+            // `!` requires bool (§6.1); an optional is narrowed by `== null`.
+            if !matches!(self.ast.types[t].kind, TypeKind::PrimBool) {
                 let msg = format!("! requires bool, got {}", self.type_str(t));
                 self.error(n, msg);
             }
@@ -110,7 +109,7 @@ impl<'a> TypeCheck<'a> {
             ov.prov.reached = Some(self.load_type(t));
         }
         let accessor_owner = self.ast.nodes[n].accessor_owner;
-        self.check_accessor_owner(n, accessor_owner, t, None);
+        self.check_accessor_owner(n, accessor_owner, t, None, None);
 
         if let Some(bd) = lookup_builtin(&name)
             && (bd.flags & BF_PROPERTY) != 0

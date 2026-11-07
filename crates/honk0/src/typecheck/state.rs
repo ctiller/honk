@@ -498,6 +498,11 @@ pub struct TypeCheck<'a> {
     pub nodevals: HashMap<NodeId, Val>,
     pub vars: Vec<VarDefId>,
     pub localfns: Vec<(usize, FnId)>,
+    /// Where the generic enum being instantiated is written, if known.
+    pub inst_site: Option<Line>,
+    /// While a whole assignment's shrink is judged: its right-hand side and
+    /// left-hand side.
+    pub rebuild_rhs: Option<(NodeId, NodeId)>,
     pub localfnsets: BTreeSet<Vec<FnId>>,
     pub scopeserial: i32,
     pub declsites: Vec<DeclSite>,
@@ -533,6 +538,7 @@ pub struct TypeCheck<'a> {
     pub shrunkclass: Option<VarDefId>,
     pub shrunkclasstype: Option<TypeId>,
     pub rebuilding: bool,
+    pub shrink_by_path: bool,
     pub cyclerounds: Vec<CycleRound>,
     pub retvalnode: Option<NodeId>,
     pub namedresultuses: Vec<NamedResultUse>,
@@ -553,6 +559,8 @@ pub struct TypeCheck<'a> {
     pub litrecord: bool,
     pub contextualfloats: HashSet<NodeId>,
     pub threadedclasses: HashMap<VarDefId, ThreadedClass>,
+    /// Implicit `&`s made for destinations that only read.
+    pub read_refs: std::collections::HashSet<NodeId>,
     pub deferbodies: i32,
     pub defermentions: HashMap<NodeId, Vec<VarDefId>>,
     pub callorder: CallOrder,

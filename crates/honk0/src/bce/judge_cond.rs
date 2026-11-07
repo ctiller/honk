@@ -50,7 +50,8 @@ impl<'a> Bce<'a> {
             self.record_line(line, ok);
             if !ok {
                 let why = self.why_index_kept(idx, Some(obj), it, lent, -1, None);
-                self.kept_in_checkfree(line, &why);
+                let what = self.expr_text(ix);
+                self.kept_in_checkfree_at(line, &why, Some(&what));
             }
         }
         self.checked_facts(it, lent, -1);
@@ -244,11 +245,17 @@ impl<'a> Bce<'a> {
 
     pub fn type_name(&self, t: TypeId) -> String {
         let mut s = String::new();
-        crate::dump::dump_type(self.ast, t, &mut s, 0);
+        crate::dump::dump_type(self.ast, t, &mut s, usize::MAX);
         s
     }
 
     pub fn kept_in_checkfree(&mut self, l: Line, why: &str) {
+        self.kept_in_checkfree_at(l, why, None);
+    }
+
+    /// `kept_in_checkfree`, knowing the expression whose check is kept: a
+    /// handler's body for a checkfree member names it (effects §3.1).
+    pub fn kept_in_checkfree_at(&mut self, l: Line, why: &str, what: Option<&str>) {
         let mut chosen: Option<&Span> = None;
         for sp in &self.checkfree_spans {
             if sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi {
@@ -268,7 +275,11 @@ impl<'a> Bce<'a> {
             return;
         };
         let qname = &self.ast.functions[sp.sf].qname;
-        let msg = format!("verified(checkfree) fn {qname} keeps a bounds check: {why}");
+        let msg = match (self.ast.surface.checkfree_bodies.get(qname), what) {
+            (Some(body), Some(what)) => format!("{body} keeps a bounds check: {what}: {why}"),
+            (Some(body), None) => format!("{body} keeps a bounds check: {why}"),
+            (None, _) => format!("verified(checkfree) fn {qname} keeps a bounds check: {why}"),
+        };
         for f in &self.checkfree_fails {
             if f.line.file_idx == l.file_idx && f.line.line == l.line && f.why == msg {
                 return;
@@ -343,6 +354,16 @@ impl<'a> Bce<'a> {
                 .and_then(|i| i.arr)
                 .map(|v| self.ast.vardefs[v].name.clone())
                 .unwrap_or_default();
+            // An instance's pool is reached by calling its member.
+            let t_arr_name = self
+                .ast
+                .surface
+                .display
+                .iter()
+                .find(|(from, _)| *from == t_arr_name)
+                .and_then(|(_, to)| to.split_once('.'))
+                .map(|(g, m)| format!("{g}::{m}()"))
+                .unwrap_or(t_arr_name);
             return format!(
                 "nothing shows {xs}{rel}{against}; {xs} is a {}, so `assert({}.len >= \
                  {t_arr_name}.len)` where neither changes after it would settle it",
@@ -379,7 +400,8 @@ impl<'a> Bce<'a> {
         let mut diags = Vec::new();
         let mut msg = String::new();
         for f in &self.checkfree_fails {
-            let mut d = Diagnostic::new(f.line.file_idx, f.line.line, f.line.col, f.why.clone());
+            let why = crate::ast::surface::display_names(&f.why, &self.ast.surface.display);
+            let mut d = Diagnostic::new(f.line.file_idx, f.line.line, f.line.col, why);
             d.text = self.ast.diagnostic_text(&d, true);
             if !msg.is_empty() {
                 msg.push('\n');

@@ -206,7 +206,51 @@ impl<'a> TypeCheck<'a> {
         }
         let mut p = v.prov.clone();
         p.roots.take_alts(roots);
-        self.grow_shrink_taint(&p, t, Some(reach))
+        let r = self.grow_shrink_taint(&p, t, Some(reach))?;
+        // Through a local view of what a parameter's slice views (which only
+        // bounds it), the array is reached through the caller's storage.
+        if !*reach && self.through_local_view_of_param(r) {
+            *reach = true;
+        }
+        Some(r)
+    }
+
+    /// Whether the value stored is read through a local slice variable and
+    /// `r` is what a parameter `p: E[:]&`'s slice views, not its slot.
+    fn through_local_view_of_param(&mut self, r: VarDefId) -> bool {
+        let Some(mut n) = self.fitnode else {
+            return false;
+        };
+        while let NodeKind::Index { obj, .. }
+        | NodeKind::Dot { obj, .. }
+        | NodeKind::Unary { expr: obj, .. } = self.ast.nodes[n].kind
+        {
+            n = obj;
+        }
+        let Some(local) = self.ast.nodes[n].vdef else {
+            return false;
+        };
+        let d = &self.ast.vardefs[local];
+        if d.is_param
+            || !d
+                .ty
+                .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Slice { .. }))
+        {
+            return false;
+        }
+        let Some(sp) = self.cur_real_frame().spec else {
+            return false;
+        };
+        let np = self.ast.fnspecs[sp].params.len();
+        (0..np).any(|i| {
+            let p = self.ast.fnspecs[sp].params[i];
+            // (A reference to the slice slot the caller names.)
+            let slot = self.ast.vardefs[p].ty.is_some_and(|t| {
+                matches!(self.ast.types[t].kind, TypeKind::Ref { sub, .. }
+                    if matches!(self.ast.types[sub].kind, TypeKind::Slice { .. }))
+            });
+            slot && self.view_class_of(sp, i) == Some(r) && self.ref_root_of(p) != Some(r)
+        })
     }
 
     pub fn never_stored_error(&self, root: VarDefId, may: bool, reach: bool) -> String {
@@ -219,7 +263,24 @@ impl<'a> TypeCheck<'a> {
         }
         let r_ty = self.ast.vardefs[root].ty;
         let r_name = &self.ast.vardefs[root].name;
-        if may && r_ty.is_none_or(|t| is_ref_or_slice(&self.ast.types[t])) {
+        // Through a reference to what holds the array by value, the store
+        // may point into that storage itself.
+        // The storage behind a parameter has the parameter's pointee type.
+        let behind = self.cur_real_frame().spec.and_then(|sp| {
+            self.ast.fnspecs[sp]
+                .params
+                .iter()
+                .copied()
+                .find(|&p| self.ref_root_of(p) == Some(root))
+                .and_then(|p| self.ast.vardefs[p].ty)
+        });
+        let holds_inline = r_ty
+            .or(behind)
+            .is_some_and(|t| match self.ast.types[t].kind {
+                TypeKind::Ref { sub, .. } => self.holds_grow_shrink_inline(sub),
+                _ => self.holds_grow_shrink_inline(t),
+            });
+        if may && !holds_inline && r_ty.is_none_or(|t| is_ref_or_slice(&self.ast.types[t])) {
             return format!(
                 "storing a reference that may point into a grow-shrink array, as {r_name} may{stored}"
             );
@@ -236,6 +297,24 @@ impl<'a> TypeCheck<'a> {
             format!("reached through {r_name}'s references")
         } else {
             format!("reached through the caller's storage behind {r_name}")
+        }
+    }
+
+    /// Whether values of `t` hold a grow-shrink array by value, not only
+    /// through references.
+    fn holds_grow_shrink_inline(&self, t: TypeId) -> bool {
+        match &self.ast.types[t].kind {
+            TypeKind::Array {
+                akind: crate::token::ArrayKind::GrowShrink,
+                ..
+            } => true,
+            TypeKind::Array { sub, .. } => self.holds_grow_shrink_inline(*sub),
+            TypeKind::Struct { st, .. } => self.ast.structs[*st]
+                .fields
+                .iter()
+                .filter_map(|f| f.ty)
+                .any(|ft| self.holds_grow_shrink_inline(ft)),
+            _ => false,
         }
     }
 }

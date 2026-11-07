@@ -330,7 +330,14 @@ impl<'a> CodeGen<'a> {
             self.emit_copy_elems(stk, sub, &format!("{sh}.base"), &format!("{sh}.len"));
             return;
         }
-        let Some((prefix, elem)) = self.rz_shape(et) else {
+        if matches!(self.ast.types[et].kind, TypeKind::Enum { .. }) {
+            let (lvs, llen) = (lv.s.clone(), lv.lenlv.clone());
+            if self.emit_rz_enum_copy(et, (&lvs, &llen), stk, lenlv) {
+                return;
+            }
+        }
+        let shape = self.rz_shape(et).or_else(|| self.rz_variant_shape(et));
+        let Some((prefix, elem)) = shape else {
             self.fail(
                 ln,
                 "copying this resizable value is unsupported (variable-size prefix)",

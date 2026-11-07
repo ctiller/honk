@@ -60,6 +60,19 @@ impl<'a> TypeCheck<'a> {
         let mut distinct: Vec<VarDefId> = Vec::new();
         let mut members: Vec<(MemberRef, bool, VarDefId)> = Vec::new();
 
+        // An `excl` parameter's target is disjoint from what the other
+        // parameters reach (§9.6): its roots form classes of their own,
+        // whatever the call passes (the call's lend check judges that).
+        let excl_params: Vec<bool> = mi
+            .paramtypes
+            .iter()
+            .map(|&t| {
+                self.ast.types[t].excl && matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
+            })
+            .collect();
+        let param_of = |m: MemberRef| match m {
+            MemberRef::Root(i) | MemberRef::View(i) => i,
+        };
         let classify = |tc: &Self,
                         m_ref: MemberRef,
                         exact: bool,
@@ -74,8 +87,13 @@ impl<'a> TypeCheck<'a> {
             };
             let mut idx = -1;
             if exact {
+                let mine = param_of(m_ref);
                 for &(m, m_exact, mr) in members.iter() {
-                    if mr == r && m_exact {
+                    let theirs = param_of(m);
+                    let apart = mine != theirs
+                        && (excl_params.get(mine) == Some(&true)
+                            || excl_params.get(theirs) == Some(&true));
+                    if mr == r && m_exact && !apart {
                         let cls = match m {
                             MemberRef::Root(i) => roots[i].cls,
                             MemberRef::View(i) => views[i].cls,
@@ -120,9 +138,15 @@ impl<'a> TypeCheck<'a> {
             };
             let r = ar.root(&self.ast.vardefs);
             argroots[i] = r;
+            // Through a const reference to a slice slot, the slice keeps
+            // the slot's writability (`const` is shallow, §9.5); the slot
+            // itself is read-only by its type.
+            let shallow = self.ast.types[pt].ref_sub().is_some_and(|s| {
+                matches!(self.ast.types[s].kind, TypeKind::Slice { .. }) && !self.ast.types[s].cq
+            });
             let mut ra = RootArg::default();
             ra.unknown = if isrs { ar.none() } else { ar.unknown() };
-            ra.writable = argvals[i].prov.writable && !self.ast.types[pt].cq;
+            ra.writable = argvals[i].prov.writable && (!self.ast.types[pt].cq || shallow);
             ra.reusable = if self.ast.types[pt].carries_pool(&self.ast.types) {
                 argvals[i].prov.reusable
             } else {
@@ -529,6 +553,18 @@ impl<'a> TypeCheck<'a> {
             if !depthsok && !self.ast.fnspecs[spec].in_progress {
                 continue;
             }
+            // A back edge that groups the arguments' roots otherwise than the
+            // entry did cannot reuse a body checked for that grouping: it is
+            // checked as a call of its own (§7.8).
+            if self.ast.fnspecs[spec].in_progress
+                && !same_grouping(&self.ast.fnspecs[spec].roots, &roots, |i| {
+                    mi.paramtypes
+                        .get(i)
+                        .is_some_and(|&t| self.ast.types[t].is_ref_or_slice())
+                })
+            {
+                continue;
+            }
 
             let mut needsok = true;
             for &target in &self.ast.fnspecs[spec].needs {
@@ -650,4 +686,18 @@ impl<'a> TypeCheck<'a> {
         self.note_callee_env_reads(spec);
         spec
     }
+}
+
+/// Whether call `b` keeps together every pair of parameters whose roots
+/// the body's entry `a` gave one class: a body that took them to share
+/// storage does not hold for a call that splits them.
+fn same_grouping(a: &[RootArg], b: &[RootArg], refs: impl Fn(usize) -> bool) -> bool {
+    let n = a.len().min(b.len());
+    (0..n).filter(|&i| refs(i)).all(|i| {
+        (i + 1..n).filter(|&j| refs(j)).all(|j| {
+            let ga = a[i].cls >= 0 && a[i].cls == a[j].cls;
+            let gb = b[i].cls >= 0 && b[i].cls == b[j].cls;
+            !ga || gb
+        })
+    })
 }

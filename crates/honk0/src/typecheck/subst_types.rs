@@ -377,6 +377,10 @@ impl<'a> TypeCheck<'a> {
                     line,
                 );
                 self.ast.types[n].cq = cq;
+                self.ast.types[n].excl = self.ast.types[t].excl;
+                if self.ast.surface.append_refs.contains(&t) {
+                    self.ast.surface.append_refs.insert(n);
+                }
                 n
             }
             TypeKind::Variant { adt, name, .. } => {

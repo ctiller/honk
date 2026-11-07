@@ -69,6 +69,38 @@ impl<'a> TypeCheck<'a> {
                         };
                         first = false;
                     }
+                    for &p in &ri.params {
+                        let (Some(a), Some(&pt)) =
+                            (argvals.get(p), self.ast.fnspecs[spec].arg_types.get(p))
+                        else {
+                            continue;
+                        };
+                        // Returned as it is: a slice as a slice, a reference
+                        // as a reference (not read through one).
+                        let same = match (&self.ast.types[pt].kind, &self.ast.types[ret_ty].kind) {
+                            (TypeKind::Slice { .. }, TypeKind::Slice { .. }) => true,
+                            (TypeKind::Ref { sub: a, .. }, TypeKind::Ref { sub: b, .. }) => {
+                                !self.ast.types[*a].is_ref_or_slice()
+                                    && !self.ast.types[*b].is_ref_or_slice()
+                            }
+                            _ => false,
+                        };
+                        if !same {
+                            continue;
+                        }
+                        let mut m = Val {
+                            ty: Some(ret_ty),
+                            ..Default::default()
+                        };
+                        m.take_alts(&a.prov.roots);
+                        m.prov.writable = a.prov.writable;
+                        v = if first {
+                            m
+                        } else {
+                            self.merge_vals(&v, true, &m, true, c, true)
+                        };
+                        first = false;
+                    }
                     if first {
                         if rec.is_none() || ri.alts.unknown {
                             v.set_unknown();

@@ -400,6 +400,17 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
 
+        // A parameter neither written nor inferred takes its default
+        // (language §7.1), when the default names no other parameter.
+        let generics = self.ast.functions[sf].generics.clone();
+        for g in &generics {
+            if let Some(d) = g.default
+                && !mi.bindings.iter().any(|(n, _)| n == &g.name)
+                && !generics.iter().any(|o| names_generic(self.ast, d, &o.name))
+            {
+                mi.bindings.push((g.name.clone(), d));
+            }
+        }
         let mut unbound = Vec::new();
         for g in &self.ast.functions[sf].generics {
             if !mi.bindings.iter().any(|(n, _)| n == &g.name) {

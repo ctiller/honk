@@ -22,6 +22,19 @@ impl<'a> TypeCheck<'a> {
             t = ref_t;
             v.lvalue = false;
         }
+        if self.temp_binds_const_ref(v, dt) {
+            let dt_line = self.ast.types[dt].line;
+            let ref_t = self.ast.ref_to(t, dt_line, false);
+            self.ast.types[ref_t].cq = true;
+            let tr = self.temp_root();
+            v.prov.roots.set(Some(tr), true, None, false);
+            v.prov.writable = false;
+            v.ty = Some(ref_t);
+            t = ref_t;
+            if let Some(n) = self.fitnode {
+                self.ast.surface.temp_refs.insert(n);
+            }
+        }
         if v.isnull {
             if matches!(
                 self.ast.types[dt].kind,
@@ -87,7 +100,16 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
         let holder = !dt_is_rs && !t_is_rs && self.holds_plain_ref(dt);
-        if ((dt_is_rs && t_is_rs) || holder) && !self.curdst.roots.none() {
+        // A relative reference is an offset into its pool, which the pool
+        // check below judges (§3.9).
+        let relative = matches!(
+            self.ast.types[dt].kind,
+            TypeKind::Ref {
+                len_storage: Some(_),
+                ..
+            }
+        );
+        if ((dt_is_rs && t_is_rs) || holder) && !relative && !self.curdst.roots.none() {
             let roots = if holder {
                 self.contents_of(v)
             } else {
@@ -137,13 +159,16 @@ impl<'a> TypeCheck<'a> {
                 }
             }
             let spec = self.cur_real_frame().spec;
-            let ownvar = self.curdst.varbind
-                && self.curdst.roots.exact()
-                && self
-                    .curdst
-                    .roots
-                    .root(&self.ast.vardefs)
-                    .is_some_and(|r| self.ast.vardefs[r].owner_spec == spec);
+            // Into the activation's own local: the variable itself, or a
+            // field of a local value, which lives no longer than it (§7.8).
+            let ownvar = self.curdst.roots.exact()
+                && self.curdst.roots.root(&self.ast.vardefs).is_some_and(|r| {
+                    let vd = &self.ast.vardefs[r];
+                    vd.owner_spec == spec
+                        && (self.curdst.varbind
+                            || (!vd.is_param
+                                && !vd.ty.is_some_and(|t| is_ref_or_slice(&self.ast.types[t]))))
+                });
             let in_cycle = spec.is_some_and(|s| {
                 let sf = self.ast.fnspecs[s].sf;
                 self.ast.fnspecs[s].in_cycle || self.ast.functions[sf].is_rec

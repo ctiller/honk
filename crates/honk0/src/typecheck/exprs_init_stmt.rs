@@ -73,7 +73,12 @@ impl<'a> TypeCheck<'a> {
             };
             if let Some(cname) = callee_name {
                 for &(_, sf) in &self.localfns {
-                    if self.ast.functions[sf].name == cname
+                    // Only a nested function can name the caller's
+                    // variable, and not under a parameter of that name.
+                    let f = &self.ast.functions[sf];
+                    if f.name == cname
+                        && f.is_nested
+                        && !f.params.iter().any(|p| p.name == name)
                         && let Some(body) = self.ast.functions[sf].body
                         && seen.insert(sf)
                         && self.mentions_name(body, name, seen)
@@ -192,6 +197,25 @@ impl<'a> TypeCheck<'a> {
         exposed
     }
 
+    /// Whether a function lexically between frame `fi` and `target` has a
+    /// parameter `name`, so that `name` in `fi` is not `target`'s.
+    pub fn shadowed_between(&self, mut fi: usize, target: usize, name: &str) -> bool {
+        while fi != target {
+            let shadows = self.frames[fi]
+                .sf
+                .is_some_and(|sf| self.ast.functions[sf].params.iter().any(|p| p.name == name));
+            if shadows {
+                return true;
+            }
+            let lf = self.frames[fi].lexframe;
+            if lf < 0 {
+                return false;
+            }
+            fi = lf as usize;
+        }
+        false
+    }
+
     pub fn used_after(&mut self, mut v: VarDefId) -> bool {
         if let Some(owner) = self.ast.vardefs[v].component_owner
             && self.ast.vardefs[v].ty.is_some()
@@ -203,7 +227,9 @@ impl<'a> TypeCheck<'a> {
         let v_name = self.ast.vardefs[v].name.clone();
         let mut seen = HashSet::new();
         let mentions = |tc: &TypeCheck, n: NodeId, fi: usize, seen: &mut HashSet<FnId>| {
-            tc.names_frame(fi, vframe) && tc.mentions_name(n, &v_name, seen)
+            tc.names_frame(fi, vframe)
+                && !tc.shadowed_between(fi, vframe, &v_name)
+                && tc.mentions_name(n, &v_name, seen)
         };
         let mut later = false;
         self.later_operands(|this, n, fi| {

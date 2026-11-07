@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::ast::*;
 use crate::bce::state::*;
 use crate::builtins::BuiltinKind;
@@ -78,6 +80,17 @@ impl<'a> Bce<'a> {
 
     pub fn bce_mark(&mut self, n: NodeId) {
         let is_ident = matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. });
+        if let NodeKind::InlineBlock { spec, body, .. } = self.ast.nodes[n].kind {
+            let roots: Vec<_> = self.ast.fnspecs[spec]
+                .class_roots
+                .iter()
+                .copied()
+                .filter(|&r| r != usize::MAX)
+                .collect();
+            let mut locals = BTreeSet::new();
+            self.inline_decls(body, &mut locals);
+            self.inl_locals.push((roots, locals));
+        }
         match &self.ast.nodes[n].kind {
             NodeKind::Ident { .. } => {
                 if let Some(v) = self.ast.nodes[n].vdef {
@@ -168,6 +181,7 @@ impl<'a> Bce<'a> {
                 }
                 if defs.len() == 1 && inits_len == 1 {
                     self.wdecl.insert(defs[0]);
+                    self.alias_inlined_ref(n, defs[0]);
                 } else {
                     for &d in &defs {
                         self.wbad.insert(d);

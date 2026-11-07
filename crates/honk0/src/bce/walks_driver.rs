@@ -416,7 +416,7 @@ impl<'a> Bce<'a> {
 
     pub fn reset_body(&mut self) {
         self.flow = Flow::default();
-        clear_fields!(self => places place_ids addrof int_vars wdecl wbad wkinds rel_pids derived effectful_terms cands ge0 le_len rebound mono own_vars class_params own_classes);
+        clear_fields!(self => places place_ids addrof int_vars wdecl wbad wkinds rel_pids derived effectful_terms cands ge0 le_len rebound mono own_vars class_params own_classes inl_locals alias_ult);
     }
 
     pub fn setup_spec(&mut self, sp: FnSpecId) {
@@ -545,7 +545,7 @@ impl<'a> Bce<'a> {
         }
     }
 
-    fn root_trees(&self) -> Vec<NodeId> {
+    pub fn root_trees(&self) -> Vec<NodeId> {
         let mut roots = Vec::new();
         self.ast.for_each_root_tree(|n| roots.push(n));
         roots
@@ -608,6 +608,13 @@ impl<'a> Bce<'a> {
             }
         }
 
+        // A recursive call is judged by the summary so far, which starts
+        // empty and grows to its fixed point.
+        for sp in self.callees_first.clone() {
+            if self.ast.fnspecs[sp].body.is_some() {
+                self.effects.entry(sp).or_default();
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;
@@ -627,80 +634,6 @@ impl<'a> Bce<'a> {
         self.reset_body();
         self.index_places();
         self.root_trees().into_iter().for_each(|n| self.mark(n));
-    }
-
-    fn check_global_tree(&mut self, n: NodeId) -> bool {
-        clear_fields!(self => cands ge0);
-        self.seed_globals = true;
-        self.mode = Mode::Record;
-        self.flow = Flow::default();
-        self.walk(n);
-        self.mode = Mode::Judge;
-        self.seed_globals = false;
-        let mut dropped = false;
-        for (&v, c) in &self.cands {
-            if let Some(ok) = self.gge0.get_mut(&v) {
-                dropped |= *ok && !c.ge0;
-                *ok &= c.ge0;
-            }
-        }
-        dropped
-    }
-
-    fn touches_global(&self, sp: FnSpecId) -> bool {
-        self.effects.get(&sp).is_some_and(|ef| {
-            self.gge0
-                .iter()
-                .any(|(&v, &ok)| ok && ef.int_vars.contains(&v))
-        })
-    }
-
-    pub fn validate_global_invariants(&mut self) {
-        for &g in &self.ast.globals {
-            if let (NodeKind::VarDecl { inits, .. }, [d]) =
-                (&self.ast.nodes[g].kind, self.ast.nodes[g].defs.as_slice())
-                && let [init] = inits.as_slice()
-                && Self::int_base_var(self.ast, Some(*d))
-            {
-                let pos = matches!(
-                    &self.ast.nodes[*init].kind,
-                    NodeKind::IntLit { val, is_uns: false, .. } if *val >= 0
-                );
-                self.gge0.insert(*d, pos);
-            }
-        }
-        if self.gge0.is_empty() {
-            return;
-        }
-        for sp in 0..self.ast.fnspecs.len() {
-            if self.ast.fnspecs[sp].live && self.ast.fnspecs[sp].body.is_some() {
-                self.setup_spec(sp);
-                self.gaddr.extend(&self.addrof);
-            }
-        }
-        self.setup_root_trees();
-        self.gaddr.extend(&self.addrof);
-        for (&v, ok) in &mut self.gge0 {
-            *ok &= !self.gaddr.contains(&v);
-        }
-        let mut dropped = true;
-        while dropped && self.gge0.values().any(|&ok| ok) {
-            dropped = false;
-            self.setup_root_trees();
-            for n in self.root_trees() {
-                dropped |= self.check_global_tree(n);
-            }
-            for sp in 0..self.ast.fnspecs.len() {
-                if self.ast.fnspecs[sp].live
-                    && self.touches_global(sp)
-                    && let Some(b) = self.ast.fnspecs[sp].body
-                {
-                    self.setup_spec(sp);
-                    dropped |= self.check_global_tree(b);
-                }
-            }
-        }
-        clear_fields!(self => ge0 cands);
     }
 
     pub fn run_all(&mut self) {

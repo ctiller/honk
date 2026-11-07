@@ -173,7 +173,15 @@ pub fn assemble_jit_c(filename: &str, cg: &CodeGen<'_>, cdefines: &[String]) -> 
 }
 
 /// Flags every cc-style compile uses: the repository's C hygiene contract.
-pub const CC_STRICT: [&str; 5] = ["-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror"];
+/// A recursion with no base case is a valid function (language §7.8).
+pub const CC_STRICT: [&str; 6] = [
+    "-std=c99",
+    "-pedantic",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-infinite-recursion",
+];
 
 /// A name no other process or call will pick: build output goes under it and
 /// is renamed into the shared cache only when complete, so concurrent runs

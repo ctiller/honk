@@ -570,6 +570,9 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
         NodeKind::Dot { .. } => ast.nodes[new_id].accessor_owner = ast.nodes[id].accessor_owner,
         NodeKind::Call { .. } | NodeKind::AsCast { .. } => {
             ast.nodes[new_id].implicit = ast.nodes[id].implicit;
+            if ast.surface.fliterals.contains(&id) {
+                ast.surface.fliterals.insert(new_id);
+            }
         }
         NodeKind::SliceExpr { .. } => ast.nodes[new_id].cmp_view = ast.nodes[id].cmp_view,
         NodeKind::Block { .. } => {
@@ -591,6 +594,7 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
     ast.nodes[new_id].end = end;
     ast.nodes[new_id].origin = Some(orig);
     ast.nodes[new_id].expansion_binding = binding;
+    ast.nodes[new_id].excl_at = ast.nodes[id].excl_at;
     ast.nodes[new_id].expansion_trace = trace;
 
     if let Some(ctx) = exp.as_deref_mut()

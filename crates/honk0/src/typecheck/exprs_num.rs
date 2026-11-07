@@ -55,6 +55,17 @@ impl<'a> TypeCheck<'a> {
         };
     }
 
+    /// The operand a diagnostic about a constant is about: a computed constant
+    /// (`-1 << k`) is named itself, while a literal operand is part of the
+    /// expression it appears in.
+    fn binary_operand(&self, at: NodeId, left: bool) -> NodeId {
+        if let NodeKind::Binary { lhs, rhs, .. } = self.ast.nodes[at].kind {
+            // At the operand that does not fit.
+            return if left { lhs } else { rhs };
+        }
+        at
+    }
+
     pub fn unify_numeric(
         &mut self,
         at: NodeId,
@@ -116,7 +127,7 @@ impl<'a> TypeCheck<'a> {
                 if !fits(lv, rt, self.ast) {
                     let msg = self.consts_no_fit(lv, rt);
                     if !self.unifytrial {
-                        self.error(at, msg);
+                        self.error(self.binary_operand(at, true), msg);
                     }
                     return None;
                 }
@@ -127,7 +138,7 @@ impl<'a> TypeCheck<'a> {
                 if !fits(rv, lt, self.ast) {
                     let msg = self.consts_no_fit(rv, lt);
                     if !self.unifytrial {
-                        self.error(at, msg);
+                        self.error(self.binary_operand(at, false), msg);
                     }
                     return None;
                 }

@@ -74,6 +74,47 @@ pub fn jit_lib_path() -> String {
 }
 
 pub fn run_jit(csrc: &str, prog_path: &Path, prog_args: &[String]) -> Result<i32, String> {
+    run_jit_entry(csrc, prog_path, prog_args, "main", &mut |_| {})
+}
+
+/// Evaluates a program's global initializers at compile time (language
+/// §11.1) through its `gs_eval_globals_entry`: the global (its declaration's
+/// node id) whose initializer failed, the message, and the failed check's
+/// kind (0 for an abort); None when every initializer completed.
+pub fn eval_globals(csrc: &str, prog_path: &Path) -> Result<Option<(usize, String, i64)>, String> {
+    let mut found = None;
+    let code = run_jit_entry(
+        csrc,
+        prog_path,
+        &[],
+        "gs_eval_globals_entry",
+        &mut |s| unsafe {
+            let msg = CString::new("gs_eval_message").unwrap();
+            let kind = CString::new("gs_eval_failed_kind").unwrap();
+            let (m, k) = (
+                tcc_get_symbol(s, msg.as_ptr()),
+                tcc_get_symbol(s, kind.as_ptr()),
+            );
+            if !m.is_null() && !k.is_null() {
+                let text = CStr::from_ptr(m as *const c_char)
+                    .to_string_lossy()
+                    .into_owned();
+                found = Some((text, *(k as *const i64)));
+            }
+        },
+    )?;
+    Ok(found
+        .filter(|_| code >= 0)
+        .map(|(m, k)| (code as usize, m, k)))
+}
+
+fn run_jit_entry(
+    csrc: &str,
+    prog_path: &Path,
+    prog_args: &[String],
+    entry_name: &str,
+    post: &mut dyn FnMut(*mut TCCState),
+) -> Result<i32, String> {
     let libpath = jit_lib_path();
     let c_libpath = CString::new(libpath.as_str()).map_err(|e| e.to_string())?;
     let c_opts = CString::new("-nostdinc -nostdlib -Wl,-nostdlib").unwrap();
@@ -87,7 +128,7 @@ pub fn run_jit(csrc: &str, prog_path: &Path, prog_args: &[String]) -> Result<i32
     };
     let c_support = CString::new(support_rel).map_err(|e| e.to_string())?;
     let c_src = CString::new(csrc).map_err(|_| "generated C contains NUL byte".to_string())?;
-    let c_main = CString::new("main").unwrap();
+    let c_main = CString::new(entry_name).unwrap();
     let c_cleanup = CString::new("gs_jit_cleanup").unwrap();
 
     let abs_prog = std::fs::canonicalize(prog_path).unwrap_or_else(|_| prog_path.to_path_buf());
@@ -173,6 +214,7 @@ pub fn run_jit(csrc: &str, prog_path: &Path, prog_args: &[String]) -> Result<i32
             argv_ptrs.as_mut_ptr(),
             c_resource_dir.as_ptr(),
         );
+        post(s);
         tcc_delete(s);
         Ok(code)
     }

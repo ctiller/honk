@@ -222,10 +222,26 @@ impl<'a> CodeGen<'a> {
             }
         }
         let (mut localexits, mut returns) = (HashSet::from([self.ast.fnspecs[sp].sf]), Vec::new());
+        // Where a reference is handed over for a call or a binding, tops
+        // are synchronized around it; anywhere else (a push through a
+        // returned reference) the cached top would go stale.
+        let mut handed_to = HashSet::new();
+        if let Some(body) = self.ast.fnspecs[sp].body {
+            let mut stack = vec![body];
+            while let Some(n) = stack.pop() {
+                match &self.ast.nodes[n].kind {
+                    NodeKind::Call { args, .. } => handed_to.extend(args.iter().copied()),
+                    NodeKind::VarDecl { inits, .. } => handed_to.extend(inits.iter().copied()),
+                    _ => {}
+                }
+                crate::clone::walk::run_children(self.ast, n, |ch| stack.push(ch));
+            }
+        }
         if let Some(body) = self.ast.fnspecs[sp].body {
             let mut stack = vec![body];
             while let Some(n) = stack.pop() {
                 c! {
+                    if self.handed_ref(n) && !handed_to.contains(&n) { unknown = true; }
                     if let NodeKind::InlineBlock { sf, .. } = self.ast.nodes[n].kind { localexits.insert(sf); }
                     if let NodeKind::Return { .. } = self.ast.nodes[n].kind && let Some(t) = self.ast.nodes[n].target { returns.push(t); }
                     let is_root_ref = |et: TypeId| matches!(self.ast.types[et].kind, TypeKind::Ref { sub, .. } if self.is_root(sub));
@@ -367,7 +383,7 @@ impl<'a> CodeGen<'a> {
             self.cscopes.clear(); self.body.clear();
             self.markers = false; self.cachetops = false; self.reftops = false; self.topown = false;
             self.topglob = false; self.topcap = false; self.topdst = false; self.termjump = false;
-            self.tmpn = 0; self.stknext = 0; self.stkmax = 0; self.ind = 1;
+            self.tmpn = 0; self.stknext = 0; self.stkfrozen.clear(); self.stkmax = 0; self.ind = 1;
         }
     }
 
@@ -622,10 +638,20 @@ impl<'a> CodeGen<'a> {
             None => (fnbody, attrs.to_string()),
         };
         let params = mark_unused_params(&params, &fnbody);
+        let budget = self.program_budget(sp).filter(|_| !er);
+        let body_name = if budget.is_some() {
+            format!("{name}_stk")
+        } else {
+            name.clone()
+        };
         let _ = write!(
             self.code,
-            "static {attrs}{ret} {name}({params}) {{\n{fnbody}}}\n\n"
+            "static {attrs}{ret} {body_name}({params}) {{\n{fnbody}}}\n\n"
         );
+        if let Some(budget) = budget {
+            let wrapper = self.budget_wrapper(&name, &ret, &params, budget);
+            self.code.push_str(&wrapper);
+        }
         self.curspec = None;
         self.emiter = false;
         self.markers = false;

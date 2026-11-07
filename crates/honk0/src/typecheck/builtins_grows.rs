@@ -299,7 +299,7 @@ impl<'a> TypeCheck<'a> {
                 let id_base = tc.find_ident_base(path);
                 for b in &built.alts {
                     let Some(b_root) = b.root else { continue };
-                    if tc.is_temp(Some(b_root)) {
+                    if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
                         continue;
                     }
                     let mut root = None;
@@ -320,8 +320,15 @@ impl<'a> TypeCheck<'a> {
                     let refers = tc.ast.vardefs[v].ty.is_some_and(|vt| {
                         matches!(tc.ast.types[vt].kind, TypeKind::Ref { .. }) && Some(v) != lvvar
                     });
+                    // A field of the assigned variable that is a reference.
+                    let path_refers = path != id_base
+                        && tc.ast.nodes[path]
+                            .expr_type
+                            .is_some_and(|t| matches!(tc.ast.types[t].kind, TypeKind::Ref { .. }));
                     let why = if refers {
                         format!("{} may refer to {what}", tc.ast.vardefs[v].name)
+                    } else if path_refers {
+                        format!("{} may refer to {what}", tc.expr_str(path))
                     } else {
                         String::new()
                     };
@@ -352,7 +359,7 @@ impl<'a> TypeCheck<'a> {
                 for v in named {
                     for b in &built.alts {
                         let Some(b_root) = b.root else { continue };
-                        if tc.is_temp(Some(b_root)) {
+                        if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
                             continue;
                         }
                         let mut root = None;

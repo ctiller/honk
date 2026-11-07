@@ -13,6 +13,8 @@ pub mod erase_proofs;
 pub mod exec;
 pub mod expansion_bind;
 pub mod frontmatter;
+pub mod global_eval;
+pub mod instances;
 pub mod jit;
 pub mod lexer;
 pub mod loader;

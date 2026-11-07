@@ -227,7 +227,9 @@ impl<'a> TypeCheck<'a> {
                 let cq = self.ast.vardefs[vd]
                     .ty
                     .is_some_and(|vt| self.ast.types[vt].cq);
-                v.prov.writable = !self.ast.vardefs[vd].copy_bind && !cq;
+                // A constant global grants read only (language §9.6, §11.1).
+                let constant = self.ast.vardefs[vd].is_global && !self.ast.vardefs[vd].is_var;
+                v.prov.writable = !self.ast.vardefs[vd].copy_bind && !cq && !constant;
                 v.prov.reusable = self.ast.vardefs[vd].reusable;
                 v.nonneg = self.ast.vardefs[vd].nonneg;
                 if self.ast.vardefs[vd].nonneg {

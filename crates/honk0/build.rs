@@ -128,9 +128,18 @@ fn generate_jit_runtime(manifest_dir: &Path, tcc_build: &Path, tcc_stage: &Path)
     let rt_dir = tcc_build.join("runtime");
     fs::create_dir_all(&rt_dir).unwrap();
     let runtime_h = join_chunks(manifest_dir, &["header_defs.rs", "header_api.rs"]);
-    let runtime_impl_h = join_chunks(manifest_dir, &["impl_core.rs", "impl_io.rs", "impl_fmt.rs"]);
+    let runtime_impl_h = join_chunks(
+        manifest_dir,
+        &[
+            "impl_core.rs",
+            "impl_io.rs",
+            "impl_fmt.rs",
+            "native.rs",
+            "catch.rs",
+        ],
+    );
     let runtime_threads_h = join_chunks(manifest_dir, &["threads.rs"]);
-    let runtime_ext_h = join_chunks(manifest_dir, &["ext.rs"]);
+    let runtime_ext_h = join_chunks(manifest_dir, &["ext.rs", "catch_ext.rs"]);
     let runtime_os_h = join_chunks(manifest_dir, &["os_core.rs", "os_net.rs", "os_process.rs"]);
 
     let c_headers_text = fs::read_to_string(manifest_dir.join("src/runtime/c_headers.rs")).unwrap();
@@ -217,6 +226,9 @@ const GooseJitSymbol *goose_jit_symbols(void) {
             GS_JIT_SYMBOL(realloc)
             GS_JIT_SYMBOL(free)
             GS_JIT_SYMBOL(abs)
+#ifndef _WIN32
+            GS_JIT_SYMBOL(_setjmp)
+#endif
 #define GS_JIT_MATH(fn) GS_JIT_SYMBOL(fn) GS_JIT_SYMBOL(fn##f)
             GS_JIT_MATH(sqrt)
             GS_JIT_MATH(sin)

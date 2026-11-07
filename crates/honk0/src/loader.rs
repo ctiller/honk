@@ -113,18 +113,6 @@ pub fn stdlib_dirs(flag_dir: Option<&str>, bin_dir: Option<&Path>) -> Vec<PathBu
     dirs
 }
 
-/// Whether `text` names a platform effect (effects §3.5).
-fn names_platform_effect(text: &str) -> bool {
-    const NAMES: [&str; 6] = ["Stdio", "Fs", "Env", "Process", "Clock", "Random"];
-    let b = text.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    NAMES.iter().any(|n| {
-        text.match_indices(n).any(|(i, _)| {
-            (i == 0 || !word(b[i - 1])) && b.get(i + n.len()).is_none_or(|&c| !word(c))
-        })
-    })
-}
-
 /// The next file to read: the queue's, then the prelude if one is needed.
 fn next_file(
     queue: &mut Vec<(String, usize)>,
@@ -135,10 +123,16 @@ fn next_file(
     if let Some(f) = queue.pop() {
         return Some(f);
     }
-    if prelude_dir.is_some() && ast.sources.iter().any(|(_, t)| names_platform_effect(t)) {
+    if prelude_dir.is_some() {
         let dir = prelude_dir.take().unwrap();
         let pkg = get_or_create_stdlib_pkg(ast, &dir);
         return Some((prelude.to_string(), pkg));
+    }
+    if ast.surface.synthetic.is_none()
+        && let Some(text) = crate::ast::programs::handle_source(ast)
+    {
+        ast.surface.synthetic = Some(text);
+        return Some((crate::ast::programs::SOURCE.to_string(), 0));
     }
     None
 }
@@ -218,6 +212,8 @@ pub fn parse_program(
     while let Some((path_str, pkg)) = next_file(&mut queue, ast, &prelude, &mut prelude_dir) {
         let contents = if ast.sources.is_empty() && path_str == norm_root {
             root_src.to_string()
+        } else if path_str == crate::ast::programs::SOURCE {
+            ast.surface.synthetic.clone().unwrap_or_default()
         } else {
             match std::fs::read_to_string(&path_str) {
                 Ok(c) => c,

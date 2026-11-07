@@ -90,7 +90,26 @@ impl Parser<'_, '_> {
         }
     }
 
+    /// `excl`, `resume`, `unwind`, and `become` are reserved (§14.1).
+    fn reserved_ident(&mut self) -> bool {
+        if self.lex.token == TType::Ident
+            && matches!(
+                self.lex.attr.as_str(),
+                "excl" | "resume" | "unwind" | "become"
+            )
+        {
+            let msg = format!("expected identifier, found '{}'", self.lex.attr);
+            self.fail(msg);
+            self.advance();
+            return true;
+        }
+        false
+    }
+
     pub fn expect_ident(&mut self) -> String {
+        if self.reserved_ident() {
+            return String::new();
+        }
         if self.lex.token == TType::Ident {
             let name = self.lex.attr.clone();
             self.advance();
@@ -103,6 +122,9 @@ impl Parser<'_, '_> {
     }
 
     pub fn expect_ident_context(&mut self, context: &str) -> String {
+        if self.reserved_ident() {
+            return String::new();
+        }
         if self.lex.token == TType::Ident {
             let name = self.lex.attr.clone();
             self.advance();

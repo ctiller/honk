@@ -554,10 +554,27 @@ impl<'a> TypeCheck<'a> {
         for k in 0..nodepath.len() {
             let e = nodepath[k];
             let last = k + 1 == nodepath.len();
+            // While a part of an interpolated literal renders, the parts
+            // after it are what is still to come (§3.7).
+            let mut ops = Vec::new();
+            self.for_operands(e.node, |_, ch, _, _| ops.push(ch));
+            let rendering_part = self
+                .literal_parts_from(e.node)
+                .and(self.cur.rendering)
+                .and(self.cur.renderarg)
+                .filter(|p| ops.contains(p));
             let mut i = 0;
+            let mut after_part = false;
             self.for_operands(e.node, |this, ch, _, _| {
                 let at = i;
                 i += 1;
+                if let Some(part) = rendering_part {
+                    if after_part {
+                        f(this, ch, e.frame);
+                    }
+                    after_part |= ch == part;
+                    return;
+                }
                 if at > e.pos || (last && at == e.pos) {
                     f(this, ch, e.frame);
                 }
@@ -615,6 +632,26 @@ impl<'a> TypeCheck<'a> {
                 f(self, body);
             }
             _ => {}
+        }
+    }
+
+    /// For a call rendering an interpolated literal, the operand its parts
+    /// start at (`format`'s builder comes first).
+    fn literal_parts_from(&self, c: NodeId) -> Option<usize> {
+        let NodeKind::Call { callee, .. } = &self.ast.nodes[c].kind else {
+            return None;
+        };
+        let surface = &self.ast.surface;
+        if surface.fliterals.contains(&c) {
+            return Some(0);
+        }
+        if !surface.fliteral_at.contains_key(&self.ast.nodes[c].line) {
+            return None;
+        }
+        match &self.ast.nodes[*callee].kind {
+            NodeKind::Ident { name, .. } if name == "print" => Some(0),
+            NodeKind::Ident { name, .. } if name == "format" => Some(1),
+            _ => None,
         }
     }
 }

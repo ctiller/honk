@@ -110,7 +110,7 @@ impl<'a> TypeCheck<'a> {
         self.note_shrink(root, bound, balance);
     }
 
-    pub fn resizes_to_mark(&mut self, recv: NodeId, len: NodeId) -> bool {
+    pub fn resizes_to_mark(&mut self, call: NodeId, recv: NodeId, len: NodeId) -> bool {
         let ident_info = match &self.ast.nodes[len].kind {
             NodeKind::Ident { name, ns } => Some((name.clone(), ns.clone())),
             _ => None,
@@ -133,8 +133,21 @@ impl<'a> TypeCheck<'a> {
         if m_def.owner_spec != Some(spec) || !self.same_path(mark_of, recv) {
             return false;
         }
+        // Through a reference variable that may be rebound, the mark is the
+        // length of whatever it named then (§5.2).
+        if let NodeKind::Ident { name, ns } = self.ast.nodes[self.lent(recv)].kind.clone()
+            && let Some(r) = self.lookup_var(&name, &ns, None)
+            && self.ast.vardefs[r].is_var
+            && self.ast.vardefs[r]
+                .ty
+                .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
+            && self.rebound_in_body(r)
+        {
+            return false;
+        }
         if self.ast.vardefs[m_id].mark_use.is_none() {
             self.ast.vardefs[m_id].mark_use = Some(len);
+            self.ast.vardefs[m_id].mark_call = Some(call);
         }
         true
     }
@@ -283,7 +296,9 @@ impl<'a> TypeCheck<'a> {
             let bound = if t.bound { Some(arr) } else { None };
             let r_name = &self.ast.vardefs[t.root.unwrap()].name;
             if growonly {
-                let what = if t.root == root {
+                let what = if t.root == root && self.shrink_by_path {
+                    recv.to_string()
+                } else if t.root == root {
                     r_name.clone()
                 } else {
                     format!("{r_name} (which {recv} may point at)")
@@ -320,5 +335,31 @@ impl<'a> TypeCheck<'a> {
         r_id != root
             && !self.is_temp(Some(r_id))
             && (self.is_class_root(Some(r_id)) || self.is_class_root(Some(root)))
+    }
+
+    /// Whether the current function's body rebinds `r` (`r .= ...`).
+    fn rebound_in_body(&self, r: VarDefId) -> bool {
+        let Some(sf) = self.cur_real_frame().sf else {
+            return true;
+        };
+        let Some(body) = self.ast.functions[sf].body else {
+            return true;
+        };
+        let name = self.ast.vardefs[r].name.clone();
+        fn walk(ast: &Ast, n: NodeId, name: &str) -> bool {
+            if let NodeKind::Assign {
+                op: crate::token::TType::DotAssign,
+                lhs,
+                ..
+            } = &ast.nodes[n].kind
+                && matches!(&ast.nodes[*lhs].kind, NodeKind::Ident { name: x, .. } if x == name)
+            {
+                return true;
+            }
+            let mut found = false;
+            crate::clone::children(ast, n, |c| found |= walk(ast, c, name));
+            found
+        }
+        walk(self.ast, body, &name)
     }
 }
