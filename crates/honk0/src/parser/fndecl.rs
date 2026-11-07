@@ -187,6 +187,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if ty.is_none() {
                     self.fail_at(p_line, format!("parameter {p_name} has a default but no type: an untyped parameter takes its type from its argument (§7.1)"));
                 }
+                if is_program && !(name == "main" && ns.is_empty()) {
+                    self.fail_at(p_line, format!("program parameter {p_name} has a default: program parameters have no defaults (§11.3)"));
+                }
                 default_val = Some(self.parse_expr());
             } else if params.last().is_some_and(|prev| prev.default_val.is_some()) {
                 self.fail_at(p_line, format!("parameter {p_name} needs a default: only trailing parameters have defaults, and {} before it has one (§7.1)", params.last().unwrap().name));
@@ -261,6 +264,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_extern,
             is_export,
             is_rec: false,
+            nonrec_read: Default::default(),
             is_thread: false,
             is_spec,
             is_property,

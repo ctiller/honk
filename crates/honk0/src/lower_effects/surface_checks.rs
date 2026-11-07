@@ -1,5 +1,5 @@
 //! Checks of the current surface made before effects are lowered: handler
-//! member kinds and exits (effects §3.1), complete `Check` handlers (§3.3),
+//! member kinds and exits (effects §3.1), complete handlers (§3.1, §3.3),
 //! flat program parameters (language §11.3), atomics and constants
 //! (§11.1), and the removed `str` builtin (§3.7).
 
@@ -34,7 +34,7 @@ pub fn check_surface(ast: &mut Ast) -> bool {
     }
     removed_str(ast)
         || member_kinds(ast)
-        || check_handlers(ast)
+        || super::completeness::check_completeness(ast)
         || program_params(ast)
         || member_shrinks(ast)
         || become_rules(ast)
@@ -270,7 +270,7 @@ fn member_shrinks(ast: &mut Ast) -> bool {
 }
 
 /// `become` (language §7.12): not inside a `with` region of its own
-/// function, and passing nothing rooted in its frame.
+/// function (typecheck judges what its arguments are rooted in).
 fn become_rules(ast: &mut Ast) -> bool {
     for f in 0..ast.functions.len() {
         let Some(b) = ast.functions[f].body else {
@@ -283,26 +283,6 @@ fn become_rules(ast: &mut Ast) -> bool {
                 ast,
                 at,
                 format!("become cannot appear inside a with region of {name}"),
-            );
-        }
-        let ref_params: Vec<String> = ast.functions[f]
-            .params
-            .iter()
-            .filter(|p| {
-                p.ty.is_some_and(|t| {
-                    matches!(
-                        ast.types[t].kind,
-                        TypeKind::Ref { .. } | TypeKind::Slice { .. }
-                    )
-                })
-            })
-            .map(|p| p.name.clone())
-            .collect();
-        if let Some((at, x)) = become_frame_arg(ast, b, &ref_params) {
-            return report(
-                ast,
-                at,
-                format!("become cannot pass {x}: it is rooted in this frame"),
             );
         }
     }
@@ -339,56 +319,10 @@ fn become_in_with(ast: &Ast, n: NodeId, inside: bool) -> Option<NodeId> {
         .find_map(|c| become_in_with(ast, c, inside))
 }
 
-/// A `become f(&x, ...)` argument borrowing a local or by-value parameter.
-fn become_frame_arg(ast: &Ast, n: NodeId, ref_params: &[String]) -> Option<(Line, String)> {
-    if is_become(ast, n)
-        && let NodeKind::Return { vals, .. } = &ast.nodes[n].kind
-        && let Some(&c) = vals.first()
-        && let NodeKind::Call { args, .. } = &ast.nodes[c].kind
-    {
-        for &a in args {
-            let inner = match &ast.nodes[a].kind {
-                NodeKind::Unary {
-                    op: crate::token::TType::BitAnd,
-                    expr,
-                } => Some(*expr),
-                NodeKind::SliceExpr { obj, .. } => Some(*obj),
-                _ => None,
-            };
-            if let Some(x) = inner
-                && let NodeKind::Ident { name, ns } = &ast.nodes[x].kind
-                && ns.is_empty()
-                && !ref_params.contains(name)
-            {
-                return Some((ast.nodes[x].line, name.clone()));
-            }
-        }
-    }
-    if matches!(
-        ast.nodes[n].kind,
-        NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
-    ) {
-        return None;
-    }
-    let mut kids = Vec::new();
-    children(ast, n, |c| kids.push(c));
-    kids.into_iter()
-        .find_map(|c| become_frame_arg(ast, c, ref_params))
-}
-
 /// A constant global is never modified, and its initializer handles every
 /// capability it uses other than `Check` and `Abort` (language §11.1).
 fn constants(ast: &mut Ast) -> bool {
-    const GROWS: [&str; 8] = [
-        "push",
-        "append",
-        "pop",
-        "pop_n",
-        "clear",
-        "resize",
-        "alloc_index",
-        "free",
-    ];
+    const GROWS: [&str; 6] = ["push", "append", "pop", "pop_n", "clear", "resize"];
     let mut consts = std::collections::HashSet::new();
     for &g in &ast.globals.clone() {
         if let NodeKind::VarDecl {
@@ -555,6 +489,17 @@ fn member_kinds(ast: &mut Ast) -> bool {
                 continue;
             };
             let name_at = shifted(m.line, if m.is_effect { 7 } else { 3 });
+            // "Each `effect` member's body … receives the member's
+            // parameters", and a restatement matches exactly (§3.1).
+            if m.params.len() != d.params.len() {
+                let msg = format!(
+                    "{leaf}::{} takes {} parameter(s), and this handler member declares {}",
+                    m.name,
+                    d.params.len(),
+                    m.params.len()
+                );
+                return report(ast, name_at, msg);
+            }
             if d.is_effect != m.is_effect {
                 let kind = if d.is_effect { "effect" } else { "fn" };
                 let msg = format!(
@@ -625,31 +570,6 @@ fn ends_in_exit(ast: &Ast, n: NodeId) -> bool {
             NodeKind::Ident { name, .. } if matches!(split_name(name, "").0, "exit" | "abort" | "native_stack_overflow_abort")),
         _ => false,
     }
-}
-
-/// A `with Check { ... }` implements every member (§3.3).
-fn check_handlers(ast: &mut Ast) -> bool {
-    const MEMBERS: [&str; 8] = [
-        "index", "range", "capacity", "overflow", "divide", "convert", "stack", "contract",
-    ];
-    for n in 0..ast.nodes.len() {
-        if let NodeKind::WithExpr {
-            handler_name,
-            inline_members,
-            is_inline: true,
-            ..
-        } = &ast.nodes[n].kind
-            && handler_name == "Check"
-            && let Some(m) = MEMBERS
-                .iter()
-                .find(|m| !inline_members.iter().any(|h| h.name == **m))
-        {
-            let at = shifted(ast.nodes[n].line, 5);
-            let msg = format!("handler for Check does not implement {m}");
-            return report(ast, at, msg);
-        }
-    }
-    false
 }
 
 /// A program's parameters are flat (language §11.3): no references or

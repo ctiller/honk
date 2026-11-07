@@ -558,6 +558,8 @@ pub struct TypeCheck<'a> {
     pub builtinfallback: HashSet<NodeId>,
     pub castverdicts: Vec<Warning>,
     pub lastcallrets: Vec<Val>,
+    /// The operand call of the `become` being checked, with the spec it ends.
+    pub become_call: Option<(NodeId, FnSpecId)>,
     pub litchecks: Vec<LitCheck>,
     pub litrecord: bool,
     pub contextualfloats: HashSet<NodeId>,

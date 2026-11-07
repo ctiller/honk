@@ -224,6 +224,22 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// The type global `vd`'s declaration writes, if it writes one.
+    fn declared_global_type(&self, vd: VarDefId) -> Option<TypeId> {
+        let d = &self.ast.vardefs[vd];
+        self.ast
+            .globals
+            .iter()
+            .find_map(|&g| match &self.ast.nodes[g].kind {
+                NodeKind::VarDecl { names, ty, .. }
+                    if names.first() == Some(&d.name) && self.ast.nodes[g].line == d.line =>
+                {
+                    *ty
+                }
+                _ => None,
+            })
+    }
+
     pub fn require_assigned(&mut self, vd: VarDefId, at: NodeId) {
         if self.ast.vardefs[vd].assigned {
             return;
@@ -236,10 +252,33 @@ impl<'a> TypeCheck<'a> {
         let len_of = self.ast.nodes.iter().any(
             |m| matches!(&m.kind, NodeKind::Dot { obj, name: f, .. } if *obj == at && f == "len"),
         );
+        // A later global's type is the one it declares (§11.1: its `.len`
+        // is "known without running code"). Its size is found once; a read
+        // of it while that is under way is a cycle.
+        if len_of
+            && self.ast.vardefs[vd].is_global
+            && self.ast.vardefs[vd].ty.is_none()
+            && let Some(t) = self.declared_global_type(vd)
+        {
+            self.ast.vardefs[vd].ty = Some(t);
+            if matches!(
+                self.ast.types[t].kind,
+                TypeKind::Array {
+                    akind: ArrayKind::Fixed,
+                    ..
+                }
+            ) {
+                self.array_size(t);
+            }
+        }
         if len_of
             && self.ast.vardefs[vd].is_global
             && let Some(t) = self.ast.vardefs[vd].ty
-            && let TypeKind::Array { size, .. } = self.ast.types[t].kind
+            && let TypeKind::Array {
+                size,
+                akind: ArrayKind::Fixed,
+                ..
+            } = self.ast.types[t].kind
         {
             if size >= 0 {
                 return;

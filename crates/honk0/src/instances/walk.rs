@@ -230,13 +230,7 @@ impl Ctx<'_> {
             return;
         };
         let Some(h) = crate::lower_effects::named_handler(self.ast, &handler_name) else {
-            // An inline instance: honk0 does not specialize it.
-            let mut inner = env.clone();
-            inner.remove(&g);
-            for &a in &handler_args {
-                self.walk(a, &inner);
-            }
-            return self.walk(body, &inner);
+            return self.install_inline(n, g, env);
         };
         let k = self.insts.len();
         let (h2, args, entry) = self.instance(h, g.clone(), handler_args, env);
@@ -262,6 +256,57 @@ impl Ctx<'_> {
             self.renamed.entry(orig.clone()).or_default().push(k);
             inner.insert(orig, k);
         }
+        self.walk(body, &inner);
+    }
+
+    /// `with g = C { members } { body }`: an inline handler named as
+    /// instance K, whose `g::m(...)` calls its members (effects §3.7).
+    fn install_inline(&mut self, n: NodeId, g: String, env: &Env) {
+        let NodeKind::WithExpr {
+            handler_name,
+            inline_members,
+            body,
+            ..
+        } = self.ast.nodes[n].kind.clone()
+        else {
+            return;
+        };
+        let k = self.insts.len();
+        let cap_q = crate::lower_effects::effect_qname(self.ast, &handler_name, "");
+        let (cleaf, cns, _) = split_name(&cap_q, "");
+        let cap_id = self
+            .ast
+            .find_ns(cns)
+            .and_then(|t| t.effect_map.get(cleaf).copied());
+        self.ast
+            .surface
+            .inst_caps
+            .insert(g.clone(), cleaf.to_string());
+        self.insts.push(super::Inst {
+            name: g.clone(),
+            cap: cap_q.clone(),
+            orig: cap_q.clone(),
+            pools: Default::default(),
+        });
+        let own: Env = Env::from([("Self".to_string(), k)]);
+        if let Some(c) = cap_id
+            && self.mentions_self(c)
+        {
+            let c2 = self.spec_cap(c, k, &own);
+            self.insts[k].cap = c2.clone();
+            if let NodeKind::WithExpr { handler_name, .. } = &mut self.ast.nodes[n].kind {
+                *handler_name = c2;
+            }
+        }
+        let mut members_env = env.clone();
+        members_env.insert("Self".to_string(), k);
+        for m in &inline_members {
+            self.walk(m.body, &members_env);
+            let pool = super::spec::storage(k, &m.name);
+            self.show(pool, format!("{g}.{}", m.name));
+        }
+        let mut inner = env.clone();
+        inner.insert(g, k);
         self.walk(body, &inner);
     }
 }

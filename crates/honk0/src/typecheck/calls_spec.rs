@@ -38,6 +38,7 @@ impl<'a> TypeCheck<'a> {
         if self.ast.functions[sf].broken_sig {
             self.abandon();
         }
+        self.become_frame_args(&mi.paramtypes, argvals, callnode);
         if self.ast.functions[sf].is_nested
             && self.lex_frame_sf(mi.env, sf) >= 0
             && !self.declsiteof.contains_key(&(mi.env, sf))
@@ -144,16 +145,27 @@ impl<'a> TypeCheck<'a> {
             let shallow = self.ast.types[pt].ref_sub().is_some_and(|s| {
                 matches!(self.ast.types[s].kind, TypeKind::Slice { .. }) && !self.ast.types[s].cq
             });
+            // A local `let` of an adaptable float expression (flow_decl:
+            // `const_lit`) has no writable reference (§6.3): a parameter
+            // written without a right takes it read-only (§9.5, §9.7). Once
+            // a use has adapted it, binding it at all is the error
+            // note_writable_ref reports.
+            let adapts = ar.alts.iter().any(|a| {
+                a.root.is_some_and(|d| {
+                    self.ast.vardefs[d].const_lit && self.ast.vardefs[d].const_use.is_none()
+                })
+            });
             let mut ra = RootArg::default();
             ra.unknown = if isrs { ar.none() } else { ar.unknown() };
-            ra.writable = argvals[i].prov.writable && (!self.ast.types[pt].cq || shallow);
+            ra.writable =
+                argvals[i].prov.writable && !adapts && (!self.ast.types[pt].cq || shallow);
             ra.reusable = if self.ast.types[pt].carries_pool(&self.ast.types) {
                 argvals[i].prov.reusable
             } else {
                 0
             };
             ra.exact = ar.exact();
-            ra.held_exact = holder && ra.exact && !self.ast.functions[sf].is_rec;
+            ra.held_exact = holder && ra.exact && !self.fn_is_rec(sf);
 
             let pointee = if isrs {
                 Some(self.pointee_of(pt))

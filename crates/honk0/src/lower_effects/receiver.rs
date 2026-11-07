@@ -8,7 +8,7 @@
 //! This applies to the shape honk0 can copy: a top-level receiver generic
 //! over that one parameter, which calls the parameter by name and passes it
 //! nowhere else; a block literal that may `return` is copied as a statement
-//! of a function with one written result (`receiver_return`).
+//! of a function whose results are written (`receiver_return`).
 
 use crate::ast::*;
 use crate::clone::{children, clone_tree};
@@ -54,19 +54,18 @@ fn escapes(ast: &Ast, n: NodeId, g: &str) -> bool {
     found
 }
 
-fn has_return(ast: &Ast, n: NodeId) -> bool {
-    if matches!(ast.nodes[n].kind, NodeKind::Return { .. }) {
-        return true;
+/// The value counts of the returns in `n` (not in nested functions).
+fn returns(ast: &Ast, n: NodeId, out: &mut Vec<usize>) {
+    if let NodeKind::Return { vals, .. } = &ast.nodes[n].kind {
+        out.push(vals.len());
     }
     if matches!(
         ast.nodes[n].kind,
         NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
     ) {
-        return false;
+        return;
     }
-    let mut found = false;
-    children(ast, n, |c| found |= has_return(ast, c));
-    found
+    children(ast, n, |c| returns(ast, c, out));
 }
 
 /// Whether a `with` in `n` handling one of `effects` encloses a call of `g`.
@@ -155,15 +154,21 @@ pub fn copy_receivers(ast: &mut Ast) {
                 continue;
             };
             // A block that may return from its function: as a statement of
-            // a function with one written result.
+            // that function, whose results are written.
             let mut escape = None;
-            if has_return(ast, body) {
+            let mut counts = Vec::new();
+            returns(ast, body, &mut counts);
+            if !counts.is_empty() {
                 let ef = super::receiver_return::enclosing_fn(ast, ast.nodes[call].line);
-                let ret = ef.and_then(|ef| match ast.functions[ef].rets[..] {
-                    [r] => Some(r),
-                    _ => None,
+                // (Each return gives the function's results, or one call
+                // giving them all.)
+                let rets = ef.map(|ef| ast.functions[ef].rets.clone()).filter(|r| {
+                    counts
+                        .iter()
+                        .all(|&k| k == r.len() || (k == 1 && r.len() > 1))
                 });
-                let (Some(ret), true) = (ret, i < stmts.len() && ast.functions[f].rets.len() <= 1)
+                let (Some(rets), true) =
+                    (rets, i < stmts.len() && ast.functions[f].rets.len() <= 1)
                 else {
                     i += 1;
                     continue;
@@ -171,10 +176,12 @@ pub fn copy_receivers(ast: &mut Ast) {
                 escape = Some((
                     super::receiver_return::Escape {
                         flag: format!("__fv_returned{}", next + 1),
-                        value: format!("__fv_value{}", next + 1),
+                        values: (0..rets.len())
+                            .map(|k| format!("__fv_value{}_{k}", next + 1))
+                            .collect(),
                         copy_ret: ast.functions[f].rets.first().copied(),
                     },
-                    ret,
+                    rets,
                 ));
             }
             let body = match &escape {
@@ -188,7 +195,8 @@ pub fn copy_receivers(ast: &mut Ast) {
             next += 1;
             let line = ast.nodes[call].line;
             let decl = ast.new_node(NodeKind::FnDecl(f), line);
-            let copied = clone_tree(ast, decl);
+            let mut ctx = crate::clone::ExpansionClone::new(String::new());
+            let copied = crate::clone::clone_node(ast, decl, &mut Some(&mut ctx));
             let NodeKind::FnDecl(c) = ast.nodes[copied].kind else {
                 i += 1;
                 continue;
@@ -224,12 +232,13 @@ pub fn copy_receivers(ast: &mut Ast) {
             i += 2;
             if let Some((e, ret)) = escape {
                 let line = ast.nodes[call].line;
-                let (decls, check) = super::receiver_return::around_call(ast, &e, ret, line);
+                let (decls, check) = super::receiver_return::around_call(ast, &e, &ret, line);
                 stmts.insert(i, check);
+                let n = decls.len();
                 for (k, d) in decls.into_iter().enumerate() {
                     stmts.insert(i - 2 + k, d);
                 }
-                i += 3;
+                i += 1 + n;
             }
         }
         if let NodeKind::Block { stmts: s, .. } = &mut ast.nodes[blk].kind {

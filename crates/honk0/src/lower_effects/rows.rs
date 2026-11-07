@@ -75,7 +75,7 @@ pub fn effect_qname(ast: &Ast, name: &str, ns: &str) -> String {
     q
 }
 
-/// The effect a `with` handles, or None for `Check` and unknown handlers.
+/// The effect a `with` handles (a named handler's, or an inline one's).
 pub fn with_effect(ast: &Ast, n: NodeId) -> Option<String> {
     let NodeKind::WithExpr {
         handler_name,
@@ -85,9 +85,6 @@ pub fn with_effect(ast: &Ast, n: NodeId) -> Option<String> {
     else {
         return None;
     };
-    if handler_name == "Check" {
-        return None;
-    }
     if !is_inline && let Some(h) = named_handler(ast, handler_name) {
         let e = &ast.handlers[h];
         return Some(effect_qname(ast, &e.effect_name, ""));
@@ -179,6 +176,13 @@ impl Rows {
             }
         }
         Callee::None
+    }
+
+    /// Whether `name` names a nested function declared in `ctx` or a
+    /// function around it.
+    pub fn nested_here(&self, ast: &Ast, ctx: Option<FnId>, name: &str) -> bool {
+        matches!(self.resolve(ast, ctx, name, ""), Callee::Fns(fs)
+            if !fs.is_empty() && fs.iter().all(|&f| ast.functions[f].is_nested))
     }
 
     /// The row of an overload set: what any of its members performs.
@@ -332,7 +336,9 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
             return;
         }
         let Some(ctx) = self.ctx else { return };
-        if self.is_local(name) {
+        // A local, parameter, generic or nested function of that name
+        // shadows os's (language §7.5).
+        if self.is_local(name) || self.rows.nested_here(self.ast, self.ctx, name) {
             return;
         }
         let Some(mut fns) = self
@@ -469,7 +475,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                                 let what = format!("{e}::{op}");
                                 self.site(n, handled, SiteKind::Effect(e.clone(), e), &what);
                             }
-                            Callee::Print => {
+                            Callee::Print if !self.is_local("print") => {
                                 let k = SiteKind::Effect("Stdio".into(), "Stdio".into());
                                 self.site(n, handled, k, "print");
                             }
@@ -485,7 +491,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                                     self.site(n, handled, SiteKind::Calls(fns), leaf);
                                 }
                             }
-                            Callee::None => {}
+                            Callee::Print | Callee::None => {}
                         }
                     }
                     NodeKind::Dot { name, .. } => {

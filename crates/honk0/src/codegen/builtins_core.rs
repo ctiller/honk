@@ -676,27 +676,6 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("{} = 0;", v.lenlv));
                 vec![]
             }
-            BuiltinKind::AllocIndex | BuiltinKind::AllocRef => self.emit_alloc(c, &an, ln),
-            BuiltinKind::AllocSlice | BuiltinKind::ReallocSlice | BuiltinKind::FreeSlice => {
-                self.emit_slice_pool(c, &an, ln)
-            }
-            BuiltinKind::Free => {
-                let rlv = self.recv_loc(an[0]);
-                assert!(!rlv.fl.is_empty());
-                let x = self.gen_pure(an[1]);
-                let (i, loc_args) = (self.t(), self.loc_args(ln));
-                let top_fl = self.top(&rlv.flstk);
-                let top_w_fl = self.top_w(&rlv.flstk);
-                self.l(format!(
-                    "int64_t {i} = GS_IDX({x}, {}, {loc_args});",
-                    rlv.lenlv
-                ));
-                self.l(format!(
-                    "*(gs_i64 *){top_fl} = {i};\n{top_w_fl} += 8;\n{}.len++;",
-                    rlv.fl
-                ));
-                vec![]
-            }
             _ => self.fail(ln, format!("builtin not implemented: {}", bdef.name)),
         }
     }

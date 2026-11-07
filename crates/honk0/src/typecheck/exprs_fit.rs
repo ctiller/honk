@@ -171,7 +171,7 @@ impl<'a> TypeCheck<'a> {
                 });
             let in_cycle = spec.is_some_and(|s| {
                 let sf = self.ast.fnspecs[s].sf;
-                self.ast.fnspecs[s].in_cycle || self.ast.functions[sf].is_rec
+                self.ast.fnspecs[s].in_cycle || self.fn_is_rec(sf)
             });
             if let Some(spec_id) = spec
                 && !self.cycle_storable_roots(&roots)
@@ -179,8 +179,7 @@ impl<'a> TypeCheck<'a> {
                 && in_cycle
             {
                 let sf = self.ast.fnspecs[spec_id].sf;
-                let joined = if !self.ast.functions[sf].is_rec
-                    && self.ast.fnspecs[spec_id].joined_at.line > 0
+                let joined = if !self.fn_is_rec(sf) && self.ast.fnspecs[spec_id].joined_at.line > 0
                 {
                     let (sf_name, wh) = (
                         &self.ast.functions[sf].name,

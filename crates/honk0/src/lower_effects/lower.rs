@@ -133,10 +133,16 @@ impl<'a> Lowerer<'a> {
         };
         // A nested function's declaration already bound the handlers around
         // it; only those installed since need a copy.
+        // A copy made earlier and declared here again (in a copy of the
+        // function that declares it) is bound by that declaration too.
         let bound: Env = match made {
             None if fns.iter().all(|&f| self.ast.functions[f].is_nested) => {
                 let leaf = split_name(name, ns).0;
                 let d = self.declared.iter().rev().find(|(n, _)| n == leaf);
+                d.map(|(_, e)| e.clone()).unwrap_or_default()
+            }
+            Some(_) => {
+                let d = self.declared.iter().rev().find(|(n, _)| n == name);
                 d.map(|(_, e)| e.clone()).unwrap_or_default()
             }
             _ => Vec::new(),
@@ -253,19 +259,18 @@ impl<'a> Lowerer<'a> {
             NodeKind::FnDecl(f) => {
                 let f = *f;
                 let name = self.ast.functions[f].name.clone();
-                if !self.made.contains_key(&name) {
-                    self.declared.push((name, env.clone()));
-                    if !env.is_empty() && !self.pristine.contains_key(&f) {
-                        if let Some(r) = self.rows.rows.get(f) {
-                            self.pristine_rows.insert(f, r.clone());
-                        }
-                        let line = self.ast.functions[f].line;
-                        let decl = self.ast.new_node(NodeKind::FnDecl(f), line);
-                        let mut ctx = ExpansionClone::new(String::new());
-                        let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
-                        if let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind {
-                            self.pristine.insert(f, c);
-                        }
+                let made = self.made.contains_key(&name);
+                self.declared.push((name, env.clone()));
+                if !made && !env.is_empty() && !self.pristine.contains_key(&f) {
+                    if let Some(r) = self.rows.rows.get(f) {
+                        self.pristine_rows.insert(f, r.clone());
+                    }
+                    let line = self.ast.functions[f].line;
+                    let decl = self.ast.new_node(NodeKind::FnDecl(f), line);
+                    let mut ctx = ExpansionClone::new(String::new());
+                    let copied = clone_node(self.ast, decl, &mut Some(&mut ctx));
+                    if let NodeKind::FnDecl(c) = self.ast.nodes[copied].kind {
+                        self.pristine.insert(f, c);
                     }
                 }
                 if let Some(b) = self.ast.functions[f].body {
@@ -356,11 +361,7 @@ impl<'a> Lowerer<'a> {
         // A generic struct's default is spelled here only if it does not
         // name a type parameter, which only the struct's instance binds.
         let generic = !args.is_empty();
-        let tparams: Vec<String> = self.ast.structs[st]
-            .generics
-            .iter()
-            .map(|g| g.name.clone())
-            .collect();
+        let tparams = self.ast.structs[st].generics.clone();
         let mut add = Vec::new();
         for f in &self.ast.structs[st].fields {
             if let Some(d) = f.default_val
@@ -389,8 +390,15 @@ impl<'a> Lowerer<'a> {
         let method_format =
             matches!(&self.ast.nodes[callee].kind, NodeKind::Dot { name, .. } if name == "format");
         let render = method_format
-            || matches!(&self.ast.nodes[callee].kind, NodeKind::Ident { name, ns }
-                if ns.is_empty() && matches!(name.as_str(), "print" | "str" | "format"));
+            || match self.ast.nodes[callee].kind.clone() {
+                NodeKind::Ident { name, ns } => {
+                    ns.is_empty()
+                        && matches!(name.as_str(), "print" | "str" | "format")
+                        && !self.is_local(&name)
+                        && !self.rows.nested_here(self.ast, self.ctx, &name)
+                }
+                _ => false,
+            };
         // A call of `format` renders through the builtin, which finds the
         // overloads (and their copies) itself.
         let builtin_format = render
@@ -422,7 +430,7 @@ impl<'a> Lowerer<'a> {
                         };
                     }
                 }
-                Callee::Print => {
+                Callee::Print if !self.is_local("print") => {
                     if let Some(&(_, w)) = env.iter().find(|(h, _)| h == "Stdio")
                         && let Some(target) = self.withs[w].ops.get("write_out")
                     {
@@ -494,7 +502,7 @@ impl<'a> Lowerer<'a> {
         };
         let line = self.ast.nodes[n].line;
         let Some(effect) = with_effect(self.ast, n) else {
-            return self.walk(n, env);
+            return;
         };
         let mut stmts = Vec::new();
         let (members, tyargs) = match named_handler(self.ast, &handler_name).filter(|_| !is_inline)
@@ -687,16 +695,17 @@ fn calls_something(ast: &Ast, n: NodeId) -> bool {
     found
 }
 
-/// Whether `n` names any of `names` (as an identifier or a callee's
-/// qualifier), or writes a type at all.
-fn names_any(ast: &Ast, n: NodeId, names: &[String]) -> bool {
+/// Whether `n` names any of the type parameters `names`: as an
+/// identifier or a callee's qualifier, or in a type it writes.
+fn names_any(ast: &Ast, n: NodeId, names: &[GenericParam]) -> bool {
+    let mentions = |t: TypeId| super::handlers::mentions(ast, t, names);
     let hit = match &ast.nodes[n].kind {
         NodeKind::Ident { name, .. } => {
             let first = name.split("::").next().unwrap_or(name);
-            names.iter().any(|g| g == first)
+            names.iter().any(|g| g.name == first)
         }
-        NodeKind::AsCast { .. } | NodeKind::StructLit { .. } => true,
-        NodeKind::Call { tyargs, .. } => !tyargs.is_empty(),
+        NodeKind::AsCast { ty, .. } | NodeKind::StructLit { ty, .. } => mentions(*ty),
+        NodeKind::Call { tyargs, .. } => tyargs.iter().any(|&t| mentions(t)),
         _ => false,
     };
     let mut found = hit;

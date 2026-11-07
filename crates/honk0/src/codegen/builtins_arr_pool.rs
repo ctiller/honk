@@ -352,136 +352,6 @@ impl<'a> CodeGen<'a> {
         self.l(format!("{} += {nn};", v.lenlv));
     }
 
-    pub fn emit_alloc(&mut self, c: NodeId, an: &[NodeId], ln: Line) -> Vec<String> {
-        let lv = self.recv_loc(an[0]);
-        assert!(!lv.fl.is_empty() && !lv.stk.is_empty());
-        let (v, elem) = (
-            self.array_view(&lv),
-            self.array_view(&lv).elem.expect("v.elem missing"),
-        );
-        let (esz, ev, iv) = (
-            self.fixed_size(elem),
-            self.elem_value(an[1], elem),
-            self.t(),
-        );
-        let (top_fl, top_w_fl) = (self.top(&lv.flstk), self.top_w(&lv.flstk));
-        self.l(format!("int64_t {iv};\nif ({}.len > 0) {{\n    {}.len--;\n    {top_w_fl} -= 8;\n    {iv} = *(gs_i64 *){top_fl};\n}} else {{\n    {iv} = {};\n}}", lv.fl, lv.fl, lv.lenlv));
-        let (e, ct, eaddr) = (self.t(), self.ct(elem, true), self.elem_addr(&v, &iv));
-        self.l(format!("{ct} *{e} = ({ct} *)({eaddr});"));
-        self.store_elem_at(an[1], elem, &e, &ev, ln);
-        let top_w = self.top_w(&lv.stk);
-        self.l(format!(
-            "if ({iv} == {}) {{\n    {}++;\n    {top_w} += {esz};\n}}",
-            lv.lenlv, lv.lenlv
-        ));
-        let bkind_id = self.ast.nodes[c].call_info.as_ref().unwrap().builtin;
-        if bkind_id == BuiltinKind::AllocIndex as i32 {
-            vec![iv]
-        } else {
-            vec![self.new_elem_result(&e, elem, &lv, self.ast.nodes[c].line)]
-        }
-    }
-
-    pub fn emit_slice_pool(&mut self, c: NodeId, an: &[NodeId], ln: Line) -> Vec<String> {
-        let lv = self.recv_loc(an[0]);
-        assert!(!lv.fl.is_empty() && !lv.stk.is_empty());
-        let (v, elem) = (
-            self.array_view(&lv),
-            self.array_view(&lv).elem.expect("v.elem missing"),
-        );
-        let esz = self.fixed_size(elem);
-        assert!(esz > 0);
-        let pool_check = self.ast.nodes[c].call_info.as_ref().unwrap().pool_check;
-        let bkind = self.ast.nodes[c].call_info.as_ref().unwrap().builtin;
-        let indexof = |cg: &mut Self, sv: &str| -> String {
-            let i = cg.t();
-            if !pool_check {
-                cg.l(format!("int64_t {i} = {sv}.len ? ((uint8_t *){sv}.data - (uint8_t *)({})) / {esz} : 0;", v.elems));
-                return i;
-            }
-            cg.l(format!("int64_t {i} = 0;\nif ({sv}.len) {{"));
-            cg.ind += 1;
-            let (off, largs) = (cg.t(), cg.loc_args(ln));
-            cg.l(format!("uint64_t {off} = (uint64_t)((uintptr_t){sv}.data - (uintptr_t)({}));\nif ({off} % {esz} || {off} / {esz} >= (uint64_t)({}) || (uint64_t){sv}.len > (uint64_t)({}) - {off} / {esz}) gs_abort(GS_E_POOLSLICE, {largs});\n{i} = (int64_t)({off} / {esz});", v.elems, lv.lenlv, lv.lenlv));
-            cg.ind -= 1;
-            cg.l("}");
-            i
-        };
-        if bkind == BuiltinKind::FreeSlice as i32 {
-            let sv = self.gen_pure(an[1]);
-            let i = indexof(self, &sv);
-            let span_args = self.span_args(&lv);
-            self.l(format!("gs_spans_free({span_args}, {i}, {sv}.len);"));
-            return vec![];
-        }
-        let (i, n): (String, String);
-        let def_init = self.ast.nodes[c]
-            .call_info
-            .as_ref()
-            .unwrap()
-            .default_init
-            .expect("default_init missing");
-        if bkind == BuiltinKind::AllocSlice as i32 {
-            n = self.slice_len(an[1], elem, ln, "GS_E_ARRAYLEN", None);
-            i = self.t();
-            let run = self.place_run(&lv, &n);
-            self.l(format!("int64_t {i} = {run};"));
-            self.emit_slice_extend(&lv, &format!("{i} + {n}"), esz);
-            self.emit_default_elems(&v, &i, &n, def_init);
-        } else {
-            let sv = self.gen_pure(an[1]);
-            n = self.slice_len(an[2], elem, ln, "GS_E_ARRAYLEN", None);
-            let cur_i = indexof(self, &sv);
-            let ol = self.t();
-            let span_args = self.span_args(&lv);
-            self.l(format!("int64_t {ol} = {sv}.len;\nif ({n} <= {ol}) {{\n    gs_spans_free({span_args}, {cur_i} + {n}, {ol} - {n});\n}} else {{"));
-            self.ind += 1;
-            let run = self.place_run(&lv, &n);
-            self.l(format!(
-                "if ({ol} == 0) {{\n    {cur_i} = {run};\n}} else if ({cur_i} + {ol} != {}) {{",
-                lv.lenlv
-            ));
-            self.ind += 1;
-            let ni = self.t();
-            let eaddr_ni = self.elem_addr(&v, &ni);
-            let eaddr_i = self.elem_addr(&v, &cur_i);
-            self.l(format!("int64_t {ni} = gs_spans_regrow({span_args}, {}, {cur_i}, {ol}, {n});\nif ({ni} != {cur_i}) memmove({eaddr_ni}, {eaddr_i}, (size_t)({ol} * {esz}));\n{cur_i} = {ni};", lv.lenlv));
-            self.ind -= 1;
-            self.l("}");
-            self.emit_slice_extend(&lv, &format!("{cur_i} + {n}"), esz);
-            self.emit_default_elems(
-                &v,
-                &format!("{cur_i} + {ol}"),
-                &format!("{n} - {ol}"),
-                def_init,
-            );
-            self.ind -= 1;
-            self.l("}");
-            i = cur_i;
-        }
-        let (r, slice_t) = (self.t(), self.ast.slice_of(elem, ln));
-        let (sct, ect, eaddr) = (
-            self.ct(slice_t, true),
-            self.ct(elem, true),
-            self.elem_addr(&v, &i),
-        );
-        self.l(format!("{sct} {r} = {{ ({ect} *)({eaddr}), {n} }};"));
-        vec![r]
-    }
-
-    pub fn place_run(&mut self, lv: &Loc, n: &str) -> String {
-        let span_args = self.span_args(lv);
-        format!(
-            "({}.len ? gs_spans_alloc({span_args}, {}, {n}) : {})",
-            lv.fl, lv.lenlv, lv.lenlv
-        )
-    }
-
-    pub fn span_args(&mut self, lv: &Loc) -> String {
-        let top_w = self.top_w(&lv.flstk);
-        format!("{}.base, &{}.len, &({top_w})", lv.fl, lv.fl)
-    }
-
     pub fn slice_len(
         &mut self,
         n: NodeId,
@@ -512,16 +382,6 @@ impl<'a> CodeGen<'a> {
             return format!("gs_abort_msg((const uint8_t *){cstr}, {sz}, {largs})");
         }
         format!("gs_abort({error}, {largs})")
-    }
-
-    pub fn emit_slice_extend(&mut self, lv: &Loc, end: &str, esz: i64) {
-        let ext = self.t();
-        self.l(format!(
-            "int64_t {ext} = {end} - {};\nif ({ext} > 0) {{\n    {} += {ext};",
-            lv.lenlv, lv.lenlv
-        ));
-        self.bump(&lv.stk, &format!("{ext} * {esz}"));
-        self.l("}");
     }
 
     pub fn bulk_default_loop(&mut self, loop_node: NodeId) -> bool {
@@ -658,29 +518,5 @@ impl<'a> CodeGen<'a> {
             ));
         }
         true
-    }
-
-    pub fn emit_default_elems(&mut self, v: &ArrView, first: &str, count: &str, init: NodeId) {
-        let elem = v.elem.expect("v.elem missing");
-        let esz = self.fixed_size(elem);
-        if !self.has_field_defaults(elem) {
-            let eaddr = self.elem_addr(v, &format!("({first})"));
-            self.l(format!("GS_MEMZERO({eaddr}, (size_t)(({count}) * {esz}));"));
-            return;
-        }
-        let k = self.t();
-        self.l(format!("for (int64_t {k} = 0; {k} < {count}; {k}++) {{"));
-        self.ind += 1;
-        let (e, ct, eaddr) = (
-            self.t(),
-            self.ct(elem, true),
-            self.elem_addr(v, &format!("({first} + {k})")),
-        );
-        self.l(format!("{ct} *{e} = ({ct} *)({eaddr});"));
-        self.push_sc(SC_PLAIN);
-        self.gen_any(init, Dst::lvalue(format!("(*{e})"), Some(elem)));
-        self.pop_sc();
-        self.ind -= 1;
-        self.l("}");
     }
 }

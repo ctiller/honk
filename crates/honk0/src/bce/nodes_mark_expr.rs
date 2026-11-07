@@ -606,12 +606,6 @@ impl<'a> Bce<'a> {
                     let step = (st.ok && st.b.kind == BaseKind::Zero).then_some(st.off);
                     self.grow_shrink_kill(rn, 1, step, false);
                 }
-            } else if bi == BuiltinKind::AllocIndex as i32
-                || bi == BuiltinKind::AllocRef as i32
-                || bi == BuiltinKind::AllocSlice as i32
-                || bi == BuiltinKind::ReallocSlice as i32
-            {
-                self.grow_shrink_kill(rn, 1, None, true);
             } else if bi == BuiltinKind::Format as i32 {
                 self.grow_shrink_kill(rn, 1, None, false);
             } else if bi == BuiltinKind::ToBytes as i32 || bi == BuiltinKind::ThreadWait as i32 {

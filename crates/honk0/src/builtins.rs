@@ -5,9 +5,7 @@ pub const BF_MEMBER: u32 = 1 << 0;
 pub const BF_PROPERTY: u32 = 1 << 1;
 pub const BF_TYARGS: u32 = 1 << 2;
 pub const BF_WRITE: u32 = 1 << 3;
-pub const BF_REUSABLE: u32 = 1 << 4;
 pub const BF_SHRINKS: u32 = 1 << 5;
-pub const BF_SLICEPOOL: u32 = 1 << 6;
 pub const BF_OUTARG: u32 = 1 << 7;
 
 pub const BR_FIXED: u32 = 1 << 0;
@@ -71,12 +69,6 @@ pub enum BuiltinKind {
     PopN,
     Resize,
     Clear,
-    AllocIndex,
-    AllocRef,
-    Free,
-    AllocSlice,
-    ReallocSlice,
-    FreeSlice,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,7 +100,7 @@ macro_rules! def {
     };
 }
 
-pub const BUILTIN_DEFS: [BuiltinDef; 39] = [
+pub const BUILTIN_DEFS: [BuiltinDef; 33] = [
     def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
     def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
     def!(
@@ -372,72 +364,6 @@ pub const BUILTIN_DEFS: [BuiltinDef; 39] = [
         "",
         BF_MEMBER | BF_WRITE | BF_SHRINKS
     ),
-    def!(
-        BuiltinKind::AllocIndex,
-        "alloc_index",
-        2,
-        2,
-        "e",
-        "i",
-        BR_GROW,
-        "allocate in",
-        BF_MEMBER | BF_WRITE | BF_REUSABLE
-    ),
-    def!(
-        BuiltinKind::AllocRef,
-        "alloc_ref",
-        2,
-        2,
-        "e",
-        "r",
-        BR_GROW,
-        "allocate in",
-        BF_MEMBER | BF_WRITE | BF_REUSABLE
-    ),
-    def!(
-        BuiltinKind::Free,
-        "free",
-        2,
-        2,
-        "i",
-        "",
-        BR_GROW,
-        "",
-        BF_MEMBER | BF_WRITE | BF_REUSABLE
-    ),
-    def!(
-        BuiltinKind::AllocSlice,
-        "alloc_slice",
-        2,
-        2,
-        "",
-        "s",
-        BR_GROW,
-        "allocate in",
-        BF_MEMBER | BF_WRITE | BF_SLICEPOOL
-    ),
-    def!(
-        BuiltinKind::ReallocSlice,
-        "realloc_slice",
-        3,
-        3,
-        "",
-        "s",
-        BR_GROW,
-        "allocate in",
-        BF_MEMBER | BF_WRITE | BF_SLICEPOOL
-    ),
-    def!(
-        BuiltinKind::FreeSlice,
-        "free_slice",
-        2,
-        2,
-        "",
-        "",
-        BR_GROW,
-        "",
-        BF_MEMBER | BF_WRITE | BF_SLICEPOOL
-    ),
 ];
 
 pub fn lookup_builtin(name: &str) -> Option<&'static BuiltinDef> {
@@ -462,7 +388,7 @@ mod tests {
 
     #[test]
     fn test_builtins_table() {
-        assert_eq!(BUILTIN_DEFS.len(), 39);
+        assert_eq!(BUILTIN_DEFS.len(), 33);
         for (i, def) in BUILTIN_DEFS.iter().enumerate() {
             assert_eq!(def.kind as usize, i);
             assert_eq!(builtin_of(def.kind).name, def.name);

@@ -189,77 +189,6 @@ impl TypeCheck<'_> {
         }
     }
 
-    /// A shrink through a reference needs it declared `excl` (§9.6, §9.7):
-    /// `xs.pop()` for a parameter or reference variable `xs: T[>..]&`.
-    pub fn check_shrink_right(&mut self, c: NodeId, recv: NodeId) {
-        self.shrink_right(Err(c), recv, "shrinking");
-    }
-
-    /// Lending `recv` on with `excl`, reported at `at`, needs the right too.
-    pub fn check_shrink_right_at(&mut self, at: crate::diag::Line, recv: NodeId) {
-        self.shrink_right(Ok(at), recv, "lending");
-    }
-
-    fn shrink_right(&mut self, at: Result<crate::diag::Line, NodeId>, recv: NodeId, verb: &str) {
-        let recv = self.lent(recv);
-        // A field path reached through a reference without excl: that
-        // reference grants at most append, whatever the field's right
-        // (§9.6, §9.7).
-        if matches!(self.ast.nodes[recv].kind, NodeKind::Dot { .. }) {
-            let mut b = recv;
-            while let NodeKind::Dot { obj, .. } = self.ast.nodes[b].kind {
-                b = obj;
-            }
-            let through = self.ast.nodes[b].vdef.is_some_and(|v| {
-                let d = &self.ast.vardefs[v];
-                d.is_param
-                    && d.ty.is_some_and(|t| {
-                        matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
-                            && !self.ast.types[t].excl
-                    })
-            });
-            if through {
-                let name = self.expr_str(recv);
-                let msg = if verb == "lending" {
-                    format!("lending {name} exclusively needs the excl right (§9.6)")
-                } else {
-                    format!("shrinking {name} needs the excl right (§9.6)")
-                };
-                match at {
-                    Ok(l) => self.error_line(l, msg),
-                    Err(c) => self.error(c, msg),
-                }
-            }
-            return;
-        }
-        let NodeKind::Ident { name, .. } = &self.ast.nodes[recv].kind else {
-            return;
-        };
-        let Some(vd) = self.ast.nodes[recv].vdef else {
-            return;
-        };
-        // A reference variable takes its initializer's right (§9.7), which
-        // honk0 tracks only where its type is written.
-        if !self.ast.vardefs[vd].is_param && !self.written_ref_local(vd) {
-            return;
-        }
-        let Some(t) = self.ast.vardefs[vd].ty else {
-            return;
-        };
-        if matches!(self.ast.types[t].kind, TypeKind::Ref { .. }) && !self.ast.types[t].excl {
-            let name = name.clone();
-            let msg = if verb == "lending" {
-                format!("lending {name} exclusively needs the excl right (§9.6)")
-            } else {
-                format!("shrinking {name} needs the excl right (§9.6)")
-            };
-            match at {
-                Ok(l) => self.error_line(l, msg),
-                Err(c) => self.error(c, msg),
-            }
-        }
-    }
-
     /// An argument lent to an `excl` parameter is written `excl e`, and
     /// only such a parameter takes one (§9.6); a method receiver lends
     /// without the marker.
@@ -345,46 +274,6 @@ impl TypeCheck<'_> {
             };
             self.error_line(at, format!("growing {name} needs the append right (§9.6)"));
         }
-    }
-
-    /// Whether local reference `vd` holds less than excl where honk0 can
-    /// tell: its type is written, or its initializer is a call, which
-    /// grants excl only if its result is declared so (§9.6).
-    fn written_ref_local(&self, vd: VarDefId) -> bool {
-        let d = &self.ast.vardefs[vd];
-        self.ast.nodes.iter().any(|n| {
-            let NodeKind::VarDecl {
-                names, ty, inits, ..
-            } = &n.kind
-            else {
-                return false;
-            };
-            if !names.contains(&d.name)
-                || n.line.file_idx != d.line.file_idx
-                || n.line.line != d.line.line
-            {
-                return false;
-            }
-            ty.is_some()
-                || inits.first().is_some_and(|&i| {
-                    // A call's result, or a reference stored in an element or
-                    // field: it grants what its type declares.
-                    let stored = match self.ast.nodes[i].kind {
-                        NodeKind::Call { .. } => true,
-                        NodeKind::Index { .. } | NodeKind::Dot { .. } => {
-                            self.ast.nodes[i].expr_type.is_some_and(|t| {
-                                matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
-                            })
-                        }
-                        _ => false,
-                    };
-                    stored
-                        && self.ast.nodes[i].excl_at.is_none()
-                        && !self.ast.nodes[i]
-                            .expr_type
-                            .is_some_and(|t| self.ast.types[t].excl)
-                })
-        })
     }
 
     /// A reference to a whole array is a borrow of it though it refers into

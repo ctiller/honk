@@ -75,8 +75,8 @@ pub fn check_index_pools(ast: &mut Ast) -> bool {
         }
         for t in ix_types {
             let ix = ast.types[t].ix.as_ref().unwrap();
-            let mut parts = ix.name.split('.');
-            let (Some(x), Some(m), None) = (parts.next(), parts.next(), parts.next()) else {
+            let parts: Vec<&str> = ix.name.split('.').collect();
+            let [x, m, ..] = parts[..] else {
                 continue;
             };
             let x = x.rsplit("::").next().unwrap_or(x);
@@ -87,29 +87,39 @@ pub fn check_index_pools(ast: &mut Ast) -> bool {
             else {
                 continue;
             };
-            let Some(member) = ast.effects[cap].members.iter().find(|d| d.name == m) else {
-                continue;
+            let cap_name = ast.effects[cap].name.clone();
+            let member = ast.effects[cap].members.iter().find(|d| d.name == m);
+            // "`a` names a pool member of a capability instance" (§3.11):
+            // the member `X.m` itself, which the capability declares.
+            let msg = if parts.len() > 2 {
+                format!(
+                    "the array of an index type must be a pool member of a capability instance, and {} is a path under {x}.{m} (§3.11)",
+                    ix.name
+                )
+            } else if let Some(member) = member {
+                let ret = member.rets.first().copied();
+                if ret.is_some_and(|r| grow_only_ref(ast, r)) {
+                    continue;
+                }
+                let shown = ret.map_or_else(String::new, |r| {
+                    let mut s = String::new();
+                    crate::dump::dump_type(ast, r, &mut s, usize::MAX);
+                    format!(", and {x}.{m} returns {s}")
+                });
+                format!(
+                    "the array of an index type must be a grow-only pool member, one returning T[>..]&{shown} (§3.11)"
+                )
+            } else {
+                format!(
+                    "the array of an index type must be a pool member of a capability instance, and {x}'s capability {cap_name} has no member {m} (§3.11)"
+                )
             };
-            let ret = member.rets.first().copied();
-            if ret.is_some_and(|r| grow_only_ref(ast, r)) {
-                continue;
-            }
-            let shown = ret.map_or_else(String::new, |r| {
-                let mut s = String::new();
-                crate::dump::dump_type(ast, r, &mut s, usize::MAX);
-                format!(", and {x}.{m} returns {s}")
-            });
             let at = if ix.at.line > 0 {
                 ix.at
             } else {
                 ast.types[t].line
             };
-            bad = Some((
-                at,
-                format!(
-                    "the array of an index type must be a grow-only pool member, one returning T[>..]&{shown} (§3.11)"
-                ),
-            ));
+            bad = Some((at, msg));
             break 'decls;
         }
     }

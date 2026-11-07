@@ -14,10 +14,10 @@ const CHECK: [&str; 9] = [
 ];
 
 /// Runs the program's initializers; reports the first that fails. Only a
-/// program some global initializer of which calls code needs the run.
+/// program some global initializer of which may fail needs the run.
 pub fn eval_global_initializers(path: &Path, src: &str, ast: &mut Ast) {
-    let calls = ast.surface.global_inits.values().any(|&(_, c)| c);
-    if !calls || ast.main_function().is_none() {
+    let may_fail = ast.surface.global_inits.values().any(|&(_, c)| c);
+    if !may_fail || ast.main_function().is_none() {
         return;
     }
     let Ok(Some(jit_c)) = crate::exec::jit_c_for(path, src, ast) else {

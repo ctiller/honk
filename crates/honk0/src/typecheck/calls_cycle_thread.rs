@@ -166,7 +166,7 @@ impl<'a> TypeCheck<'a> {
         }
         if let Some(os) = self.ast.vardefs[u].owner_spec {
             let sf = self.ast.fnspecs[os].sf;
-            return !self.ast.fnspecs[os].in_cycle && !self.ast.functions[sf].is_rec;
+            return !self.ast.fnspecs[os].in_cycle && !self.fn_is_rec(sf);
         }
         false
     }

@@ -66,6 +66,7 @@ impl<'a> TypeCheck<'a> {
         }
         let mut vals = Vec::new();
         let mut diverged = false;
+        let mut become_void = false;
         let rets_known = self.ast.fnspecs[tspec].rets_known;
         let tspec_rets = self.ast.fnspecs[tspec].rets.clone();
         let expectone = |i: usize| -> Option<TypeId> {
@@ -79,6 +80,10 @@ impl<'a> TypeCheck<'a> {
         self.constslot = false;
         let prev_inreturn = self.inreturn;
         self.inreturn = true;
+        let prev_become = self.become_call;
+        if ns == crate::parser::capability::EXIT_BECOME && vals_nodes.len() == 1 {
+            self.become_call = Some((vals_nodes[0], tspec));
+        }
         if vals_nodes.len() == 1 {
             let one = if rets_known && tspec_rets.len() == 1 {
                 Some(tspec_rets[0])
@@ -133,6 +138,14 @@ impl<'a> TypeCheck<'a> {
             } else if v.ty == Some(self.ast.void_type) && !self.reachable {
                 // `return abort(..)` never returns: it types as the result.
                 diverged = true;
+            } else if v.ty == Some(self.ast.void_type)
+                && ns == crate::parser::capability::EXIT_BECOME
+                && rets_known
+                && tspec_rets.is_empty()
+            {
+                // `become f(..)` of a function with no result, from one
+                // (§7.12): the call, then a return.
+                become_void = true;
             } else {
                 if v.ty == Some(self.ast.void_type) {
                     self.error(r, "cannot return a valueless expression");
@@ -161,6 +174,24 @@ impl<'a> TypeCheck<'a> {
                 tail: None,
                 broken_at: -1,
             };
+        } else if become_void {
+            let line = self.ast.nodes[r].line;
+            let ret = self.ast.new_node(
+                NodeKind::Return {
+                    vals: Vec::new(),
+                    from: String::new(),
+                    ns,
+                },
+                line,
+            );
+            self.ast.nodes[ret].target = self.ast.nodes[r].target;
+            self.ast.nodes[ret].target_spec = self.ast.nodes[r].target_spec;
+            self.ast.nodes[ret].expr_type = Some(self.ast.void_type);
+            self.ast.nodes[r].kind = NodeKind::Block {
+                stmts: vec![vals_nodes[0], ret],
+                tail: None,
+                broken_at: -1,
+            };
         } else if let NodeKind::Return {
             vals: ref mut r_vals,
             ..
@@ -169,6 +200,7 @@ impl<'a> TypeCheck<'a> {
             *r_vals = vals_nodes;
         }
         self.inreturn = prev_inreturn;
+        self.become_call = prev_become;
         self.constslot = prev_constslot;
         if vals.is_empty() && rets_known && !tspec_rets.is_empty() && !diverged {
             let sf_name = &self.ast.functions[self.frames[tf_idx].sf.unwrap()].name;
@@ -554,5 +586,63 @@ impl<'a> TypeCheck<'a> {
         let vd = &self.ast.vardefs[rt];
         let depth = usize::try_from(vd.depth).unwrap_or(0);
         vd.is_global || depth < fi || (depth == fi && vd.is_param)
+    }
+
+    /// `become f(args)` (language §7.12): "No argument may be a reference,
+    /// slice, or holder rooted in the function's own locals, by-value
+    /// parameters, or temporaries".
+    pub fn become_frame_args(&mut self, paramtypes: &[TypeId], argvals: &[Val], callnode: NodeId) {
+        let Some((c, tspec)) = self.become_call else {
+            return;
+        };
+        if c != callnode {
+            return;
+        }
+        let args = self.ast.value_arg_nodes(callnode);
+        for (i, &pt) in paramtypes.iter().enumerate() {
+            let Some(v) = argvals.get(i) else { continue };
+            let isrs = self.ast.types[pt].is_ref_or_slice();
+            if (!isrs && !self.holds_plain_ref(pt)) || v.isnull {
+                continue;
+            }
+            let roots = if isrs {
+                v.as_roots().clone()
+            } else {
+                self.contents_of(v)
+            };
+            let in_frame = |vd: &VarDef| {
+                vd.is_temp
+                    || (vd.owner_spec == Some(tspec)
+                        && !(vd.is_param
+                            && vd.ty.is_some_and(|t| self.ast.types[t].is_ref_or_slice())))
+            };
+            let Some(r) = roots
+                .alts
+                .iter()
+                .filter_map(|a| a.root)
+                .find(|&r| in_frame(&self.ast.vardefs[r]))
+            else {
+                continue;
+            };
+            let mut at = args.get(i).copied().unwrap_or(callnode);
+            // (`&x` and `x[a..b]` name `x`.)
+            while let NodeKind::Unary {
+                op: crate::token::TType::BitAnd,
+                expr: x,
+            }
+            | NodeKind::SliceExpr { obj: x, .. } = self.ast.nodes[at].kind
+            {
+                at = x;
+            }
+            let name = match &self.ast.nodes[at].kind {
+                NodeKind::Ident { name, .. } => name.clone(),
+                _ if self.ast.vardefs[r].is_temp => "a temporary".to_string(),
+                _ => self.ast.vardefs[r].name.clone(),
+            };
+            self.error(
+                at,
+                format!("become cannot pass {name}: it is rooted in this frame"),
+            );
+        }
     }
 }

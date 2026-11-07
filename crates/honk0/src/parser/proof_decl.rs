@@ -62,6 +62,7 @@ impl Parser<'_, '_> {
             is_extern: false,
             is_export: false,
             is_rec: false,
+            nonrec_read: Default::default(),
             is_thread: false,
             is_spec: false,
             is_property: false,

@@ -519,7 +519,9 @@ impl<'a> TypeCheck<'a> {
                     };
                     let mut ok = check_safe(self, lo) && check_safe(self, hi);
                     for i in lo + 1..hi {
-                        if !supplied[i] && !fields[i].is_pad {
+                        // An omitted optional with no default is `null`
+                        // (§4.4): nothing runs for it.
+                        if !supplied[i] && !fields[i].is_pad && get_init_val(i).is_some() {
                             ok = ok && check_safe(self, i);
                         }
                     }

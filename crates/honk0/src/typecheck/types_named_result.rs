@@ -1,7 +1,5 @@
-use std::collections::HashSet;
-
 use crate::ast::*;
-use crate::clone::walk::run_children;
+use crate::clone::walk::{frame_locals, run_children};
 use crate::token::ArrayKind;
 
 use super::state::*;
@@ -27,18 +25,7 @@ impl<'a> TypeCheck<'a> {
         {
             return false;
         }
-        let mut top = false;
-        if let NodeKind::Block { stmts, .. } = &self.ast.nodes[body].kind {
-            for &st in stmts {
-                if matches!(self.ast.nodes[st].kind, NodeKind::VarDecl { .. })
-                    && self.ast.nodes[st].defs.as_slice() == [vd]
-                {
-                    top = true;
-                    break;
-                }
-            }
-        }
-        if !top {
+        if !frame_locals(self.ast, body).contains(&vd) {
             return false;
         }
         let is_grow_or_gs = matches!(
@@ -76,16 +63,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn named_result_of(&mut self, spec: FnSpecId) -> Option<VarDefId> {
         let body = self.ast.fnspecs[spec].body?;
-        let mut top = HashSet::new();
-        if let NodeKind::Block { stmts, .. } = &self.ast.nodes[body].kind {
-            for &st in stmts {
-                if matches!(self.ast.nodes[st].kind, NodeKind::VarDecl { .. })
-                    && self.ast.nodes[st].defs.len() == 1
-                {
-                    top.insert(self.ast.nodes[st].defs[0]);
-                }
-            }
-        }
+        let top = frame_locals(self.ast, body);
         let mut cand = None;
         let mut ok = true;
         let consider = |ast: &Ast, v: NodeId, cand: &mut Option<VarDefId>, ok: &mut bool| {

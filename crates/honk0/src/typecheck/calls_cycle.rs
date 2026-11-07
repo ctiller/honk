@@ -114,6 +114,17 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// Whether function `f` is known to be in a recursive cycle (§7.8). A
+    /// false answer is recorded: if `f` is found recursive later in this
+    /// pass, whatever relied on it is checked again (typecheck_program).
+    pub fn fn_is_rec(&self, f: FnId) -> bool {
+        let sf = &self.ast.functions[f];
+        if !sf.is_rec {
+            sf.nonrec_read.set(true);
+        }
+        sf.is_rec
+    }
+
     pub fn validate_cycle(&mut self, spec: FnSpecId, callnode: NodeId) {
         let sf = self.ast.fnspecs[spec].sf;
         self.ast.functions[sf].is_rec = true;

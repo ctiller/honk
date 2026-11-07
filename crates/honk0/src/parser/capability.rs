@@ -399,8 +399,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
-    /// Where a global's initializer starts, and whether it calls code, as
-    /// written: compile-time evaluation reports there (language §11.1).
+    /// Where a global's initializer starts, and whether evaluating it may
+    /// fail, as written: compile-time evaluation reports there (language
+    /// §11.1). Literals, names, field reads and aggregates of them cannot
+    /// fail; an operator, index, cast or call may (§6.2, §9.3).
     pub fn note_global_init(&mut self, g: NodeId) {
         let NodeKind::VarDecl { inits, .. } = &self.ast.nodes[g].kind else {
             return;
@@ -412,14 +414,26 @@ impl<'a, 'b> Parser<'a, 'b> {
                 _ => ast.nodes[n].line,
             }
         }
-        fn calls(ast: &Ast, n: NodeId) -> bool {
-            let mut found = matches!(ast.nodes[n].kind, NodeKind::Call { .. });
-            crate::clone::children(ast, n, |c| found |= calls(ast, c));
+        fn may_fail(ast: &Ast, n: NodeId) -> bool {
+            let mut found = !matches!(
+                ast.nodes[n].kind,
+                NodeKind::IntLit { .. }
+                    | NodeKind::FltLit { .. }
+                    | NodeKind::StrLit { .. }
+                    | NodeKind::BoolLit(_)
+                    | NodeKind::NullLit
+                    | NodeKind::SelfRef
+                    | NodeKind::Ident { .. }
+                    | NodeKind::Dot { .. }
+                    | NodeKind::ArrayLit { .. }
+                    | NodeKind::StructLit { .. }
+            );
+            crate::clone::children(ast, n, |c| found |= may_fail(ast, c));
             found
         }
         if let Some(&i) = inits.first() {
             let at = start(self.ast, i);
-            let c = calls(self.ast, i);
+            let c = may_fail(self.ast, i);
             self.ast.surface.global_inits.insert(g, (at, c));
         }
     }

@@ -193,6 +193,9 @@ pub struct SFunction {
     pub is_extern: bool,
     pub is_export: bool,
     pub is_rec: bool,
+    /// The typecheck read `is_rec` as false for this function (§7.8): if
+    /// it is found recursive later, what it decided must be checked again.
+    pub nonrec_read: std::cell::Cell<bool>,
     pub is_thread: bool,
     pub is_spec: bool,
     pub is_property: bool,

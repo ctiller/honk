@@ -1,10 +1,30 @@
+//! A `become` self call reuses the frame (language §7.12): the function's
+//! body becomes a loop, and each such `become f(args)` evaluates its
+//! arguments into the next activation's parameters and continues it.
+//!
+//! The body `B` of `fn f(p...)` becomes
+//!
+//! ```text
+//! var t = p; ...            (one per parameter some become passes anew)
+//! loop { p = t; ...  B' }   (`.=` for a reference or slice parameter)
+//! ```
+//!
+//! where each `become f(a...)` in `B` is `{ t = a; ...  continue; }`. The
+//! arguments are evaluated first; leaving the loop's body then runs the
+//! frame's pending `defer` blocks and releases its data-stack regions, and
+//! only then do the parameters take the new values (§7.12 "Order").
+//!
+//! A `become` inside a loop of `B`'s own is `{ t = a; ...  go = true;
+//! break; }`, and each such loop is followed by `if go { continue; }` (or
+//! `if go { break; }` inside another), with `go` cleared at the top.
+
 use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::clone::walk::{children, run_children};
 use crate::diag::Line;
 use crate::optimize::state::*;
-use crate::token::{IntStorage, TType};
+use crate::token::TType;
 
 pub use super::tre_analysis::*;
 
@@ -13,9 +33,25 @@ pub struct TailRecursion<'a> {
     pub sp: FnSpecId,
     pub facts: &'a mut HashMap<VarDefId, VarFacts>,
     pub tail_loops: &'a mut i32,
-    pub rt: Option<TypeId>,
     pub tails: HashMap<NodeId, Tail>,
-    pub bound: HashMap<VarDefId, NodeId>,
+    /// Each rebound parameter's variable holding the next activation's value.
+    pub tmps: HashMap<VarDefId, VarDefId>,
+    /// The body's own loops a step leaves, each with whether another such
+    /// loop encloses it; and the flag the steps in them set.
+    pub loops: HashMap<NodeId, bool>,
+    pub go: Option<VarDefId>,
+}
+
+/// What `collect` tracks on its way down.
+#[derive(Default)]
+pub struct Path {
+    /// The body's own loops around here.
+    loops: Vec<NodeId>,
+    /// Loops that are void statements of a block (a check can follow them).
+    stmts: std::collections::HashSet<NodeId>,
+    /// Inside an early-exit block within one of those loops (whose `break`
+    /// it would take).
+    early: bool,
 }
 
 impl<'a> TailRecursion<'a> {
@@ -30,9 +66,10 @@ impl<'a> TailRecursion<'a> {
             sp,
             facts,
             tail_loops,
-            rt: None,
             tails: HashMap::new(),
-            bound: HashMap::new(),
+            tmps: HashMap::new(),
+            loops: HashMap::new(),
+            go: None,
         }
     }
 
@@ -55,13 +92,13 @@ impl<'a> TailRecursion<'a> {
         self.stmt(kind, ln)
     }
 
-    fn vardecl(&mut self, def: VarDefId, init: NodeId, is_var: bool, ln: Line) -> NodeId {
+    fn vardecl(&mut self, def: VarDefId, init: NodeId, ln: Line) -> NodeId {
         let (names, ty) = (
             vec![self.ast.vardefs[def].name.clone()],
             self.ast.vardefs[def].ty,
         );
         let kind = NodeKind::VarDecl {
-            is_var,
+            is_var: true,
             is_const: false,
             is_global: false,
             is_pub: false,
@@ -86,17 +123,8 @@ impl<'a> TailRecursion<'a> {
         };
         let r = self.stmt(kind, ln);
         self.ast.nodes[r].target = Some(self.ast.fnspecs[self.sp].sf);
+        self.ast.nodes[r].target_spec = Some(self.sp);
         r
-    }
-
-    fn bin(&mut self, op: TType, lhs: NodeId, rhs: NodeId, ln: Line) -> NodeId {
-        let id = self.ast.new_node(NodeKind::Binary { op, lhs, rhs }, ln);
-        self.ast.nodes[id].expr_type = self.rt;
-        id
-    }
-
-    pub fn compound_base(comp: TType) -> Option<TType> {
-        compound_base(comp)
     }
 
     pub fn self_call(&self, n: NodeId) -> Option<NodeId> {
@@ -104,145 +132,34 @@ impl<'a> TailRecursion<'a> {
         (info.builtin < 0 && info.dispatch.is_empty() && info.spec == Some(self.sp)).then_some(n)
     }
 
-    pub fn resz_type(ast: &Ast, ty: TypeId) -> bool {
-        resz_type(ast, ty)
+    /// A reference or slice parameter is rebound (`.=`), any other assigned.
+    fn is_view(&self, p: VarDefId) -> bool {
+        self.ast.vardefs[p].ty.is_some_and(|t| {
+            matches!(
+                self.ast.types[t].kind,
+                TypeKind::Ref { .. } | TypeKind::Slice { .. }
+            )
+        })
     }
 
+    fn bind_op(&self, p: VarDefId) -> TType {
+        [TType::Assign, TType::DotAssign][self.is_view(p) as usize]
+    }
+
+    /// Whether the loop can carry parameter `p`: a fixed value (what a
+    /// `become` passes by value, §7.12), or a reference or slice, whose
+    /// argument typecheck has shown is rooted outside the frame.
     pub fn rebindable(&self, p: VarDefId) -> bool {
         let pv = &self.ast.vardefs[p];
         let Some(ty) = pv.ty else { return false };
-        // A scalar a nested function captures is read there within this
-        // activation, so the loop's current value is the one it reads.
-        if pv.captured && !Optimizer::scalar_type(self.ast, Some(ty)) {
-            return false;
-        }
-        if Optimizer::scalar_type(self.ast, Some(ty)) {
-            return true;
-        }
-        matches!(&self.ast.types[ty].kind, TypeKind::Ref { len_storage: None, sub, .. }
-            if pv.reusable == 0 && pv.ref_prov.reusable == 0 && !Self::resz_type(self.ast, *sub))
-    }
-
-    pub fn pure(&self, n: NodeId) -> bool {
-        Optimizer::as_literal(self.ast, n).is_some()
-            || self.ast.nodes[n].vdef.is_some_and(|v| {
-                matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
-                    && !self.ast.vardefs[v].is_global
-                    && Optimizer::unwritten(self.ast, self.facts, v)
-            })
-    }
-
-    fn chs(&self, n: NodeId) -> Vec<NodeId> {
-        let mut v = Vec::new();
-        run_children(self.ast, n, |ch| v.push(ch));
-        v
-    }
-
-    pub fn collect_bound(&mut self, n: NodeId) {
-        match &self.ast.nodes[n].kind {
-            NodeKind::VarDecl {
-                inits,
-                results: false,
-                ..
-            } => {
-                if let ([def], [init]) = (self.ast.nodes[n].defs.as_slice(), inits.as_slice()) {
-                    self.bound.insert(*def, *init);
-                }
+        match &self.ast.types[ty].kind {
+            TypeKind::Ref {
+                len_storage: None, ..
             }
-            NodeKind::MatchExpr { scrutinee, arms } => {
-                arms.iter().filter_map(|a| a.binder).for_each(|b| {
-                    self.bound.insert(b, *scrutinee);
-                });
-            }
-            _ => {}
+            | TypeKind::Slice { .. } => pv.reusable == 0 && pv.ref_prov.reusable == 0,
+            TypeKind::Ref { .. } => false,
+            _ => super::basecase::fixed_type_of(self.ast, ty),
         }
-        self.chs(n)
-            .into_iter()
-            .for_each(|ch| self.collect_bound(ch));
-    }
-
-    fn through(&self, t: Option<TypeId>, l: Loc, viewed: bool) -> Loc {
-        let is_r = t.is_some_and(|ty| match self.ast.types[ty].kind {
-            TypeKind::Ref { .. } => true,
-            TypeKind::Slice { .. } => viewed,
-            _ => false,
-        });
-        if is_r && l == Loc::HoldsOut {
-            Loc::Out
-        } else {
-            l
-        }
-    }
-
-    pub fn locate(&self, n: NodeId, viewed: bool) -> Loc {
-        let node = &self.ast.nodes[n];
-        let (ty, v) = (node.expr_type, viewed);
-        match node.kind {
-            NodeKind::NullLit => Loc::Out,
-            NodeKind::Unary {
-                op: TType::BitAnd,
-                expr,
-            } => self.locate(expr, v),
-            NodeKind::Dot { obj, .. } if node.is_field() => {
-                self.through(ty, self.locate(obj, v), v)
-            }
-            NodeKind::Index { obj, .. } => self.through(ty, self.locate(obj, true), v),
-            NodeKind::SliceExpr { obj, .. } => self.locate(obj, true),
-            NodeKind::Ident { .. } => match node.vdef {
-                Some(vdef) => {
-                    let vd = &self.ast.vardefs[vdef];
-                    let Some(ty) = vd.ty else { return Loc::Any };
-                    if vd.is_global || vd.owner_spec != Some(self.sp) {
-                        Loc::Out
-                    } else if vd.is_param {
-                        self.through(Some(ty), Loc::HoldsOut, v)
-                    } else if let Some(&init) = self.bound.get(&vdef) {
-                        // (A `var` never written after its binding is as a
-                        // `let`; a reference `var` is written by rebinding.)
-                        let fixed = match self.ast.types[ty].kind {
-                            TypeKind::Ref { .. } => !self.rebound(vdef),
-                            _ => Optimizer::unwritten(self.ast, self.facts, vdef),
-                        };
-                        if vd.is_var && !fixed {
-                            Loc::Any
-                        } else {
-                            match self.ast.types[ty].kind {
-                                TypeKind::Ref { .. } => self.locate(init, v),
-                                TypeKind::Slice { .. } if v => self.locate(init, true),
-                                TypeKind::Slice { .. } => Loc::Any,
-                                _ => [Loc::HoldsOut, Loc::Any]
-                                    [(self.locate(init, v) == Loc::Any) as usize],
-                            }
-                        }
-                    } else {
-                        Loc::Any
-                    }
-                }
-                None => Loc::Any,
-            },
-            _ => Loc::Any,
-        }
-    }
-
-    /// Whether the body rebinds reference variable `v` (`v .= x`).
-    fn rebound(&self, v: VarDefId) -> bool {
-        let Some(body) = self.ast.fnspecs[self.sp].body else {
-            return true;
-        };
-        let mut work = vec![body];
-        while let Some(n) = work.pop() {
-            if let NodeKind::Assign {
-                op: TType::DotAssign,
-                lhs,
-                ..
-            } = self.ast.nodes[n].kind
-                && self.ast.nodes[lhs].vdef == Some(v)
-            {
-                return true;
-            }
-            run_children(self.ast, n, |c| work.push(c));
-        }
-        false
     }
 
     pub fn abandons(&self, n: NodeId, breaks: bool) -> bool {
@@ -266,12 +183,8 @@ impl<'a> TailRecursion<'a> {
         found
     }
 
-    fn is_ref(&self, p: VarDefId) -> bool {
-        self.ast.vardefs[p]
-            .ty
-            .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
-    }
-
+    /// The parameters self call `c` passes anew, with their arguments; false
+    /// if the loop cannot carry one.
     pub fn rebinds(&self, c: NodeId, out: &mut Vec<(VarDefId, NodeId)>) -> bool {
         let (an, params) = (
             self.ast.value_arg_nodes(c),
@@ -281,36 +194,18 @@ impl<'a> TailRecursion<'a> {
             return false;
         }
         for (&p, &arg) in params.iter().zip(&an) {
-            let (is_id, is_r) = (self.ast.nodes[arg].vdef == Some(p), self.is_ref(p));
-            // (A reference or slice parameter passed on unchanged.)
-            let is_view = is_r
-                || self.ast.vardefs[p]
-                    .ty
-                    .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Slice { .. }));
-            if is_id
-                && (Optimizer::unwritten(self.ast, self.facts, p)
-                    || (is_view && !self.ast.vardefs[p].is_var))
+            // (A parameter passed on unchanged; no argument rebinds a view.)
+            if self.ast.nodes[arg].vdef == Some(p)
+                && (self.is_view(p) || Optimizer::unwritten(self.ast, self.facts, p))
             {
                 continue;
             }
-            if !self.rebindable(p) || (is_r && self.locate(arg, false) != Loc::Out) {
+            if !self.rebindable(p) {
                 return false;
             }
             out.push((p, arg));
         }
         true
-    }
-
-    pub fn classify(&self, v: NodeId, t: &mut Tail) -> bool {
-        let ty = self.ast.nodes[v].expr_type;
-        if !Optimizer::same_type(self.ast, ty, self.rt) {
-            return false;
-        }
-        if let Some(c) = self.self_call(v) {
-            *t = Tail { call: c };
-            return true;
-        }
-        false
     }
 
     fn var_ref(&mut self, v: VarDefId, ln: Line) -> NodeId {
@@ -329,106 +224,56 @@ impl<'a> TailRecursion<'a> {
 
     fn clone_tmp_var(&mut self, p: VarDefId) -> VarDefId {
         let mut nv = self.ast.vardefs[p].clone();
-        (nv.is_param, nv.is_var, nv.captured, nv.owner_spec) = (false, false, false, Some(self.sp));
+        (nv.is_param, nv.is_var, nv.captured, nv.owner_spec) = (false, true, false, Some(self.sp));
+        nv.name = format!("{}__next", nv.name);
         let id = self.ast.vardefs.len();
         self.ast.vardefs.push(nv);
         id
     }
 
-    fn if_single_stmt(&self, n: NodeId) -> Option<(NodeId, NodeId)> {
-        if let NodeKind::IfExpr {
-            then_b,
-            else_b: None,
-            ..
-        } = self.ast.nodes[n].kind
-            && let NodeKind::Block {
-                stmts, tail: None, ..
-            } = &self.ast.nodes[then_b].kind
-            && stmts.len() == 1
-        {
-            return Some((stmts[0], then_b));
-        }
-        None
-    }
-
-    pub fn acc_var_form(&mut self) {
-        let Some(body) = self.ast.fnspecs[self.sp].body else {
-            return;
-        };
-        let (stmts, tail) = match &self.ast.nodes[body].kind {
-            NodeKind::Block { stmts, tail, .. } => (stmts.clone(), *tail),
-            _ => return,
-        };
-        let (Some(t), Some(&last)) = (tail, stmts.last()) else {
-            return;
-        };
-        let Some(v) = self.ast.nodes[t].vdef else {
-            return;
-        };
-        let vd = &self.ast.vardefs[v];
-        if vd.is_global || vd.captured || self.facts.get(&v).is_some_and(|f| f.addrof != 0) {
-            return;
-        }
-        if !Optimizer::same_type(self.ast, vd.ty, self.rt)
-            || !Optimizer::same_type(self.ast, self.ast.nodes[t].expr_type, self.rt)
-        {
-            return;
-        }
-        let (target, in_then, then_id) = self
-            .if_single_stmt(last)
-            .map_or((last, false, 0), |(s, tb)| (s, true, tb));
-        let a = &self.ast.nodes[target];
-        let (op, lhs, rhs, a_ln) = match a.kind {
-            NodeKind::Assign { op, lhs, rhs } if !a.pointee => (op, lhs, rhs, a.line),
-            _ => return,
-        };
-        if self.ast.nodes[lhs].vdef != Some(v) {
-            return;
-        }
-        let (Some(binop), Some(c)) = (Self::compound_base(op), self.self_call(rhs)) else {
-            return;
-        };
-        if !Optimizer::same_type(self.ast, self.ast.nodes[rhs].expr_type, self.rt)
-            || !self.rebinds(c, &mut Vec::new())
-        {
-            return;
-        }
-        let v_ref = self.var_ref(v, a_ln);
-        let bin_node = self.bin(binop, v_ref, rhs, a_ln);
-        let ret = self.ret(bin_node, a_ln);
-        if in_then {
-            if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[then_id].kind {
-                stmts[0] = ret;
-            }
-        } else if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[body].kind {
-            *stmts.last_mut().unwrap() = ret;
-            *tail = None;
-            self.ast.nodes[body].expr_type = Some(self.ast.void_type);
-        }
-    }
-
     pub fn step(&mut self, r: NodeId, tl: Tail) -> NodeId {
         let ln = self.ast.nodes[r].line;
-        let mut stmts = Vec::new();
         let mut rb = Vec::new();
         self.rebinds(tl.call, &mut rb);
-        let mut tmps = Vec::new();
-        if rb.len() > 1 {
-            for &(p, val) in &rb {
-                let id = self.clone_tmp_var(p);
-                stmts.push(self.vardecl(id, val, false, ln));
-                tmps.push(id);
-            }
+        let mut stmts = Vec::new();
+        for (p, arg) in rb {
+            let t = self.tmps[&p];
+            let target = self.var_ref(t, ln);
+            let op = self.bind_op(p);
+            stmts.push(self.assign(op, target, arg, ln));
         }
-        for (i, &(p, arg)) in rb.iter().enumerate() {
-            let val = tmps.get(i).map_or(arg, |&tmp| self.var_ref(tmp, ln));
-            let op = [TType::Assign, TType::DotAssign][self.is_ref(p) as usize];
-            let target = self.var_ref(p, ln);
-            stmts.push(self.assign(op, target, val, ln));
-            self.facts.entry(p).or_default().writes += 1;
+        if tl.in_loop {
+            let go = self.go.unwrap();
+            stmts.push(self.set_go(go, true, ln));
+            stmts.push(self.stmt(NodeKind::Break(None), ln));
+        } else {
+            stmts.push(self.stmt(NodeKind::Continue, ln));
         }
-        stmts.push(self.stmt(NodeKind::Continue, ln));
         self.block(stmts, ln)
+    }
+
+    fn set_go(&mut self, go: VarDefId, v: bool, ln: Line) -> NodeId {
+        let lhs = self.var_ref(go, ln);
+        let rhs = self.ast.new_node(NodeKind::BoolLit(v), ln);
+        self.ast.nodes[rhs].expr_type = Some(self.ast.bool_type);
+        self.assign(TType::Assign, lhs, rhs, ln)
+    }
+
+    /// `if go { continue; }` after a loop a step leaves (`break` when the
+    /// loop is inside another).
+    fn go_check(&mut self, nested: bool, ln: Line) -> NodeId {
+        let cond = self.var_ref(self.go.unwrap(), ln);
+        let jump = [NodeKind::Continue, NodeKind::Break(None)][nested as usize].clone();
+        let j = self.stmt(jump, ln);
+        let then_b = self.block(vec![j], ln);
+        self.stmt(
+            NodeKind::IfExpr {
+                cond,
+                then_b,
+                else_b: None,
+            },
+            ln,
+        )
     }
 
     pub fn rw_slot(&mut self, slot: &mut NodeId) {
@@ -441,14 +286,29 @@ impl<'a> TailRecursion<'a> {
     pub fn rw_walk(&mut self, n: NodeId) {
         match &self.ast.nodes[n].kind {
             NodeKind::Block { stmts, tail, .. } => {
+                let (orig, had_tail) = (stmts.len(), tail.is_some());
                 let mut v: Vec<_> = stmts.iter().chain(tail).copied().collect();
                 for s in &mut v {
                     self.rw_slot(s);
                 }
+                // A loop a step leaves is followed by the check of `go`.
+                let mut out = Vec::new();
+                let mut moved_tail = false;
+                for (i, &s) in v.iter().enumerate() {
+                    out.push(s);
+                    if let Some(&nested) = self.loops.get(&s) {
+                        let ln = self.ast.nodes[s].line;
+                        out.push(self.go_check(nested, ln));
+                        moved_tail |= i == orig;
+                    }
+                }
                 if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[n].kind {
-                    let n_s = stmts.len();
-                    stmts.copy_from_slice(&v[..n_s]);
-                    *tail = tail.map(|_| v[n_s]);
+                    if had_tail && !moved_tail {
+                        *tail = out.pop();
+                    } else {
+                        *tail = None;
+                    }
+                    *stmts = out;
                 }
             }
             NodeKind::IfExpr { then_b, else_b, .. } => {
@@ -475,20 +335,18 @@ impl<'a> TailRecursion<'a> {
                     }
                 }
             }
-            _ => self.chs(n).into_iter().for_each(|ch| self.rw_walk(ch)),
+            _ => {
+                let mut kids = Vec::new();
+                run_children(self.ast, n, |ch| kids.push(ch));
+                kids.into_iter().for_each(|ch| self.rw_walk(ch));
+            }
         }
     }
 
-    pub fn diverges(ast: &Ast, n: NodeId) -> bool {
-        diverges(ast, n)
-    }
-
+    /// Whether the body holds a self call and nothing that rules the loop
+    /// out (a callee needing this activation, as `return … from` does).
     pub fn applicable(&self, n: NodeId, selfcalls: &mut bool) -> bool {
-        let (node, sf) = (&self.ast.nodes[n], self.ast.fnspecs[self.sp].sf);
-        if matches!(&node.kind, NodeKind::Return { vals, .. } if node.target == Some(sf) && vals.len() != 1)
-        {
-            return false;
-        }
+        let node = &self.ast.nodes[n];
         if let Some(info) = &node.call_info {
             *selfcalls |= self.self_call(n).is_some();
             let bad = |sp| self.ast.fnspecs[sp].needs.contains(&self.sp);
@@ -503,91 +361,118 @@ impl<'a> TailRecursion<'a> {
         ok
     }
 
-    pub fn collect(&self, n: NodeId, tailok: bool, found: &mut Vec<(NodeId, Tail)>) {
+    /// The self call a `become` at `n` makes, if `n` is one.
+    fn become_at(&self, n: NodeId) -> Option<NodeId> {
         let (node, sf) = (&self.ast.nodes[n], self.ast.fnspecs[self.sp].sf);
-        if tailok && node.target == Some(sf) {
-            let mut tl = Tail::default();
-            if let NodeKind::Return { vals, ns, .. } = &node.kind
-                && ns == crate::parser::capability::EXIT_BECOME
-                && matches!(vals.as_slice(), [val] if self.classify(*val, &mut tl))
-            {
-                found.push((n, tl));
-            }
+        let marked = |r: NodeId, k: usize| {
+            self.ast.nodes[r].target == Some(sf)
+                && matches!(&self.ast.nodes[r].kind, NodeKind::Return { vals, ns, .. }
+                    if vals.len() == k && ns == crate::parser::capability::EXIT_BECOME)
+        };
+        match &node.kind {
+            NodeKind::Return { vals, .. } if marked(n, 1) => self.self_call(vals[0]),
+            // (`become f(..)` of no result: the call, then a marked return.)
+            NodeKind::Block {
+                stmts, tail: None, ..
+            } => match stmts[..] {
+                [c, r] if marked(r, 0) => self.self_call(c),
+                _ => None,
+            },
+            _ => None,
         }
-        if let NodeKind::Call { callee, args, .. } = &node.kind {
-            let (c, args, b) = (
-                *callee,
-                args.clone(),
-                node.call_info.as_ref().and_then(|i| i.fv_body),
-            );
-            self.collect(c, tailok, found);
-            args.iter().for_each(|&a| self.collect(a, tailok, found));
-            if let Some(b) = b {
-                self.collect(b, false, found)
+    }
+
+    /// The `become` self calls of the body, outside function values; the
+    /// loops of its own they are in are recorded in `self.loops`.
+    pub fn collect(&mut self, n: NodeId, path: &mut Path, found: &mut Vec<(NodeId, Tail)>) {
+        if let Some(call) = self.become_at(n) {
+            // A step leaves the loops around it by `break`: each must be a
+            // block's statement, with no early-exit block taking it.
+            let ok = path.loops.iter().all(|l| path.stmts.contains(l)) && !path.early;
+            if ok {
+                for (i, &l) in path.loops.iter().enumerate() {
+                    self.loops.insert(l, i > 0);
+                }
+                let in_loop = !path.loops.is_empty();
+                found.push((n, Tail { call, in_loop }));
             }
             return;
+        }
+        let node = &self.ast.nodes[n];
+        if let NodeKind::Call { callee, args, .. } = &node.kind {
+            // (Not into a function value's body.)
+            let (c, args) = (*callee, args.clone());
+            self.collect(c, path, found);
+            args.iter().for_each(|&a| self.collect(a, path, found));
+            return;
+        }
+        if let NodeKind::Block { stmts, tail, .. } = &node.kind {
+            for &s in stmts.iter().chain(tail) {
+                let k = &self.ast.nodes[s];
+                let void = k
+                    .expr_type
+                    .is_none_or(|t| matches!(self.ast.types[t].kind, TypeKind::Void));
+                let lp = matches!(
+                    k.kind,
+                    NodeKind::While { .. } | NodeKind::LoopExpr { .. } | NodeKind::ForLoop { .. }
+                );
+                if lp && void {
+                    path.stmts.insert(s);
+                }
+            }
         }
         let is_lp = matches!(
             node.kind,
             NodeKind::While { .. } | NodeKind::LoopExpr { .. } | NodeKind::ForLoop { .. }
         );
-        children(self.ast, n, |ch| self.collect(ch, tailok && !is_lp, found));
-    }
-
-    pub fn has_defer(ast: &Ast, n: NodeId) -> bool {
-        !matches!(ast.nodes[n].kind, NodeKind::FnDecl(_))
-            && (matches!(ast.nodes[n].kind, NodeKind::Defer(_)) || {
-                let mut found = false;
-                run_children(ast, n, |ch| found = found || Self::has_defer(ast, ch));
-                found
-            })
+        let early = matches!(node.kind, NodeKind::EarlyBlock(_)) && !path.loops.is_empty();
+        if is_lp {
+            path.loops.push(n);
+        }
+        let saved = path.early;
+        path.early |= early;
+        let mut kids = Vec::new();
+        children(self.ast, n, |ch| kids.push(ch));
+        for ch in kids {
+            self.collect(ch, path, found);
+        }
+        path.early = saved;
+        if is_lp {
+            path.loops.pop();
+        }
     }
 
     pub fn run(&mut self) {
-        let (&[rt], Some(body)) = (
-            self.ast.fnspecs[self.sp].rets.as_slice(),
-            self.ast.fnspecs[self.sp].body,
-        ) else {
+        let Some(body) = self.ast.fnspecs[self.sp].body else {
             return;
         };
-        let TypeKind::PrimInt(storage) = self.ast.types[rt].kind else {
-            return;
-        };
-        if storage == IntStorage::Varint {
-            return;
-        }
-        self.rt = Some(rt);
         let mut selfcalls = false;
-        if Self::has_defer(self.ast, body) || !self.applicable(body, &mut selfcalls) || !selfcalls {
+        if !self.applicable(body, &mut selfcalls) || !selfcalls {
             return;
         }
-        self.collect_bound(body);
-        self.acc_var_form();
-
-        let (tail, tail_is_val) = match self.ast.nodes[body].kind {
+        let tail = match self.ast.nodes[body].kind {
             NodeKind::Block { tail: Some(t), .. } => {
                 let nd = &self.ast.nodes[t];
                 let void = nd
                     .expr_type
-                    .is_some_and(|y| matches!(self.ast.types[y].kind, TypeKind::Void));
+                    .is_none_or(|y| matches!(self.ast.types[y].kind, TypeKind::Void));
                 let if1 = matches!(nd.kind, NodeKind::IfExpr { else_b: None, .. });
-                (Some(t), !void && !if1)
+                (!void && !if1).then_some(t)
             }
-            _ => (None, false),
+            _ => None,
         };
 
         let mut found = Vec::new();
-        self.collect(body, true, &mut found);
+        self.collect(body, &mut Path::default(), &mut found);
         let cands: Vec<_> = found
             .into_iter()
             .filter(|&(_, tl)| self.rebinds(tl.call, &mut Vec::new()))
             .collect();
-
         if cands.is_empty() {
             return;
         }
 
-        if let (true, Some(t)) = (tail_is_val, tail) {
+        if let Some(t) = tail {
             let t_line = self.ast.nodes[t].line;
             let r = self.ret(t, t_line);
             if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[body].kind {
@@ -596,26 +481,61 @@ impl<'a> TailRecursion<'a> {
             }
             self.ast.nodes[body].expr_type = Some(self.ast.void_type);
         }
+
+        let body_ln = self.ast.nodes[body].line;
+        let mut rebound: Vec<VarDefId> = Vec::new();
+        for &(_, tl) in &cands {
+            let mut rb = Vec::new();
+            self.rebinds(tl.call, &mut rb);
+            for (p, _) in rb {
+                if !rebound.contains(&p) {
+                    rebound.push(p);
+                }
+            }
+        }
+        let (mut pre, mut top) = (Vec::new(), Vec::new());
+        for p in rebound {
+            let t = self.clone_tmp_var(p);
+            let init = self.var_ref(p, body_ln);
+            pre.push(self.vardecl(t, init, body_ln));
+            let (lhs, rhs) = (self.var_ref(p, body_ln), self.var_ref(t, body_ln));
+            let op = self.bind_op(p);
+            top.push(self.assign(op, lhs, rhs, body_ln));
+            self.tmps.insert(p, t);
+            self.facts.entry(p).or_default().writes += 1;
+            self.facts.entry(t).or_default().writes += 1;
+        }
+        if !self.loops.is_empty() {
+            let go = self.ast.vardefs.len();
+            self.ast.vardefs.push(VarDef {
+                name: "__become_go".into(),
+                ty: Some(self.ast.bool_type),
+                is_var: true,
+                owner_spec: Some(self.sp),
+                ..Default::default()
+            });
+            self.go = Some(go);
+            self.facts.entry(go).or_default().writes += 2;
+            let init = self.ast.new_node(NodeKind::BoolLit(false), body_ln);
+            self.ast.nodes[init].expr_type = Some(self.ast.bool_type);
+            pre.push(self.vardecl(go, init, body_ln));
+            top.push(self.set_go(go, false, body_ln));
+        }
         self.tails.extend(cands);
         self.rw_walk(body);
 
-        let body_ln = self.ast.nodes[body].line;
-        let mut inner_stmts = match &mut self.ast.nodes[body].kind {
-            NodeKind::Block { stmts, tail, .. } => std::mem::take(stmts)
-                .into_iter()
-                .chain(tail.take())
-                .collect(),
-            _ => Vec::new(),
-        };
-        if inner_stmts.is_empty() || !Self::diverges(self.ast, *inner_stmts.last().unwrap()) {
+        let mut inner_stmts = top;
+        if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[body].kind {
+            inner_stmts.extend(std::mem::take(stmts).into_iter().chain(tail.take()));
+        }
+        if !inner_stmts.last().is_some_and(|&l| diverges(self.ast, l)) {
             inner_stmts.push(self.stmt(NodeKind::Break(None), body_ln));
         }
         let inner = self.block(inner_stmts, body_ln);
         let loop_expr = self.stmt(NodeKind::LoopExpr { body: inner }, body_ln);
-
-        let new_stmts = vec![loop_expr];
+        pre.push(loop_expr);
         if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[body].kind {
-            *stmts = new_stmts;
+            *stmts = pre;
             *tail = None;
         }
         self.ast.nodes[body].expr_type = Some(self.ast.void_type);

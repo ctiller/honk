@@ -29,7 +29,7 @@ impl<'a> TypeCheck<'a> {
         let is_known = s == current
             && !self.ast.fnspecs[s].is_fun_val
             && !self.ast.fnspecs[s].in_cycle
-            && !self.ast.functions[self.ast.fnspecs[s].sf].is_rec;
+            && !self.fn_is_rec(self.ast.fnspecs[s].sf);
 
         let mut before = if is_known {
             self.ast.fnspecs[s].record.class_events.len()
@@ -130,19 +130,9 @@ impl<'a> TypeCheck<'a> {
         let Some(spec) = self.cur_real_frame().spec else {
             return false;
         };
+        // A `var` reference is rebindable, so it is never the path of a
+        // shrink back (§5.2): `same_path` refuses it.
         if m_def.owner_spec != Some(spec) || !self.same_path(mark_of, recv) {
-            return false;
-        }
-        // Through a reference variable that may be rebound, the mark is the
-        // length of whatever it named then (§5.2).
-        if let NodeKind::Ident { name, ns } = self.ast.nodes[self.lent(recv)].kind.clone()
-            && let Some(r) = self.lookup_var(&name, &ns, None)
-            && self.ast.vardefs[r].is_var
-            && self.ast.vardefs[r]
-                .ty
-                .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
-            && self.rebound_in_body(r)
-        {
             return false;
         }
         if self.ast.vardefs[m_id].mark_use.is_none() {
@@ -335,31 +325,5 @@ impl<'a> TypeCheck<'a> {
         r_id != root
             && !self.is_temp(Some(r_id))
             && (self.is_class_root(Some(r_id)) || self.is_class_root(Some(root)))
-    }
-
-    /// Whether the current function's body rebinds `r` (`r .= ...`).
-    fn rebound_in_body(&self, r: VarDefId) -> bool {
-        let Some(sf) = self.cur_real_frame().sf else {
-            return true;
-        };
-        let Some(body) = self.ast.functions[sf].body else {
-            return true;
-        };
-        let name = self.ast.vardefs[r].name.clone();
-        fn walk(ast: &Ast, n: NodeId, name: &str) -> bool {
-            if let NodeKind::Assign {
-                op: crate::token::TType::DotAssign,
-                lhs,
-                ..
-            } = &ast.nodes[n].kind
-                && matches!(&ast.nodes[*lhs].kind, NodeKind::Ident { name: x, .. } if x == name)
-            {
-                return true;
-            }
-            let mut found = false;
-            crate::clone::children(ast, n, |c| found |= walk(ast, c, name));
-            found
-        }
-        walk(self.ast, body, &name)
     }
 }

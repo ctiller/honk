@@ -5,29 +5,27 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn check_assign(&mut self, a: NodeId) {
+        self.check_assign_body(a);
+        // Assigning a value holding a resizable array whole releases its
+        // elements, a shrink its right must allow (§4.4, §5.2, §9.6).
+        if let NodeKind::Assign {
+            op: TType::Assign,
+            lhs,
+            ..
+        } = self.ast.nodes[a].kind
+            && self.ast.nodes[lhs]
+                .expr_type
+                .is_some_and(|t| self.holds_resizable_inline(t))
+        {
+            self.check_shrink_right(lhs, lhs);
+        }
+    }
+
+    fn check_assign_body(&mut self, a: NodeId) {
         let (mut op, lhs, mut rhs) = match &self.ast.nodes[a].kind {
             NodeKind::Assign { op, lhs, rhs } => (*op, *lhs, *rhs),
             _ => unreachable!(),
         };
-        // Assigning a resizable array whole releases its elements, a shrink
-        // its right must allow (§4.4, §5.2, §9.6).
-        if op == TType::Assign
-            && let NodeKind::Ident { name, ns } = self.ast.nodes[lhs].kind.clone()
-            && let Some(vd) = self.lookup_var(&name, &ns, None)
-            && let Some(t) = self.ast.vardefs[vd].ty
-            && let TypeKind::Ref { sub, .. } = self.ast.types[t].kind
-            && matches!(
-                self.ast.types[sub].kind,
-                TypeKind::Array {
-                    akind: crate::token::ArrayKind::Grow | crate::token::ArrayKind::GrowShrink,
-                    ..
-                }
-            )
-        {
-            self.ast.nodes[lhs].vdef = Some(vd);
-            self.check_shrink_right(lhs, lhs);
-        }
-
         if let NodeKind::Ident { name, ns } = self.ast.nodes[rhs].kind.clone() {
             let r = self.lookup_var(&name, &ns, None);
             if let Some(r_id) = r

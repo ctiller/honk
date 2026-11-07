@@ -55,7 +55,7 @@ impl<'a> TypeCheck<'a> {
         // where the call's order is known: outside a recursive cycle.
         let replay_first = !self.ast.fnspecs[spec].in_progress
             && !self.ast.fnspecs[spec].in_cycle
-            && !self.ast.functions[self.ast.fnspecs[spec].sf].is_rec
+            && !self.fn_is_rec(self.ast.fnspecs[spec].sf)
             && !self.ast.fnspecs[spec].is_fun_val;
         if replay_first {
             self.apply_callee_live_shrinks(at, spec, argvals, name);
@@ -98,7 +98,7 @@ impl<'a> TypeCheck<'a> {
 
         let ordered = !self.ast.fnspecs[spec].in_progress
             && !self.ast.fnspecs[spec].in_cycle
-            && !self.ast.functions[self.ast.fnspecs[spec].sf].is_rec
+            && !self.fn_is_rec(self.ast.fnspecs[spec].sf)
             && !self.ast.fnspecs[spec].is_fun_val;
 
         let find_order = |rec: &FnRecord,

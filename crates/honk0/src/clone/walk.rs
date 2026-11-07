@@ -294,6 +294,47 @@ pub struct NamedResultStop {
     pub at: Option<NodeId>,
 }
 
+/// The single-name locals a function body declares in its own frame: in its
+/// blocks and the blocks of its `if` and `match` arms, at any depth
+/// (language §7.3: a named result is any local the returns name), but not in
+/// nested functions or blocks passed to calls. honk0 leaves out loop bodies:
+/// it does not rebuild a named result declared in one at each pass, so it
+/// copies such a local on return instead.
+pub fn frame_locals(ast: &Ast, fn_body: NodeId) -> HashSet<VarDefId> {
+    fn walk(ast: &Ast, n: NodeId, out: &mut HashSet<VarDefId>) {
+        match &ast.nodes[n].kind {
+            NodeKind::Block { stmts, tail, .. } => {
+                for &st in stmts {
+                    let st_node = &ast.nodes[st];
+                    if matches!(st_node.kind, NodeKind::VarDecl { .. }) && st_node.defs.len() == 1 {
+                        out.insert(st_node.defs[0]);
+                    }
+                    walk(ast, st, out);
+                }
+                if let Some(t) = tail {
+                    walk(ast, *t, out);
+                }
+            }
+            NodeKind::EarlyBlock(b) => walk(ast, *b, out),
+            NodeKind::IfExpr { then_b, else_b, .. } => {
+                walk(ast, *then_b, out);
+                if let Some(e) = else_b {
+                    walk(ast, *e, out);
+                }
+            }
+            NodeKind::MatchExpr { arms, .. } => {
+                for b in arms.iter().filter_map(|a| a.body) {
+                    walk(ast, b, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    walk(ast, fn_body, &mut out);
+    out
+}
+
 pub fn named_result_of(
     ast: &Ast,
     fn_body: NodeId,
@@ -302,16 +343,10 @@ pub fn named_result_of(
     result_idx: usize,
     stop_out: Option<&mut NamedResultStop>,
 ) -> Option<VarDefId> {
-    let NodeKind::Block { stmts, tail, .. } = &ast.nodes[fn_body].kind else {
+    let NodeKind::Block { tail, .. } = &ast.nodes[fn_body].kind else {
         return None;
     };
-    let mut top_locals = HashSet::new();
-    for &st in stmts {
-        let st_node = &ast.nodes[st];
-        if matches!(st_node.kind, NodeKind::VarDecl { .. }) && st_node.defs.len() == 1 {
-            top_locals.insert(st_node.defs[0]);
-        }
-    }
+    let top_locals = frame_locals(ast, fn_body);
     struct ReturnCollector<'a> {
         ast: &'a Ast,
         target: FnId,

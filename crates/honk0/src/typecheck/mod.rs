@@ -62,6 +62,8 @@ pub mod nodes_ops;
 pub mod nodes_struct_lit;
 pub mod rights;
 mod rights_capture;
+mod rights_shrink;
+mod rights_source;
 pub mod roots_exemplars;
 pub mod shrink_msg;
 pub mod state;
@@ -422,6 +424,7 @@ impl<'a> TypeCheck<'a> {
             builtinfallback: HashSet::new(),
             castverdicts: Vec::new(),
             lastcallrets: Vec::new(),
+            become_call: None,
             litchecks: Vec::new(),
             litrecord: true,
             contextualfloats: HashSet::new(),
@@ -658,11 +661,14 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
     let mut known = vec![false; n];
     loop {
         let _tc = TypeCheck::new(ast, library, nomain);
+        // Check again only if something read a function as not recursive
+        // that this pass then found recursive: otherwise every read saw what
+        // the next pass would see, and it would decide the same.
         let mut grew = false;
         for (f, k) in known.iter_mut().enumerate() {
             if ast.functions[f].is_rec && !*k {
                 *k = true;
-                grew = true;
+                grew |= ast.functions[f].nonrec_read.get();
             }
         }
         if !grew {

@@ -4,6 +4,7 @@
 mod bounds;
 mod catch;
 mod checks;
+mod completeness;
 mod defaults;
 mod excl_touch;
 mod exits;
@@ -105,9 +106,27 @@ fn print_without_os(ast: &mut Ast) -> bool {
     {
         return false;
     }
+    // A local, parameter, generic or nested function named print in scope
+    // shadows it (language §7.5).
+    let shadowed = |n: crate::ast::NodeId| {
+        let ctx = receiver_return::enclosing_fn(ast, ast.nodes[n].line);
+        let mut c = ctx;
+        while let Some(f) = c {
+            let nested = ast
+                .functions
+                .iter()
+                .any(|g| g.is_nested && g.name == "print" && g.outer == Some(f));
+            if nested {
+                return true;
+            }
+            c = ast.functions[f].outer;
+        }
+        rows::locals_of(ast, ctx).contains("print")
+    };
     let at = (0..ast.nodes.len()).find(|&n| {
         matches!(&ast.nodes[n].kind, NodeKind::Call { callee, .. }
             if matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "print" && ns.is_empty()))
+            && !shadowed(n)
     });
     let Some(n) = at else {
         return false;

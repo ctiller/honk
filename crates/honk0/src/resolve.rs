@@ -252,6 +252,7 @@ impl<'a> Resolver<'a> {
 
 pub fn resolve_type_names(ast: &mut Ast) {
     crate::expansion_bind::bind_expansion_names(ast);
+    crate::ast::programs::lower_program_types(ast);
 
     let mut r = Resolver {
         ast,

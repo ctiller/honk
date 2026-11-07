@@ -523,11 +523,24 @@ impl<'a> TypeCheck<'a> {
         });
         self.check_spec_body_once(spec, argvals.as_deref_mut(), callline, call);
         while self.ast.fnspecs[spec].in_cycle && self.cycle_head(spec) == spec {
-            if self.ast.fnspecs[spec].rounds >= 8 {
+            // The rounds repeat "until roots and writability stabilize"
+            // (§7.8). Each round can only add roots, and a result's roots
+            // are drawn from its function's parameters, so the union settles
+            // within a round per parameter and result; more means honk0's
+            // rounds are not monotone.
+            let height: usize = self.ast.fnspecs[spec]
+                .cycle_members
+                .iter()
+                .map(|&m| {
+                    let sf = &self.ast.functions[self.ast.fnspecs[m].sf];
+                    (sf.params.len() + 1) * (sf.rets.len() + 1)
+                })
+                .sum();
+            if self.ast.fnspecs[spec].rounds as usize >= 8 + height {
                 let sf_name = self.ast.functions[self.ast.fnspecs[spec].sf].name.clone();
                 self.error_line(
                     callline,
-                    format!("the recursive cycle through {} does not settle (internal limit of 8 rounds)", sf_name),
+                    format!("the recursive cycle through {sf_name} does not settle (honk0's rounds are not monotone)"),
                 );
             }
             let mut broken: i32 =

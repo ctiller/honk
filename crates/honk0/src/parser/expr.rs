@@ -501,7 +501,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.is_contextual("excl")
                     && matches!(
                         self.lex.next,
-                        TType::Ident | TType::SelfKw | TType::LParen | TType::ColonColon
+                        TType::Ident
+                            | TType::SelfKw
+                            | TType::LParen
+                            | TType::ColonColon
+                            | TType::BitAnd
                     ) =>
             {
                 self.advance();

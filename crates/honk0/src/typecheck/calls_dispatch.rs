@@ -421,8 +421,10 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn has_view(&mut self, av: &mut Val, pt: TypeId, reach: i32, sf: FnId) -> bool {
-        let f = &self.ast.functions[sf];
-        if f.is_rec || f.is_extern || !self.is_plain_ref(pt) {
+        // Whether `sf` is recursive is asked last, where it decides: a read
+        // of it as false is recorded (fn_is_rec), and the tests before it
+        // change nothing.
+        if self.ast.functions[sf].is_extern || !self.is_plain_ref(pt) {
             return false;
         }
         let sub = self.ast.types[pt].ref_sub().unwrap();
@@ -449,7 +451,7 @@ impl<'a> TypeCheck<'a> {
             } else {
                 self.is_temp(Some(r)) || self.ast.vardefs[r].held_slice.is_some()
             };
-            if !cond {
+            if !cond || self.fn_is_rec(sf) {
                 return false;
             }
             if !av.hasheld {
@@ -464,7 +466,7 @@ impl<'a> TypeCheck<'a> {
             } else {
                 self.ast.vardefs[r].held_holder.is_some()
             };
-            if !cond {
+            if !cond || self.fn_is_rec(sf) {
                 return false;
             }
             let held = self.held_at(&av.roots, false);

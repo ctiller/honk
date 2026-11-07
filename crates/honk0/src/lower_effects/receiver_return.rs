@@ -66,11 +66,12 @@ fn assign(ast: &mut Ast, name: &str, rhs: NodeId, line: crate::diag::Line) -> No
     )
 }
 
-/// The returns `recv` needs, by name: the flag and value variables and
-/// what the copy returns when leaving early.
+/// The returns `recv` needs, by name: the flag variable, a variable per
+/// result of the function returned from, and what the copy returns when
+/// leaving early.
 pub struct Escape {
     pub flag: String,
-    pub value: String,
+    pub values: Vec<String>,
     pub copy_ret: Option<TypeId>,
 }
 
@@ -93,8 +94,34 @@ pub fn rewrite_returns(ast: &mut Ast, n: NodeId, e: &Escape) {
     };
     let line = ast.nodes[n].line;
     let mut stmts = Vec::new();
-    if let Some(&v) = vals.first() {
-        stmts.push(assign(ast, &e.value, v, line));
+    if vals.len() == e.values.len() {
+        for (name, &v) in e.values.iter().zip(&vals) {
+            stmts.push(assign(ast, name, v, line));
+        }
+    } else if let [v] = vals[..] {
+        // `return g()` of a call with the function's several results.
+        let names: Vec<String> = e.values.iter().map(|x| format!("{x}_r")).collect();
+        let decl = ast.new_node(
+            NodeKind::VarDecl {
+                is_var: false,
+                is_const: false,
+                is_global: false,
+                is_pub: false,
+                by_ref: false,
+                results: false,
+                names: names.clone(),
+                ns: String::new(),
+                ty: None,
+                inits: vec![v],
+                doc: String::new(),
+            },
+            line,
+        );
+        stmts.push(decl);
+        for (name, r) in e.values.iter().zip(&names) {
+            let rv = ident(ast, r, line);
+            stmts.push(assign(ast, name, rv, line));
+        }
     }
     let t = ast.new_node(NodeKind::BoolLit(true), line);
     stmts.push(assign(ast, &e.flag, t, line));
@@ -119,22 +146,26 @@ pub fn rewrite_returns(ast: &mut Ast, n: NodeId, e: &Escape) {
 }
 
 /// The declarations to put before the call, and the check after it: `var
-/// flag = false; var value: T = default<T>();`, `if flag { return value; }`.
+/// flag = false; var value_k: T_k = default<T_k>();` for each result,
+/// `if flag { return value_0, …; }`.
 pub fn around_call(
     ast: &mut Ast,
     e: &Escape,
-    ret: TypeId,
+    rets: &[TypeId],
     line: crate::diag::Line,
 ) -> (Vec<NodeId>, NodeId) {
     let f = ast.new_node(NodeKind::BoolLit(false), line);
-    let flag = var_decl(ast, &e.flag, None, f, line);
-    let d = default_of(ast, ret, line);
-    let value = var_decl(ast, &e.value, Some(ret), d, line);
+    let mut decls = vec![var_decl(ast, &e.flag, None, f, line)];
+    let mut vals = Vec::new();
+    for (name, &ret) in e.values.iter().zip(rets) {
+        let d = default_of(ast, ret, line);
+        decls.push(var_decl(ast, name, Some(ret), d, line));
+        vals.push(ident(ast, name, line));
+    }
     let cond = ident(ast, &e.flag, line);
-    let v = ident(ast, &e.value, line);
     let ret_stmt = ast.new_node(
         NodeKind::Return {
-            vals: vec![v],
+            vals,
             from: String::new(),
             ns: String::new(),
         },
@@ -156,7 +187,7 @@ pub fn around_call(
         },
         line,
     );
-    (vec![flag, value], check)
+    (decls, check)
 }
 
 /// The function whose body holds `l`, innermost first.

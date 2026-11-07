@@ -243,14 +243,8 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
     } else {
         let mut es = Vec::new();
         let m = b.caught_msg(k, &mut es);
-        let h = members
-            .iter()
-            .find(|m| m.0 == "abort")
-            .map(|m| format!("__catch{k}_{}", m.0));
-        let tail = match h {
-            Some(h) => b.call(&h, "", vec![m]),
-            None => b.call("abort", "", vec![m]),
-        };
+        // (A `with Abort` implements its one member, §3.1.)
+        let tail = b.call(&format!("__catch{k}_abort"), "", vec![m]);
         b.block(es, Some(tail))
     };
     let iff = b.node(NodeKind::IfExpr {

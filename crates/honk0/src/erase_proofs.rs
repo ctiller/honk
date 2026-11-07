@@ -91,7 +91,7 @@ fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
     loop {
         match &ast.nodes[cur].kind {
             NodeKind::Ident { name, .. } => return name == vname,
-            NodeKind::Unary { expr, .. } | NodeKind::AsCast { expr, .. } => cur = *expr,
+            // `&t` only borrows `t`: a move names the value itself.
             NodeKind::ProofBy { expr, .. } => cur = *expr,
             _ => return false,
         }

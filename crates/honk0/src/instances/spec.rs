@@ -565,7 +565,7 @@ impl Ctx<'_> {
         (hq, rest, entry)
     }
 
-    fn mentions_self(&self, c: EffectId) -> bool {
+    pub fn mentions_self(&self, c: EffectId) -> bool {
         let m = &self.ast.effects[c].members;
         m.iter().any(|m| {
             m.rets
@@ -575,7 +575,7 @@ impl Ctx<'_> {
         })
     }
 
-    fn spec_cap(&mut self, c: EffectId, k: usize, env: &Env) -> String {
+    pub fn spec_cap(&mut self, c: EffectId, k: usize, env: &Env) -> String {
         if let Some(s) = self.caps.get(&(c, k)) {
             return s.clone();
         }

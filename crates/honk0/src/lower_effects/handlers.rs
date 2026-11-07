@@ -24,6 +24,7 @@ pub fn new_function(
         is_extern: false,
         is_export: false,
         is_rec: false,
+        nonrec_read: Default::default(),
         is_thread: false,
         is_spec: false,
         is_property: false,
@@ -55,7 +56,7 @@ pub fn new_function(
 }
 
 /// Whether type `t` mentions one of the generic parameters `names`.
-fn mentions(ast: &Ast, t: TypeId, names: &[GenericParam]) -> bool {
+pub(super) fn mentions(ast: &Ast, t: TypeId, names: &[GenericParam]) -> bool {
     match &ast.types[t].kind {
         TypeKind::Generic { name, args, .. } | TypeKind::Unresolved { name, args, .. } => {
             names.iter().any(|g| &g.name == name) || args.iter().any(|&a| mentions(ast, a, names))
@@ -130,6 +131,19 @@ pub fn op_function(
     let mut sf = new_function(name, params, rets, Some(body), !top, m.line);
     // A body for a member declared checkfree must be (proofs §4.1).
     sf.checkfree = decl.as_ref().is_some_and(|d| d.checkfree);
+    // A member generic over a function value takes it as the operation's
+    // generic (its other generics are left to inference, as above).
+    if let Some(d) = &decl {
+        sf.generics = d
+            .generics
+            .iter()
+            .filter(|g| {
+                g.bound
+                    .is_some_and(|b| matches!(ast.types[b].kind, TypeKind::Fn { .. }))
+            })
+            .cloned()
+            .collect();
+    }
     let fid = ast.functions.len();
     ast.functions.push(sf);
     fid

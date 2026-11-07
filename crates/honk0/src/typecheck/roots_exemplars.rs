@@ -407,13 +407,17 @@ impl<'a> TypeCheck<'a> {
             ) {
                 let mut arrays = Vec::new();
                 node_named_arrays(tc.ast, n, namedtypes, &mut |a, _| arrays.push(a));
+                // Workers share the globals, root ones included; no global
+                // is copied (§11.2, §3.4).
                 for a in arrays {
-                    if let Some(owner) = tc.ast.vardefs[a].component_owner {
+                    if let Some(owner) = tc.ast.vardefs[a].component_owner
+                        && !tc.ast.vardefs[owner].is_global
+                    {
                         let oname = tc.ast.vardefs[owner].name.clone();
                         tc.error(
                             n,
                             format!(
-                                "thread programs cannot copy root global {oname} (named by a type reached from worker {entry_name}); construct worker-local state instead"
+                                "thread programs cannot copy root {oname} (named by a type reached from worker {entry_name}); construct worker-local state instead"
                             ),
                         );
                     }
@@ -424,15 +428,10 @@ impl<'a> TypeCheck<'a> {
                     && let Some(gt) = tc.ast.vardefs[g].ty
                 {
                     let id_name = name.clone();
-                    if tc.class_of(gt) == SizeClass::Root {
-                        tc.error(
-                            n,
-                            format!(
-                                "thread programs cannot copy root global {id_name} (reached from worker {entry_name}); construct worker-local state instead"
-                            ),
-                        );
-                    }
-                    if !tc.is_flat(gt) && !tc.static_views_only(g) {
+                    if tc.class_of(gt) != SizeClass::Root
+                        && !tc.is_flat(gt)
+                        && !tc.static_views_only(g)
+                    {
                         let var_str = if tc.ast.vardefs[g].is_var {
                             " and is a var"
                         } else {

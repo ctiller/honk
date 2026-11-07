@@ -97,9 +97,25 @@ impl<'a> CodeGen<'a> {
             walk(cg, body, seen, named, namedtypes);
         }
         rec(self, entry, &mut seen, &mut named, &mut namedtypes);
+        // A root global lives in its components: the worker sees all of
+        // them (§11.2, §3.4).
+        let mut todo: Vec<VarDefId> = named.iter().copied().collect();
+        while let Some(v) = todo.pop() {
+            for &c in &self.ast.vardefs[v].components {
+                if named.insert(c) {
+                    todo.push(c);
+                }
+            }
+        }
         let mut out = Vec::new();
         for &g in &self.ast.globals {
-            for &d in &self.ast.nodes[g].defs {
+            let mut defs = self.ast.nodes[g].defs.clone();
+            let mut i = 0;
+            while i < defs.len() {
+                defs.extend(self.ast.vardefs[defs[i]].components.iter().copied());
+                i += 1;
+            }
+            for d in defs {
                 if named.contains(&d)
                     && !self.gstatic.contains_key(&d)
                     && !self.gshared.contains(&d)

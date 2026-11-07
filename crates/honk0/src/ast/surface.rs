@@ -66,7 +66,7 @@ pub struct Surface {
     /// rows are lowered.
     pub bare_rows: HashMap<String, Vec<String>>,
     /// Each global's initializer as written: where it starts, and whether
-    /// it calls code (language §11.1).
+    /// evaluating it may fail (language §11.1).
     pub global_inits: HashMap<NodeId, (crate::diag::Line, bool)>,
     /// Errors found while parsing that belong to the typecheck phase.
     pub deferred: Vec<(crate::diag::Line, String)>,

@@ -244,7 +244,7 @@ impl<'a> TypeCheck<'a> {
         if let Some(osp) = vd.owner_spec
             && osp != spec.unwrap_or(usize::MAX)
             && !self.ast.fnspecs[osp].in_cycle
-            && !self.ast.functions[self.ast.fnspecs[osp].sf].is_rec
+            && !self.fn_is_rec(self.ast.fnspecs[osp].sf)
         {
             return true;
         }
@@ -307,8 +307,12 @@ impl<'a> TypeCheck<'a> {
 
     pub fn temp_copy(&mut self, v: impl std::borrow::Borrow<Val>) -> Val {
         let mut v = v.borrow().clone();
+        // Branches that each name storage bind by reference at a reference
+        // destination (§4.1); anywhere else naming non-fixed storage is the
+        // implicit-copy error.
         if let Some(vt) = v.ty
             && self.class_of(vt) == SizeClass::Root
+            && !v.storagebranches
         {
             let line = self.ast.types[vt].line;
             self.error_line(line, "root owners cannot be copied into a temporary");

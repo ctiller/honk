@@ -5,19 +5,24 @@ use crate::clone::walk::{count_nodes, run_children};
 use crate::optimize::state::*;
 use crate::token::{ArrayKind, IntStorage, TType};
 
+/// Whether values of `ty` are fixed-size (language §4.1).
+pub fn fixed_type_of(ast: &Ast, ty: TypeId) -> bool {
+    match &ast.types[ty].kind {
+        TypeKind::PrimInt(storage) => *storage != IntStorage::Varint,
+        TypeKind::Ref { len_storage, .. } => *len_storage != Some(IntStorage::Varint),
+        TypeKind::PrimFloat { .. } | TypeKind::PrimBool | TypeKind::Slice { .. } => true,
+        TypeKind::Struct { inst, .. } => {
+            inst.is_some_and(|i| ast.structinsts[i].sclass == SizeClass::Fixed)
+        }
+        TypeKind::Enum { varmode, .. } => !*varmode,
+        TypeKind::Array { akind, .. } => *akind == ArrayKind::Fixed,
+        _ => false,
+    }
+}
+
 impl<'a> Optimizer<'a> {
     pub fn fixed_type(&self, ty: TypeId) -> bool {
-        match &self.ast.types[ty].kind {
-            TypeKind::PrimInt(storage) => *storage != IntStorage::Varint,
-            TypeKind::Ref { len_storage, .. } => *len_storage != Some(IntStorage::Varint),
-            TypeKind::PrimFloat { .. } | TypeKind::PrimBool | TypeKind::Slice { .. } => true,
-            TypeKind::Struct { inst, .. } => {
-                inst.is_some_and(|i| self.ast.structinsts[i].sclass == SizeClass::Fixed)
-            }
-            TypeKind::Enum { varmode, .. } => !*varmode,
-            TypeKind::Array { akind, .. } => *akind == ArrayKind::Fixed,
-            _ => false,
-        }
+        fixed_type_of(self.ast, ty)
     }
 
     pub fn self_calls(&self, n: NodeId, sp: FnSpecId) -> i32 {
