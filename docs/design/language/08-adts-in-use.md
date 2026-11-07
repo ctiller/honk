@@ -22,7 +22,8 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   allowed, but never in a list. An arm names a variant and may bind its
   payload (`c: Shape.Circle` above), or lists several variants
   (`North, South =>`) and binds no payload, since their payloads differ in
-  type. No variant is named twice.
+  type. A payload-less variant's arm binds nothing (`D d =>` is an error).
+  No variant is named twice.
 * **Over integers** (any integer type): an arm is a constant, a half-open
   range, or a comma-separated list of them (`0, 6`, `1, 3..5, LAST`) that
   matches when any one of them does. `_` is required, and never in a
@@ -80,7 +81,10 @@ let a = area(s);     // s: Shape — dispatches on the tag, like a match
 ```
 
 * Variant types (`Shape.Circle`) are first-class types, usable directly and
-  behind references (`Shape.Circle&`).
+  behind references (`Shape.Circle&`). A variant value converts implicitly to
+  its ADT where the ADT is expected, and an array literal or branch join of
+  different variants of one ADT has the ADT type (`[K.Drop, K.Keep]` is a
+  `K[2]`).
 * Calling an overload set with the ADT type (or a reference to it)
   performs tag dispatch via jump table. Exhaustiveness is checked as for
   `match`: every variant must have exactly one applicable overload, and

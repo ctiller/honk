@@ -50,8 +50,8 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
   `capability Os = { Stdio, Fs, Env, Process, Clock, Random };`. A group in
   a row stands for its members; a group may name other groups.
 
-A **handler** implements every member of a capability, either as a named
-declaration or inline at a `with` expression. Each `fn` member's body is a
+A **handler** implements every member of a capability and no other, either as
+a named declaration or inline at a `with` expression. Each `fn` member's body is a
 function body: its value is the member's result, and it neither resumes nor
 unwinds the region, nor returns from a function outside it (`return … from`),
 so a call returns unless, as with any call, something it calls unwinds

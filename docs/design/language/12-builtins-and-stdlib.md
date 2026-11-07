@@ -2,7 +2,9 @@
 
 ## Built-in functions
 
-The language defines the following built-in functions:
+The language defines the following built-in functions. A builtin takes
+explicit type arguments only where its signature writes them (`copy<i64>(x)`
+is an error):
 
 | Function | Signature / Operation | Semantics |
 |---|---|---|
@@ -28,7 +30,7 @@ The language defines the following built-in functions:
 | `to_bytes` | `to_bytes(a, out)` | Appends serialized image of `a` into growable byte array `out`. |
 | `bytes_of` | `bytes_of(a) -> const u8[:]` | Read-only byte view directly exposing the element region of `a` (§3.9, §9.5). |
 | `from_bytes` | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | Validates binary image `b` and constructs a verified container (§9.4). |
-| `embed_file` | `embed_file(path) -> const u8[:]` | Embeds external file contents into static read-only data. |
+| `embed_file` | `embed_file(path) -> const u8[:]` | Embeds the file at `path`, any constant `u8[:]` expression, relative to the source file's directory unless absolute, as static read-only data. |
 | `build` | `p.build(args...) -> Program<p>` | Copies the arguments into storage program `p` owns and reserves its stacks; failing to reserve is `Check::capacity` (§11.3). |
 | `run` | `h.run()` | Consumes handle `h` and runs its program to completion on the calling thread, returning its result (§11.3). |
 | `abandon` | `abandon(h)` | Releases a program handle that is never run (§11.3). |

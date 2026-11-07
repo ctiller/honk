@@ -27,7 +27,7 @@ keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message` (strings), and `timeout` (`"short"`,
+`counterpart`, `phase`, `message`, `warnings` (strings), and `timeout` (`"short"`,
 `"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
@@ -99,6 +99,13 @@ the second, which must have one, matches when all of its lines are there.
 Capture the native or JIT run once; compare that capture with the correct
 expectation and the wrong one.
 Correct comparison must succeed and wrong comparison must fail.
+
+Compilers print each warning the language defines on standard error as
+`<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
+list of lines of the form `<line>:<column>: <text>`, must match the
+compilation's warnings exactly, one line per warning in source order, each
+message containing its text; `warnings: ""` expects none, and a case without
+the key leaves warnings unchecked.
 
 Rejection tests (`expect: "reject"`) declare `counterpart` (a valid neighbor test)
 along with `phase`, `line`, `column`, and `message` in frontmatter, requiring the

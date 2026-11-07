@@ -68,7 +68,8 @@ guard pages or kernel fault handlers. A global virtual-address budget (such as
 program (§11.3) and worker runs on a native stack that holds its **budget** of
 abstract frames (8 MiB for a worker). An activation's abstract frame size is
 the total size (§13.2) of its parameters and of the fixed locals and
-temporaries it keeps on the native stack, plus a per-target constant. The
+temporaries it keeps on the native stack, plus a per-target constant of at
+most 64 bytes. The
 implementation sizes each real stack so that any chain of calls whose
 abstract frames fit the budget fits it; a backend that knows its real frame
 sizes may use them instead. A call into a recursive cycle past the budget is
@@ -100,13 +101,15 @@ The bounds and capacity checks required by §9.3 (`Check::index`, `Check::range`
 and `Check::capacity`) are elided wherever the compiler proves they cannot fail.
 Bounds-check elimination runs after optimization on each specialization and is
 required to be sound: any check not proved redundant remains in the emitted
-code. In a `verified(checkfree)` function (proofs §4.1), any bounds or capacity
-check left after optimization and proof discharge is a compile error naming
-it. Bounds-check elimination discharges at least: constant indices and
+code. It discharges at least: constant indices and
 capacities within fixed or limited extents; index types within their array
 (§3.11); indices bounded by a `b.len >= a.len` assertion; `for` sequence
-indices; indices guarded by an enclosing `0 <= i < a.len`; and checks
-repeated along one path.
+indices; indices guarded by an enclosing `0 <= i < a.len` (`a[i]` as a
+receiver too, as in `a[i][j]`) while `a` and `i` are unchanged; and checks
+repeated along one path. A `verified(checkfree)` function (proofs §4.1) is
+judged before optimization on exactly these discharges and proofs: a bounds
+or capacity check they leave is a compile error naming it, even where an
+optimization would remove it.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`

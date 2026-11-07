@@ -62,3 +62,19 @@ any counterexample. Obligations take the evidence tiers of proofs §4.4.
    `build/honkc build honkc/main.honk -o build/honkc_stage3` produce
    byte-identical C99 and DAG-shared proof artifacts, verified by both
    `honkc` and `crates/lean-kernel`.
+
+## 6.4 Implementation limits
+
+Every compiler supports at least these minimums, and a program beyond a limit
+the compiler has is a compile error naming that limit:
+
+| Limit | Minimum |
+|---|---|
+| nested calls on one call path checked in call-graph order (language §10.1) | 501 |
+| data stacks of one program (language §10.3) | 1024 |
+| nodes one `const for` expansion generates (language §6.5) | 100,000 |
+| iterations a loop body is checked under before its state settles (language §9.2) | 16 |
+| rounds of a recursive cycle's return-root fixpoint (language §7.8) | 8 |
+
+No input crashes a compiler: each is compiled or rejected with a diagnostic,
+and an internal error is a compiler bug.
