@@ -8,11 +8,4 @@ fix when one is known. A case or passage listed here is not evidence for
 its claim until the entry is gone. A change that fixes an erratum deletes
 its entry, and its review checks the fix.
 
-## Cases
-
-* `tests/globals/global_init_effect_reject.honk`: its comment says an
-  initializer may call only functions whose row is empty, and its message
-  ("calls noisy, whose row is not empty") states that rule, which §11.1 no
-  longer makes. The rejection still follows: `Stdio` is not handled inside
-  the initializer. Fix: state the comment and message as an unhandled
-  capability.
+None known.
