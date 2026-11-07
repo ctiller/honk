@@ -4,8 +4,11 @@
 //! Each `with g = H(args) { ... }` is instance K: every `var` parameter `p`
 //! of `H` becomes a global `__iK_p` (so `g.nodes` names a global's
 //! component path, as index and pool types need), `H` becomes `H__iK`
-//! reading those globals, and a capability whose members name `Self`
-//! becomes `C__iK`. A function, struct, enum, or alias generic over an
+//! reading those globals, and the capability becomes `C__iK`, so that
+//! `g::m(...)` reaches K's handler past any inner handler of `C`: one
+//! whose members name `Self` is specialized to K, any other is a copy
+//! whose handler also handles bare `C` (`surface.cap_alias`). A
+//! function, struct, enum, or alias generic over an
 //! instance (`G: C`) is specialized per instance it is used with
 //! (`f<g>` calls `f__iK`), with `G.m` naming instance K's pool and `G::m`
 //! calling `C__iK::m`. The originals are dropped.
@@ -61,6 +64,10 @@ pub struct Ctx<'a> {
     /// The global whose initializer is being walked: an instance installed
     /// there hoists its storage before it.
     pub cur_global: Option<NodeId>,
+    /// The names `with` gives instances, and where a type named one out
+    /// of its scope (reported once).
+    pub inst_names: Vec<String>,
+    pub out_of_scope: std::collections::HashSet<crate::diag::Line>,
 }
 
 /// The capability a generic bound names, if it is one.
@@ -93,6 +100,8 @@ pub fn lower_instances(ast: &mut Ast) {
         stale: Vec::new(),
         renamed: HashMap::new(),
         cur_global: None,
+        inst_names: Vec::new(),
+        out_of_scope: Default::default(),
     };
     cx.collect();
     if std::env::var_os("HONK0_DEBUG_INST").is_some() {
@@ -104,13 +113,19 @@ pub fn lower_instances(ast: &mut Ast) {
     {
         return;
     }
+    let mut inst_names: Vec<String> = cx.ast.surface.with_instances.values().cloned().collect();
+    inst_names.sort();
+    inst_names.dedup();
+    cx.inst_names = inst_names;
     let n = cx.ast.functions.len();
     for f in 0..n {
         let sf = &cx.ast.functions[f];
         if sf.is_nested || cx.is_generic_fn(f) {
             continue;
         }
-        if let Some(b) = sf.body {
+        // A top-level signature is outside every `with`.
+        cx.fn_types(f, &Env::new());
+        if let Some(b) = cx.ast.functions[f].body {
             cx.walk(b, &Env::new());
         }
     }

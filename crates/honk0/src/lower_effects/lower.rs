@@ -586,8 +586,13 @@ impl<'a> Lowerer<'a> {
                 self.owner = saved;
             }
         }
-        let mut inner: Env = env.iter().filter(|(e, _)| *e != effect).cloned().collect();
-        inner.push((effect, idx));
+        let es = with_effects(self.ast, n);
+        let mut inner: Env = env
+            .iter()
+            .filter(|(e, _)| !es.contains(e))
+            .cloned()
+            .collect();
+        inner.extend(es.into_iter().map(|e| (e, idx)));
         self.walk(body, &inner);
         stmts.append(&mut self.withs[idx].decls);
         for (f, d) in std::mem::take(&mut self.withs[idx].beside) {

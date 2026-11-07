@@ -30,6 +30,10 @@ pub struct Surface {
     pub program_at: HashMap<FnId, super::Line>,
     /// The instance name `g` of `with g = H(...)` (effects §3.7).
     pub with_instances: HashMap<NodeId, String>,
+    /// A capability made for one instance only to keep its name its own
+    /// (`C__iK`), and the capability it stands for: its handler also
+    /// handles that capability for the region (effects §3.7).
+    pub cap_alias: HashMap<String, String>,
     /// `program main`'s `args` parameter and the declaration binding it.
     pub main_args: HashMap<FnId, (super::Param, NodeId)>,
     /// The synthesized program-handle source, once read.

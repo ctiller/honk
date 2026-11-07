@@ -107,6 +107,8 @@ impl<'a> CodeGen<'a> {
             vstk: HashMap::new(),
             fvptr: BTreeSet::new(),
             nrvo: HashMap::new(),
+            nrvo_bases: Default::default(),
+            returning: false,
             fdstsaves: Vec::new(),
             openat: HashMap::new(),
             dsttop0: Vec::new(),

@@ -70,9 +70,34 @@ impl Ctx<'_> {
         }
     }
 
+    /// A type naming an instance "exists only where its instance's name is
+    /// in scope" (effects §3.7): inside the `with` installing it.
+    fn scope_check(&mut self, t: TypeId, env: &Env) {
+        for g in self.inst_names.clone() {
+            if env.contains_key(&g) {
+                continue;
+            }
+            let Some(at) = names_at(self.ast, t, &g) else {
+                continue;
+            };
+            if self.out_of_scope.insert(at) {
+                let msg = format!(
+                    "no instance {g} is in scope here: a type naming an instance exists only inside the `with` that installs it (effects §3.7)"
+                );
+                self.ast.report(crate::diag::Diagnostic::new(
+                    at.file_idx,
+                    at.line,
+                    at.col,
+                    msg,
+                ));
+            }
+        }
+    }
+
     /// `t` with the instances `env` names substituted: `Node<g>` is the
     /// specialization `Node__iK`, `u32 in g.nodes` names K's pool.
     pub fn subst(&mut self, t: TypeId, env: &Env) -> TypeId {
+        self.scope_check(t, env);
         if env.is_empty() {
             return t;
         }
@@ -446,11 +471,8 @@ impl Ctx<'_> {
             self.walk(a, &arg_env);
         }
         let env: Env = HashMap::from([("Self".to_string(), k)]);
-        if let Some(c) = cap_id
-            && self.mentions_self(c)
-        {
-            let c2 = self.spec_cap(c, k, &env);
-            self.insts[k].cap = c2;
+        if let Some(c) = cap_id {
+            self.insts[k].cap = self.own_cap(c, k, &env);
         }
         let mut rest = Vec::new();
         let mut entry = Vec::new();
@@ -536,6 +558,20 @@ impl Ctx<'_> {
         (hq, rest, entry)
     }
 
+    /// Instance K's own capability: `g::m(...)` reaches its handler only,
+    /// whatever handler of the capability is innermost (effects §3.7).
+    /// One whose members name `Self` is specialized to K; any other is
+    /// a copy `C__iK` whose handler handles `C` too.
+    pub fn own_cap(&mut self, c: EffectId, k: usize, env: &Env) -> String {
+        let named_self = self.mentions_self(c);
+        let c2 = self.spec_cap(c, k, env, named_self);
+        if !named_self {
+            let orig = self.ast.effects[c].qname.clone();
+            self.ast.surface.cap_alias.insert(c2.clone(), orig);
+        }
+        c2
+    }
+
     pub fn mentions_self(&self, c: EffectId) -> bool {
         let m = &self.ast.effects[c].members;
         m.iter().any(|m| {
@@ -546,14 +582,14 @@ impl Ctx<'_> {
         })
     }
 
-    pub fn spec_cap(&mut self, c: EffectId, k: usize, env: &Env) -> String {
+    pub fn spec_cap(&mut self, c: EffectId, k: usize, env: &Env, specialize: bool) -> String {
         if let Some(s) = self.caps.get(&(c, k)) {
             return s.clone();
         }
         let mut e = self.ast.effects[c].clone();
         e.name = format!("{}__i{k}", e.name);
         e.qname = Ast::qualified_name(&e.ns, &e.name);
-        for m in &mut e.members {
+        for m in e.members.iter_mut().filter(|_| specialize) {
             m.params = self.params(m.params.clone(), env);
             m.rets = m
                 .rets

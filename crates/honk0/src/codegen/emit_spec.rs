@@ -530,6 +530,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
+        self.nrvo_bases.clear();
         if !er {
             self.detect_nrvo(sp);
         }

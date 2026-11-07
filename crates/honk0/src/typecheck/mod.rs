@@ -406,7 +406,6 @@ impl<'a> TypeCheck<'a> {
             retvalnode: None,
             namedresultuses: Vec::new(),
             namedcomponents: HashMap::new(),
-            indexarrays: BTreeSet::new(),
             poolglobals: BTreeSet::new(),
             poolowners: BTreeSet::new(),
             argpath: None,

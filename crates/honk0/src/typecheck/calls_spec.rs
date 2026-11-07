@@ -145,16 +145,13 @@ impl<'a> TypeCheck<'a> {
             let shallow = self.ast.types[pt].ref_sub().is_some_and(|s| {
                 matches!(self.ast.types[s].kind, TypeKind::Slice { .. }) && !self.ast.types[s].cq
             });
-            // A local `let` of an adaptable float expression (flow_decl:
-            // `const_lit`) has no writable reference (§6.3): a parameter
-            // written without a right takes it read-only (§9.5, §9.7). Once
-            // a use has adapted it, binding it at all is the error
-            // note_writable_ref reports.
-            let adapts = ar.alts.iter().any(|a| {
-                a.root.is_some_and(|d| {
-                    self.ast.vardefs[d].const_lit && self.ast.vardefs[d].const_use.is_none()
-                })
-            });
+            // An adaptable float `let` has no writable reference (§6.3): a
+            // parameter written without a right takes it read-only (§9.5,
+            // §9.7).
+            let adapts = ar
+                .alts
+                .iter()
+                .any(|a| a.root.is_some_and(|d| self.adaptable_let(d)));
             let mut ra = RootArg::default();
             ra.unknown = if isrs { ar.none() } else { ar.unknown() };
             ra.writable =
