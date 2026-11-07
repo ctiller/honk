@@ -237,11 +237,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                         }
                         _ => None,
                     };
-                    // At the type (a primitive one has no position of its own).
-                    let at = match self.ast.types[t].line {
-                        l if l.line > 0 => l,
-                        _ => type_start,
-                    };
+                    // At the type as written: where it starts (a primitive
+                    // has no position of its own, and a slice's is its `[`).
+                    let at = type_start;
                     match vm_status {
                         Some(true) => self.fail_at(at, "type is already variable-mode"),
                         Some(false) => {}
