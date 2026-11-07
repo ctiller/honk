@@ -68,8 +68,9 @@ compares:
 * standard output with `stdout`, exactly, when given;
 * standard error with `stderr`, as for other cases (below), when given;
 * the status with `exit` (0 when absent);
-* when `writes` is given, the names of the files new in the directory with
-  `writes`, as a set.
+* when `writes` is given, the files new in the directory or below it, named
+  by their paths relative to it (directories are not listed), with `writes`,
+  as a set.
 
 Each comparison it makes has a `wrong_` control that must not match
 (`wrong_writes` fails to match when its set differs). Only `honk0` skips
