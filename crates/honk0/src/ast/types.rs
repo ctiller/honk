@@ -121,10 +121,6 @@ pub fn int_storage_name(s: IntStorage) -> &'static str {
     s.name()
 }
 
-pub fn flt_storage_name(is_f32: bool) -> &'static str {
-    if is_f32 { "f32" } else { "f64" }
-}
-
 pub fn is_unsigned(s: IntStorage) -> bool {
     s.is_unsigned()
 }

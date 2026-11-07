@@ -376,15 +376,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             return self.parse_top_decl(true);
         }
 
-        if self.lex.token == TType::Guard {
-            return Some(self.parse_guard());
-        }
-
-        if self.lex.token == TType::Defer {
-            return Some(self.parse_defer());
-        }
-
-        Some(self.parse_expr_statement())
+        // parse_block_body calls this only where is_decl_or_control holds
+        // (guards and expression statements it parses itself), and `defer`
+        // is the one such token left.
+        Some(self.parse_defer())
     }
 
     pub fn parse_defer(&mut self) -> NodeId {

@@ -268,12 +268,6 @@ pub struct Package {
     pub required: Vec<usize>,
 }
 
-impl Package {
-    pub fn has_native(&self) -> bool {
-        !self.c_sources.is_empty() || !self.cmake_target.is_empty()
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct NamespaceTable {
     pub struct_map: HashMap<String, StructId>,
@@ -420,22 +414,6 @@ impl std::ops::IndexMut<usize> for FnSpecVec {
         } else {
             &mut self.specs[index]
         }
-    }
-}
-
-impl<'a> IntoIterator for &'a FnSpecVec {
-    type Item = &'a FnSpec;
-    type IntoIter = std::slice::Iter<'a, FnSpec>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.specs.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut FnSpecVec {
-    type Item = &'a mut FnSpec;
-    type IntoIter = std::slice::IterMut<'a, FnSpec>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.specs.iter_mut()
     }
 }
 

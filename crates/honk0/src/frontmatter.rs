@@ -266,9 +266,10 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
     } else if let Some(r) = src_no_bom.strip_prefix("---\n") {
         (r, 4)
     } else {
+        // The body starts after the byte-order mark (language §2).
         return Ok(Frontmatter {
             present: false,
-            body_offset: 0,
+            body_offset: bom_len,
             body_line: 1,
             ..Default::default()
         });

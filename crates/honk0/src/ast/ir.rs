@@ -572,16 +572,6 @@ pub struct RelativeStore {
     pub result: i32,
 }
 
-impl Default for RelativeStore {
-    fn default() -> Self {
-        Self {
-            source: Roots::default(),
-            destination: Roots::default(),
-            result: -1,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ShrinkOrder {
     pub param: i32,
@@ -589,18 +579,6 @@ pub struct ShrinkOrder {
     pub bound: Option<TypeId>,
     pub before: usize,
     pub kills: Vec<(usize, String)>,
-}
-
-impl Default for ShrinkOrder {
-    fn default() -> Self {
-        Self {
-            param: -1,
-            external: None,
-            bound: None,
-            before: 0,
-            kills: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

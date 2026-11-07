@@ -241,10 +241,7 @@ pub fn clone_expansion_type(
                 *t = clone_expansion_type(ast, *t, exp);
             }
         }
-        TypeKind::Refined { base, pred } => {
-            *base = clone_expansion_type(ast, *base, exp);
-            *pred = clone_node(ast, *pred, exp);
-        }
+        // Refinements are erased before any expansion (erase_proofs).
         _ => return tid,
     }
 

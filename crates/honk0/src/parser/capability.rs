@@ -293,12 +293,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         })
     }
 
-    /// Whether the token starts a handler member (inline handler bodies).
-    pub fn at_handler_member(&self) -> bool {
-        self.lex.token == TType::Fn
-            || (self.is_contextual("effect") && self.lex.next == TType::Ident)
-    }
-
     /// `resume e?`, `unwind e?`, `become call` (effects §3.1), as a marked
     /// `Return` the handler lowering rewrites.
     pub fn parse_exit(&mut self, line: Line) -> Option<NodeId> {

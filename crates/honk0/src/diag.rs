@@ -174,12 +174,7 @@ impl Diagnostic {
     }
 }
 
-pub fn render_diagnostic(
-    d: &Diagnostic,
-    filename: &str,
-    source: Option<&str>,
-    caret: bool,
-) -> String {
+pub fn render_diagnostic(d: &Diagnostic, filename: &str, source: Option<&str>) -> String {
     let mut s = String::new();
     if !filename.is_empty() {
         s.push_str(filename);
@@ -194,16 +189,8 @@ pub fn render_diagnostic(
         && let Some(src) = source
         && let Some(line_str) = src.lines().nth(d.line - 1)
     {
-        let line_clean = line_str.trim_end_matches('\r');
         s.push('\n');
-        s.push_str(line_clean);
-        if caret && d.col > 0 && d.col - 1 <= line_clean.chars().count() {
-            s.push('\n');
-            for c in line_clean.chars().take(d.col - 1) {
-                s.push(if c == '\t' { '\t' } else { ' ' });
-            }
-            s.push('^');
-        }
+        s.push_str(line_str.trim_end_matches('\r'));
     }
     for r in &d.related {
         s.push_str("\n  ");
@@ -288,13 +275,10 @@ pub struct CompileError {
 }
 
 impl CompileError {
+    /// `d.text` is already rendered (its only caller, `error_in`, sets it).
     pub fn from_diag(d: Diagnostic) -> Self {
         Self {
-            message: if d.text.is_empty() {
-                d.message.clone()
-            } else {
-                d.text.clone()
-            },
+            message: d.text.clone(),
             diags: vec![d],
         }
     }

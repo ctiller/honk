@@ -495,11 +495,6 @@ impl Ast {
         table.enum_map.get(leaf).copied()
     }
 
-    pub fn lookup_alias(&self, name: &str, usens: &str) -> Option<AliasId> {
-        let (table, leaf) = self.lookup_type_ns(name, usens)?;
-        table.alias_map.get(leaf).copied()
-    }
-
     pub fn lookup_global(&self, name: &str, usens: &str) -> Option<NodeId> {
         let (leaf, ns, qualified) = split_name(name, usens);
         if let Some(n) = self.find_ns(ns)
@@ -637,7 +632,7 @@ impl Ast {
         } else {
             None
         };
-        crate::diag::render_diagnostic(d, filename, src, false)
+        crate::diag::render_diagnostic(d, filename, src)
     }
 
     pub fn report(&mut self, mut d: Diagnostic) {
@@ -670,17 +665,6 @@ impl Ast {
                 }
             }
         }
-    }
-
-    pub fn free_var_arg(&self, call: NodeId, v: VarDefId) -> VarDefId {
-        if let Some(ci) = &self.nodes[call].call_info {
-            for &(from, to) in &ci.fv_remap {
-                if from == v {
-                    return to;
-                }
-            }
-        }
-        v
     }
 
     pub fn first_arg(&self, call: NodeId) -> Option<NodeId> {
@@ -734,12 +718,6 @@ impl Ast {
             && i < args.len()
         {
             args[i] = n;
-        }
-    }
-
-    pub fn set_arg_nodes(&mut self, call: NodeId, an: &[NodeId]) {
-        for (i, &n) in an.iter().enumerate() {
-            self.set_arg_node(call, i, n);
         }
     }
 }

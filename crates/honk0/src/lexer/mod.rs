@@ -74,13 +74,11 @@ impl<'a> Lexer<'a> {
     pub fn new(
         source: &'a str,
         file_idx: usize,
-        mut start_offset: usize,
+        start_offset: usize,
         start_line: usize,
         ast: &mut Ast,
     ) -> Self {
-        if source.as_bytes().get(start_offset..start_offset + 3) == Some(&[0xEF, 0xBB, 0xBF]) {
-            start_offset += 3;
-        }
+        // `start_offset` is past any byte-order mark: split_frontmatter skips it.
         let mut l = Self {
             source: source.as_bytes(),
             src_str: source,
@@ -225,20 +223,6 @@ impl<'a> Lexer<'a> {
         self.next_tok_pos = s.next_tok_pos;
         self.next_tok_line_start = s.next_tok_line_start;
         self.next_tokline = s.next_tokline;
-    }
-
-    pub fn error(&self, ast: &mut Ast, msg: impl Into<String>) {
-        let col = self.col_of(self.next_tok_pos, self.next_tok_line_start);
-        let end_col = col + self.nextattr.len().max(1);
-        ast.report(Diagnostic {
-            file_idx: self.file_idx,
-            line: self.next_tokline,
-            col,
-            end_line: self.next_tokline,
-            end_col,
-            message: msg.into(),
-            ..Default::default()
-        });
     }
 
     pub fn error_at(&self, ast: &mut Ast, line: usize, col: usize, msg: impl Into<String>) {

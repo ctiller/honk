@@ -7,9 +7,7 @@ unsafe extern "C" {
 }
 
 fn parse_c_double(s: &str) -> f64 {
-    let Ok(cs) = std::ffi::CString::new(s) else {
-        return 0.0;
-    };
+    let cs = std::ffi::CString::new(s).expect("a hex float literal holds no NUL");
     unsafe { strtod(cs.as_ptr(), std::ptr::null_mut()) }
 }
 
@@ -80,11 +78,8 @@ impl<'a> Lexer<'a> {
                     && self.source[self.pos + 1] == b'"'
                     && self.source[self.pos + 2] == b'"')
             {
-                if self.source[self.pos] == b'\n'
-                    || (self.source[self.pos] == b'\r'
-                        && self.pos + 1 < self.source.len()
-                        && self.source[self.pos + 1] == b'\n')
-                {
+                // A CRLF's `\r` is text until its `\n` stops the literal here.
+                if self.source[self.pos] == b'\n' {
                     let col = self.col_of(start, self.next_tok_line_start);
                     self.error_at(
                         ast,
@@ -272,14 +267,8 @@ impl<'a> Lexer<'a> {
                 );
                 0
             } else {
-                let s = &self.source[self.pos..];
-                let ch = match std::str::from_utf8(s) {
-                    Ok(valid) => valid.chars().next().unwrap(),
-                    Err(e) => {
-                        let valid = std::str::from_utf8(&s[..e.valid_up_to()]).unwrap_or("");
-                        valid.chars().next().unwrap_or(b as char)
-                    }
-                };
+                // The source is a `str` and `pos` follows the ASCII `'`.
+                let ch = self.src_str[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
                 ch as u32 as i64
             }

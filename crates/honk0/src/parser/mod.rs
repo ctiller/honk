@@ -110,19 +110,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.current_generics.iter().any(|g| g == name)
     }
 
+    /// `ns` is the `::`-joined qualifier segments of a written name.
     pub fn resolve_ns(&self, ns: &str) -> String {
-        if ns == "::" {
-            return String::new();
-        }
         if let Some((first, rest)) = ns.split_once("::") {
             if let Some(target) = self.local_import_aliases.get(first) {
                 return format!("{target}::{rest}");
             }
         } else if let Some(target) = self.local_import_aliases.get(ns) {
             return target.clone();
-        }
-        if ns.is_empty() {
-            return self.current_ns.clone();
         }
         ns.to_string()
     }

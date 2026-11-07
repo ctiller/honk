@@ -31,11 +31,6 @@ pub fn lookup_alias_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<Ali
     lookup_type_table(a, l, ns, q)?.alias_map.get(l).copied()
 }
 
-pub fn lookup_enum(ast: &Ast, name: &str, ns: &str) -> Option<EnumId> {
-    let (l, q, qual) = split_name(name, ns);
-    lookup_enum_qualified(ast, l, q, qual)
-}
-
 pub fn lookup_alias(ast: &Ast, name: &str, ns: &str) -> Option<AliasId> {
     let (l, q, qual) = split_name(name, ns);
     lookup_alias_qualified(ast, l, q, qual)
