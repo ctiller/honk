@@ -120,6 +120,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 end: self.prev_loc(),
             });
         } else if self.lex.token == TType::Ident {
+            let first_loc = self.loc();
             let mut parts = vec![self.expect_ident_context("import")];
             let mut sub_imports = Vec::new();
             while self.lex.token == TType::Dot || self.lex.token == TType::ColonColon {
@@ -142,7 +143,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             let mut source = String::new();
             if self.is_contextual("from") {
                 if parts.len() > 1 {
-                    self.fail("a sourced import names one package: import name from \"source\";");
+                    self.fail_at(
+                        first_loc,
+                        "a sourced import names one package: import name from \"source\";",
+                    );
                 }
                 self.advance();
                 if self.lex.token != TType::StrLit {
@@ -368,8 +372,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         let first_type = self.ast.types.len();
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Struct);
-        let (ns, name) = self.parse_decl_name("struct declaration");
         let name_loc = self.loc();
+        let (ns, name) = self.parse_decl_name("struct declaration");
         let saved = self.current_generics.len();
         let generics = self.parse_generic_params();
 
@@ -444,8 +448,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let line = self.loc();
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Enum);
+        let name_loc = self.loc();
         let (ns, name) = self.parse_decl_name("enum declaration");
-        self.check_not_redeclared(&ns, &name, "type", self.loc());
+        self.check_not_redeclared(&ns, &name, "type", name_loc);
         let qname = Ast::qualified_name(&ns, &name);
 
         let saved = self.current_generics.len();
@@ -538,8 +543,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let line = self.loc();
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Type);
+        let name_loc = self.loc();
         let (ns, name) = self.parse_decl_name("type alias");
-        self.check_not_redeclared(&ns, &name, "type", self.loc());
+        self.check_not_redeclared(&ns, &name, "type", name_loc);
         let qname = Ast::qualified_name(&ns, &name);
         self.expect(TType::Assign);
         let ty = self.parse_type(false);

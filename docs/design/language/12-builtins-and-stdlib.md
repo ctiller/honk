@@ -6,13 +6,12 @@ The language defines the following built-in functions:
 
 | Function | Signature / Operation | Semantics |
 |---|---|---|
-| `print` | `print(a, b, ...)` | Performs `Stdio::write_out` with its argument text and a trailing newline, which the default handler writes to standard output (§3.7, effects §3.5). |
-| `str` | `str(a, b, ...) -> u8[>..]` | Emits argument text formatted as a fresh string in destination storage (§3.7). |
-| `format` | `format(out, a, b, ...)` | Appends formatted argument text to `out`, any growable `u8` array (§3.7). |
+| `format` | `format(out, v)` | Appends the text of `v` to `out`, any growable `u8` array; types add overloads (§3.7). |
 | `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
-| `abort` | `abort(msg: const u8[:])` | Prints diagnostic message and terminates execution without unwinding (§9.3). |
-| `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Check` does (§9.3). |
+| `abort` | `abort<T = ()>(msg: const u8[:]) -> T` | Performs `Abort::abort(msg)`, so it types as whatever its position needs (§7.1); unhandled, prints `honk runtime error: ` and the message and terminates without unwinding (§9.3, effects §3.3). |
+| `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Abort` does, using no capability (§9.3). |
 | `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |
+| `trim_memory` | `trim_memory() -> bool` | Asks the runtime to return the unused complete pages of the calling thread's data stacks to the operating system (§1); `false` if the request failed. It performs `Foreign` (effects §3.5). |
 | `copy` | `copy(x: T) -> T` | Produces an independent value copy of `x` (§4.1). |
 | `default` | `default<T>() -> T` | Returns the default value of fixed type `T`, applying declared field defaults recursively (§4.2). |
 | `hardware_threads` | `hardware_threads() -> i64` | Sizing recommendation bounded by data-stack address reservations (§11.2). |
@@ -30,6 +29,9 @@ The language defines the following built-in functions:
 | `bytes_of` | `bytes_of(a) -> const u8[:]` | Read-only byte view directly exposing the element region of `a` (§3.9, §9.5). |
 | `from_bytes` | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | Validates binary image `b` and constructs a verified container (§9.4). |
 | `embed_file` | `embed_file(path) -> const u8[:]` | Embeds external file contents into static read-only data. |
+| `build` | `p.build(args...) -> Program<p>` | Copies the arguments into storage program `p` owns and reserves its stacks; failing to reserve is `Check::capacity` (§11.3). |
+| `run` | `h.run()` | Consumes handle `h` and runs its program to completion on the calling thread, returning its result (§11.3). |
+| `abandon` | `abandon(h)` | Releases a program handle that is never run (§11.3). |
 
 ## Array members
 
@@ -43,7 +45,7 @@ Array types provide members invocable as methods via UFCS (`a.push(v)`):
 | `.append` | `T[..k]`, `T[..]`, `T[>..]`, `T[>..<]` | Appends all elements from a source array or slice (§3.3). |
 | `.pop` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Pops and returns the last element (§3.3, §5.1). |
 | `.pop_n` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Removes `n` elements from the end (§3.3, §5.1). |
-| `.resize` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Resizes array to length `n`, filling growth with `v` (§3.3). |
+| `.resize` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | `resize(n, v)` grows to length `n`, filling growth with `v`; `resize(n)` shrinks to `n` (§3.3). |
 | `.clear` | `T[..k]`, `T[..]`, `T[>..<]`, allowed `T[>..]` | Shrinks length to zero (§3.3, §5.1). |
 | `.index_of` | Fixed, limited, and resizables | Returns index of element referenced by `r` (`i64`) (§3.3). |
 | `.range_index` | Contained slices | Returns starting index of slice within base array (§3.3). |
@@ -67,5 +69,7 @@ independently owned copy.
 
 Additional functionality resides in modules under `stdlib/` imported via
 `import` (§11.1). Mathematical vectors and matrices reside in `vec`; `os`
-offers functions over the platform effects (effects §3.5);
+declares the platform capabilities and offers one function over them, `print`
+(effects §3.5); the prelude, which every module sees without an import,
+declares `Check`, `Abort`, and `Result` (effects §3.3, §3.5);
 math library calls bind via `extern fn` with an empty row (§7.10).

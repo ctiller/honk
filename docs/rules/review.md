@@ -58,11 +58,37 @@ Merge when the change is a **monotonic improvement**: compared with `main`,
 something is better and nothing is worse. Worse means a claim that held
 now fails, a status line becomes false, or a claim silently loses its evidence.
 
+A defect the reviewer can name precisely (the passage or case, what is
+wrong, the evidence) need not hold the change back: it may land as an
+erratum, listed in [errata.md](../design/errata.md) by the merge, if the
+change is still better than `main` once every erratum's claim is counted as
+lost. A failing gate or a false status line is never an erratum.
+
 | The reviewer finds | Outcome |
 |---|---|
 | everything it attacked SURVIVED | merge |
-| the change breaks a claim or regresses something | decline, report why |
+| only defects it names precisely, and the change is still better | merge with errata, each recorded in errata.md |
+| the change breaks a claim or regresses something otherwise | decline, report why |
 | a bug fix without an artifact that fails on revert | decline |
+
+## Large changes
+
+A change that adds, modifies or deletes more than 200 acceptance cases is
+reviewed in two phases, by the same fresh reviewer:
+
+1. **Documents.** The reviewer attacks the change's specification, rules and
+   status edits as above, using cases only as evidence. A refuted document
+   claim declines the change here.
+2. **Cases.** Once every document claim survives, the reviewer splits the
+   added, modified and deleted cases into batches of at most 100. It starts
+   one fresh worker per batch, giving it only the repository path, its
+   batch, and [the worker prompt](#the-worker-prompt). Workers may run in
+   waves when not all can start at once; every batch is reviewed.
+   The reviewer then re-checks every case a worker flags, plus a random 2%
+   of the rest, and decides by the verdict table.
+
+The baseline is checked as a set: its added entries must be exactly the
+cases the compiler fails, which running the suite reproduces.
 
 ## Gates
 
@@ -82,6 +108,7 @@ Review:
   claim: <what the spec/test change says is so>
   attack: <what was tried, and what failure would have looked like>
   verdict: SURVIVED | REFUTED | UNTESTABLE
+  errata: <each entry added to errata.md, or none>
   gates: <what ran and the result>
   monotonic: yes, <why> | no, <what regressed>
 ```
@@ -105,4 +132,18 @@ invent, in a temporary directory outside the repository; remove it when done.
 Run the gates that apply. Decide by the verdict table.
 
 Claim nothing you did not observe.
+```
+
+## The worker prompt
+
+```text
+You validate acceptance cases in the repository at <repository> against
+its specification under docs/design/; docs/rules/testing.md defines a case.
+Your cases are listed in <batch>. For each added or modified case, check
+that its oracle follows from the specification, that a rejection's line
+and column land on the token its message names, that its counterpart is a
+valid neighbour, and that it still tests what its comment and spec links
+claim. For each deleted case, read it on main and check that its claim is
+gone from the specification. Change nothing. Reply with one line per case:
+ok, or flagged with the evidence.
 ```

@@ -46,7 +46,7 @@ passing each test case through the compiler, executing positive cases in-process
 via `libtcc` (`--jit`) or through emitted C99 and the native toolchain, and
 checking that every `spec` entry resolves to a heading in `docs/design/`. Each
 run gives its programs a fresh, empty working directory of its own, so
-concurrent runs share no scratch files. The contract is compilation acceptance
+concurrent runs share no scratch files, and an empty standard input. The contract is compilation acceptance
 or rejection and native exit status, stdout, stderr, and declared file effects.
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
@@ -99,9 +99,12 @@ blank lines and lines starting with `#` are ignored.
   own form: unparseable frontmatter, a key this document does not name or of
   the wrong type, an unresolved `spec` link, a rejection case without a
   `phase` of `"parse"`, `"typecheck"`, or `"proof"`, or a missing or invalid
-  `counterpart` fails the run, listed or not.
+  `counterpart` fails the run, listed or not. A counterpart may itself be
+  listed: its failure is then known, and its rejection case stands on its
+  own diagnostic until the counterpart compiles.
 * Removing an entry needs no review. Adding one is a contract change,
-  reviewed with the case it names ([review.md](review.md)).
+  reviewed with the case it names ([review.md](review.md)), or as a set in a
+  [large change](review.md#large-changes).
 
 ## Compiler stages
 

@@ -4,17 +4,18 @@
 
 Honk is a closed-world, whole-program compiler. Functions are typechecked and
 specialized in call-graph order (callers before callees). Consequently, argument
-types, reference roots, writability provenances, destination stacks,
-static function values, and effect handlers are always concrete. Recursive
-cycles, found in the call graph, are the sole exception (§7.8).
+types, reference roots, writability provenances, borrow rights, destination
+stacks, static function values, and capability handlers and instances are
+always concrete. Recursive cycles, found in the call graph, are the sole
+exception (§7.8).
 
 ## 10.2 Monomorphization
 
 Each function is compiled once per unique tuple:
 ```text
 (argument types, reference roots, writability provenances,
- destination/target stacks and request kinds,
- static function values, effect handlers)
+ borrow rights, destination/target stacks and request kinds,
+ static function values, capability handlers and instances)
 ```
 Free variables of nested functions are treated as hidden parameters (§7.5).
 
@@ -28,8 +29,8 @@ compatible contexts (§4.3, §7.4).
 
 Stack assignment uses a deterministic whole-program algorithm:
 
-1. **Traversal**: traverse specializations depth-first starting from `main` and
-   global initializers.
+1. **Traversal**: traverse specializations depth-first starting from `main`
+   and from each other program (§11.3).
 2. **Environment**: each specialization maintains a compile-time stack
    environment containing the watermark of stack indices in use on entry and a
    mapping from active nonfixed locals, by-value parameters, and in-flight
@@ -63,11 +64,15 @@ elements on the data stack.
 At process startup, the runtime reserves $N$ virtual address regions (several
 gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
-32 TB) bounds the maximum number of concurrent worker threads (§11.2). The main
-program and each worker run on a native stack sized, within the address-space
-budget, to hold beyond their other calls the activations of each recursive
-cycle whose proved depth bound fits it (§7.8); recursion past it is
-`Check::stack` (§9.3).
+32 TB) bounds the maximum number of concurrent worker threads (§11.2). Each
+program (§11.3) and worker runs on a native stack that holds its **budget** of
+abstract frames (8 MiB for a worker). An activation's abstract frame size is
+the total size (§13.2) of its parameters and of the fixed locals and
+temporaries it keeps on the native stack, plus a per-target constant. The
+implementation sizes each real stack so that any chain of calls whose
+abstract frames fit the budget fits it; a backend that knows its real frame
+sizes may use them instead. A call into a recursive cycle past the budget is
+`Check::stack` (§7.8, §9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
 
@@ -110,8 +115,8 @@ The analysis leverages:
 * **Type disjointness**: array mutations through references affect only
   arrays of the matching type.
 * **Monotonicity**: grow-only arrays (`[>..]`) shrink only via explicit `pop`,
-  `pop_n`, `resize`, or `clear` (§5.1); intervening `push` operations preserve
-  prior lower bounds.
+  `pop_n`, `resize`, `clear`, or whole assignment (§5.1); intervening `push`
+  operations preserve prior lower bounds.
 * **Static roots**: references carry static roots per specialization (§9.2);
   callees without paths to a container cannot modify its length.
 * **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time

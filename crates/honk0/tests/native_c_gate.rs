@@ -37,10 +37,12 @@ fn standalone_c_compiles_under_strict_flags() {
     std::fs::create_dir_all(&dir).expect("create gate dir");
     let cc = std::env::var("HONK_CC").unwrap_or_else(|_| "cc".into());
     for (k, case) in [
-        "tests/runtime/assert_ufcs_fails.honk",
-        "tests/threads/queue_bounds.honk",
-        "tests/stdlib/stdlib_regex.honk",
-        "tests/stdlib/stdlib_json.honk",
+        // Copies, in the language honk0 compiles today, of suite cases since
+        // written to forms it does not implement yet.
+        "crates/honk0/tests/fixtures/assert_ufcs_fails.honk",
+        "crates/honk0/tests/fixtures/queue_bounds.honk",
+        "crates/honk0/tests/fixtures/stdlib_regex.honk",
+        "crates/honk0/tests/fixtures/stdlib_json.honk",
     ]
     .iter()
     .enumerate()

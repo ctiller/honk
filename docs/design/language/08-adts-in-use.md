@@ -34,7 +34,7 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   taken at that value; an array size may name the same kind of constant
   (§11.1). The name resolves lexically (§11.1): a local, type
   parameter, or nested function of that name hides the global and is not a
-  constant, and a `var` global is not a constant. A bare name is a
+  constant, and an `atomic` global is not a constant. A bare name is a
   variant when the scrutinee is an ADT, and a constant when it is an
   integer; as a constant it binds nothing.
 * **Selection and overlap**: every pattern must be able to select its arm.
@@ -55,7 +55,10 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   (§3.5). Matching a fixed-mode ADT (even through a reference) offers
   by-value binding only. Matching a resizable ADT likewise provides
   by-value binding only, since whole assignment can replace its variant
-  (§4.4). A variant can never be reassigned through an `&`-binder. A
+  (§4.4). Such a binder of a non-fixed payload binds in place, never
+  copying: matching a variable names that variable's storage, a borrow of
+  it for the arm (so a whole assignment of the variable there conflicts with
+  it, §9.6), and matching a temporary binds its payload directly. A variant can never be reassigned through an `&`-binder. A
   payload holding self-relative references binds by reference only (§3.9).
 * **Arm expansions**: an arm list may hold `const for` expansions (§6.5)
   beside written arms; their arms flatten first and must obey all pattern

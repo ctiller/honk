@@ -53,27 +53,37 @@ The base language reference:
 * [7.9 `return ... from`](language/07.9-return-from.md)
 * [7.10 `extern fn`](language/07.10-extern-fn.md)
 * [7.11 Exporting Honk functions to C](language/07.11-c-exports.md)
+* [7.12 Tail calls: `become`](language/07.12-tail-calls.md)
 * [8. ADTs in use](language/08-adts-in-use.md) (§8.1 `match`; §8.2 Case functions)
 * [9.1 The outlives rule](language/09.1-outlives-rule.md)
 * [9.2 Roots and the depth check](language/09.2-roots-and-depth-check.md)
 * [9.3 Runtime checks](language/09.3-runtime-checks.md)
 * [9.4 Type-safe reuse and stale references](language/09.4-type-safe-reuse.md)
 * [9.5 Writability](language/09.5-writability.md)
+* [9.6 Borrow rights](language/09.6-borrow-rights.md)
+* [9.7 Inferred and declared rights](language/09.7-inferred-and-declared-rights.md)
 * [10. Compilation model](language/10-compilation-model.md) (§10.1 Call-graph order; §10.2 Monomorphization; §10.3 Stack assignment; §10.4 Runtime environment; §10.5 Bounds-check elimination)
 * [11.1 Modules and globals](language/11.1-modules-and-globals.md)
 * [11.2 Concurrency](language/11.2-concurrency.md)
+* [11.3 Programs](language/11.3-programs.md)
 * [12. Builtins and the standard library](language/12-builtins-and-stdlib.md)
 * [13. Representation and calling convention](language/13-c-representation.md) (§13.1 Data stacks; §13.2 Value layouts; §13.3 Calling convention; §13.4 Guard pages)
 * [14. Grammar](language/14-grammar.md)
+* [14.1 Statements and expressions](language/14.1-statements-and-expressions.md)
 
-## effects, proofs, targets, and bootstrap
+## capabilities, proofs, targets, and bootstrap
 
-* [3. Effects and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
+* [3. Capabilities and lowering](03-effects-and-lowering.md) (§3.1 Surface syntax)
 * [3.2 AST-to-AST lowering](03.2-ast-lowering.md)
-* [3.3 The `Check` effect](03.3-check-effect.md)
+* [3.3 The `Check` and `Abort` capabilities](03.3-check-effect.md)
 * [3.4 Handler scope](03.4-handler-scope.md)
-* [3.5 Platform effects and `Foreign`](03.5-platform-effects.md)
-* [3.6 Entry points and default handlers](03.6-entry-points.md)
+* [3.5 Platform capabilities and `Foreign`](03.5-platform-effects.md)
+* [3.6 Entry points and defaults](03.6-entry-points.md)
+* [3.7 Capability instances and pools](03.7-capability-instances.md)
 * [Proofs and the Lean kernel](04-proofs-and-lean-kernel.md)
 * [Executable model (`ExecFn`) and `lower`](05-targets-and-execfn.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
+
+## errata
+
+* [Known defects](errata.md)

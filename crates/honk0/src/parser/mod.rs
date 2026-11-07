@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct, TypeId};
-use crate::diag::{Diagnostic, Line};
+use crate::diag::Line;
 use crate::lexer::Lexer;
 use crate::token::TType;
 
 pub mod expr;
 pub mod fndecl;
 pub mod primary;
+mod recover;
 pub mod stmt;
 pub mod top;
 pub mod types;
@@ -30,6 +31,8 @@ pub struct Parser<'a, 'b> {
     pub stmt_ended: bool,
     pub had_error: bool,
     pub bail_out: bool,
+    last_fail_pos: usize,
+    fails_here: u32,
     pub imports: Vec<Import>,
     pub local_import_aliases: HashMap<String, String>,
     pub file_verified: Vec<String>,
@@ -53,6 +56,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             stmt_ended: false,
             had_error: false,
             bail_out: false,
+            last_fail_pos: usize::MAX,
+            fails_here: 0,
             imports: Vec::new(),
             local_import_aliases: HashMap::new(),
             file_verified: Vec::new(),
@@ -93,36 +98,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             TType::StrLit => "string literal".to_string(),
             _ => self.lex.token.name().to_string(),
         }
-    }
-
-    pub fn fail(&mut self, msg: impl Into<String>) {
-        let l = self.loc();
-        self.fail_at(l, msg);
-    }
-
-    pub fn fail_at(&mut self, l: Line, msg: impl Into<String>) {
-        self.had_error = true;
-        self.ast
-            .report(Diagnostic::new(l.file_idx, l.line, l.col, msg));
-    }
-
-    pub fn fail_at_span(
-        &mut self,
-        l: Line,
-        end_line: usize,
-        end_col: usize,
-        msg: impl Into<String>,
-    ) {
-        self.had_error = true;
-        let mut d = Diagnostic::new(l.file_idx, l.line, l.col, msg);
-        d.end_line = end_line;
-        d.end_col = end_col;
-        self.ast.report(d);
-    }
-
-    pub fn warn_at(&mut self, l: Line, msg: impl Into<String>) {
-        self.ast
-            .warn(Diagnostic::new(l.file_idx, l.line, l.col, msg));
     }
 
     pub fn is_generic(&self, name: &str) -> bool {
@@ -168,157 +143,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 };
                 self.fail_at(l, msg);
             }
-        }
-    }
-
-    pub fn expect(&mut self, t: TType) {
-        if self.lex.token == t {
-            self.advance();
-        } else {
-            let msg = format!("expected '{}', found '{}'", t.name(), self.tok_str());
-            self.fail(msg);
-        }
-    }
-
-    pub fn expect_context(&mut self, t: TType, context: &str) {
-        if self.lex.token == t {
-            self.advance();
-        } else {
-            let msg = format!(
-                "expected '{}' in {}, found '{}'",
-                t.name(),
-                context,
-                self.tok_str()
-            );
-            self.fail(msg);
-        }
-    }
-
-    pub fn expect_closing_angle(&mut self) {
-        if self.lex.token == TType::Shr {
-            self.lex.token = TType::Gt;
-        } else if self.lex.token == TType::Gt {
-            self.advance();
-        } else {
-            let msg = format!("expected '>', found '{}'", self.tok_str());
-            self.fail(msg);
-        }
-    }
-
-    pub fn expect_ident(&mut self) -> String {
-        if self.lex.token == TType::Ident {
-            let name = self.lex.attr.clone();
-            self.advance();
-            name
-        } else {
-            let msg = format!("expected identifier, found '{}'", self.tok_str());
-            self.fail(msg);
-            String::new()
-        }
-    }
-
-    pub fn expect_ident_context(&mut self, context: &str) -> String {
-        if self.lex.token == TType::Ident {
-            let name = self.lex.attr.clone();
-            self.advance();
-            name
-        } else {
-            let msg = format!(
-                "expected identifier in {}, found '{}'",
-                context,
-                self.tok_str()
-            );
-            self.fail(msg);
-            String::new()
-        }
-    }
-
-    pub fn can_recover_at_semi(&self) -> bool {
-        self.block_depth == 0
-    }
-
-    pub fn starts_next(&mut self, declaration: bool) -> bool {
-        match self.lex.token {
-            TType::Let | TType::Var | TType::Const | TType::Extern | TType::Export => true,
-            TType::Fn => self.lex.next == TType::Ident || self.lex.next == TType::ColonColon,
-            TType::Import | TType::Namespace | TType::Struct | TType::Enum | TType::Type => {
-                declaration
-            }
-            TType::If
-            | TType::Match
-            | TType::Loop
-            | TType::While
-            | TType::For
-            | TType::Guard
-            | TType::Defer
-            | TType::Return
-            | TType::Break
-            | TType::Continue => !declaration,
-            _ => {
-                declaration
-                    && (self.is_contextual("pub")
-                        || self.is_contextual("tracked")
-                        || (self.is_contextual("effect") && self.lex.next == TType::Ident)
-                        || (self.is_contextual("handler") && self.lex.next == TType::Ident)
-                        || self.is_contextual("verified")
-                        || self.is_contextual("spec")
-                        || self.is_contextual("proof")
-                        || self.is_contextual("property"))
-            }
-        }
-    }
-
-    pub fn resync(&mut self) {
-        let start_pos = self.lex.tok_pos;
-        let mut depth: i32 = 0;
-        while self.lex.token != TType::Eof {
-            match self.lex.token {
-                TType::Semi if depth == 0 => {
-                    self.advance();
-                    return;
-                }
-                TType::LCurly => depth += 1,
-                TType::RCurly => {
-                    if depth > 0 {
-                        depth -= 1;
-                        if depth == 0 {
-                            self.advance();
-                            return;
-                        }
-                    } else {
-                        self.advance();
-                        return;
-                    }
-                }
-                _ => {
-                    if depth == 0 && self.lex.tok_pos != start_pos && self.starts_next(true) {
-                        return;
-                    }
-                }
-            }
-            self.advance();
-        }
-    }
-
-    pub fn skip_body(&mut self) {
-        let mut depth: i32 = 1;
-        while self.lex.token != TType::Eof && depth > 0 {
-            match self.lex.token {
-                TType::LCurly => depth += 1,
-                TType::RCurly => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.advance();
-                        return;
-                    }
-                }
-                _ => {
-                    if depth == 1 && self.starts_next(true) {
-                        return;
-                    }
-                }
-            }
-            self.advance();
         }
     }
 
@@ -428,7 +252,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             let name = self.expect_ident_context("generic parameter list");
             if params.iter().any(|p: &GenericParam| p.name == name) {
-                self.fail(format!("duplicate type parameter name: {name}"));
+                self.fail_at(l, format!("duplicate type parameter name: {name}"));
             }
             let bound = if self.lex.token == TType::Colon {
                 self.advance();

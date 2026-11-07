@@ -483,6 +483,17 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let id = self.ast.new_node(NodeKind::Unary { op, expr }, line);
                 self.ast.finish(id, self.prev_loc())
             }
+            // An `excl` lend (§9.6) is not modeled by honk0: accept and ignore it.
+            TType::Ident
+                if self.is_contextual("excl")
+                    && matches!(
+                        self.lex.next,
+                        TType::Ident | TType::SelfKw | TType::LParen | TType::ColonColon
+                    ) =>
+            {
+                self.advance();
+                self.parse_unary()
+            }
             _ => self.parse_postfix(),
         }
     }

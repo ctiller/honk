@@ -456,7 +456,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             _ => {}
         }
         if self.lex.token != TType::Assign {
-            self.fail(
+            let first_line = self.ast.nodes[first].line;
+            self.fail_at(
+                first_line,
                 "several values exist only in `return a, b;` and in a call's results, \
                  so a block or branch cannot end in `a, b`: return from each branch instead (§7.1)",
             );

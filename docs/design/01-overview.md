@@ -2,7 +2,7 @@
 
 Honk is a systems language in which a program proves the claims that
 matter to its authors and leaves the rest to static or run-time checks.
-Specifications, proofs, effects, and executable code are one language with
+Specifications, proofs, capabilities, and executable code are one language with
 one set of types; what exists only for proof erases.
 
 ## 1.1 Memory and static safety
@@ -16,33 +16,34 @@ elements, so a reference into a data stack is stable for the life of the
 value beneath it.
 
 Memory safety is enforced statically through reference root tracking,
-shrink rules, and `const` writability rules, with no manual lifetime
-annotations and no run-time reader/writer reference counts. Where static
+shrink rules, borrow rights, and `const` writability rules, with no
+run-time reader/writer reference counts. Where static
 flow analysis is too conservative to discharge an obligation, an
 in-language proof (`by { ... }`) discharges it statically.
 
-## 1.2 Lexical effects
+## 1.2 Lexical capabilities
 
-An effect is what a function does beyond computing its result. A
-function's signature lists its unhandled effects after `/` (`/ {}` is the
-empty row), except `Check`, which any function may perform and which is
-always handled. Handlers are installed over lexical regions with `with`
-and specialized per calling context, so every effect operation lowers
-AST-to-AST into core constructs:
+A capability is what a function may do beyond computing its result: calls
+(`fn` members) and operations that take control (`effect` members) that a
+handler answers. A function's signature lists the capabilities it leaves
+unhandled after `/` (`/ {}` is the empty row), except `Check`, `Abort`, and
+the implicit capability of `return ... from`, which any function may use and
+which are always handled. Handlers are
+installed over lexical regions with `with` and specialized per calling
+context, so every member call lowers AST-to-AST into core constructs:
 
-* **Tail-resumptive operations** (a handler body without `k`, whose final
-  value is the result, or `resume(k, v)` in tail position) lower to direct
-  calls to nested functions.
-* **Aborting operations** (`return ... from`, or a body with `k` bound
-  that ends without resuming) lower to lexically targeted `return ... from`
-  unwinding, running pending `defer` blocks.
-* **Suspending operations** (storing or passing the one-shot tracked
-  continuation `k: Task<A, R> / E`) lower to compile-time-sized
-  state-machine frame structs and step functions.
+* **`fn` members and resuming exits** (`resume v`, or `become` of a call)
+  lower to direct calls to nested functions.
+* **Unwinding exits** (`unwind v`, and `return ... from`, which is sugar for
+  one) lower to non-local exits to their region or target, running pending `defer`
+  blocks.
+* **No suspending operations**: no surface form keeps an operation's
+  continuation past its body.
 
 Bounds checks, arithmetic overflow, division by zero, and decidable
-contract checks perform the `Check` effect, whose default handler aborts
-and whose operations are omitted wherever proved unreachable.
+contract checks perform the `Check` capability's operations, which
+unhandled perform `Abort`, and which are omitted wherever proved
+unreachable.
 
 ## 1.3 Proofs and lowering
 

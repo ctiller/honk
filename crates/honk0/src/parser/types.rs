@@ -34,6 +34,28 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else if self.is_contextual("tracked") && !is_tracked {
                 self.advance();
                 is_tracked = true;
+            } else if (self.is_contextual("append") || self.is_contextual("excl"))
+                && matches!(
+                    self.lex.next,
+                    TType::Ident
+                        | TType::LParen
+                        | TType::Fn
+                        | TType::TBool
+                        | TType::TVarint
+                        | TType::TI8
+                        | TType::TI16
+                        | TType::TI32
+                        | TType::TI64
+                        | TType::TU8
+                        | TType::TU16
+                        | TType::TU32
+                        | TType::TU64
+                        | TType::TF32
+                        | TType::TF64
+                )
+            {
+                // Borrow rights (§9.6) are not modeled by honk0; accept and ignore.
+                self.advance();
             } else {
                 break;
             }
@@ -150,6 +172,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     continue;
                 }
                 TType::Question => {
+                    let q_loc = self.loc();
                     self.advance();
                     let is_ref_opt = match &mut self.ast.types[t].kind {
                         TypeKind::Ref { optional, .. } => {
@@ -161,7 +184,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     };
                     if let Some(was_opt) = is_ref_opt {
                         if was_opt {
-                            self.fail("type is already optional");
+                            self.fail_at(q_loc, "type is already optional");
                         }
                     } else {
                         let o = self.ast.ref_to(t, line, true);

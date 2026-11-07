@@ -19,13 +19,13 @@ before code emission):
     (supporting multi-step laws over mutating `&` APIs).
   * Executable `fn`s may be called directly inside `proof` bodies and contracts
     via their `ExecFn`/`Fn` operational semantics
-    (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No effect may escape
-    (`/ {}`): user/platform effects must be handled with `with`, and unhandled
+    (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No capability may escape
+    (`/ {}`): user/platform capabilities must be handled with `with`, and unhandled
     `Check` operations and divergence become static obligations that the calls
     terminate without triggering `Check` (a `with Check { ... }` handler may
     catch `Check` to specify failure behavior).
 * **Contracts**:
-  * `requires P` and `ensures Q` on functions and effect operations
+  * `requires P` and `ensures Q` on functions and capability members
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
     at entry), and `invariant P` and `decreases D` on loops and recursion.
   * In `verified(...) fn`, contracts are static proof obligations. In
@@ -59,18 +59,18 @@ before code emission):
 * **Linear `tracked` types**:
   `tracked struct` and `tracked enum` declare move-only values (exec or
   ghost) that cannot be implicitly dropped at scope exit and may carry
-  `discharge requires P(it);`. One-shot continuations `k: Task<A, R> / E` are
-  `tracked`.
+  `discharge requires P(it);`.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   post-rewrite ghost model `Fn`, plus built-in properties:
   * `proven`: requires a Lean-kernel proof (forbidding `fuzz` and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
-    in `Fn`, and every callee is `verified(checkfree)`, a builtin, or
+    in `Fn`, and every callee is `verified(checkfree)` (a function or a
+    capability member, effects §3.1), a builtin, or
     `extern fn`. Arithmetic checks and `assert` may remain.
-  * `abortfree`: no unhandled `Check` operation remains in `Fn`.
-  * `total`: empty effect row, `abortfree`, and termination.
+  * `abortfree`: no unhandled `Check` or `Abort` operation remains in `Fn`.
+  * `total`: empty row, `abortfree`, and termination.
 
 ## 4.2 Proof automation
 
