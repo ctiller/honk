@@ -202,7 +202,18 @@ fn run(cli: Cli) -> ExitCode {
             typecheck,
             native,
             root,
-        } => test(&root, &dirs, parse, typecheck, native),
+        } => {
+            // The suite's own standard library is the repository's
+            // `stdlib/` (testing.md), unless one is named.
+            let named = cli.stdlib.as_deref().is_some_and(|s| !s.is_empty())
+                || std::env::var("HONK_STDLIB").is_ok_and(|s| !s.is_empty());
+            let dirs = if named {
+                dirs
+            } else {
+                stdlib_dirs(Some(&root.join("stdlib").to_string_lossy()), None)
+            };
+            test(&root, &dirs, parse, typecheck, native)
+        }
     }
 }
 
