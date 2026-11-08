@@ -29,6 +29,87 @@ fn is_expr_ident_name(nid: i64, vname: i64) -> bool {
     return false;
 }
 
+// Whether every function `name` may call takes a reference at parameter
+// `pos`: an argument there is lent, not moved, written with `&` or not
+// (language §4.1: a reference parameter binds its argument by reference,
+// and the `&` is redundant there).
+fn lends_at(name: i64, ns: i64, pos: i64) -> bool {
+    let leaf, q_ns, _q = core::split_name(name, ns);
+    var fns = core::empty();
+    if core::find_ns(q_ns) && core::ns_has_functions(q_ns, leaf) {
+        fns = core::ns_functions(q_ns, leaf);
+    } else if core::find_ns(0) && core::ns_has_functions(0, leaf) {
+        fns = core::ns_functions(0, leaf);
+    }
+    var any = false;
+    for k in 0..core::len(fns) {
+        let ps = core::Core::functions()[core::at(fns, k)].params;
+        if pos >= core::len(ps) { continue; }
+        any = true;
+        let t = core::Core::params()[core::at(ps, pos)].ty;
+        if t < 0 { return false; }
+        match core::Core::types()[t].kind {
+            Ref _ => {},
+            _ => { return false; },
+        }
+    }
+    return any;
+}
+
+// Whether a statement always runs straight through: not a branch, loop,
+// block, with or nested function.
+fn straight(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IfExpr _ => { return false; },
+        While _ => { return false; },
+        ForLoop _ => { return false; },
+        LoopExpr _ => { return false; },
+        MatchExpr _ => { return false; },
+        Block _ => { return false; },
+        WithExpr _ => { return false; },
+        FnDecl _ => { return false; },
+        _ => { return true; },
+    }
+}
+
+// Where `vname` is next named after a statement of stmts[from..] that
+// surely moves it (one that is not a branch or a loop, so the move always
+// happens): that use reads a value that is gone. Line 0 for none.
+fn used_after_move(stmts: core::List, from: i64, tail: i64, vname: i64) -> core::Line {
+    let none = core::Line { line: 0, file_idx: 0, col: 0 };
+    var moved = -1;
+    for i in from..core::len(stmts) {
+        let s = core::at(stmts, i);
+        if straight(s) && is_var_consumed_in(core::one(s), 0, -1, vname) { moved = i; break; }
+    }
+    if moved < 0 { return none; }
+    let n = core::len(stmts);
+    let last = if tail >= 0 { n + 1 } else { n };
+    for i in (moved + 1)..last {
+        let s = if i < n { core::at(stmts, i) } else { tail };
+        // A new declaration of the name ends the moved value's scope.
+        match core::Core::nodes()[s].kind {
+            VarDecl vd => { if core::contains(vd.names, vname) { return none; } },
+            _ => {},
+        }
+        let at = first_mention(s, vname);
+        if at.line != 0 { return at; }
+    }
+    return none;
+}
+
+fn first_mention(n: i64, vname: i64) -> core::Line {
+    match core::Core::nodes()[n].kind {
+        Ident id => { if id.name == vname && id.ns == 0 { return core::Core::nodes()[n].line; } },
+        _ => {},
+    }
+    var found = core::Line { line: 0, file_idx: 0, col: 0 };
+    clone::children(n) { c => {
+        if found.line == 0 { found = first_mention(c, vname); }
+    } };
+    return found;
+}
+
 // Whether `vname` is consumed in stmts[from..] and the tail: moved into a
 // call or return, received by a method, or the block's own value.
 fn is_var_consumed_in(stmts: core::List, from: i64, tail: i64, vname: i64) -> bool {
@@ -45,14 +126,23 @@ fn is_var_consumed_in(stmts: core::List, from: i64, tail: i64, vname: i64) -> bo
         match core::Core::nodes()[curr].kind {
             Call c => {
                 // `h.run()` consumes `h` as its receiver.
+                var fname = 0;
+                var fns = 0;
+                var first = 0;
                 match core::Core::nodes()[c.callee].kind {
                     Dot d => {
-                        if is_expr_ident_name(d.obj, vname) { core::Core::trim(top); return true; }
+                        if is_expr_ident_name(d.obj, vname) && !lends_at(d.name, 0, 0) { core::Core::trim(top); return true; }
+                        fname = d.name;
+                        first = 1;
                     },
+                    Ident id => { fname = id.name; fns = id.ns; },
                     _ => {},
                 }
                 for i in 0..core::len(c.args) {
-                    if is_expr_ident_name(core::at(c.args, i), vname) { core::Core::trim(top); return true; }
+                    if is_expr_ident_name(core::at(c.args, i), vname) && !lends_at(fname, fns, first + i) {
+                        core::Core::trim(top);
+                        return true;
+                    }
                 }
             },
             Return r => {
@@ -129,6 +219,68 @@ fn tracked_named(name: i64) -> i64 {
     return -1;
 }
 
+// Struct literals typed by a `const for <S> in types<...>` binder, with the
+// types it takes: the fragment unrolls once per entry (language §6.5), so
+// `S { ... }` builds each of them. Recorded as literal -> the ConstFor node.
+fn binder_literal_types() {
+    for nid in 0..core::Core::nodes().len {
+        var binder = 0;
+        match core::Core::nodes()[nid].kind {
+            ConstFor cf => {
+                if cf.source == core::ExpansionSource.Types && core::len(cf.names) > 0 { binder = core::at(cf.names, 0); }
+            },
+            _ => {},
+        }
+        if binder == 0 { continue; }
+        let top = core::Core::scratch().len;
+        clone::children(nid) { c => core::Core::scratch().push(c); };
+        while core::Core::scratch().len > top {
+            let c = core::Core::scratch()[core::Core::scratch().len - 1];
+            core::Core::trim(core::Core::scratch().len - 1);
+            var skip = false;
+            match core::Core::nodes()[c].kind {
+                ConstFor cf => { skip = core::contains(cf.names, binder); },
+                StructLit sl => {
+                    var tn = 0;
+                    match core::Core::types()[sl.ty].kind {
+                        Generic g => { tn = g.name; },
+                        Unresolved u => { tn = u.name; },
+                        _ => {},
+                    }
+                    if tn == binder { core::map_set(core::TAG_ERASE_BINDER_LIT, c, 0, nid); }
+                },
+                _ => {},
+            }
+            if skip { continue; }
+            clone::children(c) { g => core::Core::scratch().push(g); };
+        }
+    }
+}
+
+// The tracked struct the literal `lit` of type `ty` builds, or -1.
+fn literal_tracked_name(lit: i64, ty: i64) -> i64 {
+    let cf = core::map_get(core::TAG_ERASE_BINDER_LIT, lit, 0);
+    if cf < 0 { return tracked_struct_name(ty); }
+    match core::Core::nodes()[cf].kind {
+        ConstFor c => {
+            for k in 0..core::len(c.types) {
+                let s = tracked_struct_name(core::at(c.types, k));
+                if s >= 0 { return s; }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn msg_used_after_move(vname: i64) -> i64 {
+    var t: u8[>..] = [];
+    t.append("tracked value ");
+    t.append(core::text(vname));
+    t.append(" is used after it was moved (proofs §4.1: a tracked value is move-only)");
+    return core::intern(t);
+}
+
 fn check_tracked_stmt(stmt_id: i64, stmts: core::List, i: i64, tail: i64) {
     match core::Core::nodes()[stmt_id].kind {
         VarDecl vd => {
@@ -174,7 +326,14 @@ fn check_tracked_stmt(stmt_id: i64, stmts: core::List, i: i64, tail: i64) {
                 }
                 match core::Core::nodes()[unwrapped_init].kind {
                     StructLit sl => {
-                        let sname = tracked_struct_name(sl.ty);
+                        let sname = literal_tracked_name(unwrapped_init, sl.ty);
+                        if sname >= 0 {
+                            let at = used_after_move(stmts, i + 1, tail, vname);
+                            if at.line != 0 {
+                                core::report(core::diag_new(at.file_idx, at.line, at.col, msg_used_after_move(vname)));
+                                continue;
+                            }
+                        }
                         if sname >= 0 && !is_var_consumed_in(stmts, i + 1, tail, vname) {
                             let line = decl_name_line(stmt_id, vd.names, vname);
                             let end = core::Core::nodes()[stmt_id].end;
@@ -195,6 +354,7 @@ fn check_tracked_linear_obligations() {
         if core::Core::structs()[s].is_tracked { any_tracked = true; }
     }
     if !any_tracked { return; }
+    binder_literal_types();
 
     for nid in 0..core::Core::nodes().len {
         match core::Core::nodes()[nid].kind {
