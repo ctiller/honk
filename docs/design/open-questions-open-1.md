@@ -4,13 +4,6 @@ Not yet answered. Each gives options and a recommended pick ★.
 
 ## Follow-ups to the coverage rulings
 
-- **F1 (Q1 warnings).** A case without a `warnings` key: (a) warnings are not
-  checked; (b) it expects none. A case with the key lists every warning, so a
-  compiler's extra warnings fail it. ★a
-- **F2 (Q3 hex/binary prefix case).** `0X1F` and `0B101`: (a) rejected, as
-  rustc does (lowercase `0x`/`0b` only); (b) accepted, as C does. ★a
-- **F3 (Q3 rows).** Removing the type postfix `T / C` leaves rows only on
-  function types (`fn(...) -> T / { C }`) and declarations. Confirm. ★yes
 - **F4 (Q7 local types).** A local struct, enum or type alias is (a) visible
   in its whole block (as a nested function is, §7.5), may be generic, and is
   never namespaced (`struct a::B` locally is an error); (b) visible only after
@@ -34,9 +27,6 @@ Not yet answered. Each gives options and a recommended pick ★.
 - **F10 (Q29 constants).** A constant expression for a global of non-scalar
   type is a literal, fill, struct or array literal of constant expressions;
   float arithmetic stays out of `const for` lists. ★yes
-- **F11 (Q31 instances).** An omitted instance argument is (a) inferred from
-  an argument or the expected type first, else the innermost installed
-  instance of its bound; (b) always the innermost. ★a
 - **F12 (Q38 plain initializers).** Which also count as plain: (a) field
   paths of names (`p.b`) and `as!` (which performs no Check), but not
   indexing (which can); (b) none of them. ★a
@@ -45,12 +35,7 @@ Not yet answered. Each gives options and a recommended pick ★.
   read-back of stored references). (a) Record a design debt in §9.2 and
   specify them in a later round from honk0's evidence; (b) specify them now.
   ★a
-- **F14 (Q59).** With several specializations of a generic `f` active,
-  `return … from f` targets the innermost active invocation, whose
-  specialization gives `R`. ★yes
 - **F15 (Q60).** Also reserve the `hk_` prefix honk.h uses. ★yes
-- **F16 (Q61).** An `extern fn` with no symbol string whose Honk name is a C
-  keyword is an error. ★yes
 - **F17 (Q66).** A format hook's `out` parameter is `append u8[>..]&`, as
   §7.10's builder rule requires of an extern that grows a builder. ★yes
 - **F18 (Q69).** §10.5's "analysis leverages" facts (index types,

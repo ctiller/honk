@@ -16,11 +16,6 @@ Not yet answered. Each gives options and a recommended pick ★.
   "exactly" only for tool cases. (a) State in testing.md that an ok case's
   `stdout` compares with trailing newlines ignored; (b) compare exactly and
   fix every such case. ★a
-Already decided, and only needing the cases updated (the fix goes with the
-spec change): Q11's `tracked` parameter syntax in three cases, Q35's three
-blocks that take an argument without naming `it`, Q38's
-named_init_order calls, Q49's cycle_pool_swap reason, Q61's
-extern_block_dump symbol, and Q67's embed_file_nonliteral comment.
 
 ## honk0's NQ1–NQ4
 

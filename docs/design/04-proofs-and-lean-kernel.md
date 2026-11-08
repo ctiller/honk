@@ -2,28 +2,28 @@
 
 ## 4.1 Surface proof language
 
-Proof and demand code uses standard Honk syntax and types and is ghost (erased
+Proof and demand code is standard Honk syntax and types, and ghost (erased
 before code emission):
 
-* **`spec fn`**: pure, effect-free mathematical functions used in
-  specifications; may be bodiless (`spec fn valid(d: const Doc&) -> bool;`) in
+* **`spec fn`**: pure, effect-free mathematical functions for specifications;
+  may be bodiless (`spec fn valid(d: const Doc&) -> bool;`) in
   a demand and defined elsewhere in the namespace. `reveal f;` and `hide f;`
   control whether a `spec fn`'s body is unfolded by default automation.
 * **`proof` declarations**: static theorem constants and demands
   (`proof [name]<T>(params) [requires P;] body [decreases D;] [by { ... }];`),
-  checked for termination and exported as theorem constants in the namespace's
-  ambient fact environment:
+  checked for termination and exported as theorem constants into the
+  namespace's ambient facts:
   * Parameters may carry refinements (`n: i64 where n >= 0`); multi-parameter
     hypotheses use `requires`.
-  * `body` is a boolean expression or `{ stmt*; bool_expr }` block expression
-    (supporting multi-step laws over mutating `&` APIs).
+  * `body` is a boolean expression or a `{ stmt*; bool_expr }` block (for
+    multi-step laws over mutating `&` APIs).
   * Executable `fn`s may be called directly inside `proof` bodies and contracts
     via their `ExecFn`/`Fn` operational semantics
     (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No capability may escape
     (`/ {}`): user/platform capabilities must be handled with `with`, and unhandled
     `Check` operations and divergence become static obligations that the calls
-    terminate without triggering `Check` (a `with Check { ... }` handler may
-    catch `Check` to specify failure behavior).
+    terminate without triggering `Check` (a `with Check { ... }` may catch
+    `Check` to specify failure).
 * **Contracts**:
   * `requires P` and `ensures Q` on functions and capability members
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
@@ -49,29 +49,31 @@ before code emission):
   * `assert P;`, `assert P by { ... };`, and
     `calc { a == b by { ... }; <= c by { ... }; }`.
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
-    obligation empirically by property testing; `sorry("prose reason")` assumes
+    obligation by property testing; `sorry("prose reason")` assumes
     an obligation and records it in the build output.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
-  * `e by { ... }` evaluates `e` once at run time with `e`'s type, value, and
-    lifetime, while using `{ ... }` to discharge static obligations in `e`.
+  * `e by { ... }` evaluates `e` once at run time, keeping its type, value,
+    and lifetime, and discharges `e`'s static obligations with `{ ... }`.
   * `fn name(params) -> Ret by { ... }` (or a trailing `by { ... }` after a
     function body) attaches an out-of-line proof block (with parameters,
-    `old(...)`, and `result` in scope) to `fn name`.
+    `old(...)`, and `result` in scope) to `fn name`; `return by { ... }`
+    attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` carrying predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a`
   (`0 <= it && it <= a.len`).
 * **Linear `tracked` types**:
   `tracked struct` and `tracked enum` declare move-only values (exec or
-  ghost) that cannot be implicitly dropped at scope exit and may carry
-  `discharge requires P(it);`.
+  ghost). One may end its scope unmoved only where its type's (for an enum
+  value, its variant's) `discharge requires P(it);` holds (proved, or assumed
+  in admit mode); one whose type has no such clause must be moved.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   post-rewrite ghost model `Fn`, plus built-in properties:
   * `proven`: requires a Lean-kernel proof (forbidding `fuzz` and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
-    in `Fn`, and every callee is `verified(checkfree)` (a function or a
+    after language §10.5's discharges and proofs, and every callee is `verified(checkfree)` (a function or a
     capability member, effects §3.1), a builtin, or
     `extern fn`. Arithmetic checks and `assert` may remain.
   * `abortfree`: no unhandled `Check` or `Abort` operation remains in `Fn`.

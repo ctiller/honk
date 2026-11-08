@@ -23,9 +23,10 @@ bounds-check elimination) are library functions from `ExecFn` to `ExecFn`:
 * A rewrite states its semantic preservation contract comparing
   `fn_model(input)` and `fn_model(result)` under the obligations proved at
   each eliminated `Check` site.
-* Whole-function properties (`verified(checkfree)`, `verified(abortfree)`,
-  `verified(total)`) are checked against `fn_model(output)` of the
-  rewritten `ExecFn` before backend emission.
+* Whole-function properties (`verified(abortfree)`, `verified(total)`) are
+  checked against `fn_model(output)` of the rewritten `ExecFn` before
+  backend emission; `verified(checkfree)` is judged before optimization
+  (language §10.5).
 
 ## 5.3 Invocable lowering (`lower(p, target)`)
 

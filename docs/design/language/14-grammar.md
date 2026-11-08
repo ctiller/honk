@@ -1,5 +1,7 @@
 # 14. Grammar
 
+The grammar is exhaustive: source it does not derive is a compile error.
+
 ```text
 sourcefile := frontmatter? module
 frontmatter := "---" eol frontentry* "---" eol
@@ -37,7 +39,7 @@ capgroup := "capability" declname "=" "{" rowlist? "}" ";"
 handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)? contract* blockexpr
 
-fndecl := verifiedattr? fnqual* "fn" declname generics?
+fndecl := verifiedattr? fnqual? "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?
   contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
@@ -56,7 +58,7 @@ externmember := "fn" declname "(" params? ")" ("->" rettypes)?
   ("/" "{" "}")? ("=" strlit)? ";"
 
 params := param ("," param)* ","?
-param := "var"? "tracked"? ident (":" type ("=" expr)?)?
+param := "var"? ident (":" type ("=" expr)?)?
 rettypes := type ("," type)*
 globaldecl := ("let" | "const" | "atomic") declname (":" type)? "=" expr ";"
 
@@ -66,14 +68,15 @@ right := "const" | "append" | "excl"     ("append" and "excl" qualify the first 
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
   | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
-  | "fn" ("(" types? ")" ("->" (type | "(" types ")"))?)?
+  | "fn" ("(" types? ")" ("->" (type | "(" types ")"))? ("/" "{" rowlist? "}")?)?
 types := type ("," type)*
 tyargs := "<" type ("," type)* ","? ">"
 uint := "u8" | "u16" | "u32" | "u64" | "varint"
 postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"
   | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
-  | "/" (qname tyargs? | "{" rowlist? "}")
+intlit := [0-9]+ | "0x" [0-9A-Fa-f]+ | "0b" [01]+     (§2.2)
+charlit := "'" ... "'"      (§2.2: a character literal, an integer constant)
 ```
 
 Statements, expressions, and disambiguation rules continue in

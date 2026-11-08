@@ -30,10 +30,19 @@ its entry, and its review checks the fix.
   open whether a command or option §7.1 never names (as in
   `tests/tools/usage_error.honk` and `bad_option.honk`) falls outside it.
   Fix: "whose command or options are §7.1's that this subset leaves out".
-* Language §14.1: `matchitem := arm | constfor "{" arm ("," arm)* ","? "}"`
-  allows only arms in a `const for` body, yet `tests/typing/const_for_arm_tails.honk`
-  and `tests/coverage/tcf_const_for_valueless_tail.honk` nest a `const for`
-  there and expect ok. Fix: let the body hold `matchitem`s.
+* Language §10.5: checkfree is judged on exactly the listed discharges, which
+  leave the check on `q[qh]` under `while qh < q.len` with no `0 <= qh` guard,
+  so `tests/optimizer/checkfree_bfs.honk` (ok) is contradicted (open question
+  F18).
+* Language §4.2's plain initializers name no field read or `as!`, yet
+  `tests/codegen/named_init_order.honk` reorders `c: p.b, a: p.a` and
+  `tests/coverage/tce_reorder_unchecked_cast.honk` reorders `a: x as! i32`
+  (open question F12).
+* Language §14.1: with a type named `by` (a contextual keyword),
+  `return by { ... }` derives two ways, and the disambiguation list does not
+  settle it.
+* Language §11.1's duplicate-declaration rule leaves duplicate programs,
+  named proofs, and capability members unaddressed.
 
 ## Cases
 
@@ -82,3 +91,13 @@ its entry, and its review checks the fix.
 * Counterparts unrelated to their case: `tce_limited_literal_into_integer`
   names `utf8_bom`; `tcf_varint_ref_param_assign` and
   `tcf_varint_ref_param_compound` name a case with no `varint`.
+* `tests/coverage/syn_tracked_moves_overload_binder.honk`: with
+  `discharge requires true` on T and A, a compiler that does not move on a
+  by-value pass also passes, so "passing one to a by-value parameter moves
+  it" has lost its evidence.
+* `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,
+  and `init_order_variant.honk`: each expects a reordered named initializer
+  to be rejected, but §4.2 now counts its initializers (names, literals,
+  including `f"..."`) as plain, so the reorder is allowed.
+* `tests/coverage/syn_hex_no_digits.honk`: its comment quotes §2.2 as
+  "Integer: decimal and `0x` hex", which no longer reads so.

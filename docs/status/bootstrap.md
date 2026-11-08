@@ -8,12 +8,12 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
 * **Workspace gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo test --workspace` (~15 s warm, including
   the strict-C gate) pass.
-* **`honk0 test`**: 3,244 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,240
-  rejection tests matched (the 8 of `phase: "proof"` skipped, since honk0
+* **`honk0 test`**: 3,244 suite roots (`tests/` + `stdlib/`) in ~6 s: 2,236
+  rejection tests matched (the 9 of `phase: "proof"` skipped, since honk0
   always runs as `--admit`), 955 programs run through the embedded `libtcc`
-  JIT, 10 tool cases run (`tests/tools/`), every `spec` entry resolved; no known failures (`tests/baseline/honk0.txt`
-  lists none), 100.0% passing.
-* **`honk0 test --native`**: the same result in ~14 s: each of the 955
+  JIT, 10 tool cases run (`tests/tools/`), every `spec` entry resolved; 3
+  known failures listed in `tests/baseline/honk0.txt`, and no unlisted failure.
+* **`honk0 test --native`**: the same counts, with no unlisted failure, in ~14 s: each of the 955
   programs is emitted as C99 and compiled with the host `cc` instead of the JIT.
   The strict-C gate (`cargo test`) builds copies of four cases, kept in
   `crates/honk0/tests/fixtures/`, with `-std=c99 -pedantic -Wall -Wextra
@@ -55,7 +55,10 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `check`, `build`, `run`, `test` and `obligations` without `--admit` are
   usage errors, and with it `obligations`, like `lsp`, exits 101, not yet
   implemented. `test` does not verify `// bce:` annotations. `build/honkc0 test --admit` (~1.5
-  min) reports 1 failure, a check of a case, and with no
+  min) reports 4 failures, checks of
+  `tests/coverage/eff_relative_ref_borrowed_pool.honk` and of the three
+  cases `tests/baseline/honk0.txt` lists (`cycle_pool_swap`,
+  `embed_file_nonliteral`, `for_range_index_type`), and with no
   `tests/baseline/honkc.txt` it stops there, before running programs. `lex`,
   `parse`, `dump` and `selftest` are its debugging aids. Demands in
   `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
@@ -69,8 +72,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
   identically; and `check --admit` (the whole pipeline) passes 943 of the 945
   valid cases of `tests/` (`expect: "ok"`, tool cases and package fixtures
-  left out) and gives the case's line, column and message for 2,108 of the
-  2,109 typecheck-phase rejections. `build/honkc0 generate-fuzzers
+  left out) and gives the case's line, column and message for 2,104 of the
+  2,108 typecheck-phase rejections. `build/honkc0 generate-fuzzers
   honkc/main.honk` writes 12 fuzzers over 307 files, one by `fuzz(gen)` with
   its 2 generator demands unproved; built and run with `all 20000`, all 12
   pass.
