@@ -43,7 +43,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `errors_tc/`, and `tools/`.
 * **`stdlib/`**: 21 `.honk` files, including the prelude, each `<= 750 LOC`.
 * **`honkc/`**: Honk sources, admit mode only, built by `honk0 build
-  honkc/main.honk -o build/honkc0` (~4.5 min on a loaded host); `honk0 check
+  honkc/main.honk -o build/honkc0` (4.5 to 9 min on a loaded host); `honk0 check
   honkc/main.honk` passes. It holds a port of honk0's passes over a core IR
   (the loader and resolver, proof erasure, capability lowering, the type
   checker, the optimizer, bce and codegen), which `check`, `build`, `run` and
@@ -56,7 +56,7 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   usage errors, and with it `obligations`, like `lsp`, exits 101, not yet
   implemented. `check` does not evaluate global initializers, and `test`
   does not verify `// bce:` annotations. `build/honkc0 test --admit` (~1.5
-  min) reports 48 failures, all checks of cases, and with no
+  min) reports 33 failures, all checks of cases, and with no
   `tests/baseline/honkc.txt` it stops there, before running programs. `lex`,
   `parse`, `dump` and `selftest` are its debugging aids. Demands in
   `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
@@ -68,9 +68,9 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   all 3,118 other cases and matches 103 of the 131 parse rejections (the other
   28 need checks honk0 makes after parsing); and all 3,479 files of `tests/`,
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
-  identically; and `check --admit` (the whole pipeline) passes 931 of the 945
+  identically; and `check --admit` (the whole pipeline) passes 935 of the 945
   valid cases of `tests/` (`expect: "ok"`, tool cases and package fixtures
-  left out) and gives the case's line, column and message for 2,080 of the
+  left out) and gives the case's line, column and message for 2,091 of the
   2,109 typecheck-phase rejections. `build/honkc0 generate-fuzzers
   honkc/main.honk` writes 12 fuzzers over 307 files, one by `fuzz(gen)` with
   its 2 generator demands unproved; built and run with `all 20000`, all 12
