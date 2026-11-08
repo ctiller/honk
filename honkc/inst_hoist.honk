@@ -171,9 +171,22 @@ fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::L
         core::Core::scratch().push(core::Core::params().len - 1);
     }
     let hoisted = core::close(hmark);
+    // A grow-only array the handler borrows is a pool too when a member
+    // returns it (effects §3.7): it gets a global as well, which stands for
+    // the lent array (codegen keeps it as a reference the region binds), so
+    // index types and specializations name it as they name an owned pool.
+    // The handler's members keep the reference.
+    let pmark = core::Core::scratch().len;
+    for i in 0..core::len(hoisted) {
+        var p = core::Core::params()[core::at(hoisted, i)];
+        p.is_var = p.is_var || grow_ref(p.ty) >= 0;
+        core::Core::params().push(p);
+        core::Core::scratch().push(core::Core::params().len - 1);
+    }
+    let pooled = core::close(pmark);
     for i in 0..core::len(hd.members) {
         let m = core::Core::hmembers()[core::at(hd.members, i)];
-        let p = member_path(m, hoisted, k);
+        let p = member_path(m, pooled, k);
         if p >= 0 { core::map_set(core::TAG_INST_POOLS, k, m.name, p); }
     }
     core::surface_set_inst_cap(g, cleaf);
@@ -196,10 +209,31 @@ fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::L
     var rest = core::empty();
     var kept = core::empty();
     var entry = core::empty();
+    var brenames = core::empty();
     for i in 0..nh {
         let p = core::Core::params()[core::at(hoisted, i)];
         let has_arg = i < core::len(args);
         let arg = if has_arg { core::at(args, i) } else { -1 };
+        if is_borrowed_pool(k, p, core::Core::params()[core::at(pooled, i)]) {
+            let gname = storage(k, p.name);
+            let local = core::intern(f"{core::text(gname)}__b");
+            show(gname, join2(g, ".", p.name));
+            show(local, p.name);
+            var kp = core::Core::params()[core::at(hd.params, i)];
+            kp.name = local;
+            core::Core::params().push(kp);
+            kept = core::push(kept, core::Core::params().len - 1);
+            if has_arg { rest = core::push(rest, arg); }
+            core::Core::pairs().push(core::Pair { a: p.name, b: local });
+            brenames = core::push(brenames, core::Core::pairs().len - 1);
+            core::map_set(core::TAG_BORROWED_POOLS, local, 0, gname);
+            core::map_set(core::TAG_BORROWED_POOL_GLOBALS, gname, 0, 1);
+            let gt = grow_ref(p.ty);
+            let ty = if gt >= 0 { subst(gt, env) } else { -1 };
+            let init = empty_like(if has_arg { arg } else { 0 });
+            hoist(gname, ty, init);
+            continue;
+        }
         if !p.is_var {
             kept = core::push(kept, core::at(hd.params, i));
             if has_arg { rest = core::push(rest, arg); }
@@ -220,20 +254,7 @@ fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::L
         } else {
             init = empty_like(0);
         }
-        let line = core::Core::nodes()[init].line;
-        let decl = core::new_node(core::NodeKind.VarDecl { is_var: true, is_const: false, is_global: true, is_pub: false,
-            by_ref: false, results: false, names: core::one(gname), ns: 0, ty: ty, inits: core::one(init), doc: 0 }, line);
-        // Before the global whose initializer installs the instance; an
-        // instance in a function, which any global's initializer may call,
-        // before every global (its storage starts empty, §11.1).
-        let cur = inst::Ins::st().cur_global;
-        var gi = 0;
-        if cur >= 0 { let pos = vec_position(core::V_GLOBALS, cur); if pos >= 0 { gi = pos; } }
-        vec_insert(core::V_GLOBALS, gi, decl);
-        var ti = -1;
-        if cur >= 0 { ti = vec_position(core::V_TOPDECLS, cur); }
-        if ti >= 0 { vec_insert(core::V_TOPDECLS, ti, decl); } else { core::topdecls_push(decl); }
-        core::ns_set_global(0, gname, decl);
+        hoist(gname, ty, init);
         if start >= 0 { entry = core::push(entry, append_to(gname, start)); }
     }
     // The handler, reading the globals.
@@ -243,6 +264,7 @@ fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::L
     h2.effect_name = inst::Ins::insts()[k].cap;
     h2.params = params(kept, env);
     let rmark = core::Core::scratch().len;
+    for i in 0..core::len(brenames) { core::Core::scratch().push(core::at(brenames, i)); }
     for i in 0..nh {
         let p = core::Core::params()[core::at(hoisted, i)];
         if p.is_var {
@@ -271,4 +293,51 @@ fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::L
     show(hq, hd.qname);
     for i in 0..core::len(bodies) { walk(core::Core::hmembers()[core::at(bodies, i)].body, env); }
     return hq, rest, entry;
+}
+
+// A global `var gname: ty = init` holding an instance's storage.
+fn hoist(gname: i64, ty: i64, init: i64) {
+    let line = core::Core::nodes()[init].line;
+    let decl = core::new_node(core::NodeKind.VarDecl { is_var: true, is_const: false, is_global: true, is_pub: false,
+        by_ref: false, results: false, names: core::one(gname), ns: 0, ty: ty, inits: core::one(init), doc: 0 }, line);
+    // Before the global whose initializer installs the instance; an
+    // instance in a function, which any global's initializer may call,
+    // before every global (its storage starts empty, §11.1).
+    let cur = inst::Ins::st().cur_global;
+    var gi = 0;
+    if cur >= 0 { let pos = vec_position(core::V_GLOBALS, cur); if pos >= 0 { gi = pos; } }
+    vec_insert(core::V_GLOBALS, gi, decl);
+    var ti = -1;
+    if cur >= 0 { ti = vec_position(core::V_TOPDECLS, cur); }
+    if ti >= 0 { vec_insert(core::V_TOPDECLS, ti, decl); } else { core::topdecls_push(decl); }
+    core::ns_set_global(0, gname, decl);
+}
+
+// The grow-only array a reference type `T[>..]&` refers to, or -1.
+fn grow_ref(t: i64) -> i64 {
+    if t < 0 { return -1; }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            match core::Core::types()[r.sub].kind {
+                Array a => { if a.akind == core::ArrayKind.Grow { return r.sub; } },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether hoisted parameter `p` (`q` as pooled) of instance k is a borrowed
+// pool: a reference to a grow-only array some pool's path starts at.
+fn is_borrowed_pool(k: i64, p: core::Param, q: core::Param) -> bool {
+    if p.is_var || !q.is_var { return false; }
+    let s = storage(k, p.name);
+    var pe = core::map_scan(core::TAG_INST_POOLS, 0);
+    while pe >= 0 {
+        let ent = core::Core::entries()[pe];
+        if ent.k1 == k && root_sym(ent.v) == s { return true; }
+        pe = core::map_scan(core::TAG_INST_POOLS, pe + 1);
+    }
+    return false;
 }
