@@ -1,0 +1,277 @@
+// Finding the C compiler and the build configuration (honk0 toolchain.rs).
+// Not ported: the MSVC and clang-cl paths (vcvars, `/O1` flags), the
+// libtcc/tcc_exe paths, assemble_jit_c and the JIT, and parse_size (which
+// nothing in honk0 calls). HONK_CC, then `cc`, `gcc`, `clang` on PATH.
+namespace suite;
+import os;
+import .load_path;
+import .runtime;
+import .stage_state;
+import .stage_util;
+
+// Flags every cc-style compile uses: the repository's C hygiene contract.
+// A recursion with no base case is a valid function (language §7.8).
+fn push_cc_strict(a: i64[>..]&) {
+    av(a, "-std=c99");
+    av(a, "-pedantic");
+    av(a, "-Wall");
+    av(a, "-Wextra");
+    av(a, "-Werror");
+    av(a, "-Wno-infinite-recursion");
+}
+
+let CC_STRICT_JOINED = "-std=c99 -pedantic -Wall -Wextra -Werror -Wno-infinite-recursion";
+
+// ---- configuration values of the runtime header ----
+
+// The decimal digits of raw with trailing u/U/l/L dropped, as a number.
+fn parse_num(raw: const u8[:]) -> u64, bool {
+    var r = trim(raw);
+    while r.len > 0 && (r[r.len - 1] == 'u' || r[r.len - 1] == 'U' || r[r.len - 1] == 'l' || r[r.len - 1] == 'L') {
+        r = r[..r.len - 1];
+    }
+    if r.len == 0 || r.len > 19 { return 0, false; }
+    var v: u64 = 0;
+    for c in r {
+        if c < '0' || c > '9' { return 0, false; }
+        v = v * 10 + ((c - '0') as u64);
+    }
+    return v, true;
+}
+
+// toolchain::parse_config_value: a number, or `a << b`, in any parentheses.
+fn parse_config_value(s: const u8[:]) -> u64, bool {
+    var t = trim(s);
+    while t.len >= 2 && t[0] == '(' && t[t.len - 1] == ')' { t = trim(t[1..t.len - 1]); }
+    let at = load::find_text(t, "<<", 0);
+    if at >= 0 {
+        let a, aok = parse_num(t[..at]);
+        guard aok else { return 0, false; }
+        let b, bok = parse_num(t[at + 2..]);
+        guard bok && b <= 63 else { return 0, false; }
+        return a << b, true;
+    }
+    return parse_num(t);
+}
+
+// toolchain::extract_runtime_defines: each `// runtime-define: X` line's
+// X, appended to out one per line.
+fn extract_runtime_defines(src: const u8[:], out: u8[>..]&) {
+    var pos = 0;
+    loop {
+        let line0, ok = next_line(src, pos);
+        if !ok { break; }
+        let line = trim(line0);
+        if load::starts_with(line, "// runtime-define:") {
+            let def = trim(line[18..]);
+            if def.len > 0 { out.append(def); out.push('\n'); }
+        }
+    }
+}
+
+struct StackCfg { reserve: u64, gap: u64, budget: u64, maxstacks: i64 }
+
+// The value of `#define name ...` in runtime.h, or the last runtime-define
+// naming it (defs: one per line).
+fn config_val(rt: const u8[:], name: const u8[:], defs: const u8[:]) -> u64 {
+    var out: u64 = 0;
+    var key: u8[>..] = [];
+    format(key, f"#define {name} ");
+    let at = load::find_text(rt, key, 0);
+    if at >= 0 {
+        var line = rt[at + key.len..];
+        let nl = load::find_byte(line, '\n', 0);
+        if nl >= 0 { line = line[..nl]; }
+        let cm = load::find_text(line, "/*", 0);
+        if cm >= 0 { line = line[..cm]; }
+        let v, ok = parse_config_value(line);
+        if ok { out = v; }
+    }
+    var pos = 0;
+    loop {
+        let d, ok = next_line(defs, pos);
+        if !ok { break; }
+        var k = d;
+        var v: const u8[:] = "1";
+        let eq = load::find_byte(d, '=', 0);
+        if eq >= 0 { k = d[..eq]; v = d[eq + 1..]; }
+        if trim(k) == name {
+            let p, pok = parse_config_value(v);
+            if pok { out = p; }
+        }
+    }
+    return out;
+}
+
+fn stack_config_of(defs: const u8[:]) -> StackCfg {
+    var rt: u8[>..] = [];
+    rt::file_text("runtime.h", rt);
+    return StackCfg {
+        reserve: config_val(rt, "GS_STACK_RESERVE", defs),
+        gap: config_val(rt, "GS_STACK_GAP", defs),
+        budget: config_val(rt, "GS_STACK_BUDGET", defs),
+        maxstacks: config_val(rt, "GS_MAX_STACKS", defs) as! i64,
+    };
+}
+
+// ---- where things live ----
+
+// A Str of the directory honk0 caches in (runtime object, built programs):
+// $XDG_CACHE_HOME/honk0, $HOME/.cache/honk0, $LOCALAPPDATA/honk0, else
+// <temp>/honk0-cache.
+fn cache_root() -> i64 {
+    if suite::T::st().cache >= 0 { return suite::T::st().cache; }
+    var found = -1;
+    var v: u8[>..] = [];
+    var d: u8[>..] = [];
+    if env_text("XDG_CACHE_HOME", v) {
+        join_path(v, "honkc", d);
+        if make_dirs(d) { found = str_of(d); }
+    }
+    if found < 0 {
+        v.clear(); d.clear();
+        if env_text("HOME", v) {
+            var h: u8[>..] = [];
+            join_path(v, ".cache", h);
+            join_path(h, "honkc", d);
+            if make_dirs(d) { found = str_of(d); }
+        }
+    }
+    if found < 0 {
+        v.clear(); d.clear();
+        if env_text("LOCALAPPDATA", v) {
+            join_path(v, "honkc", d);
+            if make_dirs(d) { found = str_of(d); }
+        }
+    }
+    if found < 0 {
+        var t: u8[>..] = [];
+        temp_dir(t);
+        join_path(t, "honk0-cache", d);
+        found = str_of(d);
+    }
+    suite::T::st().cache = found;
+    return found;
+}
+
+// The runtime's version text (a Str), computed once.
+fn runtime_version() -> i64 {
+    if suite::T::st().rt_version < 0 {
+        var v: u8[>..] = [];
+        rt::version(v);
+        suite::T::st().rt_version = str_of(v);
+    }
+    return suite::T::st().rt_version;
+}
+
+// ---- finding the compiler ----
+
+// The first file named name in a directory of path_var (`:`-separated),
+// as a Str; -1 if none.
+fn find_on_path(name: const u8[:], path_var: const u8[:]) -> i64 {
+    var i = 0;
+    while i <= path_var.len {
+        var j = load::find_byte(path_var, ':', i);
+        if j < 0 { j = path_var.len; }
+        let dir = path_var[i..j];
+        i = j + 1;
+        if dir.len == 0 { continue; }
+        var cand: u8[>..] = [];
+        join_path(dir, name, cand);
+        if Fs::file_exists(cand) { return str_of(cand); }
+    }
+    return -1;
+}
+
+// The first non-empty line of t, trimmed.
+fn first_line(t: const u8[:]) -> const u8[:] {
+    var pos = 0;
+    loop {
+        let l, ok = next_line(t, pos);
+        if !ok { return ""; }
+        let s = trim(l);
+        if s.len > 0 { return s; }
+    }
+    return "";
+}
+
+// The word after `version ` in the line, else its last space-separated word.
+fn version_in_line(line: const u8[:]) -> i64 {
+    var lower: u8[>..] = [];
+    lower_ascii(line, lower);
+    let at = load::find_text(lower, "version ", 0);
+    if at >= 0 {
+        let rest = line[at + 8..];
+        var e = 0;
+        while e < rest.len && rest[e] != ' ' && rest[e] != '\t' && rest[e] != ',' { e++; }
+        return str_of(rest[..e]);
+    }
+    let sp = rfind_byte(line, ' ');
+    return str_of(if sp < 0 { line } else { line[sp + 1..] });
+}
+
+// toolchain::describe_toolchain, cc style: the compiler's version from
+// `cc --version`, and the id its caches are keyed by.
+fn describe_toolchain(name: const u8[:], cc: i64) {
+    var a: i64[>..] = [];
+    a.push(cc);
+    av(a, "--version");
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    let st = run_strs(a, "", o, e);
+    var version = str_of("unknown");
+    if st >= 0 {
+        var text: u8[>..] = [];
+        text.append(o);
+        text.push('\n');
+        text.append(e);
+        version = version_in_line(first_line(text));
+    }
+    var desc: u8[>..] = [];
+    format(desc, f"{name} {str_text(version)}");
+    var key: u8[>..] = [];
+    format(key, f"{str_text(cc)}|cc|/Ob0|/we4717|{CC_STRICT_JOINED}");
+    var id: u8[>..] = [];
+    format(id, f"{name}-{str_text(version)}-");
+    fnv1a_hex8(key, id);
+    suite::T::st().tool = Tool {
+        found: true, err: 0, name: str_of(name), cc: cc, version: version,
+        desc: str_of(desc), id: str_of(id),
+    };
+}
+
+fn tool_error(msg: const u8[:]) {
+    suite::T::st().tool.err = str_of(msg);
+}
+
+// toolchain::find_toolchain: true when a compiler is found (R::st().tool),
+// else the error is in R::st().tool.err. Done once.
+fn find_toolchain() -> bool {
+    if suite::T::st().tool.found { return true; }
+    if suite::T::st().tool.err > 0 { return false; }
+    var path_var: u8[>..] = [];
+    let have_path = env_text("PATH", path_var);
+    var req: u8[>..] = [];
+    if env_text("HONK_CC", req) {
+        var cc = -1;
+        if req.len > 1 && load::find_byte(req, '/', 0) >= 0 && Fs::file_exists(req) { cc = str_of(req); }
+        if cc < 0 { cc = find_on_path(req, path_var); }
+        if cc < 0 {
+            var m: u8[>..] = [];
+            format(m, f"HONK_CC names no C compiler: {req}");
+            tool_error(m);
+            return false;
+        }
+        describe_toolchain(req, cc);
+        return true;
+    }
+    for name in ["cc", "gcc", "clang"] {
+        let cc = find_on_path(name, path_var);
+        if cc >= 0 {
+            describe_toolchain(name, cc);
+            return true;
+        }
+    }
+    tool_error("cannot find a C compiler on PATH or in Visual Studio");
+    return false;
+}
