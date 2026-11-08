@@ -53,23 +53,21 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   file (`fuzz_main.honk` by default); `--stdlib` is accepted and unused,
   `check`, `build`, `run`, `test` and `obligations` without `--admit` are
   usage errors, and with it `test` and `obligations`, like `lsp`, exit 101,
-  not yet implemented. `build/honkc0 check --admit` on each case of `tests/`
-  accepts 931 of the 945 valid cases (`expect: "ok"`) and gives the case's
-  line, column and message for 1,994 of the 2,109 typecheck-phase rejections;
-  it does not evaluate global initializers. `build/honkc0 run --admit` (with
-  `--stdlib`) of each program among those valid cases, in an empty working
-  directory, gives the expected standard output and exit status for 887 of the
-  943; most of the rest exercise honk0 changes newer than the port. `lex`,
+  not yet implemented. `check` does not evaluate global initializers. `lex`,
   `parse`, `dump` and `selftest` are its debugging aids. Demands in
   `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
-  `generate-fuzzers`. `build/honkc0 selftest` (~1 s) measures the front end
-  over the cases, reading frontmatter values as Honk literals and a
-  rejection's `message` as contained in its diagnostic (testing.md): of the
+  `generate-fuzzers`. `build/honkc0 selftest` (~1 min) measures the front end
+  and `check` over the cases, reading frontmatter values as Honk literals and
+  a rejection's `message` as contained in its diagnostic (testing.md): of the
   3,249 files of `tests/` and `stdlib/`, the lexer reports errors in 21, each
   a parse rejection matched at its line, column and message; the parser parses
   all 3,118 other cases and matches 103 of the 131 parse rejections (the other
   28 need checks honk0 makes after parsing); and all 3,468 files of `tests/`,
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
-  identically. `build/honkc0 generate-fuzzers honkc/main.honk` writes 12
-  fuzzers over 307 files, one by `fuzz(gen)` with its 2 generator demands
-  unproved; built and run with `all 20000`, all 12 pass.
+  identically; and `check --admit` (the whole pipeline) passes 931 of the 945
+  valid cases of `tests/` (`expect: "ok"`, tool cases and package fixtures
+  left out) and gives the case's line, column and message for 2,080 of the
+  2,109 typecheck-phase rejections. `build/honkc0 generate-fuzzers
+  honkc/main.honk` writes 12 fuzzers over 307 files, one by `fuzz(gen)` with
+  its 2 generator demands unproved; built and run with `all 20000`, all 12
+  pass.
