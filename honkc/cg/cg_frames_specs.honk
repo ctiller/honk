@@ -1,0 +1,584 @@
+// Port of honk0 crates/honk0/src/codegen/frames_specs.rs: the spec table
+// (collect_specs), the parameter facts the frame layout needs
+// (find_known_root_params, find_split_root_params) and the helpers that
+// hand stacks and root members to a call. honk0's local HashMaps and sets
+// are entries of the shared map under the tags TAG_CG_FKR_* .. TAG_CG_CS_*.
+namespace cg;
+import core.core;
+import demand.core;
+import .cg;
+import demand.cg;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_diag;
+import core.core_ast_token;
+import core.core_ast_types;
+import core.core_ast_vec;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import front.clone_walk;
+import front.clone_named;
+import core.builtins;
+import .cg_state;
+import .cg_mod;
+
+fn is_root_st(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Struct s => { return core::Core::structs()[s.st].is_root; },
+        _ => { return false; },
+    }
+}
+
+fn fs_is_ref(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn is_sf(t: i64) -> bool { return is_fix(t) && !is_large_fixed(t) && !needs_result_location(t); }
+
+fn has_stk(sp: i64) -> bool {
+    let s = core::spec_at(sp);
+    for i in 0..core::len(s.arg_types) { if needs_stack(core::at(s.arg_types, i)) { return true; } }
+    for i in 0..core::len(s.rets) { if needs_stack(core::at(s.rets, i)) { return true; } }
+    return false;
+}
+
+fn is_fat(d: core::VarDef) -> bool {
+    if d.ty < 0 || !d.is_global { return false; }
+    return is_bytes_t(d.ty) || holds_fat_ref(d.ty);
+}
+
+fn fat_glob(d: i64) -> bool {
+    let t = core::Core::vardefs()[d].ty;
+    return t >= 0 && holds_fat_ref(t);
+}
+
+// A fresh set id for clone::node_named_arrays's `seen`.
+fn fresh_set() -> i64 {
+    let n = core::map_get(core::TAG_CG_SEEN_SERIAL, 0, 0) + 1;
+    core::map_set(core::TAG_CG_SEEN_SERIAL, 0, 0, n);
+    return 1000000000 + n;
+}
+
+fn is_split_cand(v: i64) -> bool {
+    let d = core::Core::vardefs()[v];
+    if d.ty < 0 { return false; }
+    var ok = false;
+    match core::Core::types()[d.ty].kind {
+        Ref r => { ok = !r.optional && is_root_st(r.sub); },
+        _ => {},
+    }
+    return ok && !d.is_var && !d.is_global && !d.captured && !set_has(core::TAG_CG_CAPTUREDVARS, v);
+}
+
+fn ident_vdef(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Ident x => { return core::Core::nodes()[n].vdef; },
+        _ => { return -1; },
+    }
+}
+
+fn strip_bitand(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Unary u => { if u.op == core::TType.BitAnd { return u.expr; } return n; },
+        _ => { return n; },
+    }
+}
+
+fn grp(x: i64) -> i64 {
+    let v = ident_vdef(x);
+    if v < 0 { return -1; }
+    return core::map_get(core::TAG_CG_FSR_STANDS, v, 0);
+}
+
+// sbind: x stands for the root parameter y's group.
+fn sbind(x: i64, y: i64) {
+    if !is_split_cand(x) { return; }
+    let xt = core::Core::vardefs()[x].ty;
+    let yt = core::Core::nodes()[y].expr_type;
+    if xt < 0 || yt < 0 || !t_eq(xt, yt) { return; }
+    let p = grp(y);
+    if p >= 0 {
+        core::map_set(core::TAG_CG_FSR_STANDS, x, 0, p);
+        core::map_set(core::TAG_CG_FSR_HANDLED, y, 0, 1);
+    }
+}
+
+// admit_root: records v as a root parameter candidate (a plain reference
+// to a root struct); `op` or the variable's own kind makes it unusable.
+fn admit_root(v: i64, op: bool) -> bool {
+    let d = core::Core::vardefs()[v];
+    if d.ty < 0 { return false; }
+    var ok = false;
+    match core::Core::types()[d.ty].kind {
+        Ref r => { ok = !r.optional && is_root_st(r.sub); },
+        _ => {},
+    }
+    if ok {
+        let bad = op || d.is_var || d.is_global || d.captured || set_has(core::TAG_CG_CAPTUREDVARS, v);
+        if !core::map_has(core::TAG_CG_FKR_ROOT, v, 0) {
+            core::map_set(core::TAG_CG_FKR_ROOT, v, 0, -1);
+            core::map_set(core::TAG_CG_FKR_BAD, v, 0, 0);
+        }
+        if bad { core::map_set(core::TAG_CG_FKR_BAD, v, 0, 1); }
+    }
+    return ok;
+}
+
+// walk_specs: f(Some(sp) | -1, n) for every node of every live spec's
+// body, then of every global's initializer.
+fn walk_specs<F>() {
+    var stk: i64[>..] = [];
+    for i in 0..cg::Cg::livespecs().len {
+        let sp = cg::Cg::livespecs()[i];
+        let body = core::spec_at(sp).body;
+        if body >= 0 { stk.push(body); }
+        while stk.len > 0 {
+            let n = stk[stk.len - 1];
+            stk.resize(stk.len - 1);
+            F(sp, n);
+            clone::run_children(n) { c => stk.push(c); };
+        }
+    }
+    for gi in 0..core::globals_len() {
+        stk.push(core::globals_at(gi));
+        while stk.len > 0 {
+            let n = stk[stk.len - 1];
+            stk.resize(stk.len - 1);
+            F(-1, n);
+            clone::run_children(n) { c => stk.push(c); };
+        }
+    }
+}
+
+// ci_callees: the spec, the dispatch targets, the format specs' targets.
+fn ci_callees(ci: core::CallInfo, out: i64[>..]&) {
+    if ci.spec_ >= 0 { out.push(ci.spec_); }
+    for i in 0..core::len(ci.dispatch) { out.push(core::at(ci.dispatch, i)); }
+    for i in 0..core::len(ci.fmt_specs) { out.push(core::Core::pairs()[core::at(ci.fmt_specs, i)].b); }
+}
+
+// root_value: (root | -1, bad) of an argument.
+fn root_value(arg: i64) -> i64, bool {
+    var v = -1;
+    if arg >= 0 { v = ident_vdef(strip_bitand(arg)); }
+    if v < 0 { return -1, true; }
+    let d = core::Core::vardefs()[v];
+    if d.is_global && d.ty >= 0 && is_root_st(d.ty) { return v, false; }
+    if core::map_has(core::TAG_CG_FKR_ROOT, v, 0) {
+        return core::map_get(core::TAG_CG_FKR_ROOT, v, 0), core::map_get(core::TAG_CG_FKR_BAD, v, 0) == 1;
+    }
+    return -1, true;
+}
+
+fn fv_remap_of(n: i64, fv: i64) -> i64 {
+    if n < 0 { return fv; }
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 { return fv; }
+    let rm = core::Core::callinfos()[ci].fv_remap;
+    for i in 0..core::len(rm) {
+        let p = core::Core::pairs()[core::at(rm, i)];
+        if p.a == fv { return p.b; }
+    }
+    return fv;
+}
+
+fn sinfo_add_global_of(sp: i64, v: i64) -> bool {
+    var s = cg::Cg::sinfos()[sinfo_ix(sp)];
+    let added = sinfo_add_global(s, v);
+    if added { cg::Cg::sinfos()[sinfo_ix(sp)] = s; }
+    return added;
+}
+
+// The stacks a reference argument hands over, "stk\x01", or "" (Str 0).
+fn handed_stacks(n: i64) -> i64 {
+    var c = strip_bitand(n);
+    var comp = -1;
+    while true {
+        var obj = -1;
+        match core::Core::nodes()[c].kind {
+            Dot d => { obj = d.obj; },
+            _ => {},
+        }
+        if obj < 0 { break; }
+        if !core::node_is_field(core::Core::nodes()[c]) { return 0; }
+        comp = c;
+        c = obj;
+        var is_id = false;
+        match core::Core::nodes()[c].kind {
+            Ident x => { is_id = true; },
+            _ => {},
+        }
+        if !is_id && fs_is_ref(core::Core::nodes()[c].expr_type) { return 0; }
+    }
+    var v = ident_vdef(c);
+    if v >= 0 && comp >= 0 {
+        let vd = core::Core::vardefs()[v];
+        let fi = core::Core::nodes()[comp].field_idx;
+        if fi >= 0 && vd.ty >= 0 && is_root(vd.ty) {
+            if fi < core::len(vd.components) { v = core::at(vd.components, fi); } else { v = -1; }
+        }
+    }
+    while v >= 0 {
+        let tg = core::map_get(core::TAG_CG_REFALIAS, v, 0);
+        if tg < 0 { break; }
+        v = tg;
+    }
+    if v < 0 { return 0; }
+    let vt = core::Core::vardefs()[v].ty;
+    if vt < 0 { return 0; }
+    let vd = core::Core::vardefs()[v];
+    if (!vd.is_global && !core::map_has(core::TAG_CG_VNAMES, v, 0)) || (!is_resz(vt) && (!is_fat_ref(vt) || vd.is_var)) {
+        return 0;
+    }
+    var lv = var_loc(v);
+    if lv.t >= 0 && fs_is_ref(lv.t) { deref_loc(lv); }
+    if str_text(lv.stk).len == 0 { return 0; }
+    return str_of(f"{str_text(lv.stk)}\x01");
+}
+
+// sync_reach: the stacks a call may grow, "*" for all. `args` are Strs
+// and `an` argument nodes, both Lists.
+fn sync_reach(callee: i64, args: core::List, an: core::List) -> i64 {
+    if callee < 0 { return str_of("*"); }
+    let ki = sinfo_of(callee);
+    var fatfv = false;
+    for i in 0..core::len(ki.freevars) { if fat_glob(core::at(ki.freevars, i)) { fatfv = true; } }
+    if !cg::Cg::st().cachetops || ki.readsalltops || fatfv { return str_of("*"); }
+    let mark = cg::Cg::scratch().len;
+    let ats = core::spec_at(callee).arg_types;
+    for i in 0..core::len(ats) {
+        let pt = core::at(ats, i);
+        if !holds_fat_ref(pt) { continue; }
+        var is_plain = false;
+        match core::Core::types()[pt].kind {
+            Ref r => { is_plain = !holds_fat_ref(r.sub); },
+            _ => {},
+        }
+        if i >= core::len(an) || !is_plain {
+            cg::Cg::trim_scratch(mark);
+            return str_of("*");
+        }
+        let st = handed_stacks(core::at(an, i));
+        if str_text(st).len == 0 {
+            cg::Cg::trim_scratch(mark);
+            return str_of("*");
+        }
+        cg::Cg::scratch().push(st);
+    }
+    let ki2 = sinfo_of(callee);
+    let bad_rf = (cg::Cg::st().reftops || cg::Cg::st().topdst || cg::Cg::st().topcap) && ki2.hasrf;
+    let bad_gl = (cg::Cg::st().reftops || cg::Cg::st().topdst) && core::len(ki2.globals) != 0;
+    var fatg = false;
+    for i in 0..core::len(ki2.globals) { if fat_glob(core::at(ki2.globals, i)) { fatg = true; } }
+    if bad_rf || bad_gl || fatg {
+        cg::Cg::trim_scratch(mark);
+        return str_of("*");
+    }
+    for i in 0..core::len(args) {
+        cg::Cg::scratch().push(str_of(f"{str_text(core::at(args, i))}\x01"));
+    }
+    for i in 0..core::len(ki2.globals) {
+        let d = core::at(ki2.globals, i);
+        let stk = core::map_get(core::TAG_CG_GSTKS, d, 0);
+        if stk >= 0 { cg::Cg::scratch().push(str_of(f"{str_text(stk)}\x01")); }
+    }
+    var out: u8[>..] = [];
+    for i in mark..cg::Cg::scratch().len { out.append(str_text(cg::Cg::scratch()[i])); }
+    cg::Cg::trim_scratch(mark);
+    return str_of(out);
+}
+
+fn find_known_root_params() {
+    var bv: i64[>..] = [];
+    var ba: i64[>..] = [];
+    var ec: i64[>..] = [];
+    var ek: i64[>..] = [];
+    let nlive = cg::Cg::livespecs().len;
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let f = core::Core::functions()[core::spec_at(sp).sf];
+        let opaque = f.is_export || f.is_thread;
+        let ps = core::spec_at(sp).params;
+        for k in 0..core::len(ps) { admit_root(core::at(ps, k), opaque); }
+    }
+    walk_specs() { clr, n =>
+        let node = core::Core::nodes()[n];
+        match node.kind {
+            VarDecl vd => {
+                let eq = core::len(node.defs) == core::len(vd.inits);
+                for i in 0..core::len(node.defs) {
+                    let d = core::at(node.defs, i);
+                    if admit_root(d, false) {
+                        bv.push(d);
+                        ba.push(if eq { core::at(vd.inits, i) } else { -1 });
+                    }
+                }
+            },
+            _ => {},
+        }
+        if node.call_info >= 0 {
+            let ci = core::Core::callinfos()[node.call_info];
+            let plain = ci.builtin < 0 && core::len(ci.dispatch) == 0;
+            var cs: i64[>..] = [];
+            ci_callees(ci, cs);
+            for j in 0..cs.len {
+                let k = cs[j];
+                if clr >= 0 && k != clr && sinfo_has(k) {
+                    ec.push(clr);
+                    ek.push(k);
+                }
+                if !plain || k != ci.spec_ {
+                    let ps = core::spec_at(k).params;
+                    for q in 0..core::len(ps) { admit_root(core::at(ps, q), true); }
+                }
+            }
+            if ci.spec_ >= 0 && plain {
+                let ps = core::spec_at(ci.spec_).params;
+                let an = call_arg_nodes(n, core::len(ps));
+                for i in 0..core::len(ps) {
+                    let p = core::at(ps, i);
+                    if admit_root(p, false) {
+                        bv.push(p);
+                        ba.push(if i < core::len(an) { core::at(an, i) } else { -1 });
+                    }
+                }
+            }
+            match node.kind {
+                Call c => {
+                    let m = if core::len(ci.fv_params) < core::len(c.args) { core::len(ci.fv_params) } else { core::len(c.args) };
+                    for i in 0..m {
+                        let p = core::at(ci.fv_params, i);
+                        if admit_root(p, false) {
+                            bv.push(p);
+                            ba.push(core::at(c.args, i));
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    };
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0..bv.len {
+            let v = bv[i];
+            if core::map_get(core::TAG_CG_FKR_BAD, v, 0) == 0 {
+                let fr, fbad = root_value(ba[i]);
+                let to = core::map_get(core::TAG_CG_FKR_ROOT, v, 0);
+                let conf = fr >= 0 && to >= 0 && fr != to;
+                if fbad || conf {
+                    core::map_set(core::TAG_CG_FKR_BAD, v, 0, 1);
+                    changed = true;
+                } else if to < 0 && fr >= 0 {
+                    core::map_set(core::TAG_CG_FKR_ROOT, v, 0, fr);
+                    changed = true;
+                }
+            }
+        }
+    }
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let ps = core::spec_at(sp).params;
+        for k in 0..core::len(ps) {
+            let p = core::at(ps, k);
+            if core::map_has(core::TAG_CG_FKR_ROOT, p, 0) {
+                let o = core::map_get(core::TAG_CG_FKR_ROOT, p, 0);
+                if o >= 0 && core::map_get(core::TAG_CG_FKR_BAD, p, 0) == 0 {
+                    core::map_set(core::TAG_CG_KNOWNROOTPARAMS, p, 0, o);
+                    sinfo_add_global_of(sp, o);
+                }
+            }
+        }
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        for i in 0..ec.len {
+            let g = sinfo_of(ek[i]).globals;
+            for k in 0..core::len(g) {
+                if sinfo_add_global_of(ec[i], core::at(g, k)) { changed = true; }
+            }
+        }
+    }
+}
+
+fn find_split_root_params() {
+    var fp: i64[>..] = [];
+    var fk: i64[>..] = [];
+    let nlive = cg::Cg::livespecs().len;
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let sf = core::spec_at(sp).sf;
+        let ps = core::spec_at(sp).params;
+        if core::Core::functions()[sf].is_export || core::Core::functions()[sf].is_thread {
+            for k in 0..core::len(ps) { core::map_set(core::TAG_CG_FSR_FIXED, core::at(ps, k), 0, 1); }
+        }
+        for k in 0..core::len(ps) {
+            let p = core::at(ps, k);
+            if is_split_cand(p) && !core::map_has(core::TAG_CG_KNOWNROOTPARAMS, p, 0) {
+                core::map_set(core::TAG_CG_FSR_STANDS, p, 0, p);
+            }
+        }
+    }
+    walk_specs() { clr, n =>
+        let node = core::Core::nodes()[n];
+        match node.kind {
+            VarDecl vd => {
+                if core::len(node.defs) == core::len(vd.inits) {
+                    for i in 0..core::len(node.defs) { sbind(core::at(node.defs, i), core::at(vd.inits, i)); }
+                }
+            },
+            _ => {},
+        }
+        if node.call_info >= 0 {
+            let ci = core::Core::callinfos()[node.call_info];
+            if ci.fv_body >= 0 {
+                match node.kind {
+                    Call c => {
+                        let m = if core::len(ci.fv_params) < core::len(c.args) { core::len(ci.fv_params) } else { core::len(c.args) };
+                        for i in 0..m { sbind(core::at(ci.fv_params, i), core::at(c.args, i)); }
+                    },
+                    _ => {},
+                }
+            }
+            let plain = ci.builtin < 0 && core::len(ci.dispatch) == 0;
+            var cs: i64[>..] = [];
+            ci_callees(ci, cs);
+            for j in 0..cs.len {
+                let k = cs[j];
+                if !plain || k != ci.spec_ {
+                    let ps = core::spec_at(k).params;
+                    for q in 0..core::len(ps) { core::map_set(core::TAG_CG_FSR_FIXED, core::at(ps, q), 0, 1); }
+                }
+            }
+            if ci.spec_ >= 0 && plain {
+                let ps = core::spec_at(ci.spec_).params;
+                let an = call_arg_nodes(n, core::len(ps));
+                for i in 0..core::len(ps) {
+                    if i < core::len(an) {
+                        let a = core::at(an, i);
+                        let g = grp(a);
+                        if g >= 0 && set_insert(core::TAG_CG_FSR_HANDLED, a) {
+                            fp.push(g);
+                            fk.push(core::at(ps, i));
+                        }
+                    }
+                }
+            }
+            for i in 0..core::len(ci.fv_remap) {
+                let v = core::Core::pairs()[core::at(ci.fv_remap, i)].a;
+                let p = core::map_get(core::TAG_CG_FSR_STANDS, v, 0);
+                if p >= 0 { core::map_set(core::TAG_CG_FSR_FIXED, p, 0, 1); }
+            }
+        }
+        match node.kind {
+            Dot d => {
+                if core::node_is_field(node) && grp(d.obj) >= 0 { core::map_set(core::TAG_CG_FSR_HANDLED, d.obj, 0, 1); }
+            },
+            _ => {},
+        }
+        if !set_has(core::TAG_CG_FSR_HANDLED, n) {
+            let p = grp(n);
+            if p >= 0 { core::map_set(core::TAG_CG_FSR_FIXED, p, 0, 1); }
+        }
+    };
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0..fp.len {
+            let p = fp[i];
+            let k = fk[i];
+            if !set_has(core::TAG_CG_FSR_FIXED, p) &&
+                (core::map_get(core::TAG_CG_FSR_STANDS, k, 0) != k || set_has(core::TAG_CG_FSR_FIXED, k)) {
+                core::map_set(core::TAG_CG_FSR_FIXED, p, 0, 1);
+                changed = true;
+            }
+        }
+    }
+    var e = core::map_scan(core::TAG_CG_FSR_STANDS, 0);
+    while e >= 0 {
+        let v = core::Core::entries()[e].k1;
+        let p = core::Core::entries()[e].v;
+        if v == p && !set_has(core::TAG_CG_FSR_FIXED, p) { set_insert(core::TAG_CG_SPLITROOTS, p); }
+        e = core::map_scan(core::TAG_CG_FSR_STANDS, e + 1);
+    }
+}
+
+fn is_cname_byte(b: u8, first: bool) -> bool {
+    if b >= 'a' && b <= 'z' { return true; }
+    if b >= 'A' && b <= 'Z' { return true; }
+    if b == '_' { return true; }
+    return !first && b >= '0' && b <= '9';
+}
+
+fn is_cname(x: const u8[:]) -> bool {
+    if x.len == 0 { return false; }
+    for i in 0..x.len { if !is_cname_byte(x[i], i == 0) { return false; } }
+    return true;
+}
+
+// named_root_desc: "&name" or "(&name)" (a global's `GS_GL->` allowed)
+// without the parentheses, or "" (Str 0).
+fn named_root_desc(vstr: i64) -> i64 {
+    let v = str_text(vstr);
+    var s = v;
+    if v.len >= 3 && v[..2] == "(&" && v[v.len - 1] == ')' {
+        s = v[2..v.len - 1];
+    } else if v.len >= 1 && v[..1] == "&" {
+        s = v[1..];
+    } else {
+        return 0;
+    }
+    var chk = s;
+    if s.len >= 7 && s[..7] == "GS_GL->" { chk = s[7..]; }
+    if chk.len > 0 && is_cname(chk) { return str_of(s); }
+    return 0;
+}
+
+// push_root_members: pushes onto Cg::scratch() (the caller's `args`
+// above its mark) the members of root reference `v` of type t.
+fn push_root_members(t_v: i64, v0: i64) {
+    var v = v0;
+    var desc = named_root_desc(v);
+    if str_text(desc).len == 0 {
+        if !is_cname(str_text(v)) {
+            let x = t();
+            let c = ct(t_v, false);
+            l(f"{str_text(c)} {str_text(x)} = {str_text(v)};");
+            v = x;
+        }
+        desc = str_of(f"(*{str_text(v)})");
+    }
+    var sub = -1;
+    match core::Core::types()[t_v].kind {
+        Ref r => { sub = r.sub; },
+        _ => { abort("codegen: push_root_members of a non-reference"); },
+    }
+    let ri = si(sub);
+    let st = core::Core::structinsts()[ri].st;
+    let line = core::Core::types()[t_v].line;
+    let fts = core::Core::structinsts()[ri].ftypes;
+    let fields = core::Core::structs()[st].fields;
+    for f in 0..core::len(fts) {
+        let ft = core::at(fts, f);
+        if ft < 0 { continue; }
+        let name = sanitize(core::text(core::Core::fields()[core::at(fields, f)].name));
+        let m = str_of(f"{str_text(desc)}.{str_text(name)}");
+        let rt = core::ref_to(ft, line, false);
+        let fs = param_fields(rt);
+        if core::len(fs) == 0 {
+            cg::Cg::scratch().push(m);
+        } else {
+            for q in 0..core::len(fs) {
+                let mem = core::Core::pairs()[core::at(fs, q)].b;
+                cg::Cg::scratch().push(str_of(f"{str_text(m)}.{str_text(mem)}"));
+            }
+        }
+    }
+}

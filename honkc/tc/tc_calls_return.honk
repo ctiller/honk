@@ -1,0 +1,568 @@
+// return statements, worker specs, calls of function values and `become`
+// (honk0 typecheck/calls_return.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+import .tc_diag_subst;
+
+// A node's result values, each a Val on the Core vals pool, are gathered on
+// core scratch and closed into a list; the list is what record_return and
+// the rest of check_return read.
+fn check_return(r: i64) {
+    if tc::Tc::frames()[tc::Tc::frames().len - 1].isdefault { error(r, "return outside of a function"); }
+    var from: i64 = 0;
+    var ns: i64 = 0;
+    var vals_nodes = core::empty();
+    match core::Core::nodes()[r].kind {
+        Return x => { from = x.from_; ns = x.ns; vals_nodes = x.vals; },
+        _ => {},
+    }
+    var tf: i64 = -1;
+    if from != 0 {
+        var env: i64 = -1;
+        var targets = lookup_local_fns(from, env);
+        if core::len(targets) == 0 { targets = core::lookup_functions(from, ns); }
+        if core::len(targets) == 0 { error(r, r12_m1("return from ", from, ": unknown function")); }
+        var i = tc::Tc::frames().len - 1;
+        while i >= 1 && tf < 0 {
+            let f = tc::Tc::frames()[i];
+            if !(f.isfunval || f.sf < 0) && core::contains(targets, f.sf) { tf = i; }
+            i--;
+        }
+        if tf < 0 {
+            error(r, r12_m2("return from ", from, ": no enclosing call of ", from, " on this compile-time call path"));
+        }
+    } else if tc::Tc::frames()[tc::Tc::frames().len - 1].isfunval {
+        let named = named_spec(tc::Tc::frames()[tc::Tc::frames().len - 1].lexspec);
+        if named < 0 { error(r, "return outside of a function"); }
+        tf = frame_of_spec(named);
+        if tf < 0 { error(r, "cannot resolve the enclosing function of this value"); }
+    } else {
+        tf = tc::Tc::frames().len - 1;
+        if tc::Tc::frames()[tf].sf < 0 { error(r, "return outside of a function"); }
+    }
+    if tc::Tc::st().deferbodies > 0 && in_defer_body() { error(r, "return cannot leave a defer body (§6.6)"); }
+    let tspec = tc::Tc::frames()[tf].spec_;
+    core::Core::nodes()[r].target = tc::Tc::frames()[tf].sf;
+    core::Core::nodes()[r].target_spec = tspec;
+    for i in (tf + 1)..tc::Tc::frames().len {
+        let sp = tc::Tc::frames()[i].spec_;
+        if sp >= 0 { add_need(sp, tspec); }
+    }
+    var diverged = false;
+    var become_void = false;
+    let rets_known = core::spec_at(tspec).rets_known;
+    let tspec_rets = core::spec_at(tspec).rets;
+    let prev_constslot = tc::Tc::st().constslot;
+    tc::Tc::st().constslot = false;
+    let prev_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = true;
+    let prev_become = tc::Tc::st().become_call;
+    let nvals = core::len(vals_nodes);
+    let void_t = core::Core::sc().void_type;
+    if ns == core::intern("#become") && nvals == 1 {
+        core::Core::pairs().push(core::Pair { a: core::at(vals_nodes, 0), b: tspec });
+        tc::Tc::st().become_call = core::Core::pairs().len - 1;
+    }
+    let vmark = core::Core::scratch().len;
+    if nvals == 1 {
+        var exp1: i64 = -1;
+        if rets_known && core::len(tspec_rets) == 1 { exp1 = core::at(tspec_rets, 0); }
+        let saved_retval = tc::Tc::st().retvalnode;
+        tc::Tc::st().retvalnode = if tf == tc::Tc::frames().len - 1 { core::at(vals_nodes, 0) } else { -1 };
+        let rdest0 = result_dest(tspec, 0);
+        let saved_dst = tc::Tc::st().curdst;
+        tc::Tc::st().curdst = rdest0;
+        let saved_mdn = tc::Tc::st().multidestnode;
+        tc::Tc::st().multidestnode = core::at(vals_nodes, 0);
+        var n_dests = core::len(tspec_rets);
+        if n_dests < 1 { n_dests = 1; }
+        let md_base = body_stash_multidests();
+        for i in 0..n_dests { tc::Tc::multidests().push(result_dest(tspec, i)); }
+        var vn = core::at(vals_nodes, 0);
+        var v = core::val_default();
+        if rets_known {
+            v = check_value(vn, exp1, false, false, false);
+        } else {
+            v = check_inferred_result(vn, tspec);
+        }
+        vals_nodes = core::set_at(vals_nodes, 0, vn);
+        body_unstash_multidests(md_base);
+        tc::Tc::st().multidestnode = saved_mdn;
+        tc::Tc::st().curdst = saved_dst;
+        tc::Tc::st().retvalnode = saved_retval;
+        var is_multi_call = false;
+        match core::Core::nodes()[vn].kind {
+            Call cc => {
+                let ci = core::Core::nodes()[vn].call_info;
+                is_multi_call = ci >= 0 && core::len(core::Core::callinfos()[ci].ret_types) > 1;
+            },
+            _ => {},
+        }
+        if is_multi_call {
+            let nl = tc::Tc::lastcallrets().len;
+            for i in 0..nl {
+                core::Core::vals().push(tc::Tc::lastcallrets()[i]);
+                core::Core::scratch().push(core::Core::vals().len - 1);
+            }
+            if rets_known && nl == core::len(tspec_rets) {
+                for i in 0..nl {
+                    let vid = core::Core::scratch()[vmark + i];
+                    let rt = core::at(tspec_rets, i);
+                    require_copyable(core::Core::vals()[vid], vn, rt);
+                    if !keeps_ref(core::Core::vals()[vid], rt) {
+                        core::Core::vals()[vid] = decay_ref(core::Core::vals()[vid]);
+                        no_rel_ref_copy(vn, rt, i, -1, -1);
+                    }
+                    var vv = core::Core::vals()[vid];
+                    must_fit(vv, vn, rt);
+                    core::Core::vals()[vid] = vv;
+                }
+            }
+        } else if v.ty == void_t && !tc::Tc::st().reachable {
+            // `return abort(..)` never returns: it types as the result.
+            diverged = true;
+        } else if v.ty == void_t && ns == core::intern("#become") && rets_known && core::len(tspec_rets) == 0 {
+            // `become f(..)` of a function with no result, from one
+            // (§7.12): the call, then a return.
+            become_void = true;
+        } else {
+            if v.ty == void_t { error(r, "cannot return a valueless expression"); }
+            core::Core::vals().push(v);
+            core::Core::scratch().push(core::Core::vals().len - 1);
+        }
+    } else {
+        for i in 0..nvals {
+            let rdest_i = result_dest(tspec, i);
+            let saved_dst = tc::Tc::st().curdst;
+            tc::Tc::st().curdst = rdest_i;
+            var node = core::at(vals_nodes, i);
+            var v = core::val_default();
+            if rets_known {
+                v = check_value(node, if i < core::len(tspec_rets) { core::at(tspec_rets, i) } else { -1 }, false, false, false);
+            } else {
+                v = check_inferred_result(node, tspec);
+            }
+            vals_nodes = core::set_at(vals_nodes, i, node);
+            tc::Tc::st().curdst = saved_dst;
+            if v.ty == void_t { error(r, "cannot return a valueless expression"); }
+            core::Core::vals().push(v);
+            core::Core::scratch().push(core::Core::vals().len - 1);
+        }
+    }
+    let vals = core::close(vmark);
+    if diverged {
+        core::Core::nodes()[r].kind = core::NodeKind.Block { stmts: vals_nodes, tail: -1, broken_at: -1 };
+    } else if become_void {
+        let line = core::Core::nodes()[r].line;
+        let ret = core::new_node(core::NodeKind.Return { vals: core::empty(), from_: 0, ns: ns }, line);
+        core::Core::nodes()[ret].target = core::Core::nodes()[r].target;
+        core::Core::nodes()[ret].target_spec = core::Core::nodes()[r].target_spec;
+        core::Core::nodes()[ret].expr_type = void_t;
+        core::Core::nodes()[r].kind = core::NodeKind.Block { stmts: core::push(core::one(core::at(vals_nodes, 0)), ret), tail: -1, broken_at: -1 };
+    } else {
+        match core::Core::nodes()[r].kind {
+            Return x => { core::Core::nodes()[r].kind = core::NodeKind.Return { vals: vals_nodes, from_: x.from_, ns: x.ns }; },
+            _ => {},
+        }
+    }
+    tc::Tc::st().inreturn = prev_inreturn;
+    tc::Tc::st().become_call = prev_become;
+    tc::Tc::st().constslot = prev_constslot;
+    if core::len(vals) == 0 && rets_known && core::len(tspec_rets) > 0 && !diverged {
+        let sf_name = core::Core::functions()[tc::Tc::frames()[tf].sf].name;
+        error(r, r12_m1("function ", sf_name, " must return value(s)"));
+    }
+    if core::len(vals) > 0 || !rets_known {
+        if tf != tc::Tc::frames().len - 1 {
+            for i in 0..core::len(vals) {
+                let vid = core::at(vals, i);
+                var vv = core::Core::vals()[vid];
+                if tc::Tc::frames()[tc::Tc::frames().len - 1].isfunval {
+                    return_through_calls(vv, tf, r);
+                    core::Core::vals()[vid] = vv;
+                    continue;
+                }
+                // A reference adapted to a value result is copied out.
+                if rets_known && i < core::len(tspec_rets) {
+                    let rt = core::at(tspec_rets, i);
+                    if !core::type_is_ref_or_slice(core::Core::types()[rt]) && !holds_plain_ref(rt) { continue; }
+                }
+                let isrs = vv.ty >= 0 && core::type_is_ref_or_slice(core::Core::types()[vv.ty]);
+                if !isrs && !(vv.ty >= 0 && holds_plain_ref(vv.ty)) { continue; }
+                let roots = if isrs { vv.prov.roots } else { contents_of(vv) };
+                for ai in 0..core::len(roots.alts) {
+                    let a = core::roots_alt(roots, ai);
+                    if a.root >= 0 && !outlives_frame(a.root, tf) {
+                        error(r, "a long-distance return may only carry references to globals or static data");
+                    }
+                }
+            }
+        }
+        record_return(tspec, vals, r);
+    }
+    note_exit(tf, -1);
+    tc::Tc::st().reachable = false;
+}
+
+fn ensure_thread_spec(sf: i64, l: core::Line, worker_at: core::Line) -> i64 {
+    if core::Core::functions()[sf].broken_sig { abandon(); }
+    let sf_name = core::Core::functions()[sf].name;
+    if core::Core::functions()[sf].is_extern {
+        error_line(worker_at, r12_m1("worker ", sf_name, " is an extern fn, which has no body to run (§11.2)"));
+    }
+    if core::len(core::Core::functions()[sf].generics) != 0 {
+        error_line(l, r12_m1("worker ", sf_name, " cannot be generic"));
+    }
+    if core::Core::functions()[sf].has_rets {
+        error_line(l, r12_m1("worker ", sf_name, " cannot return values"));
+    }
+    core::Core::functions()[sf].is_thread = true;
+    let params = core::Core::functions()[sf].params;
+    let sf_line = core::Core::functions()[sf].line;
+    let amark = core::Core::scratch().len;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.default_val >= 0 {
+            let dl = core::Core::nodes()[p.default_val].line;
+            error_line(dl, r12_m1("worker parameter ", p.name, " cannot have a default: thread_spawn passes every argument (§11.2)"));
+        }
+        if p.ty < 0 { error_line(l, r12_m1("worker ", sf_name, " needs fully typed parameters")); }
+        let t = subst(p.ty);
+        validate_type(t, sf_line, ValidPos.Param);
+        if !is_flat(t) {
+            error_line(l, r12_m1("worker parameters must be flat (§11.2), not ", type_str(t), ""));
+        }
+        core::Core::scratch().push(t);
+    }
+    let arg_types = core::close(amark);
+    let specs = core::Core::functions()[sf].specs;
+    if core::len(specs) > 0 {
+        let sp0 = core::at(specs, 0);
+        if core::spec_at(sp0).failed { abandon(); }
+        return sp0;
+    }
+    let spec = core::new_fn_spec(sf);
+    core::spec_at(spec).arg_types = arg_types;
+    let n_args = core::len(arg_types);
+    let rmark = core::Core::scratch().len;
+    for i in 0..n_args {
+        core::Core::rootargs().push(core::rootarg_default());
+        core::Core::scratch().push(core::Core::rootargs().len - 1);
+    }
+    core::spec_at(spec).roots = core::close(rmark);
+    let vmark = core::Core::scratch().len;
+    for i in 0..n_args {
+        var ra = core::rootarg_default();
+        ra.cls = -1;
+        core::Core::rootargs().push(ra);
+        core::Core::scratch().push(core::Core::rootargs().len - 1);
+    }
+    core::spec_at(spec).views = core::close(vmark);
+    core::Core::functions()[sf].specs = core::push(core::Core::functions()[sf].specs, spec);
+    check_spec_body(spec, core::none(), l, -1);
+    return spec;
+}
+
+// Updates argument i of the call c to node n.
+fn r12_set_call_arg(c: i64, i: i64, n: i64) {
+    match core::Core::nodes()[c].kind {
+        Call cc => {
+            core::Core::nodes()[c].kind = core::NodeKind.Call { callee: cc.callee, tyargs: cc.tyargs, args: core::set_at(cc.args, i, n), trailing: cc.trailing };
+        },
+        _ => {},
+    }
+}
+
+// fb is a function value binding: a named function (or set) or a block.
+fn check_fun_val_call(c: i64, fb: core::FnValBind, expected: i64) -> core::Val {
+    var tyargs = core::empty();
+    var args = core::empty();
+    var trailing: i64 = -1;
+    match core::Core::nodes()[c].kind {
+        Call cc => { tyargs = cc.tyargs; args = cc.args; trailing = cc.trailing; },
+        _ => {},
+    }
+    if trailing >= 0 { error(c, "a function value call cannot itself take a trailing block"); }
+    if fb.named >= 0 {
+        let cands = if core::len(fb.set) > 0 { fb.set } else { core::one(fb.named) };
+        let name = core::Core::functions()[fb.named].name;
+        var dummy = core::val_default();
+        var nopre: i64 = -1;
+        var nm = false;
+        return resolve_call(c, cands, fb.env, name, dummy, nopre, tc::Tc::st().reachable, nm, false, expected);
+    }
+    let fv = fb.fv;
+    let entryreach = tc::Tc::st().reachable;
+    tc::Tc::st().cur.kills = core::empty();
+    if core::len(tyargs) != 0 { error(c, "a block takes no type arguments"); }
+    let n_args = core::len(args);
+    let vmark = core::Core::scratch().len;
+    for i in 0..n_args {
+        let a = core::at(args, i);
+        let prev_argpath = tc::Tc::st().argpath;
+        tc::Tc::st().argpath = a;
+        let v = check_v(a, -1);
+        tc::Tc::st().argpath = prev_argpath;
+        core::Core::nodes()[a].expr_type = v.ty;
+        core::Core::vals().push(v);
+        core::Core::scratch().push(core::Core::vals().len - 1);
+    }
+    let argvals = core::close(vmark);
+    var fv_params = core::empty();
+    var fv_explicit = false;
+    var fv_body: i64 = -1;
+    match core::Core::nodes()[fv].kind {
+        FunVal f => { fv_params = f.params; fv_explicit = f.explicit_params; fv_body = f.body; },
+        _ => {},
+    }
+    var params = core::empty();
+    if fv_explicit {
+        params = fv_params;
+        if core::len(params) != core::len(argvals) {
+            var t: u8[>..] = [];
+            format(t, f"this function value takes {core::len(params)} argument(s), {core::len(argvals)} given");
+            error(c, core::intern(t));
+        }
+    } else if core::len(argvals) == 1 {
+        core::Core::params().push(core::Param { name: core::intern("it"), ty: -1, default_val: -1, is_var: false, is_tracked: false, line: core::line_default() });
+        params = core::one(core::Core::params().len - 1);
+    } else if core::len(argvals) > 0 {
+        error(c, "a block with multiple arguments needs named parameters (x, y => ...)");
+    }
+    let np = core::len(params);
+    let c_line = core::Core::nodes()[c].line;
+    let pmark = core::Core::scratch().len;
+    for i in 0..np {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.ty >= 0 {
+            let t = subst_env(p.ty, fb.env);
+            validate_type(t, c_line, ValidPos.Param);
+            core::Core::scratch().push(t);
+        } else {
+            let nt = natural_type(core::Core::vals()[core::at(argvals, i)]);
+            if nt < 0 || nt == core::Core::sc().void_type || nt == tc::Tc::st().fntype {
+                error(core::at(args, i), "cannot infer a type for this argument");
+            }
+            core::Core::scratch().push(nt);
+        }
+        var is_slice = false;
+        if p.ty >= 0 {
+            match core::Core::types()[p.ty].kind {
+                Slice s => { is_slice = true; },
+                _ => {},
+            }
+        }
+        if !is_slice { no_array_join(core::Core::vals()[core::at(argvals, i)]); }
+    }
+    let ptypes = core::close(pmark);
+    ref_slice_args(argvals, ptypes, c_line);
+    let argsreach = tc::Tc::st().reachable;
+    tc::Tc::st().reachable = entryreach;
+    {
+        let saved_dst = tc::Tc::st().curdst;
+        tc::Tc::st().curdst = dest_default();
+        for i in 0..np {
+            let vid = core::at(argvals, i);
+            let pt = core::at(ptypes, i);
+            var is_ref = false;
+            match core::Core::types()[pt].kind {
+                Ref x => { is_ref = true; },
+                _ => {},
+            }
+            let byref = core::Core::vals()[vid].storagebranches && is_ref;
+            if !byref { ref_copy_warnings(core::Core::vals()[vid]); }
+            let viewed = viewed_whole(core::at(args, i), core::Core::vals()[vid], pt);
+            var arg_node = core::at(args, i);
+            let v = check_arg(arg_node, pt);
+            if arg_node != core::at(args, i) { r12_set_call_arg(c, i, arg_node); }
+            if byref || viewed { core::Core::vals()[vid] = v; }
+        }
+        tc::Tc::st().curdst = saved_dst;
+    }
+    tc::Tc::st().reachable = tc::Tc::st().reachable && argsreach;
+    let named = named_spec(fb.env);
+    let real_sf = cur_real_frame().sf;
+    var sf_fallback: i64 = 0;
+    if named >= 0 { sf_fallback = core::spec_at(named).sf; } else if real_sf >= 0 { sf_fallback = real_sf; }
+    let env = core::new_fun_val_env(sf_fallback);
+    core::spec_at(env).sf = if named >= 0 { core::spec_at(named).sf } else { 0 };
+    core::spec_at(env).lex_parent = fb.env;
+    let writer = if named >= 0 { core::spec_at(named).sf } else { real_sf };
+    let t = text_fn();
+    if t >= 0 {
+        let writer_is_cf = writer >= 0 && core::Core::functions()[writer].checkfree;
+        if t != writer && core::Core::functions()[t].checkfree && !writer_is_cf {
+            let t_qname = core::Core::functions()[t].name;
+            var writer_desc: i64 = 0;
+            if writer >= 0 {
+                if core::map_has(core::TAG_PROGRAMS, writer, 0) {
+                    writer_desc = r12_m1("program ", core::Core::functions()[writer].name, "");
+                } else {
+                    writer_desc = r12_m1("fn ", core::Core::functions()[writer].name, "");
+                }
+            } else {
+                writer_desc = core::intern("a global initializer");
+            }
+            error(c, r12_m3("verified(checkfree) fn ", t_qname, " calls a block written in ", writer_desc, ", which is not checkfree: the bounds checks left in it would run inside ", t_qname, " (§4.1)"));
+        }
+    }
+    var f = frame_new();
+    f.sf = writer;
+    f.spec_ = cur_real_frame().spec_;
+    f.lexspec = env;
+    f.lexframe = if fb.env >= 0 { lex_frame(fb.env) } else { 0 };
+    f.scopebase = tc::Tc::scopes().len;
+    f.varbase = tc::Tc::vars().len;
+    f.callline = c_line;
+    f.expansiontrace = core::Core::nodes()[c].expansion_trace;
+    f.isfunval = true;
+    f.bodyidx = tc::Tc::outerbodies().len;
+    tc::Tc::frames().push(f);
+    push_scope(ScopeKind.Fn, -1);
+    let dmark = core::Core::scratch().len;
+    for i in 0..np {
+        let p = core::Core::params()[core::at(params, i)];
+        let pt = core::at(ptypes, i);
+        let av = core::Core::vals()[core::at(argvals, i)];
+        let vd = new_var(p.name, pt, c_line, p.is_var, -1);
+        core::Core::vardefs()[vd].assigned = true;
+        core::Core::vardefs()[vd].maybe_assigned = true;
+        if core::type_is_ref_or_slice(core::Core::types()[pt]) {
+            bind_ref_provenance(vd, av);
+            if core::Core::types()[pt].cq { core::Core::vardefs()[vd].ref_prov.writable = false; }
+        } else if holds_plain_ref(pt) {
+            note_holder_binding(vd, av, core::at(args, i));
+        }
+        if av.unsized && p.ty < 0 && !p.is_var {
+            core::Core::vardefs()[vd].unsized = true;
+            core::Core::vardefs()[vd].unsized_origin = av.unsized_param;
+        }
+        core::Core::scratch().push(vd);
+    }
+    let fv_params_defs = core::close(dmark);
+    let ci = r12_call_info(c, 0);
+    core::Core::callinfos()[ci].fv_params = fv_params_defs;
+    let cloned_body = clone::clone_tree(fv_body);
+    core::Core::callinfos()[ci].fv_body = cloned_body;
+    tc::Tc::blockpos().push(BlockPos { block_: cloned_body, idx: 0, scopeidx: tc::Tc::scopes().len - 1 });
+    check_stmts(cloned_body);
+    var v = void_val();
+    var resultdest = dest_default();
+    if tc::Tc::callresultdsts().len > 0 { resultdest = tc::Tc::callresultdsts()[0]; }
+    var needslocation = false;
+    var body_tail: i64 = -1;
+    match core::Core::nodes()[cloned_body].kind {
+        Block b => { body_tail = b.tail; },
+        _ => {},
+    }
+    if body_tail >= 0 {
+        var tail = body_tail;
+        if is_valueless_tail(tail) {
+            check_stmt_expr(tail);
+        } else {
+            tc::Tc::frames()[tc::Tc::frames().len - 1].tailvalue = true;
+            var dest = resultdest;
+            dest.track_used = true;
+            let saved_dst = tc::Tc::st().curdst;
+            tc::Tc::st().curdst = dest;
+            v = check_value(tail, -1, false, false, false);
+            match core::Core::nodes()[cloned_body].kind {
+                Block b => { core::Core::nodes()[cloned_body].kind = core::NodeKind.Block { stmts: b.stmts, tail: tail, broken_at: b.broken_at }; },
+                _ => {},
+            }
+            needslocation = tc::Tc::st().curdst.used;
+            tc::Tc::st().curdst = saved_dst;
+            if v.ty >= 0 { no_rel_ref_copy(tail, v.ty, 0, -1, -1); }
+        }
+    }
+    tc::Tc::trim_blockpos(tc::Tc::blockpos().len - 1);
+    if is_untyped_empty_array(v.ty) {
+        let tail_err = if body_tail >= 0 { body_tail } else { cloned_body };
+        error(tail_err, "cannot infer the element type of []: a block's value is checked without its call's destination type (§7.6); end the block with an annotated local instead, as in `let e: T[] = []; e`");
+    }
+    core::Core::nodes()[cloned_body].expr_type = v.ty;
+    if needslocation && !result_layout_fits(if v.ty >= 0 { v.ty } else { core::Core::sc().void_type }, expected) {
+        error(c, "a block result containing relative links to its destination cannot change representation; construct the receiver's type in the block");
+    }
+    if needslocation && resultdest.fill {
+        error(c, "a block result containing relative links to its destination cannot be a resize fill value, which is constructed once and copied");
+    }
+    if needslocation && resultdest.track_used { tc::Tc::st().curdst.used = true; }
+    pop_scope();
+    tc::Tc::trim_frames(tc::Tc::frames().len - 1);
+    tc::Tc::st().cur.kills = core::empty();
+    return temp_copy(v);
+}
+
+// Whether storage rooted at rt outlives the call in frame fi: it is not a
+// local of that call or of one the return unwinds (a parameter of that
+// call is its caller's storage).
+fn outlives_frame(rt: i64, fi: i64) -> bool {
+    let vd = core::Core::vardefs()[rt];
+    let depth = if vd.depth < 0 { 0 } else { vd.depth };
+    return vd.is_global || depth < fi || (depth == fi && vd.is_param);
+}
+
+// `become f(args)` (language §7.12): "No argument may be a reference,
+// slice, or holder rooted in the function's own locals, by-value
+// parameters, or temporaries".
+fn become_frame_args(paramtypes: core::List, argvals: core::List, callnode: i64) {
+    let bc = tc::Tc::st().become_call;
+    if bc < 0 { return; }
+    let c = core::Core::pairs()[bc].a;
+    let tspec = core::Core::pairs()[bc].b;
+    if c != callnode { return; }
+    let args = core::value_arg_nodes(callnode);
+    for i in 0..core::len(paramtypes) {
+        let pt = core::at(paramtypes, i);
+        if i >= core::len(argvals) { continue; }
+        let v = core::Core::vals()[core::at(argvals, i)];
+        let isrs = core::type_is_ref_or_slice(core::Core::types()[pt]);
+        if (!isrs && !holds_plain_ref(pt)) || v.isnull { continue; }
+        // A value that is no place, bound to a reference parameter, lives in
+        // a temporary of this frame (`n * 2` for `i64&`).
+        var pt_ref = false;
+        match core::Core::types()[pt].kind { Ref _ => { pt_ref = true; }, _ => {}, }
+        if pt_ref && !v.lvalue && !v.strlit && v.ty >= 0 && !core::type_is_ref_or_slice(core::Core::types()[v.ty]) {
+            let tat = if i < core::len(args) { core::at(args, i) } else { callnode };
+            error(tat, core::intern("become cannot pass a temporary: it is rooted in this frame"));
+        }
+        let roots = if isrs { v.prov.roots } else { contents_of(v) };
+        var found: i64 = -1;
+        for ai in 0..core::len(roots.alts) {
+            let rr = core::roots_alt(roots, ai).root;
+            if rr < 0 || found >= 0 { continue; }
+            let vd = core::Core::vardefs()[rr];
+            let param_ref = vd.is_param && vd.ty >= 0 && core::type_is_ref_or_slice(core::Core::types()[vd.ty]);
+            if vd.is_temp || (vd.owner_spec == tspec && !param_ref) { found = rr; }
+        }
+        if found < 0 { continue; }
+        var an = if i < core::len(args) { core::at(args, i) } else { callnode };
+        // (`&x` and `x[a..b]` name `x`.)
+        var going = true;
+        while going {
+            going = false;
+            match core::Core::nodes()[an].kind {
+                Unary u => { if u.op == core::TType.BitAnd { an = u.expr; going = true; } },
+                SliceExpr s => { an = s.obj; going = true; },
+                _ => {},
+            }
+        }
+        var name: i64 = 0;
+        match core::Core::nodes()[an].kind {
+            Ident id => { name = id.name; },
+            _ => {
+                name = if core::Core::vardefs()[found].is_temp { core::intern("a temporary") } else { core::Core::vardefs()[found].name };
+            },
+        }
+        error(an, r12_m1("become cannot pass ", name, ": it is rooted in this frame"));
+    }
+}

@@ -1,0 +1,601 @@
+// Arrays that grow while a value built over them is under construction
+// (honk0 typecheck/builtins_grows.rs): who may alias whom, and the uses of
+// the old contents in a value assigned back over them.
+//
+// Reports (the tuples of honk0's BuiltReadReport) are six i64 on Tc::gr5():
+// at_, may (0 No, 1 Yes, 2 Defer), root (-1 none), built, how (sym), why (sym).
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc;
+import front.clone;
+
+fn gr_alias_int(a: Alias) -> i64 {
+    if a == Alias.Yes { return 1; }
+    if a == Alias.Defer { return 2; }
+    return 0;
+}
+
+fn gr_alias_of(i: i64) -> Alias {
+    if i == 1 { return Alias.Yes; }
+    if i == 2 { return Alias.Defer; }
+    return Alias.No;
+}
+
+fn built_in_place(elem: i64) -> bool {
+    if tc::class_of(elem) != core::SizeClass.Fixed { return true; }
+    var is_ref = false;
+    match core::Core::types()[elem].kind {
+        Ref r => { is_ref = true; },
+        _ => {},
+    }
+    return !is_ref && tc::has_rel_ref_t(elem, true);
+}
+
+fn appended_run(elem: i64, al: i64) -> i64 {
+    let line = core::Core::nodes()[al].line;
+    if tc::class_of(elem) != core::SizeClass.Fixed {
+        return core::array_of(elem, core::ArrayKind.Var, line, 0);
+    }
+    var n = 0;
+    match core::Core::nodes()[al].kind {
+        ArrayLit a => {
+            if a.fill_val >= 0 {
+                n = tc::fill_count(a.fill_count);
+            } else {
+                n = core::len(a.elems);
+            }
+        },
+        _ => {},
+    }
+    return core::array_of(elem, core::ArrayKind.Fixed, line, if n > 0 { n } else { 0 });
+}
+
+fn appended_copies(an: i64, av: core::Val, elem: i64, rv: core::Val) {
+    if tc::has_rel_ref_t(elem, false) {
+        tc::error(an, core::intern(f".append copies the elements of {core::text(tc::expr_str(an))}: copying a value of type {core::text(tc::type_str(elem))}, which contains self-relative references, is not supported; append an array literal, which constructs them in place"));
+    }
+    if !tc::holds_plain_ref(elem) { return; }
+    var ev = av;
+    if av.ty >= 0 && core::is_ref_or_slice(core::Core::types()[av.ty]) {
+        var lv = tc::lval_default();
+        lv.prov = av.prov;
+        lv.ty = elem;
+        lv.fromstorage = true;
+        lv.isslot = true;
+        ev = tc::container_read(lv);
+    }
+    let saved_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = tc::dest_from_roots(rv.prov.roots, false, rv.prov.reached);
+    tc::must_fit(ev, an, ev.ty);
+    tc::Tc::st().curdst = saved_curdst;
+}
+
+fn may_alias_roots(a: i64, aexact: bool, b: i64, bexact: bool) -> Alias {
+    return may_alias_roots_in(a, aexact, b, bexact, tc::cur_real_frame().spec_);
+}
+
+fn may_alias_roots_in(a: i64, aexact: bool, b: i64, bexact: bool, current: i64) -> Alias {
+    if a < 0 || b < 0 { return Alias.No; }
+    if tc::is_temp(a) || tc::is_temp(b) { return Alias.No; }
+    if a == b { return Alias.Yes; }
+    let da = core::Core::vardefs()[a];
+    let db = core::Core::vardefs()[b];
+    if aexact && bexact && da.component_owner >= 0 && da.component_owner == db.component_owner
+        && da.component_field != db.component_field && da.component_base >= 0
+        && da.component_base == db.component_base {
+        return Alias.No;
+    }
+    let a_class = da.ty < 0;
+    let b_class = db.ty < 0;
+    if a_class || b_class {
+        let own_a = aexact && da.ty >= 0 && !da.is_global && da.owner_spec == current;
+        let own_b = bexact && db.ty >= 0 && !db.is_global && db.owner_spec == current;
+        if own_a || own_b { return Alias.No; }
+        return if a_class && b_class { Alias.Defer } else { Alias.Yes };
+    }
+    let dep_a = tc::depth(a);
+    let dep_b = tc::depth(b);
+    if !aexact && dep_a >= dep_b { return Alias.Yes; }
+    if !bexact && dep_b >= dep_a { return Alias.Yes; }
+    return Alias.No;
+}
+
+// The one resizable array t holds (t itself if it is one), or -1.
+fn sole_resizable_in(t: i64) -> i64 {
+    if tc::class_of(t) != core::SizeClass.Resizable { return -1; }
+    match core::Core::types()[t].kind {
+        Array a => { return t; },
+        _ => {},
+    }
+    var arr = -1;
+    var conflict = false;
+    tc::any_field(t) { ft => {
+        var stop = false;
+        if tc::class_of(ft) == core::SizeClass.Resizable {
+            let a = sole_resizable_in(ft);
+            if a < 0 {
+                conflict = true;
+                stop = true;
+            } else if arr >= 0 && !tc::type_eq(a, arr) {
+                conflict = true;
+                stop = true;
+            } else {
+                arr = a;
+            }
+        }
+        stop
+    } };
+    return if conflict { -1 } else { arr };
+}
+
+fn may_hold_built(y: i64, lval: i64, target: i64) -> bool {
+    var cur_target = target;
+    while cur_target >= 0 {
+        let t = cur_target;
+        let loaded_y = tc::load_type(y);
+        if tc::type_eq(y, t) || tc::type_eq(loaded_y, t) { return true; }
+        var is_arr = false;
+        match core::Core::types()[t].kind {
+            Array a => { is_arr = true; },
+            _ => {},
+        }
+        if is_arr { break; }
+        var next = -1;
+        tc::any_field(t) { ft => {
+            if tc::resizable_array_in(ft) >= 0 {
+                next = ft;
+                true
+            } else {
+                false
+            }
+        } };
+        cur_target = next;
+    }
+
+    let et = core::Core::nodes()[lval].expr_type;
+    if et >= 0 {
+        match core::Core::types()[et].kind {
+            Ref r => { return tc::can_contain(y, target); },
+            _ => {},
+        }
+    }
+
+    match core::Core::nodes()[lval].kind {
+        Dot d => {
+            var ot = core::Core::nodes()[d.obj].expr_type;
+            if ot < 0 { return true; }
+            match core::Core::types()[ot].kind {
+                Ref r => { ot = r.sub; },
+                _ => {},
+            }
+            return tc::can_contain(y, ot);
+        },
+        Ident id => {
+            let vd = core::Core::nodes()[lval].vdef;
+            if vd >= 0 {
+                let vt = core::Core::vardefs()[vd].ty;
+                if vt >= 0 {
+                    var is_ref = false;
+                    match core::Core::types()[vt].kind {
+                        Ref r => { is_ref = true; },
+                        _ => {},
+                    }
+                    if !is_ref { return false; }
+                }
+            }
+        },
+        _ => {},
+    }
+
+    return tc::can_contain(y, target);
+}
+
+// Whether variable v may reach the built variable; root gets the
+// alternative that does (-1 none).
+fn reaches_built(v: i64, built: i64, exact: bool, lval: i64, target: i64, arr: i64, root: i64&) -> Alias {
+    let t = core::Core::vardefs()[v].ty;
+    if t < 0 { return Alias.No; }
+    match core::Core::types()[t].kind {
+        Slice s => { return Alias.No; },
+        _ => {},
+    }
+    if core::is_rel_ref(core::Core::types()[t]) { return Alias.No; }
+    var isref = false;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            isref = true;
+            if !may_hold_built(r.sub, lval, target) { return Alias.No; }
+        },
+        _ => {},
+    }
+    if !isref && arr >= 0 && !tc::can_contain(t, arr) { return Alias.No; }
+
+    let roots = if isref { tc::ref_roots_of(v) } else { tc::roots_of(v) };
+    var worst = Alias.No;
+    for i in 0..core::len(roots.alts) {
+        let a = core::Core::rootalts()[core::at(roots.alts, i)];
+        let may = may_alias_roots(a.root, a.exact, built, exact);
+        if may == Alias.No { continue; }
+        if worst == Alias.No || may == Alias.Yes { root = a.root; }
+        worst = if may == Alias.Yes || worst == Alias.Yes { Alias.Yes } else { Alias.Defer };
+    }
+    return worst;
+}
+
+fn gr_report(at_: i64, may: Alias, root: i64, b: i64, how: i64, why: i64) {
+    tc::Tc::gr5().push(at_);
+    tc::Tc::gr5().push(gr_alias_int(may));
+    tc::Tc::gr5().push(root);
+    tc::Tc::gr5().push(b);
+    tc::Tc::gr5().push(how);
+    tc::Tc::gr5().push(why);
+}
+
+fn gr_is_ref_type(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn check_built_uses(rhs: i64, lval: i64, target: i64, built: core::Roots, arr: i64) {
+    let broot = core::roots_root(built);
+    if broot < 0 || tc::is_temp(broot) { return; }
+    let what = tc::expr_str(lval);
+    var base = lval;
+    while true {
+        match core::Core::nodes()[base].kind {
+            Dot d => { base = d.obj; },
+            _ => { break; },
+        }
+    }
+    let lvvar = core::Core::nodes()[base].vdef;
+    let rmark = tc::Tc::gr5().len;
+
+    each_use(rhs) { is_call, x, node =>
+        if !is_call {
+            built_use_named(x, node, lval, target, built, arr, what, lvvar);
+        } else {
+            built_use_called(x, node, lval, target, built, arr, what, lvvar);
+        }
+    };
+
+    var i = rmark;
+    while i < tc::Tc::gr5().len {
+        let at_ = tc::Tc::gr5()[i];
+        let may = gr_alias_of(tc::Tc::gr5()[i + 1]);
+        let root = tc::Tc::gr5()[i + 2];
+        let b = tc::Tc::gr5()[i + 3];
+        let how = tc::Tc::gr5()[i + 4];
+        let why = tc::Tc::gr5()[i + 5];
+        i += 6;
+        var reason: u8[>..] = [];
+        if core::text(why).len > 0 { format(reason, f"{core::text(why)}, and "); }
+        let msg = core::intern(f"cannot {core::text(how)} in the value assigned to {core::text(what)}: {reason}that value is built over the old contents of {core::text(what)} (§4.4); build it in a variable of its own, and assign copy() of that");
+        if may == Alias.Yes {
+            tc::error(at_, msg);
+        }
+        if root >= 0 {
+            tc::Tc::growconflicts().push(GrowConflict { at: at_, spec_: tc::cur_real_frame().spec_, grown: root, built: b, msg: msg });
+        }
+    }
+    tc::Tc::trim_gr5(rmark);
+}
+
+// The named-variable use `path` of variable v in the value built.
+fn built_use_named(v: i64, path: i64, lval: i64, target: i64, built: core::Roots, arr: i64, what: i64, lvvar: i64) {
+    if fields_apart(path, lval, target) { return; }
+    let id_base = find_ident_base(path);
+    for bi in 0..core::len(built.alts) {
+        let b = core::Core::rootalts()[core::at(built.alts, bi)];
+        if b.root < 0 { continue; }
+        if tc::is_temp(b.root) || tc::captures_apart(v, b.root) { continue; }
+        var root = -1;
+        let may = reaches_built(v, b.root, b.exact, lval, target, arr, root);
+        if may == Alias.No { continue; }
+        let vt = core::Core::vardefs()[v].ty;
+        let refers = vt >= 0 && gr_is_ref_type(vt) && v != lvvar;
+        // A field of the assigned variable that is a reference.
+        var path_refers = false;
+        if path != id_base {
+            let pt = core::Core::nodes()[path].expr_type;
+            path_refers = pt >= 0 && gr_is_ref_type(pt);
+        }
+        var why = 0;
+        if refers {
+            why = core::intern(f"{core::text(core::Core::vardefs()[v].name)} may refer to {core::text(what)}");
+        } else if path_refers {
+            why = core::intern(f"{core::text(tc::expr_str(path))} may refer to {core::text(what)}");
+        }
+        gr_report(id_base, may, root, b.root, core::intern(f"use {core::text(tc::expr_str(path))}"), why);
+    }
+    if path != id_base {
+        check_built_read(path, lval, target, built, what);
+    }
+}
+
+// A call of spec sp in the value built, through what the callee names.
+fn built_use_called(sp: i64, call_node: i64, lval: i64, target: i64, built: core::Roots, arr: i64, what: i64, lvvar: i64) {
+    var named = core::empty();
+    let pending = tc::named_outside(sp, named);
+    let sp_name = core::text(core::Core::functions()[core::spec_at(sp).sf].name);
+    for ni in 0..core::len(named) {
+        let v = core::at(named, ni);
+        for bi in 0..core::len(built.alts) {
+            let b = core::Core::rootalts()[core::at(built.alts, bi)];
+            if b.root < 0 { continue; }
+            if tc::is_temp(b.root) || tc::captures_apart(v, b.root) { continue; }
+            var root = -1;
+            let may = reaches_built(v, b.root, b.exact, lval, target, arr, root);
+            if may == Alias.No { continue; }
+            let vt = core::Core::vardefs()[v].ty;
+            let refers = vt >= 0 && gr_is_ref_type(vt) && v != lvvar;
+            let v_name = core::text(core::Core::vardefs()[v].name);
+            var via: u8[>..] = [];
+            if pending {
+                format(via, f"{sp_name}, still being checked, may use {v_name}");
+            } else {
+                format(via, f"{sp_name} uses {v_name}");
+            }
+            var why = 0;
+            if refers {
+                why = core::intern(f"{via}, which may refer to {core::text(what)}");
+            } else {
+                why = core::intern(via);
+            }
+            gr_report(call_node, may, root, b.root, core::intern(f"call {sp_name}"), why);
+        }
+    }
+}
+
+fn find_ident_base(n0: i64) -> i64 {
+    var n = n0;
+    while true {
+        match core::Core::nodes()[n].kind {
+            Dot d => {
+                if core::Core::nodes()[n].field_idx < 0 { break; }
+                n = d.obj;
+            },
+            _ => { break; },
+        }
+    }
+    return n;
+}
+
+fn check_built_read(path: i64, lval: i64, target: i64, built: core::Roots, what: i64) {
+    let base = find_ident_base(path);
+    let v = core::Core::nodes()[base].vdef;
+    if v < 0 { return; }
+    let v_ty = core::Core::vardefs()[v].ty;
+    if v_ty < 0 { return; }
+    var vt = -1;
+    match core::Core::nodes()[path].kind {
+        Dot d => {
+            let ot = core::Core::nodes()[d.obj].expr_type;
+            if core::Core::nodes()[path].field_idx >= 0 && ot >= 0 {
+                var plain_ot = ot;
+                match core::Core::types()[ot].kind {
+                    Ref r => { plain_ot = r.sub; },
+                    _ => {},
+                }
+                match core::Core::types()[plain_ot].kind {
+                    Struct s => {
+                        if s.inst >= 0 {
+                            let fi = core::Core::nodes()[path].field_idx;
+                            let ftypes = core::Core::structinsts()[s.inst].ftypes;
+                            if fi < core::len(ftypes) { vt = core::at(ftypes, fi); }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if vt < 0 { return; }
+    let field_ty = vt;
+    let reached = tc::reached_through_refs(field_ty);
+    var any = false;
+    for i in 0..core::len(reached) {
+        if may_hold_built(core::at(reached, i), lval, target) { any = true; }
+    }
+    if !any { return; }
+
+    var at_roots = core::roots_default();
+    if core::is_ref_or_slice(core::Core::types()[v_ty]) {
+        at_roots = tc::bounds(tc::ref_roots_of(v));
+    } else if !core::Core::vardefs()[v].is_global && !core::Core::vardefs()[v].contents.unknown {
+        at_roots = core::Core::vardefs()[v].contents;
+    } else {
+        at_roots = tc::bounds(tc::roots_of(v));
+    }
+
+    for bi in 0..core::len(built.alts) {
+        let b = core::Core::rootalts()[core::at(built.alts, bi)];
+        if b.root < 0 { continue; }
+        if tc::is_temp(b.root) { continue; }
+        for ai in 0..core::len(at_roots.alts) {
+            let a = core::Core::rootalts()[core::at(at_roots.alts, ai)];
+            let may = may_alias_roots(a.root, a.exact, b.root, b.exact);
+            if may == Alias.No { continue; }
+            let p_str = core::text(tc::expr_str(path));
+            gr_report(base, may, a.root, b.root, core::intern(f"use {p_str}"), core::intern(f"{p_str} may refer to {core::text(what)}"));
+            break;
+        }
+    }
+}
+
+// Calls F(false, v, node) for each named variable use under n, and
+// F(true, spec, call) for each spec a call under n may reach (honk0's two
+// callbacks as the one block).
+fn each_use<F>(n: i64) {
+    let mark = tc::Tc::gr1().len;
+    tc::Tc::gr1().push(n);
+    while tc::Tc::gr1().len > mark {
+        let curr = tc::Tc::gr1()[tc::Tc::gr1().len - 1];
+        tc::Tc::trim_gr1(tc::Tc::gr1().len - 1);
+        var skip = false;
+        match core::Core::nodes()[curr].kind {
+            Assign a => {
+                if a.op == core::TType.DotAssign {
+                    match core::Core::nodes()[a.lhs].kind {
+                        Ident id => {
+                            tc::Tc::gr1().push(a.rhs);
+                            skip = true;
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        if skip { continue; }
+        var base = curr;
+        var going = true;
+        while going {
+            going = false;
+            match core::Core::nodes()[base].kind {
+                Dot d => {
+                    if core::Core::nodes()[base].field_idx >= 0 {
+                        base = d.obj;
+                        going = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+        var is_ident = false;
+        match core::Core::nodes()[base].kind {
+            Ident id => { is_ident = true; },
+            _ => {},
+        }
+        let vdef = core::Core::nodes()[base].vdef;
+        if is_ident && vdef >= 0 {
+            F(false, vdef, curr);
+            if base != curr { continue; }
+        }
+        var is_call = false;
+        match core::Core::nodes()[curr].kind {
+            Call c => { is_call = true; },
+            _ => {},
+        }
+        if is_call {
+            let ci = core::Core::nodes()[curr].call_info;
+            if ci >= 0 {
+                let info = core::Core::callinfos()[ci];
+                if info.spec_ >= 0 { F(true, info.spec_, curr); }
+                for k in 0..core::len(info.dispatch) { F(true, core::at(info.dispatch, k), curr); }
+                for k in 0..core::len(info.fmt_specs) {
+                    F(true, core::Core::pairs()[core::at(info.fmt_specs, k)].b, curr);
+                }
+            }
+        }
+        let cmark = tc::Tc::gr1().len;
+        clone::run_children(curr) { c => tc::Tc::gr1().push(c); };
+        var lo = cmark;
+        var hi = tc::Tc::gr1().len - 1;
+        while lo < hi {
+            let tmp = tc::Tc::gr1()[lo];
+            tc::Tc::gr1()[lo] = tc::Tc::gr1()[hi];
+            tc::Tc::gr1()[hi] = tmp;
+            lo++;
+            hi--;
+        }
+    }
+    tc::Tc::trim_gr1(mark);
+}
+
+fn fields_apart(use_node: i64, lval: i64, target: i64) -> bool {
+    let mark = tc::Tc::scratch().len;
+    let r = fields_apart_in(use_node, lval, target, mark);
+    tc::Tc::trim_scratch(mark);
+    return r;
+}
+
+// Collects the Dot nodes down to the variable (outermost first) onto
+// the tc scratch pool; the variable, or -1 (the run is then unusable).
+fn collect_dot_path(n0: i64) -> i64 {
+    var n = n0;
+    while true {
+        match core::Core::nodes()[n].kind {
+            Dot d => {
+                if core::Core::nodes()[n].field_idx < 0 { return -1; }
+                tc::Tc::scratch().push(n);
+                n = d.obj;
+            },
+            _ => { break; },
+        }
+    }
+    match core::Core::nodes()[n].kind {
+        Ident id => { return core::Core::nodes()[n].vdef; },
+        _ => { return -1; },
+    }
+}
+
+fn fields_apart_in(use_node: i64, lval: i64, target: i64, umark: i64) -> bool {
+    let vu = collect_dot_path(use_node);
+    let lmark = tc::Tc::scratch().len;
+    let vl = collect_dot_path(lval);
+    if vu < 0 || vl < 0 { return false; }
+    if vu != vl { return false; }
+    let ulen = lmark - umark;
+    let llen = tc::Tc::scratch().len - lmark;
+    let n = if ulen < llen { ulen } else { llen };
+    for i in 1..n + 1 {
+        let u_dot = tc::Tc::scratch()[umark + ulen - i];
+        let l_dot = tc::Tc::scratch()[lmark + llen - i];
+        if core::Core::nodes()[u_dot].field_idx == core::Core::nodes()[l_dot].field_idx { continue; }
+
+        let first = tc::Tc::scratch()[umark];
+        var obj = -1;
+        match core::Core::nodes()[first].kind {
+            Dot d => { obj = d.obj; },
+            _ => { return false; },
+        }
+        let ot = core::Core::nodes()[obj].expr_type;
+        if ot < 0 { return false; }
+        var plain_ot = ot;
+        match core::Core::types()[ot].kind {
+            Ref r => { plain_ot = r.sub; },
+            _ => {},
+        }
+        var si = -1;
+        match core::Core::types()[plain_ot].kind {
+            Struct s => { si = s.inst; },
+            _ => {},
+        }
+        if si < 0 { return false; }
+        let fi = core::Core::nodes()[first].field_idx;
+        let ftypes = core::Core::structinsts()[si].ftypes;
+        if fi >= core::len(ftypes) { return false; }
+        let ft = core::at(ftypes, fi);
+        if ft < 0 { return false; }
+
+        let lety = core::Core::nodes()[lval].expr_type;
+        if lety >= 0 && gr_is_ref_type(lety) && tc::can_contain(ft, target) { return false; }
+        if core::Core::structinsts()[si].flat { return true; }
+        let reached = tc::reached_through_refs(ft);
+        for k in 0..core::len(reached) {
+            if may_hold_built(core::at(reached, k), lval, target) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn elem_arg(n: i64&, elem: i64, rv: core::Val&, fill: bool) {
+    let saved_constslot = tc::Tc::st().constslot;
+    tc::Tc::st().constslot = true;
+    let orig = n;
+    var d = tc::dest_from_roots(rv.prov.roots, false, rv.prov.reached);
+    d.fill = fill;
+    let v = tc::check_value_at(n, elem, d, true);
+    tc::judge_cast_at(orig, elem, v);
+    tc::Tc::st().constslot = saved_constslot;
+}

@@ -1,0 +1,437 @@
+// Port of honk0 crates/honk0/src/codegen/types_verify_eq.rs, the second half:
+// field defaults, bitwise and scalar equality, and the C equality functions.
+// `bo` is a run of Strs on Cg::scratch() from the caller's mark (`bw`).
+namespace cg;
+import core.core;
+import demand.core;
+import .cg;
+import demand.cg;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.builtins;
+import core.core_ast;
+import core.core_ast_ints;
+import core.core_ast_names;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+import .cg_types_ct_size;
+
+fn has_field_defaults(t: i64) -> bool {
+    var isadt = false;
+    var isenum = false;
+    match core::Core::types()[t].kind {
+        Struct s => { isadt = true; },
+        Variant v => { isadt = true; },
+        Enum e => { if !e.varmode { isadt = true; isenum = true; } },
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed { return arr_size(t) > 0 && has_field_defaults(a.sub); }
+            return false;
+        },
+        _ => { return false; },
+    }
+    if !isadt { return false; }
+    var nr = run_count(t);
+    if isenum && nr > 1 { nr = 1; }
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = ty_field(fields, i);
+            if f.is_pad { continue; }
+            if f.default_val >= 0 { return true; }
+            let ft = core::at(fts, i);
+            if ft >= 0 && has_field_defaults(ft) { return true; }
+        }
+    }
+    return false;
+}
+
+fn emit_default_into(lv: i64, t: i64) {
+    if has_field_defaults(t) { abort("emit_default_into: has defaults"); }
+    l(f"GS_MEMZERO(&{str_text(lv)}, sizeof({str_text(lv)}));");
+}
+
+fn tv_flat(ft: i64) -> bool {
+    if !is_fix(ft) { return false; }
+    match core::Core::types()[ft].kind {
+        PrimInt p => { return true; },
+        PrimFloat f => { return true; },
+        PrimBool => { return true; },
+        Struct s => { return core::Core::structinsts()[si(ft)].flat; },
+        Array a => { return a.akind == core::ArrayKind.Fixed && tv_flat(a.sub); },
+        _ => { return false; },
+    }
+}
+
+fn zero_default_value(n: i64, t: i64) -> bool {
+    if !tv_flat(t) || has_field_defaults(t) { return false; }
+    let ci = core::Core::nodes()[n].call_info;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        if info.builtin == core::kind_index(core::BuiltinKind.Default) && core::len(info.ret_types) == 1
+            && t_eq(core::at(info.ret_types, 0), t) {
+            return true;
+        }
+    }
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => { inits = sl.inits; },
+        _ => { return false; },
+    }
+    match core::Core::types()[t].kind {
+        Struct s => {},
+        _ => { return false; },
+    }
+    var et = core::Core::nodes()[n].expr_type;
+    if et < 0 { et = 0; }
+    if !t_eq(et, t) { return false; }
+    let sinst = si(t);
+    let ftypes = core::Core::structinsts()[sinst].ftypes;
+    let fields = core::Core::structs()[core::Core::structinsts()[sinst].st].fields;
+    let fidx = core::Core::nodes()[n].field_indices;
+    for i in 0..core::len(fields) {
+        if ty_field(fields, i).is_pad { continue; }
+        let p = core::index_of(fidx, i);
+        if p < 0 { return false; }
+        let init = core::Core::inits()[core::at(inits, p)].val;
+        if !zero_default_value(init, core::at(ftypes, i)) { return false; }
+    }
+    return true;
+}
+
+fn bitwise_eq(t: i64) -> bool {
+    if !is_fix(t) { return false; }
+    match core::Core::types()[t].kind {
+        Struct s => { return tv_all_fields_bitwise(t); },
+        Variant v => { return tv_all_fields_bitwise(t); },
+        Enum e => { return false; },
+        PrimFloat f => { return false; },
+        Array a => { return a.akind != core::ArrayKind.Limited && bitwise_eq(a.sub); },
+        _ => { return true; },
+    }
+}
+
+fn tv_all_fields_bitwise(t: i64) -> bool {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            if ty_field(fields, i).is_pad { return false; }
+            if !bitwise_eq(core::at(fts, i)) { return false; }
+        }
+    }
+    return true;
+}
+
+fn scalar_eq(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return true; },
+        PrimFloat f => { return true; },
+        PrimBool => { return true; },
+        Ref r => { return !r.has_len && !is_fat_ref(t); },
+        _ => { return false; },
+    }
+}
+
+fn eq_scalars(t: i64, cap: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Struct s => { return tv_run_scalars(t, cap); },
+        Variant v => { return tv_run_scalars(t, cap); },
+        Array a => {
+            let per = eq_scalars(a.sub, cap);
+            let size = arr_size(t);
+            if per != 0 && size > cap / per { return cap; }
+            return per * size;
+        },
+        _ => {},
+    }
+    var s = scalar_eq(t);
+    match core::Core::types()[t].kind {
+        Ref r => { if is_fat_ref(t) { s = true; } },
+        Slice sl => { if !is_bytes_t(sl.sub) { s = true; } },
+        _ => {},
+    }
+    return if s { 1 } else { cap };
+}
+
+fn tv_run_scalars(t: i64, cap: i64) -> i64 {
+    var n: i64 = 0;
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            if n >= cap { break; }
+            if !ty_field(fields, i).is_pad { n += eq_scalars(core::at(fts, i), cap - n); }
+        }
+    }
+    return if n < cap { n } else { cap };
+}
+
+fn eq_x(t: i64, a: i64, b: i64) -> i64 {
+    let as_ = str_text(a);
+    let bs = str_text(b);
+    if scalar_eq(t) { return str_of(f"({as_} == {bs})"); }
+    var fat = false;
+    var plain_slice = false;
+    match core::Core::types()[t].kind {
+        Ref r => { if is_fat_ref(t) { fat = true; } },
+        Slice sl => { if !is_bytes_t(sl.sub) { plain_slice = true; } },
+        _ => {},
+    }
+    if fat { return str_of(f"({as_}.hdr == {bs}.hdr)"); }
+    if plain_slice { return str_of(f"({as_}.data == {bs}.data && {as_}.len == {bs}.len)"); }
+    if is_fix(t) && bitwise_eq(t) && eq_scalars(t, 5) > 4 {
+        return str_of(f"(memcmp(&{as_}, &{bs}, {fixed_size(t)}) == 0)");
+    }
+    let f = eq_fn(t);
+    let amp: const u8[:] = if is_fix(t) { "&" } else { "" };
+    return str_of(f"{str_text(f)}({amp}{as_}, {amp}{bs})");
+}
+
+fn eq_fn(t: i64) -> i64 {
+    let m = mangle(t);
+    let name = str_of(f"gs_eq_{str_text(m)}");
+    if !sset_insert(core::TAG_CG_EQFNS, str_text(m)) { return name; }
+    var cty: i64 = 0;
+    if is_bytes_t(t) { cty = lits("uint8_t"); } else { cty = ct(t, true); }
+    let sig = str_of(f"static uint8_t {str_text(name)}(const {str_text(cty)} *a, const {str_text(cty)} *b)");
+    format(cg::Cg::protos(), f"{str_text(sig)};\n");
+    let bm = cg::Cg::scratch().len;
+    if is_bytes_t(t) { emit_eq_bytes(t); } else { emit_eq_fixed(t); }
+    let bo = bw_take(bm);
+    let ps = str_of(f"const {str_text(cty)} *a, const {str_text(cty)} *b");
+    var pout: u8[>..] = [];
+    mark_unused_params(str_text(ps), str_text(bo), pout);
+    let params = str_of(pout);
+    format(cg::Cg::code(), f"static uint8_t {str_text(name)}({str_text(params)}) {{\n{str_text(bo)}}}\n\n");
+    return name;
+}
+
+fn emit_eq_fixed(t: i64) {
+    match core::Core::types()[t].kind {
+        Struct s => { emit_eq_fields(t); },
+        Variant v => { emit_eq_fields(t); },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            bw("    if (a->tag != b->tag) return 0;\n    switch (a->tag) {\n");
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let v = core::Core::variants()[ty_variant(en, vi)];
+                if !empty_layout(v.fields) {
+                    let vn = str_text(sanitize(core::text(v.name)));
+                    let tagk = tag_const(ei, vi);
+                    let vt = variant_type(t, vi);
+                    let xa = str_of(f"a->u.v_{vn}");
+                    let xb = str_of(f"b->u.v_{vn}");
+                    let eq = eq_x(vt, xa, xb);
+                    bw(f"    case {str_text(tagk)}: return {str_text(eq)};\n");
+                }
+            }
+            bw("    default: return 1;\n    }\n");
+        },
+        Array a => {
+            let sub = a.sub;
+            if a.akind == core::ArrayKind.Fixed {
+                let sz = arr_size(t);
+                let eq = eq_x(sub, lits("a->e[i]"), lits("b->e[i]"));
+                bw(f"    for (int64_t i = 0; i < {sz}; i++)\n        if (!{str_text(eq)}) return 0;\n    return 1;\n");
+            } else if bitwise_eq(sub) && arr_size(t) > 0 {
+                let esz = fixed_size(sub);
+                let bytes = arr_size(t) * fixed_size(sub);
+                bw("    if (a->len != b->len) return 0;\n");
+                if bytes <= 64 && int_size(len_store(t)) + bytes >= 8 {
+                    bw(f"    int64_t n = (int64_t)a->len * {esz};\n    const uint8_t *pa = (const uint8_t *)a->e, *pb = (const uint8_t *)b->e;\n    uint64_t d = 0;\n");
+                    var w: i64 = 0;
+                    while w < bytes {
+                        let cur = if w + 8 <= bytes { w } else { bytes - 8 };
+                        var at: i64 = 0;
+                        var ma: i64 = 0;
+                        if cur != 0 {
+                            at = str_of(f" + {cur}");
+                            ma = str_of(f" - {cur}");
+                        }
+                        bw(f"    d |= (gs_ld64(pa{str_text(at)}) ^ gs_ld64(pb{str_text(at)})) & gs_bytemask(n{str_text(ma)});\n");
+                        if w + 8 > bytes { break; }
+                        w += 8;
+                    }
+                    bw("    return d == 0;\n");
+                } else {
+                    bw(f"    return gs_memeq(a->e, b->e, (size_t)a->len * {esz});\n");
+                }
+            } else {
+                let eq = eq_x(sub, lits("a->e[i]"), lits("b->e[i]"));
+                bw(f"    if (a->len != b->len) return 0;\n    for (int64_t i = 0; i < (int64_t)a->len; i++)\n        if (!{str_text(eq)}) return 0;\n    return 1;\n");
+            }
+        },
+        _ => { abort("emit_eq_fixed"); },
+    }
+}
+
+// The field-by-field comparison of a struct or variant.
+fn emit_eq_fields(t: i64) {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = ty_field(fields, i);
+            if f.is_pad { continue; }
+            let fname = str_text(sanitize(core::text(f.name)));
+            let xa = str_of(f"a->{fname}");
+            let xb = str_of(f"b->{fname}");
+            let eq = eq_x(core::at(fts, i), xa, xb);
+            bw(f"    if (!{str_text(eq)}) return 0;\n");
+        }
+    }
+    bw("    return 1;\n");
+}
+
+// Whether a variable-size value of type x compares by its bytes.
+fn eqb_rec(x: i64) -> bool {
+    if is_fix(x) { return bitwise_eq(x); }
+    match core::Core::types()[x].kind {
+        PrimInt p => { return true; },
+        Ref r => { return true; },
+        Array a => { return a.akind != core::ArrayKind.Limited && eqb_rec(a.sub); },
+        Struct s => { return eqb_fields(x); },
+        Variant v => { return eqb_fields(x); },
+        Enum e => { return eqb_fields(x); },
+        _ => { return false; },
+    }
+}
+
+fn eqb_fields(x: i64) -> bool {
+    let nr = run_count(x);
+    for r in 0..nr {
+        let fields = run_fields(x, r);
+        let fts = run_ftypes(x, r);
+        for i in 0..core::len(fields) {
+            if ty_field(fields, i).is_pad { return false; }
+            if !eqb_rec(core::at(fts, i)) { return false; }
+        }
+    }
+    return true;
+}
+
+fn emit_eq_bytes(t: i64) {
+    if eqb_rec(t) {
+        let na = size_x(t, lits("a"));
+        let nb = size_x(t, lits("b"));
+        bw(f"    int64_t na = {str_text(na)}, nb = {str_text(nb)}; return na == nb && memcmp(a, b, (size_t)na) == 0;\n");
+        return;
+    }
+    bw("    const uint8_t *pa = a, *pb = b;\n");
+    emit_eq_walk(t, lits("pa"), lits("pb"), 1);
+    bw("    return 1;\n");
+}
+
+fn emit_eq_walk(t: i64, pa: i64, pb: i64, depth: i64) {
+    let pas = str_text(pa);
+    let pbs = str_text(pb);
+    if is_fix(t) {
+        let fsz = fixed_size(t);
+        if bitwise_eq(t) {
+            ct(t, true);
+            bw(f"    if (memcmp({pas}, {pbs}, {fsz}) != 0) return 0;\n");
+        } else {
+            let cty = str_text(ct(t, true));
+            let xa = str_of(f"(*({cty} *){pas})");
+            let xb = str_of(f"(*({cty} *){pbs})");
+            let eq = eq_x(t, xa, xb);
+            bw(f"    if (!{str_text(eq)}) return 0;\n");
+        }
+        bw(f"    {pas} += {fsz}; {pbs} += {fsz};\n");
+        return;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if p.v != core::IntStorage.Varint { abort("emit_eq_walk"); }
+            eq_varint_walk(pas, pbs);
+        },
+        Ref r => {
+            if !(r.has_len && r.len_storage == core::IntStorage.Varint) { abort("emit_eq_walk"); }
+            eq_varint_walk(pas, pbs);
+        },
+        Array a => {
+            let la = str_of(f"na{depth}");
+            let lb = str_of(f"nb{depth}");
+            let iv = str_of(f"i{depth}");
+            let las = str_text(la);
+            let lbs = str_text(lb);
+            bw("    {\n");
+            var side: i64 = 0;
+            while side < 2 {
+                let p = if side == 0 { pas } else { pbs };
+                let out = if side == 0 { las } else { lbs };
+                if a.akind == core::ArrayKind.Var {
+                    let ls = len_store(t);
+                    if ls == core::IntStorage.Varint {
+                        bw(f"    int64_t {out} = GS_ULEB_READ({p}); {p} += GS_ULEB_SIZE({p});\n");
+                    } else {
+                        let ic = str_text(int_ct(ls, true));
+                        let isz = int_size(ls);
+                        bw(f"    int64_t {out} = (int64_t)*({ic} *){p}; {p} += {isz};\n");
+                    }
+                } else if a.akind == core::ArrayKind.Limited {
+                    bw(f"    int64_t {out}cap = (int64_t)*(gs_u32 *){p}; int64_t {out} = (int64_t)*(gs_u32 *)({p} + 4); {p} += 8;\n");
+                } else {
+                    bw(f"    int64_t {out} = *(gs_i64 *){p}; {p} += 8;\n");
+                }
+                side += 1;
+            }
+            let ivs = str_text(iv);
+            bw(f"    if ({las} != {lbs}) return 0;\n    for (int64_t {ivs} = 0; {ivs} < {las}; {ivs}++) {{\n");
+            emit_eq_walk(a.sub, pa, pb, depth + 1);
+            bw("    }\n");
+            if a.akind == core::ArrayKind.Limited {
+                let fsz = fixed_size(a.sub);
+                bw(f"    {pas} += ({las}cap - {las}) * {fsz}; {pbs} += ({lbs}cap - {lbs}) * {fsz};\n");
+            }
+            bw("    }\n");
+        },
+        Struct s => { emit_eq_walk_fields(t, pa, pb, depth); },
+        Variant v => { emit_eq_walk_fields(t, pa, pb, depth); },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            let ts = tag_size(en);
+            let tt = str_text(int_ct(tag_store(en), true));
+            bw(f"    if (*({tt} *){pas} != *({tt} *){pbs}) return 0;\n    switch (*({tt} *){pas}) {{\n");
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                bw(f"    case {vi}: {{\n        {pas} += {ts}; {pbs} += {ts};\n");
+                let vt = variant_type(t, vi);
+                emit_eq_walk(vt, pa, pb, depth + 1);
+                bw("    } break;\n");
+            }
+            bw("    }\n");
+        },
+        _ => { abort("emit_eq_walk"); },
+    }
+}
+
+fn eq_varint_walk(pa: const u8[:], pb: const u8[:]) {
+    bw(f"    {{ int64_t n = gs_uleb_size({pa}); if (gs_uleb_size({pb}) != n || memcmp({pa}, {pb}, (size_t)n) != 0) return 0; {pa} += n; {pb} += n; }}\n");
+}
+
+fn emit_eq_walk_fields(t: i64, pa: i64, pb: i64, depth: i64) {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fields = run_fields(t, r);
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fields) {
+            let f = ty_field(fields, i);
+            if !f.is_pad {
+                emit_eq_walk(core::at(fts, i), pa, pb, depth);
+            } else if f.pad_size > 0 {
+                bw(f"    {str_text(pa)} += {f.pad_size}; {str_text(pb)} += {f.pad_size};\n");
+            }
+        }
+    }
+}

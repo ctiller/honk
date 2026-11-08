@@ -1,0 +1,162 @@
+// The resolver's state (honk0 resolve.rs Resolver, expansion_bind.rs
+// ExpansionBinder): a capability of namespace resolve, installed by
+// resolve::resolve_type_names. `reported`, `unknowns` and the seen sets are
+// entries of the shared map (maptags.honk, TAG_RES_*).
+namespace resolve;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+// honk0 expansion_bind.rs Binding(name, id, accessor, is_type).
+struct Binding { name: i64, id: i64, acc: bool, is_ty: bool }
+
+struct RScalars { next: i64 }
+
+root struct State {
+    errors: core::Diagnostic[>..] = [],
+    bindings: Binding[>..<] = [],
+}
+
+capability R {
+    fn errors() -> append core::Diagnostic[>..]&;
+    fn bindings() -> append Binding[>..<]&;
+    fn trim_bindings(n: i64) excl(bindings);
+    fn st() -> RScalars&;
+}
+
+handler Own(var s: State, var sc: RScalars) for R {
+    fn errors() { s.errors }
+    fn bindings() { s.bindings }
+    fn trim_bindings(n: i64) { s.bindings.resize(n); }
+    fn st() { sc }
+}
+
+// The characters (not bytes) of t.
+fn char_count(t: const u8[:]) -> i64 {
+    var n = 0;
+    for c in t { if (c & 0xC0) != 0x80 { n++; } }
+    return n;
+}
+
+// Resolver::error: one error per type (its detail id).
+fn error(detail_id: i64, line: core::Line, written: const u8[:], msg: i64) {
+    if core::map_has(core::TAG_RES_REPORTED, detail_id, 0) { return; }
+    core::map_set(core::TAG_RES_REPORTED, detail_id, 0, 1);
+    var d = core::diag_new(line.file_idx, line.line, line.col, msg);
+    d.end_line = line.line;
+    d.end_col = if line.col > 0 && written.len > 0 { line.col + char_count(written) } else { line.col + 1 };
+    resolve::R::errors().push(d);
+}
+
+// Resolver::make_unknown: the type becomes a broken, unknown struct named
+// `name` (one per type, by detail id).
+fn make_unknown(tid: i64, name: i64) {
+    let did = core::Core::types()[tid].detail_id;
+    let line = core::Core::types()[tid].line;
+    var sid = core::map_get(core::TAG_RES_UNKNOWNS, did, 0);
+    if sid < 0 {
+        sid = core::Core::structs().len;
+        core::Core::structs().push(core::SStruct {
+            name: name, ns: 0, qname: name, is_root: false, is_tracked: false, is_open: false,
+            generics: core::empty(), fields: core::empty(), invariants: core::empty(),
+            discharge_req: -1, broken: true, unknown: true, insts: core::empty(), line: line,
+            name_at: line, end: line, doc: 0,
+        });
+        core::map_set(core::TAG_RES_UNKNOWNS, did, 0, sid);
+    }
+    core::Core::types()[tid].kind = core::TypeKind.Struct { st: sid, args: core::empty(), inst: -1 };
+}
+
+// lookup_type_table: the namespace whose table holds the type's name (-1
+// for none): the one named, else the global one if the name is unqualified.
+fn lookup_type_table(leaf: i64, ns: i64, qualified: bool) -> i64 {
+    var table = if core::find_ns(ns) { ns } else { -1 };
+    if !(table >= 0 && core::type_name_exists(table, leaf)) && !qualified && ns != 0 {
+        table = if core::find_ns(0) { 0 } else { -1 };
+    }
+    return table;
+}
+
+fn lookup_struct_qualified(l: i64, ns: i64, q: bool) -> i64 {
+    let t = lookup_type_table(l, ns, q);
+    return if t < 0 { -1 } else { core::ns_struct(t, l) };
+}
+
+fn lookup_enum_qualified(l: i64, ns: i64, q: bool) -> i64 {
+    let t = lookup_type_table(l, ns, q);
+    return if t < 0 { -1 } else { core::ns_enum(t, l) };
+}
+
+fn lookup_alias_qualified(l: i64, ns: i64, q: bool) -> i64 {
+    let t = lookup_type_table(l, ns, q);
+    return if t < 0 { -1 } else { core::ns_alias(t, l) };
+}
+
+fn lookup_alias(name: i64, ns: i64) -> i64 {
+    let l, q, qual = core::split_name(name, ns);
+    return lookup_alias_qualified(l, q, qual);
+}
+
+fn is_alnum_(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// The text of source line `n` (1-based), without its newline and any '\r';
+// false if there is no such line.
+fn source_line(text: const u8[:], n: i64) -> const u8[:], bool {
+    var start = 0;
+    var k = 1;
+    while start <= text.len {
+        var e = start;
+        while e < text.len && text[e] != '\n' { e++; }
+        if k == n {
+            var t = text[start..e];
+            if t.len > 0 && t[t.len - 1] == '\r' { t = t[..t.len - 1]; }
+            return t, true;
+        }
+        if e >= text.len { break; }
+        start = e + 1;
+        k++;
+    }
+    return text[..0], false;
+}
+
+// The qualified name as the source spells it at `line` (`a::b`, `::b`,
+// whitespace removed), or -1 if the spelling there is not qualified.
+fn get_written_qualified(line: core::Line) -> i64 {
+    if line.file_idx >= core::sources_len() || line.line == 0 || line.col == 0 { return -1; }
+    let content = core::text(core::source_text(line.file_idx));
+    let ls, found = source_line(content, line.line);
+    guard found else { return -1; }
+    let col0 = core::byte_of_col(ls, line.col);
+    guard col0 >= 0 else { return -1; }
+    let bytes = ls[col0..];
+    var i = 0;
+    var has_cc = false;
+    if bytes.len >= 2 && bytes[0] == ':' && bytes[1] == ':' { has_cc = true; i = 2; }
+    loop {
+        let start = i;
+        while i < bytes.len && is_alnum_(bytes[i]) { i++; }
+        if i == start && !has_cc { break; }
+        var j = i;
+        while j < bytes.len && (bytes[j] == ' ' || bytes[j] == '\t') { j++; }
+        if j + 1 < bytes.len && bytes[j] == ':' && bytes[j + 1] == ':' {
+            has_cc = true;
+            j += 2;
+            while j < bytes.len && (bytes[j] == ' ' || bytes[j] == '\t') { j++; }
+            i = j;
+        } else {
+            break;
+        }
+    }
+    guard has_cc else { return -1; }
+    var o: u8[>..] = [];
+    for k in 0..i {
+        let c = bytes[k];
+        if !(c == ' ' || c == '\t' || c == '\r' || c == '\n') { o.push(c); }
+    }
+    return core::intern(o);
+}

@@ -1,0 +1,286 @@
+// Helpers for instance specialization (honk0 instances/util.rs, and the
+// lower_effects helpers it uses): environments, paths, storage, literal
+// shapes.
+namespace inst;
+import core.core;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.core_ast;
+import core.core_ast_vec;
+import core.core_ast_names;
+import core.core_ast_decls;
+import front.clone;
+import front.clone_walk;
+import .inst_text;
+
+// ---- Env: a List of Pair ids (a: name, b: instance index) ----
+
+// env.get(name): the instance index, or -1.
+fn env_get(env: core::List, name: i64) -> i64 {
+    for i in 0..core::len(env) {
+        let p = core::Core::pairs()[core::at(env, i)];
+        if p.a == name { return p.b; }
+    }
+    return -1;
+}
+
+// A copy of env with name -> k (HashMap::insert).
+fn env_insert(env: core::List, name: i64, k: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(env) {
+        let id = core::at(env, i);
+        if core::Core::pairs()[id].a != name { core::Core::scratch().push(id); }
+    }
+    core::Core::pairs().push(core::Pair { a: name, b: k });
+    core::Core::scratch().push(core::Core::pairs().len - 1);
+    return core::close(mark);
+}
+
+// The sorted distinct instance indices of env on scratch; returns the mark.
+fn env_ks(env: core::List) -> i64 {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(env) {
+        let k = core::Core::pairs()[core::at(env, i)].b;
+        var seen = false;
+        for j in mark..core::Core::scratch().len { if core::Core::scratch()[j] == k { seen = true; } }
+        if !seen {
+            // insertion sort
+            core::Core::scratch().push(k);
+            var j = core::Core::scratch().len - 1;
+            while j > mark && core::Core::scratch()[j - 1] > core::Core::scratch()[j] {
+                let t = core::Core::scratch()[j - 1];
+                core::Core::scratch()[j - 1] = core::Core::scratch()[j];
+                core::Core::scratch()[j] = t;
+                j--;
+            }
+        }
+    }
+    return mark;
+}
+
+// ---- helpers from lower_effects ----
+
+// lower_effects::effect_qname.
+fn effect_qname(name: i64, ns: i64) -> i64 {
+    let leaf, q_ns, q = core::split_name(name, ns);
+    let qn = core::qualified(q_ns, leaf);
+    if q_ns != 0 {
+        var found = false;
+        for e in 0..core::Core::effects().len { if core::Core::effects()[e].qname == qn { found = true; } }
+        if !found { return leaf; }
+    }
+    return qn;
+}
+
+// lower_effects::named_handler: the handler's id, or -1.
+fn named_handler(name: i64) -> i64 {
+    let leaf, ns, q = core::split_name(name, 0);
+    return core::ns_handler(ns, leaf);
+}
+
+// lower_effects::retarget_returns: `return v from orig` inside a copy
+// returns from the copy.
+fn retarget_returns(n: i64, orig: i64, copy: i64) {
+    match core::Core::nodes()[n].kind {
+        Return r => {
+            if r.from_ == orig {
+                core::Core::nodes()[n].kind = core::NodeKind.Return { vals: r.vals, from_: copy, ns: 0 };
+            }
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[n].kind {
+        FnDecl d => {
+            let b = core::Core::functions()[d.v].body;
+            if b >= 0 { retarget_returns(b, orig, copy); }
+            return;
+        },
+        _ => {},
+    }
+    let mark = core::Core::scratch().len;
+    clone::children(n) { c => core::Core::scratch().push(c); };
+    let end = core::Core::scratch().len;
+    for i in mark..end { retarget_returns(core::Core::scratch()[i], orig, copy); }
+    core::Core::trim(mark);
+}
+
+// ---- util.rs ----
+
+// Whether type t names `what` anywhere (what is a name's text).
+fn names(t: i64, what: const u8[:]) -> bool {
+    let ix = core::Core::types()[t].ix;
+    if ix >= 0 && root_equals(core::Core::typeindexes()[ix].name, what) { return true; }
+    match core::Core::types()[t].kind {
+        Unresolved u => {
+            if core::text(u.name) == what { return true; }
+            for i in 0..core::len(u.args) { if names(core::at(u.args, i), what) { return true; } }
+            return false;
+        },
+        Generic g => {
+            if core::text(g.name) == what { return true; }
+            for i in 0..core::len(g.args) { if names(core::at(g.args, i), what) { return true; } }
+            return false;
+        },
+        Struct s => {
+            for i in 0..core::len(s.args) { if names(core::at(s.args, i), what) { return true; } }
+            return false;
+        },
+        Enum e => {
+            for i in 0..core::len(e.args) { if names(core::at(e.args, i), what) { return true; } }
+            return false;
+        },
+        Array a => { return names(a.sub, what); },
+        Slice s => { return names(s.sub, what); },
+        Ref r => { return root_equals(r.pool_name, what) || names(r.sub, what); },
+        _ => { return false; },
+    }
+}
+
+// The global path of a member `fn m() { p.a.b }` over a var parameter
+// `p`: (root, rest, ok), the path from a handler body.
+fn member_walk(n: i64) -> i64, i64, bool {
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            if !has_colons(id.name) { return id.name, 0, true; }
+            return 0, 0, false;
+        },
+        Dot d => {
+            let root, rest, ok = member_walk(d.obj);
+            if !ok { return 0, 0, false; }
+            return root, dot_join(rest, d.name), true;
+        },
+        _ => { return 0, 0, false; },
+    }
+}
+
+// `{rest}.{name}`.
+fn dot_join(rest: i64, name: i64) -> i64 { return join2(rest, ".", name); }
+
+// A member `fn m() { p.a.b }` over var parameter `p`: `__iK_p.a.b`; -1
+// when the member is not of that shape. params: a List of Param ids.
+fn member_path(m: core::HandlerMember, params: core::List, k: i64) -> i64 {
+    if core::len(m.params) > 0 { return -1; }
+    var tail = -1;
+    match core::Core::nodes()[m.body].kind {
+        Block b => {
+            if core::len(b.stmts) != 0 { return -1; }
+            tail = b.tail;
+        },
+        _ => { return -1; },
+    }
+    if tail < 0 { return -1; }
+    let root, rest, ok = member_walk(tail);
+    if !ok { return -1; }
+    var found = false;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.is_var && p.name == root { found = true; }
+    }
+    if !found { return -1; }
+    return join2(storage(k, root), "", rest);
+}
+
+fn is_static(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident x => { return false; },
+        Call x => { return false; },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) { c => ok = is_static(c) && ok; };
+    return ok;
+}
+
+// `[]`, the empty start of hoisted storage an argument is appended to.
+fn empty_like(at: i64) -> i64 {
+    var line = core::Line { line: 0, file_idx: 0, col: 0 };
+    if at >= 0 && at < core::Core::nodes().len { line = core::Core::nodes()[at].line; }
+    return core::new_node(core::NodeKind.ArrayLit { elems: core::empty(), fill_val: -1, fill_count: -1, cap_expr: -1 }, line);
+}
+
+// `g.append(a)`.
+fn append_to(g: i64, a: i64) -> i64 {
+    let line = core::Core::nodes()[a].line;
+    let obj = core::new_node(core::NodeKind.Ident { name: g, ns: 0 }, line);
+    let callee = core::new_node(core::NodeKind.Dot { obj: obj, name: core::intern("append"), ns: 0, incomplete: false }, line);
+    return core::new_node(core::NodeKind.Call { callee: callee, tyargs: core::empty(), args: core::one(a), trailing: -1 }, line);
+}
+
+// renames: a List of Pair ids (a: name, b: new name).
+fn rename_idents(n: i64, renames: core::List) {
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            if !has_colons(id.name) {
+                for i in 0..core::len(renames) {
+                    let p = core::Core::pairs()[core::at(renames, i)];
+                    if p.a == id.name {
+                        // The hoisted global is the root namespace's.
+                        core::Core::nodes()[n].kind = core::NodeKind.Ident { name: p.b, ns: 0 };
+                        break;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    let mark = core::Core::scratch().len;
+    clone::children(n) { c => core::Core::scratch().push(c); };
+    let end = core::Core::scratch().len;
+    for i in mark..end { rename_idents(core::Core::scratch()[i], renames); }
+    core::Core::trim(mark);
+}
+
+// `State {}` given for a parameter of type `State<T>` is a `State<T>`
+// literal: a global's initializer has no expected type to infer it from.
+fn adopt_type(a: i64, t: i64) {
+    match core::Core::nodes()[a].kind {
+        StructLit sl => {
+            match core::Core::types()[sl.ty].kind {
+                Struct s1 => {
+                    match core::Core::types()[t].kind {
+                        Struct s2 => {
+                            if s1.st == s2.st && core::len(s1.args) == 0 && core::len(s2.args) > 0 {
+                                core::Core::nodes()[a].kind = core::NodeKind.StructLit { ty: t, inits: sl.inits, default_all: sl.default_all };
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+fn is_array(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Vec::insert on a vector of the core_ast_vec storage.
+fn vec_insert(v: i64, i: i64, x: i64) {
+    let n = core::vec_len(v);
+    if i >= n { core::vec_push(v, x); return; }
+    core::vec_push(v, core::vec_get(v, n - 1));
+    var j = n - 1;
+    while j > i {
+        core::vec_set(v, j, core::vec_get(v, j - 1));
+        j--;
+    }
+    core::vec_set(v, i, x);
+}
+
+// The position of x in vector v, or -1.
+fn vec_position(v: i64, x: i64) -> i64 {
+    for i in 0..core::vec_len(v) { if core::vec_get(v, i) == x { return i; } }
+    return -1;
+}
+
+// Ctx::show: a display name for diagnostics: `from` is shown as `to`.
+fn show(from: i64, to: i64) { core::display_push(from, to); }

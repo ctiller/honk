@@ -1,0 +1,633 @@
+// Calls: which functions a call names, local functions, parameter defaults
+// (honk0 typecheck/calls_resolve.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import core.builtins;
+import front.clone;
+import .tc_state;
+import .tc_diag_subst;
+
+// A name without its leading `::`.
+fn global_leaf(name: i64) -> i64 {
+    let t = core::text(name);
+    if t.len >= 2 && t[..2] == "::" { return core::intern(t[2..]); }
+    return name;
+}
+
+// Adds o to the OuterFns found so far (runs of four ids on Tc scratch from
+// fbase: sf, env, scopeserial, order) unless one of the same parameter
+// types is there.
+fn add_outer_fn(fbase: i64, o: OuterFn) {
+    var k = fbase;
+    while k < tc::Tc::scratch().len {
+        let fsf = tc::Tc::scratch()[k];
+        k += 4;
+        let pa = core::Core::functions()[fsf].params;
+        let pb = core::Core::functions()[o.sf].params;
+        if core::len(pa) != core::len(pb) { continue; }
+        var same = true;
+        for i in 0..core::len(pa) {
+            let ta = core::Core::params()[core::at(pa, i)].ty;
+            let tb = core::Core::params()[core::at(pb, i)].ty;
+            same = if ta >= 0 && tb >= 0 { type_eq(ta, tb) } else { ta < 0 && tb < 0 };
+            if !same { break; }
+        }
+        if same { return; }
+    }
+    tc::Tc::scratch().push(o.sf);
+    tc::Tc::scratch().push(o.env);
+    tc::Tc::scratch().push(o.scopeserial);
+    tc::Tc::scratch().push(o.order);
+}
+
+// honk0's Ast::arg_nodes / set_arg_node / set_arg_nodes.
+fn arg_nodes(c: i64) -> core::List { return core::arg_nodes(c); }
+
+fn set_arg_node(c: i64, i: i64, n: i64) { core::set_arg_node(c, i, n); }
+
+fn set_arg_nodes(c: i64, an: core::List) {
+    for i in 0..core::len(an) { core::set_arg_node(c, i, core::at(an, i)); }
+}
+
+// Replaces the arguments of the call c.
+fn r12_set_call_args(c: i64, args: core::List) {
+    match core::Core::nodes()[c].kind {
+        Call cc => {
+            core::Core::nodes()[c].kind = core::NodeKind.Call { callee: cc.callee, tyargs: cc.tyargs, args: args, trailing: cc.trailing };
+        },
+        _ => {},
+    }
+}
+
+fn check_call(c: i64, expected: i64) -> core::Val {
+    var first_def = 0;
+    var n_def = 0;
+    let ci = core::Core::nodes()[c].call_info;
+    if ci >= 0 {
+        core::Core::callinfos()[ci].spec_ = -1;
+        core::Core::callinfos()[ci].dispatch = core::empty();
+        core::Core::callinfos()[ci].builtin = -1;
+        core::Core::callinfos()[ci].ret_types = core::empty();
+        core::Core::callinfos()[ci].fmt_specs = core::empty();
+        core::Core::callinfos()[ci].fmt_contexts = core::empty();
+        first_def = core::Core::callinfos()[ci].first_default;
+        n_def = core::Core::callinfos()[ci].n_defaults;
+        core::Core::callinfos()[ci].first_default = 0;
+        core::Core::callinfos()[ci].n_defaults = 0;
+    } else {
+        r12_call_info(c, -1);
+    }
+    core::map_del(core::TAG_TC_CONTEXTUALFLOATS, c, 0);
+    tc::Tc::trim_lastcallrets(0);
+    var callee: i64 = -1;
+    var tyargs_list = core::empty();
+    var trailing_fv: i64 = -1;
+    var cargs = core::empty();
+    match core::Core::nodes()[c].kind {
+        Call cc => { callee = cc.callee; tyargs_list = cc.tyargs; trailing_fv = cc.trailing; cargs = cc.args; },
+        _ => {},
+    }
+    if n_def > 0 && first_def + n_def <= core::len(cargs) {
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(cargs) {
+            if i < first_def || i >= first_def + n_def { core::Core::scratch().push(core::at(cargs, i)); }
+        }
+        r12_set_call_args(c, core::close(mark));
+    }
+    let implicit = core::Core::nodes()[c].implicit;
+    if !implicit {
+        for i in 0..core::len(tyargs_list) { const_names_in(core::at(tyargs_list, i)); }
+    }
+    if trailing_fv >= 0 {
+        match core::Core::nodes()[trailing_fv].kind {
+            FunVal f => {
+                for i in 0..core::len(f.params) {
+                    let pty = core::Core::params()[core::at(f.params, i)].ty;
+                    if pty >= 0 { const_names_in(pty); }
+                }
+                signature_names(f.params, core::empty(), core::empty());
+            },
+            _ => {},
+        }
+    }
+
+    let results_base = body_stash_callresults();
+    if c == tc::Tc::st().multidestnode {
+        for i in 0..tc::Tc::multidests().len { tc::Tc::callresultdsts().push(tc::Tc::multidests()[i]); }
+    } else {
+        tc::Tc::callresultdsts().push(tc::Tc::st().curdst);
+    }
+    let saved_resulttype = tc::Tc::st().callresulttype;
+    tc::Tc::st().callresulttype = expected;
+    let saved_forward = tc::Tc::st().callforwarding;
+    tc::Tc::st().callforwarding = c == tc::Tc::st().multidestnode;
+    let saved_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let saved_constslot = tc::Tc::st().constslot;
+    tc::Tc::st().constslot = false;
+
+    var res = core::val_default();
+    var kind = 0;
+    match core::Core::nodes()[callee].kind {
+        Dot x => { kind = 1; },
+        Ident x => { kind = 2; },
+        _ => {},
+    }
+    if kind == 1 {
+        res = check_ufcs_call(c, callee, expected);
+    } else if kind == 2 {
+        res = check_named_call(c, callee, expected);
+    } else {
+        error(c, "this expression cannot be called");
+    }
+    body_unstash_callresults(results_base);
+    tc::Tc::st().callresulttype = saved_resulttype;
+    tc::Tc::st().callforwarding = saved_forward;
+    tc::Tc::st().curdst = saved_curdst;
+    tc::Tc::st().constslot = saved_constslot;
+    return res;
+}
+
+// The main program's `args` parameter (bound as its first local) is the
+// program's own, and hides no function of its name.
+fn is_program_param(vd: i64) -> bool {
+    let v = core::Core::vardefs()[vd];
+    if v.name != core::intern("args") || v.owner_spec < 0 { return false; }
+    return core::map_has(core::TAG_PROGRAMS, core::spec_at(v.owner_spec).sf, 0);
+}
+
+fn check_named_call(c: i64, id: i64, expected: i64) -> core::Val {
+    var name: i64 = 0;
+    var ns: i64 = 0;
+    match core::Core::nodes()[id].kind {
+        Ident x => { name = x.name; ns = x.ns; },
+        _ => {},
+    }
+    let exp_err = core::Core::nodes()[id].expansion_error;
+    if exp_err != 0 { error(id, exp_err); }
+    let vd = lookup_var(name, ns, -1);
+    if vd >= 0 && !core::Core::vardefs()[vd].is_global && !is_program_param(vd) {
+        error(c, r12_m1("", name, " is a variable, not a function"));
+    }
+    var fb: i64 = -1;
+    let tp = lookup_type_param(name, fb);
+    if tp >= 0 {
+        let ts = type_str(tp);
+        error(c, r12_m2("type parameter ", name, " is bound to the type ", ts, ", not a function"));
+    }
+    if fb >= 0 {
+        core::Core::nodes()[id].vdef = -1;
+        return check_fun_val_call(c, core::Core::fnvalbinds()[fb], expected);
+    }
+    var env: i64 = -1;
+    var cands = lookup_local_fns(name, env);
+    if core::len(cands) == 0 {
+        default_scope_name(name, c, false);
+        cands = core::lookup_functions(name, ns);
+    }
+    let bdi = core::lookup_builtin(global_leaf(name));
+    var dummy = core::val_default();
+    var c_args = core::empty();
+    match core::Core::nodes()[c].kind {
+        Call cc => { c_args = cc.args; },
+        _ => {},
+    }
+    if core::len(cands) > 0 {
+        var nopre: i64 = -1;
+        let entryreach = tc::Tc::st().reachable;
+        var nomatch = false;
+        let v = resolve_call(c, cands, env, name, dummy, nopre, entryreach, nomatch, bdi >= 0, expected);
+        if !nomatch { return v; }
+        // The call's arguments join the builtin fallback set while the
+        // builtin checks them.
+        let fmark = tc::Tc::scratch().len;
+        match core::Core::nodes()[c].kind {
+            Call cc => {
+                for i in 0..core::len(cc.args) {
+                    let a = core::at(cc.args, i);
+                    if !core::map_has(core::TAG_TC_BUILTINFALLBACK, a, 0) {
+                        core::map_set(core::TAG_TC_BUILTINFALLBACK, a, 0, 1);
+                        tc::Tc::scratch().push(a);
+                    }
+                }
+                c_args = cc.args;
+            },
+            _ => {},
+        }
+        tc::Tc::st().reachable = entryreach;
+        let ret = check_builtin(c, core::builtin_def(bdi), c_args, dummy, false);
+        for k in fmark..tc::Tc::scratch().len { core::map_del(core::TAG_TC_BUILTINFALLBACK, tc::Tc::scratch()[k], 0); }
+        tc::Tc::trim_scratch(fmark);
+        return ret;
+    }
+    if bdi < 0 {
+        let vd2 = lookup_var(name, ns, -1);
+        if vd2 >= 0 && !is_program_param(vd2) {
+            error(c, r12_m1("", name, " is a variable, not a function"));
+        }
+        error(c, r12_m1("unknown function: ", name, ""));
+        return core::val_default();
+    }
+    let bd = core::builtin_def(bdi);
+    if (bd.flags & core::BF_PROPERTY) != 0 {
+        error(c, r12_m2("", name, " is a property (use a.", name, "), not a call"));
+    }
+    return check_builtin(c, bd, c_args, dummy, false);
+}
+
+// The local functions named `name` visible from the current frame: those
+// of one scope serial, ordered by declaration; env is set to their
+// environment.
+fn lookup_local_fns(name: i64, env: i64&) -> core::List {
+    if !core::map_has(core::TAG_TC_DECLSITE_FN_NAMES, name, 0) { return core::empty(); }
+    let fbase = tc::Tc::scratch().len;
+    let top = tc::Tc::frames().len - 1;
+    var local = false;
+    let scopebase = tc::Tc::frames()[top].scopebase;
+    var e = core::map_find(core::TAG_TC_NESTED_BY_NAME, name, 0);
+    while e >= 0 {
+        let packed = core::Core::entries()[e].v;
+        let i = packed >> 24;
+        let sf = packed & 0xFFFFFF;
+        if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf {
+            let lf = tc::Tc::localfns()[i];
+            if lf.a >= scopebase {
+                env = tc::Tc::frames()[top].lexspec;
+                local = true;
+                var je = e;
+                while je >= 0 {
+                    let jpacked = core::Core::entries()[je].v;
+                    let j = jpacked >> 24;
+                    let jsf = jpacked & 0xFFFFFF;
+                    if j >= 0 && j < tc::Tc::localfns().len && tc::Tc::localfns()[j].b == jsf {
+                        let lj = tc::Tc::localfns()[j];
+                        if lj.a < lf.a { break; }
+                        if lj.a == lf.a {
+                            add_outer_fn(fbase, OuterFn { sf: jsf, env: env, scopeserial: 0, order: j });
+                        }
+                    }
+                    je = core::map_next(je);
+                }
+            }
+            break;
+        }
+        e = core::map_next(e);
+    }
+    if !local {
+        var serial = 0;
+        var first = true;
+        var target_env: i64 = -1;
+        var fi = top;
+        loop {
+            let decl_idx = tc::Tc::frames()[fi].decl;
+            if decl_idx >= 0 {
+                var ds = decl_idx;
+                while ds >= 0 {
+                    var se = core::map_find(core::TAG_TC_SITE_FN_BY_NAME, ds, name);
+                    while se >= 0 {
+                        let o = tc::Tc::outerfns()[core::Core::entries()[se].v];
+                        var take = true;
+                        if first {
+                            serial = o.scopeserial;
+                            target_env = o.env;
+                            first = false;
+                        } else if o.scopeserial != serial {
+                            take = false;
+                        }
+                        if take { add_outer_fn(fbase, o); }
+                        se = core::map_next(se);
+                    }
+                    if !first { break; }
+                    ds = tc::Tc::declsites()[ds].parent;
+                }
+                break;
+            }
+            let p = tc::Tc::frames()[fi].lexframe;
+            if p < 0 { break; }
+            let sb = tc::Tc::frames()[p].scopebase;
+            let se_scope = tc::Tc::frames()[p + 1].scopebase;
+            let p_env = tc::Tc::frames()[p].lexspec;
+            var ne = core::map_find(core::TAG_TC_NESTED_BY_NAME, name, 0);
+            while ne >= 0 {
+                let packed = core::Core::entries()[ne].v;
+                let i = packed >> 24;
+                let sf = packed & 0xFFFFFF;
+                if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf {
+                    let lf = tc::Tc::localfns()[i];
+                    if lf.a >= sb && lf.a < se_scope {
+                        let o = OuterFn { sf: sf, env: p_env, scopeserial: tc::Tc::scopes()[lf.a].serial, order: i };
+                        var take = true;
+                        if first {
+                            serial = o.scopeserial;
+                            target_env = o.env;
+                            first = false;
+                        } else if o.scopeserial != serial {
+                            take = false;
+                        }
+                        if take { add_outer_fn(fbase, o); }
+                    }
+                }
+                ne = core::map_next(ne);
+            }
+            fi = p;
+        }
+        if !first { env = target_env; }
+    }
+    // Sorted by order (a stable insertion sort of the runs of four).
+    let end = tc::Tc::scratch().len;
+    var a = fbase + 4;
+    while a < end {
+        var b = a;
+        while b > fbase && tc::Tc::scratch()[b - 4 + 3] > tc::Tc::scratch()[b + 3] {
+            for k in 0..4 {
+                let t = tc::Tc::scratch()[b - 4 + k];
+                tc::Tc::scratch()[b - 4 + k] = tc::Tc::scratch()[b + k];
+                tc::Tc::scratch()[b + k] = t;
+            }
+            b -= 4;
+        }
+        a += 4;
+    }
+    let mark = core::Core::scratch().len;
+    var k = fbase;
+    while k < end {
+        core::Core::scratch().push(tc::Tc::scratch()[k]);
+        k += 4;
+    }
+    tc::Tc::trim_scratch(fbase);
+    return core::close(mark);
+}
+
+// The function value binding of the local functions fns.
+fn local_fn_value(fns: core::List, env: i64) -> core::FnValBind {
+    var fb = core::fnvalbind_default();
+    if core::len(fns) > 1 {
+        core::map_set(core::TAG_TC_LOCALFNSETS, core::at(fns, 0), core::at(fns, 1), 1);
+        fb.set = fns;
+    }
+    fb.named = core::at(fns, 0);
+    fb.env = env;
+    return fb;
+}
+
+fn check_ufcs_call(c: i64, d: i64, expected: i64) -> core::Val {
+    if core::Core::nodes()[d].accessor_owner >= 0 { error(d, "const for field accessor is not callable"); }
+    var d_obj: i64 = -1;
+    var d_name: i64 = 0;
+    var d_ns: i64 = 0;
+    match core::Core::nodes()[d].kind {
+        Dot x => { d_obj = x.obj; d_name = x.name; d_ns = x.ns; },
+        _ => {},
+    }
+    let entryreach = tc::Tc::st().reachable;
+    let saved_argpath = tc::Tc::st().argpath;
+    tc::Tc::st().argpath = d_obj;
+    var ov = check_v(d_obj, -1);
+    tc::Tc::st().argpath = saved_argpath;
+    core::Core::nodes()[d_obj].expr_type = ov.ty;
+    var rt = ov.ty;
+    let optional = is_optional(rt);
+    match core::Core::types()[rt].kind {
+        Ref x => { rt = x.sub; },
+        _ => {},
+    }
+
+    let bdi = core::lookup_builtin(d_name);
+    var is_array = false;
+    match core::Core::types()[rt].kind {
+        Array x => { is_array = true; },
+        _ => {},
+    }
+    if bdi >= 0 {
+        let bd = core::builtin_def(bdi);
+        if (bd.flags & core::BF_MEMBER) != 0 && (bd.flags & core::BF_PROPERTY) == 0 && is_array {
+            if optional { error(c, "optional value must be narrowed (if/guard/assert) before use"); }
+            if ov.implicitcopy >= 0 { implicit_copy_error(ov.implicitcopy); }
+            ref_copy_warnings(ov);
+            let argnodes = arg_nodes(c);
+            core::Core::nodes()[d].member = core::kind_index(bd.kind);
+            let v = check_builtin(c, bd, argnodes, ov, true);
+            set_arg_nodes(c, argnodes);
+            return v;
+        }
+    }
+    match core::Core::types()[rt].kind {
+        Struct s => {
+            let fields = core::Core::structs()[s.st].fields;
+            for i in 0..core::len(fields) {
+                let f = core::Core::fields()[core::at(fields, i)];
+                if !f.is_pad && f.name == d_name { error(c, r12_m1("field ", d_name, " is not callable")); }
+            }
+        },
+        _ => {},
+    }
+    var fb: i64 = -1;
+    let tp = lookup_type_param(d_name, fb);
+    if tp >= 0 {
+        let ts = type_str(tp);
+        error(c, r12_m2("type parameter ", d_name, " is bound to the type ", ts, ", not a function"));
+    }
+    if fb >= 0 {
+        error(c, r12_m2("type parameter ", d_name, " is bound to a function value, which is called as ", d_name, "(...), not as a member"));
+    }
+    var env: i64 = -1;
+    var cands = lookup_local_fns(d_name, env);
+    if core::len(cands) == 0 {
+        default_scope_name(d_name, c, true);
+        cands = core::lookup_methods(d_name, d_ns, rt);
+    }
+    if core::len(cands) > 0 {
+        var prenode = d_obj;
+        var nm = false;
+        return resolve_call(c, cands, env, d_name, ov, prenode, entryreach, nm, false, expected);
+    }
+    no_array_join(ov);
+    if bdi >= 0 {
+        let bd = core::builtin_def(bdi);
+        if (bd.flags & core::BF_PROPERTY) == 0 {
+            ref_copy_warnings(ov);
+            let argnodes = arg_nodes(c);
+            let v = check_builtin(c, bd, argnodes, ov, true);
+            set_arg_nodes(c, argnodes);
+            return v;
+        }
+        error(c, r12_m1(".", d_name, " is a property, not a call"));
+    }
+    if lacks_by_error(rt) { abandon(); }
+    let at_end = core::Core::nodes()[d].end;
+    if at_end.line > 0 { error_line(at_end, core::concat(core::intern("unknown function or member: "), core::text(d_name))); }
+    error(c, r12_m1("unknown function or member: ", d_name, ""));
+    return core::val_default();
+}
+
+// An argument passed by reference without being written so: auto-ref'd, or
+// a redundant `&` warned about.
+fn ref_arg(a: i64&, v: core::Val&) {
+    if is_non_fixed_lvalue(v) && !v.storagebranches && referenceable(a, v) {
+        a = auto_ref(a, v, true);
+    } else if user_ref_of(a) && is_non_fixed_ref(v) {
+        var child = a;
+        match core::Core::nodes()[a].kind {
+            Unary u => { child = u.expr; },
+            _ => {},
+        }
+        let s = expr_str(child);
+        warn(a, r12_m1("redundant &: ", s, " is passed by reference without it (§4.1)"));
+    }
+}
+
+// The environment a parameter default is checked in: the function's
+// bindings, then the call's, those the function's own generics hide
+// left out.
+fn param_default_env(mi: MatchInfo) -> i64 {
+    let sf = mi.sf;
+    let env = core::new_fun_val_env(sf);
+    core::spec_at(env).bindings = mi.bindings;
+    let hmark = core::Core::scratch().len;
+    let gens = core::Core::functions()[sf].generics;
+    for i in 0..core::len(gens) { core::Core::scratch().push(core::Core::generics()[core::at(gens, i)].name); }
+    var sp = mi.env;
+    while sp >= 0 {
+        let bindings = core::spec_at(sp).bindings;
+        for i in 0..core::len(bindings) {
+            let pid = core::at(bindings, i);
+            var hidden = false;
+            for k in hmark..core::Core::scratch().len {
+                if core::Core::scratch()[k] == core::Core::pairs()[pid].a { hidden = true; }
+            }
+            if !hidden { core::spec_at(env).bindings = core::push(core::spec_at(env).bindings, pid); }
+        }
+        for i in 0..core::len(bindings) { core::Core::scratch().push(core::Core::pairs()[core::at(bindings, i)].a); }
+        let fnvals = core::spec_at(sp).fn_vals;
+        for i in 0..core::len(fnvals) { core::Core::scratch().push(core::Core::pairs()[core::at(fnvals, i)].a); }
+        sp = core::spec_at(sp).lex_parent;
+    }
+    core::Core::trim(hmark);
+    return env;
+}
+
+// Runs F in a frame for the default of parameter `param` of mi's function.
+fn in_param_default<F>(c: i64, mi: MatchInfo, env: i64, param: i64) {
+    let sf = mi.sf;
+    each_default_in_place() { fr =>
+        if fr.defaultfn == sf && fr.defaultparam == param {
+            let pname = core::Core::params()[core::at(core::Core::functions()[sf].params, param)].name;
+            let qname = core::Core::functions()[sf].qname;
+            error(c, r12_m2("the default of parameter ", pname, " of ", qname, " leads to this call, which takes it again (§7.1)"));
+        }
+    };
+    let cur_real_spec = cur_real_frame().spec_;
+    let callline = core::Core::nodes()[c].line;
+    var fr = frame_new();
+    fr.spec_ = cur_real_spec;
+    fr.lexspec = env;
+    fr.isfunval = true;
+    fr.isdefault = true;
+    fr.scopebase = tc::Tc::scopes().len;
+    fr.varbase = tc::Tc::vars().len;
+    fr.callline = callline;
+    fr.bodyidx = tc::Tc::outerbodies().len;
+    fr.defaultfn = sf;
+    fr.defaultparam = param;
+    if core::Core::functions()[sf].is_nested {
+        let site = core::map_get(core::TAG_TC_DECLSITEOF, mi.env, sf);
+        if site >= 0 { fr.defaultsite = site; }
+    }
+    tc::Tc::frames().push(fr);
+    F();
+    tc::Tc::trim_frames(tc::Tc::frames().len - 1);
+}
+
+// Marks the call's node-path entry as discovering its arguments (or not).
+fn r12_set_discovering(c: i64, flag: bool) {
+    let np = tc::Tc::st().cur.nodepath;
+    let n = core::len(np);
+    if n > 0 {
+        let id = np.first + n - 1;
+        if tc::Tc::nodepath()[id].node == c { tc::Tc::nodepath()[id].discovering = flag; }
+    }
+}
+
+// Appends the defaults of the parameters the call leaves out to its
+// arguments (argnodes, argvals: the lists with the defaults inserted).
+fn add_param_defaults(c: i64, best: MatchInfo&, argnodes: core::List&, argvals: core::List&, receiver: bool, env: i64) {
+    let shift = if receiver { 1 } else { 0 };
+    let p_count = core::len(best.paramtypes);
+    let ci = core::Core::nodes()[c].call_info;
+    if ci >= 0 {
+        core::Core::callinfos()[ci].first_default = best.nwritten - shift;
+        core::Core::callinfos()[ci].n_defaults = p_count - best.nwritten;
+    }
+    r12_set_discovering(c, true);
+    var an = argnodes;
+    var avs = argvals;
+    for i in best.nwritten..p_count {
+        let sf = best.sf;
+        let p = core::Core::params()[core::at(core::Core::functions()[sf].params, i)];
+        let p_def = p.default_val;
+        let p_name = p.name;
+        let p_ty = p.ty;
+        let pt = core::at(best.paramtypes, i);
+        let d = clone::clone_node(p_def, -1);
+        match core::Core::nodes()[c].kind {
+            Call cc => { r12_set_call_args(c, core::insert(cc.args, i - shift, d)); },
+            _ => {},
+        }
+        an = core::insert(an, i, d);
+
+        var v = core::val_default();
+        in_param_default(c, best, env, i) {
+            let saved_argpath = tc::Tc::st().argpath;
+            tc::Tc::st().argpath = d;
+            v = check_v(d, -1);
+            tc::Tc::st().argpath = saved_argpath;
+            let d_line = core::Core::nodes()[d].line;
+            require_complete(v.ty, d_line);
+            var d_node = core::at(an, i);
+            ref_arg(d_node, v);
+            an = core::set_at(an, i, d_node);
+            core::Core::nodes()[core::at(an, i)].expr_type = v.ty;
+
+            var nobindings = core::empty();
+            var tier = 0;
+            tc::Tc::st().fitfail = 0;
+            var is_slice = false;
+            if p_ty >= 0 {
+                match core::Core::types()[p_ty].kind {
+                    Slice s => { is_slice = true; },
+                    _ => {},
+                }
+            }
+            if !is_slice { no_array_join(v); }
+            if unify_arg(pt, v, nobindings, tier) < 0 {
+                let pt_str = type_str(pt);
+                var v_str: i64 = 0;
+                if tc::Tc::st().fitfail == 0 {
+                    v_str = r12_m1("it is ", type_str(v.ty), "");
+                } else {
+                    v_str = tc::Tc::st().fitfail;
+                }
+                error(d, r12_m3("the default of parameter ", p_name, " cannot be passed as ", pt_str, ": ", v_str, ""));
+            }
+            d_node = core::at(an, i);
+            bind_branch_by_ref(d_node, v, pt, p_ty);
+            an = core::set_at(an, i, d_node);
+        };
+        match core::Core::nodes()[c].kind {
+            Call cc => { r12_set_call_args(c, core::set_at(cc.args, i - shift, core::at(an, i))); },
+            _ => {},
+        }
+        core::Core::vals().push(v);
+        avs = core::insert(avs, i, core::Core::vals().len - 1);
+    }
+    argnodes = an;
+    argvals = avs;
+    r12_set_discovering(c, false);
+}

@@ -1,0 +1,217 @@
+// generate-fuzzers (demand/fuzzgen.honk): the files of the fuzz program.
+namespace fuzzgen;
+import syntax.ast;
+import syntax.lexer;
+
+// Line m of rel, the import path of module m.
+fn rel_line(rel: const u8[:], m: i64) -> const u8[:] {
+    var line = 0;
+    var start = 0;
+    for i in 0..rel.len {
+        if rel[i] == '\n' {
+            if line == m { return rel[start..i]; }
+            line++;
+            start = i + 1;
+        }
+    }
+    if line == m { return rel[start..]; }
+    return "";
+}
+
+
+// Whether type ty is an array or slice of bytes.
+fn is_bytes(a: ast::Ast&, ty: i64) -> bool {
+    match a.types[ty].t {
+        Slice s => { return is_u8(a, s.elem); },
+        Array arr => { return is_u8(a, arr.elem); },
+        Refined r => { return is_bytes(a, r.base); },
+        _ => { return false; },
+    }
+}
+fn is_u8(a: ast::Ast&, ty: i64) -> bool {
+    match a.types[ty].t {
+        Prim p => { return p.kind == tok::Kind.TU8; },
+        _ => { return false; },
+    }
+}
+
+// The plain fn named name in namespace ns, or -1.
+fn fn_named(a: ast::Ast&, src: const u8[:], ns: const u8[:], name: const u8[:]) -> i64 {
+    for m in 0..a.modules.len {
+        if ns_text(a, src, m) == ns {
+            let md = a.modules[m];
+            for i in 0..md.decls.n {
+                let d = ast::at(a, md.decls, i);
+                match a.decls[d].d {
+                    Fn f => { if f.f.kind == ast::FnKind.Plain && f.f.body >= 0 && last_name(a, src, f.f.name) == name { return d; } },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+// Appends `g<first>, g<first+1>, ...` for n values.
+fn arg_list(out: u8[>..]&, first: i64, n: i64) {
+    for i in 0..n {
+        if i > 0 { out.append(", "); }
+        format(out, f"g{first + i}");
+    }
+}
+
+// Appends obligation j's fuzzer to fz; false (fz then partial) if its
+// inputs cannot be generated.
+fn emit_fuzzer(a: ast::Ast&, src: const u8[:], ob: Obligation, j: i64, ns: const u8[:], fz: u8[>..]&) -> bool {
+    let f = claim_fn(a, ob);
+    let params = params_text(a, src, ob.claim);
+    var nm: u8[>..] = [];
+    name(a, src, ob, nm);
+    let q = if ns.len > 0 { f"{ns}::" } else { f"" };
+    format(fz, f"\n// {nm}\nfn {q}fz_body_{j}({params}) -> bool ");
+    if is_block(a, f.body) { fz.append(node_text(a, src, f.body)); } else { fz.append("{ "); fz.append(node_text(a, src, f.body)); fz.append(" }"); }
+    format(fz, f"\n\nfn {q}fz_req_{j}({params}) -> bool {{\n");
+    for i in 0..f.contracts.n {
+        let c = a.contracts[ast::at(a, f.contracts, i)];
+        if c.kind == ast::ContractKind.Requires { format(fz, f"    if !({node_text(a, src, c.expr)}) {{ return false; }}\n"); }
+    }
+    for i in 0..f.params.n {
+        let p = a.params[ast::at(a, f.params, i)];
+        match a.types[p.ty].t {
+            Refined r => { format(fz, f"    {{ let it = {ast::text(a, src, p.name)}; if !({node_text(a, src, r.pred)}) {{ return false; }} }}\n"); },
+            _ => {},
+        }
+    }
+    format(fz, f"    return true;\n}}\n\nfn {q}fz_run_{j}(r: fuzzrt::Rng&, samples: i64) -> bool {{\n");
+    fz.append("    var valid = 0;\n    var why: u8[>..] = [];\n    for s in 0..samples {\n");
+    var next = f.params.n;
+    if ob.gen >= 0 {
+        let g = fn_named(a, src, ns, ast::text(a, src, ob.gen));
+        guard g >= 0 else { return false; }
+        match a.decls[g].d {
+            Fn gf => {
+                let first = next;
+                for i in 0..gf.f.params.n {
+                    let p = a.params[ast::at(a, gf.f.params, i)];
+                    let id = next;
+                    next++;
+                    guard gen_value(a, src, ns, p.ty, id, next, fz) else { return false; }
+                }
+                fz.append("        let ");
+                arg_list(fz, 0, f.params.n);
+                format(fz, f" = {ast::text(a, src, ob.gen)}(");
+                arg_list(fz, first, gf.f.params.n);
+                fz.append(");\n");
+            },
+            _ => { return false; },
+        }
+    } else {
+        for i in 0..f.params.n {
+            let p = a.params[ast::at(a, f.params, i)];
+            guard gen_value(a, src, ns, p.ty, i, next, fz) else { return false; }
+        }
+    }
+    var args: u8[>..] = [];
+    arg_list(args, 0, f.params.n);
+    format(fz, f"        let req = fz_catch(why) {{ fz_req_{j}({args}) }};\n");
+    fz.append("        if !req { why.clear(); continue; }\n        valid++;\n");
+    format(fz, f"        let ok = fz_catch(why) {{ fz_body_{j}({args}) }};\n");
+    fz.append("        if !ok {\n            var shown: u8[>..] = [];\n");
+    format(fz, f"            format(shown, f\"{nm}: FAIL at sample {{s}}\");\n");
+    fz.append("            if why.len > 0 { shown.append(\": aborted: \"); shown.append(why); }\n            print(shown);\n");
+    for i in 0..f.params.n {
+        let p = a.params[ast::at(a, f.params, i)];
+        format(fz, f"            shown.clear();\n            shown.append(\"  {ast::text(a, src, p.name)} = \");\n");
+        if is_bytes(a, p.ty) { format(fz, f"            fuzzrt::show_bytes(shown, g{i});\n"); } else { format(fz, f"            format(shown, g{i});\n"); }
+        fz.append("            print(shown);\n");
+    }
+    format(fz, f"            return false;\n        }}\n    }}\n    return fuzzrt::report(\"{nm}\", samples, valid);\n}}\n");
+    return true;
+}
+
+// Appends the spec fns with bodies of namespace ns's modules as plain fns.
+fn emit_specs(a: ast::Ast&, src: const u8[:], ns: const u8[:], text: u8[>..]&) -> i64 {
+    var n = 0;
+    for m in 0..a.modules.len {
+        if ns_text(a, src, m) == ns {
+            let md = a.modules[m];
+            for i in 0..md.decls.n {
+                let d = ast::at(a, md.decls, i);
+                match a.decls[d].d {
+                    Fn f => {
+                        if f.f.kind == ast::FnKind.Spec && f.f.body >= 0 {
+                            var t = tok_at(a, a.decls[d].pos);
+                            while t >= 0 && t < a.toks.len && a.toks[t].kind != tok::Kind.Fn { t++; }
+                            if t >= 0 && t + 1 < a.toks.len {
+                                // `fn ns::name...`, unless the source qualifies it already.
+                                text.append("\nfn ");
+                                if ns.len > 0 && a.toks[t + 2].kind != tok::Kind.ColonColon { format(text, f"{ns}::"); }
+                                text.append(src[a.toks[t + 1].pos..a.nodes[f.f.body].end]);
+                                text.append("\n");
+                                n++;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return n;
+}
+
+fn add_file(files: u8[>..]&, path: const u8[:], text: const u8[:]) {
+    files.append(path);
+    files.push(0);
+    files.append(text);
+    files.push(0);
+}
+
+fn emit(a: ast::Ast&, src: const u8[:], obs: const Obligation[:], out: const u8[:], rel: const u8[:], files: u8[>..]&, skipped: i64[>..]&) -> i64 {
+    var text: u8[>..] = [];
+    text.append("// Generated by honkc generate-fuzzers. Run with a fuzzer's name or `all`,\n// then a sample count and a seed if wanted; `list` names the fuzzers.\n");
+    text.append("// Each namespace's declarations are written `fn ns::f`, so their names\n// resolve in that namespace (language §11.1).\nimport os;\n");
+    for k in 0..a.modules.len {
+        let r = rel_line(rel, k);
+        if r.len > 0 { format(text, f"import {r};\n"); }
+    }
+    text.append("\n");
+    text.append(runtime_text());
+    var count = 0;
+    var listing: u8[>..] = [];
+    var dispatch: u8[>..] = [];
+    for m in 0..a.modules.len {
+        let ns = ns_text(a, src, m);
+        var seen = false;
+        for k in 0..m { if ns_text(a, src, k) == ns { seen = true; } }
+        if !seen {
+            emit_specs(a, src, ns, text);
+            for j in 0..obs.len {
+                if obs[j].claim >= 0 && ns_text(a, src, obs[j].module) == ns {
+                    var fz: u8[>..] = [];
+                    var nm: u8[>..] = [];
+                    name(a, src, obs[j], nm);
+                    if emit_fuzzer(a, src, obs[j], j, ns, fz) {
+                        text.append(fz);
+                        count++;
+                        format(listing, f"        print(\"{nm}\");\n");
+                        let q = if ns.len > 0 { f"{ns}::" } else { f"" };
+                        format(dispatch, f"    if all || which == \"{nm}\" {{ r.s = seed as u64; ran++; if !{q}fz_run_{j}(r, samples) {{ failed++; }} }}\n");
+                    } else {
+                        skipped.push(j);
+                    }
+                }
+            }
+        }
+    }
+    text.append("\nprogram main(args: const u8[:][:]) -> i64 / { Os, Foreign } {\n    if args.len < 2 || args[1] == \"list\" {\n");
+    text.append(listing);
+    text.append("        return 0;\n    }\n    let which = args[1];\n    let all = which == \"all\";\n");
+    text.append("    let samples = if args.len > 2 { fuzzrt::int_arg(args[2], 1000) } else { 1000 };\n");
+    text.append("    let seed = if args.len > 3 { fuzzrt::int_arg(args[3], 1) } else { 1 };\n");
+    text.append("    var r = fuzzrt::Rng { s: 0 };\n    var ran = 0;\n    var failed = 0;\n");
+    text.append(dispatch);
+    text.append("    if ran == 0 { print(f\"no fuzzer named {which}; `list` names them\"); return 2; }\n    if failed > 0 { return 1; }\n    return 0;\n}\n");
+    add_file(files, out, text);
+    return count;
+}

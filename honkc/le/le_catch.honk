@@ -1,0 +1,245 @@
+// `with Abort` and `with Check` (honk0 lower_effects/catch.rs; effects
+// §3.3) as catch regions. A failed check or an abort anywhere under the
+// region longjmps to the frame the region pushed (runtime catch.rs), so
+//
+//     with Abort { effect abort(msg) { B } } { R }
+//
+// becomes
+//
+//     { fn __region_N() { R }  fn __abort_N(msg: const u8[:]) { B }
+//       let d = platform::catch_depth(); defer platform::catch_end(d);
+//       if platform::catch_abort() { __region_N() }
+//       else { var m: u8[>..] = []; platform::caught_msg(m); __abort_N(m) } }
+//
+// `unwind e` returns `e` from the member's function, which is the region's
+// value. `Abort::abort(msg)` is the `abort` builtin.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import .le_state;
+import .le_handlers;
+import .le_exits;
+
+// Check's members in the runtime's order (GS_FAIL_KIND).
+fn check_name(i: i64) -> const u8[:] {
+    if i == 0 { return "index"; }
+    if i == 1 { return "range"; }
+    if i == 2 { return "capacity"; }
+    if i == 3 { return "overflow"; }
+    if i == 4 { return "divide"; }
+    if i == 5 { return "convert"; }
+    if i == 6 { return "stack"; }
+    return "contract";
+}
+
+// Their parameters (all `i64` but `contract`'s message).
+fn check_arity(i: i64) -> i64 {
+    if i == 0 { return 2; }
+    if i == 1 { return 3; }
+    if i == 2 { return 2; }
+    if i == 5 { return 1; }
+    if i == 7 { return 1; }
+    return 0;
+}
+
+fn cident(name: const u8[:], ns: const u8[:], line: core::Line) -> i64 {
+    return ident_node(core::intern(name), core::intern(ns), line);
+}
+
+fn ccall(name: const u8[:], ns: const u8[:], args: core::List, line: core::Line) -> i64 {
+    return call_node(cident(name, ns, line), args, line);
+}
+
+fn sident(name: i64, line: core::Line) -> i64 { return ident_node(name, 0, line); }
+
+fn scall(name: i64, args: core::List, line: core::Line) -> i64 {
+    return call_node(sident(name, line), args, line);
+}
+
+fn int_node(val: i64, line: core::Line) -> i64 {
+    return mk(core::NodeKind.IntLit { val: val, attr: 0, is_uns: false }, line);
+}
+
+// A nested function `name` of `owner`, and its declaration node.
+fn func_decl(name: i64, params: core::List, body: i64, owner: i64, line: core::Line) -> i64 {
+    var sf = new_function(name, params, core::empty(), body, true, line);
+    sf.outer = owner;
+    let f = push_function(sf);
+    return mk(core::NodeKind.FnDecl { v: f }, line);
+}
+
+fn i64_type(line: core::Line) -> i64 {
+    return core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.I64 }, line);
+}
+
+fn text_type(line: core::Line) -> i64 {
+    let u8t = core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U8 }, line);
+    let t = core::new_type(core::TypeKind.Slice { sub: u8t }, line);
+    core::Core::types()[t].cq = true;
+    return t;
+}
+
+// `var m: u8[>..] = []; platform::caught_msg(m);` pushed on scratch, and `m`.
+fn caught_msg(k: i64, line: core::Line) -> i64 {
+    let name = core::intern(f"__caught_{k}");
+    let lit = mk(core::NodeKind.ArrayLit { elems: core::empty(), fill_val: -1, fill_count: -1, cap_expr: -1 }, line);
+    let u8t = core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U8 }, line);
+    let ty = core::new_type(core::TypeKind.Array {
+        akind: core::ArrayKind.Grow, sub: u8t, size_expr: -1, len_storage: core::IntStorage.I64, has_len: false, size: -1,
+    }, line);
+    let d = decl_node(name, true, ty, lit, line);
+    let m = sident(name, line);
+    let c = ccall("caught_msg", "platform", core::one(m), line);
+    core::Core::scratch().push(d);
+    core::Core::scratch().push(c);
+    return sident(name, line);
+}
+
+// Whether `n` is a `with Abort` or `with Check` (with inline members).
+fn is_catch(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        WithExpr w => { return w.is_inline && (is(w.handler_name, "Abort") || is(w.handler_name, "Check")); },
+        _ => { return false; },
+    }
+}
+
+// Lowers every `with Abort` / `with Check` region and `Abort::abort` call.
+fn lower_catches() {
+    let n0 = core::Core::nodes().len;
+    for i in 0..n0 { le::Le::owners().push(-1); }
+    for f in 0..core::Core::functions().len {
+        let b = core::Core::functions()[f].body;
+        if b >= 0 { mark_owner(b, f); }
+    }
+    var next = 0;
+    for n in 0..n0 {
+        let own = le::Le::owners()[n];
+        match core::Core::nodes()[n].kind {
+            Call c => {
+                match core::Core::nodes()[c.callee].kind {
+                    Ident id => {
+                        let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+                        if is(leaf, "abort") && is(q_ns, "Abort") {
+                            core::Core::nodes()[c.callee].kind = core::NodeKind.Ident { name: core::intern("abort"), ns: 0 };
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if is_catch(n) {
+            next++;
+            lower_one(n, own, next);
+        }
+    }
+}
+
+fn mark_owner(n: i64, f: i64) {
+    if n < le::Le::owners().len { le::Le::owners()[n] = f; }
+    match core::Core::nodes()[n].kind {
+        FnDecl d => { return; },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { mark_owner(core::at(kids, i), f); }
+}
+
+fn lower_one(n: i64, owner: i64, k: i64) {
+    match core::Core::nodes()[n].kind {
+        WithExpr w => {
+            let line = core::Core::nodes()[n].line;
+            let check = is(w.handler_name, "Check");
+            let mark = core::Core::scratch().len;
+            let region = core::intern(f"__region_c{k}");
+            core::Core::scratch().push(func_decl(region, core::empty(), w.body, owner, line));
+            for mi in 0..core::len(w.inline_members) {
+                let m = core::Core::hmembers()[core::at(w.inline_members, mi)];
+                let name = core::intern(f"__catch{k}_{core::text(m.name)}");
+                let pm = core::Core::scratch().len;
+                for i in 0..core::len(m.params) {
+                    let src = core::Core::params()[core::at(m.params, i)];
+                    core::Core::params().push(src);
+                    core::Core::scratch().push(core::Core::params().len - 1);
+                }
+                let params = core::close(pm);
+                for i in 0..core::len(params) {
+                    let pid = core::at(params, i);
+                    if core::Core::params()[pid].ty < 0 {
+                        let is_text = !check || (is(m.name, "contract") && i == 0);
+                        if is_text {
+                            core::Core::params()[pid].ty = text_type(line);
+                        } else {
+                            core::Core::params()[pid].ty = i64_type(line);
+                        }
+                    }
+                }
+                let mb = clone::clone_tree(m.body);
+                rewrite_exits(mb, 0);
+                core::Core::scratch().push(func_decl(name, params, mb, owner, line));
+            }
+            let depth = core::intern(f"__catch_depth_{k}");
+            let dcall = ccall("catch_depth", "platform", core::empty(), line);
+            core::Core::scratch().push(decl_node(depth, false, -1, dcall, line));
+            let dref = sident(depth, line);
+            let endc = ccall("catch_end", "platform", core::one(dref), line);
+            let endb = block_node(core::one(endc), -1, line);
+            core::Core::scratch().push(mk(core::NodeKind.Defer { v: endb }, line));
+            var cond = -1;
+            if check {
+                cond = ccall("catch_check", "platform", core::empty(), line);
+            } else {
+                cond = ccall("catch_abort", "platform", core::empty(), line);
+            }
+            let rcall = scall(region, core::empty(), line);
+            let then_b = block_node(core::empty(), rcall, line);
+            var else_b = -1;
+            if check {
+                else_b = check_dispatch(k, line);
+            } else {
+                let em = core::Core::scratch().len;
+                let msg = caught_msg(k, line);
+                // (A `with Abort` implements its one member, §3.1.)
+                let tail = scall(core::intern(f"__catch{k}_abort"), core::one(msg), line);
+                let es = core::close(em);
+                else_b = block_node(es, tail, line);
+            }
+            let iff = mk(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: else_b }, line);
+            let stmts = core::close(mark);
+            core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: iff, broken_at: -1 };
+        },
+        _ => {},
+    }
+}
+
+// `if kind == 1 { __catchK_index(arg0, arg1) } else if ...`: each member,
+// by the runtime's kind number (a handler for Check implements them all).
+fn check_dispatch(k: i64, line: core::Line) -> i64 {
+    let mark = core::Core::scratch().len;
+    let m = caught_msg(k, line);
+    var chain = ccall("abort", "", core::one(m), line);
+    var i = 7;
+    while i >= 0 {
+        let am = core::Core::scratch().len;
+        if i == 7 {
+            core::Core::scratch().push(sident(core::intern(f"__caught_{k}"), line));
+        } else {
+            for a in 0..check_arity(i) {
+                let ai = int_node(a, line);
+                core::Core::scratch().push(ccall("caught_arg", "platform", core::one(ai), line));
+            }
+        }
+        let args = core::close(am);
+        let call = scall(core::intern(f"__catch{k}_{check_name(i)}"), args, line);
+        let kc = ccall("caught_kind", "platform", core::empty(), line);
+        let kv = int_node(i + 1, line);
+        let cond = mk(core::NodeKind.Binary { op: core::TType.Eq, lhs: kc, rhs: kv }, line);
+        let then_b = block_node(core::empty(), call, line);
+        let else_b = block_node(core::empty(), chain, line);
+        chain = mk(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: else_b }, line);
+        i--;
+    }
+    let stmts = core::close(mark);
+    return block_node(stmts, chain, line);
+}

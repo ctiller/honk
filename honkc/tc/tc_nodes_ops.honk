@@ -1,0 +1,398 @@
+// Checking operators and the statement forms that are not values (honk0
+// typecheck/nodes_ops.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import core.builtins;
+
+fn check_unary(n: i64) -> core::Val {
+    core::Core::nodes()[n].lit_float = false;
+    core::Core::nodes()[n].flex_int = false;
+    forget_cast_alt(n);
+    let op, child = nun_parts(n);
+    if op == core::TType.BitAnd { return check_ref_of(n); }
+    let v = operand(child);
+    if op == core::TType.Not {
+        let t = load_type(v.ty);
+        // `!` requires bool (§6.1); an optional is narrowed by `== null`.
+        var is_bool = false;
+        match core::Core::types()[t].kind {
+            PrimBool => { is_bool = true; },
+            _ => {},
+        }
+        if !is_bool {
+            error(n, core::intern(f"! requires bool, got {core::text(type_str(t))}"));
+        }
+        return val_typed(core::Core::sc().bool_type);
+    }
+    let t = load_type(v.ty);
+    if core::is_opaque(core::Core::types()[t]) { return val_typed(t); }
+    let r = numeric_unary(n, v, false);
+    judge_unary_cast(n, child, r);
+    return r;
+}
+
+fn check_binary(n: i64) -> core::Val {
+    core::Core::nodes()[n].lit_float = false;
+    core::Core::nodes()[n].flex_int = false;
+    forget_cast_alt(n);
+    let op, lhs, rhs = nbin_parts(n);
+    if op == core::TType.DotEq || op == core::TType.DotNeq { return check_ref_identity(n); }
+    if op == core::TType.AndAnd || op == core::TType.OrOr { return check_logical(n); }
+    var lv = operand(lhs);
+    var rv = operand(rhs);
+    return check_binary_result(n, lv, rv);
+}
+
+fn check_dot(n: i64) -> core::Val {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    var obj = -1;
+    var name: i64 = 0;
+    var incomplete = false;
+    match core::Core::nodes()[n].kind {
+        Dot x => { obj = x.obj; name = x.name; incomplete = x.incomplete; },
+        _ => {},
+    }
+    if incomplete { incomplete_dot(n); }
+    match core::Core::nodes()[obj].kind {
+        Ident x => {
+            if core::Core::nodes()[obj].expansion_error == 0 {
+                var fb: i64 = -1;
+                if lookup_var(x.name, x.ns, -1) < 0 && lookup_type_param(x.name, fb) < 0 && fb < 0 {
+                    let en = core::lookup_enum(x.name, x.ns);
+                    if en >= 0 {
+                        tc::Tc::st().curdst = saved_dst;
+                        return check_variant_const(n, en);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    var ov = check_v(obj, -1);
+    if is_untyped_empty_array(ov.ty) {
+        let suffix = core::concat(core::intern("."), core::text(name));
+        no_untyped_empty_array(ov, obj, core::text(suffix));
+    }
+    core::Core::nodes()[obj].expr_type = ov.ty;
+    var t = ov.ty;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if r.optional {
+                error(n, core::intern("optional value must be narrowed (if/guard/assert) before use"));
+            }
+            t = r.sub;
+            core::val_clear_reads(ov);
+            ov.prov.reached = load_type(t);
+        },
+        _ => {},
+    }
+    let accessor_owner = core::Core::nodes()[n].accessor_owner;
+    check_accessor_owner(n, accessor_owner, t, -1, core::line_default());
+
+    let bi = core::lookup_builtin(name);
+    if bi >= 0 {
+        let bd = core::builtin_def(bi);
+        if (bd.flags & core::BF_PROPERTY) != 0 {
+            if (core::recv_kind_of(core::Core::types()[t]) & bd.recv) != 0 {
+                core::Core::nodes()[n].member = core::kind_index(bd.kind);
+                var v = val_typed(int_type_of(core::IntStorage.I64));
+                v.nonneg = true;
+                tc::Tc::st().curdst = saved_dst;
+                return v;
+            }
+            if is_array_type(t) || is_slice_t(t) {
+                error(n, core::intern(f".{core::text(name)} is not available on {core::text(type_str(t))}"));
+            }
+        }
+    }
+    var lv = lval_default();
+    lv.ty = t;
+    lv.prov = ov.prov;
+    lv.intemp = temp_contents(ov, lv.contents);
+    resolve_member_lvalue(lv, n);
+    if lv.intemp { no_rel_ref_temp_read(obj, t, lv.ty); }
+    let res = container_read(lv);
+    tc::Tc::st().curdst = saved_dst;
+    return res;
+}
+
+fn check_index(n: i64) -> core::Val {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let lv = check_lvalue(n);
+    let res = container_read(lv);
+    tc::Tc::st().curdst = saved_dst;
+    return res;
+}
+
+fn check_slice_expr(n: i64) -> core::Val {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    var obj = -1;
+    var lo = -1;
+    var hi = -1;
+    match core::Core::nodes()[n].kind {
+        SliceExpr x => { obj = x.obj; lo = x.lo; hi = x.hi; },
+        _ => {},
+    }
+    let cmp_view = core::Core::nodes()[n].cmp_view;
+    var lv = lvalue_base(obj, cmp_view);
+    deref_lvalue(lv, obj);
+    slice_provenance(lv, obj);
+    let lv_ty = lv.ty;
+    var elem = -1;
+    match core::Core::types()[lv_ty].kind {
+        Slice s => {
+            if class_of(s.sub) != core::SizeClass.Fixed && (lo >= 0 || hi >= 0) {
+                error(n, core::intern("slices of variable-size elements can only be re-sliced whole ([..])"));
+            }
+            elem = s.sub;
+        },
+        Array a => {
+            if class_of(a.sub) != core::SizeClass.Fixed && (lo >= 0 || hi >= 0) {
+                error(n, core::intern("arrays of variable-size elements can only be sliced whole ([..])"));
+            }
+            elem = a.sub;
+        },
+        _ => {
+            error(n, core::intern(f"cannot slice a value of type {core::text(type_str(lv_ty))}"));
+        },
+    }
+    if lv.intemp && !cmp_view { no_rel_ref_temp_read(obj, lv_ty, elem); }
+    if lo >= 0 { check_int_any(lo); }
+    if hi >= 0 { check_int_any(hi); }
+    let line = core::Core::nodes()[n].line;
+    var v = core::val_default();
+    let slice_t = core::slice_of(elem, line);
+    v.prov = lv.prov;
+    v.prov.reusable = 0;
+    if core::Core::types()[lv_ty].cq { v.prov.writable = false; }
+    core::Core::types()[slice_t].cq = !v.prov.writable;
+    v.ty = slice_t;
+    tc::Tc::st().curdst = saved_dst;
+    return v;
+}
+
+fn check_as_cast(n: i64) -> core::Val {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    var child = -1;
+    var ty = -1;
+    var unchecked = false;
+    match core::Core::nodes()[n].kind {
+        AsCast x => { child = x.expr; ty = x.ty; unchecked = x.unchecked; },
+        _ => {},
+    }
+    if core::Core::nodes()[n].implicit {
+        let res = operand(child);
+        tc::Tc::st().curdst = saved_dst;
+        return res;
+    }
+    forget_cast_alt(n);
+    let raw = check_v(child, -1);
+    let cv = decay_ref(raw);
+    core::Core::nodes()[child].expr_type = cv.ty;
+    let st = load_type(cv.ty);
+    if core::is_opaque(core::Core::types()[st]) {
+        let subst_t = subst(ty);
+        core::Core::nodes()[n].to_type = subst_t;
+        let ov = val_typed(subst_t);
+        tc::Tc::st().curdst = saved_dst;
+        return ov;
+    }
+    let src_storage, is_int_src = int_storage_of(st);
+    let is_flt_src = is_prim_float(st);
+    if !is_int_src && !is_flt_src {
+        error(n, core::intern(f"as requires a numeric source, got {core::text(type_str(st))}"));
+    }
+    let tt = subst(ty);
+    if core::is_opaque(core::Core::types()[tt]) {
+        core::Core::nodes()[n].to_type = tt;
+        let ov = val_typed(tt);
+        tc::Tc::st().curdst = saved_dst;
+        return ov;
+    }
+    let ds, is_int_dest = int_storage_of(tt);
+    if is_int_dest && ds == core::IntStorage.Varint {
+        error(n, core::intern("cannot cast to varint (varints are written at construction only)"));
+    }
+    let is_flt_dest = is_prim_float(tt);
+    if !is_int_dest && !is_flt_dest {
+        error(n, core::intern(f"as can only convert between numeric types, not to {core::text(type_str(tt))}"));
+    }
+    let v = val_typed(tt);
+    core::Core::nodes()[n].to_type = tt;
+    if core::Core::types()[tt].ix >= 0 {
+        if unchecked {
+            error(n, core::intern(f"as! cannot make a {core::text(type_str(tt))}: only the checked `as` converts into an index type (§3.11)"));
+        }
+        if !is_int_src {
+            error(n, core::intern(f"only an integer converts to {core::text(type_str(tt))}, not {core::text(type_str(st))} (§3.11)"));
+        }
+        tc::Tc::st().curdst = saved_dst;
+        return v;
+    }
+    note_cast(n, raw, cv, v);
+    tc::Tc::st().curdst = saved_dst;
+    return v;
+}
+
+fn check_block(n: i64, expected: i64) -> core::Val {
+    let onjoin = tc::Tc::st().joinpath == n;
+    let v = check_block_val(n, expected, true);
+    let v_copy = if onjoin { v } else { temp_copy(v) };
+    return void_if_bottom(v_copy);
+}
+
+fn check_if_expr(n: i64, expected: i64) -> core::Val {
+    let v = check_join(n, expected) { e => check_if(n, e, true) };
+    return void_if_bottom(v);
+}
+
+fn check_match_expr(n: i64, expected: i64) -> core::Val {
+    let v = check_join(n, expected) { e => check_match(n, e, true) };
+    return void_if_bottom(v);
+}
+
+fn check_early_block_node(n: i64, expected: i64) -> core::Val {
+    let v = check_join(n, expected) { e => check_early_block(n, e, true) };
+    return void_if_bottom(v);
+}
+
+fn check_while_node(n: i64) -> core::Val {
+    check_while(n);
+    return void_val();
+}
+
+fn check_loop_expr(n: i64, expected: i64) -> core::Val {
+    let v = check_join(n, expected) { e => check_loop(n, e, true) };
+    return void_if_bottom(v);
+}
+
+fn check_for_loop_node(n: i64) -> core::Val {
+    check_for(n);
+    return void_val();
+}
+
+fn check_return_node(n: i64) -> core::Val {
+    check_return(n);
+    return void_val();
+}
+
+fn check_break_node(n: i64) -> core::Val {
+    check_break(n);
+    return void_val();
+}
+
+fn check_continue_node(n: i64) -> core::Val {
+    check_continue(n);
+    return void_val();
+}
+
+fn check_defer_node(n: i64) -> core::Val {
+    check_defer(n);
+    return void_val();
+}
+
+fn check_range_expr(n: i64) -> core::Val {
+    error(n, core::intern("range expressions are only valid in for headers"));
+    return core::val_default();
+}
+
+fn check_const_for(n: i64) -> core::Val {
+    error(n, core::intern("const for is only valid in statement or constructor initializer lists"));
+    return core::val_default();
+}
+
+fn check_fun_val(n: i64) -> core::Val {
+    error(n, core::intern("function values can only be passed to calls (§7.6)"));
+    return core::val_default();
+}
+
+fn check_var_decl_node(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_assign_node(n: i64) -> core::Val {
+    error(n, core::intern("an assignment is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_inc_dec_node(n: i64) -> core::Val {
+    error(n, core::intern("an increment is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_fn_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_struct_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_enum_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_alias_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_effect_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_handler_decl(n: i64) -> core::Val {
+    error(n, core::intern("a declaration is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_inline_block(n: i64) -> core::Val {
+    error(n, core::intern("internal: optimizer node reached the typechecker"));
+    return core::val_default();
+}
+
+fn check_proof_by(n: i64) -> core::Val {
+    error(n, core::intern("a proof statement is not a value"));
+    return core::val_default();
+}
+
+fn check_assert_stmt(n: i64) -> core::Val {
+    error(n, core::intern("an assert is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_contract_stmt(n: i64) -> core::Val {
+    error(n, core::intern("a contract is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_calc_stmt(n: i64) -> core::Val {
+    error(n, core::intern("a calculation block is a statement, not a value"));
+    return core::val_default();
+}
+
+fn check_reveal_stmt(n: i64) -> core::Val {
+    error(n, core::intern("a reveal statement is not a value"));
+    return core::val_default();
+}
+
+fn check_with_expr(n: i64) -> core::Val {
+    error(n, core::intern("with is a statement, not a value"));
+    return core::val_default();
+}

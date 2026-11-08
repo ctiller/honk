@@ -1,0 +1,341 @@
+// Port of honk0 crates/honk0/src/optimize/reassoc.rs: reassociating a chain
+// of calls to a min/max-shaped function so that operands independent of the
+// loop's carried variables are combined first. carried_vars is the sets
+// TAG_OPT_CARRIED (key (loop, var)) and TAG_OPT_CARRIED_DONE (key loop).
+namespace opt;
+import core.core;
+import demand.core;
+import .opt;
+import demand.opt;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import front.clone_walk;
+import core.core_ast;
+import core.core_ast_ir;
+import core.core_ast_nodes;
+import .opt_state;
+import .opt_mod;
+
+// Optimizer::root_var: the variable a path starts at, or -1.
+fn root_var(n0: i64) -> i64 {
+    var n = n0;
+    while true {
+        let node = core::Core::nodes()[n];
+        match node.kind {
+            Ident i => { return node.vdef; },
+            Index x => { n = x.obj; },
+            Dot d => {
+                if core::node_is_field(node) { n = d.obj; } else { return -1; }
+            },
+            SliceExpr s => { n = s.obj; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+
+// Optimizer::reads: whether n reads a variable carried by loop_node.
+fn reads(n: i64, loop_node: i64) -> bool {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Ident i => {
+            if node.vdef >= 0 && core::map_has(core::TAG_OPT_CARRIED, loop_node, node.vdef) { return true; }
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::run_children(n) { ch => {
+        if !found && reads(ch, loop_node) { found = true; }
+    } };
+    return found;
+}
+
+// Optimizer::returned: the variable n (or the one value it returns) names, or -1.
+fn returned(n0: i64) -> i64 {
+    var n = n0;
+    match core::Core::nodes()[n].kind {
+        Return r => { if core::len(r.vals) == 1 { n = core::at(r.vals, 0); } },
+        _ => {},
+    }
+    match core::Core::nodes()[n].kind {
+        Ident i => { return core::Core::nodes()[n].vdef; },
+        _ => { return -1; },
+    }
+}
+
+fn min_max_shaped(k_spec: i64) -> bool {
+    let spec = core::spec_at(k_spec);
+    let body_id = spec.body;
+    if body_id < 0 { return false; }
+    if core::len(spec.params) != 2 || core::len(spec.rets) != 1 { return false; }
+    let t = core::Core::vardefs()[core::at(spec.params, 0)].ty;
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => {},
+        _ => { return false; },
+    }
+    let p1_ty = core::Core::vardefs()[core::at(spec.params, 1)].ty;
+    let ret_ty = core::at(spec.rets, 0);
+    if !same_type(t, p1_ty) || !same_type(t, ret_ty) { return false; }
+    var stmts = core::empty();
+    var tail = -1;
+    match core::Core::nodes()[body_id].kind {
+        Block b => { stmts = b.stmts; tail = b.tail; },
+        _ => { return false; },
+    }
+    var last = -1;
+    if core::len(stmts) == 2 && tail < 0 {
+        last = core::at(stmts, 1);
+    } else if core::len(stmts) == 1 && tail >= 0 {
+        last = tail;
+    } else {
+        return false;
+    }
+    let ife_node = core::at(stmts, 0);
+    var ife_cond = -1;
+    var ife_then = -1;
+    var ife_else = -1;
+    match core::Core::nodes()[ife_node].kind {
+        IfExpr f => { ife_cond = f.cond; ife_then = f.then_b; ife_else = f.else_b; },
+        _ => { return false; },
+    }
+    if ife_else >= 0 { return false; }
+    var then_stmts = core::empty();
+    var then_tail = -1;
+    match core::Core::nodes()[ife_then].kind {
+        Block b => { then_stmts = b.stmts; then_tail = b.tail; },
+        _ => { return false; },
+    }
+    if core::len(then_stmts) != 1 || then_tail >= 0 { return false; }
+    let ife_ret = core::at(then_stmts, 0);
+    match core::Core::nodes()[ife_ret].kind {
+        Return r => {},
+        _ => { return false; },
+    }
+    var cmp_lhs = -1;
+    var cmp_rhs = -1;
+    match core::Core::nodes()[ife_cond].kind {
+        Binary b => {
+            if b.op != core::TType.Lt { return false; }
+            cmp_lhs = b.lhs;
+            cmp_rhs = b.rhs;
+        },
+        _ => { return false; },
+    }
+    let x = returned(cmp_lhs);
+    let y = returned(cmp_rhs);
+    let p = core::at(spec.params, 0);
+    let q = core::at(spec.params, 1);
+    if !((x == p && y == q) || (x == q && y == p)) { return false; }
+    let taken = returned(ife_ret);
+    let other = returned(last);
+    return (taken == x && other == y) || (taken == y && other == x);
+}
+
+// Optimizer::link: n is a two-argument direct call of k_spec.
+fn link(n: i64, k_spec: i64) -> bool {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Call c => {
+            if node.call_info < 0 { return false; }
+            let info = core::Core::callinfos()[node.call_info];
+            if info.spec_ == k_spec && info.builtin < 0 && core::len(info.dispatch) == 0 && info.fv_body < 0 && core::len(c.args) == 2 {
+                match core::Core::nodes()[c.callee].kind {
+                    Ident i => { return true; },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// ensure_carried's walk: written variables go on the Opt scratch, local ones
+// into TAG_OPT_LOCAL.
+fn carried_walk(loop_node: i64, n: i64) {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        VarDecl v => {
+            for i in 0..core::len(node.defs) { core::map_set(core::TAG_OPT_LOCAL, loop_node, core::at(node.defs, i), 1); }
+        },
+        ForLoop f => {
+            if node.vdef >= 0 { core::map_set(core::TAG_OPT_LOCAL, loop_node, node.vdef, 1); }
+            if node.idx_def >= 0 { core::map_set(core::TAG_OPT_LOCAL, loop_node, node.idx_def, 1); }
+        },
+        Assign a => {
+            let v = root_var(a.lhs);
+            if v >= 0 { opt::Opt::scratch().push(v); }
+        },
+        IncDec a => {
+            let v = root_var(a.lhs);
+            if v >= 0 { opt::Opt::scratch().push(v); }
+        },
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                let v = root_var(u.expr);
+                if v >= 0 { opt::Opt::scratch().push(v); }
+            }
+        },
+        _ => {},
+    }
+    clone::run_children(n) { ch => carried_walk(loop_node, ch); };
+}
+
+fn ensure_carried(loop_node: i64) {
+    if core::map_has(core::TAG_OPT_CARRIED_DONE, loop_node, 0) { return; }
+    let mark = opt::Opt::scratch().len;
+    carried_walk(loop_node, loop_node);
+    let top = opt::Opt::scratch().len;
+    for i in mark..top {
+        let v = opt::Opt::scratch()[i];
+        if !core::map_has(core::TAG_OPT_LOCAL, loop_node, v) { core::map_set(core::TAG_OPT_CARRIED, loop_node, v, 1); }
+    }
+    opt::Opt::trim_scratch(mark);
+    core::map_set(core::TAG_OPT_CARRIED_DONE, loop_node, 0, 1);
+}
+
+// flatten's operands: (node, depth) pairs on the Opt scratch.
+fn flatten_ops(n: i64, depth: i64, k_spec: i64) {
+    if !link(n, k_spec) {
+        opt::Opt::scratch().push(n);
+        opt::Opt::scratch().push(depth);
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            for i in 0..core::len(c.args) { flatten_ops(core::at(c.args, i), depth + 1, k_spec); }
+        },
+        _ => {},
+    }
+}
+
+// flatten's calls: the linked calls, outermost first.
+fn flatten_calls(n: i64, k_spec: i64) {
+    if !link(n, k_spec) { return; }
+    opt::Opt::scratch().push(n);
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            for i in 0..core::len(c.args) { flatten_calls(core::at(c.args, i), k_spec); }
+        },
+        _ => {},
+    }
+}
+
+fn operand_name(i: i64) -> i64 {
+    var t: u8[>..] = [];
+    format(t, f"operand{i}");
+    return core::intern(t);
+}
+
+// Optimizer::try_reassoc: the reassociated block, or -1.
+fn try_reassoc(c: i64) -> i64 {
+    if !opt::Opt::st().can_inline || opt::Opt::st().cur_spec < 0 || opt::Opt::loop_nodes().len == 0 { return -1; }
+    let cii = core::Core::nodes()[c].call_info;
+    if cii < 0 { return -1; }
+    let k_spec = core::Core::callinfos()[cii].spec_;
+    if k_spec < 0 { return -1; }
+    if !link(c, k_spec) || !min_max_shaped(k_spec) { return -1; }
+
+    let m1 = opt::Opt::scratch().len;
+    flatten_ops(c, 0, k_spec);
+    let ops = close(m1);
+    let nops = core::len(ops) / 2;
+    let m2 = opt::Opt::scratch().len;
+    flatten_calls(c, k_spec);
+    let calls = close(m2);
+    if nops < 3 { return -1; }
+    let loop_node = opt::Opt::loop_nodes()[opt::Opt::loop_nodes().len - 1];
+    ensure_carried(loop_node);
+
+    var ncs = 0;
+    var deepest = 0;
+    let m3 = opt::Opt::scratch().len;
+    for i in 0..nops {
+        if reads(core::at(ops, 2 * i), loop_node) {
+            ncs += 1;
+            let depth = core::at(ops, 2 * i + 1);
+            if depth > deepest { deepest = depth; }
+        } else {
+            opt::Opt::scratch().push(i);
+        }
+    }
+    let ns = close(m3);
+    let m4 = opt::Opt::scratch().len;
+    for i in 0..nops {
+        if reads(core::at(ops, 2 * i), loop_node) { opt::Opt::scratch().push(i); }
+    }
+    let cs = close(m4);
+    if ncs == 0 || core::len(ns) == 0 || deepest <= ncs { return -1; }
+
+    let c_line = core::Core::nodes()[c].line;
+    let c_expr_type = core::Core::nodes()[c].expr_type;
+    let blk = core::new_node(core::NodeKind.Block { stmts: core::empty(), tail: -1, broken_at: 0 }, c_line);
+    let param0 = core::at(core::spec_at(k_spec).params, 0);
+    let param0_ty = core::Core::vardefs()[param0].ty;
+    let cur_spec = opt::Opt::st().cur_spec;
+
+    // pairs (ref, vardecl or -1) per operand
+    let m5 = opt::Opt::scratch().len;
+    for i in 0..nops {
+        let op_node = core::at(ops, 2 * i);
+        if as_literal(op_node) >= 0 {
+            opt::Opt::scratch().push(op_node);
+            opt::Opt::scratch().push(-1);
+            continue;
+        }
+        let op_line = core::Core::nodes()[op_node].line;
+        let name = operand_name(i + 1);
+        var nv = core::Core::vardefs()[param0];
+        nv.is_param = false;
+        nv.is_var = false;
+        nv.captured = false;
+        nv.name = name;
+        nv.owner_spec = cur_spec;
+        let nv_id = core::Core::vardefs().len;
+        core::Core::vardefs().push(nv);
+        facts_set(nv_id, varfacts_default());
+
+        let vd = core::new_node(core::NodeKind.VarDecl {
+            is_var: false, is_const: false, is_global: false, is_pub: false, by_ref: false, results: false,
+            names: core::one(name), ns: 0, ty: param0_ty, inits: core::one(op_node), doc: 0,
+        }, op_line);
+        core::Core::nodes()[vd].defs = core::one(nv_id);
+        core::Core::nodes()[vd].expr_type = core::Core::sc().void_type;
+        let id = core::new_node(core::NodeKind.Ident { name: name, ns: 0 }, op_line);
+        core::Core::nodes()[id].vdef = nv_id;
+        core::Core::nodes()[id].expr_type = param0_ty;
+        opt::Opt::scratch().push(id);
+        opt::Opt::scratch().push(vd);
+    }
+    let rv = close(m5);
+    let m6 = opt::Opt::scratch().len;
+    for i in 0..nops {
+        let vd = core::at(rv, 2 * i + 1);
+        if vd >= 0 { opt::Opt::scratch().push(vd); }
+    }
+    let stmts = close(m6);
+    // order = ns then cs, as indices into the operands
+    let nn = core::len(ns);
+    let total = nn + core::len(cs);
+    var acc = core::at(rv, 2 * core::at(ns, 0));
+    for k in 1..total {
+        let idx = if k < nn { core::at(ns, k) } else { core::at(cs, k - nn) };
+        let cc = core::at(calls, k - 1);
+        match core::Core::nodes()[cc].kind {
+            Call cl => {
+                core::Core::nodes()[cc].kind = core::NodeKind.Call {
+                    callee: cl.callee, tyargs: cl.tyargs, args: core::push(core::one(acc), core::at(rv, 2 * idx)), trailing: cl.trailing,
+                };
+            },
+            _ => {},
+        }
+        acc = cc;
+    }
+    core::Core::nodes()[blk].kind = core::NodeKind.Block { stmts: stmts, tail: acc, broken_at: 0 };
+    core::Core::nodes()[blk].expr_type = c_expr_type;
+    opt::Opt::st().reassociated += 1;
+    return opt(blk);
+}

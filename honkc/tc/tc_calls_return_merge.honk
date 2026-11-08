@@ -1,0 +1,398 @@
+// A call's result values, a return through calls, and relative stores
+// (honk0 typecheck/calls_return_merge.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+import .tc_diag_subst;
+
+// A reference or slice type's kind: 1 slice, 2 reference, with the
+// referent type.
+fn r12_rs_kind(t: i64) -> i64, i64 {
+    match core::Core::types()[t].kind {
+        Slice s => { return 1, s.sub; },
+        Ref r => { return 2, r.sub; },
+        _ => { return 0, -1; },
+    }
+}
+
+fn r12_is_ros(t: i64) -> bool { return core::type_is_ref_or_slice(core::Core::types()[t]); }
+
+fn r12_is_u8_prim(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v == core::IntStorage.U8; },
+        _ => { return false; },
+    }
+}
+
+// A value of type ty with every other field at its default.
+fn r12_val_of(ty: i64) -> core::Val {
+    var v = core::val_default();
+    v.ty = ty;
+    return v;
+}
+
+// The node's CallInfo pool id, made as CallInfo { builtin, ..Default } if
+// the node has none.
+fn r12_call_info(c: i64, builtin: i64) -> i64 {
+    let ci = core::Core::nodes()[c].call_info;
+    if ci >= 0 { return ci; }
+    core::Core::callinfos().push(core::CallInfo {
+        spec_: -1, dispatch: core::empty(), dispatch_arg: 0, builtin: builtin,
+        fv_body: -1, default_init: -1, fv_params: core::empty(),
+        ret_types: core::empty(), fv_remap: core::empty(), fmt_specs: core::empty(),
+        fmt_contexts: core::empty(), first_default: 0, n_defaults: 0,
+        pool_check: false, qtype: -1, embedded_blob: core::none(),
+    });
+    core::Core::nodes()[c].call_info = core::Core::callinfos().len - 1;
+    return core::Core::callinfos().len - 1;
+}
+
+// The result values of a call of spec (also left on Tc::lastcallrets()).
+fn call_result(c: i64, spec: i64, argvals: core::List) -> core::Val {
+    let ci = r12_call_info(c, 0);
+    core::Core::callinfos()[ci].ret_types = core::spec_at(spec).rets;
+    tc::Tc::trim_lastcallrets(0);
+    let rec, has_rec = record_of(spec);
+    let in_prog = core::spec_at(spec).in_progress;
+    var unkeyed = false;
+    var n_params = core::len(core::spec_at(spec).params);
+    if core::len(argvals) < n_params { n_params = core::len(argvals); }
+    for p in 0..n_params {
+        if !in_prog { break; }
+        let av = core::Core::vals()[core::at(argvals, p)];
+        let pt = core::at(core::spec_at(spec).arg_types, p);
+        let is_ros = r12_is_ros(pt);
+        let holds_ref = holds_plain_ref(pt);
+        if (is_ros || holds_ref) && p < core::len(core::spec_at(spec).roots)
+            && core::Core::rootargs()[core::at(core::spec_at(spec).roots, p)].cls == 0
+            && core::roots_root(class_arg_roots(pt, av)) >= 0 {
+            unkeyed = true;
+        }
+    }
+    let rets = core::spec_at(spec).rets;
+    for i in 0..core::len(rets) {
+        let ret_ty = core::at(rets, i);
+        var v = r12_val_of(ret_ty);
+        let is_ros = r12_is_ros(ret_ty);
+        let holder = !is_ros && holds_plain_ref(ret_ty);
+        if is_ros || holder {
+            var ri = core::retroot_default();
+            if has_rec && i < core::len(rec.ret_roots) { ri = core::Core::retroots()[core::at(rec.ret_roots, i)]; }
+            let backedge = in_prog;
+            if backedge && holder && unkeyed {
+                let depth = cur_depth();
+                let t = core::new_var_def(core::intern("<recursive result>"), core::line_default());
+                core::Core::vardefs()[t].depth = depth;
+                core::Core::vardefs()[t].owner_spec = cur_real_frame().spec_;
+                core::Core::vardefs()[t].grow_shrink = true;
+                core::roots_set(v.prov.roots, t, false, -1, false);
+            } else {
+                var first = true;
+                for ai in 0..core::len(ri.alts.alts) {
+                    let alt = core::roots_alt(ri.alts, ai);
+                    let m = ret_alt_val(spec, alt, argvals, ret_ty, c);
+                    v = if first { m } else { merge_vals(v, true, m, true, c, true) };
+                    first = false;
+                }
+                for j in 0..core::len(ri.params) {
+                    let p = core::at(ri.params, j);
+                    if p >= core::len(argvals) || p >= core::len(core::spec_at(spec).arg_types) { continue; }
+                    let a = core::Core::vals()[core::at(argvals, p)];
+                    let pt = core::at(core::spec_at(spec).arg_types, p);
+                    // Returned as it is: a slice as a slice, a reference
+                    // as a reference (not read through one).
+                    let pk, psub = r12_rs_kind(pt);
+                    let rk, rsub = r12_rs_kind(ret_ty);
+                    var same = false;
+                    if pk == 1 && rk == 1 { same = true; }
+                    if pk == 2 && rk == 2 { same = !r12_is_ros(psub) && !r12_is_ros(rsub); }
+                    if !same { continue; }
+                    var m = r12_val_of(ret_ty);
+                    core::roots_take_alts(m.prov.roots, a.prov.roots);
+                    m.prov.writable = a.prov.writable;
+                    v = if first { m } else { merge_vals(v, true, m, true, c, true) };
+                    first = false;
+                }
+                if first {
+                    if !has_rec || ri.alts.unknown { core::roots_set_unknown(v.prov.roots); }
+                    v.prov.writable = true;
+                }
+                v.prov.writable = v.prov.writable && ri.writable;
+            }
+            v.prov.writable = v.prov.writable && !core::Core::types()[ret_ty].cq;
+            var u8view = false;
+            if backedge {
+                if holder {
+                    let ps = ref_pointees(ret_ty);
+                    for k in 0..core::len(ps) { if r12_is_u8_prim(core::at(ps, k)) { u8view = true; } }
+                } else {
+                    if r12_is_u8_prim(pointee_of(ret_ty)) { u8view = true; }
+                }
+            }
+            v.prov.byte_view = v.prov.byte_view || ri.byte_view || u8view;
+            v.prov.fresh_view = !holder && (v.prov.fresh_view || ri.fresh_view || u8view);
+            if backedge { core::roots_clear_reads(v.prov.roots); }
+            if holder {
+                v.contents = v.prov.roots;
+                v.holderset = true;
+                let tr = temp_root();
+                core::roots_set(v.prov.roots, tr, false, -1, false);
+                v.prov.writable = false;
+            }
+        } else {
+            let tr = temp_root();
+            core::roots_set(v.prov.roots, tr, false, -1, false);
+            v.prov.writable = false;
+        }
+        tc::Tc::lastcallrets().push(v);
+    }
+    if core::len(rets) == 0 { return void_val(); }
+    return tc::Tc::lastcallrets()[0];
+}
+
+// Whether the root of alt a is a class root of the specialization s.
+fn r12_classof(class_roots: core::List, a: core::RootAlt) -> bool {
+    return a.root >= 0 && core::contains(class_roots, a.root);
+}
+
+// A return through calls: the reference v carries must outlive every call
+// the return unwinds (§7.9).
+fn return_through_calls(v: core::Val&, tf: i64, r: i64) {
+    let isrs = v.ty >= 0 && r12_is_ros(v.ty);
+    if !isrs && !(v.ty >= 0 && holds_plain_ref(v.ty)) { return; }
+    var mapped = r12_val_of(v.ty);
+    let init_roots = if isrs { v.prov.roots } else { contents_of(v) };
+    core::roots_take_alts(mapped.prov.roots, init_roots);
+    mapped.prov.writable = true;
+    var k = tc::Tc::frames().len - 1;
+    while k >= tf + 1 {
+        let fk = tc::Tc::frames()[k];
+        k--;
+        let s = fk.spec_;
+        if fk.isfunval || s < 0 || s == tc::Tc::frames()[tf].spec_ { continue; }
+        core::spec_at(s).stores_out = true;
+        let class_roots = core::spec_at(s).class_roots;
+        for ai in 0..core::len(mapped.prov.roots.alts) {
+            let a = core::roots_alt(mapped.prov.roots, ai);
+            if a.root >= 0 && core::Core::vardefs()[a.root].owner_spec == s {
+                let rname = core::Core::vardefs()[a.root].name;
+                let sf_name = core::Core::functions()[core::spec_at(s).sf].name;
+                error(r, r12_m2("returning a reference rooted in ", rname, ", which dies with the call of ", sf_name, " that this return leaves (§7.9)"));
+            }
+        }
+        var any_class = false;
+        for ai in 0..core::len(mapped.prov.roots.alts) {
+            if r12_classof(class_roots, core::roots_alt(mapped.prov.roots, ai)) { any_class = true; }
+        }
+        if !any_class { continue; }
+        var out = core::val_default();
+        var first = true;
+        let argvals = fk.argvals;
+        for ai in 0..core::len(mapped.prov.roots.alts) {
+            let a = core::roots_alt(mapped.prov.roots, ai);
+            var m = core::val_default();
+            if r12_classof(class_roots, a) && argvals.n >= 0 {
+                let m_ty = if mapped.ty >= 0 { mapped.ty } else { core::Core::sc().void_type };
+                m = ret_alt_val(s, a, argvals, m_ty, r);
+            } else {
+                m = r12_val_of(mapped.ty);
+                m.prov.roots.alts = core::push(m.prov.roots.alts, core::new_alt(a));
+                m.prov.writable = true;
+            }
+            out = if first { m } else { merge_vals(out, true, m, true, r, true) };
+            first = false;
+        }
+        for ai in 0..core::len(out.prov.roots.alts) {
+            let left = core::roots_alt(out.prov.roots, ai);
+            if r12_classof(class_roots, left) {
+                let rname = if left.root >= 0 { core::Core::vardefs()[left.root].name } else { 0 };
+                let sf_name = core::Core::functions()[core::spec_at(s).sf].name;
+                error(r, r12_m2("returning a reference rooted at parameter ", rname, " of ", sf_name, ", whose call this return leaves (§7.9)"));
+                break;
+            }
+        }
+        out.prov.roots.unknown = out.prov.roots.unknown || mapped.prov.roots.unknown;
+        out.prov.writable = out.prov.writable && mapped.prov.writable;
+        out.prov.byte_view = out.prov.byte_view || mapped.prov.byte_view;
+        out.prov.fresh_view = out.prov.fresh_view || mapped.prov.fresh_view;
+        mapped = out;
+    }
+    v.prov.byte_view = v.prov.byte_view || mapped.prov.byte_view;
+    if !isrs {
+        v.contents = mapped.prov.roots;
+        v.holderset = true;
+        return;
+    }
+    core::roots_take_alts(v.prov.roots, mapped.prov.roots);
+    v.prov.writable = v.prov.writable && mapped.prov.writable;
+    v.prov.fresh_view = v.prov.fresh_view || mapped.prov.fresh_view;
+}
+
+// Whether a value of type `from` fits a result destination of type `to`
+// (-1 = none) without changing representation.
+fn result_layout_fits(from: i64, to: i64) -> bool {
+    if to < 0 { return true; }
+    if to == core::Core::sc().void_type || top_const_eq(from, to) { return true; }
+    match core::Core::types()[from].kind {
+        Variant v => {
+            match core::Core::types()[to].kind {
+                Enum e => { return same_adt(v.adt, to); },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn r12_local(spec: i64, r: i64) -> bool {
+    return is_temp(r) || (r >= 0 && core::Core::vardefs()[r].owner_spec == spec && !core::Core::vardefs()[r].is_global);
+}
+
+fn relative_destination(source: core::Roots, dest: Dest, atn: i64, record: bool, forwarding: bool) -> bool {
+    if core::roots_none(source) || dest.unknown { return true; }
+    if !core::roots_exact(source) || (dest.result < 0 && !core::roots_exact(dest.roots)) { return false; }
+    var roots = source;
+    var spec = cur_real_frame().spec_;
+    if dest.result >= 0 && dest.result != spec {
+        let target = frame_of_spec(dest.result);
+        if target < 0 { return false; }
+        var k = real_frame_index();
+        while k >= target + 1 {
+            let fk = tc::Tc::frames()[k];
+            k--;
+            let s = fk.spec_;
+            if fk.isfunval || s < 0 || s == dest.result { continue; }
+            if record { core::spec_at(s).stores_out = true; }
+            for ai in 0..core::len(roots.alts) {
+                let a = core::roots_alt(roots, ai);
+                if is_temp(a.root) || (a.root >= 0 && core::Core::vardefs()[a.root].owner_spec == s) { return false; }
+            }
+            if fk.argvals.n < 0 { continue; }
+            var mapped = core::roots_default();
+            let void_t = core::Core::sc().void_type;
+            for ai in 0..core::len(roots.alts) {
+                let v = ret_alt_val(s, core::roots_alt(roots, ai), fk.argvals, void_t, atn);
+                core::roots_add(mapped, v.prov.roots);
+            }
+            roots = mapped;
+        }
+        spec = dest.result;
+        if !core::roots_exact(roots) { return false; }
+    }
+    let have = core::roots_root(roots);
+    let want = core::roots_root(dest.roots);
+    let same = dest.result < 0 && have >= 0 && want >= 0
+        && (have == want || (pool_of(have) >= 0 && pool_of(have) == pool_of(want)));
+    if same {
+        if record && dest.track_used { tc::Tc::st().curdst.used = true; }
+        return true;
+    }
+    if dest.result < 0 && !dest.track_used && !forwarding { return false; }
+    if spec < 0 || have < 0 || r12_local(spec, have) || (dest.result < 0 && r12_local(spec, want)) { return false; }
+    if dest.result < 0 && !is_class_root(have) && !is_class_root(want) { return false; }
+    if !record { return true; }
+    if dest.track_used { tc::Tc::st().curdst.used = true; }
+    var rs = core::RelativeStore { source: core::roots_default(), destination: core::roots_default(), result: -1 };
+    core::roots_set(rs.source, have, true, -1, false);
+    if dest.result >= 0 {
+        rs.result = dest.resultindex;
+    } else {
+        core::roots_set(rs.destination, want, true, -1, false);
+    }
+    let stores = core::spec_at(spec).record.relative_stores;
+    var exists = false;
+    for i in 0..core::len(stores) {
+        let s = core::Core::relstores()[core::at(stores, i)];
+        if s.result == rs.result && core::roots_eq(s.source, rs.source) && core::roots_eq(s.destination, rs.destination) { exists = true; }
+    }
+    if !exists {
+        core::Core::relstores().push(rs);
+        core::spec_at(spec).record.relative_stores = core::push(stores, core::Core::relstores().len - 1);
+    }
+    return true;
+}
+
+fn check_callee_relative(call: i64, spec: i64, args: core::List) {
+    if !tc::Tc::st().reachable { return; }
+    let rec, has_rec = record_of(spec);
+    if !has_rec { return; }
+    let stores = rec.relative_stores;
+    for si in 0..core::len(stores) {
+        let s = core::Core::relstores()[core::at(stores, si)];
+        var source = core::roots_default();
+        let void_t = core::Core::sc().void_type;
+        for ai in 0..core::len(s.source.alts) {
+            let v = ret_alt_val(spec, core::roots_alt(s.source, ai), args, void_t, call);
+            core::roots_add(source, v.prov.roots);
+        }
+        var dest = dest_default();
+        if s.result < 0 {
+            var dest_roots = core::roots_default();
+            for ai in 0..core::len(s.destination.alts) {
+                let v = ret_alt_val(spec, core::roots_alt(s.destination, ai), args, void_t, call);
+                core::roots_add(dest_roots, v.prov.roots);
+            }
+            dest = dest_from_roots(dest_roots, false, -1);
+        } else {
+            let i = s.result;
+            if i < tc::Tc::callresultdsts().len {
+                dest = tc::Tc::callresultdsts()[i];
+            } else if tc::Tc::st().callforwarding && tc::Tc::callresultdsts().len > 0
+                && tc::Tc::callresultdsts()[0].result >= 0 {
+                dest = tc::Tc::callresultdsts()[0];
+                dest.resultindex += s.result;
+            }
+            if dest.fill {
+                error(call, "a result containing relative links to its destination cannot be a resize fill value, which is constructed once and copied");
+            }
+            var want: i64 = -1;
+            if i == 0 { want = tc::Tc::st().callresulttype; }
+            if want < 0 && dest.result >= 0 && dest.resultindex < core::len(core::spec_at(dest.result).rets) {
+                want = core::at(core::spec_at(dest.result).rets, dest.resultindex);
+            }
+            if i < core::len(core::spec_at(spec).rets) {
+                let ret_ty = core::at(core::spec_at(spec).rets, i);
+                if !result_layout_fits(ret_ty, want) {
+                    error(call, "a result containing relative links to its destination cannot change representation; return the receiver's type");
+                }
+            }
+        }
+        if !relative_destination(source, dest, call, true, true) {
+            let sr = core::roots_root(source);
+            let target = if sr >= 0 { core::Core::vardefs()[sr].name } else { core::intern("static data") };
+            var receiver: i64 = 0;
+            let dr = core::roots_root(dest.roots);
+            if dest.result >= 0 {
+                let sf = core::spec_at(dest.result).sf;
+                receiver = r12_mnx("result ", dest.resultindex + 1, " of ", core::Core::functions()[sf].name, "");
+            } else if dr >= 0 {
+                receiver = core::Core::vardefs()[dr].name;
+            } else {
+                receiver = core::intern("a temporary or argument slot");
+            }
+            let spec_sf_name = core::Core::functions()[core::spec_at(spec).sf].name;
+            error(call, r12_m3("a relative reference must point within the same root as its location (§3.9); call of ", spec_sf_name, " links a target rooted at ", target, " to receiving storage ", receiver, ""));
+        }
+    }
+}
+
+// t with the environment env's bindings.
+fn subst_env(t: i64, env: i64) -> i64 {
+    var f = frame_new();
+    f.lexspec = env;
+    f.lexframe = -1;
+    f.scopebase = tc::Tc::scopes().len;
+    f.varbase = tc::Tc::vars().len;
+    tc::Tc::frames().push(f);
+    let r = subst(t);
+    tc::Tc::trim_frames(tc::Tc::frames().len - 1);
+    return r;
+}

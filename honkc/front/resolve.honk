@@ -1,0 +1,322 @@
+// Type-name resolution (honk0 resolve.rs resolve_type_names): every
+// Unresolved type becomes a struct, an enum, a generic parameter, or stays
+// an alias use (then replaced by its target); unknown names and alias
+// cycles are reported.
+namespace resolve;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .resolve_state;
+import .resolve_check;
+import .resolve_bind;
+import .resolve_alias;
+
+// Resolves one Unresolved type (its fields passed in).
+fn resolve_one(tid: i64, name: i64, ns: i64, args: core::List, varmode: bool, exp_bind: i64, exp_err: i64) {
+    var leaf = 0;
+    var q_ns = 0;
+    var qualified = false;
+    var written_name = 0;
+    let w = resolve::get_written_qualified(core::Core::types()[tid].line);
+    var used_w = false;
+    if w >= 0 {
+        let wl, wq, wqual = core::split_name(w, 0);
+        let nl, nq, nqual = core::split_name(name, ns);
+        if wl == nl {
+            used_w = true;
+            leaf = wl; q_ns = wq; qualified = true; written_name = w;
+        }
+    }
+    if !used_w {
+        let l, q, qual = core::split_name(name, ns);
+        leaf = l; q_ns = q; qualified = qual;
+        if qual {
+            written_name = if q == 0 { core::intern(f"::{core::text(l)}") } else { core::intern(f"{core::text(q)}::{core::text(l)}") };
+        } else {
+            written_name = l;
+        }
+    }
+    // mem::take of the type's args and expansion error.
+    match core::Core::types()[tid].kind {
+        Unresolved u => {
+            core::Core::types()[tid].kind = core::TypeKind.Unresolved {
+                name: u.name, ns: u.ns, args: core::empty(), varmode: u.varmode,
+                expansion_binding: u.expansion_binding, expansion_error: 0,
+            };
+        },
+        _ => {},
+    }
+    let did = core::Core::types()[tid].detail_id;
+    let line = core::Core::types()[tid].line;
+    let sid = resolve::lookup_struct_qualified(leaf, q_ns, qualified);
+    if sid >= 0 {
+        if varmode {
+            resolve::error(did, line, core::text(leaf), core::intern(f"struct {core::text(leaf)} has no variable mode (.. applies to enums)"));
+        }
+        core::Core::types()[tid].kind = core::TypeKind.Struct { st: sid, args: args, inst: -1 };
+        return;
+    }
+    let eid = resolve::lookup_enum_qualified(leaf, q_ns, qualified);
+    if eid >= 0 {
+        core::Core::types()[tid].kind = core::TypeKind.Enum { en: eid, args: args, varmode: varmode, inst: -1 };
+        return;
+    }
+    if resolve::lookup_alias_qualified(leaf, q_ns, qualified) >= 0 {
+        core::Core::types()[tid].kind = core::TypeKind.Unresolved {
+            name: name, ns: ns, args: args, varmode: varmode,
+            expansion_binding: exp_bind, expansion_error: exp_err,
+        };
+        return;
+    }
+    if qualified && !(core::find_ns(q_ns) && core::ns_effect(q_ns, leaf) >= 0) {
+        // A capability names a generic's bound (effects §3.7), not a type.
+        resolve::error(did, line, core::text(written_name), core::intern(f"unknown type: {core::text(written_name)}"));
+        resolve::make_unknown(tid, written_name);
+        return;
+    }
+    core::Core::types()[tid].kind = core::TypeKind.Generic {
+        name: leaf, ns: q_ns, args: args, varmode: varmode, expansion_binding: exp_bind,
+        expansion_error: exp_err, opaque: false,
+    };
+}
+
+// An alias use becomes its target (honk0's loop over aliases' uses).
+fn substitute_alias(tid: i64, name: i64, ns: i64, args: core::List, varmode0: bool) {
+    let aid = resolve::lookup_alias(name, ns);
+    if aid < 0 { return; }
+    let plain = resolve::plain_generics(aid);
+    // An instance's alias is specialized before typechecking.
+    let want = core::len(core::Core::aliases()[aid].generics);
+    if want > 0 && !plain { return; }
+    let did = core::Core::types()[tid].detail_id;
+    let line = core::Core::types()[tid].line;
+    if core::len(args) != want {
+        if want == 0 {
+            resolve::error(did, line, core::text(name), core::intern(f"type alias {core::text(name)} takes no type arguments"));
+        } else {
+            let s = if want == 1 { "" } else { "s" };
+            resolve::error(did, line, core::text(name), core::intern(f"type alias {core::text(name)} takes {want} type argument{s}, given {core::len(args)}"));
+            resolve::make_unknown(tid, name);
+            return;
+        }
+    }
+    var target_tid = resolve::alias_target(aid, args);
+    var depth = 0;
+    while depth <= core::Core::aliases().len {
+        var next_aid = -1;
+        var targs = core::empty();
+        match core::Core::types()[target_tid].kind {
+            Unresolved tu => {
+                let na = resolve::lookup_alias(tu.name, tu.ns);
+                if na >= 0 {
+                    let ng = core::len(core::Core::aliases()[na].generics);
+                    if ng == 0 || resolve::plain_generics(na) && core::len(tu.args) == ng {
+                        next_aid = na;
+                        targs = tu.args;
+                    }
+                }
+            },
+            _ => {},
+        }
+        if next_aid >= 0 {
+            target_tid = resolve::alias_target(next_aid, targs);
+            depth++;
+            continue;
+        }
+        break;
+    }
+    var varmode = varmode0;
+    let target_kind = core::Core::types()[target_tid].kind;
+    if varmode {
+        match target_kind {
+            Enum te => {
+                if te.varmode {
+                    resolve::error(did, line, "", core::intern("type is already variable-mode"));
+                    varmode = false;
+                }
+            },
+            Struct ts => {
+                if core::Core::structs()[ts.st].unknown { varmode = false; }
+                else {
+                    resolve::error(did, line, "", core::intern("variable mode (..) requires an ADT type"));
+                    varmode = false;
+                }
+            },
+            _ => {
+                resolve::error(did, line, "", core::intern("variable mode (..) requires an ADT type"));
+                varmode = false;
+            },
+        }
+    }
+    if varmode {
+        match target_kind {
+            Enum te => {
+                core::Core::types()[tid].kind = core::TypeKind.Enum { en: te.en, args: te.args, varmode: true, inst: -1 };
+            },
+            _ => {},
+        }
+    } else {
+        core::Core::types()[tid].kind = target_kind;
+    }
+    let tcq = core::Core::types()[target_tid].cq;
+    let ttrk = core::Core::types()[target_tid].tracked;
+    let tix = core::Core::types()[target_tid].ix;
+    if tcq { core::Core::types()[tid].cq = true; }
+    if ttrk { core::Core::types()[tid].tracked = true; }
+    if core::Core::types()[tid].ix < 0 { core::Core::types()[tid].ix = tix; }
+    core::Core::types()[tid].alias_use = true;
+}
+
+// A dummy struct for an enum variant of an unknown or missing enum, and
+// the variant's index when it exists.
+fn resolve_variant(tid: i64, adt: i64, name: i64) {
+    let did = core::Core::types()[tid].detail_id;
+    let line = core::Core::types()[tid].line;
+    match core::Core::types()[adt].kind {
+        Struct s => {
+            if core::Core::structs()[s.st].unknown {
+                resolve::make_unknown(tid, core::intern(f"{core::text(core::Core::structs()[s.st].name)}.{core::text(name)}"));
+            }
+        },
+        Enum e => {
+            let en = core::Core::enums()[e.en];
+            let v_idx = core::find_variant(en, name);
+            if v_idx >= 0 {
+                match core::Core::types()[tid].kind {
+                    Variant tv => {
+                        core::Core::types()[tid].kind = core::TypeKind.Variant { adt: tv.adt, name: tv.name, variant: v_idx };
+                    },
+                    _ => {},
+                }
+            } else {
+                if !en.broken {
+                    resolve::error(did, line, core::text(name), core::intern(f"enum {core::text(en.name)} has no variant named {core::text(name)}"));
+                }
+                resolve::make_unknown(tid, core::intern(f"{core::text(en.qname)}.{core::text(name)}"));
+            }
+        },
+        _ => {},
+    }
+}
+
+// Sorts and deduplicates the errors, then reports them.
+fn report_errors() {
+    let n = resolve::R::errors().len;
+    var kept: i64[>..] = [];
+    for i in 0..n {
+        let d = resolve::R::errors()[i];
+        let k1 = d.file_idx * 4294967296 + d.line;
+        let k2 = d.col * 4294967296 + d.message;
+        if !core::map_has(core::TAG_RES_SEEN_DIAG, k1, k2) {
+            core::map_set(core::TAG_RES_SEEN_DIAG, k1, k2, 1);
+            kept.push(i);
+        }
+    }
+    // Stable insertion sort by (file, line, col).
+    var a = 1;
+    while a < kept.len {
+        let x = kept[a];
+        let dx = resolve::R::errors()[x];
+        var b = a - 1;
+        while b >= 0 {
+            let db = resolve::R::errors()[kept[b]];
+            let greater = db.file_idx > dx.file_idx
+                || (db.file_idx == dx.file_idx && (db.line > dx.line || (db.line == dx.line && db.col > dx.col)));
+            if !greater { break; }
+            kept[b + 1] = kept[b];
+            b--;
+        }
+        kept[b + 1] = x;
+        a++;
+    }
+    for i in 0..kept.len { core::report(resolve::R::errors()[kept[i]]); }
+}
+
+fn run() {
+    resolve::bind_expansion_names();
+    core::lower_program_types();
+
+    let ntypes = core::Core::types().len;
+    for tid in 0..ntypes {
+        match core::Core::types()[tid].kind {
+            Unresolved u => {
+                resolve_one(tid, u.name, u.ns, u.args, u.varmode, u.expansion_binding, u.expansion_error);
+            },
+            _ => {},
+        }
+    }
+
+    let nstructs = core::Core::structs().len;
+    for sid in 0..nstructs {
+        let st = core::Core::structs()[sid];
+        for i in 0..core::len(st.fields) {
+            let ty = core::Core::fields()[core::at(st.fields, i)].ty;
+            if ty >= 0 { resolve::check_unknownin(ty, st.generics, 0); }
+        }
+    }
+    let nenums = core::Core::enums().len;
+    for eid in 0..nenums {
+        let en = core::Core::enums()[eid];
+        for vi in 0..core::len(en.variants) {
+            let v = core::Core::variants()[core::at(en.variants, vi)];
+            for i in 0..core::len(v.fields) {
+                let ty = core::Core::fields()[core::at(v.fields, i)].ty;
+                if ty >= 0 { resolve::check_unknownin(ty, en.generics, 0); }
+            }
+        }
+    }
+    let naliases = core::Core::aliases().len;
+    for aid in 0..naliases {
+        resolve::check_unknownin(core::Core::aliases()[aid].ty, resolve::alias_known_generics(aid), 0);
+    }
+
+    for aid in 0..naliases {
+        resolve::check_alias_cycles(core::Core::aliases()[aid].ty, 0);
+    }
+
+    // A worklist: a generic alias's use clones its target, whose own alias
+    // uses are resolved in turn.
+    var wtid = 0;
+    while wtid < core::Core::types().len {
+        let tid = wtid;
+        wtid++;
+        match core::Core::types()[tid].kind {
+            Unresolved u => { substitute_alias(tid, u.name, u.ns, u.args, u.varmode); },
+            _ => {},
+        }
+    }
+
+    for tid in 0..core::Core::types().len {
+        match core::Core::types()[tid].kind {
+            Refined r => {
+                let bcq = core::Core::types()[r.base].cq;
+                let btrk = core::Core::types()[r.base].tracked;
+                let bix = core::Core::types()[r.base].ix;
+                if bcq { core::Core::types()[tid].cq = true; }
+                if btrk { core::Core::types()[tid].tracked = true; }
+                if core::Core::types()[tid].ix < 0 { core::Core::types()[tid].ix = bix; }
+            },
+            _ => {},
+        }
+    }
+
+    for tid in 0..core::Core::types().len {
+        match core::Core::types()[tid].kind {
+            Variant v => { resolve_variant(tid, v.adt, v.name); },
+            _ => {},
+        }
+    }
+
+    report_errors();
+}
+
+// honk0's resolve_type_names: first binds the `const for` names, lowers the
+// programs' types, then resolves every type name. Needs core::Core.
+fn resolve_type_names() {
+    with resolve::Own(resolve::State {}, resolve::RScalars { next: 0 }) {
+        run();
+    };
+}

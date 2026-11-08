@@ -1,0 +1,233 @@
+// Checks of the current surface made before effects are lowered (honk0
+// lower_effects/surface_checks.rs): handler member kinds and exits (effects
+// §3.1), complete handlers (§3.1, §3.3), flat program parameters (language
+// §11.3), atomics and constants (§11.1), and the removed `str` builtin
+// (§3.7). The rest of the checks are in le_surface_checks2.honk.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import core.core_ast_vec;
+import .le_state;
+import .le_rows;
+import .le_completeness;
+import .le_index_pools;
+
+fn shifted(l: core::Line, by: i64) -> core::Line {
+    return core::Line { line: l.line, file_idx: l.file_idx, col: l.col + by };
+}
+
+// Whether the text contains `stdlib/` once its backslashes are slashes.
+fn names_stdlib(t: const u8[:]) -> bool {
+    var i = 0;
+    while i + 7 <= t.len {
+        if t[i..i + 6] == "stdlib" && (t[i + 6] == '/' || t[i + 6] == '\\') { return true; }
+        i++;
+    }
+    return false;
+}
+
+fn in_stdlib(l: core::Line) -> bool {
+    if core::stdlib_file(l.file_idx) { return true; }
+    if l.file_idx < 0 || l.file_idx >= core::sources_len() { return false; }
+    return names_stdlib(core::text(core::source_name(l.file_idx)));
+}
+
+// Runs every check; true if one failed.
+fn check_surface() -> bool {
+    if core::deferred_len() > 0 {
+        report_at(core::deferred_line(0), core::deferred_msg(0));
+        return true;
+    }
+    return removed_str()
+        || member_kinds()
+        || check_completeness()
+        || program_params()
+        || member_shrinks()
+        || become_rules()
+        || constants()
+        || pool_members()
+        || member_param_growth()
+        || check_index_pools();
+}
+
+// `str(...)` is gone: an interpolated literal builds text (§3.7).
+fn removed_str() -> bool {
+    if ns_has_function(0, core::intern("str")) { return false; }
+    for n in 0..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            Call c => {
+                match core::Core::nodes()[c.callee].kind {
+                    Ident id => {
+                        if is(id.name, "str") && id.ns == 0 && !surf_fliteral(n) && !in_stdlib(core::Core::nodes()[n].line) {
+                            report_at(core::Core::nodes()[n].line, core::intern("unknown function: str"));
+                            return true;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Every handler (named, inline, or a capability's defaults) of a
+// capability: its capabilities' names (as symbols) and members (as Pair ids
+// of lists of HandlerMember ids), in two lists.
+fn handlers_caps() -> core::List {
+    let mark = core::Core::scratch().len;
+    for h in 0..core::Core::handlers().len { core::Core::scratch().push(core::Core::handlers()[h].effect_name); }
+    for n in 0..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            WithExpr w => { if w.is_inline { core::Core::scratch().push(w.handler_name); } },
+            _ => {},
+        }
+    }
+    return core::close(mark);
+}
+
+fn handlers_members() -> core::List {
+    let mark = core::Core::scratch().len;
+    for h in 0..core::Core::handlers().len { core::Core::scratch().push(core::list_pair(core::Core::handlers()[h].members)); }
+    for n in 0..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            WithExpr w => { if w.is_inline { core::Core::scratch().push(core::list_pair(w.inline_members)); } },
+            _ => {},
+        }
+    }
+    return core::close(mark);
+}
+
+// A `return … from f` in `n` (not in nested functions): its position and f
+// (f -1: none).
+fn return_from(n: i64) -> core::Line, i64 {
+    match core::Core::nodes()[n].kind {
+        Return r => {
+            if r.from_ != 0 && !starts(r.from_, "#") { return core::Core::nodes()[n].line, r.from_; }
+        },
+        FnDecl f => { return core::Line { line: 0, file_idx: 0, col: 0 }, -1; },
+        FunVal f => { return core::Line { line: 0, file_idx: 0, col: 0 }, -1; },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        let l, f = return_from(core::at(kids, i));
+        if f >= 0 { return l, f; }
+    }
+    return core::Line { line: 0, file_idx: 0, col: 0 }, -1;
+}
+
+// Whether every path of `n` ends in an exit, a loop, or a call that ends
+// execution (`exit`, `abort`).
+fn ends_in_exit(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Return r => { return true; },
+        LoopExpr l => { return true; },
+        Block b => {
+            if b.tail >= 0 && ends_in_exit(b.tail) { return true; }
+            for i in 0..core::len(b.stmts) {
+                if ends_in_exit(core::at(b.stmts, i)) { return true; }
+            }
+            return false;
+        },
+        IfExpr x => {
+            if x.else_b < 0 { return false; }
+            return ends_in_exit(x.then_b) && ends_in_exit(x.else_b);
+        },
+        MatchExpr m => {
+            for i in 0..core::len(m.arms) {
+                let a = core::Core::arms()[core::at(m.arms, i)];
+                if !(a.body >= 0 && ends_in_exit(a.body)) { return false; }
+            }
+            return true;
+        },
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let leaf, q_ns, qd = core::split_name(id.name, 0);
+                    return is(leaf, "exit") || is(leaf, "abort") || is(leaf, "native_stack_overflow_abort");
+                },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+}
+
+// A handler member is declared with its member's kind, a `fn` member's body
+// neither unwinds nor returns from an outer function, and every path of an
+// `effect` member's body ends in an exit (§3.1).
+fn member_kinds() -> bool {
+    let caps = handlers_caps();
+    let mems = handlers_members();
+    for hi in 0..core::len(caps) {
+        let leaf, ns, qd = core::split_name(core::at(caps, hi), 0);
+        let e = ns_effect(ns, leaf);
+        if e < 0 { continue; }
+        let members = core::pair_list(core::at(mems, hi));
+        for mi in 0..core::len(members) {
+            let m = core::Core::hmembers()[core::at(members, mi)];
+            var d = -1;
+            let ds = core::Core::effects()[e].members;
+            for k in 0..core::len(ds) {
+                if core::Core::members()[core::at(ds, k)].name == m.name { d = core::at(ds, k); break; }
+            }
+            if d < 0 { continue; }
+            let dm = core::Core::members()[d];
+            var name_at = shifted(m.line, 3);
+            if m.is_effect { name_at = shifted(m.line, 7); }
+            // "Each `effect` member's body … receives the member's
+            // parameters", and a restatement matches exactly (§3.1).
+            if core::len(m.params) != core::len(dm.params) {
+                report_at(name_at, core::intern(f"{core::text(leaf)}::{core::text(m.name)} takes {core::len(dm.params)} parameter(s), and this handler member declares {core::len(m.params)}"));
+                return true;
+            }
+            if dm.is_effect != m.is_effect {
+                var kind = "fn";
+                var art = "a";
+                if dm.is_effect { kind = "effect"; art = "an"; }
+                report_at(name_at, core::intern(f"{core::text(leaf)}::{core::text(m.name)} is {art} {kind} member, so its handler declares it with {kind}"));
+                return true;
+            }
+            if !m.is_effect {
+                let rl, rf = return_from(m.body);
+                if rf >= 0 {
+                    report_at(rl, core::intern(f"{core::text(leaf)}::{core::text(m.name)} is a fn member, so its handler returns to the caller and cannot return from {core::text(rf)}"));
+                    return true;
+                }
+            }
+            if m.is_effect && !ends_in_exit(m.body) {
+                report_at(name_at, core::intern(f"this path of {core::text(m.name)} ends without resume, unwind, become or return … from"));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A program's parameters are flat (language §11.3): no references or
+// slices, since `build` copies them.
+fn program_params() -> bool {
+    for f in 0..core::Core::functions().len {
+        if !surf_is_program(f) { continue; }
+        let sf = core::Core::functions()[f];
+        if is(sf.name, "main") { continue; }
+        for i in 0..core::len(sf.params) {
+            let p = core::Core::params()[core::at(sf.params, i)];
+            if p.ty < 0 { continue; }
+            var bad = false;
+            match core::Core::types()[p.ty].kind {
+                Ref r => { bad = true; },
+                Slice s => { bad = true; },
+                _ => {},
+            }
+            if bad {
+                report_at(p.line, core::intern(f"parameter {core::text(p.name)} of program {core::text(sf.name)} is not flat"));
+                return true;
+            }
+        }
+    }
+    return false;
+}

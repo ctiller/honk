@@ -1,0 +1,426 @@
+// Types under instance names and specialized declarations (honk0
+// instances/spec.rs, first half): subst, decl_args and spec.
+namespace inst;
+import core.core;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.core_ast;
+import core.core_ast_vec;
+import core.core_ast_names;
+import core.core_ast_surface;
+import core.core_ast_decls;
+import core.core_ast_diag;
+import front.clone;
+import front.clone_kind;
+import .inst_text;
+import .inst_util;
+import .inst;
+import .inst_walk;
+import .inst_hoist;
+import .inst_scope;
+
+// A pool path `X.m.rest` with `X` an instance name: instance K's global
+// path for member `m`, or -1.
+fn subst_path(path: i64, env: core::List) -> i64 {
+    let x, m, rest = split3(path);
+    if m < 0 { return -1; }
+    // An instance name is local: `ns::G` is a namespace file's `G`.
+    var k = env_get(env, x);
+    if k < 0 { k = env_get(env, after_colons(x)); }
+    if k < 0 { return -1; }
+    var base = core::map_get(core::TAG_INST_POOLS, k, m);
+    if base < 0 { base = storage(k, m); }
+    if rest >= 0 { return join2(base, ".", rest); }
+    return base;
+}
+
+// A pool an index, bound, or pool-relative type names never shrinks, so no
+// `excl` member may cover it (effects §3.7).
+fn indexed_pool_excl(path: i64, env: core::List, where_: core::Line) {
+    let x, m, rest = split3(path);
+    if m < 0 { return; }
+    let k = env_get(env, x);
+    if k < 0 { return; }
+    let leaf, ns, q = core::split_name(inst::Ins::insts()[k].orig, 0);
+    let e = core::ns_effect(ns, leaf);
+    if e < 0 { return; }
+    var cover = -1;
+    let ms = core::Core::effects()[e].members;
+    for i in 0..core::len(ms) {
+        let ex = core::Core::members()[core::at(ms, i)].excl_;
+        if core::is_none(ex) { continue; }
+        if core::len(ex) == 0 { cover = core::intern("excl"); break; }
+        if core::contains(ex, m) { cover = excl_of(m); break; }
+    }
+    if cover >= 0 {
+        core::report(core::diag_new(where_.file_idx, where_.line, where_.col, msg_index_excl(x, m, cover)));
+    }
+}
+
+// Whether two lists hold the same ids.
+fn same_list(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) { if core::at(a, i) != core::at(b, i) { return false; } }
+    return true;
+}
+
+// The instance an Unresolved/Generic type argument names in env, or -1.
+fn inst_arg(t: i64, env: core::List) -> i64 {
+    var name = 0;
+    var ns = 0;
+    var nargs = 0;
+    match core::Core::types()[t].kind {
+        Unresolved u => { name = u.name; ns = u.ns; nargs = core::len(u.args); },
+        Generic g => { name = g.name; ns = g.ns; nargs = core::len(g.args); },
+        _ => { return -1; },
+    }
+    if nargs == 0 && (ns == 0 || !declares_type(ns, name)) { return env_get(env, name); }
+    return -1;
+}
+
+// Whether namespace `ns` declares a type `name`: if not, `ns::name` is the
+// file's own spelling of a generic or `Self`.
+fn declares_type(ns: i64, name: i64) -> bool {
+    return core::find_ns(ns) && (core::map_has(core::TAG_NS_STRUCT, ns, name) || core::map_has(core::TAG_NS_ENUM, ns, name)
+        || core::map_has(core::TAG_NS_ALIAS, ns, name) || core::map_has(core::TAG_NS_EFFECT, ns, name));
+}
+
+fn decl_generics(d: Decl) -> core::List {
+    if d.kind == 0 { return core::Core::functions()[d.id].generics; }
+    if d.kind == 1 { return core::Core::structs()[d.id].generics; }
+    if d.kind == 2 { return core::Core::enums()[d.id].generics; }
+    return core::Core::aliases()[d.id].generics;
+}
+
+// The innermost instance in env of the capability type `c` names, or -1.
+fn innermost_of(c: i64, env: core::List) -> i64 {
+    var name = 0;
+    var ns = 0;
+    match core::Core::types()[c].kind {
+        Unresolved u => { name = u.name; ns = u.ns; },
+        Generic g => { name = g.name; ns = g.ns; },
+        _ => { return -1; },
+    }
+    let q = effect_qname(name, ns);
+    var best = -1;
+    for i in 0..core::len(env) {
+        let k = core::Core::pairs()[core::at(env, i)].b;
+        if inst::Ins::insts()[k].orig == q && k > best { best = k; }
+    }
+    return best;
+}
+
+// A generic declaration's arguments under env: the instance one removed
+// (the specialization to make: (Decl, k), kind -1 for none), the rest
+// substituted.
+fn decl_args(q: i64, args: core::List, env: core::List) -> core::List, Decl, i64 {
+    let gi = generic_type_of(q);
+    var d = Decl { kind: -1, id: 0 };
+    var tk = -1;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(args) {
+        let a = core::at(args, i);
+        if gi >= 0 && inst::Ins::gtypes()[gi].pos == i {
+            let k = inst_arg(a, env);
+            if k >= 0 { d = inst::Ins::gtypes()[gi].d; tk = k; continue; }
+        }
+        let s = subst(a, env);
+        core::Core::scratch().push(s);
+    }
+    let out = core::close(mark);
+    // `Cell { .. }` for `Cell<G: Pools>`: the innermost instance of Pools
+    // in scope, as the expected type would supply it.
+    if d.kind < 0 && gi >= 0 {
+        let pos = inst::Ins::gtypes()[gi].pos;
+        let gd = inst::Ins::gtypes()[gi].d;
+        let gens = decl_generics(gd);
+        if core::len(out) == pos && core::len(out) + 1 == core::len(gens) {
+            let c = core::Core::generics()[core::at(gens, pos)].bound;
+            if c >= 0 {
+                let k = innermost_of(c, env);
+                if k >= 0 { d = gd; tk = k; }
+            }
+        }
+    }
+    return out, d, tk;
+}
+
+// The Struct/Enum a specialization's name denotes, or -1.
+fn spec_struct(s: i64) -> i64 {
+    let leaf, qns, q = core::split_name(s, 0);
+    return core::ns_struct(qns, leaf);
+}
+
+fn spec_enum(s: i64) -> i64 {
+    let leaf, qns, q = core::split_name(s, 0);
+    return core::ns_enum(qns, leaf);
+}
+
+// `t` with the instances env names substituted: `Node<g>` is the
+// specialization `Node__iK`, `u32 in g.nodes` names K's pool.
+fn subst(t: i64, env: core::List) -> i64 {
+    scope_check(t, env);
+    if core::len(env) == 0 { return t; }
+    var te = core::Core::types()[t];
+    var changed = false;
+    if te.ix >= 0 {
+        let ix = core::Core::typeindexes()[te.ix];
+        let p = subst_path(core::qualified(ix.ns, ix.name), env);
+        if p >= 0 {
+            indexed_pool_excl(ix.name, env, if ix.at.line > 0 { ix.at } else { te.line });
+            var nix = ix;
+            nix.name = p;
+            nix.ns = 0;
+            core::Core::typeindexes().push(nix);
+            te.ix = core::Core::typeindexes().len - 1;
+            changed = true;
+        }
+    }
+    match te.kind {
+        // By lowering, other names with arguments are resolved to Struct
+        // or Enum, and a type parameter takes none: what is left names an
+        // instance as its argument.
+        Unresolved u => {
+            let q = core::qualified(u.ns, u.name);
+            let gi = generic_type_of(q);
+            let mark = core::Core::scratch().len;
+            var target = Decl { kind: -1, id: 0 };
+            var tk = -1;
+            for i in 0..core::len(u.args) {
+                let a = core::at(u.args, i);
+                if gi >= 0 && inst::Ins::gtypes()[gi].pos == i {
+                    let k = inst_arg(a, env);
+                    if k >= 0 { target = inst::Ins::gtypes()[gi].d; tk = k; continue; }
+                }
+                core::Core::scratch().push(a);
+            }
+            let out = core::close(mark);
+            var name = u.name;
+            var ns = u.ns;
+            if target.kind >= 0 {
+                name = spec(target, tk);
+                ns = 0;
+                changed = true;
+            }
+            te.kind = core::TypeKind.Unresolved { name: name, ns: ns, args: out, varmode: u.varmode,
+                expansion_binding: u.expansion_binding, expansion_error: u.expansion_error };
+        },
+        Struct s => {
+            let q = core::Core::structs()[s.st].qname;
+            let a2, target, tk = decl_args(q, s.args, env);
+            if !same_list(a2, s.args) { changed = true; }
+            var st = s.st;
+            var inst_ = s.inst;
+            if target.kind >= 0 {
+                let id = spec_struct(spec(target, tk));
+                if id >= 0 { st = id; inst_ = -1; changed = true; }
+            }
+            te.kind = core::TypeKind.Struct { st: st, args: a2, inst: inst_ };
+        },
+        Enum e => {
+            let q = core::Core::enums()[e.en].qname;
+            let a2, target, tk = decl_args(q, e.args, env);
+            if !same_list(a2, e.args) { changed = true; }
+            var en = e.en;
+            var inst_ = e.inst;
+            if target.kind >= 0 {
+                let id = spec_enum(spec(target, tk));
+                if id >= 0 { en = id; inst_ = -1; changed = true; }
+            }
+            te.kind = core::TypeKind.Enum { en: en, args: a2, varmode: e.varmode, inst: inst_ };
+        },
+        Array a => {
+            let s2 = subst(a.sub, env);
+            if s2 != a.sub { changed = true; }
+            te.kind = core::TypeKind.Array { akind: a.akind, sub: s2, size_expr: a.size_expr, len_storage: a.len_storage,
+                has_len: a.has_len, size: a.size };
+        },
+        Slice s => {
+            let s2 = subst(s.sub, env);
+            if s2 != s.sub { changed = true; }
+            te.kind = core::TypeKind.Slice { sub: s2 };
+        },
+        Ref r => {
+            let s2 = subst(r.sub, env);
+            if s2 != r.sub { changed = true; }
+            var pool_name = r.pool_name;
+            var pool_ns = r.pool_ns;
+            let p = subst_path(core::qualified(r.pool_ns, r.pool_name), env);
+            if p >= 0 {
+                indexed_pool_excl(r.pool_name, env, te.line);
+                pool_name = p;
+                pool_ns = 0;
+                changed = true;
+            }
+            te.kind = core::TypeKind.Ref { sub: s2, optional: r.optional, len_storage: r.len_storage, has_len: r.has_len,
+                pool_name: pool_name, pool_ns: pool_ns, pool: r.pool };
+        },
+        Variant v => {
+            let a2 = subst(v.adt, env);
+            if a2 != v.adt { changed = true; }
+            te.kind = core::TypeKind.Variant { adt: a2, name: v.name, variant: v.variant };
+        },
+        // (A function type occurs only as a bound, which is not
+        // substituted; refinements are erased before lowering.)
+        _ => {},
+    }
+    if !changed { return t; }
+    var is_ref = false;
+    match core::Core::types()[t].kind {
+        Ref r => { is_ref = true; },
+        _ => {},
+    }
+    if core::Core::types()[t].ix >= 0 || is_ref { inst::Ins::stale().push(t); }
+    te.detail_id = core::alloc_detail_id();
+    te.twin = -1;
+    core::Core::types().push(te);
+    let new_t = core::Core::types().len - 1;
+    if core::surface_pool_at_has(t) { core::surface_set_pool_at(new_t, core::surface_pool_at(t)); }
+    return new_t;
+}
+
+// ---- spec: the specialization of a declaration for an instance ----
+
+fn decl_key(d: Decl) -> i64 { return d.kind * 4294967296 + d.id; }
+
+// The (qname, ns, name) of declaration d.
+fn decl_names(d: Decl) -> i64, i64, i64 {
+    if d.kind == 0 {
+        let sf = core::Core::functions()[d.id];
+        return sf.qname, sf.ns, sf.name;
+    }
+    if d.kind == 1 {
+        let st = core::Core::structs()[d.id];
+        return st.qname, st.ns, st.name;
+    }
+    if d.kind == 2 {
+        let en = core::Core::enums()[d.id];
+        return en.qname, en.ns, en.name;
+    }
+    let al = core::Core::aliases()[d.id];
+    return al.qname, al.ns, al.name;
+}
+
+// The position and name of d's instance parameter.
+fn decl_param(d: Decl, qname: i64) -> i64, i64 {
+    if d.kind == 0 {
+        for i in 0..inst::Ins::gfns().len {
+            let e = inst::Ins::gfns()[i];
+            if e.f == d.id { return e.pos, e.g; }
+        }
+        abort("decl_info: no generic function");
+    }
+    let gi = generic_type_of(qname);
+    return inst::Ins::gtypes()[gi].pos, inst::Ins::gtypes()[gi].g;
+}
+
+// `l` without element i.
+fn list_remove(l: core::List, i: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for j in 0..core::len(l) { if j != i { core::Core::scratch().push(core::at(l, j)); } }
+    return core::close(mark);
+}
+
+// The fields of a declaration under env, in new records (defaults cloned
+// and walked).
+fn spec_fields(fs: core::List, env: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(fs) {
+        var f = core::Core::fields()[core::at(fs, i)];
+        if f.ty >= 0 { f.ty = subst(f.ty, env); }
+        if f.default_val >= 0 {
+            let d2 = clone::clone_tree(f.default_val);
+            walk(d2, env);
+            f.default_val = d2;
+        }
+        core::Core::fields().push(f);
+        core::Core::scratch().push(core::Core::fields().len - 1);
+    }
+    return core::close(mark);
+}
+
+// The specialization of `d` for instance `k`, made once: its qualified name.
+fn spec(d: Decl, k: i64) -> i64 {
+    let m = core::map_get(core::TAG_INST_MEMO, decl_key(d), k);
+    if m >= 0 { return m; }
+    let qname, ns, name = decl_names(d);
+    let pos, g = decl_param(d, qname);
+    let new_name = spec_name(name, k);
+    let new_q = core::qualified(ns, new_name);
+    core::map_set(core::TAG_INST_MEMO, decl_key(d), k, new_q);
+    let shown = shown_generic(qname, inst::Ins::insts()[k].name);
+    let env = env_insert(core::empty(), g, k);
+    if d.kind == 0 {
+        show(new_q, qname);
+        var sf = core::Core::functions()[d.id];
+        sf.name = new_name;
+        sf.qname = new_q;
+        sf.generics = list_remove(sf.generics, pos);
+        sf.specs = core::empty();
+        core::Core::functions().push(sf);
+        let id = core::Core::functions().len - 1;
+        core::surface_set_fn_inst(new_name, k, g);
+        fn_types(id, env);
+        let b = core::Core::functions()[id].body;
+        if b >= 0 {
+            let b2 = clone::clone_tree(b);
+            retarget_returns(b2, name, new_name);
+            core::Core::functions()[id].body = b2;
+            walk(b2, env);
+        }
+        core::ns_add_function(ns, new_name, id);
+        let line = core::Core::functions()[id].line;
+        let node = core::new_node(core::NodeKind.FnDecl { v: id }, line);
+        core::topdecls_push(node);
+    } else if d.kind == 1 {
+        core::surface_set_fn_inst(new_name, k, g);
+        show(new_q, shown);
+        var st = core::Core::structs()[d.id];
+        st.name = new_name;
+        st.qname = new_q;
+        st.generics = list_remove(st.generics, pos);
+        st.insts = core::empty();
+        core::Core::structs().push(st);
+        let id = core::Core::structs().len - 1;
+        core::ns_set_struct(ns, new_name, id);
+        let fs = spec_fields(core::Core::structs()[id].fields, env);
+        core::Core::structs()[id].fields = fs;
+        let line = core::Core::structs()[id].line;
+        let node = core::new_node(core::NodeKind.StructDecl { v: id }, line);
+        core::topdecls_push(node);
+    } else if d.kind == 2 {
+        show(new_q, shown);
+        var en = core::Core::enums()[d.id];
+        en.name = new_name;
+        en.qname = new_q;
+        en.generics = list_remove(en.generics, pos);
+        en.insts = core::empty();
+        core::Core::enums().push(en);
+        let id = core::Core::enums().len - 1;
+        core::ns_set_enum(ns, new_name, id);
+        // The copy's variants are its own records.
+        let vs = core::Core::enums()[id].variants;
+        let mark = core::Core::scratch().len;
+        for v in 0..core::len(vs) {
+            var sv = core::Core::variants()[core::at(vs, v)];
+            sv.fields = spec_fields(sv.fields, env);
+            core::Core::variants().push(sv);
+            core::Core::scratch().push(core::Core::variants().len - 1);
+        }
+        core::Core::enums()[id].variants = core::close(mark);
+        let line = core::Core::enums()[id].line;
+        let node = core::new_node(core::NodeKind.EnumDecl { v: id }, line);
+        core::topdecls_push(node);
+    } else {
+        var al = core::Core::aliases()[d.id];
+        al.name = new_name;
+        al.qname = new_q;
+        al.generics = list_remove(al.generics, pos);
+        al.ty = subst(al.ty, env);
+        core::Core::aliases().push(al);
+        core::ns_set_alias(ns, new_name, core::Core::aliases().len - 1);
+    }
+    return new_q;
+}

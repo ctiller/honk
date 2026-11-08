@@ -1,0 +1,297 @@
+// A capability a function-value parameter's constraint names is handled by
+// the receiver around each call of the value (honk0
+// lower_effects/receiver.rs; effects §3.4). honk0 binds handlers
+// statically, so for a block literal passed to such a receiver it copies the
+// receiver for that block, as a function nested where the call is, with each
+// call of the parameter replaced by the block's body: the receiver's
+// handlers then enclose it, and its captures still resolve.
+//
+// This applies to the shape honk0 can copy: a top-level receiver generic
+// over that one parameter, which calls the parameter by name and passes it
+// nowhere else; a block literal that may `return` is copied as a statement
+// of a function whose results are written (`receiver_return`).
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import .le_state;
+import .le_rows;
+import .le_receiver_return;
+
+// The receiver's function, if `callee` names one: its only generic must be
+// a function-value parameter whose constraint names a capability. Returns
+// the function (-1: none), the parameter's name, and the capabilities'
+// qualified names.
+fn receiver(callee: i64) -> i64, i64, core::List {
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+            let fs = ns_functions(q_ns, leaf);
+            if core::len(fs) != 1 { return -1, 0, core::empty(); }
+            let f = core::at(fs, 0);
+            let sf = core::Core::functions()[f];
+            if sf.is_nested || core::len(sf.generics) != 1 { return -1, 0, core::empty(); }
+            let g = core::Core::generics()[core::at(sf.generics, 0)];
+            let t = g.bound;
+            if t < 0 { return -1, 0, core::empty(); }
+            var is_fn = false;
+            match core::Core::types()[t].kind {
+                Fn x => { is_fn = true; },
+                _ => {},
+            }
+            if !is_fn || core::len(core::Core::types()[t].effects) == 0 { return -1, 0, core::empty(); }
+            let es = core::Core::types()[t].effects;
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(es) {
+                let e = core::Core::effectrefs()[core::at(es, i)];
+                core::Core::scratch().push(effect_qname(e.name, e.ns));
+            }
+            return f, g.name, core::close(mark);
+        },
+        _ => { return -1, 0, core::empty(); },
+    }
+}
+
+fn callee_named(callee: i64, g: i64) -> bool {
+    match core::Core::nodes()[callee].kind {
+        Ident id => { return id.name == g; },
+        _ => { return false; },
+    }
+}
+
+// Whether `n` names `g` other than as the callee of a call, or returns.
+fn escapes(n: i64, g: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            if callee_named(c.callee, g) {
+                for i in 0..core::len(c.args) {
+                    if escapes(core::at(c.args, i), g) { return true; }
+                }
+                return false;
+            }
+        },
+        Ident id => { if id.name == g { return true; } },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        if escapes(core::at(kids, i), g) { return true; }
+    }
+    return false;
+}
+
+// Pushes on scratch the value counts of the returns in `n` (not in nested
+// functions).
+fn returns(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Return r => { core::Core::scratch().push(core::len(r.vals)); },
+        _ => {},
+    }
+    match core::Core::nodes()[n].kind {
+        FnDecl f => { return; },
+        FunVal f => { return; },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { returns(core::at(kids, i)); }
+}
+
+// Whether a `with` in `n` handling one of `effects` encloses a call of `g`.
+fn handles_around(n: i64, g: i64, effects: core::List, inside0: bool) -> bool {
+    var inside = inside0;
+    let we = with_effect(n);
+    if we >= 0 && core::contains(effects, we) { inside = true; }
+    match core::Core::nodes()[n].kind {
+        Call c => { if callee_named(c.callee, g) && inside { return true; } },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        if handles_around(core::at(kids, i), g, effects, inside) { return true; }
+    }
+    return false;
+}
+
+// Replaces each call of `g` in `n` with the block's body, its parameters
+// bound to the call's arguments.
+fn inline_calls(n: i64, g: i64, params: core::List, body: i64) {
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { inline_calls(core::at(kids, i), g, params, body); }
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            if !callee_named(c.callee, g) { return; }
+            let line = core::Core::nodes()[n].line;
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(params) {
+                if i >= core::len(c.args) { break; }
+                let p = core::Core::params()[core::at(params, i)];
+                core::Core::scratch().push(decl_node(p.name, false, p.ty, core::at(c.args, i), line));
+            }
+            let b = clone::clone_tree(body);
+            let stmts = core::close(mark);
+            core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: b, broken_at: -1 };
+        },
+        _ => {},
+    }
+}
+
+// The first call in statement `n` (not in nested functions) passing a block
+// literal to a receiver that handles its constraint's capability: the call,
+// the receiver, the parameter's name and the block (call -1: none).
+fn find_call(n: i64) -> i64, i64, i64, i64 {
+    match core::Core::nodes()[n].kind {
+        FnDecl d => { return -1, 0, 0, 0; },
+        Call c => {
+            if c.trailing >= 0 && core::len(c.args) == 0 {
+                var is_fv = false;
+                match core::Core::nodes()[c.trailing].kind {
+                    FunVal x => { is_fv = true; },
+                    _ => {},
+                }
+                if is_fv {
+                    let f, g, effects = receiver(c.callee);
+                    if f >= 0 {
+                        let body = core::Core::functions()[f].body;
+                        if body >= 0 && !escapes(body, g) && handles_around(body, g, effects, false) {
+                            return n, f, g, c.trailing;
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        let a, b, c2, d = find_call(core::at(kids, i));
+        if a >= 0 { return a, b, c2, d; }
+    }
+    return -1, 0, 0, 0;
+}
+
+fn copy_receivers() {
+    var next = 0;
+    let n0 = core::Core::nodes().len;
+    for blk in 0..n0 {
+        var bstmts = core::empty();
+        var btail = -1;
+        match core::Core::nodes()[blk].kind {
+            Block b => { bstmts = b.stmts; btail = b.tail; },
+            _ => { continue; },
+        }
+        var i = 0;
+        var stmts = bstmts;
+        var tail = btail;
+        // The statements, then the tail (the copy goes before it).
+        while i <= core::len(stmts) {
+            var cur = -1;
+            if i < core::len(stmts) {
+                cur = core::at(stmts, i);
+            } else if i == core::len(stmts) {
+                cur = tail;
+            }
+            if cur < 0 { break; }
+            let call, f, g, fv = find_call(cur);
+            if call < 0 { i++; continue; }
+            var fparams = core::empty();
+            var fbody = -1;
+            match core::Core::nodes()[fv].kind {
+                FunVal x => { fparams = x.params; fbody = x.body; },
+                _ => { i++; continue; },
+            }
+            // A block that may return from its function: as a statement of
+            // that function, whose results are written.
+            var has_escape = false;
+            var esc = Escape { flag: 0, values: core::empty(), copy_ret: core::empty() };
+            var esc_rets = core::empty();
+            let cm = core::Core::scratch().len;
+            returns(fbody);
+            let counts = core::close(cm);
+            if core::len(counts) > 0 {
+                let ef = enclosing_fn(core::Core::nodes()[call].line);
+                var rets = core::none();
+                if ef >= 0 {
+                    let r = core::Core::functions()[ef].rets;
+                    var ok = true;
+                    for k in 0..core::len(counts) {
+                        let c = core::at(counts, k);
+                        if !(c == core::len(r) || (c == 1 && core::len(r) > 1)) { ok = false; }
+                    }
+                    if ok { rets = r; }
+                }
+                // (Each return gives the function's results, or one call
+                // giving them all.)
+                // (A tail that is the call itself becomes a statement, its
+                // value, if it has one, named for the tail.)
+                let nrets = core::len(core::Core::functions()[f].rets);
+                let as_stmt = i < core::len(stmts) || (cur == call && nrets <= 1);
+                if rets.n < 0 || !as_stmt {
+                    i++;
+                    continue;
+                }
+                if i == core::len(stmts) {
+                    let tline = core::Core::nodes()[call].line;
+                    let tname = core::intern(f"__fv_tail{next + 1}");
+                    if nrets == 0 {
+                        stmts = core::push(stmts, call);
+                        tail = -1;
+                    } else {
+                        stmts = core::push(stmts, let_decl(tname, call, tline));
+                        tail = ident_node(tname, 0, tline);
+                    }
+                }
+                let vm = core::Core::scratch().len;
+                for k in 0..core::len(rets) {
+                    core::Core::scratch().push(core::intern(f"__fv_value{next + 1}_{k}"));
+                }
+                let values = core::close(vm);
+                esc = Escape { flag: core::intern(f"__fv_returned{next + 1}"), values: values, copy_ret: core::Core::functions()[f].rets };
+                esc_rets = rets;
+                has_escape = true;
+            }
+            var body = fbody;
+            if has_escape {
+                body = clone::clone_tree(fbody);
+                rewrite_returns(body, esc);
+            }
+            next++;
+            let line = core::Core::nodes()[call].line;
+            let copied, c = clone::clone_fn(f, line);
+            let name = core::intern(f"{core::text(core::Core::functions()[f].name)}__fv{next}");
+            core::Core::functions()[c].name = name;
+            core::Core::functions()[c].qname = name;
+            core::Core::functions()[c].ns = 0;
+            core::Core::functions()[c].is_nested = true;
+            core::Core::functions()[c].is_pub = false;
+            core::Core::functions()[c].generics = core::empty();
+            core::Core::functions()[c].specs = core::empty();
+            let cbody = core::Core::functions()[c].body;
+            if cbody >= 0 { inline_calls(cbody, g, fparams, body); }
+            match core::Core::nodes()[call].kind {
+                Call cc => {
+                    core::Core::nodes()[call].kind = core::NodeKind.Call { callee: cc.callee, tyargs: core::empty(), args: cc.args, trailing: -1 };
+                    core::Core::nodes()[cc.callee].kind = core::NodeKind.Ident { name: name, ns: 0 };
+                },
+                _ => {},
+            }
+            stmts = core::insert(stmts, i, copied);
+            i += 2;
+            if has_escape {
+                let line2 = core::Core::nodes()[call].line;
+                let dm = core::Core::scratch().len;
+                let check = around_call(esc, esc_rets, line2);
+                let decls = core::close(dm);
+                stmts = core::insert(stmts, i, check);
+                let nd = core::len(decls);
+                for k in 0..nd { stmts = core::insert(stmts, i - 2 + k, core::at(decls, k)); }
+                i += 1 + nd;
+            }
+        }
+        match core::Core::nodes()[blk].kind {
+            Block b => {
+                core::Core::nodes()[blk].kind = core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: b.broken_at };
+            },
+            _ => {},
+        }
+    }
+}

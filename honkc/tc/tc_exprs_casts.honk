@@ -1,0 +1,505 @@
+// Redundant-cast judging: the checker's record of which `as` casts a
+// numeric expression made unnecessary, and the verdicts it reports
+// (honk0 typecheck/exprs_casts.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+// A CastAlt of the castalts map: pool id in Tc::castaltrecs(), -1 = none.
+fn xc_alt_of(n: i64) -> i64 {
+    return core::map_get(core::TAG_TC_CASTALTS, n, 0);
+}
+
+// The operand and target type of the AsCast node n (to_type if resolved).
+fn xc_cast_parts(n: i64) -> i64, i64 {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        AsCast c => {
+            return c.expr, (if node.to_type >= 0 { node.to_type } else { c.ty });
+        },
+        _ => {},
+    }
+    return -1, -1;
+}
+
+fn in_generic_code() -> bool {
+    var i = tc::Tc::frames().len - 1;
+    while i >= 0 {
+        let fr = tc::Tc::frames()[i];
+        if fr.isfunval && !fr.isdefault { return true; }
+        if fr.sf >= 0 && core::function_is_generic(core::Core::functions()[fr.sf]) { return true; }
+        if fr.defaultfn >= 0 && core::function_is_generic(core::Core::functions()[fr.defaultfn]) { return true; }
+        var sp = fr.lexspec;
+        while sp >= 0 {
+            let spec = core::spec_at(sp);
+            if core::len(spec.bindings) != 0 || core::function_is_generic(core::Core::functions()[spec.sf]) { return true; }
+            sp = spec.lex_parent;
+        }
+        if fr.isdefault || fr.lexframe < 0 || fr.lexframe >= i { return false; }
+        i = fr.lexframe;
+    }
+    return false;
+}
+
+fn converts(v: core::Val, t: i64) -> bool {
+    if v.ty < 0 { return false; }
+    let vt = tc::load_type(v.ty);
+    let tt = core::Core::types()[t];
+    match tt.kind {
+        PrimInt tp => {
+            let ts = tp.v;
+            let vk = core::Core::types()[vt].kind;
+            var vts = core::IntStorage.I64;
+            match vk {
+                PrimInt vp => { vts = vp.v; },
+                _ => { return false; },
+            }
+            if tt.ix >= 0 {
+                let vix = core::Core::types()[vt].ix;
+                if vix < 0 { return false; }
+                let t_ix = core::Core::typeindexes()[tt.ix];
+                let v_ix = core::Core::typeindexes()[vix];
+                return v_ix.arr == t_ix.arr && (t_ix.upto || !v_ix.upto) && tc::implicit_int(vts, ts);
+            }
+            if vts == ts { return true; }
+            if v.ck == core::ConstKind.Int || (v.litint && ts != core::IntStorage.Varint) {
+                if v.litint { return tc::consts_fit(v, ts); }
+                return core::fits_int_storage(v.ival, v.uns, ts);
+            }
+            if ts == core::IntStorage.Varint { return vts != core::IntStorage.U64; }
+            return tc::implicit_int(vts, ts);
+        },
+        PrimFloat tf => {
+            if core::is_int_t(core::Core::types()[vt]) { return true; }
+            let vk = core::Core::types()[vt].kind;
+            match vk {
+                PrimFloat vf => {
+                    if vf.is_f32 == tf.is_f32 { return true; }
+                    if tf.is_f32 { return tc::lit_float(v); }
+                    return vf.is_f32;
+                },
+                _ => { return false; },
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn same_num_val(a: core::Val, b: core::Val) -> bool {
+    if a.ty < 0 || b.ty < 0 { return false; }
+    let lat = tc::load_type(a.ty);
+    let lbt = tc::load_type(b.ty);
+    if !tc::same_num(lat, lbt) { return false; }
+    if a.ck != b.ck || a.litfloat != b.litfloat || a.litint != b.litint || a.flexint != b.flexint
+        || a.unsized != b.unsized || a.notconst != b.notconst { return false; }
+    if a.notconst && a.litlo != b.litlo { return false; }
+    if a.ck == core::ConstKind.Int && (a.ival != b.ival || a.uns != b.uns) { return false; }
+    if a.ck == core::ConstKind.Flt && a.fval != b.fval { return false; }
+    return !a.litint || (a.litlo == b.litlo && a.lithi == b.lithi);
+}
+
+fn same_reach(a: CastAlt, at: i64, typed: bool) -> bool {
+    let cv = a.operand;
+    if cv.ty < 0 { return false; }
+    let st = tc::load_type(cv.ty);
+    let child, tt = xc_cast_parts(a.cast);
+    if (cv.litfloat && cv.ck == core::ConstKind.None) || cv.litint {
+        return tc::same_num(st, tt) && tc::same_num(tt, at);
+    }
+    if typed && tc::is_branch_construct(child) && !tc::same_num(st, at) { return false; }
+    var rounds = false;
+    if core::is_int_t(core::Core::types()[st]) {
+        match core::Core::types()[tt].kind {
+            PrimFloat f => { rounds = true; },
+            _ => {},
+        }
+    } else {
+        rounds = !tc::same_num(st, tt);
+    }
+    return !rounds || tc::same_num(tt, at);
+}
+
+fn reaches_cast(a: CastAlt, at: i64, typed: bool) -> bool {
+    if a.pending {
+        return a.settle < 0 || tc::same_num(at, a.settle);
+    }
+    return same_reach(a, at, typed);
+}
+
+fn note_cast(x: i64, raw: core::Val, cv: core::Val, v: core::Val) {
+    let child, to_type = xc_cast_parts(x);
+    let removable = !in_generic_code() && converts(cv, to_type);
+    let ai = xc_alt_of(child);
+    if ai >= 0 {
+        let a = tc::Tc::castaltrecs()[ai];
+        var same = false;
+        if a.pending {
+            same = a.settle < 0 || !core::is_f32(core::Core::types()[a.settle]);
+        } else {
+            same = same_reach(a, to_type, false);
+        }
+        var reason = 0;
+        if same {
+            reason = cast_reason(a, if a.reach >= 0 { a.reach } else { to_type }, !a.pending);
+        }
+        var dependson = -1;
+        if removable {
+            let o = core::Core::nodes()[x].origin;
+            dependson = if o >= 0 { o } else { x };
+        }
+        cast_verdict(a, reason, dependson);
+    }
+    if !removable { return; }
+    var a = castalt_default();
+    a.cast = x;
+    a.operand = cv;
+    a.raw = raw;
+    a.alt = cv;
+    tc::Tc::castaltrecs().push(a);
+    core::map_set(core::TAG_TC_CASTALTS, x, 0, tc::Tc::castaltrecs().len - 1);
+    if !same_num_val(cv, v) { core::map_set(core::TAG_TC_CASTTYPED, x, 0, 1); }
+}
+
+fn follow_cast(n: i64, a: CastAlt, tv: core::Val, v: core::Val, at: i64) {
+    if tv.ty < 0 { cast_verdict(a, 0, -1); return; }
+    var next = a;
+    next.alt = tv;
+    next.pending = true;
+    let v_ty = v.ty;
+    var vfloat = false;
+    match core::Core::types()[v_ty].kind {
+        PrimFloat f => { vfloat = true; },
+        _ => {},
+    }
+    if tv.litfloat && !v.litfloat && vfloat {
+        let cv = a.operand;
+        var settle = -1;
+        if a.pending {
+            settle = a.settle;
+        } else if cv.litfloat && cv.ck == core::ConstKind.None {
+            if cv.ty >= 0 { settle = tc::load_type(cv.ty); }
+        } else {
+            let c, tt = xc_cast_parts(a.cast);
+            settle = tt;
+        }
+        if settle < 0 { cast_verdict(a, 0, -1); return; }
+        let lv_ty = tc::load_type(v_ty);
+        if !tc::same_num(settle, lv_ty) || !reaches_cast(a, settle, false) {
+            cast_verdict(a, 0, -1);
+            return;
+        }
+        next.settle = settle;
+        next.reach = if a.reach >= 0 { a.reach } else { settle };
+    } else {
+        if at < 0 { cast_verdict(a, 0, -1); return; }
+        if !reaches_cast(a, at, false) { cast_verdict(a, 0, -1); return; }
+        if same_num_val(tv, v) {
+            let reason = cast_reason(a, if a.reach >= 0 { a.reach } else { at }, false);
+            cast_verdict(a, reason, -1);
+            return;
+        }
+        let ltv = tc::load_type(tv.ty);
+        let lv = tc::load_type(v_ty);
+        if !tc::same_num(ltv, lv) || tv.litfloat || v.litfloat || tv.litint || v.litint || tv.flexint || v.flexint {
+            cast_verdict(a, 0, -1);
+            return;
+        }
+        next.settle = -1;
+        next.reach = if a.reach >= 0 { a.reach } else { at };
+    }
+    tc::Tc::castaltrecs().push(next);
+    core::map_set(core::TAG_TC_CASTALTS, n, 0, tc::Tc::castaltrecs().len - 1);
+    core::map_set(core::TAG_TC_CASTTYPED, n, 0, 1);
+}
+
+// One operand of judge_binary_casts: whether it carries a cast alternative,
+// the alternative, its re-typed value and result type, and whether the
+// operand alone already gives the binary's type.
+struct XcSide {
+    has: bool,
+    alone: bool,
+    alt: CastAlt,
+    tv: core::Val,
+    tct: i64,   // -1 = none
+}
+
+fn xc_same(cmp: bool, tv: core::Val, tct: i64, ct: i64, v: core::Val) -> bool {
+    if tv.ty < 0 { return false; }
+    if cmp { return tc::same_num(tct, ct); }
+    return same_num_val(tv, v);
+}
+
+fn xc_side(b: i64, s: i64, node: i64, lv: core::Val, rv: core::Val, v: core::Val, cmp: bool, ct: i64) -> XcSide {
+    var sd = XcSide { has: false, alone: false, alt: castalt_default(), tv: core::val_default(), tct: -1 };
+    let ai = xc_alt_of(node);
+    if ai < 0 { return sd; }
+    sd.has = true;
+    sd.alt = tc::Tc::castaltrecs()[ai];
+    let left_v = if s != 0 { lv } else { sd.alt.alt };
+    let right_v = if s != 0 { sd.alt.alt } else { rv };
+    var tct: i64 = -1;
+    sd.tv = tc::numeric_binary(b, left_v, right_v, tct, true);
+    sd.tct = tct;
+    sd.alone = xc_same(cmp, sd.tv, tct, ct, v) && tct >= 0 && reaches_cast(sd.alt, tct, false);
+    return sd;
+}
+
+fn xc_judge_side(b: i64, s: i64, sd: XcSide, other_alone: bool, both: bool, together: bool, cmp: bool, v: core::Val) {
+    if !sd.has { return; }
+    if !cmp && !both {
+        follow_cast(b, sd.alt, sd.tv, v, sd.tct);
+        return;
+    }
+    let redundant = sd.alone && (!both || together || (if s != 0 { true } else { !other_alone }));
+    var reason = 0;
+    if redundant {
+        let reach = if sd.alt.reach >= 0 { sd.alt.reach } else { sd.tct };
+        reason = cast_reason(sd.alt, reach, false);
+    }
+    cast_verdict(sd.alt, reason, -1);
+}
+
+fn judge_binary_casts(b: i64, l: i64, r: i64, lv: core::Val, rv: core::Val, v: core::Val, ct: i64) {
+    var cmp = false;
+    if v.ty >= 0 {
+        match core::Core::types()[v.ty].kind {
+            PrimBool => { cmp = true; },
+            _ => {},
+        }
+    }
+    let s0 = xc_side(b, 0, l, lv, rv, v, cmp, ct);
+    let s1 = xc_side(b, 1, r, lv, rv, v, cmp, ct);
+    let both = core::map_has(core::TAG_TC_CASTTYPED, l, 0) && core::map_has(core::TAG_TC_CASTTYPED, r, 0);
+    var together = false;
+    if both {
+        var tct: i64 = -1;
+        let tv = tc::numeric_binary(b, s0.alt.alt, s1.alt.alt, tct, true);
+        together = xc_same(cmp, tv, tct, ct, v) && tct >= 0
+            && reaches_cast(s0.alt, tct, false) && reaches_cast(s1.alt, tct, false);
+    }
+    xc_judge_side(b, 0, s0, s1.alone, both, together, cmp, v);
+    xc_judge_side(b, 1, s1, s0.alone, both, together, cmp, v);
+}
+
+fn judge_unary_cast(u: i64, c: i64, r: core::Val) {
+    let ai = xc_alt_of(c);
+    if ai < 0 { return; }
+    let a = tc::Tc::castaltrecs()[ai];
+    let tr = tc::numeric_unary(u, a.alt, true);
+    let at = if tr.ty >= 0 { tc::load_type(tr.ty) } else { -1 };
+    follow_cast(u, a, tr, r, at);
+}
+
+fn judge_cast_at(n: i64, dt_opt: i64, v: core::Val) {
+    let ai = xc_alt_of(n);
+    if ai < 0 { return; }
+    let a = tc::Tc::castaltrecs()[ai];
+    let tv = a.alt;
+    var dt = -1;
+    var same = false;
+    if core::map_has(core::TAG_TC_BUILTINFALLBACK, n, 0) {
+        dt = core::Core::sc().void_type;
+        same = false;
+    } else if dt_opt < 0 || dt_opt == core::Core::sc().void_type {
+        dt = tc::load_type(v.ty);
+        same = same_num_val(tv, v);
+    } else {
+        dt = dt_opt;
+        var num = core::is_int_t(core::Core::types()[dt]);
+        match core::Core::types()[dt].kind {
+            PrimFloat f => { num = true; },
+            _ => {},
+        }
+        same = num && converts(tv, dt) && reaches_cast(a, dt, true);
+    }
+    var reason = 0;
+    if same { reason = cast_reason(a, if a.reach >= 0 { a.reach } else { dt }, false); }
+    cast_verdict(a, reason, -1);
+}
+
+// "an i32" / "a u8": the type's name with its article.
+fn xc_an(t: i64) -> i64 {
+    let s = tc::type_str(t);
+    let tx = core::text(s);
+    var out: u8[>..] = [];
+    if tx.len >= 1 && (tx[0] == 'i' || tx[0] == 'f') { out.append("an "); } else { out.append("a "); }
+    out.append(tx);
+    return core::intern(out);
+}
+
+fn cast_reason(a: CastAlt, reach: i64, bycast: bool) -> i64 {
+    let cv = a.operand;
+    let st = tc::load_type(cv.ty);
+    let child, tt = xc_cast_parts(a.cast);
+    let what = core::text(tc::expr_str(child));
+    let literal = cv.ck != core::ConstKind.None || cv.litint || cv.litfloat;
+    var out: u8[>..] = [];
+    if !literal && tc::same_num(st, tt) {
+        let tts = core::text(tc::type_str(tt));
+        format(out, f"{what} is already {tts}");
+        return core::intern(out);
+    }
+    if bycast {
+        let reach_s = core::text(tc::type_str(reach));
+        format(out, f"the cast to {reach_s} around it converts {what} as well");
+        return core::intern(out);
+    }
+    if !literal && tc::same_num(st, reach) {
+        let reach_s = core::text(tc::type_str(reach));
+        format(out, f"{what} is already {reach_s} here");
+        return core::intern(out);
+    }
+    if cv.ck == core::ConstKind.Int && core::is_int_t(core::Core::types()[reach]) {
+        let cstr = core::text(tc::const_str(cv));
+        let reach_s = core::text(tc::type_str(reach));
+        if cv.constfrom >= 0 {
+            format(out, f"{what} is {cstr}, which fits {reach_s} here");
+        } else {
+            format(out, f"{cstr} fits {reach_s} here");
+        }
+        return core::intern(out);
+    }
+    if cv.ck != core::ConstKind.None || cv.litfloat {
+        let an_reach = core::text(xc_an(reach));
+        format(out, f"{what} is {an_reach} here");
+        return core::intern(out);
+    }
+    if cv.litint {
+        let reach_s = core::text(tc::type_str(reach));
+        let lo = cv.litlo;
+        let hi = cv.lithi;
+        format(out, f"its constants {lo} to {hi} fit {reach_s} here");
+        return core::intern(out);
+    }
+    let an_st = core::text(xc_an(st));
+    let reach_s = core::text(tc::type_str(reach));
+    format(out, f"{an_st} converts to {reach_s} implicitly here");
+    return core::intern(out);
+}
+
+fn cast_verdict(a: CastAlt, reason: i64, dependson: i64) {
+    if tc::Tc::st().quiet { return; }
+    let cast_id = a.cast;
+    let o = core::Core::nodes()[cast_id].origin;
+    let origin_id = if o >= 0 { o } else { cast_id };
+    var w = warning_default();
+    w.cast = origin_id;
+    w.redundant = reason != 0;
+    if w.redundant {
+        var unchecked = false;
+        var ty = 0;
+        let node = core::Core::nodes()[cast_id];
+        match node.kind {
+            AsCast c => {
+                unchecked = c.unchecked;
+                ty = if node.to_type >= 0 { node.to_type } else { c.ty };
+            },
+            _ => {},
+        }
+        let as_prefix = if unchecked { "as! " } else { "as " };
+        let ty_s = core::text(tc::type_str(ty));
+        let rs = core::text(reason);
+        var out: u8[>..] = [];
+        format(out, f"redundant `{as_prefix}{ty_s}`: {rs}");
+        let ls, le = clone::loc_of_node(cast_id);
+        w.diag = core::diag_from_loc(core::diagloc_from_range(ls, le), core::intern(out), core::empty());
+        w.dependson = dependson;
+    }
+    if tc::warnings_held() {
+        tc::Tc::pendingwarnings().push(w);
+        tc::Tc::st().cur.pendingwarnings = core::push(tc::Tc::st().cur.pendingwarnings, tc::Tc::pendingwarnings().len - 1);
+    } else {
+        tc::Tc::castverdicts().push(w);
+    }
+}
+
+// The node's file/line/verdict-index key for ordering the reports.
+fn xc_before(i: i64, j: i64) -> bool {
+    let ci = tc::Tc::castverdicts()[i].cast;
+    let cj = tc::Tc::castverdicts()[j].cast;
+    let li = core::Core::nodes()[ci].line;
+    let lj = core::Core::nodes()[cj].line;
+    if li.file_idx != lj.file_idx { return li.file_idx < lj.file_idx; }
+    if li.line != lj.line { return li.line < lj.line; }
+    return i < j;
+}
+
+// Whether the cast x is reported redundant: every cast it depends on is
+// not (honk0's check_warn over the tally maps).
+fn xc_check_warn(x: i64) -> bool {
+    let known = core::map_find(core::TAG_TC_CASTWARNS, x, 0);
+    if known >= 0 { return core::Core::entries()[known].v == 1; }
+    if core::map_has(core::TAG_TC_CASTVISITING, x, 0) { return false; }
+    core::map_set(core::TAG_TC_CASTVISITING, x, 0, 1);
+    var res = false;
+    let first = core::map_get(core::TAG_TC_CASTFIRST, x, 0);
+    if first >= 0 && !core::map_has(core::TAG_TC_CASTNEEDED, x, 0) {
+        res = true;
+        // The dependencies in the order they were recorded (the map walks newest first).
+        let mark = tc::Tc::scratch().len;
+        var e = core::map_find(core::TAG_TC_CASTDEPS, x, 0);
+        while e >= 0 {
+            tc::Tc::scratch().push(core::Core::entries()[e].v);
+            e = core::map_next(e);
+        }
+        var k = tc::Tc::scratch().len - 1;
+        while k >= mark {
+            let d = tc::Tc::scratch()[k];
+            if xc_check_warn(d) { res = false; break; }
+            k--;
+        }
+        tc::Tc::trim_scratch(mark);
+    }
+    core::map_del(core::TAG_TC_CASTVISITING, x, 0);
+    core::map_set(core::TAG_TC_CASTWARNS, x, 0, if res { 1 } else { 0 });
+    return res;
+}
+
+fn report_redundant_casts() {
+    tc::flush_warnings();
+    // tally: cast -> first redundant verdict index (-1 = none yet)
+    let nverdicts = tc::Tc::castverdicts().len;
+    for i in 0..nverdicts {
+        let w = tc::Tc::castverdicts()[i];
+        if w.cast < 0 { continue; }
+        if !core::map_has(core::TAG_TC_CASTFIRST, w.cast, 0) { core::map_set(core::TAG_TC_CASTFIRST, w.cast, 0, -1); }
+        if !w.redundant {
+            core::map_set(core::TAG_TC_CASTNEEDED, w.cast, 0, 1);
+            continue;
+        }
+        if w.dependson >= 0 { core::map_add(core::TAG_TC_CASTDEPS, w.cast, 0, w.dependson); }
+        if core::map_get(core::TAG_TC_CASTFIRST, w.cast, 0) < 0 { core::map_set(core::TAG_TC_CASTFIRST, w.cast, 0, i); }
+    }
+    let mark = tc::Tc::scratch().len;
+    var e = core::map_scan(core::TAG_TC_CASTFIRST, 0);
+    while e >= 0 {
+        let x = core::Core::entries()[e].k1;
+        let first = core::Core::entries()[e].v;
+        if xc_check_warn(x) { tc::Tc::scratch().push(first); }
+        e = core::map_scan(core::TAG_TC_CASTFIRST, e + 1);
+    }
+    // Insertion sort by (file, line, index).
+    let n = tc::Tc::scratch().len;
+    var i = mark + 1;
+    while i < n {
+        let key = tc::Tc::scratch()[i];
+        var j = i - 1;
+        while j >= mark && xc_before(key, tc::Tc::scratch()[j]) {
+            tc::Tc::scratch()[j + 1] = tc::Tc::scratch()[j];
+            j--;
+        }
+        tc::Tc::scratch()[j + 1] = key;
+        i++;
+    }
+    for k in mark..n {
+        core::warn(tc::Tc::castverdicts()[tc::Tc::scratch()[k]].diag);
+    }
+    tc::Tc::trim_scratch(mark);
+}

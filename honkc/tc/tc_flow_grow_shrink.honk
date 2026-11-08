@@ -1,0 +1,321 @@
+// Grow-shrink arrays in the flow: where one is reachable and where a
+// reference may be stored (honk0 typecheck/flow_grow_shrink.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import .tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+fn type_contains_grow_shrink(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return a.akind == core::ArrayKind.GrowShrink; },
+        Struct s => {
+            if s.inst < 0 { return false; }
+            let si = core::Core::structinsts()[s.inst];
+            if si.sclass == core::SizeClass.Root { return false; }
+            for i in 0..core::len(si.ftypes) {
+                let ft = core::at(si.ftypes, i);
+                if ft >= 0 && type_contains_grow_shrink(ft) { return true; }
+            }
+            return false;
+        },
+        Variant v => {
+            if v.variant < 0 { return false; }
+            var ei_inst = -1;
+            match core::Core::types()[v.adt].kind {
+                Enum e => { ei_inst = e.inst; },
+                _ => {}
+            }
+            if ei_inst < 0 { return false; }
+            let ei = core::Core::enuminsts()[ei_inst];
+            if ei.var_class == core::SizeClass.Root { return false; }
+            if v.variant < core::len(ei.vftypes) {
+                // vftypes[v]: a list stored as a Pair id
+                let pr = core::Core::pairs()[core::at(ei.vftypes, v.variant)];
+                let fts = core::List { first: pr.a, n: pr.b };
+                for i in 0..core::len(fts) {
+                    let ft = core::at(fts, i);
+                    if ft >= 0 && type_contains_grow_shrink(ft) { return true; }
+                }
+            }
+            return false;
+        },
+        _ => { return false; }
+    }
+}
+
+fn contains_grow_shrink(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return a.akind == core::ArrayKind.GrowShrink; },
+        Struct s => {
+            if class_of(t) == core::SizeClass.Root { return false; }
+            return any_field(t) { ft => contains_grow_shrink(ft) };
+        },
+        Variant v => {
+            if class_of(t) == core::SizeClass.Root { return false; }
+            return any_field(t) { ft => contains_grow_shrink(ft) };
+        },
+        _ => { return false; }
+    }
+}
+
+// The resizable array t holds, or -1.
+fn resizable_array_in(t: i64) -> i64 {
+    if class_of(t) != core::SizeClass.Resizable { return -1; }
+    var is_arr = false;
+    match core::Core::types()[t].kind {
+        Array a => { is_arr = true; },
+        _ => {}
+    }
+    if is_arr { return t; }
+    var arr = -1;
+    any_field(t) { ft => {
+        arr = resizable_array_in(ft);
+        arr >= 0
+    } };
+    return arr;
+}
+
+fn is_grow_shrink_root(r: i64) -> bool {
+    if r < 0 { return false; }
+    let vd = core::Core::vardefs()[r];
+    if vd.grow_shrink { return true; }
+    return vd.ty >= 0 && type_contains_grow_shrink(vd.ty);
+}
+
+// The element types of the grow-shrink arrays in t, pushed on the checker's
+// scratch (the caller trims it back to its mark).
+fn grow_shrink_elems(t: i64) {
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.GrowShrink {
+                tc::Tc::scratch().push(a.sub);
+            } else {
+                grow_shrink_elems(a.sub);
+            }
+        },
+        Struct s => { each_field(t) { ft => grow_shrink_elems(ft) }; },
+        Variant v => { each_field(t) { ft => grow_shrink_elems(ft) }; },
+        _ => {}
+    }
+}
+
+fn grow_shrink_contains(t: i64, of: i64) -> bool {
+    let mark = tc::Tc::scratch().len;
+    grow_shrink_elems(t);
+    var found = false;
+    var i = mark;
+    while i < tc::Tc::scratch().len && !found {
+        found = can_contain(tc::Tc::scratch()[i], of);
+        i++;
+    }
+    tc::Tc::trim_scratch(mark);
+    return found;
+}
+
+fn grow_shrink_can_hold(r: i64, of: i64) -> bool {
+    if !is_grow_shrink_root(r) { return false; }
+    if of < 0 { return true; }
+    let vd = core::Core::vardefs()[r];
+    if vd.ty >= 0 { return grow_shrink_contains(vd.ty, of); }
+    if vd.gs_via || core::len(vd.gs_elems) == 0 { return true; }
+    for i in 0..core::len(vd.gs_elems) {
+        if can_contain(core::at(vd.gs_elems, i), of) { return true; }
+    }
+    return false;
+}
+
+fn bound_reaches_grow_shrink(r: i64, of: i64, byteview: bool) -> bool {
+    let reach = bound_reach(r);
+    for i in 0..core::len(reach) {
+        let t = core::at(reach, i);
+        if grow_shrink_contains(t, of) { return true; }
+        if byteview && contains_grow_shrink(t) && viewable(t) { return true; }
+    }
+    return false;
+}
+
+fn into_grow_shrink(v: core::Prov, root: i64, t: i64, holder: bool) -> bool {
+    let pointees = if holder { ref_pointees(t) } else { core::one(pointee_of(t)) };
+    var intogs = v.byte_view && is_grow_shrink_root(root) && may_be_viewed(root);
+    for i in 0..core::len(pointees) {
+        let pt = core::at(pointees, i);
+        intogs = grow_shrink_can_hold(root, pt) || intogs;
+    }
+    return intogs;
+}
+
+// The root of a grow-shrink array the reference p may point into, or -1;
+// reach is set when it is reached through the root's references.
+fn grow_shrink_taint(p: core::Prov, t: i64, reach: bool&) -> i64 {
+    if !is_ref_or_slice(t) { return -1; }
+    for i in 0..core::len(p.roots.alts) {
+        let a = core::Core::rootalts()[core::at(p.roots.alts, i)];
+        if a.slotread { continue; }
+        let r = a.root;
+        if r < 0 { continue; }
+        if into_grow_shrink(p, r, t, false) { return r; }
+        if !a.exact {
+            let pt = pointee_of(t);
+            if bound_reaches_grow_shrink(r, pt, p.fresh_view) {
+                reach = true;
+                return r;
+            }
+        }
+    }
+    match core::Core::types()[t].kind {
+        Ref rf => {
+            var is_slice = false;
+            match core::Core::types()[rf.sub].kind {
+                Slice s => { is_slice = true; },
+                _ => {}
+            }
+            if is_slice {
+                let slot_view_v = slot_view(p, rf.sub);
+                return grow_shrink_taint(slot_view_v, rf.sub, reach);
+            }
+        },
+        _ => {}
+    }
+    return -1;
+}
+
+fn stored_into_grow_shrink(v: core::Val, roots: core::Roots, t: i64, holder: bool, reach: bool&) -> i64 {
+    if holder {
+        for i in 0..core::len(roots.alts) {
+            let a = core::Core::rootalts()[core::at(roots.alts, i)];
+            if !a.slotread && a.root >= 0 && into_grow_shrink(v.prov, a.root, t, true) { return a.root; }
+        }
+        return -1;
+    }
+    var p = v.prov;
+    core::roots_take_alts(p.roots, roots);
+    let r = grow_shrink_taint(p, t, reach);
+    if r < 0 { return -1; }
+    // Through a local view of what a parameter's slice views (which only
+    // bounds it), the array is reached through the caller's storage.
+    if !reach && through_local_view_of_param(r) { reach = true; }
+    return r;
+}
+
+fn gs_is_slice(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; }
+    }
+}
+
+// Whether the value stored is read through a local slice variable and r is
+// what a parameter `p: E[:]&`'s slice views, not its slot.
+fn through_local_view_of_param(r: i64) -> bool {
+    var n = tc::Tc::st().fitnode;
+    if n < 0 { return false; }
+    loop {
+        var next = -1;
+        match core::Core::nodes()[n].kind {
+            Index x => { next = x.obj; },
+            Dot x => { next = x.obj; },
+            Unary x => { next = x.expr; },
+            _ => {}
+        }
+        if next < 0 { break; }
+        n = next;
+    }
+    let local = core::Core::nodes()[n].vdef;
+    if local < 0 { return false; }
+    let d = core::Core::vardefs()[local];
+    if d.is_param || d.ty < 0 || !gs_is_slice(d.ty) { return false; }
+    let sp = cur_real_frame().spec_;
+    if sp < 0 { return false; }
+    let np = core::len(core::spec_at(sp).params);
+    for i in 0..np {
+        let p = core::at(core::spec_at(sp).params, i);
+        // (A reference to the slice slot the caller names.)
+        var slot = false;
+        let pty = core::Core::vardefs()[p].ty;
+        if pty >= 0 {
+            match core::Core::types()[pty].kind {
+                Ref rf => { slot = gs_is_slice(rf.sub); },
+                _ => {}
+            }
+        }
+        if slot && view_class_of(sp, i) == r && ref_root_of(p) != r { return true; }
+    }
+    return false;
+}
+
+fn never_stored_error(root: i64, may: bool, reach: bool) -> i64 {
+    let stored = ": such a reference lives in a variable, is passed down or returned, and is never stored (§5.2)";
+    var m: u8[>..] = [];
+    if reach {
+        format(m, f"storing a reference that may point into a grow-shrink array {core::text(reached_through_str(root))}{stored}");
+        return core::intern(m);
+    }
+    let r_ty = core::Core::vardefs()[root].ty;
+    let r_name = core::text(core::Core::vardefs()[root].name);
+    // Through a reference to what holds the array by value, the store may
+    // point into that storage itself. The storage behind a parameter has
+    // the parameter's pointee type.
+    var behind = -1;
+    let sp = cur_real_frame().spec_;
+    if sp >= 0 {
+        let ps = core::spec_at(sp).params;
+        for i in 0..core::len(ps) {
+            let p = core::at(ps, i);
+            if ref_root_of(p) == root {
+                behind = core::Core::vardefs()[p].ty;
+                break;
+            }
+        }
+    }
+    let ht = if r_ty >= 0 { r_ty } else { behind };
+    var holds_inline = false;
+    if ht >= 0 {
+        match core::Core::types()[ht].kind {
+            Ref rf => { holds_inline = holds_grow_shrink_inline(rf.sub); },
+            _ => { holds_inline = holds_grow_shrink_inline(ht); }
+        }
+    }
+    if may && !holds_inline && (r_ty < 0 || is_ref_or_slice(r_ty)) {
+        format(m, f"storing a reference that may point into a grow-shrink array, as {r_name} may{stored}");
+        return core::intern(m);
+    }
+    let may_str = if may { "that may point " } else { "" };
+    format(m, f"storing a reference {may_str}into {r_name}, which holds a grow-shrink array{stored}");
+    return core::intern(m);
+}
+
+fn reached_through_str(root: i64) -> i64 {
+    let r_name = core::text(core::Core::vardefs()[root].name);
+    var m: u8[>..] = [];
+    if core::Core::vardefs()[root].ty >= 0 {
+        format(m, f"reached through {r_name}'s references");
+    } else {
+        format(m, f"reached through the caller's storage behind {r_name}");
+    }
+    return core::intern(m);
+}
+
+// Whether values of t hold a grow-shrink array by value, not only through
+// references.
+fn holds_grow_shrink_inline(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.GrowShrink { return true; }
+            return holds_grow_shrink_inline(a.sub);
+        },
+        Struct s => {
+            let fs = core::Core::structs()[s.st].fields;
+            for i in 0..core::len(fs) {
+                let ft = core::Core::fields()[core::at(fs, i)].ty;
+                if ft >= 0 && holds_grow_shrink_inline(ft) { return true; }
+            }
+            return false;
+        },
+        _ => { return false; }
+    }
+}

@@ -1,0 +1,269 @@
+// A shrink of a grow-only array against every variable that may still
+// view it (honk0 typecheck/builtins_kill.rs, grow_only_shrink_at).
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc;
+
+// Starts a message: `cannot {op} {what}`.
+fn gos_start(t: u8[>..]&, op: i64, what: i64) {
+    t.append("cannot ");
+    t.append(core::text(op));
+    t.append(" ");
+    t.append(core::text(what));
+}
+
+fn gos_err_while(c: i64, op: i64, what: i64, vname: i64, tail: i64, sec: const u8[:]) {
+    var t: u8[>..] = [];
+    gos_start(t, op, what);
+    t.append(" while ");
+    t.append(core::text(vname));
+    t.append(" is still used: ");
+    t.append(core::text(tail));
+    t.append(sec);
+    tc::error(c, core::intern(t));
+}
+
+// honk0's closure over the variables a shrink meets.
+fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v: i64) {
+    let vty = core::Core::vardefs()[v].ty;
+    if vty < 0 { return; }
+    if v == vd && (bound >= 0 || !(arrtype >= 0 && tc::refs_beside_tail(arrtype))) { return; }
+    let saved_paths_live = tc::Tc::st().pathslive;
+    if tc::Tc::st().rebuilding && tc::exposed_later(v) { tc::Tc::st().pathslive = true; }
+    let t = vty;
+    if bk_is_rs(t) && core::Core::vardefs()[v].component_owner < 0 {
+        var path = false;
+        if bk_is_ref(t) { path = tc::class_of(core::type_ref_sub(core::Core::types()[t])) == core::SizeClass.Resizable; }
+        let pt = tc::pointee_of(t);
+        let byte_view = core::Core::vardefs()[v].ref_prov.byte_view;
+        let into = !path && tc::shrink_may_free(vd, bound, true, pt, byte_view)
+            && tc::ref_may_point_into(v, vd, true, bound);
+        var held: i64 = -1;
+        if bk_is_ref(t) { held = core::type_ref_sub(core::Core::types()[t]); } else { held = core::type_slice_sub(core::Core::types()[t]); }
+        let ref_prov = core::Core::vardefs()[v].ref_prov;
+        let via = !into && tc::holds_plain_ref(held) && tc::held_refs_may_point_into(v, ref_prov, t, vd, bound, true);
+        if (!into && !via) || !tc::used_after(v) {
+            tc::stored_behind_param(c, op, what, v, vd, t, arrtype);
+            tc::Tc::st().pathslive = saved_paths_live;
+            return;
+        }
+        if via {
+            var msg: const u8[:] = "";
+            if bk_is_slice(t) {
+                msg = if bk_is_slice(held) { "the slices it views may point into it" } else { "what it views may hold a reference or slice into it" };
+            } else if bk_is_slice(held) {
+                msg = "the slice it refers to may point into it";
+            } else {
+                msg = "what it refers to may hold a reference or slice into it";
+            }
+            let vname = tc::holder_field_path(v, what);
+            // A store this function made there is named as such.
+            if core::Core::vardefs()[v].is_param && bk_is_ref(t) {
+                let cr = tc::ref_root_of(v);
+                if cr >= 0 {
+                    var wl = no_line();
+                    var hh: i64 = 0;
+                    var vv: i64 = -1;
+                    if tc::holder_may_point_into(cr, vd, arrtype, 0, wl, hh, vv) && wl.line > 0 {
+                        let where_str = tc::where_line(wl);
+                        var m: u8[>..] = [];
+                        gos_start(m, op, what);
+                        m.append(" while ");
+                        m.append(core::text(vname));
+                        m.append(" is still used: a reference into it was stored there at ");
+                        m.append(core::text(where_str));
+                        m.append(" (§5.1)");
+                        tc::error(c, core::intern(m));
+                    }
+                }
+            }
+            let mc0, mc1 = tc::member_call_outside(v);
+            if mc0 >= 0 {
+                let at = tc::callee_name_at(mc0);
+                var m: u8[>..] = [];
+                m.append("cannot call ");
+                m.append(core::text(mc1));
+                m.append(": it shrinks ");
+                m.append(core::text(what));
+                m.append(" while ");
+                m.append(core::text(vname));
+                m.append(" is still used: ");
+                m.append(msg);
+                m.append(" (§9.6)");
+                tc::error_line(at, core::intern(m));
+            }
+            gos_err_while(c, op, what, vname, core::intern(msg), " (§5.1)");
+        }
+    } else {
+        // Another parameter holding references is disjoint from the
+        // function's `excl` parameter's target; the call judges it (§9.6).
+        // Stores this function's own body made into the holder.
+        var own_store = false;
+        let sf = tc::cur_real_frame().sf;
+        if sf < 0 {
+            own_store = true;
+        } else {
+            let lo = core::Core::functions()[sf].line;
+            let hi = core::Core::functions()[sf].end;
+            for i in 0..tc::Tc::storeevents().len {
+                let e = tc::Tc::storeevents()[i];
+                if (e.container == v || e.root == vd || e.src == vd)
+                    && e.at.file_idx == lo.file_idx
+                    && kp_le(lo, e.at)
+                    && kp_le(e.at, hi) {
+                    own_store = true;
+                }
+            }
+        }
+        // (So is a variable the function captures.)
+        var outside = core::Core::vardefs()[v].is_param;
+        if !outside && tc::Tc::frames().len > 0 {
+            let f = tc::Tc::frames()[tc::Tc::frames().len - 1];
+            outside = f.sf >= 0 && tc::depth(v) <= f.scopebase;
+        }
+        if !tc::holds_plain_ref(t) || (outside && !own_store && tc::excl_param_class(vd)) {
+            tc::Tc::st().pathslive = saved_paths_live;
+            return;
+        }
+        var where_line_v = no_line();
+        var hit: i64 = 0;
+        var via: i64 = -1;
+        var from = tc::live_event_base(v);
+        var since: i64 = 0;
+        if !tc::Tc::st().pathslive {
+            let loaded = tc::load_type(t);
+            if tc::killed_for(v, v, loaded, arrtype, since) {
+                if since > from { from = since; }
+            }
+        }
+        if !tc::holder_may_point_into(v, vd, arrtype, from, where_line_v, hit, via) || !tc::used_after(v) {
+            tc::Tc::st().pathslive = saved_paths_live;
+            return;
+        }
+        var stored: const u8[:] = "";
+        if via >= 0 {
+            stored = if bk_is_slice(via) { "a reference to a slice that may point into it" } else { "a reference to what may hold a reference or slice into it" };
+        } else {
+            stored = "a reference into it";
+        }
+        let where_str = tc::where_line(where_line_v);
+        let vn0 = core::Core::vardefs()[v].name;
+        if tc::carried_event(hit) {
+            var m: u8[>..] = [];
+            gos_start(m, op, what);
+            m.append(" while ");
+            m.append(core::text(vn0));
+            m.append(" is in scope: ");
+            m.append(stored);
+            m.append(" is stored there at ");
+            m.append(core::text(where_str));
+            m.append(", which the next iteration reaches (§5.1)");
+            tc::error(c, core::intern(m));
+        }
+        tc::rhs_names_holder(v);
+        let mc0, mc1 = tc::member_call_outside(v);
+        if mc0 >= 0 {
+            let at = tc::callee_name_at(mc0);
+            let written = tc::callee_written(mc0);
+            var m: u8[>..] = [];
+            m.append("cannot call ");
+            m.append(core::text(written));
+            m.append(": it shrinks ");
+            m.append(core::text(what));
+            m.append(" while ");
+            m.append(core::text(vn0));
+            m.append(" is still used: ");
+            m.append(stored);
+            m.append(" was stored there at ");
+            m.append(core::text(where_str));
+            m.append(" (§9.6)");
+            tc::error_line(at, core::intern(m));
+        }
+        var m: u8[>..] = [];
+        gos_start(m, op, what);
+        m.append(" while ");
+        m.append(core::text(vn0));
+        m.append(" is still used: ");
+        m.append(stored);
+        m.append(" was stored there at ");
+        m.append(core::text(where_str));
+        m.append(" (§5.1)");
+        tc::error_call(c, core::intern(m));
+    }
+    var why: i64 = 0;
+    if !core::roots_exact(core::Core::vardefs()[v].ref_prov.roots) {
+        why = tc::read_back_why(core::Core::vardefs()[v].ref_prov.roots);
+    }
+    let mc0, mc1 = tc::member_call_outside(v);
+    if mc0 >= 0 {
+        let vn = core::Core::vardefs()[v].name;
+        let at = tc::callee_name_at(mc0);
+        var m: u8[>..] = [];
+        m.append("cannot call ");
+        m.append(core::text(mc1));
+        m.append(": it shrinks ");
+        m.append(core::text(what));
+        m.append(" while ");
+        m.append(core::text(vn));
+        m.append(" is still used, and ");
+        m.append(core::text(vn));
+        m.append(" may refer into ");
+        m.append(core::text(what));
+        m.append(" (§9.6)");
+        tc::error_line(at, core::intern(m));
+    }
+    var m: u8[>..] = [];
+    gos_start(m, op, what);
+    m.append(" while ");
+    m.append(core::text(core::Core::vardefs()[v].name));
+    m.append(" is still used: it may hold a reference or slice into it");
+    if why != 0 && core::text(why).len > 0 {
+        m.append("; ");
+        m.append(core::text(why));
+    }
+    m.append(" (§5.1)");
+    tc::error(c, core::intern(m));
+}
+
+fn grow_only_shrink_at(c: i64, op: i64, vd: i64, target: GrowShrinkTarget) {
+    let what = target.what;
+    let bound = target.bound;
+    let arr = target.arr;
+    let viaclass = target.viaclass;
+    let saved_shrunkclass = tc::Tc::st().shrunkclass;
+    let saved_shrunkclasstype = tc::Tc::st().shrunkclasstype;
+    if bound < 0 && core::Core::vardefs()[vd].ty < 0 && arr >= 0 {
+        tc::Tc::st().shrunkclass = vd;
+        tc::Tc::st().shrunkclasstype = arr;
+    }
+    if tc::Tc::frames()[tc::Tc::frames().len - 1].spec_ < 0 {
+        var m: u8[>..] = [];
+        gos_start(m, op, what);
+        m.append(" in a global initializer (§5.1)");
+        tc::error(c, core::intern(m));
+    }
+    let arrtype = tc::shrunk_type(vd, bound);
+    tc::check_held_shrinks(c, op, vd, what, true, bound);
+    tc::stored_behind_slot_params(c, op, what, vd, arrtype);
+    tc::shrink_scan_vars() { v => tc::gos_scan_var(c, op, what, vd, bound, arrtype, v); };
+    if viaclass {
+        tc::Tc::st().shrunkclass = saved_shrunkclass;
+        tc::Tc::st().shrunkclasstype = saved_shrunkclasstype;
+        return;
+    }
+    var pt: u8[>..] = [];
+    gos_start(pt, op, what);
+    let prefix2 = core::intern(pt);
+    if core::Core::vardefs()[vd].is_global { tc::note_global_shrink(c, prefix2, vd, bound); }
+    tc::note_live_views(c, prefix2, vd, what, true, bound);
+    tc::note_shrink(vd, bound, core::ShrinkBalance.Unbalanced);
+    tc::note_shrink_order(vd, bound);
+    tc::Tc::st().shrunkclass = saved_shrunkclass;
+    tc::Tc::st().shrunkclasstype = saved_shrunkclasstype;
+}

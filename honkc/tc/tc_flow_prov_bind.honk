@@ -1,0 +1,260 @@
+// Binding and reading provenance (honk0 typecheck/flow_prov.rs, second
+// half): slot views, a variable's recorded provenance, and the bindings a
+// program writes.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import .tc;
+
+fn fprov_alt(root: i64, exact: bool, from_: i64) -> core::RootAlt {
+    return core::RootAlt { root: root, exact: exact, from_: from_, slotread: false, classread: false, projected: false };
+}
+
+fn slot_view(p: core::Prov, slice: i64) -> core::Prov {
+    var out = p;
+    out.roots.alts = core::empty();
+    if core::Core::types()[slice].cq { out.writable = false; }
+    for ai in 0..core::len(p.roots.alts) {
+        let a = core::Core::rootalts()[core::at(p.roots.alts, ai)];
+        let r = a.root;
+        if r < 0 {
+            core::roots_add_alt(out.roots, fprov_alt(-1, a.exact, -1));
+            continue;
+        }
+        if !a.exact {
+            core::roots_add_alt(out.roots, fprov_alt(r, false, -1));
+            continue;
+        }
+        var h: i64 = -1;
+        if core::Core::vardefs()[r].ty < 0 { h = core::Core::vardefs()[r].held_slice; }
+        if h >= 0 {
+            tc::note_env_read(h);
+            let href = core::Core::vardefs()[h].ref_prov;
+            core::roots_add_roots(out.roots, href.roots);
+            out.writable = out.writable && href.writable;
+            out.byte_view = out.byte_view || href.byte_view;
+            out.fresh_view = out.fresh_view || href.fresh_view;
+            continue;
+        }
+        let rt = core::Core::vardefs()[r].ty;
+        if rt >= 0 && core::is_ref_or_slice(core::Core::types()[rt]) {
+            let v = tc::ref_prov_of(r);
+            core::roots_add_roots(out.roots, v.roots);
+            out.writable = out.writable && v.writable;
+            out.byte_view = out.byte_view || v.byte_view;
+            out.fresh_view = out.fresh_view || v.fresh_view;
+            continue;
+        }
+        if rt < 0 {
+            core::roots_add_alt(out.roots, fprov_alt(r, false, r));
+            let cbv = core::Core::vardefs()[r].content_byte_view;
+            out.byte_view = out.byte_view || cbv;
+            out.fresh_view = out.fresh_view || cbv;
+            continue;
+        }
+        var lv = tc::lval_default();
+        lv.ty = slice;
+        lv.isslot = true;
+        lv.prov = p;
+        core::roots_set(lv.prov.roots, r, true, -1, false);
+        tc::read_back_lval(lv);
+        core::roots_add_roots(out.roots, lv.prov.roots);
+        out.byte_view = out.byte_view || lv.prov.byte_view;
+    }
+    return out;
+}
+
+fn bind_prov(vd: i64, p: core::Prov) {
+    core::Core::vardefs()[vd].ref_prov = p;
+    core::Core::vardefs()[vd].ref_prov.reached = -1;
+    let t = core::Core::vardefs()[vd].ty;
+    if t < 0 || !core::type_carries_pool(core::Core::types()[t]) {
+        core::Core::vardefs()[vd].ref_prov.reusable = 0;
+    }
+    core::Core::vardefs()[vd].ref_root_known = true;
+    var floor = tc::Tc::scopes().len;
+    if core::roots_none(p.roots) { floor = 0; }
+    for i in 0..core::len(p.roots.alts) {
+        let a = core::Core::rootalts()[core::at(p.roots.alts, i)];
+        let f = tc::activation_floor(a.root);
+        if f < floor { floor = f; }
+    }
+    tc::note_fact(vd, floor);
+}
+
+fn bind_ref_provenance(vd: i64, v: core::Val) {
+    if v.isnull { return; }
+    if core::roots_none(v.prov.roots) {
+        if core::Core::vardefs()[vd].ref_root_known && core::roots_unknown(core::Core::vardefs()[vd].ref_prov.roots) {
+            return;
+        }
+        core::roots_set_unknown(core::Core::vardefs()[vd].ref_prov.roots);
+        core::Core::vardefs()[vd].ref_root_known = true;
+        tc::note_fact(vd, 0);
+        return;
+    }
+    tc::bind_prov(vd, v.prov);
+}
+
+// The alternatives of roots r, each with slotread set, as a new list.
+fn fprov_all_slotread(alts: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(alts) {
+        var a = core::Core::rootalts()[core::at(alts, i)];
+        a.slotread = true;
+        core::Core::rootalts().push(a);
+        core::Core::scratch().push(core::Core::rootalts().len - 1);
+    }
+    return core::close(mark);
+}
+
+fn ref_prov_of(vd: i64) -> core::Prov {
+    var p = core::Core::vardefs()[vd].ref_prov;
+    let t = core::Core::vardefs()[vd].ty;
+    if !core::Core::vardefs()[vd].ref_root_known {
+        if tc::unbound_is_bottom() {
+            core::roots_set_unknown(p.roots);
+            return p;
+        }
+        var optional = false;
+        if t >= 0 {
+            match core::Core::types()[t].kind {
+                Ref r => { optional = r.optional; },
+                _ => {},
+            }
+        }
+        let d = core::Core::vardefs()[vd];
+        let seen = !d.is_global || !d.is_var
+            || d.owner_spec == tc::cur_real_frame().spec_;
+        if optional && seen { return p; }
+        core::roots_set(p.roots, tc::Tc::st().temproot, false, -1, false);
+    }
+    if core::Core::vardefs()[vd].is_global && t >= 0 && tc::slot_readable(t) {
+        p.roots.alts = fprov_all_slotread(p.roots.alts);
+    }
+    if !core::Core::vardefs()[vd].ref_root_known && t >= 0 {
+        match core::Core::types()[t].kind {
+            Ref r => {
+                if r.optional {
+                    let loaded = tc::load_type(r.sub);
+                    let d = tc::depth(vd);
+                    let writable = !core::Core::types()[t].cq;
+                    let cands = tc::root_candidates(loaded, d, false, writable, true);
+                    var any = false;
+                    for i in 0..core::len(cands.alts) {
+                        if core::Core::rootalts()[core::at(cands.alts, i)].root >= 0 { any = true; }
+                    }
+                    if any { p.roots.alts = cands.alts; }
+                }
+            },
+            _ => {},
+        }
+    }
+    return p;
+}
+
+fn fprov_starts(t: const u8[:], pat: const u8[:]) -> bool {
+    return t.len >= pat.len && t[..pat.len] == pat;
+}
+
+// The path a diagnostic names for a reference parameter `v` to a
+// struct when what is shrunk is one of its fields: the first other
+// field that holds references (`s.refs`), else `v` itself.
+fn holder_field_path(v: i64, what: i64) -> i64 {
+    let name = core::Core::vardefs()[v].name;
+    let t = core::Core::vardefs()[v].ty;
+    if t < 0 { return name; }
+    let dotted = core::concat(name, ".");
+    let wt = core::text(what);
+    if !fprov_starts(wt, core::text(dotted)) { return name; }
+    var sub: i64 = -1;
+    match core::Core::types()[t].kind {
+        Ref r => { sub = r.sub; },
+        _ => { return name; },
+    }
+    var st: i64 = -1;
+    match core::Core::types()[sub].kind {
+        Struct s => { st = s.st; },
+        _ => { return name; },
+    }
+    let inst = tc::get_struct_inst(sub);
+    let fields = core::Core::structs()[st].fields;
+    let ftypes = core::Core::structinsts()[inst].ftypes;
+    var n = core::len(fields);
+    if core::len(ftypes) < n { n = core::len(ftypes); }
+    for i in 0..n {
+        let f = core::Core::fields()[core::at(fields, i)];
+        let ft = core::at(ftypes, i);
+        let path = core::concat(dotted, core::text(f.name));
+        if what == path || fprov_starts(wt, core::text(core::concat(path, "."))) { continue; }
+        if ft >= 0 && tc::holds_plain_ref(ft) { return path; }
+    }
+    return name;
+}
+
+// A path into a plain variable other than `root`, or null.
+fn bavoid_plain(n: i64, rname: i64) -> bool {
+    var b = n;
+    while true {
+        match core::Core::nodes()[b].kind {
+            NullLit => { return true; },
+            StrLit s => { return true; },
+            Index x => { b = x.obj; },
+            Dot x => { b = x.obj; },
+            Unary x => { b = x.expr; },
+            Ident id => {
+                if id.name == rname { return false; }
+                if b == n { return false; }
+                let x = core::Core::nodes()[b].vdef;
+                if x < 0 { return true; }
+                let xt = core::Core::vardefs()[x].ty;
+                return xt >= 0 && !core::is_ref_or_slice(core::Core::types()[xt]);
+            },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
+// Whether every binding of reference or slice variable `v` the program
+// writes (`null`, a literal, or a path into another plain variable)
+// avoids `root`: no same-depth rebinding can target it there (§5.1
+// rule 3), whichever function, checked yet or not, makes it.
+fn bindings_avoid(v: i64, root: i64) -> bool {
+    let d = core::Core::vardefs()[v];
+    let vname = d.name;
+    let rname = core::Core::vardefs()[root].name;
+    if d.owner_spec < 0 { return false; }
+    let owner = core::spec_at(d.owner_spec).sf;
+    let lo = core::Core::functions()[owner].line;
+    let hi = core::Core::functions()[owner].end;
+    for ni in 0..core::Core::nodes().len {
+        let l = core::Core::nodes()[ni].line;
+        // within [lo, hi]
+        if l.file_idx != lo.file_idx { continue; }
+        if l.line < lo.line || (l.line == lo.line && l.col < lo.col) { continue; }
+        if l.line > hi.line || (l.line == hi.line && l.col > hi.col) { continue; }
+        match core::Core::nodes()[ni].kind {
+            Assign a => {
+                match core::Core::nodes()[a.lhs].kind {
+                    Ident id => {
+                        if id.name == vname && !bavoid_plain(a.rhs, rname) { return false; }
+                    },
+                    _ => {},
+                }
+            },
+            VarDecl vd => {
+                if core::contains(vd.names, vname) {
+                    for k in 0..core::len(vd.inits) {
+                        if !bavoid_plain(core::at(vd.inits, k), rname) { return false; }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}

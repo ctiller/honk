@@ -623,15 +623,20 @@ impl<'a> TypeCheck<'a> {
                 self.join_cycle(spec, callnode);
                 self.validate_thread_args(spec, argvals, callnode);
             }
-            let mut path = Vec::new();
-            for f in &self.frames {
-                if !f.isfunval
-                    && let (Some(f_sf), Some(sp)) = (f.sf, f.spec)
-                {
-                    path.push((f_sf, sp));
+            if self.ast.fnspecs[spec].in_progress
+                || self.ast.fnspecs[self.cycle_head(spec)].in_progress
+                || self.ast.fnspecs[spec].stale
+            {
+                let mut path = Vec::new();
+                for f in &self.frames {
+                    if !f.isfunval
+                        && let (Some(f_sf), Some(sp)) = (f.sf, f.spec)
+                    {
+                        path.push((f_sf, sp));
+                    }
                 }
+                self.ast.fnspecs[spec].need_edges.push((callnode, path));
             }
-            self.ast.fnspecs[spec].need_edges.push((callnode, path));
             self.validate_needs(spec, callnode);
             self.note_lit_args(spec, argvals, callnode);
             if self.ast.fnspecs[spec].stale {

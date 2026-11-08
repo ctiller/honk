@@ -1,0 +1,357 @@
+// Installing an instance: its storage hoisted to globals, its handler and
+// capability specialized (honk0 instances/walk.rs install, install_inline,
+// and instances/spec.rs instance, mentions_self, spec_cap).
+namespace inst;
+import core.core;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.core_ast;
+import core.core_ast_vec;
+import core.core_ast_names;
+import core.core_ast_surface;
+import core.core_ast_decls;
+import front.clone;
+import front.clone_kind;
+import .inst_text;
+import .inst_util;
+import .inst;
+import .inst_walk;
+import .inst_spec;
+
+fn mentions_self(c: i64) -> bool {
+    let ms = core::Core::effects()[c].members;
+    for i in 0..core::len(ms) {
+        let m = core::Core::members()[core::at(ms, i)];
+        for j in 0..core::len(m.rets) { if names(core::at(m.rets, j), "Self") { return true; } }
+        for j in 0..core::len(m.params) {
+            let t = core::Core::params()[core::at(m.params, j)].ty;
+            if t >= 0 && names(t, "Self") { return true; }
+        }
+    }
+    return false;
+}
+
+// Instance K's own capability: `g::m(...)` reaches its handler only,
+// whatever handler of the capability is innermost (effects §3.7). One whose
+// members name `Self` is specialized to K; any other is a copy `C__iK`
+// whose handler handles `C` too (TAG_CAP_ALIAS).
+fn own_cap(c: i64, k: i64, env: core::List) -> i64 {
+    let named_self = mentions_self(c);
+    let c2 = spec_cap(c, k, env, named_self);
+    if !named_self { core::map_set(core::TAG_CAP_ALIAS, c2, 0, core::Core::effects()[c].qname); }
+    return c2;
+}
+
+// The copy of capability c for instance k (its members specialized when
+// `specialize`): its qualified name.
+fn spec_cap(c: i64, k: i64, env: core::List, specialize: bool) -> i64 {
+    let memo = core::map_get(core::TAG_INST_SPECCAPS, c, k);
+    if memo >= 0 { return memo; }
+    var e = core::Core::effects()[c];
+    e.name = spec_name(e.name, k);
+    e.qname = core::qualified(e.ns, e.name);
+    // The copy's members are its own records.
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(e.members) {
+        var m = core::Core::members()[core::at(e.members, i)];
+        if specialize {
+            m.params = params(m.params, env);
+            let rmark = core::Core::scratch().len;
+            for j in 0..core::len(m.rets) {
+                let t = subst(core::at(m.rets, j), env);
+                core::Core::scratch().push(t);
+            }
+            m.rets = core::close(rmark);
+            m.default = -1;
+        }
+        core::Core::members().push(m);
+        core::Core::scratch().push(core::Core::members().len - 1);
+    }
+    e.members = core::close(mark);
+    let q = e.qname;
+    let ns = e.ns;
+    let name = e.name;
+    let orig = core::Core::effects()[c].qname;
+    core::Core::effects().push(e);
+    let id = core::Core::effects().len - 1;
+    core::ns_set_effect(ns, name, id);
+    core::map_set(core::TAG_INST_SPECCAPS, c, k, q);
+    show(q, orig);
+    return q;
+}
+
+// `with g = H(args) { body }`: instance K.
+fn install(n: i64, g: i64, env: core::List) {
+    var handler_name = 0;
+    var handler_args = core::empty();
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        WithExpr w => { handler_name = w.handler_name; handler_args = w.handler_args; body = w.body; },
+        _ => { return; },
+    }
+    let h = named_handler(handler_name);
+    if h < 0 { install_inline(n, g, env); return; }
+    let k = inst::Ins::insts().len;
+    let h2, args, entry = instance(h, g, handler_args, env);
+    match core::Core::nodes()[n].kind {
+        WithExpr w => {
+            core::Core::nodes()[n].kind = core::NodeKind.WithExpr { handler_name: h2, handler_args: args,
+                inline_tyargs: w.inline_tyargs, inline_members: w.inline_members, is_inline: w.is_inline, body: w.body };
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            // for (i, s) in entry: stmts.insert(i, s)
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(entry) { core::Core::scratch().push(core::at(entry, i)); }
+            for i in 0..core::len(b.stmts) { core::Core::scratch().push(core::at(b.stmts, i)); }
+            let stmts = core::close(mark);
+            core::Core::nodes()[body].kind = core::NodeKind.Block { stmts: stmts, tail: b.tail, broken_at: b.broken_at };
+        },
+        _ => {},
+    }
+    var inner = env_insert(env, g, k);
+    let orig = effect_qname(core::Core::handlers()[h].effect_name, 0);
+    if !core::map_has(core::TAG_CAP_ALIAS, inst::Ins::insts()[k].cap, 0) {
+        core::map_add(core::TAG_INST_RENAMED, orig, 0, k);
+        inner = env_insert(inner, orig, k);
+    }
+    walk(body, inner);
+}
+
+// `with g = C { members } { body }`: an inline handler named as instance
+// K, whose `g::m(...)` calls its members (effects §3.7).
+fn install_inline(n: i64, g: i64, env: core::List) {
+    var handler_name = 0;
+    var inline_members = core::empty();
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        WithExpr w => { handler_name = w.handler_name; inline_members = w.inline_members; body = w.body; },
+        _ => { return; },
+    }
+    let k = inst::Ins::insts().len;
+    let cap_q = effect_qname(handler_name, 0);
+    let cleaf, cns, cq = core::split_name(cap_q, 0);
+    let cap_id = core::ns_effect(cns, cleaf);
+    core::surface_set_inst_cap(g, cleaf);
+    inst::Ins::insts().push(Inst { name: g, cap: cap_q, orig: cap_q });
+    let self_sym = core::intern("Self");
+    let own = env_insert(core::empty(), self_sym, k);
+    if cap_id >= 0 {
+        let c2 = own_cap(cap_id, k, own);
+        inst::Ins::insts()[k].cap = c2;
+        match core::Core::nodes()[n].kind {
+            WithExpr w => {
+                core::Core::nodes()[n].kind = core::NodeKind.WithExpr { handler_name: c2, handler_args: w.handler_args,
+                    inline_tyargs: w.inline_tyargs, inline_members: w.inline_members, is_inline: w.is_inline, body: w.body };
+            },
+            _ => {},
+        }
+    }
+    let members_env = env_insert(env, self_sym, k);
+    for i in 0..core::len(inline_members) {
+        let m = core::Core::hmembers()[core::at(inline_members, i)];
+        walk(m.body, members_env);
+        let pool = storage(k, m.name);
+        show(pool, join2(g, ".", m.name));
+    }
+    let inner = env_insert(env, g, k);
+    walk(body, inner);
+}
+
+// Instance K of handler `h`: its storage hoisted to globals, its
+// capability specialized if its members name `Self`, and `h` itself
+// specialized. Returns the handler to install, the arguments its
+// remaining parameters take, and the statements that start the region.
+fn instance(h: i64, g: i64, args: core::List, outer: core::List) -> i64, core::List, core::List {
+    let k = inst::Ins::insts().len;
+    let hd = core::Core::handlers()[h];
+    let cap_q = effect_qname(hd.effect_name, hd.ns);
+    let cleaf, cns, cq = core::split_name(cap_q, 0);
+    let cap_id = core::ns_effect(cns, cleaf);
+    // Pools: a member whose body is a path from a var parameter. A var
+    // parameter is hoisted when its argument can start a global (a
+    // constant) or be appended to one (an array); any other stays the
+    // region's local, as an ordinary handler's does.
+    let hmark = core::Core::scratch().len;
+    for i in 0..core::len(hd.params) {
+        var p = core::Core::params()[core::at(hd.params, i)];
+        let hoistable = i < core::len(args) && (is_static(core::at(args, i)) || is_array(p.ty));
+        p.is_var = p.is_var && hoistable;
+        core::Core::params().push(p);
+        core::Core::scratch().push(core::Core::params().len - 1);
+    }
+    let hoisted = core::close(hmark);
+    // A grow-only array the handler borrows is a pool too when a member
+    // returns it (effects §3.7): it gets a global as well, which stands for
+    // the lent array (codegen keeps it as a reference the region binds), so
+    // index types and specializations name it as they name an owned pool.
+    // The handler's members keep the reference.
+    let pmark = core::Core::scratch().len;
+    for i in 0..core::len(hoisted) {
+        var p = core::Core::params()[core::at(hoisted, i)];
+        p.is_var = p.is_var || grow_ref(p.ty) >= 0;
+        core::Core::params().push(p);
+        core::Core::scratch().push(core::Core::params().len - 1);
+    }
+    let pooled = core::close(pmark);
+    for i in 0..core::len(hd.members) {
+        let m = core::Core::hmembers()[core::at(hd.members, i)];
+        let p = member_path(m, pooled, k);
+        if p >= 0 { core::map_set(core::TAG_INST_POOLS, k, m.name, p); }
+    }
+    core::surface_set_inst_cap(g, cleaf);
+    inst::Ins::insts().push(Inst { name: g, cap: cap_q, orig: cap_q });
+    // Each pool, in the order it was made.
+    var pe = core::map_scan(core::TAG_INST_POOLS, 0);
+    while pe >= 0 {
+        let ent = core::Core::entries()[pe];
+        if ent.k1 == k { show(ent.v, join2(g, ".", ent.k2)); }
+        pe = core::map_scan(core::TAG_INST_POOLS, pe + 1);
+    }
+    let arg_env = env_insert(outer, g, k);
+    for i in 0..core::len(args) { walk(core::at(args, i), arg_env); }
+    let env = env_insert(core::empty(), core::intern("Self"), k);
+    if cap_id >= 0 {
+        let c2 = own_cap(cap_id, k, env);
+        inst::Ins::insts()[k].cap = c2;
+    }
+    let nh = core::len(hoisted);
+    var rest = core::empty();
+    var kept = core::empty();
+    var entry = core::empty();
+    var brenames = core::empty();
+    for i in 0..nh {
+        let p = core::Core::params()[core::at(hoisted, i)];
+        let has_arg = i < core::len(args);
+        let arg = if has_arg { core::at(args, i) } else { -1 };
+        if is_borrowed_pool(k, p, core::Core::params()[core::at(pooled, i)]) {
+            let gname = storage(k, p.name);
+            let local = core::intern(f"{core::text(gname)}__b");
+            show(gname, join2(g, ".", p.name));
+            show(local, p.name);
+            var kp = core::Core::params()[core::at(hd.params, i)];
+            kp.name = local;
+            core::Core::params().push(kp);
+            kept = core::push(kept, core::Core::params().len - 1);
+            if has_arg { rest = core::push(rest, arg); }
+            core::Core::pairs().push(core::Pair { a: p.name, b: local });
+            brenames = core::push(brenames, core::Core::pairs().len - 1);
+            core::map_set(core::TAG_BORROWED_POOLS, local, 0, gname);
+            core::map_set(core::TAG_BORROWED_POOL_GLOBALS, gname, 0, 1);
+            let gt = grow_ref(p.ty);
+            let ty = if gt >= 0 { subst(gt, env) } else { -1 };
+            let init = empty_like(if has_arg { arg } else { 0 });
+            hoist(gname, ty, init);
+            continue;
+        }
+        if !p.is_var {
+            kept = core::push(kept, core::at(hd.params, i));
+            if has_arg { rest = core::push(rest, arg); }
+            continue;
+        }
+        let gname = storage(k, p.name);
+        show(gname, join2(g, ".", p.name));
+        var ty = -1;
+        if p.ty >= 0 { ty = subst(p.ty, env); }
+        if arg >= 0 && ty >= 0 { adopt_type(arg, ty); }
+        var init = -1;
+        var start = -1;
+        if arg >= 0 && is_static(arg) {
+            init = arg;
+        } else if arg >= 0 {
+            init = empty_like(arg);
+            start = arg;
+        } else {
+            init = empty_like(0);
+        }
+        hoist(gname, ty, init);
+        if start >= 0 { entry = core::push(entry, append_to(gname, start)); }
+    }
+    // The handler, reading the globals.
+    var h2 = hd;
+    h2.name = spec_name(hd.name, k);
+    h2.qname = core::qualified(hd.ns, h2.name);
+    h2.effect_name = inst::Ins::insts()[k].cap;
+    h2.params = params(kept, env);
+    let rmark = core::Core::scratch().len;
+    for i in 0..core::len(brenames) { core::Core::scratch().push(core::at(brenames, i)); }
+    for i in 0..nh {
+        let p = core::Core::params()[core::at(hoisted, i)];
+        if p.is_var {
+            core::Core::pairs().push(core::Pair { a: p.name, b: storage(k, p.name) });
+            core::Core::scratch().push(core::Core::pairs().len - 1);
+        }
+    }
+    let renames = core::close(rmark);
+    let mmark = core::Core::scratch().len;
+    for i in 0..core::len(hd.members) {
+        var m = core::Core::hmembers()[core::at(hd.members, i)];
+        let b = clone::clone_tree(m.body);
+        rename_idents(b, renames);
+        m.params = params(m.params, env);
+        m.body = b;
+        core::Core::hmembers().push(m);
+        core::Core::scratch().push(core::Core::hmembers().len - 1);
+    }
+    h2.members = core::close(mmark);
+    let hid_new = core::Core::handlers().len;
+    let hname = h2.name;
+    let hq = h2.qname;
+    let bodies = h2.members;
+    core::Core::handlers().push(h2);
+    core::ns_set_handler(hd.ns, hname, hid_new);
+    show(hq, hd.qname);
+    for i in 0..core::len(bodies) { walk(core::Core::hmembers()[core::at(bodies, i)].body, env); }
+    return hq, rest, entry;
+}
+
+// A global `var gname: ty = init` holding an instance's storage.
+fn hoist(gname: i64, ty: i64, init: i64) {
+    let line = core::Core::nodes()[init].line;
+    let decl = core::new_node(core::NodeKind.VarDecl { is_var: true, is_const: false, is_global: true, is_pub: false,
+        by_ref: false, results: false, names: core::one(gname), ns: 0, ty: ty, inits: core::one(init), doc: 0 }, line);
+    // Before the global whose initializer installs the instance; an
+    // instance in a function, which any global's initializer may call,
+    // before every global (its storage starts empty, §11.1).
+    let cur = inst::Ins::st().cur_global;
+    var gi = 0;
+    if cur >= 0 { let pos = vec_position(core::V_GLOBALS, cur); if pos >= 0 { gi = pos; } }
+    vec_insert(core::V_GLOBALS, gi, decl);
+    var ti = -1;
+    if cur >= 0 { ti = vec_position(core::V_TOPDECLS, cur); }
+    if ti >= 0 { vec_insert(core::V_TOPDECLS, ti, decl); } else { core::topdecls_push(decl); }
+    core::ns_set_global(0, gname, decl);
+}
+
+// The grow-only array a reference type `T[>..]&` refers to, or -1.
+fn grow_ref(t: i64) -> i64 {
+    if t < 0 { return -1; }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            match core::Core::types()[r.sub].kind {
+                Array a => { if a.akind == core::ArrayKind.Grow { return r.sub; } },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether hoisted parameter `p` (`q` as pooled) of instance k is a borrowed
+// pool: a reference to a grow-only array some pool's path starts at.
+fn is_borrowed_pool(k: i64, p: core::Param, q: core::Param) -> bool {
+    if p.is_var || !q.is_var { return false; }
+    let s = storage(k, p.name);
+    var pe = core::map_scan(core::TAG_INST_POOLS, 0);
+    while pe >= 0 {
+        let ent = core::Core::entries()[pe];
+        if ent.k1 == k && root_sym(ent.v) == s { return true; }
+        pe = core::map_scan(core::TAG_INST_POOLS, pe + 1);
+    }
+    return false;
+}

@@ -1,0 +1,467 @@
+// Matching a call's arguments against candidate functions (honk0
+// typecheck/calls_match.rs). A `Vec<MatchInfo>` is a List of ids in
+// Tc::matchinfos(), a `&mut Vec<MatchInfo>` a `core::List&`; a
+// `&mut [Val]` is a List of ids in Core::vals() that is changed in place;
+// a MatchInfo's `bindings` and `fnvals` are Lists of Pair ids (name symbol,
+// type / FnValBind id). Where honk0 passes an `Option<&mut String>` the
+// port passes a flag and an `i64&` symbol; a `&mut String` is an `i64&`.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc;
+import .tc_state;
+
+// A MatchInfo stored in Tc::matchinfos(); its id.
+fn mi_new(mi: MatchInfo) -> i64 {
+    tc::Tc::matchinfos().push(mi);
+    return tc::Tc::matchinfos().len - 1;
+}
+
+// A new list of fresh copies of the vals of l (honk0's `to_vec`).
+fn cm_clone_vals(l: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(l) {
+        core::Core::vals().push(core::Core::vals()[core::at(l, i)]);
+        core::Core::scratch().push(core::Core::vals().len - 1);
+    }
+    return core::close(mark);
+}
+
+// Whether the pair list b has an entry for name.
+fn cm_bound(b: core::List, name: i64) -> bool {
+    for i in 0..core::len(b) { if core::Core::pairs()[core::at(b, i)].a == name { return true; } }
+    return false;
+}
+
+fn match_candidates(c: i64, cands: core::List, env: i64, argvals: core::List,
+                    tied: core::List&, converting: core::List&, want_failures: bool, failures: i64&, name: i64) {
+    for k in 0..core::len(cands) {
+        let sf = core::at(cands, k);
+        var mi = tc::matchinfo_default();
+        mi.sf = sf;
+        mi.env = env;
+        var why = 0;
+        if !try_match(sf, c, argvals, mi, why, true) {
+            if want_failures {
+                let where_str = tc::where_line(core::Core::functions()[sf].line);
+                failures = core::intern(f"{core::text(failures)}\n  candidate {core::text(name)} at {core::text(where_str)}: {core::text(why)}");
+            }
+            continue;
+        }
+        if mi.tier == MATCHINFO_INTTOFLOAT {
+            converting = core::push(converting, mi_new(mi));
+        } else if core::len(tied) == 0 || mi.tier < tc::Tc::matchinfos()[core::at(tied, 0)].tier {
+            tied = core::one(mi_new(mi));
+        } else if mi.tier == tc::Tc::matchinfos()[core::at(tied, 0)].tier {
+            tied = core::push(tied, mi_new(mi));
+        }
+    }
+}
+
+fn contextual_float_call(c: i64, cands: core::List, env: i64, argnodes: core::List, argvals: core::List,
+                         best: MatchInfo&, expected: i64, name: i64) {
+    let sf = best.sf;
+    if core::Core::functions()[sf].is_extern || core::len(core::Core::functions()[sf].rets) != 1 { return; }
+    let ret_ty = core::at(core::Core::functions()[sf].rets, 0);
+    var generic_name = 0;
+    var is_generic = false;
+    match core::Core::types()[ret_ty].kind {
+        Generic g => { generic_name = g.name; is_generic = true; },
+        _ => {},
+    }
+    if !is_generic { return; }
+    var tyargs_len = 0;
+    match core::Core::nodes()[c].kind { Call k => { tyargs_len = core::len(k.tyargs); }, _ => {}, }
+    var own = false;
+    let gens = core::Core::functions()[sf].generics;
+    for i in 0..core::len(gens) {
+        if core::Core::generics()[core::at(gens, i)].name == generic_name {
+            if i < tyargs_len { return; }
+            own = true;
+        }
+    }
+    if !own { return; }
+    var bindings = best.bindings;
+    var floating = false;
+    let narrow = core::at(core::Core::sc().flt_types, 0);
+    let bmark = core::Core::scratch().len;
+    for i in 0..core::len(bindings) {
+        let p = core::Core::pairs()[core::at(bindings, i)];
+        if p.a == generic_name {
+            var is_float = false;
+            match core::Core::types()[p.b].kind { PrimFloat f => { is_float = true; }, _ => {}, }
+            if !is_float || tc::is_f32(p.b) { core::Core::trim(bmark); return; }
+            core::Core::scratch().push(um_pair(p.a, narrow));
+            floating = true;
+        } else {
+            core::Core::scratch().push(core::at(bindings, i));
+        }
+    }
+    bindings = core::close(bmark);
+    if !floating { return; }
+
+    let trial = cm_clone_vals(argvals);
+    var seen = false;
+    let params = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let pt = core::Core::params()[core::at(params, i)].ty;
+        if pt < 0 { continue; }
+        if !tc::names_generic(pt, generic_name) { continue; }
+        var pt_is_generic = false;
+        match core::Core::types()[pt].kind { Generic g => { pt_is_generic = true; }, _ => {}, }
+        if !pt_is_generic || i >= best.nwritten { return; }
+        let av = core::Core::vals()[core::at(argvals, i)];
+        let integer = av.ty >= 0 && tc::is_int_t(av.ty)
+            && (av.ck == core::ConstKind.Int || av.unsized || av.litint || av.flexint);
+        if !tc::lit_float(av) && !integer && !core::map_has(core::TAG_TC_CONTEXTUALFLOATS, core::at(argnodes, i), 0) { return; }
+        var nv = core::val_default();
+        nv.ty = narrow;
+        core::Core::vals()[core::at(trial, i)] = nv;
+        seen = true;
+    }
+    if !seen { return; }
+    var tied = core::empty();
+    var converting = core::empty();
+    var nofail = 0;
+    match_candidates(c, cands, env, trial, tied, converting, false, nofail, name);
+    if core::len(tied) != 1 { return; }
+    let t0 = tc::Tc::matchinfos()[core::at(tied, 0)];
+    if t0.sf != sf || !tc::bindings_eq(t0.bindings, bindings) { return; }
+    core::map_set(core::TAG_TC_CONTEXTUALFLOATS, c, 0, 1);
+    if expected >= 0 && tc::is_f32(expected) { best = t0; }
+}
+
+fn same_match(a: MatchInfo, b: MatchInfo) -> bool {
+    if a.sf != b.sf || a.nwritten != b.nwritten || !core::list_eq(a.litparams, b.litparams)
+        || core::len(a.paramtypes) != core::len(b.paramtypes)
+        || !tc::bindings_eq(a.bindings, b.bindings) { return false; }
+    for k in 0..core::len(a.paramtypes) {
+        if !tc::type_eq(core::at(a.paramtypes, k), core::at(b.paramtypes, k)) { return false; }
+    }
+    return true;
+}
+
+// resolves(trial) on a copy of argvals with the casts of the arguments
+// in `deleted` taken back to their alternatives.
+fn jcc_without<F>(argnodes: core::List, argvals: core::List, deleted: core::List) -> bool {
+    let trial = cm_clone_vals(argvals);
+    for k in 0..core::len(deleted) {
+        let i = core::at(deleted, k);
+        let ai = core::map_get(core::TAG_TC_CASTALTS, core::at(argnodes, i), 0);
+        if ai >= 0 {
+            let a = tc::Tc::castaltrecs()[ai];
+            core::Core::vals()[core::at(trial, i)] = if a.pending { a.alt } else { a.raw };
+        }
+    }
+    return F(trial);
+}
+
+fn judge_call_casts<F>(cands: core::List, best: MatchInfo, argnodes: core::List, argvals: core::List) {
+    let sf = best.sf;
+    var joint = core::len(cands) > 1 || core::len(best.bindings) > 0;
+    let params = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let pty = core::Core::params()[core::at(params, i)].ty;
+        joint = joint || pty < 0 || tc::has_generics(pty);
+    }
+    var limit = core::len(argnodes);
+    if best.nwritten < limit { limit = best.nwritten; }
+    let dm = core::Core::scratch().len;
+    for i in 0..limit {
+        if core::map_has(core::TAG_TC_CASTTYPED, core::at(argnodes, i), 0) { core::Core::scratch().push(i); }
+    }
+    let differing = core::close(dm);
+
+    var together = !joint || core::len(differing) < 2;
+    if !together && core::len(differing) == 2 {
+        together = jcc_without(argnodes, argvals, differing) { trial => F(trial) };
+    }
+    let pair = !together && core::len(differing) == 2;
+    var later = false;
+    if pair { later = jcc_without(argnodes, argvals, core::one(core::at(differing, 1))) { trial => F(trial) }; }
+
+    for i in 0..limit {
+        let ai = core::map_get(core::TAG_TC_CASTALTS, core::at(argnodes, i), 0);
+        if ai < 0 { continue; }
+        let a = tc::Tc::castaltrecs()[ai];
+        var ok = jcc_without(argnodes, argvals, core::one(i)) { trial => F(trial) };
+        if ok && core::map_has(core::TAG_TC_CASTTYPED, core::at(argnodes, i), 0) && !together {
+            ok = pair && (i == core::at(differing, 1) || !later);
+        }
+        if ok {
+            let decayed = tc::decay_ref(core::Core::vals()[core::at(argvals, i)]);
+            tc::judge_cast_at(core::at(argnodes, i), core::at(best.paramtypes, i), decayed);
+        } else {
+            tc::cast_verdict(a, 0, -1);
+        }
+    }
+}
+
+// Whether the own generic t (a Generic type naming one of sf's generics).
+fn tm_owngeneric(sf: i64, t: i64) -> bool {
+    if t < 0 { return false; }
+    var name = 0;
+    var is_generic = false;
+    match core::Core::types()[t].kind { Generic g => { name = g.name; is_generic = true; }, _ => {}, }
+    if !is_generic { return false; }
+    let gens = core::Core::functions()[sf].generics;
+    for i in 0..core::len(gens) { if core::Core::generics()[core::at(gens, i)].name == name { return true; } }
+    return false;
+}
+
+fn tm_isliteral(av: core::Val) -> bool {
+    return av.ck != core::ConstKind.None || av.unsized;
+}
+
+// How late an argument is matched: 0 typed, 1 float literal, 2 integer literal, 3 empty array or null.
+fn tm_late(av: core::Val) -> i64 {
+    if av.emptyarr || av.isnull { return 3; }
+    if av.litelems {
+        let leaf = tc::array_leaf(av.ty);
+        var is_float = false;
+        match core::Core::types()[leaf].kind { PrimFloat f => { is_float = true; }, _ => {}, }
+        return if is_float { 1 } else { 2 };
+    }
+    if tc::lit_float(av) { return 1; }
+    if tm_isliteral(av) || av.litint || av.flexint { return 2; }
+    return 0;
+}
+
+// honk0's `undecided` closure: a generic left undecided by a parameter's default.
+fn tm_undecided(sf: i64, k_count: i64, p_count: i64, g: i64, why: i64&) -> bool {
+    let params = core::Core::functions()[sf].params;
+    for i in k_count..p_count {
+        let pty = core::Core::params()[core::at(params, i)].ty;
+        if pty >= 0 && tc::names_generic(pty, g) {
+            let pname = core::Core::params()[core::at(params, i)].name;
+            why = core::intern(f"cannot infer {core::text(g)}, which the default of parameter {core::text(pname)} does not decide (use explicit <...>)");
+            return true;
+        }
+    }
+    return false;
+}
+
+fn try_match(sf: i64, c: i64, argvals: core::List, mi: MatchInfo&, why: i64&, defaults: bool) -> bool {
+    let sfp = core::Core::functions()[sf].params;
+    let p_count = core::len(sfp);
+    let n_count = core::len(argvals);
+    var r_count = p_count;
+    if defaults {
+        r_count = 0;
+        while r_count < p_count && core::Core::params()[core::at(sfp, r_count)].default_val < 0 { r_count += 1; }
+    }
+    var k_count = if n_count < p_count { n_count } else { p_count };
+    while k_count > r_count && core::Core::vals()[core::at(argvals, k_count - 1)].ty == tc::Tc::st().fntype { k_count -= 1; }
+    if k_count < r_count {
+        let at_least = if r_count < p_count { "at least " } else { "" };
+        why = core::intern(f"too few arguments: {k_count} given, {at_least}{r_count} needed");
+        return false;
+    }
+    for i in k_count..n_count {
+        if core::Core::vals()[core::at(argvals, i)].ty != tc::Tc::st().fntype {
+            why = core::intern("too many arguments");
+            return false;
+        }
+    }
+    mi.nwritten = k_count;
+
+    var tyargs = core::empty();
+    match core::Core::nodes()[c].kind { Call k => { tyargs = k.tyargs; }, _ => {}, }
+    let sfg = core::Core::functions()[sf].generics;
+    if core::len(tyargs) > core::len(sfg) {
+        why = core::intern("too many explicit type arguments");
+        return false;
+    }
+    for i in 0..core::len(tyargs) {
+        let st = tc::subst(core::at(tyargs, i));
+        tc::validate_type(st, core::Core::nodes()[c].line, ValidPos.Local);
+        mi.bindings = core::push(mi.bindings, um_pair(core::Core::generics()[core::at(sfg, i)].name, st));
+    }
+    // paramtypes: p_count slots, filled in place below (the list is new).
+    let pmark = core::Core::scratch().len;
+    for i in 0..p_count { core::Core::scratch().push(0); }
+    mi.paramtypes = core::close(pmark);
+
+    var litbound_base = 0;
+    let saved_ownexclude = tc::Tc::st().ownexclude;
+    tc::Tc::st().ownexclude = sfg;
+    let saved_litrecord = tc::Tc::st().litrecord;
+    tc::Tc::st().litrecord = false;
+
+    // order: argument indices by lateness, on Tc's scratch from ob; the
+    // set of literal-bound generics (symbols) above it.
+    let ob = tc::Tc::scratch().len;
+    for k in 0..4 {
+        for i in 0..k_count {
+            if tm_late(core::Core::vals()[core::at(argvals, i)]) == k { tc::Tc::scratch().push(i); }
+        }
+    }
+    let nord = tc::Tc::scratch().len - ob;
+    litbound_base = tc::Tc::scratch().len;
+
+    var paramsok = true;
+    for oi in 0..nord {
+        let i = tc::Tc::scratch()[ob + oi];
+        let p = core::Core::params()[core::at(sfp, i)];
+        let p_is_var = p.is_var;
+        let p_ty = p.ty;
+        let is_extern = core::Core::functions()[sf].is_extern;
+        var unsized_flag = false;
+        if tm_isliteral(core::Core::vals()[core::at(argvals, i)]) && !p_is_var && !is_extern {
+            if p_ty >= 0 {
+                if tm_owngeneric(sf, p_ty) {
+                    var gname = 0;
+                    match core::Core::types()[p_ty].kind { Generic g => { gname = g.name; }, _ => {}, }
+                    let bound = cm_bound(mi.bindings, gname);
+                    var inlit = false;
+                    for k in litbound_base..tc::Tc::scratch().len { if tc::Tc::scratch()[k] == gname { inlit = true; } }
+                    unsized_flag = !bound || inlit;
+                    if unsized_flag { tc::Tc::scratch().push(gname); }
+                }
+            } else {
+                unsized_flag = true;
+            }
+        }
+        if unsized_flag { mi.litparams = core::push(mi.litparams, i); }
+        if p_ty < 0 {
+            if core::Core::vals()[core::at(argvals, i)].ty == tc::Tc::st().fntype {
+                why = core::intern("function values bind to generic parameters, not untyped ones");
+                paramsok = false;
+                break;
+            }
+            let nt = natural_type(core::Core::vals()[core::at(argvals, i)]);
+            if nt < 0 {
+                why = core::intern(f"cannot infer a type for argument {i + 1}");
+                paramsok = false;
+                break;
+            }
+            core::Core::kids()[mi.paramtypes.first + i] = nt;
+            if mi.tier < 1 { mi.tier = 1; }
+            continue;
+        }
+        let ct = unify_arg(p_ty, core::Core::vals()[core::at(argvals, i)], mi.bindings, mi.tier);
+        if ct < 0 {
+            let st = subst_own(p_ty, mi.bindings);
+            var st_is_ref = false;
+            match core::Core::types()[st].kind { Ref r => { st_is_ref = true; }, _ => {}, }
+            let atn = if st_is_ref { tc::storage_type(core::Core::vals()[core::at(argvals, i)]) } else { core::Core::vals()[core::at(argvals, i)].ty };
+            let at_str = tc::type_str(atn);
+            let pt_str = tc::type_str(p_ty);
+            why = core::intern(f"argument {i + 1}: cannot pass {core::text(at_str)} as {core::text(pt_str)}");
+            var litwhy = 0;
+            var tofloat = false;
+            let av = core::Core::vals()[core::at(argvals, i)];
+            if av.litelems && lit_elems_at(av, st, tofloat, litwhy, true) < 0 && core::text(litwhy).len > 0 {
+                why = core::intern(f"{core::text(why)}: {core::text(litwhy)}");
+            }
+            paramsok = false;
+            break;
+        }
+        core::Core::kids()[mi.paramtypes.first + i] = ct;
+    }
+    tc::Tc::trim_scratch(ob);
+
+    tc::Tc::st().ownexclude = saved_ownexclude;
+    tc::Tc::st().litrecord = saved_litrecord;
+    if !paramsok { return false; }
+
+    // A parameter neither written nor inferred takes its type from the
+    // call's position where that supplies an expected type, and its default
+    // anywhere else (language §7.1), when the default names no other
+    // parameter.
+    let sfrets = core::Core::functions()[sf].rets;
+    let ret = if core::len(sfrets) == 1 { core::at(sfrets, 0) } else { -1 };
+    for gi in 0..core::len(sfg) {
+        let g = core::Core::generics()[core::at(sfg, gi)];
+        if g.default >= 0 && !cm_bound(mi.bindings, g.name) {
+            var mentions = false;
+            for oi in 0..core::len(sfg) {
+                if tc::names_generic(g.default, core::Core::generics()[core::at(sfg, oi)].name) { mentions = true; }
+            }
+            if !mentions {
+                let exp = tc::Tc::st().callresulttype;
+                var placed = -1;
+                let names_ret = ret >= 0 && tc::names_generic(ret, g.name);
+                if names_ret && exp >= 0 {
+                    var trial = mi.bindings;
+                    if tc::bind_types(ret, exp, trial) {
+                        for ti in 0..core::len(trial) {
+                            let p = core::Core::pairs()[core::at(trial, ti)];
+                            if placed < 0 && p.a == g.name { placed = p.b; }
+                        }
+                    }
+                }
+                if placed < 0 && names_ret { core::map_set(core::TAG_TC_DEFAULTED_CALLS, c, 0, 1); }
+                let bt = if placed >= 0 { placed } else { g.default };
+                mi.bindings = core::push(mi.bindings, um_pair(g.name, bt));
+            }
+        }
+    }
+    let umark = core::Core::scratch().len;
+    for gi in 0..core::len(sfg) {
+        let g = core::Core::generics()[core::at(sfg, gi)];
+        if !cm_bound(mi.bindings, g.name) { core::Core::scratch().push(g.name); }
+    }
+    let unbound = core::close(umark);
+
+    var trailing = -1;
+    match core::Core::nodes()[c].kind { Call k => { trailing = k.trailing; }, _ => {}, }
+    let trailing_len = if trailing >= 0 { 1 } else { 0 };
+    let need = (n_count - k_count) + trailing_len;
+    if core::len(unbound) != need {
+        if need == 0 {
+            for k in 0..core::len(unbound) {
+                if tm_undecided(sf, k_count, p_count, core::at(unbound, k), why) { return false; }
+            }
+        }
+        if need > 0 {
+            why = core::intern(f"{need} function value(s) for {core::len(unbound)} unbound generic parameter(s)");
+        } else {
+            why = core::intern("cannot infer all generic parameters (use explicit <...>)");
+        }
+        return false;
+    }
+
+    for k in 0..(n_count - k_count) {
+        if k >= core::len(unbound) { break; }
+        let fnv = core::Core::vals()[core::at(argvals, k_count + k)].fnv;
+        var fid = fnv;
+        if fnv < 0 {
+            core::Core::fnvalbinds().push(core::fnvalbind_default());
+            fid = core::Core::fnvalbinds().len - 1;
+        }
+        mi.fnvals = core::push(mi.fnvals, um_pair(core::at(unbound, k), fid));
+    }
+    if trailing >= 0 {
+        var fb = core::fnvalbind_default();
+        fb.fv = trailing;
+        fb.env = tc::Tc::frames()[tc::Tc::frames().len - 1].lexspec;
+        core::Core::fnvalbinds().push(fb);
+        mi.fnvals = core::push(mi.fnvals, um_pair(core::at(unbound, core::len(unbound) - 1), core::Core::fnvalbinds().len - 1));
+    }
+
+    for i in k_count..p_count {
+        let p_ty = core::Core::params()[core::at(sfp, i)].ty;
+        let saved_ex = tc::Tc::st().ownexclude;
+        tc::Tc::st().ownexclude = sfg;
+        let pt = tc::subst(p_ty);
+        tc::Tc::st().ownexclude = saved_ex;
+        let subst_pt = subst_own(pt, mi.bindings);
+        let ct = tc::decl_type(p_ty, subst_pt);
+        if tc::has_generics(ct) {
+            for k in 0..core::len(unbound) {
+                if tm_undecided(sf, k_count, p_count, core::at(unbound, k), why) { return false; }
+            }
+            let pname = core::Core::params()[core::at(sfp, i)].name;
+            why = core::intern(f"cannot infer the type of parameter {core::text(pname)}, which its default does not decide (use explicit <...>)");
+            return false;
+        }
+        core::Core::kids()[mi.paramtypes.first + i] = ct;
+    }
+    return true;
+}

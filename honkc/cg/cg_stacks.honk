@@ -1,0 +1,524 @@
+// Port of honk0 crates/honk0/src/codegen/stacks.rs (the first half: stack
+// bounds, emission helpers, scopes); the signature builders are
+// honkc/cg_stacks_sig.honk. A `&str` holding generated code is a Str (i64);
+// a message or an AST name is a `const u8[:]`. A `&mut String` buffer that
+// a walk appends to (honk0's `b`, `d`, `bo`) is a run of Strs on
+// Cg::scratch() from the caller's mark: `bw(text)` appends, `bw_take(mark)`
+// joins and trims, `bw_to_code(mark)` / `bw_to_tdecls(mark)` move the run
+// to those buffers. A `&mut Vec<String>` is the same run, closed by
+// `scr_list(mark)`.
+namespace cg;
+import core.core;
+import demand.core;
+import .cg;
+import demand.cg;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.core_ast_diag;
+import core.core_ast_token;
+import core.core_ast_ints;
+import core.core_ast_types;
+import core.core_ast_vec;
+import core.core_ast_nodes;
+import core.core_ast;
+import core.core_ast_ints;
+import core.core_ast_names;
+import .cg_state;
+
+// The Str of a literal text, made once.
+fn lits(text: const u8[:]) -> i64 {
+    if text.len == 0 { return 0; }
+    let k = core::intern(text);
+    let s = core::map_get(core::TAG_CG_LITS, k, 0);
+    if s >= 0 { return s; }
+    let r = str_of(text);
+    core::map_set(core::TAG_CG_LITS, k, 0, r);
+    return r;
+}
+
+// Appends a piece of text to the buffer being built (a run on scratch).
+fn bw(text: const u8[:]) {
+    cg::Cg::scratch().push(str_of(text));
+}
+
+// The buffer from mark, as one Str; the run is trimmed.
+fn bw_take(mark: i64) -> i64 {
+    var b: u8[>..] = [];
+    var i = mark;
+    while i < cg::Cg::scratch().len {
+        b.append(str_text(cg::Cg::scratch()[i]));
+        i += 1;
+    }
+    cg::Cg::trim_scratch(mark);
+    return str_of(b);
+}
+
+// The buffer from mark appended to Cg::code() / Cg::tdecls().
+fn bw_to_code(mark: i64) {
+    var i = mark;
+    while i < cg::Cg::scratch().len {
+        cg::Cg::code().append(str_text(cg::Cg::scratch()[i]));
+        i += 1;
+    }
+    cg::Cg::trim_scratch(mark);
+}
+
+fn bw_to_tdecls(mark: i64) {
+    var i = mark;
+    while i < cg::Cg::scratch().len {
+        cg::Cg::tdecls().append(str_text(cg::Cg::scratch()[i]));
+        i += 1;
+    }
+    cg::Cg::trim_scratch(mark);
+}
+
+// The ids pushed onto Cg::scratch() since mark, as a List (a Vec<String>).
+fn scr_list(mark: i64) -> core::List {
+    let first = core::Core::kids().len;
+    core::Core::kids().append(cg::Cg::scratch()[mark..]);
+    let n = cg::Cg::scratch().len - mark;
+    cg::Cg::trim_scratch(mark);
+    return core::List { first: first, n: n };
+}
+
+fn stk_scalar(tag: i64, k: i64) -> i64 {
+    let x = core::map_get(tag, k, k);
+    return if x < 0 { 0 } else { x };
+}
+
+fn stk_get0(tag: i64, k: i64) -> i64 {
+    let x = core::map_get(tag, k, 0);
+    return if x < 0 { 0 } else { x };
+}
+
+// One strongly connected component walk of bound_stacks (honk0's inner
+// `visit`). Tarjan's index/low/onstack are map tags, its stack a run of
+// entries (position, 0), its height at (-6, -6) and `next` at (-5, -5).
+fn tj_visit(v: i64) {
+    let cur_idx = stk_scalar(core::TAG_CG_TJ_STACK, -5);
+    core::map_set(core::TAG_CG_TJ_STACK, -5, -5, cur_idx + 1);
+    core::map_set(core::TAG_CG_TJ_INDEX, v, 0, cur_idx);
+    core::map_set(core::TAG_CG_TJ_LOW, v, 0, cur_idx);
+    let h0 = stk_scalar(core::TAG_CG_TJ_STACK, -6);
+    core::map_set(core::TAG_CG_TJ_STACK, h0, 0, v);
+    core::map_set(core::TAG_CG_TJ_STACK, -6, -6, h0 + 1);
+    core::map_set(core::TAG_CG_TJ_ONSTACK, v, 0, 1);
+    // The calls of v, oldest first.
+    let mark = cg::Cg::scratch().len;
+    var e = core::map_find(core::TAG_CG_STACKCALLS, v, 0);
+    while e >= 0 {
+        cg::Cg::scratch().push(core::Core::entries()[e].v);
+        e = core::map_next(e);
+    }
+    var k = cg::Cg::scratch().len - 1;
+    while k >= mark {
+        let c = cg::Cg::stackcalls()[cg::Cg::scratch()[k]];
+        let w = c.callee;
+        if !core::map_has(core::TAG_CG_TJ_INDEX, w, 0) {
+            tj_visit(w);
+            let lw = core::map_get(core::TAG_CG_TJ_LOW, w, 0);
+            let lv = core::map_get(core::TAG_CG_TJ_LOW, v, 0);
+            if lw < lv { core::map_set(core::TAG_CG_TJ_LOW, v, 0, lw); }
+        } else if core::map_has(core::TAG_CG_TJ_ONSTACK, w, 0) {
+            let iw = core::map_get(core::TAG_CG_TJ_INDEX, w, 0);
+            let lv = core::map_get(core::TAG_CG_TJ_LOW, v, 0);
+            if iw < lv { core::map_set(core::TAG_CG_TJ_LOW, v, 0, iw); }
+        }
+        k -= 1;
+    }
+    cg::Cg::trim_scratch(mark);
+    if core::map_get(core::TAG_CG_TJ_LOW, v, 0) != core::map_get(core::TAG_CG_TJ_INDEX, v, 0) { return; }
+    // Pop the component.
+    let smark = cg::Cg::scratch().len;
+    while true {
+        let h = stk_scalar(core::TAG_CG_TJ_STACK, -6) - 1;
+        let w = core::map_get(core::TAG_CG_TJ_STACK, h, 0);
+        core::map_set(core::TAG_CG_TJ_STACK, -6, -6, h);
+        core::map_del(core::TAG_CG_TJ_ONSTACK, w, 0);
+        cg::Cg::scratch().push(w);
+        core::map_set(core::TAG_CG_TJ_MEMBERS, w, 0, 1);
+        if w == v { break; }
+    }
+    var need: i64 = 0;
+    var i = smark;
+    while i < cg::Cg::scratch().len {
+        let m = cg::Cg::scratch()[i];
+        let own = stk_get0(core::TAG_CG_STACKOWN, m);
+        if own > need { need = own; }
+        var e2 = core::map_find(core::TAG_CG_STACKCALLS, m, 0);
+        while e2 >= 0 {
+            let c = cg::Cg::stackcalls()[core::Core::entries()[e2].v];
+            if !core::map_has(core::TAG_CG_TJ_MEMBERS, c.callee, 0) {
+                let callee_need = stk_get0(core::TAG_CG_STACKNEED, c.callee);
+                let x = c.offset + callee_need;
+                if x > need { need = x; }
+            }
+            e2 = core::map_next(e2);
+        }
+        i += 1;
+    }
+    i = smark;
+    while i < cg::Cg::scratch().len {
+        let m = cg::Cg::scratch()[i];
+        core::map_set(core::TAG_CG_STACKNEED, m, 0, need);
+        core::map_del(core::TAG_CG_TJ_MEMBERS, m, 0);
+        i += 1;
+    }
+    cg::Cg::trim_scratch(smark);
+}
+
+fn bound_stacks() {
+    let n = cg::Cg::livespecs().len;
+    for i in 0..n {
+        let sp = cg::Cg::livespecs()[i];
+        if !core::map_has(core::TAG_CG_TJ_INDEX, sp, 0) { tj_visit(sp); }
+    }
+    if !core::map_has(core::TAG_CG_TJ_INDEX, -1, 0) { tj_visit(-1); }
+}
+
+fn program_stacks(roots: core::List) -> i64 {
+    var n = stk_get0(core::TAG_CG_STACKNEED, -1);
+    for i in 0..core::len(roots) {
+        let x = stk_get0(core::TAG_CG_STACKNEED, core::at(roots, i));
+        if x > n { n = x; }
+    }
+    return n;
+}
+
+// The roots of the program: main's first spec, then each export's.
+fn main_roots() -> core::List {
+    let mark = core::Core::scratch().len;
+    let mainsf = core::main_function();
+    if mainsf >= 0 {
+        let specs = core::Core::functions()[mainsf].specs;
+        if core::len(specs) > 0 && sinfo_has(core::at(specs, 0)) {
+            core::Core::scratch().push(core::at(specs, 0));
+        }
+    }
+    for f in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[f];
+        if sf.is_export && core::len(sf.specs) == 1 && sinfo_has(core::at(sf.specs, 0)) {
+            core::Core::scratch().push(core::at(sf.specs, 0));
+        }
+    }
+    return core::close(mark);
+}
+
+// Byte-wise `a < b`.
+fn stk_text_lt(a: const u8[:], b: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < a.len && i < b.len {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i += 1;
+    }
+    return a.len < b.len;
+}
+
+// The thread entries sorted by (qualified name, spec): a List of Pair ids
+// {a: the name's Str, b: FnSpecId}.
+fn worker_entries() -> core::List {
+    let mark = core::Core::scratch().len;
+    var e = core::map_scan(core::TAG_CG_THUNKS, 0);
+    while e >= 0 {
+        let sp = core::Core::entries()[e].k1;
+        let q = core::Core::functions()[core::spec_at(sp).sf].qname;
+        core::Core::pairs().push(core::Pair { a: str_of(core::text(q)), b: sp });
+        core::Core::scratch().push(core::Core::pairs().len - 1);
+        e = core::map_scan(core::TAG_CG_THUNKS, e + 1);
+    }
+    // Insertion sort.
+    let n = core::Core::scratch().len - mark;
+    for i in 1..n {
+        var j = i;
+        while j > 0 {
+            let pa = core::Core::pairs()[core::Core::scratch()[mark + j - 1]];
+            let pb = core::Core::pairs()[core::Core::scratch()[mark + j]];
+            let ta = str_text(pa.a);
+            let tb = str_text(pb.a);
+            let gt = stk_text_lt(tb, ta) || (ta == tb && pb.b < pa.b);
+            if !gt { break; }
+            let x = core::Core::scratch()[mark + j - 1];
+            core::Core::scratch()[mark + j - 1] = core::Core::scratch()[mark + j];
+            core::Core::scratch()[mark + j] = x;
+            j -= 1;
+        }
+    }
+    return core::close(mark);
+}
+
+fn check_stack_limit(what: const u8[:], stacks: i64, ln: core::Line) {
+    let ms = cg::Cg::st().maxstacks;
+    if ms > 0 && stacks > ms {
+        fail(ln, f"{what} needs {stacks} data stacks at once, more than GS_MAX_STACKS ({ms}) allows; `honk0 --stacks` shows each function's share");
+    }
+}
+
+// t is a type id or -1 (None).
+fn is_void_t(t: i64) -> bool {
+    if t < 0 { return true; }
+    match core::Core::types()[t].kind {
+        Void => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn int_size(s: core::IntStorage) -> i64 { return core::int_bits(s) / 8; }
+
+fn tag_store(en: i64) -> core::IntStorage {
+    if core::len(core::Core::enums()[en].variants) <= 256 { return core::IntStorage.U8; }
+    return core::IntStorage.U16;
+}
+
+fn tag_size(en: i64) -> i64 { return int_size(tag_store(en)); }
+
+fn v_tmp() -> i64 {
+    let n = cg::Cg::st().vtmpn;
+    cg::Cg::st().vtmpn = n + 1;
+    return str_of(f"v{n}");
+}
+
+// callee: FnSpecId or -1 (None).
+fn note_stack_call(callee: i64, ln: core::Line) {
+    cg::Cg::stackcalls().push(StackCall { callee: callee, offset: cg::Cg::st().stknext, line: ln });
+    core::map_add(core::TAG_CG_STACKCALLS, cg::Cg::st().curspec, 0, cg::Cg::stackcalls().len - 1);
+}
+
+fn inc_open_at(stk: i64) {
+    let k = core::intern(str_text(stk));
+    core::map_set(core::TAG_CG_OPENAT, k, 0, stk_get0(core::TAG_CG_OPENAT, k) + 1);
+}
+
+fn dec_open_at(stk: i64) {
+    let k = core::intern(str_text(stk));
+    let v = core::map_get(core::TAG_CG_OPENAT, k, 0);
+    if v >= 0 { core::map_set(core::TAG_CG_OPENAT, k, 0, v - 1); }
+}
+
+fn with_open_at<F>(stk: i64) {
+    inc_open_at(stk);
+    F();
+    dec_open_at(stk);
+}
+
+// Appends the lines of s to the body, indented.
+fn l(s: const u8[:]) {
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= s.len {
+        if i == s.len || s[i] == '\n' {
+            let line = s[start..i];
+            if line.len > 0 {
+                var k: i64 = 0;
+                let w = cg::Cg::st().ind * 4;
+                while k < w { cg::Cg::body().push(' '); k += 1; }
+            }
+            cg::Cg::body().append(line);
+            cg::Cg::body().push('\n');
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+fn t() -> i64 {
+    let n = cg::Cg::st().tmpn;
+    cg::Cg::st().tmpn = n + 1;
+    return str_of(f"t{n}");
+}
+
+fn lbl() -> i64 {
+    let n = cg::Cg::st().tmpn;
+    cg::Cg::st().tmpn = n + 1;
+    return str_of(f"L{n}");
+}
+
+fn sp_idx(k: i64) -> i64 {
+    let sx: const u8[:] = cg::Cg::spexpr()[0..cg::Cg::spexpr().len];
+    return str_of(f"GS({sx} + {k})");
+}
+
+fn sp_top() -> i64 {
+    let sx: const u8[:] = cg::Cg::spexpr()[0..cg::Cg::spexpr().len];
+    let nx = cg::Cg::st().stknext;
+    return str_of(f"{sx} + {nx}");
+}
+
+fn large_fixed_on_stack(t: i64) -> bool {
+    if !is_large_fixed(t) { return false; }
+    let sp = cg::Cg::st().curspec;
+    return !(sp >= 0 && core::spec_at(sp).in_cycle);
+}
+
+fn mark_flush(reach: i64) {
+    if cg::Cg::st().markers { l(f"{FLUSHMARK}{str_text(reach)}"); }
+}
+
+fn mark_reload(reach: i64) {
+    if cg::Cg::st().markers { l(f"{RELOADMARK}{str_text(reach)}"); }
+}
+
+fn with_cons_region<F>(stk: i64) {
+    let id = mark_cons_begin(stk);
+    F();
+    mark_loop_end(id);
+}
+
+fn copy_fn() -> i64 { return lits("gs_memcpy"); }
+
+fn elem_addr(v: ArrView, i: i64) -> i64 {
+    if v.typedelems { return str_of(f"{str_text(v.elems)} + {str_text(i)}"); }
+    if v.elem < 0 { abort("ArrView elem missing"); }
+    let sz = fixed_size(v.elem);
+    return str_of(f"({str_text(v.elems)}) + {str_text(i)} * {sz}");
+}
+
+fn limited_cap(lv: Loc) -> i64 {
+    if lv.val {
+        if lv.t < 0 { abort("Loc t missing"); }
+        return str_of(f"{arr_size(lv.t)}");
+    }
+    return str_of(f"(int64_t)*(gs_u32 *)({str_text(lv.s)})");
+}
+
+// refs: Vec<VarDefId>; fields: Vec<FieldPath> (Pair ids {a: VarDefId, b:
+// the path's list as a Pair id}). What was added is kept on scratch.
+fn with_view_scope<F>(refs: core::List, fields: core::List) {
+    let mark = cg::Cg::scratch().len;
+    for i in 0..core::len(refs) {
+        let vd = core::at(refs, i);
+        if add_view(vd) { cg::Cg::scratch().push(vd); }
+    }
+    let nrefs = cg::Cg::scratch().len - mark;
+    for i in 0..core::len(fields) {
+        let fp = core::at(fields, i);
+        if add_field_view(fp) {
+            let root = field_root(core::Core::pairs()[fp].a);
+            let key = vl_path_sym(core::pair_list(core::Core::pairs()[fp].b));
+            cg::Cg::scratch().push(root);
+            cg::Cg::scratch().push(key);
+        }
+    }
+    F();
+    var k = mark;
+    while k < mark + nrefs {
+        core::map_del(core::TAG_CG_VIEWS, cg::Cg::scratch()[k], 0);
+        k += 1;
+    }
+    while k < cg::Cg::scratch().len {
+        core::map_del(core::TAG_CG_FIELDVIEWS, cg::Cg::scratch()[k], cg::Cg::scratch()[k + 1]);
+        k += 2;
+    }
+    cg::Cg::trim_scratch(mark);
+}
+
+// freeze_fill(n, t) pushes the nodes it adds to fillvalues onto Cg::scratch().
+fn with_fill_scope<F>(n: i64, t: i64) {
+    let mark = cg::Cg::scratch().len;
+    freeze_fill(n, t);
+    F();
+    var k = mark;
+    while k < cg::Cg::scratch().len {
+        core::map_del(core::TAG_CG_FILLVALUES, cg::Cg::scratch()[k], 0);
+        k += 1;
+    }
+    cg::Cg::trim_scratch(mark);
+}
+
+fn gen_x(n: i64) -> i64 {
+    if core::map_has(core::TAG_CG_SUBSTS, n, 0) { return core::map_get(core::TAG_CG_SUBSTS, n, 0); }
+    let ix = core::map_get(core::TAG_CG_FILLVALUES, n, 0);
+    if ix >= 0 {
+        let lv = cg::Cg::locs()[ix];
+        let line = core::Core::nodes()[n].line;
+        if lv.t < 0 { abort("fillvalues Loc missing t"); }
+        return load_loc(lv, lv.t, line);
+    }
+    return cg_x(n);
+}
+
+fn gen_any(n: i64, d: Dst) {
+    if core::map_has(core::TAG_CG_FILLVALUES, n, 0) {
+        leaf_any(n, d);
+    } else {
+        cg_any(n, d);
+    }
+}
+
+fn gen_stmt2(n: i64) { cg_stmt(n); }
+
+fn bump(stk: i64, n: i64) {
+    let tw = top_w(stk);
+    l(f"{str_text(tw)} += {str_text(n)};");
+}
+
+fn needs_result_location(t: i64) -> bool {
+    if !is_fix(t) { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return false; },
+        _ => {},
+    }
+    return has_rel_ref(t);
+}
+
+fn lit_count(al: i64) -> i64 {
+    match core::Core::nodes()[al].kind {
+        ArrayLit a => {
+            if a.fill_val < 0 { return core::len(a.elems); }
+            if a.fill_count < 0 { abort("fill_count missing"); }
+            match core::Core::nodes()[a.fill_count].kind {
+                IntLit i => { return i.val; },
+                _ => { return abort("fill_count not evaluated to IntLit"); },
+            }
+        },
+        _ => { return abort("not an ArrayLit"); },
+    }
+}
+
+// Runs F, then restores vnames and vstk as they were before.
+fn with_name_scope<F>() {
+    let mark = cg::Cg::scratch().len;
+    var tg: i64 = 0;
+    while tg < 2 {
+        let tag = if tg == 0 { core::TAG_CG_VNAMES } else { core::TAG_CG_VSTK };
+        var e = core::map_scan(tag, 0);
+        while e >= 0 {
+            cg::Cg::scratch().push(tag);
+            cg::Cg::scratch().push(core::Core::entries()[e].k1);
+            cg::Cg::scratch().push(core::Core::entries()[e].v);
+            e = core::map_scan(tag, e + 1);
+        }
+        tg += 1;
+    }
+    let n = cg::Cg::scratch().len;
+    F();
+    tg = 0;
+    while tg < 2 {
+        let tag = if tg == 0 { core::TAG_CG_VNAMES } else { core::TAG_CG_VSTK };
+        var e = core::map_scan(tag, 0);
+        while e >= 0 {
+            let k = core::Core::entries()[e].k1;
+            core::map_del(tag, k, 0);
+            e = core::map_scan(tag, e + 1);
+        }
+        tg += 1;
+    }
+    var i = mark;
+    while i < n {
+        core::map_set(cg::Cg::scratch()[i], cg::Cg::scratch()[i + 1], 0, cg::Cg::scratch()[i + 2]);
+        i += 3;
+    }
+    cg::Cg::trim_scratch(mark);
+}
+
+fn prefix_bytes(ls: core::IntStorage) -> i64 {
+    if ls == core::IntStorage.Varint { return 1; }
+    return int_size(ls);
+}
+
+fn fn_attrs(sp: core::FnSpec) -> i64 {
+    if sp.out_of_line { return lits("GS_NOINLINE "); }
+    if sp.c_inline { return lits("GS_INLINE "); }
+    return 0;
+}

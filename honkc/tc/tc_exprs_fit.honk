@@ -1,0 +1,460 @@
+// Fitting a value to a destination type: `fits_at`, which adapts the value's
+// type to dt (references, slices, numbers, enums) or records in `fitfail`
+// why it cannot (honk0 typecheck/exprs_fit.rs).
+//
+// `Vec<ShrinkTarget>` is a List of ids in Tc::shrinktargets().
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+fn xf_fail(msg: i64) { tc::Tc::st().fitfail = msg; }
+
+fn xf_fit_line() -> core::Line {
+    let fnode = tc::Tc::st().fitnode;
+    if fnode >= 0 { return core::Core::nodes()[fnode].line; }
+    return core::line_default();
+}
+
+// The name of a root, or "static data".
+fn xf_root_name(r: i64) -> const u8[:] {
+    if r >= 0 { return core::text(core::Core::vardefs()[r].name); }
+    return "static data";
+}
+
+// The reference/slice-into-reference-destination checks of fits_at: the
+// depth rule (§9.2), grow-shrink arrays, recursion cycles, and the stores
+// recorded for a destination. False (with fitfail set) if the value cannot be stored.
+fn xf_store_checks(v: core::Val, t: i64, dt: i64, holder: bool) -> bool {
+    let curdst = tc::Tc::st().curdst;
+    var roots = core::roots_default();
+    if holder { roots = tc::contents_of(v); } else { roots = core::val_as_roots(v); }
+    let reached = if curdst.reached >= 0 { curdst.reached } else { dt };
+    let dsts = tc::shrink_targets(curdst.roots, reached, curdst.slot, false);
+    let nalts = core::len(roots.alts);
+    let ndsts = core::len(dsts);
+    for ai in 0..nalts {
+        let a = core::roots_alt(roots, ai);
+        for di in 0..ndsts {
+            let d = tc::Tc::shrinktargets()[core::at(dsts, di)];
+            if tc::depth(a.root) <= tc::depth(d.root) { continue; }
+            let a_name = xf_root_name(a.root);
+            if !core::roots_exact(curdst.roots) {
+                let d_str = core::text(tc::target_str(d));
+                xf_fail(core::intern(f"storing a reference rooted at {a_name}, which does not outlive the destination: it is reached through a reference that may point into {d_str} (§9.2)"));
+            } else {
+                xf_fail(core::intern(f"storing a reference rooted at {a_name}, which does not outlive the destination (§9.2)"));
+            }
+            return false;
+        }
+    }
+    let dst_root = core::roots_root(curdst.roots);
+    let is_global_dst = dst_root >= 0 && core::Core::vardefs()[dst_root].is_global;
+    if !curdst.varbind || core::roots_none(curdst.roots) || is_global_dst {
+        var reach = false;
+        let gs = tc::stored_into_grow_shrink(v, roots, t, holder, reach);
+        if gs >= 0 {
+            let wording = tc::may_point_wording(roots, gs);
+            xf_fail(tc::never_stored_error(gs, wording, reach));
+            return false;
+        }
+    }
+    let spec = tc::cur_real_frame().spec_;
+    // Into the activation's own local: the variable itself, or a field of a
+    // local value, which lives no longer than it (§7.8).
+    var ownvar = false;
+    if core::roots_exact(curdst.roots) && dst_root >= 0 {
+        let vd = core::Core::vardefs()[dst_root];
+        if vd.owner_spec == spec {
+            if curdst.varbind {
+                ownvar = true;
+            } else if !vd.is_param {
+                ownvar = !(vd.ty >= 0 && core::is_ref_or_slice(core::Core::types()[vd.ty]));
+            }
+        }
+    }
+    var in_cycle = false;
+    if spec >= 0 {
+        let sf = core::spec_at(spec).sf;
+        in_cycle = core::spec_at(spec).in_cycle || tc::fn_is_rec(sf);
+    }
+    if spec >= 0 && !tc::cycle_storable_roots(roots) && !ownvar && in_cycle {
+        let sf = core::spec_at(spec).sf;
+        var joined = 0;
+        if !tc::fn_is_rec(sf) && core::spec_at(spec).joined_at.line > 0 {
+            let wh = core::text(tc::where_line(core::spec_at(spec).joined_at));
+            joined = core::intern(f"{core::text(core::Core::functions()[sf].name)} calls into its recursive cycle at {wh}");
+        }
+        for ai in 0..nalts {
+            let a = core::roots_alt(roots, ai);
+            if tc::cycle_storable(a.root) || tc::thread_storable(a.root) { continue; }
+            xf_fail(tc::cycle_store_error(a.root, joined));
+            return false;
+        }
+        for di in 0..ndsts {
+            let d = tc::Tc::shrinktargets()[core::at(dsts, di)];
+            if tc::threaded_chain(d.root) { continue; }
+            xf_fail(tc::cycle_store_error(d.root, joined));
+            return false;
+        }
+    }
+    if !curdst.varbind {
+        for di in 0..ndsts {
+            let d = tc::Tc::shrinktargets()[core::at(dsts, di)];
+            if d.root < 0 { continue; }
+            if holder {
+                var is_lit = false;
+                let fnode = tc::Tc::st().fitnode;
+                if fnode >= 0 {
+                    match core::Core::nodes()[fnode].kind {
+                        StructLit s => { is_lit = true; },
+                        ArrayLit s => { is_lit = true; },
+                        _ => {},
+                    }
+                }
+                if !is_lit {
+                    tc::record_store(d.root, roots, v.prov.byte_view, -1, v.holderfrom, reached, d.bound, false, false);
+                }
+            } else {
+                let pointee = tc::pointee_of(t);
+                var is_ref_to_slice = false;
+                match core::Core::types()[t].kind {
+                    Ref r => {
+                        match core::Core::types()[pointee].kind {
+                            Slice s => { is_ref_to_slice = true; },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                tc::record_store(d.root, roots, v.prov.byte_view, pointee, -1, reached, d.bound, curdst.slot, is_ref_to_slice);
+                let fnode = tc::Tc::st().fitnode;
+                if curdst.slot && fnode >= 0 {
+                    let via = if core::roots_exact(curdst.roots) { " through a reference" } else { " through a reference that may name it" };
+                    tc::store_into_slot(fnode, d.root, d.bound, dt, v, via);
+                }
+            }
+        }
+    } else if core::roots_exact(curdst.roots) && is_global_dst {
+        let pointee = tc::pointee_of(t);
+        tc::note_global_binding(dst_root, roots, v.prov.byte_view, pointee, xf_fit_line());
+    }
+    return true;
+}
+
+// The relative-reference arm of fits_at (dt is `T&<ix>`, t a plain reference).
+fn xf_fit_relative(v: core::Val&, dt: i64, t_sub: i64, t_optional: bool, dt_optional: bool, dt_pool: i64) -> bool {
+    if t_optional && !dt_optional { return false; }
+    var links = core::roots_default();
+    let nv = core::len(v.prov.roots.alts);
+    for i in 0..nv {
+        let a = core::roots_alt(v.prov.roots, i);
+        let nullalt = a.root < 0 && a.exact && t_optional && (v.prov.writable || !core::is_u8(core::Core::types()[t_sub]));
+        if !nullalt { core::roots_add_alt(links, a); }
+    }
+    let curdst = tc::Tc::st().curdst;
+    if core::roots_none(links) || (dt_pool < 0 && curdst.unknown) {
+        v.ty = dt;
+        return true;
+    }
+    let want = if dt_pool >= 0 { dt_pool } else { core::roots_root(curdst.roots) };
+    let links_root = core::roots_root(links);
+    let have = if dt_pool >= 0 { tc::pool_of(links_root) } else { links_root };
+    var fits = false;
+    if dt_pool >= 0 {
+        fits = want >= 0 && core::roots_exact(links) && have == want;
+    } else {
+        let fnode = tc::Tc::st().fitnode;
+        fits = tc::relative_destination(links, curdst, if fnode >= 0 { fnode } else { 0 }, tc::Tc::st().recordingrelative, false);
+    }
+    if !fits {
+        var why = 0;
+        if !core::roots_exact(links) { why = tc::read_back_why(links); }
+        let vroot = xf_root_name(links_root);
+        var prefix: const u8[:] = "";
+        var pbuf: u8[>..] = [];
+        if dt_pool >= 0 {
+            let wn = core::text(core::Core::vardefs()[dt_pool].name);
+            format(pbuf, f"a relative reference in {wn} must point into {wn} (§3.9); ");
+        } else {
+            pbuf.append("a relative reference must point within the same root as its location (§3.9); ");
+        }
+        var sbuf: u8[>..] = [];
+        if why != 0 {
+            sbuf.append(core::text(why));
+        } else if !core::roots_exact(links) {
+            format(sbuf, f"this reference's root is not known exactly, only that it outlives {vroot}");
+        } else {
+            format(sbuf, f"this reference is rooted at {vroot}");
+        }
+        pbuf.append(sbuf);
+        xf_fail(core::intern(pbuf));
+        return false;
+    }
+    v.ty = dt;
+    return true;
+}
+
+// The final type-directed arm of fits_at.
+fn xf_fit_kind(v: core::Val&, t: i64, dt: i64) -> bool {
+    let tt = core::Core::types()[t];
+    let dtt = core::Core::types()[dt];
+    match dtt.kind {
+        PrimInt dp => {
+            let dt_storage = dp.v;
+            var t_storage = core::IntStorage.I64;
+            match tt.kind {
+                PrimInt tp => { t_storage = tp.v; },
+                _ => { return false; },
+            }
+            if dtt.ix >= 0 {
+                let dt_ix = core::Core::typeindexes()[dtt.ix];
+                if tt.ix >= 0 {
+                    let t_ix = core::Core::typeindexes()[tt.ix];
+                    if t_ix.arr == dt_ix.arr && (dt_ix.upto || !t_ix.upto) && tc::implicit_int(t_storage, dt_storage) {
+                        v.ty = dt;
+                        return true;
+                    }
+                }
+                let dt_str = core::text(tc::type_str(dt));
+                let t_str = core::text(tc::type_str(t));
+                let const_str = if v.ck == core::ConstKind.Int || v.litint { " constant" } else { "" };
+                let arr_name = if dt_ix.arr >= 0 { core::text(core::Core::vardefs()[dt_ix.arr].name) } else { core::text(0) };
+                xf_fail(core::intern(f"expected a value of type {dt_str}, got {t_str}{const_str} (only `x as {dt_str}` makes one, checking x against {arr_name}.len, §3.11)"));
+                return false;
+            }
+            if v.unsized {
+                tc::record_lit_adapt(v, dt, xf_fit_line());
+                v.ty = dt;
+                return true;
+            }
+            if v.flexint && dt_storage != core::IntStorage.Varint {
+                if tc::flex_fits(v, dt_storage) {
+                    v.ty = dt;
+                    return true;
+                }
+                xf_fail(tc::consts_no_fit(v, dt));
+                return false;
+            }
+            if v.ck == core::ConstKind.Int || (v.litint && dt_storage != core::IntStorage.Varint) {
+                var fits = false;
+                if v.litint { fits = tc::consts_fit(v, dt_storage); } else { fits = core::fits_int_storage(v.ival, v.uns, dt_storage); }
+                if fits {
+                    v.ty = dt;
+                    return true;
+                }
+                xf_fail(tc::consts_no_fit(v, dt));
+                return false;
+            }
+            if dt_storage == core::IntStorage.Varint {
+                if t_storage != core::IntStorage.U64 && t_storage != core::IntStorage.Varint {
+                    v.ty = dt;
+                    return true;
+                }
+                return false;
+            }
+            if tc::implicit_int(t_storage, dt_storage) {
+                v.ty = dt;
+                return true;
+            }
+            return false;
+        },
+        PrimFloat df => {
+            var t_is_int = false;
+            var t_f32 = false;
+            var t_is_float = false;
+            match tt.kind {
+                PrimInt tp => { t_is_int = true; },
+                PrimFloat tf => { t_is_float = true; t_f32 = tf.is_f32; },
+                _ => {},
+            }
+            if t_is_int {
+                tc::int_to_float(v, dt);
+                return true;
+            }
+            if !t_is_float { return false; }
+            if df.is_f32 {
+                if !tc::lit_float(v) { return false; }
+            } else if !t_f32 {
+                return false;
+            }
+            if v.unsized { tc::record_lit_adapt(v, dt, xf_fit_line()); }
+            v.ty = dt;
+            return true;
+        },
+        Array da => {
+            var selem = -1;
+            match tt.kind {
+                Array ta => { selem = ta.sub; },
+                Slice ts => { selem = ts.sub; },
+                _ => { return false; },
+            }
+            if v.emptyarr {
+                if da.akind == core::ArrayKind.Fixed && da.size != 0 { return false; }
+                v.ty = dt;
+                return true;
+            }
+            if da.akind == core::ArrayKind.Fixed || !tc::type_eq(selem, da.sub) { return false; }
+            v.ty = dt;
+            return true;
+        },
+        Slice ds => {
+            match tt.kind {
+                Slice ts => {
+                    if tc::type_eq(ts.sub, ds.sub) {
+                        v.ty = dt;
+                        return true;
+                    }
+                },
+                _ => {},
+            }
+            return false;
+        },
+        Ref dr => {
+            match tt.kind {
+                Ref tr => {
+                    if !tc::type_eq(tr.sub, dr.sub) || tr.has_len { return false; }
+                    if dr.has_len { return xf_fit_relative(v, dt, tr.sub, tr.optional, dr.optional, dr.pool); }
+                    if dr.optional && !tr.optional {
+                        v.ty = dt;
+                        return true;
+                    }
+                    if dr.optional == tr.optional {
+                        v.ty = dt;
+                        return true;
+                    }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        Enum de => {
+            var adt = -1;
+            match tt.kind {
+                Variant vv => {
+                    match core::Core::types()[vv.adt].kind {
+                        Enum ee => { adt = vv.adt; },
+                        _ => {},
+                    }
+                },
+                Enum ee => { adt = t; },
+                _ => {},
+            }
+            if adt < 0 { return false; }
+            if !tc::same_adt(adt, dt) { return false; }
+            let inst_id = tc::get_enum_inst(dt);
+            let allfixed = core::Core::enuminsts()[inst_id].all_fixed;
+            if !de.varmode && !allfixed { return false; }
+            v.ty = dt;
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn fits_at(v: core::Val&, dt: i64) -> bool {
+    if v.ty < 0 { return false; }
+    var t = v.ty;
+    if tc::binds_ref(v, dt) {
+        tc::slot_roots(v);
+        let st = tc::storage_type(v);
+        let plain = core::plain_of(st);
+        let dt_line = core::Core::types()[dt].line;
+        let ref_t = core::ref_to(plain, dt_line, false);
+        core::Core::types()[ref_t].cq = !v.prov.writable;
+        v.ty = ref_t;
+        t = ref_t;
+        v.lvalue = false;
+    }
+    if tc::temp_binds_const_ref(v, dt) {
+        let dt_line = core::Core::types()[dt].line;
+        let ref_t = core::ref_to(t, dt_line, false);
+        core::Core::types()[ref_t].cq = true;
+        let tr = tc::temp_root();
+        core::roots_set(v.prov.roots, tr, true, -1, false);
+        v.prov.writable = false;
+        v.ty = ref_t;
+        t = ref_t;
+        let n = tc::Tc::st().fitnode;
+        if n >= 0 { core::map_set(core::TAG_TEMP_REFS, n, 0, 1); }
+    }
+    if v.isnull {
+        if core::is_optional(core::Core::types()[dt]) {
+            v.ty = dt;
+            return true;
+        }
+        xf_fail(core::intern(f"null is only a value of optional types, not {core::text(tc::type_str(dt))}"));
+        return false;
+    }
+    let dtt = core::Core::types()[dt];
+    var dt_is_slice = false;
+    var dt_slice_sub = -1;
+    match dtt.kind {
+        Slice s => { dt_is_slice = true; dt_slice_sub = s.sub; },
+        _ => {},
+    }
+    if dt_is_slice {
+        var at = t;
+        if core::type_is_plain_ref(core::Core::types()[t]) {
+            let sub = core::type_ref_sub(core::Core::types()[t]);
+            if sub >= 0 {
+                match core::Core::types()[sub].kind {
+                    Array a => { at = sub; },
+                    _ => {},
+                }
+            }
+        }
+        match core::Core::types()[at].kind {
+            Array aa => {
+                if tc::type_eq(aa.sub, dt_slice_sub) {
+                    if at != t { core::val_clear_reads(v); }
+                    let slice_t = core::slice_of(aa.sub, dtt.line);
+                    core::Core::types()[slice_t].cq = !v.prov.writable;
+                    v.ty = slice_t;
+                    t = slice_t;
+                    v.lvalue = false;
+                    v.prov.reusable = 0;
+                }
+            },
+            _ => {},
+        }
+    }
+    let dt_is_rs = core::is_ref_or_slice(core::Core::types()[dt]);
+    let t_is_rs = core::is_ref_or_slice(core::Core::types()[t]);
+    if dt_is_rs && t_is_rs && !v.prov.writable && !dtt.cq && tc::Tc::st().constslot {
+        let kind_str = if dt_is_slice { "slice" } else { "reference" };
+        let t_str = core::text(tc::type_str(t));
+        let dt_str = core::text(tc::type_str(dt));
+        let ro_inst = if core::Core::types()[t].cq { "" } else { " (read-only in this instantiation)" };
+        xf_fail(core::intern(f"storing a read-only {kind_str} of type {t_str}{ro_inst} in a slot of type {dt_str} (§9.5); declare the slot const"));
+        return false;
+    }
+    let holder = !dt_is_rs && !t_is_rs && tc::holds_plain_ref(dt);
+    // A relative reference is an offset into its pool, which the pool check
+    // below judges (§3.9).
+    var relative = false;
+    match dtt.kind {
+        Ref r => { relative = r.has_len; },
+        _ => {},
+    }
+    if ((dt_is_rs && t_is_rs) || holder) && !relative && !core::roots_none(tc::Tc::st().curdst.roots) {
+        if !xf_store_checks(v, t, dt, holder) { return false; }
+    }
+    var same_type = false;
+    if core::is_ref_or_slice(core::Core::types()[dt]) {
+        same_type = tc::type_eq(t, dt);
+    } else {
+        same_type = tc::top_const_eq(t, dt);
+    }
+    if same_type {
+        v.ty = dt;
+        return true;
+    }
+    return xf_fit_kind(v, t, dt);
+}

@@ -1,0 +1,285 @@
+// Effect rows (honk0 lower_effects/rows.rs; effects §3.1, §3.5): what each
+// function performs and does not handle, inferred over the call graph
+// before typechecking, so calls are resolved by name (an overload set
+// performs what any of its members does). A Row is a sorted list of Pair
+// ids (effect, how a diagnostic spells it): le_state.honk row_*.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .le_state;
+import .le_checks;
+
+// What a call's callee names (rows.rs Callee).
+let CALLEE_NONE: i64 = 0;
+let CALLEE_OP: i64 = 1;       // a = the effect's qualified name, b = the operation
+let CALLEE_PRINT: i64 = 2;
+let CALLEE_THREAD: i64 = 3;   // a = the builtin
+let CALLEE_FNS: i64 = 4;      // fns
+struct Callee { kind: i64, a: i64, b: i64, fns: core::List }
+
+fn callee_none() -> Callee { return Callee { kind: CALLEE_NONE, a: 0, b: 0, fns: core::empty() }; }
+fn callee_fns(fns: core::List) -> Callee { return Callee { kind: CALLEE_FNS, a: 0, b: 0, fns: fns }; }
+
+fn is_platform_name(e: i64) -> bool {
+    return is(e, "Stdio") || is(e, "Fs") || is(e, "Env") || is(e, "Process") || is(e, "Clock") || is(e, "Random");
+}
+
+fn is_thread_builtin(s: i64) -> bool {
+    return is(s, "thread_spawn") || is(s, "thread_spawn_contained") || is(s, "thread_wait") || is(s, "qput")
+        || is(s, "qget") || is(s, "qpoll") || is(s, "qlimit") || is(s, "hardware_threads");
+}
+
+fn foreign() -> i64 { return core::intern("Foreign"); }
+fn thread() -> i64 { return core::intern("Thread"); }
+
+fn effect_qname(name: i64, ns: i64) -> i64 {
+    let leaf, q_ns, qd = core::split_name(name, ns);
+    let q = core::qualified(q_ns, leaf);
+    if q_ns != 0 {
+        var found = false;
+        for e in 0..core::Core::effects().len {
+            if core::Core::effects()[e].qname == q { found = true; break; }
+        }
+        if !found { return leaf; }
+    }
+    return q;
+}
+
+fn named_handler(name: i64) -> i64 {
+    let leaf, ns, qd = core::split_name(name, 0);
+    return ns_handler(ns, leaf);
+}
+
+// The effect a `with` handles (a named handler's, or an inline one's), or -1.
+fn with_effect(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        WithExpr w => {
+            if !w.is_inline {
+                let h = named_handler(w.handler_name);
+                if h >= 0 { return effect_qname(core::Core::handlers()[h].effect_name, 0); }
+            }
+            return effect_qname(w.handler_name, 0);
+        },
+        _ => { return -1; },
+    }
+}
+
+// Every effect a `with` handles: its own, and for an instance's own
+// capability `C__iK` also `C`, as bare `C::m` calls reach it.
+fn with_effects(n: i64) -> core::List {
+    let e = with_effect(n);
+    if e < 0 { return core::empty(); }
+    let alias = core::map_get(core::TAG_CAP_ALIAS, e, 0);
+    if alias >= 0 { return core::push(core::one(e), alias); }
+    return core::one(e);
+}
+
+// Rows::new.
+fn rows_new() {
+    for e in 0..core::Core::effects().len {
+        core::map_set(core::TAG_LE_EFFECTS, core::Core::effects()[e].qname, 0, e);
+    }
+    for f in 0..core::Core::functions().len {
+        if core::Core::functions()[f].is_nested {
+            core::map_add(core::TAG_LE_NESTED, core::Core::functions()[f].name, 0, f);
+        }
+    }
+    for h in 0..core::Core::handlers().len {
+        if core::Core::handlers()[h].is_default {
+            core::map_set(core::TAG_LE_DEFAULTED, effect_qname(core::Core::handlers()[h].effect_name, 0), 0, 1);
+        }
+    }
+}
+
+fn rows_effect(e: i64) -> i64 { return core::map_get(core::TAG_LE_EFFECTS, e, 0); }
+fn rows_has_effect(e: i64) -> bool { return core::map_has(core::TAG_LE_EFFECTS, e, 0); }
+fn rows_defaulted(e: i64) -> bool { return core::map_has(core::TAG_LE_DEFAULTED, e, 0); }
+
+// Whether `e` is a platform effect: the prelude's, read only when the
+// program names one, or, unnamed, the one `print` performs.
+fn is_platform(e: i64) -> bool {
+    return rows_defaulted(e) || (is_platform_name(e) && !rows_has_effect(e));
+}
+
+// The nested functions named leaf declared in function f.
+fn nested_in(leaf: i64, f: i64) -> core::List {
+    let all = vec_entries(core::TAG_LE_NESTED, leaf, 0);
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(all) {
+        let g = core::at(all, i);
+        if core::Core::functions()[g].outer == f { core::Core::scratch().push(g); }
+    }
+    return core::close(mark);
+}
+
+// Resolves a call's callee `name` (in namespace `ns`) from inside `ctx`.
+fn resolve(ctx: i64, name: i64, ns: i64) -> Callee {
+    let leaf, q_ns, qualified = core::split_name(name, ns);
+    if qualified && q_ns != 0 {
+        // `C::m`: C resolves in the current namespace before the global one
+        // (language section 11.1); `::C::m` names the global C.
+        var eq = effect_qname(q_ns, 0);
+        if ns != 0 {
+            let nt = core::text(name);
+            let qt = core::text(q_ns);
+            var abs = nt.len >= 2 && nt[0] == ':' && nt[1] == ':';
+            for k in 0..qt.len { if k + 1 < qt.len && qt[k] == ':' && qt[k + 1] == ':' { abs = true; } }
+            if !abs {
+                let local = core::qualified_name(ns, q_ns);
+                if rows_effect(local) >= 0 { eq = local; }
+            }
+        }
+        let e = rows_effect(eq);
+        if e >= 0 {
+            let ms = core::Core::effects()[e].members;
+            for i in 0..core::len(ms) {
+                if core::Core::members()[core::at(ms, i)].name == leaf {
+                    return Callee { kind: CALLEE_OP, a: eq, b: leaf, fns: core::empty() };
+                }
+            }
+            return callee_none();
+        }
+    }
+    if !qualified && core::map_has(core::TAG_LE_NESTED, leaf, 0) {
+        var c = ctx;
+        while c >= 0 {
+            let here = nested_in(leaf, c);
+            if core::len(here) > 0 { return callee_fns(here); }
+            c = core::Core::functions()[c].outer;
+        }
+    }
+    let direct = ns_functions(q_ns, leaf);
+    if direct.n >= 0 { return callee_fns(direct); }
+    if !qualified && q_ns != 0 {
+        let global = ns_functions(0, leaf);
+        if global.n >= 0 { return callee_fns(global); }
+    }
+    if !qualified || q_ns == 0 {
+        if is(leaf, "print") { return Callee { kind: CALLEE_PRINT, a: 0, b: 0, fns: core::empty() }; }
+        if is_thread_builtin(leaf) { return Callee { kind: CALLEE_THREAD, a: leaf, b: 0, fns: core::empty() }; }
+    }
+    return callee_none();
+}
+
+// Whether `name` names a nested function declared in `ctx` or a function
+// around it.
+fn nested_here(ctx: i64, name: i64) -> bool {
+    let c = resolve(ctx, name, 0);
+    if c.kind != CALLEE_FNS || core::len(c.fns) == 0 { return false; }
+    for i in 0..core::len(c.fns) {
+        if !core::Core::functions()[core::at(c.fns, i)].is_nested { return false; }
+    }
+    return true;
+}
+
+// The row of an overload set: what any of its members performs.
+fn row_of(fns: core::List) -> core::List {
+    var r = row_empty();
+    for i in 0..core::len(fns) {
+        let fr = fn_row(core::at(fns, i));
+        for k in 0..core::len(fr) { r = row_add(r, row_key(fr, k), row_val(fr, k)); }
+    }
+    return r;
+}
+
+// The effects a site performs and does not handle: a list of Pair ids
+// (effect, shown), in the order honk0's site_effects calls its closure.
+fn site_effects(s: Site) -> core::List {
+    let mark = core::Core::scratch().len;
+    if s.kind == SITE_EFFECT {
+        if !core::contains(s.handled, s.e) { core::Core::scratch().push(pair_new(s.e, s.shown)); }
+    } else {
+        for i in 0..core::len(s.fns) {
+            let c = core::at(s.fns, i);
+            if c >= 0 && c < le::Le::rows().len {
+                let r = le::Le::rows()[c];
+                for k in 0..core::len(r) {
+                    if !core::contains(s.handled, row_key(r, k)) { core::Core::scratch().push(core::at(r, k)); }
+                }
+            }
+        }
+    }
+    return core::close(mark);
+}
+
+fn pair_key(p: i64) -> i64 { return core::Core::pairs()[p].a; }
+fn pair_val(p: i64) -> i64 { return core::Core::pairs()[p].b; }
+
+// Rows::analyze.
+fn analyze() {
+    let n = core::Core::functions().len;
+    for f in 0..n { le::Le::rows().push(row_empty()); }
+    for f in 0..n {
+        let start = le::Le::sites().len;
+        if core::Core::functions()[f].is_extern {
+            // (An extern's written row is empty, parser/capability.rs.)
+            if !core::Core::functions()[f].has_effect_row {
+                le::Le::rows()[f] = row_put(le::Le::rows()[f], foreign(), foreign());
+            }
+        } else if core::Core::functions()[f].body >= 0 {
+            walk_begin(f);
+            sw_walk(core::Core::functions()[f].body, core::empty());
+        }
+        le::Le::site_ranges().push(core::List { first: start, n: le::Le::sites().len - start });
+    }
+    let gstart = le::Le::sites().len;
+    for i in 0..core::globals_len() {
+        walk_begin(-1);
+        sw_walk(core::globals_at(i), core::empty());
+    }
+    le::Le::st().global_sites = core::List { first: gstart, n: le::Le::sites().len - gstart };
+    for f in 0..n {
+        var w = row_empty();
+        let effs = core::Core::functions()[f].effects;
+        for i in 0..core::len(effs) {
+            let e = core::Core::effectrefs()[core::at(effs, i)];
+            let q = effect_qname(e.name, e.ns);
+            w = row_put(w, q, format_effect_name(q, e.args));
+        }
+        le::Le::written().push(w);
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for f in 0..n {
+            if core::Core::functions()[f].is_extern { continue; }
+            var add = row_empty();
+            let rng = le::Le::site_ranges()[f];
+            for si in 0..rng.n {
+                let effs = site_effects(le::Le::sites()[rng.first + si]);
+                for k in 0..core::len(effs) {
+                    let p = core::at(effs, k);
+                    let e = pair_key(p);
+                    if !row_has(le::Le::rows()[f], e) && !row_has(add, e) {
+                        var shown = row_shown(le::Le::written()[f], e);
+                        if shown < 0 { shown = pair_val(p); }
+                        add = row_put(add, e, shown);
+                    }
+                }
+            }
+            if core::len(add) > 0 {
+                changed = true;
+                for k in 0..core::len(add) {
+                    le::Le::rows()[f] = row_put(le::Le::rows()[f], row_key(add, k), row_val(add, k));
+                }
+            }
+        }
+    }
+}
+
+// The sites of a body outside any function (a default handler's): a range
+// of Le::sites().
+fn member_sites(m: core::HandlerMember) -> core::List {
+    let set = new_set();
+    let start = core::Line { line: 0, file_idx: 0, col: 0 };
+    for i in 0..core::len(m.params) { set_insert_at(set, core::Core::params()[core::at(m.params, i)].name, start); }
+    local_positions(m.body, set);
+    walk_begin(-1);
+    le::Le::st().sw_locals = set;
+    let start = le::Le::sites().len;
+    sw_walk(m.body, core::empty());
+    return core::List { first: start, n: le::Le::sites().len - start };
+}

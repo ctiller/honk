@@ -1,0 +1,524 @@
+// The file's top level: namespace, imports and declarations (honk0
+// parser/top.rs).
+namespace p0;
+import core.core;
+import demand.core;
+import core.core_ast;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import core.core_ast_decls;
+import core.core_ast_vec;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import syntax.token;
+import .p0_state;
+import .p0_lex;
+import .p0_recover;
+import .p0_util;
+import .p0_mod;
+import .p0_types;
+import .p0_expr;
+import .p0_primary;
+import .p0_stmt;
+import .p0_fndecl;
+import .p0_capability;
+import .p0_proof;
+
+fn parse_top() {
+    var decl_seen = false;
+    while tt() != tok::Kind.Eof {
+        if at(tok::Kind.Namespace) {
+            advance();
+            if s().file_ns != 0 { fail("namespace declared twice in this file"); }
+            if decl_seen { fail("the namespace declaration must precede all declarations"); }
+            if tt() != tok::Kind.Ident {
+                fail("expected identifier in namespace declaration");
+            } else {
+                var buf: u8[>..] = [];
+                buf.append(core::text(expect_ident_context("namespace declaration")));
+                while at(tok::Kind.ColonColon) || at(tok::Kind.Dot) {
+                    advance();
+                    buf.append("::");
+                    buf.append(core::text(expect_ident_context("namespace declaration")));
+                }
+                s().file_ns = core::intern(buf);
+                s().current_ns = s().file_ns;
+            }
+            expect(tok::Kind.Semi);
+            continue;
+        }
+
+        let is_pub_import = is_contextual("pub") && nt() == tok::Kind.Import;
+        if is_pub_import || at(tok::Kind.Import) {
+            if is_pub_import { advance(); }
+            let line = loc();
+            advance();
+            parse_import_stmt(line);
+            continue;
+        }
+
+        decl_seen = true;
+        let dm = core::mark();
+        let diag_before = s().ndiag;
+        let pos_before = tok_pos();
+        if parse_top_decl(false) < 0 {
+            if s().ndiag > diag_before { core::drop_since(dm); }
+            resync();
+        }
+        if tok_pos() == pos_before && tt() != tok::Kind.Eof { advance(); }
+    }
+}
+
+fn record_alias(alias: i64, target: i64, l: core::Line) {
+    if core::map_has(core::TAG_P0_ALIAS, alias, s().file_idx) {
+        fail_name_at(l, "Duplicate import alias: ", alias, "");
+    } else {
+        core::map_set(core::TAG_P0_ALIAS, alias, s().file_idx, target);
+    }
+}
+
+fn push_import(path: i64, relative: bool, source: i64, line: core::Line, end: core::Line) {
+    core::Core::imports().push(core::Import { path: path, relative: relative, source: source, line: line, end: end });
+}
+
+// A leaf: the text of `a` and `b` joined by `sep`.
+fn join_sym(a: i64, sep: const u8[:], b: i64) -> i64 { return sym3(core::text(a), sep, core::text(b)); }
+
+fn parse_import_stmt(line: core::Line) {
+    if at(tok::Kind.StrLit) {
+        let path = attr_sym();
+        advance();
+        if at(tok::Kind.As) || is_contextual("as") {
+            advance();
+            let alias = expect_ident_context("import alias");
+            if alias != 0 { record_alias(alias, alias, line); }
+        } else {
+            fail_at(line, "relative import requires 'as <alias>' to introduce a namespace");
+        }
+        expect(tok::Kind.Semi);
+        push_import(path, true, 0, line, prev_loc());
+    } else if at(tok::Kind.Dot) {
+        advance();
+        // path is joined with "/", alias with "::"
+        var path = expect_ident_context("import");
+        var alias = path;
+        while at(tok::Kind.Dot) || at(tok::Kind.ColonColon) {
+            advance();
+            let part = expect_ident_context("import");
+            path = join_sym(path, "/", part);
+            alias = join_sym(alias, "::", part);
+        }
+        if is_contextual("from") {
+            fail("a sourced import names one package: import name from \"source\";");
+            advance();
+            if at(tok::Kind.StrLit) { advance(); }
+        }
+        if at(tok::Kind.As) || is_contextual("as") {
+            advance();
+            let a = expect_ident_context("import alias");
+            record_alias(a, alias, line);
+        }
+        expect(tok::Kind.Semi);
+        push_import(path, true, 0, line, prev_loc());
+    } else if at(tok::Kind.Ident) {
+        let first_loc = loc();
+        var path = expect_ident_context("import");
+        var alias = path;
+        var nparts = 1;
+        let smark = core::Core::scratch().len;
+        while at(tok::Kind.Dot) || at(tok::Kind.ColonColon) {
+            advance();
+            if at(tok::Kind.LCurly) {
+                advance();
+                while tt() != tok::Kind.RCurly && tt() != tok::Kind.Eof {
+                    let sub = expect_ident_context("import");
+                    core::Core::scratch().push(sub);
+                    if at(tok::Kind.Comma) { advance(); } else { break; }
+                }
+                expect(tok::Kind.RCurly);
+                break;
+            }
+            let part = expect_ident_context("import");
+            path = join_sym(path, "/", part);
+            alias = join_sym(alias, "::", part);
+            nparts++;
+        }
+        let subs = core::close(smark);
+        var source: i64 = 0;
+        if is_contextual("from") {
+            if nparts > 1 {
+                fail_at(first_loc, "a sourced import names one package: import name from \"source\";");
+            }
+            advance();
+            if tt() != tok::Kind.StrLit {
+                fail_at(loc(), "expected the package's source, a string, after from");
+            } else {
+                source = attr_sym();
+                advance();
+            }
+        }
+        if at(tok::Kind.As) || is_contextual("as") {
+            advance();
+            let a = expect_ident_context("import alias");
+            record_alias(a, alias, line);
+        }
+        expect(tok::Kind.Semi);
+        let end = prev_loc();
+        if core::len(subs) == 0 {
+            push_import(path, false, source, line, end);
+        } else {
+            for i in 0..core::len(subs) {
+                push_import(join_sym(path, "/", core::at(subs, i)), false, source, line, end);
+            }
+        }
+    } else {
+        fail_at(line, "expected string literal or package name after 'import'");
+        resync();
+        return;
+    }
+
+    if is_contextual("discharge") {
+        advance();
+        if is_contextual("requires") { advance(); } else { fail("expected 'requires' after 'discharge'"); }
+        parse_expr();
+        expect(tok::Kind.Semi);
+    }
+}
+
+fn is_decl_start_after_pub() -> bool {
+    let n = nt();
+    if n == tok::Kind.Struct || n == tok::Kind.Enum || n == tok::Kind.Type || n == tok::Kind.Const
+        || n == tok::Kind.Var || n == tok::Kind.Let || n == tok::Kind.Fn || n == tok::Kind.Extern
+        || n == tok::Kind.Export { return true; }
+    return next_attr_is("tracked") || next_attr_is("effect") || next_attr_is("capability")
+        || next_attr_is("program") || next_attr_is("atomic") || next_attr_is("handler")
+        || next_attr_is("verified") || next_attr_is("property") || next_attr_is("spec")
+        || next_attr_is("proof") || next_attr_is("root");
+}
+
+fn parse_top_decl(is_local: bool) -> i64 {
+    s().current_ns = s().file_ns;
+
+    var is_pub = false;
+    if is_contextual("pub") && is_decl_start_after_pub() {
+        advance();
+        is_pub = true;
+    }
+
+    let decl_line = loc();
+    var is_tracked = false;
+    if is_contextual("tracked") && (nt() == tok::Kind.Struct || nt() == tok::Kind.Enum) {
+        advance();
+        is_tracked = true;
+    }
+    var is_root = false;
+    if is_contextual("root") && nt() == tok::Kind.Struct {
+        advance();
+        is_root = true;
+    }
+
+    if at(tok::Kind.Struct) { return parse_struct_decl(decl_line, is_root, is_tracked, is_pub, is_local); }
+    if at(tok::Kind.Enum) { return parse_enum_decl(is_tracked, is_pub, is_local); }
+    if at(tok::Kind.Type) { return parse_type_alias(is_pub, is_local); }
+    if is_contextual("capability") && (nt() == tok::Kind.Ident || nt() == tok::Kind.ColonColon) {
+        return parse_capability_decl(is_pub, is_local);
+    }
+    if is_contextual("handler") && (nt() == tok::Kind.Ident || nt() == tok::Kind.ColonColon) {
+        return parse_handler_decl(is_pub, is_local, false, no_line());
+    }
+
+    if at(tok::Kind.Const) || at(tok::Kind.Var) || at(tok::Kind.Let)
+        || (!is_local && is_contextual("atomic") && nt() == tok::Kind.Ident) {
+        let id = parse_var_decl(!is_local, is_pub);
+        expect(tok::Kind.Semi);
+        return id;
+    }
+
+    if !is_local && at(tok::Kind.Extern) {
+        var pre = ExternPrefix { present: true, line: loc(), doc: leading_doc(), cname: 0, dylib: 0 };
+        advance();
+        if at(tok::Kind.StrLit) {
+            pre.cname = attr_sym();
+            advance();
+        }
+        if at(tok::Kind.LCurly) { return parse_extern_block(pre.cname); }
+        return parse_fn_decl(false, pre, is_pub, FnRole.Normal, false, core::empty());
+    }
+
+    var verified = false;
+    var vprops = core::empty();
+    if is_contextual("verified") {
+        advance();
+        let pmark = core::Core::scratch().len;
+        if at(tok::Kind.LParen) {
+            advance();
+            while tt() != tok::Kind.RParen && tt() != tok::Kind.Eof {
+                let p = expect_ident();
+                core::Core::scratch().push(p);
+                if at(tok::Kind.Comma) { advance(); } else { break; }
+            }
+            expect(tok::Kind.RParen);
+        }
+        let props = core::close(pmark);
+        if !is_local && !is_pub && at(tok::Kind.Semi) {
+            advance();
+            for i in 0..core::len(props) {
+                let p = core::at(props, i);
+                if !file_verified_has(p) { p0::P::fver().push(p); }
+            }
+            return core::new_node(core::NodeKind.NullLit, decl_line);
+        }
+        verified = true;
+        vprops = props;
+    }
+
+    if is_contextual("proof") { return parse_proof_decl(is_local, is_pub, verified, vprops); }
+
+    var role = FnRole.Normal;
+    if is_contextual("property") && is_next_contextual("spec") {
+        advance();
+        advance();
+        role = FnRole.PropertySpec;
+    } else if is_contextual("spec") {
+        advance();
+        role = FnRole.Spec;
+    }
+
+    if !is_local && is_contextual("program") && (nt() == tok::Kind.Ident || nt() == tok::Kind.ColonColon) {
+        advance();
+        s().parsing_program = true;
+        let d = parse_fn_decl(false, no_prefix(), is_pub, role, verified, vprops);
+        var f: i64 = -1;
+        match core::Core::nodes()[d].kind {
+            FnDecl x => { f = x.v; },
+            _ => {},
+        }
+        if f >= 0 { core::map_set(core::TAG_PROGRAM_AT, f, 0, core::line_pair(decl_line)); }
+        return d;
+    }
+
+    let at_fn = at(tok::Kind.Fn) || at(tok::Kind.Export) || at(tok::Kind.Extern) || role != FnRole.Normal || verified;
+    if at_fn { return parse_fn_decl(is_local, no_prefix(), is_pub, role, verified, vprops); }
+
+    fail_found("top-level declaration expected, found '");
+    return -1;
+}
+
+fn file_verified_has(p: i64) -> bool {
+    for i in 0..p0::P::fver().len { if p0::P::fver()[i] == p { return true; } }
+    return false;
+}
+
+fn parse_struct_decl(line: core::Line, is_root: bool, is_tracked: bool, is_pub: bool, is_local: bool) -> i64 {
+    let first_type = core::Core::types().len;
+    let doc = leading_doc();
+    expect(tok::Kind.Struct);
+    let name_loc = loc();
+    let ns, name = parse_decl_name("struct declaration");
+    let saved = p0::P::gens().len;
+    let generics = parse_generic_params();
+
+    var is_open = false;
+    var fields = core::empty();
+    var invariants = core::empty();
+    var discharge_req: i64 = -1;
+    if at(tok::Kind.Semi) {
+        advance();
+        is_open = true;
+    } else {
+        expect(tok::Kind.LCurly);
+        fields = parse_field_list("struct body");
+        let mark = core::Core::scratch().len;
+        while is_contextual("invariant") || is_contextual("discharge") || at(tok::Kind.DotDot) {
+            if is_contextual("invariant") {
+                advance();
+                let e = parse_expr();
+                core::Core::scratch().push(e);
+                expect(tok::Kind.Semi);
+            } else if is_contextual("discharge") {
+                advance();
+                if is_contextual("requires") { advance(); } else { fail("expected 'requires' after 'discharge'"); }
+                discharge_req = parse_expr();
+                expect(tok::Kind.Semi);
+            } else {
+                advance();
+                is_open = true;
+                if at(tok::Kind.Comma) { advance(); }
+            }
+        }
+        invariants = core::close(mark);
+        expect(tok::Kind.RCurly);
+    }
+    let end = prev_loc();
+    p0::P::gens().resize(saved);
+    bind_generic_names(first_type, generics);
+
+    let qname = core::qualified(ns, name);
+    return finish_struct_decl(core::SStruct { name: name, ns: ns, qname: qname, is_root: is_root, is_tracked: is_tracked,
+        is_open: is_open, generics: generics, fields: fields, invariants: invariants, discharge_req: discharge_req,
+        broken: false, unknown: false, insts: core::empty(), line: line, name_at: name_loc, end: end, doc: doc },
+        name_loc, is_local);
+}
+
+fn parse_discharge() -> i64 {
+    advance();
+    if is_contextual("requires") { advance(); } else { fail("expected 'requires' after 'discharge'"); }
+    let e = parse_expr();
+    expect(tok::Kind.Semi);
+    return e;
+}
+
+fn parse_enum_decl(is_tracked: bool, is_pub: bool, is_local: bool) -> i64 {
+    let first_type = core::Core::types().len;
+    let line = loc();
+    let doc = leading_doc();
+    expect(tok::Kind.Enum);
+    let name_loc = loc();
+    let ns, name = parse_decl_name("enum declaration");
+    // A module's own declaration shadows the prelude's (`Result`).
+    let shadowed = core::Core::sc().prelude_file == s().file_idx && core::find_ns(ns) && core::type_name_exists(ns, name);
+    if !shadowed { check_not_redeclared(ns, name, "type", name_loc); }
+    let qname = core::qualified(ns, name);
+
+    let saved = p0::P::gens().len;
+    let generics = parse_generic_params();
+    expect(tok::Kind.LCurly);
+    let vmark = core::Core::scratch().len;
+    var nv = 0;
+    while tt() != tok::Kind.RCurly && tt() != tok::Kind.Eof {
+        if is_contextual("invariant") && nt() != tok::Kind.LCurly && nt() != tok::Kind.Comma { break; }
+        let vline = loc();
+        let vdoc = leading_doc();
+        let vname = expect_ident_context("enum variant");
+        for k in 0..nv {
+            if core::Core::variants()[gathered(vmark, k)].name == vname {
+                fail_name_at(vline, "duplicate variant name: ", vname, "");
+            }
+        }
+        var has_payload = false;
+        var vfields = core::empty();
+        var vdischarge: i64 = -1;
+        if at(tok::Kind.LCurly) {
+            advance();
+            has_payload = true;
+            vfields = parse_field_list("variant body");
+            if is_contextual("discharge") { vdischarge = parse_discharge(); }
+            expect(tok::Kind.RCurly);
+        }
+        core::Core::variants().push(core::SVariant { name: vname, has_payload: has_payload, fields: vfields,
+            discharge_req: vdischarge, line: vline, doc: vdoc });
+        core::Core::scratch().push(core::Core::variants().len - 1);
+        nv++;
+        if at(tok::Kind.Comma) { advance(); } else { break; }
+    }
+    let variants = core::close(vmark);
+    let imark = core::Core::scratch().len;
+    while is_contextual("invariant") {
+        advance();
+        let e = parse_expr();
+        core::Core::scratch().push(e);
+        expect(tok::Kind.Semi);
+    }
+    let invariants = core::close(imark);
+    expect(tok::Kind.RCurly);
+    let end = prev_loc();
+    p0::P::gens().resize(saved);
+    bind_generic_names(first_type, generics);
+
+    core::Core::enums().push(core::SEnum { name: name, ns: ns, qname: qname, is_tracked: is_tracked, generics: generics,
+        variants: variants, invariants: invariants, broken: false, insts: core::empty(), line: line, end: end, doc: doc });
+    let enum_id = core::Core::enums().len - 1;
+    if core::Core::sc().prelude_file == s().file_idx && ns == 0 {
+        // The stdlib names the prelude's own as `platform::Name`.
+        core::ns_set_enum(core::intern("platform"), name, enum_id);
+    }
+    if !shadowed { core::ns_set_enum(ns, name, enum_id); }
+
+    let node_id = core::new_node(core::NodeKind.EnumDecl { v: enum_id }, line);
+    core::finish(node_id, end);
+    if !is_local { core::topdecls_push(node_id); }
+    return node_id;
+}
+
+fn parse_type_alias(is_pub: bool, is_local: bool) -> i64 {
+    let line = loc();
+    let doc = leading_doc();
+    expect(tok::Kind.Type);
+    let name_loc = loc();
+    let ns, name = parse_decl_name("type alias");
+    check_not_redeclared(ns, name, "type", name_loc);
+    let qname = core::qualified(ns, name);
+    let first_type = core::Core::types().len;
+    let saved = p0::P::gens().len;
+    let generics = parse_generic_params();
+    expect(tok::Kind.Assign);
+    let ty = parse_type(false);
+    expect(tok::Kind.Semi);
+    let end = prev_loc();
+    p0::P::gens().resize(saved);
+    bind_generic_names(first_type, generics);
+
+    core::Core::aliases().push(core::SAlias { name: name, ns: ns, qname: qname, generics: generics, ty: ty,
+        line: line, end: end, doc: doc });
+    let alias_id = core::Core::aliases().len - 1;
+    core::ns_set_alias(ns, name, alias_id);
+
+    let node_id = core::new_node(core::NodeKind.AliasDecl { v: alias_id }, line);
+    core::finish(node_id, end);
+    if !is_local { core::topdecls_push(node_id); }
+    return node_id;
+}
+
+fn parse_handler_decl(is_pub: bool, is_local: bool, has_default: bool, default_at: core::Line) -> i64 {
+    let first_type = core::Core::types().len;
+    let line = if has_default { default_at } else { loc() };
+    advance();
+    let name_at = loc();
+    let ns, name = parse_decl_name("handler declaration");
+    check_not_redeclared(ns, name, "handler", line);
+    let qname = core::qualified(ns, name);
+
+    let saved = p0::P::gens().len;
+    let generics = parse_generic_params();
+
+    var params = core::empty();
+    if at(tok::Kind.LParen) { params = parse_params(); }
+    if is_contextual("for") || at(tok::Kind.For) {
+        advance();
+    } else {
+        fail("expected 'for' in handler declaration");
+    }
+
+    let effect_at = loc();
+    let eff_ns, eff_name = parse_qualified_name();
+    let eff_leaf, eff_qns, qd = core::split_name(eff_name, eff_ns);
+    let effect_name = core::qualified(eff_qns, eff_leaf);
+    var effect_args = core::empty();
+    if at(tok::Kind.Lt) { effect_args = parse_tyargs(); }
+    if at(tok::Kind.Div) { parse_effect_row(); }
+
+    expect(tok::Kind.LCurly);
+    let mark = core::Core::scratch().len;
+    while tt() != tok::Kind.RCurly && tt() != tok::Kind.Eof {
+        let m = parse_handler_member();
+        if m >= 0 { core::Core::scratch().push(m); }
+    }
+    let members = core::close(mark);
+    expect(tok::Kind.RCurly);
+    let end = prev_loc();
+    p0::P::gens().resize(saved);
+    bind_generic_names(first_type, generics);
+
+    core::Core::handlers().push(core::SHandler { name: name, ns: ns, qname: qname, is_pub: is_pub, generics: generics,
+        params: params, effect_name: effect_name, effect_args: effect_args, members: members, is_default: has_default,
+        broken: false, line: line, end: end, name_at: name_at, effect_at: effect_at });
+    let handler_id = core::Core::handlers().len - 1;
+    core::ns_set_handler(ns, name, handler_id);
+
+    let node_id = core::new_node(core::NodeKind.HandlerDecl { v: handler_id }, line);
+    core::finish(node_id, end);
+    if !is_local { core::topdecls_push(node_id); }
+    return node_id;
+}

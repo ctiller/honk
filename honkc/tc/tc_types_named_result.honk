@@ -1,0 +1,211 @@
+// Port of honk0 crates/honk0/src/typecheck/types_named_result.rs: named
+// results (§7.3), a local built where the result goes.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.list;
+
+fn allow_named_result(id_node: i64, t: i64) -> bool {
+    let fr = tc::Tc::frames()[tc::Tc::frames().len - 1];
+    let spec = fr.spec_;
+    if spec < 0 { return false; }
+    if fr.sf < 0 || fr.isfunval || fr.isdefault { return false; }
+    let body = core::spec_at(spec).body;
+    if body < 0 { return false; }
+    let vd = core::Core::nodes()[id_node].vdef;
+    if vd < 0 { return false; }
+    let ct = core::Core::vardefs()[vd].ty;
+    if ct < 0 { return false; }
+    if (core::spec_at(spec).rets_known && core::len(core::spec_at(spec).rets) != 1) || class_of(t) == core::SizeClass.Fixed {
+        return false;
+    }
+    if !core::contains(clone::frame_locals(body), vd) { return false; }
+    var is_grow_or_gs = false;
+    var csub = -1;
+    match core::Core::types()[ct].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Grow || a.akind == core::ArrayKind.GrowShrink { is_grow_or_gs = true; }
+            csub = a.sub;
+        },
+        _ => {},
+    }
+    var types_match = type_eq(ct, t);
+    if !types_match && is_grow_or_gs {
+        match core::Core::types()[t].kind {
+            Array b => {
+                if b.akind == core::ArrayKind.Var && type_eq(csub, b.sub) { types_match = true; }
+            },
+            _ => {},
+        }
+    }
+    if !types_match || !named_result_keeps_links(ct) { return false; }
+    tc::Tc::namedresultuses().push(NamedResultUse { spec_: spec, at: id_node, var_: vd });
+    return true;
+}
+
+// consider(v): the node v names the one candidate local, or the result is not named.
+fn nr_consider(v: i64, top: core::List, cand: i64&, ok: bool&) {
+    if !ok { return; }
+    match core::Core::nodes()[v].kind {
+        Ident i => {
+            let vd = core::Core::nodes()[v].vdef;
+            if vd >= 0 && core::contains(top, vd) && (cand < 0 || cand == vd) {
+                cand = vd;
+                return;
+            }
+        },
+        _ => {},
+    }
+    ok = false;
+}
+
+// The local every return of the spec hands back, or -1.
+fn named_result_of(spec: i64) -> i64 {
+    let body = core::spec_at(spec).body;
+    if body < 0 { return -1; }
+    let top = clone::frame_locals(body);
+    var cand = -1;
+    var ok = true;
+    let sf = core::spec_at(spec).sf;
+    // The walk's stack lives on the tc scratch pool.
+    let base = tc::Tc::scratch().len;
+    tc::Tc::scratch().push(body);
+    while tc::Tc::scratch().len > base {
+        let n = tc::Tc::scratch()[tc::Tc::scratch().len - 1];
+        tc::Tc::trim_scratch(tc::Tc::scratch().len - 1);
+        if !ok { break; }
+        match core::Core::nodes()[n].kind {
+            Return r => {
+                let target = core::Core::nodes()[n].target;
+                if target == sf || target < 0 {
+                    if core::len(r.vals) != 1 {
+                        ok = false;
+                    } else {
+                        nr_consider(core::at(r.vals, 0), top, cand, ok);
+                    }
+                }
+            },
+            _ => {},
+        }
+        clone::run_children(n) { child => tc::Tc::scratch().push(child); };
+    }
+    tc::Tc::trim_scratch(base);
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            if b.tail >= 0 {
+                let et = core::Core::nodes()[b.tail].expr_type;
+                var is_void = false;
+                if et >= 0 {
+                    match core::Core::types()[et].kind {
+                        Void => { is_void = true; },
+                        _ => {},
+                    }
+                }
+                if !is_void { nr_consider(b.tail, top, cand, ok); }
+            }
+        },
+        _ => {},
+    }
+    if ok { return cand; }
+    return -1;
+}
+
+fn check_named_result_uses(spec: i64) {
+    var named = -1;
+    var found = false;
+    var i = 0;
+    while i < tc::Tc::namedresultuses().len {
+        if tc::Tc::namedresultuses()[i].spec_ != spec {
+            i += 1;
+            continue;
+        }
+        let u = tc::Tc::namedresultuses()[i];
+        // remove(i): shift the rest down
+        let n = tc::Tc::namedresultuses().len;
+        for k in i..n - 1 { tc::Tc::namedresultuses()[k] = tc::Tc::namedresultuses()[k + 1]; }
+        tc::Tc::trim_namedresultuses(n - 1);
+        if !found {
+            named = named_result_of(spec);
+            found = true;
+        }
+        if named != u.var_ {
+            let vty = core::Core::vardefs()[u.var_].ty;
+            let ts = type_str(vty);
+            let vname = core::Core::vardefs()[u.var_].name;
+            let sf_name = core::Core::functions()[core::spec_at(spec).sf].name;
+            var m: u8[>..] = [];
+            format(m, f"copying a value of type {core::text(ts)}, which contains self-relative references, is not supported: {core::text(vname)} is built where the result goes only where every return of {core::text(sf_name)} gives it (§7.3); construct it in place");
+            error(u.at, m);
+        }
+        core::spec_at(spec).rel_named_result = true;
+    }
+}
+
+// Appends the pointee types of the self-relative references t holds to
+// the tc scratch pool.
+fn self_rel_pointees(t: i64) {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if core::type_is_self_rel_ref(core::Core::types()[t]) {
+                let p = load_type(r.sub);
+                tc::Tc::scratch().push(p);
+            }
+        },
+        Array a => { self_rel_pointees(a.sub); },
+        _ => { each_field(t) { ft => self_rel_pointees(ft); }; },
+    }
+}
+
+fn named_result_keeps_links(t: i64) -> bool {
+    // head and pointees live on the tc scratch pool: head first.
+    let hmark = tc::Tc::scratch().len;
+    var tail = t;
+    var go = true;
+    while go {
+        var is_struct = false;
+        match core::Core::types()[tail].kind {
+            Struct s => { is_struct = true; },
+            _ => {},
+        }
+        if !(is_struct && class_of(tail) == core::SizeClass.Resizable) { break; }
+        // the field types of tail
+        let fmark = tc::Tc::scratch().len;
+        each_field(tail) { ft => tc::Tc::scratch().push(ft); };
+        let nf = tc::Tc::scratch().len - fmark;
+        if nf == 0 { break; }
+        // all but the last go to head: keep them, in order, after hmark;
+        // move the last one out.
+        let last = tc::Tc::scratch()[fmark + nf - 1];
+        tc::Tc::trim_scratch(fmark + nf - 1);
+        tail = last;
+    }
+    var tail_is_array = false;
+    match core::Core::types()[tail].kind {
+        Array a => { tail_is_array = true; },
+        _ => {},
+    }
+    if !tail_is_array && class_of(tail) == core::SizeClass.Resizable {
+        tc::Tc::trim_scratch(hmark);
+        return false;
+    }
+    let hend = tc::Tc::scratch().len;
+    self_rel_pointees(tail);
+    let pend = tc::Tc::scratch().len;
+    for hi in hmark..hend {
+        let h = tc::Tc::scratch()[hi];
+        if has_rel_ref_t(h, false) {
+            tc::Tc::trim_scratch(hmark);
+            return false;
+        }
+        for pi in hend..pend {
+            if can_contain(h, tc::Tc::scratch()[pi]) {
+                tc::Tc::trim_scratch(hmark);
+                return false;
+            }
+        }
+    }
+    tc::Tc::trim_scratch(hmark);
+    return true;
+}

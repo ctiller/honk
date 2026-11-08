@@ -1,0 +1,328 @@
+// Unifying an argument with a parameter type (honk0
+// typecheck/calls_match_unify.rs). A binding vector `Vec<(String, TypeId)>`
+// is a List of Pair ids {a: name symbol, b: type}; a `&mut` one is a
+// `core::List&`, grown with core::push and cut back to a prefix.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc;
+import .tc_state;
+
+// A binding (name, type) as a Pair id.
+fn um_pair(a: i64, b: i64) -> i64 {
+    core::Core::pairs().push(core::Pair { a: a, b: b });
+    return core::Core::pairs().len - 1;
+}
+
+fn natural_type(av: core::Val) -> i64 {
+    if av.emptyarr || av.isnull { return -1; }
+    if av.strlit { return tc::Tc::st().cu8slice; }
+    return av.ty;
+}
+
+fn unify_arg(pt: i64, av: core::Val&, b: core::List&, tier: i64&) -> i64 {
+    let nbind = core::len(b);
+    let ct = unify_arg_raw(pt, av, b, tier);
+    if ct >= 0 { return ct; }
+    if av.ty >= 0 && tc::is_plain_ref(av.ty) {
+        b = core::List { first: b.first, n: nbind };
+        var dv = tc::decay_ref(av);
+        let ct2 = unify_arg_raw(pt, dv, b, tier);
+        if ct2 >= 0 { return ct2; }
+    }
+    return -1;
+}
+
+// The parameter type with the bindings so far substituted, as declared.
+fn um_own(written: i64, pt_subst: i64, b: core::List) -> i64 {
+    let ct = subst_own(pt_subst, b);
+    return tc::decl_type(written, ct);
+}
+
+fn um_kind_is_optional_ref(t: i64) -> bool {
+    return match core::Core::types()[t].kind { Ref r => !r.has_len, _ => false };
+}
+
+fn unify_arg_raw(pt: i64, av: core::Val&, b: core::List&, tier: i64&) -> i64 {
+    let written = pt;
+    let pt_subst = tc::subst(pt);
+    if av.isnull {
+        let ct = um_own(written, pt_subst, b);
+        if tc::has_generics(ct) || !tc::is_optional(ct) { return -1; }
+        if tier < 2 { tier = 2; }
+        return ct;
+    }
+    if av.emptyarr {
+        let ct = um_own(written, pt_subst, b);
+        var is_arr_or_slice = false;
+        match core::Core::types()[ct].kind {
+            Array a => { is_arr_or_slice = true; },
+            Slice s => { is_arr_or_slice = true; },
+            _ => {},
+        }
+        if tc::has_generics(ct) || !is_arr_or_slice { return -1; }
+        if tier < 2 { tier = 2; }
+        return ct;
+    }
+    var av_is_ref = false;
+    if av.ty >= 0 {
+        match core::Core::types()[av.ty].kind { Ref r => { av_is_ref = true; }, _ => {}, }
+    }
+    if (av.lvalue || av.storagebranches) && um_kind_is_optional_ref(pt_subst) && !av_is_ref {
+        var rv = av;
+        let st = tc::storage_type(av);
+        rv.ty = core::ref_to(st, core::Core::types()[pt_subst].line, false);
+        rv.lvalue = false;
+        return unify_arg_raw(pt, rv, b, tier);
+    }
+    // A temporary passed down to a const reference parameter (§9.2).
+    if tc::temp_binds_const_ref(av, pt_subst) {
+        var rv = av;
+        let st = av.ty;
+        rv.ty = core::ref_to(st, core::Core::types()[pt_subst].line, false);
+        return unify_arg_raw(pt, rv, b, tier);
+    }
+    let atn = natural_type(av);
+    if atn < 0 { return -1; }
+    let hadgen = tc::has_generics(pt_subst);
+    if hadgen && !bind_types(pt_subst, atn, b) {
+        var p_slice = false;
+        var a_arr = false;
+        var pt_sub = -1;
+        var at_sub = -1;
+        match core::Core::types()[pt_subst].kind { Slice s => { p_slice = true; pt_sub = s.sub; }, _ => {}, }
+        match core::Core::types()[atn].kind { Array a => { a_arr = true; at_sub = a.sub; }, _ => {}, }
+        if p_slice && a_arr { bind_types(pt_sub, at_sub, b); }
+    }
+    let ct = um_own(written, pt_subst, b);
+    if tc::has_generics(ct) { return -1; }
+    if tc::top_const_eq(atn, ct) {
+        if hadgen && tier < 1 { tier = 1; }
+        return ct;
+    }
+    var tmp = av;
+    var ct_is_float = false;
+    match core::Core::types()[ct].kind { PrimFloat f => { ct_is_float = true; }, _ => {}, }
+    var tofloat = tc::is_int_t(atn) && ct_is_float;
+    if av.litelems {
+        var nowhy = 0;
+        let lt = lit_elems_at(av, ct, tofloat, nowhy, false);
+        if lt >= 0 { tmp.ty = lt; }
+    }
+    if !tc::fits_at(tmp, ct) { return -1; }
+    let want = if tofloat { MATCHINFO_INTTOFLOAT } else { 2 };
+    if tier < want { tier = want; }
+    return ct;
+}
+
+fn um_rebuild(t: i64, d: i64) -> i64 {
+    var sub = -1;
+    var size = 0;
+    match core::Core::types()[t].kind {
+        Array a => { sub = a.sub; size = a.size; },
+        _ => { return d; },
+    }
+    let line = core::Core::types()[t].line;
+    let new_sub = um_rebuild(sub, d);
+    return core::array_of(new_sub, core::ArrayKind.Fixed, line, size);
+}
+
+// The array type av has with its element type taken from dt (a literal's
+// elements adapting to the parameter), or -1; when want_why, `why` gets the
+// reason a constant does not fit.
+fn lit_elems_at(av: core::Val, dt: i64, tofloat: bool&, why: i64&, want_why: bool) -> i64 {
+    let leaf = tc::array_leaf(av.ty);
+    var d = dt;
+    var t = av.ty;
+    var go = true;
+    while go {
+        var t_is_arr = false;
+        match core::Core::types()[t].kind { Array a => { t_is_arr = true; }, _ => {}, }
+        if !t_is_arr { break; }
+        if !core::type_is_array_kind(core::Core::types()[t], core::ArrayKind.Fixed) { return -1; }
+        var next_d = -1;
+        match core::Core::types()[d].kind {
+            Array a => { next_d = a.sub; },
+            Slice s => { next_d = s.sub; },
+            _ => {},
+        }
+        if next_d < 0 { return -1; }
+        d = next_d;
+        match core::Core::types()[t].kind {
+            Array a => { t = a.sub; },
+            _ => { go = false; },
+        }
+    }
+    var d_int = false;
+    var d_storage = core::IntStorage.I64;
+    var d_float = false;
+    match core::Core::types()[d].kind {
+        PrimInt p => { d_int = true; d_storage = p.v; },
+        PrimFloat f => { d_float = true; },
+        _ => {},
+    }
+    var leaf_int = false;
+    var leaf_float = false;
+    match core::Core::types()[leaf].kind {
+        PrimInt p => { leaf_int = true; },
+        PrimFloat f => { leaf_float = true; },
+        _ => {},
+    }
+    if d_int {
+        if !leaf_int { return -1; }
+        if !core::fits_int_storage(av.litlo, false, d_storage) || !core::fits_int_storage(av.lithi, false, d_storage) {
+            if want_why {
+                let d_str = tc::type_str(d);
+                if av.litlo == av.lithi {
+                    why = core::intern(f"constant {av.litlo} does not fit {core::text(d_str)}");
+                } else {
+                    why = core::intern(f"its constants {av.litlo} to {av.lithi} do not all fit {core::text(d_str)}");
+                }
+            }
+            return -1;
+        }
+    } else if d_float {
+        if !leaf_int && !leaf_float { return -1; }
+        tofloat = leaf_int;
+    } else {
+        return -1;
+    }
+    return um_rebuild(av.ty, d);
+}
+
+fn has_opaque(t: i64) -> bool {
+    var args = core::empty();
+    var sub = -1;
+    match core::Core::types()[t].kind {
+        Generic g => { return g.opaque; },
+        Struct s => { args = s.args; },
+        Enum e => { args = e.args; },
+        Array a => { sub = a.sub; },
+        Slice s => { sub = s.sub; },
+        Ref r => { sub = r.sub; },
+        Variant v => { sub = v.adt; },
+        _ => { return false; },
+    }
+    if sub >= 0 { return has_opaque(sub); }
+    for i in 0..core::len(args) { if has_opaque(core::at(args, i)) { return true; } }
+    return false;
+}
+
+fn has_generics(t: i64) -> bool {
+    var args = core::empty();
+    var rets = core::empty();
+    var sub = -1;
+    match core::Core::types()[t].kind {
+        Generic g => { return !g.opaque; },
+        Struct s => { args = s.args; },
+        Enum e => { args = e.args; },
+        Array a => { sub = a.sub; },
+        Slice s => { sub = s.sub; },
+        Ref r => { sub = r.sub; },
+        Variant v => { sub = v.adt; },
+        Fn f => { args = f.args; rets = f.rets; },
+        _ => { return false; },
+    }
+    if sub >= 0 { return has_generics(sub); }
+    for i in 0..core::len(args) { if has_generics(core::at(args, i)) { return true; } }
+    for i in 0..core::len(rets) { if has_generics(core::at(rets, i)) { return true; } }
+    return false;
+}
+
+fn bind_types(pt: i64, atn: i64, b: core::List&) -> bool {
+    match core::Core::types()[pt].kind {
+        Generic g => {
+            var bindto = atn;
+            if g.varmode {
+                var at_is_enum = false;
+                var en = -1;
+                var args = core::empty();
+                var at_vm = false;
+                match core::Core::types()[atn].kind {
+                    Enum e => { at_is_enum = true; en = e.en; args = e.args; at_vm = e.varmode; },
+                    _ => {},
+                }
+                if !at_is_enum { return false; }
+                if at_vm { bindto = core::enum_of(en, args, false, core::Core::types()[atn].line); }
+            }
+            for i in 0..core::len(b) {
+                let p = core::Core::pairs()[core::at(b, i)];
+                if p.a == g.name { return tc::type_eq(p.b, bindto); }
+            }
+            b = core::push(b, um_pair(g.name, bindto));
+            return true;
+        },
+        Struct s => {
+            var at_st = -1;
+            var at_args = core::empty();
+            match core::Core::types()[atn].kind {
+                Struct a => { at_st = a.st; at_args = a.args; },
+                _ => { return false; },
+            }
+            if at_st != s.st || core::len(at_args) != core::len(s.args) { return false; }
+            for i in 0..core::len(s.args) {
+                if !bind_types(core::at(s.args, i), core::at(at_args, i), b) { return false; }
+            }
+            return true;
+        },
+        Enum e => {
+            var at_en = -1;
+            var at_args = core::empty();
+            match core::Core::types()[atn].kind {
+                Enum a => { at_en = a.en; at_args = a.args; },
+                _ => { return false; },
+            }
+            if at_en != e.en || core::len(at_args) != core::len(e.args) { return false; }
+            for i in 0..core::len(e.args) {
+                if !bind_types(core::at(e.args, i), core::at(at_args, i), b) { return false; }
+            }
+            return true;
+        },
+        Array a => {
+            var at_kind = core::ArrayKind.Fixed;
+            var at_sub = -1;
+            match core::Core::types()[atn].kind {
+                Array x => { at_kind = x.akind; at_sub = x.sub; },
+                _ => { return false; },
+            }
+            if at_kind != a.akind { return false; }
+            return bind_types(a.sub, at_sub, b);
+        },
+        Slice s => {
+            var at_sub = -1;
+            match core::Core::types()[atn].kind {
+                Slice x => { at_sub = x.sub; },
+                _ => { return false; },
+            }
+            return bind_types(s.sub, at_sub, b);
+        },
+        Ref r => {
+            var at_sub = -1;
+            match core::Core::types()[atn].kind {
+                Ref x => { at_sub = x.sub; },
+                _ => { return false; },
+            }
+            return bind_types(r.sub, at_sub, b);
+        },
+        Variant v => {
+            var at_name = 0;
+            var at_adt = -1;
+            match core::Core::types()[atn].kind {
+                Variant x => { at_name = x.name; at_adt = x.adt; },
+                _ => { return false; },
+            }
+            if at_name != v.name { return false; }
+            return bind_types(v.adt, at_adt, b);
+        },
+        _ => { return tc::type_eq(pt, atn); },
+    }
+}
+
+fn subst_own(pt: i64, b: core::List) -> i64 {
+    return tc::with_bindings<i64>(b) { tc::subst(pt) };
+}

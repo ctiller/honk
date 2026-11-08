@@ -1,0 +1,431 @@
+// Port of honk0 crates/honk0/src/typecheck/subst_types.rs: type equality,
+// binding lookup, and substitution of generic parameters in a type.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+// An Option<IntStorage> len_storage read with unwrap_or(U32).
+fn len_storage_or_u32(has: bool, s: core::IntStorage) -> core::IntStorage {
+    if has { return s; }
+    return core::IntStorage.U32;
+}
+
+fn type_eq(a: i64, b: i64) -> bool {
+    if a == b { return true; }
+    let ta = core::Core::types()[a];
+    let tb = core::Core::types()[b];
+    if ta.cq != tb.cq { return false; }
+    // What the kinds leave to compare.
+    match ta.kind {
+        PrimInt sa => {
+            match tb.kind {
+                PrimInt sb => {
+                    if sa.v == sb.v { return same_index(a, b); }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        PrimFloat fa => {
+            match tb.kind {
+                PrimFloat fb => { return fa.is_f32 == fb.is_f32; },
+                _ => { return false; },
+            }
+        },
+        PrimBool => {
+            match tb.kind {
+                PrimBool => { return true; },
+                _ => { return false; },
+            }
+        },
+        Void => {
+            match tb.kind {
+                Void => { return true; },
+                _ => { return false; },
+            }
+        },
+        Fn fa => {
+            match tb.kind {
+                Fn fb => { return true; },
+                _ => { return false; },
+            }
+        },
+        Struct sa => {
+            match tb.kind {
+                Struct sb => {
+                    if sa.st == sb.st && core::len(sa.args) == core::len(sb.args) {
+                        return type_args_eq(sa.args, sb.args);
+                    }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        Enum ea => {
+            match tb.kind {
+                Enum eb => {
+                    if ea.en == eb.en && ea.varmode == eb.varmode && core::len(ea.args) == core::len(eb.args) {
+                        return type_args_eq(ea.args, eb.args);
+                    }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        Array aa => {
+            match tb.kind {
+                Array ab => {
+                    if aa.akind != ab.akind { return false; }
+                    let sea = aa.size_expr >= 0;
+                    let seb = ab.size_expr >= 0;
+                    if !type_eq(aa.sub, ab.sub) { return false; }
+                    match aa.akind {
+                        Fixed => { return array_size(a) == array_size(b); },
+                        Var => { return len_storage_or_u32(aa.has_len, aa.len_storage) == len_storage_or_u32(ab.has_len, ab.len_storage); },
+                        Limited => {
+                            let xs = if sea { array_size(a) } else { -1 };
+                            let ys = if seb { array_size(b) } else { -1 };
+                            return xs == ys;
+                        },
+                        _ => { return true; },
+                    }
+                },
+                _ => { return false; },
+            }
+        },
+        Slice sa => {
+            match tb.kind {
+                Slice sb => { return type_eq(sa.sub, sb.sub); },
+                _ => { return false; },
+            }
+        },
+        Ref ra => {
+            match tb.kind {
+                Ref rb => {
+                    if ra.optional == rb.optional && ra.has_len == rb.has_len && (!ra.has_len || ra.len_storage == rb.len_storage) && ra.pool == rb.pool {
+                        return type_eq(ra.sub, rb.sub);
+                    }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        Variant va => {
+            match tb.kind {
+                Variant vb => {
+                    if va.variant == vb.variant { return type_eq(va.adt, vb.adt); }
+                    return false;
+                },
+                _ => { return false; },
+            }
+        },
+        Generic ga => {
+            match tb.kind {
+                Generic gb => {
+                    if ga.opaque || gb.opaque { return ta.detail_id == tb.detail_id; }
+                    return ga.name == gb.name;
+                },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn top_const_eq(a: i64, b: i64) -> bool {
+    if core::Core::types()[a].cq == core::Core::types()[b].cq {
+        return type_eq(a, b);
+    }
+    let ca = core::Core::types()[a].cq;
+    let cb = core::Core::types()[b].cq;
+    core::Core::types()[a].cq = false;
+    core::Core::types()[b].cq = false;
+    let res = type_eq(a, b);
+    core::Core::types()[a].cq = ca;
+    core::Core::types()[b].cq = cb;
+    return res;
+}
+
+fn type_args_eq(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) {
+        if !type_eq(core::at(a, i), core::at(b, i)) { return false; }
+    }
+    return true;
+}
+
+fn same_adt(a: i64, b: i64) -> bool {
+    match core::Core::types()[a].kind {
+        Enum ea => {
+            match core::Core::types()[b].kind {
+                Enum eb => { return ea.en == eb.en && type_args_eq(ea.args, eb.args); },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// a, b: lists of (name, type) pairs.
+fn bindings_eq(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) {
+        let p = core::Core::pairs()[core::at(a, i)];
+        var same = false;
+        for j in 0..core::len(b) {
+            let q = core::Core::pairs()[core::at(b, j)];
+            if q.a == p.a {
+                same = type_eq(p.b, q.b);
+                break;
+            }
+        }
+        if !same { return false; }
+    }
+    return true;
+}
+
+// The innermost lexical spec's frame spec, or -1.
+fn top_lexspec() -> i64 {
+    let n = tc::Tc::frames().len;
+    if n == 0 { return -1; }
+    return tc::Tc::frames()[n - 1].lexspec;
+}
+
+fn lookup_binding(name: i64) -> i64 {
+    var sp = top_lexspec();
+    while sp >= 0 {
+        let bs = core::spec_at(sp).bindings;
+        for i in 0..core::len(bs) {
+            let p = core::Core::pairs()[core::at(bs, i)];
+            if p.a == name { return p.b; }
+        }
+        sp = core::spec_at(sp).lex_parent;
+    }
+    return -1;
+}
+
+// The type bound to name, or -1; fn_out is set to a copy of the function
+// value binding of that name (a FnValBind pool id), or -1.
+fn lookup_type_param(name: i64, fn_out: i64&) -> i64 {
+    fn_out = -1;
+    var sp = top_lexspec();
+    while sp >= 0 {
+        let fvs = core::spec_at(sp).fn_vals;
+        for i in 0..core::len(fvs) {
+            let p = core::Core::pairs()[core::at(fvs, i)];
+            if p.a == name {
+                core::Core::fnvalbinds().push(core::Core::fnvalbinds()[p.b]);
+                fn_out = core::Core::fnvalbinds().len - 1;
+                return -1;
+            }
+        }
+        let bs = core::spec_at(sp).bindings;
+        for i in 0..core::len(bs) {
+            let p = core::Core::pairs()[core::at(bs, i)];
+            if p.a == name { return p.b; }
+        }
+        sp = core::spec_at(sp).lex_parent;
+    }
+    return -1;
+}
+
+fn subst(t: i64) -> i64 {
+    let cq = core::Core::types()[t].cq;
+    let n = subst_raw(t);
+    if cq && !core::Core::types()[n].cq {
+        return core::const_of(n);
+    }
+    return n;
+}
+
+fn subst_raw(t: i64) -> i64 {
+    let line = core::Core::types()[t].line;
+    let cq = core::Core::types()[t].cq;
+    match core::Core::types()[t].kind {
+        Generic g => {
+            if g.opaque { return t; }
+            if g.expansion_error != 0 {
+                error_line(line, core::text(g.expansion_error));
+            }
+            let b = lookup_binding_outer(g.name);
+            if b < 0 { return t; }
+            if core::len(g.args) != 0 {
+                var m: u8[>..] = [];
+                format(m, f"generic parameter {core::text(g.name)} takes no type arguments");
+                error_line(line, m);
+            }
+            if g.varmode {
+                var en = -1;
+                var eargs = core::empty();
+                var evm = false;
+                match core::Core::types()[b].kind {
+                    Enum e => { en = e.en; eargs = e.args; evm = e.varmode; },
+                    _ => {
+                        let bs = type_str(b);
+                        var m: u8[>..] = [];
+                        format(m, f"variable mode (..) requires an ADT type, not {core::text(bs)}");
+                        error_line(line, m);
+                        return t;
+                    },
+                }
+                if evm { return b; }
+                return core::enum_of(en, eargs, true, line);
+            }
+            return b;
+        },
+        Struct s => {
+            let sargs = subst_args(s.args);
+            if core::is_none(sargs) { return t; }
+            return core::struct_of(s.st, sargs, line);
+        },
+        Enum e => {
+            let sargs = subst_args(e.args);
+            if core::is_none(sargs) { return t; }
+            return core::enum_of(e.en, sargs, e.varmode, line);
+        },
+        Array a => {
+            let ssub = subst(a.sub);
+            if ssub == a.sub { return t; }
+            return core::new_type(core::TypeKind.Array { akind: a.akind, sub: ssub, size_expr: a.size_expr, len_storage: a.len_storage, has_len: a.has_len, size: a.size }, line);
+        },
+        Slice s => {
+            let ssub = subst(s.sub);
+            if ssub == s.sub { return t; }
+            let n = core::slice_of(ssub, line);
+            core::Core::types()[n].cq = cq;
+            return n;
+        },
+        Ref r => {
+            let ssub = subst(r.sub);
+            if ssub == r.sub { return t; }
+            match core::Core::types()[ssub].kind {
+                Ref inner => {
+                    if !r.has_len {
+                        if !r.optional { return load_type(ssub); }
+                        if inner.optional { return ssub; }
+                        let inner_cq = core::Core::types()[ssub].cq;
+                        let n = core::new_type(core::TypeKind.Ref { sub: inner.sub, optional: true, len_storage: inner.len_storage, has_len: inner.has_len, pool_name: inner.pool_name, pool_ns: inner.pool_ns, pool: inner.pool }, line);
+                        core::Core::types()[n].cq = inner_cq;
+                        return n;
+                    }
+                },
+                _ => {},
+            }
+            let n = core::new_type(core::TypeKind.Ref { sub: ssub, optional: r.optional, len_storage: r.len_storage, has_len: r.has_len, pool_name: r.pool_name, pool_ns: r.pool_ns, pool: r.pool }, line);
+            core::Core::types()[n].cq = cq;
+            core::Core::types()[n].excl_ = core::Core::types()[t].excl_;
+            if core::map_has(core::TAG_APPEND_REFS, t, 0) {
+                core::map_set(core::TAG_APPEND_REFS, n, 0, 1);
+            }
+            return n;
+        },
+        Variant v => {
+            let sadt = subst(v.adt);
+            if sadt == v.adt { return t; }
+            var en = -1;
+            match core::Core::types()[sadt].kind {
+                Enum e => { en = e.en; },
+                _ => {
+                    let s = type_str(sadt);
+                    let pat = core::Core::types()[v.adt].line;
+                    var m: u8[>..] = [];
+                    format(m, f"variant type of non-ADT type {core::text(s)}");
+                    error_line(pat, m);
+                    return t;
+                },
+            }
+            let found = core::enum_variant_index(core::Core::enums()[en], v.name);
+            if found < 0 {
+                if core::Core::enums()[en].broken { abandon(); }
+                let ename = core::Core::enums()[en].name;
+                var m: u8[>..] = [];
+                format(m, f"enum {core::text(ename)} has no variant named {core::text(v.name)}");
+                error_line(line, m);
+                return t;
+            }
+            let n = core::variant_of(sadt, v.name, line);
+            match core::Core::types()[n].kind {
+                Variant nv => {
+                    core::Core::types()[n].kind = core::TypeKind.Variant { adt: nv.adt, name: nv.name, variant: found };
+                },
+                _ => {},
+            }
+            return n;
+        },
+        Fn f => {
+            let sargs = subst_args(f.args);
+            let srets = subst_args(f.rets);
+            if core::is_none(sargs) && core::is_none(srets) { return t; }
+            return core::new_type(core::TypeKind.Fn { has_sig: f.has_sig, args: if core::is_none(sargs) { f.args } else { sargs }, rets: if core::is_none(srets) { f.rets } else { srets } }, line);
+        },
+        Refined r => { return subst(r.base); },
+        _ => { return t; },
+    }
+    return t;
+}
+
+// The substituted list, or none (n = -1) when nothing changed.
+fn subst_args(args: core::List) -> core::List {
+    var changed = false;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(args) {
+        let a = core::at(args, i);
+        let s = subst(a);
+        if s != a { changed = true; }
+        core::Core::scratch().push(s);
+    }
+    let out = core::close(mark);
+    if changed { return out; }
+    return core::none();
+}
+
+// honk0 with_bindings(b, f): runs F with b as the extra bindings, bind-only.
+fn with_bindings<R, F>(b: core::List) -> R {
+    let save_b = tc::Tc::st().extrabindings;
+    let save_o = tc::Tc::st().bindonly;
+    tc::Tc::st().extrabindings = b;
+    tc::Tc::st().bindonly = true;
+    defer {
+        tc::Tc::st().extrabindings = save_b;
+        tc::Tc::st().bindonly = save_o;
+    }
+    return F();
+}
+
+// with_bindings for a block without a value.
+fn with_bindings_do<F>(b: core::List) {
+    let save_b = tc::Tc::st().extrabindings;
+    let save_o = tc::Tc::st().bindonly;
+    tc::Tc::st().extrabindings = b;
+    tc::Tc::st().bindonly = true;
+    defer {
+        tc::Tc::st().extrabindings = save_b;
+        tc::Tc::st().bindonly = save_o;
+    }
+    F();
+}
+
+// honk0 each_default_in_place(f): F(frame) for each default frame, from the
+// innermost out.
+fn each_default_in_place<F>() {
+    var i = tc::Tc::frames().len - 1;
+    while i > 0 {
+        let fr = tc::Tc::frames()[i];
+        if fr.isdefault {
+            F(fr);
+            i -= 1;
+        } else if fr.lexframe >= 0 {
+            i = if fr.lexframe < i - 1 { fr.lexframe } else { i - 1 };
+        } else {
+            break;
+        }
+    }
+}

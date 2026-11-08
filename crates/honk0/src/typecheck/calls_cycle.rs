@@ -613,130 +613,135 @@ impl<'a> TypeCheck<'a> {
 
 pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
     let n = ast.functions.len();
-    let mut by_ns_name = std::collections::HashMap::with_capacity(n);
+    let mut by_ns: std::collections::HashMap<(String, String), Vec<FnId>> = Default::default();
     let mut eligible = vec![false; n];
     for (id, f) in ast.functions.iter().enumerate() {
-        by_ns_name
-            .entry((f.ns.as_str(), f.name.as_str()))
-            .and_modify(|e| *e = None)
-            .or_insert(Some(id));
-        eligible[id] = !f.is_nested
+        eligible[id] = (!f.is_nested || f.name.contains("__with"))
             && !f.is_extern
             && !f.broken_sig
             && !f.is_spec
             && !f.is_property
-            && f.generics.is_empty()
             && f.body.is_some()
             && f.params.iter().all(|p| p.ty.is_some());
+        if eligible[id] {
+            by_ns
+                .entry((f.ns.clone(), f.name.clone()))
+                .or_default()
+                .push(id);
+            if f.name.contains("__with") && !f.ns.is_empty() {
+                by_ns
+                    .entry((String::new(), f.name.clone()))
+                    .or_default()
+                    .push(id);
+            }
+        }
     }
-    fn collect_calls<'a>(
-        ast: &'a Ast,
+    fn walk(
+        ast: &Ast,
         node: NodeId,
-        caller_ns: &'a str,
-        by_ns_name: &std::collections::HashMap<(&'a str, &'a str), Option<FnId>>,
-        eligible: &[bool],
-        shadowed: &mut HashSet<&'a str>,
-        callees: &mut Vec<FnId>,
+        caller: FnId,
+        cns: &str,
+        by_ns: &std::collections::HashMap<(String, String), Vec<FnId>>,
+        shad: &mut HashSet<String>,
+        adj: &mut [Vec<FnId>],
+        sib: &mut [Vec<FnId>],
     ) {
-        if node == 0
-            || matches!(
-                ast.nodes[node].kind,
-                NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
-            )
-        {
+        if node == 0 || matches!(ast.nodes[node].kind, NodeKind::FnDecl(_)) {
             return;
         }
         match &ast.nodes[node].kind {
-            NodeKind::VarDecl { names, .. } => shadowed.extend(names.iter().map(String::as_str)),
-            NodeKind::Call { callee, .. } => {
+            NodeKind::FunVal { params, .. } => shad.extend(params.iter().map(|p| p.name.clone())),
+            NodeKind::VarDecl { names, .. } => shad.extend(names.iter().cloned()),
+            NodeKind::Call {
+                callee,
+                args,
+                trailing,
+                ..
+            } => {
                 if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind
-                    && (!ns.is_empty() || !shadowed.contains(name.as_str()))
+                    && (!ns.is_empty() || !shad.contains(name))
                 {
-                    let target_ns = if ns.is_empty() {
-                        caller_ns
-                    } else {
-                        ns.as_str()
-                    };
-                    if let Some(&Some(target)) = by_ns_name.get(&(target_ns, name.as_str()))
-                        && eligible[target]
-                        && !callees.contains(&target)
-                    {
-                        callees.push(target);
+                    let has_fv = trailing.is_some()
+                        || args
+                            .iter()
+                            .any(|&a| matches!(ast.nodes[a].kind, NodeKind::FunVal { .. }));
+                    let tns = if ns.is_empty() { cns } else { ns.as_str() };
+                    let targets = by_ns.get(&(tns.to_string(), name.clone())).or_else(|| {
+                        name.contains("__with")
+                            .then(|| by_ns.get(&(String::new(), name.clone())))
+                            .flatten()
+                    });
+                    let mut ft = None;
+                    for &t in targets.into_iter().flatten() {
+                        if !adj[caller].contains(&t) {
+                            adj[caller].push(t);
+                        }
+                        if has_fv && *ft.get_or_insert(t) != t && !sib[ft.unwrap()].contains(&t) {
+                            sib[ft.unwrap()].push(t);
+                        }
+                    }
+                    if let Some(ft) = ft {
+                        for &s in trailing.iter().chain(args.iter()) {
+                            if Some(s) == *trailing
+                                || matches!(ast.nodes[s].kind, NodeKind::FunVal { .. })
+                            {
+                                walk(ast, s, ft, cns, by_ns, shad, adj, sib);
+                            }
+                        }
                     }
                 }
             }
             _ => {}
         }
         children(ast, node, |ch| {
-            collect_calls(ast, ch, caller_ns, by_ns_name, eligible, shadowed, callees);
+            walk(ast, ch, caller, cns, by_ns, shad, adj, sib)
         });
     }
-    let mut adj = vec![Vec::new(); n];
-    for id in 0..n {
-        if !eligible[id] {
-            continue;
-        }
+    let (mut adj, mut sib) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    for id in (0..n).filter(|&id| eligible[id]) {
         let f = &ast.functions[id];
-        let mut shadowed: HashSet<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
-        collect_calls(
+        let mut s: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        walk(
             ast,
             f.body.unwrap(),
+            id,
             &f.ns,
-            &by_ns_name,
-            &eligible,
-            &mut shadowed,
-            &mut adj[id],
+            &by_ns,
+            &mut s,
+            &mut adj,
+            &mut sib,
         );
     }
-    struct Tarjan<'a> {
-        adj: &'a [Vec<FnId>],
-        idx: u32,
-        index: Vec<u32>,
-        low: Vec<u32>,
-        on_stack: Vec<bool>,
-        stack: Vec<FnId>,
-    }
-    impl<'a> Tarjan<'a> {
-        fn dfs(&mut self, u: FnId, ast: &mut Ast, known: &mut [bool]) {
-            self.idx += 1;
-            self.index[u] = self.idx;
-            self.low[u] = self.idx;
-            self.stack.push(u);
-            self.on_stack[u] = true;
-            for &v in &self.adj[u] {
-                if self.index[v] == 0 {
-                    self.dfs(v, ast, known);
-                    self.low[u] = self.low[u].min(self.low[v]);
-                } else if self.on_stack[v] {
-                    self.low[u] = self.low[u].min(self.index[v]);
-                }
-            }
-            if self.low[u] == self.index[u] {
-                let rec = self.stack.last() != Some(&u) || self.adj[u].contains(&u);
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    if rec {
-                        ast.functions[w].is_rec = true;
-                        known[w] = true;
-                    }
-                    if w == u {
-                        break;
-                    }
+    for id in 0..n {
+        let callees = adj[id].clone();
+        for &t in &sib[id] {
+            for &c in &callees {
+                if !adj[t].contains(&c) {
+                    adj[t].push(c);
                 }
             }
         }
     }
-    let mut tj = Tarjan {
-        adj: &adj,
-        idx: 0,
-        index: vec![0; n],
-        low: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-    };
-    for (start, &is_eligible) in eligible.iter().enumerate() {
-        if is_eligible && tj.index[start] == 0 {
-            tj.dfs(start, ast, known);
+    let (mut reach, mut stack) = (vec![false; n], Vec::new());
+    for start in (0..n).filter(|&s| eligible[s] && !adj[s].is_empty()) {
+        reach.fill(false);
+        stack.clear();
+        for &next in &adj[start] {
+            if !std::mem::replace(&mut reach[next], true) {
+                stack.push(next);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == start {
+                ast.functions[start].is_rec = true;
+                known[start] = true;
+                break;
+            }
+            for &v in &adj[u] {
+                if !std::mem::replace(&mut reach[v], true) {
+                    stack.push(v);
+                }
+            }
         }
     }
 }

@@ -1,0 +1,437 @@
+// Port of honk0 crates/honk0/src/typecheck/types_readback.rs: the roots of a
+// reference read out of storage, and which arrays a type holds.
+//
+// Signatures: `contents: Option<&ReadBack>` is (contents: ReadBack,
+// has_contents: bool); a `Vec<TypeId>` parameter is a `core::List&` (lists are
+// immutable, the callee stores a longer one back); a `String` result is a
+// symbol (0 = ""); a `&mut String` is an `i64&`.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+
+fn temp_contents(v: core::Val, contents: ReadBack&) -> bool {
+    let r = core::roots_root(v.prov.roots);
+    let is_temp = r >= 0 && core::Core::vardefs()[r].is_temp;
+    let is_ref = v.ty >= 0 && core::is_ref_or_slice(core::Core::types()[v.ty]);
+    if !is_temp || is_ref { return false; }
+    contents.roots = contents_of(v);
+    contents.from_ = v.holderfrom;
+    return true;
+}
+
+fn rb_alt(root: i64, exact: bool, from_: i64, slotread: bool, classread: bool, projected: bool) -> core::RootAlt {
+    var a = core::rootalt_default();
+    a.root = root;
+    a.exact = exact;
+    a.from_ = from_;
+    a.slotread = slotread;
+    a.classread = classread;
+    a.projected = projected;
+    return a;
+}
+
+fn read_back_root(rt: i64, container: core::Roots, byteview: bool, contents: ReadBack, has_contents: bool, slotread: bool, inplace: bool) -> core::Roots {
+    var out = core::roots_default();
+    if container.unknown {
+        out.unknown = true;
+        return out;
+    }
+    let relative = core::is_rel_ref(core::Core::types()[rt]);
+    if has_contents && !relative {
+        var has_temp = false;
+        for i in 0..core::len(container.alts) {
+            let a = core::Core::rootalts()[core::at(container.alts, i)];
+            if a.root >= 0 && core::Core::vardefs()[a.root].is_temp { has_temp = true; }
+        }
+        if has_temp { return contents.roots; }
+    }
+    if relative {
+        match core::Core::types()[rt].kind {
+            Ref r => {
+                if r.pool >= 0 {
+                    core::roots_set(out, r.pool, true, -1, false);
+                    return out;
+                }
+            },
+            _ => {},
+        }
+    }
+    var of = -1;
+    if core::is_ref_or_slice(core::Core::types()[rt]) { of = pointee_of(rt); }
+    let calts = container.alts;
+    for ci in 0..core::len(calts) {
+        let c = core::Core::rootalts()[core::at(calts, ci)];
+        let croot = c.root;
+        let from = if c.exact { croot } else { -1 };
+        let classread = from >= 0 && is_class_root(croot);
+        if croot >= 0 && !core::Core::vardefs()[croot].is_global && core::Core::vardefs()[croot].contents.unknown {
+            out.unknown = true;
+            continue;
+        }
+        if byteview {
+            if croot >= 0 && from >= 0 && !core::Core::vardefs()[croot].is_global && !core::roots_none(core::Core::vardefs()[croot].contents) {
+                let alts = core::Core::vardefs()[croot].contents.alts;
+                for i in 0..core::len(alts) {
+                    let a = core::Core::rootalts()[core::at(alts, i)];
+                    core::roots_add_alt(out, rb_alt(a.root, false, from, false, false, false));
+                }
+                continue;
+            }
+            core::roots_add_alt(out, rb_alt(croot, false, from, false, classread, false));
+            continue;
+        }
+        if relative {
+            core::roots_add_alt(out, rb_alt(croot, c.exact, -1, false, false, c.projected));
+            continue;
+        }
+        if of < 0 {
+            core::roots_add_alt(out, rb_alt(croot, false, -1, false, false, false));
+            continue;
+        }
+        if croot < 0 {
+            core::roots_add_alt(out, rb_alt(-1, false, -1, false, false, false));
+            continue;
+        }
+        let cr = croot;
+        if core::Core::vardefs()[cr].is_temp {
+            core::roots_add_alt(out, rb_alt(cr, false, -1, false, false, false));
+            continue;
+        }
+        let global = core::Core::vardefs()[cr].is_global;
+        if c.exact && inplace && core::Core::vardefs()[cr].held_holder >= 0 {
+            let hh = core::Core::vardefs()[cr].held_holder;
+            note_env_read(hh);
+            if contents_read_back(hh, of, out) { continue; }
+        }
+        let cur_spec = cur_real_frame().spec_;
+        if !global && (!c.exact || core::Core::vardefs()[cr].owner_spec != cur_spec) {
+            if c.exact && inplace && core::Core::vardefs()[cr].ty >= 0 && !core::Core::vardefs()[cr].is_temp
+                && core::Core::vardefs()[cr].owner_spec >= 0 && outer_local(cr) && contents_read_back(cr, of, out) {
+                continue;
+            }
+            if class_of(of) == core::SizeClass.Root && is_class_root(cr) && core::Core::vardefs()[cr].component_owner >= 0 {
+                var base = cr;
+                while core::Core::vardefs()[base].component_owner >= 0 {
+                    base = core::Core::vardefs()[base].component_owner;
+                }
+                core::roots_add_alt(out, rb_alt(base, false, from, false, false, false));
+                continue;
+            }
+            core::roots_add_alt(out, rb_alt(cr, false, from, false, classread, false));
+            continue;
+        }
+        if !global && inplace && contents_read_back(cr, of, out) { continue; }
+        let cq = core::Core::types()[rt].cq;
+        var is_ref = false;
+        match core::Core::types()[rt].kind {
+            Ref r => { is_ref = true; },
+            _ => {},
+        }
+        let depth = core::Core::vardefs()[cr].depth;
+        var cands = root_candidates(of, depth, global, !cq, is_ref);
+        if slotread {
+            let kmark = core::Core::scratch().len;
+            for i in 0..core::len(cands.alts) {
+                let id = core::at(cands.alts, i);
+                let a = core::Core::rootalts()[id];
+                if !(a.exact && a.root >= 0 && grow_shrink_can_hold(a.root, of)) {
+                    core::Core::scratch().push(id);
+                }
+            }
+            cands.alts = core::close(kmark);
+        }
+        if core::roots_none(cands) {
+            core::roots_add_alt(out, rb_alt(cr, false, from, false, false, false));
+            continue;
+        }
+        for i in 0..core::len(cands.alts) {
+            let a = core::Core::rootalts()[core::at(cands.alts, i)];
+            core::roots_add_alt(out, rb_alt(a.root, a.exact, from, false, false, false));
+        }
+    }
+    return out;
+}
+
+fn contents_read_back(h: i64, of: i64, out: core::Roots&) -> bool {
+    let ht = core::Core::vardefs()[h].ty;
+    if ht < 0 { return false; }
+    if core::is_ref_or_slice(core::Core::types()[ht]) && core::Core::vardefs()[h].component_owner < 0 {
+        return false;
+    }
+    var r = core::roots_default();
+    var known = false;
+    let alts = core::Core::vardefs()[h].contents.alts;
+    for i in 0..core::len(alts) {
+        let a = core::Core::rootalts()[core::at(alts, i)];
+        if a.classread {
+            core::roots_add_alt(r, rb_alt(a.root, false, h, false, true, false));
+        } else if a.root < 0 {
+            core::roots_add_alt(r, rb_alt(-1, a.exact, -1, false, false, false));
+        } else if a.exact {
+            let r_root = a.root;
+            var should_add = true;
+            let rty = core::Core::vardefs()[r_root].ty;
+            if rty >= 0 {
+                let lt = load_type(rty);
+                should_add = can_contain(lt, of);
+            }
+            if should_add {
+                core::roots_add_alt(r, rb_alt(r_root, true, h, false, false, false));
+            }
+        } else if is_class_root(a.root) {
+            core::roots_add_alt(r, rb_alt(a.root, false, h, false, false, false));
+        } else {
+            return false;
+        }
+        known = known || a.classread || a.exact || is_class_root(a.root);
+    }
+    if !known { return false; }
+    core::roots_add_roots(out, r);
+    return true;
+}
+
+fn read_back_why(r: core::Roots) -> i64 {
+    let from = core::roots_from(r);
+    if from < 0 { return 0; }
+    let n = core::len(r.alts);
+    var s: u8[>..] = [];
+    format(s, f"it was read out of {core::text(core::Core::vardefs()[from].name)} and may point into ");
+    for i in 0..n {
+        let a = core::Core::rootalts()[core::at(r.alts, i)];
+        if i > 0 {
+            if i + 1 == n { format(s, " or "); } else { format(s, ", "); }
+        }
+        if a.root < 0 {
+            if a.exact { format(s, "static data"); } else { format(s, "any global"); }
+            continue;
+        }
+        if !a.exact && core::Core::vardefs()[a.root].ty < 0 && !core::Core::vardefs()[a.root].is_global {
+            format(s, "the caller's storage behind ");
+        }
+        format(s, f"{core::text(core::Core::vardefs()[a.root].name)}");
+    }
+    return core::intern(s);
+}
+
+fn holds_by_value(t: i64, of: i64, open: core::List&) -> bool {
+    if type_eq(t, of) { return true; }
+    for i in 0..core::len(open) {
+        if type_eq(core::at(open, i), t) { return false; }
+    }
+    let saved = open;
+    open = core::push(open, t);
+    var holds = false;
+    match core::Core::types()[t].kind {
+        Array a => { holds = holds_by_value(a.sub, of, open); },
+        _ => { holds = any_field(t) { ft => holds_by_value(ft, of, open) }; },
+    }
+    open = saved;
+    return holds;
+}
+
+fn elem_array_places(t: i64, of: i64) -> i64 {
+    var open = core::empty();
+    if type_eq(t, of) { return 2; }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if !type_eq(a.sub, of) {
+                if holds_by_value(a.sub, of, open) { return 2; }
+                return 0;
+            }
+            let hv = any_field(of) { ft => holds_by_value(ft, of, open) };
+            if hv { return 2; }
+            return 1;
+        },
+        _ => {},
+    }
+    var n = 0;
+    each_field(t) { ft =>
+        let places = elem_array_places(ft, of);
+        n = if n + places < 2 { n + places } else { 2 };
+    };
+    return n;
+}
+
+fn one_array_of(r: i64, elem: i64) -> bool {
+    let ty = core::Core::vardefs()[r].ty;
+    if ty >= 0 { return elem_array_places(ty, elem) == 1; }
+    let onearray = core::Core::vardefs()[r].one_array;
+    for i in 0..core::len(onearray) {
+        if type_eq(core::at(onearray, i), elem) { return true; }
+    }
+    return false;
+}
+
+// Adds the element types of the arrays t reaches to out; open holds every
+// type visited, not only the current path: out is a union, so a type shared
+// by several fields is walked once.
+fn array_elems_reached(t: i64, out: core::List&, open: core::List&) {
+    for i in 0..core::len(open) {
+        if type_eq(core::at(open, i), t) { return; }
+    }
+    open = core::push(open, t);
+    match core::Core::types()[t].kind {
+        Ref r => {
+            let lt = load_type(r.sub);
+            array_elems_reached(lt, out, open);
+        },
+        Slice s => { array_elems_reached(s.sub, out, open); },
+        Array a => {
+            var seen = false;
+            for i in 0..core::len(out) {
+                if type_eq(core::at(out, i), a.sub) { seen = true; break; }
+            }
+            if !seen { out = core::push(out, a.sub); }
+            array_elems_reached(a.sub, out, open);
+        },
+        _ => {
+            each_field(t) { ft => array_elems_reached(ft, out, open); };
+        },
+    }
+}
+
+// The same, as a fresh list.
+fn array_elems_reached(t: i64) -> core::List {
+    var out = core::empty();
+    var open = core::empty();
+    array_elems_reached(t, out, open);
+    return out;
+}
+
+fn append_array_elems_reached(t: i64, out: core::List&) {
+    if tc::Tc::st().typesbuilding > 0 || !core::stable_ready(t) {
+        var open = core::empty();
+        array_elems_reached(t, out, open);
+        return;
+    }
+    var root = t;
+    var go = true;
+    while go {
+        match core::Core::types()[root].kind {
+            Ref r => { root = r.sub; },
+            Slice s => { root = s.sub; },
+            _ => { go = false; },
+        }
+    }
+    var kind = 0;
+    var id = t;
+    match core::Core::types()[root].kind {
+        Struct s => {
+            if s.inst >= 0 { kind = 1; id = s.inst; }
+        },
+        _ => {},
+    }
+    if !core::map_has(core::TAG_TC_ARRAYELEMENTS, kind, id) {
+        var elems = core::empty();
+        var open = core::empty();
+        array_elems_reached(t, elems, open);
+        core::map_set(core::TAG_TC_ARRAYELEMENTS, kind, id, core::list_pair(elems));
+    }
+    let cached = core::pair_list(core::map_get(core::TAG_TC_ARRAYELEMENTS, kind, id));
+    if core::len(out) == 0 {
+        out = cached;
+        return;
+    }
+    for i in 0..core::len(cached) {
+        let e = core::at(cached, i);
+        var found = false;
+        for j in 0..core::len(out) {
+            if type_eq(core::at(out, j), e) { found = true; break; }
+        }
+        if !found { out = core::push(out, e); }
+    }
+}
+
+fn rooted_at_receiver(rv: core::Val, av: core::Val, elem: i64) -> bool {
+    if !core::roots_exact(av.prov.roots) || !core::roots_exact(rv.prov.roots) { return false; }
+    let recvroot = core::roots_root(rv.prov.roots);
+    let aroot = core::roots_root(av.prov.roots);
+    let recvpool = pool_of(recvroot);
+    if aroot != recvroot && !(recvpool >= 0 && pool_of(aroot) == recvpool) { return false; }
+    if recvroot < 0 { return false; }
+    return one_array_of(recvroot, elem);
+}
+
+// The text of the argument that gave the stdlib function's parameter its
+// root, or 0.
+fn library_param_arg(root: i64) -> i64 {
+    if root < 0 { return 0; }
+    let f = cur_real_frame();
+    if f.spec_ < 0 || f.call < 0 || f.sf < 0 { return 0; }
+    if !core::stdlib_file(core::Core::functions()[f.sf].line.file_idx) { return 0; }
+    let base = tc::Tc::scratch().len;
+    match core::Core::nodes()[f.call].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => { tc::Tc::scratch().push(d.obj); },
+                _ => {},
+            }
+            for i in 0..core::len(c.args) { tc::Tc::scratch().push(core::at(c.args, i)); }
+        },
+        _ => {},
+    }
+    var go = true;
+    while go && tc::Tc::scratch().len > base {
+        let last = tc::Tc::scratch()[tc::Tc::scratch().len - 1];
+        let et = core::Core::nodes()[last].expr_type;
+        var is_fn = false;
+        if et >= 0 {
+            match core::Core::types()[et].kind {
+                Fn fx => { is_fn = true; },
+                _ => {},
+            }
+        }
+        if is_fn { tc::Tc::trim_scratch(tc::Tc::scratch().len - 1); } else { go = false; }
+    }
+    let nargs = tc::Tc::scratch().len - base;
+    let params = core::spec_at(f.spec_).params;
+    for p in 0..core::len(params) {
+        let vd = core::at(params, p);
+        if p < nargs && core::roots_root(core::Core::vardefs()[vd].ref_prov.roots) == root {
+            let es = expr_str(tc::Tc::scratch()[base + p]);
+            tc::Tc::trim_scratch(base);
+            return es;
+        }
+    }
+    tc::Tc::trim_scratch(base);
+    return 0;
+}
+
+fn check_rooted_at_receiver(c: i64, op: const u8[:], rv: core::Val, av: core::Val, elem: i64, what: const u8[:], sec: const u8[:]) {
+    if rooted_at_receiver(rv, av, elem) { return; }
+    if core::roots_none(av.prov.roots) || core::roots_none(rv.prov.roots) { return; }
+    let av_root = core::roots_root(av.prov.roots);
+    let rv_root = core::roots_root(rv.prov.roots);
+    let av_exact = core::roots_exact(av.prov.roots);
+    let why = if av_exact { 0 } else { read_back_why(av.prov.roots) };
+    let root_str = if av_root >= 0 { core::text(core::Core::vardefs()[av_root].name) } else { "static data" };
+    let shared = av_exact && core::roots_exact(rv.prov.roots) && av_root >= 0 && av_root == rv_root;
+    let arg = if av_exact { library_param_arg(av_root) } else { 0 };
+    var reason: u8[>..] = [];
+    if why != 0 {
+        format(reason, f"{core::text(why)}");
+    } else if arg != 0 {
+        var sf_name: const u8[:] = "";
+        let sf = cur_real_frame().sf;
+        if sf >= 0 { sf_name = core::text(core::Core::functions()[sf].name); }
+        format(reason, f"this one is {core::text(arg)}, which {sf_name} takes as a parameter, from any root");
+    } else if !av_exact {
+        format(reason, f"this one's root is not known exactly, only that it outlives {root_str}");
+    } else if shared {
+        let behind = if core::Core::vardefs()[av_root].ty >= 0 { "" } else { "the caller's storage behind " };
+        let ts = type_str(elem);
+        format(reason, f"this one is rooted at {behind}{root_str}, which may hold {core::text(ts)} values outside that array");
+    } else {
+        format(reason, f"this one is rooted at {root_str}");
+    }
+    var m: u8[>..] = [];
+    format(m, f".{op} needs {what} rooted at the array itself ({sec}); {reason}");
+    error(c, m);
+}

@@ -1,0 +1,372 @@
+// Diagnostics: where a message is reported, the instantiation chain behind
+// it, warnings held and printed (honk0 typecheck/diag_subst.rs). The
+// checker's first error ends the check (tc::abort_check).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+import .tc_mod;
+import .tc_shrink_msg;
+
+// A message as a symbol: a, then x's text, then b.
+fn r12_m1(a: const u8[:], x: i64, b: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    t.append(core::text(x));
+    t.append(b);
+    return core::intern(t);
+}
+
+// a, x, b, y, c.
+fn r12_m2(a: const u8[:], x: i64, b: const u8[:], y: i64, c: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    t.append(core::text(x));
+    t.append(b);
+    t.append(core::text(y));
+    t.append(c);
+    return core::intern(t);
+}
+
+// a, x, b, y, c, z, d.
+fn r12_m3(a: const u8[:], x: i64, b: const u8[:], y: i64, c: const u8[:], z: i64, d: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    t.append(core::text(x));
+    t.append(b);
+    t.append(core::text(y));
+    t.append(c);
+    t.append(core::text(z));
+    t.append(d);
+    return core::intern(t);
+}
+
+// a, the number n, b.
+fn r12_mn(a: const u8[:], n: i64, b: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    format(t, n);
+    t.append(b);
+    return core::intern(t);
+}
+
+// The break-with-value search of breaks_with_value.
+fn breaks_walk(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Break b => { if b.v >= 0 { return true; } },
+        ForLoop f => { return breaks_walk(f.iter); },
+        LoopExpr x => { return false; },
+        While x => { return false; },
+        EarlyBlock x => { return false; },
+        FunVal x => { return false; },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) { c => if !found && breaks_walk(c) { found = true; } };
+    return found;
+}
+
+fn breaks_with_value(body: i64) -> bool {
+    return breaks_walk(body);
+}
+
+fn is_branch_construct(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IfExpr x => { return true; },
+        MatchExpr x => { return true; },
+        Block x => { return true; },
+        EarlyBlock x => { return true; },
+        LoopExpr x => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn names_generic(tid: i64, name: i64) -> bool {
+    match core::Core::types()[tid].kind {
+        Generic g => { return g.name == name; },
+        Struct s => {
+            for i in 0..core::len(s.args) { if names_generic(core::at(s.args, i), name) { return true; } }
+            return false;
+        },
+        Enum e => {
+            for i in 0..core::len(e.args) { if names_generic(core::at(e.args, i), name) { return true; } }
+            return false;
+        },
+        Array a => { return names_generic(a.sub, name); },
+        Slice s => { return names_generic(s.sub, name); },
+        Ref r => { return names_generic(r.sub, name); },
+        Variant v => { return names_generic(v.adt, name); },
+        _ => { return false; },
+    }
+}
+
+// `file:line` of a position, `?` for an unknown file.
+fn where_line(l: core::Line) -> i64 {
+    if l.file_idx >= core::sources_len() { return core::intern("?"); }
+    return r12_mn_where(core::source_name(l.file_idx), l.line);
+}
+
+fn r12_mn_where(file: i64, line: i64) -> i64 {
+    var t: u8[>..] = [];
+    t.append(core::text(file));
+    t.append(":");
+    format(t, line);
+    return core::intern(t);
+}
+
+// The expansion trace of the innermost node being checked that has one;
+// the empty symbol for none.
+fn active_expansion_trace() -> i64 {
+    let np = tc::Tc::st().cur.nodepath;
+    var i = core::len(np) - 1;
+    while i >= 0 {
+        let pe = tc::Tc::nodepath()[np.first + i];
+        let tr = core::Core::nodes()[pe.node].expansion_trace;
+        if tr != 0 { return tr; }
+        i--;
+    }
+    return 0;
+}
+
+// TcAbort::Abandoned: the check ends without a diagnostic.
+fn abandon() {
+    abort_abandoned();
+}
+
+fn error_line(l: core::Line, msg: i64) {
+    let trace = active_expansion_trace();
+    let ch = chain(trace);
+    error_in(core::diagloc_from_line(l), msg, ch);
+}
+
+fn error_line(l: core::Line, msg: const u8[:]) {
+    error_line(l, core::intern(msg));
+}
+
+// Reports at a `print`/`format` call's interpolated literal when it has
+// one, else at the call.
+fn error_call(n: i64, msg: i64) {
+    // A default written out at a call is that call's (§7.1).
+    let outer = spelled_default_call(n);
+    let m = core::text(msg);
+    if outer >= 0 && text_starts(m, "cannot call ") {
+        let rest = m[12..];
+        let i1 = text_find(rest, ": ", 0);
+        let i2 = text_find(rest, ", ", 0);
+        var i = i1;
+        if i < 0 || (i2 >= 0 && i2 < i) { i = i2; }
+        if i >= 0 {
+            let callee = callee_written(outer);
+            let l = callee_name_at(outer);
+            var t: u8[>..] = [];
+            t.append("cannot call ");
+            t.append(core::text(callee));
+            t.append(rest[i..]);
+            let full = core::intern(t);
+            error_line(l, full);
+        }
+    }
+    let nl = core::Core::nodes()[n].line;
+    let p = core::map_get(core::TAG_FLITERAL_AT, core::line_key1(nl), core::line_key2(nl));
+    if p >= 0 {
+        error_line(core::pair_line(p), msg);
+    } else {
+        error(n, msg);
+    }
+}
+
+fn error_call(n: i64, msg: const u8[:]) {
+    error_call(n, core::intern(msg));
+}
+
+fn error(n: i64, msg: i64) {
+    // A shrink the literal of `out.format(f"…")` runs is the call's.
+    if text_starts(core::text(msg), "cannot call ") {
+        let nl = core::Core::nodes()[n].line;
+        let p = core::map_get(core::TAG_FORMAT_CALL_AT, core::line_key1(nl), core::line_key2(nl));
+        if p >= 0 { error_line(core::pair_line(p), msg); }
+    }
+    var trace = core::Core::nodes()[n].expansion_trace;
+    if trace == 0 { trace = active_expansion_trace(); }
+    let ch = chain(trace);
+    let start, end = clone::loc_of_node(n);
+    error_in(core::diagloc_from_range(start, end), msg, ch);
+}
+
+fn error(n: i64, msg: const u8[:]) {
+    error(n, core::intern(msg));
+}
+
+fn stdlib_location(at: core::DiagLoc) -> bool {
+    return at.file_idx >= 0 && core::stdlib_file(at.file_idx);
+}
+
+fn library_call_location(d: core::Diagnostic&) {
+    if !stdlib_location(core::diag_loc(d)) { return; }
+    for i in 0..core::len(d.related) {
+        let rloc = core::Core::diagrelated()[core::at(d.related, i)].loc;
+        if rloc.file_idx < 0 || stdlib_location(rloc) { continue; }
+        let definition = core::diag_loc(d);
+        core::diag_set_loc(d, rloc);
+        core::Core::diagrelated().push(core::diagrelated_new(definition, core::intern("while checking this standard library expression")));
+        d.related = core::insert(d.related, 0, core::Core::diagrelated().len - 1);
+        return;
+    }
+}
+
+fn is_ascii_digit(b: u8) -> bool { return b >= '0' && b <= '9'; }
+
+// Inside a specialization of `fn f<G: Cap>`, the instance's storage and
+// types are named as the source names them: `G.cells`, `T<G>`.
+fn generic_names(msg: i64) -> i64 {
+    var fi = tc::Tc::frames().len - 1;
+    while fi >= 0 {
+        let spec = tc::Tc::frames()[fi].spec_;
+        fi--;
+        if spec < 0 { continue; }
+        let name = core::text(core::Core::functions()[core::spec_at(spec).sf].name);
+        // The first instance whose base names this function.
+        var found = -1;
+        var e = core::map_scan(core::TAG_FN_INST, 0);
+        while e >= 0 && found < 0 {
+            let base = core::text(core::Core::entries()[e].k1);
+            if name.len >= base.len && name[..base.len] == base && (name.len == base.len || (name.len >= base.len + 2 && name[base.len..base.len + 2] == "__")) {
+                found = core::Core::entries()[e].v;
+            }
+            e = core::map_scan(core::TAG_FN_INST, e + 1);
+        }
+        if found < 0 { continue; }
+        let k = core::Core::pairs()[found].a;
+        let g = core::text(core::Core::pairs()[found].b);
+        var key_t: u8[>..] = [];
+        format(key_t, f"__i{k}");
+        let key = key_t[..];
+        let m = core::text(msg);
+        var out: u8[>..] = [];
+        var rest = m;
+        while true {
+            let i = text_find(rest, key, 0);
+            if i < 0 { break; }
+            out.append(rest[..i]);
+            rest = rest[i + key.len..];
+            if text_starts(rest, "__") || (rest.len > 0 && is_ascii_digit(rest[0])) {
+                out.append(key);
+            } else if text_starts(rest, "_") {
+                out.append(g);
+                out.append(".");
+                rest = rest[1..];
+            } else {
+                out.append(key);
+            }
+        }
+        out.append(rest);
+        return core::intern(out);
+    }
+    return msg;
+}
+
+// A message about a generic type's declaration, in the source's names:
+// `T<G>`, `G.cells`.
+fn declared_generically(msg0: i64) -> i64 {
+    var msg = msg0;
+    var e = core::map_scan(core::TAG_FN_INST, 0);
+    while e >= 0 {
+        let base_sym = core::Core::entries()[e].k1;
+        let pr = core::Core::pairs()[core::Core::entries()[e].v];
+        let base = core::text(base_sym);
+        let k = pr.a;
+        let g = pr.b;
+        // base.split("__i").next(): the text before the first `__i`.
+        let at = text_find(base, "__i", 0);
+        let stem = if at < 0 { base } else { base[..at] };
+        if text_find(core::text(msg), base, 0) >= 0 {
+            msg = r12_replace(msg, base, r12_m2("", core::intern(stem), "<", g, ">"));
+            var kt: u8[>..] = [];
+            format(kt, f"__i{k}_");
+            msg = r12_replace(msg, kt[..], r12_m1("", g, "."));
+        }
+        e = core::map_scan(core::TAG_FN_INST, e + 1);
+    }
+    return msg;
+}
+
+// msg with every occurrence of `from` replaced by the text of `to`.
+fn r12_replace(msg: i64, from: const u8[:], to: i64) -> i64 {
+    let m = core::text(msg);
+    var out: u8[>..] = [];
+    var rest = m;
+    while from.len > 0 {
+        let i = text_find(rest, from, 0);
+        if i < 0 { break; }
+        out.append(rest[..i]);
+        out.append(core::text(to));
+        rest = rest[i + from.len..];
+    }
+    out.append(rest);
+    return core::intern(out);
+}
+
+fn error_in(where_loc: core::DiagLoc, msg: i64, ch: core::List) {
+    let pending = tc::Tc::st().cur.pendingwarnings;
+    tc::Tc::st().cur.pendingwarnings = core::empty();
+    for i in 0..core::len(pending) {
+        let w = tc::Tc::pendingwarnings()[core::at(pending, i)];
+        if w.cast < 0 { print_warning(w); }
+    }
+    let m = generic_names(msg);
+    var d = core::diag_from_loc(where_loc, m, ch);
+    library_call_location(d);
+    d.text = core::diagnostic_text(d, true);
+    abort_check(d);
+}
+
+fn incomplete_dot(d: i64) {
+    var obj: i64 = -1;
+    match core::Core::nodes()[d].kind {
+        Dot x => { obj = x.obj; },
+        _ => {},
+    }
+    var is_enum = false;
+    match core::Core::nodes()[obj].kind {
+        Ident id => {
+            if core::Core::nodes()[obj].expansion_error == 0 {
+                var fb: i64 = -1;
+                is_enum = lookup_var(id.name, id.ns, -1) < 0
+                    && lookup_type_param(id.name, fb) < 0
+                    && fb < 0
+                    && core::lookup_enum(id.name, id.ns) >= 0;
+            }
+        },
+        _ => {},
+    }
+    if !is_enum {
+        let ov = check_v(obj, -1);
+        core::Core::nodes()[obj].expr_type = ov.ty;
+    }
+    abandon();
+}
+
+// a, the number n, b, x, c.
+fn r12_mnx(a: const u8[:], n: i64, b: const u8[:], x: i64, c: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    format(t, n);
+    t.append(b);
+    t.append(core::text(x));
+    t.append(c);
+    return core::intern(t);
+}
+
+// The bytes of a symbol's text, as a list of byte values.
+fn r12_bytes(s: i64) -> core::List {
+    let t = core::text(s);
+    let mark = core::Core::scratch().len;
+    for i in 0..t.len { core::Core::scratch().push(t[i] as i64); }
+    return core::close(mark);
+}

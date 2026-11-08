@@ -1,0 +1,487 @@
+// Shrinks of grow-shrink arrays and the kills they leave (honk0
+// typecheck/builtins_kill.rs; grow_only_shrink_at is in
+// tc_builtins_kill_shrink.honk).
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import .tc;
+
+struct GrowShrinkTarget {
+    what: i64,   // sym
+    bound: i64,   // -1 = none
+    arr: i64,   // -1 = none
+    viaclass: bool,
+}
+
+fn bk_is_ref(t: i64) -> bool {
+    var r = false;
+    match core::Core::types()[t].kind {
+        Ref x => { r = true; },
+        _ => {},
+    }
+    return r;
+}
+
+fn bk_is_slice(t: i64) -> bool {
+    var r = false;
+    match core::Core::types()[t].kind {
+        Slice x => { r = true; },
+        _ => {},
+    }
+    return r;
+}
+
+fn bk_is_struct(t: i64) -> bool {
+    var r = false;
+    match core::Core::types()[t].kind {
+        Struct x => { r = true; },
+        _ => {},
+    }
+    return r;
+}
+
+fn bk_is_rs(t: i64) -> bool { return core::is_ref_or_slice(core::Core::types()[t]); }
+
+fn check_grow_shrink(at: i64, op: i64, recv: i64, rv: core::Val) {
+    let vd = core::Core::nodes()[recv].vdef;
+    let rv_ty = rv.ty;
+    var at_type = rv_ty;
+    if core::is_plain_ref(core::Core::types()[rv_ty]) { at_type = core::type_ref_sub(core::Core::types()[rv_ty]); }
+    var roots = rv.prov.roots;
+    if vd >= 0 {
+        let t = core::Core::vardefs()[vd].ty;
+        if t >= 0 && bk_is_ref(t) { roots = tc::ref_roots_of(vd); } else { roots = tc::roots_of(vd); }
+    }
+    if !tc::shrink_roots_known(roots) {
+        var m: u8[>..] = [];
+        m.append(core::text(op));
+        m.append(" through a reference whose array is not known (§5.1)");
+        tc::error(at, core::intern(m));
+    }
+    let expr = tc::expr_str(recv);
+    tc::shrink_through(at, op, expr, roots, at_type, core::ShrinkBalance.Unbalanced);
+}
+
+fn grow_only_assign_known(a: i64, built: core::Roots, whole: bool) {
+    if !tc::shrink_roots_known(built) {
+        var m: u8[>..] = [];
+        m.append("cannot assign ");
+        m.append(if whole { "a grow-only array" } else { "a value holding a grow-only array" });
+        m.append(" through a reference whose array is not known (§5.1)");
+        tc::error(a, core::intern(m));
+    }
+}
+
+fn shrink_may_free(root: i64, bound: i64, growonly: bool, of: i64, byteview: bool) -> bool {
+    if byteview {
+        if bound >= 0 { return tc::viewable(bound); }
+        return tc::may_be_viewed(root);
+    }
+    if bound >= 0 {
+        if of < 0 { return true; }
+        if growonly { return tc::can_contain(bound, of); }
+        return tc::grow_shrink_contains(bound, of);
+    }
+    if growonly {
+        let st = tc::shrunk_type(root, -1);
+        if of < 0 { return true; }
+        return st < 0 || tc::can_contain(st, of);
+    }
+    return tc::grow_shrink_can_hold(root, of);
+}
+
+fn shrink_may_move(root: i64, bound: i64, t: i64) -> bool {
+    if t < 0 { return true; }
+    if bound >= 0 { return tc::can_contain(bound, t) || tc::can_contain(t, bound); }
+    let rt = core::Core::vardefs()[root].ty;
+    if rt < 0 { return true; }
+    let lt = tc::load_type(rt);
+    return tc::can_contain(lt, t);
+}
+
+fn chs_has_nl(s: i64) -> bool { return text_find(core::text(s), "\n", 0) >= 0; }
+
+fn chs_text(a: const u8[:], b: i64, c: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(a);
+    t.append(core::text(b));
+    t.append(c);
+    return core::intern(t);
+}
+
+// One operand held across the shrink (honk0's closure of check_held_shrinks).
+fn chs_one(atn: i64, op: i64, root: i64, what: i64, growonly: bool, bound: i64, h: Held) {
+    let node = h.node;
+    let v = h.v;
+    let location = h.location;
+    let render = h.render;
+    let elems = h.elems;
+    let loop_node = h.loop_node;
+    let reread = h.reread;
+    let inplace = h.inplace;
+
+    if loop_node >= 0 {
+        let lv = core::Core::nodes()[loop_node].vdef;
+        if lv >= 0 && !core::Core::vardefs()[root].is_global && !tc::is_class_root(root) && tc::depth(root) >= tc::depth(lv) {
+            return;
+        }
+    }
+    let v_ty = v.ty;
+    var path = false;
+    if !inplace && bk_is_ref(v_ty) {
+        path = tc::class_of(core::type_ref_sub(core::Core::types()[v_ty])) == core::SizeClass.Resizable;
+    }
+    var mayfree = false;
+    if inplace {
+        var rs = core::type_ref_sub(core::Core::types()[v_ty]);
+        if rs < 0 { rs = v_ty; }
+        mayfree = tc::shrink_may_move(root, bound, rs);
+    } else {
+        let pt = tc::pointee_of(v_ty);
+        mayfree = tc::shrink_may_free(root, bound, growonly, pt, v.prov.byte_view);
+    }
+    var held = false;
+    if !path && mayfree {
+        for ai in 0..core::len(v.prov.roots.alts) {
+            if held { break; }
+            let a = core::Core::rootalts()[core::at(v.prov.roots.alts, ai)];
+            if !growonly && !inplace && a.slotread { continue; }
+            if (growonly || inplace) && a.classread {
+                if a.root >= 0 && tc::class_read_may_point_into(a.root, root, bound, inplace) { held = true; }
+                continue;
+            }
+            if a.root == root || (!a.exact && tc::depth(a.root) >= tc::depth(root)) { held = true; }
+        }
+    }
+    var reaches = false;
+    if bk_is_ref(v_ty) {
+        let sub = core::type_ref_sub(core::Core::types()[v_ty]);
+        if growonly { reaches = tc::holds_plain_ref(sub); } else { reaches = bk_is_slice(sub); }
+    } else {
+        reaches = growonly && bk_is_slice(v_ty) && tc::holds_plain_ref(core::type_slice_sub(core::Core::types()[v_ty]));
+    }
+    var elemsrefer = false;
+    if !held && !location && !reread && reaches {
+        held = tc::held_refs_may_point_into(-1, v.prov, v_ty, root, bound, growonly);
+        elemsrefer = held && bk_is_slice(v_ty);
+    }
+    if !held { return; }
+    let sec: const u8[:] = if growonly { " (§5.1)" } else { " (§5.2)" };
+    var st: u8[>..] = [];
+    st.append("cannot ");
+    st.append(core::text(op));
+    if growonly { st.append(" "); st.append(core::text(what)); }
+    st.append(": ");
+    let shrink = core::intern(st);
+    var expr = tc::expr_str(node);
+    if render >= 0 {
+        if chs_has_nl(expr) { expr = core::intern("its argument"); }
+        var m: u8[>..] = [];
+        m.append(core::text(shrink));
+        m.append(core::text(render));
+        m.append(" runs it in the middle of rendering ");
+        m.append(core::text(expr));
+        m.append(", which may refer into ");
+        m.append(core::text(what));
+        m.append(sec);
+        tc::error_call(atn, core::intern(m));
+    }
+    if loop_node >= 0 {
+        if chs_has_nl(expr) {
+            expr = core::intern(if reread { "a reference or slice on the path to its sequence" } else { "its sequence" });
+        }
+        let where_str = tc::where_line(core::Core::nodes()[loop_node].line);
+        var m: u8[>..] = [];
+        m.append(core::text(shrink));
+        m.append("the for loop atn ");
+        m.append(core::text(where_str));
+        if reread {
+            m.append(" reads ");
+            m.append(core::text(expr));
+            m.append(" again on every iteration, which may lie in ");
+        } else if elemsrefer {
+            m.append(" iterates ");
+            m.append(core::text(expr));
+            m.append(", whose elements may refer into ");
+        } else {
+            var et = core::Core::nodes()[node].expr_type;
+            if et < 0 { et = v_ty; }
+            if bk_is_rs(et) {
+                m.append(" iterates ");
+                m.append(core::text(expr));
+                m.append(", which may refer into ");
+            } else {
+                m.append(" iterates ");
+                m.append(core::text(expr));
+                m.append(" in place, which may lie in ");
+            }
+        }
+        m.append(core::text(what));
+        m.append(sec);
+        tc::error(atn, core::intern(m));
+    }
+    if chs_has_nl(expr) { expr = core::intern("the value"); }
+    let node_line = core::Core::nodes()[node].line;
+    let at_line = core::Core::nodes()[atn].line;
+    if node_line.line != at_line.line || node_line.file_idx != at_line.file_idx {
+        var m: u8[>..] = [];
+        m.append(core::text(expr));
+        m.append(" (atn ");
+        m.append(core::text(tc::where_line(node_line)));
+        m.append(")");
+        expr = core::intern(m);
+    }
+    if location {
+        var m: u8[>..] = [];
+        m.append(core::text(shrink));
+        m.append(core::text(expr));
+        m.append(", which the assignment writes after it, may be in ");
+        m.append(core::text(what));
+        m.append(sec);
+        tc::error(atn, core::intern(m));
+    }
+    if elems {
+        var m: u8[>..] = [];
+        m.append(core::text(shrink));
+        m.append("the elements of ");
+        m.append(core::text(expr));
+        m.append(", which the statement reads after it, ");
+        m.append(if elemsrefer { "may refer into " } else { "may be in " });
+        m.append(core::text(what));
+        m.append(sec);
+        tc::error(atn, core::intern(m));
+    }
+    var m: u8[>..] = [];
+    m.append(core::text(shrink));
+    m.append(core::text(expr));
+    m.append(", evaluated earlier in the statement, may still refer into ");
+    m.append(core::text(what));
+    m.append(sec);
+    tc::error(atn, core::intern(m));
+}
+
+fn check_held_shrinks(at: i64, op: i64, root: i64, what: i64, growonly: bool, bound: i64) {
+    tc::held_operands() { h => tc::chs_one(at, op, root, what, growonly, bound, h); };
+}
+
+// Sets `base` and `path` (a symbol, 0 = empty) for a path `x.f.g` of a
+// plain local, and tells whether n is one.
+fn kill_path(n: i64, base: i64&, path: i64&) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            let vd = core::Core::nodes()[n].vdef;
+            if vd < 0 { return false; }
+            if core::Core::vardefs()[vd].is_global || core::Core::vardefs()[vd].is_temp { return false; }
+            let vt = core::Core::vardefs()[vd].ty;
+            if vt >= 0 && bk_is_rs(vt) && (!bk_is_ref(vt) || core::Core::vardefs()[vd].is_var) { return false; }
+            base = vd;
+            path = 0;
+            return true;
+        },
+        Dot d => {
+            if core::Core::nodes()[n].field_idx < 0 { return false; }
+            let ot = core::Core::nodes()[d.obj].expr_type;
+            if ot < 0 { return false; }
+            if bk_is_ref(ot) {
+                var isid = false;
+                match core::Core::nodes()[d.obj].kind {
+                    Ident x => { isid = true; },
+                    _ => {},
+                }
+                if !isid || !tc::kill_path(d.obj, base, path) { return false; }
+            } else if !bk_is_struct(ot) || !tc::kill_path(d.obj, base, path) {
+                return false;
+            }
+            var t: u8[>..] = [];
+            t.append(core::text(path));
+            t.append(".");
+            t.append(core::text(d.name));
+            path = core::intern(t);
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+
+fn note_kill(lval: i64, loc: core::Roots, target: i64, v: core::Val, atn: i64) {
+    if target < 0 { return; }
+    if !tc::holds_plain_ref(target) { return; }
+    let held = tc::contents_of(v);
+    if !core::roots_only_static(held) || held.unknown || !core::roots_exact(loc) { return; }
+    let container = core::roots_root(loc);
+    if container < 0 { return; }
+    if core::Core::vardefs()[container].is_global || tc::is_temp(container) { return; }
+    var base: i64 = -1;
+    var path: i64 = 0;
+    if !tc::kill_path(lval, base, path) { return; }
+    let b = base;
+    let bt = core::Core::vardefs()[b].ty;
+    if bt >= 0 && !bk_is_rs(bt) && b != container { return; }
+    let kills = tc::Tc::st().cur.kills;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(kills) {
+        let k = tc::Tc::kills()[core::at(kills, i)];
+        if !(k.container == container && k.base == b && k.path == path) {
+            core::Core::scratch().push(core::at(kills, i));
+        }
+    }
+    tc::Tc::kills().push(Kill { container: container, base: b, path: path, at: atn });
+    core::Core::scratch().push(tc::Tc::kills().len - 1);
+    tc::Tc::st().cur.kills = core::close(mark);
+}
+
+// The base a kill's container resolves to, for comparison with `base`.
+fn kf_eff_base(b: i64, c: i64) -> i64 {
+    if b == c { return c; }
+    let bt = core::Core::vardefs()[b].ty;
+    let ct = core::Core::vardefs()[c].ty;
+    if bt >= 0 && ct >= 0 && !bk_is_rs(ct) {
+        match core::Core::types()[bt].kind {
+            Ref r => {
+                let sub_t = tc::load_type(r.sub);
+                let ct_t = tc::load_type(ct);
+                if tc::type_eq(sub_t, ct_t) { return c; }
+                return b;
+            },
+            _ => {},
+        }
+    }
+    return b;
+}
+
+// honk0's nested `emptied` of killed_for.
+fn kf_emptied(c: i64, base: i64, arr: i64, since: i64&, ft: i64, path: i64) -> bool {
+    let kills = tc::Tc::st().cur.kills;
+    for i in 0..core::len(kills) {
+        let k = tc::Tc::kills()[core::at(kills, i)];
+        if k.container != c { continue; }
+        var kb: i64 = -1;
+        if k.base >= 0 {
+            let b = k.base;
+            if b == c {
+                kb = c;
+            } else {
+                kb = b;
+                let bt = core::Core::vardefs()[b].ty;
+                let ct = core::Core::vardefs()[c].ty;
+                if bt >= 0 && ct >= 0 && !bk_is_rs(ct) {
+                    match core::Core::types()[bt].kind {
+                        Ref r => {
+                            let lsub = tc::load_type(r.sub);
+                            let lct = tc::load_type(ct);
+                            if tc::type_eq(lsub, lct) { kb = c; }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        if !(kb == c && k.path == 0) && (kb != base || k.path != path) { continue; }
+        if k.at < since { since = k.at; }
+        return true;
+    }
+    if !tc::can_hold_view_into(ft, arr) { return true; }
+    if !bk_is_struct(ft) { return false; }
+    let si = tc::get_struct_inst(ft);
+    let ftypes = core::Core::structinsts()[si].ftypes;
+    let fields = core::Core::structs()[core::Core::structinsts()[si].st].fields;
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad || i >= core::len(ftypes) || core::at(ftypes, i) < 0 { continue; }
+        let subpath = core::concat(core::concat(path, "."), core::text(f.name));
+        if !tc::kf_emptied(c, base, arr, since, core::at(ftypes, i), subpath) { return false; }
+    }
+    return true;
+}
+
+fn killed_for(c: i64, base: i64, t: i64, arr: i64, since: i64&) -> bool {
+    since = tc::USIZE_MAX;
+    if core::len(tc::Tc::st().cur.kills) == 0 { return false; }
+    var eff_base: i64 = -1;
+    if base >= 0 { eff_base = tc::kf_eff_base(base, c); }
+    let r = tc::kf_emptied(c, eff_base, arr, since, t, 0);
+    return r && since != tc::USIZE_MAX;
+}
+
+// The type of the part of its base a kill empties, or -1.
+fn kill_part_type(k: Kill) -> i64 {
+    if k.base < 0 { return -1; }
+    var t = core::Core::vardefs()[k.base].ty;
+    if t < 0 { return -1; }
+    match core::Core::types()[t].kind {
+        Ref r => { t = r.sub; },
+        _ => {},
+    }
+    t = tc::load_type(t);
+    let path = core::text(k.path);
+    var atn: i64 = 0;
+    while atn < path.len {
+        var end = text_find(path, ".", atn + 1);
+        if end < 0 { end = path.len; }
+        let name = path[atn + 1..end];
+        atn = end;
+        if !bk_is_struct(t) { return -1; }
+        let si = tc::get_struct_inst(t);
+        let fields = core::Core::structs()[core::Core::structinsts()[si].st].fields;
+        let ftypes = core::Core::structinsts()[si].ftypes;
+        var ft: i64 = -1;
+        for i in 0..core::len(fields) {
+            let f = core::Core::fields()[core::at(fields, i)];
+            if !f.is_pad && core::text(f.name) == name && i < core::len(ftypes) { ft = core::at(ftypes, i); }
+        }
+        if ft < 0 { return -1; }
+        t = tc::load_type(ft);
+    }
+    return t;
+}
+
+fn cmw_overlaps(t: i64, part_t: i64) -> bool {
+    if t < 0 { return false; }
+    return tc::may_hold_value_of(t, part_t) || tc::may_hold_value_of(part_t, t);
+}
+
+fn call_may_write(spec: i64, argvals: core::List, k: Kill) -> bool {
+    let part_t = tc::kill_part_type(k);
+    if part_t < 0 { return true; }
+    if core::Core::functions()[core::spec_at(spec).sf].is_nested || core::spec_at(spec).is_fun_val { return true; }
+    let fvs = core::spec_at(spec).fn_vals;
+    for i in 0..core::len(fvs) {
+        let fb = core::Core::fnvalbinds()[core::Core::pairs()[core::at(fvs, i)].b];
+        if fb.fv >= 0 { return true; }
+        for j in 0..core::len(fb.set) {
+            if core::Core::functions()[core::at(fb.set, j)].is_nested { return true; }
+        }
+        if fb.named >= 0 && core::Core::functions()[fb.named].is_nested { return true; }
+    }
+    let arg_types = core::spec_at(spec).arg_types;
+    for i in 0..core::len(arg_types) {
+        let pt = core::at(arg_types, i);
+        match core::Core::types()[pt].kind {
+            Fn f => { return true; },
+            _ => {},
+        }
+        var reach = pt;
+        if bk_is_rs(pt) {
+            reach = tc::pointee_of(pt);
+            var mayname = i >= core::len(argvals);
+            if !mayname {
+                let av = core::Core::vals()[core::at(argvals, i)];
+                mayname = core::roots_unknown(av.prov.roots);
+                for ai in 0..core::len(av.prov.roots.alts) {
+                    if mayname { break; }
+                    let a = core::Core::rootalts()[core::at(av.prov.roots.alts, ai)];
+                    if a.root < 0 || tc::may_alias_roots(a.root, a.exact, k.container, true) != Alias.No { mayname = true; }
+                }
+            }
+            if mayname && cmw_overlaps(reach, part_t) { return true; }
+        }
+        let reached = tc::reached_through_refs(reach);
+        for j in 0..core::len(reached) {
+            if cmw_overlaps(core::at(reached, j), part_t) { return true; }
+        }
+    }
+    return false;
+}

@@ -1,0 +1,222 @@
+// generate-fuzzers (demand/fuzzgen.honk): writing the fuzz program. Each
+// namespace with obligations gets a module declaring that namespace, so a
+// claim's text, copied verbatim, resolves its names as it did in place.
+// `spec fn`s with bodies are copied as plain `fn`s: honk0 erases the
+// originals, and the claims call them.
+namespace fuzzgen;
+import syntax.ast;
+import syntax.lexer;
+
+// The index of the first token at offset pos, or -1.
+fn tok_at(a: ast::Ast&, pos: i64) -> i64 {
+    for i in 0..a.toks.len {
+        if a.toks[i].pos == pos && a.toks[i].kind != tok::Kind.Error { return i; }
+    }
+    return -1;
+}
+
+// The source between the parentheses of the parameter list of the proof
+// declared at decl, or "".
+fn params_text(a: ast::Ast&, src: const u8[:], decl: i64) -> const u8[:] {
+    var i = tok_at(a, a.decls[decl].pos);
+    guard i >= 0 else { return ""; }
+    while i < a.toks.len && !(a.toks[i].kind == tok::Kind.Ident && ast::text(a, src, i) == "proof") { i++; }
+    while i < a.toks.len && a.toks[i].kind != tok::Kind.LParen { i++; }
+    guard i < a.toks.len else { return ""; }
+    let open = i;
+    var depth = 0;
+    while i < a.toks.len {
+        let k = a.toks[i].kind;
+        if k == tok::Kind.LParen || k == tok::Kind.LBracket || k == tok::Kind.LCurly { depth++; }
+        if k == tok::Kind.RParen || k == tok::Kind.RBracket || k == tok::Kind.RCurly {
+            depth--;
+            if depth == 0 { return src[a.toks[open].end..a.toks[i].pos]; }
+        }
+        i++;
+    }
+    return "";
+}
+
+fn node_text(a: ast::Ast&, src: const u8[:], n: i64) -> const u8[:] {
+    return src[a.nodes[n].pos..a.nodes[n].end];
+}
+
+fn is_block(a: ast::Ast&, n: i64) -> bool {
+    match a.nodes[n].e {
+        Block b => { return true; },
+        _ => { return false; },
+    }
+}
+
+// The claim's declaration.
+fn claim_fn(a: ast::Ast&, ob: Obligation) -> ast::FnDecl {
+    match a.decls[ob.claim].d {
+        Fn f => { return f.f; },
+        _ => { return abort("an obligation's claim is not a proof"); },
+    }
+}
+
+// Appends the text of a type the generator can name: primitives, named
+// types without arguments, and slices of those. False otherwise.
+fn type_text(a: ast::Ast&, src: const u8[:], ty: i64, out: u8[>..]&) -> bool {
+    match a.types[ty].t {
+        Prim p => { out.append(tok::name(p.kind)); return true; },
+        Named n => {
+            guard n.args.n == 0 else { return false; }
+            for k in 0..n.name.parts {
+                if k > 0 { out.append("::"); }
+                out.append(ast::text(a, src, n.name.tok + 2 * k));
+            }
+            return true;
+        },
+        Refined r => { return type_text(a, src, r.base, out); },
+        _ => { return false; },
+    }
+}
+
+// The declaration of the struct, enum or alias named by type ty, seen
+// from namespace ns, skipping open and bodiless structs; or -1.
+fn type_decl(a: ast::Ast&, src: const u8[:], ns: const u8[:], q: ast::QName) -> i64 {
+    let want = last_name(a, src, q);
+    let qns = if q.parts > 1 { ast::text(a, src, q.tok) } else { ns };
+    for pass in 0..2 {
+        let look = if pass == 0 { qns } else { "" };
+        for m in 0..a.modules.len {
+            if ns_text(a, src, m) == look {
+                let md = a.modules[m];
+                for i in 0..md.decls.n {
+                    let d = ast::at(a, md.decls, i);
+                    match a.decls[d].d {
+                        Struct s => { if !s.open && !s.bodiless && last_name(a, src, s.name) == want { return d; } },
+                        Enum e => { if last_name(a, src, e.name) == want { return d; } },
+                        Alias al => { if last_name(a, src, al.name) == want { return d; } },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+// Appends an expression generating a value of scalar type ty; false if ty
+// is no scalar.
+fn scalar_gen(a: ast::Ast&, ty: i64, out: u8[>..]&) -> bool {
+    match a.types[ty].t {
+        Prim p => {
+            if p.kind == tok::Kind.TVarint { return false; }
+            out.append("fuzzrt::gen_");
+            out.append(tok::name(p.kind));
+            out.append("(r)");
+            return true;
+        },
+        Refined r => { return scalar_gen(a, r.base, out); },
+        _ => { return false; },
+    }
+}
+
+// Appends statements that bind `g<id>` to a generated value of type ty;
+// false if the generator cannot make one. Fresh ids come from next.
+fn gen_value(a: ast::Ast&, src: const u8[:], ns: const u8[:], ty: i64, id: i64, next: i64&, out: u8[>..]&) -> bool {
+    match a.types[ty].t {
+        Prim p => {
+            format(out, f"        let g{id} = ");
+            return scalar_gen(a, ty, out) && emit_semi(out);
+        },
+        Refined r => { return gen_value(a, src, ns, r.base, id, next, out); },
+        Ref rf => { return gen_value(a, src, ns, rf.sub, id, next, out); },
+        Slice s => { return gen_array(a, src, ns, s.elem, false, id, next, out); },
+        Array arr => {
+            if arr.kind == ast::ArrayKind.Grow { return gen_array(a, src, ns, arr.elem, false, id, next, out); }
+            if arr.kind == ast::ArrayKind.GrowShrink { return gen_array(a, src, ns, arr.elem, true, id, next, out); }
+            return false;
+        },
+        Named n => {
+            guard n.args.n == 0 else { return false; }
+            let d = type_decl(a, src, ns, n.name);
+            guard d >= 0 else { return false; }
+            match a.decls[d].d {
+                Struct s => { return gen_struct(a, src, ns, ty, s.fields, id, next, out); },
+                Enum e => { return gen_enum(a, src, ty, e.variants, id, out); },
+                Alias al => { return gen_value(a, src, ns, al.ty, id, next, out); },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+}
+
+fn emit_semi(out: u8[>..]&) -> bool { out.append(";\n"); return true; }
+
+fn gen_array(a: ast::Ast&, src: const u8[:], ns: const u8[:], elem: i64, shrink: bool, id: i64, next: i64&, out: u8[>..]&) -> bool {
+    format(out, f"        var g{id}: ");
+    guard type_text(a, src, elem, out) else { return false; }
+    out.append(if shrink { "[>..<] = [];\n" } else { "[>..] = [];\n" });
+    format(out, f"        for g{id}_i in 0..fuzzrt::length(r) {{\n");
+    match a.types[elem].t {
+        Prim p => {
+            if p.kind == tok::Kind.TU8 {
+                format(out, f"        g{id}.push(fuzzrt::gen_byte(r));\n        }}\n");
+                return true;
+            }
+        },
+        _ => {},
+    }
+    next++;
+    let e = next;
+    guard gen_value(a, src, ns, elem, e, next, out) else { return false; }
+    format(out, f"        g{id}.push(g{e});\n        }}\n");
+    return true;
+}
+
+fn gen_struct(a: ast::Ast&, src: const u8[:], ns: const u8[:], ty: i64, fields: ast::List, id: i64, next: i64&, out: u8[>..]&) -> bool {
+    let first = next + 1;
+    for i in 0..fields.n {
+        let f = a.fields[ast::at(a, fields, i)];
+        if f.mode != ast::FieldMode.Spec && f.mode != ast::FieldMode.Pad {
+            next++;
+            let fid = next;
+            guard gen_value(a, src, ns, f.ty, fid, next, out) else { return false; }
+        }
+    }
+    format(out, f"        let g{id} = ");
+    guard type_text(a, src, ty, out) else { return false; }
+    out.append(" { ");
+    var k = first;
+    for i in 0..fields.n {
+        let f = a.fields[ast::at(a, fields, i)];
+        if f.mode != ast::FieldMode.Spec && f.mode != ast::FieldMode.Pad {
+            format(out, f"{ast::text(a, src, f.name)}: g{k}, ");
+            k++;
+        }
+    }
+    out.append("};\n");
+    return true;
+}
+
+// An enum value: a variant chosen at random, its payload fields scalars.
+fn gen_enum(a: ast::Ast&, src: const u8[:], ty: i64, variants: ast::List, id: i64, out: u8[>..]&) -> bool {
+    guard variants.n > 0 else { return false; }
+    format(out, f"        let g{id}_v = fuzzrt::below(r, {variants.n});\n        let g{id} = ");
+    for i in 0..variants.n {
+        let v = a.variants[ast::at(a, variants, i)];
+        if i + 1 < variants.n { format(out, f"if g{id}_v == {i} {{ "); } else { out.append("{ "); }
+        guard type_text(a, src, ty, out) else { return false; }
+        out.push('.');
+        out.append(ast::text(a, src, v.name));
+        if v.payload {
+            out.append(" { ");
+            for j in 0..v.fields.n {
+                let f = a.fields[ast::at(a, v.fields, j)];
+                out.append(ast::text(a, src, f.name));
+                out.append(": ");
+                guard scalar_gen(a, f.ty, out) else { return false; }
+                out.append(", ");
+            }
+            out.append("}");
+        }
+        out.append(if i + 1 < variants.n { " } else " } else { " }" });
+    }
+    out.append(";\n");
+    return true;
+}

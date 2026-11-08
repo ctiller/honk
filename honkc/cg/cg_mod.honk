@@ -1,0 +1,514 @@
+// Port of honk0 crates/honk0/src/codegen/mod.rs: the entry point
+// (`CodeGen::generate`, `run`) and the small helpers of `impl CodeGen`.
+// `generate` installs the Cg handler, runs codegen and assembles the C text
+// (honkc/cg_assemble.honk) while the state is installed; a CompileError
+// panic of honk0 (`fail`) reports the diagnostic and aborts, which `generate_c` catches.
+// A String result is a Str (cg::str_of); a &str parameter is a
+// `const u8[:]`; a Vec<String> is a List of Strs.
+namespace cg;
+import core.core;
+import core.core_ast;
+import core.core_ast_display;
+import demand.core;
+import .cg;
+import demand.cg;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_diag;
+import core.core_ast_token;
+import core.core_ast_ints;
+import core.core_ast_types;
+import core.core_ast_vec;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import .cg_state;
+
+// A map whose `len()` is needed keeps its count at a key no entry has.
+fn counted_len(tag: i64) -> i64 {
+    let v = core::map_get(tag, -7, -7);
+    return if v < 0 { 0 } else { v };
+}
+
+// Inserts (k1, k2) -> v if absent; false if it was there.
+fn counted_insert(tag: i64, k1: i64, k2: i64, v: i64) -> bool {
+    if core::map_has(tag, k1, k2) { return false; }
+    core::map_set(tag, k1, k2, v);
+    core::map_set(tag, -7, -7, counted_len(tag) + 1);
+    return true;
+}
+
+// CodeGen::new's scalar fields (the pools start empty).
+fn cgscalars_new(library: bool, norfcheck: bool, maxstacks: i64) -> CgScalars {
+    var s = default<CgScalars>();
+    s.library = library;
+    s.norfcheck = norfcheck;
+    s.maxstacks = maxstacks;
+    s.curspec = -1;
+    s.ind = 1;
+    s.stkpending = -1;
+    s.refdspec = -1;
+    s.growu8 = -1;
+    return s;
+}
+
+// CodeGen::generate: runs codegen with the Cg state installed and, still
+// inside the handler, assembles the program's C text (cg_assemble.honk)
+// into c_out, a library's header into header_out and, when want_jit and
+// the program allows it (no threads, no cdefines), the JIT text into
+// jit_out (`jit_made` says whether it did). A closure cannot carry the
+// capability out of the handler, so the assembly is generate's own tail.
+// After an error (`fail`) nothing is assembled: the diagnostics say why.
+fn generate_c(runtime_ext_text: const u8[:], norfcheck: bool, library: bool, maxstacks: i64,
+            filename: const u8[:], cdefines: const u8[:], separate: bool, want_jit: bool,
+            c_out: u8[>..]&, header_out: u8[>..]&, jit_out: u8[>..]&, jit_made: bool&) {
+    let sc = cgscalars_new(library, norfcheck, maxstacks);
+    with Own(State {}, sc) {
+        // honk0's catch_unwind: a failure (`fail`) has reported its diagnostic and
+        // aborts; any other abort is reported here as one.
+        with Abort { effect abort(msg) { report_internal(msg); unwind } } {
+            run(runtime_ext_text);
+            assemble_c(filename, cdefines, separate, c_out);
+            if library { export_header(header_out); }
+            if want_jit && !cg::Cg::st().usesthreads && cdefines.len == 0 {
+                assemble_jit_c(filename, cdefines, jit_out);
+                jit_made = true;
+            }
+        }
+    }
+}
+
+fn sinfo_of(sp: i64) -> SpecInfo { return cg::Cg::sinfos()[sinfo_ix(sp)]; }
+
+fn run(runtime_ext_text: const u8[:]) {
+    let nt = core::Core::types().len;
+    for t in 0..nt {
+        match core::Core::types()[t].kind {
+            Ref r => { if r.pool >= 0 { set_insert(core::TAG_CG_POOLGLOBALS, r.pool); } },
+            _ => {},
+        }
+    }
+    compute_rel_root_max();
+    collect_specs();
+    let nlive = cg::Cg::livespecs().len;
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let fvs = sinfo_of(sp).freevars;
+        for k in 0..core::len(fvs) { set_insert(core::TAG_CG_CAPTUREDVARS, core::at(fvs, k)); }
+    }
+    find_known_root_params();
+    find_split_root_params();
+    if counted_len(core::TAG_CG_FROMIDS) != 0 {
+        cg::Cg::data().append("static GS_TLS int32_t gs_rf;\n");
+    }
+    emit_global_decls();
+    for i in 0..nlive {
+        let sp = cg::Cg::livespecs()[i];
+        let ret = sig_ret(sp);
+        let params = sig_params(sp, false, false);
+        let attrs = fn_attrs(core::spec_at(sp));
+        let cname = sinfo_of(sp).cname;
+        let unused: const u8[:] = if er_capable(sp) { "GS_UNUSED " } else { "" };
+        format(cg::Cg::protos(), f"static {unused}{str_text(attrs)}{str_text(ret)} {str_text(cname)}({str_text(params)});\n");
+    }
+    for i in 0..nlive { emit_spec(cg::Cg::livespecs()[i], false); }
+    emit_global_init();
+    var qi = 0;
+    while qi < cg::Cg::erqueue().len {
+        emit_spec(cg::Cg::erqueue()[qi], true);
+        qi += 1;
+    }
+    var r_idx = 0;
+    while r_idx < cg::Cg::renderqueue().len {
+        emit_render_fn(cg::Cg::renderqueue()[r_idx]);
+        r_idx += 1;
+    }
+    emit_program_init();
+    emit_exports();
+    if !cg::Cg::st().library { emit_main(); }
+    if cg::Cg::st().usesthreads {
+        cg::Cg::trim_predefs(0);
+        cg::Cg::predefs().append("#define GS_NEED_THREADS 1\n");
+    }
+    var gl_def: const u8[:] = "#define GS_GL (&gs_globals_main)\n";
+    if cg::Cg::st().usesthreads { gl_def = "#define GS_GL ((gs_globals_t *)gs_gl)\n"; }
+    cg::Cg::data().append("typedef struct {\n");
+    if cg::Cg::gblock().len == 0 {
+        cg::Cg::data().append("    uint8_t gs_none;\n");
+    } else {
+        for b in cg::Cg::gblock() { cg::Cg::data().push(b); }
+    }
+    format(cg::Cg::data(), f"}} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n{gl_def}");
+    let num_specs = core::Core::fnspecs().len;
+    for sp in 0..num_specs {
+        let sf = core::spec_at(sp).sf;
+        if !core::Core::functions()[sf].is_extern { continue; }
+        let arg_types = core::spec_at(sp).arg_types;
+        let rets = core::spec_at(sp).rets;
+        for k in 0..core::len(arg_types) {
+            let t = core::at(arg_types, k);
+            ct(t, true);
+            match core::Core::types()[t].kind {
+                Ref r => { if !is_resz(r.sub) { ct(r.sub, true); } },
+                _ => {},
+            }
+        }
+        for k in 0..core::len(rets) { ct(core::at(rets, k), true); }
+    }
+    var externs: u8[>..] = [];
+    if cg::Cg::usedexterns().len != 0 || runtime_ext_text.len != 0 {
+        emit_core_types();
+        let u8_ty = core::at(core::Core::sc().int_types, 4);
+        let sl_u8 = core::slice_of(u8_ty, core::line_default());
+        ct(sl_u8, true);
+    }
+    let nue = cg::Cg::usedexterns().len;
+    for i in 0..nue {
+        let sp = cg::Cg::usedexterns()[i];
+        let sf = core::spec_at(sp).sf;
+        let dylib_empty = core::Core::functions()[sf].dylib == 0;
+        let cname = core::Core::functions()[sf].cname;
+        if dylib_empty {
+            var needle: u8[>..] = [];
+            format(needle, f" {core::text(cname)}(");
+            if core::find_from(runtime_ext_text, needle, 0) >= 0 { continue; }
+        }
+        externs.append(str_text(extern_proto(sp)));
+    }
+    let dllibs = dl_libs();
+    if core::len(dllibs) != 0 {
+        externs.append("static const gs_dllib gs_dllibs[] = {\n");
+        for k in 0..core::len(dllibs) {
+            format(externs, f"    {{ {str_text(c_str(str_text(core::at(dllibs, k))))} }},\n");
+        }
+        externs.append("};\nstatic const gs_dlbind gs_dlbinds[] = {\n");
+        var n = 0;
+        for i in 0..nue {
+            let sp = cg::Cg::usedexterns()[i];
+            let sf = core::spec_at(sp).sf;
+            let d = core::Core::functions()[sf].dylib;
+            if d == 0 { continue; }
+            n += 1;
+            if n > cg::Cg::st().dlbinds { abort("codegen: dlbinds"); }
+            var lib_idx = 0;
+            for k in 0..core::len(dllibs) {
+                if str_text(core::at(dllibs, k)) == core::text(d) { lib_idx = k; break; }
+            }
+            let cname = c_str(core::text(core::Core::functions()[sf].cname));
+            let slot = dl_slot(sp);
+            format(externs, f"    {{ {lib_idx}, {str_text(cname)}, (void **)&{str_text(slot)} }},\n");
+        }
+        externs.append("};\n");
+    }
+    format(cg::Cg::head(), "\n/* ---- types ---- */\n#pragma pack(push, 1)\n");
+    for b in cg::Cg::tdecls() { cg::Cg::head().push(b); }
+    for b in cg::Cg::pdata() { cg::Cg::head().push(b); }
+    cg::Cg::head().append("#pragma pack(pop)\n\n/* ---- data ---- */\n");
+    for b in cg::Cg::data() { cg::Cg::head().push(b); }
+    cg::Cg::result().append("\n/* ---- extern prototypes ---- */\n");
+    cg::Cg::result().append(externs);
+    cg::Cg::result().append("\n/* ---- prototypes ---- */\n");
+    for b in cg::Cg::protos() { cg::Cg::result().push(b); }
+    cg::Cg::result().append("\n/* ---- code ---- */\n");
+    for b in cg::Cg::code() { cg::Cg::result().push(b); }
+}
+
+// An abort that is not a `fail`: the diagnostic it stands for, if none was reported.
+fn report_internal(msg: const u8[:]) {
+    if core::Core::diagnostics().len == 0 {
+        var d = core::diag_new(0, 0, 0, core::intern(msg));
+        d.text = d.message;
+        core::report(d);
+    }
+}
+
+// CodeGen::fail: a CompileError panic, here reported and then the end of
+// `generate`.
+fn fail<T = ()>(l: core::Line, msg: const u8[:]) -> T {
+    var s: u8[>..] = [];
+    s.append("codegen: ");
+    s.append(msg);
+    var full: u8[>..] = [];
+    if l.file_idx < core::sources_len() {
+        full.append(core::text(core::source_name(l.file_idx)));
+        format(full, f":{l.line}: ");
+    }
+    full.append(s);
+    var d = core::diag_new(l.file_idx, l.line, l.col, core::intern(full));
+    d.text = d.message;
+    core::report(d);
+    return abort("codegen failed");
+}
+
+// Self::bytes_init(v): the array size and initializer text (a Str).
+fn bytes_init(v: const u8[:]) -> i64, i64 {
+    if v.len <= 4000 { return v.len + 1, c_str(v); }
+    var s: u8[>..] = [];
+    s.push('{');
+    for i in 0..v.len {
+        if i % 24 == 0 { s.append("\n   "); }
+        format(s, f" {v[i]},");
+    }
+    s.append("\n}");
+    return v.len, str_of(s);
+}
+
+// Self::c_str(v): a C string literal for the bytes (a Str).
+fn c_str(v: const u8[:]) -> i64 {
+    var s: u8[>..] = [];
+    s.push('"');
+    let split = v.len > 4000;
+    var piece = 0;
+    for i in 0..v.len {
+        let u = v[i];
+        if u == '"' || u == '\\' {
+            s.push('\\');
+            s.push(u);
+        } else if u >= 32 && u < 127 {
+            s.push(u);
+        } else {
+            s.push('\\');
+            s.push('0' + (u >> 6));
+            s.push('0' + ((u >> 3) & 7));
+            s.push('0' + (u & 7));
+        }
+        if split {
+            var brk = u == '\n';
+            if !brk {
+                piece += 1;
+                brk = piece == 4000;
+            }
+            if brk && i + 1 < v.len {
+                s.append("\"\n    \"");
+                piece = 0;
+            }
+        }
+    }
+    s.push('"');
+    return str_of(s);
+}
+
+// The bytes of a List (a Vec<u8> field of a node) as an array.
+fn bytes_of_list(l: core::List, out: u8[>..]&) {
+    for i in 0..core::len(l) { out.push(core::at(l, i) as u8); }
+}
+
+fn runtime_line(l: core::Line) -> i64 { return l.line; }
+
+// CodeGen::cur_info: the pool index in Cg::sinfos() of the spec being
+// emitted, -1 if none.
+fn cur_info() -> i64 {
+    let cur = cg::Cg::st().curspec;
+    if cur < 0 { return -1; }
+    return sinfo_ix(cur);
+}
+
+fn file_ref(l: core::Line) -> i64 {
+    let have = core::map_get(core::TAG_CG_FILEREFS, l.file_idx, 0);
+    if have >= 0 { return have; }
+    var f: u8[>..] = [];
+    for b in core::text(core::source_name(l.file_idx)) { f.push(if b == '\\' { '/' } else { b }); }
+    let idx = counted_len(core::TAG_CG_FILEREFS);
+    let name = unique(f"gs_file{idx}");
+    format(cg::Cg::data(), f"static const char GS_UNUSED {str_text(name)}[] = {str_text(c_str(f))};\n");
+    counted_insert(core::TAG_CG_FILEREFS, l.file_idx, 0, name);
+    return name;
+}
+
+fn at_caller(l: core::Line) -> bool {
+    let ci = cur_info();
+    return ci >= 0 && cg::Cg::sinfos()[ci].located && core::stdlib_file(l.file_idx);
+}
+
+fn loc_file(l: core::Line) -> i64 {
+    if at_caller(l) { return str_of("gs_at->file"); }
+    return file_ref(l);
+}
+
+fn loc_line(l: core::Line) -> i64 {
+    if at_caller(l) { return str_of("gs_at->line"); }
+    return str_of(f"{runtime_line(l)}");
+}
+
+fn loc_args(l: core::Line) -> i64 {
+    let f = loc_file(l);
+    let ln = loc_line(l);
+    return str_of(f"{str_text(f)}, {str_text(ln)}");
+}
+
+fn caller_loc(l: core::Line) -> i64 {
+    if at_caller(l) { return str_of("gs_at"); }
+    let rline = runtime_line(l);
+    let have = core::map_get(core::TAG_CG_LOCREFS, l.file_idx, rline);
+    if have >= 0 { return str_of(f"&{str_text(have)}"); }
+    let file = file_ref(l);
+    let idx = counted_len(core::TAG_CG_LOCREFS);
+    let name = unique(f"gs_loc{idx}");
+    format(cg::Cg::data(), f"static const gs_loc GS_UNUSED {str_text(name)} = {{ {str_text(file)}, {rline} }};\n");
+    counted_insert(core::TAG_CG_LOCREFS, l.file_idx, rline, name);
+    return str_of(f"&{str_text(name)}");
+}
+
+fn ovf_loc_args(s: core::IntStorage, l: core::Line) -> i64 {
+    if core::is_unsigned(s) { return 0; }
+    let a = loc_args(l);
+    return str_of(f", {str_text(a)}");
+}
+
+fn dl_slot(sp: i64) -> i64 {
+    var pos = -1;
+    for i in 0..cg::Cg::usedexterns().len {
+        if pos < 0 && cg::Cg::usedexterns()[i] == sp { pos = i; }
+    }
+    if pos < 0 { abort("codegen: used extern not found"); }
+    let sf = core::spec_at(sp).sf;
+    if core::Core::functions()[sf].dylib == 0 { abort("codegen: dl_slot without a dylib"); }
+    return str_of(f"gs_dl{pos}_{core::text(core::Core::functions()[sf].cname)}");
+}
+
+fn dl_call(sp: i64) -> i64 {
+    let s = dl_slot(sp);
+    return str_of(f"{str_text(s)}_call");
+}
+
+// The libraries the used extern blocks name, in the order of their first
+// declarations: a List of Strs.
+fn dl_libs() -> core::List {
+    var files: i64[>..] = [];
+    var lines: i64[>..] = [];
+    var dyl: i64[>..] = [];
+    for i in 0..cg::Cg::usedexterns().len {
+        let sp = cg::Cg::usedexterns()[i];
+        let sf = core::spec_at(sp).sf;
+        let d = core::Core::functions()[sf].dylib;
+        if d == 0 { continue; }
+        let l = core::Core::functions()[sf].line;
+        var found = -1;
+        for k in 0..dyl.len { if dyl[k] == d { found = k; } }
+        if found >= 0 {
+            if l.file_idx < files[found] || (l.file_idx == files[found] && l.line < lines[found]) {
+                files[found] = l.file_idx;
+                lines[found] = l.line;
+            }
+        } else {
+            files.push(l.file_idx);
+            lines.push(l.line);
+            dyl.push(d);
+        }
+    }
+    // A stable sort by (file, line).
+    for i in 1..dyl.len {
+        var j = i;
+        while j > 0 && (files[j - 1] > files[j] || (files[j - 1] == files[j] && lines[j - 1] > lines[j])) {
+            let f = files[j]; files[j] = files[j - 1]; files[j - 1] = f;
+            let ln = lines[j]; lines[j] = lines[j - 1]; lines[j - 1] = ln;
+            let dd = dyl[j]; dyl[j] = dyl[j - 1]; dyl[j - 1] = dd;
+            j -= 1;
+        }
+    }
+    let mark = cg::Cg::scratch().len;
+    for k in 0..dyl.len { cg::Cg::scratch().push(str_of(core::text(dyl[k]))); }
+    let first = core::Core::kids().len;
+    for k in mark..cg::Cg::scratch().len { core::Core::kids().push(cg::Cg::scratch()[k]); }
+    let n = cg::Cg::scratch().len - mark;
+    cg::Cg::trim_scratch(mark);
+    return core::List { first: first, n: n };
+}
+
+fn arr_size(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.size < 0 && a.size_expr >= 0 { abort("codegen: array size"); }
+            return a.size;
+        },
+        _ => { return abort("codegen: not an array type"); },
+    }
+}
+
+// The field types (Vec<Option<TypeId>> of each run) of t's layout runs:
+// a struct's one run, an enum's runs per variant, a variant's one run.
+fn run_count(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Struct s => { return 1; },
+        Enum e => {
+            let ei = ei_of(t);
+            return core::len(core::Core::enums()[core::Core::enuminsts()[ei].en].variants);
+        },
+        Variant v => { return 1; },
+        _ => { return 0; },
+    }
+}
+
+fn run_ftypes(t: i64, i: i64) -> core::List {
+    match core::Core::types()[t].kind {
+        Struct s => { return core::Core::structinsts()[si(t)].ftypes; },
+        Enum e => {
+            let ei = ei_of(t);
+            return core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, i));
+        },
+        Variant v => {
+            let ei = ei_var(t);
+            return core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, v.variant));
+        },
+        _ => { return core::empty(); },
+    }
+}
+
+fn any_field<F>(t: i64) -> bool {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fts = run_ftypes(t, r);
+        for k in 0..core::len(fts) {
+            let ft = core::at(fts, k);
+            if ft >= 0 && F(ft) { return true; }
+        }
+    }
+    return false;
+}
+
+fn each_field<F>(t: i64) {
+    let nr = run_count(t);
+    for r in 0..nr {
+        let fts = run_ftypes(t, r);
+        for k in 0..core::len(fts) {
+            let ft = core::at(fts, k);
+            if ft >= 0 { F(ft); }
+        }
+    }
+}
+
+fn is_fix(t: i64) -> bool { return cls(t) == core::SizeClass.Fixed; }
+fn is_resz(t: i64) -> bool { return cls(t) == core::SizeClass.Resizable; }
+fn is_root(t: i64) -> bool { return cls(t) == core::SizeClass.Root; }
+
+fn is_bytes_t(t: i64) -> bool {
+    let c = cls(t);
+    return c == core::SizeClass.Variable || c == core::SizeClass.Resizable;
+}
+
+fn is_large_fixed(t: i64) -> bool { return is_fix(t) && fixed_size(t) > NATIVE_VALUE_LIMIT; }
+
+fn needs_stack(t: i64) -> bool {
+    if is_bytes_t(t) || is_large_fixed(t) { return true; }
+    if !is_root(t) { return false; }
+    return any_field(t) { ft => needs_stack(ft) };
+}
+
+fn is_static_limited(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return a.akind == core::ArrayKind.Limited && is_fix(t); },
+        _ => { return false; },
+    }
+}
+
+fn is_frame_obj(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Struct s => { return core::Core::structinsts()[si(t)].frame_obj; },
+        _ => { return false; },
+    }
+}
+
+fn rz_ct(t: i64) -> i64 {
+    if is_frame_obj(t) { return ct(t, true); }
+    return str_of("gs_rhdr");
+}

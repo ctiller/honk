@@ -1,0 +1,399 @@
+// Places: checking an lvalue (identifier, field, element) into an LVal, the
+// dereference and read-back of its reference slots, and "used before
+// assigned" (honk0 typecheck/exprs_lval.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+fn xv_is_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn xv_is_slice(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Roots r with every alternative's slotread set to `slotread`.
+fn xv_set_slotread(r: core::Roots&, slotread: bool) {
+    for i in 0..core::len(r.alts) {
+        var a = core::roots_alt(r, i);
+        a.slotread = slotread;
+        r.alts = core::set_at(r.alts, i, core::new_alt(a));
+    }
+}
+
+fn xv_lval_ident(n: i64, name: i64, ns: i64) -> LVal {
+    let node = core::Core::nodes()[n];
+    if node.expansion_error != 0 { tc::error(n, node.expansion_error); }
+    let vd = tc::lookup_var(name, ns, n);
+    if vd < 0 {
+        let kind = tc::scope_name_kind(name);
+        if kind >= 0 {
+            tc::error(n, core::intern(f"{core::text(name)} names a {core::text(kind)}, not a variable"));
+        }
+        tc::error(n, core::intern(f"unknown variable: {core::text(name)}"));
+        return lval_default();
+    }
+    if core::Core::vardefs()[vd].is_global { tc::require_assigned(vd, n); }
+    core::Core::nodes()[n].vdef = vd;
+    let vdef = core::Core::vardefs()[vd];
+    let vd_ty = vdef.ty;
+    let is_cq = vd_ty >= 0 && core::Core::types()[vd_ty].cq;
+    var prov = core::prov_default();
+    core::roots_set(prov.roots, vd, true, -1, false);
+    prov.byte_view = vdef.content_byte_view;
+    prov.writable = !vdef.copy_bind && !is_cq;
+    prov.reusable = vdef.reusable;
+    var lv = lval_default();
+    lv.ty = if vdef.narrowed >= 0 { vdef.narrowed } else { vd_ty };
+    lv.var_ = vd;
+    lv.prov = prov;
+    lv.letbound = !vdef.is_var;
+    lv.letname = vdef.name;
+    lv.copyof = if vdef.copy_bind { vd } else { -1 };
+    core::Core::nodes()[n].expr_type = vd_ty;
+    if lv.ty >= 0 {
+        var v = core::val_default();
+        v.ty = tc::load_type(lv.ty);
+        v.prov = if core::is_ref_or_slice(core::Core::types()[lv.ty]) { tc::ref_prov_of(vd) } else { lv.prov };
+        tc::record_val(n, v);
+    }
+    return lv;
+}
+
+fn xv_lval_dot(n: i64, obj: i64, incomplete: bool) -> LVal {
+    if incomplete { tc::incomplete_dot(n); }
+    var lv = lvalue_base(obj, false);
+    let base = lv.ty;
+    deref_lvalue(lv, obj);
+    tc::check_accessor_owner(n, core::Core::nodes()[n].accessor_owner, lv.ty, -1, core::line_default());
+    tc::resolve_member_lvalue(lv, n);
+    if lv.intemp && base >= 0 && lv.ty >= 0 {
+        tc::no_rel_ref_temp_read(obj, base, lv.ty);
+    }
+    core::Core::nodes()[n].expr_type = lv.ty;
+    let cr = container_read(lv);
+    tc::record_val(n, cr);
+    return lv;
+}
+
+fn xv_lval_index(n: i64, obj: i64, idx: i64) -> LVal {
+    var lv = lvalue_base(obj, false);
+    deref_lvalue(lv, obj);
+    slice_provenance(lv, obj);
+    let lv_ty = lv.ty;
+    var elem = -1;
+    match core::Core::types()[lv_ty].kind {
+        Slice s => { elem = s.sub; },
+        Array a => {
+            tc::require_complete(lv_ty, core::Core::nodes()[n].line);
+            elem = a.sub;
+        },
+        _ => {
+            tc::error(n, core::intern(f"cannot index a value of type {core::text(tc::type_str(lv_ty))}"));
+        },
+    }
+    if tc::class_of(elem) != core::SizeClass.Fixed {
+        let k = if xv_is_slice(lv_ty) { "slices" } else { "arrays" };
+        tc::error(n, core::intern(f"{k} of variable-size elements cannot be indexed, only iterated; for random access, keep your own array of references to them (§3.3)"));
+    }
+    if lv.intemp { tc::no_rel_ref_temp_read(obj, lv_ty, elem); }
+    tc::check_int_any(idx);
+    if core::Core::types()[lv_ty].cq { lv.prov.writable = false; }
+    lv.letbound = false;
+    lv.ty = elem;
+    lv.var_ = -1;
+    lv.fromstorage = true;
+    lv.isslot = true;
+    lv.isvarint = core::is_varint_t(core::Core::types()[elem]);
+    core::Core::nodes()[n].expr_type = lv.ty;
+    let cr = container_read(lv);
+    tc::record_val(n, cr);
+    return lv;
+}
+
+fn check_lvalue(n: i64) -> LVal {
+    // An `excl` lend named as a place, as a branch is at a reference
+    // destination, lends it all the same (§9.6); a call judges its own.
+    let excl_line = core::Core::nodes()[n].excl_at;
+    if excl_line.line != 0 {
+        var an_arg = false;
+        let np = tc::Tc::st().cur.nodepath;
+        for i in 0..core::len(np) {
+            let e = tc::Tc::nodepath()[np.first + i];
+            match core::Core::nodes()[e.node].kind {
+                Call c => {
+                    for j in 0..core::len(c.args) {
+                        let a = core::at(c.args, j);
+                        if a == n || tc::lent(a) == n { an_arg = true; }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !an_arg { tc::excl_lend_conflicts(n, excl_line); }
+    }
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let pushed = tc::descend(n);
+    var lv = lval_default();
+    match core::Core::nodes()[n].kind {
+        Ident x => { lv = xv_lval_ident(n, x.name, x.ns); },
+        Dot d => { lv = xv_lval_dot(n, d.obj, d.incomplete); },
+        Index ix => { lv = xv_lval_index(n, ix.obj, ix.idx); },
+        _ => { tc::error(n, core::intern("not an assignable location")); },
+    }
+    if pushed { tc::ascend(n); }
+    tc::Tc::st().curdst = saved_dst;
+    return lv;
+}
+
+fn lvalue_base(n: i64, cmpview: bool) -> LVal {
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    var res = lval_default();
+    var is_place = false;
+    match core::Core::nodes()[n].kind {
+        Ident x => { is_place = true; },
+        Dot x => { is_place = true; },
+        Index x => { is_place = true; },
+        _ => {},
+    }
+    if is_place {
+        res = check_lvalue(n);
+    } else {
+        let v = tc::check_v(n, -1);
+        tc::no_untyped_empty_array(v, n, "an index, slice or field of it");
+        if !cmpview && v.ty >= 0 { no_temporary_literal(n, v.ty); }
+        core::Core::nodes()[n].expr_type = v.ty;
+        var lv = lval_default();
+        lv.ty = v.ty;
+        lv.prov = v.prov;
+        lv.intemp = tc::temp_contents(v, lv.contents);
+        if lv.intemp {
+            let root = core::roots_root(v.prov.roots);
+            core::roots_set(lv.prov.roots, root, true, -1, false);
+        }
+        res = lv;
+    }
+    tc::Tc::st().curdst = saved_dst;
+    return res;
+}
+
+fn no_temporary_literal(n: i64, t: i64) {
+    var lit = false;
+    match core::Core::nodes()[n].kind {
+        ArrayLit a => { lit = true; },
+        _ => {},
+    }
+    if !lit || tc::class_of(t) == core::SizeClass.Fixed { return; }
+    tc::error(n, core::intern(f"an array literal of variable-size elements is a {core::text(tc::type_str(t))}, built only in a construction context (§4.2), never as a temporary for a slice or reference to view; bind it to a variable first"));
+}
+
+fn deref_lvalue(lv: LVal&, at: i64) {
+    let ty = lv.ty;
+    if ty < 0 { return; }
+    var sub = -1;
+    match core::Core::types()[ty].kind {
+        Ref r => { sub = r.sub; },
+        _ => { return; },
+    }
+    if core::is_optional(core::Core::types()[ty]) {
+        tc::error(at, core::intern("optional value must be narrowed (if/guard/assert) before use"));
+    }
+    if lv.var_ >= 0 {
+        require_assigned(lv.var_, at);
+        lv.prov = tc::ref_prov_of(lv.var_);
+    } else if lv.fromstorage {
+        read_back_lval(lv);
+    }
+    lv.ty = sub;
+    lv.prov.reached = tc::load_type(sub);
+    lv.var_ = -1;
+    lv.letbound = false;
+    lv.throughref = true;
+    lv.isslot = false;
+    core::roots_clear_reads(lv.prov.roots);
+    if core::is_varint_t(core::Core::types()[sub]) { lv.isvarint = true; }
+}
+
+// The type global `vd`'s declaration writes, or -1.
+fn xv_declared_global_type(vd: i64) -> i64 {
+    let d = core::Core::vardefs()[vd];
+    for i in 0..core::globals_len() {
+        let g = core::globals_at(i);
+        match core::Core::nodes()[g].kind {
+            VarDecl x => {
+                if core::len(x.names) > 0 && core::at(x.names, 0) == d.name
+                    && core::Core::nodes()[g].line == d.line { return x.ty; }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+fn require_assigned(vd: i64, at: i64) {
+    if core::Core::vardefs()[vd].assigned { return; }
+    if core::map_has(core::TAG_TC_FAILEDGLOBALS, vd, 0) { tc::abandon(); }
+    // A global array's length is fixed by its type (§3.3): reading it is no
+    // use of the value, unless that size is itself still being found.
+    var len_of = false;
+    let len_sym = core::intern("len");
+    for m in 0..core::Core::nodes().len {
+        match core::Core::nodes()[m].kind {
+            Dot d => { if d.obj == at && d.name == len_sym { len_of = true; } },
+            _ => {},
+        }
+    }
+    // A later global's type is the one it declares (§11.1: its `.len` is
+    // "known without running code"). Its size is found once; a read of it
+    // while that is under way is a cycle.
+    if len_of && core::Core::vardefs()[vd].is_global && core::Core::vardefs()[vd].ty < 0 {
+        let t = xv_declared_global_type(vd);
+        if t >= 0 {
+            core::Core::vardefs()[vd].ty = t;
+            match core::Core::types()[t].kind {
+                Array a => {
+                    if a.akind == core::ArrayKind.Fixed { tc::array_size(t); }
+                },
+                _ => {},
+            }
+        }
+    }
+    let ty = core::Core::vardefs()[vd].ty;
+    if len_of && core::Core::vardefs()[vd].is_global && ty >= 0 {
+        match core::Core::types()[ty].kind {
+            Array a => {
+                if a.akind == core::ArrayKind.Fixed {
+                    if a.size >= 0 { return; }
+                    tc::error(at, core::intern(f"cycle among sizes: {core::text(core::Core::vardefs()[vd].name)}.len (§3.3)"));
+                }
+            },
+            _ => {},
+        }
+    }
+    let name = core::text(core::Core::vardefs()[vd].name);
+    if core::Core::vardefs()[vd].is_global {
+        let where_str = core::text(tc::where_line(core::Core::vardefs()[vd].line));
+        tc::error(at, core::intern(f"variable {name} may be used before it is assigned: globals initialize in declaration order, imported files first (§11.1), so {name} has no value until its initializer at {where_str} has run"));
+    }
+    tc::error(at, core::intern(f"variable {name} may be used before it is assigned"));
+}
+
+fn slice_provenance(lv: LVal&, at: i64) {
+    let ty = lv.ty;
+    if ty < 0 { return; }
+    var sub = -1;
+    match core::Core::types()[ty].kind {
+        Slice s => { sub = s.sub; },
+        _ => { return; },
+    }
+    if lv.var_ >= 0 {
+        require_assigned(lv.var_, at);
+        lv.prov = tc::ref_prov_of(lv.var_);
+    } else {
+        if lv.fromstorage {
+            read_back_lval(lv);
+        } else if lv.throughref {
+            lv.prov = tc::slot_view(lv.prov, ty);
+        }
+    }
+    lv.prov.reached = sub;
+    lv.var_ = -1;
+}
+
+fn read_back_lval(lv: LVal&) {
+    let ty = lv.ty;
+    if ty < 0 { return; }
+    if !core::is_ref_or_slice(core::Core::types()[ty]) { return; }
+    let pointee = core::type_sub(core::Core::types()[ty]);
+    let is_u8_p = core::is_u8(core::Core::types()[pointee]);
+    let is_cq = core::Core::types()[ty].cq;
+    var byteview = lv.prov.byte_view;
+    for i in 0..core::len(lv.prov.roots.alts) {
+        let a = core::roots_alt(lv.prov.roots, i);
+        if a.root >= 0 {
+            let v = core::Core::vardefs()[a.root];
+            let held_bv = v.held_holder >= 0 && core::Core::vardefs()[v.held_holder].content_byte_view;
+            if v.content_byte_view || held_bv || (v.is_global && is_cq && is_u8_p) {
+                byteview = true;
+                break;
+            }
+        }
+    }
+    lv.prov.byte_view = byteview;
+    let slotread = lv.isslot && tc::slot_readable(ty);
+    let rb = tc::read_back_root(ty, lv.prov.roots, lv.prov.byte_view, lv.contents, lv.intemp, slotread, true);
+    core::roots_take_alts(lv.prov.roots, rb);
+    xv_set_slotread(lv.prov.roots, slotread);
+    lv.prov.fresh_view = false;
+    lv.prov.reached = -1;
+    lv.intemp = false;
+    // A `const (T[:])&` is read-only as a slot, but the slice it leads to
+    // keeps that slot's writability: `const` is shallow (§9.5).
+    var shallow = false;
+    match core::Core::types()[ty].kind {
+        Ref r => { shallow = xv_is_slice(r.sub) && !core::Core::types()[r.sub].cq; },
+        _ => {},
+    }
+    if shallow {
+        // writability stays
+    } else if lv.isslot {
+        lv.prov.writable = slot_load_writable(ty, lv.prov.writable);
+    } else {
+        lv.prov.writable = lv.prov.writable && !core::Core::types()[ty].cq;
+    }
+}
+
+fn slot_load_writable(t: i64, path: bool) -> bool {
+    let selfrel = core::is_self_rel_ref(core::Core::types()[t]);
+    return !core::Core::types()[t].cq && (path || !selfrel);
+}
+
+fn container_read(lv0: LVal) -> core::Val {
+    var lv = lv0;
+    var v = core::val_default();
+    let ty = lv.ty;
+    if ty < 0 { return v; }
+    if xv_is_slice(ty) {
+        v.slot = lv.prov;
+        v.hasslot = true;
+    }
+    read_back_lval(lv);
+    let loaded = tc::load_type(lv.ty);
+    v.ty = loaded;
+    v.prov = lv.prov;
+    if !core::is_ref_or_slice(core::Core::types()[loaded]) && tc::holds_plain_ref(loaded) {
+        if lv.intemp {
+            v.contents = lv.contents.roots;
+        } else {
+            v.contents = tc::held_at(lv.prov.roots, false);
+            xv_set_slotread(v.contents, lv.isslot);
+        }
+        v.holderset = true;
+        v.holderfrom = if lv.intemp { lv.contents.from_ } else { tc::holder_source(lv.prov.roots) };
+        tc::mark_class_copy(v);
+    }
+    if !core::is_ref_or_slice(core::Core::types()[loaded]) && core::Core::types()[lv.ty].cq {
+        v.prov.writable = false;
+    }
+    v.lvalue = !xv_is_ref(loaded);
+    if core::is_varint_t(core::Core::types()[lv.ty]) {
+        v.isvarint = true;
+        v.prov.writable = false;
+    }
+    return v;
+}

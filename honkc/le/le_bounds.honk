@@ -1,0 +1,191 @@
+// The rows' bounds (honk0 lower_effects/bounds.rs; effects §3.1, §3.5,
+// §3.6): a written row bounds its function, an entry point's row holds only
+// platform effects, `Thread` and `Foreign`, and a default handler, declared
+// only for a platform effect and at most once, performs only `Foreign`.
+// A set of effect names is a set id of le_state.honk.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .le_state;
+import .le_rows;
+import .le_sitewalk;
+
+fn theirs(l: core::Line) -> bool { return !core::stdlib_file(l.file_idx); }
+
+// Whether a row could exceed its bound: some row is written, or some
+// effect is not the prelude's, or some default handler is the program's.
+fn may_exceed() -> bool {
+    for e in 0..core::Core::effects().len {
+        if theirs(core::Core::effects()[e].line) { return true; }
+    }
+    for h in 0..core::Core::handlers().len {
+        if core::Core::handlers()[h].is_default && theirs(core::Core::handlers()[h].line) { return true; }
+    }
+    for f in 0..core::Core::functions().len {
+        if !core::Core::functions()[f].is_extern && (core::Core::functions()[f].has_effect_row || core::Core::functions()[f].is_pub) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn scan_workers(rng: core::List) {
+    for i in 0..rng.n {
+        let s = le::Le::sites()[rng.first + i];
+        if s.kind == SITE_EFFECT && s.e == thread() && starts(s.what, "thread_spawn") {
+            match core::Core::nodes()[s.node].kind {
+                Call c => {
+                    if core::len(c.args) > 0 {
+                        match core::Core::nodes()[core::at(c.args, 0)].kind {
+                            Ident id => {
+                                let r = resolve(-1, id.name, id.ns);
+                                if r.kind == CALLEE_FNS {
+                                    for k in 0..core::len(r.fns) { core::map_set(core::TAG_LE_WORKERS, core::at(r.fns, k), 0, 1); }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// The functions `thread_spawn` and `thread_spawn_contained` start, into
+// the set TAG_LE_WORKERS.
+fn workers() {
+    for f in 0..le::Le::site_ranges().len { scan_workers(le::Le::site_ranges()[f]); }
+    scan_workers(le::Le::st().global_sites);
+}
+
+fn is_worker(f: i64) -> bool { return core::map_has(core::TAG_LE_WORKERS, f, 0); }
+
+// The first site performing an effect outside `bound`, reported.
+fn check_sites(rng: core::List, bound: i64) -> bool {
+    for i in 0..rng.n {
+        let s = le::Le::sites()[rng.first + i];
+        let effs = site_effects(s);
+        var shown = -1;
+        for k in 0..core::len(effs) {
+            if shown < 0 && !set_has(bound, pair_key(core::at(effs, k))) { shown = pair_val(core::at(effs, k)); }
+        }
+        if shown >= 0 {
+            let line = core::Core::nodes()[s.node].line;
+            let end = core::Core::nodes()[s.node].end;
+            report_span(line, end, core::intern(f"unhandled capability {core::text(shown)} in call to {core::text(s.what)}"));
+            return true;
+        }
+    }
+    return false;
+}
+
+// A set holding the defaulted effects (rows.defaulted) and `extra` names.
+fn add_defaulted(set: i64) {
+    var e = core::map_scan(core::TAG_LE_DEFAULTED, 0);
+    while e >= 0 {
+        set_insert(set, core::Core::entries()[e].k1);
+        e = core::map_scan(core::TAG_LE_DEFAULTED, e + 1);
+    }
+}
+
+// Checks every bounded row; true if one is exceeded.
+fn check_bounds() -> bool {
+    let entry_bound = new_set();
+    let names = [core::intern("Stdio"), core::intern("Fs"), core::intern("Env"), core::intern("Process"), core::intern("Clock"), core::intern("Random")];
+    for i in 0..6 { if is_platform(names[i]) { set_insert(entry_bound, names[i]); } }
+    set_insert(entry_bound, foreign());
+    set_insert(entry_bound, thread());
+    add_defaulted(entry_bound);
+    workers();
+    let main = main_function();
+    let n = le::Le::site_ranges().len;
+    for f in 0..n {
+        let sf = core::Core::functions()[f];
+        if sf.is_extern || sf.body < 0 || (sf.broken && sf.broken_sig) { continue; }
+        let entry = f == main || is_worker(f) || sf.is_export;
+        var written = -1;
+        var wlist = core::empty();
+        if sf.has_effect_row || sf.is_pub {
+            written = new_set();
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(sf.effects) {
+                let e = core::Core::effectrefs()[core::at(sf.effects, i)];
+                let q = effect_qname(e.name, e.ns);
+                set_insert(written, q);
+                core::Core::scratch().push(q);
+            }
+            wlist = core::close(mark);
+        }
+        if entry && written >= 0 {
+            var extra = -1;
+            for i in 0..core::len(wlist) {
+                let e = core::at(wlist, i);
+                if !set_has(entry_bound, e) && (extra < 0 || sym_lt(e, extra)) { extra = e; }
+            }
+            if extra >= 0 {
+                report_span(sf.name_at, sf.name_at, core::intern(f"entry point {core::text(sf.name)} leaves {core::text(extra)} unhandled, and only capabilities with defaults, Thread and Foreign reach an entry point"));
+                return true;
+            }
+        }
+        if entry && written >= 0 && entry_defaults_unnamed(f, written) { return true; }
+        if written >= 0 {
+            core::map_set(core::TAG_LE_BOUND, f, 0, written);
+        } else if entry {
+            core::map_set(core::TAG_LE_BOUND, f, 0, entry_bound);
+        }
+    }
+    if check_sites(le::Le::st().global_sites, entry_bound) { return true; }
+    for f in 0..n {
+        let b = core::map_get(core::TAG_LE_BOUND, f, 0);
+        if b >= 0 && check_sites(le::Le::site_ranges()[f], b) { return true; }
+    }
+    let foreign_set = new_set();
+    set_insert(foreign_set, foreign());
+    set_insert(foreign_set, thread());
+    add_defaulted(foreign_set);
+    for h in 0..core::Core::handlers().len {
+        let l = core::Core::handlers()[h].line;
+        if !core::Core::handlers()[h].is_default || core::stdlib_file(l.file_idx) { continue; }
+        let ms = core::Core::handlers()[h].members;
+        let start = le::Le::sites().len;
+        for i in 0..core::len(ms) { member_sites(core::Core::hmembers()[core::at(ms, i)]); }
+        if check_sites(core::List { first: start, n: le::Le::sites().len - start }, foreign_set) { return true; }
+    }
+    return false;
+}
+
+// An entry point's row names what the defaults it installs use (effects
+// §3.6): `Log`'s default printing needs `Stdio`, and the platform defaults
+// need `Foreign`.
+fn entry_defaults_unnamed(f: i64, written: i64) -> bool {
+    let used = row_of(core::one(f));
+    for h in 0..core::Core::handlers().len {
+        if !core::Core::handlers()[h].is_default { continue; }
+        let e = effect_qname(core::Core::handlers()[h].effect_name, 0);
+        if !row_has(used, e) || !set_has(written, e) { continue; }
+        let ms = core::Core::handlers()[h].members;
+        for i in 0..core::len(ms) {
+            let m = core::Core::hmembers()[core::at(ms, i)];
+            let rng = member_sites(m);
+            var d = -1;
+            for si in 0..rng.n {
+                let effs = site_effects(le::Le::sites()[rng.first + si]);
+                for k in 0..core::len(effs) {
+                    let x = pair_key(core::at(effs, k));
+                    if d < 0 && x != e && !set_has(written, x) { d = x; }
+                }
+            }
+            if d >= 0 {
+                let sf = core::Core::functions()[f];
+                report_span(sf.name_at, sf.name_at, core::intern(f"entry point {core::text(sf.name)} installs the default of {core::text(e)}::{core::text(m.name)}, which uses {core::text(d)}, and its row does not name {core::text(d)}"));
+                return true;
+            }
+        }
+    }
+    return false;
+}

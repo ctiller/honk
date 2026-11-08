@@ -1,0 +1,588 @@
+// Loops: the passes that settle a loop's flow, loop, while and for, and the
+// scope lookups break and continue use (honk0 typecheck/flow_loops.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import .tc;
+import core.core_ast_token;
+import core.core_ast_ints;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+// Node.iter_kind holds an IterKind's order.
+let IK_RANGE: i64 = 0;
+let IK_COUNT: i64 = 1;
+let IK_ARRAY: i64 = 2;
+let IK_SLICE: i64 = 3;
+
+// BodyState.looppasses is a List of LoopPass records, each kept as seven
+// ids (scopeidx, firstbase, eventbase, settled, changed, sawunbound,
+// deferred): the list is immutable, so a push or pop makes a new one.
+fn looppass_count() -> i64 { return core::len(tc::Tc::st().cur.looppasses) / 7; }
+
+fn looppass_get(i: i64) -> LoopPass {
+    let l = tc::Tc::st().cur.looppasses;
+    let b = i * 7;
+    return LoopPass {
+        scopeidx: core::at(l, b), firstbase: core::at(l, b + 1), eventbase: core::at(l, b + 2),
+        settled: core::at(l, b + 3) != 0, changed: core::at(l, b + 4) != 0,
+        sawunbound: core::at(l, b + 5) != 0, deferred: core::at(l, b + 6) != 0,
+    };
+}
+
+fn lp_flag(b: bool) -> i64 { return if b { 1 } else { 0 }; }
+
+fn looppass_push(lp: LoopPass) {
+    let l = tc::Tc::st().cur.looppasses;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(l) { core::Core::scratch().push(core::at(l, i)); }
+    core::Core::scratch().push(lp.scopeidx);
+    core::Core::scratch().push(lp.firstbase);
+    core::Core::scratch().push(lp.eventbase);
+    core::Core::scratch().push(lp_flag(lp.settled));
+    core::Core::scratch().push(lp_flag(lp.changed));
+    core::Core::scratch().push(lp_flag(lp.sawunbound));
+    core::Core::scratch().push(lp_flag(lp.deferred));
+    tc::Tc::st().cur.looppasses = core::close(mark);
+}
+
+fn looppass_set(i: i64, lp: LoopPass) {
+    let l = tc::Tc::st().cur.looppasses;
+    let mark = core::Core::scratch().len;
+    for j in 0..core::len(l) { core::Core::scratch().push(core::at(l, j)); }
+    let b = i * 7;
+    core::Core::scratch()[mark + b] = lp.scopeidx;
+    core::Core::scratch()[mark + b + 1] = lp.firstbase;
+    core::Core::scratch()[mark + b + 2] = lp.eventbase;
+    core::Core::scratch()[mark + b + 3] = lp_flag(lp.settled);
+    core::Core::scratch()[mark + b + 4] = lp_flag(lp.changed);
+    core::Core::scratch()[mark + b + 5] = lp_flag(lp.sawunbound);
+    core::Core::scratch()[mark + b + 6] = lp_flag(lp.deferred);
+    tc::Tc::st().cur.looppasses = core::close(mark);
+}
+
+// The first n ids of list l, as a new list.
+fn lp_take(l: core::List, n: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    for j in 0..n { core::Core::scratch().push(core::at(l, j)); }
+    return core::close(mark);
+}
+
+fn looppass_pop() -> LoopPass {
+    let n = looppass_count();
+    let lp = looppass_get(n - 1);
+    tc::Tc::st().cur.looppasses = lp_take(tc::Tc::st().cur.looppasses, (n - 1) * 7);
+    return lp;
+}
+
+fn lp_is_kind_loop_or_early(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        LoopExpr l => { return true; },
+        EarlyBlock e => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn check_loop_body(body: i64) {
+    tc::Tc::blockpos().push(BlockPos { block_: body, idx: 0, scopeidx: tc::Tc::scopes().len - 1 });
+    check_stmts(body);
+    var tail = -1;
+    match core::Core::nodes()[body].kind {
+        Block b => { tail = b.tail; },
+        _ => {}
+    }
+    if tail >= 0 { check_stmt_expr(tail); }
+    tc::Tc::trim_blockpos(tc::Tc::blockpos().len - 1);
+}
+
+// Checks a loop's body (the block F) until its flow settles; the last
+// pass's loop scope.
+fn check_loop_passes<F>(x: i64, head: FlowState&) -> Scope {
+    let entry = head;
+    let firstbase = tc::Tc::storeevents().len;
+    let warnbase = core::len(tc::Tc::st().cur.pendingwarnings);
+    var settled = false;
+    var passes = 0;
+    loop {
+        if passes >= 16 {
+            error(x, "this loop's checking does not settle (internal limit of 16 passes)");
+        }
+        passes++;
+        restore_flow(head);
+        tc::Tc::st().cur.pendingwarnings = lp_take(tc::Tc::st().cur.pendingwarnings, warnbase);
+        looppass_push(LoopPass {
+            scopeidx: tc::Tc::scopes().len, firstbase: firstbase, eventbase: tc::Tc::storeevents().len,
+            settled: settled, changed: false, sawunbound: false, deferred: false,
+        });
+        push_scope(ScopeKind.Loop, x);
+        F();
+        if tc::Tc::st().reachable {
+            let saved = save_flow();
+            let last_idx = tc::Tc::scopes().len - 1;
+            var joined = saved;
+            if tc::Tc::scopes()[last_idx].backedges {
+                joined = join_flow(tc::Tc::scopes()[last_idx].backedge, saved);
+            }
+            tc::Tc::scopes()[last_idx].backedge = joined;
+            tc::Tc::scopes()[last_idx].backedges = true;
+        }
+        let sc = tc::Tc::scopes()[tc::Tc::scopes().len - 1];
+        pop_scope();
+        let lp = looppass_pop();
+        var next = entry;
+        if sc.backedges { next = join_flow(entry, sc.backedge); }
+        // A first pass that stored into a slice or excl parameter's
+        // storage runs once more: the next iteration may read it back,
+        // and that storage is live until the function returns (§5.1).
+        let stored = passes == 1 && stored_behind_view_or_excl_param(lp.eventbase);
+        let changed = lp.changed || !same_flow(next, head) || stored;
+        head = next;
+        if changed { continue; }
+        if settled || !(lp.sawunbound || lp.deferred) {
+            restore_flow(head);
+            if !warnings_held() { flush_warnings(); }
+            return sc;
+        }
+        settled = true;
+    }
+}
+
+fn check_loop(x: i64, expected: i64, wantvalue: bool) -> core::Val {
+    var head = save_flow();
+    let onpath = tc::Tc::st().argpath == x;
+    let onjoin = tc::Tc::st().joinpath == x;
+    var body = -1;
+    match core::Core::nodes()[x].kind {
+        LoopExpr l => { body = l.body; },
+        _ => {}
+    }
+    let sc = check_loop_passes(x, head) {
+        core::Core::nodes()[x].breaks = core::empty();
+        if wantvalue {
+            let si = tc::Tc::scopes().len - 1;
+            tc::Tc::scopes()[si].breakexpected = expected;
+            tc::Tc::scopes()[si].breakdest = tc::Tc::st().curdst;
+            tc::Tc::scopes()[si].onargpath = onpath;
+            tc::Tc::scopes()[si].onjoinpath = onjoin;
+            tc::Tc::scopes()[si].inreturn = tc::Tc::st().inreturn;
+        }
+        check_loop_body(body);
+    };
+    join_break_flow(sc, false);
+    tc::Tc::st().reachable = sc.hasbreak;
+    if !wantvalue || sc.breaktype < 0 { return void_val(); }
+    let curdepth = cur_depth();
+    check_branch_root(sc.breakvalue, curdepth, x, "loop");
+    if onjoin { return sc.breakvalue; }
+    return temp_copy(sc.breakvalue);
+}
+
+fn check_while(x: i64) {
+    var cond = -1;
+    var body = -1;
+    match core::Core::nodes()[x].kind {
+        While w => { cond = w.cond; body = w.body; },
+        _ => {}
+    }
+    var head = save_flow();
+    var exit = head;
+    let sc = check_loop_passes(x, head) {
+        check_cond(cond);
+        exit = save_flow();
+        narrow_cond(cond, true);
+        check_loop_body(body);
+    };
+    restore_flow(exit);
+    join_break_flow(sc, true);
+}
+
+fn pastend(end: i64, vartype: i64) -> bool {
+    var intstorage = core::IntStorage.I64;
+    match core::Core::types()[vartype].kind {
+        PrimInt p => { intstorage = p.v; },
+        _ => { return false; }
+    }
+    if core::int_bits(intstorage) >= 64 { return false; }
+    var named = false;
+    const_expr_names(end, 0) { nn, w => { named = true; } };
+    var c = core::val_default();
+    var literal = false;
+    // `visiting`: a set of its own, a fresh epoch of TAG_TC_PASTEND_VISIT
+    let epoch = core::map_get(core::TAG_TC_PASTEND_EPOCH, 0, 0) + 1;
+    core::map_set(core::TAG_TC_PASTEND_EPOCH, 0, 0, epoch);
+    if named { return false; }
+    if !const_int_value(end, c, literal, epoch, -1) { return false; }
+    let lo, hi = core::int_range(intstorage);
+    return literal && !c.uns && c.ival == hi + 1;
+}
+
+// A for loop's written binder or index type: checked, or -1.
+fn for_check_written(x: i64, te: i64, what: const u8[:], line: core::Line) -> i64 {
+    if te < 0 { return -1; }
+    let t = subst(te);
+    validate_type(t, line, ValidPos.Local);
+    if !is_int_t(t) {
+        let ts = core::text(type_str(t));
+        var m: u8[>..] = [];
+        format(m, f"a for loop's {what} takes an integer type, not {ts}");
+        error(x, m);
+    }
+    return t;
+}
+
+fn lp_is_slice(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn lp_is_array(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn lp_is_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; }
+    }
+}
+
+// The index array an index type bounds, or -1.
+fn lp_index_arr(t: i64) -> i64 {
+    if t < 0 { return -1; }
+    let ix = core::Core::types()[t].ix;
+    if ix < 0 { return -1; }
+    return core::Core::typeindexes()[ix].arr;
+}
+
+// roots with each alternative's slotread set to sr, as new records.
+fn lp_slotread(r: core::Roots, sr: bool) -> core::Roots {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(r.alts) {
+        var a = core::Core::rootalts()[core::at(r.alts, i)];
+        a.slotread = sr;
+        core::Core::rootalts().push(a);
+        core::Core::scratch().push(core::Core::rootalts().len - 1);
+    }
+    return core::Roots { alts: core::close(mark), unknown: r.unknown };
+}
+
+fn check_for(x: i64) {
+    let saved_inreturn = tc::Tc::st().inreturn;
+    tc::Tc::st().inreturn = false;
+    var by_ref = false;
+    var var_ = 0;
+    var idx_var = 0;
+    var var_type = -1;
+    var idx_type = -1;
+    var iter = -1;
+    var body = -1;
+    match core::Core::nodes()[x].kind {
+        ForLoop f => {
+            by_ref = f.by_ref; var_ = f.var_; idx_var = f.idx_var; var_type = f.var_type;
+            idx_type = f.idx_type; iter = f.iter; body = f.body;
+        },
+        _ => {}
+    }
+    let line = core::Core::nodes()[x].line;
+    let vartype = for_check_written(x, var_type, "binder", line);
+    let idxtype = for_check_written(x, idx_type, "index binder", line);
+
+    var bindtype = -1;
+    var elemtype = -1;
+    var iterprov = core::prov_default();
+    var contents = readback_default();
+    var intemp = false;
+    let i64_ty = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+
+    var is_range = false;
+    match core::Core::nodes()[iter].kind {
+        RangeExpr r => { is_range = true; },
+        _ => {}
+    }
+    if is_range {
+        core::Core::nodes()[x].iter_kind = IK_RANGE;
+        if by_ref { error(x, "cannot iterate an integer range by reference"); }
+        var r_lo = -1;
+        var r_hi = -1;
+        match core::Core::nodes()[iter].kind {
+            RangeExpr r => { r_lo = r.lo; r_hi = r.hi; },
+            _ => {}
+        }
+        if vartype >= 0 {
+            check_value(r_lo, vartype, true, false, false);
+            if pastend(r_hi, vartype) {
+                check_int_any(r_hi);
+                core::Core::nodes()[iter].expr_type = i64_ty;
+                core::Core::nodes()[r_hi].expr_type = i64_ty;
+            } else {
+                check_value(r_hi, vartype, true, false, false);
+                core::Core::nodes()[iter].expr_type = vartype;
+            }
+            core::Core::nodes()[iter].kind = core::NodeKind.RangeExpr { lo: r_lo, hi: r_hi };
+            bindtype = vartype;
+        } else {
+            var lo = check_int_any(r_lo);
+            var hi = check_int_any(r_hi);
+            let lot = core::Core::nodes()[r_lo].expr_type;
+            let hit = core::Core::nodes()[r_hi].expr_type;
+            var arr = -1;
+            if lot >= 0 && hit >= 0 && core::type_is_index_t(core::Core::types()[lot])
+                && core::type_is_index_t(core::Core::types()[hit])
+                && lp_index_arr(lot) == lp_index_arr(hit) {
+                arr = lp_index_arr(lot);
+            }
+            let ct = unify_numeric(iter, core::TType.DotDot, lo, hi, lo.ty, hi.ty, false);
+            if ct >= 0 {
+                retype_operands(r_lo, r_hi, lo, hi, ct);
+                core::Core::nodes()[iter].expr_type = ct;
+                bindtype = ct;
+                if arr >= 0 && is_int_t(ct) {
+                    match core::Core::types()[ct].kind {
+                        PrimInt p => {
+                            if core::is_unsigned(p.v) { bindtype = core::index_type_of(p.v, arr, false, line); }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            core::Core::nodes()[iter].kind = core::NodeKind.RangeExpr { lo: r_lo, hi: r_hi };
+        }
+    } else {
+        let iv = check_v(iter, -1);
+        no_untyped_empty_array(iv, iter, "a for loop");
+        if iv.ty >= 0 { no_temporary_literal(iter, iv.ty); }
+        core::Core::nodes()[iter].expr_type = iv.ty;
+        var t = iv.ty;
+        iterprov = iv.prov;
+        intemp = temp_contents(iv, contents);
+        match core::Core::types()[t].kind {
+            Ref rf => {
+                if !rf.optional {
+                    t = rf.sub;
+                    core::roots_clear_reads(iterprov.roots);
+                    if lp_is_slice(t) { iterprov = slot_view(iv.prov, t); }
+                }
+            },
+            _ => {}
+        }
+        t = load_type(t);
+        require_complete(t, line);
+        if is_int_t(t) {
+            core::Core::nodes()[x].iter_kind = IK_COUNT;
+            if by_ref { error(x, "cannot iterate an integer count by reference"); }
+            var nv = decay_ref(iv);
+            core::Core::nodes()[iter].expr_type = nv.ty;
+            var is = core::IntStorage.I64;
+            match core::Core::types()[t].kind {
+                PrimInt p => { is = p.v; },
+                _ => {}
+            }
+            let arr_id = lp_index_arr(t);
+            if arr_id >= 0 { bindtype = core::index_type_of(is, arr_id, false, line); } else { bindtype = t; }
+            if vartype >= 0 {
+                if !pastend(iter, vartype) {
+                    must_fit(nv, iter, vartype);
+                    if nv.litint { retype_branches(iter, vartype); }
+                    core::Core::nodes()[iter].expr_type = vartype;
+                }
+                bindtype = vartype;
+            }
+        } else if lp_is_array(t) || lp_is_slice(t) {
+            if vartype >= 0 {
+                error(x, "an array's element binds at its element type; a type on a for loop's binder is for an integer range or count");
+            }
+            var elem = -1;
+            match core::Core::types()[t].kind {
+                Array a => { elem = a.sub; },
+                Slice s => { elem = s.sub; },
+                _ => {}
+            }
+            elemtype = elem;
+            if intemp { no_rel_ref_temp_read(iter, t, elem); }
+            core::Core::nodes()[x].iter_kind = if lp_is_array(t) { IK_ARRAY } else { IK_SLICE };
+            if by_ref && class_of(elem) != core::SizeClass.Fixed {
+                warn(x, "redundant &: elements of this type bind by reference without it (§4.1)");
+            }
+            by_ref = by_ref || class_of(elem) != core::SizeClass.Fixed;
+            if by_ref && !lp_is_ref(elem) {
+                bindtype = core::ref_to(elem, line, false);
+            } else {
+                if has_rel_ref_t(elem, false) && !lp_is_ref(elem) {
+                    error(x, "elements containing relative references require the &x binding form (copies are not supported)");
+                }
+                bindtype = load_type(elem);
+            }
+        } else {
+            let ts = core::text(type_str(t));
+            var m: u8[>..] = [];
+            format(m, f"cannot iterate a value of type {ts}");
+            error(x, m);
+        }
+
+        let iterkind = core::Core::nodes()[x].iter_kind;
+        if idxtype >= 0 && (iterkind == IK_ARRAY || iterkind == IK_SLICE) {
+            var len: i64 = 1 << 48;
+            var fixed_len = false;
+            var ls_set = false;
+            var ls = core::IntStorage.I64;
+            match core::Core::types()[t].kind {
+                Array a => {
+                    if a.akind == core::ArrayKind.Fixed || (a.akind == core::ArrayKind.Limited && a.size_expr >= 0) {
+                        fixed_len = true;
+                    } else if a.has_len && a.len_storage != core::IntStorage.Varint {
+                        ls_set = true;
+                        ls = a.len_storage;
+                    }
+                },
+                _ => {}
+            }
+            if fixed_len {
+                len = array_size(t);
+            } else if ls_set {
+                // A declared length type bounds the count (§13.2).
+                let llo, lhi = core::int_range(ls);
+                let lim = if lhi == 9223372036854775807 { lhi } else { lhi + 1 };
+                if lim < len { len = lim; }
+            }
+            var it_is = core::IntStorage.I64;
+            match core::Core::types()[idxtype].kind {
+                PrimInt p => { it_is = p.v; },
+                _ => {}
+            }
+            if len > 0 && !core::fits_int_storage(len - 1, false, it_is) {
+                var m: u8[>..] = [];
+                let ts = core::text(type_str(t));
+                let idx_ts = core::text(type_str(idxtype));
+                if len == (1 << 48) {
+                    format(m, f"an index into {ts} can reach 2^48 - 1, which {idx_ts} does not hold; bind the index as an i64 and convert it with `as` (§6.5)");
+                } else {
+                    format(m, f"an index into {ts} can reach {len - 1}, which {idx_ts} does not hold; bind the index as an i64 and convert it with `as` (§6.5)");
+                }
+                error(x, m);
+            }
+        }
+    }
+    let iterkind = core::Core::nodes()[x].iter_kind;
+    if idxtype >= 0 && iterkind != IK_ARRAY && iterkind != IK_SLICE {
+        error(x, "the index of a range or count counts its iterations as an i64; a type on the loop's binder gives the values their type");
+    }
+
+    let readback = is_ref_or_slice(bindtype) && elemtype >= 0 && (!by_ref || lp_is_ref(elemtype));
+    if readback {
+        iterprov.writable = slot_load_writable(elemtype, iterprov.writable);
+    }
+    let seqprov = iterprov;
+    var head = save_flow();
+    let sc = check_loop_passes(x, head) {
+        if readback {
+            let slotread = slot_readable(elemtype);
+            let rb = read_back_root(elemtype, seqprov.roots, seqprov.byte_view, contents, intemp, slotread, true);
+            core::roots_take_alts(iterprov.roots, rb);
+            iterprov.roots = lp_slotread(iterprov.roots, slotread);
+        }
+        let prev_vdef = core::Core::nodes()[x].vdef;
+        let vd = new_var(var_, bindtype, line, false, prev_vdef);
+        core::Core::vardefs()[vd].assigned = true;
+        core::Core::vardefs()[vd].maybe_assigned = true;
+        core::Core::vardefs()[vd].copy_bind = (core::Core::nodes()[x].iter_kind == IK_ARRAY
+            || core::Core::nodes()[x].iter_kind == IK_SLICE) && !by_ref;
+        if !is_ref_or_slice(bindtype) && holds_plain_ref(bindtype) {
+            var held = if intemp { contents.roots } else { held_at(iterprov.roots, true) };
+            if !intemp { held = lp_slotread(held, true); }
+            let saved_fitnode = tc::Tc::st().fitnode;
+            tc::Tc::st().fitnode = x;
+            let src = if intemp { contents.from_ } else { holder_source(iterprov.roots) };
+            record_store(vd, held, iterprov.byte_view, -1, src, -1, false, false, false);
+            tc::Tc::st().fitnode = saved_fitnode;
+        }
+        if is_ref_or_slice(bindtype) { bind_prov(vd, iterprov); }
+        core::Core::nodes()[x].vdef = vd;
+        if idx_var != 0 {
+            let idx_ty = if idxtype >= 0 { idxtype } else { i64_ty };
+            let prev_idxdef = core::Core::nodes()[x].idx_def;
+            let idx = new_var(idx_var, idx_ty, line, false, prev_idxdef);
+            core::Core::vardefs()[idx].assigned = true;
+            core::Core::vardefs()[idx].maybe_assigned = true;
+            core::Core::nodes()[x].idx_def = idx;
+        }
+        check_loop_body(body);
+    };
+    join_break_flow(sc, true);
+    tc::Tc::st().inreturn = saved_inreturn;
+}
+
+fn real_frame_index() -> i64 {
+    var i = tc::Tc::frames().len - 1;
+    while i >= 0 {
+        if !tc::Tc::frames()[i].isfunval { return i; }
+        i--;
+    }
+    return 0;
+}
+
+// The innermost scope a break (or continue) targets; -1 none, -2 across a
+// const for expansion, -3 leaving a defer body.
+fn find_break_scope_raw(forcontinue: bool) -> i64 {
+    var scopebase = 0;
+    if tc::Tc::frames().len > 0 { scopebase = tc::Tc::frames()[tc::Tc::frames().len - 1].scopebase; }
+    var i = tc::Tc::scopes().len - 1;
+    while i >= scopebase {
+        let k = tc::Tc::scopes()[i].kind;
+        if k == ScopeKind.Loop { return i; }
+        if !forcontinue && k == ScopeKind.Block { return i; }
+        if k == ScopeKind.Fn { break; }
+        if k == ScopeKind.Expansion { return -2; }
+        if k == ScopeKind.Defer { return -3; }
+        i--;
+    }
+    return -1;
+}
+
+// find_break_scope: the scope, or -1.
+fn find_break_scope(forcontinue: bool) -> i64 {
+    let raw = find_break_scope_raw(forcontinue);
+    return if raw >= 0 { raw } else { -1 };
+}
+
+fn jump_leaves_defer(at: i64, what: const u8[:]) {
+    var m: u8[>..] = [];
+    format(m, f"{what} cannot leave a defer body (§6.6)");
+    error(at, m);
+}
+
+fn stored_behind_view_or_excl_param(base: i64) -> bool {
+    let spec = cur_real_frame().spec_;
+    if spec < 0 { return false; }
+    let mark = tc::Tc::scratch().len;
+    let ps = core::spec_at(spec).params;
+    for i in 0..core::len(ps) {
+        let p = core::at(ps, i);
+        let pt = core::Core::vardefs()[p].ty;
+        if pt >= 0 && (lp_is_slice(pt) || core::Core::types()[pt].excl_) {
+            let r = ref_root_of(p);
+            if r >= 0 { tc::Tc::scratch().push(r); }
+        }
+    }
+    var found = false;
+    let start = if base < tc::Tc::storeevents().len { base } else { tc::Tc::storeevents().len };
+    var e = start;
+    while e < tc::Tc::storeevents().len && !found {
+        let c = tc::Tc::storeevents()[e].container;
+        if c >= 0 {
+            for j in mark..tc::Tc::scratch().len {
+                if tc::Tc::scratch()[j] == c { found = true; }
+            }
+        }
+        e++;
+    }
+    tc::Tc::trim_scratch(mark);
+    return found;
+}

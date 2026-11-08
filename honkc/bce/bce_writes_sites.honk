@@ -1,0 +1,211 @@
+// Port of honk0 crates/honk0/src/bce/writes_steps.rs, first half: length
+// trackability, call interfaces, bound lengths and the call-site facts.
+//
+// Sites.c is a run of values (not ids) in core::Core::kids(), written in
+// place: only the Sites entry that owns it reaches it. Iface.bases is a List
+// of Pair ids {a: is_len (0/1), b: parameter index}.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_types;
+import .bce_sets;
+import .bce_state;
+
+fn is_non_fixed(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    match core::Core::types()[ty].kind {
+        Array a => { return a.akind != core::ArrayKind.Fixed; },
+        _ => { return false; },
+    }
+}
+
+fn is_prim_int_t(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    match core::Core::types()[ty].kind { PrimInt p => { return true; }, _ => { return false; } }
+}
+
+fn len_trackable(t0: i64) -> bool {
+    var t = t0;
+    if t >= 0 {
+        let sub = core::type_ref_sub(core::Core::types()[t]);
+        if sub >= 0 { t = sub; }
+    }
+    return is_slice(t) || is_non_fixed(t);
+}
+
+fn build_iface(sp: i64) -> Iface {
+    let found, has = ifaces_lookup(sp);
+    if has { return found; }
+    let params = core::spec_at(sp).params;
+    let mark = core::Core::scratch().len;
+    core::Core::scratch().push(pair_new(0, -1));
+    for j in 0..core::len(params) {
+        let p = core::at(params, j);
+        if int_base_var(p) {
+            core::Core::scratch().push(pair_new(0, j));
+        } else if len_trackable(core::Core::vardefs()[p].ty) {
+            core::Core::scratch().push(pair_new(1, j));
+        }
+    }
+    let f = Iface { bases: core::close(mark) };
+    ifaces_insert(sp, f);
+    return f;
+}
+
+fn bound_len_of(init0: i64) -> Term {
+    var init = init0;
+    match core::Core::nodes()[init].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd { init = u.expr; }
+        },
+        _ => {},
+    }
+    var is_dot = false;
+    var ok_kind = false;
+    match core::Core::nodes()[init].kind {
+        Ident x => { ok_kind = true; },
+        Dot d => { ok_kind = true; is_dot = true; },
+        _ => {},
+    }
+    if !ok_kind { return term_default(); }
+    if is_dot && is_slice(core::Core::nodes()[init].expr_type) && is_non_fixed(field_type_of(init)) {
+        let pid = place_of(init);
+        if pid >= 0 { return Term { ok: true, b: len_base(pid), off: 0 }; }
+        return term_default();
+    }
+    return len_term_of(init);
+}
+
+fn arg_len_term(a0: i64, slen: Term) -> Term {
+    var a = a0;
+    match core::Core::nodes()[a].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd { a = u.expr; }
+        },
+        _ => {},
+    }
+    if is_slice_expr_node(a) { return slen; }
+    let t = fresh_len_of(a);
+    if t.ok { return t; }
+    return len_term_of(a);
+}
+
+// record_call_site(c, an, ints, slens, moved): the integer and slice-length
+// terms of the call's arguments are the rows at rb (bce_nodes_call.honk),
+// already cleared when `moved`.
+fn record_call_site(c: i64, an: core::List, rb: i64, moved: bool) {
+    let ci = core::Core::nodes()[c].call_info;
+    let tmark = core::Core::scratch().len;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        if info.spec_ >= 0 { core::Core::scratch().push(info.spec_); }
+        for i in 0..core::len(info.dispatch) { core::Core::scratch().push(core::at(info.dispatch, i)); }
+    }
+    let targets = core::close(tmark);
+
+    for ti in 0..core::len(targets) {
+        let sp = core::at(targets, ti);
+        let ei = sites_entry(sp);
+        bce::Bc::site_v()[ei].seen += 1;
+        if !bce::Bc::site_v()[ei].viable { continue; }
+        let bases = build_iface(sp).bases;
+        let n = core::len(bases);
+        if n <= 1 || core::len(an) < core::len(core::spec_at(sp).params) {
+            bce::Bc::site_v()[ei].viable = false;
+            continue;
+        }
+        if core::len(bce::Bc::site_v()[ei].c) == 0 {
+            let first = core::Core::kids().len;
+            for k in 0..n * n { core::Core::kids().push(core::I64_MIN); }
+            bce::Bc::site_v()[ei].c = core::List { first: first, n: n * n };
+        }
+        let cells = bce::Bc::site_v()[ei].c.first;
+
+        var terms: Term[>..] = [];
+        terms.push(Term { ok: true, b: zero(), off: 0 });
+        for k in 1..n {
+            let pr = core::at(bases, k);
+            let is_len = pair_a(pr) != 0;
+            let idx = pair_b(pr);
+            var t = term_default();
+            if !is_len {
+                t = row_int(rb, idx);
+            } else if !moved {
+                t = arg_len_term(core::at(an, idx), row_slen(rb, idx));
+            }
+            terms.push(t);
+        }
+
+        var any_finite = false;
+        for x in 0..n {
+            var to: Base[>..] = [];
+            var ys: i64[>..] = [];
+            if terms[x].ok {
+                for y in 0..n {
+                    if y != x && terms[y].ok {
+                        to.push(terms[y].b);
+                        ys.push(y);
+                    }
+                }
+            }
+            var d: i64[>..] = [];
+            if to.len > 0 { dists_from(terms[x].b, to[..], false, d); }
+            for y in 0..n {
+                if y == x { continue; }
+                var cv = INF;
+                var pos = -1;
+                for q in 0..ys.len { if pos < 0 && ys[q] == y { pos = q; } }
+                if pos >= 0 && d[pos] != INF { cv = sat_add(d[pos], terms[x].off - terms[y].off); }
+                let cur = core::Core::kids()[cells + x * n + y];
+                let mx = if cv > cur { cv } else { cur };
+                core::Core::kids()[cells + x * n + y] = mx;
+                if mx != INF { any_finite = true; }
+            }
+        }
+        if !any_finite { bce::Bc::site_v()[ei].viable = false; }
+    }
+}
+
+fn apply_site_facts(sp: i64) {
+    if om_has(core::TAG_BCE_OPAQUE_SITES, sp) { return; }
+    let ei = om_get(core::TAG_BCE_SITES, sp);
+    if ei < 0 { return; }
+    let s = bce::Bc::site_v()[ei];
+    if !om_has(core::TAG_BCE_NSITES, sp) { return; }
+    let n_sites = om_get(core::TAG_BCE_NSITES, sp);
+    if !s.viable || s.seen == 0 || s.seen != n_sites { return; }
+    let bases = build_iface(sp).bases;
+    let n = core::len(bases);
+    let params = core::spec_at(sp).params;
+    var bs: Base[>..] = [];
+    var ok: bool[>..] = [];
+    for k in 0..n {
+        bs.push(zero());
+        ok.push(true);
+    }
+    for k in 1..n {
+        let pr = core::at(bases, k);
+        let is_len = pair_a(pr) != 0;
+        let p = core::at(params, pair_b(pr));
+        if is_len {
+            let pid = place_of_var(p);
+            ok[k] = pid >= 0;
+            if pid >= 0 { bs[k] = len_base(pid); }
+        } else {
+            bs[k] = var_base(p);
+        }
+    }
+    for x in 0..n {
+        for y in 0..n {
+            let cv = core::Core::kids()[s.c.first + x * n + y];
+            if x != y && ok[x] && ok[y] && cv != INF && cv != core::I64_MIN {
+                add_fact_b(bs[x], bs[y], cv);
+            }
+        }
+    }
+}

@@ -1,0 +1,299 @@
+// Known failures and the rule checks every run makes (honk0 baseline.rs,
+// counterpart.rs, runner.rs collect_suite_files / load_rules).
+// `tests/baseline/honkc.txt` lists suite roots whose failure is tolerated;
+// in a full run a listed root must still fail. Failures are R::fails().
+namespace suite;
+import os;
+import core.core_all;
+import front.load_path;
+import front.load_fm_values;
+import front.load_frontmatter;
+import front.load_spec_links;
+import .stage_state;
+import .stage_util;
+
+let BASELINE_FILE = "tests/baseline/honkc.txt";
+
+fn add_fail(path: const u8[:], msg: const u8[:], fatal: bool) {
+    suite::T::fails().push(Fail { path: str_of(path), msg: str_of(msg), fatal: fatal });
+}
+
+// `N known failures, P% passing` (SuiteStats::tail): the percentage is
+// printed to one decimal place, rounded half to even on the binary value
+// as Rust does (computed here in integers on the decimal value, which
+// agrees away from exact ties).
+fn tail(total: i64, known: i64, out: u8[>..]&) {
+    let passing = if total > known { total - known } else { 0 };
+    let denom = if total > 1 { total } else { 1 };
+    let tenths = (passing * 1000 + denom / 2) / denom;   // percent * 10, rounded
+    format(out, f"{known} known failure{if known == 1 { "" } else { "s" }}, {tenths / 10}.{tenths % 10}% passing");
+}
+
+// ---- the suite's files ----
+
+// The .honk files under dir, appended to out (Strs), by a worklist.
+fn collect_honk_files(dir: const u8[:], out: i64[>..]&) {
+    var work: i64[>..] = [];
+    work.push(str_of(dir));
+    while work.len > 0 {
+        let d = work[work.len - 1];
+        work.pop();
+        let r = Fs::list_dir(str_text(d));
+        match r {
+            Ok v => {
+                var pos = 0;
+                loop {
+                    let name, ok = next_line(v.value, pos);
+                    if !ok { break; }
+                    if name.len == 0 { continue; }
+                    var p: u8[>..] = [];
+                    join_path(str_text(d), name, p);
+                    if Fs::is_dir(p) {
+                        work.push(str_of(p));
+                    } else if Fs::file_exists(p) && name.len > 5 && load::ends_with(name, ".honk") {
+                        out.push(str_of(p));
+                    }
+                }
+            },
+            Err e => {},
+        }
+    }
+}
+
+// Whether the stdlib file p is a submodule of a package whose root file is
+// elsewhere (collect_suite_files).
+fn is_submodule(p: const u8[:]) -> bool {
+    let dir, has = parent_path(p);
+    guard has else { return false; }
+    let pkg = file_name(dir);
+    var mod_file: u8[>..] = [];
+    if pkg.len > 0 { format(mod_file, f"{pkg}.honk"); }
+    let name = file_name(p);
+    let is_mod = name == "mod.honk" || (mod_file.len > 0 && name == mod_file);
+    guard !is_mod else { return false; }
+    var a: u8[>..] = [];
+    join_path(dir, "mod.honk", a);
+    if Fs::file_exists(a) { return true; }
+    if mod_file.len > 0 {
+        var b: u8[>..] = [];
+        join_path(dir, mod_file, b);
+        if Fs::file_exists(b) { return true; }
+        let gp, ghas = parent_path(dir);
+        if ghas {
+            var c: u8[>..] = [];
+            join_path(gp, mod_file, c);
+            if Fs::file_exists(c) { return true; }
+        }
+    }
+    return false;
+}
+
+// runner::collect_suite_files into R::files(), sorted as paths are.
+fn collect_suite_files(root: const u8[:]) {
+    suite::T::trim_files(0);
+    var t: u8[>..] = [];
+    join_path(root, "tests", t);
+    var own: i64[>..] = [];
+    collect_honk_files(t, own);
+    for p in own { suite::T::files().push(p); }
+    var s: u8[>..] = [];
+    join_path(root, "stdlib", s);
+    var std: i64[>..] = [];
+    collect_honk_files(s, std);
+    for p in std { if !is_submodule(str_text(p)) { suite::T::files().push(p); } }
+    var all: i64[>..] = [];
+    for p in suite::T::files() { all.push(p); }
+    sort_strs(all, true);
+    suite::T::trim_files(0);
+    for p in all { suite::T::files().push(p); }
+}
+
+// R::roots(): the repository-relative form of each of files.
+fn compute_roots(root: const u8[:], files: const i64[:]) {
+    suite::T::trim_roots(0);
+    for f in files {
+        var r: u8[>..] = [];
+        rel_path(root, str_text(f), r);
+        suite::T::roots().push(str_of(r));
+    }
+}
+
+fn rel_of(root: const u8[:], path: const u8[:], out: u8[>..]&) { rel_path(root, path, out); }
+
+// ---- the baseline ----
+
+fn err_line(m: const u8[:]) { suite::T::errors().push(str_of(m)); }
+
+// Baseline::load against the roots in R::roots(): false with R::errors().
+fn baseline_load(root: const u8[:], native: bool) -> bool {
+    suite::T::trim_listed(0);
+    suite::T::trim_applicable(0);
+    var text: u8[>..] = [];
+    let have = read_all(f"{root}/{BASELINE_FILE}", text);
+    var seen: i64[>..] = [];
+    var bad = false;
+    var pos = 0;
+    var n = 0;
+    loop {
+        let raw, ok = next_line(text, pos);
+        if !ok { break; }
+        n++;
+        let line = trim(raw);
+        if line.len == 0 || line[0] == '#' { continue; }
+        var at: u8[>..] = [];
+        format(at, f"{BASELINE_FILE}:{n}");
+        var is_native = false;
+        var path = line;
+        var malformed = false;
+        if load::starts_with(line, "native:") {
+            let rest = line[7..];
+            if rest.len > 0 && rest[0] == ' ' { is_native = true; path = trim(rest[1..]); } else { malformed = true; }
+        }
+        if !malformed {
+            if path.len == 0 || load::find_byte(path, ':', 0) >= 0 { malformed = true; }
+            for c in path { if is_ws(c) { malformed = true; } }
+        }
+        if malformed {
+            var m: u8[>..] = [];
+            format(m, f"{at}: malformed entry `{line}`");
+            err_line(m);
+            bad = true;
+            continue;
+        }
+        if !has_str(suite::T::roots(), path) {
+            var m: u8[>..] = [];
+            format(m, f"{at}: `{path}` is not a suite root that exists");
+            err_line(m);
+            bad = true;
+            continue;
+        }
+        var key: u8[>..] = [];
+        format(key, f"{if is_native { "n" } else { "p" }}:{path}");
+        if has_str(seen, key) {
+            var m: u8[>..] = [];
+            format(m, f"{at}: duplicate entry `{line}`");
+            err_line(m);
+            bad = true;
+            continue;
+        }
+        seen.push(str_of(key));
+        if !has_str(suite::T::listed(), path) { suite::T::listed().push(str_of(path)); }
+        if !is_native || native {
+            if !has_str(suite::T::applicable(), path) { suite::T::applicable().push(str_of(path)); }
+        }
+    }
+    return !bad;
+}
+
+fn failure_rel(f: Fail, out: u8[>..]&) {
+    rel_path(str_text(suite::T::st().root), str_text(f.path), out);
+}
+
+// Baseline::has_unlisted over R::fails().
+fn has_unlisted() -> bool {
+    for i in 0..suite::T::fails().len {
+        let f = suite::T::fails()[i];
+        var rel: u8[>..] = [];
+        failure_rel(f, rel);
+        if f.fatal || !has_str(suite::T::applicable(), rel) { return true; }
+    }
+    return false;
+}
+
+// Baseline::settle: reports the known failures on stderr; the number of
+// them, or -1 with the failure lines in R::errors(). `full` adds the ratchet.
+fn settle(full: bool) -> i64 {
+    var failed: i64[>..] = [];
+    var known = 0;
+    for i in 0..suite::T::fails().len {
+        let f = suite::T::fails()[i];
+        var rel: u8[>..] = [];
+        failure_rel(f, rel);
+        if f.fatal || !has_str(suite::T::applicable(), rel) {
+            suite::T::errors().push(f.msg);
+            continue;
+        }
+        let msg = str_text(f.msg);
+        var first = msg;
+        let nl = load::find_byte(msg, '\n', 0);
+        if nl >= 0 { first = msg[..nl]; }
+        let shown = str_text(f.path);
+        var detail = first;
+        if load::starts_with(first, shown) { detail = first[shown.len..]; }
+        if load::starts_with(detail, ": ") { detail = detail[2..]; }
+        Stdio::write_err(f"KNOWN: {rel}: {detail}\n");
+        if !has_str(failed, rel) {
+            failed.push(str_of(rel));
+            known++;
+        }
+    }
+    if full {
+        var stale: i64[>..] = [];
+        for p in suite::T::applicable() { if !has_str(failed, str_text(p)) { stale.push(p); } }
+        sort_strs(stale, false);
+        for p in stale {
+            var m: u8[>..] = [];
+            format(m, f"{str_text(p)}: listed in {BASELINE_FILE} but passes; remove the entry");
+            err_line(m);
+        }
+    }
+    return if suite::T::errors().len == 0 { known } else { -1 };
+}
+
+// ---- counterparts (counterpart.rs) and spec links ----
+
+// One rejection case's counterpart rule; appends a fatal failure.
+fn counterpart_one(path: const u8[:], root: const u8[:]) {
+    var src: u8[>..] = [];
+    guard read_all(path, src) else { return; }
+    let fm, err = load::split_frontmatter(src);
+    guard err == 0 else { return; }
+    guard fm.expect >= 0 && core::text(fm.expect) == "reject" && fm.counterpart >= 0 else { return; }
+    let cp = core::text(fm.counterpart);
+    if !has_str(suite::T::roots(), cp) {
+        var m: u8[>..] = [];
+        format(m, f"{path}: counterpart `{cp}` is not an existing suite root");
+        add_fail(path, m, true);
+        return;
+    }
+    var other: u8[>..] = [];
+    var p: u8[>..] = [];
+    join_path(root, cp, p);
+    var ok = false;
+    if read_all(p, other) {
+        let f2, e2 = load::split_frontmatter(other);
+        ok = e2 == 0 && f2.expect >= 0 && core::text(f2.expect) == "ok";
+    }
+    if !ok {
+        var m: u8[>..] = [];
+        format(m, f"{path}: counterpart `{cp}` must have `expect: \"ok\"`");
+        add_fail(path, m, true);
+    }
+}
+
+// counterpart::check_counterparts over the suite files (T::roots() set), in
+// the current core region.
+fn counterparts_body(root: const u8[:], suite: const i64[:]) {
+    for f in suite { counterpart_one(str_text(f), root); }
+}
+
+// spec_links::check_spec_links over files: appends fatal failures. In the
+// current core region.
+fn links_body(root: const u8[:], files: const i64[:]) {
+    var blob: u8[>..] = [];
+    var spans: i64[>..] = [];
+    for f in files {
+        spans.push(blob.len);
+        blob.append(str_text(f));
+        spans.push(blob.len);
+    }
+    var parts: u8[:][>..] = [];
+    for k in 0..files.len { parts.push(blob[spans[2 * k]..spans[2 * k + 1]]); }
+    var fails: i64[>..] = [];
+    load::check_spec_links(root, parts[..], fails);
+    var i = 0;
+    while i + 1 < fails.len {
+        add_fail(core::text(fails[i]), core::text(fails[i + 1]), true);
+        i += 2;
+    }
+}

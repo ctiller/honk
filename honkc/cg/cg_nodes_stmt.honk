@@ -1,0 +1,547 @@
+// Statement nodes of codegen (honk0 codegen/nodes_stmt.rs): early and inline
+// blocks, calls as statements, loops, declarations, assignments, returns.
+// A `return` inside a block literal would leave the function the literal is
+// written in without finishing the callee, so loop shapes below branch
+// with if/else instead.
+namespace cg;
+import core.core;
+import demand.core;
+import demand.cg;
+import .cg;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import front.clone_walk;
+
+let IK_RANGE: i64 = 0;
+let IK_COUNT: i64 = 1;
+let NST_MAXTRIPBOUND: i64 = 64;
+let NST_MAXTRIPBODY: i64 = 32;
+
+fn nst_is_ref(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_slice(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Slice s => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_array(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_aggr(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return true; },
+        Struct s => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_fixed_arr(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Array a => { return a.akind == core::ArrayKind.Fixed; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_rel(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        Ref r => { return r.has_len && r.len_storage != core::IntStorage.Varint; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_varint_prim(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => { return p.v == core::IntStorage.Varint; },
+        _ => { return false; }
+    }
+}
+
+fn nst_is_ident(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident i => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn nst_has_byte(s: const u8[:], c: u8) -> bool {
+    for i in 0..s.len { if s[i] == c { return true; } }
+    return false;
+}
+
+fn nst_openat_get(s: i64) -> i64 {
+    let v = core::map_get(core::TAG_CG_OPENAT, core::intern(str_text(s)), 0);
+    if v < 0 { return 0; }
+    return v;
+}
+
+fn nst_openat_add(s: i64, delta: i64) {
+    let k = core::intern(str_text(s));
+    var v = core::map_get(core::TAG_CG_OPENAT, k, 0);
+    if v < 0 { v = 0; }
+    core::map_set(core::TAG_CG_OPENAT, k, 0, v + delta);
+}
+
+fn cg_early_block_any(n: i64, d: Dst) {
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        EarlyBlock e => { body = e.v; },
+        _ => {}
+    }
+    if body < 0 { return; }
+    push_sc(SC_BLOCK);
+    let si = cg::Cg::cscopes().len - 1;
+    let lb = lbl();
+    cg::Cg::cscopes()[si].brklbl = lb;
+    l("{");
+    cg::Cg::st().ind += 1;
+    enter_dst(si, d);
+    gen_block_inner(body, d, 0, -1);
+    var brk = false;
+    if cg::Cg::cscopes().len > 0 { brk = cg::Cg::cscopes()[cg::Cg::cscopes().len - 1].usedbrk; }
+    pop_sc();
+    cg::Cg::st().ind -= 1;
+    l("}");
+    if brk { l(f"{str_text(lb)}:;"); }
+    cg::Cg::st().termjump = false;
+}
+
+fn cg_inline_block_emit_body(n: i64, d: Dst) {
+    var body = -1;
+    var sf = -1;
+    match core::Core::nodes()[n].kind {
+        InlineBlock ib => { body = ib.body; sf = ib.sf; },
+        _ => { return; }
+    }
+    let named = open_ib_nrvo(n, d);
+    if named >= 0 { nst_openat_add(d.s, 1); }
+    let first = gen_inline_args(body);
+    push_sc(SC_IB);
+    let si = cg::Cg::cscopes().len - 1;
+    let lb = lbl();
+    cg::Cg::cscopes()[si].ibsf = sf;
+    cg::Cg::cscopes()[si].brklbl = lb;
+    push_sc(SC_PLAIN);
+    l("{");
+    cg::Cg::st().ind += 1;
+    enter_dst(si, d);
+    if named >= 0 { cg::Cg::cscopes()[si].open0 -= 1; }
+    gen_block_inner(body, d, first, si);
+    pop_sc();
+    cg::Cg::st().ind -= 1;
+    l("}");
+    var brk = false;
+    if cg::Cg::cscopes().len > 0 { brk = cg::Cg::cscopes()[cg::Cg::cscopes().len - 1].usedbrk; }
+    pop_sc();
+    if brk { l(f"{str_text(lb)}:;"); }
+    if named >= 0 {
+        core::map_del(core::TAG_CG_NRVO, named, 0);
+        if core::map_has(core::TAG_CG_OPENAT, core::intern(str_text(d.s)), 0) { nst_openat_add(d.s, -1); }
+    }
+    cg::Cg::st().termjump = false;
+}
+
+fn cg_inline_block_any(n: i64, d: Dst) {
+    let et = core::Core::nodes()[n].expr_type;
+    let ln = core::Core::nodes()[n].line;
+    let from = adt_from(n);
+    if from >= 0 {
+        gen_adt_adapted(from, et, d, ln) { nd => cg_inline_block_emit_body(n, nd); };
+        return;
+    }
+    var rt = -1;
+    match core::Core::nodes()[n].kind {
+        InlineBlock ib => {
+            let rets = core::spec_at(ib.spec_).rets;
+            if core::len(rets) == 1 { rt = core::at(rets, 0); }
+        },
+        _ => {}
+    }
+    var want = d.t;
+    if want < 0 { want = et; }
+    if d.k != DstKind.Discard && rt >= 0 && want >= 0 && nst_is_array(rt) && nst_is_slice(want) {
+        var lv = loc_default();
+        if is_resz(rt) {
+            var stk = 0;
+            let h = rz_temp(rt, stk);
+            let nd = dst_stack(stk, rt, rz_len_lv(rt, h));
+            cg_inline_block_emit_body(n, nd);
+            lv = rz_temp_loc(rt, h, stk);
+        } else if is_bytes_t(rt) {
+            var stk = 0;
+            let base = bytes_temp(stk);
+            cg_inline_block_emit_body(n, dst_stack(stk, rt, 0));
+            lv = bytes_loc(base, rt, loc_default());
+        } else {
+            var s = t();
+            fixed_local(rt, s, 0, false);
+            cg_inline_block_emit_body(n, dst_lvalue(s, rt));
+            lv = loc_default();
+            lv.t = rt;
+            lv.val = true;
+            lv.s = s;
+        }
+        let x = load_loc(lv, want, ln);
+        l(f"{str_text(d.s)} = {str_text(x)};");
+        return;
+    }
+    cg_inline_block_emit_body(n, d);
+}
+
+fn cg_call_any(n: i64, d: Dst) {
+    let et = core::Core::nodes()[n].expr_type;
+    let ln = core::Core::nodes()[n].line;
+    if d.k == DstKind.Stack {
+        var dt = d.t;
+        if dt < 0 { dt = et; }
+        gen_construct(n, d.s, dt, d.lenlv);
+        return;
+    }
+    let from = adt_from(n);
+    if from >= 0 {
+        gen_adt_adapted(from, et, d, ln) { d2 => gen_call_as(n, from, d2); };
+        return;
+    }
+    let rets = emit_call(n, d, -1);
+    let is_varint = nst_is_varint_prim(et);
+    if core::len(rets) != 0 && !is_void_t(et) && (!is_bytes_t(et) || is_varint || nst_is_ref(et)) {
+        let r0 = call_val0(n, core::at(rets, 0), d.t);
+        if d.k == DstKind.LValue && nst_is_rel(d.t) {
+            let ds = str_of(f"(uint8_t *)&{str_text(d.s)}");
+            emit_rel_store_at(ds, d.t, r0, ln, false, RelFacts { nonnull: false, apart: false });
+        } else if d.k == DstKind.LValue && str_text(r0) != str_text(d.s) {
+            l(f"{str_text(d.s)} = {str_text(r0)};");
+        }
+    }
+}
+
+fn cg_while_any(n: i64, d: Dst) { gen_stmt2(n); }
+
+fn cg_while_stmt(n: i64) {
+    let countdown = core::Core::nodes()[n].countdown;
+    let hoist_refs = core::Core::nodes()[n].hoist_refs;
+    let hoist_fields = core::Core::nodes()[n].hoist_fields;
+    var cond = -1;
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        While w => { cond = w.cond; body = w.body; },
+        _ => { return; }
+    }
+    let d = dst_default();
+    with_view_scope(hoist_refs, hoist_fields) {
+        var is_cd = false;
+        var cop = core::TType.Eof;
+        var clhs = -1;
+        var crhs = -1;
+        if countdown {
+            match core::Core::nodes()[cond].kind {
+                Binary b => { is_cd = true; cop = b.op; clhs = b.lhs; crhs = b.rhs; },
+                _ => {}
+            }
+        }
+        if is_cd {
+            var var_ = crhs;
+            if cop == core::TType.Gt { var_ = clhs; }
+            let vd = core::Core::nodes()[var_].vdef;
+            let lv = gen_loc(var_);
+            let cty = ct(core::Core::vardefs()[vd].ty, true);
+            let nv = t();
+            let j = t();
+            l("/* loop shape: countdown counted up */");
+            l(f"{str_text(cty)} {str_text(nv)} = {str_text(lv.s)};");
+            let forhead = str_of(f"for ({str_text(cty)} {str_text(j)} = 0; {str_text(j)} < {str_text(nv)}; {str_text(j)}++) {{");
+            gen_loop_body(body, d, forhead, -1, 1, core::empty()) {
+                l(f"{str_text(lv.s)} = ({str_text(cty)})({str_text(nv)} - 1 - {str_text(j)});");
+            };
+        } else {
+            gen_loop_body(body, d, 0, cond, 0, core::empty()) {
+                let si = cg::Cg::cscopes().len - 1;
+                let brklbl = cg::Cg::cscopes()[si].brklbl;
+                gen_branch(cond, false, brklbl, -1);
+                cg::Cg::cscopes()[si].usedbrk = true;
+            };
+        }
+    };
+}
+
+fn cg_loop_expr_any(n: i64, d: Dst) {
+    let hoist_refs = core::Core::nodes()[n].hoist_refs;
+    let hoist_fields = core::Core::nodes()[n].hoist_fields;
+    var body = -1;
+    match core::Core::nodes()[n].kind {
+        LoopExpr le => { body = le.body; },
+        _ => { return; }
+    }
+    with_view_scope(hoist_refs, hoist_fields) {
+        gen_loop_body(body, d, 0, -1, 0, core::empty()) { };
+    };
+}
+
+fn cg_for_loop_any(n: i64, d: Dst) { gen_stmt2(n); }
+
+fn cg_var_decl_stmt(n: i64) {
+    let inline_arg = core::Core::nodes()[n].inline_arg;
+    let defs = core::Core::nodes()[n].defs;
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        VarDecl v => { inits = v.inits; },
+        _ => { return; }
+    }
+    if core::len(defs) > 1 && core::len(inits) == 1 {
+        // A long-distance return through the call writes none of its
+        // results (§7.9): start them zeroed so no C path reads one unset.
+        var init = 0;
+        if call_may_unwind(core::at(inits, 0)) { init = str_of("{0}"); }
+        let base = dstv_begin();
+        for i in 0..core::len(defs) {
+            let dv = core::at(defs, i);
+            let ty = core::Core::vardefs()[dv].ty;
+            if is_resz(ty) || is_bytes_t(ty) {
+                dstv_push(base, decl_stack_local(dv, true));
+            } else {
+                var name = local_name(dv);
+                fixed_local(ty, name, init, true);
+                core::map_set(core::TAG_CG_VNAMES, dv, 0, name);
+                dstv_push(base, dst_lvalue(name, ty));
+            }
+        }
+        emit_call_into(core::at(inits, 0), base);
+        dstv_end(base);
+        return;
+    }
+    for i in 0..core::len(defs) {
+        var init = -1;
+        if i < core::len(inits) { init = core::at(inits, i); }
+        bind_local(core::at(defs, i), init, !inline_arg);
+        bind_borrowed_pool(core::at(defs, i), core::Core::nodes()[n].line);
+    }
+}
+
+// Whether a long-distance return may leave through call `c`.
+fn call_may_unwind(c: i64) -> bool {
+    let ci = core::Core::nodes()[c].call_info;
+    if ci < 0 { return true; }
+    let info = core::Core::callinfos()[ci];
+    if info.builtin >= 0 { return false; }
+    if info.spec_ >= 0 && info.fv_body < 0 && core::len(info.dispatch) == 0 {
+        if !sinfo_has(info.spec_) { return true; }
+        return cg::Cg::sinfos()[sinfo_ix(info.spec_)].hasrf;
+    }
+    return true;
+}
+
+fn cg_assign_stmt(n: i64) {
+    let pointee = core::Core::nodes()[n].pointee;
+    let ln = core::Core::nodes()[n].line;
+    var op = core::TType.Eof;
+    var lhs = -1;
+    var rhs = -1;
+    match core::Core::nodes()[n].kind {
+        Assign a => { op = a.op; lhs = a.lhs; rhs = a.rhs; },
+        _ => { return; }
+    }
+    let quiet = op == core::TType.Assign && !pointee && quiet_value(rhs) && !has_stmts(lhs);
+    var lv = loc_default();
+    if quiet || !stable_dest(lhs) { lv = gen_loc_now(lhs); } else { lv = gen_loc(lhs); }
+    if pointee { deref_loc(lv); }
+    let ty = lv.t;
+    if lv.val {
+        if !quiet && (lv.viaref || !stable_dest(lhs)) {
+            let p = t();
+            let cty = ct(ty, true);
+            l(f"{str_text(cty)} *{str_text(p)} = &({str_text(lv.s)});");
+            lv.s = str_of(f"(*{str_text(p)})");
+        }
+    } else if !is_resz(ty) {
+        let p = t();
+        l(f"uint8_t *{str_text(p)} = {str_text(lv.s)};");
+        lv.s = p;
+    } else if lv.viaref && str_text(lv.lenlv).len != 0 {
+        let p = t();
+        l(f"gs_i64 *{str_text(p)} = &({str_text(lv.lenlv)});");
+        lv.lenlv = str_of(f"(*{str_text(p)})");
+    }
+    if lv.viaref && is_resz(ty) && str_text(lv.stk).len != 0 && !cacheable_stk(lv.stk) {
+        let s = t();
+        l(f"gs_stack *{str_text(s)} = {str_text(lv.stk)};");
+        lv.stk = s;
+    }
+    if op == core::TType.DotAssign {
+        gen_rebind(n, lv);
+        return;
+    }
+    if op != core::TType.Assign {
+        var old = lv.s;
+        if has_stmts(rhs) { old = snapshot(ty, lv.s); }
+        if nst_is_aggr(ty) {
+            let r = gen_pure_val(rhs);
+            let rhst = operand_t(core::Core::nodes()[rhs].expr_type);
+            let unk = ne_kind_tag(rhst) != ne_kind_tag(ty);
+            gen_elemwise_into(ty, op, ln, old, r, lv.s, false, unk);
+            return;
+        }
+        let r = gen_x(rhs);
+        let r_paren = str_of(f"({str_text(r)})");
+        let dv = as_division(n);
+        var x = 0;
+        if dv.divisor >= 0 {
+            let raw = arith_x(op, ty, old, r, ln, false, old, r_paren);
+            x = fixed_div_x(dv, old, raw, ln);
+        } else {
+            x = arith_x(op, ty, old, r, ln, false, old, r_paren);
+        }
+        l(f"{str_text(lv.s)} = {str_text(x)};");
+        return;
+    }
+    if nst_is_rel(ty) {
+        gen_rel_assign(lv, lhs, rhs, ln);
+        return;
+    }
+    if is_resz(ty) {
+        let top_ = top_w(lv.stk);
+        if is_frame_obj(ty) && lv.val {
+            let base = fo_tail_hdr(ty, lv.s);
+            l(f"{str_text(top_)} = {str_text(base)}.base;");
+            gen_construct(rhs, lv.stk, ty, lv.s);
+            return;
+        }
+        l(f"{str_text(top_)} = {str_text(lv.s)};");
+        if is_frame_obj(ty) {
+            gen_fo_as_bytes(rhs, lv.stk, ty, lv.lenlv);
+        } else {
+            gen_construct(rhs, lv.stk, ty, lv.lenlv);
+        }
+        return;
+    }
+    if !lv.val {
+        var srcstk = 0;
+        let src = gen_ptr(rhs, srcstk);
+        let nn = t();
+        let cap = limited_cap(lv);
+        let loc_a = loc_args(ln);
+        l(f"int64_t {str_text(nn)} = (int64_t)*(gs_u32 *)({str_text(src)} + 4);");
+        l(f"if ({str_text(nn)} > {str_text(cap)}) gs_abort(GS_E_CAPACITY, {str_text(loc_a)});");
+        l(f"*(gs_u32 *)(({str_text(lv.s)}) + 4) = (uint32_t){str_text(nn)};");
+        let sub_ty = core::type_array_sub(core::Core::types()[ty]);
+        let fsz = fixed_size(sub_ty);
+        l(f"GS_MEMCPY(({str_text(lv.s)}) + 8, {str_text(src)} + 8, (size_t)({str_text(nn)} * {fsz}));");
+        return;
+    }
+    if nst_is_ident(rhs) && whole_store(ty) && (nst_is_fixed_arr(ty) || !nst_is_array(ty)) {
+        let x = gen_xd(rhs, ty);
+        if is_cname(str_text(x)) {
+            store_whole(str_of(f"&{str_text(lv.s)}"), ty, x);
+        } else {
+            l(f"{str_text(lv.s)} = {str_text(x)};");
+        }
+        return;
+    }
+    gen_any(rhs, dst_lvalue(lv.s, ty));
+}
+
+fn cg_inc_dec_stmt(n: i64) {
+    var op = core::TType.Eof;
+    var expr = -1;
+    match core::Core::nodes()[n].kind {
+        IncDec i => { op = i.op; expr = i.lhs; },
+        _ => { return; }
+    }
+    var lv = gen_loc(expr);
+    if nst_is_ref(lv.t) { deref_loc(lv); }
+    var top_ = core::TType.Minus;
+    if op == core::TType.Inc { top_ = core::TType.Plus; }
+    let x = arith_x(top_, lv.t, lv.s, str_of("1"), core::Core::nodes()[n].line, false, 0, 0);
+    l(f"{str_text(lv.s)} = {str_text(x)};");
+}
+
+fn cg_return_stmt(n: i64) {
+    var vals = core::empty();
+    match core::Core::nodes()[n].kind {
+        Return r => { vals = r.vals; },
+        _ => {}
+    }
+    let target = core::Core::nodes()[n].target;
+    var i = cg::Cg::cscopes().len - 1;
+    while i >= 0 {
+        let sc = cg::Cg::cscopes()[i];
+        if sc.kind == SC_IB && target >= 0 && sc.ibsf == target {
+            if core::len(vals) != 0 { gen_exit_value(core::at(vals, 0), i); }
+            cg::Cg::st().returning = true;
+            emit_exit_restores(i);
+            cg::Cg::st().returning = false;
+            cg::Cg::cscopes()[i].usedbrk = true;
+            let brklbl = cg::Cg::cscopes()[i].brklbl;
+            l(f"goto {str_text(brklbl)};");
+            cg::Cg::st().termjump = true;
+            return;
+        }
+        if sc.kind == SC_FN { break; }
+        i--;
+    }
+    var cur_sf = -1;
+    if cg::Cg::st().curspec >= 0 { cur_sf = core::spec_at(cg::Cg::st().curspec).sf; }
+    if cur_sf >= 0 && target == cur_sf {
+        gen_normal_return(vals);
+        return;
+    }
+    gen_from_return(n);
+}
+
+fn cg_break_stmt(n: i64) {
+    var val = -1;
+    match core::Core::nodes()[n].kind {
+        Break b => { val = b.v; },
+        _ => {}
+    }
+    gen_break_path(val);
+}
+
+fn cg_continue_stmt(n: i64) {
+    var si = cg::Cg::cscopes().len - 1;
+    while si >= 0 && cg::Cg::cscopes()[si].kind != SC_LOOP { si--; }
+    emit_exit_restores(si);
+    cg::Cg::cscopes()[si].usedcnt = true;
+    let cntlbl = cg::Cg::cscopes()[si].cntlbl;
+    l(f"goto {str_text(cntlbl)};");
+    cg::Cg::st().termjump = true;
+}
+
+fn cg_defer_stmt(n: i64) { register_defer(n); }
+
+fn cg_stmt(n: i64) {
+    match core::Core::nodes()[n].kind {
+        VarDecl v => { cg_var_decl_stmt(n); },
+        Assign a => { cg_assign_stmt(n); },
+        IncDec i => { cg_inc_dec_stmt(n); },
+        FnDecl f => {},
+        While w => { cg_while_stmt(n); },
+        ForLoop f => { cg_for_loop_stmt(n); },
+        Return r => { cg_return_stmt(n); },
+        Break b => { cg_break_stmt(n); },
+        Continue => { cg_continue_stmt(n); },
+        Defer df => { cg_defer_stmt(n); },
+        FunVal fv => { fail(core::Core::nodes()[n].line, "internal: FunVal/self statement"); },
+        SelfRef => { fail(core::Core::nodes()[n].line, "internal: FunVal/self statement"); },
+        _ => { gen_any(n, dst_discard()); }
+    }
+}
+

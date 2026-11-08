@@ -1,0 +1,374 @@
+// Resolving a call among its candidate overloads, rechecking its arguments
+// against the chosen one (honk0 typecheck/calls_resolve_overload.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+import .tc_diag_subst;
+
+// Reports an ambiguous call among the overloads set (MatchInfo ids).
+fn r12_ambiguous(c: i64, set: core::List, name: i64) {
+    var t: u8[>..] = [];
+    for k in 0..core::len(set) {
+        let mi = tc::Tc::matchinfos()[core::at(set, k)];
+        let sf = mi.sf;
+        t.append("\n  candidate ");
+        t.append(core::text(name));
+        t.append(" at ");
+        t.append(core::text(where_line(core::Core::functions()[sf].line)));
+        let params = core::Core::functions()[sf].params;
+        for i in mi.nwritten..core::len(params) {
+            let pname = core::Core::params()[core::at(params, i)].name;
+            t.append(if i == mi.nwritten { ", taking the default of " } else { ", " });
+            t.append(core::text(pname));
+        }
+    }
+    let which = core::intern(t);
+    error(c, r12_m2("ambiguous call to ", name, ": multiple overloads match equally well", which, ""));
+}
+
+// The type of the value after reading through a plain reference, whether
+// it is an enum.
+fn r12_is_adt_val(av: core::Val) -> bool {
+    if av.ty < 0 { return false; }
+    var t = av.ty;
+    if is_plain_ref(t) {
+        let s = core::type_ref_sub(core::Core::types()[t]);
+        if s >= 0 { t = s; }
+    }
+    match core::Core::types()[t].kind {
+        Enum e => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Resolves the call c of the function name among cands (env: the
+// environment of local candidates). pre: a method call's receiver value
+// and node (prenode -1 = none, updated if the receiver is referenced);
+// nomatch: set, with a default result, instead of the "no matching
+// overload" error when has_nomatch.
+fn resolve_call(c: i64, cands: core::List, env: i64, name: i64, preval: core::Val&, prenode: i64&,
+                entryreach: bool, nomatch: bool&, has_nomatch: bool, expected: i64) -> core::Val {
+    // The argument nodes and values, as (node, value id) pairs on core
+    // scratch until the arguments are all checked.
+    let amark = core::Core::scratch().len;
+    if prenode >= 0 {
+        var v = preval;
+        var pn_node = prenode;
+        ref_arg(pn_node, v);
+        prenode = pn_node;
+        core::Core::nodes()[pn_node].expr_type = v.ty;
+        core::Core::vals().push(v);
+        core::Core::scratch().push(pn_node);
+        core::Core::scratch().push(core::Core::vals().len - 1);
+    }
+    var c_args = core::empty();
+    match core::Core::nodes()[c].kind {
+        Call cc => { c_args = cc.args; },
+        _ => {},
+    }
+    r12_set_discovering(c, true);
+    // A call argument of an already resolved callee takes its expected type
+    // from the parameter, so a defaulted generic of its own binds from there
+    // (language §7.1).
+    let single = if core::len(cands) == 1 { core::at(cands, 0) } else { -1 };
+    let off = if prenode >= 0 { 1 } else { 0 };
+    for ai in 0..core::len(c_args) {
+        let a = core::at(c_args, ai);
+        var want = -1;
+        var a_call = false;
+        match core::Core::nodes()[a].kind { Call _ => { a_call = true; }, _ => {}, }
+        if single >= 0 && a_call {
+            let sps = core::Core::functions()[single].params;
+            if ai + off < core::len(sps) {
+                let pt = core::Core::params()[core::at(sps, ai + off)].ty;
+                if pt >= 0 {
+                    var wt = core::type_ref_sub(core::Core::types()[pt]);
+                    if wt < 0 { wt = pt; }
+                    if !has_generics(wt) { want = wt; }
+                }
+            }
+        }
+        let saved_argpath = tc::Tc::st().argpath;
+        tc::Tc::st().argpath = a;
+        var v = check_v(a, want);
+        tc::Tc::st().argpath = saved_argpath;
+        if has_nomatch && is_pending_array(v.ty) {
+            nomatch = true;
+            r12_set_discovering(c, false);
+            core::Core::trim(amark);
+            return core::val_default();
+        }
+        let a_line = core::Core::nodes()[a].line;
+        require_complete(v.ty, a_line);
+        var a_node = a;
+        ref_arg(a_node, v);
+        core::Core::nodes()[a_node].expr_type = v.ty;
+        core::Core::vals().push(v);
+        core::Core::scratch().push(a_node);
+        core::Core::scratch().push(core::Core::vals().len - 1);
+    }
+    r12_set_discovering(c, false);
+    let nmark = core::Core::scratch().len;
+    var k = amark;
+    while k < nmark {
+        core::Core::scratch().push(core::Core::scratch()[k]);
+        k += 2;
+    }
+    var argnodes = core::close(nmark);
+    let vmark = core::Core::scratch().len;
+    k = amark + 1;
+    while k < nmark {
+        core::Core::scratch().push(core::Core::scratch()[k]);
+        k += 2;
+    }
+    var argvals = core::close(vmark);
+    core::Core::trim(amark);
+
+    for i in 0..core::len(cands) {
+        if core::Core::functions()[core::at(cands, i)].broken_sig { abandon(); }
+    }
+
+    var best = matchinfo_default();
+    var tied = core::empty();
+    var converting = core::empty();
+    var failures: i64 = 0;
+    match_candidates(c, cands, env, argvals, tied, converting, true, failures, name);
+    if core::len(tied) > 0 { best = tc::Tc::matchinfos()[core::at(tied, 0)]; }
+    if core::len(tied) > 1 { r12_ambiguous(c, tied, name); }
+    if core::len(tied) == 0 {
+        let v = try_dispatch(c, cands, env, argnodes, argvals, name, entryreach);
+        if v.ty >= 0 { return v; }
+        if has_nomatch {
+            nomatch = true;
+            return core::val_default();
+        }
+        if core::len(converting) == 0 {
+            for i in 0..core::len(argvals) {
+                let av = core::Core::vals()[core::at(argvals, i)];
+                if av.ty >= 0 && has_opaque(av.ty) {
+                    var ov = core::val_default();
+                    ov.ty = opaque_member();
+                    return ov;
+                }
+            }
+            for i in 0..core::len(argvals) { no_array_join(core::Core::vals()[core::at(argvals, i)]); }
+            var any_unknown = false;
+            for i in 0..core::Core::structs().len { if core::Core::structs()[i].unknown { any_unknown = true; } }
+            if any_unknown {
+                for ci in 0..core::len(cands) {
+                    let ps = core::Core::functions()[core::at(cands, ci)].params;
+                    for pi in 0..core::len(ps) {
+                        let pty = core::Core::params()[core::at(ps, pi)].ty;
+                        if pty >= 0 && mentions_unknown(pty) { abandon(); }
+                    }
+                }
+            }
+            error(c, r12_m2("no matching overload for call to ", name, "", failures, ""));
+        }
+        if core::len(converting) > 1 { r12_ambiguous(c, converting, name); }
+        best = tc::Tc::matchinfos()[core::at(converting, 0)];
+    }
+
+    let nm_is_some = has_nomatch;
+    judge_call_casts(cands, best, argnodes, argvals) { trial =>
+        var ties = core::empty();
+        var conv = core::empty();
+        var no_failures: i64 = 0;
+        match_candidates(c, cands, env, trial, ties, conv, false, no_failures, name);
+        var res = false;
+        if core::len(ties) == 1 {
+            res = same_match(tc::Tc::matchinfos()[core::at(ties, 0)], best);
+        } else {
+            var adt = false;
+            for i in 0..core::len(trial) {
+                if r12_is_adt_val(core::Core::vals()[core::at(trial, i)]) { adt = true; }
+            }
+            res = core::len(ties) == 0 && core::len(conv) == 1 && !nm_is_some && !adt
+                && same_match(tc::Tc::matchinfos()[core::at(conv, 0)], best);
+        }
+        res
+    };
+
+    contextual_float_call(c, cands, env, argnodes, argvals, best, expected, name);
+
+    var denv: i64 = -1;
+    if best.nwritten < core::len(best.paramtypes) {
+        denv = param_default_env(best);
+        add_param_defaults(c, best, argnodes, argvals, prenode >= 0, denv);
+    }
+    load_slice_args(argvals, best.paramtypes);
+    let cline = core::Core::nodes()[c].line;
+    ref_slice_args(argvals, best.paramtypes, cline);
+
+    {
+        let saved_r = tc::Tc::st().reachable;
+        tc::Tc::st().reachable = entryreach;
+        bind_branches_by_ref(argnodes, argvals, best.paramtypes, best.sf, -1, best.nwritten);
+        tc::Tc::st().reachable = saved_r;
+    }
+
+    check_excl_lends(c, argnodes, argvals, best.paramtypes);
+    check_lend_markers(c, argnodes, best.paramtypes);
+    let spec = get_or_create_spec(best, argvals, c);
+    apply_callee_shrinks(c, spec, argvals, name, argnodes);
+    apply_callee_grows(c, spec, argvals, name);
+
+    let argsreach = tc::Tc::st().reachable;
+    tc::Tc::st().reachable = entryreach;
+    recheck_args(c, cands, denv, best, argnodes, -1) { };
+
+    let best_sf = best.sf;
+    if core::Core::functions()[best_sf].is_extern {
+        var limit = core::len(best.paramtypes);
+        if core::len(argvals) < limit { limit = core::len(argvals); }
+        for i in 0..limit {
+            let pt = core::at(best.paramtypes, i);
+            if !core::type_is_ref_or_slice(core::Core::types()[pt]) || core::Core::types()[pt].cq
+                || core::Core::vals()[core::at(argvals, i)].prov.writable { continue; }
+            let pname = core::Core::params()[core::at(core::Core::functions()[best_sf].params, i)].name;
+            let pt_str = type_str(pt);
+            error(core::at(argnodes, i), r12_m3("extern fn ", name, ": parameter ", pname, " of type ", pt_str, " takes a writable value; a read-only one needs the parameter declared const (§9.5)"));
+        }
+    }
+
+    set_arg_nodes(c, argnodes);
+    let ci = r12_call_info(c, 0);
+    core::Core::callinfos()[ci].spec_ = spec;
+
+    check_callee_relative(c, spec, argvals);
+    callees_return(c, core::one(spec), argsreach);
+    return call_result(c, spec, argvals);
+}
+
+// Checks the arguments again against the parameter types of the chosen
+// overload mi; F runs in place of the argument `skip`.
+fn recheck_args<F>(c: i64, cands: core::List, denv: i64, mi: MatchInfo, argnodes: core::List&, skip: i64) {
+    let saved_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let sf = mi.sf;
+    let paramtypes = mi.paramtypes;
+    let nwritten = mi.nwritten;
+    var an = argnodes;
+    for i in 0..core::len(paramtypes) {
+        if i == skip {
+            F();
+            set_arg_node(c, i, core::at(an, i));
+            continue;
+        }
+        var an_i = core::at(an, i);
+        unref_for_value_param(an_i, core::at(paramtypes, i));
+        an = core::set_at(an, i, an_i);
+        let p_type = core::Core::params()[core::at(core::Core::functions()[sf].params, i)].ty;
+        if i < nwritten && user_ref_of(core::at(an, i)) && core::len(cands) == 1 && p_type >= 0
+            && !has_generics(p_type) {
+            var sub: i64 = -1;
+            match core::Core::types()[p_type].kind {
+                Ref x => { sub = x.sub; },
+                _ => {},
+            }
+            if sub >= 0 {
+                let loaded = load_type(sub);
+                if class_of(loaded) == core::SizeClass.Fixed {
+                    var child = core::at(an, i);
+                    match core::Core::nodes()[child].kind {
+                        Unary u => { child = u.expr; },
+                        _ => {},
+                    }
+                    let s = expr_str(child);
+                    warn(core::at(an, i), r12_m1("redundant &: ", s, " is passed by reference without it (§4.1)"));
+                }
+            }
+        }
+        if i < nwritten {
+            var node = core::at(an, i);
+            check_arg(node, core::at(paramtypes, i));
+            an = core::set_at(an, i, node);
+        } else {
+            var node = core::at(an, i);
+            let pt = core::at(paramtypes, i);
+            in_param_default(c, mi, denv, i) {
+                check_arg(node, pt);
+            };
+            an = core::set_at(an, i, node);
+        }
+        if class_of(core::at(paramtypes, i)) != core::SizeClass.Fixed {
+            core::Core::nodes()[core::at(an, i)].nf_temp = true;
+        }
+        set_arg_node(c, i, core::at(an, i));
+    }
+    argnodes = an;
+    tc::Tc::st().curdst = saved_curdst;
+}
+
+fn callees_return(c: i64, specs: core::List, argsreach: bool) {
+    var mayreturn = false;
+    for i in 0..core::len(specs) {
+        let sp = core::at(specs, i);
+        let sf = core::spec_at(sp).sf;
+        checkfree_callee(c, sf);
+        apply_callee_rebinds(sp);
+        let rec, has_rec = record_of(sp);
+        mayreturn = mayreturn || !has_rec || rec.may_return;
+    }
+    tc::Tc::st().reachable = tc::Tc::st().reachable && argsreach && mayreturn;
+}
+
+// bind_branch_by_ref for each argument but `skip`, below `end`.
+fn bind_branches_by_ref(argnodes: core::List&, argvals: core::List, paramtypes: core::List, sf: i64, skip: i64, end: i64) {
+    var limit = core::len(paramtypes);
+    if core::len(argvals) < limit { limit = core::len(argvals); }
+    if end < limit { limit = end; }
+    var an = argnodes;
+    for i in 0..limit {
+        if i != skip {
+            let decl = core::Core::params()[core::at(core::Core::functions()[sf].params, i)].ty;
+            var n = core::at(an, i);
+            let vid = core::at(argvals, i);
+            var v = core::Core::vals()[vid];
+            bind_branch_by_ref(n, v, core::at(paramtypes, i), decl);
+            an = core::set_at(an, i, n);
+            core::Core::vals()[vid] = v;
+        }
+    }
+    argnodes = an;
+}
+
+// Rechecks an argument whose value is a branch construct or a view of a
+// whole value, by reference, in the context of its parameter type pt
+// (declared: the written type, -1 = none).
+fn bind_branch_by_ref(n: i64&, v: core::Val&, pt: i64, declared: i64) {
+    var is_slice = false;
+    if declared >= 0 {
+        match core::Core::types()[declared].kind {
+            Slice s => { is_slice = true; },
+            _ => {},
+        }
+    }
+    if !is_slice { no_array_join(v); }
+    var byref = false;
+    match core::Core::types()[pt].kind {
+        Ref r => { byref = v.storagebranches && !r.has_len; },
+        _ => {},
+    }
+    if !byref { ref_copy_warnings(v); }
+    if !byref && !viewed_whole(n, v, pt) { return; }
+    let saved_curdst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = dest_default();
+    let saved_constslot = tc::Tc::st().constslot;
+    tc::Tc::st().constslot = false;
+    let saved_quiet = tc::Tc::st().quiet;
+    tc::Tc::st().quiet = true;
+
+    v = check_value(n, pt, true, false, false);
+
+    tc::Tc::st().curdst = saved_curdst;
+    tc::Tc::st().constslot = saved_constslot;
+    tc::Tc::st().quiet = saved_quiet;
+}

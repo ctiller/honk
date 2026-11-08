@@ -1,0 +1,649 @@
+// Codegen: storing values onto a construction stack: whole stores, array
+// counts, relative reference stores, slot predicates, and the central
+// gen_construct (honk0 codegen/construct_stores.rs).
+namespace cg;
+import core.core;
+import demand.core;
+import demand.cg;
+import .cg;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .cg_vals_util;
+
+fn cs_is_c_name(x: i64) -> bool {
+    let b = str_text(x);
+    if b.len == 0 { return false; }
+    if vip_is_digit(b[0]) { return false; }
+    for i in 0..b.len {
+        if !(vip_is_alpha_(b[i]) || vip_is_digit(b[i])) { return false; }
+    }
+    return true;
+}
+
+fn cs_call_bi(n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 { return -1; }
+    return core::Core::callinfos()[ci].builtin;
+}
+
+fn cs_is_unary_ref(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Unary u => { return u.op == core::TType.BitAnd; },
+        _ => { return false; },
+    }
+}
+
+fn cs_is_opt_ref(t0: i64) -> bool {
+    match core::Core::types()[t0].kind {
+        Ref r => { return r.optional; },
+        _ => { return false; },
+    }
+}
+
+// ref_info: (len storage or I32, pool node or -1, sub).
+fn cs_ref_info(t0: i64) -> core::IntStorage, i64, i64 {
+    match core::Core::types()[t0].kind {
+        Ref r => {
+            let ls = if r.has_len { r.len_storage } else { core::IntStorage.I32 };
+            return ls, r.pool, r.sub;
+        },
+        _ => { abort("ref_info on a non-reference"); },
+    }
+    return core::IntStorage.I32, -1, -1;
+}
+
+fn cs_is_var_enum(t0: i64) -> bool {
+    match core::Core::types()[t0].kind {
+        Enum e => { return e.varmode; },
+        _ => { return false; },
+    }
+}
+
+// arr_ksub: (kind, sub, is-array).
+fn cs_arr_ksub(t0: i64) -> core::ArrayKind, i64, bool {
+    match core::Core::types()[t0].kind {
+        Array a => { return a.akind, a.sub, true; },
+        _ => { return core::ArrayKind.Fixed, -1, false; },
+    }
+}
+
+fn cs_node_ty(v: i64) -> i64 {
+    let vd = core::Core::nodes()[v].vdef;
+    if vd >= 0 { return core::Core::vardefs()[vd].ty; }
+    match core::Core::nodes()[v].kind {
+        Dot d => { return vu_nt(v); },
+        Index d => { return vu_nt(v); },
+        _ => { return -1; },
+    }
+}
+
+fn cs_non_null_ref_value(v: i64) -> bool {
+    if v < 0 { return false; }
+    let ty = cs_node_ty(v);
+    if ty >= 0 && vu_is_ref(ty) { return !cs_is_opt_ref(ty); }
+    return cs_is_unary_ref(v);
+}
+
+fn cs_fail_ty(ln: core::Line, pfx: const u8[:], ty: i64) {
+    let m = mangle(ty);
+    fail(ln, f"{pfx} {str_text(m)}");
+}
+
+fn cs_arr_match_same_sub(w: i64, et: i64) -> bool {
+    if !(vu_is_array(w) && vu_is_array(et) && is_bytes_t(w) && is_bytes_t(et) && !t_eq(w, et)) { return false; }
+    return t_eq(vu_sub(w), vu_sub(et));
+}
+
+fn cs_fix_arr_bytes(w: i64, et: i64) -> bool {
+    return is_fix(et) && vu_is_array(w) && is_bytes_t(w) && (vu_is_array(et) || vu_is_slice(et));
+}
+
+fn emit_val_store(stk: i64, ty: i64, x: i64) {
+    let sz = fixed_size(ty);
+    if sz == 0 {
+        l(f"(void)({str_text(x)});");
+        return;
+    }
+    let tp = top(stk);
+    store_whole(tp, ty, x);
+    bump(stk, str_of(f"{sz}"));
+}
+
+fn store_whole(p: i64, ty: i64, x: i64) {
+    let sz = fixed_size(ty);
+    if !whole_store(ty) {
+        let cty = ct(ty, true);
+        l(f"*({str_text(cty)} *){str_text(p)} = {str_text(x)};");
+        return;
+    }
+    var v = x;
+    if !cs_is_c_name(x) {
+        v = t();
+        fixed_local(ty, v, x, false);
+    }
+    let w = t();
+    var tn: const u8[:] = "uint16_t";
+    if sz == 8 { tn = "uint64_t"; } else if sz == 4 { tn = "uint32_t"; }
+    l(f"{tn} {str_text(w)};\nGS_MEMCPY(&{str_text(w)}, &{str_text(v)}, {sz});\nGS_MEMCPY({str_text(p)}, &{str_text(w)}, {sz});");
+}
+
+fn whole_store(ty: i64) -> bool {
+    let sz = fixed_size(ty);
+    if !(sz == 2 || sz == 4 || sz == 8) { return false; }
+    match core::Core::types()[ty].kind {
+        Struct s => { return true; },
+        Variant s => { return true; },
+        Array s => { return true; },
+        Enum e => { return !e.varmode; },
+        _ => { return false; },
+    }
+}
+
+fn emit_len_check(ls: core::IntStorage, n: i64) {
+    if ls != core::IntStorage.Varint && int_size(ls) < 8 {
+        let mx = (1 << (int_size(ls) * 8)) - 1;
+        l(f"if ((uint64_t)({str_text(n)}) > {mx}ull) gs_panic(\"array length exceeds storage range\");");
+    }
+}
+
+fn emit_len_store(stk: i64, ls: core::IntStorage, n: i64) {
+    emit_len_check(ls, n);
+    let cty = int_ct(ls, true);
+    let tp = top(stk);
+    l(f"*({str_text(cty)} *){str_text(tp)} = ({str_text(cty)})({str_text(n)});");
+    bump(stk, str_of(f"{int_size(ls)}"));
+}
+
+fn emit_array_count(stk: i64, at: i64, lenlv: i64, n: i64, check: bool) {
+    if vu_is_array_kind(at, core::ArrayKind.Limited) {
+        if check { emit_len_check(core::IntStorage.U32, n); }
+        let tp = top(stk);
+        l(f"*(gs_u32 *){str_text(tp)} = (uint32_t)({str_text(n)});\n*(gs_u32 *)({str_text(tp)} + 4) = (uint32_t)({str_text(n)});");
+        bump(stk, str_of("8"));
+        return;
+    }
+    if !vu_empty(lenlv) {
+        l(f"{str_text(lenlv)} = {str_text(n)};");
+        return;
+    }
+    let ls = len_store(at);
+    if ls == core::IntStorage.Varint {
+        let tp = top(stk);
+        bump(stk, str_of(f"gs_uleb_write({str_text(tp)}, (uint64_t)({str_text(n)}))"));
+    } else {
+        if check { emit_len_check(ls, n); }
+        let cty = int_ct(ls, true);
+        let tp = top(stk);
+        l(f"*({str_text(cty)} *){str_text(tp)} = ({str_text(cty)})({str_text(n)});");
+        bump(stk, str_of(f"{int_size(ls)}"));
+    }
+}
+
+fn emit_varint_store(stk: i64, x: i64) {
+    let tp = top(stk);
+    bump(stk, str_of(f"gs_zig_write({str_text(tp)}, {str_text(x)})"));
+}
+
+fn emit_rel_range_check(rt: i64, off: i64, ln: core::Line, inroot: bool) {
+    let ls, pool, sub = cs_ref_info(rt);
+    let bits = int_size(ls) * 8;
+    if bits < 64 {
+        let la = loc_args(ln);
+        if pool >= 0 {
+            let mx = (1 << bits) - 1;
+            l(f"#if GS_STACK_RESERVE >= (1ull << {bits})\nif ((uint64_t){str_text(off)} > {mx}ull) gs_abort(GS_E_RELOFF, {str_text(la)});\n#endif");
+        } else {
+            let b1 = bits - 1;
+            let guarded = inroot && cg::Cg::st().relrootmax <= (1 << (bits - 1));
+            if guarded { l(f"#if GS_STACK_RESERVE > (1ull << {b1})"); }
+            l(f"if ({str_text(off)} < -(1LL << {b1}) || {str_text(off)} >= (1LL << {b1})) gs_abort(GS_E_RELOFF, {str_text(la)});");
+            if guarded { l("#endif"); }
+        }
+    }
+}
+
+fn rel_value(v: i64) -> RelFacts {
+    return RelFacts { nonnull: cs_non_null_ref_value(v), apart: false };
+}
+
+fn rel_slot_apart(rt: i64, holder: i64, off: i64) -> bool {
+    if !(off > 0 && vu_is_struct(holder) && is_fix(holder) && vu_is_ref(rt)) { return false; }
+    let ls, pool, sub = cs_ref_info(rt);
+    return !vu_is_ref(sub);
+}
+
+fn rel_offset(rt: i64, org: i64, rv: i64, ln: core::Line, f: RelFacts) -> i64 {
+    var opt = false;
+    var pool = false;
+    match core::Core::types()[rt].kind {
+        Ref r => { opt = r.optional; pool = r.pool >= 0; },
+        _ => {},
+    }
+    let addr = str_of(f"(uint8_t *)({str_text(rv)})");
+    let off = t();
+    let sub = str_of(f"(int64_t)({str_text(addr)} - ({str_text(org)}))");
+    var rhs = sub;
+    if opt && !f.nonnull { rhs = str_of(f"{str_text(addr)} ? {str_text(sub)} : 0"); }
+    l(f"int64_t {str_text(off)} = {str_text(rhs)};");
+    if opt && !pool && !f.apart {
+        var cond: i64 = 0;
+        if f.nonnull { cond = str_of(f"!{str_text(off)}"); } else { cond = str_of(f"{str_text(addr)} && !{str_text(off)}"); }
+        let la = loc_args(ln);
+        l(f"if ({str_text(cond)}) gs_abort(GS_E_RELNULL, {str_text(la)});");
+    }
+    return off;
+}
+
+fn emit_rel_store_at(fa: i64, rt: i64, rv: i64, ln: core::Line, inroot: bool, f: RelFacts) {
+    let ls, pool, sub = cs_ref_info(rt);
+    if ls == core::IntStorage.Varint || is_resz(sub) { abort("emit_rel_store_at: unsupported target"); }
+    let org = rel_origin(rt, fa);
+    let off = rel_offset(rt, org, rv, ln, f);
+    emit_rel_range_check(rt, off, ln, inroot);
+    let rct = rel_ct(rt);
+    l(f"*({str_text(rct)} *)({str_text(fa)}) = ({str_text(rct)}){str_text(off)};");
+}
+
+fn emit_rel_store(stk: i64, rt: i64, rv: i64, ln: core::Line, f: RelFacts) {
+    let w, pool, sub = cs_ref_info(rt);
+    let fa = t();
+    let tp = top(stk);
+    l(f"uint8_t *{str_text(fa)} = {str_text(tp)};");
+    if w == core::IntStorage.Varint {
+        if is_resz(sub) { abort("emit_rel_store: resizable target"); }
+        let org = rel_origin(rt, fa);
+        let off = rel_offset(rt, org, rv, ln, f);
+        var b: i64 = 0;
+        if pool >= 0 {
+            b = str_of(f"gs_uleb_write({str_text(fa)}, (uint64_t){str_text(off)})");
+        } else {
+            b = str_of(f"gs_zig_write({str_text(fa)}, {str_text(off)})");
+        }
+        bump(stk, b);
+    } else {
+        emit_rel_store_at(fa, rt, rv, ln, true, f);
+        bump(stk, str_of(f"{int_size(w)}"));
+    }
+}
+
+fn emit_rel_self_at(fa: i64, rt: i64, fieldoff: i64, ln: core::Line) {
+    let w, pool, sub = cs_ref_info(rt);
+    if w == core::IntStorage.Varint { abort("emit_rel_self_at: varint"); }
+    let bits = int_size(w) * 8;
+    let wn = core::int_storage_name(w);
+    if pool >= 0 {
+        let off = t();
+        let org = rel_origin(rt, fa);
+        l(f"int64_t {str_text(off)} = (int64_t)(({str_text(fa)}) - {fieldoff} - ({str_text(org)}));");
+        emit_rel_range_check(rt, off, ln, true);
+        let rct = rel_ct(rt);
+        l(f"*({str_text(rct)} *)({str_text(fa)}) = ({str_text(rct)}){str_text(off)};");
+        return;
+    }
+    if bits < 64 && fieldoff > (1 << (bits - 1)) {
+        fail(ln, f"self at offset {fieldoff} does not fit {wn}");
+    }
+    let rct = rel_ct(rt);
+    let neg = 0 - fieldoff;
+    l(f"*({str_text(rct)} *)({str_text(fa)}) = ({str_text(rct)}){neg};");
+}
+
+fn emit_rel_self_store(stk: i64, rt: i64, fieldoff: i64, ln: core::Line) {
+    let tp = top(stk);
+    emit_rel_self_at(tp, rt, fieldoff, ln);
+    let w, pool, sub = cs_ref_info(rt);
+    bump(stk, str_of(f"{int_size(w)}"));
+}
+
+fn has_uninit_slots(ty: i64) -> bool {
+    let ak, sub, is_a = cs_arr_ksub(ty);
+    if is_a {
+        return ak == core::ArrayKind.Limited
+            || (ak == core::ArrayKind.Fixed && (arr_size(ty) == 0 || has_uninit_slots(sub)));
+    }
+    match core::Core::types()[ty].kind {
+        Struct s => { return any_field(ty) { ft => has_uninit_slots(ft) }; },
+        Variant s => { return any_field(ty) { ft => has_uninit_slots(ft) }; },
+        Enum e => {
+            if e.varmode { return false; }
+            let ei = ei_of(ty);
+            let en = core::Core::enuminsts()[ei].en;
+            let room = fixed_size(ty) - tag_size(en);
+            let any_un = any_field(ty) { ft => has_uninit_slots(ft) };
+            if any_un { return true; }
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                if variant_layout(ei, vi).size < room { return true; }
+            }
+            return false;
+        },
+        _ => { return false; },
+    }
+}
+
+fn has_rel_ref(ty: i64) -> bool {
+    let ak, sub, is_a = cs_arr_ksub(ty);
+    if is_a {
+        return (ak == core::ArrayKind.Fixed || ak == core::ArrayKind.Limited) && has_rel_ref(sub);
+    }
+    match core::Core::types()[ty].kind {
+        Ref r => { return r.has_len; },
+        Enum e => {
+            if e.varmode { return false; }
+            return any_field(ty) { ft => has_rel_ref(ft) };
+        },
+        _ => { return any_field(ty) { ft => has_rel_ref(ft) }; },
+    }
+}
+
+fn is_flat_fixed(ty: i64) -> bool {
+    let ak, sub, is_a = cs_arr_ksub(ty);
+    if is_a { return ak == core::ArrayKind.Fixed && is_flat_fixed(sub); }
+    match core::Core::types()[ty].kind {
+        Struct s => { return !any_field(ty) { ft => !is_flat_fixed(ft) }; },
+        Variant s => { return !any_field(ty) { ft => !is_flat_fixed(ft) }; },
+        Enum e => { return false; },
+        _ => { return is_fix(ty) && !has_rel_ref(ty); },
+    }
+}
+
+fn compute_rel_root_max() {
+    let nv = core::Core::vardefs().len;
+    for vd in 0..nv {
+        let ty = core::Core::vardefs()[vd].ty;
+        if ty >= 0 && is_fix(ty) && has_rel_ref(ty) {
+            let sz = fixed_size(ty);
+            if sz > cg::Cg::st().relrootmax { cg::Cg::st().relrootmax = sz; }
+        }
+    }
+}
+
+fn emit_copy_elems(stk: i64, elem: i64, src: i64, n: i64) {
+    if is_fix(elem) {
+        let esz = fixed_size(elem);
+        let tp = top(stk);
+        let cf = copy_fn();
+        l(f"{str_text(cf)}({str_text(tp)}, {str_text(src)}, (size_t)(({str_text(n)}) * {esz}));");
+        bump(stk, str_of(f"({str_text(n)}) * {esz}"));
+        return;
+    }
+    let p = t();
+    let iv = t();
+    l(f"const uint8_t *{str_text(p)} = (const uint8_t *)({str_text(src)});\nfor (int64_t {str_text(iv)} = 0; {str_text(iv)} < ({str_text(n)}); {str_text(iv)}++) {{");
+    vu_ind_up();
+    let sz = t();
+    let tp = top(stk);
+    let sx = size_x(elem, p);
+    l(f"int64_t {str_text(sz)} = {str_text(sx)};\nGS_MEMCPY({str_text(tp)}, {str_text(p)}, (size_t){str_text(sz)});");
+    bump(stk, sz);
+    l(f"{str_text(p)} += {str_text(sz)};");
+    vu_ind_down();
+    l("}");
+}
+
+fn gen_src_elems(n: i64) -> SrcElems {
+    match core::Core::nodes()[n].kind {
+        StrLit sl => {
+            var vb: u8[>..] = [];
+            bytes_of_list(sl.val, vb);
+            let e = str_raw(vb);
+            return SrcElems { elems: e, n: str_of(f"{vb.len}") };
+        },
+        _ => {},
+    }
+    let ty = vu_nt(n);
+    if ty < 0 { abort("expr_type missing"); }
+    if vu_is_slice(ty) {
+        let x = gen_pure(n);
+        return SrcElems { elems: str_of(f"{str_text(x)}.data"), n: str_of(f"{str_text(x)}.len") };
+    }
+    if !(vu_is_array(ty) || vu_is_plain_ref(ty)) { abort("gen_src_elems: not an array source"); }
+    var lv = gen_loc(n);
+    if lv.t >= 0 && vu_is_ref(lv.t) { deref_loc(lv); }
+    if lv.t >= 0 && vu_is_slice(lv.t) {
+        return SrcElems { elems: str_of(f"{str_text(lv.s)}.data"), n: str_of(f"{str_text(lv.s)}.len") };
+    }
+    let v = array_view(lv);
+    let nn = t();
+    l(f"int64_t {str_text(nn)} = {str_text(v.len)};");
+    return SrcElems { elems: v.elems, n: nn };
+}
+
+// The body of gen_construct that runs inside with_open_at.
+fn cs_construct_body(n: i64, stk: i64, want: i64, lenlv: i64, et: i64, line: core::Line) {
+    match core::Core::nodes()[n].kind {
+        Call cx => {
+            if cs_call_bi(n) == core::kind_index(core::BuiltinKind.Copy) {
+                let arg0 = core::first_arg(n);
+                let target = if want >= 0 { want } else { et };
+                let lv = gen_loc(arg0);
+                if is_bytes_t(target) {
+                    construct_from_loc(lv, target, stk, lenlv, line);
+                } else {
+                    let ld = load_loc(lv, target, line);
+                    emit_val_store(stk, target, ld);
+                }
+                return;
+            }
+        },
+        _ => {},
+    }
+    if want >= 0 && cs_fix_arr_bytes(want, et) {
+        let gxd = gen_xd(n, et);
+        let s = snapshot(et, gxd);
+        construct_from_loc(loc_val(et, s), want, stk, lenlv, line);
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        Call cx => {
+            let from = adt_from(n);
+            if from >= 0 {
+                let d = dst_stack(stk, et, lenlv);
+                gen_adt_adapted(from, et, d, line) { dst => gen_call_as(n, from, dst); };
+                return;
+            }
+            construct_call(n, et, stk, want, lenlv);
+            return;
+        },
+        _ => {},
+    }
+    if want >= 0 && vu_is_rel_ref(want) && vu_is_ref(et) {
+        let gx = gen_x(n);
+        let rf = rel_value(n);
+        emit_rel_store(stk, want, gx, line, rf);
+        return;
+    }
+    if !is_bytes_t(et) {
+        if (vu_is_kind_struct_lit(n) || vu_is_kind_array_lit(n)) && has_rel_ref(et) {
+            with_cons_region(stk) { fixed_lit_at_stk(n, stk); };
+            return;
+        }
+        let gxd = gen_xd(n, et);
+        emit_val_store(stk, et, gxd);
+        return;
+    }
+    if vu_is_kind_null(n) {
+        let tp = top(stk);
+        var is_varint_ref = false;
+        match core::Core::types()[et].kind {
+            Ref r => { is_varint_ref = r.has_len && r.len_storage == core::IntStorage.Varint; },
+            _ => {},
+        }
+        if is_varint_ref {
+            l(f"*{str_text(tp)} = 0;");
+            bump(stk, str_of("1"));
+        } else {
+            let sz = fixed_size(et);
+            l(f"GS_MEMZERO({str_text(tp)}, {sz});");
+            bump(stk, str_of(f"{sz}"));
+        }
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        StrLit sl => {
+            if !vu_is_array(et) { abort("string literal into a non-array"); }
+            var vb: u8[>..] = [];
+            bytes_of_list(sl.val, vb);
+            let vlen = vb.len;
+            emit_array_count(stk, et, lenlv, str_of(f"{vlen}"), false);
+            if vlen > 0 {
+                let tp = top(stk);
+                let raw = str_raw(vb);
+                l(f"GS_MEMCPY({str_text(tp)}, {str_text(raw)}, {vlen});");
+                bump(stk, str_of(f"{vlen}"));
+            }
+            return;
+        },
+        ArrayLit al => {
+            let net = vu_nt(n);
+            if al.cap_expr < 0 || (net >= 0 && t_eq(et, net)) {
+                with_cons_region(stk) { gen_array_lit(n, stk, lenlv, et); };
+                return;
+            }
+        },
+        StructLit sl => {
+            with_cons_region(stk) { gen_struct_lit(n, stk, lenlv); };
+            return;
+        },
+        Dot d => {
+            let vi = core::Core::nodes()[n].variant;
+            if vi >= 0 {
+                let ei = ei_of(et);
+                let tc = tag_const(ei, vi);
+                emit_val_store_tag(stk, tag_store(core::Core::enuminsts()[ei].en), tc);
+                if !vu_empty(lenlv) { l(f"{str_text(lenlv)} = 0;"); }
+                return;
+            }
+        },
+        _ => {},
+    }
+    if vu_is_kind_slice_expr(n) && vu_is_array(et) {
+        let sl_t = core::slice_of(vu_sub(et), line);
+        let sx = gen_slice(n, 0);
+        let slv = loc_val(sl_t, sx);
+        gen_array_from_loc(slv, et, stk, line, lenlv);
+        return;
+    }
+    let lv = gen_loc(n);
+    construct_from_loc(lv, et, stk, lenlv, line);
+}
+
+fn gen_construct(n: i64, stk: i64, want: i64, lenlv: i64) {
+    let line = vu_line(n);
+    if fillvalues_has(n) {
+        let lv = fillvalues_get(n);
+        let tgt = if want >= 0 { want } else { lv.t };
+        if tgt < 0 { abort("target type missing"); }
+        if vu_is_rel_ref(tgt) {
+            let gx = gen_x(n);
+            let rv = rel_value(n);
+            emit_rel_store(stk, tgt, gx, line, rv);
+        } else if vu_is_varint_t(tgt) {
+            let i64_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+            let gxd = gen_xd(n, i64_t);
+            emit_varint_store(stk, gxd);
+        } else if is_bytes_t(tgt) || is_resz(tgt) {
+            construct_from_loc(lv, tgt, stk, lenlv, line);
+        } else {
+            let gxd = gen_xd(n, tgt);
+            emit_val_store(stk, tgt, gxd);
+        }
+        return;
+    }
+    let nd = nrvo_bound_at(n, stk, lenlv);
+    if nd >= 0 {
+        emit_nrvo_finish(cg::Cg::nrvos()[nd]);
+        return;
+    }
+    var et = vu_nt(n);
+    if et < 0 { abort("expr_type missing"); }
+    if vu_is_varint_t(if want >= 0 { want } else { et }) {
+        let i64_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+        let gxd = gen_xd(n, i64_t);
+        emit_varint_store(stk, gxd);
+        return;
+    }
+    if want >= 0 {
+        let w = want;
+        if cs_arr_match_same_sub(w, et) { et = w; }
+        if is_static_limited(w) && (vu_is_array(et) || vu_is_slice(et)) && !t_eq(et, w) { et = w; }
+        if needs_deref(vu_nt(n), w) {
+            if is_bytes_t(w) {
+                let lv = gen_loc(n);
+                construct_from_loc(lv, w, stk, lenlv, line);
+            } else {
+                let gxd = gen_xd(n, w);
+                emit_val_store(stk, w, gxd);
+            }
+            return;
+        }
+    }
+    if is_ctl(n) {
+        gen_any(n, dst_stack(stk, want, lenlv));
+        return;
+    }
+    let et2 = et;
+    with_open_at(stk) { cs_construct_body(n, stk, want, lenlv, et2, line); };
+}
+
+fn construct_from_loc(lv0: cg::Loc, et: i64, stk: i64, lenlv: i64, ln: core::Line) {
+    var lv = lv0;
+    var lvt = lv.t;
+    if lvt < 0 { abort("lv.t missing"); }
+    if vu_is_ref(lvt) && !vu_is_ref(et) {
+        deref_loc(lv);
+        lvt = lv.t;
+        if lvt < 0 { abort("lv.t missing"); }
+    }
+    if is_resz(et) {
+        if vu_is_slice(lvt) && vu_is_array(et) {
+            gen_array_from_loc(lv, et, stk, ln, lenlv);
+            return;
+        }
+        if vu_is_array(lvt) || t_eq(lvt, et) {
+            if t_eq(lvt, et) && !vu_is_array(et) {
+                emit_rz_copy(lv, et, stk, lenlv, ln);
+            } else {
+                gen_array_from_loc(lv, et, stk, ln, lenlv);
+            }
+            return;
+        }
+        if vu_is_enum(et) && !is_resz(lvt) {
+            gen_var_enum_from_loc(lv, et, stk);
+            if !vu_empty(lenlv) { l(f"{str_text(lenlv)} = 0;"); }
+            return;
+        }
+        cs_fail_ty(ln, "unsupported resizable construction from", lvt);
+        return;
+    }
+    if !vu_empty(lenlv) && vu_is_array(et) {
+        gen_array_from_loc(lv, et, stk, ln, lenlv);
+        return;
+    }
+    if t_eq(lvt, et) {
+        if lv.val { abort("construct_from_loc: value location"); }
+        let sz = t();
+        let tp = top(stk);
+        let sx = size_x(et, lv.s);
+        l(f"int64_t {str_text(sz)} = {str_text(sx)};\nGS_MEMCPY({str_text(tp)}, {str_text(lv.s)}, (size_t){str_text(sz)});");
+        bump(stk, sz);
+        return;
+    }
+    if vu_is_array(et) {
+        gen_array_from_loc(lv, et, stk, ln, lenlv);
+        return;
+    }
+    if cs_is_var_enum(et) {
+        gen_var_enum_from_loc(lv, et, stk);
+        return;
+    }
+    cs_fail_ty(ln, "unsupported construction adaptation to", et);
+}
+
+fn call_builds_at(c: i64, rt: i64, et: i64, lenlv: i64) -> bool {
+    if !vu_is_array(rt) || !vu_is_array(et) || t_eq(rt, et) { return true; }
+    if !vu_empty(lenlv) { return is_resz(rt) || vu_is_array_kind(rt, core::ArrayKind.Var); }
+    if is_resz(rt) { return cs_call_bi(c) < 0 || vu_is_array_kind(et, core::ArrayKind.Var); }
+    return vu_is_array_kind(rt, core::ArrayKind.Var) && vu_is_array_kind(et, core::ArrayKind.Var);
+}

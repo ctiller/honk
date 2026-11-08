@@ -1,0 +1,420 @@
+// Port of honk0 crates/honk0/src/bce/domain.rs, first half: the difference
+// constraints (query/dist/dists_from), integer bounds, and the terms of
+// products, sums, shifts and scaled values (terms of linear forms, `Lin`).
+// A `Vec<(usize, usize, i64)>` of edges is an Edge[>..]; `dists_from` fills
+// its result into `out` (a Vec<i64>, empty on entry). A closure-with-`?` becomes early returns
+// of the default term; honk0's eager `cond(c, f(), g())` argument evaluation
+// (term creation is a side effect) is kept where it happens.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_ints;
+import core.core_ast_types;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+
+struct Edge { a: i64, b: i64, w: i64 }
+
+fn scaled_bound(d: i64, xo: i64, yo: i64, m: i64, quot: bool) -> i64 {
+    let c = sadd(d, ssub(xo, yo));
+    if d == INF || c == INF || !(c > -CCAP && c < CCAP) { return INF; }
+    if !quot {
+        let r, ok = m_in(c, m);
+        return if ok { r } else { INF };
+    }
+    return if c >= 0 { (c + m - 1) / m } else { -((-c) / m) };
+}
+
+// Bce::mul_in: a * b if both are within the cap and the product too.
+fn m_in(a: i64, b: i64) -> i64, bool {
+    if a == 0 || b == 0 { return 0, true; }
+    let ina = a > -CCAP && a < CCAP;
+    let inb = b > -CCAP && b < CCAP;
+    if ina && inb {
+        let ua = if a < 0 { -a } else { a };
+        let ub = if b < 0 { -b } else { b };
+        if ua <= CCAP / ub {
+            let r = a * b;
+            if r > -CCAP && r < CCAP { return r, true; }
+        }
+    }
+    return 0, false;
+}
+
+fn query(l: Base, r: Base, c: i64) -> bool {
+    let d = dist(l, r);
+    return d != INF && d <= c;
+}
+
+fn dist(l: Base, r: Base) -> i64 {
+    if base_eq(l, r) { return 0; }
+    var to: Base[>..] = [];
+    to.push(r);
+    var out: i64[>..] = [];
+    dists_from(l, to[..], false, out);
+    return out[0];
+}
+
+fn fact(l: Base, r: Base, c: i64) { add_fact_b(l, r, c); }
+
+fn ge_zero(b: Base) { add_fact_b(z(), b, 0); }
+
+fn edge_bounds(edges: Edge[>..]&, i: i64, lo: i64, hi: i64) {
+    edges.push(Edge { a: 0, b: i, w: lo });
+    edges.push(Edge { a: i, b: 0, w: hi });
+}
+
+fn node_idx(nodes: Base[>..]&, b: Base) -> i64 {
+    for p in 0..nodes.len { if base_eq(nodes[p], b) { return p; } }
+    return -1;
+}
+
+// dists_from(l, to, rev): shortest distances (Bellman-Ford over the facts and
+// the bounds of each base) from l to each of `to`; INF when there is none.
+fn dists_from(l: Base, to: const Base[:], rev: bool, out: i64[>..]&) {
+    var nodes: Base[>..] = [];
+    nodes.push(z());
+    nodes.push(l);
+    for k in 0..to.len { push_uniq(nodes, to[k]); }
+    let facts = bce::Bc::st().flow.facts;
+    for k in 0..core::len(facts) {
+        let f = fact_at(facts, k);
+        push_uniq(nodes, f.l);
+        push_uniq(nodes, f.r);
+    }
+    var i = 0;
+    while i < nodes.len {
+        let b = nodes[i];
+        let pid, slack0 = index_bound_of(b);
+        if pid >= 0 { push_uniq(nodes, len_base(pid)); }
+        if b.kind == BaseKind.Var {
+            let v = bce::Bc::var_of()[b.id];
+            let le = map_list_get(core::TAG_BCE_LE_LEN, v);
+            for k in 0..core::len(le) {
+                let p = pair_a(core::at(le, k));
+                if le_len_holds(b, v, p) { push_uniq(nodes, len_base(p)); }
+            }
+        }
+        i++;
+    }
+    var edges: Edge[>..] = [];
+    for k in 0..core::len(facts) {
+        let f = fact_at(facts, k);
+        let a = node_idx(nodes, f.l);
+        let b = node_idx(nodes, f.r);
+        if a >= 0 && b >= 0 { edges.push(Edge { a: a, b: b, w: f.c }); }
+    }
+    for ni in 0..nodes.len {
+        let b = nodes[ni];
+        let pid, slack = index_bound_of(b);
+        let vi0 = if pid >= 0 { node_idx(nodes, len_base(pid)) } else { -1 };
+        if vi0 >= 0 { edges.push(Edge { a: ni, b: vi0, w: slack }); }
+        match b.kind {
+            Len => {
+                let c = bce::Bc::places()[b.id].cap;
+                let hi = if c >= 0 && c < LEN_MAX { c } else { LEN_MAX };
+                edge_bounds(edges, ni, 0, hi);
+            },
+            Tmp => {
+                if tmp_ival_has(b.id) {
+                    let lo, hi = tmp_ival_get(b.id);
+                    edge_bounds(edges, ni, ssub(0, lo), hi);
+                }
+            },
+            Var => {
+                let v = bce::Bc::var_of()[b.id];
+                let vty = core::Core::vardefs()[v].ty;
+                if vty >= 0 {
+                    let s, isint = prim_int(vty);
+                    if isint && core::int_bits(s) < 64 {
+                        let lo, hi = core::int_range(s);
+                        edge_bounds(edges, ni, -lo, hi);
+                    }
+                }
+                let idx_or_ge0 = vty >= 0 && (ge0(v) || core::type_is_index_t(core::Core::types()[vty]));
+                if idx_or_ge0 { edges.push(Edge { a: 0, b: ni, w: 0 }); }
+                let le = map_list_get(core::TAG_BCE_LE_LEN, v);
+                for k in 0..core::len(le) {
+                    let p = pair_a(core::at(le, k));
+                    let c = pair_b(core::at(le, k));
+                    let vi = node_idx(nodes, len_base(p));
+                    if vi >= 0 && le_len_holds(b, v, p) { edges.push(Edge { a: ni, b: vi, w: c }); }
+                }
+            },
+            _ => {},
+        }
+    }
+    var d: i64[>..] = [];
+    for k in 0..nodes.len { d.push(INF); }
+    let lp = node_idx(nodes, l);
+    if lp >= 0 { d[lp] = 0; }
+    for round in 0..nodes.len {
+        var ch = false;
+        for k in 0..edges.len {
+            let e = edges[k];
+            let u = if rev { e.b } else { e.a };
+            let v = if rev { e.a } else { e.b };
+            let nd = sadd(d[u], e.w);
+            if d[u] != INF && nd < d[v] {
+                d[v] = nd;
+                ch = true;
+            }
+        }
+        if !ch { break; }
+    }
+    for k in 0..to.len {
+        let x = node_idx(nodes, to[k]);
+        out.push(if x >= 0 { d[x] } else { INF });
+    }
+}
+
+fn bounds_of(t: Term) -> Ival {
+    if !t.ok { return ival_default(); }
+    if t.b.kind == BaseKind.Zero { return ok_ival(t.off, t.off); }
+    let d0 = dist(t.b, z());
+    let d1 = dist(z(), t.b);
+    let hi = sadd(d0, t.off);
+    let lo = sadd(ssub(0, d1), t.off);
+    return if cap_range(lo, hi) { ok_ival(lo, hi) } else { ival_default() };
+}
+
+// op_type: the type of a Binary node's lhs, -1 for none.
+fn op_type(b: i64) -> i64 {
+    match core::Core::nodes()[b].kind {
+        Binary x => { return core::Core::nodes()[x.lhs].expr_type; },
+        _ => { return -1; },
+    }
+}
+
+fn machine_int(t: i64) -> bool {
+    if t < 0 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => { return valid_quot_s(p.v); },
+        _ => { return false; },
+    }
+}
+
+fn fits_type(t: i64, lo: i64, hi: i64) -> bool {
+    if !machine_int(t) { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            let a, b = core::int_range(p.v);
+            return lo >= a && hi <= b;
+        },
+        _ => { return false; },
+    }
+}
+
+fn ival_term(t: i64, lo: i64, hi: i64) -> Term {
+    if !fits_type(t, lo, hi) { return term_default(); }
+    let m = tmp_base();
+    tmp_ival_set(m.id, lo, hi);
+    return ok_term(m, 0);
+}
+
+fn mul_term(b: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let t = op_type(b);
+    if t < 0 || !machine_int(t) { return term_default(); }
+    let lhs, rhs, bop = bin_args(b);
+    if lhs < 0 { return term_default(); }
+    let lt = term_of(lhs);
+    if !lt.ok { return term_default(); }
+    let rt = term_of(rhs);
+    if !rt.ok { return term_default(); }
+    if rt.b.kind == BaseKind.Zero && rt.off >= 1 { return scaled_term(t, lt, rt.off); }
+    if lt.b.kind == BaseKind.Zero && lt.off >= 1 { return scaled_term(t, rt, lt.off); }
+    let li = bounds_of(lt);
+    let ri = bounds_of(rt);
+    if !(li.ok && ri.ok) { return term_default(); }
+    let a = li.lo;
+    let b2 = li.hi;
+    let c = ri.lo;
+    let d = ri.hi;
+    let v1, o1 = m_in(a, c);
+    if !o1 { return term_default(); }
+    let v2, o2 = m_in(a, d);
+    if !o2 { return term_default(); }
+    let v3, o3 = m_in(b2, c);
+    if !o3 { return term_default(); }
+    let v4, o4 = m_in(b2, d);
+    if !o4 { return term_default(); }
+    var mn = v1;
+    var mx = v1;
+    if v2 < mn { mn = v2; }
+    if v3 < mn { mn = v3; }
+    if v4 < mn { mn = v4; }
+    if v2 > mx { mx = v2; }
+    if v3 > mx { mx = v3; }
+    if v4 > mx { mx = v4; }
+    return ival_term(t, mn, mx);
+}
+
+// ival_sum_term's `near` closure.
+fn near(s: Term, x: Term, plo: i64, phi: i64) {
+    let ok = small_off(plo) && small_off(phi) && small_off(phi - plo);
+    if ok {
+        fact(s.b, x.b, sadd(x.off, phi));
+        fact(x.b, s.b, ssub(0, sadd(x.off, plo)));
+    }
+}
+
+fn ival_sum_term(b: i64, lt: Term, rt: Term) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let li = bounds_of(lt);
+    let ri = bounds_of(rt);
+    if !(li.ok && ri.ok) { return term_default(); }
+    let lhs, rhs, op = bin_args(b);
+    let minus = lhs >= 0 && op == core::TType.Minus;
+    let rlo = if minus { -ri.hi } else { ri.lo };
+    let rhi = if minus { -ri.lo } else { ri.hi };
+    let lo = li.lo + rlo;
+    let hi = li.hi + rhi;
+    if !(lo >= -CCAP && hi <= CCAP) { return term_default(); }
+    let s = ival_term(op_type(b), lo, hi);
+    if !s.ok { return term_default(); }
+    near(s, lt, rlo, rhi);
+    if !minus { near(s, rt, li.lo, li.hi); }
+    return s;
+}
+
+fn narrow_step_term(t: i64, x: Term, d: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills || !cmp_admissible(x) { return term_default(); }
+    if t < 0 { return term_default(); }
+    let s, isint = prim_int(t);
+    if !isint { return term_default(); }
+    let lo, hi = core::int_range(s);
+    let off = sadd(x.off, d);
+    if !(d > lo - hi - 1 && d < hi - lo + 1 && small_off(off)) { return term_default(); }
+    let res = ival_term(t, lo, hi);
+    if !res.ok { return term_default(); }
+    let q_bnd = if d >= 0 { ssub(hi, off) } else { ssub(off, lo) };
+    let fits = if d >= 0 { query(x.b, z(), q_bnd) } else { query(z(), x.b, q_bnd) };
+    if d >= 0 || fits { fact(res.b, x.b, off); }
+    if d <= 0 || fits { fact(x.b, res.b, ssub(0, off)); }
+    return res;
+}
+
+fn tmp_b(id: i64) -> Base { return Base { kind: BaseKind.Tmp, id: id, g: 0 }; }
+
+fn lin_exact(l: Lin) -> bool {
+    return l.exact || (l.quot && l.x.off > 0 && query(z(), tmp_b(l.tmp), 0));
+}
+
+fn add_lin(l: Lin) {
+    var lins = bce::Bc::st().flow.lins;
+    if core::len(lins) >= 16 {
+        var pos = 0;
+        for i in 0..core::len(lins) {
+            if !mentioned(tmp_b(lin_at(lins, i).tmp)) { pos = i; break; }
+        }
+        lins = ids_remove(lins, pos);
+    }
+    bce::Bc::st().flow.lins = ids_push(lins, lin_new(l));
+}
+
+fn lin_relate_lin(l0: Lin) {
+    var l = l0;
+    var to: Base[>..] = [];
+    var who: i64[>..] = [];
+    if lin_exact(l) {
+        l.exact = true;
+        let lins = bce::Bc::st().flow.lins;
+        for i in 0..core::len(lins) {
+            let e = lin_at(lins, i);
+            let m_lin = e.m == l.m && e.quot == l.quot && lin_exact(e);
+            if m_lin && mentioned(tmp_b(e.tmp)) {
+                to.push(e.x.b);
+                who.push(i);
+            }
+        }
+    }
+    if to.len > 0 {
+        var fwd: i64[>..] = [];
+        var bwd: i64[>..] = [];
+        dists_from(l.x.b, to[..], false, fwd);
+        dists_from(l.x.b, to[..], true, bwd);
+        for k in 0..who.len {
+            let e = lin_at(bce::Bc::st().flow.lins, who[k]);
+            let et = e.tmp;
+            let ex = e.x.off;
+            let c1 = scaled_bound(fwd[k], l.x.off, ex, l.m, l.quot);
+            if c1 != INF { fact(tmp_b(l.tmp), tmp_b(et), c1); }
+            let c2 = scaled_bound(bwd[k], ex, l.x.off, l.m, l.quot);
+            if c2 != INF { fact(tmp_b(et), tmp_b(l.tmp), c2); }
+        }
+    }
+    add_lin(l);
+}
+
+fn scaled_term(t: i64, x: Term, m: i64) -> Term {
+    let xi = bounds_of(x);
+    let lo, o1 = m_in(xi.lo, m);
+    if !o1 { return term_default(); }
+    let hi, o2 = m_in(xi.hi, m);
+    if !o2 { return term_default(); }
+    if !(xi.ok && fits_type(t, lo, hi)) { return term_default(); }
+    let early_z = ival_term(t, lo, hi);
+    if x.b.kind == BaseKind.Zero { return early_z; }
+    if m == 1 { return x; }
+    let lins = bce::Bc::st().flow.lins;
+    for i in 0..core::len(lins) {
+        let e = lin_at(lins, i);
+        if !e.quot && e.m == m && base_eq(e.x.b, x.b) {
+            let d, dok = m_in(x.off - e.x.off, m);
+            if dok && small_off(d) { return ok_term(tmp_b(e.tmp), d); }
+        }
+    }
+    let r = ival_term(t, lo, hi);
+    if xi.lo >= 0 { fact(x.b, r.b, ssub(0, x.off)); }
+    lin_relate_lin(Lin { tmp: r.b.id, x: x, m: m, quot: false, exact: true });
+    return r;
+}
+
+fn shl_term(b: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills { return term_default(); }
+    let t = op_type(b);
+    if t < 0 { return term_default(); }
+    let s, isint = prim_int(t);
+    if !isint || !valid_quot_s(s) { return term_default(); }
+    let lhs, rhs, bop = bin_args(b);
+    if lhs < 0 { return term_default(); }
+    let kt = term_of(rhs);
+    if !kt.ok { return term_default(); }
+    if kt.b.kind != BaseKind.Zero { return term_default(); }
+    let k = kt.off & (core::int_bits(s) - 1);
+    if !(k < 60) { return term_default(); }
+    let xt = term_of(lhs);
+    if !xt.ok { return term_default(); }
+    return scaled_term(t, xt, 1 << k);
+}
+
+fn quot_back_term(t: Term) {
+    if !(t.ok && bce::Bc::st().mode != Mode.Kills && t.b.kind == BaseKind.Tmp) { return; }
+    let lins = bce::Bc::st().flow.lins;
+    var found = false;
+    var l = lin_default();
+    for i in 0..core::len(lins) {
+        let e = lin_at(lins, i);
+        if e.tmp == t.b.id && e.quot && lin_exact(e) { l = e; found = true; break; }
+    }
+    if !found { return; }
+    let x = l.x;
+    let m = l.m;
+    let up = dist(t.b, z());
+    let dn = dist(z(), t.b);
+    if up > -CCAP && up < CCAP {
+        let v, ok = m_in(sadd(up, 1), m);
+        if ok { fact(x.b, z(), ssub(v - 1, x.off)); }
+    }
+    if dn > -CCAP && dn < CCAP {
+        let v, ok = m_in(ssub(0, dn), m);
+        if ok { fact(z(), x.b, ssub(x.off, v)); }
+    }
+}

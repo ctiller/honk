@@ -1,0 +1,225 @@
+// Port of honk0 crates/honk0/src/codegen/builtins_threads_bytes.rs, the first
+// half: the image of a resizable value, the globals a thread entry reaches,
+// the thread spawn and its thunk's name. (The thunk's body and the bytes
+// builtins are honkc/cg_builtins_threads_bytes2.honk.) A `&str` of generated
+// code is a Str; a `Vec<String>` result is a List of Strs.
+namespace cg;
+import core.core;
+import demand.core;
+import .cg;
+import demand.cg;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.builtins;
+import core.core_ast;
+import core.core_ast_ints;
+import core.core_ast_names;
+import core.core_ast_token;
+import core.core_ast_vec;
+import front.clone;
+import front.clone_walk;
+import front.clone_named;
+import .cg_state;
+import .cg_stacks;
+import .cg_mod;
+import .cg_types_layout;
+import .cg_types_mangle;
+import .cg_types_ct_size;
+
+fn emit_rz_image(src0: cg::Loc, ty: i64, stk: i64, ln: core::Line) {
+    var src = src0;
+    let i64_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+    if is_frame_obj(ty) {
+        if !src.val { src = fo_view(src); }
+        let th = fo_tail_hdr(ty, src.s);
+        let lenx = str_of(f"{str_text(th)}.len");
+        emit_val_store(stk, i64_t, lenx);
+        let pre = fo_prefix_size(ty);
+        let tp = top(stk);
+        l(f"GS_MEMCPY({str_text(tp)}, &{str_text(src.s)}, {str_text(pre)});");
+        bump(stk, pre);
+        let tail_sub = fo_tail_arr(ty);
+        let elem = core::type_array_sub(core::Core::types()[tail_sub]);
+        let base = str_of(f"{str_text(th)}.base");
+        emit_copy_elems(stk, elem, base, lenx);
+        return;
+    }
+    let cntp = t();
+    let tp = top(stk);
+    l(f"gs_i64 *{str_text(cntp)} = (gs_i64 *){str_text(tp)};");
+    let lenv = t();
+    l(f"int64_t {str_text(lenv)};");
+    emit_val_store(stk, i64_t, lits("0"));
+    emit_rz_copy(src, ty, stk, lenv, ln);
+    l(f"*{str_text(cntp)} = {str_text(lenv)};");
+}
+
+// The traversal state of thread_globals: sets of ids kept under map tags
+// keyed (serial, id): the specs seen, the named variables, the named types.
+fn tg_name(serial: i64, v: i64) {
+    if core::map_has(core::TAG_CG_TG_NAMED, serial, v) { return; }
+    core::map_set(core::TAG_CG_TG_NAMED, serial, v, 1);
+    let cs = core::Core::vardefs()[v].components;
+    for i in 0..core::len(cs) { tg_name(serial, core::at(cs, i)); }
+}
+
+fn tg_walk(n: i64, serial: i64, seen: i64) {
+    clone::node_named_arrays(n, seen) { a, b => tg_name(serial, a); };
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            let v = core::Core::nodes()[n].vdef;
+            if v >= 0 && core::Core::vardefs()[v].is_global { tg_name(serial, v); }
+        },
+        Call cc => {
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 {
+                let info = core::Core::callinfos()[ci];
+                if info.spec_ >= 0 { tg_rec(info.spec_, serial, seen); }
+                for i in 0..core::len(info.dispatch) { tg_rec(core::at(info.dispatch, i), serial, seen); }
+                for i in 0..core::len(info.fmt_specs) {
+                    tg_rec(core::Core::pairs()[core::at(info.fmt_specs, i)].b, serial, seen);
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::run_children(n) { ch => tg_walk(ch, serial, seen); };
+}
+
+fn tg_rec(sp: i64, serial: i64, seen: i64) {
+    if core::map_has(core::TAG_CG_TG_SPECS, serial, sp) { return; }
+    core::map_set(core::TAG_CG_TG_SPECS, serial, sp, 1);
+    let body = core::spec_at(sp).body;
+    if body < 0 { return; }
+    tg_walk(body, serial, seen);
+}
+
+fn thread_globals(entry: i64) -> core::List {
+    if core::map_has(core::TAG_CG_THREADGLOBALS, entry, 0) {
+        return core::pair_list(core::map_get(core::TAG_CG_THREADGLOBALS, entry, 0));
+    }
+    let serial = clone::seen_new();
+    let seen = clone::seen_new();
+    tg_rec(entry, serial, seen);
+    // A root global lives in its components: tg_name already named them.
+    let out = cg::Cg::scratch().len;
+    for gi in 0..core::globals_len() {
+        let g = core::globals_at(gi);
+        let dm = core::Core::scratch().len;
+        let gd = core::Core::nodes()[g].defs;
+        for k in 0..core::len(gd) { core::Core::scratch().push(core::at(gd, k)); }
+        var i = dm;
+        while i < core::Core::scratch().len {
+            let cs = core::Core::vardefs()[core::Core::scratch()[i]].components;
+            for k in 0..core::len(cs) { core::Core::scratch().push(core::at(cs, k)); }
+            i += 1;
+        }
+        i = dm;
+        while i < core::Core::scratch().len {
+            let d = core::Core::scratch()[i];
+            if core::map_has(core::TAG_CG_TG_NAMED, serial, d)
+                && !core::map_has(core::TAG_CG_GSTATIC, d, 0)
+                && !set_has(core::TAG_CG_GSHARED, d) {
+                cg::Cg::scratch().push(d);
+            }
+            i += 1;
+        }
+        core::Core::trim(dm);
+    }
+    let res = scr_list(out);
+    core::map_set(core::TAG_CG_THREADGLOBALS, entry, 0, core::list_pair(res));
+    return res;
+}
+
+fn emit_thread_spawn(c: i64, an: core::List) -> core::List {
+    cg::Cg::st().usesthreads = true;
+    let ci = core::Core::nodes()[c].call_info;
+    let sp = core::Core::callinfos()[ci].spec_;
+    if sp < 0 { abort("spec missing"); }
+    let thunk = ensure_thread_thunk(sp);
+    var stk: i64 = 0;
+    let base = bytes_temp(stk);
+    let arg_types = core::spec_at(sp).arg_types;
+    let i64_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.I64));
+    for i in 0..core::len(arg_types) {
+        let pt = core::at(arg_types, i);
+        if !is_resz(pt) {
+            gen_construct(core::at(an, 1 + i), stk, pt, 0);
+            continue;
+        }
+        let szp = t();
+        let tp1 = top(stk);
+        l(f"gs_i64 *{str_text(szp)} = (gs_i64 *){str_text(tp1)};");
+        bump(stk, lits("8"));
+        let cntp = t();
+        let tp2 = top(stk);
+        l(f"gs_i64 *{str_text(cntp)} = (gs_i64 *){str_text(tp2)};");
+        emit_val_store(stk, i64_t, lits("0"));
+        if is_frame_obj(pt) {
+            let pre = fo_prefix_size(pt);
+            let pp = t();
+            let h = t();
+            let tp3 = top(stk);
+            l(f"uint8_t *{str_text(pp)} = {str_text(tp3)};");
+            bump(stk, pre);
+            let cty = ct(pt, true);
+            l(f"{str_text(cty)} {str_text(h)};");
+            gen_construct(core::at(an, 1 + i), stk, pt, h);
+            let tail_hdr = fo_tail_hdr(pt, h);
+            l(f"*{str_text(cntp)} = {str_text(tail_hdr)}.len;\nGS_MEMCPY({str_text(pp)}, &{str_text(h)}, {str_text(pre)});");
+        } else {
+            let lenv = str_of(f"(*{str_text(cntp)})");
+            gen_construct(core::at(an, 1 + i), stk, pt, lenv);
+        }
+        let tp4 = top(stk);
+        l(f"*{str_text(szp)} = {str_text(tp4)} - (uint8_t *)({str_text(szp)} + 1);");
+    }
+    let t_globals = thread_globals(sp);
+    for gi in 0..core::len(t_globals) {
+        let d = core::at(t_globals, gi);
+        let szp = t();
+        let tp1 = top(stk);
+        l(f"gs_i64 *{str_text(szp)} = (gs_i64 *){str_text(tp1)};");
+        bump(stk, lits("8"));
+        let lv = var_loc(d);
+        let d_type = core::Core::vardefs()[d].ty;
+        if d_type < 0 { abort("global type missing"); }
+        if is_resz(d_type) {
+            emit_rz_image(lv, d_type, stk, core::Core::nodes()[c].line);
+        } else if is_bytes_t(d_type) {
+            let n = t();
+            let szx = size_x(d_type, lv.s);
+            let tp2 = top(stk);
+            l(f"int64_t {str_text(n)} = {str_text(szx)};\nGS_MEMCPY({str_text(tp2)}, {str_text(lv.s)}, (size_t){str_text(n)});");
+            bump(stk, n);
+        } else {
+            let fsz = fixed_size(d_type);
+            let tp2 = top(stk);
+            l(f"GS_MEMCPY({str_text(tp2)}, &{str_text(lv.s)}, {fsz});");
+            bump(stk, str_of(f"{fsz}"));
+        }
+        let tp5 = top(stk);
+        l(f"*{str_text(szp)} = {str_text(tp5)} - (uint8_t *)({str_text(szp)} + 1);");
+    }
+    let id = t();
+    let tp6 = top(stk);
+    let bk = core::Core::callinfos()[ci].builtin;
+    let cont: const u8[:] = if bk == core::kind_index(core::BuiltinKind.ThreadSpawnContained) { "1" } else { "0" };
+    l(f"int64_t {str_text(id)} = gs_thread_spawn({str_text(thunk)}, {str_text(base)}, {str_text(tp6)} - {str_text(base)}, {cont});");
+    let mark = cg::Cg::scratch().len;
+    cg::Cg::scratch().push(id);
+    return scr_list(mark);
+}
+
+fn ensure_thread_thunk(sp: i64) -> i64 {
+    if core::map_has(core::TAG_CG_THUNKS, sp, 0) { return core::map_get(core::TAG_CG_THUNKS, sp, 0); }
+    let sf = core::spec_at(sp).sf;
+    let fd = core::Core::functions()[sf];
+    let sn = sanitize_ns(core::text(fd.ns), core::text(fd.name));
+    let name = unique(f"gs_tmain_{str_text(sn)}");
+    core::map_set(core::TAG_CG_THUNKS, sp, 0, name);
+    format(cg::Cg::protos(), f"static void {str_text(name)}(uint8_t *p);\n");
+    return name;
+}

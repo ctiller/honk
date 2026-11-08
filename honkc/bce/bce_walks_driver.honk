@@ -1,0 +1,372 @@
+// Port of honk0 crates/honk0/src/bce/walks_driver.rs, second half: setting up
+// a body, analyzing it in its three modes, the call graph, the effect
+// summaries, and the whole-program run.
+//
+// Conventions (honkc/bce_state.honk): `uses` and the visited set are om
+// owners; a spec's candidate, wkinds and effects records are pool entries.
+// verify_annotations returns the failure count and the text of its messages
+// (honk0 prints them to stderr as it goes; the caller prints the text).
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import core.map;
+import core.maptags;
+import core.sym;
+import core.core_ast_display;
+import core.core_ast_nodes;
+import core.core_ast_types;
+import core.core_ast_ir;
+import core.core_ast_vec;
+import .bce_sets;
+import .bce_state;
+
+fn mark(n: i64) { bce_mark(n); }
+
+fn walk_lval_parts(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Dot d => { walk(d.obj); return; },
+        _ => {},
+    }
+    if !is_ident_node(n) { walk(n); }
+}
+
+fn reset_body() {
+    bce::Bc::st().flow = flow_default();
+    bce::Bc::trim_places(0);
+    bce::Bc::trim_inl_locals(0);
+    place_ids_clear();
+    om_clear(core::TAG_BCE_ADDROF);
+    om_clear(core::TAG_BCE_INT_VARS);
+    om_clear(core::TAG_BCE_WDECL);
+    om_clear(core::TAG_BCE_WBAD);
+    om_clear(core::TAG_BCE_WKINDS);
+    om_clear(core::TAG_BCE_REL_PIDS);
+    om_clear(core::TAG_BCE_DERIVED);
+    om_clear(core::TAG_BCE_EFFECTFUL_TERMS);
+    om_clear(core::TAG_BCE_CANDS);
+    om_clear(core::TAG_BCE_GE0);
+    om_clear(core::TAG_BCE_LE_LEN);
+    om_clear(core::TAG_BCE_REBOUND);
+    om_clear(core::TAG_BCE_MONO);
+    om_clear(core::TAG_BCE_OWN_VARS);
+    om_clear(core::TAG_BCE_CLASS_PARAMS);
+    om_clear(core::TAG_BCE_OWN_CLASSES);
+    om_clear(core::TAG_BCE_ALIAS_ULT);
+}
+
+fn setup_spec(sp: i64) {
+    reset_body();
+    let params = core::spec_at(sp).params;
+    let class_roots = core::spec_at(sp).class_roots;
+    let body = core::spec_at(sp).body;
+    for j in 0..core::len(params) {
+        let p = core::at(params, j);
+        om_add(core::TAG_BCE_OWN_VARS, p);
+        let vd = core::Core::vardefs()[p];
+        if vd.ty >= 0 && core::type_is_ref_or_slice(core::Core::types()[vd.ty]) {
+            let rv = core::roots_root(vd.ref_prov.roots);
+            if rv >= 0 {
+                map_list_set(core::TAG_BCE_CLASS_PARAMS, rv, ids_push(map_list_get(core::TAG_BCE_CLASS_PARAMS, rv), j));
+            }
+        }
+    }
+    for i in 0..core::len(class_roots) { om_add(core::TAG_BCE_OWN_CLASSES, core::at(class_roots, i)); }
+    index_places();
+    if body >= 0 { mark(body); }
+}
+
+fn walk_body_mode(body: i64, sp: i64, mode: Mode) {
+    bce::Bc::st().mode = mode;
+    bce::Bc::st().flow = flow_default();
+    apply_site_facts(sp);
+    om_clear(core::TAG_BCE_DERIVED);
+    walk(body);
+}
+
+fn analyze_body(sp: i64) {
+    let body = core::spec_at(sp).body;
+    if body < 0 { return; }
+    setup_spec(sp);
+    let g_c = core::map_get(core::TAG_BCE_OMLOG, core::TAG_BCE_GGE0, -1);
+    let g_n = if g_c < 0 { 0 } else { g_c };
+    for i in 0..g_n {
+        let v = core::map_get(core::TAG_BCE_OMLOG, core::TAG_BCE_GGE0, i);
+        if om_get(core::TAG_BCE_GGE0, v) == 1 { om_add(core::TAG_BCE_GE0, v); }
+    }
+
+    let b = om_new();
+    let s = om_new();
+    let vb = om_new();
+    let rb = om_take(core::TAG_BCE_REBOUND);
+    with_kills_scope(b, s, vb, rb) {
+        bce::Bc::st().flow = flow_default();
+        walk(body);
+    };
+    om_clear(core::TAG_BCE_REBOUND);
+    om_extend(core::TAG_BCE_REBOUND, rb);
+
+    let wd = om_sorted(core::TAG_BCE_WDECL);
+    for i in 0..core::len(wd) {
+        let v = core::at(wd, i);
+        let d = core::Core::vardefs()[v];
+        let ok = !d.captured && !d.is_global && !d.is_param;
+        if ok && !om_has(core::TAG_BCE_WBAD, v) && !om_has(core::TAG_BCE_ADDROF, v) && int_base_var(v) {
+            let ci = cand_entry(v);
+            if om_has(core::TAG_BCE_REL_PIDS, v) {
+                let pids = om_sorted(om_get(core::TAG_BCE_REL_PIDS, v));
+                var stop = false;
+                for k in 0..core::len(pids) {
+                    if stop { continue; }
+                    let p = core::at(pids, k);
+                    if core::len(bce::Bc::cand_v()[ci].le) >= 8 { stop = true; continue; }
+                    var rv = -1;
+                    if p >= 0 && p < bce::Bc::places().len { rv = bce::Bc::places()[p].root_v; }
+                    if !om_has(s, p) && !(rv >= 0 && om_has(vb, rv)) {
+                        bce::Bc::cand_v()[ci].le = core::push(bce::Bc::cand_v()[ci].le, pair_new(p, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    if om_len(core::TAG_BCE_CANDS) > 0 {
+        walk_body_mode(body, sp, Mode.Record);
+        let cs = om_sorted(core::TAG_BCE_CANDS);
+        for i in 0..core::len(cs) {
+            let v = core::at(cs, i);
+            let c = bce::Bc::cand_v()[om_get(core::TAG_BCE_CANDS, v)];
+            if !c.decl_seen { continue; }
+            if c.ge0 { om_add(core::TAG_BCE_GE0, v); }
+            if core::len(c.le) > 0 { map_list_set(core::TAG_BCE_LE_LEN, v, c.le); }
+            var wk = wkinds_default();
+            let wi = om_get(core::TAG_BCE_WKINDS, v);
+            if wi >= 0 { wk = bce::Bc::wkind_v()[wi]; }
+            let dec = !wk.inc && (!wk.setw || c.set_dec);
+            let inc = !wk.dec && (!wk.setw || c.set_inc);
+            if c.wrap_free && dec != inc { om_set(core::TAG_BCE_MONO, v, if inc { 1 } else { -1 }); }
+        }
+    }
+
+    walk_body_mode(body, sp, Mode.Judge);
+}
+
+fn note_site(sp: i64, from: i64, uses: i64) {
+    let ns = om_get(core::TAG_BCE_NSITES, sp);
+    om_set(core::TAG_BCE_NSITES, sp, (if ns < 0 { 0 } else { ns }) + 1);
+    let u = om_get(uses, sp);
+    om_set(uses, sp, (if u < 0 { 0 } else { u }) + 1);
+    if from >= 0 {
+        map_list_set(core::TAG_BCE_CALLEES, from, ids_push(map_list_get(core::TAG_BCE_CALLEES, from), sp));
+    }
+}
+
+fn call_sites_in(n: i64, from: i64, uses: i64) {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        if info.spec_ >= 0 {
+            if info.builtin < 0 {
+                note_site(info.spec_, from, uses);
+            } else {
+                om_add(core::TAG_BCE_OPAQUE_SITES, info.spec_);
+            }
+        }
+        for i in 0..core::len(info.fmt_specs) {
+            let fs = pair_b(core::at(info.fmt_specs, i));
+            om_add(core::TAG_BCE_OPAQUE_SITES, fs);
+            let u = om_get(uses, fs);
+            om_set(uses, fs, (if u < 0 { 0 } else { u }) + 1);
+        }
+        for i in 0..core::len(info.dispatch) { note_site(core::at(info.dispatch, i), from, uses); }
+    }
+    clone::run_children(n) { ch => call_sites_in(ch, from, uses); };
+}
+
+fn build_call_graph() {
+    let uses = om_new();
+    let nf = core::Core::fnspecs().len;
+    for sp in 0..nf {
+        let fs = core::spec_at(sp);
+        if fs.live && fs.body >= 0 { call_sites_in(fs.body, sp, uses); }
+    }
+    core::for_each_root_tree() { rt => call_sites_in(rt, -1, uses); };
+
+    for i in 0..nf {
+        let sp = core::spec_at(i);
+        var u = om_get(uses, i);
+        if u < 0 { u = 0; }
+        if sp.live && (u != sp.uses || core::Core::functions()[sp.sf].is_export) { om_add(core::TAG_BCE_OPAQUE_SITES, i); }
+    }
+
+    let vis = om_new();
+    bce::Bc::trim_callees_first(0);
+    for sp in 0..nf {
+        if core::spec_at(sp).live { visit_callees(sp, vis); }
+    }
+}
+
+fn visit_callees(sp: i64, vis: i64) {
+    if om_add(vis, sp) {
+        let cs = map_list_get(core::TAG_BCE_CALLEES, sp);
+        for i in 0..core::len(cs) { visit_callees(core::at(cs, i), vis); }
+        bce::Bc::callees_first().push(sp);
+    }
+}
+
+fn summarize_spec(sp: i64) -> Effects {
+    setup_spec(sp);
+    bce::Bc::effect_v().push(effects_default());
+    bce::Bc::st().eff_sum = bce::Bc::effect_v().len - 1;
+    bce::Bc::st().flow = flow_default();
+    bce::Bc::st().mode = Mode.Kills;
+    let body = core::spec_at(sp).body;
+    if body >= 0 { walk(body); }
+    bce::Bc::st().mode = Mode.Judge;
+    let e = bce::Bc::effect_v()[bce::Bc::st().eff_sum];
+    bce::Bc::st().eff_sum = -1;
+    return e;
+}
+
+// effects.entry(sp).or_default(): the stored record's pool index.
+fn effects_entry(sp: i64) -> i64 {
+    let i = om_get(core::TAG_BCE_EFFECTS, sp);
+    if i >= 0 { return i; }
+    effects_insert(sp, effects_default());
+    return om_get(core::TAG_BCE_EFFECTS, sp);
+}
+
+fn has_changed_callee(sp: i64, changed_set: i64) -> bool {
+    let cs = map_list_get(core::TAG_BCE_CALLEES, sp);
+    for i in 0..core::len(cs) {
+        if om_has(changed_set, core::at(cs, i)) { return true; }
+    }
+    return false;
+}
+
+fn compute_effects() {
+    let nf = core::Core::fnspecs().len;
+    for sp in 0..nf {
+        let fs = core::spec_at(sp);
+        if fs.live && fs.body < 0 {
+            let ei = effects_entry(sp);
+            let e = bce::Bc::effect_v()[ei];
+            for j in 0..core::len(fs.arg_types) {
+                let at_ = core::at(fs.arg_types, j);
+                if core::type_ref_sub(core::Core::types()[at_]) >= 0 {
+                    om_add(e.params, j);
+                    om_add(e.int_params, j);
+                }
+            }
+        }
+    }
+
+    // A recursive call is judged by the summary so far, which starts
+    // empty and grows to its fixed point.
+    let ncf = bce::Bc::callees_first().len;
+    for i in 0..ncf {
+        let sp = bce::Bc::callees_first()[i];
+        if core::spec_at(sp).body >= 0 { effects_entry(sp); }
+    }
+    var prev_changed = om_new();
+    var round = 0;
+    var changed = true;
+    while changed {
+        changed = false;
+        let next_changed = om_new();
+        for i in 0..ncf {
+            let sp = bce::Bc::callees_first()[i];
+            if core::spec_at(sp).body >= 0 && (round == 0 || has_changed_callee(sp, prev_changed)) {
+                var e = summarize_spec(sp);
+                let ei = effects_entry(sp);
+                let cur = bce::Bc::effect_v()[ei];
+                effects_merge(e, cur);
+                if !effects_eq(cur, e) {
+                    changed = true;
+                    om_add(next_changed, sp);
+                }
+                bce::Bc::effect_v()[ei] = e;
+            }
+        }
+        prev_changed = next_changed;
+        round += 1;
+    }
+}
+
+// root_trees: the initializers of the globals, as a List.
+fn root_trees() -> core::List {
+    let mark = core::Core::scratch().len;
+    core::for_each_root_tree() { n => core::Core::scratch().push(n); };
+    return core::close(mark);
+}
+
+fn setup_root_trees() {
+    reset_body();
+    index_places();
+    core::for_each_root_tree() { n => mark(n); };
+}
+
+fn run_all() {
+    let nt = core::Core::types().len;
+    for i in 0..nt {
+        let ix = core::Core::types()[i].ix;
+        if ix >= 0 && core::type_is_index_t(core::Core::types()[i]) {
+            let arr = core::Core::typeindexes()[ix].arr;
+            if arr >= 0 { om_add(core::TAG_BCE_INDEX_ARRAYS, arr); }
+        }
+    }
+    checkfree_spans();
+    build_call_graph();
+    compute_effects();
+    validate_global_invariants();
+    var k = bce::Bc::callees_first().len;
+    while k > 0 {
+        k -= 1;
+        let sp = bce::Bc::callees_first()[k];
+        let fs = core::spec_at(sp);
+        if fs.live && fs.body >= 0 { analyze_body(sp); }
+    }
+    setup_root_trees();
+    bce::Bc::st().mode = Mode.Judge;
+    core::for_each_root_tree() { n =>
+        bce::Bc::st().flow = flow_default();
+        walk(n);
+    };
+}
+
+// The failure count of the `// bce:elide` / `// bce:keep` annotations, and
+// the text of the messages honk0 prints for them (a Str).
+fn verify_annotations() -> i64, i64 {
+    var fails = 0;
+    var msgs: u8[>..] = [];
+    for fi in 0..core::sources_len() {
+        let fname = core::text(core::source_name(fi));
+        let src = core::text(core::source_text(fi));
+        var start = 0;
+        var idx = 0;
+        while start <= src.len {
+            var end = start;
+            while end < src.len && src[end] != 10 { end += 1; }
+            if start == src.len { break; }
+            var stop = end;
+            if stop > start && src[stop - 1] == 13 { stop -= 1; }
+            let s = src[start..stop];
+            let elide = core::find_from(s, "bce:elide", 0) >= 0;
+            let keep = core::find_from(s, "bce:keep", 0) >= 0;
+            if elide || keep {
+                let el, kp = line_out_get(fi, idx + 1);
+                let bad = (elide && (el == 0 || kp > 0)) || (!elide && (kp == 0 || el > 0));
+                if bad {
+                    let tag = if elide { "bce:elide" } else { "bce:keep" };
+                    format(msgs, f"bce-test: {fname}:{idx + 1}: annotated {tag}, but {el} elided / {kp} kept\n");
+                    fails += 1;
+                }
+            }
+            idx += 1;
+            start = end + 1;
+        }
+    }
+    return fails, str_of(msgs[..]);
+}

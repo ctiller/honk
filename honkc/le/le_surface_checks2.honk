@@ -1,0 +1,444 @@
+// More of honk0 lower_effects/surface_checks.rs: the checks of what a
+// handler member does with its parameters (§3.7, §9.6, §9.7), `become`
+// (§7.12) and constants (§11.1).
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_vec;
+import .le_state;
+import .le_rows;
+import .le_surface_checks;
+
+// The member of effect e named `name` (-1: none).
+fn effect_member(e: i64, name: i64) -> i64 {
+    let ds = core::Core::effects()[e].members;
+    for k in 0..core::len(ds) {
+        if core::Core::members()[core::at(ds, k)].name == name { return core::at(ds, k); }
+    }
+    return -1;
+}
+
+// A capability member's parameter grants exactly the right written, write
+// when none is (language §9.7): its handlers grow it only when it is
+// declared `append` or `excl`.
+fn member_param_growth() -> bool {
+    let caps = handlers_caps();
+    let mems = handlers_members();
+    for hi in 0..core::len(caps) {
+        let leaf, ns, qd = core::split_name(core::at(caps, hi), 0);
+        let e = ns_effect(ns, leaf);
+        if e < 0 { continue; }
+        let members = core::pair_list(core::at(mems, hi));
+        for mi in 0..core::len(members) {
+            let m = core::Core::hmembers()[core::at(members, mi)];
+            let d = effect_member(e, m.name);
+            if d < 0 { continue; }
+            let dp = core::Core::members()[d].params;
+            let wo = core::Core::scratch().len;
+            for i in 0..core::len(dp) {
+                let p = core::Core::params()[core::at(dp, i)];
+                if p.ty < 0 { continue; }
+                var is_ref = false;
+                match core::Core::types()[p.ty].kind {
+                    Ref r => { is_ref = true; },
+                    _ => {},
+                }
+                if is_ref && !core::Core::types()[p.ty].excl_ && !surf_append_ref(p.ty) {
+                    core::Core::scratch().push(p.name);
+                }
+            }
+            let write_only = core::close(wo);
+            // The handler's own name for each such parameter.
+            let nm = core::Core::scratch().len;
+            var i = 0;
+            while i < core::len(dp) && i < core::len(m.params) {
+                if core::contains(write_only, core::Core::params()[core::at(dp, i)].name) {
+                    core::Core::scratch().push(core::Core::params()[core::at(m.params, i)].name);
+                }
+                i++;
+            }
+            let names = core::close(nm);
+            let obj, p = growth_of(m.body, names);
+            if obj >= 0 {
+                report_at(core::Core::nodes()[obj].line, core::intern(f"growing {core::text(p)} needs the append right"));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The first growth of one of `names` in `n`: the receiver node and its name
+// (node -1: none).
+fn growth_of(n: i64, names: core::List) -> i64, i64 {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => {
+                    let grows = is(d.name, "push") || is(d.name, "append") || (is(d.name, "resize") && core::len(c.args) == 2);
+                    if grows {
+                        match core::Core::nodes()[d.obj].kind {
+                            Ident id => {
+                                if id.ns == 0 && core::contains(names, id.name) { return d.obj, id.name; }
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        let r, p = growth_of(core::at(kids, i), names);
+        if r >= 0 { return r, p; }
+    }
+    return -1, 0;
+}
+
+// A pool member (a `fn` member returning `T[>..]&`) returns a parameter of
+// its handler, or a direct field of a root struct the handler owns, and a
+// `let` field only as `const` (effects §3.7, language §3.4).
+fn pool_members() -> bool {
+    for h in 0..core::Core::handlers().len {
+        let hd = core::Core::handlers()[h];
+        let leaf, ns, qd = core::split_name(hd.effect_name, 0);
+        let e = ns_effect(ns, leaf);
+        if e < 0 { continue; }
+        for mi in 0..core::len(hd.members) {
+            let m = core::Core::hmembers()[core::at(hd.members, mi)];
+            var d = -1;
+            let ds = core::Core::effects()[e].members;
+            for k in 0..core::len(ds) {
+                let dm = core::Core::members()[core::at(ds, k)];
+                if dm.name == m.name && !dm.is_effect { d = core::at(ds, k); break; }
+            }
+            if d < 0 { continue; }
+            let rets = core::Core::members()[d].rets;
+            if core::len(rets) == 0 { continue; }
+            let rt = core::at(rets, 0);
+            var grow_only = false;
+            match core::Core::types()[rt].kind {
+                Ref r => {
+                    match core::Core::types()[r.sub].kind {
+                        Array a => { grow_only = a.akind == core::ArrayKind.Grow; },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            if !grow_only { continue; }
+            var tail = -1;
+            match core::Core::nodes()[m.body].kind {
+                Block b => {
+                    if b.tail >= 0 && core::len(b.stmts) == 0 { tail = b.tail; }
+                },
+                _ => {},
+            }
+            if tail < 0 { continue; }
+            var nsegs = 0;
+            var first_seg = 0;
+            var n = tail;
+            var more = true;
+            while more {
+                match core::Core::nodes()[n].kind {
+                    Dot dd => { first_seg = dd.name; nsegs++; n = dd.obj; },
+                    _ => { more = false; },
+                }
+            }
+            var root = 0;
+            match core::Core::nodes()[n].kind {
+                Ident id => {
+                    if id.ns != 0 { continue; }
+                    root = id.name;
+                },
+                _ => { continue; },
+            }
+            var pi = -1;
+            for k in 0..core::len(hd.params) {
+                if core::Core::params()[core::at(hd.params, k)].name == root { pi = core::at(hd.params, k); break; }
+            }
+            if pi < 0 { continue; }
+            if nsegs == 0 { continue; }
+            let pos = core::Core::nodes()[n].line;
+            var st = -1;
+            let pty = core::Core::params()[pi].ty;
+            if pty >= 0 {
+                match core::Core::types()[pty].kind {
+                    Struct s => { st = s.st; },
+                    _ => {},
+                }
+            }
+            if st < 0 || !core::Core::structs()[st].is_root {
+                report_at(pos, core::intern("a pool member must be a parameter or a component of a root struct the handler owns"));
+                return true;
+            }
+            var fi = -1;
+            let fs = core::Core::structs()[st].fields;
+            for k in 0..core::len(fs) {
+                if core::Core::fields()[core::at(fs, k)].name == first_seg { fi = core::at(fs, k); break; }
+            }
+            if fi < 0 {
+                let at2 = shifted(pos, core::text(root).len + 1);
+                report_at(at2, core::intern(f"root struct {core::text(core::Core::structs()[st].name)} has no field {core::text(first_seg)}"));
+                return true;
+            }
+            if nsegs > 1 {
+                report_at(pos, core::intern("a pool member must be a direct field of a root struct the handler owns"));
+                return true;
+            }
+            let f = core::Core::fields()[fi];
+            if f.is_const && !core::Core::types()[rt].cq {
+                var ts: u8[>..] = [];
+                if f.ty >= 0 { d0::dump_type(ts, f.ty); }
+                report_at(pos, core::intern(f"{core::text(root)}.{core::text(f.name)} is a let component: its pool member returns const {ts}&"));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Pushes on scratch the receiver of each shrinking call (`p.pop()` and the
+// like) in `n`.
+fn shrink_receivers(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => {
+                    let shrinks = is(d.name, "pop") || is(d.name, "pop_n") || is(d.name, "clear") || is(d.name, "resize");
+                    if shrinks && (!is(d.name, "resize") || core::len(c.args) == 1) { core::Core::scratch().push(d.obj); }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) { shrink_receivers(core::at(kids, i)); }
+}
+
+// A handler member may shrink its handler's storage only when the member is
+// declared `excl` (effects §3.7), and a parameter borrowed without `excl`
+// not at all (language §9.6).
+fn member_shrinks() -> bool {
+    for h in 0..core::Core::handlers().len {
+        let hd = core::Core::handlers()[h];
+        let leaf, ns, qd = core::split_name(hd.effect_name, 0);
+        let e = ns_effect(ns, leaf);
+        if e < 0 { continue; }
+        for mi in 0..core::len(hd.members) {
+            let m = core::Core::hmembers()[core::at(hd.members, mi)];
+            let mark = core::Core::scratch().len;
+            shrink_receivers(m.body);
+            let recvs = core::close(mark);
+            for ri in 0..core::len(recvs) {
+                let r = core::at(recvs, ri);
+                var name = 0;
+                match core::Core::nodes()[r].kind {
+                    Ident id => {
+                        if id.ns != 0 { continue; }
+                        name = id.name;
+                    },
+                    _ => { continue; },
+                }
+                var pi = -1;
+                for k in 0..core::len(hd.params) {
+                    if core::Core::params()[core::at(hd.params, k)].name == name { pi = core::at(hd.params, k); break; }
+                }
+                if pi < 0 { continue; }
+                var borrowed = false;
+                let pty = core::Core::params()[pi].ty;
+                if pty >= 0 {
+                    match core::Core::types()[pty].kind {
+                        Ref rr => { borrowed = !core::Core::types()[pty].excl_; },
+                        _ => {},
+                    }
+                }
+                var declared = false;
+                let ds = core::Core::effects()[e].members;
+                for k in 0..core::len(ds) {
+                    let dm = core::Core::members()[core::at(ds, k)];
+                    if dm.name == m.name && dm.excl_.n >= 0 { declared = true; }
+                }
+                let pos = core::Core::nodes()[r].line;
+                if borrowed {
+                    report_at(pos, core::intern(f"shrinking {core::text(name)} needs the excl right"));
+                    return true;
+                }
+                if !declared {
+                    report_at(pos, core::intern(f"{core::text(m.name)} shrinks {core::text(name)} but is not declared excl"));
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// `become` (language §7.12): not inside a `with` region of its own
+// function (typecheck judges what its arguments are rooted in).
+fn become_rules() -> bool {
+    for f in 0..core::Core::functions().len {
+        let b = core::Core::functions()[f].body;
+        if b < 0 { continue; }
+        let r = become_in_with(b, false);
+        if r >= 0 {
+            report_at(core::Core::nodes()[r].line, core::intern(f"become cannot appear inside a with region of {core::text(core::Core::functions()[f].name)}"));
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_become(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Return r => { return is(r.from_, "#become"); },
+        _ => { return false; },
+    }
+}
+
+fn become_in_with(n: i64, inside: bool) -> i64 {
+    if inside && is_become(n) { return n; }
+    match core::Core::nodes()[n].kind {
+        FnDecl f => { return -1; },
+        FunVal f => { return -1; },
+        // A with's region, not its handler's members, is inside it.
+        WithExpr w => {
+            for i in 0..core::len(w.handler_args) {
+                let r = become_in_with(core::at(w.handler_args, i), inside);
+                if r >= 0 { return r; }
+            }
+            return become_in_with(w.body, true);
+        },
+        _ => {},
+    }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        let r = become_in_with(core::at(kids, i), inside);
+        if r >= 0 { return r; }
+    }
+    return -1;
+}
+
+fn is_grows(s: i64) -> bool {
+    return is(s, "push") || is(s, "append") || is(s, "pop") || is(s, "pop_n") || is(s, "clear") || is(s, "resize");
+}
+
+// A constant global is never modified, and its initializer handles every
+// capability it uses other than `Check` and `Abort` (language §11.1).
+fn constants() -> bool {
+    let consts = new_set();
+    for gi in 0..core::globals_len() {
+        let g = core::globals_at(gi);
+        match core::Core::nodes()[g].kind {
+            VarDecl d => {
+                if !d.is_var {
+                    for i in 0..core::len(d.names) { set_insert(consts, core::at(d.names, i)); }
+                    if core::len(d.inits) > 0 {
+                        let l, f, e = effectful_call(core::at(d.inits, 0), core::empty());
+                        if f >= 0 {
+                            report_at(l, core::intern(f"the initializer of {core::text(core::at(d.names, 0))} calls {core::text(f)}, which uses {core::text(e)}, and nothing inside the initializer handles it"));
+                            return true;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // A local or parameter of the same name hides the constant.
+    for n in 0..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            VarDecl d => {
+                if !d.is_global {
+                    for i in 0..core::len(d.names) { core::map_del(core::TAG_LE_LOCALS, consts, core::at(d.names, i)); }
+                }
+            },
+            _ => {},
+        }
+    }
+    for f in 0..core::Core::functions().len {
+        let ps = core::Core::functions()[f].params;
+        for i in 0..core::len(ps) { core::map_del(core::TAG_LE_LOCALS, consts, core::Core::params()[core::at(ps, i)].name); }
+    }
+    for n in 0..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            Call c => {
+                match core::Core::nodes()[c.callee].kind {
+                    Dot d => {
+                        if !is_grows(d.name) || in_stdlib(core::Core::nodes()[n].line) { continue; }
+                        match core::Core::nodes()[d.obj].kind {
+                            Ident id => {
+                                if id.ns == 0 && set_has(consts, id.name) && !surf_atomic(id.name) {
+                                    report_at(core::Core::nodes()[d.obj].line, core::intern(f"the constant {core::text(id.name)} is never modified"));
+                                    return true;
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The capability fn's written row uses that is not `Check` or `Abort` and
+// not in `handled`, or -1.
+fn unhandled_effect(f: i64, handled: core::List) -> i64 {
+    let sf = core::Core::functions()[f];
+    if !sf.has_effect_row { return -1; }
+    for i in 0..core::len(sf.effects) {
+        let e = core::Core::effectrefs()[core::at(sf.effects, i)];
+        let q = effect_qname(e.name, e.ns);
+        if !(is(e.name, "Check") || is(e.name, "Abort")) && !core::contains(handled, q) { return e.name; }
+    }
+    return -1;
+}
+
+// The first call in an initializer of a function whose written row uses a
+// capability, other than `Check` or `Abort`, that no `with` inside the
+// initializer handles (language §11.1): its line, the function, and the
+// capability (function -1: none).
+fn effectful_call(n: i64, handled: core::List) -> core::Line, i64, i64 {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+                    let fs = ns_functions(q_ns, leaf);
+                    if core::len(fs) > 0 {
+                        var all = true;
+                        for i in 0..core::len(fs) {
+                            if unhandled_effect(core::at(fs, i), handled) < 0 { all = false; }
+                        }
+                        if all {
+                            let e = unhandled_effect(core::at(fs, 0), handled);
+                            if e >= 0 { return core::Core::nodes()[n].line, leaf, e; }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var inner = handled;
+    let we = with_effect(n);
+    if we >= 0 { inner = core::push(handled, we); }
+    let kids = kids_of(n);
+    for i in 0..core::len(kids) {
+        let l, f, e = effectful_call(core::at(kids, i), inner);
+        if f >= 0 { return l, f, e; }
+    }
+    return core::Line { line: 0, file_idx: 0, col: 0 }, -1, -1;
+}

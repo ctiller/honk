@@ -1,0 +1,691 @@
+// Variables in scope, local functions, and the flow state saved, joined
+// and restored at branches (honk0 typecheck/flow_scope.rs).
+//
+// Records honk0 keeps in Vecs of its own (FlowEntry, Kill, OuterFn) are
+// pool rows of the Tc capability: Tc::flowentries(), Tc::kills() and
+// Tc::outerfns(), all append-only; a FlowState / DeclSite holds their ids
+// as a List.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc;
+
+fn new_var(name: i64, ty: i64, l: core::Line, isvar: bool, previous: i64) -> i64 {
+    var vd: i64 = -1;
+    if previous >= 0 { vd = tc::reset_local(previous); } else { vd = core::new_var_def(name, l); }
+    let cur_depth_v = tc::cur_depth();
+    var owner_spec: i64 = -1;
+    if tc::Tc::frames().len > 0 { owner_spec = tc::Tc::frames()[tc::Tc::frames().len - 1].spec_; }
+    core::Core::vardefs()[vd].name = name;
+    core::Core::vardefs()[vd].ty = ty;
+    core::Core::vardefs()[vd].line = l;
+    core::Core::vardefs()[vd].is_var = isvar;
+    core::Core::vardefs()[vd].depth = cur_depth_v;
+    core::Core::vardefs()[vd].owner_spec = owner_spec;
+    tc::Tc::vars().push(vd);
+    return vd;
+}
+
+fn lookup_var(name: i64, ns: i64, use_node: i64) -> i64 {
+    let top = tc::Tc::frames().len - 1;
+    let varbase = tc::Tc::frames()[top].varbase;
+    var i = tc::Tc::vars().len;
+    while i > varbase {
+        i--;
+        let v = tc::Tc::vars()[i];
+        if core::Core::vardefs()[v].name == name { return v; }
+    }
+    var found: i64 = -1;
+    tc::for_outer_vars(top) { v =>
+        if core::Core::vardefs()[v].name != name {
+            false
+        } else {
+            core::Core::vardefs()[v].captured = true;
+            found = v;
+            true
+        }
+    };
+    if found >= 0 {
+        if use_node >= 0 { tc::note_env_read(found); }
+        return found;
+    }
+    if use_node >= 0 { tc::default_scope_name(name, use_node, false); }
+    if tc::scope_name_kind(name) >= 0 { return -1; }
+    let g = core::lookup_global(name, ns);
+    if g >= 0 {
+        match core::Core::nodes()[g].kind {
+            VarDecl vd => {
+                let defs = core::Core::nodes()[g].defs;
+                if core::len(defs) > 0 { return core::at(defs, 0); }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+fn has_local_fn(name: i64) -> bool {
+    if core::map_has(core::TAG_TC_DECLSITE_FN_NAMES, name, 0) { return true; }
+    var e = core::map_find(core::TAG_TC_NESTED_BY_NAME, name, 0);
+    while e >= 0 {
+        let packed = core::Core::entries()[e].v;
+        let i = packed >> 24;
+        let sf = packed & 0xFFFFFF;
+        if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf { return true; }
+        e = core::map_next(e);
+    }
+    return false;
+}
+
+// The kind of thing `name` is in scope as ("type parameter" or "nested
+// function", as a symbol), or -1.
+fn scope_name_kind(name: i64) -> i64 {
+    var fb: i64 = -1;
+    let tp = tc::lookup_type_param(name, fb);
+    if tp >= 0 || fb >= 0 { return core::intern("type parameter"); }
+    if tc::has_local_fn(name) { return core::intern("nested function"); }
+    return -1;
+}
+
+fn dsn_err(atn: i64, pname: i64, qname: i64, what: i64) {
+    var t: u8[>..] = [];
+    t.append("the default of parameter ");
+    t.append(core::text(pname));
+    t.append(" of ");
+    t.append(core::text(qname));
+    t.append(" names ");
+    t.append(core::text(what));
+    t.append(", which a default cannot: it names what a top-level declaration can (§7.1)");
+    tc::error(atn, core::intern(t));
+}
+
+fn dsn_what(pre: const u8[:], name: i64, post: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    t.append(pre);
+    t.append(core::text(name));
+    t.append(post);
+    return core::intern(t);
+}
+
+fn dsn_typeparam(f: i64, name: i64, lexspec: i64, atn: i64, pname: i64, qname: i64) -> bool {
+    let gens = core::Core::functions()[f].generics;
+    for gi in 0..core::len(gens) {
+        if core::Core::generics()[core::at(gens, gi)].name != name { continue; }
+        if lexspec >= 0 {
+            let b = core::spec_at(lexspec).bindings;
+            for k in 0..core::len(b) {
+                if core::Core::pairs()[core::at(b, k)].a == name { return true; }
+            }
+        }
+        tc::dsn_err(atn, pname, qname, dsn_what("function value ", name, ""));
+    }
+    return false;
+}
+
+fn default_scope_name(name: i64, atn: i64, fnonly: bool) {
+    let nt = core::text(name);
+    if text_find(nt, "::", 0) >= 0 { return; }
+    var fi = tc::Tc::frames().len - 1;
+    while fi >= 0 && tc::Tc::frames()[fi].decl < 0 && tc::Tc::frames()[fi].defaultfn < 0 {
+        fi = tc::Tc::frames()[fi].lexframe;
+    }
+    if fi < 0 || tc::Tc::frames()[fi].defaultfn < 0 { return; }
+    let sf = tc::Tc::frames()[fi].defaultfn;
+    let defaultparam = tc::Tc::frames()[fi].defaultparam;
+    let defaultsite = tc::Tc::frames()[fi].defaultsite;
+    let lexspec = tc::Tc::frames()[fi].lexspec;
+
+    let dparams = core::Core::functions()[sf].params;
+    let pname = core::Core::params()[core::at(dparams, defaultparam)].name;
+    let qname = core::Core::functions()[sf].qname;
+
+    if !fnonly {
+        let ps = core::Core::functions()[sf].params;
+        for k in 0..core::len(ps) {
+            if core::Core::params()[core::at(ps, k)].name == name {
+                tc::dsn_err(atn, pname, qname, dsn_what("parameter ", name, ""));
+            }
+        }
+    }
+
+    if tc::dsn_typeparam(sf, name, lexspec, atn, pname, qname) { return; }
+    if defaultsite >= 0 {
+        if !fnonly {
+            let vs = tc::Tc::declsites()[defaultsite].vars;
+            for k in 0..core::len(vs) {
+                let v = core::at(vs, k);
+                if core::Core::vardefs()[v].name == name {
+                    var t: u8[>..] = [];
+                    t.append(nt);
+                    t.append(", a local where ");
+                    t.append(core::text(qname));
+                    t.append(" is declared");
+                    tc::dsn_err(atn, pname, qname, core::intern(t));
+                }
+            }
+        }
+        var ds = defaultsite;
+        while ds >= 0 {
+            if core::map_has(core::TAG_TC_SITE_FN_BY_NAME, ds, name) {
+                tc::dsn_err(atn, pname, qname, dsn_what("", name, ", a nested function"));
+            }
+            ds = tc::Tc::declsites()[ds].parent;
+        }
+    }
+    var o = core::Core::functions()[sf].outer;
+    while o >= 0 {
+        if tc::dsn_typeparam(o, name, lexspec, atn, pname, qname) { return; }
+        o = core::Core::functions()[o].outer;
+    }
+}
+
+fn dlf_push_outerfn(dsf: i64, env: i64, serial: i64, order: i64) {
+    tc::Tc::outerfns().push(OuterFn { sf: dsf, env: env, scopeserial: serial, order: order });
+}
+
+fn dlf_scratch_eq_list(mark: i64, l: core::List) -> bool {
+    let n = core::Core::scratch().len - mark;
+    if n != core::len(l) { return false; }
+    for i in 0..n {
+        if core::Core::scratch()[mark + i] != core::at(l, i) { return false; }
+    }
+    return true;
+}
+
+fn declare_local_fn(fd: i64) {
+    var sf: i64 = -1;
+    match core::Core::nodes()[fd].kind {
+        FnDecl d => { sf = d.v; },
+        _ => {},
+    }
+    let params = core::Core::functions()[sf].params;
+    for k in 0..core::len(params) {
+        let pty = core::Core::params()[core::at(params, k)].ty;
+        if pty >= 0 { tc::const_names_in(pty); }
+    }
+    let rets = core::Core::functions()[sf].rets;
+    for k in 0..core::len(rets) { tc::const_names_in(core::at(rets, k)); }
+    let top = tc::Tc::frames().len - 1;
+    let generics = core::Core::functions()[sf].generics;
+
+    // The variables visible at the declaration.
+    let vmark = core::Core::scratch().len;
+    var i = tc::Tc::vars().len;
+    while i > tc::Tc::frames()[top].varbase {
+        i--;
+        let v = tc::Tc::vars()[i];
+        if dlf_visible(generics, v) { core::Core::scratch().push(v); }
+    }
+    tc::for_outer_vars(top) { v =>
+        if dlf_visible(generics, v) { core::Core::scratch().push(v); }
+        false
+    };
+
+    // The functions declared around it.
+    let lexspec = tc::Tc::frames()[top].lexspec;
+    let cur_scope = tc::Tc::scopes().len - 1;
+    var reuse_prev = false;
+    if tc::Tc::declsites().len > 0 && tc::Tc::localfns().len > 0 {
+        let prev_lf = tc::Tc::localfns()[tc::Tc::localfns().len - 1];
+        let prev_site_idx = tc::Tc::declsites().len - 1;
+        if prev_lf.a == cur_scope
+            && core::map_get(core::TAG_TC_DECLSITEOF, lexspec, prev_lf.b) == prev_site_idx
+            && dlf_scratch_eq_list(vmark, tc::Tc::declsites()[prev_site_idx].vars) {
+            reuse_prev = true;
+        }
+    }
+    var site_idx = tc::Tc::declsites().len - 1;
+    if reuse_prev {
+        core::Core::trim(vmark);
+    } else {
+        let site_vars = core::close(vmark);
+        let fmark = tc::Tc::outerfns().len;
+        var bi = tc::Tc::blockpos().len;
+        while bi > 0 {
+            bi--;
+            let bp = tc::Tc::blockpos()[bi];
+            if bp.scopeidx < tc::Tc::frames()[top].scopebase { break; }
+            var stmts = core::empty();
+            match core::Core::nodes()[bp.block_].kind {
+                Block b => { stmts = b.stmts; },
+                _ => {},
+            }
+            let serial = tc::Tc::scopes()[bp.scopeidx].serial;
+            var atn = bp.idx;
+            if core::len(stmts) - 1 < atn { atn = core::len(stmts) - 1; }
+            var k = atn;
+            while k >= 0 {
+                match core::Core::nodes()[core::at(stmts, k)].kind {
+                    FnDecl d => { tc::dlf_push_outerfn(d.v, lexspec, serial, k); },
+                    _ => {},
+                }
+                k--;
+            }
+            k = atn + 1;
+            while k < core::len(stmts) {
+                match core::Core::nodes()[core::at(stmts, k)].kind {
+                    FnDecl d => { tc::dlf_push_outerfn(d.v, lexspec, serial, k); },
+                    _ => {},
+                }
+                k++;
+            }
+        }
+        var parent_decl: i64 = -1;
+        var fi = top;
+        while fi >= 0 {
+            let decl_idx = tc::Tc::frames()[fi].decl;
+            if decl_idx >= 0 {
+                parent_decl = decl_idx;
+                break;
+            }
+            let p = tc::Tc::frames()[fi].lexframe;
+            if p < 0 { break; }
+            let sb = tc::Tc::frames()[p].scopebase;
+            let se = tc::Tc::frames()[p + 1].scopebase;
+            let env = tc::Tc::frames()[p].lexspec;
+            var li = tc::Tc::localfns().len - 1;
+            while li >= 0 {
+                let lf = tc::Tc::localfns()[li];
+                if lf.a >= sb && lf.a < se {
+                    let serial = tc::Tc::scopes()[lf.a].serial;
+                    tc::dlf_push_outerfn(lf.b, env, serial, li);
+                }
+                li = li - 1;
+            }
+            fi = p;
+        }
+        let site_fns = core::List { first: fmark, n: tc::Tc::outerfns().len - fmark };
+        site_idx = tc::Tc::declsites().len;
+        tc::Tc::declsites().push(DeclSite { vars: site_vars, fns: site_fns, parent: parent_decl });
+        var fk = core::len(site_fns);
+        while fk > 0 {
+            fk--;
+            let oid = site_fns.first + fk;
+            let fn_name = core::Core::functions()[tc::Tc::outerfns()[oid].sf].name;
+            core::map_set(core::TAG_TC_DECLSITE_FN_NAMES, fn_name, 0, 1);
+            core::map_add(core::TAG_TC_SITE_FN_BY_NAME, site_idx, fn_name, oid);
+        }
+    }
+    let sf_name = core::Core::functions()[sf].name;
+    core::map_set(core::TAG_TC_DECLSITE_FN_NAMES, sf_name, 0, 1);
+    core::map_set(core::TAG_TC_DECLSITEOF, lexspec, sf, site_idx);
+    let lfn_idx = tc::Tc::localfns().len;
+    tc::Tc::localfns().push(core::Pair { a: cur_scope, b: sf });
+    core::map_set(core::TAG_TC_LOCALFN_IDX, sf, 0, lfn_idx);
+    core::map_add(core::TAG_TC_NESTED_BY_NAME, sf_name, 0, (lfn_idx << 24) | sf);
+    tc::index_local_fn(sf);
+    tc::bump_localfns_version();
+}
+
+fn dlf_visible(generics: core::List, v: i64) -> bool {
+    for k in 0..core::len(generics) {
+        if core::Core::generics()[core::at(generics, k)].name == core::Core::vardefs()[v].name { return false; }
+    }
+    return true;
+}
+
+fn frame_of_spec(sp: i64) -> i64 {
+    if sp < 0 { return -1; }
+    var i = tc::Tc::frames().len;
+    while i > 0 {
+        i--;
+        var m = false;
+        if tc::Tc::frames()[i].isfunval { m = tc::Tc::frames()[i].lexspec == sp; } else { m = tc::Tc::frames()[i].spec_ == sp; }
+        if m { return i; }
+    }
+    return -1;
+}
+
+fn lex_frame(env0: i64) -> i64 {
+    var env = env0;
+    var fi = tc::frame_of_spec(env);
+    while fi < 0 && env >= 0 && core::spec_at(env).is_fun_val {
+        env = core::spec_at(env).lex_parent;
+        fi = tc::frame_of_spec(env);
+    }
+    return fi;
+}
+
+fn lex_frame_sf(env: i64, sf: i64) -> i64 {
+    if env >= 0 { return tc::lex_frame(env); }
+    if core::Core::functions()[sf].is_nested { return 0; }
+    return -1;
+}
+
+fn lex_frame_fb(fb: core::FnValBind) -> i64 {
+    if fb.named >= 0 { return tc::lex_frame_sf(fb.env, fb.named); }
+    if fb.env >= 0 { return tc::lex_frame(fb.env); }
+    return 0;
+}
+
+fn frame_of_scope(s: i64) -> i64 {
+    var fi = tc::Tc::frames().len - 1;
+    while fi >= 1 {
+        if tc::Tc::frames()[fi].scopebase <= s { return fi; }
+        fi--;
+    }
+    return 0;
+}
+
+fn names_frame(fi0: i64, target: i64) -> bool {
+    var fi = fi0;
+    while true {
+        if fi == target { return true; }
+        let lf = tc::Tc::frames()[fi].lexframe;
+        if lf < 0 { return false; }
+        fi = lf;
+    }
+    return false;
+}
+
+fn named_spec(env0: i64) -> i64 {
+    var env = env0;
+    while env >= 0 {
+        if !core::spec_at(env).is_fun_val { return env; }
+        env = core::spec_at(env).lex_parent;
+    }
+    return env;
+}
+
+fn lookup_local_fn(name: i64) -> bool { return tc::has_local_fn(name); }
+
+// Whether frame k is on the chain gathered on gr5 from mark.
+fn nf_has(mark: i64, k: i64) -> bool {
+    for i in mark..tc::Tc::gr5().len {
+        if tc::Tc::gr5()[i] == k { return true; }
+    }
+    return false;
+}
+
+// Adds frame k and its lexical frames to the chain.
+fn nf_add(mark: i64, k0: i64) {
+    var k = k0;
+    while k >= 0 {
+        if nf_has(mark, k) { break; }
+        tc::Tc::gr5().push(k);
+        if k == 0 { break; }
+        k = tc::Tc::frames()[k].lexframe;
+    }
+}
+
+fn nf_envs(mark: i64, sp: i64) {
+    if sp < 0 { return; }
+    let fvs = core::spec_at(sp).fn_vals;
+    for i in 0..core::len(fvs) {
+        let fb = core::Core::fnvalbinds()[core::Core::pairs()[core::at(fvs, i)].b];
+        nf_add(mark, tc::lex_frame(fb.env));
+    }
+}
+
+// Gathers the frames a function's names may live in, ascending, onto gr5 from mark.
+fn gather_named_frames(mark: i64, fi: i64, spec: i64) {
+    nf_add(mark, fi);
+    nf_envs(mark, spec);
+    var idx = mark;
+    while idx < tc::Tc::gr5().len {
+        let sp = tc::Tc::frames()[tc::Tc::gr5()[idx]].spec_;
+        nf_envs(mark, sp);
+        idx++;
+    }
+    if !nf_has(mark, 0) { tc::Tc::gr5().push(0); }
+    // insertion sort
+    let n = tc::Tc::gr5().len;
+    for i in mark + 1..n {
+        let x = tc::Tc::gr5()[i];
+        var j = i;
+        while j > mark && tc::Tc::gr5()[j - 1] > x {
+            tc::Tc::gr5()[j] = tc::Tc::gr5()[j - 1];
+            j--;
+        }
+        tc::Tc::gr5()[j] = x;
+    }
+}
+
+fn save_flow() -> FlowState {
+    var f = tc::flowstate_default();
+    let top = tc::Tc::frames().len - 1;
+    let spec = tc::cur_real_frame().spec_;
+    let first = tc::Tc::flowentries().len;
+    tc::each_named_var(top, spec) { i =>
+        let v = tc::Tc::vars()[i];
+        tc::Tc::flowentries().push(FlowEntry {
+            index: i,
+            var_: v,
+            state: VarFlow {
+                assigned: core::Core::vardefs()[v].assigned,
+                maybeassigned: core::Core::vardefs()[v].maybe_assigned,
+                narrowed: core::Core::vardefs()[v].narrowed,
+            },
+        });
+    };
+    let last = tc::Tc::flowentries().len;
+    f.locals = core::List { first: first, n: last - first };
+    let gm = core::Core::scratch().len;
+    for i in 0..tc::Tc::narrowedglobals().len {
+        let v = tc::Tc::narrowedglobals()[i];
+        let narr = core::Core::vardefs()[v].narrowed;
+        if narr >= 0 {
+            core::Core::pairs().push(core::Pair { a: v, b: narr });
+            core::Core::scratch().push(core::Core::pairs().len - 1);
+        }
+    }
+    f.globals = core::close(gm);
+    f.reachable = tc::Tc::st().reachable;
+    f.kills = tc::Tc::st().cur.kills;
+    return f;
+}
+
+fn restore_flow(f: FlowState) {
+    for i in 0..core::len(f.locals) {
+        let e = tc::Tc::flowentries()[f.locals.first + i];
+        if !tc::in_scope(e.var_, e.index) { continue; }
+        core::Core::vardefs()[e.var_].assigned = e.state.assigned;
+        core::Core::vardefs()[e.var_].maybe_assigned = e.state.maybeassigned;
+        core::Core::vardefs()[e.var_].narrowed = e.state.narrowed;
+    }
+    for i in 0..tc::Tc::narrowedglobals().len {
+        core::Core::vardefs()[tc::Tc::narrowedglobals()[i]].narrowed = -1;
+    }
+    for i in 0..core::len(f.globals) {
+        let g = core::Core::pairs()[core::at(f.globals, i)];
+        core::Core::vardefs()[g.a].narrowed = g.b;
+    }
+    tc::Tc::st().reachable = f.reachable;
+    tc::Tc::st().cur.kills = f.kills;
+}
+
+fn jf_narrow(a_reachable: bool, b_reachable: bool, an: i64, bn: i64) -> i64 {
+    if !a_reachable { return bn; }
+    if !b_reachable || (an >= 0 && bn >= 0) { return an; }
+    return -1;
+}
+
+fn jf_at(f: FlowState, p: i64&, e: FlowEntry) -> VarFlow {
+    while p < core::len(f.locals) && tc::Tc::flowentries()[f.locals.first + p].index < e.index { p++; }
+    if p < core::len(f.locals) {
+        let x = tc::Tc::flowentries()[f.locals.first + p];
+        if x.index == e.index && x.var_ == e.var_ { return x.state; }
+    }
+    return VarFlow { assigned: false, maybeassigned: false, narrowed: -1 };
+}
+
+fn join_flow(a: FlowState, b: FlowState) -> FlowState {
+    var joined = tc::save_flow();
+    var p: i64 = 0;
+    var q: i64 = 0;
+    for i in 0..core::len(joined.locals) {
+        let id = joined.locals.first + i;
+        let e = tc::Tc::flowentries()[id];
+        let aa = jf_at(a, p, e);
+        let bb = jf_at(b, q, e);
+        tc::Tc::flowentries()[id].state = VarFlow {
+            assigned: (!a.reachable || aa.assigned) && (!b.reachable || bb.assigned),
+            maybeassigned: (a.reachable && aa.maybeassigned) || (b.reachable && bb.maybeassigned),
+            narrowed: jf_narrow(a.reachable, b.reachable, aa.narrowed, bb.narrowed),
+        };
+    }
+    if !a.reachable {
+        joined.globals = b.globals;
+    } else if !b.reachable {
+        joined.globals = a.globals;
+    } else {
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(a.globals) {
+            let g = core::Core::pairs()[core::at(a.globals, i)];
+            for k in 0..core::len(b.globals) {
+                if core::Core::pairs()[core::at(b.globals, k)].a == g.a {
+                    core::Core::scratch().push(core::at(a.globals, i));
+                }
+            }
+        }
+        joined.globals = core::close(mark);
+    }
+    if !a.reachable {
+        joined.kills = b.kills;
+    } else if !b.reachable {
+        joined.kills = a.kills;
+    } else {
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(a.kills) {
+            let k = tc::Tc::kills()[core::at(a.kills, i)];
+            for j in 0..core::len(b.kills) {
+                let l = tc::Tc::kills()[core::at(b.kills, j)];
+                if k.container == l.container && k.base == l.base && k.path == l.path {
+                    tc::Tc::kills().push(Kill {
+                        container: k.container,
+                        base: k.base,
+                        path: k.path,
+                        at: if k.at < l.at { k.at } else { l.at },
+                    });
+                    core::Core::scratch().push(tc::Tc::kills().len - 1);
+                }
+            }
+        }
+        joined.kills = core::close(mark);
+    }
+    joined.reachable = a.reachable || b.reachable;
+    return joined;
+}
+
+fn kills_eq(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) {
+        let x = tc::Tc::kills()[core::at(a, i)];
+        let y = tc::Tc::kills()[core::at(b, i)];
+        if x.container != y.container || x.base != y.base || x.path != y.path || x.at != y.at { return false; }
+    }
+    return true;
+}
+
+fn same_flow(a: FlowState, b: FlowState) -> bool {
+    if a.reachable != b.reachable
+        || !kills_eq(a.kills, b.kills)
+        || core::len(a.locals) != core::len(b.locals)
+        || core::len(a.globals) != core::len(b.globals) {
+        return false;
+    }
+    for i in 0..core::len(a.locals) {
+        let la = tc::Tc::flowentries()[a.locals.first + i];
+        let lb = tc::Tc::flowentries()[b.locals.first + i];
+        if la.index != lb.index
+            || la.var_ != lb.var_
+            || la.state.assigned != lb.state.assigned
+            || la.state.maybeassigned != lb.state.maybeassigned {
+            return false;
+        }
+        let na = la.state.narrowed;
+        let nb = lb.state.narrowed;
+        if na >= 0 && nb >= 0 && !tc::type_eq(na, nb) { return false; }
+        if (na >= 0) != (nb >= 0) { return false; }
+    }
+    for i in 0..core::len(a.globals) {
+        let ga = core::Core::pairs()[core::at(a.globals, i)];
+        let gb = core::Core::pairs()[core::at(b.globals, i)];
+        if ga.a != gb.a || !tc::type_eq(ga.b, gb.b) { return false; }
+    }
+    return true;
+}
+
+fn merge_flow(a: FlowState, b: FlowState) {
+    let joined = tc::join_flow(a, b);
+    tc::restore_flow(joined);
+}
+
+fn narrow_cond(cond: i64, sense: bool) {
+    match core::Core::nodes()[cond].kind {
+        Ident id => {
+            let vd = core::Core::nodes()[cond].vdef;
+            if vd < 0 { return; }
+            let t = core::Core::vardefs()[vd].ty;
+            if t >= 0 && sense && core::Core::vardefs()[vd].narrowed < 0 {
+                var optional = false;
+                match core::Core::types()[t].kind {
+                    Ref r => { optional = r.optional; },
+                    _ => {},
+                }
+                if optional {
+                    let line = core::Core::nodes()[cond].line;
+                    let narr = tc::narrowed_ref(t, line);
+                    tc::set_narrowed(vd, narr);
+                }
+            }
+        },
+        Unary u => {
+            if u.op == core::TType.Not { tc::narrow_cond(u.expr, !sense); }
+        },
+        Binary b => {
+            let right_kills = core::Core::nodes()[cond].right_kills;
+            if (b.op == core::TType.AndAnd && sense) || (b.op == core::TType.OrOr && !sense) {
+                tc::narrow_cond(b.lhs, sense);
+                for k in 0..core::len(right_kills) {
+                    core::Core::vardefs()[core::at(right_kills, k)].narrowed = -1;
+                }
+                tc::narrow_cond(b.rhs, sense);
+                return;
+            }
+            if b.op == core::TType.Eq || b.op == core::TType.Neq {
+                var other: i64 = -1;
+                var lnull = false;
+                var rnull = false;
+                match core::Core::nodes()[b.lhs].kind {
+                    NullLit => { lnull = true; },
+                    _ => {},
+                }
+                match core::Core::nodes()[b.rhs].kind {
+                    NullLit => { rnull = true; },
+                    _ => {},
+                }
+                if lnull { other = b.rhs; } else if rnull { other = b.lhs; }
+                if other >= 0 {
+                    tc::narrow_cond(other, if b.op == core::TType.Neq { sense } else { !sense });
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn note_holder_binding(d: i64, v: core::Val, at: i64) {
+    let saved = tc::Tc::st().fitnode;
+    tc::Tc::st().fitnode = at;
+    let contents = tc::contents_of(v);
+    tc::record_store(d, contents, v.prov.byte_view, -1, v.holderfrom, -1, false, false, false);
+    tc::Tc::st().fitnode = saved;
+}
+
+fn narrowed_ref(t: i64, l: core::Line) -> i64 {
+    var sub: i64 = -1;
+    match core::Core::types()[t].kind {
+        Ref r => { sub = r.sub; },
+        _ => {},
+    }
+    let cq = core::Core::types()[t].cq;
+    let r = core::ref_to(sub, l, false);
+    core::Core::types()[r].cq = cq;
+    return r;
+}

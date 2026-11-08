@@ -1,0 +1,478 @@
+// get_or_create_spec (honk0 typecheck/calls_spec.rs): the roots of the
+// arguments are classed, then an existing specialization is reused or a
+// new one is checked.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .tc_state;
+import .tc_diag_subst;
+
+// The i-th RootArg of the run starting at base.
+fn spec_ra(base: i64, i: i64) -> core::RootArg { return core::Core::rootargs()[base + i]; }
+
+// The argument roots (from the parameters) of the call: the RootArg of
+// parameter i, kept in the pool run at rbase.
+fn spec_root_arg(i: i64, pt: i64, av: core::Val, sf: i64, ab: i64) -> core::RootArg {
+    let isrs = r12_is_ros(pt);
+    let holder = !isrs && holds_plain_ref(pt);
+    let ar = if holder { contents_of(av) } else { av.prov.roots };
+    let r = core::roots_root(ar);
+    tc::Tc::scratch()[ab + i] = r;
+    var sub: i64 = -1;
+    match core::Core::types()[pt].kind {
+        Ref x => { sub = x.sub; },
+        _ => {},
+    }
+    // Through a const reference to a slice slot, the slice keeps the
+    // slot's writability (`const` is shallow, §9.5); the slot itself is
+    // read-only by its type.
+    let shallow = sub >= 0 && spec_is_slice(sub) && !core::Core::types()[sub].cq;
+    // An adaptable float `let` has no writable reference (§6.3): a parameter
+    // written without a right takes it read-only (§9.5, §9.7).
+    var adapts = false;
+    for k in 0..core::len(ar.alts) {
+        let d = core::roots_alt(ar, k).root;
+        if d >= 0 && tc::adaptable_let(d) { adapts = true; }
+    }
+    var ra = core::rootarg_default();
+    ra.unknown = if isrs { core::roots_none(ar) } else { core::roots_unknown(ar) };
+    ra.writable = av.prov.writable && !adapts && (!core::Core::types()[pt].cq || shallow);
+    ra.reusable = if core::type_carries_pool(core::Core::types()[pt]) { av.prov.reusable } else { 0 };
+    ra.exact = core::roots_exact(ar);
+    ra.held_exact = holder && ra.exact && !fn_is_rec(sf);
+    let pointee = if isrs { pointee_of(pt) } else { -1 };
+    let gsroot = spec_gsroot(ar, pointee, av.prov.byte_view);
+    let gspointee = isrs && spec_gspointee(ar, pt);
+    var reach_dummy = false;
+    ra.grow_shrink = gsroot || gspointee || (isrs && grow_shrink_taint(av.prov, pt, reach_dummy) >= 0);
+    ra.gs_via = ra.grow_shrink && !(core::roots_exact(ar) && is_grow_shrink_root(r));
+    if ra.grow_shrink && !ra.gs_via && r >= 0 {
+        ra.gs_elems = spec_gs_elems(r);
+        ra.gs_via = core::len(ra.gs_elems) == 0;
+    }
+    ra.slot_read = (gsroot || gspointee) && core::roots_all_slot_read(ar);
+    ra.byte_view = av.prov.byte_view || spec_byte_view_through(pt, ar);
+    if ra.exact { ra.pool = pool_of(r); }
+    return ra;
+}
+
+// The view RootArg of a parameter holding a view (its `held` provenance).
+fn spec_view_arg(pt: i64, hp: core::Prov, hr_out: i64&) -> core::RootArg {
+    let hr = core::roots_root(hp.roots);
+    hr_out = hr;
+    let contents = core::type_ref_sub(core::Core::types()[pt]);
+    var va = core::rootarg_default();
+    va.cls = -1;
+    va.unknown = core::roots_none(hp.roots);
+    va.writable = hp.writable && !core::Core::types()[contents].cq;
+    va.reusable = if core::type_carries_pool(core::Core::types()[contents]) { hp.reusable } else { 0 };
+    va.exact = core::roots_exact(hp.roots);
+    va.held_exact = !spec_is_slice(contents) && core::roots_exact(hp.roots);
+    let gsroot = spec_any_gs_root(hp.roots);
+    let holder = !spec_is_slice(contents);
+    let gspointee = !holder && spec_gspointee(hp.roots, contents);
+    var reach_dummy = false;
+    va.grow_shrink = gsroot || gspointee || (!holder && grow_shrink_taint(hp, contents, reach_dummy) >= 0);
+    va.gs_via = va.grow_shrink && !(core::roots_exact(hp.roots) && is_grow_shrink_root(hr));
+    if va.grow_shrink && !va.gs_via && hr >= 0 {
+        va.gs_elems = spec_gs_elems(hr);
+        va.gs_via = core::len(va.gs_elems) == 0;
+    }
+    va.slot_read = (gsroot || gspointee) && core::roots_all_slot_read(hp.roots);
+    va.byte_view = hp.byte_view;
+    if va.exact { va.pool = pool_of(hr); }
+    return va;
+}
+
+fn get_or_create_spec(mi: MatchInfo, argvals: core::List, callnode: i64) -> i64 {
+    let sf = mi.sf;
+    if core::Core::functions()[sf].broken_sig { abandon(); }
+    become_frame_args(mi.paramtypes, argvals, callnode);
+    if core::Core::functions()[sf].is_nested && lex_frame_sf(mi.env, sf) >= 0
+        && !core::map_has(core::TAG_TC_DECLSITEOF, mi.env, sf) {
+        let sf_name = core::Core::functions()[sf].name;
+        let where_str = where_line(core::Core::functions()[sf].line);
+        error(callnode, r12_m2("", sf_name, " (declared at ", where_str, ") is called before its declaration is reached (§7.5)"));
+    }
+    let narrowedenv = narrowed_optionals(mi);
+    let p_count = core::len(mi.paramtypes);
+    let rbase = core::Core::rootargs().len;
+    for i in 0..p_count { core::Core::rootargs().push(core::rootarg_default()); }
+    let vbase = core::Core::rootargs().len;
+    for i in 0..p_count {
+        var va = core::rootarg_default();
+        va.cls = -1;
+        core::Core::rootargs().push(va);
+    }
+    // argroots[i] at ab + i; the class of each parameter's root.
+    let ab = tc::Tc::scratch().len;
+    for i in 0..p_count { tc::Tc::scratch().push(-1); }
+    var distinct = core::empty();
+    var members = core::empty();
+
+    // An `excl` parameter's target is disjoint from what the other
+    // parameters reach (§9.6): its roots form classes of their own,
+    // whatever the call passes (the call's lend check judges that).
+    let emark = core::Core::scratch().len;
+    for i in 0..p_count {
+        let t = core::at(mi.paramtypes, i);
+        var e = false;
+        match core::Core::types()[t].kind {
+            Ref x => { e = core::Core::types()[t].excl_; },
+            _ => {},
+        }
+        core::Core::scratch().push(if e { 1 } else { 0 });
+    }
+    let exclp = core::close(emark);
+
+    for i in 0..p_count {
+        let pt = core::at(mi.paramtypes, i);
+        let isrs = r12_is_ros(pt);
+        let holder = !isrs && holds_plain_ref(pt);
+        if !isrs && !holder { continue; }
+        var av = core::Core::vals()[core::at(argvals, i)];
+        let ra = spec_root_arg(i, pt, av, sf, ab);
+        core::Core::rootargs()[rbase + i] = ra;
+        let cls = spec_classify(0, i, ra.exact, tc::Tc::scratch()[ab + i], rbase, vbase, exclp, distinct, members);
+        core::Core::rootargs()[rbase + i].cls = cls;
+    }
+
+    for i in 0..p_count {
+        let r = tc::Tc::scratch()[ab + i];
+        if r < 0 { continue; }
+        if core::Core::vardefs()[r].component_owner < 0 || !spec_ra(rbase, i).exact { continue; }
+        for j in 0..p_count {
+            let pt = core::at(mi.paramtypes, j);
+            if !spec_ra(rbase, j).exact || tc::Tc::scratch()[ab + j] != core::Core::vardefs()[r].component_owner { continue; }
+            var is_ref = false;
+            var sub: i64 = -1;
+            match core::Core::types()[pt].kind {
+                Ref x => { is_ref = true; sub = x.sub; },
+                _ => {},
+            }
+            if !is_ref || class_of(sub) != core::SizeClass.Root { continue; }
+            core::Core::rootargs()[rbase + i].owner_param = j;
+            core::Core::rootargs()[rbase + i].owner_field = core::Core::vardefs()[r].component_field;
+            break;
+        }
+    }
+
+    let reach_v = env_reach(mi);
+    for i in 0..p_count {
+        let pt = core::at(mi.paramtypes, i);
+        let vid = core::at(argvals, i);
+        var av = core::Core::vals()[vid];
+        let hv = has_view(av, pt, reach_v, sf);
+        core::Core::vals()[vid] = av;
+        if !hv { continue; }
+        var hr: i64 = -1;
+        let va = spec_view_arg(pt, av.held, hr);
+        core::Core::rootargs()[vbase + i] = va;
+        let cls = spec_classify(1, i, va.exact, hr, rbase, vbase, exclp, distinct, members);
+        core::Core::rootargs()[vbase + i].cls = cls;
+    }
+
+    for i in 0..p_count {
+        let ra_cls = spec_ra(rbase, i).cls;
+        if ra_cls <= 0 || !spec_ra(rbase, i).exact { continue; }
+        var elems = core::empty();
+        for j in 0..p_count {
+            if spec_ra(rbase, j).cls == ra_cls { append_array_elems_reached(core::at(mi.paramtypes, j), elems); }
+        }
+        for k in 0..core::len(elems) {
+            let e = core::at(elems, k);
+            if one_array_of(tc::Tc::scratch()[ab + i], e) {
+                core::Core::rootargs()[rbase + i].one_array = core::push(spec_ra(rbase, i).one_array, e);
+            }
+        }
+    }
+
+    let dkmark = core::Core::scratch().len;
+    if !core::Core::functions()[sf].is_extern {
+        var rank = 0;
+        for k in 0..core::len(distinct) {
+            let d = class_depth(core::at(distinct, k));
+            if d <= reach_v {
+                core::Core::scratch().push(d);
+                continue;
+            }
+            if k == 0 || class_depth(core::at(distinct, k - 1)) != d { rank++; }
+            core::Core::scratch().push(-rank);
+        }
+    } else {
+        for k in 0..core::len(distinct) { core::Core::scratch().push(0); }
+    }
+    let depthkeys = core::close(dkmark);
+    for k in 0..(core::len(members) / 4) {
+        let mk = core::at(members, 4 * k);
+        let midx = core::at(members, 4 * k + 1);
+        let ra_cls = if mk == 0 { spec_ra(rbase, midx).cls } else { spec_ra(vbase, midx).cls };
+        let cls_idx = ra_cls - 1;
+        let d = class_depth(core::at(distinct, cls_idx));
+        let dk = core::at(depthkeys, cls_idx);
+        if mk == 0 {
+            core::Core::rootargs()[rbase + midx].depth = d;
+            core::Core::rootargs()[rbase + midx].depth_key = dk;
+        } else {
+            core::Core::rootargs()[vbase + midx].depth = d;
+            core::Core::rootargs()[vbase + midx].depth_key = dk;
+        }
+    }
+
+    // classes[i] = (spec, parameter) at cb + 2i, -1 for none.
+    let cb = tc::Tc::scratch().len;
+    for i in 0..p_count { tc::Tc::scratch().push(-1); tc::Tc::scratch().push(-1); }
+    for i in 0..p_count {
+        let r = tc::Tc::scratch()[ab + i];
+        if r < 0 { continue; }
+        var fi = tc::Tc::frames().len - 1;
+        while fi >= 0 {
+            if tc::Tc::scratch()[cb + 2 * i] >= 0 { break; }
+            let f_spec = tc::Tc::frames()[fi].spec_;
+            fi--;
+            if f_spec < 0 { continue; }
+            let ps = core::spec_at(f_spec).params;
+            for j in 0..core::len(ps) {
+                let p_vd = core::at(ps, j);
+                let p_root = core::roots_root(core::Core::vardefs()[p_vd].ref_prov.roots);
+                if projected_from(r, p_root) {
+                    tc::Tc::scratch()[cb + 2 * i] = f_spec;
+                    tc::Tc::scratch()[cb + 2 * i + 1] = j;
+                    break;
+                }
+            }
+        }
+    }
+
+    var owner: i64 = -1;
+    var external = false;
+    for i in 0..p_count {
+        if !spec_fat(i, mi.paramtypes, ab) || tc::Tc::scratch()[cb + 2 * i] < 0 { continue; }
+        let c_owner = tc::Tc::scratch()[cb + 2 * i];
+        external = external || (owner >= 0 && owner != c_owner);
+        owner = c_owner;
+    }
+    for i in 0..p_count {
+        let r = tc::Tc::scratch()[ab + i];
+        if r < 0 { continue; }
+        if owner >= 0 && spec_fat(i, mi.paramtypes, ab) && tc::Tc::scratch()[cb + 2 * i] < 0
+            && !(core::Core::vardefs()[r].owner_spec >= 0 && spec_within(core::Core::vardefs()[r].owner_spec, owner)) {
+            external = true;
+        }
+    }
+    for i in 0..p_count {
+        let r = tc::Tc::scratch()[ab + i];
+        if r < 0 { continue; }
+        if tc::Tc::scratch()[cb + 2 * i] >= 0 {
+            core::Core::rootargs()[rbase + i].concrete = !external;
+            core::Core::pairs().push(core::Pair { a: tc::Tc::scratch()[cb + 2 * i], b: tc::Tc::scratch()[cb + 2 * i + 1] });
+            core::Core::rootargs()[rbase + i].via = core::push(spec_ra(rbase, i).via, core::Core::pairs().len - 1);
+        } else {
+            let is_global = core::Core::vardefs()[r].is_global;
+            let owner_spec = core::Core::vardefs()[r].owner_spec;
+            core::Core::rootargs()[rbase + i].concrete = (is_global || owner_spec >= 0)
+                && (owner < 0 || (!external && owner_spec >= 0 && spec_within(owner_spec, owner)));
+        }
+    }
+    tc::Tc::trim_scratch(cb);
+
+    let roots = r12_run(rbase, p_count);
+    let views = r12_run(vbase, p_count);
+    let specs = core::Core::functions()[sf].specs;
+    for si in 0..core::len(specs) {
+        let spec = core::at(specs, si);
+        if core::spec_at(spec).id < tc::Tc::st().exemplarbase { continue; }
+        if core::spec_at(spec).lex_parent != mi.env { continue; }
+        if !core::spec_at(spec).in_progress && !core::list_eq(core::spec_at(spec).narrowed_env, narrowedenv) { continue; }
+        if !core::spec_at(spec).in_progress && !core::spec_at(spec).stale && !core::spec_at(spec).failed
+            && (core::spec_at(spec).stores_out || !env_unchanged(spec)) { continue; }
+        if core::spec_at(spec).stale {
+            let ch = cycle_head(spec);
+            if !core::spec_at(ch).in_progress { continue; }
+        }
+        if !type_args_eq(core::spec_at(spec).arg_types, mi.paramtypes) { continue; }
+        if !bindings_eq(core::spec_at(spec).bindings, mi.bindings) { continue; }
+        if !core::list_eq(core::spec_at(spec).lit_params, mi.litparams) { continue; }
+        if core::len(core::spec_at(spec).fn_vals) != core::len(mi.fnvals) { continue; }
+        var fvok = true;
+        for k in 0..core::len(mi.fnvals) {
+            let a = core::Core::fnvalbinds()[core::Core::pairs()[core::at(core::spec_at(spec).fn_vals, k)].b];
+            let b = core::Core::fnvalbinds()[core::Core::pairs()[core::at(mi.fnvals, k)].b];
+            if !core::fnvalbind_eq(a, b) { fvok = false; }
+        }
+        if !fvok { continue; }
+
+        let s_roots = core::spec_at(spec).roots;
+        let s_views = core::spec_at(spec).views;
+        var rootsok = r12_rootargs_eq(s_roots, roots) && r12_rootargs_eq(s_views, views);
+        for i in 0..p_count {
+            if rootsok {
+                let sr = core::Core::rootargs()[core::at(s_roots, i)];
+                let sv = core::Core::rootargs()[core::at(s_views, i)];
+                rootsok = type_args_eq(sr.gs_elems, spec_ra(rbase, i).gs_elems)
+                    && type_args_eq(sv.gs_elems, spec_ra(vbase, i).gs_elems)
+                    && type_args_eq(sr.one_array, spec_ra(rbase, i).one_array);
+            }
+        }
+        var onearrayok = true;
+        var n_min = p_count;
+        if core::len(s_roots) < n_min { n_min = core::len(s_roots); }
+        for i in 0..n_min {
+            let s_oa = core::Core::rootargs()[core::at(s_roots, i)].one_array;
+            for k in 0..core::len(s_oa) {
+                var has = false;
+                let mine = spec_ra(rbase, i).one_array;
+                for m in 0..core::len(mine) { if type_eq(core::at(s_oa, k), core::at(mine, m)) { has = true; } }
+                onearrayok = onearrayok && has;
+            }
+        }
+        if !onearrayok { continue; }
+
+        var depthsok = rootsok;
+        for i in 0..p_count {
+            if depthsok {
+                depthsok = core::Core::rootargs()[core::at(s_roots, i)].depth_key == spec_ra(rbase, i).depth_key
+                    && core::Core::rootargs()[core::at(s_views, i)].depth_key == spec_ra(vbase, i).depth_key;
+            }
+        }
+        if !depthsok && !core::spec_at(spec).in_progress { continue; }
+        // A back edge that groups the arguments' roots otherwise than the
+        // entry did cannot reuse a body checked for that grouping: it is
+        // checked as a call of its own (§7.8).
+        if core::spec_at(spec).in_progress && !same_grouping(s_roots, roots, mi.paramtypes) { continue; }
+
+        var needsok = true;
+        let needs = core::spec_at(spec).needs;
+        for k in 0..core::len(needs) {
+            let target = core::at(needs, k);
+            let target_sf = core::spec_at(target).sf;
+            var i = tc::Tc::frames().len - 1;
+            while i >= 0 {
+                if tc::Tc::frames()[i].sf != target_sf || tc::Tc::frames()[i].isfunval { i--; continue; }
+                needsok = needsok && tc::Tc::frames()[i].spec_ == target;
+                break;
+            }
+        }
+        if !needsok && !core::spec_at(spec).in_progress { continue; }
+
+        if core::spec_at(spec).failed { abandon(); }
+
+        var n_both = p_count;
+        if core::len(s_roots) < n_both { n_both = core::len(s_roots); }
+        for i in 0..n_both {
+            let sid = core::at(s_roots, i);
+            let mine = spec_ra(rbase, i);
+            core::Core::rootargs()[sid].exact = core::Core::rootargs()[sid].exact && mine.exact;
+            core::Core::rootargs()[sid].concrete = core::Core::rootargs()[sid].concrete && mine.concrete && rootsok;
+            for k in 0..core::len(mine.via) {
+                let vp = core::Core::pairs()[core::at(mine.via, k)];
+                if !r12_via_has(core::Core::rootargs()[sid].via, vp) {
+                    core::Core::rootargs()[sid].via = core::push(core::Core::rootargs()[sid].via, core::at(mine.via, k));
+                }
+            }
+            if rootsok {
+                let vid = core::at(s_views, i);
+                core::Core::rootargs()[vid].exact = core::Core::rootargs()[vid].exact && spec_ra(vbase, i).exact;
+            }
+        }
+        if core::spec_at(spec).in_progress {
+            let ne = core::spec_at(spec).narrowed_env;
+            for k in 0..core::len(ne) {
+                let v = core::at(ne, k);
+                if core::Core::vardefs()[v].narrowed < 0 {
+                    error(callnode, r12_m1("recursive call requires optional ", core::Core::vardefs()[v].name, " to remain narrowed (§3.8)"));
+                }
+            }
+            validate_cycle(spec, callnode);
+            validate_pool_args(spec, argvals, callnode);
+            validate_thread_args(spec, argvals, callnode);
+        } else if core::spec_at(cycle_head(spec)).in_progress {
+            join_cycle(spec, callnode);
+            validate_thread_args(spec, argvals, callnode);
+        }
+        if core::spec_at(spec).in_progress || core::spec_at(cycle_head(spec)).in_progress || core::spec_at(spec).stale {
+            let pmark = core::Core::scratch().len;
+            for fi in 0..tc::Tc::frames().len {
+                let f = tc::Tc::frames()[fi];
+                if !f.isfunval && f.sf >= 0 && f.spec_ >= 0 {
+                    core::Core::pairs().push(core::Pair { a: f.sf, b: f.spec_ });
+                    core::Core::scratch().push(core::Core::pairs().len - 1);
+                }
+            }
+            let path = core::close(pmark);
+            core::Core::pairs().push(core::Pair { a: callnode, b: core::list_pair(path) });
+            core::spec_at(spec).need_edges = core::push(core::spec_at(spec).need_edges, core::Core::pairs().len - 1);
+        }
+        validate_needs(spec, callnode);
+        note_lit_args(spec, argvals, callnode);
+        if core::spec_at(spec).stale {
+            core::spec_at(spec).stale = false;
+            var is_call = false;
+            match core::Core::nodes()[callnode].kind {
+                Call cc => { is_call = true; },
+                _ => {},
+            }
+            check_spec_body_once(spec, argvals, core::Core::nodes()[callnode].line, if is_call { callnode } else { -1 });
+        } else if !core::spec_at(spec).in_progress {
+            replay_outer_exits(spec);
+            replay_env_exits(spec);
+        }
+        note_callee_env_reads(spec);
+        tc::Tc::trim_scratch(ab);
+        return spec;
+    }
+
+    var nested = 0;
+    for si in 0..core::len(specs) {
+        if core::spec_at(core::at(specs, si)).in_progress { nested++; }
+    }
+    if nested >= MAXNESTEDSPECS {
+        let inst = r12_inst_str(sf, mi);
+        let qname = core::Core::functions()[sf].qname;
+        var t: u8[>..] = [];
+        format(t, f"instantiating {core::text(inst)} would put more than {MAXNESTEDSPECS} specializations of {core::text(qname)} in progress on this call path: a recursive call must reach_v a finite set of instantiations (§7.8)");
+        error(callnode, core::intern(t));
+    }
+    let spec = core::new_fn_spec(sf);
+    core::spec_at(spec).sf = sf;
+    core::spec_at(spec).lex_parent = mi.env;
+    core::spec_at(spec).narrowed_env = narrowedenv;
+    core::spec_at(spec).arg_types = mi.paramtypes;
+    core::spec_at(spec).roots = roots;
+    core::spec_at(spec).views = views;
+    core::spec_at(spec).lit_params = mi.litparams;
+    core::spec_at(spec).fn_vals = mi.fnvals;
+    core::spec_at(spec).bindings = mi.bindings;
+    tc::Tc::trim_scratch(ab);
+    note_lit_args(spec, argvals, callnode);
+    core::Core::functions()[sf].specs = core::push(core::Core::functions()[sf].specs, spec);
+    var is_call = false;
+    match core::Core::nodes()[callnode].kind {
+        Call cc => { is_call = true; },
+        _ => {},
+    }
+    check_spec_body(spec, argvals, core::Core::nodes()[callnode].line, if is_call { callnode } else { -1 });
+    note_callee_env_reads(spec);
+    return spec;
+}
+
+// Whether parameter i is a plain by-reference parameter of a resizable or
+// root type whose argument has a root (ab: where the argument roots wait).
+fn spec_fat(i: i64, paramtypes: core::List, ab: i64) -> bool {
+    if tc::Tc::scratch()[ab + i] < 0 { return false; }
+    let pt = core::at(paramtypes, i);
+    var sub: i64 = -1;
+    match core::Core::types()[pt].kind {
+        Ref x => { if !x.has_len { sub = x.sub; } },
+        _ => {},
+    }
+    if sub < 0 { return false; }
+    let cls = class_of(sub);
+    return cls == core::SizeClass.Resizable || cls == core::SizeClass.Root;
+}

@@ -1,0 +1,247 @@
+// References as values: decaying a reference to its target, automatic
+// references, copies of non-fixed values (honk0 typecheck/exprs_value_ref.rs).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+fn decay_ref(v: core::Val) -> core::Val {
+    if v.ty < 0 { return v; }
+    let vt = v.ty;
+    if !core::is_plain_ref(core::Core::types()[vt]) { return v; }
+    let sub = ref_sub(vt);
+    var r = core::val_default();
+    let loaded = load_type(sub);
+    r.ty = loaded;
+    r.pointee = true;
+    if is_slice_t(loaded) {
+        let sv = slot_view(v.prov, loaded);
+        r.prov = sv;
+        r.prov.writable = sv.writable;
+        r.prov.byte_view = sv.byte_view;
+        r.prov.fresh_view = sv.fresh_view;
+        r.slot = v.prov;
+        r.hasslot = true;
+    } else {
+        r.prov = v.prov;
+        core::roots_clear_reads(r.prov.roots);
+        r.prov.writable = v.prov.writable && !core::is_varint_t(core::Core::types()[sub]);
+        r.prov.byte_view = v.prov.byte_view && holds_plain_ref(loaded);
+        if holds_plain_ref(loaded) {
+            r.contents = held_at(r.prov.roots, false);
+            r.holderset = true;
+            r.holderfrom = holder_source(r.prov.roots);
+            mark_class_copy(r);
+        }
+    }
+    r.isvarint = core::is_varint_t(core::Core::types()[sub]);
+    return r;
+}
+
+fn keeps_ref(v: core::Val, dt: i64) -> bool {
+    if v.ty < 0 { return true; }
+    let vt = v.ty;
+    if !core::is_plain_ref(core::Core::types()[vt]) { return true; }
+    if dt < 0 { return false; }
+    if is_ref_t(dt) { return true; }
+    if is_slice_t(dt) && is_ref_t(vt) && is_array_type(ref_sub(vt)) { return true; }
+    return false;
+}
+
+fn auto_ref(n: i64, v: core::Val&, writes: bool) -> i64 {
+    if !referenceable(n, v) { no_resizable_ref(n); }
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            let vd = core::Core::nodes()[n].vdef;
+            if vd >= 0 {
+                if adaptable_let(vd) { v.prov.writable = false; }
+                if writes && v.prov.writable { note_writable_ref(vd, n); }
+            }
+        },
+        _ => {},
+    }
+    let line = core::Core::nodes()[n].line;
+    let u = core::new_node(core::NodeKind.Unary { op: core::TType.BitAnd, expr: n }, line);
+    core::Core::nodes()[u].synth = true;
+    slot_roots(v);
+    let plain = core::plain_of(storage_type(v));
+    let rty = core::ref_to(plain, line, false);
+    core::Core::types()[rty].cq = !v.prov.writable;
+    if !writes { core::map_set(core::TAG_TC_READ_REFS, u, 0, 1); }
+    v.ty = rty;
+    v.lvalue = false;
+    core::Core::nodes()[u].expr_type = rty;
+    return u;
+}
+
+fn slot_roots(v: core::Val&) {
+    if !v.hasslot || v.ty < 0 || !is_slice_t(v.ty) { return; }
+    v.held = v.prov;
+    v.hasheld = true;
+    core::roots_take_alts(v.prov.roots, v.slot.roots);
+    v.prov.writable = v.slot.writable;
+    v.hasslot = false;
+    let alts = v.prov.roots.alts;
+    for i in 0..core::len(alts) {
+        let a = core::Core::rootalts()[core::at(alts, i)];
+        let sv = slice_var_of(a.root);
+        if sv >= 0 { core::Core::vardefs()[sv].slot_ref = true; }
+    }
+}
+
+fn storage_type(v: core::Val) -> i64 {
+    if (v.lvalue || v.storagebranches) && v.isvarint {
+        return core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.Varint));
+    }
+    return v.ty;
+}
+
+fn binds_ref(v: core::Val, dt: i64) -> bool {
+    if dt < 0 { return false; }
+    if is_ref_t(dt) && v.lvalue && v.ty >= 0 && !is_ref_t(v.ty) && !v.isnull {
+        let sub = ref_sub(dt);
+        let st = storage_type(v);
+        if st >= 0 { return type_eq(st, sub); }
+    }
+    return false;
+}
+
+// Whether temporary `v` binds const reference destination `dt`: a
+// reference into a temporary may be passed down to a callee, read-only
+// (§9.2, §9.5).
+fn temp_binds_const_ref(v: core::Val, dt: i64) -> bool {
+    var sub = -1;
+    match core::Core::types()[dt].kind {
+        Ref r => {
+            if r.has_len { return false; }
+            sub = r.sub;
+        },
+        _ => { return false; },
+    }
+    if v.lvalue || v.storagebranches || v.isnull || v.emptyarr || v.hasslot { return false; }
+    if v.ty < 0 { return false; }
+    let t = v.ty;
+    if t == tc::Tc::st().fntype || core::is_ref_or_slice(core::Core::types()[t]) || has_generics(sub)
+        || !(core::Core::types()[dt].cq || core::Core::types()[sub].cq) {
+        return false;
+    }
+    return top_const_eq(t, sub);
+}
+
+fn is_non_fixed_lvalue(v: core::Val) -> bool {
+    return v.lvalue && v.ty >= 0 && !core::is_ref_or_slice(core::Core::types()[v.ty]) && class_of(v.ty) != core::SizeClass.Fixed;
+}
+
+fn is_non_fixed_ref(v: core::Val) -> bool {
+    if v.ty < 0 { return false; }
+    let vt = v.ty;
+    if core::is_plain_ref(core::Core::types()[vt]) {
+        let loaded = load_type(ref_sub(vt));
+        return class_of(loaded) != core::SizeClass.Fixed;
+    }
+    return false;
+}
+
+fn referenceable(n: i64, v: core::Val) -> bool {
+    if v.ty >= 0 && class_of(v.ty) != core::SizeClass.Resizable { return true; }
+    match core::Core::nodes()[n].kind {
+        Ident x => { return true; },
+        Dot x => { return fields_in_frame(n); },
+        _ => { return false; },
+    }
+}
+
+fn fields_in_frame(d: i64) -> bool {
+    var obj = -1;
+    match core::Core::nodes()[d].kind {
+        Dot x => { obj = x.obj; },
+        _ => { return false; },
+    }
+    var ot = core::Core::nodes()[obj].expr_type;
+    if ot < 0 { return false; }
+    let pointee = is_ref_t(ot);
+    if pointee { ot = ref_sub(ot); }
+    var st_id = -1;
+    match core::Core::types()[ot].kind {
+        Struct s => { st_id = s.st; },
+        _ => { return false; },
+    }
+    if core::Core::structs()[st_id].is_root { return true; }
+    let inst_id = get_struct_inst(ot);
+    if !core::Core::structinsts()[inst_id].frame_obj { return false; }
+    var is_od = false;
+    match core::Core::nodes()[obj].kind {
+        Dot x => { is_od = true; },
+        _ => {},
+    }
+    return pointee || !is_od || fields_in_frame(obj);
+}
+
+fn no_resizable_ref(at: i64) {
+    error(at, core::intern("cannot reference a resizable value nested in a variable-size prefix or an ADT payload; reference the owning variable instead"));
+}
+
+fn user_ref_of(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Unary x => { return x.op == core::TType.BitAnd && !core::Core::nodes()[n].synth; },
+        _ => { return false; },
+    }
+}
+
+fn implicit_copy(v: core::Val, n: i64, dt: i64) -> bool {
+    if !tc::Tc::st().reachable { return false; }
+    if core::is_ref_or_slice(core::Core::types()[dt]) || is_void_type(dt) { return false; }
+    if class_of(dt) == core::SizeClass.Fixed { return false; }
+    if v.ty < 0 { return false; }
+    let vt = v.ty;
+    var src = vt;
+    if core::is_plain_ref(core::Core::types()[vt]) {
+        match core::Core::types()[vt].kind {
+            Ref r => { src = r.sub; },
+            _ => {},
+        }
+    }
+    if class_of(src) == core::SizeClass.Fixed || core::is_varint_t(core::Core::types()[src]) { return false; }
+    if !v.lvalue && !core::is_plain_ref(core::Core::types()[vt]) { return false; }
+    if tc::Tc::st().inreturn && v.lvalue && is_own_local(n) { return false; }
+    return true;
+}
+
+fn implicit_copy_error(n: i64) {
+    let expr_node = unary_child_or_self_amp(n);
+    let what = expr_str(expr_node);
+    let m = core::intern(f"{core::text(what)} is not fixed-size and is not copied implicitly (§4.1): pass copy({core::text(what)}) for a copy, or bind it by reference");
+    error(n, m);
+}
+
+// The operand of a `&` node, or n itself.
+fn unary_child_or_self_amp(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Unary x => { if x.op == core::TType.BitAnd { return x.expr; } },
+        _ => {},
+    }
+    return n;
+}
+
+fn ref_copy_warning(n: i64) {
+    let child = unary_child_or_self(n);
+    let what = expr_str(child);
+    let m = core::intern(f"redundant &: the construct's value is a copy of {core::text(what)} either way (§4.1); a reference-typed binding binds {core::text(what)} without it");
+    warn(n, m);
+}
+
+fn check_branch_copy(v: core::Val, n: i64, dt: i64, out: core::Val&) {
+    out.storagebranches = v.storagebranches || (v.lvalue && referenceable(n, v))
+        || (v.ty >= 0 && core::is_plain_ref(core::Core::types()[v.ty]));
+    out.implicitcopy = v.implicitcopy;
+    out.refcopies = v.refcopies;
+    if dt < 0 { return; }
+    if !implicit_copy(v, n, dt) { return; }
+    if tc::Tc::st().argpath != n && tc::Tc::st().joinpath != n { implicit_copy_error(n); }
+    if out.implicitcopy < 0 { out.implicitcopy = n; }
+}

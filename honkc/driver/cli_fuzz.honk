@@ -1,0 +1,209 @@
+// `honkc generate-fuzzers [-o out.honk] <files or directories>` (design
+// §6.2): loads the given files (a directory gives its .honk files) and
+// their local imports, transitively, into one tree over one text, and
+// writes the fuzz program for every obligation there. The program imports
+// the files by relative path, so they must lie under out's directory; out
+// defaults to fuzz_main.honk beside the first file.
+namespace cli;
+import os;
+import syntax.ast;
+import syntax.lexer;
+import syntax.parser;
+import .fuzzgen;
+import .cli_args;
+
+// The directory part of path, with its trailing slash, or "".
+fn dir_of(path: const u8[:]) -> const u8[:] {
+    var e = 0;
+    for i in 0..path.len { if path[i] == '/' { e = i + 1; } }
+    return path[..e];
+}
+
+// Writes each `path NUL text NUL` entry of files.
+fn write_files(o: Opts, files: const u8[:]) -> bool {
+    var i = 0;
+    while i < files.len {
+        var j = i;
+        while files[j] != 0 { j++; }
+        var k = j + 1;
+        while files[k] != 0 { k++; }
+        match Fs::write_file(files[i..j], files[j + 1..k]) {
+            Ok v => {},
+            Err e => { error_at(o, files[i..j], "", -1, "cannot write the file"); return false; },
+        }
+        i = k + 1;
+    }
+    return true;
+}
+
+// Whether module m declares `program main` (the fuzz program has its own,
+// so it cannot import that file).
+fn has_main(a: ast::Ast&, src: const u8[:], m: i64) -> bool {
+    let md = a.modules[m];
+    for i in 0..md.decls.n {
+        match a.decls[ast::at(a, md.decls, i)].d {
+            Fn f => { if f.f.kind == ast::FnKind.Program && fuzzgen::last_name(a, src, f.f.name) == "main" { return true; } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Path k of the loaded files: names[spans[2k]..spans[2k + 1]].
+fn add_path(names: u8[>..]&, spans: i64[>..]&, path: const u8[:]) {
+    for k in 0..spans.len / 2 { if names[spans[2 * k]..spans[2 * k + 1]] == path { return; } }
+    spans.push(names.len);
+    names.append(path);
+    spans.push(names.len);
+}
+
+// Adds the .honk files of a directory, but the fuzz program (`mine`), and
+// queues its subdirectories.
+fn add_dir(names: u8[>..]&, spans: i64[>..]&, dir: const u8[:], dnames: u8[>..]&, dspans: i64[>..]&, mine: const u8[:]) {
+    match Fs::list_dir(dir) {
+        Ok v => {
+            var start = 0;
+            for i in 0..v.value.len {
+                if v.value[i] == '\n' {
+                    let entry = f"{dir}/{v.value[start..i]}";
+                    if Fs::is_dir(entry) { add_path(dnames, dspans, entry); }
+                    else if entry.len > 5 && entry[entry.len - 5..] == ".honk"
+                        && entry != mine && entry != f"./{mine}" { add_path(names, spans, entry); }
+                    start = i + 1;
+                }
+            }
+        },
+        Err e => { Stdio::write_err(f"{dir}: error: cannot list the directory\n"); },
+    }
+}
+
+// Queues the local files module m imports: `.a.b` beside its file, `a.b`
+// under root (the first file's directory). Others (the standard library)
+// are not fuzzed.
+fn add_imports(a: ast::Ast&, src: const u8[:], m: i64, file: const u8[:], root: const u8[:], names: u8[>..]&, spans: i64[>..]&) {
+    let md = a.modules[m];
+    for i in 0..md.decls.n {
+        match a.decls[ast::at(a, md.decls, i)].d {
+            Import im => {
+                if im.package < 0 && im.path.n > 0 {
+                    var path: u8[>..] = [];
+                    path.append(if im.relative { dir_of(file) } else { root });
+                    for k in 0..im.path.n {
+                        if k > 0 { path.push('/'); }
+                        path.append(ast::text(a, src, ast::at(a, im.path, k)));
+                    }
+                    if im.subs.n == 0 {
+                        path.append(".honk");
+                        if Fs::file_exists(path) { add_path(names, spans, path); }
+                    } else {
+                        for k in 0..im.subs.n {
+                            let sub = f"{path}/{ast::text(a, src, ast::at(a, im.subs, k))}.honk";
+                            if Fs::file_exists(sub) { add_path(names, spans, sub); }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Reports an error at offset pos of the loaded text, in module m's file.
+fn ob_error(o: Opts, names: const u8[:], spans: const i64[:], bounds: const i64[:], text: const u8[:], m: i64, pos: i64, msg: const u8[:]) {
+    let base = bounds[2 * m];
+    error_at(o, names[spans[2 * m]..spans[2 * m + 1]], text[base..bounds[2 * m + 1]], pos - base, msg);
+}
+
+fn fuzz_cmd(o: Opts, args: u8[:][:], inputs: const i64[:]) -> i64 {
+    guard inputs.len > 0 else { error_at(o, "", "", -1, "no input files"); usage(true); return 2; }
+    let first = inputs[0];
+    // root, for imports without a leading dot: the first argument's
+    // directory, or the first argument if it is one.
+    var root: u8[>..] = [];
+    if Fs::is_dir(args[first]) { root.append(args[first]); root.push('/'); } else { root.append(dir_of(args[first])); }
+    var out: u8[>..] = [];
+    out.append(if o.out >= 0 { args[o.out] } else { "fuzz_main.honk" });
+    let dir = dir_of(out);
+    let mine = out;
+    var names: u8[>..] = [];
+    var spans: i64[>..] = [];
+    var dnames: u8[>..] = [];
+    var dspans: i64[>..] = [];
+    for i in inputs {
+        if Fs::is_dir(args[i]) { add_path(dnames, dspans, args[i]); } else { add_path(names, spans, args[i]); }
+    }
+    var d = 0;
+    while d < dspans.len / 2 {
+        var dir: u8[>..] = [];
+        dir.append(dnames[dspans[2 * d]..dspans[2 * d + 1]]);
+        add_dir(names, spans, dir, dnames, dspans, mine);
+        d++;
+    }
+    guard spans.len > 0 else { error_at(o, "", "", -1, "no .honk files given"); return 1; }
+    // Load the import closure, one file at a time: module k is file k.
+    var text_v: u8[>..] = [];
+    var bounds: i64[>..] = [];
+    var a = ast::Ast {};
+    var k = 0;
+    while k < spans.len / 2 {
+        var path: u8[>..] = [];
+        path.append(names[spans[2 * k]..spans[2 * k + 1]]);
+        let src, ok = read(o, path);
+        guard ok else { return 1; }
+        bounds.push(text_v.len);
+        text_v.append(src);
+        bounds.push(text_v.len);
+        let m = parse::parse_file(a, text_v[..bounds[2 * k + 1]], bounds[2 * k]);
+        if m < 0 {
+            report(o, path, text_v[bounds[2 * k]..bounds[2 * k + 1]], a, bounds[2 * k]);
+            return 1;
+        }
+        add_imports(a, text_v, m, path, root, names, spans);
+        k++;
+    }
+    // The fuzz program imports every loaded file but those declaring main,
+    // by path relative to its own directory.
+    var rel: u8[>..] = [];
+    for j in 0..spans.len / 2 {
+        if j > 0 { rel.push('\n'); }
+        let path = names[spans[2 * j]..spans[2 * j + 1]];
+        if !has_main(a, text_v, j) {
+            guard path.len > dir.len + 5 && path[..dir.len] == dir else {
+                error_at(o, path, "", -1, f"not under {dir}, where the fuzz program goes, so it cannot import the file");
+                return 1;
+            }
+            rel.push('.');
+            for c in path[dir.len..path.len - 5] { rel.push(if c == '/' { '.' } else { c }); }
+        }
+    }
+    var obs: fuzzgen::Obligation[>..] = [];
+    fuzzgen::find(a, text_v, obs);
+    var files: u8[>..] = [];
+    var skipped: i64[>..] = [];
+    let count = fuzzgen::emit(a, text_v, obs, out, rel, files, skipped);
+    guard write_files(o, files) else { return 1; }
+    for ob in obs {
+        if ob.claim < 0 {
+            var nm: u8[>..] = [];
+            fuzzgen::name(a, text_v, ob, nm);
+            ob_error(o, names, spans, bounds, text_v, ob.module, a.decls[ob.by].pos, f"fuzz discharges {nm}, but no proof of that name has a body to check");
+        }
+    }
+    for j in skipped {
+        var nm: u8[>..] = [];
+        fuzzgen::name(a, text_v, obs[j], nm);
+        ob_error(o, names, spans, bounds, text_v, obs[j].module, a.decls[obs[j].claim].pos, f"cannot generate inputs for {nm}, so it has no fuzzer");
+    }
+    var gens = 0;
+    var with_gen = 0;
+    for j in 0..obs.len {
+        if obs[j].gen >= 0 {
+            with_gen++;
+            var seen = false;
+            for i in 0..j { if obs[i].gen >= 0 && ast::text(a, text_v, obs[i].gen) == ast::text(a, text_v, obs[j].gen) { seen = true; } }
+            if !seen { gens++; }
+        }
+    }
+    print(f"honkc: wrote {out}: {count} fuzzers for {obs.len} obligations in {spans.len / 2} files ({with_gen} by fuzz(gen)); {2 * gens} generator demands at sorry");
+    return if count == obs.len { 0 } else { 1 };
+}
