@@ -29,14 +29,19 @@ import .opt_tre_analysis;
 
 fn tails_call(tr: TailRecursion, n: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_TAILS, tr.tails, n); }
 fn tails_in_loop(tr: TailRecursion, n: i64) -> bool { return core::map_get(core::TAG_OPT_TRE_TAILS_LOOP, tr.tails, n) == 1; }
-fn tails_insert(tr: TailRecursion, n: i64, call: i64, in_loop: bool) {
+fn tails_inner(tr: TailRecursion, n: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_INNER, tr.tails, n); }
+fn tails_insert(tr: TailRecursion, n: i64, call: i64, in_loop: bool, inner: i64) {
     core::map_set(core::TAG_OPT_TRE_TAILS, tr.tails, n, call);
+    core::map_set(core::TAG_OPT_TRE_INNER, tr.tails, n, inner);
     core::map_set(core::TAG_OPT_TRE_TAILS_LOOP, tr.tails, n, if in_loop { 1 } else { 0 });
 }
 fn tmps_get(tr: TailRecursion, p: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_TMPS, tr.tmps, p); }
+// `loops`: each loop a step leaves (or the declaration a value loop
+// initializes) -> the loop enclosing it, -1 if none.
+fn loops_has(tr: TailRecursion, n: i64) -> bool { return core::map_has(core::TAG_OPT_TRE_LOOPS, tr.loops, n); }
 fn loops_get(tr: TailRecursion, n: i64) -> i64 { return core::map_get(core::TAG_OPT_TRE_LOOPS, tr.loops, n); }
-fn loops_insert(tr: TailRecursion, n: i64, nested: bool) {
-    core::map_set(core::TAG_OPT_TRE_LOOPS, tr.loops, n, if nested { 1 } else { 0 });
+fn loops_insert(tr: TailRecursion, n: i64, outer: i64) {
+    core::map_set(core::TAG_OPT_TRE_LOOPS, tr.loops, n, outer);
     core::map_set(core::TAG_OPT_TRE_ANYLOOP, tr.loops, 0, 1);
 }
 
@@ -62,6 +67,21 @@ fn tr_vardecl(def: i64, init: i64, ln: core::Line) -> i64 {
         names: core::one(name), ns: 0, ty: ty, inits: core::one(init), doc: 0,
     }, ln);
     core::Core::nodes()[vd].defs = core::one(def);
+    return vd;
+}
+
+// `var v: T;`, a fixed variable declared without a value.
+fn tr_decl_uninit(def: i64, ln: core::Line) -> i64 {
+    let vd = tr_vardecl(def, 0, ln);
+    match core::Core::nodes()[vd].kind {
+        VarDecl d => {
+            core::Core::nodes()[vd].kind = core::NodeKind.VarDecl {
+                is_var: d.is_var, is_const: d.is_const, is_global: d.is_global, is_pub: d.is_pub, by_ref: d.by_ref,
+                results: d.results, names: d.names, ns: d.ns, ty: d.ty, inits: core::empty(), doc: d.doc,
+            };
+        },
+        _ => {},
+    }
     return vd;
 }
 
@@ -103,9 +123,11 @@ fn rebindable(p: i64) -> bool {
     let pv = core::Core::vardefs()[p];
     if pv.ty < 0 { return false; }
     match core::Core::types()[pv.ty].kind {
+        // (A `varint` relative reference is written only at construction,
+        // §3.9; a fixed-width one re-encodes.)
         Ref r => {
-            if !r.has_len { return pv.reusable == 0 && pv.ref_prov.reusable == 0; }
-            return false;
+            if r.has_len && r.len_storage == core::IntStorage.Varint { return false; }
+            return pv.reusable == 0 && pv.ref_prov.reusable == 0;
         },
         Slice s => { return pv.reusable == 0 && pv.ref_prov.reusable == 0; },
         _ => { return fixed_type(pv.ty); },
@@ -179,7 +201,7 @@ fn clone_tmp_var(tr: TailRecursion, p: i64) -> i64 {
 }
 
 // TailRecursion::step: the block replacing the become node r.
-fn step(tr: TailRecursion, r: i64, call: i64, in_loop: bool) -> i64 {
+fn step(tr: TailRecursion, r: i64, call: i64, in_loop: bool, inner: i64) -> i64 {
     let ln = core::Core::nodes()[r].line;
     let mark = opt::Opt::scratch().len;
     rebinds(tr, call, true);
@@ -194,7 +216,7 @@ fn step(tr: TailRecursion, r: i64, call: i64, in_loop: bool) -> i64 {
     }
     if in_loop {
         opt::Opt::scratch().push(set_go(tr.go, true, ln));
-        opt::Opt::scratch().push(tr_stmt(core::NodeKind.Break { v: -1 }, ln));
+        opt::Opt::scratch().push(break_of(tr, inner, ln));
     } else {
         opt::Opt::scratch().push(tr_stmt(core::NodeKind.Continue, ln));
     }
@@ -210,13 +232,19 @@ fn set_go(go: i64, v: bool, ln: core::Line) -> i64 {
     return tr_assign(core::TType.Assign, lhs, rhs, ln);
 }
 
-// `if go { continue; }` after a loop a step leaves (`break` when the loop
-// is inside another).
-fn go_check(tr: TailRecursion, nested: bool, ln: core::Line) -> i64 {
+// A `break` out of loop l, carrying its dummy if l has a value.
+fn break_of(tr: TailRecursion, l: i64, ln: core::Line) -> i64 {
+    let d = core::map_get(core::TAG_OPT_TRE_DUMMIES, tr.tails, l);
+    let val = if d >= 0 { var_ref(d, ln) } else { -1 };
+    return tr_stmt(core::NodeKind.Break { v: val }, ln);
+}
+
+// `if go { continue; }` after a loop a step leaves (`break` out of the loop
+// `outer` around it, if there is one).
+fn go_check(tr: TailRecursion, outer: i64, ln: core::Line) -> i64 {
     let cond = var_ref(tr.go, ln);
-    var jump: core::NodeKind = core::NodeKind.Continue;
-    if nested { jump = core::NodeKind.Break { v: -1 }; }
-    let j = tr_stmt(jump, ln);
+    var j = -1;
+    if outer >= 0 { j = break_of(tr, outer, ln); } else { j = tr_stmt(core::NodeKind.Continue, ln); }
     let then_b = tr_block(core::one(j), ln);
     return tr_stmt(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: -1 }, ln);
 }
@@ -225,7 +253,7 @@ fn go_check(tr: TailRecursion, nested: bool, ln: core::Line) -> i64 {
 fn rw_slot(tr: TailRecursion, slot: i64) -> i64 {
     let call = tails_call(tr, slot);
     var s = slot;
-    if call >= 0 { s = step(tr, slot, call, tails_in_loop(tr, slot)); }
+    if call >= 0 { s = step(tr, slot, call, tails_in_loop(tr, slot), tails_inner(tr, slot)); }
     rw_walk(tr, s);
     return s;
 }
@@ -250,10 +278,9 @@ fn rw_walk(tr: TailRecursion, n: i64) {
             for i in 0..nv {
                 let s = opt::Opt::scratch()[mark + i];
                 opt::Opt::scratch().push(s);
-                let nested = loops_get(tr, s);
-                if nested >= 0 {
+                if loops_has(tr, s) {
                     let ln = core::Core::nodes()[s].line;
-                    opt::Opt::scratch().push(go_check(tr, nested == 1, ln));
+                    opt::Opt::scratch().push(go_check(tr, loops_get(tr, s), ln));
                     if i == orig { moved_tail = true; }
                 }
             }
