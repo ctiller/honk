@@ -177,7 +177,7 @@ impl<'a> TypeCheck<'a> {
                 if k == 0 {
                     self.storeevents[i] = e.clone();
                 } else {
-                    self.storeevents.push(e.clone());
+                    self.push_store_event(e.clone());
                 }
             }
         }

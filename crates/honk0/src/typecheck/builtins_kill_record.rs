@@ -42,8 +42,16 @@ impl<'a> TypeCheck<'a> {
         v.byte_view = deep.byteview;
     }
 
+    pub fn push_store_event(&mut self, e: StoreEvent) {
+        let idx = self.storeevents.len();
+        if let Some(c) = e.container {
+            self.stores_by_container.entry(c).or_default().push(idx);
+        }
+        self.storeevents.push(e);
+    }
+
     pub fn add_store_event(&mut self, e: StoreEvent) {
-        self.storeevents.push(e.clone());
+        self.push_store_event(e.clone());
         self.madestores.push(e.clone());
         self.note_slot_store(&e);
         let Some(container) = e.container else {

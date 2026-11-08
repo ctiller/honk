@@ -615,16 +615,24 @@ impl<'a> Bce<'a> {
                 self.effects.entry(sp).or_default();
             }
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for sp in self.callees_first.clone() {
-                if self.ast.fnspecs[sp].body.is_some() {
-                    let mut e = self.summarize_spec(sp);
-                    let cur = self.effects.entry(sp).or_default();
-                    e.merge(cur);
-                    changed |= *cur != e;
-                    *cur = e;
+        let callees_first = self.callees_first.clone();
+        for comp in self.callee_sccs(&callees_first) {
+            let is_cycle = comp.len() > 1
+                || self
+                    .callees
+                    .get(&comp[0])
+                    .is_some_and(|cs| cs.contains(&comp[0]));
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &sp in &comp {
+                    if self.ast.fnspecs[sp].body.is_some() {
+                        let mut e = self.summarize_spec(sp);
+                        let cur = self.effects.entry(sp).or_default();
+                        e.merge(cur);
+                        changed |= is_cycle && (*cur != e);
+                        *cur = e;
+                    }
                 }
             }
         }

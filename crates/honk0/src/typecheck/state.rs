@@ -1,30 +1,45 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Identifiers and callee names mentioned in a node's subtree (including nested `FnDecl` bodies).
+/// Identifiers and callee names mentioned in a node's subtree (including nested `FnDecl` bodies),
+/// stored as sorted deduplicated interned string IDs.
 #[derive(Debug, Clone, Default)]
 pub struct NodeMentions {
-    pub idents: HashSet<String>,
-    pub callees: HashSet<String>,
+    pub idents: Vec<u32>,
+    pub callees: Vec<u32>,
 }
 
-/// Per-block summary mapping each identifier and callee in a `Block` node to
-/// the `(first_idx, last_idx)` child index in `0..=stmts.len()` (where
-/// `stmts.len()` is `tail`).
+/// Per-block summary mapping each interned identifier and callee ID in a `Block`
+/// node to the `(first_idx, last_idx)` child index in `0..=stmts.len()` (where
+/// `stmts.len()` is `tail`), sorted by ID.
 #[derive(Debug, Clone, Default)]
 pub struct BlockMentions {
-    pub idents: HashMap<String, (usize, usize)>,
-    pub callees: HashMap<String, (usize, usize)>,
+    pub idents: Vec<(u32, usize, usize)>,
+    pub callees: Vec<(u32, usize, usize)>,
     pub next_exit: Vec<(usize, u8)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct MentionCache {
+    pub sym_to_id: HashMap<String, u32>,
     pub nodes: Vec<Option<NodeMentions>>,
     pub blocks: Vec<Option<BlockMentions>>,
     pub indexed_localfns: Vec<FnId>,
-    pub callers_of: HashMap<String, Vec<FnId>>,
-    pub ident_fns: HashMap<String, Vec<FnId>>,
-    pub reach_by_name: HashMap<String, HashSet<FnId>>,
+    pub callers_of: HashMap<u32, Vec<FnId>>,
+    pub ident_fns: HashMap<u32, Vec<FnId>>,
+    pub reach_by_name: HashMap<u32, Vec<u32>>,
+    pub used_after_key: (usize, NodeId, Option<NodeId>, usize, usize, u64),
+    pub used_after_cache: HashMap<VarDefId, bool>,
+}
+
+impl MentionCache {
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.sym_to_id.get(s) {
+            return id;
+        }
+        let id = self.sym_to_id.len() as u32;
+        self.sym_to_id.insert(s.to_string(), id);
+        id
+    }
 }
 
 /// mentions_name summaries keyed by node.
@@ -610,6 +625,7 @@ pub struct TypeCheck<'a> {
     pub callorder: CallOrder,
     pub replay: Replay,
     pub storeevents: Vec<StoreEvent>,
+    pub stores_by_container: HashMap<VarDefId, Vec<usize>>,
     pub fitnode: Option<NodeId>,
     pub madestores: Vec<StoreEvent>,
     pub classuses: HashMap<VarDefId, Vec<ClassUse>>,

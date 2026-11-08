@@ -58,10 +58,14 @@ impl Bce<'_> {
         if self.gge0.is_empty() {
             return;
         }
+        let mut shared_owners = std::collections::HashSet::new();
         for sp in 0..self.ast.fnspecs.len() {
             if self.ast.fnspecs[sp].live && self.ast.fnspecs[sp].body.is_some() {
                 self.setup_spec(sp);
                 self.gaddr.extend(&self.addrof);
+                if self.own_vars.iter().any(|v| self.gge0.contains_key(v)) {
+                    shared_owners.insert(sp);
+                }
             }
         }
         self.setup_root_trees();
@@ -79,19 +83,73 @@ impl Bce<'_> {
             for sp in 0..self.ast.fnspecs.len() {
                 if self.ast.fnspecs[sp].live
                     && let Some(b) = self.ast.fnspecs[sp].body
+                    && (self.touches_global(sp) || shared_owners.contains(&sp))
                 {
                     // A function writing a shared variable it declares
                     // (nested functions inlined into it) is not a callee
                     // that summaries mention.
                     self.setup_spec(sp);
-                    let owns = self.own_vars.iter().any(|v| self.gge0.contains_key(v));
-                    if self.touches_global(sp) || owns {
-                        dropped |= self.check_global_tree(b);
-                    }
+                    dropped |= self.check_global_tree(b);
                 }
             }
         }
         self.ge0.clear();
         self.cands.clear();
+    }
+
+    pub fn callee_sccs(&self, order: &[FnSpecId]) -> Vec<Vec<FnSpecId>> {
+        let n = self.ast.fnspecs.len();
+        struct Tarjan<'a> {
+            callees: &'a std::collections::BTreeMap<FnSpecId, Vec<FnSpecId>>,
+            idx_of: Vec<usize>,
+            low_of: Vec<usize>,
+            on_stack: Vec<bool>,
+            stack: Vec<FnSpecId>,
+            timer: usize,
+            sccs: Vec<Vec<FnSpecId>>,
+        }
+        impl<'a> Tarjan<'a> {
+            fn dfs(&mut self, sp: FnSpecId) {
+                self.timer += 1;
+                self.idx_of[sp] = self.timer;
+                self.low_of[sp] = self.timer;
+                self.stack.push(sp);
+                self.on_stack[sp] = true;
+                for &c in self.callees.get(&sp).into_iter().flatten() {
+                    if self.idx_of[c] == 0 {
+                        self.dfs(c);
+                        self.low_of[sp] = self.low_of[sp].min(self.low_of[c]);
+                    } else if self.on_stack[c] {
+                        self.low_of[sp] = self.low_of[sp].min(self.idx_of[c]);
+                    }
+                }
+                if self.low_of[sp] == self.idx_of[sp] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = self.stack.pop() {
+                        self.on_stack[w] = false;
+                        comp.push(w);
+                        if w == sp {
+                            break;
+                        }
+                    }
+                    self.sccs.push(comp);
+                }
+            }
+        }
+        let mut tj = Tarjan {
+            callees: &self.callees,
+            idx_of: vec![0; n],
+            low_of: vec![0; n],
+            on_stack: vec![false; n],
+            stack: Vec::new(),
+            timer: 0,
+            sccs: Vec::new(),
+        };
+        for &sp in order {
+            if tj.idx_of[sp] == 0 {
+                tj.dfs(sp);
+            }
+        }
+        tj.sccs
     }
 }

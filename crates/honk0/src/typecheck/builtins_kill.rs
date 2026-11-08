@@ -557,12 +557,20 @@ impl<'a> TypeCheck<'a> {
                 // Stores this function's own body made into the holder.
                 let own_store = tc.cur_real_frame().sf.is_none_or(|sf| {
                     let (lo, hi) = (tc.ast.functions[sf].line, tc.ast.functions[sf].end);
-                    tc.storeevents.iter().any(|e| {
-                        (e.container == Some(v) || e.root == Some(vd) || e.src == Some(vd))
-                            && e.at.file_idx == lo.file_idx
+                    let in_span = |e: &StoreEvent| {
+                        e.at.file_idx == lo.file_idx
                             && (lo.line, lo.col) <= (e.at.line, e.at.col)
                             && (e.at.line, e.at.col) <= (hi.line, hi.col)
-                    })
+                    };
+                    if tc.stores_by_container.get(&v).is_some_and(|idxs| {
+                        idxs.iter()
+                            .any(|&i| tc.storeevents.get(i).is_some_and(in_span))
+                    }) {
+                        return true;
+                    }
+                    tc.storeevents
+                        .iter()
+                        .any(|e| (e.root == Some(vd) || e.src == Some(vd)) && in_span(e))
                 });
                 // (So is a variable the function captures.)
                 let outside = tc.ast.vardefs[v].is_param

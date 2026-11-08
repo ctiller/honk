@@ -13,13 +13,11 @@ impl<'a> TypeCheck<'a> {
             } => (*broken_at, stmts.clone()),
             _ => unreachable!(),
         };
-        let mut mutated = false;
-        let mut truncated = false;
+        let (mut mutated, mut truncated) = (false, false);
         for i in 0..stmts.len() {
             if !self.reachable {
                 stmts.truncate(i);
-                mutated = true;
-                truncated = true;
+                (mutated, truncated) = (true, true);
                 break;
             }
             if i as i32 == broken_at {
@@ -66,17 +64,17 @@ impl<'a> TypeCheck<'a> {
                 for bp in &self.blockpos {
                     Self::clear_node_memo(&mut memo, bp.block);
                 }
-                for sc in &self.scopes {
-                    if let Some(node) = sc.node {
-                        Self::clear_node_memo(&mut memo, node);
-                    }
+                for node in self.scopes.iter().filter_map(|sc| sc.node) {
+                    Self::clear_node_memo(&mut memo, node);
                 }
                 for pe in &self.cur.nodepath {
                     Self::clear_node_memo(&mut memo, pe.node);
                 }
-                if !self.frames.is_empty()
-                    && let Some(sf) = self.frames.last().unwrap().sf
-                    && self.ast.functions[sf].body == Some(b)
+                if self
+                    .frames
+                    .last()
+                    .and_then(|f| f.sf)
+                    .is_some_and(|sf| self.ast.functions[sf].body == Some(b))
                 {
                     memo.indexed_localfns.clear();
                     memo.callers_of.clear();
@@ -97,49 +95,50 @@ impl<'a> TypeCheck<'a> {
         if n < memo.blocks.len() {
             memo.blocks[n] = None;
         }
+        memo.used_after_cache.clear();
     }
 
     /// Whether `n` names `name`: an identifier of that name, or a nested
     /// function `n` declares or calls (one that can see the caller's
     /// variable) whose body does.
     pub fn truncate_localfns(&mut self, len: usize) {
-        if len < self.localfns.len() {
-            {
-                let mut memo = self.mention_memo.borrow_mut();
-                if len < memo.indexed_localfns.len() {
-                    while memo.indexed_localfns.len() > len {
-                        let sf = memo.indexed_localfns.pop().unwrap();
-                        let f = &self.ast.functions[sf];
-                        if f.is_nested
-                            && let Some(body) = f.body
-                            && let Some(Some(bm)) = memo.nodes.get(body).cloned()
-                        {
-                            for id in &bm.idents {
-                                if !f.params.iter().any(|p| p.name == *id)
-                                    && let Some(v) = memo.ident_fns.get_mut(id)
-                                {
-                                    v.pop();
-                                }
-                            }
-                            for c in &bm.callees {
-                                if let Some(v) = memo.callers_of.get_mut(c) {
-                                    v.pop();
-                                }
+        if len >= self.localfns.len() {
+            return;
+        }
+        {
+            let mut memo = self.mention_memo.borrow_mut();
+            if len < memo.indexed_localfns.len() {
+                while memo.indexed_localfns.len() > len {
+                    let sf = memo.indexed_localfns.pop().unwrap();
+                    let f = &self.ast.functions[sf];
+                    if f.is_nested
+                        && let Some(body) = f.body
+                        && let Some(Some(bm)) = memo.nodes.get(body).cloned()
+                    {
+                        for &id in &bm.idents {
+                            let is_param = f
+                                .params
+                                .iter()
+                                .any(|p| memo.sym_to_id.get(&p.name) == Some(&id));
+                            if !is_param && let Some(v) = memo.ident_fns.get_mut(&id) {
+                                v.pop();
                             }
                         }
+                        for &c in &bm.callees {
+                            memo.callers_of.get_mut(&c).map(Vec::pop);
+                        }
                     }
-                    memo.reach_by_name.clear();
                 }
+                memo.reach_by_name.clear();
             }
-            for &(_, sf) in &self.localfns[len..] {
-                let name = &self.ast.functions[sf].name;
-                if let Some(v) = self.nested_by_name.get_mut(name) {
-                    v.pop();
-                }
-            }
-            self.localfns.truncate(len);
-            self.localfns_version.set(self.localfns_version.get() + 1);
         }
+        for &(_, sf) in &self.localfns[len..] {
+            self.nested_by_name
+                .get_mut(&self.ast.functions[sf].name)
+                .map(Vec::pop);
+        }
+        self.localfns.truncate(len);
+        self.localfns_version.set(self.localfns_version.get() + 1);
     }
 
     /// Memoized per node `n`: collects all identifiers and callees in `n` once,
@@ -147,53 +146,43 @@ impl<'a> TypeCheck<'a> {
     /// whose bodies transitively mention `name`.
     pub fn mentions_name(&self, n: NodeId, name: &str, _seen: &mut HashSet<FnId>) -> bool {
         self.ensure_node_mentions(n);
-        let has_callees = {
+        let (sym, has_callees) = {
             let memo = self.mention_memo.borrow();
+            let Some(&sym) = memo.sym_to_id.get(name) else {
+                return false;
+            };
             let m = memo.nodes[n].as_ref().unwrap();
-            if m.idents.contains(name) {
+            if m.idents.binary_search(&sym).is_ok() {
                 return true;
             }
-            !m.callees.is_empty()
+            (sym, !m.callees.is_empty())
         };
-        if !has_callees || !self.prepare_reach_for_name(name) {
+        if !has_callees || !self.prepare_reach_for_sym(sym, name) {
             return false;
         }
         let memo = self.mention_memo.borrow();
-        let reaching = &memo.reach_by_name[name];
-        memo.nodes[n]
-            .as_ref()
-            .unwrap()
-            .callees
+        let m = memo.nodes[n].as_ref().unwrap();
+        memo.reach_by_name[&sym]
             .iter()
-            .any(|c| self.callee_in_set(c, reaching))
+            .any(|c| m.callees.binary_search(c).is_ok())
     }
 
-    fn callee_in_set(&self, c: &str, reaching: &HashSet<FnId>) -> bool {
-        self.nested_by_name
-            .get(c)
-            .is_some_and(|sfs| sfs.iter().any(|&(_, _, sf)| reaching.contains(&sf)))
-    }
-
-    fn prepare_reach_for_name(&self, name: &str) -> bool {
+    fn prepare_reach_for_sym(&self, sym: u32, name: &str) -> bool {
         if self.localfns.is_empty() {
             return false;
         }
         self.sync_localfns_index();
-        if !self
+        let has_seeds = self
             .mention_memo
             .borrow()
             .ident_fns
-            .get(name)
-            .is_some_and(|s| !s.is_empty())
-        {
+            .get(&sym)
+            .is_some_and(|s| !s.is_empty());
+        if !has_seeds {
             return false;
         }
-        self.ensure_reach_for_name(name);
-        self.mention_memo
-            .borrow()
-            .reach_by_name
-            .get(name)
-            .is_some_and(|r| !r.is_empty())
+        self.ensure_reach_for_sym(sym, name);
+        !self.mention_memo.borrow().reach_by_name[&sym].is_empty()
     }
 
     fn sync_localfns_index(&self) {
@@ -202,8 +191,9 @@ impl<'a> TypeCheck<'a> {
             return;
         }
         for &(_, sf) in &self.localfns[start..] {
-            if self.ast.functions[sf].is_nested
-                && let Some(body) = self.ast.functions[sf].body
+            if let Some(body) = self.ast.functions[sf]
+                .body
+                .filter(|_| self.ast.functions[sf].is_nested)
             {
                 self.ensure_node_mentions(body);
             }
@@ -216,49 +206,53 @@ impl<'a> TypeCheck<'a> {
                 continue;
             };
             let bm = memo.nodes[body].as_ref().unwrap().clone();
-            for id in &bm.idents {
-                if !f.params.iter().any(|p| p.name == *id) {
-                    memo.ident_fns.entry(id.clone()).or_default().push(sf);
+            for &id in &bm.idents {
+                let is_param = f
+                    .params
+                    .iter()
+                    .any(|p| memo.sym_to_id.get(&p.name) == Some(&id));
+                if !is_param {
+                    memo.ident_fns.entry(id).or_default().push(sf);
                 }
             }
-            for c in &bm.callees {
-                memo.callers_of.entry(c.clone()).or_default().push(sf);
+            for &c in &bm.callees {
+                memo.callers_of.entry(c).or_default().push(sf);
             }
         }
         memo.reach_by_name.clear();
     }
 
-    fn ensure_reach_for_name(&self, name: &str) {
+    fn ensure_reach_for_sym(&self, sym: u32, name: &str) {
         let mut memo = self.mention_memo.borrow_mut();
-        if memo.reach_by_name.contains_key(name) {
+        if memo.reach_by_name.contains_key(&sym) {
             return;
         }
-        let mut reaching: HashSet<FnId> = HashSet::new();
-        let mut work: Vec<FnId> = Vec::new();
-        if let Some(seeds) = memo.ident_fns.get(name) {
-            for &sf in seeds {
-                if reaching.insert(sf) {
-                    work.push(sf);
-                }
-            }
-        }
+        let mut work: Vec<FnId> = memo.ident_fns.get(&sym).cloned().unwrap_or_default();
+        let mut reaching: HashSet<FnId> = work.iter().copied().collect();
         while let Some(callee_sf) = work.pop() {
             let cname = self.ast.functions[callee_sf].name.as_str();
-            if let Some(callers) = memo.callers_of.get(cname) {
+            if let Some(&csym) = memo.sym_to_id.get(cname)
+                && let Some(callers) = memo.callers_of.get(&csym)
+            {
                 for &caller_sf in callers {
-                    if !reaching.contains(&caller_sf)
-                        && !self.ast.functions[caller_sf]
-                            .params
-                            .iter()
-                            .any(|p| p.name == name)
+                    if !self.ast.functions[caller_sf]
+                        .params
+                        .iter()
+                        .any(|p| p.name == name)
+                        && reaching.insert(caller_sf)
                     {
-                        reaching.insert(caller_sf);
                         work.push(caller_sf);
                     }
                 }
             }
         }
-        memo.reach_by_name.insert(name.to_string(), reaching);
+        let mut syms: Vec<u32> = reaching
+            .into_iter()
+            .filter_map(|sf| memo.sym_to_id.get(&self.ast.functions[sf].name).copied())
+            .collect();
+        syms.sort_unstable();
+        syms.dedup();
+        memo.reach_by_name.insert(sym, syms);
     }
 
     fn ensure_node_mentions(&self, n: NodeId) {
@@ -271,22 +265,14 @@ impl<'a> TypeCheck<'a> {
         {
             return;
         }
-        let mut m = NodeMentions::default();
-        let mut seen = HashSet::new();
-        self.visit_mentions_in(
-            n,
-            &mut seen,
-            &mut |id| {
-                if !m.idents.contains(id) {
-                    m.idents.insert(id.to_string());
-                }
-            },
-            &mut |c| {
-                if !m.callees.contains(c) {
-                    m.callees.insert(c.to_string());
-                }
-            },
-        );
+        let (mut m, mut seen) = (NodeMentions::default(), HashSet::new());
+        self.visit_mentions_in(n, &mut seen, &mut |id| m.idents.push(id), &mut |c| {
+            m.callees.push(c)
+        });
+        for v in [&mut m.idents, &mut m.callees] {
+            v.sort_unstable();
+            v.dedup();
+        }
         let mut memo = self.mention_memo.borrow_mut();
         if memo.nodes.len() <= n {
             memo.nodes
@@ -299,38 +285,38 @@ impl<'a> TypeCheck<'a> {
         &self,
         n: NodeId,
         seen: &mut HashSet<FnId>,
-        on_ident: &mut dyn FnMut(&str),
-        on_callee: &mut dyn FnMut(&str),
+        on_ident: &mut dyn FnMut(u32),
+        on_callee: &mut dyn FnMut(u32),
     ) {
         if let Some(Some(cached)) = self.mention_memo.borrow().nodes.get(n) {
-            cached.idents.iter().for_each(|id| on_ident(id));
-            cached.callees.iter().for_each(|c| on_callee(c));
+            cached.idents.iter().for_each(|&id| on_ident(id));
+            cached.callees.iter().for_each(|&c| on_callee(c));
             return;
         }
-        if let Some(Some(cached_b)) = self.mention_memo.borrow().blocks.get(n) {
-            cached_b.idents.keys().for_each(|id| on_ident(id));
-            cached_b.callees.keys().for_each(|c| on_callee(c));
+        if matches!(self.ast.nodes[n].kind, NodeKind::Block { .. }) {
+            self.ensure_block_mentions(n);
+            let memo = self.mention_memo.borrow();
+            let cached_b = memo.blocks[n].as_ref().unwrap();
+            cached_b.idents.iter().for_each(|&(id, _, _)| on_ident(id));
+            cached_b.callees.iter().for_each(|&(c, _, _)| on_callee(c));
             return;
         }
         match &self.ast.nodes[n].kind {
-            NodeKind::Ident { name: id_name, .. } => on_ident(id_name),
-            NodeKind::FnDecl(sf) => {
-                let sf = *sf;
-                if let Some(body) = self.ast.functions[sf].body
-                    && seen.insert(sf)
-                {
+            NodeKind::Ident { name, .. } => on_ident(self.mention_memo.borrow_mut().intern(name)),
+            NodeKind::FnDecl(sf) if seen.insert(*sf) => {
+                if let Some(body) = self.ast.functions[*sf].body {
                     self.ensure_node_mentions(body);
                     let memo = self.mention_memo.borrow();
                     let bm = memo.nodes[body].as_ref().unwrap();
-                    bm.idents.iter().for_each(|id| on_ident(id));
-                    bm.callees.iter().for_each(|c| on_callee(c));
+                    bm.idents.iter().for_each(|&id| on_ident(id));
+                    bm.callees.iter().for_each(|&c| on_callee(c));
                 }
             }
             NodeKind::Call { callee, .. } => {
                 if let NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } =
                     &self.ast.nodes[*callee].kind
                 {
-                    on_callee(name);
+                    on_callee(self.mention_memo.borrow_mut().intern(name));
                 }
             }
             _ => {}
@@ -353,23 +339,11 @@ impl<'a> TypeCheck<'a> {
         let mut bm = BlockMentions::default();
         if let NodeKind::Block { stmts, tail, .. } = &self.ast.nodes[b].kind {
             let mut add_item = |item: NodeId, idx: usize| {
-                let mut seen = HashSet::new();
-                self.visit_mentions_in(
-                    item,
-                    &mut seen,
-                    &mut |id| {
-                        bm.idents
-                            .entry(id.to_string())
-                            .and_modify(|e| e.1 = idx)
-                            .or_insert((idx, idx));
-                    },
-                    &mut |c| {
-                        bm.callees
-                            .entry(c.to_string())
-                            .and_modify(|e| e.1 = idx)
-                            .or_insert((idx, idx));
-                    },
-                );
+                self.ensure_node_mentions(item);
+                let memo = self.mention_memo.borrow();
+                let m = memo.nodes[item].as_ref().unwrap();
+                bm.idents.extend(m.idents.iter().map(|&id| (id, idx, idx)));
+                bm.callees.extend(m.callees.iter().map(|&c| (c, idx, idx)));
             };
             for (idx, &stmt) in stmts.iter().enumerate() {
                 add_item(stmt, idx);
@@ -377,6 +351,21 @@ impl<'a> TypeCheck<'a> {
             if let Some(t) = *tail {
                 add_item(t, stmts.len());
             }
+            let merge_spans = |v: &mut Vec<(u32, usize, usize)>| {
+                v.sort_unstable();
+                let mut w = 0usize;
+                for r in 0..v.len() {
+                    if w > 0 && v[w - 1].0 == v[r].0 {
+                        v[w - 1].2 = v[r].2;
+                    } else {
+                        v[w] = v[r];
+                        w += 1;
+                    }
+                }
+                v.truncate(w);
+            };
+            merge_spans(&mut bm.idents);
+            merge_spans(&mut bm.callees);
             let exit_kind = |n: NodeId| match self.ast.nodes[n].kind {
                 NodeKind::Return { .. } => 1u8,
                 NodeKind::Break(_) => 2u8,
@@ -419,30 +408,38 @@ impl<'a> TypeCheck<'a> {
         }
         self.ensure_block_mentions(b);
         let mut uncertain = false;
-        let has_callees = {
-            let memo = self.mention_memo.borrow();
-            let bm = memo.blocks[b].as_ref().unwrap();
-            if let Some(&(first, last)) = bm.idents.get(name)
-                && last > after_idx
-            {
+        let check_span = |spans: &[(u32, usize, usize)], k: u32, unc: &mut bool| -> bool {
+            let Ok(pos) = spans.binary_search_by_key(&k, |e| e.0) else {
+                return false;
+            };
+            let (_, first, last) = spans[pos];
+            if last > after_idx {
                 if last <= limit || (first > after_idx && first <= limit) {
-                    return Some(true);
+                    return true;
                 }
-                uncertain = true;
+                *unc = true;
             }
-            !bm.callees.is_empty()
+            false
         };
-        if has_callees && self.prepare_reach_for_name(name) {
+        let (sym, has_callees) = {
             let memo = self.mention_memo.borrow();
-            let reaching = &memo.reach_by_name[name];
+            let Some(&sym) = memo.sym_to_id.get(name) else {
+                return Some(false);
+            };
             let bm = memo.blocks[b].as_ref().unwrap();
-            for (c, &(first, last)) in &bm.callees {
-                if last > after_idx && self.callee_in_set(c, reaching) {
-                    if last <= limit || (first > after_idx && first <= limit) {
-                        return Some(true);
-                    }
-                    uncertain = true;
-                }
+            if check_span(&bm.idents, sym, &mut uncertain) {
+                return Some(true);
+            }
+            (sym, !bm.callees.is_empty())
+        };
+        if has_callees && self.prepare_reach_for_sym(sym, name) {
+            let memo = self.mention_memo.borrow();
+            let bm = memo.blocks[b].as_ref().unwrap();
+            if memo.reach_by_name[&sym]
+                .iter()
+                .any(|&csym| check_span(&bm.callees, csym, &mut uncertain))
+            {
+                return Some(true);
             }
         }
         if uncertain { None } else { Some(false) }
@@ -468,14 +465,13 @@ impl<'a> TypeCheck<'a> {
         };
         let mut hit = false;
         children(self.ast, n, |ch| {
-            hit = hit || (Some(ch) != body && self.escaping_continue(ch))
+            hit |= Some(ch) != body && self.escaping_continue(ch)
         });
         hit
     }
 
     pub fn exposed_later(&mut self, v: VarDefId) -> bool {
-        let v_depth = self.depth(Some(v));
-        let vframe = self.frame_of_scope((v_depth - 1).max(0) as usize);
+        let vframe = self.frame_of_scope((self.depth(Some(v)) - 1).max(0) as usize);
         let field_type = |tc: &mut TypeCheck, mut n: NodeId| -> Option<TypeId> {
             let mut names = Vec::new();
             while let NodeKind::Dot { obj, name, .. } = &tc.ast.nodes[n].kind {
@@ -498,14 +494,11 @@ impl<'a> TypeCheck<'a> {
                 }
                 let inst = tc.get_struct_inst(t);
                 let st = tc.ast.structinsts[inst].st;
-                let mut ft = None;
-                for (k, f) in tc.ast.structs[st].fields.iter().enumerate() {
-                    if f.name == *name_i && k < tc.ast.structinsts[inst].ftypes.len() {
-                        ft = tc.ast.structinsts[inst].ftypes[k];
-                        break;
-                    }
-                }
-                t = ft?;
+                let k = tc.ast.structs[st]
+                    .fields
+                    .iter()
+                    .position(|f| f.name == *name_i)?;
+                t = (*tc.ast.structinsts[inst].ftypes.get(k)?)?;
             }
             Some(t)
         };
@@ -537,47 +530,36 @@ impl<'a> TypeCheck<'a> {
                     NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } => Some(name.clone()),
                     _ => None,
                 };
-                if let Some(c) = cname
-                    && let Some(sfs) = tc.nested_by_name.get(&c).cloned()
+                for (_, _, sf) in cname
+                    .and_then(|c| tc.nested_by_name.get(&c).cloned())
+                    .into_iter()
+                    .flatten()
                 {
-                    for (_, _, sf) in sfs {
-                        if seen.contains(&sf) {
-                            continue;
-                        }
-                        let f = &tc.ast.functions[sf];
-                        if f.is_nested && !f.params.iter().any(|p| p.name == v_name) {
-                            seen.insert(sf);
-                            if let Some(body) = f.body
-                                && tc.mentions_name(body, v_name, seen)
-                            {
-                                return true;
-                            }
-                        }
+                    let f = &tc.ast.functions[sf];
+                    if !seen.contains(&sf)
+                        && f.is_nested
+                        && !f.params.iter().any(|p| p.name == v_name)
+                        && seen.insert(sf)
+                        && f.body.is_some_and(|b| tc.mentions_name(b, v_name, seen))
+                    {
+                        return true;
                     }
                 }
             }
-            let ch_list = {
-                let mut list = Vec::new();
-                children(tc.ast, n, |ch| list.push(ch));
-                list
-            };
-            let mut any = false;
-            for ch in ch_list {
-                if exposes(tc, ch, v_name, field_type, seen) {
-                    any = true;
-                }
-            }
-            any
+            let mut ch_list = Vec::new();
+            children(tc.ast, n, |ch| ch_list.push(ch));
+            ch_list
+                .into_iter()
+                .any(|ch| exposes(tc, ch, v_name, field_type, seen))
         }
         let v_name = self.ast.vardefs[v].name.clone();
-        let mut exposed = false;
-        let mut seen = HashSet::new();
+        let (mut exposed, mut seen) = (false, HashSet::new());
         self.later_operands(|this, n, fi| {
-            if !exposed && this.names_frame(fi, vframe) {
-                let mut s = seen.clone();
-                if this.mentions_name(n, &v_name, &mut s) {
-                    exposed = exposes(this, n, &v_name, &field_type, &mut seen);
-                }
+            if !exposed
+                && this.names_frame(fi, vframe)
+                && this.mentions_name(n, &v_name, &mut seen.clone())
+            {
+                exposed = exposes(this, n, &v_name, &field_type, &mut seen);
             }
         });
         exposed
@@ -587,10 +569,10 @@ impl<'a> TypeCheck<'a> {
     /// parameter `name`, so that `name` in `fi` is not `target`'s.
     pub fn shadowed_between(&self, mut fi: usize, target: usize, name: &str) -> bool {
         while fi != target {
-            let shadows = self.frames[fi]
+            if self.frames[fi]
                 .sf
-                .is_some_and(|sf| self.ast.functions[sf].params.iter().any(|p| p.name == name));
-            if shadows {
+                .is_some_and(|sf| self.ast.functions[sf].params.iter().any(|p| p.name == name))
+            {
                 return true;
             }
             let lf = self.frames[fi].lexframe;
@@ -608,6 +590,34 @@ impl<'a> TypeCheck<'a> {
         {
             v = owner;
         }
+        let key = (
+            self.cur.nodepath.len(),
+            self.cur
+                .nodepath
+                .last()
+                .map_or(0, |e| e.node ^ ((e.pos as usize) << 32)),
+            self.cur.renderarg,
+            self.blockpos.last().map_or(0, |b| b.block ^ (b.idx << 32)),
+            self.scopes.len() ^ (self.frames.len() << 32),
+            self.localfns_version.get(),
+        );
+        let mut memo = self.mention_memo.borrow_mut();
+        if memo.used_after_key != key {
+            memo.used_after_key = key;
+            memo.used_after_cache.clear();
+        } else if let Some(&hit) = memo.used_after_cache.get(&v) {
+            return hit;
+        }
+        drop(memo);
+        let ans = self.compute_used_after(v);
+        self.mention_memo
+            .borrow_mut()
+            .used_after_cache
+            .insert(v, ans);
+        ans
+    }
+
+    fn compute_used_after(&mut self, v: VarDefId) -> bool {
         let v_depth = self.depth(Some(v));
         let vframe = self.frame_of_scope((v_depth - 1).max(0) as usize);
         let v_name = self.ast.vardefs[v].name.clone();
@@ -625,52 +635,50 @@ impl<'a> TypeCheck<'a> {
             return true;
         }
 
-        let mut cut = self.scopes.len();
-        let mut exitat = usize::MAX;
-        if let Some(&bp) = self.blockpos.last() {
-            let frameidx = self.frames.len() - 1;
-            if bp.scopeidx == self.scopes.len() - 1 && self.frame_of_scope(bp.scopeidx) == frameidx
-            {
-                self.ensure_block_mentions(bp.block);
-                let next = self.mention_memo.borrow().blocks[bp.block]
-                    .as_ref()
-                    .and_then(|bm| bm.next_exit.get(bp.idx).copied())
-                    .unwrap_or((usize::MAX, 0));
-                let to = match next.1 {
-                    1 => Some(self.frames[frameidx].scopebase),
-                    2 => self.find_break_scope(false),
-                    _ => None,
-                };
-                if let Some(target_scope) = to {
-                    cut = target_scope;
-                    exitat = next.0;
-                }
+        let (mut cut, mut exitat, frameidx) =
+            (self.scopes.len(), usize::MAX, self.frames.len() - 1);
+        if let Some(&bp) = self
+            .blockpos
+            .last()
+            .filter(|bp| bp.scopeidx == cut - 1 && self.frame_of_scope(bp.scopeidx) == frameidx)
+        {
+            self.ensure_block_mentions(bp.block);
+            let next = self.mention_memo.borrow().blocks[bp.block]
+                .as_ref()
+                .and_then(|bm| bm.next_exit.get(bp.idx).copied())
+                .unwrap_or((usize::MAX, 0));
+            let to = match next.1 {
+                1 => Some(self.frames[frameidx].scopebase),
+                2 => self.find_break_scope(false),
+                _ => None,
+            };
+            if let Some(s) = to {
+                (cut, exitat) = (s, next.0);
             }
         }
-        for i in 0..self.scopes.len().min(cut) {
-            if self.scopes[i].kind != ScopeKind::Loop {
-                continue;
-            }
+        for i in (0..self.scopes.len().min(cut)).filter(|&i| self.scopes[i].kind == ScopeKind::Loop)
+        {
             if let Some(node) = self.scopes[i].node {
-                if let NodeKind::ForLoop { .. } = self.ast.nodes[node].kind
+                let is_for_var = matches!(self.ast.nodes[node].kind, NodeKind::ForLoop { .. })
                     && (self.ast.nodes[node].vdef == Some(v)
-                        || self.ast.nodes[node].idx_def == Some(v))
+                        || self.ast.nodes[node].idx_def == Some(v));
+                if is_for_var
+                    || (v_depth <= i as i32
+                        && mentions(self, node, self.frame_of_scope(i), &mut seen))
                 {
                     return true;
                 }
-                if v_depth <= i as i32 && mentions(self, node, self.frame_of_scope(i), &mut seen) {
-                    return true;
-                }
             }
         }
-        let blockpos_len = self.blockpos.len();
-        for k in 0..blockpos_len {
+        for k in 0..self.blockpos.len() {
             let bp = self.blockpos[k];
             if (bp.scopeidx as i32) < v_depth - 1 {
                 continue;
             }
-            let fi = self.frame_of_scope(bp.scopeidx);
-            let fr = &self.frames[fi];
+            let (fi, fr) = (
+                self.frame_of_scope(bp.scopeidx),
+                &self.frames[self.frame_of_scope(bp.scopeidx)],
+            );
             if fr.isfunval
                 && !fr.isdefault
                 && bp.scopeidx == fr.scopebase
@@ -679,45 +687,39 @@ impl<'a> TypeCheck<'a> {
             {
                 return true;
             }
-            let exits = k + 1 == blockpos_len && exitat != usize::MAX;
+            let exits = k + 1 == self.blockpos.len() && exitat != usize::MAX;
             if (bp.scopeidx >= cut && !exits)
                 || !self.names_frame(fi, vframe)
                 || self.shadowed_between(fi, vframe, &v_name)
             {
                 continue;
             }
-            let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
+            let NodeKind::Block { stmts, tail, .. } = &self.ast.nodes[bp.block].kind else {
                 continue;
             };
-            let limit = if exits {
-                exitat.min(stmts.len())
-            } else {
-                stmts.len()
-            };
+            let (nstmts, tail) = (stmts.len(), *tail);
+            let limit = if exits { exitat.min(nstmts) } else { nstmts };
             if let Some(hit) = self.block_mentions_in_range(bp.block, bp.idx, limit, &v_name) {
                 if hit {
                     return true;
                 }
                 continue;
             }
-            let NodeKind::Block { stmts, tail, .. } = &self.ast.nodes[bp.block].kind else {
+            let end = if exits {
+                (exitat + 1).min(nstmts)
+            } else {
+                nstmts
+            };
+            let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
                 continue;
             };
-            let end = if exits {
-                (exitat + 1).min(stmts.len())
-            } else {
-                stmts.len()
-            };
-            if bp.idx + 1 < end
+            if (bp.idx + 1 < end
                 && stmts[bp.idx + 1..end]
                     .iter()
-                    .any(|&s| mentions(self, s, fi, &mut seen))
-            {
-                return true;
-            }
-            if (!exits || exitat == stmts.len())
-                && bp.idx < stmts.len()
-                && tail.is_some_and(|t| mentions(self, t, fi, &mut seen))
+                    .any(|&s| mentions(self, s, fi, &mut seen)))
+                || ((!exits || exitat == nstmts)
+                    && bp.idx < nstmts
+                    && tail.is_some_and(|t| mentions(self, t, fi, &mut seen)))
             {
                 return true;
             }

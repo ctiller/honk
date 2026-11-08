@@ -636,12 +636,16 @@ impl<'a> TypeCheck<'a> {
                 self.walk_holder_root(c, start, seen, f);
             }
         }
+        let Some(indices) = self.stores_by_container.get(&h).cloned() else {
+            return;
+        };
+        let pos = indices.partition_point(|&idx| idx < start);
         let n_events = self.storeevents.len();
-        for i in start..n_events {
-            let e = self.storeevents[i].clone();
-            if e.container != Some(h) || self.stored_later(i) {
+        for &i in &indices[pos..] {
+            if i >= n_events || self.stored_later(i) {
                 continue;
             }
+            let e = self.storeevents[i].clone();
             if let Some(src) = e.src {
                 let is_global = self.ast.vardefs[src].is_global;
                 let has_type = self.ast.vardefs[src].ty.is_some();

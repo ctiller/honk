@@ -90,12 +90,16 @@ impl<'a> TypeCheck<'a> {
                 return false;
             }
         }
+        let Some(indices) = self.stores_by_container.get(&holder).cloned() else {
+            return false;
+        };
+        let pos = indices.partition_point(|&idx| idx < from);
         let store_count = self.storeevents.len();
-        for i in from..store_count {
-            let e = self.storeevents[i].clone();
-            if e.container != Some(holder) || self.stored_later(i) {
+        for &i in &indices[pos..] {
+            if i >= store_count || self.stored_later(i) {
                 continue;
             }
+            let e = self.storeevents[i].clone();
             let mut is_hit = false;
             if let Some(src) = e.src {
                 if self.ast.vardefs[src].is_global {
@@ -180,11 +184,11 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
-        for i in from..store_count {
-            let e = self.storeevents[i].clone();
-            if e.container != Some(holder) || self.stored_later(i) {
+        for &i in &indices[pos..] {
+            if i >= store_count || self.stored_later(i) {
                 continue;
             }
+            let e = self.storeevents[i].clone();
             if let Some(src) = e.src
                 && (self.ast.vardefs[src].ty.is_some() || self.ast.vardefs[src].is_global)
             {

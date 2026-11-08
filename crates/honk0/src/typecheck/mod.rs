@@ -429,6 +429,7 @@ impl<'a> TypeCheck<'a> {
             callorder: CallOrder::new(),
             replay: Replay::new(),
             storeevents: Vec::new(),
+            stores_by_container: HashMap::new(),
             fitnode: None,
             madestores: Vec::new(),
             classuses: HashMap::new(),
@@ -636,10 +637,13 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
     // A call cycle (§7.8) is found while checking, but what a function's callers
     // may assume depends on it being in one. So check again from the parsed
     // program, with the cycles found so far marked, until no new one appears.
-    let parsed = ast.clone();
-    let n = parsed.functions.len();
+    let mut parsed: Option<Ast> = None;
+    let n = ast.functions.len();
     let mut known = vec![false; n];
     calls_cycle::premark_recursive_fns(ast, &mut known);
+    if ast.functions.iter().any(|f| !f.is_rec) {
+        parsed = Some(ast.clone());
+    }
     let time_passes = std::env::var_os("HONK0_TIME").is_some();
     let mut pass_num = 0usize;
     loop {
@@ -677,7 +681,7 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
             }
             return;
         }
-        *ast = parsed.clone();
+        *ast = parsed.as_ref().unwrap().clone();
         for (f, &k) in known.iter().enumerate() {
             ast.functions[f].is_rec = k;
         }

@@ -552,25 +552,22 @@ impl<'a> TypeCheck<'a> {
                     continue;
                 }
             }
-            if matches!(self.ast.nodes[curr].kind, NodeKind::Call { .. }) {
-                let call_targets = self.ast.nodes[curr].call_info.as_ref().map(|ci| {
-                    let mut targets = Vec::new();
-                    if let Some(spec) = ci.spec {
-                        targets.push(spec);
-                    }
-                    targets.extend(&ci.dispatch);
-                    targets.extend(ci.fmt_specs.iter().map(|&(_, fs)| fs));
-                    targets
-                });
-                if let Some(targets) = call_targets {
-                    for sp in targets {
-                        called(self, sp, curr, &[]);
-                    }
+            if matches!(self.ast.nodes[curr].kind, NodeKind::Call { .. })
+                && let Some(ci) = &self.ast.nodes[curr].call_info
+            {
+                let mut targets = Vec::new();
+                if let Some(spec) = ci.spec {
+                    targets.push(spec);
+                }
+                targets.extend(&ci.dispatch);
+                targets.extend(ci.fmt_specs.iter().map(|&(_, fs)| fs));
+                for sp in targets {
+                    called(self, sp, curr, &[]);
                 }
             }
-            let mut chs = Vec::new();
-            run_children(self.ast, curr, |ch| chs.push(ch));
-            worklist.extend(chs.into_iter().rev());
+            let start = worklist.len();
+            run_children(self.ast, curr, |ch| worklist.push(ch));
+            worklist[start..].reverse();
         }
     }
 

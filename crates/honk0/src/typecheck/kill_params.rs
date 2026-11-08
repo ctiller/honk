@@ -41,13 +41,17 @@ impl TypeCheck<'_> {
                                 && within(l, f.line, f.end)
                         })
                     };
-                    this.storeevents.iter().any(|e| {
-                        e.container == Some(cr)
-                            && (e.root == Some(vd) || e.src == Some(vd))
-                            && within(e.at, lo, hi)
-                            && !nested(e.at)
-                            && !nested_call_at(this.ast, e.at)
-                            && !returns_between(this.ast, e.at, this.ast.nodes[c].line)
+                    let Some(idxs) = this.stores_by_container.get(&cr) else {
+                        return false;
+                    };
+                    idxs.iter().any(|&i| {
+                        this.storeevents.get(i).is_some_and(|e| {
+                            (e.root == Some(vd) || e.src == Some(vd))
+                                && within(e.at, lo, hi)
+                                && !nested(e.at)
+                                && !nested_call_at(this.ast, e.at)
+                                && !returns_between(this.ast, e.at, this.ast.nodes[c].line)
+                        })
                     })
                 })
         };

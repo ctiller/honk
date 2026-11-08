@@ -648,13 +648,13 @@ impl TypeCheck<'_> {
             return false;
         }
         // A parameter, or the storage behind one.
-        let params = self.ast.fnspecs[spec].params.clone();
+        let params = &self.ast.fnspecs[spec].params;
         let behind: Vec<VarDefId> = params.iter().filter_map(|&p| self.ref_root_of(p)).collect();
         let own_param = |tc: &Self, x: VarDefId| {
             x != root
                 && ((tc.ast.vardefs[x].is_param && mine(&tc.ast.vardefs[x])) || behind.contains(&x))
         };
-        let alts = self.ast.vardefs[v].ref_prov.roots.alts.clone();
+        let alts = &self.ast.vardefs[v].ref_prov.roots.alts;
         own_param(self, v)
             || (!alts.is_empty()
                 && alts.iter().all(|a| {

@@ -613,12 +613,11 @@ impl<'a> TypeCheck<'a> {
 
 pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
     let n = ast.functions.len();
-    let mut by_ns_name: std::collections::HashMap<(String, String), Option<FnId>> =
-        std::collections::HashMap::new();
+    let mut by_ns_name = std::collections::HashMap::with_capacity(n);
     let mut eligible = vec![false; n];
     for (id, f) in ast.functions.iter().enumerate() {
         by_ns_name
-            .entry((f.ns.clone(), f.name.clone()))
+            .entry((f.ns.as_str(), f.name.as_str()))
             .and_modify(|e| *e = None)
             .or_insert(Some(id));
         eligible[id] = !f.is_nested
@@ -630,13 +629,13 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
             && f.body.is_some()
             && f.params.iter().all(|p| p.ty.is_some());
     }
-    fn collect_calls(
-        ast: &Ast,
+    fn collect_calls<'a>(
+        ast: &'a Ast,
         node: NodeId,
-        caller_ns: &str,
-        by_ns_name: &std::collections::HashMap<(String, String), Option<FnId>>,
+        caller_ns: &'a str,
+        by_ns_name: &std::collections::HashMap<(&'a str, &'a str), Option<FnId>>,
         eligible: &[bool],
-        shadowed: &mut HashSet<String>,
+        shadowed: &mut HashSet<&'a str>,
         callees: &mut Vec<FnId>,
     ) {
         if node == 0
@@ -648,22 +647,17 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
             return;
         }
         match &ast.nodes[node].kind {
-            NodeKind::VarDecl { names, .. } => {
-                for name in names {
-                    shadowed.insert(name.clone());
-                }
-            }
+            NodeKind::VarDecl { names, .. } => shadowed.extend(names.iter().map(String::as_str)),
             NodeKind::Call { callee, .. } => {
                 if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind
-                    && (!ns.is_empty() || !shadowed.contains(name))
+                    && (!ns.is_empty() || !shadowed.contains(name.as_str()))
                 {
                     let target_ns = if ns.is_empty() {
                         caller_ns
                     } else {
                         ns.as_str()
                     };
-                    if let Some(&Some(target)) =
-                        by_ns_name.get(&(target_ns.to_string(), name.clone()))
+                    if let Some(&Some(target)) = by_ns_name.get(&(target_ns, name.as_str()))
                         && eligible[target]
                         && !callees.contains(&target)
                     {
@@ -683,7 +677,7 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
             continue;
         }
         let f = &ast.functions[id];
-        let mut shadowed: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let mut shadowed: HashSet<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         collect_calls(
             ast,
             f.body.unwrap(),
@@ -694,32 +688,55 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
             &mut adj[id],
         );
     }
-    let mut reach = vec![false; n];
-    let mut stack = Vec::new();
-    for start in 0..n {
-        if !eligible[start] || adj[start].is_empty() {
-            continue;
-        }
-        reach.fill(false);
-        stack.clear();
-        for &next in &adj[start] {
-            if !reach[next] {
-                reach[next] = true;
-                stack.push(next);
-            }
-        }
-        while let Some(u) = stack.pop() {
-            if u == start {
-                ast.functions[start].is_rec = true;
-                known[start] = true;
-                break;
-            }
-            for &v in &adj[u] {
-                if !reach[v] {
-                    reach[v] = true;
-                    stack.push(v);
+    struct Tarjan<'a> {
+        adj: &'a [Vec<FnId>],
+        idx: u32,
+        index: Vec<u32>,
+        low: Vec<u32>,
+        on_stack: Vec<bool>,
+        stack: Vec<FnId>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn dfs(&mut self, u: FnId, ast: &mut Ast, known: &mut [bool]) {
+            self.idx += 1;
+            self.index[u] = self.idx;
+            self.low[u] = self.idx;
+            self.stack.push(u);
+            self.on_stack[u] = true;
+            for &v in &self.adj[u] {
+                if self.index[v] == 0 {
+                    self.dfs(v, ast, known);
+                    self.low[u] = self.low[u].min(self.low[v]);
+                } else if self.on_stack[v] {
+                    self.low[u] = self.low[u].min(self.index[v]);
                 }
             }
+            if self.low[u] == self.index[u] {
+                let rec = self.stack.last() != Some(&u) || self.adj[u].contains(&u);
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    if rec {
+                        ast.functions[w].is_rec = true;
+                        known[w] = true;
+                    }
+                    if w == u {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut tj = Tarjan {
+        adj: &adj,
+        idx: 0,
+        index: vec![0; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+    };
+    for (start, &is_eligible) in eligible.iter().enumerate() {
+        if is_eligible && tj.index[start] == 0 {
+            tj.dfs(start, ast, known);
         }
     }
 }

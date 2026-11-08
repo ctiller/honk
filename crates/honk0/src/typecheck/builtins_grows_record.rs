@@ -259,6 +259,14 @@ impl<'a> TypeCheck<'a> {
             if self.ast.functions[self.ast.fnspecs[sp].sf].is_extern || !walked.insert(sp) {
                 continue;
             }
+            if sp != spec
+                && !self.ast.functions[self.ast.fnspecs[sp].sf].is_nested
+                && !self.ast.fnspecs[sp].is_fun_val
+                && let Some(cached) = self.namedoutside.get(&sp)
+            {
+                named.extend_from_slice(cached);
+                continue;
+            }
             if self.record_of(sp).is_none() {
                 pending = true;
                 continue;
@@ -290,7 +298,11 @@ impl<'a> TypeCheck<'a> {
             }
             let (_, ref sp_vars, ref sp_callees) = self.specuses[&sp];
             named.extend_from_slice(sp_vars);
-            to_visit.extend_from_slice(sp_callees);
+            for &c_sp in sp_callees {
+                if !walked.contains(&c_sp) {
+                    to_visit.push(c_sp);
+                }
+            }
         }
 
         let mut seen = HashSet::new();

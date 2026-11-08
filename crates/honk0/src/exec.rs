@@ -76,16 +76,51 @@ pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<String, String
     let stack_cfg = stack_config_of(&cdefines);
     let runtime_ext = runtime_file_text("runtime_ext.h");
     let fname = path.to_string_lossy().replace('\\', "/");
-    let cg = CodeGen::generate(ast, &runtime_ext, false, false, stack_cfg.maxstacks);
-    if !cg.ast.diagnostics.is_empty() {
-        return Err(format_ast_diags(cg.ast));
+    let mut reach = vec![false; ast.fnspecs.len()];
+    let mut node_stk = ast.globals.clone();
+    while let Some(n) = node_stk.pop() {
+        if let Some(ci) = &ast.nodes[n].call_info {
+            let callees = ci
+                .spec
+                .into_iter()
+                .chain(ci.dispatch.iter().copied())
+                .chain(ci.fmt_specs.iter().map(|&(_, k)| k));
+            for sp in callees {
+                if !reach[sp] {
+                    reach[sp] = true;
+                    if let Some(body) = ast.fnspecs[sp].body {
+                        node_stk.push(body);
+                    }
+                }
+            }
+            node_stk.extend(ci.default_init);
+        }
+        crate::clone::walk::run_children(ast, n, |c| node_stk.push(c));
     }
-    // The initializers run on one thread: no thread-local storage, which
-    // libtcc's `-run` cannot relocate.
-    Ok(format!(
-        "#define GS_TLS\n{}",
-        assemble_jit_c(&fname, &cg, &cdefines)
-    ))
+    let saved_live: Vec<bool> = ast.fnspecs.iter().map(|s| s.live).collect();
+    let saved_export: Vec<bool> = ast.functions.iter().map(|f| f.is_export).collect();
+    for (sp, spec) in ast.fnspecs.iter_mut().enumerate() {
+        spec.live &= reach[sp];
+    }
+    for f in &mut ast.functions {
+        f.is_export = false;
+    }
+    let cg = CodeGen::generate(ast, &runtime_ext, false, false, stack_cfg.maxstacks);
+    let c_out = if cg.ast.diagnostics.is_empty() {
+        Ok(format!(
+            "#define GS_TLS\n{}",
+            assemble_jit_c(&fname, &cg, &cdefines)
+        ))
+    } else {
+        Err(format_ast_diags(cg.ast))
+    };
+    for (spec, live) in ast.fnspecs.iter_mut().zip(saved_live) {
+        spec.live = live;
+    }
+    for (f, ex) in ast.functions.iter_mut().zip(saved_export) {
+        f.is_export = ex;
+    }
+    c_out
 }
 
 pub fn compile_ast_for_exec(

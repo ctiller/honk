@@ -564,8 +564,12 @@ impl<'a> TypeCheck<'a> {
             })
             .filter_map(|&p| self.ref_root_of(p))
             .collect();
-        self.storeevents[base.min(self.storeevents.len())..]
-            .iter()
-            .any(|e| e.container.is_some_and(|c| behind.contains(&c)))
+        let n_events = self.storeevents.len();
+        behind.iter().any(|c| {
+            self.stores_by_container
+                .get(c)
+                .and_then(|idxs| idxs.last())
+                .is_some_and(|&last_idx| last_idx >= base && last_idx < n_events)
+        })
     }
 }
