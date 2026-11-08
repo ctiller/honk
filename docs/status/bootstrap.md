@@ -43,27 +43,30 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   `errors_tc/`, and `tools/`.
 * **`stdlib/`**: 21 `.honk` files, including the prelude, each `<= 750 LOC`.
 * **`honkc/`**: Honk sources, admit mode only, built by `honk0 build
-  honkc/main.honk -o build/honkc0` (~1.2 s); `honk0 check honkc/main.honk`
-  passes (0.8–1.3 s, with the host's load). Of tools §7's interface it
-  implements `help`, `--version`, `--message-format json`, `--color` (`auto`
-  never colors), the diagnostic forms and exit statuses, and
+  honkc/main.honk -o build/honkc0` (~36 s); `honk0 check honkc/main.honk`
+  passes (~36 s). It holds a port of honk0's passes over a core IR (the loader
+  and resolver, proof erasure, capability lowering, the type checker, the
+  optimizer, bce and codegen), which `check` runs. Of tools §7's interface it
+  implements `check`, `help`, `--version`, `--message-format json`, `--color`
+  (`auto` never colors), the diagnostic forms and exit statuses, and
   `generate-fuzzers`, which writes one file (`fuzz_main.honk` by default);
   `--stdlib` is accepted and unused, `check`, `build`, `run`, `test` and
-  `obligations` without `--admit` are usage errors, and with it, like `lsp`,
-  exit 101, not yet implemented. `lex`, `parse`, `dump` and `selftest` are its
-  debugging aids. Demands in `honkc/demand/` cover tokens, the lexer, the AST,
-  the parser and dump, and `generate-fuzzers`. `build/honkc0 selftest` (~1 s)
+  `obligations` without `--admit` are usage errors, and with it `build`,
+  `run`, `test` and `obligations`, like `lsp`, exit 101, not yet implemented.
+  `build/honkc0 check --admit` on each case of `tests/` accepts 931 of the 945
+  valid cases (`expect: "ok"`) and gives the case's line, column and message
+  for 1,994 of the 2,109 typecheck-phase rejections; it does not evaluate
+  global initializers. `lex`, `parse`, `dump` and `selftest` are its debugging
+  aids. Demands in `honkc/demand/` cover tokens, the lexer, the AST, the
+  parser and dump, and `generate-fuzzers`. `build/honkc0 selftest` (~1 s)
   measures the front end over the cases, reading frontmatter values as Honk
   literals and a rejection's `message` as contained in its diagnostic
   (testing.md): of the 3,249 files of `tests/` and `stdlib/`, the lexer
   reports errors in 21, each a parse rejection matched at its line, column and
   message; the parser parses all 3,118 other cases and matches 103 of the 131
   parse rejections (the other 28 need checks honk0 makes after parsing); and
-  all 3,463 files of `tests/`, `stdlib/` and `honkc/` that parse dump to text
+  all 3,466 files of `tests/`, `stdlib/` and `honkc/` that parse dump to text
   that re-parses and dumps identically. `build/honkc0 generate-fuzzers
-  honkc/main.honk` writes 12 fuzzers over 35 files, one by `fuzz(gen)` with
-  its 2 generator demands unproved; built (~9 s) and run with `all 20000`, all
-  12 pass (~4.5 s). `honkc/` also holds a port of honk0's passes after the
-  parser (a core IR, the loader and resolver, proof erasure, capability
-  lowering, the type checker, the optimizer, bce, codegen and the test
-  runner), not yet part of the `honkc` binary.
+  honkc/main.honk` writes 12 fuzzers over 305 files, one by `fuzz(gen)` with
+  its 2 generator demands unproved; built and run with `all 20000`, all 12
+  pass.
