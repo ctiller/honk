@@ -36,3 +36,49 @@ its entry, and its review checks the fix.
   there and expect ok. Fix: let the body hold `matchitem`s.
 
 ## Cases
+
+* `tests/coverage/tcc_call_forms_ok.honk`: `var r .= xs; r = run() { [2, 3] };`
+  whole-assigns through an unmarked borrow, which grants only append
+  (language §9.6), and whole assignment needs `excl`; honk0 accepts it, and
+  `var r .= xs; r = [2, 3];` too. It is the counterpart of
+  `tcc_unknown_member_on_enum`, `tcc_unknown_member_on_variant`,
+  `tcc_return_extra_value` and `tcc_literal_param_second_join`. Fix: an
+  `excl` lend in the ok case, a reject case for the unmarked one, and those
+  counterparts re-pointed.
+* `tests/coverage/eff_index_borrowed_pool.honk`: `with g = Arena(excl a)`
+  lends `excl` to the handler parameter `nodes: append i32[>..]&`, an excl
+  lend to a non-excl destination (language §9.6, Lending); honk0 rejects
+  that for function parameters but not handler parameters. It is the
+  counterpart of `eff_index_borrowed_pool_other_reject`. Fix: lend `a`
+  without `excl` (or declare the parameter `excl`), and a reject case.
+* `tests/coverage/syn_tyargs_dot_without_brace.honk`: `i64` is an
+  identifier (§2; `i64.min` appears in §6.2), so the first error is at the
+  `.` (column 19), not column 15; honk0 also rejects `let o = i64.max;`.
+* `tests/coverage/tcc_cycle_forward_count.honk`: `return g(n - 1);` at
+  16:5 already returns one value from the two-result `f`, which §7.2
+  reports first.
+* `tests/coverage/eff_qualified_call_local_same_name.honk`: `import os;`
+  before `namespace m;` is a parse error (§14 `module := namespace?
+  topdecl*`, §11.1). Fix: the namespace first.
+* `tests/coverage/cgn_eq_resizable_enum_members.honk` line 34:
+  `return R { n: n, e: T.Many { xs: xs } }` puts a non-fixed local in a
+  value field, an error under §4.1 (only the return itself moves); honk0
+  rejects `let s = S { xs: xs }` but accepts this inside `return`.
+* `tests/coverage/tcf_return_param_self_relative_copy.honk` rests on
+  "return p copies it", but §4.1 never copies non-fixed values implicitly.
+* `tests/coverage/eff_index_pool_generic_local_reject.honk`: `xs` is never
+  declared, yet the expected message says "xs is a local array".
+* `tests/coverage/tcc_cycle_forward_types.honk`: §6.3 has no conversion
+  from `u8[>..]` to `i64[>..]`.
+* `tests/coverage/tce_size_float_constant.honk` also reads the later global
+  `F` before its initializer (§11.1).
+* `tests/coverage/tcc_become_branch_of_locals.honk`: the expected column
+  is the `if`'s, not `a`'s.
+* `tests/coverage/eff_call_before_local_same_name.honk`: its comment omits
+  that calls bypass variables (§11.1: "in call expressions, resolution
+  bypasses variables").
+* `tests/coverage/tce_fill_count_function_len.honk`: its comment calls
+  `main` a function; it is a program.
+* Counterparts unrelated to their case: `tce_limited_literal_into_integer`
+  names `utf8_bom`; `tcf_varint_ref_param_assign` and
+  `tcf_varint_ref_param_compound` name a case with no `varint`.
