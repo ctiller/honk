@@ -71,6 +71,9 @@ pub fn clone_tree(ast: &mut Ast, id: NodeId) -> NodeId {
 pub fn clone_fn(ast: &mut Ast, f: FnId, line: Line) -> (NodeId, FnId) {
     let decl = ast.new_node(NodeKind::FnDecl(f), line);
     let mut ctx = ExpansionClone::new(String::new());
+    // A whole function is copied, however large: past `const for`'s limit,
+    // cloning would stop and share the rest with the original.
+    ctx.max_nodes = usize::MAX;
     let copied = clone_node(ast, decl, &mut Some(&mut ctx));
     match ast.nodes[copied].kind {
         NodeKind::FnDecl(c) => (copied, c),

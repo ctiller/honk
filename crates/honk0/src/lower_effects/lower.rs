@@ -44,7 +44,6 @@ pub struct Lowerer<'a> {
     owner: Option<FnId>,
     next: usize,
     locals: HashMap<Option<FnId>, super::rows::Locals>,
-    /// The call being lowered: a local counts only if bound before it.
     /// The nested functions declared around here, with the handlers their
     /// declarations bound.
     declared: Vec<(String, Env)>,
@@ -158,7 +157,9 @@ impl<'a> Lowerer<'a> {
         }
         let key_name = match made {
             Some(_) => name.to_string(),
-            None => format!("{ns}::{name}#{fns:?}"),
+            // (The overload set, however the call spells it: `tc::f` and
+            // `f` in namespace tc share their copies.)
+            None => format!("#{fns:?}"),
         };
         let key = (key_name, sub.clone());
         if let Some(c) = self.copies.get(&key) {

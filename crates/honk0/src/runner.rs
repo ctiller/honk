@@ -72,6 +72,10 @@ fn dump_after(ast: &Ast, phase: &str) {
         let mut s = String::new();
         crate::dump::dump_ast(ast, &mut s);
         print!("{s}");
+        // (The dump is what was asked for: later phases would only delay it.)
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
     }
 }
 
