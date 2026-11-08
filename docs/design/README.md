@@ -98,3 +98,4 @@ The base language reference:
 ## errata
 
 * [Known defects](errata.md)
+* [Open questions](open-questions.md)
