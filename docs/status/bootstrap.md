@@ -66,4 +66,4 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   12 pass (~4.5 s). `honkc/` also holds a port of honk0's passes after the
   parser (a core IR, the loader and resolver, proof erasure, capability
   lowering, the type checker, the optimizer, bce, codegen and the test
-  runner), not yet part of the `honkc` binary and not yet run end to end.
+  runner), not yet part of the `honkc` binary.
