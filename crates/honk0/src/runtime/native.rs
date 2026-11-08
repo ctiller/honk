@@ -31,6 +31,31 @@ typedef struct gs_onst {
 } gs_onst;
 static GS_TLS gs_onst *gs_onst_head;
 
+#ifdef __linux__
+/* Stacks a jump out left while still running on them (a failure's exit, a
+   catch region's throw): unmapped by the next gs_on_stack, off them. */
+#define GS_ONST_DEAD 64
+static GS_TLS uint8_t *gs_onst_dead_base[GS_ONST_DEAD];
+static GS_TLS size_t gs_onst_dead_size[GS_ONST_DEAD];
+static GS_TLS int gs_onst_ndead;
+
+static void gs_onst_unmap(uint8_t *base, size_t size) {
+    char here;
+    if ((uintptr_t)&here - (uintptr_t)base >= size) {
+        munmap(base, size);
+    } else if (gs_onst_ndead < GS_ONST_DEAD) {
+        gs_onst_dead_base[gs_onst_ndead] = base;
+        gs_onst_dead_size[gs_onst_ndead++] = size;
+    }
+}
+
+static void gs_onst_reap(void) {
+    int n = gs_onst_ndead;
+    gs_onst_ndead = 0;
+    for (int i = 0; i < n; i++) gs_onst_unmap(gs_onst_dead_base[i], gs_onst_dead_size[i]);
+}
+#endif
+
 static void gs_onst_leave(gs_onst *s) {
     gs_onst_head = s->prev;
     #ifdef _WIN32
@@ -39,7 +64,7 @@ static void gs_onst_leave(gs_onst *s) {
         gs_native_lo = s->lo;
         gs_native_hi = s->hi;
         #ifdef __linux__
-            munmap(s->base, s->size);
+            gs_onst_unmap(s->base, s->size);
         #endif
     #endif
     gs_stack_limit = s->limit;
@@ -129,6 +154,7 @@ static void gs_onst_entry(void) {
 }
 
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    gs_onst_reap();
     size_t page = gs_page_size ? gs_page_size : 4096;
     size_t need = budget > 0 ? (size_t)budget : 0;
     if (need > ((size_t)1 << 46)) gs_panic("the program's stack budget is too large");
