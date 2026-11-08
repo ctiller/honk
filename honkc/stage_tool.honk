@@ -1,0 +1,245 @@
+// The host C toolchain and files, without any capability of our own (honk0
+// toolchain.rs: finding the compiler, its flags, the runtime object).
+namespace stage;
+import os;
+import .runtime;
+import .load_path;
+
+let HEX = "0123456789abcdef";
+
+fn is_abs(p: const u8[:]) -> bool { return p.len > 0 && p[0] == '/'; }
+
+// Path::join: b alone if it is absolute.
+fn join_path(a: const u8[:], b: const u8[:], out: u8[>..]&) {
+    if is_abs(b) || a.len == 0 { out.append(b); return; }
+    out.append(a);
+    if a[a.len - 1] != '/' { out.push('/'); }
+    out.append(b);
+}
+
+fn rfind_byte(t: const u8[:], c: u8) -> i64 {
+    var i = t.len;
+    while i > 0 { i--; if t[i] == c { return i; } }
+    return -1;
+}
+
+// The last component, as Path::file_name.
+fn file_name(p: const u8[:]) -> const u8[:] {
+    var e = p.len;
+    while e > 1 && p[e - 1] == '/' { e--; }
+    let q = p[..e];
+    let i = rfind_byte(q, '/');
+    return if i < 0 { q } else { q[i + 1..] };
+}
+
+fn read_all(path: const u8[:], out: u8[>..]&) -> bool {
+    let r = Fs::read_file(path);
+    match r {
+        Ok v => { out.append(v.value); return true; },
+        Err e => { return false; },
+    }
+}
+
+fn write_all(path: const u8[:], data: const u8[:]) -> bool {
+    let r = Fs::write_file(path, data);
+    return match r { Ok v => true, Err e => false };
+}
+
+fn make_dirs(path: const u8[:]) -> bool {
+    var i = 1;
+    while i < path.len {
+        if path[i] == '/' { let r = Fs::make_dir(path[..i]); }
+        i++;
+    }
+    let r = Fs::make_dir(path);
+    return match r { Ok v => Fs::is_dir(path), Err e => false };
+}
+
+fn env_text(name: const u8[:], out: u8[>..]&) -> bool {
+    let r = Env::env(name);
+    match r {
+        Ok v => { out.append(v.value); return v.value.len > 0; },
+        Err e => { return false; },
+    }
+}
+
+// Runs argv; the status, -1 if it did not start.
+fn run_proc(argv: const u8[:][:], input: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
+    let r = Process::run(argv, input, out, err);
+    return match r { Ok v => v.value, Err e => -1 };
+}
+
+fn remove_dir_all(path: const u8[:]) {
+    var a: const u8[:][>..] = [];
+    a.push("rm");
+    a.push("-rf");
+    a.push(path);
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    let s = run_proc(a[..], "", o, e);
+}
+
+fn remove_file(path: const u8[:]) { let r = Fs::delete_file(path); }
+
+// A name no other call or process will pick.
+fn unique_name(stem: const u8[:], out: u8[>..]&) {
+    let now = Clock::time_ns();
+    let seed = Random::seed();
+    out.append(stem);
+    out.push('-');
+    var k = 7;
+    while k >= 0 {
+        out.push(HEX[((seed >> ((k * 4) as u64)) & 15) as i64]);
+        k--;
+    }
+    format(out, f"-{now}");
+}
+
+// A fresh directory under the temp directory.
+fn scratch_dir(what: const u8[:], out: u8[>..]&) -> bool {
+    var t: u8[>..] = [];
+    if !env_text("TMPDIR", t) { t.clear(); t.append("/tmp"); }
+    var n: u8[>..] = [];
+    var stem: u8[>..] = [];
+    format(stem, f"honkc-{what}");
+    unique_name(stem, n);
+    join_path(t, n, out);
+    return make_dirs(out);
+}
+
+fn find_on_path(name: const u8[:], path_var: const u8[:], out: u8[>..]&) -> bool {
+    var i = 0;
+    while i <= path_var.len {
+        var j = load::find_byte(path_var, ':', i);
+        if j < 0 { j = path_var.len; }
+        let dir = path_var[i..j];
+        i = j + 1;
+        if dir.len == 0 { continue; }
+        var cand: u8[>..] = [];
+        join_path(dir, name, cand);
+        if Fs::file_exists(cand) { out.append(cand); return true; }
+    }
+    return false;
+}
+
+// The C compiler: $HONK_CC, else cc, gcc or clang on PATH; false with err.
+fn find_cc(cc: u8[>..]&, err: u8[>..]&) -> bool {
+    var path_var: u8[>..] = [];
+    let have = env_text("PATH", path_var);
+    var req: u8[>..] = [];
+    if env_text("HONK_CC", req) {
+        if req.len > 1 && load::find_byte(req, '/', 0) >= 0 && Fs::file_exists(req) { cc.append(req); return true; }
+        if find_on_path(req, path_var, cc) { return true; }
+        format(err, f"HONK_CC names no C compiler: {req}");
+        return false;
+    }
+    for name in ["cc", "gcc", "clang"] {
+        if find_on_path(name, path_var, cc) { return true; }
+    }
+    err.append("cannot find a C compiler on PATH");
+    return false;
+}
+
+// The cc argv's start: the compiler and the repository's C hygiene flags.
+fn cc_args(a: const u8[:][>..]&, cc: const u8[:]) {
+    a.push(cc);
+    a.push("-std=c99");
+    a.push("-pedantic");
+    a.push("-Wall");
+    a.push("-Wextra");
+    a.push("-Werror");
+    a.push("-Wno-infinite-recursion");
+}
+
+// The cache directory: $XDG_CACHE_HOME/honkc, $HOME/.cache/honkc, else
+// <temp>/honkc-cache.
+fn cache_dir(out: u8[>..]&) {
+    var v: u8[>..] = [];
+    if env_text("XDG_CACHE_HOME", v) {
+        join_path(v, "honkc", out);
+        if make_dirs(out) { return; }
+    }
+    var w: u8[>..] = [];
+    var d: u8[>..] = [];
+    if env_text("HOME", w) {
+        var h: u8[>..] = [];
+        join_path(w, ".cache", h);
+        join_path(h, "honkc", d);
+        if make_dirs(d) { out.append(d); return; }
+    }
+    var t: u8[>..] = [];
+    if !env_text("TMPDIR", t) { t.append("/tmp"); }
+    join_path(t, "honkc-cache", out);
+}
+
+// The runtime object of the cache (built from rt::object_source if
+// missing), keyed by rt::version and the compiler's name; false with err.
+fn runtime_object(cc: const u8[:], obj: u8[>..]&, err: u8[>..]&) -> bool {
+    var cache: u8[>..] = [];
+    cache_dir(cache);
+    var ver: u8[>..] = [];
+    rt::version(ver);
+    var d1: u8[>..] = [];
+    var d2: u8[>..] = [];
+    var dir: u8[>..] = [];
+    join_path(cache, "runtime", d1);
+    join_path(d1, ver, d2);
+    var sub: u8[>..] = [];
+    format(sub, f"{file_name(cc)}-release");
+    join_path(d2, sub, dir);
+    join_path(dir, "honk_runtime.o", obj);
+    if Fs::file_exists(obj) { return true; }
+    if !make_dirs(dir) { format(err, f"cannot create {dir}"); return false; }
+    var n1: u8[>..] = [];
+    unique_name("honk_runtime", n1);
+    n1.append(".c");
+    var src_path: u8[>..] = [];
+    join_path(dir, n1, src_path);
+    var text: u8[>..] = [];
+    rt::object_source(text);
+    if !write_all(src_path, text) { format(err, f"cannot write {src_path}"); return false; }
+    var n2: u8[>..] = [];
+    unique_name("honk_runtime.tmp", n2);
+    n2.append(".o");
+    var tmp_obj: u8[>..] = [];
+    join_path(dir, n2, tmp_obj);
+    var a: const u8[:][>..] = [];
+    cc_args(a, cc);
+    a.push("-O2");
+    a.push("-c");
+    a.push(src_path);
+    a.push("-o");
+    a.push(tmp_obj);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_proc(a[..], "", so, se);
+    remove_file(src_path);
+    if st != 0 {
+        remove_file(tmp_obj);
+        format(err, f"compiling runtime failed:\n{so}\n{se}");
+        return false;
+    }
+    let r = Fs::rename_file(tmp_obj, obj);
+    match r { Ok v => {}, Err e => { format(err, f"cannot publish {obj}"); return false; } }
+    return true;
+}
+
+// c_path (+ the runtime object) into exe; false with the compiler's output.
+fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:], err: u8[>..]&) -> bool {
+    var a: const u8[:][>..] = [];
+    cc_args(a, cc);
+    a.push("-O1");
+    a.push(c_path);
+    a.push(rt_obj);
+    a.push("-o");
+    a.push(exe);
+    a.push("-lm");
+    a.push("-pthread");
+    a.push("-ldl");
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_proc(a[..], "", so, se);
+    if st < 0 { format(err, f"failed to invoke {cc}"); return false; }
+    if st != 0 { format(err, f"{so}\n{se}"); return false; }
+    return true;
+}
