@@ -54,9 +54,8 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   file (`fuzz_main.honk` by default); `--stdlib` is accepted and unused,
   `check`, `build`, `run`, `test` and `obligations` without `--admit` are
   usage errors, and with it `obligations`, like `lsp`, exits 101, not yet
-  implemented. `check` does not evaluate global initializers, and `test`
-  does not verify `// bce:` annotations. `build/honkc0 test --admit` (~1.5
-  min) reports 33 failures, all checks of cases, and with no
+  implemented. `test` does not verify `// bce:` annotations. `build/honkc0 test --admit` (~1.5
+  min) reports 22 failures, all checks of cases, and with no
   `tests/baseline/honkc.txt` it stops there, before running programs. `lex`,
   `parse`, `dump` and `selftest` are its debugging aids. Demands in
   `honkc/demand/` cover tokens, the lexer, the AST, the parser and dump, and
@@ -66,11 +65,11 @@ wrapper around the same gcc). Windows builds the embedded `libtcc` with MSVC
   3,249 files of `tests/` and `stdlib/`, the lexer reports errors in 21, each
   a parse rejection matched at its line, column and message; the parser parses
   all 3,118 other cases and matches 103 of the 131 parse rejections (the other
-  28 need checks honk0 makes after parsing); and all 3,479 files of `tests/`,
+  28 need checks honk0 makes after parsing); and all 3,480 files of `tests/`,
   `stdlib/` and `honkc/` that parse dump to text that re-parses and dumps
   identically; and `check --admit` (the whole pipeline) passes 935 of the 945
   valid cases of `tests/` (`expect: "ok"`, tool cases and package fixtures
-  left out) and gives the case's line, column and message for 2,091 of the
+  left out) and gives the case's line, column and message for 2,102 of the
   2,109 typecheck-phase rejections. `build/honkc0 generate-fuzzers
   honkc/main.honk` writes 12 fuzzers over 307 files, one by `fuzz(gen)` with
   its 2 generator demands unproved; built and run with `all 20000`, all 12
