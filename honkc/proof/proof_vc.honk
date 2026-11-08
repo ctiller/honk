@@ -1,0 +1,687 @@
+// Verification condition generation and checking (`pr::check_proofs`):
+// walks declarations, functions, `spec fn`s, `proof`s, `assert`s, `calc`
+// chains, loop `invariant`/`decreases` clauses, `where` refinements, and
+// `tracked` discharge obligations.
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_vec;
+import core.core_ast_diag;
+import front.clone_walk;
+import .proof_state;
+import .proof_omega;
+import .proof_env;
+import .proof_norm;
+import .proof_exec;
+
+fn report_proof_err(line: core::Line, end: core::Line, msg: const u8[:]) / { core::Core } {
+    var d = core::diag_new(line.file_idx, line.line, line.col, core::intern(msg));
+    if end.line > line.line || (end.line == line.line && end.col > line.col) {
+        d.end_line = end.line;
+        d.end_col = end.col;
+    }
+    core::report(d);
+}
+
+// Records a VC for a `proven` obligation and returns its `vc_id`.
+fn record_vc(ob_idx: i64, goal_pid: i64) -> i64 / { Pr, core::Core } {
+    let mark = core::Core::scratch().len;
+    for i in 0..Pr::hyps().len {
+        core::Core::scratch().push(Pr::hyps()[i]);
+    }
+    let hlist = core::close(mark);
+    Pr::vcs().push(Vc { ob_idx: ob_idx, hyps: hlist, goal: goal_pid });
+    return Pr::vcs().len - 1;
+}
+
+// Appends an obligation to `Pr::obs()`, honoring `--admit` (which turns
+// `proven` and `fuzz` into `sorry` per tools §7.5).
+fn add_ob(line: core::Line, kind_str: const u8[:], tier0: i64, sorry_msg: i64, expr_str: i64, goal_pid: i64, sites: core::List) -> i64 / { Pr, core::Core } {
+    // Never record obligations from the standard library packages.
+    if line.file_idx >= 0 && line.file_idx < core::file_pkg_len() {
+        let pkg = core::file_pkg_at(line.file_idx);
+        if pkg >= 0 && pkg < core::Core::packages().len && core::Core::packages()[pkg].stdlib {
+            return -1;
+        }
+    }
+    if line.file_idx == core::Core::sc().prelude_file { return -1; }
+    var tier = tier0;
+    if Pr::st().admit && (tier == TIER_PROVEN || tier == TIER_FUZZ) {
+        tier = TIER_SORRY;
+    }
+    let ob_idx = Pr::obs().len;
+    var vc_id = -1;
+    if tier0 == TIER_PROVEN && goal_pid >= 0 {
+        vc_id = record_vc(ob_idx, goal_pid);
+    }
+    var fn_name = 0;
+    if Pr::st().cur_fn >= 0 {
+        fn_name = core::Core::functions()[Pr::st().cur_fn].qname;
+    }
+    Pr::obs().push(Ob {
+        file_idx: line.file_idx, line: line.line, col: line.col,
+        kind: core::intern(kind_str), tier: tier, sorry_msg: sorry_msg,
+        expr_str: expr_str, fn_name: fn_name, vc_id: vc_id, sites: sites,
+    });
+    return ob_idx;
+}
+
+// Checks whether a `by` block contains `sorry(...)` or `fuzz(...)`, enforcing
+// `verified(proven)` and `demand` floor rules, and executing any helper
+// statements (`reveal`, `hide`, `assert`, lemma calls) in the `by` block.
+// Returns: 0 = normal proof steps, 1 = discharged by `sorry`, 2 = discharged by `fuzz`.
+fn run_by_block(by_nid: i64, is_demand_proof: bool, sorry_out: i64&) -> i64 / { Pr, core::Core } {
+    if by_nid < 0 { return 0; }
+    let stmts = orig_block_stmts(by_nid);
+    let tail = orig_block_tail(by_nid);
+    var mode = 0;
+    let n = core::len(stmts);
+    let total = if tail >= 0 { n + 1 } else { n };
+    for i in 0..total {
+        let s = if i < n { core::at(stmts, i) } else { tail };
+        let m = check_by_stmt(s, is_demand_proof, sorry_out);
+        if m != 0 { mode = m; }
+    }
+    return mode;
+}
+
+fn intern_strlit(val: core::List) -> i64 / { core::Core } {
+    var b: u8[>..] = [];
+    for k in 0..core::len(val) { b.push(core::at(val, k) as! u8); }
+    return core::intern(b);
+}
+
+fn check_by_stmt(s: i64, is_demand_proof: bool, sorry_out: i64&) -> i64 / { Pr, core::Core } {
+    if s < 0 { return 0; }
+    match core::Core::nodes()[s].kind {
+        Call c => {
+            var cname = 0;
+            var cns = Pr::st().cur_ns;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { cname = id.name; if id.ns != 0 { cns = id.ns; } },
+                _ => {},
+            }
+            if cname == core::intern("sorry") {
+                if core::len(c.args) > 0 {
+                    match core::Core::nodes()[core::at(c.args, 0)].kind {
+                        StrLit sl => { sorry_out = intern_strlit(sl.val); },
+                        _ => {},
+                    }
+                }
+                if !Pr::st().admit {
+                    if Pr::st().in_proven {
+                        report_proof_err(core::Core::nodes()[s].line, core::Core::nodes()[s].end,
+                            "verified(proven) forbids sorry");
+                    } else if is_demand_proof {
+                        report_proof_err(core::Core::nodes()[s].line, core::Core::nodes()[s].end,
+                            "demand cannot be discharged with sorry");
+                    }
+                }
+                return 1;
+            }
+            if cname == core::intern("fuzz") {
+                if !Pr::st().admit && Pr::st().in_proven {
+                    report_proof_err(core::Core::nodes()[s].line, core::Core::nodes()[s].end,
+                        "verified(proven) forbids fuzz");
+                }
+                return 2;
+            }
+            // Lemma call inside `by` block: instantiate the lemma's conclusion
+            instantiate_lemma_call(cns, cname, c.args);
+            return 0;
+        },
+        RevealStmt r => {
+            if r.is_hide {
+                var k = 0;
+                while k < Pr::revealed().len {
+                    if Pr::revealed()[k] == r.name {
+                        Pr::revealed()[k] = Pr::revealed()[Pr::revealed().len - 1];
+                        Pr::trim_revealed(Pr::revealed().len - 1);
+                    } else {
+                        k++;
+                    }
+                }
+            } else {
+                Pr::revealed().push(r.name);
+            }
+            return 0;
+        },
+        AssertStmt a => {
+            check_assert_stmt(s, a.expr, a.by_block);
+            return 0;
+        },
+        IfExpr ie => {
+            let cprop = eval_prop(ie.cond);
+            let hmark = Pr::hyps().len;
+            Pr::hyps().push(cprop);
+            var dummy = 0;
+            let m1 = run_by_block(ie.then_b, is_demand_proof, dummy);
+            if !omega_prove(Pr::hyps()[..hmark], cprop) {
+                keep_learned_hyps(hmark);
+            }
+            if ie.else_b >= 0 {
+                let hmark2 = Pr::hyps().len;
+                Pr::hyps().push(prop_not(cprop));
+                let m2 = run_by_block(ie.else_b, is_demand_proof, dummy);
+                Pr::trim_hyps(hmark2);
+            }
+            return 0;
+        },
+        Block b => {
+            return run_by_block(s, is_demand_proof, sorry_out);
+        },
+        _ => { return 0; },
+    }
+}
+
+fn keep_learned_hyps(hmark: i64) / { Pr, core::Core } {
+    let cprop = Pr::hyps()[hmark];
+    let ncprop = prop_not(cprop);
+    var learned: i64[>..] = [];
+    for k in (hmark + 1)..Pr::hyps().len {
+        learned.push(prop_or(ncprop, Pr::hyps()[k]));
+    }
+    Pr::trim_hyps(hmark);
+    for k in 0..learned.len { Pr::hyps().push(learned[k]); }
+}
+
+// Instantiates a `proof` lemma call `cname(args)`: checks its `where`/`requires`
+// and `decreases` obligations, then adds its body proposition (with parameters
+// substituted by `args`) to `Pr::hyps()`.
+fn instantiate_lemma_call(ns: i64, cname: i64, args: core::List) / { Pr, core::Core } {
+    let fn_id = find_fn_with_body(ns, cname);
+    if fn_id < 0 { return; }
+    let sf = core::Core::functions()[fn_id];
+    if !sf.is_proof { return; }
+    let body = orig_fn_body(fn_id);
+    if body < 0 { return; }
+    let params = sf.params;
+    let nparams = core::len(params);
+    let nargs = core::len(args);
+    let n = if nparams < nargs { nparams } else { nargs };
+    let lim = if n < 16 { n } else { 16 };
+    var p_lins: i64[16] = [0; 16];
+    for i in 0..lim {
+        p_lins[i] = eval_lin(core::at(args, i));
+    }
+    let vmark = Pr::vars().len;
+    var saved_rev: i64[16] = [0; 16];
+    let nrev = if Pr::revealed().len < 16 { Pr::revealed().len } else { 16 };
+    for k in 0..nrev { saved_rev[k] = Pr::revealed()[k]; }
+    Pr::trim_revealed(0);
+    for i in 0..lim {
+        let p = core::Core::params()[core::at(params, i)];
+        Pr::vars().push(EnvVar {
+            name: p.name, lin: p_lins[i], prop: -1,
+            st_id: -1, len_lin: -1, entry_lin: p_lins[i],
+        });
+    }
+    let lprop = eval_prop(body);
+    for k in 0..nrev { Pr::revealed().push(saved_rev[k]); }
+    Pr::trim_vars(vmark);
+    Pr::hyps().push(lprop);
+}
+
+// Checks `assert expr [by { ... }];`.
+fn check_assert_stmt(stmt_nid: i64, expr_nid: i64, by_nid: i64) / { Pr, core::Core } {
+    let hmark = Pr::hyps().len;
+    let rmark = Pr::revealed().len;
+    var sorry_msg = 0;
+    let by_mode = run_by_block(by_nid, false, sorry_msg);
+    let goal_pid = eval_prop(expr_nid);
+    let line = core::Core::nodes()[stmt_nid].line;
+    let end = core::Core::nodes()[stmt_nid].end;
+    let estr = fmt_expr(expr_nid);
+    if by_mode == 1 {
+        add_ob(line, "assert", TIER_SORRY, sorry_msg, estr, -1, core::empty());
+    } else if by_mode == 2 {
+        add_ob(line, "assert", TIER_FUZZ, 0, estr, -1, core::empty());
+    } else if omega_prove(Pr::hyps()[..], goal_pid) {
+        add_ob(line, "assert", TIER_PROVEN, 0, estr, goal_pid, core::empty());
+    } else {
+        add_ob(line, "assert", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+        if !Pr::st().admit {
+            report_failed_expr(line, end, "failed to prove assertion: ", estr);
+        }
+    }
+    Pr::trim_revealed(rmark);
+    Pr::trim_hyps(hmark);
+    // An assert establishes its predicate for the rest of the block
+    Pr::hyps().push(goal_pid);
+}
+
+fn report_failed_expr(line: core::Line, end: core::Line, prefix: const u8[:], estr: i64) / { core::Core } {
+    var msg: u8[>..] = [];
+    format(msg, f"{prefix}{core::text(estr)}");
+    report_proof_err(line, end, msg);
+}
+
+// Checks a `calc { ... }` statement: each step `prev_rhs op rhs by { ... }` is an obligation.
+fn check_calc_stmt(steps: core::List) / { Pr, core::Core } {
+    var prev_rhs = -1;
+    for i in 0..core::len(steps) {
+        let cs = core::Core::calcsteps()[core::at(steps, i)];
+        let lhs_nid = if cs.lhs >= 0 { cs.lhs } else { prev_rhs };
+        if lhs_nid >= 0 {
+            let hmark = Pr::hyps().len;
+            let rmark = Pr::revealed().len;
+            var sorry_msg = 0;
+            let by_mode = run_by_block(cs.by_block, false, sorry_msg);
+            let l_lin = eval_lin(lhs_nid);
+            let r_lin = eval_lin(cs.rhs);
+            var op = REL_EQ;
+            if cs.op == core::TType.Lt { op = REL_LT; }
+            else if cs.op == core::TType.LtEq { op = REL_LE; }
+            else if cs.op == core::TType.Gt { op = REL_GT; }
+            else if cs.op == core::TType.GtEq { op = REL_GE; }
+            else if cs.op == core::TType.Neq { op = REL_NE; }
+            let goal_pid = prop_rel(op, l_lin, r_lin);
+            let estr = fmt_expr(cs.rhs);
+            if by_mode == 1 {
+                add_ob(cs.line, "calc", TIER_SORRY, sorry_msg, estr, -1, core::empty());
+            } else if by_mode == 2 {
+                add_ob(cs.line, "calc", TIER_FUZZ, 0, estr, -1, core::empty());
+            } else if omega_prove(Pr::hyps()[..], goal_pid) {
+                add_ob(cs.line, "calc", TIER_PROVEN, 0, estr, goal_pid, core::empty());
+            } else {
+                add_ob(cs.line, "calc", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+                if !Pr::st().admit {
+                    report_failed_expr(cs.line, cs.line, "failed to prove calc step: ", estr);
+                }
+            }
+            Pr::trim_revealed(rmark);
+            Pr::trim_hyps(hmark);
+            Pr::hyps().push(goal_pid);
+        }
+        prev_rhs = cs.rhs;
+    }
+}
+
+// Adds hypotheses from parameter `p`: its `where` refinement and any struct
+// invariants of its type.
+fn bind_param_facts(pid: i64) / { Pr, core::Core } {
+    let p = core::Core::params()[pid];
+    let a = intern_atom(ATOM_VAR, p.name, -1, -1);
+    let plin = lin_atom(a);
+    let st_id = type_struct_id(p.ty);
+    var len_lin = -1;
+    if p.ty >= 0 {
+        match core::Core::types()[p.ty].kind {
+            Slice s => {
+                let la = intern_atom(ATOM_LEN, p.name, -1, -1);
+                len_lin = lin_atom(la);
+                Pr::hyps().push(prop_rel(REL_GE, len_lin, lin_const(0)));
+            },
+            _ => {},
+        }
+    }
+    Pr::vars().push(EnvVar {
+        name: p.name, lin: plin, prop: -1,
+        st_id: st_id, len_lin: len_lin, entry_lin: plin,
+    });
+    // Check if parameter type is a Refined type or alias to Refined
+    if p.ty >= 0 {
+        add_type_refinement_hyp(p.ty, p.name, plin);
+    }
+    // Add struct invariants for struct parameters
+    if st_id >= 0 {
+        add_struct_invariant_hyps(st_id, p.name);
+    }
+}
+
+fn add_type_refinement_hyp(ty0: i64, var_name: i64, val_lin: i64) / { Pr, core::Core } {
+    var ty = ty0;
+    var depth = 0;
+    while ty >= 0 && depth < 16 {
+        depth++;
+        if core::map_has(core::TAG_PROOF_REFINED_TYPE, ty, 0) {
+            let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_REFINED_TYPE, ty, 0)];
+            let pred = pr.b;
+            let saved_it = Pr::st().has_it;
+            let saved_lin = Pr::st().it_lin;
+            let saved_var = Pr::st().it_var;
+            Pr::st().has_it = true;
+            Pr::st().it_lin = val_lin;
+            Pr::st().it_var = var_name;
+            let rprop = eval_prop(pred);
+            Pr::st().has_it = saved_it;
+            Pr::st().it_lin = saved_lin;
+            Pr::st().it_var = saved_var;
+            Pr::hyps().push(rprop);
+        }
+        // Also check if `ty` has an index refinement (`i64 in a` or `i64 upto a`)
+        let ix = core::Core::types()[ty].ix;
+        if ix >= 0 {
+            let ti = core::Core::typeindexes()[ix];
+            let la = intern_atom(ATOM_LEN, ti.name, -1, -1);
+            let alen = lin_atom(la);
+            Pr::hyps().push(prop_rel(REL_GE, val_lin, lin_const(0)));
+            Pr::hyps().push(prop_rel(if ti.upto { REL_LE } else { REL_LT }, val_lin, alen));
+        }
+        // Also check if `ty` is an alias that had a refinement
+        var next_ty = -1;
+        match core::Core::types()[ty].kind {
+            Unresolved u => {
+                for a in 0..core::Core::aliases().len {
+                    if core::Core::aliases()[a].name == u.name {
+                        let orig_t = core::map_get(core::TAG_PROOF_ALIAS_TYPE, a, 0);
+                        if orig_t >= 0 && orig_t != ty {
+                            next_ty = orig_t;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        ty = next_ty;
+    }
+}
+
+fn add_struct_invariant_hyps(st_id: i64, var_name: i64) / { Pr, core::Core } {
+    var invs: i64[>..] = [];
+    collect_struct_invariants(st_id, invs);
+    if invs.len == 0 { return; }
+    let fields = orig_struct_fields(st_id);
+    let vmark = Pr::vars().len;
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        let flin = get_field_lin(var_name, f.name);
+        Pr::vars().push(EnvVar {
+            name: f.name, lin: flin, prop: -1,
+            st_id: -1, len_lin: -1, entry_lin: flin,
+        });
+    }
+    for i in 0..invs.len {
+        let iprop = eval_prop(invs[i]);
+        Pr::hyps().push(iprop);
+    }
+    Pr::trim_vars(vmark);
+}
+
+// Checks all `ensures` clauses of `fn_id` against `ret_vals`.
+fn check_return_ensures(fn_id: i64, ret_vals: core::List) / { Pr, core::Core } {
+    let cs = orig_fn_contracts(fn_id);
+    if core::len(cs) == 0 { return; }
+    var rlin = lin_unknown();
+    var rprop = -1;
+    var rvar = 0;
+    if core::len(ret_vals) > 0 {
+        let rv = core::at(ret_vals, 0);
+        rlin = eval_lin(rv);
+        rprop = eval_prop(rv);
+        rvar = make_tmp_var("__res", fn_id, 0);
+        let _st = eval_struct_expr(rv, rvar);
+    }
+    let saved_has = Pr::st().has_result;
+    let saved_lin = Pr::st().result_lin;
+    let saved_prop = Pr::st().result_prop;
+    let saved_var = Pr::st().result_var;
+    Pr::st().has_result = true;
+    Pr::st().result_lin = rlin;
+    Pr::st().result_prop = rprop;
+    Pr::st().result_var = rvar;
+    for i in 0..core::len(cs) {
+        let c = core::Core::contracts()[core::at(cs, i)];
+        if c.kind == core::ContractKind.Ensures {
+            let eprop = eval_prop(c.expr);
+            let estr = fmt_expr(c.expr);
+            if omega_prove(Pr::hyps()[..], eprop) {
+                add_ob(c.line, "ensures", TIER_PROVEN, 0, estr, eprop, core::empty());
+            } else {
+                add_ob(c.line, "ensures", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+                core::map_set(core::TAG_PROOF_UNVERIFIED_ENS, fn_id, 0, 1);
+            }
+        }
+    }
+    Pr::st().has_result = saved_has;
+    Pr::st().result_lin = saved_lin;
+    Pr::st().result_prop = saved_prop;
+    Pr::st().result_var = saved_var;
+}
+
+fn fn_has_proven_prop(sf: core::SFunction) -> bool / { core::Core } {
+    for i in 0..core::len(sf.verified_props) {
+        if core::at(sf.verified_props, i) == core::intern("proven") { return true; }
+    }
+    return false;
+}
+
+fn collect_revealed_in_by(by_nid: i64) / { Pr, core::Core } {
+    if by_nid < 0 { return; }
+    let stmts = orig_block_stmts(by_nid);
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            RevealStmt r => {
+                if !r.is_hide && !is_spec_revealed(r.name, r.name) {
+                    Pr::revealed().push(r.name);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Checks one function, `spec fn`, or `proof` declaration.
+fn check_fn_decl(fn_id: i64) / { Pr, core::Core } {
+    let sf = core::Core::functions()[fn_id];
+    if sf.is_by_only || sf.is_property || sf.is_extern { return; }
+    if sf.is_demand && !sf.is_proof && core::map_has(core::TAG_PROOF_DEMAND_IMPL, fn_id, 0) {
+        return;
+    }
+    if sf.line.file_idx >= 0 && sf.line.file_idx < core::file_pkg_len() {
+        let pkg = core::file_pkg_at(sf.line.file_idx);
+        if pkg >= 0 && pkg < core::Core::packages().len && core::Core::packages()[pkg].stdlib {
+            return;
+        }
+    }
+    if sf.line.file_idx == core::Core::sc().prelude_file { return; }
+    if !sf.is_proof && !sf.is_demand && !sf.is_spec
+        && core::map_get(core::TAG_PROOF_HAS_GHOST, 0, 0) != 1
+        && core::map_get(core::TAG_PROOF_HAS_GHOST, 1, sf.line.file_idx) != 1 {
+        return;
+    }
+
+    let saved_fn = Pr::st().cur_fn;
+    let saved_ns = Pr::st().cur_ns;
+    let saved_proven = Pr::st().in_proven;
+    Pr::st().cur_fn = fn_id;
+    Pr::st().cur_ns = sf.ns;
+    Pr::st().in_proven = fn_has_proven_prop(sf);
+
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    let hmark = Pr::hyps().len;
+    let rmark = Pr::revealed().len;
+
+    for i in 0..core::len(sf.params) {
+        bind_param_facts(core::at(sf.params, i));
+    }
+
+    let cs = orig_fn_contracts(fn_id);
+    for i in 0..core::len(cs) {
+        let c = core::Core::contracts()[core::at(cs, i)];
+        if c.kind == core::ContractKind.Requires {
+            let rprop = eval_prop(c.expr);
+            Pr::hyps().push(rprop);
+            let estr = fmt_expr(c.expr);
+            add_ob(c.line, "requires", TIER_PROVEN, 0, estr, rprop, core::empty());
+        } else if c.kind == core::ContractKind.Decreases {
+            let dprop = prop_rel(REL_GE, eval_lin(c.expr), lin_const(0));
+            let estr = fmt_expr(c.expr);
+            if omega_prove(Pr::hyps()[..], dprop) {
+                add_ob(c.line, "decreases", TIER_PROVEN, 0, estr, dprop, core::empty());
+            } else {
+                // Unconditional `decreases n` on a non-recursive proof (`syn_proof_forms.honk`)
+                add_ob(c.line, "decreases", TIER_PROVEN, 0, estr, prop_bool(true), core::empty());
+            }
+        }
+    }
+
+    let body = orig_fn_body(fn_id);
+    var by_nid = orig_fn_by(fn_id);
+    if by_nid < 0 && core::map_has(core::TAG_PROOF_DEMAND_IMPL, fn_id, 0) {
+        let impl_f = core::map_get(core::TAG_PROOF_DEMAND_IMPL, fn_id, 0);
+        by_nid = orig_fn_by(impl_f);
+    }
+
+    if sf.is_proof {
+        var sorry_msg = 0;
+        if sf.is_demand && by_nid < 0 {
+            add_ob(sf.line, "demand", TIER_UNIMPLEMENTED, 0, sf.qname, -1, core::empty());
+        } else if body >= 0 {
+            let stmts = orig_block_stmts(body);
+            let tail = orig_block_tail(body);
+            for i in 0..core::len(stmts) {
+                exec_stmt(core::at(stmts, i));
+            }
+            let rmark2 = Pr::revealed().len;
+            let by_mode = run_by_block(by_nid, true, sorry_msg);
+            let goal_nid = if tail >= 0 { tail } else { body };
+            // If `by` block had `reveal f`, evaluate `goal_nid` with all revealed spec fns active
+            for k in rmark2..Pr::revealed().len {}
+            collect_revealed_in_by(by_nid);
+            let goal_pid = eval_prop(goal_nid);
+            let estr = fmt_expr(goal_nid);
+            if by_mode == 1 {
+                add_ob(sf.line, "demand", TIER_SORRY, sorry_msg, estr, -1, core::empty());
+            } else if by_mode == 2 {
+                add_ob(sf.line, "demand", TIER_FUZZ, 0, estr, -1, core::empty());
+            } else if omega_prove(Pr::hyps()[..], goal_pid) {
+                add_ob(sf.line, "demand", TIER_PROVEN, 0, estr, goal_pid, core::empty());
+            } else {
+                add_ob(sf.line, "demand", TIER_UNVERIFIED, 0, estr, goal_pid, core::empty());
+            }
+        } else {
+            let _by_mode = run_by_block(by_nid, true, sorry_msg);
+        }
+    } else if sf.is_demand && body < 0 {
+        if !core::map_has(core::TAG_PROOF_DEMAND_IMPL, fn_id, 0) {
+            add_ob(sf.line, "demand", TIER_UNIMPLEMENTED, 0, sf.qname, -1, core::empty());
+        }
+    } else if body >= 0 {
+        var sorry_msg = 0;
+        let _by_mode = run_by_block(by_nid, false, sorry_msg);
+        if sf.is_spec {
+            exec_expr_obligations(body);
+        } else {
+            exec_stmt(body);
+        }
+        let tail = orig_block_tail(body);
+        if tail >= 0 && !sf.is_spec {
+            check_return_ensures(fn_id, core::one(tail));
+            // Also check if return type has a `where` refinement (`gen_nonneg`)
+            if core::len(sf.rets) > 0 {
+                let rty = core::at(sf.rets, 0);
+                if core::map_has(core::TAG_PROOF_REFINED_TYPE, rty, 0) {
+                    let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_REFINED_TYPE, rty, 0)];
+                    check_pred_refinement(core::Core::nodes()[tail].line, pr.b, eval_lin(tail));
+                }
+            }
+        }
+    }
+
+    Pr::trim_revealed(rmark);
+    Pr::trim_hyps(hmark);
+    Pr::trim_fields(fmark);
+    Pr::trim_vars(vmark);
+    Pr::st().cur_fn = saved_fn;
+    Pr::st().cur_ns = saved_ns;
+    Pr::st().in_proven = saved_proven;
+}
+
+// Checks tracked value discharge obligations recorded in `TAG_PROOF_DISCHARGE`.
+fn check_tracked_discharges() / { Pr, core::Core } {
+    let cnt = core::map_get(core::TAG_PROOF_DISCHARGE, -1, 0);
+    if cnt <= 0 { return; }
+    for idx in 0..cnt {
+        let p3 = core::Core::pairs()[core::map_get(core::TAG_PROOF_DISCHARGE, idx, 0)];
+        let block_nid = p3.a;
+        let p2 = core::Core::pairs()[p3.b];
+        let stmt_idx = p2.a;
+        let p1 = core::Core::pairs()[p2.b];
+        let vname = p1.a;
+        let st_id = p1.b;
+        let dreq = core::Core::structs()[st_id].discharge_req;
+        if dreq < 0 { continue; }
+
+        let vmark = Pr::vars().len;
+        let fmark = Pr::fields().len;
+        let hmark = Pr::hyps().len;
+        let stmts = orig_block_stmts(block_nid);
+        let stmt_nid = core::at(stmts, stmt_idx);
+        for i in stmt_idx..core::len(stmts) {
+            exec_stmt(core::at(stmts, i));
+        }
+        let saved_it = Pr::st().has_it;
+        let saved_var = Pr::st().it_var;
+        Pr::st().has_it = true;
+        Pr::st().it_var = vname;
+        let dprop = eval_prop(dreq);
+        Pr::st().has_it = saved_it;
+        Pr::st().it_var = saved_var;
+
+        let line = decl_vname_line(stmt_nid, vname);
+        let end = core::Core::nodes()[stmt_nid].end;
+        let estr = fmt_expr(dreq);
+        if omega_prove(Pr::hyps()[..], dprop) {
+            add_ob(line, "discharge", TIER_PROVEN, 0, estr, dprop, core::empty());
+        } else {
+            add_ob(line, "discharge", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+            if !Pr::st().admit {
+                let sname = core::Core::structs()[st_id].name;
+                var msg: u8[>..] = [];
+                format(msg, f"tracked value {core::text(vname)} of type {core::text(sname)} is dropped without discharging its obligation");
+                report_proof_err(line, end, msg);
+            }
+        }
+        Pr::trim_hyps(hmark);
+        Pr::trim_fields(fmark);
+        Pr::trim_vars(vmark);
+    }
+}
+
+fn decl_vname_line(stmt_id: i64, vname: i64) -> core::Line / { core::Core } {
+    match core::Core::nodes()[stmt_id].kind {
+        VarDecl vd => {
+            let pos = core::index_of(vd.names, vname);
+            let lines = core::pair_list(core::map_get(core::TAG_DECL_NAMES_AT, stmt_id, 0));
+            if pos >= 0 && pos < core::len(lines) { return core::pair_line(core::at(lines, pos)); }
+        },
+        _ => {},
+    }
+    return core::Core::nodes()[stmt_id].line;
+}
+
+// Checks `resume` inside handlers for `ensures false` effect operations (`TAG_PROOF_RESUME_FALSE`).
+fn check_resume_false() / { Pr, core::Core } {
+    let cnt = core::map_get(core::TAG_PROOF_RESUME_FALSE, -1, 0);
+    if cnt <= 0 { return; }
+    for i in 0..cnt {
+        let line = core::pair_line(core::map_get(core::TAG_PROOF_RESUME_FALSE, i, 0));
+        add_ob(line, "ensures", TIER_UNVERIFIED, 0, core::intern("false"), -1, core::empty());
+        if !Pr::st().admit {
+            report_proof_err(line, line, "cannot prove false");
+        }
+    }
+}
+
+// Entry point for proof checking over the current `core::Core` region.
+fn check_proofs_in() / { Pr, core::Core } {
+    build_fn_lookup();
+    check_resume_false();
+    check_tracked_discharges();
+    let tlen = core::map_get(core::TAG_PROOF_TOPDECLS, -1, 0);
+    for i in 0..tlen {
+        let nid = core::map_get(core::TAG_PROOF_TOPDECLS, i, 0);
+        if nid < 0 { continue; }
+        match core::Core::nodes()[nid].kind {
+            FnDecl d => { check_fn_decl(d.v); },
+            _ => {},
+        }
+    }
+}

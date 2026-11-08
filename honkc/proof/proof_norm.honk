@@ -1,0 +1,576 @@
+// Term normalization and unfolding of `spec fn` and pure functions (`proofs` §4.1, §4.2).
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import .proof_state;
+import .proof_omega;
+import .proof_env;
+
+// Evaluates a pure function call or StructLit into a symbolic struct, binding its
+// fields onto `target_var`. Returns the StructId if `nid` produces a struct, else -1.
+fn eval_struct_expr(nid0: i64, target_var: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return -1; }
+    match core::Core::nodes()[nid].kind {
+        StructLit s => {
+            let st_id = type_struct_id(s.ty);
+            let inits = orig_lit_inits(nid);
+            for i in 0..core::len(inits) {
+                let fi = core::Core::inits()[core::at(inits, i)];
+                let flin = eval_lin(fi.val);
+                if Pr::lins()[flin].known {
+                    set_env_field_lin(target_var, fi.name, flin);
+                }
+                let fprop = eval_prop(fi.val);
+                set_env_field_prop(target_var, fi.name, fprop);
+            }
+            return st_id;
+        },
+        Ident x => {
+            let vidx = find_env_var(x.name);
+            if vidx >= 0 && Pr::vars()[vidx].st_id >= 0 {
+                let st_id = Pr::vars()[vidx].st_id;
+                copy_struct_fields(x.name, target_var);
+                return st_id;
+            }
+            return -1;
+        },
+        Block b => {
+            let tail = orig_block_tail(nid);
+            if tail >= 0 { return eval_struct_expr(tail, target_var); }
+            return -1;
+        },
+        Call c => {
+            var cname = 0;
+            var cns = Pr::st().cur_ns;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { cname = id.name; if id.ns != 0 { cns = id.ns; } },
+                _ => { return -1; },
+            }
+            let fn_id = find_fn_with_body(cns, cname);
+            if fn_id < 0 { return -1; }
+            let body = orig_fn_body(fn_id);
+            if body < 0 { return -1; }
+            return eval_call_struct(fn_id, c.args, target_var);
+        },
+        _ => { return -1; },
+    }
+}
+
+fn make_tmp_var(prefix: const u8[:], a: i64, b: i64) -> i64 / { core::Core } {
+    var tmp_s: u8[>..] = [];
+    format(tmp_s, f"{prefix}_{a}_{b}");
+    return core::intern(tmp_s);
+}
+
+fn make_old_name(name: i64) -> i64 / { core::Core } {
+    var old_s: u8[>..] = [];
+    format(old_s, f"old_{core::text(name)}");
+    return core::intern(old_s);
+}
+
+// Symbolically executes a small function `fn_id` called with `args` that returns a struct,
+// binding the resulting struct fields onto `target_var`.
+fn eval_call_struct(fn_id: i64, args: core::List, target_var: i64) -> i64 / { Pr, core::Core } {
+    if Pr::st().call_depth >= 4 { return -1; }
+    Pr::st().call_depth++;
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    let params = core::Core::functions()[fn_id].params;
+    let nparams = core::len(params);
+    let nargs = core::len(args);
+    let n = if nparams < nargs { nparams } else { nargs };
+    var p_lins: i64[16] = [0; 16];
+    var p_props: i64[16] = [0; 16];
+    var p_vars: i64[16] = [0; 16];
+    let lim = if n < 16 { n } else { 16 };
+    for i in 0..lim {
+        let a = unwrap_expr(core::at(args, i));
+        p_lins[i] = eval_lin(a);
+        p_props[i] = eval_prop(a);
+        var av = 0;
+        match core::Core::nodes()[a].kind {
+            Ident id => { av = id.name; },
+            _ => {
+                av = make_tmp_var("__arg", fn_id, i);
+                let st = eval_struct_expr(a, av);
+                if st >= 0 { set_env_var_struct(av, st); }
+            },
+        }
+        p_vars[i] = av;
+    }
+    for i in 0..lim {
+        let p = core::Core::params()[core::at(params, i)];
+        let st_id = type_struct_id(p.ty);
+        Pr::vars().push(EnvVar {
+            name: p.name, lin: p_lins[i], prop: p_props[i],
+            st_id: st_id, len_lin: -1, entry_lin: p_lins[i],
+        });
+        if st_id >= 0 && p_vars[i] != 0 {
+            copy_struct_fields(p_vars[i], p.name);
+        }
+    }
+    var ret_st = -1;
+    let body = orig_fn_body(fn_id);
+    let stmts = orig_block_stmts(body);
+    let tail = orig_block_tail(body);
+    let ret_var = make_tmp_var("__ret", fn_id, 0);
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            Assign a => {
+                match core::Core::nodes()[a.lhs].kind {
+                    Dot d => {
+                        match core::Core::nodes()[d.obj].kind {
+                            Ident obj_id => {
+                                set_env_field_lin(obj_id.name, d.name, eval_lin(a.rhs));
+                                set_env_field_prop(obj_id.name, d.name, eval_prop(a.rhs));
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            Return r => {
+                if core::len(r.vals) > 0 {
+                    ret_st = eval_struct_expr(core::at(r.vals, 0), ret_var);
+                }
+            },
+            _ => {},
+        }
+    }
+    if ret_st < 0 && tail >= 0 {
+        ret_st = eval_struct_expr(tail, ret_var);
+    }
+    copy_ret_fields_and_trim(ret_var, target_var, vmark, fmark);
+    Pr::st().call_depth--;
+    return ret_st;
+}
+
+fn copy_ret_fields_and_trim(ret_var: i64, target_var: i64, vmark: i64, fmark: i64) / { Pr } {
+    var saved_fnames: i64[>..] = [];
+    var saved_flins: i64[>..] = [];
+    var saved_fprops: i64[>..] = [];
+    for i in fmark..Pr::fields().len {
+        let f = Pr::fields()[i];
+        if f.var_name == ret_var {
+            saved_fnames.push(f.field_name);
+            saved_flins.push(f.lin);
+            saved_fprops.push(f.prop);
+        }
+    }
+    Pr::trim_vars(vmark);
+    Pr::trim_fields(fmark);
+    for i in 0..saved_fnames.len {
+        set_env_field_lin(target_var, saved_fnames[i], saved_flins[i]);
+        set_env_field_prop(target_var, saved_fnames[i], saved_fprops[i]);
+    }
+}
+
+// Evaluates a pure scalar function call `fn_id(args)` to a `SymLin`.
+fn eval_call_lin(fn_id: i64, cname: i64, args: core::List) -> i64 / { Pr, core::Core } {
+    let sf = core::Core::functions()[fn_id];
+    let body = orig_fn_body(fn_id);
+    // If spec fn is recursive and not revealed, treat as uninterpreted atom
+    if sf.is_spec && !is_spec_revealed(sf.name, sf.qname) && core::len(orig_fn_contracts(fn_id)) > 0 {
+        var a0 = -1;
+        if core::len(args) > 0 { a0 = eval_lin(core::at(args, 0)); }
+        return call_atom_lin(sf.name, a0);
+    }
+    if body < 0 {
+        var a0 = -1;
+        if core::len(args) > 0 { a0 = eval_lin(core::at(args, 0)); }
+        return call_atom_lin(sf.name, a0);
+    }
+    // Check if single-argument call on revealed recursive spec fn (`tri(n)`)
+    if sf.is_spec && is_spec_revealed(sf.name, sf.qname) && core::len(args) == 1 {
+        let arg_lin = eval_lin(core::at(args, 0));
+        let le0 = prop_rel(REL_LE, arg_lin, lin_const(0));
+        if omega_prove(Pr::hyps()[..], le0) {
+            return lin_const(0);
+        }
+        let gt0 = prop_rel(REL_GT, arg_lin, lin_const(0));
+        let sub1 = lin_sub(arg_lin, lin_const(1));
+        let rec = call_atom_lin(sf.name, sub1);
+        let step_lin = lin_add(arg_lin, rec);
+        if omega_prove(Pr::hyps()[..], gt0) {
+            return step_lin;
+        }
+        // Neither `arg <= 0` nor `arg > 0` is unconditional: create `call_atom_lin(sf.name, arg_lin)`
+        // and add defining equation `(arg <= 0 && f(arg) == 0) || (arg > 0 && f(arg) == arg + f(arg - 1))`
+        let cur_call = call_atom_lin(sf.name, arg_lin);
+        let b0 = prop_and(le0, prop_rel(REL_EQ, cur_call, lin_const(0)));
+        let b1 = prop_and(gt0, prop_rel(REL_EQ, cur_call, step_lin));
+        Pr::hyps().push(prop_or(b0, b1));
+        return cur_call;
+    }
+    if Pr::st().call_depth >= 4 {
+        return lin_unknown();
+    }
+    Pr::st().call_depth++;
+    let params = sf.params;
+    let nparams = core::len(params);
+    let nargs = core::len(args);
+    let n = if nparams < nargs { nparams } else { nargs };
+    let lim = if n < 16 { n } else { 16 };
+    var p_lins: i64[16] = [0; 16];
+    var p_vars: i64[16] = [0; 16];
+    for i in 0..lim {
+        let a = unwrap_expr(core::at(args, i));
+        p_lins[i] = eval_lin(a);
+        var av = 0;
+        match core::Core::nodes()[a].kind {
+            Ident id => { av = id.name; },
+            _ => {
+                av = make_tmp_var("__carg", fn_id, i);
+                let st = eval_struct_expr(a, av);
+                if st >= 0 { set_env_var_struct(av, st); }
+            },
+        }
+        p_vars[i] = av;
+    }
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    for i in 0..lim {
+        let p = core::Core::params()[core::at(params, i)];
+        let st_id = type_struct_id(p.ty);
+        Pr::vars().push(EnvVar {
+            name: p.name, lin: p_lins[i], prop: -1,
+            st_id: st_id, len_lin: -1, entry_lin: p_lins[i],
+        });
+        if st_id >= 0 && p_vars[i] != 0 {
+            copy_struct_fields(p_vars[i], p.name);
+        }
+    }
+    var res = lin_unknown();
+    let stmts = orig_block_stmts(body);
+    let tail = orig_block_tail(body);
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            IfExpr ie => {
+                let cprop = eval_prop(ie.cond);
+                if omega_prove(Pr::hyps()[..], cprop) {
+                    res = eval_block_return_lin(ie.then_b);
+                    break;
+                }
+                let ncprop = prop_not(cprop);
+                if omega_prove(Pr::hyps()[..], ncprop) {
+                    if ie.else_b >= 0 {
+                        res = eval_block_return_lin(ie.else_b);
+                        break;
+                    }
+                }
+            },
+            Return r => {
+                if core::len(r.vals) > 0 {
+                    res = eval_lin(core::at(r.vals, 0));
+                    break;
+                }
+            },
+            _ => {},
+        }
+    }
+    if !Pr::lins()[res].known && tail >= 0 {
+        res = eval_lin(tail);
+    }
+    Pr::trim_vars(vmark);
+    Pr::trim_fields(fmark);
+    Pr::st().call_depth--;
+    return res;
+}
+
+fn eval_block_return_lin(nid: i64) -> i64 / { Pr, core::Core } {
+    let stmts = orig_block_stmts(nid);
+    for i in 0..core::len(stmts) {
+        match core::Core::nodes()[core::at(stmts, i)].kind {
+            Return r => {
+                if core::len(r.vals) > 0 { return eval_lin(core::at(r.vals, 0)); }
+            },
+            _ => {},
+        }
+    }
+    let tail = orig_block_tail(nid);
+    if tail >= 0 { return eval_lin(tail); }
+    return lin_unknown();
+}
+
+// Finds or creates an uninterpreted call atom `fname(arg_lin)`.
+fn call_atom_lin(fname: i64, arg_lin: i64) -> i64 / { Pr, core::Core } {
+    for i in 0..Pr::atoms().len {
+        let a = Pr::atoms()[i];
+        if a.kind == ATOM_CALL && a.name == fname && lin_eq(a.base, arg_lin) {
+            return lin_atom(i);
+        }
+    }
+    Pr::atoms().push(SymAtom { kind: ATOM_CALL, name: fname, base: arg_lin, arg2: -1 });
+    return lin_atom(Pr::atoms().len - 1);
+}
+
+// Evaluates an AST expression node `nid0` into a linear combination `SymLin`.
+fn eval_lin(nid0: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return lin_unknown(); }
+    match core::Core::nodes()[nid].kind {
+        IntLit x => { return lin_const(x.val); },
+        BoolLit x => { return lin_const(if x.v { 1 } else { 0 }); },
+        Ident x => {
+            if x.name == core::intern("result") && Pr::st().has_result {
+                return Pr::st().result_lin;
+            }
+            if x.name == core::intern("it") && Pr::st().has_it {
+                return Pr::st().it_lin;
+            }
+            let idx = find_env_var(x.name);
+            if idx >= 0 && Pr::vars()[idx].lin >= 0 {
+                return Pr::vars()[idx].lin;
+            }
+            let a = intern_atom(ATOM_VAR, x.name, -1, -1);
+            return lin_atom(a);
+        },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                return lin_neg(eval_lin(u.expr));
+            }
+            if u.op == core::TType.Plus {
+                return eval_lin(u.expr);
+            }
+            return lin_unknown();
+        },
+        Binary b => {
+            let l = eval_lin(b.lhs);
+            let r = eval_lin(b.rhs);
+            if b.op == core::TType.Plus { return lin_add(l, r); }
+            if b.op == core::TType.Minus { return lin_sub(l, r); }
+            if b.op == core::TType.Mul { return lin_mul(l, r); }
+            if b.op == core::TType.Div { return lin_div(l, r); }
+            if b.op == core::TType.Mod { return lin_mod(l, r); }
+            return lin_unknown();
+        },
+        AsCast c => {
+            return eval_lin(c.expr);
+        },
+        Dot d => {
+            let obj = unwrap_expr(d.obj);
+            if d.name == core::intern("len") {
+                return eval_slice_len(obj);
+            }
+            match core::Core::nodes()[obj].kind {
+                Ident id => {
+                    if id.name == core::intern("it") && Pr::st().has_it && Pr::st().it_var != 0 {
+                        return get_field_lin(Pr::st().it_var, d.name);
+                    }
+                    if id.name == core::intern("result") && Pr::st().has_result && Pr::st().result_var != 0 {
+                        return get_field_lin(Pr::st().result_var, d.name);
+                    }
+                    return get_field_lin(id.name, d.name);
+                },
+                Call c => {
+                    let tv = make_tmp_var("__dot_call", nid, 0);
+                    let st = eval_struct_expr(obj, tv);
+                    if st >= 0 { return get_field_lin(tv, d.name); }
+                },
+                _ => {},
+            }
+            return lin_unknown();
+        },
+        Call c => {
+            var cname = 0;
+            var cns = Pr::st().cur_ns;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { cname = id.name; if id.ns != 0 { cns = id.ns; } },
+                _ => {},
+            }
+            if cname == core::intern("old") && core::len(c.args) == 1 {
+                let a0 = unwrap_expr(core::at(c.args, 0));
+                match core::Core::nodes()[a0].kind {
+                    Ident id => {
+                        let idx = find_env_var(id.name);
+                        if idx >= 0 && Pr::vars()[idx].entry_lin >= 0 {
+                            return Pr::vars()[idx].entry_lin;
+                        }
+                        let a = intern_atom(ATOM_VAR, make_old_name(id.name), -1, -1);
+                        return lin_atom(a);
+                    },
+                    Dot d => {
+                        if d.name == core::intern("len") {
+                            let obj = unwrap_expr(d.obj);
+                            match core::Core::nodes()[obj].kind {
+                                Dot d2 => {
+                                    let obj2 = unwrap_expr(d2.obj);
+                                    match core::Core::nodes()[obj2].kind {
+                                        Ident id2 => {
+                                            return get_field_entry_len_lin(id2.name, d2.name);
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                Ident id => {
+                                    let idx = find_env_var(id.name);
+                                    if idx >= 0 && Pr::vars()[idx].len_lin >= 0 {
+                                        return Pr::vars()[idx].len_lin;
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if cname != 0 {
+                let fn_id = find_fn_with_body(cns, cname);
+                if fn_id >= 0 {
+                    return eval_call_lin(fn_id, cname, c.args);
+                }
+            }
+            return lin_unknown();
+        },
+        IfExpr ie => {
+            let tlin = eval_block_return_lin(ie.then_b);
+            if ie.else_b >= 0 {
+                let elin = eval_block_return_lin(ie.else_b);
+                if lin_eq(tlin, elin) { return tlin; }
+                let cprop = eval_prop(ie.cond);
+                if omega_prove(Pr::hyps()[..], cprop) { return tlin; }
+                if omega_prove(Pr::hyps()[..], prop_not(cprop)) { return elin; }
+            }
+            return lin_unknown();
+        },
+        Block b => {
+            let tail = orig_block_tail(nid);
+            if tail >= 0 { return eval_lin(tail); }
+            return lin_unknown();
+        },
+        _ => { return lin_unknown(); },
+    }
+}
+
+// Evaluates the symbolic length of an array/slice expression `obj`.
+fn eval_slice_len(obj: i64) -> i64 / { Pr, core::Core } {
+    match core::Core::nodes()[obj].kind {
+        Ident id => {
+            let idx = find_env_var(id.name);
+            if idx >= 0 && Pr::vars()[idx].len_lin >= 0 {
+                return Pr::vars()[idx].len_lin;
+            }
+            let a = intern_atom(ATOM_LEN, id.name, -1, -1);
+            return lin_atom(a);
+        },
+        Dot d => {
+            let base = unwrap_expr(d.obj);
+            match core::Core::nodes()[base].kind {
+                Ident id => {
+                    return get_field_len_lin(id.name, d.name);
+                },
+                _ => {},
+            }
+            return lin_unknown();
+        },
+        SliceExpr s => {
+            let lo = if s.lo >= 0 { eval_lin(s.lo) } else { lin_const(0) };
+            let hi = if s.hi >= 0 { eval_lin(s.hi) } else { eval_slice_len(unwrap_expr(s.obj)) };
+            return lin_sub(hi, lo);
+        },
+        ArrayLit a => {
+            if a.fill_count >= 0 { return eval_lin(a.fill_count); }
+            return lin_const(core::len(a.elems));
+        },
+        _ => { return lin_unknown(); },
+    }
+}
+
+// Evaluates a boolean AST expression `nid0` into a `VcProp` id.
+fn eval_prop(nid0: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return prop_bool(false); }
+    match core::Core::nodes()[nid].kind {
+        BoolLit b => { return prop_bool(b.v); },
+        Ident x => {
+            if x.name == core::intern("result") && Pr::st().has_result && Pr::st().result_prop >= 0 {
+                return Pr::st().result_prop;
+            }
+            let idx = find_env_var(x.name);
+            if idx >= 0 && Pr::vars()[idx].prop >= 0 {
+                return Pr::vars()[idx].prop;
+            }
+            let l = eval_lin(nid);
+            return prop_rel(REL_NE, l, lin_const(0));
+        },
+        Unary u => {
+            if u.op == core::TType.Not {
+                return prop_not(eval_prop(u.expr));
+            }
+            return prop_bool(false);
+        },
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                return prop_and(eval_prop(b.lhs), eval_prop(b.rhs));
+            }
+            if b.op == core::TType.OrOr {
+                return prop_or(eval_prop(b.lhs), eval_prop(b.rhs));
+            }
+            let l = eval_lin(b.lhs);
+            let r = eval_lin(b.rhs);
+            if b.op == core::TType.Eq { return prop_rel(REL_EQ, l, r); }
+            if b.op == core::TType.Neq { return prop_rel(REL_NE, l, r); }
+            if b.op == core::TType.Lt { return prop_rel(REL_LT, l, r); }
+            if b.op == core::TType.LtEq { return prop_rel(REL_LE, l, r); }
+            if b.op == core::TType.Gt { return prop_rel(REL_GT, l, r); }
+            if b.op == core::TType.GtEq { return prop_rel(REL_GE, l, r); }
+            return prop_bool(false);
+        },
+        Dot d => {
+            let obj = unwrap_expr(d.obj);
+            match core::Core::nodes()[obj].kind {
+                Ident id => {
+                    if id.name == core::intern("it") && Pr::st().has_it && Pr::st().it_var != 0 {
+                        return get_field_prop(Pr::st().it_var, d.name);
+                    }
+                    return get_field_prop(id.name, d.name);
+                },
+                _ => {},
+            }
+            let l = eval_lin(nid);
+            return prop_rel(REL_NE, l, lin_const(0));
+        },
+        IfExpr ie => {
+            let tp = eval_block_return_prop(ie.then_b);
+            if ie.else_b >= 0 {
+                let ep = eval_block_return_prop(ie.else_b);
+                let cp = eval_prop(ie.cond);
+                // (cp && tp) || (!cp && ep)
+                if Pr::props()[tp].kind == PROP_BOOL && Pr::props()[ep].kind == PROP_BOOL {
+                    if Pr::props()[tp].bval && Pr::props()[ep].bval {
+                        return prop_bool(true);
+                    }
+                }
+                return prop_or(prop_and(cp, tp), prop_and(prop_not(cp), ep));
+            }
+            return tp;
+        },
+        Block b => {
+            let tail = orig_block_tail(nid);
+            if tail >= 0 { return eval_prop(tail); }
+            return prop_bool(true);
+        },
+        _ => {
+            let l = eval_lin(nid);
+            if Pr::lins()[l].known {
+                return prop_rel(REL_NE, l, lin_const(0));
+            }
+            return prop_bool(false);
+        },
+    }
+}
+
+fn eval_block_return_prop(nid: i64) -> i64 / { Pr, core::Core } {
+    let tail = orig_block_tail(nid);
+    if tail >= 0 { return eval_prop(tail); }
+    return prop_bool(false);
+}

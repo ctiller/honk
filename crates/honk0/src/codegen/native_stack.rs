@@ -57,10 +57,7 @@ impl CodeGen<'_> {
     pub fn program_budget(&self, sp: FnSpecId) -> Option<i64> {
         let sf = self.ast.fnspecs[sp].sf;
         let node = (*self.ast.surface.programs.get(&sf)?)?;
-        let sf = &self.ast.functions[sf];
-        (!(sf.name == "main" && sf.ns.is_empty()))
-            .then(|| budget_value(self.ast, node))
-            .flatten()
+        budget_value(self.ast, node)
     }
 
     /// The C function `name`, a program with a budget, as a wrapper running

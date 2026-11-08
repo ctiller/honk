@@ -622,11 +622,25 @@ impl<'a> Bce<'a> {
                         _ => None,
                     };
                     if let Some(val) = lit {
-                        self.shift_var(v, if op == TType::PlusEq { val } else { -val });
+                        if self.shift_var(v, if op == TType::PlusEq { val } else { -val })
+                            && self.mode == Mode::Judge
+                        {
+                            self.ast.nodes[n].nobc = true;
+                        }
                     } else if self.is_unit_step(n, v) {
-                        self.step_write(v);
+                        if self.step_write(v) && self.mode == Mode::Judge {
+                            self.ast.nodes[n].nobc = true;
+                        }
                     } else {
                         let sum_node = (self.next_gen == start_gen).then(|| self.compound_sum(n));
+                        if let Some(sn) = sum_node
+                            && self.mode == Mode::Judge
+                        {
+                            let t = self.term_of(Some(sn));
+                            if self.no_wrap(&t, self.var_storage(v)) {
+                                self.ast.nodes[n].nobc = true;
+                            }
+                        }
                         self.set_write(v, sum_node, false);
                     }
                 } else {
@@ -705,7 +719,11 @@ impl<'a> Bce<'a> {
             (&self.ast.nodes[lhs].kind, self.ast.nodes[lhs].vdef)
         {
             if Self::int_base_var(self.ast, Some(v)) {
-                self.shift_var(v, if op == TType::Inc { 1 } else { -1 });
+                if self.shift_var(v, if op == TType::Inc { 1 } else { -1 })
+                    && self.mode == Mode::Judge
+                {
+                    self.ast.nodes[n].nobc = true;
+                }
             } else {
                 self.var_kill_write(v);
             }

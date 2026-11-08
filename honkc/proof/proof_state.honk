@@ -1,0 +1,255 @@
+// The proof pipeline's state (`proof::Pr`): obligations (`Ob`), symbolic
+// linear integer atoms (`SymAtom`) and combinations (`SymLin`), relational
+// verification conditions (`VcRel`, `Vc`), and symbolic environment bindings
+// (`EnvVar`, `EnvField`). Installed once around `pr::check_proofs`.
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+
+// Evidence tiers (proofs §4.4, tools §7.5), ordered:
+// unimplemented < unverified < sorry < fuzz < proven.
+let TIER_UNIMPLEMENTED: i64 = 0;
+let TIER_UNVERIFIED: i64 = 1;
+let TIER_SORRY: i64 = 2;
+let TIER_FUZZ: i64 = 3;
+let TIER_PROVEN: i64 = 4;
+
+fn tier_name(t: i64) -> const u8[:] {
+    if t == TIER_PROVEN { return "proven"; }
+    if t == TIER_FUZZ { return "fuzz"; }
+    if t == TIER_SORRY { return "sorry"; }
+    if t == TIER_UNVERIFIED { return "unverified"; }
+    return "unimplemented";
+}
+
+// One proof obligation in source order (tools §7.5).
+struct Ob {
+    file_idx: i64,
+    line: i64,
+    col: i64,
+    kind: i64,          // sym: "requires", "ensures", "invariant", "decreases", "assert", "calc", "refinement", "discharge", "demand", or property name
+    tier: i64,          // TIER_*
+    sorry_msg: i64,     // sym, 0 if none
+    expr_str: i64,      // sym: formatted expression
+    fn_name: i64,       // sym: enclosing function / proof qname
+    vc_id: i64,         // index in Pr::vcs(), -1 if not TIER_PROVEN or trivial
+    sites: core::List,  // List of Pair ids of call/construction site Lines when unverified
+}
+
+// A symbolic integer atom: a named variable, field access `base.field`,
+// slice/array length `base.len`, `old(x)`, `result`, `it`, or uninterpreted
+// function application `fn_name(arg0, ...)`.
+let ATOM_VAR: i64 = 0;
+let ATOM_FIELD: i64 = 1;
+let ATOM_LEN: i64 = 2;
+let ATOM_CALL: i64 = 3;
+let ATOM_DIV: i64 = 4;
+let ATOM_MOD: i64 = 5;
+
+struct SymAtom {
+    kind: i64,          // ATOM_*
+    name: i64,          // sym (variable name, field name, or callee name)
+    base: i64,          // sym or sub-atom/lin id (-1 if none)
+    arg2: i64,          // divisor constant for ATOM_DIV/ATOM_MOD, or arg lin id for ATOM_CALL
+}
+
+// One term `coeff * atom_id` in a linear combination.
+struct LinTerm {
+    atom: i64,          // index in Pr::atoms()
+    coeff: i64,
+}
+
+// A linear integer expression: `c0 + sum(terms[i].coeff * terms[i].atom)`.
+// `known == false` means the expression could not be lowered to linear arithmetic.
+struct SymLin {
+    known: bool,
+    c0: i64,
+    terms: core::List,  // List of indices in Pr::terms()
+}
+
+// Relational operator in a verification condition:
+// 0: ==, 1: !=, 2: <, 3: <=, 4: >, 5: >=
+let REL_EQ: i64 = 0;
+let REL_NE: i64 = 1;
+let REL_LT: i64 = 2;
+let REL_LE: i64 = 3;
+let REL_GT: i64 = 4;
+let REL_GE: i64 = 5;
+
+// An atomic relation `lhs op rhs` between two linear expressions (or a
+// conjunction/disjunction of relations).
+let PROP_REL: i64 = 0;
+let PROP_BOOL: i64 = 1;
+let PROP_AND: i64 = 2;
+let PROP_OR: i64 = 3;
+let PROP_NOT: i64 = 4;
+
+struct VcProp {
+    kind: i64,          // PROP_*
+    op: i64,            // REL_* for PROP_REL
+    lhs: i64,           // SymLin id (for PROP_REL) or sub-VcProp id (for PROP_AND/OR/NOT)
+    rhs: i64,           // SymLin id (for PROP_REL) or sub-VcProp id (for PROP_AND/OR)
+    bval: bool,         // for PROP_BOOL
+}
+
+// A self-contained verification condition for a `proven` obligation:
+// `hyps` (List of VcProp ids) |- `goal` (VcProp id).
+struct Vc {
+    ob_idx: i64,
+    hyps: core::List,   // List of VcProp ids
+    goal: i64,          // VcProp id
+}
+
+// Symbolic environment binding for a local variable or parameter.
+struct EnvVar {
+    name: i64,          // sym
+    lin: i64,           // SymLin id (-1 if none)
+    prop: i64,          // VcProp id if boolean variable (-1 if none)
+    st_id: i64,         // StructId if struct value (-1 if none)
+    len_lin: i64,       // SymLin id for array/slice length (-1 if none)
+    entry_lin: i64,     // SymLin id at function entry for `old(x)` (-1 if none)
+}
+
+// Symbolic struct field binding `(var_name, field_name) -> (lin, prop)`.
+struct EnvField {
+    var_name: i64,      // sym
+    field_name: i64,    // sym
+    lin: i64,           // SymLin id (-1 if none)
+    prop: i64,          // VcProp id (-1 if none)
+    len_lin: i64,       // SymLin id for array/slice field length (-1 if none)
+    entry_len_lin: i64, // SymLin id at function entry for `old(a.field.len)` (-1 if none)
+}
+
+struct PScalars {
+    admit: bool,
+    cur_fn: i64,        // current FnId (-1 if none)
+    cur_ns: i64,        // current namespace sym
+    in_proven: bool,    // whether current fn/file has verified(proven)
+    has_result: bool,
+    result_lin: i64,    // SymLin id for `result`
+    result_prop: i64,   // VcProp id for boolean `result`
+    result_var: i64,    // sym of struct variable bound to `result` (0 if none)
+    has_it: bool,
+    it_lin: i64,        // SymLin id for `it`
+    it_var: i64,        // sym of struct variable bound to `it` (0 if none)
+    call_depth: i64,    // recursion guard for eval_call_lin / eval_call_struct
+}
+
+root struct State {
+    obs: Ob[>..] = [],
+    atoms: SymAtom[>..] = [],
+    terms: LinTerm[>..] = [],
+    lins: SymLin[>..] = [],
+    props: VcProp[>..] = [],
+    vcs: Vc[>..] = [],
+    vars: EnvVar[>..<] = [],
+    fields: EnvField[>..<] = [],
+    hyps: i64[>..<] = [],           // active hypothesis VcProp ids
+    revealed: i64[>..<] = [],       // revealed spec fn name syms
+}
+
+capability Pr {
+    fn obs() -> append Ob[>..]&;
+    fn atoms() -> append SymAtom[>..]&;
+    fn terms() -> append LinTerm[>..]&;
+    fn lins() -> append SymLin[>..]&;
+    fn props() -> append VcProp[>..]&;
+    fn vcs() -> append Vc[>..]&;
+    fn vars() -> append EnvVar[>..<]&;
+    fn trim_vars(n: i64) excl(vars);
+    fn fields() -> append EnvField[>..<]&;
+    fn trim_fields(n: i64) excl(fields);
+    fn hyps() -> append i64[>..<]&;
+    fn trim_hyps(n: i64) excl(hyps);
+    fn revealed() -> append i64[>..<]&;
+    fn trim_revealed(n: i64) excl(revealed);
+    fn st() -> PScalars&;
+}
+
+handler Own(var s: State, var sc: PScalars) for Pr {
+    fn obs() { s.obs }
+    fn atoms() { s.atoms }
+    fn terms() { s.terms }
+    fn lins() { s.lins }
+    fn props() { s.props }
+    fn vcs() { s.vcs }
+    fn vars() { s.vars }
+    fn trim_vars(n: i64) { s.vars.resize(n); }
+    fn fields() { s.fields }
+    fn trim_fields(n: i64) { s.fields.resize(n); }
+    fn hyps() { s.hyps }
+    fn trim_hyps(n: i64) { s.hyps.resize(n); }
+    fn revealed() { s.revealed }
+    fn trim_revealed(n: i64) { s.revealed.resize(n); }
+    fn st() { sc }
+}
+
+fn pscalars_new(admit: bool) -> PScalars {
+    return PScalars {
+        admit: admit, cur_fn: -1, cur_ns: 0, in_proven: false,
+        has_result: false, result_lin: -1, result_prop: -1, result_var: 0,
+        has_it: false, it_lin: -1, it_var: 0, call_depth: 0,
+    };
+}
+
+// Interns a SymAtom in Pr::atoms().
+fn intern_atom(kind: i64, name: i64, base: i64, arg2: i64) -> i64 / { Pr } {
+    for i in 0..Pr::atoms().len {
+        let a = Pr::atoms()[i];
+        if a.kind == kind && a.name == name && a.base == base && a.arg2 == arg2 {
+            return i;
+        }
+    }
+    Pr::atoms().push(SymAtom { kind: kind, name: name, base: base, arg2: arg2 });
+    return Pr::atoms().len - 1;
+}
+
+fn new_term(atom: i64, coeff: i64) -> i64 / { Pr } {
+    Pr::terms().push(LinTerm { atom: atom, coeff: coeff });
+    return Pr::terms().len - 1;
+}
+
+fn lin_unknown() -> i64 / { Pr } {
+    Pr::lins().push(SymLin { known: false, c0: 0, terms: core::empty() });
+    return Pr::lins().len - 1;
+}
+
+fn lin_const(c: i64) -> i64 / { Pr } {
+    Pr::lins().push(SymLin { known: true, c0: c, terms: core::empty() });
+    return Pr::lins().len - 1;
+}
+
+fn lin_atom(atom: i64) -> i64 / { Pr, core::Core } {
+    let tid = new_term(atom, 1);
+    Pr::lins().push(SymLin { known: true, c0: 0, terms: core::one(tid) });
+    return Pr::lins().len - 1;
+}
+
+fn prop_bool(v: bool) -> i64 / { Pr } {
+    Pr::props().push(VcProp { kind: PROP_BOOL, op: 0, lhs: -1, rhs: -1, bval: v });
+    return Pr::props().len - 1;
+}
+
+fn prop_rel(op: i64, lhs: i64, rhs: i64) -> i64 / { Pr } {
+    Pr::props().push(VcProp { kind: PROP_REL, op: op, lhs: lhs, rhs: rhs, bval: false });
+    return Pr::props().len - 1;
+}
+
+fn prop_and(a: i64, b: i64) -> i64 / { Pr } {
+    Pr::props().push(VcProp { kind: PROP_AND, op: 0, lhs: a, rhs: b, bval: false });
+    return Pr::props().len - 1;
+}
+
+fn prop_or(a: i64, b: i64) -> i64 / { Pr } {
+    Pr::props().push(VcProp { kind: PROP_OR, op: 0, lhs: a, rhs: b, bval: false });
+    return Pr::props().len - 1;
+}
+
+fn prop_not(a: i64) -> i64 / { Pr } {
+    Pr::props().push(VcProp { kind: PROP_NOT, op: 0, lhs: a, rhs: -1, bval: false });
+    return Pr::props().len - 1;
+}

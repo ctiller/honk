@@ -219,8 +219,11 @@ impl<'a> CodeGen<'a> {
                     |c| {
                         let si = c.cscopes.len() - 1;
                         let brklbl = c.cscopes[si].brklbl.clone();
+                        let len0 = c.body.len();
                         c.gen_branch(cond, false, brklbl, -1);
-                        c.cscopes[si].usedbrk = true;
+                        if c.body.len() > len0 {
+                            c.cscopes[si].usedbrk = true;
+                        }
                     },
                     body,
                     d,
@@ -522,11 +525,12 @@ impl<'a> CodeGen<'a> {
                 }
                 let r = self.gen_x(rhs);
                 let (old_ref, r_paren) = (&old, format!("({r})"));
+                let nobc = self.ast.nodes[n].nobc;
                 let x = if let Some(dv) = self.as_division(n) {
-                    let raw = self.arith_x(op, t, (old_ref, &r), ln, false, (old_ref, &r_paren));
+                    let raw = self.arith_x(op, t, (old_ref, &r), ln, nobc, (old_ref, &r_paren));
                     self.fixed_div_x(&dv, old_ref, |_| raw.clone(), ln)
                 } else {
-                    self.arith_x(op, t, (old_ref, &r), ln, false, (old_ref, &r_paren))
+                    self.arith_x(op, t, (old_ref, &r), ln, nobc, (old_ref, &r_paren))
                 };
                 self.l(format!("{} = {x};", lv.s));
                 return;
@@ -601,7 +605,7 @@ impl<'a> CodeGen<'a> {
                 lv.t.unwrap(),
                 (&lv.s, "1"),
                 self.ast.nodes[n].line,
-                false,
+                self.ast.nodes[n].nobc,
                 ("", ""),
             );
             self.l(format!("{} = {x};", lv.s));

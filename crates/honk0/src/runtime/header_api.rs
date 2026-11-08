@@ -31,36 +31,36 @@ GS_DIVOPS_S(i32, int32_t, INT32_MIN, INT32_MAX)
 /* Signed narrow types (8/16/32 bits): 64-bit signed math covers every
    intermediate result. */
 #define GS_INTOPS_S(SFX, T, MIN, MAX, BITS) \
-static GS_UNUSED T gs_add_##SFX(T a, T b, const char *file, int line) { \
+static GS_INLINE GS_UNUSED T gs_add_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a + (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "+", b, #SFX, file, line); \
     return (T)r; } \
-static GS_UNUSED T gs_sub_##SFX(T a, T b, const char *file, int line) { \
+static GS_INLINE GS_UNUSED T gs_sub_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a - (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "-", b, #SFX, file, line); \
     return (T)r; } \
-static GS_UNUSED T gs_mul_##SFX(T a, T b, const char *file, int line) { \
+static GS_INLINE GS_UNUSED T gs_mul_##SFX(T a, T b, const char *file, int line) { \
     int64_t r = (int64_t)a * (int64_t)b; \
     if (r < MIN || r > MAX) gs_ovf(a, "*", b, #SFX, file, line); \
     return (T)r; } \
-static GS_UNUSED T gs_neg_##SFX(T a, const char *file, int line) { \
+static GS_INLINE GS_UNUSED T gs_neg_##SFX(T a, const char *file, int line) { \
     int64_t r = -(int64_t)a; \
     if (r < MIN || r > MAX) gs_ovf_neg(a, #SFX, file, line); \
     return (T)r; } \
-static GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
+static GS_INLINE GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a << (n & (BITS - 1))); } \
-static GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
+static GS_INLINE GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
     return (T)((int64_t)a >> (n & (BITS - 1))); }
 
 /* Unsigned types wrap modulo 2^width by definition (§6.2) in every build:
    plain C unsigned arithmetic, truncated back to the width. */
 #define GS_INTOPS_U(SFX, T, MAX, BITS) \
-static GS_UNUSED T gs_add_##SFX(T a, T b) { return (T)(a + b); } \
-static GS_UNUSED T gs_sub_##SFX(T a, T b) { return (T)(a - b); } \
-static GS_UNUSED T gs_mul_##SFX(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); } \
-static GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
+static GS_INLINE GS_UNUSED T gs_add_##SFX(T a, T b) { return (T)(a + b); } \
+static GS_INLINE GS_UNUSED T gs_sub_##SFX(T a, T b) { return (T)(a - b); } \
+static GS_INLINE GS_UNUSED T gs_mul_##SFX(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); } \
+static GS_INLINE GS_UNUSED T gs_shl_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a << (n & (BITS - 1))); } \
-static GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
+static GS_INLINE GS_UNUSED T gs_shr_##SFX(T a, int64_t n) { \
     return (T)((uint64_t)a >> (n & (BITS - 1))); }
 
 GS_INTOPS_S(i8,  int8_t,  -128, 127, 8)
@@ -71,36 +71,36 @@ GS_INTOPS_U(u16, uint16_t, 65535u, 16)
 GS_INTOPS_U(u32, uint32_t, 4294967295u, 32)
 
 /* The 64-bit types detect overflow on the value itself. */
-static GS_UNUSED int64_t gs_add_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_INLINE GS_UNUSED int64_t gs_add_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);
     if (((a ^ r) & (b ^ r)) < 0) gs_ovf(a, "+", b, "i64", file, line);
     return r;
 }
-static GS_UNUSED int64_t gs_sub_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_INLINE GS_UNUSED int64_t gs_sub_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);
     if (((a ^ b) & (a ^ r)) < 0) gs_ovf(a, "-", b, "i64", file, line);
     return r;
 }
-static GS_UNUSED int64_t gs_mul_i64(int64_t a, int64_t b, const char *file, int line) {
+static GS_INLINE GS_UNUSED int64_t gs_mul_i64(int64_t a, int64_t b, const char *file, int line) {
     int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
     if (a && b &&
         ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN) || r / b != a))
         gs_ovf(a, "*", b, "i64", file, line);
     return r;
 }
-static GS_UNUSED int64_t gs_neg_i64(int64_t a, const char *file, int line) {
+static GS_INLINE GS_UNUSED int64_t gs_neg_i64(int64_t a, const char *file, int line) {
     if (a == INT64_MIN) gs_ovf_neg(a, "i64", file, line);
     return (int64_t)(0u - (uint64_t)a);
 }
-static GS_UNUSED int64_t gs_shl_i64(int64_t a, int64_t n) {
+static GS_INLINE GS_UNUSED int64_t gs_shl_i64(int64_t a, int64_t n) {
     return (int64_t)((uint64_t)a << (n & 63));
 }
-static GS_UNUSED int64_t gs_shr_i64(int64_t a, int64_t n) { return a >> (n & 63); }
-static GS_UNUSED uint64_t gs_add_u64(uint64_t a, uint64_t b) { return a + b; }
-static GS_UNUSED uint64_t gs_sub_u64(uint64_t a, uint64_t b) { return a - b; }
-static GS_UNUSED uint64_t gs_mul_u64(uint64_t a, uint64_t b) { return a * b; }
-static GS_UNUSED uint64_t gs_shl_u64(uint64_t a, int64_t n) { return a << (n & 63); }
-static GS_UNUSED uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
+static GS_INLINE GS_UNUSED int64_t gs_shr_i64(int64_t a, int64_t n) { return a >> (n & 63); }
+static GS_INLINE GS_UNUSED uint64_t gs_add_u64(uint64_t a, uint64_t b) { return a + b; }
+static GS_INLINE GS_UNUSED uint64_t gs_sub_u64(uint64_t a, uint64_t b) { return a - b; }
+static GS_INLINE GS_UNUSED uint64_t gs_mul_u64(uint64_t a, uint64_t b) { return a * b; }
+static GS_INLINE GS_UNUSED uint64_t gs_shl_u64(uint64_t a, int64_t n) { return a << (n & 63); }
+static GS_INLINE GS_UNUSED uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
 
 #else  /* GS_DEBUG=0: each operation is the expression the function returned */
 

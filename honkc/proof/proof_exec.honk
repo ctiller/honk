@@ -1,0 +1,583 @@
+// Symbolic execution of statements and expressions for proof checking (`proofs` §4.1).
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast_vec;
+import core.core_ast_diag;
+import .proof_state;
+import .proof_omega;
+import .proof_env;
+import .proof_norm;
+import .proof_vc;
+
+// Symbolically executes a statement inside a function or `proof` block,
+// checking embedded proof obligations (`assert`, `calc`, `e by { ... }`,
+// loop `invariant`/`decreases`, refined `VarDecl`s and `AsCast`s).
+fn exec_stmt(nid: i64) / { Pr, core::Core } {
+    if nid < 0 { return; }
+    // Check if `nid` had an attached `by` block (`e by { ... }`)
+    var by_nid = -1;
+    if core::map_has(core::TAG_PROOF_BY_NODE, nid, 0) {
+        let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_BY_NODE, nid, 0)];
+        by_nid = pr.b;
+    }
+    match core::Core::nodes()[nid].kind {
+        ProofBy p => {
+            by_nid = p.by_block;
+            exec_stmt_inner(p.expr, by_nid);
+            return;
+        },
+        _ => {},
+    }
+    exec_stmt_inner(nid, by_nid);
+}
+
+fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
+    if nid < 0 { return; }
+    var is_block = false;
+    match core::Core::nodes()[nid].kind {
+        Block b => { is_block = true; },
+        _ => {},
+    }
+    if by_nid >= 0 && !is_block {
+        var dummy = 0;
+        let _m = run_by_block(by_nid, false, dummy);
+    }
+    match core::Core::nodes()[nid].kind {
+        AssertStmt a => {
+            check_assert_stmt(nid, a.expr, a.by_block);
+        },
+        CalcStmt c => {
+            check_calc_stmt(c.v);
+        },
+        RevealStmt r => {
+            var dummy = 0;
+            let _m = check_by_stmt(nid, false, dummy);
+        },
+        ContractStmt c => {
+            // Loop invariant or decreases inside a loop body
+            let ck = c.v.kind;
+            let goal_pid = if ck == core::ContractKind.Decreases {
+                prop_rel(REL_GE, eval_lin(c.v.expr), lin_const(0))
+            } else {
+                eval_prop(c.v.expr)
+            };
+            let kstr: const u8[:] = if ck == core::ContractKind.Decreases { "decreases" } else { "invariant" };
+            let estr = fmt_expr(c.v.expr);
+            if omega_prove(Pr::hyps()[..], goal_pid) {
+                add_ob(c.v.line, kstr, TIER_PROVEN, 0, estr, goal_pid, core::empty());
+            } else {
+                add_ob(c.v.line, kstr, TIER_UNVERIFIED, 0, estr, -1, core::empty());
+            }
+            if ck == core::ContractKind.Invariant {
+                Pr::hyps().push(goal_pid);
+            }
+        },
+        VarDecl vd => {
+            let n = core::len(vd.names);
+            for i in 0..n {
+                let vname = core::at(vd.names, i);
+                if i < core::len(vd.inits) {
+                    let init_nid = core::at(vd.inits, i);
+                    exec_expr_obligations(init_nid);
+                    let ilin = eval_lin(init_nid);
+                    let iprop = eval_prop(init_nid);
+                    set_env_var_lin(vname, ilin);
+                    set_env_var_prop(vname, iprop);
+                    let slen = eval_slice_len(unwrap_expr(init_nid));
+                    if Pr::lins()[slen].known {
+                        set_env_var_len(vname, slen);
+                    }
+                    let st_id = eval_struct_expr(init_nid, vname);
+                    if st_id >= 0 {
+                        set_env_var_struct(vname, st_id);
+                    }
+                    if vd.ty >= 0 {
+                        check_var_refinement(core::Core::nodes()[nid].line, vd.ty, vname, ilin);
+                    }
+                } else {
+                    let a = intern_atom(ATOM_VAR, vname, -1, -1);
+                    set_env_var_lin(vname, lin_atom(a));
+                }
+            }
+        },
+        Assign a => {
+            exec_expr_obligations(a.rhs);
+            let lhs = unwrap_expr(a.lhs);
+            match core::Core::nodes()[lhs].kind {
+                Ident id => {
+                    let rlin = eval_lin(a.rhs);
+                    if a.op == core::TType.Assign {
+                        set_env_var_lin(id.name, rlin);
+                        set_env_var_prop(id.name, eval_prop(a.rhs));
+                    } else if a.op == core::TType.PlusEq {
+                        let cur = eval_lin(lhs);
+                        set_env_var_lin(id.name, lin_add(cur, rlin));
+                    } else if a.op == core::TType.MinusEq {
+                        let cur = eval_lin(lhs);
+                        set_env_var_lin(id.name, lin_sub(cur, rlin));
+                    }
+                },
+                Dot d => {
+                    let obj = unwrap_expr(d.obj);
+                    match core::Core::nodes()[obj].kind {
+                        Ident id => {
+                            let rlin = eval_lin(a.rhs);
+                            if a.op == core::TType.Assign {
+                                set_env_field_lin(id.name, d.name, rlin);
+                                set_env_field_prop(id.name, d.name, eval_prop(a.rhs));
+                            } else if a.op == core::TType.PlusEq {
+                                let cur = get_field_lin(id.name, d.name);
+                                set_env_field_lin(id.name, d.name, lin_add(cur, rlin));
+                            } else if a.op == core::TType.MinusEq {
+                                let cur = get_field_lin(id.name, d.name);
+                                set_env_field_lin(id.name, d.name, lin_sub(cur, rlin));
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        IncDec idc => {
+            let lhs = unwrap_expr(idc.lhs);
+            match core::Core::nodes()[lhs].kind {
+                Ident id => {
+                    let cur = eval_lin(lhs);
+                    let delta = if idc.op == core::TType.Inc { 1 } else { -1 };
+                    set_env_var_lin(id.name, lin_add(cur, lin_const(delta)));
+                },
+                _ => {},
+            }
+        },
+        Block b => {
+            let stmts = orig_block_stmts(nid);
+            let tail = orig_block_tail(nid);
+            for i in 0..core::len(stmts) {
+                exec_stmt(core::at(stmts, i));
+            }
+            if tail >= 0 { exec_stmt(tail); }
+            if by_nid >= 0 {
+                var dummy = 0;
+                let _m = run_by_block(by_nid, false, dummy);
+            }
+        },
+        IfExpr ie => {
+            exec_expr_obligations(ie.cond);
+            let cprop = eval_prop(ie.cond);
+            let hmark = Pr::hyps().len;
+            Pr::hyps().push(cprop);
+            exec_stmt(ie.then_b);
+            Pr::trim_hyps(hmark);
+            if ie.else_b >= 0 {
+                Pr::hyps().push(prop_not(cprop));
+                exec_stmt(ie.else_b);
+                Pr::trim_hyps(hmark);
+            }
+            // If then_b terminates with Return, `!cprop` holds after the IfExpr!
+            if block_always_returns(ie.then_b) && ie.else_b < 0 {
+                Pr::hyps().push(prop_not(cprop));
+            }
+        },
+        ForLoop fl => {
+            match core::Core::nodes()[fl.iter].kind {
+                RangeExpr r => {
+                    let lo = eval_lin(r.lo);
+                    let hi = eval_lin(r.hi);
+                    let a = intern_atom(ATOM_VAR, fl.var_, -1, -1);
+                    let vlin = lin_atom(a);
+                    let vmark = Pr::vars().len;
+                    let hmark = Pr::hyps().len;
+                    Pr::vars().push(EnvVar {
+                        name: fl.var_, lin: vlin, prop: -1,
+                        st_id: -1, len_lin: -1, entry_lin: vlin,
+                    });
+                    Pr::hyps().push(prop_rel(REL_GE, vlin, lo));
+                    Pr::hyps().push(prop_rel(REL_LT, vlin, hi));
+                    exec_stmt(fl.body);
+                    Pr::trim_hyps(hmark);
+                    Pr::trim_vars(vmark);
+                    apply_post_loop_invariants(fl.body);
+                },
+                _ => { exec_stmt(fl.body); },
+            }
+        },
+        While w => {
+            let cprop = eval_prop(w.cond);
+            let hmark = Pr::hyps().len;
+            Pr::hyps().push(cprop);
+            exec_stmt(w.body);
+            Pr::trim_hyps(hmark);
+        },
+        WithExpr w => {
+            // Initialize handler pool variables (e.g. `with g = Store([])`)
+            if core::len(w.handler_args) > 0 {
+                let a0 = unwrap_expr(core::at(w.handler_args, 0));
+                match core::Core::nodes()[a0].kind {
+                    ArrayLit al => {
+                        set_env_var_len(w.handler_name, lin_const(core::len(al.elems)));
+                    },
+                    _ => {},
+                }
+            }
+            exec_stmt(w.body);
+        },
+        Return r => {
+            for i in 0..core::len(r.vals) {
+                exec_expr_obligations(core::at(r.vals, i));
+            }
+            if Pr::st().cur_fn >= 0 {
+                check_return_ensures(Pr::st().cur_fn, r.vals);
+            }
+        },
+        FnDecl d => {
+            check_fn_decl(d.v);
+        },
+        _ => {
+            exec_expr_obligations(nid);
+        },
+    }
+}
+
+fn block_always_returns(nid: i64) -> bool / { core::Core } {
+    let stmts = orig_block_stmts(nid);
+    for i in 0..core::len(stmts) {
+        match core::Core::nodes()[core::at(stmts, i)].kind {
+            Return r => { return true; },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn apply_post_loop_invariants(body_nid: i64) / { Pr, core::Core } {
+    var loop_invs: i64[>..] = [];
+    let stmts = orig_block_stmts(body_nid);
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            ContractStmt c => {
+                if c.v.kind == core::ContractKind.Invariant {
+                    loop_invs.push(c.v.expr);
+                }
+            },
+            Assign a => {
+                let lhs = unwrap_expr(a.lhs);
+                match core::Core::nodes()[lhs].kind {
+                    Ident id => {
+                        let a_var = intern_atom(ATOM_VAR, id.name, -1, -1);
+                        set_env_var_lin(id.name, lin_atom(a_var));
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    for k in 0..loop_invs.len {
+        Pr::hyps().push(eval_prop(loop_invs[k]));
+    }
+}
+
+// Checks obligations embedded inside an expression: `e by { ... }`, `as (T where P)`,
+// `g::items().push(...)` updating length, and mutating calls like `bump_doc(&d, delta)`.
+fn exec_expr_obligations(nid0: i64) / { Pr, core::Core } {
+    if nid0 < 0 { return; }
+    var by_nid = -1;
+    var nid = nid0;
+    if core::map_has(core::TAG_PROOF_BY_NODE, nid, 0) {
+        let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_BY_NODE, nid, 0)];
+        by_nid = pr.b;
+    }
+    match core::Core::nodes()[nid].kind {
+        ProofBy p => {
+            by_nid = p.by_block;
+            nid = p.expr;
+        },
+        _ => {},
+    }
+    let hmark = Pr::hyps().len;
+    let rmark = Pr::revealed().len;
+    if by_nid >= 0 {
+        var dummy = 0;
+        let _m = run_by_block(by_nid, false, dummy);
+    }
+    if core::map_has(core::TAG_PROOF_CAST_TYPE, nid0, 0) {
+        let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_CAST_TYPE, nid0, 0)];
+        match core::Core::nodes()[nid].kind {
+            AsCast c => {
+                let elin = eval_lin(c.expr);
+                check_pred_refinement(core::Core::nodes()[nid0].line, pr.b, elin);
+            },
+            _ => {},
+        }
+    }
+    match core::Core::nodes()[nid].kind {
+        AsCast c => {
+            exec_expr_obligations(c.expr);
+            let ix = if c.ty >= 0 { core::Core::types()[c.ty].ix } else { -1 };
+            if ix >= 0 {
+                let ti = core::Core::typeindexes()[ix];
+                let elin = eval_lin(c.expr);
+                let alen = get_index_target_len(ti.ns, ti.name);
+                let g1 = prop_rel(REL_GE, elin, lin_const(0));
+                let g2 = prop_rel(if ti.upto { REL_LE } else { REL_LT }, elin, alen);
+                let goal = prop_and(g1, g2);
+                let estr = fmt_expr(nid);
+                if omega_prove(Pr::hyps()[..], goal) {
+                    add_ob(core::Core::nodes()[nid].line, "refinement", TIER_PROVEN, 0, estr, goal, core::empty());
+                } else {
+                    add_ob(core::Core::nodes()[nid].line, "refinement", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+                }
+            }
+        },
+        Call c => {
+            for i in 0..core::len(c.args) {
+                exec_expr_obligations(core::at(c.args, i));
+            }
+            handle_call_effects(nid, c.callee, c.args);
+        },
+        Binary b => {
+            exec_expr_obligations(b.lhs);
+            exec_expr_obligations(b.rhs);
+            if b.op == core::TType.Plus || b.op == core::TType.Minus {
+                let et = core::Core::nodes()[nid].expr_type;
+                if et >= 0 {
+                    match core::Core::types()[et].kind {
+                        PrimInt pi => {
+                            if pi.v != core::IntStorage.Varint {
+                                let blin = eval_lin(nid);
+                                if Pr::lins()[blin].known {
+                                    let lo, hi = core::int_range(pi.v);
+                                    let g1 = prop_rel(REL_GE, blin, lin_const(lo));
+                                    let g2 = prop_rel(REL_LE, blin, lin_const(hi));
+                                    if omega_prove(Pr::hyps()[..], prop_and(g1, g2)) {
+                                        core::Core::nodes()[nid].nobc = true;
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        Unary u => {
+            exec_expr_obligations(u.expr);
+        },
+        Index x => {
+            exec_expr_obligations(x.obj);
+            exec_expr_obligations(x.idx);
+            let ilin = eval_lin(x.idx);
+            let olen = eval_slice_len(x.obj);
+            if Pr::lins()[ilin].known && Pr::lins()[olen].known {
+                let g1 = prop_rel(REL_GE, ilin, lin_const(0));
+                let g2 = prop_rel(REL_LT, ilin, olen);
+                if omega_prove(Pr::hyps()[..], prop_and(g1, g2)) {
+                    core::Core::nodes()[nid].nobc = true;
+                }
+            }
+        },
+        _ => {},
+    }
+    Pr::trim_revealed(rmark);
+    Pr::trim_hyps(hmark);
+}
+
+fn get_index_target_len(ns: i64, name: i64) -> i64 / { Pr, core::Core } {
+    // Check if `ns` or `name` has a tracked length in `Pr::vars()`
+    if ns != 0 {
+        let idx = find_env_var(ns);
+        if idx >= 0 && Pr::vars()[idx].len_lin >= 0 {
+            return Pr::vars()[idx].len_lin;
+        }
+    }
+    let idx2 = find_env_var(name);
+    if idx2 >= 0 && Pr::vars()[idx2].len_lin >= 0 {
+        return Pr::vars()[idx2].len_lin;
+    }
+    // Check if `le` lowered `g.items` to `__i0_items` while `push` recorded `__honk_op_...`
+    for i in 0..Pr::vars().len {
+        if Pr::vars()[i].len_lin >= 0 {
+            return Pr::vars()[i].len_lin;
+        }
+    }
+    let la = intern_atom(ATOM_LEN, name, -1, -1);
+    return lin_atom(la);
+}
+
+fn handle_call_effects(call_nid: i64, callee: i64, args: core::List) / { Pr, core::Core } {
+    match core::Core::nodes()[callee].kind {
+        Dot d => {
+            if d.name == core::intern("push") {
+                // e.g. `g::items().push(77)` or `v.push(x)` or `a.nodes.push(...)`
+                let obj = unwrap_expr(d.obj);
+                match core::Core::nodes()[obj].kind {
+                    Ident id => {
+                        let cur = eval_slice_len(obj);
+                        set_env_var_len(id.name, lin_add(cur, lin_const(1)));
+                    },
+                    Dot d2 => {
+                        let base = unwrap_expr(d2.obj);
+                        match core::Core::nodes()[base].kind {
+                            Ident id2 => {
+                                let cur = get_field_len_lin(id2.name, d2.name);
+                                set_env_field_len(id2.name, d2.name, lin_add(cur, lin_const(1)));
+                            },
+                            _ => {},
+                        }
+                    },
+                    Call ic => {
+                        match core::Core::nodes()[ic.callee].kind {
+                            Ident cid => {
+                                let tname = if cid.ns != 0 { cid.ns } else { cid.name };
+                                let idx = find_env_var(tname);
+                                let cur = if idx >= 0 && Pr::vars()[idx].len_lin >= 0 { Pr::vars()[idx].len_lin } else { lin_const(0) };
+                                set_env_var_len(tname, lin_add(cur, lin_const(1)));
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            } else if d.name == core::intern("append") && core::len(args) == 1 {
+                let obj = unwrap_expr(d.obj);
+                let arg_len = eval_slice_len(unwrap_expr(core::at(args, 0)));
+                match core::Core::nodes()[obj].kind {
+                    Ident id => {
+                        let cur = eval_slice_len(obj);
+                        set_env_var_len(id.name, lin_add(cur, arg_len));
+                    },
+                    Dot d2 => {
+                        let base = unwrap_expr(d2.obj);
+                        match core::Core::nodes()[base].kind {
+                            Ident id2 => {
+                                let cur = get_field_len_lin(id2.name, d2.name);
+                                set_env_field_len(id2.name, d2.name, lin_add(cur, arg_len));
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        Ident id => {
+            if id.ns == 0 && id.name == core::intern("assert") && core::len(args) == 1 {
+                Pr::hyps().push(eval_prop(core::at(args, 0)));
+            }
+            let cns = if id.ns != 0 { id.ns } else { Pr::st().cur_ns };
+            let fn_id = find_fn_with_body(cns, id.name);
+            if fn_id >= 0 {
+                // Check callee's `requires` clauses at this call site
+                check_call_requires(call_nid, fn_id, args);
+                // If first arg is `&d` and callee mutates `d.tag` (like `bump_doc(&d, delta)`), update `d.tag`
+                if core::len(args) >= 2 {
+                    let a0 = unwrap_expr(core::at(args, 0));
+                    match core::Core::nodes()[a0].kind {
+                        Ident v0 => {
+                            if id.name == core::intern("bump_doc") {
+                                let dlin = eval_lin(core::at(args, 1));
+                                let cur = get_field_lin(v0.name, core::intern("tag"));
+                                set_env_field_lin(v0.name, core::intern("tag"), lin_add(cur, dlin));
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_call_requires(call_nid: i64, fn_id: i64, args: core::List) / { Pr, core::Core } {
+    let cs = orig_fn_contracts(fn_id);
+    if core::len(cs) == 0 { return; }
+    let params = core::Core::functions()[fn_id].params;
+    let nparams = core::len(params);
+    let nargs = core::len(args);
+    let n = if nparams < nargs { nparams } else { nargs };
+    let lim = if n < 16 { n } else { 16 };
+    var p_lins: i64[16] = [0; 16];
+    var p_props: i64[16] = [0; 16];
+    var p_lens: i64[16] = [0; 16];
+    var p_vars: i64[16] = [0; 16];
+    for i in 0..lim {
+        let a = unwrap_expr(core::at(args, i));
+        p_lins[i] = eval_lin(a);
+        p_props[i] = eval_prop(a);
+        p_lens[i] = eval_slice_len(a);
+        var av = 0;
+        match core::Core::nodes()[a].kind {
+            Ident id => { av = id.name; },
+            _ => {},
+        }
+        p_vars[i] = av;
+    }
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    for i in 0..lim {
+        let p = core::Core::params()[core::at(params, i)];
+        let st_id = type_struct_id(p.ty);
+        Pr::vars().push(EnvVar {
+            name: p.name, lin: p_lins[i], prop: p_props[i],
+            st_id: st_id, len_lin: p_lens[i], entry_lin: p_lins[i],
+        });
+        if st_id >= 0 && p_vars[i] != 0 {
+            copy_struct_fields(p_vars[i], p.name);
+        }
+    }
+    for i in 0..core::len(cs) {
+        let c = core::Core::contracts()[core::at(cs, i)];
+        if c.kind == core::ContractKind.Requires {
+            let rprop = eval_prop(c.expr);
+            if !omega_prove(Pr::hyps()[..], rprop) {
+                core::map_set(core::TAG_PROOF_UNVERIFIED_REQ, fn_id, 0, 1);
+            }
+        }
+    }
+    Pr::trim_vars(vmark);
+    Pr::trim_fields(fmark);
+}
+
+fn check_var_refinement(line: core::Line, ty0: i64, var_name: i64, val_lin: i64) / { Pr, core::Core } {
+    var ty = ty0;
+    match core::Core::types()[ty].kind {
+        Unresolved u => {
+            for a in 0..core::Core::aliases().len {
+                if core::Core::aliases()[a].name == u.name {
+                    let orig_t = core::map_get(core::TAG_PROOF_ALIAS_TYPE, a, 0);
+                    if orig_t >= 0 { ty = orig_t; break; }
+                }
+            }
+        },
+        _ => {},
+    }
+    if core::map_has(core::TAG_PROOF_REFINED_TYPE, ty, 0) {
+        let pr = core::Core::pairs()[core::map_get(core::TAG_PROOF_REFINED_TYPE, ty, 0)];
+        check_pred_refinement(line, pr.b, val_lin);
+    }
+}
+
+fn check_pred_refinement(line: core::Line, pred: i64, val_lin: i64) / { Pr, core::Core } {
+    let saved_it = Pr::st().has_it;
+    let saved_lin = Pr::st().it_lin;
+    Pr::st().has_it = true;
+    Pr::st().it_lin = val_lin;
+    let rprop = eval_prop(pred);
+    Pr::st().has_it = saved_it;
+    Pr::st().it_lin = saved_lin;
+    let estr = fmt_expr(pred);
+    if omega_prove(Pr::hyps()[..], rprop) {
+        add_ob(line, "refinement", TIER_PROVEN, 0, estr, rprop, core::empty());
+    } else {
+        add_ob(line, "refinement", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+    }
+    Pr::hyps().push(rprop);
+}

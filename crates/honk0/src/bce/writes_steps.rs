@@ -331,10 +331,10 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn shift_core(&mut self, v: VarDefId, c: i64) {
+    pub fn shift_core(&mut self, v: VarDefId, c: i64) -> bool {
         if !Self::small_off(c) {
             self.bump_var(v, false);
-            return;
+            return false;
         }
         let (lo, hi) = int_range(self.var_storage(v));
         let vb = self.var_base(v);
@@ -345,7 +345,7 @@ impl<'a> Bce<'a> {
         };
         if !ok {
             self.bump_var(v, true);
-            return;
+            return false;
         }
         self.materialize(v);
         self.next_gen += 1;
@@ -362,9 +362,10 @@ impl<'a> Bce<'a> {
             }
         }
         self.flow.lins.retain(|l| Self::small_off(l.x.off));
+        true
     }
 
-    pub fn shift_write(&mut self, v: VarDefId, c: i64) {
+    pub fn shift_write(&mut self, v: VarDefId, c: i64) -> bool {
         let target = self.owner_target(Some(v));
         self.note_int(target);
         if self.mode == Mode::Record {
@@ -372,15 +373,16 @@ impl<'a> Bce<'a> {
         }
         if self.mode == Mode::Kills {
             self.bump_var(v, true);
-            return;
+            return false;
         }
         if c != 0 {
-            self.shift_core(v, c);
+            return self.shift_core(v, c);
         }
+        true
     }
 
-    pub fn shift_var(&mut self, v: VarDefId, c: i64) {
-        self.shift_write(v, c);
+    pub fn shift_var(&mut self, v: VarDefId, c: i64) -> bool {
+        self.shift_write(v, c)
     }
 
     pub fn set_write(&mut self, v: VarDefId, rhs: Option<NodeId>, isdecl: bool) {
@@ -585,7 +587,7 @@ impl<'a> Bce<'a> {
         s
     }
 
-    pub fn step_write(&mut self, v: VarDefId) {
+    pub fn step_write(&mut self, v: VarDefId) -> bool {
         let target = self.owner_target(Some(v));
         self.note_int(target);
         if self.mode == Mode::Record {
@@ -593,7 +595,7 @@ impl<'a> Bce<'a> {
         }
         if self.mode == Mode::Kills {
             self.bump_var(v, true);
-            return;
+            return false;
         }
         let (_, hi) = int_range(self.var_storage(v));
         let old = self.var_base(v);
@@ -604,6 +606,7 @@ impl<'a> Bce<'a> {
             self.add_fact_b(old, nw, 0);
             self.add_fact_b(nw, old, 1);
         }
+        nowrap
     }
 
     pub fn step_counters(&self, body: NodeId) -> Vec<VarDefId> {

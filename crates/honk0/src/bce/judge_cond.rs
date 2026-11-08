@@ -48,7 +48,7 @@ impl<'a> Bce<'a> {
             }
             let line = self.ast.nodes[ix].line;
             self.record_line(line, ok);
-            if !ok {
+            if !ok && self.in_checkfree_span(line) {
                 let why = self.why_index_kept(idx, Some(obj), it, lent, -1, None);
                 let what = self.expr_text(ix);
                 self.kept_in_checkfree_at(line, &why, Some(&what));
@@ -114,7 +114,7 @@ impl<'a> Bce<'a> {
             }
             let line = self.ast.nodes[ac].line;
             self.record_line(line, ok);
-            if !ok {
+            if !ok && self.in_checkfree_span(line) {
                 let why = self.why_index_kept(expr, None, xt, lent, slack, Some(to_type));
                 self.kept_in_checkfree(line, &why);
             }
@@ -185,7 +185,7 @@ impl<'a> Bce<'a> {
         }
         let line = self.ast.nodes[se].line;
         self.record_line(line, ok);
-        if !ok {
+        if !ok && self.in_checkfree_span(line) {
             let obj = match self.ast.nodes[se].kind {
                 NodeKind::SliceExpr { obj, .. } => obj,
                 _ => return,
@@ -193,6 +193,12 @@ impl<'a> Bce<'a> {
             let why = self.why_slice_kept(se, obj, lent, lot, hit);
             self.kept_in_checkfree(line, &format!("slice {}: {}", self.expr_text(se), why));
         }
+    }
+
+    pub fn in_checkfree_span(&self, l: Line) -> bool {
+        self.checkfree_spans
+            .iter()
+            .any(|sp| sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi)
     }
 
     pub fn expr_text(&self, n: NodeId) -> String {

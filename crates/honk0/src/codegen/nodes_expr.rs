@@ -193,7 +193,8 @@ impl<'a> CodeGen<'a> {
             let eq = self.gen_equality(lt, &lc, &rc);
             return format!("(uint8_t)({}{eq})", eq_str(op, "", "!"));
         }
-        let mut x = self.arith_x(op, lt, (&lc, &rc), ln, self.ast.nodes[n].nonneg, ("", ""));
+        let nonneg = self.ast.nodes[n].nonneg || self.ast.nodes[n].nobc;
+        let mut x = self.arith_x(op, lt, (&lc, &rc), ln, nonneg, ("", ""));
         if let Some(dv) = self.as_division(n) {
             let x_cl = x.clone();
             x = self.fixed_div_x(&dv, &lc, |_| x_cl, ln);

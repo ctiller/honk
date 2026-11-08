@@ -99,7 +99,11 @@ impl<'a> CodeGen<'a> {
             _ => panic!("arith_x on non-numeric"),
         };
         let (sfx, ovf) = (Self::int_sfx(s), self.ovf_loc_args(s, line));
+        let nowrap = nonneg || crate::ast::types::is_unsigned(s);
         match op {
+            TType::Plus if nowrap => format!("({ct})((uint64_t)({lx}) + (uint64_t)({rx}))"),
+            TType::Minus if nowrap => format!("({ct})((uint64_t)({lx}) - (uint64_t)({rx}))"),
+            TType::Mul if nowrap => format!("({ct})((uint64_t)({lx}) * (uint64_t)({rx}))"),
             TType::Plus => format!("gs_add_{sfx}({l}, {r}{ovf})"),
             TType::Minus => format!("gs_sub_{sfx}({l}, {r}{ovf})"),
             TType::Mul => format!("gs_mul_{sfx}({l}, {r}{ovf})"),

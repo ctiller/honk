@@ -526,6 +526,9 @@ impl<'a> Optimizer<'a> {
         if let Some(cur) = self.cur_spec {
             let cur_sf = self.ast.fnspecs[cur].sf;
             if self.ast.fnspecs[cur].in_cycle || self.ast.functions[cur_sf].is_rec {
+                if info.c_inlinable && small && !self.ast.fnspecs[k_spec_id].out_of_line {
+                    self.ast.fnspecs[k_spec_id].c_inline = true;
+                }
                 return None;
             }
         }

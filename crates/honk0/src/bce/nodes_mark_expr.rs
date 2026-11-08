@@ -348,6 +348,18 @@ impl<'a> Bce<'a> {
         if op == TType::Div || op == TType::Mod || op == TType::Shr {
             self.judge_unsigned(n);
         }
+        if (op == TType::Plus || op == TType::Minus || op == TType::Mul)
+            && self.mode == Mode::Judge
+            && !self.effectful_terms.contains(&n)
+            && let Some(ot) = Self::op_type(self.ast, n)
+            && let TypeKind::PrimInt(s) = self.ast.types[ot].kind
+            && s != IntStorage::Varint
+        {
+            let t = self.term_of(Some(n));
+            if crate::ast::types::is_unsigned(s) || self.no_wrap(&t, s) {
+                self.ast.nodes[n].nobc = true;
+            }
+        }
         true
     }
 
