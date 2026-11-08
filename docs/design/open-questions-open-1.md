@@ -1,6 +1,6 @@
-# Open questions (1)
+# Decided, not yet in the specification (1)
 
-Not yet answered. Each gives options and a recommended pick ★.
+Each was answered with its ★ pick. The specification does not yet say these; writing them in is a reviewed change.
 
 ## Follow-ups to the coverage rulings
 
