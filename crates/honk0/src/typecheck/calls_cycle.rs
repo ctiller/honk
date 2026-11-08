@@ -610,3 +610,116 @@ impl<'a> TypeCheck<'a> {
         is_copy && self.needs_cycle_stack(t)
     }
 }
+
+pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
+    let n = ast.functions.len();
+    let mut by_ns_name: std::collections::HashMap<(String, String), Option<FnId>> =
+        std::collections::HashMap::new();
+    let mut eligible = vec![false; n];
+    for (id, f) in ast.functions.iter().enumerate() {
+        by_ns_name
+            .entry((f.ns.clone(), f.name.clone()))
+            .and_modify(|e| *e = None)
+            .or_insert(Some(id));
+        eligible[id] = !f.is_nested
+            && !f.is_extern
+            && !f.broken_sig
+            && !f.is_spec
+            && !f.is_property
+            && f.generics.is_empty()
+            && f.body.is_some()
+            && f.params.iter().all(|p| p.ty.is_some());
+    }
+    fn collect_calls(
+        ast: &Ast,
+        node: NodeId,
+        caller_ns: &str,
+        by_ns_name: &std::collections::HashMap<(String, String), Option<FnId>>,
+        eligible: &[bool],
+        shadowed: &mut HashSet<String>,
+        callees: &mut Vec<FnId>,
+    ) {
+        if node == 0
+            || matches!(
+                ast.nodes[node].kind,
+                NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
+            )
+        {
+            return;
+        }
+        match &ast.nodes[node].kind {
+            NodeKind::VarDecl { names, .. } => {
+                for name in names {
+                    shadowed.insert(name.clone());
+                }
+            }
+            NodeKind::Call { callee, .. } => {
+                if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind
+                    && (!ns.is_empty() || !shadowed.contains(name))
+                {
+                    let target_ns = if ns.is_empty() {
+                        caller_ns
+                    } else {
+                        ns.as_str()
+                    };
+                    if let Some(&Some(target)) =
+                        by_ns_name.get(&(target_ns.to_string(), name.clone()))
+                        && eligible[target]
+                        && !callees.contains(&target)
+                    {
+                        callees.push(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+        children(ast, node, |ch| {
+            collect_calls(ast, ch, caller_ns, by_ns_name, eligible, shadowed, callees);
+        });
+    }
+    let mut adj = vec![Vec::new(); n];
+    for id in 0..n {
+        if !eligible[id] {
+            continue;
+        }
+        let f = &ast.functions[id];
+        let mut shadowed: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        collect_calls(
+            ast,
+            f.body.unwrap(),
+            &f.ns,
+            &by_ns_name,
+            &eligible,
+            &mut shadowed,
+            &mut adj[id],
+        );
+    }
+    let mut reach = vec![false; n];
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if !eligible[start] || adj[start].is_empty() {
+            continue;
+        }
+        reach.fill(false);
+        stack.clear();
+        for &next in &adj[start] {
+            if !reach[next] {
+                reach[next] = true;
+                stack.push(next);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == start {
+                ast.functions[start].is_rec = true;
+                known[start] = true;
+                break;
+            }
+            for &v in &adj[u] {
+                if !reach[v] {
+                    reach[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+}

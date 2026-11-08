@@ -639,6 +639,7 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
     let parsed = ast.clone();
     let n = parsed.functions.len();
     let mut known = vec![false; n];
+    calls_cycle::premark_recursive_fns(ast, &mut known);
     let time_passes = std::env::var_os("HONK0_TIME").is_some();
     let mut pass_num = 0usize;
     loop {

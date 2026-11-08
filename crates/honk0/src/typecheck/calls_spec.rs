@@ -162,7 +162,7 @@ impl<'a> TypeCheck<'a> {
                 0
             };
             ra.exact = ar.exact();
-            ra.held_exact = holder && ra.exact && !self.fn_is_rec(sf);
+            ra.held_exact = holder && ra.exact && (r.is_none() || !self.fn_is_rec(sf));
 
             let pointee = if isrs {
                 Some(self.pointee_of(pt))

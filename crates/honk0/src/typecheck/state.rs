@@ -7,10 +7,21 @@ pub struct NodeMentions {
     pub callees: HashSet<String>,
 }
 
+/// Per-block summary mapping each identifier and callee in a `Block` node to
+/// the `(first_idx, last_idx)` child index in `0..=stmts.len()` (where
+/// `stmts.len()` is `tail`).
+#[derive(Debug, Clone, Default)]
+pub struct BlockMentions {
+    pub idents: HashMap<String, (usize, usize)>,
+    pub callees: HashMap<String, (usize, usize)>,
+    pub next_exit: Vec<(usize, u8)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MentionCache {
-    pub nodes: HashMap<NodeId, NodeMentions>,
-    pub reach_version: u64,
+    pub nodes: Vec<Option<NodeMentions>>,
+    pub blocks: Vec<Option<BlockMentions>>,
+    pub indexed_localfns: Vec<FnId>,
     pub callers_of: HashMap<String, Vec<FnId>>,
     pub ident_fns: HashMap<String, Vec<FnId>>,
     pub reach_by_name: HashMap<String, HashSet<FnId>>,

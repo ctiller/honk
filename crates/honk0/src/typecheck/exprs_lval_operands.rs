@@ -565,22 +565,20 @@ impl<'a> TypeCheck<'a> {
                 .and(self.cur.rendering)
                 .and(self.cur.renderarg)
                 .filter(|p| ops.contains(p));
-            let mut i = 0;
             let mut after_part = false;
-            self.for_operands(e.node, |this, ch, _, _| {
-                let at = i;
-                i += 1;
+            for (at, &ch) in ops.iter().enumerate() {
                 if let Some(part) = rendering_part {
                     if after_part {
-                        f(this, ch, e.frame);
+                        f(self, ch, e.frame);
                     }
                     after_part |= ch == part;
-                    return;
+                    continue;
                 }
-                if at > e.pos || (last && at == e.pos) {
-                    f(this, ch, e.frame);
+                let at_i = at as isize;
+                if at_i > e.pos || (last && at_i == e.pos) {
+                    f(self, ch, e.frame);
                 }
-            });
+            }
             if !last {
                 let next_node = nodepath[k + 1].node;
                 self.after_head(e.node, next_node, &mut |this, p| {
