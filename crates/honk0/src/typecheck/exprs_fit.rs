@@ -162,14 +162,13 @@ impl<'a> TypeCheck<'a> {
                             || (!vd.is_param
                                 && !vd.ty.is_some_and(|t| is_ref_or_slice(&self.ast.types[t]))))
                 });
-            let in_cycle = spec.is_some_and(|s| {
-                let sf = self.ast.fnspecs[s].sf;
-                self.ast.fnspecs[s].in_cycle || self.fn_is_rec(sf)
-            });
             if let Some(spec_id) = spec
-                && !self.cycle_storable_roots(&roots)
                 && !ownvar
-                && in_cycle
+                && !self.cycle_storable_roots(&roots)
+                && {
+                    let sf = self.ast.fnspecs[spec_id].sf;
+                    self.ast.fnspecs[spec_id].in_cycle || self.fn_is_rec(sf)
+                }
             {
                 let sf = self.ast.fnspecs[spec_id].sf;
                 let joined = if !self.fn_is_rec(sf) && self.ast.fnspecs[spec_id].joined_at.line > 0

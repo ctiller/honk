@@ -175,8 +175,9 @@ impl<'a> TypeCheck<'a> {
     ) -> bool {
         loop {
             if let Some(decl_idx) = self.frames[fi].decl {
-                let vars = self.declsites[decl_idx].vars.clone();
-                for v in vars {
+                let len = self.declsites[decl_idx].vars.len();
+                for i in 0..len {
+                    let v = self.declsites[decl_idx].vars[i];
                     if f(self, v) {
                         return true;
                     }
@@ -207,8 +208,9 @@ impl<'a> TypeCheck<'a> {
     ) -> bool {
         loop {
             if let Some(decl_idx) = self.frames[fi].decl {
-                let fns = self.declsites[decl_idx].fns.clone();
-                for o in fns {
+                let len = self.declsites[decl_idx].fns.len();
+                for i in 0..len {
+                    let o = self.declsites[decl_idx].fns[i];
                     if f(self, o) {
                         return true;
                     }

@@ -437,6 +437,8 @@ impl<'a> TypeCheck<'a> {
             outerbodies: Vec::new(),
             growconflicts: Vec::new(),
             namedoutside: HashMap::new(),
+            specuses: HashMap::new(),
+            nested_by_name: HashMap::new(),
             itemerrors: HashSet::new(),
             failedglobals: HashSet::new(),
             dump_written: false,
@@ -637,8 +639,19 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
     let parsed = ast.clone();
     let n = parsed.functions.len();
     let mut known = vec![false; n];
+    let time_passes = std::env::var_os("HONK0_TIME").is_some();
+    let mut pass_num = 0usize;
     loop {
+        pass_num += 1;
+        let t0 = std::time::Instant::now();
         let _tc = TypeCheck::new(ast, library, nomain);
+        if time_passes {
+            eprintln!(
+                "  typecheck pass {}: {:.1} ms",
+                pass_num,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         // Check again only if something read a function as not recursive
         // that this pass then found recursive: otherwise every read saw what
         // the next pass would see, and it would decide the same.
@@ -646,7 +659,9 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
         for (f, k) in known.iter_mut().enumerate() {
             if ast.functions[f].is_rec && !*k {
                 *k = true;
-                grew |= ast.functions[f].nonrec_read.get();
+                if ast.functions[f].nonrec_read.get() {
+                    grew = true;
+                }
             }
         }
         if !grew {

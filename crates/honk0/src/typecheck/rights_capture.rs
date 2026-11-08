@@ -9,6 +9,12 @@ use super::state::*;
 
 impl TypeCheck<'_> {
     pub fn captured_holder_lends(&mut self, c: NodeId, nodes: &[NodeId], vals: &[Val]) {
+        if !nodes
+            .iter()
+            .any(|&n| self.ast.nodes[n].excl_at.is_some() || self.has_excl_marker(n))
+        {
+            return;
+        }
         let NodeKind::Call { callee, .. } = &self.ast.nodes[c].kind else {
             return;
         };
@@ -18,12 +24,7 @@ impl TypeCheck<'_> {
         if !ns.is_empty() {
             return;
         }
-        let Some(&(_, f)) = self
-            .localfns
-            .iter()
-            .rev()
-            .find(|(_, f)| self.ast.functions[*f].name == *name)
-        else {
+        let Some(&(_, _, f)) = self.nested_by_name.get(name).and_then(|v| v.last()) else {
             return;
         };
         let Some(body) = self.ast.functions[f].body else {
@@ -97,11 +98,7 @@ impl TypeCheck<'_> {
                 // The callee's own capture of it.
                 if let NodeKind::Ident { name, ns } = &self.ast.nodes[callee].kind
                     && ns.is_empty()
-                    && let Some(&(_, f)) = self
-                        .localfns
-                        .iter()
-                        .rev()
-                        .find(|(_, f)| self.ast.functions[*f].name == *name)
+                    && let Some(&(_, _, f)) = self.nested_by_name.get(name).and_then(|v| v.last())
                     && let Some(fb) = self.ast.functions[f].body
                     && !self.ast.functions[f].params.iter().any(|p| p.name == x)
                     && self.mentions_name(fb, &x, &mut Default::default())

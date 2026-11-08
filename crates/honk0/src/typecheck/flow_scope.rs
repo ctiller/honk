@@ -76,10 +76,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn has_local_fn(&self, name: &str) -> bool {
-        self.localfns
-            .iter()
-            .any(|&(_, sf)| self.ast.functions[sf].name == name)
-            || self.declsite_fn_names.contains(name)
+        self.declsite_fn_names.contains(name)
     }
 
     pub fn scope_name_kind(&self, name: &str) -> Option<&'static str> {
@@ -162,10 +159,10 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
             }
-            for o in &self.declsites[ds_idx].fns {
-                if self.ast.functions[o.sf].name == name {
-                    err(self, &format!("{name}, a nested function"));
-                }
+            if let Some(os) = self.declsites[ds_idx].fn_by_name.get(name)
+                && !os.is_empty()
+            {
+                err(self, &format!("{name}, a nested function"));
             }
         }
         let mut o = self.ast.functions[sf].outer;
@@ -209,56 +206,84 @@ impl<'a> TypeCheck<'a> {
             }
             false
         });
-        for bp in self.blockpos.iter().rev() {
-            if bp.scopeidx < self.frames[top].scopebase {
-                break;
-            }
-            let stmts = match &self.ast.nodes[bp.block].kind {
-                NodeKind::Block { stmts, .. } => stmts.clone(),
-                _ => unreachable!(),
-            };
-            let serial = self.scopes[bp.scopeidx].serial;
-            let at = (bp.idx as isize).min(stmts.len() as isize - 1);
-            let mut i = at;
-            while i >= 0 {
-                if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
-                    site.fns.push(OuterFn {
-                        sf: dsf,
-                        env: self.frames[top].lexspec,
-                        scopeserial: serial,
-                        order: i as usize,
-                    });
+        let site_idx = if generics.is_empty()
+            && let Some(prev_site) = self.declsites.last()
+            && let Some(&(prev_scope, prev_sf)) = self.localfns.last()
+            && prev_scope == self.scopes.len() - 1
+            && self.ast.functions[prev_sf].generics.is_empty()
+            && self.declsiteof.get(&(self.frames[top].lexspec, prev_sf))
+                == Some(&(self.declsites.len() - 1))
+            && prev_site.vars == site.vars
+        {
+            self.declsites.len() - 1
+        } else {
+            for bp in self.blockpos.iter().rev() {
+                if bp.scopeidx < self.frames[top].scopebase {
+                    break;
                 }
-                i -= 1;
-            }
-            let mut i = at + 1;
-            while i < stmts.len() as isize {
-                if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
-                    site.fns.push(OuterFn {
-                        sf: dsf,
-                        env: self.frames[top].lexspec,
-                        scopeserial: serial,
-                        order: i as usize,
-                    });
+                let stmts = match &self.ast.nodes[bp.block].kind {
+                    NodeKind::Block { stmts, .. } => stmts.clone(),
+                    _ => unreachable!(),
+                };
+                let serial = self.scopes[bp.scopeidx].serial;
+                let at = (bp.idx as isize).min(stmts.len() as isize - 1);
+                let mut i = at;
+                while i >= 0 {
+                    if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
+                        site.fns.push(OuterFn {
+                            sf: dsf,
+                            env: self.frames[top].lexspec,
+                            scopeserial: serial,
+                            order: i as usize,
+                        });
+                    }
+                    i -= 1;
                 }
-                i += 1;
+                let mut i = at + 1;
+                while i < stmts.len() as isize {
+                    if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
+                        site.fns.push(OuterFn {
+                            sf: dsf,
+                            env: self.frames[top].lexspec,
+                            scopeserial: serial,
+                            order: i as usize,
+                        });
+                    }
+                    i += 1;
+                }
             }
-        }
-        self.for_outer_fns(top, |_, o| {
-            site.fns.push(o);
-            false
-        });
-        let site_idx = self.declsites.len();
-        for o in &site.fns {
-            let n = &self.ast.functions[o.sf].name;
-            if !self.declsite_fn_names.contains(n) {
-                self.declsite_fn_names.insert(n.clone());
+            self.for_outer_fns(top, |_, o| {
+                site.fns.push(o);
+                false
+            });
+            let idx = self.declsites.len();
+            let sf_name = &self.ast.functions[sf].name;
+            if !self.declsite_fn_names.contains(sf_name) {
+                self.declsite_fn_names.insert(sf_name.clone());
             }
+            for o in &site.fns {
+                let n = &self.ast.functions[o.sf].name;
+                if !self.declsite_fn_names.contains(n) {
+                    self.declsite_fn_names.insert(n.clone());
+                }
+                site.fn_by_name.entry(n.clone()).or_default().push(*o);
+            }
+            self.declsites.push(site);
+            idx
+        };
+        let sf_name = &self.ast.functions[sf].name;
+        if !self.declsite_fn_names.contains(sf_name) {
+            self.declsite_fn_names.insert(sf_name.clone());
         }
-        self.declsites.push(site);
         self.declsiteof
             .insert((self.frames[top].lexspec, sf), site_idx);
-        self.localfns.push((self.scopes.len() - 1, sf));
+        let lfn_idx = self.localfns.len();
+        let lfn_scope = self.scopes.len() - 1;
+        self.localfns.push((lfn_scope, sf));
+        self.nested_by_name
+            .entry(self.ast.functions[sf].name.clone())
+            .or_default()
+            .push((lfn_scope, lfn_idx, sf));
         self.localfns_version.set(self.localfns_version.get() + 1);
     }
 

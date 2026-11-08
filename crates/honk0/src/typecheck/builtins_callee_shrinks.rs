@@ -53,7 +53,11 @@ impl<'a> TypeCheck<'a> {
         // A callee's shrinks under what the caller holds are judged before
         // the stores the call makes (which come after them in the callee),
         // where the call's order is known: outside a recursive cycle.
-        let replay_first = !self.ast.fnspecs[spec].in_progress
+        let has_live_shrinks = self
+            .record_of(spec)
+            .is_some_and(|r| !r.live_shrinks.is_empty());
+        let replay_first = has_live_shrinks
+            && !self.ast.fnspecs[spec].in_progress
             && !self.ast.fnspecs[spec].in_cycle
             && !self.fn_is_rec(self.ast.fnspecs[spec].sf)
             && !self.ast.fnspecs[spec].is_fun_val;
@@ -95,8 +99,21 @@ impl<'a> TypeCheck<'a> {
             self.restore_after_stores(after, stashed);
             return;
         };
+        if rec.shrink_params.is_empty()
+            && rec.shrink_param_bounds.is_empty()
+            && rec.shrink_externals.is_empty()
+            && rec.shrink_external_bounds.is_empty()
+        {
+            self.restore_after_stores(after, stashed);
+            if !replay_first {
+                self.apply_callee_live_shrinks(at, spec, argvals, name);
+            }
+            return;
+        }
+        let rec = rec.clone();
 
-        let ordered = !self.ast.fnspecs[spec].in_progress
+        let ordered = !rec.shrink_orders.is_empty()
+            && !self.ast.fnspecs[spec].in_progress
             && !self.ast.fnspecs[spec].in_cycle
             && !self.fn_is_rec(self.ast.fnspecs[spec].sf)
             && !self.ast.fnspecs[spec].is_fun_val;
@@ -597,6 +614,9 @@ impl<'a> TypeCheck<'a> {
             .map(|e| e.0)
             .filter(|&v| !self.ast.vardefs[v].is_global && !self.is_class_root(Some(v)))
             .collect();
+        if shrunk.is_empty() {
+            return;
+        }
         // What the function reaches through its other captures may be the
         // storage it takes exclusively (§9.6, §9.7).
         // (A handler's operation reaches its own storage by design.)

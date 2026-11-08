@@ -277,56 +277,78 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn lookup_local_fns(&mut self, name: &str, env: &mut Option<FnSpecId>) -> Vec<FnId> {
+        if !self.declsite_fn_names.contains(name) {
+            return Vec::new();
+        }
         let mut found: Vec<OuterFn> = Vec::new();
         let top = self.frames.len() - 1;
         let mut local = false;
         let scopebase = self.frames[top].scopebase;
-        let mut i = self.localfns.len() as isize - 1;
-        while i >= 0 && self.localfns[i as usize].0 >= scopebase {
-            let (si, sf) = self.localfns[i as usize];
-            if self.ast.functions[sf].name == name {
-                *env = self.frames[top].lexspec;
-                local = true;
-                let mut j = i;
-                while j >= 0 && self.localfns[j as usize].0 >= si {
-                    let (sj, sfj) = self.localfns[j as usize];
-                    if sj == si && self.ast.functions[sfj].name == name {
-                        add_outer_fn(
-                            self,
-                            &mut found,
-                            OuterFn {
-                                sf: sfj,
-                                env: *env,
-                                scopeserial: 0,
-                                order: j as usize,
-                            },
-                        );
-                    }
-                    j -= 1;
+        if let Some(entries) = self.nested_by_name.get(name).cloned()
+            && let Some(&(si, _, _)) = entries.last()
+            && si >= scopebase
+        {
+            *env = self.frames[top].lexspec;
+            local = true;
+            for &(sj, j, sfj) in entries.iter().rev() {
+                if sj < si {
+                    break;
                 }
-                break;
+                if sj == si {
+                    add_outer_fn(
+                        self,
+                        &mut found,
+                        OuterFn {
+                            sf: sfj,
+                            env: *env,
+                            scopeserial: 0,
+                            order: j,
+                        },
+                    );
+                }
             }
-            i -= 1;
         }
         if !local {
-            let (mut serial, mut first, mut target_env) = (0, true, None);
-            let name_owned = name.to_string();
-            self.for_outer_fns(top, |tc, o| {
-                if tc.ast.functions[o.sf].name != name_owned {
-                    return false;
+            if let Some(decl_idx) = self.frames[top].decl {
+                let len = self.declsites[decl_idx]
+                    .fn_by_name
+                    .get(name)
+                    .map_or(0, |c| c.len());
+                if len > 0 {
+                    let first_o = self.declsites[decl_idx].fn_by_name[name][0];
+                    let serial = first_o.scopeserial;
+                    *env = first_o.env;
+                    if len == 1 {
+                        found.push(first_o);
+                    } else {
+                        let candidates = self.declsites[decl_idx].fn_by_name[name].clone();
+                        for o in candidates {
+                            if o.scopeserial == serial {
+                                add_outer_fn(self, &mut found, o);
+                            }
+                        }
+                    }
                 }
-                if first {
-                    serial = o.scopeserial;
-                    target_env = o.env;
-                    first = false;
-                } else if o.scopeserial != serial {
-                    return false;
+            } else {
+                let (mut serial, mut first, mut target_env) = (0, true, None);
+                let name_owned = name.to_string();
+                self.for_outer_fns(top, |tc, o| {
+                    if tc.ast.functions[o.sf].name != name_owned {
+                        return false;
+                    }
+                    if first {
+                        serial = o.scopeserial;
+                        target_env = o.env;
+                        first = false;
+                    } else if o.scopeserial != serial {
+                        return false;
+                    }
+                    add_outer_fn(tc, &mut found, o);
+                    false
+                });
+                if !first {
+                    *env = target_env;
                 }
-                add_outer_fn(tc, &mut found, o);
-                false
-            });
-            if !first {
-                *env = target_env;
             }
         }
         found.sort_by_key(|a| a.order);

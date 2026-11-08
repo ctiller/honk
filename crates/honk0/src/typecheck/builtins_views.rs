@@ -29,7 +29,7 @@ impl<'a> TypeCheck<'a> {
         let is_known = s == current
             && !self.ast.fnspecs[s].is_fun_val
             && !self.ast.fnspecs[s].in_cycle
-            && !self.fn_is_rec(self.ast.fnspecs[s].sf);
+            && !self.ast.functions[self.ast.fnspecs[s].sf].is_rec;
 
         let mut before = if is_known {
             self.ast.fnspecs[s].record.class_events.len()

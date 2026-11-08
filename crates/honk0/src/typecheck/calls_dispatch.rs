@@ -466,11 +466,11 @@ impl<'a> TypeCheck<'a> {
             } else {
                 self.ast.vardefs[r].held_holder.is_some()
             };
-            if !cond || self.fn_is_rec(sf) {
+            if !cond {
                 return false;
             }
             let held = self.held_at(&av.roots, false);
-            if !held.exact() {
+            if !held.exact() || self.fn_is_rec(sf) {
                 return false;
             }
             av.held.roots.take_alts(&held);

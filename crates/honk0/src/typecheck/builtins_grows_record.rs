@@ -170,7 +170,12 @@ impl<'a> TypeCheck<'a> {
         let Some(rec) = self.record_of(spec) else {
             return;
         };
-        for (pi, arrs) in &rec.grow_params {
+        if rec.grow_params.is_empty() && rec.grow_externals.is_empty() {
+            return;
+        }
+        let grow_params = rec.grow_params.clone();
+        let grow_externals = rec.grow_externals.clone();
+        for (pi, arrs) in &grow_params {
             for arr in arrs {
                 self.note_callee_growth(
                     CalleeGrowthCall {
@@ -185,7 +190,7 @@ impl<'a> TypeCheck<'a> {
                 );
             }
         }
-        for (vd, arrs) in &rec.grow_externals {
+        for (vd, arrs) in &grow_externals {
             for arr in arrs {
                 let mapped = self.map_class(spec, *vd, argvals);
                 let vd_name = &self.ast.vardefs[*vd].name;
@@ -258,13 +263,34 @@ impl<'a> TypeCheck<'a> {
                 pending = true;
                 continue;
             }
-            if let Some(body) = self.ast.fnspecs[sp].body {
-                self.each_use(
-                    body,
-                    &mut |_tc, v, _node| named.push(v),
-                    &mut |_tc, callee, _call, _args| to_visit.push(callee),
-                );
+            let rounds = self.ast.fnspecs[sp].rounds;
+            let cached_uses = self.specuses.get(&sp).is_some_and(|(r, _, _)| *r == rounds);
+            if !cached_uses {
+                let mut sp_vars = Vec::new();
+                let mut sp_callees = Vec::new();
+                if let Some(body) = self.ast.fnspecs[sp].body {
+                    let mut v_seen = HashSet::new();
+                    let mut c_seen = HashSet::new();
+                    self.each_use(
+                        body,
+                        &mut |tc, v, _node| {
+                            let vd = &tc.ast.vardefs[v];
+                            if (vd.is_global || vd.owner_spec != Some(sp)) && v_seen.insert(v) {
+                                sp_vars.push(v);
+                            }
+                        },
+                        &mut |_tc, callee, _call, _args| {
+                            if c_seen.insert(callee) {
+                                sp_callees.push(callee);
+                            }
+                        },
+                    );
+                }
+                self.specuses.insert(sp, (rounds, sp_vars, sp_callees));
             }
+            let (_, ref sp_vars, ref sp_callees) = self.specuses[&sp];
+            named.extend_from_slice(sp_vars);
+            to_visit.extend_from_slice(sp_callees);
         }
 
         let mut seen = HashSet::new();

@@ -349,12 +349,12 @@ impl<'a> TypeCheck<'a> {
         if cr == usize::MAX { None } else { Some(cr) }
     }
 
-    pub fn record_of(&self, spec: FnSpecId) -> Option<FnRecord> {
+    pub fn record_of(&self, spec: FnSpecId) -> Option<&FnRecord> {
         let sp = &self.ast.fnspecs[spec];
         if sp.in_progress {
-            sp.prev.as_deref().cloned()
+            sp.prev.as_deref()
         } else {
-            Some(sp.record.clone())
+            Some(&sp.record)
         }
     }
 

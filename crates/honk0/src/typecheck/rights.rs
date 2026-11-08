@@ -345,13 +345,10 @@ impl TypeCheck<'_> {
                 .collect()
         };
         // `f(excl x)` where nested f captures x.
-        if let NodeKind::Ident { name, ns } = &self.ast.nodes[callee].kind
+        if nodes.iter().any(|&n| self.excl_lend_at(n).is_some())
+            && let NodeKind::Ident { name, ns } = &self.ast.nodes[callee].kind
             && ns.is_empty()
-            && let Some(&(_, f)) = self
-                .localfns
-                .iter()
-                .rev()
-                .find(|(_, f)| self.ast.functions[*f].name == *name)
+            && let Some(&(_, _, f)) = self.nested_by_name.get(name).and_then(|v| v.last())
             && let Some(body) = self.ast.functions[f].body
         {
             for (i, &n) in nodes.iter().enumerate() {

@@ -10,7 +10,7 @@ impl<'a> TypeCheck<'a> {
             .get_or_insert_with(Box::default)
             .ret_types = self.ast.fnspecs[spec].rets.clone();
         self.lastcallrets.clear();
-        let rec = self.record_of(spec);
+        let has_rec = self.record_of(spec).is_some();
         let in_prog = self.ast.fnspecs[spec].in_progress;
         let mut unkeyed = false;
         let n_params = self.ast.fnspecs[spec].params.len().min(argvals.len());
@@ -43,8 +43,8 @@ impl<'a> TypeCheck<'a> {
             let is_ros = self.ast.types[ret_ty].is_ref_or_slice();
             let holder = !is_ros && self.holds_plain_ref(ret_ty);
             if is_ros || holder {
-                let ri = rec
-                    .as_ref()
+                let ri = self
+                    .record_of(spec)
                     .and_then(|r| r.ret_roots.get(i))
                     .cloned()
                     .unwrap_or_default();
@@ -102,7 +102,7 @@ impl<'a> TypeCheck<'a> {
                         first = false;
                     }
                     if first {
-                        if rec.is_none() || ri.alts.unknown {
+                        if !has_rec || ri.alts.unknown {
                             v.set_unknown();
                         }
                         v.prov.writable = true;

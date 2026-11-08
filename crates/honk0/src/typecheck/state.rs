@@ -1,7 +1,23 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// mentions_name answers by (node, name), for one `localfns_version`.
-pub type MentionMemo = (u64, HashMap<(NodeId, String), bool>);
+/// Identifiers and callee names mentioned in a node's subtree (including nested `FnDecl` bodies).
+#[derive(Debug, Clone, Default)]
+pub struct NodeMentions {
+    pub idents: HashSet<String>,
+    pub callees: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MentionCache {
+    pub nodes: HashMap<NodeId, NodeMentions>,
+    pub reach_version: u64,
+    pub callers_of: HashMap<String, Vec<FnId>>,
+    pub ident_fns: HashMap<String, Vec<FnId>>,
+    pub reach_by_name: HashMap<String, HashSet<FnId>>,
+}
+
+/// mentions_name summaries keyed by node.
+pub type MentionMemo = MentionCache;
 
 use crate::ast::*;
 use crate::diag::{CompileError, DiagRelated, Diagnostic, Line};
@@ -68,6 +84,7 @@ pub struct OuterFn {
 pub struct DeclSite {
     pub vars: Vec<VarDefId>,
     pub fns: Vec<OuterFn>,
+    pub fn_by_name: HashMap<String, Vec<OuterFn>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -590,6 +607,8 @@ pub struct TypeCheck<'a> {
     pub outerbodies: Vec<BodyState>,
     pub growconflicts: Vec<GrowConflict>,
     pub namedoutside: HashMap<FnSpecId, Vec<VarDefId>>,
+    pub specuses: HashMap<FnSpecId, (i32, Vec<VarDefId>, Vec<FnSpecId>)>,
+    pub nested_by_name: HashMap<String, Vec<(usize, usize, FnId)>>,
     pub itemerrors: HashSet<String>,
     pub failedglobals: HashSet<VarDefId>,
     pub dump_written: bool,

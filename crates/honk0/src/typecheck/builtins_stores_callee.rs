@@ -78,6 +78,8 @@ impl<'a> TypeCheck<'a> {
         let Some(rec) = self.record_of(spec) else {
             return;
         };
+        let (event_start, event_end) = (rec.event_start, rec.event_end);
+        let classevents = rec.class_events.clone();
 
         let lexical_container = |tc: &mut Self, x: VarDefId| -> bool {
             let mut named = false;
@@ -91,7 +93,7 @@ impl<'a> TypeCheck<'a> {
             named
         };
 
-        if !self.ast.fnspecs[spec].in_progress {
+        if !self.ast.fnspecs[spec].in_progress && self.ast.fnspecs[spec].class_roots.len() > 1 {
             let ofcallee = |tc: &mut Self, a: &RootAlt| -> bool {
                 let mut unused = Roots::default();
                 classat(tc, a.root, &mut unused) >= 0
@@ -105,8 +107,14 @@ impl<'a> TypeCheck<'a> {
                     && tc.ast.types[xt].is_ref_or_slice()
                     && !tc.ast.vardefs[x].is_global
                 {
-                    let alts = tc.ast.vardefs[x].ref_prov.roots.alts.clone();
-                    if alts.iter().any(|a| ofcallee(tc, a)) {
+                    let has = tc.ast.vardefs[x]
+                        .ref_prov
+                        .roots
+                        .alts
+                        .clone()
+                        .iter()
+                        .any(|a| ofcallee(tc, a));
+                    if has {
                         modified_vars.push(x);
                     }
                 }
@@ -130,8 +138,8 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
-        let end = rec.event_end.min(self.storeevents.len());
-        for i in rec.event_start..end {
+        let end = event_end.min(self.storeevents.len());
+        for i in event_start..end {
             let mut e = self.storeevents[i].clone();
             if self.ast.fnspecs[spec].in_progress
                 && e.container
@@ -442,7 +450,6 @@ impl<'a> TypeCheck<'a> {
         };
 
         let mut held: Vec<(usize, Roots)> = Vec::new();
-        let classevents = rec.class_events.clone();
         for (e_idx, e) in classevents.iter().enumerate() {
             if e.src == e.container && !e.bound {
                 continue;

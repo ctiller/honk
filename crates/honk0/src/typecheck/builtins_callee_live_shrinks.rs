@@ -147,6 +147,10 @@ impl<'a> TypeCheck<'a> {
         let Some(record) = self.record_of(spec) else {
             return;
         };
+        if record.live_shrinks.is_empty() {
+            return;
+        }
+        let live_shrinks = record.live_shrinks.clone();
         let caller = self.cur_real_frame().spec;
 
         let mut args: Vec<Roots> = Vec::with_capacity(argvals.len());
@@ -174,10 +178,7 @@ impl<'a> TypeCheck<'a> {
         // Each conflict found, and whether what stays live is known to
         // hold anything into the shrunk storage: that one is reported.
         let mut found: Vec<(bool, String)> = Vec::new();
-        let n_live = record.live_shrinks.len();
-        for k in 0..n_live {
-            let orig = record.live_shrinks[k].clone();
-
+        for orig in live_shrinks {
             let shrunk =
                 self.map_callee_roots(spec, orig.shrunk, orig.shrunk_exact, false, &args, &views);
             let live = self.map_callee_roots(
