@@ -83,11 +83,10 @@ We are systematically refactoring `honkc` toward an **Entity-Component-System (E
     2. **Eliminated top 5 TC shared-map (`core::map_*`) tags** (`TAG_TC_SITE_FN_BY_NAME`, `TAG_TC_DECLSITEOF`, `TAG_TC_PLAIN_REF_MEMO`, `TAG_TC_REACH_SEEN`, `TAG_TYPEQ_KNOWN`).
     3. **Shrunk `core::Val` by 96 bytes (~33%)** via `Core::provs()` and `Core::joins()` side pools.
     4. **Hoisted `prepare_mention_query` out of `used_after` loops** with `sym_ident_head(name) < 0` fast-path and deferred `env_unchanged(spec)` in `get_or_create_spec`.
-    5. **Optimized `honkc/bce/`**: Eliminated redundant 6,583-spec `setup_spec(sp)` / `bce_mark(body)` pass in `validate_global_invariants` by seeding `TAG_BCE_GGE0` early and collecting `shared_owners` during `summarize_spec`, added $O(1)$ open-addressed `bf_nodes` lookup + active-node bitmask relaxation in `dists_from`, and added fast paths in `om_sorted` ($n=2$) and `om_unlink_bucket`.
+    5. **Optimized `honkc/bce/`**: Eliminated redundant 6,583-spec `setup_spec(sp)` / `bce_mark(body)` pass in `validate_global_invariants` by seeding `TAG_BCE_GGE0` early and collecting `shared_owners` during `summarize_spec`, added active-node bitmask relaxation in `dists_from`, and added fast paths in `om_sorted` ($n=2$) and `om_unlink_bucket`.
+    6. **Eliminated all `TAG_PROOF_*` (220..242) and `TAG_LE_PL_*` (5100..5101) shared-map tags**: Migrated to `ProofFnInfo`, `ProofSymInfo`, `ProofNodeInfo`, `ProofEntry` on `proof::State` and `PlEntry`, `FnLeInfo` on `le::State`.
 
 ### Remaining Steps to Finish `< 3.00s` Goal
-1. **Integrate `Proof and LE Map Eliminator` changes**:
-   - Replace remaining `TAG_LE_*` and `TAG_PROOF_*` shared-map tags with dense per-entity vectors.
-2. **Benchmark & Profile on `polonius`**:
+1. **Benchmark & Profile on `polonius`**:
    - Sync `/tmp/honk-wt` on `polonius`, build stage1 -> stage2 (`honkc_opt29` -> `honkc_opt29_self`), and run `HONKC_TIME=1 /usr/bin/time -v /tmp/honk-stage/honkc_opt29_self check honkc/main.honk`.
    - Once `< 3.00s` is reached, verify the 3-stage self-hosting fixpoint (`stage2 == stage3`) without `--admit`, run `honkc test` and `cargo test`, and verify `honkc obligations honkc/main.honk` with `/usr/bin/z3` and `/usr/bin/lean`.
