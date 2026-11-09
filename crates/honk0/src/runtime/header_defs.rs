@@ -243,7 +243,17 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
 /* A call into a recursive cycle (Check::stack), and a program's `stack(n)`
    budget: f(arg) runs on a native stack of n bytes. */
+GS_API GS_NORETURN void gs_stack_check_fail(void);
 GS_API void gs_stack_check(void);
+#ifdef GS_SEPARATE_RUNTIME
+extern uintptr_t gs_main_stack_limit;
+#if !GS_NEED_THREADS && (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define gs_stack_check() do { \
+    if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < gs_main_stack_limit, 0)) \
+        gs_stack_check_fail(); \
+} while (0)
+#endif
+#endif
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_divfail(const char *file, int line);

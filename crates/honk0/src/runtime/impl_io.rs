@@ -106,7 +106,6 @@ static GS_UNUSED void gs_write_sym_frame(const gs_fn_sym *sym, int rep) {
 }
 
 static GS_UNUSED void gs_print_stack_trace(void) {
-    if (!gs_fn_syms_tab || gs_fn_syms_len <= 0) return;
     void *pcs[64];
     int n = 0;
 #ifdef _WIN32
@@ -118,6 +117,12 @@ static GS_UNUSED void gs_print_stack_trace(void) {
 #endif
     if (n <= 0) return;
     fflush(stderr);
+    if (!gs_fn_syms_tab || gs_fn_syms_len <= 0) {
+#if defined(GS_HAS_BACKTRACE)
+        backtrace_symbols_fd(pcs, n, 2);
+#endif
+        return;
+    }
     const gs_fn_sym *prev = NULL;
     int rep = 0, shown = 0;
     for (int i = 0; i < n; i++) {

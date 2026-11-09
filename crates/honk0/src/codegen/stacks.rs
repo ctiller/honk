@@ -391,7 +391,7 @@ impl<'a> CodeGen<'a> {
         } else if sp.c_inline {
             "GS_INLINE "
         } else {
-            ""
+            "inline "
         }
     }
 

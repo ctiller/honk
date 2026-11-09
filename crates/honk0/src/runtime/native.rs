@@ -3,11 +3,16 @@
 //! program with `stack(n)` runs on (gs_on_stack).
 
 pub const RUNTIME_NATIVE: &str = r#####"
+#undef gs_stack_check
+GS_API GS_NORETURN void gs_stack_check_fail(void) {
+    GS_FAIL_KIND(7, 0, 0, 0);
+    gs_fail("native call stack overflow", 26, NULL, 0);
+}
+
 GS_API void gs_stack_check(void) {
     char here;
     if ((uintptr_t)&here < gs_stack_limit) {
-        GS_FAIL_KIND(7, 0, 0, 0);
-        gs_fail("native call stack overflow", 26, NULL, 0);
+        gs_stack_check_fail();
     }
 }
 
@@ -67,7 +72,7 @@ static void gs_onst_leave(gs_onst *s) {
             gs_onst_unmap(s->base, s->size);
         #endif
     #endif
-    gs_stack_limit = s->limit;
+    GS_SET_STACK_LIMIT(s->limit);
 }
 
 #ifdef _WIN32
@@ -94,7 +99,7 @@ static VOID WINAPI gs_onst_entry(LPVOID p) {
     if (hi > lo) {
         uintptr_t floor = lo + GS_STACK_HEADROOM;
         uintptr_t want = hi > s->need ? hi - s->need : 0;
-        gs_stack_limit = want > floor ? want : floor;
+        GS_SET_STACK_LIMIT(want > floor ? want : floor);
     }
     s->f(s->arg);
     SwitchToFiber(s->back);
@@ -180,7 +185,7 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     gs_onst_head = &s;
     gs_native_lo = (uintptr_t)base;
     gs_native_hi = (uintptr_t)base + total;
-    gs_stack_limit = (uintptr_t)base + page + GS_STACK_HEADROOM;
+    GS_SET_STACK_LIMIT((uintptr_t)base + page + GS_STACK_HEADROOM);
     swapcontext(&s.back, &s.ctx);
     gs_onst_leave(&s);
 }
@@ -190,9 +195,9 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     char here;
     uintptr_t sp = (uintptr_t)&here, saved = gs_stack_limit;
     uintptr_t want = budget > 0 && sp > (uintptr_t)budget ? sp - (uintptr_t)budget : sp;
-    if (want > gs_stack_limit) gs_stack_limit = want;
+    if (want > gs_stack_limit) GS_SET_STACK_LIMIT(want);
     f(arg);
-    gs_stack_limit = saved;
+    GS_SET_STACK_LIMIT(saved);
 }
 #endif
 #endif

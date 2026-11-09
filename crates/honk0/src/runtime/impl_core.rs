@@ -54,6 +54,16 @@ static GS_NORETURN void gs_end(int code);
    it is not known. */
 #define GS_STACK_HEADROOM (128u << 10)
 static GS_TLS uintptr_t gs_stack_limit;
+#ifdef GS_RUNTIME_OBJECT
+uintptr_t gs_main_stack_limit;
+#else
+static GS_UNUSED uintptr_t gs_main_stack_limit;
+#endif
+#define GS_SET_STACK_LIMIT(v) do { \
+    uintptr_t gs_lim_ = (v); \
+    gs_stack_limit = gs_lim_; \
+    if (gs_current_thread_id < 0) gs_main_stack_limit = gs_lim_; \
+} while (0)
 
 /* The failed check a gs_fail reports (effects §3.3): its Check member
    (gs_catch.rs's GS_K_*, 0 for an abort) and arguments, for a with Check
@@ -458,7 +468,7 @@ static GS_UNUSED void gs_native_stack_init(void) {
     gs_win_stack_bounds(&lo, &hi);
     if (hi > lo) {
         size_t room = hi - lo < 4 * (size_t)GS_STACK_HEADROOM ? (hi - lo) / 4 : GS_STACK_HEADROOM;
-        gs_stack_limit = lo + room;
+        GS_SET_STACK_LIMIT(lo + room);
     }
 }
 
@@ -631,7 +641,7 @@ static GS_UNUSED void gs_native_stack_init(void) {
         gs_native_hi = hi;
         /* A thread stack too small for the headroom keeps a quarter. */
         size_t room = hi - lo < 4 * (size_t)GS_STACK_HEADROOM ? (hi - lo) / 4 : GS_STACK_HEADROOM;
-        gs_stack_limit = lo + room;
+        GS_SET_STACK_LIMIT(lo + room);
     }
 }
 
