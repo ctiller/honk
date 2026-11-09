@@ -304,10 +304,31 @@ impl<'a> Bce<'a> {
             NodeKind::VarDecl { .. } => self.walk_var_decl(n),
             NodeKind::Assign { .. } => self.walk_assign(n),
             NodeKind::IncDec { .. } => self.walk_inc_dec(n),
-            NodeKind::Return { .. } => self.walk_return(n),
-            NodeKind::Break(_) => self.walk_break(n),
+            NodeKind::Return { vals, .. } => {
+                for v in vals.clone() {
+                    self.walk(v);
+                }
+                false
+            }
+            NodeKind::Break(v) => {
+                if let Some(v) = *v {
+                    self.walk(v);
+                }
+                false
+            }
             NodeKind::Continue => false,
-            NodeKind::Defer(_) => self.walk_defer(n),
+            NodeKind::Defer(body) => {
+                let body = *body;
+                if self.mode != Mode::Kills {
+                    let saved = std::mem::take(&mut self.flow);
+                    self.loop_depth += 1;
+                    self.walk(body);
+                    self.loop_depth -= 1;
+                    self.flow = saved;
+                }
+                self.strip_kills(body);
+                true
+            }
 
             // Default Node::BceWalk
             _ => {

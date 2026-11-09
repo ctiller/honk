@@ -56,6 +56,99 @@ static GS_UNUSED GS_NORETURN void gs_park(void) {
 
 #endif
 
+static GS_UNUSED void gs_err_write(const char *buf, size_t len) {
+    if (!len) return;
+#ifdef _WIN32
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, (DWORD)len, &written, NULL);
+#else
+    ssize_t w = write(2, buf, len);
+    (void)w;
+#endif
+}
+
+static GS_UNUSED const gs_fn_sym *gs_lookup_sym(uintptr_t pc) {
+    const gs_fn_sym *best = NULL;
+    uintptr_t best_addr = 0;
+    for (int64_t i = 0; i < gs_fn_syms_len; i++) {
+        uintptr_t a = (uintptr_t)gs_fn_syms_tab[i].addr;
+        if (a <= pc && a >= best_addr) {
+            best = &gs_fn_syms_tab[i];
+            best_addr = a;
+        }
+    }
+    if (!best || !best->name || pc - best_addr > (512u << 10)) return NULL;
+    return best;
+}
+
+static GS_UNUSED void gs_write_sym_frame(const gs_fn_sym *sym, int rep) {
+    char line[512];
+    char *p = gs_text(line, "  at ");
+    const char *nm = sym->name ? sym->name : "<unknown>";
+    for (int k = 0; nm[k] && p < line + 220; k++) *p++ = nm[k];
+    if (sym->file && sym->file[0]) {
+        p = gs_text(p, " (");
+        const char *fl = sym->file;
+        for (int k = 0; fl[k] && p < line + 440; k++) *p++ = fl[k];
+        if (sym->line > 0) {
+            *p++ = ':';
+            p = gs_dec(p, (uint64_t)sym->line);
+        }
+        *p++ = ')';
+    }
+    if (rep > 1) {
+        p = gs_text(p, " (repeated ");
+        p = gs_dec(p, (uint64_t)rep);
+        p = gs_text(p, " times)");
+    }
+    *p++ = '\n';
+    gs_err_write(line, (size_t)(p - line));
+}
+
+static GS_UNUSED void gs_print_stack_trace(void) {
+    if (!gs_fn_syms_tab || gs_fn_syms_len <= 0) return;
+    void *pcs[64];
+    int n = 0;
+#ifdef _WIN32
+    #ifndef __TINYC__
+        n = (int)CaptureStackBackTrace(0, 64, pcs, NULL);
+    #endif
+#elif defined(GS_HAS_BACKTRACE)
+    n = backtrace(pcs, 64);
+#endif
+    if (n <= 0) return;
+    fflush(stderr);
+    const gs_fn_sym *prev = NULL;
+    int rep = 0, shown = 0;
+    for (int i = 0; i < n; i++) {
+        const gs_fn_sym *sym = gs_lookup_sym((uintptr_t)pcs[i]);
+        if (!sym) continue;
+        if (sym == prev) {
+            rep++;
+            continue;
+        }
+        if (prev) {
+            if (shown < 24) gs_write_sym_frame(prev, rep);
+            shown++;
+        }
+        prev = sym;
+        rep = 1;
+    }
+    if (prev && shown < 24) {
+        gs_write_sym_frame(prev, rep);
+        shown++;
+    } else if (prev) {
+        shown++;
+    }
+    if (shown > 24) {
+        char tail[80];
+        char *p = gs_text(tail, "  ... (");
+        p = gs_dec(p, (uint64_t)(shown - 24));
+        p = gs_text(p, " more frames)\n");
+        gs_err_write(tail, (size_t)(p - tail));
+    }
+}
+
 static GS_UNUSED GS_NORETURN void gs_end(int code) {
 #ifdef GS_HOSTED_JIT
     gs_jit_exit(code);

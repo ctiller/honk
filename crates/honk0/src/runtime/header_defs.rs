@@ -222,6 +222,15 @@ typedef struct {
     int line;
 } gs_loc;
 
+typedef void (*gs_fn_ptr)(void);
+typedef struct {
+    gs_fn_ptr addr;
+    const char *name;
+    const char *file;
+    int line;
+} gs_fn_sym;
+GS_API void gs_register_syms(const gs_fn_sym *syms, int64_t count);
+
 GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
 /* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C

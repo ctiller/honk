@@ -404,6 +404,42 @@ impl<'a> CodeGen<'a> {
             workerregions = workerregions.max(stacks + tr);
         }
         let tot_stacks = mainstacks + self.globalregions as i64;
+        let mut sym_cnt = 2usize;
+        self.code.push_str("static void gs_program_init(int argc, char **argv);\nstatic const gs_fn_sym GS_UNUSED gs_fn_syms[] = {\n    { (gs_fn_ptr)gs_init_globals, \"<init_globals>\", \"\", 0 },\n    { (gs_fn_ptr)gs_program_init, NULL, NULL, 0 },\n");
+        let live_syms = self.livespecs.clone();
+        for sp in live_syms {
+            let sf = self.ast.fnspecs[sp].sf;
+            let qn_str = Self::c_str(self.ast.functions[sf].qname.as_bytes());
+            let ln = self.ast.functions[sf].line;
+            let fl_ref = self.file_ref(ln);
+            let ln_num = self.runtime_line(ln);
+            let cname = self.sinfo[&sp].cname.clone();
+            self.code.push_str(&format!(
+                "    {{ (gs_fn_ptr){cname}, {qn_str}, {fl_ref}, {ln_num} }},\n"
+            ));
+            sym_cnt += 1;
+            if self.program_budget(sp).is_some() {
+                self.code.push_str(&format!(
+                    "    {{ (gs_fn_ptr){cname}_stk, {qn_str}, {fl_ref}, {ln_num} }},\n"
+                ));
+                sym_cnt += 1;
+            }
+        }
+        let er_syms = self.erqueue.clone();
+        for sp in er_syms {
+            if let Some(er_name) = self.ernames.get(&sp).cloned().filter(|s| !s.is_empty()) {
+                let sf = self.ast.fnspecs[sp].sf;
+                let qn_str = Self::c_str(self.ast.functions[sf].qname.as_bytes());
+                let ln = self.ast.functions[sf].line;
+                let fl_ref = self.file_ref(ln);
+                let ln_num = self.runtime_line(ln);
+                self.code.push_str(&format!(
+                    "    {{ (gs_fn_ptr){er_name}, {qn_str}, {fl_ref}, {ln_num} }},\n"
+                ));
+                sym_cnt += 1;
+            }
+        }
+        self.code.push_str("};\n");
         self.code.push_str(&format!(
             "static void gs_program_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_rt_init(argc, argv, {mainstacks}, {tot_stacks}, {workerregions});\n"
         ));
@@ -426,7 +462,9 @@ impl<'a> CodeGen<'a> {
         for q in &qnames {
             self.code.push_str(&format!("    gs_qinit(&{q});\n"));
         }
-        self.code.push_str("    gs_gl = &gs_globals_main;\n    gs_init_globals();\n    gs_program_initialized = 1;\n}\n\n");
+        self.code.push_str(&format!(
+            "    gs_register_syms(gs_fn_syms, {sym_cnt});\n    gs_gl = &gs_globals_main;\n    gs_init_globals();\n    gs_program_initialized = 1;\n}}\n\n"
+        ));
         if self.library {
             let mc = self.main_call();
             self.code.push_str(&format!("void honk_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_program_init(argc, argv);\n{mc}}}\n\nvoid honk_exit(void) {{\n    if (!gs_program_initialized) return;\n    gs_rt_stop();\n    free(gs_stks);\n    gs_stks = NULL;\n    gs_nstks = 0;\n"));

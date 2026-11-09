@@ -64,8 +64,18 @@ static void gs_catch_throw(const void *msg, int64_t len);
 #define GS_FAIL_KIND(k, a, b, c) \
     (gs_fail_kind = (k), gs_fail_args[0] = (a), gs_fail_args[1] = (b), gs_fail_args[2] = (c))
 
+static const gs_fn_sym *gs_fn_syms_tab;
+static int64_t gs_fn_syms_len;
+static void gs_print_stack_trace(void);
+
+GS_API void gs_register_syms(const gs_fn_sym *syms, int64_t count) {
+    gs_fn_syms_tab = syms;
+    gs_fn_syms_len = count;
+}
+
 GS_API GS_NORETURN void gs_panic(const char *msg) {
     fprintf(stderr, "honk runtime error: %s\n", msg);
+    gs_print_stack_trace();
     gs_end(70);
 }
 
@@ -99,6 +109,7 @@ static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const ch
         fwrite(msg, 1, (size_t)len, stderr);
         if (file) fprintf(stderr, " (%s:%d)\n", file, line);
         else fputc('\n', stderr);
+        gs_print_stack_trace();
         gs_end(70);
     }
     memcpy(text, lead, (size_t)pre);
@@ -113,6 +124,7 @@ static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const ch
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
+    gs_print_stack_trace();
     gs_end(70);
 }
 
@@ -306,6 +318,7 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
         if ((uintptr_t)at - (uintptr_t)r->base < r->size) {
             char msg[GS_OVERFLOW_TEXT];
             fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
+            gs_print_stack_trace();
             gs_end(70);
         }
     }
@@ -361,6 +374,7 @@ static GS_UNUSED LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
         static const char msg[] = "honk runtime error: native call stack overflow\n";
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, sizeof(msg) - 1, &written, NULL);
+        gs_print_stack_trace();
         ExitProcess(70);
     }
     if (code != STATUS_ACCESS_VIOLATION)
@@ -386,15 +400,18 @@ static GS_UNUSED LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
                 DWORD written;
                 WriteFile(GetStdHandle(STD_ERROR_HANDLE), nomem, sizeof(nomem) - 1, &written,
                           NULL);
+                gs_print_stack_trace();
                 ExitProcess(70);
             }
             char msg[GS_OVERFLOW_TEXT];
             DWORD written;
             WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)gs_overflow_text(msg, r),
                       &written, NULL);
+            gs_print_stack_trace();
             ExitProcess(70);
         }
     }
+    gs_print_stack_trace();
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -491,6 +508,10 @@ static GS_UNUSED GS_NORETURN void gs_park(void) {
 #ifdef __linux__
 #include <ucontext.h>
 #endif
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__TINYC__)
+#include <execinfo.h>
+#define GS_HAS_BACKTRACE 1
+#endif
 #include <signal.h>
 #include <pthread.h>
 
@@ -521,6 +542,7 @@ static GS_UNUSED void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
             char msg[GS_OVERFLOW_TEXT];
             ssize_t w = write(2, msg, gs_overflow_text(msg, r));
             (void)w;
+            gs_print_stack_trace();
             _exit(70);
         }
     }
@@ -528,10 +550,12 @@ static GS_UNUSED void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
         static const char msg[] = "honk runtime error: native call stack overflow\n";
         ssize_t w = write(2, msg, sizeof(msg) - 1);
         (void)w;
+        gs_print_stack_trace();
         _exit(70);
     }
-    /* Not ours: the access faults again under what handled it before, the
-       default action or a sanitizer's report. */
+    /* Not ours: report the stack trace and let the access fault again under
+       what handled it before, the default action or a sanitizer's report. */
+    gs_print_stack_trace();
     sigaction(sig, sig == SIGSEGV ? &gs_prev_segv : &gs_prev_bus, NULL);
 }
 
@@ -543,6 +567,12 @@ static GS_UNUSED size_t gs_os_page_size(void) {
 
 static GS_UNUSED void gs_regions_init(void) {
     gs_page_size = gs_os_page_size();
+    #ifdef GS_HAS_BACKTRACE
+    {
+        void *bt_warm[1];
+        (void)backtrace(bt_warm, 1);
+    }
+    #endif
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = gs_fault_handler;

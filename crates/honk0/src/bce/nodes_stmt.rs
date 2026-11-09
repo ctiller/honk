@@ -730,35 +730,4 @@ impl<'a> Bce<'a> {
         }
         true
     }
-
-    pub fn walk_return(&mut self, n: NodeId) -> bool {
-        if let NodeKind::Return { ref vals, .. } = self.ast.nodes[n].kind {
-            for v in vals.clone() {
-                self.walk(v);
-            }
-        }
-        false
-    }
-
-    pub fn walk_break(&mut self, n: NodeId) -> bool {
-        if let NodeKind::Break(Some(v)) = self.ast.nodes[n].kind {
-            self.walk(v);
-        }
-        false
-    }
-
-    pub fn walk_defer(&mut self, n: NodeId) -> bool {
-        let NodeKind::Defer(body) = self.ast.nodes[n].kind else {
-            return true;
-        };
-        if self.mode != Mode::Kills {
-            let saved = std::mem::take(&mut self.flow);
-            self.loop_depth += 1;
-            self.walk(body);
-            self.loop_depth -= 1;
-            self.flow = saved;
-        }
-        self.strip_kills(body);
-        true
-    }
 }
