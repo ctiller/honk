@@ -117,6 +117,23 @@ impl Slots {
         }
         out
     }
+    fn projected_base(&self, ast: &Ast, obj: NodeId) -> Targets {
+        let base = self.address(ast, obj);
+        if ast.nodes[obj]
+            .expr_type
+            .is_some_and(|t| ast.types[t].is_ref_or_slice())
+        {
+            self.read(&base, ast.nodes[obj].expr_type, ast)
+                .get(&Vec::new())
+                .cloned()
+                .unwrap_or(Targets {
+                    unknown: true,
+                    ..Targets::default()
+                })
+        } else {
+            base
+        }
+    }
     pub fn address(&self, ast: &Ast, n: NodeId) -> Targets {
         match ast.nodes[n].kind {
             NodeKind::Ident { .. } => ast.nodes[n]
@@ -124,20 +141,7 @@ impl Slots {
                 .map(|v| Targets::one((v, Vec::new())))
                 .unwrap_or_default(),
             NodeKind::Dot { obj, .. } => {
-                let mut base = self.address(ast, obj);
-                if ast.nodes[obj]
-                    .expr_type
-                    .is_some_and(|t| ast.types[t].is_ref_or_slice())
-                {
-                    base = self
-                        .read(&base, ast.nodes[obj].expr_type, ast)
-                        .get(&Vec::new())
-                        .cloned()
-                        .unwrap_or(Targets {
-                            unknown: true,
-                            ..Targets::default()
-                        });
-                }
+                let mut base = self.projected_base(ast, obj);
                 if let Ok(i) = usize::try_from(ast.nodes[n].field_idx) {
                     base.places = base
                         .places
@@ -153,7 +157,7 @@ impl Slots {
                 base
             }
             NodeKind::Index { obj, idx } => {
-                let mut base = self.address(ast, obj);
+                let mut base = self.projected_base(ast, obj);
                 if let NodeKind::IntLit { val, .. } = ast.nodes[idx].kind {
                     if let Ok(i) = usize::try_from(val) {
                         base.places = base
