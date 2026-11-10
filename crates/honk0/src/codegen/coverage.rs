@@ -1,7 +1,7 @@
 //! Experimental source counters. The inventory precedes optimization; sites
 //! without emitted counters remain explicitly unmeasured. This is not yet a
 //! coverage-preserving IR pass: optimized-away sites cannot be called covered.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::{Ast, NodeKind};
@@ -22,6 +22,7 @@ struct Site {
 pub struct SourceCoverage {
     sites: BTreeMap<Site, usize>,
     emitted: Vec<bool>,
+    origins: BTreeMap<Site, &'static str>,
     sources: Vec<(String, String)>,
 }
 
@@ -41,31 +42,109 @@ fn quoted(s: &str) -> String {
     out
 }
 
+// Walk syntax children, not references into callee declarations. Nested
+// function bodies are classified independently through ast.functions.
+fn mark_subtree(ast: &Ast, root: usize, marked: &mut HashSet<usize>) {
+    let mut todo = vec![root];
+    while let Some(id) = todo.pop() {
+        if marked.insert(id) {
+            crate::clone::walk::children(ast, id, |child| todo.push(child));
+        }
+    }
+}
+
+fn source_origin(ast: &Ast, line: Line, origin: &'static str) -> &'static str {
+    let Some((path, source)) = ast.sources.get(line.file_idx) else {
+        return "unknown";
+    };
+    if path == crate::ast::programs::SOURCE {
+        return "generated";
+    }
+    if path.starts_with('<') || line.line == 0 || line.col == 0 {
+        return "unknown";
+    }
+    if source
+        .lines()
+        .nth(line.line - 1)
+        .and_then(|text| crate::diag::byte_of_col(text, line.col))
+        .is_none()
+    {
+        return "unknown";
+    }
+    origin
+}
+
 impl SourceCoverage {
     pub fn inventory(ast: &Ast) -> Self {
         let mut out = Self {
             sites: BTreeMap::new(),
             emitted: Vec::new(),
+            origins: BTreeMap::new(),
             sources: ast
                 .sources
                 .iter()
                 .map(|(p, s)| (p.clone(), fnv1a_hex16(s.as_bytes())))
                 .collect(),
         };
-        let mut add = |line, kind| {
-            out.sites.insert(Self::key(ast, line, kind), 0);
+        let mut ghost = HashSet::new();
+        let mut generated = HashSet::new();
+        for f in &ast.functions {
+            if f.is_proof || f.is_spec || f.is_property {
+                if let Some(body) = f.body {
+                    mark_subtree(ast, body, &mut ghost);
+                }
+                for contract in &f.contracts {
+                    mark_subtree(ast, contract.expr, &mut ghost);
+                }
+            }
+            if let Some(body) = f.by_block {
+                mark_subtree(ast, body, &mut ghost);
+            }
+        }
+        for (id, node) in ast.nodes.iter().enumerate() {
+            if matches!(
+                node.kind,
+                NodeKind::AssertStmt { .. }
+                    | NodeKind::ContractStmt(_)
+                    | NodeKind::CalcStmt(_)
+                    | NodeKind::RevealStmt { .. }
+            ) {
+                mark_subtree(ast, id, &mut ghost);
+            }
+        }
+        for (_, binding) in ast.surface.main_args.values() {
+            mark_subtree(ast, *binding, &mut generated);
+        }
+        let origin = |id| match (ghost.contains(&id), generated.contains(&id)) {
+            (true, true) => "unknown",
+            (true, false) => "ghost",
+            (false, true) => "generated",
+            _ => "runtime",
+        };
+        let mut add = |line, kind, origin| {
+            let key = Self::key(ast, line, kind);
+            let origin = source_origin(ast, line, origin);
+            out.origins
+                .entry(key.clone())
+                .and_modify(|old| {
+                    if *old != origin {
+                        *old = "unknown";
+                    }
+                })
+                .or_insert(origin);
+            out.sites.insert(key, 0);
         };
         for f in &ast.functions {
             if f.body.is_some() && !f.is_extern && !f.is_proof && !f.is_spec && !f.is_property {
-                add(f.line, "function");
+                add(f.line, "function", "runtime");
             }
         }
         for h in &ast.handlers {
             for m in &h.members {
-                add(m.line, "function");
+                add(m.line, "function", "runtime");
             }
         }
-        for node in &ast.nodes {
+        for (id, node) in ast.nodes.iter().enumerate() {
             match &node.kind {
                 NodeKind::Block { stmts, .. } => {
                     for &n in stmts {
@@ -82,25 +161,29 @@ impl SourceCoverage {
                                 | NodeKind::CalcStmt(_)
                                 | NodeKind::RevealStmt { .. }
                         ) {
-                            add(ast.nodes[n].line, "statement");
+                            add(ast.nodes[n].line, "statement", origin(n));
                         }
                     }
                 }
                 NodeKind::IfExpr { cond, .. } | NodeKind::While { cond, .. } => {
-                    add(ast.nodes[*cond].line, "true");
-                    add(ast.nodes[*cond].line, "false");
+                    add(ast.nodes[*cond].line, "true", origin(id));
+                    add(ast.nodes[*cond].line, "false", origin(id));
+                }
+                NodeKind::ForLoop { .. } => {
+                    add(node.line, "loop_entered", origin(id));
+                    add(node.line, "loop_exhausted", origin(id));
                 }
                 NodeKind::Binary {
                     op: TType::AndAnd | TType::OrOr,
                     ..
                 } => {
-                    add(node.line, "rhs_entered");
-                    add(node.line, "rhs_skipped");
+                    add(node.line, "rhs_entered", origin(id));
+                    add(node.line, "rhs_skipped", origin(id));
                 }
                 NodeKind::MatchExpr { arms, .. } => {
                     for arm in arms {
                         if let Some(pattern) = &arm.pat {
-                            add(pattern.at, "match_arm");
+                            add(pattern.at, "match_arm", origin(id));
                         }
                     }
                 }
@@ -116,7 +199,11 @@ impl SourceCoverage {
 
     fn key(ast: &Ast, line: Line, kind: &'static str) -> Site {
         Site {
-            file: ast.sources[line.file_idx].0.clone(),
+            file: ast
+                .sources
+                .get(line.file_idx)
+                .map(|s| s.0.clone())
+                .unwrap_or_else(|| format!("<unknown-source:{}>", line.file_idx)),
             line: line.line,
             column: line.col,
             kind,
@@ -137,11 +224,11 @@ impl SourceCoverage {
             .collect::<Vec<_>>()
             .join(",");
         let sites = self.sites.iter().map(|(s, id)| format!(
-            "{{\"id\":{id},\"file\":{},\"line\":{},\"column\":{},\"kind\":{},\"emitted\":{}}}",
-            quoted(&s.file), s.line, s.column, quoted(s.kind), self.emitted[*id]
+            "{{\"id\":{id},\"file\":{},\"line\":{},\"column\":{},\"kind\":{},\"emitted\":{},\"origin\":{}}}",
+            quoted(&s.file), s.line, s.column, quoted(s.kind), self.emitted[*id], quoted(self.origins[s])
         )).collect::<Vec<_>>().join(",");
         format!(
-            "{{\"version\":1,\"scope\":\"emitted source sites; optimized-away sites remain unmeasured\",\"files\":[{files}],\"sites\":[{sites}]}}"
+            "{{\"version\":1,\"scope\":\"inventoried sites with explicit origin; unemitted sites remain unmeasured\",\"files\":[{files}],\"sites\":[{sites}]}}"
         )
     }
 }
@@ -161,6 +248,10 @@ impl CodeGen<'_> {
 
     pub fn coverage_short_circuit(&mut self, line: Line, value: String) -> String {
         self.coverage_choice(line, value, "rhs_entered", "rhs_skipped")
+    }
+
+    pub fn coverage_loop(&mut self, line: Line, value: String) -> String {
+        self.coverage_choice(line, value, "loop_entered", "loop_exhausted")
     }
 
     fn coverage_choice(
