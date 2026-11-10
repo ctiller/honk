@@ -695,10 +695,10 @@ impl<'a> Bce<'a> {
         if !known {
             return self.kill_by_call();
         }
-        let an: Vec<NodeId> = match &self.ast.nodes[c].kind {
-            NodeKind::Call { args, trailing, .. } => args.iter().chain(trailing).copied().collect(),
-            _ => Vec::new(),
-        };
+        let mut an = self.ast.arg_nodes(c);
+        if let NodeKind::Call { trailing, .. } = &self.ast.nodes[c].kind {
+            an.extend(trailing.iter().copied());
+        }
         self.apply_effects(&e, &an);
     }
 }
