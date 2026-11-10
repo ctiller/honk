@@ -20,11 +20,12 @@ import .tc_resource_calls;
 
 struct State {
     moved: core::List, reachable: bool, results: core::List,
+    moved_places: core::List, projecting: bool,
     available: core::List, slots: resource_slots::Slots, loans: core::List,
     calls: core::List, effects: bool, owners: core::List, track: bool, collecting: bool,
 }
 struct Exits { next: State, returns: State, breaks: State, continues: State }
-fn absent() -> State { State { moved: core::empty(), reachable: false, results: core::empty(), available: core::empty(),
+fn absent() -> State { State { moved: core::empty(), moved_places: core::empty(), projecting: false, reachable: false, results: core::empty(), available: core::empty(),
     slots: resource_slots::empty(), loans: core::empty(), calls: core::empty(), effects: false,
     owners: core::empty(), track: false, collecting: false } }
 fn exits(s: State) -> Exits { Exits { next: s, returns: absent(), breaks: absent(), continues: absent() } }
@@ -37,6 +38,7 @@ fn union(a: State, b: State) -> State {
         if !core::contains(result.moved, v) { result.moved = core::push(result.moved, v); }
     }
     result.available=resource_data::union(result.available,b.available);
+    result.moved_places=resource_data::union(result.moved_places,b.moved_places);
     result.loans=resource_data::union(result.loans,b.loans);
     result.slots=resource_slots::join(result.slots,b.slots);
     return result;
@@ -48,6 +50,15 @@ fn without(xs: core::List, v: i64) -> core::List {
     var result = core::empty();
     for i in 0..core::len(xs) { let x = core::at(xs, i); if x != v { result = core::push(result, x); } }
     return result;
+}
+fn without_covered(xs: core::List, place: i64) -> core::List {
+    var result=core::empty();
+    for i in 0..core::len(xs) {let p=core::at(xs,i);if !resource_place::prefix(place,p) {result=core::push(result,p);} }
+    return result;
+}
+fn overlaps_moved(xs: core::List, place: i64) -> bool {
+    for i in 0..core::len(xs) {if resource_place::overlaps(core::at(xs,i),place) {return true;} }
+    return false;
 }
 fn linear(t: i64, seen: core::List) -> bool {
     if t < 0 || core::contains(seen, t) { return false; }
@@ -178,10 +189,10 @@ fn looping(cond: i64, body: i64, s: State, may_skip: bool) -> Exits {
         let back = union(step.next, step.continues);
         step.next = absent(); step.breaks = absent(); step.continues = absent();
         out = merge(out, step);
-        let before = core::len(entry.moved);let slots=entry.slots;
+        let before = core::len(entry.moved);let before_places=core::len(entry.moved_places);let slots=entry.slots;
         if !back.reachable { break; }
         entry = union(entry, back);
-        if core::len(entry.moved) == before && resource_slots::same(entry.slots,slots) { break; }
+        if core::len(entry.moved) == before && core::len(entry.moved_places)==before_places && resource_slots::same(entry.slots,slots) { break; }
     }
     return out;
 }
@@ -208,11 +219,12 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             let v = binding(n);
             var result = s;
             if v>=0 && (!s.effects || core::contains(s.owners,v)) {
-                if !s.collecting && core::contains(s.moved,v) {error(n,core::Core::vardefs()[v].name,false);}
+                if !s.collecting && (core::contains(s.moved,v) || ((moving || !s.projecting) && overlaps_moved(s.moved_places,resource_place::id(v,0)))) {error(n,core::Core::vardefs()[v].name,false);}
                 if moving {
                     let id=core::map_get(core::TAG_RESOURCE_LIVE,n,0);let live=if id>=0 {core::pair_list(id)} else {core::empty()};
                     if !s.collecting && (core::contains(s.loans,v) || resource_slots::borrowed(s.slots,v,live)) {borrow_error(n,v);}
                     result.moved=resource_data::add(result.moved,v);result.available=without(result.available,v);
+                    result.moved_places=without_covered(result.moved_places,resource_place::id(v,0));
                 }
             }
             return exits(result);
@@ -258,6 +270,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             if out.next.reachable {for i in 0..core::len(defs) {let v=core::at(defs,i);
                 if s.track {out.next.slots=if i<core::len(d.inits) {resource_slots::bind(out.next.slots,v,core::at(d.inits,i))} else {resource_slots::bind_unknown(out.next.slots,v)};}
                 out.next.moved=without(out.next.moved,v);out.next.available=resource_data::add(out.next.available,v);
+                out.next.moved_places=without_covered(out.next.moved_places,resource_place::id(v,0));
             }}
             return out;
         },
@@ -312,8 +325,13 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                     let at=resource_slots::address(out.next.slots,a.lhs);if s.collecting {record_address(a.lhs,at);}
                     out.next.slots=resource_slots::store(out.next.slots,at,resource_slots::converted(out.next.slots,a.rhs,t));
                 }
-                let v = binding(a.lhs);
-                if v >= 0 { out.next.moved = without(out.next.moved, v);out.next.available=resource_data::add(out.next.available,v); }
+                let place=resource_place::node(a.lhs);
+                let v=if place>=0 && linear(t,core::empty()) {core::Core::pairs()[place].a} else {-1};
+                if v >= 0 {
+                    out.next.moved_places=without_covered(out.next.moved_places,place);
+                    if core::Core::pairs()[place].b==0 {out.next.moved=without(out.next.moved,v);}
+                    out.next.available=resource_data::add(out.next.available,v);
+                }
                 else { let next = out.next; out.next = absent(); out = merge(out, eval(a.lhs, next, false)); }
             }
             return out;
@@ -334,7 +352,28 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             if a.cap_expr >= 0 && out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(a.cap_expr, next, false)); }
             return out;
         },
-        Dot d => { return eval(d.obj, s, false); },
+        Dot d => {
+            var projected=s;projected.projecting=true;
+            var out=eval(d.obj,projected,false);
+            out.next.projecting=s.projecting;out.returns.projecting=s.projecting;
+            out.breaks.projecting=s.projecting;out.continues.projecting=s.projecting;
+            let place=resource_place::node(n);
+            let t=core::Core::nodes()[n].expr_type;
+            if out.next.reachable && place>=0 && linear(t,core::empty()) {
+                var unavailable=false;
+                for i in 0..core::len(out.next.moved_places) {let p=core::at(out.next.moved_places,i);
+                    if resource_place::prefix(p,place) || ((moving || !s.projecting) && resource_place::prefix(place,p)) {unavailable=true;}
+                }
+                if !s.collecting && unavailable {error(d.obj,core::Core::vardefs()[core::Core::pairs()[place].a].name,false);}
+                if moving {
+                    let v=core::Core::pairs()[place].a;
+                    let id=core::map_get(core::TAG_RESOURCE_LIVE,n,0);let live=if id>=0 {core::pair_list(id)} else {core::empty()};
+                    if !s.collecting && (core::contains(out.next.loans,v) || resource_slots::borrowed(out.next.slots,v,live)) {borrow_error(d.obj,v);}
+                    out.next.moved_places=resource_data::add(out.next.moved_places,place);
+                }
+            }
+            return out;
+        },
         Unary u => { return eval(u.expr, s, false); },
         WithExpr w => {
             var out = sequence(w.handler_args, s, false);

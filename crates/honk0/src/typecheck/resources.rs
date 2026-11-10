@@ -1,19 +1,17 @@
 //! Availability of linear bindings over the typed execution graph.
-use std::collections::{HashMap, HashSet};
-
 use crate::ast::*;
 use crate::diag::{Diagnostic, Line};
-
+use std::collections::{HashMap, HashSet};
 mod calls;
-
 #[derive(Clone, Default)]
 struct State(
     HashSet<VarDefId>,
     HashSet<VarDefId>,
     HashSet<VarDefId>,
     super::resource_slots::Slots,
+    HashSet<FieldPath>,
+    bool,
 );
-
 #[derive(Default)]
 struct Exits {
     next: Option<State>,
@@ -29,6 +27,7 @@ fn join(a: &mut Option<State>, b: Option<State>) {
         a.1.extend(b.1);
         a.2.extend(b.2);
         a.3.join(&b.3);
+        a.4.extend(b.4);
     }
 }
 
@@ -194,7 +193,7 @@ impl Check<'_> {
         if self.effects_only && !self.replay_owners.contains(&v) {
             return;
         }
-        if s.0.contains(&v) {
+        if s.0.contains(&v) || ((moving || !s.5) && s.4.iter().any(|p| p.0 == v)) {
             self.errors.push((
                 self.ast.nodes[n].line,
                 format!(
@@ -215,6 +214,7 @@ impl Check<'_> {
                 ));
             }
             s.0.insert(v);
+            s.4.retain(|p| p.0 != v);
             s.1.remove(&v);
         }
     }
@@ -306,15 +306,16 @@ impl Check<'_> {
             let mut back = step.next.take();
             join(&mut back, step.continues.take());
             out.merge(step);
-            let before = (entry.0.clone(), entry.3.clone());
+            let before = (entry.0.clone(), entry.3.clone(), entry.4.clone());
             if let Some(back) = back {
                 entry.0.extend(back.0);
                 entry.1.extend(back.1);
                 entry.3.join(&back.3);
+                entry.4.extend(back.4);
             } else {
                 break;
             }
-            if entry.0 == before.0 && entry.3 == before.1 {
+            if entry.0 == before.0 && entry.3 == before.1 && entry.4 == before.2 {
                 break;
             }
         }
@@ -409,6 +410,7 @@ impl Check<'_> {
                             }
                         }
                         s.0.remove(&v);
+                        s.4.retain(|p| p.0 != v);
                         s.1.insert(v);
                     }
                 }
@@ -530,8 +532,13 @@ impl Check<'_> {
                         let value = s.3.converted(self.ast, rhs, lt);
                         s.3.store(&at, &value);
                     }
-                    if let Some(v) = self.binding(lhs) {
-                        s.0.remove(&v);
+                    let assigned = super::resource_places::place(self.ast, lhs)
+                        .filter(|_| lt.is_some_and(|t| self.linear(t)));
+                    if let Some((v, path)) = assigned {
+                        if path.is_empty() {
+                            s.0.remove(&v);
+                        }
+                        s.4.retain(|p| p.0 != v || !p.1.starts_with(&path));
                         s.1.insert(v);
                         out.next = Some(s);
                     } else {
@@ -570,7 +577,57 @@ impl Check<'_> {
                     s,
                 )
             }
-            NodeKind::Dot { obj, .. } => self.eval(obj, s, false),
+            NodeKind::Dot { obj, .. } => {
+                let mut projected = s;
+                let old = projected.5;
+                projected.5 = true;
+                let mut out = self.eval(obj, projected, false);
+                for s in [
+                    &mut out.next,
+                    &mut out.returns,
+                    &mut out.breaks,
+                    &mut out.continues,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    s.5 = old;
+                }
+                if let Some(s) = &mut out.next
+                    && let Some(place) = super::resource_places::place(self.ast, n)
+                    && self.ast.nodes[n].expr_type.is_some_and(|t| self.linear(t))
+                {
+                    if s.4.iter().any(|p| {
+                        p.0 == place.0
+                            && (place.1.starts_with(&p.1)
+                                || ((moving || !old) && p.1.starts_with(&place.1)))
+                    }) {
+                        self.errors.push((
+                            self.ast.nodes[obj].line,
+                            format!(
+                                "tracked value {} is used after it was moved",
+                                self.ast.vardefs[place.0].name
+                            ),
+                        ));
+                    }
+                    if moving {
+                        let live = self.live_after.get(&n).cloned().unwrap_or_default();
+                        if !self.collecting
+                            && (s.3.borrowed(place.0, &live) || s.2.contains(&place.0))
+                        {
+                            self.errors.push((
+                                self.ast.nodes[obj].line,
+                                format!(
+                                    "cannot move tracked value {} while borrowed",
+                                    self.ast.vardefs[place.0].name
+                                ),
+                            ));
+                        }
+                        s.4.insert(place);
+                    }
+                }
+                out
+            }
             NodeKind::Unary { expr, .. } => self.eval(expr, s, false),
             NodeKind::WithExpr {
                 handler_args, body, ..

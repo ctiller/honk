@@ -54,6 +54,8 @@ impl Check<'_> {
         let result_ty = rets.first().copied();
         let old_values = s.3.values.clone();
         let old_result = std::mem::take(&mut s.3.result);
+        let old_projecting = s.5;
+        s.5 = false;
         let old_roots = s.3.known.clone();
         let owned = (s.0.clone(), s.1.clone(), s.2.clone());
         for (&v, &arg) in params.iter().zip(args) {
@@ -91,12 +93,14 @@ impl Check<'_> {
         let domain: HashSet<_> = owned.0.iter().chain(&owned.1).copied().collect();
         s.0.retain(|v| domain.contains(v));
         s.1.retain(|v| domain.contains(v));
+        s.4.retain(|p| domain.contains(&p.0));
         s.2 = owned.2;
         s.3.refs.retain(|p, _| old_roots.contains(&p.0));
         s.3.known = old_roots;
         s.3.values = old_values;
         s.3.values.insert(n, values);
         s.3.result = old_result;
+        s.5 = old_projecting;
         s
     }
 }
