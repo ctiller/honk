@@ -289,6 +289,24 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
+
+/* The acceptance runner forks a bounded number of compiler workers only
+   after every source file has been checked and the runtime object exists.
+   Each worker publishes one batch executable by atomic rename. */
+GS_API int64_t gs_os_worker_fork(void) {
+    fflush(stdout); fflush(stderr);
+    return (int64_t)fork();
+}
+
+GS_API void gs_os_worker_exit(int64_t status) { _exit((int)status); }
+
+GS_API int64_t gs_os_worker_wait(int64_t pid) {
+    int status = 0;
+    pid_t got;
+    do got = waitpid((pid_t)pid, &status, 0); while (got < 0 && errno == EINTR);
+    if (got < 0 || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
 #else
 /* One argument quoted for CommandLineToArgvW's rules, appended to cmd
    (UTF-8): backslashes double only before a quote. */
@@ -418,5 +436,8 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     (void)argv; (void)argc; (void)cwd; (void)seconds; (void)out; (void)err;
     return -1;
 }
+GS_API int64_t gs_os_worker_fork(void) { return -1; }
+GS_API void gs_os_worker_exit(int64_t status) { (void)status; }
+GS_API int64_t gs_os_worker_wait(int64_t pid) { (void)pid; return -1; }
 #endif
 "#####;
