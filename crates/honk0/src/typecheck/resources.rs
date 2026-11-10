@@ -158,7 +158,7 @@ impl Check<'_> {
                                 .and_then(|i| names.get(i))
                         })
                         .copied()
-                        .unwrap_or(self.ast.nodes[at].line),
+                        .unwrap_or(self.ast.vardefs[v].line),
                     format!(
                         "tracked value {} of type {} is dropped without discharging its obligation",
                         self.ast.vardefs[v].name, name
