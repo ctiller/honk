@@ -240,7 +240,7 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
             if (now >= deadline) {
                 kill(-pid, timed_out ? SIGKILL : SIGTERM);
                 deadline = timed_out ? 0 : now + 2000000000;
-                timed_out = 1;
+                timed_out++;
             }
             if (deadline) {
                 int64_t ns = deadline - now;
@@ -271,7 +271,8 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     gs_os_close_pipe(op); gs_os_close_pipe(ep);
     if (done[0] >= 0) close(done[0]);
     if (failed || w.error) return -1;
-    if (timed_out) return 124;
+    /* GNU timeout -k 2 reports the KILL escalation as 128 + SIGKILL. */
+    if (timed_out) return timed_out > 1 ? 128 + SIGKILL : 124;
     if (WIFEXITED(w.status)) return WEXITSTATUS(w.status);
     if (WIFSIGNALED(w.status)) return 128 + WTERMSIG(w.status);
     return -1;
