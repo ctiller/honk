@@ -4,8 +4,15 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diag::{Diagnostic, Line};
 
+mod calls;
+
 #[derive(Clone, Default)]
-struct State(HashSet<VarDefId>, HashSet<VarDefId>);
+struct State(
+    HashSet<VarDefId>,
+    HashSet<VarDefId>,
+    HashSet<VarDefId>,
+    super::resource_slots::Slots,
+);
 
 #[derive(Default)]
 struct Exits {
@@ -20,6 +27,8 @@ fn join(a: &mut Option<State>, b: Option<State>) {
         let a = a.get_or_insert_with(State::default);
         a.0.extend(b.0);
         a.1.extend(b.1);
+        a.2.extend(b.2);
+        a.3.join(&b.3);
     }
 }
 
@@ -43,6 +52,13 @@ struct Check<'a> {
     linear: HashMap<TypeId, bool>,
     errors: Vec<(Line, String)>,
     results: Vec<TypeId>,
+    live_after: HashMap<NodeId, HashSet<FieldPath>>,
+    calls: HashSet<FnSpecId>,
+    effects_only: bool,
+    replay_owners: HashSet<VarDefId>,
+    track_slots: bool,
+    collecting: bool,
+    addresses: HashMap<NodeId, super::resource_slots::Targets>,
 }
 
 impl Check<'_> {
@@ -133,6 +149,9 @@ impl Check<'_> {
     }
 
     fn exit_scope(&mut self, out: &Exits, defs: &[VarDefId], at: NodeId) {
+        if self.effects_only {
+            return;
+        }
         for &v in defs {
             let Some(t) = self.ast.vardefs[v].ty else {
                 continue;
@@ -172,6 +191,9 @@ impl Check<'_> {
         let Some(v) = self.binding(n) else {
             return;
         };
+        if self.effects_only && !self.replay_owners.contains(&v) {
+            return;
+        }
         if s.0.contains(&v) {
             self.errors.push((
                 self.ast.nodes[n].line,
@@ -182,6 +204,16 @@ impl Check<'_> {
             ));
         }
         if moving {
+            let live = self.live_after.get(&n).cloned().unwrap_or_default();
+            if !self.collecting && (s.3.borrowed(v, &live) || s.2.contains(&v)) {
+                self.errors.push((
+                    self.ast.nodes[n].line,
+                    format!(
+                        "cannot move tracked value {} while borrowed",
+                        self.ast.vardefs[v].name
+                    ),
+                ));
+            }
             s.0.insert(v);
             s.1.remove(&v);
         }
@@ -274,21 +306,43 @@ impl Check<'_> {
             let mut back = step.next.take();
             join(&mut back, step.continues.take());
             out.merge(step);
-            let before = entry.0.len();
+            let before = (entry.0.clone(), entry.3.clone());
             if let Some(back) = back {
                 entry.0.extend(back.0);
                 entry.1.extend(back.1);
+                entry.3.join(&back.3);
             } else {
                 break;
             }
-            if entry.0.len() == before {
+            if entry.0 == before.0 && entry.3 == before.1 {
                 break;
             }
         }
         out
     }
 
-    fn eval(&mut self, n: NodeId, mut s: State, moving: bool) -> Exits {
+    fn eval(&mut self, n: NodeId, s: State, moving: bool) -> Exits {
+        let mut out = self.eval_inner(n, s, moving);
+        if self.track_slots
+            && let Some(s) = &mut out.next
+        {
+            if self.collecting
+                && matches!(
+                    self.ast.nodes[n].kind,
+                    NodeKind::Dot { .. } | NodeKind::Index { .. }
+                )
+            {
+                self.addresses
+                    .entry(n)
+                    .or_default()
+                    .join(&s.3.address(self.ast, n));
+            }
+            s.3.finish(self.ast, n);
+        }
+        out
+    }
+
+    fn eval_inner(&mut self, n: NodeId, mut s: State, moving: bool) -> Exits {
         match self.ast.nodes[n].kind.clone() {
             NodeKind::Ident { .. } => {
                 self.mention(n, &mut s, moving);
@@ -332,6 +386,7 @@ impl Check<'_> {
                 out
             }
             NodeKind::VarDecl { inits, by_ref, .. } => {
+                let initializers = inits.clone();
                 let inputs = inits
                     .into_iter()
                     .enumerate()
@@ -345,20 +400,33 @@ impl Check<'_> {
                     .collect::<Vec<_>>();
                 let mut out = self.sequence(inputs, s);
                 if let Some(s) = &mut out.next {
-                    for v in &self.ast.nodes[n].defs {
-                        s.0.remove(v);
-                        s.1.insert(*v);
+                    for (i, &v) in self.ast.nodes[n].defs.iter().enumerate() {
+                        if self.track_slots {
+                            if let Some(&init) = initializers.get(i) {
+                                s.3.bind(self.ast, v, init);
+                            } else {
+                                s.3.bind_unknown(self.ast, v);
+                            }
+                        }
+                        s.0.remove(&v);
+                        s.1.insert(v);
                     }
                 }
                 out
             }
             NodeKind::Return { vals, .. } => {
+                let first = vals.first().copied();
                 let inputs = vals
                     .into_iter()
                     .enumerate()
                     .map(|(i, v)| (v, self.moves_to(self.results.get(i).copied())))
                     .collect::<Vec<_>>();
                 let mut out = self.sequence(inputs, s);
+                if let Some(s) = &mut out.next
+                    && let Some(v) = first
+                {
+                    s.3.result = s.3.converted(self.ast, v, self.results.first().copied());
+                }
                 join(&mut out.returns, out.next.take());
                 out
             }
@@ -386,12 +454,17 @@ impl Check<'_> {
                 let spec = info.and_then(|i| i.spec);
                 let params = spec
                     .map(|i| self.ast.fnspecs[i].params.clone())
+                    .or_else(|| {
+                        info.filter(|i| i.fv_body.is_some())
+                            .map(|i| i.fv_params.clone())
+                    })
                     .unwrap_or_default();
                 let mut inputs = Vec::new();
                 if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
                     inputs.push(obj);
                 }
                 inputs.extend(args);
+                let arg_nodes = inputs.clone();
                 let inputs = inputs
                     .into_iter()
                     .enumerate()
@@ -405,11 +478,58 @@ impl Check<'_> {
                         (n, spec.is_some() && !lend)
                     })
                     .collect::<Vec<_>>();
-                self.sequence(inputs, s)
+                let inherited = s.2.clone();
+                let mut out = Exits::next(s);
+                for (arg, moving) in inputs {
+                    if let Some(s) = out.next.take() {
+                        out.merge(self.eval(arg, s, moving));
+                    }
+                    if self.track_slots
+                        && let Some(s) = &mut out.next
+                    {
+                        let idx = arg_nodes.iter().position(|&a| a == arg).unwrap_or(0);
+                        let dest = params.get(idx).and_then(|&v| self.ast.vardefs[v].ty);
+                        let value = s.3.converted(self.ast, arg, dest);
+                        for &owner in &s.1 {
+                            if self.ast.vardefs[owner].ty.is_some_and(|t| self.linear(t))
+                                && s.3.loans(&value, owner)
+                            {
+                                s.2.insert(owner);
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = out.next.take() {
+                    out.next = Some(self.call_slots(n, spec, &arg_nodes, s));
+                }
+                for s in [
+                    &mut out.next,
+                    &mut out.returns,
+                    &mut out.breaks,
+                    &mut out.continues,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    s.2 = inherited.clone();
+                }
+                out
             }
-            NodeKind::Assign { lhs, rhs, .. } => {
+            NodeKind::Assign { op, lhs, rhs } => {
                 let mut out = self.eval(rhs, s, true);
                 if let Some(mut s) = out.next.take() {
+                    let lt = self.ast.nodes[lhs].expr_type;
+                    if self.track_slots
+                        && (op == crate::token::TType::DotAssign
+                            || !lt.is_some_and(|t| self.ast.types[t].is_ref_or_slice()))
+                    {
+                        let at = s.3.address(self.ast, lhs);
+                        if self.collecting {
+                            self.addresses.entry(lhs).or_default().join(&at);
+                        }
+                        let value = s.3.converted(self.ast, rhs, lt);
+                        s.3.store(&at, &value);
+                    }
                     if let Some(v) = self.binding(lhs) {
                         s.0.remove(&v);
                         s.1.insert(v);
@@ -473,6 +593,23 @@ impl Check<'_> {
     }
 }
 
+pub(super) fn is_linear(ast: &Ast, t: TypeId) -> bool {
+    Check {
+        ast,
+        linear: HashMap::new(),
+        errors: Vec::new(),
+        results: Vec::new(),
+        live_after: HashMap::new(),
+        calls: HashSet::new(),
+        effects_only: false,
+        replay_owners: HashSet::new(),
+        track_slots: false,
+        collecting: false,
+        addresses: HashMap::new(),
+    }
+    .linear(t)
+}
+
 pub fn check(ast: &mut Ast) {
     if !ast.diagnostics.is_empty() {
         return;
@@ -482,7 +619,15 @@ pub fn check(ast: &mut Ast) {
         linear: HashMap::new(),
         errors: Vec::new(),
         results: Vec::new(),
+        live_after: HashMap::new(),
+        calls: HashSet::new(),
+        effects_only: false,
+        replay_owners: HashSet::new(),
+        track_slots: false,
+        collecting: false,
+        addresses: HashMap::new(),
     };
+    checker.collecting = true;
     for spec in ast.fnspecs.iter() {
         // Program run/abandon bodies implement primitive handle discharge.
         let f = &ast.functions[spec.sf];
@@ -490,6 +635,34 @@ pub fn check(ast: &mut Ast) {
             continue;
         }
 
+        checker.track_slots = ast.surface.resource_borrow_functions.contains(&spec.id);
+        checker.results = spec.rets.clone();
+        if let Some(body) = spec.body {
+            let mut s = State::default();
+            s.1.extend(spec.params.iter().copied());
+            let out = checker.eval(body, s, checker.moves_to(spec.rets.first().copied()));
+            checker.exit_scope(&out, &spec.params, body);
+        }
+    }
+    checker.collecting = false;
+    checker.errors.clear();
+    let mut liveness = super::resource_liveness::Liveness::new(ast, &checker.addresses);
+    for spec in ast.fnspecs.iter() {
+        if ast.surface.resource_borrow_functions.contains(&spec.id)
+            && let Some(body) = spec.body
+        {
+            liveness.function(body);
+        }
+    }
+    checker.live_after = liveness.after;
+    for spec in ast.fnspecs.iter() {
+        // Program run/abandon bodies implement primitive handle discharge.
+        let f = &ast.functions[spec.sf];
+        if ast.sources[f.line.file_idx].0 == crate::ast::programs::SOURCE {
+            continue;
+        }
+
+        checker.track_slots = ast.surface.resource_borrow_functions.contains(&spec.id);
         checker.results = spec.rets.clone();
         if let Some(body) = spec.body {
             let mut s = State::default();

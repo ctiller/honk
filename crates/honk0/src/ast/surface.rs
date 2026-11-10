@@ -20,6 +20,8 @@ pub struct Surface {
     pub format_call_at: HashMap<super::Line, super::Line>,
     /// Where a relative reference type's `in pool` names its pool.
     pub pool_at: HashMap<super::TypeId, super::Line>,
+    /// Typed functions containing linear-owner accesses.
+    pub resource_borrow_functions: HashSet<super::FnSpecId>,
     /// Where each name of a declaration is written.
     pub decl_names_at: HashMap<NodeId, Vec<super::Line>>,
     /// Where a declaration's `: type` annotation starts, by the declaration's own position.

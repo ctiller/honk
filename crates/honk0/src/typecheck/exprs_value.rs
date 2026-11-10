@@ -327,6 +327,7 @@ impl<'a> TypeCheck<'a> {
         v.refcopies = copied.refcopies;
         self.ast.nodes[*n].expr_type = v.ty;
         self.record_val(*n, &v);
+        self.record_resource_borrowers(*n);
         v
     }
 
