@@ -66,7 +66,10 @@ before code emission):
   `tracked struct` and `tracked enum` declare move-only values (exec or
   ghost). One may end its scope unmoved only where its type's (for an enum
   value, its variant's) `discharge requires P(it);` holds (proved, or assumed
-  in admit mode); one whose type has no such clause must be moved.
+  in admit mode); one whose type has no such clause must be moved. Storage
+  ownership and tracked values obey the same resource-flow rules (language
+  §9.8), including parameters, results, aggregates, and every control-flow
+  path. Admission does not permit duplication or use after move.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   post-rewrite ghost model `Fn`, plus built-in properties:

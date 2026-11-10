@@ -47,7 +47,8 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   named constants may overlap if they alias the same underlying value.
 * **Value vs reference binders**: arm binders are explicit about copy vs
   reference. `Circle c =>` binds the payload *by value*: a copy that cannot
-  be written to, just as a `for` copy cannot (§6.5). `Circle &c =>` (or
+  be written to, just as a `for` copy cannot (§6.5). A linear payload
+  moves instead (§9.8). `Circle &c =>` (or
   `Circle& c =>`) binds the payload *by reference*.
 * **Reference binding restrictions**: `&`-binders are legal only on
   **variable-mode** payloads (whether the scrutinee is a value or a
@@ -90,11 +91,11 @@ let a = area(s);     // s: Shape — dispatches on the tag, like a match
   `match`: every variant must have exactly one applicable overload, and
   return types must agree. All arms construct nonfixed results in the
   same destination (§4.3).
-* Parameter types choose copy or reference as match binders do
+* Parameter types choose value transfer or reference as match binders do
   (`Shape.Circle` vs `Shape.Circle&`): a fixed-mode or resizable
   scrutinee dispatches only to by-value variant parameters (§3.5), and a
   payload holding self-relative references dispatches only to by-reference
-  parameters (§3.9).
+  parameters (§3.9). By-value dispatch moves a linear resource (§9.8).
 * Dispatch occurs on exactly one parameter position; multi-position
   dispatch is an error. Other parameters pass through unchanged.
 * A dispatched call evaluates all arguments once before tag selection;
