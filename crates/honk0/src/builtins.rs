@@ -69,6 +69,7 @@ pub enum BuiltinKind {
     PopN,
     Resize,
     Clear,
+    ContractFail,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,7 +101,7 @@ macro_rules! def {
     };
 }
 
-pub const BUILTIN_DEFS: [BuiltinDef; 33] = [
+pub const BUILTIN_DEFS: [BuiltinDef; 34] = [
     def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
     def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
     def!(
@@ -364,6 +365,17 @@ pub const BUILTIN_DEFS: [BuiltinDef; 33] = [
         "",
         BF_MEMBER | BF_WRITE | BF_SHRINKS
     ),
+    def!(
+        BuiltinKind::ContractFail,
+        "\u{1f}contract",
+        1,
+        1,
+        "",
+        "",
+        0,
+        "",
+        0
+    ),
 ];
 
 pub fn lookup_builtin(name: &str) -> Option<&'static BuiltinDef> {
@@ -388,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_builtins_table() {
-        assert_eq!(BUILTIN_DEFS.len(), 33);
+        assert_eq!(BUILTIN_DEFS.len(), 34);
         for (i, def) in BUILTIN_DEFS.iter().enumerate() {
             assert_eq!(def.kind as usize, i);
             assert_eq!(builtin_of(def.kind).name, def.name);

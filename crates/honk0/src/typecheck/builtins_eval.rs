@@ -79,8 +79,11 @@ impl<'a> TypeCheck<'a> {
                 self.narrow_cond(args[0], true);
                 return self.void_val();
             }
-            BuiltinKind::Abort | BuiltinKind::Exit | BuiltinKind::NativeStackOverflowAbort => {
-                if d.kind == BuiltinKind::Abort {
+            BuiltinKind::Abort
+            | BuiltinKind::ContractFail
+            | BuiltinKind::Exit
+            | BuiltinKind::NativeStackOverflowAbort => {
+                if matches!(d.kind, BuiltinKind::Abort | BuiltinKind::ContractFail) {
                     self.check_arg(&mut args[0], Some(self.u8slice));
                 } else if d.kind == BuiltinKind::Exit {
                     self.check_int_any(args[0]);

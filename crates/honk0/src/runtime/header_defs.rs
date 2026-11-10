@@ -233,6 +233,7 @@ GS_API void gs_register_syms(const gs_fn_sym *syms, int64_t count);
 
 GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
+GS_API GS_NORETURN void gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
 /* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C
    string, so it goes out with an explicit length. */
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,

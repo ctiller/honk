@@ -583,6 +583,7 @@ pub fn erase_proofs(ast: &mut Ast) {
         ns.function_map.retain(|_, fns| !fns.is_empty());
     }
 
+    crate::runtime_contracts::lower(ast, &spec_field_names);
     for sf in &mut ast.functions {
         sf.contracts.clear();
         sf.by_block = None;

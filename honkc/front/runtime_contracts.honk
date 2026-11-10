@@ -1,0 +1,223 @@
+// Ordinary executable contracts become Check::contract control flow before typing.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import .clone;
+import .clone_walk;
+
+struct ContractLowering {
+    fid: i64, name: i64, ns: i64,
+    ensures: core::List, entry: core::List, rets: core::List,
+    serial: i64, value_return: bool,
+}
+
+fn contract_ident(name: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.Ident { name: name, ns: 0 }, line);
+}
+fn contract_block(stmts: core::List, tail: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: -1 }, line);
+}
+fn contract_binding(name: i64, init: i64, ty: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.VarDecl {
+        is_var: false, is_const: false, is_global: false, is_pub: false,
+        by_ref: false, results: false, names: core::one(name), ns: 0,
+        ty: ty, inits: core::one(init), doc: 0,
+    }, line);
+}
+fn contract_fresh(what: const u8[:], ctx: ContractLowering&) -> i64 {
+    var text: u8[>..] = [];
+    format(text, f"#honk_contract_{what}_{ctx.fid}_{ctx.serial}");
+    ctx.serial++;
+    return core::intern(text);
+}
+
+fn contract_decidable(nid: i64, ns: i64, fields: core::List) -> bool {
+    if nid < 0 { return true; }
+    match core::Core::nodes()[nid].kind {
+        Ident id => {
+            if id.name == core::intern("forall") || id.name == core::intern("exists") { return false; }
+        },
+        Dot d => {
+            for i in 0..core::len(fields) { if core::at(fields, i) == d.name { return false; } }
+        },
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let qns = if id.ns == 0 { ns } else { id.ns };
+                    for i in 0..core::Core::functions().len {
+                        let sf = core::Core::functions()[i];
+                        if sf.name == id.name && sf.ns == qns
+                            && (sf.is_spec || sf.is_proof || sf.is_property || sf.is_by_only) { return false; }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(nid) { c => if !contract_decidable(c, ns, fields) { ok = false; } };
+    return ok;
+}
+
+fn contract_prepare(nid: i64, ctx: ContractLowering&) {
+    let line = core::Core::nodes()[nid].line;
+    match core::Core::nodes()[nid].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    if id.name == core::intern("old") && core::len(c.args) == 1 {
+                        let name = contract_fresh("old", ctx);
+                        let value = clone::clone_tree(core::at(c.args, 0));
+                        ctx.entry = core::push(ctx.entry, contract_binding(name, value, -1, line));
+                        core::Core::nodes()[nid].kind = core::NodeKind.Ident { name: name, ns: 0 };
+                        return;
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    clone::children(nid) { c => contract_prepare(c, ctx) };
+}
+
+fn contract_result(nid: i64, name: i64) {
+    match core::Core::nodes()[nid].kind {
+        Ident id => {
+            if id.name == core::intern("result") {
+                core::Core::nodes()[nid].kind = core::NodeKind.Ident { name: name, ns: 0 };
+                return;
+            }
+        },
+        _ => {},
+    }
+    clone::children(nid) { c => contract_result(c, name) };
+}
+
+fn contract_check(c: core::Contract, result: i64) -> i64 {
+    let condition = clone::clone_tree(c.expr);
+    if result != 0 { contract_result(condition, result); }
+    let negated = core::new_node(core::NodeKind.Unary { op: core::TType.Not, expr: condition }, c.line);
+    let callee = contract_ident(core::intern("\x1fcontract"), c.line);
+    let text: const u8[:] = if c.kind == core::ContractKind.Requires { "requires contract failed" } else { "ensures contract failed" };
+    let mark = core::Core::scratch().len;
+    for ch in text { core::Core::scratch().push(ch); }
+    let bytes = core::close(mark);
+    let message = core::new_node(core::NodeKind.StrLit { val: bytes, multiline: false }, c.line);
+    let call = core::new_node(core::NodeKind.Call {
+        callee: callee, tyargs: core::empty(), args: core::one(message), trailing: -1,
+    }, c.line);
+    let then_b = contract_block(core::one(call), -1, c.line);
+    return core::new_node(core::NodeKind.IfExpr { cond: negated, then_b: then_b, else_b: -1 }, c.line);
+}
+
+fn contract_exit(vals: core::List, line: core::Line, ctx: ContractLowering&) -> core::List, core::List {
+    var stmts = core::empty();
+    var results = core::empty();
+    var first_name = 0;
+    if core::len(vals) == 1 && core::len(ctx.rets) > 1 {
+        var names = core::empty();
+        for i in 0..core::len(ctx.rets) {
+            let name = contract_fresh("result", ctx);
+            names = core::push(names, name);
+            results = core::push(results, contract_ident(name, line));
+            if i == 0 { first_name = name; }
+        }
+        let decl = core::new_node(core::NodeKind.VarDecl {
+            is_var: false, is_const: false, is_global: false, is_pub: false,
+            by_ref: false, results: false, names: names, ns: 0,
+            ty: -1, inits: vals, doc: 0,
+        }, line);
+        stmts = core::push(stmts, decl);
+    } else {
+        for i in 0..core::len(vals) {
+            let name = contract_fresh("result", ctx);
+            let ty = if i < core::len(ctx.rets) { core::at(ctx.rets, i) } else { -1 };
+            stmts = core::push(stmts, contract_binding(name, core::at(vals, i), ty, line));
+            results = core::push(results, contract_ident(name, line));
+            if i == 0 { first_name = name; }
+        }
+    }
+    for i in 0..core::len(ctx.ensures) {
+        let c = core::Core::contracts()[core::at(ctx.ensures, i)];
+        stmts = core::push(stmts, contract_check(c, first_name));
+    }
+    return stmts, results;
+}
+
+fn contract_returns(nid: i64, local: bool, ctx: ContractLowering&) {
+    if nid < 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        FnDecl f => { return; },
+        FunVal f => { return; },
+        WithExpr w => {
+            for i in 0..core::len(w.inline_members) {
+                contract_returns(core::Core::hmembers()[core::at(w.inline_members, i)].body, false, ctx);
+            }
+            contract_returns(w.body, local, ctx);
+            return;
+        },
+        Return r => {
+            let own = if r.from_ == 0 { local } else { r.from_ == ctx.name && (r.ns == 0 || r.ns == ctx.ns) };
+            if !own { return; }
+            ctx.value_return = ctx.value_return || core::len(r.vals) > 0;
+            let line = core::Core::nodes()[nid].line;
+            let stmts, vals = contract_exit(r.vals, line, ctx);
+            let ret = core::new_node(core::NodeKind.Return { vals: vals, from_: r.from_, ns: r.ns }, line);
+            core::Core::nodes()[nid].kind = core::NodeKind.Block {
+                stmts: core::push(stmts, ret), tail: -1, broken_at: -1,
+            };
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) { c => contract_returns(c, local, ctx) };
+}
+
+fn lower_runtime_contracts(fields: core::List) {
+    for fid in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[fid];
+        if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only
+            || core::len(sf.verified_props) > 0 { continue; }
+        var ctx = ContractLowering { fid: fid, name: sf.name, ns: sf.ns,
+            ensures: core::empty(), entry: core::empty(), rets: sf.rets, serial: 0, value_return: false };
+        // Check preconditions before evaluating postcondition entry snapshots.
+        for pass in 0..2 {
+            for i in 0..core::len(sf.contracts) {
+                var c = core::Core::contracts()[core::at(sf.contracts, i)];
+                let wanted = if pass == 0 { core::ContractKind.Requires } else { core::ContractKind.Ensures };
+                if c.kind != wanted || !contract_decidable(c.expr, sf.ns, fields) { continue; }
+                c.expr = clone::clone_tree(c.expr);
+                contract_prepare(c.expr, ctx);
+                if pass == 0 { ctx.entry = core::push(ctx.entry, contract_check(c, 0)); }
+                else {
+                    core::Core::contracts().push(c);
+                    ctx.ensures = core::push(ctx.ensures, core::Core::contracts().len - 1);
+                }
+            }
+        }
+        if core::len(ctx.entry) == 0 && core::len(ctx.ensures) == 0 { continue; }
+        let runtime = clone::clone_tree(sf.body);
+        if core::len(ctx.ensures) > 0 { contract_returns(runtime, true, ctx); }
+        var stmts = core::empty();
+        var tail = runtime;
+        match core::Core::nodes()[runtime].kind {
+            Block b => { stmts = b.stmts; tail = b.tail; },
+            _ => {},
+        }
+        if core::len(ctx.ensures) > 0 && (tail >= 0 || (core::len(sf.rets) == 0 && !ctx.value_return)) {
+            let vals = if tail >= 0 { core::one(tail) } else { core::empty() };
+            let checks, results = contract_exit(vals, sf.line, ctx);
+            for i in 0..core::len(checks) { stmts = core::push(stmts, core::at(checks, i)); }
+            if core::len(results) > 1 {
+                stmts = core::push(stmts, core::new_node(core::NodeKind.Return { vals: results, from_: 0, ns: 0 }, sf.line));
+                tail = -1;
+            } else { tail = if core::len(results) > 0 { core::at(results, 0) } else { -1 }; }
+        }
+        for i in 0..core::len(stmts) { ctx.entry = core::push(ctx.entry, core::at(stmts, i)); }
+        core::Core::functions()[fid].body = contract_block(ctx.entry, tail, sf.line);
+    }
+}

@@ -155,6 +155,11 @@ GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }
 
+GS_API GS_NORETURN void gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
+    GS_FAIL_KIND(8, 0, 0, 0);
+    gs_fail((const char *)msg, len, file, line);
+}
+
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
                                      int line) {
     gs_fail(msg, len, file, line);
