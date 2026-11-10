@@ -473,6 +473,7 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
             idx_type,
             iter,
             body,
+            ..
         } => {
             s.push_str("for ");
             if *by_ref {

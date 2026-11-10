@@ -197,6 +197,7 @@ pub enum NodeKind {
         by_ref: bool,
         var: String,
         idx_var: String,
+        idx_at: Line,
         var_type: Option<TypeId>,
         idx_type: Option<TypeId>,
         iter: NodeId,
