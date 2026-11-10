@@ -10,6 +10,13 @@ its entry, and its review checks the fix.
 
 ## Design
 
+* Language §4.1's untyped control-construct rule says a linear branch value
+  moves, then forbids a branch naming non-fixed storage. For
+  `tracked struct Parcel { bytes: u8[], discharge requires true; }`,
+  `let a = Parcel { bytes: "ax" }; let b = if c { a } else { a };`
+  fits both rules. The paragraph's comparison with value-typed destinations
+  also omits their explicit linear exception. Fix: specify whether that
+  exception includes non-fixed branch values and qualify the rules.
 * Tools §7.6: "or that expects a proof to be checked, is not run by
   `honk0`" contradicts testing.md, which lets `honk0` skip only cases whose
   command or options §7.6 leaves out, and no frontmatter key tells a runner
@@ -91,10 +98,6 @@ its entry, and its review checks the fix.
 * Counterparts unrelated to their case: `tce_limited_literal_into_integer`
   names `utf8_bom`; `tcf_varint_ref_param_assign` and
   `tcf_varint_ref_param_compound` name a case with no `varint`.
-* `tests/coverage/syn_tracked_moves_overload_binder.honk`: with
-  `discharge requires true` on T and A, a compiler that does not move on a
-  by-value pass also passes, so "passing one to a by-value parameter moves
-  it" has lost its evidence.
 * `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,
   and `init_order_variant.honk`: each expects a reordered named initializer
   to be rejected, but §4.2 now counts its initializers (names, literals,
