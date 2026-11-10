@@ -422,6 +422,12 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_branch(&mut self, n: NodeId, when: bool, lbl: String, exitscope: i32) {
+        // Jump-chain lowering bypasses the source condition's truth value.
+        // Instrumented builds evaluate that value so its outcome is counted.
+        if self.coverage.is_some() {
+            self.gen_value_branch(n, when, lbl, exitscope);
+            return;
+        }
         if let Some((TType::Not, expr)) = un_parts(self.ast, n) {
             return self.gen_branch(expr, !when, lbl, exitscope);
         }
@@ -476,6 +482,10 @@ impl<'a> CodeGen<'a> {
             self.emit_cond_jump(&c, &lbl, exitscope);
             return;
         }
+        self.gen_value_branch(n, when, lbl, exitscope);
+    }
+
+    fn gen_value_branch(&mut self, n: NodeId, when: bool, lbl: String, exitscope: i32) {
         self.push_sc(SC_PLAIN);
         let mut x = self.gen_truth(n);
         if !self.cscopes.last().unwrap().saves.is_empty() {
