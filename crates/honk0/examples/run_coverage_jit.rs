@@ -1,5 +1,6 @@
 //! Run instrumented C through the same libtcc path as acceptance programs.
 //! Usage: run_coverage_jit INPUT.jit.c PROGRAM [ARG ...]
+//! Compiler process statuses must be in 0..=255; other statuses fail collection.
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -15,7 +16,11 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|source| honk0::jit::run_jit(&source, &program, &args));
     match result {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) if (0..=255).contains(&code) => ExitCode::from(code as u8),
+        Ok(code) => {
+            eprintln!("coverage JIT: status {code} is outside the supported range 0..=255");
+            ExitCode::from(1)
+        }
         Err(error) => {
             eprintln!("coverage JIT: {error}");
             ExitCode::from(1)
