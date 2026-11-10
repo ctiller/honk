@@ -359,7 +359,8 @@ impl<'a> CodeGen<'a> {
         let Some((_, _, r)) = bin_parts(self.ast, b) else {
             return false;
         };
-        self.in_straight_loop()
+        self.coverage.is_none()
+            && self.in_straight_loop()
             && self.speculatable(r, self.ast.nodes[b].spec_idx > 0, true, &mut 24)
     }
 
