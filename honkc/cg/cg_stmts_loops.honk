@@ -1,8 +1,7 @@
 // Blocks, statements and loops (honk0 codegen/stmts_loops.rs): block bodies,
-// loop scopes, the loop-invariant division magic, break paths. A BTreeSet
-// local of honk0's is a set id (sl_set_new) with members under
-// TAG_CG_SETMEM; `Vec<NodeId>` temporaries live on core::Core::scratch()
-// from a mark, `Vec<String>` results are lists of Strs.
+// loop scopes, division magic and break paths. Variable sets are local
+// dictionaries; division candidates live on
+// core::Core::scratch() from a mark, and String results are lists of Strs.
 namespace cg;
 import core.core;
 import demand.core;
@@ -10,8 +9,7 @@ import demand.cg;
 import .cg;
 import core.sym;
 import core.list;
-import core.map;
-import core.maptags;
+import dictionary;
 
 fn sl_is_fix_struct(t: i64) -> bool {
     if t < 0 { return false; }
@@ -62,38 +60,19 @@ fn sl_as_cast_info(n: i64) -> i64, i64, bool, bool {
     return -1, -1, false, false;
 }
 
-fn sl_set_new() -> i64 {
-    var s = core::map_get(core::TAG_CG_SETSEQ, 0, 0);
-    if s < 0 { s = 0; }
-    s++;
-    core::map_set(core::TAG_CG_SETSEQ, 0, 0, s);
-    return s;
-}
-
-// Adds vd to a set: the refd-locals global set (tag TAG_CG_REFDLOCALS) or a
-// local set of sl_set_new.
-fn sl_add(tag: i64, ser: i64, vd: i64) {
-    if tag == core::TAG_CG_REFDLOCALS { core::map_set(tag, vd, 0, 1); } else { core::map_set(tag, ser, vd, 1); }
-}
-
-fn sl_has(tag: i64, ser: i64, vd: i64) -> bool {
-    if tag == core::TAG_CG_REFDLOCALS { return core::map_has(tag, vd, 0); }
-    return core::map_has(tag, ser, vd);
-}
-
-fn sl_collect_all_vdefs(n: i64, tag: i64, ser: i64) {
+fn sl_collect_all_vdefs(n: i64, variables: dictionary<i64, bool>&) {
     let vd = core::Core::nodes()[n].vdef;
-    if vd >= 0 && nst_is_ident(n) { sl_add(tag, ser, vd); }
-    clone::run_children(n) { ch => sl_collect_all_vdefs(ch, tag, ser); };
+    if vd >= 0 && nst_is_ident(n) { variables.insert(vd, true); }
+    clone::run_children(n) { ch => sl_collect_all_vdefs(ch, variables); };
 }
 
-fn sl_mark_path_root(n0: i64, tag: i64, ser: i64) {
+fn sl_mark_path_root(n0: i64, variables: dictionary<i64, bool>&) {
     var n = n0;
     loop {
         match core::Core::nodes()[n].kind {
             Ident i => {
                 let vd = core::Core::nodes()[n].vdef;
-                if vd >= 0 { sl_add(tag, ser, vd); }
+                if vd >= 0 { variables.insert(vd, true); }
                 return;
             },
             Dot d => { n = d.obj; },
@@ -101,7 +80,7 @@ fn sl_mark_path_root(n0: i64, tag: i64, ser: i64) {
             SliceExpr s => { n = s.obj; },
             Unary u => { n = u.expr; },
             _ => {
-                sl_collect_all_vdefs(n, tag, ser);
+                sl_collect_all_vdefs(n, variables);
                 return;
             }
         }
@@ -123,76 +102,75 @@ fn sl_has_ref_pat(arms: core::List) -> bool {
     return false;
 }
 
-fn sl_check_call_ref(n: i64, args: core::List, tag: i64, ser: i64) {
+fn sl_check_call_ref(n: i64, args: core::List, variables: dictionary<i64, bool>&) {
     let ci = core::Core::nodes()[n].call_info;
     if ci < 0 { return; }
     let info = core::Core::callinfos()[ci];
     if core::len(info.fmt_specs) != 0 {
-        for i in 0..core::len(args) { sl_collect_all_vdefs(core::at(args, i), tag, ser); }
+        for i in 0..core::len(args) { sl_collect_all_vdefs(core::at(args, i), variables); }
     }
     var k = 0;
     while k < core::len(info.fv_params) && k < core::len(args) {
         let p = core::at(info.fv_params, k);
-        if sl_is_ref_or_slice(core::Core::vardefs()[p].ty) { sl_mark_path_root(core::at(args, k), tag, ser); }
+        if sl_is_ref_or_slice(core::Core::vardefs()[p].ty) { sl_mark_path_root(core::at(args, k), variables); }
         k++;
     }
 }
 
-fn sl_check_call_hoist(n: i64, args: core::List, tag: i64, ser: i64) {
+fn sl_check_call_hoist(n: i64, args: core::List, variables: dictionary<i64, bool>&) {
     let ci = core::Core::nodes()[n].call_info;
     if ci < 0 { return; }
     let info = core::Core::callinfos()[ci];
-    for i in 0..core::len(info.fv_params) { sl_add(tag, ser, core::at(info.fv_params, i)); }
+    for i in 0..core::len(info.fv_params) { variables.insert(core::at(info.fv_params, i), true); }
     let is_write = info.builtin >= 0 && (core::builtin_by_kind(info.builtin).flags & core::BF_WRITE) != 0;
-    if is_write && core::len(args) != 0 { sl_mark_path_root(core::at(args, 0), tag, ser); }
+    if is_write && core::len(args) != 0 { sl_mark_path_root(core::at(args, 0), variables); }
 }
 
-fn sl_walk_refd(n: i64, tag: i64, ser: i64) {
+fn sl_walk_refd(n: i64, variables: dictionary<i64, bool>&) {
     match core::Core::nodes()[n].kind {
-        Unary u => { if u.op == core::TType.BitAnd { sl_mark_path_root(u.expr, tag, ser); } },
+        Unary u => { if u.op == core::TType.BitAnd { sl_mark_path_root(u.expr, variables); } },
         VarDecl v => {
             if v.by_ref {
-                for i in 0..core::len(v.inits) { sl_mark_path_root(core::at(v.inits, i), tag, ser); }
+                for i in 0..core::len(v.inits) { sl_mark_path_root(core::at(v.inits, i), variables); }
             }
         },
-        Assign a => { if a.op == core::TType.DotAssign { sl_mark_path_root(a.rhs, tag, ser); } },
-        ForLoop f => { if sl_is_ref_loop(n) { sl_mark_path_root(f.iter, tag, ser); } },
-        MatchExpr m => { if sl_has_ref_pat(m.arms) { sl_mark_path_root(m.scrutinee, tag, ser); } },
-        Call c => { sl_check_call_ref(n, c.args, tag, ser); },
+        Assign a => { if a.op == core::TType.DotAssign { sl_mark_path_root(a.rhs, variables); } },
+        ForLoop f => { if sl_is_ref_loop(n) { sl_mark_path_root(f.iter, variables); } },
+        MatchExpr m => { if sl_has_ref_pat(m.arms) { sl_mark_path_root(m.scrutinee, variables); } },
+        Call c => { sl_check_call_ref(n, c.args, variables); },
         _ => {}
     }
-    clone::run_children(n) { ch => sl_walk_refd(ch, tag, ser); };
+    clone::run_children(n) { ch => sl_walk_refd(ch, variables); };
 }
 
-// Collects the locals a loop body binds or writes into set `ser`, and every
+// Collects the locals a loop body binds or writes into `variables`, and every
 // node of it onto core::Core::scratch() (the division candidates).
-fn sl_walk_hoist(n: i64, ser: i64) {
-    let tag = core::TAG_CG_SETMEM;
+fn sl_walk_hoist(n: i64, variables: dictionary<i64, bool>&) {
     match core::Core::nodes()[n].kind {
         FnDecl f => { return; },
         FunVal f => { return; },
         VarDecl v => {
             let defs = core::defs_of(n);
-            for i in 0..core::len(defs) { sl_add(tag, ser, core::at(defs, i)); }
+            for i in 0..core::len(defs) { variables.insert(core::at(defs, i), true); }
         },
-        Assign a => { sl_mark_path_root(a.lhs, tag, ser); },
-        IncDec a => { sl_mark_path_root(a.lhs, tag, ser); },
+        Assign a => { sl_mark_path_root(a.lhs, variables); },
+        IncDec a => { sl_mark_path_root(a.lhs, variables); },
         ForLoop f => {
-            if core::Core::nodes()[n].vdef >= 0 { sl_add(tag, ser, core::Core::nodes()[n].vdef); }
+            if core::Core::nodes()[n].vdef >= 0 { variables.insert(core::Core::nodes()[n].vdef, true); }
             let idx_d = core::idx_def_of(n);
-            if idx_d >= 0 { sl_add(tag, ser, idx_d); }
+            if idx_d >= 0 { variables.insert(idx_d, true); }
         },
         MatchExpr m => {
             for i in 0..core::len(m.arms) {
                 let b = core::Core::arms()[core::at(m.arms, i)].binder;
-                if b >= 0 { sl_add(tag, ser, b); }
+                if b >= 0 { variables.insert(b, true); }
             }
         },
-        Call c => { sl_check_call_hoist(n, c.args, tag, ser); },
+        Call c => { sl_check_call_hoist(n, c.args, variables); },
         _ => {}
     }
     core::Core::scratch().push(n);
-    clone::run_children(n) { ch => sl_walk_hoist(ch, ser); };
+    clone::run_children(n) { ch => sl_walk_hoist(ch, variables); };
 }
 
 // The statements and tail of block b.
@@ -489,15 +467,14 @@ fn divisor_value(n: i64, ok: i64&) -> i64 {
     return str_of(f"({str_text(int_ct(is, true))})({str_text(x)})");
 }
 
-// Computes the current spec's referenced locals into TAG_CG_REFDLOCALS (read
-// them with set_has).
+// Cache the current specialization's referenced locals.
 fn refd_locals() {
     let cur = cg::Cg::st().curspec;
     if cg::Cg::st().refdspec == cur { return; }
     cg::Cg::st().refdspec = cur;
-    core::map_clear(core::TAG_CG_REFDLOCALS);
+    cg::Cg::referenced_locals().clear();
     let body = core::spec_at(cur).body;
-    if body >= 0 { sl_walk_refd(body, core::TAG_CG_REFDLOCALS, 0); }
+    if body >= 0 { sl_walk_refd(body, cg::Cg::referenced_locals()); }
 }
 
 fn sl_list_from_cg(mark: i64) -> core::List {
@@ -511,14 +488,13 @@ fn sl_list_from_cg(mark: i64) -> core::List {
     return core::close(cm);
 }
 
-// The divisions of a loop worth hoisting, set up before it: the keys added.
-fn hoist_divisors(loopbody: i64, cond: i64, binders: core::List) -> core::List {
-    let ser = sl_set_new();
-    let tag = core::TAG_CG_SETMEM;
-    for i in 0..core::len(binders) { sl_add(tag, ser, core::at(binders, i)); }
+// Finish the loop write set before code emission can enter a recursive cycle.
+fn sl_collect_divisions(loopbody: i64, cond: i64, binders: core::List) {
+    var variables = dictionary<i64, bool> {};
+    for i in 0..core::len(binders) { variables.insert(core::at(binders, i), true); }
     let cmark = core::Core::scratch().len;
-    sl_walk_hoist(loopbody, ser);
-    if cond >= 0 { sl_walk_hoist(cond, ser); }
+    sl_walk_hoist(loopbody, variables);
+    if cond >= 0 { sl_walk_hoist(cond, variables); }
     var w = cmark;
     var r = cmark;
     let cend = core::Core::scratch().len;
@@ -526,13 +502,24 @@ fn hoist_divisors(loopbody: i64, cond: i64, binders: core::List) -> core::List {
         let nn = core::Core::scratch()[r];
         let dv = as_division(nn);
         if dv.divisor >= 0 && loop_divisible(dv) {
-            core::Core::scratch()[w] = nn;
-            w++;
+            var root = -1;
+            var path = false;
+            divisor_key(dv.divisor, root, path);
+            if !variables.contains(root) {
+                core::Core::scratch()[w] = nn;
+                w++;
+            }
         }
         r++;
     }
     core::Core::trim(w);
-    let wend = w;
+}
+
+// The divisions of a loop worth hoisting, set up before it: the keys added.
+fn hoist_divisors(loopbody: i64, cond: i64, binders: core::List) -> core::List {
+    let cmark = core::Core::scratch().len;
+    sl_collect_divisions(loopbody, cond, binders);
+    let wend = core::Core::scratch().len;
     let have_refd = cg::Cg::st().curspec >= 0;
     if have_refd { refd_locals(); }
     let amark = cg::Cg::scratch().len;
@@ -549,9 +536,9 @@ fn hoist_divisors(loopbody: i64, cond: i64, binders: core::List) -> core::List {
         let glob = rd.is_global || cg::Cg::st().curspec < 0;
         var has_name = false;
         if rd.is_global { has_name = has_global_name(rv); } else { has_name = has_spelled_name(rv); }
-        let bad_local = !glob && (!has_spelled_name(rv) || set_has(core::TAG_CG_REFDLOCALS, rv));
+        let bad_local = !glob && (!has_spelled_name(rv) || cg::Cg::referenced_locals().contains(rv));
         let bad_glob = glob && (path || rd.is_var || !has_name);
-        let bad1 = rd.captured || rd.ref_write >= 0 || sl_has(tag, ser, rv);
+        let bad1 = rd.captured || rd.ref_write >= 0;
         let kk = core::intern(str_text(key));
         if bad1 || has_division_magic(kk) || nrvo_has(rv) || bad_glob || bad_local { continue; }
         var ok = str_of("1");
