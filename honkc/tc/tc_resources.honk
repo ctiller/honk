@@ -1,0 +1,311 @@
+// Linear binding availability over typed execution paths.
+namespace resources;
+import core.core;
+import demand.core;
+import core.list;
+import core.sym;
+import core.core_ast_decls;
+import core.core_ast_nodes;
+import core.core_ast_diag;
+import core.core_ast;
+import front.clone_walk;
+
+struct State { moved: core::List, reachable: bool, results: core::List }
+struct Exits { next: State, returns: State, breaks: State, continues: State }
+fn absent() -> State { State { moved: core::empty(), reachable: false, results: core::empty() } }
+fn exits(s: State) -> Exits { Exits { next: s, returns: absent(), breaks: absent(), continues: absent() } }
+fn union(a: State, b: State) -> State {
+    if !a.reachable { return b; }
+    if !b.reachable { return a; }
+    var result = a;
+    for i in 0..core::len(b.moved) {
+        let v = core::at(b.moved, i);
+        if !core::contains(result.moved, v) { result.moved = core::push(result.moved, v); }
+    }
+    return result;
+}
+fn merge(a: Exits, b: Exits) -> Exits {
+    Exits { next: union(a.next, b.next), returns: union(a.returns, b.returns), breaks: union(a.breaks, b.breaks), continues: union(a.continues, b.continues) }
+}
+fn without(xs: core::List, v: i64) -> core::List {
+    var result = core::empty();
+    for i in 0..core::len(xs) { let x = core::at(xs, i); if x != v { result = core::push(result, x); } }
+    return result;
+}
+fn linear(t: i64, seen: core::List) -> bool {
+    if t < 0 || core::contains(seen, t) { return false; }
+    if core::Core::types()[t].tracked { return true; }
+    let path = core::push(seen, t);
+    match core::Core::types()[t].kind {
+        Struct s => {
+            if core::Core::structs()[s.st].is_tracked { return true; }
+            if s.inst >= 0 {
+                let fs = core::Core::structinsts()[s.inst].ftypes;
+                for i in 0..core::len(fs) { if linear(core::at(fs, i), path) { return true; } }
+            }
+        },
+        Enum e => {
+            if core::Core::enums()[e.en].is_tracked { return true; }
+            if e.inst >= 0 {
+                let vs = core::Core::enuminsts()[e.inst].vftypes;
+                for i in 0..core::len(vs) {
+                    let fs = core::pair_list(core::at(vs, i));
+                    for j in 0..core::len(fs) { if linear(core::at(fs, j), path) { return true; } }
+                }
+            }
+        },
+        Variant v => { return linear(v.adt, path); },
+        Array a => { return linear(a.sub, path); },
+        Ref _ => { return core::Core::types()[t].excl_; },
+        _ => {},
+    }
+    return false;
+}
+fn moves_to(t: i64) -> bool {
+    if t >= 0 { match core::Core::types()[t].kind { Ref _ => { return false; }, _ => {}, } }
+    return true;
+}
+fn field_type(n: i64, i: i64) -> i64 {
+    let idxs = core::field_indices_of(n);
+    if i >= core::len(idxs) { return -1; }
+    let idx = core::at(idxs, i);
+    let node = core::Core::nodes()[n];
+    if node.sinst >= 0 { return core::at(core::Core::structinsts()[node.sinst].ftypes, idx); }
+    if node.einst >= 0 && node.variant >= 0 { return core::at(core::pair_list(core::at(core::Core::enuminsts()[node.einst].vftypes, node.variant)), idx); }
+    return -1;
+}
+fn step(out: Exits, n: i64, moving: bool) -> Exits {
+    if !out.next.reachable { return out; }
+    var result = out;
+    let next = result.next; result.next = absent();
+    return merge(result, eval(n, next, moving));
+}
+fn binding(n: i64) -> i64 {
+    let v = core::Core::nodes()[n].vdef;
+    if v < 0 { return -1; }
+    let t = core::Core::vardefs()[v].ty;
+    if t >= 0 { match core::Core::types()[t].kind { Ref _ => { return -1; }, _ => {}, } }
+    return if linear(t, core::empty()) { v } else { -1 };
+}
+fn error(n: i64, name: i64, copying: bool) {
+    var msg: u8[>..] = [];
+    if copying { format(msg, f"cannot copy linear value {core::text(name)}"); }
+    else { format(msg, f"tracked value {core::text(name)} is used after it was moved"); }
+    let l = core::Core::nodes()[n].line;
+    core::report(core::diag_new(l.file_idx, l.line, l.col, core::intern(msg)));
+}
+fn sequence(ns: core::List, s: State, moving: bool) -> Exits {
+    var out = exits(s);
+    for i in 0..core::len(ns) {
+        if !out.next.reachable { break; }
+        let next = out.next;
+        out.next = absent();
+        out = merge(out, eval(core::at(ns, i), next, moving));
+    }
+    return out;
+}
+fn deferred(out: Exits, ds: core::List) -> Exits {
+    var result = exits(absent());
+    for kind in 0..4 {
+        let start = if kind == 0 { out.next } else if kind == 1 { out.returns } else if kind == 2 { out.breaks } else { out.continues };
+        if !start.reachable { continue; }
+        var actions = exits(start);
+        var i = core::len(ds);
+        while i > 0 {
+            i -= 1;
+            let next = actions.next;
+            actions.next = absent();
+            if next.reachable { actions = merge(actions, eval(core::at(ds, i), next, false)); }
+        }
+        if kind == 0 { result.next = union(result.next, actions.next); }
+        else if kind == 1 { result.returns = union(result.returns, actions.next); }
+        else if kind == 2 { result.breaks = union(result.breaks, actions.next); }
+        else { result.continues = union(result.continues, actions.next); }
+        actions.next = absent();
+        result = merge(result, actions);
+    }
+    return result;
+}
+fn eval_block(stmts: core::List, tail: i64, s: State, moving: bool) -> Exits {
+    var out = exits(s);
+    var escaped = exits(absent());
+    var ds = core::empty();
+    for i in 0..core::len(stmts) {
+        if !out.next.reachable { break; }
+        let n = core::at(stmts, i);
+        match core::Core::nodes()[n].kind {
+            Defer d => { ds = core::push(ds, d.v); },
+            _ => {
+                var step = eval(n, out.next, false);
+                out.next = step.next;
+                step.next = absent();
+                escaped = merge(escaped, deferred(step, ds));
+            },
+        }
+    }
+    if tail >= 0 && out.next.reachable { out = eval(tail, out.next, moving); }
+    return merge(escaped, deferred(out, ds));
+}
+fn looping(cond: i64, body: i64, s: State, may_skip: bool) -> Exits {
+    var entry = s;
+    var out = exits(absent());
+    while true {
+        var tested = if cond >= 0 { eval(cond, entry, false) } else { exits(entry) };
+        let start = tested.next;
+        tested.next = absent();
+        out = merge(out, tested);
+        if !start.reachable { break; }
+        if may_skip { out.next = union(out.next, start); }
+        var step = eval(body, start, false);
+        out.next = union(out.next, step.breaks);
+        let back = union(step.next, step.continues);
+        step.next = absent(); step.breaks = absent(); step.continues = absent();
+        out = merge(out, step);
+        let before = core::len(entry.moved);
+        if !back.reachable { break; }
+        entry = union(entry, back);
+        if core::len(entry.moved) == before { break; }
+    }
+    return out;
+}
+fn eval(n: i64, s: State, moving: bool) -> Exits {
+    if !s.reachable { return exits(s); }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            let v = binding(n);
+            var result = s;
+            if v >= 0 {
+                if core::contains(s.moved, v) { error(n, core::Core::vardefs()[v].name, false); }
+                if moving && !core::contains(s.moved, v) { result.moved = core::push(s.moved, v); }
+            }
+            return exits(result);
+        },
+        FnDecl _ => { return exits(s); },
+        FunVal _ => { return exits(s); },
+        Block b => { return eval_block(b.stmts, b.tail, s, moving); },
+        IfExpr b => {
+            var out = eval(b.cond, s, false);
+            let next = out.next; out.next = absent();
+            if next.reachable {
+                out = merge(out, eval(b.then_b, next, moving));
+                out = merge(out, if b.else_b >= 0 { eval(b.else_b, next, moving) } else { exits(next) });
+            }
+            return out;
+        },
+        MatchExpr m => {
+            var out = eval(m.scrutinee, s, false);
+            let next = out.next; out.next = absent();
+            if next.reachable {
+                for i in 0..core::len(m.arms) {
+                    let body = core::Core::arms()[core::at(m.arms, i)].body;
+                    if body >= 0 { out = merge(out, eval(body, next, moving)); }
+                }
+            }
+            return out;
+        },
+        While w => { return looping(w.cond, w.body, s, true); },
+        LoopExpr l => { return looping(-1, l.body, s, false); },
+        ForLoop f => {
+            var out = eval(f.iter, s, false);
+            let next = out.next; out.next = absent();
+            if next.reachable { out = merge(out, looping(-1, f.body, next, true)); }
+            return out;
+        },
+        VarDecl d => {
+            var out = exits(s);
+            let defs = core::defs_of(n);
+            for i in 0..core::len(d.inits) {
+                let t = if i < core::len(defs) { core::Core::vardefs()[core::at(defs, i)].ty } else { -1 };
+                out = step(out, core::at(d.inits, i), !d.by_ref && moves_to(t));
+            }
+            for i in 0..core::len(defs) { out.next.moved = without(out.next.moved, core::at(defs, i)); }
+            return out;
+        },
+        Return r => { var out = exits(s);
+            for i in 0..core::len(r.vals) {
+                let t = if i < core::len(s.results) { core::at(s.results, i) } else { -1 };
+                out = step(out, core::at(r.vals, i), moves_to(t));
+            }
+            out.returns = union(out.returns, out.next); out.next = absent(); return out; },
+        Break b => { var out = if b.v >= 0 { eval(b.v, s, moving) } else { exits(s) }; out.breaks = union(out.breaks, out.next); out.next = absent(); return out; },
+        Continue => { var out = exits(absent()); out.continues = s; return out; },
+        Call c => {
+            let ci = core::Core::nodes()[n].call_info;
+            let spec = if ci >= 0 { core::Core::callinfos()[ci].spec_ } else { -1 };
+            let ps = if spec >= 0 { core::spec_at(spec).params } else { core::empty() };
+            var inputs = core::empty();
+            match core::Core::nodes()[c.callee].kind { Dot d => { inputs = core::one(d.obj); }, _ => {}, }
+            for i in 0..core::len(c.args) { inputs = core::push(inputs, core::at(c.args, i)); }
+            var out = exits(s);
+            for i in 0..core::len(inputs) {
+                let arg = core::at(inputs, i);
+                if ci >= 0 && core::Core::callinfos()[ci].builtin == 16 {
+                    let v = binding(arg);
+                    if v >= 0 { error(arg, core::Core::vardefs()[v].name, true); }
+                }
+                var lend = false;
+                if i < core::len(ps) {
+                    let t = core::Core::vardefs()[core::at(ps, i)].ty;
+                    if t >= 0 { match core::Core::types()[t].kind { Ref _ => { lend = true; }, _ => {}, } }
+                }
+                if out.next.reachable {
+                    let next = out.next; out.next = absent();
+                    out = merge(out, eval(arg, next, spec >= 0 && !lend));
+                }
+            }
+            return out;
+        },
+        Assign a => {
+            var out = eval(a.rhs, s, true);
+            if out.next.reachable {
+                let v = binding(a.lhs);
+                if v >= 0 { out.next.moved = without(out.next.moved, v); }
+                else { let next = out.next; out.next = absent(); out = merge(out, eval(a.lhs, next, false)); }
+            }
+            return out;
+        },
+        StructLit l => {
+            var out = exits(s);
+            for i in 0..core::len(l.inits) { out = step(out, core::Core::inits()[core::at(l.inits, i)].val, moves_to(field_type(n, i))); }
+            return out;
+        },
+        ArrayLit a => {
+            var ns = a.elems;
+            if a.fill_val >= 0 { ns = core::push(ns, a.fill_val); }
+            var moving = true;
+            let t = core::Core::nodes()[n].expr_type;
+            if t >= 0 { match core::Core::types()[t].kind { Array a => { moving = moves_to(a.sub); }, _ => {}, } }
+            var out = sequence(ns, s, moving);
+            if a.fill_count >= 0 && out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(a.fill_count, next, false)); }
+            if a.cap_expr >= 0 && out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(a.cap_expr, next, false)); }
+            return out;
+        },
+        Dot d => { return eval(d.obj, s, false); },
+        Unary u => { return eval(u.expr, s, false); },
+        WithExpr w => {
+            var out = sequence(w.handler_args, s, false);
+            let next = out.next; out.next = absent();
+            if next.reachable { out = merge(out, eval(w.body, next, moving)); }
+            return out;
+        },
+        EarlyBlock b => { return eval(b.v, s, moving); },
+        InlineBlock b => { return eval(b.body, s, moving); },
+        _ => {
+            var out = exits(s);
+            clone::children(n) { c => {
+                if out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(c, next, false)); }
+            } }
+            return out;
+        },
+    }
+}
+fn check() {
+    if core::error_count() > 0 { return; }
+    for i in 0..core::Core::fnspecs().len {
+        let body = core::Core::fnspecs()[i].body;
+        if body >= 0 {
+            let rets = core::Core::fnspecs()[i].rets;
+            let moving = moves_to(if core::len(rets) > 0 { core::at(rets, 0) } else { -1 });
+            let _out = eval(body, State { moved: core::empty(), reachable: true, results: core::Core::fnspecs()[i].rets }, moving); }
+    }
+}

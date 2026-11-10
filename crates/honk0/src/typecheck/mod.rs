@@ -60,6 +60,7 @@ mod kill_params;
 pub mod nodes_lit;
 pub mod nodes_ops;
 pub mod nodes_struct_lit;
+mod resources;
 pub mod rights;
 mod rights_capture;
 mod rights_shrink;
@@ -679,6 +680,7 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
                     ast.nodes[t].expr_type = Some(sub);
                 }
             }
+            resources::check(ast);
             return;
         }
         *ast = parsed.as_ref().unwrap().clone();
