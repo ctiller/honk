@@ -196,7 +196,10 @@ impl<'a> CodeGen<'a> {
         if let NodeKind::While { cond, body } = node.kind {
             let d = Dst::default();
             self.with_view_scope(&hoist_refs, &hoist_fields, |cg| {
-                if countdown && let NodeKind::Binary { op, lhs, rhs } = cg.ast.nodes[cond].kind {
+                if countdown
+                    && cg.coverage.is_none()
+                    && let NodeKind::Binary { op, lhs, rhs } = cg.ast.nodes[cond].kind
+                {
                     let var = if op == TType::Gt { lhs } else { rhs };
                     let vd = cg.ast.nodes[var].vdef.unwrap();
                     let lv = cg.gen_loc(var);
@@ -254,7 +257,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn cg_for_loop_stmt(&mut self, n: NodeId) {
-        if self.bulk_default_loop(n) {
+        if self.coverage.is_none() && self.bulk_default_loop(n) {
             return;
         }
         let (d, node) = (Dst::default(), &self.ast.nodes[n]);
@@ -292,7 +295,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     format!("{ctr}++, {ix}++")
                 };
-                let k = cg.block_size(n);
+                let k = if cg.coverage.is_none() { cg.block_size(n) } else { 0 };
                 if k != 0 {
                     let zero = r_lo.is_none_or(|lo| matches!(cg.ast.nodes[lo].kind, NodeKind::IntLit { val: 0, is_uns: false, .. }));
                     cg.l(format!("{ict} {ctr} = {lov};"));
@@ -307,7 +310,8 @@ impl<'a> CodeGen<'a> {
                 let vct = cg.ct(cg.ast.vardefs[vdef].ty.unwrap(), true);
                 let (iv_cl, ctr_cl) = (iv.clone(), ctr.clone());
                 let binders = if let Some(id) = idxdef { vec![vdef, id] } else { vec![vdef] };
-                let forhead = format!("for ({ict} {ctr} = {lov}; {ctr} < {hiv}; {step}) {{");
+                let condition = cg.coverage_loop(cg.ast.nodes[n].line, format!("{ctr} < {hiv}"));
+                let forhead = format!("for ({ict} {ctr} = {lov}; {condition}; {step}) {{");
                 cg.gen_loop_body(move |c| {
                     if wide { c.l(format!("{vct} {iv_cl} = ({vct}){ctr_cl};")); }
                 }, body, d, &forhead, (None, 0), binders);
@@ -337,7 +341,7 @@ impl<'a> CodeGen<'a> {
             let (mut bound, mut exitlen) = (format!("({})", v.len), false);
             let n_cnt = crate::clone::walk::count_nodes(cg.ast, body);
             let small_trip = !fixedarr && len_bound >= 0 && !len_exact && len_bound <= MAXTRIPBOUND;
-            if small_trip && n_cnt <= MAXTRIPBODY {
+            if small_trip && n_cnt <= MAXTRIPBODY && cg.coverage.is_none() {
                 bound = format!("{len_bound}");
                 exitlen = true;
                 cg.l(format!("/* loop shape: trip count bounded by {len_bound} */"));
@@ -359,7 +363,8 @@ impl<'a> CodeGen<'a> {
                 if moves { at = cg.t(); cg.l(format!("uint8_t *{at} = {p};")); }
                 let ln = cg.ast.nodes[n].line;
                 let sz_init = cg.size_x(v.elem.unwrap(), &p);
-                let forhead = format!("for (int64_t {gi} = 0; {gi} < {bound}; {gi}++, {p} += {sz_init}) {{");
+                let condition = cg.coverage_loop(ln, format!("{gi} < {bound}"));
+                let forhead = format!("for (int64_t {gi} = 0; {condition}; {gi}++, {p} += {sz_init}) {{");
                 cg.gen_loop_body(|c| {
                     testlen(c);
                     if moves {
@@ -383,7 +388,8 @@ impl<'a> CodeGen<'a> {
                 }, body, d, &forhead, (None, 0), binders);
                 return;
             }
-            let forhead = format!("for (int64_t {gi} = 0; {gi} < {bound}; {gi}++) {{");
+            let condition = cg.coverage_loop(cg.ast.nodes[n].line, format!("{gi} < {bound}"));
+            let forhead = format!("for (int64_t {gi} = 0; {condition}; {gi}++) {{");
             cg.gen_loop_body(|c| {
                 testlen(c);
                 if typedix {
