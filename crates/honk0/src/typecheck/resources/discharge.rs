@@ -43,6 +43,17 @@ impl Check<'_> {
                 Some(self.ast.enums[*en].name.clone())
             }
             TypeKind::Variant { adt, .. } => self.needs_transfer_at(*adt, owner, path, moved, seen),
+            TypeKind::Array {
+                akind: ArrayKind::Fixed,
+                sub,
+                size,
+                ..
+            } => (0..*size).take(moved.len() + 1).find_map(|idx| {
+                path.push(idx as usize);
+                let obligation = self.needs_transfer_at(*sub, owner, path, moved, seen);
+                path.pop();
+                obligation
+            }),
             TypeKind::Refined { base, .. } => {
                 self.needs_transfer_at(*base, owner, path, moved, seen)
             }
