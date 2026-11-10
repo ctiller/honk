@@ -6,6 +6,7 @@ use std::fmt::Write;
 
 use crate::ast::{Ast, NodeKind};
 use crate::diag::Line;
+use crate::token::TType;
 use crate::toolchain::fnv1a_hex16;
 
 use super::CodeGen;
@@ -89,6 +90,13 @@ impl SourceCoverage {
                     add(ast.nodes[*cond].line, "true");
                     add(ast.nodes[*cond].line, "false");
                 }
+                NodeKind::Binary {
+                    op: TType::AndAnd | TType::OrOr,
+                    ..
+                } => {
+                    add(node.line, "rhs_entered");
+                    add(node.line, "rhs_skipped");
+                }
                 NodeKind::MatchExpr { arms, .. } => {
                     for arm in arms {
                         if let Some(pattern) = &arm.pat {
@@ -148,10 +156,24 @@ impl CodeGen<'_> {
     }
 
     pub fn coverage_truth(&mut self, line: Line, value: String) -> String {
+        self.coverage_choice(line, value, "true", "false")
+    }
+
+    pub fn coverage_short_circuit(&mut self, line: Line, value: String) -> String {
+        self.coverage_choice(line, value, "rhs_entered", "rhs_skipped")
+    }
+
+    fn coverage_choice(
+        &mut self,
+        line: Line,
+        value: String,
+        yes_kind: &'static str,
+        no_kind: &'static str,
+    ) -> String {
         if let Some(cov) = &mut self.coverage
             && let (Some(yes), Some(no)) = (
-                cov.counter(self.ast, line, "true"),
-                cov.counter(self.ast, line, "false"),
+                cov.counter(self.ast, line, yes_kind),
+                cov.counter(self.ast, line, no_kind),
             )
         {
             return format!("honk_cov_truth({yes}, {no}, !!({value}))");

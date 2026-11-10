@@ -141,6 +141,7 @@ impl<'a> CodeGen<'a> {
             } else {
                 format!("!{t}")
             };
+            let cond = self.coverage_short_circuit(ln, cond);
             self.l(format!("if ({cond}) {{"));
             self.in_scope(|cg| {
                 let gt = cg.gen_truth(rhs);
