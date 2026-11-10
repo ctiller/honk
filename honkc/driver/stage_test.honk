@@ -15,6 +15,7 @@ import .stage_verify;
 import .stage_exec;
 import .stage_tools;
 import .stage_cases;
+import .stage_process;
 
 struct Stats { ok: bool, total: i64, rejected: i64, executed: i64, tools: i64, known: i64 }
 
@@ -47,6 +48,85 @@ fn tally_full(path: const u8[:], stdlib: const u8[:], rejected: i64&) {
     else if rej { rejected++; }
 }
 
+// A shard's verdict is length-prefixed so failure messages and paths may
+// contain newlines. Workers publish it only after all cases and native jobs
+// assigned to them have completed.
+fn shard_verdict_path(run_dir: const u8[:], shard: i64, out: u8[>..]&) {
+    format(out, f"{run_dir}/shard-{shard}/verdict");
+}
+
+fn write_shard_verdict(path: const u8[:], processed: i64, rejected: i64, first_fail: i64) -> bool {
+    var data: u8[>..] = [];
+    format(data, f"HS1\n{processed}\n{rejected}\n{suite::T::jobs().len}\n{suite::T::fails().len - first_fail}\n");
+    for i in first_fail..suite::T::fails().len {
+        let f = suite::T::fails()[i];
+        let p = str_text(f.path);
+        let m = str_text(f.msg);
+        let fatal = if f.fatal { 1 } else { 0 };
+        format(data, f"{p.len}\n{m.len}\n{fatal}\n");
+        data.append(p);
+        data.append(m);
+    }
+    return write_all(path, data);
+}
+
+fn read_shard_num(data: const u8[:], pos: i64&) -> i64, bool {
+    let line, have = next_line(data, pos);
+    if !have { return 0, false; }
+    let n, ok = parse_num(line);
+    if !ok || n > 9223372036854775807 { return 0, false; }
+    return n as! i64, true;
+}
+
+fn read_shard_verdict(path: const u8[:], expected: i64, rejected: i64&, executed: i64&) -> bool {
+    var data: u8[>..] = [];
+    if !read_all(path, data) { return false; }
+    var pos = 0;
+    let magic, have = next_line(data, pos);
+    if !have || magic != "HS1" { return false; }
+    let processed, done = read_shard_num(data, pos);
+    let r, rok = read_shard_num(data, pos);
+    let j, jok = read_shard_num(data, pos);
+    let n, nok = read_shard_num(data, pos);
+    if !done || processed != expected || !rok || !jok || !nok || n > expected * 2 || j > expected || r > expected { return false; }
+    for k in 0..n {
+        let plen, pok = read_shard_num(data, pos);
+        let mlen, mok = read_shard_num(data, pos);
+        let fatal, fok = read_shard_num(data, pos);
+        if !pok || !mok || !fok || fatal > 1 || plen > data.len - pos { return false; }
+        let p = str_of(data[pos..pos + plen]);
+        pos += plen;
+        if mlen > data.len - pos { return false; }
+        let m = str_of(data[pos..pos + mlen]);
+        pos += mlen;
+        suite::T::fails().push(Fail { path: p, msg: m, fatal: fatal == 1 });
+    }
+    if pos != data.len { return false; }
+    rejected += r;
+    executed += j;
+    return true;
+}
+
+fn run_shard(shard: i64, n_shards: i64, stdlib: const u8[:], run_dir: const u8[:]) -> bool {
+    var dir: u8[>..] = [];
+    format(dir, f"{run_dir}/shard-{shard}");
+    var jobs: u8[>..] = [];
+    var cwd: u8[>..] = [];
+    join_path(dir, "jobs", jobs);
+    join_path(dir, "cwd", cwd);
+    if !make_dirs(jobs) || !make_dirs(cwd) { return false; }
+    suite::T::st().run_dir = str_of(dir);
+    let first_fail = suite::T::fails().len;
+    var rejected = 0;
+    let lo = suite::T::files().len * shard / n_shards;
+    let hi = suite::T::files().len * (shard + 1) / n_shards;
+    for i in lo..hi { tally_full(str_text(suite::T::files()[i]), stdlib, rejected); }
+    if !execute_jobs(cwd, 1) { return false; }
+    var verdict: u8[>..] = [];
+    shard_verdict_path(run_dir, shard, verdict);
+    return write_shard_verdict(verdict, hi - lo, rejected, first_fail);
+}
+
 // exec::run_full_suite with every program native.
 fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
     collect_suite_files(root);
@@ -60,29 +140,70 @@ fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
         return stats_fail();
     }
     suite::T::st().run_dir = str_of(run_dir);
-    var jd: u8[>..] = [];
-    var cwd: u8[>..] = [];
-    join_path(run_dir, "jobs", jd);
-    join_path(run_dir, "cwd", cwd);
-    let ig1 = make_dirs(jd);
-    let ig2 = make_dirs(cwd);
-    var rejected = 0;
-    for f in suite {
-        let path = str_text(f);
-        tally_full(path, stdlib, rejected);
-    }
     var out = stats_fail();
-    if has_unlisted() {
-        let k = settle(false);
+    var bad = false;
+    // Prepare the shared native runtime before workers fork. Each child has
+    // its own output directory and inherited baseline/rule state.
+    if !find_toolchain() {
+        suite::T::errors().push(suite::T::st().tool.err);
+        bad = true;
     } else {
+        let rt_obj, ok = ensure_runtime_object();
+        if !ok { suite::T::errors().push(rt_obj); bad = true; }
+    }
+    let shards = if suite.len < 8 && suite.len > 0 { suite.len } else { 8 };
+    var pids: i64[>..] = [];
+    if !bad {
+        for shard in 0..shards {
+            let pid = platform::worker_fork();
+            if pid == 0 {
+                let ok = run_shard(shard, shards, stdlib, run_dir);
+                platform::worker_exit(if ok { 0 } else { 1 });
+            }
+            pids.push(pid);
+            if pid < 0 {
+                var m: u8[>..] = [];
+                format(m, f"cannot start acceptance worker {shard}");
+                suite::T::errors().push(str_of(m));
+                bad = true;
+            }
+        }
+    }
+    for shard in 0..pids.len {
+        if pids[shard] < 0 { continue; }
+        let status = platform::worker_wait(pids[shard]);
+        if status != 0 {
+            var m: u8[>..] = [];
+            format(m, f"acceptance worker {shard} failed with status {status}");
+            suite::T::errors().push(str_of(m));
+            bad = true;
+        }
+    }
+    var rejected = 0;
+    var executed = 0;
+    if !bad {
+        for shard in 0..shards {
+            var verdict: u8[>..] = [];
+            shard_verdict_path(run_dir, shard, verdict);
+            let lo = suite.len * shard / shards;
+            let hi = suite.len * (shard + 1) / shards;
+            if !read_shard_verdict(verdict, hi - lo, rejected, executed) {
+                var m: u8[>..] = [];
+                format(m, f"acceptance worker {shard} has no complete verdict");
+                suite::T::errors().push(str_of(m));
+                bad = true;
+            }
+        }
+    }
+    if !bad && has_unlisted() {
+        let k = settle(false);
+    } else if !bad {
         var abs_root: u8[>..] = [];
         absolute_path(root, abs_root);
-        if execute_jobs(cwd) {
-            let tools = run_tool_cases(abs_root, suite);
-            let known = settle(true);
-            if known >= 0 {
-                out = Stats { ok: true, total: suite.len, rejected: rejected, executed: suite::T::jobs().len, tools: tools, known: known };
-            }
+        let tools = run_tool_cases(abs_root, suite);
+        let known = settle(true);
+        if known >= 0 {
+            out = Stats { ok: true, total: suite.len, rejected: rejected, executed: executed, tools: tools, known: known };
         }
     }
     remove_dir_all(run_dir);
