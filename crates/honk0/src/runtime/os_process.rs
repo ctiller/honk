@@ -8,6 +8,7 @@ pub const RUNTIME_OS_PROCESS: &str = r#####"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -154,6 +155,127 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
+/* A waiter wakes poll even when a program closes both output pipes before
+   exiting. No periodic waitpid polling delays short acceptance programs. */
+typedef struct { pid_t pid; int status, error, notify; } gs_os_bounded_wait;
+
+static void *gs_os_bounded_reap(void *arg) {
+    gs_os_bounded_wait *w = (gs_os_bounded_wait *)arg;
+    while (waitpid(w->pid, &w->status, 0) < 0) {
+        if (errno != EINTR) { w->error = 1; break; }
+    }
+    uint8_t byte = 1;
+    ssize_t n;
+    do n = write(w->notify, &byte, 1); while (n < 0 && errno == EINTR);
+    close(w->notify);
+    return NULL;
+}
+
+/* Native acceptance programs have empty stdin. Bound their whole process
+   group, send TERM at the deadline, then KILL after a two-second grace. */
+GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
+                                int64_t seconds, gs_rref out, gs_rref err) {
+    if (seconds <= 0 || cwd.len < 0) return -1;
+    char **args = gs_os_run_args(argv, argc);
+    char *dir = (char *)malloc((size_t)cwd.len + 1);
+    if (!args || !dir) { free(args); free(dir); return -1; }
+    if (cwd.len) gs_memcpy(dir, cwd.data, (size_t)cwd.len);
+    dir[cwd.len] = 0;
+    int op[2] = { -1, -1 }, ep[2] = { -1, -1 };
+    int sp[2] = { -1, -1 }, done[2] = { -1, -1 };
+    if (!gs_os_cloexec_pipe(op) || !gs_os_cloexec_pipe(ep) ||
+        !gs_os_cloexec_pipe(sp) || !gs_os_cloexec_pipe(done)) {
+        gs_os_close_pipe(op); gs_os_close_pipe(ep);
+        gs_os_close_pipe(sp); gs_os_close_pipe(done);
+        free(args); free(dir); return -1;
+    }
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0 && setpgid(0, 0) == 0 &&
+            (!dir[0] || chdir(dir) == 0) && dup2(nullfd, 0) >= 0 &&
+            dup2(op[1], 1) >= 0 && dup2(ep[1], 2) >= 0) {
+            if (nullfd > 2) close(nullfd);
+            execvp(args[0], args);
+        }
+        int e = errno;
+        ssize_t n = write(sp[1], &e, sizeof e);
+        (void)n;
+        _exit(127);
+    }
+    free(args); free(dir);
+    close(op[1]); close(ep[1]); close(sp[1]);
+    op[1] = ep[1] = sp[1] = -1;
+    int started = pid > 0;
+    if (started) {
+        int e;
+        ssize_t n;
+        do n = read(sp[0], &e, sizeof e); while (n < 0 && errno == EINTR);
+        started = n == 0;
+    }
+    gs_os_close_pipe(sp);
+    if (!started) {
+        if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        gs_os_close_pipe(op); gs_os_close_pipe(ep); gs_os_close_pipe(done);
+        return -1;
+    }
+    gs_os_bounded_wait w = { pid, 0, 0, done[1] };
+    pthread_t waiter;
+    if (pthread_create(&waiter, NULL, gs_os_bounded_reap, &w) != 0) {
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        gs_os_close_pipe(op); gs_os_close_pipe(ep); gs_os_close_pipe(done);
+        return -1;
+    }
+    int64_t now = gs_os_clock_ns();
+    int64_t deadline = seconds > (INT64_MAX - now) / 1000000000 ?
+        INT64_MAX : now + seconds * 1000000000;
+    int timed_out = 0, failed = 0;
+    uint8_t buf[65536];
+    while (op[0] >= 0 || ep[0] >= 0 || done[0] >= 0) {
+        int ms = -1;
+        if (deadline) {
+            now = gs_os_clock_ns();
+            if (now >= deadline) {
+                kill(-pid, timed_out ? SIGKILL : SIGTERM);
+                deadline = timed_out ? 0 : now + 2000000000;
+                timed_out = 1;
+            }
+            if (deadline) {
+                int64_t ns = deadline - now;
+                int64_t left = ns / 1000000 + (ns % 1000000 != 0);
+                ms = left > 2147483647 ? 2147483647 : (int)left;
+            }
+        }
+        struct pollfd fds[3];
+        int *slots[3] = { &op[0], &ep[0], &done[0] }, which[3], count = 0;
+        for (int i = 0; i < 3; i++) if (*slots[i] >= 0) {
+            fds[count].fd = *slots[i]; fds[count].events = POLLIN;
+            which[count++] = i;
+        }
+        if (poll(fds, (nfds_t)count, ms) < 0) {
+            if (errno == EINTR) continue;
+            failed = 1; kill(-pid, SIGKILL); break;
+        }
+        for (int i = 0; i < count; i++) if (fds[i].revents) {
+            int k = which[i], *fd = slots[k];
+            ssize_t n = read(*fd, buf, sizeof buf);
+            if (n > 0 && k < 2) gs_bld_append(k == 0 ? out : err, buf, (int64_t)n);
+            if (k == 2 || n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                close(*fd); *fd = -1;
+            }
+        }
+    }
+    pthread_join(waiter, NULL);
+    gs_os_close_pipe(op); gs_os_close_pipe(ep);
+    if (done[0] >= 0) close(done[0]);
+    if (failed || w.error) return -1;
+    if (timed_out) return 124;
+    if (WIFEXITED(w.status)) return WEXITSTATUS(w.status);
+    if (WIFSIGNALED(w.status)) return 128 + WTERMSIG(w.status);
+    return -1;
+}
 #else
 /* One argument quoted for CommandLineToArgvW's rules, appended to cmd
    (UTF-8): backslashes double only before a quote. */
@@ -276,6 +398,12 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return (int64_t)code;
+}
+/* The Honk native acceptance driver currently requires POSIX processes. */
+GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
+                                int64_t seconds, gs_rref out, gs_rref err) {
+    (void)argv; (void)argc; (void)cwd; (void)seconds; (void)out; (void)err;
+    return -1;
 }
 #endif
 "#####;
