@@ -357,6 +357,7 @@ impl Default for RzDest {
 
 pub struct CodeGen<'a> {
     pub ast: &'a mut Ast,
+    pub coverage: Option<super::coverage::SourceCoverage>,
     pub predefs: String,
     pub tdecls: String,
     pub pdata: String,

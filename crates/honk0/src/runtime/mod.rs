@@ -1,6 +1,7 @@
 pub mod c_headers;
 pub mod catch;
 pub mod catch_ext;
+pub mod coverage;
 pub mod ext;
 pub mod header_api;
 pub mod header_defs;
@@ -26,6 +27,7 @@ pub fn runtime_file_chunks(name: &str) -> &'static [&'static str] {
             impl_fmt::RUNTIME_IMPL_FMT,
             native::RUNTIME_NATIVE,
             catch::RUNTIME_CATCH,
+            coverage::RUNTIME_COVERAGE,
         ],
         "runtime_threads.h" => &[threads::RUNTIME_THREADS],
         "runtime_ext.h" => &[ext::RUNTIME_EXT, catch_ext::RUNTIME_CATCH_EXT],

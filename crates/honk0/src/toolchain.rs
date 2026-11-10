@@ -168,7 +168,10 @@ pub fn assemble_jit_c(filename: &str, cg: &CodeGen<'_>, cdefines: &[String]) -> 
     out.push_str(&cg.head);
     out.push_str(&runtime_sections(&["runtime_ext.h"]));
     out.push_str(&cg.result);
-    out.push_str("\nvoid gs_jit_cleanup(void) { free(gs_stks); gs_stks = NULL; gs_nstks = 0; }\n");
+    out.push_str(&format!(
+        "\nvoid gs_jit_cleanup(void) {{ free(gs_stks); gs_stks = NULL; gs_nstks = 0;{} }}\n",
+        cg.coverage_cleanup()
+    ));
     out
 }
 

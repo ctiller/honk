@@ -346,11 +346,13 @@ impl<'a> CodeGen<'a> {
     pub fn gen_truth(&mut self, n: NodeId) -> String {
         let x = self.gen_x(n);
         let t = self.ast.nodes[n].expr_type.unwrap_or(0);
-        if matches!(self.ast.types[t].kind, TypeKind::Ref { sub, .. } if self.is_resz(sub)) {
+        let truth = if matches!(self.ast.types[t].kind, TypeKind::Ref { sub, .. } if self.is_resz(sub))
+        {
             format!("({x}.hdr != 0)")
         } else {
             x
-        }
+        };
+        self.coverage_truth(self.ast.nodes[n].line, truth)
     }
 
     pub fn speculative_form(&self, b: NodeId) -> bool {

@@ -665,4 +665,9 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+/* Experimental source-counter profiles; only instrumented builds call these. */
+GS_API void *gs_coverage_open(const unsigned char *manifest, size_t len, size_t count);
+GS_API void gs_coverage_hit(void *state, size_t id);
+GS_API void gs_coverage_close(void *state);
+
 "#####;

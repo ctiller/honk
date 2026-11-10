@@ -551,6 +551,7 @@ impl<'a> CodeGen<'a> {
             }
         }
         let body_node = self.ast.fnspecs[sp].body.expect("fn spec body");
+        self.coverage_hit(self.ast.functions[self.ast.fnspecs[sp].sf].line, "function");
         let (stmts, tail) = match &self.ast.nodes[body_node].kind {
             NodeKind::Block { stmts, tail, .. } => (stmts.clone(), *tail),
             _ => (Vec::new(), Some(body_node)),

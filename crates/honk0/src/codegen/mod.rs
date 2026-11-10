@@ -6,6 +6,7 @@ pub mod calls;
 pub mod construct_adt_fo;
 pub mod construct_lits;
 pub mod construct_stores;
+pub mod coverage;
 pub mod dispatch;
 pub mod emit_globals_main;
 pub mod emit_spec;
@@ -46,6 +47,7 @@ impl<'a> CodeGen<'a> {
     pub fn new(ast: &'a mut Ast, library: bool, norfcheck: bool, maxstacks: i64) -> Self {
         Self {
             ast,
+            coverage: None,
             predefs: String::new(),
             tdecls: String::new(),
             pdata: String::new(),
@@ -322,6 +324,7 @@ impl<'a> CodeGen<'a> {
             }
             externs.push_str("};\n");
         }
+        self.emit_coverage_runtime();
         let _ = write!(
             self.head,
             "\n/* ---- types ---- */\n#pragma pack(push, 1)\n{}{}\

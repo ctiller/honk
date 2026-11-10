@@ -442,8 +442,9 @@ impl<'a> CodeGen<'a> {
         self.code.push_str(&format!(
             "}};\n#define GS_FN_SYMS_PTR gs_fn_syms\n#define GS_FN_SYMS_CNT {sym_cnt}\n#else\n#define GS_FN_SYMS_PTR NULL\n#define GS_FN_SYMS_CNT 0\n#endif\n"
         ));
+        let cov_init = self.coverage_init();
         self.code.push_str(&format!(
-            "static void gs_program_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_rt_init(argc, argv, {mainstacks}, {tot_stacks}, {workerregions});\n"
+            "static void gs_program_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n{cov_init}    gs_rt_init(argc, argv, {mainstacks}, {tot_stacks}, {workerregions});\n"
         ));
         let dllibs = self.dl_libs();
         let dl_cnt = self
