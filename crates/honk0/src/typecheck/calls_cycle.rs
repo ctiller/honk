@@ -643,8 +643,7 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
         cns: &str,
         by_ns: &std::collections::HashMap<(String, String), Vec<FnId>>,
         shad: &mut HashSet<String>,
-        adj: &mut [Vec<FnId>],
-        sib: &mut [Vec<FnId>],
+        edges: &mut (Vec<Vec<FnId>>, Vec<Vec<FnId>>),
     ) {
         if node == 0 || matches!(ast.nodes[node].kind, NodeKind::FnDecl(_)) {
             return;
@@ -673,11 +672,12 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
                     });
                     let mut ft = None;
                     for &t in targets.into_iter().flatten() {
-                        if !adj[caller].contains(&t) {
-                            adj[caller].push(t);
+                        if !edges.0[caller].contains(&t) {
+                            edges.0[caller].push(t);
                         }
-                        if has_fv && *ft.get_or_insert(t) != t && !sib[ft.unwrap()].contains(&t) {
-                            sib[ft.unwrap()].push(t);
+                        if has_fv && *ft.get_or_insert(t) != t && !edges.1[ft.unwrap()].contains(&t)
+                        {
+                            edges.1[ft.unwrap()].push(t);
                         }
                     }
                     if let Some(ft) = ft {
@@ -685,7 +685,7 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
                             if Some(s) == *trailing
                                 || matches!(ast.nodes[s].kind, NodeKind::FunVal { .. })
                             {
-                                walk(ast, s, ft, cns, by_ns, shad, adj, sib);
+                                walk(ast, s, ft, cns, by_ns, shad, edges);
                             }
                         }
                     }
@@ -694,24 +694,16 @@ pub fn premark_recursive_fns(ast: &mut Ast, known: &mut [bool]) {
             _ => {}
         }
         children(ast, node, |ch| {
-            walk(ast, ch, caller, cns, by_ns, shad, adj, sib)
+            walk(ast, ch, caller, cns, by_ns, shad, edges)
         });
     }
-    let (mut adj, mut sib) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let mut edges = (vec![Vec::new(); n], vec![Vec::new(); n]);
     for id in (0..n).filter(|&id| eligible[id]) {
         let f = &ast.functions[id];
         let mut s: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        walk(
-            ast,
-            f.body.unwrap(),
-            id,
-            &f.ns,
-            &by_ns,
-            &mut s,
-            &mut adj,
-            &mut sib,
-        );
+        walk(ast, f.body.unwrap(), id, &f.ns, &by_ns, &mut s, &mut edges);
     }
+    let (mut adj, sib) = edges;
     for id in 0..n {
         let callees = adj[id].clone();
         for &t in &sib[id] {
