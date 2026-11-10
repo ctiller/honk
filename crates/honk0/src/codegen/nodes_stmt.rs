@@ -72,6 +72,7 @@ impl<'a> CodeGen<'a> {
                 *self.openat.entry(d.s.clone()).or_insert(0) += 1;
             }
             let first = self.gen_inline_args(body);
+            self.coverage_hit(self.ast.functions[sf].line, "function");
             self.push_sc(SC_IB);
             let si = self.cscopes.len() - 1;
             let lbl = self.lbl();
