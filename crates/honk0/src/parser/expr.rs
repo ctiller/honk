@@ -228,12 +228,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
         let var = self.expect_ident_context("for binding");
         let (mut var_type, mut idx_var, mut idx_type) = (None, String::new(), None);
+        let mut idx_at = line;
         if self.lex.token == TType::Colon {
             self.advance();
             var_type = Some(self.parse_type(true));
         }
         if self.lex.token == TType::Comma {
             self.advance();
+            idx_at = self.loc();
             idx_var = self.expect_ident_context("for index binding");
             if self.lex.token == TType::Colon {
                 self.advance();
@@ -256,6 +258,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 by_ref,
                 var,
                 idx_var,
+                idx_at,
                 var_type,
                 idx_type,
                 iter,

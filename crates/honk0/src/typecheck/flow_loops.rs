@@ -174,12 +174,13 @@ impl<'a> TypeCheck<'a> {
     pub fn check_for(&mut self, x: NodeId) {
         let saved_inreturn = self.inreturn;
         self.inreturn = false;
-        let (mut by_ref, var, idx_var, var_type, idx_type, iter, body) =
+        let (mut by_ref, var, idx_var, idx_at, var_type, idx_type, iter, body) =
             match &self.ast.nodes[x].kind {
                 NodeKind::ForLoop {
                     by_ref,
                     var,
                     idx_var,
+                    idx_at,
                     var_type,
                     idx_type,
                     iter,
@@ -188,6 +189,7 @@ impl<'a> TypeCheck<'a> {
                     *by_ref,
                     var.clone(),
                     idx_var.clone(),
+                    *idx_at,
                     *var_type,
                     *idx_type,
                     *iter,
@@ -425,11 +427,11 @@ impl<'a> TypeCheck<'a> {
             }
         }
         let iterkind = self.ast.nodes[x].iter_kind;
-        if idxtype.is_some()
+        if !idx_var.is_empty()
             && iterkind != IterKind::Array as i32
             && iterkind != IterKind::Slice as i32
         {
-            self.error(x, "the index of a range or count counts its iterations as an i64; a type on the loop's binder gives the values their type");
+            self.error_line(idx_at, "a range or count takes no index binder");
         }
 
         let bindtype = bindtype.unwrap();
