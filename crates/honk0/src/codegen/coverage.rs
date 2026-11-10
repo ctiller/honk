@@ -89,6 +89,13 @@ impl SourceCoverage {
                     add(ast.nodes[*cond].line, "true");
                     add(ast.nodes[*cond].line, "false");
                 }
+                NodeKind::MatchExpr { arms, .. } => {
+                    for arm in arms {
+                        if let Some(pattern) = &arm.pat {
+                            add(pattern.at, "match_arm");
+                        }
+                    }
+                }
                 _ => {}
             }
         }

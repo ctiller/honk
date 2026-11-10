@@ -608,6 +608,9 @@ impl<'a> CodeGen<'a> {
                     self.l(format!("{pfx}if ({}) {{", conds.join(" || ")));
                 }
                 self.in_scope(|cg| {
+                    if let Some(pattern) = &arm.pat {
+                        cg.coverage_hit(pattern.at, "match_arm");
+                    }
                     if let Some(b) = arm.body {
                         cg.gen_any(b, d.clone());
                     }
@@ -640,6 +643,9 @@ impl<'a> CodeGen<'a> {
             }
             self.l(format!("{cases}{{"));
             self.in_scope(|cg| {
+                if let Some(pattern) = &arm.pat {
+                    cg.coverage_hit(pattern.at, "match_arm");
+                }
                 if arm.binder.is_some() {
                     cg.bind_match_arm(arm, et, en, &sv, &p, isref);
                 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use honk0::codegen::{CodeGen, coverage::SourceCoverage};
 use honk0::runner::{check_file, check_files_parse};
-use honk0::runtime::runtime_file_text;
+use honk0::runtime::{runtime_file_text, runtime_object_source};
 use honk0::toolchain::{assemble_c, assemble_jit_c, extract_runtime_defines, stack_config_of};
 
 fn main() -> Result<(), String> {
@@ -33,6 +33,8 @@ fn main() -> Result<(), String> {
     }
     let c = assemble_c(&input.to_string_lossy(), &cg, &defines, true);
     std::fs::write(output, c).map_err(|e| e.to_string())?;
+    std::fs::write(output.with_extension("runtime.c"), runtime_object_source())
+        .map_err(|e| e.to_string())?;
     std::fs::write(
         output.with_extension("jit.c"),
         assemble_jit_c(&input.to_string_lossy(), &cg, &defines),
