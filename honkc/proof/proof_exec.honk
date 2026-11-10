@@ -13,6 +13,9 @@ import .proof_omega;
 import .proof_env;
 import .proof_norm;
 import .proof_vc;
+import .proof_paths;
+import .proof_loops;
+import .proof_calls;
 
 // Symbolically executes a statement inside a function or `proof` block,
 // checking embedded proof obligations (`assert`, `calc`, `e by { ... }`,
@@ -86,7 +89,7 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                     exec_expr_obligations(init_nid);
                     let ilin = eval_lin(init_nid);
                     let iprop = eval_prop(init_nid);
-                    set_env_var_lin(vname, ilin);
+                    declare_env_var(vname, ilin);
                     set_env_var_prop(vname, iprop);
                     let slen = eval_slice_len(unwrap_expr(init_nid));
                     if Pr::lins()[slen].known {
@@ -100,8 +103,7 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                         check_var_refinement(core::Core::nodes()[nid].line, vd.ty, vname, ilin);
                     }
                 } else {
-                    let a = intern_atom(ATOM_VAR, vname, -1, -1);
-                    set_env_var_lin(vname, lin_atom(a));
+                    declare_env_var(vname, fresh_path_lin());
                 }
             }
         },
@@ -120,7 +122,7 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                     } else if a.op == core::TType.MinusEq {
                         let cur = eval_lin(lhs);
                         set_env_var_lin(id.name, lin_sub(cur, rlin));
-                    }
+                    } else { havoc_target(a.lhs); }
                 },
                 Dot d => {
                     let obj = unwrap_expr(d.obj);
@@ -136,12 +138,12 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                             } else if a.op == core::TType.MinusEq {
                                 let cur = get_field_lin(id.name, d.name);
                                 set_env_field_lin(id.name, d.name, lin_sub(cur, rlin));
-                            }
+                            } else { havoc_target(a.lhs); }
                         },
-                        _ => {},
+                        _ => { havoc_target(a.lhs); },
                     }
                 },
-                _ => {},
+                _ => { havoc_target(a.lhs); },
             }
         },
         IncDec idc => {
@@ -152,45 +154,56 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                     let delta = if idc.op == core::TType.Inc { 1 } else { -1 };
                     set_env_var_lin(id.name, lin_add(cur, lin_const(delta)));
                 },
-                _ => {},
+                Dot d => {
+                    let obj = unwrap_expr(d.obj);
+                    match core::Core::nodes()[obj].kind {
+                        Ident id => {
+                            let cur = get_field_lin(id.name, d.name);
+                            let delta = if idc.op == core::TType.Inc { 1 } else { -1 };
+                            set_env_field_lin(id.name, d.name, lin_add(cur, lin_const(delta)));
+                        },
+                        _ => { havoc_target(idc.lhs); },
+                    }
+                },
+                _ => { havoc_target(idc.lhs); },
             }
         },
         Block b => {
+            let vmark = Pr::vars().len;
             let stmts = orig_block_stmts(nid);
             let tail = orig_block_tail(nid);
+            var stopped = false;
             for i in 0..core::len(stmts) {
-                exec_stmt(core::at(stmts, i));
+                let stmt = core::at(stmts, i);
+                exec_stmt(stmt);
+                match core::Core::nodes()[stmt].kind {
+                    Return r => { stopped = true; break; },
+                    Break b => { stopped = true; break; },
+                    Continue => { stopped = true; break; },
+                    _ => {},
+                }
             }
-            if tail >= 0 { exec_stmt(tail); }
+            if tail >= 0 && !stopped { exec_stmt(tail); }
             if by_nid >= 0 {
                 var dummy = 0;
                 let _m = run_by_block(by_nid, false, dummy);
             }
+            if Pr::st().cur_fn < 0 || nid != orig_fn_body(Pr::st().cur_fn) {
+                leave_scope(vmark);
+            }
         },
         IfExpr ie => {
-            exec_expr_obligations(ie.cond);
-            let cprop = eval_prop(ie.cond);
-            let hmark = Pr::hyps().len;
-            Pr::hyps().push(cprop);
-            exec_stmt(ie.then_b);
-            Pr::trim_hyps(hmark);
-            if ie.else_b >= 0 {
-                Pr::hyps().push(prop_not(cprop));
-                exec_stmt(ie.else_b);
-                Pr::trim_hyps(hmark);
-            }
-            // If then_b terminates with Return, `!cprop` holds after the IfExpr!
-            if block_always_returns(ie.then_b) && ie.else_b < 0 {
-                Pr::hyps().push(prop_not(cprop));
-            }
+            exec_if(ie.cond, ie.then_b, ie.else_b);
         },
         ForLoop fl => {
             match core::Core::nodes()[fl.iter].kind {
                 RangeExpr r => {
                     let lo = eval_lin(r.lo);
                     let hi = eval_lin(r.hi);
-                    let a = intern_atom(ATOM_VAR, fl.var_, -1, -1);
-                    let vlin = lin_atom(a);
+                    let vlin = fresh_path_lin();
+                    if omega_prove(Pr::hyps()[..], prop_rel(REL_GE, lo, hi)) { return; }
+                    havoc_writes(fl.body);
+                    let before = save_env();
                     let vmark = Pr::vars().len;
                     let hmark = Pr::hyps().len;
                     Pr::vars().push(EnvVar {
@@ -202,17 +215,21 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                     exec_stmt(fl.body);
                     Pr::trim_hyps(hmark);
                     Pr::trim_vars(vmark);
+                    restore_env(before);
+                    havoc_writes(fl.body);
                     apply_post_loop_invariants(fl.body);
                 },
-                _ => { exec_stmt(fl.body); },
+                _ => {
+                    havoc_writes(fl.body);
+                    let before = save_env();
+                    exec_stmt(fl.body);
+                    restore_env(before);
+                    havoc_writes(fl.body);
+                },
             }
         },
         While w => {
-            let cprop = eval_prop(w.cond);
-            let hmark = Pr::hyps().len;
-            Pr::hyps().push(cprop);
-            exec_stmt(w.body);
-            Pr::trim_hyps(hmark);
+            exec_while(w.cond, w.body);
         },
         WithExpr w => {
             // Initialize handler pool variables (e.g. `with g = Store([])`)
@@ -249,6 +266,11 @@ fn block_always_returns(nid: i64) -> bool / { Pr, core::Core } {
     for i in 0..core::len(stmts) {
         match core::Core::nodes()[core::at(stmts, i)].kind {
             Return r => { return true; },
+            IfExpr ie => {
+                if ie.else_b >= 0 && block_always_returns(ie.then_b) && block_always_returns(ie.else_b) { return true; }
+            },
+            Break b => { return false; },
+            Continue => { return false; },
             _ => {},
         }
     }
@@ -476,20 +498,7 @@ fn handle_call_effects(call_nid: i64, callee: i64, args: core::List) / { Pr, cor
             if fn_id >= 0 {
                 // Check callee's `requires` clauses at this call site
                 check_call_requires(call_nid, fn_id, args);
-                // If first arg is `&d` and callee mutates `d.tag` (like `bump_doc(&d, delta)`), update `d.tag`
-                if core::len(args) >= 2 {
-                    let a0 = unwrap_expr(core::at(args, 0));
-                    match core::Core::nodes()[a0].kind {
-                        Ident v0 => {
-                            if id.name == core::intern("bump_doc") {
-                                let dlin = eval_lin(core::at(args, 1));
-                                let cur = get_field_lin(v0.name, core::intern("tag"));
-                                set_env_field_lin(v0.name, core::intern("tag"), lin_add(cur, dlin));
-                            }
-                        },
-                        _ => {},
-                    }
-                }
+                exec_mutable_call(fn_id, args);
             }
         },
         _ => {},

@@ -1,0 +1,179 @@
+// Mutable call semantics bind actual values, execute the body, then copy out refs.
+namespace pr;
+import core.core;
+import core.list;
+import front.clone_walk;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_exec;
+import .proof_paths;
+import .proof_loops;
+
+fn mutable_param(ty: i64) -> bool / { core::Core } {
+    if ty < 0 || core::Core::types()[ty].cq { return false; }
+    match core::Core::types()[ty].kind {
+        Ref r => { return !core::Core::types()[r.sub].cq; },
+        _ => { return false; },
+    }
+}
+
+fn can_unfold_body(nid: i64) -> bool / { Pr, core::Core } {
+    if nid < 0 { return true; }
+    match core::Core::nodes()[nid].kind {
+        ForLoop f => { return false; },
+        While w => { return false; },
+        LoopExpr l => { return false; },
+        MatchExpr m => { return false; },
+        Defer d => { return false; },
+        FunVal f => { return false; },
+        WithExpr w => { return false; },
+        Return r => { return false; },
+        Block b => {
+            let stmts = orig_block_stmts(nid);
+            for i in 0..core::len(stmts) {
+                if !can_unfold_body(core::at(stmts, i)) { return false; }
+            }
+            return can_unfold_body(orig_block_tail(nid));
+        },
+        _ => {},
+    }
+    var supported = true;
+    clone::children(nid) { c => if !can_unfold_body(c) { supported = false; } };
+    return supported;
+}
+
+// Operational unfolding covers closed scalar/struct storage. Container contents
+// and ambient capabilities have no transfer model here, so their writes are unknown.
+fn call_can_unfold(sf: core::SFunction) -> bool / { Pr, core::Core } {
+    if core::len(sf.effects) > 0 { return false; }
+    for i in 0..core::len(sf.params) {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        if !mutable_param(p.ty) || type_struct_id(p.ty) >= 0 { continue; }
+        match core::Core::types()[p.ty].kind {
+            Ref r => {
+                match core::Core::types()[r.sub].kind {
+                    PrimInt v => {},
+                    PrimBool => {},
+                    _ => { return false; },
+                }
+            },
+            _ => { return false; },
+        }
+    }
+    return true;
+}
+
+fn actual_name(nid0: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    match core::Core::nodes()[nid].kind {
+        Ident id => { return id.name; },
+        _ => { return 0; },
+    }
+}
+
+fn exec_mutable_call(fn_id: i64, args: core::List) / { Pr, core::Core } {
+    let sf = core::Core::functions()[fn_id];
+    let n = core::len(sf.params);
+    if n != core::len(args) { return; }
+    var has_mutable = false;
+    var aliases = false;
+    for i in 0..n {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        if mutable_param(p.ty) {
+            has_mutable = true;
+            if actual_name(core::at(args, i)) == 0 { aliases = true; }
+            for j in 0..i {
+                if actual_name(core::at(args, i)) == actual_name(core::at(args, j)) { aliases = true; }
+            }
+        }
+    }
+    if !has_mutable { return; }
+    if Pr::st().call_depth >= 4 || aliases || !call_can_unfold(sf) || !can_unfold_body(orig_fn_body(fn_id)) || orig_fn_body(fn_id) < 0 {
+        for i in 0..n {
+            let p = core::Core::params()[core::at(sf.params, i)];
+            if mutable_param(p.ty) { havoc_target(core::at(args, i)); }
+        }
+        return;
+    }
+    // Capture every actual before introducing parameter names.
+    let before = save_env();
+    let mark = core::Core::scratch().len;
+    for i in 0..n {
+        let a = core::at(args, i);
+        core::Core::scratch().push(actual_name(a));
+        core::Core::scratch().push(eval_lin(a));
+        core::Core::scratch().push(eval_prop(a));
+        core::Core::scratch().push(eval_slice_len(a));
+        core::Core::scratch().push(find_env_var(actual_name(a)));
+    }
+    let actuals = core::close(mark);
+    for i in 0..n {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        declare_env_var(p.name, core::at(actuals, i * 5 + 1));
+        set_env_var_prop(p.name, core::at(actuals, i * 5 + 2));
+        set_env_var_len(p.name, core::at(actuals, i * 5 + 3));
+        set_env_var_struct(p.name, type_struct_id(p.ty));
+        for j in 0..(core::len(before.fields) / 7) {
+            let f = saved_field_at(before, j);
+            if f.var_name == core::at(actuals, i * 5) && f.owner == core::at(actuals, i * 5 + 4) {
+                set_env_field_lin(p.name, f.field_name, f.lin);
+                set_env_field_prop(p.name, f.field_name, f.prop);
+                let k = find_env_field(p.name, f.field_name);
+                Pr::fields()[k].len_lin = f.len_lin;
+            }
+        }
+    }
+    let saved_fn = Pr::st().cur_fn;
+    let saved_ns = Pr::st().cur_ns;
+    Pr::st().cur_fn = fn_id;
+    Pr::st().cur_ns = sf.ns;
+    Pr::st().call_depth++;
+    exec_stmt(orig_fn_body(fn_id));
+    Pr::st().call_depth--;
+    Pr::st().cur_fn = saved_fn;
+    Pr::st().cur_ns = saved_ns;
+    let after = save_env();
+    restore_env(before);
+    for i in core::len(before.hyps)..core::len(after.hyps) { Pr::hyps().push(core::at(after.hyps, i)); }
+    for i in 0..n {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        if !mutable_param(p.ty) || core::at(actuals, i * 5) == 0 { continue; }
+        // Parameters occupy the first n bindings introduced for the call.
+        let v = saved_var(after, core::len(before.vars) / 6 + i);
+        set_env_var_lin(core::at(actuals, i * 5), v.lin);
+        set_env_var_prop(core::at(actuals, i * 5), v.prop);
+        set_env_var_len(core::at(actuals, i * 5), v.len_lin);
+        for j in 0..(core::len(after.fields) / 7) {
+            let f = saved_field_at(after, j);
+            if f.var_name == p.name && f.owner == core::len(before.vars) / 6 + i {
+                set_env_field_lin(core::at(actuals, i * 5), f.field_name, f.lin);
+                set_env_field_prop(core::at(actuals, i * 5), f.field_name, f.prop);
+                let k = find_env_field(core::at(actuals, i * 5), f.field_name);
+                Pr::fields()[k].len_lin = f.len_lin;
+            }
+        }
+    }
+}
+
+fn havoc_call(callee: i64, args: core::List) / { Pr, core::Core } {
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            let ns = if id.ns != 0 { id.ns } else { Pr::st().cur_ns };
+            let fn_id = find_fn_with_body(ns, id.name);
+            if fn_id >= 0 {
+                let ps = core::Core::functions()[fn_id].params;
+                for i in 0..core::len(args) {
+                    if i < core::len(ps) && mutable_param(core::Core::params()[core::at(ps, i)].ty) {
+                        havoc_target(core::at(args, i));
+                    }
+                }
+                return;
+            }
+        },
+        Dot d => { havoc_target(d.obj); },
+        _ => {},
+    }
+    for i in 0..core::len(args) { havoc_target(core::at(args, i)); }
+}

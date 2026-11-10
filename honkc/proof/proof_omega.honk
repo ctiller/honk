@@ -243,18 +243,17 @@ fn push_raw_ineq(c0_in: i64, cs: const i64[:], ineqs: Ineq[>..]&) / { core::Core
     } else {
         for v in 0..cs.len { core::Core::scratch().push(cs[v]); }
     }
-    let list = core::close(mark);
     // Avoid duplicates
     for i in 0..ineqs.len {
         if ineqs[i].c0 == c0 {
             var same = true;
             for v in 0..cs.len {
-                if core::at(ineqs[i].coeffs, v) != core::at(list, v) { same = false; break; }
+                if core::at(ineqs[i].coeffs, v) != core::Core::scratch()[mark + v] { same = false; break; }
             }
-            if same { return; }
+            if same { core::Core::trim(mark); return; }
         }
     }
-    ineqs.push(Ineq { c0: c0, coeffs: list });
+    ineqs.push(Ineq { c0: c0, coeffs: core::close(mark) });
 }
 
 // Adds an atomic relation `lhs op rhs` as linear inequalities `<= 0`.
@@ -326,6 +325,7 @@ fn fm_unsat(nv: i64, ineqs0: const Ineq[:]) -> bool / { core::Core } {
         }
         cur.push(ineqs0[i]);
     }
+    var work = 0;
     for v in 0..nv {
         var pos: i64[>..] = [];
         var neg: i64[>..] = [];
@@ -340,6 +340,8 @@ fn fm_unsat(nv: i64, ineqs0: const Ineq[:]) -> bool / { core::Core } {
             let ip = cur[pos[pi]];
             let cp = core::at(ip.coeffs, v);
             for ni in 0..neg.len {
+                work++;
+                if work > 4096 { return false; }
                 let ineg = cur[neg[ni]];
                 let cn_raw = core::at(ineg.coeffs, v);
                 if cn_raw == core::I64_MIN { continue; }
@@ -479,10 +481,67 @@ fn add_div_ineqs(atom_ids: const i64[:], ineqs: Ineq[>..]&) / { Pr, core::Core }
     }
 }
 
+// Discard an inconsistent arithmetic path before expanding another disjunction.
+fn omega_inconsistent(hyps: const i64[:]) -> bool / { Pr, core::Core } {
+    var atoms: i64[>..] = [];
+    for i in 0..hyps.len { collect_prop_atoms(hyps[i], atoms); }
+    var ineqs: Ineq[>..] = [];
+    for i in 0..hyps.len {
+        if flatten_hyp_to_ineqs(hyps[i], atoms[..], ineqs) { return true; }
+    }
+    return fm_unsat(atoms.len, ineqs[..]);
+}
+
 // Decides whether `hyps |- goal_pid` in Presburger arithmetic (`omega`).
 fn omega_prove(hyps: const i64[:], goal_pid: i64) -> bool / { Pr, core::Core } {
-    if goal_pid < 0 { return false; }
+    var fuel = 256;
+    return omega_prove_budget(hyps, goal_pid, fuel);
+}
+
+// Exhausting automation's search budget leaves the obligation unproved.
+fn omega_prove_budget(hyps: const i64[:], goal_pid: i64, fuel: i64&) -> bool / { Pr, core::Core } {
+    if goal_pid < 0 || fuel <= 0 { return false; }
+    fuel--;
     let g = Pr::props()[goal_pid];
+    if g.kind == PROP_BOOL && g.bval { return true; }
+    if omega_inconsistent(hyps) { return true; }
+    // Check if any hypothesis is a disjunction `A || B`: if so, perform case split
+    for i in 0..hyps.len {
+        let hp = Pr::props()[hyps[i]];
+        if hp.kind == PROP_AND && hyps.len < 32 {
+            var expanded: i64[32] = [0; 32];
+            for j in 0..hyps.len { expanded[j] = hyps[j]; }
+            expanded[i] = hp.lhs;
+            expanded[hyps.len] = hp.rhs;
+            return omega_prove_budget(expanded[..hyps.len + 1], goal_pid, fuel);
+        }
+        var left = -1;
+        var right = -1;
+        if hp.kind == PROP_OR { left = hp.lhs; right = hp.rhs; }
+        var rel = hp;
+        if hp.kind == PROP_NOT {
+            let sub = Pr::props()[hp.lhs];
+            if sub.kind == PROP_REL && sub.op == REL_EQ { rel = sub; rel.op = REL_NE; }
+        }
+        if rel.kind == PROP_REL && rel.op == REL_NE {
+            left = prop_rel(REL_LT, rel.lhs, rel.rhs);
+            right = prop_rel(REL_GT, rel.lhs, rel.rhs);
+        }
+        if left >= 0 && hyps.len <= 32 {
+            var h1: i64[32] = [0; 32];
+            var h2: i64[32] = [0; 32];
+            for j in 0..hyps.len {
+                if j == i {
+                    h1[j] = left;
+                    h2[j] = right;
+                } else {
+                    h1[j] = hyps[j];
+                    h2[j] = hyps[j];
+                }
+            }
+            return omega_prove_budget(h1[..hyps.len], goal_pid, fuel) && omega_prove_budget(h2[..hyps.len], goal_pid, fuel);
+        }
+    }
     if g.kind == PROP_BOOL {
         if g.bval { return true; }
         // Prove false from inconsistent hypotheses
@@ -497,21 +556,21 @@ fn omega_prove(hyps: const i64[:], goal_pid: i64) -> bool / { Pr, core::Core } {
         return fm_unsat(atom_ids.len, ineqs[..]);
     }
     if g.kind == PROP_AND {
-        return omega_prove(hyps, g.lhs) && omega_prove(hyps, g.rhs);
+        return omega_prove_budget(hyps, g.lhs, fuel) && omega_prove_budget(hyps, g.rhs, fuel);
     }
     if g.kind == PROP_OR {
-        if omega_prove(hyps, g.lhs) || omega_prove(hyps, g.rhs) { return true; }
+        if omega_prove_budget(hyps, g.lhs, fuel) || omega_prove_budget(hyps, g.rhs, fuel) { return true; }
     }
     if g.kind == PROP_NOT {
         let sub = Pr::props()[g.lhs];
         if sub.kind == PROP_BOOL {
             if !sub.bval { return true; }
-            return omega_prove(hyps, prop_bool(false));
+            return omega_prove_budget(hyps, prop_bool(false), fuel);
         }
         if sub.kind == PROP_REL {
             let neg_op = negate_rel_op(sub.op);
             if neg_op >= 0 {
-                return omega_prove(hyps, prop_rel(neg_op, sub.lhs, sub.rhs));
+                return omega_prove_budget(hyps, prop_rel(neg_op, sub.lhs, sub.rhs), fuel);
             }
         }
         return false;
@@ -522,30 +581,12 @@ fn omega_prove(hyps: const i64[:], goal_pid: i64) -> bool / { Pr, core::Core } {
         if !l.known || !r.known { return false; }
         if g.op == REL_EQ {
             if lin_eq(g.lhs, g.rhs) { return true; }
-            return omega_prove(hyps, prop_rel(REL_LE, g.lhs, g.rhs))
-                && omega_prove(hyps, prop_rel(REL_GE, g.lhs, g.rhs));
+            return omega_prove_budget(hyps, prop_rel(REL_LE, g.lhs, g.rhs), fuel)
+                && omega_prove_budget(hyps, prop_rel(REL_GE, g.lhs, g.rhs), fuel);
         }
         if g.op == REL_NE {
-            if omega_prove(hyps, prop_rel(REL_LT, g.lhs, g.rhs))
-                || omega_prove(hyps, prop_rel(REL_GT, g.lhs, g.rhs)) { return true; }
-        }
-        // Check if any hypothesis is a disjunction `A || B`: if so, perform case split
-        for i in 0..hyps.len {
-            let hp = Pr::props()[hyps[i]];
-            if hp.kind == PROP_OR && hyps.len <= 32 {
-                var h1: i64[32] = [0; 32];
-                var h2: i64[32] = [0; 32];
-                for j in 0..hyps.len {
-                    if j == i {
-                        h1[j] = hp.lhs;
-                        h2[j] = hp.rhs;
-                    } else {
-                        h1[j] = hyps[j];
-                        h2[j] = hyps[j];
-                    }
-                }
-                return omega_prove(h1[..hyps.len], goal_pid) && omega_prove(h2[..hyps.len], goal_pid);
-            }
+            if omega_prove_budget(hyps, prop_rel(REL_LT, g.lhs, g.rhs), fuel)
+                || omega_prove_budget(hyps, prop_rel(REL_GT, g.lhs, g.rhs), fuel) { return true; }
         }
         var atom_ids: i64[>..] = [];
         for i in 0..hyps.len { collect_prop_atoms(hyps[i], atom_ids); }
