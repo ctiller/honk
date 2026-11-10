@@ -157,11 +157,14 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
 }
 /* A waiter wakes poll even when a program closes both output pipes before
    exiting. No periodic waitpid polling delays short acceptance programs. */
-typedef struct { pid_t pid; int status, error, notify; } gs_os_bounded_wait;
+typedef struct { pid_t pid; int error, notify; } gs_os_bounded_wait;
 
 static void *gs_os_bounded_reap(void *arg) {
     gs_os_bounded_wait *w = (gs_os_bounded_wait *)arg;
-    while (waitpid(w->pid, &w->status, 0) < 0) {
+    /* Leave the child waitable until the caller has finished signaling its
+       group; its PID cannot be reused while we still need to signal it. */
+    siginfo_t info;
+    while (waitid(P_PID, (id_t)w->pid, &info, WEXITED | WNOWAIT) < 0) {
         if (errno != EINTR) { w->error = 1; break; }
     }
     uint8_t byte = 1;
@@ -220,10 +223,11 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
         gs_os_close_pipe(op); gs_os_close_pipe(ep); gs_os_close_pipe(done);
         return -1;
     }
-    gs_os_bounded_wait w = { pid, 0, 0, done[1] };
+    gs_os_bounded_wait w = { pid, 0, done[1] };
     pthread_t waiter;
     if (pthread_create(&waiter, NULL, gs_os_bounded_reap, &w) != 0) {
         kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         gs_os_close_pipe(op); gs_os_close_pipe(ep); gs_os_close_pipe(done);
         return -1;
@@ -238,10 +242,15 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
         if (deadline) {
             now = gs_os_clock_ns();
             if (now >= deadline) {
-                kill(-pid, timed_out ? SIGKILL : SIGTERM);
+                int sig = timed_out ? SIGKILL : SIGTERM;
+                kill(-pid, sig);
+                kill(pid, sig); /* The direct child may have left its group. */
                 deadline = timed_out ? 0 : now + 2000000000;
                 timed_out++;
             }
+            /* An escaped descendant can keep an output pipe open after the
+               direct child is gone; the grace period is still a hard bound. */
+            if (timed_out > 1) break;
             if (deadline) {
                 int64_t ns = deadline - now;
                 int64_t left = ns / 1000000 + (ns % 1000000 != 0);
@@ -256,7 +265,7 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
         }
         if (poll(fds, (nfds_t)count, ms) < 0) {
             if (errno == EINTR) continue;
-            failed = 1; kill(-pid, SIGKILL); break;
+            failed = 1; kill(-pid, SIGKILL); kill(pid, SIGKILL); break;
         }
         for (int i = 0; i < count; i++) if (fds[i].revents) {
             int k = which[i], *fd = slots[k];
@@ -270,11 +279,14 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     pthread_join(waiter, NULL);
     gs_os_close_pipe(op); gs_os_close_pipe(ep);
     if (done[0] >= 0) close(done[0]);
-    if (failed || w.error) return -1;
+    int status = 0;
+    pid_t reaped;
+    do reaped = waitpid(pid, &status, 0); while (reaped < 0 && errno == EINTR);
+    if (failed || w.error || reaped < 0) return -1;
     /* GNU timeout -k 2 reports the KILL escalation as 128 + SIGKILL. */
     if (timed_out) return timed_out > 1 ? 128 + SIGKILL : 124;
-    if (WIFEXITED(w.status)) return WEXITSTATUS(w.status);
-    if (WIFSIGNALED(w.status)) return 128 + WTERMSIG(w.status);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
 #else
