@@ -3,6 +3,7 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Line};
 use std::collections::{HashMap, HashSet};
 mod calls;
+mod discharge;
 #[derive(Clone, Default)]
 struct State(
     HashSet<VarDefId>,
@@ -123,67 +124,6 @@ impl Check<'_> {
             .ty
             .filter(|&t| !matches!(self.ast.types[t].kind, TypeKind::Ref { .. }) && self.linear(t))
             .map(|_| v)
-    }
-
-    fn needs_transfer(&self, t: TypeId) -> Option<String> {
-        match &self.ast.types[t].kind {
-            TypeKind::Struct { st, .. }
-                if self.ast.structs[*st].is_tracked
-                    && self.ast.structs[*st].discharge_req.is_none() =>
-            {
-                Some(self.ast.structs[*st].name.clone())
-            }
-            TypeKind::Enum { en, .. }
-                if self.ast.enums[*en].is_tracked
-                    && self.ast.enums[*en]
-                        .variants
-                        .iter()
-                        .all(|v| v.discharge_req.is_none()) =>
-            {
-                Some(self.ast.enums[*en].name.clone())
-            }
-            TypeKind::Variant { adt, .. } => self.needs_transfer(*adt),
-            _ => None,
-        }
-    }
-
-    fn exit_scope(&mut self, out: &Exits, defs: &[VarDefId], at: NodeId) {
-        if self.effects_only {
-            return;
-        }
-        for &v in defs {
-            let Some(t) = self.ast.vardefs[v].ty else {
-                continue;
-            };
-            let Some(name) = self.needs_transfer(t) else {
-                continue;
-            };
-            if [&out.next, &out.returns, &out.breaks, &out.continues]
-                .into_iter()
-                .flatten()
-                .any(|s| s.1.contains(&v))
-            {
-                self.errors.push((
-                    self.ast
-                        .surface
-                        .decl_names_at
-                        .get(&crate::clone::origin_of(self.ast, at))
-                        .and_then(|names| {
-                            self.ast.nodes[at]
-                                .defs
-                                .iter()
-                                .position(|&d| d == v)
-                                .and_then(|i| names.get(i))
-                        })
-                        .copied()
-                        .unwrap_or(self.ast.vardefs[v].line),
-                    format!(
-                        "tracked value {} of type {} is dropped without discharging its obligation",
-                        self.ast.vardefs[v].name, name
-                    ),
-                ));
-            }
-        }
     }
 
     fn mention(&mut self, n: NodeId, s: &mut State, moving: bool) {
