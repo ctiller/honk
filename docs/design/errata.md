@@ -10,13 +10,6 @@ its entry, and its review checks the fix.
 
 ## Design
 
-* Language §4.1's untyped control-construct rule says a linear branch value
-  moves, then forbids a branch naming non-fixed storage. For
-  `tracked struct Parcel { bytes: u8[], discharge requires true; }`,
-  `let a = Parcel { bytes: "ax" }; let b = if c { a } else { a };`
-  fits both rules. The paragraph's comparison with value-typed destinations
-  also omits their explicit linear exception. Fix: specify whether that
-  exception includes non-fixed branch values and qualify the rules.
 * Tools §7.6: "or that expects a proof to be checked, is not run by
   `honk0`" contradicts testing.md, which lets `honk0` skip only cases whose
   command or options §7.6 leaves out, and no frontmatter key tells a runner
