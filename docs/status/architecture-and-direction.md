@@ -15,6 +15,6 @@ Both commands completed in the Linux bootstrap run.
   There is no implemented kernel checker or certified proof-artifact
   fixed point. Lean/SMT obligation export is not that pipeline.
 * **Bounds checks**: `honkc test` does not validate `// bce:` annotations.
-  Existing execution cases expose missing checks and wrong results.
+  The execution-suite results are recorded in the bootstrap status.
 
 The latest suite commands and results are in [bootstrap.md](bootstrap.md).
