@@ -1,6 +1,7 @@
 # Bootstrap status
 
-Last checked on Linux x86_64 with `rustc 1.97.1`, `cargo 1.97.1`,
+Results below use compiler sources at `979f0ad7` and acceptance corpus
+`0610deae`, checked on Linux x86_64 with `rustc 1.97.1`, `cargo 1.97.1`,
 `git 2.51.0`, and GCC 15.2.0. No Windows result is recorded.
 
 * **Rust workspace**: `cargo fmt --all -- --check`,
@@ -14,8 +15,8 @@ Last checked on Linux x86_64 with `rustc 1.97.1`, `cargo 1.97.1`,
 * **Self-hosted acceptance**: the optimized stage-2 compiler's `test`
   verifies 3,266 files, matches 2,245 rejection tests, executes 953
   programs, and runs 10 tool cases. It reports 31 known failures and no
-  unlisted failures. `tests/baseline/honkc.txt` records the exact failing
-  set; it includes two native crashes, missing checks, and wrong results.
+  unlisted failures. The baseline at that revision records the exact failing
+  set, including two native crashes, missing checks, and wrong results.
   Programs run through the native C toolchain; this runner has no JIT.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
   (SHA-256 `6dbabf54b864788b8fb8a779e3aac5636e9329c980c87337fea7ac3cfa23bf77`).
