@@ -1,0 +1,211 @@
+// Backward binding liveness over typed execution paths and deferred exits.
+namespace resource_live;
+import core.core;
+import demand.core;
+import core.list;
+import core.map;
+import core.maptags;
+import core.core_ast;
+import core.core_ast_nodes;
+import core.core_ast_decls;
+import front.clone_walk;
+import .tc_resource_places;
+import .tc_resource_data;
+import .tc_resource_slots;
+
+struct Targets { returns: core::List, breaks: core::List, continues: core::List }
+fn targets() -> Targets { Targets { returns: core::empty(), breaks: core::empty(), continues: core::empty() } }
+fn join(a: core::List, b: core::List) -> core::List {
+    var result = a;
+    for i in 0..core::len(b) { let v = core::at(b, i); if !core::contains(result, v) { result = core::push(result, v); } }
+    return result;
+}
+fn without(a: core::List, v: i64) -> core::List {
+    var result = core::empty();
+    for i in 0..core::len(a) { let x = core::at(a, i); if x != v { result = core::push(result, x); } }
+    return result;
+}
+fn without_root(a: core::List, root: i64) -> core::List {
+    var result = core::empty();
+    for i in 0..core::len(a) { let p = core::at(a, i); if core::Core::pairs()[p].a != root { result = core::push(result, p); } }
+    return result;
+}
+fn without_place(a: core::List, place: i64) -> core::List {
+    var result = core::empty();
+    for i in 0..core::len(a) { let p = core::at(a, i); if !resource_place::prefix(place, p) { result = core::push(result, p); } }
+    return result;
+}
+fn write_address(n: i64, live: core::List, dest: Targets) -> core::List {
+    match core::Core::nodes()[n].kind {
+        Ident _ => { return live; },
+        Dot d => { return address(d.obj, live, dest); },
+        Index x => { return address(x.obj, eval(x.idx, live, dest), dest); },
+        _ => { return eval(n, live, dest); },
+    }
+}
+fn address(n: i64, live: core::List, dest: Targets) -> core::List {
+    match core::Core::nodes()[n].kind {Unary u=>{if u.op==core::TType.BitAnd {return address(u.expr,live,dest);}},_=>{},}
+    let t=core::Core::nodes()[n].expr_type;
+    if resource_slots::ref_type(t) {let p=resource_place::node(n);
+        if p>=0 {let before=join(live,core::one(resource_place::append(p,-1)));
+            match core::Core::nodes()[n].kind {
+                Ident _=>{return before;}, Dot d=>{return address(d.obj,before,dest);},
+                Index x=>{return address(x.obj,eval(x.idx,before,dest),dest);}, _=>{return eval(n,before,dest);},
+            }
+        }
+        return eval(n,live,dest);
+    }
+    return write_address(n,live,dest);
+}
+fn places(n: i64) -> core::List {
+    let id=core::map_get(core::TAG_RESOURCE_ADDRESSES,n,0);
+    if id>=0 {return resource_data::decode(id).places;}
+    let p=resource_place::node(n);return if p>=0 {core::one(p)} else {core::empty()};
+}
+fn sequence(ns: core::List, live: core::List, dest: Targets) -> core::List {
+    var result = live; var i = core::len(ns);
+    while i > 0 { i -= 1; result = eval(core::at(ns, i), result, dest); }
+    return result;
+}
+fn deferred(ds: core::List, limit: i64, live: core::List, dest: Targets) -> core::List {
+    var result = live;
+    for i in 0..limit { result = eval(core::at(ds, i), result, dest); }
+    return result;
+}
+fn exit_targets(ds: core::List, limit: i64, dest: Targets) -> Targets {
+    Targets {
+        returns: deferred(ds, limit, dest.returns, dest),
+        breaks: deferred(ds, limit, dest.breaks, dest),
+        continues: deferred(ds, limit, dest.continues, dest),
+    }
+}
+fn eval_block(stmts: core::List, tail: i64, after: core::List, dest: Targets) -> core::List {
+    var ds = core::empty(); var prefixes = core::empty();
+    for i in 0..core::len(stmts) {
+        prefixes = core::push(prefixes, core::len(ds));
+        match core::Core::nodes()[core::at(stmts, i)].kind { Defer d => { ds = core::push(ds, d.v); }, _ => {}, }
+    }
+    var live = deferred(ds, core::len(ds), after, dest);
+    if tail >= 0 { live = eval(tail, live, exit_targets(ds, core::len(ds), dest)); }
+    var i = core::len(stmts);
+    while i > 0 {
+        i -= 1; let n = core::at(stmts, i);
+        match core::Core::nodes()[n].kind {
+            Defer _ => {},
+            _ => { live = eval(n, live, exit_targets(ds, core::at(prefixes, i), dest)); },
+        }
+    }
+    return live;
+}
+fn looping(cond: i64, body: i64, after: core::List, dest: Targets, may_skip: bool) -> core::List {
+    var head = if may_skip { after } else { core::empty() };
+    while true {
+        let local = Targets { returns: dest.returns, breaks: after, continues: head };
+        var live = eval(body, head, local);
+        if may_skip { live = join(live, after); }
+        if cond >= 0 { live = eval(cond, live, dest); }
+        let before = core::len(head); head = join(head, live);
+        if before == core::len(head) { return head; }
+    }
+    return head;
+}
+fn eval(n: i64, after: core::List, dest: Targets) -> core::List {
+    let old = core::map_get(core::TAG_RESOURCE_LIVE, n, 0);
+    let combined = join(if old >= 0 { core::pair_list(old) } else { core::empty() }, after);
+    core::map_set(core::TAG_RESOURCE_LIVE, n, 0, core::list_pair(combined));
+    var live = after;
+    match core::Core::nodes()[n].kind {
+        Ident _ => { let v = core::Core::nodes()[n].vdef; if v >= 0 { live = join(live, core::one(resource_place::id(v, 0))); } return live; },
+        FnDecl _ => { return live; },
+        FunVal _ => { return live; },
+        Block b => { return eval_block(b.stmts, b.tail, live, dest); },
+        IfExpr b => {
+            let yes = eval(b.then_b, live, dest);
+            let no = if b.else_b >= 0 { eval(b.else_b, live, dest) } else { live };
+            return eval(b.cond, join(yes, no), dest);
+        },
+        MatchExpr m => {
+            var before = core::empty();
+            for i in 0..core::len(m.arms) {
+                let body = core::Core::arms()[core::at(m.arms, i)].body;
+                if body >= 0 { before = join(before, eval(body, live, dest)); }
+            }
+            return eval(m.scrutinee, before, dest);
+        },
+        While w => { return looping(w.cond, w.body, live, dest, true); },
+        LoopExpr l => { return looping(-1, l.body, live, dest, false); },
+        ForLoop f => { return eval(f.iter, looping(-1, f.body, live, dest, true), dest); },
+        VarDecl d => {
+            let defs = core::defs_of(n);
+            for i in 0..core::len(defs) { live = without_root(live, core::at(defs, i)); }
+            return sequence(d.inits, live, dest);
+        },
+        Assign a => {
+            let t = core::Core::nodes()[a.lhs].expr_type;
+            var replace = a.op == core::TType.DotAssign || t < 0;
+            if t >= 0 {
+                match core::Core::types()[t].kind { Ref _ => {}, Slice _ => {}, _ => { replace = true; }, }
+            }
+            if replace {
+                let ps=places(a.lhs);let id=core::map_get(core::TAG_RESOURCE_ADDRESSES,a.lhs,0);
+                if core::len(ps)==1 && (id<0 || !resource_data::decode(id).unknown) {live=without_place(live,core::at(ps,0));}
+                return write_address(a.lhs, eval(a.rhs, live, dest), dest);
+            }
+            return eval(a.lhs, eval(a.rhs, live, dest), dest);
+        },
+        Dot d => {
+            live=join(live,places(n));
+            return address(d.obj, live, dest);
+        },
+        Index x => {
+            live=join(live,places(n));
+            return address(x.obj, eval(x.idx, live, dest), dest);
+        },
+        Return r => { return sequence(r.vals, dest.returns, dest); },
+        Break b => { return if b.v >= 0 { eval(b.v, dest.breaks, dest) } else { dest.breaks }; },
+        Continue => { return dest.continues; },
+        Call c => {
+            let ci=core::Core::nodes()[n].call_info;
+            let spec=if ci>=0 {core::Core::callinfos()[ci].spec_} else {-1};
+            var body=if spec>=0 {core::spec_at(spec).body} else {-1};
+            if body<0 && ci>=0 {body=core::Core::callinfos()[ci].fv_body;}
+            let ps=if spec>=0 {core::spec_at(spec).params} else if ci>=0 {core::Core::callinfos()[ci].fv_params} else {core::empty()};
+            var inputs=core::empty();match core::Core::nodes()[c.callee].kind {Dot d=>{inputs=core::one(d.obj);},_=>{},}
+            for i in 0..core::len(c.args) {inputs=core::push(inputs,core::at(c.args,i));}
+            let known=body>=0 && core::map_get(core::TAG_RESOURCE_ACTIVE,body,0)!=1;
+            if known {
+                core::map_set(core::TAG_RESOURCE_ACTIVE,body,0,1);
+                live=eval(body,live,Targets {returns:live,breaks:core::empty(),continues:core::empty()});
+                core::map_set(core::TAG_RESOURCE_ACTIVE,body,0,0);
+                var mapped=core::empty();
+                for i in 0..core::len(live) {let place=core::at(live,i);let p=core::Core::pairs()[place];let idx=core::index_of(ps,p.a);
+                    if idx>=0 {if idx<core::len(inputs) {let actual=resource_place::node(core::at(inputs,idx));if actual>=0 {mapped=resource_data::add(mapped,resource_place::project(actual,p.b));}}}
+                    else {mapped=resource_data::add(mapped,place);}
+                }
+                live=mapped;
+            } else if spec>=0 {
+                let reads=core::spec_at(spec).env_reads;
+                for i in 0..core::len(reads) {live=resource_data::add(live,resource_place::id(core::Core::envreads()[core::at(reads,i)].var_,0));}
+            }
+            var i=core::len(inputs);
+            while i>0 {i-=1;let arg=core::at(inputs,i);
+                let lend=known && i<core::len(ps) && resource_slots::ref_type(core::Core::vardefs()[core::at(ps,i)].ty);
+                live=if lend {address(arg,live,dest)} else {eval(arg,live,dest)};
+            }
+            return live;
+        },
+        WithExpr w => { return sequence(w.handler_args, eval(w.body, live, dest), dest); },
+        _ => {
+            var ns = core::empty(); clone::children(n) { c => { ns = core::push(ns, c); } }
+            return sequence(ns, live, dest);
+        },
+    }
+}
+fn check() {
+    core::map_clear(core::TAG_RESOURCE_LIVE);
+    core::map_clear(core::TAG_RESOURCE_ACTIVE);
+    for i in 0..core::Core::fnspecs().len {
+        let body = core::Core::fnspecs()[i].body;
+        if body >= 0 && core::map_get(core::TAG_RESOURCE_FUNCTIONS, i, 0) >= 0 {core::map_set(core::TAG_RESOURCE_ACTIVE,body,0,1);let _before=eval(body,core::empty(),targets());core::map_set(core::TAG_RESOURCE_ACTIVE,body,0,0);}
+    }
+}

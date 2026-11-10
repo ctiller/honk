@@ -9,10 +9,24 @@ import core.core_ast_nodes;
 import core.core_ast_diag;
 import core.core_ast;
 import front.clone_walk;
+import core.map;
+import core.maptags;
+import .tc_resource_data;
+import .tc_resource_places;
+import .tc_resource_slots;
+import .tc_resource_values;
+import .tc_resource_liveness;
+import .tc_resource_calls;
 
-struct State { moved: core::List, reachable: bool, results: core::List }
+struct State {
+    moved: core::List, reachable: bool, results: core::List,
+    available: core::List, slots: resource_slots::Slots, loans: core::List,
+    calls: core::List, effects: bool, owners: core::List, track: bool, collecting: bool,
+}
 struct Exits { next: State, returns: State, breaks: State, continues: State }
-fn absent() -> State { State { moved: core::empty(), reachable: false, results: core::empty() } }
+fn absent() -> State { State { moved: core::empty(), reachable: false, results: core::empty(), available: core::empty(),
+    slots: resource_slots::empty(), loans: core::empty(), calls: core::empty(), effects: false,
+    owners: core::empty(), track: false, collecting: false } }
 fn exits(s: State) -> Exits { Exits { next: s, returns: absent(), breaks: absent(), continues: absent() } }
 fn union(a: State, b: State) -> State {
     if !a.reachable { return b; }
@@ -22,6 +36,9 @@ fn union(a: State, b: State) -> State {
         let v = core::at(b.moved, i);
         if !core::contains(result.moved, v) { result.moved = core::push(result.moved, v); }
     }
+    result.available=resource_data::union(result.available,b.available);
+    result.loans=resource_data::union(result.loans,b.loans);
+    result.slots=resource_slots::join(result.slots,b.slots);
     return result;
 }
 fn merge(a: Exits, b: Exits) -> Exits {
@@ -161,22 +178,42 @@ fn looping(cond: i64, body: i64, s: State, may_skip: bool) -> Exits {
         let back = union(step.next, step.continues);
         step.next = absent(); step.breaks = absent(); step.continues = absent();
         out = merge(out, step);
-        let before = core::len(entry.moved);
+        let before = core::len(entry.moved);let slots=entry.slots;
         if !back.reachable { break; }
         entry = union(entry, back);
-        if core::len(entry.moved) == before { break; }
+        if core::len(entry.moved) == before && resource_slots::same(entry.slots,slots) { break; }
     }
     return out;
 }
+fn record_address(n: i64, t: resource_data::Targets) {
+    let old=core::map_get(core::TAG_RESOURCE_ADDRESSES,n,0);let joined=resource_data::join(resource_data::decode(old),t);
+    if old<0 || !resource_data::same(resource_data::decode(old),joined) {core::map_set(core::TAG_RESOURCE_ADDRESSES,n,0,resource_data::encode(joined));}
+}
+fn borrow_error(n: i64, v: i64) {
+    var msg:u8[>..]=[];format(msg,f"cannot move tracked value {core::text(core::Core::vardefs()[v].name)} while borrowed");
+    let l=core::Core::nodes()[n].line;core::report(core::diag_new(l.file_idx,l.line,l.col,core::intern(msg)));
+}
 fn eval(n: i64, s: State, moving: bool) -> Exits {
+    var out=eval_inner(n,s,moving);
+    if out.next.reachable && s.track {
+        if s.collecting {match core::Core::nodes()[n].kind {Dot _=>{record_address(n,resource_slots::address(out.next.slots,n));},Index _=>{record_address(n,resource_slots::address(out.next.slots,n));},_=>{},}}
+        out.next.slots=resource_slots::finish(out.next.slots,n);
+    }
+    return out;
+}
+fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
     if !s.reachable { return exits(s); }
     match core::Core::nodes()[n].kind {
         Ident _ => {
             let v = binding(n);
             var result = s;
-            if v >= 0 {
-                if core::contains(s.moved, v) { error(n, core::Core::vardefs()[v].name, false); }
-                if moving && !core::contains(s.moved, v) { result.moved = core::push(s.moved, v); }
+            if v>=0 && (!s.effects || core::contains(s.owners,v)) {
+                if !s.collecting && core::contains(s.moved,v) {error(n,core::Core::vardefs()[v].name,false);}
+                if moving {
+                    let id=core::map_get(core::TAG_RESOURCE_LIVE,n,0);let live=if id>=0 {core::pair_list(id)} else {core::empty()};
+                    if !s.collecting && (core::contains(s.loans,v) || resource_slots::borrowed(s.slots,v,live)) {borrow_error(n,v);}
+                    result.moved=resource_data::add(result.moved,v);result.available=without(result.available,v);
+                }
             }
             return exits(result);
         },
@@ -218,7 +255,10 @@ fn eval(n: i64, s: State, moving: bool) -> Exits {
                 let t = if i < core::len(defs) { core::Core::vardefs()[core::at(defs, i)].ty } else { -1 };
                 out = step(out, core::at(d.inits, i), !d.by_ref && moves_to(t));
             }
-            for i in 0..core::len(defs) { out.next.moved = without(out.next.moved, core::at(defs, i)); }
+            if out.next.reachable {for i in 0..core::len(defs) {let v=core::at(defs,i);
+                if s.track {out.next.slots=if i<core::len(d.inits) {resource_slots::bind(out.next.slots,v,core::at(d.inits,i))} else {resource_slots::bind_unknown(out.next.slots,v)};}
+                out.next.moved=without(out.next.moved,v);out.next.available=resource_data::add(out.next.available,v);
+            }}
             return out;
         },
         Return r => { var out = exits(s);
@@ -226,13 +266,14 @@ fn eval(n: i64, s: State, moving: bool) -> Exits {
                 let t = if i < core::len(s.results) { core::at(s.results, i) } else { -1 };
                 out = step(out, core::at(r.vals, i), moves_to(t));
             }
+            if out.next.reachable && core::len(r.vals)>0 {out.next.slots.result=resource_slots::converted(out.next.slots,core::at(r.vals,0),if core::len(s.results)>0 {core::at(s.results,0)} else {-1});}
             out.returns = union(out.returns, out.next); out.next = absent(); return out; },
         Break b => { var out = if b.v >= 0 { eval(b.v, s, moving) } else { exits(s) }; out.breaks = union(out.breaks, out.next); out.next = absent(); return out; },
         Continue => { var out = exits(absent()); out.continues = s; return out; },
         Call c => {
             let ci = core::Core::nodes()[n].call_info;
             let spec = if ci >= 0 { core::Core::callinfos()[ci].spec_ } else { -1 };
-            let ps = if spec >= 0 { core::spec_at(spec).params } else { core::empty() };
+            let ps=if spec>=0 {core::spec_at(spec).params} else if ci>=0 {core::Core::callinfos()[ci].fv_params} else {core::empty()};
             var inputs = core::empty();
             match core::Core::nodes()[c.callee].kind { Dot d => { inputs = core::one(d.obj); }, _ => {}, }
             for i in 0..core::len(c.args) { inputs = core::push(inputs, core::at(c.args, i)); }
@@ -241,7 +282,7 @@ fn eval(n: i64, s: State, moving: bool) -> Exits {
                 let arg = core::at(inputs, i);
                 if ci >= 0 && core::Core::callinfos()[ci].builtin == 16 {
                     let v = binding(arg);
-                    if v >= 0 { error(arg, core::Core::vardefs()[v].name, true); }
+                    if v>=0 && !s.collecting {error(arg,core::Core::vardefs()[v].name,true);}
                 }
                 var lend = false;
                 if i < core::len(ps) {
@@ -252,14 +293,27 @@ fn eval(n: i64, s: State, moving: bool) -> Exits {
                     let next = out.next; out.next = absent();
                     out = merge(out, eval(arg, next, spec >= 0 && !lend));
                 }
+                if out.next.reachable && s.track {
+                    let dest=if i<core::len(ps) {core::Core::vardefs()[core::at(ps,i)].ty} else {-1};let value=resource_slots::converted(out.next.slots,arg,dest);
+                    for j in 0..core::len(out.next.available) {let owner=core::at(out.next.available,j);
+                        if linear(core::Core::vardefs()[owner].ty,core::empty()) && resource_slots::loans(out.next.slots,value,owner) {out.next.loans=resource_data::add(out.next.loans,owner);}
+                    }
+                }
             }
+            if out.next.reachable {out.next=call_slots(n,spec,inputs,out.next);}
+            out.next.loans=s.loans;out.returns.loans=s.loans;out.breaks.loans=s.loans;out.continues.loans=s.loans;
             return out;
         },
         Assign a => {
             var out = eval(a.rhs, s, true);
             if out.next.reachable {
+                let t=core::Core::nodes()[a.lhs].expr_type;
+                if s.track && (a.op==core::TType.DotAssign || !resource_slots::ref_type(t)) {
+                    let at=resource_slots::address(out.next.slots,a.lhs);if s.collecting {record_address(a.lhs,at);}
+                    out.next.slots=resource_slots::store(out.next.slots,at,resource_slots::converted(out.next.slots,a.rhs,t));
+                }
                 let v = binding(a.lhs);
-                if v >= 0 { out.next.moved = without(out.next.moved, v); }
+                if v >= 0 { out.next.moved = without(out.next.moved, v);out.next.available=resource_data::add(out.next.available,v); }
                 else { let next = out.next; out.next = absent(); out = merge(out, eval(a.lhs, next, false)); }
             }
             return out;
@@ -299,13 +353,23 @@ fn eval(n: i64, s: State, moving: bool) -> Exits {
         },
     }
 }
-fn check() {
-    if core::error_count() > 0 { return; }
+fn mark(n: i64, spec: i64) {
+    let v=core::Core::nodes()[n].vdef;if v<0 || spec<0 {return;}
+    let t=core::Core::vardefs()[v].ty;
+    if t>=0 {match core::Core::types()[t].kind {Ref _=>{return;},_=>{},}}
+    if linear(t,core::empty()) {core::map_set(core::TAG_RESOURCE_FUNCTIONS,spec,0,1);}
+}
+fn check_pass(collecting: bool) {
     for i in 0..core::Core::fnspecs().len {
-        let body = core::Core::fnspecs()[i].body;
-        if body >= 0 {
-            let rets = core::Core::fnspecs()[i].rets;
-            let moving = moves_to(if core::len(rets) > 0 { core::at(rets, 0) } else { -1 });
-            let _out = eval(body, State { moved: core::empty(), reachable: true, results: core::Core::fnspecs()[i].rets }, moving); }
+        let f=core::Core::fnspecs()[i];
+        if f.body>=0 {var s=absent();s.reachable=true;s.results=f.rets;s.available=f.params;s.collecting=collecting;
+            s.track=core::map_get(core::TAG_RESOURCE_FUNCTIONS,i,0)>=0;
+            let _out=eval(f.body,s,moves_to(if core::len(f.rets)>0 {core::at(f.rets,0)} else {-1}));
+        }
     }
+}
+fn check() {
+    if core::error_count()>0 {return;}
+    core::map_clear(core::TAG_RESOURCE_ADDRESSES);core::map_clear(core::TAG_RESOURCE_LIVE);
+    check_pass(true);resource_live::check();check_pass(false);
 }
