@@ -78,7 +78,7 @@ fn read_shard_num(data: const u8[:], pos: i64&) -> i64, bool {
     return n as! i64, true;
 }
 
-fn read_shard_verdict(path: const u8[:], expected: i64, rejected: i64&, executed: i64&) -> bool {
+fn read_shard_verdict(path: const u8[:], expected: i64, rejected: i64&, executed: i64&, pending: Fail[>..]&) -> bool {
     var data: u8[>..] = [];
     if !read_all(path, data) { return false; }
     var pos = 0;
@@ -99,12 +99,32 @@ fn read_shard_verdict(path: const u8[:], expected: i64, rejected: i64&, executed
         if mlen > data.len - pos { return false; }
         let m = str_of(data[pos..pos + mlen]);
         pos += mlen;
-        suite::T::fails().push(Fail { path: p, msg: m, fatal: fatal == 1 });
+        pending.push(Fail { path: p, msg: m, fatal: fatal == 1 });
     }
     if pos != data.len { return false; }
     rejected += r;
     executed += j;
     return true;
+}
+
+fn shard_count(total: i64, shard: i64, shards: i64) -> i64 {
+    if total <= shard { return 0; }
+    return (total - shard - 1) / shards + 1;
+}
+
+// Workers finish in any order. Restore suite path order for deterministic
+// failure reporting before checking the baseline.
+fn append_ordered_fails(pending: Fail[>..]&) {
+    for i in 1..pending.len {
+        let f = pending[i];
+        var j = i;
+        while j > 0 && path_less(str_text(f.path), str_text(pending[j - 1].path)) {
+            pending[j] = pending[j - 1];
+            j--;
+        }
+        pending[j] = f;
+    }
+    for f in pending { suite::T::fails().push(f); }
 }
 
 fn run_shard(shard: i64, n_shards: i64, stdlib: const u8[:], run_dir: const u8[:]) -> bool {
@@ -118,13 +138,17 @@ fn run_shard(shard: i64, n_shards: i64, stdlib: const u8[:], run_dir: const u8[:
     suite::T::st().run_dir = str_of(dir);
     let first_fail = suite::T::fails().len;
     var rejected = 0;
-    let lo = suite::T::files().len * shard / n_shards;
-    let hi = suite::T::files().len * (shard + 1) / n_shards;
-    for i in lo..hi { tally_full(str_text(suite::T::files()[i]), stdlib, rejected); }
+    // The corpus is path-sorted and positive native programs cluster near
+    // both ends. Striding spreads front-end and native work across workers.
+    var i = shard;
+    while i < suite::T::files().len {
+        tally_full(str_text(suite::T::files()[i]), stdlib, rejected);
+        i += n_shards;
+    }
     if !execute_jobs(cwd, 1) { return false; }
     var verdict: u8[>..] = [];
     shard_verdict_path(run_dir, shard, verdict);
-    return write_shard_verdict(verdict, hi - lo, rejected, first_fail);
+    return write_shard_verdict(verdict, shard_count(suite::T::files().len, shard, n_shards), rejected, first_fail);
 }
 
 // exec::run_full_suite with every program native.
@@ -151,7 +175,7 @@ fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
         let rt_obj, ok = ensure_runtime_object();
         if !ok { suite::T::errors().push(rt_obj); bad = true; }
     }
-    let shards = if suite.len < 12 && suite.len > 0 { suite.len } else { 12 };
+    let shards = if suite.len < 8 && suite.len > 0 { suite.len } else { 8 };
     var pids: i64[>..] = [];
     if !bad {
         for shard in 0..shards {
@@ -181,13 +205,12 @@ fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
     }
     var rejected = 0;
     var executed = 0;
+    var pending: Fail[>..] = [];
     if !bad {
         for shard in 0..shards {
             var verdict: u8[>..] = [];
             shard_verdict_path(run_dir, shard, verdict);
-            let lo = suite.len * shard / shards;
-            let hi = suite.len * (shard + 1) / shards;
-            if !read_shard_verdict(verdict, hi - lo, rejected, executed) {
+            if !read_shard_verdict(verdict, shard_count(suite.len, shard, shards), rejected, executed, pending) {
                 var m: u8[>..] = [];
                 format(m, f"acceptance worker {shard} has no complete verdict");
                 suite::T::errors().push(str_of(m));
@@ -195,6 +218,7 @@ fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
             }
         }
     }
+    if !bad { append_ordered_fails(pending); }
     if !bad && has_unlisted() {
         let k = settle(false);
     } else if !bad {
