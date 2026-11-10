@@ -297,6 +297,27 @@ impl<'a> TypeCheck<'a> {
         self.warn(n, format!("redundant &: the construct's value is a copy of {what} either way (§4.1); a reference-typed binding binds {what} without it"))
     }
 
+    pub(super) fn owns_value_source(&self, n: NodeId) -> bool {
+        match self.ast.nodes[n].kind {
+            NodeKind::Ident { .. } => {
+                let Some(vd) = self.ast.nodes[n].vdef else {
+                    return false;
+                };
+                self.is_own_local(n)
+                    && self.ast.vardefs[vd]
+                        .ty
+                        .is_some_and(|t| !matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
+            }
+            NodeKind::Dot { obj, .. } => {
+                self.ast.nodes[obj]
+                    .expr_type
+                    .is_some_and(|t| !matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
+                    && self.owns_value_source(obj)
+            }
+            _ => false,
+        }
+    }
+
     pub fn check_branch_copy(&mut self, v: &Val, n: NodeId, dt: Option<TypeId>, out: &mut Val) {
         out.storagebranches = v.storagebranches
             || (v.lvalue && self.referenceable(n, v))
@@ -304,6 +325,9 @@ impl<'a> TypeCheck<'a> {
         out.implicitcopy = v.implicitcopy;
         out.refcopies = v.refcopies.clone();
         let dt = dt.expect("every caller passes the destination type");
+        if super::resources::is_linear(self.ast, dt) && self.owns_value_source(n) {
+            return;
+        }
         if !self.implicit_copy(v, n, dt) {
             return;
         }

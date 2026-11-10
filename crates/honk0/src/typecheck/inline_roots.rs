@@ -154,6 +154,9 @@ impl<'a> TypeCheck<'a> {
         {
             self.error(n, "root owners cannot be copied; bind a reference instead");
         }
+        if super::resources::is_linear(self.ast, dt) && self.owns_value_source(n) {
+            return;
+        }
         if self.implicit_copy(v, n, dt) {
             self.implicit_copy_error(n);
         }
@@ -171,9 +174,16 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn unref_for_value_param(&mut self, a: &mut NodeId, pt: TypeId) {
+        let move_linear = super::resources::is_linear(self.ast, pt)
+            && match self.ast.nodes[*a].kind {
+                NodeKind::Unary { expr, .. } if self.ast.nodes[*a].synth => {
+                    self.owns_value_source(expr)
+                }
+                _ => false,
+            };
         if !matches!(self.ast.types[pt].kind, TypeKind::Slice { .. })
             && (matches!(self.ast.types[pt].kind, TypeKind::Ref { .. })
-                || self.class_of(pt) != SizeClass::Fixed)
+                || (self.class_of(pt) != SizeClass::Fixed && !move_linear))
         {
             return;
         }
