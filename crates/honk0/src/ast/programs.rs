@@ -9,7 +9,7 @@ use super::{Ast, NodeKind, TypeKind};
 use crate::token::TType;
 
 /// The synthetic file's name.
-pub const SOURCE: &str = "<programs>";
+pub const SOURCE: &str = "__programs__";
 
 fn handle(name: &str) -> String {
     format!("__program_{}", name.replace("::", "_"))

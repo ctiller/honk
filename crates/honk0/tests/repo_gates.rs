@@ -28,6 +28,29 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
+fn acceptance_paths_avoid_windows_reserved_characters() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    walk_files(&root.join("tests"), &mut files);
+    let invalid: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            file.strip_prefix(&root).unwrap().components().any(|part| {
+                let name = part.as_os_str().to_string_lossy();
+                name.chars()
+                    .any(|c| c.is_control() || "<>:\"\\|?*".contains(c))
+                    || name.ends_with([' ', '.'])
+            })
+        })
+        .map(|file| file.strip_prefix(&root).unwrap().display().to_string())
+        .collect();
+    assert!(
+        invalid.is_empty(),
+        "Windows-invalid test paths: {invalid:?}"
+    );
+}
+
+#[test]
 fn enforce_doc_size_caps() {
     let root = repo_root();
     let docs_dir = root.join("docs");
