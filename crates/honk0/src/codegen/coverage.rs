@@ -57,7 +57,7 @@ fn source_origin(ast: &Ast, line: Line, origin: &'static str) -> &'static str {
     let Some((path, source)) = ast.sources.get(line.file_idx) else {
         return "unknown";
     };
-    if path == crate::ast::programs::SOURCE {
+    if ast.surface.synthetic_file == Some(line.file_idx) {
         return "generated";
     }
     if path.starts_with('<') || line.line == 0 || line.col == 0 {
