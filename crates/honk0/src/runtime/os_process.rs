@@ -10,6 +10,7 @@ pub const RUNTIME_OS_PROCESS: &str = r#####"
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -174,25 +175,18 @@ static void *gs_os_bounded_reap(void *arg) {
     return NULL;
 }
 
-/* Native acceptance programs have empty stdin. Bound their whole process
-   group, send TERM at the deadline, then KILL after a two-second grace. */
-GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
-                                int64_t seconds, gs_rref out, gs_rref err) {
-    if (seconds <= 0 || cwd.len < 0) return -1;
-    char **args = gs_os_run_args(argv, argc);
-    char *dir = (char *)malloc((size_t)cwd.len + 1);
-    if (!args || !dir) { free(args); free(dir); return -1; }
-    if (cwd.len) gs_memcpy(dir, cwd.data, (size_t)cwd.len);
-    dir[cwd.len] = 0;
-    int op[2] = { -1, -1 }, ep[2] = { -1, -1 };
-    int sp[2] = { -1, -1 }, done[2] = { -1, -1 };
-    if (!gs_os_cloexec_pipe(op) || !gs_os_cloexec_pipe(ep) ||
-        !gs_os_cloexec_pipe(sp) || !gs_os_cloexec_pipe(done)) {
-        gs_os_close_pipe(op); gs_os_close_pipe(ep);
-        gs_os_close_pipe(sp); gs_os_close_pipe(done);
-        free(args); free(dir); return -1;
-    }
-    fflush(stdout); fflush(stderr);
+/* glibc 2.29+ can set the working directory in posix_spawn's child.
+   It avoids copying the compiler worker's large page tables for every native
+   acceptance program. Other POSIX systems keep the fork/exec path. */
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 29)
+#define GS_HAVE_BOUNDED_POSIX_SPAWN 1
+#endif
+#endif
+static pid_t gs_os_bounded_fork_start(char **args, const char *dir,
+                                       int op[2], int ep[2]) {
+    int sp[2] = { -1, -1 };
+    if (!gs_os_cloexec_pipe(sp)) return -1;
     pid_t pid = fork();
     if (pid == 0) {
         int nullfd = open("/dev/null", O_RDONLY);
@@ -207,9 +201,8 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
         (void)n;
         _exit(127);
     }
-    free(args); free(dir);
-    close(op[1]); close(ep[1]); close(sp[1]);
-    op[1] = ep[1] = sp[1] = -1;
+    close(sp[1]);
+    sp[1] = -1;
     int started = pid > 0;
     if (started) {
         int e;
@@ -220,6 +213,65 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     gs_os_close_pipe(sp);
     if (!started) {
         if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+    return pid;
+}
+
+#if defined(GS_HAVE_BOUNDED_POSIX_SPAWN)
+extern char **environ;
+extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *, const char *);
+static pid_t gs_os_bounded_start(char **args, const char *dir,
+                                  int op[2], int ep[2]) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) return -1;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return -1;
+    }
+    int e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    if (!e) e = posix_spawnattr_setpgroup(&attr, 0);
+    if (!e) e = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    if (!e && dir[0]) e = posix_spawn_file_actions_addchdir_np(&actions, dir);
+    if (!e) e = posix_spawn_file_actions_adddup2(&actions, op[1], 1);
+    if (!e) e = posix_spawn_file_actions_adddup2(&actions, ep[1], 2);
+    pid_t pid = -1;
+    if (!e) e = posix_spawnp(&pid, args[0], &actions, &attr, args, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    /* execvp runs executable text without a shebang through the shell. */
+    if (e == ENOEXEC) return gs_os_bounded_fork_start(args, dir, op, ep);
+    return e ? -1 : pid;
+}
+#else
+#define gs_os_bounded_start gs_os_bounded_fork_start
+#endif
+
+/* Native acceptance programs have empty stdin. Bound their whole process
+   group, send TERM at the deadline, then KILL after a two-second grace. */
+GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
+                                int64_t seconds, gs_rref out, gs_rref err) {
+    if (seconds <= 0 || cwd.len < 0) return -1;
+    char **args = gs_os_run_args(argv, argc);
+    char *dir = (char *)malloc((size_t)cwd.len + 1);
+    if (!args || !dir) { free(args); free(dir); return -1; }
+    if (cwd.len) gs_memcpy(dir, cwd.data, (size_t)cwd.len);
+    dir[cwd.len] = 0;
+    int op[2] = { -1, -1 }, ep[2] = { -1, -1 };
+    int done[2] = { -1, -1 };
+    if (!gs_os_cloexec_pipe(op) || !gs_os_cloexec_pipe(ep) ||
+        !gs_os_cloexec_pipe(done)) {
+        gs_os_close_pipe(op); gs_os_close_pipe(ep);
+        gs_os_close_pipe(done);
+        free(args); free(dir); return -1;
+    }
+    fflush(stdout); fflush(stderr);
+    pid_t pid = gs_os_bounded_start(args, dir, op, ep);
+    free(args); free(dir);
+    close(op[1]); close(ep[1]);
+    op[1] = ep[1] = -1;
+    if (pid < 0) {
         gs_os_close_pipe(op); gs_os_close_pipe(ep); gs_os_close_pipe(done);
         return -1;
     }
