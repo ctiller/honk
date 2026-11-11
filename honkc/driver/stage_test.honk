@@ -55,9 +55,9 @@ fn shard_verdict_path(run_dir: const u8[:], shard: i64, out: u8[>..]&) {
     format(out, f"{run_dir}/shard-{shard}/verdict");
 }
 
-fn write_shard_verdict(path: const u8[:], processed: i64, rejected: i64, first_fail: i64) -> bool {
+fn write_shard_verdict(path: const u8[:], processed: i64, rejected: i64, executed: i64, first_fail: i64) -> bool {
     var data: u8[>..] = [];
-    format(data, f"HS1\n{processed}\n{rejected}\n{suite::T::jobs().len}\n{suite::T::fails().len - first_fail}\n");
+    format(data, f"HS1\n{processed}\n{rejected}\n{executed}\n{suite::T::fails().len - first_fail}\n");
     for i in first_fail..suite::T::fails().len {
         let f = suite::T::fails()[i];
         let p = str_text(f.path);
@@ -148,7 +148,66 @@ fn run_shard(shard: i64, n_shards: i64, stdlib: const u8[:], run_dir: const u8[:
     if !execute_jobs(cwd, 1) { return false; }
     var verdict: u8[>..] = [];
     shard_verdict_path(run_dir, shard, verdict);
-    return write_shard_verdict(verdict, shard_count(suite::T::files().len, shard, n_shards), rejected, first_fail);
+    return write_shard_verdict(verdict, shard_count(suite::T::files().len, shard, n_shards), rejected,
+                               suite::T::jobs().len, first_fail);
+}
+
+// Tool cases have separate working directories. Run strided subsets after
+// the native workers, then merge their complete verdicts in path order.
+fn run_tools_parallel(root: const u8[:], files: const i64[:], run_dir: const u8[:]) -> i64, bool {
+    if files.len < 8 { return run_tool_cases(root, files), true; }
+    let shards = 8;
+    var pids: i64[>..] = [];
+    var bad = false;
+    for shard in 0..shards {
+        let pid = platform::worker_fork();
+        if pid == 0 {
+            let first_fail = suite::T::fails().len;
+            let ran = run_tool_cases_shard(root, files, shard, shards);
+            var verdict: u8[>..] = [];
+            format(verdict, f"{run_dir}/tool-{shard}.verdict");
+            let ok = write_shard_verdict(verdict, shard_count(files.len, shard, shards), 0, ran, first_fail);
+            platform::worker_exit(if ok { 0 } else { 1 });
+        }
+        pids.push(pid);
+        if pid < 0 {
+            var m: u8[>..] = [];
+            format(m, f"cannot start tool-case worker {shard}");
+            suite::T::errors().push(str_of(m));
+            bad = true;
+        }
+    }
+    for shard in 0..pids.len {
+        if pids[shard] < 0 { continue; }
+        let status = platform::worker_wait(pids[shard]);
+        if status != 0 {
+            var m: u8[>..] = [];
+            format(m, f"tool-case worker {shard} failed with status {status}");
+            suite::T::errors().push(str_of(m));
+            bad = true;
+        }
+    }
+    var discarded = 0;
+    var ran = 0;
+    var pending: Fail[>..] = [];
+    if !bad {
+        for shard in 0..shards {
+            var verdict: u8[>..] = [];
+            format(verdict, f"{run_dir}/tool-{shard}.verdict");
+            if !read_shard_verdict(verdict, shard_count(files.len, shard, shards), discarded, ran, pending) {
+                var m: u8[>..] = [];
+                format(m, f"tool-case worker {shard} has no complete verdict");
+                suite::T::errors().push(str_of(m));
+                bad = true;
+            }
+        }
+    }
+    if discarded != 0 {
+        suite::T::errors().push(str_of("tool-case worker reported native rejections"));
+        bad = true;
+    }
+    if !bad { append_ordered_fails(pending); }
+    return ran, !bad;
 }
 
 // exec::run_full_suite with every program native.
@@ -224,8 +283,8 @@ fn run_full_suite(root: const u8[:], stdlib: const u8[:]) -> Stats {
     } else if !bad {
         var abs_root: u8[>..] = [];
         absolute_path(root, abs_root);
-        let tools = run_tool_cases(abs_root, suite);
-        let known = settle(true);
+        let tools, tool_ok = run_tools_parallel(abs_root, suite, run_dir);
+        let known = if tool_ok { settle(true) } else { -1 };
         if known >= 0 {
             out = Stats { ok: true, total: suite.len, rejected: rejected, executed: executed, tools: tools, known: known };
         }
