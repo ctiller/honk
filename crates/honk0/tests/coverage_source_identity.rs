@@ -46,6 +46,27 @@ fn coverage_distinguishes_user_and_generated_sources() {
     assert!(!user_manifest.contains("\"origin\":\"generated\""));
 
     std::fs::write(
+        "__programs__",
+        "program worker() / {} {}\nfn probe() -> i64 { 83 }\nprogram main() / {} {}\n",
+    )
+    .unwrap();
+    let (_, combined) = check_files_parse(&[PathBuf::from("__programs__")], &[repo.join("stdlib")])
+        .expect("parse colliding source labels");
+    assert!(
+        combined.diagnostics.is_empty(),
+        "{:?}",
+        combined.diagnostics
+    );
+    let combined_manifest = SourceCoverage::inventory(&combined).manifest();
+    assert!(
+        combined_manifest.contains(
+            "\"file\":\"__programs__\",\"line\":2,\"column\":1,\"kind\":\"function\",\"emitted\":false,\"origin\":\"runtime\""
+        ),
+        "user probe must keep its own coverage site: {combined_manifest}"
+    );
+    assert!(combined_manifest.contains("\"origin\":\"generated\""));
+
+    std::fs::write(
         "entry.src",
         "program worker() / {} {}\nprogram main() / {} {}\n",
     )
@@ -60,7 +81,7 @@ fn coverage_distinguishes_user_and_generated_sources() {
     let generated_manifest = SourceCoverage::inventory(&generated).manifest();
     let handles: Vec<_> = generated_manifest
         .split("},{")
-        .filter(|site| site.contains("\"file\":\"__programs__\""))
+        .filter(|site| site.contains("\"file\":\"<programs>\""))
         .collect();
     assert!(!handles.is_empty(), "generated handle sites must exist");
     assert!(

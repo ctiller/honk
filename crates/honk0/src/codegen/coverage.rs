@@ -74,6 +74,29 @@ fn source_origin(ast: &Ast, line: Line, origin: &'static str) -> &'static str {
     origin
 }
 
+// Generated source labels are virtual coverage paths. Keep them distinct from
+// every real source path, including a user file matching the loader's label.
+fn source_name(ast: &Ast, file_idx: usize) -> String {
+    let Some((path, _)) = ast.sources.get(file_idx) else {
+        return format!("<unknown-source:{file_idx}>");
+    };
+    if ast.surface.synthetic_file != Some(file_idx) {
+        return path.clone();
+    }
+    let mut name = "<programs>".to_string();
+    let mut suffix = 0;
+    while ast
+        .sources
+        .iter()
+        .enumerate()
+        .any(|(i, (path, _))| i != file_idx && *path == name)
+    {
+        suffix += 1;
+        name = format!("<programs:{suffix}>");
+    }
+    name
+}
+
 impl SourceCoverage {
     pub fn inventory(ast: &Ast) -> Self {
         let mut out = Self {
@@ -83,7 +106,8 @@ impl SourceCoverage {
             sources: ast
                 .sources
                 .iter()
-                .map(|(p, s)| (p.clone(), fnv1a_hex16(s.as_bytes())))
+                .enumerate()
+                .map(|(i, (_, s))| (source_name(ast, i), fnv1a_hex16(s.as_bytes())))
                 .collect(),
         };
         let mut ghost = HashSet::new();
@@ -199,11 +223,7 @@ impl SourceCoverage {
 
     fn key(ast: &Ast, line: Line, kind: &'static str) -> Site {
         Site {
-            file: ast
-                .sources
-                .get(line.file_idx)
-                .map(|s| s.0.clone())
-                .unwrap_or_else(|| format!("<unknown-source:{}>", line.file_idx)),
+            file: source_name(ast, line.file_idx),
             line: line.line,
             column: line.col,
             kind,
