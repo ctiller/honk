@@ -3,6 +3,7 @@ use super::*;
 impl Check<'_> {
     pub(super) fn call(&mut self, n: NodeId, callee: NodeId, args: Vec<NodeId>, s: State) -> Exits {
         let info = self.ast.nodes[n].call_info.as_deref();
+        let push = info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Push as i32);
         if info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Copy as i32) {
             for &arg in &args {
                 if let Some(v) = self.binding(arg) {
@@ -35,7 +36,7 @@ impl Check<'_> {
                     .get(i)
                     .and_then(|&v| self.ast.vardefs[v].ty)
                     .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }));
-                (n, spec.is_some() && !lend)
+                (n, (spec.is_some() && !lend) || (push && i == 1))
             })
             .collect::<Vec<_>>();
         let inherited = s.2.clone();
