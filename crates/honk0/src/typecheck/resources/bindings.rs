@@ -13,6 +13,10 @@ impl Check<'_> {
             .iter()
             .map(|&n| self.variant_facts(n, &s))
             .collect();
+        let lengths: Vec<_> = initializers
+            .iter()
+            .map(|&n| self.length_facts(n, &s))
+            .collect();
         let inputs = inits
             .into_iter()
             .enumerate()
@@ -37,6 +41,14 @@ impl Check<'_> {
                 s.0.remove(&v);
                 s.4.retain(|p| p.0 != v);
                 s.7.set((v, Vec::new()), false);
+                if let Some(facts) = lengths.get(i) {
+                    let facts = initializers
+                        .get(i)
+                        .filter(|&&init| matches!(self.ast.nodes[init].kind, NodeKind::Call { .. }))
+                        .map(|&init| self.length_facts(init, s))
+                        .unwrap_or_else(|| facts.clone());
+                    s.7.put_lengths(v, &[], facts);
+                }
                 s.6.retain(|p, _| p.0 != v);
                 if let Some(facts) = variants.get(i) {
                     for (path, variants) in facts {
@@ -56,6 +68,7 @@ impl Check<'_> {
         s: State,
     ) -> Exits {
         let variants = self.variant_facts(rhs, &s);
+        let lengths = self.length_facts(rhs, &s);
         let mut out = self.eval(rhs, s, true);
         if let Some(mut s) = out.next.take() {
             let lt = self.ast.nodes[lhs].expr_type;
@@ -98,6 +111,12 @@ impl Check<'_> {
                 }
                 s.4.retain(|p| p.0 != v || !p.1.starts_with(&path));
                 s.7.set((v, path.clone()), false);
+                let lengths = if matches!(self.ast.nodes[rhs].kind, NodeKind::Call { .. }) {
+                    self.length_facts(rhs, &s)
+                } else {
+                    lengths
+                };
+                s.7.put_lengths(v, &path, lengths);
                 s.6.retain(|p, _| p.0 != v || !p.1.starts_with(&path));
                 for (suffix, possible) in variants {
                     let mut full = path.clone();

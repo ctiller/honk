@@ -1,7 +1,14 @@
 //! Execution-order reference effects of typed calls and function values.
 use super::*;
 impl Check<'_> {
-    pub(super) fn call(&mut self, n: NodeId, callee: NodeId, args: Vec<NodeId>, s: State) -> Exits {
+    pub(super) fn call(
+        &mut self,
+        n: NodeId,
+        callee: NodeId,
+        args: Vec<NodeId>,
+        s: State,
+        moving: bool,
+    ) -> Exits {
         let info = self.ast.nodes[n].call_info.as_deref();
         let push = info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Push as i32);
         if info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Copy as i32) {
@@ -26,7 +33,7 @@ impl Check<'_> {
         if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
             inputs.push(obj);
         }
-        inputs.extend(args);
+        inputs.extend(args.iter().copied());
         let arg_nodes = inputs.clone();
         let inputs = inputs
             .into_iter()
@@ -60,7 +67,8 @@ impl Check<'_> {
                 }
             }
         }
-        if let Some(s) = out.next.take() {
+        if let Some(mut s) = out.next.take() {
+            self.array_call_effect(n, callee, &args, moving, &mut s);
             out.next = Some(self.call_slots(n, spec, &arg_nodes, s));
         }
         for s in [
@@ -83,7 +91,7 @@ impl Check<'_> {
         args: &[NodeId],
         mut s: State,
     ) -> State {
-        if !self.track_slots {
+        if !self.track_slots && !self.ast.nodes[n].expr_type.is_some_and(|t| self.linear(t)) {
             return s;
         }
         let info = self.ast.nodes[n].call_info.as_deref();
@@ -102,10 +110,10 @@ impl Check<'_> {
                     };
                     !crate::typecheck::resource_slots::shape(self.ast, t).is_empty()
                 })
-            }) || f
-                .rets
-                .iter()
-                .any(|&t| !crate::typecheck::resource_slots::shape(self.ast, t).is_empty());
+            }) || f.rets.iter().any(|&t| {
+                !crate::typecheck::resource_slots::shape(self.ast, t).is_empty()
+                    || crate::typecheck::resources::is_linear(self.ast, t)
+            });
             (f.params.clone(), f.rets.clone(), f.body, spec, relevant)
         } else if let Some(body) = info.and_then(|i| i.fv_body) {
             (
@@ -129,6 +137,8 @@ impl Check<'_> {
         let result_ty = rets.first().copied();
         let old_values = s.3.values.clone();
         let old_result = std::mem::take(&mut s.3.result);
+        let old_result_lengths = s.7.result_lengths();
+        s.7.put_result_lengths(HashMap::new());
         let old_projecting = s.5;
         s.5 = false;
         let old_roots = s.3.known.clone();
@@ -165,6 +175,9 @@ impl Check<'_> {
                 .map(|t| crate::typecheck::resource_slots::shape(self.ast, t))
                 .unwrap_or_default()
         };
+        let result_lengths = s.7.result_lengths();
+        s.7.put_result_lengths(old_result_lengths);
+        s.7.put_call_lengths(n, result_lengths);
         let domain: HashSet<_> = owned.0.iter().chain(&owned.1).copied().collect();
         s.0.retain(|v| domain.contains(v));
         s.1.retain(|v| domain.contains(v));

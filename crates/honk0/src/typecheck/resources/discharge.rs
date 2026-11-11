@@ -76,12 +76,16 @@ impl Check<'_> {
                 }
             }
             TypeKind::Array {
-                akind: ArrayKind::Fixed,
-                sub,
-                size,
-                ..
+                akind, sub, size, ..
             } => {
-                s.7.array_indices(owner, path, *size as usize, &s.6)
+                let count = if *akind == ArrayKind::Fixed {
+                    Some(*size as usize)
+                } else {
+                    s.7.length(owner, path)
+                };
+                // An unknown nonfixed length may contain a live owned element.
+                // Visit sparse explicit facts and one inherited default element.
+                s.7.array_indices(owner, path, count.unwrap_or(usize::MAX), &s.6)
                     .into_iter()
                     .find_map(|idx| {
                         path.push(idx);

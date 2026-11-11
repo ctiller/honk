@@ -28,7 +28,12 @@ pub(super) fn join(a: &mut Option<State>, b: Option<State>) {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct PlaceState(HashMap<FieldPath, bool>);
+pub(super) struct PlaceState {
+    absent: HashMap<FieldPath, bool>,
+    lengths: HashMap<FieldPath, usize>,
+    result_lengths: HashMap<Vec<usize>, usize>,
+    call_lengths: HashMap<NodeId, HashMap<Vec<usize>, usize>>,
+}
 
 impl PlaceState {
     pub(super) fn array_indices(
@@ -38,27 +43,45 @@ impl PlaceState {
         size: usize,
         variants: &HashMap<FieldPath, HashSet<usize>>,
     ) -> Vec<usize> {
+        self.array_indices_between(owner, path, 0, size, variants)
+    }
+
+    pub(super) fn array_indices_between(
+        &self,
+        owner: VarDefId,
+        path: &[usize],
+        start: usize,
+        end: usize,
+        variants: &HashMap<FieldPath, HashSet<usize>>,
+    ) -> Vec<usize> {
         let mut explicit: HashSet<_> = self
-            .0
+            .absent
             .keys()
             .filter(|p| p.0 == owner && p.1.starts_with(path))
             .filter_map(|p| p.1.get(path.len()).copied())
-            .filter(|&idx| idx < size)
+            .filter(|&idx| start <= idx && idx < end)
             .collect();
         explicit.extend(
             variants
                 .keys()
                 .filter(|p| p.0 == owner && p.1.starts_with(path))
                 .filter_map(|p| p.1.get(path.len()).copied())
-                .filter(|&idx| idx < size),
+                .filter(|&idx| start <= idx && idx < end),
+        );
+        explicit.extend(
+            self.lengths
+                .keys()
+                .filter(|p| p.0 == owner && p.1.starts_with(path))
+                .filter_map(|p| p.1.get(path.len()).copied())
+                .filter(|&idx| start <= idx && idx < end),
         );
         let mut indices: Vec<_> = explicit.iter().copied().collect();
         // All other elements share the same inherited availability. Probe one.
-        let mut default = 0;
-        while default < size && explicit.contains(&default) {
+        let mut default = start;
+        while default < end && explicit.contains(&default) {
             default += 1;
         }
-        if default < size {
+        if default < end {
             indices.push(default);
         }
         indices.sort_unstable();
@@ -66,7 +89,7 @@ impl PlaceState {
     }
 
     pub(super) fn absent(&self, place: &FieldPath) -> bool {
-        self.0
+        self.absent
             .iter()
             .filter(|(p, _)| p.0 == place.0 && place.1.starts_with(&p.1))
             .max_by_key(|(p, _)| p.1.len())
@@ -76,19 +99,85 @@ impl PlaceState {
     pub(super) fn wholly_absent(&self, place: &FieldPath) -> bool {
         self.absent(place)
             && !self
-                .0
+                .absent
                 .keys()
                 .any(|p| p.0 == place.0 && p.1.starts_with(&place.1) && !self.absent(p))
     }
 
     pub(super) fn set(&mut self, place: FieldPath, absent: bool) {
-        self.0
+        self.absent
             .retain(|p, _| p.0 != place.0 || !p.1.starts_with(&place.1));
-        self.0.insert(place, absent);
+        self.lengths
+            .retain(|p, _| p.0 != place.0 || !p.1.starts_with(&place.1));
+        self.absent.insert(place, absent);
+    }
+
+    pub(super) fn length(&self, owner: VarDefId, path: &[usize]) -> Option<usize> {
+        self.lengths.get(&(owner, path.to_vec())).copied()
+    }
+
+    pub(super) fn source_lengths(
+        &self,
+        owner: VarDefId,
+        path: &[usize],
+    ) -> HashMap<Vec<usize>, usize> {
+        self.lengths
+            .iter()
+            .filter(|((v, p), _)| *v == owner && p.starts_with(path))
+            .map(|((_, p), &length)| (p[path.len()..].to_vec(), length))
+            .collect()
+    }
+
+    pub(super) fn put_lengths(
+        &mut self,
+        owner: VarDefId,
+        path: &[usize],
+        facts: HashMap<Vec<usize>, usize>,
+    ) {
+        self.lengths
+            .retain(|p, _| p.0 != owner || !p.1.starts_with(path));
+        for (suffix, length) in facts {
+            let mut full = path.to_vec();
+            full.extend(suffix);
+            self.lengths.insert((owner, full), length);
+        }
+    }
+
+    pub(super) fn forget_length(&mut self, owner: VarDefId, path: &[usize]) {
+        self.lengths.remove(&(owner, path.to_vec()));
+    }
+
+    pub(super) fn set_length(&mut self, place: FieldPath, length: usize) {
+        self.lengths.insert(place, length);
+    }
+
+    pub(super) fn call_lengths(&self, call: NodeId) -> HashMap<Vec<usize>, usize> {
+        self.call_lengths.get(&call).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn put_call_lengths(&mut self, call: NodeId, lengths: HashMap<Vec<usize>, usize>) {
+        if lengths.is_empty() {
+            self.call_lengths.remove(&call);
+        } else {
+            self.call_lengths.insert(call, lengths);
+        }
+    }
+
+    pub(super) fn result_lengths(&self) -> HashMap<Vec<usize>, usize> {
+        self.result_lengths.clone()
+    }
+
+    pub(super) fn put_result_lengths(&mut self, lengths: HashMap<Vec<usize>, usize>) {
+        self.result_lengths = lengths;
     }
 
     pub(super) fn join(&mut self, other: &Self) {
-        let mut paths: HashSet<_> = self.0.keys().chain(other.0.keys()).cloned().collect();
+        let mut paths: HashSet<_> = self
+            .absent
+            .keys()
+            .chain(other.absent.keys())
+            .cloned()
+            .collect();
         let previous = self.clone();
         let mut merged = Self::default();
         let mut paths: Vec<_> = paths.drain().collect();
@@ -99,6 +188,23 @@ impl PlaceState {
                 merged.set(p, absent);
             }
         }
+        merged.lengths = previous.lengths;
+        merged
+            .lengths
+            .retain(|p, length| other.lengths.get(p) == Some(length));
+        merged.result_lengths = previous.result_lengths;
+        merged
+            .result_lengths
+            .retain(|p, length| other.result_lengths.get(p) == Some(length));
+        merged.call_lengths = previous.call_lengths;
+        merged.call_lengths.retain(|call, facts| {
+            if let Some(other) = other.call_lengths.get(call) {
+                facts.retain(|p, length| other.get(p) == Some(length));
+            } else {
+                facts.clear();
+            }
+            !facts.is_empty()
+        });
         *self = merged;
     }
 }

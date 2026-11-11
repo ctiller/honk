@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 mod bindings;
 mod calls;
 mod discharge;
+mod length_facts;
 mod place_state;
 mod projections;
 mod variant_facts;
@@ -313,6 +314,7 @@ impl Check<'_> {
             NodeKind::VarDecl { inits, by_ref, .. } => self.declare(n, inits, by_ref, s),
             NodeKind::Return { vals, .. } => {
                 let first = vals.first().copied();
+                let first_lengths = first.map(|v| self.length_facts(v, &s)).unwrap_or_default();
                 let inputs = vals
                     .into_iter()
                     .enumerate()
@@ -323,6 +325,11 @@ impl Check<'_> {
                     && let Some(v) = first
                 {
                     s.3.result = s.3.converted(self.ast, v, self.results.first().copied());
+                    s.7.put_result_lengths(if first_lengths.is_empty() {
+                        self.length_facts(v, s)
+                    } else {
+                        first_lengths
+                    });
                 }
                 join(&mut out.returns, out.next.take());
                 out
@@ -336,7 +343,7 @@ impl Check<'_> {
                 continues: Some(s),
                 ..Exits::default()
             },
-            NodeKind::Call { callee, args, .. } => self.call(n, callee, args, s),
+            NodeKind::Call { callee, args, .. } => self.call(n, callee, args, s, moving),
             NodeKind::Assign { op, lhs, rhs } => self.assign(op, lhs, rhs, s),
             NodeKind::StructLit { inits, .. } => {
                 let inputs = inits
