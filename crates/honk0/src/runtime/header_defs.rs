@@ -149,10 +149,11 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_NOINLINE __attribute__((noinline))
 #define GS_UNUSED __attribute__((unused)) /* a header helper this unit may not call */
 #endif
-/* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
-   function Goose wanted to inline but could not (FnSpec::cinline). */
+/* Let the C compiler inline small runtime helpers and Honk specializations
+   when useful. Forcing every call to inline makes large generated programs
+   substantially slower to compile and increases their native code size. */
 #if defined(__GNUC__) || defined(__clang__)
-#define GS_INLINE __attribute__((always_inline)) inline
+#define GS_INLINE inline
 #elif defined(_MSC_VER)
 #define GS_INLINE __forceinline
 #else
