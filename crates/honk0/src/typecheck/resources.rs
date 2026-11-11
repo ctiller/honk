@@ -628,7 +628,7 @@ pub fn check(ast: &mut Ast) {
     for spec in ast.fnspecs.iter() {
         // Program run/abandon bodies implement primitive handle discharge.
         let f = &ast.functions[spec.sf];
-        if ast.sources[f.line.file_idx].0 == crate::ast::programs::SOURCE {
+        if ast.surface.synthetic_file == Some(f.line.file_idx) {
             continue;
         }
 
@@ -655,7 +655,7 @@ pub fn check(ast: &mut Ast) {
     for spec in ast.fnspecs.iter() {
         // Program run/abandon bodies implement primitive handle discharge.
         let f = &ast.functions[spec.sf];
-        if ast.sources[f.line.file_idx].0 == crate::ast::programs::SOURCE {
+        if ast.surface.synthetic_file == Some(f.line.file_idx) {
             continue;
         }
 

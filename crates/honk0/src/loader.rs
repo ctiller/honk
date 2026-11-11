@@ -119,20 +119,20 @@ fn next_file(
     ast: &mut Ast,
     prelude: &str,
     prelude_dir: &mut Option<String>,
-) -> Option<(String, usize)> {
-    if let Some(f) = queue.pop() {
-        return Some(f);
+) -> Option<(String, usize, bool)> {
+    if let Some((path, pkg)) = queue.pop() {
+        return Some((path, pkg, false));
     }
     if prelude_dir.is_some() {
         let dir = prelude_dir.take().unwrap();
         let pkg = get_or_create_stdlib_pkg(ast, &dir);
-        return Some((prelude.to_string(), pkg));
+        return Some((prelude.to_string(), pkg, false));
     }
     if ast.surface.synthetic.is_none()
         && let Some(text) = crate::ast::programs::handle_source(ast)
     {
         ast.surface.synthetic = Some(text);
-        return Some((crate::ast::programs::SOURCE.to_string(), 0));
+        return Some((crate::ast::programs::SOURCE.to_string(), 0, true));
     }
     None
 }
@@ -222,10 +222,12 @@ pub fn parse_program_files(
     let mut importedat: HashMap<String, (usize, Line, Line)> = HashMap::new();
     let mut failedpkgs: HashSet<String> = HashSet::new();
 
-    while let Some((path_str, pkg)) = next_file(&mut queue, ast, &prelude, &mut prelude_dir) {
+    while let Some((path_str, pkg, generated)) =
+        next_file(&mut queue, ast, &prelude, &mut prelude_dir)
+    {
         let contents = if ast.sources.is_empty() && path_str == norm_root {
             root_src.to_string()
-        } else if path_str == crate::ast::programs::SOURCE {
+        } else if generated {
             ast.surface.synthetic.clone().unwrap_or_default()
         } else {
             match std::fs::read_to_string(&path_str) {
@@ -275,8 +277,13 @@ pub fn parse_program_files(
             ast.prelude_file = Some(file_idx);
         }
         ast.sources.push((path_str.clone(), contents.clone()));
+        if generated {
+            ast.surface.synthetic_file = Some(file_idx);
+        }
         ast.file_pkg.push(pkg);
-        fileof.insert(path_str.clone(), file_idx);
+        if !generated {
+            fileof.insert(path_str.clone(), file_idx);
+        }
         importsof.push(Vec::new());
 
         let lex = Lexer::new(&contents, file_idx, body_offset, body_line, ast);

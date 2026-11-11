@@ -40,6 +40,8 @@ pub struct Surface {
     pub main_args: HashMap<FnId, (super::Param, NodeId)>,
     /// The synthesized program-handle source, once read.
     pub synthetic: Option<String>,
+    /// Source index assigned by the loader to generated program-handle code.
+    pub synthetic_file: Option<usize>,
     /// Internal names and how diagnostics show them (`__i0_nodes` is
     /// `g.nodes`).
     pub display: Vec<(String, String)>,
