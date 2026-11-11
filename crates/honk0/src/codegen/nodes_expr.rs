@@ -166,7 +166,7 @@ impl<'a> CodeGen<'a> {
         let isflt = self.is_flt_t(lt);
         let is_zero = |n: NodeId| matches!(self.ast.nodes[n].kind, NodeKind::IntLit { val: 0, .. });
         let (lzero, rzero) = (is_zero(lhs), is_zero(rhs));
-        let (lc, rc) = if isint || isflt {
+        let (lc, rc) = if isint || isflt || matches!(self.ast.types[lt].kind, TypeKind::PrimBool) {
             let ct = self.ct(lt, true);
             (format!("({ct})({l})"), format!("({ct})({r})"))
         } else {
