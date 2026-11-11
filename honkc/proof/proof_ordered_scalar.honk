@@ -1,0 +1,198 @@
+// Runtime scalar values and their proof effects are evaluated together.
+namespace pr;
+import core.core;
+import core.list;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_paths;
+import .proof_calls;
+import .proof_exec;
+import .proof_spec_calls;
+import .proof_spec_bridge;
+import .proof_place_values;
+import .proof_vc;
+
+fn ordered_branch_value(nid: i64, constant: i64) -> i64 / { Pr, core::Core } {
+    if nid < 0 { return if constant >= 0 { lin_const(constant) } else { lin_unknown() }; }
+    match core::Core::nodes()[nid].kind {
+        Block b => {
+            let vmark = Pr::vars().len;
+            let stmts = orig_block_stmts(nid);
+            for i in 0..core::len(stmts) { exec_stmt(core::at(stmts, i)); }
+            let tail = orig_block_tail(nid);
+            let value = if tail >= 0 { exec_ordered_scalar(tail) } else { lin_unknown() };
+            leave_scope(vmark);
+            return value;
+        },
+        _ => { return exec_ordered_scalar(nid); },
+    }
+}
+
+fn ordered_choice_value(cond_value: i64, then_b: i64, else_b: i64,
+    then_constant: i64, else_constant: i64) -> i64 / { Pr, core::Core } {
+    let cond = prop_rel(REL_NE, cond_value, lin_const(0));
+    let before = save_env();
+    Pr::hyps().push(cond);
+    let left = ordered_branch_value(then_b, then_constant);
+    let a = save_env();
+    restore_env(before);
+    Pr::hyps().push(prop_not(cond));
+    let right = ordered_branch_value(else_b, else_constant);
+    let b = save_env();
+    restore_env(before);
+    let a_dead = block_always_returns(then_b) || omega_prove(
+        core::Core::kids()[a.hyps.first..a.hyps.first + core::len(a.hyps)], prop_bool(false));
+    let b_dead = (else_b >= 0 && block_always_returns(else_b)) || omega_prove(
+        core::Core::kids()[b.hyps.first..b.hyps.first + core::len(b.hyps)], prop_bool(false));
+    if a_dead && b_dead { Pr::hyps().push(prop_bool(false)); return lin_unknown(); }
+    if a_dead { restore_env(b); return right; }
+    if b_dead { restore_env(a); return left; }
+    var facts = JoinFacts { then_facts: prop_bool(true), else_facts: prop_bool(true) };
+    for i in 0..(core::len(before.vars) / 7) {
+        Pr::vars()[i].lin = join_lin(facts, saved_var(a, i).lin, saved_var(b, i).lin);
+        Pr::vars()[i].prop = join_prop(cond, saved_var(a, i).prop, saved_var(b, i).prop);
+        Pr::vars()[i].len_lin = join_lin(facts, saved_var(a, i).len_lin, saved_var(b, i).len_lin);
+    }
+    join_fields(facts, cond, a, b);
+    for i in 0..(core::len(b.fields) / 7) {
+        let f = saved_field_at(b, i);
+        if f.owner < 0 || f.owner >= Pr::vars().len || Pr::vars()[f.owner].name != f.var_name { continue; }
+        if current_field(f.owner, f.field_name) >= 0 { continue; }
+        let key = core::text(f.field_name);
+        let g = saved_field(a, f.owner, f.var_name, f.field_name);
+        let right = if key.len >= 7 && key[..7] == "#avail:" {
+            saved_field(b, f.owner, f.var_name, f.field_name)
+        } else { f };
+        Pr::fields().push(EnvField { owner: f.owner, var_name: f.var_name, field_name: f.field_name,
+            lin: join_lin(facts, g.lin, right.lin), prop: join_prop(cond, g.prop, right.prop),
+            len_lin: join_lin(facts, g.len_lin, right.len_lin), entry_len_lin: right.entry_len_lin });
+    }
+    let result = join_lin(facts, left, right);
+    for i in core::len(before.hyps)..core::len(a.hyps) { facts.then_facts = prop_and(facts.then_facts, core::at(a.hyps, i)); }
+    for i in core::len(before.hyps)..core::len(b.hyps) { facts.else_facts = prop_and(facts.else_facts, core::at(b.hyps, i)); }
+    Pr::hyps().push(prop_or(prop_and(cond, facts.then_facts), prop_and(prop_not(cond), facts.else_facts)));
+    return result;
+}
+
+fn ordered_if_value(cond_nid: i64, then_b: i64, else_b: i64) -> i64 / { Pr, core::Core } {
+    return ordered_choice_value(exec_ordered_scalar(cond_nid), then_b, else_b, -1, -1);
+}
+
+fn ordered_call_value(nid: i64, callee: i64, args: core::List) -> i64 / { Pr, core::Core } {
+    var receiver = -1;
+    var receiver_value = lin_unknown();
+    match core::Core::nodes()[callee].kind {
+        Dot d => { receiver = d.obj; receiver_value = exec_ordered_scalar(d.obj); },
+        _ => {},
+    }
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(args) { core::Core::scratch().push(exec_ordered_scalar(core::at(args, i))); }
+    let values = core::close(mark);
+    let selected = bridge_selected_call(nid, Pr::st().cur_spec);
+    if selected < 0 {
+        handle_call_effects(nid, callee, args);
+        return lin_unknown();
+    }
+    let fid = core::spec_at(selected).sf;
+    let actuals = proof_call_actuals(nid, callee, args, fid, selected);
+    if !actuals.valid {
+        handle_call_effects(nid, callee, args);
+        return lin_unknown();
+    }
+    let vmark = core::Core::scratch().len;
+    for i in 0..core::len(actuals.values) {
+        let actual = core::at(actuals.values, i);
+        var value = lin_unknown();
+        if actual == receiver { value = receiver_value; }
+        for j in 0..core::len(args) {
+            if actual == core::at(args, j) { value = core::at(values, j); break; }
+        }
+        core::Core::scratch().push(value);
+    }
+    let runtime_values = core::close(vmark);
+    check_call_requires(nid, fid, actuals.values);
+    var mutable = false;
+    for i in 0..core::len(core::Core::functions()[fid].params) {
+        if mutable_param(core::Core::params()[core::at(core::Core::functions()[fid].params, i)].ty) { mutable = true; }
+    }
+    if mutable {
+        return exec_mutable_body_value(nid, fid, -1, core::empty(), actuals.values, runtime_values);
+    }
+    return eval_spec_call_values(nid, fid, actuals.values, runtime_values);
+}
+
+fn exec_ordered_scalar(nid0: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return lin_unknown(); }
+    let composite = match core::Core::nodes()[nid].kind {
+        Binary _ => { true },
+        Call _ => { true }, IfExpr _ => { true }, Unary _ => { true },
+        _ => { false },
+    };
+    if !composite {
+        exec_expr_obligations(nid0);
+        return eval_lin(nid0);
+    }
+    let hmark = Pr::hyps().len;
+    let rmark = Pr::revealed().len;
+    var by_nid = -1;
+    if nid0 < Pr::node_info().len && Pr::node_info()[nid0].by_node >= 0 {
+        by_nid = core::Core::pairs()[Pr::node_info()[nid0].by_node].b;
+    }
+    match core::Core::nodes()[nid0].kind { ProofBy p => { by_nid = p.by_block; }, _ => {}, }
+    if by_nid >= 0 {
+        var dummy = 0;
+        let _m = run_by_block(by_nid, false, dummy);
+    }
+    let effect_mark = Pr::hyps().len;
+    let value = ordered_scalar_inner(nid);
+    apply_move_event(nid);
+    let facts_mark = core::Core::scratch().len;
+    for i in effect_mark..Pr::hyps().len { core::Core::scratch().push(Pr::hyps()[i]); }
+    let facts = core::close(facts_mark);
+    Pr::trim_revealed(rmark);
+    Pr::trim_hyps(hmark);
+    for i in 0..core::len(facts) { Pr::hyps().push(core::at(facts, i)); }
+    return value;
+}
+
+fn ordered_scalar_inner(nid: i64) -> i64 / { Pr, core::Core } {
+    match core::Core::nodes()[nid].kind {
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                return ordered_choice_value(exec_ordered_scalar(b.lhs), b.rhs, -1, -1, 0);
+            }
+            if b.op == core::TType.OrOr {
+                return ordered_choice_value(exec_ordered_scalar(b.lhs), -1, b.rhs, 1, -1);
+            }
+            let left = exec_ordered_scalar(b.lhs);
+            let right = exec_ordered_scalar(b.rhs);
+            if b.op == core::TType.Plus { return lin_add(left, right); }
+            if b.op == core::TType.Minus { return lin_sub(left, right); }
+            if b.op == core::TType.Mul { return lin_mul(left, right); }
+            if b.op == core::TType.Div { return lin_div(left, right); }
+            if b.op == core::TType.Mod { return lin_mod(left, right); }
+            if b.op == core::TType.Eq { return boolean_lin(prop_rel(REL_EQ, left, right)); }
+            if b.op == core::TType.Neq { return boolean_lin(prop_rel(REL_NE, left, right)); }
+            if b.op == core::TType.Lt { return boolean_lin(prop_rel(REL_LT, left, right)); }
+            if b.op == core::TType.LtEq { return boolean_lin(prop_rel(REL_LE, left, right)); }
+            if b.op == core::TType.Gt { return boolean_lin(prop_rel(REL_GT, left, right)); }
+            if b.op == core::TType.GtEq { return boolean_lin(prop_rel(REL_GE, left, right)); }
+            return lin_unknown();
+        },
+        Call c => { return ordered_call_value(nid, c.callee, c.args); },
+        IfExpr ie => { return ordered_if_value(ie.cond, ie.then_b, ie.else_b); },
+        Unary u => {
+            let value = exec_ordered_scalar(u.expr);
+            if u.op == core::TType.Minus { return lin_neg(value); }
+            if u.op == core::TType.Plus { return value; }
+            if u.op == core::TType.Not {
+                return boolean_lin(prop_not(prop_rel(REL_NE, value, lin_const(0))));
+            }
+            return lin_unknown();
+        },
+        _ => { return lin_unknown(); },
+    }
+}
