@@ -4,6 +4,7 @@ namespace stage;
 import os;
 import cg.runtime;
 import front.load_path;
+import .stage_util;
 
 let HEX = "0123456789abcdef";
 
@@ -151,6 +152,14 @@ fn cc_args(a: const u8[:][>..]&, cc: const u8[:]) {
     a.push("-Wno-infinite-recursion");
 }
 
+// -pthread also defines _REENTRANT while compiling, so every path that
+// handles a program's C unit must pass it, including preprocessing.
+fn cc_program_args(a: const u8[:][>..]&, cc: const u8[:], opt_flag: const u8[:]) {
+    cc_args(a, cc);
+    a.push(opt_flag);
+    a.push("-pthread");
+}
+
 // The cache directory: $XDG_CACHE_HOME/honkc, $HOME/.cache/honkc, else
 // <temp>/honkc-cache.
 fn cache_dir(out: u8[>..]&) {
@@ -224,22 +233,17 @@ fn runtime_object(cc: const u8[:], obj: u8[>..]&, err: u8[>..]&) -> bool {
     return true;
 }
 
-// c_path (+ the runtime object) into exe; false with the compiler's output.
-fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:], err: u8[>..]&) -> bool {
+// The original one-step compile is also the fallback when a cache cannot be
+// checked or used. It preserves the compiler's diagnostics on failed builds.
+fn compile_exe_direct(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:],
+                      opt_flag: const u8[:], err: u8[>..]&) -> bool {
     var a: const u8[:][>..] = [];
-    cc_args(a, cc);
-    var opt_flag: u8[>..] = [];
-    if env_text("HONK_CC_OPT", opt_flag) {
-        a.push(opt_flag);
-    } else {
-        a.push("-O1");
-    }
+    cc_program_args(a, cc, opt_flag);
     a.push(c_path);
     a.push(rt_obj);
     a.push("-o");
     a.push(exe);
     a.push("-lm");
-    a.push("-pthread");
     a.push("-ldl");
     var so: u8[>..] = [];
     var se: u8[>..] = [];
@@ -247,4 +251,188 @@ fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: c
     if st < 0 { format(err, f"failed to invoke {cc}"); return false; }
     if st != 0 { format(err, f"{so}\n{se}"); return false; }
     return true;
+}
+
+// Length framing keeps adjacent key components unambiguous, including binary
+// compiler and object contents that can contain any byte.
+fn hash_part(h: u64, part: const u8[:]) -> u64 {
+    var length: u8[>..] = [];
+    format(length, f"{part.len}:");
+    return suite::fnv_bytes(suite::fnv_bytes(h, length), part);
+}
+
+fn cc_query(cc: const u8[:], flag: const u8[:], out: u8[>..]&) -> bool {
+    var a: const u8[:][>..] = [];
+    a.push(cc);
+    a.push(flag);
+    var err: u8[>..] = [];
+    return run_proc(a[..], "", out, err) == 0;
+}
+
+fn c_ident_byte(c: u8) -> bool {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+// -E -P expands ordinary __LINE__/__FILE__ macros, but GCC leaves these
+// builtins for the compiler proper. Their values can change when a header
+// gains blank lines even if the -P text stays byte-identical. Ignore quoted
+// C strings and character literals so source text mentioning a builtin does
+// not prevent an otherwise safe compiler build from using the cache.
+fn has_location_builtin(t: const u8[:]) -> bool {
+    var quote: u8 = 0;
+    var escaped = false;
+    var i = 0;
+    while i < t.len {
+        let c = t[i];
+        if quote != 0 {
+            if escaped { escaped = false; }
+            else if c == '\\' { escaped = true; }
+            else if c == quote { quote = 0; }
+        } else if c == '"' || c == '\'' {
+            quote = c;
+        } else if c == '_' && (i == 0 || !c_ident_byte(t[i - 1])) {
+            for name in ["__builtin_LINE", "__builtin_FILE", "__builtin_COLUMN"] {
+                let end = i + name.len;
+                if end <= t.len && t[i..end] == name &&
+                   (end == t.len || !c_ident_byte(t[end])) { return true; }
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
+// The C text alone does not name headers chosen by the host compiler. Hash
+// the preprocessed unit, which includes those headers and expands __FILE__,
+// along with the actual compiler, flags, and runtime object. A failure to
+// inspect the toolchain is a cache miss, never a reason to reject a build.
+// Cache only a directly executable GCC driver whose separate compiler and
+// assembler can be identified. Other compilers and scripts take the original
+// path; a wrapper can change code generation without changing --version.
+fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
+                     opt_flag: const u8[:], key: u8[>..]&) -> bool {
+    let cc_file = Fs::read_file(cc);
+    let rt_file = Fs::read_file(rt_obj);
+    var cc_bytes: u8[>..] = [];
+    var rt_bytes: u8[>..] = [];
+    match cc_file { Ok v => { cc_bytes.append(v.value); }, Err e => { return false; } }
+    match rt_file { Ok v => { rt_bytes.append(v.value); }, Err e => { return false; } }
+    if cc_bytes.len < 4 || cc_bytes[0] != 127 || cc_bytes[1] != 'E' ||
+       cc_bytes[2] != 'L' || cc_bytes[3] != 'F' { return false; }
+
+    var version_out: u8[>..] = [];
+    if !cc_query(cc, "--version", version_out) { return false; }
+    var cc1_path: u8[>..] = [];
+    var as_path: u8[>..] = [];
+    var specs: u8[>..] = [];
+    var search_dirs: u8[>..] = [];
+    if !cc_query(cc, "-print-prog-name=cc1", cc1_path) ||
+       !cc_query(cc, "-print-prog-name=as", as_path) ||
+       !cc_query(cc, "-dumpspecs", specs) ||
+       !cc_query(cc, "-print-search-dirs", search_dirs) { return false; }
+    let cc1 = suite::trim(cc1_path);
+    let assembler = suite::trim(as_path);
+    if !is_abs(cc1) || !is_abs(assembler) { return false; }
+    var cc1_bytes: u8[>..] = [];
+    var as_bytes: u8[>..] = [];
+    if !read_all(cc1, cc1_bytes) || !read_all(assembler, as_bytes) { return false; }
+
+    var preprocess_args: const u8[:][>..] = [];
+    cc_program_args(preprocess_args, cc, opt_flag);
+    preprocess_args.push("-E");
+    preprocess_args.push("-P");
+    preprocess_args.push(c_path);
+    var preprocessed: u8[>..] = [];
+    var preprocess_err: u8[>..] = [];
+    if run_proc(preprocess_args[..], "", preprocessed, preprocess_err) != 0 { return false; }
+    if has_location_builtin(preprocessed) { return false; }
+
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-object-v5");
+    var compile_args: const u8[:][>..] = [];
+    cc_program_args(compile_args, cc, opt_flag);
+    for arg in compile_args { h = hash_part(h, arg); }
+    h = hash_part(h, cc);
+    h = hash_part(h, cc_bytes);
+    h = hash_part(h, version_out);
+    h = hash_part(h, cc1);
+    h = hash_part(h, cc1_bytes);
+    h = hash_part(h, assembler);
+    h = hash_part(h, as_bytes);
+    h = hash_part(h, specs);
+    h = hash_part(h, search_dirs);
+    h = hash_part(h, rt_bytes);
+    // GCC records the C filename in the object's symbol table even when
+    // preprocessing removes the source path from its text.
+    h = hash_part(h, file_name(c_path));
+    h = hash_part(h, preprocessed);
+    suite::hex_digits(key, h, 16);
+    return true;
+}
+
+// The object is published only after a successful strict compile. Concurrent
+// builds use distinct temporary names and may safely publish identical keys.
+fn cached_native_object(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
+                        opt_flag: const u8[:], obj: u8[>..]&) -> bool {
+    var key: u8[>..] = [];
+    if !native_object_key(cc, c_path, rt_obj, opt_flag, key) { return false; }
+    var cache: u8[>..] = [];
+    cache_dir(cache);
+    var d1: u8[>..] = [];
+    var dir: u8[>..] = [];
+    join_path(cache, "native-objects", d1);
+    join_path(d1, key, dir);
+    if !make_dirs(dir) { return false; }
+    join_path(dir, "program.o", obj);
+    if Fs::file_exists(obj) { return true; }
+
+    var tmp_name: u8[>..] = [];
+    unique_name("program.tmp", tmp_name);
+    tmp_name.append(".o");
+    var tmp: u8[>..] = [];
+    join_path(dir, tmp_name, tmp);
+    var a: const u8[:][>..] = [];
+    cc_program_args(a, cc, opt_flag);
+    a.push("-c");
+    a.push(c_path);
+    a.push("-o");
+    a.push(tmp);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    if run_proc(a[..], "", so, se) != 0 { remove_file(tmp); return false; }
+    let r = Fs::rename_file(tmp, obj);
+    match r {
+        Ok v => { return true; },
+        Err e => { remove_file(tmp); return Fs::file_exists(obj); },
+    }
+}
+
+// Other single-argument options can read inputs outside the preprocessed C
+// (for example a profile) or embed its temporary path (for example -g).
+fn cacheable_opt(flag: const u8[:]) -> bool {
+    return flag == "-O0" || flag == "-O1" || flag == "-O2" || flag == "-O3" ||
+           flag == "-Og" || flag == "-Os" || flag == "-Oz" || flag == "-Ofast";
+}
+
+// c_path (+ the runtime object) into exe. An object cache hit still links
+// against today's runtime and libraries, and a failed link retries the old
+// path so the command returns the same error and status as before.
+fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:], err: u8[>..]&) -> bool {
+    var opt_flag: u8[>..] = [];
+    if !env_text("HONK_CC_OPT", opt_flag) { opt_flag.append("-O1"); }
+    var obj: u8[>..] = [];
+    if cacheable_opt(opt_flag) && cached_native_object(cc, c_path, rt_obj, opt_flag, obj) {
+        var a: const u8[:][>..] = [];
+        cc_program_args(a, cc, opt_flag);
+        a.push(obj);
+        a.push(rt_obj);
+        a.push("-o");
+        a.push(exe);
+        a.push("-lm");
+        a.push("-ldl");
+        var so: u8[>..] = [];
+        var se: u8[>..] = [];
+        if run_proc(a[..], "", so, se) == 0 { return true; }
+    }
+    return compile_exe_direct(cc, c_path, rt_obj, exe, opt_flag, err);
 }
