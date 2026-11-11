@@ -2,21 +2,24 @@
 use super::*;
 
 impl Check<'_> {
-    fn needs_transfer_at(
+    pub(super) fn needs_transfer_at(
         &self,
         t: TypeId,
         owner: VarDefId,
         path: &mut Vec<usize>,
-        moved: &HashSet<FieldPath>,
+        s: &State,
         seen: &mut HashSet<TypeId>,
     ) -> Option<String> {
-        if moved.iter().any(|p| p.0 == owner && path.starts_with(&p.1)) || !seen.insert(t) {
+        if s.7.wholly_absent(&(owner, path.clone())) || !seen.insert(t) {
             return None;
         }
         let result = match &self.ast.types[t].kind {
             TypeKind::Struct { st, inst, .. } => {
                 let decl = &self.ast.structs[*st];
-                if decl.is_tracked && decl.discharge_req.is_none() {
+                if decl.is_tracked
+                    && decl.discharge_req.is_none()
+                    && !s.7.absent(&(owner, path.clone()))
+                {
                     Some(decl.name.clone())
                 } else {
                     inst.and_then(|i| {
@@ -24,7 +27,7 @@ impl Check<'_> {
                             |(idx, field)| {
                                 path.push(idx);
                                 let obligation = field.and_then(|field| {
-                                    self.needs_transfer_at(field, owner, path, moved, seen)
+                                    self.needs_transfer_at(field, owner, path, s, seen)
                                 });
                                 path.pop();
                                 obligation
@@ -33,30 +36,61 @@ impl Check<'_> {
                     })
                 }
             }
-            TypeKind::Enum { en, .. }
-                if self.ast.enums[*en].is_tracked
-                    && self.ast.enums[*en]
-                        .variants
-                        .iter()
-                        .all(|v| v.discharge_req.is_none()) =>
-            {
-                Some(self.ast.enums[*en].name.clone())
+            TypeKind::Enum { en, inst, .. } => {
+                let decl = &self.ast.enums[*en];
+                let possible = s.6.get(&(owner, path.clone()));
+                decl.variants.iter().enumerate().find_map(|(idx, variant)| {
+                    if possible.is_some_and(|known| !known.contains(&idx)) {
+                        return None;
+                    }
+                    if decl.is_tracked
+                        && variant.discharge_req.is_none()
+                        && !s.7.absent(&(owner, path.clone()))
+                    {
+                        return Some(decl.name.clone());
+                    }
+                    inst.and_then(|i| {
+                        self.ast.enuminsts[i].vftypes[idx]
+                            .iter()
+                            .enumerate()
+                            .find_map(|(field, ty)| {
+                                path.push(field);
+                                let obligation = ty.and_then(|ty| {
+                                    self.needs_transfer_at(ty, owner, path, s, seen)
+                                });
+                                path.pop();
+                                obligation
+                            })
+                    })
+                })
             }
-            TypeKind::Variant { adt, .. } => self.needs_transfer_at(*adt, owner, path, moved, seen),
+            TypeKind::Variant { adt, variant, .. } => {
+                if let Some(variant) = variant {
+                    let mut narrowed = s.clone();
+                    narrowed
+                        .6
+                        .insert((owner, path.clone()), HashSet::from([*variant]));
+                    self.needs_transfer_at(*adt, owner, path, &narrowed, seen)
+                } else {
+                    self.needs_transfer_at(*adt, owner, path, s, seen)
+                }
+            }
             TypeKind::Array {
                 akind: ArrayKind::Fixed,
                 sub,
                 size,
                 ..
-            } => (0..*size).take(moved.len() + 1).find_map(|idx| {
-                path.push(idx as usize);
-                let obligation = self.needs_transfer_at(*sub, owner, path, moved, seen);
-                path.pop();
-                obligation
-            }),
-            TypeKind::Refined { base, .. } => {
-                self.needs_transfer_at(*base, owner, path, moved, seen)
+            } => {
+                s.7.array_indices(owner, path, *size as usize, &s.6)
+                    .into_iter()
+                    .find_map(|idx| {
+                        path.push(idx);
+                        let obligation = self.needs_transfer_at(*sub, owner, path, s, seen);
+                        path.pop();
+                        obligation
+                    })
             }
+            TypeKind::Refined { base, .. } => self.needs_transfer_at(*base, owner, path, s, seen),
             // A reference lends access to its target; it does not own the target's obligation.
             TypeKind::Ref { .. } => None,
             _ => None,
@@ -78,7 +112,7 @@ impl Check<'_> {
                 .flatten()
                 .filter(|s| s.1.contains(&v))
                 .find_map(|s| {
-                    self.needs_transfer_at(t, v, &mut Vec::new(), &s.4, &mut HashSet::new())
+                    self.needs_transfer_at(t, v, &mut Vec::new(), s, &mut HashSet::new())
                 });
             let Some(name) = name else {
                 continue;
