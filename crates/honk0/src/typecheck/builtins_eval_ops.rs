@@ -326,12 +326,22 @@ impl<'a> TypeCheck<'a> {
                     let logbase = self.cur.growlog.len();
                     self.elem_arg(an, elem, &mut rv, false);
                     // Only `push` takes an element argument.
+                    let action = if d.kind == BuiltinKind::Push {
+                        "pushed into"
+                    } else {
+                        "allocated in"
+                    };
+                    let what_str =
+                        format!("the element {action} {}", self.receiver_str(args[0], &rv));
                     if self.built_in_place(elem) {
-                        let what_str = format!(
-                            "the element pushed into {}",
-                            self.receiver_str(args[0], &rv)
-                        );
                         self.check_grows_since(logbase, &rv, &what_str, recvarr);
+                    } else {
+                        self.check_receiver_shrinks_since(
+                            logbase,
+                            &rv.prov.roots,
+                            &what_str,
+                            recvarr,
+                        );
                     }
                 }
                 'a' => {
@@ -385,6 +395,15 @@ impl<'a> TypeCheck<'a> {
                         let what_str =
                             format!("the run appended to {}", self.receiver_str(args[0], &rv));
                         self.check_grows_since(logbase, &rv, &what_str, recvarr);
+                    } else {
+                        let what_str =
+                            format!("the run appended to {}", self.receiver_str(args[0], &rv));
+                        self.check_receiver_shrinks_since(
+                            logbase,
+                            &rv.prov.roots,
+                            &what_str,
+                            recvarr,
+                        );
                     }
                 }
                 _ => unreachable!(),

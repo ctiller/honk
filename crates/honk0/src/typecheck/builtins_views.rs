@@ -346,7 +346,14 @@ impl<'a> TypeCheck<'a> {
             }
             if let Some(r) = t.root {
                 let op = format!("{verb} {recv}");
-                self.note_shrink_event(at, r, bound, &op, Some(arr));
+                self.note_shrink_event(
+                    at,
+                    r,
+                    bound,
+                    &op,
+                    Some(arr),
+                    growonly || balance == ShrinkBalance::Unbalanced,
+                );
             }
         }
     }

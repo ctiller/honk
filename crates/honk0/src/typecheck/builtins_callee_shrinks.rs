@@ -472,7 +472,14 @@ impl<'a> TypeCheck<'a> {
                 self.note_shrink(h.root, h.bound, judged);
             }
 
-            self.note_shrink_event(at, h.root, h.bound, &op, h.arr);
+            self.note_shrink_event(
+                at,
+                h.root,
+                h.bound,
+                &op,
+                h.arr,
+                judged == ShrinkBalance::Unbalanced,
+            );
         }
 
         self.restore_after_stores(after, stashed);

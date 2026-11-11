@@ -24,6 +24,7 @@ impl<'a> TypeCheck<'a> {
                 exact: a.exact,
                 what: what.to_string(),
                 shrink: false,
+                excl_use: false,
                 arr,
             });
             self.note_root_event(
@@ -78,6 +79,7 @@ impl<'a> TypeCheck<'a> {
         bound: Option<TypeId>,
         what: &str,
         t: Option<TypeId>,
+        excl_use: bool,
     ) {
         if self.is_temp(Some(root)) {
             return;
@@ -89,15 +91,40 @@ impl<'a> TypeCheck<'a> {
             exact: bound.is_none(),
             what: what.to_string(),
             shrink: true,
+            excl_use,
             arr,
         });
     }
 
     pub fn check_grows_since(&mut self, base: usize, built: &Roots, what: &str, t: Option<TypeId>) {
+        self.check_grows_since_kind(base, built, what, t, false);
+    }
+
+    pub fn check_receiver_shrinks_since(
+        &mut self,
+        base: usize,
+        receiver: &Roots,
+        what: &str,
+        t: Option<TypeId>,
+    ) {
+        self.check_grows_since_kind(base, receiver, what, t, true);
+    }
+
+    fn check_grows_since_kind(
+        &mut self,
+        base: usize,
+        built: &Roots,
+        what: &str,
+        t: Option<TypeId>,
+        shrinks_only: bool,
+    ) {
         let arr = t.and_then(|tid| self.sole_resizable_in(tid));
         let log_len = self.cur.growlog.len();
         for i in base..log_len {
             let e = self.cur.growlog[i].clone();
+            if shrinks_only && !e.excl_use {
+                continue;
+            }
             if arr.is_some() && e.arr.is_some() && !self.top_const_eq(arr.unwrap(), e.arr.unwrap())
             {
                 continue;
@@ -388,9 +415,12 @@ impl<'a> TypeCheck<'a> {
     /// The receiver conflict a shrink event `e` makes with the push or
     /// append whose value `what` names, and where it is reported.
     fn receiver_conflict(&self, e: &GrowEvent, what: &str) -> Option<(crate::diag::Line, String)> {
-        let (method, recv) = match what.strip_prefix("the element pushed into ") {
-            Some(r) => ("push", r),
-            None => ("append", what.strip_prefix("the run appended to ")?),
+        let (method, recv) = if let Some(r) = what.strip_prefix("the element pushed into ") {
+            ("push", r)
+        } else if let Some(r) = what.strip_prefix("the element allocated in ") {
+            ("resize", r)
+        } else {
+            ("append", what.strip_prefix("the run appended to ")?)
         };
         let tail = format!("the receiver of {method}, borrowed until the call (§9.6)");
         let at_node = &self.ast.nodes[e.at];

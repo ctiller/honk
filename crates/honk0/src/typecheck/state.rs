@@ -487,6 +487,7 @@ pub struct GrowEvent {
     pub exact: bool,
     pub what: String,
     pub shrink: bool,
+    pub excl_use: bool,
     pub arr: Option<TypeId>,
 }
 
