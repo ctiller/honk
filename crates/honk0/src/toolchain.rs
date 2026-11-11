@@ -7,6 +7,8 @@ use crate::codegen::CodeGen;
 use crate::codegen::state::StackConfig;
 use crate::runtime::{runtime_file_text, runtime_object_source, runtime_sections, runtime_version};
 
+mod lto;
+
 #[derive(Clone, Debug)]
 pub struct Toolchain {
     pub name: String,
@@ -519,6 +521,9 @@ pub fn compile_c_executable(
     let _ = std::fs::create_dir_all(build_dir);
     if let Some(parent) = exe_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    if lto::compile_large_c_parallel(tc, c_path, rt_obj, exe_path, build_dir) {
+        return Ok(());
     }
     let mut cmd = Command::new(&tc.cc);
     cmd.envs(&tc.env_overrides);
