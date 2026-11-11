@@ -107,6 +107,15 @@ impl<'a> CodeGen<'a> {
         }
         let mut name = self.local_name(d);
         let t = self.ast.vardefs[d].ty.expect("d.ty");
+        if self.ast.vardefs[d].tre_dummy {
+            // TRE carries this value through a synthetic break while
+            // unwinding nested value loops. The go check discards it, but C
+            // still evaluates the read on the way there.
+            assert!(init.is_none());
+            self.fixed_local(t, &mut name, "{0}", forlocal);
+            self.vnames.insert(d, name);
+            return;
+        }
         if self.is_root(t) {
             let sl = init.expect("root init");
             let NodeKind::StructLit { inits, .. } = &self.ast.nodes[sl].kind else {

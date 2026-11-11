@@ -307,6 +307,7 @@ pub struct VarDef {
     pub component_field: i32,
     pub component_base: Option<TypeId>,
     pub result_temp: bool,
+    pub tre_dummy: bool,
     pub is_temp: bool,
     pub reusable: i32,
     pub nonneg: bool,

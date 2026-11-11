@@ -605,6 +605,7 @@ impl<'a> TailRecursion<'a> {
                 name: "__become_val".into(),
                 ty: Some(ty),
                 is_var: true,
+                tre_dummy: true,
                 owner_spec: Some(self.sp),
                 ..Default::default()
             });
