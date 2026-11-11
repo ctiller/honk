@@ -11,7 +11,194 @@ import .proof_omega;
 import .proof_env;
 import .proof_place_values;
 import .proof_spec_calls;
+import .proof_spec_bridge;
 import tc.tc_resource_places;
+
+// Scalar types belong to the selected typed specialization. Proof-only syntax
+// may have been erased before type checking, so recover named storage from its
+// lexical binding and retain the literal's committed unsigned bit pattern.
+fn proof_int_storage(nid0: i64) -> core::IntStorage, bool / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return core::IntStorage.I64, false; }
+    let ty = bridge_scalar_type(nid, Pr::st().cur_spec);
+    if ty >= 0 {
+        match core::Core::types()[ty].kind {
+            PrimInt p => { return p.v, true; },
+            _ => {},
+        }
+    }
+    match core::Core::nodes()[nid].kind {
+        Ident x => {
+            let v = find_env_var(x.name);
+            if v >= 0 && Pr::vars()[v].vdef >= 0 {
+                let t = core::Core::vardefs()[Pr::vars()[v].vdef].ty;
+                if t >= 0 { match core::Core::types()[t].kind {
+                    PrimInt p => { return p.v, true; }, _ => {},
+                } }
+            }
+        },
+        IntLit x => {
+            if x.is_uns { return core::IntStorage.U64, true; }
+            return core::IntStorage.I64, true;
+        },
+        AsCast c => { if c.ty >= 0 { match core::Core::types()[c.ty].kind {
+            PrimInt p => { return p.v, true; }, _ => {},
+        } } },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                let inner = unwrap_expr(u.expr);
+                match core::Core::nodes()[inner].kind {
+                    IntLit x => {
+                        if x.val == core::I64_MIN { return core::IntStorage.I64, true; }
+                    },
+                    _ => {},
+                }
+            }
+            return proof_int_storage(u.expr);
+        },
+        Binary b => { return proof_binary_storage(b.lhs, b.rhs); },
+        _ => {},
+    }
+    return core::IntStorage.I64, false;
+}
+
+fn proof_binary_storage(lhs: i64, rhs: i64) -> core::IntStorage, bool / { Pr, core::Core } {
+    // A flexible literal adopts the other operand's machine width.
+    let left = unwrap_expr(lhs);
+    match core::Core::nodes()[left].kind {
+        IntLit x => {
+            if !x.is_uns {
+                let storage, typed = proof_int_storage(rhs);
+                if typed { return storage, true; }
+            }
+        },
+        _ => {},
+    }
+    let right = unwrap_expr(rhs);
+    match core::Core::nodes()[right].kind {
+        IntLit x => {
+            if !x.is_uns {
+                let storage, typed = proof_int_storage(lhs);
+                if typed { return storage, true; }
+            }
+        },
+        _ => {},
+    }
+    let ls, has_l = proof_int_storage(lhs);
+    let rs, has_r = proof_int_storage(rhs);
+    if has_l && has_r {
+        if ls == rs { return ls, true; }
+        if core::implicit_int(ls, rs) { return rs, true; }
+        if core::implicit_int(rs, ls) { return ls, true; }
+        return core::IntStorage.I64, false;
+    }
+    if has_l { return ls, true; }
+    return rs, has_r;
+}
+
+fn proof_arithmetic(op: core::TType, left: i64, right: i64,
+    storage: core::IntStorage, typed: bool) -> i64 / { Pr, core::Core } {
+    if !typed { return lin_unknown(); }
+    var raw = lin_unknown();
+    if op == core::TType.Plus { raw = lin_add(left, right); }
+    if op == core::TType.Minus { raw = lin_sub(left, right); }
+    if op == core::TType.Mul { raw = lin_mul(left, right); }
+    if !core::is_unsigned(storage) { return raw; }
+    if storage == core::IntStorage.U64 {
+        // An i64 SymLin holds a u64's bits. Symbolic 64-bit wrap is not
+        // linear; preserve only constant operations and neutral identities.
+        if op == core::TType.Plus && lin_eq(right, lin_const(0)) { return left; }
+        if op == core::TType.Minus && lin_eq(right, lin_const(0)) { return left; }
+        if left < 0 || right < 0 { return lin_unknown(); }
+        let a = Pr::lins()[left];
+        let b = Pr::lins()[right];
+        if !a.known || !b.known || core::len(a.terms) > 0 || core::len(b.terms) > 0 {
+            return lin_unknown();
+        }
+        var result = 0;
+        var overflow = false;
+        if op == core::TType.Plus { result, overflow = core::add_ov(a.c0, b.c0); }
+        if op == core::TType.Minus { result, overflow = core::sub_ov(a.c0, b.c0); }
+        if op == core::TType.Mul { result, overflow = core::mul_ov(a.c0, b.c0); }
+        return lin_const(result);
+    }
+    if raw < 0 || !Pr::lins()[raw].known { return lin_unknown(); }
+    let lo, hi = core::int_range(storage);
+    if core::len(Pr::lins()[raw].terms) == 0 {
+        return lin_const(core::wrap_storage(Pr::lins()[raw].c0, storage));
+    }
+    if omega_prove(Pr::hyps()[..], prop_and(prop_rel(REL_GE, raw, lin_const(lo)),
+        prop_rel(REL_LE, raw, lin_const(hi)))) { return raw; }
+    // `lin_mod` uses signed remainder. Its symbolic quotient axioms model
+    // unsigned wrapping only when the unreduced arithmetic is nonnegative.
+    if !omega_prove(Pr::hyps()[..], prop_rel(REL_GE, raw, lin_const(0))) {
+        return lin_unknown();
+    }
+    return lin_mod(raw, lin_const(1 << core::int_bits(storage)));
+}
+
+fn proof_quotient(op: core::TType, left: i64, right: i64,
+    storage: core::IntStorage, typed: bool) -> i64 / { Pr, core::Core } {
+    if !typed || left < 0 || right < 0 { return lin_unknown(); }
+    if storage == core::IntStorage.U64 {
+        let a = Pr::lins()[left];
+        let b = Pr::lins()[right];
+        if !a.known || !b.known || core::len(a.terms) > 0 || core::len(b.terms) > 0 {
+            return lin_unknown();
+        }
+        let result, valid = core::fold_int_op(op, a.c0, b.c0, storage);
+        return if valid { lin_const(result) } else { lin_unknown() };
+    }
+    return if op == core::TType.Div { lin_div(left, right) } else { lin_mod(left, right) };
+}
+
+fn proof_relation(op: i64, left: i64, right: i64,
+    lhs_node: i64, rhs_node: i64) -> i64 / { Pr, core::Core } {
+    if op == REL_EQ || op == REL_NE { return prop_rel(op, left, right); }
+    let ls, has_l = proof_int_storage(lhs_node);
+    let rs, has_r = proof_int_storage(rhs_node);
+    let unsigned = (has_l && ls == core::IntStorage.U64) || (has_r && rs == core::IntStorage.U64);
+    if !unsigned {
+        // Machine signed values always lie between their type's endpoints.
+        if has_l && ls == core::IntStorage.I64 && right >= 0 && Pr::lins()[right].known
+            && core::len(Pr::lins()[right].terms) == 0 {
+            let endpoint = Pr::lins()[right].c0;
+            if op == REL_GE && endpoint == core::I64_MIN { return prop_bool(true); }
+            if op == REL_LE && endpoint == core::I64_MAX { return prop_bool(true); }
+        }
+        return prop_rel(op, left, right);
+    }
+    // A u64 SymLin is its signed i64 bit pattern. Signed ordering agrees
+    // within each half of the u64 domain; the high-bit half comes after it.
+    if left < 0 || right < 0 { return unknown_prop(); }
+    let a = Pr::lins()[left];
+    let b = Pr::lins()[right];
+    if a.known && b.known && core::len(a.terms) == 0 && core::len(b.terms) == 0 {
+        let x = a.c0 as! u64;
+        let y = b.c0 as! u64;
+        if op == REL_LT { return prop_bool(x < y); }
+        if op == REL_LE { return prop_bool(x <= y); }
+        if op == REL_GT { return prop_bool(x > y); }
+        if op == REL_GE { return prop_bool(x >= y); }
+    }
+    let zero = lin_const(0);
+    if b.known && core::len(b.terms) == 0 && b.c0 == 0 {
+        if op == REL_LT { return prop_bool(false); }
+        if op == REL_GE { return prop_bool(true); }
+        if op == REL_GT { return prop_rel(REL_NE, left, zero); }
+        if op == REL_LE { return prop_rel(REL_EQ, left, zero); }
+    }
+    let ah = prop_rel(REL_LT, left, zero);
+    let bh = prop_rel(REL_LT, right, zero);
+    let same = prop_or(prop_and(ah, bh), prop_and(prop_not(ah), prop_not(bh)));
+    let less = prop_or(prop_and(prop_not(ah), bh), prop_and(same, prop_rel(REL_LT, left, right)));
+    let greater = prop_or(prop_and(ah, prop_not(bh)), prop_and(same, prop_rel(REL_GT, left, right)));
+    if op == REL_LT { return less; }
+    if op == REL_LE { return prop_not(greater); }
+    if op == REL_GT { return greater; }
+    if op == REL_GE { return prop_not(less); }
+    return unknown_prop();
+}
 
 fn add_captured_place(xs: core::List, path: i64, lin: i64, prop: i64) -> core::List / { core::Core } {
     core::Core::pairs().push(core::Pair { a: lin, b: prop });
@@ -270,10 +457,7 @@ fn cast_lin(value: i64, target: i64, unchecked: bool) -> i64 / { Pr, core::Core 
             if !unchecked { return value; }
             if p.v == core::IntStorage.Varint { return lin_unknown(); }
             if p.v == core::IntStorage.I64 { return value; }
-            if p.v == core::IntStorage.U64 {
-                if omega_prove(Pr::hyps()[..], prop_rel(REL_GE, value, lin_const(0))) { return value; }
-                return lin_unknown();
-            }
+            if p.v == core::IntStorage.U64 { return value; }
             if core::len(Pr::lins()[value].terms) == 0 {
                 return lin_const(core::wrap_storage(Pr::lins()[value].c0, p.v));
             }
@@ -281,6 +465,9 @@ fn cast_lin(value: i64, target: i64, unchecked: bool) -> i64 / { Pr, core::Core 
             let in_range = prop_and(prop_rel(REL_GE, value, lin_const(lo)),
                 prop_rel(REL_LE, value, lin_const(hi)));
             if omega_prove(Pr::hyps()[..], in_range) { return value; }
+            if core::is_unsigned(p.v) {
+                return lin_mod(value, lin_const(1 << core::int_bits(p.v)));
+            }
             return lin_unknown();
         },
         _ => { return lin_unknown(); },
@@ -309,6 +496,11 @@ fn eval_lin(nid0: i64) -> i64 / { Pr, core::Core } {
         },
         Unary u => {
             if u.op == core::TType.Minus {
+                let inner = unwrap_expr(u.expr);
+                match core::Core::nodes()[inner].kind {
+                    IntLit x => { if x.val == core::I64_MIN { return lin_const(core::I64_MIN); } },
+                    _ => {},
+                }
                 return lin_neg(eval_lin(u.expr));
             }
             if u.op == core::TType.Plus { return eval_lin(u.expr); }
@@ -323,11 +515,14 @@ fn eval_lin(nid0: i64) -> i64 / { Pr, core::Core } {
             }
             let l = eval_lin(b.lhs);
             let r = eval_lin(b.rhs);
-            if b.op == core::TType.Plus { return lin_add(l, r); }
-            if b.op == core::TType.Minus { return lin_sub(l, r); }
-            if b.op == core::TType.Mul { return lin_mul(l, r); }
-            if b.op == core::TType.Div { return lin_div(l, r); }
-            if b.op == core::TType.Mod { return lin_mod(l, r); }
+            if b.op == core::TType.Plus || b.op == core::TType.Minus || b.op == core::TType.Mul {
+                let storage, typed = proof_binary_storage(b.lhs, b.rhs);
+                return proof_arithmetic(b.op, l, r, storage, typed);
+            }
+            if b.op == core::TType.Div || b.op == core::TType.Mod {
+                let storage, typed = proof_binary_storage(b.lhs, b.rhs);
+                return proof_quotient(b.op, l, r, storage, typed);
+            }
             return lin_unknown();
         },
         AsCast c => {
@@ -489,12 +684,12 @@ fn eval_prop(nid0: i64) -> i64 / { Pr, core::Core } {
             }
             let l = eval_lin(b.lhs);
             let r = eval_lin(b.rhs);
-            if b.op == core::TType.Eq { return prop_rel(REL_EQ, l, r); }
-            if b.op == core::TType.Neq { return prop_rel(REL_NE, l, r); }
-            if b.op == core::TType.Lt { return prop_rel(REL_LT, l, r); }
-            if b.op == core::TType.LtEq { return prop_rel(REL_LE, l, r); }
-            if b.op == core::TType.Gt { return prop_rel(REL_GT, l, r); }
-            if b.op == core::TType.GtEq { return prop_rel(REL_GE, l, r); }
+            if b.op == core::TType.Eq { return proof_relation(REL_EQ, l, r, b.lhs, b.rhs); }
+            if b.op == core::TType.Neq { return proof_relation(REL_NE, l, r, b.lhs, b.rhs); }
+            if b.op == core::TType.Lt { return proof_relation(REL_LT, l, r, b.lhs, b.rhs); }
+            if b.op == core::TType.LtEq { return proof_relation(REL_LE, l, r, b.lhs, b.rhs); }
+            if b.op == core::TType.Gt { return proof_relation(REL_GT, l, r, b.lhs, b.rhs); }
+            if b.op == core::TType.GtEq { return proof_relation(REL_GE, l, r, b.lhs, b.rhs); }
             return unknown_prop();
         },
         Dot d => {
