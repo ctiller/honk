@@ -2,9 +2,11 @@
 use crate::ast::*;
 use crate::diag::{Diagnostic, Line};
 use std::collections::{HashMap, HashSet};
+mod bindings;
 mod calls;
 mod discharge;
 mod place_state;
+mod projections;
 mod variant_facts;
 #[derive(Clone, Default)]
 struct State(
@@ -308,47 +310,7 @@ impl Check<'_> {
                 }
                 out
             }
-            NodeKind::VarDecl { inits, by_ref, .. } => {
-                let initializers = inits.clone();
-                let variants: Vec<_> = initializers
-                    .iter()
-                    .map(|&n| self.variant_facts(n, &s))
-                    .collect();
-                let inputs = inits
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, value)| {
-                        let dest = self.ast.nodes[n]
-                            .defs
-                            .get(i)
-                            .and_then(|&v| self.ast.vardefs[v].ty);
-                        (value, !by_ref && self.moves_to(dest))
-                    })
-                    .collect::<Vec<_>>();
-                let mut out = self.sequence(inputs, s);
-                if let Some(s) = &mut out.next {
-                    for (i, &v) in self.ast.nodes[n].defs.iter().enumerate() {
-                        if self.track_slots {
-                            if let Some(&init) = initializers.get(i) {
-                                s.3.bind(self.ast, v, init);
-                            } else {
-                                s.3.bind_unknown(self.ast, v);
-                            }
-                        }
-                        s.0.remove(&v);
-                        s.4.retain(|p| p.0 != v);
-                        s.7.set((v, Vec::new()), false);
-                        s.6.retain(|p, _| p.0 != v);
-                        if let Some(facts) = variants.get(i) {
-                            for (path, variants) in facts {
-                                s.6.insert((v, path.clone()), variants.clone());
-                            }
-                        }
-                        s.1.insert(v);
-                    }
-                }
-                out
-            }
+            NodeKind::VarDecl { inits, by_ref, .. } => self.declare(n, inits, by_ref, s),
             NodeKind::Return { vals, .. } => {
                 let first = vals.first().copied();
                 let inputs = vals
@@ -374,145 +336,8 @@ impl Check<'_> {
                 continues: Some(s),
                 ..Exits::default()
             },
-            NodeKind::Call { callee, args, .. } => {
-                let info = self.ast.nodes[n].call_info.as_deref();
-                if info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Copy as i32) {
-                    for &arg in &args {
-                        if let Some(v) = self.binding(arg) {
-                            self.errors.push((
-                                self.ast.nodes[arg].line,
-                                format!("cannot copy linear value {}", self.ast.vardefs[v].name),
-                            ));
-                        }
-                    }
-                }
-                let spec = info.and_then(|i| i.spec);
-                let params = spec
-                    .map(|i| self.ast.fnspecs[i].params.clone())
-                    .or_else(|| {
-                        info.filter(|i| i.fv_body.is_some())
-                            .map(|i| i.fv_params.clone())
-                    })
-                    .unwrap_or_default();
-                let mut inputs = Vec::new();
-                if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
-                    inputs.push(obj);
-                }
-                inputs.extend(args);
-                let arg_nodes = inputs.clone();
-                let inputs = inputs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, n)| {
-                        let lend = params
-                            .get(i)
-                            .and_then(|&v| self.ast.vardefs[v].ty)
-                            .is_some_and(|t| {
-                                matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
-                            });
-                        (n, spec.is_some() && !lend)
-                    })
-                    .collect::<Vec<_>>();
-                let inherited = s.2.clone();
-                let mut out = Exits::next(s);
-                for (arg, moving) in inputs {
-                    if let Some(s) = out.next.take() {
-                        out.merge(self.eval(arg, s, moving));
-                    }
-                    if self.track_slots
-                        && let Some(s) = &mut out.next
-                    {
-                        let idx = arg_nodes.iter().position(|&a| a == arg).unwrap_or(0);
-                        let dest = params.get(idx).and_then(|&v| self.ast.vardefs[v].ty);
-                        let value = s.3.converted(self.ast, arg, dest);
-                        for &owner in &s.1 {
-                            if self.ast.vardefs[owner].ty.is_some_and(|t| self.linear(t))
-                                && s.3.loans(&value, owner)
-                            {
-                                s.2.insert(owner);
-                            }
-                        }
-                    }
-                }
-                if let Some(s) = out.next.take() {
-                    out.next = Some(self.call_slots(n, spec, &arg_nodes, s));
-                }
-                for s in [
-                    &mut out.next,
-                    &mut out.returns,
-                    &mut out.breaks,
-                    &mut out.continues,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    s.2 = inherited.clone();
-                }
-                out
-            }
-            NodeKind::Assign { op, lhs, rhs } => {
-                let variants = self.variant_facts(rhs, &s);
-                let mut out = self.eval(rhs, s, true);
-                if let Some(mut s) = out.next.take() {
-                    let lt = self.ast.nodes[lhs].expr_type;
-                    if self.track_slots
-                        && (op == crate::token::TType::DotAssign
-                            || !lt.is_some_and(|t| self.ast.types[t].is_ref_or_slice()))
-                    {
-                        let at = s.3.address(self.ast, lhs);
-                        if self.collecting {
-                            self.addresses.entry(lhs).or_default().join(&at);
-                        }
-                        let value = s.3.converted(self.ast, rhs, lt);
-                        s.3.store(&at, &value);
-                    }
-                    let assigned = super::resource_places::place(self.ast, lhs)
-                        .filter(|_| lt.is_some_and(|t| self.linear(t)));
-                    if let Some((v, path)) = assigned {
-                        if !self.collecting
-                            && s.1.contains(&v)
-                            && let Some(t) = lt
-                            && let Some(name) = self.needs_transfer_at(
-                                t,
-                                v,
-                                &mut path.clone(),
-                                &s,
-                                &mut HashSet::new(),
-                            )
-                        {
-                            let mut start = lhs;
-                            while let NodeKind::Dot { obj, .. } | NodeKind::Index { obj, .. } =
-                                self.ast.nodes[start].kind
-                            {
-                                start = obj;
-                            }
-                            self.errors.push((
-                                self.ast.nodes[start].line,
-                                format!(
-                                    "tracked value {} of type {} is dropped without discharging its obligation",
-                                    self.ast.vardefs[v].name, name
-                                ),
-                            ));
-                        }
-                        if path.is_empty() {
-                            s.0.remove(&v);
-                        }
-                        s.4.retain(|p| p.0 != v || !p.1.starts_with(&path));
-                        s.7.set((v, path.clone()), false);
-                        s.6.retain(|p, _| p.0 != v || !p.1.starts_with(&path));
-                        for (suffix, possible) in variants {
-                            let mut full = path.clone();
-                            full.extend(suffix);
-                            s.6.insert((v, full), possible);
-                        }
-                        s.1.insert(v);
-                        out.next = Some(s);
-                    } else {
-                        out.merge(self.eval(lhs, s, false));
-                    }
-                }
-                out
-            }
+            NodeKind::Call { callee, args, .. } => self.call(n, callee, args, s),
+            NodeKind::Assign { op, lhs, rhs } => self.assign(op, lhs, rhs, s),
             NodeKind::StructLit { inits, .. } => {
                 let inputs = inits
                     .into_iter()
@@ -543,83 +368,7 @@ impl Check<'_> {
                     s,
                 )
             }
-            NodeKind::Dot { obj, .. } => {
-                let mut projected = s;
-                let old = projected.5;
-                projected.5 = true;
-                let mut out = self.eval(obj, projected, false);
-                for s in [
-                    &mut out.next,
-                    &mut out.returns,
-                    &mut out.breaks,
-                    &mut out.continues,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    s.5 = old;
-                }
-                if let Some(s) = &mut out.next
-                    && super::resource_places::place(self.ast, n).is_some()
-                    && self.ast.nodes[n].expr_type.is_some_and(|t| self.linear(t))
-                {
-                    let source = super::resource_places::place(self.ast, n);
-                    let targets = s.3.address(self.ast, n);
-                    let borrowed_param = source.as_ref().is_some_and(|p| {
-                        let vd = &self.ast.vardefs[p.0];
-                        vd.is_param
-                            && vd.ty.is_some_and(|t| {
-                                matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
-                            })
-                    });
-                    if moving && (borrowed_param || targets.unknown || targets.places.len() != 1) {
-                        if !self.collecting {
-                            let name = source
-                                .as_ref()
-                                .map_or("value", |p| self.ast.vardefs[p.0].name.as_str());
-                            self.errors.push((
-                                self.ast.nodes[obj].line,
-                                format!("cannot move tracked value {name} without ownership"),
-                            ));
-                        }
-                    } else {
-                        for place in targets.places {
-                            if s.0.contains(&place.0)
-                                || s.4.iter().any(|p| {
-                                    p.0 == place.0
-                                        && (place.1.starts_with(&p.1)
-                                            || ((moving || !old) && p.1.starts_with(&place.1)))
-                                })
-                            {
-                                self.errors.push((
-                                    self.ast.nodes[obj].line,
-                                    format!(
-                                        "tracked value {} is used after it was moved",
-                                        self.ast.vardefs[place.0].name
-                                    ),
-                                ));
-                            }
-                            if moving {
-                                let live = self.live_after.get(&n).cloned().unwrap_or_default();
-                                if !self.collecting
-                                    && (s.3.borrowed_place(&place, &live) || s.2.contains(&place.0))
-                                {
-                                    self.errors.push((
-                                        self.ast.nodes[obj].line,
-                                        format!(
-                                            "cannot move tracked value {} while borrowed",
-                                            self.ast.vardefs[place.0].name
-                                        ),
-                                    ));
-                                }
-                                s.7.set(place.clone(), true);
-                                s.4.insert(place);
-                            }
-                        }
-                    }
-                }
-                out
-            }
+            NodeKind::Dot { obj, .. } => self.project(n, obj, s, moving),
             NodeKind::Unary { expr, .. } => self.eval(expr, s, false),
             NodeKind::WithExpr {
                 handler_args, body, ..

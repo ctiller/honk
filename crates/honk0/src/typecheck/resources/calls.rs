@@ -1,6 +1,80 @@
 //! Execution-order reference effects of typed calls and function values.
 use super::*;
 impl Check<'_> {
+    pub(super) fn call(&mut self, n: NodeId, callee: NodeId, args: Vec<NodeId>, s: State) -> Exits {
+        let info = self.ast.nodes[n].call_info.as_deref();
+        if info.is_some_and(|i| i.builtin == crate::builtins::BuiltinKind::Copy as i32) {
+            for &arg in &args {
+                if let Some(v) = self.binding(arg) {
+                    self.errors.push((
+                        self.ast.nodes[arg].line,
+                        format!("cannot copy linear value {}", self.ast.vardefs[v].name),
+                    ));
+                }
+            }
+        }
+        let spec = info.and_then(|i| i.spec);
+        let params = spec
+            .map(|i| self.ast.fnspecs[i].params.clone())
+            .or_else(|| {
+                info.filter(|i| i.fv_body.is_some())
+                    .map(|i| i.fv_params.clone())
+            })
+            .unwrap_or_default();
+        let mut inputs = Vec::new();
+        if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
+            inputs.push(obj);
+        }
+        inputs.extend(args);
+        let arg_nodes = inputs.clone();
+        let inputs = inputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let lend = params
+                    .get(i)
+                    .and_then(|&v| self.ast.vardefs[v].ty)
+                    .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }));
+                (n, spec.is_some() && !lend)
+            })
+            .collect::<Vec<_>>();
+        let inherited = s.2.clone();
+        let mut out = Exits::next(s);
+        for (arg, moving) in inputs {
+            if let Some(s) = out.next.take() {
+                out.merge(self.eval(arg, s, moving));
+            }
+            if self.track_slots
+                && let Some(s) = &mut out.next
+            {
+                let idx = arg_nodes.iter().position(|&a| a == arg).unwrap_or(0);
+                let dest = params.get(idx).and_then(|&v| self.ast.vardefs[v].ty);
+                let value = s.3.converted(self.ast, arg, dest);
+                for &owner in &s.1 {
+                    if self.ast.vardefs[owner].ty.is_some_and(|t| self.linear(t))
+                        && s.3.loans(&value, owner)
+                    {
+                        s.2.insert(owner);
+                    }
+                }
+            }
+        }
+        if let Some(s) = out.next.take() {
+            out.next = Some(self.call_slots(n, spec, &arg_nodes, s));
+        }
+        for s in [
+            &mut out.next,
+            &mut out.returns,
+            &mut out.breaks,
+            &mut out.continues,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            s.2 = inherited.clone();
+        }
+        out
+    }
     pub(super) fn call_slots(
         &mut self,
         n: NodeId,
