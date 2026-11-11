@@ -375,11 +375,9 @@ impl<'a> Bce<'a> {
             && let Some(ot) = Self::op_type(self.ast, n)
             && let TypeKind::PrimInt(s) = self.ast.types[ot].kind
             && s != IntStorage::Varint
+            && (crate::ast::types::is_unsigned(s) || self.arithmetic_fits(left, right, op, s))
         {
-            let t = self.term_of(Some(n));
-            if crate::ast::types::is_unsigned(s) || self.no_wrap(&t, s) {
-                self.ast.nodes[n].nobc = true;
-            }
+            self.ast.nodes[n].nobc = true;
         }
         true
     }

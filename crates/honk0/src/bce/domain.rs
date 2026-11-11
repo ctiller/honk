@@ -622,6 +622,32 @@ impl<'a> Bce<'a> {
         )
     }
 
+    // A bounded result term says nothing about whether computing that result
+    // overflowed. Check the operands before suppressing the runtime check.
+    pub fn arithmetic_fits(&mut self, lhs: NodeId, rhs: NodeId, op: TType, s: IntStorage) -> bool {
+        let left = self.term_of(Some(lhs));
+        let right = self.term_of(Some(rhs));
+        let (a, b) = (self.bounds_of(&left), self.bounds_of(&right));
+        if !a.ok || !b.ok {
+            return false;
+        }
+        let (lo, hi) = int_range(s);
+        for x in [a.lo, a.hi] {
+            for y in [b.lo, b.hi] {
+                let value = match op {
+                    TType::Plus => x.checked_add(y),
+                    TType::Minus => x.checked_sub(y),
+                    TType::Mul => x.checked_mul(y),
+                    _ => None,
+                };
+                if !value.is_some_and(|v| v >= lo && v <= hi) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn le_len_holds(&self, vb: &Base, v: VarDefId, pid: i32) -> bool {
         let stated =
             |&vid| *vb == self.var_base_for(v) && self.flow.le_stated.binary_search(&vid).is_ok();
