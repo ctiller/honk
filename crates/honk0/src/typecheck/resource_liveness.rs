@@ -287,7 +287,11 @@ impl<'a> Liveness<'a> {
                     let mut mapped = Live::new();
                     for p in live {
                         if let Some(i) = params.iter().position(|&v| v == p.0) {
-                            if let Some(&arg) = inputs.get(i)
+                            if params
+                                .get(i)
+                                .and_then(|&v| self.ast.vardefs[v].ty)
+                                .is_some_and(|t| self.ast.types[t].is_ref_or_slice())
+                                && let Some(&arg) = inputs.get(i)
                                 && let Some(mut actual) =
                                     super::resource_places::place(self.ast, arg)
                             {

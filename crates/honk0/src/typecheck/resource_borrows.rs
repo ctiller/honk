@@ -3,10 +3,11 @@ use super::state::*;
 use crate::ast::*;
 impl TypeCheck<'_> {
     pub fn record_resource_borrowers(&mut self, n: NodeId) {
-        let Some(v) = self.ast.nodes[n].vdef else {
-            return;
+        let ty = match self.ast.nodes[n].kind {
+            NodeKind::Dot { .. } | NodeKind::Index { .. } => self.ast.nodes[n].expr_type,
+            _ => self.ast.nodes[n].vdef.and_then(|v| self.ast.vardefs[v].ty),
         };
-        let Some(t) = self.ast.vardefs[v].ty else {
+        let Some(t) = ty else {
             return;
         };
         if !matches!(self.ast.types[t].kind, TypeKind::Ref { .. })

@@ -319,18 +319,21 @@ impl Slots {
             self.values.insert(n, value);
         }
     }
-    fn reaches(&self, t: &Targets, owner: VarDefId, seen: &mut HashSet<FieldPath>) -> bool {
+    fn reaches(&self, t: &Targets, target: &FieldPath, seen: &mut HashSet<FieldPath>) -> bool {
         t.unknown
             || t.places.iter().any(|p| {
-                p.0 == owner
+                overlaps(p, target)
                     || (seen.insert(p.clone())
                         && self
                             .refs
                             .iter()
-                            .any(|(q, t)| overlaps(p, q) && self.reaches(t, owner, seen)))
+                            .any(|(q, t)| overlaps(p, q) && self.reaches(t, target, seen)))
             })
     }
     pub fn borrowed(&self, owner: VarDefId, live: &HashSet<FieldPath>) -> bool {
+        self.borrowed_place(&(owner, Vec::new()), live)
+    }
+    pub fn borrowed_place(&self, target: &FieldPath, live: &HashSet<FieldPath>) -> bool {
         self.refs.iter().any(|(p, t)| {
             live.iter().any(|q| {
                 if !overlaps(p, q) {
@@ -369,15 +372,15 @@ impl Slots {
                         resolved.unknown |= projected.unknown;
                         projected = resolved;
                     }
-                    projected.unknown || projected.places.iter().any(|p| p.0 == owner)
+                    projected.unknown || projected.places.iter().any(|p| overlaps(p, target))
                 } else {
-                    self.reaches(&projected, owner, &mut HashSet::new())
+                    self.reaches(&projected, target, &mut HashSet::new())
                 }
             })
         })
     }
     pub fn loans(&self, v: &Value, owner: VarDefId) -> bool {
         v.values()
-            .any(|t| self.reaches(t, owner, &mut HashSet::new()))
+            .any(|t| self.reaches(t, &(owner, Vec::new()), &mut HashSet::new()))
     }
 }

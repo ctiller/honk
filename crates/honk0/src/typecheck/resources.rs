@@ -534,36 +534,61 @@ impl Check<'_> {
                     s.5 = old;
                 }
                 if let Some(s) = &mut out.next
-                    && let Some(place) = super::resource_places::place(self.ast, n)
+                    && super::resource_places::place(self.ast, n).is_some()
                     && self.ast.nodes[n].expr_type.is_some_and(|t| self.linear(t))
                 {
-                    if s.4.iter().any(|p| {
-                        p.0 == place.0
-                            && (place.1.starts_with(&p.1)
-                                || ((moving || !old) && p.1.starts_with(&place.1)))
-                    }) {
-                        self.errors.push((
-                            self.ast.nodes[obj].line,
-                            format!(
-                                "tracked value {} is used after it was moved",
-                                self.ast.vardefs[place.0].name
-                            ),
-                        ));
-                    }
-                    if moving {
-                        let live = self.live_after.get(&n).cloned().unwrap_or_default();
-                        if !self.collecting
-                            && (s.3.borrowed(place.0, &live) || s.2.contains(&place.0))
-                        {
+                    let source = super::resource_places::place(self.ast, n);
+                    let targets = s.3.address(self.ast, n);
+                    let borrowed_param = source.as_ref().is_some_and(|p| {
+                        let vd = &self.ast.vardefs[p.0];
+                        vd.is_param
+                            && vd.ty.is_some_and(|t| {
+                                matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
+                            })
+                    });
+                    if moving && (borrowed_param || targets.unknown || targets.places.len() != 1) {
+                        if !self.collecting {
+                            let name = source
+                                .as_ref()
+                                .map_or("value", |p| self.ast.vardefs[p.0].name.as_str());
                             self.errors.push((
                                 self.ast.nodes[obj].line,
-                                format!(
-                                    "cannot move tracked value {} while borrowed",
-                                    self.ast.vardefs[place.0].name
-                                ),
+                                format!("cannot move tracked value {name} without ownership"),
                             ));
                         }
-                        s.4.insert(place);
+                    } else {
+                        for place in targets.places {
+                            if s.0.contains(&place.0)
+                                || s.4.iter().any(|p| {
+                                    p.0 == place.0
+                                        && (place.1.starts_with(&p.1)
+                                            || ((moving || !old) && p.1.starts_with(&place.1)))
+                                })
+                            {
+                                self.errors.push((
+                                    self.ast.nodes[obj].line,
+                                    format!(
+                                        "tracked value {} is used after it was moved",
+                                        self.ast.vardefs[place.0].name
+                                    ),
+                                ));
+                            }
+                            if moving {
+                                let live = self.live_after.get(&n).cloned().unwrap_or_default();
+                                if !self.collecting
+                                    && (s.3.borrowed_place(&place, &live) || s.2.contains(&place.0))
+                                {
+                                    self.errors.push((
+                                        self.ast.nodes[obj].line,
+                                        format!(
+                                            "cannot move tracked value {} while borrowed",
+                                            self.ast.vardefs[place.0].name
+                                        ),
+                                    ));
+                                }
+                                s.4.insert(place);
+                            }
+                        }
                     }
                 }
                 out
