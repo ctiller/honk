@@ -564,7 +564,14 @@ pub fn compile_c_programs(
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
     let mut h: u64 = 14695981039346656037u64;
-    for chunk in [tc.id.as_bytes(), runtime_version().as_bytes()] {
+    // Batch optimization is part of the executable's identity: cached
+    // native programs built with older flags must not be reused.
+    let batch_opt = if tc.style == "msvc" { "/O1" } else { "-Og" };
+    for chunk in [
+        tc.id.as_bytes(),
+        runtime_version().as_bytes(),
+        batch_opt.as_bytes(),
+    ] {
         for &b in chunk {
             h = (h ^ (b as u64)).wrapping_mul(1099511628211u64);
         }
@@ -653,7 +660,9 @@ fn build_batch(
         cmd.arg(rt_obj);
         cmd.args(["/link", "/INCREMENTAL:NO"]);
     } else {
-        cmd.args(CC_STRICT).arg("-O1");
+        // Native acceptance batches favor compile time while retaining
+        // strict C diagnostics and all program oracles.
+        cmd.args(CC_STRICT).arg("-Og");
         for u in &unit_paths {
             cmd.arg(u);
         }
