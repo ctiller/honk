@@ -3,6 +3,8 @@ namespace pr;
 import std;
 import core.core;
 import tc.tc_resource_data;
+import front.clone;
+import front.clone_walk;
 import .proof_state;
 
 fn hash(k: SpecBindingKey) -> u64 {
@@ -33,10 +35,157 @@ fn bridge_address(source: i64, spec_id: i64) -> i64 / { Pr } { return bridge_exp
 fn bridge_move(source: i64, spec_id: i64) -> i64 / { Pr } { return bridge_expr(source, spec_id).moved; }
 fn bridge_write(source: i64, spec_id: i64) -> i64 / { Pr } { return bridge_expr(source, spec_id).write; }
 fn bridge_callee(source: i64, spec_id: i64) -> i64 / { Pr } { return bridge_expr(source, spec_id).callee; }
+fn bridge_selected_call(nid: i64, spec_id: i64) -> i64 / { Pr, core::Core } {
+    if Pr::st().typed_expansion {
+        let ci = core::Core::nodes()[nid].call_info;
+        if ci >= 0 { return core::Core::callinfos()[ci].spec_; }
+    }
+    return if spec_id >= 0 { bridge_callee(nid, spec_id) } else { -1 };
+}
 fn bridge_inline_body(source: i64, spec_id: i64) -> i64 / { Pr } { return bridge_expr(source, spec_id).inline_body; }
 fn bridge_inline_params(source: i64, spec_id: i64) -> core::List / { Pr, core::Core } {
     let encoded = bridge_expr(source, spec_id).inline_params;
     return if encoded >= 0 { core::pair_list(encoded) } else { core::empty() };
+}
+fn bridge_expansions(source: i64, spec_id: i64) -> core::List / { Pr, core::Core } {
+    let encoded = bridge_expr(source, spec_id).expansion;
+    return if encoded >= 0 { core::pair_list(encoded) } else { core::empty() };
+}
+fn bridge_record_expansion(source: i64, spec_id: i64, block_id: i64) / { Pr, core::Core } {
+    if source < 0 || spec_id < 0 || block_id < 0 { return; }
+    let fact: SpecExprFact& = Pr::spec_exprs().get_or_insert(SpecExprKey { source: source, spec_id: spec_id }, SpecExprFact {});
+    let prior = if fact.expansion >= 0 { core::pair_list(fact.expansion) } else { core::empty() };
+    if !core::contains(prior, block_id) { fact.expansion = core::list_pair(core::push(prior, block_id)); }
+}
+fn bridge_record_nested_bodies(nid: i64, contexts: core::List) / { Pr, core::Core } {
+    match core::Core::nodes()[nid].kind {
+        ConstFor cf => {
+            let body = core::Core::constfors()[cf.v].body;
+            if body >= 0 {
+                Pr::expansion_bodies().insert(body, ExpansionBodyContext {
+                    source: clone::origin_of(body), contexts: contexts,
+                });
+            }
+        },
+        _ => {},
+    }
+    clone::children(nid) { child => bridge_record_nested_bodies(child, contexts); };
+}
+fn bridge_parent_expansion_context(parent: i64, ctx: i64) -> ExpansionBodyContext / { Pr, core::Core } {
+    let inherited = Pr::expansion_bodies().get(parent);
+    let source = if inherited { inherited.source } else { clone::origin_of(parent) };
+    let contexts = if inherited { inherited.contexts } else { core::empty() };
+    return ExpansionBodyContext { source: source, contexts: core::push(contexts, ctx) };
+}
+fn bridge_record_expansion_context(block_id: i64, parent: i64, ctx: i64) / { Pr, core::Core } {
+    let record = bridge_parent_expansion_context(parent, ctx);
+    Pr::expansion_bodies().insert(block_id, record);
+    bridge_record_nested_bodies(block_id, record.contexts);
+}
+fn bridge_expansion_ghost(stmt: i64) -> bool / { core::Core } {
+    match core::Core::nodes()[stmt].kind {
+        AssertStmt _ => { return true; },
+        ContractStmt _ => { return true; },
+        CalcStmt _ => { return true; },
+        RevealStmt _ => { return true; },
+        _ => { return false; },
+    }
+}
+// Reinsert erased proof statements between the checked runtime clones. Each
+// binder context is applied in expansion order, so ghost expressions see the
+// same constants as their corresponding typed iteration.
+fn bridge_clone_proof_node(nid: i64, contexts: core::List) -> i64 / { core::Core, clone::Cl } {
+    var result = nid;
+    for k in 0..core::len(contexts) { result = clone::clone_node(result, core::at(contexts, k)); }
+    return result;
+}
+fn bridge_has_deeper_context(nid: i64, contexts: core::List) -> bool / { Pr, core::Core } {
+    let own = Pr::expansion_bodies().get(nid);
+    if own { return core::len(own.contexts) > core::len(contexts); }
+    return false;
+}
+
+// A checked expansion clone retains only runtime nodes. Restore the proof
+// sidecars on those same nodes, with the iteration's static binders applied.
+fn bridge_expansion_metadata(nid: i64, contexts: core::List) / { Pr, core::Core, clone::Cl } {
+    if nid < 0 { return; }
+    // An inner const-for was finalized with its own binder chain before the
+    // enclosing block was finalized. Never overwrite it with the outer chain.
+    if bridge_has_deeper_context(nid, contexts) { return; }
+    let source = clone::origin_of(nid);
+    if source >= 0 && source < Pr::node_info().len {
+        let info = Pr::node_info()[source];
+        if info.by_node >= 0 {
+            let old = core::Core::pairs()[info.by_node];
+            let expr = bridge_clone_proof_node(old.a, contexts);
+            let by_block = bridge_clone_proof_node(old.b, contexts);
+            bridge_expansion_metadata(by_block, contexts);
+            core::Core::pairs().push(core::Pair {
+                a: expr,
+                b: by_block,
+            });
+            pr_ensure_node(nid);
+            Pr::node_info()[nid].by_node = core::Core::pairs().len - 1;
+        }
+        if info.cast_type >= 0 {
+            let old = core::Core::pairs()[info.cast_type];
+            core::Core::pairs().push(core::Pair { a: old.a, b: bridge_clone_proof_node(old.b, contexts) });
+            pr_ensure_node(nid);
+            Pr::node_info()[nid].cast_type = core::Core::pairs().len - 1;
+        }
+        if core::len(info.lit_inits) > 0 {
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(info.lit_inits) {
+                let old = core::Core::inits()[core::at(info.lit_inits, i)];
+                var copy = old;
+                copy.val = bridge_clone_proof_node(old.val, contexts);
+                core::Core::inits().push(copy);
+                core::Core::scratch().push(core::Core::inits().len - 1);
+            }
+            pr_ensure_node(nid);
+            Pr::node_info()[nid].lit_inits = core::close(mark);
+        }
+    }
+    match core::Core::nodes()[nid].kind {
+        Block _ => { bridge_merge_expansion_block(nid, contexts); },
+        _ => {},
+    }
+    clone::children(nid) { child => bridge_expansion_metadata(child, contexts); };
+}
+
+fn bridge_merge_expansion_block(block_id: i64, contexts: core::List) / { Pr, core::Core, clone::Cl } {
+    let source = clone::origin_of(block_id);
+    if source < 0 { return; }
+    var original = core::empty();
+    if source >= 0 && source < Pr::node_info().len { original = Pr::node_info()[source].block_stmts; }
+    if core::len(original) == 0 {
+        match core::Core::nodes()[source].kind { Block b => { original = b.stmts; }, _ => {}, }
+    }
+    var typed = core::empty();
+    match core::Core::nodes()[block_id].kind { Block b => { typed = b.stmts; }, _ => { return; }, }
+    let mark = core::Core::scratch().len;
+    var j = 0;
+    for i in 0..core::len(original) {
+        let stmt = core::at(original, i);
+        if j < core::len(typed) && clone::origin_of(core::at(typed, j)) == stmt {
+            core::Core::scratch().push(core::at(typed, j));
+            j++;
+        } else if bridge_expansion_ghost(stmt) {
+            let ghost = bridge_clone_proof_node(stmt, contexts);
+            bridge_expansion_metadata(ghost, contexts);
+            core::Core::scratch().push(ghost);
+        }
+    }
+    for k in j..core::len(typed) { core::Core::scratch().push(core::at(typed, k)); }
+    let merged = core::close(mark);
+    if core::len(merged) > 0 {
+        pr_ensure_node(block_id);
+        Pr::node_info()[block_id].block_stmts = merged;
+    }
+}
+fn bridge_finish_expansion_block(block_id: i64) / { Pr, core::Core, clone::Cl } {
+    let found = Pr::expansion_bodies().get(block_id);
+    if found { bridge_expansion_metadata(block_id, found.contexts); }
 }
 fn bridge_record_address(source: i64, spec_id: i64, targets: resource_data::Targets) / { Pr, core::Core } {
     if spec_id < 0 { return; }
