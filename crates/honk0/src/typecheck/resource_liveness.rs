@@ -145,6 +145,24 @@ impl<'a> Liveness<'a> {
         }
     }
 
+    // A known projection already names the borrowed subplace. Walking its base
+    // must not also turn a later sibling-field use into a whole-owner borrow.
+    fn projected_address(&mut self, n: NodeId, live: Live, targets: &Targets) -> Live {
+        match self.ast.nodes[n].kind {
+            NodeKind::Unary {
+                op: TType::BitAnd,
+                expr,
+            } => self.projected_address(expr, live, targets),
+            NodeKind::Ident { .. } => live,
+            NodeKind::Dot { obj, .. } => self.projected_address(obj, live, targets),
+            NodeKind::Index { obj, idx } => {
+                let before = self.eval(idx, live, targets);
+                self.projected_address(obj, before, targets)
+            }
+            _ => self.eval(n, live, targets),
+        }
+    }
+
     fn address(&mut self, n: NodeId, live: Live, targets: &Targets) -> Live {
         if let NodeKind::Unary {
             op: TType::BitAnd,
@@ -247,13 +265,23 @@ impl<'a> Liveness<'a> {
                 }
             }
             NodeKind::Dot { obj, .. } => {
-                live.extend(self.places(n));
-                self.address(obj, live, targets)
+                let places = self.places(n);
+                live.extend(places.iter().cloned());
+                if places.is_empty() {
+                    self.address(obj, live, targets)
+                } else {
+                    self.projected_address(obj, live, targets)
+                }
             }
             NodeKind::Index { obj, idx } => {
-                live.extend(self.places(n));
+                let places = self.places(n);
+                live.extend(places.iter().cloned());
                 let before = self.eval(idx, live, targets);
-                self.address(obj, before, targets)
+                if places.is_empty() {
+                    self.address(obj, before, targets)
+                } else {
+                    self.projected_address(obj, before, targets)
+                }
             }
             NodeKind::Return { vals, .. } => {
                 self.sequence(vals.into_iter(), targets.returns.clone(), targets)
