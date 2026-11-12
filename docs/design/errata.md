@@ -43,10 +43,9 @@ its entry, and its review checks the fix.
   `variant_literal_slice_return` pass in `honki` only through these.
 * `honki` reads `assert(c)` as the proof statement; §12 and §9.3 still make
   it a run-time check.
-* Targets §5.1's outcomes lack `honki`'s "requires violated" and
-  "undecided"; `honki/run/call.honk`'s header contradicts its behavior.
-* testing.md: `honki` judges four proof-phase cases without a witness, and
-  rulings `honki/` cites (HQ2a–HQ10a) are not in the specification.
+* `honki/run/call.honk`'s header says an unverified callee's false
+  `requires` performs `Check::contract`; the run ends with requires
+  violated (targets §5.2).
 * Baselines: `honki.txt` lists `nested_array_{clear,scope}_reject` as
   incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
   passes outside `lag`.
@@ -57,6 +56,26 @@ its entry, and its review checks the fix.
 * Language §7.1, §11.1: the namespace of a built-in type is undefined for
   method calls, and a global-namespace type's is not looked up first;
   `tests/syntax/global_function_names.honk` lost its `xs.last()` line.
+
+* `honki` does not track loop or measure instances (targets §5.2), and its
+  suite ignores `instance`; any value passes.
+* `honki` records a cast's refinement at the operand, not at `as` as targets
+  §5.2's table says (`refinement_cast_reject`, 12:13 for 12:15).
+* `honki` evaluates spec and ghost integer arithmetic with overflow checks,
+  not mathematically as targets §5.1 says.
+* Language §9.3 makes a `Check`'s report text non-contract, yet about 110
+  exit-70 cases pin it in `stderr` (e.g. `tests/codegen/index_type_abort.honk`).
+
+* Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
+  §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
+* Targets §5.2: "such a `requires` needs a written proof" has no ground in
+  proofs §4.1, which lists every evidence; whether `sorry` in `by` counts is open.
+* `honki` checks a function's `decreases` only under `verified(total)` and in
+  proofs, even with `runtime_check()` evidence (language §7.8).
+* `honki/driver/suite.honk` still passes a proof-phase case on a static
+  evidence rejection without a witness (testing.md); no case reaches it.
+* `honki/run/state.honk` says requires violated is for verified callees; and
+  `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
 
 ## Cases
 
@@ -79,8 +98,5 @@ its entry, and its review checks the fix.
   language §4.2 now forbids.
 * `tests/proofs/refinement_and_tracked.honk:45` calls `consume` without
   evidence for its `requires` (proofs §4.1).
-* `tests/proofs/runtime_check_proven_reject.honk`: the call's `requires` is
-  also unprovable, so a compiler may first report it (15:24). Fix: give
-  `caller` `requires n > 0;`.
 * `tests/coverage/cgn_program_stack_no_params.honk:21` quotes §11.3's removed
   "the budget is 8 MiB".
