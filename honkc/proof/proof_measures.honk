@@ -1,0 +1,158 @@
+// A function's `decreases D` clause: every call that re-enters its recursive
+// cycle must reach a smaller natural measure. A function that cannot re-enter
+// its cycle has no such call, so its clause holds vacuously.
+namespace pr;
+import core.core;
+import core.list;
+import front.clone_walk;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_vc;
+import .proof_lemmas;
+
+// Whether `nid` (an original body or `by` block of a function in namespace
+// `ns`) names a call that may lead back to `target`.
+fn source_calls_reach(nid: i64, ns: i64, target: i64, seen: i64[>..]&) -> bool / { Pr, core::Core } {
+    if nid < 0 { return false; }
+    if nid < Pr::node_info().len && Pr::node_info()[nid].by_node >= 0 {
+        if source_calls_reach(core::Core::pairs()[Pr::node_info()[nid].by_node].b, ns, target, seen) { return true; }
+    }
+    match core::Core::nodes()[nid].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let callee = find_fn_with_body(if id.ns != 0 { id.ns } else { ns }, id.name);
+                    if callee == target { return true; }
+                    if callee >= 0 && seen[callee] == 0 {
+                        seen[callee] = 1;
+                        if fn_source_reaches(callee, target, seen) { return true; }
+                    }
+                },
+                _ => {},
+            }
+        },
+        Block b => {
+            let stmts = orig_block_stmts(nid);
+            for i in 0..core::len(stmts) {
+                if source_calls_reach(core::at(stmts, i), ns, target, seen) { return true; }
+            }
+            return source_calls_reach(orig_block_tail(nid), ns, target, seen);
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::children(nid) { c => if !found && source_calls_reach(c, ns, target, seen) { found = true; } };
+    return found;
+}
+
+fn fn_source_reaches(fid: i64, target: i64, seen: i64[>..]&) -> bool / { Pr, core::Core } {
+    let ns = core::Core::functions()[fid].ns;
+    return source_calls_reach(orig_fn_body(fid), ns, target, seen)
+        || source_calls_reach(orig_fn_by(fid), ns, target, seen);
+}
+
+// Whether `fid` may re-enter its own cycle: the typechecker's recursive
+// cycles (language §7.8), or, for erased `spec fn`s and proofs, its source calls.
+fn fn_may_recurse(fid: i64) -> bool / { Pr, core::Core } {
+    if core::Core::functions()[fid].is_rec { return true; }
+    var seen: i64[>..] = [];
+    seen.resize(core::Core::functions().len, 0);
+    seen[fid] = 1;
+    return fn_source_reaches(fid, fid, seen);
+}
+
+fn cycle_head_of(spec: i64) -> i64 / { core::Core } {
+    var s = spec;
+    while core::spec_at(s).cycle_link >= 0 { s = core::spec_at(s).cycle_link; }
+    return s;
+}
+
+// Whether a call from the function being checked to `callee` (its typed
+// specialization `callee_spec`, or -1) may re-enter the caller's cycle.
+fn call_reenters(caller: i64, callee: i64, callee_spec: i64) -> bool / { Pr, core::Core } {
+    if callee == caller { return true; }
+    let caller_spec = Pr::st().cur_spec;
+    if callee_spec >= 0 && caller_spec >= 0 {
+        return core::spec_at(callee_spec).in_cycle && core::spec_at(caller_spec).in_cycle
+            && cycle_head_of(callee_spec) == cycle_head_of(caller_spec);
+    }
+    if core::Core::functions()[callee].is_rec && core::Core::functions()[caller].is_rec { return true; }
+    var seen: i64[>..] = [];
+    seen.resize(core::Core::functions().len, 0);
+    seen[callee] = 1;
+    return fn_source_reaches(callee, caller, seen);
+}
+
+// A call to `callee` with argument snapshots `snaps`, in the body of the
+// function being checked: if it may re-enter that function's cycle, the
+// callee's measure there must be a natural below the caller's at entry.
+fn check_call_measure(callee: i64, callee_spec: i64, snaps: CallSnapshots) / { Pr, core::Core } {
+    let caller = Pr::st().cur_fn;
+    if caller < 0 || callee < 0 || Pr::st().call_depth > 0 || caller >= Pr::fn_info().len { return; }
+    let entry = Pr::fn_info()[caller].entry_measure;
+    if entry < 0 || !call_reenters(caller, callee, callee_spec) { return; }
+    Pr::fn_info()[caller].measure_calls++;
+    let measure = lemma_measure(callee);
+    let params = core::Core::functions()[callee].params;
+    if measure < 0 || core::len(params) != core::len(snaps.lins) {
+        Pr::fn_info()[caller].measure_failed = true;
+        return;
+    }
+    // The callee's parameters, bound to the scalar argument values only.
+    let vmark = Pr::vars().len;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        let lin = core::at(snaps.lins, i);
+        Pr::vars().push(EnvVar { name: p.name, vdef: -1, lin: lin, prop: core::at(snaps.props, i),
+            st_id: -1, len_lin: core::at(snaps.lens, i), entry_lin: lin });
+    }
+    let next = eval_lin(measure);
+    Pr::trim_vars(vmark);
+    let goal = prop_and(prop_rel(REL_GE, entry, lin_const(0)),
+        prop_and(prop_rel(REL_GE, next, lin_const(0)), prop_rel(REL_LT, next, entry)));
+    if !omega_prove(Pr::hyps()[..], goal) { Pr::fn_info()[caller].measure_failed = true; }
+}
+
+// Starts checking `fid`'s `decreases D` clause from D's value at entry.
+fn begin_fn_measure(fid: i64, expr: i64) / { Pr, core::Core } {
+    pr_ensure_fn(fid);
+    Pr::fn_info()[fid].entry_measure = eval_lin(expr);
+    Pr::fn_info()[fid].measure_failed = false;
+    Pr::fn_info()[fid].measure_calls = 0;
+}
+
+// Termination is demanded of proofs and `verified(total)` functions
+// (language §7.8, proofs §4.1).
+fn fn_demands_termination(fid: i64) -> bool / { core::Core } {
+    if fid < 0 { return false; }
+    let sf = core::Core::functions()[fid];
+    if sf.is_proof { return true; }
+    for i in 0..core::len(sf.verified_props) {
+        if core::at(sf.verified_props, i) == core::intern("total") { return true; }
+    }
+    return false;
+}
+
+// An unproven `decreases` obligation where termination is demanded is an
+// error (`add_ob` reports it under `verified(proven)`).
+fn report_unproven_measure(fid: i64, line: core::Line, estr: i64) / { Pr, core::Core } {
+    if Pr::st().admit || Pr::st().in_proven || !fn_demands_termination(fid) { return; }
+    report_failed_expr(line, line, "failed to prove decreases: ", estr);
+}
+
+// Records the clause's obligation once the body has been checked.
+fn finish_fn_measure(fid: i64, line: core::Line, expr: i64) / { Pr, core::Core } {
+    let info = Pr::fn_info()[fid];
+    let recursive = fn_may_recurse(fid);
+    let ok = !info.measure_failed && (!recursive || info.measure_calls > 0);
+    let estr = fmt_expr(expr);
+    add_ob(line, "decreases", if ok { TIER_PROVEN } else { TIER_UNVERIFIED }, 0, estr,
+        if ok { prop_bool(true) } else { -1 }, core::empty());
+    Pr::fn_info()[fid].entry_measure = -1;
+    // A failed recursive proof application already reported its own error.
+    if !ok && !(core::Core::functions()[fid].is_proof && info.measure_failed) {
+        report_unproven_measure(fid, line, estr);
+    }
+}
