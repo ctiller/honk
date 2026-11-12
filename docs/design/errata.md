@@ -59,8 +59,6 @@ its entry, and its review checks the fix.
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
-  §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
 * Targets §5.2: "such a `requires` needs a written proof" has no ground in
   proofs §4.1, which lists every evidence; whether `sorry` in `by` counts is open.
 * `honki` checks a function's `decreases` only under `verified(total)` and in

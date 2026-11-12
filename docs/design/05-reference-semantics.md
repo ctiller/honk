@@ -48,8 +48,10 @@ changing one or both.
   (proofs §4.5), from which `Fuzz` draws are taken, and its **stack
   parameters**, those of the target being built (§5.3). A call into a
   recursive cycle past the budget is `Check::stack`, as language §10.4 says.
-  Floating-point operations follow IEEE 754; integer arithmetic in spec and
-  ghost code is mathematical, neither wrapping nor performing a `Check`.
+  Floating-point operations follow IEEE 754. Executable integer arithmetic
+  is at operand width (language §6.2); spec code's is on `int`, exact,
+  neither wrapping nor performing a `Check`, and its `real` arithmetic is
+  exact on rationals (proofs §4.6).
 * Each **target** declares its stack budgets, for a program and for a worker,
   and its frame constant, of 0 to 64 bytes (language §10.4). The host C
   target declares 8 MiB for a program and 8 MiB for a worker. SPIR-V
@@ -61,10 +63,8 @@ changing one or both.
   counter, into Lean state-passing functions (proofs §4.3). The library is
   written in what `honkic` accepts.
 
-Design debt: the host C target's frame constant is not yet declared. The
-ghost integer type of spec arithmetic (whether `nat` comes with it, and how
-machine integers promote to it) is not yet designed. How the tape reaches a
-program's own `extern fn` (language §7.10), and how its specified behavior
+Design debt: the host C target's frame constant is not yet declared. How
+the tape reaches a program's own `extern fn` (language §7.10), and how its specified behavior
 reacts to it, is not yet designed; a run calling one is outside `honki`
 until it is. Whether implementations
 may choose among several permitted float results, as SPIR-V allows, with

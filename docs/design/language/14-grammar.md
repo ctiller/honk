@@ -67,7 +67,7 @@ type := right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
 right := "const" | "append" | "excl"     ("append" and "excl" qualify the first "&" postfix; T? counts as T&?)
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
-  | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
+  | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "int" | "nat" | "real"
   | "fn" ("(" types? ")" ("->" (type | "(" types ")"))? ("/" "{" rowlist? "}")?)?
 types := type ("," type)*
 tyargs := "<" type ("," type)* ","? ">"

@@ -81,6 +81,8 @@ before code emission):
   subtype of `T` carrying predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a`
   (`0 <= it && it <= a.len`).
+* **Spec types**: spec code's `int`, `nat`, and `real`, and its exact
+  arithmetic, are in §4.6.
 * **Linear `tracked` types**:
   `tracked struct` and `tracked enum` declare move-only values (exec or
   ghost). One may end its scope unmoved only where its type's (for an enum
