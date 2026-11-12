@@ -1,0 +1,397 @@
+// The distance queries of bce_domain.honk made cheap: a memo of whole
+// queries, and the difference graph of a flow's facts kept between queries
+// so that a query adds only its own bases and their bound edges.
+//
+// honk0 builds the graph from scratch each time (bce_domain.honk
+// dists_from_graph). Its node order differs from the one here, which does
+// not change the distances when the graph has at most BF_MAX nodes (its
+// hash then finds every node) and Bellman-Ford converges with no distance
+// at the -CCAP floor (no negative cycle is reachable). Any other query
+// falls back to dists_from_graph.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import core.core_ast_ints;
+import core.core_ast_types;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain;
+
+// ---- the distance memo ----
+//
+// A distance query depends on the flow's facts, on its variable generations
+// and stated bounds (only when some place is rebound, see le_len_holds), and
+// on per-walk tables (ge0, le_len, rebound, index places, tmp bounds) that
+// change only between walks; dm_reset runs whenever those may change. Fact
+// lists are immutable runs of the shared id pool, so a list's (first, n)
+// names its contents.
+
+let DM_SLOTS: i64 = 1 << 14;
+
+fn dm_reset() {
+    bce::Bc::st().dm_gen += 1;
+    bce::Bc::st().dm_count = 0;
+    bce::Bc::trim_dm_pool(0);
+}
+
+fn dm_push_base(b: Base) {
+    bce::Bc::dm_pool().push(kind_num(b.kind));
+    bce::Bc::dm_pool().push(b.id);
+    bce::Bc::dm_pool().push(b.g);
+}
+
+fn dm_hash(k0: i64, k1: i64) -> i64 {
+    let m: u64 = 0x9E3779B97F4A7C15;
+    var h: u64 = 0xCBF29CE484222325;
+    for i in k0..k1 { h = (h ^ (bce::Bc::dm_pool()[i] as! u64)) * m; }
+    return (h >> 1) as! i64;
+}
+
+// dists_from_mode(l, to, mode): mode 0 = forward, 1 = reverse, 2 = both
+// (forward then reverse); the results are pushed on Bc::scratch().
+fn dists_from_mode(l: Base, to: const Base[:], mode: i64) {
+    if bce::Bc::dm_tab().len == 0 {
+        for i in 0..DM_SLOTS { bce::Bc::dm_tab().push(DmEntry { gen: -1, h: 0, key: 0, klen: 0, res: 0 }); }
+    }
+    if bce::Bc::st().dm_count * 2 >= DM_SLOTS { dm_reset(); }
+    let gen = bce::Bc::st().dm_gen;
+    let fl = bce::Bc::st().flow;
+    let k0 = bce::Bc::dm_pool().len;
+    bce::Bc::dm_pool().push(mode);
+    bce::Bc::dm_pool().push(if core::len(fl.facts) > 0 { fl.facts.first } else { 0 });
+    bce::Bc::dm_pool().push(core::len(fl.facts));
+    if om_len(OM_REBOUND) > 0 {
+        bce::Bc::dm_pool().push(fl.vgen.gens.first);
+        bce::Bc::dm_pool().push(core::len(fl.vgen.gens));
+        bce::Bc::dm_pool().push(fl.vgen.updates.first);
+        bce::Bc::dm_pool().push(core::len(fl.vgen.updates));
+        bce::Bc::dm_pool().push(fl.le_stated.first);
+        bce::Bc::dm_pool().push(core::len(fl.le_stated));
+    }
+    dm_push_base(l);
+    for k in 0..to.len { dm_push_base(to[k]); }
+    let k1 = bce::Bc::dm_pool().len;
+    let klen = k1 - k0;
+    let h = dm_hash(k0, k1);
+    let mask = DM_SLOTS - 1;
+    var slot = h & mask;
+    while bce::Bc::dm_tab()[slot].gen == gen {
+        let e = bce::Bc::dm_tab()[slot];
+        if e.h == h && e.klen == klen {
+            var same = true;
+            for i in 0..klen {
+                if bce::Bc::dm_pool()[e.key + i] != bce::Bc::dm_pool()[k0 + i] { same = false; break; }
+            }
+            if same {
+                bce::Bc::trim_dm_pool(k0);
+                let n_out = if mode == 2 { to.len * 2 } else { to.len };
+                for i in 0..n_out { bce::Bc::scratch().push(bce::Bc::dm_pool()[e.res + i]); }
+                return;
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    let out_mark = bce::Bc::scratch().len;
+    dists_reusing(l, to, mode);
+    let res = bce::Bc::dm_pool().len;
+    for i in out_mark..bce::Bc::scratch().len { bce::Bc::dm_pool().push(bce::Bc::scratch()[i]); }
+    bce::Bc::dm_tab()[slot] = DmEntry { gen: gen, h: h, key: k0, klen: klen, res: res };
+    bce::Bc::st().dm_count += 1;
+}
+
+
+// ---- the facts' graph ----
+
+let BG_SLOTS: i64 = 256;
+let BF_MAX: i64 = 128;
+
+fn bg_slot(b: Base) -> i64 {
+    return (((bf_base_key(b) as! u64) * 0x9E3779B97F4A7C15) >> 56) as! i64;
+}
+
+// The index of b among the facts' graph's nodes, -1 for none.
+fn bg_find(b: Base) -> i64 {
+    var slot = bg_slot(b);
+    while true {
+        let p = bce::Bc::bg_hash()[slot];
+        if p < 0 { return -1; }
+        if base_eq(bce::Bc::bg_nodes()[p], b) { return p; }
+        slot = (slot + 1) & (BG_SLOTS - 1);
+    }
+    return -1;
+}
+
+// Adds b to the facts' graph unless it is there; past BF_MAX nodes the
+// graph is too big and only bg_big is set.
+fn bg_add(b: Base) {
+    if bce::Bc::st().bg_big { return; }
+    var slot = bg_slot(b);
+    while true {
+        let p = bce::Bc::bg_hash()[slot];
+        if p < 0 { break; }
+        if base_eq(bce::Bc::bg_nodes()[p], b) { return; }
+        slot = (slot + 1) & (BG_SLOTS - 1);
+    }
+    if bce::Bc::bg_nodes().len >= BF_MAX {
+        bce::Bc::st().bg_big = true;
+        return;
+    }
+    bce::Bc::bg_hash()[slot] = bce::Bc::bg_nodes().len;
+    bce::Bc::bg_nodes().push(b);
+}
+
+// The index of b in the query's graph: the facts' graph's nodes, then the
+// query's own (Bc::bf_nodes()); -1 for none.
+fn dg_find(b: Base) -> i64 {
+    let i = bg_find(b);
+    if i >= 0 { return i; }
+    for k in 0..bce::Bc::bf_nodes().len {
+        if base_eq(bce::Bc::bf_nodes()[k], b) { return bce::Bc::bg_nodes().len + k; }
+    }
+    return -1;
+}
+
+fn dg_add(b: Base) {
+    if dg_find(b) < 0 { bce::Bc::bf_nodes().push(b); }
+}
+
+// The bases a node brings along: the length its index type bounds, and
+// the lengths its le_len entries bound.
+fn closure_of(b: Base, base: bool) {
+    let pid, slack0 = index_bound_of(b);
+    if pid >= 0 { if base { bg_add(len_base(pid)); } else { dg_add(len_base(pid)); } }
+    if b.kind == BaseKind.Var {
+        let v = bce::Bc::var_of()[b.id];
+        let le = map_list_get(OM_LE_LEN, v);
+        for k in 0..core::len(le) {
+            let p = pair_a(core::at(le, k));
+            if le_len_holds(b, v, p) {
+                if base { bg_add(len_base(p)); } else { dg_add(len_base(p)); }
+            }
+        }
+    }
+}
+
+fn dg_edge(base: bool, a: i64, b: i64, w: i64) {
+    if base { bce::Bc::bg_edges().push(Edge { a: a, b: b, w: w }); } else { bce::Bc::bf_edges().push(Edge { a: a, b: b, w: w }); }
+}
+
+// Node ni's own edges (dists_from_graph's per-node loop).
+fn node_edges(ni: i64, b: Base, base: bool) {
+    let pid, slack = index_bound_of(b);
+    let vi0 = if pid >= 0 { dg_find(len_base(pid)) } else { -1 };
+    if vi0 >= 0 { dg_edge(base, ni, vi0, slack); }
+    match b.kind {
+        Len => {
+            let c = bce::Bc::places()[b.id].cap;
+            let hi = if c >= 0 && c < LEN_MAX { c } else { LEN_MAX };
+            dg_edge(base, 0, ni, 0);
+            dg_edge(base, ni, 0, hi);
+        },
+        Tmp => {
+            if tmp_ival_has(b.id) {
+                let lo, hi = tmp_ival_get(b.id);
+                dg_edge(base, 0, ni, ssub(0, lo));
+                dg_edge(base, ni, 0, hi);
+            }
+        },
+        Var => {
+            let v = bce::Bc::var_of()[b.id];
+            let vty = core::Core::vardefs()[v].ty;
+            if vty >= 0 {
+                let s, isint = prim_int(vty);
+                if isint && core::int_bits(s) < 64 {
+                    let lo, hi = core::int_range(s);
+                    dg_edge(base, 0, ni, -lo);
+                    dg_edge(base, ni, 0, hi);
+                }
+            }
+            if vty >= 0 && (ge0(v) || core::type_is_index_t(core::Core::types()[vty])) { dg_edge(base, 0, ni, 0); }
+            let le = map_list_get(OM_LE_LEN, v);
+            for k in 0..core::len(le) {
+                let p = pair_a(core::at(le, k));
+                let c = pair_b(core::at(le, k));
+                let vi = dg_find(len_base(p));
+                if vi >= 0 && le_len_holds(b, v, p) { dg_edge(base, ni, vi, c); }
+            }
+        },
+        _ => {},
+    }
+}
+
+// The facts' graph's key: the memo generation, the facts, and (when some
+// place is rebound) the flow's variable generations and stated bounds.
+fn bg_key_push(out: i64[>..]&) {
+    let fl = bce::Bc::st().flow;
+    out.push(bce::Bc::st().dm_gen);
+    out.push(if core::len(fl.facts) > 0 { fl.facts.first } else { 0 });
+    out.push(core::len(fl.facts));
+    if om_len(OM_REBOUND) > 0 {
+        out.push(fl.vgen.gens.first);
+        out.push(core::len(fl.vgen.gens));
+        out.push(fl.vgen.updates.first);
+        out.push(core::len(fl.vgen.updates));
+        out.push(fl.le_stated.first);
+        out.push(core::len(fl.le_stated));
+    }
+}
+
+// Makes the facts' graph the current flow's (bce::Bc::bf_nodes() is empty).
+// A fact list that extends the graph's own (the same run of the id pool,
+// longer) only adds its new facts: the nodes there keep their edges.
+fn bg_ensure() {
+    var key: i64[>..] = [];
+    bg_key_push(key);
+    var same = key.len == bce::Bc::bg_key().len;
+    var grow_from = -1;
+    if same {
+        for i in 0..key.len {
+            let was = bce::Bc::bg_key()[i];
+            if key[i] != was {
+                if i == 2 && key[2] > was && was > 0 && key[1] == bce::Bc::bg_key()[1] {
+                    grow_from = was;
+                } else {
+                    same = false;
+                    break;
+                }
+            }
+        }
+    }
+    if same && grow_from < 0 { return; }
+    bce::Bc::trim_bg_key(0);
+    for i in 0..key.len { bce::Bc::bg_key().push(key[i]); }
+    let facts = bce::Bc::st().flow.facts;
+    if same {
+        if bce::Bc::st().bg_big { return; }
+        bg_add_facts(facts, grow_from);
+        return;
+    }
+    bce::Bc::trim_bg_nodes(0);
+    bce::Bc::trim_bg_edges(0);
+    if bce::Bc::bg_hash().len == 0 {
+        for i in 0..BG_SLOTS { bce::Bc::bg_hash().push(-1); }
+    } else {
+        for i in 0..BG_SLOTS { bce::Bc::bg_hash()[i] = -1; }
+    }
+    bce::Bc::st().bg_big = false;
+    bg_add(z());
+    bg_add_facts(facts, 0);
+}
+
+// Adds the facts from index k0 on, their bases, what those bring along,
+// and the new nodes' edges.
+fn bg_add_facts(facts: core::List, k0: i64) {
+    let n0 = bce::Bc::bg_nodes().len;
+    let nf = core::len(facts);
+    for k in k0..nf {
+        let f = fact_at(facts, k);
+        bg_add(f.l);
+        bg_add(f.r);
+    }
+    var i = n0;
+    while i < bce::Bc::bg_nodes().len {
+        closure_of(bce::Bc::bg_nodes()[i], true);
+        i++;
+    }
+    if bce::Bc::st().bg_big { return; }
+    for k in k0..nf {
+        let f = fact_at(facts, k);
+        bce::Bc::bg_edges().push(Edge { a: bg_find(f.l), b: bg_find(f.r), w: f.c });
+    }
+    for ni in n0..bce::Bc::bg_nodes().len { node_edges(ni, bce::Bc::bg_nodes()[ni], true); }
+}
+
+// Bellman-Ford over the facts' graph's edges and the query's from lp,
+// backwards when rev; the distances to `to` go to Bc::scratch()[at..].
+// False when it did not settle above the -CCAP floor.
+fn dg_sssp(lp: i64, nn: i64, rev: bool, to: const Base[:], at: i64) -> bool {
+    bce::Bc::trim_bf_d(0);
+    for k in 0..nn { bce::Bc::bf_d().push(INF); }
+    bce::Bc::bf_d()[lp] = 0;
+    let neb = bce::Bc::bg_edges().len;
+    let ne = neb + bce::Bc::bf_edges().len;
+    var prev_mask: u64 = if lp < 62 { (1 as! u64) << (lp as! u64) } else { 0 };
+    var prev_high = lp >= 62;
+    var settled = false;
+    for round in 0..nn {
+        var next_mask: u64 = 0;
+        var next_high = false;
+        var ch = false;
+        for k in 0..ne {
+            let e = if k < neb { bce::Bc::bg_edges()[k] } else { bce::Bc::bf_edges()[k - neb] };
+            let u = if rev { e.b } else { e.a };
+            if u < 62 {
+                if (prev_mask & ((1 as! u64) << (u as! u64))) == 0 { continue; }
+            } else {
+                if !prev_high { continue; }
+            }
+            let du = bce::Bc::bf_d()[u];
+            if du != INF {
+                let nd = sadd(du, e.w);
+                let v = if rev { e.a } else { e.b };
+                if nd < bce::Bc::bf_d()[v] {
+                    if nd <= -CCAP { return false; }
+                    bce::Bc::bf_d()[v] = nd;
+                    ch = true;
+                    if v < 62 {
+                        next_mask = next_mask | ((1 as! u64) << (v as! u64));
+                    } else {
+                        next_high = true;
+                    }
+                }
+            }
+        }
+        if !ch { settled = true; break; }
+        prev_mask = next_mask;
+        prev_high = next_high;
+    }
+    if !settled { return false; }
+    for k in 0..to.len {
+        let x = dg_find(to[k]);
+        bce::Bc::scratch()[at + k] = if x >= 0 { bce::Bc::bf_d()[x] } else { INF };
+    }
+    return true;
+}
+
+// dists_from_graph's results, from the facts' graph plus the query's bases.
+fn dists_reusing(l: Base, to: const Base[:], mode: i64) {
+    let out_mark = bce::Bc::scratch().len;
+    let n_out = if mode == 2 { to.len * 2 } else { to.len };
+    bce::Bc::trim_bf_nodes(0);
+    bce::Bc::trim_bf_edges(0);
+    bg_ensure();
+    if bce::Bc::st().bg_big {
+        dists_from_graph(l, to, mode);
+        return;
+    }
+    dg_add(l);
+    for k in 0..to.len { dg_add(to[k]); }
+    var i = 0;
+    while i < bce::Bc::bf_nodes().len {
+        closure_of(bce::Bc::bf_nodes()[i], false);
+        i++;
+    }
+    let nb = bce::Bc::bg_nodes().len;
+    let nn = nb + bce::Bc::bf_nodes().len;
+    if nn > BF_MAX {
+        dists_from_graph(l, to, mode);
+        return;
+    }
+    for k in 0..bce::Bc::bf_nodes().len { node_edges(nb + k, bce::Bc::bf_nodes()[k], false); }
+    for k in 0..n_out { bce::Bc::scratch().push(INF); }
+    let lp = dg_find(l);
+    var ok = true;
+    if mode == 0 || mode == 2 { ok = dg_sssp(lp, nn, false, to, out_mark); }
+    if ok && (mode == 1 || mode == 2) {
+        ok = dg_sssp(lp, nn, true, to, if mode == 2 { out_mark + to.len } else { out_mark });
+    }
+    if !ok {
+        bce::Bc::trim_scratch(out_mark);
+        dists_from_graph(l, to, mode);
+    }
+}
