@@ -1,0 +1,291 @@
+// Capabilities and handlers (effects §3.1, §3.3): capability declarations,
+// the prelude's Check and Abort, named handlers, calls `Cap::m(args)`, and
+// `with` regions whose handler is inline or named, with their control
+// bodies (resume, unwind, return … from). A handler member's parameters
+// and locals are slots of the frame it runs in: the enclosing function's
+// for an inline handler, the handler's own for a named one. Rows are not
+// judged yet. Instances (§3.7), generic capabilities and `become` are
+// not built.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .call;
+
+// The prelude's capabilities, numbered before any declared one.
+let CAP_CHECK: i64 = 0;
+let CAP_ABORT: i64 = 1;
+
+// The platform capabilities (effects §3.5), which honki does not define
+// yet (slice 9).
+fn platform_cap(nm: const u8[:]) -> bool {
+    return nm == "Stdio" || nm == "Fs" || nm == "Env" || nm == "Process" || nm == "Clock" || nm == "Random"
+        || nm == "Os" || nm == "Foreign" || nm == "Thread" || nm == "Fuzz";
+}
+
+fn find_cap(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> i64 {
+    let nm = name_text(a, src, t);
+    if nm == "Check" { return CAP_CHECK; }
+    if nm == "Abort" { return CAP_ABORT; }
+    for i in 2..g.caps.len { if same_name(a, src, g.caps[i].name, t) { return i; } }
+    return -1;
+}
+
+fn find_member(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, t: i64) -> i64 {
+    let nm = name_text(a, src, t);
+    let ci = g.caps[c];
+    for k in 0..ci.n {
+        let m = g.mems[ci.first + k];
+        if m.name >= 0 && name_text(a, src, m.name) == nm { return ci.first + k; }
+        if m.name < 0 && builtin_member(m.pfirst) == nm { return ci.first + k; }
+    }
+    return -1;
+}
+
+// The prelude's members, by their code (a builtin member's pfirst is
+// -1 - code): Abort's abort, then Check's.
+fn builtin_member(code: i64) -> const u8[:] {
+    let c = -1 - code;
+    if c == 0 { return "abort"; }
+    if c == 1 { return "index"; }
+    if c == 2 { return "range"; }
+    if c == 3 { return "capacity"; }
+    if c == 4 { return "overflow"; }
+    if c == 5 { return "divide"; }
+    if c == 6 { return "convert"; }
+    if c == 7 { return "stack"; }
+    if c == 8 { return "contract"; }
+    return "";
+}
+
+// Collects the prelude's capabilities and the declared ones and handlers.
+fn collect_effects(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    g.caps.push(CapInfo { decl: -1, name: -1, first: g.mems.len, n: 8 });
+    for c in 1..9 { g.mems.push(MemInfo { decl: -1, name: -1, effect: true, pfirst: -1 - c, pn: 0, ret: g.t_never }); }
+    g.caps.push(CapInfo { decl: -1, name: -1, first: g.mems.len, n: 1 });
+    g.mems.push(MemInfo { decl: -1, name: -1, effect: true, pfirst: -1, pn: 0, ret: g.t_never });
+    for i in 0..a.decls.len {
+        let d = a.decls[i];
+        match d.d {
+            Capability c => {
+                if c.generics.n > 0 || c.name.parts != 1 { unsupported(g, d.pos, "a generic or qualified capability"); return; }
+                let first = g.mems.len;
+                for k in 0..c.members.n {
+                    let md = hast::at(a, c.members, k);
+                    match a.decls[md].d {
+                        Fn m => {
+                            if m.f.generics.n > 0 || m.f.rets.n > 1 { unsupported(g, a.decls[md].pos, "a generic member or several results"); return; }
+                            if m.f.body >= 0 { unsupported(g, a.decls[md].pos, "a capability member's default body (effects §3.6)"); return; }
+                            let pf = g.pinfo.len;
+                            for j in 0..m.f.params.n {
+                                let p = a.params[hast::at(a, m.f.params, j)];
+                                g.pinfo.push(PInfo { name: p.name, ty: resolve(g, a, src, p.ty), offset: 0, pred: -1, pos: p.pos });
+                            }
+                            let ret = if m.f.rets.n == 1 { resolve(g, a, src, hast::at(a, m.f.rets, 0)) } else { g.t_unit };
+                            g.mems.push(MemInfo { decl: md, name: m.f.name.tok, effect: m.f.kind == hast::FnKind.Effect, pfirst: pf, pn: m.f.params.n, ret: ret });
+                        },
+                        _ => {},
+                    }
+                }
+                g.caps.push(CapInfo { decl: i, name: c.name.tok, first: first, n: g.mems.len - first });
+            },
+            CapGroup _ => { unsupported(g, d.pos, "a capability group"); return; },
+            _ => {},
+        }
+    }
+    for i in 0..a.decls.len {
+        let d = a.decls[i];
+        match d.d {
+            Handler h => {
+                if h.generics.n > 0 || h.tyargs.n > 0 { unsupported(g, d.pos, "a generic handler"); return; }
+                let c = find_cap(g, a, src, h.cap.tok);
+                if c < 0 { unknown(g, a, src, d.pos, "unknown capability: ", h.cap.tok); return; }
+                g.hans.push(HanInfo { decl: i, name: h.name.tok, cap: c, frame: 0 });
+            },
+            _ => {},
+        }
+    }
+}
+
+// Checks one handler member's body against member m: its parameters bound
+// to fresh frame slots, its body a control body (effect) or a function body.
+fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64, region: i64, with_node: i64) {
+    match a.decls[md].d {
+        Fn f => {
+            let mi = g.mems[m];
+            let mark = g.scopes.len;
+            let n = if mi.pfirst >= 0 { mi.pn } else { f.f.params.n };
+            g.md_slot[md] = g.frame;
+            if f.f.params.n != n { error(g, a.decls[md].pos, "a handler member's parameters differ from its capability's"); return; }
+            for j in 0..n {
+                let p = a.params[hast::at(a, f.f.params, j)];
+                let t = if mi.pfirst >= 0 { g.pinfo[mi.pfirst + j].ty } else { builtin_param(g, mi.pfirst, j) };
+                bind(g, p.name, t, true, false);
+            }
+            let saved_res = g.ctl_resume;
+            let saved_reg = g.ctl_region;
+            let saved_with = g.ctl_with;
+            let saved_loops = g.loops;
+            g.ctl_resume = if mi.effect { mi.ret } else { -1 };
+            g.ctl_region = region;
+            g.ctl_with = with_node;
+            g.loops = 0;
+            let t = check(g, a, src, f.f.body, if mi.effect { -1 } else { mi.ret });
+            if !mi.effect && t != g.t_never && !widens(g, settle(g, t), mi.ret) && !failed(g) { mismatch(g, a, src, a.nodes[f.f.body].pos, mi.ret, t); }
+            if mi.effect && t != g.t_never && !failed(g) {
+                error(g, a.nodes[f.f.body].pos, "a control body must end in resume, unwind, become or return from");
+            }
+            g.ctl_resume = saved_res;
+            g.ctl_region = saved_reg;
+            g.ctl_with = saved_with;
+            g.loops = saved_loops;
+            g.scopes.resize(mark);
+        },
+        _ => {},
+    }
+}
+
+// The parameter types of the prelude's members (effects §3.3).
+fn builtin_param(g: Prog&, pfirst: i64, j: i64) -> i64 {
+    let c = -1 - pfirst;
+    if c == 0 || c == 8 { return g.t_bytes; }
+    return g.t_i64;
+}
+
+fn builtin_arity(pfirst: i64) -> i64 {
+    let c = -1 - pfirst;
+    if c == 0 || c == 6 || c == 8 { return 1; }
+    if c == 1 || c == 3 { return 2; }
+    if c == 2 { return 3; }
+    return 0;
+}
+
+// `with H { members } { region }` or `with H(args) { region }` (§3.1).
+fn check_with(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, binder: i64, handler: hast::QName, tyargs: hast::List,
+              args: hast::List, members: hast::List, inline: bool, body: i64, want: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    if binder >= 0 || tyargs.n > 0 || handler.parts != 1 { unsupported(g, pos, "a capability instance, generic or qualified handler"); return g.t_unit; }
+    if platform_cap(name_text(a, src, handler.tok)) { unsupported(g, pos, "a handler of a platform capability"); return g.t_unit; }
+    let t = check(g, a, src, body, want);
+    var region = settle(g, t);
+    // A region that never completes takes its type from its unwinds.
+    let open = region == g.t_never;
+    if open { region = if want >= 0 { want } else { -1 }; }
+    let saved_unwound = g.ctl_unwound;
+    g.ctl_unwound = -1;
+    let r = check_with_handler(g, a, src, e, handler, args, members, inline, region);
+    let ty = if open && region < 0 { if g.ctl_unwound >= 0 { g.ctl_unwound } else { g.t_never } } else { r };
+    g.ctl_unwound = saved_unwound;
+    return set(g, e, ty);
+}
+
+fn check_with_handler(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, handler: hast::QName, args: hast::List,
+                      members: hast::List, inline: bool, region: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    if inline {
+        let c = find_cap(g, a, src, handler.tok);
+        if c < 0 { unknown(g, a, src, pos, "unknown capability: ", handler.tok); return g.t_unit; }
+        res(g, e, R_CAP_WITH, c);
+        for k in 0..members.n {
+            let md = hast::at(a, members, k);
+            var name = -1;
+            match a.decls[md].d { Fn f => { name = f.f.name.tok; }, _ => {} }
+            let m = find_member(g, a, src, c, name);
+            if m < 0 {
+                var msg: u8[>..] = [];
+                format(msg, f"capability {name_text(a, src, handler.tok)} has no member {name_text(a, src, name)}");
+                error(g, a.decls[md].pos, msg);
+                return g.t_unit;
+            }
+            check_member_body(g, a, src, md, m, region, e);
+            if failed(g) { return g.t_unit; }
+        }
+        return region;
+    }
+    // A named handler.
+    var h = -1;
+    for i in 0..g.hans.len { if same_name(a, src, g.hans[i].name, handler.tok) { h = i; } }
+    if h < 0 { unknown(g, a, src, pos, "unknown handler: ", handler.tok); return g.t_unit; }
+    match a.decls[g.hans[h].decl].d {
+        Handler hd => {
+            if hd.params.n != args.n { error(g, pos, "wrong number of arguments"); return g.t_unit; }
+            for k in 0..args.n {
+                let p = a.params[hast::at(a, hd.params, k)];
+                check_arg(g, a, src, hast::at(a, args, k), resolve(g, a, src, p.ty));
+            }
+        },
+        _ => {},
+    }
+    res(g, e, R_HAN_WITH, h);
+    return region;
+}
+
+// Checks named handler h as a unit of its own: its parameters are the
+// first slots of its frame, then its members' (§3.1). An `unwind` is
+// checked at each region it is installed at; here its value is typed only.
+fn check_handler(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64) {
+    let hi = g.hans[h];
+    match a.decls[hi.decl].d {
+        Handler hd => {
+            let mark = g.scopes.len;
+            g.cur = -1;
+            g.frame = 0;
+            g.depth = 1;
+            for k in 0..hd.params.n {
+                let p = a.params[hast::at(a, hd.params, k)];
+                let t = resolve(g, a, src, p.ty);
+                let u = g.types[t];
+                if u.k == TK.Ref { bind(g, p.name, u.a, true, true); g.scopes[g.scopes.len - 1].right = u.b; }
+                else { bind(g, p.name, t, true, false); }
+                g.scopes[g.scopes.len - 1].rdepth = 0;
+            }
+            for k in 0..hd.members.n {
+                let md = hast::at(a, hd.members, k);
+                var name = -1;
+                match a.decls[md].d { Fn f => { name = f.f.name.tok; }, _ => {} }
+                let m = find_member(g, a, src, hi.cap, name);
+                if m < 0 { error(g, a.decls[md].pos, "a handler member its capability does not declare"); return; }
+                check_member_body(g, a, src, md, m, -1, -1);
+                if failed(g) { return; }
+            }
+            g.hans[h].frame = g.frame;
+            g.scopes.resize(mark);
+        },
+        _ => {},
+    }
+}
+
+// The member a handler member declaration implements, by name.
+fn member_of(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, md: i64) -> i64 {
+    match a.decls[md].d { Fn f => { return find_member(g, a, src, c, f.f.name.tok); }, _ => {} }
+    return -1;
+}
+
+// `Cap::m(args)` (§3.1): a call its innermost handler answers.
+fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName, args: hast::List, want: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    if platform_cap(name_text(a, src, q.tok)) { unsupported(g, pos, "a platform capability"); return g.t_unit; }
+    let c = find_cap(g, a, src, q.tok);
+    if c < 0 { return -1; }
+    let m = find_member(g, a, src, c, q.tok + 2);
+    if m < 0 {
+        var msg: u8[>..] = [];
+        format(msg, f"capability {name_text(a, src, q.tok)} has no member {name_text(a, src, q.tok + 2)}");
+        error(g, pos, msg);
+        return g.t_unit;
+    }
+    let mi = g.mems[m];
+    let n = if mi.pfirst >= 0 { mi.pn } else { builtin_arity(mi.pfirst) };
+    if args.n != n { error(g, pos, "wrong number of arguments"); return g.t_unit; }
+    for k in 0..n {
+        let pt = if mi.pfirst >= 0 { g.pinfo[mi.pfirst + k].ty } else { builtin_param(g, mi.pfirst, k) };
+        check_arg(g, a, src, hast::at(a, args, k), pt);
+    }
+    res(g, e, R_PERFORM, m);
+    // A member that never resumes (`-> T ensures false`) types as its
+    // position needs (§3.1).
+    return set(g, e, if mi.ret == g.t_never { g.t_never } else { mi.ret });
+}
