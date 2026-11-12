@@ -26,13 +26,6 @@ Each was answered with its ★ pick. The specification does not yet say these; w
   different locals.** Does §6.6 rule 3 (a `defer` may not name a result
   returned by name) apply? (a) No: two different locals mean there is no
   guaranteed NRVO (§7.3). (b) The one occupying the slot counts. ★a
-- **NQ5: is a `let` in scope inside its own initializer?**
-  `fn depth(x: i64) -> i64 { x + 10 }` and then `let depth = depth(1) + 1;`.
-  §11.1 says resolution "proceeds lexically" but not where a binding's scope
-  starts. honk0's type checker calls the function (prints 12); its effects
-  lowering did not until today. (a) The scope starts after the initializer,
-  as in Rust: the call reaches the function. (b) It starts at the name, so
-  `depth(1)` is "depth is a variable, not a function". ★a
 - **NQ6: does an uncalled nested function's body keep a view live?**
   `var a: i64[>..] = [1,2,3]; let s = a[0..1]; a.pop(); fn g() { print(f"{s.len}"); }`,
   with `g` never called. §5.1 counts a variable as live where it is named
