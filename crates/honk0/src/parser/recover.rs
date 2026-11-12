@@ -130,7 +130,7 @@ impl Parser<'_, '_> {
         if self.lex.token == TType::Ident
             && matches!(
                 self.lex.attr.as_str(),
-                "excl" | "resume" | "unwind" | "become"
+                "excl" | "resume" | "unwind" | "become" | "assert"
             )
         {
             let msg = format!("expected identifier, found '{}'", self.lex.attr);

@@ -70,6 +70,7 @@ pub enum BuiltinKind {
     Resize,
     Clear,
     ContractFail,
+    Assume,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,7 +102,7 @@ macro_rules! def {
     };
 }
 
-pub const BUILTIN_DEFS: [BuiltinDef; 34] = [
+pub const BUILTIN_DEFS: [BuiltinDef; 35] = [
     def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
     def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
     def!(
@@ -115,7 +116,8 @@ pub const BUILTIN_DEFS: [BuiltinDef; 34] = [
         "format into",
         BF_MEMBER | BF_WRITE
     ),
-    def!(BuiltinKind::Assert, "assert", 1, 1, "", "", 0, "", 0),
+    // `assert P by { runtime_check(); };` (proofs §4.1): checks P at run time.
+    def!(BuiltinKind::Assert, "\u{1f}assert", 1, 1, "", "", 0, "", 0),
     def!(BuiltinKind::Abort, "abort", 1, 1, "", "", 0, "", 0),
     def!(
         BuiltinKind::NativeStackOverflowAbort,
@@ -375,7 +377,9 @@ pub const BUILTIN_DEFS: [BuiltinDef; 34] = [
         0,
         "",
         0
-    ),
+    ), // An `assert` with other evidence: narrows as the checked one does, and
+    // runs nothing (proofs §4.1).
+    def!(BuiltinKind::Assume, "\u{1f}assume", 1, 1, "", "", 0, "", 0),
 ];
 
 pub fn lookup_builtin(name: &str) -> Option<&'static BuiltinDef> {
@@ -400,7 +404,7 @@ mod tests {
 
     #[test]
     fn test_builtins_table() {
-        assert_eq!(BUILTIN_DEFS.len(), 34);
+        assert_eq!(BUILTIN_DEFS.len(), 35);
         for (i, def) in BUILTIN_DEFS.iter().enumerate() {
             assert_eq!(def.kind as usize, i);
             assert_eq!(builtin_of(def.kind).name, def.name);

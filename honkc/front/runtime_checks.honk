@@ -1,0 +1,239 @@
+// `runtime_check()` discharges (proofs §4.1; honk0 runtime_checks.rs): each
+// evaluates its decidable obligation at run time where the obligation arises
+// and performs Check::contract when it is false (language §9.3). An `assert`
+// with it becomes a run-time check; one with other evidence only narrows. A
+// call's `requires` is checked by a twin of the callee that checks it and
+// forwards. Errors (an unbounded quantifier, `verified(proven)`) are the proof
+// pass's; this lowering skips what it cannot evaluate.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_names;
+import core.core_ast_nodes;
+import core.core_ast_vec;
+import .clone;
+import .clone_walk;
+import .runtime_contracts;
+import proof.proof_state;
+
+fn is_runtime_check_call(s: i64) -> bool {
+    match core::Core::nodes()[s].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { return id.name == core::intern("runtime_check"); },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The `runtime_check()` call among a `by` block's statements; -1 for none.
+fn runtime_check_in(by_nid: i64) -> i64 {
+    if by_nid < 0 { return -1; }
+    match core::Core::nodes()[by_nid].kind {
+        Block b => {
+            let n = core::len(b.stmts);
+            for i in 0..(n + 1) {
+                let s = if i < n { core::at(b.stmts, i) } else { b.tail };
+                if s >= 0 && is_runtime_check_call(s) { return s; }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn rc_names(nid: i64, name: i64) -> bool {
+    if nid < 0 { return false; }
+    match core::Core::nodes()[nid].kind {
+        Ident id => { if id.name == name { return true; } },
+        _ => {},
+    }
+    var found = false;
+    clone::children(nid) { c => if rc_names(c, name) { found = true; } };
+    return found;
+}
+
+// Whether `nid` can be evaluated at run time: nothing ghost, and no `old`,
+// which a body's statement cannot read.
+fn rc_decidable(nid: i64, ns: i64, fields: core::List) -> bool {
+    return contract_decidable(nid, ns, fields) && !rc_names(nid, core::intern("old"));
+}
+
+// An `assert`'s run-time form, kept for remove_ghost_stmts.
+fn rc_assert(nid: i64, ns: i64, fields: core::List) {
+    match core::Core::nodes()[nid].kind {
+        AssertStmt a => {
+            if !rc_decidable(a.expr, ns, fields) { return; }
+            let name = if runtime_check_in(a.by_block) >= 0 { "\x1fassert" } else { "\x1fassume" };
+            let line = core::Core::nodes()[nid].line;
+            let callee = contract_ident(core::intern(name), line);
+            let call = core::new_node(core::NodeKind.Call { callee: callee, tyargs: core::empty(),
+                args: core::one(a.expr), trailing: -1 }, line);
+            pr::pr_ensure_node(nid);
+            pr::Pr::node_info()[nid].exec = call;
+        },
+        _ => {},
+    }
+}
+
+fn twin_name(name: i64) -> i64 { return suffixed(name, "#rc"); }
+
+fn suffixed(name: i64, suffix: const u8[:]) -> i64 {
+    var text: u8[>..] = [];
+    format(text, f"{core::text(name)}{suffix}");
+    return core::intern(text);
+}
+
+fn has_requires(f: i64) -> bool {
+    let cs = core::Core::functions()[f].contracts;
+    for i in 0..core::len(cs) {
+        if core::Core::contracts()[core::at(cs, i)].kind == core::ContractKind.Requires { return true; }
+    }
+    return false;
+}
+
+// The twin of `f` named with `suffix`, if made; -1 for none.
+fn twin_named(f: i64, name: i64) -> i64 {
+    for t in 0..pr::Pr::fn_info().len {
+        if pr::Pr::fn_info()[t].twin_of == f && core::Core::functions()[t].name == name { return t; }
+    }
+    return -1;
+}
+
+// A function forwarding to `f` after checking `f`'s `requires`.
+fn rc_twin(f: i64, fields: core::List) -> i64 {
+    let made = twin_named(f, twin_name(core::Core::functions()[f].name));
+    if made >= 0 { return made; }
+    let sf = core::Core::functions()[f];
+    var stmts = core::empty();
+    for i in 0..core::len(sf.contracts) {
+        let c = core::Core::contracts()[core::at(sf.contracts, i)];
+        if c.kind == core::ContractKind.Requires && rc_decidable(c.expr, sf.ns, fields) {
+            stmts = core::push(stmts, contract_check(c, 0));
+        }
+    }
+    return forwarder(f, "#rc", stmts, 0);
+}
+
+// Registers a function named as `f` plus `suffix` that runs `stmts` and
+// forwards its parameters to `f`; `extra` (0 for none) names a trailing
+// `i64` parameter it takes for `stmts` only. The proof pass reads a call of
+// it as a call of `f`.
+fn forwarder(f: i64, suffix: const u8[:], stmts: core::List, extra: i64) -> i64 {
+    let sf = core::Core::functions()[f];
+    let line = sf.line;
+    var args = core::empty();
+    var params = core::empty();
+    for i in 0..core::len(sf.params) {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        args = core::push(args, contract_ident(p.name, line));
+        let dv = if p.default_val >= 0 { clone::clone_tree(p.default_val) } else { -1 };
+        core::Core::params().push(core::Param { name: p.name, ty: p.ty, default_val: dv,
+            is_var: p.is_var, is_tracked: p.is_tracked, line: p.line });
+        params = core::push(params, core::Core::params().len - 1);
+    }
+    if extra != 0 {
+        core::Core::params().push(core::Param { name: extra, ty: core::at(core::Core::sc().int_types, 3),
+            default_val: -1, is_var: false, is_tracked: false, line: line });
+        params = core::push(params, core::Core::params().len - 1);
+    }
+    let callee = core::new_node(core::NodeKind.Ident { name: sf.name, ns: sf.ns }, line);
+    let forward = core::new_node(core::NodeKind.Call { callee: callee, tyargs: core::empty(),
+        args: args, trailing: -1 }, line);
+    var tw = sf;
+    tw.name = suffixed(sf.name, suffix);
+    tw.qname = core::qualified(sf.ns, tw.name);
+    tw.cname = 0;
+    tw.dylib = 0;
+    tw.is_extern = false;
+    tw.is_export = false;
+    tw.is_rec = false;
+    tw.contracts = core::empty();
+    tw.by_block = -1;
+    tw.body = contract_block(stmts, forward, line);
+    tw.specs = core::empty();
+    tw.params = params;
+    let fid = core::Core::functions().len;
+    core::Core::functions().push(tw);
+    core::topdecls_push(core::new_node(core::NodeKind.FnDecl { v: fid }, line));
+    core::ns_add_function(sf.ns, tw.name, fid);
+    pr::pr_ensure_fn(fid);
+    pr::Pr::fn_info()[fid].twin_of = f;
+    return fid;
+}
+
+// `e by { runtime_check(); }`: each call in `e` whose callee has a
+// `requires` goes through the callee's twin.
+fn rc_calls(nid: i64, ns: i64, fields: core::List, rc: i64) {
+    if nid < 0 { return; }
+    clone::children(nid) { c => rc_calls(c, ns, fields, rc) };
+    match core::Core::nodes()[nid].kind {
+        Call c => {
+            var name = 0;
+            var qns = 0;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { name = id.name; qns = id.ns; },
+                Dot d => { name = d.name; },
+                _ => { return; },
+            }
+            let targets = core::lookup_functions(name, if qns == 0 { ns } else { qns });
+            var any = false;
+            for i in 0..core::len(targets) {
+                let t = core::at(targets, i);
+                if core::Core::functions()[t].is_nested { return; }
+                if has_requires(t) { any = true; }
+            }
+            if !any { return; }
+            for i in 0..core::len(targets) { let _t = rc_twin(core::at(targets, i), fields); }
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { core::Core::nodes()[c.callee].kind = core::NodeKind.Ident { name: twin_name(id.name), ns: id.ns }; },
+                Dot d => {
+                    core::Core::nodes()[c.callee].kind = core::NodeKind.Dot { obj: d.obj, name: twin_name(d.name),
+                        ns: d.ns, incomplete: d.incomplete };
+                },
+                _ => {},
+            }
+            pr::pr_ensure_node(nid);
+            pr::Pr::node_info()[nid].rc_at = rc;
+        },
+        _ => {},
+    }
+}
+
+fn rc_walk(nid: i64, ns: i64, fields: core::List) {
+    if nid < 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        FnDecl _ => { return; },
+        // A loop contract's `by` proves the contract itself (runtime_invariants).
+        ContractStmt _ => { return; },
+        ProofBy p => {
+            let rc = runtime_check_in(p.by_block);
+            if rc >= 0 {
+                rc_calls(p.expr, ns, fields, rc);
+                if p.expr < pr::Pr::node_info().len && pr::Pr::node_info()[p.expr].rc_at >= 0 {
+                    pr::pr_ensure_node(nid);
+                    pr::Pr::node_info()[nid].rc_at = rc;
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::children(nid) { c => rc_walk(c, ns, fields) };
+    rc_assert(nid, ns, fields);
+}
+
+fn lower_runtime_checks(fields: core::List) {
+    let n = core::Core::functions().len;
+    for fid in 0..n {
+        let sf = core::Core::functions()[fid];
+        if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only { continue; }
+        rc_walk(sf.body, sf.ns, fields);
+        let orig = if fid < pr::Pr::fn_info().len { pr::Pr::fn_info()[fid].fn_body } else { -1 };
+        if orig >= 0 && orig != sf.body { rc_walk(orig, sf.ns, fields); }
+    }
+}

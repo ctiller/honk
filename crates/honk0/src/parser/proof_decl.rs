@@ -176,4 +176,71 @@ impl Parser<'_, '_> {
         }
         node_id
     }
+
+    /// Whether a quantifier (`forall x: T, P` or `exists x: T, P`, proofs
+    /// §4.1) begins here.
+    pub fn at_quantifier(&self) -> bool {
+        (self.is_contextual("forall") || self.is_contextual("exists"))
+            && self.lex.next == TType::Ident
+    }
+
+    /// A quantifier, kept as a call of `forall` or `exists` whose arguments
+    /// are its binders, as declarations, and then its body, which extends as
+    /// far as it can; `by` after it belongs to the enclosing statement.
+    pub fn parse_quantifier(&mut self) -> NodeId {
+        let line = self.loc();
+        let kw = self.lex.attr.clone();
+        let callee = self.ast.new_node(
+            NodeKind::Ident {
+                name: kw,
+                ns: String::new(),
+            },
+            line,
+        );
+        self.advance();
+        let mut args = Vec::new();
+        loop {
+            let at = self.loc();
+            let name = self.expect_ident();
+            self.expect(TType::Colon);
+            let ty = self.parse_type(false);
+            let decl = self.ast.new_node(
+                NodeKind::VarDecl {
+                    is_var: false,
+                    is_const: false,
+                    is_global: false,
+                    is_pub: false,
+                    by_ref: false,
+                    results: false,
+                    names: vec![name],
+                    ns: String::new(),
+                    ty: Some(ty),
+                    inits: vec![],
+                    doc: String::new(),
+                },
+                at,
+            );
+            args.push(self.ast.finish(decl, self.prev_loc()));
+            self.expect(TType::Comma);
+            if !(self.lex.token == TType::Ident && self.lex.next == TType::Colon) {
+                break;
+            }
+        }
+        let body = if self.at_quantifier() {
+            self.parse_quantifier()
+        } else {
+            self.parse_binary(1)
+        };
+        args.push(body);
+        let id = self.ast.new_node(
+            NodeKind::Call {
+                callee,
+                tyargs: vec![],
+                args,
+                trailing: None,
+            },
+            line,
+        );
+        self.ast.finish(id, self.prev_loc())
+    }
 }

@@ -28,6 +28,7 @@ pub mod resolve;
 pub mod resolve_alias;
 pub mod runner;
 pub mod runtime;
+mod runtime_checks;
 mod runtime_contracts;
 pub mod spec_links;
 pub mod tcc_exe;

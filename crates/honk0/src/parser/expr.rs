@@ -175,6 +175,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.finish(id, self.prev_loc())
             }
             TType::Ident if self.parse_exit_ahead() => self.parse_exit(line).unwrap(),
+            TType::Ident if self.at_quantifier() => self.parse_quantifier(),
             _ => {
                 let mut lhs = self.parse_binary(1);
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {

@@ -13,13 +13,7 @@ use crate::baseline::Failure;
 use crate::frontmatter::{Frontmatter, split_frontmatter};
 
 /// honkc's commands and options that tools §7.6 leaves out of honk0's.
-const OUTSIDE_SUBSET: &[&str] = &[
-    "obligations",
-    "generate-fuzzers",
-    "lsp",
-    "--message-format",
-    "--check-invariants",
-];
+const OUTSIDE_SUBSET: &[&str] = &["obligations", "generate-fuzzers", "lsp", "--message-format"];
 
 /// Whether honk0 runs a case with this command line: the words before a
 /// `--` (after it come a program's arguments) name nothing outside its
