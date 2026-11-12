@@ -5,8 +5,8 @@ type checking, proof checking, optimization, and bounds-check elimination.
 `honkc build honkc/main.honk -o stage.c` additionally emits C99.
 Both commands completed in the Linux bootstrap run.
 
-* **Storage**: `honkc/core/` still contains a shared tagged map used by
-  several passes alongside dedicated arrays. Shared-map removal is incomplete.
+* **Storage**: there is no shared tagged map; each pass keeps its tables
+  in its own capability state, as rows by id or dictionaries.
 * **Proofs**: checking and obligation reporting run without `--admit`.
   The compiler's `proven` label does not establish Lean-kernel verification.
 * **Kernel**: `crates/lean-kernel/src/lib.rs` defines only universe levels.
