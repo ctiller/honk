@@ -58,8 +58,6 @@ its entry, and its review checks the fix.
   §5.2's table says (`refinement_cast_reject`, 12:13 for 12:15).
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
-* Language §9.3 makes a `Check`'s report text non-contract, yet about 110
-  exit-70 cases pin it in `stderr` (e.g. `tests/codegen/index_type_abort.honk`).
 
 * Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
   §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
@@ -80,6 +78,16 @@ its entry, and its review checks the fix.
 * Targets §5.2 does not give `honki` the `Check::contract` a narrowing
   `assert` keeps behind `sorry` or `fuzz` (proofs §4.1), which
   `assert_narrow_keeps_check` expects.
+
+* `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives
+  the same exit and stdout, so the else arm's shared check is unevidenced.
+* `tests/runtime/heap_pop_empty.honk`: `sift_hole`'s check gives the same
+  outcome, so "the sifts never run on an empty heap" is unevidenced.
+* Ten cases name the `Check` member they perform but no longer observe it
+  (`overflow_checked_by_default`, `div_euclid_overflow_i16`/`_i32`,
+  `convert_checked_by_default`, `convert_wider_slot`, `nonneg_division_wrap`,
+  `folded_overflow_aborts`, `assert_statement_fails`, `narrow_negate_wider_slot`,
+  `for_end_global_names`). Fix: a handler reporting the operands.
 
 ## Cases
 
