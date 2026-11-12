@@ -27,8 +27,8 @@ Rust crates as appropriate):
 
 * Full front end, static reference/writability/shrink checker, and
   AST-to-AST capability lowerer.
-* `ExecFn` representation, `fn_model`, verified library rewrites, and
-  `lower(p, target)`.
+* `ExecFn` representation, library rewrites, and `lower(p, target)`
+  (targets §5.3).
 * Built-in proof automation (simplification, congruence closure, `omega`,
   `bv_decide`) and DAG-shared Lean kernel proof export.
 * Self-hosted Lean kernel checker.
@@ -62,6 +62,9 @@ any counterexample. Obligations take the evidence tiers of proofs §4.4.
    `build/honkc build honkc/main.honk -o build/honkc_stage3` produce
    byte-identical C99 and DAG-shared proof artifacts, verified by both
    `honkc` and `crates/lean-kernel`.
+4. **`honki`**: the reference checker and interpreter (targets §5.1), built
+   from `honki/` by `honkc`, run the acceptance suite's ok and rejection
+   cases by interpretation; `honki` emits no C.
 
 ## 6.4 Implementation limits
 

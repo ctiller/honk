@@ -1,0 +1,50 @@
+# 5. Reference semantics
+
+Honk's semantics is stated twice: in prose, in this specification, and as
+reviewed Honk code under `honki/`, the reference checker and the reference
+interpreter `honki`. Neither prevails over the other. A disagreement between
+them is a defect in the specification, resolved by its owner by changing one
+or both.
+
+## 5.1 The reference checker and `honki`
+
+* The **reference checker** gives the static semantics: it accepts a program
+  or rejects it with a diagnostic (tools §7.2). It gives `honki` an accepted
+  program with its names resolved and its types and instantiations (language
+  §6.5, §7.7) known; its representation of a checked function is `Fn`.
+* **`honki`** gives the dynamic semantics. It is a big-step, functional
+  interpreter of the checked program that takes fuel, so every run ends. It
+  interprets `with`, `resume`, `defer`, `unwind`, and `return … from`
+  (effects §3, language §6.6, §7.9) directly, not through effect lowering
+  (effects §3.2).
+* A run ends in one **outcome**: normal completion with its value; a
+  `return`, `break`, or `continue`; an unwind to its target; an unhandled
+  `Check` operation of a given kind or an `Abort` (effects §3.3); **stuck**;
+  or **out of fuel**. The outcome carries the run's **output trace**: what it
+  wrote to standard output, standard error, and files, in order.
+* `honki` defines the **platform capabilities** (effects §3.5) itself, in
+  place of the standard library's defaults that call native code: writes go
+  to the output trace, and what a run reads (standard input, arguments,
+  files, the clock) comes from its inputs and its tape.
+* **Memory** is typed places (language §3.8) plus storage identities, so
+  slot reuse, relocation, and stored and self-relative references (language
+  §3.9, §9.4) are observable.
+* `honki` tracks **borrow rights and claims** (language §9.5–§9.8) and
+  **tracked values** (proofs §4.1) as it runs. A run that breaks a right,
+  uses a moved value, moves one twice, or ends a value's scope without its
+  move or discharge is stuck. That no program the reference checker accepts
+  gets stuck is a theorem relating the two.
+* A run is a function of the program, its inputs, and one **tape** of
+  choices (proofs §4.5), from which `Fuzz` draws are taken. Floating-point
+  operations follow IEEE 754.
+* The reference checker and `honki` are written in a subset of Honk (pure,
+  first-order, with ADTs and structural recursion on fuel) that a small
+  exporter translates to Lean (proofs §4.3).
+
+Design debt: how the tape reaches a program's own `extern fn` (language
+§7.10), and how its specified behavior reacts to it, is not yet designed; a
+run calling one is outside `honki` until it is. Whether implementations
+may choose among several permitted float results, as SPIR-V allows, with
+`honki` choosing by the tape, is undecided. Threads (language §11.2) are
+outside `honki`; interactions across threads and programs may get a proof
+language of their own.

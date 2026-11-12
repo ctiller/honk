@@ -18,7 +18,7 @@ before code emission):
   * `body` is a boolean expression or a `{ stmt*; bool_expr }` block (for
     multi-step laws over mutating `&` APIs).
   * Executable `fn`s may be called directly inside `proof` bodies and contracts
-    via their `ExecFn`/`Fn` operational semantics
+    via their semantics in `honki` (targets §5.1)
     (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No capability may escape
     (`/ {}`): user/platform capabilities must be handled with `with`, and unhandled
     `Check` operations and divergence become static obligations that the calls
@@ -72,12 +72,13 @@ before code emission):
   path. Admission does not permit duplication or use after move.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
-  post-rewrite ghost model `Fn`, plus built-in properties:
+  checked form `Fn` (targets §5.1), plus built-in properties:
   * `proven`: requires a Lean-kernel proof (forbidding `fuzz` and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
     after language §10.5's discharges and proofs, and every callee is `verified(checkfree)` (a function or a
     capability member, effects §3.1), a builtin, or
     `extern fn`. Arithmetic checks and `assert` may remain.
-  * `abortfree`: no unhandled `Check` or `Abort` operation remains in `Fn`.
-  * `total`: empty row, `abortfree`, and termination.
+  * `abortfree`: no run of the function in `honki` ends in an unhandled
+    `Check` or an `Abort` (targets §5.2).
+  * `total`: empty row, `abortfree`, and termination (targets §5.2).
