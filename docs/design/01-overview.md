@@ -56,7 +56,7 @@ decision) elaborates surface proofs into a DAG-shared Lean kernel proof
 artifact verified by the Lean kernel checker.
 
 The reference checker and the reference interpreter `honki`, reviewed Honk
-code, define the language alongside this prose (targets §5). Code
-transformations (such as bounds-check elimination) and target backends
-(`lower(p, target)`) operate over the checked representation `Fn` and owe
-agreement with `honki`.
+code, define the language alongside this prose (targets §5). Library
+rewrites (such as bounds-check elimination) and target backends
+(`lower(p, target)`) take the checked program, its `Fn`s, and owe agreement
+with `honki`; a compiler's internal representations are its own.

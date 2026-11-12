@@ -56,11 +56,11 @@ newlines included: a raw string's final newline is an empty last content line
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
 
-`honki` is not a compiler and emits no C: it judges each case with the
-reference checker and runs each accepted program by interpretation
+`honki` is not a compiler and emits no C: it judges ok cases and parse and
+typecheck rejections with the reference checker, a proof-phase rejection only
+by its `witness` (below), and runs each accepted program by interpretation
 ([targets §5.1](../design/05-reference-semantics.md)), comparing the run's
-outcome and output trace with the same oracles. It runs ok and rejection
-cases, not tool cases.
+outcome and output trace with the same oracles. It runs no tool cases.
 
 ## Tool cases
 
@@ -123,9 +123,10 @@ valid counterpart to compile and the invalid input to exit 1 with an appropriate
 diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
 phases and `honkc test` enforces. Its `witness`, if any, is a call of one of
-its functions with literal arguments on which `honki`, with an empty tape,
+its functions with literal arguments that satisfy that function's `requires`
+and its parameters' refinements, on which `honki`, with an empty tape,
 records the obligation at `line` and `column` false (targets §5.2); `honki`
-judges only such cases, and compilers ignore the key.
+judges only such proof-phase cases, and compilers ignore the key.
 
 ## Baselines
 
@@ -176,8 +177,9 @@ the specification is silent, and the answered questions are written as cases.
 ## Compiler stages
 
 Progress is measured deterministically across the four stages of
-[stages §6.3](../design/06-bootstrap-roadmap.md), each running the acceptance
-suite: `honk0` (under `--admit`), stage-1 `honkc0`, the `honkc` fixed point
-(stages 2 and 3), and `honki`, with its own baseline `tests/baseline/honki.txt`.
+[stages §6.3](../design/06-bootstrap-roadmap.md): `honk0` (under `--admit`),
+stage-1 `honkc0`, and `honki` (with its own baseline
+`tests/baseline/honki.txt`) by running the acceptance suite, and the `honkc`
+fixed point (stages 2 and 3) by its byte-identical build output.
 
 Target under one second for the built acceptance workload via in-process `libtcc` JIT.

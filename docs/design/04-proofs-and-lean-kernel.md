@@ -29,12 +29,14 @@ before code emission):
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
     at entry), `invariant P` on loops (language §6.4), and `decreases D` on
     loops and recursion (language §6.4, §7.8).
-  * In `verified(...) fn`, contracts are static proof obligations. In
-    unverified functions, decidable `requires` and `ensures` run via
-    `Check::contract`, while undecidable ones are closed by proof, `fuzz`, or
-    `sorry`; an `invariant` is a proof obligation only (tools §7.1's
-    `--check-invariants` also runs it), and `decreases` is an obligation only
-    where language §7.8 says.
+  * In `verified(...) fn`, contracts are static proof obligations. In every
+    function a call's `requires` is an obligation at the call, and outside
+    `verified(...)` it, a loop `invariant`, and a `decreases` (language
+    §6.4, §7.8) each need evidence where written: a proof, `runtime_check()`,
+    `fuzz`, or `sorry` (§4.4). None is checked at run time otherwise, and
+    one without evidence is a compile error. In unverified functions, a
+    decidable `ensures` runs via `Check::contract`, while an undecidable one
+    is closed by proof, `fuzz`, or `sorry`.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,
@@ -55,6 +57,10 @@ before code emission):
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
     obligation by property testing; `sorry("prose reason")` assumes
     an obligation and records it in the build output.
+  * `runtime_check()` in `by { ... }` discharges a decidable obligation by
+    evaluating it at run time where it arises, a false one performing
+    `Check::contract` there (language §9.3); one that quantifies over an
+    unbounded domain (`forall s: u8[], ...`) is a compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value,
     and lifetime, and discharges `e`'s static obligations with `{ ... }`.
@@ -77,7 +83,8 @@ before code emission):
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's
   checked form `Fn` (targets §5.1), plus built-in properties:
-  * `proven`: requires a Lean-kernel proof (forbidding `fuzz` and `sorry`),
+  * `proven`: requires a Lean-kernel proof (forbidding `fuzz`,
+    `runtime_check()`, and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
     after language §10.5's discharges and proofs, and every callee is `verified(checkfree)` (a function or a

@@ -36,15 +36,20 @@ or both.
   gets stuck is a theorem relating the two.
 * A run is a function of the program, its inputs, one **tape** of choices
   (proofs §4.5), from which `Fuzz` draws are taken, and its **stack
-  parameters**: each program's and worker's stack budget and the per-target
-  frame constant (language §10.4), within the bounds §10.4 sets. A call
-  into a recursive cycle past the budget is `Check::stack`, as §10.4 says.
+  parameters**, those of the target being built (§5.3). A call into a
+  recursive cycle past the budget is `Check::stack`, as language §10.4 says.
   Floating-point operations follow IEEE 754.
+* Each **target** declares its stack budgets, for a program and for a worker,
+  and its frame constant, of 0 to 64 bytes (language §10.4). The host C
+  target declares 8 MiB for a program and 8 MiB for a worker. SPIR-V
+  declares none: its backend requires a program without a recursive cycle
+  (language §7.8), so `Check::stack` cannot arise there. A worker's budget
+  binds compiled code alone, threads being outside `honki` (below).
 * The reference checker and `honki` are written in a subset of Honk (pure,
   first-order, with ADTs and structural recursion on fuel) that a small
   exporter translates to Lean (proofs §4.3).
 
-Design debt: how the tape reaches a program's own `extern fn` (language
+Design debt: the host C target's frame constant is not yet declared. How the tape reaches a program's own `extern fn` (language
 §7.10), and how its specified behavior reacts to it, is not yet designed; a
 run calling one is outside `honki` until it is. Whether implementations
 may choose among several permitted float results, as SPIR-V allows, with

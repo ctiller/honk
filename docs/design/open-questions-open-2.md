@@ -11,12 +11,8 @@ Each was answered with its ★ pick. The specification does not yet say these; w
   so `let p = &d;` in tests/typing/float_literal_lets.honk stands (honk0 does
   this now); (b) `&k` itself is the error. ★a
 
-## honk0's NQ1–NQ4
+## honk0's NQ2–NQ7
 
-- **NQ1: what may follow `excl` in a lend?** `f(excl if c { &xs } else { &ys })`
-  is rejected today. §14.1's `unary` grammar allows any operand, but §9.6
-  only ever shows places. (a) The operand must be a place or a call
-  returning `excl`; say so in §9.6. (b) Any expression of reference type. ★a
 - **NQ2: is a parenthesized assignment target an lvalue?** `a, (b) = 1, 2;`
   is rejected. The grammar's `lvalue := postfixe` admits `(b)`, but §3.8's
   list of lvalues doesn't mention parentheses. (a) Parentheses are
