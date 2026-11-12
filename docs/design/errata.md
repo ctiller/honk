@@ -94,6 +94,10 @@ its entry, and its review checks the fix.
 * `tests/proofs/spec_int_runtime_exact.honk`: `b + 1 == 256`'s executable
   counterpart is a compile error, not a wrap as its comment says.
 
+* Language §11.1: "`std` holds the prelude scope's declarations, whatever
+  the program declares" vs both compilers, for which a program's `fn std::last`
+  hides std's `last`.
+
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the
@@ -113,3 +117,5 @@ its entry, and its review checks the fix.
   evidence for its `requires` (proofs §4.1).
 * `tests/coverage/cgn_program_stack_no_params.honk:21` quotes §11.3's removed
   "the budget is 8 MiB".
+* `prelude_name_hidden_call`, `syn_program_name_hidden`, `prelude_names_hidden`
+  and `eff_prelude_abort_in_namespace` quote §11.1 text since replaced.
