@@ -1,0 +1,142 @@
+// Arrays that are not fixed (language §3.3, §5): resizable T[>..] and
+// T[>..<], variable T[], limited T[..k] and T[..]. A value of one is a
+// handle to storage of its own; the checker types their literals and
+// methods and the rules of §4.1: a non-fixed lvalue is never copied
+// implicitly, and an untyped binding of one binds it by reference.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .call;
+
+let M_PUSH: i64 = 1;
+let M_APPEND: i64 = 2;
+let M_POP: i64 = 3;
+let M_POP_N: i64 = 4;
+let M_RESIZE: i64 = 5;
+let M_CLEAR: i64 = 6;
+
+fn method_id(name: const u8[:]) -> i64 {
+    if name == "push" { return M_PUSH; }
+    if name == "append" { return M_APPEND; }
+    if name == "pop" { return M_POP; }
+    if name == "pop_n" { return M_POP_N; }
+    if name == "resize" { return M_RESIZE; }
+    if name == "clear" { return M_CLEAR; }
+    return 0;
+}
+
+// Whether a type is of the non-fixed size classes (§1.1): an array that is
+// not fixed, or a struct holding one.
+fn non_fixed(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    if u.k == TK.Arr { return true; }
+    if u.k == TK.Struct {
+        let s = g.structs[u.a];
+        for i in 0..s.n { if non_fixed(g, g.flds[s.first + i].ty) { return true; } }
+    }
+    return false;
+}
+
+// Whether e's value is a copy anyway: a slice or a fixed array's view
+// converted into a non-fixed array (§3.3).
+fn copied_in(g: Prog&, e: i64, t: i64) -> bool {
+    let from = g.nty[e];
+    if from < 0 || g.types[t].k != TK.Arr { return false; }
+    let k = g.types[from].k;
+    return k == TK.Slice || k == TK.Str || k == TK.Array;
+}
+
+// Whether e is an rvalue (§4.1): a literal, a call's result, a
+// constructing expression, or copy(x); not storage a variable names.
+fn rvalue(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        ArrayLit _ => { return true; },
+        StructLit _ => { return true; },
+        Call _ => { return true; },
+        StrLit _ => { return true; },
+        FStr _ => { return true; },
+        ProofBy p => { return rvalue(g, a, p.expr); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// A non-fixed value at a value-typed destination must be an rvalue or
+// copy(x) (§4.1, §7.2).
+fn no_implicit_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || !non_fixed(g, t) || rvalue(g, a, e) || copied_in(g, e, t) { return; }
+    var m: u8[>..] = [];
+    m.append("a value of type ");
+    type_name(g, a, src, t, m);
+    m.append(" is not copied implicitly: write copy(...)");
+    error(g, a.nodes[e].pos, m);
+}
+
+// The element type an array literal builds into destination type `want`
+// (-1 when the destination does not fix it), and whether the literal is
+// that non-fixed array (rather than a fixed one).
+fn literal_into(g: Prog&, want: i64) -> i64, bool {
+    if want < 0 { return -1, false; }
+    let u = g.types[want];
+    if u.k == TK.Arr { return u.a, true; }
+    if u.k == TK.Array || u.k == TK.Slice { return u.a, false; }
+    return -1, false;
+}
+
+// `x.m(args)` on an array that is not fixed: its method, typed.
+// `first` is the index of the method's first argument in args: 1 when the
+// method is called as a function, `push(xs, v)` (UFCS, §7.1).
+fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, rt: i64, name: i64, args0: hast::List, first: i64) -> i64 {
+    let args = hast::List { first: args0.first + first, n: args0.n - first };
+    let pos = a.nodes[e].pos;
+    let u = g.types[rt];
+    let m = method_id(name_text(a, src, name));
+    if m == 0 && known_builtin(name_text(a, src, name)) { unsupported(g, pos, "this array builtin"); return g.t_unit; }
+    if m == 0 || u.b == A_VAR {
+        var msg: u8[>..] = [];
+        msg.append("no method ");
+        msg.append(name_text(a, src, name));
+        msg.append(" on ");
+        type_name(g, a, src, rt, msg);
+        error(g, pos, msg);
+        return g.t_unit;
+    }
+    if !is_place(g, a, recv) { error(g, pos, "the receiver of an array method must name storage"); return g.t_unit; }
+    res(g, e, R_AMETHOD, m);
+    let elem = u.a;
+    let shrink = m == M_POP || m == M_POP_N || m == M_CLEAR || (m == M_RESIZE && args.n == 1);
+    if shrink && size(g, elem) == 0 { unsupported(g, pos, "shrinking an array of zero-size elements"); }
+    if m == M_PUSH {
+        if args.n != 1 { error(g, pos, "push takes one value"); return g.t_unit; }
+        let x = hast::at(a, args, 0);
+        check_arg(g, a, src, x, elem);
+        // push returns a reference to the new element (§3.3).
+        return set(g, e, mk(g, TK.Ref, elem, 0));
+    }
+    if m == M_APPEND {
+        if args.n != 1 { error(g, pos, "append takes one array or slice"); return g.t_unit; }
+        let x = hast::at(a, args, 0);
+        let st = settle(g, check(g, a, src, x, mk(g, TK.Slice, elem, 1)));
+        let v = g.types[st];
+        if !((v.k == TK.Slice || v.k == TK.Array || v.k == TK.Arr) && v.a == elem) && !failed(g) { mismatch(g, a, src, a.nodes[x].pos, mk(g, TK.Slice, elem, 1), st); }
+        return set(g, e, g.t_unit);
+    }
+    if m == M_POP {
+        if args.n != 0 { error(g, pos, "pop takes no argument"); return g.t_unit; }
+        return set(g, e, elem);
+    }
+    if m == M_CLEAR {
+        if args.n != 0 { error(g, pos, "clear takes no argument"); return g.t_unit; }
+        return set(g, e, g.t_unit);
+    }
+    // pop_n(n), resize(n), resize(n, v)
+    if args.n < 1 || args.n > (if m == M_RESIZE { 2 } else { 1 }) { error(g, pos, "wrong number of arguments"); return g.t_unit; }
+    let n = hast::at(a, args, 0);
+    let nt = check(g, a, src, n, g.t_i64);
+    if !is_int(g, nt) && !failed(g) { error(g, a.nodes[n].pos, "a count must be an integer"); }
+    if args.n == 2 { expect(g, a, src, hast::at(a, args, 1), elem); }
+    return set(g, e, g.t_unit);
+}

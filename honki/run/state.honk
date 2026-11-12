@@ -16,6 +16,13 @@ struct Cell { t: i64, b: u64, s: i64, o: i64, n: i64 }
 
 struct Sto { first: i64, n: i64, serial: u64, live: bool }
 
+// An array's storage (language §3.3, §5): segments of cells in `apool`,
+// chained, so its elements never move as it grows (§5: memory below the
+// top never moves). It lives until the scope owning it ends (its owner, a
+// frame storage). A cell names it by storage number -2 - its index.
+struct ASto { head: i64, tail: i64, cells: i64, serial: u64, live: bool, owner: i64 }
+struct ASeg { first: i64, n: i64, next: i64 }
+
 let OUT_NORMAL: i64 = 0;
 let OUT_RETURN: i64 = 1;
 let OUT_BREAK: i64 = 2;
@@ -71,6 +78,9 @@ root struct St {
     bytes: u8[>..] = [],
     abort_msg: u8[>..] = [],
     obs: Ob[>..] = [],
+    arrs: ASto[>..] = [],
+    asegs: ASeg[>..] = [],
+    apool: Cell[>..] = [],
     text: u8[>..] = [],       // texts being rendered: text[..ttop], nested prints above outer ones
     ttop: i64 = 0,
     lits: i64[>..] = [],      // per node: a string literal's storage, or -1
@@ -111,11 +121,69 @@ fn free_from(st: St&, s: i64) {
 
 // Whether a reference's storage s with serial b is still there.
 fn valid(st: St&, s: i64, b: u64) -> bool {
+    if s <= -2 {
+        let i = -2 - s;
+        return i < st.arrs.len && st.arrs[i].serial == b && st.arrs[i].live;
+    }
     return s >= 0 && s < st.stop && st.stos[s].serial == b && st.stos[s].live;
 }
 
-fn cell(st: St&, s: i64, o: i64) -> Cell { return st.heap[st.stos[s].first + o]; }
-fn put(st: St&, s: i64, o: i64, c: Cell) { st.heap[st.stos[s].first + o] = c; }
+// The pool index of cell o of array storage s.
+fn aslot(st: St&, s: i64, o: i64) -> i64 {
+    var k = st.arrs[-2 - s].head;
+    var off = o;
+    while off >= st.asegs[k].n { off -= st.asegs[k].n; k = st.asegs[k].next; }
+    return st.asegs[k].first + off;
+}
+
+fn cell(st: St&, s: i64, o: i64) -> Cell {
+    if s <= -2 { return st.apool[aslot(st, s, o)]; }
+    return st.heap[st.stos[s].first + o];
+}
+fn put(st: St&, s: i64, o: i64, c: Cell) {
+    if s <= -2 { st.apool[aslot(st, s, o)] = c; return; }
+    st.heap[st.stos[s].first + o] = c;
+    own(st, s, c);
+}
+
+// An array whose handle is stored in stack storage s is owned by it: it
+// dies when s ends (§5).
+fn own(st: St&, s: i64, c: Cell) {
+    if c.s <= -2 && -2 - c.s < st.arrs.len && st.arrs[-2 - c.s].serial == c.b { st.arrs[-2 - c.s].owner = s; }
+}
+
+fn aseg(st: St&, n: i64) -> i64 {
+    st.asegs.push(ASeg { first: st.apool.len, n: n, next: -1 });
+    for i in 0..n { st.apool.push(Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
+    return st.asegs.len - 1;
+}
+
+// A new array storage of `cells` cells, owned by the running frame; its
+// storage number.
+fn aalloc(st: St&, cells: i64) -> i64 {
+    st.serial++;
+    let k = aseg(st, if cells > 0 { cells } else { 1 });
+    st.arrs.push(ASto { head: k, tail: k, cells: st.asegs[k].n, serial: st.serial, live: true, owner: st.frame });
+    return -2 - (st.arrs.len - 1);
+}
+
+// Grows array storage s to at least `cells` cells, in place: a new
+// segment chained at its end.
+fn agrow(st: St&, s: i64, cells: i64) {
+    let i = -2 - s;
+    if st.arrs[i].cells >= cells { return; }
+    let more = if cells - st.arrs[i].cells > st.arrs[i].cells { cells - st.arrs[i].cells } else { st.arrs[i].cells };
+    let k = aseg(st, more);
+    st.asegs[st.arrs[i].tail].next = k;
+    st.arrs[i].tail = k;
+    st.arrs[i].cells += more;
+}
+
+fn acap(st: St&, s: i64) -> i64 { return st.arrs[-2 - s].cells; }
+
+// The serial of storage s, of either kind, and whether it is live.
+fn serial_of(st: St&, s: i64) -> u64 { return if s <= -2 { st.arrs[-2 - s].serial } else { st.stos[s].serial }; }
+fn alive(st: St&, s: i64) -> bool { return if s <= -2 { st.arrs[-2 - s].live } else { s >= 0 && s < st.stop && st.stos[s].live }; }
 
 fn push(st: St&, c: Cell) {
     if st.sp < st.vs.len { st.vs[st.sp] = c; } else { st.vs.push(c); }
@@ -129,15 +197,22 @@ fn unit_cell() -> Cell { return scalar(-1, 0); }
 
 // Pushes the n cells at (s, o).
 fn load(st: St&, s: i64, o: i64, n: i64) {
+    if s <= -2 { for i in 0..n { push(st, cell(st, s, o + i)); } return; }
     let base = st.stos[s].first + o;
     for i in 0..n { push(st, st.heap[base + i]); }
 }
 
 // Pops n cells into (s, o).
 fn store(st: St&, s: i64, o: i64, n: i64) {
+    if s <= -2 {
+        let top = st.sp - n;
+        for i in 0..n { put(st, s, o + i, st.vs[top + i]); }
+        st.sp = top;
+        return;
+    }
     let base = st.stos[s].first + o;
     let top = st.sp - n;
-    for i in 0..n { st.heap[base + i] = st.vs[top + i]; }
+    for i in 0..n { st.heap[base + i] = st.vs[top + i]; own(st, s, st.vs[top + i]); }
     st.sp = top;
 }
 
