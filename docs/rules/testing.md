@@ -175,19 +175,9 @@ the specification is silent, and the answered questions are written as cases.
 
 ## Compiler stages
 
-Progress is measured deterministically across four stages:
-
-1. **`honk0`**: `cargo run --bin honk0 -- test` runs the acceptance suite through `honk0`
-   (with proof syntax parsed and erased under `--admit`).
-2. **`honkc0` (stage 1)**: `cargo run --bin honk0 -- build honkc/main.honk -o build/honkc0`
-   builds the Honk compiler from source, and `build/honkc0 test` runs the acceptance and
-   proof suites.
-3. **`honkc` fixed point (stages 2 and 3)**: `build/honkc0 build honkc/main.honk -o build/honkc`
-   and `build/honkc build honkc/main.honk -o build/honkc_stage3` must emit byte-identical C
-   and DAG-shared Lean kernel proof artifacts, verified by both `honkc` and `crates/lean-kernel`.
-
-4. **`honki`**: the reference checker and interpreter run the acceptance
-   suite's ok and rejection cases by interpretation, with their own baseline,
-   `tests/baseline/honki.txt`.
+Progress is measured deterministically across the four stages of
+[stages §6.3](../design/06-bootstrap-roadmap.md), each running the acceptance
+suite: `honk0` (under `--admit`), stage-1 `honkc0`, the `honkc` fixed point
+(stages 2 and 3), and `honki`, with its own baseline `tests/baseline/honki.txt`.
 
 Target under one second for the built acceptance workload via in-process `libtcc` JIT.

@@ -52,6 +52,10 @@ its entry, and its review checks the fix.
 * Proofs §4.1: "an `invariant` is a proof obligation only" leaves open
   whether an unproven one in an unverified function is an error.
 
+* testing.md "Compiler stages": "each running the acceptance suite" covers
+  the `honkc` fixed point, which stages §6.3 defines only by byte-identical
+  build output. Fix: apply it to `honk0`, `honkc0`, and `honki` only.
+
 ## Cases
 
 * `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,
