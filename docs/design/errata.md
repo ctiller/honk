@@ -79,6 +79,16 @@ its entry, and its review checks the fix.
   `assert` keeps behind `sorry` or `fuzz` (proofs §4.1), which
   `assert_narrow_keeps_check` expects.
 
+* `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives
+  the same exit and stdout, so the else arm's shared check is unevidenced.
+* `tests/runtime/heap_pop_empty.honk`: `sift_hole`'s check gives the same
+  outcome, so "the sifts never run on an empty heap" is unevidenced.
+* Ten cases name the `Check` member they perform but no longer observe it
+  (`overflow_checked_by_default`, `div_euclid_overflow_i16`/`_i32`,
+  `convert_checked_by_default`, `convert_wider_slot`, `nonneg_division_wrap`,
+  `folded_overflow_aborts`, `assert_statement_fails`, `narrow_negate_wider_slot`,
+  `for_end_global_names`). Fix: a handler reporting the operands.
+
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the
