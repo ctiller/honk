@@ -15,6 +15,7 @@ import .types;
 import .decls;
 import .expr;
 import .stmt;
+import .array;
 
 struct Root { depth: i64, name: i64 }
 
@@ -179,4 +180,89 @@ fn check_store_root(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, e: i6
     var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {root_name(a, src, r)}, which does not outlive the destination");
     error(g, a.nodes[e].pos, m);
+}
+
+// A shrink of the array at place recv (§5.1, §5.2): the locals in scope
+// whose references or slices are rooted in it are its candidate holders;
+// it is judged after the function's body, when their later uses are known.
+fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
+    let o = owner(g, a, recv);
+    if o.name < 0 { return; }
+    let first = g.held.len;
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name >= 0 && s.name != o.name && s.rname == o.name && s.rdepth == o.depth && holds_view(g, if s.is_ref { -1 } else { s.ty }) {
+            g.held.push(s.offset);
+            g.held.push(s.name);
+        }
+    }
+    g.shrinks.push(Shrink { node: e, op: op, arr: o.name, from: g.loop_from, to: g.loop_to, first: first, n: (g.held.len - first) / 2, exits: g.returns_next });
+}
+
+// Judges the current function's shrinks: none while a holder is still
+// used, later in the function or, inside a loop it was declared outside,
+// anywhere in the loop.
+fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, first: i64) {
+    for i in first..g.shrinks.len {
+        if failed(g) { return; }
+        let sh = g.shrinks[i];
+        if sh.exits { continue; }   // a return follows: nothing after it runs
+        let at = a.nodes[sh.node].pos;
+        for c in 0..sh.n {
+            let off = g.held[sh.first + 2 * c];
+            let name = g.held[sh.first + 2 * c + 1];
+            let decl = a.toks[name].pos;
+            for k in 0..a.nodes.len {
+                let n = a.nodes[k];
+                if n.pos < from || n.pos >= to || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
+                match n.e { Ident _ => {}, _ => { continue; } }
+                let later = n.pos > a.nodes[sh.node].end;
+                let in_loop = sh.from >= 0 && decl < sh.from && n.pos >= sh.from && n.pos < sh.to;
+                if later || in_loop {
+                    var m: u8[>..] = [];
+                    let what: const u8[:] = if sh.op == M_POP { "pop" } else if sh.op == M_CLEAR { "clear" } else if sh.op == M_POP_N { "pop_n" } else { "resize" };
+                    format(m, f"cannot {what} {name_text(a, src, sh.arr)} while {name_text(a, src, name)} is still used");
+                    error(g, at, m);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// A view stored into a local container roots the container there too.
+fn root_container(g: Prog&, a: hast::Ast&, recv: i64, x: i64) {
+    let r = root(g, a, x);
+    if r.name < 0 { return; }
+    match a.nodes[recv].e {
+        Ident _ => {
+            let k = lookup_by_offset(g, g.naux[recv]);
+            if k >= 0 && !g.scopes[k].is_ref && g.scopes[k].rname < 0 { g.scopes[k].rdepth = r.depth; g.scopes[k].rname = r.name; }
+        },
+        _ => {},
+    }
+}
+
+// An assignment to a holder L (or a field of it) that holds views in one
+// field only re-roots L where the new value is (a later shrink of the old
+// root no longer concerns it).
+fn reroot(g: Prog&, a: hast::Ast&, l: i64, v: i64) {
+    let rt = place_root(a, l);
+    if rt < 0 { return; }
+    let k = lookup_by_offset(g, g.naux[rt]);
+    if k < 0 || g.scopes[k].is_ref { return; }
+    let t = g.scopes[k].ty;
+    if rt != l && view_fields(g, t) != 1 { return; }
+    let r = root(g, a, v);
+    g.scopes[k].rdepth = r.depth;
+    g.scopes[k].rname = r.name;
+}
+
+fn view_fields(g: Prog&, t: i64) -> i64 {
+    let u = g.types[t];
+    if u.k != TK.Struct { return if holds_view(g, t) { 1 } else { 0 }; }
+    var n = 0;
+    let s = g.structs[u.a];
+    for i in 0..s.n { n += view_fields(g, g.flds[s.first + i].ty); }
+    return n;
 }
