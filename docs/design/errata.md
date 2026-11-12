@@ -44,6 +44,26 @@ its entry, and its review checks the fix.
 * Language §11.1's duplicate-declaration rule leaves duplicate programs,
   named proofs, and capability members unaddressed.
 
+* Targets §5.1, testing.md: `honki` judges proof-phase rejections "with the
+  reference checker", which decides no proofs; nothing in the reference gives
+  those 256 verdicts.
+* Targets §5.3: a compiled outcome is always one `honki` gives, yet rewrites
+  may remove a `Check` behind a `sorry`, `fuzz`, or admitted obligation, which
+  may be false.
+* Targets §5.1: no outcome for `exit(code)` (language §9.3), and the trace
+  carries no exit status, though cases compare `exit`.
+* Targets §5.1: `Check::stack` depends on §10.4's stack budget and per-target
+  frame constant, which no `honki` run parameter fixes.
+* Targets §5.3: nothing relates a backend's `ExecFn` to the `Fn` its
+  `requires` is over.
+* Targets §5.3: "not yet proven" states status in a design document.
+* testing.md "Adequacy": "every mutant fails some case" cannot hold for
+  mutants the acceptance contract cannot observe (an inlining budget).
+* testing.md "Baselines": whether `honki`, which has no baseline yet, counts
+  among "every other implementation" for `shared` is open.
+* `honkc/README.md`, `stdlib/README.md` link `ExecFn` and `lower` to §5, not
+  §5.3.
+
 ## Cases
 
 * `tests/coverage/tcc_call_forms_ok.honk`: `var r .= xs; r = run() { [2, 3] };`

@@ -42,7 +42,7 @@ A `README.md` elsewhere is an index and makes no claims of its own.
   top-level section is one file with its subsections unless it exceeds
   7 KB; then each subsection is its own file.
 * **Other documents (`docs/`)**: at most **10 KB** per file.
-* **Implementation files (`crates/`, `honkc/`, `stdlib/`)**: at most
+* **Code files (`crates/`, `honkc/`, `honki/`, `stdlib/`)**: at most
   **750 lines of code (LOC)** per file. `#[path]`, `include!`,
   `include_str!`, `include_bytes!`, C `.inc`/`.c` `#include` stitching,
   numbered file shards (`_part1`, `_part2`), and lint-suppression

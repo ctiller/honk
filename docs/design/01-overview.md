@@ -55,6 +55,8 @@ congruence closure, `omega` linear arithmetic, certified bit-vector
 decision) elaborates surface proofs into a DAG-shared Lean kernel proof
 artifact verified by the Lean kernel checker.
 
-Code transformations (such as bounds-check elimination) and target
-backends (`lower(p, target)`) operate over the library representation
-`ExecFn` coupled to its ghost model `fn_model(f: const ExecFn&) -> Fn`.
+The reference checker and the reference interpreter `honki`, reviewed Honk
+code, define the language alongside this prose (targets §5). Code
+transformations (such as bounds-check elimination) and target backends
+(`lower(p, target)`) operate over the library representation `ExecFn` and
+owe agreement with `honki`.

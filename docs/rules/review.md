@@ -5,6 +5,8 @@ falsification review before landing. This includes test inputs, oracles,
 negative controls, and changes to what the test harness counts as passing. An author
 does not approve or land their own contract changes.
 
+The reference checker and `honki` (`honki/`) are specification
+([targets §5](../design/05-reference-semantics.md)) and are reviewed as such.
 **Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`) does not require a review gate.**
 Its author may commit and land implementation changes directly after running the
 applicable gates, climbing the reviewed acceptance tests. Implementations, internal APIs,
@@ -98,7 +100,7 @@ cases the compiler fails, which running the suite reproduces.
 ## Gates
 
 * **Size caps and code hygiene** ([`README.md#size-caps-and-code-hygiene`](README.md#size-caps-and-code-hygiene)):
-  every design doc <= 7 KB, every other doc <= 10 KB, every implementation source file <= 750 LOC.
+  every design doc <= 7 KB, every other doc <= 10 KB, every code file <= 750 LOC.
 * **Neutrality** ([`README.md#neutrality`](README.md#neutrality)): no model, vendor, or agent names or trailers.
 * **Rust workspace** (`crates/`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
 * **Generated C99**: Compile emitted C with `-std=c99 -pedantic -Wall -Wextra -Werror` under the native compiler (plus ASan/UBSan in sanitizer runs) and in-process via `libtcc` JIT.

@@ -9,7 +9,7 @@ the language to match it.
 
 | Directory | Role |
 |---|---|
-| `docs/design/`, `docs/rules/` | Durable language, effect, proof, target, and repository contracts |
+| `docs/design/`, `docs/rules/`, `honki/` | Durable language, effect, proof, target, and repository contracts |
 | `tests/` | Durable Honk inputs, handwritten oracles, negative controls, and rejection diagnostics |
 | `crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/` | Replaceable implementation and library code (<= 750 LOC per file) |
 
@@ -43,7 +43,7 @@ wrong_stdout: """
 ---
 ```
 
-Both `honk0 test` and `honkc test` implement the acceptance runner directly,
+`honk0 test` and `honkc test` implement the acceptance runner directly,
 passing each test case through the compiler, executing positive cases in-process
 via `libtcc` (`--jit`) or through emitted C99 and the native toolchain, and
 checking that every `spec` entry resolves to a heading in `docs/design/`. Each
@@ -52,6 +52,12 @@ concurrent runs share no scratch files, and an empty standard input. The contrac
 or rejection and native exit status, stdout, stderr, and declared file effects.
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
+
+`honki` is not a compiler and emits no C: it judges each case with the
+reference checker and runs each accepted program by interpretation
+([targets §5.1](../design/05-reference-semantics.md)), comparing the run's
+outcome and output trace with the same oracles. It runs ok and rejection
+cases, not tool cases.
 
 ## Tool cases
 
@@ -73,7 +79,8 @@ compares:
   as a set.
 
 Each comparison it makes has a `wrong_` control that must not match
-(`wrong_writes` fails to match when its set differs). Only `honk0` skips
+(`wrong_writes` fails to match when its set differs). `honki` runs no tool
+cases. Of the compilers, only `honk0` skips
 cases, those whose command or options tools §7.6 leaves out of its subset;
 `honkc` runs every tool case.
 
@@ -138,10 +145,30 @@ blank lines and lines starting with `#` are ignored.
 * Removing an entry needs no review. Adding one is a contract change,
   reviewed with the case it names ([review.md](review.md)), or as a set in a
   [large change](review.md#large-changes).
+* Lines `## shared`, `## lag`, `## unsound`, and `## incomplete` divide a
+  baseline into sections, and every entry is in the first that fits:
+  `shared` when every other implementation's baseline lists it; `lag` when
+  another implementation passes it with every phase checked; `unsound` for
+  a rejection case the implementation accepts; `incomplete` otherwise.
+
+## Adequacy
+
+The suite is large enough when it is mutation adequate against the
+reference checker and `honki` ([targets §5](../design/05-reference-semantics.md)):
+every branch of their code is reached by some case, and every mutant (a
+small change such as a flipped comparison, a dropped check, or a swapped
+outcome) fails some case. The same measure applies to `honk0` and `honkc`.
+Cases take their oracles from the specification's prose. Once `honki` is
+adequate, generated programs may take it as their oracle to test the
+compilers.
+
+Coverage work proceeds in rounds: each implementation's behavior that no case
+reaches is collected, the collections are consolidated into questions where
+the specification is silent, and the answered questions are written as cases.
 
 ## Compiler stages
 
-Progress is measured deterministically across three stages:
+Progress is measured deterministically across four stages:
 
 1. **`honk0`**: `cargo run --bin honk0 -- test` runs the acceptance suite through `honk0`
    (with proof syntax parsed and erased under `--admit`).
@@ -151,5 +178,9 @@ Progress is measured deterministically across three stages:
 3. **`honkc` fixed point (stages 2 and 3)**: `build/honkc0 build honkc/main.honk -o build/honkc`
    and `build/honkc build honkc/main.honk -o build/honkc_stage3` must emit byte-identical C
    and DAG-shared Lean kernel proof artifacts, verified by both `honkc` and `crates/lean-kernel`.
+
+4. **`honki`**: the reference checker and interpreter run the acceptance
+   suite's ok and rejection cases by interpretation, with their own baseline,
+   `tests/baseline/honki.txt`.
 
 Target under one second for the built acceptance workload via in-process `libtcc` JIT.
