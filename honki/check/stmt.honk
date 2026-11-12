@@ -6,6 +6,7 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .linear;
 import .decls;
 import .expr;
 import .call;
@@ -40,6 +41,13 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
     g.body_block = false;
     g.depth++;
     var t = g.t_unit;
+    // A deferred statement runs where the block exits (§6.6).
+    var exit = if tail >= 0 { a.nodes[tail].end } else { 0 };
+    for i in 0..stmts.n { let s = hast::at(a, stmts, i); if a.nodes[s].end > exit { exit = a.nodes[s].end; } }
+    for i in 0..stmts.n {
+        let s = hast::at(a, stmts, i);
+        match a.nodes[s].e { Defer _ => { g.defr.push(a.nodes[s].pos); g.defr.push(a.nodes[s].end); g.defr.push(exit); }, _ => {} }
+    }
     for i in 0..stmts.n {
         let s = hast::at(a, stmts, i);
         var next_returns = false;
@@ -66,6 +74,71 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
     return t;
 }
 
+// `r .= x` (§3.8): the reference binding r now names x's storage (or
+// what the reference x names).
+fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64) {
+    let lt = check(g, a, src, l, -1);
+    if failed(g) { return; }
+    var k = -1;
+    match a.nodes[l].e {
+        Ident _ => { if g.nref[l] { k = lookup_by_offset(g, g.naux[l]); } },
+        _ => { if g.nref[l] { unsupported(g, a.nodes[e].pos, "rebinding a reference field or element"); return; } },
+    }
+    if k < 0 { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
+    if !g.scopes[k].mutable {
+        var m: u8[>..] = [];
+        format(m, f"cannot rebind {name_text(a, src, g.scopes[k].name)}: a let reference binding is not rebound");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+    let rt = check(g, a, src, r, lt);
+    if failed(g) { return; }
+    let is_refv = g.types[rt].k == TK.Ref;
+    if is_refv { if g.types[rt].a != lt { mismatch(g, a, src, a.nodes[r].pos, lt, g.types[rt].a); return; } }
+    else {
+        if !is_place(g, a, r) { error(g, a.nodes[r].pos, ".= binds a reference: the value must name storage"); return; }
+        if settle(g, rt) != lt { mismatch(g, a, src, a.nodes[r].pos, lt, rt); return; }
+    }
+    // A writable binding cannot come to name read-only storage (§9.5).
+    if !g.scopes[k].ro && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
+        error(g, a.nodes[r].pos, "a writable reference binding cannot name read-only storage");
+        return;
+    }
+    let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
+    if rr.depth > g.scopes[k].depth {
+        var m: u8[>..] = [];
+        format(m, f"rebinding {name_text(a, src, g.scopes[k].name)} to {root_name(a, src, rr)}, which does not outlive it");
+        error(g, a.nodes[r].pos, m);
+        return;
+    }
+    g.scopes[k].rdepth = rr.depth;
+    g.scopes[k].rname = rr.name;
+    g.scopes[k].rname2 = -2;   // it names only that now
+}
+
+// Assigning a whole linear part of an immutable binding: allowed where it
+// was moved (the move pass judges that).
+fn reinit(g: Prog&, a: hast::Ast&, l: i64, t: i64) -> bool {
+    if !linear(g, t) { return false; }
+    let root = owned_root(g, a, l);
+    if root < 0 || g.nref[root] { return false; }
+    let k = lookup_by_offset(g, g.naux[root]);
+    return k >= 0 && !g.scopes[k].mutable;
+}
+
+// Where the code at source offset pos runs: a deferred statement's, where
+// its block exits.
+fn effective(g: Prog&, pos: i64) -> i64 {
+    var best = -1;
+    var at = pos;
+    var i = 0;
+    while i < g.defr.len {
+        if g.defr[i] <= pos && pos <= g.defr[i + 1] && g.defr[i] > best { best = g.defr[i]; at = g.defr[i + 2]; }
+        i += 3;
+    }
+    return at;
+}
+
 fn in_loop(g: Prog&, a: hast::Ast&, e: i64, what: const u8[:]) {
     if g.loops == 0 { error(g, a.nodes[e].pos, what); }
 }
@@ -76,9 +149,21 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Block b => { return check_block(g, a, src, b.stmts, b.tail, want); },
         If x => {
             expect(g, a, src, x.cond, g.t_bool);
+            // What each path leaves its references rooted in joins (§9.8).
+            let ns = g.scopes.len;
+            let before = save_roots(g, ns);
             let t = check(g, a, src, x.then_b, want);
-            if x.else_b < 0 { return g.t_unit; }
+            let after_then = save_roots(g, ns);
+            restore_roots(g, before, ns);
+            if x.else_b < 0 {
+                if t != g.t_never { join_roots(g, after_then, ns); }
+                g.rsv_top = before;
+                return g.t_unit;
+            }
             let f = check(g, a, src, x.else_b, if t == g.t_never { want } else { settle(g, t) });
+            if f == g.t_never { restore_roots(g, after_then, ns); }
+            else if t != g.t_never { join_roots(g, after_then, ns); }
+            g.rsv_top = before;
             let j = join(g, a, src, n.pos, settle(g, t), settle(g, f));
             // A read-only branch makes a joined view read-only (§9.5).
             if g.types[j].k == TK.Slice && (branch_ro(g, a, x.then_b) || branch_ro(g, a, x.else_b)) { return mk(g, TK.Slice, g.types[j].a, 1); }
@@ -116,7 +201,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 let f = find_fn(g, a, src, r.from.tok);
                 if f < 0 { unknown(g, a, src, n.pos, "unknown function: ", r.from.tok); return g.t_never; }
                 g.nx[e] = f;
-                if r.vals.n == 1 { expect(g, a, src, hast::at(a, r.vals, 0), g.fns[f].ret); }
+                if r.vals.n == 1 { expect(g, a, src, hast::at(a, r.vals, 0), g.fns[f].ret); consume(g, a, src, hast::at(a, r.vals, 0)); }
                 else if g.fns[f].ret != g.t_unit && !failed(g) { error(g, n.pos, "return from a function with a result needs a value"); }
                 return g.t_never;
             }
@@ -126,6 +211,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             } else {
                 if r.vals.n > 1 { unsupported(g, n.pos, "returning several values"); }
                 expect(g, a, src, hast::at(a, r.vals, 0), g.ret);
+                consume(g, a, src, hast::at(a, r.vals, 0));
                 check_return_root(g, a, src, hast::at(a, r.vals, 0), n.pos);
             }
             return g.t_never;
@@ -185,7 +271,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         With w => { return check_with(g, a, src, e, w.binder, w.handler, w.tyargs, w.args, w.members, w.inline, w.body, want); },
         Resume r => {
             if g.ctl_resume < 0 { error(g, n.pos, "resume is only valid in an effect member's body"); return g.t_never; }
-            if r.val >= 0 { expect(g, a, src, r.val, g.ctl_resume); }
+            if r.val >= 0 { expect(g, a, src, r.val, g.ctl_resume); consume(g, a, src, r.val); }
             else if g.ctl_resume != g.t_unit && g.ctl_resume != g.t_never && !failed(g) { error(g, n.pos, "resume needs a value"); }
             return g.t_never;
         },
@@ -193,6 +279,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             if g.ctl_with < 0 && g.ctl_region < 0 && g.ctl_resume < 0 { error(g, n.pos, "unwind is only valid in an effect member's body"); return g.t_never; }
             if u.val >= 0 {
                 let ut = settle(g, expect(g, a, src, u.val, g.ctl_region));
+                consume(g, a, src, u.val);
                 if g.ctl_region < 0 && g.ctl_unwound < 0 { g.ctl_unwound = ut; }
             }
             g.nx[e] = g.ctl_with;
@@ -401,14 +488,15 @@ fn lookup_by_offset(g: Prog&, off: i64) -> i64 {
 
 fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, lhs: hast::List, rhs: hast::List) {
     if lhs.n != 1 || rhs.n != 1 { unsupported(g, a.nodes[e].pos, "a multiple assignment"); return; }
-    if op == htok::Kind.DotAssign { unsupported(g, a.nodes[e].pos, "a reference rebinding .="); return; }
     let l = hast::at(a, lhs, 0);
     let r = hast::at(a, rhs, 0);
+    if op == htok::Kind.DotAssign { check_rebind(g, a, src, e, l, r); return; }
     let t = check(g, a, src, l, -1);
-    writable(g, a, src, l, op == htok::Kind.Assign);
+    if op == htok::Kind.Assign && reinit(g, a, l, t) { g.nmv[e] = true; } else { writable(g, a, src, l, op == htok::Kind.Assign); }
     if op == htok::Kind.Assign {
         expect(g, a, src, r, t);
         no_implicit_copy(g, a, src, r, t);
+        consume(g, a, src, r);
         check_store_root(g, a, src, owner(g, a, l), r);
         if holds_view(g, t) { reroot(g, a, l, r); }
         return;
@@ -423,7 +511,7 @@ fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
 fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::DeclKind, names: hast::List, tn: i64, inits: hast::List, rebind: bool) {
     let pos = a.nodes[e].pos;
     if names.n != 1 || inits.n != 1 { unsupported(g, pos, "a declaration of several names or without a value"); return; }
-    if rebind { unsupported(g, pos, "a reference binding .="); return; }
+
     match kind {
         Atomic => { unsupported(g, pos, "an atomic local"); return; },
         _ => {},
@@ -432,7 +520,19 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     var t = -1;
     if tn >= 0 { t = resolve(g, a, src, tn); }
     var is_ref = false;
-    if t >= 0 && g.types[t].k == TK.Ref {
+    if rebind {
+        // `let r .= x`: r names x's storage, or what the reference x names.
+        let target = if t >= 0 && g.types[t].k == TK.Ref { g.types[t].a } else { t };
+        let it = check(g, a, src, init, target);
+        if failed(g) { return; }
+        if g.types[it].k == TK.Ref { t = g.types[it].a; }
+        else {
+            if !is_place(g, a, init) { error(g, a.nodes[init].pos, ".= binds a reference: the initializer must name storage"); return; }
+            t = settle(g, it);
+        }
+        if target >= 0 && t != target { mismatch(g, a, src, pos, target, t); return; }
+        is_ref = true;
+    } else if t >= 0 && g.types[t].k == TK.Ref {
         let target = g.types[t].a;
         let it = check(g, a, src, init, target);
         if g.types[it].k == TK.Ref { if g.types[it].a != target && !failed(g) { mismatch(g, a, src, pos, t, it); } }
@@ -449,12 +549,13 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
         t = settle(g, check(g, a, src, init, -1));
         if g.types[t].k == TK.Ref { t = g.types[t].a; is_ref = true; }
         // An untyped binding of a non-fixed lvalue binds it by reference (§4.1).
-        else if non_fixed(g, t) && !rvalue(g, a, init) {
+        else if non_fixed(g, t) && !rvalue(g, a, init) && !(linear(g, t) && !is_place(g, a, init)) {
             if !is_place(g, a, init) && !failed(g) { error(g, a.nodes[init].pos, "a non-fixed value bound by reference must name storage"); }
             is_ref = true;
         }
         if t == g.t_never || t == g.t_unit { unsupported(g, pos, "a binding of () or never"); }
     }
+    if !is_ref { consume(g, a, src, init); }
     let mutable = kind == hast::DeclKind.Var;
     let pred, binder = refinement(g, a, src, tn);
     if pred >= 0 { g.nx[e] = pred; let slot = check_pred(g, a, src, pred, binder, t); g.nx[pred] = slot; }
@@ -463,6 +564,7 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     var ro = kind == hast::DeclKind.Const;
     if is_ref && tn >= 0 { let dt = resolve(g, a, src, tn); if g.types[dt].k == TK.Ref && g.types[dt].b == 1 { ro = true; } }
     if is_ref && tn < 0 && ref_of_read_only(g, a, init) { ro = true; }
+    if rebind && is_place(g, a, init) && read_only_path(g, a, init) { ro = true; }
     g.scopes[g.scopes.len - 1].ro = ro;
     // An unmarked borrow grants append, or read when read-only (§9.6).
     if is_ref { g.scopes[g.scopes.len - 1].right = if ro { 1 } else { 2 }; }
