@@ -25,30 +25,26 @@ its entry, and its review checks the fix.
   `tests/coverage/tce_reorder_unchecked_cast.honk` reorders `a: x as! i32`
   (open question F12).
 
-* Targets §5.1, testing.md: `honki` judges proof-phase rejections "with the
-  reference checker", which decides no proofs; nothing in the reference gives
-  those 256 verdicts.
-* Targets §5.3: a compiled outcome is always one `honki` gives, yet rewrites
-  may remove a `Check` behind a `sorry`, `fuzz`, or admitted obligation, which
-  may be false.
-* Targets §5.1: no outcome for `exit(code)` (language §9.3), and the trace
-  carries no exit status, though cases compare `exit`.
-* Targets §5.1: `Check::stack` depends on §10.4's stack budget and per-target
-  frame constant, which no `honki` run parameter fixes.
-* Targets §5.3: nothing relates a backend's `ExecFn` to the `Fn` its
-  `requires` is over.
-* Targets §5.3: "not yet proven" states status in a design document.
-* testing.md "Adequacy": "every mutant fails some case" cannot hold for
-  mutants the acceptance contract cannot observe (an inlining budget).
-* testing.md "Baselines": whether `honki`, which has no baseline yet, counts
-  among "every other implementation" for `shared` is open.
-* `honkc/README.md`, `stdlib/README.md` link `ExecFn` and `lower` to §5, not
-  §5.3.
 
 * testing.md: ok-case stdout is compared "exactly", yet every runner reads
   `\r\n` as `\n` first; a case expecting `hi\n` passes on output `hi\r\n`.
 * Tools §7.6: §7.1's `--help`, `-h`, and `-V` are not in the subset's option
   list, so read strictly `honk0` skips the three `*_help` tool cases it runs.
+
+* Effects §3.3, language §9.3 and §7.8 omit a `Check` behind any proof block
+  or proof; targets §5.3 keeps one behind `sorry`, `fuzz`, or `--admit`.
+* Targets §5.3: a check removed on a function's own `requires` is unconditional
+  only if every caller proves that `requires`, which nothing demands.
+* testing.md: a `witness` need not meet the called function's `requires`, so
+  it can confirm a false rejection; the `honki` paragraph still says it
+  judges every rejection case.
+* Targets §5.1: §10.4's abstract frame counts what an implementation keeps on
+  the native stack, so stack parameters do not fix where `Check::stack` fires;
+  §5.1 gives workers a budget though threads are outside `honki`.
+* Targets §5.3: a backend gets one `Fn`, without the definitions it reaches;
+  §1 says every transformation works on `Fn`, §5.3 that representations are
+  the compiler's own.
+* testing.md "Adequacy": `docs/status/` records no coverage yet.
 
 ## Cases
 

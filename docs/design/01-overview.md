@@ -58,5 +58,5 @@ artifact verified by the Lean kernel checker.
 The reference checker and the reference interpreter `honki`, reviewed Honk
 code, define the language alongside this prose (targets §5). Code
 transformations (such as bounds-check elimination) and target backends
-(`lower(p, target)`) operate over the library representation `ExecFn` and
-owe agreement with `honki`.
+(`lower(p, target)`) operate over the checked representation `Fn` and owe
+agreement with `honki`.

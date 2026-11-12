@@ -18,9 +18,9 @@ or both.
   (effects §3, language §6.6, §7.9) directly, not through effect lowering
   (effects §3.2).
 * A run ends in one **outcome**: normal completion with its value; a
-  `return`, `break`, or `continue`; an unwind to its target; an unhandled
-  `Check` operation of a given kind or an `Abort` (effects §3.3); **stuck**;
-  or **out of fuel**. The outcome carries the run's **output trace**: what it
+  `return`, `break`, or `continue`; an unwind to its target; an `exit` with
+  its status (language §9.3); an unhandled `Check` operation of a given kind
+  or an `Abort` (effects §3.3); **stuck**; or **out of fuel**. The outcome carries the run's **output trace**: what it
   wrote to standard output, standard error, and files, in order.
 * `honki` defines the **platform capabilities** (effects §3.5) itself, in
   place of the standard library's defaults that call native code: writes go
@@ -34,9 +34,12 @@ or both.
   uses a moved value, moves one twice, or ends a value's scope without its
   move or discharge is stuck. That no program the reference checker accepts
   gets stuck is a theorem relating the two.
-* A run is a function of the program, its inputs, and one **tape** of
-  choices (proofs §4.5), from which `Fuzz` draws are taken. Floating-point
-  operations follow IEEE 754.
+* A run is a function of the program, its inputs, one **tape** of choices
+  (proofs §4.5), from which `Fuzz` draws are taken, and its **stack
+  parameters**: each program's and worker's stack budget and the per-target
+  frame constant (language §10.4), within the bounds §10.4 sets. A call
+  into a recursive cycle past the budget is `Check::stack`, as §10.4 says.
+  Floating-point operations follow IEEE 754.
 * The reference checker and `honki` are written in a subset of Honk (pure,
   first-order, with ADTs and structural recursion on fuel) that a small
   exporter translates to Lean (proofs §4.3).
