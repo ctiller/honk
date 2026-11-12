@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::diag::Line;
 use crate::parser::Parser;
+use crate::parser::recover::excl_lend_starts;
 use crate::token::TType;
 
 fn bin_prec(t: TType) -> i32 {
@@ -504,19 +505,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.finish(id, self.prev_loc())
             }
             // An `excl` lend (§9.6) is not modeled by honk0: accept and ignore it.
-            TType::Ident
-                if self.is_contextual("excl")
-                    && matches!(
-                        self.lex.next,
-                        TType::Ident
-                            | TType::SelfKw
-                            | TType::LParen
-                            | TType::ColonColon
-                            | TType::BitAnd
-                    ) =>
-            {
+            TType::Ident if self.is_contextual("excl") && excl_lend_starts(self.lex.next) => {
                 self.advance();
-                let e = self.parse_unary();
+                let e = self.parse_excl_operand(line);
                 self.ast.nodes[e].excl_at = Some(line);
                 e
             }

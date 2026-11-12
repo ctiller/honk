@@ -2,10 +2,65 @@
 //! resynchronizing after a parse error.
 
 use super::Parser;
+use crate::ast::{NodeId, NodeKind};
 use crate::diag::{Diagnostic, Line};
 use crate::token::TType;
 
+/// Whether a token after `excl` begins the operand of an `excl` lend.
+pub fn excl_lend_starts(t: TType) -> bool {
+    !matches!(
+        t,
+        TType::Eof
+            | TType::RParen
+            | TType::RBracket
+            | TType::RCurly
+            | TType::Comma
+            | TType::Semi
+            | TType::Colon
+            | TType::Dot
+            | TType::Assign
+            | TType::Arrow
+            | TType::FatArrow
+    )
+}
+
 impl Parser<'_, '_> {
+    /// An `excl` lend's operand is a place, `&` of one, or a call (language §9.6);
+    /// an `if`, `match`, or block is parsed whole and rejected.
+    pub fn parse_excl_operand(&mut self, line: Line) -> NodeId {
+        let e = if matches!(
+            self.lex.token,
+            TType::If | TType::Match | TType::Block | TType::LCurly
+        ) {
+            let (sl, se) = (self.stmt_level, self.stmt_ended);
+            self.stmt_level = false;
+            let e = self.parse_expr();
+            (self.stmt_level, self.stmt_ended) = (sl, se);
+            e
+        } else {
+            self.parse_unary()
+        };
+        let place = |k: &NodeKind| {
+            matches!(
+                k,
+                NodeKind::Ident { .. } | NodeKind::Dot { .. } | NodeKind::Index { .. }
+            )
+        };
+        let ok = match &self.ast.nodes[e].kind {
+            NodeKind::Unary {
+                op: TType::BitAnd,
+                expr,
+            } => place(&self.ast.nodes[*expr].kind),
+            NodeKind::Call { .. } => true,
+            k => place(k),
+        };
+        if !ok {
+            let msg = "`excl` lends only a place, `&` of one, or a call returning `excl`";
+            self.fail_at(line, msg);
+        }
+        e
+    }
+
     pub fn fail(&mut self, msg: impl Into<String>) {
         let l = self.loc();
         self.fail_at(l, msg);

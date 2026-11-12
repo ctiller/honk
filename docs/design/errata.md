@@ -10,9 +10,6 @@ its entry, and its review checks the fix.
 
 ## Design
 
-* Tools §7.5: "the modules of their own package they import" leaves direct
-  versus transitive imports open, and "in source order" does not order lines
-  across files (§7.2 does, for diagnostics).
 * Tools §7.1 `build foo` with no file `foo`: whether the default output
   equal to the input is a usage error (2) or an unreadable input (1) is not
   ordered.
@@ -24,44 +21,42 @@ its entry, and its review checks the fix.
   `tests/codegen/named_init_order.honk` reorders `c: p.b, a: p.a` and
   `tests/coverage/tce_reorder_unchecked_cast.honk` reorders `a: x as! i32`
   (open question F12).
-
-
 * testing.md: ok-case stdout is compared "exactly", yet every runner reads
   `\r\n` as `\n` first; a case expecting `hi\n` passes on output `hi\r\n`.
 * Tools §7.6: §7.1's `--help`, `-h`, and `-V` are not in the subset's option
   list, so read strictly `honk0` skips the three `*_help` tool cases it runs.
 
-* Effects §3.3, language §9.3 and §7.8 omit a `Check` behind any proof block
-  or proof; targets §5.3 keeps one behind `sorry`, `fuzz`, or `--admit`.
-* Targets §5.3: a check removed on a function's own `requires` is unconditional
-  only if every caller proves that `requires`, which nothing demands.
-* testing.md: a `witness` need not meet the called function's `requires`, so
-  it can confirm a false rejection; the `honki` paragraph still says it
-  judges every rejection case.
-* Targets §5.1: §10.4's abstract frame counts what an implementation keeps on
-  the native stack, so stack parameters do not fix where `Check::stack` fires;
-  §5.1 gives workers a budget though threads are outside `honki`.
-* Targets §5.3: a backend gets one `Fn`, without the definitions it reaches;
-  §1 says every transformation works on `Fn`, §5.3 that representations are
-  the compiler's own.
-
-* Language §7.8 makes a failed `decreases` an error only in `proof` and
-  `verified(total)`; proofs §4.1 makes every contract of a `verified(...)`
-  function a static obligation, and honkc rejects one under
-  `verified(proven)`.
-* Proofs §4.1: "an `invariant` is a proof obligation only" leaves open
-  whether an unproven one in an unverified function is an error.
-
-* testing.md "Compiler stages": "each running the acceptance suite" covers
-  the `honkc` fixed point, which stages §6.3 defines only by byte-identical
-  build output. Fix: apply it to `honk0`, `honkc0`, and `honki` only.
+* Tools §7.5: "imports in resolution order" is defined nowhere; with two
+  imports sharing a third, honkc's order matches no stated one.
+* Language §14.1: `contractstmt` has no `by` slot, so `invariant P by { ... }`
+  (§6.4) and `decreases D by { ... }` (§7.8) parse as a proof expression,
+  which discharges P's own obligations, not the contract.
+* Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
+  assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
 ## Cases
 
-* `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,
-  and `init_order_variant.honk`: each expects a reordered named initializer
-  to be rejected, but §4.2 now counts its initializers (names, literals,
-  including `f"..."`) as plain, so the reorder is allowed.
-* `tests/proofs/loop_invariant_range_reject.honk`: `requires n >= 0` lets the
-  invariant fail on entry at `n == 0`, so the back-edge claim has no
-  evidence. Fix: `requires n >= 1 && n <= 100` and `tally(1); tally(3);`.
+* Cases a call's `requires` contradicts, now that it needs evidence at the
+  call (proofs §4.1): `tests/proofs/runtime_requires.honk` expects
+  `positive(-1)` to be checked at run time; `tests/coverage/syn_tracked_moves.honk`
+  (lines 32, 39, 43) and `syn_tracked_tail_move.honk` (line 34) call
+  `consume` where nothing shows `p.settled`, with no discharge.
+* Cases a loop contract or `decreases` contradicts, now that each needs
+  evidence outside `verified(...)` (proofs §4.1, language §6.4, §7.8):
+  `tests/tools/run_check_invariants.honk` uses `--check-invariants`, which
+  tools §7.1 no longer has, and `run_invariants_unchecked.honk` claims what
+  its absence means (both to delete or rewrite);
+  `tests/tools/obligations_decreases_unverified.honk` expects §7.8's failing
+  `g` to be reported `unverified` with exit 0; and
+  `tests/proofs/spec_and_proof_fn.honk`'s `spec fn tri` declares
+  `decreases n` with no `requires`, so `n` may be negative where it is
+  entered and nothing discharges it.
+* `tests/codegen/named_init_inplace.honk` reorders two `u8[]` fields, which
+  language §4.2 now forbids.
+* `tests/proofs/refinement_and_tracked.honk:45` calls `consume` without
+  evidence for its `requires` (proofs §4.1).
+* `tests/proofs/runtime_check_proven_reject.honk`: the call's `requires` is
+  also unprovable, so a compiler may first report it (15:24). Fix: give
+  `caller` `requires n > 0;`.
+* `tests/coverage/cgn_program_stack_no_params.honk:21` quotes §11.3's removed
+  "the budget is 8 MiB".

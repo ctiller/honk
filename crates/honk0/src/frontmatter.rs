@@ -372,6 +372,8 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("writes", Value::List(l)) => fm.writes = Some(l),
             ("wrong_writes", Value::List(l)) => fm.wrong_writes = Some(l),
             ("stdin", Value::Str(s)) => fm.stdin = Some(s),
+            // A proof-phase case's witness is for honki; compilers ignore it.
+            ("witness", Value::Str(_)) => {}
             ("timeout", Value::Str(s)) => {
                 if lookup_timeout(&s).is_none() {
                     return Err(format!(
@@ -383,7 +385,7 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             (
                 "spec" | "expect" | "stdout" | "wrong_stdout" | "stderr" | "wrong_stderr" | "exit"
                 | "wrong_exit" | "counterpart" | "phase" | "line" | "column" | "message"
-                | "timeout" | "command" | "files" | "writes" | "wrong_writes" | "stdin",
+                | "timeout" | "command" | "files" | "writes" | "wrong_writes" | "stdin" | "witness",
                 _,
             ) => return Err(format!("frontmatter key {k} has the wrong type")),
             _ => fm.unknown.push(k),

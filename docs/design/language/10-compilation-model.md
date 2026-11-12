@@ -66,14 +66,13 @@ gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
 32 TB) bounds the maximum number of concurrent worker threads (§11.2). Each
 program (§11.3) and worker runs on a native stack that holds its **budget** of
-abstract frames (8 MiB for a worker). An activation's abstract frame size is
-the total size (§13.2) of its parameters and of the fixed locals and
-temporaries it keeps on the native stack, plus a per-target constant of at
-most 64 bytes. The
-implementation sizes each real stack so that any chain of calls whose
-abstract frames fit the budget fits it; a backend that knows its real frame
-sizes may use them instead. A call into a recursive cycle past the budget is
-`Check::stack` (§7.8, §9.3).
+abstract frames; the target declares each budget and a **frame constant** of
+0 to 64 bytes (targets §5.1). An activation's abstract frame size is fixed by
+the source: the total size (§13.2) of its function's parameters and of every
+fixed local and temporary the function declares or its expressions produce,
+each counted once, plus the frame constant. The implementation sizes each real
+stack so that any chain of calls whose abstract frames fit the budget fits it.
+A call into a recursive cycle past the budget is `Check::stack` (§7.8, §9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
 

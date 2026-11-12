@@ -10,7 +10,8 @@ Rust crates as appropriate):
    handlers, and proof syntax.
 2. **`resolve`**: resolve imports, namespaces, and type names.
 3. **`erase_proofs`**: erase ghost declarations (`spec fn`, `proof`),
-   demands, and proof blocks (`by { ... }`).
+   demands, and proof blocks (`by { ... }`), keeping a `runtime_check()`
+   discharge's run-time check (proofs §4.1).
 4. **`typecheck`**: monomorphic specialization, reference roots, static
    writability, shrink rules, and row checking.
 5. **`lower_effects`**: lower `effect`, `handler`, `with`, and the
@@ -27,7 +28,8 @@ Rust crates as appropriate):
 
 * Full front end, static reference/writability/shrink checker, and
   AST-to-AST capability lowerer.
-* Library rewrites and `lower(p, target)` over `Fn` (targets §5.3).
+* Library rewrites and `lower(p, target)` over checked programs (targets
+  §5.3).
 * Built-in proof automation (simplification, congruence closure, `omega`,
   `bv_decide`) and DAG-shared Lean kernel proof export.
 * Self-hosted Lean kernel checker.
@@ -38,7 +40,8 @@ Rust crates as appropriate):
 mode (`--admit`) keeps it and treats every proof as `by sorry`: each `by
 { ... }`, `assert P by`, `calc` step, and `fuzz` discharge is assumed, not
 checked, while contracts keep their meaning and are assumed wherever a proof
-would establish them (proofs §4).
+would establish them (proofs §4). A `runtime_check()` discharge is not a
+proof and still checks at run time.
 
 ### Demands and evidence
 
@@ -63,7 +66,8 @@ any counterexample. Obligations take the evidence tiers of proofs §4.4.
    `honkc` and `crates/lean-kernel`.
 4. **`honki`**: the reference checker and interpreter (targets §5.1), built
    from `honki/` by `honkc`, run the acceptance suite's ok and rejection
-   cases by interpretation; `honki` emits no C.
+   cases by interpretation, a proof-phase rejection only by its witness
+   (testing.md); `honki` emits no C.
 
 ## 6.4 Implementation limits
 
