@@ -6,6 +6,8 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .rebind;
+import .optional;
 import .funval;
 import .nested;
 import .constfor;
@@ -40,6 +42,7 @@ fn join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> 
 
 fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tail: i64, want: i64) -> i64 {
     let mark = g.scopes.len;
+    let nmark = g.narrowed.len;
     let body = g.body_block;
     g.body_block = false;
     g.depth++;
@@ -80,50 +83,12 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
     }
     g.depth--;
     g.scopes.resize(mark);
+    g.narrowed.resize(nmark);
     return t;
 }
 
-// `r .= x` (§3.8): the reference binding r now names x's storage (or
-// what the reference x names).
-fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64) {
-    let lt = check(g, a, src, l, -1);
-    if failed(g) { return; }
-    var k = -1;
-    match a.nodes[l].e {
-        Ident _ => { if g.nref[l] { k = scope_of(g, l); } },
-        _ => { if g.nref[l] { unsupported(g, a.nodes[e].pos, "rebinding a reference field or element"); return; } },
-    }
-    if k < 0 { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
-    if !g.scopes[k].mutable {
-        var m: u8[>..] = [];
-        format(m, f"cannot rebind {name_text(a, src, g.scopes[k].name)}: a let reference binding is not rebound");
-        error(g, a.nodes[e].pos, m);
-        return;
-    }
-    let rt = check(g, a, src, r, lt);
-    if failed(g) { return; }
-    let is_refv = g.types[rt].k == TK.Ref;
-    if is_refv { if g.types[rt].a != lt { mismatch(g, a, src, a.nodes[r].pos, lt, g.types[rt].a); return; } }
-    else {
-        if !is_place(g, a, r) { error(g, a.nodes[r].pos, ".= binds a reference: the value must name storage"); return; }
-        if settle(g, rt) != lt { mismatch(g, a, src, a.nodes[r].pos, lt, rt); return; }
-    }
-    // A writable binding cannot come to name read-only storage (§9.5).
-    if !g.scopes[k].ro && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
-        error(g, a.nodes[r].pos, "a writable reference binding cannot name read-only storage");
-        return;
-    }
-    let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
-    if rr.depth > g.scopes[k].depth {
-        var m: u8[>..] = [];
-        format(m, f"rebinding {name_text(a, src, g.scopes[k].name)} to {root_name(a, src, rr)}, which does not outlive it");
-        error(g, a.nodes[r].pos, m);
-        return;
-    }
-    g.scopes[k].rdepth = rr.depth;
-    g.scopes[k].rname = rr.name;
-    g.scopes[k].rname2 = -2;   // it names only that now
-}
+
+
 
 // Assigning a whole linear part of an immutable binding: allowed where it
 // was moved (the move pass judges that).
@@ -161,19 +126,28 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
     match n.e {
         Block b => { return check_block(g, a, src, b.stmts, b.tail, want); },
         If x => {
-            expect(g, a, src, x.cond, g.t_bool);
+            check_cond(g, a, src, x.cond);
             // What each path leaves its references rooted in joins (§9.8).
             let ns = g.scopes.len;
             let before = save_roots(g, ns);
+            let nm = g.narrowed.len;
+            narrow_cond(g, a, x.cond, true);
             let t = check(g, a, src, x.then_b, want);
+            g.narrowed.resize(nm);
             let after_then = save_roots(g, ns);
             restore_roots(g, before, ns);
             if x.else_b < 0 {
                 if t != g.t_never { join_roots(g, after_then, ns); }
                 g.rsv_top = before;
+                // Past an exiting branch, what it excluded is not null.
+                if t == g.t_never { narrow_cond(g, a, x.cond, false); }
                 return g.t_unit;
             }
+            narrow_cond(g, a, x.cond, false);
             let f = check(g, a, src, x.else_b, if t == g.t_never { want } else { settle(g, t) });
+            g.narrowed.resize(nm);
+            if t == g.t_never && f != g.t_never { narrow_cond(g, a, x.cond, false); }
+            else if f == g.t_never && t != g.t_never { narrow_cond(g, a, x.cond, true); }
             if f == g.t_never { restore_roots(g, after_then, ns); }
             else if t != g.t_never { join_roots(g, after_then, ns); }
             g.rsv_top = before;
@@ -187,9 +161,12 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             let lt = g.loop_to;
             g.loop_from = n.pos;
             g.loop_to = a.nodes[e].end;
-            expect(g, a, src, w.cond, g.t_bool);
+            check_cond(g, a, src, w.cond);
             g.loops++;
+            let nm = g.narrowed.len;
+            narrow_cond(g, a, w.cond, true);
             check(g, a, src, w.body, -1);
+            g.narrowed.resize(nm);
             g.loops--;
             g.loop_from = lf;
             g.loop_to = lt;
@@ -253,10 +230,16 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         },
         VarDecl v => { check_var(g, a, src, e, v.kind, v.names, v.ty, v.inits, v.rebind); return g.t_unit; },
         Guard x => {
-            expect(g, a, src, x.cond, g.t_bool);
-            if x.else_b < 0 { return g.t_unit; }   // `guard c;` skips the rest of its block
-            let t = check(g, a, src, x.else_b, -1);
-            if t != g.t_never && !failed(g) { error(g, n.pos, "a guard's else block must not complete"); }
+            check_cond(g, a, src, x.cond);
+            if x.else_b >= 0 {
+                let nm = g.narrowed.len;
+                narrow_cond(g, a, x.cond, false);
+                let t = check(g, a, src, x.else_b, -1);
+                g.narrowed.resize(nm);
+                if t != g.t_never && !failed(g) { error(g, n.pos, "a guard's else block must not complete"); }
+            }
+            // `guard c;` skips the rest of its block: past it, c holds.
+            narrow_cond(g, a, x.cond, true);
             return g.t_unit;
         },
         Assert x => {
@@ -579,6 +562,10 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
         }
         t = target;
         is_ref = true;
+    } else if t >= 0 && g.types[t].k == TK.Opt {
+        // null, a reference, an optional, or storage to name (§3.8).
+        let it = check(g, a, src, init, t);
+        if !failed(g) && !widens(g, it, t) && !(settle(g, it) == g.types[t].a && is_place(g, a, init)) { mismatch(g, a, src, a.nodes[init].pos, t, it); }
     } else if t >= 0 {
         expect(g, a, src, init, t);
         no_implicit_copy(g, a, src, init, t);
@@ -601,6 +588,7 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     var ro = kind == hast::DeclKind.Const;
     if is_ref && tn >= 0 { let dt = resolve(g, a, src, tn); if g.types[dt].k == TK.Ref && g.types[dt].b == 1 { ro = true; } }
     if is_ref && tn < 0 && ref_of_read_only(g, a, init) { ro = true; }
+    if g.types[t].k == TK.Opt && g.types[t].b == 1 { ro = true; }
     if rebind && is_place(g, a, init) && read_only_path(g, a, init) { ro = true; }
     g.scopes[g.scopes.len - 1].ro = ro;
     // An unmarked borrow grants append, or read when read-only (§9.6).
