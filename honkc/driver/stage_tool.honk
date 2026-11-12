@@ -5,6 +5,7 @@ import os;
 import cg.runtime;
 import front.load_path;
 import .stage_util;
+import .stage_split;
 
 let HEX = "0123456789abcdef";
 
@@ -312,6 +313,29 @@ fn has_location_builtin(t: const u8[:]) -> bool {
 // path; a wrapper can change code generation without changing --version.
 fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
                      opt_flag: const u8[:], key: u8[>..]&) -> bool {
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-object-v5");
+    if !toolchain_hash(cc, rt_obj, opt_flag, h) { return false; }
+    var preprocess_args: const u8[:][>..] = [];
+    cc_program_args(preprocess_args, cc, opt_flag);
+    preprocess_args.push("-E");
+    preprocess_args.push("-P");
+    preprocess_args.push(c_path);
+    var preprocessed: u8[>..] = [];
+    var preprocess_err: u8[>..] = [];
+    if run_proc(preprocess_args[..], "", preprocessed, preprocess_err) != 0 { return false; }
+    if has_location_builtin(preprocessed) { return false; }
+    // GCC records the C filename in the object's symbol table even when
+    // preprocessing removes the source path from its text.
+    h = hash_part(h, file_name(c_path));
+    h = hash_part(h, preprocessed);
+    suite::hex_digits(key, h, 16);
+    return true;
+}
+
+// The compiler, its flags and the runtime object into h: the parts of an
+// object's key other than its C. False if the toolchain is not one the
+// cache identifies (see native_object_key).
+fn toolchain_hash(cc: const u8[:], rt_obj: const u8[:], opt_flag: const u8[:], h: u64&) -> bool {
     let cc_file = Fs::read_file(cc);
     let rt_file = Fs::read_file(rt_obj);
     var cc_bytes: u8[>..] = [];
@@ -338,17 +362,6 @@ fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
     var as_bytes: u8[>..] = [];
     if !read_all(cc1, cc1_bytes) || !read_all(assembler, as_bytes) { return false; }
 
-    var preprocess_args: const u8[:][>..] = [];
-    cc_program_args(preprocess_args, cc, opt_flag);
-    preprocess_args.push("-E");
-    preprocess_args.push("-P");
-    preprocess_args.push(c_path);
-    var preprocessed: u8[>..] = [];
-    var preprocess_err: u8[>..] = [];
-    if run_proc(preprocess_args[..], "", preprocessed, preprocess_err) != 0 { return false; }
-    if has_location_builtin(preprocessed) { return false; }
-
-    var h = suite::fnv_bytes(suite::fnv_start(), "native-object-v5");
     var compile_args: const u8[:][>..] = [];
     cc_program_args(compile_args, cc, opt_flag);
     for arg in compile_args { h = hash_part(h, arg); }
@@ -362,11 +375,6 @@ fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
     h = hash_part(h, specs);
     h = hash_part(h, search_dirs);
     h = hash_part(h, rt_bytes);
-    // GCC records the C filename in the object's symbol table even when
-    // preprocessing removes the source path from its text.
-    h = hash_part(h, file_name(c_path));
-    h = hash_part(h, preprocessed);
-    suite::hex_digits(key, h, 16);
     return true;
 }
 
@@ -375,7 +383,10 @@ fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
 // not LTO bytecode: unchanged builds must retain their inexpensive final link.
 // The ordinary key is included so all source, header, runtime and compiler
 // inputs already checked there remain part of this identity.
-fn lto_jobs() -> i64 {
+fn lto_jobs() -> i64 { return lto_jobs_upto(8); }
+
+// The processor count, at most cap; 1 if it is unknown.
+fn lto_jobs_upto(cap: i64) -> i64 {
     var a: const u8[:][>..] = [];
     a.push("nproc");
     var out: u8[>..] = [];
@@ -386,7 +397,7 @@ fn lto_jobs() -> i64 {
     for c in count {
         if c < '0' || c > '9' { return 1; }
         jobs = jobs * 10 + ((c - '0') as i64);
-        if jobs >= 8 { return 8; }
+        if jobs >= cap { return cap; }
     }
     return if jobs > 0 { jobs } else { 1 };
 }
@@ -531,6 +542,130 @@ fn cached_native_object(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:
     return true;
 }
 
+// Units compiled at once: the machine's processors, at most 16 (each GCC
+// may take a few hundred megabytes).
+fn split_jobs() -> i64 {
+    let n = lto_jobs_upto(16);
+    return if n > 0 { n } else { 1 };
+}
+
+// arg quoted for sh.
+fn sh_quote(arg: const u8[:], out: u8[>..]&) {
+    out.push('\'');
+    for c in arg {
+        if c == '\'' { out.append("'\\''"); } else { out.push(c); }
+    }
+    out.push('\'');
+}
+
+// A program's C large enough to gain from splitting is built as a unit per
+// source file (stage_split.honk), each object cached by its unit's text,
+// the misses compiled in parallel. The key is the toolchain's (as for one
+// unit), the shared prefix preprocessed with its macros (its headers), and
+// the unit's name and text. False if the C cannot be split or any step
+// fails; the caller then builds it as one unit, which reports any error.
+fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
+                 exe: const u8[:], opt_flag: const u8[:]) -> bool {
+    var texts: u8[>..] = [];
+    var ends: i64[>..] = [];
+    var names: u8[>..] = [];
+    var name_ends: i64[>..] = [];
+    var prefix_len = 0;
+    if !split_c(c_text, texts, ends, names, name_ends, prefix_len) { return false; }
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-unit-v1");
+    if !toolchain_hash(cc, rt_obj, opt_flag, h) { return false; }
+    let parent, has_parent = suite::parent_path(c_path);
+    var dir: u8[>..] = [];
+    join_path(if has_parent { parent } else { "." }, "units", dir);
+    if !make_dirs(dir) { return false; }
+    var prefix_path: u8[>..] = [];
+    join_path(dir, "prefix.c", prefix_path);
+    if !write_all(prefix_path, c_text[..prefix_len]) { return false; }
+    var pre: const u8[:][>..] = [];
+    cc_program_args(pre, cc, opt_flag);
+    pre.push("-E");
+    pre.push("-P");
+    pre.push("-dD");
+    pre.push(prefix_path);
+    var preprocessed: u8[>..] = [];
+    var pre_err: u8[>..] = [];
+    if run_proc(pre[..], "", preprocessed, pre_err) != 0 { return false; }
+    if has_location_builtin(preprocessed) { return false; }
+    h = hash_part(h, preprocessed);
+    var cache: u8[>..] = [];
+    cache_dir(cache);
+    var objs: u8[>..] = [];
+    var obj_ends: i64[>..] = [];
+    var jobs: u8[>..] = [];       // source, temporary and object, NUL-separated
+    var misses: i64[>..] = [];
+    var t0 = 0;
+    var n0 = 0;
+    for i in 0..ends.len {
+        let text = texts[t0..ends[i]];
+        let name = names[n0..name_ends[i]];
+        t0 = ends[i];
+        n0 = name_ends[i];
+        var key: u8[>..] = [];
+        suite::hex_digits(key, hash_part(hash_part(h, name), text), 16);
+        var kdir: u8[>..] = [];
+        var obj: u8[>..] = [];
+        if !native_object_path(cache, key, kdir, obj) { return false; }
+        if !Fs::file_exists(obj) {
+            var src: u8[>..] = [];
+            join_path(dir, name, src);
+            if !write_all(src, text) { return false; }
+            var tmp_name: u8[>..] = [];
+            unique_name("unit.tmp", tmp_name);
+            tmp_name.append(".o");
+            var tmp: u8[>..] = [];
+            join_path(kdir, tmp_name, tmp);
+            for part in [src[..], tmp[..], obj[..]] { jobs.append(part); jobs.push(0); }
+            misses.push(i);
+        }
+        objs.append(obj);
+        obj_ends.push(objs.len);
+    }
+    if misses.len > 0 {
+        var script: u8[>..] = [];
+        script.append("if ");
+        var a: const u8[:][>..] = [];
+        cc_program_args(a, cc, opt_flag);
+        for x in a { sh_quote(x, script); script.push(' '); }
+        script.append("-c \"$1\" -o \"$2\" 2>/dev/null; then mv -f \"$2\" \"$3\"; else rm -f \"$2\"; fi\n");
+        var script_path: u8[>..] = [];
+        join_path(dir, "cc.sh", script_path);
+        if !write_all(script_path, script) { return false; }
+        var x: const u8[:][>..] = [];
+        var jobs_text: u8[>..] = [];
+        format(jobs_text, f"{split_jobs()}");
+        for arg in ["xargs", "-0", "-n", "3", "-P"] { x.push(arg); }
+        x.push(jobs_text);
+        x.push("sh");
+        x.push(script_path);
+        var so: u8[>..] = [];
+        var se: u8[>..] = [];
+        let st = run_proc(x[..], jobs, so, se);
+        if st < 0 { return false; }
+    }
+    var link: const u8[:][>..] = [];
+    cc_program_args(link, cc, opt_flag);
+    var o0 = 0;
+    for i in 0..obj_ends.len {
+        let obj = objs[o0..obj_ends[i]];
+        o0 = obj_ends[i];
+        if !Fs::file_exists(obj) { return false; }
+        link.push(obj);
+    }
+    link.push(rt_obj);
+    link.push("-o");
+    link.push(exe);
+    link.push("-lm");
+    link.push("-ldl");
+    var lo: u8[>..] = [];
+    var le: u8[>..] = [];
+    return run_proc(link[..], "", lo, le) == 0;
+}
+
 // Other single-argument options can read inputs outside the preprocessed C
 // (for example a profile) or embed its temporary path (for example -g).
 fn cacheable_opt(flag: const u8[:]) -> bool {
@@ -541,11 +676,18 @@ fn cacheable_opt(flag: const u8[:]) -> bool {
 // c_path (+ the runtime object) into exe. An object cache hit still links
 // against today's runtime and libraries, and a failed link retries the old
 // path so the command returns the same error and status as before.
-fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:],
-               large_unit: bool, err: u8[>..]&) -> bool {
+//
+// A large program's C is split into units (compile_split) unless
+// HONK_CC_SPLIT is 0.
+fn compile_exe(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
+               exe: const u8[:], large_unit: bool, err: u8[>..]&) -> bool {
     var opt_flag: u8[>..] = [];
     let user_opt = env_text("HONK_CC_OPT", opt_flag);
     if !user_opt { opt_flag.append("-O1"); }
+    var no_split: u8[>..] = [];
+    let split = !(env_text("HONK_CC_SPLIT", no_split) && no_split == "0");
+    if split && c_text.len >= SPLIT_MIN_BYTES && cacheable_opt(opt_flag) &&
+       compile_split(cc, c_path, c_text, rt_obj, exe, opt_flag) { return true; }
     var obj: u8[>..] = [];
     // An explicit optimization choice is the whole host-C policy for this
     // build, even when the caller selected the default-looking -O1 spelling.

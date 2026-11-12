@@ -1,0 +1,705 @@
+// Splits a large program's C, as cg assembles it into one unit, into a unit
+// per source file for a native build, so that the object cache
+// (stage_tool.honk) recompiles only the units an edit changed, in parallel.
+// The single C text stays what `build -o x.c` writes; only native builds
+// split it.
+//
+// cg marks the code of each source file with a `/* gs_unit <file> */` line
+// (cg_mod.honk unit_marker). Each unit is the program's prefix (defines and
+// runtime.h), the header items it reaches, runtime_ext.h, declarations of
+// the functions it calls, and its code:
+// * the types, data and prototypes ahead of the code are kept per unit only
+//   if the unit's code reaches them, in their original order, so an edit
+//   elsewhere leaves the unit's text, and its cached object, unchanged;
+// * a function called from another unit loses `static`; a small inline one
+//   is instead copied into each unit calling it, so GCC can still inline it;
+// * a mutable static reached from several units is defined once, in the
+//   `<main>` unit, and declared extern in the others; so are the runtime's
+//   per-program statics (GS_PROGRAM_STATE in runtime.h).
+// Declarations and copies are ordered by a hash of their names, so a unit's
+// text depends only on what it reaches. A program this cannot split (no
+// markers, stack traces on, an unexpected shape) builds as one unit.
+namespace stage;
+import os;
+import front.load_path;
+import .stage_util;
+
+let SPLIT_KIND_ITEM = 0;
+let SPLIT_KIND_PP = 1;      // a top-level preprocessor line
+let SPLIT_KIND_RAW = 2;     // preprocessor text kept as it is
+let SPLIT_FNDEF = 1;
+let SPLIT_MUTABLE = 2;
+let SPLIT_SMALL_INLINE = 4;
+// The smallest C split into units.
+let SPLIT_MIN_BYTES = 4 << 20;
+// The largest inline function copied into the units that call it.
+let SPLIT_INLINE_BYTES = 1500;
+
+root struct CSplit {
+    // Interned identifiers (and unit names): spans of the C text.
+    id_start: i64[>..] = [],
+    id_len: i64[>..] = [],
+    id_hash: u64[>..] = [],
+    table: i64[>..] = [],      // open addressing: id + 1, 0 when empty
+    // Per identifier.
+    def_head: i64[>..] = [],   // first (name, header item) pair, -1
+    fn_item: i64[>..] = [],    // the code item defining the function, -1
+    seen: i64[>..] = [],       // stamp of the closure that reached it
+    copied: i64[>..] = [],     // stamp of the closure that copies it
+    last_user: i64[>..] = [],  // the last unit that reached it
+    users: i64[>..] = [],      // how many units reach it
+    shared: bool[>..] = [],    // called (or read) from several units
+    unit_ix: i64[>..] = [],    // the unit a marker name stands for, -1
+    // (name, header item) pairs.
+    pair_item: i64[>..] = [],
+    pair_next: i64[>..] = [],
+    // Items: header items first, then code items.
+    it_start: i64[>..] = [],
+    it_end: i64[>..] = [],
+    it_kind: i64[>..] = [],
+    it_unit: i64[>..] = [],    // -1 for a header item
+    it_name: i64[>..] = [],    // the identifier it defines, -1
+    it_flags: i64[>..] = [],
+    it_ref0: i64[>..] = [],
+    it_refh: i64[>..] = [],     // the end of its first line's refs
+    it_ref1: i64[>..] = [],
+    need: i64[>..] = [],       // stamp of the closure that keeps it
+    refs: i64[>..] = [],
+    // Units, by first marker.
+    unit_name: i64[>..] = [],
+    unit_items: i64[>..] = [], // code items grouped by unit
+    unit_first: i64[>..] = [],
+    n_head: i64 = 0,
+    n_before_rext: i64 = 0,     // header items ahead of runtime_ext.h
+    rext0: i64 = 0,             // refs of runtime_ext.h
+    rext1: i64 = 0,
+    stamp: i64 = 0,
+    work: i64[>..] = [],        // the closure's stack, work_n deep
+    work_n: i64 = 0,
+}
+
+fn split_ident_start(c: u8) -> bool {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+fn split_ident_byte(c: u8) -> bool {
+    return split_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+fn split_hash(t: const u8[:]) -> u64 {
+    return suite::fnv_bytes(suite::fnv_start(), t);
+}
+
+fn split_new_id(sp: CSplit&, s: i64, e: i64, h: u64) -> i64 {
+    let id = sp.id_start.len;
+    sp.id_start.push(s);
+    sp.id_len.push(e - s);
+    sp.id_hash.push(h);
+    sp.def_head.push(-1);
+    sp.fn_item.push(-1);
+    sp.seen.push(-1);
+    sp.copied.push(-1);
+    sp.last_user.push(-1);
+    sp.users.push(0);
+    sp.shared.push(false);
+    sp.unit_ix.push(-1);
+    return id;
+}
+
+fn split_rehash(sp: CSplit&, cap: i64) {
+    for i in 0..sp.table.len { sp.table[i] = 0; }
+    sp.table.resize(cap, 0);
+    let mask = cap - 1;
+    for id in 0..sp.id_start.len {
+        var i = (sp.id_hash[id] & (mask as u64)) as i64;
+        while sp.table[i] != 0 { i = (i + 1) & mask; }
+        sp.table[i] = id + 1;
+    }
+}
+
+// The id of src[s..e], made on first sight.
+fn split_intern(sp: CSplit&, src: const u8[:], s: i64, e: i64) -> i64 {
+    if sp.table.len == 0 { split_rehash(sp, 1 << 16); }
+    let h = split_hash(src[s..e]);
+    let mask = sp.table.len - 1;
+    var i = (h & (mask as u64)) as i64;
+    loop {
+        let t = sp.table[i];
+        if t == 0 { break; }
+        let id = t - 1;
+        if sp.id_hash[id] == h && sp.id_len[id] == e - s {
+            let a = sp.id_start[id];
+            if src[a..a + e - s] == src[s..e] { return id; }
+        }
+        i = (i + 1) & mask;
+    }
+    let id = split_new_id(sp, s, e, h);
+    sp.table[i] = id + 1;
+    if 2 * sp.id_start.len > sp.table.len { split_rehash(sp, 2 * sp.table.len); }
+    return id;
+}
+
+// The index after the literal or comment at i, or i if there is none.
+fn split_skip(src: const u8[:], i: i64, e: i64) -> i64 {
+    let c = src[i];
+    if c == '"' || c == '\'' {
+        var j = i + 1;
+        while j < e && src[j] != c {
+            if src[j] == '\\' { j++; }
+            j++;
+        }
+        return if j < e { j + 1 } else { e };
+    }
+    if c == '/' && i + 1 < e && src[i + 1] == '*' {
+        var j = i + 2;
+        while j + 1 < e && !(src[j] == '*' && src[j + 1] == '/') { j++; }
+        return if j + 1 < e { j + 2 } else { e };
+    }
+    if c == '/' && i + 1 < e && src[i + 1] == '/' {
+        var j = i;
+        while j < e && src[j] != '\n' { j++; }
+        return j;
+    }
+    return i;
+}
+
+// The identifiers of src[s..e] onto sp.refs.
+fn split_scan_refs(sp: CSplit&, src: const u8[:], s: i64, e: i64) {
+    var i = s;
+    while i < e {
+        let j = split_skip(src, i, e);
+        if j != i { i = j; continue; }
+        let c = src[i];
+        if split_ident_byte(c) {
+            var k = i + 1;
+            while k < e && split_ident_byte(src[k]) { k++; }
+            if split_ident_start(c) { sp.refs.push(split_intern(sp, src, i, k)); }
+            i = k;
+        } else {
+            i++;
+        }
+    }
+}
+
+// The last identifier of src[s..e] that is not an attribute macro, -1.
+fn split_last_ident(sp: CSplit&, src: const u8[:], s: i64, e: i64) -> i64 {
+    var found = -1;
+    var i = s;
+    while i < e {
+        let j = split_skip(src, i, e);
+        if j != i { i = j; continue; }
+        if split_ident_start(src[i]) {
+            var k = i + 1;
+            while k < e && split_ident_byte(src[k]) { k++; }
+            let w = src[i..k];
+            if w != "GS_ALIGN1" && w != "GS_UNUSED" { found = split_intern(sp, src, i, k); }
+            i = k;
+        } else {
+            i++;
+        }
+    }
+    return found;
+}
+
+// The first index in src[s..e] of c outside literals, or -1.
+fn split_find(src: const u8[:], s: i64, e: i64, c: u8) -> i64 {
+    var i = s;
+    while i < e {
+        let j = split_skip(src, i, e);
+        if j != i { i = j; continue; }
+        if src[i] == c { return i; }
+        i++;
+    }
+    return -1;
+}
+
+fn split_pair(sp: CSplit&, name: i64, k: i64) {
+    sp.pair_item.push(k);
+    sp.pair_next.push(sp.def_head[name]);
+    sp.def_head[name] = sp.pair_item.len - 1;
+}
+
+// The end of the first line of item k.
+fn split_line_end(sp: CSplit&, src: const u8[:], k: i64) -> i64 {
+    let s = sp.it_start[k];
+    let e = sp.it_end[k];
+    let n = load::find_byte(src[..e], '\n', s);
+    return if n < 0 { e } else { n };
+}
+
+// What item k declares or defines: its name and flags, and for a header
+// item the (name, item) pairs the closure follows.
+fn split_name_item(sp: CSplit&, src: const u8[:], k: i64) {
+    let s = sp.it_start[k];
+    let e = sp.it_end[k];
+    let t = src[s..e];
+    let fl = split_line_end(sp, src, k);
+    let header = sp.it_unit[k] < 0;
+    if sp.it_kind[k] == SPLIT_KIND_PP {
+        if load::starts_with(t, "#define ") {
+            var j = s + 8;
+            while j < e && split_ident_byte(src[j]) { j++; }
+            if j > s + 8 {
+                let name = split_intern(sp, src, s + 8, j);
+                sp.it_name[k] = name;
+                if header { split_pair(sp, name, k); }
+            }
+        }
+        return;
+    }
+    if sp.it_kind[k] != SPLIT_KIND_ITEM { return; }
+    if load::starts_with(t, "enum {") {
+        // Each enumerator: the first identifier after `{` or a `,`.
+        var i = s + 6;
+        var want = true;
+        while i < e {
+            let j = split_skip(src, i, e);
+            if j != i { i = j; continue; }
+            let c = src[i];
+            if c == ',' { want = true; i++; continue; }
+            if want && split_ident_start(c) {
+                var m = i + 1;
+                while m < e && split_ident_byte(src[m]) { m++; }
+                if header { split_pair(sp, split_intern(sp, src, i, m), k); }
+                want = false;
+                i = m;
+                continue;
+            }
+            i++;
+        }
+        return;
+    }
+    var name = -1;
+    if load::starts_with(t, "typedef ") {
+        var from = s;
+        var i = e - 1;
+        while i > s { if src[i] == '}' { from = i + 1; break; } i--; }
+        name = split_last_ident(sp, src, from, e);
+    } else if load::starts_with(t, "struct ") || load::starts_with(t, "union ") {
+        var i = s;
+        while src[i] != ' ' { i++; }
+        i++;
+        var j = i;
+        while j < fl && split_ident_byte(src[j]) { j++; }
+        if j > i { name = split_intern(sp, src, i, j); }
+    } else {
+        let p = split_find(src, s, fl, '(');
+        var q = fl;
+        let q1 = split_find(src, s, fl, '=');
+        let q2 = split_find(src, s, fl, '[');
+        let q3 = split_find(src, s, fl, ';');
+        if q1 >= 0 && q1 < q { q = q1; }
+        if q2 >= 0 && q2 < q { q = q2; }
+        if q3 >= 0 && q3 < q { q = q3; }
+        let call = p >= 0 && p < q;
+        name = split_last_ident(sp, src, s, if call { p } else { q });
+        let line = src[s..fl];
+        if call && load::ends_with(line, ") {") && src[e - 1] == '}' {
+            sp.it_flags[k] |= SPLIT_FNDEF;
+            if (load::find_text(line, " inline ", 0) >= 0 || load::find_text(line, "GS_INLINE ", 0) >= 0) &&
+               e - s <= SPLIT_INLINE_BYTES {
+                sp.it_flags[k] |= SPLIT_SMALL_INLINE;
+            }
+        }
+        if !call && load::starts_with(t, "static ") && !load::starts_with(t, "static const ") {
+            sp.it_flags[k] |= SPLIT_MUTABLE;
+        }
+    }
+    sp.it_name[k] = name;
+    if name >= 0 && header { split_pair(sp, name, k); }
+}
+
+fn split_add_item(sp: CSplit&, s: i64, e: i64, kind: i64, unit: i64) {
+    sp.it_start.push(s);
+    sp.it_end.push(e);
+    sp.it_kind.push(kind);
+    sp.it_unit.push(unit);
+    sp.it_name.push(-1);
+    sp.it_flags.push(0);
+    sp.it_ref0.push(0);
+    sp.it_refh.push(0);
+    sp.it_ref1.push(0);
+    sp.need.push(-1);
+}
+
+fn split_pp_word(line: const u8[:]) -> const u8[:] {
+    var j = 1;
+    while j < line.len && split_ident_byte(line[j]) { j++; }
+    return line[..j];
+}
+
+// The items of src[a..b], top-level lines and brace-balanced groups of
+// lines; in the code, markers set the unit. False if the text has a shape
+// this does not expect.
+fn split_items(sp: CSplit&, src: const u8[:], a: i64, b: i64, code: bool) -> bool {
+    var pos = a;
+    var cur = -1;          // the start of the item being read
+    var depth = 0;
+    var pp_depth = 0;
+    var pp_start = 0;
+    var else_at = -1;      // in a stack-trace group: its `#else` branch
+    var unit = -1;
+    while pos < b {
+        var e = load::find_byte(src[..b], '\n', pos);
+        if e < 0 { e = b; }
+        let line = src[pos..e];
+        let start = pos;
+        pos = e + 1;
+        if cur < 0 {
+            if pp_depth > 0 {
+                if line.len > 0 && line[0] == '#' {
+                    let w = split_pp_word(line);
+                    if w == "#if" || w == "#ifdef" || w == "#ifndef" { pp_depth++; }
+                    else if w == "#else" && pp_depth == 1 { else_at = pos; }
+                    else if w == "#endif" {
+                        pp_depth--;
+                        if pp_depth == 0 {
+                            // The stack-trace symbols (cg_eval_entry.honk) need
+                            // GS_STACK_TRACE, which a split program has off.
+                            let group = src[pp_start..e];
+                            if load::find_text(group[..load::find_byte(group, '\n', 0)], "GS_STACK_TRACE", 0) >= 0 {
+                                if else_at >= 0 && else_at < start { split_add_item(sp, else_at, start - 1, SPLIT_KIND_RAW, unit); }
+                            } else {
+                                split_add_item(sp, pp_start, e, SPLIT_KIND_RAW, unit);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if suite::trim(line).len == 0 { continue; }
+            if load::starts_with(line, "/* gs_unit ") && load::ends_with(line, " */") {
+                if !code { return false; }
+                let name = split_intern(sp, src, start + 11, e - 3);
+                if sp.unit_ix[name] < 0 {
+                    sp.unit_ix[name] = sp.unit_name.len;
+                    sp.unit_name.push(name);
+                }
+                unit = sp.unit_ix[name];
+                continue;
+            }
+            if load::starts_with(line, "/*") && load::ends_with(line, "*/") &&
+               load::find_text(line[2..line.len - 2], "*/", 0) < 0 { continue; }
+            if code && unit < 0 { return false; }
+            if line[0] == '#' {
+                let w = split_pp_word(line);
+                if w == "#if" || w == "#ifdef" || w == "#ifndef" {
+                    pp_depth = 1;
+                    pp_start = start;
+                    else_at = -1;
+                    continue;
+                }
+                if line[line.len - 1] == '\\' { return false; }
+                split_add_item(sp, start, e, SPLIT_KIND_PP, unit);
+                continue;
+            }
+            cur = start;
+        }
+        var i = start;
+        var last: u8 = ' ';
+        while i < e {
+            let j = split_skip(src, i, e);
+            if j != i { i = j; continue; }
+            let c = src[i];
+            if c == '{' { depth++; } else if c == '}' { depth--; }
+            if c != ' ' && c != '\t' && c != '\r' { last = c; }
+            i++;
+        }
+        if depth < 0 { return false; }
+        if depth == 0 && (last == ';' || last == '}') {
+            split_add_item(sp, cur, e, SPLIT_KIND_ITEM, unit);
+            cur = -1;
+        }
+    }
+    return cur < 0 && pp_depth == 0;
+}
+
+// The offset of banner in src at or after from, -1.
+fn split_banner(src: const u8[:], banner: const u8[:], from: i64) -> i64 {
+    return load::find_text(src, banner, from);
+}
+
+// Sorts ids by the hashes of their names (bottom-up merge sort).
+fn split_sort(sp: CSplit&, ids: i64[>..]&) {
+    let n = ids.len;
+    var tmp: i64[>..] = [];
+    tmp.resize(n, 0);
+    var width = 1;
+    while width < n {
+        var lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while i < mid && j < hi {
+                if sp.id_hash[ids[j]] < sp.id_hash[ids[i]] { tmp[k] = ids[j]; j++; }
+                else { tmp[k] = ids[i]; i++; }
+                k++;
+            }
+            while i < mid { tmp[k] = ids[i]; i++; k++; }
+            while j < hi { tmp[k] = ids[j]; j++; k++; }
+            lo = hi;
+        }
+        for t in 0..n { ids[t] = tmp[t]; }
+        width *= 2;
+    }
+}
+
+fn split_reach(sp: CSplit&, id: i64) {
+    if sp.seen[id] != sp.stamp {
+        sp.seen[id] = sp.stamp;
+        if sp.work_n < sp.work.len { sp.work[sp.work_n] = id; } else { sp.work.push(id); }
+        sp.work_n += 1;
+    }
+}
+
+fn split_reach_refs(sp: CSplit&, k: i64) {
+    for r in sp.it_ref0[k]..sp.it_ref1[k] { split_reach(sp, sp.refs[r]); }
+}
+
+// The closure of unit u under a new stamp: the header items it keeps
+// (sp.need), the functions it declares (fns) and those it copies. The
+// first pass counts the units reaching each name and marks the functions
+// called from other units; the second, for the data unit, also reaches the
+// shared mutable statics it defines.
+fn split_close(sp: CSplit&, u: i64, first: bool, data_unit: bool, fns: i64[>..]&, copies: i64[>..]&) {
+    sp.stamp++;
+    sp.work_n = 0;
+    for x in sp.unit_first[u]..sp.unit_first[u + 1] { split_reach_refs(sp, sp.unit_items[x]); }
+    for r in sp.rext0..sp.rext1 { split_reach(sp, sp.refs[r]); }
+    if data_unit && !first {
+        for k in 0..sp.n_head {
+            let name = sp.it_name[k];
+            if (sp.it_flags[k] & SPLIT_MUTABLE) != 0 && name >= 0 && sp.shared[name] { split_reach(sp, name); }
+        }
+    }
+    while sp.work_n > 0 {
+        sp.work_n -= 1;
+        let id = sp.work[sp.work_n];
+        if first && sp.last_user[id] != u {
+            sp.last_user[id] = u;
+            sp.users[id] += 1;
+        }
+        let f = sp.fn_item[id];
+        if f >= 0 {
+            // Its declaration's types.
+            fns.push(id);
+            for r in sp.it_ref0[f]..sp.it_refh[f] { split_reach(sp, sp.refs[r]); }
+            if sp.it_unit[f] != u {
+                if (sp.it_flags[f] & SPLIT_SMALL_INLINE) != 0 {
+                    sp.copied[id] = sp.stamp;
+                    copies.push(id);
+                    split_reach_refs(sp, f);
+                } else if first {
+                    sp.shared[id] = true;
+                }
+            }
+            continue;
+        }
+        var p = sp.def_head[id];
+        while p >= 0 {
+            let k = sp.pair_item[p];
+            if sp.need[k] != sp.stamp {
+                sp.need[k] = sp.stamp;
+                split_reach_refs(sp, k);
+            }
+            p = sp.pair_next[p];
+        }
+    }
+}
+
+// line without the words in drop that come before its first `(`.
+fn split_drop_words(line: const u8[:], drop_inline: bool, out: u8[>..]&) {
+    let p = load::find_byte(line, '(', 0);
+    let head_end = if p < 0 { line.len } else { p };
+    var i = 0;
+    while i < head_end {
+        var j = i;
+        while j < head_end && line[j] != ' ' { j++; }
+        let w = line[i..j];
+        let dropped = w == "static" || (drop_inline && (w == "inline" || w == "GS_INLINE"));
+        if !dropped || j >= head_end {
+            out.append(w);
+            if j < head_end { out.push(' '); }
+        }
+        i = j + 1;
+    }
+    if p >= 0 { out.append(line[p..]); }
+}
+
+// Unit u's text onto out.
+fn split_write(sp: CSplit&, src: const u8[:], u: i64, data_unit: bool, prefix_end: i64,
+               rext: const u8[:], out: u8[>..]&) {
+    var fns: i64[>..] = [];
+    var copies: i64[>..] = [];
+    split_close(sp, u, false, data_unit, fns, copies);
+    if data_unit { out.append("#define GS_PROGRAM_STATE\n"); }
+    else { out.append("#define GS_PROGRAM_STATE extern\n"); }
+    out.append(src[..prefix_end]);
+    for k in 0..sp.n_head {
+        if k == sp.n_before_rext { out.append(rext); }
+        let name = sp.it_name[k];
+        let kind = sp.it_kind[k];
+        let t = src[sp.it_start[k]..sp.it_end[k]];
+        if kind != SPLIT_KIND_ITEM && name < 0 {
+            out.append(t);
+            out.push('\n');
+            continue;
+        }
+        if sp.need[k] != sp.stamp { continue; }
+        if name >= 0 && sp.fn_item[name] >= 0 { continue; }
+        if (sp.it_flags[k] & SPLIT_MUTABLE) != 0 && name >= 0 && sp.shared[name] {
+            // `static ` dropped: the definition, or an extern declaration
+            // without the initializer.
+            if data_unit { out.append(t[7..]); }
+            else {
+                out.append("extern ");
+                let eq = load::find_text(t, " = ", 0);
+                if eq >= 0 { out.append(t[7..eq]); out.push(';'); } else { out.append(t[7..]); }
+            }
+            out.push('\n');
+            continue;
+        }
+        out.append(t);
+        out.push('\n');
+    }
+    if sp.n_head == sp.n_before_rext { out.append(rext); }
+    split_sort(sp, fns);
+    for id in fns {
+        let f = sp.fn_item[id];
+        let line = src[sp.it_start[f]..split_line_end(sp, src, f)];
+        let decl = line[..line.len - 2];
+        if sp.shared[id] && sp.copied[id] != sp.stamp { split_drop_words(decl, true, out); }
+        else if load::starts_with(decl, "static ") {
+            // As the prototypes of cg do for functions it may not call.
+            out.append("static GS_UNUSED ");
+            out.append(decl[7..]);
+        } else { out.append(decl); }
+        out.append(";\n");
+    }
+    split_sort(sp, copies);
+    for id in copies {
+        let f = sp.fn_item[id];
+        out.append(src[sp.it_start[f]..sp.it_end[f]]);
+        out.push('\n');
+    }
+    for x in sp.unit_first[u]..sp.unit_first[u + 1] {
+        let k = sp.unit_items[x];
+        let s = sp.it_start[k];
+        let e = sp.it_end[k];
+        let name = sp.it_name[k];
+        if (sp.it_flags[k] & SPLIT_FNDEF) != 0 && sp.shared[name] {
+            let fl = split_line_end(sp, src, k);
+            split_drop_words(src[s..fl], false, out);
+            out.append(src[fl..e]);
+        } else {
+            out.append(src[s..e]);
+        }
+        out.push('\n');
+    }
+}
+
+// A file name for unit u: its source file's name, made safe, and a hash.
+fn split_unit_file(sp: CSplit&, src: const u8[:], u: i64, out: u8[>..]&) {
+    let id = sp.unit_name[u];
+    let name = src[sp.id_start[id]..sp.id_start[id] + sp.id_len[id]];
+    let from = if name.len > 40 { name.len - 40 } else { 0 };
+    for c in name[from..] { out.push(if split_ident_byte(c) { c } else { '_' }); }
+    out.push('-');
+    suite::hex_digits(out, sp.id_hash[id], 8);
+    out.append(".c");
+}
+
+// Splits src into units: their texts end to end in texts (unit i ending
+// at ends[i]) and their file names in names (ending at name_ends[i]);
+// prefix_len is the length of the prefix every unit starts with (after its
+// first line). False, with nothing written, if src cannot be split.
+fn split_c(src: const u8[:], texts: u8[>..]&, ends: i64[>..]&, names: u8[>..]&, name_ends: i64[>..]&,
+           prefix_len: i64&) -> bool {
+    let i_types = split_banner(src, "\n/* ---- types ---- */\n", 0);
+    if i_types < 0 { return false; }
+    let i_data = split_banner(src, "\n/* ---- data ---- */\n", i_types);
+    let i_rext = split_banner(src, "\n/* ==== runtime_ext.h ==== */\n", i_data + 1);
+    let i_ext = split_banner(src, "\n/* ---- extern prototypes ---- */\n", i_rext + 1);
+    let i_code = split_banner(src, "\n/* ---- code ---- */\n", i_ext + 1);
+    if i_data < 0 || i_rext < 0 || i_ext < 0 || i_code < 0 { return false; }
+    let prefix = src[..i_types + 1];
+    if load::find_text(prefix, "#define GS_STACK_TRACE", 0) >= 0 { return false; }
+    for v in ["static GS_TLS gs_stack *gs_stks;", "static GS_TLS int64_t gs_nstks;", "static GS_TLS void *gs_gl;"] {
+        if load::find_text(prefix, v, 0) >= 0 { return false; }
+    }
+    if load::find_text(prefix, "GS_PROGRAM_STATE GS_TLS gs_stack *gs_stks;", 0) < 0 { return false; }
+    var sp = CSplit {};
+    if !split_items(sp, src, i_types + 1, i_data + 1, false) ||
+       !split_items(sp, src, i_data + 1, i_rext + 1, false) { return false; }
+    sp.n_before_rext = sp.it_start.len;
+    if !split_items(sp, src, i_ext + 1, i_code + 1, false) { return false; }
+    sp.n_head = sp.it_start.len;
+    if !split_items(sp, src, i_code + 1, src.len, true) { return false; }
+    let n_units = sp.unit_name.len;
+    var data_unit = -1;
+    for u in 0..n_units {
+        let id = sp.unit_name[u];
+        if src[sp.id_start[id]..sp.id_start[id] + sp.id_len[id]] == "<main>" { data_unit = u; }
+    }
+    if data_unit < 0 || n_units < 2 { return false; }
+    // References and names of every item; the code's functions.
+    for k in 0..sp.it_start.len {
+        sp.it_ref0[k] = sp.refs.len;
+        if sp.it_kind[k] != SPLIT_KIND_PP || sp.it_unit[k] >= 0 {
+            let fl = split_line_end(sp, src, k);
+            split_scan_refs(sp, src, sp.it_start[k], fl);
+            sp.it_refh[k] = sp.refs.len;
+            split_scan_refs(sp, src, fl, sp.it_end[k]);
+        } else {
+            // `#define NAME text`: the text's references, not NAME.
+            let t = src[sp.it_start[k]..sp.it_end[k]];
+            var j = 8;
+            if load::starts_with(t, "#define ") { while j < t.len && split_ident_byte(t[j]) { j++; } } else { j = 0; }
+            split_scan_refs(sp, src, sp.it_start[k] + j, sp.it_end[k]);
+        }
+        sp.it_ref1[k] = sp.refs.len;
+        split_name_item(sp, src, k);
+        if (sp.it_flags[k] & SPLIT_FNDEF) != 0 && sp.it_unit[k] >= 0 {
+            let name = sp.it_name[k];
+            if name < 0 || sp.fn_item[name] >= 0 { return false; }
+            sp.fn_item[name] = k;
+        }
+    }
+    sp.rext0 = sp.refs.len;
+    split_scan_refs(sp, src, i_rext + 1, i_ext + 1);
+    sp.rext1 = sp.refs.len;
+    // The code items by unit.
+    var counts: i64[>..] = [];
+    counts.resize(n_units + 1, 0);
+    for k in sp.n_head..sp.it_start.len { counts[sp.it_unit[k] + 1] += 1; }
+    for u in 0..n_units { counts[u + 1] += counts[u]; }
+    for u in 0..n_units + 1 { sp.unit_first.push(counts[u]); }
+    sp.unit_items.resize(sp.it_start.len - sp.n_head, 0);
+    for k in sp.n_head..sp.it_start.len {
+        let u = sp.it_unit[k];
+        sp.unit_items[counts[u]] = k;
+        counts[u] += 1;
+    }
+    for u in 0..n_units {
+        var fns: i64[>..] = [];
+        var copies: i64[>..] = [];
+        split_close(sp, u, true, false, fns, copies);
+    }
+    // A mutable static reached from one unit stays static there.
+    for k in 0..sp.n_head {
+        let name = sp.it_name[k];
+        if (sp.it_flags[k] & SPLIT_MUTABLE) != 0 && name >= 0 { sp.shared[name] = sp.users[name] > 1; }
+    }
+    let rext = src[i_rext + 1..i_ext + 1];
+    prefix_len = prefix.len;
+    for u in 0..n_units {
+        split_write(sp, src, u, u == data_unit, prefix.len, rext, texts);
+        ends.push(texts.len);
+        split_unit_file(sp, src, u, names);
+        name_ends.push(names.len);
+    }
+    return true;
+}

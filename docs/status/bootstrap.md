@@ -23,6 +23,11 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.
+  `honkc build -o x.c` writes the C as one unit, which is what the fixed
+  point compares. A native `honkc build` of a program over 4 MB of C splits
+  it into a unit per source file (`honkc/driver/stage_split.honk`), each
+  object cached by its unit's text and the misses compiled in parallel;
+  `HONK_CC_SPLIT=0` builds one unit instead.
 * **Compile time**: the stage-2 compiler takes 8.0 s and 2.1 GB for
   `honkc check honkc/main.honk` (typecheck 5.5 s, proofs 0.8 s, bce
   1.0 s), 9.9 s for `honkc build` to C, and 12.8 s to a native binary.
