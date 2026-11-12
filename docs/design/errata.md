@@ -59,8 +59,6 @@ its entry, and its review checks the fix.
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
-  §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
 * Targets §5.2: "such a `requires` needs a written proof" has no ground in
   proofs §4.1, which lists every evidence; whether `sorry` in `by` counts is open.
 * `honki` checks a function's `decreases` only under `verified(total)` and in
@@ -88,6 +86,20 @@ its entry, and its review checks the fix.
   `convert_checked_by_default`, `convert_wider_slot`, `nonneg_division_wrap`,
   `folded_overflow_aborts`, `assert_statement_fails`, `narrow_negate_wider_slot`,
   `for_end_global_names`). Fix: a handler reporting the operands.
+
+* Proofs §4.6 makes `tri`'s `n + tri(n - 1)` an `int`, whose return as
+  `i64` must fit: `tests/proofs/spec_and_proof_fn.honk` now holds a false
+  obligation (n = 2^32). Fix: `tri` over `int` or `nat`, or a `requires`.
+* Proofs §4.6 and language §6.1/§6.3: an integer meeting a float in spec code
+  converts both to `real` or stays IEEE; `n as f64` for an `int` is unstated.
+* Language §6.1 rejects `b < 300` for `b: u8`; proofs §4.6 makes spec
+  comparisons exact, so the same `assert` is valid by one and not the other.
+* Proofs §4.6 lists conversion sites without assignment or compound
+  assignment in spec code.
+* Proofs §4.6 leaves the narrowing `assert`'s kept check (§4.1) out of where
+  spec code runs.
+* `tests/proofs/spec_int_runtime_exact.honk`: `b + 1 == 256`'s executable
+  counterpart is a compile error, not a wrap as its comment says.
 
 ## Cases
 
