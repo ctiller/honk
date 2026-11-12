@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Writes tests/baseline/honki.txt (testing.md "Baselines") from the
-results of run_cases.py and run_rejects.py: every ok and rejection case
-honki does not pass, each in the first section that fits: `shared` (both
-compilers list it too), `lag` (honkc passes it), `unsound` (a rejection
-honki accepts), `incomplete`.
+"""Writes tests/baseline/honki.txt (testing.md "Baselines") from
+`honki test --failing`: every case honki does not pass, each in the first
+section that fits: `shared` (both compilers list it), `lag` (honkc passes
+it), `unsound` (a rejection honki accepts), `incomplete`.
 
-Usage: gen_baseline.py <repo> <ok.json> <rejects.json>
+Usage: gen_baseline.py <honki> <repo>
 """
-import json, sys
+import subprocess, sys
 from pathlib import Path
 
-REPO = Path(sys.argv[1])
+HONKI, REPO = sys.argv[1], Path(sys.argv[2]).resolve()
 
 
 def listed(name):
@@ -22,28 +21,24 @@ def listed(name):
     return out
 
 
+(REPO / "tests/baseline/honki.txt").write_text("")
+run = subprocess.run([HONKI, "test", "--root", str(REPO), "--failing"], capture_output=True, text=True)
 honk0, honkc = listed("honk0.txt"), listed("honkc.txt")
-failing = []
-for r in json.load(open(sys.argv[2])):
-    if r["verdict"] != "pass":
-        failing.append((r["case"], False))
-for r in json.load(open(sys.argv[3])):
-    if r["verdict"] not in ("match", "witness confirmed"):
-        failing.append((r["case"], r["verdict"] == "accepted"))
 sections = {"shared": [], "lag": [], "unsound": [], "incomplete": []}
-for case, unsound in sorted(failing):
+for line in sorted(run.stdout.splitlines()):
+    if not line.startswith("FAILING: "):
+        continue
+    case, _, note = line.removeprefix("FAILING: ").partition(" ")
     if case in honk0 and case in honkc:
         sections["shared"].append(case)
     elif case not in honkc:
         sections["lag"].append(case)
-    elif unsound:
+    elif note:
         sections["unsound"].append(case)
     else:
         sections["incomplete"].append(case)
 lines = ["# Known acceptance failures of honki (docs/rules/testing.md#baselines).", ""]
 for name, cases in sections.items():
-    lines.append(f"## {name}")
-    lines.extend(cases)
-    lines.append("")
+    lines += [f"## {name}"] + cases + [""]
 (REPO / "tests/baseline/honki.txt").write_text("\n".join(lines))
 print({k: len(v) for k, v in sections.items()})
