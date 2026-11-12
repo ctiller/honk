@@ -81,7 +81,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::While => {
                 self.advance();
-                let (cond, body) = (self.parse_expr_no_struct_lit(), self.parse_block_expr());
+                let cond = self.parse_expr_no_struct_lit();
+                self.loop_body = true;
+                let body = self.parse_block_expr();
                 if self.stmt_level {
                     self.stmt_ended = true;
                 }
@@ -90,6 +92,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::Loop => {
                 self.advance();
+                self.loop_body = true;
                 let body = self.parse_block_expr();
                 if self.stmt_level {
                     self.stmt_ended = true;
@@ -252,6 +255,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 .new_node(NodeKind::RangeExpr { lo: iter, hi }, line);
             self.ast.finish(iter, self.prev_loc());
         }
+        self.loop_body = true;
         let body = self.parse_block_expr();
         let id = self.ast.new_node(
             NodeKind::ForLoop {

@@ -27,10 +27,14 @@ before code emission):
 * **Contracts**:
   * `requires P` and `ensures Q` on functions and capability members
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
-    at entry), and `invariant P` and `decreases D` on loops and recursion.
+    at entry), `invariant P` on loops (language §6.4), and `decreases D` on
+    loops and recursion (language §6.4, §7.8).
   * In `verified(...) fn`, contracts are static proof obligations. In
-    unverified functions, decidable contracts run via `Check::contract`, while
-    undecidable contracts are closed by proof, `fuzz`, or `sorry`.
+    unverified functions, decidable `requires` and `ensures` run via
+    `Check::contract`, while undecidable ones are closed by proof, `fuzz`, or
+    `sorry`; an `invariant` is a proof obligation only (tools §7.1's
+    `--check-invariants` also runs it), and `decreases` is an obligation only
+    where language §7.8 says.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,

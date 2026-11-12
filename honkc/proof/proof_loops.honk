@@ -1,7 +1,8 @@
 // Loop entry and exit states: arbitrary iterations forget written values.
-// A loop's `invariant` and `decreases` statements are checked where they sit,
-// on entry, and across the back edge; only invariants established on entry
-// and on every back edge describe the loop head and the state after it.
+// A loop's leading `invariant` and `decreases` statements describe its head
+// (language §6.4): they are checked on entry and at every return to it (the
+// back edge and each `continue`), and only invariants shown at all of these
+// are assumed in the body and after a normal exit.
 namespace pr;
 import core.core;
 import core.list;
@@ -148,12 +149,9 @@ fn havoc_writes(nid: i64) / { Pr, core::Core } {
 }
 
 // Roles of an `invariant` / `decreases` statement (ProofNodeInfo.loop_mode).
-let LOOP_FREE: i64 = 0;   // not in a loop body being checked
-let LOOP_DEFER: i64 = 1;  // a statement of the body: the loop records its obligation
-let LOOP_NESTED: i64 = 2; // nested deeper in the body: no placement is established
-
-// Range-for loops bind `var_` (0 for `while`) to `v` in `lo..hi`.
-struct LoopShape { cond: i64, var_: i64, v: i64, lo: i64, hi: i64 }
+let LOOP_FREE: i64 = 0;   // not leading a loop body being checked
+let LOOP_DEFER: i64 = 1;  // leads a modelled loop's body: the loop records its obligation
+let LOOP_NESTED: i64 = 2; // leads a loop whose iterations are not modelled
 
 // The checker recurses through loops, so a loop's contract rows live on the
 // `Pr::loop_cs()` stack from `cm` to its end, and saved roles on
@@ -162,60 +160,54 @@ fn set_loop_mode(nid: i64, mode: i64) / { Pr } {
     pr_ensure_node(nid);
     Pr::loop_saved().push(nid);
     Pr::loop_saved().push(Pr::node_info()[nid].loop_mode);
-    Pr::loop_saved().push(if Pr::node_info()[nid].loop_ok { 1 } else { 0 });
     Pr::node_info()[nid].loop_mode = mode;
-    Pr::node_info()[nid].loop_ok = false;
 }
 
 fn restore_loop_modes(sm: i64) / { Pr } {
-    var k = Pr::loop_saved().len - 3;
+    var k = Pr::loop_saved().len - 2;
     while k >= sm {
-        let nid = Pr::loop_saved()[k];
-        Pr::node_info()[nid].loop_mode = Pr::loop_saved()[k + 1];
-        Pr::node_info()[nid].loop_ok = Pr::loop_saved()[k + 2] != 0;
-        k -= 3;
+        Pr::node_info()[Pr::loop_saved()[k]].loop_mode = Pr::loop_saved()[k + 1];
+        k -= 2;
     }
     Pr::trim_loop_saved(sm);
 }
 
-fn mark_nested_contracts(nid: i64) / { Pr, core::Core } {
-    if nid < 0 { return; }
-    match core::Core::nodes()[nid].kind {
-        ContractStmt c => { set_loop_mode(nid, LOOP_NESTED); return; },
-        While _ => { return; },
-        LoopExpr _ => { return; },
-        ForLoop _ => { return; },
-        FnDecl _ => { return; },
-        Block b => {
-            let stmts = orig_block_stmts(nid);
-            for i in 0..core::len(stmts) { mark_nested_contracts(core::at(stmts, i)); }
-            mark_nested_contracts(orig_block_tail(nid));
-            return;
-        },
-        _ => {},
-    }
-    clone::children(nid) { c => mark_nested_contracts(c) };
-}
-
-// The loop's own contract statements (the body's statements); deeper ones
-// are marked LOOP_NESTED.
-fn collect_loop_contracts(body: i64) / { Pr, core::Core } {
+// The contract statements leading a loop body (language §6.4: they come
+// first, before any other statement).
+fn leading_contracts(body: i64, mode: i64) / { Pr, core::Core } {
     let stmts = orig_block_stmts(body);
-    var leading = true;
     for i in 0..core::len(stmts) {
         let s = core::at(stmts, i);
         match core::Core::nodes()[s].kind {
             ContractStmt c => {
-                set_loop_mode(s, LOOP_DEFER);
-                Pr::loop_cs().push(LoopContract { nid: s, expr: c.v.expr, line: c.v.line,
-                    is_dec: c.v.kind == core::ContractKind.Decreases, leading: leading,
-                    entry_ok: false, back_ok: false, head: -1 });
+                set_loop_mode(s, mode);
+                if mode == LOOP_DEFER {
+                    Pr::loop_cs().push(LoopContract { nid: s, expr: c.v.expr, line: c.v.line,
+                        is_dec: c.v.kind == core::ContractKind.Decreases,
+                        entry_ok: false, back_ok: true, head: -1 });
+                }
             },
-            AssertStmt _ => {},
-            _ => { leading = false; mark_nested_contracts(s); },
+            _ => { return; },
         }
     }
-    mark_nested_contracts(orig_block_tail(body));
+}
+
+// The `continue`s that return to this loop's head (inner loops and functions
+// own theirs).
+fn own_continues(nid: i64) -> i64 / { core::Core } {
+    if nid < 0 { return 0; }
+    match core::Core::nodes()[nid].kind {
+        Continue => { return 1; },
+        While _ => { return 0; },
+        LoopExpr _ => { return 0; },
+        ForLoop _ => { return 0; },
+        FnDecl _ => { return 0; },
+        FunVal _ => { return 0; },
+        _ => {},
+    }
+    var n = 0;
+    clone::children(nid) { c => { n += own_continues(c); } };
+    return n;
 }
 
 // Whether a `break` may leave this loop (inner loops and functions own theirs).
@@ -259,58 +251,79 @@ fn expr_mentions(nid: i64, name: i64) -> bool / { core::Core } {
     return found;
 }
 
-// Binds a range-for variable to `value` (nothing for `while`).
+// Binds a range-for variable to `value` (nothing for other loops).
 fn bind_loop_var(shape: LoopShape, value: i64) / { Pr } {
     if shape.var_ == 0 { return; }
     Pr::vars().push(EnvVar { name: shape.var_, vdef: -1, lin: value, prop: -1,
         st_id: -1, len_lin: -1, entry_lin: value });
 }
 
+// The loop head on entry, before the condition is first evaluated: each
+// invariant holds and each measure is a natural, a range variable at the
+// range's start (language §6.4).
 fn loop_entry_checks(shape: LoopShape, cm: i64) / { Pr, core::Core } {
     let vmark = Pr::vars().len;
     bind_loop_var(shape, shape.lo);
     for k in cm..Pr::loop_cs().len {
-        if !Pr::loop_cs()[k].is_dec {
-            let goal = eval_prop(Pr::loop_cs()[k].expr);
-            Pr::loop_cs()[k].entry_ok = omega_prove(Pr::hyps()[..], goal);
-        }
-    }
-    Pr::trim_vars(vmark);
-}
-
-// The body completed normally: the next iteration starts from here. A
-// `continue` back edge is not modelled, so nothing is shown across it.
-fn loop_back_edge_checks(shape: LoopShape, cm: i64, continues: bool) / { Pr, core::Core } {
-    if cm == Pr::loop_cs().len { return; }
-    let reach = !omega_prove(Pr::hyps()[..], prop_bool(false));
-    let vmark = Pr::vars().len;
-    let hmark = Pr::hyps().len;
-    let next = if shape.var_ != 0 { lin_add(shape.v, lin_const(1)) } else { -1 };
-    bind_loop_var(shape, next);
-    for k in cm..Pr::loop_cs().len {
-        if Pr::loop_cs()[k].is_dec { continue; }
-        let goal = eval_prop(Pr::loop_cs()[k].expr);
-        Pr::loop_cs()[k].back_ok = !continues && (!reach || omega_prove(Pr::hyps()[..], goal));
-    }
-    // A leading `decreases` is next reached once the loop continues.
-    if shape.var_ != 0 { Pr::hyps().push(prop_rel(REL_LT, next, shape.hi)); }
-    else { Pr::hyps().push(prop_rel(REL_NE, exec_ordered_scalar(shape.cond), lin_const(0))); }
-    for k in cm..Pr::loop_cs().len {
         let c = Pr::loop_cs()[k];
-        if !c.is_dec { continue; }
-        let goal = prop_rel(REL_LT, eval_lin(c.expr), c.head);
-        Pr::loop_cs()[k].back_ok = c.leading && !continues && (!reach || omega_prove(Pr::hyps()[..], goal));
+        let goal = if c.is_dec { prop_rel(REL_GE, eval_lin(c.expr), lin_const(0)) } else { eval_prop(c.expr) };
+        Pr::loop_cs()[k].entry_ok = omega_prove(Pr::hyps()[..], goal);
     }
-    Pr::trim_hyps(hmark);
     Pr::trim_vars(vmark);
 }
 
-// Records each contract statement's obligation from where it sits, on entry,
-// and across the back edge, and restores the statements' roles.
+// A return to the loop head (the body completing, or a `continue`): each
+// invariant holds again and each measure is a natural below its value at
+// the head the iteration began from, a range variable one past its value.
+fn head_return_checks(f: LoopFrame) / { Pr, core::Core } {
+    if omega_prove(Pr::hyps()[..], prop_bool(false)) { return; }
+    let vmark = Pr::vars().len;
+    let next = if f.shape.var_ != 0 { lin_add(f.shape.v, lin_const(1)) } else { -1 };
+    bind_loop_var(f.shape, next);
+    for k in f.cm..Pr::loop_cs().len {
+        let c = Pr::loop_cs()[k];
+        let goal = if c.is_dec {
+            let d = eval_lin(c.expr);
+            prop_and(prop_rel(REL_GE, d, lin_const(0)), prop_rel(REL_LT, d, c.head))
+        } else { eval_prop(c.expr) };
+        if !omega_prove(Pr::hyps()[..], goal) { Pr::loop_cs()[k].back_ok = false; }
+    }
+    Pr::trim_vars(vmark);
+}
+
+// `continue` returns to the innermost loop's head. Where that loop's
+// iteration is modelled, its contracts are checked here, and the path ends.
+fn exec_continue(nid: i64) / { Pr, core::Core } {
+    let n = Pr::loop_frames().len;
+    if n == 0 { return; }
+    let f = Pr::loop_frames()[n - 1];
+    if f.cm < 0 { return; }
+    pr_ensure_node(nid);
+    if Pr::node_info()[nid].cont_seen != f.epoch {
+        Pr::node_info()[nid].cont_seen = f.epoch;
+        Pr::loop_frames()[n - 1].seen++;
+    }
+    // The body's own bindings are out of scope at the head.
+    let saved = save_env();
+    Pr::trim_vars(f.vmark);
+    head_return_checks(f);
+    restore_env(saved);
+    Pr::hyps().push(prop_bool(false));
+}
+
+fn push_loop_frame(shape: LoopShape, cm: i64, own: i64) -> i64 / { Pr } {
+    Pr::st().loop_epoch++;
+    Pr::loop_frames().push(LoopFrame { shape: shape, cm: cm, epoch: Pr::st().loop_epoch,
+        own: own, seen: 0, vmark: Pr::vars().len });
+    return Pr::loop_frames().len - 1;
+}
+
+// Records each contract statement's obligation from the loop head on entry
+// and at every return to it, and restores the statements' roles.
 fn finish_loop_contracts(cm: i64, sm: i64) / { Pr, core::Core } {
     for k in cm..Pr::loop_cs().len {
         let c = Pr::loop_cs()[k];
-        let ok = Pr::node_info()[c.nid].loop_ok && c.back_ok && (c.is_dec || c.entry_ok);
+        let ok = c.entry_ok && c.back_ok;
         let kind: const u8[:] = if c.is_dec { "decreases" } else { "invariant" };
         let estr = fmt_expr(c.expr);
         add_ob(c.line, kind, if ok { TIER_PROVEN } else { TIER_UNVERIFIED }, 0, estr,
@@ -322,11 +335,11 @@ fn finish_loop_contracts(cm: i64, sm: i64) / { Pr, core::Core } {
 }
 
 // Checks one arbitrary iteration from the havocked head state `before`.
-// Invariants established on entry are assumed at the head; if one is not
-// re-established across the back edge, the iteration is checked again
-// without assumptions, discarding what the first pass recorded.
+// Invariants that hold on entry are assumed at the head; if one does not
+// hold again at every return to it, the iteration is checked again without
+// assumptions, discarding what the first pass recorded.
 fn exec_loop_iteration(shape: LoopShape, body: i64, cm: i64, before: ProofEnv) / { Pr, core::Core } {
-    let continues = contains_continue(body);
+    let own = own_continues(body);
     var assume = true;
     let return_mark = Pr::return_paths().len;
     let returning = Pr::st().call_returning;
@@ -334,6 +347,7 @@ fn exec_loop_iteration(shape: LoopShape, body: i64, cm: i64, before: ProofEnv) /
         let obmark = Pr::obs().len;
         let vcmark = Pr::vcs().len;
         let errmark = core::error_count();
+        for k in cm..Pr::loop_cs().len { Pr::loop_cs()[k].back_ok = true; }
         if shape.var_ != 0 {
             bind_loop_var(shape, shape.v);
             Pr::hyps().push(prop_rel(REL_GE, shape.v, shape.lo));
@@ -346,15 +360,23 @@ fn exec_loop_iteration(shape: LoopShape, body: i64, cm: i64, before: ProofEnv) /
                 if !c.is_dec && c.entry_ok { Pr::hyps().push(eval_prop(c.expr)); assumed = true; }
             }
         }
-        if shape.var_ == 0 {
-            // Later condition evaluations run from an arbitrary loop-head state.
-            Pr::hyps().push(prop_rel(REL_NE, exec_ordered_scalar(shape.cond), lin_const(0)));
-        }
+        // Measures at the head, before the condition is evaluated.
         for k in cm..Pr::loop_cs().len {
             if Pr::loop_cs()[k].is_dec { Pr::loop_cs()[k].head = eval_lin(Pr::loop_cs()[k].expr); }
         }
+        if shape.cond >= 0 {
+            // Later condition evaluations run from an arbitrary loop-head state.
+            Pr::hyps().push(prop_rel(REL_NE, exec_ordered_scalar(shape.cond), lin_const(0)));
+        }
+        let fi = push_loop_frame(shape, cm, own);
         exec_stmt(body);
-        loop_back_edge_checks(shape, cm, continues);
+        let f = Pr::loop_frames()[fi];
+        head_return_checks(f);
+        if f.seen < f.own {
+            // A `continue` the iteration did not reach was not checked.
+            for k in cm..Pr::loop_cs().len { Pr::loop_cs()[k].back_ok = false; }
+        }
+        Pr::trim_loop_frames(fi);
         restore_env(before);
         var failed = false;
         for k in cm..Pr::loop_cs().len {
@@ -370,42 +392,39 @@ fn exec_loop_iteration(shape: LoopShape, body: i64, cm: i64, before: ProofEnv) /
     }
 }
 
-// After the loop: established invariants hold where the condition was last
-// found false, unless a `break` may leave or the condition writes.
+// After the loop exits normally (language §6.4): invariants that hold at the
+// head hold where the condition was found false. Not after a `break`, nor
+// past a condition that writes.
 fn assume_loop_exit(shape: LoopShape, body: i64, cm: i64) / { Pr, core::Core } {
     if loop_body_breaks(body) || expr_may_write(shape.cond) { return; }
     for k in cm..Pr::loop_cs().len {
         let c = Pr::loop_cs()[k];
-        if c.is_dec || !c.entry_ok || !c.back_ok || !Pr::node_info()[c.nid].loop_ok { continue; }
+        if c.is_dec || !c.entry_ok || !c.back_ok { continue; }
         if shape.var_ != 0 && expr_mentions(c.expr, shape.var_) { continue; }
         Pr::hyps().push(eval_prop(c.expr));
     }
 }
 
-// The body never runs, or runs at most once: no back edge.
-fn finish_without_back_edge(cm: i64, sm: i64, reached: bool) / { Pr, core::Core } {
-    for k in cm..Pr::loop_cs().len {
-        Pr::loop_cs()[k].back_ok = true;
-        if !reached { Pr::node_info()[Pr::loop_cs()[k].nid].loop_ok = true; }
-    }
+// The body never runs, or runs at most once: no return to the head.
+fn finish_without_back_edge(cm: i64, sm: i64) / { Pr, core::Core } {
+    for k in cm..Pr::loop_cs().len { Pr::loop_cs()[k].back_ok = true; }
     finish_loop_contracts(cm, sm);
 }
 
 fn exec_while(cond_nid: i64, body: i64) / { Pr, core::Core } {
     let cm = Pr::loop_cs().len;
     let sm = Pr::loop_saved().len;
-    collect_loop_contracts(body);
+    leading_contracts(body, LOOP_DEFER);
     let shape = LoopShape { cond: cond_nid, var_: 0, v: -1, lo: -1, hi: -1 };
-    // The loop head is first reached before the condition is evaluated.
     loop_entry_checks(shape, cm);
     if block_always_breaks(body) && !contains_continue(body) {
         exec_if(cond_nid, body, -1);
-        finish_without_back_edge(cm, sm, true);
+        finish_without_back_edge(cm, sm);
         return;
     }
     let cond = prop_rel(REL_NE, exec_ordered_scalar(cond_nid), lin_const(0));
     if omega_prove(Pr::hyps()[..], prop_not(cond)) {
-        finish_without_back_edge(cm, sm, false);
+        finish_without_back_edge(cm, sm);
         return;
     }
     havoc_writes(cond_nid);
@@ -418,16 +437,30 @@ fn exec_while(cond_nid: i64, body: i64) / { Pr, core::Core } {
     finish_loop_contracts(cm, sm);
 }
 
+// `loop { ... }` leaves only through `break`, so nothing is assumed after it.
+fn exec_loop_expr(body: i64) / { Pr, core::Core } {
+    let cm = Pr::loop_cs().len;
+    let sm = Pr::loop_saved().len;
+    leading_contracts(body, LOOP_DEFER);
+    let shape = LoopShape { cond: -1, var_: 0, v: -1, lo: -1, hi: -1 };
+    loop_entry_checks(shape, cm);
+    havoc_writes(body);
+    let before = save_env();
+    exec_loop_iteration(shape, body, cm, before);
+    havoc_writes(body);
+    finish_loop_contracts(cm, sm);
+}
+
 fn exec_range_for(var_: i64, lo_nid: i64, hi_nid: i64, body: i64) / { Pr, core::Core } {
     let cm = Pr::loop_cs().len;
     let sm = Pr::loop_saved().len;
-    collect_loop_contracts(body);
+    leading_contracts(body, LOOP_DEFER);
     let lo = exec_ordered_scalar(lo_nid);
     let hi = exec_ordered_scalar(hi_nid);
     let shape = LoopShape { cond: -1, var_: var_, v: fresh_path_lin(), lo: lo, hi: hi };
     loop_entry_checks(shape, cm);
     if omega_prove(Pr::hyps()[..], prop_rel(REL_GE, lo, hi)) {
-        finish_without_back_edge(cm, sm, false);
+        finish_without_back_edge(cm, sm);
         return;
     }
     havoc_writes(body);
@@ -439,35 +472,28 @@ fn exec_range_for(var_: i64, lo_nid: i64, hi_nid: i64, body: i64) / { Pr, core::
 }
 
 // Loops whose iterations are not modelled: their contract statements are
-// checked where they sit but never established.
+// never established, and their `continue`s are not checked.
 fn exec_unmodelled_loop(body: i64) / { Pr, core::Core } {
     let sm = Pr::loop_saved().len;
-    mark_nested_contracts(body);
+    leading_contracts(body, LOOP_NESTED);
     havoc_writes(body);
     let before = save_env();
+    let fi = push_loop_frame(LoopShape { cond: -1, var_: 0, v: -1, lo: -1, hi: -1 }, -1, 0);
     exec_stmt(body);
+    Pr::trim_loop_frames(fi);
     restore_env(before);
     havoc_writes(body);
     restore_loop_modes(sm);
 }
 
-// `invariant P;` / `decreases D;` where it sits.
+// `invariant P;` / `decreases D;` where it sits: a modelled loop records its
+// obligation; one leading an unmodelled loop is unverified.
 fn exec_contract_stmt(nid: i64, c: core::Contract) / { Pr, core::Core } {
     let mode = if nid < Pr::node_info().len { Pr::node_info()[nid].loop_mode } else { LOOP_FREE };
+    if mode == LOOP_DEFER { return; }
     let is_dec = c.kind == core::ContractKind.Decreases;
-    let goal = if is_dec { prop_rel(REL_GE, eval_lin(c.expr), lin_const(0)) } else { eval_prop(c.expr) };
-    let proven = mode != LOOP_NESTED && omega_prove(Pr::hyps()[..], goal);
-    if mode == LOOP_DEFER {
-        Pr::node_info()[nid].loop_ok = proven;
-    } else {
-        // A `decreases` outside a loop body has no iterations to decrease across.
-        let ok = proven && !is_dec;
-        let kind: const u8[:] = if is_dec { "decreases" } else { "invariant" };
-        let estr = fmt_expr(c.expr);
-        add_ob(c.line, kind, if ok { TIER_PROVEN } else { TIER_UNVERIFIED }, 0, estr,
-            if ok { goal } else { -1 }, core::empty());
-        if is_dec { report_unproven_measure(Pr::st().cur_fn, c.line, estr); }
-    }
-    // Only a predicate shown here (or admitted) holds after it.
-    if !is_dec && (proven || Pr::st().admit) { Pr::hyps().push(goal); }
+    let kind: const u8[:] = if is_dec { "decreases" } else { "invariant" };
+    let estr = fmt_expr(c.expr);
+    add_ob(c.line, kind, TIER_UNVERIFIED, 0, estr, -1, core::empty());
+    if is_dec { report_unproven_measure(Pr::st().cur_fn, c.line, estr); }
 }

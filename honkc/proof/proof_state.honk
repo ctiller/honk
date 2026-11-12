@@ -182,6 +182,8 @@ struct PScalars {
     decl_vdefs_indexed: i64, // VarDef rows scanned for source declaration lookup
     has_ghost: bool,
     atom_epoch: i64,    // the current decision's stamp in Pr::atom_cols()
+    loop_epoch: i64,    // last LoopFrame epoch handed out
+    check_invariants: bool, // `--check-invariants`: loop invariants also run (tools §7.1)
 }
 
 struct ProofFnInfo {
@@ -200,6 +202,7 @@ struct ProofFnInfo {
     entry_measure: i64,    // `decreases` value at entry while checking the body (-1 if none)
     measure_failed: bool,  // a call into its cycle was not shown to decrease it
     measure_calls: i64,    // calls into its cycle checked against `entry_measure`
+    measure_entry_ok: bool, // `entry_measure` is a natural wherever the function is entered
 }
 
 struct ProofSymInfo {
@@ -225,21 +228,31 @@ struct ProofNodeInfo {
     block_stmts: core::List, // original stmts List
     block_tail: i64,       // original tail NodeId (-2 if unset, -1 if none)
     loop_mode: i64,        // ContractStmt: LOOP_* role in the loop being checked
-    loop_ok: bool,         // ContractStmt: proven where it sits (LOOP_DEFER)
+    cont_seen: i64,        // Continue: the loop frame epoch that last reached it
 }
 
 // A tracked value declared at stmt `stmt_idx` of block `block_nid`, whose
 // struct `st_id` has a discharge obligation: erase records it, proofs check it.
 struct TrackedDischarge { block_nid: i64, stmt_idx: i64, vname: i64, st_id: i64 }
 
-// An `invariant` / `decreases` statement of a loop body being checked.
+// An `invariant` / `decreases` statement leading a loop body being checked
+// (language §6.4).
 struct LoopContract {
     nid: i64, expr: i64, line: core::Line, is_dec: bool,
-    leading: bool,  // only contract and assert statements precede it
-    entry_ok: bool, // invariant: holds before the first iteration
-    back_ok: bool,  // holds again (decreases: has decreased) across the back edge
-    head: i64,      // decreases: its value where it sits, in the arbitrary iteration
+    entry_ok: bool, // holds (decreases: is a natural) on entry to the loop head
+    back_ok: bool,  // holds (decreases: is a smaller natural) at every return to it
+    head: i64,      // decreases: its value at the head of the arbitrary iteration
 }
+
+// Range-for loops bind `var_` (0 otherwise) to `v` in `lo..hi`; `cond` is a
+// `while` condition (-1 otherwise).
+struct LoopShape { cond: i64, var_: i64, v: i64, lo: i64, hi: i64 }
+
+// A loop whose iteration is being checked: its contract rows start at `cm`;
+// `own` counts the `continue`s that return to its head, `seen` those reached
+// in this iteration (marked with `epoch`); bindings from `vmark` are the
+// body's own.
+struct LoopFrame { shape: LoopShape, cm: i64, epoch: i64, own: i64, seen: i64, vmark: i64 }
 
 root struct State {
     obs: Ob[>..<] = [],
@@ -252,7 +265,8 @@ root struct State {
     fields: EnvField[>..<] = [],
     return_paths: ProofReturnPath[>..<] = [],
     loop_cs: LoopContract[>..<] = [],  // contract statements of the loops being checked
-    loop_saved: i64[>..<] = [],        // (node, loop_mode, loop_ok) roles to restore
+    loop_saved: i64[>..<] = [],        // (node, loop_mode) roles to restore
+    loop_frames: LoopFrame[>..<] = [], // loops whose iterations are being checked
     hyps: i64[>..<] = [],           // active hypothesis VcProp ids
     revealed: i64[>..<] = [],       // revealed spec fn name syms
     fn_by_name_head: i64[>..] = [],
@@ -291,6 +305,8 @@ capability Pr {
     fn trim_loop_cs(n: i64) excl(loop_cs);
     fn loop_saved() -> append i64[>..<]&;
     fn trim_loop_saved(n: i64) excl(loop_saved);
+    fn loop_frames() -> append LoopFrame[>..<]&;
+    fn trim_loop_frames(n: i64) excl(loop_frames);
     fn hyps() -> append i64[>..<]&;
     fn trim_hyps(n: i64) excl(hyps);
     fn revealed() -> append i64[>..<]&;
@@ -332,6 +348,8 @@ handler Own(var s: State, var sc: PScalars) for Pr {
     fn trim_loop_cs(n: i64) { s.loop_cs.resize(n); }
     fn loop_saved() { s.loop_saved }
     fn trim_loop_saved(n: i64) { s.loop_saved.resize(n); }
+    fn loop_frames() { s.loop_frames }
+    fn trim_loop_frames(n: i64) { s.loop_frames.resize(n); }
     fn hyps() { s.hyps }
     fn trim_hyps(n: i64) { s.hyps.resize(n); }
     fn revealed() { s.revealed }
@@ -362,7 +380,7 @@ fn pscalars_new(admit: bool) -> PScalars {
         call_result_lin: -1,
         call_returning: false, call_return_hmark: 0,
         inline_exec: false, typed_expansion: false, fn_lookup_built: false, decl_vdefs_indexed: 0,
-        has_ghost: false, atom_epoch: 0,
+        has_ghost: false, atom_epoch: 0, loop_epoch: 0, check_invariants: false,
     };
 }
 
@@ -374,7 +392,7 @@ fn pr_ensure_fn(f: i64) / { Pr } {
             lemma_deps: core::empty(), lemma_state: 0, fn_body: -1, contracts: core::empty(), by_block: -1,
             demand_impl: -1, impl_demand: -1,
             unverified_req: false, unverified_ens: false, is_topdecl: false,
-            entry_measure: -1, measure_failed: false, measure_calls: 0,
+            entry_measure: -1, measure_failed: false, measure_calls: 0, measure_entry_ok: false,
         });
     }
 }
@@ -411,7 +429,7 @@ fn pr_ensure_node(nid: i64) / { Pr } {
         Pr::node_info().push(ProofNodeInfo {
             by_node: -1, cast_type: -1,
             lit_inits: core::empty(), block_stmts: core::empty(), block_tail: -2,
-            loop_mode: 0, loop_ok: false,
+            loop_mode: 0, cont_seen: 0,
         });
     }
 }
