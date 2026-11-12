@@ -53,22 +53,11 @@ static void gs_os_close_pipe(int fds[2]) {
     fds[0] = fds[1] = -1;
 }
 
-GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_rref err) {
-    char **args = gs_os_run_args(argv, argc);
-    if (!args) return -1;
-    int in_p[2] = { -1, -1 }, out_p[2] = { -1, -1 }, err_p[2] = { -1, -1 };
+/* Starts args with the pipes as its standard streams: its pid, or -1 if it
+   did not start (an exec failure comes back on a status pipe). */
+static pid_t gs_os_run_fork_start(char **args, int in_p[2], int out_p[2], int err_p[2]) {
     int st_p[2] = { -1, -1 };
-    if (!gs_os_cloexec_pipe(in_p) || !gs_os_cloexec_pipe(out_p) ||
-        !gs_os_cloexec_pipe(err_p) || !gs_os_cloexec_pipe(st_p)) {
-        gs_os_close_pipe(in_p);
-        gs_os_close_pipe(out_p);
-        gs_os_close_pipe(err_p);
-        gs_os_close_pipe(st_p);
-        free(args);
-        return -1;
-    }
-    fflush(stdout);
-    fflush(stderr);
+    if (!gs_os_cloexec_pipe(st_p)) return -1;
     pid_t pid = fork();
     if (pid == 0) {
         dup2(in_p[0], 0);
@@ -80,12 +69,8 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
         (void)w;
         _exit(127);
     }
-    close(in_p[0]);
-    close(out_p[1]);
-    close(err_p[1]);
     close(st_p[1]);
-    in_p[0] = out_p[1] = err_p[1] = st_p[1] = -1;
-    free(args);
+    st_p[1] = -1;
     int started = pid > 0;
     if (started) {
         int e;
@@ -94,12 +79,65 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
         while (n < 0 && errno == EINTR);
         started = n == 0;
     }
-    close(st_p[0]);
+    gs_os_close_pipe(st_p);
     if (!started) {
+        if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+    return pid;
+}
+
+/* posix_spawn does not copy the caller's page tables, which fork does for
+   every process a large program (a compiler) starts. glibc reports a failed
+   exec as its result (since 2.24). */
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 24)
+#define GS_HAVE_RUN_POSIX_SPAWN 1
+#endif
+#endif
+#if defined(GS_HAVE_RUN_POSIX_SPAWN)
+extern char **environ;
+static pid_t gs_os_run_start(char **args, int in_p[2], int out_p[2], int err_p[2]) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return -1;
+    int e = posix_spawn_file_actions_adddup2(&actions, in_p[0], 0);
+    if (!e) e = posix_spawn_file_actions_adddup2(&actions, out_p[1], 1);
+    if (!e) e = posix_spawn_file_actions_adddup2(&actions, err_p[1], 2);
+    pid_t pid = -1;
+    if (!e) e = posix_spawnp(&pid, args[0], &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    /* execvp runs executable text without a shebang through the shell. */
+    if (e == ENOEXEC) return gs_os_run_fork_start(args, in_p, out_p, err_p);
+    return e ? -1 : pid;
+}
+#else
+#define gs_os_run_start gs_os_run_fork_start
+#endif
+
+GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_rref err) {
+    char **args = gs_os_run_args(argv, argc);
+    if (!args) return -1;
+    int in_p[2] = { -1, -1 }, out_p[2] = { -1, -1 }, err_p[2] = { -1, -1 };
+    if (!gs_os_cloexec_pipe(in_p) || !gs_os_cloexec_pipe(out_p) ||
+        !gs_os_cloexec_pipe(err_p)) {
         gs_os_close_pipe(in_p);
         gs_os_close_pipe(out_p);
         gs_os_close_pipe(err_p);
-        if (pid > 0) waitpid(pid, NULL, 0);
+        free(args);
+        return -1;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = gs_os_run_start(args, in_p, out_p, err_p);
+    close(in_p[0]);
+    close(out_p[1]);
+    close(err_p[1]);
+    in_p[0] = out_p[1] = err_p[1] = -1;
+    free(args);
+    if (pid < 0) {
+        gs_os_close_pipe(in_p);
+        gs_os_close_pipe(out_p);
+        gs_os_close_pipe(err_p);
         return -1;
     }
     /* Feed input while reading both outputs, so that a child that fills
