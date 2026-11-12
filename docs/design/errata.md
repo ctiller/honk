@@ -66,6 +66,17 @@ its entry, and its review checks the fix.
 * Language §9.3 makes a `Check`'s report text non-contract, yet about 110
   exit-70 cases pin it in `stderr` (e.g. `tests/codegen/index_type_abort.honk`).
 
+* Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
+  §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
+* Targets §5.2: "such a `requires` needs a written proof" has no ground in
+  proofs §4.1, which lists every evidence; whether `sorry` in `by` counts is open.
+* `honki` checks a function's `decreases` only under `verified(total)` and in
+  proofs, even with `runtime_check()` evidence (language §7.8).
+* `honki/driver/suite.honk` still passes a proof-phase case on a static
+  evidence rejection without a witness (testing.md); no case reaches it.
+* `honki/run/state.honk` says requires violated is for verified callees; and
+  `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
+
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the
