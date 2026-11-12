@@ -75,7 +75,7 @@ fn enforce_doc_size_caps() {
 #[test]
 fn enforce_impl_loc_and_module_hygiene() {
     let root = repo_root();
-    let impl_dirs = ["crates", "honkc", "stdlib"];
+    let impl_dirs = ["crates", "honkc", "honki", "stdlib"];
     let mut files = Vec::new();
     for d in impl_dirs {
         walk_files(&root.join(d), &mut files);
