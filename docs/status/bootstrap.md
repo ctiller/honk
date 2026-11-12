@@ -19,7 +19,7 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `284ecc986ea4d9df8bbf6306dbf2a866b4ff2dec2f9fa3af1f993bff8ab7af79`).
+  (SHA-256 `2e310b7da02203b848ab115f0d13f085c2d661bc5a8b622f2d8189788a11ee1f`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.
