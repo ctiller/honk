@@ -1,0 +1,226 @@
+// Static function values (language §7.6): a generic parameter bound to a
+// function name or a block literal `{ [params =>] body }`, by a call's
+// extra argument, trailing block or type argument. Its binding is part of
+// the instance's type arguments (generic.honk), encoded below zero. A call
+// `F(args)` in the instance calls the function, or an instance of the
+// block for its arguments' types, checked then, where the block was
+// written: with the scopes it saw there (nested.honk) and that place's
+// environment. The block runs in an activation of its own whose static
+// link is its home, the activation that wrote it, which the instance's
+// caller passes in a hidden frame slot per function-value parameter; a
+// plain `return` in a block returns from the function it was written in.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .call;
+import .clone;
+import .generic;
+import .nested;
+
+// A block literal's place: where it was written and what it saw there.
+struct BlockT { node: i64, outer: i64, snap_first: i64, snap_n: i64, tlo: i64, thi: i64 }
+
+fn fbind_block(i: i64) -> i64 { return 0 - (2 + 4 * i); }
+fn fbind_fn(f: i64) -> i64 { return 0 - (3 + 4 * f); }
+fn fbind_kind(v: i64) -> i64 { return (0 - v - 2) % 4; }   // 0 a block, 1 a function
+fn fbind_x(v: i64) -> i64 { return (0 - v - 2) / 4; }
+
+// Home sources (Prog.fha, per function-value parameter of a callee): how
+// the caller finds the binding's home.
+let H_FRAME: i64 = 0;   // its own activation (a block it writes)
+let H_NONE: i64 = 1;    // a top-level function needs none
+let H_OUTER: i64 = 2;   // x: a nested function, its enclosing function's activation
+let H_SLOT: i64 = 3;    // x: one it was given itself (level * 65536 + its slot)
+
+// The instance (or block) whose environment is in force here, and how
+// many functions out it is.
+fn env_owner(g: Prog&) -> i64, i64 {
+    var u = g.cur;
+    var level = 0;
+    while u >= 0 && g.fns[u].tmpl < 0 && g.fns[u].outer >= 0 { u = g.fns[u].outer; level++; }
+    return u, level;
+}
+
+// The hidden slot holding the home of instance u's generic parameter k.
+fn fslot(g: Prog&, u: i64, k: i64) -> i64 {
+    var n = 0;
+    for j in 0..k { if g.targs[g.fns[u].targs + j] <= -2 { n++; } }
+    return g.fns[u].fh + n;
+}
+
+// The generic parameter index of name tok in instance u, or -1.
+fn gen_index(g: Prog&, a: hast::Ast&, src: const u8[:], u: i64, tok: i64) -> i64 {
+    if u < 0 || g.fns[u].tmpl < 0 { return -1; }
+    let gens = fn_generics(a, g.fns[g.fns[u].tmpl].decl);
+    for k in 0..gens.n { if same_name(a, src, a.generics[hast::at(a, gens, k)].name, tok) { return k; } }
+    return -1;
+}
+
+// What argument x binds a function-value parameter to: its encoding, and
+// the home source (kind, x); 0 if it is not a function or block.
+fn fn_binding(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64, i64, i64 {
+    match a.nodes[x].e {
+        FunVal _ => {
+            g.blks.push(BlockT { node: x, outer: g.cur, snap_first: g.snaps.len, snap_n: g.scopes.len - g.sfloor, tlo: g.tenv_lo, thi: g.tenv_hi });
+            for i in g.sfloor..g.scopes.len { g.snaps.push(g.scopes[i]); }
+            return fbind_block(g.blks.len - 1), H_FRAME, 0;
+        },
+        Ident q => {
+            if q.name.parts != 1 { return 0, 0, 0; }
+            let v = tenv_lookup(g, a, src, q.name.tok);
+            if v <= -2 {
+                // Its own function-value parameter, passed on.
+                let u, level = env_owner(g);
+                return v, H_SLOT, level * 65536 + fslot(g, u, gen_index(g, a, src, u, q.name.tok));
+            }
+            if lookup(g, a, src, q.name.tok) >= 0 && !g.scopes[lookup(g, a, src, q.name.tok)].fnv { return 0, 0, 0; }
+            let nf = find_nested_fn(g, a, src, q.name.tok);
+            if nf >= 0 { return fbind_fn(nf), H_OUTER, nf; }
+            let f = find_fn(g, a, src, q.name.tok);
+            if f >= 0 && !g.fns[f].generic { return fbind_fn(f), H_NONE, 0; }
+        },
+        _ => {},
+    }
+    return 0, 0, 0;
+}
+
+// A type argument that names a function (`apply<double>(5)`).
+fn fn_type_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64, i64 {
+    match a.types[tn].t {
+        Named n => {
+            if n.name.parts != 1 || n.args.n > 0 || tenv_lookup(g, a, src, n.name.tok) >= 0 { return 0, 0, 0; }
+            if find_struct(g, a, src, n.name.tok) >= 0 || find_enum(g, a, src, n.name.tok) >= 0 { return 0, 0, 0; }
+            let nf = find_nested_fn(g, a, src, n.name.tok);
+            if nf >= 0 { return fbind_fn(nf), H_OUTER, nf; }
+            let f = find_fn(g, a, src, n.name.tok);
+            if f >= 0 && !g.fns[f].generic { return fbind_fn(f), H_NONE, 0; }
+        },
+        _ => {},
+    }
+    return 0, 0, 0;
+}
+
+// `F(args)` where F is a function-value parameter bound to v.
+fn check_fcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, v: i64, name: i64, args: hast::List, trailing: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    if trailing >= 0 { error(g, pos, "a call of a function value takes no trailing block"); return g.t_unit; }
+    let u, level = env_owner(g);
+    let slot = fslot(g, u, gen_index(g, a, src, u, name));
+    var target = fbind_x(v);
+    if fbind_kind(v) == 0 {
+        target = block_instance(g, a, src, target, e, args);
+        if target < 0 { return g.t_unit; }
+    } else {
+        if g.fns[target].generic { unsupported(g, pos, "a generic function as a function value"); return g.t_unit; }
+        if !arity(g, a, e, args.n, g.fns[target].n) { return g.t_unit; }
+    }
+    let fi = g.fns[target];
+    for i in 0..args.n { check_arg(g, a, src, hast::at(a, args, i), g.pinfo[fi.first + i].ty); }
+    res(g, e, R_FCALL, target);
+    g.nx[e] = level * 65536 + slot;
+    return set(g, e, fi.ret);
+}
+
+// Whether the source a node covers names `it`.
+fn names_it(a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    let n = a.nodes[e];
+    for t in 0..a.toks.len { if a.toks[t].pos >= n.pos && a.toks[t].end <= n.end && hast::text(a, src, t) == "it" { return true; } }
+    return false;
+}
+
+// The instance of block template bi for args' types: made and checked
+// now (its result types the call), where the block was written.
+fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, args: hast::List) -> i64 {
+    let b = g.blks[bi];
+    var params = hast::List { first: 0, n: 0 };
+    var explicit = false;
+    var body = -1;
+    match a.nodes[b.node].e { FunVal fv => { params = fv.params; explicit = fv.explicit; body = fv.body; }, _ => {} }
+    let count = if explicit { params.n } else if names_it(a, src, body) { 1 } else { 0 };
+    if !explicit && args.n >= 2 { error(g, a.nodes[b.node].pos, "a block with multiple arguments needs named parameters (x, y => ...)"); return -1; }
+    if count != args.n { error(g, a.nodes[e].pos, "wrong number of arguments"); return -1; }
+    // The arguments' types (a typed block parameter's own).
+    let base = g.tpool.len;
+    for i in 0..args.n {
+        let pt = if explicit && a.params[hast::at(a, params, i)].ty >= 0 { resolve(g, a, src, a.params[hast::at(a, params, i)].ty) } else { -1 };
+        g.tpool.push(if pt >= 0 { pt } else { settle(g, check(g, a, src, hast::at(a, args, i), -1)) });
+    }
+    if failed(g) { return -1; }
+    for k in 0..g.fns.len {
+        if g.fns[k].blk != bi { continue; }
+        var same = true;
+        for i in 0..count { if g.pinfo[g.fns[k].first + i].ty != g.tpool[base + i] { same = false; } }
+        if same { return k; }
+    }
+    // A function of its own: its parameters, and a copy of its body.
+    if !explicit {
+        let first = a.kids.len;
+        if count == 1 {
+            a.params.push(hast::Param { name: -1, ty: -1, default: -1, is_var: false, tracked: false, pos: a.nodes[b.node].pos });
+            a.kids.push(a.params.len - 1);
+        }
+        params = hast::List { first: first, n: count };
+    }
+    let copy = clone_expr(a, body);
+    let none = hast::List { first: 0, n: 0 };
+    let fd = hast::FnDecl { kind: hast::FnKind.Plain, name: hast::QName { tok: -1, parts: 0, global: false },
+        verified: none, has_verified: false, cname: -1, lib: -1, is_excl: false, excl_members: none, generics: none,
+        params: params, rets: none, has_rets: false, rows: none, has_row: false, contracts: none, stack: -1, body: copy, by: -1 };
+    a.decls.push(hast::DeclNode { d: hast::Decl.Fn { f: fd }, is_pub: false, pos: a.nodes[b.node].pos, end: a.nodes[b.node].end });
+    grow_facts(g, a);
+    let first = g.pinfo.len;
+    var off = 0;
+    for i in 0..count {
+        let p = a.params[hast::at(a, params, i)];
+        g.pinfo.push(PInfo { name: p.name, ty: g.tpool[base + i], offset: off, pred: -1, pos: p.pos });
+        off += size(g, g.tpool[base + i]);
+    }
+    let k = g.fns.len;
+    g.fns.push(FnInfo { proven: false, decl: a.decls.len - 1, name: -1, first: first, n: count, ret: -1, frame: off, rslot: 0, old_first: 0, old_n: 0,
+        kind: hast::FnKind.Plain, verified: false, total: false, pos: a.nodes[b.node].pos,
+        nlo: 0, nhi: g.n0, outer: b.outer, snap_first: b.snap_first, snap_n: b.snap_n, blk: bi });
+    // Checked now, where it was written: its scopes, its environment.
+    let s = save_check_state(g);
+    let mark = g.scopes.len;
+    g.sfloor = mark;
+    g.tenv_lo = b.tlo;
+    g.tenv_hi = b.thi;
+    g.cenv_hi = 0;
+    g.in_cfx = false;
+    check_fn(g, a, src, k);
+    g.scopes.resize(mark);
+    restore_check_state(g, s);
+    return k;
+}
+
+// The checker's per-function state, around a block checked in the middle
+// of another function.
+struct CheckState {
+    frame: i64, ret: i64, cur: i64, depth: i64, loops: i64, body_block: bool, returns_next: bool,
+    loop_from: i64, loop_to: i64, ctl_resume: i64, ctl_region: i64, ctl_with: i64, ctl_unwound: i64,
+    in_ensures: bool, arg_from: i64, in_cfx: bool, sfloor: i64, tlo: i64, thi: i64, cenv_hi: i64,
+}
+
+fn save_check_state(g: Prog&) -> CheckState {
+    return CheckState { frame: g.frame, ret: g.ret, cur: g.cur, depth: g.depth, loops: g.loops, body_block: g.body_block,
+        returns_next: g.returns_next, loop_from: g.loop_from, loop_to: g.loop_to, ctl_resume: g.ctl_resume, ctl_region: g.ctl_region,
+        ctl_with: g.ctl_with, ctl_unwound: g.ctl_unwound, in_ensures: g.in_ensures, arg_from: g.arg_from, in_cfx: g.in_cfx,
+        sfloor: g.sfloor, tlo: g.tenv_lo, thi: g.tenv_hi, cenv_hi: g.cenv_hi };
+}
+
+fn restore_check_state(g: Prog&, s: CheckState) {
+    g.frame = s.frame; g.ret = s.ret; g.cur = s.cur; g.depth = s.depth; g.loops = s.loops; g.body_block = s.body_block;
+    g.returns_next = s.returns_next; g.loop_from = s.loop_from; g.loop_to = s.loop_to; g.ctl_resume = s.ctl_resume;
+    g.ctl_region = s.ctl_region; g.ctl_with = s.ctl_with; g.ctl_unwound = s.ctl_unwound; g.in_ensures = s.in_ensures;
+    g.arg_from = s.arg_from; g.in_cfx = s.in_cfx; g.sfloor = s.sfloor; g.tenv_lo = s.tlo; g.tenv_hi = s.thi; g.cenv_hi = s.cenv_hi;
+}
+
+// The function a plain `return` in block unit f returns from: the one the
+// block was written in (§7.6).
+fn lexical_fn(g: Prog&, f: i64) -> i64 {
+    var u = f;
+    while u >= 0 && g.fns[u].blk >= 0 { u = g.fns[u].outer; }
+    return u;
+}

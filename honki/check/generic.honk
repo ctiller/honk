@@ -8,6 +8,7 @@ namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .funval;
 import .decls;
 import .expr;
 import .call;
@@ -17,7 +18,7 @@ import .linear;
 // Grows the per-node, per-arm, per-pattern, per-step and per-declaration
 // facts to cover syntax copied since.
 fn grow_facts(g: Prog&, a: hast::Ast&) {
-    while g.nty.len < a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); }
+    while g.nty.len < a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); }
     while g.arm_v.len < a.arms.len { g.arm_v.push(-1); }
     while g.pat_v.len < a.patitems.len { g.pat_v.push(-1); g.pat_hi.push(-1); }
     while g.calc_ty.len < a.calcs.len { g.calc_ty.push(-1); }
@@ -108,25 +109,38 @@ fn instantiate_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, first: i64,
     g.fns[k].nlo = nlo;
     g.fns[k].nhi = a.nodes.len;
     g.fns[k].creator = g.cur;
+    for j in 0..gens.n { if g.targs[first + j] <= -2 { g.fns[k].nf++; } }
     return k;
 }
 
 // A call of generic function f: its type arguments, written (tyargs) or
 // inferred from its arguments, and the instance they select; -1 if none.
-fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs: hast::List, recv: i64, args: hast::List) -> i64 {
+fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs: hast::List, recv: i64, args: hast::List, trailing: i64) -> i64 {
     let fd = fn_decl_of(a, g.fns[f].decl);
     let gens = fd.generics;
     let pos = a.nodes[e].pos;
     if tyargs.n > gens.n { error(g, pos, "too many type arguments"); return -1; }
     let first = g.targs.len;
     for k in 0..gens.n { g.targs.push(-1); }
-    for k in 0..tyargs.n { g.targs[first + k] = resolve(g, a, src, hast::at(a, tyargs, k)); }
+    // Home sources of function-value parameters (funval.honk).
+    let hb = g.fha.len;
+    g.fha.push(0);
+    for k in 0..gens.n { g.fha.push(-1); g.fha.push(0); }
+    for k in 0..tyargs.n {
+        let tn = hast::at(a, tyargs, k);
+        let v, hk, hx = fn_type_arg(g, a, src, tn);
+        if v <= -2 { g.targs[first + k] = v; g.fha[hb + 1 + 2 * k] = hk; g.fha[hb + 2 + 2 * k] = hx; }
+        else { g.targs[first + k] = resolve(g, a, src, tn); }
+    }
     let extra = if recv >= 0 { 1 } else { 0 };
-    if args.n + extra != fd.params.n { return -2; }   // the caller reports the arity
+    let nvals = fd.params.n - extra;
+    if args.n < nvals { return -2; }   // the caller reports the arity
+    g.fha[hb] = nvals;
     // Typed arguments first, then literals at their default types.
     for pass in 0..2 {
         for i in 0..fd.params.n {
             let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
+            if a.params[hast::at(a, fd.params, i)].ty < 0 { unsupported(g, a.params[hast::at(a, fd.params, i)].pos, "an untyped parameter"); return -1; }
             let lit = flexible(a, x) || empty_literal(a, x);
             if (pass == 0) == lit { continue; }
             if pass == 1 && empty_literal(a, x) { continue; }
@@ -135,8 +149,22 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
             unify(g, a, src, gens, first, a.params[hast::at(a, fd.params, i)].ty, t);
         }
     }
+    // Extra arguments, then a trailing block, bind function values (§7.6).
+    var next = 0;
+    for j in nvals..args.n + 1 {
+        let x = if j < args.n { hast::at(a, args, j) } else { trailing };
+        if x < 0 { continue; }
+        while next < gens.n && g.targs[first + next] != -1 { next++; }
+        if next >= gens.n { return -2; }
+        let v, hk, hx = fn_binding(g, a, src, x);
+        if v > -2 { error(g, a.nodes[x].pos, "an argument to a function-value parameter is a function name or a block literal"); return -1; }
+        g.targs[first + next] = v;
+        g.fha[hb + 1 + 2 * next] = hk;
+        g.fha[hb + 2 + 2 * next] = hx;
+    }
+    g.fextra = args.n - nvals;
     for k in 0..gens.n {
-        if g.targs[first + k] >= 0 { continue; }
+        if g.targs[first + k] != -1 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
         if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
         var m: u8[>..] = [];
@@ -144,6 +172,9 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
         error(g, pos, m);
         return -1;
     }
+    var any = false;
+    for k in 0..gens.n { if g.targs[first + k] <= -2 { any = true; } }
+    if any { g.nfh[e] = hb; }
     return instantiate_fn(g, a, src, f, first, pos);
 }
 
