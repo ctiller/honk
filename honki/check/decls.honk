@@ -6,6 +6,8 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .constfor;
+import .generic;
 import .linear;
 import .effects;
 
@@ -34,7 +36,7 @@ fn prim(k: htok::Kind) -> i64 {
 }
 
 fn find_enum(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.enums.len { if same_name(a, src, g.enums[i].name, name) { return i; } }
+    for i in 0..g.enums.len { if g.enums[i].tmpl < 0 && same_name(a, src, g.enums[i].name, name) { return i; } }
     return -1;
 }
 
@@ -63,7 +65,7 @@ fn no_empty_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, e: i64)
 }
 
 fn find_struct(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.structs.len { if same_name(a, src, g.structs[i].name, name) { return i; } }
+    for i in 0..g.structs.len { if g.structs[i].tmpl < 0 && same_name(a, src, g.structs[i].name, name) { return i; } }
     return -1;
 }
 
@@ -96,9 +98,19 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
         },
         Named n => {
             if n.name.parts == 1 && n.args.n == 0 && name_text(a, src, n.name.tok) == "never" { return g.t_never; }
-            if n.name.parts != 1 || n.args.n > 0 { unsupported(g, pos, "a qualified or generic type name"); return g.t_unit; }
+            if n.name.parts != 1 { unsupported(g, pos, "a qualified type name"); return g.t_unit; }
+            if n.args.n == 0 { let p = tenv_lookup(g, a, src, n.name.tok); if p >= 0 { return right_of(g, node, p); } }
+            if n.args.n == 0 && cenv_find(g, a, src, n.name.tok) >= 0 {
+                var m: u8[>..] = [];
+                format(m, f"const for binding {name_text(a, src, n.name.tok)} is not a type");
+                error(g, pos, m);
+                return g.t_unit;
+            }
             let s = find_struct(g, a, src, n.name.tok);
+            if s >= 0 && g.structs[s].generic { return right_of(g, node, struct_type_args(g, a, src, s, n.args, pos)); }
             let en = find_enum(g, a, src, n.name.tok);
+            if en >= 0 && g.enums[en].generic { return right_of(g, node, enum_type_args(g, a, src, en, n.args, pos)); }
+            if n.args.n > 0 { unsupported(g, pos, "type arguments to this type"); return g.t_unit; }
             if s >= 0 { t = mk(g, TK.Struct, s, 0); }
             else if en >= 0 { t = mk(g, TK.Enum, en, 0); }
             else {
@@ -355,18 +367,32 @@ fn layout(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, depth: i64) {
 }
 
 fn collect_variants(g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    for en in 0..g.enums.len {
+    for en in 0..g.enums.len { if !g.enums[en].generic { enum_variants(g, a, src, en); } }
+}
+
+// Enum en's variants (an instance's resolve in its environment).
+fn enum_variants(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64) {
+    if en >= 0 {
         match a.decls[g.enums[en].decl].d {
             Enum ed => {
-                g.enums[en].first = g.vars.len;
-                g.enums[en].n = ed.variants.n;
+                // Every field's type first (as for a struct's).
+                let base = g.tpool.len;
                 for k in 0..ed.variants.n {
                     let v = a.variants[hast::at(a, ed.variants, k)];
                     if v.dreq >= 0 && !ed.tracked { unsupported(g, v.pos, "discharge requires in an enum that is not tracked"); return; }
+                    for j in 0..v.fields.n { g.tpool.push(resolve(g, a, src, a.fields[hast::at(a, v.fields, j)].ty)); }
+                }
+                if failed(g) { return; }
+                g.enums[en].first = g.vars.len;
+                g.enums[en].n = ed.variants.n;
+                var at_ = base;
+                for k in 0..ed.variants.n {
+                    let v = a.variants[hast::at(a, ed.variants, k)];
                     g.vars.push(VInfo { name: v.name, ffirst: g.flds.len, fn_: v.fields.n, size: 0, payload: v.payload, dreq: v.dreq });
                     for j in 0..v.fields.n {
                         let f = a.fields[hast::at(a, v.fields, j)];
-                        g.flds.push(FInfo { name: f.name, ty: resolve(g, a, src, f.ty), offset: 0, default: f.default, pos: f.pos });
+                        g.flds.push(FInfo { name: f.name, ty: g.tpool[at_], offset: 0, default: f.default, pos: f.pos });
+                        at_++;
                     }
                 }
             },
@@ -440,41 +466,50 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let d = a.decls[i];
         match d.d {
             Struct s => {
-                if s.generics.n > 0 || s.root || s.open || s.bodiless || s.invariants.n > 0 || s.name.parts != 1 {
-                    unsupported(g, d.pos, "a generic, root, open or invariant struct");
+                if s.root || s.open || s.bodiless || s.invariants.n > 0 || s.name.parts != 1 {
+                    unsupported(g, d.pos, "a root, open or invariant struct");
                     return;
                 }
                 if s.dreq >= 0 && !s.tracked { unsupported(g, d.pos, "discharge requires on a struct that is not tracked"); return; }
                 if find_struct(g, a, src, s.name.tok) >= 0 { dup(g, a, src, a.toks[s.name.tok].pos, "type name already declared: ", s.name.tok); return; }
                 if name_text(a, src, s.name.tok) == "by" { error(g, a.toks[s.name.tok].pos, "by cannot name a type"); return; }
-                g.structs.push(SInfo { decl: i, name: s.name.tok, first: 0, n: 0, size: 0, done: false, tracked: s.tracked, dreq: s.dreq });
+                g.structs.push(SInfo { decl: i, name: s.name.tok, first: 0, n: 0, size: 0, done: false, tracked: s.tracked, dreq: s.dreq, generic: s.generics.n > 0 });
             },
             Enum en => {
-                if en.generics.n > 0 || en.invariants.n > 0 || en.name.parts != 1 {
-                    unsupported(g, d.pos, "a generic or invariant enum");
+                if en.invariants.n > 0 || en.name.parts != 1 {
+                    unsupported(g, d.pos, "an invariant enum");
                     return;
                 }
                 if find_struct(g, a, src, en.name.tok) >= 0 || find_enum(g, a, src, en.name.tok) >= 0 {
                     dup(g, a, src, a.toks[en.name.tok].pos, "type name already declared: ", en.name.tok);
                     return;
                 }
-                g.enums.push(EInfo { decl: i, name: en.name.tok, first: 0, n: 0, size: 0, done: false, tracked: en.tracked });
+                g.enums.push(EInfo { decl: i, name: en.name.tok, first: 0, n: 0, size: 0, done: false, tracked: en.tracked, generic: en.generics.n > 0 });
             },
             _ => {},
         }
     }
     for s in 0..g.structs.len {
+        if g.structs[s].generic { continue; }   // its instances have the fields
         match a.decls[g.structs[s].decl].d {
             Struct sd => {
-                g.structs[s].first = g.flds.len;
-                g.structs[s].n = sd.fields.n;
+                // Every field's type first: resolving one may record another
+                // struct's fields (an instance, generic.honk).
+                let base = g.tpool.len;
                 for k in 0..sd.fields.n {
                     let f = a.fields[hast::at(a, sd.fields, k)];
                     match f.mode {
                         Plain => {},
                         _ => { unsupported(g, f.pos, "a let, const, spec or pad field"); return; },
                     }
-                    let ft = resolve(g, a, src, f.ty);
+                    g.tpool.push(resolve(g, a, src, f.ty));
+                }
+                if failed(g) { return; }
+                g.structs[s].first = g.flds.len;
+                g.structs[s].n = sd.fields.n;
+                for k in 0..sd.fields.n {
+                    let f = a.fields[hast::at(a, sd.fields, k)];
+                    let ft = g.tpool[base + k];
                     if g.types[ft].k == TK.Array && g.types[ft].b == 0 {
                         var m: u8[>..] = [];
                         format(m, f"field {name_text(a, src, f.name)} of struct {name_text(a, src, g.structs[s].name)} cannot be a zero-length array: ");
@@ -493,8 +528,8 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
     collect_variants(g, a, src);
     if failed(g) { return; }
-    for s in 0..g.structs.len { layout(g, a, src, s, 0); }
-    for e in 0..g.enums.len { layout_enum(g, a, src, e, 0); }
+    for s in 0..g.structs.len { if !g.structs[s].generic { layout(g, a, src, s, 0); } }
+    for e in 0..g.enums.len { if !g.enums[e].generic { layout_enum(g, a, src, e, 0); } }
     collect_effects(g, a, src);
     if failed(g) { return; }
     alias_cycles(g, a, src);
@@ -510,7 +545,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for i in 0..a.decls.len {
         let d = a.decls[i];
         match d.d {
-            Fn fd => { collect_fn(g, a, src, i, fd.f); },
+            Fn fd => { collect_fn(g, a, src, i, fd.f, false); },
             Struct _ => {},
             Enum _ => {},
             Alias _ => {},
@@ -530,9 +565,9 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
 }
 
-fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl) {
+// `inst`: an instance of a generic function (its parameters name types).
+fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl, inst: bool) {
     let pos = a.decls[i].pos;
-    if f.generics.n > 0 { unsupported(g, pos, "a generic function"); return; }
     if f.name.tok >= 0 && name_text(a, src, f.name.tok) == "format" { unsupported(g, pos, "a custom format (language §3.7)"); return; }
     match f.kind {
         Plain => {}, Program => {}, Spec => {}, Proof => {},
@@ -549,7 +584,19 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
     }
     if f.name.tok >= 0 && f.name.parts != 1 { unsupported(g, pos, "a qualified function name"); return; }
     if f.rets.n > 1 { unsupported(g, pos, "several results"); return; }
+    if !inst && f.generics.n > 0 {
+        // A template: checked per instantiation (generic.honk).
+        for k in 0..g.fns.len { if same_name(a, src, g.fns[k].name, f.name.tok) { unsupported(g, pos, "an overloaded function"); return; } }
+        for k in 0..f.generics.n {
+            let gp = a.generics[hast::at(a, f.generics, k)];
+            if gp.bound >= 0 || gp.is_eff { unsupported(g, gp.pos, "a bounded or effect generic parameter"); return; }
+        }
+        g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: f.name.tok, first: 0, n: f.params.n, ret: g.t_unit, frame: 0, rslot: 0, old_first: 0, old_n: 0,
+            kind: f.kind, verified: false, total: false, pos: pos, generic: true });
+        return;
+    }
     for k in 0..g.fns.len {
+        if inst { break; }
         // Two functions of one name are an overload (§7.1), or a duplicate
         // when their parameter types match; honki has neither yet.
         if same_name(a, src, g.fns[k].name, f.name.tok) { unsupported(g, pos, "an overloaded function"); return; }
