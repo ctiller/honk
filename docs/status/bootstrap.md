@@ -28,9 +28,10 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   it into a unit per source file (`honkc/driver/stage_split.honk`), each
   object cached by its unit's text and the misses compiled in parallel;
   `HONK_CC_SPLIT=0` builds one unit instead.
-* **Compile time**: the stage-2 compiler takes 8.0 s and 2.1 GB for
-  `honkc check honkc/main.honk` (typecheck 5.5 s, proofs 0.8 s, bce
-  1.0 s), 9.9 s for `honkc build` to C, and 12.8 s to a native binary.
+* **Compile time**: the stage-2 compiler takes 5.0 s and 1.6 GB for
+  `honkc check honkc/main.honk` (typecheck 3.0 s, bce 0.7 s, proofs
+  0.05 s), 6.3 s for `honkc build` to C, and 17 s to a native binary from
+  an empty object cache (8.6 s when the C is unchanged).
 * **Proof implementation**: `honkc check` runs its internal proof checker
   by default, and `honkc obligations` reports evidence tiers. The new
   rejection cases expose unsound acceptance; runtime contract cases fail
