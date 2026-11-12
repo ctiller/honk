@@ -74,9 +74,10 @@ pub fn lower_program_types(ast: &mut Ast) {
         if name != "Program" || args.len() != 1 {
             continue;
         }
-        if crate::resolve::lookup_struct_qualified(ast, name, ns, false).is_some()
-            || crate::resolve::lookup_enum_qualified(ast, name, ns, false).is_some()
-            || crate::resolve::lookup_alias_qualified(ast, name, ns, false).is_some()
+        let std = ast.std_at(ast.types[t].line);
+        if crate::resolve::lookup_struct_qualified(ast, name, ns, false, std).is_some()
+            || crate::resolve::lookup_enum_qualified(ast, name, ns, false, std).is_some()
+            || crate::resolve::lookup_alias_qualified(ast, name, ns, false, std).is_some()
         {
             continue;
         }

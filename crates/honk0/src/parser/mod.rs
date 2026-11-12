@@ -25,6 +25,8 @@ pub struct Parser<'a, 'b> {
     pub file_ns: String,
     pub current_ns: String,
     pub current_generics: Vec<String>,
+    /// The `const for` binders around the parse position (§6.5).
+    pub binders: Vec<String>,
     pub cur_fn: Option<usize>,
     pub fn_depth: i32,
     pub loop_depth: i32,
@@ -58,6 +60,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             file_ns: String::new(),
             current_ns: String::new(),
             current_generics: Vec::new(),
+            binders: Vec::new(),
             cur_fn: None,
             fn_depth: 0,
             loop_depth: 0,
@@ -129,20 +132,25 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     /// Two declarations of one name in one namespace are an error unless
-    /// both are functions (language §11.1); a file's own declaration of a
-    /// prelude name hides the prelude's instead.
-    pub fn check_one_kind(&mut self, ns: &str, name: &str, kind: &'static str, l: Line) {
+    /// both are functions (language §11.1); the program's and the standard
+    /// library's are checked apart, the program's hiding the other's. Whether
+    /// this side declared the name already.
+    pub fn check_one_kind(&mut self, ns: &str, name: &str, kind: &'static str, l: Line) -> bool {
         let file = self.file_idx;
-        let prelude = self.ast.prelude_file;
+        let key = if self.ast.stdlib_file(file) {
+            format!("\u{0}{name}")
+        } else {
+            name.to_string()
+        };
         let table = self.ast.ns_mut(ns);
-        match table.decl_kinds.get(name).copied() {
+        match table.decl_kinds.get(&key).copied() {
             None => {
-                table.decl_kinds.insert(name.to_string(), (kind, file));
+                table.decl_kinds.insert(key, (kind, file));
+                false
             }
-            Some((k, f)) => {
+            Some((k, _)) => {
                 let same = k == kind && !matches!(kind, "program" | "proof");
-                let hidden = prelude.is_some_and(|p| p == f || p == file);
-                if !same && !hidden && !(k == "function" && kind == "function") {
+                if !same && !(k == "function" && kind == "function") {
                     let qname = Ast::qualified_name(ns, name);
                     let an = if k.starts_with(['a', 'e', 'i', 'o', 'u']) {
                         "an"
@@ -151,6 +159,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     };
                     self.fail_at(l, format!("name already declared: {qname} is {an} {k}"));
                 }
+                true
             }
         }
     }
@@ -172,8 +181,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             "handler" => "handler",
             _ => "capability",
         };
-        self.check_one_kind(ns, name, one, l);
-        if let Some(table) = self.ast.find_ns(ns) {
+        let had = self.check_one_kind(ns, name, one, l);
+        if had && let Some(table) = self.ast.find_ns(ns) {
             let redeclared = match kind {
                 "type" | "struct" | "enum" | "alias" => table.type_name_exists(name),
                 "global" => table.global_map.contains_key(name),
@@ -316,6 +325,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.check_type_name(&name, name_at);
             if params.iter().any(|p: &GenericParam| p.name == name) {
                 self.fail_at(l, format!("duplicate type parameter name: {name}"));
+            } else if self.current_generics.contains(&name) || self.binders.contains(&name) {
+                // No type-level name shadows another (§11.1, §6.5).
+                let msg = format!("generic parameter {name} shadows a type-level name around it");
+                self.fail_at(name_at, msg);
             }
             let bound = if self.lex.token == TType::Colon {
                 self.advance();

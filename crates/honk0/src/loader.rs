@@ -577,6 +577,10 @@ pub fn parse_program_files(
     });
 
     if ast.diagnostics.is_empty() {
+        crate::ast::scopes::split_layers(ast);
+        crate::ast::scopes::check_namespace_names(ast);
+    }
+    if ast.diagnostics.is_empty() {
         crate::resolve::resolve_type_names(ast);
     }
 

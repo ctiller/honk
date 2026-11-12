@@ -18,7 +18,10 @@ impl<'a> TypeCheck<'a> {
             let mut env = None;
             let mut targets = self.lookup_local_fns(&from, &mut env);
             if targets.is_empty() {
-                targets = self.ast.lookup_functions(&from, &ns).to_vec();
+                targets = self
+                    .ast
+                    .lookup_functions_in(&from, &ns, self.std_here())
+                    .to_vec();
             }
             if targets.is_empty() {
                 self.error(r, format!("return from {from}: unknown function"));

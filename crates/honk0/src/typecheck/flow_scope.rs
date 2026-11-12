@@ -42,8 +42,12 @@ impl<'a> TypeCheck<'a> {
         for i in (varbase..self.vars.len()).rev() {
             let v = self.vars[i];
             if self.ast.vardefs[v].name == name {
-                return Some(v);
+                // A name means its innermost declaration (§11.1).
+                return (!self.frame_fn_hides(v)).then_some(v);
             }
+        }
+        if self.frame_fn(name).is_some() {
+            return None;
         }
         let mut found = None;
         self.for_outer_vars(top, |tc, v| {
@@ -66,7 +70,7 @@ impl<'a> TypeCheck<'a> {
         if self.scope_name_kind(name).is_some() {
             return None;
         }
-        if let Some(g) = self.ast.lookup_global(name, ns)
+        if let Some(g) = self.ast.lookup_global_in(name, ns, self.std_here())
             && matches!(self.ast.nodes[g].kind, NodeKind::VarDecl { .. })
             && !self.ast.nodes[g].defs.is_empty()
         {
@@ -200,6 +204,7 @@ impl<'a> TypeCheck<'a> {
                 site.vars.push(v);
             }
         }
+        let n_cur = site.vars.len();
         self.for_outer_vars(top, |tc, v| {
             if visible(tc, v) {
                 site.vars.push(v);
@@ -217,6 +222,7 @@ impl<'a> TypeCheck<'a> {
         {
             self.declsites.len() - 1
         } else {
+            let mut blk = Vec::new();
             for bp in self.blockpos.iter().rev() {
                 if bp.scopeidx < self.frames[top].scopebase {
                     break;
@@ -227,35 +233,32 @@ impl<'a> TypeCheck<'a> {
                 };
                 let serial = self.scopes[bp.scopeidx].serial;
                 let at = (bp.idx as isize).min(stmts.len() as isize - 1);
-                let mut i = at;
-                while i >= 0 {
-                    if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
-                        site.fns.push(OuterFn {
+                // Those declared later are in scope here unless they follow
+                // a `let` of their name (§11.1).
+                let order = (0..=at).rev().chain(at + 1..stmts.len() as isize);
+                for i in order.map(|i| i as usize) {
+                    if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i]].kind
+                        && (i as isize <= at || !self.late_fn(&stmts, i))
+                    {
+                        let o = OuterFn {
                             sf: dsf,
                             env: self.frames[top].lexspec,
                             scopeserial: serial,
-                            order: i as usize,
-                        });
+                            order: i,
+                        };
+                        site.fns.push(o);
+                        blk.push((o, bp.scopeidx as i32 + 1));
                     }
-                    i -= 1;
-                }
-                let mut i = at + 1;
-                while i < stmts.len() as isize {
-                    if let NodeKind::FnDecl(dsf) = self.ast.nodes[stmts[i as usize]].kind {
-                        site.fns.push(OuterFn {
-                            sf: dsf,
-                            env: self.frames[top].lexspec,
-                            scopeserial: serial,
-                            order: i as usize,
-                        });
-                    }
-                    i += 1;
                 }
             }
             self.for_outer_fns(top, |_, o| {
                 site.fns.push(o);
                 false
             });
+            let ast = &*self.ast;
+            site.fns
+                .retain(|o| !generics.iter().any(|g| g.name == ast.functions[o.sf].name));
+            self.shadow_site(&mut site, n_cur, &blk);
             let idx = self.declsites.len();
             let sf_name = &self.ast.functions[sf].name;
             if !self.declsite_fn_names.contains(sf_name) {

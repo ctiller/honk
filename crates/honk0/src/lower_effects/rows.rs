@@ -174,14 +174,14 @@ impl Rows {
                 c = ast.functions[f].outer;
             }
         }
-        if let Some(fns) = ast.find_ns(q_ns).and_then(|t| t.function_map.get(leaf)) {
-            return Callee::Fns(fns.clone());
+        // The innermost namespace-level declaration of the name (§11.1).
+        let std = ctx.is_some_and(|f| ast.std_at(ast.functions[f].line));
+        let fns = ast.lookup_functions_in(name, ns, std);
+        if !fns.is_empty() {
+            return Callee::Fns(fns.to_vec());
         }
-        if !qualified
-            && !q_ns.is_empty()
-            && let Some(fns) = ast.find_ns("").and_then(|t| t.function_map.get(leaf))
-        {
-            return Callee::Fns(fns.clone());
+        if ast.lookup_kind(name, ns, std).is_some() {
+            return Callee::None;
         }
         if !qualified || q_ns.is_empty() {
             if leaf == "print" {
@@ -446,7 +446,13 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
         if self.locals.is_none() {
             self.locals = Some(local_positions_of(self.ast, self.ctx));
         }
-        bound_before(self.locals.as_ref().unwrap(), name, self.at)
+        bound_before(
+            self.ast,
+            self.ctx,
+            self.locals.as_ref().unwrap(),
+            name,
+            self.at,
+        )
     }
 
     fn walk(&mut self, n: NodeId, handled: &mut Vec<String>) {
@@ -629,11 +635,39 @@ fn last_position(ast: &Ast, n: NodeId) -> crate::diag::Line {
     last
 }
 
-/// Whether `name` is bound in `locals` before position `at`.
-pub fn bound_before(locals: &Locals, name: &str, at: crate::diag::Line) -> bool {
-    locals.get(name).is_some_and(|l| {
-        l.line == 0 || l.file_idx != at.file_idx || (l.line, l.col) < (at.line, at.col)
-    })
+/// Whether `name` is bound in `locals` (those of `ctx`) before position
+/// `at`, and no nested function of its name declared since hides it there
+/// (language §11.1).
+pub fn bound_before(
+    ast: &Ast,
+    ctx: Option<FnId>,
+    locals: &Locals,
+    name: &str,
+    at: crate::diag::Line,
+) -> bool {
+    let Some(&l) = locals.get(name) else {
+        return false;
+    };
+    let before = |a: crate::diag::Line, b: crate::diag::Line| {
+        a.file_idx == b.file_idx && (a.line, a.col) < (b.line, b.col)
+    };
+    if !(l.line == 0 || l.file_idx != at.file_idx || before(l, at)) {
+        return false;
+    }
+    let mut c = ctx;
+    while let Some(g) = c {
+        if ast.functions.iter().any(|f| {
+            f.is_nested
+                && f.outer == Some(g)
+                && f.name == name
+                && (l.line == 0 || before(l, f.line))
+                && before(f.line, at)
+        }) {
+            return false;
+        }
+        c = ast.functions[g].outer;
+    }
+    true
 }
 
 pub fn local_names(ast: &Ast, n: NodeId, out: &mut HashSet<String>) {
