@@ -27,8 +27,8 @@ keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings`, `witness` (strings), and `timeout` (`"short"`,
-`"moderate"`, `"long"`, or `"eternal"`):
+`counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`
+(strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
 ---
@@ -56,11 +56,12 @@ newlines included: a raw string's final newline is an empty last content line
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
 
-`honki` is not a compiler and emits no C: it judges ok cases and parse and
-typecheck rejections with the reference checker, a proof-phase rejection only
-by its `witness` (below), and runs each accepted program by interpretation
-([targets §5.1](../design/05-reference-semantics.md)), comparing the run's
-outcome and output trace with the same oracles. It runs no tool cases.
+The `honki` binary is not a compiler and emits no C: it judges ok cases and
+parse and typecheck rejections with the reference checker, a proof-phase
+rejection only by its `witness` (below), and runs each accepted program by
+interpretation ([targets §5.1](../design/05-reference-semantics.md)),
+comparing the run's outcome and output trace with the same oracles. It runs
+no tool cases.
 
 ## Tool cases
 
@@ -122,11 +123,14 @@ along with `phase`, `line`, `column`, and `message` in frontmatter, requiring th
 valid counterpart to compile and the invalid input to exit 1 with an appropriate
 diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
-phases and `honkc test` enforces. Its `witness`, if any, is a call of one of
-its functions with literal arguments that satisfy that function's `requires`
-and its parameters' refinements, on which `honki`, with an empty tape,
-records the obligation at `line` and `column` false (targets §5.2); `honki`
-judges only such proof-phase cases, and compilers ignore the key.
+phases and `honkc test` enforces; a rejection for evidence a discharge may
+not use is `"typecheck"` (targets §5.2). A proof-phase case's `witness`, if
+any, is a call of one of its functions or `proof` declarations on literal
+arguments for which `honki` evaluates its `requires` and its parameters'
+refinements true, and on which `honki`, with an empty tape, records the
+obligation at `line` and `column` false (targets §5.2), at the instance
+`instance` names (`entry`, `back-edge`, `continue`, or `call`) when given.
+`honki` judges only such proof-phase cases; compilers ignore both keys.
 
 ## Baselines
 

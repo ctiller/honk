@@ -64,9 +64,9 @@ any counterexample. Obligations take the evidence tiers of proofs §4.4.
    `build/honkc build honkc/main.honk -o build/honkc_stage3` produce
    byte-identical C99 and DAG-shared proof artifacts, verified by both
    `honkc` and `crates/lean-kernel`.
-4. **`honki`**: the reference checker and interpreter (targets §5.1), built
-   from `honki/` by `honkc`, run the acceptance suite's ok and rejection
-   cases by interpretation, a proof-phase rejection only by its witness
+4. **`honki`**: the binary built from `honki/driver/` by `honkc` runs the
+   acceptance suite's ok and rejection cases with the `honki` library
+   (targets §5.1), a proof-phase rejection only by its witness
    (testing.md); `honki` emits no C.
 
 ## 6.4 Implementation limits
