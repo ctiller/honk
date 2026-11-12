@@ -31,19 +31,11 @@ its entry, and its review checks the fix.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
-* Baselines: `honki.txt` lists `nested_array_{clear,scope}_reject` as
-  incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
-  passes outside `lag`.
+* Baselines: `honkc.txt` leaves cases `honki` passes outside `lag`.
 
-* `honki` does not track loop or measure instances (targets §5.2), and its
-  suite ignores `instance`; any value passes.
-* `honki` records a cast's refinement at the operand, not at `as` as targets
-  §5.2's table says (`refinement_cast_reject`, 12:13 for 12:15).
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* `honki/driver/suite.honk` still passes a proof-phase case on a static
-  evidence rejection without a witness (testing.md); no case reaches it.
 * `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
 
 * `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives

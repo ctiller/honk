@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Writes tests/baseline/honki.txt (testing.md "Baselines") from
 `honki test --failing`: every case honki does not pass, each in the first
-section that fits: `shared` (both compilers list it), `lag` (honkc passes
-it), `unsound` (a rejection honki accepts), `incomplete`.
+section that fits: `shared` (both compilers list it, in honk0.txt and
+honkc.txt), `lag` (a compiler passes it), `unsound` (a rejection honki
+accepts), `incomplete`.
 
 Usage: gen_baseline.py <honki> <repo>
 """
@@ -31,7 +32,7 @@ for line in sorted(run.stdout.splitlines()):
     case, _, note = line.removeprefix("FAILING: ").partition(" ")
     if case in honk0 and case in honkc:
         sections["shared"].append(case)
-    elif case not in honkc:
+    elif case not in honkc or case not in honk0:
         sections["lag"].append(case)
     elif note:
         sections["unsound"].append(case)
