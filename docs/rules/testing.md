@@ -27,7 +27,7 @@ keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings` (strings), and `timeout` (`"short"`,
+`counterpart`, `phase`, `message`, `warnings`, `witness` (strings), and `timeout` (`"short"`,
 `"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
@@ -122,7 +122,10 @@ along with `phase`, `line`, `column`, and `message` in frontmatter, requiring th
 valid counterpart to compile and the invalid input to exit 1 with an appropriate
 diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
-phases and `honkc test` enforces.
+phases and `honkc test` enforces. Its `witness`, if any, is a call of one of
+its functions with literal arguments on which `honki`, with an empty tape,
+records the obligation at `line` and `column` false (targets §5.2); `honki`
+judges only such cases, and compilers ignore the key.
 
 ## Baselines
 
@@ -150,20 +153,21 @@ blank lines and lines starting with `#` are ignored.
   [large change](review.md#large-changes).
 * Lines `## shared`, `## lag`, `## unsound`, and `## incomplete` divide a
   baseline into sections, and every entry is in the first that fits:
-  `shared` when every other implementation's baseline lists it; `lag` when
+  `shared` when every other implementation's baseline lists it (`honki`
+  counts once `tests/baseline/honki.txt` exists); `lag` when
   another implementation passes it with every phase checked; `unsound` for
   a rejection case the implementation accepts; `incomplete` otherwise.
 
 ## Adequacy
 
-The suite is large enough when it is mutation adequate against the
-reference checker and `honki` ([targets §5](../design/05-reference-semantics.md)):
-every branch of their code is reached by some case, and every mutant (a
-small change such as a flipped comparison, a dropped check, or a swapped
-outcome) fails some case. The same measure applies to `honk0` and `honkc`.
-Cases take their oracles from the specification's prose. Once `honki` is
-adequate, generated programs may take it as their oracle to test the
-compilers.
+The suite is large enough when every branch of the reference checker's and
+`honki`'s code ([targets §5](../design/05-reference-semantics.md)) is reached
+by some case. `honk0` and `honkc` are driven toward the same full branch
+coverage in periodic rounds, and `docs/status/` records each one's coverage.
+Mutation testing (a flipped comparison, a dropped check, a swapped outcome
+that no case notices) is one way to find the cases to add. Cases take their
+oracles from the specification's prose. Once `honki` is fully covered,
+generated programs may take it as their oracle to test the compilers.
 
 Coverage work proceeds in rounds: each implementation's behavior that no case
 reaches is collected, the collections are consolidated into questions where
