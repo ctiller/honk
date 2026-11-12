@@ -38,6 +38,21 @@ pub fn hidden_key(ns: &str) -> String {
     format!("\u{0}{ns}")
 }
 
+/// The key of namespace `ns`'s table as namespace `std` holds it: the
+/// prelude scope's declarations alone (§11.1).
+pub fn std_key(ns: &str) -> String {
+    format!("\u{1}{ns}")
+}
+
+/// The namespace a qualifier names inside `std` (`""` for `std::x`,
+/// `"ascii"` for `std::ascii::x`), if `ns` starts with `std`.
+pub fn std_inner(ns: &str) -> Option<&str> {
+    if ns == "std" {
+        return Some("");
+    }
+    ns.strip_prefix("std::")
+}
+
 impl NamespaceTable {
     pub fn kind_of(&self, leaf: &str) -> Option<NsKind> {
         if let Some(&g) = self.global_map.get(leaf) {
@@ -65,6 +80,12 @@ impl Ast {
     /// standard library's own code, which sees its hidden tables first.
     pub fn name_tables(&self, name: &str, usens: &str, std: bool) -> Vec<&NamespaceTable> {
         let (_, ns, qualified) = split_name(name, usens);
+        if qualified
+            && self.find_ns("std").is_none()
+            && let Some(inner) = std_inner(ns)
+        {
+            return self.namespaces.get(&std_key(inner)).into_iter().collect();
+        }
         let mut nss = vec![ns];
         if !qualified && !ns.is_empty() {
             nss.push("");
@@ -138,10 +159,49 @@ impl Ast {
         }
     }
 
-    /// Whether `t` is the global namespace's table, or its hidden one.
+    /// Whether `t` is the global namespace's table, its hidden one, or
+    /// `std`'s.
     pub fn is_global_table(&self, t: &NamespaceTable) -> bool {
         let same = |k: &str| self.namespaces.get(k).is_some_and(|g| std::ptr::eq(g, t));
-        same("") || same(&hidden_key(""))
+        same("") || same(&hidden_key("")) || same(&std_key(""))
+    }
+
+    /// The qualifier of `name`, used in namespace `usens`, and what it
+    /// means at namespace level when that is neither a namespace nor a
+    /// capability (§11.1): `a` in `a::x` is looked up as any name.
+    pub fn qualifier_blocked<'a>(
+        &self,
+        name: &'a str,
+        usens: &str,
+        std: bool,
+    ) -> Option<(&'a str, NsKind)> {
+        if name.starts_with("::") {
+            return None;
+        }
+        let (q, _) = name.split_once("::")?;
+        // The library's code sees its own declarations first: those in
+        // its own namespace, then the global one, then its namespaces.
+        let kind = if std {
+            let mut keys = vec![std_key(usens)];
+            if !usens.is_empty() {
+                keys.push(std_key(""));
+            }
+            let own = keys
+                .iter()
+                .filter_map(|k| self.namespaces.get(k)?.kind_of(q))
+                .next();
+            match own {
+                Some(k) => Some(k),
+                None if self.namespaces.contains_key(&std_key(q)) => None,
+                None => self.lookup_kind(q, usens, std).map(|p| p.0),
+            }
+        } else {
+            self.lookup_kind(q, usens, std).map(|p| p.0)
+        };
+        match kind {
+            Some(NsKind::Namespace | NsKind::Capability) | None => None,
+            Some(k) => Some((q, k)),
+        }
     }
 
     /// Which sides declare into namespace `ns`: true for the standard
@@ -194,7 +254,7 @@ pub fn check_namespace_names(ast: &mut Ast) {
     let mut names: Vec<String> = ast
         .namespaces
         .keys()
-        .filter(|k| !k.is_empty() && !k.starts_with('\u{0}'))
+        .filter(|k| !k.is_empty() && !k.starts_with(['\u{0}', '\u{1}']))
         .cloned()
         .collect();
     names.sort();
@@ -273,6 +333,7 @@ pub fn split_layers(ast: &mut Ast) {
             }
         }
     }
+    std_views(ast, &by_name);
     let mut keys: Vec<_> = by_name.keys().cloned().collect();
     keys.sort();
     for key in keys {
@@ -327,4 +388,63 @@ pub fn split_layers(ast: &mut Ast) {
             }
         }
     }
+}
+
+/// Builds each namespace's table as `std` holds it: the standard library's
+/// declarations of that namespace alone (§11.1).
+fn std_views(ast: &mut Ast, by_name: &HashMap<(String, String), Vec<(Decl, bool)>>) {
+    for ((ns, name), decls) in by_name {
+        for &(d, std) in decls {
+            if !std {
+                continue;
+            }
+            let t = ast.ns_mut(&std_key(ns));
+            match d {
+                Decl::Struct(s) => _ = t.struct_map.insert(name.clone(), s),
+                Decl::Enum(e) => _ = t.enum_map.insert(name.clone(), e),
+                Decl::Alias(a) => _ = t.alias_map.insert(name.clone(), a),
+                Decl::Cap(c) => _ = t.effect_map.insert(name.clone(), c),
+                Decl::Handler(h) => _ = t.handler_map.insert(name.clone(), h),
+                Decl::Global(g) => _ = t.global_map.insert(name.clone(), g),
+                Decl::Fn(f) => t.function_map.entry(name.clone()).or_default().push(f),
+            }
+        }
+    }
+}
+
+/// A qualifier is looked up as any name (§11.1): reports each qualified
+/// name, in an expression or a type, whose qualifier means neither a
+/// namespace nor a capability at namespace level; whether it reported any.
+pub fn check_qualifiers(ast: &mut Ast) -> bool {
+    let mut uses = Vec::new();
+    for n in &ast.nodes {
+        if let NodeKind::Ident { name, ns } = &n.kind {
+            uses.push((name.clone(), ns.clone(), n.line));
+        }
+    }
+    for t in &ast.types {
+        if let TypeKind::Unresolved { name, ns, .. } = &t.kind {
+            uses.push((name.clone(), ns.clone(), t.line));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut any = false;
+    for (name, ns, at) in uses {
+        let std = ast.std_at(at);
+        let Some((q, k)) = ast.qualifier_blocked(&name, &ns, std) else {
+            continue;
+        };
+        if at.line == 0 || !seen.insert((at.file_idx, at.line, at.col)) {
+            continue;
+        }
+        let msg = format!("{q} is a {}, not a namespace", k.what());
+        ast.report(crate::diag::Diagnostic::new(
+            at.file_idx,
+            at.line,
+            at.col,
+            msg,
+        ));
+        any = true;
+    }
+    any
 }

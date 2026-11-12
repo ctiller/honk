@@ -197,6 +197,7 @@ impl<'a> TypeCheck<'a> {
             let err = self.ast.nodes[n].expansion_error.clone();
             self.error(n, err);
         }
+        self.local_qualifier(&name, n);
         if let Some(vd) = self.lookup_var(&name, &ns, Some(n)) {
             self.ast.nodes[n].vdef = Some(vd);
             if self.deferbodies != 0 {

@@ -496,27 +496,16 @@ impl Ast {
         self.lookup_functions_in(name, usens, false)
     }
 
-    pub fn lookup_methods(&self, name: &str, usens: &str, recv_type: TypeId) -> &[FnId] {
-        self.lookup_methods_in(name, usens, recv_type, false)
-    }
-
-    /// `x.name()`'s functions: those of `x`'s type's namespace, else what
-    /// `name` means at the call (§7.1, §11.1).
-    pub fn lookup_methods_in(
-        &self,
-        name: &str,
-        usens: &str,
-        recv_type: TypeId,
-        std: bool,
-    ) -> &[FnId] {
+    /// `x.name()`'s functions in the namespace of `x`'s type, looked up as
+    /// `::ns::name` is, the global one's for a built-in type (§7.1).
+    pub fn receiver_methods(&self, name: &str, recv_type: TypeId, std: bool) -> &[FnId] {
         let tns = self.nominal_ns(recv_type);
-        if !tns.is_empty()
-            && let Some(n) = self.find_ns(tns)
-            && let Some(fns) = n.function_map.get(name)
-        {
-            return fns;
-        }
-        self.lookup_functions_in(name, usens, std)
+        let q = if tns.is_empty() {
+            format!("::{name}")
+        } else {
+            format!("::{tns}::{name}")
+        };
+        self.lookup_functions_in(&q, "", std)
     }
 
     pub fn main_function(&self) -> Option<FnId> {
