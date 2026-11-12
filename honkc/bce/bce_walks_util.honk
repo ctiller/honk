@@ -440,10 +440,12 @@ fn add_extra_facts(r: Flow&, to: const Base[:], phis: const Phi[:], fa: const i6
                     var hit = -1;
                     for q in 0..core::len(r.facts) {
                         let h = fact_at(r.facts, q);
-                        if hit < 0 && base_eq(h.l, l) && base_eq(h.r, rr) { hit = core::at(r.facts, q); }
+                        if base_eq(h.l, l) && base_eq(h.r, rr) { hit = q; break; }
                     }
                     if hit >= 0 {
-                        if m < bce::Bc::facts()[hit].c { bce::Bc::facts()[hit].c = m; }
+                        // Facts are shared between flows: replace, never change in place.
+                        let hf = bce::Bc::facts()[core::at(r.facts, hit)];
+                        if m < hf.c { r.facts = core::set_at(r.facts, hit, fact_new(Fact { l: l, r: rr, c: m })); }
                     } else {
                         extra.push(fact_new(Fact { l: l, r: rr, c: m }));
                     }
@@ -463,6 +465,16 @@ fn add_extra_facts(r: Flow&, to: const Base[:], phis: const Phi[:], fa: const i6
     r.facts = core::List { first: first, n: take + core::len(r.facts) };
 }
 
+fn fact_pair_hash(l: Base, r: Base) -> i64 {
+    let m: u64 = 0x9E3779B97F4A7C15;
+    var h: u64 = ((kind_num(l.kind) * 4 + kind_num(r.kind)) as! u64) * m;
+    h = (h ^ (l.id as! u64)) * m;
+    h = (h ^ (l.g as! u64)) * m;
+    h = (h ^ (r.id as! u64)) * m;
+    h = (h ^ (r.g as! u64)) * m;
+    return (h >> 40) as! i64;
+}
+
 // meet(a, b, vals): the flow facts both flows hold. `vals` is honk0's
 // slice of phi values: empty, or the one (has_val, val).
 fn meet(a: Flow, b: Flow, has_val: bool, val: Phi) -> Flow {
@@ -474,31 +486,67 @@ fn meet(a: Flow, b: Flow, has_val: bool, val: Phi) -> Flow {
         if core::contains(b.le_stated, core::at(a.le_stated, i)) { core::Core::scratch().push(core::at(a.le_stated, i)); }
     }
     r.le_stated = core::close(m0);
+    // Fact and lin records are immutable once in a flow, so the meet shares
+    // the weaker side's record instead of copying it. A flow may name a pair
+    // (l, r) twice; each fact of a meets the first fact of b on its pair.
+    let nb = core::len(b.facts);
+    var hslots: i64[>..] = [];
+    var hmask = 0;
+    if nb > 8 {
+        var cap = 16;
+        while cap < nb * 2 { cap = cap * 2; }
+        hmask = cap - 1;
+        for k in 0..cap { hslots.push(-1); }
+        for q in 0..nb {
+            let g = fact_at(b.facts, q);
+            var slot = fact_pair_hash(g.l, g.r) & hmask;
+            while hslots[slot] >= 0 {
+                let h = fact_at(b.facts, hslots[slot]);
+                if base_eq(h.l, g.l) && base_eq(h.r, g.r) { break; }
+                slot = (slot + 1) & hmask;
+            }
+            if hslots[slot] < 0 { hslots[slot] = q; }
+        }
+    }
     let m1 = core::Core::scratch().len;
     for i in 0..core::len(a.facts) {
-        let f = fact_at(a.facts, i);
-        var hit = false;
-        var gc = 0;
-        for q in 0..core::len(b.facts) {
-            let g = fact_at(b.facts, q);
-            if !hit && base_eq(f.l, g.l) && base_eq(f.r, g.r) { hit = true; gc = g.c; }
+        let fi = core::at(a.facts, i);
+        let f = bce::Bc::facts()[fi];
+        var gi = -1;
+        if nb > 8 {
+            var slot = fact_pair_hash(f.l, f.r) & hmask;
+            while hslots[slot] >= 0 {
+                let hq = core::at(b.facts, hslots[slot]);
+                let h = bce::Bc::facts()[hq];
+                if base_eq(h.l, f.l) && base_eq(h.r, f.r) { gi = hq; break; }
+                slot = (slot + 1) & hmask;
+            }
+        } else {
+            for q in 0..nb {
+                let hq = core::at(b.facts, q);
+                let h = bce::Bc::facts()[hq];
+                if base_eq(f.l, h.l) && base_eq(f.r, h.r) { gi = hq; break; }
+            }
         }
-        if hit { core::Core::scratch().push(fact_new(Fact { l: f.l, r: f.r, c: if f.c > gc { f.c } else { gc } })); }
+        if gi >= 0 { core::Core::scratch().push(if f.c >= bce::Bc::facts()[gi].c { fi } else { gi }); }
     }
     r.facts = core::close(m1);
     let m2 = core::Core::scratch().len;
     for i in 0..core::len(a.lins) {
-        let l = lin_at(a.lins, i);
-        var hit = false;
-        var kexact = false;
+        let li = core::at(a.lins, i);
+        let l = bce::Bc::lins()[li];
         for q in 0..core::len(b.lins) {
             let k = lin_at(b.lins, q);
-            if !hit && lin_same(l, k) { hit = true; kexact = k.exact; }
-        }
-        if hit {
-            var lx = l;
-            lx.exact = lx.exact && kexact;
-            core::Core::scratch().push(lin_new(lx));
+            if lin_same(l, k) {
+                if l.exact && !k.exact {
+                    var lx = l;
+                    lx.exact = false;
+                    core::Core::scratch().push(lin_new(lx));
+                } else {
+                    core::Core::scratch().push(li);
+                }
+                break;
+            }
         }
     }
     r.lins = core::close(m2);
@@ -506,15 +554,32 @@ fn meet(a: Flow, b: Flow, has_val: bool, val: Phi) -> Flow {
 
     var phis: Phi[>..] = [];
     if has_val && named_in(a, val.ta.b) && named_in(b, val.tb.b) { phis.push(val); }
-    let all_vgen = gens_materialize(r.vgen);
-    for gi in 0..core::len(all_vgen.gens) {
-        let gid = gen_pair_a(all_vgen.gens, gi);
-        let gg = gen_pair_b(all_vgen.gens, gi);
+    // A variable phi needs the variable's current base in a's facts, so the
+    // candidates are the current Var bases a's facts name, in id order.
+    var cands: i64[>..] = [];
+    for i in 0..core::len(a.facts) {
+        let f = fact_at(a.facts, i);
+        for side in 0..2 {
+            let x = if side == 0 { f.l } else { f.r };
+            if x.kind == BaseKind.Var && x.g == gens_get(a.vgen, x.id) {
+                var k = 0;
+                while k < cands.len && cands[k] < x.id { k++; }
+                if k == cands.len || cands[k] != x.id {
+                    cands.push(x.id);
+                    var m = cands.len - 1;
+                    while m > k { cands[m] = cands[m - 1]; m--; }
+                    cands[k] = x.id;
+                }
+            }
+        }
+    }
+    for ci in 0..cands.len {
+        let gid = cands[ci];
         let ga = vbase(gid, gens_get(a.vgen, gid));
         let gb = vbase(gid, gens_get(b.vgen, gid));
         var is_int = false;
         if gid < bce::Bc::var_of().len { is_int = int_base_var(bce::Bc::var_of()[gid]); }
-        if ga.g != gb.g && is_int && named_in(a, ga) && named_in(b, gb) { phis.push(phi_var(gid, gg, ga, gb)); }
+        if ga.g != gb.g && is_int && named_in(b, gb) { phis.push(phi_var(gid, gens_get(r.vgen, gid), ga, gb)); }
     }
     if phis.len == 0 { return r; }
 
