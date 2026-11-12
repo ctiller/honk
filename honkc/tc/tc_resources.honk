@@ -23,61 +23,8 @@ import .tc_resource_slots;
 import .tc_resource_values;
 import .tc_resource_liveness;
 import .tc_resource_calls;
+import .tc_resource_state;
 
-// What is known about linear values at one point of one path.
-struct State {
-    moved: core::List, reachable: bool,
-    moved_places: core::List, absent_places: core::List, variants: core::List, lengths: core::List,
-    result_lengths: core::List, call_lengths: core::List,
-    available: core::List, slots: resource_slots::Slots, loans: core::List,
-}
-// The function (or inlined callee body) being evaluated: the same on every
-// path, so it lives in Rs::cx() and call_slots saves and restores it.
-struct Ctx {
-    results: core::List, owners: core::List, calls: core::List,
-    effects: bool, track: bool, collecting: bool, spec_id: i64, projecting: bool,
-}
-// The paths leaving a node: `next` falls through; the escaping ones are ids
-// of reachable States in Rs::escapes() (immutable once pushed), -1 for none.
-struct Exits { next: State, returns: i64, breaks: i64, continues: i64 }
-root struct Pool { escapes: State[>..<] = [], }
-capability Rs {
-    fn escapes() -> append State[>..<]&;
-    fn trim_escapes(n: i64) excl(escapes);
-    fn cx() -> Ctx&;
-}
-handler Own(var p: Pool, var c: Ctx) for Rs {
-    fn escapes() { p.escapes }
-    fn trim_escapes(n: i64) { p.escapes.resize(n); }
-    fn cx() { c }
-}
-fn ctx_new() -> Ctx {
-    Ctx { results: core::empty(), owners: core::empty(), calls: core::empty(),
-        effects: false, track: false, collecting: false, spec_id: -1, projecting: false }
-}
-fn ctx_set(c: Ctx) {
-    Rs::cx().results=c.results;Rs::cx().owners=c.owners;Rs::cx().calls=c.calls;
-    Rs::cx().effects=c.effects;Rs::cx().track=c.track;Rs::cx().collecting=c.collecting;
-    Rs::cx().spec_id=c.spec_id;Rs::cx().projecting=c.projecting;
-}
-fn absent() -> State { State { moved: core::empty(), moved_places: core::empty(), absent_places: core::empty(), variants: core::empty(), lengths: core::empty(), result_lengths: core::empty(), call_lengths: core::empty(), reachable: false, available: core::empty(),
-    slots: resource_slots::empty(), loans: core::empty() } }
-fn exits(s: State) -> Exits { Exits { next: s, returns: -1, breaks: -1, continues: -1 } }
-fn escape_id(s: State) -> i64 {
-    if !s.reachable {return -1;}
-    Rs::escapes().push(s);return Rs::escapes().len-1;
-}
-fn escape_state(id: i64) -> State { if id<0 {absent()} else {Rs::escapes()[id]} }
-fn escape_join(a: i64, b: i64) -> i64 {
-    if a<0 {return b;}
-    if b<0 || a==b {return a;}
-    return escape_id(union(Rs::escapes()[a],Rs::escapes()[b]));
-}
-fn same_list(a: core::List, b: core::List) -> bool { a.first==b.first && a.n==b.n }
-fn escape_loans(id: i64, loans: core::List) -> i64 {
-    if id<0 || same_list(Rs::escapes()[id].loans,loans) {return id;}
-    var e=Rs::escapes()[id];e.loans=loans;return escape_id(e);
-}
 fn variant_source(n: i64, s: State) -> core::List {
     let place=resource_place::node(n);if place<0 {return core::empty();}
     var out=core::empty();
@@ -246,7 +193,9 @@ fn binding(n: i64) -> i64 {
     if v < 0 { return -1; }
     let t = core::Core::vardefs()[v].ty;
     if t >= 0 { match core::Core::types()[t].kind { Ref _ => { return -1; }, _ => {}, } }
-    return if linear(t) { v } else { -1 };
+    if !linear(t) { return -1; }
+    note_linear();
+    return v;
 }
 fn error(n: i64, name: i64, copying: bool) {
     var msg: u8[>..] = [];
@@ -311,6 +260,11 @@ fn eval_block(stmts: core::List, tail: i64, s: State, moving: bool) -> Exits {
         for i in 0..core::len(stmts) {
             let n=core::at(stmts,i);
             check_scope(result,core::defs_of(n),n);
+        }
+    } else if !Rs::cx().seen {
+        for i in 0..core::len(stmts) {
+            let defs=core::defs_of(core::at(stmts,i));
+            for j in 0..core::len(defs) {if linear(core::Core::vardefs()[core::at(defs,j)].ty) {note_linear();}}
         }
     }
     return result;
@@ -600,6 +554,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                 let place=resource_place::node(a.lhs);
                 let v=if place>=0 && linear(t) {core::Core::pairs()[place].a} else {-1};
                 if v >= 0 {
+                    note_linear();
                     if !Rs::cx().collecting && core::contains(out.next.available,v) {
                         let name=needs_transfer_at(t,place,out.next.absent_places,out.next.variants,out.next.lengths,core::empty());
                         if name>=0 {
@@ -651,6 +606,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             Rs::cx().projecting=projecting;
             let t=core::Core::nodes()[n].expr_type;
             let source=resource_place::node(n);
+            if source>=0 && linear(t) {note_linear();}
             if out.next.reachable && source>=0 && linear(t) {
                 let targets=resource_slots::address(out.next.slots,n);
                 var borrowed_param=false;
@@ -716,14 +672,17 @@ fn check_pass(collecting: bool) {
         // Program run/abandon bodies implement primitive handle discharge.
         let line=core::Core::functions()[f.sf].line;
         if core::source_generated(line.file_idx) {continue;}
+        if !collecting && i<Rs::quiet().len && Rs::quiet()[i] {continue;}
         let mark=Rs::escapes().len;
         if f.body>=0 {var s=absent();s.reachable=true;s.available=f.params;
             var c=ctx_new();c.results=f.rets;c.collecting=collecting;c.spec_id=i;
             c.track=core::resource_function_has(i)
                 || (collecting && pr::pr_file_has_ghost(line.file_idx));
-            ctx_set(c);
+            ctx_set(c);Rs::cx().seen=false;
+            for j in 0..core::len(f.params) {if linear(core::Core::vardefs()[core::at(f.params,j)].ty) {note_linear();}}
             let out=eval(f.body,s,moves_to(if core::len(f.rets)>0 {core::at(f.rets,0)} else {-1}));
             if !collecting {check_scope(out,f.params,f.body);}
+            else if i<Rs::quiet().len {Rs::quiet()[i]=!Rs::cx().seen && c.track==core::resource_function_has(i);}
         }
         Rs::trim_escapes(mark);
     }
@@ -731,6 +690,9 @@ fn check_pass(collecting: bool) {
 fn check() {
     if core::error_count()>0 {return;}
     core::resource_flow_begin();
-    with Own(Pool {}, ctx_new()) { check_pass(true);resource_live::check();check_pass(false); }
+    with Own(Pool {}, ctx_new()) {
+        for _ in 0..core::Core::fnspecs().len {Rs::quiet().push(false);}
+        check_pass(true);resource_live::check();check_pass(false);
+    }
     core::resource_flow_end();
 }
