@@ -72,6 +72,15 @@ its entry, and its review checks the fix.
 * `honki/run/state.honk` says requires violated is for verified callees; and
   `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
 
+* Language §14: a function's `contract` rule has no `by` slot, so
+  `decreases n by { ... };` parses as a proof expression on `n`;
+  `runtime_check_fn_decreases` relies on the other reading.
+* `open-questions-open-1.md` F27 still lists `assert` as contextual or
+  reserved, though §14.1 now reserves it.
+* Targets §5.2 does not give `honki` the `Check::contract` a narrowing
+  `assert` keeps behind `sorry` or `fuzz` (proofs §4.1), which
+  `assert_narrow_keeps_check` expects.
+
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the
