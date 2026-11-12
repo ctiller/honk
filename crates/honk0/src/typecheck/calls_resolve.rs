@@ -185,8 +185,8 @@ impl<'a> TypeCheck<'a> {
         if !exp_err.is_empty() {
             self.error(id, exp_err);
         }
+        // A call looks up its name as any use does (§11.1).
         if let Some(vd) = self.lookup_var(&name, &ns, None)
-            && !self.ast.vardefs[vd].is_global
             && !self.is_program_param(vd)
         {
             self.error(c, format!("{name} is a variable, not a function"));
@@ -205,16 +205,27 @@ impl<'a> TypeCheck<'a> {
         }
         let mut env = None;
         let mut cands = self.lookup_local_fns(&name, &mut env);
+        // The built-in functions are the global namespace's, and join its
+        // set of their name (§11.1).
+        let mut global_set = false;
         if cands.is_empty() {
             self.default_scope_name(&name, c, false);
-            cands = self.ast.lookup_functions(&name, &ns).to_vec();
+            let std = self.std_here();
+            cands = self.ast.lookup_functions_in(&name, &ns, std).to_vec();
+            match self.ast.lookup_kind(&name, &ns, std) {
+                Some((NsKind::Fns, t)) => global_set = self.ast.is_global_table(t),
+                Some((k, _)) if cands.is_empty() => {
+                    self.error(c, format!("{name} is a {}, not a function", k.what()));
+                }
+                _ => {}
+            }
         }
         let bd = lookup_builtin(global_leaf(&name));
         if !cands.is_empty() {
             let mut nopre: Option<NodeId> = None;
             let entryreach = self.reachable;
             let mut nomatch = false;
-            let has_nomatch = bd.is_some();
+            let has_nomatch = bd.is_some() && global_set;
             let v = self.resolve_call(
                 c,
                 (&cands, env),
@@ -430,11 +441,21 @@ impl<'a> TypeCheck<'a> {
         if fb.is_some() {
             self.error(c, format!("type parameter {d_name} is bound to a function value, which is called as {d_name}(...), not as a member"));
         }
+        // A local variable hides the functions of its name (§11.1).
+        if let Some(vd) = self.lookup_var(&d_name, "", None)
+            && !self.ast.vardefs[vd].is_global
+            && !self.is_program_param(vd)
+        {
+            // At the member's name, where `a.m` ends.
+            let at = self.ast.nodes[d].end;
+            self.error_line(at, format!("{d_name} is a variable, not a function"));
+        }
         let mut env = None;
         let mut cands = self.lookup_local_fns(&d_name, &mut env);
         if cands.is_empty() {
             self.default_scope_name(&d_name, c, true);
-            cands = self.ast.lookup_methods(&d_name, &d_ns, rt).to_vec();
+            let std = self.std_here();
+            cands = self.ast.lookup_methods_in(&d_name, &d_ns, rt, std).to_vec();
         }
         if !cands.is_empty() {
             let mut prenode = Some(d_obj);

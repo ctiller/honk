@@ -1,0 +1,185 @@
+// The local part of the one scoped name lookup (language §11.1; honk0
+// typecheck/names.rs): of a variable and nested functions of one name, the
+// innermost wins, and in one block the later declaration; a nested
+// function following a `let` of its name in its block is in scope only from
+// its declaration on.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import .tc;
+
+// Whether the code being checked is the standard library's own, which sees
+// its hidden declarations first (§11.1).
+fn std_here() -> bool {
+    var i = tc::Tc::frames().len;
+    while i > 0 {
+        i--;
+        let sp = tc::Tc::frames()[i].spec_;
+        if sp >= 0 { return core::std_at(core::Core::functions()[core::spec_at(sp).sf].line); }
+    }
+    return false;
+}
+
+// The innermost nested function of `name` declared in the current frame
+// and reached: its scope index and function (-1, -1 for none).
+fn frame_fn(name: i64) -> i64, i64 {
+    let top = tc::Tc::frames().len - 1;
+    var e = tc::sym_nested_head(name);
+    while e >= 0 {
+        let adj = tc::Tc::sym_adj()[e];
+        let i = adj.val >> 24;
+        let sf = adj.val & 0xFFFFFF;
+        if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf {
+            let a = tc::Tc::localfns()[i].a;
+            if a >= tc::Tc::frames()[top].scopebase { return a, sf; }
+            return -1, -1;
+        }
+        e = adj.next;
+    }
+    return -1, -1;
+}
+
+fn later(a: core::Line, b: core::Line) -> bool {
+    if a.file_idx != b.file_idx { return a.file_idx > b.file_idx; }
+    if a.line != b.line { return a.line > b.line; }
+    return a.col > b.col;
+}
+
+// Whether a function in scope `depth` declared at `fl` hides variable `v`
+// of its name: it is in a deeper scope, or later in the same one.
+fn fn_beats(depth: i64, fl: core::Line, v: i64) -> bool {
+    let vd = core::Core::vardefs()[v].depth;
+    return depth > vd || (depth == vd && later(fl, core::Core::vardefs()[v].line));
+}
+
+// Whether a nested function of the current frame hides local `v`.
+fn frame_fn_hides(v: i64) -> bool {
+    let si, sf = frame_fn(core::Core::vardefs()[v].name);
+    if sf < 0 { return false; }
+    return fn_beats(si + 1, core::Core::functions()[sf].line, v);
+}
+
+// Whether `stmts[i]`, a nested function, follows a `let`, `var` or `const`
+// of its name in the block, and so is in scope only from its declaration on.
+fn late_fn(stmts: core::List, i: i64) -> bool {
+    var name = -1;
+    match core::Core::nodes()[core::at(stmts, i)].kind {
+        FnDecl d => { name = core::Core::functions()[d.v].name; },
+        _ => { return false; },
+    }
+    for k in 0..i {
+        match core::Core::nodes()[core::at(stmts, k)].kind {
+            VarDecl v => { if core::contains(v.names, name) { return true; } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Using a value as a type is an error (§11.1): a type written unqualified
+// in `tid` whose name a local variable in scope declares.
+fn value_names_in_type(tid: i64, depth: i64) {
+    if tid < 0 || depth > 64 { return; }
+    let t = core::Core::types()[tid];
+    if t.alias_use { return; }
+    var name = -1;
+    var args = core::empty();
+    match t.kind {
+        Struct s => { name = core::Core::structs()[s.st].name; args = s.args; },
+        Enum e => { name = core::Core::enums()[e.en].name; args = e.args; },
+        Generic g => { name = g.name; args = g.args; },
+        Array a => { value_names_in_type(a.sub, depth + 1); },
+        Slice s => { value_names_in_type(s.sub, depth + 1); },
+        Ref r => { value_names_in_type(r.sub, depth + 1); },
+        Fn f => {
+            for i in 0..core::len(f.args) { value_names_in_type(core::at(f.args, i), depth + 1); }
+            for i in 0..core::len(f.rets) { value_names_in_type(core::at(f.rets, i), depth + 1); }
+        },
+        _ => {},
+    }
+    for i in 0..core::len(args) { value_names_in_type(core::at(args, i), depth + 1); }
+    if name < 0 || resolve::get_written_qualified(t.line) >= 0 { return; }
+    let v = tc::lookup_var(name, 0, -1);
+    if v >= 0 && !core::Core::vardefs()[v].is_global {
+        tc::error_line(t.line, core::intern(f"{core::text(name)} is a variable, not a type"));
+    }
+}
+
+// A function a declaration site may see: its scope's depth and serial.
+struct BlkFn { sf: i64, depth: i64, serial: i64, order: i64 }
+
+fn dlf_generic(generics: core::List, name: i64) -> bool {
+    for k in 0..core::len(generics) {
+        if core::Core::generics()[core::at(generics, k)].name == name { return true; }
+    }
+    return false;
+}
+
+// Adds stmts[k] to blk if it is a nested function in scope at the site:
+// not named like one of the site function's generics, and, when `after`
+// it, not following a `let` of its name.
+fn dlf_blk_push(blk: BlkFn[>..]&, stmts: core::List, k: i64, generics: core::List, depth: i64, serial: i64, after: bool) {
+    match core::Core::nodes()[core::at(stmts, k)].kind {
+        FnDecl d => {
+            if dlf_generic(generics, core::Core::functions()[d.v].name) { return; }
+            if after && tc::late_fn(stmts, k) { return; }
+            blk.push(BlkFn { sf: d.v, depth: depth, serial: serial, order: k });
+        },
+        _ => {},
+    }
+}
+
+// Whether a function of blk hides variable v: any does an outer frame's,
+// and one deeper or later does the site frame's own (`cur`).
+fn dlf_blk_hides(blk: BlkFn[>..]&, v: i64, cur: bool) -> bool {
+    let name = core::Core::vardefs()[v].name;
+    for b in blk {
+        if core::Core::functions()[b.sf].name != name { continue; }
+        if !cur || tc::fn_beats(b.depth, core::Core::functions()[b.sf].line, v) { return true; }
+    }
+    return false;
+}
+
+// Whether one of the site frame's own variables (the first n_cur of vars)
+// hides function sf, declared in a scope of `depth` (-1: an outer frame's).
+fn dlf_var_hides(vars: core::List, n_cur: i64, sf: i64, depth: i64) -> bool {
+    let name = core::Core::functions()[sf].name;
+    for k in 0..n_cur {
+        let v = core::at(vars, k);
+        if core::Core::vardefs()[v].name != name { continue; }
+        if depth < 0 || !tc::fn_beats(depth, core::Core::functions()[sf].line, v) { return true; }
+    }
+    return false;
+}
+
+// The functions the current frame's blocks declare that a site declared
+// at the blocks' positions, with generics `generics`, sees (§11.1).
+fn dlf_site_blk(blk: BlkFn[>..]&, top: i64, generics: core::List) {
+    var bi = tc::Tc::blockpos().len;
+    while bi > 0 {
+        bi--;
+        let bp = tc::Tc::blockpos()[bi];
+        if bp.scopeidx < tc::Tc::frames()[top].scopebase { break; }
+        var stmts = core::empty();
+        match core::Core::nodes()[bp.block_].kind {
+            Block b => { stmts = b.stmts; },
+            _ => {},
+        }
+        let serial = tc::Tc::scopes()[bp.scopeidx].serial;
+        var atn = bp.idx;
+        if core::len(stmts) - 1 < atn { atn = core::len(stmts) - 1; }
+        var k = atn;
+        while k >= 0 {
+            dlf_blk_push(blk, stmts, k, generics, bp.scopeidx + 1, serial, false);
+            k--;
+        }
+        k = atn + 1;
+        while k < core::len(stmts) {
+            dlf_blk_push(blk, stmts, k, generics, bp.scopeidx + 1, serial, true);
+            k++;
+        }
+    }
+}

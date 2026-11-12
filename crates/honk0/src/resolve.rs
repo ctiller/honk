@@ -2,38 +2,55 @@ use std::collections::{HashMap, HashSet};
 
 pub use crate::ast::split_name;
 use crate::ast::{
-    AliasId, Ast, EnumId, GenericParam, NamespaceTable, SStruct, StructId, TypeId, TypeKind,
+    AliasId, Ast, EnumId, GenericParam, NamespaceTable, NsKind, SStruct, StructId, TypeId, TypeKind,
 };
 use crate::diag::{Diagnostic, Line};
 
+/// The table holding the innermost namespace-level declaration of `leaf`
+/// (language §11.1), seen from the standard library's own code when `std`.
 pub fn lookup_type_table<'a>(
     ast: &'a Ast,
     leaf: &str,
     ns: &str,
     qualified: bool,
+    std: bool,
 ) -> Option<&'a NamespaceTable> {
-    let mut table = ast.find_ns(ns);
-    if (!table.is_some_and(|t| t.type_name_exists(leaf))) && !qualified && !ns.is_empty() {
-        table = ast.find_ns("");
-    }
-    table
+    let name = if qualified {
+        format!(
+            "::{}",
+            Ast::qualified_name(ns, leaf).trim_start_matches("::")
+        )
+    } else {
+        leaf.to_string()
+    };
+    let usens = if qualified { "" } else { ns };
+    ast.lookup_kind(&name, usens, std).map(|(_, t)| t)
 }
 
-pub fn lookup_struct_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<StructId> {
-    lookup_type_table(a, l, ns, q)?.struct_map.get(l).copied()
+pub fn lookup_struct_qualified(a: &Ast, l: &str, ns: &str, q: bool, std: bool) -> Option<StructId> {
+    lookup_type_table(a, l, ns, q, std)?
+        .struct_map
+        .get(l)
+        .copied()
 }
 
-pub fn lookup_enum_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<EnumId> {
-    lookup_type_table(a, l, ns, q)?.enum_map.get(l).copied()
+pub fn lookup_enum_qualified(a: &Ast, l: &str, ns: &str, q: bool, std: bool) -> Option<EnumId> {
+    lookup_type_table(a, l, ns, q, std)?
+        .enum_map
+        .get(l)
+        .copied()
 }
 
-pub fn lookup_alias_qualified(a: &Ast, l: &str, ns: &str, q: bool) -> Option<AliasId> {
-    lookup_type_table(a, l, ns, q)?.alias_map.get(l).copied()
+pub fn lookup_alias_qualified(a: &Ast, l: &str, ns: &str, q: bool, std: bool) -> Option<AliasId> {
+    lookup_type_table(a, l, ns, q, std)?
+        .alias_map
+        .get(l)
+        .copied()
 }
 
-pub fn lookup_alias(ast: &Ast, name: &str, ns: &str) -> Option<AliasId> {
+pub fn lookup_alias(ast: &Ast, name: &str, ns: &str, std: bool) -> Option<AliasId> {
     let (l, q, qual) = split_name(name, ns);
-    lookup_alias_qualified(ast, l, q, qual)
+    lookup_alias_qualified(ast, l, q, qual, std)
 }
 
 /// Alias `aid`'s target, its generics replaced by `args` (a generic alias
@@ -61,7 +78,13 @@ pub fn names_capability(ast: &Ast, t: TypeId) -> bool {
         return false;
     };
     let (l, q, qual) = split_name(name, ns);
-    lookup_type_table(ast, l, q, qual).is_some_and(|t| t.effect_map.contains_key(l))
+    lookup_type_table(ast, l, q, qual, ast.std_at(ast.types[t].line))
+        .is_some_and(|t| t.effect_map.contains_key(l))
+}
+
+/// Whether the type name written at `line` is qualified (`::Q`, `a::Q`).
+pub fn written_qualified(ast: &Ast, line: Line) -> bool {
+    get_written_qualified(ast, line).is_some()
 }
 
 fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
@@ -182,6 +205,7 @@ impl<'a> Resolver<'a> {
         match self.ast.types[tid].kind.clone() {
             TypeKind::Generic {
                 name,
+                ns,
                 args,
                 expansion_binding,
                 ..
@@ -195,7 +219,14 @@ impl<'a> Resolver<'a> {
                     return;
                 }
                 let (did, l) = (self.ast.types[tid].detail_id, self.ast.types[tid].line);
-                self.error(did, l, &name, format!("unknown type: {}", name));
+                // A name means its innermost declaration (§11.1).
+                let msg = match self.ast.lookup_kind(&name, &ns, self.ast.std_at(l)) {
+                    Some((k @ (NsKind::Global(_) | NsKind::Fns), _)) => {
+                        format!("{name} is a {}, not a type", k.what())
+                    }
+                    _ => format!("unknown type: {}", name),
+                };
+                self.error(did, l, &name, msg);
                 self.make_unknown(tid, &name);
             }
             TypeKind::Array { sub, .. }
@@ -227,7 +258,8 @@ impl<'a> Resolver<'a> {
         }
         match self.ast.types[tid].kind.clone() {
             TypeKind::Unresolved { name, ns, args, .. } => {
-                if let Some(aid) = lookup_alias(self.ast, &name, &ns) {
+                let std = self.ast.std_at(self.ast.types[tid].line);
+                if let Some(aid) = lookup_alias(self.ast, &name, &ns, std) {
                     if state.get(&aid) == Some(&1) {
                         let (did, l) = (self.ast.types[tid].detail_id, self.ast.types[tid].line);
                         self.error(
@@ -330,8 +362,9 @@ pub fn resolve_type_names(ast: &mut Ast) {
         };
 
         let (did, line) = (r.ast.types[tid].detail_id, r.ast.types[tid].line);
+        let std = r.ast.std_at(line);
 
-        if let Some(sid) = lookup_struct_qualified(r.ast, &leaf, &q_ns, qualified) {
+        if let Some(sid) = lookup_struct_qualified(r.ast, &leaf, &q_ns, qualified, std) {
             if varmode {
                 let msg = format!("struct {} has no variable mode (.. applies to enums)", leaf);
                 r.error(did, line, &leaf, msg);
@@ -341,14 +374,14 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 args,
                 inst: None,
             };
-        } else if let Some(eid) = lookup_enum_qualified(r.ast, &leaf, &q_ns, qualified) {
+        } else if let Some(eid) = lookup_enum_qualified(r.ast, &leaf, &q_ns, qualified, std) {
             r.ast.types[tid].kind = TypeKind::Enum {
                 en: eid,
                 args,
                 varmode,
                 inst: None,
             };
-        } else if lookup_alias_qualified(r.ast, &leaf, &q_ns, qualified).is_some() {
+        } else if lookup_alias_qualified(r.ast, &leaf, &q_ns, qualified, std).is_some() {
             if let TypeKind::Unresolved {
                 args: ref mut a,
                 expansion_error: ref mut e,
@@ -444,7 +477,8 @@ pub fn resolve_type_names(ast: &mut Ast) {
             } => (name.clone(), ns.clone(), args.clone(), *varmode),
             _ => continue,
         };
-        let Some(aid) = lookup_alias(r.ast, &name, &ns) else {
+        let std = r.ast.std_at(r.ast.types[tid].line);
+        let Some(aid) = lookup_alias(r.ast, &name, &ns, std) else {
             continue;
         };
         let plain = crate::resolve_alias::plain_generics(r.ast, aid);
@@ -482,7 +516,7 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 args: ref targs,
                 ..
             } = r.ast.types[target_tid].kind
-                && let Some(next_aid) = lookup_alias(r.ast, tn, tns)
+                && let Some(next_aid) = lookup_alias(r.ast, tn, tns, std)
                 && (r.ast.aliases[next_aid].generics.is_empty()
                     || crate::resolve_alias::plain_generics(r.ast, next_aid)
                         && targs.len() == r.ast.aliases[next_aid].generics.len())

@@ -304,7 +304,8 @@ impl<'a> TypeCheck<'a> {
                 ..Default::default()
             };
         }
-        let cands = self.ast.lookup_functions(&name, &ns).to_vec();
+        let std = self.std_here();
+        let cands = self.ast.lookup_functions_in(&name, &ns, std).to_vec();
         if !cands.is_empty() {
             self.ast.nodes[n].fnref = Some(cands[0]);
             for &sf in &cands {
@@ -322,6 +323,9 @@ impl<'a> TypeCheck<'a> {
                 fnv: Some(fnv),
                 ..Default::default()
             };
+        }
+        if let Some((k, _)) = self.ast.lookup_kind(&name, &ns, std) {
+            self.error(n, format!("{name} is a {}, not a value", k.what()));
         }
         self.error(n, format!("unknown identifier: {}", name));
     }

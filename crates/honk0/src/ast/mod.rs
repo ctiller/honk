@@ -2,12 +2,14 @@ pub mod decls;
 pub mod ir;
 pub mod nodes;
 pub mod programs;
+pub mod scopes;
 pub mod surface;
 pub mod types;
 
 pub use decls::*;
 pub use ir::*;
 pub use nodes::*;
+pub use scopes::NsKind;
 pub use types::*;
 
 use std::collections::HashMap;
@@ -478,12 +480,7 @@ impl Ast {
         name: &'a str,
         usens: &'a str,
     ) -> Option<(&'a NamespaceTable, &'a str)> {
-        let (leaf, ns, qualified) = split_name(name, usens);
-        let mut n = self.find_ns(ns);
-        if (!n.is_some_and(|t| t.type_name_exists(leaf))) && !qualified && !ns.is_empty() {
-            n = self.find_ns("");
-        }
-        n.map(|t| (t, leaf))
+        self.lookup_type_in(name, usens, false)
     }
 
     pub fn lookup_enum(&self, name: &str, usens: &str) -> Option<EnumId> {
@@ -492,38 +489,26 @@ impl Ast {
     }
 
     pub fn lookup_global(&self, name: &str, usens: &str) -> Option<NodeId> {
-        let (leaf, ns, qualified) = split_name(name, usens);
-        if let Some(n) = self.find_ns(ns)
-            && let Some(&g) = n.global_map.get(leaf)
-        {
-            return Some(g);
-        }
-        if qualified || ns.is_empty() {
-            return None;
-        }
-        let n = self.find_ns("")?;
-        n.global_map.get(leaf).copied()
+        self.lookup_global_in(name, usens, false)
     }
 
     pub fn lookup_functions(&self, name: &str, usens: &str) -> &[FnId] {
-        let (leaf, ns, qualified) = split_name(name, usens);
-        if let Some(n) = self.find_ns(ns)
-            && let Some(fns) = n.function_map.get(leaf)
-        {
-            return fns;
-        }
-        if qualified || ns.is_empty() {
-            return &[];
-        }
-        if let Some(n) = self.find_ns("")
-            && let Some(fns) = n.function_map.get(leaf)
-        {
-            return fns;
-        }
-        &[]
+        self.lookup_functions_in(name, usens, false)
     }
 
     pub fn lookup_methods(&self, name: &str, usens: &str, recv_type: TypeId) -> &[FnId] {
+        self.lookup_methods_in(name, usens, recv_type, false)
+    }
+
+    /// `x.name()`'s functions: those of `x`'s type's namespace, else what
+    /// `name` means at the call (§7.1, §11.1).
+    pub fn lookup_methods_in(
+        &self,
+        name: &str,
+        usens: &str,
+        recv_type: TypeId,
+        std: bool,
+    ) -> &[FnId] {
         let tns = self.nominal_ns(recv_type);
         if !tns.is_empty()
             && let Some(n) = self.find_ns(tns)
@@ -531,7 +516,7 @@ impl Ast {
         {
             return fns;
         }
-        self.lookup_functions(name, usens)
+        self.lookup_functions_in(name, usens, std)
     }
 
     pub fn main_function(&self) -> Option<FnId> {

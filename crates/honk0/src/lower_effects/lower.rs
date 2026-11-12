@@ -256,7 +256,7 @@ impl<'a> Lowerer<'a> {
                 .locals
                 .entry(c)
                 .or_insert_with(|| super::rows::local_positions_of(ast, c));
-            super::rows::bound_before(l, leaf, at)
+            super::rows::bound_before(ast, c, l, leaf, at)
         })
     }
 

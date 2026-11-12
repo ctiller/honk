@@ -356,6 +356,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             let name = self.expect_ident_context("const for binding");
             if names.contains(&name) {
                 self.fail_at(name_at, format!("duplicate const for binding: {name}"));
+            } else if self.current_generics.contains(&name) || self.binders.contains(&name) {
+                // No type-level name shadows another (§11.1, §6.5).
+                let msg = format!("const for binding {name} shadows a type-level name around it");
+                self.fail_at(name_at, msg);
             }
             names.push(name);
             if self.lex.token != TType::Comma {
@@ -427,6 +431,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         let (mut inits, mut arm_list, mut body, mut arm_fragments) =
             (Vec::new(), Vec::new(), None, false);
+        let saved_binders = self.binders.len();
+        self.binders.extend(names.iter().cloned());
         if initializers {
             let mut def = false;
             self.parse_init_list(&mut inits, &mut def, true);
@@ -438,6 +444,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             body = Some(self.parse_block_expr());
         }
+        self.binders.truncate(saved_binders);
         let id = self.ast.new_node(
             NodeKind::ConstFor {
                 names,

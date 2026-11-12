@@ -1,0 +1,150 @@
+//! The local part of the one scoped name lookup (language §11.1): of a
+//! variable and nested functions of one name, the innermost wins, and in
+//! one block the later declaration; a nested function following a `let`
+//! of its name in its block is in scope only from its declaration on.
+
+use super::state::*;
+use crate::ast::*;
+
+impl<'a> TypeCheck<'a> {
+    /// Whether the code being checked is the standard library's own, which
+    /// sees its hidden declarations first (§11.1).
+    pub fn std_here(&self) -> bool {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|f| f.spec)
+            .is_some_and(|s| {
+                self.ast
+                    .std_at(self.ast.functions[self.ast.fnspecs[s].sf].line)
+            })
+    }
+
+    /// The innermost nested function of `name` declared in the current
+    /// frame and reached, with the index of its scope.
+    pub fn frame_fn(&self, name: &str) -> Option<(usize, FnId)> {
+        let top = self.frames.len() - 1;
+        let &(si, _, sf) = self.nested_by_name.get(name)?.last()?;
+        (si >= self.frames[top].scopebase).then_some((si, sf))
+    }
+
+    /// Whether a nested function of the current frame hides local `v` of
+    /// its name: it is in a deeper scope, or later in the same one.
+    pub fn frame_fn_hides(&self, v: VarDefId) -> bool {
+        let Some((si, sf)) = self.frame_fn(&self.ast.vardefs[v].name) else {
+            return false;
+        };
+        let (fd, vd) = (si as i32 + 1, self.ast.vardefs[v].depth);
+        fd > vd || (fd == vd && later(self.ast.functions[sf].line, self.ast.vardefs[v].line))
+    }
+
+    /// Whether `stmts[i]`, a nested function, follows a `let`, `var` or
+    /// `const` of its name in the block, and so is in scope only from its
+    /// declaration on (§11.1).
+    pub fn late_fn(&self, stmts: &[NodeId], i: usize) -> bool {
+        let NodeKind::FnDecl(sf) = self.ast.nodes[stmts[i]].kind else {
+            return false;
+        };
+        let name = &self.ast.functions[sf].name;
+        stmts[..i].iter().any(|&s| {
+            matches!(&self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
+                if names.iter().any(|n| n == name))
+        })
+    }
+
+    /// Drops from a declaration site what an inner declaration of its name
+    /// hides there: `n_cur` of its variables are the declaring frame's own,
+    /// and `blk` gives each of its functions declared in that frame's
+    /// blocks with that scope's depth; the rest are outer.
+    pub fn shadow_site(&self, site: &mut DeclSite, n_cur: usize, blk: &[(OuterFn, i32)]) {
+        let vardefs = &self.ast.vardefs;
+        let fns = &self.ast.functions;
+        let beats = |v: VarDefId, o: &OuterFn, d: i32| {
+            let vd = vardefs[v].depth;
+            d > vd || (d == vd && later(fns[o.sf].line, vardefs[v].line))
+        };
+        let mut keep_vars = Vec::new();
+        for (i, &v) in site.vars.iter().enumerate() {
+            let name = &vardefs[v].name;
+            let hidden = blk
+                .iter()
+                .any(|(o, d)| fns[o.sf].name == *name && (i >= n_cur || beats(v, o, *d)));
+            if !hidden {
+                keep_vars.push(v);
+            }
+        }
+        let cur = &site.vars[..n_cur];
+        site.fns.retain(|o| {
+            let name = &fns[o.sf].name;
+            match blk.iter().find(|(b, _)| b == o) {
+                Some((_, d)) => !cur
+                    .iter()
+                    .any(|&v| vardefs[v].name == *name && !beats(v, o, *d)),
+                None => !cur.iter().any(|&v| vardefs[v].name == *name),
+            }
+        });
+        site.vars = keep_vars;
+    }
+}
+
+impl<'a> TypeCheck<'a> {
+    /// Using a value as a type is an error (§11.1): a type written unqualified
+    /// in `tid` whose name a local variable in scope declares.
+    pub fn value_names_in_type(&mut self, tid: TypeId) {
+        let mut names = Vec::new();
+        written_type_names(self.ast, tid, &mut names, 0);
+        for (name, at) in names {
+            if crate::resolve::written_qualified(self.ast, at) {
+                continue;
+            }
+            if let Some(v) = self.lookup_var(&name, "", None)
+                && !self.ast.vardefs[v].is_global
+            {
+                self.error_line(at, format!("{name} is a variable, not a type"));
+            }
+        }
+    }
+}
+
+/// The named types written in `tid`, with where each is written.
+fn written_type_names(
+    ast: &Ast,
+    tid: TypeId,
+    out: &mut Vec<(String, crate::diag::Line)>,
+    d: usize,
+) {
+    let t = &ast.types[tid];
+    if t.alias_use || d > 64 {
+        return;
+    }
+    let mut sub = Vec::new();
+    match &t.kind {
+        TypeKind::Struct { st, args, .. } => {
+            out.push((ast.structs[*st].name.clone(), t.line));
+            sub.extend(args);
+        }
+        TypeKind::Enum { en, args, .. } => {
+            out.push((ast.enums[*en].name.clone(), t.line));
+            sub.extend(args);
+        }
+        TypeKind::Generic { name, args, .. } => {
+            out.push((name.clone(), t.line));
+            sub.extend(args);
+        }
+        TypeKind::Array { sub: s, .. }
+        | TypeKind::Slice { sub: s }
+        | TypeKind::Ref { sub: s, .. } => sub.push(*s),
+        TypeKind::Fn { args, rets, .. } => {
+            sub.extend(args);
+            sub.extend(rets);
+        }
+        _ => {}
+    }
+    for s in sub {
+        written_type_names(ast, s, out, d + 1);
+    }
+}
+
+fn later(a: crate::diag::Line, b: crate::diag::Line) -> bool {
+    (a.file_idx, a.line, a.col) > (b.file_idx, b.line, b.col)
+}

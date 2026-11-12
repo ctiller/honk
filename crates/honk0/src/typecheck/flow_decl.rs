@@ -70,6 +70,7 @@ impl<'a> TypeCheck<'a> {
 
         let ann = if let Some(type_id) = ty {
             self.const_names_in(type_id);
+            self.value_names_in_type(type_id);
             let subst_t = self.subst(type_id);
             let mut dt = self.decl_type(type_id, subst_t);
             // A primitive type is shared, so only the declaration knows where it was written.

@@ -197,6 +197,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect_context(TType::RCurly, "block");
         self.block_depth -= 1;
         (self.in_cond, self.stmt_level, self.stmt_ended) = (saved_in_cond, saved_sl, saved_se);
+        self.check_block_names(&stmts);
         let id = self.ast.new_node(
             NodeKind::Block {
                 stmts,
@@ -206,6 +207,41 @@ impl<'a, 'b> Parser<'a, 'b> {
             line,
         );
         self.ast.finish(id, self.prev_loc())
+    }
+
+    /// Two of a block's `fn`, `struct`, `enum` and `type` declarations of
+    /// one name are an error unless both are functions (language §11.1).
+    fn check_block_names(&mut self, stmts: &[NodeId]) {
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        for &s in stmts {
+            let (name, at, is_fn) = match self.ast.nodes[s].kind {
+                NodeKind::FnDecl(f) => {
+                    let f = &self.ast.functions[f];
+                    (f.name.clone(), f.name_at, true)
+                }
+                NodeKind::StructDecl(t) => {
+                    let t = &self.ast.structs[t];
+                    (t.name.clone(), t.name_at, false)
+                }
+                NodeKind::EnumDecl(t) => (
+                    self.ast.enums[t].name.clone(),
+                    self.ast.nodes[s].line,
+                    false,
+                ),
+                NodeKind::AliasDecl(t) => (
+                    self.ast.aliases[t].name.clone(),
+                    self.ast.nodes[s].line,
+                    false,
+                ),
+                _ => continue,
+            };
+            if let Some(&(_, f)) = seen.iter().find(|(n, _)| *n == name)
+                && !(f && is_fn)
+            {
+                self.fail_at(at, format!("name already declared in this block: {name}"));
+            }
+            seen.push((name, is_fn));
+        }
     }
 
     /// Whether the token starts an `invariant` or `decreases` statement.

@@ -57,6 +57,7 @@ pub mod flow_scope;
 pub mod inline_helpers;
 pub mod inline_roots;
 mod kill_params;
+mod names;
 pub mod nodes_lit;
 pub mod nodes_ops;
 pub mod nodes_struct_lit;

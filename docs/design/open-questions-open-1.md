@@ -4,18 +4,8 @@ Each was answered with its ★ pick. The specification does not yet say these; w
 
 ## Follow-ups to the coverage rulings
 
-- **F4 (Q7 local types).** A local struct, enum or type alias is (a) visible
-  in its whole block (as a nested function is, §7.5), may be generic, and is
-  never namespaced (`struct a::B` locally is an error); (b) visible only after
-  its declaration. ★a
-- **F6 (Q12 locals).** `let x = 1; let x = 2;` in one block: (a) allowed,
-  the second shadowing the first, as in Rust; (b) an error. ★a
-- **F7 (Q15 nesting).** A `const for` binder named like an outer `const for`
-  binder, and `fn inner<U>` inside `const for <U>`
-  (tests/typing/const_for_bindings.honk:54, :56): (a) both errors, like Q15,
-  so no type-level name shadows another, and that case is rewritten;
-  (b) inner shadows outer, and Q15 alone (a binder reusing a function's
-  generic) stays an error. ★a
+- **F4 (Q7 local types).** A local struct, enum or type alias may be
+  generic, and is never namespaced (`struct a::B` locally is an error). ★yes
 - **F8 (Q22/Q23 literals).** `[K.Drop, K.Drop]` unannotated has type (a) the
   ADT `K` (b) the variant `K.Drop`. Array literals of mixed numeric widths
   join as branches do (Q23), and `u32` with `i32` is an error. ★a
