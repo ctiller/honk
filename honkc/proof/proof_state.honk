@@ -181,7 +181,6 @@ struct PScalars {
     fn_lookup_built: bool,
     decl_vdefs_indexed: i64, // VarDef rows scanned for source declaration lookup
     has_ghost: bool,
-    file_ghost_bm: i64,
 }
 
 struct ProofFnInfo {
@@ -219,12 +218,9 @@ struct ProofNodeInfo {
     block_tail: i64,       // original tail NodeId (-2 if unset, -1 if none)
 }
 
-struct ProofEntry {
-    k1: i64,
-    k2: i64,
-    v: i64,
-    next: i64,
-}
+// A tracked value declared at stmt `stmt_idx` of block `block_nid`, whose
+// struct `st_id` has a discharge obligation: erase records it, proofs check it.
+struct TrackedDischarge { block_nid: i64, stmt_idx: i64, vname: i64, st_id: i64 }
 
 root struct State {
     obs: Ob[>..] = [],
@@ -244,8 +240,10 @@ root struct State {
     sym_info: ProofSymInfo[>..] = [],
     node_info: ProofNodeInfo[>..] = [],
     owner_lines: core::Line[>..] = [], // by VarDefId: the binding's declared name
-    proof_entries: ProofEntry[>..] = [],
-    proof_head: i64[>..] = [],
+    refined_types: dictionary<i64, core::Pair> = dictionary<i64, core::Pair> {}, // TypeId -> {a: base, b: pred}
+    discharges: TrackedDischarge[>..] = [],
+    resume_false: core::Line[>..] = [],   // `resume` of an `ensures false` operation
+    file_ghost: bool[>..] = [],           // by file index: the file has ghost code
     spec_bindings: dictionary<SpecBindingKey, i64> = dictionary<SpecBindingKey, i64> {},
     decl_vdefs: dictionary<DeclBindingKey, i64> = dictionary<DeclBindingKey, i64> {},
     spec_exprs: dictionary<SpecExprKey, SpecExprFact> = dictionary<SpecExprKey, SpecExprFact> {},
@@ -275,8 +273,10 @@ capability Pr {
     fn sym_info() -> append ProofSymInfo[>..]&;
     fn node_info() -> append ProofNodeInfo[>..]&;
     fn owner_lines() -> append core::Line[>..]&;
-    fn proof_entries() -> append ProofEntry[>..]&;
-    fn proof_head() -> append i64[>..]&;
+    fn refined_types() -> dictionary<i64, core::Pair>&;
+    fn discharges() -> append TrackedDischarge[>..]&;
+    fn resume_false() -> append core::Line[>..]&;
+    fn file_ghost() -> append bool[>..]&;
     fn spec_bindings() -> dictionary<SpecBindingKey, i64>&;
     fn decl_vdefs() -> dictionary<DeclBindingKey, i64>&;
     fn spec_exprs() -> dictionary<SpecExprKey, SpecExprFact>&;
@@ -307,8 +307,10 @@ handler Own(var s: State, var sc: PScalars) for Pr {
     fn sym_info() { s.sym_info }
     fn node_info() { s.node_info }
     fn owner_lines() { s.owner_lines }
-    fn proof_entries() { s.proof_entries }
-    fn proof_head() { s.proof_head }
+    fn refined_types() { s.refined_types }
+    fn discharges() { s.discharges }
+    fn resume_false() { s.resume_false }
+    fn file_ghost() { s.file_ghost }
     fn spec_bindings() { s.spec_bindings }
     fn decl_vdefs() { s.decl_vdefs }
     fn spec_exprs() { s.spec_exprs }
@@ -324,7 +326,7 @@ fn pscalars_new(admit: bool) -> PScalars {
         call_result_lin: -1,
         call_returning: false, call_return_hmark: 0,
         inline_exec: false, typed_expansion: false, fn_lookup_built: false, decl_vdefs_indexed: 0,
-        has_ghost: false, file_ghost_bm: 0,
+        has_ghost: false,
     };
 }
 
@@ -376,60 +378,24 @@ fn pr_ensure_node(nid: i64) / { Pr } {
     }
 }
 
-let P_TAG_REFINED_TYPE: i64 = 1;
-let P_TAG_DISCHARGE: i64 = 2;
-let P_TAG_RESUME_FALSE: i64 = 3;
-let P_TAG_FILE_GHOST: i64 = 4;
-
-fn pr_entry_get(tag: i64, k1: i64) -> i64 / { Pr } {
-    if Pr::proof_head().len == 0 { return -1; }
-    let h = (tag * 31 + k1) & 63;
-    if h >= Pr::proof_head().len { return -1; }
-    var e = Pr::proof_head()[h];
-    while e >= 0 {
-        let ent = Pr::proof_entries()[e];
-        if ent.k1 == tag && ent.k2 == k1 { return ent.v; }
-        e = ent.next;
-    }
-    return -1;
+// The refined type `ty` as {a: base, b: pred}, and whether `ty` is
+// refined.
+fn refined_type(ty: i64) -> core::Pair, bool / { Pr } {
+    let r = Pr::refined_types().get(ty);
+    if r { return r, true; }
+    return core::Pair { a: -1, b: -1 }, false;
 }
 
-fn pr_entry_set(tag: i64, k1: i64, v: i64) / { Pr } {
-    while Pr::proof_head().len < 64 { Pr::proof_head().push(-1); }
-    let h = (tag * 31 + k1) & 63;
-    var e = Pr::proof_head()[h];
-    while e >= 0 {
-        if Pr::proof_entries()[e].k1 == tag && Pr::proof_entries()[e].k2 == k1 {
-            Pr::proof_entries()[e].v = v;
-            return;
-        }
-        e = Pr::proof_entries()[e].next;
-    }
-    let next = Pr::proof_head()[h];
-    let new_idx = Pr::proof_entries().len;
-    Pr::proof_entries().push(ProofEntry { k1: tag, k2: k1, v: v, next: next });
-    Pr::proof_head()[h] = new_idx;
-}
-
-fn pr_entry_has(tag: i64, k1: i64) -> bool / { Pr } {
-    return pr_entry_get(tag, k1) >= 0;
-}
+fn is_refined_type(ty: i64) -> bool / { Pr } { return Pr::refined_types().contains(ty); }
 
 fn pr_file_has_ghost(file_idx: i64) -> bool / { Pr } {
-    if file_idx < 0 { return false; }
-    if file_idx < 60 {
-        return (Pr::st().file_ghost_bm & (1 << file_idx)) != 0;
-    }
-    return pr_entry_get(P_TAG_FILE_GHOST, file_idx) == 1;
+    return file_idx >= 0 && file_idx < Pr::file_ghost().len && Pr::file_ghost()[file_idx];
 }
 
 fn pr_set_file_ghost(file_idx: i64) / { Pr } {
     if file_idx < 0 { return; }
-    if file_idx < 60 {
-        Pr::st().file_ghost_bm = Pr::st().file_ghost_bm | (1 << file_idx);
-    } else {
-        pr_entry_set(P_TAG_FILE_GHOST, file_idx, 1);
-    }
+    while Pr::file_ghost().len <= file_idx { Pr::file_ghost().push(false); }
+    Pr::file_ghost()[file_idx] = true;
 }
 
 // Interns a SymAtom in Pr::atoms().
