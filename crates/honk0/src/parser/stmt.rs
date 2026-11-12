@@ -102,7 +102,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         || (self.is_contextual("verified")
                             && matches!(self.lex.next, TType::LParen | TType::Fn))
                         || self.starts_loop_contract()
-                        || (self.is_contextual("assert") && self.lex.next != TType::LParen)
+                        || self.is_contextual("assert")
                         || (self.is_contextual("calc") && self.lex.next == TType::LCurly)
                         || ((self.is_contextual("reveal") || self.is_contextual("hide"))
                             && self.lex.next == TType::Ident)
@@ -276,9 +276,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             return Some(self.ast.finish(id, self.prev_loc()));
         }
 
-        if self.is_contextual("assert") && self.lex.next != TType::LParen {
+        // A statement beginning with `assert` is always the statement
+        // (language §14.1); no function is named `assert`.
+        if self.is_contextual("assert") {
             self.advance();
-            let mut expr = self.parse_expr_no_struct_lit();
+            let saved = (self.stmt_level, self.stmt_ended);
+            (self.stmt_level, self.stmt_ended) = (false, false);
+            let mut expr = self.parse_expr();
+            (self.stmt_level, self.stmt_ended) = saved;
             let mut by_block = None;
             if let NodeKind::ProofBy {
                 expr: inner,

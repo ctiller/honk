@@ -326,6 +326,9 @@ pub fn erase_proofs(ast: &mut Ast) {
         e.invariants.clear();
     }
 
+    // `runtime_check()` discharges stay as run-time checks (stages §6.1).
+    crate::runtime_checks::lower(ast, &spec_field_names);
+
     // 1. Unwrap TypeKind::Refined in ast.types and aliases
     for tid in 0..ast.types.len() {
         if matches!(ast.types[tid].kind, TypeKind::Refined { .. }) {

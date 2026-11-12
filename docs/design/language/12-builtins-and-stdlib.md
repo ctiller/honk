@@ -9,7 +9,6 @@ is an error):
 | Function | Signature / Operation | Semantics |
 |---|---|---|
 | `format` | `format(out, v)` | Appends the text of `v` to `out`, any growable `u8` array; types add overloads (§3.7). |
-| `assert` | `assert(c)` | Performs `Check::contract` unless condition `c` is true; narrows optionals (`T?`) via flow typing (§9.3, §3.8). |
 | `abort` | `abort<T = ()>(msg: const u8[:]) -> T` | Performs `Abort::abort(msg)`, so it types as whatever its position needs (§7.1); unhandled, prints `honk runtime error: ` and the message and terminates without unwinding (§9.3, effects §3.3). |
 | `native_stack_overflow_abort` | `native_stack_overflow_abort()` | Reports `native call stack overflow` without a source location and ends execution as an unhandled `Abort` does, using no capability (§9.3). |
 | `exit` | `exit(code: i64)` | Terminates the process normally with the specified status code (§9.3). |

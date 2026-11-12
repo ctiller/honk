@@ -112,6 +112,7 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("if (!({x})) gs_abort(GS_E_ASSERT, {args});"));
                 vec![]
             }
+            BuiltinKind::Assume => vec![],
             BuiltinKind::ContractFail => {
                 let x = self.gen_pure(an[0]);
                 let args = self.loc_args(ln);

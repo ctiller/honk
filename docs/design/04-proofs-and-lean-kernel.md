@@ -29,14 +29,15 @@ before code emission):
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
     at entry), `invariant P` on loops (language §6.4), and `decreases D` on
     loops and recursion (language §6.4, §7.8).
-  * In `verified(...) fn`, contracts are static proof obligations. In every
-    function a call's `requires` is an obligation at the call, and outside
-    `verified(...)` it, a loop `invariant`, and a `decreases` (language
-    §6.4, §7.8) each need evidence where written: a proof, `runtime_check()`,
-    `fuzz`, or `sorry` (§4.4). None is checked at run time otherwise, and
-    one without evidence is a compile error. In unverified functions, a
-    decidable `ensures` runs via `Check::contract`, while an undecidable one
-    is closed by proof, `fuzz`, or `sorry`.
+  * In `verified(...) fn`, contracts and `assert`s are static proof
+    obligations. In every function a call's `requires` is an obligation at
+    the call, and outside `verified(...)` it, an `assert`, a loop
+    `invariant`, and a `decreases` (language §6.4, §7.8) each need evidence
+    where written: a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4).
+    None is checked at run time otherwise, and one without evidence is a
+    compile error. In unverified functions, a decidable `ensures` runs via
+    `Check::contract`, while an undecidable one is closed by proof, `fuzz`,
+    or `sorry`.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,
@@ -53,7 +54,15 @@ before code emission):
   outside a `by` block `use` is an ordinary name (language §14.1).
 * **Proof statements and blocks**:
   * `assert P;`, `assert P by { ... };`, and
-    `calc { a == b by { ... }; <= c by { ... }; }`.
+    `calc { a == b by { ... }; <= c by { ... }; }`. `assert` is only a
+    statement (language §14.1); a run-time assertion is
+    `assert P by { runtime_check(); };`. Flow typing narrows after an
+    `assert` as after `if P` (language §3.8), whatever its evidence.
+    Execution continues past it only where `P` holds when its evidence is
+    `runtime_check()` or `proven`, or when it narrows: a narrowing never
+    removes a check, so one behind `sorry`, `fuzz`, or `--admit` keeps a
+    run-time check of `P`, performing `Check::contract` when false.
+    Otherwise a `sorry` or `fuzz` assert is assumed.
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
     obligation by property testing; `sorry("prose reason")` assumes
     an obligation and records it in the build output.
@@ -89,7 +98,7 @@ before code emission):
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
     after language §10.5's discharges and proofs, and every callee is `verified(checkfree)` (a function or a
     capability member, effects §3.1), a builtin, or
-    `extern fn`. Arithmetic checks and `assert` may remain.
+    `extern fn`. Arithmetic and `Check::contract` checks may remain.
   * `abortfree`: no run of the function in `honki` ends in an unhandled
     `Check` or an `Abort` (targets §5.2).
   * `total`: empty row, `abortfree`, and termination (targets §5.2).

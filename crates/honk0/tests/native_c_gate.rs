@@ -39,7 +39,7 @@ fn standalone_c_compiles_under_strict_flags() {
     for (k, case) in [
         // Copies, in the language honk0 compiles today, of suite cases since
         // written to forms it does not implement yet.
-        "crates/honk0/tests/fixtures/assert_ufcs_fails.honk",
+        "crates/honk0/tests/fixtures/assert_statement_fails.honk",
         "crates/honk0/tests/fixtures/queue_bounds.honk",
         "crates/honk0/tests/fixtures/stdlib_regex.honk",
         "crates/honk0/tests/fixtures/stdlib_json.honk",

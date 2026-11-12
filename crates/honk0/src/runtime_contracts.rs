@@ -45,7 +45,7 @@ fn binding(ast: &mut Ast, name: String, init: NodeId, line: Line) -> NodeId {
     )
 }
 
-fn decidable(
+pub(crate) fn decidable(
     ast: &Ast,
     id: NodeId,
     ns: &str,
@@ -250,13 +250,16 @@ impl Lowering {
 
 // Keep ghost clauses for the proof pass; executable clauses get normal typed
 // control flow so contract failures use the same Check dispatch as source calls.
-pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
-    let ghosts: HashSet<_> = ast
-        .functions
+pub(crate) fn ghost_functions(ast: &Ast) -> HashSet<(String, String)> {
+    ast.functions
         .iter()
         .filter(|f| f.is_spec || f.is_proof || f.is_property || f.is_by_only)
         .map(|f| (f.ns.clone(), f.name.clone()))
-        .collect();
+        .collect()
+}
+
+pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
+    let ghosts = ghost_functions(ast);
     for fid in 0..ast.functions.len() {
         let sf = ast.functions[fid].clone();
         let Some(body) = sf.body else {
@@ -275,8 +278,9 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
             .contracts
             .iter()
             .filter(|c| {
-                matches!(c.kind, ContractKind::Requires | ContractKind::Ensures)
-                    && decidable(ast, c.expr, &sf.ns, &ghosts, fields)
+                // A `requires` is checked at run time only where a call
+                // discharges it with `runtime_check()` (proofs §4.1).
+                c.kind == ContractKind::Ensures && decidable(ast, c.expr, &sf.ns, &ghosts, fields)
             })
             .cloned()
             .collect();
@@ -293,21 +297,11 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
             rets: sf.rets.clone(),
             value_return: false,
         };
-        // Preconditions guard evaluation of entry snapshots used by postconditions.
-        for kind in [ContractKind::Requires, ContractKind::Ensures] {
-            for c in &clauses {
-                if c.kind != kind {
-                    continue;
-                }
-                let mut c = c.clone();
-                c.expr = clone_tree(ast, c.expr);
-                lowering.prepare(ast, c.expr);
-                if c.kind == ContractKind::Requires {
-                    lowering.entry.push(Lowering::check(ast, &c, None));
-                } else {
-                    lowering.ensures.push(c);
-                }
-            }
+        for c in &clauses {
+            let mut c = c.clone();
+            c.expr = clone_tree(ast, c.expr);
+            lowering.prepare(ast, c.expr);
+            lowering.ensures.push(c);
         }
         let runtime = clone_tree(ast, body);
         if !lowering.ensures.is_empty() {

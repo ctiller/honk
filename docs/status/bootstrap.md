@@ -8,18 +8,18 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo test --workspace` pass, including the strict C99 gate.
 * **Bootstrap acceptance**: `target/release/honk0 test` and
-  `target/release/honk0 test --native` each verify 4,060 files, match 2,353
-  rejection tests, execute 1,343 programs, and run 19 tool cases. Each has
-  32 known failures and no unlisted failures. Proof-only rejections are
+  `target/release/honk0 test --native` each verify 4,069 files, match 2,358
+  rejection tests, execute 1,347 programs, and run 20 tool cases. Each has
+  29 known failures and no unlisted failures. Proof-only rejections are
   skipped after earlier phases; ordinary runtime contracts still fail.
 * **Self-hosted acceptance**: the optimized stage-2 compiler's `test`
-  verifies 4,060 files, matches 2,608 rejection tests, executes 1,319
-  programs, and runs 31 tool cases. It reports 58 known failures and no
+  verifies 4,069 files, matches 2,615 rejection tests, executes 1,323
+  programs, and runs 31 tool cases. It reports 55 known failures and no
   unlisted failures; the baseline at that revision records the exact
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `6d89e698f73b493c6b0fb58080c68f8af78af5b4269e81c18a6a634c731d0bc3`).
+  (SHA-256 `51fc843abe37386c784b3b2888e3435b5d941d795376d50515bf60ec81faa790`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.

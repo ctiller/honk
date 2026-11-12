@@ -1,0 +1,164 @@
+// A function's `decreases D by { runtime_check(); }` (language §7.8; honk0
+// runtime_checks/measures.rs): `D` is checked to be a natural where the
+// function is entered, and each call that may re-enter its cycle goes
+// through a twin of the callee that checks the callee's measure is smaller
+// than the caller's at entry. The cycle is read from the names the bodies
+// call. This rewrites the executable copy runtime_invariants made.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_names;
+import core.core_ast_nodes;
+import .clone;
+import .clone_walk;
+import .runtime_contracts;
+import .runtime_checks;
+import .runtime_invariants;
+import proof.proof_state;
+
+fn measure_of(f: i64) -> i64 {
+    let cs = core::Core::functions()[f].contracts;
+    for i in 0..core::len(cs) {
+        let c = core::Core::contracts()[core::at(cs, i)];
+        if c.kind == core::ContractKind.Decreases { return c.expr; }
+    }
+    return -1;
+}
+
+// The checked measure of `f`: its first `decreases`'s predicate when a
+// `runtime_check()` discharges it and it can be evaluated; -1 for none.
+fn checked_measure(f: i64, fields: core::List) -> i64 {
+    let sf = core::Core::functions()[f];
+    if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only { return -1; }
+    let m = measure_of(f);
+    if m < 0 { return -1; }
+    match core::Core::nodes()[m].kind {
+        ProofBy p => {
+            if runtime_check_in(p.by_block) >= 0 && rc_decidable(p.expr, sf.ns, fields) { return p.expr; }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn call_leaf(callee: i64) -> i64 {
+    match core::Core::nodes()[callee].kind {
+        Ident id => { let leaf, _ns, _q = core::split_name(id.name, 0); return leaf; },
+        Dot d => { return d.name; },
+        _ => { return 0; },
+    }
+}
+
+// The names the body `nid` calls, appended to `out`.
+fn called_names(nid: i64, out: i64[>..]&) {
+    if nid < 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        FnDecl _ => { return; },
+        Call c => { out.push(call_leaf(c.callee)); },
+        _ => {},
+    }
+    clone::children(nid) { c => called_names(c, out) };
+}
+
+// Whether a call of `from` may reach `to`, by the names bodies call.
+fn reaches(from: i64, to: i64, nfns: i64) -> bool {
+    var seen: bool[>..] = [];
+    seen.resize(nfns, false);
+    var work: i64[>..] = [from];
+    while work.len > 0 {
+        let f = work.pop();
+        if f == to { return true; }
+        if seen[f] { continue; }
+        seen[f] = true;
+        var names: i64[>..] = [];
+        called_names(core::Core::functions()[f].body, names);
+        for g in 0..nfns {
+            if seen[g] { continue; }
+            let gname = core::Core::functions()[g].name;
+            for n in names { if n == gname { work.push(g); break; } }
+        }
+    }
+    return false;
+}
+
+// Sends each call of `f`'s body that may re-enter `f`'s cycle through the
+// callee's measure twin, passing `f`'s measure at entry.
+fn measure_redirect(nid: i64, f: i64, ns: i64, fields: core::List, nfns: i64) {
+    if nid < 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        FnDecl _ => { return; },
+        _ => {},
+    }
+    clone::children(nid) { c => measure_redirect(c, f, ns, fields, nfns) };
+    match core::Core::nodes()[nid].kind {
+        Call c => {
+            var qns = 0;
+            var name = 0;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { name = id.name; qns = id.ns; },
+                Dot d => { name = d.name; },
+                _ => { return; },
+            }
+            let targets = core::lookup_functions(name, if qns == 0 { ns } else { qns });
+            var any = false;
+            for i in 0..core::len(targets) {
+                let t = core::at(targets, i);
+                if t < nfns && checked_measure(t, fields) >= 0 && reaches(t, f, nfns) { any = true; }
+            }
+            if !any { return; }
+            let bound = core::intern("#honk_bound");
+            for i in 0..core::len(targets) {
+                let t = core::at(targets, i);
+                if twin_named(t, suffixed(core::Core::functions()[t].name, "#dec")) >= 0 { continue; }
+                let d = checked_measure(t, fields);
+                var stmts = core::empty();
+                if d >= 0 {
+                    let line = core::Core::nodes()[d].line;
+                    var k = core::Contract { kind: core::ContractKind.Decreases, expr: d, line: line };
+                    stmts = core::one(dec_check(k, core::TType.Lt, contract_ident(bound, line)));
+                }
+                let _tw = forwarder(t, "#dec", stmts, bound);
+            }
+            let line = core::Core::nodes()[nid].line;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => { core::Core::nodes()[c.callee].kind = core::NodeKind.Ident { name: suffixed(id.name, "#dec"), ns: id.ns }; },
+                Dot d => {
+                    core::Core::nodes()[c.callee].kind = core::NodeKind.Dot { obj: d.obj, name: suffixed(d.name, "#dec"),
+                        ns: d.ns, incomplete: d.incomplete };
+                },
+                _ => {},
+            }
+            core::Core::nodes()[nid].kind = core::NodeKind.Call { callee: c.callee, tyargs: c.tyargs,
+                args: core::push(c.args, contract_ident(core::intern("#honk_measure"), line)), trailing: c.trailing };
+        },
+        _ => {},
+    }
+}
+
+fn lower_runtime_measures(fields: core::List, nfns: i64) {
+    for f in 0..nfns {
+        let d = checked_measure(f, fields);
+        if d < 0 { continue; }
+        let sf = core::Core::functions()[f];
+        measure_redirect(sf.body, f, sf.ns, fields, nfns);
+        let line = core::Core::nodes()[d].line;
+        let snap = contract_binding(core::intern("#honk_measure"), clone::clone_tree(d), -1, line);
+        var k = core::Contract { kind: core::ContractKind.Decreases, expr: contract_ident(core::intern("#honk_measure"), line), line: line };
+        let natural = dec_check(k, core::TType.GtEq, core::new_node(core::NodeKind.IntLit { val: 0, attr: 0, is_uns: false }, line));
+        match core::Core::nodes()[sf.body].kind {
+            Block b => {
+                core::Core::nodes()[sf.body].kind = core::NodeKind.Block {
+                    stmts: prepend2(snap, natural, b.stmts), tail: b.tail, broken_at: b.broken_at };
+            },
+            _ => {},
+        }
+    }
+}
+
+fn prepend2(a: i64, b: i64, rest: core::List) -> core::List {
+    var out = core::push(core::push(core::empty(), a), b);
+    for i in 0..core::len(rest) { out = core::push(out, core::at(rest, i)); }
+    return out;
+}
