@@ -19,13 +19,13 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `0cdd7e10febe4ced23c44e17fa0cbfa0c4204e6a5d81df267f06a702486cccc6`).
+  (SHA-256 `4d32beb733d53d6cb76aa6e0490ea29837a4b6550b0c42c7f36c54de4af1418a`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.
-* **Compile time**: the stage-2 compiler takes 10.4 s and 4.0 GB for
-  `honkc check honkc/main.honk`, 12.0 s for `honkc build` to C, and 15.5 s
-  to a native binary.
+* **Compile time**: the stage-2 compiler takes 8.0 s and 2.1 GB for
+  `honkc check honkc/main.honk` (typecheck 5.5 s, proofs 0.8 s, bce
+  1.0 s), 9.9 s for `honkc build` to C, and 12.8 s to a native binary.
 * **Proof implementation**: `honkc check` runs its internal proof checker
   by default, and `honkc obligations` reports evidence tiers. The new
   rejection cases expose unsound acceptance; runtime contract cases fail
