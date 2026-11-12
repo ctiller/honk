@@ -25,7 +25,11 @@ pub use rows::{effect_qname, named_handler};
 use crate::ast::{Ast, NodeKind, split_name};
 
 pub fn lower_effects(ast: &mut Ast) {
-    if print_without_os(ast) || surface_checks::check_surface(ast) || freeze::check_freezing(ast) {
+    if crate::ast::scopes::check_qualifiers(ast)
+        || print_without_os(ast)
+        || surface_checks::check_surface(ast)
+        || freeze::check_freezing(ast)
+    {
         return;
     }
     crate::ast::surface::note_abort_statements(ast);

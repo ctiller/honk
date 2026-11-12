@@ -88,6 +88,34 @@ impl<'a> TypeCheck<'a> {
 }
 
 impl<'a> TypeCheck<'a> {
+    /// A qualifier is looked up as any name and must mean a namespace
+    /// (§11.1): `a` in `a::x`, used at `at`, that a local variable, nested
+    /// function or type parameter declares is an error. Its namespace-level
+    /// meaning is checked before (`scopes::check_qualifiers`).
+    pub fn local_qualifier(&mut self, name: &str, at: NodeId) {
+        if name.starts_with("::") {
+            return;
+        }
+        let Some((q, _)) = name.split_once("::") else {
+            return;
+        };
+        let q = q.to_string();
+        let mut fb = None;
+        let what = if self
+            .lookup_var(&q, "", None)
+            .is_some_and(|v| !self.ast.vardefs[v].is_global)
+        {
+            "variable"
+        } else if !self.lookup_local_fns(&q, &mut None).is_empty() {
+            "function"
+        } else if self.lookup_type_param(&q, &mut fb).is_some() || fb.is_some() {
+            "type"
+        } else {
+            return;
+        };
+        self.error(at, format!("{q} is a {what}, not a namespace"));
+    }
+
     /// Using a value as a type is an error (§11.1): a type written unqualified
     /// in `tid` whose name a local variable in scope declares.
     pub fn value_names_in_type(&mut self, tid: TypeId) {

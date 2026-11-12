@@ -3,8 +3,14 @@ use crate::ast::*;
 use crate::builtins::{BF_MEMBER, BF_PROPERTY, lookup_builtin};
 use crate::clone::clone_node;
 
+/// The builtin a call's name may mean: the global namespace's, written
+/// `f`, `::f` or `std::f` (§11.1).
 fn global_leaf(name: &str) -> &str {
-    name.strip_prefix("::").unwrap_or(name)
+    let n = name.strip_prefix("::").unwrap_or(name);
+    match n.strip_prefix("std::") {
+        Some(leaf) if !leaf.contains("::") => leaf,
+        _ => n,
+    }
 }
 
 fn add_outer_fn(tc: &mut TypeCheck<'_>, found: &mut Vec<OuterFn>, o: OuterFn) {
@@ -185,6 +191,7 @@ impl<'a> TypeCheck<'a> {
         if !exp_err.is_empty() {
             self.error(id, exp_err);
         }
+        self.local_qualifier(&name, id);
         // A call looks up its name as any use does (§11.1).
         if let Some(vd) = self.lookup_var(&name, &ns, None)
             && !self.is_program_param(vd)
@@ -430,32 +437,37 @@ impl<'a> TypeCheck<'a> {
                 }
             }
         }
-        let mut fb = None;
-        if let Some(t) = self.lookup_type_param(&d_name, &mut fb) {
-            let ts = self.type_str(t);
-            self.error(
-                c,
-                format!("type parameter {d_name} is bound to the type {ts}, not a function"),
-            );
-        }
-        if fb.is_some() {
-            self.error(c, format!("type parameter {d_name} is bound to a function value, which is called as {d_name}(...), not as a member"));
-        }
-        // A local variable hides the functions of its name (§11.1).
-        if let Some(vd) = self.lookup_var(&d_name, "", None)
-            && !self.ast.vardefs[vd].is_global
-            && !self.is_program_param(vd)
-        {
-            // At the member's name, where `a.m` ends.
-            let at = self.ast.nodes[d].end;
-            self.error_line(at, format!("{d_name} is a variable, not a function"));
-        }
+        // The functions of its name in the namespace of the receiver's type
+        // come first, ahead of every local scope (§7.1).
+        let std = self.std_here();
         let mut env = None;
-        let mut cands = self.lookup_local_fns(&d_name, &mut env);
+        let mut cands = self.ast.receiver_methods(&d_name, rt, std).to_vec();
         if cands.is_empty() {
-            self.default_scope_name(&d_name, c, true);
-            let std = self.std_here();
-            cands = self.ast.lookup_methods_in(&d_name, &d_ns, rt, std).to_vec();
+            let mut fb = None;
+            if let Some(t) = self.lookup_type_param(&d_name, &mut fb) {
+                let ts = self.type_str(t);
+                self.error(
+                    c,
+                    format!("type parameter {d_name} is bound to the type {ts}, not a function"),
+                );
+            }
+            if fb.is_some() {
+                self.error(c, format!("type parameter {d_name} is bound to a function value, which is called as {d_name}(...), not as a member"));
+            }
+            // Otherwise a local variable hides the functions of its name (§11.1).
+            if let Some(vd) = self.lookup_var(&d_name, "", None)
+                && !self.ast.vardefs[vd].is_global
+                && !self.is_program_param(vd)
+            {
+                // At the member's name, where `a.m` ends.
+                let at = self.ast.nodes[d].end;
+                self.error_line(at, format!("{d_name} is a variable, not a function"));
+            }
+            cands = self.lookup_local_fns(&d_name, &mut env);
+            if cands.is_empty() {
+                self.default_scope_name(&d_name, c, true);
+                cands = self.ast.lookup_functions_in(&d_name, &d_ns, std).to_vec();
+            }
         }
         if !cands.is_empty() {
             let mut prenode = Some(d_obj);
