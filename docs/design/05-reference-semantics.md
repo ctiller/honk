@@ -53,9 +53,11 @@ changing one or both.
   neither wrapping nor performing a `Check`, and its `real` arithmetic is
   exact on rationals (proofs §4.6).
 * Each **target** declares its stack budgets, for a program and for a worker,
-  and its frame constant, of 0 to 64 bytes (language §10.4). The host C
-  target declares 8 MiB for a program and 8 MiB for a worker. SPIR-V
-  declares none: its backend requires a program without a recursive cycle
+  its frame constant, of 0 to 64 bytes, and its frame model, what an
+  abstract frame counts (language §10.4). The host C target declares 8 MiB
+  for a program, 8 MiB for a worker, a frame constant of 64 bytes, and
+  language §10.4's model. SPIR-V
+  declares no budget: its backend requires a program without a recursive cycle
   (language §7.8), so `Check::stack` cannot arise there. A worker's budget
   binds compiled code alone, threads being outside `honki` (below).
 * **`honkic`**, a tool of its own, translates the library's Honk source,
@@ -63,8 +65,8 @@ changing one or both.
   counter, into Lean state-passing functions (proofs §4.3). The library is
   written in what `honkic` accepts.
 
-Design debt: the host C target's frame constant is not yet declared. How
-the tape reaches a program's own `extern fn` (language §7.10), and how its specified behavior
+Design debt: how the tape reaches a program's own `extern fn` (language
+§7.10), and how its specified behavior
 reacts to it, is not yet designed; a run calling one is outside `honki`
 until it is. Whether implementations
 may choose among several permitted float results, as SPIR-V allows, with

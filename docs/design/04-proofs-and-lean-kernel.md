@@ -30,12 +30,16 @@ before code emission):
     at entry), `invariant P` on loops (language §6.4), and `decreases D` on
     loops and recursion (language §6.4, §7.8).
   * In `verified(...) fn`, contracts and `assert`s are static proof
-    obligations. In every function a call's `requires` is an obligation at
-    the call, and outside `verified(...)` it, an `assert`, a loop
-    `invariant`, and a `decreases` (language §6.4, §7.8) each need evidence
-    where written: a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4).
-    None is checked at run time otherwise, and one without evidence is a
-    compile error. In unverified functions, a decidable `ensures` runs via
+    obligations. In every function a call's `requires` (at the call), an
+    `assert`, a loop `invariant`, and a `decreases` (language §6.4, §7.8)
+    are obligations, each taking its evidence where written from one list:
+    a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4). One with no
+    `by` demands a proof the compiler finds (§4.2), tier `proven`; where
+    it finds none, it is a compile error, and the author adds a `by`, such
+    as `by { runtime_check(); }`. None is checked at run time otherwise.
+    Under `--admit`, and so in `honk0` (stages §6.1, §6.2), one with no
+    `by` is assumed, as a proof is.
+    In unverified functions, a decidable `ensures` runs via
     `Check::contract`, while an undecidable one is closed by proof, `fuzz`,
     or `sorry`.
 * **Partial types, `spec` fields, and type `invariant`s**:
@@ -56,20 +60,19 @@ before code emission):
   * `assert P;`, `assert P by { ... };`, and
     `calc { a == b by { ... }; <= c by { ... }; }`. `assert` is only a
     statement (language §14.1); a run-time assertion is
-    `assert P by { runtime_check(); };`. Flow typing narrows after an
-    `assert` as after `if P` (language §3.8), whatever its evidence.
-    Execution continues past it only where `P` holds when its evidence is
-    `runtime_check()` or `proven`, or when it narrows: a narrowing never
-    removes a check, so one behind `sorry`, `fuzz`, or `--admit` keeps a
-    run-time check of `P`, performing `Check::contract` when false.
-    Otherwise a `sorry` or `fuzz` assert is assumed.
+    `assert P by { runtime_check(); };`. `assert o` for an optional `o`
+    means `assert o != null` (language §3.8). Flow typing narrows after an
+    `assert` as after `if P` (language §3.8), whatever its evidence; the
+    narrowing adds no check. One assumed (by `sorry`, `fuzz`, or `--admit`)
+    is a proof hole: compiled code owes nothing past it where `P` is false
+    (targets §5.3).
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
     obligation by property testing; `sorry("prose reason")` assumes
     an obligation and records it in the build output.
   * `runtime_check()` in `by { ... }` discharges a decidable obligation by
     evaluating it at run time where it arises, a false one performing
-    `Check::contract` there (language §9.3); one that quantifies over an
-    unbounded domain (`forall s: u8[], ...`) is a compile error.
+    `Check::contract` there (language §9.3); one with a quantifier
+    (`forall` or `exists`, bounded or not) is a compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value,
     and lifetime, and discharges `e`'s static obligations with `{ ... }`.
@@ -98,9 +101,10 @@ before code emission):
     `runtime_check()`, and `sorry`),
     written on a declaration or at file top (`verified(proven);`).
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
-    after language §10.5's discharges and proofs, and every callee is `verified(checkfree)` (a function or a
-    capability member, effects §3.1), a builtin, or
-    `extern fn`. Arithmetic and `Check::contract` checks may remain.
+    after language §10.5's discharges and proofs, every callee is
+    `verified(checkfree)` (a function or a capability member, effects
+    §3.1), a builtin, or `extern fn`, and no discharge is
+    `runtime_check()`. Arithmetic checks may remain.
   * `abortfree`: no run of the function in `honki` ends in an unhandled
     `Check` or an `Abort` (targets §5.2).
   * `total`: empty row, `abortfree`, and termination (targets §5.2).

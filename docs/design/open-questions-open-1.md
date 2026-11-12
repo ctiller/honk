@@ -69,5 +69,5 @@ Each was answered with its ★ pick. The specification does not yet say these; w
 - **F27 (from honk0, QN2).** Proof and declaration words as identifiers
   (`enum F { invariant, b }` is accepted today): `invariant`, `tracked`,
   `spec`, `proof`, `verified`, `pub`, `atomic`, `discharge`, `requires`,
-  `ensures`, `decreases`, `assert`, `calc`, `reveal`, `hide`, and the like are
+  `ensures`, `decreases`, `calc`, `reveal`, `hide`, and the like are
   (a) contextual, added to §14.1's list; (b) reserved. ★a
