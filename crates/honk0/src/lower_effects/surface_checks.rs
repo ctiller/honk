@@ -37,6 +37,7 @@ pub fn check_surface(ast: &mut Ast) -> bool {
         || super::completeness::check_completeness(ast)
         || program_params(ast)
         || member_shrinks(ast)
+        || handler_lends(ast)
         || become_rules(ast)
         || constants(ast)
         || pool_members(ast)
@@ -267,6 +268,46 @@ fn member_shrinks(ast: &mut Ast) -> bool {
         }
     }
     false
+}
+
+/// An `excl` lend to a handler parameter not declared `excl` (language
+/// §9.6, Lending), as for a function's parameter.
+fn handler_lends(ast: &mut Ast) -> bool {
+    let mut found = None;
+    for n in &ast.nodes {
+        let NodeKind::WithExpr {
+            handler_name,
+            handler_args,
+            is_inline: false,
+            ..
+        } = &n.kind
+        else {
+            continue;
+        };
+        let Some(h) = super::named_handler(ast, handler_name) else {
+            continue;
+        };
+        for (&a, p) in handler_args.iter().zip(&ast.handlers[h].params) {
+            let excl_param = p.ty.is_some_and(|t| {
+                ast.types[t].excl && matches!(ast.types[t].kind, TypeKind::Ref { .. })
+            });
+            if let (Some(at), false) = (ast.nodes[a].excl_at, excl_param) {
+                let what = match &ast.nodes[a].kind {
+                    NodeKind::Ident { name, .. } => name.clone(),
+                    _ => "the argument".to_string(),
+                };
+                found.get_or_insert((at, what));
+            }
+        }
+    }
+    let Some((at, what)) = found else {
+        return false;
+    };
+    report(
+        ast,
+        at,
+        format!("excl lend of {what} to a destination without excl (§9.6)"),
+    )
 }
 
 /// `become` (language §7.12): not inside a `with` region of its own

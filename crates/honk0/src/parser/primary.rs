@@ -189,6 +189,31 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let id = self.ast.new_node(NodeKind::Ident { name, ns }, line);
                 self.ast.finish(id, self.prev_loc())
             }
+            // A scalar type's name is an identifier (language §2) and an
+            // operand like any other (`i64.max`, §6.2).
+            TType::TBool
+            | TType::TVarint
+            | TType::TI8
+            | TType::TI16
+            | TType::TI32
+            | TType::TI64
+            | TType::TU8
+            | TType::TU16
+            | TType::TU32
+            | TType::TU64
+            | TType::TF32
+            | TType::TF64 => {
+                let name = self.lex.token.name().to_string();
+                self.advance();
+                let id = self.ast.new_node(
+                    NodeKind::Ident {
+                        name,
+                        ns: String::new(),
+                    },
+                    line,
+                );
+                self.ast.finish(id, self.prev_loc())
+            }
             _ => {
                 self.fail(format!("expression expected, found '{}'", self.tok_str()));
                 let id = self.ast.new_node(NodeKind::NullLit, line);

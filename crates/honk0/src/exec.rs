@@ -365,27 +365,22 @@ fn verify_job_output(
             ));
         }
     }
-    if let Some(want_out) = &job.fm.stdout {
-        let want = want_out.trim_end_matches('\n');
-        let got = stdout.trim_end_matches('\n');
-        if got != want {
-            return Err(format!(
-                "{}: stdout mismatch\n--- got:\n{}\n--- want:\n{}",
-                job.label,
-                preview_text(got),
-                preview_text(want)
-            ));
-        }
+    // Compared exactly, trailing newlines included (testing.md).
+    if let Some(want) = &job.fm.stdout
+        && stdout != *want
+    {
+        return Err(format!(
+            "{}: stdout mismatch\n--- got:\n{}\n--- want:\n{}",
+            job.label,
+            preview_text(&stdout),
+            preview_text(want)
+        ));
     }
-    if let Some(wrong_out) = &job.fm.wrong_stdout {
-        let wrong = wrong_out.trim_end_matches('\n');
-        let got = stdout.trim_end_matches('\n');
-        if got == wrong {
-            return Err(format!(
-                "{}: matched negative oracle wrong_stdout",
-                job.label
-            ));
-        }
+    if job.fm.wrong_stdout.as_ref() == Some(&stdout) {
+        return Err(format!(
+            "{}: matched negative oracle wrong_stdout",
+            job.label
+        ));
     }
     Ok(())
 }

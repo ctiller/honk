@@ -8,9 +8,6 @@ Each was answered with its ★ pick. The specification does not yet say these; w
   in its whole block (as a nested function is, §7.5), may be generic, and is
   never namespaced (`struct a::B` locally is an error); (b) visible only after
   its declaration. ★a
-- **F5 (Q12 kinds).** One name for two different kinds of declaration in one
-  scope (a struct and a global, a capability and a struct) is (a) an error,
-  functions overloading only with functions; (b) allowed. ★a
 - **F6 (Q12 locals).** `let x = 1; let x = 2;` in one block: (a) allowed,
   the second shadowing the first, as in Rust; (b) an error. ★a
 - **F7 (Q15 nesting).** A `const for` binder named like an outer `const for`

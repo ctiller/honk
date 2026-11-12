@@ -637,16 +637,9 @@ impl<'a> TypeCheck<'a> {
             else {
                 continue;
             };
-            let mut at = args.get(i).copied().unwrap_or(callnode);
-            // (`&x` and `x[a..b]` name `x`.)
-            while let NodeKind::Unary {
-                op: crate::token::TType::BitAnd,
-                expr: x,
-            }
-            | NodeKind::SliceExpr { obj: x, .. } = self.ast.nodes[at].kind
-            {
-                at = x;
-            }
+            let at = args.get(i).copied().unwrap_or(callnode);
+            // (`&x` and `x[a..b]` name `x`, and a branch the variable.)
+            let at = self.naming(at, r).unwrap_or_else(|| self.named_place(at));
             let name = match &self.ast.nodes[at].kind {
                 NodeKind::Ident { name, .. } => name.clone(),
                 _ if self.ast.vardefs[r].is_temp => "a temporary".to_string(),
@@ -656,6 +649,37 @@ impl<'a> TypeCheck<'a> {
                 at,
                 format!("become cannot pass {name}: it is rooted in this frame"),
             );
+        }
+    }
+
+    /// `at` without the `&` or slicing that names a place in it.
+    fn named_place(&self, mut at: NodeId) -> NodeId {
+        while let NodeKind::Unary {
+            op: crate::token::TType::BitAnd,
+            expr: x,
+        }
+        | NodeKind::SliceExpr { obj: x, .. } = self.ast.nodes[at].kind
+        {
+            at = x;
+        }
+        at
+    }
+
+    /// The place naming variable `r` that `at` or one of its branches gives
+    /// as its value.
+    fn naming(&self, at: NodeId, r: VarDefId) -> Option<NodeId> {
+        let at = self.named_place(at);
+        match &self.ast.nodes[at].kind {
+            NodeKind::IfExpr { then_b, else_b, .. } => {
+                let (t, e) = (*then_b, *else_b);
+                self.naming(t, r)
+                    .or_else(|| e.and_then(|e| self.naming(e, r)))
+            }
+            NodeKind::MatchExpr { arms, .. } => arms
+                .iter()
+                .find_map(|a| a.body.and_then(|b| self.naming(b, r))),
+            NodeKind::Block { tail, .. } => tail.and_then(|t| self.naming(t, r)),
+            _ => (self.ast.nodes[at].vdef == Some(r)).then_some(at),
         }
     }
 }

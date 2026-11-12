@@ -277,6 +277,8 @@ pub struct NamespaceTable {
     pub handler_map: HashMap<String, HandlerId>,
     pub function_map: HashMap<String, Vec<FnId>>,
     pub global_map: HashMap<String, NodeId>,
+    /// Each top-level name's kind of declaration and its file (§11.1).
+    pub decl_kinds: HashMap<String, (&'static str, usize)>,
 }
 
 impl NamespaceTable {

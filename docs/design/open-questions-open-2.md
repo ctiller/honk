@@ -10,12 +10,6 @@ Each was answered with its ★ pick. The specification does not yet say these; w
   the error is at a write through it or at binding it to a writable slot,
   so `let p = &d;` in tests/typing/float_literal_lets.honk stands (honk0 does
   this now); (b) `&k` itself is the error. ★a
-- **F29 (rules, from honk0).** The runner ignores trailing newlines when
-  comparing an ok case's `stdout`, and many cases rely on it (their blocks
-  end with a blank line beyond what `print` writes); testing.md says
-  "exactly" only for tool cases. (a) State in testing.md that an ok case's
-  `stdout` compares with trailing newlines ignored; (b) compare exactly and
-  fix every such case. ★a
 
 ## honk0's NQ1–NQ4
 
