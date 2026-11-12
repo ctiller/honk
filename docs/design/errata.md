@@ -44,7 +44,6 @@ its entry, and its review checks the fix.
 * Targets §5.3: a backend gets one `Fn`, without the definitions it reaches;
   §1 says every transformation works on `Fn`, §5.3 that representations are
   the compiler's own.
-* testing.md "Adequacy": `docs/status/` records no coverage yet.
 
 * Language §7.8 makes a failed `decreases` an error only in `proof` and
   `verified(total)`; proofs §4.1 makes every contract of a `verified(...)`

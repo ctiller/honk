@@ -32,5 +32,6 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   in both compilers. `crates/lean-kernel` contains only the `Level` enum.
 
 [Architecture status](architecture-and-direction.md) records the remaining
-implementation limits. The intended acceptance contract is in
-[testing.md](../rules/testing.md).
+implementation limits, and [coverage status](coverage.md) what the
+acceptance suite reaches of each compiler. The intended acceptance
+contract is in [testing.md](../rules/testing.md).
