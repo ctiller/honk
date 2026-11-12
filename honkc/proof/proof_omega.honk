@@ -11,6 +11,7 @@ import core.core_ast_ints;
 import .proof_state;
 import .proof_fm;
 import .proof_omega_cache;
+import .proof_omega_work;
 
 // Whether two linear expressions are structurally identical.
 fn lin_eq(a_id: i64, b_id: i64) -> bool / { Pr, core::Core } {
@@ -182,72 +183,6 @@ fn lin_mod(a_id: i64, b_id: i64) -> i64 / { Pr, core::Core } {
     return lin_unknown();
 }
 
-// Pushes the normalized inequality `lhs - rhs + extra_c0 <= 0` over lin ids
-// lhs and rhs (dividing by the GCD of its coefficients and tightening `c0`
-// with `ceil_div`) to `ineqs`. Nothing is pushed on overflow.
-fn push_ineq_diff(lhs: i64, rhs: i64, extra_c0: i64, ineqs: Ineq[>..]&, rows: i64[>..]&) / { Pr, core::Core } {
-    if lhs < 0 || rhs < 0 { return; }
-    let a = Pr::lins()[lhs];
-    let b = Pr::lins()[rhs];
-    if !a.known || !b.known { return; }
-    var atoms: i64[>..] = [];
-    var coeffs: i64[>..] = [];
-    let d0, ok = lin_comb_terms(a, b, -1, atoms, coeffs);
-    if !ok { return; }
-    let c0, ov0 = core::add_ov(d0, extra_c0);
-    if ov0 { return; }
-    // Sum the terms by column, in term order, then sort the columns.
-    var cols: i64[>..] = [];
-    var cs: i64[>..] = [];
-    for k in 0..atoms.len {
-        if coeffs[k] == 0 { continue; }
-        let v = atom_col(atoms[k]);
-        if v < 0 { continue; }
-        var j = 0;
-        while j < cols.len && cols[j] != v { j++; }
-        if j == cols.len {
-            cols.push(v);
-            cs.push(coeffs[k]);
-        } else {
-            let nc, ov = core::add_ov(cs[j], coeffs[k]);
-            if ov { return; }
-            cs[j] = nc;
-        }
-    }
-    var sc: i64[>..] = [];
-    var sx: i64[>..] = [];
-    for j in 0..cols.len {
-        if cs[j] == 0 { continue; }
-        var at = sc.len;
-        sc.push(0);
-        sx.push(0);
-        while at > 0 && sc[at - 1] > cols[j] {
-            sc[at] = sc[at - 1];
-            sx[at] = sx[at - 1];
-            at--;
-        }
-        sc[at] = cols[j];
-        sx[at] = cs[j];
-    }
-    push_raw_ineq(c0, sc[..], sx[..], ineqs, rows);
-}
-
-// Adds an atomic relation `lhs op rhs` as linear inequalities `<= 0`.
-fn add_rel_ineqs(op: i64, lhs: i64, rhs: i64, ineqs: Ineq[>..]&, rows: i64[>..]&) / { Pr, core::Core } {
-    if op == REL_LE {
-        push_ineq_diff(lhs, rhs, 0, ineqs, rows);
-    } else if op == REL_LT {
-        push_ineq_diff(lhs, rhs, 1, ineqs, rows);
-    } else if op == REL_GE {
-        push_ineq_diff(rhs, lhs, 0, ineqs, rows);
-    } else if op == REL_GT {
-        push_ineq_diff(rhs, lhs, 1, ineqs, rows);
-    } else if op == REL_EQ {
-        push_ineq_diff(lhs, rhs, 0, ineqs, rows);
-        push_ineq_diff(rhs, lhs, 0, ineqs, rows);
-    }
-}
-
 // A decision's active atoms: its columns, in the order atom_add met them.
 // Each decision starts its own set; one set is in use at a time.
 fn atoms_begin() -> i64[>..] / { Pr } {
@@ -301,35 +236,6 @@ fn collect_prop_atoms(pid: i64, atom_ids: i64[>..]&) / { Pr, core::Core } {
     } else if p.kind == PROP_NOT {
         collect_prop_atoms(p.lhs, atom_ids);
     }
-}
-
-// Appends hypotheses from `pid` (flattening PROP_AND) into `ineqs`.
-// If any hypothesis is `PROP_BOOL(false)` or `!(true)`, returns true (vacuously unsat).
-fn flatten_hyp_to_ineqs(pid: i64, ineqs: Ineq[>..]&, rows: i64[>..]&) -> bool / { Pr, core::Core } {
-    if pid < 0 { return false; }
-    let p = Pr::props()[pid];
-    if p.kind == PROP_BOOL {
-        return !p.bval;
-    }
-    if p.kind == PROP_AND {
-        if flatten_hyp_to_ineqs(p.lhs, ineqs, rows) { return true; }
-        return flatten_hyp_to_ineqs(p.rhs, ineqs, rows);
-    }
-    if p.kind == PROP_NOT {
-        let sub = Pr::props()[p.lhs];
-        if sub.kind == PROP_BOOL { return sub.bval; }
-        if sub.kind == PROP_REL {
-            let neg_op = negate_rel_op(sub.op);
-            if neg_op >= 0 {
-                add_rel_ineqs(neg_op, sub.lhs, sub.rhs, ineqs, rows);
-            }
-        }
-        return false;
-    }
-    if p.kind == PROP_REL {
-        add_rel_ineqs(p.op, p.lhs, p.rhs, ineqs, rows);
-    }
-    return false;
 }
 
 fn negate_rel_op(op: i64) -> i64 {
@@ -407,12 +313,8 @@ fn arithmetic_hyps(hyps: const i64[:], goal: i64) -> core::List / { Pr, core::Co
 
 // Discard an inconsistent arithmetic path before expanding another disjunction.
 fn omega_inconsistent(hyps: const i64[:]) -> bool / { Pr, core::Core } {
-    var atoms = atoms_begin();
-    collect_props_atoms(hyps, atoms);
-    var ineqs: Ineq[>..] = [];
-    var rows: i64[>..] = [];
-    if flatten_props(hyps, ineqs, rows) { return true; }
-    return fm_unsat_memo(atoms.len, ineqs[..], rows);
+    if w_load(hyps) { return true; }
+    return w_fm_unsat();
 }
 
 // Whether omega_node would split hyps: the first conjunction, disjunction
@@ -436,18 +338,11 @@ fn splits(hyps: const i64[:]) -> bool / { Pr } {
 // goal's columns follow the hyps', so both checks share the hyps' rows.
 fn rel_leaf(hyps: const i64[:], goal_pid: i64, check: bool) -> bool / { Pr, core::Core } {
     let g = Pr::props()[goal_pid];
-    var atom_ids = atoms_begin();
-    collect_props_atoms(hyps, atom_ids);
-    var ineqs: Ineq[>..] = [];
-    var rows: i64[>..] = [];
-    if flatten_props(hyps, ineqs, rows) { return true; }
-    if check && fm_unsat_memo(atom_ids.len, ineqs[..], rows) { return true; }
+    if w_load(hyps) { return true; }
+    if check && w_fm_unsat() { return true; }
     if !Pr::lins()[g.lhs].known || !Pr::lins()[g.rhs].known { return false; }
-    collect_props_atoms([goal_pid][..], atom_ids);
-    instantiate_div_axioms(atom_ids);
-    let neg_op = negate_rel_op(g.op);
-    add_rel_ineqs(neg_op, g.lhs, g.rhs, ineqs, rows);
-    return fm_unsat_memo(atom_ids.len, ineqs[..], rows);
+    w_add_goal(goal_pid);
+    return w_fm_unsat();
 }
 
 // Resolve goals that hold from their linear terms alone before splitting
@@ -608,4 +503,5 @@ fn omega_node(hyps: const i64[:], goal_pid: i64, fuel: i64&, consistent: bool) -
     }
     return false;
 }
+
 
