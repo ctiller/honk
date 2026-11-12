@@ -31,14 +31,6 @@ its entry, and its review checks the fix.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
-* `honki` records `decreases` only under `verified(total)` or in a proof,
-  against language §6.4, §7.8 and targets §5.2.
-* `honki` rejects positional struct literals (language §4.2), and types a
-  variant literal as its enum (§3.5); `growshrink_store_parameter` and
-  `variant_literal_slice_return` pass in `honki` only through these.
-* `honki/run/call.honk`'s header says an unverified callee's false
-  `requires` performs `Check::contract`; the run ends with requires
-  violated (targets §5.2).
 * Baselines: `honki.txt` lists `nested_array_{clear,scope}_reject` as
   incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
   passes outside `lag`.
@@ -50,12 +42,9 @@ its entry, and its review checks the fix.
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* `honki` checks a function's `decreases` only under `verified(total)` and in
-  proofs, even with `runtime_check()` evidence (language §7.8).
 * `honki/driver/suite.honk` still passes a proof-phase case on a static
   evidence rejection without a witness (testing.md); no case reaches it.
-* `honki/run/state.honk` says requires violated is for verified callees; and
-  `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
+* `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
 
 * `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives
   the same exit and stdout, so the else arm's shared check is unevidenced.
