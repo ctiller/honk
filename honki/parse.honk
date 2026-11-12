@@ -1,0 +1,476 @@
+// honki's parser for the scalar subset (language §14, §14.1). Anything
+// outside the subset sets `a.bad` and stops the parse.
+namespace syn;
+import .lex;
+import .ast;
+
+struct P { i: i64 }
+
+fn tok(a: Ast&, p: P&) -> Tok { return a.toks[p.i]; }
+fn text(a: Ast&, src: const u8[:], p: P&) -> const u8[:] { let t = a.toks[p.i]; return src[t.pos..t.end]; }
+fn is(a: Ast&, src: const u8[:], p: P&, s: const u8[:]) -> bool {
+    let t = a.toks[p.i];
+    return (t.k == K_OP || t.k == K_ID) && src[t.pos..t.end] == s;
+}
+fn next_is(a: Ast&, src: const u8[:], p: P&, s: const u8[:]) -> bool {
+    if a.toks[p.i].k == K_EOF { return false; }
+    let t = a.toks[p.i + 1];
+    return (t.k == K_OP || t.k == K_ID) && src[t.pos..t.end] == s;
+}
+fn adv(a: Ast&, p: P&) { if a.toks[p.i].k != K_EOF { p.i++; } }
+fn ok(a: Ast&) -> bool { return a.bad.len == 0; }
+
+fn fail(a: Ast&, p: P&, what: const u8[:]) {
+    if a.bad.len > 0 { return; }
+    let t = a.toks[p.i];
+    a.bad.append(what);
+    a.bad_line = t.line;
+}
+
+fn expect(a: Ast&, src: const u8[:], p: P&, s: const u8[:]) {
+    if is(a, src, p, s) { adv(a, p); return; }
+    var m: u8[>..] = [];
+    format(m, f"expected `{s}`, found `{text(a, src, p)}`");
+    fail(a, p, m);
+}
+
+fn ident(a: Ast&, src: const u8[:], p: P&) -> Span {
+    let t = tok(a, p);
+    if t.k != K_ID || t.end > src.len { fail(a, p, "expected a name"); return Span { pos: 0, end: 0 }; }
+    adv(a, p);
+    return Span { pos: t.pos, end: t.end };
+}
+
+// Skips a balanced group opening at the current token.
+fn skip_group(a: Ast&, src: const u8[:], p: P&) {
+    var depth = 0;
+    while ok(a) && tok(a, p).k != K_EOF {
+        let s = text(a, src, p);
+        if s == "{" || s == "(" || s == "[" { depth++; }
+        if s == "}" || s == ")" || s == "]" { depth--; }
+        adv(a, p);
+        if depth == 0 { return; }
+    }
+}
+
+// A type: a scalar, optionally refined (`T where P`, `(T where P)`), or an
+// alias of one. Other types are T_OTHER when `loose`, else outside the subset.
+fn parse_type(a: Ast&, src: const u8[:], p: P&, loose: bool) -> Ty {
+    if is(a, src, p, "(") {
+        adv(a, p);
+        if is(a, src, p, ")") { adv(a, p); return Ty { base: T_UNIT, pred: -1 }; }
+        let t = parse_type(a, src, p, loose);
+        expect(a, src, p, ")");
+        return t;
+    }
+    var base = T_NONE;
+    if tok(a, p).k == K_ID {
+        base = scalar_named(text(a, src, p));
+        if base == T_NONE {
+            let name = text(a, src, p);
+            for al in a.aliases {
+                if src[al.name.pos..al.name.end] == name {
+                    adv(a, p);
+                    return al.ty;
+                }
+            }
+        }
+    }
+    if base == T_NONE {
+        if !loose { fail(a, p, "a type outside the scalar subset"); return Ty { base: T_OTHER, pred: -1 }; }
+        // Skip to the `,` or `)` that ends a parameter.
+        var depth = 0;
+        while ok(a) && tok(a, p).k != K_EOF {
+            let s = text(a, src, p);
+            if depth == 0 && (s == "," || s == ")") { break; }
+            if s == "(" || s == "[" { depth++; }
+            if s == ")" || s == "]" { depth--; }
+            adv(a, p);
+        }
+        return Ty { base: T_OTHER, pred: -1 };
+    }
+    adv(a, p);
+    if is(a, src, p, "where") {
+        adv(a, p);
+        let pred = parse_expr(a, src, p);
+        return Ty { base: base, pred: pred };
+    }
+    return Ty { base: base, pred: -1 };
+}
+
+// --- expressions ----------------------------------------------------------
+
+fn binop(s: const u8[:], level: i64) -> i64 {
+    if level == 0 { return if s == "||" { O_LOR } else { 0 }; }
+    if level == 1 { return if s == "&&" { O_LAND } else { 0 }; }
+    if level == 2 {
+        if s == "==" { return O_EQ; }
+        if s == "!=" { return O_NE; }
+        if s == "<" { return O_LT; }
+        if s == "<=" { return O_LE; }
+        if s == ">" { return O_GT; }
+        if s == ">=" { return O_GE; }
+        return 0;
+    }
+    if level == 3 { return if s == "|" { O_OR } else { 0 }; }
+    if level == 4 { return if s == "^" { O_XOR } else { 0 }; }
+    if level == 5 { return if s == "&" { O_AND } else { 0 }; }
+    if level == 6 { return if s == "<<" { O_SHL } else if s == ">>" { O_SHR } else { 0 }; }
+    if level == 7 { return if s == "+" { O_ADD } else if s == "-" { O_SUB } else { 0 }; }
+    if level == 8 { return if s == "*" { O_MUL } else if s == "/" { O_DIV } else if s == "%" { O_MOD } else { 0 }; }
+    return 0;
+}
+
+fn parse_expr(a: Ast&, src: const u8[:], p: P&) -> i64 { return parse_level(a, src, p, 0); }
+
+fn parse_level(a: Ast&, src: const u8[:], p: P&, level: i64) -> i64 {
+    if level > 8 { return parse_cast(a, src, p); }
+    var l = parse_level(a, src, p, level + 1);
+    while ok(a) && tok(a, p).k == K_OP {
+        let op = binop(text(a, src, p), level);
+        if op == 0 { break; }
+        let t = tok(a, p);
+        adv(a, p);
+        let r = parse_level(a, src, p, level + 1);
+        l = node(a, E.Binary { op: op, l: l, r: r }, t.line, t.col);
+        if level == 2 { break; }
+    }
+    return l;
+}
+
+fn parse_cast(a: Ast&, src: const u8[:], p: P&) -> i64 {
+    var e = parse_unary(a, src, p);
+    while ok(a) && is(a, src, p, "as") {
+        let t = tok(a, p);
+        adv(a, p);
+        var wrap = false;
+        if is(a, src, p, "!") { wrap = true; adv(a, p); }
+        let ty = parse_type(a, src, p, false);
+        e = node(a, E.Cast { e: e, ty: ty, wrap: wrap }, t.line, t.col);
+    }
+    return e;
+}
+
+fn parse_unary(a: Ast&, src: const u8[:], p: P&) -> i64 {
+    let t = tok(a, p);
+    if t.k == K_OP {
+        let s = text(a, src, p);
+        var op = 0;
+        if s == "-" { op = O_NEG; }
+        if s == "!" { op = O_NOT; }
+        if s == "~" { op = O_BNOT; }
+        if op != 0 {
+            adv(a, p);
+            let e = parse_unary(a, src, p);
+            return node(a, E.Unary { op: op, e: e }, t.line, t.col);
+        }
+    }
+    return parse_primary(a, src, p);
+}
+
+// The bytes of a string literal's text (quotes included) into a.bytes.
+fn string_bytes(a: Ast&, s: const u8[:]) -> List {
+    let first = a.bytes.len;
+    var i = 1;
+    while i < s.len - 1 {
+        let c = s[i];
+        if c == '\\' && i + 1 < s.len - 1 {
+            let e = unescape(s[i + 1]);
+            if e >= 0 { a.bytes.push(e as! u8); i += 2; continue; }
+            if s[i + 1] == 'x' && i + 3 < s.len {
+                a.bytes.push((hex_digit(s[i + 2]) * 16 + hex_digit(s[i + 3])) as! u8);
+                i += 4;
+                continue;
+            }
+        }
+        a.bytes.push(c);
+        i++;
+    }
+    return List { first: first, n: a.bytes.len - first };
+}
+
+// An f-string: literal runs and `{expr}` holes, each hole lexed and parsed
+// from its own place in the source.
+fn parse_fstr(a: Ast&, src: const u8[:], t: Tok) -> i64 {
+    let mark = a.scratch.len;
+    var i = t.pos + 2;
+    let stop = t.end - 1;
+    var run = a.bytes.len;   // the literal run being gathered, in a.bytes
+    while i < stop && ok(a) {
+        let c = src[i];
+        if c == '{' && i + 1 < stop && src[i + 1] == '{' { a.bytes.push('{'); i += 2; continue; }
+        if c == '}' && i + 1 < stop && src[i + 1] == '}' { a.bytes.push('}'); i += 2; continue; }
+        if c == '\\' && i + 1 < stop {
+            let e = unescape(src[i + 1]);
+            if e >= 0 { a.bytes.push(e as! u8); i += 2; continue; }
+        }
+        if c == '{' {
+            if a.bytes.len > run {
+                a.scratch.push(node(a, E.Str { bytes: List { first: run, n: a.bytes.len - run } }, t.line, t.col));
+            }
+            var j = i + 1;
+            var depth = 1;
+            while j < stop {
+                if src[j] == '{' { depth++; }
+                if src[j] == '}' { depth--; if depth == 0 { break; } }
+                if src[j] == ':' && depth == 1 { a.bad.append("an f-string format spec"); a.bad_line = t.line; return -1; }
+                j++;
+            }
+            let start = a.toks.len;
+            lex(src, i + 1, j, t.line, t.col + (i + 1 - t.pos), a.toks);
+            var q = P { i: start };
+            let e = parse_expr(a, src, q);
+            if a.toks[q.i].k != K_EOF { fail(a, q, "an f-string hole outside the subset"); }
+            a.scratch.push(e);
+            i = j + 1;
+            run = a.bytes.len;
+            continue;
+        }
+        a.bytes.push(c);
+        i++;
+    }
+    if a.bytes.len > run {
+        a.scratch.push(node(a, E.Str { bytes: List { first: run, n: a.bytes.len - run } }, t.line, t.col));
+    }
+    let parts = close_mark(a, mark);
+    a.scratch.resize(mark);
+    return node(a, E.FStr { parts: parts }, t.line, t.col);
+}
+
+fn parse_primary(a: Ast&, src: const u8[:], p: P&) -> i64 {
+    let t = tok(a, p);
+    if !ok(a) { return -1; }
+    if t.k == K_INT {
+        let v, good, suffix = int_value(src[t.pos..t.end]);
+        var ty = T_NONE;
+        if suffix.len > 0 { ty = scalar_named(suffix); }
+        if !good || (suffix.len > 0 && ty == T_NONE) { fail(a, p, "an integer literal outside the subset"); return -1; }
+        adv(a, p);
+        return node(a, E.Int { v: v, ty: ty }, t.line, t.col);
+    }
+    if t.k == K_CHAR {
+        let s = src[t.pos..t.end];
+        var v: u64 = s[1];
+        if s[1] == '\\' { v = unescape(s[2]) as! u64; }
+        adv(a, p);
+        return node(a, E.Int { v: v, ty: T_U8 }, t.line, t.col);
+    }
+    if t.k == K_STR {
+        adv(a, p);
+        return node(a, E.Str { bytes: string_bytes(a, src[t.pos..t.end]) }, t.line, t.col);
+    }
+    if t.k == K_FSTR { adv(a, p); return parse_fstr(a, src, t); }
+    if t.k == K_ID {
+        let s = text(a, src, p);
+        if s == "true" || s == "false" { adv(a, p); return node(a, E.Bool { v: s == "true" }, t.line, t.col); }
+        if s == "if" { return parse_if(a, src, p); }
+        if s == "loop" || s == "while" || s == "for" || s == "match" || s == "with" { fail(a, p, "a construct outside the subset"); return -1; }
+        let sty = scalar_named(s);
+        if sty != T_NONE && next_is(a, src, p, ".") {
+            adv(a, p);
+            adv(a, p);
+            let m = text(a, src, p);
+            if m != "min" && m != "max" { fail(a, p, "a type member outside the subset"); return -1; }
+            adv(a, p);
+            return node(a, E.TypeConst { ty: sty, max: m == "max" }, t.line, t.col);
+        }
+        let name = ident(a, src, p);
+        if is(a, src, p, "::") || is(a, src, p, ".") || is(a, src, p, "[") || is(a, src, p, "<") && false {
+            fail(a, p, "a path, field or index outside the subset");
+            return -1;
+        }
+        if is(a, src, p, "(") {
+            adv(a, p);
+            let mark = a.scratch.len;
+            while ok(a) && !is(a, src, p, ")") {
+                let arg = parse_expr(a, src, p);
+                a.scratch.push(arg);
+                if is(a, src, p, ",") { adv(a, p); } else { break; }
+            }
+            expect(a, src, p, ")");
+            let args = close_mark(a, mark);
+            a.scratch.resize(mark);
+            return node(a, E.Call { name: name, args: args }, t.line, t.col);
+        }
+        return node(a, E.Name { name: name }, t.line, t.col);
+    }
+    if is(a, src, p, "(") {
+        adv(a, p);
+        let e = parse_expr(a, src, p);
+        expect(a, src, p, ")");
+        return e;
+    }
+    if is(a, src, p, "{") { return parse_block(a, src, p); }
+    var m: u8[>..] = [];
+    format(m, f"an expression outside the subset at `{text(a, src, p)}`");
+    fail(a, p, m);
+    return -1;
+}
+
+fn parse_if(a: Ast&, src: const u8[:], p: P&) -> i64 {
+    let t = tok(a, p);
+    adv(a, p);
+    let c = parse_expr(a, src, p);
+    let th = parse_block(a, src, p);
+    var el = -1;
+    if is(a, src, p, "else") {
+        adv(a, p);
+        el = if is(a, src, p, "if") { parse_if(a, src, p) } else { parse_block(a, src, p) };
+    }
+    return node(a, E.If { c: c, t: th, f: el }, t.line, t.col);
+}
+
+// Skips `by { ... }` after an expression or assert: a proof honki does not
+// run (targets §5.2).
+fn skip_by(a: Ast&, src: const u8[:], p: P&) {
+    if is(a, src, p, "by") && next_is(a, src, p, "{") { adv(a, p); skip_group(a, src, p); }
+}
+
+// --- statements -----------------------------------------------------------
+
+fn block_like(a: Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        If _ => { return true; },
+        Block _ => { return true; },
+        While _ => { return true; },
+        Loop _ => { return true; },
+        For _ => { return true; },
+        Guard _ => { return true; },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn parse_block(a: Ast&, src: const u8[:], p: P&) -> i64 {
+    let t = tok(a, p);
+    expect(a, src, p, "{");
+    let mark = a.scratch.len;
+    var tail = -1;
+    while ok(a) && !is(a, src, p, "}") && tok(a, p).k != K_EOF {
+        let s, is_expr = parse_stmt(a, src, p);
+        if !ok(a) { a.scratch.resize(mark); return -1; }
+        if is_expr && is(a, src, p, "}") { tail = s; break; }
+        if is_expr && is(a, src, p, ";") { adv(a, p); a.scratch.push(s); continue; }
+        if is_expr && !block_like(a, s) { fail(a, p, "expected `;`"); a.scratch.resize(mark); return -1; }
+        a.scratch.push(s);
+    }
+    expect(a, src, p, "}");
+    let stmts = close_mark(a, mark);
+    a.scratch.resize(mark);
+    return node(a, E.Block { stmts: stmts, tail: tail }, t.line, t.col);
+}
+
+fn assign_op(s: const u8[:]) -> i64 {
+    if s == "=" { return 0; }
+    if s == "+=" { return O_ADD; }
+    if s == "-=" { return O_SUB; }
+    if s == "*=" { return O_MUL; }
+    if s == "/=" { return O_DIV; }
+    if s == "%=" { return O_MOD; }
+    if s == "&=" { return O_AND; }
+    if s == "|=" { return O_OR; }
+    if s == "^=" { return O_XOR; }
+    if s == "<<=" { return O_SHL; }
+    if s == ">>=" { return O_SHR; }
+    return -1;
+}
+
+// A statement, and whether it is an expression that may end the block
+// (statements other than expressions consume their own `;`).
+fn parse_stmt(a: Ast&, src: const u8[:], p: P&) -> i64, bool {
+    let t = tok(a, p);
+    let s = text(a, src, p);
+    if t.k == K_ID && (s == "let" || s == "var") {
+        adv(a, p);
+        let name = ident(a, src, p);
+        var ty = Ty { base: T_NONE, pred: -1 };
+        if is(a, src, p, ":") { adv(a, p); ty = parse_type(a, src, p, false); }
+        expect(a, src, p, "=");
+        let init = parse_expr(a, src, p);
+        skip_by(a, src, p);
+        expect(a, src, p, ";");
+        return node(a, E.Let { name: name, is_var: s == "var", ty: ty, init: init }, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "while" {
+        adv(a, p);
+        let c = parse_expr(a, src, p);
+        let body = parse_block(a, src, p);
+        return node(a, E.While { c: c, body: body }, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "loop" {
+        adv(a, p);
+        let body = parse_block(a, src, p);
+        return node(a, E.Loop { body: body }, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "for" {
+        adv(a, p);
+        let name = ident(a, src, p);
+        expect(a, src, p, "in");
+        let lo = parse_expr(a, src, p);
+        expect(a, src, p, "..");
+        let hi = parse_expr(a, src, p);
+        let body = parse_block(a, src, p);
+        return node(a, E.For { name: name, lo: lo, hi: hi, body: body }, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "return" {
+        adv(a, p);
+        var e = -1;
+        if !is(a, src, p, ";") && !is(a, src, p, "}") { e = parse_expr(a, src, p); }
+        if is(a, src, p, "from") { fail(a, p, "`return ... from` outside the subset"); }
+        skip_by(a, src, p);
+        if is(a, src, p, ";") { adv(a, p); }
+        return node(a, E.Return { e: e }, t.line, t.col), false;
+    }
+    if t.k == K_ID && (s == "break" || s == "continue") {
+        adv(a, p);
+        if is(a, src, p, ";") { adv(a, p); } else if !is(a, src, p, "}") { fail(a, p, "a labelled or valued break"); }
+        let e = if s == "break" { E.Break } else { E.Continue };
+        return node(a, e, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "assert" && !next_is(a, src, p, "(") {
+        adv(a, p);
+        let e = parse_expr(a, src, p);
+        skip_by(a, src, p);
+        expect(a, src, p, ";");
+        return node(a, E.Assert { e: e }, t.line, t.col), false;
+    }
+    if t.k == K_ID && (s == "invariant" || s == "decreases") {
+        adv(a, p);
+        let e = parse_expr(a, src, p);
+        expect(a, src, p, ";");
+        let kind = if s == "invariant" { C_INVARIANT } else { C_DECREASES };
+        return node(a, E.Contract { kind: kind, e: e }, t.line, t.col), false;
+    }
+    if t.k == K_ID && s == "guard" {
+        adv(a, p);
+        let c = parse_expr(a, src, p);
+        expect(a, src, p, "else");
+        let els = parse_block(a, src, p);
+        return node(a, E.Guard { c: c, els: els }, t.line, t.col), false;
+    }
+    if t.k == K_ID && (s == "calc" || s == "reveal" || s == "hide" || s == "defer" || s == "fn" || s == "const") {
+        fail(a, p, "a statement outside the subset");
+        return -1, false;
+    }
+    let e = parse_expr(a, src, p);
+    skip_by(a, src, p);
+    if tok(a, p).k == K_OP {
+        let op = assign_op(text(a, src, p));
+        let at = tok(a, p);
+        if op >= 0 {
+            adv(a, p);
+            let rhs = parse_expr(a, src, p);
+            skip_by(a, src, p);
+            expect(a, src, p, ";");
+            return node(a, E.Assign { op: op, lhs: e, rhs: rhs }, at.line, at.col), false;
+        }
+        if text(a, src, p) == "++" || text(a, src, p) == "--" {
+            let inc = text(a, src, p) == "++";
+            adv(a, p);
+            expect(a, src, p, ";");
+            return node(a, E.IncDec { lhs: e, inc: inc }, at.line, at.col), false;
+        }
+    }
+    return e, true;
+}

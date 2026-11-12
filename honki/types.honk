@@ -1,0 +1,341 @@
+// The static half of the scalar subset: names resolve to frame slots and
+// functions, and every expression gets its type (language §6.1's operand
+// unification: a constant adapts to the other operand, an operand widens
+// into the other's type, other mixtures are errors). This is the seed of
+// the reference checker (targets §5.1); a program it does not accept is
+// reported as outside the subset, not rejected.
+namespace syn;
+import .ast;
+
+let B_PRINT: i64 = -2;
+let B_ASSERT: i64 = -3;
+let B_EXIT: i64 = -4;
+let B_ABORT: i64 = -5;
+
+struct Scope { name: Span, slot: i64, ty: i64, is_var: bool }
+
+root struct Tp {
+    ty: i64[>..] = [],      // per node: its type
+    slot: i64[>..] = [],    // per Name/Let/For node: its slot; per Call: its callee
+    nslots: i64[>..] = [],  // per function: its frame size
+    scopes: Scope[>..<] = [],
+    next: i64 = 0,          // the current function's next free slot
+    ret: i64 = 0,           // the current function's result type
+    result_slot: i64 = -1,  // the current function's `result` slot
+    err: u8[>..] = [],
+}
+
+fn bad(tp: Tp&, a: Ast&, n: i64, what: const u8[:]) {
+    if tp.err.len > 0 { return; }
+    var m: u8[>..] = [];
+    format(m, f"{what} at {a.nodes[n].line}:{a.nodes[n].col}");
+    tp.err.append(m);
+}
+
+fn bind(tp: Tp&, name: Span, ty: i64, is_var: bool) -> i64 {
+    let s = tp.next;
+    tp.next++;
+    tp.scopes.push(Scope { name: name, slot: s, ty: ty, is_var: is_var });
+    return s;
+}
+
+// A scope entry whose name starts at -1 is a refinement's `it`.
+fn lookup(tp: Tp&, src: const u8[:], name: Span) -> i64 {
+    let nm = src[name.pos..name.end];
+    var i = tp.scopes.len - 1;
+    while i >= 0 {
+        let s = tp.scopes[i].name;
+        if s.pos < 0 { if nm == "it" { return i; } }
+        else if src[s.pos..s.end] == nm { return i; }
+        i--;
+    }
+    return -1;
+}
+
+// Whether a value of type `from` converts implicitly to `to` (§6.3):
+// same signedness and no narrower, or unsigned into a wider signed type.
+fn widens(from: i64, to: i64) -> bool {
+    if from == to { return true; }
+    if !is_int(from) || !is_int(to) { return false; }
+    if is_signed(from) == is_signed(to) { return width(from) <= width(to); }
+    return !is_signed(from) && width(from) < width(to);
+}
+
+// Whether e is built only of integer literals (it adapts to its context).
+fn flexible(a: Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Int x => { return x.ty == T_NONE; },
+        Unary u => { return u.op != O_NOT && flexible(a, u.e); },
+        Binary b => {
+            if b.op == O_SHL || b.op == O_SHR { return flexible(a, b.l); }
+            if b.op >= O_EQ { return false; }
+            return flexible(a, b.l) && flexible(a, b.r);
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn set(tp: Tp&, e: i64, t: i64) -> i64 { tp.ty[e] = t; return t; }
+
+// The type of e where `want` is expected (T_NONE for no expectation).
+fn check(tp: Tp&, a: Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
+    if e < 0 || tp.err.len > 0 { return T_UNIT; }
+    let n = a.nodes[e];
+    match n.e {
+        Int x => {
+            if x.ty != T_NONE { return set(tp, e, x.ty); }
+            if is_int(want) { return set(tp, e, want); }
+            return set(tp, e, if x.v > 9223372036854775807 { T_U64 } else { T_I64 });
+        },
+        Bool _ => { return set(tp, e, T_BOOL); },
+        Str _ => { return set(tp, e, T_STR); },
+        FStr f => {
+            for i in 0..f.parts.n { check(tp, a, src, at(a, f.parts, i), T_NONE); }
+            return set(tp, e, T_STR);
+        },
+        TypeConst c => { return set(tp, e, c.ty); },
+        Name x => {
+            let k = lookup(tp, src, x.name);
+            if k < 0 {
+                if src[x.name.pos..x.name.end] == "result" && tp.result_slot >= 0 {
+                    tp.slot[e] = tp.result_slot;
+                    return set(tp, e, tp.ret);
+                }
+                bad(tp, a, e, "an unknown name");
+                return T_UNIT;
+            }
+            tp.slot[e] = tp.scopes[k].slot;
+            return set(tp, e, tp.scopes[k].ty);
+        },
+        Unary u => {
+            if u.op == O_NOT {
+                if check(tp, a, src, u.e, T_BOOL) != T_BOOL { bad(tp, a, e, "`!` of a non-bool"); }
+                return set(tp, e, T_BOOL);
+            }
+            // `-(2^63)` is i64.min (§6.2), though 2^63 alone is a u64.
+            match a.nodes[u.e].e {
+                Int x => {
+                    if u.op == O_NEG && x.ty == T_NONE && x.v == 9223372036854775808 {
+                        set(tp, u.e, T_I64);
+                        return set(tp, e, T_I64);
+                    }
+                },
+                _ => {},
+            }
+            let t = check(tp, a, src, u.e, want);
+            if !is_int(t) { bad(tp, a, e, "an integer operator on a non-integer"); }
+            return set(tp, e, t);
+        },
+        Binary b => { return set(tp, e, check_binary(tp, a, src, e, b.op, b.l, b.r, want)); },
+        Cast c => {
+            check(tp, a, src, c.e, T_NONE);
+            if !is_int(c.ty.base) { bad(tp, a, e, "a cast outside the subset"); }
+            if c.ty.pred >= 0 { check_pred(tp, a, src, c.ty); }
+            return set(tp, e, c.ty.base);
+        },
+        Call c => { return set(tp, e, check_call(tp, a, src, e, c.name, c.args)); },
+        If x => {
+            check(tp, a, src, x.c, T_BOOL);
+            let t = check(tp, a, src, x.t, want);
+            if x.f < 0 { return set(tp, e, T_UNIT); }
+            let f = check(tp, a, src, x.f, if t == T_UNIT { want } else { t });
+            if t != f && is_int(t) && is_int(f) {
+                if widens(t, f) { return set(tp, e, f); }
+                if widens(f, t) { return set(tp, e, t); }
+            }
+            return set(tp, e, t);
+        },
+        Block b => {
+            let mark = tp.scopes.len;
+            for i in 0..b.stmts.n { check_stmt(tp, a, src, at(a, b.stmts, i)); }
+            let t = if b.tail >= 0 { check(tp, a, src, b.tail, want) } else { T_UNIT };
+            tp.scopes.resize(mark);
+            return set(tp, e, t);
+        },
+        _ => { check_stmt(tp, a, src, e); return set(tp, e, T_UNIT); },
+    }
+    return T_UNIT;
+}
+
+fn check_binary(tp: Tp&, a: Ast&, src: const u8[:], e: i64, op: i64, l: i64, r: i64, want: i64) -> i64 {
+    if op == O_LAND || op == O_LOR {
+        check(tp, a, src, l, T_BOOL);
+        check(tp, a, src, r, T_BOOL);
+        return T_BOOL;
+    }
+    if op == O_SHL || op == O_SHR {
+        let t = check(tp, a, src, l, if flexible(a, l) { want } else { T_NONE });
+        check(tp, a, src, r, T_NONE);
+        if !is_int(t) { bad(tp, a, e, "a shift of a non-integer"); }
+        return t;
+    }
+    let cmp = op >= O_EQ;
+    let lf = flexible(a, l);
+    let rf = flexible(a, r);
+    var t = T_NONE;
+    if lf && rf {
+        t = if cmp { T_NONE } else { want };
+        let lt = check(tp, a, src, l, t);
+        t = check(tp, a, src, r, lt);
+        if lt != t { t = check(tp, a, src, l, t); }
+    } else if lf {
+        t = check(tp, a, src, r, T_NONE);
+        check(tp, a, src, l, t);
+    } else if rf {
+        t = check(tp, a, src, l, T_NONE);
+        check(tp, a, src, r, t);
+    } else {
+        let lt = check(tp, a, src, l, T_NONE);
+        let rt = check(tp, a, src, r, T_NONE);
+        if widens(lt, rt) { t = rt; }
+        else if widens(rt, lt) { t = lt; }
+        else { bad(tp, a, e, "operands that do not unify"); }
+    }
+    // The operands' common type, for the evaluator to convert them to.
+    tp.slot[e] = t;
+    if cmp { return T_BOOL; }
+    if t == T_BOOL && op != O_AND && op != O_OR && op != O_XOR { bad(tp, a, e, "arithmetic on bool"); }
+    return t;
+}
+
+fn check_pred(tp: Tp&, a: Ast&, src: const u8[:], ty: Ty) {
+    // A refinement's predicate is checked over `it` alone, in a frame of
+    // its own (slot 0).
+    let saved_next = tp.next;
+    let mark = tp.scopes.len;
+    tp.next = 0;
+    bind(tp, Span { pos: -1, end: -1 }, ty.base, false);
+    check(tp, a, src, ty.pred, T_BOOL);
+    tp.scopes.resize(mark);
+    tp.next = saved_next;
+}
+
+fn find_fn(a: Ast&, src: const u8[:], name: Span) -> i64 {
+    for i in 0..a.fns.len {
+        let f = a.fns[i];
+        if f.kind != F_PROGRAM && src[f.name.pos..f.name.end] == src[name.pos..name.end] { return i; }
+    }
+    return -1;
+}
+
+fn check_call(tp: Tp&, a: Ast&, src: const u8[:], e: i64, name: Span, args: List) -> i64 {
+    let s = src[name.pos..name.end];
+    if s == "print" || s == "assert" || s == "exit" || s == "abort" {
+        if args.n != 1 { bad(tp, a, e, "a builtin call outside the subset"); return T_UNIT; }
+        let want = if s == "assert" { T_BOOL } else if s == "exit" { T_I64 } else { T_NONE };
+        let t = check(tp, a, src, at(a, args, 0), want);
+        if s == "abort" && t != T_STR { bad(tp, a, e, "abort of a non-literal message"); }
+        tp.slot[e] = if s == "print" { B_PRINT } else if s == "assert" { B_ASSERT } else if s == "exit" { B_EXIT } else { B_ABORT };
+        return T_UNIT;
+    }
+    let f = find_fn(a, src, name);
+    if f < 0 { bad(tp, a, e, "a call outside the subset"); return T_UNIT; }
+    let fd = a.fns[f];
+    if fd.params.n != args.n { bad(tp, a, e, "a call with the wrong arity"); return T_UNIT; }
+    for i in 0..args.n {
+        let pt = a.params[at(a, fd.params, i)].ty.base;
+        let t = check(tp, a, src, at(a, args, i), pt);
+        if !widens(t, pt) { bad(tp, a, e, "an argument of the wrong type"); }
+    }
+    tp.slot[e] = f;
+    return fd.ret.base;
+}
+
+fn lvalue(tp: Tp&, a: Ast&, src: const u8[:], e: i64) -> i64 {
+    match a.nodes[e].e {
+        Name x => {
+            let k = lookup(tp, src, x.name);
+            if k < 0 { bad(tp, a, e, "an unknown name"); return T_UNIT; }
+            if !tp.scopes[k].is_var { bad(tp, a, e, "an assignment to a let"); }
+            tp.slot[e] = tp.scopes[k].slot;
+            return set(tp, e, tp.scopes[k].ty);
+        },
+        _ => { bad(tp, a, e, "an assignment outside the subset"); return T_UNIT; },
+    }
+    return T_UNIT;
+}
+
+fn check_stmt(tp: Tp&, a: Ast&, src: const u8[:], e: i64) {
+    if e < 0 || tp.err.len > 0 { return; }
+    match a.nodes[e].e {
+        Let l => {
+            let want = l.ty.base;
+            let t = check(tp, a, src, l.init, want);
+            if want != T_NONE && !widens(t, want) { bad(tp, a, e, "an initializer of the wrong type"); }
+            if l.ty.pred >= 0 { check_pred(tp, a, src, l.ty); }
+            tp.slot[e] = bind(tp, l.name, if want != T_NONE { want } else { t }, l.is_var);
+        },
+        Assign x => {
+            let t = lvalue(tp, a, src, x.lhs);
+            let r = check(tp, a, src, x.rhs, if x.op == O_SHL || x.op == O_SHR { T_NONE } else { t });
+            if x.op == 0 && !widens(r, t) { bad(tp, a, e, "an assignment of the wrong type"); }
+        },
+        IncDec x => { lvalue(tp, a, src, x.lhs); },
+        While w => {
+            check(tp, a, src, w.c, T_BOOL);
+            check(tp, a, src, w.body, T_NONE);
+        },
+        Loop l => { check(tp, a, src, l.body, T_NONE); },
+        For f => {
+            let lt = check(tp, a, src, f.lo, T_NONE);
+            let ht = check(tp, a, src, f.hi, lt);
+            let t = if flexible(a, f.lo) { ht } else { lt };
+            if flexible(a, f.lo) { check(tp, a, src, f.lo, t); }
+            let mark = tp.scopes.len;
+            tp.slot[e] = bind(tp, f.name, t, false);
+            tp.ty[e] = t;
+            check(tp, a, src, f.body, T_NONE);
+            tp.scopes.resize(mark);
+        },
+        Return r => {
+            if r.e >= 0 {
+                let t = check(tp, a, src, r.e, tp.ret);
+                if !widens(t, tp.ret) { bad(tp, a, e, "a return of the wrong type"); }
+            }
+        },
+        Assert x => { check(tp, a, src, x.e, T_BOOL); },
+        Contract c => { check(tp, a, src, c.e, if c.kind == C_INVARIANT { T_BOOL } else { T_I64 }); },
+        Guard g => {
+            check(tp, a, src, g.c, T_BOOL);
+            check(tp, a, src, g.els, T_NONE);
+        },
+        Break => {},
+        Continue => {},
+        _ => { check(tp, a, src, e, T_NONE); },
+    }
+}
+
+// Checks every function; false with tp.err set if the program is outside
+// the subset.
+fn check_program(tp: Tp&, a: Ast&, src: const u8[:]) -> bool {
+    for i in 0..a.nodes.len { tp.ty.push(T_UNIT); tp.slot.push(-1); }
+    let mark = tp.scopes.len;
+    for fi in 0..a.fns.len {
+        let f = a.fns[fi];
+        tp.scopes.resize(mark);
+        tp.next = 0;
+        tp.ret = if f.kind == F_PROOF { T_BOOL } else { f.ret.base };
+        tp.result_slot = -1;
+        for i in 0..f.params.n {
+            let prm = a.params[at(a, f.params, i)];
+            if prm.ty.base == T_OTHER && f.kind != F_PROGRAM { bad(tp, a, f.body, "a parameter outside the subset"); }
+            if prm.ty.pred >= 0 { check_pred(tp, a, src, prm.ty); }
+            bind(tp, prm.name, prm.ty.base, true);
+        }
+        tp.result_slot = tp.next;
+        tp.next++;
+        for i in 0..f.contracts.n {
+            let c = a.contracts[at(a, f.contracts, i)];
+            check(tp, a, src, c.e, if c.kind == C_DECREASES { T_I64 } else { T_BOOL });
+        }
+        if f.ret.pred >= 0 { check_pred(tp, a, src, f.ret); }
+        if f.body >= 0 {
+            let t = check(tp, a, src, f.body, tp.ret);
+            if f.kind == F_PROOF && t != T_BOOL { bad(tp, a, f.body, "a proof whose claim is not a bool"); }
+        }
+        tp.nslots.push(tp.next);
+        if tp.err.len > 0 { return false; }
+    }
+    return true;
+}

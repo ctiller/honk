@@ -1,0 +1,288 @@
+// honki's big-step evaluator for the scalar subset (targets §5.1, §5.2).
+// A run ends in one outcome and carries its output trace; as it runs it
+// records obligations (asserts, callee requires and parameter refinements
+// at the call, ensures, loop invariants and measures, refinements) and
+// judges no proof. Fuel bounds every run.
+namespace run;
+import .ast;
+import .types;
+import .value;
+
+let OUT_NORMAL: i64 = 0;
+let OUT_RETURN: i64 = 1;
+let OUT_BREAK: i64 = 2;
+let OUT_CONTINUE: i64 = 3;
+let OUT_CHECK: i64 = 4;   // code: the check kind
+let OUT_ABORT: i64 = 5;
+let OUT_EXIT: i64 = 6;    // code: the status
+let OUT_STUCK: i64 = 7;
+let OUT_FUEL: i64 = 8;
+
+struct Out { k: i64, v: val::V, code: i64 }
+
+let OB_ASSERT: i64 = 1;
+let OB_REQUIRES: i64 = 2;
+let OB_ENSURES: i64 = 3;
+let OB_INVARIANT: i64 = 4;
+let OB_DECREASES: i64 = 5;
+let OB_REFINEMENT: i64 = 6;
+let OB_PROOF: i64 = 7;
+
+// An obligation recorded at a place; `evaluated` is false when evaluating
+// it did not end normally (it is then recorded as not holding).
+struct Ob { kind: i64, line: i64, col: i64, holds: bool, evaluated: bool }
+
+// One write of the output trace: stream 1 (stdout) or 2 (stderr).
+struct Wr { stream: i64, first: i64, n: i64 }
+
+root struct St {
+    vals: val::V[>..<] = [],
+    base: i64 = 0,
+    fuel: i64 = 0,
+    depth: i64 = 0,
+    stack_budget: i64 = 0,   // the stack parameter: activations allowed
+    cur: i64 = -1,           // the running function
+    measure: u64 = 0,        // its measure at entry, when it has one
+    has_measure: bool = false,
+    trace: Wr[>..] = [],
+    bytes: u8[>..] = [],
+    abort_msg: u8[>..] = [],
+    args: val::V[>..<] = [],  // a call's argument values being gathered (scratch-mark)
+    text: u8[>..<] = [],      // a print's text being gathered (scratch-mark)
+    obs: Ob[>..] = [],
+}
+
+fn normal(v: val::V) -> Out { return Out { k: OUT_NORMAL, v: v, code: 0 }; }
+fn unit_out() -> Out { return normal(val::unit()); }
+// A check's outcome; its value's bits hold the line it failed at.
+fn check_out(k: i64, line: i64) -> Out { return Out { k: OUT_CHECK, v: val::V { t: syn::T_UNIT, b: line as! u64 }, code: k }; }
+fn stuck() -> Out { return Out { k: OUT_STUCK, v: val::unit(), code: 0 }; }
+
+fn write(st: St&, stream: i64, text: const u8[:]) {
+    st.trace.push(Wr { stream: stream, first: st.bytes.len, n: text.len });
+    st.bytes.append(text);
+}
+
+fn record(st: St&, kind: i64, line: i64, col: i64, o: Out) {
+    let done = o.k == OUT_NORMAL;
+    st.obs.push(Ob { kind: kind, line: line, col: col, holds: done && val::truth(o.v), evaluated: done });
+}
+
+fn slot(st: St&, s: i64) -> val::V { return st.vals[st.base + s]; }
+
+// Evaluates a refinement's predicate on v, in a frame of its own.
+fn eval_pred(a: syn::Ast&, tp: syn::Tp&, src: const u8[:], st: St&, pred: i64, v: val::V) -> Out {
+    let saved = st.base;
+    let mark = st.vals.len;
+    st.base = mark;
+    st.vals.push(v);
+    let o = eval(a, tp, src, st, pred);
+    st.vals.resize(mark);
+    st.base = saved;
+    return o;
+}
+
+fn eval(a: syn::Ast&, tp: syn::Tp&, src: const u8[:], st: St&, e: i64) -> Out {
+    if e < 0 { return unit_out(); }
+    st.fuel--;
+    if st.fuel < 0 { return Out { k: OUT_FUEL, v: val::unit(), code: 0 }; }
+    let n = a.nodes[e];
+    let t = tp.ty[e];
+    match n.e {
+        Int x => { return normal(val::V { t: t, b: val::norm(t, x.v) }); },
+        Bool x => { return normal(val::boolean(x.v)); },
+        TypeConst c => { return normal(val::V { t: c.ty, b: if c.max { val::max_of(c.ty) } else { val::min_of(c.ty) } }); },
+        Name _ => { return normal(slot(st, tp.slot[e])); },
+        Unary u => {
+            let o = eval(a, tp, src, st, u.e);
+            if o.k != OUT_NORMAL { return o; }
+            if u.op == syn::O_NOT { return normal(val::boolean(!val::truth(o.v))); }
+            if u.op == syn::O_BNOT { return normal(val::V { t: t, b: val::norm(t, ~o.v.b) }); }
+            // `-(2^63)` written out is i64.min (§6.2).
+            match a.nodes[u.e].e {
+                Int x => { if x.v == val::SIGN && x.ty == syn::T_NONE { return normal(val::V { t: t, b: val::SIGN }); } },
+                _ => {},
+            }
+            let r, c = val::neg(t, val::widen(o.v, t).b);
+            if c != val::CK_NONE { return check_out(c, n.line); }
+            return normal(val::V { t: t, b: r });
+        },
+        Binary b => { return eval_binary(a, tp, src, st, e, b.op, b.l, b.r); },
+        Cast c => {
+            let o = eval(a, tp, src, st, c.e);
+            if o.k != OUT_NORMAL { return o; }
+            let v, k = val::cast(o.v, c.ty.base, c.wrap);
+            if k != val::CK_NONE { return check_out(k, n.line); }
+            if c.ty.pred >= 0 { record(st, OB_REFINEMENT, n.line, n.col, eval_pred(a, tp, src, st, c.ty.pred, v)); }
+            return normal(v);
+        },
+        Call c => { return eval_call(a, tp, src, st, e, c.args); },
+        If x => {
+            let o = eval(a, tp, src, st, x.c);
+            if o.k != OUT_NORMAL { return o; }
+            let r = if val::truth(o.v) { eval(a, tp, src, st, x.t) } else { eval(a, tp, src, st, x.f) };
+            if r.k == OUT_NORMAL && syn::is_int(t) { return normal(val::widen(r.v, t)); }
+            return r;
+        },
+        Block b => {
+            for i in 0..b.stmts.n {
+                let o = eval(a, tp, src, st, syn::at(a, b.stmts, i));
+                if o.k != OUT_NORMAL { return o; }
+            }
+            if b.tail < 0 { return unit_out(); }
+            let r = eval(a, tp, src, st, b.tail);
+            if r.k == OUT_NORMAL && syn::is_int(t) { return normal(val::widen(r.v, t)); }
+            return r;
+        },
+        Let l => {
+            let o = eval(a, tp, src, st, l.init);
+            if o.k != OUT_NORMAL { return o; }
+            let ty = if l.ty.base != syn::T_NONE { l.ty.base } else { o.v.t };
+            let v = if syn::is_int(ty) { val::widen(o.v, ty) } else { o.v };
+            st.vals[st.base + tp.slot[e]] = v;
+            if l.ty.pred >= 0 { record(st, OB_REFINEMENT, n.line, n.col, eval_pred(a, tp, src, st, l.ty.pred, v)); }
+            return unit_out();
+        },
+        Assign x => {
+            // `x op= e` reads x before evaluating e (left to right, §6).
+            let s = tp.slot[x.lhs];
+            let old = slot(st, s);
+            let r = eval(a, tp, src, st, x.rhs);
+            if r.k != OUT_NORMAL { return r; }
+            let lt = tp.ty[x.lhs];
+            var v = r.v;
+            if x.op == 0 {
+                if syn::is_int(lt) { v = val::widen(v, lt); }
+            } else {
+                if x.op == syn::O_SHL { v = val::V { t: lt, b: val::shl(lt, old.b, r.v.b) }; }
+                else if x.op == syn::O_SHR { v = val::V { t: lt, b: val::shr(lt, old.b, r.v.b) }; }
+                else {
+                    let w, c = val::binary(x.op, lt, old.b, val::widen(r.v, lt).b);
+                    if c != val::CK_NONE { return check_out(c, n.line); }
+                    v = w;
+                }
+            }
+            st.vals[st.base + s] = v;
+            return unit_out();
+        },
+        IncDec x => {
+            let s = tp.slot[x.lhs];
+            let old = slot(st, s);
+            let w, c = val::binary(if x.inc { syn::O_ADD } else { syn::O_SUB }, old.t, old.b, 1);
+            if c != val::CK_NONE { return check_out(c, n.line); }
+            st.vals[st.base + s] = w;
+            return unit_out();
+        },
+        While w => { return eval_loop(a, tp, src, st, w.c, w.body, -1, syn::T_I64, 0, 0); },
+        Loop l => { return eval_loop(a, tp, src, st, -1, l.body, -1, syn::T_I64, 0, 0); },
+        For f => {
+            let lo = eval(a, tp, src, st, f.lo);
+            if lo.k != OUT_NORMAL { return lo; }
+            let hi = eval(a, tp, src, st, f.hi);
+            if hi.k != OUT_NORMAL { return hi; }
+            return eval_loop(a, tp, src, st, -1, f.body, tp.slot[e], t, val::widen(lo.v, t).b, val::widen(hi.v, t).b);
+        },
+        Return r => {
+            let o = eval(a, tp, src, st, r.e);
+            if o.k != OUT_NORMAL { return o; }
+            return Out { k: OUT_RETURN, v: o.v, code: 0 };
+        },
+        Break => { return Out { k: OUT_BREAK, v: val::unit(), code: 0 }; },
+        Continue => { return Out { k: OUT_CONTINUE, v: val::unit(), code: 0 }; },
+        Assert x => {
+            record(st, OB_ASSERT, n.line, n.col, eval(a, tp, src, st, x.e));
+            return unit_out();
+        },
+        Contract _ => { return unit_out(); },   // a loop head's, run there
+        Guard g => {
+            let o = eval(a, tp, src, st, g.c);
+            if o.k != OUT_NORMAL { return o; }
+            if val::truth(o.v) { return unit_out(); }
+            let r = eval(a, tp, src, st, g.els);
+            if r.k == OUT_NORMAL { return stuck(); }   // a guard's else must leave
+            return r;
+        },
+        _ => { return stuck(); },
+    }
+    return stuck();
+}
+
+fn eval_binary(a: syn::Ast&, tp: syn::Tp&, src: const u8[:], st: St&, e: i64, op: i64, l: i64, r: i64) -> Out {
+    let lo = eval(a, tp, src, st, l);
+    if lo.k != OUT_NORMAL { return lo; }
+    if op == syn::O_LAND || op == syn::O_LOR {
+        if val::truth(lo.v) == (op == syn::O_LOR) { return lo; }
+        return eval(a, tp, src, st, r);
+    }
+    let ro = eval(a, tp, src, st, r);
+    if ro.k != OUT_NORMAL { return ro; }
+    let t = tp.ty[e];
+    if op == syn::O_SHL { return normal(val::V { t: t, b: val::shl(t, val::widen(lo.v, t).b, ro.v.b) }); }
+    if op == syn::O_SHR { return normal(val::V { t: t, b: val::shr(t, val::widen(lo.v, t).b, ro.v.b) }); }
+    let ct = tp.slot[e];
+    if ct == syn::T_BOOL {
+        if op == syn::O_AND { return normal(val::boolean(lo.v.b & ro.v.b != 0)); }
+        if op == syn::O_OR { return normal(val::boolean(lo.v.b | ro.v.b != 0)); }
+        if op == syn::O_XOR { return normal(val::boolean(lo.v.b != ro.v.b)); }
+    }
+    let v, c = val::binary(op, ct, lo.v.b, ro.v.b);
+    if c != val::CK_NONE { return check_out(c, a.nodes[e].line); }
+    return normal(v);
+}
+
+// The loop head (language §6.4): its invariants hold there, and in a
+// `verified(total)` function its measure is >= 0 there and smaller than at
+// the head its iteration began from.
+fn eval_head(a: syn::Ast&, tp: syn::Tp&, src: const u8[:], st: St&, body: i64, prev: u64, entry: bool) -> u64 {
+    var m = prev;
+    match a.nodes[body].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let s = syn::at(a, b.stmts, i);
+                let n = a.nodes[s];
+                match n.e {
+                    Contract c => {
+                        let o = eval(a, tp, src, st, c.e);
+                        if c.kind == syn::C_INVARIANT { record(st, OB_INVARIANT, n.line, n.col, o); }
+                        else if a.fns[st.cur].total || a.fns[st.cur].kind == syn::F_PROOF {
+                            let ok = o.k == OUT_NORMAL;
+                            let nonneg = ok && !val::less(o.v.t, o.v.b, 0);
+                            let below = ok && (entry || val::less(o.v.t, o.v.b, prev));
+                            st.obs.push(Ob { kind: OB_DECREASES, line: n.line, col: n.col, holds: nonneg && below, evaluated: ok });
+                            if ok { m = o.v.b; }
+                        }
+                    },
+                    _ => { return m; },
+                }
+            }
+        },
+        _ => {},
+    }
+    return m;
+}
+
+// while (cond >= 0), loop, or a range for (var_ >= 0, of type vt, over [lo, hi)).
+fn eval_loop(a: syn::Ast&, tp: syn::Tp&, src: const u8[:], st: St&, cond: i64, body: i64, var_: i64, vt: i64, lo: u64, hi: u64) -> Out {
+    var i = lo;
+    var entry = true;
+    var m: u64 = 0;
+    loop {
+        st.fuel--;
+        if st.fuel < 0 { return Out { k: OUT_FUEL, v: val::unit(), code: 0 }; }
+        if var_ >= 0 { st.vals[st.base + var_] = val::V { t: vt, b: i }; }
+        m = eval_head(a, tp, src, st, body, m, entry);
+        entry = false;
+        if var_ >= 0 && !val::less(vt, i, hi) { return unit_out(); }
+        if cond >= 0 {
+            let c = eval(a, tp, src, st, cond);
+            if c.k != OUT_NORMAL { return c; }
+            if !val::truth(c.v) { return unit_out(); }
+        }
+        let o = eval(a, tp, src, st, body);
+        if o.k == OUT_BREAK { return unit_out(); }
+        if o.k != OUT_NORMAL && o.k != OUT_CONTINUE { return o; }
+        if var_ >= 0 { i = i + 1; }
+    }
+    return unit_out();
+}
+

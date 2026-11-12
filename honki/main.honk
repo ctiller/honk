@@ -1,0 +1,199 @@
+// honki, the reference interpreter (targets §5.1), for the scalar subset:
+//   honki run <file>                    runs `program main`
+//   honki call <file> <fn> <args...>    runs one call with literal arguments
+//                                       and lists the obligations it records
+// Options: --fuel <n> (default 100000000), --stack <n> activations (default
+// 10000). A run's stdout and stderr traces are written out; its outcome
+// sets the status: main's result or 0, an exit's status, 70 for an
+// unhandled Check or Abort, 3 stuck, 4 out of fuel, 2 outside the subset,
+// 5 for a call whose arguments break its requires or refinements.
+import os;
+import .ast;
+import .decl;
+import .types;
+import .value;
+import .eval;
+import .call;
+
+fn parse_lit(s: const u8[:]) -> val::V, bool {
+    if s == "true" { return val::boolean(true), true; }
+    if s == "false" { return val::boolean(false), true; }
+    var neg = false;
+    var i = 0;
+    if s.len > 0 && s[0] == '-' { neg = true; i = 1; }
+    let v, ok, suffix = syn::int_value(s[i..]);
+    if !ok || suffix.len > 0 { return val::unit(), false; }
+    return val::V { t: syn::T_NONE, b: if neg { 0 - v } else { v } }, true;
+}
+
+fn kind_name(k: i64) -> const u8[:] {
+    if k == run::OB_ASSERT { return "assert"; }
+    if k == run::OB_REQUIRES { return "requires"; }
+    if k == run::OB_ENSURES { return "ensures"; }
+    if k == run::OB_INVARIANT { return "invariant"; }
+    if k == run::OB_DECREASES { return "decreases"; }
+    if k == run::OB_REFINEMENT { return "refinement"; }
+    if k == run::OB_PROOF { return "proof"; }
+    return "?";
+}
+
+fn outcome_name(k: i64) -> const u8[:] {
+    if k == run::OUT_NORMAL { return "normal"; }
+    if k == run::OUT_RETURN { return "return"; }
+    if k == run::OUT_BREAK { return "break"; }
+    if k == run::OUT_CONTINUE { return "continue"; }
+    if k == run::OUT_CHECK { return "check"; }
+    if k == run::OUT_ABORT { return "abort"; }
+    if k == run::OUT_EXIT { return "exit"; }
+    if k == run::OUT_STUCK { return "stuck"; }
+    return "out of fuel";
+}
+
+fn flush(st: run::St&) {
+    for w in st.trace {
+        let text = st.bytes[w.first..w.first + w.n];
+        if w.stream == 1 { Stdio::write_out(text); } else { Stdio::write_err(text); }
+    }
+}
+
+// The process status for a run's outcome, reporting an unhandled one
+// (language §9.3) with the file's name and the failing line.
+fn finish(st: run::St&, o: run::Out, path: const u8[:]) -> i64 {
+    flush(st);
+    if o.k == run::OUT_NORMAL || o.k == run::OUT_RETURN {
+        return if syn::is_int(o.v.t) { o.v.b as! i64 } else { 0 };
+    }
+    if o.k == run::OUT_EXIT { return o.code; }
+    if o.k == run::OUT_CHECK {
+        if o.code == val::CK_STACK { Stdio::write_err("honk runtime error: native call stack overflow\n"); return 70; }
+        var base = 0;
+        for k in 0..path.len { if path[k] == '/' { base = k + 1; } }
+        Stdio::write_err(f"honk runtime error: {val::check_text(o.code)} ({path[base..]}:{o.v.b})\n");
+        return 70;
+    }
+    if o.k == run::OUT_ABORT { Stdio::write_err(f"honk runtime error: {st.abort_msg[..]}\n"); return 70; }
+    Stdio::write_err(f"honki: {outcome_name(o.k)}\n");
+    return if o.k == run::OUT_STUCK { 3 } else { 4 };
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 30) {
+    var fuel: i64 = 100000000;
+    var budget: i64 = 10000;
+    var pos: u8[:][>..] = [];
+    var i = 1;
+    while i < args.len {
+        if args[i] == "--fuel" && i + 1 < args.len {
+            let v, ok = parse_lit(args[i + 1]);
+            fuel = v.b as! i64;
+            i += 2;
+            continue;
+        }
+        if args[i] == "--stack" && i + 1 < args.len {
+            let v, ok = parse_lit(args[i + 1]);
+            budget = v.b as! i64;
+            i += 2;
+            continue;
+        }
+        pos.push(args[i]);
+        i++;
+    }
+    if pos.len < 2 || (pos[0] != "run" && pos[0] != "call") {
+        Stdio::write_err("usage: honki run <file> | honki call <file> <fn> <args...>\n");
+        return 2;
+    }
+    var src: u8[>..] = [];
+    match Fs::read_file(pos[1]) {
+        Ok v => { src.append(v.value); },
+        Err e => { Stdio::write_err(f"{pos[1]}: error: cannot read the file\n"); return 1; },
+    }
+    var a = syn::Ast {};
+    syn::parse_program(a, src);
+    if a.bad.len > 0 { Stdio::write_err(f"honki: outside the subset: {a.bad[..]} (line {a.bad_line})\n"); return 2; }
+    var tp = syn::Tp {};
+    if !syn::check_program(tp, a, src) { Stdio::write_err(f"honki: outside the subset: {tp.err[..]}\n"); return 2; }
+    var st = run::St {};
+    st.fuel = fuel;
+    st.stack_budget = budget;
+    var name: const u8[:] = "main";
+    if pos[0] == "call" {
+        if pos.len < 3 { Stdio::write_err("honki: call needs a function\n"); return 2; }
+        name = pos[2];
+    }
+    var f = -1;
+    for k in 0..a.fns.len {
+        let fd = a.fns[k];
+        let fname = src[fd.name.pos..fd.name.end];
+        if fname == name && (fd.kind == syn::F_PROGRAM) == (pos[0] == "run") { f = k; }
+        if pos[0] == "call" && fname == name { f = k; }
+    }
+    if f < 0 { Stdio::write_err(f"honki: no function {name}\n"); return 2; }
+    let fd = a.fns[f];
+    var vals: val::V[>..] = [];
+    if pos[0] == "run" {
+        for k in 0..fd.params.n { st.args.push(val::unit()); }
+        let o = run::call_fn(a, tp, src, st, f, 0, fd.line, fd.col, true);
+        return finish(st, o, pos[1]);
+    }
+    let program = fd.kind == syn::F_PROGRAM;
+    if pos.len - 3 != fd.params.n && !(program && pos.len == 3) {
+        Stdio::write_err("honki: wrong number of arguments\n");
+        return 2;
+    }
+    for k in 0..fd.params.n {
+        if program { vals.push(val::unit()); continue; }
+        let pt = a.params[syn::at(a, fd.params, k)].ty;
+        let v, ok = parse_lit(pos[3 + k]);
+        if !ok { Stdio::write_err("honki: arguments are integer or bool literals\n"); return 2; }
+        let t = if pt.base == syn::T_BOOL { syn::T_BOOL } else { pt.base };
+        if t != syn::T_BOOL && !val::fits(syn::T_I64, v.b, t) && !(t == syn::T_U64) {
+            Stdio::write_err("honki: an argument out of its parameter's range\n");
+            return 5;
+        }
+        vals.push(val::V { t: t, b: val::norm(t, v.b) });
+    }
+    // The witness's own requires and parameter refinements must hold.
+    var valid = true;
+    let mark = st.vals.len;
+    st.base = mark;
+    for v in vals { st.vals.push(v); }
+    for k in 0..tp.nslots[f] - vals.len { st.vals.push(val::unit()); }
+    for k in 0..fd.params.n {
+        let pt = a.params[syn::at(a, fd.params, k)].ty;
+        if pt.pred >= 0 {
+            let o = run::eval_pred(a, tp, src, st, pt.pred, vals[k]);
+            if o.k != run::OUT_NORMAL || !val::truth(o.v) { valid = false; }
+        }
+    }
+    let save_cur = st.cur;
+    st.cur = f;
+    for k in 0..fd.contracts.n {
+        let c = a.contracts[syn::at(a, fd.contracts, k)];
+        if c.kind != syn::C_REQUIRES { continue; }
+        let o = run::eval(a, tp, src, st, c.e);
+        if o.k != run::OUT_NORMAL || !val::truth(o.v) { valid = false; }
+    }
+    st.cur = save_cur;
+    st.vals.resize(mark);
+    st.base = 0;
+    if !valid { Stdio::write_err("honki: the arguments break the function's requires\n"); return 5; }
+    for v in vals { st.args.push(v); }
+    let o = run::call_fn(a, tp, src, st, f, 0, fd.line, fd.col, false);
+    let status = finish(st, o, pos[1]);
+    // The obligations recorded false (or not evaluable), each place once.
+    var held = 0;
+    for k in 0..st.obs.len {
+        let ob = st.obs[k];
+        if ob.holds { held++; continue; }
+        var seen = false;
+        for j in 0..k {
+            let o2 = st.obs[j];
+            if !o2.holds && o2.kind == ob.kind && o2.line == ob.line && o2.col == ob.col { seen = true; }
+        }
+        if seen { continue; }
+        let holds = if !ob.evaluated { "undefined" } else { "false" };
+        Stdio::write_err(f"obligation {kind_name(ob.kind)} {ob.line}:{ob.col} {holds}\n");
+    }
+    Stdio::write_err(f"obligations held {held}\n");
+    Stdio::write_err(f"outcome {outcome_name(o.k)}\n");
+    return status;
+}
