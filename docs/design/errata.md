@@ -58,8 +58,6 @@ its entry, and its review checks the fix.
   §5.2's table says (`refinement_cast_reject`, 12:13 for 12:15).
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
-* Language §9.3 makes a `Check`'s report text non-contract, yet about 110
-  exit-70 cases pin it in `stderr` (e.g. `tests/codegen/index_type_abort.honk`).
 
 * Language §6.2 and §9.3 make all integer arithmetic width-checked; targets
   §5.1 makes spec and ghost arithmetic mathematical; neither cites the other.
