@@ -74,4 +74,37 @@ impl TypeCheck<'_> {
                 })
         })
     }
+
+    /// Whether unannotated local `vd` borrows a variable that owns its
+    /// storage (`var r .= xs;`, `let r = &xs;`) without `excl`, which grants
+    /// append (or read) only (§9.6).
+    pub(super) fn unmarked_owner_borrow(&self, vd: VarDefId) -> bool {
+        let d = &self.ast.vardefs[vd];
+        self.ast.nodes.iter().any(|n| {
+            let NodeKind::VarDecl {
+                names,
+                ty: None,
+                inits,
+                ..
+            } = &n.kind
+            else {
+                return false;
+            };
+            if !names.contains(&d.name) || n.line != d.line {
+                return false;
+            }
+            let Some(&i) = inits.first() else {
+                return false;
+            };
+            let src = self.lent(i);
+            let owner = self.ast.nodes[src].vdef.is_some_and(|s| {
+                let s = &self.ast.vardefs[s];
+                s.owner_spec == d.owner_spec
+                    && !s.is_param
+                    && s.ty
+                        .is_some_and(|t| !matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
+            });
+            owner && self.ast.nodes[i].excl_at.is_none() && self.ast.nodes[src].excl_at.is_none()
+        })
+    }
 }

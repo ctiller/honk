@@ -121,6 +121,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let (ns, name) = self.parse_decl_name("capability declaration");
         let qname = Ast::qualified_name(&ns, &name);
         if self.lex.token == TType::Assign {
+            self.check_one_kind(&ns, &name, "capability", line);
             self.advance();
             let row = self.parse_row_braces();
             self.expect(TType::Semi);
@@ -154,7 +155,15 @@ impl<'a, 'b> Parser<'a, 'b> {
             let Some(is_effect) = self.member_kind("capability") else {
                 continue;
             };
+            let mname_at = self.loc();
             let mname = self.expect_ident_context("capability member");
+            // Only `fn` members overload one another (language §11.1).
+            if members
+                .iter()
+                .any(|m: &EffectMember| m.name == mname && (m.is_effect || is_effect))
+            {
+                self.fail_at(mname_at, format!("member already declared: {mname}"));
+            }
             let mgenerics = self.parse_generic_params();
             let mparams = self.parse_params();
             let mrets = self.parse_rets();

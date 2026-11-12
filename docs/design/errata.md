@@ -45,6 +45,11 @@ its entry, and its review checks the fix.
 * `honkc/README.md`, `stdlib/README.md` link `ExecFn` and `lower` to §5, not
   §5.3.
 
+* testing.md: ok-case stdout is compared "exactly", yet every runner reads
+  `\r\n` as `\n` first; a case expecting `hi\n` passes on output `hi\r\n`.
+* Tools §7.6: §7.1's `--help`, `-h`, and `-V` are not in the subset's option
+  list, so read strictly `honk0` skips the three `*_help` tool cases it runs.
+
 ## Cases
 
 * `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,

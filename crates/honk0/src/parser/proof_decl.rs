@@ -23,6 +23,7 @@ impl Parser<'_, '_> {
         }
         let first_type = self.ast.types.len();
         let saved = self.current_generics.len();
+        let name_at = self.loc();
         let (ns, name, generics) =
             if self.lex.token == TType::Ident || self.lex.token == TType::ColonColon {
                 let (ns, name) = if nested {
@@ -148,6 +149,10 @@ impl Parser<'_, '_> {
         self.bind_generic_names(first_type, &generics);
 
         let is_by_only = body.is_none() && by_block.is_some() && !name.is_empty();
+        // A `by`-only proof completes the declaration of its name (§4.1).
+        if !nested && !name.is_empty() && !is_by_only {
+            self.check_one_kind(&ns, &name, "proof", name_at);
+        }
         let sf = &mut self.ast.functions[fn_id];
         sf.contracts = contracts;
         sf.is_demand = body.is_some();

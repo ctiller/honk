@@ -448,12 +448,16 @@ impl<'a> TypeCheck<'a> {
                 self.check_self_init(fi.val, ft, selft);
             } else {
                 let saved_slot = std::mem::replace(&mut self.constslot, true);
+                // Only the returned value itself moves (§4.1), never a field
+                // of one being built.
+                let saved_inreturn = std::mem::replace(&mut self.inreturn, false);
                 let mut val_n = inits[k].val;
                 let fv = if inits[k].from_default {
                     self.check_default_init(&mut val_n, ft, selft, sl, &fields[fidx])
                 } else {
                     self.check_value(&mut val_n, Some(ft), false, false, false)
                 };
+                self.inreturn = saved_inreturn;
                 inits[k].val = val_n;
                 if let NodeKind::StructLit {
                     inits: ref mut sl_inits,

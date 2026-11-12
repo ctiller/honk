@@ -103,6 +103,9 @@ impl TypeCheck<'_> {
                     }
                     match self.bound_to_ref_var(vd) {
                         Some(src) if hop < 64 => vd = src,
+                        _ if self.unmarked_owner_borrow(vd) => {
+                            return self.report_shrink(at, name.clone(), verb);
+                        }
                         _ => return,
                     }
                 }
@@ -117,6 +120,10 @@ impl TypeCheck<'_> {
             }
             _ => return,
         };
+        self.report_shrink(at, name, verb);
+    }
+
+    fn report_shrink(&mut self, at: Result<crate::diag::Line, NodeId>, name: String, verb: &str) {
         let msg = if verb == "lending" {
             format!("lending {name} exclusively needs the excl right (§9.6)")
         } else {

@@ -417,7 +417,7 @@ fn programs_run_in_a_fresh_directory() {
     root.write(
         "tests/scratch.honk",
         &format!(
-            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\"\nwrong_stdout: \"leftover\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Fs, Stdio, Foreign }} {{ if Fs::file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ match Fs::write_file(\"left.txt\", \"x\") {{ Ok => print(\"true\"), Err => print(\"false\") }} }} }}\n"
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\nwrong_stdout: \"leftover\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Fs, Stdio, Foreign }} {{ if Fs::file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ match Fs::write_file(\"left.txt\", \"x\") {{ Ok => print(\"true\"), Err => print(\"false\") }} }} }}\n"
         ),
     );
     for flags in [&[][..], &["--native"]] {
@@ -446,7 +446,7 @@ fn resource_dir_survives_a_relative_root() {
     root.write(
         "tests/a/res.honk",
         &format!(
-            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\"\nwrong_stdout: \"false\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Env, Stdio, Foreign }} {{ match Env::resource_dir() {{ Ok => print(\"true\"), Err => print(\"false\") }} }}\n"
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\nwrong_stdout: \"false\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Env, Stdio, Foreign }} {{ match Env::resource_dir() {{ Ok => print(\"true\"), Err => print(\"false\") }} }}\n"
         ),
     );
     let out = Command::new(env!("CARGO_BIN_EXE_honk0"))

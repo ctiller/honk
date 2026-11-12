@@ -149,6 +149,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.parse_decl_name("function declaration")
         };
         let qname = Ast::qualified_name(&ns, &name);
+        if !nested && !(is_program && name == "main" && ns.is_empty() && self.file_idx != 0) {
+            let kind = if is_program { "program" } else { "function" };
+            self.check_one_kind(&ns, &name, kind, name_at);
+        }
 
         let first_type = self.ast.types.len();
         let saved = self.current_generics.len();
