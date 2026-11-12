@@ -45,13 +45,6 @@ its entry, and its review checks the fix.
   incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
   passes outside `lag`.
 
-* Language §6.5: "no type-level name shadows another (§11.1)" says more
-  than §11.1 and §3.2, which forbid only a generic parameter or binder
-  sharing another's name; a generic `T` beside a global `struct T` is valid.
-* Language §7.1, §11.1: the namespace of a built-in type is undefined for
-  method calls, and a global-namespace type's is not looked up first;
-  `tests/syntax/global_function_names.honk` lost its `xs.last()` line.
-
 * `honki` does not track loop or measure instances (targets §5.2), and its
   suite ignores `instance`; any value passes.
 * `honki` records a cast's refinement at the operand, not at `as` as targets
