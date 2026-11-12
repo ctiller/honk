@@ -1,0 +1,335 @@
+// `honki test`: the acceptance suite by interpretation (testing.md). Each ok
+// case must be accepted and its run match `stdout` exactly, `exit` (0 when
+// absent) and every line of `stderr`; each parse or typecheck rejection must
+// be rejected at its `line` and `column` (HQ10a: the message is not
+// contract); a proof rejection is judged only by its `witness` (testing.md):
+// accepted, and the witness's run records the obligation at its line and
+// column false. With --search, a proof case without one is searched for a
+// witness instead (main(), then functions and proofs with scalar parameters
+// on small literals) and a found one is printed, to be added to the case.
+// Tool cases and helpers are skipped.
+// tests/baseline/honki.txt lists the known failures; a listed case that
+// passes, or an unlisted one that fails, fails the run.
+namespace hdrive;
+import os;
+import honki from "..";
+
+struct Fm {
+    expect: i64,           // 0 ok, 1 reject, 2 other
+    phase: i64,            // 0 parse, 1 typecheck, 2 proof
+    line: i64, column: i64, exit: i64,
+    out_first: i64, out_n: i64,   // stdout in Suite.text, out_n -1 when absent
+    err_first: i64, err_n: i64,   // stderr
+    wit_first: i64, wit_n: i64,   // witness, wit_n -1 when absent
+}
+
+root struct Suite {
+    text: u8[>..] = [],
+    names: u8[>..] = [],      // case paths, each followed by NUL
+    baseline: u8[>..] = [],
+    pass: i64 = 0,
+    known: i64 = 0,
+    failed: i64 = 0,
+    fixed: i64 = 0,
+    undefined: i64 = 0,
+    list_failing: bool = false,   // --failing: list every case honki does not pass
+    search: bool = false,         // --search: search proof cases without a witness
+    found_first: i64 = 0,         // the witness the last search found: text[found_first..+found_n]
+    found_n: i64 = 0,
+}
+
+// The frontmatter of src (language §2.1), read with honki's own lexer.
+fn frontmatter(s: Suite&, src: const u8[:]) -> Fm {
+    var f = Fm { expect: 2, phase: -1, line: -1, column: -1, exit: 0, out_first: 0, out_n: -1, err_first: 0, err_n: -1, wit_first: 0, wit_n: -1 };
+    if src.len < 4 || src[..4] != "---\n" { return f; }
+    var end = 4;
+    while end + 4 <= src.len && src[end..end + 4] != "\n---" { end++; }
+    var toks: htok::Tok[>..] = [];
+    hlex::lex(src[..end], 3, &toks);
+    var i = 0;
+    while i + 2 < toks.len {
+        if toks[i].kind == htok::Kind.Ident && toks[i + 1].kind == htok::Kind.Colon {
+            let key = src[toks[i].pos..toks[i].end];
+            let v = toks[i + 2];
+            if v.kind == htok::Kind.StrLit {
+                var val: u8[>..] = [];
+                hlex::str_value(src, v, &val);
+                if key == "expect" { f.expect = if val == "ok" { 0 } else if val == "reject" { 1 } else { 2 }; }
+                if key == "phase" { f.phase = if val == "parse" { 0 } else if val == "typecheck" { 1 } else { 2 }; }
+                if key == "stdout" { f.out_first = s.text.len; f.out_n = val.len; s.text.append(val); }
+                if key == "stderr" { f.err_first = s.text.len; f.err_n = val.len; s.text.append(val); }
+                if key == "witness" { f.wit_first = s.text.len; f.wit_n = val.len; s.text.append(val); }
+            } else if v.kind == htok::Kind.IntLit {
+                let n, ok = hlex::int_value(src, v);
+                if key == "line" { f.line = n as! i64; }
+                if key == "column" { f.column = n as! i64; }
+                if key == "exit" { f.exit = n as! i64; }
+            }
+        }
+        i++;
+    }
+    return f;
+}
+
+// Appends every .honk file under dir to s.names (directories are walked
+// from a work list, honki's driver recursing on no growable local, §7.8).
+fn collect(s: Suite&, top: const u8[:]) / { Fs } {
+    var dirs: u8[>..] = [];
+    dirs.append(top);
+    dirs.push(0);
+    var d = 0;
+    while d < dirs.len {
+        var e = d;
+        while dirs[e] != 0 { e++; }
+        var dir: u8[>..] = [];
+        dir.append(dirs[d..e]);
+        d = e + 1;
+        match Fs::list_dir(dir) {
+            Ok v => {
+                var start = 0;
+                for i in 0..v.value.len {
+                    if v.value[i] == '\n' {
+                        let entry = f"{dir}/{v.value[start..i]}";
+                        if Fs::is_dir(entry) { dirs.append(entry); dirs.push(0); }
+                        else if entry.len > 5 && entry[entry.len - 5..] == ".honk" { s.names.append(entry); s.names.push(0); }
+                        start = i + 1;
+                    }
+                }
+            },
+            Err x => {},
+        }
+    }
+}
+
+fn listed(s: Suite&, path: const u8[:]) -> bool {
+    var start = 0;
+    for i in 0..s.baseline.len {
+        if s.baseline[i] == '\n' {
+            if s.baseline[start..i] == path { return true; }
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+// Whether every non-empty line of want occurs in have.
+fn has_lines(have: const u8[:], want: const u8[:]) -> bool {
+    var start = 0;
+    for i in 0..want.len + 1 {
+        if i == want.len || want[i] == '\n' {
+            let line = want[start..i];
+            start = i + 1;
+            if line.len == 0 { continue; }
+            var found = false;
+            var k = 0;
+            while k + line.len <= have.len { if have[k..k + line.len] == line { found = true; break; } k++; }
+            if !found { return false; }
+        }
+    }
+    return true;
+}
+
+// Whether text equals want, reading `\r\n` as `\n` (testing.md).
+fn same_text(text: const u8[:], want: const u8[:]) -> bool {
+    var t: u8[>..] = [];
+    for i in 0..text.len { if !(text[i] == '\r' && i + 1 < text.len && text[i + 1] == '\n') { t.push(text[i]); } }
+    return t == want;
+}
+
+// The verdict on one case: 0 pass, 1 fail, 2 honki does not define it yet,
+// 3 skipped (not judged by honki); 4 is honki failing internally.
+fn judge(s: Suite&, path: const u8[:], src: const u8[:], f: Fm) -> i64 {
+    if f.expect == 2 { return 3; }
+    var a = hast::Ast {};
+    var g = hchk::Prog {};
+    var msg: u8[>..] = [];
+    let v = honki::load(&a, &g, src, &msg);
+    if v.k == honki::UNDEFINED { return 2; }
+    if f.expect == 1 && f.phase != 2 {
+        if v.k != honki::REJECTED { return 1; }
+        let line, col = hlex::line_col(src, v.pos);
+        return if line == f.line && col == f.column { 0 } else { 1 };
+    }
+    if f.expect == 1 && v.k == honki::REJECTED {
+        // HQ6b: an evidence rule (verified(proven) forbidding sorry, fuzz or
+        // runtime_check; runtime_check on an unbounded quantifier) is a
+        // static rejection though its case still says proof; it passes at
+        // its place until the case's phase changes.
+        let line, col = hlex::line_col(src, v.pos);
+        let evidence = (msg.len >= 25 && msg[..25] == "verified(proven) forbids ") || (msg.len >= 20 && msg[..20] == "runtime_check cannot");
+        return if line == f.line && col == f.column && evidence { 0 } else { 1 };
+    }
+    if v.k == honki::REJECTED { return 1; }
+    if f.expect == 1 {
+        if f.wit_n >= 0 { return if given_witness(&a, &g, src, path, f, s.text[f.wit_first..f.wit_first + f.wit_n]) { 0 } else { 1 }; }
+        if !s.search { return 3; }
+        var found: u8[>..] = [];
+        let ok = witness(&a, &g, src, path, f, &found);
+        s.found_first = s.text.len;
+        s.found_n = found.len;
+        s.text.append(found);
+        return if ok { 0 } else { 1 };
+    }
+    var st = hrun::St {};
+    honki::start(&a, &g, src, &st, 20000000, 10000);
+    let main_fn = honki::find_fn(&a, &g, src, "main");
+    if main_fn < 0 { return 1; }
+    var args: const u8[:][>..] = [path];
+    let o = honki::run_main(&a, &g, src, &st, main_fn, args);
+    var out: u8[>..] = [];
+    hrun::stream(&st, 1, &out);
+    var err: u8[>..] = [];
+    hrun::stream(&st, 2, &err);
+    hrun::report(&st, o, src, path, &err);
+    if f.out_n >= 0 && !same_text(out, s.text[f.out_first..f.out_first + f.out_n]) { return 1; }
+    if hrun::exit_status(&g, &st, o, g.fns[main_fn].ret) != f.exit { return 1; }
+    if f.err_n >= 0 && !has_lines(err, s.text[f.err_first..f.err_first + f.err_n]) { return 1; }
+    return 0;
+}
+
+// Whether a run records an obligation false at the case's line and column.
+fn hit(st: hrun::St&, src: const u8[:], f: Fm) -> bool {
+    for ob in st.obs {
+        if ob.holds { continue; }
+        let line, col = hlex::line_col(src, ob.pos);
+        if line == f.line && col == f.column { return true; }
+    }
+    return false;
+}
+
+// Runs a case's own `witness`, a call `f(lit, ...)` with integer or bool
+// literals (`main()` runs the program); whether it records the case's
+// obligation false.
+fn given_witness(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], path: const u8[:], f: Fm, w: const u8[:]) -> bool {
+    var open = 0;
+    while open < w.len && w[open] != '(' { open++; }
+    if open >= w.len || w[w.len - 1] != ')' { return false; }
+    let fnum = honki::find_fn(a, g, src, w[..open]);
+    if fnum < 0 { return false; }
+    var st = hrun::St {};
+    honki::start(a, g, src, &st, 20000000, 10000);
+    if g.fns[fnum].kind == hast::FnKind.Program {
+        var args: const u8[:][>..] = [path];
+        honki::run_main(a, g, src, &st, fnum, args);
+        return hit(&st, src, f);
+    }
+    var lits: u64[>..] = [];
+    var negs: bool[>..] = [];
+    var i = open + 1;
+    while i < w.len - 1 {
+        while i < w.len - 1 && (w[i] == ' ' || w[i] == ',') { i++; }
+        if i >= w.len - 1 { break; }
+        var j = i;
+        while j < w.len - 1 && w[j] != ',' { j++; }
+        let t = w[i..j];
+        if t == "true" || t == "false" { lits.push(if t == "true" { 1 } else { 0 }); negs.push(false); }
+        else {
+            var neg = false;
+            var k = 0;
+            var v: u64 = 0;
+            if t.len > 0 && t[0] == '-' { neg = true; k = 1; }
+            while k < t.len { if t[k] < '0' || t[k] > '9' { return false; } v = v * 10 + (t[k] - '0') as u64; k++; }
+            lits.push(if neg { 0 - v } else { v });
+            negs.push(neg);
+        }
+        i = j;
+    }
+    let o, how = honki::call(a, g, src, &st, fnum, lits, negs);
+    return how == honki::CALL_RAN && hit(&st, src, f);
+}
+
+// A bounded witness search (testing.md "witness"): main(), then each
+// function or proof whose parameters are all scalars, on small literals.
+fn witness(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], path: const u8[:], f: Fm, found: u8[>..]&) -> bool {
+    let main_fn = honki::find_fn(a, g, src, "main");
+    if main_fn >= 0 {
+        var st = hrun::St {};
+        honki::start(a, g, src, &st, 2000000, 10000);
+        var args: const u8[:][>..] = [path];
+        honki::run_main(a, g, src, &st, main_fn, args);
+        if hit(&st, src, f) { found.append("main()"); return true; }
+    }
+    let small: u64[>..] = [0, 1, 18446744073709551615, 2, 3, 5, 7, 8, 18446744073709551614, 10, 4, 6, 9, 100];
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if fi.kind == hast::FnKind.Program || fi.n > 3 { continue; }
+        var scalar = true;
+        for p in 0..fi.n { if hrun::code(g, g.pinfo[fi.first + p].ty) == 0 { scalar = false; } }
+        if !scalar { continue; }
+        let width = if fi.n <= 1 { 14 } else if fi.n == 2 { 8 } else { 5 };
+        var total = 1;
+        for p in 0..fi.n { total *= width; }
+        for combo in 0..total {
+            var lits: u64[>..] = [];
+            var negs: bool[>..] = [];
+            var c = combo;
+            for p in 0..fi.n {
+                let x = small[c % width];
+                c = c / width;
+                let code = hrun::code(g, g.pinfo[fi.first + p].ty);
+                lits.push(if code == 1 { x % 2 } else { x });
+                negs.push(code != 1 && (x as! i64) < 0);
+            }
+            var st = hrun::St {};
+            honki::start(a, g, src, &st, 2000000, 10000);
+            let o, how = honki::call(a, g, src, &st, k, lits, negs);
+            if how == honki::CALL_RAN && hit(&st, src, f) {
+                found.append(hast::text(a, src, fi.name));
+                found.push('(');
+                for p in 0..fi.n {
+                    if p > 0 { found.append(", "); }
+                    let code = hrun::code(g, g.pinfo[fi.first + p].ty);
+                    if code == 1 { found.append(if lits[p] == 1 { "true" } else { "false" }); }
+                    else { format(found, f"{if negs[p] { lits[p] as! i64 } else { lits[p] as! i64 }}"); }
+                }
+                found.push(')');
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn test(root: const u8[:], list_failing: bool, search: bool) -> i64 / { Stdio, Fs } {
+    var s = Suite {};
+    s.list_failing = list_failing;
+    s.search = search;
+    match Fs::read_file(f"{root}/tests/baseline/honki.txt") {
+        Ok v => { s.baseline.append(v.value); s.baseline.push('\n'); },
+        Err e => {},
+    }
+    collect(&s, f"{root}/tests");
+    var start = 0;
+    for i in 0..s.names.len {
+        if s.names[i] != 0 { continue; }
+        let path = s.names[start..i];
+        start = i + 1;
+        var src: u8[>..] = [];
+        match Fs::read_file(path) {
+            Ok v => { src.append(v.value); },
+            Err e => { continue; },
+        }
+        let rel = path[root.len + 1..];
+        let f = frontmatter(&s, src);
+        // An internal failure of honki (a failed check in its own code) is
+        // that case's failure, not the run's.
+        let verdict = with Abort { effect abort(msg) { unwind 4 } } { judge(&s, path, src, f) };
+        if verdict == 0 && s.search && s.found_n > 0 {
+            Stdio::write_out(f"WITNESS FOUND: {path[root.len + 1..]}: {s.text[s.found_first..s.found_first + s.found_n]}\n");
+            s.found_n = 0;
+        }
+        let known = listed(&s, rel);
+        if verdict == 3 { continue; }
+        if verdict != 0 && s.list_failing { Stdio::write_out(f"FAILING: {rel}{if verdict == 1 && f.expect == 1 && f.phase != 2 { " accepted-or-elsewhere" } else { "" }}\n"); }
+        if verdict == 0 {
+            if known { s.fixed++; Stdio::write_out(f"PASSES (listed): {rel}\n"); } else { s.pass++; }
+        } else if known { s.known++; if verdict == 2 { s.undefined++; } }
+        else {
+            s.failed++;
+            let why: const u8[:] = if verdict == 2 { " (honki does not define it yet)" } else if verdict == 4 { " (honki failed internally)" } else { "" };
+            Stdio::write_out(f"FAIL: {rel}{why}\n");
+        }
+    }
+    Stdio::write_out(f"honki test: {s.pass} passed, {s.known} known failures ({s.undefined} not defined yet), {s.failed} unlisted failures, {s.fixed} listed but passing\n");
+    return if s.failed > 0 || s.fixed > 0 { 1 } else { 0 };
+}

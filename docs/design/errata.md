@@ -34,6 +34,23 @@ its entry, and its review checks the fix.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
+* `honki`: `Check::stack` fires after 10,000 activations, not at the
+  8 MiB abstract-frame budget of language §10.4 and targets §5.1.
+* `honki` records `decreases` only under `verified(total)` or in a proof,
+  against language §6.4, §7.8 and targets §5.2.
+* `honki` rejects positional struct literals (language §4.2), and types a
+  variant literal as its enum (§3.5); `growshrink_store_parameter` and
+  `variant_literal_slice_return` pass in `honki` only through these.
+* `honki` reads `assert(c)` as the proof statement; §12 and §9.3 still make
+  it a run-time check.
+* Targets §5.1's outcomes lack `honki`'s "requires violated" and
+  "undecided"; `honki/run/call.honk`'s header contradicts its behavior.
+* testing.md: `honki` judges four proof-phase cases without a witness, and
+  rulings `honki/` cites (HQ2a–HQ10a) are not in the specification.
+* Baselines: `honki.txt` lists `nested_array_{clear,scope}_reject` as
+  incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
+  passes outside `lag`.
+
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the

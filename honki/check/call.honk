@@ -1,0 +1,282 @@
+// Calls (language §7.1, §7.2) and function bodies. An argument for a
+// reference parameter is bound by reference: it must name storage, or be
+// `&x`. A method call `x.f(a)` is `f(x, a)`.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+
+let B_PRINT: i64 = 1;
+let B_EXIT: i64 = 3;
+let B_ABORT: i64 = 4;
+let B_COPY: i64 = 5;
+let B_GHOST: i64 = 6;   // sorry, fuzz, runtime_check: evidence, which a run does not execute
+
+fn builtin(name: const u8[:]) -> i64 {
+    if name == "print" { return B_PRINT; }
+    if name == "exit" { return B_EXIT; }
+    if name == "abort" { return B_ABORT; }
+    if name == "copy" { return B_COPY; }
+    if name == "sorry" || name == "fuzz" || name == "runtime_check" { return B_GHOST; }
+    return 0;
+}
+
+// The builtins of language §12 and the array and slice methods.
+fn known_builtin(name: const u8[:]) -> bool {
+    let names = " format abort native_stack_overflow_abort exit trim_memory copy default hardware_threads thread_spawn thread_spawn_contained thread_wait qput qget qpoll qlimit to_bytes bytes_of from_bytes embed_file build run abandon len str move_from range_index check_length index_of sorry fuzz ";
+    var i = 0;
+    while i + name.len + 2 <= names.len {
+        if names[i] == ' ' && names[i + 1..i + 1 + name.len] == name && names[i + 1 + name.len] == ' ' { return true; }
+        i++;
+    }
+    return false;
+}
+
+fn arity(g: Prog&, a: hast::Ast&, e: i64, n: i64, want: i64) -> bool {
+    if n == want { return true; }
+    error(g, a.nodes[e].pos, "wrong number of arguments");
+    return false;
+}
+
+fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, args: hast::List, tyargs: hast::List, trailing: i64, want: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    if tyargs.n > 0 || trailing >= 0 { unsupported(g, pos, "type arguments or a trailing block"); return g.t_unit; }
+    var name = -1;
+    var recv = -1;
+    match a.nodes[callee].e {
+        Ident x => { if x.name.parts == 1 { name = x.name.tok; } },
+        Dot d => { name = d.name; recv = d.obj; },
+        _ => {},
+    }
+    if name < 0 { unsupported(g, pos, "calling this expression"); return g.t_unit; }
+    let text = name_text(a, src, name);
+    if text == "old" && recv < 0 && g.cur >= 0 && args.n == 1 && find_fn(g, a, src, name) < 0 {
+        // `old(e)`: e's value at entry, kept in a frame slot (proofs §4.1).
+        let t = settle(g, check(g, a, src, hast::at(a, args, 0), want));
+        res(g, e, R_TEMP, g.frame);
+        g.frame += size(g, t);
+        g.olds.push(e);
+        return set(g, e, t);
+    }
+    let f = find_fn(g, a, src, name);
+    if f < 0 && recv < 0 {
+        let b = builtin(text);
+        if b != 0 { return check_builtin(g, a, src, e, b, args, want); }
+    }
+    if f >= 0 && recv >= 0 && g.fns[f].kind != hast::FnKind.Plain { unsupported(g, pos, "a method of a program"); return g.t_unit; }
+    if f < 0 {
+        if known_builtin(text) || recv >= 0 { unsupported(g, pos, "this builtin or method"); return g.t_unit; }
+        unknown(g, a, src, pos, "unknown function: ", name);
+        return g.t_unit;
+    }
+    let fi = g.fns[f];
+    let extra = if recv >= 0 { 1 } else { 0 };
+    if args.n + extra != fi.n && (has_defaults(a, fi) || recv >= 0) { unsupported(g, pos, "default arguments"); return g.t_unit; }
+    if !arity(g, a, e, args.n + extra, fi.n) { return g.t_unit; }
+    if recv >= 0 { check_arg(g, a, src, recv, g.pinfo[fi.first].ty); }
+    for i in 0..args.n { check_arg(g, a, src, hast::at(a, args, i), g.pinfo[fi.first + extra + i].ty); }
+    res(g, e, if recv >= 0 { R_METHOD } else { R_FN }, f);
+    return set(g, e, fi.ret);
+}
+
+fn has_defaults(a: hast::Ast&, fi: FnInfo) -> bool {
+    match a.decls[fi.decl].d {
+        Fn x => { for i in 0..x.f.params.n { if a.params[hast::at(a, x.f.params, i)].default >= 0 { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// An argument for a parameter of type pt.
+fn check_arg(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, pt: i64) {
+    let u = g.types[pt];
+    if u.k != TK.Ref { expect(g, a, src, arg, pt); return; }
+    let t = check(g, a, src, arg, u.a);
+    if g.types[t].k == TK.Ref {
+        if g.types[t].a != u.a && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, pt, t); }
+        return;
+    }
+    if !widens(g, t, u.a) && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, u.a, t); return; }
+    if !is_place(g, a, arg) && u.b == 0 && !failed(g) { error(g, a.nodes[arg].pos, "a mutable reference argument must name storage"); }
+}
+
+fn check_builtin(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, b: i64, args: hast::List, want: i64) -> i64 {
+    res(g, e, R_BUILTIN, b);
+    if b == B_GHOST {
+        // Evidence below proven is forbidden in verified(proven) code
+        // (proofs §4.1, §4.4; HQ6b: judged statically).
+        if g.cur >= 0 && g.fns[g.cur].proven {
+            var m: u8[>..] = [];
+            format(m, f"verified(proven) forbids {name_text(a, src, name_tok(a, e))}");
+            error(g, a.nodes[e].pos, m);
+            return g.t_unit;
+        }
+        for i in 0..args.n { check(g, a, src, ast_arg(a, args, i), -1); }
+        return set(g, e, g.t_unit);
+    }
+    if b == B_PRINT {
+        if !g.has_os { error(g, a.nodes[e].pos, "unknown function: print"); return g.t_unit; }
+        for i in 0..args.n { let x = hast::at(a, args, i); printable(g, a, x, check(g, a, src, x, -1)); }
+        return set(g, e, g.t_unit);
+    }
+    if !arity(g, a, e, args.n, 1) { return g.t_unit; }
+    let x = hast::at(a, args, 0);
+    if b == B_EXIT { expect(g, a, src, x, g.t_i64); return set(g, e, g.t_never); }
+    if b == B_ABORT { expect(g, a, src, x, g.t_bytes); return set(g, e, g.t_never); }
+    return set(g, e, settle(g, check(g, a, src, x, want)));
+}
+
+fn name_tok(a: hast::Ast&, call: i64) -> i64 {
+    match a.nodes[call].e {
+        Call c => { match a.nodes[c.callee].e { Ident q => { return q.name.tok; }, _ => {} } },
+        _ => {},
+    }
+    return -1;
+}
+
+fn ast_arg(a: hast::Ast&, args: hast::List, i: i64) -> i64 { return hast::at(a, args, i); }
+
+// Checks function f's contracts and body.
+fn check_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) {
+    match a.decls[g.fns[f].decl].d {
+        Fn x => { check_fn_decl(g, a, src, f, x.f); },
+        _ => {},
+    }
+}
+
+fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::FnDecl) {
+    let fi = g.fns[f];
+    let scope_mark = g.scopes.len;
+    g.cur = f;
+    g.ret = fi.ret;
+    g.frame = 0;
+    g.loops = 0;
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        let u = g.types[p.ty];
+        if u.k == TK.Ref { bind(g, p.name, u.a, true, true); } else { bind(g, p.name, p.ty, true, false); }
+    }
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        if p.pred >= 0 {
+            let pn = a.params[hast::at(a, fd.params, i)];
+            let pred, binder = refinement(g, a, src, pn.ty);
+            let slot = check_pred(g, a, src, pred, binder, p.ty);
+            g.nx[pred] = slot;
+        }
+    }
+    // `result`, for the ensures clauses.
+    let rslot = g.frame;
+    g.fns[f].rslot = rslot;
+    g.fns[f].old_first = g.olds.len;
+    g.frame += size(g, fi.ret);
+    for i in 0..fd.contracts.n {
+        let c = a.contracts[hast::at(a, fd.contracts, i)];
+        if c.bind >= 0 { unsupported(g, c.pos, "a named result in a contract"); return; }
+        match c.kind {
+            Ensures => {
+                g.in_ensures = true;
+                let mark = g.scopes.len;
+                g.scopes.push(Scope { name: -2, ty: fi.ret, offset: rslot, mutable: false, is_ref: false });
+                expect(g, a, src, c.expr, g.t_bool);
+                g.scopes.resize(mark);
+                g.in_ensures = false;
+            },
+            Decreases => { expect(g, a, src, c.expr, -1); },
+            _ => { expect(g, a, src, c.expr, g.t_bool); },
+        }
+    }
+    g.fns[f].old_n = g.olds.len - g.fns[f].old_first;
+    if fd.body >= 0 {
+        let t = check(g, a, src, fd.body, fi.ret);
+        if !failed(g) && t != g.t_never && !widens(g, settle(g, t), fi.ret) {
+            // A body ending in a call may never complete (a function that
+            // only exits); honki does not infer that yet.
+            if t == g.t_unit && fi.ret != g.t_unit {
+                if ends_in_call(a, fd.body) { unsupported(g, a.nodes[fd.body].pos, "a callee that may never return"); }
+                else {
+                    var m: u8[>..] = [];
+                    format(m, f"function {name_text(a, src, fd.name.tok)} can fall off the end without returning value(s)");
+                    error(g, a.toks[fd.name.tok].pos, m);
+                }
+            }
+            else { mismatch(g, a, src, a.nodes[fd.body].pos, fi.ret, t); }
+        }
+    }
+    if fd.by >= 0 {
+        // The function's proof block (HQ4a: ghost code that runs), with
+        // `result` in scope.
+        let mark = g.scopes.len;
+        g.scopes.push(Scope { name: -2, ty: fi.ret, offset: rslot, mutable: false, is_ref: false });
+        check(g, a, src, fd.by, -1);
+        g.scopes.resize(mark);
+    }
+    g.fns[f].frame = g.frame;
+    g.scopes.resize(scope_mark);
+}
+
+fn ends_in_call(a: hast::Ast&, body: i64) -> bool {
+    match a.nodes[body].e {
+        Block b => {
+            if b.stmts.n == 0 { return false; }
+            match a.nodes[hast::at(a, b.stmts, b.stmts.n - 1)].e {
+                Call _ => { return true; },
+                _ => { return false; },
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Invariants and measures come first in a loop body (language §6.4).
+fn check_contract_places(g: Prog&, a: hast::Ast&) {
+    for e in 0..a.nodes.len {
+        var body = -1;
+        match a.nodes[e].e {
+            While w => { body = w.body; },
+            Loop l => { body = l.body; },
+            For f => { body = f.body; },
+            _ => {},
+        }
+        if body >= 0 { g.nx[body] = -3; }   // marks a loop body
+    }
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Block b => {
+                var leading = g.nx[e] == -3;
+                for i in 0..b.stmts.n {
+                    let s = hast::at(a, b.stmts, i);
+                    match a.nodes[s].e {
+                        Contract _ => {
+                            if !leading { error(g, a.nodes[s].pos, "invariant and decreases come first in a loop body"); return; }
+                        },
+                        _ => { leading = false; },
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for e in 0..a.nodes.len { if g.nx[e] == -3 { g.nx[e] = -1; } }
+}
+
+// Checks the program; false with a diagnostic (or g.unsupported) if it is
+// rejected (or outside what honki defines yet).
+fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
+    init_types(g);
+    for i in 0..a.calcs.len { g.calc_ty.push(-1); }
+    for i in 0..a.arms.len { g.arm_v.push(-1); }
+    for i in 0..a.patitems.len { g.pat_v.push(-1); g.pat_hi.push(-1); }
+    for i in 0..a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); }
+    collect(g, a, src);
+    if !failed(g) { check_contract_places(g, a); }
+    for f in 0..g.fns.len {
+        if failed(g) { return false; }
+        check_fn(g, a, src, f);
+    }
+    return !failed(g);
+}

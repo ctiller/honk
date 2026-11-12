@@ -1,0 +1,173 @@
+// honki's run state (targets §5.1). Memory is storages of typed cells: a
+// call's frame is one storage, a string literal one, a temporary one. A
+// storage has a serial, and a reference or slice names its storage, the
+// serial it had, and an offset, so a use after the storage ended is seen
+// (the run is stuck) rather than reading whatever reuses the cells.
+// Storages are a stack: a call's end frees its frame and every storage
+// made after it. The heap, the storages and the value stack are arrays
+// that only grow, each with its own top, so honki shrinks nothing (§9.6).
+namespace hrun;
+import check.types;
+import .value;
+
+// A cell: its type (-1 before it is written), its scalar bits, and for a
+// reference or slice the storage, serial (in b), offset and length.
+struct Cell { t: i64, b: u64, s: i64, o: i64, n: i64 }
+
+struct Sto { first: i64, n: i64, serial: u64, live: bool }
+
+let OUT_NORMAL: i64 = 0;
+let OUT_RETURN: i64 = 1;
+let OUT_BREAK: i64 = 2;
+let OUT_CONTINUE: i64 = 3;
+let OUT_CHECK: i64 = 4;   // code: the check kind
+let OUT_ABORT: i64 = 5;
+let OUT_EXIT: i64 = 6;    // code: the status
+let OUT_STUCK: i64 = 7;
+let OUT_FUEL: i64 = 8;
+let OUT_SKIP: i64 = 9;    // `guard c;` failed: the rest of its block is skipped
+let OUT_UNDECIDED: i64 = 11; // a quantifier over an unbounded domain: proof decides it, not a run (HQ9)
+let OUT_REQUIRES: i64 = 10; // a call into a verified function whose requires is false (HQ8b)
+
+// An outcome. A normal one leaves its value's cells on St.vs; a place's
+// outcome gives its storage and offset in s and o. `pos` is where a check
+// failed; an index check gives the index and length in s and o.
+struct Out { k: i64, code: i64, s: i64, o: i64, pos: i64 }
+
+let OB_ASSERT: i64 = 1;
+let OB_REQUIRES: i64 = 2;
+let OB_ENSURES: i64 = 3;
+let OB_INVARIANT: i64 = 4;
+let OB_DECREASES: i64 = 5;
+let OB_REFINEMENT: i64 = 6;
+let OB_PROOF: i64 = 7;
+let OB_CALC: i64 = 8;
+
+// An obligation recorded at a source offset; `evaluated` is false when
+// evaluating it did not end normally (it is recorded as not holding).
+struct Ob { kind: i64, pos: i64, holds: bool, evaluated: bool }
+
+// One write of the output trace: stream 1 (stdout) or 2 (stderr).
+struct Wr { stream: i64, first: i64, n: i64 }
+
+root struct St {
+    heap: Cell[>..] = [],
+    htop: i64 = 0,
+    stos: Sto[>..] = [],
+    stop: i64 = 0,
+    serial: u64 = 0,
+    vs: Cell[>..] = [],       // values being computed: vs[..sp]
+    sp: i64 = 0,
+    frame: i64 = -1,          // the running call's frame storage
+    fuel: i64 = 0,
+    depth: i64 = 0,
+    stack_budget: i64 = 0,    // the stack parameter: activations allowed
+    cur: i64 = -1,            // the running function
+    measure: u64 = 0,         // its measure at entry, when it has one
+    has_measure: bool = false,
+    rt_check: bool = false,
+    head_check: i64 = -1,     // a loop head's runtime-checked invariant found false: its place   // the call being made has runtime_check() evidence for its requires
+    trace: Wr[>..] = [],
+    bytes: u8[>..] = [],
+    abort_msg: u8[>..] = [],
+    obs: Ob[>..] = [],
+    text: u8[>..] = [],       // texts being rendered: text[..ttop], nested prints above outer ones
+    ttop: i64 = 0,
+    lits: i64[>..] = [],      // per node: a string literal's storage, or -1
+}
+
+// Runs a proof block as ghost code (HQ4a): it records its obligations, its
+// value is dropped, and its outcome does not end the run, except running
+// out of fuel.
+fn ghost_result(o: Out) -> Out { return if o.k == OUT_FUEL { o } else { normal() }; }
+
+fn normal() -> Out { return Out { k: OUT_NORMAL, code: 0, s: -1, o: 0, pos: 0 }; }
+fn at(s: i64, o: i64) -> Out { return Out { k: OUT_NORMAL, code: 0, s: s, o: o, pos: 0 }; }
+fn check_out(k: i64, pos: i64) -> Out { return Out { k: OUT_CHECK, code: k, s: -1, o: 0, pos: pos }; }
+fn stuck() -> Out { return Out { k: OUT_STUCK, code: 0, s: -1, o: 0, pos: 0 }; }
+fn ends(k: i64) -> Out { return Out { k: k, code: 0, s: -1, o: 0, pos: 0 }; }
+
+// A new storage of n unwritten cells.
+fn alloc(st: St&, n: i64) -> i64 {
+    st.serial++;
+    let sto = Sto { first: st.htop, n: n, serial: st.serial, live: true };
+    if st.stop < st.stos.len { st.stos[st.stop] = sto; } else { st.stos.push(sto); }
+    st.stop++;
+    for i in 0..n {
+        let c = Cell { t: -1, b: 0, s: -1, o: 0, n: 0 };
+        if st.htop < st.heap.len { st.heap[st.htop] = c; } else { st.heap.push(c); }
+        st.htop++;
+    }
+    return st.stop - 1;
+}
+
+// Ends every storage from s on (they are the newest).
+fn free_from(st: St&, s: i64) {
+    if s < 0 || s >= st.stop { return; }
+    st.htop = st.stos[s].first;
+    for k in s..st.stop { st.stos[k].live = false; }
+    st.stop = s;
+}
+
+// Whether a reference's storage s with serial b is still there.
+fn valid(st: St&, s: i64, b: u64) -> bool {
+    return s >= 0 && s < st.stop && st.stos[s].serial == b && st.stos[s].live;
+}
+
+fn cell(st: St&, s: i64, o: i64) -> Cell { return st.heap[st.stos[s].first + o]; }
+fn put(st: St&, s: i64, o: i64, c: Cell) { st.heap[st.stos[s].first + o] = c; }
+
+fn push(st: St&, c: Cell) {
+    if st.sp < st.vs.len { st.vs[st.sp] = c; } else { st.vs.push(c); }
+    st.sp++;
+}
+fn pop(st: St&) -> Cell { st.sp--; return st.vs[st.sp]; }
+fn drop_n(st: St&, n: i64) { st.sp -= n; }
+
+fn scalar(t: i64, b: u64) -> Cell { return Cell { t: t, b: b, s: -1, o: 0, n: 0 }; }
+fn unit_cell() -> Cell { return scalar(-1, 0); }
+
+// Pushes the n cells at (s, o).
+fn load(st: St&, s: i64, o: i64, n: i64) {
+    let base = st.stos[s].first + o;
+    for i in 0..n { push(st, st.heap[base + i]); }
+}
+
+// Pops n cells into (s, o).
+fn store(st: St&, s: i64, o: i64, n: i64) {
+    let base = st.stos[s].first + o;
+    let top = st.sp - n;
+    for i in 0..n { st.heap[base + i] = st.vs[top + i]; }
+    st.sp = top;
+}
+
+// The bits of the scalar on top of the value stack, popped.
+fn pop_bits(st: St&) -> u64 { return pop(st).b; }
+
+// The scalar code value.honk works in for type t (an int kind, or 1 for bool).
+fn code(g: hchk::Prog&, t: i64) -> i64 {
+    let u = g.types[t];
+    match u.k {
+        Int => { return u.a; },
+        Bool => { return 1; },
+        _ => { return 0; },
+    }
+    return 0;
+}
+
+fn tput(st: St&, b: u8) {
+    if st.ttop < st.text.len { st.text[st.ttop] = b; } else { st.text.push(b); }
+    st.ttop++;
+}
+
+fn tappend(st: St&, bytes: const u8[:]) { for b in bytes { tput(st, b); } }
+
+fn write(st: St&, stream: i64, text: const u8[:]) {
+    st.trace.push(Wr { stream: stream, first: st.bytes.len, n: text.len });
+    st.bytes.append(text);
+}
+
+fn record(st: St&, kind: i64, pos: i64, o: Out, holds: bool) {
+    let done = o.k == OUT_NORMAL;
+    st.obs.push(Ob { kind: kind, pos: pos, holds: done && holds, evaluated: done });
+}

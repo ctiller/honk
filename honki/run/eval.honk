@@ -1,0 +1,401 @@
+// honki's big-step evaluator (targets §5.1). `eval` runs an expression and
+// leaves its value's cells on the value stack; `place` runs an expression
+// naming storage and gives where it is, putting a value that names none in
+// a temporary storage. Fuel bounds every run.
+namespace hrun;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import check.types;
+import check.call;
+import .value;
+import .state;
+import .call;
+import .text;
+
+fn fuel(st: St&) -> bool { st.fuel--; return st.fuel >= 0; }
+
+fn op_of(k: htok::Kind) -> i64 {
+    match k {
+        Plus => { return hval::O_ADD; }, PlusEq => { return hval::O_ADD; },
+        Minus => { return hval::O_SUB; }, MinusEq => { return hval::O_SUB; },
+        Mul => { return hval::O_MUL; }, MulEq => { return hval::O_MUL; },
+        Div => { return hval::O_DIV; }, DivEq => { return hval::O_DIV; },
+        Mod => { return hval::O_MOD; }, ModEq => { return hval::O_MOD; },
+        BitAnd => { return hval::O_AND; }, AndEq => { return hval::O_AND; },
+        BitOr => { return hval::O_OR; }, OrEq => { return hval::O_OR; },
+        Xor => { return hval::O_XOR; }, XorEq => { return hval::O_XOR; },
+        Shl => { return hval::O_SHL; }, ShlEq => { return hval::O_SHL; },
+        Shr => { return hval::O_SHR; }, ShrEq => { return hval::O_SHR; },
+        Eq => { return hval::O_EQ; }, Neq => { return hval::O_NE; },
+        Lt => { return hval::O_LT; }, LtEq => { return hval::O_LE; },
+        Gt => { return hval::O_GT; }, GtEq => { return hval::O_GE; },
+        _ => { return 0; },
+    }
+    return 0;
+}
+
+// The cell a reference to (s, o) is.
+fn ref_cell(st: St&, t: i64, s: i64, o: i64) -> Cell {
+    return Cell { t: t, b: st.stos[s].serial, s: s, o: o, n: 0 };
+}
+
+// Follows the reference cell at (s, o) to the place it names.
+fn follow(st: St&, s: i64, o: i64) -> Out {
+    let c = cell(st, s, o);
+    if !valid(st, c.s, c.b) { return stuck(); }
+    return at(c.s, c.o);
+}
+
+// A slice cell's element place: storage, offset of element i.
+fn eval_int(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out, u64 {
+    let o = eval(g, a, src, st, e);
+    if o.k != OUT_NORMAL { return o, 0; }
+    return o, pop_bits(st);
+}
+
+// Where e's value lives; a value naming no storage is put in a temporary.
+fn place(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
+    let n = a.nodes[e];
+    match n.e {
+        Ident _ => {
+            if g.nres[e] != hchk::R_LOCAL { return temp(g, a, src, st, e); }
+            if g.nref[e] { return follow(st, st.frame, g.naux[e]); }
+            return at(st.frame, g.naux[e]);
+        },
+        Dot d => {
+            if g.nres[e] != hchk::R_FIELD { return temp(g, a, src, st, e); }
+            let p = place(g, a, src, st, d.obj);
+            if p.k != OUT_NORMAL { return p; }
+            if g.nref[e] { return follow(st, p.s, p.o + g.naux[e]); }
+            return at(p.s, p.o + g.naux[e]);
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            let et = g.types[ot].a;
+            var base = place(g, a, src, st, x.obj);
+            if base.k != OUT_NORMAL { return base; }
+            var len = 0;
+            if g.types[ot].k == hchk::TK.Slice {
+                let c = cell(st, base.s, base.o);
+                if !valid(st, c.s, c.b) { return stuck(); }
+                base = at(c.s, c.o);
+                len = c.n;
+            } else {
+                len = g.types[ot].b;
+            }
+            let o, i = eval_int(g, a, src, st, x.idx);
+            if o.k != OUT_NORMAL { return o; }
+            let it = g.nty[x.idx];
+            if (hchk::signed_ik(hchk::ik(g, it)) && (i as! i64) < 0) || i >= len as! u64 {
+                return Out { k: OUT_CHECK, code: hval::CK_INDEX, s: i as! i64, o: len, pos: n.pos };
+            }
+            return at(base.s, base.o + (i as! i64) * hchk::size(g, et));
+        },
+        ProofBy p => { return place(g, a, src, st, p.expr); },
+        _ => { return temp(g, a, src, st, e); },
+    }
+    return temp(g, a, src, st, e);
+}
+
+fn temp(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
+    let o = eval(g, a, src, st, e);
+    if o.k != OUT_NORMAL { return o; }
+    let n = hchk::size(g, g.nty[e]);
+    let s = alloc(st, n);
+    store(st, s, 0, n);
+    return at(s, 0);
+}
+
+fn eval(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
+    if e < 0 { return normal(); }
+    if !fuel(st) { return ends(OUT_FUEL); }
+    let n = a.nodes[e];
+    let t = g.nty[e];
+    match n.e {
+        IntLit l => {
+            let tk = a.toks[l.tok];
+            var v: u64 = 0;
+            if tk.kind == htok::Kind.CharLit { v = hlex::char_value(src, tk); }
+            else { let x, ok = hlex::int_value(src, tk); v = x; }
+            push(st, scalar(t, hval::norm(code(g, t), v)));
+            return normal();
+        },
+        BoolLit x => { push(st, scalar(t, if x.v { 1 } else { 0 })); return normal(); },
+        StrLit _ => {
+            let s = st.lits[e];   // made before the run (text.honk)
+            push(st, Cell { t: g.t_bytes, b: st.stos[s].serial, s: s, o: 0, n: st.stos[s].n });
+            return normal();
+        },
+        FStr _ => {
+            let first = st.ttop;
+            let o = render(g, a, src, st, e);
+            if o.k != OUT_NORMAL { st.ttop = first; return o; }
+            let len = st.ttop - first;
+            let s = alloc(st, len);
+            for i in 0..len { put(st, s, i, scalar(g.t_u8, st.text[first + i] as u64)); }
+            st.ttop = first;
+            push(st, Cell { t: g.t_bytes, b: st.stos[s].serial, s: s, o: 0, n: len });
+            return normal();
+        },
+        Ident _ => { return load_place(g, a, src, st, e); },
+        Dot d => {
+            if g.nres[e] == hchk::R_VARIANT { push_variant(g, st, t, g.naux[e]); return normal(); }
+            if g.nres[e] == hchk::R_LEN {
+                let ot = g.nty[d.obj];
+                if g.types[ot].k == hchk::TK.Array {
+                    push(st, scalar(g.t_i64, g.types[ot].b as! u64));
+                    return normal();
+                }
+                let o = eval(g, a, src, st, d.obj);
+                if o.k != OUT_NORMAL { return o; }
+                let c = pop(st);
+                push(st, scalar(g.t_i64, c.n as! u64));
+                return normal();
+            }
+            return load_place(g, a, src, st, e);
+        },
+        Index _ => { return load_place(g, a, src, st, e); },
+        Slice x => { return eval_slice(g, a, src, st, e, x.obj, x.lo, x.hi); },
+        Unary u => { return eval_unary(g, a, src, st, e, u.op, u.expr); },
+        Binary b => { return eval_binary(g, a, src, st, e, b.op, b.lhs, b.rhs); },
+        As c => {
+            let o = eval(g, a, src, st, c.expr);
+            if o.k != OUT_NORMAL { return o; }
+            let x = pop(st);
+            let v, k = hval::cast(hval::V { t: code(g, g.nty[c.expr]), b: x.b }, code(g, t), c.unchecked);
+            if k != hval::CK_NONE { return check_out(k, n.pos); }
+            push(st, scalar(t, v.b));
+            let pred = g.nx[e];
+            if pred >= 0 {
+                push(st, scalar(t, v.b));
+                let r = eval_pred(g, a, src, st, pred, 1);
+                record(st, OB_REFINEMENT, n.pos, r, r.k == OUT_NORMAL && pop_bits(st) != 0);
+            }
+            return normal();
+        },
+        Call c => { return eval_call(g, a, src, st, e, c.callee, c.args); },
+        ArrayLit x => {
+            if x.fill >= 0 {
+                let count = g.types[t].b;
+                for i in 0..count {
+                    let o = eval(g, a, src, st, x.fill);
+                    if o.k != OUT_NORMAL { return o; }
+                }
+                return normal();
+            }
+            for i in 0..x.elems.n {
+                let o = eval(g, a, src, st, hast::at(a, x.elems, i));
+                if o.k != OUT_NORMAL { return o; }
+            }
+            return normal();
+        },
+        StructLit s => { return eval_struct_lit(g, a, src, st, e, s.inits); },
+        Quant _ => { return ends(OUT_UNDECIDED); },   // recorded as not evaluated (HQ9)
+        ProofBy p => {
+            let o = eval(g, a, src, st, p.expr);
+            if o.k != OUT_NORMAL || p.by < 0 { return o; }
+            return ghost(g, a, src, st, p.by);
+        },
+        _ => { return exec(g, a, src, st, e); },
+    }
+    return normal();
+}
+
+// Runs a proof block as ghost code, keeping the value stack as it was.
+fn ghost(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, proof: i64) -> Out {
+    let mark = st.sp;
+    let o = eval(g, a, src, st, proof);
+    st.sp = mark;
+    return ghost_result(o);
+}
+
+fn load_place(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
+    let p = place(g, a, src, st, e);
+    if p.k != OUT_NORMAL { return p; }
+    let n = hchk::size(g, g.nty[e]);
+    load(st, p.s, p.o, n);
+    for i in 0..n { if st.vs[st.sp - n + i].t < 0 { return stuck(); } }   // read before written
+    return normal();
+}
+
+
+fn eval_slice(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, obj: i64, lo: i64, hi: i64) -> Out {
+    let ot = g.nty[obj];
+    let u = g.types[ot];
+    var s = -1;
+    var o = 0;
+    var len = 0;
+    if u.k == hchk::TK.Array {
+        let p = place(g, a, src, st, obj);
+        if p.k != OUT_NORMAL { return p; }
+        s = p.s;
+        o = p.o;
+        len = u.b;
+    } else {
+        let r = eval(g, a, src, st, obj);
+        if r.k != OUT_NORMAL { return r; }
+        let c = pop(st);
+        if !valid(st, c.s, c.b) { return stuck(); }
+        s = c.s;
+        o = c.o;
+        len = c.n;
+    }
+    var l: u64 = 0;
+    var h: u64 = len as! u64;
+    if lo >= 0 { let r, v = eval_int(g, a, src, st, lo); if r.k != OUT_NORMAL { return r; } l = v; }
+    if hi >= 0 { let r, v = eval_int(g, a, src, st, hi); if r.k != OUT_NORMAL { return r; } h = v; }
+    if (l as! i64) < 0 || (h as! i64) < 0 || l > h || h > len as! u64 { return check_out(hval::CK_RANGE, a.nodes[e].pos); }
+    let es = hchk::size(g, if u.k == hchk::TK.Str { g.t_u8 } else { u.a });
+    push(st, Cell { t: g.nty[e], b: st.stos[s].serial, s: s, o: o + (l as! i64) * es, n: (h - l) as! i64 });
+    return normal();
+}
+
+fn eval_unary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, op: htok::Kind, x: i64) -> Out {
+    let t = g.nty[e];
+    if op == htok::Kind.BitAnd {
+        let p = place(g, a, src, st, x);
+        if p.k != OUT_NORMAL { return p; }
+        push(st, ref_cell(st, t, p.s, p.o));
+        return normal();
+    }
+    // A negated literal is a constant (§6.1, §6.2): `-128` at i8 is
+    // i8.min, `-(2^63)` i64.min; the checker saw that it fits.
+    if op == htok::Kind.Minus {
+        match a.nodes[x].e {
+            IntLit l => {
+                if a.toks[l.tok].kind == htok::Kind.IntLit {
+                    let v, ok = hlex::int_value(src, a.toks[l.tok]);
+                    push(st, scalar(t, hval::norm(code(g, t), 0 - v)));
+                    return normal();
+                }
+            },
+            _ => {},
+        }
+    }
+    let o = eval(g, a, src, st, x);
+    if o.k != OUT_NORMAL { return o; }
+    let c = pop(st);
+    if op == htok::Kind.Not { push(st, scalar(t, if c.b == 0 { 1 } else { 0 })); return normal(); }
+    let k = code(g, t);
+    if op == htok::Kind.BitNot { push(st, scalar(t, hval::norm(k, ~c.b))); return normal(); }
+    let r, ck = hval::neg(k, c.b);
+    if ck != hval::CK_NONE { return check_out(ck, a.nodes[e].pos); }
+    push(st, scalar(t, r));
+    return normal();
+}
+
+fn eval_binary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, op: htok::Kind, l: i64, r: i64) -> Out {
+    let t = g.nty[e];
+    let lo = eval(g, a, src, st, l);
+    if lo.k != OUT_NORMAL { return lo; }
+    if op == htok::Kind.AndAnd || op == htok::Kind.OrOr {
+        let c = pop(st);
+        if (c.b != 0) == (op == htok::Kind.OrOr) { push(st, c); return normal(); }
+        return eval(g, a, src, st, r);
+    }
+    let ro = eval(g, a, src, st, r);
+    if ro.k != OUT_NORMAL { return ro; }
+    let ct = g.naux[e];   // the operands' common type
+    let k = code(g, if op == htok::Kind.Shl || op == htok::Kind.Shr { t } else { ct });
+    let o = op_of(op);
+    if op == htok::Kind.Eq || op == htok::Kind.Neq {
+        let size = hchk::size(g, ct);
+        let same = equal(g, st, ct, st.sp - 2 * size, st.sp - size);
+        if same == 2 { return stuck(); }
+        drop_n(st, 2 * size);
+        push(st, scalar(t, if (same == 1) == (op == htok::Kind.Eq) { 1 } else { 0 }));
+        return normal();
+    }
+    let y = pop(st);
+    let x = pop(st);
+    if op == htok::Kind.Shl { push(st, scalar(t, hval::shl(k, x.b, y.b))); return normal(); }
+    if op == htok::Kind.Shr { push(st, scalar(t, hval::shr(k, x.b, y.b))); return normal(); }
+    let v, ck = hval::binary(o, k, x.b, y.b);
+    if ck != hval::CK_NONE { return check_out(ck, a.nodes[e].pos); }
+    push(st, scalar(t, v.b));
+    return normal();
+}
+
+// Whether the values of type t at value-stack positions x and y are equal
+// (1) or not (0), element by element (§4.5); 2 if one is a dangling slice.
+fn equal(g: hchk::Prog&, st: St&, t: i64, x: i64, y: i64) -> i64 {
+    let u = g.types[t];
+    match u.k {
+        Slice => {
+            let cx = st.vs[x];
+            let cy = st.vs[y];
+            if !valid(st, cx.s, cx.b) || !valid(st, cy.s, cy.b) { return 2; }
+            if cx.n != cy.n { return 0; }
+            let es = hchk::size(g, u.a);
+            for i in 0..cx.n * es {
+                if cell(st, cx.s, cx.o + i).b != cell(st, cy.s, cy.o + i).b { return 0; }
+            }
+            return 1;
+        },
+        Str => { return equal(g, st, g.t_bytes, x, y); },
+        _ => {
+            for i in 0..hchk::size(g, t) { if st.vs[x + i].b != st.vs[y + i].b { return 0; } }
+            return 1;
+        },
+    }
+    return 1;
+}
+
+// Pushes enum value of type t with variant v and no payload written: its
+// tag, then payload cells as written zeros (§3.5: the tag, then the
+// largest payload).
+fn push_variant(g: hchk::Prog&, st: St&, t: i64, v: i64) {
+    push(st, scalar(t, v as! u64));
+    for i in 1..hchk::size(g, t) { push(st, scalar(t, 0)); }
+}
+
+fn eval_struct_lit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, inits: hast::List) -> Out {
+    let t = g.nty[e];
+    if g.nres[e] == hchk::R_VARIANT {
+        // An enum value: its tag, then its variant's fields.
+        let ut = g.types[t];
+        let vi = g.vars[g.enums[ut.a].first + g.naux[e]];
+        let s = alloc(st, hchk::size(g, t));
+        push_variant(g, st, t, g.naux[e]);
+        store(st, s, 0, hchk::size(g, t));
+        let si = hchk::SInfo { decl: -1, name: vi.name, first: vi.ffirst, n: vi.fn_, size: vi.size, done: true };
+        let o = fill_fields(g, a, src, st, s, 1, si, inits);
+        if o.k != OUT_NORMAL { return o; }
+        load(st, s, 0, hchk::size(g, t));
+        return normal();
+    }
+    let si = g.structs[g.types[t].a];
+    let s = alloc(st, si.size);
+    let o = fill_fields(g, a, src, st, s, 0, si, inits);
+    if o.k != OUT_NORMAL { return o; }
+    load(st, s, 0, si.size);
+    return normal();
+}
+
+// Writes a literal's fields into storage s from offset base: its
+// initializers in source order (§4.2), then the defaults.
+fn fill_fields(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, s: i64, base: i64, si: hchk::SInfo, inits: hast::List) -> Out {
+    for i in 0..inits.n {
+        let fi = a.inits[hast::at(a, inits, i)];
+        for k in 0..si.n {
+            let f = g.flds[si.first + k];
+            if hchk::same_name(a, src, f.name, fi.name) {
+                let o = eval_arg(g, a, src, st, fi.val, f.ty);
+                if o.k != OUT_NORMAL { return o; }
+                store(st, s, base + f.offset, hchk::size(g, f.ty));
+            }
+        }
+    }
+    for k in 0..si.n {
+        let f = g.flds[si.first + k];
+        var given = false;
+        for i in 0..inits.n { if hchk::same_name(a, src, a.inits[hast::at(a, inits, i)].name, f.name) { given = true; } }
+        if !given && f.default >= 0 {
+            let o = eval(g, a, src, st, f.default);
+            if o.k != OUT_NORMAL { return o; }
+            store(st, s, base + f.offset, hchk::size(g, f.ty));
+        }
+    }
+    return normal();
+}

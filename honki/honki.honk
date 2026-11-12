@@ -1,0 +1,144 @@
+// honki: the reference checker and interpreter (targets §5.1), as a
+// package. A program imports it with `import honki from "<dir of honki/>";`
+// and uses this namespace; the modules below it (syntax, check, run) are its
+// own. Nothing here depends on a compiler, and nothing outside it (the
+// driver under driver/) holds semantics.
+//
+//   load       parse and check a program: accepted, rejected with a
+//              diagnostic, or using what honki does not define yet
+//   run_main   run its `program main` on given arguments
+//   call       run one call of a function on literal arguments (a witness,
+//              testing.md), after checking that they meet its requires
+//
+// A run leaves its outcome, output trace and recorded obligations in a
+// hrun::St (run/state.honk); run/outcome.honk shows an outcome as the
+// platform does.
+namespace honki;
+import syntax.ast;
+import syntax.lexer;
+import syntax.parser;
+import check.types;
+import check.call;
+import run.value;
+import run.state;
+import run.eval;
+import run.stmt;
+import run.call;
+import run.text;
+import run.outcome;
+
+let ACCEPTED: i64 = 0;
+let REJECTED: i64 = 1;
+let UNDEFINED: i64 = 2;   // uses what honki does not define yet
+
+// The checker's verdict; a rejection's (or undefined construct's) offset
+// and message.
+struct Verdict { k: i64, pos: i64 }
+
+// Parses and checks src into a and g; the diagnostic's text goes to msg.
+fn load(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], msg: u8[>..]&) -> Verdict {
+    if hparse::parse_file(a, src, 0) < 0 {
+        let d = a.diags[0];
+        msg.append(a.bytes[d.msg.first..d.msg.first + d.msg.n]);
+        return Verdict { k: REJECTED, pos: d.pos };
+    }
+    if !hchk::check_program(g, a, src) {
+        msg.append(g.err[..]);
+        return Verdict { k: if g.unsupported { UNDEFINED } else { REJECTED }, pos: g.err_pos };
+    }
+    return Verdict { k: ACCEPTED, pos: -1 };
+}
+
+// The function named `name` (a program by its name), or -1.
+fn find_fn(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], name: const u8[:]) -> i64 {
+    var f = -1;
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if fi.name >= 0 && hast::text(a, src, fi.name) == name { f = k; }
+    }
+    return f;
+}
+
+// A fresh run state with its fuel and stack parameter (targets §5.1), and
+// the program's string literals made.
+fn start(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], st: hrun::St&, fuel: i64, budget: i64) {
+    st.fuel = fuel;
+    st.stack_budget = budget;
+    hrun::init_literals(g, a, src, st);
+}
+
+// Runs program main (function f) with args, `args[0]` its name (language
+// §11.3: a run's inputs, targets §5.1).
+fn run_main(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], st: hrun::St&, f: i64, args: const (const u8[:])[:]) -> hrun::Out {
+    let fi = g.fns[f];
+    let base = st.sp;
+    let bytes = hchk::mk(g, hchk::TK.Slice, g.t_u8, 0);
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        if p.ty == hchk::mk(g, hchk::TK.Slice, bytes, 1) || p.ty == hchk::mk(g, hchk::TK.Slice, bytes, 0) {
+            let list = hrun::alloc(st, args.len);
+            for j in 0..args.len {
+                let text = args[j];
+                let s = hrun::alloc(st, text.len);
+                for c in 0..text.len { hrun::put(st, s, c, hrun::scalar(g.t_u8, text[c] as u64)); }
+                hrun::put(st, list, j, hrun::Cell { t: bytes, b: st.stos[s].serial, s: s, o: 0, n: text.len });
+            }
+            hrun::push(st, hrun::Cell { t: p.ty, b: st.stos[list].serial, s: list, o: 0, n: args.len });
+        } else {
+            for c in 0..hchk::size(g, p.ty) { hrun::push(st, hrun::unit_cell()); }
+        }
+    }
+    return hrun::call_fn(g, a, src, st, f, base, fi.pos, true);
+}
+
+let CALL_RAN: i64 = 0;
+let CALL_BAD_ARGS: i64 = 1;      // a literal is no value of its parameter's type
+let CALL_REQUIRES: i64 = 2;      // the arguments break the function's requires or refinements
+
+// Runs function f on scalar literals (their bits) as a witness's call:
+// first its decidable requires and parameter refinements must hold
+// (HQ9); then it runs, recording its obligations.
+fn call(a: hast::Ast&, g: hchk::Prog&, src: const u8[:], st: hrun::St&, f: i64, lits: const u64[:], neg: const bool[:]) -> hrun::Out, i64 {
+    let fi = g.fns[f];
+    let none = hrun::normal();
+    if lits.len != fi.n { return none, CALL_BAD_ARGS; }
+    let base = st.sp;
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        let code = hrun::code(g, p.ty);
+        let v = lits[k];
+        if code == 0 || (neg[k] && !hval::is_signed(code) && code != 1) || hval::norm(code, v) != v { return none, CALL_BAD_ARGS; }
+        hrun::push(st, hrun::scalar(p.ty, v));
+    }
+    let frame = hrun::alloc(st, fi.frame);
+    for k in 0..fi.n { hrun::put(st, frame, g.pinfo[fi.first + k].offset, st.vs[base + k]); }
+    let saved = st.frame;
+    st.frame = frame;
+    st.cur = f;
+    var valid = true;
+    let fd = hrun::fn_decl(a, fi.decl);
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        if p.pred >= 0 {
+            hrun::load(st, frame, p.offset, 1);
+            let o = hrun::eval_pred(g, a, src, st, p.pred, 1);
+            if o.k != hrun::OUT_NORMAL || hrun::pop_bits(st) == 0 { valid = false; }
+        }
+    }
+    for k in 0..fd.contracts.n {
+        let c = a.contracts[hast::at(a, fd.contracts, k)];
+        match c.kind {
+            Requires => {
+                let o = hrun::eval(g, a, src, st, c.expr);
+                if o.k != hrun::OUT_NORMAL || hrun::pop_bits(st) == 0 { valid = false; }
+            },
+            _ => {},
+        }
+    }
+    st.frame = saved;
+    st.cur = -1;
+    hrun::free_from(st, frame);
+    st.sp = base + fi.n;
+    if !valid { return none, CALL_REQUIRES; }
+    return hrun::call_fn(g, a, src, st, f, base, fi.pos, false), CALL_RAN;
+}

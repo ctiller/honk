@@ -12,33 +12,92 @@ import core.core_ast_nodes;
 import .clone;
 import .clone_walk;
 import .runtime_contracts;
+import proof.proof_state;
 
 // One loop's checks: its invariants, and the binder (0 for none) that the
 // head binds to its start on entry and to one past its value on return.
-struct InvLoop { invs: core::List, var_: i64, line: core::Line }
+// Under `--witness`, `dec` is its `decreases` contract (or -1), kept in the
+// local `dvar` from head to head.
+struct InvLoop { invs: core::List, var_: i64, line: core::Line, dec: i64, dvar: i64 }
 
 fn inv_int(v: i64, line: core::Line) -> i64 {
     return core::new_node(core::NodeKind.IntLit { val: v, attr: 0, is_uns: false }, line);
 }
 
 // The checks at one head site; `init` (or -1) binds the loop's binder first.
-fn inv_site(lp: InvLoop, init: i64) -> i64 {
+fn inv_site(lp: InvLoop, init: i64) -> i64 { return inv_site_at(lp, init, true); }
+
+fn inv_site_at(lp: InvLoop, init: i64, entry: bool) -> i64 {
     var stmts = core::empty();
     if lp.var_ != 0 && init >= 0 { stmts = core::push(stmts, contract_binding(lp.var_, init, -1, lp.line)); }
     for i in 0..core::len(lp.invs) {
         let c = core::Core::contracts()[core::at(lp.invs, i)];
         stmts = core::push(stmts, contract_check(c, 0));
     }
+    if lp.dec >= 0 {
+        // The measure is >= 0 at every head, and smaller than at the last.
+        let c = core::Core::contracts()[lp.dec];
+        var now_text: u8[>..] = [];
+        format(now_text, f"{core::text(lp.dvar)}_now");
+        let now = core::intern(now_text);
+        stmts = core::push(stmts, contract_binding(now, clone::clone_tree(c.expr), -1, c.line));
+        let ge = core::new_node(core::NodeKind.Binary { op: core::TType.GtEq, lhs: contract_ident(now, c.line), rhs: inv_int(0, c.line) }, c.line);
+        stmts = core::push(stmts, witness_check(ge, "decreases", c.line));
+        if !entry {
+            let lt = core::new_node(core::NodeKind.Binary { op: core::TType.Lt, lhs: contract_ident(now, c.line), rhs: contract_ident(lp.dvar, c.line) }, c.line);
+            stmts = core::push(stmts, witness_check(lt, "decreases", c.line));
+        }
+        stmts = core::push(stmts, core::new_node(core::NodeKind.Assign { op: core::TType.Assign,
+            lhs: contract_ident(lp.dvar, c.line), rhs: contract_ident(now, c.line) }, c.line));
+    }
     return contract_block(stmts, -1, lp.line);
 }
 
 // A return to the head: the binder is one past its value.
 fn inv_return_site(lp: InvLoop) -> i64 {
-    if lp.var_ == 0 { return inv_site(lp, -1); }
+    if lp.var_ == 0 { return inv_site_at(lp, -1, false); }
     let next = core::new_node(core::NodeKind.Binary { op: core::TType.Plus,
         lhs: contract_ident(lp.var_, lp.line), rhs: inv_int(1, lp.line) }, lp.line);
-    return inv_site(lp, next);
+    return inv_site_at(lp, next, false);
 }
+
+// Under `--witness` in a `verified(total)` function, the loop's decidable
+// `decreases` contract, else -1.
+fn inv_measure(body: i64, ns: i64, fields: core::List, total: bool) -> i64 {
+    if !total || !pr::Pr::st().witness { return -1; }
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            for i in 0..core::len(b.stmts) {
+                match core::Core::nodes()[core::at(b.stmts, i)].kind {
+                    ContractStmt c => {
+                        if c.v.kind == core::ContractKind.Decreases && contract_decidable(c.v.expr, ns, fields) {
+                            core::Core::contracts().push(c.v);
+                            return core::Core::contracts().len - 1;
+                        }
+                    },
+                    _ => { return -1; },
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// A loop's contracts: its invariants, and its measure with its local.
+fn inv_loop(body: i64, ns: i64, fields: core::List, elem: i64, var_: i64, line: core::Line, total: bool, serial: i64&) -> InvLoop {
+    let dec = inv_measure(body, ns, fields, total);
+    var dvar = 0;
+    if dec >= 0 {
+        var text: u8[>..] = [];
+        format(text, f"#honk_measure_{serial}");
+        dvar = core::intern(text);
+        serial++;
+    }
+    return InvLoop { invs: inv_leading(body, ns, fields, elem), var_: var_, line: line, dec: dec, dvar: dvar };
+}
+
+fn inv_empty(lp: InvLoop) -> bool { return core::len(lp.invs) == 0 && lp.dec < 0; }
 
 // Each `continue` returning to this loop's head checks the invariants first.
 fn inv_continues(nid: i64, lp: InvLoop) {
@@ -112,45 +171,51 @@ fn inv_leading(body: i64, ns: i64, fields: core::List, elem: i64) -> core::List 
 
 // The loop at `nid` becomes `{ hoists; entry; loop }`, and the `continue`s of
 // its `body` check first; the caller gives the returned loop node its body.
-fn inv_wrap(nid: i64, body: i64, lp: InvLoop, entry: i64, hoists: core::List) -> i64 {
+fn inv_wrap(nid: i64, body: i64, lp: InvLoop, entry: i64, hoists0: core::List) -> i64 {
     inv_continues(body, lp);
     let line = core::Core::nodes()[nid].line;
+    var hoists = hoists0;
+    if lp.dec >= 0 {
+        hoists = core::push(hoists, core::new_node(core::NodeKind.VarDecl {
+            is_var: true, is_const: false, is_global: false, is_pub: false, by_ref: false, results: false,
+            names: core::one(lp.dvar), ns: 0, ty: -1, inits: core::one(inv_int(0, line)), doc: 0 }, line));
+    }
     let looped = core::new_node(core::Core::nodes()[nid].kind, line);
     core::Core::nodes()[nid].kind = core::NodeKind.Block {
         stmts: core::push(hoists, entry), tail: looped, broken_at: -1 };
     return looped;
 }
 
-fn inv_lower(nid: i64, ns: i64, fields: core::List, serial: i64&) {
+fn inv_lower(nid: i64, ns: i64, fields: core::List, serial: i64&, total: bool) {
     if nid < 0 { return; }
     match core::Core::nodes()[nid].kind {
         FnDecl _ => { return; },
         _ => {},
     }
-    clone::children(nid) { c => inv_lower(c, ns, fields, serial) };
+    clone::children(nid) { c => inv_lower(c, ns, fields, serial, total) };
     let line = core::Core::nodes()[nid].line;
     match core::Core::nodes()[nid].kind {
         While w => {
-            let lp = InvLoop { invs: inv_leading(w.body, ns, fields, 0), var_: 0, line: line };
-            if core::len(lp.invs) == 0 { return; }
+            let lp = inv_loop(w.body, ns, fields, 0, 0, line, total, serial);
+            if inv_empty(lp) { return; }
             let looped = inv_wrap(nid, w.body, lp, inv_site(lp, -1), core::empty());
             core::Core::nodes()[looped].kind = core::NodeKind.While { cond: w.cond, body: inv_body(w.body, lp) };
         },
         LoopExpr l => {
-            let lp = InvLoop { invs: inv_leading(l.body, ns, fields, 0), var_: 0, line: line };
-            if core::len(lp.invs) == 0 { return; }
+            let lp = inv_loop(l.body, ns, fields, 0, 0, line, total, serial);
+            if inv_empty(lp) { return; }
             let looped = inv_wrap(nid, l.body, lp, inv_site(lp, -1), core::empty());
             core::Core::nodes()[looped].kind = core::NodeKind.LoopExpr { body: inv_body(l.body, lp) };
         },
         ForLoop f => {
             var iter = f.iter;
             var hoists = core::empty();
-            var lp = InvLoop { invs: core::empty(), var_: 0, line: line };
+            var lp = InvLoop { invs: core::empty(), var_: 0, line: line, dec: -1, dvar: 0 };
             var start = -1;
             match core::Core::nodes()[f.iter].kind {
                 RangeExpr r => {
-                    lp = InvLoop { invs: inv_leading(f.body, ns, fields, 0), var_: f.var_, line: line };
-                    if core::len(lp.invs) == 0 { return; }
+                    lp = inv_loop(f.body, ns, fields, 0, f.var_, line, total, serial);
+                    if inv_empty(lp) { return; }
                     var lo = r.lo;
                     if inv_writes(lo) {
                         var text: u8[>..] = [];
@@ -164,8 +229,8 @@ fn inv_lower(nid: i64, ns: i64, fields: core::List, serial: i64&) {
                     start = clone::clone_tree(lo);
                 },
                 _ => {
-                    lp = InvLoop { invs: inv_leading(f.body, ns, fields, f.var_), var_: f.idx_var, line: line };
-                    if core::len(lp.invs) == 0 { return; }
+                    lp = inv_loop(f.body, ns, fields, f.var_, f.idx_var, line, total, serial);
+                    if inv_empty(lp) { return; }
                     start = inv_int(0, line);
                 },
             }
@@ -190,9 +255,9 @@ fn lower_loop_invariants(fields: core::List) {
     for fid in 0..core::Core::functions().len {
         let sf = core::Core::functions()[fid];
         if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only
-            || core::len(sf.verified_props) > 0 { continue; }
+            || (core::len(sf.verified_props) > 0 && !pr::Pr::st().witness) { continue; }
         let runtime = clone::clone_tree(sf.body);
-        inv_lower(runtime, sf.ns, fields, serial);
+        inv_lower(runtime, sf.ns, fields, serial, witness_is_total(sf));
         core::Core::functions()[fid].body = runtime;
     }
 }

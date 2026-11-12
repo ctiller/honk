@@ -1,0 +1,534 @@
+// Statements and control expressions (language §6.4, §6.5, §14.1). A
+// construct that cannot complete (return, break, continue, a call of a
+// diverging builtin, a block ending in one) has type never.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .expr;
+import .call;
+
+// Brings a refinement's binder into scope at a fresh frame slot of type t
+// and checks its predicate; the slot's offset.
+fn check_pred(g: Prog&, a: hast::Ast&, src: const u8[:], pred: i64, binder: i64, t: i64) -> i64 {
+    let mark = g.scopes.len;
+    let off = bind(g, binder, t, false, false);
+    expect(g, a, src, pred, g.t_bool);
+    g.scopes.resize(mark);
+    return off;
+}
+
+// The type two branches join at (§6.4): never gives way to the other.
+fn join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> i64 {
+    if x == g.t_never { return y; }
+    if y == g.t_never { return x; }
+    if widens(g, x, y) { return y; }
+    if widens(g, y, x) { return x; }
+    if !failed(g) { mismatch(g, a, src, pos, x, y); }
+    return x;
+}
+
+fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tail: i64, want: i64) -> i64 {
+    let mark = g.scopes.len;
+    var t = g.t_unit;
+    for i in 0..stmts.n {
+        let s = hast::at(a, stmts, i);
+        let st = check(g, a, src, s, -1);
+        if st == g.t_never { t = g.t_never; }
+        match a.nodes[s].e {
+            Guard x => { if x.else_b < 0 && tail >= 0 { unsupported(g, a.nodes[s].pos, "a guard; in a block with a value"); } },
+            _ => {},
+        }
+    }
+    if tail >= 0 {
+        let tt = check(g, a, src, tail, want);
+        t = if t == g.t_never { g.t_never } else { tt };
+    }
+    g.scopes.resize(mark);
+    return t;
+}
+
+fn in_loop(g: Prog&, a: hast::Ast&, e: i64, what: const u8[:]) {
+    if g.loops == 0 { error(g, a.nodes[e].pos, what); }
+}
+
+fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
+    let n = a.nodes[e];
+    match n.e {
+        Block b => { return check_block(g, a, src, b.stmts, b.tail, want); },
+        If x => {
+            expect(g, a, src, x.cond, g.t_bool);
+            let t = check(g, a, src, x.then_b, want);
+            if x.else_b < 0 { return g.t_unit; }
+            let f = check(g, a, src, x.else_b, if t == g.t_never { want } else { settle(g, t) });
+            return join(g, a, src, n.pos, settle(g, t), settle(g, f));
+        },
+        While w => {
+            expect(g, a, src, w.cond, g.t_bool);
+            g.loops++;
+            check(g, a, src, w.body, -1);
+            g.loops--;
+            return g.t_unit;
+        },
+        Loop l => {
+            g.loops++;
+            check(g, a, src, l.body, -1);
+            g.loops--;
+            return if breaks(a, l.body) { g.t_unit } else { g.t_never };
+        },
+        For f => { check_for(g, a, src, e, f.by_ref, f.name, f.var_ty, f.idx, f.idx_ty, f.iter, f.body); return g.t_unit; },
+        Return r => {
+            if r.from.tok >= 0 { unsupported(g, n.pos, "return ... from"); return g.t_never; }
+            if r.vals.n == 0 {
+                if g.ret != g.t_unit && !failed(g) { error(g, n.pos, "return without a value in a function with a result"); }
+            } else {
+                if r.vals.n > 1 { unsupported(g, n.pos, "returning several values"); }
+                expect(g, a, src, hast::at(a, r.vals, 0), g.ret);
+            }
+            return g.t_never;
+        },
+        Break b => {
+            if b.val >= 0 { unsupported(g, n.pos, "break with a value"); }
+            in_loop(g, a, e, "break outside a loop");
+            return g.t_never;
+        },
+        Continue => { in_loop(g, a, e, "continue outside a loop"); return g.t_never; },
+        Assign x => { check_assign(g, a, src, e, x.op, x.lhs, x.rhs); return g.t_unit; },
+        IncDec x => {
+            let t = check(g, a, src, x.lhs, -1);
+            assignable(g, a, src, x.lhs);
+            if !is_int(g, t) && !failed(g) { error(g, n.pos, "++ and -- need an integer"); }
+            return g.t_unit;
+        },
+        VarDecl v => { check_var(g, a, src, e, v.kind, v.names, v.ty, v.inits, v.rebind); return g.t_unit; },
+        Guard x => {
+            expect(g, a, src, x.cond, g.t_bool);
+            if x.else_b < 0 { return g.t_unit; }   // `guard c;` skips the rest of its block
+            let t = check(g, a, src, x.else_b, -1);
+            if t != g.t_never && !failed(g) { error(g, n.pos, "a guard's else block must not complete"); }
+            return g.t_unit;
+        },
+        Assert x => {
+            if x.by >= 0 { check(g, a, src, x.by, -1); }
+            expect(g, a, src, x.expr, g.t_bool);
+            // `by { runtime_check(); }` makes it a run-time assertion.
+            if x.by >= 0 && calls_runtime_check(a, src, x.by) { g.nx[e] = 1; }
+            return g.t_unit;
+        },
+        Calc c => {
+            var prev = -1;
+            for i in 0..c.steps.n {
+                let k = hast::at(a, c.steps, i);
+                let step = a.calcs[k];
+                if step.lhs >= 0 { prev = settle(g, check(g, a, src, step.lhs, -1)); }
+                let rt = settle(g, check(g, a, src, step.rhs, prev));
+                let t = if widens(g, prev, rt) { rt } else if widens(g, rt, prev) { prev } else { -1 };
+                if t < 0 { if !failed(g) { mismatch(g, a, src, step.pos, prev, rt); } return g.t_unit; }
+                if g.types[t].k != TK.Int && step.op != htok::Kind.Eq && step.op != htok::Kind.Neq { unsupported(g, step.pos, "an ordering of non-integers in calc"); }
+                g.calc_ty[k] = t;
+                if step.by >= 0 { check(g, a, src, step.by, -1); }
+                prev = rt;
+            }
+            return g.t_unit;
+        },
+        Contract c => {
+            match c.kind {
+                Invariant => { expect(g, a, src, c.expr, g.t_bool); },
+                _ => { expect(g, a, src, c.expr, -1); },
+            }
+            return g.t_unit;
+        },
+        Reveal _ => { return g.t_unit; },
+        Match m => { return check_match(g, a, src, e, m.scrutinee, m.arms, want); },
+        _ => { unsupported(g, n.pos, "this statement or expression"); return g.t_unit; },
+    }
+    return g.t_unit;
+}
+
+// Whether a proof block's own statements call runtime_check().
+fn calls_runtime_check(a: hast::Ast&, src: const u8[:], b: i64) -> bool { return runtime_check_call(a, src, b) >= 0; }
+
+// The runtime_check() call among a proof block's own statements, or -1.
+fn runtime_check_call(a: hast::Ast&, src: const u8[:], b: i64) -> i64 {
+    match a.nodes[b].e {
+        Block x => {
+            for i in 0..x.stmts.n {
+                match a.nodes[hast::at(a, x.stmts, i)].e {
+                    Call c => {
+                        let s = hast::at(a, x.stmts, i);
+                        match a.nodes[c.callee].e {
+                            Ident q => { if q.name.parts == 1 && name_text(a, src, q.name.tok) == "runtime_check" { return s; } },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if x.tail >= 0 { return runtime_check_call(a, src, x.tail); }
+        },
+        Call c => {
+            match a.nodes[c.callee].e {
+                Ident q => { if q.name.parts == 1 && name_text(a, src, q.name.tok) == "runtime_check" { return b; } },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether a loop body has a `break` of its own (not of a nested loop).
+fn breaks(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        Break _ => { return true; },
+        While _ => { return false; },
+        Loop _ => { return false; },
+        For _ => { return false; },
+        Block b => {
+            for i in 0..b.stmts.n { if breaks(a, hast::at(a, b.stmts, i)) { return true; } }
+            return breaks(a, b.tail);
+        },
+        If x => { return breaks(a, x.then_b) || breaks(a, x.else_b); },
+        Guard x => { return breaks(a, x.else_b); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn assignable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if failed(g) { return; }
+    if !is_place(g, a, e) { error(g, a.nodes[e].pos, "cannot assign to this expression"); return; }
+    let root = place_root(a, e);
+    if root < 0 { return; }
+    let k = lookup_by_offset(g, g.naux[root]);
+    if k >= 0 && !g.scopes[k].mutable && !g.nref[root] {
+        var m: u8[>..] = [];
+        format(m, f"cannot assign to immutable binding {name_text(a, src, g.scopes[k].name)}");
+        error(g, a.nodes[e].pos, m);
+    }
+}
+
+// The local a place starts from (through fields and array elements, not
+// through slices), or -1.
+fn place_root(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident _ => { return e; },
+        Dot d => { return place_root(a, d.obj); },
+        Index x => { return place_root(a, x.obj); },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+fn lookup_by_offset(g: Prog&, off: i64) -> i64 {
+    var i = g.scopes.len - 1;
+    while i >= 0 { if g.scopes[i].offset == off { return i; } i--; }
+    return -1;
+}
+
+fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, lhs: hast::List, rhs: hast::List) {
+    if lhs.n != 1 || rhs.n != 1 { unsupported(g, a.nodes[e].pos, "a multiple assignment"); return; }
+    if op == htok::Kind.DotAssign { unsupported(g, a.nodes[e].pos, "a reference rebinding .="); return; }
+    let l = hast::at(a, lhs, 0);
+    let r = hast::at(a, rhs, 0);
+    let t = check(g, a, src, l, -1);
+    assignable(g, a, src, l);
+    if op == htok::Kind.Assign { expect(g, a, src, r, t); return; }
+    if op == htok::Kind.ShlEq || op == htok::Kind.ShrEq { check(g, a, src, r, -1); }
+    else { expect(g, a, src, r, t); }
+    if !is_int(g, t) && !(t == g.t_bool && (op == htok::Kind.AndEq || op == htok::Kind.OrEq || op == htok::Kind.XorEq)) && !failed(g) {
+        error(g, a.nodes[e].pos, "a compound assignment needs integers");
+    }
+}
+
+fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::DeclKind, names: hast::List, tn: i64, inits: hast::List, rebind: bool) {
+    let pos = a.nodes[e].pos;
+    if names.n != 1 || inits.n != 1 { unsupported(g, pos, "a declaration of several names or without a value"); return; }
+    if rebind { unsupported(g, pos, "a reference binding .="); return; }
+    match kind {
+        Atomic => { unsupported(g, pos, "an atomic local"); return; },
+        _ => {},
+    }
+    let init = hast::at(a, inits, 0);
+    var t = -1;
+    if tn >= 0 { t = resolve(g, a, src, tn); }
+    var is_ref = false;
+    if t >= 0 && g.types[t].k == TK.Ref {
+        let target = g.types[t].a;
+        let it = check(g, a, src, init, target);
+        if g.types[it].k == TK.Ref { if g.types[it].a != target && !failed(g) { mismatch(g, a, src, pos, t, it); } }
+        else {
+            if !widens(g, it, target) && !failed(g) { mismatch(g, a, src, pos, target, it); }
+            if !is_place(g, a, init) { unsupported(g, pos, "a reference to a temporary"); }
+        }
+        t = target;
+        is_ref = true;
+    } else if t >= 0 {
+        expect(g, a, src, init, t);
+    } else {
+        t = settle(g, check(g, a, src, init, -1));
+        if g.types[t].k == TK.Ref { t = g.types[t].a; is_ref = true; }
+        if t == g.t_never || t == g.t_unit { unsupported(g, pos, "a binding of () or never"); }
+    }
+    let mutable = kind == hast::DeclKind.Var;
+    let pred, binder = refinement(g, a, src, tn);
+    if pred >= 0 { g.nx[e] = pred; let slot = check_pred(g, a, src, pred, binder, t); g.nx[pred] = slot; }
+    let off = bind(g, hast::at(a, names, 0), t, mutable, is_ref);
+    res(g, e, R_LOCAL, off);
+    g.nref[e] = is_ref;
+    g.nty[e] = t;
+}
+
+fn check_for(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, by_ref: bool, name: i64, var_ty: i64, idx: i64, idx_ty: i64, iter: i64, body: i64) {
+    let mark = g.scopes.len;
+    var t = g.t_i64;
+    match a.nodes[iter].e {
+        Range r => {
+            if by_ref { error(g, a.nodes[e].pos, "cannot iterate an integer range by reference"); return; }
+            if var_ty >= 0 {
+                t = resolve(g, a, src, var_ty);
+                expect(g, a, src, r.lo, t);
+                expect(g, a, src, r.hi, t);
+            } else {
+                let lt = check(g, a, src, r.lo, -1);
+                let ht = check(g, a, src, r.hi, lt);
+                t = if flexible(a, r.lo) { ht } else { lt };
+                if flexible(a, r.lo) { check(g, a, src, r.lo, t); }
+            }
+            if !is_int(g, t) && !failed(g) { error(g, a.nodes[iter].pos, "a range needs integers"); }
+            set(g, iter, t);
+            res(g, e, R_LOCAL, bind(g, name, t, false, false));
+            if idx >= 0 { unsupported(g, a.nodes[e].pos, "an index binder on a range"); }
+        },
+        _ => {
+            let at = settle(g, check(g, a, src, iter, -1));
+            let u = g.types[at];
+            if u.k != TK.Array && u.k != TK.Slice { unsupported(g, a.nodes[iter].pos, "a for over a count or another type"); return; }
+            t = u.a;
+            res(g, e, R_LOCAL, bind(g, name, t, false, by_ref));
+            if idx >= 0 {
+                var it = g.t_i64;
+                if idx_ty >= 0 {
+                    it = resolve(g, a, src, idx_ty);
+                    if u.k == TK.Array && is_int(g, it) && u.b > 0 && !const_fits(g, it, false, (u.b - 1) as! u64) {
+                        var m: u8[>..] = [];
+                        m.append("an index into ");
+                        type_name(g, a, src, at, m);
+                        format(m, f" can reach {u.b - 1}, which ");
+                        type_name(g, a, src, it, m);
+                        m.append(" does not hold");
+                        error(g, a.nodes[e].pos, m);
+                        return;
+                    }
+                    if u.k != TK.Array { unsupported(g, a.nodes[e].pos, "a typed index binder over a slice"); return; }
+                }
+                g.nx[e] = bind(g, idx, it, false, false);
+            }
+        },
+    }
+    g.loops++;
+    check(g, a, src, body, -1);
+    g.loops--;
+    g.scopes.resize(mark);
+}
+
+// A match (language §8.1) over an enum or an integer; its type joins its
+// arms'. Over an enum it is exhaustive and names no variant twice; over an
+// integer it ends in `_`. Patterns are recorded for the run: an enum arm's
+// variant (arm_v), a pattern item's variant or constant (pat_v, pat_hi).
+fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, arms: hast::List, want: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    let st = settle(g, check(g, a, src, scrut, -1));
+    let u = g.types[st];
+    let match_base = g.cov_top;
+    if failed(g) { return g.t_unit; }
+    if u.k != TK.Enum && u.k != TK.Int { unsupported(g, pos, "a match over this type"); return g.t_unit; }
+    // The variants matched so far, as bits (no growable local lives across
+    // the recursive checks of the arms, §7.8).
+    var seen: u64 = 0;
+    if u.k == TK.Enum && g.enums[u.a].n > 64 { unsupported(g, pos, "a match over an enum of more than 64 variants"); return g.t_unit; }
+    var wild = false;
+    var t = g.t_never;
+    for i in 0..arms.n {
+        let ai = hast::at(a, arms, i);
+        let arm = a.arms[ai];
+        if arm.expansion >= 0 { unsupported(g, arm.pos, "a const for arm"); return g.t_unit; }
+        if wild { error(g, arm.pos, "_ must be the last arm"); return g.t_unit; }
+        let mark = g.scopes.len;
+        let arm_base = g.cov_top;   // this arm's items' values start here
+        if arm.wild { wild = true; }
+        else if arm.binder >= 0 {
+            if u.k != TK.Enum { error(g, arm.pos, "a binder needs a match over an enum"); return g.t_unit; }
+            let v = find_variant(g, a, src, u.a, arm.variant);
+            if v < 0 { no_variant(g, a, src, arm.pos, u.a, arm.variant); return g.t_unit; }
+            if !g.vars[g.enums[u.a].first + v].payload {
+                var m: u8[>..] = [];
+                format(m, f"variant {name_text(a, src, arm.variant)} has no payload to bind");
+                error(g, arm.pos, m);
+                return g.t_unit;
+            }
+            if !fresh_variant(g, a, src, arm.pos, seen, v, arm.variant) { return g.t_unit; }
+            seen = seen | ((1 as u64) << v);
+            if arm.by_ref {
+                // Fixed mode binds payloads by value only (§3.5, §8.1).
+                var m: u8[>..] = [];
+                format(m, f"cannot bind the payload of fixed-mode {name_text(a, src, g.enums[u.a].name)} by reference");
+                error(g, a.toks[arm.variant + 1].pos, m);
+                return g.t_unit;
+            }
+            g.arm_v[ai] = v;
+            let off = bind(g, arm.binder, mk(g, TK.Variant, u.a, v), false, arm.by_ref);
+            g.nx[arm.body] = off;
+        } else {
+            for k in 0..arm.items.n {
+                let it = hast::at(a, arm.items, k);
+                let pi = a.patitems[it];
+                if u.k == TK.Enum {
+                    var name = -1;
+                    match a.nodes[pi.lo].e {
+                        Ident x => { if x.name.parts == 1 && pi.hi < 0 { name = x.name.tok; } },
+                        _ => {},
+                    }
+                    if name < 0 { error(g, a.nodes[pi.lo].pos, "a match over an enum names its variants"); return g.t_unit; }
+                    let v = find_variant(g, a, src, u.a, name);
+                    if v < 0 { no_variant(g, a, src, a.nodes[pi.lo].pos, u.a, name); return g.t_unit; }
+                    if !fresh_variant(g, a, src, a.nodes[pi.lo].pos, seen, v, name) { return g.t_unit; }
+                    seen = seen | ((1 as u64) << v);
+                    g.pat_v[it] = v;
+                } else {
+                    let lo, ok = pattern_const(g, a, src, pi.lo, st);
+                    if !ok { return g.t_unit; }
+                    g.pat_v[it] = lo as! i64;
+                    var hi = lo + 1;
+                    if pi.hi >= 0 {
+                        let h, ok2 = pattern_const(g, a, src, pi.hi, st);
+                        if !ok2 { return g.t_unit; }
+                        g.pat_hi[it] = h as! i64;
+                        hi = h;
+                    }
+                    if !pattern_selects(g, a, src, st, it, lo, hi, match_base, arm_base) { return g.t_unit; }
+                }
+            }
+        }
+        let cov_top = g.cov_top;
+        let bt = settle(g, check(g, a, src, arm.body, if t == g.t_never { want } else { t }));
+        g.cov_top = cov_top;
+        g.scopes.resize(mark);
+        t = join(g, a, src, a.nodes[arm.body].pos, t, bt);
+        if failed(g) { return g.t_unit; }
+    }
+    g.cov_top = match_base;
+    if u.k == TK.Int && !wild { error(g, pos, "a match over an integer needs a _ arm"); return g.t_unit; }
+    if u.k == TK.Enum && !wild {
+        for k in 0..g.enums[u.a].n {
+            if (seen >> k) & 1 == 0 {
+                var m: u8[>..] = [];
+                format(m, f"match is not exhaustive: missing {name_text(a, src, g.vars[g.enums[u.a].first + k].name)}");
+                error(g, pos, m);
+                return g.t_unit;
+            }
+        }
+    }
+    return t;
+}
+
+fn fresh_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, seen: u64, v: i64, name: i64) -> bool {
+    if (seen >> v) & 1 == 1 {
+        var m: u8[>..] = [];
+        format(m, f"variant {name_text(a, src, name)} is matched twice");
+        error(g, pos, m);
+        return false;
+    }
+    return true;
+}
+
+// The bits of v at type t in an order compared unsigned (§8.1's ranges).
+fn ordered(g: Prog&, t: i64, v: u64) -> u64 {
+    return if signed_ik(ik(g, t)) { v ^ 9223372036854775808 } else { v };
+}
+
+fn pattern_text(a: hast::Ast&, src: const u8[:], pi: hast::PatItem) -> const u8[:] {
+    let end = if pi.hi >= 0 { a.nodes[pi.hi].end } else { a.nodes[pi.lo].end };
+    return src[a.nodes[pi.lo].pos..end];
+}
+
+// Whether pattern item `it`, [lo, hi), can select its arm (§8.1): it is
+// not empty, overlaps no item before it in its arm (from arm_base), and is
+// not covered by the earlier arms (from match_base). Its values are then
+// added as (first, last, item) in ordered bits.
+fn pattern_selects(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, it: i64, lo: u64, hi: u64, match_base: i64, arm_base: i64) -> bool {
+    let pi = a.patitems[it];
+    let pos = a.nodes[pi.lo].pos;
+    let l = ordered(g, t, lo);
+    let h = ordered(g, t, hi);
+    if pi.hi >= 0 && l >= h { error(g, pos, "empty range in match pattern"); return false; }
+    let last = if pi.hi >= 0 { h - 1 } else { l };
+    var k = arm_base;
+    while k < g.cov_top {
+        if g.cov[k] <= last && l <= g.cov[k + 1] {
+            var m: u8[>..] = [];
+            format(m, f"match patterns {pattern_text(a, src, a.patitems[g.cov[k + 2] as! i64])} and {pattern_text(a, src, pi)} overlap");
+            error(g, pos, m);
+            return false;
+        }
+        k += 3;
+    }
+    // Covered by earlier arms: walk from l over the intervals before arm_base.
+    var cur = l;
+    var covered = true;
+    var going = true;
+    while going {
+        var found = false;
+        var j = match_base;
+        while j < arm_base {
+            if g.cov[j] <= cur && cur <= g.cov[j + 1] {
+                found = true;
+                if g.cov[j + 1] >= last { going = false; } else { cur = g.cov[j + 1] + 1; }
+                break;
+            }
+            j += 3;
+        }
+        if !found { covered = false; going = false; }
+    }
+    if covered && arm_base > match_base {
+        var m: u8[>..] = [];
+        format(m, f"match pattern {pattern_text(a, src, pi)} never matches: earlier arms match all of its values");
+        error(g, pos, m);
+        return false;
+    }
+    push_cov(g, l);
+    push_cov(g, last);
+    push_cov(g, it as! u64);
+    return true;
+}
+
+fn push_cov(g: Prog&, v: u64) {
+    if g.cov_top < g.cov.len { g.cov[g.cov_top] = v; } else { g.cov.push(v); }
+    g.cov_top++;
+}
+
+// An integer pattern's constant: a literal, optionally negated, as the bits
+// of type t; it must fit t (§8.1). Named constants are not built yet.
+fn pattern_const(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> u64, bool {
+    var neg = false;
+    var x = e;
+    match a.nodes[e].e {
+        Unary u => { if u.op == htok::Kind.Minus { neg = true; x = u.expr; } },
+        _ => {},
+    }
+    match a.nodes[x].e {
+        IntLit l => {
+            let tk = a.toks[l.tok];
+            var v: u64 = 0;
+            if tk.kind == htok::Kind.CharLit { v = hlex::char_value(src, tk); } else { let w, ok = hlex::int_value(src, tk); v = w; }
+            if !const_fits(g, t, neg, v) { const_error(g, a, src, a.nodes[e].pos, neg, v, t); return 0, false; }
+            return if neg { 0 - v } else { v }, true;
+        },
+        _ => {},
+    }
+    unsupported(g, a.nodes[e].pos, "a named constant in a pattern");
+    return 0, false;
+}

@@ -1,0 +1,480 @@
+// `--witness` (a debugging aid): the obligations honki records (targets
+// §5.2) that are decidable also run, each as a check whose message names its
+// kind and place, `honk-witness <kind> <line>:<col>`, so a run shows the
+// first obligation it finds false. It covers proof `assert`s, contracts and
+// loop invariants of every function, loop and function `decreases` of
+// `verified(total)` functions, refined bindings, casts and parameters, and
+// the discharge of tracked values held by locals, temporaries and by-value
+// parameters whose struct types are written or built in place. It misses a
+// value moved out of part of a local (the local is skipped), arrays, enums,
+// `calc` steps, and `proof` and `spec` declarations, which stay erased.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.core_ast_decls;
+import .clone;
+import .clone_walk;
+import .runtime_contracts;
+import .runtime_invariants;
+import .erase_tracked;
+import proof.proof_state;
+
+fn witness_bin(op: core::TType, lhs: i64, rhs: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.Binary { op: op, lhs: lhs, rhs: rhs }, line);
+}
+
+// Replaces each `it` (or each name `from`) in nid with a copy of `path`.
+fn witness_subst(nid: i64, from: i64, path: i64) {
+    if nid < 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        Ident id => {
+            if id.name == from && id.ns == 0 {
+                let copy = clone::clone_tree(path);
+                let kind = core::Core::nodes()[copy].kind;
+                core::Core::nodes()[nid].kind = kind;
+            }
+            return;
+        },
+        FnDecl _ => { return; },
+        _ => {},
+    }
+    clone::children(nid) { c => witness_subst(c, from, path) };
+}
+
+// The struct a type names, or -1.
+fn witness_struct(ty: i64) -> i64 {
+    if ty < 0 { return -1; }
+    var name = 0;
+    match core::Core::types()[ty].kind {
+        Struct s => { return s.st; },
+        Unresolved u => { name = u.name; },
+        Generic g => { name = g.name; },
+        _ => { return -1; },
+    }
+    for st in 0..core::Core::structs().len { if core::Core::structs()[st].name == name { return st; } }
+    return -1;
+}
+
+// Whether a value of struct st holds a tracked value with a discharge clause.
+fn witness_holds(st: i64, depth: i64) -> bool {
+    if st < 0 || depth > 40 { return false; }
+    let s = core::Core::structs()[st];
+    if s.is_tracked && s.discharge_req >= 0 { return true; }
+    for i in 0..core::len(s.fields) {
+        if witness_holds(witness_struct(core::Core::fields()[core::at(s.fields, i)].ty), depth + 1) { return true; }
+    }
+    return false;
+}
+
+// The discharge checks of the value at `path`, of struct st, and of the
+// tracked values its fields hold, appended to stmts.
+fn witness_discharges(st: i64, path: i64, line: core::Line, stmts: core::List, depth: i64) -> core::List {
+    if st < 0 || depth > 40 { return stmts; }
+    var out = stmts;
+    let s = core::Core::structs()[st];
+    if s.is_tracked && s.discharge_req >= 0 {
+        let cond = clone::clone_tree(s.discharge_req);
+        witness_subst(cond, core::intern("it"), path);
+        out = core::push(out, witness_check(cond, "discharge", line));
+    }
+    for i in 0..core::len(s.fields) {
+        let f = core::Core::fields()[core::at(s.fields, i)];
+        let fst = witness_struct(f.ty);
+        if !witness_holds(fst, depth + 1) { continue; }
+        let sub = core::new_node(core::NodeKind.Dot { obj: clone::clone_tree(path), name: f.name, ns: 0, incomplete: false }, line);
+        out = witness_discharges(fst, sub, line, out, depth + 1);
+    }
+    return out;
+}
+
+// The function a call's callee names, or -1.
+fn witness_callee(callee: i64, ns: i64) -> i64 {
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            let qns = if id.ns == 0 { ns } else { id.ns };
+            for i in 0..core::Core::functions().len {
+                let sf = core::Core::functions()[i];
+                if sf.name == id.name && (sf.ns == qns || sf.ns == 0) && !sf.is_nested { return i; }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The struct a declaration's initializer builds: a literal, or a call of a
+// function whose result type is written.
+fn witness_init_struct(init0: i64, ns: i64) -> i64 {
+    var init = init0;
+    var going = true;
+    while going {
+        match core::Core::nodes()[init].kind {
+            ProofBy p => { init = p.expr; },
+            _ => { going = false; },
+        }
+    }
+    match core::Core::nodes()[init].kind {
+        StructLit sl => { return witness_struct(sl.ty); },
+        Call c => {
+            let f = witness_callee(c.callee, ns);
+            if f >= 0 && core::len(core::Core::functions()[f].rets) == 1 {
+                return witness_struct(core::at(core::Core::functions()[f].rets, 0));
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether a path rooted at `vname` (`vname.f...`, not `vname` itself) is
+// read as a whole value anywhere in nid: a possible partial move.
+fn witness_part_moved(nid: i64, vname: i64, st: i64) -> bool {
+    if nid < 0 { return false; }
+    var found = false;
+    match core::Core::nodes()[nid].kind {
+        Assign a => { found = witness_is_part(a.rhs, vname, st); },
+        VarDecl v => { for i in 0..core::len(v.inits) { if witness_is_part(core::at(v.inits, i), vname, st) { found = true; } } },
+        Return r => { for i in 0..core::len(r.vals) { if witness_is_part(core::at(r.vals, i), vname, st) { found = true; } } },
+        Call c => { for i in 0..core::len(c.args) { if witness_is_part(core::at(c.args, i), vname, st) { found = true; } } },
+        StructLit s => { for i in 0..core::len(s.inits) { if witness_is_part(core::Core::inits()[core::at(s.inits, i)].val, vname, st) { found = true; } } },
+        Block b => { if b.tail >= 0 && witness_is_part(b.tail, vname, st) { found = true; } },
+        _ => {},
+    }
+    if found { return true; }
+    clone::children(nid) { c => if witness_part_moved(c, vname, st) { found = true; } };
+    return found;
+}
+
+// Whether nid is a path `vname.f...` whose value holds tracked ones (st is
+// vname's struct): reading it as a whole value moves part of vname.
+fn witness_is_part(nid: i64, vname: i64, st: i64) -> bool {
+    match core::Core::nodes()[nid].kind {
+        Dot d => {
+            if witness_root(d.obj) != vname { return false; }
+            var locals: i64[>..] = [vname, st];
+            return witness_holds(witness_path_struct(nid, locals), 0);
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// The local a path `x.f.g` starts from, or 0.
+fn witness_root(nid: i64) -> i64 {
+    match core::Core::nodes()[nid].kind {
+        Ident id => { return if id.ns == 0 { id.name } else { 0 }; },
+        Dot d => { return witness_root(d.obj); },
+        _ => { return 0; },
+    }
+    return 0;
+}
+
+// The struct of path `x.f...` given the locals' structs, or -1.
+fn witness_path_struct(nid: i64, locals: i64[>..]&) -> i64 {
+    match core::Core::nodes()[nid].kind {
+        Ident id => {
+            var i = locals.len - 2;
+            while i >= 0 { if locals[i] == id.name && id.ns == 0 { return locals[i + 1]; } i -= 2; }
+            return -1;
+        },
+        Dot d => {
+            let st = witness_path_struct(d.obj, locals);
+            if st < 0 { return -1; }
+            let fs = core::Core::structs()[st].fields;
+            for i in 0..core::len(fs) {
+                let f = core::Core::fields()[core::at(fs, i)];
+                if f.name == d.name { return witness_struct(f.ty); }
+            }
+            return -1;
+        },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+struct WitnessFn { fid: i64, ns: i64, total: bool, measure: i64, serial: i64, dline: core::Line }
+
+fn witness_fresh(what: const u8[:], w: WitnessFn&) -> i64 {
+    var text: u8[>..] = [];
+    format(text, f"#honk_witness_{what}_{w.fid}_{w.serial}");
+    w.serial++;
+    return core::intern(text);
+}
+
+// The refinement predicate a written type carries (directly or through an
+// alias), or -1.
+fn witness_refinement(ty: i64) -> i64 {
+    if ty < 0 { return -1; }
+    match core::Core::types()[ty].kind {
+        Refined r => { return r.pred; },
+        Unresolved u => {
+            for a in 0..core::Core::aliases().len {
+                let al = core::Core::aliases()[a];
+                if al.name == u.name { return witness_refinement(al.ty); }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The discharge checks of a temporary statement `e;` that builds a struct
+// holding tracked values: `{ let t = e; checks }`, or -1.
+fn witness_temporary(stmt: i64, w: WitnessFn&) -> i64 {
+    var st = -1;
+    match core::Core::nodes()[stmt].kind {
+        StructLit _ => { st = witness_init_struct(stmt, w.ns); },
+        Call _ => { st = witness_init_struct(stmt, w.ns); },
+        _ => {},
+    }
+    if !witness_holds(st, 0) { return -1; }
+    let line = core::Core::nodes()[stmt].line;
+    let name = witness_fresh("tmp", w);
+    let moved = core::new_node(core::Core::nodes()[stmt].kind, line);
+    var stmts = core::one(contract_binding(name, moved, -1, line));
+    stmts = witness_discharges(st, contract_ident(name, line), line, stmts, 0);
+    return contract_block(stmts, -1, line);
+}
+
+// (Locals only grow: a name's latest declaration is found first.)
+// The new statements of a block: each statement, then after a declaration
+// the `defer` of its locals' discharges and the checks of its refinement.
+fn witness_block(nid: i64, w: WitnessFn&, locals: i64[>..]&) {
+    match core::Core::nodes()[nid].kind {
+        Block b => {
+            var out = core::empty();
+            for i in 0..core::len(b.stmts) {
+                let s = core::at(b.stmts, i);
+                let tmp = witness_temporary(s, w);
+                if tmp >= 0 { out = core::push(out, tmp); continue; }
+                witness_walk(s, w, locals);
+                out = core::push(out, s);
+                match core::Core::nodes()[s].kind {
+                    VarDecl vd => {
+                        let n = if core::len(vd.names) < core::len(vd.inits) { core::len(vd.names) } else { core::len(vd.inits) };
+                        for j in 0..core::len(vd.names) {
+                            let vname = core::at(vd.names, j);
+                            let line = decl_name_line(s, vd.names, vname);
+                            let pred = witness_refinement(vd.ty);
+                            if pred >= 0 && !vd.is_const && !vd.is_global {
+                                let cond = clone::clone_tree(pred);
+                                witness_subst(cond, core::intern("it"), contract_ident(vname, line));
+                                out = core::push(out, witness_check(cond, "refinement", core::Core::nodes()[s].line));
+                            }
+                            var st = witness_struct(vd.ty);
+                            if st < 0 && j < n { st = witness_init_struct(core::at(vd.inits, j), w.ns); }
+                            locals.push(vname);
+                            locals.push(st);
+                            if !witness_holds(st, 0) || vd.is_global || vd.is_const || vd.by_ref { continue; }
+                            if is_var_consumed_in(b.stmts, i + 1, b.tail, vname) { continue; }
+                            var later = false;
+                            for k in i + 1..core::len(b.stmts) { if witness_part_moved(core::at(b.stmts, k), vname, st) { later = true; } }
+                            if b.tail >= 0 && (witness_part_moved(b.tail, vname, st) || witness_is_part(b.tail, vname, st)) { later = true; }
+                            if later { continue; }
+                            let checks = witness_discharges(st, contract_ident(vname, line), line, core::empty(), 0);
+                            out = core::push(out, core::new_node(core::NodeKind.Defer { v: contract_block(checks, -1, line) }, line));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if b.tail >= 0 { witness_walk(b.tail, w, locals); }
+            core::Core::nodes()[nid].kind = core::NodeKind.Block { stmts: out, tail: b.tail, broken_at: b.broken_at };
+        },
+        _ => {},
+    }
+}
+
+// Whether an expression may write state (so it is not copied into a check).
+fn witness_writes(nid: i64) -> bool {
+    if nid < 0 { return false; }
+    match core::Core::nodes()[nid].kind {
+        Call _ => { return true; },
+        Assign _ => { return true; },
+        IncDec _ => { return true; },
+        _ => {},
+    }
+    var found = false;
+    clone::children(nid) { c => if witness_writes(c) { found = true; } };
+    return found;
+}
+
+fn witness_measure(f: i64) -> i64 {
+    let cs = core::Core::functions()[f].contracts;
+    for i in 0..core::len(cs) {
+        let c = core::Core::contracts()[core::at(cs, i)];
+        if c.kind == core::ContractKind.Decreases { return core::at(cs, i); }
+    }
+    return -1;
+}
+
+// Whether function g's body names function f (a direct call).
+fn witness_calls(g: i64, f: i64) -> bool {
+    let body = core::Core::functions()[g].body;
+    return witness_names(body, core::Core::functions()[f].name);
+}
+
+fn witness_names(nid: i64, name: i64) -> bool {
+    if nid < 0 { return false; }
+    match core::Core::nodes()[nid].kind {
+        Ident id => { return id.name == name; },
+        _ => {},
+    }
+    var found = false;
+    clone::children(nid) { c => if witness_names(c, name) { found = true; } };
+    return found;
+}
+
+// A call within a `verified(total)` function's cycle: check the callee's
+// measure on the arguments against the caller's at entry.
+fn witness_call(nid: i64, w: WitnessFn&) {
+    if !w.total || w.measure == 0 { return; }
+    match core::Core::nodes()[nid].kind {
+        Call c => {
+            let g = witness_callee(c.callee, w.ns);
+            if g < 0 { return; }
+            let gm = witness_measure(g);
+            if gm < 0 || (g != w.fid && !witness_calls(g, w.fid)) { return; }
+            let ps = core::Core::functions()[g].params;
+            if core::len(ps) != core::len(c.args) { return; }
+            for i in 0..core::len(c.args) { if witness_writes(core::at(c.args, i)) { return; } }
+            let cond = clone::clone_tree(core::Core::contracts()[gm].expr);
+            // Substitute through fresh names first, so an argument naming a
+            // parameter is not substituted twice.
+            var tmp = core::empty();
+            for i in 0..core::len(ps) {
+                let t = witness_fresh("arg", w);
+                tmp = core::push(tmp, t);
+                witness_subst(cond, core::Core::params()[core::at(ps, i)].name, contract_ident(t, w.dline));
+            }
+            for i in 0..core::len(ps) { witness_subst(cond, core::at(tmp, i), core::at(c.args, i)); }
+            let line = core::Core::nodes()[nid].line;
+            let lt = witness_bin(core::TType.Lt, cond, contract_ident(w.measure, line), line);
+            let call = core::new_node(core::Core::nodes()[nid].kind, line);
+            core::Core::nodes()[nid].kind = core::NodeKind.Block {
+                stmts: core::one(witness_check(lt, "decreases", w.dline)), tail: call, broken_at: -1 };
+        },
+        _ => {},
+    }
+}
+
+fn witness_walk(nid: i64, w: WitnessFn&, locals: i64[>..]&) {
+    if nid < 0 { return; }
+    let line = core::Core::nodes()[nid].line;
+    match core::Core::nodes()[nid].kind {
+        FnDecl _ => { return; },
+        ProofBy p => { witness_walk(p.expr, w, locals); return; },
+        CalcStmt _ => { return; },
+        ContractStmt _ => { return; },
+        AssertStmt a => {
+            if contract_decidable(a.expr, w.ns, core::empty()) {
+                let chk = witness_check(clone::clone_tree(a.expr), "assert", line);
+                core::Core::nodes()[nid].kind = core::Core::nodes()[chk].kind;
+            }
+            return;
+        },
+        Block _ => { witness_block(nid, w, locals); return; },
+        Assign a => {
+            // Overwriting a value that holds tracked ones drops the old one.
+            witness_walk(a.rhs, w, locals);
+            let st = witness_path_struct(a.lhs, locals);
+            if a.op == core::TType.Assign && witness_holds(st, 0) && !witness_writes(a.lhs) {
+                let checks = witness_discharges(st, a.lhs, line, core::empty(), 0);
+                let assign = core::new_node(core::Core::nodes()[nid].kind, line);
+                core::Core::nodes()[nid].kind = core::NodeKind.Block { stmts: core::push(checks, assign), tail: -1, broken_at: -1 };
+            }
+            return;
+        },
+        AsCast c => {
+            witness_walk(c.expr, w, locals);
+            let pred = witness_refinement(c.ty);
+            if pred >= 0 {
+                let name = witness_fresh("cast", w);
+                let cast = core::new_node(core::Core::nodes()[nid].kind, line);
+                let cond = clone::clone_tree(pred);
+                witness_subst(cond, core::intern("it"), contract_ident(name, line));
+                var stmts = core::one(contract_binding(name, cast, -1, line));
+                stmts = core::push(stmts, witness_check(cond, "refinement", line));
+                core::Core::nodes()[nid].kind = core::NodeKind.Block { stmts: stmts, tail: contract_ident(name, line), broken_at: -1 };
+            }
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) { c => witness_walk(c, w, locals) };
+    witness_call(nid, w);
+}
+
+// Under `--witness-proofs`, a `spec fn` with a decidable body becomes an
+// ordinary function, and a `proof` with one checks its claim when called:
+// `proof p(x) e` becomes `fn p(x) { check(e) }` (the `by` block is dropped).
+fn witness_unerase() {
+    for fid in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[fid];
+        if sf.body < 0 || sf.is_property || sf.is_by_only { continue; }
+        if !contract_decidable(sf.body, sf.ns, core::empty()) { continue; }
+        if sf.is_spec {
+            core::Core::functions()[fid].is_spec = false;
+        } else if sf.is_proof && sf.name != 0 && core::len(sf.rets) == 0 {
+            var stmts = core::empty();
+            var claim = sf.body;
+            match core::Core::nodes()[sf.body].kind {
+                Block b => { if b.tail < 0 { continue; } stmts = b.stmts; claim = b.tail; },
+                _ => {},
+            }
+            let chk = witness_check(claim, "proof", sf.line);
+            core::Core::functions()[fid].body = contract_block(core::push(stmts, chk), -1, sf.line);
+            core::Core::functions()[fid].is_proof = false;
+            core::Core::functions()[fid].is_demand = false;
+            core::Core::functions()[fid].by_block = -1;
+        }
+    }
+}
+
+// Each function's body gets its checks: entry checks of its refined
+// parameters, its measure, and its by-value parameters' discharges, then
+// its body's.
+fn lower_witness() {
+    for fid in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[fid];
+        if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only { continue; }
+        var w = WitnessFn { fid: fid, ns: sf.ns, total: witness_is_total(sf), measure: 0, serial: 0, dline: sf.line };
+        let body = clone::clone_tree(sf.body);
+        var entry = core::empty();
+        var locals: i64[>..] = [];
+        for i in 0..core::len(sf.params) {
+            let p = core::Core::params()[core::at(sf.params, i)];
+            let pred = witness_refinement(p.ty);
+            if pred >= 0 {
+                let cond = clone::clone_tree(pred);
+                witness_subst(cond, core::intern("it"), contract_ident(p.name, p.line));
+                entry = core::push(entry, witness_check(cond, "refinement-parameter", p.line));
+            }
+            let st = witness_struct(p.ty);
+            locals.push(p.name);
+            locals.push(st);
+            if !witness_holds(st, 0) { continue; }
+            var stmts = core::empty();
+            match core::Core::nodes()[body].kind { Block b => { stmts = b.stmts; }, _ => {} }
+            var tail = -1;
+            match core::Core::nodes()[body].kind { Block b => { tail = b.tail; }, _ => {} }
+            if is_var_consumed_in(stmts, 0, tail, p.name) || witness_part_moved(body, p.name, st) { continue; }
+            let checks = witness_discharges(st, contract_ident(p.name, p.line), p.line, core::empty(), 0);
+            entry = core::push(entry, core::new_node(core::NodeKind.Defer { v: contract_block(checks, -1, p.line) }, p.line));
+        }
+        let m = witness_measure(fid);
+        if w.total && m >= 0 {
+            let c = core::Core::contracts()[m];
+            w.measure = witness_fresh("measure", w);
+            w.dline = c.line;
+            entry = core::push(entry, contract_binding(w.measure, clone::clone_tree(c.expr), -1, c.line));
+            let ge = witness_bin(core::TType.GtEq, contract_ident(w.measure, c.line), inv_int(0, c.line), c.line);
+            entry = core::push(entry, witness_check(ge, "decreases", c.line));
+        }
+        witness_walk(body, w, locals);
+        if core::len(entry) == 0 { core::Core::functions()[fid].body = body; continue; }
+        core::Core::functions()[fid].body = contract_block(entry, body, sf.line);
+    }
+}
