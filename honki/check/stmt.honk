@@ -1,0 +1,280 @@
+// Statements and control expressions (language §6.4, §6.5, §14.1). A
+// construct that cannot complete (return, break, continue, a call of a
+// diverging builtin, a block ending in one) has type never.
+namespace chk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .call;
+
+// Brings a refinement's binder into scope at a fresh frame slot of type t
+// and checks its predicate; the slot's offset.
+fn check_pred(g: Prog&, a: ast::Ast&, src: const u8[:], pred: i64, binder: i64, t: i64) -> i64 {
+    let mark = g.scopes.len;
+    let off = bind(g, binder, t, false, false);
+    expect(g, a, src, pred, g.t_bool);
+    g.scopes.resize(mark);
+    return off;
+}
+
+// The type two branches join at (§6.4): never gives way to the other.
+fn join(g: Prog&, a: ast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> i64 {
+    if x == g.t_never { return y; }
+    if y == g.t_never { return x; }
+    if widens(g, x, y) { return y; }
+    if widens(g, y, x) { return x; }
+    if !failed(g) { mismatch(g, a, src, pos, x, y); }
+    return x;
+}
+
+fn check_block(g: Prog&, a: ast::Ast&, src: const u8[:], stmts: ast::List, tail: i64, want: i64) -> i64 {
+    let mark = g.scopes.len;
+    var t = g.t_unit;
+    for i in 0..stmts.n {
+        let s = ast::at(a, stmts, i);
+        let st = check(g, a, src, s, -1);
+        if st == g.t_never { t = g.t_never; }
+        match a.nodes[s].e {
+            Guard x => { if x.else_b < 0 && tail >= 0 { unsupported(g, a.nodes[s].pos, "a guard; in a block with a value"); } },
+            _ => {},
+        }
+    }
+    if tail >= 0 {
+        let tt = check(g, a, src, tail, want);
+        t = if t == g.t_never { g.t_never } else { tt };
+    }
+    g.scopes.resize(mark);
+    return t;
+}
+
+fn in_loop(g: Prog&, a: ast::Ast&, e: i64, what: const u8[:]) {
+    if g.loops == 0 { error(g, a.nodes[e].pos, what); }
+}
+
+fn check_stmt(g: Prog&, a: ast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
+    let n = a.nodes[e];
+    match n.e {
+        Block b => { return check_block(g, a, src, b.stmts, b.tail, want); },
+        If x => {
+            expect(g, a, src, x.cond, g.t_bool);
+            let t = check(g, a, src, x.then_b, want);
+            if x.else_b < 0 { return g.t_unit; }
+            let f = check(g, a, src, x.else_b, if t == g.t_never { want } else { settle(g, t) });
+            return join(g, a, src, n.pos, settle(g, t), settle(g, f));
+        },
+        While w => {
+            expect(g, a, src, w.cond, g.t_bool);
+            g.loops++;
+            check(g, a, src, w.body, -1);
+            g.loops--;
+            return g.t_unit;
+        },
+        Loop l => {
+            g.loops++;
+            check(g, a, src, l.body, -1);
+            g.loops--;
+            return if breaks(a, l.body) { g.t_unit } else { g.t_never };
+        },
+        For f => { check_for(g, a, src, e, f.by_ref, f.name, f.var_ty, f.idx, f.idx_ty, f.iter, f.body); return g.t_unit; },
+        Return r => {
+            if r.from.tok >= 0 { unsupported(g, n.pos, "return ... from"); return g.t_never; }
+            if r.vals.n == 0 {
+                if g.ret != g.t_unit && !failed(g) { error(g, n.pos, "return without a value in a function with a result"); }
+            } else {
+                if r.vals.n > 1 { unsupported(g, n.pos, "returning several values"); }
+                expect(g, a, src, ast::at(a, r.vals, 0), g.ret);
+            }
+            return g.t_never;
+        },
+        Break b => {
+            if b.val >= 0 { unsupported(g, n.pos, "break with a value"); }
+            in_loop(g, a, e, "break outside a loop");
+            return g.t_never;
+        },
+        Continue => { in_loop(g, a, e, "continue outside a loop"); return g.t_never; },
+        Assign x => { check_assign(g, a, src, e, x.op, x.lhs, x.rhs); return g.t_unit; },
+        IncDec x => {
+            let t = check(g, a, src, x.lhs, -1);
+            assignable(g, a, src, x.lhs);
+            if !is_int(g, t) && !failed(g) { error(g, n.pos, "++ and -- need an integer"); }
+            return g.t_unit;
+        },
+        VarDecl v => { check_var(g, a, src, e, v.kind, v.names, v.ty, v.inits, v.rebind); return g.t_unit; },
+        Guard x => {
+            expect(g, a, src, x.cond, g.t_bool);
+            if x.else_b < 0 { return g.t_unit; }   // `guard c;` skips the rest of its block
+            let t = check(g, a, src, x.else_b, -1);
+            if t != g.t_never && !failed(g) { error(g, n.pos, "a guard's else block must not complete"); }
+            return g.t_unit;
+        },
+        Assert x => { expect(g, a, src, x.expr, g.t_bool); return g.t_unit; },
+        Contract c => {
+            match c.kind {
+                Invariant => { expect(g, a, src, c.expr, g.t_bool); },
+                _ => { expect(g, a, src, c.expr, -1); },
+            }
+            return g.t_unit;
+        },
+        Reveal _ => { return g.t_unit; },
+        _ => { unsupported(g, n.pos, "this statement or expression"); return g.t_unit; },
+    }
+    return g.t_unit;
+}
+
+// Whether a loop body has a `break` of its own (not of a nested loop).
+fn breaks(a: ast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        Break _ => { return true; },
+        While _ => { return false; },
+        Loop _ => { return false; },
+        For _ => { return false; },
+        Block b => {
+            for i in 0..b.stmts.n { if breaks(a, ast::at(a, b.stmts, i)) { return true; } }
+            return breaks(a, b.tail);
+        },
+        If x => { return breaks(a, x.then_b) || breaks(a, x.else_b); },
+        Guard x => { return breaks(a, x.else_b); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn assignable(g: Prog&, a: ast::Ast&, src: const u8[:], e: i64) {
+    if failed(g) { return; }
+    if !is_place(g, a, e) { error(g, a.nodes[e].pos, "cannot assign to this expression"); return; }
+    let root = place_root(a, e);
+    if root < 0 { return; }
+    let k = lookup_by_offset(g, g.naux[root]);
+    if k >= 0 && !g.scopes[k].mutable && !g.nref[root] {
+        var m: u8[>..] = [];
+        format(m, f"cannot assign to immutable binding {name_text(a, src, g.scopes[k].name)}");
+        error(g, a.nodes[e].pos, m);
+    }
+}
+
+// The local a place starts from (through fields and array elements, not
+// through slices), or -1.
+fn place_root(a: ast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident _ => { return e; },
+        Dot d => { return place_root(a, d.obj); },
+        Index x => { return place_root(a, x.obj); },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+fn lookup_by_offset(g: Prog&, off: i64) -> i64 {
+    var i = g.scopes.len - 1;
+    while i >= 0 { if g.scopes[i].offset == off { return i; } i--; }
+    return -1;
+}
+
+fn check_assign(g: Prog&, a: ast::Ast&, src: const u8[:], e: i64, op: tok::Kind, lhs: ast::List, rhs: ast::List) {
+    if lhs.n != 1 || rhs.n != 1 { unsupported(g, a.nodes[e].pos, "a multiple assignment"); return; }
+    if op == tok::Kind.DotAssign { unsupported(g, a.nodes[e].pos, "a reference rebinding .="); return; }
+    let l = ast::at(a, lhs, 0);
+    let r = ast::at(a, rhs, 0);
+    let t = check(g, a, src, l, -1);
+    assignable(g, a, src, l);
+    if op == tok::Kind.Assign { expect(g, a, src, r, t); return; }
+    if op == tok::Kind.ShlEq || op == tok::Kind.ShrEq { check(g, a, src, r, -1); }
+    else { expect(g, a, src, r, t); }
+    if !is_int(g, t) && !(t == g.t_bool && (op == tok::Kind.AndEq || op == tok::Kind.OrEq || op == tok::Kind.XorEq)) && !failed(g) {
+        error(g, a.nodes[e].pos, "a compound assignment needs integers");
+    }
+}
+
+fn check_var(g: Prog&, a: ast::Ast&, src: const u8[:], e: i64, kind: ast::DeclKind, names: ast::List, tn: i64, inits: ast::List, rebind: bool) {
+    let pos = a.nodes[e].pos;
+    if names.n != 1 || inits.n != 1 { unsupported(g, pos, "a declaration of several names or without a value"); return; }
+    if rebind { unsupported(g, pos, "a reference binding .="); return; }
+    match kind {
+        Atomic => { unsupported(g, pos, "an atomic local"); return; },
+        _ => {},
+    }
+    let init = ast::at(a, inits, 0);
+    var t = -1;
+    if tn >= 0 { t = resolve(g, a, src, tn); }
+    var is_ref = false;
+    if t >= 0 && g.types[t].k == TK.Ref {
+        let target = g.types[t].a;
+        let it = check(g, a, src, init, target);
+        if g.types[it].k == TK.Ref { if g.types[it].a != target && !failed(g) { mismatch(g, a, src, pos, t, it); } }
+        else {
+            if !widens(g, it, target) && !failed(g) { mismatch(g, a, src, pos, target, it); }
+            if !is_place(g, a, init) { unsupported(g, pos, "a reference to a temporary"); }
+        }
+        t = target;
+        is_ref = true;
+    } else if t >= 0 {
+        expect(g, a, src, init, t);
+    } else {
+        t = settle(g, check(g, a, src, init, -1));
+        if g.types[t].k == TK.Ref { t = g.types[t].a; is_ref = true; }
+        if t == g.t_never || t == g.t_unit { unsupported(g, pos, "a binding of () or never"); }
+    }
+    let mutable = kind == ast::DeclKind.Var;
+    let pred, binder = refinement(g, a, src, tn);
+    if pred >= 0 { g.nx[e] = pred; let slot = check_pred(g, a, src, pred, binder, t); g.nx[pred] = slot; }
+    let off = bind(g, ast::at(a, names, 0), t, mutable, is_ref);
+    res(g, e, R_LOCAL, off);
+    g.nref[e] = is_ref;
+    g.nty[e] = t;
+}
+
+fn check_for(g: Prog&, a: ast::Ast&, src: const u8[:], e: i64, by_ref: bool, name: i64, var_ty: i64, idx: i64, idx_ty: i64, iter: i64, body: i64) {
+    let mark = g.scopes.len;
+    var t = g.t_i64;
+    match a.nodes[iter].e {
+        Range r => {
+            if by_ref { error(g, a.nodes[e].pos, "cannot iterate an integer range by reference"); return; }
+            if var_ty >= 0 {
+                t = resolve(g, a, src, var_ty);
+                expect(g, a, src, r.lo, t);
+                expect(g, a, src, r.hi, t);
+            } else {
+                let lt = check(g, a, src, r.lo, -1);
+                let ht = check(g, a, src, r.hi, lt);
+                t = if flexible(a, r.lo) { ht } else { lt };
+                if flexible(a, r.lo) { check(g, a, src, r.lo, t); }
+            }
+            if !is_int(g, t) && !failed(g) { error(g, a.nodes[iter].pos, "a range needs integers"); }
+            set(g, iter, t);
+            res(g, e, R_LOCAL, bind(g, name, t, false, false));
+            if idx >= 0 { unsupported(g, a.nodes[e].pos, "an index binder on a range"); }
+        },
+        _ => {
+            let at = settle(g, check(g, a, src, iter, -1));
+            let u = g.types[at];
+            if u.k != TK.Array && u.k != TK.Slice { unsupported(g, a.nodes[iter].pos, "a for over a count or another type"); return; }
+            t = u.a;
+            res(g, e, R_LOCAL, bind(g, name, t, false, by_ref));
+            if idx >= 0 {
+                var it = g.t_i64;
+                if idx_ty >= 0 {
+                    it = resolve(g, a, src, idx_ty);
+                    if u.k == TK.Array && is_int(g, it) && u.b > 0 && !const_fits(g, it, false, (u.b - 1) as! u64) {
+                        var m: u8[>..] = [];
+                        m.append("an index into ");
+                        type_name(g, a, src, at, m);
+                        format(m, f" can reach {u.b - 1}, which ");
+                        type_name(g, a, src, it, m);
+                        m.append(" does not hold");
+                        error(g, a.nodes[e].pos, m);
+                        return;
+                    }
+                    if u.k != TK.Array { unsupported(g, a.nodes[e].pos, "a typed index binder over a slice"); return; }
+                }
+                g.nx[e] = bind(g, idx, it, false, false);
+            }
+        },
+    }
+    g.loops++;
+    check(g, a, src, body, -1);
+    g.loops--;
+    g.scopes.resize(mark);
+}

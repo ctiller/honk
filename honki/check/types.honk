@@ -1,0 +1,181 @@
+// The reference checker's types (language §3) and the checked program it
+// gives honki (targets §5.1). Types are interned in `Prog.types`, so two
+// types are equal exactly when their ids are. Every type has a layout in
+// cells: a scalar, reference or slice is one cell, a struct its fields' in
+// order, a fixed array its elements', `()` none.
+namespace chk;
+import syntax.ast;
+import .decls;
+
+enum TK { Unit, Never, Bool, Int, Struct, Array, Slice, Ref, Str }
+
+// a, b, c by kind: Int (a: the int kind below), Struct (a: struct id),
+// Array (a: element, b: length), Slice (a: element, b: 1 if const), Ref
+// (a: target, b: 1 if const). Str is the type of a string literal before
+// it meets a destination: a `const u8[:]`.
+struct Ty { k: TK, a: i64, b: i64, c: i64 }
+
+// Int kinds, numbered as value.honk's scalar codes.
+let I8: i64 = 3;
+let I16: i64 = 4;
+let I32: i64 = 5;
+let I64: i64 = 6;
+let U8: i64 = 7;
+let U16: i64 = 8;
+let U32: i64 = 9;
+let U64: i64 = 10;
+
+// A struct declaration's checked form: its fields are flds[first..first+n].
+struct SInfo { decl: i64, name: i64, first: i64, n: i64, size: i64, done: bool }
+struct FInfo { name: i64, ty: i64, offset: i64, default: i64, pos: i64 }
+
+// A function's checked signature; its parameters are pinfo[first..first+n],
+// each with its frame offset. `ret` is its result type, kept for the
+// ensures clauses at `rslot`; `frame` its frame's size in cells, known
+// once its body is checked.
+struct FnInfo { decl: i64, name: i64, first: i64, n: i64, ret: i64, frame: i64, rslot: i64, old_first: i64, old_n: i64, kind: ast::FnKind, verified: bool, total: bool, pos: i64 }
+struct PInfo { name: i64, ty: i64, offset: i64, pred: i64, pos: i64 }
+
+// A name in scope: a local at a frame offset.
+// (name -1 is a refinement's `it`.)
+struct Scope { name: i64, ty: i64, offset: i64, mutable: bool, is_ref: bool }
+
+// How a node resolved (Prog.nres), by node kind:
+//   Ident: R_LOCAL (aux: frame offset), R_FN (aux: function id)
+//   Call: R_FN (aux: function id), R_BUILTIN (aux: builtin id), R_METHOD
+//   Dot: R_FIELD (aux: offset in cells), R_LEN
+//   Binary: R_OPERANDS (aux: the operands' common type)
+let R_NONE: i64 = 0;
+let R_LOCAL: i64 = 1;
+let R_FN: i64 = 2;
+let R_BUILTIN: i64 = 3;
+let R_FIELD: i64 = 4;
+let R_LEN: i64 = 5;
+let R_OPERANDS: i64 = 6;
+let R_METHOD: i64 = 7;
+let R_TEMP: i64 = 8;     // a node evaluated into a frame temporary at aux
+
+root struct Prog {
+    types: Ty[>..] = [],
+    structs: SInfo[>..] = [],
+    flds: FInfo[>..] = [],
+    fns: FnInfo[>..] = [],
+    pinfo: PInfo[>..] = [],
+    aliases: i64[>..] = [],      // pairs: alias decl id, resolved type (or -1 while resolving)
+    nty: i64[>..] = [],          // per node: its type
+    nres: i64[>..] = [],         // per node: how it resolved (R_*)
+    naux: i64[>..] = [],         // per node: R_*'s detail
+    nref: bool[>..] = [],        // per node: its stored cell is a reference to follow
+    nx: i64[>..] = [],           // per node: a let's or cast's refinement predicate, or -1
+    scopes: Scope[>..<] = [],
+    frame: i64 = 0,              // the function being checked: its frame so far
+    ret: i64 = 0,                // its result type
+    cur: i64 = -1,               // its id
+    loops: i64 = 0,              // loops enclosing the current node
+    in_ensures: bool = false,
+    has_os: bool = false,        // the program imports os (print is its, language §12)    // checking an ensures clause, where old(e) may appear
+    olds: i64[>..] = [],         // the old(e) calls of each function, gathered per function
+    err_pos: i64 = -1,           // the first diagnostic: its offset and text
+    err: u8[>..] = [],
+    // Set with err when the program uses what honki does not define yet:
+    // it is then neither accepted nor rejected.
+    unsupported: bool = false,
+    // Well-known types.
+    t_unit: i64 = 0, t_never: i64 = 0, t_bool: i64 = 0, t_i64: i64 = 0, t_u8: i64 = 0, t_u64: i64 = 0,
+    t_str: i64 = 0, t_bytes: i64 = 0,
+}
+
+fn intern(g: Prog&, t: Ty) -> i64 {
+    for i in 0..g.types.len {
+        let u = g.types[i];
+        if u.k == t.k && u.a == t.a && u.b == t.b && u.c == t.c { return i; }
+    }
+    g.types.push(t);
+    return g.types.len - 1;
+}
+
+fn mk(g: Prog&, k: TK, a: i64, b: i64) -> i64 { return intern(g, Ty { k: k, a: a, b: b, c: 0 }); }
+fn int_ty(g: Prog&, ik: i64) -> i64 { return mk(g, TK.Int, ik, 0); }
+
+fn init_types(g: Prog&) {
+    g.t_unit = mk(g, TK.Unit, 0, 0);
+    g.t_never = mk(g, TK.Never, 0, 0);
+    g.t_bool = mk(g, TK.Bool, 0, 0);
+    g.t_i64 = int_ty(g, I64);
+    g.t_u8 = int_ty(g, U8);
+    g.t_u64 = int_ty(g, U64);
+    g.t_str = mk(g, TK.Str, 0, 0);
+    g.t_bytes = mk(g, TK.Slice, g.t_u8, 1);
+}
+
+fn kind(g: Prog&, t: i64) -> TK { return g.types[t].k; }
+fn is_int(g: Prog&, t: i64) -> bool { return t >= 0 && g.types[t].k == TK.Int; }
+fn ik(g: Prog&, t: i64) -> i64 { return g.types[t].a; }
+fn signed_ik(k: i64) -> bool { return k >= I8 && k <= I64; }
+fn width_ik(k: i64) -> i64 {
+    if k == I8 || k == U8 { return 8; }
+    if k == I16 || k == U16 { return 16; }
+    if k == I32 || k == U32 { return 32; }
+    return 64;
+}
+
+// The layout size in cells.
+fn size(g: Prog&, t: i64) -> i64 {
+    let u = g.types[t];
+    match u.k {
+        Unit => { return 0; },
+        Never => { return 0; },
+        Struct => { return g.structs[u.a].size; },
+        Array => { return u.b * size(g, u.a); },
+        _ => { return 1; },
+    }
+    return 1;
+}
+
+// A string literal's type at a destination: `const u8[:]`.
+fn settle(g: Prog&, t: i64) -> i64 { return if t == g.t_str { g.t_bytes } else { t }; }
+
+fn ik_name(k: i64) -> const u8[:] {
+    if k == I8 { return "i8"; }
+    if k == I16 { return "i16"; }
+    if k == I32 { return "i32"; }
+    if k == I64 { return "i64"; }
+    if k == U8 { return "u8"; }
+    if k == U16 { return "u16"; }
+    if k == U32 { return "u32"; }
+    return "u64";
+}
+
+// The type as the language writes it, appended to out.
+fn type_name(g: Prog&, a: ast::Ast&, src: const u8[:], t: i64, out: u8[>..]&) {
+    let u = g.types[t];
+    match u.k {
+        Unit => { out.append("()"); },
+        Never => { out.append("never"); },
+        Bool => { out.append("bool"); },
+        Int => { out.append(ik_name(u.a)); },
+        Str => { out.append("const u8[:]"); },
+        Struct => { out.append(name_text(a, src, g.structs[u.a].name)); },
+        Array => { type_name(g, a, src, u.a, out); format(out, f"[{u.b}]"); },
+        Slice => { if u.b == 1 { out.append("const "); } type_name(g, a, src, u.a, out); out.append("[:]"); },
+        Ref => { if u.b == 1 { out.append("const "); } type_name(g, a, src, u.a, out); out.append("&"); },
+    }
+}
+
+// Records the first diagnostic.
+fn error(g: Prog&, pos: i64, msg: const u8[:]) {
+    if g.err_pos >= 0 { return; }
+    g.err_pos = pos;
+    g.err.append(msg);
+}
+
+fn failed(g: Prog&) -> bool { return g.err_pos >= 0; }
+
+// Records that honki does not define a construct yet (targets §5.4: never
+// silently replaced by something else).
+fn unsupported(g: Prog&, pos: i64, what: const u8[:]) {
+    if g.err_pos >= 0 { return; }
+    g.err_pos = pos;
+    g.err.append(what);
+    g.unsupported = true;
+}

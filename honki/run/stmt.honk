@@ -1,0 +1,273 @@
+// Statements and control expressions (language §6.4, §6.5). A statement's
+// value is dropped; a block's value is its tail's. Obligations are recorded
+// as they are reached: an assert's, a refinement's at its binding, and a
+// loop's invariants and measure at its head (targets §5.2).
+namespace run;
+import syntax.ast;
+import syntax.token;
+import check.types;
+import .value;
+import .state;
+import .eval;
+import .call;
+
+fn exec(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
+    let n = a.nodes[e];
+    match n.e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let mark = st.sp;
+                let o = eval(g, a, src, st, ast::at(a, b.stmts, i));
+                if o.k == OUT_SKIP { st.sp = mark; return normal(); }
+                if o.k != OUT_NORMAL { return o; }
+                st.sp = mark;
+            }
+            if b.tail >= 0 { return eval(g, a, src, st, b.tail); }
+            return normal();
+        },
+        If x => {
+            let o = eval(g, a, src, st, x.cond);
+            if o.k != OUT_NORMAL { return o; }
+            if pop_bits(st) != 0 { return eval(g, a, src, st, x.then_b); }
+            if x.else_b >= 0 { return eval(g, a, src, st, x.else_b); }
+            return normal();
+        },
+        While w => { return run_loop(g, a, src, st, w.cond, w.body, -1, 0, 0, -1, -1, false); },
+        Loop l => { return run_loop(g, a, src, st, -1, l.body, -1, 0, 0, -1, -1, false); },
+        For f => { return run_for(g, a, src, st, e, f.by_ref, f.iter, f.body); },
+        Return r => {
+            if r.vals.n > 0 {
+                let o = eval(g, a, src, st, ast::at(a, r.vals, 0));
+                if o.k != OUT_NORMAL { return o; }
+            }
+            return ends(OUT_RETURN);
+        },
+        Break _ => { return ends(OUT_BREAK); },
+        Continue => { return ends(OUT_CONTINUE); },
+        Assign x => { return run_assign(g, a, src, st, e, x.op, ast::at(a, x.lhs, 0), ast::at(a, x.rhs, 0)); },
+        IncDec x => {
+            let p = place(g, a, src, st, x.lhs);
+            if p.k != OUT_NORMAL { return p; }
+            let c = cell(st, p.s, p.o);
+            if c.t < 0 { return stuck(); }
+            let v, ck = val::binary(if x.op == tok::Kind.Inc { val::O_ADD } else { val::O_SUB }, code(g, c.t), c.b, 1);
+            if ck != val::CK_NONE { return check_out(ck, n.pos); }
+            put(st, p.s, p.o, scalar(c.t, v.b));
+            return normal();
+        },
+        VarDecl v => { return run_var(g, a, src, st, e, ast::at(a, v.inits, 0)); },
+        Guard x => {
+            let o = eval(g, a, src, st, x.cond);
+            if o.k != OUT_NORMAL { return o; }
+            if pop_bits(st) != 0 { return normal(); }
+            if x.else_b < 0 { return ends(OUT_SKIP); }
+            let r = eval(g, a, src, st, x.else_b);
+            if r.k == OUT_NORMAL { return stuck(); }
+            return r;
+        },
+        Assert x => {
+            // A ghost assertion (HQ7: spec arithmetic is mathematical; until
+            // that is built, a Check while evaluating it records it as not
+            // holding).
+            let mark = st.sp;
+            let o = eval(g, a, src, st, x.expr);
+            let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
+            st.sp = mark;
+            record(st, OB_ASSERT, n.pos, o, holds);
+            return normal();
+        },
+        Contract _ => { return normal(); },   // a loop head's, run there
+        Reveal _ => { return normal(); },
+        _ => { return stuck(); },
+    }
+    return normal();
+}
+
+fn run_var(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, e: i64, init: i64) -> Out {
+    let t = g.nty[e];
+    let off = g.naux[e];
+    if g.nref[e] {
+        if g.types[g.nty[init]].k == chk::TK.Ref {
+            let o = eval(g, a, src, st, init);
+            if o.k != OUT_NORMAL { return o; }
+        } else {
+            let p = place(g, a, src, st, init);
+            if p.k != OUT_NORMAL { return p; }
+            push(st, ref_cell(st, g.nty[init], p.s, p.o));
+        }
+        store(st, st.frame, off, 1);
+    } else {
+        let o = eval(g, a, src, st, init);
+        if o.k != OUT_NORMAL { return o; }
+        store(st, st.frame, off, chk::size(g, t));
+    }
+    let pred = g.nx[e];
+    if pred >= 0 {
+        let size = chk::size(g, t);
+        let p = if g.nref[e] { follow(st, st.frame, off) } else { at(st.frame, off) };
+        if p.k != OUT_NORMAL { return p; }
+        load(st, p.s, p.o, size);
+        let o = eval_pred(g, a, src, st, pred, size);
+        record(st, OB_REFINEMENT, a.nodes[e].pos, o, o.k == OUT_NORMAL && pop_bits(st) != 0);
+    }
+    return normal();
+}
+
+// Evaluates a refinement's predicate on the value of `size` cells on the
+// value stack, bound to its binder's slot; leaves the bool on the stack.
+fn eval_pred(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, pred: i64, size: i64) -> Out {
+    store(st, st.frame, g.nx[pred], size);   // the binder's slot
+    return eval(g, a, src, st, pred);
+}
+
+fn run_assign(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, e: i64, op: tok::Kind, l: i64, r: i64) -> Out {
+    let p = place(g, a, src, st, l);
+    if p.k != OUT_NORMAL { return p; }
+    let t = g.nty[l];
+    let size = chk::size(g, t);
+    if op == tok::Kind.Assign {
+        let o = eval(g, a, src, st, r);
+        if o.k != OUT_NORMAL { return o; }
+        store(st, p.s, p.o, size);
+        return normal();
+    }
+    // `x op= e` reads x before evaluating e (left to right, §6).
+    let old = cell(st, p.s, p.o);
+    if old.t < 0 { return stuck(); }
+    let o = eval(g, a, src, st, r);
+    if o.k != OUT_NORMAL { return o; }
+    let y = pop(st);
+    let k = code(g, t);
+    let opc = op_of(op);
+    if opc == val::O_SHL { put(st, p.s, p.o, scalar(t, val::shl(k, old.b, y.b))); return normal(); }
+    if opc == val::O_SHR { put(st, p.s, p.o, scalar(t, val::shr(k, old.b, y.b))); return normal(); }
+    let v, ck = val::binary(opc, k, old.b, y.b);
+    if ck != val::CK_NONE { return check_out(ck, a.nodes[e].pos); }
+    put(st, p.s, p.o, scalar(t, v.b));
+    return normal();
+}
+
+// The loop head (language §6.4): its invariants hold there, and in a
+// `verified(total)` function or proof its measure is >= 0 there and smaller
+// than at the head its iteration began from.
+fn run_head(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, body: i64, prev: u64, entry: bool) -> u64 {
+    var m = prev;
+    match a.nodes[body].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let s = ast::at(a, b.stmts, i);
+                let n = a.nodes[s];
+                match n.e {
+                    Contract c => {
+                        let mark = st.sp;
+                        let o = eval(g, a, src, st, c.expr);
+                        let ok = o.k == OUT_NORMAL;
+                        let v = if ok { pop(st) } else { unit_cell() };
+                        st.sp = mark;
+                        match c.kind {
+                            Invariant => { record(st, OB_INVARIANT, n.pos, o, v.b != 0); },
+                            _ => {
+                                let fi = g.fns[st.cur];
+                                if fi.total || fi.kind == ast::FnKind.Proof {
+                                    let k = code(g, g.nty[c.expr]);
+                                    let nonneg = ok && !val::less(k, v.b, 0);
+                                    let below = ok && (entry || val::less(k, v.b, prev));
+                                    st.obs.push(Ob { kind: OB_DECREASES, pos: n.pos, holds: nonneg && below, evaluated: ok });
+                                    if ok { m = v.b; }
+                                }
+                            },
+                        }
+                    },
+                    _ => { return m; },
+                }
+            }
+        },
+        _ => {},
+    }
+    return m;
+}
+
+// while (cond >= 0), loop, or a for (var_ >= 0: its binder's slot) over
+// [lo, hi) of a range (elem -1) or over the elements of storage elem_s
+// from offset elem_o (elem: the element's size; by_ref: bind references).
+fn run_loop(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, cond: i64, body: i64, var_: i64, lo: u64, hi: u64,
+            elem_s: i64, elem: i64, by_ref: bool) -> Out {
+    return run_loop_at(g, a, src, st, cond, body, var_, lo, hi, elem_s, 0, elem, by_ref, -1, -1);
+}
+
+fn run_loop_at(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, cond: i64, body: i64, var_: i64, lo: u64, hi: u64,
+               elem_s: i64, elem_o: i64, elem: i64, by_ref: bool, vt: i64, idx: i64) -> Out {
+    var i = lo;
+    var entry = true;
+    var m: u64 = 0;
+    loop {
+        if !fuel(st) { return ends(OUT_FUEL); }
+        let at_end = var_ >= 0 && !val::less(if elem < 0 && vt >= 0 { code(g, vt) } else { val::T_I64 }, i, hi);
+        if var_ >= 0 && elem < 0 { put(st, st.frame, var_, scalar(vt, i)); }
+        if idx >= 0 { put(st, st.frame, idx, scalar(g.t_i64, i)); }
+        m = run_head(g, a, src, st, body, m, entry);
+        entry = false;
+        if at_end { return normal(); }
+        if var_ >= 0 && elem >= 0 {
+            let off = elem_o + (i as! i64) * elem;
+            if by_ref { put(st, st.frame, var_, Cell { t: vt, b: st.stos[elem_s].serial, s: elem_s, o: off, n: 0 }); }
+            else {
+                if !st.stos[elem_s].live { return stuck(); }
+                load(st, elem_s, off, elem);
+                store(st, st.frame, var_, elem);
+            }
+        }
+        if cond >= 0 {
+            let c = eval(g, a, src, st, cond);
+            if c.k != OUT_NORMAL { return c; }
+            if pop_bits(st) == 0 { return normal(); }
+        }
+        let mark = st.sp;
+        let o = eval(g, a, src, st, body);
+        if o.k == OUT_BREAK { st.sp = mark; return normal(); }
+        if o.k != OUT_NORMAL && o.k != OUT_CONTINUE { return o; }   // a return keeps its value
+        st.sp = mark;
+        if var_ >= 0 { i = i + 1; }
+    }
+    return normal();
+}
+
+fn run_for(g: chk::Prog&, a: ast::Ast&, src: const u8[:], st: St&, e: i64, by_ref: bool, iter: i64, body: i64) -> Out {
+    let var_ = g.naux[e];
+    let idx = g.nx[e];
+    match a.nodes[iter].e {
+        Range r => {
+            let vt = g.nty[iter];
+            let lo, l = eval_int(g, a, src, st, r.lo);
+            if lo.k != OUT_NORMAL { return lo; }
+            let hi, h = eval_int(g, a, src, st, r.hi);
+            if hi.k != OUT_NORMAL { return hi; }
+            return run_loop_at(g, a, src, st, -1, body, var_, l, h, -1, 0, -1, false, vt, -1);
+        },
+        _ => {
+            let it = chk::settle(g, g.nty[iter]);
+            let u = g.types[it];
+            let es = chk::size(g, u.a);
+            var s = -1;
+            var o = 0;
+            var len = 0;
+            if u.k == chk::TK.Array {
+                let p = place(g, a, src, st, iter);
+                if p.k != OUT_NORMAL { return p; }
+                s = p.s;
+                o = p.o;
+                len = u.b;
+            } else {
+                let r = eval(g, a, src, st, iter);
+                if r.k != OUT_NORMAL { return r; }
+                let c = pop(st);
+                if !valid(st, c.s, c.b) { return stuck(); }
+                s = c.s;
+                o = c.o;
+                len = c.n;
+            }
+            return run_loop_at(g, a, src, st, -1, body, var_, 0, len as! u64, s, o, es, by_ref, u.a, idx);
+        },
+    }
+    return normal();
+}

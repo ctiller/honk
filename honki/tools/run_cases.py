@@ -12,17 +12,18 @@ HONKI, REPO, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 
 
 def unescape(s):
-    out, i = [], 0
-    simple = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+    """A Honk string literal's bytes, as a str of those bytes (latin-1)."""
+    out, i = bytearray(), 0
+    simple = {"n": b"\n", "t": b"\t", "r": b"\r", "0": b"\0", "\\": b"\\", '"': b'"', "'": b"'"}
     while i < len(s):
         if s[i] == "\\" and i + 1 < len(s):
             c = s[i + 1]
             if c in simple:
-                out.append(simple[c]); i += 2; continue
+                out += simple[c]; i += 2; continue
             if c == "x":
-                out.append(chr(int(s[i + 2:i + 4], 16))); i += 4; continue
-        out.append(s[i]); i += 1
-    return "".join(out)
+                out.append(int(s[i + 2:i + 4], 16)); i += 4; continue
+        out += s[i].encode("utf-8"); i += 1
+    return out.decode("latin-1")
 
 
 def fm_value(fm, key):
@@ -40,14 +41,14 @@ def fm_value(fm, key):
                 indent = len(line) - len(line.lstrip())
                 break
             lines.append(line)
-        return "\n".join(l[indent:] for l in lines)
+        return "\n".join(l[indent:] for l in lines).encode("utf-8").decode("latin-1")
     if v.startswith('"'):
         return unescape(v[1:-1])
     return int(v)
 
 
 def run(case):
-    src = open(os.path.join(REPO, case)).read()
+    src = open(os.path.join(REPO, case), encoding="utf-8").read()
     fm = src.split("\n---", 1)[0]
     want_out = fm_value(fm, "stdout")
     want_exit = fm_value(fm, "exit") or 0
@@ -58,9 +59,9 @@ def run(case):
     except subprocess.TimeoutExpired:
         return {"case": case, "verdict": "timeout"}
     err = r.stderr.decode("utf-8", "replace")
-    if r.returncode == 2 and "outside the subset" in err:
+    if r.returncode == 2 and ("outside the subset" in err or "does not define" in err):
         return {"case": case, "verdict": "unsupported", "why": err.strip()[:160]}
-    out = r.stdout.decode("utf-8", "replace")
+    out = r.stdout.decode("latin-1")
     problems = []
     if want_out is not None and out.replace("\r\n", "\n") != want_out:
         problems.append(f"stdout {out[:80]!r} != {want_out[:80]!r}")

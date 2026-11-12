@@ -1,29 +1,41 @@
-// honki, the reference interpreter (targets §5.1), for the scalar subset:
-//   honki run <file>                    runs `program main`
+// honki, the reference checker and interpreter (targets §5.1):
+//   honki check <file>                  checks the program
+//   honki run <file>                    checks it and runs `program main`
 //   honki call <file> <fn> <args...>    runs one call with literal arguments
 //                                       and lists the obligations it records
 // Options: --fuel <n> (default 100000000), --stack <n> activations (default
 // 10000). A run's stdout and stderr traces are written out; its outcome
 // sets the status: main's result or 0, an exit's status, 70 for an
-// unhandled Check or Abort, 3 stuck, 4 out of fuel, 2 outside the subset,
-// 5 for a call whose arguments break its requires or refinements.
+// unhandled Check or Abort, 3 stuck, 4 out of fuel. A rejected program
+// prints `<file>:<line>:<col>: error: <message>` and exits 1; one using
+// what honki does not define yet exits 2; a call whose arguments break its
+// requires or refinements exits 5.
 import os;
-import .ast;
-import .decl;
-import .types;
-import .value;
-import .eval;
-import .call;
+import syntax.ast;
+import syntax.lexer;
+import syntax.parser;
+import check.types;
+import check.call;
+import run.value;
+import run.state;
+import run.eval;
+import run.call;
+import run.text;
 
-fn parse_lit(s: const u8[:]) -> val::V, bool {
-    if s == "true" { return val::boolean(true), true; }
-    if s == "false" { return val::boolean(false), true; }
+fn parse_lit(s: const u8[:]) -> u64, bool {
+    if s == "true" { return 1, true; }
+    if s == "false" { return 0, true; }
     var neg = false;
+    var v: u64 = 0;
     var i = 0;
     if s.len > 0 && s[0] == '-' { neg = true; i = 1; }
-    let v, ok, suffix = syn::int_value(s[i..]);
-    if !ok || suffix.len > 0 { return val::unit(), false; }
-    return val::V { t: syn::T_NONE, b: if neg { 0 - v } else { v } }, true;
+    if i >= s.len { return 0, false; }
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return 0, false; }
+        v = v * 10 + (s[i] - '0') as u64;
+        i++;
+    }
+    return if neg { 0 - v } else { v }, true;
 }
 
 fn kind_name(k: i64) -> const u8[:] {
@@ -40,35 +52,39 @@ fn kind_name(k: i64) -> const u8[:] {
 fn outcome_name(k: i64) -> const u8[:] {
     if k == run::OUT_NORMAL { return "normal"; }
     if k == run::OUT_RETURN { return "return"; }
-    if k == run::OUT_BREAK { return "break"; }
-    if k == run::OUT_CONTINUE { return "continue"; }
     if k == run::OUT_CHECK { return "check"; }
     if k == run::OUT_ABORT { return "abort"; }
     if k == run::OUT_EXIT { return "exit"; }
     if k == run::OUT_STUCK { return "stuck"; }
-    return "out of fuel";
+    if k == run::OUT_FUEL { return "out of fuel"; }
+    return "break or continue";
 }
 
-fn flush(st: run::St&) {
-    for w in st.trace {
-        let text = st.bytes[w.first..w.first + w.n];
-        if w.stream == 1 { Stdio::write_out(text); } else { Stdio::write_err(text); }
-    }
+fn basename(path: const u8[:]) -> const u8[:] {
+    var b = 0;
+    for k in 0..path.len { if path[k] == '/' { b = k + 1; } }
+    return path[b..];
 }
 
 // The process status for a run's outcome, reporting an unhandled one
 // (language §9.3) with the file's name and the failing line.
-fn finish(st: run::St&, o: run::Out, path: const u8[:]) -> i64 {
-    flush(st);
+fn finish(g: chk::Prog&, st: run::St&, o: run::Out, path: const u8[:], src: const u8[:], result: i64) -> i64 {
+    for w in st.trace {
+        let text = st.bytes[w.first..w.first + w.n];
+        if w.stream == 1 { Stdio::write_out(text); } else { Stdio::write_err(text); }
+    }
     if o.k == run::OUT_NORMAL || o.k == run::OUT_RETURN {
-        return if syn::is_int(o.v.t) { o.v.b as! i64 } else { 0 };
+        return if result >= 0 && chk::is_int(g, result) { st.vs[0].b as! i64 } else { 0 };
     }
     if o.k == run::OUT_EXIT { return o.code; }
     if o.k == run::OUT_CHECK {
         if o.code == val::CK_STACK { Stdio::write_err("honk runtime error: native call stack overflow\n"); return 70; }
-        var base = 0;
-        for k in 0..path.len { if path[k] == '/' { base = k + 1; } }
-        Stdio::write_err(f"honk runtime error: {val::check_text(o.code)} ({path[base..]}:{o.v.b})\n");
+        let line, col = lex::line_col(src, o.pos);
+        if o.code == val::CK_INDEX {
+            Stdio::write_err(f"honk runtime error: index {o.s} out of bounds (length {o.o}) ({basename(path)}:{line})\n");
+            return 70;
+        }
+        Stdio::write_err(f"honk runtime error: {val::check_text(o.code)} ({basename(path)}:{line})\n");
         return 70;
     }
     if o.k == run::OUT_ABORT { Stdio::write_err(f"honk runtime error: {st.abort_msg[..]}\n"); return 70; }
@@ -80,25 +96,21 @@ program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 30) {
     var fuel: i64 = 100000000;
     var budget: i64 = 10000;
     var pos: u8[:][>..] = [];
+    var prog_args = args.len;   // the program's own arguments: after `--`
     var i = 1;
     while i < args.len {
-        if args[i] == "--fuel" && i + 1 < args.len {
+        if args[i] == "--" { prog_args = i + 1; break; }
+        if (args[i] == "--fuel" || args[i] == "--stack") && i + 1 < args.len {
             let v, ok = parse_lit(args[i + 1]);
-            fuel = v.b as! i64;
-            i += 2;
-            continue;
-        }
-        if args[i] == "--stack" && i + 1 < args.len {
-            let v, ok = parse_lit(args[i + 1]);
-            budget = v.b as! i64;
+            if args[i] == "--fuel" { fuel = v as! i64; } else { budget = v as! i64; }
             i += 2;
             continue;
         }
         pos.push(args[i]);
         i++;
     }
-    if pos.len < 2 || (pos[0] != "run" && pos[0] != "call") {
-        Stdio::write_err("usage: honki run <file> | honki call <file> <fn> <args...>\n");
+    if pos.len < 2 || (pos[0] != "run" && pos[0] != "call" && pos[0] != "check") {
+        Stdio::write_err("usage: honki check|run <file> | honki call <file> <fn> <args...>\n");
         return 2;
     }
     var src: u8[>..] = [];
@@ -106,94 +118,119 @@ program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 30) {
         Ok v => { src.append(v.value); },
         Err e => { Stdio::write_err(f"{pos[1]}: error: cannot read the file\n"); return 1; },
     }
-    var a = syn::Ast {};
-    syn::parse_program(a, src);
-    if a.bad.len > 0 { Stdio::write_err(f"honki: outside the subset: {a.bad[..]} (line {a.bad_line})\n"); return 2; }
-    var tp = syn::Tp {};
-    if !syn::check_program(tp, a, src) { Stdio::write_err(f"honki: outside the subset: {tp.err[..]}\n"); return 2; }
+    var a = ast::Ast {};
+    if parse::parse_file(&a, src, 0) < 0 {
+        let d = a.diags[0];
+        let line, col = lex::line_col(src, d.pos);
+        Stdio::write_err(f"{pos[1]}:{line}:{col}: error: {a.bytes[d.msg.first..d.msg.first + d.msg.n]}\n");
+        return 1;
+    }
+    var g = chk::Prog {};
+    if !chk::check_program(&g, &a, src) {
+        let line, col = lex::line_col(src, g.err_pos);
+        if g.unsupported {
+            Stdio::write_err(f"{pos[1]}:{line}:{col}: honki does not define this yet: {g.err[..]}\n");
+            return 2;
+        }
+        Stdio::write_err(f"{pos[1]}:{line}:{col}: error: {g.err[..]}\n");
+        return 1;
+    }
+    if pos[0] == "check" { return 0; }
     var st = run::St {};
     st.fuel = fuel;
     st.stack_budget = budget;
-    var name: const u8[:] = "main";
-    if pos[0] == "call" {
-        if pos.len < 3 { Stdio::write_err("honki: call needs a function\n"); return 2; }
-        name = pos[2];
-    }
+    run::init_literals(&g, &a, src, &st);
+    let name: const u8[:] = if pos[0] == "call" && pos.len >= 3 { pos[2] } else { "main" };
     var f = -1;
-    for k in 0..a.fns.len {
-        let fd = a.fns[k];
-        let fname = src[fd.name.pos..fd.name.end];
-        if fname == name && (fd.kind == syn::F_PROGRAM) == (pos[0] == "run") { f = k; }
-        if pos[0] == "call" && fname == name { f = k; }
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if fi.name >= 0 && ast::text(&a, src, fi.name) == name { f = k; }
     }
     if f < 0 { Stdio::write_err(f"honki: no function {name}\n"); return 2; }
-    let fd = a.fns[f];
-    var vals: val::V[>..] = [];
-    if pos[0] == "run" {
-        for k in 0..fd.params.n { st.args.push(val::unit()); }
-        let o = run::call_fn(a, tp, src, st, f, 0, fd.line, fd.col, true);
-        return finish(st, o, pos[1]);
-    }
-    let program = fd.kind == syn::F_PROGRAM;
-    if pos.len - 3 != fd.params.n && !(program && pos.len == 3) {
-        Stdio::write_err("honki: wrong number of arguments\n");
-        return 2;
-    }
-    for k in 0..fd.params.n {
-        if program { vals.push(val::unit()); continue; }
-        let pt = a.params[syn::at(a, fd.params, k)].ty;
+    let fi = g.fns[f];
+    let base = st.sp;
+    let calling = pos[0] == "call" && fi.kind != ast::FnKind.Program;
+    if calling && pos.len - 3 != fi.n { Stdio::write_err("honki: wrong number of arguments\n"); return 2; }
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        if !calling {
+            // A program's `args` (language §11.3): its name, then the
+            // arguments after `--` (targets §5.1: a run's inputs).
+            let bytes = chk::mk(&g, chk::TK.Slice, g.t_u8, 0);
+            if p.ty == chk::mk(&g, chk::TK.Slice, bytes, 1) || p.ty == chk::mk(&g, chk::TK.Slice, bytes, 0) {
+                let n = 1 + args.len - prog_args;
+                let list = run::alloc(&st, n);
+                for j in 0..n {
+                    let text = if j == 0 { pos[1] } else { args[prog_args + j - 1] };
+                    let s = run::alloc(&st, text.len);
+                    for c in 0..text.len { run::put(&st, s, c, run::scalar(g.t_u8, text[c] as u64)); }
+                    run::put(&st, list, j, run::Cell { t: bytes, b: st.stos[s].serial, s: s, o: 0, n: text.len });
+                }
+                run::push(&st, run::Cell { t: p.ty, b: st.stos[list].serial, s: list, o: 0, n: n });
+                continue;
+            }
+            for c in 0..chk::size(&g, p.ty) { run::push(&st, run::unit_cell()); }
+            continue;
+        }
         let v, ok = parse_lit(pos[3 + k]);
-        if !ok { Stdio::write_err("honki: arguments are integer or bool literals\n"); return 2; }
-        let t = if pt.base == syn::T_BOOL { syn::T_BOOL } else { pt.base };
-        if t != syn::T_BOOL && !val::fits(syn::T_I64, v.b, t) && !(t == syn::T_U64) {
+        let code = run::code(&g, p.ty);
+        if !ok || code == 0 { Stdio::write_err("honki: arguments are integer or bool literals\n"); return 2; }
+        let neg = (v as! i64) < 0;
+        if (neg && !val::is_signed(code) && code != 1) || val::norm(code, v) != v {
             Stdio::write_err("honki: an argument out of its parameter's range\n");
             return 5;
         }
-        vals.push(val::V { t: t, b: val::norm(t, v.b) });
+        run::push(&st, run::scalar(p.ty, v));
     }
-    // The witness's own requires and parameter refinements must hold.
-    var valid = true;
-    let mark = st.vals.len;
-    st.base = mark;
-    for v in vals { st.vals.push(v); }
-    for k in 0..tp.nslots[f] - vals.len { st.vals.push(val::unit()); }
-    for k in 0..fd.params.n {
-        let pt = a.params[syn::at(a, fd.params, k)].ty;
-        if pt.pred >= 0 {
-            let o = run::eval_pred(a, tp, src, st, pt.pred, vals[k]);
-            if o.k != run::OUT_NORMAL || !val::truth(o.v) { valid = false; }
+    // The witness's own requires and refinements must hold (HQ9: decidable
+    // ones; testing.md "witness").
+    if calling {
+        let frame = run::alloc(&st, fi.frame);
+        var at_ = base;
+        for k in 0..fi.n { let p = g.pinfo[fi.first + k]; run::put(&st, frame, p.offset, st.vs[at_]); at_++; }
+        let saved = st.frame;
+        st.frame = frame;
+        st.cur = f;
+        var valid = true;
+        let fd = run::fn_decl(&a, fi.decl);
+        for k in 0..fi.n {
+            let p = g.pinfo[fi.first + k];
+            if p.pred >= 0 {
+                run::load(&st, frame, p.offset, 1);
+                let o = run::eval_pred(&g, &a, src, &st, p.pred, 1);
+                if o.k != run::OUT_NORMAL || run::pop_bits(&st) == 0 { valid = false; }
+            }
         }
+        for k in 0..fd.contracts.n {
+            let c = a.contracts[ast::at(&a, fd.contracts, k)];
+            match c.kind {
+                Requires => {
+                    let o = run::eval(&g, &a, src, &st, c.expr);
+                    if o.k != run::OUT_NORMAL || run::pop_bits(&st) == 0 { valid = false; }
+                },
+                _ => {},
+            }
+        }
+        st.frame = saved;
+        st.cur = -1;
+        run::free_from(&st, frame);
+        st.sp = base + fi.n;
+        if !valid { Stdio::write_err("honki: the arguments break the function's requires\n"); return 5; }
     }
-    let save_cur = st.cur;
-    st.cur = f;
-    for k in 0..fd.contracts.n {
-        let c = a.contracts[syn::at(a, fd.contracts, k)];
-        if c.kind != syn::C_REQUIRES { continue; }
-        let o = run::eval(a, tp, src, st, c.e);
-        if o.k != run::OUT_NORMAL || !val::truth(o.v) { valid = false; }
-    }
-    st.cur = save_cur;
-    st.vals.resize(mark);
-    st.base = 0;
-    if !valid { Stdio::write_err("honki: the arguments break the function's requires\n"); return 5; }
-    for v in vals { st.args.push(v); }
-    let o = run::call_fn(a, tp, src, st, f, 0, fd.line, fd.col, false);
-    let status = finish(st, o, pos[1]);
+    let o = run::call_fn(&g, &a, src, &st, f, base, fi.pos, !calling);
+    let status = finish(&g, &st, o, pos[1], src, if fi.kind == ast::FnKind.Program { fi.ret } else { -1 });
+    if pos[0] != "call" { return status; }
     // The obligations recorded false (or not evaluable), each place once.
     var held = 0;
     for k in 0..st.obs.len {
         let ob = st.obs[k];
         if ob.holds { held++; continue; }
         var seen = false;
-        for j in 0..k {
-            let o2 = st.obs[j];
-            if !o2.holds && o2.kind == ob.kind && o2.line == ob.line && o2.col == ob.col { seen = true; }
-        }
+        for j in 0..k { let o2 = st.obs[j]; if !o2.holds && o2.kind == ob.kind && o2.pos == ob.pos { seen = true; } }
         if seen { continue; }
-        let holds = if !ob.evaluated { "undefined" } else { "false" };
-        Stdio::write_err(f"obligation {kind_name(ob.kind)} {ob.line}:{ob.col} {holds}\n");
+        let line, col = lex::line_col(src, ob.pos);
+        Stdio::write_err(f"obligation {kind_name(ob.kind)} {line}:{col} {if ob.evaluated { "false" } else { "undefined" }}\n");
     }
-    Stdio::write_err(f"obligations held {held}\n");
-    Stdio::write_err(f"outcome {outcome_name(o.k)}\n");
+    Stdio::write_err(f"obligations held {held}\noutcome {outcome_name(o.k)}\n");
     return status;
 }

@@ -1,0 +1,364 @@
+// Parsing struct, enum, alias, global, capability and handler
+// declarations (honk0 parser/top.rs, mod.rs, capability.rs).
+namespace parse;
+import demand.parser;
+import .ast;
+import .token;
+import .lexer;
+
+fn fail_dup(a: ast::Ast&, p: Parser&, pos: i64, what: const u8[:], name: const u8[:]) {
+    if p.tent > 0 { fail_at(a, p, 0, ""); return; }
+    var buf: u8[>..] = [];
+    format(buf, f"duplicate {what} name: {name}");
+    fail_at(a, p, pos, buf);
+}
+
+// Fields up to a `}`, `..`, `invariant` or `discharge`: Field ids.
+fn parse_field_list(a: ast::Ast&, p: Parser&, ctx: const u8[:]) -> ast::List {
+    let mark = a.scratch.len;
+    while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+        if p_is(a, p, "discharge") || p_is(a, p, "invariant") || p_kind(a, p) == tok::Kind.DotDot { break; }
+        let before = p.i;
+        let fpos = p_pos(a, p);
+        var f = ast::Field { name: -1, ty: -1, default: -1, mode: ast::FieldMode.Plain, pad_size: -1, pos: fpos };
+        if p_kind(a, p) == tok::Kind.Pad {
+            p_adv(a, p);
+            f.mode = ast::FieldMode.Pad;
+            if p_kind(a, p) == tok::Kind.IntLit {
+                let v, fits = lex::int_value(p.src, a.toks[p.i]);
+                f.pad_size = v as i64;
+                p_adv(a, p);
+            }
+        } else {
+            if p_kind(a, p) == tok::Kind.Const { f.mode = ast::FieldMode.Const; p_adv(a, p); }
+            else if p_kind(a, p) == tok::Kind.Let { f.mode = ast::FieldMode.Let; p_adv(a, p); }
+            else if p_is(a, p, "spec") { f.mode = ast::FieldMode.Spec; p_adv(a, p); }
+            let npos = p_pos(a, p);
+            f.name = expect_ident_ctx(a, p, ctx);
+            if f.name >= 0 {
+                for j in mark..a.scratch.len {
+                    let o = a.fields[a.scratch[j]];
+                    if o.mode != ast::FieldMode.Pad && o.name >= 0 && p_ttext(a, p, o.name) == p_ttext(a, p, f.name) {
+                        fail_dup(a, p, npos, "field", p_ttext(a, p, f.name));
+                    }
+                }
+            }
+            expect(a, p, tok::Kind.Colon);
+            f.ty = parse_type(a, p, false);
+            if p_kind(a, p) == tok::Kind.Assign {
+                p_adv(a, p);
+                f.default = parse_expr(a, p);
+            }
+        }
+        a.fields.push(f);
+        a.scratch.push(a.fields.len - 1);
+        if p_kind(a, p) == tok::Kind.Comma { p_adv(a, p); } else { break; }
+        if p.i == before { break; }
+    }
+    let l = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l;
+}
+
+// `invariant e;` as a Contract id.
+fn parse_invariant_stmt(a: ast::Ast&, p: Parser&) -> i64 {
+    let pos = p_pos(a, p);
+    p_adv(a, p);
+    let e = parse_expr(a, p);
+    expect(a, p, tok::Kind.Semi);
+    a.contracts.push(ast::Contract { kind: ast::ContractKind.Invariant, expr: e, bind: -1, bind_ty: -1, pos: pos });
+    return a.contracts.len - 1;
+}
+
+// `discharge requires e;`: the expression.
+fn parse_discharge(a: ast::Ast&, p: Parser&) -> i64 {
+    p_adv(a, p);
+    if p_is(a, p, "requires") { p_adv(a, p); } else { fail(a, p, "expected 'requires' after 'discharge'"); }
+    let e = parse_expr(a, p);
+    expect(a, p, tok::Kind.Semi);
+    return e;
+}
+
+fn parse_struct_decl(a: ast::Ast&, p: Parser&, is_root: bool, is_tracked: bool, is_pub: bool, pos0: i64) -> i64 {
+    expect(a, p, tok::Kind.Struct);
+    let name = parse_decl_name(a, p, "struct declaration");
+    let generics = parse_generic_params(a, p);
+    var open = false;
+    var bodiless = false;
+    var fields = p_empty();
+    var invs = p_empty();
+    var dreq = -1;
+    if p_kind(a, p) == tok::Kind.Semi {
+        p_adv(a, p);
+        open = true;
+        bodiless = true;
+    } else {
+        expect(a, p, tok::Kind.LCurly);
+        fields = parse_field_list(a, p, "struct body");
+        let mark = a.scratch.len;
+        while p_is(a, p, "invariant") || p_is(a, p, "discharge") || p_kind(a, p) == tok::Kind.DotDot {
+            if p_is(a, p, "invariant") {
+                let c = parse_invariant_stmt(a, p);
+                a.scratch.push(c);
+            } else if p_is(a, p, "discharge") {
+                dreq = parse_discharge(a, p);
+            } else {
+                p_adv(a, p);
+                open = true;
+                if p_kind(a, p) == tok::Kind.Comma { p_adv(a, p); }
+            }
+        }
+        expect(a, p, tok::Kind.RCurly);
+        invs = ast::close_list(a, mark);
+        a.scratch.resize(mark);
+    }
+    return mk_d(a, p, ast::Decl.Struct { name: name, root: is_root, tracked: is_tracked, generics: generics,
+                                         fields: fields, invariants: invs, dreq: dreq, open: open,
+                                         bodiless: bodiless }, is_pub, pos0);
+}
+
+fn parse_enum_decl(a: ast::Ast&, p: Parser&, is_tracked: bool, is_pub: bool, pos0: i64) -> i64 {
+    expect(a, p, tok::Kind.Enum);
+    let name = parse_decl_name(a, p, "enum declaration");
+    let generics = parse_generic_params(a, p);
+    expect(a, p, tok::Kind.LCurly);
+    let vmark = a.scratch.len;
+    while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+        if p_is(a, p, "invariant") && p_nkind(a, p) != tok::Kind.LCurly && p_nkind(a, p) != tok::Kind.Comma { break; }
+        let vpos = p_pos(a, p);
+        let vname = expect_ident_ctx(a, p, "enum variant");
+        if vname >= 0 {
+            for j in vmark..a.scratch.len {
+                if p_ttext(a, p, a.variants[a.scratch[j]].name) == p_ttext(a, p, vname) {
+                    fail_dup(a, p, vpos, "variant", p_ttext(a, p, vname));
+                }
+            }
+        }
+        var payload = false;
+        var fields = p_empty();
+        var dreq = -1;
+        if p_kind(a, p) == tok::Kind.LCurly {
+            p_adv(a, p);
+            payload = true;
+            fields = parse_field_list(a, p, "variant body");
+            if p_is(a, p, "discharge") { dreq = parse_discharge(a, p); }
+            expect(a, p, tok::Kind.RCurly);
+        }
+        a.variants.push(ast::Variant { name: vname, fields: fields, payload: payload, dreq: dreq, pos: vpos });
+        a.scratch.push(a.variants.len - 1);
+        if p_kind(a, p) == tok::Kind.Comma { p_adv(a, p); } else { break; }
+    }
+    let variants = ast::close_list(a, vmark);
+    a.scratch.resize(vmark);
+    let imark = a.scratch.len;
+    while p_is(a, p, "invariant") {
+        let c = parse_invariant_stmt(a, p);
+        a.scratch.push(c);
+    }
+    expect(a, p, tok::Kind.RCurly);
+    let invs = ast::close_list(a, imark);
+    a.scratch.resize(imark);
+    return mk_d(a, p, ast::Decl.Enum { name: name, tracked: is_tracked, generics: generics, variants: variants,
+                                       invariants: invs }, is_pub, pos0);
+}
+
+fn parse_type_alias(a: ast::Ast&, p: Parser&, is_pub: bool, pos0: i64) -> i64 {
+    expect(a, p, tok::Kind.Type);
+    let name = parse_decl_name(a, p, "type alias");
+    let generics = parse_generic_params(a, p);
+    expect(a, p, tok::Kind.Assign);
+    let ty = parse_type(a, p, false);
+    expect(a, p, tok::Kind.Semi);
+    return mk_d(a, p, ast::Decl.Alias { name: name, generics: generics, ty: ty }, is_pub, pos0);
+}
+
+// A global `let`/`var`/`const`/`atomic`, without its `;`.
+fn parse_global_decl(a: ast::Ast&, p: Parser&, is_pub: bool, pos0: i64) -> i64 {
+    var kind = ast::DeclKind.Let;
+    if p_kind(a, p) == tok::Kind.Var { kind = ast::DeclKind.Var; }
+    else if p_kind(a, p) == tok::Kind.Const { kind = ast::DeclKind.Const; }
+    else if p_kind(a, p) != tok::Kind.Let { kind = ast::DeclKind.Atomic; }
+    p_adv(a, p);
+    let name = parse_decl_name(a, p, "global declaration");
+    var names = 1;
+    var second = -1;      // where the second name is: a global declares one
+    while p_kind(a, p) == tok::Kind.Comma {
+        p_adv(a, p);
+        if second < 0 { second = p_pos(a, p); }
+        parse_decl_name(a, p, "global declaration");
+        names++;
+    }
+    var ty = -1;
+    if p_kind(a, p) == tok::Kind.Colon {
+        p_adv(a, p);
+        ty = parse_type(a, p, false);
+    }
+    var rebind = false;
+    if p_kind(a, p) == tok::Kind.DotAssign { rebind = true; p_adv(a, p); }
+    var init = -1;
+    if rebind || p_kind(a, p) == tok::Kind.Assign {
+        if !rebind { p_adv(a, p); }
+        loop {
+            let e = parse_expr(a, p);
+            if init < 0 { init = e; }
+            if p_kind(a, p) == tok::Kind.Comma { p_adv(a, p); } else { break; }
+        }
+    }
+    let is_var = kind == ast::DeclKind.Var || kind == ast::DeclKind.Atomic;
+    if init < 0 && !is_var { fail(a, p, "let and const global declarations require an initializer"); }
+    if init < 0 && kind == ast::DeclKind.Atomic { fail(a, p, "atomic global declarations require an initializer (§11.1)"); }
+    if names != 1 { fail_at(a, p, second, "global declarations declare a single name"); }
+    return mk_d(a, p, ast::Decl.Global { kind: kind, name: name, ty: ty, init: init }, is_pub, pos0);
+}
+
+// --- capabilities and handlers ---------------------------------------------------
+
+fn new_member(kind: ast::FnKind) -> ast::FnDecl {
+    return ast::FnDecl { kind: kind, name: p_noname(), verified: p_empty(), has_verified: false, cname: -1, lib: -1,
+                         is_excl: false, excl_members: p_empty(), generics: p_empty(), params: p_empty(),
+                         rets: p_empty(), has_rets: false, rows: p_empty(), has_row: false,
+                         contracts: p_empty(), stack: -1, body: -1, by: -1 };
+}
+
+// `fn` or `effect` at a member: 0 for fn, 1 for effect, -1 after an error
+// (tentative only).
+fn member_kind(a: ast::Ast&, p: Parser&, what: const u8[:]) -> i64 {
+    if p_kind(a, p) == tok::Kind.Fn {
+        p_adv(a, p);
+        return 0;
+    }
+    if p_is(a, p, "effect") && p_nkind(a, p) == tok::Kind.Ident {
+        p_adv(a, p);
+        return 1;
+    }
+    if p.tent > 0 { fail_at(a, p, 0, ""); return -1; }
+    var buf: u8[>..] = [];
+    format(buf, f"expected {what} member ('fn' or 'effect')");
+    fail_found(a, p, buf);
+    return -1;
+}
+
+// `-> T, U`: the return types, and whether there was an arrow.
+fn parse_rets(a: ast::Ast&, p: Parser&) -> ast::List {
+    if p_kind(a, p) != tok::Kind.Arrow { return p_empty(); }
+    p_adv(a, p);
+    let mark = a.scratch.len;
+    loop {
+        let t = parse_type(a, p, false);
+        a.scratch.push(t);
+        if p_kind(a, p) == tok::Kind.Comma { p_adv(a, p); } else { break; }
+    }
+    let l = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l;
+}
+
+fn parse_capability_decl(a: ast::Ast&, p: Parser&, is_pub: bool, pos0: i64) -> i64 {
+    p_adv(a, p);
+    let name = parse_decl_name(a, p, "capability declaration");
+    if p_kind(a, p) == tok::Kind.Assign {
+        p_adv(a, p);
+        let rows = parse_row_braces(a, p);
+        expect(a, p, tok::Kind.Semi);
+        return mk_d(a, p, ast::Decl.CapGroup { name: name, rows: rows }, is_pub, pos0);
+    }
+    let generics = parse_generic_params(a, p);
+    expect(a, p, tok::Kind.LCurly);
+    let mark = a.scratch.len;
+    while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+        let mpos = p_pos(a, p);
+        var verified = p_empty();
+        var has_v = false;
+        if p_is(a, p, "verified") {
+            verified = parse_verified_props(a, p);
+            has_v = true;
+        }
+        let mk_kind = member_kind(a, p, "capability");
+        if mk_kind < 0 { continue; }
+        var f = new_member(ast::FnKind.Member);
+        if mk_kind == 1 { f.kind = ast::FnKind.Effect; }
+        f.verified = verified;
+        f.has_verified = has_v;
+        let mname = expect_ident_ctx(a, p, "capability member");
+        f.name = ast::QName { tok: mname, parts: 1, global: false };
+        f.generics = parse_generic_params(a, p);
+        f.params = parse_params(a, p);
+        f.has_rets = p_kind(a, p) == tok::Kind.Arrow;
+        f.rets = parse_rets(a, p);
+        f.is_excl = p_is(a, p, "excl");
+        f.excl_members = parse_excl_clause(a, p);
+        f.contracts = parse_contracts(a, p);
+        if p_kind(a, p) == tok::Kind.LCurly {
+            f.body = parse_block_expr(a, p);
+        } else if f.contracts.n == 0 || p_kind(a, p) == tok::Kind.Semi {
+            expect(a, p, tok::Kind.Semi);
+        }
+        let d = mk_d(a, p, ast::Decl.Fn { f: f }, false, mpos);
+        a.scratch.push(d);
+    }
+    expect(a, p, tok::Kind.RCurly);
+    let members = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return mk_d(a, p, ast::Decl.Capability { name: name, generics: generics, members: members }, is_pub, pos0);
+}
+
+// One handler member: `(fn|effect) name<..>(params) -> rets contracts { body }`,
+// as a Decl::Fn id; -1 after an error (tentative only).
+fn parse_handler_member(a: ast::Ast&, p: Parser&) -> i64 {
+    let mpos = p_pos(a, p);
+    let mk_kind = member_kind(a, p, "handler");
+    if mk_kind < 0 { return -1; }
+    var f = new_member(ast::FnKind.Member);
+    if mk_kind == 1 { f.kind = ast::FnKind.Effect; }
+    let mname = expect_ident_ctx(a, p, "handler member");
+    f.name = ast::QName { tok: mname, parts: 1, global: false };
+    f.generics = parse_generic_params(a, p);
+    f.params = parse_params(a, p);
+    f.has_rets = p_kind(a, p) == tok::Kind.Arrow;
+    f.rets = parse_rets(a, p);
+    f.contracts = parse_contracts(a, p);
+    let sne = p.no_exit;
+    let sep = p.exit_pos;
+    let ser = p.exit_resume;
+    p.no_exit = mk_kind == 0;
+    p.exit_pos = -1;
+    f.body = parse_block_expr(a, p);
+    if p.exit_pos >= 0 {
+        if p.exit_resume { fail_at(a, p, p.exit_pos, "resume is only valid in an effect member's body"); }
+        else { fail_at(a, p, p.exit_pos, "unwind is only valid in an effect member's body"); }
+    }
+    p.no_exit = sne;
+    p.exit_pos = sep;
+    p.exit_resume = ser;
+    return mk_d(a, p, ast::Decl.Fn { f: f }, false, mpos);
+}
+
+fn parse_handler_decl(a: ast::Ast&, p: Parser&, is_pub: bool, pos0: i64) -> i64 {
+    p_adv(a, p);
+    let name = parse_decl_name(a, p, "handler declaration");
+    let generics = parse_generic_params(a, p);
+    var params = p_empty();
+    if p_kind(a, p) == tok::Kind.LParen { params = parse_params(a, p); }
+    if p_is(a, p, "for") || p_kind(a, p) == tok::Kind.For { p_adv(a, p); }
+    else { fail(a, p, "expected 'for' in handler declaration"); }
+    let cap = parse_qname(a, p);
+    var tyargs = p_empty();
+    if p_kind(a, p) == tok::Kind.Lt { tyargs = parse_tyargs(a, p); }
+    var rows = p_empty();
+    var has_row = false;
+    if p_kind(a, p) == tok::Kind.Div {
+        has_row = true;
+        rows = parse_effect_row(a, p);
+    }
+    expect(a, p, tok::Kind.LCurly);
+    let mark = a.scratch.len;
+    while p_kind(a, p) != tok::Kind.RCurly && p_kind(a, p) != tok::Kind.Eof {
+        let m = parse_handler_member(a, p);
+        if m >= 0 { a.scratch.push(m); }
+    }
+    expect(a, p, tok::Kind.RCurly);
+    let members = ast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return mk_d(a, p, ast::Decl.Handler { name: name, generics: generics, params: params, cap: cap, tyargs: tyargs,
+                                          members: members, rows: rows, has_row: has_row }, is_pub, pos0);
+}
