@@ -1,0 +1,369 @@
+// What omega's decisions (proof_omega.honk) rebuild at every node, built
+// once: props, lins and atoms never change after they are made. A prop's
+// atoms in collection order, its hypothesis rows over atoms (before they
+// are numbered into a decision's columns), and Fourier-Motzkin verdicts by
+// their exact system.
+namespace pr;
+import core.core;
+import demand.core;
+import core.list;
+import core.core_ast_ints;
+import .proof_state;
+import .proof_fm;
+import .proof_omega;
+
+fn ensure_prop_cache(p: i64) / { Pr } {
+    while Pr::prop_cache().len <= p {
+        Pr::prop_cache().push(PropCache {
+            atoms_first: 0, atoms_n: 0, rows_first: 0, rows_len: 0,
+            vacuous: false, has_atoms: false, has_rows: false,
+        });
+    }
+}
+
+// A fresh stamp for building one atom list in Pr::cache_atoms().
+fn mark_begin() -> i64 / { Pr } {
+    Pr::st().mark_epoch += 1;
+    return Pr::st().mark_epoch;
+}
+
+// Appends atom `a` to the list being built under `stamp` unless it is there.
+fn mark_push(a: i64, stamp: i64) / { Pr } {
+    while Pr::atom_marks().len <= a { Pr::atom_marks().push(0); }
+    if Pr::atom_marks()[a] == stamp { return; }
+    Pr::atom_marks()[a] = stamp;
+    Pr::cache_atoms().push(a);
+}
+
+fn mark_push_range(first: i64, n: i64, stamp: i64) / { Pr } {
+    for i in 0..n { mark_push(Pr::cache_atoms()[first + i], stamp); }
+}
+
+fn is_div_mod(a: i64) -> bool / { Pr } {
+    let k = Pr::atoms()[a].kind;
+    return k == ATOM_DIV || k == ATOM_MOD;
+}
+
+// The atoms collect_lin_atoms adds for `lin_id` into an empty set, in order:
+// each term's atom, then (when it was new) its dividend's. Into a set that
+// holds an atom's dividend atoms whenever it holds the atom (as every
+// collection leaves it), it adds exactly this list's atoms not yet there.
+fn lin_atoms(lin_id: i64) -> i64, i64 / { Pr, core::Core } {
+    if lin_id < 0 || !Pr::lins()[lin_id].known { return 0, 0; }
+    while Pr::lin_cache().len <= lin_id { Pr::lin_cache().push(LinCache { first: 0, n: 0, has: false }); }
+    let c = Pr::lin_cache()[lin_id];
+    if c.has { return c.first, c.n; }
+    let terms = Pr::lins()[lin_id].terms;
+    for i in 0..core::len(terms) {
+        let a = Pr::terms()[core::at(terms, i)].atom;
+        if a >= 0 && is_div_mod(a) { lin_atoms(Pr::atoms()[a].base); }
+    }
+    let stamp = mark_begin();
+    let first = Pr::cache_atoms().len;
+    for i in 0..core::len(terms) {
+        let a = Pr::terms()[core::at(terms, i)].atom;
+        if a < 0 { continue; }
+        while Pr::atom_marks().len <= a { Pr::atom_marks().push(0); }
+        if Pr::atom_marks()[a] == stamp { continue; }
+        mark_push(a, stamp);
+        if is_div_mod(a) {
+            let bf, bn = lin_atoms(Pr::atoms()[a].base);
+            mark_push_range(bf, bn, stamp);
+        }
+    }
+    let n = Pr::cache_atoms().len - first;
+    Pr::lin_cache()[lin_id] = LinCache { first: first, n: n, has: true };
+    return first, n;
+}
+
+// The atoms collect_prop_atoms adds for `pid` into an empty set, in order.
+fn prop_atoms(pid: i64) -> i64, i64 / { Pr, core::Core } {
+    if pid < 0 { return 0, 0; }
+    ensure_prop_cache(pid);
+    let c = Pr::prop_cache()[pid];
+    if c.has_atoms { return c.atoms_first, c.atoms_n; }
+    let p = Pr::props()[pid];
+    var f1 = 0;
+    var n1 = 0;
+    var f2 = 0;
+    var n2 = 0;
+    if p.kind == PROP_REL {
+        f1, n1 = lin_atoms(p.lhs);
+        f2, n2 = lin_atoms(p.rhs);
+    } else if p.kind == PROP_AND || p.kind == PROP_OR {
+        f1, n1 = prop_atoms(p.lhs);
+        f2, n2 = prop_atoms(p.rhs);
+    } else if p.kind == PROP_NOT {
+        f1, n1 = prop_atoms(p.lhs);
+    }
+    var first = f1;
+    var n = n1;
+    if n1 == 0 {
+        first = f2;
+        n = n2;
+    } else if n2 > 0 {
+        let stamp = mark_begin();
+        first = Pr::cache_atoms().len;
+        mark_push_range(f1, n1, stamp);
+        mark_push_range(f2, n2, stamp);
+        n = Pr::cache_atoms().len - first;
+    }
+    var nc = Pr::prop_cache()[pid];
+    nc.atoms_first = first;
+    nc.atoms_n = n;
+    nc.has_atoms = true;
+    Pr::prop_cache()[pid] = nc;
+    return first, n;
+}
+
+// Adds the atoms of each of `pids`, in order, to the current decision's set.
+fn collect_props_atoms(pids: const i64[:], atom_ids: i64[>..]&) / { Pr, core::Core } {
+    for i in 0..pids.len {
+        let first, n = prop_atoms(pids[i]);
+        for k in 0..n { atom_add(Pr::cache_atoms()[first + k], atom_ids); }
+    }
+}
+
+// The row push_ineq_diff makes for `lhs - rhs + extra_c0 <= 0`, over atoms
+// instead of columns: c0, n, then n (atom, coeff) pairs, each atom's terms
+// summed in the order its first nonzero term meets it, zero sums dropped.
+// Nothing is pushed where push_ineq_diff pushes nothing.
+fn cache_ineq_diff(lhs: i64, rhs: i64, extra_c0: i64) / { Pr, core::Core } {
+    if lhs < 0 || rhs < 0 { return; }
+    let a = Pr::lins()[lhs];
+    let b = Pr::lins()[rhs];
+    if !a.known || !b.known { return; }
+    var atoms: i64[>..] = [];
+    var coeffs: i64[>..] = [];
+    let d0, ok = lin_comb_terms(a, b, -1, atoms, coeffs);
+    if !ok { return; }
+    let c0, ov0 = core::add_ov(d0, extra_c0);
+    if ov0 { return; }
+    var us: i64[>..] = [];
+    var cs: i64[>..] = [];
+    for k in 0..atoms.len {
+        if coeffs[k] == 0 { continue; }
+        var j = 0;
+        while j < us.len && us[j] != atoms[k] { j++; }
+        if j == us.len {
+            us.push(atoms[k]);
+            cs.push(coeffs[k]);
+        } else {
+            let nc, ov = core::add_ov(cs[j], coeffs[k]);
+            if ov { return; }
+            cs[j] = nc;
+        }
+    }
+    var n = 0;
+    for j in 0..cs.len { if cs[j] != 0 { n++; } }
+    Pr::cache_rows().push(c0);
+    Pr::cache_rows().push(n);
+    for j in 0..us.len {
+        if cs[j] == 0 { continue; }
+        Pr::cache_rows().push(us[j]);
+        Pr::cache_rows().push(cs[j]);
+    }
+}
+
+// add_rel_ineqs over atoms.
+fn cache_rel_rows(op: i64, lhs: i64, rhs: i64) / { Pr, core::Core } {
+    if op == REL_LE {
+        cache_ineq_diff(lhs, rhs, 0);
+    } else if op == REL_LT {
+        cache_ineq_diff(lhs, rhs, 1);
+    } else if op == REL_GE {
+        cache_ineq_diff(rhs, lhs, 0);
+    } else if op == REL_GT {
+        cache_ineq_diff(rhs, lhs, 1);
+    } else if op == REL_EQ {
+        cache_ineq_diff(lhs, rhs, 0);
+        cache_ineq_diff(rhs, lhs, 0);
+    }
+}
+
+fn set_prop_rows(pid: i64, first: i64, len: i64, vacuous: bool) / { Pr } {
+    var nc = Pr::prop_cache()[pid];
+    nc.rows_first = first;
+    nc.rows_len = len;
+    nc.vacuous = vacuous;
+    nc.has_rows = true;
+    Pr::prop_cache()[pid] = nc;
+}
+
+// What flatten_hyp_to_ineqs pushes for `pid`, over atoms: the rows
+// Pr::cache_rows()[first..first + len], and whether `pid` is vacuously
+// false (its rows then do not matter).
+fn prop_rows(pid: i64) -> i64, i64, bool / { Pr, core::Core } {
+    if pid < 0 { return 0, 0, false; }
+    ensure_prop_cache(pid);
+    let c = Pr::prop_cache()[pid];
+    if c.has_rows { return c.rows_first, c.rows_len, c.vacuous; }
+    let p = Pr::props()[pid];
+    var first = Pr::cache_rows().len;
+    var len = 0;
+    var vacuous = false;
+    if p.kind == PROP_BOOL {
+        vacuous = !p.bval;
+    } else if p.kind == PROP_AND {
+        let f1, l1, v1 = prop_rows(p.lhs);
+        if v1 {
+            vacuous = true;
+        } else {
+            let f2, l2, v2 = prop_rows(p.rhs);
+            vacuous = v2;
+            if l1 == 0 {
+                first = f2;
+                len = l2;
+            } else if l2 == 0 {
+                first = f1;
+                len = l1;
+            } else {
+                first = Pr::cache_rows().len;
+                for i in 0..l1 { Pr::cache_rows().push(Pr::cache_rows()[f1 + i]); }
+                for i in 0..l2 { Pr::cache_rows().push(Pr::cache_rows()[f2 + i]); }
+                len = l1 + l2;
+            }
+        }
+    } else if p.kind == PROP_NOT {
+        let sub = Pr::props()[p.lhs];
+        if sub.kind == PROP_BOOL {
+            vacuous = sub.bval;
+        } else if sub.kind == PROP_REL {
+            let neg_op = negate_rel_op(sub.op);
+            if neg_op >= 0 {
+                cache_rel_rows(neg_op, sub.lhs, sub.rhs);
+                len = Pr::cache_rows().len - first;
+            }
+        }
+    } else if p.kind == PROP_REL {
+        cache_rel_rows(p.op, p.lhs, p.rhs);
+        len = Pr::cache_rows().len - first;
+    }
+    if len == 0 { first = 0; }
+    set_prop_rows(pid, first, len, vacuous);
+    return first, len, vacuous;
+}
+
+// Whether every atom the rows Pr::cache_rows()[first..first + len] mention
+// is a column of the current decision.
+fn rows_have_cols(first: i64, len: i64) -> bool / { Pr } {
+    var at = first;
+    while at < first + len {
+        let n = Pr::cache_rows()[at + 1];
+        for j in 0..n {
+            if atom_col(Pr::cache_rows()[at + 2 + 2 * j]) < 0 { return false; }
+        }
+        at += 2 + 2 * n;
+    }
+    return true;
+}
+
+// Pushes the cached rows Pr::cache_rows()[first..first + len] into the
+// current decision's columns, as push_ineq_diff pushes them.
+fn push_cached_rows(first: i64, len: i64, ineqs: Ineq[>..]&, rows: i64[>..]&) / { Pr } {
+    var sc: i64[>..] = [];
+    var sx: i64[>..] = [];
+    var at = first;
+    while at < first + len {
+        let c0 = Pr::cache_rows()[at];
+        let n = Pr::cache_rows()[at + 1];
+        sc.clear();
+        sx.clear();
+        for j in 0..n {
+            let v = atom_col(Pr::cache_rows()[at + 2 + 2 * j]);
+            let x = Pr::cache_rows()[at + 3 + 2 * j];
+            var k = sc.len;
+            sc.push(0);
+            sx.push(0);
+            while k > 0 && sc[k - 1] > v {
+                sc[k] = sc[k - 1];
+                sx[k] = sx[k - 1];
+                k--;
+            }
+            sc[k] = v;
+            sx[k] = x;
+        }
+        push_raw_ineq(c0, sc[..], sx[..], ineqs, rows);
+        at += 2 + 2 * n;
+    }
+}
+
+// flatten_hyp_to_ineqs over each of `pids` in order: true as soon as one
+// is vacuously false.
+fn flatten_props(pids: const i64[:], ineqs: Ineq[>..]&, rows: i64[>..]&) -> bool / { Pr, core::Core } {
+    for i in 0..pids.len {
+        let first, len, vacuous = prop_rows(pids[i]);
+        if vacuous { return true; }
+        if rows_have_cols(first, len) {
+            push_cached_rows(first, len, ineqs, rows);
+        } else if flatten_hyp_to_ineqs(pids[i], ineqs, rows) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fm_mix(h: u64, x: i64) -> u64 { return (h ^ (x as! u64)) * 0xBF58476D1CE4E5B9; }
+
+// Whether memo entry `e` holds the system `ineqs`.
+fn fm_memo_same(e: FmMemo, ineqs: const Ineq[:], rows: const i64[:]) -> bool / { Pr } {
+    if e.n != ineqs.len { return false; }
+    var at = e.first;
+    for i in 0..ineqs.len {
+        let r = ineqs[i];
+        if Pr::fm_keys()[at] != r.c0 || Pr::fm_keys()[at + 1] != r.n { return false; }
+        at += 2;
+        for j in 0..2 * r.n {
+            if Pr::fm_keys()[at + j] != rows[r.first + j] { return false; }
+        }
+        at += 2 * r.n;
+    }
+    return true;
+}
+
+fn fm_memo_rehash(size: i64) / { Pr } {
+    while Pr::fm_heads().len < size { Pr::fm_heads().push(-1); }
+    for i in 0..size { Pr::fm_heads()[i] = -1; }
+    for e in 0..Pr::fm_memo().len {
+        let b = ((Pr::fm_memo()[e].hash >> 7) as! i64) & (size - 1);
+        Pr::fm_memo()[e].next = Pr::fm_heads()[b];
+        Pr::fm_heads()[b] = e;
+    }
+}
+
+// fm_unsat, remembered by its exact system: its verdict depends only on the
+// rows in order when every column they mention is below `nv`.
+fn fm_unsat_memo(nv: i64, ineqs: const Ineq[:], rows: i64[>..]&) -> bool / { Pr } {
+    var h: u64 = 0x9E3779B97F4A7C15;
+    var fits = true;
+    for i in 0..ineqs.len {
+        let r = ineqs[i];
+        h = fm_mix(fm_mix(h, r.c0), r.n);
+        for j in 0..r.n {
+            let col = rows[r.first + 2 * j];
+            if col >= nv { fits = false; }
+            h = fm_mix(fm_mix(h, col), rows[r.first + 2 * j + 1]);
+        }
+    }
+    if !fits { return fm_unsat(nv, ineqs, rows); }
+    if Pr::fm_heads().len == 0 { fm_memo_rehash(1024); }
+    let b = ((h >> 7) as! i64) & (Pr::fm_heads().len - 1);
+    var e = Pr::fm_heads()[b];
+    while e >= 0 {
+        let m = Pr::fm_memo()[e];
+        if m.hash == h && fm_memo_same(m, ineqs, rows[..]) { return m.unsat; }
+        e = m.next;
+    }
+    let unsat = fm_unsat(nv, ineqs, rows);
+    let first = Pr::fm_keys().len;
+    for i in 0..ineqs.len {
+        let r = ineqs[i];
+        Pr::fm_keys().push(r.c0);
+        Pr::fm_keys().push(r.n);
+        for j in 0..2 * r.n { Pr::fm_keys().push(rows[r.first + j]); }
+    }
+    Pr::fm_memo().push(FmMemo { hash: h, next: Pr::fm_heads()[b], first: first, n: ineqs.len, unsat: unsat });
+    Pr::fm_heads()[b] = Pr::fm_memo().len - 1;
+    if 2 * Pr::fm_memo().len > Pr::fm_heads().len { fm_memo_rehash(2 * Pr::fm_heads().len); }
+    return unsat;
+}
