@@ -37,10 +37,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut tail = None;
         let broken_at = -1;
         self.block_depth += 1;
+        // Loop contracts come first in a loop body (language §6.4).
+        let mut leading = std::mem::take(&mut self.loop_body);
 
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             self.stmt_level = false;
             self.stmt_ended = false;
+            leading = leading && self.starts_loop_contract();
+            self.contract_ok = leading;
             let pos_before = self.lex.tok_pos;
             if self.lex.token == TType::Guard {
                 let g = self.parse_guard();
@@ -97,10 +101,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         || (self.is_contextual("handler") && self.lex.next == TType::Ident)
                         || (self.is_contextual("verified")
                             && matches!(self.lex.next, TType::LParen | TType::Fn))
-                        || ((self.is_contextual("invariant") || self.is_contextual("decreases"))
-                            && self.lex.next != TType::Assign
-                            && self.lex.next != TType::Colon
-                            && self.lex.next != TType::LParen)
+                        || self.starts_loop_contract()
                         || (self.is_contextual("assert") && self.lex.next != TType::LParen)
                         || (self.is_contextual("calc") && self.lex.next == TType::LCurly)
                         || ((self.is_contextual("reveal") || self.is_contextual("hide"))
@@ -207,15 +208,24 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.finish(id, self.prev_loc())
     }
 
+    /// Whether the token starts an `invariant` or `decreases` statement.
+    fn starts_loop_contract(&self) -> bool {
+        (self.is_contextual("invariant") || self.is_contextual("decreases"))
+            && !matches!(self.lex.next, TType::Assign | TType::Colon | TType::LParen)
+    }
+
     pub fn parse_statement(&mut self) -> Option<NodeId> {
         let line = self.loc();
         let is_inv = self.is_contextual("invariant");
-        let is_dec = self.is_contextual("decreases");
-        if (is_inv || is_dec)
-            && self.lex.next != TType::Assign
-            && self.lex.next != TType::Colon
-            && self.lex.next != TType::LParen
-        {
+        let contract_ok = std::mem::take(&mut self.contract_ok);
+        if self.starts_loop_contract() {
+            if !contract_ok {
+                let what = if is_inv { "invariant" } else { "decreases" };
+                self.fail_at(
+                    line,
+                    format!("{what} must come first in a loop body (§6.4)"),
+                );
+            }
             self.advance();
             let kind = if is_inv {
                 ContractKind::Invariant

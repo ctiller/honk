@@ -46,9 +46,19 @@ its entry, and its review checks the fix.
   the compiler's own.
 * testing.md "Adequacy": `docs/status/` records no coverage yet.
 
+* Language §7.8 makes a failed `decreases` an error only in `proof` and
+  `verified(total)`; proofs §4.1 makes every contract of a `verified(...)`
+  function a static obligation, and honkc rejects one under
+  `verified(proven)`.
+* Proofs §4.1: "an `invariant` is a proof obligation only" leaves open
+  whether an unproven one in an unverified function is an error.
+
 ## Cases
 
 * `tests/errors_tc/init_order_capacity.honk`, `init_order_relative.honk`,
   and `init_order_variant.honk`: each expects a reordered named initializer
   to be rejected, but §4.2 now counts its initializers (names, literals,
   including `f"..."`) as plain, so the reorder is allowed.
+* `tests/proofs/loop_invariant_range_reject.honk`: `requires n >= 0` lets the
+  invariant fail on entry at `n == 0`, so the back-edge claim has no
+  evidence. Fix: `requires n >= 1 && n <= 100` and `tally(1); tally(3);`.
