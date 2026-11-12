@@ -37,6 +37,14 @@ fn names(ast: &Ast, id: NodeId, what: &[&str]) -> bool {
     found
 }
 
+/// The `verified(...)` property among `props` that forbids `runtime_check()`:
+/// `proven` or `checkfree` (proofs §4.1, §4.4).
+pub(crate) fn forbidding(props: &[String]) -> Option<&'static str> {
+    ["proven", "checkfree"]
+        .into_iter()
+        .find(|p| props.iter().any(|q| q == p))
+}
+
 pub(crate) struct Checks<'a> {
     ghosts: HashSet<(String, String)>,
     fields: &'a HashSet<String>,
@@ -48,11 +56,11 @@ impl Checks<'_> {
     /// Whether `expr` can be evaluated at run time; if not, the
     /// `runtime_check()` call `at` is reported.
     pub(crate) fn evaluable(&mut self, ast: &Ast, expr: NodeId, ns: &str, at: NodeId) -> bool {
-        if self.decidable(ast, expr, ns) {
+        if self.decidable(ast, expr, ns) && !names(ast, expr, &["forall", "exists"]) {
             return true;
         }
         let msg = if names(ast, expr, &["forall", "exists"]) {
-            "runtime_check needs a decidable obligation: a quantifier over an unbounded domain cannot be checked at run time"
+            "runtime_check needs a decidable obligation: it checks no quantifier at run time"
         } else {
             "runtime_check needs a decidable obligation: a ghost name cannot be evaluated at run time"
         };
@@ -294,25 +302,28 @@ impl Checks<'_> {
         forwarder(ast, f, "#rc", stmts, None)
     }
 
-    fn walk(&mut self, ast: &mut Ast, id: NodeId, ns: &str, proven: bool) {
+    /// `forbid` names the `verified(...)` property forbidding
+    /// `runtime_check()` in the function walked (proofs §4.1, §4.4).
+    fn walk(&mut self, ast: &mut Ast, id: NodeId, ns: &str, forbid: Option<&str>) {
         match ast.nodes[id].kind.clone() {
             NodeKind::FnDecl(_) => return,
             // A loop contract's `by` proves the contract itself (`loops`).
             NodeKind::ContractStmt(c) => {
                 if let NodeKind::ProofBy { by_block, .. } = ast.nodes[c.expr].kind
                     && let Some(at) = runtime_check_in(ast, Some(by_block))
-                    && proven
+                    && let Some(p) = forbid
                 {
-                    let msg = "verified(proven) forbids runtime_check".to_owned();
-                    self.errors.push((at, msg));
+                    self.errors
+                        .push((at, format!("verified({p}) forbids runtime_check")));
                 }
                 return;
             }
-            NodeKind::Call { callee, .. } if proven => {
+            NodeKind::Call { callee, .. } if forbid.is_some() => {
                 if matches!(&ast.nodes[callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check")
                 {
-                    let msg = "verified(proven) forbids runtime_check".to_owned();
-                    self.errors.push((id, msg));
+                    let p = forbid.unwrap_or_default();
+                    self.errors
+                        .push((id, format!("verified({p}) forbids runtime_check")));
                 }
             }
             NodeKind::ProofBy { expr, by_block } => {
@@ -325,7 +336,7 @@ impl Checks<'_> {
         let mut kids = Vec::new();
         children(ast, id, |c| kids.push(c));
         for c in kids {
-            self.walk(ast, c, ns, proven);
+            self.walk(ast, c, ns, forbid);
         }
         self.assert(ast, id, ns);
     }
@@ -346,8 +357,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
             continue;
         }
         let ns = sf.ns.clone();
-        let proven = sf.verified_props.iter().any(|p| p == "proven");
-        checks.walk(ast, body, &ns, proven);
+        checks.walk(ast, body, &ns, forbidding(&sf.verified_props));
         loops::lower(&mut checks, ast, body, &ns);
     }
     measures::lower(&mut checks, ast, nfns);

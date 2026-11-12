@@ -563,42 +563,6 @@ impl<'a> TypeCheck<'a> {
         self.restore_flow(&joined);
     }
 
-    /// Whether `cond` holding (or not, by `sense`) narrows an optional, as
-    /// `narrow_cond` would.
-    pub fn narrows(&self, cond: NodeId, sense: bool) -> bool {
-        match &self.ast.nodes[cond].kind {
-            NodeKind::Ident { .. } => {
-                sense
-                    && self.ast.nodes[cond].vdef.is_some_and(|vd| {
-                        self.ast.vardefs[vd].ty.is_some_and(|t| {
-                            matches!(self.ast.types[t].kind, TypeKind::Ref { optional: true, .. })
-                        })
-                    })
-            }
-            NodeKind::Unary {
-                op: TType::Not,
-                expr,
-            } => self.narrows(*expr, !sense),
-            NodeKind::Binary { op, lhs, rhs } => {
-                if (*op == TType::AndAnd && sense) || (*op == TType::OrOr && !sense) {
-                    return self.narrows(*lhs, sense) || self.narrows(*rhs, sense);
-                }
-                if *op != TType::Eq && *op != TType::Neq {
-                    return false;
-                }
-                let other = if matches!(self.ast.nodes[*lhs].kind, NodeKind::NullLit) {
-                    *rhs
-                } else if matches!(self.ast.nodes[*rhs].kind, NodeKind::NullLit) {
-                    *lhs
-                } else {
-                    return false;
-                };
-                self.narrows(other, if *op == TType::Neq { sense } else { !sense })
-            }
-            _ => false,
-        }
-    }
-
     pub fn narrow_cond(&mut self, cond: NodeId, sense: bool) {
         match &self.ast.nodes[cond].kind {
             NodeKind::Ident { .. } => {

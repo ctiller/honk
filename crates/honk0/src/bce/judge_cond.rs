@@ -329,9 +329,8 @@ impl<'a> Bce<'a> {
                 .map(|(g, m)| format!("{g}::{m}()"))
                 .unwrap_or(t_arr_name);
             return format!(
-                "nothing shows {xs}{rel}{against}; {xs} is a {}, so `assert {}.len >= \
-                 {t_arr_name}.len by {{ runtime_check(); }};` where neither changes after it \
-                 would settle it",
+                "nothing shows {xs}{rel}{against}; {xs} is a {}, so showing `{}.len >= \
+                 {t_arr_name}.len` where neither changes after it would settle it",
                 self.type_name(tid),
                 self.expr_text(obj_id)
             );

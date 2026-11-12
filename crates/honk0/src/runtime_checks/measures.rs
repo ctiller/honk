@@ -85,9 +85,10 @@ pub(super) fn lower(checks: &mut Checks, ast: &mut Ast, nfns: usize) {
         let Some(at) = runtime_check_in(ast, Some(by_block)) else {
             continue;
         };
-        if sf.verified_props.iter().any(|p| p == "proven") {
-            let msg = "verified(proven) forbids runtime_check".to_owned();
-            checks.errors.push((at, msg));
+        if let Some(p) = super::forbidding(&sf.verified_props) {
+            checks
+                .errors
+                .push((at, format!("verified({p}) forbids runtime_check")));
         }
         let ns = sf.ns.clone();
         if checks.evaluable(ast, expr, &ns, at) {
