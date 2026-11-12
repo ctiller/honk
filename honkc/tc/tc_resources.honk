@@ -31,11 +31,41 @@ struct State {
     available: core::List, slots: resource_slots::Slots, loans: core::List,
     calls: core::List, effects: bool, owners: core::List, track: bool, collecting: bool, spec_id: i64,
 }
-struct Exits { next: State, returns: State, breaks: State, continues: State }
+// The paths leaving a node: `next` falls through; the escaping ones are ids
+// of reachable States in Rs::escapes() (immutable once pushed), -1 for none.
+struct Exits { next: State, returns: i64, breaks: i64, continues: i64 }
+root struct Pool { escapes: State[>..<] = [], }
+capability Rs {
+    fn escapes() -> append State[>..<]&;
+    fn trim_escapes(n: i64) excl(escapes);
+}
+handler Own(var p: Pool) for Rs {
+    fn escapes() { p.escapes }
+    fn trim_escapes(n: i64) { p.escapes.resize(n); }
+}
 fn absent() -> State { State { moved: core::empty(), moved_places: core::empty(), absent_places: core::empty(), variants: core::empty(), lengths: core::empty(), result_lengths: core::empty(), call_lengths: core::empty(), projecting: false, reachable: false, results: core::empty(), available: core::empty(),
     slots: resource_slots::empty(), loans: core::empty(), calls: core::empty(), effects: false,
     owners: core::empty(), track: false, collecting: false, spec_id: -1 } }
-fn exits(s: State) -> Exits { Exits { next: s, returns: absent(), breaks: absent(), continues: absent() } }
+fn exits(s: State) -> Exits { Exits { next: s, returns: -1, breaks: -1, continues: -1 } }
+fn escape_id(s: State) -> i64 {
+    if !s.reachable {return -1;}
+    Rs::escapes().push(s);return Rs::escapes().len-1;
+}
+fn escape_state(id: i64) -> State { if id<0 {absent()} else {Rs::escapes()[id]} }
+fn escape_join(a: i64, b: i64) -> i64 {
+    if a<0 {return b;}
+    if b<0 || a==b {return a;}
+    return escape_id(union(Rs::escapes()[a],Rs::escapes()[b]));
+}
+fn same_list(a: core::List, b: core::List) -> bool { a.first==b.first && a.n==b.n }
+fn escape_loans(id: i64, loans: core::List) -> i64 {
+    if id<0 || same_list(Rs::escapes()[id].loans,loans) {return id;}
+    var e=Rs::escapes()[id];e.loans=loans;return escape_id(e);
+}
+fn escape_projecting(id: i64, projecting: bool) -> i64 {
+    if id<0 || Rs::escapes()[id].projecting==projecting {return id;}
+    var e=Rs::escapes()[id];e.projecting=projecting;return escape_id(e);
+}
 fn variant_source(n: i64, s: State) -> core::List {
     let place=resource_place::node(n);if place<0 {return core::empty();}
     var out=core::empty();
@@ -123,7 +153,7 @@ fn union(a: State, b: State) -> State {
     return result;
 }
 fn merge(a: Exits, b: Exits) -> Exits {
-    Exits { next: union(a.next, b.next), returns: union(a.returns, b.returns), breaks: union(a.breaks, b.breaks), continues: union(a.continues, b.continues) }
+    Exits { next: union(a.next, b.next), returns: escape_join(a.returns, b.returns), breaks: escape_join(a.breaks, b.breaks), continues: escape_join(a.continues, b.continues) }
 }
 fn without(xs: core::List, v: i64) -> core::List {
     var result = core::empty();
@@ -224,9 +254,10 @@ fn sequence(ns: core::List, s: State, moving: bool) -> Exits {
     return out;
 }
 fn deferred(out: Exits, ds: core::List) -> Exits {
+    if core::len(ds) == 0 { return out; }
     var result = exits(absent());
     for kind in 0..4 {
-        let start = if kind == 0 { out.next } else if kind == 1 { out.returns } else if kind == 2 { out.breaks } else { out.continues };
+        let start = if kind == 0 { out.next } else { escape_state(if kind == 1 { out.returns } else if kind == 2 { out.breaks } else { out.continues }) };
         if !start.reachable { continue; }
         var actions = exits(start);
         var i = core::len(ds);
@@ -237,9 +268,9 @@ fn deferred(out: Exits, ds: core::List) -> Exits {
             if next.reachable { actions = merge(actions, eval(core::at(ds, i), next, false)); }
         }
         if kind == 0 { result.next = union(result.next, actions.next); }
-        else if kind == 1 { result.returns = union(result.returns, actions.next); }
-        else if kind == 2 { result.breaks = union(result.breaks, actions.next); }
-        else { result.continues = union(result.continues, actions.next); }
+        else if kind == 1 { result.returns = escape_join(result.returns, escape_id(actions.next)); }
+        else if kind == 2 { result.breaks = escape_join(result.breaks, escape_id(actions.next)); }
+        else { result.continues = escape_join(result.continues, escape_id(actions.next)); }
         actions.next = absent();
         result = merge(result, actions);
     }
@@ -283,9 +314,9 @@ fn looping(cond: i64, body: i64, s: State, may_skip: bool) -> Exits {
         if !start.reachable { break; }
         if may_skip { out.next = union(out.next, start); }
         var step = eval(body, start, false);
-        out.next = union(out.next, step.breaks);
-        let back = union(step.next, step.continues);
-        step.next = absent(); step.breaks = absent(); step.continues = absent();
+        out.next = union(out.next, escape_state(step.breaks));
+        let back = union(step.next, escape_state(step.continues));
+        step.next = absent(); step.breaks = -1; step.continues = -1;
         out = merge(out, step);
         let before = core::len(entry.moved);let before_places=core::len(entry.moved_places);let before_absent=entry.absent_places;let before_variants=entry.variants;let before_lengths=entry.lengths;let slots=entry.slots;
         if !back.reachable { break; }
@@ -454,9 +485,9 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                 out.next.slots.result=resource_slots::converted(out.next.slots,value,if core::len(s.results)>0 {core::at(s.results,0)} else {-1});
                 out.next.result_lengths=if core::len(before)>0 {before} else {resource_lengths::facts(value,out.next.lengths,out.next.call_lengths)};
             }
-            out.returns = union(out.returns, out.next); out.next = absent(); return out; },
-        Break b => { var out = if b.v >= 0 { eval(b.v, s, moving) } else { exits(s) }; out.breaks = union(out.breaks, out.next); out.next = absent(); return out; },
-        Continue => { var out = exits(absent()); out.continues = s; return out; },
+            out.returns = escape_join(out.returns, escape_id(out.next)); out.next = absent(); return out; },
+        Break b => { var out = if b.v >= 0 { eval(b.v, s, moving) } else { exits(s) }; out.breaks = escape_join(out.breaks, escape_id(out.next)); out.next = absent(); return out; },
+        Continue => { var out = exits(absent()); out.continues = escape_id(s); return out; },
         Call c => {
             let ci = core::Core::nodes()[n].call_info;
             if s.collecting && s.spec_id >= 0 && ci >= 0 {
@@ -533,7 +564,8 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                 }
             }
             if out.next.reachable {out.next=array_call_effect(n,c.callee,c.args,moving,out.next);out.next=call_slots(n,spec,inputs,out.next);}
-            out.next.loans=s.loans;out.returns.loans=s.loans;out.breaks.loans=s.loans;out.continues.loans=s.loans;
+            out.next.loans=s.loans;out.returns=escape_loans(out.returns,s.loans);
+            out.breaks=escape_loans(out.breaks,s.loans);out.continues=escape_loans(out.continues,s.loans);
             return out;
         },
         Assign a => {
@@ -604,8 +636,8 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
         Dot d => {
             var projected=s;projected.projecting=true;
             var out=eval(d.obj,projected,false);
-            out.next.projecting=s.projecting;out.returns.projecting=s.projecting;
-            out.breaks.projecting=s.projecting;out.continues.projecting=s.projecting;
+            out.next.projecting=s.projecting;out.returns=escape_projecting(out.returns,s.projecting);
+            out.breaks=escape_projecting(out.breaks,s.projecting);out.continues=escape_projecting(out.continues,s.projecting);
             let t=core::Core::nodes()[n].expr_type;
             let source=resource_place::node(n);
             if out.next.reachable && source>=0 && linear(t) {
@@ -673,17 +705,19 @@ fn check_pass(collecting: bool) {
         // Program run/abandon bodies implement primitive handle discharge.
         let line=core::Core::functions()[f.sf].line;
         if core::source_generated(line.file_idx) {continue;}
+        let mark=Rs::escapes().len;
         if f.body>=0 {var s=absent();s.reachable=true;s.results=f.rets;s.available=f.params;s.collecting=collecting;s.spec_id=i;
             s.track=core::resource_function_has(i)
                 || (collecting && pr::pr_file_has_ghost(line.file_idx));
             let out=eval(f.body,s,moves_to(if core::len(f.rets)>0 {core::at(f.rets,0)} else {-1}));
             if !collecting {check_scope(out,f.params,f.body);}
         }
+        Rs::trim_escapes(mark);
     }
 }
 fn check() {
     if core::error_count()>0 {return;}
     core::resource_flow_begin();
-    check_pass(true);resource_live::check();check_pass(false);
+    with Own(Pool {}) { check_pass(true);resource_live::check();check_pass(false); }
     core::resource_flow_end();
 }
