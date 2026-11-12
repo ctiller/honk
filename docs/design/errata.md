@@ -28,9 +28,6 @@ its entry, and its review checks the fix.
 
 * Tools §7.5: "imports in resolution order" is defined nowhere; with two
   imports sharing a third, honkc's order matches no stated one.
-* Language §14.1: `contractstmt` has no `by` slot, so `invariant P by { ... }`
-  (§6.4) and `decreases D by { ... }` (§7.8) parse as a proof expression,
-  which discharges P's own obligations, not the contract.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
@@ -41,8 +38,6 @@ its entry, and its review checks the fix.
 * `honki` rejects positional struct literals (language §4.2), and types a
   variant literal as its enum (§3.5); `growshrink_store_parameter` and
   `variant_literal_slice_return` pass in `honki` only through these.
-* `honki` reads `assert(c)` as the proof statement; §12 and §9.3 still make
-  it a run-time check.
 * `honki/run/call.honk`'s header says an unverified callee's false
   `requires` performs `Check::contract`; the run ends with requires
   violated (targets §5.2).
@@ -80,15 +75,11 @@ its entry, and its review checks the fix.
 ## Cases
 
 * Cases a call's `requires` contradicts, now that it needs evidence at the
-  call (proofs §4.1): `tests/proofs/runtime_requires.honk` expects
-  `positive(-1)` to be checked at run time; `tests/coverage/syn_tracked_moves.honk`
-  (lines 32, 39, 43) and `syn_tracked_tail_move.honk` (line 34) call
-  `consume` where nothing shows `p.settled`, with no discharge.
+  call (proofs §4.1): `tests/coverage/syn_tracked_moves.honk` (lines 32, 39,
+  43) and `syn_tracked_tail_move.honk` (line 34) call `consume` where
+  nothing shows `p.settled`, with no discharge.
 * Cases a loop contract or `decreases` contradicts, now that each needs
   evidence outside `verified(...)` (proofs §4.1, language §6.4, §7.8):
-  `tests/tools/run_check_invariants.honk` uses `--check-invariants`, which
-  tools §7.1 no longer has, and `run_invariants_unchecked.honk` claims what
-  its absence means (both to delete or rewrite);
   `tests/tools/obligations_decreases_unverified.honk` expects §7.8's failing
   `g` to be reported `unverified` with exit 0; and
   `tests/proofs/spec_and_proof_fn.honk`'s `spec fn tri` declares

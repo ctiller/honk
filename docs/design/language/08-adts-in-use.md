@@ -66,7 +66,7 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   beside written arms; their arms flatten first and must obey all pattern
   rules.
 * **Option narrowing**: `T?` narrows via `if r { ... }`, `guard`, or
-  `assert(r)` flow typing (§3.8).
+  `assert r by { ... };` flow typing (§3.8).
 
 ## 8.2 Case functions
 
