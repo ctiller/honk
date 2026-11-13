@@ -52,7 +52,7 @@ changing one or both.
   Floating-point operations follow IEEE 754. Executable integer arithmetic
   is at operand width (language §6.2); spec code's is on `int`, exact,
   neither wrapping nor performing a `Check`, and its `real` arithmetic is
-  exact on rationals (proofs §4.6).
+  exact on rationals, each with `nan` besides (proofs §4.6).
 * Each **target** declares its stack budgets, for a program and for a worker,
   its frame constant, of 0 to 64 bytes, its frame model, what an abstract
   frame counts (language §10.4), and its data-stack reservation, the
