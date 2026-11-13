@@ -69,6 +69,13 @@ old structure. Keep the failing case and its intended oracle, make it pass,
 and run the existing acceptance suite. If the design leaves the intended
 behavior undecided, resolve that question rather than copying the old code.
 
+## Shared machines
+
+Every build, compiler, interpreter and suite run, a review's included, runs
+under a memory cap with no swap (for example `systemd-run --user --scope
+-p MemoryMax=8G -p MemorySwapMax=0`), and a single program under a timeout:
+one runaway process can take down every session on the machine.
+
 ## Neutrality
 
 Nothing in the repository names, configures, or depends on a model, vendor,
