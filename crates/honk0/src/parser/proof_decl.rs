@@ -39,7 +39,7 @@ impl Parser<'_, '_> {
             };
         let qname = Ast::qualified_name(&ns, &name);
         let params = self.parse_params();
-        let mut contracts = self.parse_contracts();
+        let mut contracts = self.parse_contracts(false);
 
         let mut verified_props = match verified {
             VerifiedMode::None => Vec::new(),
@@ -132,7 +132,7 @@ impl Parser<'_, '_> {
                 self.ast.finish(blk, self.prev_loc())
             };
             body = Some(b);
-            contracts.extend(self.parse_contracts());
+            contracts.extend(self.parse_contracts(false));
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
                 by_block = Some(self.parse_block_expr());
