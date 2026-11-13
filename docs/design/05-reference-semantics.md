@@ -53,10 +53,11 @@ changing one or both.
   neither wrapping nor performing a `Check`, and its `real` arithmetic is
   exact on rationals (proofs §4.6).
 * Each **target** declares its stack budgets, for a program and for a worker,
-  its frame constant, of 0 to 64 bytes, and its frame model, what an
-  abstract frame counts (language §10.4). The host C target declares 8 MiB
-  for a program, 8 MiB for a worker, a frame constant of 64 bytes, and
-  language §10.4's model. SPIR-V
+  its frame constant, of 0 to 64 bytes, its frame model, what an abstract
+  frame counts (language §10.4), and its data-stack reservation, the
+  `reservation_limit` of `check_length` (language §3.3). The host C target
+  declares 8 MiB for a program, 8 MiB for a worker, a frame constant of 64
+  bytes, language §10.4's model, and a reservation of 2 GiB. SPIR-V
   declares no budget: its backend requires a program without a recursive cycle
   (language §7.8), so `Check::stack` cannot arise there. A worker's budget
   binds compiled code alone, threads being outside `honki` (below).
