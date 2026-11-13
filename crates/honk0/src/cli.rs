@@ -211,7 +211,8 @@ pub fn sorry_warnings(ast: &Ast) -> Vec<String> {
             continue;
         }
         let f = n.line.file_idx;
-        if ast.prelude_file == Some(f) || ast.file_pkg.get(f).copied() != root || ast.stdlib_file(f) {
+        if ast.prelude_file == Some(f) || ast.file_pkg.get(f).copied() != root || ast.stdlib_file(f)
+        {
             continue;
         }
         let reason = match args.first().map(|&a| &ast.nodes[a].kind) {
