@@ -1,0 +1,205 @@
+// Handlers at run time (effects §3.1, §3.3, language §6.6, §7.9),
+// interpreted directly: a `with` installs a handler for its region; a call
+// `Cap::m(args)` runs the innermost handler's member in that handler's
+// frame, with only the handlers outside it visible; `resume` returns from
+// the operation, `unwind` ends the region, `return … from` the innermost
+// active invocation of a function. A run-time check or abort that leaves a
+// region with a Check or Abort handler runs that handler's member there
+// (after the region's deferred statements; the language runs it at the
+// operation site, before them).
+namespace hrun;
+import syntax.ast;
+import check.types;
+import check.effects;
+import .value;
+import .state;
+import .eval;
+import .call;
+import .text;
+
+fn push_handler(st: St&, e: HEnt) {
+    if st.hn < st.hs.len { st.hs[st.hn] = e; } else { st.hs.push(e); }
+    st.hn++;
+}
+
+// The declaration of handler entry h's member m (inline or named), or -1.
+fn member_decl(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], h: HEnt, m: i64) -> i64 {
+    var list = h.members;
+    if h.han >= 0 {
+        match a.decls[g.hans[h.han].decl].d { Handler hd => { list = hd.members; }, _ => {} }
+    }
+    for k in 0..list.n {
+        let md = hast::at(a, list, k);
+        if hchk::member_of(g, a, src, h.cap, md) == m { return md; }
+    }
+    return -1;
+}
+
+// `with` (§3.1): installs the handler for the region; an unwind to it is
+// the region's value.
+fn run_with(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List, members: hast::List, body: i64) -> Out {
+    var ent = HEnt { cap: -1, node: e, frame: st.frame, han: -1, members: members };
+    if g.nres[e] == hchk::R_CAP_WITH { ent.cap = g.naux[e]; }
+    else {
+        let h = g.naux[e];
+        ent.han = h;
+        ent.cap = g.hans[h].cap;
+        // A named handler's frame holds its parameters, then its members'.
+        let fr = alloc(st, g.hans[h].frame);
+        match a.decls[g.hans[h].decl].d {
+            Handler hd => {
+                var off = 0;
+                for k in 0..args.n {
+                    let p = a.params[hast::at(a, hd.params, k)];
+                    let pt = hchk::resolve(g, a, src, p.ty);
+                    let o = eval_arg(g, a, src, st, hast::at(a, args, k), pt);
+                    if o.k != OUT_NORMAL { return o; }
+                    let n = if g.types[pt].k == hchk::TK.Ref { 1 } else { hchk::size(g, pt) };
+                    store(st, fr, off, n);
+                    off += n;
+                }
+            },
+            _ => {},
+        }
+        ent.frame = fr;
+    }
+    let saved = st.hn;
+    let base = st.sp;
+    push_handler(st, ent);
+    var o = eval(g, a, src, st, body);
+    st.hn = saved;
+    // A check or abort leaving the region meets its Check or Abort handler.
+    if (o.k == OUT_CHECK || o.k == OUT_ABORT) && (ent.cap == hchk::CAP_CHECK || ent.cap == hchk::CAP_ABORT) {
+        st.sp = base;
+        o = handle_failure(g, a, src, st, ent, saved, o);
+    }
+    if o.k == OUT_UNWIND && o.code == e {
+        // The unwound value is on top: it becomes the region's.
+        let n = hchk::size(g, g.nty[e]);
+        let top = st.sp - n;
+        for i in 0..n { st.vs[base + i] = st.vs[top + i]; }
+        st.sp = base + n;
+        return normal();
+    }
+    return o;
+}
+
+// Runs a Check or Abort handler's member for a failure leaving its region:
+// Check's member of the check's kind, or Abort's abort with the report.
+fn handle_failure(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, ent: HEnt, at: i64, o: Out) -> Out {
+    var code = 0;   // the prelude member's code (effects.honk)
+    if ent.cap == hchk::CAP_ABORT { code = 0; }
+    else if o.k == OUT_ABORT { return o; }   // Check does not handle an abort
+    else {
+        let k = o.code;
+        code = if k == hval::CK_INDEX { 1 } else if k == hval::CK_RANGE { 2 } else if k == hval::CK_CAPACITY { 3 }
+            else if k == hval::CK_OVERFLOW { 4 } else if k == hval::CK_DIVIDE { 5 } else if k == hval::CK_CONVERT { 6 }
+            else if k == hval::CK_STACK { 7 } else { 8 };
+    }
+    let m = g.caps[ent.cap].first + (if ent.cap == hchk::CAP_ABORT { 0 } else { code - 1 });
+    let md = member_decl(g, a, src, ent, m);
+    if md < 0 { return o; }
+    // The member's parameters: the abort message, or the check's operands
+    // as far as honki keeps them.
+    let slot = g.md_slot[md];
+    let n = hchk::builtin_arity(g.mems[m].pfirst);
+    for i in 0..n { put(st, ent.frame, slot + i, scalar(g.t_i64, 0)); }
+    if code == 1 {
+        // index(i, len): the failed index and the length (§3.3).
+        put(st, ent.frame, slot, scalar(g.t_i64, o.s as! u64));
+        put(st, ent.frame, slot + 1, scalar(g.t_i64, o.o as! u64));
+    }
+    if code == 0 || code == 8 {
+        var msg: u8[>..] = [];
+        if o.k == OUT_ABORT { msg.append(st.abort_msg); } else { msg.append(hval::check_text(o.code)); }
+        let s = alloc(st, msg.len);
+        for i in 0..msg.len { put(st, s, i, scalar(g.t_u8, msg[i] as u64)); }
+        put(st, ent.frame, slot, Cell { t: g.t_bytes, b: serial_of(st, s), s: s, o: 0, n: msg.len });
+    }
+    let r = run_member(g, a, src, st, ent, at, md);
+    // A failed check never continues (§3.3): resuming it ends the run.
+    if r.k == OUT_RESUME || r.k == OUT_NORMAL { return o; }
+    return r;
+}
+
+// Runs member declaration md of handler entry ent (installed at hs[at]),
+// its parameters already in their slots.
+fn run_member(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, ent: HEnt, at: i64, md: i64) -> Out {
+    let saved_frame = st.frame;
+    let saved_hn = st.hn;
+    let saved_cur = st.cur;
+    st.frame = ent.frame;
+    st.hn = at;
+    var r = normal();
+    match a.decls[md].d { Fn f => { r = eval(g, a, src, st, f.f.body); }, _ => {} }
+    st.frame = saved_frame;
+    st.hn = saved_hn;
+    st.cur = saved_cur;
+    if r.k == OUT_UNWIND && r.code == -1 { r.code = ent.node; }
+    return r;
+}
+
+// `Cap::m(args)` (§3.1).
+fn perform(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    let m = g.naux[e];
+    let mi = g.mems[m];
+    var c = -1;
+    for i in 0..g.caps.len { if m >= g.caps[i].first && m < g.caps[i].first + g.caps[i].n { c = i; } }
+    var at = st.hn - 1;
+    while at >= 0 && st.hs[at].cap != c { at--; }
+    if at < 0 {
+        // The prelude's defaults: an unhandled check or abort (§3.3).
+        if c == hchk::CAP_ABORT {
+            let first = st.ttop;
+            let o = render(g, a, src, st, hast::at(a, args, 0));
+            if o.k != OUT_NORMAL { st.ttop = first; return o; }
+            st.abort_msg.append(st.text[first..st.ttop]);
+            st.ttop = first;
+            return ends(OUT_ABORT);
+        }
+        if c == hchk::CAP_CHECK { return check_out(hval::CK_CONTRACT, a.nodes[e].pos); }
+        return stuck();   // an unhandled capability the checker would reject
+    }
+    let ent = st.hs[at];
+    let md = member_decl(g, a, src, ent, m);
+    if md < 0 { return stuck(); }
+    // The arguments, then into the member's parameter slots.
+    let n = if mi.pfirst >= 0 { mi.pn } else { hchk::builtin_arity(mi.pfirst) };
+    let base = st.sp;
+    for k in 0..n {
+        let pt = if mi.pfirst >= 0 { g.pinfo[mi.pfirst + k].ty } else { hchk::builtin_param(g, mi.pfirst, k) };
+        let o = eval_arg(g, a, src, st, hast::at(a, args, k), pt);
+        if o.k != OUT_NORMAL { return o; }
+    }
+    let total = st.sp - base;
+    for i in 0..total { put(st, ent.frame, g.md_slot[md] + i, st.vs[base + i]); }
+    st.sp = base;
+    let r = run_member(g, a, src, st, ent, at, md);
+    if r.k == OUT_RESUME { return normal(); }
+    if r.k == OUT_NORMAL && !mi.effect { return r; }
+    return r;
+}
+
+// Runs the deferred statements of a block, from the latest to its first
+// (defers[from..dn]), keeping the value stack (language §6.6).
+fn run_defers(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, from: i64) -> Out {
+    while st.dn > from {
+        st.dn--;
+        let d = st.defers[st.dn];
+        let mark = st.sp;
+        let o = eval(g, a, src, st, d);
+        if o.k != OUT_UNWIND && o.k != OUT_RETFROM { st.sp = mark; }   // an unwind keeps its value
+        // An exit, check, abort or unwind (a call's `return … from`) from a
+        // deferred statement ends the block with it.
+        if o.k == OUT_FUEL || o.k == OUT_CHECK || o.k == OUT_ABORT || o.k == OUT_EXIT || o.k == OUT_UNWIND || o.k == OUT_RETFROM {
+            st.dn = from;
+            return o;
+        }
+    }
+    return normal();
+}
+
+fn push_defer(st: St&, d: i64) {
+    if st.dn < st.defers.len { st.defers[st.dn] = d; } else { st.defers.push(d); }
+    st.dn++;
+}

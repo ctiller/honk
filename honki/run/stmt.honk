@@ -8,22 +8,66 @@ import syntax.token;
 import check.types;
 import .value;
 import .state;
+import .linear;
+import check.moves_flow;
+import check.expr;
 import .eval;
 import .call;
+import .array;
+import .effects;
 
 fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
     let n = a.nodes[e];
     match n.e {
         Block b => {
-            for i in 0..b.stmts.n {
+            // Deferred statements run at the block's exit, however it exits
+            // (language §6.6).
+            let dmark = st.dn;
+            var o = normal();
+            var i = 0;
+            while i < b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                i++;
+                match a.nodes[s].e { Defer d => { push_defer(st, d.stmt); continue; }, _ => {} }
                 let mark = st.sp;
-                let o = eval(g, a, src, st, hast::at(a, b.stmts, i));
-                if o.k == OUT_SKIP { st.sp = mark; return normal(); }
-                if o.k != OUT_NORMAL { return o; }
+                o = eval(g, a, src, st, s);
+                if o.k == OUT_SKIP { st.sp = mark; o = normal(); break; }
+                if o.k != OUT_NORMAL { break; }
+                // A value nothing takes is dropped (§9.8).
+                if hchk::value_stmt(a, s) && !hchk::is_place(g, a, s) {
+                    let d = discharge_top(g, a, src, st, g.nty[s], a.nodes[s].pos);
+                    if d.k != OUT_NORMAL { o = d; break; }
+                }
                 st.sp = mark;
             }
-            if b.tail >= 0 { return eval(g, a, src, st, b.tail); }
+            if o.k == OUT_NORMAL && i >= b.stmts.n && b.tail >= 0 { o = eval(g, a, src, st, b.tail); }
+            if st.dn > dmark {
+                let mark = st.sp;
+                let d = run_defers(g, a, src, st, dmark);
+                if d.k != OUT_NORMAL { return d; }
+                st.sp = mark;
+            }
+            if drops(o.k) { let d = drop_block(g, a, src, st, b.stmts); if d.k != OUT_NORMAL { return d; } }
+            return o;
+        },
+        With w => { return run_with(g, a, src, st, e, w.args, w.members, w.body); },
+        ConstFor _ => {
+            // Its copies, in order, each a statement scope of its own.
+            for k in 0..g.nx[e] {
+                let mark = st.sp;
+                let o = eval(g, a, src, st, g.cfx[g.naux[e] + k]);
+                st.sp = mark;
+                if o.k != OUT_NORMAL { return o; }
+            }
             return normal();
+        },
+        Resume r => {
+            if r.val >= 0 { let o = eval(g, a, src, st, r.val); if o.k != OUT_NORMAL { return o; } }
+            return ends(OUT_RESUME);
+        },
+        Unwind u => {
+            if u.val >= 0 { let o = eval(g, a, src, st, u.val); if o.k != OUT_NORMAL { return o; } }
+            return Out { k: OUT_UNWIND, code: g.nx[e], s: -1, o: 0, pos: n.pos };
         },
         If x => {
             let o = eval(g, a, src, st, x.cond);
@@ -36,15 +80,45 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
         Loop l => { return run_loop(g, a, src, st, -1, l.body, -1, 0, 0, -1, -1, false); },
         For f => { return run_for(g, a, src, st, e, f.by_ref, f.iter, f.body); },
         Return r => {
-            if r.vals.n > 0 {
-                let o = eval(g, a, src, st, hast::at(a, r.vals, 0));
+            // Several values make one result (a tuple, check/types.honk).
+            for i in 0..r.vals.n {
+                let v = hast::at(a, r.vals, i);
+                let o = eval(g, a, src, st, v);
                 if o.k != OUT_NORMAL { return o; }
+                if r.vals.n == 1 && g.nx[e] < 0 && !convert(g, st, g.nty[v], g.fns[st.cur].ret) { return stuck(); }
             }
+            // `return r from f` (language §7.9), and a block's plain return
+            // (§7.6), unwind to the innermost f.
+            if g.nx[e] >= 0 { return Out { k: OUT_RETFROM, code: g.nx[e], s: -1, o: 0, pos: n.pos }; }
             return ends(OUT_RETURN);
         },
-        Break _ => { return ends(OUT_BREAK); },
+        Break b => {
+            // `break v`: its value's cells stay on the value stack.
+            if b.val >= 0 {
+                let o = eval(g, a, src, st, b.val);
+                if o.k != OUT_NORMAL { return o; }
+                return Out { k: OUT_BREAK, code: g.nx[e], s: -1, o: 0, pos: 0 };
+            }
+            return ends(OUT_BREAK);
+        },
         Continue => { return ends(OUT_CONTINUE); },
-        Assign x => { return run_assign(g, a, src, st, e, x.op, hast::at(a, x.lhs, 0), hast::at(a, x.rhs, 0)); },
+        Assign x => {
+            if x.lhs.n > 1 {
+                // `x, y = f()`: the tuple's fields to each place in order.
+                let o = eval(g, a, src, st, hast::at(a, x.rhs, 0));
+                if o.k != OUT_NORMAL { return o; }
+                var i = x.lhs.n - 1;
+                while i >= 0 {
+                    let l = hast::at(a, x.lhs, i);
+                    let p = place(g, a, src, st, l);
+                    if p.k != OUT_NORMAL { return p; }
+                    store(st, p.s, p.o, hchk::size(g, g.nty[l]));
+                    i--;
+                }
+                return normal();
+            }
+            return run_assign(g, a, src, st, e, x.op, hast::at(a, x.lhs, 0), hast::at(a, x.rhs, 0));
+        },
         IncDec x => {
             let p = place(g, a, src, st, x.lhs);
             if p.k != OUT_NORMAL { return p; }
@@ -55,7 +129,10 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
             put(st, p.s, p.o, scalar(c.t, v.b));
             return normal();
         },
-        VarDecl v => { return run_var(g, a, src, st, e, hast::at(a, v.inits, 0)); },
+        VarDecl v => {
+            if v.inits.n == 0 { return normal(); }   // declared without a value (§4.4)
+            return run_var(g, a, src, st, e, hast::at(a, v.inits, 0));
+        },
         Guard x => {
             let o = eval(g, a, src, st, x.cond);
             if o.k != OUT_NORMAL { return o; }
@@ -79,7 +156,10 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
             st.sp = mark;
             record(st, OB_ASSERT, n.pos, o, holds);
             // With runtime_check() evidence a false assertion performs
-            // Check::contract (status 70).
+            // Check::contract (status 70). PENDING A1 (Craig 13 Nov, spec
+            // text not landed): behind sorry or fuzz nothing is checked; a
+            // false assert behind sorry is a proof hole, recorded, and what
+            // follows it is not owed (as after requires violated, K2a).
             if g.nx[e] == 1 && o.k == OUT_NORMAL && !holds { return check_out(hval::CK_ASSERT, n.pos); }
             return normal();
         },
@@ -87,6 +167,7 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
         Reveal _ => { return normal(); },
         Calc c => { return run_calc(g, a, src, st, c.steps); },
         Match m => { return run_match(g, a, src, st, m.scrutinee, m.arms); },
+        DeclStmt _ => { return normal(); },   // a nested declaration does nothing where it is
         _ => { return stuck(); },
     }
     return normal();
@@ -124,12 +205,25 @@ fn run_calc(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, steps: has
 // A match (language §8.1): the first arm whose pattern holds runs; a
 // binder gets the variant's payload, by value or (`&`) by reference.
 fn run_match(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, scrut: i64, arms: hast::List) -> Out {
-    let t = hchk::settle(g, g.nty[scrut]);
+    let t0 = hchk::settle(g, g.nty[scrut]);
+    let through = g.types[t0].k == hchk::TK.Ref;   // `match &x`
+    let t1 = if through { g.types[t0].a } else { t0 };
+    let t = if g.types[t1].k == hchk::TK.Variant { hchk::mk(g, hchk::TK.Enum, g.types[t1].a, 0) } else { t1 };
     let is_enum = g.types[t].k == hchk::TK.Enum;
     var s = -1;
     var o = 0;
     var x: u64 = 0;
-    if is_enum {
+    if through {
+        let r = eval(g, a, src, st, scrut);
+        if r.k != OUT_NORMAL { return r; }
+        let c = pop(st);
+        if !valid(st, c.s, c.b) { return stuck(); }
+        s = c.s;
+        o = c.o;
+        let v = cell(st, s, o);
+        if v.t < 0 { return stuck(); }
+        x = v.b;
+    } else if is_enum {
         let p = place(g, a, src, st, scrut);
         if p.k != OUT_NORMAL { return p; }
         s = p.s;
@@ -152,10 +246,11 @@ fn run_match(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, scrut: i6
                 taken = true;
                 let ty = hchk::mk(g, hchk::TK.Variant, g.types[t].a, g.arm_v[ai]);
                 let off = g.nx[arm.body];
-                if arm.by_ref { put(st, st.frame, off, Cell { t: ty, b: st.stos[s].serial, s: s, o: o + 1, n: 0 }); }
+                // A binder's variant type has its ADT's layout (§8.2).
+                if arm.by_ref { put(st, st.frame, off, Cell { t: ty, b: serial_of(st, s), s: s, o: o, n: 0 }); }
                 else {
                     let size = hchk::size(g, ty);
-                    load(st, s, o + 1, size);
+                    load(st, s, o, size);
                     store(st, st.frame, off, size);
                 }
             }
@@ -169,7 +264,23 @@ fn run_match(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, scrut: i6
                 if !hval::less(k, x, lo) && hval::less(k, x, hi) { taken = true; }
             }
         }
-        if taken { return eval(g, a, src, st, arm.body); }
+        if taken {
+            // By value, a linear enum moves into the arm (K6b): its binder
+            // takes the resource, or the arm drops it here.
+            let moving = !through && hchk::linear(g, t);
+            if moving && arm.binder >= 0 && !arm.by_ref { mark_moved(g, st, s, o, t); }
+            else if moving {
+                let d = discharge(g, a, src, st, s, o, t, arm.pos);
+                if d.k != OUT_NORMAL { return d; }
+            }
+            let r = eval(g, a, src, st, arm.body);
+            if moving && arm.binder >= 0 && !arm.by_ref && drops(r.k) {
+                let ty = hchk::mk(g, hchk::TK.Variant, g.types[t].a, g.arm_v[ai]);
+                let d = discharge(g, a, src, st, st.frame, g.nx[arm.body], ty, a.toks[arm.binder].pos);
+                if d.k != OUT_NORMAL { return d; }
+            }
+            return r;
+        }
     }
     return stuck();   // an exhaustive match leaves no value unmatched
 }
@@ -177,7 +288,20 @@ fn run_match(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, scrut: i6
 fn run_var(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, init: i64) -> Out {
     let t = g.nty[e];
     let off = g.naux[e];
-    if g.nref[e] {
+    if g.types[t].k == hchk::TK.Opt {
+        // An optional: null, a reference or optional's cell, or one naming
+        // the storage given (§3.8).
+        let it = g.types[g.nty[init]].k;
+        if it == hchk::TK.Opt || it == hchk::TK.Ref {
+            let o = eval(g, a, src, st, init);
+            if o.k != OUT_NORMAL { return o; }
+        } else {
+            let p = place(g, a, src, st, init);
+            if p.k != OUT_NORMAL { return p; }
+            push(st, ref_cell(st, t, p.s, p.o));
+        }
+        store(st, st.frame, off, 1);
+    } else if g.nref[e] {
         if g.types[g.nty[init]].k == hchk::TK.Ref {
             let o = eval(g, a, src, st, init);
             if o.k != OUT_NORMAL { return o; }
@@ -190,6 +314,7 @@ fn run_var(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, ini
     } else {
         let o = eval(g, a, src, st, init);
         if o.k != OUT_NORMAL { return o; }
+        if !convert(g, st, g.nty[init], t) { return stuck(); }
         store(st, st.frame, off, hchk::size(g, t));
     }
     let pred = g.nx[e];
@@ -211,7 +336,40 @@ fn eval_pred(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, pred: i64
     return eval(g, a, src, st, pred);
 }
 
+// The cell a reference binding, field or element is: where `.=` stores.
+fn ref_slot(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, l: i64) -> Out {
+    match a.nodes[l].e {
+        Ident _ => {
+            if g.nres[l] == hchk::R_UPVAL { let fr = up(st, g.nx[l]); if fr < 0 { return stuck(); } return at(fr, g.naux[l]); }
+            return at(st.frame, g.naux[l]);
+        },
+        Dot d => {
+            var p = place(g, a, src, st, d.obj);
+            if p.k != OUT_NORMAL { return p; }
+            if g.types[g.nty[d.obj]].k == hchk::TK.Ref { p = follow(st, p.s, p.o); if p.k != OUT_NORMAL { return p; } }
+            return at(p.s, p.o + g.naux[l]);
+        },
+        _ => { return place(g, a, src, st, l); },
+    }
+    return stuck();
+}
+
 fn run_assign(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, op: htok::Kind, l: i64, r: i64) -> Out {
+    if op == htok::Kind.DotAssign {
+        // `r .= x`: the reference binding's own cell names x's storage.
+        if g.types[g.nty[r]].k == hchk::TK.Ref || g.types[g.nty[r]].k == hchk::TK.Opt {
+            let o = eval(g, a, src, st, r);
+            if o.k != OUT_NORMAL { return o; }
+        } else {
+            let p = place(g, a, src, st, r);
+            if p.k != OUT_NORMAL { return p; }
+            push(st, ref_cell(st, g.nty[r], p.s, p.o));
+        }
+        let q = ref_slot(g, a, src, st, l);
+        if q.k != OUT_NORMAL { return q; }
+        store(st, q.s, q.o, 1);
+        return normal();
+    }
     let p = place(g, a, src, st, l);
     if p.k != OUT_NORMAL { return p; }
     let t = g.nty[l];
@@ -219,6 +377,10 @@ fn run_assign(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     if op == htok::Kind.Assign {
         let o = eval(g, a, src, st, r);
         if o.k != OUT_NORMAL { return o; }
+        if !convert(g, st, g.nty[r], t) { return stuck(); }
+        // The old value is dropped first (§9.8).
+        let d = discharge(g, a, src, st, p.s, p.o, t, a.nodes[e].pos);
+        if d.k != OUT_NORMAL { return d; }
         store(st, p.s, p.o, size);
         return normal();
     }
@@ -238,12 +400,14 @@ fn run_assign(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     return normal();
 }
 
-// The loop head (language §6.4): its invariants hold there, and in a
-// `verified(total)` function or proof its measure is >= 0 there and smaller
-// than at the head its iteration began from.
+// The loop head (language §6.4): its invariants hold there, and its
+// measure is >= 0 there and smaller than at the head its iteration began
+// from (obligations everywhere, §7.8).
 // (A head contract with `by { runtime_check(); }` that is false ends the
 // run with Check::contract, IQ2b; st.head_check carries it out.)
-fn run_head(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, body: i64, prev: u64, entry: bool) -> u64 {
+// `inst`: how the head is reached (INST_ENTRY, INST_BACK_EDGE, INST_CONTINUE).
+fn run_head(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, body: i64, prev: u64, inst: i64) -> u64 {
+    let entry = inst == INST_ENTRY;
     var m = prev;
     match a.nodes[body].e {
         Block b => {
@@ -259,18 +423,16 @@ fn run_head(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, body: i64,
                         st.sp = mark;
                         match c.kind {
                             Invariant => {
-                                record(st, OB_INVARIANT, n.pos, o, v.b != 0);
+                                record_at(st, OB_INVARIANT, n.pos, o, v.b != 0, inst);
                                 if ok && v.b == 0 && g.nx[c.expr] == 1 && st.head_check < 0 { st.head_check = n.pos; }
                             },
                             _ => {
-                                let fi = g.fns[st.cur];
-                                if fi.total || fi.kind == hast::FnKind.Proof {
-                                    let k = code(g, g.nty[c.expr]);
-                                    let nonneg = ok && !hval::less(k, v.b, 0);
-                                    let below = ok && (entry || hval::less(k, v.b, prev));
-                                    st.obs.push(Ob { kind: OB_DECREASES, pos: n.pos, holds: nonneg && below, evaluated: ok });
-                                    if ok { m = v.b; }
-                                }
+                                let k = code(g, g.nty[c.expr]);
+                                let nonneg = ok && !hval::less(k, v.b, 0);
+                                let below = ok && (entry || hval::less(k, v.b, prev));
+                                st.obs.push(Ob { kind: OB_DECREASES, pos: n.pos, holds: nonneg && below, evaluated: ok, inst: inst });
+                                if !(nonneg && below) && g.nx[c.expr] == 1 && st.head_check < 0 { st.head_check = n.pos; }
+                                if ok { m = v.b; }
                             },
                         }
                     },
@@ -294,22 +456,21 @@ fn run_loop(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, cond: i64,
 fn run_loop_at(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, cond: i64, body: i64, var_: i64, lo: u64, hi: u64,
                elem_s: i64, elem_o: i64, elem: i64, by_ref: bool, vt: i64, idx: i64) -> Out {
     var i = lo;
-    var entry = true;
+    var inst = INST_ENTRY;
     var m: u64 = 0;
     loop {
         if !fuel(st) { return ends(OUT_FUEL); }
         let at_end = var_ >= 0 && !hval::less(if elem < 0 && vt >= 0 { code(g, vt) } else { hval::T_I64 }, i, hi);
         if var_ >= 0 && elem < 0 { put(st, st.frame, var_, scalar(vt, i)); }
         if idx >= 0 { put(st, st.frame, idx, scalar(g.t_i64, i)); }
-        m = run_head(g, a, src, st, body, m, entry);
+        m = run_head(g, a, src, st, body, m, inst);
         if st.head_check >= 0 { let at = st.head_check; st.head_check = -1; return check_out(hval::CK_CONTRACT, at); }
-        entry = false;
         if at_end { return normal(); }
         if var_ >= 0 && elem >= 0 {
             let off = elem_o + (i as! i64) * elem;
-            if by_ref { put(st, st.frame, var_, Cell { t: vt, b: st.stos[elem_s].serial, s: elem_s, o: off, n: 0 }); }
+            if by_ref { put(st, st.frame, var_, Cell { t: vt, b: serial_of(st, elem_s), s: elem_s, o: off, n: 0 }); }
             else {
-                if !st.stos[elem_s].live { return stuck(); }
+                if !alive(st, elem_s) { return stuck(); }
                 load(st, elem_s, off, elem);
                 store(st, st.frame, var_, elem);
             }
@@ -321,8 +482,14 @@ fn run_loop_at(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, cond: i
         }
         let mark = st.sp;
         let o = eval(g, a, src, st, body);
-        if o.k == OUT_BREAK { st.sp = mark; return normal(); }
+        if o.k == OUT_BREAK {
+            // A break's value (code: its cells) is the loop's.
+            for k in 0..o.code { st.vs[mark + k] = st.vs[st.sp - o.code + k]; }
+            st.sp = mark + o.code;
+            return normal();
+        }
         if o.k != OUT_NORMAL && o.k != OUT_CONTINUE { return o; }   // a return keeps its value
+        inst = if o.k == OUT_CONTINUE { INST_CONTINUE } else { INST_BACK_EDGE };
         st.sp = mark;
         if var_ >= 0 { i = i + 1; }
     }
@@ -344,6 +511,12 @@ fn run_for(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, by_
         _ => {
             let it = hchk::settle(g, g.nty[iter]);
             let u = g.types[it];
+            if u.k == hchk::TK.Int {
+                // A count: 0..n (§6.5).
+                let r, h = eval_int(g, a, src, st, iter);
+                if r.k != OUT_NORMAL { return r; }
+                return run_loop_at(g, a, src, st, -1, body, var_, 0, h, -1, 0, -1, false, it, -1);
+            }
             let es = hchk::size(g, u.a);
             var s = -1;
             var o = 0;

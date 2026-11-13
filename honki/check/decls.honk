@@ -6,6 +6,14 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .consts;
+import .tuples;
+import .expr;
+import .globals;
+import .constfor;
+import .generic;
+import .linear;
+import .effects;
 
 // A name token's text; "" for none (-1).
 fn name_text(a: hast::Ast&, src: const u8[:], t: i64) -> const u8[:] { return if t < 0 { "" } else { hast::text(a, src, t) }; }
@@ -32,7 +40,7 @@ fn prim(k: htok::Kind) -> i64 {
 }
 
 fn find_enum(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.enums.len { if same_name(a, src, g.enums[i].name, name) { return i; } }
+    for i in 0..g.enums.len { if g.enums[i].tmpl < 0 && same_name(a, src, g.enums[i].name, name) { return i; } }
     return -1;
 }
 
@@ -61,21 +69,8 @@ fn no_empty_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, e: i64)
 }
 
 fn find_struct(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.structs.len { if same_name(a, src, g.structs[i].name, name) { return i; } }
+    for i in 0..g.structs.len { if g.structs[i].tmpl < 0 && same_name(a, src, g.structs[i].name, name) { return i; } }
     return -1;
-}
-
-// The value of a constant array length (an integer literal, for now).
-fn const_len(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
-    match a.nodes[e].e {
-        IntLit l => {
-            let v, ok = hlex::int_value(src, a.toks[l.tok]);
-            if ok { return v as! i64; }
-        },
-        _ => {},
-    }
-    unsupported(g, a.nodes[e].pos, "an array length other than a literal");
-    return 0;
 }
 
 // The type a type node writes; a refinement `T where P` is T here (its
@@ -94,9 +89,19 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
         },
         Named n => {
             if n.name.parts == 1 && n.args.n == 0 && name_text(a, src, n.name.tok) == "never" { return g.t_never; }
-            if n.name.parts != 1 || n.args.n > 0 { unsupported(g, pos, "a qualified or generic type name"); return g.t_unit; }
+            if n.name.parts != 1 { unsupported(g, pos, "a qualified type name"); return g.t_unit; }
+            if n.args.n == 0 { let p = tenv_lookup(g, a, src, n.name.tok); if p >= 0 { return right_of(g, node, p); } }
+            if n.args.n == 0 && cenv_find(g, a, src, n.name.tok) >= 0 {
+                var m: u8[>..] = [];
+                format(m, f"const for binding {name_text(a, src, n.name.tok)} is not a type");
+                error(g, pos, m);
+                return g.t_unit;
+            }
             let s = find_struct(g, a, src, n.name.tok);
+            if s >= 0 && g.structs[s].generic { return right_of(g, node, struct_type_args(g, a, src, s, n.args, pos)); }
             let en = find_enum(g, a, src, n.name.tok);
+            if en >= 0 && g.enums[en].generic { return right_of(g, node, enum_type_args(g, a, src, en, n.args, pos)); }
+            if n.args.n > 0 { unsupported(g, pos, "type arguments to this type"); return g.t_unit; }
             if s >= 0 { t = mk(g, TK.Struct, s, 0); }
             else if en >= 0 { t = mk(g, TK.Enum, en, 0); }
             else {
@@ -111,9 +116,39 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
             }
         },
         Array x => {
+            var kind = 0;
             match x.kind {
                 Fixed => {},
-                _ => { unsupported(g, pos, "a resizable or limited array type"); return g.t_unit; },
+                Grow => { kind = A_GROW; },
+                GrowShrink => { kind = A_GROWSHRINK; },
+                Var => { kind = A_VAR; },
+                Limited => { kind = A_LIMITED; },
+            }
+            if kind != 0 {
+                let e = resolve(g, a, src, x.elem);
+                if is_arr(g, e) {
+                    // Elements are fixed-size, or variable in T[] and T[>..]
+                    // (§3.3): never resizable; honki has no variable ones yet.
+                    if g.types[e].b == A_VAR && (kind == A_VAR || kind == A_GROW) { unsupported(g, pos, "an array of variable-size elements"); return g.t_unit; }
+                    var m: u8[>..] = [];
+                    m.append("elements of this array must be fixed-size, not ");
+                    type_name(g, a, src, e, m);
+                    error(g, pos, m);
+                    return g.t_unit;
+                }
+                var c = -1;
+                // T[..k] is fixed-class (§3.3): honki keeps it in storage of
+                // its own like the others, copied whenever it is read by value.
+                if kind == A_LIMITED && x.size >= 0 { c = const_len_as(g, a, src, x.size, "array capacity"); }
+                if kind == A_VAR {
+                    c = 4294967295;
+                    if x.len == htok::Kind.TU8 { c = 255; }
+                    else if x.len == htok::Kind.TU16 { c = 65535; }
+                    else if x.len == htok::Kind.TU64 { c = 9223372036854775807; }
+                    else if x.len != htok::Kind.Eof && x.len != htok::Kind.TU32 { unsupported(g, pos, "a varint length"); return g.t_unit; }
+                }
+                t = mk3(g, TK.Arr, e, kind, c);
+                return right_of(g, node, t);
             }
             let e = resolve(g, a, src, x.elem);
             no_empty_variant(g, a, src, pos, e);
@@ -135,6 +170,11 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
             t = mk(g, TK.Ref, resolve(g, a, src, x.sub), 0);
         },
         Refined x => { t = resolve(g, a, src, x.base); },
+        Opt o => {
+            // T? is T&? (§3.8): an optional reference.
+            let s = resolve(g, a, src, o.sub);
+            t = if g.types[s].k == TK.Ref { mk(g, TK.Opt, g.types[s].a, g.types[s].b) } else { mk(g, TK.Opt, s, 0) };
+        },
         Variant x => {
             let et = resolve(g, a, src, x.adt);
             if g.types[et].k != TK.Enum { if !failed(g) { error(g, pos, "a variant of a type that is not an enum"); } return g.t_unit; }
@@ -144,19 +184,41 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
         },
         _ => { unsupported(g, pos, "this type"); return g.t_unit; },
     }
+    return right_of(g, node, t);
+}
+
+// A type's written right (§9.6) applied to its reference or slice: Ref's b
+// is 0 write, 1 const (read), 2 append, 3 excl. (Rights are recorded here;
+// honki does not enforce them yet.)
+fn right_of(g: Prog&, node: hast::TypeNode, t0: i64) -> i64 {
+    var t = t0;
+    let pos = node.pos;
     match node.right {
         Const => {
             let u = g.types[t];
             match u.k {
                 Slice => { t = mk(g, TK.Slice, u.a, 1); },
                 Ref => { t = mk(g, TK.Ref, u.a, 1); },
+                Opt => { t = mk(g, TK.Opt, u.a, 1); },
                 _ => {},
             }
         },
         Plain => {},
-        _ => { unsupported(g, pos, "an append or excl right"); },
+        Append => { t = with_right(g, pos, t, 2, "append"); },
+        Excl => { t = with_right(g, pos, t, 3, "excl"); },
     }
     return t;
+}
+
+fn with_right(g: Prog&, pos: i64, t: i64, r: i64, what: const u8[:]) -> i64 {
+    let u = g.types[t];
+    if u.k != TK.Ref {
+        var m: u8[>..] = [];
+        format(m, f"{what} requires a reference");
+        error(g, pos, m);
+        return t;
+    }
+    return mk(g, TK.Ref, u.a, r);
 }
 
 // A refinement's predicate and binder (`it` unless named) on a type node,
@@ -296,23 +358,38 @@ fn layout(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, depth: i64) {
         g.flds[k].offset = off;
         off += size(g, t);
     }
-    g.structs[s].size = off;
+    // A tracked struct's resource state follows its fields.
+    g.structs[s].size = if g.structs[s].tracked { off + 1 } else { off };
     g.structs[s].done = true;
 }
 
 fn collect_variants(g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    for en in 0..g.enums.len {
+    for en in 0..g.enums.len { if !g.enums[en].generic { enum_variants(g, a, src, en); } }
+}
+
+// Enum en's variants (an instance's resolve in its environment).
+fn enum_variants(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64) {
+    if en >= 0 {
         match a.decls[g.enums[en].decl].d {
             Enum ed => {
-                g.enums[en].first = g.vars.len;
-                g.enums[en].n = ed.variants.n;
+                // Every field's type first (as for a struct's).
+                let base = g.tpool.len;
                 for k in 0..ed.variants.n {
                     let v = a.variants[hast::at(a, ed.variants, k)];
-                    if v.dreq >= 0 { unsupported(g, v.pos, "a variant with a discharge"); return; }
-                    g.vars.push(VInfo { name: v.name, ffirst: g.flds.len, fn_: v.fields.n, size: 0, payload: v.payload });
+                    if v.dreq >= 0 && !ed.tracked { unsupported(g, v.pos, "discharge requires in an enum that is not tracked"); return; }
+                    for j in 0..v.fields.n { g.tpool.push(resolve(g, a, src, a.fields[hast::at(a, v.fields, j)].ty)); }
+                }
+                if failed(g) { return; }
+                g.enums[en].first = g.vars.len;
+                g.enums[en].n = ed.variants.n;
+                var at_ = base;
+                for k in 0..ed.variants.n {
+                    let v = a.variants[hast::at(a, ed.variants, k)];
+                    g.vars.push(VInfo { name: v.name, ffirst: g.flds.len, fn_: v.fields.n, size: 0, payload: v.payload, dreq: v.dreq });
                     for j in 0..v.fields.n {
                         let f = a.fields[hast::at(a, v.fields, j)];
-                        g.flds.push(FInfo { name: f.name, ty: resolve(g, a, src, f.ty), offset: 0, default: f.default, pos: f.pos });
+                        g.flds.push(FInfo { name: f.name, ty: g.tpool[at_], offset: 0, default: f.default, pos: f.pos });
+                        at_++;
                     }
                 }
             },
@@ -339,7 +416,9 @@ fn layout_enum(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) {
         g.vars[vi].size = off;
         if off > most { most = off; }
     }
-    g.enums[e].size = 1 + most;
+    // A linear enum's resource state follows its payload.
+    g.enums[e].lin = linear(g, mk(g, TK.Enum, e, 0));
+    g.enums[e].size = if g.enums[e].lin { 2 + most } else { 1 + most };
 }
 
 fn layout_type(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, depth: i64) {
@@ -364,6 +443,24 @@ fn fn_props(a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool, bool {
     return f.has_verified, total;
 }
 
+// verified(checkfree) (proofs §4.1, §4.4): runtime_check() under it is a
+// static rejection, in whichever such function it is; the property's own
+// judgment of the checks left is not built yet.
+fn check_checkfree(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var first = -1;
+    for t in 0..a.toks.len {
+        if hast::text(a, src, t) != "runtime_check" { continue; }
+        for d in 0..g.cfree.len {
+            if g.cfree[d] && a.toks[t].pos >= a.decls[d].pos && a.toks[t].end <= a.decls[d].end {
+                error(g, a.toks[t].pos, "verified(checkfree) forbids runtime_check");
+                return;
+            }
+        }
+    }
+    for d in 0..g.cfree.len { if g.cfree[d] && first < 0 { first = d; } }
+    if first >= 0 { unsupported(g, a.decls[first].pos, "this verified property"); }
+}
+
 // Whether a function is verified(proven), on itself or by its file's
 // `verified(proven);` (proofs §4.1).
 fn fn_proven(a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool {
@@ -384,40 +481,52 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let d = a.decls[i];
         match d.d {
             Struct s => {
-                if s.generics.n > 0 || s.tracked || s.root || s.open || s.bodiless || s.invariants.n > 0 || s.name.parts != 1 {
-                    unsupported(g, d.pos, "a generic, tracked, root, open or invariant struct");
+                if s.root || s.open || s.bodiless || s.invariants.n > 0 || s.name.parts != 1 {
+                    unsupported(g, d.pos, "a root, open or invariant struct");
                     return;
                 }
+                if s.dreq >= 0 && !s.tracked { unsupported(g, d.pos, "discharge requires on a struct that is not tracked"); return; }
                 if find_struct(g, a, src, s.name.tok) >= 0 { dup(g, a, src, a.toks[s.name.tok].pos, "type name already declared: ", s.name.tok); return; }
                 if name_text(a, src, s.name.tok) == "by" { error(g, a.toks[s.name.tok].pos, "by cannot name a type"); return; }
-                g.structs.push(SInfo { decl: i, name: s.name.tok, first: 0, n: 0, size: 0, done: false });
+                g.structs.push(SInfo { decl: i, name: s.name.tok, first: 0, n: 0, size: 0, done: false, tracked: s.tracked, dreq: s.dreq, generic: s.generics.n > 0 });
             },
             Enum en => {
-                if en.generics.n > 0 || en.tracked || en.invariants.n > 0 || en.name.parts != 1 {
-                    unsupported(g, d.pos, "a generic, tracked or invariant enum");
+                if en.invariants.n > 0 || en.name.parts != 1 {
+                    unsupported(g, d.pos, "an invariant enum");
                     return;
                 }
                 if find_struct(g, a, src, en.name.tok) >= 0 || find_enum(g, a, src, en.name.tok) >= 0 {
                     dup(g, a, src, a.toks[en.name.tok].pos, "type name already declared: ", en.name.tok);
                     return;
                 }
-                g.enums.push(EInfo { decl: i, name: en.name.tok, first: 0, n: 0, size: 0, done: false });
+                g.enums.push(EInfo { decl: i, name: en.name.tok, first: 0, n: 0, size: 0, done: false, tracked: en.tracked, generic: en.generics.n > 0 });
             },
+            // Globals before any type is resolved: an array length may name one.
+            Global gd => { if !g.dnest[i] { collect_global(g, a, src, i, gd.kind, gd.name, gd.ty, gd.init); } },
             _ => {},
         }
     }
     for s in 0..g.structs.len {
+        if g.structs[s].generic { continue; }   // its instances have the fields
         match a.decls[g.structs[s].decl].d {
             Struct sd => {
-                g.structs[s].first = g.flds.len;
-                g.structs[s].n = sd.fields.n;
+                // Every field's type first: resolving one may record another
+                // struct's fields (an instance, generic.honk).
+                let base = g.tpool.len;
                 for k in 0..sd.fields.n {
                     let f = a.fields[hast::at(a, sd.fields, k)];
                     match f.mode {
                         Plain => {},
                         _ => { unsupported(g, f.pos, "a let, const, spec or pad field"); return; },
                     }
-                    let ft = resolve(g, a, src, f.ty);
+                    g.tpool.push(resolve(g, a, src, f.ty));
+                }
+                if failed(g) { return; }
+                g.structs[s].first = g.flds.len;
+                g.structs[s].n = sd.fields.n;
+                for k in 0..sd.fields.n {
+                    let f = a.fields[hast::at(a, sd.fields, k)];
+                    let ft = g.tpool[base + k];
                     if g.types[ft].k == TK.Array && g.types[ft].b == 0 {
                         var m: u8[>..] = [];
                         format(m, f"field {name_text(a, src, f.name)} of struct {name_text(a, src, g.structs[s].name)} cannot be a zero-length array: ");
@@ -425,7 +534,10 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                         error(g, f.pos, m);
                         return;
                     }
-                    g.flds.push(FInfo { name: f.name, ty: ft, offset: 0, default: f.default, pos: f.pos });
+                    var cnst = false;
+                    // `const` before a slice or reference qualifies the view, not the field.
+                    if f.ty >= 0 && g.types[ft].k != TK.Slice && g.types[ft].k != TK.Ref { match a.types[f.ty].right { Const => { cnst = true; }, _ => {} } }
+                    g.flds.push(FInfo { name: f.name, ty: ft, offset: 0, default: f.default, pos: f.pos, cnst: cnst });
                 }
             },
             _ => {},
@@ -433,8 +545,10 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
     collect_variants(g, a, src);
     if failed(g) { return; }
-    for s in 0..g.structs.len { layout(g, a, src, s, 0); }
-    for e in 0..g.enums.len { layout_enum(g, a, src, e, 0); }
+    for s in 0..g.structs.len { if !g.structs[s].generic { layout(g, a, src, s, 0); } }
+    for e in 0..g.enums.len { if !g.enums[e].generic { layout_enum(g, a, src, e, 0); } }
+    collect_effects(g, a, src);
+    if failed(g) { return; }
     alias_cycles(g, a, src);
     if failed(g) { return; }
     // Every alias resolves, so an error in one never used is found.
@@ -448,7 +562,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for i in 0..a.decls.len {
         let d = a.decls[i];
         match d.d {
-            Fn fd => { collect_fn(g, a, src, i, fd.f); },
+            Fn fd => { if !g.dnest[i] { collect_fn(g, a, src, i, fd.f, false); } },   // a nested one: where its block is
             Struct _ => {},
             Enum _ => {},
             Alias _ => {},
@@ -459,17 +573,23 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                 g.has_os = true;
             },
             Verified _ => {},
+            Global _ => {},   // collected with the types
+            Capability _ => {},
+            CapGroup _ => {},
+            Handler _ => {},
             _ => { unsupported(g, d.pos, "this declaration"); },
         }
         if failed(g) { return; }
     }
 }
 
-fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl) {
+// `inst`: an instance of a generic function (its parameters name types).
+fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl, inst: bool) {
     let pos = a.decls[i].pos;
-    if f.generics.n > 0 { unsupported(g, pos, "a generic function"); return; }
     match f.kind {
         Plain => {}, Program => {}, Spec => {}, Proof => {},
+        Member => { return; },   // a capability's or handler's (effects.honk)
+        Effect => { return; },
         _ => { unsupported(g, pos, "this kind of function"); return; },
     }
     if f.kind == hast::FnKind.Program && (f.name.tok < 0 || name_text(a, src, f.name.tok) != "main") { unsupported(g, pos, "a program other than main"); return; }
@@ -477,15 +597,26 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
     if f.body < 0 { unsupported(g, pos, "a proof without a claim"); return; }
     for k in 0..f.verified.n {
         let pr = name_text(a, src, hast::at(a, f.verified, k));
+        // checkfree is judged once every function is collected
+        // (check_checkfree).
+        if pr == "checkfree" { while g.cfree.len <= i { g.cfree.push(false); } g.cfree[i] = true; continue; }
         if pr != "proven" && pr != "total" && pr != "abortfree" { unsupported(g, pos, "this verified property"); return; }
     }
     if f.name.tok >= 0 && f.name.parts != 1 { unsupported(g, pos, "a qualified function name"); return; }
-    if f.rets.n > 1 { unsupported(g, pos, "several results"); return; }
-    for k in 0..g.fns.len {
-        // Two functions of one name are an overload (§7.1), or a duplicate
-        // when their parameter types match; honki has neither yet.
-        if same_name(a, src, g.fns[k].name, f.name.tok) { unsupported(g, pos, "an overloaded function"); return; }
+    if !inst && f.generics.n > 0 {
+        // A template: checked per instantiation (generic.honk).
+        for k in 0..f.generics.n {
+            let gp = a.generics[hast::at(a, f.generics, k)];
+            var fnb = false;
+            if gp.bound >= 0 { match a.types[gp.bound].t { Fn _ => { fnb = true; }, _ => {} } }
+            if (gp.bound >= 0 && !fnb) || gp.is_eff { unsupported(g, gp.pos, "a bounded or effect generic parameter"); return; }
+        }
+        g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: f.name.tok, first: 0, n: f.params.n, ret: g.t_unit, frame: 0, rslot: 0, old_first: 0, old_n: 0,
+            kind: f.kind, verified: false, total: false, pos: pos, generic: true });
+        return;
     }
+    // Two functions of one name are an overload (§7.1, overload.honk); a
+    // duplicate when their parameter types match (judged below).
     let verified, total = fn_props(a, src, f);
     let first = g.pinfo.len;
     var off = 0;
@@ -499,8 +630,13 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
     }
     var ret = g.t_unit;
     if f.rets.n == 1 { ret = resolve(g, a, src, hast::at(a, f.rets, 0)); }
+    if f.rets.n > 1 {
+        // Several results: one tuple (tuples.honk).
+        let base = g.tpool.len;
+        for k in 0..f.rets.n { g.tpool.push(resolve(g, a, src, hast::at(a, f.rets, k))); }
+        ret = tuple_type(g, base, f.rets.n);
+    }
     if f.kind == hast::FnKind.Proof { ret = g.t_bool; }
-    if g.types[ret].k == TK.Ref { unsupported(g, pos, "a reference result"); return; }
     if f.kind == hast::FnKind.Program && ret != g.t_unit && ret != g.t_i64 {
         error(g, a.toks[f.name.tok].pos, "program main's result is () or i64 (language §11.3)");
         return;
@@ -515,4 +651,14 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
     }
     g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: f.name.tok, first: first, n: f.params.n, ret: ret, frame: off, rslot: 0, old_first: 0, old_n: 0,
         kind: f.kind, verified: verified, total: total, pos: at });
+    // An overload of the same parameter types is a duplicate (§7.1).
+    if inst || f.name.tok < 0 { return; }
+    let me = g.fns.len - 1;
+    for k in 0..me {
+        let o = g.fns[k];
+        if o.generic || o.tmpl >= 0 || o.outer >= 0 || o.blk >= 0 || o.n != f.params.n || !same_name(a, src, o.name, f.name.tok) { continue; }
+        var same = true;
+        for j in 0..o.n { if g.pinfo[o.first + j].ty != g.pinfo[first + j].ty { same = false; } }
+        if same { dup(g, a, src, pos, "already declared: ", f.name.tok); return; }
+    }
 }

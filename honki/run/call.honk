@@ -1,28 +1,57 @@
 // Calls: builtins and functions. A call records its callee's `requires`
-// and parameter refinements at the call, a `verified(total)` callee's
-// measure at entry and, within a cycle, against its caller's, and the
-// callee's `ensures` at their clauses; a `proof` records its claim (HQ3:
-// proofs run). In an unverified function a decidable false `requires` or
-// `ensures` also performs Check::contract (proofs §4.1); in a verified one
-// the run goes on (HQ8).
+// and parameter refinements at the call, its `decreases` at entry and,
+// within a cycle, against its caller's (language §7.8), and its `ensures`
+// at their clauses; a `proof` records its claim (proofs run, targets
+// §5.2). A false `requires` performs Check::contract at the call when the
+// call's evidence is `by { runtime_check(); }`, and otherwise ends the run
+// with requires violated (targets §5.2); a false `decreases` with
+// runtime_check() evidence performs Check::contract; a false `ensures` of
+// an unverified callee does too (pending A3/FQ1b, below), while a verified
+// one's run goes on.
 namespace hrun;
 import syntax.ast;
 import check.types;
 import check.call;
 import .value;
 import .state;
+import .globals;
+import check.expr;
+import .linear;
 import .eval;
 import .stmt;
 import .text;
+import .array;
+import .effects;
 
 fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, callee: i64, args: hast::List) -> Out {
     let pos = a.nodes[e].pos;
     if g.nres[e] == hchk::R_BUILTIN { return eval_builtin(g, a, src, st, e, g.naux[e], args); }
     if g.nres[e] == hchk::R_TEMP { load(st, st.frame, g.naux[e], hchk::size(g, g.nty[e])); return normal(); }   // old(e)
+    if g.nres[e] == hchk::R_PERFORM { return perform(g, a, src, st, e, args); }
+    if g.nres[e] == hchk::R_ATOMIC { return eval_atomic(g, a, src, st, e, args); }
+    if g.nres[e] == hchk::R_AMETHOD {
+        // `xs.m(args)`, or `m(xs, args)` (nx 1).
+        if g.nx[e] == 1 { return eval_method(g, a, src, st, e, hast::at(a, args, 0), hast::List { first: args.first + 1, n: args.n - 1 }); }
+        match a.nodes[callee].e {
+            Dot d => { return eval_method(g, a, src, st, e, d.obj, args); },
+            _ => {},
+        }
+    }
     let f = g.naux[e];
     let fi = g.fns[f];
     let base = st.sp;
     var k = 0;
+    var link: i64 = -2;
+    if g.nres[e] == hchk::R_FCALL {
+        // `F(args)`: its home, from the slot the instance was given (§7.6).
+        let fr = up(st, g.nx[e] / 65536);
+        if fr < 0 { return stuck(); }
+        let c = cell(st, fr, g.nx[e] % 65536);
+        link = c.s;
+        if c.s >= 0 && !valid(st, c.s, c.b) { return stuck(); }
+    }
+    let hb = g.nfh[e];
+    let nargs = if hb >= 0 { g.fha[hb] } else { args.n };
     if g.nres[e] == hchk::R_METHOD {
         match a.nodes[callee].e {
             Dot d => {
@@ -33,12 +62,62 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
             _ => {},
         }
     }
-    for i in 0..args.n {
-        let o = eval_arg(g, a, src, st, hast::at(a, args, i), g.pinfo[fi.first + k + i].ty);
-        if o.k != OUT_NORMAL { return o; }
+    let lmark = st.ln;
+    for i in 0..nargs {
+        let x = hast::at(a, args, i);
+        let pt = g.pinfo[fi.first + k + i].ty;
+        let o = eval_arg(g, a, src, st, x, pt);
+        if o.k != OUT_NORMAL { st.ln = lmark; return o; }
+        // A linear temporary lent to the call is dropped after it (§9.8).
+        if g.types[pt].k == hchk::TK.Ref && !hchk::is_place(g, a, x) && hchk::linear(g, g.nty[x]) {
+            let c = st.vs[st.sp - 1];
+            if 3 * st.ln + 3 > st.lent.len { st.lent.push(0); st.lent.push(0); st.lent.push(0); }
+            st.lent[3 * st.ln] = c.s;
+            st.lent[3 * st.ln + 1] = c.o;
+            st.lent[3 * st.ln + 2] = x;
+            st.ln++;
+        }
     }
-    st.rt_check = g.nx[e] == 2;   // marked by the checker: `f(x) by { runtime_check(); }`
-    return call_fn(g, a, src, st, f, base, pos, true);
+    // The defaults of the parameters it omits (§7.1).
+    if k + nargs < fi.n {
+        let fd = fn_decl(a, fi.decl);
+        for i in k + nargs..fi.n {
+            let d = a.params[hast::at(a, fd.params, i)].default;
+            let o = eval_arg(g, a, src, st, d, g.pinfo[fi.first + i].ty);
+            if o.k != OUT_NORMAL { return o; }
+        }
+    }
+    if hb >= 0 {
+        // The homes of the function values it is given (check/funval.honk).
+        let gens = hchk::fn_generics(a, g.fns[fi.tmpl].decl);
+        for j in 0..gens.n {
+            if g.targs[fi.targs + j] > -2 { continue; }
+            let kind = g.fha[hb + 1 + 2 * j];
+            let x = g.fha[hb + 2 + 2 * j];
+            var h = -1;
+            if kind == hchk::H_FRAME { h = st.frame; }
+            else if kind == hchk::H_OUTER {
+                var c = st.frame;
+                while c >= 0 && st.sfn[c] != g.fns[x].outer { c = st.slink[c]; }
+                h = c;
+            } else if kind == hchk::H_SLOT {
+                let fr = up(st, x / 65536);
+                h = if fr >= 0 { cell(st, fr, x % 65536).s } else { -1 };
+            }
+            push(st, Cell { t: -3, b: if h >= 0 { serial_of(st, h) } else { 0 }, s: h, o: 0, n: 0 });
+        }
+    }
+    st.rt_check = g.nx[e] == 2 && g.nres[e] != hchk::R_FCALL;   // marked by the checker: `f(x) by { runtime_check(); }`
+    var r = call_fn(g, a, src, st, f, base, pos, true, link);
+    var j = lmark;
+    while drops(r.k) && j < st.ln {
+        let x = st.lent[3 * j + 2];
+        let d = discharge(g, a, src, st, st.lent[3 * j], st.lent[3 * j + 1], g.nty[x], a.nodes[x].pos);
+        if d.k != OUT_NORMAL { r = d; }
+        j++;
+    }
+    st.ln = lmark;
+    return r;
 }
 
 // Pushes an argument for a parameter of type pt: a reference (to storage
@@ -47,6 +126,13 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
 fn eval_arg(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, arg: i64, pt: i64) -> Out {
     let u = g.types[pt];
     let at_ = g.types[g.nty[arg]];
+    if u.k == hchk::TK.Opt && at_.k != hchk::TK.Opt && at_.k != hchk::TK.Ref {
+        // Storage an optional parameter names (§3.8).
+        let p = place(g, a, src, st, arg);
+        if p.k != OUT_NORMAL { return p; }
+        push(st, ref_cell(st, pt, p.s, p.o));
+        return normal();
+    }
     if u.k == hchk::TK.Ref && at_.k != hchk::TK.Ref {
         let p = place(g, a, src, st, arg);
         if p.k != OUT_NORMAL { return p; }
@@ -59,16 +145,19 @@ fn eval_arg(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, arg: i64, 
         let c = pop(st);
         let s = alloc(st, c.n);
         for i in 0..c.n { put(st, s, i, cell(st, c.s, c.o + i)); }
-        push(st, Cell { t: pt, b: st.stos[s].serial, s: s, o: 0, n: c.n });
+        push(st, Cell { t: pt, b: serial_of(st, s), s: s, o: 0, n: c.n });
         return normal();
     }
     if u.k == hchk::TK.Slice && at_.k == hchk::TK.Array {
         let p = place(g, a, src, st, arg);
         if p.k != OUT_NORMAL { return p; }
-        push(st, Cell { t: pt, b: st.stos[p.s].serial, s: p.s, o: p.o, n: at_.b });
+        push(st, Cell { t: pt, b: serial_of(st, p.s), s: p.s, o: p.o, n: at_.b });
         return normal();
     }
-    return eval(g, a, src, st, arg);
+    let o = eval(g, a, src, st, arg);
+    if o.k != OUT_NORMAL { return o; }
+    if !convert(g, st, g.nty[arg], pt) { return stuck(); }
+    return normal();
 }
 
 fn eval_builtin(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, b: i64, args: hast::List) -> Out {
@@ -98,12 +187,23 @@ fn eval_builtin(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64
     }
     let o = eval(g, a, src, st, x);
     if o.k != OUT_NORMAL { return o; }
-    if b == hchk::B_COPY { return normal(); }
+    if b == hchk::B_COPY {
+        let t = hchk::settle(g, g.nty[e]);
+        if !deep_copy(g, st, t, st.sp - hchk::size(g, t)) { return stuck(); }
+        return normal();
+    }
     let c = pop(st);
     return Out { k: OUT_EXIT, code: c.b as! i64, s: -1, o: 0, pos: pos };   // exit
 }
 
 // Whether function `from` may call `to`, directly or through others.
+// Whether f is in a recursive cycle (it may call itself), known once.
+fn recursive(g: hchk::Prog&, a: hast::Ast&, st: St&, f: i64) -> bool {
+    while st.recur.len < g.fns.len { st.recur.push(-1); }
+    if st.recur[f] < 0 { st.recur[f] = if reaches(g, a, f, f) { 1 } else { 0 }; }
+    return st.recur[f] == 1;
+}
+
 fn reaches(g: hchk::Prog&, a: hast::Ast&, from: i64, to: i64) -> bool {
     var seen: bool[>..] = [];
     for i in 0..g.fns.len { seen.push(false); }
@@ -154,14 +254,34 @@ fn fn_decl(a: hast::Ast&, d: i64) -> hast::FnDecl {
 // call's place, where its requires and parameter refinements are recorded;
 // `checked` is false for the witness runner's own call, whose arguments
 // must meet them instead.
-fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool) -> Out {
+// `link0`: the static link, when the caller knows it (a block or nested
+// function called as a function value), else -2.
+fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool, link0: i64) -> Out {
     let fi = g.fns[f];
-    if st.depth >= st.stack_budget { return check_out(hval::CK_STACK, pos); }
+    // Every activation's abstract frame counts against the budget; a call
+    // into a recursive cycle past it is Check::stack (language §7.8, §9.3,
+    // §10.4), a call into none fits by the implementation's sizing.
+    let need = fi.fbytes + FRAME_CONSTANT;
+    if st.stack_used + need > st.stack_budget && recursive(g, a, st, f) { return check_out(hval::CK_STACK, pos); }
+    st.stack_used += need;
     let caller = st.cur;
     let caller_measure = st.measure;
     let caller_has = st.has_measure;
     let saved_frame = st.frame;
+    let amark = st.arrs.len;
     let frame = alloc(st, fi.frame);
+    // A nested function's static link: the innermost activation of its
+    // enclosing function, along the caller's links (§7.5).
+    while st.sfn.len <= frame { st.sfn.push(-1); st.slink.push(-1); }
+    st.sfn[frame] = f;
+    var link = -1;
+    if link0 != -2 { link = link0; }
+    else if fi.outer >= 0 {
+        var c = saved_frame;
+        while c >= 0 && st.sfn[c] != fi.outer { c = st.slink[c]; }
+        link = c;
+    }
+    st.slink[frame] = link;
     // Parameters in order from vs[base..].
     var at_ = base;
     for i in 0..fi.n {
@@ -170,14 +290,27 @@ fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, bas
         for k in 0..n { put(st, frame, p.offset + k, st.vs[at_ + k]); }
         at_ += n;
     }
+    // Its function values' homes (check/funval.honk).
+    for k in 0..fi.nf { put(st, frame, fi.fh + k, st.vs[at_ + k]); }
     st.sp = base;
     st.frame = frame;
     st.cur = f;
     st.depth++;
     var r = run_body(g, a, src, st, f, pos, checked, caller, caller_measure, caller_has);
+    st.stack_used -= need;
+    // By-value parameters are dropped at the call's end, each at its name.
+    var i = fi.n - 1;
+    while drops(r.k) && i >= 0 {
+        let p = g.pinfo[fi.first + i];
+        i--;
+        if g.types[p.ty].k == hchk::TK.Ref { continue; }
+        let d = discharge(g, a, src, st, frame, p.offset, p.ty, if p.name >= 0 { a.toks[p.name].pos } else { p.pos });
+        if d.k != OUT_NORMAL { r = d; }
+    }
     st.depth--;
     // The result's cells sit above base; the frame and every storage made
     // since go.
+    end_arrays(st, frame, saved_frame, amark, base, if r.k == OUT_NORMAL || r.k == OUT_RETURN { st.sp - base } else { 0 });
     free_from(st, frame);
     st.frame = saved_frame;
     st.cur = caller;
@@ -239,24 +372,34 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
     }
     st.has_measure = false;
     let mc = measure_of(a, fd);
-    if mc >= 0 && (fi.total || fi.kind == hast::FnKind.Proof) {
+    // A written decreases is an obligation everywhere (language §7.8);
+    // with `by { runtime_check(); }` (Prog.nx 1) a false one performs
+    // Check::contract where it arises.
+    if mc >= 0 {
         let c = a.contracts[mc];
         let o = eval(g, a, src, st, c.expr);
+        if o.k == OUT_FUEL { return o; }
         let ok = o.k == OUT_NORMAL;
         let v = if ok { pop(st) } else { unit_cell() };
         let k = code(g, g.nty[c.expr]);
-        st.obs.push(Ob { kind: OB_DECREASES, pos: c.pos, holds: ok && !hval::less(k, v.b, 0), evaluated: ok });
+        let rtc = g.nx[c.expr] == 1;
+        let natural = ok && !hval::less(k, v.b, 0);
+        st.obs.push(Ob { kind: OB_DECREASES, pos: c.pos, holds: natural, evaluated: ok, inst: INST_ENTRY });
+        if rtc && !natural { return check_out(hval::CK_CONTRACT, c.pos); }
         // Within a cycle, the callee's measure is below its caller's.
         if caller >= 0 && caller_has && reaches(g, a, f, caller) {
             let cm = measure_of(a, fn_decl(a, g.fns[caller].decl));
-            st.obs.push(Ob { kind: OB_DECREASES, pos: a.contracts[cm].pos,
-                holds: ok && hval::less(k, v.b, caller_measure), evaluated: ok });
+            let below = ok && hval::less(k, v.b, caller_measure);
+            st.obs.push(Ob { kind: OB_DECREASES, pos: a.contracts[cm].pos, holds: below, evaluated: ok, inst: INST_CALL });
+            if rtc && !below { return check_out(hval::CK_CONTRACT, pos); }
         }
         if ok { st.measure = v.b; st.has_measure = true; }
     }
     let base = st.sp;
     var body = eval(g, a, src, st, fd.body);
+    if body.k == OUT_RETFROM && body.code == f { body = ends(OUT_RETURN); }   // `return … from f` arrives (§7.9)
     if body.k != OUT_NORMAL && body.k != OUT_RETURN { return body; }
+    if body.k == OUT_NORMAL && !convert(g, st, g.nty[fd.body], fi.ret) { return stuck(); }
     // The result is the top rsize cells; move it down to base.
     let top = st.sp - rsize;
     for i in 0..rsize { st.vs[base + i] = st.vs[top + i]; }
@@ -285,6 +428,10 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
             _ => {},
         }
     }
+    // PENDING A3/FQ1b (Craig 13 Nov, spec text not landed): an ensures
+    // without runtime_check() evidence needs a proof and is only recorded,
+    // not checked at run time; tests/proofs/runtime_ensures.honk still pins
+    // the Check::contract below.
     if bad && !fi.verified { return check_out(hval::CK_CONTRACT, pos); }
     if fd.by >= 0 {
         // The function's proof block runs as ghost code, the result kept.

@@ -8,7 +8,16 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .optional;
+import .globals;
+import .nested;
+import .constfor;
+import .generic;
+import .linear;
 import .decls;
+import .array;
+import .stmt;
+import .literals;
 
 fn set(g: Prog&, e: i64, t: i64) -> i64 { g.nty[e] = t; return t; }
 fn res(g: Prog&, e: i64, r: i64, aux: i64) { g.nres[e] = r; g.naux[e] = aux; }
@@ -27,8 +36,18 @@ fn widens(g: Prog&, from: i64, to: i64) -> bool {
         return !signed_ik(f.a) && width_ik(f.a) < width_ik(t.a);
     }
     if f.k == TK.Str && t.k == TK.Slice { return t.a == g.t_u8; }   // a writable one gets a copy (§3.7)
-    if f.k == TK.Array && t.k == TK.Slice { return f.a == t.a; }
+    if (f.k == TK.Array || f.k == TK.Arr) && t.k == TK.Slice { return f.a == t.a; }
+    // A string literal, slice or fixed array initializes a non-fixed array
+    // of its element type with a copy (§3.3, §3.7).
+    if t.k == TK.Arr && (f.k == TK.Slice || f.k == TK.Array) { return f.a == t.a; }
+    if t.k == TK.Arr && f.k == TK.Str { return t.a == g.t_u8; }
+    if t.k == TK.Arr && f.k == TK.Arr { return f.a == t.a; }   // moved, or copied by copy(x)
     if f.k == TK.Slice && t.k == TK.Slice { return f.a == t.a && t.b >= f.b; }
+    // A variant value converts to its ADT where the ADT is expected (§8.2).
+    if f.k == TK.Variant && t.k == TK.Enum { return f.a == t.a; }
+    // `null`, a reference, or an optional reference to the same target
+    // (as read-only, or with the same right) is an optional (§3.8).
+    if t.k == TK.Opt && (f.k == TK.Opt || f.k == TK.Ref) { return f.a < 0 || (f.a == t.a && (f.b == t.b || t.b == 1)); }
     return false;
 }
 
@@ -91,7 +110,7 @@ fn expect(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
 fn lookup(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
     var i = g.scopes.len - 1;
     let nm = name_text(a, src, name);
-    while i >= 0 {
+    while i >= g.sfloor {
         let s = g.scopes[i].name;
         if s == -1 { if nm == "it" { return i; } }
         else if s == -2 { if nm == "result" { return i; } }
@@ -102,7 +121,7 @@ fn lookup(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
 }
 
 fn find_fn(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for k in 0..g.fns.len { if same_name(a, src, g.fns[k].name, name) { return k; } }
+    for k in 0..g.fns.len { if g.fns[k].tmpl < 0 && same_name(a, src, g.fns[k].name, name) { return k; } }
     return -1;
 }
 
@@ -110,7 +129,8 @@ fn find_fn(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
 fn bind(g: Prog&, name: i64, t: i64, mutable: bool, is_ref: bool) -> i64 {
     let off = g.frame;
     g.frame += if is_ref { 1 } else { size(g, t) };
-    g.scopes.push(Scope { name: name, ty: t, offset: off, mutable: mutable, is_ref: is_ref });
+    g.fbytes += if is_ref { 8 } else { csize(g, t) };
+    g.scopes.push(Scope { name: name, ty: t, offset: off, mutable: mutable, is_ref: is_ref, depth: g.depth });
     return off;
 }
 
@@ -129,6 +149,16 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             return set(g, e, if v > 9223372036854775807 { g.t_u64 } else { g.t_i64 });
         },
         BoolLit _ => { return set(g, e, g.t_bool); },
+        NullLit => { return set(g, e, if want >= 0 && g.types[want].k == TK.Opt { want } else { g.t_null }); },
+        Excl x => {
+            // `excl e` lends e exclusively (§9.6): a place, or & of one.
+            let t = check(g, a, src, x.expr, want);
+            var inner = x.expr;
+            match a.nodes[inner].e { Unary u => { if u.op == htok::Kind.BitAnd { inner = u.expr; } }, _ => {} }
+            if !failed(g) && !is_place(g, a, inner) { error(g, n.pos, "excl lends a place: a variable, field or element, or & of one"); }
+            g.nref[e] = g.nref[x.expr];
+            return set(g, e, t);
+        },
         StrLit _ => { return set(g, e, g.t_str); },
         FStr f => {
             for i in 0..f.parts.n {
@@ -140,7 +170,7 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             }
             return set(g, e, mk(g, TK.Slice, g.t_u8, 0));
         },
-        Ident x => { return check_ident(g, a, src, e, x.name); },
+        Ident x => { return check_ident(g, a, src, e, x.name, want); },
         Unary u => { return check_unary(g, a, src, e, u.op, u.expr, want); },
         Binary b => { return set(g, e, check_binary(g, a, src, e, b.op, b.lhs, b.rhs, want)); },
         As c => {
@@ -148,15 +178,22 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             let to = resolve(g, a, src, c.ty);
             if !is_int(g, from) || !is_int(g, to) { unsupported(g, n.pos, "a conversion other than between integers"); }
             let pred, binder = refinement(g, a, src, c.ty);
-            if pred >= 0 { g.nx[e] = pred; let slot = check_pred(g, a, src, pred, binder, to); g.nx[pred] = slot; }
+            if pred >= 0 {
+                g.nx[e] = pred;
+                let slot = check_pred(g, a, src, pred, binder, to);
+                g.nx[pred] = slot;
+                // Its refinement is recorded at `as` (targets §5.2).
+                let after = a.nodes[c.expr].end;
+                for k in 0..a.toks.len { if a.toks[k].pos >= after && hast::text(a, src, k) == "as" { g.naux[e] = a.toks[k].pos; break; } }
+            }
             return set(g, e, to);
         },
-        Dot d => { return check_dot(g, a, src, e, d.obj, d.name); },
+        Dot d => { return check_dot(g, a, src, e, d.obj, d.name, want); },
         Index x => {
             let t = check(g, a, src, x.obj, -1);
             expect_int(g, a, src, x.idx);
             let u = g.types[t];
-            if u.k != TK.Array && u.k != TK.Slice { return not_indexable(g, a, src, n.pos, t); }
+            if u.k != TK.Array && u.k != TK.Slice && u.k != TK.Arr { return not_indexable(g, a, src, n.pos, t); }
             return set(g, e, u.a);
         },
         Slice x => {
@@ -166,13 +203,14 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             if x.lo_from_end || x.hi_from_end { unsupported(g, n.pos, "a slice bound from the end"); }
             let u = g.types[t];
             if t == g.t_str { return set(g, e, g.t_bytes); }
-            if u.k == TK.Array { return set(g, e, mk(g, TK.Slice, u.a, 0)); }
+            // A view of a read-only place is read-only (§9.5).
+            if u.k == TK.Array || u.k == TK.Arr { return set(g, e, mk(g, TK.Slice, u.a, if is_place(g, a, x.obj) && read_only_path(g, a, x.obj) { 1 } else { 0 })); }
             if u.k == TK.Slice { return set(g, e, t); }
             return not_indexable(g, a, src, n.pos, t);
         },
         Call c => { return check_call(g, a, src, e, c.callee, c.args, c.tyargs, c.trailing, want); },
         ArrayLit x => { return check_array_lit(g, a, src, e, x.elems, x.fill, x.count, x.cap, want); },
-        StructLit s => { return check_struct_lit(g, a, src, e, s.ty, s.inits, s.rest); },
+        StructLit s => { return check_struct_lit(g, a, src, e, s.ty, s.inits, s.rest, want); },
         Quant q => { return set(g, e, check_quant(g, a, src, e, q.binders, q.body)); },
         ProofBy p => {
             let t = check(g, a, src, p.expr, want);
@@ -187,11 +225,9 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
                             // runtime_check() discharges a decidable requires only
                             // (proofs §4.1): none with a quantifier, bounded or not.
                             let f = if g.nres[p.expr] == R_FN || g.nres[p.expr] == R_METHOD { g.naux[p.expr] } else { -1 };
-                            if f >= 0 && requires_quantified(g, a, f) {
-                                error(g, a.nodes[runtime_check_call(a, src, p.by)].pos, "runtime_check cannot discharge a requires with a quantifier");
-                            }
+                            if f >= 0 { quant_evidence(g, a, requires_quant(g, a, f), runtime_check_call(a, src, p.by), "a requires"); }
                         },
-                        _ => {},
+                        _ => { quant_evidence(g, a, quant_kind(g, a, p.expr), runtime_check_call(a, src, p.by), "a contract"); },
                     }
                     g.nx[e] = 1;
                 }
@@ -243,19 +279,61 @@ fn expect_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
 }
 
 // What `print` and f-string holes take: scalars and byte strings.
-fn printable(g: Prog&, a: hast::Ast&, e: i64, t: i64) {
-    let u = g.types[t];
-    if u.k == TK.Int || u.k == TK.Bool || u.k == TK.Str { return; }
-    if u.k == TK.Slice && u.a == g.t_u8 { return; }
-    unsupported(g, a.nodes[e].pos, "printing a value of this type");
+// The overload `fn format(out: u8[>..]&, v: T)` for type t, or -1 (§3.7).
+fn fmt_fn(g: Prog&, t: i64) -> i64 {
+    var i = 0;
+    while i < g.fmts.len { if g.fmts[i] == t { return g.fmts[i + 1]; } i += 2; }
+    return -1;
 }
 
-fn check_ident(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName) -> i64 {
+// Collects the custom formats: each `format(out: u8[>..]&, v: T)`.
+fn collect_formats(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if fi.generic || fi.tmpl >= 0 || fi.outer >= 0 || fi.blk >= 0 || fi.n != 2 || fi.name < 0 || name_text(a, src, fi.name) != "format" { continue; }
+        let p0 = g.types[g.pinfo[fi.first].ty];
+        if p0.k != TK.Ref || !is_arr(g, p0.a) || g.types[p0.a].a != g.t_u8 { continue; }
+        var t = g.pinfo[fi.first + 1].ty;
+        if g.types[t].k == TK.Ref { t = g.types[t].a; }
+        g.fmts.push(t);
+        g.fmts.push(k);
+    }
+}
+
+fn printable(g: Prog&, a: hast::Ast&, e: i64, t: i64) {
+    if fmt_fn(g, t) >= 0 { return; }
+    let u = g.types[t];
+    match u.k {
+        Unit => { unsupported(g, a.nodes[e].pos, "printing a value of this type"); },
+        Never => { unsupported(g, a.nodes[e].pos, "printing a value of this type"); },
+        _ => {},   // scalars, byte strings, and arrays, structs and enums structurally (§3.7)
+    }
+}
+
+fn check_ident(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName, want: i64) -> i64 {
     if q.parts != 1 { unsupported(g, a.nodes[e].pos, "a qualified name"); return g.t_unit; }
     let k = lookup(g, a, src, q.tok);
+    if k >= 0 && g.scopes[k].fnv { unsupported(g, a.nodes[e].pos, "a function used as a value"); return g.t_unit; }
     if k >= 0 {
         let s = g.scopes[k];
         res(g, e, R_LOCAL, s.offset);
+        g.nref[e] = s.is_ref;
+        // A narrowed optional reads as its reference (§3.8).
+        if g.types[s.ty].k == TK.Opt && narrowed(g, k) { g.nref[e] = true; return set(g, e, g.types[s.ty].a); }
+        return set(g, e, s.ty);
+    }
+    let b = cenv_find(g, a, src, q.tok);
+    if b >= 0 { return check_binder(g, a, src, e, b, want); }
+    // A free variable of a nested function (§7.5).
+    let lv, si = upvalue_find(g, a, src, q.tok);
+    if lv <= 0 {
+        let gl = find_global(g, a, src, q.tok);
+        if gl >= 0 { return check_global(g, a, src, e, gl); }
+    }
+    if lv > 0 {
+        let s = g.snaps[si];
+        res(g, e, R_UPVAL, s.offset);
+        g.nx[e] = lv;
         g.nref[e] = s.is_ref;
         return set(g, e, s.ty);
     }
@@ -328,8 +406,25 @@ fn check_unary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind
 fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, l: i64, r: i64, want: i64) -> i64 {
     if op == htok::Kind.DotEq || op == htok::Kind.DotNeq { unsupported(g, a.nodes[e].pos, "reference identity .== and .!="); return g.t_bool; }
     if op == htok::Kind.AndAnd || op == htok::Kind.OrOr {
-        expect(g, a, src, l, g.t_bool);
-        expect(g, a, src, r, g.t_bool);
+        // The right operand runs where the left one is true (&&) or false
+        // (||), narrowing what that says is not null (§3.8).
+        check_cond(g, a, src, l);
+        let mark = g.narrowed.len;
+        narrow_cond(g, a, l, op == htok::Kind.AndAnd);
+        check_cond(g, a, src, r);
+        g.narrowed.resize(mark);
+        return g.t_bool;
+    }
+    if (op == htok::Kind.Eq || op == htok::Kind.Neq) && (is_null(a, l) || is_null(a, r)) {
+        // An optional against null (§3.8).
+        let x = if is_null(a, l) { r } else { l };
+        var t = check(g, a, src, x, -1);
+        // A narrowed optional local is still compared as the optional.
+        let k = opt_local(g, a, x);
+        if k >= 0 { t = g.scopes[k].ty; g.nty[x] = t; g.nref[x] = false; }
+        check(g, a, src, if is_null(a, l) { l } else { r }, t);
+        if !failed(g) && g.types[t].k != TK.Opt { error(g, a.nodes[x].pos, "only an optional reference is compared with null"); }
+        res(g, e, R_OPERANDS, t);
         return g.t_bool;
     }
     if op == htok::Kind.Shl || op == htok::Kind.Shr {
@@ -420,19 +515,26 @@ fn comparable(g: Prog&, t: i64) -> bool {
 // Whether e names storage: a local, or a field or element of one.
 fn is_place(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     match a.nodes[e].e {
-        Ident _ => { return g.nres[e] == R_LOCAL; },
+        Ident _ => { return g.nres[e] == R_LOCAL || g.nres[e] == R_UPVAL || g.nres[e] == R_GLOBAL; },
+        Excl x => { return is_place(g, a, x.expr); },
+        Call _ => { return g.nref[e]; },   // a reference result
         Dot d => { return g.nres[e] == R_FIELD && (g.nref[e] || is_place(g, a, d.obj)); },
-        Index x => { return g.nty[x.obj] >= 0 && (g.types[g.nty[x.obj]].k == TK.Slice || is_place(g, a, x.obj)); },
+        Index x => {
+            if g.nty[x.obj] < 0 { return false; }
+            let k = g.types[g.nty[x.obj]].k;
+            return k == TK.Slice || k == TK.Arr || is_place(g, a, x.obj);
+        },
         _ => { return false; },
     }
     return false;
 }
 
-fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: i64) -> i64 {
+fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: i64, want: i64) -> i64 {
     // `E.V`: a payload-less variant of enum E (language §3.5).
     match a.nodes[obj].e {
         Ident x => {
-            let en = if x.name.parts == 1 && lookup(g, a, src, x.name.tok) < 0 { find_enum(g, a, src, x.name.tok) } else { -1 };
+            var en = if x.name.parts == 1 && lookup(g, a, src, x.name.tok) < 0 { find_enum(g, a, src, x.name.tok) } else { -1 };
+            if en >= 0 && g.enums[en].generic { en = infer_variant(g, a, src, a.nodes[e].pos, en, name, hast::List { first: 0, n: 0 }, want); if en < 0 { return g.t_unit; } }
             if en >= 0 {
                 let v = find_variant(g, a, src, en, name);
                 if v < 0 { no_variant(g, a, src, a.nodes[e].pos, en, name); return g.t_unit; }
@@ -448,11 +550,18 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
         },
         _ => {},
     }
-    let t = check(g, a, src, obj, -1);
+    var t = check(g, a, src, obj, -1);
+    if g.types[t].k == TK.Ref { t = g.types[t].a; }   // through a reference element or result (§3.8)
     let u = g.types[t];
     let nm = name_text(a, src, name);
-    if (u.k == TK.Array || u.k == TK.Slice || u.k == TK.Str) && nm == "len" {
+    let acc = cenv_find(g, a, src, name);
+    if acc >= 0 && g.cenv[acc] == CB_FIELD { return check_accessor(g, a, src, e, acc, t); }
+    if (u.k == TK.Array || u.k == TK.Slice || u.k == TK.Str || u.k == TK.Arr) && nm == "len" {
         res(g, e, R_LEN, 0);
+        return set(g, e, g.t_i64);
+    }
+    if u.k == TK.Arr && u.b == A_LIMITED && nm == "cap" {
+        res(g, e, R_CAP, 0);
         return set(g, e, g.t_i64);
     }
     if u.k == TK.Struct || u.k == TK.Variant {
@@ -463,7 +572,8 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
         for i in 0..n {
             let f = g.flds[first + i];
             if same_name(a, src, f.name, name) {
-                res(g, e, R_FIELD, f.offset);
+                // A variant's payload follows its tag.
+                res(g, e, R_FIELD, if u.k == TK.Variant { f.offset + 1 } else { f.offset });
                 let ft = g.types[f.ty];
                 if ft.k == TK.Ref { g.nref[e] = true; return set(g, e, ft.a); }
                 return set(g, e, f.ty);
@@ -477,108 +587,6 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
     type_name(g, a, src, t, m);
     error(g, a.nodes[e].pos, m);
     return g.t_unit;
-}
-
-fn check_array_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, elems: hast::List, fill: i64, count: i64, cap: i64, want: i64) -> i64 {
-    if cap >= 0 { unsupported(g, a.nodes[e].pos, "a limited array literal"); return g.t_unit; }
-    var elem = -1;
-    if want >= 0 && (g.types[want].k == TK.Array || g.types[want].k == TK.Slice) { elem = g.types[want].a; }
-    if fill >= 0 {
-        let t = settle(g, expect(g, a, src, fill, elem));
-        if g.types[t].k == TK.Array && g.types[t].b == 0 {
-            var m: u8[>..] = [];
-            m.append("an element cannot be a zero-length array: ");
-            type_name(g, a, src, t, m);
-            error(g, a.nodes[e].pos, m);
-            return g.t_unit;
-        }
-        let n = const_len(g, a, src, count);
-        return set(g, e, mk(g, TK.Array, if elem >= 0 { elem } else { t }, n));
-    }
-    for i in 0..elems.n {
-        let t = settle(g, expect(g, a, src, hast::at(a, elems, i), elem));
-        if elem < 0 { elem = t; }
-    }
-    if elem >= 0 && g.types[elem].k == TK.Array && g.types[elem].b == 0 {
-        var m: u8[>..] = [];
-        m.append("an element cannot be a zero-length array: ");
-        type_name(g, a, src, elem, m);
-        error(g, a.nodes[e].pos, m);
-        return g.t_unit;
-    }
-    if elem < 0 { unsupported(g, a.nodes[e].pos, "an empty array literal without a type"); return g.t_unit; }
-    return set(g, e, mk(g, TK.Array, elem, elems.n));
-}
-
-fn check_struct_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tn: i64, inits: hast::List, rest: bool) -> i64 {
-    let t = resolve(g, a, src, tn);
-    if g.types[t].k == TK.Variant {
-        // `E.V { f: x }` builds an E (language §3.5).
-        let ut = g.types[t];
-        let vi = g.vars[g.enums[ut.a].first + ut.b];
-        let s = SInfo { decl: -1, name: vi.name, first: vi.ffirst, n: vi.fn_, size: vi.size, done: true };
-        check_fields(g, a, src, e, s, inits, rest);
-        res(g, e, R_VARIANT, ut.b);
-        return set(g, e, mk(g, TK.Enum, ut.a, 0));
-    }
-    if g.types[t].k != TK.Struct { if !failed(g) { error(g, a.nodes[e].pos, "a struct literal of a non-struct type"); } return g.t_unit; }
-    let s = g.structs[g.types[t].a];
-    check_fields(g, a, src, e, s, inits, rest);
-    return set(g, e, t);
-}
-
-// The initializers of a struct or variant literal against its fields.
-fn check_fields(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: SInfo, inits: hast::List, rest: bool) {
-    for i in 0..inits.n {
-        let fi = a.inits[hast::at(a, inits, i)];
-        if fi.expansion >= 0 { unsupported(g, fi.pos, "a const for field initializer"); return; }
-        var found = -1;
-        for k in 0..s.n { if same_name(a, src, g.flds[s.first + k].name, fi.name) { found = k; } }
-        if found < 0 {
-            var m: u8[>..] = [];
-            format(m, f"unknown field {name_text(a, src, fi.name)}");
-            error(g, fi.pos, m);
-            return;
-        }
-        check_arg(g, a, src, fi.val, g.flds[s.first + found].ty);
-    }
-    for k in 0..s.n {
-        let f = g.flds[s.first + k];
-        var given = false;
-        for i in 0..inits.n { if same_name(a, src, a.inits[hast::at(a, inits, i)].name, f.name) { given = true; } }
-        if !given && f.default < 0 && !rest {
-            var m: u8[>..] = [];
-            format(m, f"missing field {name_text(a, src, f.name)}");
-            error(g, a.nodes[e].pos, m);
-            return;
-        }
-        if !given && f.default >= 0 && g.nty[f.default] < 0 { expect(g, a, src, f.default, f.ty); }
-    }
-    if rest { unsupported(g, a.nodes[e].pos, "a struct literal with `..`"); }
-    check_init_order(g, a, src, s, inits);
-}
-
-// Initializers written out of declaration order must all be plain (§4.2):
-// names, literals, and `as!` conversions of them (errata F12).
-fn check_init_order(g: Prog&, a: hast::Ast&, src: const u8[:], s: SInfo, inits: hast::List) {
-    var all_plain = true;
-    for i in 0..inits.n { if !plain(a, a.inits[hast::at(a, inits, i)].val) { all_plain = false; } }
-    if all_plain || failed(g) { return; }
-    var last = -1;
-    var last_name = -1;
-    for i in 0..inits.n {
-        let fi = a.inits[hast::at(a, inits, i)];
-        var k = 0;
-        for j in 0..s.n { if same_name(a, src, g.flds[s.first + j].name, fi.name) { k = j; } }
-        if k < last {
-            var m: u8[>..] = [];
-            format(m, f"field initializers must follow declaration order: {name_text(a, src, fi.name)} comes before {name_text(a, src, last_name)}");
-            error(g, a.nodes[fi.val].pos, m);
-            return;
-        }
-        last = k;
-        last_name = fi.name;
-    }
 }
 
 fn plain(a: hast::Ast&, e: i64) -> bool {
@@ -621,29 +629,44 @@ fn check_quant(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, binders: hast:
     return g.t_bool;
 }
 
-// Whether function f's requires has a quantifier.
-fn requires_quantified(g: Prog&, a: hast::Ast&, f: i64) -> bool {
+// The quantifiers function f's requires holds: 0 none, 1 bounded ones, 2
+// one over an unbounded domain.
+fn requires_quant(g: Prog&, a: hast::Ast&, f: i64) -> i64 {
+    var q = 0;
     match a.decls[g.fns[f].decl].d {
         Fn x => {
             for i in 0..x.f.contracts.n {
                 let c = a.contracts[hast::at(a, x.f.contracts, i)];
                 match c.kind {
-                    Requires => { if has_quantifier(a, c.expr) { return true; } },
+                    Requires => { let k = quant_kind(g, a, c.expr); if k > q { q = k; } },
                     _ => {},
                 }
             }
         },
         _ => {},
     }
-    return false;
+    return q;
 }
 
-fn has_quantifier(a: hast::Ast&, e: i64) -> bool {
+// The quantifiers e holds: 0 none, 1 bounded ones, 2 one over an unbounded
+// domain.
+fn quant_kind(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    if e < 0 { return 0; }
     match a.nodes[e].e {
-        Quant _ => { return true; },
-        Binary b => { return has_quantifier(a, b.lhs) || has_quantifier(a, b.rhs); },
-        Unary u => { return has_quantifier(a, u.expr); },
-        _ => { return false; },
+        Quant q => { let k = quant_kind(g, a, q.body); return if g.nx[e] == 1 { 2 } else if k > 1 { k } else { 1 }; },
+        Binary b => { let l = quant_kind(g, a, b.lhs); let r = quant_kind(g, a, b.rhs); return if l > r { l } else { r }; },
+        Unary u => { return quant_kind(g, a, u.expr); },
+        ProofBy p => { return quant_kind(g, a, p.expr); },
+        _ => { return 0; },
     }
-    return false;
+    return 0;
+}
+
+// runtime_check() (at call node rc) covers no quantifier, bounded or not
+// (proofs §4.1): what it would check holds q of them.
+fn quant_evidence(g: Prog&, a: hast::Ast&, q: i64, rc: i64, what: const u8[:]) {
+    if q == 0 || rc < 0 || failed(g) { return; }
+    var m: u8[>..] = [];
+    format(m, f"runtime_check cannot discharge {what} with a quantifier");
+    error(g, a.nodes[rc].pos, m);
 }

@@ -6,6 +6,8 @@ import syntax.lexer;
 import check.types;
 import .value;
 import .state;
+import .array;
+import .call;
 import .eval;
 
 // Makes a storage for every string literal of the program.
@@ -13,6 +15,15 @@ fn init_literals(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&) {
     for e in 0..a.nodes.len {
         st.lits.push(-1);
         match a.nodes[e].e {
+            Ident _ => {
+                if g.nres[e] == hchk::R_CNAME {
+                    // A const for field name's text.
+                    let name = hast::text(a, src, g.naux[e]);
+                    let s = alloc(st, name.len);
+                    for i in 0..name.len { put(st, s, i, scalar(g.t_u8, name[i] as u64)); }
+                    st.lits[e] = s;
+                }
+            },
             StrLit l => {
                 var bytes: u8[>..] = [];
                 hlex::str_value(src, a.toks[l.tok], &bytes);
@@ -82,20 +93,173 @@ fn render(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> O
     let o = eval(g, a, src, st, e);
     if o.k != OUT_NORMAL { return o; }
     let t = hchk::settle(g, g.nty[e]);
-    let u = g.types[t];
-    match u.k {
-        Slice => {
-            let c = pop(st);
-            if !valid(st, c.s, c.b) { return stuck(); }
-            for i in 0..c.n { tput(st, cell(st, c.s, c.o + i).b as! u8); }
-        },
-        _ => {
-            let c = pop(st);
-            var digits: u8[>..] = [];
-            hval::render(hval::V { t: code(g, t), b: c.b }, &digits);
-            tappend(st, digits);
-        },
-    }
+    let size = hchk::size(g, t);
+    st.rend_out = normal();
+    if !render_value(g, a, src, st, t, st.sp - size, false) { return if st.rend_out.k != OUT_NORMAL { st.rend_out } else { stuck() }; }
     st.sp = mark;
     return normal();
+}
+
+fn render_int(g: hchk::Prog&, st: St&, t: i64, c: Cell) {
+    var digits: u8[>..] = [];
+    hval::render(hval::V { t: code(g, t), b: c.b }, &digits);
+    tappend(st, digits);
+}
+
+// Whether t is a run of u8: an array, slice or byte string of u8.
+fn is_bytes(g: hchk::Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    return t == g.t_str || ((u.k == hchk::TK.Slice || u.k == hchk::TK.Arr || u.k == hchk::TK.Array) && u.a == g.t_u8);
+}
+
+// Appends the text of the value of type t whose cells are at value-stack
+// position `at` (language §3.7): bytes as text (quoted and escaped when
+// nested in an aggregate), integers in decimal, bools as true/false, arrays
+// and slices as [a, b], structs and variants as positional literals,
+// payload-less variants as E.V. False if it names storage that has ended.
+// Renders the value of type t at value-stack position `at` through its
+// custom format f (§3.7): f appends to a fresh u8[>..], whose text is the
+// rendering. A failure of f is kept in st.rend_out.
+fn call_format(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, t: i64, at: i64) -> bool {
+    let fi = g.fns[f];
+    let pt0 = g.pinfo[fi.first].ty;
+    let pt1 = g.pinfo[fi.first + 1].ty;
+    let arr = aalloc(st, 1);
+    let tmp = alloc(st, 1);
+    put(st, tmp, 0, handle(g.types[pt0].a, st, arr, 0));
+    let n = hchk::size(g, t);
+    let base = st.sp;
+    push(st, ref_cell(st, pt0, tmp, 0));
+    if g.types[pt1].k == hchk::TK.Ref {
+        // Taken by reference: a read-only temporary holding the value.
+        let v = alloc(st, if n > 0 { n } else { 1 });
+        for i in 0..n { put(st, v, i, st.vs[at + i]); }
+        push(st, ref_cell(st, pt1, v, 0));
+    } else {
+        for i in 0..n { push(st, st.vs[at + i]); }
+    }
+    let o = call_fn(g, a, src, st, f, base, fi.pos, true, -2);
+    if o.k != OUT_NORMAL { st.rend_out = o; return false; }
+    let h = cell(st, tmp, 0);
+    if !valid(st, h.s, h.b) { return false; }
+    for i in 0..h.n { tput(st, cell(st, h.s, h.o + i).b as! u8); }
+    return true;
+}
+
+fn render_value(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, t: i64, at: i64, nested: bool) -> bool {
+    let f = hchk::fmt_fn(g, t);
+    if f >= 0 { return call_format(g, a, src, st, f, t, at); }
+    // A variant-typed value is laid out, and renders, as its ADT's (§3.7).
+    if g.types[t].k == hchk::TK.Variant { return render_value(g, a, src, st, hchk::mk(g, hchk::TK.Enum, g.types[t].a, 0), at, nested); }
+    let u = g.types[t];
+    if u.k == hchk::TK.Opt || u.k == hchk::TK.Ref {
+        // An optional renders as null or its target; a reference as its target.
+        let c = st.vs[at];
+        if c.s < 0 && u.k == hchk::TK.Opt { tappend(st, "null"); return true; }
+        if !valid(st, c.s, c.b) { return false; }
+        // Each level reached through a reference renders by a call of its
+        // own (§3.7): an abstract frame, a cycle ends in Check::stack.
+        let need = 8 + FRAME_CONSTANT;
+        if st.stack_used + need > st.stack_budget { st.rend_out = check_out(hval::CK_STACK, 0); return false; }
+        st.stack_used += need;
+        let n = hchk::size(g, u.a);
+        load(st, c.s, c.o, n);
+        let ok = render_value(g, a, src, st, u.a, st.sp - n, nested);
+        st.sp -= n;
+        st.stack_used -= need;
+        return ok;
+    }
+    if is_bytes(g, t) {
+        var s = -1;
+        var o = 0;
+        var n: i64 = 0;
+        if u.k == hchk::TK.Array {
+            // A fixed array's bytes are its own cells.
+            if nested { tput(st, '"'); }
+            for i in 0..u.b { put_byte(st, st.vs[at + i].b as! u8, nested); }
+            if nested { tput(st, '"'); }
+            return true;
+        }
+        let c = st.vs[at];
+        if !valid(st, c.s, c.b) { return false; }
+        s = c.s;
+        o = c.o;
+        n = c.n;
+        if nested { tput(st, '"'); }
+        for i in 0..n { put_byte(st, cell(st, s, o + i).b as! u8, nested); }
+        if nested { tput(st, '"'); }
+        return true;
+    }
+    match u.k {
+        Int => { render_int(g, st, t, st.vs[at]); return true; },
+        Bool => { tappend(st, if st.vs[at].b != 0 { "true" } else { "false" }); return true; },
+        Array => { return render_elems(g, a, src, st, u.a, -1, 0, u.b, at); },
+        Slice => {
+            let c = st.vs[at];
+            if !valid(st, c.s, c.b) { return false; }
+            return render_elems(g, a, src, st, u.a, c.s, c.o, c.n, at);
+        },
+        Arr => {
+            let c = st.vs[at];
+            if !valid(st, c.s, c.b) { return false; }
+            return render_elems(g, a, src, st, u.a, c.s, c.o, c.n, at);
+        },
+        Struct => {
+            let si = g.structs[u.a];
+            tappend(st, hchk::name_text(a, src, si.name));
+            return render_fields(g, a, src, st, si.first, si.n, at);
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            let v = st.vs[at].b as! i64;
+            let vi = g.vars[en.first + v];
+            if !vi.payload {
+                tappend(st, hchk::name_text(a, src, en.name));
+                tput(st, '.');
+                tappend(st, hchk::name_text(a, src, vi.name));
+                return true;
+            }
+            tappend(st, hchk::name_text(a, src, vi.name));
+            return render_fields(g, a, src, st, vi.ffirst, vi.fn_, at + 1);
+        },
+        _ => { tappend(st, "()"); return true; },
+    }
+    return true;
+}
+
+fn put_byte(st: St&, b: u8, quoted: bool) {
+    if quoted && (b == '"' || b == '\\') { tput(st, '\\'); }
+    if quoted && b == 10 { tput(st, '\\'); tput(st, 'n'); return; }
+    tput(st, b);
+}
+
+// ` { f1, f2 }` of fields flds[first..first+n] at value-stack position at.
+fn render_fields(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, first: i64, n: i64, at: i64) -> bool {
+    tappend(st, " { ");
+    for i in 0..n {
+        if i > 0 { tappend(st, ", "); }
+        let f = g.flds[first + i];
+        if !render_value(g, a, src, st, f.ty, at + f.offset, true) { return false; }
+    }
+    tappend(st, " }");
+    return true;
+}
+
+// `[e1, e2]`: n elements of type et, in storage s from offset o, or (s -1)
+// on the value stack from position at.
+fn render_elems(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, et: i64, s: i64, o: i64, n: i64, at: i64) -> bool {
+    let es = hchk::size(g, et);
+    tput(st, '[');
+    for i in 0..n {
+        if i > 0 { tappend(st, ", "); }
+        // The element's cells go on the value stack to be rendered there.
+        let mark = st.sp;
+        if s == -1 { for k in 0..es { push(st, st.vs[at + i * es + k]); } }
+        else { load(st, s, o + i * es, es); }
+        let ok = render_value(g, a, src, st, et, mark, true);
+        st.sp = mark;
+        if !ok { return false; }
+    }
+    tput(st, ']');
+    return true;
 }

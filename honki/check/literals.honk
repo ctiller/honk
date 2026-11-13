@@ -1,0 +1,204 @@
+// Literals (language §4.2): array literals (fixed, or building an array
+// that is not fixed) and struct and variant literals, whose initializers
+// meet their fields in declaration order.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .consts;
+import .constfor;
+import .generic;
+import .linear;
+import .decls;
+import .array;
+import .stmt;
+import .expr;
+
+fn check_array_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, elems: hast::List, fill: i64, count: i64, cap: i64, want: i64) -> i64 {
+    let elem0, into_arr = literal_into(g, want);
+    if into_arr {
+        // A literal building an array that is not fixed (§3.3, §4.2): its
+        // elements, a fill `[v; n]`, or reserved capacity `[..cap]`.
+        let wt = g.types[want];
+        if cap >= 0 {
+            if wt.b != A_LIMITED { error(g, a.nodes[e].pos, "[..cap] reserves a limited array's capacity"); return g.t_unit; }
+            let ct = check(g, a, src, cap, g.t_i64);
+            if !is_int(g, ct) && !failed(g) { error(g, a.nodes[cap].pos, "a capacity must be an integer"); }
+            return set(g, e, want);
+        }
+        if fill >= 0 {
+            expect(g, a, src, fill, elem0);
+            let ct = check(g, a, src, count, g.t_i64);
+            linear_fill(g, a, src, fill, count, elem0);
+            if !is_int(g, ct) && !failed(g) { error(g, a.nodes[count].pos, "a fill count must be an integer"); }
+            if wt.b == A_LIMITED && wt.c >= 0 { let n = const_len_as(g, a, src, count, "array fill count"); if n > wt.c { error(g, a.nodes[e].pos, "the fill exceeds the array's capacity"); } }
+            return set(g, e, want);
+        }
+        for i in 0..elems.n {
+            let x = hast::at(a, elems, i);
+            expect(g, a, src, x, elem0);
+            no_implicit_copy(g, a, src, x, elem0);
+            consume(g, a, src, x);
+        }
+        if wt.b == A_LIMITED && wt.c >= 0 && elems.n > wt.c { error(g, a.nodes[e].pos, "the literal exceeds the array's capacity"); }
+        return set(g, e, want);
+    }
+    if cap >= 0 { unsupported(g, a.nodes[e].pos, "a limited array literal without a limited destination"); return g.t_unit; }
+    var elem = elem0;
+    if fill >= 0 {
+        let t = settle(g, expect(g, a, src, fill, elem));
+        if g.types[t].k == TK.Array && g.types[t].b == 0 {
+            var m: u8[>..] = [];
+            m.append("an element cannot be a zero-length array: ");
+            type_name(g, a, src, t, m);
+            error(g, a.nodes[e].pos, m);
+            return g.t_unit;
+        }
+        let n = const_len_as(g, a, src, count, "array fill count");
+        linear_fill(g, a, src, fill, count, t);
+        return set(g, e, mk(g, TK.Array, if elem >= 0 { elem } else { t }, n));
+    }
+    for i in 0..elems.n {
+        let t = settle(g, expect(g, a, src, hast::at(a, elems, i), elem));
+        consume(g, a, src, hast::at(a, elems, i));
+        if elem < 0 { elem = t; }
+        else if t != elem && g.types[t].k == TK.Variant && g.types[elem].k == TK.Variant && g.types[t].a == g.types[elem].a { elem = mk(g, TK.Enum, g.types[t].a, 0); }   // §8.2
+    }
+    if elem >= 0 && g.types[elem].k == TK.Array && g.types[elem].b == 0 {
+        var m: u8[>..] = [];
+        m.append("an element cannot be a zero-length array: ");
+        type_name(g, a, src, elem, m);
+        error(g, a.nodes[e].pos, m);
+        return g.t_unit;
+    }
+    if elem < 0 { unsupported(g, a.nodes[e].pos, "an empty array literal without a type"); return g.t_unit; }
+    return set(g, e, mk(g, TK.Array, elem, elems.n));
+}
+
+fn check_struct_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tn: i64, inits: hast::List, rest: bool, want: i64) -> i64 {
+    var t = -1;
+    // A generic struct or enum named without its type arguments (§7.7).
+    match a.types[tn].t {
+        Variant vn => {
+            match a.types[vn.adt].t {
+                Named n => {
+                    if n.name.parts == 1 && n.args.n == 0 && tenv_lookup(g, a, src, n.name.tok) < 0 {
+                        let en = find_enum(g, a, src, n.name.tok);
+                        if en >= 0 && g.enums[en].generic {
+                            let inst = infer_variant(g, a, src, a.nodes[e].pos, en, vn.name, inits, want);
+                            if inst < 0 { return g.t_unit; }
+                            let v = find_variant(g, a, src, inst, vn.name);
+                            if v < 0 { no_variant(g, a, src, a.nodes[e].pos, inst, vn.name); return g.t_unit; }
+                            t = mk(g, TK.Variant, inst, v);
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        Named n => {
+            if n.name.parts == 1 && n.args.n == 0 && tenv_lookup(g, a, src, n.name.tok) < 0 {
+                let s = find_struct(g, a, src, n.name.tok);
+                if s >= 0 && g.structs[s].generic { t = infer_struct_lit(g, a, src, e, s, inits, want); }
+            }
+        },
+        _ => {},
+    }
+    if failed(g) { return g.t_unit; }
+    if t < 0 { t = resolve(g, a, src, tn); }
+    if g.types[t].k == TK.Variant {
+        // `E.V { f: x }` builds an E (language §3.5).
+        let ut = g.types[t];
+        let vi = g.vars[g.enums[ut.a].first + ut.b];
+        let s = SInfo { decl: -1, name: vi.name, first: vi.ffirst, n: vi.fn_, size: vi.size, done: true };
+        check_fields(g, a, src, e, s, inits, rest, t);
+        res(g, e, R_VARIANT, ut.b);
+        return set(g, e, t);   // a variant type (§3.5, §8.2)
+    }
+    if g.types[t].k != TK.Struct { if !failed(g) { error(g, a.nodes[e].pos, "a struct literal of a non-struct type"); } return g.t_unit; }
+    let s = g.structs[g.types[t].a];
+    check_fields(g, a, src, e, s, inits, rest, t);
+    return set(g, e, t);
+}
+
+// The initializers of a struct or variant literal against its fields.
+fn check_fields(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: SInfo, inits: hast::List, rest: bool, lt: i64) {
+    // A positional literal initializes the fields in order: each
+    // initializer takes its field's name (the parser keeps a literal all
+    // positional or all named).
+    for i in 0..inits.n {
+        let k = hast::at(a, inits, i);
+        if a.inits[k].name >= 0 || a.inits[k].expansion >= 0 { continue; }
+        if i >= s.n { error(g, a.inits[k].pos, "more initializers than fields"); return; }
+        a.inits[k].name = g.flds[s.first + i].name;
+    }
+    for i in 0..inits.n {
+        let fi = a.inits[hast::at(a, inits, i)];
+        if fi.expansion >= 0 { unsupported(g, fi.pos, "a const for field initializer"); return; }
+        var found = -1;
+        for k in 0..s.n { if same_name(a, src, g.flds[s.first + k].name, fi.name) { found = k; } }
+        if found < 0 {
+            var m: u8[>..] = [];
+            format(m, f"unknown field {name_text(a, src, fi.name)}");
+            error(g, fi.pos, m);
+            return;
+        }
+        check_arg(g, a, src, fi.val, g.flds[s.first + found].ty);
+    }
+    for k in 0..s.n {
+        let f = g.flds[s.first + k];
+        var given = false;
+        for i in 0..inits.n { if same_name(a, src, a.inits[hast::at(a, inits, i)].name, f.name) { given = true; } }
+        // An optional field not given is null (§3.8).
+        if !given && f.default < 0 && !rest && g.types[f.ty].k != TK.Opt {
+            var m: u8[>..] = [];
+            format(m, f"missing field {name_text(a, src, f.name)}");
+            error(g, a.nodes[e].pos, m);
+            return;
+        }
+        if !given && f.default >= 0 && g.nty[f.default] < 0 {
+            let dmark = g.dstack.len;
+            if !enter_default(g, f.default) {
+                // §4.2, §7.1: evaluating it would construct this again.
+                var m: u8[>..] = [];
+                m.append("the default of field ");
+                m.append(name_text(a, src, f.name));
+                m.append(" of ");
+                type_name(g, a, src, lt, m);
+                m.append(" leads to this construction of ");
+                type_name(g, a, src, lt, m);
+                m.append(", which takes it again");
+                error(g, a.nodes[e].pos, m);
+                return;
+            }
+            expect(g, a, src, f.default, f.ty);
+            g.dstack.resize(dmark);
+        }
+    }
+    if rest { unsupported(g, a.nodes[e].pos, "a struct literal with `..`"); }
+    check_init_order(g, a, src, s, inits);
+}
+
+// Initializers written out of declaration order must all be plain (§4.2):
+// names, literals, and `as!` conversions of them (errata F12).
+fn check_init_order(g: Prog&, a: hast::Ast&, src: const u8[:], s: SInfo, inits: hast::List) {
+    var all_plain = true;
+    for i in 0..inits.n { if !plain(a, a.inits[hast::at(a, inits, i)].val) { all_plain = false; } }
+    if all_plain || failed(g) { return; }
+    var last = -1;
+    var last_name = -1;
+    for i in 0..inits.n {
+        let fi = a.inits[hast::at(a, inits, i)];
+        var k = 0;
+        for j in 0..s.n { if same_name(a, src, g.flds[s.first + j].name, fi.name) { k = j; } }
+        if k < last {
+            var m: u8[>..] = [];
+            format(m, f"field initializers must follow declaration order: {name_text(a, src, fi.name)} comes before {name_text(a, src, last_name)}");
+            error(g, a.nodes[fi.val].pos, m);
+            return;
+        }
+        last = k;
+        last_name = fi.name;
+    }
+}

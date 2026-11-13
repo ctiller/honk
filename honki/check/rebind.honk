@@ -1,0 +1,125 @@
+// Reference rebinding `.=` (language §3.8): a reference or optional
+// binding, field, element or free variable comes to name other storage
+// (or, an optional, null), which must outlive where it is held.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .roots;
+import .nested;
+import .optional;
+
+// `r .= x` (§3.8): the reference binding r now names x's storage (or
+// what the reference x names).
+fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64) {
+    let lt = check(g, a, src, l, -1);
+    if failed(g) { return; }
+    // A reference or optional field or element, or a free variable.
+    match a.nodes[l].e {
+        Dot d => { rebind_slot(g, a, src, l, r, field_slot(g, d.obj, l), d.obj); return; },
+        Index x => { rebind_slot(g, a, src, l, r, g.types[settle(g, g.nty[x.obj])].a, x.obj); return; },
+        Ident _ => {
+            if g.nres[l] == R_UPVAL {
+                let u = upvalue_scope(g, a, src, l);
+                if u < 0 || !g.snaps[u].mutable { error(g, a.nodes[e].pos, "cannot rebind a let reference binding"); return; }
+                let s = g.snaps[u];
+                rebind_slot(g, a, src, l, r, if s.is_ref { mk(g, TK.Ref, s.ty, s.right) } else { s.ty }, -1);
+                return;
+            }
+        },
+        _ => {},
+    }
+    var k = -1;
+    let ok = opt_local(g, a, l);
+    match a.nodes[l].e {
+        Ident _ => { if g.nref[l] || ok >= 0 { k = scope_of(g, l); } },
+        _ => { if g.nref[l] { unsupported(g, a.nodes[e].pos, "rebinding a reference field or element"); return; } },
+    }
+    if k < 0 { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
+    if !g.scopes[k].mutable {
+        var m: u8[>..] = [];
+        format(m, f"cannot rebind {name_text(a, src, g.scopes[k].name)}: a let reference binding is not rebound");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+    // An optional's target; `.= null` clears it (§3.8).
+    let target = if g.types[g.scopes[k].ty].k == TK.Opt { g.types[g.scopes[k].ty].a } else { lt };
+    if ok >= 0 && is_null(a, r) { check(g, a, src, r, g.scopes[k].ty); unnarrow(g, ok); return; }
+    let rt0 = check(g, a, src, r, target);
+    if failed(g) { return; }
+    if ok >= 0 { unnarrow(g, ok); }   // (the value is read before the rebinding)
+    let rt = if g.types[rt0].k == TK.Opt { mk(g, TK.Ref, g.types[rt0].a, g.types[rt0].b) } else { rt0 };
+    let lt2 = target;
+    let is_refv = g.types[rt].k == TK.Ref;
+    if is_refv { if g.types[rt].a != lt2 { mismatch(g, a, src, a.nodes[r].pos, lt2, g.types[rt].a); return; } }
+    else {
+        if !is_place(g, a, r) { error(g, a.nodes[r].pos, ".= binds a reference: the value must name storage"); return; }
+        if settle(g, rt) != lt2 { mismatch(g, a, src, a.nodes[r].pos, lt2, rt); return; }
+    }
+    // A reference (not an optional) narrows it.
+    if ok >= 0 && g.types[rt0].k != TK.Opt { narrow(g, ok); }
+    // A writable binding cannot come to name read-only storage (§9.5).
+    if !g.scopes[k].ro && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
+        error(g, a.nodes[r].pos, "a writable reference binding cannot name read-only storage");
+        return;
+    }
+    let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
+    if rr.depth > g.scopes[k].depth {
+        var m: u8[>..] = [];
+        format(m, f"rebinding {name_text(a, src, g.scopes[k].name)} to {root_name(a, src, rr)}, which does not outlive it");
+        error(g, a.nodes[r].pos, m);
+        return;
+    }
+    g.scopes[k].rdepth = rr.depth;
+    g.scopes[k].rname = rr.name;
+    g.scopes[k].rname2 = -2;   // it names only that now
+}
+
+// The declared type of the field Dot e reads on obj.
+fn field_slot(g: Prog&, obj: i64, e: i64) -> i64 {
+    var ot = g.nty[obj];
+    if ot < 0 { return g.t_unit; }
+    if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
+    let u = g.types[ot];
+    if u.k != TK.Struct { return g.t_unit; }
+    let si = g.structs[u.a];
+    for i in 0..si.n { if g.flds[si.first + i].offset == g.naux[e] { return g.flds[si.first + i].ty; } }
+    return g.t_unit;
+}
+
+// `slot .= r` where slot (of type st) is a reference or optional field,
+// element or free variable, in container `obj` (-1 for none).
+fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i64, obj: i64) {
+    let u = g.types[st];
+    if u.k != TK.Ref && u.k != TK.Opt { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
+    if obj >= 0 { writable(g, a, src, obj, false); if failed(g) { return; } }
+    if is_null(a, r) {
+        if u.k != TK.Opt { error(g, a.nodes[r].pos, "only an optional reference is set to null"); return; }
+        check(g, a, src, r, st);
+        return;
+    }
+    let rt0 = check(g, a, src, r, u.a);
+    if failed(g) { return; }
+    let is_refv = g.types[rt0].k == TK.Ref || g.types[rt0].k == TK.Opt;
+    if is_refv { if g.types[rt0].a != u.a { mismatch(g, a, src, a.nodes[r].pos, u.a, g.types[rt0].a); return; } }
+    else {
+        if !is_place(g, a, r) { error(g, a.nodes[r].pos, ".= binds a reference: the value must name storage"); return; }
+        if settle(g, rt0) != u.a { mismatch(g, a, src, a.nodes[r].pos, u.a, rt0); return; }
+    }
+    if u.b != 1 && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
+        error(g, a.nodes[r].pos, "a writable reference cannot name read-only storage");
+        return;
+    }
+    // What it names outlives the storage holding it (§9.1).
+    if obj >= 0 {
+        let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
+        if rr.depth > owner(g, a, obj).depth {
+            var m: u8[>..] = [];
+            format(m, f"storing a reference rooted at {root_name(a, src, rr)}, which does not outlive the destination");
+            error(g, a.nodes[r].pos, m);
+        }
+    }
+}

@@ -1,0 +1,206 @@
+// Linear values (language §9.8, proofs §4.1): a tracked struct or enum, or
+// an aggregate holding one, is moved, never copied. The checker marks every
+// place a by-value destination consumes (Prog.nmv), rejects copies, and
+// notes each move with the references that may still see its source, judged
+// like a shrink (roots.honk) once the function's body is checked; the move
+// pass (moves.honk) then follows resource states along every path.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .consts;
+import .decls;
+import .expr;
+import .stmt;
+import .roots;
+import .array;
+
+let M_MOVE: i64 = 7;   // a Shrink that is a move (judged like a shrink)
+
+// Whether values of type t are linear.
+fn linear(g: Prog&, t: i64) -> bool { return linear_at(g, t, 0); }
+
+fn linear_at(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 32 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let s = g.structs[u.a];
+            if s.tracked { return true; }
+            for i in 0..s.n { if linear_at(g, g.flds[s.first + i].ty, depth + 1) { return true; } }
+            return false;
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            if en.tracked { return true; }
+            for v in 0..en.n {
+                let vi = g.vars[en.first + v];
+                for j in 0..vi.fn_ { if linear_at(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } }
+            }
+            return false;
+        },
+        Variant => { return linear_at(g, mk(g, TK.Enum, u.a, 0), depth); },   // its ADT's value
+        Array => { return linear_at(g, u.a, depth + 1); },
+        Arr => { return linear_at(g, u.a, depth + 1); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// Whether a value of type t may end its scope unmoved: every tracked value
+// in it has a `discharge requires` clause (no clause, no implicit discharge).
+fn dischargeable(g: Prog&, t: i64) -> bool { return dischargeable_at(g, t, 0); }
+
+fn dischargeable_at(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 32 { return true; }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let s = g.structs[u.a];
+            if s.tracked && s.dreq < 0 { return false; }
+            for i in 0..s.n { if !dischargeable_at(g, g.flds[s.first + i].ty, depth + 1) { return false; } }
+            return true;
+        },
+        Enum => {
+            for v in 0..g.enums[u.a].n { if !variant_dischargeable(g, u.a, v, depth) { return false; } }
+            return true;
+        },
+        Variant => { return variant_dischargeable(g, u.a, u.b, depth); },
+        Array => { return dischargeable_at(g, u.a, depth + 1); },
+        Arr => { return dischargeable_at(g, u.a, depth + 1); },
+        _ => { return true; },
+    }
+    return true;
+}
+
+// Whether a value of enum en whose variant is v may end its scope unmoved.
+fn variant_dischargeable(g: Prog&, en: i64, v: i64, depth: i64) -> bool {
+    let vi = g.vars[g.enums[en].first + v];
+    if g.enums[en].tracked && vi.dreq < 0 { return false; }
+    for j in 0..vi.fn_ { if !dischargeable_at(g, g.flds[vi.ffirst + j].ty, depth + 1) { return false; } }
+    return true;
+}
+
+// Checks every `discharge requires P;`: P is a bool with `it` the value
+// (a variant's: its payload) at slot 0 of a frame of its own.
+fn check_discharges(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for s in 0..g.structs.len {
+        if g.structs[s].dreq >= 0 { g.structs[s].dframe = check_dreq(g, a, src, g.structs[s].dreq, mk(g, TK.Struct, s, 0)); }
+    }
+    for en in 0..g.enums.len {
+        for v in 0..g.enums[en].n {
+            let k = g.enums[en].first + v;
+            if g.vars[k].dreq >= 0 { g.vars[k].dframe = check_dreq(g, a, src, g.vars[k].dreq, mk(g, TK.Variant, en, v)); }
+        }
+    }
+}
+
+fn check_dreq(g: Prog&, a: hast::Ast&, src: const u8[:], pred: i64, t: i64) -> i64 {
+    let mark = g.scopes.len;
+    g.cur = -1;
+    g.frame = 0;
+    g.depth = 1;
+    bind(g, -1, t, false, false);
+    expect(g, a, src, pred, g.t_bool);
+    g.scopes.resize(mark);
+    return g.frame;
+}
+
+// e's value goes to a by-value destination: a linear place it names is
+// moved (through the branches of an if, match or block giving it).
+fn consume(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 || failed(g) { return; }
+    match a.nodes[e].e {
+        If x => { consume(g, a, src, x.then_b); consume(g, a, src, x.else_b); return; },
+        Block b => { consume(g, a, src, b.tail); return; },
+        Match m => {
+            for i in 0..m.arms.n { consume(g, a, src, a.arms[hast::at(a, m.arms, i)].body); }
+            return;
+        },
+        ProofBy p => { consume(g, a, src, p.expr); return; },
+        _ => {},
+    }
+    let t = g.nty[e];
+    if t < 0 || !linear(g, t) || !is_place(g, a, e) { return; }
+    let pos = a.nodes[e].pos;
+    if in_array_storage(g, a, e) { unsupported(g, pos, "moving a linear element out of an array that is not fixed"); return; }
+    if through_ref(g, a, e) {
+        // A reference lends access; it supplies no ownership to move (§9.8).
+        let r = place_root(a, e);
+        let k = if r >= 0 { scope_of(g, r) } else { -1 };
+        if k >= 0 && g.scopes[k].is_ref && g.scopes[k].rdepth >= 1 { unsupported(g, pos, "moving a tracked value through a local alias"); return; }
+        error(g, pos, "cannot move a tracked value out of storage that is only borrowed");
+        return;
+    }
+    g.nmv[e] = true;
+    note_move(g, a, e);
+}
+
+// A copy of a linear value (§9.8: copy cannot duplicate one).
+fn no_linear_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || !linear(g, t) { return; }
+    var m: u8[>..] = [];
+    m.append("cannot copy linear value of type ");
+    type_name(g, a, src, t, m);
+    error(g, a.nodes[e].pos, m);
+}
+
+// A fill `[v; n]` of linear values: n must be 0 or 1 (a constant).
+fn linear_fill(g: Prog&, a: hast::Ast&, src: const u8[:], fill: i64, count: i64, t: i64) {
+    if failed(g) || !linear(g, t) { return; }
+    var n: i64 = -1;
+    match a.nodes[count].e { IntLit _ => { n = const_len(g, a, src, count); }, _ => {} }
+    if n == 0 || n == 1 { consume(g, a, src, fill); return; }
+    var m: u8[>..] = [];
+    format(m, f"cannot copy linear value {if is_place(g, a, fill) { name_text(a, src, ident_tok(a, place_root(a, fill))) } else { "" }}: a fill repeats it");
+    error(g, a.nodes[fill].pos, m);
+}
+
+fn through_ref(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { return g.nref[e]; },
+        Dot d => {
+            if g.nref[e] { return true; }
+            let ot = g.nty[d.obj];
+            if ot >= 0 && g.types[ot].k == TK.Ref { return true; }
+            return through_ref(g, a, d.obj);
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Slice { return true; }
+            return through_ref(g, a, x.obj);
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn in_array_storage(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Dot d => { return in_array_storage(g, a, d.obj); },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Arr { return true; }
+            return in_array_storage(g, a, x.obj);
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// A move of the place e: the locals in scope holding a reference or slice
+// rooted in its storage must not be used after it (§9.8), judged with the
+// shrinks after the body.
+fn note_move(g: Prog&, a: hast::Ast&, e: i64) {
+    let o = owner(g, a, e);
+    if o.name < 0 { return; }
+    let first = g.held.len;
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name >= 0 && s.name != o.name && rooted_in(s, o) && (s.is_ref || holds_view(g, s.ty)) {
+            g.held.push(s.offset);
+            g.held.push(s.name);
+        }
+    }
+    g.shrinks.push(Shrink { node: e, op: M_MOVE, arr: o.name, from: g.loop_from, to: g.loop_to, first: first, n: (g.held.len - first) / 2, exits: false, after: g.arg_from });
+}

@@ -1,0 +1,453 @@
+// The move pass's walk (moves.honk): expressions and statements in
+// execution order (§2.5), branches joined, loops to a fixed point, and at
+// each exit of a block its deferred statements (§6.6), then its locals'
+// drops.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .consts;
+import .decls;
+import .expr;
+import .stmt;
+import .linear;
+import .array;
+import .moves;
+
+// --- block levels and exits ---------------------------------------------------
+
+fn enter_level(g: Prog&) {
+    g.mv_level++;
+    let k = 3 * (g.mv_level - 1);
+    while g.mv_blk.len < k + 3 { g.mv_blk.push(0); }
+    g.mv_blk[k] = g.mv_ln;
+    g.mv_blk[k + 1] = g.mv_dn;
+    g.mv_blk[k + 2] = -1;   // the state where a `guard c;` skipped the rest
+}
+
+// Runs level lv's exit: its deferred statements, newest first, then the
+// drops of its locals, newest first.
+fn level_exit(g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) {
+    if cur_dead(g) || failed(g) { return; }
+    let k = 3 * (lv - 1);
+    let dfrom = g.mv_blk[k + 1];
+    let dto = if lv < g.mv_level { g.mv_blk[k + 4] } else { g.mv_dn };
+    var i = dto - 1;
+    while i >= dfrom {
+        if g.mv_def[2 * i + 1] == lv { g.mv_in_defer++; mwalk(g, a, src, g.mv_def[2 * i]); g.mv_in_defer--; }
+        i--;
+    }
+    let lfrom = g.mv_blk[k];
+    let lto = if lv < g.mv_level { g.mv_blk[k + 3] } else { g.mv_ln };
+    // Drops are judged oldest first (the first diagnostic is the earliest).
+    var j = lfrom;
+    while j < lto {
+        let off = g.mv_loc[3 * j];
+        let t = g.mv_loc[3 * j + 1];
+        let name = g.mv_loc[3 * j + 2];
+        drop_leaves(g, a, src, off, size(g, t), name, if name >= 0 { a.toks[name].pos } else { g.fns[g.cur].pos });
+        // Out of scope: nothing of it remains to drop.
+        if !cur_dead(g) { for c in off..off + size(g, t) { if g.mv_lt[c] >= 0 { cur_set(g, c, MV_MV); } } }
+        j++;
+    }
+}
+
+// The normal end of level lv (the innermost).
+fn exit_level(g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) {
+    if lv < 1 { return; }
+    level_exit(g, a, src, lv);
+    let k = 3 * (lv - 1);
+    g.mv_ln = g.mv_blk[k];
+    g.mv_dn = g.mv_blk[k + 1];
+    g.mv_level = lv - 1;
+}
+
+// Leaving every level above `to` (return, break, continue).
+fn exit_through(g: Prog&, a: hast::Ast&, src: const u8[:], to: i64) {
+    if g.mv_in_defer > 0 { return; }   // a deferred statement does not exit (§6.6)
+    var lv = g.mv_level;
+    while lv > to { level_exit(g, a, src, lv); lv--; }
+}
+
+// --- the walk -------------------------------------------------------------------
+
+fn mwalk(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 || failed(g) || cur_dead(g) { return; }
+    let n = a.nodes[e];
+    match n.e {
+        Ident _ => { if g.nres[e] == R_LOCAL { access(g, a, src, e, g.nmv[e]); } },
+        Dot d => {
+            if g.nres[e] == R_FIELD {
+                let ok, o = fplace(g, a, src, e);
+                if ok { access(g, a, src, e, g.nmv[e]); return; }
+            }
+            mwalk(g, a, src, d.obj);
+            // A field read from a value nothing keeps: the rest is dropped.
+            if g.nres[e] == R_FIELD && !is_place(g, a, d.obj) { drop_temp(g, a, src, d.obj, g.nty[d.obj]); }
+        },
+        Index x => {
+            let ok, o = fplace(g, a, src, e);
+            if ok { access(g, a, src, e, g.nmv[e]); mwalk(g, a, src, x.idx); return; }
+            if g.nmv[e] { unsupported(g, n.pos, "moving a linear element at a computed index"); return; }
+            mwalk(g, a, src, x.obj);
+            mwalk(g, a, src, x.idx);
+        },
+        Slice x => { mwalk(g, a, src, x.obj); mwalk(g, a, src, x.lo); mwalk(g, a, src, x.hi); },
+        Unary u => { mwalk(g, a, src, u.expr); },
+        Excl x => { mwalk(g, a, src, x.expr); },
+        Binary b => {
+            mwalk(g, a, src, b.lhs);
+            if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                // The right operand may not run.
+                let skip = mv_clone(g, g.mv_cur);
+                mwalk(g, a, src, b.rhs);
+                mv_join(g, g.mv_cur, skip);
+            } else { mwalk(g, a, src, b.rhs); }
+        },
+        As c => { mwalk(g, a, src, c.expr); },
+        FStr f => { for i in 0..f.parts.n { mwalk(g, a, src, hast::at(a, f.parts, i)); } },
+        Call c => { mcall(g, a, src, e, c.callee, c.args); },
+        ArrayLit x => {
+            for i in 0..x.elems.n { mwalk(g, a, src, hast::at(a, x.elems, i)); }
+            if x.fill >= 0 {
+                mwalk(g, a, src, x.fill);
+                // `[v; 0]` evaluates v once and keeps nothing.
+                match a.nodes[x.count].e {
+                    IntLit _ => { if const_len(g, a, src, x.count) == 0 { drop_temp(g, a, src, x.fill, g.nty[x.fill]); } },
+                    _ => {},
+                }
+            }
+            mwalk(g, a, src, x.count);
+            mwalk(g, a, src, x.cap);
+        },
+        StructLit s => { for i in 0..s.inits.n { mwalk(g, a, src, a.inits[hast::at(a, s.inits, i)].val); } },
+        Block b => { mblock(g, a, src, b.stmts, b.tail, g.mv_level == 1); },
+        If x => {
+            mwalk(g, a, src, x.cond);
+            let saved = mv_clone(g, g.mv_cur);
+            mwalk(g, a, src, x.then_b);
+            let then_s = g.mv_cur;
+            g.mv_cur = saved;
+            mwalk(g, a, src, x.else_b);
+            mv_join(g, g.mv_cur, then_s);
+        },
+        While w => { mloop(g, a, src, w.cond, w.body, true); },
+        Loop l => { mloop(g, a, src, -1, l.body, false); },
+        For f => {
+            match a.nodes[f.iter].e {
+                Range r => { mwalk(g, a, src, r.lo); mwalk(g, a, src, r.hi); },
+                _ => {
+                    mwalk(g, a, src, f.iter);
+                    let it = settle(g, g.nty[f.iter]);
+                    if !f.by_ref && it >= 0 && linear(g, g.types[it].a) { unsupported(g, n.pos, "a for over linear elements by value"); return; }
+                },
+            }
+            mloop(g, a, src, -1, f.body, true);
+        },
+        Match m => {
+            mwalk(g, a, src, m.scrutinee);
+            let entry = mv_clone(g, g.mv_cur);
+            let acc = mv_dead_state(g);
+            // By value, a linear enum moves into the arms (K6b): a binder
+            // owns it to the arm's end; an arm without one drops it.
+            let st = settle(g, g.nty[m.scrutinee]);
+            let moving = st >= 0 && (g.types[st].k == TK.Enum || g.types[st].k == TK.Variant) && linear(g, st);
+            var seen: u64 = 0;
+            for i in 0..m.arms.n {
+                g.mv_cur = mv_clone(g, entry);
+                let ai = hast::at(a, m.arms, i);
+                let arm = a.arms[ai];
+                if moving {
+                    enter_level(g);
+                    arm_takes(g, a, src, ai, g.types[st].a, seen);
+                    for k in 0..arm.items.n { let v = g.pat_v[hast::at(a, arm.items, k)]; if v >= 0 && v < 64 { seen = seen | ((1 as u64) << v); } }
+                    if arm.binder >= 0 && g.arm_v[ai] >= 0 && g.arm_v[ai] < 64 { seen = seen | ((1 as u64) << g.arm_v[ai]); }
+                    mwalk(g, a, src, arm.body);
+                    exit_level(g, a, src, g.mv_level);
+                } else { mwalk(g, a, src, arm.body); }
+                mv_join(g, acc, g.mv_cur);
+            }
+            g.mv_cur = acc;
+        },
+        Return r => {
+            if r.vals.n == 1 && r.from.tok < 0 { note_result(g, a, src, hast::at(a, r.vals, 0)); }
+            for i in 0..r.vals.n { mwalk(g, a, src, hast::at(a, r.vals, i)); }
+            exit_through(g, a, src, 0);
+            mv_kill(g, g.mv_cur);
+        },
+        Break b => { mwalk(g, a, src, b.val); loop_exit(g, a, src, 1); },
+        Continue => { loop_exit(g, a, src, 2); },
+        Assign x => { massign(g, a, src, e, x.op, hast::at(a, x.lhs, 0), hast::at(a, x.rhs, 0)); },
+        IncDec x => { mwalk(g, a, src, x.lhs); },
+        VarDecl v => {
+            let init = if v.inits.n > 0 { hast::at(a, v.inits, 0) } else { -1 };
+            mwalk(g, a, src, init);
+            if g.nres[e] == R_LOCAL && !g.nref[e] && !cur_dead(g) {
+                let off = g.naux[e];
+                declare(g, a, src, off, g.nty[e], hast::at(a, v.names, 0), init);
+                if init < 0 {
+                    // Declared without a value: nothing in it yet (§4.4).
+                    g.mv_du[off] = if v.kind == hast::DeclKind.Var { 1 } else { 2 };
+                    for c in off..off + size(g, g.nty[e]) { if g.mv_lt[c] >= 0 { cur_set(g, c, MV_MV); } }
+                    cur_set(g, off, (cur_get(g, off) & (MV_AS - 1)) | MV_UN);
+                }
+            }
+        },
+        Guard x => {
+            mwalk(g, a, src, x.cond);
+            if x.else_b >= 0 {
+                let saved = mv_clone(g, g.mv_cur);
+                mwalk(g, a, src, x.else_b);
+                let else_s = g.mv_cur;
+                g.mv_cur = saved;
+                mv_join(g, g.mv_cur, else_s);
+                return;
+            }
+            // `guard c;` skips the rest of its block.
+            let k = 3 * (g.mv_level - 1) + 2;
+            if g.mv_blk[k] < 0 { g.mv_blk[k] = mv_dead_state(g); }
+            mv_join(g, g.mv_blk[k], g.mv_cur);
+        },
+        Defer d => {
+            let k = 2 * g.mv_dn;
+            while g.mv_def.len < k + 2 { g.mv_def.push(0); }
+            g.mv_def[k] = d.stmt;
+            g.mv_def[k + 1] = g.mv_level;
+            g.mv_dn++;
+        },
+        With w => {
+            for i in 0..w.args.n { mwalk(g, a, src, hast::at(a, w.args, i)); }
+            mwalk(g, a, src, w.body);
+        },
+        Resume r => { mwalk(g, a, src, r.val); mv_kill(g, g.mv_cur); },
+        Unwind u => { mwalk(g, a, src, u.val); mv_kill(g, g.mv_cur); },
+        ProofBy p => { mwalk(g, a, src, p.expr); },
+        ConstFor _ => { for k in 0..g.nx[e] { mwalk(g, a, src, g.cfx[g.naux[e] + k]); } },
+        _ => {},
+    }
+}
+
+// Arm ai of a by-value match of linear enum en (the variants earlier arms
+// take: `seen`): its binder owns the value; without one the value is
+// dropped there, each variant it may be needing its discharge (§9.8).
+fn arm_takes(g: Prog&, a: hast::Ast&, src: const u8[:], ai: i64, en: i64, seen: u64) {
+    let arm = a.arms[ai];
+    if arm.binder >= 0 && !arm.by_ref {
+        let v = g.arm_v[ai];
+        declare(g, a, src, g.nx[arm.body], mk(g, TK.Variant, en, v), arm.binder, -1);
+        return;
+    }
+    for v in 0..g.enums[en].n {
+        var mine = false;
+        if arm.wild { mine = v >= 64 || ((seen >> v) & 1) == 0; }
+        for k in 0..arm.items.n { if g.pat_v[hast::at(a, arm.items, k)] == v { mine = true; } }
+        if mine && !variant_dischargeable(g, en, v, 0) && !failed(g) {
+            var m: u8[>..] = [];
+            m.append("a tracked value of type ");
+            type_name(g, a, src, mk(g, TK.Variant, en, v), m);
+            m.append(" is dropped without discharging");
+            error(g, arm.pos, m);
+            return;
+        }
+    }
+}
+
+fn mblock(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tail: i64, body: bool) {
+    enter_level(g);
+    let lv = g.mv_level;
+    for i in 0..stmts.n {
+        let s = hast::at(a, stmts, i);
+        mwalk(g, a, src, s);
+        if value_stmt(a, s) && !is_place(g, a, s) { drop_temp(g, a, src, s, g.nty[s]); }
+    }
+    if body { note_result(g, a, src, tail); }
+    mwalk(g, a, src, tail);
+    let sk = g.mv_blk[3 * (lv - 1) + 2];
+    if sk >= 0 { mv_join(g, g.mv_cur, sk); }
+    exit_level(g, a, src, lv);
+}
+
+// Whether a statement is an expression whose value is discarded.
+fn value_stmt(a: hast::Ast&, s: i64) -> bool {
+    match a.nodes[s].e {
+        Call _ => { return true; }, StructLit _ => { return true; }, ArrayLit _ => { return true; },
+        If _ => { return true; }, Match _ => { return true; }, Block _ => { return true; },
+        Dot _ => { return true; }, Index _ => { return true; }, ProofBy _ => { return true; },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// A loop: its head state is joined with every back edge until it holds.
+fn mloop(g: Prog&, a: hast::Ast&, src: const u8[:], cond: i64, body: i64, exits_at_head: bool) {
+    let head = mv_clone(g, g.mv_cur);
+    let brk = mv_dead_state(g);
+    let cont = mv_dead_state(g);
+    let k = 4 * g.mv_lpn;
+    while g.mv_lp.len < k + 4 { g.mv_lp.push(0); }
+    g.mv_lp[k] = head;
+    g.mv_lp[k + 1] = brk;
+    g.mv_lp[k + 2] = cont;
+    g.mv_lp[k + 3] = g.mv_level;
+    g.mv_lpn++;
+    var rounds = 0;
+    while true {
+        g.mv_cur = mv_clone(g, head);
+        mwalk(g, a, src, cond);
+        if exits_at_head { mv_join(g, brk, g.mv_cur); }
+        mwalk(g, a, src, body);
+        mv_join(g, g.mv_cur, cont);
+        let changed = mv_join(g, head, g.mv_cur);
+        rounds++;
+        if !changed || rounds >= 8 || failed(g) { break; }
+    }
+    g.mv_lpn--;
+    g.mv_cur = brk;
+}
+
+// break (which 1) or continue (2) of the innermost loop.
+fn loop_exit(g: Prog&, a: hast::Ast&, src: const u8[:], which: i64) {
+    if g.mv_lpn == 0 { return; }
+    let k = 4 * (g.mv_lpn - 1);
+    exit_through(g, a, src, g.mv_lp[k + 3]);
+    mv_join(g, g.mv_lp[k + which], g.mv_cur);
+    mv_kill(g, g.mv_cur);
+}
+
+// `l = r` (or a compound assignment): r first, then l's old value is
+// dropped (it may need its discharge) and its leaves take r's state.
+fn massign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, l: i64, r: i64) {
+    if op != htok::Kind.Assign { mwalk(g, a, src, l); mwalk(g, a, src, r); return; }
+    mwalk(g, a, src, r);
+    if cur_dead(g) || failed(g) { return; }
+    // A local declared without a value, assigned whole: once for a let.
+    match a.nodes[l].e {
+        Ident _ => {
+            if g.nres[l] == R_LOCAL && !g.nref[l] && g.naux[l] < g.mv_du.len && g.mv_du[g.naux[l]] > 0 {
+                let off = g.naux[l];
+                if g.mv_du[off] == 2 && (cur_get(g, off) & MV_AS) != 0 {
+                    var m: u8[>..] = [];
+                    format(m, f"let {place_name(a, src, l)} may be assigned more than once");
+                    error(g, a.nodes[e].pos, m);
+                    return;
+                }
+                cur_set(g, off, (cur_get(g, off) & (MV_AS - 1)) | MV_AS);
+            }
+        },
+        _ => {
+            if unassigned(g, a, l) {
+                var m: u8[>..] = [];
+                format(m, f"variable {place_name(a, src, l)} may be used before it is assigned");
+                error(g, a.nodes[l].pos, m);
+                return;
+            }
+        },
+    }
+    let t = g.nty[l];
+    let ok, off = fplace(g, a, src, l);
+    if !ok {
+        match a.nodes[l].e {
+            Index x => { mwalk(g, a, src, x.obj); mwalk(g, a, src, x.idx); },
+            Dot d => { mwalk(g, a, src, d.obj); },
+            _ => {},
+        }
+        // What a reference or array storage held is overwritten.
+        if t >= 0 && linear(g, t) && !dischargeable(g, t) { drop_temp(g, a, src, e, t); }
+        return;
+    }
+    if !path_ok(g, a, src, l) { moved_error(g, a, src, l); return; }
+    let rt = place_root(a, l);
+    if g.nmv[e] {
+        // Reinitializing a moved part of an immutable binding (§9.8).
+        for i in off..off + size(g, t) {
+            if g.mv_lt[i] >= 0 && (cur_get(g, i) & MV_AV) != 0 {
+                var m: u8[>..] = [];
+                format(m, f"cannot assign to immutable binding {name_text(a, src, ident_tok(a, rt))}: it is not moved");
+                error(g, a.nodes[e].pos, m);
+                return;
+            }
+        }
+    }
+    drop_leaves(g, a, src, off, size(g, t), if rt >= 0 { ident_tok(a, rt) } else { -1 }, a.nodes[e].pos);
+    fresh(g, a, src, r, off, t);
+}
+
+fn mcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, args: hast::List) {
+    var recv = -1;
+    match a.nodes[callee].e { Dot d => { recv = d.obj; }, _ => {} }
+    var first = 0;
+    if g.nres[e] == R_AMETHOD && g.nx[e] == 1 { recv = hast::at(a, args, 0); first = 1; }
+    if g.nres[e] == R_AMETHOD || g.nres[e] == R_METHOD { mwalk(g, a, src, recv); }
+    for i in first..args.n { mwalk(g, a, src, hast::at(a, args, i)); }
+    if failed(g) || cur_dead(g) { return; }
+    if g.nres[e] == R_AMETHOD { array_effect(g, a, src, e, recv, args, args.n - first); return; }
+    if g.nres[e] != R_FN && g.nres[e] != R_METHOD { return; }
+    // A writable reference to an array of linear elements may come back
+    // holding some (§9.8: the callee's resource summary).
+    let fi = g.fns[g.naux[e]];
+    let extra = if g.nres[e] == R_METHOD { 1 } else { 0 };
+    for i in 0..(if fi.n < args.n + extra { fi.n } else { args.n + extra }) {   // (more bind function values; fewer take defaults)
+        let pt = g.pinfo[fi.first + i].ty;
+        let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
+        // A temporary lent to the call is dropped after it.
+        if g.types[pt].k == TK.Ref && !is_place(g, a, x) { drop_temp(g, a, src, x, g.nty[x]); }
+        if g.types[pt].k != TK.Ref || g.types[pt].b == 1 { continue; }
+        let ok, off = fplace(g, a, src, x);
+        if ok { fill_arrays(g, off, size(g, g.types[pt].a), -1); }
+        else if g.nref[x] { fill_arrays(g, 0, g.frame, g.types[pt].a); }
+    }
+}
+
+// Marks the arrays of linear elements among cells [off, off + n) (of type
+// t, if t >= 0) as possibly holding some.
+fn fill_arrays(g: Prog&, off: i64, n: i64, t: i64) {
+    for i in off..off + n {
+        let lt = g.mv_lt[i];
+        if lt >= 0 && g.types[lt].k == TK.Arr && (t < 0 || lt == t) { cur_set(g, i, arr_state(cur_get(g, i) | MV_NANY)); }
+    }
+}
+
+// A method of an array of linear elements: growth fills it; a shrink
+// drops what it removes.
+fn array_effect(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, args: hast::List, nargs: i64) {
+    let rt = settle(g, g.nty[recv]);
+    let elem = g.types[rt].a;
+    if !linear(g, elem) { return; }
+    let m = g.naux[e];
+    let ok, off = fplace(g, a, src, recv);
+    let tracked = ok && g.mv_lt[off] >= 0;
+    let v = if tracked { cur_get(g, off) } else { 0 };
+    // The count a method's first argument gives, if it is a literal.
+    var k: i64 = -1;
+    if nargs >= 1 {
+        let x = hast::at(a, args, args.n - nargs);
+        match a.nodes[x].e {
+            IntLit _ => { k = const_len(g, a, src, x); },
+            ArrayLit l => { if l.fill < 0 && l.cap < 0 { k = l.elems.n; } },
+            _ => {},
+        }
+    }
+    if m == M_PUSH || m == M_APPEND || (m == M_RESIZE && nargs == 2) {
+        if !tracked { return; }
+        if m == M_PUSH { cur_set(g, off, arr_shift(v, 1)); }
+        else if m == M_APPEND && k >= 0 { cur_set(g, off, arr_shift(v, k)); }
+        else if m == M_RESIZE && k >= 0 { cur_set(g, off, arr_of(k)); }
+        else { cur_set(g, off, arr_state(v | MV_NANY)); }
+        return;
+    }
+    if m == M_POP { if tracked { cur_set(g, off, arr_shift(v, -1)); } return; }
+    // clear, pop_n(k), resize(k)
+    let full = if ok && g.mv_lt[off] >= 0 { (cur_get(g, off) & MV_AV) != 0 } else { true };
+    if full && !dischargeable(g, elem) {
+        var msg: u8[>..] = [];
+        msg.append("tracked values of type ");
+        type_name(g, a, src, elem, msg);
+        msg.append(" are dropped without discharging");
+        error(g, a.nodes[e].pos, msg);
+        return;
+    }
+    if !tracked { return; }
+    if m == M_CLEAR { cur_set(g, off, arr_of(0)); }
+    else if m == M_POP_N { cur_set(g, off, if k >= 0 { arr_shift(v, 0 - k) } else { arr_state(v | MV_NANY) }); }
+    else { cur_set(g, off, if k >= 0 { arr_of(k) } else { arr_state(v | MV_NANY) }); }
+}

@@ -1,0 +1,348 @@
+// Roots (language §9.1, §9.2): every value that holds references or slices
+// is rooted in the storage they may point into, and must not outlive it.
+// A root is a depth and a name: -1 for static storage (string literals),
+// 0 for what a reference or slice parameter points into (the caller's),
+// and for storage of the function itself the depth of the block that owns
+// it (its body is 1, by-value parameters included); a temporary is rooted
+// at the depth where it is made, and named -1. The checker uses roots for
+// three rules: a function returns nothing rooted in its own storage, a
+// block's value is not rooted in the block, and a store puts nothing where
+// it outlives its root.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .array;
+import .linear;
+
+struct Root { depth: i64, name: i64 }
+
+fn static_root() -> Root { return Root { depth: -1, name: -2 }; }
+fn deeper(x: Root, y: Root) -> Root { return if y.depth > x.depth { y } else { x }; }
+
+// Whether a value of type t holds references or slices.
+fn holds_view(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Slice => { return true; },
+        Ref => { return true; },
+        Opt => { return true; },
+        Str => { return true; },
+        Array => { return holds_view(g, u.a); },
+        Arr => { return holds_view(g, u.a); },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n { if holds_view(g, g.flds[s.first + i].ty) { return true; } }
+            return false;
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// The storage a place is in: its owning local's depth, or through a
+// reference or slice, what that points into.
+fn owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
+    match a.nodes[e].e {
+        Ident _ => {
+            if g.nres[e] == R_GLOBAL { return static_root(); }
+            let k = scope_of(g, e);
+            if k < 0 { return Root { depth: 0, name: -2 }; }
+            let s = g.scopes[k];
+            if s.is_ref { return scope_root(s); }
+            return Root { depth: s.depth, name: s.name };
+        },
+        Dot d => {
+            if g.nref[e] { return root(g, a, d.obj); }
+            let ot = g.nty[d.obj];
+            if ot >= 0 && g.types[ot].k == TK.Ref { return root(g, a, d.obj); }
+            return owner(g, a, d.obj);
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Slice { return root(g, a, x.obj); }
+            if ot >= 0 && g.types[ot].k == TK.Arr {
+                // An array's elements are in its own storage, owned as it is.
+                return owner(g, a, x.obj);
+            }
+            return owner(g, a, x.obj);
+        },
+        ProofBy p => { return owner(g, a, p.expr); },
+        Excl x => { return owner(g, a, x.expr); },
+        Call c => {
+            // A reference result is rooted in what its arguments name (§9.2).
+            if !g.nref[e] { return Root { depth: g.depth, name: -1 }; }
+            var r = static_root();
+            for i in 0..c.args.n {
+                let x = hast::at(a, c.args, i);
+                if is_place(g, a, x) { r = deeper(r, owner(g, a, x)); }
+                else if holds_view(g, g.nty[x]) { r = deeper(r, root(g, a, x)); }
+            }
+            match a.nodes[c.callee].e { Dot d => { if is_place(g, a, d.obj) { r = deeper(r, owner(g, a, d.obj)); } }, _ => {} }
+            return r;
+        },
+        _ => { return Root { depth: g.depth, name: -1 }; },   // a temporary
+    }
+    return static_root();
+}
+
+// The root of the value of expression e (one holding references or slices).
+fn root(g: Prog&, a: hast::Ast&, e: i64) -> Root {
+    let t = g.nty[e];
+    match a.nodes[e].e {
+        StrLit _ => { return static_root(); },
+        Ident _ => {
+            let k = scope_of(g, e);
+            if k < 0 { return static_root(); }
+            return scope_root(g.scopes[k]);
+        },
+        Unary u => { if u.op == htok::Kind.BitAnd { return owner(g, a, u.expr); } return static_root(); },
+        Slice x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && (g.types[ot].k == TK.Slice || ot == g.t_str) { return root(g, a, x.obj); }
+            return owner(g, a, x.obj);
+        },
+        Index x => { return root(g, a, x.obj); },
+        Dot d => { return root(g, a, d.obj); },
+        ArrayLit x => {
+            // An array of no elements holds nothing.
+            if t >= 0 && g.types[t].k == TK.Array && g.types[t].b == 0 { return static_root(); }
+            var r = static_root();
+            for i in 0..x.elems.n { r = deeper(r, root(g, a, hast::at(a, x.elems, i))); }
+            if x.fill >= 0 { r = deeper(r, root(g, a, x.fill)); }
+            return r;
+        },
+        StructLit s => {
+            var r = static_root();
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                if fi.val < 0 { continue; }
+                let ft = g.nty[fi.val];
+                // A reference field binds to the storage its initializer names.
+                if is_place(g, a, fi.val) && !holds_view(g, ft) { r = deeper(r, owner(g, a, fi.val)); }
+                else { r = deeper(r, root(g, a, fi.val)); }
+            }
+            return r;
+        },
+        Call c => {
+            // push's result names the array's new element (§3.3).
+            if g.nres[e] == R_AMETHOD {
+                match a.nodes[c.callee].e { Dot d => { return owner(g, a, d.obj); }, _ => {} }
+                if c.args.n > 0 { return owner(g, a, hast::at(a, c.args, 0)); }
+            }
+            // A result is rooted in what its arguments are (§9.2).
+            var r = static_root();
+            for i in 0..c.args.n {
+                let x = hast::at(a, c.args, i);
+                if holds_view(g, g.nty[x]) { r = deeper(r, root(g, a, x)); }
+                else if is_place(g, a, x) && holds_view(g, t) { r = deeper(r, owner(g, a, x)); }
+            }
+            return r;
+        },
+        If x => { return deeper(branch_root(g, a, x.then_b, t), branch_root(g, a, x.else_b, t)); },
+        Block b => { return if b.tail >= 0 { branch_root(g, a, b.tail, t) } else { static_root() }; },
+        ProofBy p => { return root(g, a, p.expr); },
+        Excl x => { return root(g, a, x.expr); },
+        As c => { return root(g, a, c.expr); },
+        _ => { return static_root(); },
+    }
+    return static_root();
+}
+
+// The root of a branch's value as a view of type t: a fixed array (or
+// other non-view value) viewed as a slice is rooted where it is stored, or
+// is a temporary.
+fn branch_root(g: Prog&, a: hast::Ast&, b: i64, t: i64) -> Root {
+    if b < 0 { return static_root(); }
+    let bt = g.nty[b];
+    if t >= 0 && g.types[t].k == TK.Slice && bt >= 0 && (g.types[bt].k == TK.Array || g.types[bt].k == TK.Arr) {
+        match a.nodes[b].e {
+            Block x => { return if x.tail >= 0 { branch_root(g, a, x.tail, t) } else { static_root() }; },
+            _ => {},
+        }
+        return owner(g, a, b);
+    }
+    return root(g, a, b);
+}
+
+fn root_name(a: hast::Ast&, src: const u8[:], r: Root) -> const u8[:] {
+    return if r.name >= 0 { name_text(a, src, r.name) } else { "a temporary" };
+}
+
+// A function's value or `return` (§9.2): rooted in nothing of its own.
+fn check_return_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, pos: i64) {
+    if failed(g) || !holds_view(g, g.ret) { return; }
+    let r = if g.types[g.ret].k == TK.Slice { branch_root(g, a, e, g.ret) } else { root(g, a, e) };
+    if r.depth < 1 { return; }
+    var m: u8[>..] = [];
+    if r.name >= 0 { format(m, f"returning a reference rooted in {name_text(a, src, r.name)}, which dies with this function"); }
+    else { m.append("returning a reference into a temporary"); }
+    error(g, pos, m);
+}
+
+// A block's value (§9.2): rooted in nothing the block owns.
+fn check_block_root(g: Prog&, a: hast::Ast&, src: const u8[:], tail: i64, t: i64) {
+    if failed(g) || !holds_view(g, t) { return; }
+    let r = branch_root(g, a, tail, t);
+    if r.depth < g.depth { return; }
+    var m: u8[>..] = [];
+    format(m, f"the block's value is a slice rooted at {root_name(a, src, r)}, which does not outlive it");
+    error(g, a.nodes[tail].pos, m);
+}
+
+// Storing value e into place dest (§9.1): its root outlives dest.
+fn check_store_root(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, e: i64) {
+    if failed(g) || !holds_view(g, g.nty[e]) { return; }
+    let r = root(g, a, e);
+    if r.depth <= dest.depth { return; }
+    var m: u8[>..] = [];
+    format(m, f"storing a reference rooted at {root_name(a, src, r)}, which does not outlive the destination");
+    error(g, a.nodes[e].pos, m);
+}
+
+// A shrink of the array at place recv (§5.1, §5.2): the locals in scope
+// whose references or slices are rooted in it are its candidate holders;
+// it is judged after the function's body, when their later uses are known.
+fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
+    let o = owner(g, a, recv);
+    if o.name < 0 { return; }
+    let first = g.held.len;
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name >= 0 && s.name != o.name && rooted_in(s, o) && holds_view(g, if s.is_ref { -1 } else { s.ty }) {
+            g.held.push(s.offset);
+            g.held.push(s.name);
+        }
+    }
+    g.shrinks.push(Shrink { node: e, op: op, arr: o.name, from: g.loop_from, to: g.loop_to, first: first, n: (g.held.len - first) / 2, exits: g.returns_next });
+}
+
+// Judges the current function's shrinks: none while a holder is still
+// used, later in the function or, inside a loop it was declared outside,
+// anywhere in the loop.
+// Its nodes are nodes[nlo..nhi] (an instance's are a copy, generic.honk).
+fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, first: i64, nlo: i64, nhi: i64) {
+    for i in first..g.shrinks.len {
+        if failed(g) { return; }
+        let sh = g.shrinks[i];
+        if sh.exits { continue; }   // a return follows: nothing after it runs
+        let at = a.nodes[sh.node].pos;
+        for c in 0..sh.n {
+            let off = g.held[sh.first + 2 * c];
+            let name = g.held[sh.first + 2 * c + 1];
+            let decl = a.toks[name].pos;
+            for k in nlo..nhi {
+                let n = a.nodes[k];
+                if n.pos < from || n.pos >= to || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
+                match n.e { Ident _ => {}, _ => { continue; } }
+                // A move into a call's argument: the call's other arguments
+                // are still live while it runs.
+                let later = effective(g, n.pos) > effective(g, a.nodes[sh.node].end) || (sh.after >= 0 && n.pos >= sh.after && n.pos < a.nodes[sh.node].pos);
+                let in_loop = sh.from >= 0 && decl < sh.from && n.pos >= sh.from && n.pos < sh.to;
+                if later || in_loop {
+                    var m: u8[>..] = [];
+                    if sh.op == M_MOVE {
+                        format(m, f"cannot move tracked value {name_text(a, src, sh.arr)} while borrowed by {name_text(a, src, name)}");
+                        error(g, at, m);
+                        return;
+                    }
+                    let what: const u8[:] = if sh.op == M_POP { "pop" } else if sh.op == M_CLEAR { "clear" } else if sh.op == M_POP_N { "pop_n" } else { "resize" };
+                    format(m, f"cannot {what} {name_text(a, src, sh.arr)} while {name_text(a, src, name)} is still used");
+                    error(g, at, m);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// What scope s holds (or names) is rooted in: the deeper of its roots.
+fn scope_root(s: Scope) -> Root {
+    let r = Root { depth: s.rdepth, name: s.rname };
+    if s.rname2 == -2 { return r; }
+    return deeper(r, Root { depth: s.rdepth2, name: s.rname2 });
+}
+
+// Whether scope s may hold a reference into root o's storage.
+fn rooted_in(s: Scope, o: Root) -> bool {
+    return (s.rname == o.name && s.rdepth == o.depth) || (s.rname2 == o.name && s.rdepth2 == o.depth);
+}
+
+// Saves the roots of scopes[..n]; where they are in rsv.
+fn save_roots(g: Prog&, n: i64) -> i64 {
+    let base = g.rsv_top;
+    for k in 0..n {
+        let s = g.scopes[k];
+        let i = base + 4 * k;
+        while g.rsv.len < i + 4 { g.rsv.push(0); }
+        g.rsv[i] = s.rdepth;
+        g.rsv[i + 1] = s.rname;
+        g.rsv[i + 2] = s.rdepth2;
+        g.rsv[i + 3] = s.rname2;
+    }
+    g.rsv_top = base + 4 * n;
+    return base;
+}
+
+fn restore_roots(g: Prog&, base: i64, n: i64) {
+    for k in 0..n {
+        let i = base + 4 * k;
+        g.scopes[k].rdepth = g.rsv[i];
+        g.scopes[k].rname = g.rsv[i + 1];
+        g.scopes[k].rdepth2 = g.rsv[i + 2];
+        g.scopes[k].rname2 = g.rsv[i + 3];
+    }
+}
+
+// After a branch: a scope whose root the other path (saved at base) left
+// different may have either (two at most are kept: the newest and one more).
+fn join_roots(g: Prog&, base: i64, n: i64) {
+    for k in 0..n {
+        let i = base + 4 * k;
+        if g.rsv[i + 1] == g.scopes[k].rname && g.rsv[i] == g.scopes[k].rdepth { continue; }
+        g.scopes[k].rdepth2 = g.rsv[i];
+        g.scopes[k].rname2 = g.rsv[i + 1];
+    }
+}
+
+// A view stored into a local container roots the container there too.
+fn root_container(g: Prog&, a: hast::Ast&, recv: i64, x: i64) {
+    let r = root(g, a, x);
+    if r.name < 0 { return; }
+    match a.nodes[recv].e {
+        Ident _ => {
+            let k = scope_of(g, recv);
+            if k >= 0 && !g.scopes[k].is_ref && g.scopes[k].rname < 0 { g.scopes[k].rdepth = r.depth; g.scopes[k].rname = r.name; }
+        },
+        _ => {},
+    }
+}
+
+// An assignment to a holder L (or a field of it) that holds views in one
+// field only re-roots L where the new value is (a later shrink of the old
+// root no longer concerns it).
+fn reroot(g: Prog&, a: hast::Ast&, l: i64, v: i64) {
+    let rt = place_root(a, l);
+    if rt < 0 { return; }
+    let k = scope_of(g, rt);
+    if k < 0 || g.scopes[k].is_ref { return; }
+    let t = g.scopes[k].ty;
+    if rt != l && view_fields(g, t) != 1 { return; }
+    let r = root(g, a, v);
+    g.scopes[k].rdepth = r.depth;
+    g.scopes[k].rname = r.name;
+    g.scopes[k].rname2 = -2;
+}
+
+fn view_fields(g: Prog&, t: i64) -> i64 {
+    let u = g.types[t];
+    if u.k != TK.Struct { return if holds_view(g, t) { 1 } else { 0 }; }
+    var n = 0;
+    let s = g.structs[u.a];
+    for i in 0..s.n { n += view_fields(g, g.flds[s.first + i].ty); }
+    return n;
+}

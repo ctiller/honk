@@ -31,33 +31,25 @@ its entry, and its review checks the fix.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
-* `honki`: `Check::stack` fires after 10,000 activations, not at the
-  8 MiB abstract-frame budget of language §10.4 and targets §5.1.
-* `honki` records `decreases` only under `verified(total)` or in a proof,
-  against language §6.4, §7.8 and targets §5.2.
-* `honki` rejects positional struct literals (language §4.2), and types a
-  variant literal as its enum (§3.5); `growshrink_store_parameter` and
-  `variant_literal_slice_return` pass in `honki` only through these.
-* `honki/run/call.honk`'s header says an unverified callee's false
-  `requires` performs `Check::contract`; the run ends with requires
-  violated (targets §5.2).
-* Baselines: `honki.txt` lists `nested_array_{clear,scope}_reject` as
-  incomplete though `honk0` passes them; `honkc.txt` leaves cases `honki`
-  passes outside `lag`.
 
-* `honki` does not track loop or measure instances (targets §5.2), and its
-  suite ignores `instance`; any value passes.
-* `honki` records a cast's refinement at the operand, not at `as` as targets
-  §5.2's table says (`refinement_cast_reject`, 12:13 for 12:15).
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* `honki` checks a function's `decreases` only under `verified(total)` and in
-  proofs, even with `runtime_check()` evidence (language §7.8).
-* `honki/driver/suite.honk` still passes a proof-phase case on a static
-  evidence rejection without a witness (testing.md); no case reaches it.
-* `honki/run/state.honk` says requires violated is for verified callees; and
-  `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
+* `honki/` cites labels (HQ2a–HQ10a, IQ2b, A1, A3, A5a, FQ1b, FQ2,
+  K2a, K6b) and dated rulings no document defines.
+* `honki/check/overload.honk` ranks every integer literal exact at i64, so
+  `f(9223372036854775808)` beside `f(u64)` is rejected and a generic beats
+  `f(u64)`; language §3.1 types the literal u64.
+* `honki::start` re-runs global initializers under the host budget, not the
+  program's `stack(n)`: one recursing 87,000 deep under `stack(32 MiB)`
+  ends "break or continue".
+* Language §3.3 makes a later global's type-fixed `.len` and a string
+  global's `.len` known without running code; honki rejects sizes naming
+  them, and all three implementations reject `let N = B.len;` before them.
+* honki rejects `[Shape.Circle { r: 1 }, Shape.Dot]` (expects
+  `Shape.Circle`) yet accepts the reverse order (language §8.2).
+* `honki/driver/suite.honk` does not compare `stderr`, which testing.md's
+  shared oracles include.
 
 * `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives
   the same exit and stdout, so the else arm's shared check is unevidenced.
@@ -108,3 +100,14 @@ its entry, and its review checks the fix.
   only through `settle`'s body, which a contract-only prover need not use.
 * `tests/tools/obligations_sorry_narrowing.honk`'s oracle cannot see the
   run-time check its comment says is absent.
+* `tests/errors_tc/param_default_mistyped.honk` says a default is checked
+  where declared; language §7.1 says nothing of it, `param_default_misfit`
+  says at each call leaving it out, and honk0's and honkc's lag entries rest
+  on it.
+* `tests/baseline/honkc.txt` lists 14 proof-dependent ok cases under lag
+  (`call_owner_alias_ok`, `callee_local_*_discharge_ok`, `array_*_ok`,
+  `spec_and_proof_fn`) because honki passes them, but honki judges no proof
+  (targets §5.2); they are incomplete.
+* `refinement_cast_reject` has no witness, so honki skips it and nothing
+  evidences the cast's obligation at `as`; `loop_invariant_undischarged_reject`
+  passes with instance comparison removed, so that comparison is unevidenced.

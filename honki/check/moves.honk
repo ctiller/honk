@@ -1,0 +1,361 @@
+// The move pass (language §9.8): after a function's body checks, the
+// resource states of its linear locals are followed in execution order
+// along every path. A state is per frame cell holding a linear leaf (a
+// tracked struct's or linear enum's state cell, or the handle of an array
+// of linear elements): MV_AV if the leaf may hold its resource, MV_MV if it
+// may have been moved (or, for an array, never be non-empty), and for an
+// enum the variants it may be. A branch join keeps every possible state, a
+// loop runs to a fixed point. A use or move needs a leaf that cannot have
+// been moved; an exit drops every leaf that may hold a resource, which needs
+// a discharge clause (proofs §4.1), whose predicate honki checks at run time.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .consts;
+import .decls;
+import .expr;
+import .stmt;
+import .linear;
+import .array;
+import .moves_flow;
+
+let MV_AV: i64 = 1;
+let MV_MV: i64 = 2;
+let MV_ALLV: i64 = -4;   // every variant bit (bits 2..)
+// A local declared without a value (definite assignment, §4.4): its
+// first cell's bit 62 says it may not be assigned yet, bit 61 that it may.
+let MV_UN: i64 = 4611686018427387904;
+let MV_AS: i64 = 2305843009213693952;
+
+fn variant_bit(v: i64) -> i64 { return if v < 60 { 4 << v } else { MV_ALLV }; }
+
+// An array of linear elements: the lengths it may have, as bits 8..55 for
+// lengths 0..47 and MV_NANY for one not known; MV_AV whenever one may be
+// more than 0.
+let MV_NANY: i64 = 72057594037927936;   // 1 << 56
+let MV_LENS: i64 = 144115188075855616;   // bits 8..56: (1 << 57) - 256
+
+fn arr_state(lens: i64) -> i64 { return lens | (if (lens & (MV_LENS - 256)) != 0 { MV_AV } else { 0 }); }
+fn arr_of(n: i64) -> i64 { return arr_state(if n >= 0 && n < 48 { 1 << (8 + n) } else { MV_NANY }); }
+
+// The lengths v may have, each changed by d.
+fn arr_shift(v: i64, d: i64) -> i64 {
+    var r = v & MV_NANY;
+    for n in 0..48 {
+        if ((v >> (8 + n)) & 1) == 0 { continue; }
+        let m = n + d;
+        if m >= 48 { r = r | MV_NANY; } else if m >= 0 { r = r | (1 << (8 + m)); }
+    }
+    return arr_state(r);
+}
+
+// --- states -----------------------------------------------------------------
+
+fn mv_alloc(g: Prog&) -> i64 {
+    let b = g.mv_top;
+    g.mv_top += g.mv_w;
+    while g.mv.len < g.mv_top { g.mv.push(0); }
+    for i in 0..g.mv_w { g.mv[b + i] = 0; }
+    return b;
+}
+
+fn mv_copy(g: Prog&, dst: i64, src: i64) { for i in 0..g.mv_w { g.mv[dst + i] = g.mv[src + i]; } }
+
+fn mv_clone(g: Prog&, src: i64) -> i64 { let b = mv_alloc(g); mv_copy(g, b, src); return b; }
+
+fn mv_dead(g: Prog&, s: i64) -> bool { return g.mv[s + g.mv_w - 1] != 0; }
+
+fn mv_kill(g: Prog&, s: i64) {
+    for i in 0..g.mv_w { g.mv[s + i] = 0; }
+    g.mv[s + g.mv_w - 1] = 1;
+}
+
+fn mv_dead_state(g: Prog&) -> i64 { let b = mv_alloc(g); mv_kill(g, b); return b; }
+
+// Joins src into dst; whether dst changed.
+fn mv_join(g: Prog&, dst: i64, src: i64) -> bool {
+    if mv_dead(g, src) { return false; }
+    if mv_dead(g, dst) { mv_copy(g, dst, src); return true; }
+    var changed = false;
+    for i in 0..g.mv_w - 1 {
+        let v = g.mv[dst + i] | g.mv[src + i];
+        if v != g.mv[dst + i] { g.mv[dst + i] = v; changed = true; }
+    }
+    return changed;
+}
+
+fn cur_get(g: Prog&, off: i64) -> i64 { return g.mv[g.mv_cur + off]; }
+fn cur_set(g: Prog&, off: i64, v: i64) { g.mv[g.mv_cur + off] = v; }
+fn cur_dead(g: Prog&) -> bool { return mv_dead(g, g.mv_cur); }
+
+// --- leaves -------------------------------------------------------------------
+
+// Records the linear leaves of a value of type t at frame offset off.
+fn mark_leaves(g: Prog&, off: i64, t: i64, depth: i64) {
+    if depth > 32 { return; }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n { let f = g.flds[s.first + i]; mark_leaves(g, off + f.offset, f.ty, depth + 1); }
+            if s.tracked { g.mv_lt[off + s.size - 1] = t; }
+        },
+        Enum => { if g.enums[u.a].lin { g.mv_lt[off + g.enums[u.a].size - 1] = t; } },
+        Variant => { if g.enums[u.a].lin { g.mv_lt[off + g.enums[u.a].size - 1] = t; } },
+        Array => {
+            if linear(g, u.a) {
+                let es = size(g, u.a);
+                for i in 0..u.b { mark_leaves(g, off + i * es, u.a, depth + 1); }
+            }
+        },
+        Arr => { if linear(g, u.a) { g.mv_lt[off] = t; } },
+        _ => {},
+    }
+}
+
+// The leaves of a fresh value e of type t at off: each holding its
+// resource; an enum built as one variant is that variant; an array literal
+// with no elements holds none.
+fn fresh(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, off: i64, t: i64) {
+    for i in off..off + size(g, t) {
+        let lt = g.mv_lt[i];
+        if lt >= 0 { cur_set(g, i, if g.types[lt].k == TK.Enum { MV_AV | MV_ALLV } else if g.types[lt].k == TK.Arr { arr_state(MV_NANY) } else { MV_AV }); }
+    }
+    if e < 0 { return; }
+    let u = g.types[t];
+    match a.nodes[e].e {
+        ProofBy p => { fresh(g, a, src, p.expr, off, t); },
+        StructLit s => {
+            if g.nres[e] == R_VARIANT {
+                if (u.k == TK.Enum || u.k == TK.Variant) && g.enums[u.a].lin { cur_set(g, off + size(g, t) - 1, MV_AV | variant_bit(g.naux[e])); }
+                return;
+            }
+            if u.k != TK.Struct { return; }
+            let si = g.structs[u.a];
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                for k in 0..si.n {
+                    let f = g.flds[si.first + k];
+                    if same_name(a, src, f.name, fi.name) { fresh(g, a, src, fi.val, off + f.offset, f.ty); }
+                }
+            }
+        },
+        Call _ => {
+            // A callee whose results never hold a resource (moves_flow.honk).
+            if g.nres[e] == R_FN && u.k == TK.Arr && g.fns[g.naux[e]].rempty && g.mv_lt[off] >= 0 { cur_set(g, off, arr_of(0)); }
+        },
+        Dot _ => {
+            if g.nres[e] == R_VARIANT && u.k == TK.Enum && g.enums[u.a].lin { cur_set(g, off + size(g, t) - 1, MV_AV | variant_bit(g.naux[e])); }
+        },
+        ArrayLit x => {
+            if u.k == TK.Arr {
+                if g.mv_lt[off] < 0 { return; }
+                var n = if x.cap >= 0 { 0 } else { x.elems.n };
+                if x.fill >= 0 { n = -1; match a.nodes[x.count].e { IntLit _ => { n = const_len(g, a, src, x.count); }, _ => {} } }
+                cur_set(g, off, arr_of(n));
+                return;
+            }
+            if u.k == TK.Array {
+                let es = size(g, u.a);
+                if x.fill >= 0 { for i in 0..u.b { fresh(g, a, src, x.fill, off + i * es, u.a); } }
+                else { for i in 0..x.elems.n { fresh(g, a, src, hast::at(a, x.elems, i), off + i * es, u.a); } }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Whether a leaf of type lt in state v may be dropped.
+fn leaf_ok(g: Prog&, lt: i64, v: i64) -> bool {
+    let u = g.types[lt];
+    match u.k {
+        Struct => { return g.structs[u.a].dreq >= 0; },
+        Variant => { return variant_dischargeable(g, u.a, u.b, 0); },
+        Enum => {
+            for k in 0..g.enums[u.a].n {
+                if (k >= 60 || ((v >> (k + 2)) & 1) != 0) && !variant_dischargeable(g, u.a, k, 0) { return false; }
+            }
+            return true;
+        },
+        Arr => { return dischargeable(g, u.a); },
+        _ => { return true; },
+    }
+    return true;
+}
+
+// --- places -------------------------------------------------------------------
+
+// Where in the frame the place e is, if it is in the function's own frame:
+// through no reference, slice or array storage, at constant indices.
+fn fplace(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool, i64 {
+    match a.nodes[e].e {
+        Ident _ => {
+            if g.nres[e] != R_LOCAL || g.nref[e] { return false, 0; }
+            return true, g.naux[e];
+        },
+        Dot d => {
+            if g.nres[e] != R_FIELD || g.nref[e] { return false, 0; }
+            let ot = g.nty[d.obj];
+            if ot < 0 || g.types[ot].k == TK.Ref { return false, 0; }
+            let ok, o = fplace(g, a, src, d.obj);
+            return ok, o + g.naux[e];
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot < 0 || g.types[ot].k != TK.Array { return false, 0; }
+            match a.nodes[x.idx].e {
+                IntLit l => {
+                    let v, okv = hlex::int_value(src, a.toks[l.tok]);
+                    if !okv { return false, 0; }
+                    let ok, o = fplace(g, a, src, x.obj);
+                    return ok, o + (v as! i64) * size(g, g.types[ot].a);
+                },
+                _ => { return false, 0; },
+            }
+        },
+        ProofBy p => { return fplace(g, a, src, p.expr); },
+        _ => { return false, 0; },
+    }
+    return false, 0;
+}
+
+fn place_name(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] {
+    let r = place_root(a, e);
+    return if r >= 0 { name_text(a, src, ident_tok(a, r)) } else { "" };
+}
+
+fn moved_error(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var m: u8[>..] = [];
+    format(m, f"tracked value {place_name(a, src, e)} is used after it was moved");
+    error(g, a.nodes[e].pos, m);
+}
+
+// Whether the tracked values e is part of (its path's) cannot have been moved.
+fn path_ok(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    var obj = -1;
+    match a.nodes[e].e { Dot d => { obj = d.obj; }, Index x => { obj = x.obj; }, ProofBy p => { obj = p.expr; }, _ => {} }
+    if obj < 0 { return true; }
+    let ok, o = fplace(g, a, src, obj);
+    if !ok { return true; }
+    let ot = g.nty[obj];
+    let u = g.types[ot];
+    let own = (u.k == TK.Struct && g.structs[u.a].tracked) || (u.k == TK.Enum && g.enums[u.a].lin);
+    let last = o + size(g, ot) - 1;
+    if own && (cur_get(g, last) & MV_MV) != 0 { return false; }
+    return path_ok(g, a, src, obj);
+}
+
+// A use (or, if mv, a move) of the frame place e.
+fn access(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mv: bool) {
+    if failed(g) || cur_dead(g) { return; }
+    if unassigned(g, a, e) {
+        var m: u8[>..] = [];
+        format(m, f"variable {place_name(a, src, e)} may be used before it is assigned");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+    let ok, off = fplace(g, a, src, e);
+    if !ok { return; }
+    if !path_ok(g, a, src, e) { moved_error(g, a, src, e); return; }
+    let n = size(g, g.nty[e]);
+    for i in off..off + n {
+        if g.mv_lt[i] >= 0 && (cur_get(g, i) & MV_MV) != 0 { moved_error(g, a, src, e); return; }
+    }
+    if mv { for i in off..off + n { if g.mv_lt[i] >= 0 { cur_set(g, i, MV_MV); } } }
+}
+
+// Whether the local place e is in may not be assigned yet.
+fn unassigned(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let r = place_root(a, e);
+    if r < 0 || g.nres[r] != R_LOCAL || g.nref[r] { return false; }
+    let off = g.naux[r];
+    return off < g.mv_du.len && g.mv_du[off] > 0 && (cur_get(g, off) & MV_UN) != 0;
+}
+
+// A value of type t that nothing takes, dropped where e is.
+fn drop_temp(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || cur_dead(g) || t < 0 || !linear(g, t) || dischargeable(g, t) { return; }
+    var m: u8[>..] = [];
+    m.append("a tracked value of type ");
+    type_name(g, a, src, t, m);
+    m.append(" is dropped without discharging");
+    error(g, a.nodes[e].pos, m);
+}
+
+// Drops the leaves in [off, off + n) that may hold a resource, as the value
+// named `name` (a token, or -1) at pos.
+fn drop_leaves(g: Prog&, a: hast::Ast&, src: const u8[:], off: i64, n: i64, name: i64, pos: i64) {
+    if failed(g) || cur_dead(g) { return; }
+    for i in off..off + n {
+        let lt = g.mv_lt[i];
+        if lt < 0 || (cur_get(g, i) & MV_AV) == 0 { continue; }
+        if !leaf_ok(g, lt, cur_get(g, i)) {
+            var m: u8[>..] = [];
+            m.append("tracked value ");
+            if name >= 0 { m.append(name_text(a, src, name)); m.append(" "); }
+            m.append("of type ");
+            type_name(g, a, src, if g.types[lt].k == TK.Arr { g.types[lt].a } else { lt }, m);
+            m.append(" is dropped without discharging");
+            error(g, pos, m);
+            return;
+        }
+    }
+}
+
+// --- the function -------------------------------------------------------------
+
+fn declare(g: Prog&, a: hast::Ast&, src: const u8[:], off: i64, t: i64, name: i64, init: i64) {
+    for i in off..off + size(g, t) { g.mv_lt[i] = -1; }
+    mark_leaves(g, off, t, 0);
+    var any = false;
+    for i in off..off + size(g, t) { if g.mv_lt[i] >= 0 { any = true; } }
+    if !any { return; }
+    let k = g.mv_ln * 3;
+    while g.mv_loc.len < k + 3 { g.mv_loc.push(0); }
+    g.mv_loc[k] = off;
+    g.mv_loc[k + 1] = t;
+    g.mv_loc[k + 2] = name;
+    g.mv_ln++;
+    fresh(g, a, src, init, off, t);
+}
+
+fn move_pass(g: Prog&, a: hast::Ast&, src: const u8[:], fi: FnInfo, body: i64) {
+    g.mv_w = g.frame + 1;
+    g.mv_top = 0;
+    g.mv_ln = 0;
+    g.mv_dn = 0;
+    g.mv_lpn = 0;
+    g.mv_level = 0;
+    while g.mv_lt.len < g.frame { g.mv_lt.push(-1); }
+    for i in 0..g.frame { g.mv_lt[i] = -1; }
+    while g.mv_du.len < g.frame { g.mv_du.push(0); }
+    for i in 0..g.frame { g.mv_du[i] = 0; }
+    g.mv_cur = mv_alloc(g);
+    enter_level(g);
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        if g.types[p.ty].k != TK.Ref { declare(g, a, src, p.offset, p.ty, p.name, -1); }
+    }
+    g.mv_rb = 0;
+    mwalk(g, a, src, body);
+    exit_level(g, a, src, g.mv_level);
+    g.mv_level = 0;
+    if g.cur >= 0 && g.fns[g.cur].ret >= 0 && g.types[g.fns[g.cur].ret].k == TK.Arr { g.fns[g.cur].rempty = (g.mv_rb & MV_AV) == 0; }
+}
+
+// Notes what the function's result e may hold (before it is walked).
+fn note_result(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 || cur_dead(g) { return; }
+    let t = g.nty[e];
+    if t < 0 || g.types[t].k != TK.Arr || !linear(g, g.types[t].a) { return; }
+    let ok, off = fplace(g, a, src, e);
+    if ok && g.mv_lt[off] >= 0 { g.mv_rb = g.mv_rb | cur_get(g, off); return; }
+    match a.nodes[e].e {
+        ArrayLit x => { if x.elems.n == 0 && x.fill < 0 { return; } },
+        Call _ => { if g.nres[e] == R_FN && g.fns[g.naux[e]].rempty { return; } },
+        _ => {},
+    }
+    g.mv_rb = g.mv_rb | MV_AV;
+}
