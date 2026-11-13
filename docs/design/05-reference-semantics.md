@@ -28,7 +28,7 @@ changing one or both.
   `return`, `break`, or `continue`; an unwind to its target; an `exit` with
   its status (language §9.3); an unhandled `Check` operation of a given kind
   or an `Abort` (effects §3.3); **requires violated**, a call's `requires`
-  being false (§5.2); **hole**, an `assert` being false that
+  being false (§5.2); **hole**, another obligation being false that
   `runtime_check()` does not check (§5.2); **undecided**, spec code having
   reached a quantifier over an unbounded domain (§5.2); **stuck**; or **out
   of fuel**. The outcome carries the run's **output trace**: what it wrote
