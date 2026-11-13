@@ -76,4 +76,5 @@ declares `Check`, `Abort`, and `Result` (effects §3.3, §3.5);
 math library calls bind via `extern fn` with an empty row (§7.10).
 
 The `pooled_set` module provides [pooled sets](12.1-pooled-sets.md#121-pooled-sets)
-(§12.1).
+(§12.1). [Math and bit counts](12.2-math.md#122-math-and-bit-counts) (§12.2)
+gives the results of `math`'s functions and `std`'s bit counts.

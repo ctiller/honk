@@ -277,10 +277,10 @@ static GS_UNUSED uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) 
    the same on every platform, unlike a raw C cast of an out-of-range value.
    A value lies in the i64 range exactly when its truncation does, and there
    the C cast truncates by itself (one hardware conversion, where trunc() is
-   a libm call on baseline x86-64), so only NaN and the values beyond the
-   range take the wrap, out of line. */
+   a libm call on baseline x86-64), so only NaN, the infinities and the
+   values beyond the range take the wrap, out of line; the first two give 0. */
 static GS_UNUSED GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
-    if (d != d) return 0;
+    if (d - d != 0.0) return 0; /* NaN or an infinity, where d - d is NaN */
     d = fmod(trunc(d), 18446744073709551616.0);
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
