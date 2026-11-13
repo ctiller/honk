@@ -67,9 +67,13 @@ now fails, a status line becomes false, or a claim silently loses its evidence.
 
 A defect the reviewer can name precisely (the passage or case, what is
 wrong, the evidence) need not hold the change back: it may land as an
-erratum, a file the merge adds to [errata/](../design/errata/README.md),
+erratum, a file the merge adds to [errata/](../design/errata/),
 if the change is still better than `main` once every erratum's claim is
 counted as lost. A failing gate or a false status line is never an erratum.
+An erratum names where the defect is, what is wrong, the evidence, and the
+fix when one is known. What it names is not evidence for its claim until
+its file is gone; a change that fixes it deletes the file, and its review
+checks the fix.
 
 | The reviewer finds | Outcome |
 |---|---|
