@@ -6,6 +6,8 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .rootstruct;
+import .relref;
 import .floats;
 import .tuples;
 import .rebind;
@@ -235,6 +237,8 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 g.want_tuple = is_tuple(g, g.ret) && is_call(a, v);   // a call's several results, returned
                 expect(g, a, src, v, g.ret);
                 g.want_tuple = false;
+                no_rel_copy(g, a, src, v, g.ret);
+                rel_return(g, a, src, v, g.ret);
                 consume(g, a, src, v);
                 check_return_root(g, a, src, v, n.pos);
             }
@@ -277,15 +281,15 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         },
         Assert x => {
             if x.by >= 0 { check(g, a, src, x.by, -1); }
-            // `assert o` of an optional says o != null (A5a, Craig 13 Nov).
+            // `assert o` of an optional says o != null (proofs §4.1).
             check_cond(g, a, src, x.expr);
             // `by { runtime_check(); }` makes it a run-time assertion, of no
-            // quantifier (FQ2).
+            // quantifier (proofs §4.1).
             if x.by >= 0 && calls_runtime_check(a, src, x.by) {
                 g.nx[e] = 1;
                 quant_evidence(g, a, quant_kind(g, a, x.expr), runtime_check_call(a, src, x.by), "an assert");
             }
-            // It narrows after it, whatever its evidence (A1, Craig 13 Nov).
+            // It narrows after it, whatever its evidence (proofs §4.1).
             narrow_cond(g, a, x.expr, true);
             return g.t_unit;
         },
@@ -301,6 +305,8 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 if g.types[t].k != TK.Int && step.op != htok::Kind.Eq && step.op != htok::Kind.Neq { unsupported(g, step.pos, "an ordering of non-integers in calc"); }
                 g.calc_ty[k] = t;
                 if step.by >= 0 { check(g, a, src, step.by, -1); }
+                // A step is proof, not code (proofs §4.1).
+                if step.by >= 0 && calls_runtime_check(a, src, step.by) && !failed(g) { error(g, a.nodes[runtime_check_call(a, src, step.by)].pos, "runtime_check cannot discharge a calc step: a step is proof, not code"); return g.t_unit; }
                 prev = rt;
             }
             return g.t_unit;
@@ -558,6 +564,14 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
         // (§4.4, the move pass judges that).
         if tn < 0 { error(g, pos, "a declaration without a value declares its type"); return; }
         let dt = resolve(g, a, src, tn);
+        if is_root(g, dt) {
+            var m: u8[>..] = [];
+            m.append("a value of type ");
+            type_name(g, a, src, dt, m);
+            m.append(" must be constructed at its declaration (§4.2)");
+            error(g, pos, m);
+            return;
+        }
         if g.types[dt].k == TK.Ref { unsupported(g, pos, "a reference declared without a value"); return; }
         match kind { Atomic => { unsupported(g, pos, "an atomic local"); return; }, _ => {} }
         let off = bind(g, hast::at(a, names, 0), dt, kind == hast::DeclKind.Var, false);
@@ -576,7 +590,10 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     }
     let init = hast::at(a, inits, 0);
     var t = -1;
-    if tn >= 0 { t = resolve(g, a, src, tn); }
+    if tn >= 0 { t = resolve(g, a, src, tn); fixed_mode(g, a, src, pos, t, 0); if !is_root(g, t) { no_nested_root(g, a, src, pos, t); } if failed(g) { return; } }
+    if !rebind { g.root_lit = init; }   // a root owner's literal is built here (§3.4)
+    // Its relative fields are judged against the new local (§3.9).
+    if !rebind && names.n == 1 { lit_into(g, a, init, Root { depth: g.depth, name: hast::at(a, names, 0) }); }
     var is_ref = false;
     if rebind {
         // `let r .= x`: r names x's storage, or what the reference x names.
@@ -609,6 +626,7 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
         no_implicit_copy(g, a, src, init, t);
     } else {
         t = settle(g, check(g, a, src, init, -1));
+        let_rel_copy(g, a, src, kind, names, init, t);
         if g.types[t].k == TK.Ref { t = g.types[t].a; is_ref = true; }
         // An untyped binding of a non-fixed lvalue binds it by reference (§4.1).
         // `excl x` binds a reference with the excl right (§9.6).
@@ -631,6 +649,8 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     if g.types[t].k == TK.Opt && g.types[t].b == 1 { ro = true; }
     if rebind && is_place(g, a, init) && read_only_path(g, a, init) { ro = true; }
     g.scopes[g.scopes.len - 1].ro = ro;
+    g.scopes[g.scopes.len - 1].elem = is_ref && via_element(g, a, init);
+    g.scopes[g.scopes.len - 1].gsv = gs_view(g, a, init, if is_ref { mk(g, TK.Ref, t, 0) } else { t });
     g.scopes[g.scopes.len - 1].fadapt = tn < 0 && !mutable && t == g.t_f64 && float_adapts(g, a, init);
     // An unmarked borrow grants append, or read when read-only (§9.6).
     if is_ref { g.scopes[g.scopes.len - 1].right = if ro { 1 } else { 2 }; }
@@ -638,7 +658,13 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     if is_ref && is_excl(a, init) { g.scopes[g.scopes.len - 1].right = 3; }
     // What it holds (or, as a reference, names) is rooted where its
     // initializer is (§9.2).
-    let r = if is_ref { if rvalue(g, a, init) || !is_place(g, a, init) { root(g, a, init) } else { owner(g, a, init) } } else { root(g, a, init) };
+    var r = if is_ref { if rvalue(g, a, init) || !is_place(g, a, init) { root(g, a, init) } else { owner(g, a, init) } } else { root(g, a, init) };
+    // A slice bound to a call's array would view a temporary (§9.2).
+    if !is_ref && g.types[t].k == TK.Slice && g.nty[init] >= 0 && (g.types[settle(g, g.nty[init])].k == TK.Array || g.types[settle(g, g.nty[init])].k == TK.Arr) && !is_place(g, a, init) {
+        match a.nodes[init].e { Call _ => { error(g, a.nodes[init].pos, "storing a reference rooted at <temporary>, which does not outlive the destination"); return; }, _ => {} }
+    }
+    // A slice bound to an array views it where it is (§3.10).
+    if !is_ref && g.types[t].k == TK.Slice && is_place(g, a, init) && g.nty[init] >= 0 && (g.types[settle(g, g.nty[init])].k == TK.Arr || g.types[settle(g, g.nty[init])].k == TK.Array) { r = owner(g, a, init); }
     g.scopes[g.scopes.len - 1].rdepth = r.depth;
     g.scopes[g.scopes.len - 1].rname = r.name;
     res(g, e, R_LOCAL, off);
@@ -683,6 +709,7 @@ fn check_for(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, by_ref: bool, na
             if u.k != TK.Array && u.k != TK.Slice && u.k != TK.Arr { unsupported(g, a.nodes[iter].pos, "a for over another type"); return; }
             t = u.a;
             res(g, e, R_LOCAL, bind(g, name, t, false, by_ref));
+            if by_ref { root_loop_ref(g, a, iter); }
             if idx >= 0 {
                 var it = g.t_i64;
                 if idx_ty >= 0 {

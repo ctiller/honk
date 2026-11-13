@@ -8,6 +8,7 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .rootstruct;
 import .floats;
 import .names;
 import .optional;
@@ -47,8 +48,14 @@ fn widens(g: Prog&, from: i64, to: i64) -> bool {
     if t.k == TK.Arr && f.k == TK.Str { return t.a == g.t_u8; }
     if t.k == TK.Arr && f.k == TK.Arr { return f.a == t.a; }   // moved, or copied by copy(x)
     if f.k == TK.Slice && t.k == TK.Slice { return f.a == t.a && t.b >= f.b; }
-    // A variant value converts to its ADT where the ADT is expected (§8.2).
+    // A variant value converts to its ADT where the ADT is expected (§8.2),
+    // in either mode (§3.5); an ADT's value is the same in both.
     if f.k == TK.Variant && t.k == TK.Enum { return f.a == t.a; }
+    if f.k == TK.Enum && t.k == TK.Enum { return f.a == t.a; }
+    // A relative reference and a plain one to the same target, either way
+    // (§3.9: stored, a reference is re-encoded; loaded, it is plain).
+    if (f.k == TK.Ref || f.k == TK.Opt) && f.k == t.k && f.c != t.c && f.a == t.a && (f.b == t.b || t.b == 1) { return true; }
+    if f.k == TK.Ref && t.k == TK.Opt && f.c != t.c && f.a == t.a && (f.b == t.b || t.b == 1) { return true; }
     // `null`, a reference, or an optional reference to the same target
     // (as read-only, or with the same right) is an optional (§3.8).
     if t.k == TK.Opt && (f.k == TK.Opt || f.k == TK.Ref) { return f.a < 0 || (f.a == t.a && (f.b == t.b || t.b == 1)); }
@@ -174,6 +181,8 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
         // A float literal adapts to f32 or f64, else is f64 (§6.3).
         FltLit _ => { return set(g, e, if is_float(g, want) { want } else { g.t_f64 }); },
         BoolLit _ => { return set(g, e, g.t_bool); },
+        // A literal's field takes `self` (relref.honk); anywhere else it is no value.
+        SelfRef => { error(g, n.pos, "self is only valid as the initializer of a non-optional relative-reference field of the literal containing it"); return g.t_unit; },
         NullLit => { return set(g, e, if want >= 0 && g.types[want].k == TK.Opt { want } else { g.t_null }); },
         Excl x => {
             // `excl e` lends e exclusively (§9.6): a place, or & of one.
@@ -216,9 +225,14 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
         Dot d => { return check_dot(g, a, src, e, d.obj, d.name, want); },
         Index x => {
             let t = check(g, a, src, x.obj, -1);
+            // The statement reads the array's elements after its index.
+            let lmark = g.liveops.len;
+            if is_arr(g, settle(g, t)) && is_place(g, a, x.obj) { let o = owner(g, a, x.obj); if o.name >= 0 { g.liveops.push(o.depth); g.liveops.push(o.name); g.liveops.push(x.obj); g.liveops.push(1); } }
             expect_int(g, a, src, x.idx);
+            g.liveops.resize(lmark);
             let u = g.types[t];
             if u.k != TK.Array && u.k != TK.Slice && u.k != TK.Arr { return not_indexable(g, a, src, n.pos, t); }
+            if u.k == TK.Array { temp_rel_read(g, a, src, x.obj, t); }
             return set(g, e, u.a);
         },
         Slice x => {
@@ -240,7 +254,7 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
         ProofBy p => {
             let t = check(g, a, src, p.expr, want);
             if p.by >= 0 {
-                check(g, a, src, p.by, -1);   // ghost code (HQ4a)
+                check(g, a, src, p.by, -1);   // ghost code (targets §5.2)
                 // `f(x) by { runtime_check(); }` checks f's requires at the
                 // call (proofs §4.1).
                 if calls_runtime_check(a, src, p.by) {
@@ -518,6 +532,7 @@ fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
     t = settle(g, t);
     res(g, e, R_OPERANDS, t);
     let k = g.types[t].k;
+    if root_in(g, t, 0) >= 0 && !failed(g) { error(g, a.nodes[e].pos, "root owners do not support value operators; operate on their fields instead"); return g.t_unit; }
     if cmp {
         let ordered = op != htok::Kind.Eq && op != htok::Kind.Neq;
         if ordered && k != TK.Int && k != TK.Float && !failed(g) { error(g, a.nodes[e].pos, "an ordering needs integers or floats"); }
@@ -625,6 +640,7 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
             if same_name(a, src, f.name, name) {
                 // A variant's payload follows its tag.
                 res(g, e, R_FIELD, if u.k == TK.Variant { f.offset + 1 } else { f.offset });
+                temp_rel_read(g, a, src, obj, t);
                 let ft = g.types[f.ty];
                 if ft.k == TK.Ref { g.nref[e] = true; return set(g, e, ft.a); }
                 return set(g, e, f.ty);
@@ -655,7 +671,7 @@ fn plain(a: hast::Ast&, e: i64) -> bool {
 
 // A quantifier (proofs §4.1): its binders in scope, its body a bool. A
 // binder of a type with unboundedly many values (an array without a fixed
-// length, a slice) makes it unbounded (nx = 1): no run decides it (HQ9).
+// length, a slice) makes it unbounded (nx = 1): no run decides it (targets §5.2).
 fn check_quant(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, binders: hast::List, body: i64) -> i64 {
     let mark = g.scopes.len;
     for i in 0..binders.n {
@@ -708,10 +724,15 @@ fn quant_kind(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
         Binary b => { let l = quant_kind(g, a, b.lhs); let r = quant_kind(g, a, b.rhs); return if l > r { l } else { r }; },
         Unary u => { return quant_kind(g, a, u.expr); },
         ProofBy p => { return quant_kind(g, a, p.expr); },
+        If x => { return max3(quant_kind(g, a, x.cond), quant_kind(g, a, x.then_b), quant_kind(g, a, x.else_b)); },
+        Assert x => { return quant_kind(g, a, x.expr); },
+        Block b => { var k = quant_kind(g, a, b.tail); for i in 0..b.stmts.n { k = max3(k, quant_kind(g, a, hast::at(a, b.stmts, i)), 0); } return k; },
+        Call c => { var k = 0; for i in 0..c.args.n { k = max3(k, quant_kind(g, a, hast::at(a, c.args, i)), 0); } return k; },
         _ => { return 0; },
     }
     return 0;
 }
+fn max3(x: i64, y: i64, z: i64) -> i64 { return if x >= y && x >= z { x } else if y >= z { y } else { z }; }
 
 // runtime_check() (at call node rc) covers no quantifier, bounded or not
 // (proofs §4.1): what it would check holds q of them.

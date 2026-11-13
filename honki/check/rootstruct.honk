@@ -1,0 +1,226 @@
+// Root structs' placement (language §3.4): a root owner lives only in a
+// local or global variable, built directly at its declaration by a
+// literal; it is never nested in another value, passed or returned by
+// value, assigned or copied whole, compared, or handed to C. Its
+// components are storages of their own (roots.honk).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .array;
+
+// The root struct type t holds by value (itself, or nested as an element,
+// an ordinary struct's field or a payload), or -1; found once per type (a
+// type met again while it is being found adds nothing).
+fn root_in(g: Prog&, t: i64, depth: i64) -> i64 {
+    if t < 0 { return -1; }
+    while g.troot.len < g.types.len { g.troot.push(-2); }
+    if g.troot[t] != -2 { return if g.troot[t] == -3 { -1 } else { g.troot[t] }; }
+    g.troot[t] = -3;
+    var r = -1;
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let s = g.structs[u.a];
+            if s.root { r = t; }
+            else { for i in 0..s.n { if r < 0 { r = root_in(g, g.flds[s.first + i].ty, depth); } } }
+        },
+        Array => { r = root_in(g, u.a, depth); },
+        Arr => { r = root_in(g, u.a, depth); },
+        Slice => { r = root_in(g, u.a, depth); },
+        Enum => { r = root_in_payloads(g, u.a, depth); },
+        Variant => { r = root_in_payloads(g, u.a, depth); },
+        _ => {},
+    }
+    g.troot[t] = r;
+    return r;
+}
+
+fn root_in_payloads(g: Prog&, en: i64, depth: i64) -> i64 {
+    let e = g.enums[en];
+    for v in 0..e.n {
+        let vi = g.vars[e.first + v];
+        for j in 0..vi.fn_ { let r = root_in(g, g.flds[vi.ffirst + j].ty, depth); if r >= 0 { return r; } }
+    }
+    return -1;
+}
+
+fn is_root(g: Prog&, t: i64) -> bool { return t >= 0 && g.types[t].k == TK.Struct && g.structs[g.types[t].a].root; }
+
+fn root_owner(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64, then: const u8[:]) {
+    var m: u8[>..] = [];
+    m.append("root struct ");
+    type_name(g, a, src, t, m);
+    m.append(" can only be owned by a local or global variable; ");
+    m.append(then);
+    error(g, pos, m);
+}
+
+// A field, element or payload of type t, declared at pos: no root owner
+// nested in it.
+fn no_nested_root(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64) {
+    let r = root_in(g, t, 0);
+    if r >= 0 && !failed(g) { root_owner(g, a, src, pos, r, "nested root owners are not supported"); }
+}
+
+// A global of type t: a root owner itself, or holding none.
+fn root_global(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64) {
+    if !is_root(g, t) { no_nested_root(g, a, src, pos, t); }
+}
+
+// Function f's parameters and result: a root owner by reference only, and
+// none crossing to C (§7.10) at all.
+fn root_signature(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) {
+    let fi = g.fns[f];
+    let pos = a.decls[fi.decl].pos;
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        let u = g.types[p.ty];
+        let target = if u.k == TK.Ref || u.k == TK.Opt { u.a } else { p.ty };
+        if fi.kind == hast::FnKind.Extern && root_in(g, target, 0) >= 0 {
+            var m: u8[>..] = [];
+            format(m, f"extern fn {name_text(a, src, fi.name)}: parameter {name_text(a, src, p.name)} of type ");
+            type_name(g, a, src, p.ty, m);
+            m.append(" cannot cross to C: only fixed-size values cross by value");
+            error(g, pos, m);
+            return;
+        }
+        if is_root(g, p.ty) { root_owner(g, a, src, pos, p.ty, "pass it by reference instead"); return; }
+        if u.k != TK.Ref && u.k != TK.Opt { no_nested_root(g, a, src, pos, p.ty); }
+    }
+    if is_root(g, fi.ret) { root_owner(g, a, src, pos, fi.ret, "return a reference instead"); return; }
+    let ru = g.types[fi.ret];
+    if ru.k != TK.Ref && ru.k != TK.Opt { no_nested_root(g, a, src, pos, fi.ret); }
+}
+
+// Whether a value of type t holds enum en by value (in either mode).
+fn holds_enum(g: Prog&, t: i64, en: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Enum => { return u.a == en; },
+        Variant => { return u.a == en; },
+        Array => { return holds_enum(g, u.a, en, depth + 1); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if holds_enum(g, g.flds[s.first + i].ty, en, depth + 1) { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// No ADT holds itself by value through others (§3.4, §3.5): once every
+// enum's variants are known, a cycle is reported at the declaration whose
+// field closes it.
+fn enum_cycles(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for en in 0..g.enums.len {
+        let e = g.enums[en];
+        if e.generic || e.decl < 0 { continue; }
+        for v in 0..e.n {
+            let vi = g.vars[e.first + v];
+            for j in 0..vi.fn_ {
+                let d = closes_cycle(g, g.flds[vi.ffirst + j].ty, en, 0);
+                if d >= 0 {
+                    var m: u8[>..] = [];
+                    format(m, f"enum {name_text(a, src, e.name)} contains itself by value");
+                    error(g, a.decls[d].pos, m);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// The declaration of the struct or enum, reached from type t by value,
+// with a field holding enum en directly; or -1.
+fn closes_cycle(g: Prog&, t: i64, en: i64, depth: i64) -> i64 {
+    if t < 0 || depth > 16 { return -1; }
+    let u = g.types[t];
+    match u.k {
+        Array => { return closes_cycle(g, u.a, en, depth + 1); },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n {
+                let ft = g.flds[s.first + i].ty;
+                if direct_enum(g, ft, en) { return s.decl; }
+                let d = closes_cycle(g, ft, en, depth + 1);
+                if d >= 0 { return d; }
+            }
+        },
+        Enum => { return payload_closes(g, u.a, en, depth); },
+        Variant => { return payload_closes(g, u.a, en, depth); },
+        _ => {},
+    }
+    return -1;
+}
+
+fn payload_closes(g: Prog&, e2: i64, en: i64, depth: i64) -> i64 {
+    if e2 == en { return -1; }   // (holding en itself is judged at its declaration)
+    let e = g.enums[e2];
+    for v in 0..e.n {
+        let vi = g.vars[e.first + v];
+        for j in 0..vi.fn_ {
+            let ft = g.flds[vi.ffirst + j].ty;
+            if direct_enum(g, ft, en) { return e.decl; }
+            let d = closes_cycle(g, ft, en, depth + 1);
+            if d >= 0 { return d; }
+        }
+    }
+    return -1;
+}
+
+fn direct_enum(g: Prog&, t: i64, en: i64) -> bool {
+    var x = t;
+    while x >= 0 && g.types[x].k == TK.Array { x = g.types[x].a; }
+    return x >= 0 && (g.types[x].k == TK.Enum || g.types[x].k == TK.Variant) && g.types[x].a == en;
+}
+
+// Whether enum en has a payload that is not fixed-size: it is used in
+// variable mode only (§3.5).
+fn var_only(g: Prog&, en: i64) -> bool {
+    let e = g.enums[en];
+    for v in 0..e.n {
+        let vi = g.vars[e.first + v];
+        for j in 0..vi.fn_ { if non_fixed(g, g.flds[vi.ffirst + j].ty) { return true; } }
+    }
+    return false;
+}
+
+// A fixed-mode use of an ADT with a payload that is not fixed-size, in
+// type t (reached by value or through references), at pos (§3.5).
+fn fixed_mode(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64, depth: i64) {
+    if t < 0 || depth > 16 || failed(g) { return; }
+    let u = g.types[t];
+    match u.k {
+        Enum => {
+            if u.b == 0 && var_only(g, u.a) {
+                let n = name_text(a, src, g.enums[u.a].name);
+                var m: u8[>..] = [];
+                format(m, f"enum {n} has non-fixed-size payloads and can only be used in variable mode ({n}..)");
+                error(g, pos, m);
+            }
+        },
+        Ref => { fixed_mode(g, a, src, pos, u.a, depth + 1); },
+        Opt => { if u.a >= 0 { fixed_mode(g, a, src, pos, u.a, depth + 1); } },
+        Array => { fixed_mode(g, a, src, pos, u.a, depth + 1); },
+        Arr => { fixed_mode(g, a, src, pos, u.a, depth + 1); },
+        Slice => { fixed_mode(g, a, src, pos, u.a, depth + 1); },
+        _ => {},
+    }
+}
+
+// Every declared field's and payload's type, at its declaration.
+fn fixed_mode_uses(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for s in 0..g.structs.len {
+        let si = g.structs[s];
+        if si.generic { continue; }
+        for k in 0..si.n { fixed_mode(g, a, src, a.decls[si.decl].pos, g.flds[si.first + k].ty, 0); }
+    }
+    for e in 0..g.enums.len {
+        let ei = g.enums[e];
+        if ei.generic { continue; }
+        for v in 0..ei.n {
+            let vi = g.vars[ei.first + v];
+            for j in 0..vi.fn_ { fixed_mode(g, a, src, a.decls[ei.decl].pos, g.flds[vi.ffirst + j].ty, 0); }
+        }
+    }
+}

@@ -19,9 +19,10 @@ struct Sto { first: i64, n: i64, serial: u64, live: bool }
 
 // An array's storage (language §3.3, §5): segments of cells in `apool`,
 // chained, so its elements never move as it grows (§5: memory below the
-// top never moves). It lives until the scope owning it ends (its owner, a
-// frame storage). A cell names it by storage number -2 - its index.
-struct ASto { head: i64, tail: i64, cells: i64, serial: u64, live: bool, owner: i64 }
+// top never moves). It lives until the scope owning it ends: its owner, a
+// frame storage, and the cell there its handle (of type ht) was last
+// stored in, its slot. A cell names it by storage number -2 - its index.
+struct ASto { head: i64, tail: i64, cells: i64, serial: u64, live: bool, owner: i64, slot: i64 = -1, ht: i64 = -1 }
 struct ASeg { first: i64, n: i64, next: i64 }
 
 // An installed handler (effects §3.1): its capability, its with node, the
@@ -49,11 +50,12 @@ let OUT_SKIP: i64 = 9;    // `guard c;` failed: the rest of its block is skipped
 let OUT_RESUME: i64 = 12;   // a control body resumed: the value is on the stack
 let OUT_UNWIND: i64 = 13;   // code: the with node unwound to (-1: the running handler's)
 let OUT_RETFROM: i64 = 14;  // code: the function `return … from` targets
-let OUT_UNDECIDED: i64 = 11; // a quantifier over an unbounded domain: proof decides it, not a run (HQ9)
+let OUT_UNDECIDED: i64 = 11; // a quantifier over an unbounded domain: proof decides it, not a run (targets §5.2)
 let OUT_REQUIRES: i64 = 10; // a call whose requires is false, its evidence other than runtime_check() (targets §5.2)
 let OUT_EARLY: i64 = 15;    // code: a global read before its initializer ran (globals.honk)
 let OUT_ATOMIC: i64 = 16;   // code: an atomic, s: its method, used other than by load() while globals initialize
 let OUT_UNDEFINED: i64 = 17; // reached what honki does not define yet: a call of an extern it lacks (check/externs.honk)
+let OUT_HOLE: i64 = 18;     // a hole: an assert or ensures found false, its evidence other than runtime_check(), past which nothing is owed (targets §5.1, §5.2)
 
 // An outcome. A normal one leaves its value's cells on St.vs; a place's
 // outcome gives its storage and offset in s and o. `pos` is where a check
@@ -114,6 +116,8 @@ root struct St {
     arrs: ASto[>..] = [],
     asegs: ASeg[>..] = [],
     apool: Cell[>..] = [],
+    afree: i64[>..] = [],     // per size class (2^k cells): a chain of free segments, or -1
+    alive: i64 = 0,           // cells in segments of live arrays
     text: u8[>..] = [],       // texts being rendered: text[..ttop], nested prints above outer ones
     ttop: i64 = 0,
     lits: i64[>..] = [],
@@ -127,7 +131,7 @@ root struct St {
     ln: i64 = 0,      // per node: a string literal's storage, or -1
 }
 
-// Runs a proof block as ghost code (HQ4a): it records its obligations, its
+// Runs a proof block as ghost code (targets §5.2): it records its obligations, its
 // value is dropped, and its outcome does not end the run, except running
 // out of fuel.
 fn ghost_result(o: Out) -> Out { return if o.k == OUT_FUEL { o } else { normal() }; }
@@ -135,11 +139,22 @@ fn ghost_result(o: Out) -> Out { return if o.k == OUT_FUEL { o } else { normal()
 fn normal() -> Out { return Out { k: OUT_NORMAL, code: 0, s: -1, o: 0, pos: 0 }; }
 fn at(s: i64, o: i64) -> Out { return Out { k: OUT_NORMAL, code: 0, s: s, o: o, pos: 0 }; }
 fn check_out(k: i64, pos: i64) -> Out { return Out { k: OUT_CHECK, code: k, s: -1, o: 0, pos: pos }; }
+fn abort_at(pos: i64) -> Out { return Out { k: OUT_ABORT, code: 0, s: -1, o: 0, pos: pos }; }
 fn stuck() -> Out { return Out { k: OUT_STUCK, code: 0, s: -1, o: 0, pos: 0 }; }
 fn ends(k: i64) -> Out { return Out { k: k, code: 0, s: -1, o: 0, pos: 0 }; }
 
+// The cells a run's storages may hold at once (heap and live arrays): past
+// it the run ends as out of fuel, a resource of honki's, not the program's
+// (targets §5.1), before honki's own memory runs out.
+let CELL_BUDGET: i64 = 16777216;
+
+fn spend(st: St&, n: i64) {
+    if st.htop + st.alive + n > CELL_BUDGET { st.fuel = 0; }
+}
+
 // A new storage of n unwritten cells.
 fn alloc(st: St&, n: i64) -> i64 {
+    spend(st, n);
     st.serial++;
     let sto = Sto { first: st.htop, n: n, serial: st.serial, live: true };
     if st.stop < st.stos.len { st.stos[st.stop] = sto; } else { st.stos.push(sto); }
@@ -191,19 +206,56 @@ fn cell(st: St&, s: i64, o: i64) -> Cell {
 fn put(st: St&, s: i64, o: i64, c: Cell) {
     if s <= -2 { st.apool[aslot(st, s, o)] = c; return; }
     st.heap[st.stos[s].first + o] = c;
-    own(st, s, c);
+    own(st, s, o, c);
 }
 
-// An array whose handle is stored in stack storage s is owned by it: it
-// dies when s ends (§5).
-fn own(st: St&, s: i64, c: Cell) {
-    if c.s <= -2 && -2 - c.s < st.arrs.len && st.arrs[-2 - c.s].serial == c.b { st.arrs[-2 - c.s].owner = s; }
+// An array whose handle is stored in stack storage s, at o, is owned by
+// it: it dies when s ends, or the block declaring that cell's variable
+// (§5). A reference into the array or a slice of it owns nothing.
+fn own(st: St&, s: i64, o: i64, c: Cell) {
+    if c.s <= -2 && -2 - c.s < st.arrs.len && st.arrs[-2 - c.s].serial == c.b && st.arrs[-2 - c.s].ht == c.t {
+        st.arrs[-2 - c.s].owner = s;
+        st.arrs[-2 - c.s].slot = o;
+    }
 }
 
+// A segment of at least n unwritten cells (its size class, a power of
+// two): one a dead array left, or a new one. An array's capacity is the
+// cells asked for, not its segments' sizes.
 fn aseg(st: St&, n: i64) -> i64 {
-    st.asegs.push(ASeg { first: st.apool.len, n: n, next: -1 });
-    for i in 0..n { st.apool.push(Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
+    var c = 0;
+    while (1 << c) < n { c++; }
+    let size = 1 << c;
+    spend(st, size);
+    st.alive += size;
+    while st.afree.len <= c { st.afree.push(-1); }
+    let k = st.afree[c];
+    if k >= 0 {
+        st.afree[c] = st.asegs[k].next;
+        st.asegs[k].next = -1;
+        let first = st.asegs[k].first;
+        for i in 0..size { st.apool[first + i] = Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }; }
+        return k;
+    }
+    st.asegs.push(ASeg { first: st.apool.len, n: size, next: -1 });
+    for i in 0..size { st.apool.push(Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
     return st.asegs.len - 1;
+}
+
+// Array storage i dies: its segments are free for reuse.
+fn adie(st: St&, i: i64) {
+    st.arrs[i].live = false;
+    var k = st.arrs[i].head;
+    while k >= 0 {
+        let next = st.asegs[k].next;
+        let size = st.asegs[k].n;
+        var c = 0;
+        while (1 << c) < size { c++; }
+        st.alive -= size;
+        st.asegs[k].next = st.afree[c];
+        st.afree[c] = k;
+        k = next;
+    }
 }
 
 // A new array storage of `cells` cells, owned by the running frame; its
@@ -211,7 +263,7 @@ fn aseg(st: St&, n: i64) -> i64 {
 fn aalloc(st: St&, cells: i64) -> i64 {
     st.serial++;
     let k = aseg(st, if cells > 0 { cells } else { 1 });
-    st.arrs.push(ASto { head: k, tail: k, cells: st.asegs[k].n, serial: st.serial, live: true, owner: st.frame });
+    st.arrs.push(ASto { head: k, tail: k, cells: if cells > 0 { cells } else { 1 }, serial: st.serial, live: true, owner: st.frame });
     return -2 - (st.arrs.len - 1);
 }
 
@@ -244,6 +296,12 @@ fn scalar(t: i64, b: u64) -> Cell { return Cell { t: t, b: b, s: -1, o: 0, n: 0 
 // An optional that is null: no storage, bits 0 (a reference's are its
 // storage's serial, never 0), so it tests false as a condition.
 fn null_cell(t: i64) -> Cell { return Cell { t: t, b: 0, s: -1, o: 0, n: 0 }; }
+
+// A self-relative link (language §3.9) as `self` makes it: no storage of
+// its own (s -1, marked by n), o its target's offset from the cell holding
+// it, so it names the value it is in wherever that value is stored.
+let REL: i64 = -7;
+fn self_cell(t: i64, delta: i64) -> Cell { return Cell { t: t, b: 0, s: -1, o: delta, n: REL }; }
 fn unit_cell() -> Cell { return scalar(-1, 0); }
 
 // Pushes the n cells at (s, o).
@@ -263,7 +321,7 @@ fn store(st: St&, s: i64, o: i64, n: i64) {
     }
     let base = st.stos[s].first + o;
     let top = st.sp - n;
-    for i in 0..n { st.heap[base + i] = st.vs[top + i]; own(st, s, st.vs[top + i]); }
+    for i in 0..n { st.heap[base + i] = st.vs[top + i]; own(st, s, o + i, st.vs[top + i]); }
     st.sp = top;
 }
 
