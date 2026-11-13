@@ -79,11 +79,15 @@ impl Ast {
     /// up in, innermost first, with its leaf; `std` when the use is the
     /// standard library's own code, which sees its hidden tables first.
     pub fn name_tables(&self, name: &str, usens: &str, std: bool) -> Vec<&NamespaceTable> {
+        self.tables(name, usens, std, false)
+    }
+
+    /// The tables of `name_tables`, and with `all` the hidden ones the
+    /// program's declarations hide, after them: a method call, which
+    /// skips every non-function (§7.1), reaches those too.
+    fn tables(&self, name: &str, usens: &str, std: bool, all: bool) -> Vec<&NamespaceTable> {
         let (_, ns, qualified) = split_name(name, usens);
-        if qualified
-            && self.find_ns("std").is_none()
-            && let Some(inner) = std_inner(ns)
-        {
+        if qualified && let Some(inner) = std_inner(ns) {
             return self.namespaces.get(&std_key(inner)).into_iter().collect();
         }
         let mut nss = vec![ns];
@@ -92,14 +96,33 @@ impl Ast {
         }
         let mut out = Vec::new();
         for n in nss {
-            if std && let Some(t) = self.namespaces.get(&hidden_key(n)) {
+            let hidden = self.namespaces.get(&hidden_key(n));
+            if std && let Some(t) = hidden {
                 out.push(t);
             }
             if let Some(t) = self.find_ns(n) {
                 out.push(t);
             }
+            if !std
+                && all
+                && let Some(t) = hidden
+            {
+                out.push(t);
+            }
         }
         out
+    }
+
+    /// The functions `name` finds when every other declaration of it is
+    /// skipped, as a method call's lookup does (§7.1).
+    pub fn lookup_only_functions(&self, name: &str, usens: &str, std: bool) -> &[FnId] {
+        let leaf = split_name(name, usens).0;
+        for t in self.tables(name, usens, std, true) {
+            if let Some(fs) = t.function_map.get(leaf).filter(|f| !f.is_empty()) {
+                return fs;
+            }
+        }
+        &[]
     }
 
     /// The innermost namespace-level declaration of `name` (§11.1), and
@@ -257,11 +280,15 @@ pub fn check_namespace_names(ast: &mut Ast) {
         .filter(|k| !k.is_empty() && !k.starts_with(['\u{0}', '\u{1}']))
         .cloned()
         .collect();
+    // The global namespace always holds `std`, the standard library's.
+    if !names.iter().any(|n| n == "std") {
+        names.push("std".to_string());
+    }
     names.sort();
     for n in names {
         let Some(t) = ast.find_ns("") else { return };
         let at = match t.kind_of(&n) {
-            Some(NsKind::Global(g)) => ast.nodes[g].line,
+            Some(NsKind::Global(g)) => name_at(ast, ast.nodes[g].line, &n),
             Some(NsKind::Fns) => ast.functions[t.function_map[&n][0]].name_at,
             Some(NsKind::Type) => match (t.struct_map.get(&n), t.enum_map.get(&n)) {
                 (Some(&s), _) => ast.structs[s].name_at,
@@ -275,7 +302,7 @@ pub fn check_namespace_names(ast: &mut Ast) {
         // A program's declaration hides a namespace only the standard
         // library declares into, and the other way about.
         let std = ast.std_at(at);
-        if !ast.namespace_sides(&n).contains(&std) {
+        if !ast.namespace_sides(&n).contains(&std) && (n != "std" || std) {
             continue;
         }
         let msg = format!("name already declared: {n} is a namespace");
@@ -286,6 +313,35 @@ pub fn check_namespace_names(ast: &mut Ast) {
             msg,
         ));
     }
+}
+
+/// Where `name` is first written as a word on `at`'s line from `at` on: a
+/// global's name after its `let`, `const` or `atomic`.
+fn name_at(ast: &Ast, at: crate::diag::Line, name: &str) -> crate::diag::Line {
+    let Some(text) = ast.sources.get(at.file_idx) else {
+        return at;
+    };
+    let Some(line) = text.1.lines().nth(at.line.wrapping_sub(1)) else {
+        return at;
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let from = line
+        .char_indices()
+        .nth(at.col.saturating_sub(1))
+        .map_or(0, |p| p.0);
+    let mut i = from;
+    while let Some(p) = line[i..].find(name) {
+        let s = i + p;
+        let e = s + name.len();
+        let before = line[..s].chars().next_back().is_some_and(word);
+        let after = line[e..].chars().next().is_some_and(word);
+        if !before && !after {
+            let col = line[..s].chars().count() + 1;
+            return crate::diag::Line { col, ..at };
+        }
+        i = e;
+    }
+    at
 }
 
 /// Moves each standard-library declaration of a name the program declares
@@ -390,25 +446,52 @@ pub fn split_layers(ast: &mut Ast) {
     }
 }
 
-/// Builds each namespace's table as `std` holds it: the standard library's
-/// declarations of that namespace alone (§11.1).
+/// Builds each namespace's table as `std` holds it (§11.1): the standard
+/// library's declarations of that namespace, then the program's in
+/// `std::` that namespace, before the library's unless both are functions.
 fn std_views(ast: &mut Ast, by_name: &HashMap<(String, String), Vec<(Decl, bool)>>) {
     for ((ns, name), decls) in by_name {
         for &(d, std) in decls {
-            if !std {
-                continue;
-            }
-            let t = ast.ns_mut(&std_key(ns));
-            match d {
-                Decl::Struct(s) => _ = t.struct_map.insert(name.clone(), s),
-                Decl::Enum(e) => _ = t.enum_map.insert(name.clone(), e),
-                Decl::Alias(a) => _ = t.alias_map.insert(name.clone(), a),
-                Decl::Cap(c) => _ = t.effect_map.insert(name.clone(), c),
-                Decl::Handler(h) => _ = t.handler_map.insert(name.clone(), h),
-                Decl::Global(g) => _ = t.global_map.insert(name.clone(), g),
-                Decl::Fn(f) => t.function_map.entry(name.clone()).or_default().push(f),
+            if std {
+                std_put(ast, &std_key(ns), name, d);
             }
         }
+    }
+    for ((ns, name), decls) in by_name {
+        let Some(inner) = std_inner(ns) else { continue };
+        let key = std_key(inner);
+        let mine: Vec<Decl> = decls.iter().filter(|d| !d.1).map(|d| d.0).collect();
+        let fns = |d: &Decl| matches!(d, Decl::Fn(_));
+        let theirs = ast.namespaces.get(&key).and_then(|t| t.kind_of(name));
+        if !mine.is_empty() && !(mine.iter().all(fns) && matches!(theirs, None | Some(NsKind::Fns)))
+        {
+            let t = ast.ns_mut(&key);
+            t.struct_map.remove(name);
+            t.enum_map.remove(name);
+            t.alias_map.remove(name);
+            t.effect_map.remove(name);
+            t.handler_map.remove(name);
+            t.global_map.remove(name);
+            t.function_map.remove(name);
+        }
+        for d in mine {
+            std_put(ast, &key, name, d);
+        }
+    }
+}
+
+/// Puts `d` in the table at `key` by `name`.
+fn std_put(ast: &mut Ast, key: &str, name: &str, d: Decl) {
+    let name = name.to_string();
+    let t = ast.ns_mut(key);
+    match d {
+        Decl::Struct(s) => _ = t.struct_map.insert(name, s),
+        Decl::Enum(e) => _ = t.enum_map.insert(name, e),
+        Decl::Alias(a) => _ = t.alias_map.insert(name, a),
+        Decl::Cap(c) => _ = t.effect_map.insert(name, c),
+        Decl::Handler(h) => _ = t.handler_map.insert(name, h),
+        Decl::Global(g) => _ = t.global_map.insert(name, g),
+        Decl::Fn(f) => t.function_map.entry(name).or_default().push(f),
     }
 }
 
