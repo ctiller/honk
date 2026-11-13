@@ -31,7 +31,6 @@ its entry, and its review checks the fix.
 * Effects §3.3: bounds-check elimination by §10.5's `b.len >= a.len`
   assertion contradicts keeping checks behind `sorry`, `fuzz`, or `--admit`.
 
-* Baselines: `honkc.txt` leaves cases `honki` passes outside `lag`.
 
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
