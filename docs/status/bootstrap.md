@@ -8,18 +8,22 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo test --workspace` pass, including the strict C99 gate.
 * **Bootstrap acceptance**: `target/release/honk0 test` and
-  `target/release/honk0 test --native` each verify 4,178 files, match 2,392
-  rejection tests, execute 1,405 programs, and run 20 tool cases. They have
-  42 and 43 known failures and no unlisted failures. Proof-only rejections are
+  `target/release/honk0 test --native` each verify 4,179 files, match 2,398
+  rejection tests, execute 1,413 programs, and run 22 tool cases. Each has
+  26 known failures and no unlisted failures. Proof-only rejections are
   skipped after earlier phases; ordinary runtime contracts still fail.
 * **Self-hosted acceptance**: the optimized stage-2 compiler's `test`
-  verifies 4,178 files, matches 2,651 rejection tests, executes 1,377
-  programs, and runs 32 tool cases. It reports 73 known failures and no
+  verifies 4,179 files, matches 2,655 rejection tests, executes 1,388
+  programs, and runs 34 tool cases. It reports 56 known failures and no
   unlisted failures; the baseline at that revision records the exact
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
+* **Reference interpreter**: `honki` builds with the stage-2 compiler only
+  under `--admit`: its demands' bare `ensures` (as at
+  `honki/demand/ast.honk:207`) are past the prover. Its `test` passes 1,184
+  cases with 2,653 known failures and no unlisted failures.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `c96326079029a8384907bd5415e40e77cc991cd219bf98c40e88e0b5d3860bab`).
+  (SHA-256 `4a7184d72c78965c273311f6003c396ee994499b4a6cf11f5829a87a2c413d70`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.
