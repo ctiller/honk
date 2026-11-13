@@ -25,23 +25,36 @@ fn ntext(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] { return src[a.
 // Whether node e lies within node s's span.
 fn within(a: hast::Ast&, e: i64, s: i64) -> bool { return s >= 0 && a.nodes[e].pos >= a.nodes[s].pos && a.nodes[e].end <= a.nodes[s].end; }
 
-// Whether the place named x (its text) may change in [lo, hi): assigned,
-// lent excl, shrunk or rebuilt by a method (a push only grows it), or its
-// name declared again there.
-fn changes(a: hast::Ast&, src: const u8[:], x: const u8[:], lo: i64, hi: i64) -> bool {
+// The text of the local a place is reached from, or "" for a value that
+// is no place.
+fn root_text(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] {
+    let p = place_root(a, e);
+    return if p >= 0 { ntext(a, src, p) } else { "" };
+}
+
+// Whether the local named r may change in [lo, hi), or a fact about it
+// may name something else there: anything reached from it assigned,
+// stepped (`++`, `--`), lent excl, or shrunk or rebuilt by a method (a
+// push only grows it); or the name declared again (a `let`, a `for`'s
+// binders, a match arm's, a block's parameters).
+fn changes(a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, hi: i64) -> bool {
+    if r.len == 0 { return true; }
     for k in 0..a.nodes.len {
         let n = a.nodes[k];
         if n.pos < lo || n.end > hi { continue; }
         match n.e {
-            Assign s => { for i in 0..s.lhs.n { let p = place_root(a, hast::at(a, s.lhs, i)); if p >= 0 && ntext(a, src, p) == x { return true; } } },
-            Excl x2 => { let p = place_root(a, x2.expr); if p >= 0 && ntext(a, src, p) == x { return true; } },
-            VarDecl v => { for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == x { return true; } } },
+            Assign s => { for i in 0..s.lhs.n { if root_text(a, src, hast::at(a, s.lhs, i)) == r { return true; } } },
+            IncDec x => { if root_text(a, src, x.lhs) == r { return true; } },
+            Excl x2 => { if root_text(a, src, x2.expr) == r { return true; } },
+            VarDecl v => { for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == r { return true; } } },
+            For f => { if name_text(a, src, f.name) == r || (f.idx >= 0 && name_text(a, src, f.idx) == r) { return true; } },
+            Match m => { for i in 0..m.arms.n { let arm = a.arms[hast::at(a, m.arms, i)]; if arm.binder >= 0 && name_text(a, src, arm.binder) == r { return true; } } },
+            FunVal fv => { for i in 0..fv.params.n { let pn = a.params[hast::at(a, fv.params, i)].name; if pn >= 0 && name_text(a, src, pn) == r { return true; } } },
             Call c => {
                 match a.nodes[c.callee].e {
                     Dot d => {
                         let m = name_text(a, src, d.name);
-                        let p = place_root(a, d.obj);
-                        if p >= 0 && ntext(a, src, p) == x && m != "push" && m != "append" && m != "len" { return true; }
+                        if root_text(a, src, d.obj) == r && m != "push" && m != "append" && m != "len" { return true; }
                     },
                     _ => {},
                 }
@@ -83,18 +96,20 @@ fn cond_facts(a: hast::Ast&, src: const u8[:], c: i64, i: const u8[:], x: const 
     return false, false;
 }
 
-// Whether the facts at index node ix (in function body body) show
-// i (text) >= 0 and i < x.len, x the array's text.
-fn facts_at(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, i: const u8[:], x: const u8[:]) -> bool, bool {
+// The facts at index node ix (in function body body) about index i (an
+// identifier's text) and the array x (its text, xr the local it is reached
+// from): whether they show i >= 0 and i < x.len, and whether a fact that
+// would bear on it may not hold there (honki then does not judge it).
+fn facts_at(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, i: const u8[:], x: const u8[:], xr: const u8[:]) -> bool, bool, bool {
     var lower = false;
     var upper = false;
+    var voided = false;
     for k in 0..a.nodes.len {
-        let n = a.nodes[k];
         if !within(a, k, body) { continue; }
-        match n.e {
+        match a.nodes[k].e {
             For f => {
                 if !within(a, ix, f.body) { continue; }
-                // Its index over 0..x.len, x.len, or x's elements.
+                // Its index over 0..o.len, o.len, or o's elements.
                 var over = -1;
                 var bound = -1;
                 match a.nodes[f.iter].e {
@@ -102,34 +117,39 @@ fn facts_at(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, i: const u8[:],
                     _ => { over = len_of(a, src, f.iter); bound = f.name; },
                 }
                 if over < 0 && f.idx >= 0 { over = f.iter; bound = f.idx; }
-                if over < 0 || bound < 0 || name_text(a, src, bound) != i || changes(a, src, i, a.nodes[f.body].pos, a.nodes[f.body].end) { continue; }
+                if over < 0 || bound < 0 || name_text(a, src, bound) != i { continue; }
+                let bn = a.nodes[f.body];
                 let ox = ntext(a, src, over);
-                if ox == x && !changes(a, src, x, a.nodes[f.body].pos, a.nodes[f.body].end) { lower = true; upper = true; }
-                else if !changes(a, src, ox, a.nodes[f.body].pos, a.nodes[f.body].end) {
-                    lower = true;
-                    if len_ge(a, src, body, ix, x, ox) { upper = true; }
+                if changes(a, src, i, bn.pos, bn.end) || changes(a, src, root_text(a, src, over), bn.pos, bn.end) { voided = true; continue; }
+                lower = true;
+                if ox == x { upper = true; }
+                else {
+                    let ge, v = len_ge(a, src, body, ix, x, xr, ox, root_text(a, src, over));
+                    if ge { upper = true; }
+                    if v { voided = true; }
                 }
             },
             If c => {
                 if !within(a, ix, c.then_b) { continue; }
                 let l, u = cond_facts(a, src, c.cond, i, x);
+                if !l && !u { continue; }
                 let th = a.nodes[c.then_b];
-                if (l || u) && !changes(a, src, i, th.pos, th.end) && !changes(a, src, x, th.pos, th.end) {
-                    if l { lower = true; }
-                    if u { upper = true; }
-                }
+                if changes(a, src, i, th.pos, th.end) || changes(a, src, xr, th.pos, th.end) { voided = true; continue; }
+                if l { lower = true; }
+                if u { upper = true; }
             },
             _ => {},
         }
     }
-    return lower, upper;
+    return lower, upper, voided;
 }
 
-// Whether an `assert x.len >= y.len` (or `y.len <= x.len`) before ix in a
-// block holding it shows x.len >= y.len there, neither changing in that
-// block.
-fn len_ge(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, x: const u8[:], y: const u8[:]) -> bool {
-    if x == y { return true; }
+// Whether an `assert x.len >= y.len` (or `y.len <= x.len`) shows it at ix:
+// a statement of a block holding ix, before it, neither array's local
+// changing in that block (xr, yr); and whether one would but for a change.
+fn len_ge(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, x: const u8[:], xr: const u8[:], y: const u8[:], yr: const u8[:]) -> bool, bool {
+    if x == y { return true, false; }
+    var voided = false;
     for k in 0..a.nodes.len {
         if !within(a, k, body) || a.nodes[k].end > a.nodes[ix].pos { continue; }
         match a.nodes[k].e {
@@ -144,19 +164,21 @@ fn len_ge(a: hast::Ast&, src: const u8[:], body: i64, ix: i64, x: const u8[:], y
                     _ => {},
                 }
                 if big < 0 || small < 0 || ntext(a, src, big) != x || ntext(a, src, small) != y { continue; }
-                // The block holding both, in which neither changes.
+                // It dominates ix only as a statement of a block holding
+                // both: the innermost block holding it holds ix.
                 var blk = -1;
                 for j in 0..a.nodes.len {
-                    match a.nodes[j].e { Block _ => { if within(a, k, j) && within(a, ix, j) && (blk < 0 || within(a, j, blk)) { blk = j; } }, _ => {} }
+                    match a.nodes[j].e { Block _ => { if within(a, k, j) && (blk < 0 || within(a, j, blk)) { blk = j; } }, _ => {} }
                 }
-                if blk < 0 { continue; }
+                if blk < 0 || !within(a, ix, blk) { continue; }
                 let bn = a.nodes[blk];
-                if !changes(a, src, x, bn.pos, bn.end) && !changes(a, src, y, bn.pos, bn.end) { return true; }
+                if changes(a, src, xr, bn.pos, bn.end) || changes(a, src, yr, bn.pos, bn.end) { voided = true; continue; }
+                return true, false;
             },
             _ => {},
         }
     }
-    return false;
+    return false, voided;
 }
 
 // Function f, verified(checkfree): each check its body leaves, each call
@@ -215,11 +237,14 @@ fn judge_index(g: Prog&, a: hast::Ast&, src: const u8[:], fname: const u8[:], bo
         Call _ => { format(why, f"{xs} is read out of an element, a field or a call result, whose value the analysis does not know; an index type (`u32 in a`) for what is stored there carries it (§3.11)"); },
         Ident _ => {
             let it = settle(g, g.nty[idx]);
-            let l0, u0 = facts_at(a, src, body, ix, xs, os);
+            let l0, u0, voided = facts_at(a, src, body, ix, xs, os, root_text(a, src, obj));
             var lower = l0;
             let upper = u0;
             if it >= 0 && g.types[it].k == TK.Int && !signed_ik(g.types[it].a) { lower = true; }
             if lower && upper { return; }
+            // A fact that would bear on it may not hold there: honki does
+            // not judge this check yet.
+            if voided { unsupported(g, a.nodes[ix].pos, "a bounds check whose facts may not hold where it is, in a verified(checkfree) function"); return; }
             if !upper { format(why, f"nothing shows {xs} < {os}.len"); }
             else { format(why, f"nothing shows {xs} >= 0"); }
         },
