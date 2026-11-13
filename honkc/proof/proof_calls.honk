@@ -126,6 +126,8 @@ fn exec_mutable_body_value(call_nid: i64, fn_id: i64, inline_body: i64, inline_p
     var has_mutable = core::len(captures) > 0;
     var aliases = false;
     var reference_targets = core::empty();
+    // Reference parameters bound to one storage place share one binding
+    // (`share_aliased_params`); any other overlap is not modelled.
     for i in 0..n {
         let p = call_binding(fn_id, inline_params, i);
         if mutable_param(p.ty) {
@@ -140,6 +142,7 @@ fn exec_mutable_body_value(call_nid: i64, fn_id: i64, inline_body: i64, inline_p
             let prior = call_binding(fn_id, inline_params, j);
             if !reference_param(prior.ty) || !(mutable_param(p.ty) || mutable_param(prior.ty)) { continue; }
             let other = core::at(snaps.targets, j);
+            if target >= 0 && target == other { continue; }
             if target < 0 || other < 0
                 || core::at(snaps.names, i) == core::at(snaps.names, j)
                 || resource_place::overlaps(target, other) {
@@ -148,6 +151,8 @@ fn exec_mutable_body_value(call_nid: i64, fn_id: i64, inline_body: i64, inline_p
         }
     }
     if !has_mutable { return lin_unknown(); }
+    let reps = alias_reps(fn_id, inline_params, callee_spec, snaps.targets, captures);
+    if core::len(reps) != n { aliases = true; }
     if Pr::st().call_depth >= 4 || aliases || !captures_can_unfold(captures, reference_targets)
         || (if fn_id >= 0 { !call_can_unfold(core::Core::functions()[fn_id]) } else { !inline_can_unfold(inline_params) })
         || !can_unfold_body(body) || body < 0 {
@@ -235,7 +240,9 @@ fn exec_mutable_body_value(call_nid: i64, fn_id: i64, inline_body: i64, inline_p
     // Named callees execute their own source bodies, not the caller's typed
     // expansion clone. Their declarations use the callee specialization map.
     if fn_id >= 0 { Pr::st().typed_expansion = false; }
+    share_aliased_params(fn_id, inline_params, reps, true);
     exec_stmt(body);
+    share_aliased_params(fn_id, inline_params, reps, false);
     let call_result = merge_call_returns(call_entry, return_mark);
     Pr::trim_return_paths(return_mark);
     Pr::st().call_result_lin = saved_result;
@@ -256,6 +263,8 @@ fn exec_mutable_body_value(call_nid: i64, fn_id: i64, inline_body: i64, inline_p
     for i in 0..n {
         let p = call_binding(fn_id, inline_params, i);
         if !mutable_param(p.ty) || core::at(actuals, i * 5) == 0 { continue; }
+        // An aliasing parameter's writes are its group representative's.
+        if core::at(reps, i) != i { continue; }
         // Parameters occupy the first n bindings introduced for the call.
         let v = saved_var(after, core::len(before.vars) / 7 + i);
         set_env_var_lin(core::at(actuals, i * 5), v.lin);
@@ -314,4 +323,72 @@ fn havoc_call(call_nid: i64, callee: i64, args: core::List) / { Pr, core::Core }
         _ => {},
     }
     for i in 0..core::len(args) { havoc_target(core::at(args, i)); }
+}
+
+// Each parameter's representative among the reference parameters bound to
+// the same storage place `targets` names: the group's first mutable
+// member, else its first; or `-2 - v` for a group bound to captured
+// binding `v` itself. Empty if a member that is not its representative
+// has no single parameter variable to alias.
+fn alias_reps(fn_id: i64, inline_params: core::List, callee_spec: i64, targets: core::List,
+    captures: core::List) -> core::List / { Pr, core::Core } {
+    let saved_spec = Pr::st().cur_spec;
+    Pr::st().cur_spec = callee_spec;
+    var group: i64[>..] = [];
+    for i in 0..core::len(targets) {
+        var g = i;
+        let t = core::at(targets, i);
+        if t >= 0 && reference_param(call_binding(fn_id, inline_params, i).ty) {
+            for j in 0..i {
+                if core::at(targets, j) == t && reference_param(call_binding(fn_id, inline_params, j).ty) { g = group[j]; break; }
+            }
+        }
+        group.push(g);
+    }
+    var reps: i64[>..] = [];
+    for i in 0..group.len { reps.push(-1); }
+    for i in 0..group.len {
+        let g = group[i];
+        if reps[g] < 0 { reps[g] = i; }
+        else if !mutable_param(call_binding(fn_id, inline_params, reps[g]).ty)
+            && mutable_param(call_binding(fn_id, inline_params, i).ty) { reps[g] = i; }
+    }
+    for i in 0..group.len {
+        let t = core::at(targets, i);
+        if t < 0 || !reference_param(call_binding(fn_id, inline_params, i).ty) { continue; }
+        for k in 0..core::len(captures) {
+            let owner = core::at(captures, k);
+            let v = if owner >= 0 { Pr::vars()[owner].vdef } else { -1 };
+            if v >= 0 && resource_place::id(v, 0) == t { reps[group[i]] = -2 - v; }
+        }
+    }
+    var valid = true;
+    let mark = core::Core::scratch().len;
+    for i in 0..group.len {
+        let r = reps[group[i]];
+        if r < -1 {
+            core::Core::scratch().push(r);
+            if call_binding(fn_id, inline_params, i).vdef < 0 { valid = false; }
+            continue;
+        }
+        core::Core::scratch().push(r);
+        if r != i && (call_binding(fn_id, inline_params, i).vdef < 0
+            || call_binding(fn_id, inline_params, r).vdef < 0) { valid = false; }
+    }
+    let out = core::close(mark);
+    Pr::st().cur_spec = saved_spec;
+    return if valid { out } else { core::empty() };
+}
+
+// Binds (or, with `on` false, unbinds) each aliasing parameter's places to
+// its representative's, so a write through either is read through both.
+fn share_aliased_params(fn_id: i64, inline_params: core::List, reps: core::List, on: bool) / { Pr, core::Core } {
+    for i in 0..core::len(reps) {
+        let r = core::at(reps, i);
+        if r == i { continue; }
+        let vdef = call_binding(fn_id, inline_params, i).vdef;
+        let shared = if r < -1 { -2 - r } else { call_binding(fn_id, inline_params, r).vdef };
+        Pr::vdef_aliases().insert(vdef, if on { shared } else { -1 });
+        Pr::st().aliased += if on { 1 } else { -1 };
+    }
 }
