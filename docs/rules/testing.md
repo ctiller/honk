@@ -15,7 +15,8 @@ the language to match it.
 
 Compiler code, internal APIs, and component checks are replaceable; acceptance behavior
 survives their rewrites. Retain useful checks or replace their evidence, moving
-behavioral regressions into the end-to-end corpus.
+behavioral regressions into the end-to-end corpus. Old unit tests are not an
+implementation contract.
 
 An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
@@ -67,8 +68,8 @@ no tool cases.
 A tool case tests the tool interface ([tools §7](../design/07-tools.md)): a
 `.honk` file under `tests/tools/` with `expect: "tool"`, whose `command` (a
 list of strings) is the command line after the tool's name, `{case}`
-standing for the case file's name and, in `stdout`, `stderr` and their
-`wrong_` keys, `{tool}` for the compiler's. The runner copies the case, and each of
+standing for the case file's name and, in `stdout`, `stderr` and `wrong_`
+keys, `{tool}` for the compiler's. The runner copies the case, and each of
 its `files` (repository paths) under its file name, into a fresh working
 directory, and runs the command there with the compiler under test,
 `HONK_STDLIB` naming the repository's `stdlib/`, `stdin` (empty when
@@ -106,10 +107,10 @@ from the language specification, never by blessing current compiler output.
 Every new success case has a meaningful negative oracle control (`wrong_stdout`,
 `wrong_stderr`, or `wrong_exit`) in its frontmatter. `stderr` and `wrong_stderr`
 are lists of lines: the first needs each non-empty line somewhere in stderr, and
-the second, which must have one, matches when each of its lines is in a
-stderr line not beginning with whitespace (tools §7.2).
-Capture the native or JIT run once: the correct expectation must match it
-and the wrong one must not.
+the second, which must have one, matches when each of its lines is in an
+unindented stderr line (tools §7.2).
+Capture the native or JIT run once; the correct expectation must match it,
+the wrong one not.
 
 Compilers print each warning the language defines on standard error as
 `<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
