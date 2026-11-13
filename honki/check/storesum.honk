@@ -15,6 +15,7 @@ import .roots;
 import .stmt;
 import .expr;
 import .array;
+import .linear;
 import syntax.token;
 
 // The parameter bits node k's text names in top function t: one of its
@@ -289,4 +290,113 @@ fn may_elem(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     }
     if is_place(g, a, e) { return via_element(g, a, e) || (t >= 0 && is_arr(g, settle(g, t))); }
     return true;
+}
+
+// The caller's local that the identifier at token tok names where a
+// nested function is called (one it captures), or -1.
+fn captured(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let k = lookup(g, a, src, tok);
+    return if k >= 0 && !g.scopes[k].is_ref && !g.scopes[k].fnv { k } else { -1 };
+}
+
+// Holder k may now hold views into what the expression spanning [lo, hi)
+// in nested function body nodes names: each captured array, or holder's
+// roots.
+fn store_from(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, t: i64, lo: i64, hi: i64) {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = a.nodes[g.tnodes[j]];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e {
+            Ident q => {
+                if q.name.parts != 1 || q.name.global { continue; }
+                let k2 = captured(g, a, src, q.name.tok);
+                if k2 < 0 || k2 == k { continue; }
+                let s2 = g.scopes[k2];
+                if is_arr(g, s2.ty) || g.types[s2.ty].k == TK.Array { add_store(g, k, Root { depth: s2.depth, name: s2.name }); }
+                else if holds_view(g, s2.ty) {
+                    add_store(g, k, Root { depth: s2.rdepth, name: s2.rname });
+                    add_store(g, k, Root { depth: s2.rdepth2, name: s2.rname2 });
+                    var x = s2.xr;
+                    while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// The captured holder the place at node p (in a nested body) is rooted
+// at, or -1.
+fn captured_root(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64) -> i64 {
+    let r = place_root(a, strip_lend(a, p));
+    if r < 0 { return -1; }
+    match a.nodes[r].e { Ident q => { if q.name.parts == 1 && !q.name.global { return captured(g, a, src, q.name.tok); } }, _ => {} }
+    return -1;
+}
+
+// A call e of nested function nf (§7.5): its stores into the locals it
+// captures are store records here, and its shrinks of them (or excl
+// lends) are shrinks at the call (§5.1: captured locals).
+fn apply_nested(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64) {
+    let fi = g.fns[nf];
+    if fi.decl < 0 { return; }
+    let lo = a.decls[fi.decl].pos;
+    let hi = a.decls[fi.decl].end;
+    let t = top_at(g, a, lo);
+    if t < 0 || t + 1 >= g.toff.len { return; }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e {
+            Assign s => {
+                if s.lhs.n != 1 || s.rhs.n != 1 { continue; }
+                let h = captured_root(g, a, src, hast::at(a, s.lhs, 0));
+                let r = hast::at(a, s.rhs, 0);
+                if h >= 0 && holds_view(g, g.scopes[h].ty) { store_from(g, a, src, h, t, a.nodes[r].pos, a.nodes[r].end); }
+            },
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        let h = captured_root(g, a, src, d.obj);
+                        if h < 0 { continue; }
+                        if m == "push" || m == "append" || (m == "resize" && c.args.n == 2) {
+                            if holds_view(g, g.scopes[h].ty) { for i in 0..c.args.n { let x = hast::at(a, c.args, i); store_from(g, a, src, h, t, a.nodes[x].pos, a.nodes[x].end); } }
+                        }
+                        if m == "pop" || m == "pop_n" || m == "clear" || (m == "resize" && c.args.n == 1) {
+                            let s = g.scopes[h];
+                            note_shrink_at(g, e, Root { depth: s.depth, name: s.name }, M_CALL);
+                            if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e { g.shrinks[g.shrinks.len - 1].callee = fi.name; }
+                        }
+                    },
+                    Ident q => {
+                        // A call with a summary: its stores land in what the
+                        // nested body passes it.
+                        let u = find_top_fn(g, a, src, q.name.tok);
+                        if u < 0 { continue; }
+                        for d in 0..g.sum_n[u] {
+                            let sm = g.seff[g.sum_off[u] + d] as! u64;
+                            if sm == 0 || d >= c.args.n { continue; }
+                            let h = captured_root(g, a, src, hast::at(a, c.args, d));
+                            if h < 0 || !holds_view(g, g.scopes[h].ty) { continue; }
+                            for s in 0..c.args.n { if s < 64 && (sm >> s) & 1 == 1 && s != d { let x = hast::at(a, c.args, s); store_from(g, a, src, h, t, a.nodes[x].pos, a.nodes[x].end); } }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// The top-level function with a summary that token tok names, or -1.
+fn find_top_fn(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let name = name_text(a, src, tok);
+    for u in 0..g.sum_off.len {
+        if g.sum_off[u] < 0 { continue; }
+        match a.decls[g.tops[u]].d { Fn x => { if x.f.name.tok >= 0 && name_text(a, src, leaf(x.f.name)) == name { return u; } }, _ => {} }
+    }
+    return -1;
 }
