@@ -36,7 +36,7 @@ its entry, and its review checks the fix.
   not mathematically as targets §5.1 says.
 
 * `honki/` cites labels (HQ2a–HQ10a, IQ2b, A1, A3, A5a, FQ1b, FQ2,
-  K2a, K6b) and dated rulings no document defines.
+  K2a, K6b, OR1, FI1) and dated rulings no document defines.
 * `honki/check/overload.honk` ranks every integer literal exact at i64, so
   `f(9223372036854775808)` beside `f(u64)` is rejected and a generic beats
   `f(u64)`; language §3.1 types the literal u64.
@@ -48,6 +48,12 @@ its entry, and its review checks the fix.
   them, and all three implementations reject `let N = B.len;` before them.
 * honki rejects `[Shape.Circle { r: 1 }, Shape.Dot]` (expects
   `Shape.Circle`) yet accepts the reverse order (language §8.2).
+* honki's `hex_float` rounds twice in the subnormal range
+  (`0x1.0000000000001p-1075` gives 0.0, C99 5e-324) and overflows its i64
+  exponent on `0x1p99999999999999999999` (Check::overflow; compilers: inf).
+* honki ranks an adaptable float (`let k = 0.5; a(k)`, `a(n * 0.5)`) at
+  f64, not as a literal (language §6.3): `a(f32)` beside `a(i64)` fails.
+* honki's package diagnostic names no owner (`error:  needs the package`).
 * `honki/driver/suite.honk` does not compare `stderr`, which testing.md's
   shared oracles include.
 

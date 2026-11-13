@@ -1,0 +1,314 @@
+// Loading a program (language §11.1): the root file, then each file an
+// import names, in the order they are reached, each read and parsed once.
+// The files' text lies one after another in Source.text, so an offset names
+// one byte of one file (locate()). `import os;` names no file: os is honki's
+// own (run/effects.honk).
+namespace honki;
+import os;
+import syntax.ast;
+import syntax.parser;
+import syntax.lexer;
+
+struct Span { first: i64, n: i64 }
+
+struct SrcFile {
+    path: Span,        // in Source.names
+    start: i64,        // its text, Source.text[start..end]
+    end: i64,
+    pkg: i64,          // its package, in Source.pkgs
+    via: i64,          // the offset of the import that first named it, -1 for the root
+}
+
+// A package (§11.1): the root file's (0), the standard library's (1), or
+// one the root declares by `import name from "source"`.
+struct Pkg {
+    name: Span,
+    dir: Span,         // its root directory: "" or ending in '/'
+    source: Span,      // a declared one's source as written
+    decl: i64,         // the offset of the root's import declaring it, else -1
+}
+
+root struct Source {
+    text: u8[>..] = [],
+    names: u8[>..] = [],
+    files: SrcFile[>..] = [],
+    pkgs: Pkg[>..] = [],
+}
+
+let PKG_ROOT: i64 = 0;
+let PKG_STD: i64 = 1;
+
+fn name_of(s: Source&, sp: Span) -> const u8[:] { return s.names[sp.first..sp.first + sp.n]; }
+
+fn keep(s: Source&, text: const u8[:]) -> Span {
+    let first = s.names.len;
+    s.names.append(text);
+    return Span { first: first, n: text.len };
+}
+
+fn path_of(s: Source&, f: i64) -> const u8[:] { return name_of(s, s.files[f].path); }
+
+// The file holding offset pos (an end of file is its own file's).
+fn file_at(s: Source&, pos: i64) -> i64 {
+    var k = 0;
+    for f in 0..s.files.len { if s.files[f].start <= pos { k = f; } }
+    return k;
+}
+
+// The file, line and column of offset pos.
+fn locate(s: Source&, pos: i64) -> i64, i64, i64 {
+    let f = file_at(s, pos);
+    let sf = s.files[f];
+    let line, col = hlex::line_col(s.text[sf.start..sf.end], pos - sf.start);
+    return f, line, col;
+}
+
+// Whether offset pos is in a standard library file.
+fn in_stdlib(s: Source&, pos: i64) -> bool { return s.files.len > 0 && s.files[file_at(s, pos)].pkg == PKG_STD; }
+
+// The directory part of path p with its '/', or "".
+fn dir_of(p: const u8[:]) -> const u8[:] {
+    var k = p.len;
+    while k > 0 && p[k - 1] != '/' { k--; }
+    return p[..k];
+}
+
+// p without its `.` parts and with each `x/..` removed (a leading `..`
+// kept), so two spellings of one file compare equal.
+fn clean(p: const u8[:], out: u8[>..]&) {
+    var firsts: i64[>..<] = [];
+    var ends: i64[>..<] = [];
+    var i = 0;
+    while i < p.len {
+        var j = i;
+        while j < p.len && p[j] != '/' { j++; }
+        let part = p[i..j];
+        if part == ".." && firsts.len > 0 && p[firsts[firsts.len - 1]..ends[ends.len - 1]] != ".." {
+            firsts.resize(firsts.len - 1);
+            ends.resize(ends.len - 1);
+        } else if part.len > 0 && part != "." {
+            firsts.push(i);
+            ends.push(j);
+        }
+        i = j + 1;
+    }
+    if p.len > 0 && p[0] == '/' { out.push('/'); }
+    for k in 0..firsts.len {
+        if k > 0 { out.push('/'); }
+        out.append(p[firsts[k]..ends[k]]);
+    }
+}
+
+// dir (empty or ending in '/') joined to rel, cleaned.
+fn join(dir: const u8[:], rel: const u8[:], out: u8[>..]&) {
+    var raw: u8[>..] = [];
+    raw.append(dir);
+    raw.append(rel);
+    clean(raw, out);
+}
+
+// A directory as Pkg.dir keeps it: cleaned, with one trailing '/' ("" for
+// the current one).
+fn as_dir(p: const u8[:], out: u8[>..]&) {
+    clean(p, out);
+    if out.len > 0 && out[out.len - 1] != '/' { out.push('/'); }
+}
+
+// An import's module path joined by sep (its tokens' text).
+fn module_path(a: hast::Ast&, src: const u8[:], path: hast::List, sep: u8, out: u8[>..]&) {
+    for k in 0..path.n {
+        if k > 0 { out.push(sep); }
+        out.append(hast::text(a, src, hast::at(a, path, k)));
+    }
+}
+
+// The loaded file of this path, or -1.
+fn find_file(s: Source&, path: const u8[:]) -> i64 {
+    for f in 0..s.files.len { if path_of(s, f) == path { return f; } }
+    return -1;
+}
+
+fn find_pkg(s: Source&, name: const u8[:]) -> i64 {
+    for k in 2..s.pkgs.len { if name_of(s, s.pkgs[k].name) == name { return k; } }
+    return -1;
+}
+
+// Reads file path into the source as package pkg's, named by the import at
+// via. The file's index, or -1 when it cannot be read.
+fn add_file(s: Source&, path: const u8[:], pkg: i64, via: i64) -> i64 / { Fs } {
+    let start = s.text.len;
+    match Fs::read_file(path) {
+        Ok v => { s.text.append(v.value); },
+        Err e => { return -1; },
+    }
+    s.files.push(SrcFile { path: keep(s, path), start: start, end: s.text.len, pkg: pkg, via: via });
+    return s.files.len - 1;
+}
+
+// A new Source with the root file read from path, and the standard library
+// at the directory stdlib; false when the root cannot be read.
+fn read_root(s: Source&, path: const u8[:], stdlib: const u8[:]) -> bool / { Fs } {
+    var root: u8[>..] = [];
+    clean(path, &root);
+    var rdir: u8[>..] = [];
+    as_dir(dir_of(root), &rdir);
+    var sdir: u8[>..] = [];
+    as_dir(stdlib, &sdir);
+    let none = Span { first: 0, n: 0 };
+    s.pkgs.push(Pkg { name: none, dir: keep(s, rdir), source: none, decl: -1 });
+    s.pkgs.push(Pkg { name: keep(s, "std"), dir: keep(s, sdir), source: none, decl: -1 });
+    return add_file(s, root, PKG_ROOT, -1) == 0;
+}
+
+// The outcome of resolving one import: its file (or -1 with the message in
+// msg), and the package it belongs to.
+struct Found { path: Span, pkg: i64, at: i64 }
+
+fn missing(at: i64) -> Found { return Found { path: Span { first: 0, n: 0 }, pkg: -1, at: at }; }
+
+fn is_path_source(t: const u8[:]) -> bool {
+    return t == "." || t == ".." || (t.len >= 2 && t[..2] == "./") || (t.len >= 3 && t[..3] == "../") || (t.len > 0 && t[0] == '/');
+}
+
+// `import name from "source"` in file f (§11.1): the root declares the
+// package, any other file asserts the root declares it from that source.
+fn sourced(a: hast::Ast&, s: Source&, f: i64, d: i64, im: hast::Decl, msg: u8[>..]&) -> Found / { Fs } {
+    let src = s.text[..];
+    let pos = a.decls[d].pos;
+    var name: u8[>..] = [];
+    var text: u8[>..] = [];
+    match im {
+        Import x => {
+            name.append(hast::text(a, src, x.package));
+            hlex::str_value(src, a.toks[x.source], &text);
+        },
+        _ => {},
+    }
+    if !is_path_source(text) {
+        var at = text.len - 1;
+        while at >= 0 && text[at] != '@' { at--; }
+        if at <= 0 { format(msg, f"the git source {text} needs a ref: host/owner/repo@tag, @branch or @commit"); return missing(pos); }
+        format(msg, f"git packages are not supported in offline bootstrap: {text}");
+        return missing(-2);
+    }
+    var dir: u8[>..] = [];
+    if text[0] == '/' { as_dir(text, &dir); }
+    else { var joined: u8[>..] = []; joined.append(dir_of(path_of(s, f))); joined.append(text); as_dir(joined, &dir); }
+    var k = find_pkg(s, name);
+    if f == 0 {
+        if k >= 0 { format(msg, f"the package {name} is declared twice"); return missing(pos); }
+        if !Fs::is_dir(dir) { format(msg, f"the package {name}'s source {text} is not a directory ({dir})"); return missing(pos); }
+        var entry: u8[>..] = [];
+        format(&entry, f"{dir}{name}.honk");
+        if !Fs::file_exists(entry) { format(msg, f"the package {name} at {dir} has no {name}.honk"); return missing(pos); }
+        s.pkgs.push(Pkg { name: keep(s, name), dir: keep(s, dir), source: keep(s, text), decl: pos });
+        k = s.pkgs.len - 1;
+    } else {
+        let owner = name_of(s, s.pkgs[s.files[f].pkg].name);
+        let root = path_of(s, 0);
+        if k < 0 {
+            format(msg, f"{owner} needs the package {name}: add\n    import {name} from \"{text}\";\nto {root} (packages are declared by the root file only)");
+            return missing(s.files[f].via);
+        }
+        if name_of(s, s.pkgs[k].dir) != dir {
+            let line, col = hlex::line_col(s.text[..s.files[0].end], s.pkgs[k].decl);
+            format(msg, f"{owner} needs the package {name} from {text}, which {root}:{line} declared from a different source, {name_of(s, s.pkgs[k].source)}");
+            return missing(s.pkgs[k].decl);
+        }
+    }
+    var entry: u8[>..] = [];
+    format(&entry, f"{name_of(s, s.pkgs[k].dir)}{name}.honk");
+    return Found { path: keep(s, entry), pkg: k, at: -1 };
+}
+
+// Any other import in file f: relative to its directory (`.a.b`), else a
+// file of its package, a declared package's module, or the standard
+// library's (§11.1).
+fn plain(a: hast::Ast&, s: Source&, f: i64, d: i64, path: hast::List, relative: bool, msg: u8[>..]&) -> Found / { Fs } {
+    let src = s.text[..];
+    let pos = a.decls[d].pos;
+    var rel: u8[>..] = [];
+    module_path(a, src, path, '/', &rel);
+    rel.append(".honk");
+    let pkg = s.files[f].pkg;
+    if relative {
+        var p: u8[>..] = [];
+        join(dir_of(path_of(s, f)), rel, &p);
+        return Found { path: keep(s, p), pkg: pkg, at: -1 };
+    }
+    var local: u8[>..] = [];
+    join(name_of(s, s.pkgs[pkg].dir), rel, &local);
+    let first = hast::text(a, src, hast::at(a, path, 0));
+    let k = find_pkg(s, first);
+    if k >= 0 && k != pkg {
+        var dotted: u8[>..] = [];
+        module_path(a, src, path, '.', &dotted);
+        if Fs::file_exists(local) {
+            format(msg, f"{dotted} is both a file of this package ({local}) and the declared package {first}'s module");
+            return missing(pos);
+        }
+        var p: u8[>..] = [];
+        join(name_of(s, s.pkgs[k].dir), if path.n == 1 { rel[..] } else { rel[first.len + 1..] }, &p);
+        return Found { path: keep(s, p), pkg: k, at: -1 };
+    }
+    if Fs::file_exists(local) { return Found { path: keep(s, local), pkg: pkg, at: -1 }; }
+    var lib: u8[>..] = [];
+    join(name_of(s, s.pkgs[PKG_STD].dir), rel, &lib);
+    if Fs::file_exists(lib) { return Found { path: keep(s, lib), pkg: PKG_STD, at: -1 }; }
+    var dotted: u8[>..] = [];
+    module_path(a, src, path, '.', &dotted);
+    format(msg, f"cannot find the module {dotted}, looked for\n    {local}\n    {lib}");
+    return missing(pos);
+}
+
+// Parses the file just read, the last in s.text (the lexer reads to the
+// end), as module f; false with the diagnostic in msg if it does not parse.
+fn parse_last(a: hast::Ast&, s: Source&, msg: u8[>..]&) -> bool {
+    if hparse::parse_file(a, s.text, s.files[s.files.len - 1].start) >= 0 { return true; }
+    let d = a.diags[0];
+    msg.append(a.bytes[d.msg.first..d.msg.first + d.msg.n]);
+    return false;
+}
+
+// Parses every file of s, starting from the root, reading each file its
+// imports name. A failure's verdict and message; ACCEPTED when all parse.
+fn load_files(a: hast::Ast&, s: Source&, msg: u8[>..]&) -> Verdict / { Fs } {
+    if !parse_last(a, s, msg) { return Verdict { k: REJECTED, pos: a.diags[0].pos }; }
+    var f = 0;
+    while f < s.files.len {
+        let m = a.modules[f];
+        for k in 0..m.decls.n {
+            let d = hast::at(a, m.decls, k);
+            let im = a.decls[d].d;
+            var found = missing(-1);
+            var is_os = false;
+            match im {
+                Import x => {
+                    if x.lit >= 0 || x.alias >= 0 || x.subs.n > 0 || x.dreq >= 0 {
+                        msg.append("an import with a string path, an alias, a member list or a discharge");
+                        return Verdict { k: UNDEFINED, pos: a.decls[d].pos };
+                    }
+                    is_os = x.path.n == 1 && !x.relative && x.source < 0 && hast::text(a, s.text, hast::at(a, x.path, 0)) == "os";
+                    if !is_os {
+                        found = if x.source >= 0 { sourced(a, s, f, d, im, msg) } else { plain(a, s, f, d, x.path, x.relative, msg) };
+                    }
+                },
+                _ => { continue; },
+            }
+            if is_os { continue; }
+            if found.pkg < 0 {
+                if found.at == -2 { return Verdict { k: UNDEFINED, pos: a.decls[d].pos }; }
+                return Verdict { k: REJECTED, pos: found.at };
+            }
+            let path = name_of(s, found.path);
+            if find_file(s, path) >= 0 { continue; }
+            if add_file(s, path, found.pkg, a.decls[d].pos) < 0 {
+                format(msg, f"cannot open file: {path}");
+                return Verdict { k: REJECTED, pos: a.decls[d].pos };
+            }
+            if !parse_last(a, s, msg) { return Verdict { k: REJECTED, pos: a.diags[0].pos }; }
+        }
+        f++;
+    }
+    return Verdict { k: ACCEPTED, pos: -1 };
+}
