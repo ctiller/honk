@@ -4,9 +4,9 @@
 // fixed extent, or is known >= 0 (an unsigned type, or a fact) and
 // < a.len (a fact), the facts being: a `for` over `0..a.len`, `a.len` or
 // a's elements binds its index so; an enclosing `if` whose condition's
-// conjuncts say so, while neither changes in its branch; and an `assert
-// b.len >= a.len` before it in its block, while neither changes there,
-// carries what holds against a.len to b. What it calls must be checkfree
+// conjuncts say so; and an `assert b.len >= a.len` before it in its
+// block carries what holds against a.len to b; each while neither changes
+// between the fact and its use (changes, below). What it calls must be checkfree
 // too. What honki does not judge yet (a slice's bounds, a block or
 // capability call, an index type) leaves the function undefined.
 namespace hchk;
@@ -32,31 +32,157 @@ fn root_text(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] {
     return if p >= 0 { ntext(a, src, p) } else { "" };
 }
 
-// Whether the local named r may change in [lo, hi), or a fact about it
-// may name something else there: anything reached from it assigned,
-// stepped (`++`, `--`), lent excl, or shrunk or rebuilt by a method (a
-// push only grows it); or the name declared again (a `let`, a `for`'s
-// binders, a match arm's, a block's parameters).
-fn changes(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, hi: i64) -> bool {
-    if r.len == 0 { return true; }
-    for k in 0..a.nodes.len {
-        let n = a.nodes[k];
-        if n.pos < lo || n.end > hi { continue; }
+// Whether node c, a change within a fact's scope [lo, hi), can happen
+// between the fact and its use at ix: before ix, or anywhere in a loop
+// within the scope that evaluates ix again, a `while`'s condition holding
+// ix included (ix -1: anywhere in the scope).
+fn before_use(a: hast::Ast&, c: i64, lo: i64, hi: i64, ix: i64) -> bool {
+    if a.nodes[c].pos < lo || a.nodes[c].end > hi { return false; }
+    if ix < 0 || a.nodes[c].end <= a.nodes[ix].pos { return true; }
+    for l in 0..a.nodes.len {
+        let n = a.nodes[l];
+        if n.pos < lo || n.end > hi || !within(a, c, l) { continue; }
         match n.e {
-            Assign s => { for i in 0..s.lhs.n { if root_text(a, src, hast::at(a, s.lhs, i)) == r { return true; } } },
-            IncDec x => { if root_text(a, src, x.lhs) == r { return true; } },
-            Excl x2 => { if root_text(a, src, x2.expr) == r { return true; } },
-            VarDecl v => {
-                for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == r { return true; } }
-                // A reference bound to it (`let p = &r`, `let p .= r`): a
-                // change through it is one to r, which honki does not follow.
-                if v.inits.n > 0 {
-                    var x = hast::at(a, v.inits, 0);
-                    var refb = v.rebind;
-                    match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; refb = true; } }, _ => {} }
-                    if refb && root_text(a, src, x) == r { return true; }
+            For f => { if within(a, ix, f.body) { return true; } },
+            While w => { if within(a, ix, w.cond) || within(a, ix, w.body) { return true; } },
+            Loop l2 => { if within(a, ix, l2.body) { return true; } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether name x is one of ws's (pairs of source offsets).
+fn named_in(src: const u8[:], ws: i64[>..]&, x: const u8[:]) -> bool {
+    if x.len == 0 { return false; }
+    for i in 0..ws.len / 2 { if src[ws[2 * i]..ws[2 * i + 1]] == x { return true; } }
+    return false;
+}
+
+// Whether value e can carry a reference to what one of ws's names
+// reaches: a `&y` within it (`&` of a reference is the reference it
+// holds, §3.8), a reference field of a struct literal given such a place,
+// or, `bound`, e itself such a place.
+fn carries(g: Prog&, a: hast::Ast&, src: const u8[:], ws: i64[>..]&, e: i64, bound: bool) -> bool {
+    if bound && named_in(src, ws, root_text(a, src, e)) { return true; }
+    for k in 0..a.nodes.len {
+        if !within(a, k, e) { continue; }
+        match a.nodes[k].e {
+            Unary u => { if u.op == htok::Kind.BitAnd && named_in(src, ws, root_text(a, src, u.expr)) { return true; } },
+            StructLit sl => {
+                let t = g.nty[k];
+                if t < 0 || g.types[t].k != TK.Struct { continue; }
+                let si = g.structs[g.types[t].a];
+                for i in 0..sl.inits.n {
+                    let fi = a.inits[hast::at(a, sl.inits, i)];
+                    if fi.val < 0 || fi.name < 0 || !named_in(src, ws, root_text(a, src, fi.val)) { continue; }
+                    for j in 0..si.n { if same_name(a, src, g.flds[si.first + j].name, fi.name) && g.types[g.flds[si.first + j].ty].k == TK.Ref { return true; } }
                 }
             },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Adds the root of place e to ws; whether it was new.
+fn add_writer(a: hast::Ast&, ws: i64[>..]&, src: const u8[:], e: i64) -> bool {
+    let p = place_root(a, e);
+    if p < 0 || named_in(src, ws, ntext(a, src, p)) { return false; }
+    ws.push(a.nodes[p].pos);
+    ws.push(a.nodes[p].end);
+    return true;
+}
+
+// The names that can write what the local named r holds, as pairs of
+// source offsets: r itself; anything the function binds or assigns a
+// reference reaching one of them (`&y` within its value, `.= y`, a
+// declared reference type bound to y), so a struct holding such a
+// reference too; and, r a reference parameter, every writable reference
+// parameter, which the caller may have given the same place.
+fn writers(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:]) -> i64[>..] {
+    var ws: i64[>..] = [];
+    let body = g.cf_body;
+    for k in 0..a.nodes.len {
+        if body < 0 || !within(a, k, body) { continue; }
+        match a.nodes[k].e { Ident _ => { if ntext(a, src, k) == r && ws.len == 0 { ws.push(a.nodes[k].pos); ws.push(a.nodes[k].end); } }, _ => {} }
+    }
+    if ws.len == 0 { return ws; }
+    if g.cf_fn >= 0 {
+        let fi = g.fns[g.cf_fn];
+        var r_ref = false;
+        for i in 0..fi.n {
+            let p = g.pinfo[fi.first + i];
+            if p.name >= 0 && name_text(a, src, p.name) == r && g.types[p.ty].k == TK.Ref { r_ref = true; }
+        }
+        for i in 0..fi.n {
+            let p = g.pinfo[fi.first + i];
+            let pt = g.types[p.ty];
+            if r_ref && p.name >= 0 && pt.k == TK.Ref && pt.b != 1 { ws.push(a.toks[p.name].pos); ws.push(a.toks[p.name].end); }
+        }
+    }
+    var grew = true;
+    while grew {
+        grew = false;
+        for k in 0..a.nodes.len {
+            if !within(a, k, body) { continue; }
+            match a.nodes[k].e {
+                VarDecl v => {
+                    if v.inits.n != v.names.n { continue; }
+                    var typed = false;
+                    if v.ty >= 0 { match a.types[v.ty].t { Ref _ => { typed = true; }, _ => {} } }
+                    for i in 0..v.names.n {
+                        let nm = name_text(a, src, hast::at(a, v.names, i));
+                        if !named_in(src, ws, nm) && carries(g, a, src, ws, hast::at(a, v.inits, i), v.rebind || typed) {
+                            let t = a.toks[hast::at(a, v.names, i)];
+                            ws.push(t.pos);
+                            ws.push(t.end);
+                            grew = true;
+                        }
+                    }
+                },
+                Assign s => {
+                    for i in 0..s.rhs.n {
+                        if !carries(g, a, src, ws, hast::at(a, s.rhs, i), s.op == htok::Kind.DotAssign) { continue; }
+                        for j in 0..s.lhs.n { if add_writer(a, ws, src, hast::at(a, s.lhs, j)) { grew = true; } }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return ws;
+}
+
+// Whether the local named r may change between a fact about it, in scope
+// [lo, hi), and its use at ix (before_use), or the fact may name something
+// else there: anything reached from r, or from a reference that can write
+// it (writers), assigned, stepped (`++`, `--`), lent excl, given for a
+// writable reference parameter, or shrunk or rebuilt by a method (a push
+// only grows it); or r declared again (a `let`, a `for`'s binders, a
+// match arm's, a block's parameters). A const reference to it changes
+// nothing.
+fn changes(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, hi: i64, ix: i64) -> bool {
+    if r.len == 0 { return true; }
+    let ws = writers(g, a, src, r);
+    for k in 0..a.nodes.len {
+        // A binder holding the use binds r anew there too.
+        let encl = ix >= 0 && within(a, ix, k) && a.nodes[k].pos >= lo && a.nodes[k].end <= hi;
+        if !before_use(a, k, lo, hi, ix) {
+            if !encl { continue; }
+            match a.nodes[k].e {
+                For f => { if name_text(a, src, f.name) == r || (f.idx >= 0 && name_text(a, src, f.idx) == r) { return true; } },
+                Match m => { for i in 0..m.arms.n { let arm = a.arms[hast::at(a, m.arms, i)]; if arm.binder >= 0 && name_text(a, src, arm.binder) == r { return true; } } },
+                FunVal fv => { for i in 0..fv.params.n { let pn = a.params[hast::at(a, fv.params, i)].name; if pn >= 0 && name_text(a, src, pn) == r { return true; } } },
+                _ => {},
+            }
+            continue;
+        }
+        match a.nodes[k].e {
+            Assign s => { for i in 0..s.lhs.n { if named_in(src, ws, root_text(a, src, hast::at(a, s.lhs, i))) { return true; } } },
+            IncDec x => { if named_in(src, ws, root_text(a, src, x.lhs)) { return true; } },
+            Excl x2 => { if named_in(src, ws, root_text(a, src, x2.expr)) { return true; } },
+            VarDecl v => { for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == r { return true; } } },
             For f => { if name_text(a, src, f.name) == r || (f.idx >= 0 && name_text(a, src, f.idx) == r) { return true; } },
             Match m => { for i in 0..m.arms.n { let arm = a.arms[hast::at(a, m.arms, i)]; if arm.binder >= 0 && name_text(a, src, arm.binder) == r { return true; } } },
             FunVal fv => { for i in 0..fv.params.n { let pn = a.params[hast::at(a, fv.params, i)].name; if pn >= 0 && name_text(a, src, pn) == r { return true; } } },
@@ -64,7 +190,7 @@ fn changes(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, h
                 match a.nodes[c.callee].e {
                     Dot d => {
                         let m = name_text(a, src, d.name);
-                        if root_text(a, src, d.obj) == r && m != "push" && m != "append" && m != "len" { return true; }
+                        if named_in(src, ws, root_text(a, src, d.obj)) && m != "push" && m != "append" && m != "len" { return true; }
                     },
                     _ => {},
                 }
@@ -78,7 +204,7 @@ fn changes(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, h
                         // (`&j` written out names j as `j` does.)
                         var x = hast::at(a, c.args, i);
                         match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
-                        if pt.k == TK.Ref && pt.b != 1 && root_text(a, src, x) == r { return true; }
+                        if pt.k == TK.Ref && pt.b != 1 && named_in(src, ws, root_text(a, src, x)) { return true; }
                     }
                 }
             },
@@ -143,7 +269,7 @@ fn facts_at(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, ix: i64, i: co
                 if over < 0 || bound < 0 || name_text(a, src, bound) != i { continue; }
                 let bn = a.nodes[f.body];
                 let ox = ntext(a, src, over);
-                if changes(g, a, src, i, bn.pos, bn.end) || changes(g, a, src, root_text(a, src, over), bn.pos, bn.end) { voided = true; continue; }
+                if changes(g, a, src, i, bn.pos, bn.end, ix) || changes(g, a, src, root_text(a, src, over), bn.pos, bn.end, -1) { voided = true; continue; }
                 lower = true;
                 if ox == x { upper = true; }
                 else {
@@ -157,7 +283,7 @@ fn facts_at(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, ix: i64, i: co
                 let l, u = cond_facts(a, src, c.cond, i, x);
                 if !l && !u { continue; }
                 let th = a.nodes[c.then_b];
-                if changes(g, a, src, i, th.pos, th.end) || changes(g, a, src, xr, th.pos, th.end) { voided = true; continue; }
+                if changes(g, a, src, i, th.pos, th.end, ix) || changes(g, a, src, xr, th.pos, th.end, ix) { voided = true; continue; }
                 if l { lower = true; }
                 if u { upper = true; }
             },
@@ -195,7 +321,7 @@ fn len_ge(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, ix: i64, x: cons
                 }
                 if blk < 0 || !within(a, ix, blk) { continue; }
                 let bn = a.nodes[blk];
-                if changes(g, a, src, xr, bn.pos, bn.end) || changes(g, a, src, yr, bn.pos, bn.end) { voided = true; continue; }
+                if changes(g, a, src, xr, a.nodes[k].pos, bn.end, ix) || changes(g, a, src, yr, a.nodes[k].pos, bn.end, ix) { voided = true; continue; }
                 return true, false;
             },
             _ => {},
@@ -209,6 +335,8 @@ fn len_ge(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, ix: i64, x: cons
 // undefined.
 fn judge_checkfree_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, body: i64) {
     let fname = name_text(a, src, g.fns[f].name);
+    g.cf_fn = f;
+    g.cf_body = body;
     for k in 0..a.nodes.len {
         if failed(g) { return; }
         if !within(a, k, body) { continue; }
