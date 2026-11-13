@@ -53,7 +53,10 @@ fn span_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, amark: i
     return mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark);
 }
 
-fn add_effect(g: Prog&, t: i64, dmask: u64, smask: u64) -> bool {
+// Top function t may store views from the parameters in smask into what
+// those in dmask refer to, first at node at storing the parameter named
+// tok (where both are known; else -1).
+fn add_effect(g: Prog&, t: i64, dmask: u64, smask: u64, at: i64, tok: i64) -> bool {
     let off = g.sum_off[t];
     if off < 0 || smask == 0 { return false; }
     var changed = false;
@@ -61,9 +64,19 @@ fn add_effect(g: Prog&, t: i64, dmask: u64, smask: u64) -> bool {
         if (dmask >> d) & 1 == 1 {
             let old = g.seff[off + d] as! u64;
             if old | smask != old { g.seff[off + d] = (old | smask) as! i64; changed = true; }
+            if g.sat[2 * (off + d)] < 0 && at >= 0 { g.sat[2 * (off + d)] = at; g.sat[2 * (off + d) + 1] = tok; }
         }
     }
     return changed;
+}
+
+// The name of the lowest parameter of top function t in mask m, or -1.
+fn param_tok(g: Prog&, a: hast::Ast&, t: i64, m: u64) -> i64 {
+    match a.decls[g.tops[t]].d {
+        Fn x => { for i in 0..x.f.params.n { if i < 64 && (m >> i) & 1 == 1 { return a.params[hast::at(a, x.f.params, i)].name; } } },
+        _ => {},
+    }
+    return -1;
 }
 
 // The callee name a call node names, or -1.
@@ -86,7 +99,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     let n = if x.f.params.n > 64 { 64 } else { x.f.params.n };
                     g.sum_n[t] = n;
                     g.sum_off[t] = g.seff.len;
-                    for i in 0..n { g.seff.push(0); }
+                    for i in 0..n { g.seff.push(0); g.sat.push(-1); g.sat.push(-1); }
                 }
             },
             _ => {},
@@ -134,7 +147,11 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     let r = place_root(a, hast::at(a, s.lhs, 0));
                     if r < 0 { continue; }
                     match a.nodes[r].e {
-                        Ident q => { add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), span_mask(g, a, src, t, hast::at(a, s.rhs, 0), amark)); },
+                        Ident q => {
+                            let v = hast::at(a, s.rhs, 0);
+                            let sm = span_mask(g, a, src, t, v, amark);
+                            add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), sm, v, param_tok(g, a, t, sm));
+                        },
                         _ => {},
                     }
                 },
@@ -149,7 +166,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                                         Ident q => {
                                             var sm: u64 = 0;
                                             for i in 0..c.args.n { sm = sm | span_mask(g, a, src, t, hast::at(a, c.args, i), amark); }
-                                            add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), sm);
+                                            add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), sm, if c.args.n > 0 { hast::at(a, c.args, 0) } else { -1 }, param_tok(g, a, t, sm));
                                         },
                                         _ => {},
                                     }
@@ -197,7 +214,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     if dm == 0 { continue; }
                     var srcm: u64 = 0;
                     for s in 0..args.n { if s < 64 && (sm >> s) & 1 == 1 { srcm = srcm | span_mask(g, a, src, t, hast::at(a, args, s), amark); } }
-                    if add_effect(g, t, dm, srcm) { changed = true; }
+                    if add_effect(g, t, dm, srcm, g.sat[2 * (g.sum_off[u] + d)], g.sat[2 * (g.sum_off[u] + d) + 1]) { changed = true; }
                 }
             }
         }
@@ -208,7 +225,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
 // A call of user function f (its receiver recv, or -1): each argument a
 // parameter of f may store views into takes the roots of what f may store
 // there, a store record of the holder it names (§5.1).
-fn apply_summary(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List) {
+fn apply_summary(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List) {
     let fi = g.fns[f];
     if fi.outer >= 0 || fi.blk >= 0 || fi.decl < 0 { return; }
     let t = top_at(g, a, a.decls[fi.decl].pos);
@@ -223,6 +240,7 @@ fn apply_summary(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List) {
         if !into { continue; }
         let dx = arg_at(a, recv, args, d);
         if dx < 0 { continue; }
+        outlives_store(g, a, src, f, recv, args, d, sm, dx);
         let hr = place_root(a, strip_lend(a, dx));
         if hr < 0 { continue; }
         let k = scope_of(g, hr);
@@ -250,6 +268,42 @@ fn apply_summary(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List) {
             var x = h.xr;
             while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
         }
+    }
+}
+
+// What f's summary stores into its parameter d (given dx), from the
+// parameters in mask sm, must outlive what dx refers to (§9.1): a view
+// held by value, or the storage a reference argument names.
+fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
+    if failed(g) { return; }
+    let fi = g.fns[f];
+    let dest = owner(g, a, strip_lend(a, dx));
+    if dest.name == -2 && dest.depth < 0 { return; }
+    for s in 0..fi.n {
+        if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
+        let sx = arg_at(a, recv, args, s);
+        if sx < 0 { continue; }
+        let pt = g.pinfo[fi.first + s].ty;
+        let st = g.types[pt];
+        var r = static_root();
+        if st.k == TK.Ref && !holds_view(g, st.a) { let px = strip_lend(a, sx); if is_place(g, a, px) { r = owner(g, a, px); } }
+        else if st.k != TK.Ref && holds_view(g, pt) { r = root(g, a, sx); }
+        else { continue; }
+        if r.depth <= dest.depth || r.name < 0 { continue; }
+        // Reported where the store is, naming what it stores there, as a
+        // body checked for this call would (else at the argument).
+        let t = top_at(g, a, a.decls[fi.decl].pos);
+        let at = if t >= 0 && g.sum_off[t] >= 0 { g.sat[2 * (g.sum_off[t] + d)] } else { -1 };
+        let tok = if at >= 0 { g.sat[2 * (g.sum_off[t] + d) + 1] } else { -1 };
+        var m: u8[>..] = [];
+        if at >= 0 && tok >= 0 {
+            format(m, f"storing a reference rooted at {name_text(a, src, tok)}, which does not outlive the destination (§9.2): {name_text(a, src, fi.name)} is called with one rooted at {stored_name(a, src, r)}");
+            error(g, a.nodes[at].pos, m);
+            return;
+        }
+        format(m, f"storing a reference rooted at {stored_name(a, src, r)}, which does not outlive the destination: {name_text(a, src, fi.name)} may store it there");
+        error(g, a.nodes[sx].pos, m);
+        return;
     }
 }
 
