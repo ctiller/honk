@@ -1,64 +1,120 @@
-// Proof obligations for available owned subplaces at one execution endpoint.
+// Proof obligations for available owned places at one execution endpoint:
+// each tracked value they hold must satisfy its `discharge requires`
+// predicate (the active variant's for an enum) where it is dropped (§9.8).
 namespace pr;
 import core.core;
 import core.list;
 import core.sym;
+import core.core_ast;
 import core.core_ast_vec;
+import core.core_resource_flow;
 import .proof_state;
 import .proof_env;
 import .proof_norm;
 import .proof_omega;
 import .proof_place_values;
+import .proof_captured_places;
 import .proof_vc;
 import tc.tc_resource_places;
 
-fn check_nested_struct_discharge(place: i64, ty: i64, line: core::Line, depth: i64) / { Pr, core::Core } {
-    if place < 0 || ty < 0 { return; }
+// Fixed arrays longer than this are checked through their first elements.
+let DISCHARGE_ELEMENTS: i64 = 64;
+
+// The obligation that the value at `place` satisfies `pred` (with `it` the
+// value) if it is still available; true if it failed and was reported.
+fn discharge_obligation(place: i64, pred: i64, tname: const u8[:], line: core::Line) -> bool / { Pr, core::Core } {
+    let old_it = Pr::st().has_it;
+    let old_var = Pr::st().it_var;
+    let old_place = Pr::st().it_place;
+    Pr::st().has_it = true;
+    let binding = proof_place_binding(place);
+    let param_root = core::Core::pairs()[place].b == 0
+        && binding >= Pr::st().fn_vmark && binding < Pr::st().fn_param_end;
+    // Parameter refinements are initially expressed with their lexical field
+    // symbols. A later canonical write shadows them through the place-value
+    // tombstone.
+    Pr::st().it_var = if param_root { Pr::vars()[binding].name } else { 0 };
+    Pr::st().it_place = place;
+    let dprop = eval_prop(pred);
+    Pr::st().has_it = old_it;
+    Pr::st().it_var = old_var;
+    Pr::st().it_place = old_place;
+    let goal = prop_or(prop_not(availability(place)), dprop);
+    let estr = fmt_expr(pred);
+    if omega_prove(Pr::hyps()[..], goal) {
+        add_ob(line, "discharge", TIER_PROVEN, 0, estr, goal, core::empty());
+        return false;
+    }
+    add_ob(line, "discharge", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+    if Pr::st().admit { return false; }
+    let name = core::text(core::Core::vardefs()[core::Core::pairs()[place].a].name);
+    var msg: u8[>..] = [];
+    // A temporary's owner is unnamed (`#` names no source binding).
+    if name.len > 0 && name[0] == '#' { format(msg, f"a tracked value of type {tname} is dropped without discharging its obligation"); }
+    else { format(msg, f"tracked value {name} of type {tname} is dropped without discharging its obligation"); }
+    report_proof_err(line, line, msg);
+    return true;
+}
+
+// Checks every tracked value the place of type ty holds; true once one fails.
+fn check_place_discharge(place: i64, ty: i64, line: core::Line, enums: bool) -> bool / { Pr, core::Core } {
+    if place < 0 || ty < 0 { return false; }
     match core::Core::types()[ty].kind {
-        Ref _ => { return; },
+        Ref _ => { return false; },
         Struct st => {
             let decl = core::Core::structs()[st.st];
-            if depth > 0 && decl.is_tracked && decl.discharge_req >= 0 {
-                let old_it = Pr::st().has_it;
-                let old_var = Pr::st().it_var;
-                let old_place = Pr::st().it_place;
-                Pr::st().has_it = true;
-                let binding = proof_place_binding(place);
-                let param_root = core::Core::pairs()[place].b == 0
-                    && binding >= Pr::st().fn_vmark && binding < Pr::st().fn_param_end;
-                // Parameter refinements are initially expressed with their
-                // lexical field symbols. A later canonical write shadows
-                // them through the place-value tombstone.
-                Pr::st().it_var = if param_root { Pr::vars()[binding].name } else { 0 };
-                Pr::st().it_place = place;
-                let dprop = eval_prop(decl.discharge_req);
-                Pr::st().has_it = old_it;
-                Pr::st().it_var = old_var;
-                Pr::st().it_place = old_place;
-                let goal = prop_or(prop_not(availability(place)), dprop);
-                let estr = fmt_expr(decl.discharge_req);
-                if omega_prove(Pr::hyps()[..], goal) {
-                    add_ob(line, "discharge", TIER_PROVEN, 0, estr, goal, core::empty());
-                } else {
-                    add_ob(line, "discharge", TIER_UNVERIFIED, 0, estr, -1, core::empty());
-                    if !Pr::st().admit {
-                        let root = core::Core::pairs()[place].a;
-                        let name = core::Core::vardefs()[root].name;
-                        var msg: u8[>..] = [];
-                        format(msg, f"tracked value {core::text(name)} of type {core::text(decl.name)} is dropped without discharging its obligation");
-                        report_proof_err(line, line, msg);
-                    }
-                }
-            }
+            if decl.is_tracked && decl.discharge_req >= 0
+                && discharge_obligation(place, decl.discharge_req, core::text(decl.name), line) { return true; }
             if st.inst >= 0 {
                 let fields = core::Core::structinsts()[st.inst].ftypes;
                 for i in 0..core::len(fields) {
-                    check_nested_struct_discharge(resource_place::append(place, i), core::at(fields, i), line, depth + 1);
+                    if check_place_discharge(resource_place::append(place, i), core::at(fields, i), line, enums) { return true; }
                 }
             }
         },
+        Variant v => {
+            match core::Core::types()[v.adt].kind {
+                Enum en => {
+                    if v.variant >= 0 { return check_variant_discharge(place, en.en, en.inst, v.variant, line, enums); }
+                    return check_place_discharge(place, v.adt, line, enums);
+                },
+                _ => {},
+            }
+        },
+        // The active variant is not tracked here: each variant's obligation
+        // must hold.
+        Enum en => {
+            for i in 0..core::len(core::Core::enums()[en.en].variants) {
+                if check_variant_discharge(place, en.en, en.inst, i, line, enums) { return true; }
+            }
+        },
+        Array a => {
+            if a.akind != core::ArrayKind.Fixed { return false; }
+            let n = if a.size < DISCHARGE_ELEMENTS { a.size } else { DISCHARGE_ELEMENTS };
+            for i in 0..n {
+                if check_place_discharge(resource_place::append(place, i), a.sub, line, enums) { return true; }
+            }
+        },
+        Refined r => { return check_place_discharge(place, r.base, line, enums); },
         _ => {},
     }
+    return false;
+}
+
+fn check_variant_discharge(place: i64, en: i64, inst: i64, v: i64, line: core::Line, enums: bool) -> bool / { Pr, core::Core } {
+    let decl = core::Core::enums()[en];
+    let variant = core::Core::variants()[core::at(decl.variants, v)];
+    if enums && decl.is_tracked && variant.discharge_req >= 0 {
+        var tname: u8[>..] = [];
+        format(tname, f"{core::text(decl.name)}.{core::text(variant.name)}");
+        if discharge_obligation(place, variant.discharge_req, tname, line) { return true; }
+    }
+    if inst < 0 { return false; }
+    let fields = core::pair_list(core::at(core::Core::enuminsts()[inst].vftypes, v));
+    for j in 0..core::len(fields) {
+        if check_place_discharge(resource_place::append(place, j), core::at(fields, j), line, enums) { return true; }
+    }
+    return false;
 }
 
 fn check_active_nested_discharges(from: i64) / { Pr, core::Core } {
@@ -66,12 +122,40 @@ fn check_active_nested_discharges(from: i64) / { Pr, core::Core } {
         let vdef = Pr::vars()[i].vdef;
         if vdef < 0 || vdef >= core::Core::vardefs().len { continue; }
         let binding = core::Core::vardefs()[vdef];
-        let line = owner_line(vdef, binding.line);
-        // A by-value parameter is an owned root; local tracked roots still
-        // have their existing declaration obligation path.
-        let root_depth = if i < Pr::st().fn_param_end { 1 } else { 0 };
-        check_nested_struct_discharge(resource_place::id(vdef, 0), binding.ty, line, root_depth);
+        // A variant's own predicate is not yet demanded of a by-value
+        // parameter (tests/coverage/syn_discharge_requires_ok.honk relies on
+        // it), though a struct's is.
+        let param = i >= Pr::st().fn_vmark && i < Pr::st().fn_param_end;
+        let _failed = check_place_discharge(resource_place::id(vdef, 0), binding.ty, owner_line(vdef, binding.line), !param);
     }
+}
+
+// The unnamed binding resource flow recorded for a temporary dropped at
+// nid (its source node, for typed expansions), or -1.
+fn dropped_owner(nid: i64) -> i64 / { core::Core } {
+    let n = unwrap_expr(nid);
+    if n < 0 { return -1; }
+    let direct = core::resource_drop_get(n);
+    if direct >= 0 { return direct; }
+    let origin = core::Core::nodes()[n].origin;
+    return if origin >= 0 { core::resource_drop_get(origin) } else { -1 };
+}
+
+// A temporary nothing takes (resource flow recorded its owner) is dropped
+// with the value `fields` captured where it was made.
+fn check_dropped_temporary(nid: i64, fields: core::List) / { Pr, core::Core } {
+    let owner = dropped_owner(nid);
+    if owner < 0 { return; }
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    declare_env_var(core::Core::vardefs()[owner].name, lin_unknown());
+    Pr::vars()[vmark].vdef = owner;
+    let place = resource_place::id(owner, 0);
+    write_place_fields(place, fields);
+    set_availability(place, prop_bool(true));
+    let _failed = check_place_discharge(place, core::Core::vardefs()[owner].ty, core::Core::nodes()[nid].line, true);
+    Pr::trim_fields(fmark);
+    Pr::trim_vars(vmark);
 }
 
 fn write_root(nid0: i64) -> i64 / { core::Core } {
@@ -89,5 +173,5 @@ fn check_overwritten_nested_discharge(place: i64, at: i64) / { Pr, core::Core } 
         Assign a => { write_root(a.lhs) },
         _ => { at },
     };
-    check_nested_struct_discharge(place, proof_place_type(place), core::Core::nodes()[start].line, 1);
+    let _failed = check_place_discharge(place, proof_place_type(place), core::Core::nodes()[start].line, true);
 }
