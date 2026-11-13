@@ -1,0 +1,152 @@
+// Relative references (language §3.9): `T&<w>`, a reference stored as an
+// offset of width w (u8, u16, u32, u64 or varint) from its own field, in
+// storage only. As a type it is a Ref (or Opt) whose c is the width's int
+// kind (2 for varint); loaded, it is a plain reference. `self` initializes
+// one to the value its literal builds. The run keeps a link to elsewhere as
+// a reference and `self` as an offset from its field (run/state.honk).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .array;
+import .roots;
+
+let W_VARINT: i64 = 2;
+
+// The width a relative reference names, as Ty.c.
+fn rel_width(k: htok::Kind) -> i64 {
+    match k {
+        TU8 => { return U8; }, TU16 => { return U16; }, TU32 => { return U32; }, TU64 => { return U64; },
+        _ => {},
+    }
+    return W_VARINT;
+}
+
+fn width_name(c: i64) -> const u8[:] { return if c == W_VARINT { "varint" } else { ik_name(c) }; }
+
+// `T&<w>` (a pool-relative one, `T&<w in pool>`, needs capability
+// instances, effects §3.7).
+fn resolve_rel(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, sub: i64, rel: htok::Kind, pool: hast::List) -> i64 {
+    if pool.n > 0 { unsupported(g, pos, "a pool-relative reference"); return g.t_unit; }
+    let target = resolve(g, a, src, sub);
+    return mk3(g, TK.Ref, target, 0, rel_width(rel));
+}
+
+// Whether t is a relative reference, or an optional one.
+fn is_rel(g: Prog&, t: i64) -> bool { return t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt) && g.types[t].c != 0; }
+
+// `self` as the initializer of field f (type ft) of a literal of type lt
+// (§3.9): a non-optional relative reference to lt, which is not resizable.
+// Its value is its field's offset back to the literal's start, at cell
+// offset `at` in the value.
+fn check_self(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, ft: i64, lt: i64, at: i64) {
+    let pos = a.nodes[x].pos;
+    let u = g.types[ft];
+    var m: u8[>..] = [];
+    if u.k == TK.Opt && u.c != 0 {
+        m.append("self cannot initialize the optional relative reference ");
+        type_name(g, a, src, ft, m);
+        m.append(": offset 0 is its null");
+        error(g, pos, m);
+        return;
+    }
+    if u.k != TK.Ref || u.c == 0 {
+        m.append("self initializes relative-reference fields (T&<u32> and friends), not ");
+        type_name(g, a, src, ft, m);
+        error(g, pos, m);
+        return;
+    }
+    var whole = lt;
+    if g.types[lt].k == TK.Variant { whole = mk(g, TK.Enum, g.types[lt].a, 0); }
+    if u.a != whole && u.a != lt {
+        m.append("self here is a value of type ");
+        type_name(g, a, src, lt, m);
+        m.append(", which does not fit a field of type ");
+        type_name(g, a, src, ft, m);
+        error(g, pos, m);
+        return;
+    }
+    if non_fixed(g, lt) {
+        m.append("self cannot be stored relative: ");
+        type_name(g, a, src, lt, m);
+        m.append(" is resizable, and a relative reference is an offset alone");
+        error(g, pos, m);
+        return;
+    }
+    res(g, x, R_SELF, at);
+    set(g, x, ft);
+}
+
+// Whether a value of type t holds a self-relative link (§3.9): a relative
+// reference in it by value, in a field, element or payload. Found once
+// per type.
+fn self_rel(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    while g.trel.len < g.types.len { g.trel.push(-2); }
+    if g.trel[t] != -2 { return g.trel[t] == 1; }
+    g.trel[t] = -3;
+    var r = false;
+    let u = g.types[t];
+    match u.k {
+        Ref => { r = u.c != 0; },
+        Opt => { r = u.c != 0; },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if self_rel(g, g.flds[s.first + i].ty) { r = true; } } },
+        Array => { r = self_rel(g, u.a); },
+        Enum => { r = payload_rel(g, u.a); },
+        Variant => { r = payload_rel(g, u.a); },
+        _ => {},
+    }
+    g.trel[t] = if r { 1 } else { 0 };
+    return r;
+}
+
+fn payload_rel(g: Prog&, en: i64) -> bool {
+    let e = g.enums[en];
+    for v in 0..e.n {
+        let vi = g.vars[e.first + v];
+        for j in 0..vi.fn_ { if self_rel(g, g.flds[vi.ffirst + j].ty) { return true; } }
+    }
+    return false;
+}
+
+// A value of type t used by value at e: copying one that holds a
+// self-relative link is an error (§3.9), its links measured from the copy.
+// A literal or a call's value result is built where it goes; a place, or a
+// call's reference result, is copied.
+fn no_rel_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || e < 0 || !self_rel(g, t) { return; }
+    var copied = !rvalue(g, a, e);
+    match a.nodes[e].e { Call _ => { copied = g.nref[e]; }, _ => {} }
+    if !copied { return; }
+    var m: u8[>..] = [];
+    m.append("copying a value of type ");
+    type_name(g, a, src, t, m);
+    m.append(", which contains self-relative references, is not supported; construct it in place");
+    error(g, a.nodes[e].pos, m);
+}
+
+// A relative reference at a location rooted at (dname, ddepth) takes the
+// value v (§3.9): v must point within that root. A location whose root
+// honki does not know yet (dname -3) leaves v's judgment undefined.
+fn rel_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, dname: i64, ddepth: i64) {
+    if failed(g) || v < 0 || is_null(a, v) { return; }
+    match a.nodes[v].e { SelfRef => { return; }, _ => {} }
+    let vt = g.nty[v];
+    let r = if vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt) { root(g, a, v) } else { owner(g, a, v) };
+    if r.name == dname && r.depth == ddepth { return; }
+    if dname == -3 || r.name < 0 { unsupported(g, a.nodes[v].pos, "a relative reference whose location's root honki does not judge yet"); return; }
+    var m: u8[>..] = [];
+    format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted at {name_text(a, src, r.name)}");
+    error(g, a.nodes[v].pos, m);
+}
+
+// The struct literal x, when it is the value a destination rooted at r
+// takes: its relative fields are judged against r (check_fields).
+fn lit_into(g: Prog&, a: hast::Ast&, x: i64, r: Root) {
+    match a.nodes[x].e {
+        StructLit _ => { g.lit_dest = x; g.lit_dname = r.name; g.lit_ddepth = r.depth; },
+        _ => {},
+    }
+}
