@@ -29,19 +29,23 @@ before code emission):
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
     at entry), `invariant P` on loops (language §6.4), and `decreases D` on
     loops and recursion (language §6.4, §7.8).
-  * In `verified(...) fn`, contracts and `assert`s are static proof
-    obligations. In every function a call's `requires` (at the call), an
-    `assert`, a loop `invariant`, and a `decreases` (language §6.4, §7.8)
-    are obligations, each taking its evidence where written from one list:
-    a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4). One with no
-    `by` demands a proof the compiler finds (§4.2), tier `proven`; where
-    it finds none, it is a compile error, and the author adds a `by`, such
-    as `by { runtime_check(); }`. None is checked at run time otherwise.
-    Under `--admit`, and so in `honk0` (stages §6.1, §6.2), one with no
-    `by` is assumed, as a proof is.
-    In unverified functions, a decidable `ensures` runs via
-    `Check::contract`, while an undecidable one is closed by proof, `fuzz`,
-    or `sorry`.
+  * A call's `requires` (at the call), a function's `ensures` (at each
+    return), an `assert`, a loop `invariant`, and a `decreases` (language
+    §6.4, §7.8) are obligations, each taking its evidence where written
+    from one list: a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4).
+    One with no `by` demands a proof the compiler finds (§4.2), tier
+    `proven`; where it finds none, it is a compile error, and the author
+    adds a `by`, such as `ensures Q by { runtime_check(); }`, which checks
+    `Q` on return. None is checked at run time otherwise. Under `--admit`,
+    and so in `honk0` (stages §6.1, §6.2), one with no `by` is assumed, as
+    a proof is. An assumed one (by `sorry`, `fuzz`, or `--admit`) is a
+    proof hole: compiled code owes nothing past it where it is false
+    (targets §5.3).
+  * A `requires` takes its evidence at each call (`f(x) by { ... }`), and
+    a capability or handler member's `ensures` at each `resume` (effects
+    §3.1): a `by` on either is a compile error (language §14.1). In a
+    `proof` declaration, a call with no `by` of its own takes the
+    declaration's evidence.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,
@@ -63,16 +67,15 @@ before code emission):
     `assert P by { runtime_check(); };`. `assert o` for an optional `o`
     means `assert o != null` (language §3.8). Flow typing narrows after an
     `assert` as after `if P` (language §3.8), whatever its evidence; the
-    narrowing adds no check. One assumed (by `sorry`, `fuzz`, or `--admit`)
-    is a proof hole: compiled code owes nothing past it where `P` is false
-    (targets §5.3).
+    narrowing adds no check.
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
     obligation by property testing; `sorry("prose reason")` assumes
-    an obligation and records it in the build output.
+    an obligation, and is warned of (tools §7.2).
   * `runtime_check()` in `by { ... }` discharges a decidable obligation by
     evaluating it at run time where it arises, a false one performing
-    `Check::contract` there (language §9.3); one with a quantifier
-    (`forall` or `exists`, bounded or not) is a compile error.
+    `Check::contract` there (language §9.3). One on an obligation with a
+    quantifier (`forall` or `exists`, bounded or not), or on a `calc` step,
+    which is proof, not code, is a compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value,
     and lifetime, and discharges `e`'s static obligations with `{ ... }`.

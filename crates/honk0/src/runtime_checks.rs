@@ -14,6 +14,8 @@ use crate::token::TType;
 mod loops;
 mod measures;
 
+const CALC_STEP: &str = "runtime_check cannot discharge a calc step: a step is proof, not code";
+
 /// The `runtime_check()` call among a `by` block's statements, if any.
 pub(crate) fn runtime_check_in(ast: &Ast, by_block: Option<NodeId>) -> Option<NodeId> {
     let NodeKind::Block { stmts, tail, .. } = &ast.nodes[by_block?].kind else {
@@ -48,7 +50,9 @@ pub(crate) fn forbidding(props: &[String]) -> Option<&'static str> {
 pub(crate) struct Checks<'a> {
     ghosts: HashSet<(String, String)>,
     fields: &'a HashSet<String>,
-    twins: HashMap<FnId, FnId>,
+    /// A twin per callee and calling line, so a failed check reports the
+    /// call (language §9.3).
+    twins: HashMap<(FnId, usize, usize), FnId>,
     errors: Vec<(NodeId, String)>,
 }
 
@@ -250,7 +254,8 @@ impl Checks<'_> {
     }
 
     /// `e by { runtime_check(); }`: each call in `e` whose callee has a
-    /// `requires` goes through a twin that checks it first.
+    /// `requires` goes through a twin that checks it first, reporting the
+    /// call's line.
     fn calls(&mut self, ast: &mut Ast, id: NodeId, ns: &str, at: NodeId) {
         let mut kids = Vec::new();
         children(ast, id, |c| kids.push(c));
@@ -277,29 +282,33 @@ impl Checks<'_> {
         {
             return;
         }
+        let site = ast.nodes[id].line;
+        let suffix = format!("#rc{}_{}", site.file_idx, site.line);
         for &f in &targets {
-            if !self.twins.contains_key(&f) {
-                let t = self.twin(ast, f, at);
-                self.twins.insert(f, t);
+            let key = (f, site.file_idx, site.line);
+            if !self.twins.contains_key(&key) {
+                let t = self.twin(ast, f, at, &suffix, site);
+                self.twins.insert(key, t);
             }
         }
         match &mut ast.nodes[callee].kind {
-            NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } => name.push_str("#rc"),
+            NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } => name.push_str(&suffix),
             _ => {}
         }
     }
 
-    /// A function forwarding to `f` after checking `f`'s `requires`.
-    fn twin(&mut self, ast: &mut Ast, f: FnId, at: NodeId) -> FnId {
+    /// A function forwarding to `f` after checking `f`'s `requires`, a
+    /// failure reported at `site`.
+    fn twin(&mut self, ast: &mut Ast, f: FnId, at: NodeId, suffix: &str, site: Line) -> FnId {
         let sf = ast.functions[f].clone();
         let mut stmts = Vec::new();
         for c in &sf.contracts {
             if c.kind == ContractKind::Requires && self.evaluable(ast, c.expr, &sf.ns, at) {
                 let cond = clone_tree(ast, c.expr);
-                stmts.push(check(ast, cond, "requires contract failed", c.line));
+                stmts.push(check(ast, cond, "requires contract failed", site));
             }
         }
-        forwarder(ast, f, "#rc", stmts, None)
+        forwarder(ast, f, suffix, stmts, None)
     }
 
     /// `forbid` names the `verified(...)` property forbidding
@@ -317,6 +326,14 @@ impl Checks<'_> {
                         .push((at, format!("verified({p}) forbids runtime_check")));
                 }
                 return;
+            }
+            // A calc step is proof, not code (proofs §4.1).
+            NodeKind::CalcStmt(steps) => {
+                for s in &steps {
+                    if let Some(at) = runtime_check_in(ast, s.by_block) {
+                        self.errors.push((at, CALC_STEP.to_owned()));
+                    }
+                }
             }
             NodeKind::Call { callee, .. } if forbid.is_some() => {
                 if matches!(&ast.nodes[callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check")

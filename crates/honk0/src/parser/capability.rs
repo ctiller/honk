@@ -168,7 +168,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let mparams = self.parse_params();
             let mrets = self.parse_rets();
             let excl = self.parse_excl_clause();
-            let mcontracts = self.parse_contracts();
+            let mcontracts = self.parse_contracts(true);
             let default = if self.lex.token == TType::LCurly {
                 Some(self.parse_block_expr())
             } else {
@@ -293,7 +293,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let _ = self.parse_generic_params();
         let params = self.parse_params();
         let _ = self.parse_rets();
-        let _ = self.parse_contracts();
+        let _ = self.parse_contracts(true);
         let body = self.parse_block_expr();
         if !is_effect {
             self.no_exits(body);

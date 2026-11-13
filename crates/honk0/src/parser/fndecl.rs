@@ -239,7 +239,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         let stack_budget = self.parse_program_tail(is_program, has_effect_row);
 
-        let contracts = self.parse_contracts();
+        let contracts = self.parse_contracts(false);
         // `programdecl := ... blockexpr` (§14): a program is never a demand.
         if is_program && self.lex.token != TType::LCurly {
             self.fail("a program needs a body (§14)");
@@ -444,7 +444,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         effects
     }
 
-    pub fn parse_contracts(&mut self) -> Vec<Contract> {
+    /// A function's contracts; `member` for a capability or handler
+    /// member's, whose `ensures` takes no `by` (proofs §4.1).
+    pub fn parse_contracts(&mut self, member: bool) -> Vec<Contract> {
         let mut contracts = Vec::new();
         while self.is_contextual("requires")
             || self.is_contextual("ensures")
@@ -471,6 +473,20 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.expect(TType::BitOr);
             }
             let expr = self.parse_expr_no_struct_lit();
+            if let NodeKind::ProofBy { .. } = self.ast.nodes[expr].kind {
+                let at = self.ast.nodes[expr].line;
+                if kind == ContractKind::Requires {
+                    self.fail_at(
+                        at,
+                        "a requires takes no by: its evidence is written at each call",
+                    );
+                } else if kind == ContractKind::Ensures && member {
+                    self.fail_at(
+                        at,
+                        "a member's ensures takes no by: each resume discharges it",
+                    );
+                }
+            }
             if self.lex.token == TType::Semi {
                 self.advance();
             }

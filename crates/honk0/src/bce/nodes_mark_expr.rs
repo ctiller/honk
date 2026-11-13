@@ -690,7 +690,9 @@ impl<'a> Bce<'a> {
                 if pid >= 0 {
                     self.exact_len_is(pid, &nt);
                 }
-            } else if bi == BuiltinKind::Assert as i32 {
+            } else if bi == BuiltinKind::Assert as i32 || bi == BuiltinKind::Assume as i32 {
+                // An assumed `assert` is a proof hole: its fact discharges
+                // checks as a checked one's does (effects §3.3).
                 let cond = recv.or_else(|| args.first().copied()).unwrap();
                 if self.mode != Mode::Kills && !self.has_kill_effects(cond) {
                     self.cond_facts(cond, true);
