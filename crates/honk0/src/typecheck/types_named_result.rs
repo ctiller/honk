@@ -161,8 +161,11 @@ impl<'a> TypeCheck<'a> {
             head.extend(&fts[..fts.len() - 1]);
             tail = *fts.last().unwrap();
         }
-        if !matches!(self.ast.types[tail].kind, TypeKind::Array { .. })
-            && self.class_of(tail) == SizeClass::Resizable
+        // The tail is an array or a variable-mode ADT (§3.9).
+        if !matches!(
+            self.ast.types[tail].kind,
+            TypeKind::Array { .. } | TypeKind::Enum { varmode: true, .. }
+        ) && self.class_of(tail) == SizeClass::Resizable
         {
             return false;
         }

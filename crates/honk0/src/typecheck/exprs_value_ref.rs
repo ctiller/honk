@@ -268,7 +268,7 @@ impl<'a> TypeCheck<'a> {
         if !v.lvalue && !is_plain_ref(&self.ast.types[vt]) {
             return false;
         }
-        if self.inreturn && v.lvalue && self.is_own_local(n) {
+        if self.inreturn && v.lvalue && self.is_returned_local(n) {
             return false;
         }
         true

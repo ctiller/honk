@@ -58,6 +58,7 @@ pub mod flow_scope;
 pub mod inline_helpers;
 pub mod inline_roots;
 mod kill_params;
+mod mentions;
 mod names;
 pub mod nodes_lit;
 pub mod nodes_ops;
@@ -136,6 +137,7 @@ pub struct Checkpoint {
     pub curdst: Dest,
     pub constslot: bool,
     pub inreturn: bool,
+    pub retframe: Option<usize>,
     pub quiet: bool,
     pub unifytrial: bool,
     pub litrecord: bool,
@@ -194,6 +196,7 @@ impl<'a> TypeCheck<'a> {
             curdst: self.curdst.clone(),
             constslot: self.constslot,
             inreturn: self.inreturn,
+            retframe: self.retframe,
             quiet: self.quiet,
             unifytrial: self.unifytrial,
             litrecord: self.litrecord,
@@ -239,6 +242,7 @@ impl<'a> TypeCheck<'a> {
         self.curdst = cp.curdst;
         self.constslot = cp.constslot;
         self.inreturn = cp.inreturn;
+        self.retframe = cp.retframe;
         self.quiet = cp.quiet;
         self.unifytrial = cp.unifytrial;
         self.litrecord = cp.litrecord;
@@ -380,6 +384,7 @@ impl<'a> TypeCheck<'a> {
             reachable: true,
             narrowedglobals: Vec::new(),
             inreturn: false,
+            retframe: None,
             curdst: Dest::default(),
             callresultdsts: Vec::new(),
             callforwarding: false,

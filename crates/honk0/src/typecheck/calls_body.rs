@@ -491,6 +491,7 @@ impl<'a> TypeCheck<'a> {
                     };
                     let save_inreturn = self.inreturn;
                     self.inreturn = true;
+                    let save_retframe = self.retframe.replace(self.frames.len() - 1);
                     let save_retvalnode = self.retvalnode;
                     self.retvalnode = Some(tail_node);
                     let rdest0 = self.result_dest(spec, 0);
@@ -519,6 +520,7 @@ impl<'a> TypeCheck<'a> {
                     self.curdst = save_curdst;
                     self.retvalnode = save_retvalnode;
                     self.inreturn = save_inreturn;
+                    self.retframe = save_retframe;
                     if self.reachable {
                         if tv
                             .ty

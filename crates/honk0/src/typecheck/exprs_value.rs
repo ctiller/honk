@@ -155,12 +155,24 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn is_own_local(&self, n: NodeId) -> bool {
+        self.local_of_frames(n, self.frames.len().saturating_sub(1))
+    }
+
+    /// A local of a frame the `return` being checked exits (§7.3, §7.6).
+    pub fn is_returned_local(&self, n: NodeId) -> bool {
+        let from = self.retframe.unwrap_or(self.frames.len().saturating_sub(1));
+        self.local_of_frames(n, from)
+    }
+
+    fn local_of_frames(&self, n: NodeId, from: usize) -> bool {
         if let NodeKind::Ident { .. } = self.ast.nodes[n].kind
             && let Some(vd) = self.ast.nodes[n].vdef
         {
             let v = &self.ast.vardefs[vd];
-            let cur_spec = self.frames.last().and_then(|f| f.spec);
-            return !v.is_global && v.owner_spec == cur_spec;
+            if self.frames.is_empty() {
+                return !v.is_global && v.owner_spec.is_none();
+            }
+            return !v.is_global && self.frames[from..].iter().any(|f| f.spec == v.owner_spec);
         }
         false
     }
@@ -174,7 +186,7 @@ impl<'a> TypeCheck<'a> {
                     NodeKind::Unary { expr, .. } => expr,
                     _ => *n,
                 };
-                if !self.is_own_local(child) {
+                if !self.is_returned_local(child) {
                     let what = self.expr_str(child);
                     self.warn(
                         *n,
@@ -188,7 +200,7 @@ impl<'a> TypeCheck<'a> {
         if self.is_untyped_empty_array(v.ty) {
             self.error(*n, "cannot infer the element type of []: an omitted result type is taken from the value returned (§7.1); declare the function's result type");
         }
-        if self.is_non_fixed_lvalue(&v) && !self.is_own_local(*n) {
+        if self.is_non_fixed_lvalue(&v) && !self.is_returned_local(*n) {
             *n = self.auto_ref(*n, &mut v, true);
         }
         if let NodeKind::Call { .. } = self.ast.nodes[*n].kind

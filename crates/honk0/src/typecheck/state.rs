@@ -27,6 +27,8 @@ pub struct MentionCache {
     pub callers_of: HashMap<u32, Vec<FnId>>,
     pub ident_fns: HashMap<u32, Vec<FnId>>,
     pub reach_by_name: HashMap<u32, Vec<u32>>,
+    /// Per nested function, whether its block names it after its declaration.
+    pub decl_named: HashMap<FnId, bool>,
     pub used_after_key: (usize, NodeId, Option<NodeId>, usize, usize, u64),
     pub used_after_cache: HashMap<VarDefId, bool>,
 }
@@ -566,6 +568,9 @@ pub struct TypeCheck<'a> {
     pub reachable: bool,
     pub narrowedglobals: Vec<VarDefId>,
     pub inreturn: bool,
+    /// The frame a `return` being checked leaves (§7.6: from a block
+    /// literal, the function around it); it exits every frame from there.
+    pub retframe: Option<usize>,
     pub curdst: Dest,
     pub callresultdsts: Vec<Dest>,
     pub callforwarding: bool,

@@ -90,6 +90,7 @@ impl<'a> TypeCheck<'a> {
         self.constslot = false;
         let prev_inreturn = self.inreturn;
         self.inreturn = true;
+        let prev_retframe = self.retframe.replace(tf_idx);
         let prev_become = self.become_call;
         if ns == crate::parser::capability::EXIT_BECOME && vals_nodes.len() == 1 {
             self.become_call = Some((vals_nodes[0], tspec));
@@ -214,6 +215,7 @@ impl<'a> TypeCheck<'a> {
             *r_vals = vals_nodes;
         }
         self.inreturn = prev_inreturn;
+        self.retframe = prev_retframe;
         self.become_call = prev_become;
         self.constslot = prev_constslot;
         if vals.is_empty() && rets_known && !tspec_rets.is_empty() && !diverged {
