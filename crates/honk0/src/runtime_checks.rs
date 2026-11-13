@@ -11,6 +11,7 @@ use crate::diag::{Diagnostic, Line};
 use crate::runtime_contracts::{decidable, ghost_functions};
 use crate::token::TType;
 
+mod evidence;
 mod loops;
 mod measures;
 
@@ -368,6 +369,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     };
     let nfns = ast.functions.len();
     for fid in 0..nfns {
+        checks.forbidden_evidence(ast, fid);
         let sf = &ast.functions[fid];
         let Some(body) = sf.body else { continue };
         if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
