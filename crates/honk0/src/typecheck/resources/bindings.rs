@@ -69,9 +69,10 @@ impl Check<'_> {
     ) -> Exits {
         let variants = self.variant_facts(rhs, &s);
         let lengths = self.length_facts(rhs, &s);
-        let mut out = self.eval(rhs, s, true);
+        let lt = self.ast.nodes[lhs].expr_type;
+        let moving = op != crate::token::TType::DotAssign;
+        let mut out = self.eval(rhs, s, moving);
         if let Some(mut s) = out.next.take() {
-            let lt = self.ast.nodes[lhs].expr_type;
             if self.track_slots
                 && (op == crate::token::TType::DotAssign
                     || !lt.is_some_and(|t| self.ast.types[t].is_ref_or_slice()))

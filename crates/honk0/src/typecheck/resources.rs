@@ -8,6 +8,7 @@ mod discharge;
 mod length_facts;
 mod place_state;
 mod projections;
+mod temporaries;
 mod variant_facts;
 #[derive(Clone, Default)]
 struct State(
@@ -173,6 +174,9 @@ impl Check<'_> {
             } else {
                 let mut step = self.eval(n, s, false);
                 let normal = step.next.take();
+                if normal.is_some() {
+                    self.discard(n);
+                }
                 escaped.merge(self.deferred(step, &defers));
                 out.next = normal;
             }
@@ -271,6 +275,9 @@ impl Check<'_> {
     fn eval_inner(&mut self, n: NodeId, mut s: State, moving: bool) -> Exits {
         match self.ast.nodes[n].kind.clone() {
             NodeKind::Ident { .. } => {
+                if moving {
+                    self.move_through_ref(n);
+                }
                 self.mention(n, &mut s, moving);
                 Exits::next(s)
             }
@@ -366,16 +373,30 @@ impl Check<'_> {
                             TypeKind::Array { sub, .. } => self.moves_to(Some(sub)),
                             _ => true,
                         });
+                let fill = fill_val.map(|v| {
+                    let repeated = self.linear_fill(v, fill_count);
+                    let once = fill_count.is_some_and(|c| {
+                        matches!(self.ast.nodes[c].kind, NodeKind::IntLit { val: 1, .. })
+                    });
+                    (v, moving && repeated && once)
+                });
                 self.sequence(
                     elems
                         .into_iter()
-                        .chain(fill_val)
                         .map(|v| (v, moving))
+                        .chain(fill)
                         .chain(fill_count.into_iter().chain(cap_expr).map(|v| (v, false))),
                     s,
                 )
             }
             NodeKind::Dot { obj, .. } => self.project(n, obj, s, moving),
+            NodeKind::Index { obj, idx } => {
+                let mut out = self.project(n, obj, s, moving);
+                if let Some(s) = out.next.take() {
+                    out.merge(self.eval(idx, s, false));
+                }
+                out
+            }
             NodeKind::Unary { expr, .. } => self.eval(expr, s, false),
             NodeKind::WithExpr {
                 handler_args, body, ..

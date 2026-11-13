@@ -48,9 +48,19 @@ impl Check<'_> {
             .collect::<Vec<_>>();
         let inherited = s.2.clone();
         let mut out = Exits::next(s);
+        let mut written = HashSet::new();
         for (arg, moving) in inputs {
+            if spec.is_some()
+                && let Some(s) = &out.next
+            {
+                self.written_through(arg, &arg_nodes, &params, s, &mut written);
+            }
             if let Some(s) = out.next.take() {
                 out.merge(self.eval(arg, s, moving));
+                // A temporary lent to a reference parameter ends with the call.
+                if spec.is_some() && !moving && out.next.is_some() {
+                    self.discard(arg);
+                }
             }
             if self.track_slots
                 && let Some(s) = &mut out.next
@@ -68,6 +78,9 @@ impl Check<'_> {
             }
         }
         if let Some(mut s) = out.next.take() {
+            for owner in written {
+                s.7.forget_owner_lengths(owner);
+            }
             self.array_call_effect(n, callee, &args, moving, &mut s);
             out.next = Some(self.call_slots(n, spec, &arg_nodes, s));
         }
@@ -83,6 +96,40 @@ impl Check<'_> {
             s.2 = inherited.clone();
         }
         out
+    }
+    /// The owners whose arrays a call may resize through the writable
+    /// reference parameter `arg` is lent to.
+    fn written_through(
+        &mut self,
+        arg: NodeId,
+        args: &[NodeId],
+        params: &[VarDefId],
+        s: &State,
+        written: &mut HashSet<VarDefId>,
+    ) {
+        let idx = args.iter().position(|&a| a == arg).unwrap_or(0);
+        let Some(dest) = params.get(idx).and_then(|&v| self.ast.vardefs[v].ty) else {
+            return;
+        };
+        let TypeKind::Ref { sub, .. } = self.ast.types[dest].kind else {
+            return;
+        };
+        if self.ast.types[dest].cq || self.ast.types[sub].cq {
+            return;
+        }
+        if let Some((v, _)) = super::super::resource_places::place(self.ast, arg) {
+            written.insert(v);
+        }
+        if self.track_slots {
+            let value = s.3.converted(self.ast, arg, Some(dest));
+            for &owner in &s.1 {
+                if self.ast.vardefs[owner].ty.is_some_and(|t| self.linear(t))
+                    && s.3.loans(&value, owner)
+                {
+                    written.insert(owner);
+                }
+            }
+        }
     }
     pub(super) fn call_slots(
         &mut self,
