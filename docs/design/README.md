@@ -102,5 +102,5 @@ The base language reference:
 
 ## errata
 
-* [Known defects](errata.md)
+* [Known defects](errata/README.md), one file each
 * [Open questions](open-questions.md)
