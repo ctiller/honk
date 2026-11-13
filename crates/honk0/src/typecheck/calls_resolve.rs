@@ -438,35 +438,16 @@ impl<'a> TypeCheck<'a> {
             }
         }
         // The functions of its name in the namespace of the receiver's type
-        // come first, ahead of every local scope (§7.1).
+        // come first, ahead of every local scope, and every declaration of
+        // it that is not a function is skipped (§7.1).
         let std = self.std_here();
         let mut env = None;
         let mut cands = self.ast.receiver_methods(&d_name, rt, std).to_vec();
         if cands.is_empty() {
-            let mut fb = None;
-            if let Some(t) = self.lookup_type_param(&d_name, &mut fb) {
-                let ts = self.type_str(t);
-                self.error(
-                    c,
-                    format!("type parameter {d_name} is bound to the type {ts}, not a function"),
-                );
-            }
-            if fb.is_some() {
-                self.error(c, format!("type parameter {d_name} is bound to a function value, which is called as {d_name}(...), not as a member"));
-            }
-            // Otherwise a local variable hides the functions of its name (§11.1).
-            if let Some(vd) = self.lookup_var(&d_name, "", None)
-                && !self.ast.vardefs[vd].is_global
-                && !self.is_program_param(vd)
-            {
-                // At the member's name, where `a.m` ends.
-                let at = self.ast.nodes[d].end;
-                self.error_line(at, format!("{d_name} is a variable, not a function"));
-            }
             cands = self.lookup_local_fns(&d_name, &mut env);
             if cands.is_empty() {
                 self.default_scope_name(&d_name, c, true);
-                cands = self.ast.lookup_functions_in(&d_name, &d_ns, std).to_vec();
+                cands = self.ast.lookup_only_functions(&d_name, &d_ns, std).to_vec();
             }
         }
         if !cands.is_empty() {

@@ -93,13 +93,17 @@ impl<'a> TypeCheck<'a> {
     /// function or type parameter declares is an error. Its namespace-level
     /// meaning is checked before (`scopes::check_qualifiers`).
     pub fn local_qualifier(&mut self, name: &str, at: NodeId) {
-        if name.starts_with("::") {
-            return;
+        if let Some(msg) = self.local_qualifier_msg(name) {
+            self.error(at, msg);
         }
-        let Some((q, _)) = name.split_once("::") else {
-            return;
-        };
-        let q = q.to_string();
+    }
+
+    /// The error `local_qualifier` reports for `name`, if any.
+    fn local_qualifier_msg(&mut self, name: &str) -> Option<String> {
+        if name.starts_with("::") {
+            return None;
+        }
+        let q = name.split_once("::")?.0.to_string();
         let mut fb = None;
         let what = if self
             .lookup_var(&q, "", None)
@@ -111,9 +115,9 @@ impl<'a> TypeCheck<'a> {
         } else if self.lookup_type_param(&q, &mut fb).is_some() || fb.is_some() {
             "type"
         } else {
-            return;
+            return None;
         };
-        self.error(at, format!("{q} is a {what}, not a namespace"));
+        Some(format!("{q} is a {what}, not a namespace"))
     }
 
     /// Using a value as a type is an error (§11.1): a type written unqualified
@@ -122,7 +126,10 @@ impl<'a> TypeCheck<'a> {
         let mut names = Vec::new();
         written_type_names(self.ast, tid, &mut names, 0);
         for (name, at) in names {
-            if crate::resolve::written_qualified(self.ast, at) {
+            if let Some(w) = crate::resolve::get_written_qualified(self.ast, at) {
+                if let Some(msg) = self.local_qualifier_msg(&w) {
+                    self.error_line(at, msg);
+                }
                 continue;
             }
             if let Some(v) = self.lookup_var(&name, "", None)

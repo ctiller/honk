@@ -505,7 +505,7 @@ impl Ast {
         } else {
             format!("::{tns}::{name}")
         };
-        self.lookup_functions_in(&q, "", std)
+        self.lookup_only_functions(&q, "", std)
     }
 
     pub fn main_function(&self) -> Option<FnId> {

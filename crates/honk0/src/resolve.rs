@@ -87,7 +87,8 @@ pub fn written_qualified(ast: &Ast, line: Line) -> bool {
     get_written_qualified(ast, line).is_some()
 }
 
-fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
+/// The qualified type name written at `line` (`::Q`, `a::Q`), if any.
+pub fn get_written_qualified(ast: &Ast, line: Line) -> Option<String> {
     if line.file_idx >= ast.sources.len() || line.line == 0 || line.col == 0 {
         return None;
     }
