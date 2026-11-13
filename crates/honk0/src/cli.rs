@@ -194,6 +194,53 @@ pub fn warning_lines(ast: &Ast) -> Vec<String> {
         .collect()
 }
 
+/// A warning for each written `sorry` in the root package's files (tools
+/// §7.2, §7.5), at the `sorry` with its reason, in source order. Erasure
+/// leaves `by` blocks in the node arena, and a copy shares its original's
+/// position.
+pub fn sorry_warnings(ast: &Ast) -> Vec<String> {
+    use crate::ast::NodeKind;
+    let root = ast.file_pkg.first().copied();
+    let mut found = std::collections::BTreeMap::new();
+    for n in &ast.nodes {
+        let NodeKind::Call { callee, args, .. } = &n.kind else {
+            continue;
+        };
+        if !matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "sorry" && ns.is_empty())
+        {
+            continue;
+        }
+        let f = n.line.file_idx;
+        if ast.prelude_file == Some(f) || ast.file_pkg.get(f).copied() != root || ast.stdlib_file(f) {
+            continue;
+        }
+        let reason = match args.first().map(|&a| &ast.nodes[a].kind) {
+            Some(NodeKind::StrLit { val, .. }) => String::from_utf8_lossy(val).into_owned(),
+            _ => String::new(),
+        };
+        found.entry((f, n.line.line, n.line.col)).or_insert(reason);
+    }
+    found
+        .into_iter()
+        .map(|((file_idx, line, col), reason)| {
+            let d = Diagnostic {
+                file_idx,
+                line,
+                col,
+                message: format!("sorry: {reason}"),
+                warning: true,
+                ..Default::default()
+            };
+            diag_line(ast, &d)
+        })
+        .collect()
+}
+
+/// The line ending a report with `n` sorry warnings (tools §7.2).
+pub fn sorry_total(n: usize) -> Option<String> {
+    (n > 0).then(|| format!("warning: {n} sorry"))
+}
+
 /// `check <files>`: the files as one program (tools §7.1), its warnings
 /// and first error on standard error; status 1 when it is rejected or a
 /// file cannot be read.
@@ -216,10 +263,15 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
     };
     match res {
         Ok((_, ast)) => {
-            for w in warning_lines(&ast) {
+            let sorries = if parse_only {
+                Vec::new()
+            } else {
+                sorry_warnings(&ast)
+            };
+            for w in warning_lines(&ast).iter().chain(&sorries) {
                 eprintln!("{w}");
             }
-            match first_error(&ast) {
+            let status = match first_error(&ast) {
                 Some(e) => {
                     eprintln!("{e}");
                     if !parse_only {
@@ -230,7 +282,11 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
                     1
                 }
                 None => 0,
+            };
+            if let Some(total) = sorry_total(sorries.len()) {
+                eprintln!("{total}");
             }
+            status
         }
         Err(e) => {
             eprintln!("{e}");

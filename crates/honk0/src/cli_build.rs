@@ -5,7 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::{first_error, plain_error, read_error, warning_lines, write_error};
+use crate::ast::Ast;
+use crate::cli::{
+    first_error, plain_error, read_error, sorry_total, sorry_warnings, warning_lines, write_error,
+};
 use crate::exec::{compile_ast_for_exec, compile_ast_to_c};
 use crate::jit::run_jit;
 use crate::runner::check_file;
@@ -129,16 +132,36 @@ fn build_archive(tc: &Toolchain, c_text: &str, rt_obj: &Path, out: &Path) -> Res
     Ok(())
 }
 
+/// The warnings, each written `sorry`'s among them, on standard error; the
+/// first error, if any, then the sorry count, which otherwise ends the
+/// report here (tools §7.2).
+fn report_warnings(ast: &Ast) -> Option<String> {
+    let sorries = sorry_warnings(ast);
+    for w in warning_lines(ast).iter().chain(&sorries) {
+        eprintln!("{w}");
+    }
+    let total = sorry_total(sorries.len());
+    match first_error(ast) {
+        Some(e) => Some(match total {
+            Some(t) => format!("{e}\n{t}"),
+            None => e,
+        }),
+        None => {
+            if let Some(t) = total {
+                eprintln!("{t}");
+            }
+            None
+        }
+    }
+}
+
 /// `build <file> [-o <out>]`, `--lib`, `--header <h>` (tools §7.1).
 pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> Result<(), String> {
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
     let lib = opts.lib || opts.header.is_some();
     let (_, mut ast) = check_file(path, stdlib_dirs, lib, lib)?;
-    for w in warning_lines(&ast) {
-        eprintln!("{w}");
-    }
-    if let Some(e) = first_error(&ast) {
+    if let Some(e) = report_warnings(&ast) {
         return Err(e);
     }
     let name = base_name(path);
@@ -193,10 +216,7 @@ pub fn run_file(path: &Path, args: &[String], stdlib_dirs: &[PathBuf]) -> Result
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
     let (_, mut ast) = check_file(path, stdlib_dirs, false, false)?;
-    for w in warning_lines(&ast) {
-        eprintln!("{w}");
-    }
-    if let Some(e) = first_error(&ast) {
+    if let Some(e) = report_warnings(&ast) {
         return Err(e);
     }
     let (c_text, jit_text) = match compile_ast_for_exec(path, &src, &mut ast) {
