@@ -24,6 +24,8 @@ import .tc_resource_values;
 import .tc_resource_liveness;
 import .tc_resource_calls;
 import .tc_resource_state;
+import .tc_resource_project;
+import .tc_resource_temporaries;
 
 fn variant_source(n: i64, s: State) -> core::List {
     let place=resource_place::node(n);if place<0 {return core::empty();}
@@ -254,6 +256,7 @@ fn eval_block(stmts: core::List, tail: i64, s: State, moving: bool) -> Exits {
             Defer d => { ds = core::push(ds, d.v); },
             _ => {
                 var step = eval(n, out.next, false);
+                if step.next.reachable {discard(n);}
                 out.next = step.next;
                 step.next = absent();
                 escaped = merge(escaped, deferred(step, ds));
@@ -364,6 +367,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
     if !s.reachable { return exits(s); }
     match core::Core::nodes()[n].kind {
         Ident _ => {
+            if moving {move_through_ref(n);}
             let v = binding(n);
             var result = s;
             if v>=0 && (!Rs::cx().effects || core::contains(Rs::cx().owners,v)) {
@@ -480,6 +484,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             match core::Core::nodes()[c.callee].kind { Dot d => { inputs = core::one(d.obj); }, _ => {}, }
             for i in 0..core::len(c.args) { inputs = core::push(inputs, core::at(c.args, i)); }
             var out = exits(s);
+            var written = core::empty();
             for i in 0..core::len(inputs) {
                 let arg = core::at(inputs, i);
                 if ci >= 0 && core::Core::callinfos()[ci].builtin == 16 {
@@ -497,7 +502,10 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                         && core::Core::callinfos()[ci].builtin == core::kind_index(core::BuiltinKind.Push)
                         && i == 1;
                     out = merge(out, eval(arg, next, (spec >= 0 && !lend) || push_element));
+                    // A temporary lent to a reference parameter ends with the call.
+                    if spec >= 0 && lend && out.next.reachable {discard(arg);}
                 }
+                if spec >= 0 && out.next.reachable {written=written_through(arg,i,ps,out.next,written);}
                 if out.next.reachable && Rs::cx().track {
                     let dest=if i<core::len(ps) {core::Core::vardefs()[core::at(ps,i)].ty} else {-1};let value=resource_slots::converted(out.next.slots,arg,dest);
                     if Rs::cx().collecting && dest >= 0 {
@@ -535,6 +543,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
                     }
                 }
             }
+            if out.next.reachable {for i in 0..core::len(written) {out.next.lengths=resource_lengths::forget(out.next.lengths,resource_place::id(core::at(written,i),0));}}
             if out.next.reachable {out.next=array_call_effect(n,c.callee,c.args,moving,out.next);out.next=call_slots(n,spec,inputs,out.next);}
             out.next.loans=s.loans;out.returns=escape_loans(out.returns,s.loans);
             out.breaks=escape_loans(out.breaks,s.loans);out.continues=escape_loans(out.continues,s.loans);
@@ -543,7 +552,7 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
         Assign a => {
             let variants=variant_facts(a.rhs,s);
             let lengths=resource_lengths::facts(a.rhs,s.lengths,s.call_lengths);
-            var out = eval(a.rhs, s, true);
+            var out = eval(a.rhs, s, a.op != core::TType.DotAssign);
             if out.next.reachable {
                 let t=core::Core::nodes()[a.lhs].expr_type;
                 let through_ref = t >= 0 && a.op != core::TType.DotAssign
@@ -596,50 +605,20 @@ fn eval_inner(n: i64, s: State, moving: bool) -> Exits {
             return out;
         },
         ArrayLit a => {
-            var ns = a.elems;
-            if a.fill_val >= 0 { ns = core::push(ns, a.fill_val); }
             var moving = true;
             let t = core::Core::nodes()[n].expr_type;
             if t >= 0 { match core::Core::types()[t].kind { Array a => { moving = moves_to(a.sub); }, _ => {}, } }
-            var out = sequence(ns, s, moving);
+            var out = sequence(a.elems, s, moving);
+            if a.fill_val >= 0 { out = step(out, a.fill_val, linear_fill(a.fill_val, a.fill_count) && moving); }
             if a.fill_count >= 0 && out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(a.fill_count, next, false)); }
             if a.cap_expr >= 0 && out.next.reachable { let next = out.next; out.next = absent(); out = merge(out, eval(a.cap_expr, next, false)); }
             return out;
         },
-        Dot d => {
-            let projecting=Rs::cx().projecting;Rs::cx().projecting=true;
-            var out=eval(d.obj,s,false);
-            Rs::cx().projecting=projecting;
-            let t=core::Core::nodes()[n].expr_type;
-            let source=resource_place::node(n);
-            if source>=0 && linear(t) {note_linear();}
-            if out.next.reachable && source>=0 && linear(t) {
-                let targets=resource_slots::address(out.next.slots,n);
-                var borrowed_param=false;
-                if source>=0 {
-                    let v=core::Core::pairs()[source].a;
-                    borrowed_param=core::Core::vardefs()[v].is_param && resource_slots::ref_type(core::Core::vardefs()[v].ty);
-                }
-                if moving && (borrowed_param || targets.unknown || core::len(targets.places)!=1) {
-                    if !Rs::cx().collecting {let name=if source>=0 {core::Core::vardefs()[core::Core::pairs()[source].a].name} else {core::intern("value")};move_authority_error(d.obj,name);}
-                } else {
-                    if moving && !Rs::cx().collecting {record_move(n,targets,Rs::cx().spec_id);}
-                    for i in 0..core::len(targets.places) {
-                        let place=core::at(targets.places,i);let v=core::Core::pairs()[place].a;
-                        var unavailable=core::contains(out.next.moved,v);
-                        for j in 0..core::len(out.next.moved_places) {let p=core::at(out.next.moved_places,j);
-                            if resource_place::prefix(p,place) || ((moving || !Rs::cx().projecting) && resource_place::prefix(place,p)) {unavailable=true;}
-                        }
-                        if !Rs::cx().collecting && unavailable {error(d.obj,core::Core::vardefs()[v].name,false);}
-                        if moving {
-                            let id=core::resource_live_get(n);let live=if id>=0 {core::pair_list(id)} else {core::empty()};
-                            if !Rs::cx().collecting && (core::contains(out.next.loans,v) || resource_slots::borrowed_place(out.next.slots,place,live)) {borrow_error(d.obj,v);}
-                            out.next.moved_places=resource_data::add(out.next.moved_places,place);
-                            out.next.absent_places=resource_place_state::put(out.next.absent_places,place,true);
-                        }
-                    }
-                }
-            }
+        Dot d => { return project(n, d.obj, s, moving); },
+        Index x => {
+            var out=project(n,x.obj,s,moving);
+            let next=out.next;out.next=absent();
+            if next.reachable {out=merge(out,eval(x.idx,next,false));}
             return out;
         },
         Unary u => { return eval(u.expr, s, false); },
@@ -669,6 +648,8 @@ fn mark(n: i64, spec: i64) {
         Index _ => {t=node.expr_type;},
         _ => {t=if node.expr_type>=0 {node.expr_type} else if node.vdef>=0 {core::Core::vardefs()[node.vdef].ty} else {-1};},
     }
+    // A reference to a linear owner lends it; calls may act through it.
+    if t>=0 {match core::Core::types()[t].kind {Ref r=>{if core::Core::types()[t].excl_ {return;} t=r.sub;},_=>{},}}
     if t>=0 {match core::Core::types()[t].kind {Ref _=>{return;},_=>{},}}
     if linear(t) {core::resource_function_mark(spec);}
 }

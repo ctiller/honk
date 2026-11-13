@@ -267,6 +267,59 @@ fn report(ast: &mut Ast, at: Line, what: &[String], holder: &str) {
     ast.report(Diagnostic::new(at.file_idx, at.line, at.col, msg));
 }
 
+/// Checks the statements after `all[i]`, which binds `holder` to the
+/// `frozen` lends, until the holder's borrow ends; a statement moving the
+/// holder whole into a new binding (`let moved = t;`) transfers the borrow
+/// (§9.6). True if one is wrong.
+fn check_holder(
+    ast: &mut Ast,
+    all: &[NodeId],
+    mut i: usize,
+    mut holder: Vec<String>,
+    frozen: &[Vec<String>],
+) -> bool {
+    loop {
+        let Some(mut last) = (i + 1..all.len())
+            .rev()
+            .find(|&k| mentions(ast, all[k], &holder))
+        else {
+            return false;
+        };
+        // A rebinding ends the borrow.
+        if let Some(k) = (i + 1..=last).find(|&k| rebinds(ast, all[k], &holder)) {
+            last = k;
+        }
+        let end = last_mention(ast, all[last], &holder);
+        for &k in &all[i + 1..=last] {
+            if let Some((at, f)) = first_use(ast, k, frozen, &holder)
+                // In the holder's last statement, the borrow ends
+                // where the holder is last named.
+                && (k != all[last] || pos(start(ast, at)) < end)
+            {
+                let (l, w) = (start(ast, at), frozen[f].clone());
+                // The shorter of the named and the lent path.
+                let what = path(ast, at).filter(|p| p.len() < w.len()).unwrap_or(w);
+                report(ast, l, &what, &show(&holder));
+                return true;
+            }
+        }
+        let Some(next) = moved_into(ast, all[last], &holder) else {
+            return false;
+        };
+        i = last;
+        holder = next;
+    }
+}
+
+/// The new holder when statement `s` moves `holder` whole into a binding.
+fn moved_into(ast: &Ast, s: NodeId, holder: &[String]) -> Option<Vec<String>> {
+    let NodeKind::VarDecl { names, inits, .. } = &ast.nodes[s].kind else {
+        return None;
+    };
+    (names.len() == 1 && inits.len() == 1 && path(ast, inits[0]).as_deref() == Some(holder))
+        .then(|| vec![names[0].clone()])
+}
+
 /// Checks every block and struct literal; true if one is wrong.
 pub fn check_freezing(ast: &mut Ast) -> bool {
     for n in 0..ast.nodes.len() {
@@ -274,33 +327,11 @@ pub fn check_freezing(ast: &mut Ast) -> bool {
             NodeKind::Block { stmts, tail, .. } => {
                 let mut all = stmts.clone();
                 all.extend(*tail);
-                for (i, &s) in all.iter().enumerate() {
-                    let Some((holder, frozen)) = binding(ast, s) else {
-                        continue;
-                    };
-                    let Some(mut last) = (i + 1..all.len())
-                        .rev()
-                        .find(|&k| mentions(ast, all[k], &holder))
-                    else {
-                        continue;
-                    };
-                    // A rebinding ends the borrow.
-                    if let Some(k) = (i + 1..=last).find(|&k| rebinds(ast, all[k], &holder)) {
-                        last = k;
-                    }
-                    let end = last_mention(ast, all[last], &holder);
-                    for &k in &all[i + 1..=last] {
-                        if let Some((at, f)) = first_use(ast, k, &frozen, &holder)
-                            // In the holder's last statement, the borrow ends
-                            // where the holder is last named.
-                            && (k != all[last] || pos(start(ast, at)) < end)
-                        {
-                            let (l, w) = (start(ast, at), frozen[f].clone());
-                            // The shorter of the named and the lent path.
-                            let what = path(ast, at).filter(|p| p.len() < w.len()).unwrap_or(w);
-                            report(ast, l, &what, &show(&holder));
-                            return true;
-                        }
+                for i in 0..all.len() {
+                    if let Some((holder, frozen)) = binding(ast, all[i])
+                        && check_holder(ast, &all, i, holder, &frozen)
+                    {
+                        return true;
                     }
                 }
             }

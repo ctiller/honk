@@ -147,6 +147,10 @@ impl PlaceState {
         self.lengths.remove(&(owner, path.to_vec()));
     }
 
+    pub(super) fn forget_owner_lengths(&mut self, owner: VarDefId) {
+        self.lengths.retain(|p, _| p.0 != owner);
+    }
+
     pub(super) fn set_length(&mut self, place: FieldPath, length: usize) {
         self.lengths.insert(place, length);
     }

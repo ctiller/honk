@@ -78,4 +78,20 @@ impl Check<'_> {
         }
         out
     }
+
+    /// An element projection: its index is evaluated after the array.
+    pub(super) fn index(
+        &mut self,
+        n: NodeId,
+        obj: NodeId,
+        idx: NodeId,
+        s: State,
+        moving: bool,
+    ) -> Exits {
+        let mut out = self.project(n, obj, s, moving);
+        if let Some(s) = out.next.take() {
+            out.merge(self.eval(idx, s, false));
+        }
+        out
+    }
 }

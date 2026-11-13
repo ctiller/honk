@@ -8,6 +8,7 @@ mod discharge;
 mod length_facts;
 mod place_state;
 mod projections;
+mod temporaries;
 mod variant_facts;
 #[derive(Clone, Default)]
 struct State(
@@ -173,6 +174,9 @@ impl Check<'_> {
             } else {
                 let mut step = self.eval(n, s, false);
                 let normal = step.next.take();
+                if normal.is_some() {
+                    self.discard(n);
+                }
                 escaped.merge(self.deferred(step, &defers));
                 out.next = normal;
             }
@@ -271,6 +275,9 @@ impl Check<'_> {
     fn eval_inner(&mut self, n: NodeId, mut s: State, moving: bool) -> Exits {
         match self.ast.nodes[n].kind.clone() {
             NodeKind::Ident { .. } => {
+                if moving {
+                    self.move_through_ref(n);
+                }
                 self.mention(n, &mut s, moving);
                 Exits::next(s)
             }
@@ -312,28 +319,7 @@ impl Check<'_> {
                 out
             }
             NodeKind::VarDecl { inits, by_ref, .. } => self.declare(n, inits, by_ref, s),
-            NodeKind::Return { vals, .. } => {
-                let first = vals.first().copied();
-                let first_lengths = first.map(|v| self.length_facts(v, &s)).unwrap_or_default();
-                let inputs = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| (v, self.moves_to(self.results.get(i).copied())))
-                    .collect::<Vec<_>>();
-                let mut out = self.sequence(inputs, s);
-                if let Some(s) = &mut out.next
-                    && let Some(v) = first
-                {
-                    s.3.result = s.3.converted(self.ast, v, self.results.first().copied());
-                    s.7.put_result_lengths(if first_lengths.is_empty() {
-                        self.length_facts(v, s)
-                    } else {
-                        first_lengths
-                    });
-                }
-                join(&mut out.returns, out.next.take());
-                out
-            }
+            NodeKind::Return { vals, .. } => self.ret(vals, s),
             NodeKind::Break(v) => {
                 let mut out = self.sequence(v.into_iter().map(|v| (v, moving)), s);
                 join(&mut out.breaks, out.next.take());
@@ -353,29 +339,9 @@ impl Check<'_> {
                     .collect::<Vec<_>>();
                 self.sequence(inputs, s)
             }
-            NodeKind::ArrayLit {
-                elems,
-                fill_val,
-                fill_count,
-                cap_expr,
-            } => {
-                let moving =
-                    self.ast.nodes[n]
-                        .expr_type
-                        .is_none_or(|t| match self.ast.types[t].kind {
-                            TypeKind::Array { sub, .. } => self.moves_to(Some(sub)),
-                            _ => true,
-                        });
-                self.sequence(
-                    elems
-                        .into_iter()
-                        .chain(fill_val)
-                        .map(|v| (v, moving))
-                        .chain(fill_count.into_iter().chain(cap_expr).map(|v| (v, false))),
-                    s,
-                )
-            }
+            NodeKind::ArrayLit { .. } => self.array_literal(n, s),
             NodeKind::Dot { obj, .. } => self.project(n, obj, s, moving),
+            NodeKind::Index { obj, idx } => self.index(n, obj, idx, s, moving),
             NodeKind::Unary { expr, .. } => self.eval(expr, s, false),
             NodeKind::WithExpr {
                 handler_args, body, ..
