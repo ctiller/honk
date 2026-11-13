@@ -17,7 +17,7 @@ struct Cell { t: i64, b: u64, s: i64, o: i64, n: i64 }
 
 struct Sto { first: i64, n: i64, serial: u64, live: bool }
 
-// An array's storage (language §3.3, §5): segments of cells in `apool`,
+// An array's storage (language §3.3, §5): segments of cells in the pools,
 // chained, so its elements never move as it grows (§5: memory below the
 // top never moves). It lives until the scope owning it ends: its owner, a
 // frame storage, and the cell there its handle (of type ht) was last
@@ -87,7 +87,12 @@ let INST_CALL: i64 = 4;       // a call re-entering a cycle: the callee's measur
 struct Wr { stream: i64, first: i64, n: i64 }
 
 root struct St {
-    heap: Cell[>..] = [],
+    // The storages' cells, a stack in eight pools of 2^25 cells, a cell's
+    // index running on from one pool into the next (each pool its own
+    // data-stack reservation, as the arrays' are).
+    hp0: Cell[>..] = [], hp1: Cell[>..] = [], hp2: Cell[>..] = [], hp3: Cell[>..] = [],
+    hp4: Cell[>..] = [], hp5: Cell[>..] = [], hp6: Cell[>..] = [], hp7: Cell[>..] = [],
+    hlen: i64 = 0,            // the cells the pools hold
     htop: i64 = 0,
     stos: Sto[>..] = [],
     stop: i64 = 0,
@@ -115,7 +120,13 @@ root struct St {
     dn: i64 = 0,
     arrs: ASto[>..] = [],
     asegs: ASeg[>..] = [],
-    apool: Cell[>..] = [],
+    // The arrays' cells, in eight pools of 2^25 cells each: a root
+    // struct's components each have a data-stack reservation of their own,
+    // so the cells a run may hold are bounded by its fuel, not one
+    // reservation. A cell's pool index is pool * 2^25 + its place there.
+    ap0: Cell[>..] = [], ap1: Cell[>..] = [], ap2: Cell[>..] = [], ap3: Cell[>..] = [],
+    ap4: Cell[>..] = [], ap5: Cell[>..] = [], ap6: Cell[>..] = [], ap7: Cell[>..] = [],
+    apn: i64 = 0,             // the next pool index a new segment takes
     afree: i64[>..] = [],     // per size class (2^k cells): a chain of free segments, or -1
     text: u8[>..] = [],       // texts being rendered: text[..ttop], nested prints above outer ones
     ttop: i64 = 0,
@@ -142,24 +153,27 @@ fn abort_at(pos: i64) -> Out { return Out { k: OUT_ABORT, code: 0, s: -1, o: 0, 
 fn stuck() -> Out { return Out { k: OUT_STUCK, code: 0, s: -1, o: 0, pos: 0 }; }
 fn ends(k: i64) -> Out { return Out { k: k, code: 0, s: -1, o: 0, pos: 0 }; }
 
-// Memory a run grows takes fuel, a cell a unit, so the fuel a run is given
-// bounds honki's own memory as it bounds its steps, and more fuel always
-// suffices (targets §5.1, §5.2); storage reused takes none.
-fn spend(st: St&, n: i64) {
-    if n <= 0 { return; }
-    st.fuel = if st.fuel > n { st.fuel - n } else { 0 };
+// Memory a run grows takes fuel, so the fuel a run is given bounds honki's
+// own memory as it bounds its steps, and more fuel always suffices
+// (targets §5.1, §5.2); storage reused takes none. A storage's cell takes
+// a unit (a call's temporaries stay until it returns); an array's, a unit
+// for eight (its segments are reused once it dies).
+fn spend(st: St&, units: i64) {
+    if units <= 0 { return; }
+    st.fuel = if st.fuel > units { st.fuel - units } else { 0 };
 }
 
 // A new storage of n unwritten cells.
 fn alloc(st: St&, n: i64) -> i64 {
-    spend(st, st.htop + n - st.heap.len);
+    spend(st, st.htop + n - st.hlen);
+    if st.htop + n > 8 * PCAP { st.fuel = 0; }   // past the last pool (past_pools)
     st.serial++;
     let sto = Sto { first: st.htop, n: n, serial: st.serial, live: true };
     if st.stop < st.stos.len { st.stos[st.stop] = sto; } else { st.stos.push(sto); }
     st.stop++;
     for i in 0..n {
         let c = Cell { t: -1, b: 0, s: -1, o: 0, n: 0 };
-        if st.htop < st.heap.len { st.heap[st.htop] = c; } else { st.heap.push(c); }
+        if st.htop < st.hlen { hset(st, st.htop, c); } else { hpush(st, c); }
         st.htop++;
     }
     return st.stop - 1;
@@ -198,12 +212,12 @@ fn aslot(st: St&, s: i64, o: i64) -> i64 {
 }
 
 fn cell(st: St&, s: i64, o: i64) -> Cell {
-    if s <= -2 { return st.apool[aslot(st, s, o)]; }
-    return st.heap[st.stos[s].first + o];
+    if s <= -2 { return pget(st, aslot(st, s, o)); }
+    return hget(st, st.stos[s].first + o);
 }
 fn put(st: St&, s: i64, o: i64, c: Cell) {
-    if s <= -2 { st.apool[aslot(st, s, o)] = c; return; }
-    st.heap[st.stos[s].first + o] = c;
+    if s <= -2 { pset(st, aslot(st, s, o), c); return; }
+    hset(st, st.stos[s].first + o, c);
     own(st, s, o, c);
 }
 
@@ -230,13 +244,98 @@ fn aseg(st: St&, n: i64) -> i64 {
         st.afree[c] = st.asegs[k].next;
         st.asegs[k].next = -1;
         let first = st.asegs[k].first;
-        for i in 0..size { st.apool[first + i] = Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }; }
+        for i in 0..size { pset(st, first + i, Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
         return k;
     }
-    spend(st, n);   // (the cells asked for: a segment's rounding takes none)
-    st.asegs.push(ASeg { first: st.apool.len, n: size, next: -1 });
-    for i in 0..size { st.apool.push(Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
+    spend(st, (n + 7) / 8);   // (the cells asked for: a segment's rounding takes none)
+    // A segment lies in one pool: past what is left of this one, the next.
+    if (st.apn & PMASK) + size > PCAP { st.apn = ((st.apn >> PSHIFT) + 1) << PSHIFT; }
+    if st.apn + size > 8 * PCAP { st.fuel = 0; }   // past the last pool (past_pools)
+    let first = st.apn;
+    st.asegs.push(ASeg { first: first, n: size, next: -1 });
+    for i in 0..size { ppush(st, first >> PSHIFT, Cell { t: -1, b: 0, s: -1, o: 0, n: 0 }); }
+    st.apn += size;
     return st.asegs.len - 1;
+}
+
+// Past the eighth pool a cell has nowhere to be: the run ends there as out
+// of fuel, before any cell past it is read or written in another's place.
+fn past_pools(st: St&) -> Cell {
+    st.fuel = 0;
+    return Cell { t: -1, b: 0, s: -1, o: 0, n: 0 };
+}
+
+let PSHIFT: i64 = 25;
+let PCAP: i64 = 33554432;   // 2^25 cells a pool
+let PMASK: i64 = 33554431;
+
+fn pget(st: St&, i: i64) -> Cell {
+    let j = i & PMASK;
+    match i >> PSHIFT {
+        0 => { return st.ap0[j]; }, 1 => { return st.ap1[j]; }, 2 => { return st.ap2[j]; }, 3 => { return st.ap3[j]; },
+        4 => { return st.ap4[j]; }, 5 => { return st.ap5[j]; }, 6 => { return st.ap6[j]; }, 7 => { return st.ap7[j]; },
+        _ => {},
+    }
+    return past_pools(st);
+}
+
+fn pset(st: St&, i: i64, c: Cell) {
+    let j = i & PMASK;
+    match i >> PSHIFT {
+        0 => { st.ap0[j] = c; }, 1 => { st.ap1[j] = c; }, 2 => { st.ap2[j] = c; }, 3 => { st.ap3[j] = c; },
+        4 => { st.ap4[j] = c; }, 5 => { st.ap5[j] = c; }, 6 => { st.ap6[j] = c; }, 7 => { st.ap7[j] = c; },
+        _ => { past_pools(st); },
+    }
+}
+
+fn hget(st: St&, i: i64) -> Cell {
+    let j = i & PMASK;
+    match i >> PSHIFT {
+        0 => { return st.hp0[j]; }, 1 => { return st.hp1[j]; }, 2 => { return st.hp2[j]; }, 3 => { return st.hp3[j]; },
+        4 => { return st.hp4[j]; }, 5 => { return st.hp5[j]; }, 6 => { return st.hp6[j]; }, 7 => { return st.hp7[j]; },
+        _ => {},
+    }
+    return past_pools(st);
+}
+
+fn hset(st: St&, i: i64, c: Cell) {
+    let j = i & PMASK;
+    match i >> PSHIFT {
+        0 => { st.hp0[j] = c; }, 1 => { st.hp1[j] = c; }, 2 => { st.hp2[j] = c; }, 3 => { st.hp3[j] = c; },
+        4 => { st.hp4[j] = c; }, 5 => { st.hp5[j] = c; }, 6 => { st.hp6[j] = c; }, 7 => { st.hp7[j] = c; },
+        _ => { past_pools(st); },
+    }
+}
+
+fn hpush(st: St&, c: Cell) {
+    match st.hlen >> PSHIFT {
+        0 => { st.hp0.push(c); }, 1 => { st.hp1.push(c); }, 2 => { st.hp2.push(c); }, 3 => { st.hp3.push(c); },
+        4 => { st.hp4.push(c); }, 5 => { st.hp5.push(c); }, 6 => { st.hp6.push(c); }, 7 => { st.hp7.push(c); },
+        _ => { past_pools(st); },
+    }
+    st.hlen++;
+}
+
+fn ppush(st: St&, p: i64, c: Cell) {
+    match p {
+        0 => { st.ap0.push(c); }, 1 => { st.ap1.push(c); }, 2 => { st.ap2.push(c); }, 3 => { st.ap3.push(c); },
+        4 => { st.ap4.push(c); }, 5 => { st.ap5.push(c); }, 6 => { st.ap6.push(c); }, 7 => { st.ap7.push(c); },
+        _ => { past_pools(st); },
+    }
+}
+
+// Segments chained for n cells, each within a pool: (first, last).
+fn asegs_for(st: St&, n: i64) -> i64, i64 {
+    let head = aseg(st, if n > PCAP { PCAP } else { n });
+    var tail = head;
+    var left = n - PCAP;
+    while left > 0 {
+        let k = aseg(st, if left > PCAP { PCAP } else { left });
+        st.asegs[tail].next = k;
+        tail = k;
+        left -= PCAP;
+    }
+    return head, tail;
 }
 
 // Array storage i dies: its segments are free for reuse.
@@ -258,8 +357,8 @@ fn adie(st: St&, i: i64) {
 // storage number.
 fn aalloc(st: St&, cells: i64) -> i64 {
     st.serial++;
-    let k = aseg(st, if cells > 0 { cells } else { 1 });
-    st.arrs.push(ASto { head: k, tail: k, cells: if cells > 0 { cells } else { 1 }, serial: st.serial, live: true, owner: st.frame });
+    let k, kt = asegs_for(st, if cells > 0 { cells } else { 1 });
+    st.arrs.push(ASto { head: k, tail: kt, cells: if cells > 0 { cells } else { 1 }, serial: st.serial, live: true, owner: st.frame });
     return -2 - (st.arrs.len - 1);
 }
 
@@ -269,9 +368,9 @@ fn agrow(st: St&, s: i64, cells: i64) {
     let i = -2 - s;
     if st.arrs[i].cells >= cells { return; }
     let more = if cells - st.arrs[i].cells > st.arrs[i].cells { cells - st.arrs[i].cells } else { st.arrs[i].cells };
-    let k = aseg(st, more);
+    let k, kt = asegs_for(st, more);
     st.asegs[st.arrs[i].tail].next = k;
-    st.arrs[i].tail = k;
+    st.arrs[i].tail = kt;
     st.arrs[i].cells += more;
 }
 
@@ -304,7 +403,7 @@ fn unit_cell() -> Cell { return scalar(-1, 0); }
 fn load(st: St&, s: i64, o: i64, n: i64) {
     if s <= -2 { for i in 0..n { push(st, cell(st, s, o + i)); } return; }
     let base = st.stos[s].first + o;
-    for i in 0..n { push(st, st.heap[base + i]); }
+    for i in 0..n { push(st, hget(st, base + i)); }
 }
 
 // Pops n cells into (s, o).
@@ -317,7 +416,7 @@ fn store(st: St&, s: i64, o: i64, n: i64) {
     }
     let base = st.stos[s].first + o;
     let top = st.sp - n;
-    for i in 0..n { st.heap[base + i] = st.vs[top + i]; own(st, s, o + i, st.vs[top + i]); }
+    for i in 0..n { hset(st, base + i, st.vs[top + i]); own(st, s, o + i, st.vs[top + i]); }
     st.sp = top;
 }
 

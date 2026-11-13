@@ -43,30 +43,46 @@ fn name_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64, amark:
     return m;
 }
 
-// Whether parameter i of top function t is a slice.
-fn slice_param(g: Prog&, a: hast::Ast&, t: i64, i: i64) -> bool {
-    match a.decls[g.tops[t]].d {
+// Whether parameter i of top function t holds a writable view, by its
+// type: a value made from it (a copy, a field, a call's result) may view
+// the caller's storage still. A generic function's, by its written type.
+fn view_param(g: Prog&, a: hast::Ast&, t: i64, i: i64) -> bool {
+    let d = g.tops[t];
+    for f in 0..g.fns.len {
+        if g.fns[f].decl == d && g.fns[f].tmpl < 0 && !g.fns[f].generic && i < g.fns[f].n { return wslice(g, g.pinfo[g.fns[f].first + i].ty, 0); }
+    }
+    match a.decls[d].d {
         Fn x => { if i < x.f.params.n { let ty = a.params[hast::at(a, x.f.params, i)].ty; if ty >= 0 { match a.types[ty].t { Slice _ => { return true; }, _ => {} } } } },
         _ => {},
     }
     return false;
 }
 
-// What a local initialized by e refers to as a destination: e names a
-// slice parameter (or a slice of one) or such a local; else nothing.
-fn view_alias(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, amark: i64) -> u64 {
-    var x = e;
-    match a.nodes[x].e { Slice s => { x = s.obj; }, _ => {} }
-    match a.nodes[x].e {
-        Ident q => {
-            if q.name.parts != 1 || q.name.global { return 0; }
-            let m = name_mask(g, a, src, t, q.name.tok, amark, true);
-            for i in 0..64 { if (m >> i) & 1 == 1 && !slice_param(g, a, t, i) { return 0; } }
-            return m;
-        },
+// Whether a value of type t holds a writable slice (§3.10), itself, in a
+// field, element or payload, or behind a reference.
+fn wslice(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Slice => { return u.b == 0; },
+        Ref => { return wslice(g, u.a, depth + 1); },
+        Array => { return wslice(g, u.a, depth + 1); },
+        Arr => { return wslice(g, u.a, depth + 1); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if wslice(g, g.flds[s.first + i].ty, depth + 1) { return true; } } },
+        Enum => { let e = g.enums[u.a]; for v in 0..e.n { let vi = g.vars[e.first + v]; for j in 0..vi.fn_ { if wslice(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } } } },
         _ => {},
     }
-    return 0;
+    return false;
+}
+
+// What a local initialized by e refers to as a destination: the parameters
+// it names whose type holds a writable view, and what locals it names
+// refer to.
+fn view_alias(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, amark: i64) -> u64 {
+    let m = dest_mask(g, a, src, t, e, amark);
+    var out: u64 = 0;
+    for i in 0..64 { if (m >> i) & 1 == 1 && view_param(g, a, t, i) { out = out | ((1 as u64) << i); } }
+    return out;
 }
 
 // The block holding node k in top function t: where a declaration there
@@ -304,43 +320,66 @@ fn apply_summary(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, a
         let sm = g.seff[g.sum_off[t] + d] as! u64;
         if sm == 0 || d >= fi.n { continue; }
         let pt = g.types[g.pinfo[fi.first + d].ty];
-        // A writable reference to a holder, or a slice of holders (it views
-        // the caller's array, §3.10).
-        let into = (pt.k == TK.Ref && pt.b != 1 && holds_view(g, pt.a)) || (pt.k == TK.Slice && pt.b == 0 && holds_view(g, pt.a));
+        // A writable reference to a holder, or a value holding a writable
+        // view of holders (it views the caller's array, §3.10).
+        let ref_in = pt.k == TK.Ref && pt.b != 1 && holds_view(g, pt.a);
+        let into = ref_in || (pt.k != TK.Ref && wslice(g, g.pinfo[fi.first + d].ty, 0) && holds_view(g, g.pinfo[fi.first + d].ty));
         if !into { continue; }
         let dx = arg_at(a, recv, args, d);
         if dx < 0 { continue; }
         outlives_store(g, a, src, f, recv, args, d, sm, dx);
-        // (A slice of a local array given for a slice parameter: the array.)
-        var dxp = strip_lend(a, dx);
-        match a.nodes[dxp].e { Slice s => { dxp = s.obj; }, _ => {} }
-        let hr = place_root(a, dxp);
-        if hr < 0 { continue; }
-        let k = scope_of(g, hr);
-        if k < 0 || g.scopes[k].is_ref { continue; }
-        for s in 0..fi.n {
-            if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
-            let sx = arg_at(a, recv, args, s);
-            if sx < 0 { continue; }
-            let st = g.types[g.pinfo[fi.first + s].ty];
-            if holds_view(g, g.pinfo[fi.first + s].ty) && st.k != TK.Ref { if may_elem(g, a, sx) { add_store(g, k, root(g, a, sx)); } continue; }
-            // A reference to an element, stored as itself: into its array.
-            if st.k == TK.Ref && !holds_view(g, st.a) {
-                let px = strip_lend(a, sx);
-                if is_place(g, a, px) && via_element(g, a, px) { add_store(g, k, owner(g, a, px)); }
-                continue;
-            }
-            if st.k != TK.Ref { continue; }
-            // A holder lent by reference: what it holds.
-            let sr = place_root(a, strip_lend(a, sx));
-            let k2 = if sr >= 0 { scope_of(g, sr) } else { -1 };
-            if k2 < 0 { continue; }
-            let h = g.scopes[k2];
-            add_store(g, k, Root { depth: h.rdepth, name: h.rname });
-            add_store(g, k, Root { depth: h.rdepth2, name: h.rname2 });
-            var x = h.xr;
-            while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        // The local holding the holders: a reference argument's own; a
+        // view's, the array it views.
+        var k = -1;
+        if ref_in {
+            let hr = place_root(a, strip_lend(a, dx));
+            if hr >= 0 { k = scope_of(g, hr); }
+        } else {
+            // (An array given for a view is viewed where it is stored.)
+            let dxs = strip_lend(a, dx);
+            let dt = g.nty[dxs];
+            let vr = if is_place(g, a, dxs) && dt >= 0 && (g.types[settle(g, dt)].k == TK.Array || g.types[settle(g, dt)].k == TK.Arr) { owner(g, a, dxs) } else { root(g, a, dxs) };
+            var j = g.scopes.len - 1;
+            while j >= 0 && k < 0 { if g.scopes[j].name == vr.name && g.scopes[j].depth == vr.depth && !g.scopes[j].is_ref { k = j; } j--; }
         }
+        if ref_in && k >= 0 && wslice(g, pt.a, 0) {
+            // What it refers to views an array of holders: that array is
+            // one too.
+            let h = g.scopes[k];
+            var j2 = g.scopes.len - 1;
+            while j2 >= 0 { if g.scopes[j2].name == h.rname && g.scopes[j2].depth == h.rdepth && !g.scopes[j2].is_ref { store_from_args(g, a, f, recv, args, d, sm, j2); } j2--; }
+        }
+        if k < 0 || g.scopes[k].is_ref { continue; }
+        store_from_args(g, a, f, recv, args, d, sm, k);
+    }
+}
+
+// Holder k now holds what f's parameters in sm, stored into parameter d,
+// may view: the roots of the arguments for them (§5.1).
+fn store_from_args(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, k: i64) {
+    let fi = g.fns[f];
+    for s in 0..fi.n {
+        if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
+        let sx = arg_at(a, recv, args, s);
+        if sx < 0 { continue; }
+        let st = g.types[g.pinfo[fi.first + s].ty];
+        if holds_view(g, g.pinfo[fi.first + s].ty) && st.k != TK.Ref { if may_elem(g, a, sx) { add_store(g, k, root(g, a, sx)); } continue; }
+        // A reference to an element, stored as itself: into its array.
+        if st.k == TK.Ref && !holds_view(g, st.a) {
+            let px = strip_lend(a, sx);
+            if is_place(g, a, px) && via_element(g, a, px) { add_store(g, k, owner(g, a, px)); }
+            continue;
+        }
+        if st.k != TK.Ref { continue; }
+        // A holder lent by reference: what it holds.
+        let sr = place_root(a, strip_lend(a, sx));
+        let k2 = if sr >= 0 { scope_of(g, sr) } else { -1 };
+        if k2 < 0 { continue; }
+        let h = g.scopes[k2];
+        add_store(g, k, Root { depth: h.rdepth, name: h.rname });
+        add_store(g, k, Root { depth: h.rdepth2, name: h.rname2 });
+        var x = h.xr;
+        while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
     }
 }
 

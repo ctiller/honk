@@ -23,6 +23,7 @@ import .array;
 import .roots;
 import .effects;
 import .patterns;
+import .places;
 
 // Brings a refinement's binder into scope at a fresh frame slot of type t
 // and checks its predicate; the slot's offset.
@@ -399,164 +400,6 @@ fn breaks(a: hast::Ast&, e: i64) -> bool {
     return false;
 }
 
-fn assignable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) { writable(g, a, src, e, true); }
-
-// Whether the place e may be written (§9.5): it names storage, is no
-// `let` binding, and is reached through no read-only path. `whole` is
-// false for `++`, `--` and compound assignment ("modify").
-fn writable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, whole: bool) {
-    if failed(g) { return; }
-    if !is_place(g, a, e) { error(g, a.nodes[e].pos, "cannot assign to this expression"); return; }
-    if read_only_path(g, a, e) {
-        error(g, a.nodes[e].pos, if whole { "cannot assign through this path (const, or a read-only instantiation, §9.5)" }
-            else { "cannot modify through this path (const, or a read-only instantiation, §9.5)" });
-        return;
-    }
-    let root = owned_root(g, a, e);
-    if root < 0 { return; }
-    if g.nres[root] == R_UPVAL {
-        // A free variable (§7.5): as writable as where it is declared.
-        let u = upvalue_scope(g, a, src, root);
-        if u >= 0 && !g.snaps[u].mutable && !g.snaps[u].is_ref {
-            var m: u8[>..] = [];
-            format(m, f"cannot assign to immutable binding {name_text(a, src, g.snaps[u].name)}");
-            error(g, a.nodes[e].pos, m);
-        }
-        return;
-    }
-    let k = scope_of(g, root);
-    // A let declared without a value is assigned once, whole (§4.4).
-    if k >= 0 && g.scopes[k].deferred && root == e && whole { return; }
-    if k >= 0 && !g.scopes[k].mutable && !g.nref[root] {
-        var m: u8[>..] = [];
-        format(m, f"cannot assign to immutable binding {name_text(a, src, g.scopes[k].name)}");
-        error(g, a.nodes[e].pos, m);
-    }
-}
-
-// Whether a branch's value is a read-only place (a block's tail).
-fn branch_ro(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    match a.nodes[e].e {
-        Block b => { return b.tail >= 0 && branch_ro(g, a, b.tail); },
-        _ => { return is_place(g, a, e) && read_only_path(g, a, e); },
-    }
-    return false;
-}
-
-// Whether `&x` (or a reference value) e refers to read-only storage.
-fn ref_of_read_only(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    match a.nodes[e].e {
-        Unary u => { if u.op == htok::Kind.BitAnd { return read_only_path(g, a, u.expr); } },
-        ProofBy p => { return ref_of_read_only(g, a, p.expr); },
-        _ => {},
-    }
-    let t = g.nty[e];
-    return t >= 0 && g.types[t].k == TK.Ref && g.types[t].b == 1;
-}
-
-// Whether a place is reached through a read-only path (§9.5): a const
-// local, a reference local or field whose target is read-only, a const
-// slice; `const` is shallow, so a writable slice or reference read from a
-// const value is still writable.
-fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    match a.nodes[e].e {
-        Ident _ => {
-            if g.nres[e] == R_GLOBAL { return true; }   // a constant (§11.1)
-            let k = scope_of(g, e);
-            return k >= 0 && g.scopes[k].ro;
-        },
-        Dot d => {
-            if g.nref[e] { return field_ref_ro(g, d.obj, e); }
-            if field_const(g, d.obj, e) { return true; }
-            let ot = g.nty[d.obj];
-            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 1; }
-            return read_only_path(g, a, d.obj);
-        },
-        ProofBy p => { return read_only_path(g, a, p.expr); },
-        Excl x => { return read_only_path(g, a, x.expr); },
-        Index x => {
-            let ot = g.nty[x.obj];
-            if ot < 0 { return false; }
-            let u = g.types[ot];
-            if u.k == TK.Slice { return u.b == 1; }
-            return read_only_path(g, a, x.obj);
-        },
-        _ => { return false; },
-    }
-    return false;
-}
-
-// Whether the field read by Dot e (on obj) is declared const.
-fn field_const(g: Prog&, obj: i64, e: i64) -> bool {
-    var ot = g.nty[obj];
-    if ot < 0 { return false; }
-    if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
-    let u = g.types[ot];
-    if u.k != TK.Struct { return false; }
-    let si = g.structs[u.a];
-    for i in 0..si.n { let f = g.flds[si.first + i]; if f.offset == g.naux[e] && f.cnst { return true; } }
-    return false;
-}
-
-// Whether the reference field read by Dot e (on obj) has a const type.
-fn field_ref_ro(g: Prog&, obj: i64, e: i64) -> bool {
-    var ot = g.nty[obj];
-    if ot < 0 { return false; }
-    if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
-    let u = g.types[ot];
-    if u.k != TK.Struct { return false; }
-    let si = g.structs[u.a];
-    for i in 0..si.n {
-        let f = g.flds[si.first + i];
-        if f.offset == g.naux[e] && g.types[f.ty].k == TK.Ref { return g.types[f.ty].b == 1; }
-    }
-    return false;
-}
-
-// The local a place starts from (through fields and array elements, not
-// through slices), or -1.
-// The local whose own storage a place is in: none (-1) when the path goes
-// through a reference or a slice, whose target is someone else's storage.
-fn owned_root(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
-    match a.nodes[e].e {
-        Excl x => { return owned_root(g, a, x.expr); },
-        Ident _ => { return e; },
-        Dot d => {
-            if g.nref[e] { return -1; }
-            let ot = g.nty[d.obj];
-            if ot >= 0 && g.types[ot].k == TK.Ref { return -1; }
-            return owned_root(g, a, d.obj);
-        },
-        Index x => {
-            let ot = g.nty[x.obj];
-            if ot >= 0 && g.types[ot].k == TK.Slice { return -1; }
-            return owned_root(g, a, x.obj);
-        },
-        _ => { return -1; },
-    }
-    return -1;
-}
-
-fn place_root(a: hast::Ast&, e: i64) -> i64 {
-    match a.nodes[e].e {
-        Excl x => { return place_root(a, x.expr); },
-        Ident _ => { return e; },
-        Dot d => { return place_root(a, d.obj); },
-        Index x => { return place_root(a, x.obj); },
-        _ => { return -1; },
-    }
-    return -1;
-}
-
-// The scope of local e (a node naming a local of this function), or -1.
-fn scope_of(g: Prog&, e: i64) -> i64 { return if g.nres[e] == R_LOCAL { lookup_by_offset(g, g.naux[e]) } else { -1 }; }
-
-fn lookup_by_offset(g: Prog&, off: i64) -> i64 {
-    var i = g.scopes.len - 1;
-    while i >= g.sfloor { if g.scopes[i].offset == off && !g.scopes[i].fnv { return i; } i--; }
-    return -1;
-}
-
 fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::DeclKind, names: hast::List, tn: i64, inits: hast::List, rebind: bool) {
     let pos = a.nodes[e].pos;
     if names.n == 1 && inits.n == 0 && !rebind {
@@ -564,7 +407,8 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
         // (§4.4, the move pass judges that).
         if tn < 0 { error(g, pos, "a declaration without a value declares its type"); return; }
         let dt = resolve(g, a, src, tn);
-        if is_root(g, dt) {
+        fixed_mode(g, a, src, pos, dt, 0); if failed(g) { return; }
+        if is_root(g, dt) || non_fixed(g, dt) || (g.types[dt].k == TK.Enum && g.types[dt].b == 1) {
             var m: u8[>..] = [];
             m.append("a value of type ");
             type_name(g, a, src, dt, m);

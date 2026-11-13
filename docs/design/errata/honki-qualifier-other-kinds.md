@@ -1,8 +1,8 @@
-# honki's qualifier lookup sees only variables
+# honki's qualifier lookup misses aliases, functions and later declarations
 
-`honki/check/names.honk`'s `qualifier_var` reports only a local, parameter
-or namespace global, but language §11.1 looks up `a` in `a::x` as any
-name: honki accepts `fn run<geo>(x: geo) -> i64 { geo::area() }`, a
-block's `struct geo` before `geo::area()`, `fn f<std>(x: std) -> i64 {
-std::last(xs) }`, and a global `let geo = 1;` beside `fn geo::area()`,
-which honk0 and honkc reject. Fix: report a hiding declaration of any kind.
+honki accepts `geo::area()` where `geo` is hidden by a block's `type geo =
+i64;`, by a block's `struct geo` declared after the use (language §11.1
+puts a block's declarations in scope throughout it), or by a `type geo` or
+`fn geo` at the top of the namespace in use. Fix: `type_hides` and
+`decl_hides` cover aliases and functions, without `dpos < pos` for block
+declarations.
