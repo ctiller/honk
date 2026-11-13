@@ -304,16 +304,19 @@ impl<'a> TypeCheck<'a> {
             op: TType::Minus,
             expr: child,
         } = self.ast.nodes[n].kind
-            && let NodeKind::FltLit { val, .. } = self.ast.nodes[child].kind
+            && let NodeKind::FltLit { val, attr } = &self.ast.nodes[child].kind
         {
             let line = self.ast.nodes[n].line;
-            return Some(self.ast.new_node(
-                NodeKind::FltLit {
-                    val: -val,
-                    attr: String::new(),
-                },
-                line,
-            ));
+            // The text keeps the literal's value at f32 (§6.3).
+            let attr = if attr.is_empty() {
+                String::new()
+            } else {
+                format!("-{attr}")
+            };
+            return Some(
+                self.ast
+                    .new_node(NodeKind::FltLit { val: -val, attr }, line),
+            );
         }
 
         'named: {
@@ -376,10 +379,12 @@ impl<'a> TypeCheck<'a> {
                                 if matches!(
                                     self.ast.types[t_val].kind,
                                     TypeKind::PrimFloat { is_f32: true }
-                                ) && let NodeKind::FltLit { ref mut val, .. } =
-                                    self.ast.nodes[c].kind
+                                ) && let NodeKind::FltLit {
+                                    ref mut val,
+                                    ref attr,
+                                } = self.ast.nodes[c].kind
                                 {
-                                    *val = (*val as f32) as f64;
+                                    *val = flt_at_f32(*val, attr);
                                 }
                                 return Some(c);
                             }

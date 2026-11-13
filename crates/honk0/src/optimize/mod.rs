@@ -245,13 +245,21 @@ impl<'a> Optimizer<'a> {
             NodeKind::FltLit { val, attr } => {
                 let is_f32_val = lit_type.is_some_and(|t| is_f32(&self.ast.types[t]));
                 let v = if is_f32_val {
-                    (*val as f32) as f64
+                    flt_at_f32(*val, attr)
                 } else {
                     *val
                 };
+                // The text gives a literal's value at its own type: an f64
+                // one used at f32 (an adaptable `let`'s, §6.3) rounds that
+                // f64 value.
+                let use_f32 = use_type.map_or(is_f32_val, |t| is_f32(&self.ast.types[t]));
                 NodeKind::FltLit {
                     val: v,
-                    attr: attr.clone(),
+                    attr: if use_f32 == is_f32_val {
+                        attr.clone()
+                    } else {
+                        String::new()
+                    },
                 }
             }
             NodeKind::BoolLit(b) => NodeKind::BoolLit(*b),

@@ -41,9 +41,10 @@ impl<'a> CodeGen<'a> {
                 true
             }
             TypeKind::PrimFloat { is_f32 } => {
-                let NodeKind::FltLit { val, .. } = self.ast.nodes[n].kind else {
+                let NodeKind::FltLit { val, ref attr } = self.ast.nodes[n].kind else {
                     return false;
                 };
+                let val = if is_f32 { flt_at_f32(val, attr) } else { val };
                 *out = Self::flt_str(val, is_f32);
                 true
             }
@@ -336,7 +337,7 @@ impl<'a> CodeGen<'a> {
         let mut body = std::mem::take(&mut self.body);
         let decls = self.hoist_aggregate_decls(&mut body);
         self.body = body;
-        let mut f = String::from("static void gs_init_globals(void) {\n");
+        let mut f = String::from("static void gs_init_globals(void *gs_a) {\n    (void)gs_a;\n");
         f.push_str(&prune_dead_locals(&format!("{decls}{}", self.body)));
         f.push_str("}\n\n");
         self.code.push_str(&f);
@@ -465,9 +466,8 @@ impl<'a> CodeGen<'a> {
         for q in &qnames {
             self.code.push_str(&format!("    gs_qinit(&{q});\n"));
         }
-        self.code.push_str(
-            "    gs_register_syms(GS_FN_SYMS_PTR, GS_FN_SYMS_CNT);\n    gs_gl = &gs_globals_main;\n    gs_init_globals();\n    gs_program_initialized = 1;\n}\n\n"
-        );
+        let tail = Self::program_init_tail();
+        self.code.push_str(&tail);
         if self.library {
             let mc = self.main_call();
             self.code.push_str(&format!("void honk_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_program_init(argc, argv);\n{mc}}}\n\nvoid honk_exit(void) {{\n    if (!gs_program_initialized) return;\n    gs_rt_stop();\n    free(gs_stks);\n    gs_stks = NULL;\n    gs_nstks = 0;\n"));

@@ -163,11 +163,8 @@ impl<'a> TypeCheck<'a> {
         let candidate = |tc: &Self, s: NodeId| match tc.ast.nodes[s].kind {
             NodeKind::FnDecl(sf) => {
                 let f = &tc.ast.functions[sf];
-                let skip = f.is_generic()
-                    || !tc.ast.nodes[s].expansion_trace.is_empty()
-                    || f.broken_sig
-                    || f.body.is_none()
-                    || f.name.contains("__with");
+                let skip =
+                    f.is_generic() || f.broken_sig || f.body.is_none() || f.name.contains("__with");
                 (!skip).then_some(sf)
             }
             _ => None,

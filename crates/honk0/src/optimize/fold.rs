@@ -67,8 +67,16 @@ impl<'a> Optimizer<'a> {
                                     return self.new_int(n, -val);
                                 }
                             }
-                        } else if let NodeKind::FltLit { val, .. } = self.ast.nodes[new_expr].kind {
-                            return self.new_flt(n, -val);
+                        } else if let NodeKind::FltLit { val, ref attr } =
+                            self.ast.nodes[new_expr].kind
+                        {
+                            let at_f32 = [n, new_expr].iter().any(|&m| {
+                                self.ast.nodes[m]
+                                    .expr_type
+                                    .is_some_and(|t| is_f32(&self.ast.types[t]))
+                            });
+                            let v = if at_f32 { flt_at_f32(val, attr) } else { val };
+                            return self.new_flt(n, -v);
                         }
                     }
                     TType::BitNot => {
@@ -164,21 +172,21 @@ impl<'a> Optimizer<'a> {
                     return c.unwrap_or(n);
                 }
 
-                if let (NodeKind::FltLit { val: lf, .. }, NodeKind::FltLit { val: rf, .. }) =
-                    (&self.ast.nodes[left].kind, &self.ast.nodes[right].kind)
+                if let (
+                    NodeKind::FltLit { val: lf, attr: la },
+                    NodeKind::FltLit { val: rf, attr: ra },
+                ) = (&self.ast.nodes[left].kind, &self.ast.nodes[right].kind)
                 {
+                    let (lf32, rf32) = (flt_at_f32(*lf, la), flt_at_f32(*rf, ra));
                     let (lf, rf) = (*lf, *rf);
-                    let f32_op = self.ast.nodes[left]
-                        .expr_type
-                        .is_some_and(|t| is_f32(&self.ast.types[t]))
-                        && self.ast.nodes[right]
+                    // Literals adapted to f32 are rounded there, once (§6.3).
+                    let at_f32 = |m: NodeId| {
+                        self.ast.nodes[m]
                             .expr_type
-                            .is_some_and(|t| is_f32(&self.ast.types[t]));
-                    let (a, b) = if f32_op {
-                        ((lf as f32) as f64, (rf as f32) as f64)
-                    } else {
-                        (lf, rf)
+                            .is_some_and(|t| is_f32(&self.ast.types[t]))
                     };
+                    let f32_op = (at_f32(left) && at_f32(right)) || at_f32(n);
+                    let (a, b) = if f32_op { (lf32, rf32) } else { (lf, rf) };
                     match op {
                         TType::Plus => {
                             return self.new_flt(
@@ -445,11 +453,15 @@ impl<'a> Optimizer<'a> {
                     }
                     return n;
                 }
-                if let NodeKind::FltLit { val, .. } = self.ast.nodes[child].kind {
+                if let NodeKind::FltLit { val, ref attr } = self.ast.nodes[child].kind {
                     let is_f32_lit = self.ast.nodes[child]
                         .expr_type
                         .is_some_and(|t| is_f32(&self.ast.types[t]));
-                    let d = if is_f32_lit { (val as f32) as f64 } else { val };
+                    let d = if is_f32_lit {
+                        flt_at_f32(val, attr)
+                    } else {
+                        val
+                    };
                     match self.ast.types[tt].kind {
                         TypeKind::PrimInt(storage) => {
                             if (-9223372036854775808.0..9223372036854775808.0).contains(&d) {

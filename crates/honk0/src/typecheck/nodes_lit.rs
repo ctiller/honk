@@ -86,8 +86,8 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn check_flt_lit(&mut self, n: NodeId) -> Val {
-        let val = match self.ast.nodes[n].kind {
-            NodeKind::FltLit { val, .. } => val,
+        let (val, val32) = match &self.ast.nodes[n].kind {
+            NodeKind::FltLit { val, attr } => (*val, flt_at_f32(*val, attr)),
             _ => unreachable!(),
         };
         if let Some(ft) = self.ast.nodes[n].fixed_type {
@@ -100,6 +100,7 @@ impl<'a> TypeCheck<'a> {
             ty: Some(self.ast.flt_types[1]),
             ck: ConstKind::Flt,
             fval: val,
+            fval32: Some(val32),
             ..Default::default()
         }
     }
