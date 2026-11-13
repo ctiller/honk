@@ -128,12 +128,28 @@ fn parse_decl(line: &str) -> Option<(&str, Option<&str>, bool)> {
     Some((name, init, lhs.as_bytes()[sp] == b'*'))
 }
 
+/// Whether `line` is a label (`L<n>:;`) no `goto` in `body` names: a
+/// branch folded on a constant emits none to its false label.
+fn unused_label(line: &str, body: &str) -> bool {
+    let Some(name) = line.trim().strip_suffix(":;") else {
+        return false;
+    };
+    let digits = name.strip_prefix('L').unwrap_or("");
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !body.contains(&format!("goto {name};"))
+}
+
 /// Drops the declarations nothing reads where that changes nothing (no
-/// initializer, or a saved stack mark) and marks the rest unused.
+/// initializer, or a saved stack mark) and the labels nothing jumps to,
+/// and marks the rest unused.
 pub fn prune_dead_locals(body: &str) -> String {
     let uses = count_uses(body);
     let mut out = String::with_capacity(body.len());
     for line in body.split_inclusive('\n') {
+        if unused_label(line, body) {
+            continue;
+        }
         let decl = parse_decl(line.trim_end_matches('\n'));
         let Some((name, init, ptr)) = decl else {
             out.push_str(line);
