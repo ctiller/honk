@@ -361,6 +361,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.fn_depth += 1;
             let saved_fn = self.cur_fn.replace(fn_id);
             let b = self.parse_block_expr();
+            if self.ast.functions[fn_id].rets.len() > 1 {
+                self.forward_tail_call(b);
+            }
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
                 by_block = Some(self.parse_block_expr());
@@ -622,5 +625,30 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.ast.topdecls.push(node_id);
         }
         node_id
+    }
+
+    /// A tail call in the body of a function with several results forwards
+    /// them all, as `return f()` does (§7.1).
+    fn forward_tail_call(&mut self, b: NodeId) {
+        let NodeKind::Block { tail: Some(t), .. } = self.ast.nodes[b].kind else {
+            return;
+        };
+        if !matches!(self.ast.nodes[t].kind, NodeKind::Call { .. }) {
+            return;
+        }
+        let line = self.ast.nodes[t].line;
+        let r = self.ast.new_node(
+            NodeKind::Return {
+                vals: vec![t],
+                from: String::new(),
+                ns: crate::parser::capability::TAIL_FORWARD.to_string(),
+            },
+            line,
+        );
+        let r = self.ast.finish(r, self.prev_loc());
+        if let NodeKind::Block { stmts, tail, .. } = &mut self.ast.nodes[b].kind {
+            stmts.push(r);
+            *tail = None;
+        }
     }
 }

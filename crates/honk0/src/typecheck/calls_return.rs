@@ -37,6 +37,13 @@ impl<'a> TypeCheck<'a> {
                     tf = i as isize;
                 }
             }
+            if tf < 0 && self.foreign_returns {
+                for v in vals_nodes {
+                    self.check_v(v, None);
+                }
+                self.reachable = false;
+                return;
+            }
             if tf < 0 {
                 self.error(r, format!("return from {from}: no enclosing call of {from} on this compile-time call path"));
             }
@@ -151,6 +158,10 @@ impl<'a> TypeCheck<'a> {
                 become_void = true;
             } else {
                 if v.ty == Some(self.ast.void_type) {
+                    if ns == crate::parser::capability::TAIL_FORWARD {
+                        let sf_name = &self.ast.functions[self.frames[tf_idx].sf.unwrap()].name;
+                        self.error(r, format!("function {sf_name} must return value(s)"));
+                    }
                     self.error(r, "cannot return a valueless expression");
                 }
                 vals.push(v);

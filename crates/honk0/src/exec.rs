@@ -355,15 +355,14 @@ fn verify_job_output(
             }
         }
     }
-    if let Some(wrong_err) = &job.fm.wrong_stderr {
-        let mut markers = wrong_err.lines().map(str::trim).filter(|l| !l.is_empty());
-        if markers.clone().next().is_some() && markers.all(|m| stderr.contains(m)) {
-            return Err(format!(
-                "{}: matched negative oracle wrong_stderr\n--- got stderr:\n{}",
-                job.label,
-                preview_text(&stderr)
-            ));
-        }
+    if let Some(wrong_err) = &job.fm.wrong_stderr
+        && crate::tool_cases::wrong_lines_match(&stderr, wrong_err) == Some(true)
+    {
+        return Err(format!(
+            "{}: matched negative oracle wrong_stderr\n--- got stderr:\n{}",
+            job.label,
+            preview_text(&stderr)
+        ));
     }
     // Compared exactly, trailing newlines included (testing.md).
     if let Some(want) = &job.fm.stdout

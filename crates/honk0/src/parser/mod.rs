@@ -40,6 +40,8 @@ pub struct Parser<'a, 'b> {
     pub in_fields: bool,
     pub stmt_level: bool,
     pub stmt_ended: bool,
+    /// The last parenthesized expression parsed, with its `(`.
+    pub last_paren: Option<(NodeId, Line)>,
     pub had_error: bool,
     pub bail_out: bool,
     last_fail_pos: usize,
@@ -71,6 +73,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             in_fields: false,
             stmt_level: false,
             stmt_ended: false,
+            last_paren: None,
             had_error: false,
             bail_out: false,
             last_fail_pos: usize::MAX,
@@ -268,6 +271,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 (cur_ns, first)
             }
+        }
+    }
+
+    /// A struct, enum, or type declared in a block takes no namespace (§3.2).
+    pub fn no_local_namespace(&mut self, is_local: bool) {
+        if is_local && (self.lex.token == TType::ColonColon || self.lex.next == TType::ColonColon) {
+            let at = self.loc();
+            self.fail_at(at, "a type declared in a block takes no namespace (§3.2)");
         }
     }
 

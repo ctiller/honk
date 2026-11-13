@@ -12,6 +12,8 @@ use crate::token::TType;
 pub const EXIT_RESUME: &str = "#resume";
 pub const EXIT_UNWIND: &str = "#unwind";
 pub const EXIT_BECOME: &str = "#become";
+/// The `ns` of the `return` a forwarding tail call becomes (§7.1).
+pub const TAIL_FORWARD: &str = "#tail";
 
 /// The unit type `()` is the prelude's empty struct `platform::Unit`.
 pub const UNIT_NS: &str = "platform";

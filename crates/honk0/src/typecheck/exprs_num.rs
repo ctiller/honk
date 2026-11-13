@@ -56,11 +56,13 @@ impl<'a> TypeCheck<'a> {
     /// (`-1 << k`) is named itself, while a literal operand is part of the
     /// expression it appears in.
     fn binary_operand(&self, at: NodeId, left: bool) -> NodeId {
-        if let NodeKind::Binary { lhs, rhs, .. } = self.ast.nodes[at].kind {
-            // At the operand that does not fit.
-            return if left { lhs } else { rhs };
+        match self.ast.nodes[at].kind {
+            // At the operand, or the range bound (§6.5), that does not fit.
+            NodeKind::Binary { lhs, rhs, .. } | NodeKind::RangeExpr { lo: lhs, hi: rhs } => {
+                if left { lhs } else { rhs }
+            }
+            _ => at,
         }
-        at
     }
 
     pub fn unify_numeric(

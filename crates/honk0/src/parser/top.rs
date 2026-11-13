@@ -391,6 +391,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Struct);
         let name_loc = self.loc();
+        self.no_local_namespace(is_local);
         let (ns, name) = self.parse_decl_name("struct declaration");
         let saved = self.current_generics.len();
         let generics = self.parse_generic_params();
@@ -468,6 +469,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Enum);
         let name_loc = self.loc();
+        self.no_local_namespace(is_local);
         let (ns, name) = self.parse_decl_name("enum declaration");
         // A module's own declaration shadows the prelude's (`Result`).
         let shadowed = self.ast.prelude_file == Some(self.file_idx)
@@ -578,6 +580,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let doc = self.lex.leading_doc.clone();
         self.expect(TType::Type);
         let name_loc = self.loc();
+        self.no_local_namespace(is_local);
         let (ns, name) = self.parse_decl_name("type alias");
         self.check_not_redeclared(&ns, &name, "type", name_loc);
         let qname = Ast::qualified_name(&ns, &name);

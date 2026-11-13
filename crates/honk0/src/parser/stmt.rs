@@ -128,6 +128,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.stmt_level = false;
             let s_line = self.loc();
             if !self.stmt_ended {
+                self.check_target(e);
                 match self.lex.token {
                     TType::Assign
                     | TType::DotAssign
@@ -478,7 +479,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut targets = vec![first];
         while self.lex.token == TType::Comma {
             self.advance();
-            targets.push(self.parse_expr());
+            let t = self.parse_expr();
+            self.reject_paren_target(t);
+            targets.push(t);
         }
         match self.lex.token {
             TType::DotAssign
@@ -591,12 +594,47 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.finish(id, self.prev_loc())
     }
 
+    /// Rejects an assignment target that is parenthesized as a whole: an
+    /// lvalue never is (§14.1).
+    fn reject_paren_target(&mut self, e: NodeId) {
+        if let Some((p, at)) = self.last_paren
+            && p == e
+        {
+            self.fail_at(at, "an assignment target is never parenthesized (§14.1)");
+        }
+    }
+
+    /// Rejects `e` as a parenthesized target when an assignment follows.
+    fn check_target(&mut self, e: NodeId) {
+        if matches!(
+            self.lex.token,
+            TType::Assign
+                | TType::DotAssign
+                | TType::PlusEq
+                | TType::MinusEq
+                | TType::MulEq
+                | TType::DivEq
+                | TType::ModEq
+                | TType::AndEq
+                | TType::OrEq
+                | TType::XorEq
+                | TType::ShlEq
+                | TType::ShrEq
+                | TType::Inc
+                | TType::Dec
+                | TType::Comma
+        ) {
+            self.reject_paren_target(e);
+        }
+    }
+
     pub fn parse_expr_statement(&mut self) -> NodeId {
         self.stmt_level = true;
         self.stmt_ended = false;
         let e = self.parse_expr();
         self.stmt_level = false;
         let line = self.loc();
+        self.check_target(e);
         match self.lex.token {
             TType::Assign
             | TType::DotAssign

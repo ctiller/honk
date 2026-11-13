@@ -83,9 +83,9 @@ let a = area(s);     // s: Shape — dispatches on the tag, like a match
 
 * Variant types (`Shape.Circle`) are first-class types, usable directly and
   behind references (`Shape.Circle&`). A variant value converts implicitly to
-  its ADT where the ADT is expected, and an array literal or branch join of
-  different variants of one ADT has the ADT type (`[K.Drop, K.Keep]` is a
-  `K[2]`).
+  its ADT where the ADT is expected. A branch join of different variants of
+  one ADT has the ADT type, and so does an array literal of its variants,
+  even all of one variant (`[K.Drop, K.Drop]` is a `K[2]`, §4.2).
 * Calling an overload set with the ADT type (or a reference to it)
   performs tag dispatch via jump table. Exhaustiveness is checked as for
   `match`: every variant must have exactly one applicable overload, and

@@ -5,6 +5,12 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn check_stmt_expr(&mut self, n: NodeId) {
+        if matches!(
+            self.ast.nodes[n].kind,
+            NodeKind::StructDecl(_) | NodeKind::EnumDecl(_) | NodeKind::AliasDecl(_)
+        ) {
+            return self.erase_type_decl(n);
+        }
         let saved_dest = std::mem::take(&mut self.curdst);
         let saved_inreturn = std::mem::replace(&mut self.inreturn, false);
         let pushed = self.descend(n);

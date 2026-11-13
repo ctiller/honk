@@ -63,7 +63,10 @@ Array types provide members invocable as methods via UFCS (`a.push(v)`):
 * Self-relative references must resolve to element starts within the payload.
 
 Validation failure returns an empty container and `false`, preventing
-unverified pointers or partial structures from escaping. Success constructs an
+unverified pointers or partial structures from escaping. So
+`from_bytes<T[>..]>` whose `T` holds a plain or pool-relative reference,
+or `from_bytes<T[>..<]>` whose `T` holds a relative one, is a compile
+error. Success constructs an
 independently owned copy.
 
 ## Standard library

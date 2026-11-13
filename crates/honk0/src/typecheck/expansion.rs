@@ -316,75 +316,91 @@ impl<'a> TypeCheck<'a> {
             ));
         }
 
-        if let NodeKind::Ident { name, ns } = &self.ast.nodes[n].kind {
-            let (name, ns) = (name.clone(), ns.clone());
-            if let Some(g) = self.ast.lookup_global(&name, &ns) {
-                let (is_var, inits, defs, g_ty) = match &self.ast.nodes[g].kind {
-                    NodeKind::VarDecl {
-                        is_var, inits, ty, ..
-                    } => (*is_var, inits.clone(), self.ast.nodes[g].defs.clone(), *ty),
-                    _ => unreachable!(),
-                };
-                if !is_var && inits.len() == 1 && !defs.is_empty() {
-                    if !visiting.insert(g) {
-                        self.error(n, "cycle in const for constant initializer");
-                    }
-                    use_ctx.named = Some(defs[0]);
-                    self.rely_on_constant(&mut use_ctx, defs[0]);
-                    let mut c = self.expansion_constant(inits[0], visiting)?;
-                    visiting.remove(&g);
-                    let t = self.ast.vardefs[defs[0]].ty.or(g_ty);
-                    let is_flt_t = t.is_some_and(|tv| {
-                        matches!(self.ast.types[tv].kind, TypeKind::PrimFloat { .. })
-                    });
-                    if is_flt_t {
-                        let t_val = t.unwrap();
-                        if let NodeKind::IntLit { val, is_uns, .. } = self.ast.nodes[c].kind {
-                            let fval = if is_uns {
-                                val as u64 as f64
-                            } else {
-                                val as f64
-                            };
-                            let line = self.ast.nodes[n].line;
-                            c = self.ast.new_node(
-                                NodeKind::FltLit {
-                                    val: fval,
-                                    attr: String::new(),
-                                },
-                                line,
-                            );
+        'named: {
+            if let NodeKind::Ident { name, ns } = &self.ast.nodes[n].kind {
+                let (name, ns) = (name.clone(), ns.clone());
+                if let Some(g) = self.ast.lookup_global(&name, &ns) {
+                    let (is_var, inits, defs, g_ty) = match &self.ast.nodes[g].kind {
+                        NodeKind::VarDecl {
+                            is_var, inits, ty, ..
+                        } => (*is_var, inits.clone(), self.ast.nodes[g].defs.clone(), *ty),
+                        _ => unreachable!(),
+                    };
+                    if !is_var && inits.len() == 1 && !defs.is_empty() {
+                        if !visiting.insert(g) {
+                            self.error(n, "cycle in const for constant initializer");
                         }
-                        if matches!(self.ast.nodes[c].kind, NodeKind::FltLit { .. }) {
-                            if g_ty.is_some() || !self.ast.vardefs[defs[0]].const_lit {
-                                let plain_t = self.ast.plain_of(t_val);
-                                self.ast.nodes[c].fixed_type = Some(plain_t);
+                        // A non-scalar named constant is listed by its name, and
+                        // float arithmetic makes no named constant (§3.1).
+                        if matches!(
+                            self.ast.nodes[inits[0]].kind,
+                            NodeKind::ArrayLit { .. } | NodeKind::StructLit { .. }
+                        ) && self.const_expr(inits[0], 0)
+                        {
+                            visiting.remove(&g);
+                            return Some(clone_tree(self.ast, n));
+                        }
+                        if self.float_arith(inits[0]) {
+                            break 'named;
+                        }
+                        use_ctx.named = Some(defs[0]);
+                        self.rely_on_constant(&mut use_ctx, defs[0]);
+                        let mut c = self.expansion_constant(inits[0], visiting)?;
+                        visiting.remove(&g);
+                        let t = self.ast.vardefs[defs[0]].ty.or(g_ty);
+                        let is_flt_t = t.is_some_and(|tv| {
+                            matches!(self.ast.types[tv].kind, TypeKind::PrimFloat { .. })
+                        });
+                        if is_flt_t {
+                            let t_val = t.unwrap();
+                            if let NodeKind::IntLit { val, is_uns, .. } = self.ast.nodes[c].kind {
+                                let fval = if is_uns {
+                                    val as u64 as f64
+                                } else {
+                                    val as f64
+                                };
+                                let line = self.ast.nodes[n].line;
+                                c = self.ast.new_node(
+                                    NodeKind::FltLit {
+                                        val: fval,
+                                        attr: String::new(),
+                                    },
+                                    line,
+                                );
                             }
-                            if matches!(
-                                self.ast.types[t_val].kind,
-                                TypeKind::PrimFloat { is_f32: true }
-                            ) && let NodeKind::FltLit { ref mut val, .. } =
-                                self.ast.nodes[c].kind
-                            {
-                                *val = (*val as f32) as f64;
+                            if matches!(self.ast.nodes[c].kind, NodeKind::FltLit { .. }) {
+                                if g_ty.is_some() || !self.ast.vardefs[defs[0]].const_lit {
+                                    let plain_t = self.ast.plain_of(t_val);
+                                    self.ast.nodes[c].fixed_type = Some(plain_t);
+                                }
+                                if matches!(
+                                    self.ast.types[t_val].kind,
+                                    TypeKind::PrimFloat { is_f32: true }
+                                ) && let NodeKind::FltLit { ref mut val, .. } =
+                                    self.ast.nodes[c].kind
+                                {
+                                    *val = (*val as f32) as f64;
+                                }
+                                return Some(c);
                             }
+                            self.error(n, "const for named floating constant requires a numeric constant initializer");
+                        }
+                        if matches!(self.ast.nodes[c].kind, NodeKind::FltLit { .. }) && t.is_none()
+                        {
                             return Some(c);
                         }
-                        self.error(n, "const for named floating constant requires a numeric constant initializer");
-                    }
-                    if matches!(self.ast.nodes[c].kind, NodeKind::FltLit { .. }) && t.is_none() {
-                        return Some(c);
-                    }
-                    if matches!(self.ast.nodes[c].kind, NodeKind::BoolLit(_))
-                        && (t.is_none()
-                            || matches!(self.ast.types[t.unwrap()].kind, TypeKind::PrimBool))
-                    {
-                        return Some(c);
-                    }
-                    if matches!(self.ast.nodes[c].kind, NodeKind::StrLit { .. }) {
-                        let ok = t.is_none()
-                            || (matches!(self.ast.types[t.unwrap()].kind, TypeKind::Slice { sub } if is_u8(&self.ast.types[sub])));
-                        if ok {
+                        if matches!(self.ast.nodes[c].kind, NodeKind::BoolLit(_))
+                            && (t.is_none()
+                                || matches!(self.ast.types[t.unwrap()].kind, TypeKind::PrimBool))
+                        {
                             return Some(c);
+                        }
+                        if matches!(self.ast.nodes[c].kind, NodeKind::StrLit { .. }) {
+                            let ok = t.is_none()
+                                || (matches!(self.ast.types[t.unwrap()].kind, TypeKind::Slice { sub } if is_u8(&self.ast.types[sub])));
+                            if ok {
+                                return Some(c);
+                            }
                         }
                     }
                 }

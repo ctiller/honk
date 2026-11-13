@@ -80,13 +80,15 @@ and checked bounds.
 
 ### The 48-bit size limit
 
-A data stack reserves at most $2^{48}$ bytes. In every conforming implementation:
+A data stack reserves an implementation-defined amount, at most $2^{48}$
+bytes; a program needing more fails `Check::capacity` (§9.3). In every
+conforming implementation:
 * No single value exceeds $2^{48}$ bytes.
 * No array exceeds $2^{48}$ elements.
 * Lengths, capacities, indices, and byte offsets fall in $[0, 2^{48}]$;
   `.len` and `.cap` are non-negative by construction.
 
-This provides three key invariants:
+Hence:
 * **Overflow-free arithmetic**: calculations such as `len - 1`, `i + 1`,
   `len * 2`, and `i * sizeof(T)` cannot overflow 64-bit signed integers.
 * **Signed defaults**: `.len` returns `i64` (§3.1) without losing usable
@@ -108,7 +110,7 @@ capacities within fixed or limited extents; index types within their array
 indices; indices guarded by an enclosing `0 <= i < a.len` (`a[i]` as a
 receiver too, as in `a[i][j]`) while `a` and `i` are unchanged; and checks
 repeated along one path. A `verified(checkfree)` function (proofs §4.1) is
-judged before optimization on exactly these discharges and proofs: a bounds
+judged before optimization on exactly these discharges, the facts below, and proofs: a bounds
 or capacity check they leave is a compile error naming it, even where an
 optimization would remove it.
 

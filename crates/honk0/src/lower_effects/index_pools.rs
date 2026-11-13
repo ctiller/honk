@@ -1,7 +1,7 @@
 //! An index or bound type's array must be a grow-only pool member (language
-//! §3.11): checked at a declaration generic over an instance, where `G.m`
-//! names member `m` of `G`'s capability whether or not anything
-//! instantiates it.
+//! §3.11) that no `excl` member covers (effects §3.7): checked at a
+//! declaration generic over an instance, where `G.m` names member `m` of
+//! `G`'s capability whether or not anything instantiates it.
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Line};
@@ -99,7 +99,26 @@ pub fn check_index_pools(ast: &mut Ast) -> bool {
             } else if let Some(member) = member {
                 let ret = member.rets.first().copied();
                 if ret.is_some_and(|r| grow_only_ref(ast, r)) {
-                    continue;
+                    // Indexed pools never shrink, judged at the type
+                    // (effects §3.7).
+                    let cover = ast.effects[cap].members.iter().find_map(|d| match &d.excl {
+                        Some(ps) if ps.is_empty() => Some("excl".to_string()),
+                        Some(ps) if ps.iter().any(|p| p == m) => Some(format!("excl({m})")),
+                        _ => None,
+                    });
+                    let Some(c) = cover else { continue };
+                    let at = if ix.at.line > 0 {
+                        ix.at
+                    } else {
+                        ast.types[t].line
+                    };
+                    bad = Some((
+                        at,
+                        format!(
+                            "an index type names {x}.{m}, so {x}.{m} never shrinks: {c} cannot cover it"
+                        ),
+                    ));
+                    break 'decls;
                 }
                 let shown = ret.map_or_else(String::new, |r| {
                     let mut s = String::new();
