@@ -63,6 +63,8 @@ pub struct Ast {
     pub enuminsts: Vec<EnumInst>,
     pub fnspecs: FnSpecVec,
     pub embedded_files: HashMap<String, Vec<u8>>,
+    /// The global constants whose values embed_file calls take as paths.
+    pub embed_paths: Vec<VarDefId>,
     pub imports: Vec<(Line, Line, String)>,
     pub prelude_file: Option<usize>,
 }
@@ -103,6 +105,7 @@ impl Ast {
             enuminsts: Vec::new(),
             fnspecs: FnSpecVec::new(),
             embedded_files: HashMap::new(),
+            embed_paths: Vec::new(),
             imports: Vec::new(),
             prelude_file: None,
         };

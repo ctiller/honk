@@ -205,6 +205,7 @@ impl Inliner {
                         pool_check: ci.pool_check,
                         qtype: ci.qtype,
                         embedded_blob: ci.embedded_blob,
+                        embedded_path: ci.embedded_path,
                     }));
                 }
                 c

@@ -9,6 +9,27 @@ impl CodeGen<'_> {
     /// failed check: the global being initialized (`gs_eval_at`), or -1.
     pub fn emit_eval_entry(&mut self) {
         self.code.push_str("char gs_eval_message[1024];\nint64_t gs_eval_failed_kind;\nint gs_eval_globals_entry(int argc, char **argv) {\n    int64_t gs_d = gs_catch_depth();\n    gs_eval_mode = 1;\n    if (gs_catch_abort()) {\n        gs_program_init(argc, argv);\n        gs_catch_end(gs_d);\n        return -1;\n    }\n    {\n        int64_t n = gs_caught_size();\n        if (n > 1023) n = 1023;\n        if (n > 0) memcpy(gs_eval_message, gs_caught_data(), (size_t)n);\n        gs_eval_message[n] = 0;\n    }\n    gs_eval_failed_kind = gs_caught_fail_kind();\n    return (int)gs_eval_at;\n}\n");
+        self.emit_eval_paths_entry();
+    }
+
+    /// Runs the program's initialization alone and records the value of
+    /// each global an embed_file path names (`gs_eval_path_*`, in
+    /// `ast.embed_paths` order): 0, or -1 if an initializer failed.
+    pub fn emit_eval_paths_entry(&mut self) {
+        let n = self.ast.embed_paths.len();
+        if n == 0 {
+            return;
+        }
+        let mut f = format!(
+            "const uint8_t *gs_eval_path_data[{n}];\nint64_t gs_eval_path_len[{n}];\nint gs_eval_paths_entry(int argc, char **argv) {{\n    int64_t gs_d = gs_catch_depth();\n    gs_eval_mode = 1;\n    if (!gs_catch_abort()) return -1;\n    gs_program_init(argc, argv);\n    gs_catch_end(gs_d);\n"
+        );
+        for (i, d) in self.ast.embed_paths.clone().into_iter().enumerate() {
+            let gn = self.gnames[&d].clone();
+            // A copy outlives the data stacks the JIT's cleanup releases.
+            f.push_str(&format!("    {{\n        uint8_t *p = (uint8_t *)malloc((size_t){gn}.len + 1);\n        if (p && {gn}.len > 0) memcpy(p, {gn}.data, (size_t){gn}.len);\n        gs_eval_path_data[{i}] = p;\n        gs_eval_path_len[{i}] = p ? (int64_t){gn}.len : 0;\n    }}\n"));
+        }
+        f.push_str("    return 0;\n}\n");
+        self.code.push_str(&f);
     }
 
     pub fn export_header(&self) -> String {

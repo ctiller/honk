@@ -98,6 +98,9 @@ pub struct CallInfo {
     pub pool_check: bool,
     pub qtype: Option<TypeId>,
     pub embedded_blob: Option<Vec<u8>>,
+    /// The global constant whose value is the embedded file's path, when
+    /// that is known only once initializers run.
+    pub embedded_path: Option<VarDefId>,
 }
 
 #[derive(Debug, Clone)]

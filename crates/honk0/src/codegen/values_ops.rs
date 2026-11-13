@@ -101,6 +101,10 @@ impl<'a> CodeGen<'a> {
             }
             let _ = write!(self.pdata, " {b},");
         }
+        // C99 has no empty initializer; an empty blob holds one unused 0.
+        if v.is_empty() {
+            self.pdata.push_str(" 0");
+        }
         self.pdata.push_str("\n};\n");
         let expr = format!("((uint8_t *){name})");
         self.blobdata.insert(v.to_vec(), expr.clone());

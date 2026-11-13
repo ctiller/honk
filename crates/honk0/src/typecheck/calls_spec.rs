@@ -570,6 +570,11 @@ impl<'a> TypeCheck<'a> {
             {
                 continue;
             }
+            // So does one passing a pool rooted elsewhere than the entry's:
+            // it calls another specialization (§7.8).
+            if self.ast.fnspecs[spec].in_progress && self.pool_args_moved(spec, argvals) {
+                continue;
+            }
 
             let mut needsok = true;
             for &target in &self.ast.fnspecs[spec].needs {

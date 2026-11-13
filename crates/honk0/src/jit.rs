@@ -108,6 +108,40 @@ pub fn eval_globals(csrc: &str, prog_path: &Path) -> Result<Option<(usize, Strin
         .map(|(m, k)| (code as usize, m, k)))
 }
 
+/// The values of the `n` globals embed_file paths name, after running the
+/// program's initialization alone (`gs_eval_paths_entry`); None when an
+/// initializer failed.
+pub fn eval_paths(csrc: &str, prog_path: &Path, n: usize) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let mut found = Vec::new();
+    let code = run_jit_entry(
+        csrc,
+        prog_path,
+        &[],
+        "gs_eval_paths_entry",
+        &mut |s| unsafe {
+            let data = CString::new("gs_eval_path_data").unwrap();
+            let len = CString::new("gs_eval_path_len").unwrap();
+            let (d, l) = (
+                tcc_get_symbol(s, data.as_ptr()) as *const *const u8,
+                tcc_get_symbol(s, len.as_ptr()) as *const i64,
+            );
+            if d.is_null() || l.is_null() {
+                return;
+            }
+            for i in 0..n {
+                let (p, k) = (*d.add(i), *l.add(i));
+                let bytes = if p.is_null() || k <= 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(p, k as usize).to_vec()
+                };
+                found.push(bytes);
+            }
+        },
+    )?;
+    Ok((code == 0 && found.len() == n).then_some(found))
+}
+
 fn run_jit_entry(
     csrc: &str,
     prog_path: &Path,

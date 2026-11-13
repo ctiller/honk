@@ -194,6 +194,26 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
+/* `run`'s program (tools §7.1): argv[0] with argv, sharing this process's
+   standard streams. Its status as gs_os_run's, or -1 if it did not start. */
+GS_API int64_t gs_os_run_inherit(sl_u8 argv, int64_t argc) {
+    char **args = gs_os_run_args(argv, argc);
+    if (!args) return -1;
+    fflush(stdout);
+    fflush(stderr);
+    extern char **environ;
+    pid_t pid = -1;
+    int e = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    free(args);
+    if (e) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
 /* A waiter wakes poll even when a program closes both output pipes before
    exiting. No periodic waitpid polling delays short acceptance programs. */
 typedef struct { pid_t pid; int error, notify; } gs_os_bounded_wait;
@@ -513,6 +533,39 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     gs_os_pipe_worker(&outs);
     if (t1) { WaitForSingleObject(t1, INFINITE); CloseHandle(t1); }
     if (t2) { WaitForSingleObject(t2, INFINITE); CloseHandle(t2); }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int64_t)code;
+}
+/* `run`'s program, sharing this process's standard streams. */
+GS_API int64_t gs_os_run_inherit(sl_u8 argv, int64_t argc) {
+    char **args = gs_os_run_args(argv, argc);
+    if (!args) return -1;
+    size_t len = 0, cap = 0;
+    char *cmd = NULL;
+    for (int64_t i = 0; i < argc; i++) gs_os_quote_arg(args[i], &cmd, &len, &cap);
+    free(args);
+    int wn = MultiByteToWideChar(CP_UTF8, 0, cmd, -1, NULL, 0);
+    wchar_t *wcmd = wn > 0 ? (wchar_t *)malloc((size_t)wn * sizeof(wchar_t)) : NULL;
+    if (!wcmd || !MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, wn)) {
+        free(cmd);
+        free(wcmd);
+        return -1;
+    }
+    free(cmd);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = (DWORD)sizeof si;
+    fflush(stdout);
+    fflush(stderr);
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    free(wcmd);
+    if (!ok) return -1;
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);

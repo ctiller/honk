@@ -515,7 +515,7 @@ impl<'a> CodeGen<'a> {
         if ns.is_empty() {
             Self::sanitize(name)
         } else {
-            format!("{ns}_{name}_g{}", ns.len())
+            format!("{ns}_{}_g{}", name.replace('#', "_"), ns.len())
         }
     }
 

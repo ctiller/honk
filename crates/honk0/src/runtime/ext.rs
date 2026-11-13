@@ -266,6 +266,7 @@ GS_API uint64_t gs_os_random_u64(void);
 GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_rref err);
 GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
                                 int64_t seconds, gs_rref out, gs_rref err);
+GS_API int64_t gs_os_run_inherit(sl_u8 argv, int64_t argc);
 GS_API int64_t gs_os_worker_fork(void);
 GS_API void gs_os_worker_exit(int64_t status);
 GS_API int64_t gs_os_worker_wait(int64_t pid);

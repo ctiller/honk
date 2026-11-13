@@ -185,6 +185,7 @@ fn verify_roundtrip_and_compile_dump(
             again.diagnostics.extend(err.diags);
         }
     }
+    crate::global_eval::resolve_embed_paths(path, orig_src, &mut again);
     if !again.diagnostics.is_empty() {
         return Err(format!(
             "{} (dump): unexpected typecheck error: {}",
@@ -267,6 +268,7 @@ fn check_file_for_suite(
             }
         }
     }
+    crate::global_eval::resolve_embed_paths(path, &src, &mut ast);
     if !ast.diagnostics.is_empty() {
         let d = &ast.diagnostics[0];
         return Err(format!(

@@ -14,6 +14,22 @@ impl<'a> TypeCheck<'a> {
         v
     }
 
+    /// Whether a call passes some pool parameter of in-progress `spec` an
+    /// exactly rooted argument whose storage is not the one the cycle's
+    /// entry passed there (§7.8).
+    pub fn pool_args_moved(&self, spec: FnSpecId, argvals: &[Val]) -> bool {
+        let params = &self.ast.fnspecs[spec].params;
+        params.iter().zip(argvals).any(|(&p, a)| {
+            let Some(pr) = self.ast.vardefs[p].ref_prov.root(&self.ast.vardefs) else {
+                return false;
+            };
+            self.ast.vardefs[pr].pool_class
+                && !a.none()
+                && a.exact()
+                && self.ultimate_root(Some(pr)) != self.ultimate_root(a.root(&self.ast.vardefs))
+        })
+    }
+
     pub fn validate_pool_args(&mut self, spec: FnSpecId, argvals: &[Val], callnode: NodeId) {
         let params = self.ast.fnspecs[spec].params.clone();
         for (i, &p) in params.iter().enumerate() {

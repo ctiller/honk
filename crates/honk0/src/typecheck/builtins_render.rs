@@ -560,7 +560,29 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
-    pub fn embed_file(&mut self, c: NodeId, args: &mut [NodeId]) -> Vec<u8> {
+    /// The global constant a path names when it is not a literal: its
+    /// value is known only once initializers run (language §11.1, §12).
+    fn embed_path_global(&mut self, n: NodeId) -> Option<VarDefId> {
+        let NodeKind::Ident { name, ns } = self.ast.nodes[n].kind.clone() else {
+            return None;
+        };
+        let vd = self.lookup_var(&name, &ns, None)?;
+        let g = self.ast.lookup_global(&name, &ns)?;
+        let constant = matches!(
+            self.ast.nodes[g].kind,
+            NodeKind::VarDecl { is_var: false, .. }
+        );
+        let ty = self.ast.vardefs[vd].ty?;
+        let bytes = self.ast.types[ty]
+            .slice_sub()
+            .is_some_and(|sub| self.is_u8(sub));
+        (self.ast.vardefs[vd].is_global && constant && bytes).then_some(vd)
+    }
+
+    /// The bytes of the file an embed_file call names, or, for a path a
+    /// global constant computes, none yet and that global
+    /// (crate::global_eval::resolve_embed_paths).
+    pub fn embed_file(&mut self, c: NodeId, args: &mut [NodeId]) -> (Vec<u8>, Option<VarDefId>) {
         let callfile = if self.ast.nodes[c].line.file_idx < self.ast.sources.len() {
             self.ast.sources[self.ast.nodes[c].line.file_idx].0.clone()
         } else {
@@ -568,10 +590,22 @@ impl<'a> TypeCheck<'a> {
         };
         let lit_node = self.const_str_lit(args[0]);
         let Some(lit) = lit_node else {
-            self.error(
-                args[0],
-                "embed_file takes a string literal, or a let or const global initialized with one",
+            let Some(vd) = self.embed_path_global(args[0]) else {
+                self.error(args[0], "embed_file's path must be a constant expression");
+            };
+            if !self.ast.embed_paths.contains(&vd) {
+                self.ast.embed_paths.push(vd);
+            }
+            let line = self.ast.nodes[args[0]].line;
+            args[0] = self.ast.new_node(
+                NodeKind::StrLit {
+                    val: Vec::new(),
+                    multiline: false,
+                },
+                line,
             );
+            self.ast.nodes[args[0]].expr_type = Some(self.cu8slice);
+            return (Vec::new(), Some(vd));
         };
         let (lit_val, lit_multiline, lit_line) = match &self.ast.nodes[lit].kind {
             NodeKind::StrLit { val, multiline } => {
@@ -591,15 +625,20 @@ impl<'a> TypeCheck<'a> {
         self.ast.nodes[args[0]].expr_type = Some(self.cu8slice);
         let lit_str = String::from_utf8_lossy(&lit_val);
         let path = embedded_file_path(&callfile, &lit_str);
-        let key = format!("file\n{path}");
-        if let Some(bytes) = self.ast.embedded_files.get(&key) {
-            return bytes.clone();
+        match read_embedded(self.ast, &path) {
+            Some(bytes) => (bytes, None),
+            None => self.error(c, format!("embed_file: cannot open {path}")),
         }
-        let bytes = match std::fs::read(&path) {
-            Ok(s) => s,
-            Err(_) => self.error(c, format!("embed_file: cannot open {path}")),
-        };
-        self.ast.embedded_files.insert(key, bytes.clone());
-        bytes
     }
+}
+
+/// The bytes of the file at path, read once per program.
+pub fn read_embedded(ast: &mut Ast, path: &str) -> Option<Vec<u8>> {
+    let key = format!("file\n{path}");
+    if let Some(bytes) = ast.embedded_files.get(&key) {
+        return Some(bytes.clone());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    ast.embedded_files.insert(key, bytes.clone());
+    Some(bytes)
 }

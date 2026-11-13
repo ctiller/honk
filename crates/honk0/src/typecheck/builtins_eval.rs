@@ -277,9 +277,10 @@ impl<'a> TypeCheck<'a> {
                 return first;
             }
             BuiltinKind::EmbedFile => {
-                let blob = self.embed_file(c, args);
+                let (blob, path) = self.embed_file(c, args);
                 let ci = self.ast.nodes[c].call_info.get_or_insert_with(Box::default);
                 ci.embedded_blob = Some(blob);
+                ci.embedded_path = path;
                 ci.ret_types.push(self.cu8slice);
                 let mut v = Val {
                     ty: Some(self.cu8slice),

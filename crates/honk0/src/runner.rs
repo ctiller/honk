@@ -184,6 +184,9 @@ pub fn check_files(
             lap.mark("bce");
             dump_after(&ast, "bce");
         }
+        if !skipping {
+            crate::global_eval::resolve_embed_paths(path, &src, &mut ast);
+        }
         if ast.diagnostics.is_empty() && !library && !skipping {
             crate::global_eval::eval_global_initializers(path, &src, &mut ast);
             lap.mark("global_eval");
@@ -324,6 +327,7 @@ pub fn verify_source_typecheck(
         }
     }
 
+    crate::global_eval::resolve_embed_paths(path, src, &mut ast);
     if expect == Some("reject") && ast.diagnostics.is_empty() {
         crate::global_eval::eval_global_initializers(path, src, &mut ast);
     }

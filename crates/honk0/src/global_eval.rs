@@ -43,3 +43,66 @@ pub fn eval_global_initializers(path: &Path, src: &str, ast: &mut Ast) {
     ast.diagnostics.clear();
     ast.report(Diagnostic::new(at.file_idx, at.line, at.col, text));
 }
+
+/// Fills in each embed_file call whose path a global constant computes
+/// (language §12): the program's initialization runs alone, as above, and
+/// the file the value names is read. An initializer that fails is reported
+/// as `eval_global_initializers` reports it.
+pub fn resolve_embed_paths(path: &Path, src: &str, ast: &mut Ast) {
+    if ast.embed_paths.is_empty() || !ast.diagnostics.is_empty() {
+        return;
+    }
+    let n = ast.embed_paths.len();
+    let values = crate::exec::jit_c_for(path, src, ast)
+        .and_then(|c| crate::jit::eval_paths(&c, path, n))
+        .ok()
+        .flatten();
+    let mut calls = Vec::new();
+    for (id, node) in ast.nodes.iter().enumerate() {
+        if let Some(d) = node.call_info.as_ref().and_then(|ci| ci.embedded_path) {
+            calls.push((id, d));
+        }
+    }
+    let Some(values) = values else {
+        eval_global_initializers(path, src, ast);
+        if ast.diagnostics.is_empty()
+            && let Some(&(c, _)) = calls.first()
+        {
+            let at = ast.nodes[c].line;
+            ast.report(Diagnostic::new(
+                at.file_idx,
+                at.line,
+                at.col,
+                "embed_file: cannot evaluate its path",
+            ));
+        }
+        return;
+    };
+    for (c, d) in calls {
+        let at = ast.nodes[c].line;
+        let k = ast.embed_paths.iter().position(|&v| v == d).unwrap_or(0);
+        let from = ast
+            .sources
+            .get(at.file_idx)
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+        let file = crate::typecheck::builtins_render::embedded_file_path(
+            &from,
+            &String::from_utf8_lossy(&values[k]),
+        );
+        match crate::typecheck::builtins_render::read_embedded(ast, &file) {
+            Some(bytes) => {
+                if let Some(ci) = ast.nodes[c].call_info.as_mut() {
+                    ci.embedded_blob = Some(bytes);
+                    ci.embedded_path = None;
+                }
+            }
+            None => {
+                let text = format!("embed_file: cannot open {file}");
+                ast.report(Diagnostic::new(at.file_idx, at.line, at.col, text));
+                return;
+            }
+        }
+    }
+    ast.embed_paths.clear();
+}
