@@ -256,7 +256,7 @@ fn hiding_kind(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> const u8[:]
     let pos = a.toks[t].pos;
     for d in 0..a.decls.len {
         let q = decl_qname(a, d);
-        if q.tok < 0 || q.parts != 1 || q.global || !same_name(a, src, q.tok, t) || !decl_hides(g, a, d, pos) { continue; }
+        if q.tok < 0 || q.parts != 1 || q.global || !same_name(a, src, q.tok, t) || !decl_hides(g, a, src, d, q.tok, pos) { continue; }
         match a.decls[d].d {
             Struct _ => { return "type"; },
             Enum _ => { return "type"; },
@@ -269,7 +269,44 @@ fn hiding_kind(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> const u8[:]
     return "";
 }
 
-fn decl_hides(g: Prog&, a: hast::Ast&, d: i64, pos: i64) -> bool {
+// Whether declaration d, named by token nm, is in scope at offset pos and
+// hides a namespace of that name there.
+// A block's type or fn named as token t, declared after offset after (a
+// variable's declaration) and in scope at t, which hides that variable
+// from its declaration on (§11.1): "type" or "function", or "".
+fn kind_after(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, after: i64) -> const u8[:] {
+    let pos = a.toks[t].pos;
+    for d in 0..a.decls.len {
+        let q = decl_qname(a, d);
+        if q.tok < 0 || q.parts != 1 || q.global || a.decls[d].pos <= after || a.decls[d].pos > pos || !same_name(a, src, q.tok, t) { continue; }
+        let k = top_at(g, a, a.decls[d].pos);
+        if (k >= 0 && g.tops[k] == d) || !decl_hides(g, a, src, d, q.tok, pos) { continue; }
+        match a.decls[d].d {
+            Struct _ => { return "type"; },
+            Enum _ => { return "type"; },
+            Alias _ => { return "type"; },
+            Fn _ => { return "function"; },
+            _ => {},
+        }
+    }
+    return "";
+}
+
+// A plain name used as a value (e) that names a type: a block's type in
+// scope there, hiding any variable of its name declared before it
+// (§11.1). Whether it was, with the error.
+fn type_as_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> bool {
+    let k = lookup(g, a, src, t);
+    if k >= 0 && (g.scopes[k].fnv || g.scopes[k].name < 0) { return false; }
+    let kind = if k >= 0 { kind_after(g, a, src, t, a.toks[g.scopes[k].name].pos) } else { hiding_kind(g, a, src, t) };
+    if kind != "type" { return false; }
+    var m: u8[>..] = [];
+    format(m, f"{name_text(a, src, t)} is a type, not a value");
+    error(g, a.nodes[e].pos, m);
+    return true;
+}
+
+fn decl_hides(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, nm: i64, pos: i64) -> bool {
     if d < 0 { return false; }
     let dpos = a.decls[d].pos;
     let k = top_at(g, a, dpos);
@@ -282,7 +319,34 @@ fn decl_hides(g: Prog&, a: hast::Ast&, d: i64, pos: i64) -> bool {
             _ => {},
         }
     }
-    return best >= 0 && a.nodes[best].pos <= pos && pos < a.nodes[best].end;
+    if best < 0 || pos < a.nodes[best].pos || pos >= a.nodes[best].end { return false; }
+    // In scope throughout the block, except after a `let`, `var` or
+    // `const` of its name there: from its own position on (§11.1).
+    if pos < dpos {
+        for j in 0..a.nodes.len {
+            match a.nodes[j].e {
+                VarDecl v => {
+                    if a.nodes[j].pos >= dpos || innermost_block(a, j) != best { continue; }
+                    for i in 0..v.names.n { if same_name(a, src, hast::at(a, v.names, i), nm) { return false; } }
+                },
+                _ => {},
+            }
+        }
+    }
+    return true;
+}
+
+// The innermost block holding node e, or -1.
+fn innermost_block(a: hast::Ast&, e: i64) -> i64 {
+    var best = -1;
+    for j in 0..a.nodes.len {
+        if j == e { continue; }
+        match a.nodes[j].e {
+            Block _ => { if a.nodes[j].pos <= a.nodes[e].pos && a.nodes[e].end <= a.nodes[j].end && (best < 0 || a.nodes[j].end - a.nodes[j].pos < a.nodes[best].end - a.nodes[best].pos) { best = j; } },
+            _ => {},
+        }
+    }
+    return best;
 }
 
 // In `a::x`, `a` is looked up as any name and must mean a namespace
@@ -295,8 +359,18 @@ fn qualifier_var(g: Prog&, a: hast::Ast&, src: const u8[:], q: hast::QName) -> b
     var kind: const u8[:] = "";
     if tenv_lookup(g, a, src, t) >= 0 { kind = "type"; }
     else {
-        let k = lookup(g, a, src, t);
-        if k >= 0 { kind = if g.scopes[k].fnv { "function" } else { "variable" }; }
+        var k = lookup(g, a, src, t);
+        // A block's fn after a `let` of its name is not in scope before
+        // its declaration (§11.1).
+        if k >= 0 && g.scopes[k].fnv {
+            let fd = g.fns[g.scopes[k].offset].decl;
+            if fd >= 0 && !decl_hides(g, a, src, fd, t, a.toks[t].pos) { k = -1; }
+        }
+        if k >= 0 && g.scopes[k].fnv { kind = "function"; }
+        else if k >= 0 {
+            kind = if g.scopes[k].name >= 0 { kind_after(g, a, src, t, a.toks[g.scopes[k].name].pos) } else { "" };
+            if kind.len == 0 { kind = "variable"; }
+        }
         else { kind = hiding_kind(g, a, src, t); }
     }
     if kind.len == 0 { return false; }
