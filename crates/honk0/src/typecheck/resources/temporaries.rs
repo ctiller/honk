@@ -117,4 +117,61 @@ impl Check<'_> {
             ));
         }
     }
+
+    /// An array literal moves its elements in, and a fill at most once.
+    pub(super) fn array_literal(&mut self, n: NodeId, s: State) -> Exits {
+        let NodeKind::ArrayLit {
+            elems,
+            fill_val,
+            fill_count,
+            cap_expr,
+        } = self.ast.nodes[n].kind.clone()
+        else {
+            return Exits::next(s);
+        };
+        let moving = self.ast.nodes[n]
+            .expr_type
+            .is_none_or(|t| match self.ast.types[t].kind {
+                TypeKind::Array { sub, .. } => self.moves_to(Some(sub)),
+                _ => true,
+            });
+        let fill = fill_val.map(|v| {
+            let repeated = self.linear_fill(v, fill_count);
+            let once = fill_count
+                .is_some_and(|c| matches!(self.ast.nodes[c].kind, NodeKind::IntLit { val: 1, .. }));
+            (v, moving && repeated && once)
+        });
+        self.sequence(
+            elems
+                .into_iter()
+                .map(|v| (v, moving))
+                .chain(fill)
+                .chain(fill_count.into_iter().chain(cap_expr).map(|v| (v, false))),
+            s,
+        )
+    }
+
+    /// A `return` moves its values to by-value results.
+    pub(super) fn ret(&mut self, vals: Vec<NodeId>, s: State) -> Exits {
+        let first = vals.first().copied();
+        let first_lengths = first.map(|v| self.length_facts(v, &s)).unwrap_or_default();
+        let inputs = vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (v, self.moves_to(self.results.get(i).copied())))
+            .collect::<Vec<_>>();
+        let mut out = self.sequence(inputs, s);
+        if let Some(s) = &mut out.next
+            && let Some(v) = first
+        {
+            s.3.result = s.3.converted(self.ast, v, self.results.first().copied());
+            s.7.put_result_lengths(if first_lengths.is_empty() {
+                self.length_facts(v, s)
+            } else {
+                first_lengths
+            });
+        }
+        join(&mut out.returns, out.next.take());
+        out
+    }
 }
