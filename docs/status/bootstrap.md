@@ -8,18 +8,18 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo test --workspace` pass, including the strict C99 gate.
 * **Bootstrap acceptance**: `target/release/honk0 test` and
-  `target/release/honk0 test --native` each verify 4,088 files, match 2,361
+  `target/release/honk0 test --native` each verify 4,091 files, match 2,363
   rejection tests, execute 1,354 programs, and run 20 tool cases. Each has
   36 known failures and no unlisted failures. Proof-only rejections are
   skipped after earlier phases; ordinary runtime contracts still fail.
 * **Self-hosted acceptance**: the optimized stage-2 compiler's `test`
-  verifies 4,088 files, matches 2,618 rejection tests, executes 1,330
-  programs, and runs 31 tool cases. It reports 64 known failures and no
+  verifies 4,091 files, matches 2,622 rejection tests, executes 1,329
+  programs, and runs 32 tool cases. It reports 63 known failures and no
   unlisted failures; the baseline at that revision records the exact
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `b3cde3ea96f1a260f7647b0487909767534fc7dcc5bc53d690e26d1a06fef2e5`).
+  (SHA-256 `c2b29adce7c853d31037b66f4d7ce79ad628264f38afceb374ee0d92584a1382`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.

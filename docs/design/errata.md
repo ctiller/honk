@@ -52,23 +52,12 @@ its entry, and its review checks the fix.
 * `honki` evaluates spec and ghost integer arithmetic with overflow checks,
   not mathematically as targets §5.1 says.
 
-* Targets §5.2: "such a `requires` needs a written proof" has no ground in
-  proofs §4.1, which lists every evidence; whether `sorry` in `by` counts is open.
 * `honki` checks a function's `decreases` only under `verified(total)` and in
   proofs, even with `runtime_check()` evidence (language §7.8).
 * `honki/driver/suite.honk` still passes a proof-phase case on a static
   evidence rejection without a witness (testing.md); no case reaches it.
 * `honki/run/state.honk` says requires violated is for verified callees; and
   `honki/` cites labels (HQ2a–HQ10a, IQ2b) no document defines.
-
-* Language §14: a function's `contract` rule has no `by` slot, so
-  `decreases n by { ... };` parses as a proof expression on `n`;
-  `runtime_check_fn_decreases` relies on the other reading.
-* `open-questions-open-1.md` F27 still lists `assert` as contextual or
-  reserved, though §14.1 now reserves it.
-* Targets §5.2 does not give `honki` the `Check::contract` a narrowing
-  `assert` keeps behind `sorry` or `fuzz` (proofs §4.1), which
-  `assert_narrow_keeps_check` expects.
 
 * `tests/optimizer/hoisted_branch_check.honk`: a later tail-loop check gives
   the same exit and stdout, so the else arm's shared check is unevidenced.
@@ -89,8 +78,6 @@ its entry, and its review checks the fix.
   comparisons exact, so the same `assert` is valid by one and not the other.
 * Proofs §4.6 lists conversion sites without assignment or compound
   assignment in spec code.
-* Proofs §4.6 leaves the narrowing `assert`'s kept check (§4.1) out of where
-  spec code runs.
 * `tests/proofs/spec_int_runtime_exact.honk`: `b + 1 == 256`'s executable
   counterpart is a compile error, not a wrap as its comment says.
 
@@ -98,24 +85,26 @@ its entry, and its review checks the fix.
   the program declares" vs both compilers, for which a program's `fn std::last`
   hides std's `last`.
 
+* Targets §5.2 requires written evidence for an unbounded `requires` where
+  proofs §4.1 accepts a proof the compiler finds.
+* Language §9.3 keeps a check behind `sorry`, `fuzz`, or `--admit`; targets
+  §5.3 and proofs §4.1 owe nothing past a false assumed `assert`.
+* Language §14: `requires P by { ... }` has a slot but no stated meaning.
+* `honki` refuses `runtime_check` on a quantifier only inside operators, not
+  under `if` or in an `assert` (targets §5.2).
+
 ## Cases
 
-* Cases a call's `requires` contradicts, now that it needs evidence at the
-  call (proofs §4.1): `tests/coverage/syn_tracked_moves.honk` (lines 32, 39,
-  43) and `syn_tracked_tail_move.honk` (line 34) call `consume` where
-  nothing shows `p.settled`, with no discharge.
-* Cases a loop contract or `decreases` contradicts, now that each needs
-  evidence outside `verified(...)` (proofs §4.1, language §6.4, §7.8):
-  `tests/tools/obligations_decreases_unverified.honk` expects §7.8's failing
-  `g` to be reported `unverified` with exit 0; and
-  `tests/proofs/spec_and_proof_fn.honk`'s `spec fn tri` declares
-  `decreases n` with no `requires`, so `n` may be negative where it is
-  entered and nothing discharges it.
+* `tests/proofs/spec_and_proof_fn.honk`'s `spec fn tri` declares
+  `decreases n` with no `requires` or `by`, so `n` may be negative where it
+  is entered and no proof discharges it (proofs §4.1, language §7.8).
 * `tests/codegen/named_init_inplace.honk` reorders two `u8[]` fields, which
   language §4.2 now forbids.
-* `tests/proofs/refinement_and_tracked.honk:45` calls `consume` without
-  evidence for its `requires` (proofs §4.1).
 * `tests/coverage/cgn_program_stack_no_params.honk:21` quotes §11.3's removed
   "the budget is 8 MiB".
 * `prelude_name_hidden_call`, `syn_program_name_hidden`, `prelude_names_hidden`
   and `eff_prelude_abort_in_namespace` quote §11.1 text since replaced.
+* `tests/proofs/refinement_and_tracked.honk:45`'s `consume(p2)` is provable
+  only through `settle`'s body, which a contract-only prover need not use.
+* `tests/tools/obligations_sorry_narrowing.honk`'s oracle cannot see the
+  run-time check its comment says is absent.

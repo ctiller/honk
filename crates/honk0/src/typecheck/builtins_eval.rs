@@ -76,14 +76,6 @@ impl<'a> TypeCheck<'a> {
             }
             BuiltinKind::Assert | BuiltinKind::Assume => {
                 self.check_cond(args[0]);
-                // An assert that narrows keeps its run-time check whatever
-                // its evidence: a narrowing never removes a check (proofs §4.1).
-                if d.kind == BuiltinKind::Assume && self.narrows(args[0], true) {
-                    self.ast.nodes[c]
-                        .call_info
-                        .get_or_insert_with(Box::default)
-                        .builtin = BuiltinKind::Assert as i32;
-                }
                 self.narrow_cond(args[0], true);
                 return self.void_val();
             }
