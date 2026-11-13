@@ -6,6 +6,7 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .names;
 import .consts;
 import .tuples;
 import .expr;
@@ -40,8 +41,15 @@ fn prim(k: htok::Kind) -> i64 {
 }
 
 fn find_enum(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.enums.len { if g.enums[i].tmpl < 0 && same_name(a, src, g.enums[i].name, name) { return i; } }
-    return -1;
+    var best = -1;
+    var br = 99;
+    for i in 0..g.enums.len {
+        if g.enums[i].tmpl < 0 && same_name(a, src, g.enums[i].name, name) {
+            let r = rank(g, a, src, g.enums[i].decl, name);
+            if r >= 0 && r < br { best = i; br = r; }
+        }
+    }
+    return best;
 }
 
 // The index of enum en's variant named by token t, or -1.
@@ -69,8 +77,24 @@ fn no_empty_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, e: i64)
 }
 
 fn find_struct(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
-    for i in 0..g.structs.len { if g.structs[i].tmpl < 0 && same_name(a, src, g.structs[i].name, name) { return i; } }
-    return -1;
+    var best = -1;
+    var br = 99;
+    for i in 0..g.structs.len {
+        if g.structs[i].tmpl < 0 && same_name(a, src, g.structs[i].name, name) {
+            let r = rank(g, a, src, g.structs[i].decl, name);
+            if r >= 0 && r < br { best = i; br = r; }
+        }
+    }
+    return best;
+}
+
+// Whether a struct, enum or global other than declaration d has d's name
+// in d's scope (§11.1: one name, one declaration).
+fn taken(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, name: i64) -> bool {
+    for i in 0..g.structs.len { let s = g.structs[i]; if s.tmpl < 0 && s.decl != d && same_name(a, src, s.name, name) && same_scope(g, a, s.decl, d) { return true; } }
+    for i in 0..g.enums.len { let e = g.enums[i]; if e.tmpl < 0 && e.decl != d && same_name(a, src, e.name, name) && same_scope(g, a, e.decl, d) { return true; } }
+    for i in 0..g.globals.len { let x = g.globals[i]; if x.decl != d && same_name(a, src, x.name, name) && same_scope(g, a, x.decl, d) { return true; } }
+    return false;
 }
 
 // The type a type node writes; a refinement `T where P` is T here (its
@@ -89,26 +113,27 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
         },
         Named n => {
             if n.name.parts == 1 && n.args.n == 0 && name_text(a, src, n.name.tok) == "never" { return g.t_never; }
-            if n.name.parts != 1 { unsupported(g, pos, "a qualified type name"); return g.t_unit; }
-            if n.args.n == 0 { let p = tenv_lookup(g, a, src, n.name.tok); if p >= 0 { return right_of(g, node, p); } }
-            if n.args.n == 0 && cenv_find(g, a, src, n.name.tok) >= 0 {
+            let nm = leaf(n.name);
+            let plain = n.name.parts == 1 && !n.name.global;
+            if plain && n.args.n == 0 { let p = tenv_lookup(g, a, src, nm); if p >= 0 { return right_of(g, node, p); } }
+            if plain && n.args.n == 0 && cenv_find(g, a, src, nm) >= 0 {
                 var m: u8[>..] = [];
-                format(m, f"const for binding {name_text(a, src, n.name.tok)} is not a type");
+                format(m, f"const for binding {name_text(a, src, nm)} is not a type");
                 error(g, pos, m);
                 return g.t_unit;
             }
-            let s = find_struct(g, a, src, n.name.tok);
+            let s = find_struct(g, a, src, nm);
             if s >= 0 && g.structs[s].generic { return right_of(g, node, struct_type_args(g, a, src, s, n.args, pos)); }
-            let en = find_enum(g, a, src, n.name.tok);
+            let en = find_enum(g, a, src, nm);
             if en >= 0 && g.enums[en].generic { return right_of(g, node, enum_type_args(g, a, src, en, n.args, pos)); }
             if n.args.n > 0 { unsupported(g, pos, "type arguments to this type"); return g.t_unit; }
             if s >= 0 { t = mk(g, TK.Struct, s, 0); }
             else if en >= 0 { t = mk(g, TK.Enum, en, 0); }
             else {
-                let al = find_alias_at(g, a, src, n.name.tok, pos);
+                let al = find_alias_at(g, a, src, nm, pos);
                 if al == -2 {
                     var m: u8[>..] = [];
-                    format(m, f"unknown type: {name_text(a, src, n.name.tok)}");
+                    format(m, f"unknown type: {name_text(a, src, nm)}");
                     unsupported(g, pos, m);   // an enum, capability or generic parameter honki lacks yet
                     return g.t_unit;
                 }
@@ -228,12 +253,11 @@ fn refinement(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64 {
     match a.types[tn].t {
         Refined x => { return x.pred, x.binder; },
         Named n => {
-            if n.name.parts == 1 {
-                for i in 0..a.decls.len {
-                    match a.decls[i].d {
-                        Alias al => { if same_name(a, src, al.name.tok, n.name.tok) { return refinement(g, a, src, al.ty); } },
-                        _ => {},
-                    }
+            let d = alias_decl(g, a, src, leaf(n.name));
+            if d >= 0 {
+                match a.decls[d].d {
+                    Alias al => { return refinement(g, a, src, al.ty); },
+                    _ => {},
                 }
             }
         },
@@ -242,15 +266,22 @@ fn refinement(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64 {
     return -1, -1;
 }
 
-// The alias declaration named by token t, or -1.
-fn alias_decl(a: hast::Ast&, src: const u8[:], t: i64) -> i64 {
+// The alias declaration the name at token t finds (§11.1), or -1.
+fn alias_decl(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> i64 {
+    var best = -1;
+    var br = 99;
     for i in 0..a.decls.len {
         match a.decls[i].d {
-            Alias al => { if same_name(a, src, al.name.tok, t) { return i; } },
+            Alias al => {
+                if same_name(a, src, leaf(al.name), t) {
+                    let r = rank(g, a, src, i, t);
+                    if r >= 0 && r < br { best = i; br = r; }
+                }
+            },
             _ => {},
         }
     }
-    return -1;
+    return best;
 }
 
 // Type alias cycles (language §3): for each alias in source order, the
@@ -259,12 +290,12 @@ fn alias_cycles(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for i in 0..a.decls.len {
         match a.decls[i].d {
             Alias al => {
-                let at = cycle_ref(a, src, al.ty, i, 0);
+                let at = cycle_ref(g, a, src, al.ty, i, 0);
                 if at >= 0 {
                     var m: u8[>..] = [];
                     let q = a.types[at];
                     match q.t {
-                        Named n => { format(m, f"type alias cycle involving: {name_text(a, src, n.name.tok)}"); },
+                        Named n => { format(m, f"type alias cycle involving: {name_text(a, src, leaf(n.name))}"); },
                         _ => {},
                     }
                     error(g, q.pos, m);
@@ -278,30 +309,28 @@ fn alias_cycles(g: Prog&, a: hast::Ast&, src: const u8[:]) {
 
 // The first Named type node within tn naming an alias that leads back to
 // alias decl `target`, or -1.
-fn cycle_ref(a: hast::Ast&, src: const u8[:], tn: i64, target: i64, depth: i64) -> i64 {
+fn cycle_ref(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64, target: i64, depth: i64) -> i64 {
     if tn < 0 || depth > 64 { return -1; }
     match a.types[tn].t {
         Named n => {
-            if n.name.parts == 1 {
-                let d = alias_decl(a, src, n.name.tok);
-                if d == target { return tn; }
-                if d >= 0 {
-                    match a.decls[d].d {
-                        Alias al => { if cycle_ref(a, src, al.ty, target, depth + 1) >= 0 { return tn; } },
-                        _ => {},
-                    }
+            let d = alias_decl(g, a, src, leaf(n.name));
+            if d == target { return tn; }
+            if d >= 0 {
+                match a.decls[d].d {
+                    Alias al => { if cycle_ref(g, a, src, al.ty, target, depth + 1) >= 0 { return tn; } },
+                    _ => {},
                 }
             }
-            for k in 0..n.args.n { let r = cycle_ref(a, src, hast::at(a, n.args, k), target, depth + 1); if r >= 0 { return r; } }
+            for k in 0..n.args.n { let r = cycle_ref(g, a, src, hast::at(a, n.args, k), target, depth + 1); if r >= 0 { return r; } }
         },
-        Array x => { return cycle_ref(a, src, x.elem, target, depth + 1); },
-        Slice x => { return cycle_ref(a, src, x.elem, target, depth + 1); },
-        Ref x => { return cycle_ref(a, src, x.sub, target, depth + 1); },
-        Opt x => { return cycle_ref(a, src, x.sub, target, depth + 1); },
-        Refined x => { return cycle_ref(a, src, x.base, target, depth + 1); },
+        Array x => { return cycle_ref(g, a, src, x.elem, target, depth + 1); },
+        Slice x => { return cycle_ref(g, a, src, x.elem, target, depth + 1); },
+        Ref x => { return cycle_ref(g, a, src, x.sub, target, depth + 1); },
+        Opt x => { return cycle_ref(g, a, src, x.sub, target, depth + 1); },
+        Refined x => { return cycle_ref(g, a, src, x.base, target, depth + 1); },
         Fn f => {
-            for k in 0..f.args.n { let r = cycle_ref(a, src, hast::at(a, f.args, k), target, depth + 1); if r >= 0 { return r; } }
-            for k in 0..f.rets.n { let r = cycle_ref(a, src, hast::at(a, f.rets, k), target, depth + 1); if r >= 0 { return r; } }
+            for k in 0..f.args.n { let r = cycle_ref(g, a, src, hast::at(a, f.args, k), target, depth + 1); if r >= 0 { return r; } }
+            for k in 0..f.rets.n { let r = cycle_ref(g, a, src, hast::at(a, f.rets, k), target, depth + 1); if r >= 0 { return r; } }
         },
         _ => {},
     }
@@ -313,10 +342,11 @@ fn find_alias(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 { ret
 // The type an alias names, -2 if no alias has the name; `pos` is where it
 // is named, reported if the alias is in a cycle.
 fn find_alias_at(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, pos: i64) -> i64 {
+    let ad = alias_decl(g, a, src, name);
     for i in 0..a.decls.len {
         match a.decls[i].d {
             Alias al => {
-                if same_name(a, src, al.name.tok, name) {
+                if i == ad {
                     if al.generics.n > 0 { unsupported(g, a.decls[i].pos, "a generic alias"); return g.t_unit; }
                     // A cycle through aliases (an alias met again while it resolves).
                     var k = 0;
@@ -481,25 +511,27 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let d = a.decls[i];
         match d.d {
             Struct s => {
-                if s.root || s.open || s.bodiless || s.invariants.n > 0 || s.name.parts != 1 {
+                if s.root || s.open || s.bodiless || s.invariants.n > 0 {
                     unsupported(g, d.pos, "a root, open or invariant struct");
                     return;
                 }
                 if s.dreq >= 0 && !s.tracked { unsupported(g, d.pos, "discharge requires on a struct that is not tracked"); return; }
-                if find_struct(g, a, src, s.name.tok) >= 0 { dup(g, a, src, a.toks[s.name.tok].pos, "type name already declared: ", s.name.tok); return; }
-                if name_text(a, src, s.name.tok) == "by" { error(g, a.toks[s.name.tok].pos, "by cannot name a type"); return; }
-                g.structs.push(SInfo { decl: i, name: s.name.tok, first: 0, n: 0, size: 0, done: false, tracked: s.tracked, dreq: s.dreq, generic: s.generics.n > 0 });
+                let nm = leaf(s.name);
+                if taken(g, a, src, i, nm) { dup(g, a, src, a.toks[nm].pos, "type name already declared: ", nm); return; }
+                if name_text(a, src, nm) == "by" { error(g, a.toks[nm].pos, "by cannot name a type"); return; }
+                g.structs.push(SInfo { decl: i, name: nm, first: 0, n: 0, size: 0, done: false, tracked: s.tracked, dreq: s.dreq, generic: s.generics.n > 0 });
             },
             Enum en => {
-                if en.invariants.n > 0 || en.name.parts != 1 {
+                if en.invariants.n > 0 {
                     unsupported(g, d.pos, "an invariant enum");
                     return;
                 }
-                if find_struct(g, a, src, en.name.tok) >= 0 || find_enum(g, a, src, en.name.tok) >= 0 {
-                    dup(g, a, src, a.toks[en.name.tok].pos, "type name already declared: ", en.name.tok);
+                let nm = leaf(en.name);
+                if taken(g, a, src, i, nm) {
+                    dup(g, a, src, a.toks[nm].pos, "type name already declared: ", nm);
                     return;
                 }
-                g.enums.push(EInfo { decl: i, name: en.name.tok, first: 0, n: 0, size: 0, done: false, tracked: en.tracked, generic: en.generics.n > 0 });
+                g.enums.push(EInfo { decl: i, name: nm, first: 0, n: 0, size: 0, done: false, tracked: en.tracked, generic: en.generics.n > 0 });
             },
             // Globals before any type is resolved: an array length may name one.
             Global gd => { if !g.dnest[i] { collect_global(g, a, src, i, gd.kind, gd.name, gd.ty, gd.init); } },
@@ -554,7 +586,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     // Every alias resolves, so an error in one never used is found.
     for i in 0..a.decls.len {
         match a.decls[i].d {
-            Alias al => { find_alias(g, a, src, al.name.tok); },
+            Alias al => { find_alias(g, a, src, leaf(al.name)); },
             _ => {},
         }
         if failed(g) { return; }
@@ -567,12 +599,11 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             Enum _ => {},
             Alias _ => {},
             Import im => {
-                if im.path.n != 1 || name_text(a, src, hast::at(a, im.path, 0)) != "os" || im.relative || im.package >= 0 {
-                    unsupported(g, d.pos, "an import other than os");
-                }
-                g.has_os = true;
+                // Its file is loaded (load.honk); os is honki's own.
+                if im.path.n == 1 && name_text(a, src, hast::at(a, im.path, 0)) == "os" && !im.relative && im.package < 0 { g.has_os = true; }
             },
             Verified _ => {},
+            Namespace _ => {},   // names.honk
             Global _ => {},   // collected with the types
             Capability _ => {},
             CapGroup _ => {},
@@ -586,6 +617,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
 // `inst`: an instance of a generic function (its parameters name types).
 fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl, inst: bool) {
     let pos = a.decls[i].pos;
+    let fname = if f.name.tok >= 0 { leaf(f.name) } else { -1 };
     match f.kind {
         Plain => {}, Program => {}, Spec => {}, Proof => {},
         Member => { return; },   // a capability's or handler's (effects.honk)
@@ -602,7 +634,6 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
         if pr == "checkfree" { while g.cfree.len <= i { g.cfree.push(false); } g.cfree[i] = true; continue; }
         if pr != "proven" && pr != "total" && pr != "abortfree" { unsupported(g, pos, "this verified property"); return; }
     }
-    if f.name.tok >= 0 && f.name.parts != 1 { unsupported(g, pos, "a qualified function name"); return; }
     if !inst && f.generics.n > 0 {
         // A template: checked per instantiation (generic.honk).
         for k in 0..f.generics.n {
@@ -611,7 +642,7 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
             if gp.bound >= 0 { match a.types[gp.bound].t { Fn _ => { fnb = true; }, _ => {} } }
             if (gp.bound >= 0 && !fnb) || gp.is_eff { unsupported(g, gp.pos, "a bounded or effect generic parameter"); return; }
         }
-        g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: f.name.tok, first: 0, n: f.params.n, ret: g.t_unit, frame: 0, rslot: 0, old_first: 0, old_n: 0,
+        g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: fname, first: 0, n: f.params.n, ret: g.t_unit, frame: 0, rslot: 0, old_first: 0, old_n: 0,
             kind: f.kind, verified: false, total: false, pos: pos, generic: true });
         return;
     }
@@ -649,16 +680,16 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
             if k.pos >= pos && src[k.pos..k.end] == "proof" { at = k.pos; break; }
         }
     }
-    g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: f.name.tok, first: first, n: f.params.n, ret: ret, frame: off, rslot: 0, old_first: 0, old_n: 0,
+    g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: fname, first: first, n: f.params.n, ret: ret, frame: off, rslot: 0, old_first: 0, old_n: 0,
         kind: f.kind, verified: verified, total: total, pos: at });
     // An overload of the same parameter types is a duplicate (§7.1).
     if inst || f.name.tok < 0 { return; }
     let me = g.fns.len - 1;
     for k in 0..me {
         let o = g.fns[k];
-        if o.generic || o.tmpl >= 0 || o.outer >= 0 || o.blk >= 0 || o.n != f.params.n || !same_name(a, src, o.name, f.name.tok) { continue; }
+        if o.generic || o.tmpl >= 0 || o.outer >= 0 || o.blk >= 0 || o.n != f.params.n || !same_name(a, src, o.name, fname) || !same_scope(g, a, o.decl, i) { continue; }
         var same = true;
         for j in 0..o.n { if g.pinfo[o.first + j].ty != g.pinfo[first + j].ty { same = false; } }
-        if same { dup(g, a, src, pos, "already declared: ", f.name.tok); return; }
+        if same { dup(g, a, src, pos, "already declared: ", fname); return; }
     }
 }
