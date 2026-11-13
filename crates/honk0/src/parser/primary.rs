@@ -128,6 +128,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.stmt_level = sl;
                 self.stmt_ended = se;
                 self.expect_context(TType::RParen, "parenthesized expression");
+                self.last_paren = Some((e, line));
                 e
             }
             TType::LBracket => self.parse_array_lit(line),

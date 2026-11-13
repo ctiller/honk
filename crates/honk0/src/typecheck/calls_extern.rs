@@ -304,12 +304,12 @@ impl<'a> TypeCheck<'a> {
                 format!("export fn {}: C symbol {} is reserved", sf_name, sf_cname),
             );
         }
-        if sf_cname.starts_with("gs_") {
+        if let Some(prefix) = ["gs_", "hk_"].into_iter().find(|p| sf_cname.starts_with(p)) {
             self.error_line(
                 sf_line,
                 format!(
-                    "export fn {}: C symbols beginning with gs_ are reserved for Goose internals",
-                    sf_name
+                    "export fn {}: C symbols beginning with {} are reserved for the runtime",
+                    sf_name, prefix
                 ),
             );
         }

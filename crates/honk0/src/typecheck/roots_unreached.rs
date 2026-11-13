@@ -136,9 +136,9 @@ impl<'a> TypeCheck<'a> {
         if let Some(body) = f.body {
             self.scan_foreign_from(body, &mut names, &mut foreign);
         }
-        if foreign {
-            return;
-        }
+        // A `return … from` a function around none of it is checked for its
+        // values alone (§7.1); unreached code is not emitted.
+        self.foreign_returns = foreign;
         let spec = self.ast.new_fn_spec(sf);
         let params = self.ast.functions[sf].params.clone();
         for p in params {
@@ -146,6 +146,7 @@ impl<'a> TypeCheck<'a> {
             self.ast.fnspecs[spec].arg_types.push(st);
         }
         self.check_standalone(spec);
+        self.foreign_returns = false;
     }
 
     pub fn check_standalone(&mut self, spec: FnSpecId) {

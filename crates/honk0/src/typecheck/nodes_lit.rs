@@ -492,11 +492,35 @@ impl<'a> TypeCheck<'a> {
         }
 
         self.check_array_count(n, expected, elems.len() as i64);
+        // Without a destination, elements join as branches do (§4.2, §6.4).
+        let joins = elem.is_none();
+        if joins {
+            elem = self.variant_literals_adt(&elems);
+        }
         let mut updated = Vec::with_capacity(elems.len());
         for mut e in elems {
             let saved_slot = std::mem::replace(&mut self.constslot, true);
-            let ev = self.check_value(&mut e, elem, false, false, false);
+            let widen = joins && self.is_numeric(elem) && !self.is_literal_node(e);
+            let ev = self.check_value(&mut e, if widen { None } else { elem }, false, false, false);
             self.constslot = saved_slot;
+            if widen {
+                let joined = if self.is_numeric(ev.ty) {
+                    self.unify_branch(elem, ev.ty, n, false)
+                } else {
+                    None
+                };
+                if joined.is_none_or(|j| j == self.ast.void_type) {
+                    let (a, b) = (
+                        self.type_str(elem.unwrap()),
+                        self.type_str(ev.ty.unwrap_or(self.ast.void_type)),
+                    );
+                    self.error(
+                        n,
+                        format!("array elements have mismatched types: {a} vs {b}"),
+                    );
+                }
+                elem = joined;
+            }
             if elem.is_none() {
                 self.no_untyped_empty_array(&ev, e, "the array literal around it");
                 elem = ev.ty;
@@ -570,4 +594,48 @@ fn note_elem_lit(ev: &Val, litelems: &mut bool, litlo: &mut i64, lithi: &mut i64
     }
     *litlo = (*litlo).min(lo);
     *lithi = (*lithi).max(hi);
+}
+
+impl TypeCheck<'_> {
+    fn is_numeric(&self, t: Option<TypeId>) -> bool {
+        t.is_some_and(|t| {
+            matches!(
+                self.ast.types[t].kind,
+                TypeKind::PrimInt(_) | TypeKind::PrimFloat { .. }
+            )
+        })
+    }
+
+    /// A literal, negated or not, adapts to the elements around it.
+    fn is_literal_node(&self, e: NodeId) -> bool {
+        match &self.ast.nodes[e].kind {
+            NodeKind::IntLit { .. } | NodeKind::FltLit { .. } => true,
+            NodeKind::Unary { expr, .. } => self.is_literal_node(*expr),
+            _ => false,
+        }
+    }
+
+    /// The ADT whose variants the literals `elems` all are, as
+    /// `[K.Drop {}, K.Drop {}]` is a `K[2]` (§4.2, §8.2).
+    fn variant_literals_adt(&mut self, elems: &[NodeId]) -> Option<TypeId> {
+        let mut adt: Option<TypeId> = None;
+        for &e in elems {
+            let NodeKind::StructLit { ty, .. } = self.ast.nodes[e].kind else {
+                return None;
+            };
+            let t = self.subst(ty);
+            let TypeKind::Variant { adt: a, .. } = self.ast.types[t].kind else {
+                return None;
+            };
+            if !matches!(self.ast.types[a].kind, TypeKind::Enum { .. }) {
+                return None;
+            }
+            match adt {
+                Some(prev) if !self.same_adt(prev, a) => return None,
+                Some(_) => {}
+                None => adt = Some(a),
+            }
+        }
+        adt
+    }
 }

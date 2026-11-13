@@ -608,6 +608,9 @@ pub struct TypeCheck<'a> {
     pub joinpath: Option<NodeId>,
     pub fitfail: String,
     pub unifytrial: bool,
+    /// Checking a function no call reaches whose `return … from` names a
+    /// function around none of it (§7.1, §7.9): no call path needs one.
+    pub foreign_returns: bool,
     pub castalts: HashMap<NodeId, CastAlt>,
     pub casttyped: HashSet<NodeId>,
     pub builtinfallback: HashSet<NodeId>,

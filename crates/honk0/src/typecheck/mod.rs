@@ -29,6 +29,7 @@ pub mod calls_spec;
 pub mod calls_spec_env;
 pub mod diag_subst;
 pub mod expansion;
+pub mod expansion_consts;
 pub mod exprs_casts;
 pub mod exprs_const;
 pub mod exprs_fit;
@@ -419,6 +420,7 @@ impl<'a> TypeCheck<'a> {
             joinpath: None,
             fitfail: String::new(),
             unifytrial: false,
+            foreign_returns: false,
             castalts: HashMap::new(),
             casttyped: HashSet::new(),
             builtinfallback: HashSet::new(),
@@ -615,6 +617,7 @@ impl<'a> TypeCheck<'a> {
             self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;
         }
+        self.foreign_returns = false;
         let mut exportcount = 0;
         for sf in 0..self.ast.functions.len() {
             if !self.ast.functions[sf].is_export {

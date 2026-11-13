@@ -5,6 +5,7 @@
 //! changes nothing when it runs.
 
 use crate::ast::*;
+use crate::diag::Line;
 
 fn resizable(ast: &Ast, t: Option<TypeId>) -> bool {
     t.is_some_and(|t| {
@@ -47,6 +48,25 @@ fn own_arrays(ast: &Ast, params: &[Param], members: &[HandlerMember]) -> Vec<Str
     out
 }
 
+/// Where the body first shrinks array `a` by a method call (`a.pop()`, at
+/// its receiver), so a diagnostic about the touch lands at that shrink.
+fn first_shrink(ast: &Ast, n: NodeId, a: &str) -> Option<Line> {
+    if let NodeKind::Call { callee, .. } = &ast.nodes[n].kind
+        && let NodeKind::Dot { obj, name, .. } = &ast.nodes[*callee].kind
+        && matches!(name.as_str(), "pop" | "pop_n" | "clear" | "resize")
+        && matches!(&ast.nodes[*obj].kind, NodeKind::Ident { name, .. } if name == a)
+    {
+        return Some(ast.nodes[*obj].line);
+    }
+    let mut found = None;
+    crate::clone::children(ast, n, |c| {
+        if found.is_none() {
+            found = first_shrink(ast, c, a);
+        }
+    });
+    found
+}
+
 /// Gives each bare `excl` member of capability `eff` a body that first
 /// shrinks every array of the instance's own storage to its length.
 pub fn touch_own_storage(
@@ -75,9 +95,9 @@ pub fn touch_own_storage(
         return;
     }
     for i in bare {
-        let line = members[i].line;
         let mut stmts = Vec::new();
         for a in &arrays {
+            let line = first_shrink(ast, members[i].body, a).unwrap_or(members[i].line);
             let ident = |ast: &mut Ast| {
                 ast.new_node(
                     NodeKind::Ident {
@@ -124,7 +144,7 @@ pub fn touch_own_storage(
                 tail: Some(body),
                 broken_at: -1,
             },
-            line,
+            members[i].line,
         );
     }
 }

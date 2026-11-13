@@ -326,6 +326,16 @@ impl<'a> TypeCheck<'a> {
         self.void_val()
     }
 
+    /// A block's types are declared with the program's (§3.2): the
+    /// statement itself does nothing.
+    pub fn erase_type_decl(&mut self, n: NodeId) {
+        self.ast.nodes[n].kind = NodeKind::Block {
+            stmts: Vec::new(),
+            tail: None,
+            broken_at: -1,
+        };
+    }
+
     /// A local type or handler declaration parsed where a value is wanted
     /// (the tail of a block, or a statement checked as an expression).
     pub fn check_decl_node(&mut self, n: NodeId) -> Val {

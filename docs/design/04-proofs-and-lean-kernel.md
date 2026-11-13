@@ -106,7 +106,9 @@ before code emission):
   * `checkfree`: no bounds `Check` (`index`, `range`, `capacity`) remains
     after language §10.5's discharges and proofs, every callee is
     `verified(checkfree)` (a function or a capability member, effects
-    §3.1), a builtin, or `extern fn`, and no discharge is
+    §3.1), a builtin, `extern fn`, or a block (language §7.6) written in a
+    `verified(checkfree)` function (one written elsewhere is not, even
+    without checks), and no discharge is
     `runtime_check()`. Arithmetic checks may remain.
   * `abortfree`: no run of the function in `honki` ends in an unhandled
     `Check` or an `Abort` (targets §5.2).
