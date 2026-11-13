@@ -446,6 +446,7 @@ impl<'a> TypeCheck<'a> {
                 .map(|comp| std::mem::replace(&mut self.curdst, Dest::from_var(comp, false)));
             if matches!(self.ast.nodes[fi.val].kind, NodeKind::SelfRef) {
                 self.check_self_init(fi.val, ft, selft);
+                self.check_self_offset(fi.val, (ft, selft), fields, ftypes, fidx);
             } else {
                 let saved_slot = std::mem::replace(&mut self.constslot, true);
                 // Only the returned value itself moves (§4.1), never a field

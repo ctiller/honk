@@ -272,8 +272,22 @@ enum Decl {
 }
 
 /// The global namespace holds the namespaces' names, so a global
-/// declaration named like a namespace is an error (§11.1).
+/// declaration named like a namespace is an error (§11.1). A block's
+/// declaration is in the block's scope, where it hides the namespace.
 pub fn check_namespace_names(ast: &mut Ast) {
+    let top: std::collections::HashSet<(u8, usize)> = ast
+        .topdecls
+        .iter()
+        .filter_map(|&d| match ast.nodes[d].kind {
+            NodeKind::StructDecl(i) => Some((0, i)),
+            NodeKind::EnumDecl(i) => Some((1, i)),
+            NodeKind::AliasDecl(i) => Some((2, i)),
+            NodeKind::EffectDecl(i) => Some((3, i)),
+            NodeKind::HandlerDecl(i) => Some((4, i)),
+            _ => None,
+        })
+        .collect();
+    let local = |_: &Ast, k: (u8, usize)| !top.contains(&k);
     let mut names: Vec<String> = ast
         .namespaces
         .keys()
@@ -291,11 +305,20 @@ pub fn check_namespace_names(ast: &mut Ast) {
             Some(NsKind::Global(g)) => name_at(ast, ast.nodes[g].line, &n),
             Some(NsKind::Fns) => ast.functions[t.function_map[&n][0]].name_at,
             Some(NsKind::Type) => match (t.struct_map.get(&n), t.enum_map.get(&n)) {
+                (Some(&s), _) if local(ast, (0, s)) => continue,
                 (Some(&s), _) => ast.structs[s].name_at,
+                (_, Some(&e)) if local(ast, (1, e)) => continue,
                 (_, Some(&e)) => ast.enums[e].line,
+                _ if local(ast, (2, t.alias_map[&n])) => continue,
                 _ => ast.aliases[t.alias_map[&n]].line,
             },
+            Some(NsKind::Capability) if local(ast, (3, t.effect_map[&n])) => {
+                continue;
+            }
             Some(NsKind::Capability) => ast.effects[t.effect_map[&n]].line,
+            Some(NsKind::Handler) if local(ast, (4, t.handler_map[&n])) => {
+                continue;
+            }
             Some(NsKind::Handler) => ast.handlers[t.handler_map[&n]].name_at,
             _ => continue,
         };
@@ -480,6 +503,26 @@ fn std_views(ast: &mut Ast, by_name: &HashMap<(String, String), Vec<(Decl, bool)
     }
 }
 
+/// The names a block's type, capability or handler declarations declare.
+fn local_decl_names(ast: &Ast) -> std::collections::HashSet<String> {
+    let top: std::collections::HashSet<NodeId> = ast.topdecls.iter().copied().collect();
+    let mut out = std::collections::HashSet::new();
+    for (i, n) in ast.nodes.iter().enumerate() {
+        let name = match n.kind {
+            NodeKind::StructDecl(s) => &ast.structs[s].name,
+            NodeKind::EnumDecl(e) => &ast.enums[e].name,
+            NodeKind::AliasDecl(a) => &ast.aliases[a].name,
+            NodeKind::EffectDecl(c) => &ast.effects[c].name,
+            NodeKind::HandlerDecl(h) => &ast.handlers[h].name,
+            _ => continue,
+        };
+        if !top.contains(&i) {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
 /// Puts `d` in the table at `key` by `name`.
 fn std_put(ast: &mut Ast, key: &str, name: &str, d: Decl) {
     let name = name.to_string();
@@ -499,6 +542,8 @@ fn std_put(ast: &mut Ast, key: &str, name: &str, d: Decl) {
 /// name, in an expression or a type, whose qualifier means neither a
 /// namespace nor a capability at namespace level; whether it reported any.
 pub fn check_qualifiers(ast: &mut Ast) -> bool {
+    // A block's declarations are its scope's, which the typecheck judges.
+    let local = local_decl_names(ast);
     let mut uses = Vec::new();
     for n in &ast.nodes {
         if let NodeKind::Ident { name, ns } = &n.kind {
@@ -517,6 +562,9 @@ pub fn check_qualifiers(ast: &mut Ast) -> bool {
         let Some((q, k)) = ast.qualifier_blocked(&name, &ns, std) else {
             continue;
         };
+        if local.contains(q) {
+            continue;
+        }
         if at.line == 0 || !seen.insert((at.file_idx, at.line, at.col)) {
             continue;
         }

@@ -647,5 +647,12 @@ pub struct TypeCheck<'a> {
     pub nested_by_name: HashMap<String, Vec<(usize, usize, FnId)>>,
     pub itemerrors: HashSet<String>,
     pub failedglobals: HashSet<VarDefId>,
+    /// Relative references to resizable pointees (§3.9), reported after
+    /// the bodies when they found no error, so that `self` of such a type
+    /// is reported where it is written.
+    pub pointee_errors: Vec<(Line, String)>,
+    /// The name each of a block's type declarations declares, kept once
+    /// the check erases the declaration (§11.1).
+    pub local_type_names: HashMap<NodeId, String>,
     pub dump_written: bool,
 }

@@ -137,48 +137,53 @@ pub fn diag_line(ast: &Ast, d: &Diagnostic) -> String {
     }
 }
 
-/// The report of a rejected input: its first error, the one acceptance
-/// cases fix (tools §7.2). honk0 stops at it, so no later report is only a
-/// consequence of it.
-/// Errors after the first, each standing on its own (tools §7.2): the
-/// function holding each error found is treated as broken, so its callers
-/// are not checked past it, and the program is checked again. Only errors
-/// after the first in source order are kept, so it stays the first.
-fn later_errors(files: &[PathBuf], stdlib_dirs: &[PathBuf], first: &Ast) -> Vec<String> {
+/// Every error found in the files, in source order, one report line each
+/// (tools §7.2): those of the check that made `first`, then those found
+/// once the functions holding them are treated as broken, so that their
+/// callers are not checked past a call of one and no later error is only a
+/// consequence of an earlier one. None when `first` has no error.
+pub fn error_report(
+    files: &[PathBuf],
+    stdlib_dirs: &[PathBuf],
+    first: &Ast,
+    (library, nomain): (bool, bool),
+) -> Option<String> {
     const MAX_ERRORS: usize = 20;
-    let key = |d: &crate::diag::Diagnostic| (d.file_idx, d.line, d.col);
-    let Some(d0) = first.diagnostics.first() else {
-        return Vec::new();
+    let mut found: Vec<((usize, usize, usize), String)> = Vec::new();
+    let mut held: Vec<crate::ast::FnId> = Vec::new();
+    let add = |ast: &Ast, found: &mut Vec<_>, held: &mut Vec<_>| {
+        let mut new = false;
+        for d in &ast.diagnostics {
+            let line = diag_line(ast, d);
+            if !found.iter().any(|(_, l)| *l == line) {
+                found.push(((d.file_idx, d.line, d.col), line));
+                new = true;
+            }
+            if let Some(f) = crate::runner::function_at(ast, d)
+                && !held.contains(&f)
+            {
+                held.push(f);
+            }
+        }
+        new
     };
-    let start = key(d0);
-    let mut found: Vec<(usize, usize, usize, String)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(diag_line(first, d0));
-    let mut at = crate::runner::function_at(first, d0);
-    while let Some(f) = at {
-        if found.len() + 1 >= MAX_ERRORS {
-            break;
-        }
-        crate::runner::SKIP_FNS.lock().unwrap().push(f);
-        let Ok((_, ast)) = crate::runner::check_files(files, stdlib_dirs, false, true) else {
+    add(first, &mut found, &mut held);
+    let mut skipped = 0;
+    while found.len() < MAX_ERRORS && held.len() > skipped {
+        skipped = held.len();
+        *crate::runner::SKIP_FNS.lock().unwrap() = held.clone();
+        let Ok((_, ast)) = crate::runner::check_files(files, stdlib_dirs, library, nomain) else {
             break;
         };
-        let Some(d) = ast.diagnostics.first() else {
-            break;
-        };
-        let line = diag_line(&ast, d);
-        let next = crate::runner::function_at(&ast, d);
-        if !seen.insert(line.clone()) || next == Some(f) {
+        if !add(&ast, &mut found, &mut held) {
             break;
         }
-        if key(d) > start {
-            found.push((d.file_idx, d.line, d.col, line));
-        }
-        at = next;
     }
     crate::runner::SKIP_FNS.lock().unwrap().clear();
     found.sort();
-    found.into_iter().map(|e| e.3).collect()
+    found.truncate(MAX_ERRORS);
+    let lines: Vec<String> = found.into_iter().map(|e| e.1).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 pub fn first_error(ast: &Ast) -> Option<String> {
@@ -243,7 +248,7 @@ pub fn sorry_total(n: usize) -> Option<String> {
 }
 
 /// `check <files>`: the files as one program (tools §7.1), its warnings
-/// and first error on standard error; status 1 when it is rejected or a
+/// and errors on standard error; status 1 when it is rejected or a
 /// file cannot be read.
 pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool) -> u8 {
     set_named(files);
@@ -272,14 +277,14 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
             for w in warning_lines(&ast).iter().chain(&sorries) {
                 eprintln!("{w}");
             }
-            let status = match first_error(&ast) {
+            let report = if parse_only {
+                first_error(&ast)
+            } else {
+                error_report(files, stdlib_dirs, &ast, (false, true))
+            };
+            let status = match report {
                 Some(e) => {
                     eprintln!("{e}");
-                    if !parse_only {
-                        for later in later_errors(files, stdlib_dirs, &ast) {
-                            eprintln!("{later}");
-                        }
-                    }
                     1
                 }
                 None => 0,

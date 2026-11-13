@@ -145,11 +145,81 @@ impl<'a> TypeCheck<'a> {
             let st = self.subst(p.ty.unwrap());
             self.ast.fnspecs[spec].arg_types.push(st);
         }
-        self.check_standalone(spec);
+        self.check_standalone(spec, false);
         self.foreign_returns = false;
     }
 
-    pub fn check_standalone(&mut self, spec: FnSpecId) {
+    /// Each nested function block `b` declares that no call has checked
+    /// and nothing else in `b` names (a call there may be checked later),
+    /// checked as if called at the block's end (§7.1): its errors are reported, and what it records of
+    /// globals (an instance's storage, effects §3.7) is kept, but the
+    /// enclosing body's flow is not changed, nor does it count as called.
+    /// The copies effect lowering makes are their originals'.
+    pub fn check_uncalled_nested(&mut self, b: NodeId) {
+        let NodeKind::Block { stmts, tail, .. } = &self.ast.nodes[b].kind else {
+            return;
+        };
+        let stmts: Vec<NodeId> = stmts.iter().copied().chain(*tail).collect();
+        let candidate = |tc: &Self, s: NodeId| match tc.ast.nodes[s].kind {
+            NodeKind::FnDecl(sf) => {
+                let f = &tc.ast.functions[sf];
+                let skip = f.is_generic()
+                    || !tc.ast.nodes[s].expansion_trace.is_empty()
+                    || f.broken_sig
+                    || f.body.is_none()
+                    || f.name.contains("__with");
+                (!skip).then_some(sf)
+            }
+            _ => None,
+        };
+        let fns: Vec<FnId> = stmts.iter().filter_map(|&s| candidate(self, s)).collect();
+        if fns.is_empty() {
+            return;
+        }
+        // What the block names, but for a function's own body naming it: a
+        // call there checks a function, though maybe after the block.
+        let mut named = HashSet::new();
+        for &s in &stmts {
+            let own = match self.ast.nodes[s].kind {
+                NodeKind::FnDecl(sf) => self.ast.functions[sf].name.as_str(),
+                _ => "",
+            };
+            self.names_in(s, own, &mut named);
+        }
+        let named: HashSet<String> = named.into_iter().map(str::to_string).collect();
+        let env = self.frames.last().and_then(|f| f.lexspec);
+        for sf in fns {
+            if named.contains(&self.ast.functions[sf].name)
+                || self.ast.fnspecs.iter().any(|sp| sp.sf == sf)
+            {
+                continue;
+            }
+            let (cur, reachable) = (self.cur.clone(), self.reachable);
+            // No call path holds this check: a `return … from` a function
+            // around none of it is checked for its values alone.
+            let outer_foreign = std::mem::replace(&mut self.foreign_returns, true);
+            let base = self.ast.fnspecs.len();
+            let spec = self.ast.new_fn_spec(sf);
+            self.ast.fnspecs[spec].lex_parent = env;
+            for p in self.ast.functions[sf].params.clone() {
+                let t = self.subst(p.ty.unwrap());
+                self.ast.fnspecs[spec].arg_types.push(t);
+            }
+            self.check_standalone(spec, true);
+            // No later call reuses what this check made.
+            for f in &mut self.ast.functions {
+                f.specs.retain(|&sp| sp < base);
+            }
+            (self.cur, self.reachable) = (cur, reachable);
+            self.foreign_returns = outer_foreign;
+        }
+    }
+
+    /// `spec` checked with arguments of its parameters' types: rooted at
+    /// globals of their own, or, for a `nested` function, at locals of its
+    /// caller made where the check is.
+    pub fn check_standalone(&mut self, spec: FnSpecId, nested: bool) {
+        let (depth, owner) = (self.cur_depth(), self.frames.last().and_then(|f| f.spec));
         let sf = self.ast.fnspecs[spec].sf;
         let sf_line = self.ast.functions[sf].line;
         let sf_is_rec = self.ast.functions[sf].is_rec;
@@ -237,7 +307,12 @@ impl<'a> TypeCheck<'a> {
                 ra.cls = classes;
                 ra.concrete = true;
                 let g = self.ast.new_var_def(p.name.clone(), Line::default());
-                self.ast.vardefs[g].is_global = true;
+                self.ast.vardefs[g].is_global = !nested;
+                if nested {
+                    self.ast.vardefs[g].depth = depth;
+                    self.ast.vardefs[g].owner_spec = owner;
+                    ra.depth = depth;
+                }
                 args[i].set(Some(g), true, None, false);
             }
             if is_ros {

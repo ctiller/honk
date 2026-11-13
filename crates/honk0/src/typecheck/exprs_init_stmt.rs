@@ -83,6 +83,7 @@ impl<'a> TypeCheck<'a> {
                 }
             }
         }
+        self.check_uncalled_nested(b);
         if let Some(bp) = self.blockpos.last_mut() {
             bp.idx = stmts.len();
         }

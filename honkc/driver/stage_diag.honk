@@ -12,10 +12,16 @@ fn display_name(file_idx: i64) -> const u8[:] {
 
 // One diagnostic: the line form on stderr, or the JSON form on stdout.
 fn report_diag(o: cli::Opts, d: core::Diagnostic) {
+    var out: u8[>..] = [];
+    diag_form(o, d, out);
+    if o.json { Stdio::write_out(out); } else { Stdio::write_err(out); }
+}
+
+// The form of one diagnostic appended to out: the JSON form, or the line form.
+fn diag_form(o: cli::Opts, d: core::Diagnostic, out: u8[>..]&) {
     let path = display_name(d.file_idx);
     let level: const u8[:] = if d.warning { "warning" } else { "error" };
     let has_pos = d.line > 0 && d.col > 0;
-    var out: u8[>..] = [];
     if o.json {
         format(out, f"{{\"level\":\"{level}\",\"file\":");
         if path.len > 0 { cli::json_str(out, path); } else { out.append("null"); }
@@ -23,7 +29,6 @@ fn report_diag(o: cli::Opts, d: core::Diagnostic) {
         out.append(",\"message\":");
         cli::json_str(out, core::text(d.message));
         out.append("}\n");
-        Stdio::write_out(out);
         return;
     }
     if path.len > 0 {
@@ -34,7 +39,6 @@ fn report_diag(o: cli::Opts, d: core::Diagnostic) {
     if o.color { format(out, f"\x1b[1;31m{level}\x1b[0m: "); } else { format(out, f"{level}: "); }
     out.append(core::text(d.message));
     out.push('\n');
-    Stdio::write_err(out);
 }
 
 // The warnings on the input's own files, then the first error; true if
@@ -109,17 +113,90 @@ fn warn_sorries() -> i64 {
     return nids.len;
 }
 
-// `report_all` for `check`, `build`, and `run`: each `sorry` warned of,
-// then their count after every other diagnostic (tools §7.2).
-fn report_checked(o: cli::Opts) -> bool {
+// For `check`, `build`, and `run`: the warnings on the input's own files,
+// each `sorry` among them; the number of sorries.
+fn report_checked_warnings(o: cli::Opts) -> i64 {
     let n = warn_sorries();
-    let failed = report_all(o);
-    if n > 0 {
-        var msg: u8[>..] = [];
-        format(msg, f"{n} sorry");
-        var d = core::diag_new(-1, 0, 0, core::intern(msg));
-        d.warning = true;
-        report_diag(o, d);
+    let nd = core::Core::diagnostics().len;
+    for i in 0..nd {
+        let d = core::Core::diagnostics()[i];
+        if d.warning && !core::stdlib_file(d.file_idx) { report_diag(o, d); }
     }
-    return failed;
+    return n;
+}
+
+// The count of n sorries, which ends the report (tools §7.2), appended to out.
+fn sorry_total_form(o: cli::Opts, n: i64, out: u8[>..]&) {
+    if n == 0 { return; }
+    var msg: u8[>..] = [];
+    format(msg, f"{n} sorry");
+    var d = core::diag_new(-1, 0, 0, core::intern(msg));
+    d.warning = true;
+    diag_form(o, d, out);
+}
+
+// An error kept across the passes that look for more (tools §7.2): its
+// position, and its report's span in the kept text.
+struct ErrKey { file_idx: i64, line: i64, col: i64, start: i64, end: i64 }
+
+fn err_before(a: ErrKey, b: ErrKey) -> bool {
+    if a.file_idx != b.file_idx { return a.file_idx < b.file_idx; }
+    if a.line != b.line { return a.line < b.line; }
+    return a.col < b.col;
+}
+
+// The innermost function whose declaration spans d (honk0 runner::function_at), or -1.
+fn function_at(d: core::Diagnostic) -> i64 {
+    var best = -1;
+    for f in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[f];
+        if sf.line.line == 0 || sf.body < 0 || sf.line.file_idx != d.file_idx { continue; }
+        if d.line < sf.line.line || d.line > sf.end.line { continue; }
+        if best < 0 || core::Core::functions()[best].line.line <= sf.line.line { best = f; }
+    }
+    return best;
+}
+
+// This pass's errors that keys lacks, added to keys (their reports to
+// text), and each function holding one, added to errfns; true if any error
+// was new.
+fn collect_errors(o: cli::Opts, keys: ErrKey[>..]&, text: u8[>..]&, errfns: i64[>..]&) -> bool {
+    var fresh = false;
+    for i in 0..core::Core::diagnostics().len {
+        let d = core::Core::diagnostics()[i];
+        if d.warning { continue; }
+        var one: u8[>..] = [];
+        diag_form(o, d, one);
+        var dup = false;
+        for k in keys { if text[k.start..k.end] == one[..] { dup = true; break; } }
+        if !dup {
+            let start = text.len;
+            text.append(one);
+            keys.push(ErrKey { file_idx: d.file_idx, line: d.line, col: d.col, start: start, end: text.len });
+            fresh = true;
+        }
+        let f = function_at(d);
+        var known = f < 0;
+        for h in errfns { if h == f { known = true; } }
+        if !known { errfns.push(f); }
+    }
+    return fresh;
+}
+
+// The kept errors, in source order (tools §7.2), at most the first max,
+// then tail.
+fn report_errors(o: cli::Opts, keys: ErrKey[>..]&, text: const u8[:], max: i64, tail: const u8[:]) {
+    for i in 1..keys.len {
+        let k = keys[i];
+        var j = i;
+        while j > 0 && err_before(k, keys[j - 1]) { keys[j] = keys[j - 1]; j--; }
+        keys[j] = k;
+    }
+    var out: u8[>..] = [];
+    for i in 0..keys.len {
+        if i == max { break; }
+        out.append(text[keys[i].start..keys[i].end]);
+    }
+    out.append(tail);
+    if o.json { Stdio::write_out(out); } else { Stdio::write_err(out); }
 }

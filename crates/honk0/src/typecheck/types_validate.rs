@@ -306,6 +306,16 @@ impl<'a> TypeCheck<'a> {
                     "root struct references must be plain references, not relative references",
                 );
             }
+            if len_storage.is_some() && self.class_of(sub) == SizeClass::Resizable {
+                let ts = self.type_str(t);
+                let e = (
+                    l,
+                    format!("the pointee of a relative reference cannot be resizable: {ts} (§3.9)"),
+                );
+                if !self.pointee_errors.contains(&e) {
+                    self.pointee_errors.push(e);
+                }
+            }
         }
     }
 

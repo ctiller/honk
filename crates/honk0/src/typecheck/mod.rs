@@ -73,6 +73,7 @@ mod rights_capture;
 mod rights_shrink;
 mod rights_source;
 pub mod roots_unreached;
+pub mod self_offset;
 pub mod shrink_msg;
 pub mod state;
 pub mod subst_types;
@@ -455,6 +456,8 @@ impl<'a> TypeCheck<'a> {
             nested_by_name: HashMap::new(),
             itemerrors: HashSet::new(),
             failedglobals: HashSet::new(),
+            pointee_errors: Vec::new(),
+            local_type_names: HashMap::new(),
             dump_written: false,
         };
 
@@ -644,6 +647,11 @@ impl<'a> TypeCheck<'a> {
         self.check_root(|tc| tc.verify_literals(), true);
         self.check_root(|tc| tc.report_redundant_casts(), true);
         self.check_root(|tc| tc.check_defers(), true);
+        if self.ast.diagnostics.is_empty() {
+            for (l, m) in std::mem::take(&mut self.pointee_errors) {
+                self.check_root(|tc| tc.error_line(l, m), true);
+            }
+        }
     }
 }
 

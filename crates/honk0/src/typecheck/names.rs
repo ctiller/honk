@@ -112,12 +112,50 @@ impl<'a> TypeCheck<'a> {
             "variable"
         } else if !self.lookup_local_fns(&q, &mut None).is_empty() {
             "function"
-        } else if self.lookup_type_param(&q, &mut fb).is_some() || fb.is_some() {
+        } else if self.lookup_type_param(&q, &mut fb).is_some()
+            || fb.is_some()
+            || self.block_type_named(&q)
+        {
             "type"
         } else {
             return None;
         };
         Some(format!("{q} is a {what}, not a namespace"))
+    }
+
+    /// Whether a block of the function being checked declares a struct,
+    /// enum or type named `q`, which is in scope throughout the block
+    /// (§11.1), whether or not its declaration has been checked.
+    fn block_type_named(&self, q: &str) -> bool {
+        let base = self.frames.last().map_or(0, |f| f.scopebase);
+        self.blockpos
+            .iter()
+            .filter(|bp| bp.scopeidx >= base)
+            .any(|bp| {
+                let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
+                    return false;
+                };
+                stmts.iter().any(|s| {
+                    let n = match self.ast.nodes[*s].kind {
+                        NodeKind::StructDecl(i) => Some(&self.ast.structs[i].name),
+                        NodeKind::EnumDecl(i) => Some(&self.ast.enums[i].name),
+                        NodeKind::AliasDecl(i) => Some(&self.ast.aliases[i].name),
+                        _ => self.local_type_names.get(s),
+                    };
+                    n.is_some_and(|n| n == q)
+                })
+            })
+    }
+
+    /// Records the name a block's type declaration `n` declares.
+    pub fn note_local_type(&mut self, n: NodeId) {
+        let name = match self.ast.nodes[n].kind {
+            NodeKind::StructDecl(i) => self.ast.structs[i].name.clone(),
+            NodeKind::EnumDecl(i) => self.ast.enums[i].name.clone(),
+            NodeKind::AliasDecl(i) => self.ast.aliases[i].name.clone(),
+            _ => return,
+        };
+        self.local_type_names.insert(n, name);
     }
 
     /// Using a value as a type is an error (§11.1): a type written unqualified

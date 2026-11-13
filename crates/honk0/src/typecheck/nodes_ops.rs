@@ -59,21 +59,9 @@ impl<'a> TypeCheck<'a> {
             NodeKind::Dot { obj, name, .. } => (*obj, name.clone()),
             _ => unreachable!(),
         };
-        if let NodeKind::Ident {
-            name: id_name,
-            ns: id_ns,
-        } = self.ast.nodes[obj].kind.clone()
-            && self.ast.nodes[obj].expansion_error.is_empty()
-        {
-            let mut fb = None;
-            if self.lookup_var(&id_name, &id_ns, None).is_none()
-                && self.lookup_type_param(&id_name, &mut fb).is_none()
-                && fb.is_none()
-                && let Some(en) = self.ast.lookup_enum(&id_name, &id_ns)
-            {
-                self.curdst = saved_dst;
-                return self.check_variant_const(n, en);
-            }
+        if let Some(en) = self.variant_const_enum(n) {
+            self.curdst = saved_dst;
+            return self.check_variant_const(n, en);
         }
         let mut ov = self.check_v(obj, None);
         if self.is_untyped_empty_array(ov.ty) {
@@ -329,6 +317,7 @@ impl<'a> TypeCheck<'a> {
     /// A block's types are declared with the program's (§3.2): the
     /// statement itself does nothing.
     pub fn erase_type_decl(&mut self, n: NodeId) {
+        self.note_local_type(n);
         self.ast.nodes[n].kind = NodeKind::Block {
             stmts: Vec::new(),
             tail: None,

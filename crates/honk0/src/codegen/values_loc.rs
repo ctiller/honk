@@ -616,6 +616,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn fixed_local(&mut self, t: TypeId, name: &mut String, init: &str, forlocal: bool) {
+        self.within_reservation(t);
         let ct = self.ct(t, true);
         if !self.large_fixed_on_stack(t) {
             if init.is_empty() {

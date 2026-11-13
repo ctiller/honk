@@ -399,6 +399,10 @@ pub struct CodeGen<'a> {
     pub globalregions: i32,
     pub thunkregions: HashMap<FnSpecId, i32>,
     pub maxstacks: i64,
+    /// What each data stack reserves (§10.4), 0 when unknown.
+    pub reserve: u64,
+    /// The statement being emitted.
+    pub stmtline: Line,
     pub fromids: HashMap<FnSpecId, i32>,
     pub fromemitted: HashSet<FnSpecId>,
     pub paramcopies: String,

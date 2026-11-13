@@ -620,12 +620,21 @@ impl TypeCheck<'_> {
     fn variant_literals_adt(&mut self, elems: &[NodeId]) -> Option<TypeId> {
         let mut adt: Option<TypeId> = None;
         for &e in elems {
-            let NodeKind::StructLit { ty, .. } = self.ast.nodes[e].kind else {
-                return None;
-            };
-            let t = self.subst(ty);
-            let TypeKind::Variant { adt: a, .. } = self.ast.types[t].kind else {
-                return None;
+            let a = if let Some(en) = self.variant_const_enum(e) {
+                if !self.ast.enums[en].generics.is_empty() {
+                    return None;
+                }
+                let line = self.ast.nodes[e].line;
+                self.ast.enum_of(en, Vec::new(), false, line)
+            } else {
+                let NodeKind::StructLit { ty, .. } = self.ast.nodes[e].kind else {
+                    return None;
+                };
+                let t = self.subst(ty);
+                let TypeKind::Variant { adt: a, .. } = self.ast.types[t].kind else {
+                    return None;
+                };
+                a
             };
             if !matches!(self.ast.types[a].kind, TypeKind::Enum { .. }) {
                 return None;
@@ -637,5 +646,24 @@ impl TypeCheck<'_> {
             }
         }
         adt
+    }
+
+    /// The enum `E` when `n` is `E.V`, a variant named without a payload.
+    pub fn variant_const_enum(&mut self, n: NodeId) -> Option<EnumId> {
+        let NodeKind::Dot { obj, .. } = self.ast.nodes[n].kind else {
+            return None;
+        };
+        let NodeKind::Ident { name, ns } = self.ast.nodes[obj].kind.clone() else {
+            return None;
+        };
+        let mut fb = None;
+        if !self.ast.nodes[obj].expansion_error.is_empty()
+            || self.lookup_var(&name, &ns, None).is_some()
+            || self.lookup_type_param(&name, &mut fb).is_some()
+            || fb.is_some()
+        {
+            return None;
+        }
+        self.ast.lookup_enum(&name, &ns)
     }
 }

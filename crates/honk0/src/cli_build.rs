@@ -133,15 +133,16 @@ fn build_archive(tc: &Toolchain, c_text: &str, rt_obj: &Path, out: &Path) -> Res
 }
 
 /// The warnings, each written `sorry`'s among them, on standard error; the
-/// first error, if any, then the sorry count, which otherwise ends the
-/// report here (tools §7.2).
-fn report_warnings(ast: &Ast) -> Option<String> {
+/// errors of `path`'s check, if any, then the sorry count, which otherwise
+/// ends the report here (tools §7.2).
+fn report_warnings(ast: &Ast, path: &Path, stdlib_dirs: &[PathBuf], lib: bool) -> Option<String> {
     let sorries = sorry_warnings(ast);
     for w in warning_lines(ast).iter().chain(&sorries) {
         eprintln!("{w}");
     }
     let total = sorry_total(sorries.len());
-    match first_error(ast) {
+    let files = [path.to_path_buf()];
+    match crate::cli::error_report(&files, stdlib_dirs, ast, (lib, lib)) {
         Some(e) => Some(match total {
             Some(t) => format!("{e}\n{t}"),
             None => e,
@@ -161,7 +162,7 @@ pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> 
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
     let lib = opts.lib || opts.header.is_some();
     let (_, mut ast) = check_file(path, stdlib_dirs, lib, lib)?;
-    if let Some(e) = report_warnings(&ast) {
+    if let Some(e) = report_warnings(&ast, path, stdlib_dirs, lib) {
         return Err(e);
     }
     let name = base_name(path);
@@ -216,7 +217,7 @@ pub fn run_file(path: &Path, args: &[String], stdlib_dirs: &[PathBuf]) -> Result
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
     let (_, mut ast) = check_file(path, stdlib_dirs, false, false)?;
-    if let Some(e) = report_warnings(&ast) {
+    if let Some(e) = report_warnings(&ast, path, stdlib_dirs, false) {
         return Err(e);
     }
     let (c_text, jit_text) = match compile_ast_for_exec(path, &src, &mut ast) {

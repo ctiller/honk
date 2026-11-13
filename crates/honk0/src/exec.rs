@@ -54,7 +54,7 @@ pub fn compile_ast_to_c(
     let stack_cfg = stack_config_of(&cdefines);
     let runtime_ext = runtime_file_text("runtime_ext.h");
     let fname = path.to_string_lossy().replace('\\', "/");
-    let cg = CodeGen::generate(ast, &runtime_ext, false, library, stack_cfg.maxstacks);
+    let cg = CodeGen::generate(ast, &runtime_ext, false, library, &stack_cfg);
     let c_text = assemble_c(&fname, &cg, &cdefines, separate);
     let header = if library {
         cg.export_header()
@@ -105,7 +105,7 @@ pub fn jit_c_for(path: &Path, src: &str, ast: &mut Ast) -> Result<String, String
     for f in &mut ast.functions {
         f.is_export = false;
     }
-    let cg = CodeGen::generate(ast, &runtime_ext, false, false, stack_cfg.maxstacks);
+    let cg = CodeGen::generate(ast, &runtime_ext, false, false, &stack_cfg);
     let c_out = if cg.ast.diagnostics.is_empty() {
         Ok(format!(
             "#define GS_TLS\n{}",
@@ -132,7 +132,7 @@ pub fn compile_ast_for_exec(
     let stack_cfg = stack_config_of(&cdefines);
     let runtime_ext = runtime_file_text("runtime_ext.h");
     let fname = path.to_string_lossy().replace('\\', "/");
-    let cg = CodeGen::generate(ast, &runtime_ext, false, false, stack_cfg.maxstacks);
+    let cg = CodeGen::generate(ast, &runtime_ext, false, false, &stack_cfg);
     let c_text = assemble_c(&fname, &cg, &cdefines, true);
     let allow_jit = !cg.usesthreads && cdefines.is_empty() && !src.contains("// no-jit");
     let jit_text = allow_jit.then(|| assemble_jit_c(&fname, &cg, &cdefines));

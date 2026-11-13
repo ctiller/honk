@@ -224,6 +224,27 @@ impl<'a> CodeGen<'a> {
         format!("{} + {}", self.spexpr, self.stknext)
     }
 
+    /// A value bigger than what a data stack reserves can never be held
+    /// (§10.4): a compile error at the statement that needs one.
+    pub fn within_reservation(&self, t: TypeId) {
+        let size = self.fixed_size(t);
+        if self.reserve == 0 || size as u64 <= self.reserve {
+            return;
+        }
+        let ts = crate::dump::type_str(self.ast, t);
+        let msg = format!(
+            "a value of type {ts} takes {size} bytes, more than the {} a data stack reserves (§10.4)",
+            self.reserve
+        );
+        let l = self.stmtline;
+        let mut d = crate::diag::Diagnostic::new(l.file_idx, l.line, l.col, msg.clone());
+        d.text = msg.clone();
+        std::panic::panic_any(crate::diag::CompileError {
+            message: msg,
+            diags: vec![d],
+        });
+    }
+
     pub fn large_fixed_on_stack(&self, t: TypeId) -> bool {
         self.is_large_fixed(t) && !self.curspec.is_some_and(|sp| self.ast.fnspecs[sp].in_cycle)
     }

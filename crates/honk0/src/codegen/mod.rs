@@ -89,6 +89,8 @@ impl<'a> CodeGen<'a> {
             globalregions: 0,
             thunkregions: HashMap::new(),
             maxstacks,
+            reserve: 0,
+            stmtline: Line::default(),
             fromids: HashMap::new(),
             fromemitted: HashSet::new(),
             paramcopies: String::new(),
@@ -176,9 +178,10 @@ impl<'a> CodeGen<'a> {
         runtime_ext_text: &str,
         norfcheck: bool,
         library: bool,
-        maxstacks: i64,
+        stack: &StackConfig,
     ) -> Self {
-        let mut cg = Self::new(ast, library, norfcheck, maxstacks);
+        let mut cg = Self::new(ast, library, norfcheck, stack.maxstacks);
+        cg.reserve = stack.reserve;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cg.run(runtime_ext_text);
         }));

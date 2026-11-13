@@ -183,6 +183,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_stmt(&mut self, n: NodeId) {
+        self.stmtline = self.ast.nodes[n].line;
         self.coverage_hit(self.ast.nodes[n].line, "statement");
         self.push_sc(SC_STMT);
         self.termjump = false;
