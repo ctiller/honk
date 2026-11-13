@@ -67,14 +67,14 @@ now fails, a status line becomes false, or a claim silently loses its evidence.
 
 A defect the reviewer can name precisely (the passage or case, what is
 wrong, the evidence) need not hold the change back: it may land as an
-erratum, listed in [errata.md](../design/errata.md) by the merge, if the
-change is still better than `main` once every erratum's claim is counted as
-lost. A failing gate or a false status line is never an erratum.
+erratum, a file the merge adds to [errata/](../design/errata/README.md),
+if the change is still better than `main` once every erratum's claim is
+counted as lost. A failing gate or a false status line is never an erratum.
 
 | The reviewer finds | Outcome |
 |---|---|
 | everything it attacked SURVIVED | merge |
-| only defects it names precisely, and the change is still better | merge with errata, each recorded in errata.md |
+| only defects it names precisely, and the change is still better | merge with errata, each its own file in errata/ |
 | the change breaks a claim or regresses something otherwise | decline, report why |
 | a bug fix without an artifact that fails on revert | decline |
 
@@ -115,7 +115,7 @@ Review:
   claim: <what the spec/test change says is so>
   attack: <what was tried, and what failure would have looked like>
   verdict: SURVIVED | REFUTED | UNTESTABLE
-  errata: <each entry added to errata.md, or none>
+  errata: <each file added to errata/, or none>
   gates: <what ran and the result>
   monotonic: yes, <why> | no, <what regressed>
 ```
