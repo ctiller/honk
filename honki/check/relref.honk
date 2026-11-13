@@ -12,6 +12,7 @@ import .decls;
 import .expr;
 import .array;
 import .roots;
+import .indexing;
 
 let W_VARINT: i64 = 2;
 
@@ -32,6 +33,93 @@ fn resolve_rel(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, sub: i64, re
     if pool.n > 0 { unsupported(g, pos, "a pool-relative reference"); return g.t_unit; }
     let target = resolve(g, a, src, sub);
     return mk3(g, TK.Ref, target, 0, rel_width(rel));
+}
+
+// The byte offset, in its C layout (§13), of the field at cell offset at of
+// a value of type lt (a struct, or a variant after its tag).
+fn self_offset(g: Prog&, lt: i64, at: i64) -> i64 {
+    let u = g.types[lt];
+    var first = 0;
+    var n = 0;
+    var off = 0;
+    var cell = 0;
+    if u.k == TK.Struct { first = g.structs[u.a].first; n = g.structs[u.a].n; }
+    else if u.k == TK.Variant {
+        let vi = g.vars[g.enums[u.a].first + u.b];
+        first = vi.ffirst;
+        n = vi.fn_;
+        off = if g.enums[u.a].n <= 256 { 1 } else { 2 };
+        cell = 1;
+    } else { return 0; }
+    for k in 0..n {
+        let f = g.flds[first + k];
+        let al = calign(g, f.ty);
+        if al > 1 && off % al != 0 { off += al - off % al; }
+        if f.offset + cell == at { return off; }
+        off += csize(g, f.ty);
+    }
+    return off;
+}
+
+// A type's C alignment in bytes (§13).
+fn calign(g: Prog&, t: i64) -> i64 {
+    if t < 0 { return 1; }
+    let u = g.types[t];
+    match u.k {
+        Bool => { return 1; },
+        Int => { return width_ik(u.a) / 8; },
+        Float => { return if u.a == F32 { 4 } else { 8 }; },
+        Ref => { return if u.c >= I8 { width_ik(u.c) / 8 } else if u.c != 0 { 1 } else { 8 }; },
+        Opt => { return if u.c >= I8 { width_ik(u.c) / 8 } else if u.c != 0 { 1 } else { 8 }; },
+        Array => { return calign(g, u.a); },
+        Struct => {
+            let s = g.structs[u.a];
+            var m = 1;
+            for i in 0..s.n { let al = calign(g, g.flds[s.first + i].ty); if al > m { m = al; } }
+            return m;
+        },
+        Unit => { return 1; },
+        _ => { return 8; },
+    }
+    return 8;
+}
+
+// The pointee of a relative reference is not resizable (§3.9): every
+// declared field's and payload's type, at its declaration.
+fn rel_pointees_fixed(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for s in 0..g.structs.len {
+        let si = g.structs[s];
+        if si.generic || si.decl < 0 { continue; }
+        for k in 0..si.n { rel_pointee_fixed(g, a, src, a.decls[si.decl].pos, g.flds[si.first + k].ty, 0); }
+    }
+    for e in 0..g.enums.len {
+        let ei = g.enums[e];
+        if ei.generic || ei.decl < 0 { continue; }
+        for v in 0..ei.n {
+            let vi = g.vars[ei.first + v];
+            for j in 0..vi.fn_ { rel_pointee_fixed(g, a, src, a.decls[ei.decl].pos, g.flds[vi.ffirst + j].ty, 0); }
+        }
+    }
+}
+
+fn rel_pointee_fixed(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64, depth: i64) {
+    if t < 0 || depth > 16 || failed(g) { return; }
+    let u = g.types[t];
+    match u.k {
+        Ref => {
+            if u.c != 0 && non_fixed(g, u.a) {
+                var m: u8[>..] = [];
+                m.append("the pointee of a relative reference cannot be resizable: ");
+                type_name(g, a, src, t, m);
+                m.append(" (§3.9)");
+                error(g, pos, m);
+            }
+        },
+        Opt => { if u.a >= 0 { rel_pointee_fixed(g, a, src, pos, mk3(g, TK.Ref, u.a, u.b, u.c), depth + 1); } },
+        Array => { rel_pointee_fixed(g, a, src, pos, u.a, depth + 1); },
+        Arr => { rel_pointee_fixed(g, a, src, pos, u.a, depth + 1); },
+        _ => {},
+    }
 }
 
 // Whether t is a relative reference, or an optional one.
@@ -75,6 +163,14 @@ fn check_self(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, ft: i64, lt: i6
         error(g, pos, m);
         return;
     }
+    // It stores the field's byte offset, negated: one its width cannot
+    // hold is an error (§3.9).
+    let off = self_offset(g, lt, at);
+    if u.c != W_VARINT && width_ik(u.c) < 64 && off > (1 << (width_ik(u.c) - 1)) {
+        format(m, f"self at offset {off} does not fit {width_name(u.c)} (§3.9)");
+        error(g, pos, m);
+        return;
+    }
     res(g, x, R_SELF, at);
     set(g, x, ft);
 }
@@ -94,6 +190,7 @@ fn self_rel(g: Prog&, t: i64) -> bool {
         Opt => { r = u.c != 0; },
         Struct => { let s = g.structs[u.a]; for i in 0..s.n { if self_rel(g, g.flds[s.first + i].ty) { r = true; } } },
         Array => { r = self_rel(g, u.a); },
+        Arr => { r = fixed_limited(g, t) && self_rel(g, u.a); },   // a T[..k] is held inline
         Enum => { r = payload_rel(g, u.a); },
         Variant => { r = payload_rel(g, u.a); },
         _ => {},
@@ -127,6 +224,139 @@ fn no_rel_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
     error(g, a.nodes[e].pos, m);
 }
 
+// An unannotated binding (names, of kind) of init, of type t, copies a
+// place or what a reference result names (§3.8, §4.1): with a
+// self-relative link, an error (§3.9).
+fn let_rel_copy(g: Prog&, a: hast::Ast&, src: const u8[:], kind: hast::DeclKind, names: hast::List, init: i64, t: i64) {
+    if failed(g) || t < 0 || is_excl(a, init) || (g.types[t].k == TK.Opt) || (g.types[t].k == TK.Ref && g.types[t].c != 0) { return; }   // (a relative reference read is an absolute one)
+    var refv = g.types[t].k == TK.Ref;
+    match a.nodes[init].e { Call _ => { if g.nref[init] { refv = true; } }, _ => {} }
+    let vt = if g.types[t].k == TK.Ref { g.types[t].a } else { t };
+    if !self_rel(g, vt) || (!refv && non_fixed(g, vt)) { return; }
+    if !refv { no_rel_copy(g, a, src, init, vt); return; }
+    var m: u8[>..] = [];
+    m.append("copying a value of type ");
+    type_name(g, a, src, vt, m);
+    m.append(", which contains self-relative references, is not supported; construct it in place, or bind a reference to it with .=: ");
+    m.append(if kind == hast::DeclKind.Var { "var " } else { "let " });
+    for i in 0..names.n { if i > 0 { m.append(", "); } m.append(name_text(a, src, hast::at(a, names, i))); }
+    let n = a.nodes[init];
+    format(m, f" .= {src[n.pos..n.end]}");
+    error(g, n.pos, m);
+}
+
+// A field or element read out of obj, of type t, where obj is a copy (a
+// branch's place, not built where it goes): its links would be measured
+// from the copy (§3.9, §4.1).
+fn temp_rel_read(g: Prog&, a: hast::Ast&, src: const u8[:], obj: i64, t: i64) {
+    if failed(g) || !self_rel(g, t) { return; }
+    match a.nodes[obj].e {
+        Ident _ => { return; },
+        Dot _ => { return; },
+        Index _ => { return; },
+        _ => {},
+    }
+    if built_in_place(g, a, obj) { return; }
+    var m: u8[>..] = [];
+    m.append("copying a value of type ");
+    type_name(g, a, src, t, m);
+    m.append(", which contains self-relative references, is not supported: its links, read out of this copy, would be measured from the copy; read them where the value is stored");
+    error(g, a.nodes[obj].pos, m);
+}
+
+// Whether expression e's value is built where it goes: a literal, a call's
+// value result, or a branch whose every value is.
+fn built_in_place(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return true; }
+    match a.nodes[e].e {
+        StructLit _ => { return true; },
+        ArrayLit _ => { return true; },
+        Call _ => { return !g.nref[e]; },
+        If x => { return built_in_place(g, a, x.then_b) && built_in_place(g, a, x.else_b); },
+        Block b => { return b.tail < 0 || built_in_place(g, a, b.tail); },
+        ProofBy p => { return built_in_place(g, a, p.expr); },
+        _ => {},
+    }
+    return false;
+}
+
+// A local returned by name (e) is built where the result goes (§7.3) only
+// if its links survive: a resizable struct's fields before its tail reach
+// the caller as a copy, so none of them may hold a link, nor a value a
+// link in the tail may point at (§3.9).
+fn rel_return(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || e < 0 || t < 0 || !non_fixed(g, t) { return; }
+    match a.nodes[e].e { Ident _ => {}, _ => { return; } }
+    var tail = t;
+    var heads: i64[>..] = [];
+    while g.types[tail].k == TK.Struct && g.structs[g.types[tail].a].n > 0 && non_fixed(g, tail) {
+        let s = g.structs[g.types[tail].a];
+        for k in 0..s.n - 1 { heads.push(g.flds[s.first + k].ty); }
+        tail = g.flds[s.first + s.n - 1].ty;
+    }
+    var ps: i64[>..] = [];
+    rel_pointees(g, tail, 0, ps);
+    var bad = false;
+    for h in heads {
+        if rel_any(g, h, 0) { bad = true; }
+        for p in ps { if may_contain(g, h, p, 0) { bad = true; } }
+    }
+    if !bad { return; }
+    var m: u8[>..] = [];
+    m.append("copying a value of type ");
+    type_name(g, a, src, t, m);
+    m.append(", which contains self-relative references, is not supported: the fields before its resizable tail reach the caller as a copy (§7.3); construct it in place");
+    error(g, a.nodes[e].pos, m);
+}
+
+// Whether t holds a relative reference anywhere, arrays of any kind
+// included.
+fn rel_any(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Ref => { return u.c != 0; },
+        Opt => { return u.c != 0; },
+        Array => { return rel_any(g, u.a, depth + 1); },
+        Arr => { return rel_any(g, u.a, depth + 1); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if rel_any(g, g.flds[s.first + i].ty, depth + 1) { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// Pushes to ps what the relative references t holds point at.
+fn rel_pointees(g: Prog&, t: i64, depth: i64, ps: i64[>..]&) {
+    if t < 0 || depth > 16 { return; }
+    let u = g.types[t];
+    match u.k {
+        Ref => { if u.c != 0 { ps.push(u.a); } },
+        Opt => { if u.c != 0 && u.a >= 0 { ps.push(u.a); } },
+        Array => { rel_pointees(g, u.a, depth + 1, ps); },
+        Arr => { rel_pointees(g, u.a, depth + 1, ps); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { rel_pointees(g, g.flds[s.first + i].ty, depth + 1, ps); } },
+        _ => {},
+    }
+}
+
+// Whether a value of type t may hold one of type of by value.
+fn may_contain(g: Prog&, t: i64, of: i64, depth: i64) -> bool {
+    if t == of { return true; }
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Array => { return may_contain(g, u.a, of, depth + 1); },
+        Arr => { return may_contain(g, u.a, of, depth + 1); },
+        Struct => {
+            let s = g.structs[u.a];
+            if s.root { return false; }
+            for i in 0..s.n { if may_contain(g, g.flds[s.first + i].ty, of, depth + 1) { return true; } }
+        },
+        _ => {},
+    }
+    return false;
+}
+
 // A relative reference at a location rooted at (dname, ddepth) takes the
 // value v (§3.9): v must point within that root. A location whose root
 // honki does not know yet (dname -3) leaves v's judgment undefined.
@@ -135,11 +365,30 @@ fn rel_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, dname: i64, ddept
     match a.nodes[v].e { SelfRef => { return; }, _ => {} }
     let vt = g.nty[v];
     let r = if vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt) { root(g, a, v) } else { owner(g, a, v) };
-    if r.name == dname && r.depth == ddepth { return; }
+    if r.name == dname && r.depth == ddepth {
+        // Within a by-value parameter holding several views: its calls must
+        // give views into one storage.
+        if inexact_root(g, r) { add_rel_requirement(g, g.cur, param_index(g, r), v); }
+        return;
+    }
     if dname == -3 || r.name < 0 { unsupported(g, a.nodes[v].pos, "a relative reference whose location's root honki does not judge yet"); return; }
     var m: u8[>..] = [];
     format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted at {name_text(a, src, r.name)}");
     error(g, a.nodes[v].pos, m);
+}
+
+// Whether root r is only bounded, not one storage: a by-value parameter
+// holding several views, which may point into different storages (§9.2).
+fn inexact_root(g: Prog&, r: Root) -> bool {
+    if r.depth != 0 || r.name < 0 || g.cur < 0 { return false; }
+    let fi = g.fns[g.cur];
+    for k in 0..fi.n {
+        let p = g.pinfo[fi.first + k];
+        if p.name != r.name { continue; }
+        let u = g.types[p.ty];
+        return u.k != TK.Ref && u.k != TK.Slice && view_fields(g, p.ty) > 1;
+    }
+    return false;
 }
 
 // The struct literal x, when it is the value a destination rooted at r

@@ -9,6 +9,8 @@ import .decls;
 import .expr;
 import .array;
 import .roots;
+import .names;
+import .relref;
 
 let IX_INDEX_OF: i64 = 1;
 let IX_RANGE: i64 = 2;
@@ -53,39 +55,251 @@ fn check_index_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
 }
 
 // r, given to recv.index_of, is rooted at the array itself (§3.3, §9.2):
-// where both are the function's own locals, the same one. One reached
-// from a parameter is judged where the function is called.
+// the same storage, holding the element type nowhere else. Where both are
+// reached from parameters of the function, its calls answer for them.
 fn exact_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, x: i64) {
     if failed(g) { return; }
     let xt = g.nty[x];
     let r = if xt >= 0 && g.types[xt].k == TK.Ref { root(g, a, x) } else { owner(g, a, x) };
     let o = owner(g, a, recv);
-    if r.name < 0 || o.name < 0 || r.depth < 1 || o.depth < 1 { return; }
+    let elem = g.types[g.nty[recv]].a;
+    // The array may be a component of a root struct a parameter points to
+    // (§3.4): the component of what the caller passes.
+    var comp = -1;
+    var po = param_index(g, o);
+    match a.nodes[recv].e {
+        Dot d => {
+            let ot = g.nty[d.obj];
+            if po < 0 && ot >= 0 && g.types[ot].k == TK.Struct && g.structs[g.types[ot].a].root {
+                po = param_index(g, owner(g, a, d.obj));
+                if po >= 0 { comp = o.name; }
+            }
+        },
+        _ => {},
+    }
+    // A reference read out of a holder rebound in a branch may be rooted at
+    // either of its roots (§9.5).
+    if (xt >= 0 && g.types[xt].k == TK.Ref) || g.nref[x] {
+        let k = base_scope(g, a, x);
+        if k >= 0 && g.scopes[k].rname2 != -2 && !(g.scopes[k].rname == g.scopes[k].rname2 && g.scopes[k].rdepth == g.scopes[k].rdepth2) {
+            let s = g.scopes[k];
+            var m: u8[>..] = [];
+            format(m, f".index_of needs a reference rooted at the array itself (§3.3); it was read out of {name_text(a, src, s.name)} and may point into {root_name(a, src, Root { depth: s.rdepth, name: s.rname })} or {root_name(a, src, Root { depth: s.rdepth2, name: s.rname2 })}");
+            error(g, a.nodes[e].pos, m);
+            return;
+        }
+    }
+    let pr = param_index(g, r);
+    if po >= 0 && pr >= 0 && (po != pr || comp >= 0) {
+        add_requirement(g, g.cur, po, pr, e, elem, comp);
+        return;
+    }
+    judge_index(g, a, src, e, o, r, root_type(g, o), elem, -2, -1);
+}
+
+// Judges roots o (of the array) and r (of the reference) for index_of
+// node e, the storage at o of type ot, element type elem. Through a call
+// of f (else -1): what o and r are in the caller, and the argument given
+// for the reference, x, when the call is where it is reported (else -1).
+fn judge_index(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, o: Root, r: Root, ot: i64, elem: i64, x: i64, f: i64) {
+    // Static storage is not told apart, and an enclosing function's
+    // storage is judged where that function is.
+    if o.name == -2 || r.name == -2 || (o.depth == 0 && param_index(g, o) < 0) || (r.depth == 0 && param_index(g, r) < 0) { return; }
     var m: u8[>..] = [];
-    if r.name == o.name && r.depth == o.depth {
-        // Its root must hold the element type nowhere else (§3.3): one
-        // array of them, so a reference rooted there is into this one.
-        var k = g.scopes.len - 1;
-        while k >= 0 && g.scopes[k].name != o.name { k--; }
-        if k < 0 || g.scopes[k].is_ref || holds(g, g.scopes[k].ty, g.types[g.nty[recv]].a, 0) <= 1 { return; }
-        format(m, f".index_of needs a reference rooted at the array itself (§3.3); {name_text(a, src, o.name)} holds its element type elsewhere too");
+    m.append(".index_of needs a reference rooted at the array itself (§3.3); ");
+    let same = r.name == o.name && r.depth == o.depth;
+    if x >= 0 && !(same && (ot < 0 || holds(g, ot, elem, 0) <= 1)) {
+        let n = a.nodes[x];
+        format(m, f"this one is {src[n.pos..n.end]}, which {name_text(a, src, g.fns[f].name)} takes as a parameter, from any root");
         error(g, a.nodes[e].pos, m);
         return;
     }
-    format(m, f".index_of needs a reference rooted at the array itself (§3.3); this one is rooted at {name_text(a, src, r.name)}");
+    if same {
+        // Its root must hold the element type nowhere else (§3.3): one
+        // array of them, so a reference rooted there is into this one.
+        if ot < 0 || holds(g, ot, elem, 0) <= 1 { return; }
+        if o.depth == 0 { m.append("the caller's storage behind "); }
+        format(m, f"{root_name(a, src, o)} holds its element type elsewhere too");
+    } else {
+        format(m, f"this one is rooted at {root_name(a, src, r)}");
+    }
+    if f >= 0 { m.append(", where this function is called"); }
     error(g, a.nodes[e].pos, m);
 }
 
+// The scope of the variable place e is reached from, or -1.
+fn base_scope(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident _ => { return scope_of(g, e); },
+        Dot d => { return base_scope(g, a, d.obj); },
+        Index x => { return base_scope(g, a, x.obj); },
+        Excl x => { return base_scope(g, a, x.expr); },
+        _ => {},
+    }
+    return -1;
+}
+
+// Which parameter of the function being checked root o is what a
+// reference parameter points into, or -1.
+fn param_index(g: Prog&, o: Root) -> i64 {
+    if o.depth != 0 || o.name < 0 || g.cur < 0 { return -1; }
+    let fi = g.fns[g.cur];
+    for k in 0..fi.n { if g.pinfo[fi.first + k].name == o.name { return k; } }
+    return -1;
+}
+
+// The type of the storage at root o: a local's, or what a parameter points
+// into; -1 if unknown.
+fn root_type(g: Prog&, o: Root) -> i64 {
+    let p = param_index(g, o);
+    if p >= 0 {
+        let t = g.pinfo[g.fns[g.cur].first + p].ty;
+        return if g.types[t].k == TK.Ref { g.types[t].a } else { -1 };
+    }
+    if o.depth < 1 || o.name < 0 { return -1; }
+    var k = g.scopes.len - 1;
+    while k >= 0 && !(g.scopes[k].name == o.name && g.scopes[k].depth == o.depth && !g.scopes[k].is_ref) { k--; }
+    return if k >= 0 { g.scopes[k].ty } else { -1 };
+}
+
+fn add_requirement(g: Prog&, f: i64, pa: i64, pr: i64, e: i64, elem: i64, comp: i64) {
+    var i = 0;
+    while i < g.ixreq.len { if g.ixreq[i] == f && g.ixreq[i + 1] == pa && g.ixreq[i + 2] == pr && g.ixreq[i + 5] == comp { return; } i += 6; }
+    g.ixreq.push(f); g.ixreq.push(pa); g.ixreq.push(pr); g.ixreq.push(e); g.ixreq.push(elem); g.ixreq.push(comp);
+}
+
+// A call e of f from the function being checked: what each argument given
+// to a reference parameter is rooted at, for f's index_of requirements.
+fn note_ref_call(g: Prog&, a: hast::Ast&, e: i64, f: i64, recv: i64, args: hast::List, nargs: i64) {
+    if failed(g) || g.cur < 0 { return; }
+    let fi = g.fns[f];
+    let extra = if recv >= 0 { 1 } else { 0 };
+    var any = false;
+    for k in 0..fi.n { let pt = g.pinfo[fi.first + k].ty; if g.types[pt].k == TK.Ref || view_fields(g, pt) > 1 { any = true; } }
+    if !any { return; }
+    g.ixcall.push(f); g.ixcall.push(g.cur); g.ixcall.push(nargs + extra); g.ixcall.push(g.ixarg.len); g.ixcall.push(e);
+    for k in 0..nargs + extra {
+        let x = if k < extra { recv } else { hast::at(a, args, k - extra) };
+        let xt = g.nty[x];
+        let r = if (xt >= 0 && g.types[xt].k == TK.Ref) || !is_place(g, a, x) { root(g, a, x) } else { owner(g, a, x) };
+        g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push(if one_storage(g, a, x) { 1 } else { 0 });
+    }
+}
+
+// Whether the views value x holds are known to be into one storage: it
+// holds at most one, or is a literal whose views all have one root, or is
+// a parameter of the caller (its own calls answer).
+fn one_storage(g: Prog&, a: hast::Ast&, x: i64) -> bool {
+    let t = g.nty[x];
+    if t < 0 || view_fields(g, t) <= 1 { return true; }
+    match a.nodes[x].e {
+        Ident _ => { return param_index(g, root(g, a, x)) >= 0; },
+        StructLit s => {
+            var first = Root { depth: -9, name: -9 };
+            for i in 0..s.inits.n {
+                let v = a.inits[hast::at(a, s.inits, i)].val;
+                if v < 0 || !holds_view(g, g.nty[v]) { continue; }
+                let r = root(g, a, v);
+                if r.name < 0 { return false; }
+                if first.depth == -9 { first = r; } else if r.name != first.name || r.depth != first.depth { return false; }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Every relative link that needs a by-value parameter's views to be into
+// one storage against the calls giving it (§9.2, §3.9).
+fn rel_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.rxreq.len && !failed(g) {
+        let f = g.rxreq[i];
+        let p = g.rxreq[i + 1];
+        let v = g.rxreq[i + 2];
+        i += 3;
+        var c = 0;
+        while c < g.ixcall.len && !failed(g) {
+            let at = g.ixcall[c + 3];
+            let caller = g.ixcall[c + 1];
+            let ok = g.ixcall[c] != f || p >= g.ixcall[c + 2] || g.ixarg[at + p * 6 + 5] == 1;
+            let q = if g.ixcall[c] == f && p < g.ixcall[c + 2] { g.ixarg[at + p * 6 + 2] } else { -1 };
+            c += 5;
+            if q >= 0 {
+                let saved = g.cur;
+                g.cur = caller;
+                let pn = g.pinfo[g.fns[caller].first + q].name;
+                if inexact_root(g, Root { depth: 0, name: pn }) { add_rel_requirement(g, caller, q, v); }
+                g.cur = saved;
+                continue;
+            }
+            if ok { continue; }
+            let pn = g.pinfo[g.fns[f].first + p].name;
+            var m: u8[>..] = [];
+            format(m, f"a relative reference must point within the same root as its location (§3.9); this reference's root is not known exactly, only that it outlives {name_text(a, src, pn)}, where this function is called");
+            error(g, a.nodes[v].pos, m);
+        }
+    }
+}
+
+fn add_rel_requirement(g: Prog&, f: i64, p: i64, v: i64) {
+    var i = 0;
+    while i < g.rxreq.len { if g.rxreq[i] == f && g.rxreq[i + 1] == p { return; } i += 3; }
+    g.rxreq.push(f); g.rxreq.push(p); g.rxreq.push(v);
+}
+
+// Every index_of requirement against the calls that must meet it, passing
+// those on to callers whose parameters the arguments are (§3.3, §7.8: a
+// recursive call is a call like any other).
+fn index_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    rel_requirements(g, a, src);
+    var i = 0;
+    while i < g.ixreq.len && !failed(g) {
+        let f = g.ixreq[i];
+        let pa = g.ixreq[i + 1];
+        let pr = g.ixreq[i + 2];
+        let e = g.ixreq[i + 3];
+        let elem = g.ixreq[i + 4];
+        let comp = g.ixreq[i + 5];
+        i += 6;
+        var c = 0;
+        while c < g.ixcall.len && !failed(g) {
+            let callee = g.ixcall[c];
+            let caller = g.ixcall[c + 1];
+            let n = g.ixcall[c + 2];
+            let at = g.ixcall[c + 3];
+            let call = g.ixcall[c + 4];
+            c += 5;
+            if callee != f || pa >= n || pr >= n { continue; }
+            let ra0 = Root { depth: g.ixarg[at + pa * 6], name: g.ixarg[at + pa * 6 + 1] };
+            let ra = if comp >= 0 { Root { depth: ra0.depth, name: comp } } else { ra0 };
+            let rr = Root { depth: g.ixarg[at + pr * 6], name: g.ixarg[at + pr * 6 + 1] };
+            let qa = g.ixarg[at + pa * 6 + 2];
+            let qr = g.ixarg[at + pr * 6 + 2];
+            if qa >= 0 && qr >= 0 && (qa != qr || comp >= 0) { add_requirement(g, caller, qa, qr, e, elem, comp); continue; }
+            let saved = g.cur;
+            g.cur = caller;
+            // A library's index_of is reported where the program calls it,
+            // naming the argument.
+            let lib = lib_at(g, a, a.nodes[e].pos) && !lib_at(g, a, a.nodes[call].pos);
+            judge_index(g, a, src, if lib { call } else { e }, ra, rr, if comp >= 0 { -1 } else { g.ixarg[at + pa * 6 + 3] }, elem, if lib { g.ixarg[at + pr * 6 + 4] } else { -1 }, f);
+            g.cur = saved;
+        }
+    }
+}
+
 // How many places a value of type t holds values of type elem in by value
-// (an array of them is one), up to 2.
+// (an array of them is one; an array of more than one value holding them
+// is several), up to 2.
 fn holds(g: Prog&, t: i64, elem: i64, depth: i64) -> i64 {
     if t < 0 || depth > 16 { return 0; }
     if t == elem { return 1; }
     let u = g.types[t];
     var n = 0;
     match u.k {
-        Array => { n = if u.a == elem { 1 } else { holds(g, u.a, elem, depth + 1) }; },
-        Arr => { n = if u.a == elem { 1 } else { holds(g, u.a, elem, depth + 1) }; },
+        Array => { n = if u.a == elem { 1 } else { holds(g, u.a, elem, depth + 1) * (if u.b > 1 { 2 } else { 1 }) }; },
+        Arr => { n = if u.a == elem { 1 } else { holds(g, u.a, elem, depth + 1) * 2 }; },
         Struct => { let s = g.structs[u.a]; for i in 0..s.n { if n < 2 { n += holds(g, g.flds[s.first + i].ty, elem, depth + 1); } } },
         _ => {},
     }
