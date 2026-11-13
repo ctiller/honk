@@ -5,6 +5,7 @@ namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .floats;
 import .consts;
 import .tuples;
 import .overload;
@@ -21,18 +22,23 @@ import .array;
 import .roots;
 import .effects;
 import .names;
+import .externs;
 
 let B_PRINT: i64 = 1;
 let B_EXIT: i64 = 3;
 let B_ABORT: i64 = 4;
 let B_COPY: i64 = 5;
 let B_GHOST: i64 = 6;   // sorry, fuzz, runtime_check: evidence, which a run does not execute
+let B_FORMAT: i64 = 7;  // format(out, v): v's text appended to out (§3.7)
+let B_BYTES_OF: i64 = 8;  // bytes_of(a): a read-only view of a's elements' bytes (§12, §13)
 
 fn builtin(name: const u8[:]) -> i64 {
     if name == "print" { return B_PRINT; }
     if name == "exit" { return B_EXIT; }
     if name == "abort" { return B_ABORT; }
     if name == "copy" { return B_COPY; }
+    if name == "format" { return B_FORMAT; }
+    if name == "bytes_of" { return B_BYTES_OF; }
     if name == "sorry" || name == "fuzz" || name == "runtime_check" { return B_GHOST; }
     return 0;
 }
@@ -92,7 +98,8 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
     if recv >= 0 {
         match a.nodes[recv].e {
             Ident q => {
-                let gi = if q.name.parts == 1 && lookup(g, a, src, q.name.tok) < 0 { find_global(g, a, src, q.name.tok) } else { -1 };
+                let plain = q.name.parts == 1 && !q.name.global;
+                let gi = if !plain || lookup(g, a, src, q.name.tok) < 0 { find_global(g, a, src, leaf(q.name)) } else { -1 };
                 if gi >= 0 && g.globals[gi].kind == G_ATOMIC { return check_atomic(g, a, src, e, gi, name, args); }
             },
             _ => {},
@@ -105,11 +112,14 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
         f0 = pick_overload(g, a, src, e, name, recv, args);
         if f0 < 0 { return g.t_unit; }
     }
+    // format(out, v) is the builtin's unless a program's format hook takes
+    // v's type (§3.7).
+    if f0 >= 0 && recv < 0 && text == "format" && args.n == 2 && fmt_fn(g, settle(g, check(g, a, src, hast::at(a, args, 1), -1))) < 0 { f0 = -1; }
     if f0 < 0 && recv < 0 {
         let b = builtin(text);
         if b != 0 { return check_builtin(g, a, src, e, b, args, want); }
     }
-    if f0 >= 0 && recv >= 0 && g.fns[f0].kind != hast::FnKind.Plain { unsupported(g, pos, "a method of a program"); return g.t_unit; }
+    if f0 >= 0 && recv >= 0 && g.fns[f0].kind != hast::FnKind.Plain && g.fns[f0].kind != hast::FnKind.Extern { unsupported(g, pos, "a method of a program"); return g.t_unit; }
     if f0 < 0 && recv >= 0 {
         // A method of an array that is not fixed (§3.3).
         let rt = check(g, a, src, recv, -1);
@@ -324,9 +334,27 @@ fn check_builtin(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, b: i64, args
         for i in 0..args.n { let x = hast::at(a, args, i); printable(g, a, x, check(g, a, src, x, -1)); }
         return set(g, e, g.t_unit);
     }
+    if b == B_FORMAT {
+        if !arity(g, a, e, args.n, 2) { return g.t_unit; }
+        let out = hast::at(a, args, 0);
+        var ot = settle(g, check(g, a, src, out, -1));
+        if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
+        let u = g.types[ot];
+        if !(u.k == TK.Arr && u.a == g.t_u8 && (u.b == A_GROW || u.b == A_GROWSHRINK)) && !failed(g) { error(g, a.nodes[out].pos, "format appends to a u8[>..]"); return g.t_unit; }
+        let x = hast::at(a, args, 1);
+        printable(g, a, x, check(g, a, src, x, -1));
+        return set(g, e, g.t_unit);
+    }
     if !arity(g, a, e, args.n, 1) { return g.t_unit; }
     let x = hast::at(a, args, 0);
     if b == B_EXIT { expect(g, a, src, x, g.t_i64); return set(g, e, g.t_never); }
+    if b == B_BYTES_OF {
+        let at = settle(g, check(g, a, src, x, -1));
+        let u = g.types[at];
+        if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice && !failed(g) { error(g, a.nodes[x].pos, "bytes_of takes an array or a slice"); return g.t_unit; }
+        if !is_num(g, u.a) && u.a != g.t_bool { unsupported(g, a.nodes[e].pos, "bytes_of over elements that are not scalars"); return g.t_unit; }
+        return set(g, e, g.t_bytes);
+    }
     if b == B_ABORT { expect(g, a, src, x, g.t_bytes); return set(g, e, g.t_never); }
     let ct = settle(g, check(g, a, src, x, want));
     if b == B_COPY { no_linear_copy(g, a, src, x, ct); }
@@ -434,10 +462,11 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
             if t != g.t_never { want_ref(g, a, src, fd.body, fi.ret); }
         } else {
         let t = check(g, a, src, fd.body, fi.ret);
+        conv(g, fd.body, settle(g, t), fi.ret);
         consume(g, a, src, fd.body);
         // A block's result is its body's value.
         if fi.ret < 0 { g.fns[f].ret = if t == g.t_never { g.t_unit } else { settle(g, t) }; }
-        if fi.ret >= 0 && !failed(g) && t != g.t_never && !widens(g, settle(g, t), fi.ret) {
+        if fi.ret >= 0 && !failed(g) && t != g.t_never && !widens(g, t, fi.ret) && !widens(g, settle(g, t), fi.ret) {
             // A body ending in a call may never complete (a function that
             // only exits); honki does not infer that yet.
             if t == g.t_unit && fi.ret != g.t_unit {
@@ -564,7 +593,7 @@ fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     for i in 0..a.decls.len { g.md_slot.push(-1); }
     for i in 0..a.arms.len { g.arm_v.push(-1); }
     for i in 0..a.patitems.len { g.pat_v.push(-1); g.pat_hi.push(-1); }
-    for i in 0..a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nfirst.push(false); }
+    for i in 0..a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nfirst.push(false); g.nconv.push(-1); }
     g.n0 = a.nodes.len;
     init_names(g, a, src);
     mark_nested(g, a);
@@ -579,7 +608,7 @@ fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     var f = 0;
     while f < g.fns.len {
         if failed(g) { return false; }
-        if g.fns[f].generic || g.fns[f].blk >= 0 { f++; continue; }   // a block is checked where it is called
+        if g.fns[f].generic || g.fns[f].blk >= 0 || g.fns[f].ext >= 0 { f++; continue; }   // a block is checked where it is called; an extern has no body
         if g.fns[f].tmpl >= 0 {
             let lo, hi = push_env(g, a, fn_generics(a, g.fns[g.fns[f].tmpl].decl), g.fns[f].targs);
             check_fn(g, a, src, f);
