@@ -210,7 +210,10 @@ impl<'a> CodeGen<'a> {
                 true => format!("{}ULL", v as u64),
                 false => Self::int_str(v),
             },
-            NodeKind::FltLit { val: v, .. } => Self::flt_str(v, self.is_f32_t(et)),
+            NodeKind::FltLit { val: v, ref attr } => {
+                let f32_mode = self.is_f32_t(et);
+                Self::flt_str(if f32_mode { flt_at_f32(v, attr) } else { v }, f32_mode)
+            }
             NodeKind::BoolLit(v) => (if v { "1" } else { "0" }).into(),
             NodeKind::NullLit if et.is_some_and(|t| self.is_resz_ref(t)) => {
                 let tv = self.t();

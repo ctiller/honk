@@ -53,9 +53,9 @@ impl<'a> CodeGen<'a> {
                 _ => false,
             },
             TypeKind::PrimFloat { is_f32 } => match self.ast.nodes[n].kind {
-                NodeKind::FltLit { val, .. } => {
+                NodeKind::FltLit { val, ref attr } => {
                     if is_f32 {
-                        put(out, (val as f32).to_bits() as u64, 4);
+                        put(out, (flt_at_f32(val, attr) as f32).to_bits() as u64, 4);
                     } else {
                         put(out, val.to_bits(), 8);
                     }

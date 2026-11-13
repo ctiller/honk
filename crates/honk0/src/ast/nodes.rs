@@ -411,3 +411,25 @@ impl Node {
         matches!(self.kind, NodeKind::Dot { .. }) && self.variant.is_none() && self.member < 0
     }
 }
+
+unsafe extern "C" {
+    fn strtof(nptr: *const std::ffi::c_char, endptr: *mut *mut std::ffi::c_char) -> f32;
+}
+
+/// A float literal of value `val` and source text `attr` (empty for one the
+/// compiler made) at f32: rounded once from its text, not through f64
+/// (language §6.3). A made literal's value is already the one it has.
+pub fn flt_at_f32(val: f64, attr: &str) -> f64 {
+    if let Some(rest) = attr.strip_prefix('-') {
+        return -flt_at_f32(-val, rest);
+    }
+    let clean: String = attr.chars().filter(|&c| c != '_').collect();
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        if let Ok(cs) = std::ffi::CString::new(clean) {
+            return unsafe { strtof(cs.as_ptr(), std::ptr::null_mut()) as f64 };
+        }
+    } else if let Ok(f) = clean.parse::<f32>() {
+        return f as f64;
+    }
+    (val as f32) as f64
+}

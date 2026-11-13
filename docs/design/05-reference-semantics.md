@@ -47,7 +47,8 @@ changing one or both.
   gets stuck is a theorem relating the two.
 * A run is a function of the program, its inputs, one **tape** of choices
   (proofs §4.5), from which `Fuzz` draws are taken, and its **stack
-  parameters**, those of the target being built (§5.3). A call into a
+  parameters**, those of the target being built (§5.3) and the budget
+  global initializers run under (language §11.1). A call into a
   recursive cycle past the budget is `Check::stack`, as language §10.4 says.
   Floating-point operations follow IEEE 754. Executable integer arithmetic
   is at operand width (language §6.2); spec code's is on `int`, exact,

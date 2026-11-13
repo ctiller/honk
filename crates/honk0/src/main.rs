@@ -29,6 +29,10 @@ struct Cli {
     /// The standard library to resolve against
     #[arg(long, global = true, value_name = "dir")]
     stdlib: Option<String>,
+    /// The native-stack budget in bytes global initializers run under
+    #[arg(long, global = true, value_name = "bytes", default_value_t = 8 << 20,
+          value_parser = clap::value_parser!(u64).range(1..=1 << 46))]
+    init_stack: u64,
     /// Colored diagnostics (honk0's are never colored)
     #[arg(long, global = true, value_enum, default_value = "auto")]
     color: Color,
@@ -159,6 +163,7 @@ fn run(cli: Cli) -> ExitCode {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let dirs = stdlib_dirs(cli.stdlib.as_deref(), exe_dir.as_deref());
+    honk0::global_eval::set_init_stack(cli.init_stack);
     match cli.command {
         Commands::JitWorker {
             manifest,

@@ -251,8 +251,8 @@ impl<'a> TypeCheck<'a> {
                         let mut y = rv.fval;
                         let is_f32_c = is_f32(&self.ast.types[common]);
                         if is_f32_c {
-                            x = (x as f32) as f64;
-                            y = (y as f32) as f64;
+                            x = lv.fval32.unwrap_or((x as f32) as f64);
+                            y = rv.fval32.unwrap_or((y as f32) as f64);
                         }
                         v.ck = ConstKind::Flt;
                         v.fval = match op {
@@ -344,6 +344,7 @@ impl<'a> TypeCheck<'a> {
                     if v.ck == ConstKind::Flt {
                         r.ck = ConstKind::Flt;
                         r.fval = -v.fval;
+                        r.fval32 = v.fval32.map(|x| -x);
                     } else {
                         r.litfloat = self.lit_float(&v);
                     }

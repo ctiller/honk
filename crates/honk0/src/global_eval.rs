@@ -6,9 +6,23 @@
 //! is a compile error at that initializer.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::*;
 use crate::diag::Diagnostic;
+
+/// The native-stack budget in bytes that global initializers run under,
+/// at compile time and so when the program starts (language §11.1; tools
+/// §7.1's `--init-stack`).
+static INIT_STACK: AtomicU64 = AtomicU64::new(8 << 20);
+
+pub fn init_stack() -> u64 {
+    INIT_STACK.load(Ordering::Relaxed)
+}
+
+pub fn set_init_stack(bytes: u64) {
+    INIT_STACK.store(bytes, Ordering::Relaxed);
+}
 
 const CHECK: [&str; 9] = [
     "", "index", "range", "capacity", "overflow", "divide", "convert", "stack", "contract",

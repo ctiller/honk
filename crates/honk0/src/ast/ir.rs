@@ -243,6 +243,9 @@ pub struct Val {
     pub ival: i64,
     pub uns: bool,
     pub fval: f64,
+    /// A float literal's value at f32, rounded once from its text (language
+    /// §6.3), which rounding `fval` may miss.
+    pub fval32: Option<f64>,
     pub strlit: bool,
     pub emptyarr: bool,
     pub isnull: bool,

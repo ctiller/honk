@@ -53,6 +53,15 @@ impl CodeGen<'_> {
         }
     }
 
+    /// The end of gs_program_init: the globals' initializers run on a stack
+    /// of their own budget, never the program's (language §11.1).
+    pub fn program_init_tail() -> String {
+        let budget = crate::global_eval::init_stack();
+        format!(
+            "    gs_register_syms(GS_FN_SYMS_PTR, GS_FN_SYMS_CNT);\n    gs_gl = &gs_globals_main;\n    gs_on_stack({budget}, gs_init_globals, NULL);\n    gs_program_initialized = 1;\n}}\n\n"
+        )
+    }
+
     /// The `stack(n)` budget of the program `sp` is, when it has one.
     pub fn program_budget(&self, sp: FnSpecId) -> Option<i64> {
         let sf = self.ast.fnspecs[sp].sf;
