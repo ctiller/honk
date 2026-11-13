@@ -11,19 +11,19 @@ before code emission):
   control whether a `spec fn`'s body is unfolded by default automation.
 * **`proof` declarations**: static theorem constants and demands
   (`proof [name]<T>(params) [requires P;] body [decreases D;] [by { ... }];`),
-  checked for termination and exported as theorem constants into the
-  namespace's ambient facts:
+  checked for termination and exported into the namespace's ambient
+  facts:
   * Parameters may carry refinements (`n: i64 where n >= 0`); multi-parameter
     hypotheses use `requires`.
   * `body` is a boolean expression or a `{ stmt*; bool_expr }` block (for
     multi-step laws over mutating `&` APIs).
-  * Executable `fn`s may be called directly inside `proof` bodies and contracts
-    via their semantics in `honki` (targets §5.1)
-    (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No capability may escape
-    (`/ {}`): user/platform capabilities must be handled with `with`, and unhandled
-    `Check` operations and divergence become static obligations that the calls
-    terminate without triggering `Check` (a `with Check { ... }` may catch
-    `Check` to specify failure).
+  * Executable `fn`s may be called in `proof` bodies and contracts, with
+    their `honki` semantics (targets §5.1)
+    (`proof(x: Doc) parse(write(x)) == canonicalize(x);`). No capability
+    may escape (`/ {}`): user and platform capabilities are handled with
+    `with`, and the calls owe static obligations to terminate without an
+    unhandled `Check` (a `with Check { ... }` may catch one to specify
+    failure).
 * **Contracts**:
   * `requires P` and `ensures Q` on functions and capability members
     (`result` names the return value in `ensures`; `old(e)` evaluates `e`
@@ -31,21 +31,20 @@ before code emission):
     loops and recursion (language §6.4, §7.8).
   * A call's `requires` (at the call), a function's `ensures` (at each
     return), an `assert`, a loop `invariant`, and a `decreases` (language
-    §6.4, §7.8) are obligations, each taking its evidence where written
-    from one list: a proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4).
-    One with no `by` demands a proof the compiler finds (§4.2), tier
-    `proven`; where it finds none, it is a compile error, and the author
-    adds a `by`, such as `ensures Q by { runtime_check(); }`, which checks
-    `Q` on return. None is checked at run time otherwise. Under `--admit`,
-    and so in `honk0` (stages §6.1, §6.2), one with no `by` is assumed, as
-    a proof is. An assumed one (by `sorry`, `fuzz`, or `--admit`) is a
-    proof hole: compiled code owes nothing past it where it is false
-    (targets §5.3).
-  * A `requires` takes its evidence at each call (`f(x) by { ... }`), and
-    a capability or handler member's `ensures` at each `resume` (effects
-    §3.1): a `by` on either is a compile error (language §14.1). In a
-    `proof` declaration, a call with no `by` of its own takes the
-    declaration's evidence.
+    §6.4, §7.8) are obligations, each taking its evidence from one list: a
+    proof, `runtime_check()`, `fuzz`, or `sorry` (§4.4). One with no `by`
+    demands a proof the compiler finds (§4.2), tier `proven`; where it
+    finds none, it is a compile error, and the author adds a `by`. None is
+    checked at run time without `runtime_check()`. Under `--admit`, and so
+    in `honk0` (stages §6.1, §6.2), one with no `by` is assumed, as a proof
+    is. An assumed one (by `sorry`, `fuzz`, or `--admit`) is a proof hole:
+    compiled code owes nothing past it where it is false (targets §5.3).
+  * A `requires` takes its evidence at each call (`f(x) by { ... }`), a
+    function's `ensures` in its trailing `by` block (below), and a
+    capability or handler member's `ensures` at each `resume` (effects
+    §3.1): a `by` on a `requires` or `ensures` is a compile error
+    (language §14.1). In a `proof` declaration, a call with no `by` of its
+    own takes the declaration's evidence.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,
@@ -69,8 +68,8 @@ before code emission):
     `assert` as after `if P` (language §3.8), whatever its evidence; the
     narrowing adds no check.
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
-    obligation by property testing; `sorry("prose reason")` assumes
-    an obligation, and is warned of (tools §7.2).
+    obligation by property testing; `sorry("prose reason")` assumes one,
+    with a warning (tools §7.2).
   * `runtime_check()` in `by { ... }` discharges a decidable obligation by
     evaluating it at run time where it arises, a false one performing
     `Check::contract` there (language §9.3). One on an obligation with a
@@ -81,8 +80,9 @@ before code emission):
     and lifetime, and discharges `e`'s static obligations with `{ ... }`.
   * `fn name(params) -> Ret by { ... }` (or a trailing `by { ... }` after a
     function body) attaches an out-of-line proof block (with parameters,
-    `old(...)`, and `result` in scope) to `fn name`; `return by { ... }`
-    attaches one to a bare `return`.
+    `old(...)`, and `result` in scope) to `fn name`, the evidence of each
+    of its `ensures`: `{ ... } by { runtime_check(); }` checks every one
+    on return. `return by { ... }` attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` carrying predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a`

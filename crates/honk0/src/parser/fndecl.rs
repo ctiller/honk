@@ -448,7 +448,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     /// A function's contracts; `member` for a capability or handler
-    /// member's, whose `ensures` takes no `by` (proofs §4.1).
+    /// member's. No `requires` or `ensures` takes a `by` (proofs §4.1).
     pub fn parse_contracts(&mut self, member: bool) -> Vec<Contract> {
         let mut contracts = Vec::new();
         while self.is_contextual("requires")
@@ -487,6 +487,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                     self.fail_at(
                         at,
                         "a member's ensures takes no by: each resume discharges it",
+                    );
+                } else if kind == ContractKind::Ensures {
+                    self.fail_at(
+                        at,
+                        "an ensures takes no by: the function's trailing by block is its evidence",
                     );
                 }
             }
