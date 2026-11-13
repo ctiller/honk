@@ -115,7 +115,7 @@ the wrong one not.
 Compilers print each warning the language defines on standard error as
 `<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
 list of lines of the form `<line>:<column>: <text>`, must match the
-compilation's warnings exactly, one line per warning in source order, each
+compiler's positioned warnings exactly, one line per warning in source order, each
 message containing its text; `warnings: ""` expects none, and a case without
 the key leaves warnings unchecked.
 
