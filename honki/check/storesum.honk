@@ -1,0 +1,292 @@
+// Store summaries (language §5.1, §9.2): which of a function's parameters
+// it may store a view from into what another parameter refers to, so a
+// call makes the argument's holder hold what the other argument views.
+// Found once for every top-level function before any body is checked,
+// from the syntax alone: a nested function's stores count as its
+// enclosing one's (they happen if it is called), a local is the
+// parameters its initializer names, and a call carries its callee's
+// summary over to its arguments, to a fixpoint.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .names;
+import .roots;
+import .stmt;
+import .expr;
+import .array;
+import syntax.token;
+
+// The parameter bits node k's text names in top function t: one of its
+// parameters, or a local made from them.
+fn name_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64, amark: i64) -> u64 {
+    let txt = name_text(a, src, tok);
+    var m: u64 = 0;
+    match a.decls[g.tops[t]].d {
+        Fn x => {
+            for i in 0..x.f.params.n {
+                if i < 64 && name_text(a, src, a.params[hast::at(a, x.f.params, i)].name) == txt { m = m | ((1 as u64) << i); }
+            }
+        },
+        _ => {},
+    }
+    var k = amark;
+    while k < g.salias.len { if name_text(a, src, g.salias[k]) == txt { m = m | (g.salias[k + 1] as! u64); } k += 2; }
+    return m;
+}
+
+// The parameters the expression spanning [lo, hi) of top function t names.
+fn mention(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, lo: i64, hi: i64, amark: i64) -> u64 {
+    var m: u64 = 0;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e { Ident q => { if q.name.parts == 1 && !q.name.global { m = m | name_mask(g, a, src, t, q.name.tok, amark); } }, _ => {} }
+    }
+    return m;
+}
+
+fn span_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, amark: i64) -> u64 {
+    if e < 0 { return 0; }
+    return mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark);
+}
+
+fn add_effect(g: Prog&, t: i64, dmask: u64, smask: u64) -> bool {
+    let off = g.sum_off[t];
+    if off < 0 || smask == 0 { return false; }
+    var changed = false;
+    for d in 0..g.sum_n[t] {
+        if (dmask >> d) & 1 == 1 {
+            let old = g.seff[off + d] as! u64;
+            if old | smask != old { g.seff[off + d] = (old | smask) as! i64; changed = true; }
+        }
+    }
+    return changed;
+}
+
+// The callee name a call node names, or -1.
+fn callee_tok(a: hast::Ast&, c: i64) -> i64 {
+    match a.nodes[c].e {
+        Call x => { match a.nodes[x.callee].e { Ident q => { if q.name.parts == 1 { return q.name.tok; } }, _ => {} } },
+        _ => {},
+    }
+    return -1;
+}
+
+fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    let nt = g.tops.len;
+    for t in 0..nt {
+        g.sum_n.push(0);
+        g.sum_off.push(-1);
+        match a.decls[g.tops[t]].d {
+            Fn x => {
+                if x.f.params.n > 0 && x.f.body >= 0 {
+                    let n = if x.f.params.n > 64 { 64 } else { x.f.params.n };
+                    g.sum_n[t] = n;
+                    g.sum_off[t] = g.seff.len;
+                    for i in 0..n { g.seff.push(0); }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Each node under its top-level declaration (a counting sort).
+    for t in 0..nt + 1 { g.toff.push(0); }
+    var tk: i64[>..] = [];
+    for k in 0..a.nodes.len { let t = top_at(g, a, a.nodes[k].pos); tk.push(t); if t >= 0 { g.toff[t + 1] += 1; } }
+    for t in 0..nt { g.toff[t + 1] += g.toff[t]; }
+    var fill: i64[>..] = [];
+    for t in 0..nt { fill.push(g.toff[t]); }
+    for k in 0..a.nodes.len { g.tnodes.push(0); }
+    for k in 0..a.nodes.len { let t = tk[k]; if t >= 0 { g.tnodes[fill[t]] = k; fill[t] += 1; } }
+    // Direct stores, and the calls to carry over.
+    for t in 0..nt {
+        let amark = g.salias.len;
+        g.amarks.push(amark);
+        if g.sum_off[t] < 0 { continue; }
+        for round in 0..2 {
+            for j in g.toff[t]..g.toff[t + 1] {
+                let k = g.tnodes[j];
+                match a.nodes[k].e {
+                    VarDecl v => {
+                        if v.inits.n == 0 { continue; }
+                        let m = span_mask(g, a, src, t, hast::at(a, v.inits, 0), amark);
+                        if m == 0 { continue; }
+                        for i in 0..v.names.n {
+                            let nm = hast::at(a, v.names, i);
+                            var found = false;
+                            var q = amark;
+                            while q < g.salias.len { if g.salias[q] == nm { g.salias[q + 1] = (g.salias[q + 1] as! u64 | m) as! i64; found = true; } q += 2; }
+                            if !found { g.salias.push(nm); g.salias.push(m as! i64); }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for j in g.toff[t]..g.toff[t + 1] {
+            let k = g.tnodes[j];
+            match a.nodes[k].e {
+                Assign s => {
+                    if s.lhs.n != 1 || s.rhs.n != 1 { continue; }
+                    let r = place_root(a, hast::at(a, s.lhs, 0));
+                    if r < 0 { continue; }
+                    match a.nodes[r].e {
+                        Ident q => { add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), span_mask(g, a, src, t, hast::at(a, s.rhs, 0), amark)); },
+                        _ => {},
+                    }
+                },
+                Call c => {
+                    match a.nodes[c.callee].e {
+                        Dot d => {
+                            let mname = name_text(a, src, d.name);
+                            if mname == "push" || mname == "append" || mname == "resize" {
+                                let r = place_root(a, d.obj);
+                                if r >= 0 {
+                                    match a.nodes[r].e {
+                                        Ident q => {
+                                            var sm: u64 = 0;
+                                            for i in 0..c.args.n { sm = sm | span_mask(g, a, src, t, hast::at(a, c.args, i), amark); }
+                                            add_effect(g, t, name_mask(g, a, src, t, q.name.tok, amark), sm);
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        },
+                        Ident q => { if q.name.parts == 1 && c.args.n > 0 { g.scalls.push(t); g.scalls.push(k); } },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    // Each call's candidate callees, once (pairs in scand: call index, top).
+    var ci = 0;
+    while ci < g.scalls.len {
+        let name = name_text(a, src, callee_tok(a, g.scalls[ci + 1]));
+        for u in 0..nt {
+            if g.sum_off[u] < 0 { continue; }
+            match a.decls[g.tops[u]].d {
+                Fn x => { if x.f.name.tok >= 0 && name_text(a, src, leaf(x.f.name)) == name { g.scand.push(ci); g.scand.push(u); } },
+                _ => {},
+            }
+        }
+        ci += 2;
+    }
+    // Calls carry their callees' summaries, to a fixpoint (a bounded one).
+    for iter in 0..8 {
+        var changed = false;
+        var q = 0;
+        while q < g.scand.len {
+            let t = g.scalls[g.scand[q]];
+            let c = g.scalls[g.scand[q] + 1];
+            let u = g.scand[q + 1];
+            let amark = g.amarks[t];
+            q += 2;
+            var args = hast::List { first: 0, n: 0 };
+            match a.nodes[c].e { Call x => { args = x.args; }, _ => {} }
+            {
+                for d in 0..g.sum_n[u] {
+                    let sm = g.seff[g.sum_off[u] + d] as! u64;
+                    if sm == 0 || d >= args.n { continue; }
+                    let dm = span_mask(g, a, src, t, hast::at(a, args, d), amark);
+                    if dm == 0 { continue; }
+                    var srcm: u64 = 0;
+                    for s in 0..args.n { if s < 64 && (sm >> s) & 1 == 1 { srcm = srcm | span_mask(g, a, src, t, hast::at(a, args, s), amark); } }
+                    if add_effect(g, t, dm, srcm) { changed = true; }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+}
+
+// A call of user function f (its receiver recv, or -1): each argument a
+// parameter of f may store views into takes the roots of what f may store
+// there, a store record of the holder it names (§5.1).
+fn apply_summary(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List) {
+    let fi = g.fns[f];
+    if fi.outer >= 0 || fi.blk >= 0 || fi.decl < 0 { return; }
+    let t = top_at(g, a, a.decls[fi.decl].pos);
+    if t < 0 || t >= g.sum_off.len || g.sum_off[t] < 0 { return; }
+    for d in 0..g.sum_n[t] {
+        let sm = g.seff[g.sum_off[t] + d] as! u64;
+        if sm == 0 || d >= fi.n { continue; }
+        let pt = g.types[g.pinfo[fi.first + d].ty];
+        if pt.k != TK.Ref || pt.b == 1 || !holds_view(g, pt.a) { continue; }
+        let dx = arg_at(a, recv, args, d);
+        if dx < 0 { continue; }
+        let hr = place_root(a, strip_lend(a, dx));
+        if hr < 0 { continue; }
+        let k = scope_of(g, hr);
+        if k < 0 || g.scopes[k].is_ref { continue; }
+        for s in 0..fi.n {
+            if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
+            let sx = arg_at(a, recv, args, s);
+            if sx < 0 { continue; }
+            let st = g.types[g.pinfo[fi.first + s].ty];
+            if holds_view(g, g.pinfo[fi.first + s].ty) && st.k != TK.Ref { if may_elem(g, a, sx) { add_store(g, k, root(g, a, sx)); } continue; }
+            if st.k != TK.Ref || !holds_view(g, st.a) { continue; }
+            // A holder lent by reference: what it holds.
+            let sr = place_root(a, strip_lend(a, sx));
+            let k2 = if sr >= 0 { scope_of(g, sr) } else { -1 };
+            if k2 < 0 { continue; }
+            let h = g.scopes[k2];
+            add_store(g, k, Root { depth: h.rdepth, name: h.rname });
+            add_store(g, k, Root { depth: h.rdepth2, name: h.rname2 });
+            var x = h.xr;
+            while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        }
+    }
+}
+
+fn add_store(g: Prog&, k: i64, r: Root) {
+    if r.name < 0 { return; }
+    add_root(g, k, r);
+    g.scopes[k].stored = true;
+}
+
+fn arg_at(a: hast::Ast&, recv: i64, args: hast::List, i: i64) -> i64 {
+    if recv >= 0 { return if i == 0 { recv } else if i - 1 < args.n { hast::at(a, args, i - 1) } else { -1 }; }
+    return if i < args.n { hast::at(a, args, i) } else { -1 };
+}
+
+fn strip_lend(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Excl x => { return strip_lend(a, x.expr); },
+        Unary u => { if u.op == htok::Kind.BitAnd { return strip_lend(a, u.expr); } },
+        _ => {},
+    }
+    return e;
+}
+
+// Whether value e may view an array's elements: a slice, a reference
+// reached through an element, or a value holding one. A reference to a
+// plain field does not (a shrink frees elements only, §5.1 rule 4).
+fn may_elem(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    let t = g.nty[e];
+    if t >= 0 && (g.types[t].k == TK.Slice || t == g.t_str) { return true; }
+    match a.nodes[e].e {
+        StructLit x => {
+            for i in 0..x.inits.n { if may_elem(g, a, a.inits[hast::at(a, x.inits, i)].val) { return true; } }
+            return false;
+        },
+        ArrayLit x => {
+            for i in 0..x.elems.n { if may_elem(g, a, hast::at(a, x.elems, i)) { return true; } }
+            return x.fill >= 0 && may_elem(g, a, x.fill);
+        },
+        Ident _ => {
+            let k = scope_of(g, e);
+            if k < 0 { return true; }
+            let s = g.scopes[k];
+            return if s.is_ref { s.elem } else { holds_view(g, s.ty) };
+        },
+        _ => {},
+    }
+    if is_place(g, a, e) { return via_element(g, a, e) || (t >= 0 && is_arr(g, settle(g, t))); }
+    return true;
+}
