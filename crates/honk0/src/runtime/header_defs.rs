@@ -92,6 +92,12 @@ typedef double gs_f64 GS_ALIGN1;
 #pragma fp_contract(off)
 #endif
 
+/* Windows's PE header defaults to a 1 MiB stack, whereas the host C target's
+   default budget for a program and a worker is 8 MiB (targets §5.1). */
+#ifdef _MSC_VER
+#pragma comment(linker, "/STACK:8388608")
+#endif
+
 /* The function a dynamic extern is called through (§7.10). Its pointer has
    the Goose declaration's C types, which match the library's in layout but
    not in name (struct Point_g for the library's Point), so clang's

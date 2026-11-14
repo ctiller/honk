@@ -548,8 +548,10 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
 static GS_UNUSED int gs_dl_spelling(const gs_dllib *lib, char *buf) {
     const char *s = lib->name;
 #ifdef _WIN32
+    if (!strcmp(s, "libc.so.6")) s = "msvcrt.dll";
     const char *prefix = "", *suffix = ".dll";
 #elif defined(__APPLE__)
+    if (!strcmp(s, "libc.so.6")) s = "libSystem.B.dylib";
     const char *prefix = "lib", *suffix = ".dylib";
 #else
     const char *prefix = "lib", *suffix = ".so";

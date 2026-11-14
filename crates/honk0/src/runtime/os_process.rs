@@ -400,6 +400,34 @@ GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
     return -1;
 }
 
+/* Starts argv[0] with standard streams on /dev/null; its pid, or -1. */
+GS_API int64_t gs_os_proc_start(sl_u8 argv, int64_t argc) {
+    char **args = gs_os_run_args(argv, argc);
+    if (!args) return -1;
+    int null_r = open("/dev/null", O_RDONLY);
+    int null_w = open("/dev/null", O_WRONLY);
+    pid_t pid = -1;
+    if (null_r >= 0 && null_w >= 0) {
+        int in_p[2] = { null_r, -1 }, out_p[2] = { -1, null_w }, err_p[2] = { -1, null_w };
+        pid = gs_os_run_start(args, in_p, out_p, err_p);
+    }
+    if (null_r >= 0) close(null_r);
+    if (null_w >= 0) close(null_w);
+    free(args);
+    return (int64_t)pid;
+}
+
+GS_API int64_t gs_os_proc_wait(int64_t pid) {
+    if (pid < 0) return -1;
+    int status = 0;
+    while (waitpid((pid_t)pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
 /* The acceptance runner forks a bounded number of compiler workers only
    after every source file has been checked and the runtime object exists.
    Each worker publishes one batch executable by atomic rename. */
@@ -573,6 +601,61 @@ GS_API int64_t gs_os_run_inherit(sl_u8 argv, int64_t argc) {
     CloseHandle(pi.hThread);
     return (int64_t)code;
 }
+/* Starts argv[0] with standard streams on NUL; its process handle, or -1. */
+GS_API int64_t gs_os_proc_start(sl_u8 argv, int64_t argc) {
+    char **args = gs_os_run_args(argv, argc);
+    if (!args) return -1;
+    size_t len = 0, cap = 0;
+    char *cmd = NULL;
+    for (int64_t i = 0; i < argc; i++) gs_os_quote_arg(args[i], &cmd, &len, &cap);
+    free(args);
+    int wn = MultiByteToWideChar(CP_UTF8, 0, cmd, -1, NULL, 0);
+    wchar_t *wcmd = wn > 0 ? (wchar_t *)malloc((size_t)wn * sizeof(wchar_t)) : NULL;
+    if (!wcmd || !MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, wn)) {
+        free(cmd);
+        free(wcmd);
+        return -1;
+    }
+    free(cmd);
+    SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE nul_r = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul_w = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (nul_r == INVALID_HANDLE_VALUE || nul_w == INVALID_HANDLE_VALUE) {
+        if (nul_r != INVALID_HANDLE_VALUE) CloseHandle(nul_r);
+        if (nul_w != INVALID_HANDLE_VALUE) CloseHandle(nul_w);
+        free(wcmd);
+        return -1;
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = (DWORD)sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul_r;
+    si.hStdOutput = nul_w;
+    si.hStdError = nul_w;
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    free(wcmd);
+    CloseHandle(nul_r);
+    CloseHandle(nul_w);
+    if (!ok) return -1;
+    CloseHandle(pi.hThread);
+    return (int64_t)(intptr_t)pi.hProcess;
+}
+
+GS_API int64_t gs_os_proc_wait(int64_t pid) {
+    if (pid < 0) return -1;
+    HANDLE h = (HANDLE)(intptr_t)pid;
+    WaitForSingleObject(h, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    return (int64_t)code;
+}
+
 /* The Honk native acceptance driver currently requires POSIX processes. */
 GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
                                 int64_t seconds, gs_rref out, gs_rref err) {
