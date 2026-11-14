@@ -159,7 +159,7 @@ impl<'a> CodeGen<'a> {
                 let src = self.gen_pure(an[1]);
                 let loc_args = self.loc_args(ln);
                 self.l(format!(
-                    "if ({count} != {src}.len) gs_abort_msg((const uint8_t *)\"move_from lengths differ\", sizeof(\"move_from lengths differ\") - 1, {loc_args});"
+                    "if ({count} != {src}.len) gs_abort(GS_E_MOVEFROM, {loc_args});"
                 ));
                 let elem = dst.elem.expect("dst elem missing");
                 let size = self.fixed_size(elem);
