@@ -248,16 +248,28 @@ impl<'a> CodeGen<'a> {
             let actual = free_var_arg(self.ast, c, fv);
             self.emit_fv_arg(actual, &mut args);
         }
+        let member = self
+            .curspec
+            .is_some_and(|s| self.tc.member.contains_key(&s));
+        // (A hop passes the frame's own destinations on: the call must be
+        // given them unchanged.)
+        let (mut hop, nvals) = (
+            self.tc.hops.contains(&c) && member && !self.emiter,
+            args.len(),
+        );
         let sp_rets = self.ast.fnspecs[sp].rets.clone();
         let mut retex = vec![String::new(); sp_rets.len()];
         let alldst_ref = alldst.as_deref().map(|v| v.as_slice());
         for (i, &rt) in sp_rets.iter().enumerate() {
             let dd = get_call_dst(i, &d0, alldst_ref);
             let is_s0 = i == 0 && dd.k == DstKind::Stack;
+            let own = dd.k == DstKind::Stack && dd.s == format!("gs_dst{i}");
             if self.is_resz(rt) {
+                hop &= own && dd.lenlv == format!("(*gs_rl{i})");
                 let (stk, len) = self.prep_resz_dst(&dd, rt, &mut retex[i]);
                 args.extend([stk, format!("&{len}")]);
             } else if is_s0 && !dd.lenlv.is_empty() && self.is_var_arr(rt) {
+                hop = false;
                 let er = self.ensure_er(sp);
                 if er.is_empty() {
                     // No elements-only variant (a `return … from` target):
@@ -272,6 +284,7 @@ impl<'a> CodeGen<'a> {
                     ername = er;
                 }
             } else if is_s0 && self.needs_reprefix(&dd, rt) {
+                hop = false;
                 let (rpb, er, top) = (self.t(), self.ensure_er(sp), self.top(&dd.s));
                 self.l(format!("uint8_t *{rpb} = {top};"));
                 if er.is_empty() {
@@ -287,6 +300,7 @@ impl<'a> CodeGen<'a> {
                 retex[i] = rpb.clone();
                 (reprefix, repbase) = (dd, rpb);
             } else if self.is_bytes_t(rt) {
+                hop &= own && dd.lenlv.is_empty();
                 let mut stk = String::new();
                 retex[i] = self.bytes_result_base(&dd, &mut stk);
                 args.push(stk);
@@ -297,6 +311,13 @@ impl<'a> CodeGen<'a> {
             }
         }
         let ln = self.ast.nodes[c].line;
+        if hop {
+            args.truncate(nvals);
+            for (i, d) in self.emit_hop(sp, args, ln) {
+                retex[i] = d;
+            }
+            return retex;
+        }
         if ki.needssp {
             self.note_stack_call(Some(sp), ln);
             args.push(self.sp_top());

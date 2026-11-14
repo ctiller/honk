@@ -393,6 +393,7 @@ pub struct CodeGen<'a> {
     pub vtmpn: i32,
     pub sinfo: HashMap<FnSpecId, SpecInfo>,
     pub livespecs: Vec<FnSpecId>,
+    pub tc: super::tail_hops::TailHops,
     pub stackcalls: HashMap<Option<FnSpecId>, Vec<StackCall>>,
     pub stackown: HashMap<Option<FnSpecId>, i32>,
     pub stackneed: HashMap<Option<FnSpecId>, i64>,

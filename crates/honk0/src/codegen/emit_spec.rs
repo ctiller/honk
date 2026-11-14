@@ -395,6 +395,7 @@ impl<'a> CodeGen<'a> {
             && matches!(self.ast.types[f.rets[0]].kind, TypeKind::Array { akind, .. } if akind == ArrayKind::Var)
             && f.body.is_some()
             && !self.fromids.contains_key(&sp)
+            && !self.tc.member.contains_key(&sp)
     }
 
     pub fn ensure_er(&mut self, sp: FnSpecId) -> String {
@@ -632,10 +633,18 @@ impl<'a> CodeGen<'a> {
             Some(b) => (format!("{b}\n"), format!("GS_NORETURN {attrs}")),
             None => (fnbody, attrs.to_string()),
         };
+        let hop = !er && self.tc.member.contains_key(&sp);
+        let params = if hop {
+            self.hop_params(sp, &params)
+        } else {
+            params
+        };
         let params = mark_unused_params(&params, &fnbody);
         let budget = self.program_budget(sp).filter(|_| !er);
         let body_name = if budget.is_some() {
             format!("{name}_stk")
+        } else if hop {
+            format!("{name}_tc")
         } else {
             name.clone()
         };
@@ -645,6 +654,10 @@ impl<'a> CodeGen<'a> {
         );
         if let Some(budget) = budget {
             let wrapper = self.budget_wrapper(&name, &ret, &params, budget);
+            self.code.push_str(&wrapper);
+        }
+        if hop {
+            let wrapper = self.hop_wrapper(sp, Self::fn_attrs(&self.ast.fnspecs[sp]));
             self.code.push_str(&wrapper);
         }
         self.curspec = None;

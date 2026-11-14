@@ -24,6 +24,7 @@ pub mod stacks;
 pub mod state;
 pub mod stmts_assign_ret;
 pub mod stmts_loops;
+pub mod tail_hops;
 pub mod temp_refs;
 pub mod types_ct_size;
 pub mod types_layout;
@@ -88,6 +89,7 @@ impl<'a> CodeGen<'a> {
             stackneed: HashMap::new(),
             globalregions: 0,
             thunkregions: HashMap::new(),
+            tc: Default::default(),
             maxstacks,
             reserve: 0,
             stmtline: Line::default(),
@@ -214,12 +216,14 @@ impl<'a> CodeGen<'a> {
             self.data.push_str("static GS_TLS int32_t gs_rf;\n");
         }
         self.emit_global_decls();
+        self.plan_tail_hops();
         for &sp in &live {
             let ret = self.sig_ret(sp);
             let params = self.sig_params(sp, false, false);
             let attrs = Self::fn_attrs(&self.ast.fnspecs[sp]);
             let cname = self.sinfo[&sp].cname.clone();
-            let unused = if self.er_capable(sp) {
+            let hop = self.tc.member.contains_key(&sp);
+            let unused = if self.er_capable(sp) || hop {
                 "GS_UNUSED "
             } else {
                 ""
@@ -228,10 +232,14 @@ impl<'a> CodeGen<'a> {
                 self.protos,
                 "static {unused}{attrs}{ret} {cname}({params});"
             );
+            if hop {
+                self.hop_proto(sp, attrs, &ret, &params);
+            }
         }
         for &sp in &live {
             self.emit_spec(sp, false);
         }
+        self.emit_hop_runs();
         self.emit_global_init();
         let mut i = 0;
         while i < self.erqueue.len() {
