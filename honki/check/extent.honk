@@ -14,11 +14,12 @@ import .cycles;
 import .nrvo;
 import .nestorder;
 import .expr;
+import .linear;
 
 root struct Ext {
     state: i64[>..] = [],    // per function: 0 not reached, 1 being walked, 2 walked
     active: i64[>..<] = [],  // the functions on the path walked
-    req: i64[>..] = [],      // pairs: a function, a target it needs active
+    req: i64[>..] = [],      // triples: a function, a target it needs active, and for a generic target the return (else -1)
 }
 
 // Whether f (or its template) is a function of target t's.
@@ -29,13 +30,53 @@ fn active_target(g: Prog&, x: Ext&, t: i64) -> bool {
     return false;
 }
 
-fn needs(x: Ext&, f: i64, t: i64) -> bool {
+fn needs(x: Ext&, f: i64, t: i64, r: i64) -> bool {
     var i = 0;
-    while i < x.req.len { if x.req[i] == f && x.req[i + 1] == t { return true; } i += 2; }
+    while i < x.req.len { if x.req[i] == f && x.req[i + 1] == t && x.req[i + 2] == r { return true; } i += 3; }
     return false;
 }
 
-fn need(g: Prog&, x: Ext&, f: i64, t: i64) { if !is_target(g, f, t) && !needs(x, f, t) { x.req.push(f); x.req.push(t); } }
+fn need(g: Prog&, x: Ext&, f: i64, t: i64, r: i64) { if !is_target(g, f, t) && !needs(x, f, t, r) { x.req.push(f); x.req.push(t); x.req.push(r); } }
+
+// The innermost active function of target t's, f (being walked) first.
+fn innermost(g: Prog&, x: Ext&, f: i64, t: i64) -> i64 {
+    if is_target(g, f, t) { return f; }
+    var i = x.active.len - 1;
+    while i >= 0 { if is_target(g, x.active[i], t) { return x.active[i]; } i--; }
+    return -1;
+}
+
+// `return v from f`, f generic (§7.9): f's result is that of its
+// specialization, the innermost one active where the return runs, so v is
+// checked by itself here and against that result on each call path.
+fn check_generic_from(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals: hast::List) {
+    if vals.n > 1 { unsupported(g, pos, "returning several values from a generic function"); return; }
+    if vals.n == 0 { return; }
+    let v = hast::at(a, vals, 0);
+    settle(g, check(g, a, src, v, -1));
+    consume(g, a, src, v);
+}
+
+// Whether a value of type v converts to result type rt where returned
+// (§7.3): as it widens, or a fixed array of elements that widen into a
+// non-fixed array of them.
+fn returns_as(g: Prog&, v: i64, rt: i64) -> bool {
+    if widens(g, v, rt) { return true; }
+    return g.types[v].k == TK.Array && is_arr(g, rt) && widens(g, g.types[v].a, g.types[rt].a);
+}
+
+// Return r, of a generic target, reaching specialization s of it: its value
+// must convert to s's result; a mismatch is reported at pos, the call site
+// on the path (with the elements' types for an array's elements).
+fn generic_from_ok(g: Prog&, a: hast::Ast&, src: const u8[:], r: i64, s: i64, pos: i64) -> bool {
+    let rt = g.fns[s].ret;
+    var vt = g.t_unit;
+    match a.nodes[r].e { Return x => { if x.vals.n == 1 { vt = settle(g, g.nty[hast::at(a, x.vals, 0)]); } }, _ => {} }
+    if vt < 0 || rt < 0 || returns_as(g, vt, rt) { return true; }
+    if g.types[vt].k == TK.Array && is_arr(g, rt) { mismatch(g, a, src, pos, g.types[rt].a, g.types[vt].a); }
+    else { mismatch(g, a, src, pos, rt, vt); }
+    return false;
+}
 
 // Walks e, in function f's body, in order.
 fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext&, c: Cyc&) {
@@ -52,7 +93,10 @@ fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext
                     error(g, a.nodes[e].pos, m);
                     return;
                 }
-                need(g, x, f, t);
+                let gen = g.fns[t].generic;
+                // (Returning from itself, a specialization's own result.)
+                if gen && is_target(g, f, t) && !generic_from_ok(g, a, src, e, f, a.nodes[e].pos) { return; }
+                need(g, x, f, t, if gen { e } else { -1 });
             }
         },
         _ => {},
@@ -71,15 +115,17 @@ fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext
     while i < x.req.len {
         if x.req[i] == h {
             let t = x.req[i + 1];
+            let r = x.req[i + 2];
             if !is_target(g, f, t) && !active_target(g, x, t) {
                 var m: u8[>..] = [];
                 format(m, f"call to {cyc_name(g, a, src, h)} requires an enclosing call of {cyc_name(g, a, src, t)}");
                 error(g, a.nodes[e].pos, m);
                 return;
             }
-            need(g, x, f, t);
+            if r >= 0 && !generic_from_ok(g, a, src, r, innermost(g, x, f, t), a.nodes[e].pos) { return; }
+            need(g, x, f, t, r);
         }
-        i += 2;
+        i += 3;
     }
 }
 
@@ -87,7 +133,10 @@ fn extent_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, x: Ext&, c: Cyc&
     x.state[f] = 1;
     let mark = x.active.len;
     x.active.push(f);
+    let cur = g.cur;
+    g.cur = f;   // (where an error in the standard library is reported, types.honk)
     extent_walk(g, a, src, f, fn_body(g, a, f), x, c);
+    g.cur = cur;
     x.active.resize(mark);
     x.state[f] = 2;
 }
