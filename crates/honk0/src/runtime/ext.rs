@@ -258,6 +258,7 @@ GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max);
 GS_API int64_t gs_os_arg_count(void);
 GS_API void gs_os_arg(int64_t i, gs_rref out);
 GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out);
+GS_API uint8_t gs_os_setenv(sl_u8 name, sl_u8 val);
 GS_API uint8_t gs_os_resource_dir(gs_rref out);
 GS_API int64_t gs_os_time_ns(void);
 GS_API int64_t gs_os_clock_ns(void);
@@ -267,6 +268,8 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
 GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
                                 int64_t seconds, gs_rref out, gs_rref err);
 GS_API int64_t gs_os_run_inherit(sl_u8 argv, int64_t argc);
+GS_API int64_t gs_os_proc_start(sl_u8 argv, int64_t argc);
+GS_API int64_t gs_os_proc_wait(int64_t pid);
 GS_API int64_t gs_os_worker_fork(void);
 GS_API void gs_os_worker_exit(int64_t status);
 GS_API int64_t gs_os_worker_wait(int64_t pid);

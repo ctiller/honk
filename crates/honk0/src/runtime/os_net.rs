@@ -106,6 +106,38 @@ GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out) {
 #endif
 }
 
+GS_API uint8_t gs_os_setenv(sl_u8 name, sl_u8 val) {
+    gs_os_char nm[GS_OS_PATH_MAX];
+    if (gs_os_native(name, nm) < 0 || (val.len > 0 && memchr(val.data, 0, (size_t)val.len)))
+        return 0;
+#ifdef _WIN32
+    int n = (int)val.len;
+    wchar_t small[512], *v = small;
+    if (n > 0) {
+        int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)val.data, n,
+                                       NULL, 0);
+        if (need <= 0) return 0;
+        if (need >= 512) {
+            v = (wchar_t *)malloc(((size_t)need + 1) * sizeof *v);
+            if (!v) return 0;
+        }
+        n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)val.data, n, v, need);
+    }
+    v[n] = 0;
+    BOOL ok = SetEnvironmentVariableW(nm, v);
+    if (v != small) free(v);
+    return ok ? 1 : 0;
+#else
+    char *v = (char *)malloc((size_t)val.len + 1);
+    if (!v) return 0;
+    if (val.len > 0) gs_memcpy(v, val.data, (size_t)val.len);
+    v[val.len] = 0;
+    int ok = setenv(nm, v, 1) == 0;
+    free(v);
+    return ok ? 1 : 0;
+#endif
+}
+
 /* Wall-clock time in nanoseconds since the Unix epoch. */
 GS_API int64_t gs_os_time_ns(void) {
     /* Neither branch uses C11's timespec_get: the Microsoft C runtime tcc

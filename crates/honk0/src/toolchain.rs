@@ -528,7 +528,9 @@ pub fn compile_c_executable(
     let mut cmd = Command::new(&tc.cc);
     cmd.envs(&tc.env_overrides);
     if tc.style == "msvc" {
-        cmd.args(["/nologo", "/O1", "/Ob0", "/wd4717"])
+        let large = std::fs::metadata(c_path).is_ok_and(|m| m.len() >= 4 * 1024 * 1024);
+        let opt = if large { "/Od" } else { "/O1" };
+        cmd.args(["/nologo", opt, "/Ob0", "/wd4717"])
             .arg(format!("/Fe:{}", exe_path.display()))
             .arg(format!("/Fo:{}\\", build_dir.display()))
             .arg(c_path);
@@ -541,6 +543,8 @@ pub fn compile_c_executable(
             cmd.arg(rt);
         }
         cmd.arg("-o").arg(exe_path);
+        #[cfg(windows)]
+        cmd.arg("-Wl,--stack,8388608");
         #[cfg(not(windows))]
         {
             cmd.args(["-lm", "-pthread"]);
@@ -672,6 +676,8 @@ fn build_batch(
             cmd.arg(u);
         }
         cmd.arg(rt_obj).arg("-o").arg(&tmp_exe);
+        #[cfg(windows)]
+        cmd.arg("-Wl,--stack,8388608");
         #[cfg(not(windows))]
         {
             cmd.args(["-lm", "-pthread"]);

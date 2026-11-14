@@ -1,0 +1,570 @@
+// Object caching and parallel split compilation for honkc's host C toolchain.
+namespace stage;
+import os;
+import .stage_util;
+import .stage_split;
+import .stage_tool;
+
+// Length framing keeps adjacent key components unambiguous, including binary
+// compiler and object contents that can contain any byte.
+fn hash_part(h: u64, part: const u8[:]) -> u64 {
+    var length: u8[>..] = [];
+    format(length, f"{part.len}:");
+    return suite::fnv_bytes(suite::fnv_bytes(h, length), part);
+}
+
+fn cc_query(cc: const u8[:], flag: const u8[:], out: u8[>..]&) -> bool {
+    var a: const u8[:][>..] = [];
+    a.push(cc);
+    a.push(flag);
+    var err: u8[>..] = [];
+    return run_proc(a[..], "", out, err) == 0;
+}
+
+fn c_ident_byte(c: u8) -> bool {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+fn has_location_builtin(t: const u8[:]) -> bool {
+    var quote: u8 = 0;
+    var escaped = false;
+    var i = 0;
+    while i < t.len {
+        let c = t[i];
+        if quote != 0 {
+            if escaped { escaped = false; }
+            else if c == '\\' { escaped = true; }
+            else if c == quote { quote = 0; }
+        } else if c == '"' || c == '\'' {
+            quote = c;
+        } else if c == '_' && (i == 0 || !c_ident_byte(t[i - 1])) {
+            for name in ["__builtin_LINE", "__builtin_FILE", "__builtin_COLUMN"] {
+                let end = i + name.len;
+                if end <= t.len && t[i..end] == name &&
+                   (end == t.len || !c_ident_byte(t[end])) { return true; }
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
+fn is_native_binary(b: const u8[:]) -> bool {
+    if b.len < 4 { return false; }
+    if b[0] == 127 && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' { return true; }
+    if b[0] == 'M' && b[1] == 'Z' { return true; }
+    if (b[0] == 0xfe && b[1] == 0xed && b[2] == 0xfa) ||
+       (b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed) ||
+       (b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe) { return true; }
+    return false;
+}
+
+// Preprocess c_path into out (including macro definitions when with_defs is true).
+fn preprocess_c(cc: const u8[:], c_path: const u8[:], opt_flag: const u8[:],
+                with_defs: bool, out: u8[>..]&) -> bool {
+    var pre: const u8[:][>..] = [];
+    cc_program_args(pre, cc, opt_flag);
+    if is_msvc(cc) {
+        pre.push("/EP");
+    } else {
+        pre.push("-E");
+        pre.push("-P");
+        if with_defs { pre.push("-dD"); }
+    }
+    pre.push(c_path);
+    var pre_err: u8[>..] = [];
+    return run_proc(pre[..], "", out, pre_err) == 0;
+}
+
+fn native_object_key(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
+                     opt_flag: const u8[:], key: u8[>..]&) -> bool {
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-object-v5");
+    if !toolchain_hash(cc, rt_obj, opt_flag, h) { return false; }
+    var preprocessed: u8[>..] = [];
+    if !preprocess_c(cc, c_path, opt_flag, false, preprocessed) { return false; }
+    if has_location_builtin(preprocessed) { return false; }
+    h = hash_part(h, file_name(c_path));
+    h = hash_part(h, preprocessed);
+    suite::hex_digits(key, h, 16);
+    return true;
+}
+
+// The compiler, its flags and the runtime object into h: the parts of an
+// object's key other than its C. False if the toolchain is a wrapper script
+// or cannot be inspected.
+fn toolchain_hash(cc: const u8[:], rt_obj: const u8[:], opt_flag: const u8[:], h: u64&) -> bool {
+    var cc_bytes: u8[>..] = [];
+    var rt_bytes: u8[>..] = [];
+    if !read_all(cc, cc_bytes) || !read_all(rt_obj, rt_bytes) { return false; }
+    if !is_native_binary(cc_bytes) { return false; }
+
+    var compile_args: const u8[:][>..] = [];
+    cc_program_args(compile_args, cc, opt_flag);
+    for arg in compile_args { h = hash_part(h, arg); }
+    h = hash_part(h, cc);
+    h = hash_part(h, cc_bytes);
+    h = hash_part(h, rt_bytes);
+
+    if is_msvc(cc) {
+        var q: const u8[:][>..] = [];
+        q.push(cc);
+        var vo: u8[>..] = [];
+        var ve: u8[>..] = [];
+        let _ = run_proc(q[..], "", vo, ve);
+        if vo.len == 0 && ve.len == 0 { return false; }
+        h = hash_part(h, vo);
+        h = hash_part(h, ve);
+        var inc: u8[>..] = [];
+        let _ = env_text("INCLUDE", inc);
+        h = hash_part(h, inc);
+        return true;
+    }
+
+    var version_out: u8[>..] = [];
+    if !cc_query(cc, "--version", version_out) { return false; }
+    h = hash_part(h, version_out);
+
+    var cc1_path: u8[>..] = [];
+    var as_path: u8[>..] = [];
+    var specs: u8[>..] = [];
+    var search_dirs: u8[>..] = [];
+    if cc_query(cc, "-print-prog-name=cc1", cc1_path) &&
+       cc_query(cc, "-print-prog-name=as", as_path) &&
+       cc_query(cc, "-dumpspecs", specs) &&
+       cc_query(cc, "-print-search-dirs", search_dirs) {
+        let cc1 = suite::trim(cc1_path);
+        let assembler = suite::trim(as_path);
+        var cc1_bytes: u8[>..] = [];
+        var as_bytes: u8[>..] = [];
+        if is_abs(cc1) && is_abs(assembler) &&
+           read_all(cc1, cc1_bytes) && read_all(assembler, as_bytes) {
+            h = hash_part(h, cc1);
+            h = hash_part(h, cc1_bytes);
+            h = hash_part(h, assembler);
+            h = hash_part(h, as_bytes);
+            h = hash_part(h, specs);
+            h = hash_part(h, search_dirs);
+        }
+    }
+    return true;
+}
+
+fn lto_jobs() -> i64 { return lto_jobs_upto(8); }
+
+// The processor count, at most cap; 1 if it is unknown.
+fn lto_jobs_upto(cap: i64) -> i64 {
+    let n = platform::hardware_threads();
+    if n <= 0 { return 1; }
+    return if n > cap { cap } else { n };
+}
+
+fn lto_native_key(cc: const u8[:], ordinary_key: const u8[:], key: u8[>..]&, flag: u8[>..]&) -> bool {
+    if is_msvc(cc) { return false; }
+    let jobs = lto_jobs();
+    if jobs < 2 { return false; }
+    format(flag, f"-flto={jobs}");
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-lto-rel-v1");
+    h = hash_part(h, ordinary_key);
+    h = hash_part(h, flag);
+    h = hash_part(h, "-r");
+    h = hash_part(h, "-flinker-output=nolto-rel");
+    for name in ["lto1", "lto-wrapper", "collect2", "ld"] {
+        var query: u8[>..] = [];
+        format(query, f"-print-prog-name={name}");
+        var answer: u8[>..] = [];
+        if !cc_query(cc, query, answer) { return false; }
+        let path = suite::trim(answer);
+        if !is_abs(path) { return false; }
+        var bytes: u8[>..] = [];
+        if !read_all(path, bytes) { return false; }
+        h = hash_part(h, path);
+        h = hash_part(h, bytes);
+    }
+    var plugin_answer: u8[>..] = [];
+    if !cc_query(cc, "-print-file-name=liblto_plugin.so", plugin_answer) { return false; }
+    let plugin = suite::trim(plugin_answer);
+    if !is_abs(plugin) { return false; }
+    var plugin_bytes: u8[>..] = [];
+    if !read_all(plugin, plugin_bytes) { return false; }
+    h = hash_part(h, plugin);
+    h = hash_part(h, plugin_bytes);
+    suite::hex_digits(key, h, 16);
+    return true;
+}
+
+fn native_object_path(cache: const u8[:], key: const u8[:], ext: const u8[:],
+                      dir: u8[>..]&, obj: u8[>..]&) -> bool {
+    var d1: u8[>..] = [];
+    join_path(cache, "native-objects", d1);
+    join_path(d1, key, dir);
+    if !make_dirs(dir) { return false; }
+    var name: u8[>..] = [];
+    format(name, f"program{ext}");
+    join_path(dir, name, obj);
+    return true;
+}
+
+// The object is published only after a successful strict compile. Concurrent
+// builds use distinct temporary names and may safely publish identical keys.
+fn publish_native(tmp: const u8[:], obj: const u8[:]) -> bool {
+    let r = Fs::rename_file(tmp, obj);
+    return match r {
+        Ok v => true,
+        Err e => { remove_file(tmp); return Fs::file_exists(obj); },
+    };
+}
+
+fn compile_lto_native(cc: const u8[:], c_path: const u8[:], opt_flag: const u8[:],
+                      flag: const u8[:], dir: const u8[:], obj: const u8[:]) -> bool {
+    var stem: u8[>..] = [];
+    unique_name("program.lto.tmp", stem);
+    var bitcode: u8[>..] = [];
+    var tmp: u8[>..] = [];
+    var bitcode_name: u8[>..] = [];
+    var native_name: u8[>..] = [];
+    format(bitcode_name, f"{stem}.lto.o");
+    format(native_name, f"{stem}.native.o");
+    join_path(dir, bitcode_name, bitcode);
+    join_path(dir, native_name, tmp);
+
+    var compile: const u8[:][>..] = [];
+    cc_program_args(compile, cc, opt_flag);
+    compile.push(flag);
+    compile.push("-c");
+    compile.push(c_path);
+    compile.push("-o");
+    compile.push(bitcode);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    if run_proc(compile[..], "", so, se) != 0 {
+        remove_file(bitcode);
+        return false;
+    }
+
+    var materialize: const u8[:][>..] = [];
+    cc_program_args(materialize, cc, opt_flag);
+    materialize.push(flag);
+    materialize.push("-r");
+    materialize.push("-flinker-output=nolto-rel");
+    materialize.push(bitcode);
+    materialize.push("-o");
+    materialize.push(tmp);
+    var so2: u8[>..] = [];
+    var se2: u8[>..] = [];
+    let st = run_proc(materialize[..], "", so2, se2);
+    remove_file(bitcode);
+    if st != 0 { remove_file(tmp); return false; }
+    return publish_native(tmp, obj);
+}
+
+fn cached_native_object(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:],
+                        opt_flag: const u8[:], large_unit: bool, obj: u8[>..]&) -> bool {
+    var key: u8[>..] = [];
+    if !native_object_key(cc, c_path, rt_obj, opt_flag, key) { return false; }
+    var cache: u8[>..] = [];
+    cache_dir(cache);
+    let ext = obj_ext(cc);
+    var dir: u8[>..] = [];
+    var ordinary_obj: u8[>..] = [];
+    if !native_object_path(cache, key, ext, dir, ordinary_obj) { return false; }
+    if Fs::file_exists(ordinary_obj) { obj.append(ordinary_obj); return true; }
+
+    if large_unit && opt_flag == "-O1" {
+        var lto_key: u8[>..] = [];
+        var lto_flag: u8[>..] = [];
+        if lto_native_key(cc, key, lto_key, lto_flag) {
+            var lto_dir: u8[>..] = [];
+            var lto_obj: u8[>..] = [];
+            if native_object_path(cache, lto_key, ext, lto_dir, lto_obj) {
+                if Fs::file_exists(lto_obj) ||
+                   compile_lto_native(cc, c_path, opt_flag, lto_flag, lto_dir, lto_obj) {
+                    obj.append(lto_obj);
+                    return true;
+                }
+            }
+        }
+    }
+
+    var tmp_name: u8[>..] = [];
+    unique_name("program.tmp", tmp_name);
+    tmp_name.append(ext);
+    var tmp: u8[>..] = [];
+    join_path(dir, tmp_name, tmp);
+    var a: const u8[:][>..] = [];
+    cc_program_args(a, cc, opt_flag);
+    var fo_buf: u8[>..] = [];
+    push_compile_obj(a, cc, c_path, tmp, fo_buf);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    if run_proc(a[..], "", so, se) != 0 { remove_file(tmp); return false; }
+    if !publish_native(tmp, ordinary_obj) { return false; }
+    obj.append(ordinary_obj);
+    return true;
+}
+
+// Units compiled at once: the machine's processors, at most 16 (each compiler
+// process may take a few hundred megabytes).
+fn split_jobs() -> i64 {
+    let n = lto_jobs_upto(16);
+    return if n > 0 { n } else { 1 };
+}
+
+fn note_split_skip(why: const u8[:]) {
+    var m: u8[>..] = [];
+    format(m, f"honkc: note: C split skipped ({why})\n");
+    Stdio::write_err(m);
+}
+
+// Compiles the missed units in parallel from honkc itself.
+fn compile_split_misses(cc: const u8[:], opt_flag: const u8[:],
+                        srcs: const u8[:], src_ends: const i64[:],
+                        tmps: const u8[:], tmp_ends: const i64[:],
+                        dsts: const u8[:], dst_ends: const i64[:]) -> bool {
+    let total = src_ends.len;
+    let max_jobs = split_jobs();
+    var pids: i64[>..] = [];
+    var slots: i64[>..] = [];
+    var next = 0;
+    var ok = true;
+    while (next < total && ok) || pids.len > 0 {
+        while ok && next < total && pids.len < max_jobs {
+            let s0 = if next == 0 { 0 } else { src_ends[next - 1] };
+            let m0 = if next == 0 { 0 } else { tmp_ends[next - 1] };
+            let src = srcs[s0..src_ends[next]];
+            let tmp = tmps[m0..tmp_ends[next]];
+            var a: const u8[:][>..] = [];
+            cc_program_args(a, cc, opt_flag);
+            var fo_buf: u8[>..] = [];
+            push_compile_obj(a, cc, src, tmp, fo_buf);
+            let pid = start_proc(a[..]);
+            if pid < 0 {
+                remove_file(tmp);
+                ok = false;
+                break;
+            }
+            pids.push(pid);
+            slots.push(next);
+            next++;
+        }
+        if pids.len > 0 {
+            let pid0 = pids[0];
+            let slot0 = slots[0];
+            for k in 1..pids.len {
+                pids[k - 1] = pids[k];
+                slots[k - 1] = slots[k];
+            }
+            pids.pop();
+            slots.pop();
+            let st = platform::proc_wait(pid0);
+            let m0 = if slot0 == 0 { 0 } else { tmp_ends[slot0 - 1] };
+            let d0 = if slot0 == 0 { 0 } else { dst_ends[slot0 - 1] };
+            let tmp = tmps[m0..tmp_ends[slot0]];
+            let dst = dsts[d0..dst_ends[slot0]];
+            if st == 0 && ok {
+                if !publish_native(tmp, dst) { ok = false; }
+            } else {
+                remove_file(tmp);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+// A program's C large enough to gain from splitting is built as a unit per
+// source file (stage_split.honk), each object cached by its unit's text when
+// the compiler and prefix can be identified, and the misses compiled in
+// parallel. False if the C cannot be split or any step fails; the caller then
+// builds it as one unit, which reports any compiler diagnostic.
+fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
+                 exe: const u8[:], opt_flag: const u8[:]) -> bool {
+    var texts: u8[>..] = [];
+    var ends: i64[>..] = [];
+    var names: u8[>..] = [];
+    var name_ends: i64[>..] = [];
+    var prefix_len = 0;
+    if !split_c(c_text, texts, ends, names, name_ends, prefix_len) {
+        note_split_skip("C text cannot be split into units");
+        return false;
+    }
+    let parent, has_parent = parent_dir(c_path);
+    var dir: u8[>..] = [];
+    join_path(if has_parent { parent } else { "." }, "units", dir);
+    if !make_dirs(dir) {
+        note_split_skip("cannot create units directory");
+        return false;
+    }
+    var h = suite::fnv_bytes(suite::fnv_start(), "native-unit-v1");
+    var can_cache = toolchain_hash(cc, rt_obj, opt_flag, h);
+    if can_cache {
+        var prefix_path: u8[>..] = [];
+        join_path(dir, "prefix.c", prefix_path);
+        var preprocessed: u8[>..] = [];
+        if write_all(prefix_path, c_text[..prefix_len]) &&
+           preprocess_c(cc, prefix_path, opt_flag, true, preprocessed) &&
+           !has_location_builtin(preprocessed) {
+            h = hash_part(h, preprocessed);
+        } else {
+            can_cache = false;
+        }
+    }
+    let ext = obj_ext(cc);
+    var cache: u8[>..] = [];
+    if can_cache { cache_dir(cache); }
+    var objs: u8[>..] = [];
+    var obj_ends: i64[>..] = [];
+    var miss_srcs: u8[>..] = [];
+    var miss_src_ends: i64[>..] = [];
+    var miss_tmps: u8[>..] = [];
+    var miss_tmp_ends: i64[>..] = [];
+    var miss_dsts: u8[>..] = [];
+    var miss_dst_ends: i64[>..] = [];
+    var t0 = 0;
+    var n0 = 0;
+    for i in 0..ends.len {
+        let text = texts[t0..ends[i]];
+        let name = names[n0..name_ends[i]];
+        t0 = ends[i];
+        n0 = name_ends[i];
+        var kdir: u8[>..] = [];
+        var obj: u8[>..] = [];
+        if can_cache {
+            var key: u8[>..] = [];
+            suite::hex_digits(key, hash_part(hash_part(h, name), text), 16);
+            if !native_object_path(cache, key, ext, kdir, obj) {
+                note_split_skip("cannot create object cache directory");
+                return false;
+            }
+        } else {
+            kdir.append(dir);
+            var obj_name: u8[>..] = [];
+            format(obj_name, f"{name}{ext}");
+            join_path(dir, obj_name, obj);
+        }
+        if !can_cache || !Fs::file_exists(obj) {
+            var src: u8[>..] = [];
+            join_path(dir, name, src);
+            if !write_all(src, text) {
+                note_split_skip("cannot write unit source");
+                return false;
+            }
+            var tmp_name: u8[>..] = [];
+            unique_name("unit.tmp", tmp_name);
+            tmp_name.append(ext);
+            var tmp: u8[>..] = [];
+            join_path(kdir, tmp_name, tmp);
+            miss_srcs.append(src); miss_src_ends.push(miss_srcs.len);
+            miss_tmps.append(tmp); miss_tmp_ends.push(miss_tmps.len);
+            miss_dsts.append(obj); miss_dst_ends.push(miss_dsts.len);
+        }
+        objs.append(obj);
+        obj_ends.push(objs.len);
+    }
+    if miss_src_ends.len > 0 &&
+       !compile_split_misses(cc, opt_flag, miss_srcs, miss_src_ends,
+                             miss_tmps, miss_tmp_ends, miss_dsts, miss_dst_ends) {
+        note_split_skip("unit compilation failed");
+        return false;
+    }
+    var link: const u8[:][>..] = [];
+    cc_program_args(link, cc, opt_flag);
+    var rsp_arg: u8[>..] = [];
+    if is_msvc(cc) {
+        var rsp_path: u8[>..] = [];
+        join_path(dir, "link.rsp", rsp_path);
+        var rsp_body: u8[>..] = [];
+        var o0 = 0;
+        for i in 0..obj_ends.len {
+            let obj = objs[o0..obj_ends[i]];
+            o0 = obj_ends[i];
+            if !Fs::file_exists(obj) {
+                note_split_skip("missing compiled unit object");
+                return false;
+            }
+            format(rsp_body, f"\"{obj}\"\r\n");
+        }
+        format(rsp_body, f"\"{rt_obj}\"\r\n");
+        if !write_all(rsp_path, rsp_body) {
+            note_split_skip("cannot write link response file");
+            return false;
+        }
+        format(rsp_arg, f"@{rsp_path}");
+        link.push(rsp_arg);
+    } else {
+        var o0 = 0;
+        for i in 0..obj_ends.len {
+            let obj = objs[o0..obj_ends[i]];
+            o0 = obj_ends[i];
+            if !Fs::file_exists(obj) {
+                note_split_skip("missing compiled unit object");
+                return false;
+            }
+            link.push(obj);
+        }
+        link.push(rt_obj);
+    }
+    var fe_buf: u8[>..] = [];
+    push_link_exe(link, cc, exe, fe_buf);
+    var lo: u8[>..] = [];
+    var le: u8[>..] = [];
+    if run_proc(link[..], "", lo, le) != 0 {
+        note_split_skip("linking split units failed");
+        return false;
+    }
+    return true;
+}
+
+// Other single-argument options can read inputs outside the preprocessed C
+// (for example a profile) or embed its temporary path (for example -g).
+fn cacheable_opt(flag: const u8[:]) -> bool {
+    return flag == "-O0" || flag == "-O1" || flag == "-O2" || flag == "-O3" ||
+           flag == "-Og" || flag == "-Os" || flag == "-Oz" || flag == "-Ofast" ||
+           flag == "/Od" || flag == "/O1" || flag == "/O2" || flag == "/Ox";
+}
+
+// c_path (+ the runtime object) into exe. An object cache hit still links
+// against today's runtime and libraries, and a failed link retries the old
+// path so the command returns the same error and status as before.
+//
+// A large program's C is split into units (compile_split) unless
+// HONK_CC_SPLIT is 0.
+fn compile_exe(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
+               exe: const u8[:], large_unit: bool, err: u8[>..]&) -> bool {
+    var opt_flag: u8[>..] = [];
+    let user_opt = env_text("HONK_CC_OPT", opt_flag);
+    if !user_opt { opt_flag.append(if is_msvc(cc) { "/O1" } else { "-O1" }); }
+    var no_split: u8[>..] = [];
+    let split = !(env_text("HONK_CC_SPLIT", no_split) && no_split == "0");
+    if c_text.len >= SPLIT_MIN_BYTES {
+        if !split {
+            note_split_skip("HONK_CC_SPLIT=0");
+        } else if !cacheable_opt(opt_flag) {
+            note_split_skip("unsupported HONK_CC_OPT");
+        } else if compile_split(cc, c_path, c_text, rt_obj, exe, opt_flag) {
+            return true;
+        }
+    }
+    var fallback_opt: u8[>..] = [];
+    if !user_opt && is_msvc(cc) && c_text.len >= SPLIT_MIN_BYTES {
+        fallback_opt.append("/Od");
+    } else {
+        fallback_opt.append(opt_flag);
+    }
+    var obj: u8[>..] = [];
+    // An explicit optimization choice is the whole host-C policy for this
+    // build, even when the caller selected the default-looking -O1 spelling.
+    if cacheable_opt(fallback_opt) && cached_native_object(cc, c_path, rt_obj, fallback_opt,
+                                                           large_unit && !user_opt, obj) {
+        var a: const u8[:][>..] = [];
+        cc_program_args(a, cc, fallback_opt);
+        a.push(obj);
+        a.push(rt_obj);
+        var fe_buf: u8[>..] = [];
+        push_link_exe(a, cc, exe, fe_buf);
+        var so: u8[>..] = [];
+        var se: u8[>..] = [];
+        if run_proc(a[..], "", so, se) == 0 { return true; }
+    }
+    return compile_exe_direct(cc, c_path, rt_obj, exe, fallback_opt, err);
+}
