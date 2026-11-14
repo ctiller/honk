@@ -1,8 +1,9 @@
 // The calls liveness steps into: a static over-approximation of its call
-// graph, the graph's strongly connected components, and per-body summaries.
-// A body none of whose component is being walked is walked the same way
-// wherever it is called, so its walk is summarized once per set of the live
-// places it can affect (the places rooted where it may unbind them).
+// graph, the graph's strongly connected components (recursive cycles), and
+// per-body summaries. A body is walked once per set of the live places its
+// walk can affect (the places rooted where it or a body it reaches may
+// unbind them); a cycle's summaries are solved together to a fixpoint
+// (language §9.8: recursive cycles have resource summaries).
 namespace resource_live_calls;
 import core.core;
 import demand.core;
@@ -10,26 +11,35 @@ import core.list;
 import core.core_ast;
 import core.core_ast_nodes;
 import core.core_ast_decls;
+import core.core_ast_vec;
 import core.core_resource_flow;
 import core.core_resource_places;
 import front.clone_walk;
 import .tc_resource_data;
 
 struct Link { v: i64, next: i64 }
-struct Summary { key: core::List, result: core::List, next: i64 }
+struct Summary { body: i64, key: core::List, result: core::List, next: i64 }
 root struct Graph {
-    count: i64 = 0,
     links: Link[>..] = [],
     callees: dictionary<i64, i64> = dictionary<i64, i64> {},
     callers: dictionary<i64, i64> = dictionary<i64, i64> {},
     unbinders: dictionary<i64, i64> = dictionary<i64, i64> {},
+    owners: dictionary<i64, i64> = dictionary<i64, i64> {},
     component: dictionary<i64, i64> = dictionary<i64, i64> {},
-    order: dictionary<i64, i64> = dictionary<i64, i64> {},
-    low: dictionary<i64, i64> = dictionary<i64, i64> {},
-    open: dictionary<i64, bool> = dictionary<i64, bool> {},
-    stack: i64[>..] = [],
-    depth: i64 = 0,
-    active: i64[>..] = [],
+    // Tarjan's state, for the call graph (c_) and the stand-in graph (s_).
+    c_count: i64 = 0, c_depth: i64 = 0, s_count: i64 = 0, s_depth: i64 = 0,
+    c_order: dictionary<i64, i64> = dictionary<i64, i64> {},
+    c_low: dictionary<i64, i64> = dictionary<i64, i64> {},
+    c_open: dictionary<i64, bool> = dictionary<i64, bool> {},
+    s_order: dictionary<i64, i64> = dictionary<i64, i64> {},
+    s_low: dictionary<i64, i64> = dictionary<i64, i64> {},
+    s_open: dictionary<i64, bool> = dictionary<i64, bool> {},
+    c_stack: i64[>..] = [],
+    s_stack: i64[>..] = [],
+    solving: bool[>..] = [],
+    reads: bool[>..] = [],
+    dirty: bool[>..] = [],
+    fresh: dictionary<i64, i64> = dictionary<i64, i64> {},
     reached: dictionary<i64, bool> = dictionary<i64, bool> {},
     reaches: dictionary<core::ResourcePlaceKey, bool> = dictionary<core::ResourcePlaceKey, bool> {},
     heads: dictionary<i64, i64> = dictionary<i64, i64> {},
@@ -73,8 +83,12 @@ fn root_of(n: i64) -> i64 {
     }
 }
 
+fn bind(v: i64, d: i64) { if v >= 0 { link(Lc::g().unbinders, v, d); Lc::g().owners.insert(v, d); } }
+// The body whose frame binds v, -1 if none is known to.
+fn owner(v: i64) -> i64 { return if v >= 0 { first(Lc::g().owners, v) } else { -1 }; }
+
 // Body d's calls, and the roots whose places d's own code may unbind: its
-// declarations, the parameters of what it calls, and what it assigns.
+// bindings, the parameters of what it calls, and what it assigns.
 // Closures written in d are walked only when called.
 fn scan(d: i64) {
     var work: i64[>..] = [];
@@ -90,10 +104,12 @@ fn scan(d: i64) {
                 if b >= 0 {
                     link(Lc::g().callees, d, b); link(Lc::g().callers, b, d);
                     let ps = callee_params(n);
-                    for i in 0..core::len(ps) { link(Lc::g().unbinders, core::at(ps, i), d); }
+                    for i in 0..core::len(ps) { let p = core::at(ps, i); link(Lc::g().unbinders, p, d); Lc::g().owners.insert(p, b); }
                 }
             },
-            VarDecl _ => { let defs = core::defs_of(n); for i in 0..core::len(defs) { link(Lc::g().unbinders, core::at(defs, i), d); } },
+            VarDecl _ => { let defs = core::defs_of(n); for i in 0..core::len(defs) { bind(core::at(defs, i), d); } },
+            MatchExpr m => { for i in 0..core::len(m.arms) { bind(core::Core::arms()[core::at(m.arms, i)].binder, d); } },
+            ForLoop _ => { bind(core::Core::nodes()[n].vdef, d); bind(core::idx_def_of(n), d); },
             Assign a => {
                 let r = root_of(a.lhs);
                 if r >= 0 { link(Lc::g().unbinders, r, d); }
@@ -107,32 +123,27 @@ fn scan(d: i64) {
 }
 
 // Tarjan's algorithm: a component is numbered after every component it reaches.
+fn lower(low: dictionary<i64, i64>&, v: i64, by: i64) { if by < first(low, v) { low.insert(v, by); } }
 fn connect(v: i64) {
-    let index = Lc::g().count;
-    Lc::g().count += 1;
-    Lc::g().order.insert(v, index); Lc::g().low.insert(v, index);
-    if Lc::g().depth == Lc::g().stack.len { Lc::g().stack.push(v); } else { Lc::g().stack[Lc::g().depth] = v; }
-    Lc::g().depth += 1; Lc::g().open.insert(v, true);
+    let index = Lc::g().c_count;
+    Lc::g().c_count += 1;
+    Lc::g().c_order.insert(v, index); Lc::g().c_low.insert(v, index);
+    if Lc::g().c_depth == Lc::g().c_stack.len { Lc::g().c_stack.push(v); } else { Lc::g().c_stack[Lc::g().c_depth] = v; }
+    Lc::g().c_depth += 1; Lc::g().c_open.insert(v, true);
     var e = first(Lc::g().callees, v);
     while e >= 0 {
         let w = Lc::g().links[e].v;
-        if !Lc::g().order.contains(w) {
-            connect(w);
-            let lw = first(Lc::g().low, w);
-            if lw < first(Lc::g().low, v) { Lc::g().low.insert(v, lw); }
-        } else if Lc::g().open.contains(w) {
-            let ow = first(Lc::g().order, w);
-            if ow < first(Lc::g().low, v) { Lc::g().low.insert(v, ow); }
-        }
+        if !Lc::g().c_order.contains(w) { connect(w); lower(Lc::g().c_low, v, first(Lc::g().c_low, w)); }
+        else if Lc::g().c_open.contains(w) { lower(Lc::g().c_low, v, first(Lc::g().c_order, w)); }
         e = Lc::g().links[e].next;
     }
-    if first(Lc::g().low, v) == index {
-        let id = Lc::g().active.len;
-        Lc::g().active.push(0);
+    if first(Lc::g().c_low, v) == index {
+        let id = Lc::g().solving.len;
+        Lc::g().solving.push(false); Lc::g().reads.push(false); Lc::g().dirty.push(false);
         loop {
-            Lc::g().depth -= 1;
-            let w = Lc::g().stack[Lc::g().depth];
-            Lc::g().open.remove(w);
+            Lc::g().c_depth -= 1;
+            let w = Lc::g().c_stack[Lc::g().c_depth];
+            Lc::g().c_open.remove(w);
             Lc::g().component.insert(w, id);
             if w == v { break; }
         }
@@ -153,29 +164,14 @@ fn build(roots: core::List) {
         var e = first(Lc::g().callees, d);
         while e >= 0 { work.push(Lc::g().links[e].v); e = Lc::g().links[e].next; }
     }
-    for i in 0..core::len(roots) { let r = core::at(roots, i); if !Lc::g().order.contains(r) { connect(r); } }
+    for i in 0..core::len(roots) { let r = core::at(roots, i); if !Lc::g().c_order.contains(r) { connect(r); } }
 }
-
-fn enter(body: i64) {
-    core::resource_active_enter(body);
-    let c = first(Lc::g().component, body);
-    if c >= 0 { Lc::g().active[c] += 1; }
-}
-fn leave(body: i64) {
-    core::resource_active_leave(body);
-    let c = first(Lc::g().component, body);
-    if c >= 0 { Lc::g().active[c] -= 1; }
-}
-// No body of body's component is being walked, so no call in its walk is
-// cut short by the walk that reached it.
-fn summarized(body: i64) -> bool {
-    let c = first(Lc::g().component, body);
-    return c >= 0 && Lc::g().active[c] == 0;
-}
+fn component(body: i64) -> i64 { first(Lc::g().component, body) }
+fn same_cycle(a: i64, b: i64) -> bool { let c = component(a); return c >= 0 && c == component(b); }
 
 // Whether body from may reach body to.
 fn reaches(from: i64, to: i64) -> bool {
-    let a = first(Lc::g().component, from); let b = first(Lc::g().component, to);
+    let a = component(from); let b = component(to);
     if a == b { return true; }
     if a < b { return false; }
     if !Lc::g().reached.contains(to) {
@@ -231,9 +227,90 @@ fn find(body: i64, k: core::List) -> i64 {
     while e >= 0 { if same(Lc::g().summaries[e].key, k) { return e; } e = Lc::g().summaries[e].next; }
     return -1;
 }
-fn remember(body: i64, k: core::List, result: core::List) -> i64 {
-    Lc::g().summaries.push(Summary { key: k, result: result, next: first(Lc::g().heads, body) });
-    Lc::g().heads.insert(body, Lc::g().summaries.len - 1);
-    return Lc::g().summaries.len - 1;
+// A new summary of body for key k, empty until solved; it is among the
+// fresh summaries of body's component, which its next solve walks.
+fn remember(body: i64, k: core::List) -> i64 {
+    Lc::g().summaries.push(Summary { body: body, key: k, result: core::empty(), next: first(Lc::g().heads, body) });
+    let i = Lc::g().summaries.len - 1;
+    Lc::g().heads.insert(body, i);
+    let c = component(body);
+    if c >= 0 { link(Lc::g().fresh, c, i); if Lc::g().solving[c] { Lc::g().dirty[c] = true; } }
+    return i;
 }
+fn summary(i: i64) -> Summary { Lc::g().summaries[i] }
 fn result(i: i64) -> core::List { Lc::g().summaries[i].result }
+// Sets summary i's result to before, a superset; whether that grew it.
+fn grow(i: i64, before: core::List) -> bool {
+    let old = Lc::g().summaries[i].result;
+    let out = before;
+    if core::len(out) == core::len(old) { return false; }
+    Lc::g().summaries[i].result = out;
+    return true;
+}
+
+// Solving a component walks its fresh summaries, again while a walk read a
+// summary of the component and some summary grew or was added.
+fn solving(c: i64) -> bool { c >= 0 && Lc::g().solving[c] }
+fn note_read(c: i64) { if solving(c) { Lc::g().reads[c] = true; } }
+fn begin_solve(c: i64) { Lc::g().solving[c] = true; }
+fn begin_pass(c: i64) { Lc::g().reads[c] = false; Lc::g().dirty[c] = false; }
+fn note_grew(c: i64) { Lc::g().dirty[c] = true; }
+fn settled(c: i64) -> bool { !Lc::g().reads[c] || !Lc::g().dirty[c] }
+fn end_solve(c: i64) { Lc::g().solving[c] = false; Lc::g().fresh.insert(c, -1); }
+fn fresh(c: i64) -> i64 { first(Lc::g().fresh, c) }
+fn link_value(e: i64) -> i64 { Lc::g().links[e].v }
+fn link_next(e: i64) -> i64 { Lc::g().links[e].next }
+
+// Every summarized body's resolved places, by Tarjan's algorithm over the
+// stand-in graph (a's extra places hold b's stand-in): a cycle of
+// stand-ins resolves to one set.
+fn resolve_all() {
+    for i in 0..Lc::g().summaries.len {
+        let b = Lc::g().summaries[i].body;
+        if !Lc::g().s_order.contains(b) { stand_connect(b); }
+    }
+}
+fn stand_connect(v: i64) {
+    let index = Lc::g().s_count;
+    Lc::g().s_count += 1;
+    Lc::g().s_order.insert(v, index); Lc::g().s_low.insert(v, index);
+    if Lc::g().s_depth == Lc::g().s_stack.len { Lc::g().s_stack.push(v); } else { Lc::g().s_stack[Lc::g().s_depth] = v; }
+    Lc::g().s_depth += 1; Lc::g().s_open.insert(v, true);
+    var e = core::resource_live_extra_head(v);
+    while e >= 0 {
+        let w = core::resource_live_stand_in(core::Core::pairs()[e].a);
+        if w >= 0 {
+            if !Lc::g().s_order.contains(w) { stand_connect(w); lower(Lc::g().s_low, v, first(Lc::g().s_low, w)); }
+            else if Lc::g().s_open.contains(w) { lower(Lc::g().s_low, v, first(Lc::g().s_order, w)); }
+        }
+        e = core::Core::pairs()[e].b;
+    }
+    if first(Lc::g().s_low, v) == index { settle(v); }
+}
+// The stand-in component rooted at v: its members' extra places, the
+// stand-ins of finished components resolved.
+fn settle(v: i64) {
+    var from = Lc::g().s_depth;
+    loop { from -= 1; if Lc::g().s_stack[from] == v { break; } }
+    var seen = dictionary<i64, bool> {};
+    let mark = core::Core::scratch().len;
+    for k in from..Lc::g().s_depth {
+        var e = core::resource_live_extra_head(Lc::g().s_stack[k]);
+        while e >= 0 {
+            let p = core::Core::pairs()[e].a; let w = core::resource_live_stand_in(p);
+            if w < 0 { if !seen.contains(p) { seen.insert(p, true); core::Core::scratch().push(p); } }
+            else if !Lc::g().s_open.contains(w) {
+                let l = core::pair_list(core::resource_live_resolved_id(w));
+                for j in 0..core::len(l) { let q = core::at(l, j); if !seen.contains(q) { seen.insert(q, true); core::Core::scratch().push(q); } }
+            }
+            e = core::Core::pairs()[e].b;
+        }
+    }
+    let id = core::list_pair(core::close(mark));
+    while Lc::g().s_depth > from {
+        Lc::g().s_depth -= 1;
+        let w = Lc::g().s_stack[Lc::g().s_depth];
+        Lc::g().s_open.remove(w);
+        core::Core::resource_live_resolved().insert(w, id);
+    }
+}
