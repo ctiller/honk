@@ -27,6 +27,7 @@ static const char *gs_errmsgs[] = {
     "invalid array length",
     "slice not within this array",
     "slice pool span tree is corrupt",
+    "resize with a fill value below the length",
 };
 
 /* Ends the process with `code`, its streams flushed: exit() and every
@@ -150,7 +151,7 @@ static GS_UNUSED GS_NORETURN void gs_failf(const char *file, int line, const cha
 
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
     if (err == GS_E_CAPACITY) GS_FAIL_KIND(3, 0, 0, 0);
-    else if (err == GS_E_SLICE) GS_FAIL_KIND(2, 0, 0, 0);
+    else if (err == GS_E_SLICE || err == GS_E_RESIZEDOWN) GS_FAIL_KIND(2, 0, 0, 0);
     else if (err == GS_E_ASSERT) GS_FAIL_KIND(8, 0, 0, 0);
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }

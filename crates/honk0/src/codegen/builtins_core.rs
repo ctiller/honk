@@ -575,6 +575,10 @@ impl<'a> CodeGen<'a> {
                 ));
                 self.l(format!("if ({nn} < {ol}) {{"));
                 self.ind += 1;
+                if !fv.is_empty() {
+                    // resize(n, v) only grows (§3.3).
+                    self.l(format!("gs_abort(GS_E_RESIZEDOWN, {loc_args});"));
+                }
                 let lencast = self.len_cast(&rlv);
                 self.l(format!("{} = ({lencast}){nn};", v.lenlv));
                 if ak == ArrayKind::GrowShrink || ak == ArrayKind::Grow {

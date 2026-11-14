@@ -214,6 +214,7 @@ enum {
     GS_E_ARRAYLEN,     /* array element count negative or beyond a data stack */
     GS_E_ARRAYSLICE,   /* a nonempty slice is not wholly inside the array */
     GS_E_SPANTREE,     /* a stdlib slice_pool's nodes and tree are no span tree */
+    GS_E_RESIZEDOWN,   /* resize(n, v) with n below the length */
 };
 
 /* A place in the program's source: where a standard library function
