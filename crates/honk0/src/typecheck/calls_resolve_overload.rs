@@ -27,6 +27,57 @@ impl<'a> TypeCheck<'a> {
             argnodes.push(pn_node);
             argvals.push(v);
         }
+        // A call its caller rechecks as an argument (recheck_args) takes the
+        // arguments it discovered when the caller discovered it: discovering
+        // them again at each level of nesting doubled the work per level.
+        let redo = self.redo == Some(c);
+        if redo {
+            self.redo = None;
+        }
+        let key = (cands.to_vec(), env, argnodes.len());
+        if let Some(d) = self.discovered.get(&c).filter(|d| redo && d.key == key) {
+            argnodes.extend_from_slice(&d.nodes);
+            argvals.extend_from_slice(&d.vals);
+            self.reachable &= d.reach;
+        } else {
+            let found = self.discover_args(c, cands, argnodes.len(), &mut nomatch);
+            let Some((nodes, vals)) = found else {
+                return Val::default();
+            };
+            argnodes.extend_from_slice(&nodes);
+            argvals.extend_from_slice(&vals);
+            let reach = self.reachable;
+            self.discovered.insert(
+                c,
+                Discovered {
+                    key,
+                    nodes,
+                    vals,
+                    reach,
+                },
+            );
+        }
+        self.finish_call(
+            c,
+            (cands, env),
+            name,
+            (prenode, entryreach, nomatch),
+            (argnodes, argvals),
+            expected,
+        )
+    }
+
+    /// The arguments of call `c` checked before its overload is chosen, with
+    /// `off` arguments (a receiver) before them; None when one is an array
+    /// whose element type is still pending and `nomatch` takes that.
+    fn discover_args(
+        &mut self,
+        c: NodeId,
+        cands: &[FnId],
+        off: usize,
+        nomatch: &mut Option<&mut bool>,
+    ) -> Option<(Vec<NodeId>, Vec<Val>)> {
+        let (mut argnodes, mut argvals) = (Vec::new(), Vec::new());
         let c_args = match &self.ast.nodes[c].kind {
             NodeKind::Call { args, .. } => args.clone(),
             _ => Vec::new(),
@@ -39,14 +90,11 @@ impl<'a> TypeCheck<'a> {
         // A call argument of an already resolved callee takes its expected
         // type from the parameter, so a defaulted generic of its own binds
         // from there (language §7.1).
-        let (single, off) = (
-            if cands.len() == 1 {
-                Some(cands[0])
-            } else {
-                None
-            },
-            argnodes.len(),
-        );
+        let single = if cands.len() == 1 {
+            Some(cands[0])
+        } else {
+            None
+        };
         for (i, a) in c_args.into_iter().enumerate() {
             let want = single
                 .filter(|_| matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
@@ -58,7 +106,7 @@ impl<'a> TypeCheck<'a> {
             let mut v = self.check_v(a, want);
             self.argpath = saved_argpath;
             if nomatch.is_some() && self.is_pending_array(v.ty) {
-                if let Some(nm) = &mut nomatch {
+                if let Some(nm) = nomatch {
                     **nm = true;
                 }
                 if let Some(pe) = self.cur.nodepath.last_mut()
@@ -66,7 +114,7 @@ impl<'a> TypeCheck<'a> {
                 {
                     pe.discovering = false;
                 }
-                return Val::default();
+                return None;
             }
             let a_line = self.ast.nodes[a].line;
             self.require_complete(v.ty.unwrap(), a_line);
@@ -81,7 +129,22 @@ impl<'a> TypeCheck<'a> {
         {
             pe.discovering = false;
         }
+        Some((argnodes, argvals))
+    }
 
+    /// The rest of resolve_call, once the arguments are discovered.
+    fn finish_call(
+        &mut self,
+        c: NodeId,
+        cands_env: (&[FnId], Option<FnSpecId>),
+        name: &str,
+        pre_nomatch: (&mut Option<NodeId>, bool, Option<&mut bool>),
+        args: (Vec<NodeId>, Vec<Val>),
+        expected: Option<TypeId>,
+    ) -> Val {
+        let (cands, env) = cands_env;
+        let (prenode, entryreach, mut nomatch) = pre_nomatch;
+        let (mut argnodes, mut argvals) = args;
         for &sf in cands {
             if self.ast.functions[sf].broken_sig {
                 self.abandon();
@@ -326,7 +389,9 @@ impl<'a> TypeCheck<'a> {
             }
             if i < nwritten {
                 let mut node = argnodes[i];
+                self.redo = Some(node);
                 self.check_arg(&mut node, Some(paramtypes[i]));
+                self.redo = None;
                 argnodes[i] = node;
             } else {
                 let mut node = argnodes[i];

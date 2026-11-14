@@ -280,6 +280,17 @@ pub struct BlockPos {
     pub scopeidx: usize,
 }
 
+/// A call's discovered arguments (resolve_call), for the candidates,
+/// environment and receiver count in `key`, and whether code after them
+/// was reachable.
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    pub key: (Vec<FnId>, Option<FnSpecId>, usize),
+    pub nodes: Vec<NodeId>,
+    pub vals: Vec<Val>,
+    pub reach: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PathEntry {
     pub node: NodeId,
@@ -626,6 +637,10 @@ pub struct TypeCheck<'a> {
     pub litchecks: Vec<LitCheck>,
     pub litrecord: bool,
     pub contextualfloats: HashSet<NodeId>,
+    /// The argument a call's recheck is checking (resolve_call).
+    pub redo: Option<NodeId>,
+    /// Each call's arguments as its last discovery found them.
+    pub discovered: HashMap<NodeId, Discovered>,
     pub threadedclasses: HashMap<VarDefId, ThreadedClass>,
     /// Implicit `&`s made for destinations that only read.
     pub read_refs: std::collections::HashSet<NodeId>,

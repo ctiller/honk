@@ -240,6 +240,8 @@ impl<'a> TypeCheck<'a> {
         self.reachable = true;
         self.fitnode = None;
         self.lastcallrets.clear();
+        self.discovered.clear();
+        self.redo = None;
         self.curdst = cp.curdst;
         self.constslot = cp.constslot;
         self.inreturn = cp.inreturn;
@@ -436,6 +438,8 @@ impl<'a> TypeCheck<'a> {
             litchecks: Vec::new(),
             litrecord: true,
             contextualfloats: HashSet::new(),
+            redo: None,
+            discovered: HashMap::new(),
             threadedclasses: HashMap::new(),
             read_refs: Default::default(),
             deferbodies: 0,
