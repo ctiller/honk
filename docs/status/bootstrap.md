@@ -19,11 +19,11 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   failing set.
   Programs run through the native C toolchain; this runner has no JIT.
 * **Reference interpreter**: `honki` builds with the stage-2 compiler, its
-  demands' `ensures` proved. Its `test`, which peaks near 4.7 GB, passes
+  demands' `ensures` proved. Its `test`, which peaks near 2.6 GB, passes
   2,517 cases with 1,430 known failures (343 of them not defined by honki
   yet) and no unlisted failures.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
-  (SHA-256 `ca6bef380608760c8b114caba99af85a059f149af35e30bf7f00efb36e558bb2`).
+  (SHA-256 `cd58a47498ee8b2be929335bfb29388759d414861e9eeb71e189750e8336758b`).
   The compiler was built with GCC `-O1`; programs in the native suite use
   `-std=c99 -pedantic -Wall -Wextra -Werror`.
   This is a C fixed point, not a proof-artifact fixed point.
