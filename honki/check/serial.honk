@@ -1,0 +1,178 @@
+// to_bytes and from_bytes (language §12, §3.9, §9.4): typed here, with
+// what an image may hold and what a verified container may be. A run that
+// reaches one is not defined by honki yet: it does not lay out the C image
+// (§13) the bytes are (run/call.honk).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .expr;
+import .call;
+import .places;
+import .relref;
+import .rootstruct;
+import .tuples;
+
+let B_SERIAL: i64 = 14;
+
+// to_bytes(x) / to_bytes(x, out), x the receiver of a method call too.
+fn check_to_bytes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, x: i64, out: i64) -> i64 {
+    let pos = a.nodes[e].pos;
+    res(g, e, R_BUILTIN, B_SERIAL);
+    var t = settle(g, check(g, a, src, x, -1));
+    if failed(g) { return g.t_unit; }
+    if g.types[t].k == TK.Ref { t = g.types[t].a; }
+    let u = g.types[t];
+    if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice {
+        var m: u8[>..] = [];
+        m.append(".to_bytes is not available on ");
+        type_name(g, a, src, t, m);
+        error(g, pos, m);
+        return g.t_unit;
+    }
+    if !image_ok(g, a, src, pos, t, u.a) { return g.t_unit; }
+    if out < 0 { return set(g, e, mk(g, TK.Arr, g.t_u8, A_GROW)); }
+    var ot = settle(g, check(g, a, src, out, -1));
+    if failed(g) { return g.t_unit; }
+    let ro = g.types[ot].k == TK.Ref && g.types[ot].b == 1;
+    if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
+    let o = g.types[ot];
+    if !(o.k == TK.Arr && o.a == g.t_u8 && (o.b == A_GROW || o.b == A_GROWSHRINK || o.b == A_LIMITED)) {
+        var m: u8[>..] = [];
+        m.append("to_bytes(a, out) appends to a growable u8 array, not ");
+        type_name(g, a, src, ot, m);
+        error(g, pos, m);
+        return g.t_unit;
+    }
+    if ro || read_only_path(g, a, out) { error(g, pos, "cannot append through a non-writable value"); return g.t_unit; }
+    return set(g, e, g.t_unit);
+}
+
+// Whether elements of type et can be written into an image: no plain
+// reference (an address) and no reference measured from a pool.
+fn image_ok(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, at: i64, et: i64) -> bool {
+    let r = bad_ref(g, et, 0);
+    if r < 0 { return true; }
+    var m: u8[>..] = [];
+    m.append("to_bytes cannot write ");
+    type_name(g, a, src, at, m);
+    m.append(" out: ");
+    let from = m.len;
+    type_name(g, a, src, r, m);
+    if g.types[r].c == 0 { m.append(" is a plain reference, which is an address"); }
+    else {
+        // (The pool, as the type names it: `... in g.pool>`.)
+        var lo = -1;
+        var hi = m.len;
+        for i in from..m.len - 3 { if lo < 0 && m[i] == ' ' && m[i + 1] == 'i' && m[i + 2] == 'n' && m[i + 3] == ' ' { lo = i + 4; } }
+        if lo >= 0 { hi = lo; while hi < m.len && m[hi] != '>' { hi++; } }
+        var pool: u8[>..] = [];
+        if lo >= 0 { pool.append(m[lo..hi]); } else { pool.append("a pool"); }
+        format(m, f" is measured from {pool}, not from the image");
+    }
+    error(g, pos, m);
+    return false;
+}
+
+// A reference type within t that an image cannot hold (a plain one, or a
+// pool's relative one), or -1.
+fn bad_ref(g: Prog&, t: i64, depth: i64) -> i64 {
+    if t < 0 || depth > 16 { return -1; }
+    let u = g.types[t];
+    match u.k {
+        Ref => { return if u.c == 0 || u.d != 0 { t } else { -1 }; },
+        Opt => { return if u.c == 0 || u.d != 0 { t } else { -1 }; },
+        Slice => { return t; },
+        Array => { return bad_ref(g, u.a, depth + 1); },
+        Arr => { return bad_ref(g, u.a, depth + 1); },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n { let r = bad_ref(g, g.flds[s.first + i].ty, depth + 1); if r >= 0 { return r; } }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// from_bytes<T>(b): T a resizable or variable array that a verifier can
+// check (§12); a T and whether b was a valid image.
+fn check_from_bytes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tyargs: hast::List, args: hast::List) -> i64 {
+    let pos = a.nodes[e].pos;
+    res(g, e, R_BUILTIN, B_SERIAL);
+    if tyargs.n != 1 { error(g, pos, "from_bytes<T[>..]>(bytes) needs exactly one explicit type argument"); return g.t_unit; }
+    let t = resolve(g, a, src, hast::at(a, tyargs, 0));
+    if failed(g) { return g.t_unit; }
+    let u = g.types[t];
+    if u.k != TK.Arr || (u.b != A_GROW && u.b != A_GROWSHRINK && u.b != A_VAR) { from_error(g, a, src, pos, t, 0, -1); return g.t_unit; }
+    if bad_ref(g, u.a, 0) >= 0 { from_error(g, a, src, pos, t, 1, -1); return g.t_unit; }
+    if u.b == A_GROWSHRINK && rel_any(g, u.a, 0) { from_error(g, a, src, pos, t, 2, -1); return g.t_unit; }
+    let wrong = rel_outside(g, u.a, u.a, 0);
+    if wrong >= 0 { from_error(g, a, src, pos, t, 3, wrong); return g.t_unit; }
+    if !arity(g, a, e, args.n, 1) { return g.t_unit; }
+    expect(g, a, src, hast::at(a, args, 0), g.t_bytes);
+    let base = g.tpool.len;
+    g.tpool.push(t);
+    g.tpool.push(g.t_bool);
+    return set(g, e, tuple_type(g, base, 2));
+}
+
+// A relative reference within t whose pointee is not the element type el
+// (or a variant of it), or -1: the verifier resolves offsets to elements.
+fn rel_outside(g: Prog&, t: i64, el: i64, depth: i64) -> i64 {
+    if t < 0 || depth > 16 { return -1; }
+    let u = g.types[t];
+    match u.k {
+        Ref => { return if u.c != 0 && !element_of(g, u.a, el) { t } else { -1 }; },
+        Opt => { return if u.c != 0 && !element_of(g, u.a, el) { t } else { -1 }; },
+        Array => { return rel_outside(g, u.a, el, depth + 1); },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n { let r = rel_outside(g, g.flds[s.first + i].ty, el, depth + 1); if r >= 0 { return r; } }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn element_of(g: Prog&, p: i64, el: i64) -> bool {
+    if p == el { return true; }
+    let pu = g.types[p];
+    let eu = g.types[el];
+    return (pu.k == TK.Variant || pu.k == TK.Enum) && (eu.k == TK.Enum || eu.k == TK.Variant) && pu.a == eu.a;
+}
+
+// from_bytes<t>'s diagnostic at pos: t no resizable or variable array (0),
+// holding references no verifier checks (1), relative ones a shrink would
+// leave dangling (2), or one, wrong, pointing outside the elements (3).
+fn from_error(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64, kind: i64, wrong: i64) {
+    var m: u8[>..] = [];
+    if kind == 0 {
+        m.append("from_bytes builds a resizable or variable array (T[>..], T[>..<], T[]), not ");
+        type_name(g, a, src, t, m);
+        error(g, pos, m);
+        return;
+    }
+    m.append("from_bytes<");
+    type_name(g, a, src, t, m);
+    m.append(">");
+    if kind == 1 { m.append(" has no verifier"); }
+    else if kind == 2 { m.append(" cannot hold relative references: a shrink would free what they still name"); }
+    else {
+        m.append(" has no verifier: ");
+        type_name(g, a, src, wrong, m);
+        m.append(" points at ");
+        type_name(g, a, src, g.types[wrong].a, m);
+        m.append(", not at an element of the array or one of its variants");
+    }
+    error(g, pos, m);
+}
+
+// A call of to_bytes, as a function or a method (receiver recv), or of
+// from_bytes; -2 when it is neither builtin's.
+fn serial_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, text: const u8[:], recv: i64, args: hast::List, tyargs: hast::List) -> i64 {
+    if text == "from_bytes" { return if recv < 0 { check_from_bytes(g, a, src, e, tyargs, args) } else { -2 }; }
+    let n = args.n + (if recv >= 0 { 1 } else { 0 });
+    if n < 1 || n > 2 { return -2; }
+    let x = if recv >= 0 { recv } else { hast::at(a, args, 0) };
+    let o = if n == 2 { hast::at(a, args, args.n - 1) } else { -1 };
+    return check_to_bytes(g, a, src, e, x, o);
+}
