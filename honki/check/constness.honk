@@ -18,6 +18,7 @@ import .places;
 import .nonneg;
 import .relref;
 import .rebind;
+import .nested;
 
 let CW_ASSIGN: i64 = -1;   // the parameter itself assigned whole
 let CW_PATH: i64 = -2;     // a place reached through it assigned, or anything compound-assigned
@@ -65,15 +66,34 @@ fn const_typed(g: Prog&, a: hast::Ast&, tn: i64, t: i64) -> bool {
 
 // The index of the parameter of function f whose slot local node x names,
 // or that the reference local x was bound to, when it specializes, or -1.
-fn spec_param(g: Prog&, a: hast::Ast&, f: i64, x: i64) -> i64 {
-    if f < 0 || x < 0 || g.nres[x] != R_LOCAL { return -1; }
-    match a.nodes[x].e { Ident _ => {}, _ => { return -1; } }
-    let k = scope_of(g, x);
-    if k >= 0 && g.scopes[k].cparam >= 0 { return g.scopes[k].cparam; }
-    let fi = g.fns[f];
+//
+// The parameter is encoded with its function, as function * CP_FN +
+// index: a nested function's write through a captured parameter is one
+// through its enclosing function's (§7.5).
+let CP_FN: i64 = 1024;
+
+fn spec_param(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, x: i64) -> i64 {
+    if f < 0 || x < 0 { return -1; }
+    var tok = -1;
+    match a.nodes[x].e { Ident q => { tok = q.name.tok; }, _ => { return -1; } }
+    var owner = f;
+    var off = -1;
+    if g.nres[x] == R_LOCAL {
+        let k = scope_of(g, x);
+        if k >= 0 && g.scopes[k].cparam >= 0 { return g.scopes[k].cparam; }
+        off = g.naux[x];
+    } else if g.nres[x] == R_UPVAL {
+        let level, ui = upvalue_find(g, a, src, tok);
+        if ui < 0 { return -1; }
+        if g.snaps[ui].cparam >= 0 { return g.snaps[ui].cparam; }
+        for l in 0..level { if owner >= 0 { owner = g.fns[owner].outer; } }
+        off = g.snaps[ui].offset;
+    } else { return -1; }
+    if owner < 0 { return -1; }
+    let fi = g.fns[owner];
     for i in 0..fi.n {
         let p = g.pinfo[fi.first + i];
-        if p.name >= 0 && p.offset == g.naux[x] && specializes(g, p.ty) { return i; }
+        if p.name >= 0 && p.offset == off && specializes(g, p.ty) { return owner * CP_FN + i; }
     }
     return -1;
 }
@@ -101,6 +121,30 @@ fn loaded(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     return g.nref[e] || (g.nty[e] >= 0 && g.types[g.nty[e]].k == TK.Slice);
 }
 
+// The T& parameter a reference binding to init stands for, or -1: init's
+// place, `&` of one, or a reference a call returns, rooted in what its one
+// specializing argument names (§9.2, §9.5).
+fn binding_param(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) -> i64 {
+    var x = init;
+    match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
+    match a.nodes[x].e {
+        Call c => {
+            if !g.nref[x] { return -1; }
+            var p = -1;
+            for i in 0..c.args.n {
+                let y = hast::at(a, c.args, i);
+                if !is_place(g, a, y) { continue; }
+                let q = spec_param(g, a, src, g.cur, spec_root(g, a, y));
+                if q >= 0 { if p >= 0 && p != q { return -1; } p = q; }
+            }
+            return p;
+        },
+        _ => {},
+    }
+    if !is_place(g, a, x) || field_slice(g, a, x) { return -1; }
+    return spec_param(g, a, src, g.cur, spec_root(g, a, x));
+}
+
 // Whether e reads a slice out of a field: its elements are the slice's, as
 // writable as its own type says (§9.5), not the storage it was read from.
 fn field_slice(g: Prog&, a: hast::Ast&, e: i64) -> bool {
@@ -116,12 +160,12 @@ fn rel_link(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 
 // A write of place e (kind as above), noted where it is through a
 // parameter that specializes.
-fn note_write(g: Prog&, a: hast::Ast&, e: i64, kind: i64) {
+fn note_write(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: i64) {
     let root = spec_root(g, a, e);
-    let p = spec_param(g, a, g.cur, root);
+    let p = spec_param(g, a, src, g.cur, root);
     if p < 0 { return; }
-    g.cw.push(g.cur);
-    g.cw.push(p);
+    g.cw.push(p / CP_FN);
+    g.cw.push(p % CP_FN);
     g.cw.push(e);
     g.cw.push(if kind == CW_ASSIGN && root != e { CW_PATH } else { kind });
 }
@@ -142,8 +186,8 @@ fn note_constness(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
         let sl = g.types[g.pinfo[fi.first + i].ty].k == TK.Slice;
         if (sl && ro_slice_arg(g, a, arg)) || (!sl && (ref_of_read_only(g, a, arg) || (is_place(g, a, x) && read_only_path(g, a, x)))) { g.cro.push(f); g.cro.push(i); continue; }
         if !sl && is_place(g, a, x) { note_wref(g, a, src, x, a.nodes[x].pos); }
-        let p = spec_param(g, a, g.cur, spec_root(g, a, x));
-        if p >= 0 { g.cf.push(g.cur); g.cf.push(p); g.cf.push(f); g.cf.push(i); }
+        let p = spec_param(g, a, src, g.cur, spec_root(g, a, x));
+        if p >= 0 { g.cf.push(p / CP_FN); g.cf.push(p % CP_FN); g.cf.push(f); g.cf.push(i); }
     }
 }
 
