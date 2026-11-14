@@ -1,7 +1,16 @@
 use std::path::{Path, PathBuf};
 
+use honk0::cli_build::{COMPILER_STACK, on_compiler_stack};
 use honk0::loader::stdlib_dirs;
 use honk0::runner::{run_parse_suite, verify_source_parse};
+
+/// The suite's checks run on the compiler's stack, as `honk0 test` runs them
+/// (main.rs): the pool's threads and the calling thread both get it.
+fn compiler_stacks() {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(COMPILER_STACK)
+        .build_global();
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -13,9 +22,10 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn verify_entire_parse_suite_and_stdlib() {
+    compiler_stacks();
     let root = repo_root();
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
-    let stats = run_parse_suite(&root, &dirs)
+    let stats = on_compiler_stack(|| run_parse_suite(&root, &dirs))
         .unwrap_or_else(|errs| panic!("parse suite failed:\n{}", errs.join("\n")));
     // Ok means every case not listed in the baseline passed, parse-phase
     // rejections included; what is left to check is that every file was seen.
