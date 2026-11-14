@@ -1,16 +1,18 @@
-# honki misses a write through a view of a T& parameter
+# honki misses a write through a call result of a T& parameter
 
 Writing through a read-only argument for a `T&` parameter is an error
-(language §9.5). `honki` follows `let r .= p`, but not `let r = &p`, a
-nested function's rebinding, or a returned reference. With
-`struct P { x: i64 }` and `fn f(q: const P&) { setx(q); }`, each of these
-makes `honki run` print 3, where `honk0` and `honkc` reject it at the write
-(3:30, 3:39 and 4:34):
+(language §9.5). `honki` follows `let r .= p`, `&p`, a nested function's
+rebinding and a direct `let r .= id(p)`, but not a call result used again
+as an argument or an lvalue, nor a nested function's returned capture.
+With `struct P { x: i64 }`, `fn id(p: P&) -> P& { return p; }` and
+`fn f(q: const P&) { setx(q); }`, each of these in `setx(p: P&)` makes
+`honki run` print 3, where `honk0` and `honkc` reject it at the write:
 
-- `fn setx(p: P&) { let r = &p; r.x = 3; }`
-- `fn setx(p: P&) { fn w() { let r .= p; r.x = 3; } w(); }`
-- `fn setx(p: P&) { let r .= id(p); r.x = 3; }`, with
-  `fn id(p: P&) -> P& { return p; }`
+- `let r .= id(id(p)); r.x = 3;` (3:38)
+- `id(p).x = 3;` (3:18)
+- `bump(id(p));` with `fn bump(p: P&) { p.x = 3; }` (4:18)
+- `fn g() -> P& { return p; } let r .= g(); r.x = 3;` (3:59)
 
 With `f(q: P&)`, all three print 3. Fix: carry read-only views through
-`&`, captures and returned references.
+call results used as arguments or lvalues, and through a nested
+function's returned capture.
