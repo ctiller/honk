@@ -1,0 +1,118 @@
+// Programs other than main (language §11.3): `p.build(args)` checks its
+// arguments as a call of p and makes a handle, a tracked `Program<p>`
+// holding them; `h.run()` consumes it and runs p, as a call does, on its
+// own stack budget; `abandon(h)` releases one never run.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .call;
+import .linear;
+import .places;
+
+let R_PROGRAM: i64 = 60;   // Call of a program's build, run or abandon: aux, the program; nx, PG_*
+let PG_BUILD: i64 = 0;
+let PG_RUN: i64 = 1;
+let PG_ABANDON: i64 = 2;
+
+// Program p's handle type: a tracked struct of its parameters.
+fn handle_type(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64) -> i64 {
+    for s in 0..g.structs.len { if g.structs[s].prog == p { return mk(g, TK.Struct, s, 0); } }
+    let fi = g.fns[p];
+    let s = g.structs.len;
+    g.structs.push(SInfo { decl: fi.decl, name: fi.name, first: g.flds.len, n: fi.n, size: 0, done: false, tracked: true, prog: p });
+    for i in 0..fi.n {
+        let pi = g.pinfo[fi.first + i];
+        g.flds.push(FInfo { name: pi.name, ty: pi.ty, offset: 0, default: -1, pos: pi.pos });
+    }
+    layout(g, a, src, s, 0);
+    return mk(g, TK.Struct, s, 0);
+}
+
+// A program's parameters are flat and have no defaults, but main's,
+// which the system supplies (§11.3).
+fn program_params(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool {
+    if f.name.tok >= 0 && name_text(a, src, f.name.tok) == "main" { return true; }
+    for i in 0..f.params.n {
+        let p = a.params[hast::at(a, f.params, i)];
+        if p.default >= 0 { var m: u8[>..] = []; format(m, f"program parameter {name_text(a, src, p.name)} has a default"); error(g, a.toks[p.name].pos, m); return false; }
+        let t = resolve(g, a, src, p.ty);
+        if failed(g) { return false; }
+        if !flat(g, t) {
+            var m: u8[>..] = [];
+            format(m, f"parameter {name_text(a, src, p.name)} of program {name_text(a, src, f.name.tok)} is not flat");
+            error(g, a.toks[p.name].pos, m);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether t is flat (§1.1): no references, slices or arrays that are not
+// fixed, at any depth.
+fn flat(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    match u.k {
+        Ref => { return false; }, Slice => { return false; }, Arr => { return false; }, Str => { return false; }, Opt => { return false; },
+        Array => { return flat(g, u.a); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if !flat(g, g.flds[s.first + i].ty) { return false; } } },
+        _ => {},
+    }
+    return true;
+}
+
+// The program a name denotes, or -1.
+fn program_named(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts != 1 || lookup(g, a, src, q.name.tok) >= 0 { return -1; }
+            let f = find_fn(g, a, src, q.name.tok);
+            return if f >= 0 && g.fns[f].kind == hast::FnKind.Program { f } else { -1 };
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// `Program<p>` as a type, or -2 when the name is not Program.
+fn program_type(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, args: hast::List, pos: i64) -> i64 {
+    if name_text(a, src, name) != "Program" || args.n != 1 { return -2; }
+    match a.types[hast::at(a, args, 0)].t {
+        Named n => {
+            if n.name.parts == 1 && n.args.n == 0 {
+                let f = find_fn(g, a, src, n.name.tok);
+                if f >= 0 && g.fns[f].kind == hast::FnKind.Program { return handle_type(g, a, src, f); }
+            }
+        },
+        _ => {},
+    }
+    error(g, pos, "unknown type: Program");
+    return g.t_unit;
+}
+
+// The program a handle type is of, or -1.
+fn handle_of(g: Prog&, t: i64) -> i64 { return if t >= 0 && g.types[t].k == TK.Struct { g.structs[g.types[t].a].prog } else { -1 }; }
+
+// A call naming a program's build, a handle's run, or abandon: its type,
+// or -2 when the call is none of them.
+fn check_program_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, text: const u8[:], args: hast::List) -> i64 {
+    if recv >= 0 && text == "build" {
+        let p = program_named(g, a, src, recv);
+        if p < 0 { return -2; }
+        let fi = g.fns[p];
+        if args.n != fi.n { error(g, a.nodes[e].pos, "wrong number of arguments"); return g.t_unit; }
+        for i in 0..args.n { check_arg(g, a, src, hast::at(a, args, i), g.pinfo[fi.first + i].ty); }
+        res(g, e, R_PROGRAM, p);
+        g.nx[e] = PG_BUILD;
+        return set(g, e, handle_type(g, a, src, p));
+    }
+    let x = if recv >= 0 && text == "run" && args.n == 0 { recv } else if recv < 0 && text == "abandon" && args.n == 1 { hast::at(a, args, 0) } else { -1 };
+    if x < 0 { return -2; }
+    let p = handle_of(g, settle(g, check(g, a, src, x, -1)));
+    if p < 0 { return -2; }
+    consume(g, a, src, x);   // the handle is spent (§11.3)
+    res(g, e, R_PROGRAM, p);
+    g.nx[e] = if text == "run" { PG_RUN } else { PG_ABANDON };
+    return set(g, e, if text == "run" { g.fns[p].ret } else { g.t_unit });
+}

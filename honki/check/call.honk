@@ -5,6 +5,7 @@ namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .shrinks;
 import .floats;
 import .consts;
 import .tuples;
@@ -20,6 +21,7 @@ import .expr;
 import .stmt;
 import .array;
 import .roots;
+import .lend;
 import .effects;
 import .names;
 import .externs;
@@ -30,6 +32,16 @@ import .indexing;
 import .checkfree;
 import .storesum;
 import .constness;
+import .programs;
+import .completion;
+import .cycles;
+import .extent;
+import .nrvo;
+import .infer;
+import .pdefaults;
+import .dispatch;
+import .movefrom;
+import .relresult;
 
 let B_PRINT: i64 = 1;
 let B_EXIT: i64 = 3;
@@ -39,6 +51,7 @@ let B_GHOST: i64 = 6;   // sorry, fuzz, runtime_check: evidence, which a run doe
 let B_FORMAT: i64 = 7;  // format(out, v): v's text appended to out (§3.7)
 let B_DEFAULT: i64 = 9;   // default<T>(): T's default value (§4.2, defaults.honk)
 let B_BYTES_OF: i64 = 8;  // bytes_of(a): a read-only view of a's elements' bytes (§12, §13)
+let B_TRIM: i64 = 10;     // trim_memory(): honki's data stacks keep no pages to return, so true (§12)
 
 fn builtin(name: const u8[:]) -> i64 {
     if name == "print" { return B_PRINT; }
@@ -48,6 +61,7 @@ fn builtin(name: const u8[:]) -> i64 {
     if name == "format" { return B_FORMAT; }
     if name == "bytes_of" { return B_BYTES_OF; }
     if name == "default" { return B_DEFAULT; }
+    if name == "trim_memory" { return B_TRIM; }
     if name == "sorry" || name == "fuzz" || name == "runtime_check" { return B_GHOST; }
     return 0;
 }
@@ -80,7 +94,7 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
         Ident x => {
             if x.name.parts == 1 && !x.name.global { name = x.name.tok; }
             else {
-                if x.name.parts == 2 && !x.name.global {
+                if x.name.parts >= 2 && !x.name.global {
                     let t = check_perform(g, a, src, e, x.name, args, want);
                     if t >= 0 || failed(g) { return t; }
                 }
@@ -96,6 +110,8 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
     }
     if name < 0 { unsupported(g, pos, "calling this expression"); return g.t_unit; }
     let text = name_text(a, src, name);
+    let pc = check_program_call(g, a, src, e, recv, text, args);
+    if pc != -2 { return pc; }
     if text == "old" && recv < 0 && g.cur >= 0 && args.n == 1 && find_fn(g, a, src, name) < 0 {
         // `old(e)`: e's value at entry, kept in a frame slot (proofs §4.1).
         let t = settle(g, check(g, a, src, hast::at(a, args, 0), want));
@@ -117,21 +133,25 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
     }
     let nf = if recv < 0 { find_nested_fn(g, a, src, name) } else { -1 };
     if recv < 0 && variable_called(g, a, src, callee, name, nf) { return g.t_unit; }
+    // A function-value parameter's name hides the functions of its name (§7.6).
+    if recv < 0 && nf < 0 && tenv_lookup(g, a, src, name) <= -2 { return check_fcall(g, a, src, e, tenv_lookup(g, a, src, name), name, args, trailing); }
+    if recv < 0 && nf < 0 && type_param_called(g, a, src, e, name) { return g.t_unit; }
     var f0 = if nf >= 0 { nf } else { find_fn(g, a, src, name) };
-    // Several functions of the name: the overload the arguments select.
-    if f0 >= 0 && overloads(g, a, src, name, nf) > 1 {
-        f0 = pick_overload(g, a, src, e, name, recv, args, nf);
-        if f0 < 0 { return g.t_unit; }
-    }
     // format(out, v) is the builtin's unless a program's format hook takes
     // v's type (§3.7).
     if f0 >= 0 && recv < 0 && text == "format" && args.n == 2 && fmt_fn(g, settle(g, check(g, a, src, hast::at(a, args, 1), -1))) < 0 { f0 = -1; }
+    // Several functions of the name: the overload the arguments select.
+    if f0 >= 0 && (overloads(g, a, src, name, nf) > 1 || variant_param(g, f0)) {
+        f0 = pick_overload(g, a, src, e, name, recv, args, nf, trailing);
+        if f0 < 0 { return g.t_unit; }
+    }
     if f0 < 0 && recv < 0 {
         let b = builtin(text);
         if b == B_DEFAULT { return check_default(g, a, src, e, tyargs, args); }
         if b != 0 { return check_builtin(g, a, src, e, b, args, want); }
     }
     if f0 < 0 && recv >= 0 && text == "bytes_of" && args.n == 0 { return check_bytes_of(g, a, src, e, recv); }
+    if f0 < 0 && recv >= 0 && text == "move_from" { return check_move_from(g, a, src, e, recv, args); }
     if f0 >= 0 && recv >= 0 && g.fns[f0].kind != hast::FnKind.Plain && g.fns[f0].kind != hast::FnKind.Extern { unsupported(g, pos, "a method of a program"); return g.t_unit; }
     if f0 < 0 && recv >= 0 {
         // A method of an array that is not fixed (§3.3).
@@ -146,12 +166,10 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
         let rt = check(g, a, src, r0, -1);
         if is_arr(g, rt) { g.nx[e] = 1; return check_array_method(g, a, src, e, r0, rt, name, args, 1); }
     }
-    if f0 < 0 && recv < 0 {
-        // A call of a function-value parameter (§7.6).
-        let v = tenv_lookup(g, a, src, name);
-        if v <= -2 { return check_fcall(g, a, src, e, v, name, args, trailing); }
-    }
     if f0 < 0 {
+        // `x.print(...)` is `print(x, ...)` (§7.1): a builtin by method syntax.
+        if recv >= 0 && builtin(text) != 0 { return builtin_method(g, a, src, e, recv, name, args, tyargs, trailing, want); }
+        if recv >= 0 && !known_builtin(text) && unknown_member(g, a, src, e, recv, name) { return g.t_unit; }
         if known_builtin(text) || recv >= 0 {
             var m: u8[>..] = [];
             format(m, f"this builtin or method: {text}");
@@ -167,12 +185,12 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
     var f = f0;
     if g.fns[f].generic {
         // An instance, by type arguments written or inferred (§7.7).
-        if has_defaults(a, g.fns[f]) { unsupported(g, pos, "default arguments"); return g.t_unit; }
         let k = infer_call(g, a, src, e, f, tyargs, recv, args, trailing);
         if k == -2 { arity(g, a, e, args.n + (if recv >= 0 { 1 } else { 0 }), g.fns[f].n); return g.t_unit; }
         if k < 0 { return g.t_unit; }
         f = k;
     }
+    if g.fns[f].ret < 0 && g.fns[f].blk < 0 && !infer_result(g, a, src, e, f) { return g.t_unit; }
     let fi = g.fns[f];
     let extra = if recv >= 0 { 1 } else { 0 };
     let nargs = args.n - g.fextra;   // the rest bind function values
@@ -190,7 +208,7 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
                 error(g, pos, m);
                 return g.t_unit;
             }
-            expect(g, a, src, d, g.pinfo[fi.first + i].ty);
+            default_arg(g, a, src, f, i, d);
             g.dstack.resize(dmark);
             given++;
         }
@@ -201,45 +219,19 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
     // Each argument bound to a reference or view stays live through the
     // later ones (§5.1 rule 1).
     let lmark = g.liveops.len;
-    if recv >= 0 { g.receiver = true; check_arg(g, a, src, recv, g.pinfo[fi.first].ty); g.receiver = false; live_operand(g, a, recv, g.pinfo[fi.first].ty); }
+    if recv >= 0 { g.receiver = true; check_arg(g, a, src, recv, disp_param(g, e, f, 0, g.nty[recv])); g.receiver = false; live_operand(g, a, recv, g.pinfo[fi.first].ty); }
     for i in 0..nargs {
-        check_arg(g, a, src, hast::at(a, args, i), g.pinfo[fi.first + extra + i].ty);
+        // (A dispatched argument is checked as the ADT, §8.2.)
+        check_arg(g, a, src, hast::at(a, args, i), disp_param(g, e, f, extra + i, g.nty[hast::at(a, args, i)]));
         live_operand(g, a, hast::at(a, args, i), g.pinfo[fi.first + extra + i].ty);
     }
     g.liveops.resize(lmark);
     g.arg_from = from;
-    excl_conflicts(g, a, src, args, nargs, recv);
+    excl_conflicts(g, a, src, args, nargs, recv, fi);
     note_ref_call(g, a, e, f, recv, args, nargs);
-    note_constness(g, a, f, recv, args, nargs);
-    // A call lending an argument excl may shrink it: an excl use there,
-    // whatever the callee's body does (§5.1).
-    for i in 0..nargs {
-        let x = hast::at(a, args, i);
-        let pt = g.types[g.pinfo[fi.first + extra + i].ty];
-        // A holder lent excl may shrink what its excl reference fields
-        // reach: each of its roots (§5.1, §9.6).
-        if pt.k == TK.Ref && pt.b == 3 && !is_arr(g, pt.a) && excl_fields(g, pt.a) && !failed(g) {
-            var px = x;
-            match a.nodes[x].e { Excl y => { px = y.expr; }, _ => {} }
-            let hr = place_root(a, px);
-            let hk = if hr >= 0 { scope_of(g, hr) } else { -1 };
-            if hk >= 0 && !g.scopes[hk].is_ref {
-                let h = g.scopes[hk];
-                shrink_call_at(g, a, e, x, Root { depth: h.rdepth, name: h.rname }, fi.name, h.name);
-                shrink_call_at(g, a, e, x, Root { depth: h.rdepth2, name: h.rname2 }, fi.name, h.name);
-            }
-        }
-        if pt.k == TK.Ref && pt.b == 3 && is_arr(g, pt.a) && !failed(g) {
-            var px = x;
-            match a.nodes[x].e { Excl y => { px = y.expr; }, _ => {} }
-            note_shrink(g, a, e, px, M_CALL);
-            if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
-                g.shrinks[g.shrinks.len - 1].callee = fi.name;
-                g.shrinks[g.shrinks.len - 1].alo = a.nodes[x].pos;
-                g.shrinks[g.shrinks.len - 1].ahi = a.nodes[x].end;
-            }
-        }
-    }
+    if self_rel(g, fi.ret) { note_rel_call(g, e, f); }
+    note_constness(g, a, src, f, recv, args, nargs);
+    note_call_shrinks(g, a, e, fi, args, nargs, extra);
     if !failed(g) && g.fextra == 0 { apply_summary(g, a, src, f, recv, args); }
     // An argument viewing a grow-shrink array: what f does with that
     // parameter is judged once every body is checked (§5.2).
@@ -257,6 +249,8 @@ fn check_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, ar
         g.nfirst[e] = true;
         return set(g, e, g.flds[g.structs[g.types[fi.ret].a].first].ty);
     }
+    // A call of a function that cannot resume is a value of no type (§7.3).
+    if recv < 0 && no_resume(g, a, src, f) { return set(g, e, g.t_never); }
     return set(g, e, fi.ret);
 }
 
@@ -294,31 +288,14 @@ fn want_ref(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, rt: i64) {
     g.nwant[e] = true;
 }
 
-fn is_excl(a: hast::Ast&, e: i64) -> bool { match a.nodes[e].e { Excl _ => { return true; }, _ => {} } return false; }
-
-// An excl lend of a call's argument while another argument reaches the
-// same storage (§9.6).
-fn excl_conflicts(g: Prog&, a: hast::Ast&, src: const u8[:], args: hast::List, n: i64, recv: i64) {
-    for i in 0..n {
-        let x = hast::at(a, args, i);
-        if failed(g) || !is_excl(a, x) { continue; }
-        let o = owner(g, a, x);
-        if o.name < 0 { continue; }
-        for j in -1..n {
-            let y = if j < 0 { recv } else { hast::at(a, args, j) };
-            if y < 0 || j == i { continue; }
-            var hit = false;
-            if is_place(g, a, y) { let p = owner(g, a, y); hit = p.name == o.name && p.depth == o.depth; }
-            if !hit && holds_view(g, g.nty[y]) { let r = root(g, a, y); hit = r.name == o.name && r.depth == o.depth; }
-            if hit {
-                var m: u8[>..] = [];
-                format(m, f"cannot lend {name_text(a, src, o.name)} exclusively: it is also lent to another argument");
-                error(g, a.nodes[x].pos, m);
-                return;
-            }
-        }
-    }
+// Whether e is a call returning an excl reference.
+fn excl_result(g: Prog&, e: i64) -> bool {
+    if !g.nref[e] || g.nres[e] != R_FN || g.naux[e] < 0 { return false; }
+    let rt = g.fns[g.naux[e]].ret;
+    return rt >= 0 && g.types[rt].k == TK.Ref && g.types[rt].b == 3;
 }
+
+fn is_excl(a: hast::Ast&, e: i64) -> bool { match a.nodes[e].e { Excl _ => { return true; }, _ => {} } return false; }
 
 // Every field default, checked where its struct or variant is declared
 // (§3.2, §7.1): a mistyped or circular one is an error whether or not a
@@ -362,9 +339,12 @@ fn check_arg(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, pt: i64) {
     // An excl lend is written where it is made, to an excl destination
     // only (§9.6).
     let lent = is_excl(a, arg);
-    if lent && !(u.k == TK.Ref && u.b == 3) && !failed(g) { error(g, a.nodes[arg].pos, "an excl lend to a destination that is not excl"); return; }
-    if !lent && !g.receiver && u.k == TK.Ref && u.b == 3 && !failed(g) && g.types[settle(g, check(g, a, src, arg, u.a))].k != TK.Ref {
-        error(g, a.nodes[arg].pos, "an excl parameter is lent with excl: write excl before the argument");
+    if lent && !(u.k == TK.Ref && u.b == 3) && !failed(g) { excl_lend_error(g, a, src, arg); return; }
+    // (an excl reference a call returns is passed on as it is, §9.6)
+    if !lent && !g.receiver && u.k == TK.Ref && u.b == 3 && !failed(g) && g.types[settle(g, check(g, a, src, arg, u.a))].k != TK.Ref && !excl_result(g, arg) {
+        var m: u8[>..] = [];
+        format(m, f"lending {src[a.nodes[arg].pos..a.nodes[arg].end]} to an excl parameter needs excl");
+        error(g, a.nodes[arg].pos, m);
         return;
     }
     if u.k == TK.Opt {
@@ -373,13 +353,21 @@ fn check_arg(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, pt: i64) {
         if !failed(g) && !widens(g, it, pt) && !(settle(g, it) == u.a && is_place(g, a, arg)) { mismatch(g, a, src, a.nodes[arg].pos, pt, it); }
         return;
     }
-    if u.k != TK.Ref { expect(g, a, src, arg, pt); no_implicit_copy(g, a, src, arg, pt); consume(g, a, src, arg); return; }
+    if u.k != TK.Ref { if !slice_arg(g, a, src, arg, pt) { expect(g, a, src, arg, pt); } no_implicit_copy(g, a, src, arg, pt); consume(g, a, src, arg); return; }
     let t = check(g, a, src, arg, u.a);
+    // Only a holder of the excl right can lend it (§9.6).
+    if lent && receiver_right(g, a, strip_excl(a, arg)) < 3 && !failed(g) {
+        let x = a.nodes[strip_excl(a, arg)];
+        var m: u8[>..] = [];
+        format(m, f"lending {src[x.pos..x.end]} exclusively needs the excl right");
+        error(g, a.nodes[arg].pos, m);
+        return;
+    }
     if g.types[t].k == TK.Ref {
         if g.types[t].a != u.a && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, pt, t); }
         return;
     }
-    if !widens(g, t, u.a) && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, u.a, t); return; }
+    if (!widens(g, t, u.a) || is_varint(g, t) != is_varint(g, u.a)) && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, u.a, t); return; }
     if !is_place(g, a, arg) && u.b == 0 && !failed(g) { error(g, a.nodes[arg].pos, "a mutable reference argument must name storage"); }
 }
 
@@ -399,7 +387,7 @@ fn check_builtin(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, b: i64, args
     }
     if b == B_PRINT {
         if !g.has_os { error(g, a.nodes[e].pos, "unknown function: print"); return g.t_unit; }
-        for i in 0..args.n { let x = hast::at(a, args, i); printable(g, a, x, check(g, a, src, x, -1)); }
+        for i in 0..args.n { let x = hast::at(a, args, i); printable(g, a, src, x, check(g, a, src, x, -1)); }
         return set(g, e, g.t_unit);
     }
     if b == B_FORMAT {
@@ -408,11 +396,12 @@ fn check_builtin(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, b: i64, args
         var ot = settle(g, check(g, a, src, out, -1));
         if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
         let u = g.types[ot];
-        if !(u.k == TK.Arr && u.a == g.t_u8 && (u.b == A_GROW || u.b == A_GROWSHRINK)) && !failed(g) { error(g, a.nodes[out].pos, "format appends to a u8[>..]"); return g.t_unit; }
+        if !(u.k == TK.Arr && u.a == g.t_u8 && (u.b == A_GROW || u.b == A_GROWSHRINK || u.b == A_LIMITED)) && !failed(g) { error(g, a.nodes[out].pos, "format appends to a u8[>..]"); return g.t_unit; }
         let x = hast::at(a, args, 1);
-        printable(g, a, x, check(g, a, src, x, -1));
+        printable(g, a, src, x, check(g, a, src, x, -1));
         return set(g, e, g.t_unit);
     }
+    if b == B_TRIM { if !arity(g, a, e, args.n, 0) { return g.t_unit; } return set(g, e, g.t_bool); }
     if !arity(g, a, e, args.n, 1) { return g.t_unit; }
     let x = hast::at(a, args, 0);
     if b == B_EXIT { expect(g, a, src, x, g.t_i64); return set(g, e, g.t_never); }
@@ -441,32 +430,6 @@ fn check_bytes_of(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, x: i64) -> 
     if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice && !failed(g) { error(g, a.nodes[x].pos, "bytes_of takes an array or a slice"); return g.t_unit; }
     if !is_num(g, u.a) && u.a != g.t_bool { unsupported(g, a.nodes[e].pos, "bytes_of over elements that are not scalars"); return g.t_unit; }
     return set(g, e, g.t_bytes);
-}
-
-// Whether a value of type t holds an excl reference to an array (a field).
-fn excl_fields(g: Prog&, t: i64) -> bool {
-    let u = g.types[t];
-    if u.k != TK.Struct { return false; }
-    let s = g.structs[u.a];
-    for i in 0..s.n {
-        let f = g.types[g.flds[s.first + i].ty];
-        if f.k == TK.Ref && f.b == 3 && is_arr(g, f.a) { return true; }
-    }
-    return false;
-}
-
-// A call shrink at e of the storage rooted at o, lent by argument x.
-// The holder lent (named lender) is the shrink's way in, no holder of it.
-fn shrink_call_at(g: Prog&, a: hast::Ast&, e: i64, x: i64, o: Root, callee: i64, lender: i64) {
-    if o.name < 0 { return; }
-    note_shrink_at(g, e, o, M_CALL);
-    if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
-        let sh = g.shrinks[g.shrinks.len - 1];
-        for c in 0..sh.n { if g.held[sh.first + 2 * c + 1] == lender { g.held[sh.first + 2 * c] = -1000000; } }
-        g.shrinks[g.shrinks.len - 1].callee = callee;
-        g.shrinks[g.shrinks.len - 1].alo = a.nodes[x].pos;
-        g.shrinks[g.shrinks.len - 1].ahi = a.nodes[x].end;
-    }
 }
 
 // The expression a block's value is (itself for any other node).
@@ -498,7 +461,7 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
     let scope_mark = g.scopes.len;
     let shrink_mark = g.shrinks.len;
     let held_mark = g.held.len;
-    let hst_mark = g.hst.len;
+    let hst_mark = g.hwhy.len;
     g.cur = f;
     g.ret = fi.ret;
     g.frame = 0;
@@ -512,7 +475,7 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
             if d < 0 || g.nty[d] >= 0 { continue; }
             let dmark = g.dstack.len;
             if !enter_default(g, d) { continue; }
-            expect(g, a, src, d, g.pinfo[fi.first + i].ty);
+            default_arg(g, a, src, f, i, d);
             g.dstack.resize(dmark);
             if failed(g) { return; }
         }
@@ -522,7 +485,7 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
     // Parameters are the body's (depth 1); what reference and slice
     // parameters point into is the caller's (root depth 0, §9.2).
     g.depth = 1;
-    g.loops = 0;
+    g.loops = 0; g.in_defer = 0;
     for i in 0..fi.n {
         let p = g.pinfo[fi.first + i];
         let u = g.types[p.ty];
@@ -582,18 +545,11 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
         if t != g.t_never { no_rel_copy(g, a, src, tail_of(a, fd.body), settle(g, t)); rel_return(g, a, src, tail_of(a, fd.body), settle(g, t)); }
         consume(g, a, src, fd.body);
         // A block's result is its body's value.
-        if fi.ret < 0 { g.fns[f].ret = if t == g.t_never { g.t_unit } else { settle(g, t) }; }
+        if fi.ret < 0 { tail_result(g, a, src, f, fd, t); }
         if fi.ret >= 0 && !failed(g) && t != g.t_never && !widens(g, t, fi.ret) && !widens(g, settle(g, t), fi.ret) {
-            // A body ending in a call may never complete (a function that
-            // only exits); honki does not infer that yet.
-            if t == g.t_unit && fi.ret != g.t_unit {
-                if ends_in_call(a, fd.body) { unsupported(g, a.nodes[fd.body].pos, "a callee that may never return"); }
-                else {
-                    var m: u8[>..] = [];
-                    format(m, f"function {name_text(a, src, fd.name.tok)} can fall off the end without returning value(s)");
-                    error(g, a.toks[fd.name.tok].pos, m);
-                }
-            }
+            // (A call that cannot resume is of type never, §7.3: one that
+            // can leaves the function without its result.)
+            if t == g.t_unit && fi.ret != g.t_unit { no_result(g, a, src, fd); }
             else { mismatch(g, a, src, a.nodes[fd.body].pos, fi.ret, t); }
         }
         }
@@ -611,7 +567,7 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
     if fd.body >= 0 && !failed(g) { move_pass(g, a, src, fi, fd.body); }
     g.shrinks.resize(shrink_mark);
     g.held.resize(held_mark);
-    g.hst.resize(hst_mark);
+    g.hwhy.resize(hst_mark);
     g.fns[f].frame = g.frame;
     g.fns[f].fbytes = g.fbytes + temp_bytes(g, a, f, nodes_at, a.nodes.len);
     g.scopes.resize(scope_mark);
@@ -657,20 +613,6 @@ fn temp_of(g: Prog&, a: hast::Ast&, k: i64) -> i64 {
     return 0;
 }
 
-fn ends_in_call(a: hast::Ast&, body: i64) -> bool {
-    match a.nodes[body].e {
-        Block b => {
-            if b.stmts.n == 0 { return false; }
-            match a.nodes[hast::at(a, b.stmts, b.stmts.n - 1)].e {
-                Call _ => { return true; },
-                _ => { return false; },
-            }
-        },
-        _ => {},
-    }
-    return false;
-}
-
 // Invariants and measures come first in a loop body (language §6.4).
 fn check_contract_places(g: Prog&, a: hast::Ast&) {
     for e in 0..a.nodes.len {
@@ -711,7 +653,7 @@ fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     for i in 0..a.decls.len { g.md_slot.push(-1); }
     for i in 0..a.arms.len { g.arm_v.push(-1); }
     for i in 0..a.patitems.len { g.pat_v.push(-1); g.pat_hi.push(-1); }
-    for i in 0..a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nfirst.push(false); g.nconv.push(-1); }
+    for i in 0..a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nborrow.push(false); g.nfirst.push(false); g.nconv.push(-1); }
     g.n0 = a.nodes.len;
     init_names(g, a, src);
     mark_nested(g, a);
@@ -722,29 +664,39 @@ fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     if !failed(g) { check_checkfree(g, a, src); }
     if !failed(g) { collect_formats(g, a, src); }
     if !failed(g) { check_field_defaults(g, a, src); }
-    if !failed(g) { check_globals(g, a, src); }
-    if !failed(g) { check_contract_places(g, a); }
+    if !failed(g) { check_globals(g, a, src); } if !failed(g) { check_contract_places(g, a); }
     // Instances join the list as calls make them.
     var f = 0;
     while f < g.fns.len {
         if failed(g) { return false; }
-        if g.fns[f].generic || g.fns[f].blk >= 0 || g.fns[f].ext >= 0 { f++; continue; }   // a block is checked where it is called; an extern has no body
+        if g.fns[f].generic || g.fns[f].blk >= 0 || g.fns[f].ext >= 0 || g.fns[f].infer == INFER_DONE { f++; continue; }   // a block is checked where it is called; an extern has no body
         if g.fns[f].tmpl >= 0 {
             let lo, hi = push_env(g, a, fn_generics(a, g.fns[g.fns[f].tmpl].decl), g.fns[f].targs);
-            check_fn(g, a, src, f);
+            check_inferring(g, a, src, f);
             pop_env(g, lo, hi);
-        } else { check_fn(g, a, src, f); }
+        } else { check_inferring(g, a, src, f); }
         f++;
     }
-    for h in 0..g.hans.len {
-        if failed(g) { return false; }
-        check_handler(g, a, src, h);
-    }
+    if !failed(g) { check_handlers(g, a, src); }
+    if !failed(g) { check_call_graph(g, a, src); }
     // (After the bodies, so that `self` of such a type is reported where
     // it is written.)
     if !failed(g) { rel_pointees_fixed(g, a, src); if !failed(g) { judge_constness(g, a, src); } }
     if !failed(g) { judge_checkfree(g, a, src); }
-    if !failed(g) { index_requirements(g, a, src); }
-    if !failed(g) { gs_stores(g, a, src); }
+    if !failed(g) { rel_results(g, a); }
+    if !failed(g) { index_requirements(g, a, src); } if !failed(g) { gs_stores(g, a, src); }
     return !failed(g);
+}
+
+// A builtin called by method syntax: rewritten as its plain call with the
+// receiver first (§7.1), then checked.
+fn builtin_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, name: i64, args: hast::List, tyargs: hast::List, trailing: i64, want: i64) -> i64 {
+    let first = a.kids.len;
+    a.kids.push(recv);
+    for i in 0..args.n { a.kids.push(hast::at(a, args, i)); }
+    let nargs = hast::List { first: first, n: args.n + 1 };
+    let callee = hast::node(a, hast::Expr.Ident { name: hast::QName { tok: name, parts: 1, global: false } }, a.toks[name].pos, a.toks[name].pos);
+    grow_facts(g, a);
+    a.nodes[e].e = hast::Expr.Call { callee: callee, tyargs: tyargs, args: nargs, trailing: trailing };
+    return check_call(g, a, src, e, callee, nargs, tyargs, trailing, want);
 }

@@ -1,0 +1,118 @@
+// The static extent check of `return ... from f` (language §7.9): every
+// call path from `program main` that reaches such a return passes through
+// an invocation of f. The call graph is walked from main in call order;
+// where a function is first reached, each of its returns must find its
+// target active, and afterwards each call reaching it again must, for
+// every target the function (or what it calls) needs and does not
+// provide itself.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .generic;
+import .cycles;
+import .nrvo;
+import .nestorder;
+import .expr;
+
+root struct Ext {
+    state: i64[>..] = [],    // per function: 0 not reached, 1 being walked, 2 walked
+    active: i64[>..<] = [],  // the functions on the path walked
+    req: i64[>..] = [],      // pairs: a function, a target it needs active
+}
+
+// Whether f (or its template) is a function of target t's.
+fn is_target(g: Prog&, f: i64, t: i64) -> bool { return f == t || g.fns[f].tmpl == t; }
+
+fn active_target(g: Prog&, x: Ext&, t: i64) -> bool {
+    for i in 0..x.active.len { if is_target(g, x.active[i], t) { return true; } }
+    return false;
+}
+
+fn needs(x: Ext&, f: i64, t: i64) -> bool {
+    var i = 0;
+    while i < x.req.len { if x.req[i] == f && x.req[i + 1] == t { return true; } i += 2; }
+    return false;
+}
+
+fn need(g: Prog&, x: Ext&, f: i64, t: i64) { if !is_target(g, f, t) && !needs(x, f, t) { x.req.push(f); x.req.push(t); } }
+
+// Walks e, in function f's body, in order.
+fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext&, c: Cyc&) {
+    if e < 0 || failed(g) { return; }
+    match a.nodes[e].e {
+        FunVal _ => { return; },
+        DeclStmt _ => { return; },
+        Return r => {
+            if r.from.tok >= 0 && g.nx[e] >= 0 {
+                let t = g.nx[e];
+                if !is_target(g, f, t) && !active_target(g, x, t) {
+                    var m: u8[>..] = [];
+                    format(m, f"return from {name_text(a, src, r.from.tok)}: no enclosing call of {name_text(a, src, r.from.tok)} on this compile-time call path");
+                    error(g, a.nodes[e].pos, m);
+                    return;
+                }
+                need(g, x, f, t);
+            }
+        },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    for i in 0..n { extent_walk(g, a, src, f, c.kid[mark + i], x, c); }
+    c.kid.resize(mark);
+    let h = callee_of(g, a, e);
+    if h < 0 || failed(g) { return; }
+    if x.state[h] == 0 { extent_fn(g, a, src, h, x, c); }
+    if failed(g) { return; }
+    // What h needs that is not active here.
+    var i = 0;
+    while i < x.req.len {
+        if x.req[i] == h {
+            let t = x.req[i + 1];
+            if !is_target(g, f, t) && !active_target(g, x, t) {
+                var m: u8[>..] = [];
+                format(m, f"call to {cyc_name(g, a, src, h)} requires an enclosing call of {cyc_name(g, a, src, t)}");
+                error(g, a.nodes[e].pos, m);
+                return;
+            }
+            need(g, x, f, t);
+        }
+        i += 2;
+    }
+}
+
+fn extent_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, x: Ext&, c: Cyc&) {
+    x.state[f] = 1;
+    let mark = x.active.len;
+    x.active.push(f);
+    extent_walk(g, a, src, f, fn_body(g, a, f), x, c);
+    x.active.resize(mark);
+    x.state[f] = 2;
+}
+
+fn check_extents(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var x = Ext {};
+    var c = Cyc {};
+    for f in 0..g.fns.len { x.state.push(0); }
+    for f in 0..g.fns.len {
+        if g.fns[f].kind == hast::FnKind.Program && !g.fns[f].generic { extent_fn(g, a, src, f, x, c); }
+    }
+}
+
+// The checks on the call graph, once every body is checked: recursive
+// cycles (§7.8), named results' defers (§7.3) and return extents (§7.9).
+fn check_call_graph(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    check_cycles(g, a, src);
+    if !failed(g) { check_named_defers(g, a, src); }
+    if !failed(g) { check_extents(g, a, src); }
+    if !failed(g) { check_nested_order(g, a, src); }
+}
+
+// `return ... from f` where f names no function (§7.9).
+fn unknown_target(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tok: i64) {
+    var m: u8[>..] = [];
+    format(m, f"return from {name_text(a, src, tok)}: unknown function");
+    if declared_anywhere(a, src, tok) { unsupported(g, pos, m); } else { error(g, pos, m); }
+}

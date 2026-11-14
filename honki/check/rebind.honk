@@ -6,6 +6,7 @@ namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .shrinks;
 import .rootstruct;
 import .decls;
 import .expr;
@@ -17,6 +18,12 @@ import .tuples;
 import .linear;
 import .floats;
 import .relref;
+import .elementwise;
+import .nonneg;
+import .constness;
+import .array;
+import .lend;
+import .roslot;
 
 // `r .= x` (§3.8): the reference binding r now names x's storage (or
 // what the reference x names).
@@ -44,10 +51,10 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
         Ident _ => { if g.nref[l] || ok >= 0 { k = scope_of(g, l); } },
         _ => { if g.nref[l] { unsupported(g, a.nodes[e].pos, "rebinding a reference field or element"); return; } },
     }
-    if k < 0 { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
+    if k < 0 { var m: u8[>..] = []; m.append(".= rebinds references; the target has type "); type_name(g, a, src, settle(g, lt), m); error(g, a.nodes[l].pos, m); return; }
     if !g.scopes[k].mutable {
         var m: u8[>..] = [];
-        format(m, f"cannot rebind {name_text(a, src, g.scopes[k].name)}: a let reference binding is not rebound");
+        format(m, f"cannot rebind let {name_text(a, src, g.scopes[k].name)}");
         error(g, a.nodes[e].pos, m);
         return;
     }
@@ -69,19 +76,30 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
     if ok >= 0 && g.types[rt0].k != TK.Opt { narrow(g, ok); }
     // A writable binding cannot come to name read-only storage (§9.5).
     if !g.scopes[k].ro && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
-        error(g, a.nodes[r].pos, "a writable reference binding cannot name read-only storage");
+        var m: u8[>..] = [];
+        m.append("storing a read-only reference of type ");
+        type_name(g, a, src, mk(g, TK.Ref, lt2, 1), m);
+        m.append(" in a slot of type ");
+        let sk = g.scopes[k];
+        type_name(g, a, src, if g.types[sk.ty].k == TK.Opt { sk.ty } else { mk(g, TK.Ref, sk.ty, 0) }, m);
+        error(g, a.nodes[r].pos, m);
         return;
     }
+    if !is_refv && !g.scopes[k].ro { note_wref(g, a, src, r, a.nodes[r].pos); }
     let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
     if rr.depth > g.scopes[k].depth {
         var m: u8[>..] = [];
-        format(m, f"rebinding {name_text(a, src, g.scopes[k].name)} to {root_name(a, src, rr)}, which does not outlive it");
+        format(m, f"storing a reference rooted at {stored_name(a, src, rr)}, which does not outlive the destination");
         error(g, a.nodes[r].pos, m);
         return;
     }
     g.scopes[k].rdepth = rr.depth;
     g.scopes[k].rname = rr.name;
     g.scopes[k].rname2 = -2;   // it names only that now
+    // Once it may name a T& parameter, a write through it is one through
+    // the parameter (§9.5).
+    let cp = spec_param(g, a, g.cur, spec_root(g, a, r));
+    if cp >= 0 { g.scopes[k].cparam = cp; }
 }
 
 // The declared type of the field Dot e reads on obj.
@@ -100,8 +118,8 @@ fn field_slot(g: Prog&, obj: i64, e: i64) -> i64 {
 // element or free variable, in container `obj` (-1 for none).
 fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i64, obj: i64) {
     let u = g.types[st];
-    if u.k != TK.Ref && u.k != TK.Opt { error(g, a.nodes[l].pos, ".= rebinds a reference binding, and this is not one"); return; }
-    if obj >= 0 { writable(g, a, src, obj, false); if failed(g) { return; } }
+    if u.k != TK.Ref && u.k != TK.Opt { var m: u8[>..] = []; m.append(".= rebinds references; the target has type "); type_name(g, a, src, st, m); error(g, a.nodes[l].pos, m); return; }
+    if obj >= 0 { writable(g, a, src, obj, W_STEP); if failed(g) { return; } }
     if is_null(a, r) {
         if u.k != TK.Opt { error(g, a.nodes[r].pos, "only an optional reference is set to null"); return; }
         check(g, a, src, r, st);
@@ -120,7 +138,7 @@ fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i6
         return;
     }
     // A relative one points within its own location's root (§3.9).
-    if is_rel(g, st) && obj >= 0 { let o = owner(g, a, obj); rel_root(g, a, src, r, o.name, o.depth); return; }
+    if is_rel(g, st) && obj >= 0 { if g.types[st].d == 0 { let o = owner(g, a, obj); rel_root(g, a, src, r, o.name, o.depth); } else { into_pool(g, a, src, r, g.types[st].d); } return; }
     // What it names outlives the storage holding it (§9.1).
     if obj >= 0 {
         let rr = if is_refv { root(g, a, r) } else { owner(g, a, r) };
@@ -168,19 +186,39 @@ fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Ki
         op = htok::Kind.Assign;
     }
     let t = check(g, a, src, l, -1);
+    let lmark = g.liveops.len;
+    check_assign_value(g, a, src, e, op, l, r, t);
+    g.liveops.resize(lmark);
+}
+
+fn check_assign_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, l: i64, r: i64, t: i64) {
     // Assigning a resizable array whole frees its elements: a shrink (§5.1).
-    // Only a variable viewing its elements is held against it here: a
-    // holder's views may name the array whole or a sibling field.
-    if op == htok::Kind.Assign && is_arr(g, settle(g, t)) && (g.types[settle(g, t)].b == A_GROW || g.types[settle(g, t)].b == A_GROWSHRINK) && !failed(g) {
+    // A holder is held against it when it may view such elements: one
+    // holding only whole-array references, or views of other types, holds
+    // a borrow of the array or of a sibling, not its elements.
+    if op == htok::Kind.Assign && owns_resizable(g, settle(g, t)) && !failed(g) {
         note_shrink(g, a, e, l, M_ASSIGN);
         if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
+            // The value assigned runs after the shrink (§5.1).
+            g.shrinks[g.shrinks.len - 1].alo = a.nodes[r].pos;
+            g.shrinks[g.shrinks.len - 1].ahi = a.nodes[r].end;
             let sh = g.shrinks[g.shrinks.len - 1];
             for c in 0..sh.n {
                 var k = g.scopes.len - 1;
                 while k >= 0 && g.scopes[k].name != g.held[sh.first + 2 * c + 1] { k--; }
-                if k >= 0 && !g.scopes[k].is_ref && g.types[g.scopes[k].ty].k != TK.Slice { g.held[sh.first + 2 * c] = -1000000; }
+                let ht = if k >= 0 && g.scopes[k].is_ref { mk(g, TK.Ref, g.scopes[k].ty, 0) } else if k >= 0 { g.scopes[k].ty } else { -1 };
+                if k >= 0 && !views_owned(g, ht, settle(g, t)) { g.held[sh.first + 2 * c] = -1000000; }
             }
         }
+    }
+    live_dest(g, a, l);
+    // A whole assignment freeing a resizable array is a shrink: it needs
+    // the excl right (§5.1, §9.6).
+    if op == htok::Kind.Assign && owns_resizable(g, settle(g, t)) && receiver_right(g, a, l) < 3 && !failed(g) {
+        var m: u8[>..] = [];
+        format(m, f"shrinking {src[a.nodes[l].pos..a.nodes[l].end]} needs the excl right");
+        error(g, a.nodes[e].pos, m);
+        return;
     }
     if op == htok::Kind.Assign && is_root(g, t) && !failed(g) { error(g, a.nodes[e].pos, "a root owner cannot be assigned as a whole; assign its fields instead"); return; }
     if op == htok::Kind.Assign && frozen(g, t) && !failed(g) {
@@ -191,17 +229,29 @@ fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Ki
         error(g, a.nodes[e].pos, m);
         return;
     }
-    if op == htok::Kind.Assign && reinit(g, a, l, t) { g.nmv[e] = true; } else { writable(g, a, src, l, op == htok::Kind.Assign); }
+    if op == htok::Kind.Assign && reinit(g, a, l, t) { g.nmv[e] = true; } else { writable(g, a, src, l, if op == htok::Kind.Assign { W_SET } else { W_COMPOUND }); }
     if op == htok::Kind.Assign {
+        // (a call's result assigned is built in l, unless it changes
+        // representation there, §3.9)
+        let rdn = g.rd_node; let rdd = g.rd_depth; let rdm = g.rd_name;
+        let lo = owner(g, a, l);
+        g.rd_node = r; g.rd_depth = lo.depth; g.rd_name = lo.name;
         expect(g, a, src, r, t);
+        if g.nty[r] >= 0 && settle(g, g.nty[r]) != settle(g, t) { relabel_rel_call(g, r); }
+        g.rd_node = rdn; g.rd_depth = rdd; g.rd_name = rdm;
+        ro_store(g, a, src, r, t);
         no_implicit_copy(g, a, src, r, t);
         consume(g, a, src, r);
         check_store_root(g, a, src, owner(g, a, l), r);
         // Into a field or element, not a variable (§5.2).
-        match a.nodes[l].e { Ident _ => {}, _ => { no_gs_store(g, a, src, r, t, a.nodes[r].pos); } }
+        // (or through a reference variable, into what it names)
+        var into_var = true;
+        match a.nodes[l].e { Ident _ => { let k = scope_of(g, l); into_var = k < 0 || !g.scopes[k].is_ref; }, _ => { into_var = false; } }
+        if !into_var { no_gs_store(g, a, src, r, t, a.nodes[r].pos); }
         if holds_view(g, t) { reroot(g, a, l, r); }
         return;
     }
+    if aggregate(g, t) { check_compound_agg(g, a, src, e, op, r, t); return; }
     if op == htok::Kind.ShlEq || op == htok::Kind.ShrEq { check(g, a, src, r, -1); }
     else { expect(g, a, src, r, t); }
     let fl = is_float(g, t) && (op == htok::Kind.PlusEq || op == htok::Kind.MinusEq || op == htok::Kind.MulEq || op == htok::Kind.DivEq || op == htok::Kind.ModEq);

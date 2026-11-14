@@ -13,11 +13,15 @@ import .decls;
 import .expr;
 import .clone;
 import .generic;
+import .globals;
+import .floats;
+import .constfor_arms;
 
 let CB_TYPE: i64 = 1;
 let CB_CONST: i64 = 2;    // x: the constant's expression
 let CB_NAME: i64 = 3;     // x: the name's token
-let CB_FIELD: i64 = 4;    // x: the struct type, y: the field's index
+let CB_FIELD: i64 = 4;    // x: the struct or variant type, y: the field's index
+let CB_VARIANT: i64 = 5;  // x: the variant type
 
 // The innermost binding of the name token tok: its record's index in
 // cenv (records of 4: kind, name, x, y), or -1.
@@ -61,57 +65,20 @@ fn check_const_for(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: hast::E
     let pos = a.nodes[e].pos;
     if body < 0 { unsupported(g, pos, "a const for of arms or initializers"); return g.t_unit; }
     let first = g.cfx.len;
-    let b0 = hast::at(a, names, 0);
-    match source {
-        Types => {
-            for k in 0..args.n { expand(g, a, src, body, CB_TYPE, b0, resolve(g, a, src, hast::at(a, args, k)), -1, -1, -1); }
-        },
-        Constants => {
-            for k in 0..args.n {
-                let x = hast::at(a, args, k);
-                if !constant(g, a, src, x) { return g.t_unit; }
-                expand(g, a, src, body, CB_CONST, b0, x, -1, -1, -1);
-            }
-        },
-        Fields => {
-            let t = resolve(g, a, src, hast::at(a, args, 0));
-            if failed(g) { return g.t_unit; }
-            if g.types[t].k != TK.Struct { unsupported(g, pos, "fields<T> of a type that is not a struct"); return g.t_unit; }
-            let si = g.structs[g.types[t].a];
-            for i in 0..si.n { expand(g, a, src, body, CB_NAME, b0, g.flds[si.first + i].name, CB_FIELD, hast::at(a, names, 1), t * 65536 + i); }
-        },
-        Variants => { unsupported(g, pos, "a const for over variants in a statement"); return g.t_unit; },
+    let n = cf_count(g, a, src, e, source, args);
+    for i in 0..n {
+        if failed(g) { return g.t_unit; }
+        let sv = cf_bind(g, a, src, source, args, names, i);
+        let copy = clone_expr(a, body);
+        grow_facts(g, a);
+        check(g, a, src, copy, -1);
+        cf_unbind(g, sv);
+        g.cfx.push(copy);
     }
+    if failed(g) { return g.t_unit; }
     res(g, e, R_CONSTFOR, first);
     g.nx[e] = g.cfx.len - first;
     return g.t_unit;
-}
-
-// Checks one copy of body with binder b0 bound (kind k0, value x0), and a
-// second binder b1 (kind k1, value x1) if k1 >= 0.
-fn expand(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, k0: i64, b0: i64, x0: i64, k1: i64, b1: i64, x1: i64) {
-    if failed(g) { return; }
-    let mark = g.cenv_hi;
-    var lo = g.tenv_lo;
-    var hi = g.tenv_hi;
-    if k0 == CB_TYPE { let l, h = tenv_extend(g, b0, x0); lo = l; hi = h; }
-    bind_const(g, k0, b0, x0, 0);
-    if k1 == CB_FIELD { bind_const(g, k1, b1, x1 / 65536, x1 % 65536); }
-    let copy = clone_expr(a, body);
-    grow_facts(g, a);
-    // break and continue do not cross an expansion's boundary (§6.5).
-    let loops = g.loops;
-    let infx = g.in_cfx;
-    g.loops = 0;
-    g.in_cfx = true;
-    check(g, a, src, copy, -1);
-    g.loops = loops;
-    g.in_cfx = infx;
-    g.cenv_hi = mark;
-    g.tenv_lo = lo;
-    g.tenv_hi = hi;
-    if k0 == CB_TYPE { pop_env(g, lo, hi); }
-    g.cfx.push(copy);
 }
 
 // Whether a const for constant is one (§6.5: a scalar or string literal,
@@ -121,6 +88,9 @@ fn constant(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> bool {
     if ok { return true; }
     match a.nodes[x].e {
         Ident q => {
+            // A named constant (§3.1), of any type.
+            let gq = if q.name.parts == 1 && lookup(g, a, src, q.name.tok) < 0 { find_global(g, a, src, q.name.tok) } else { -1 };
+            if gq >= 0 && g.globals[gq].kind != G_ATOMIC && g.globals[gq].init >= 0 && named_const(g, a, src, g.globals[gq].init, 0) { return true; }
             if lookup(g, a, src, q.name.tok) >= 0 {
                 var m: u8[>..] = [];
                 format(m, f"const for source {name_text(a, src, q.name.tok)} names a local variable, not a constant");
@@ -134,6 +104,34 @@ fn constant(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> bool {
         _ => {},
     }
     if !failed(g) { error(g, a.nodes[x].pos, "const for source requires a scalar or string constant"); }
+    return false;
+}
+
+// Whether x, a global's initializer, makes it a named constant (§3.1): a
+// literal, negated or cast, an integer constant expression, another named
+// constant, or a struct, array or fill literal of such.
+fn named_const(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, depth: i64) -> bool {
+    if depth > 32 { return false; }
+    let ok, v = const_value(g, a, src, x);
+    if ok { return true; }
+    match a.nodes[x].e {
+        IntLit _ => { return true; }, FltLit _ => { return true; }, StrLit _ => { return true; }, BoolLit _ => { return true; },
+        Unary u => { return u.op == htok::Kind.Minus && named_const(g, a, src, u.expr, depth + 1); },
+        As c => { return named_const(g, a, src, c.expr, depth + 1); },
+        Ident q => {
+            let gq = if q.name.parts == 1 { find_global(g, a, src, q.name.tok) } else { -1 };
+            return gq >= 0 && g.globals[gq].kind != G_ATOMIC && g.globals[gq].init >= 0 && named_const(g, a, src, g.globals[gq].init, depth + 1);
+        },
+        StructLit l => {
+            for i in 0..l.inits.n { let fi = a.inits[hast::at(a, l.inits, i)]; if fi.val < 0 || !named_const(g, a, src, fi.val, depth + 1) { return false; } }
+            return true;
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n { if !named_const(g, a, src, hast::at(a, l.elems, i), depth + 1) { return false; } }
+            return l.fill < 0 || named_const(g, a, src, l.fill, depth + 1);
+        },
+        _ => {},
+    }
     return false;
 }
 
@@ -167,8 +165,13 @@ fn check_binder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, k: i64, want:
     let kind = g.cenv[k];
     let x = g.cenv[k + 2];
     if kind == CB_NAME { res(g, e, R_CNAME, x); return set(g, e, g.t_str); }
+    if kind == CB_VARIANT { return variant_value(g, a, src, e, k); }
     if kind == CB_CONST {
         match a.nodes[x].e {
+            Ident q => {
+                let gq = find_global(g, a, src, q.name.tok);
+                if gq >= 0 && !is_int(g, g.globals[gq].ty) { return global_at(g, a, src, e, gq, want); }
+            },
             StrLit _ => { res(g, e, R_CSTR, x); return set(g, e, g.t_str); },
             BoolLit b => { res(g, e, R_CONSTV, if b.v { 1 } else { 0 }); return set(g, e, g.t_bool); },
             _ => {},
@@ -204,8 +207,11 @@ fn check_accessor(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, k: i64, t: 
         error(g, a.nodes[e].pos, m);
         return g.t_unit;
     }
-    let f = g.flds[g.structs[g.types[t].a].first + g.cenv[k + 3]];
-    res(g, e, R_FIELD, f.offset);
+    let ou = g.types[owner];
+    let vfirst = if ou.k == TK.Variant { g.vars[g.enums[ou.a].first + ou.b].ffirst } else { g.structs[ou.a].first };
+    let f = g.flds[vfirst + g.cenv[k + 3]];
+    // A variant's payload follows its tag.
+    res(g, e, R_FIELD, if ou.k == TK.Variant { f.offset + 1 } else { f.offset });
     let ft = g.types[f.ty];
     if ft.k == TK.Ref { g.nref[e] = true; return set(g, e, ft.a); }
     return set(g, e, f.ty);

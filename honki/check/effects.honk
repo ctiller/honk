@@ -17,16 +17,19 @@ import .call;
 import .names;
 import .clone;
 import .generic;
+import .constfor;
+import .instances;
+import .capdecl;
+import .rows;
 
 // The prelude's capabilities, numbered before any declared one.
 let CAP_CHECK: i64 = 0;
 let CAP_ABORT: i64 = 1;
 
-// The platform capabilities (effects §3.5), which honki does not define
-// yet (slice 9).
+// The capabilities no `with` handles and honki does not define yet
+// (effects §3.5); honki's os declares the others (platform.honk).
 fn platform_cap(nm: const u8[:]) -> bool {
-    return nm == "Stdio" || nm == "Fs" || nm == "Env" || nm == "Process" || nm == "Clock" || nm == "Random"
-        || nm == "Os" || nm == "Foreign" || nm == "Thread" || nm == "Fuzz";
+    return nm == "Os" || nm == "Foreign" || nm == "Thread" || nm == "Fuzz";
 }
 
 fn find_cap(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> i64 {
@@ -36,7 +39,7 @@ fn find_cap(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> i64 {
     var best = -1;
     var br = 99;
     for i in 2..g.caps.len {
-        if same_name(a, src, g.caps[i].name, t) {
+        if g.caps[i].tmpl < 0 && same_name(a, src, g.caps[i].name, t) {
             let r = rank(g, a, src, g.caps[i].decl, t);
             if r >= 0 && r < br { best = i; br = r; }
         }
@@ -77,48 +80,67 @@ fn collect_effects(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for c in 1..9 { g.mems.push(MemInfo { decl: -1, name: -1, effect: true, pfirst: -1 - c, pn: 0, ret: g.t_never }); }
     g.caps.push(CapInfo { decl: -1, name: -1, first: g.mems.len, n: 1 });
     g.mems.push(MemInfo { decl: -1, name: -1, effect: true, pfirst: -1, pn: 0, ret: g.t_never });
-    for i in 0..a.decls.len {
-        let d = a.decls[i];
-        match d.d {
-            Capability c => {
-                if c.generics.n > 0 || c.name.parts != 1 { unsupported(g, d.pos, "a generic or qualified capability"); return; }
-                let first = g.mems.len;
-                for k in 0..c.members.n {
-                    let md = hast::at(a, c.members, k);
-                    match a.decls[md].d {
-                        Fn m => {
-                            if m.f.generics.n > 0 || m.f.rets.n > 1 { unsupported(g, a.decls[md].pos, "a generic member or several results"); return; }
-                            if m.f.body >= 0 { unsupported(g, a.decls[md].pos, "a capability member's default body (effects §3.6)"); return; }
-                            if m.f.has_verified { unsupported(g, a.decls[md].pos, "a verified capability member"); return; }
-                            let pf = g.pinfo.len;
-                            for j in 0..m.f.params.n {
-                                let p = a.params[hast::at(a, m.f.params, j)];
-                                g.pinfo.push(PInfo { name: p.name, ty: resolve(g, a, src, p.ty), offset: 0, pred: -1, pos: p.pos });
-                            }
-                            let ret = if m.f.rets.n == 1 { resolve(g, a, src, hast::at(a, m.f.rets, 0)) } else { g.t_unit };
-                            g.mems.push(MemInfo { decl: md, name: m.f.name.tok, effect: m.f.kind == hast::FnKind.Effect, pfirst: pf, pn: m.f.params.n, ret: ret });
-                        },
-                        _ => {},
-                    }
-                }
-                g.caps.push(CapInfo { decl: i, name: c.name.tok, first: first, n: g.mems.len - first });
-            },
-            CapGroup _ => { unsupported(g, d.pos, "a capability group"); return; },
-            _ => {},
-        }
-    }
+    for t in 0..a.toks.len { if hast::text(a, src, t) == "Self" { g.self_tok = t; break; } }
+    g.norig = a.nodes.len;
+    collect_caps(g, a, src);
+    if failed(g) { return; }
+    for c in 2..g.caps.len { if name_text(a, src, g.caps[c].name) == "Stdio" && decl_lib(g, a, a.decls[g.caps[c].decl].pos) { g.cap_stdio = c; } }
+    collect_handlers(g, a, src);
+}
+
+// The named handlers (§3.1), each with its own instance (§3.7).
+fn collect_handlers(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for i in 0..a.decls.len {
         let d = a.decls[i];
         match d.d {
             Handler h => {
-                if h.generics.n > 0 || h.tyargs.n > 0 { unsupported(g, d.pos, "a generic handler"); return; }
-                let c = find_cap(g, a, src, h.cap.tok);
-                if c < 0 { unknown(g, a, src, d.pos, "unknown capability: ", h.cap.tok); return; }
+                if h.generics.n > 0 { unsupported(g, d.pos, "a generic handler"); return; }
+                let c = cap_named(g, a, src, h.cap.tok, h.tyargs);
+                if c >= 0 && g.caps[c].generic { unsupported(g, d.pos, "a handler of a generic capability without its type arguments"); return; }
+                if failed(g) { return; }
+                if c < 0 {
+                    var msg: u8[>..] = [];
+                    format(msg, f"handler {name_text(a, src, h.name.tok)} is for {name_text(a, src, h.cap.tok)}, which names no capability");
+                    error(g, a.toks[h.cap.tok].pos, msg);
+                    return;
+                }
+                if !complete(g, a, src, c, h.members, h.name.tok, h.cap.tok) { return; }
                 g.hans.push(HanInfo { decl: i, name: h.name.tok, cap: c, frame: 0 });
+                let hi = g.hans.len - 1;
+                g.hans[hi].inst = new_inst(g, a, src, c, -1, -1, hi, false);
+                // Its parameters' types, `Self` naming its own instance.
+                g.hans[hi].pfirst = g.pinfo.len;
+                let lo, hi2 = tenv_extend(g, g.self_tok, g.insts[g.hans[hi].inst].ty);
+                for k in 0..h.params.n {
+                    let p = a.params[hast::at(a, h.params, k)];
+                    g.pinfo.push(PInfo { name: p.name, ty: resolve(g, a, src, p.ty), offset: 0, pred: -1, pos: p.pos });
+                }
+                pop_env(g, lo, hi2);
+                if failed(g) { return; }
             },
             _ => {},
         }
     }
+}
+
+// Whether handler members implement every member of capability c
+// (§3.1), reporting the first one missing at the handler's name (`name`,
+// -1 for an inline handler) or else at the capability's (`at`).
+fn complete(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, members: hast::List, name: i64, at: i64) -> bool {
+    let ci = g.caps[c];
+    for k in 0..ci.n {
+        var found = false;
+        for j in 0..members.n { if member_of(g, a, src, c, hast::at(a, members, j)) == ci.first + k { found = true; } }
+        if found { continue; }
+        let m = g.mems[ci.first + k];
+        let mn = if m.name >= 0 { name_text(a, src, m.name) } else { builtin_member(m.pfirst) };
+        var msg: u8[>..] = [];
+        if name >= 0 { format(msg, f"handler {name_text(a, src, name)} for {name_text(a, src, at)} does not implement {mn}"); }
+        else { format(msg, f"handler for {name_text(a, src, at)} does not implement {mn}"); }
+        error(g, a.toks[if name >= 0 { name } else { at }].pos, msg);
+        return false;
+    }
+    return true;
 }
 
 // Capability member m's ensures, for handler member md whose parameters
@@ -154,7 +176,6 @@ fn member_ensures(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64, ps
                 g.in_ensures = false;
                 g.mens.push(md);
                 g.mens.push(copy);
-                g.mens.push(c.pos);
                 g.mens.push(rslot);
             }
             g.scopes.resize(mark);
@@ -163,16 +184,31 @@ fn member_ensures(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64, ps
     }
 }
 
-// Checks one handler member's body against member m: its parameters bound
-// to fresh frame slots, its body a control body (effect) or a function body.
-fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64, region: i64, with_node: i64) {
+// Checks one handler member's body against member m, typed as mems[mt]
+// (m as its instance has it): its parameters bound to fresh frame slots,
+// its body a control body (effect) or a function body.
+fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64, mt: i64, region: i64, with_node: i64) {
     match a.decls[md].d {
         Fn f => {
-            let mi = g.mems[m];
+            let mi = g.mems[mt];
             let mark = g.scopes.len;
             let n = if mi.pfirst >= 0 { mi.pn } else { f.f.params.n };
             g.md_slot[md] = g.frame;
-            if f.f.params.n != n { error(g, a.decls[md].pos, "a handler member's parameters differ from its capability's"); return; }
+            if f.f.params.n != n {
+                var msg: u8[>..] = [];
+                format(msg, f"{cap_name(g, a, src, m)}::{name_text(a, src, f.f.name.tok)} takes {n} parameter(s), and this handler member declares {f.f.params.n}");
+                error(g, a.toks[f.f.name.tok].pos, msg);
+                return;
+            }
+            if (f.f.kind == hast::FnKind.Effect) != mi.effect && mi.decl >= 0 && md != mi.decl {
+                // A member keeps its kind in every handler (§3.1).
+                var msg: u8[>..] = [];
+                let kind = if mi.effect { "an effect" } else { "a fn" };
+                let kw = if mi.effect { "effect" } else { "fn" };
+                format(msg, f"{cap_name(g, a, src, m)}::{name_text(a, src, f.f.name.tok)} is {kind} member, so its handler declares it with {kw}");
+                error(g, a.toks[f.f.name.tok].pos, msg);
+                return;
+            }
             let pslot = g.frame;
             for j in 0..n {
                 let p = a.params[hast::at(a, f.f.params, j)];
@@ -182,6 +218,8 @@ fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64,
             if mi.effect { member_ensures(g, a, src, md, m, pslot); }
             let saved_md = g.ctl_md;
             g.ctl_md = md;
+            let saved_m = g.ctl_m;
+            g.ctl_m = m;
             let saved_res = g.ctl_resume;
             let saved_reg = g.ctl_region;
             let saved_with = g.ctl_with;
@@ -190,13 +228,21 @@ fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64,
             g.ctl_region = region;
             g.ctl_with = with_node;
             g.loops = 0;
-            let t = check(g, a, src, f.f.body, if mi.effect { -1 } else { mi.ret });
-            if !mi.effect && t != g.t_never && !widens(g, settle(g, t), mi.ret) && !failed(g) { mismatch(g, a, src, a.nodes[f.f.body].pos, mi.ret, t); }
+            let by_ref = !mi.effect && g.types[mi.ret].k == TK.Ref;
+            let t = check(g, a, src, f.f.body, if mi.effect { -1 } else if by_ref { g.types[mi.ret].a } else { mi.ret });
+            if by_ref && t != g.t_never {
+                member_ref(g, a, src, f.f.body, mi.ret);
+                if with_node < 0 && is_arr(g, g.types[mi.ret].a) && g.types[g.types[mi.ret].a].b == A_GROW { pool_body(g, a, src, f.f.body); }
+            }
+            else if !mi.effect && t != g.t_never && !widens(g, settle(g, t), mi.ret) && !failed(g) { mismatch(g, a, src, a.nodes[f.f.body].pos, mi.ret, t); }
             if mi.effect && t != g.t_never && !failed(g) {
-                error(g, a.nodes[f.f.body].pos, "a control body must end in resume, unwind, become or return from");
+                var msg: u8[>..] = [];
+                format(msg, f"this path of {name_text(a, src, f.f.name.tok)} ends without resume, unwind, become or return … from");
+                error(g, a.toks[f.f.name.tok].pos, msg);
             }
             g.ctl_resume = saved_res;
             g.ctl_md = saved_md;
+            g.ctl_m = saved_m;
             g.ctl_region = saved_reg;
             g.ctl_with = saved_with;
             g.loops = saved_loops;
@@ -221,32 +267,72 @@ fn builtin_arity(pfirst: i64) -> i64 {
     return 0;
 }
 
-// `with H { members } { region }` or `with H(args) { region }` (§3.1).
+fn is_ident(a: hast::Ast&, e: i64) -> bool { match a.nodes[e].e { Ident _ => { return true; }, _ => {} } return false; }
+
+// A qualified name's last part (`ns::H`).
+fn q_leaf(q: hast::QName) -> i64 { return q.tok + 2 * (q.parts - 1); }
+
+// `with [g =] H { members } { region }` or `with [g =] H(args) { region }`
+// (§3.1, §3.7): the instance it installs is named in the region.
 fn check_with(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, binder: i64, handler: hast::QName, tyargs: hast::List,
               args: hast::List, members: hast::List, inline: bool, body: i64, want: i64) -> i64 {
     let pos = a.nodes[e].pos;
-    if binder >= 0 || tyargs.n > 0 || handler.parts != 1 { unsupported(g, pos, "a capability instance, generic or qualified handler"); return g.t_unit; }
-    if platform_cap(name_text(a, src, handler.tok)) { unsupported(g, pos, "a handler of a platform capability"); return g.t_unit; }
+    if tyargs.n > 0 && !inline { unsupported(g, pos, "a generic handler"); return g.t_unit; }
+    if platform_cap(name_text(a, src, q_leaf(handler))) { unsupported(g, pos, "a handler of a platform capability"); return g.t_unit; }
+    var c = -1;
+    var h = -1;
+    if inline {
+        c = cap_named(g, a, src, q_leaf(handler), tyargs);
+        if failed(g) { return g.t_unit; }
+        if c < 0 { named_no(g, a, src, q_leaf(handler), "capability"); return g.t_unit; }
+        if g.caps[c].generic { unsupported(g, pos, "a handler of a generic capability without its type arguments"); return g.t_unit; }
+    } else {
+        for i in 0..g.hans.len { if same_name(a, src, g.hans[i].name, q_leaf(handler)) { h = i; } }
+        if h < 0 {
+            if find_cap(g, a, src, q_leaf(handler)) >= 0 {
+                var msg: u8[>..] = [];
+                format(msg, f"{name_text(a, src, q_leaf(handler))} names a capability, not a handler");
+                error(g, a.toks[q_leaf(handler)].pos, msg);
+            } else { named_no(g, a, src, q_leaf(handler), "handler"); }
+            return g.t_unit;
+        }
+        c = g.hans[h].cap;
+    }
+    // A declared capability's instance, named in the region (by its
+    // binder, or by none: the innermost one of its capability).
+    let mark = g.scopes.len;
+    var inst = -1;
+    if binder >= 0 || g.caps[c].decl >= 0 {
+        inst = new_inst(g, a, src, c, e, binder, h, false);
+        bind(g, if binder >= 0 { binder } else { -3 }, g.insts[inst].ty, false, false);
+        g.nx[e] = -10 - inst;
+    }
     let t = check(g, a, src, body, want);
+    g.scopes.resize(mark);
     var region = settle(g, t);
     // A region that never completes takes its type from its unwinds.
     let open = region == g.t_never;
     if open { region = if want >= 0 { want } else { -1 }; }
     let saved_unwound = g.ctl_unwound;
     g.ctl_unwound = -1;
-    let r = check_with_handler(g, a, src, e, handler, args, members, inline, region);
+    let r = check_with_handler(g, a, src, e, handler, c, h, inst, args, members, inline, region);
     let ty = if open && region < 0 { if g.ctl_unwound >= 0 { g.ctl_unwound } else { g.t_never } } else { r };
     g.ctl_unwound = saved_unwound;
     return set(g, e, ty);
 }
 
-fn check_with_handler(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, handler: hast::QName, args: hast::List,
-                      members: hast::List, inline: bool, region: i64) -> i64 {
+// The member of instance inst (or of capability c's own, inst -1) that
+// typing capability member m uses.
+fn inst_member(g: Prog&, c: i64, inst: i64, m: i64) -> i64 {
+    return if inst >= 0 { g.insts[inst].mfirst + (m - g.caps[c].first) } else { m };
+}
+
+fn check_with_handler(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, handler: hast::QName, c: i64, h: i64, inst: i64,
+                      args: hast::List, members: hast::List, inline: bool, region: i64) -> i64 {
     let pos = a.nodes[e].pos;
     if inline {
-        let c = find_cap(g, a, src, handler.tok);
-        if c < 0 { unknown(g, a, src, pos, "unknown capability: ", handler.tok); return g.t_unit; }
         res(g, e, R_CAP_WITH, c);
+        if !complete(g, a, src, c, members, -1, q_leaf(handler)) { return g.t_unit; }
         for k in 0..members.n {
             let md = hast::at(a, members, k);
             var name = -1;
@@ -254,25 +340,29 @@ fn check_with_handler(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, handler
             let m = find_member(g, a, src, c, name);
             if m < 0 {
                 var msg: u8[>..] = [];
-                format(msg, f"capability {name_text(a, src, handler.tok)} has no member {name_text(a, src, name)}");
+                format(msg, f"capability {name_text(a, src, q_leaf(handler))} has no member {name_text(a, src, name)}");
                 error(g, a.decls[md].pos, msg);
                 return g.t_unit;
             }
-            check_member_body(g, a, src, md, m, region, e);
+            let lo, hi = tenv_extend(g, g.self_tok, if inst >= 0 { g.insts[inst].ty } else { -1 });
+            check_member_body(g, a, src, md, m, inst_member(g, c, inst, m), region, e);
+            pop_env(g, lo, hi);
             if failed(g) { return g.t_unit; }
         }
         return region;
     }
-    // A named handler.
-    var h = -1;
-    for i in 0..g.hans.len { if same_name(a, src, g.hans[i].name, handler.tok) { h = i; } }
-    if h < 0 { unknown(g, a, src, pos, "unknown handler: ", handler.tok); return g.t_unit; }
+    // A named handler: its parameters' types with `Self` naming this instance.
     match a.decls[g.hans[h].decl].d {
         Handler hd => {
             if hd.params.n != args.n { error(g, pos, "wrong number of arguments"); return g.t_unit; }
             for k in 0..args.n {
                 let p = a.params[hast::at(a, hd.params, k)];
-                let pt = resolve(g, a, src, p.ty);
+                var pt = g.pinfo[g.hans[h].pfirst + k].ty;
+                if inst >= 0 {
+                    let lo, hi = tenv_extend(g, g.self_tok, g.insts[inst].ty);
+                    pt = resolve(g, a, src, p.ty);
+                    pop_env(g, lo, hi);
+                }
                 // A parameter the handler owns may own a root struct, built
                 // here directly (language §3.4).
                 if is_root(g, pt) { g.root_lit = hast::at(a, args, k); }
@@ -283,6 +373,70 @@ fn check_with_handler(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, handler
     }
     res(g, e, R_HAN_WITH, h);
     return region;
+}
+
+// "X names no handler" (or capability) at name token t, unless X is
+// declared somewhere honki does not judge yet.
+fn named_no(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, what: const u8[:]) {
+    var msg: u8[>..] = [];
+    format(msg, f"{name_text(a, src, t)} names no {what}");
+    if declared_anywhere(a, src, t) { unsupported(g, a.toks[t].pos, msg); } else { error(g, a.toks[t].pos, msg); }
+}
+
+// The name of the capability member m belongs to.
+fn cap_name(g: Prog&, a: hast::Ast&, src: const u8[:], m: i64) -> const u8[:] {
+    for i in 0..g.caps.len {
+        if m >= g.caps[i].first && m < g.caps[i].first + g.caps[i].n {
+            if i == CAP_CHECK { return "Check"; }
+            if i == CAP_ABORT { return "Abort"; }
+            return name_text(a, src, g.caps[i].name);
+        }
+    }
+    return "";
+}
+
+// Whether handler member declaration md's body holds a defer, which
+// `become` would run before its call (§3.1).
+fn has_defer(a: hast::Ast&, md: i64) -> bool {
+    if md < 0 { return true; }
+    let lo = a.decls[md].pos;
+    let hi = a.decls[md].end;
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e { Defer _ => { if a.nodes[e].pos >= lo && a.nodes[e].pos < hi { return true; } }, _ => {} }
+    }
+    return false;
+}
+
+// Checks the named handlers, then each capability's defaults (§3.6), each
+// as a unit of its own.
+fn check_handlers(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for h in 0..g.hans.len { if !failed(g) { check_handler(g, a, src, h); } }
+    for c in 2..g.caps.len {
+        let ci = g.caps[c];
+        g.cur = -1;
+        g.frame = 0;
+        g.depth = 1;
+        for k in 0..ci.n {
+            let md = g.mems[ci.first + k].decl;
+            var body = -1;
+            match a.decls[md].d { Fn f => { body = f.f.body; }, _ => {} }
+            if body < 0 || failed(g) { continue; }
+            // A default's `Self` is the capability's own instance.
+            let lo0, hi0 = cap_env(g, a, c);
+            let lo, hi = tenv_extend(g, g.self_tok, g.insts[own_inst(g, c)].ty);
+            check_member_body(g, a, src, md, ci.first + k, ci.first + k, -1, -1);
+            pop_env(g, lo, hi);
+            pop_env(g, lo0, hi0);
+        }
+        g.caps[c].dframe = g.frame;
+    }
+    if !failed(g) { judge_rows(g, a, src); }
+}
+
+// The instance capability c's own `Self` names.
+fn own_inst(g: Prog&, c: i64) -> i64 {
+    for i in 0..g.insts.len { if g.insts[i].cap == c && g.insts[i].node < 0 && g.insts[i].han < 0 { return i; } }
+    return -1;
 }
 
 // Checks named handler h as a unit of its own: its parameters are the
@@ -298,23 +452,29 @@ fn check_handler(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64) {
             g.depth = 1;
             for k in 0..hd.params.n {
                 let p = a.params[hast::at(a, hd.params, k)];
-                let t = resolve(g, a, src, p.ty);
+                let t = g.pinfo[hi.pfirst + k].ty;
                 let u = g.types[t];
                 if u.k == TK.Ref { bind(g, p.name, u.a, true, true); g.scopes[g.scopes.len - 1].right = u.b; }
                 else { bind(g, p.name, t, true, false); }
                 g.scopes[g.scopes.len - 1].rdepth = 0;
+                // A const reference or optional one names read-only storage (§9.5).
+                if (u.k == TK.Ref || u.k == TK.Opt) && u.b == 1 { g.scopes[g.scopes.len - 1].ro = true; }
             }
+            g.hscope = g.scopes.len;
             for k in 0..hd.members.n {
                 let md = hast::at(a, hd.members, k);
                 var name = -1;
                 match a.decls[md].d { Fn f => { name = f.f.name.tok; }, _ => {} }
                 let m = find_member(g, a, src, hi.cap, name);
                 if m < 0 { error(g, a.decls[md].pos, "a handler member its capability does not declare"); return; }
-                check_member_body(g, a, src, md, m, -1, -1);
+                let lo, hi2 = tenv_extend(g, g.self_tok, g.insts[hi.inst].ty);
+                check_member_body(g, a, src, md, m, inst_member(g, hi.cap, hi.inst, m), -1, -1);
+                pop_env(g, lo, hi2);
                 if failed(g) { return; }
             }
             g.hans[h].frame = g.frame;
             g.scopes.resize(mark);
+            g.hscope = 0;
         },
         _ => {},
     }
@@ -326,28 +486,63 @@ fn member_of(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, md: i64) -> i64 
     return -1;
 }
 
-// `Cap::m(args)` (§3.1): a call its innermost handler answers.
+// `Cap::m(args)` (§3.1): a call its innermost handler answers; `g::m(args)`
+// or `G::m(args)` (§3.7), one instance g or G answers.
 fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName, args: hast::List, want: i64) -> i64 {
     let pos = a.nodes[e].pos;
-    if platform_cap(name_text(a, src, q.tok)) { unsupported(g, pos, "a platform capability"); return g.t_unit; }
-    let c = find_cap(g, a, src, q.tok);
-    if c < 0 { return -1; }
-    let m = find_member(g, a, src, c, q.tok + 2);
+    var c = -1;
+    var inst = -1;   // the instance typing it
+    let ct = q.tok + 2 * (q.parts - 2);   // the capability's name: `ns::C::m` too (§11.1)
+    let it = inst_named(g, a, src, ct);
+    if it >= 0 {
+        inst = g.types[it].a;
+        c = g.insts[inst].cap;
+        g.nx[e] = -10 - inst;
+    } else {
+        if platform_cap(name_text(a, src, ct)) { unsupported(g, pos, "a platform capability"); return g.t_unit; }
+        c = find_cap(g, a, src, ct);
+        if c < 0 { return -1; }
+        if g.caps[c].generic {
+            // The instantiation in scope (§3.1).
+            c = cap_in_scope(g, a, src, c);
+            if failed(g) { return g.t_unit; }
+            if c < 0 { unsupported(g, pos, "a generic capability's member whose instantiation is not in scope"); return g.t_unit; }
+        }
+        let ic = inst_of_cap(g, c);
+        if ic >= 0 { inst = g.types[ic].a; }
+    }
+    let m = find_member(g, a, src, c, ct + 2);
     if m < 0 {
         var msg: u8[>..] = [];
-        format(msg, f"capability {name_text(a, src, q.tok)} has no member {name_text(a, src, q.tok + 2)}");
+        format(msg, f"unknown function: {name_text(a, src, ct)}::{name_text(a, src, ct + 2)}");
         error(g, pos, msg);
         return g.t_unit;
     }
-    let mi = g.mems[m];
+    let mi = g.mems[inst_member(g, c, inst, m)];
     let n = if mi.pfirst >= 0 { mi.pn } else { builtin_arity(mi.pfirst) };
     if args.n != n { error(g, pos, "wrong number of arguments"); return g.t_unit; }
     for k in 0..n {
         let pt = if mi.pfirst >= 0 { g.pinfo[mi.pfirst + k].ty } else { builtin_param(g, mi.pfirst, k) };
-        check_arg(g, a, src, hast::at(a, args, k), pt);
+        let x = hast::at(a, args, k);
+        if is_int(g, pt) && g.types[pt].b != 0 && is_ident(a, x) {
+            // An index into another instance's pool is not this one's (§3.7 Identity).
+            let t = check(g, a, src, x, -1);
+            if is_int(g, t) && g.types[t].b != 0 && g.types[t].b != g.types[pt].b && !failed(g) {
+                var msg: u8[>..] = [];
+                msg.append("cannot pass ");
+                type_name(g, a, src, t, msg);
+                msg.append(" as ");
+                type_name(g, a, src, pt, msg);
+                error(g, pos, msg);
+                return g.t_unit;
+            }
+        }
+        check_arg(g, a, src, x, pt);
     }
     res(g, e, R_PERFORM, m);
     // A member that never resumes (`-> T ensures false`) types as its
     // position needs (§3.1).
+    if mi.pos_ret && want >= 0 { return set(g, e, want); }   // typed as its position needs (§3.1)
+    if g.types[mi.ret].k == TK.Ref { return ref_result(g, e, mi.ret); }   // a pool member's, read through (§3.7)
     return set(g, e, if mi.ret == g.t_never { g.t_never } else { mi.ret });
 }

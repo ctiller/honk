@@ -17,6 +17,7 @@ import .expr;
 import .generic;
 import .names;
 import .nested;
+import .dispatch;
 
 let RK_EXACT: i64 = 0;
 let RK_GENERIC: i64 = 1;
@@ -65,6 +66,8 @@ fn arg_rank(g: Prog&, t: i64, v: i64, pt: i64) -> i64 {
     // (§7.1).
     if u.k == TK.Slice && g.types[t].k == TK.Slice && g.types[t].a == u.a && u.b >= g.types[t].b { return RK_EXACT; }
     if is_int(g, t) && is_float(g, pt) { return RK_INT_FLOAT; }
+    // A string literal is bytes: a u8[:] parameter takes a copy of them.
+    if g.types[t].k == TK.Str && u.k == TK.Slice && u.a == g.t_u8 { return RK_EXACT; }
     if widens(g, t, pt) { return RK_COERCE; }
     return RK_NONE;
 }
@@ -91,14 +94,19 @@ fn takes(a: hast::Ast&, fi: FnInfo, n: i64) -> bool {
 
 // The overload of the function named tok a call selects, or -1 (with a
 // diagnostic).
-fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, recv: i64, args: hast::List, nf: i64) -> i64 {
+fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, recv: i64, args: hast::List, nf: i64, trailing: i64) -> i64 {
     let n = args.n + (if recv >= 0 { 1 } else { 0 });
     // The arguments' types and, for an integer literal (-1), its value;
     // -2 for [] or null.
     let base = g.tpool.len;
     for i in 0..n {
         let x = if recv >= 0 { if i == 0 { recv } else { hast::at(a, args, i - 1) } } else { hast::at(a, args, i) };
-        if flexible(a, x) && has_flt(a, x) { g.tpool.push(-3); g.tpool.push(0); }
+        if lit_branches(g, a, src, x) {
+            // Branches of literals rank as their literals do (§6.3).
+            let h, v = leaf_lits(g, a, src, x);
+            g.tpool.push(if h { -3 } else { -1 });
+            g.tpool.push(v);
+        } else if flexible(a, x) && has_flt(a, x) { g.tpool.push(-3); g.tpool.push(0); }
         else if flexible(a, x) {
             let ok, v = const_int(g, a, src, x, "an integer literal", 0);
             // One above i64.max is a u64 (§3.1).
@@ -106,7 +114,8 @@ fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, re
             g.tpool.push(v);
         } else if empty_literal(a, x) { g.tpool.push(-2); g.tpool.push(0); }
         else {
-            let t = settle(g, check(g, a, src, x, -1));
+            let t0 = check(g, a, src, x, -1);
+            let t = if t0 == g.t_str { t0 } else { settle(g, t0) };   // (a string literal ranks as one)
             // A float expression that adapts ranks as its literals do (§6.3).
             g.tpool.push(if t == g.t_f64 && (float_adapts(g, a, x) || adapt_ident(g, a, src, x)) { -3 } else { t });
             g.tpool.push(0);
@@ -123,6 +132,9 @@ fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, re
         let fi = g.fns[k];
         if nf >= 0 { var inset = false; for q in 0..ns.len { if ns[q] == k { inset = true; } } if !inset || !takes(a, fi, n) { continue; } }
         else if fi.tmpl >= 0 || fi.outer >= 0 || fi.blk >= 0 || !same_name(a, src, fi.name, tok) || !takes(a, fi, n) || rank_fn(g, a, src, fi.decl, tok) != scope { continue; }
+        // A trailing block binds a function-value parameter: the overloads
+        // taking one, and only those (§7.6).
+        if fi.generic && fnval_generics(a, src, fi.decl) != (if trailing >= 0 { 1 } else { 0 }) { continue; }
         var rank = RK_EXACT;
         if fi.generic { rank = RK_GENERIC; }
         else {
@@ -135,6 +147,10 @@ fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, re
         else if rank == best && rank != RK_NONE { tie = true; }
     }
     if pick < 0 || best == RK_NONE {
+        // Variant parameters the ADT is given for: a dispatch (§8.2).
+        let dd = try_dispatch(g, a, src, e, tok, n, base, scope, ns, nf);
+        if dd >= 0 { return dd; }
+        if dd == -2 { return -1; }
         var m: u8[>..] = [];
         format(m, f"no matching overload for call to {name_text(a, src, tok)}");
         error(g, a.nodes[e].pos, m);
@@ -147,4 +163,20 @@ fn pick_overload(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tok: i64, re
         return -1;
     }
     return pick;
+}
+
+// How many of function declaration d's type parameters no parameter type
+// names: function-value parameters, bound by extra arguments or a trailing
+// block (§7.6).
+fn fnval_generics(a: hast::Ast&, src: const u8[:], d: i64) -> i64 {
+    let gens = fn_generics(a, d);
+    let fd = fn_decl_of(a, d);
+    var n = 0;
+    for k in 0..gens.n {
+        let gp = a.generics[hast::at(a, gens, k)];
+        var named = gp.default >= 0;
+        for i in 0..fd.params.n { if mentions(a, src, a.params[hast::at(a, fd.params, i)].ty, gp.name) { named = true; } }
+        if !named { n++; }
+    }
+    return n;
 }

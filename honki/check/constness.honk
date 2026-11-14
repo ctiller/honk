@@ -15,20 +15,61 @@ import .types;
 import .decls;
 import .expr;
 import .places;
+import .nonneg;
+import .relref;
+import .rebind;
 
 let CW_ASSIGN: i64 = -1;   // the parameter itself assigned whole
-let CW_PATH: i64 = -2;     // a place reached through it assigned or modified
+let CW_PATH: i64 = -2;     // a place reached through it assigned, or anything compound-assigned
+let CW_MODIFY: i64 = -3;   // stepped (`++`, `--`)
 // (A kind >= 0 is the name token of an array method writing it.)
 
-// Whether parameter type t is a reference that specializes to its
-// caller's constness: neither const nor excl.
-fn specializes(g: Prog&, t: i64) -> bool { return g.types[t].k == TK.Ref && g.types[t].b != 1 && g.types[t].b != 3; }
+// Whether parameter type t specializes to its caller's constness: a
+// reference neither const nor excl, or a slice not const.
+fn specializes(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    return (u.k == TK.Ref && u.b != 1 && u.b != 3) || (u.k == TK.Slice && u.b == 0);
+}
+
+// An argument for a `T[:]` parameter pt, not const: a read-only slice of
+// its element type is the read-only instantiation's (§9.5). False, having
+// done nothing, for another parameter type.
+fn slice_arg(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, pt: i64) -> bool {
+    let u = g.types[pt];
+    if u.k != TK.Slice || u.b != 0 { return false; }
+    let it = check(g, a, src, arg, pt);
+    let v = g.types[it];
+    if !(v.k == TK.Slice && v.a == u.a) && !widens(g, it, pt) && !failed(g) { mismatch(g, a, src, a.nodes[arg].pos, pt, it); }
+    return true;
+}
+
+// Whether arg, given for a `T[:]` parameter, is read-only: a const slice,
+// a string literal, or an array that is a temporary or read-only (§9.2).
+fn ro_slice_arg(g: Prog&, a: hast::Ast&, arg: i64) -> bool {
+    let t = g.nty[arg];
+    if t < 0 { return false; }
+    let u = g.types[t];
+    if u.k == TK.Slice { return u.b == 1; }
+    if u.k == TK.Str { return true; }
+    return (u.k == TK.Array || u.k == TK.Arr) && (!is_place(g, a, arg) || read_only_path(g, a, arg));
+}
+
+// Whether type node tn is `const T` of a value type (not a reference,
+// slice or optional, whose own type carries it): a const value (§9.5).
+fn const_typed(g: Prog&, a: hast::Ast&, tn: i64, t: i64) -> bool {
+    if tn < 0 || t < 0 { return false; }
+    match a.types[tn].right { Const => {}, _ => { return false; } }
+    let k = g.types[t].k;
+    return k != TK.Slice && k != TK.Ref && k != TK.Opt;
+}
 
 // The index of the parameter of function f whose slot local node x names,
-// when it specializes, or -1.
+// or that the reference local x was bound to, when it specializes, or -1.
 fn spec_param(g: Prog&, a: hast::Ast&, f: i64, x: i64) -> i64 {
     if f < 0 || x < 0 || g.nres[x] != R_LOCAL { return -1; }
     match a.nodes[x].e { Ident _ => {}, _ => { return -1; } }
+    let k = scope_of(g, x);
+    if k >= 0 && g.scopes[k].cparam >= 0 { return g.scopes[k].cparam; }
     let fi = g.fns[f];
     for i in 0..fi.n {
         let p = g.pinfo[fi.first + i];
@@ -37,10 +78,46 @@ fn spec_param(g: Prog&, a: hast::Ast&, f: i64, x: i64) -> i64 {
     return -1;
 }
 
+// The local a write of place e goes through, or -1 when its path passes
+// through a reference or a slice loaded from a field: `const` is shallow,
+// so what such a field names is not the parameter's storage (§9.5). A
+// relative reference names storage within its own root (§3.9), so it is.
+fn spec_root(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Excl x => { return spec_root(g, a, x.expr); },
+        Ident _ => { return e; },
+        Dot d => { if (g.nref[e] && !rel_link(g, a, e)) || loaded(g, a, d.obj) { return -1; } return spec_root(g, a, d.obj); },
+        Index x => { if loaded(g, a, x.obj) { return -1; } return spec_root(g, a, x.obj); },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+// Whether e, no local, is a reference or a slice read from storage, not
+// a relative reference.
+fn loaded(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { Ident _ => { return false; }, _ => {} }
+    if rel_link(g, a, e) { return false; }
+    return g.nref[e] || (g.nty[e] >= 0 && g.types[g.nty[e]].k == TK.Slice);
+}
+
+// Whether e reads a slice out of a field: its elements are the slice's, as
+// writable as its own type says (§9.5), not the storage it was read from.
+fn field_slice(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { Dot _ => {}, _ => { return false; } }
+    return g.nty[e] >= 0 && g.types[g.nty[e]].k == TK.Slice;
+}
+
+// Whether e reads a relative reference field.
+fn rel_link(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { Dot d => { return is_rel(g, field_slot(g, d.obj, e)); }, _ => {} }
+    return false;
+}
+
 // A write of place e (kind as above), noted where it is through a
 // parameter that specializes.
 fn note_write(g: Prog&, a: hast::Ast&, e: i64, kind: i64) {
-    let root = place_root(a, e);
+    let root = spec_root(g, a, e);
     let p = spec_param(g, a, g.cur, root);
     if p < 0 { return; }
     g.cw.push(g.cur);
@@ -52,7 +129,7 @@ fn note_write(g: Prog&, a: hast::Ast&, e: i64, kind: i64) {
 // A call of f with these arguments (recv, when >= 0, its first): its
 // read-only arguments for parameters that specialize, and the caller's
 // own such parameters it passes on.
-fn note_constness(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, nargs: i64) {
+fn note_constness(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, nargs: i64) {
     if failed(g) { return; }
     let fi = g.fns[f];
     let n = nargs + (if recv >= 0 { 1 } else { 0 });
@@ -62,10 +139,55 @@ fn note_constness(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, 
         let arg = if recv >= 0 { if i == 0 { recv } else { hast::at(a, args, i - 1) } } else { hast::at(a, args, i) };
         var x = arg;
         match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
-        if ref_of_read_only(g, a, arg) || (is_place(g, a, x) && read_only_path(g, a, x)) { g.cro.push(f); g.cro.push(i); continue; }
-        let p = spec_param(g, a, g.cur, place_root(a, x));
+        let sl = g.types[g.pinfo[fi.first + i].ty].k == TK.Slice;
+        if (sl && ro_slice_arg(g, a, arg)) || (!sl && (ref_of_read_only(g, a, arg) || (is_place(g, a, x) && read_only_path(g, a, x)))) { g.cro.push(f); g.cro.push(i); continue; }
+        if !sl && is_place(g, a, x) { note_wref(g, a, src, x, a.nodes[x].pos); }
+        let p = spec_param(g, a, g.cur, spec_root(g, a, x));
         if p >= 0 { g.cf.push(g.cur); g.cf.push(p); g.cf.push(f); g.cf.push(i); }
     }
+}
+
+// Rendering e of type t (§3.7) hands each format overload it reaches the
+// value, or a part of it, by reference: a read-only argument when e is a
+// temporary or reached through a read-only path (§9.2, §9.5).
+fn note_render(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    if failed(g) || t < 0 { return; }
+    var seen: i64[>..] = [];
+    let ro = !is_place(g, a, e) || read_only_path(g, a, e);
+    // A hook writing what it is given binds a writable reference (§6.1).
+    if render_reach(g, t, ro, seen) && !ro { note_wref(g, a, src, e, a.nodes[e].pos); }
+}
+
+// What rendering a value of type t reaches through its own storage: its
+// fields, payloads, elements and relative links (§3.9). A fixed-mode ADT's
+// payload is rendered from a copy, read-only (§3.7). Each overload taking
+// a read-only part by a reference that specializes is noted; whether one
+// takes a writable part so.
+fn render_reach(g: Prog&, t: i64, ro: bool, seen: i64[>..]&) -> bool {
+    let key = 2 * t + (if ro { 1 } else { 0 });
+    for s in seen { if s == key { return false; } }
+    seen.push(key);
+    let f = fmt_fn(g, t);
+    if f >= 0 {
+        if !specializes(g, g.pinfo[g.fns[f].first + 1].ty) { return false; }
+        if ro { g.cro.push(f); g.cro.push(1); }
+        return !ro;
+    }
+    let u = g.types[t];
+    var w = false;
+    match u.k {
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { if render_reach(g, g.flds[si.first + i].ty, ro, seen) { w = true; } } },
+        Enum => {
+            let en = g.enums[u.a];
+            for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if render_reach(g, g.flds[vi.ffirst + j].ty, ro || u.b == 0, seen) { w = true; } } }
+        },
+        Array => { w = render_reach(g, u.a, ro, seen); },
+        Arr => { w = render_reach(g, u.a, ro, seen); },
+        Ref => { if u.c != 0 { w = render_reach(g, u.a, ro, seen); } },
+        Opt => { if u.c != 0 && u.a >= 0 { w = render_reach(g, u.a, ro, seen); } },
+        _ => {},
+    }
+    return w;
 }
 
 // The first write (its index in cw) through parameter p of f, there or
@@ -87,6 +209,8 @@ fn first_write(g: Prog&, f: i64, p: i64, seen: i64[>..]&) -> i64 {
 // Once every body is checked: a read-only argument whose specialization
 // writes is an error at the write (§9.5).
 fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    judge_nonneg(g, a, src);
+    if failed(g) { return; }
     for i in 0..g.cro.len / 2 {
         var seen: i64[>..] = [];
         let w = first_write(g, g.cro[2 * i], g.cro[2 * i + 1], seen);
@@ -95,6 +219,7 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let pos = a.nodes[g.cw[w + 2]].pos;
         if kind == CW_ASSIGN { error(g, pos, "cannot write through this reference: non-writable provenance (§9.5)"); }
         else if kind == CW_PATH { error(g, pos, "cannot assign through this path (const, or a read-only instantiation, §9.5)"); }
+        else if kind == CW_MODIFY { error(g, pos, "cannot modify through this path (const, or a read-only instantiation, §9.5)"); }
         else {
             var m: u8[>..] = [];
             format(m, f"cannot .{name_text(a, src, kind)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");

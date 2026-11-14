@@ -12,12 +12,16 @@
 namespace hchk;
 import syntax.ast;
 import .types;
+import .shrinks;
+import .instances;
 import .decls;
 import .expr;
 import .call;
+import .roots;
 import .clone;
 import .generic;
 import .nested;
+import .infer;
 
 // A block literal's place: where it was written and what it saw there.
 struct BlockT { node: i64, outer: i64, snap_first: i64, snap_n: i64, tlo: i64, thi: i64 }
@@ -117,15 +121,23 @@ fn check_fcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, v: i64, name: 
         if g.fns[target].generic { unsupported(g, pos, "a generic function as a function value"); return g.t_unit; }
         if !arity(g, a, e, args.n, g.fns[target].n) { return g.t_unit; }
     }
-    for i in 0..args.n { check_arg(g, a, src, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty); }
+    let lmark = g.liveops.len;
+    for i in 0..args.n {
+        check_arg(g, a, src, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty);
+        live_operand(g, a, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty);
+    }
+    g.liveops.resize(lmark);
     // Views rooted in the calling function's own storage are, to a block, a
     // temporary it cannot keep (§9.2): an instance of their own.
     if is_blk && !failed(g) && local_views(g, a, args) { target = block_instance(g, a, src, fbind_x(v), e, args, true); if target < 0 { return g.t_unit; } }
     let fi = g.fns[target];
     res(g, e, R_FCALL, target);
     g.nx[e] = level * 65536 + slot;
-    if g.types[fi.ret].k == TK.Ref { return ref_result(g, e, fi.ret); }
-    return set(g, e, fi.ret);
+    receiver_caps(g, a, src, e, u, gen_index(g, a, src, u, name));
+    if g.fns[target].ret < 0 && !infer_result(g, a, src, e, target) { return g.t_unit; }
+    let rt = g.fns[target].ret;
+    if g.types[rt].k == TK.Ref { return ref_result(g, e, rt); }
+    return set(g, e, rt);
 }
 
 // Whether an argument is a view rooted in the calling function's storage,
@@ -159,8 +171,8 @@ fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, ar
     var body = -1;
     match a.nodes[b.node].e { FunVal fv => { params = fv.params; explicit = fv.explicit; body = fv.body; }, _ => {} }
     let count = if explicit { params.n } else if names_it(a, src, body) { 1 } else { 0 };
-    if !explicit && args.n >= 2 { error(g, a.nodes[b.node].pos, "a block with multiple arguments needs named parameters (x, y => ...)"); return -1; }
-    if count != args.n { error(g, a.nodes[e].pos, "wrong number of arguments"); return -1; }
+    if !explicit && args.n >= 2 { error(g, a.nodes[e].pos, "a block with multiple arguments needs named parameters (x, y => ...)"); return -1; }
+    if count != args.n { var m: u8[>..] = []; format(m, f"this function value takes {count} argument(s), {args.n} given"); error(g, a.nodes[e].pos, m); return -1; }
     // The arguments' types (a typed block parameter's own).
     let base = g.tpool.len;
     for i in 0..args.n {
@@ -223,14 +235,14 @@ fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, ar
 struct CheckState {
     frame: i64, ret: i64, cur: i64, depth: i64, loops: i64, body_block: bool, returns_next: bool,
     loop_from: i64, loop_to: i64, ctl_resume: i64, ctl_region: i64, ctl_with: i64, ctl_unwound: i64,
-    in_ensures: bool, arg_from: i64, in_cfx: bool, sfloor: i64, tlo: i64, thi: i64, cenv_hi: i64, fbytes: i64,
+    in_ensures: bool, arg_from: i64, in_cfx: bool, sfloor: i64, tlo: i64, thi: i64, cenv_hi: i64, fbytes: i64, in_defer: i64,
 }
 
 fn save_check_state(g: Prog&) -> CheckState {
     return CheckState { frame: g.frame, ret: g.ret, cur: g.cur, depth: g.depth, loops: g.loops, body_block: g.body_block,
         returns_next: g.returns_next, loop_from: g.loop_from, loop_to: g.loop_to, ctl_resume: g.ctl_resume, ctl_region: g.ctl_region,
         ctl_with: g.ctl_with, ctl_unwound: g.ctl_unwound, in_ensures: g.in_ensures, arg_from: g.arg_from, in_cfx: g.in_cfx,
-        sfloor: g.sfloor, tlo: g.tenv_lo, thi: g.tenv_hi, cenv_hi: g.cenv_hi, fbytes: g.fbytes };
+        sfloor: g.sfloor, tlo: g.tenv_lo, thi: g.tenv_hi, cenv_hi: g.cenv_hi, fbytes: g.fbytes, in_defer: g.in_defer };
 }
 
 fn restore_check_state(g: Prog&, s: CheckState) {
@@ -238,6 +250,7 @@ fn restore_check_state(g: Prog&, s: CheckState) {
     g.returns_next = s.returns_next; g.loop_from = s.loop_from; g.loop_to = s.loop_to; g.ctl_resume = s.ctl_resume;
     g.ctl_region = s.ctl_region; g.ctl_with = s.ctl_with; g.ctl_unwound = s.ctl_unwound; g.in_ensures = s.in_ensures;
     g.arg_from = s.arg_from; g.in_cfx = s.in_cfx; g.sfloor = s.sfloor; g.tenv_lo = s.tlo; g.tenv_hi = s.thi; g.cenv_hi = s.cenv_hi; g.fbytes = s.fbytes;
+    g.in_defer = s.in_defer;
 }
 
 // The function a plain `return` in block unit f returns from: the one the

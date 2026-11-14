@@ -1,0 +1,159 @@
+// Inferred results (language §7.1): a function declared without `->`
+// whose body returns a value takes its result type from the first
+// evaluated return, or else its tail: a reference where that is a
+// reference to a non-fixed value, a non-fixed lvalue, or `&x`. Its result
+// is pending (-1) until its body is checked, which a call needing it does
+// first, in the middle of another function, as a block's is (funval.honk).
+// A call reaching it again while it is checked is a call back into a
+// recursive cycle, where a function without `->` returns () (§7.8).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .call;
+import .tuples;
+import .array;
+import .generic;
+import .funval;
+import .nrvo;
+import .linear;
+import .relref;
+import .roots;
+
+let INFER_PENDING: i64 = 1;
+let INFER_CHECKING: i64 = 2;
+let INFER_DONE: i64 = 3;
+
+// Whether body e returns a value (outside nested functions and blocks),
+// or ends in a tail that may have one.
+fn infers(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { Block b => { if b.tail >= 0 && !valueless(a, b.tail) { return true; } }, _ => {} }
+    return value_return(a, e);
+}
+
+fn value_return(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    for k in 0..a.nodes.len {
+        if a.nodes[k].pos < a.nodes[e].pos || a.nodes[k].end > a.nodes[e].end { continue; }
+        match a.nodes[k].e { Return r => { if r.from.tok < 0 && r.vals.n > 0 && !inside_fn(a, e, k) { return true; } }, _ => {} }
+    }
+    return false;
+}
+
+// Whether node k (within e) is inside a nested function or block of e's.
+fn inside_fn(a: hast::Ast&, e: i64, k: i64) -> bool {
+    for j in 0..a.nodes.len {
+        if j == k || a.nodes[j].pos < a.nodes[e].pos || a.nodes[j].end > a.nodes[e].end { continue; }
+        var body = -1;
+        match a.nodes[j].e {
+            FunVal v => { body = v.body; },
+            DeclStmt d => { match a.decls[d.decl].d { Fn x => { body = x.f.body; }, _ => {} } },
+            _ => {},
+        }
+        if body >= 0 && a.nodes[body].pos <= a.nodes[k].pos && a.nodes[k].end <= a.nodes[body].end { return true; }
+    }
+    return false;
+}
+
+// Checks function f (in the main pass), marking it while it is checked.
+fn check_inferring(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) {
+    if g.fns[f].ret < 0 && g.fns[f].blk < 0 {
+        g.fns[f].infer = INFER_CHECKING;
+        // An omitted result type is not taken from `[]` (§7.1).
+        let fd = fn_decl_of(a, g.fns[f].decl);
+        var tail = -1;
+        match a.nodes[fd.body].e { Block b => { tail = b.tail; }, _ => {} }
+        if tail >= 0 && empty_literal(a, tail) { error(g, a.nodes[tail].pos, "cannot infer the element type of []: an omitted result type is taken from the value returned"); return; }
+    }
+    check_fn(g, a, src, f);
+    g.fns[f].infer = INFER_DONE;
+}
+
+// Call e needs f's pending result: f's body is checked now. False if that
+// fails.
+fn infer_result(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64) -> bool {
+    if g.fns[f].infer == INFER_CHECKING {
+        // A call back into its own recursive cycle (§7.8).
+        let fd = fn_decl_of(a, g.fns[f].decl);
+        if fd.body >= 0 && value_return(a, fd.body) {
+            var m: u8[>..] = [];
+            format(m, f"function {name_text(a, src, g.fns[f].name)} is in a recursive cycle and needs an explicit result type (§7.8)");
+            error(g, a.nodes[e].pos, m);
+            return false;
+        }
+        g.fns[f].ret = g.t_unit;
+        return true;
+    }
+    let s = save_check_state(g);
+    let mark = g.scopes.len;
+    let nmark = g.narrowed.len;
+    g.sfloor = mark;
+    g.cenv_hi = 0;
+    g.in_cfx = false;
+    if g.fns[f].tmpl >= 0 {
+        let lo, hi = push_env(g, a, fn_generics(a, g.fns[g.fns[f].tmpl].decl), g.fns[f].targs);
+        check_inferring(g, a, src, f);
+        pop_env(g, lo, hi);
+    } else { check_inferring(g, a, src, f); }
+    g.scopes.resize(mark);
+    g.narrowed.resize(nmark);
+    restore_check_state(g, s);
+    if g.fns[f].ret < 0 { g.fns[f].ret = g.t_unit; }
+    return !failed(g);
+}
+
+// The first evaluated `return vals` of a function whose result is
+// pending: its type, a reference where it names non-fixed storage or is
+// `&x`, becomes the result.
+fn first_return(g: Prog&, a: hast::Ast&, src: const u8[:], vals: hast::List) {
+    var rt = -1;
+    if vals.n > 1 {
+        let base = g.tpool.len;
+        for i in 0..vals.n { g.tpool.push(settle(g, check(g, a, src, hast::at(a, vals, i), -1))); }
+        if failed(g) { return; }
+        rt = tuple_type(g, base, vals.n);
+        for i in 0..vals.n { consume(g, a, src, hast::at(a, vals, i)); }
+    } else {
+        let v = hast::at(a, vals, 0);
+        if empty_literal(a, v) { error(g, a.nodes[v].pos, "cannot infer the element type of []: an omitted result type is taken from the value returned"); return; }
+        g.want_tuple = is_call(a, v);
+        let t0 = check(g, a, src, v, -1);
+        g.want_tuple = false;
+        if failed(g) || t0 == g.t_never { return; }
+        let t = settle(g, t0);
+        if g.types[t].k == TK.Ref || (non_fixed(g, t) && is_place(g, a, v) && !rvalue(g, a, v)) {
+            rt = if g.types[t].k == TK.Ref { t } else { mk(g, TK.Ref, t, 0) };
+            // Its own storage is no reference to return (§4.1).
+            if g.types[t].k != TK.Ref && owner(g, a, v).depth >= 1 {
+                var m: u8[>..] = [];
+                format(m, f"its storage does not outlive this function: return copy({src[a.nodes[v].pos..a.nodes[v].end]})");
+                error(g, a.nodes[v].pos, m);
+                return;
+            }
+            g.ret = rt;
+            g.fns[g.cur].ret = rt;
+            want_ref(g, a, src, v, rt);
+            return;
+        }
+        rt = t;
+        no_rel_copy(g, a, src, v, rt);
+        rel_return(g, a, src, v, rt);
+        consume(g, a, src, v);
+    }
+    g.ret = rt;
+    g.fns[g.cur].ret = rt;
+}
+
+// After the body of f, whose result was pending, is checked: its tail's
+// type is the result unless a return gave one, which the tail then meets.
+fn tail_result(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::FnDecl, t: i64) {
+    let r = g.fns[f].ret;
+    if r < 0 {
+        g.fns[f].ret = if t == g.t_never { g.t_unit } else { settle(g, t) };
+        return;
+    }
+    if failed(g) || t == g.t_never || widens(g, t, r) || widens(g, settle(g, t), r) { return; }
+    if t == g.t_unit { no_result(g, a, src, fd); } else { mismatch(g, a, src, a.nodes[fd.body].pos, r, t); }
+}

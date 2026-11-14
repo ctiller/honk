@@ -12,6 +12,7 @@ import .expr;
 import .globals;
 import .constfor;
 import .generic;
+import .nested;
 
 // The value of a constant array length (§3.3: an integer constant
 // expression); `what` names it in a diagnostic.
@@ -25,6 +26,33 @@ fn const_len_as(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u
 // An integer constant expression's value: literals, negation, casts,
 // arithmetic and bit operations, constant globals and const for binders
 // (§3.3); false, with a diagnostic, if e is none.
+// Whether e is built of integer literals and operators alone: a constant
+// expression, judged where it is written (§3.1).
+fn literal_arith(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        IntLit _ => { return true; },
+        Unary u => { return (u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot) && literal_arith(a, u.expr); },
+        Binary b => { return !is_cmp(b.op) && b.op != htok::Kind.AndAnd && b.op != htok::Kind.OrOr && literal_arith(a, b.lhs) && literal_arith(a, b.rhs); },
+        _ => {},
+    }
+    return false;
+}
+
+// Reports a `/` or `%` of literal arithmetic e whose divisor is 0.
+fn zero_divisor(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    match a.nodes[e].e {
+        Unary u => { zero_divisor(g, a, src, u.expr); },
+        Binary b => {
+            zero_divisor(g, a, src, b.lhs);
+            zero_divisor(g, a, src, b.rhs);
+            if failed(g) || (b.op != htok::Kind.Div && b.op != htok::Kind.Mod) { return; }
+            let ok, v = const_int(g, a, src, b.rhs, "divisor", 0);
+            if ok && v == 0 { error(g, a.nodes[e].pos, "constant division by zero"); }
+        },
+        _ => {},
+    }
+}
+
 fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:], depth: i64) -> bool, i64 {
     if depth > 64 { error(g, a.nodes[e].pos, "a constant defined in terms of itself"); return false, 0; }
     match a.nodes[e].e {
@@ -36,7 +64,12 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             if u.op == htok::Kind.Minus {
                 let ok, v = const_int(g, a, src, u.expr, what, depth + 1);
                 if !ok { return false, 0; }
-                if v == -9223372036854775807 - 1 { error(g, a.nodes[e].pos, "signed overflow in constant expression"); return false, 0; }
+                if v == -9223372036854775807 - 1 {
+                    // `-(2^63)` written out is i64.min (§6.1).
+                    match a.nodes[u.expr].e { IntLit _ => { return true, v; }, _ => {} }
+                    error(g, a.nodes[e].pos, "signed overflow in constant expression");
+                    return false, 0;
+                }
                 return true, 0 - v;
             }
             if u.op == htok::Kind.BitNot {
@@ -53,15 +86,19 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             let o = b.op;
             var v: i64 = 0;
             var over = false;
-            if o == htok::Kind.Plus { v = l + r; over = (l >= 0) == (r >= 0) && (v >= 0) != (l >= 0); }
-            else if o == htok::Kind.Minus { v = l - r; over = (l >= 0) != (r >= 0) && (v >= 0) != (l >= 0); }
+            // (Computed wrapping, in u64, then judged.)
+            let min = -9223372036854775807 - 1;
+            if o == htok::Kind.Plus { v = ((l as! u64) + (r as! u64)) as! i64; over = (l >= 0) == (r >= 0) && (v >= 0) != (l >= 0); }
+            else if o == htok::Kind.Minus { v = ((l as! u64) - (r as! u64)) as! i64; over = (l >= 0) != (r >= 0) && (v >= 0) != (l >= 0); }
             else if o == htok::Kind.Mul {
-                v = l * r;
-                over = l != 0 && (v / l != r || (l == -1 && r == -9223372036854775807 - 1));
+                if l == 0 || r == 0 { v = 0; }
+                else if l == -1 { over = r == min; if !over { v = 0 - r; } }
+                else if r == -1 { over = l == min; if !over { v = 0 - l; } }
+                else { v = ((l as! u64) * (r as! u64)) as! i64; over = v / l != r; }
             }
             else if o == htok::Kind.Div || o == htok::Kind.Mod {
-                if r == 0 { error(g, a.nodes[e].pos, "division by zero in constant expression"); return false, 0; }
-                if l == -9223372036854775807 - 1 && r == -1 { over = true; }
+                if r == 0 { error(g, a.nodes[e].pos, "constant division by zero"); return false, 0; }
+                if l == min && r == -1 { error(g, a.nodes[e].pos, "constant division overflow"); return false, 0; }
                 else { v = if o == htok::Kind.Div { l / r } else { l % r }; }
             }
             else if o == htok::Kind.Shl { if r < 0 || r > 62 { over = true; } else { v = l << r; over = (v >> r) != l; } }
@@ -75,7 +112,17 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
         },
         Ident q => {
             if q.name.parts == 1 {
-                if lookup(g, a, src, q.name.tok) >= 0 {
+                let lk = lookup(g, a, src, q.name.tok);
+                if lk >= 0 {
+                    var m: u8[>..] = [];
+                    format(m, f"{what} {name_text(a, src, q.name.tok)} names {if g.scopes[lk].fnv { "a nested function" } else { "a local variable" }}, not a constant");
+                    error(g, a.nodes[e].pos, m);
+                    return false, 0;
+                }
+                // (A nested function's or block's body names what is in
+                // scope at its declaration, §7.5.)
+                let ulv, ui = upvalue_find(g, a, src, q.name.tok);
+                if ui >= 0 {
                     var m: u8[>..] = [];
                     format(m, f"{what} {name_text(a, src, q.name.tok)} names a local variable, not a constant");
                     error(g, a.nodes[e].pos, m);
@@ -90,7 +137,14 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
                 let b = cenv_find(g, a, src, q.name.tok);
                 if b >= 0 && g.cenv[b] == CB_CONST { return const_int(g, a, src, g.cenv[b + 2], what, depth + 1); }
                 let gl = find_global(g, a, src, q.name.tok);
-                if gl >= 0 && g.globals[gl].kind != G_ATOMIC { return const_int(g, a, src, g.globals[gl].init, what, depth + 1); }
+                if gl >= 0 && g.globals[gl].kind != G_ATOMIC {
+                    // A named constant that is none is reported where it is named.
+                    let at = g.const_at;
+                    if at < 0 { g.const_at = a.nodes[e].pos; }
+                    let ok, v = const_int(g, a, src, g.globals[gl].init, what, depth + 1);
+                    g.const_at = at;
+                    return ok, v;
+                }
             }
         },
         Dot d => {
@@ -99,6 +153,12 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             // string it is.
             match a.nodes[d.obj].e {
                 Ident q => {
+                    if q.name.parts == 1 && lookup(g, a, src, q.name.tok) >= 0 {
+                        var m: u8[>..] = [];
+                        format(m, f"{what} {name_text(a, src, q.name.tok)} names a local variable, not a constant");
+                        error(g, a.nodes[d.obj].pos, m);
+                        return false, 0;
+                    }
                     if name_text(a, src, d.name) == "len" && q.name.parts == 1 && lookup(g, a, src, q.name.tok) < 0 {
                         let gl = find_global(g, a, src, q.name.tok);
                         if gl >= 0 && g.globals[gl].tn >= 0 {
@@ -126,7 +186,36 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
     if !failed(g) {
         var m: u8[>..] = [];
         format(m, f"constant integer expression expected for {what}");
-        error(g, a.nodes[e].pos, m);
+        error(g, if g.const_at >= 0 { g.const_at } else { a.nodes[e].pos }, m);
     }
     return false, 0;
+}
+
+// Whether e names an untyped named constant of an integer constant
+// expression (§3.1: `let SZ = 15;`), which adapts at a destination as a
+// literal does; its value.
+fn named_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool, i64 {
+    if failed(g) || g.nres[e] != R_GLOBAL { return false, 0; }
+    var gl = -1;
+    match a.nodes[e].e { Ident q => { if q.name.parts == 1 { gl = find_global(g, a, src, q.name.tok); } }, _ => {} }
+    if gl < 0 || g.globals[gl].tn >= 0 || g.globals[gl].kind == G_ATOMIC || !int_shape(g, a, src, g.globals[gl].init, 0) { return false, 0; }
+    return const_int(g, a, src, g.globals[gl].init, "named constant", 0);
+}
+
+// Whether e is written as an integer constant expression: literals,
+// negation, ~, arithmetic, and names of such constants.
+fn int_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 32 { return false; }
+    match a.nodes[e].e {
+        IntLit _ => { return true; },
+        Unary u => { return (u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot) && int_shape(g, a, src, u.expr, depth + 1); },
+        Binary b => { return !is_cmp(b.op) && b.op != htok::Kind.AndAnd && b.op != htok::Kind.OrOr && int_shape(g, a, src, b.lhs, depth + 1) && int_shape(g, a, src, b.rhs, depth + 1); },
+        Ident q => {
+            if q.name.parts != 1 { return false; }
+            let gl = find_global(g, a, src, q.name.tok);
+            return gl >= 0 && g.globals[gl].tn < 0 && g.globals[gl].kind != G_ATOMIC && int_shape(g, a, src, g.globals[gl].init, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
 }

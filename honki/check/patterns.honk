@@ -4,6 +4,7 @@ namespace hchk;
 import syntax.ast;
 import syntax.token;
 import syntax.lexer;
+import .kwblock;
 import .types;
 import .roots;
 import .floats;
@@ -11,11 +12,15 @@ import .linear;
 import .decls;
 import .expr;
 import .stmt;
+import .constfor_arms;
+import .constfor;
+import .consts;
 
 // A match (language §8.1) over an enum or an integer; its type joins its
 // arms'. Over an enum it is exhaustive and names no variant twice; over an
 // integer it ends in `_`. Patterns are recorded for the run: an enum arm's
 // variant (arm_v), a pattern item's variant or constant (pat_v, pat_hi).
+// Arms a const for generates (§6.5) replace it in the match's arm list.
 fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, arms: hast::List, want: i64) -> i64 {
     let pos = a.nodes[e].pos;
     var st = settle(g, check(g, a, src, scrut, -1));
@@ -28,97 +33,30 @@ fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, ar
     // it (language §9.8).
     if !through { consume(g, a, src, scrut); }
     let u = g.types[st];
-    let match_base = g.cov_top;
     if failed(g) { return g.t_unit; }
     if u.k != TK.Enum && u.k != TK.Int { unsupported(g, pos, "a match over this type"); return g.t_unit; }
-    // The variants matched so far, as bits (no growable local lives across
-    // the recursive checks of the arms, §7.8).
-    var seen: u64 = 0;
     if u.k == TK.Enum && g.enums[u.a].n > 64 { unsupported(g, pos, "a match over an enum of more than 64 variants"); return g.t_unit; }
-    var wild = false;
-    var t = g.t_never;
-    for i in 0..arms.n {
-        let ai = hast::at(a, arms, i);
-        let arm = a.arms[ai];
-        if arm.expansion >= 0 { unsupported(g, arm.pos, "a const for arm"); return g.t_unit; }
-        if wild { error(g, arm.pos, "_ must be the last arm"); return g.t_unit; }
-        let mark = g.scopes.len;
-        let arm_base = g.cov_top;   // this arm's items' values start here
-        if arm.wild { wild = true; }
-        else if arm.binder >= 0 {
-            if u.k != TK.Enum { error(g, arm.pos, "a binder needs a match over an enum"); return g.t_unit; }
-            let v = find_variant(g, a, src, u.a, arm.variant);
-            if v < 0 { no_variant(g, a, src, arm.pos, u.a, arm.variant); return g.t_unit; }
-            if !g.vars[g.enums[u.a].first + v].payload {
-                var m: u8[>..] = [];
-                format(m, f"variant {name_text(a, src, arm.variant)} has no payload to bind");
-                error(g, arm.pos, m);
-                return g.t_unit;
-            }
-            if !fresh_variant(g, a, src, arm.pos, seen, v, arm.variant) { return g.t_unit; }
-            seen = seen | ((1 as u64) << v);
-            if arm.by_ref && !through && u.b != 1 {
-                // Fixed mode binds payloads by value only (§3.5, §8.1).
-                var m: u8[>..] = [];
-                format(m, f"cannot bind the payload of fixed-mode {name_text(a, src, g.enums[u.a].name)} by reference");
-                error(g, a.toks[arm.variant + 1].pos, m);
-                return g.t_unit;
-            }
-            g.arm_v[ai] = v;
-            let off = bind(g, arm.binder, mk(g, TK.Variant, u.a, v), false, arm.by_ref);
-            // The binder holds what the scrutinee holds (a copy of its
-            // views), or names its storage (§9.2).
-            let r = if arm.by_ref && is_place(g, a, scrut) { owner(g, a, scrut) } else { root(g, a, scrut) };
-            g.scopes[g.scopes.len - 1].rdepth = r.depth;
-            g.scopes[g.scopes.len - 1].rname = r.name;
-            g.nx[arm.body] = off;
-        } else {
-            for k in 0..arm.items.n {
-                let it = hast::at(a, arm.items, k);
-                let pi = a.patitems[it];
-                if u.k == TK.Enum {
-                    var name = -1;
-                    match a.nodes[pi.lo].e {
-                        Ident x => { if x.name.parts == 1 && pi.hi < 0 { name = x.name.tok; } },
-                        _ => {},
-                    }
-                    if name < 0 { error(g, a.nodes[pi.lo].pos, "a match over an enum names its variants"); return g.t_unit; }
-                    let v = find_variant(g, a, src, u.a, name);
-                    if v < 0 { no_variant(g, a, src, a.nodes[pi.lo].pos, u.a, name); return g.t_unit; }
-                    if !fresh_variant(g, a, src, a.nodes[pi.lo].pos, seen, v, name) { return g.t_unit; }
-                    seen = seen | ((1 as u64) << v);
-                    g.pat_v[it] = v;
-                } else {
-                    let lo, ok = pattern_const(g, a, src, pi.lo, st);
-                    if !ok { return g.t_unit; }
-                    g.pat_v[it] = lo as! i64;
-                    var hi = lo + 1;
-                    if pi.hi >= 0 {
-                        let h, ok2 = pattern_const(g, a, src, pi.hi, st);
-                        if !ok2 { return g.t_unit; }
-                        g.pat_hi[it] = h as! i64;
-                        hi = h;
-                    }
-                    if !pattern_selects(g, a, src, st, it, lo, hi, match_base, arm_base) { return g.t_unit; }
-                }
-            }
-        }
-        let cov_top = g.cov_top;
-        let bt = settle(g, check(g, a, src, arm.body, if t == g.t_never { want } else { t }));
-        g.cov_top = cov_top;
-        g.scopes.resize(mark);
-        t = join(g, a, src, a.nodes[arm.body].pos, t, bt);
-        if failed(g) { return g.t_unit; }
-    }
-    g.cov_top = match_base;
+    // (The variants matched so far are bits, and the arms' list grows on
+    // Prog: no growable local lives across the arms' recursive checks, §7.8.)
+    var cx = MatchCx { st: st, through: through, scrut: scrut, base: g.cov_top, want: want, t: g.t_never };
+    let mark = g.marms.len;
+    let ok = match_arms(g, a, src, cx, arms);
+    g.cov_top = cx.base;
+    let flat = hast::List { first: a.kids.len, n: g.marms.len - mark };
+    for i in mark..g.marms.len { a.kids.push(g.marms[i]); }
+    g.marms.resize(mark);
+    if !ok || failed(g) { return g.t_unit; }
+    if flat.n == 0 { error(g, pos, "match has no arms: its const for generated none"); return g.t_unit; }
+    a.nodes[e].e = hast::Expr.Match { scrutinee: scrut, arms: flat };
+    let t = literal_arms(g, a, src, flat, cx.t);
     // An arm's value converts to the joined float type (§6.3).
-    for i in 0..arms.n { let b = a.arms[hast::at(a, arms, i)].body; conv(g, b, settle(g, g.nty[b]), t); }
-    if u.k == TK.Int && !wild { error(g, pos, "a match over an integer needs a _ arm"); return g.t_unit; }
-    if u.k == TK.Enum && !wild {
+    for i in 0..flat.n { let b = a.arms[hast::at(a, flat, i)].body; conv(g, b, settle(g, g.nty[b]), t); }
+    if u.k == TK.Int && !cx.wild { error(g, pos, "integer match requires a _ arm"); return g.t_unit; }
+    if u.k == TK.Enum && !cx.wild {
         for k in 0..g.enums[u.a].n {
-            if (seen >> k) & 1 == 0 {
+            if (cx.seen >> k) & 1 == 0 {
                 var m: u8[>..] = [];
-                format(m, f"match is not exhaustive: missing {name_text(a, src, g.vars[g.enums[u.a].first + k].name)}");
+                format(m, f"match does not cover variant {name_text(a, src, g.enums[u.a].name)}.{name_text(a, src, g.vars[g.enums[u.a].first + k].name)}");
                 error(g, pos, m);
                 return g.t_unit;
             }
@@ -127,10 +65,113 @@ fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, ar
     return t;
 }
 
+// A match's state while its arms are checked: the scrutinee's type (an
+// enum or an integer), the variants seen (bits), the `_` arm, the joined
+// type, and the coverage records' base.
+struct MatchCx { st: i64, through: bool, scrut: i64, base: i64, want: i64, t: i64, seen: u64 = 0, wild: bool = false, wild_pos: i64 = -1 }
+
+// Checks arms in order, each a const for's expanded (constfor_arms.honk),
+// pushing the arms the match runs onto g.marms.
+fn match_arms(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, arms: hast::List) -> bool {
+    for i in 0..arms.n {
+        let ai = hast::at(a, arms, i);
+        let arm = a.arms[ai];
+        if cx.wild { error(g, cx.wild_pos, "_ must be the last match arm"); return false; }
+        if arm.expansion >= 0 { if !expand_arms(g, a, src, cx, arm.expansion) { return false; } continue; }
+        if !check_arm(g, a, src, cx, ai) { return false; }
+        g.marms.push(ai);
+    }
+    return true;
+}
+
+fn check_arm(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ai: i64) -> bool {
+    let arm = a.arms[ai];
+    let mark = g.scopes.len;
+    let arm_base = g.cov_top;   // this arm's items' values start here
+    if arm.wild { cx.wild = true; cx.wild_pos = arm.pos; }
+    else if arm.binder >= 0 {
+        if const_binder(g, a, src, arm.variant, arm.pos) || variant_owner(g, a, src, cx.st, arm.variant, arm.pos) { return false; }
+        if g.types[cx.st].k != TK.Enum { error(g, arm.pos, "a binder needs a match over an enum"); return false; }
+        let v = arm_variant(g, a, src, cx.st, arm.variant, arm.pos);
+        if v < 0 { return false; }
+        // (A variants<E> binder's arm binds each variant, payload or none.)
+        if !g.vars[g.enums[g.types[cx.st].a].first + v].payload && variant_binder(g, a, src, arm.variant) < 0 {
+            var m: u8[>..] = [];
+            format(m, f"variant {name_text(a, src, arm.variant)} has no payload to bind");
+            error(g, arm.pos, m);
+            return false;
+        }
+        if !fresh_variant(g, a, src, arm.pos, cx.seen, v, g.vars[g.enums[g.types[cx.st].a].first + v].name) { return false; }
+        cx.seen = cx.seen | ((1 as u64) << v);
+        if arm.by_ref && !cx.through && g.types[cx.st].b != 1 {
+            // Fixed mode binds payloads by value only (§3.5, §8.1).
+            var m: u8[>..] = [];
+            format(m, f"cannot bind the payload of fixed-mode {name_text(a, src, g.enums[g.types[cx.st].a].name)} by reference");
+            error(g, a.toks[arm.variant + 1].pos, m);
+            return false;
+        }
+        g.arm_v[ai] = v;
+        let off = bind(g, arm.binder, mk(g, TK.Variant, g.types[cx.st].a, v), false, arm.by_ref);
+        // The binder holds what the scrutinee holds (a copy of its
+        // views), or names its storage (§9.2).
+        let r = if arm.by_ref && is_place(g, a, cx.scrut) { owner(g, a, cx.scrut) } else { root(g, a, cx.scrut) };
+        g.scopes[g.scopes.len - 1].rdepth = r.depth;
+        g.scopes[g.scopes.len - 1].rname = r.name;
+        g.nx[arm.body] = off;
+    } else {
+        var listed: u64 = 0;
+        for k in 0..arm.items.n {
+            let it = hast::at(a, arm.items, k);
+            let pi = a.patitems[it];
+            if g.types[cx.st].k == TK.Enum {
+                var name = -1;
+                match a.nodes[pi.lo].e {
+                    Ident x => { if x.name.parts == 1 && pi.hi < 0 { name = x.name.tok; } },
+                    _ => {},
+                }
+                if name < 0 { error(g, a.nodes[pi.lo].pos, "ADT match arms are variant names (or _)"); return false; }
+                let v = arm_variant(g, a, src, cx.st, name, a.nodes[pi.lo].pos);
+                if v < 0 { return false; }
+                if (listed >> v) & 1 == 1 {
+                    var m: u8[>..] = [];
+                    format(m, f"variant {name_text(a, src, name)} is listed twice");
+                    error(g, a.nodes[pi.lo].pos, m);
+                    return false;
+                }
+                listed = listed | ((1 as u64) << v);
+                if !fresh_variant(g, a, src, a.nodes[pi.lo].pos, cx.seen, v, g.vars[g.enums[g.types[cx.st].a].first + v].name) { return false; }
+                cx.seen = cx.seen | ((1 as u64) << v);
+                g.pat_v[it] = v;
+            } else {
+                match a.nodes[pi.lo].e { Ident x => { if variant_owner(g, a, src, cx.st, x.name.tok, a.nodes[pi.lo].pos) { return false; } }, _ => {} }
+                let lo, ok = pattern_const(g, a, src, pi.lo, cx.st, pi.lo);
+                if !ok { return false; }
+                g.pat_v[it] = lo as! i64;
+                var hi = lo + 1;
+                if pi.hi >= 0 {
+                    let h, ok2 = pattern_const(g, a, src, pi.hi, cx.st, pi.lo);
+                    if !ok2 { return false; }
+                    g.pat_hi[it] = h as! i64;
+                    hi = h;
+                }
+                if !pattern_selects(g, a, src, cx.st, it, lo, hi, cx.base, arm_base) { return false; }
+            }
+        }
+    }
+    let cov_top = g.cov_top;
+    let bt = settle(g, check(g, a, src, arm.body, if cx.t == g.t_never { cx.want } else { cx.t }));
+    g.cov_top = cov_top;
+    g.scopes.resize(mark);
+    // An arm that supplies no value makes the match a statement (§2.3).
+    if (bt == g.t_unit && cx.t != g.t_never) || (cx.t == g.t_unit && bt != g.t_never) { cx.t = g.t_unit; }
+    else { cx.t = join(g, a, src, a.nodes[arm.body].pos, cx.t, bt); }
+    return !failed(g);
+}
+
 fn fresh_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, seen: u64, v: i64, name: i64) -> bool {
     if (seen >> v) & 1 == 1 {
         var m: u8[>..] = [];
-        format(m, f"variant {name_text(a, src, name)} is matched twice");
+        format(m, f"variant {name_text(a, src, name)} is already matched by an earlier arm");
         error(g, pos, m);
         return false;
     }
@@ -162,7 +203,9 @@ fn pattern_selects(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, it: i64, l
     while k < g.cov_top {
         if g.cov[k] <= last && l <= g.cov[k + 1] {
             var m: u8[>..] = [];
-            format(m, f"match patterns {pattern_text(a, src, a.patitems[g.cov[k + 2] as! i64])} and {pattern_text(a, src, pi)} overlap");
+            let other = pattern_text(a, src, a.patitems[g.cov[k + 2] as! i64]);
+            if other == pattern_text(a, src, pi) { format(m, f"match pattern {other} is listed twice"); }
+            else { format(m, f"match patterns {other} and {pattern_text(a, src, pi)} overlap"); }
             error(g, pos, m);
             return false;
         }
@@ -187,7 +230,11 @@ fn pattern_selects(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, it: i64, l
     }
     if covered && arm_base > match_base {
         var m: u8[>..] = [];
-        format(m, f"match pattern {pattern_text(a, src, pi)} never matches: earlier arms match all of its values");
+        m.append("match pattern ");
+        m.append(pattern_text(a, src, pi));
+        // A named constant shows its value.
+        match a.nodes[pi.lo].e { Ident _ => { if pi.hi < 0 { if signed_ik(g.types[t].a) { format(m, f" ({lo as! i64})"); } else { format(m, f" ({lo})"); } } }, _ => {} }
+        m.append(" never matches: earlier arms match all of its values");
         error(g, pos, m);
         return false;
     }
@@ -203,8 +250,16 @@ fn push_cov(g: Prog&, v: u64) {
 }
 
 // An integer pattern's constant: a literal, optionally negated, as the bits
-// of type t; it must fit t (§8.1). Named constants are not built yet.
-fn pattern_const(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> u64, bool {
+// of type t, or a named integer constant's; it must fit t (§8.1).
+fn pattern_misfit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    var m: u8[>..] = [];
+    m.append("match pattern does not fit the scrutinee type ");
+    type_name(g, a, src, t, m);
+    error(g, a.nodes[e].pos, m);
+}
+
+// (A misfit is reported at the pattern item, at: a range by its start.)
+fn pattern_const(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64, at: i64) -> u64, bool {
     var neg = false;
     var x = e;
     match a.nodes[e].e {
@@ -216,11 +271,36 @@ fn pattern_const(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> u
             let tk = a.toks[l.tok];
             var v: u64 = 0;
             if tk.kind == htok::Kind.CharLit { v = hlex::char_value(src, tk); } else { let w, ok = hlex::int_value(src, tk); v = w; }
-            if !const_fits(g, t, neg, v) { const_error(g, a, src, a.nodes[e].pos, neg, v, t); return 0, false; }
+            if !const_fits(g, t, neg, v) { pattern_misfit(g, a, src, at, t); return 0, false; }
             return if neg { 0 - v } else { v }, true;
         },
         _ => {},
     }
-    unsupported(g, a.nodes[e].pos, "a named constant in a pattern");
+    // A named constant or a const for binder (§3.1, §6.5): its value.
+    let ok, v = const_int(g, a, src, e, "match pattern", 0);
+    if !ok && !failed(g) { error(g, a.nodes[e].pos, "constant integer expression expected for match pattern"); }
+    if ok {
+        let mag = if v < 0 { (0 - v) as! u64 } else { v as! u64 };
+        if !const_fits(g, t, v < 0, mag) { pattern_misfit(g, a, src, at, t); return 0, false; }
+        return v as! u64, true;
+    }
     return 0, false;
+    return 0, false;
+}
+
+// The type a match's arms join at when literal ones sit beside typed ones:
+// the typed ones' (§6.3), the literal arms checked again at it.
+fn literal_arms(g: Prog&, a: hast::Ast&, src: const u8[:], flat: hast::List, t: i64) -> i64 {
+    var typed = g.t_never;
+    var lits = false;
+    for i in 0..flat.n {
+        let b = a.arms[hast::at(a, flat, i)].body;
+        if adapts(g, a, src, b) { lits = true; continue; }
+        let bt = settle(g, g.nty[b]);
+        if bt == g.t_never { continue; }
+        if typed == g.t_never { typed = bt; } else if widens(g, typed, bt) { typed = bt; } else if !widens(g, bt, typed) { return t; }
+    }
+    if !lits || typed == g.t_never || typed == t || !(is_int(g, typed) || is_float(g, typed)) || failed(g) { return t; }
+    for i in 0..flat.n { let b = a.arms[hast::at(a, flat, i)].body; if adapts(g, a, src, b) { check(g, a, src, b, typed); } }
+    return typed;
 }

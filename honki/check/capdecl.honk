@@ -1,0 +1,174 @@
+// Capability declarations (effects §3.1): their members, and a generic
+// capability's instantiations. `Emit<i64>` is a capability of its own, its
+// members' types read with the generic parameters naming the arguments; a
+// bare `Emit::emit(v)` names the instantiation in scope.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .generic;
+import .constfor;
+import .effects;
+import .instances;
+
+// The declared capabilities (§3.1); a generic one is a template.
+fn collect_caps(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..a.decls.len {
+        let d = a.decls[i];
+        match d.d {
+            Capability c => {
+                if c.name.parts != 1 { unsupported(g, d.pos, "a qualified capability"); return; }
+                g.caps.push(CapInfo { decl: i, name: c.name.tok, first: g.mems.len, n: 0, generic: c.generics.n > 0 });
+                if c.generics.n == 0 { cap_members(g, a, src, g.caps.len - 1); }
+                if failed(g) { return; }
+            },
+            CapGroup _ => {},   // a group names capabilities for rows, which honki does not judge yet
+            _ => {},
+        }
+    }
+}
+
+// Capability ci's members, typed in the environment in force with `Self`
+// naming its own instance (§3.7).
+fn cap_members(g: Prog&, a: hast::Ast&, src: const u8[:], ci: i64) {
+    var members = hast::List { first: 0, n: 0 };
+    match a.decls[g.caps[ci].decl].d { Capability c => { members = c.members; }, _ => {} }
+    let first = g.mems.len;
+    g.caps[ci].first = first;
+    let own = new_inst(g, a, src, ci, -1, -1, -1, true);
+    // Its members by name first: their types may name one another
+    // (`u32 in Self.nodes`), their result -1 till then.
+    for k in 0..members.n {
+        let md = hast::at(a, members, k);
+        match a.decls[md].d {
+            Fn m => {
+                if (m.f.generics.n > 0 && !position_typed(a, src, m.f)) || m.f.rets.n > 1 { unsupported(g, a.decls[md].pos, "a generic member or several results"); return; }
+                if m.f.has_verified { unsupported(g, a.decls[md].pos, "a verified capability member"); return; }
+                g.mems.push(MemInfo { decl: md, name: m.f.name.tok, effect: m.f.kind == hast::FnKind.Effect, pfirst: 0, pn: m.f.params.n, ret: -1, pos_ret: m.f.generics.n > 0 });
+            },
+            _ => {},
+        }
+    }
+    g.caps[ci].n = g.mems.len - first;
+    let lo, hi = tenv_extend(g, g.self_tok, g.insts[own].ty);
+    for k in 0..g.caps[ci].n {
+        match a.decls[g.mems[first + k].decl].d {
+            Fn m => {
+                let mlo, mhi = defaults_env(g, a, src, m.f);
+                let pf = g.pinfo.len;
+                for j in 0..m.f.params.n {
+                    let p = a.params[hast::at(a, m.f.params, j)];
+                    g.pinfo.push(PInfo { name: p.name, ty: resolve(g, a, src, p.ty), offset: 0, pred: -1, pos: p.pos });
+                }
+                g.mems[first + k].pfirst = pf;
+                g.mems[first + k].ret = if m.f.rets.n == 1 { resolve(g, a, src, hast::at(a, m.f.rets, 0)) } else { g.t_unit };
+                let rt = g.mems[first + k].ret;
+                if g.types[rt].k == TK.Ref && g.types[rt].b == 3 && !failed(g) {
+                    // A member lends nothing exclusively (§3.7).
+                    var msg: u8[>..] = [];
+                    format(msg, f"the result of capability member {name_text(a, src, m.f.name.tok)} cannot be excl");
+                    error(g, a.decls[g.mems[first + k].decl].pos, msg);
+                }
+                pop_env(g, mlo, mhi);
+            },
+            _ => {},
+        }
+    }
+    pop_env(g, lo, hi);
+}
+
+// Whether a generic member is typed by its position: each generic
+// parameter has a default, and the result is one of them (`fail<T = ()>
+// (msg: const u8[:]) -> T`, as the prelude's abort, effects §3.1).
+fn position_typed(a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool {
+    if f.rets.n != 1 { return false; }
+    for k in 0..f.generics.n { if a.generics[hast::at(a, f.generics, k)].default < 0 { return false; } }
+    match a.types[hast::at(a, f.rets, 0)].t {
+        Named n => {
+            if n.name.parts != 1 || n.args.n > 0 { return false; }
+            for k in 0..f.generics.n { if same_name(a, src, a.generics[hast::at(a, f.generics, k)].name, n.name.tok) { return true; } }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The environment with a member's generic parameters naming their
+// defaults, as its handlers are checked; the previous one, for pop_env.
+fn defaults_env(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> i64, i64 {
+    let lo = g.tenv_lo;
+    let hi = g.tenv_hi;
+    for k in 0..f.generics.n {
+        let gp = a.generics[hast::at(a, f.generics, k)];
+        let t = resolve(g, a, src, gp.default);
+        let l2, h2 = tenv_extend(g, gp.name, t);
+    }
+    return lo, hi;
+}
+
+// Generic capability c's instantiation for targs[first..]: made unless it is.
+fn inst_cap(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, first: i64) -> i64 {
+    var gens = hast::List { first: 0, n: 0 };
+    match a.decls[g.caps[c].decl].d { Capability x => { gens = x.generics; }, _ => {} }
+    for k in 0..g.caps.len { if g.caps[k].tmpl == c && same_targs(g, g.caps[k].targs, first, gens.n) { return k; } }
+    let ci = g.caps.len;
+    g.caps.push(CapInfo { decl: g.caps[c].decl, name: g.caps[c].name, first: g.mems.len, n: 0, tmpl: c, targs: first });
+    let lo, hi = push_env(g, a, gens, first);
+    cap_members(g, a, src, ci);
+    pop_env(g, lo, hi);
+    return ci;
+}
+
+// The type environment capability c's members are read in: its type
+// arguments' for an instantiation; the previous one, for pop_env.
+fn cap_env(g: Prog&, a: hast::Ast&, c: i64) -> i64, i64 {
+    let ci = g.caps[c];
+    if ci.tmpl < 0 { return g.tenv_lo, g.tenv_hi; }
+    var gens = hast::List { first: 0, n: 0 };
+    match a.decls[ci.decl].d { Capability x => { gens = x.generics; }, _ => {} }
+    return push_env(g, a, gens, ci.targs);
+}
+
+// The capability token t names with type arguments tyargs (`State<i64>`),
+// or -1 for none; a generic one with none is its template.
+fn cap_named(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tyargs: hast::List) -> i64 {
+    let c = find_cap(g, a, src, t);
+    if c < 0 || (!g.caps[c].generic && tyargs.n == 0) { return c; }
+    var gens = hast::List { first: 0, n: 0 };
+    match a.decls[g.caps[c].decl].d { Capability x => { gens = x.generics; }, _ => {} }
+    if tyargs.n == 0 { return c; }
+    if tyargs.n != gens.n {
+        var msg: u8[>..] = [];
+        format(msg, f"{name_text(a, src, t)} takes {gens.n} type argument(s), not {tyargs.n}");
+        error(g, a.toks[t].pos, msg);
+        return -1;
+    }
+    let first = g.targs.len;
+    for k in 0..tyargs.n { g.targs.push(-1); }
+    for k in 0..tyargs.n { g.targs[first + k] = resolve(g, a, src, hast::at(a, tyargs, k)); }
+    if failed(g) { return -1; }
+    return inst_cap(g, a, src, c, first);
+}
+
+// The instantiation of generic capability c a bare `C::m(...)` names here:
+// the innermost one installed in scope, else the one the function's
+// written row names, else the only one there is; -1 if none.
+fn cap_in_scope(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64) -> i64 {
+    let it = inst_of_cap(g, c);
+    if it >= 0 { return g.insts[g.types[it].a].cap; }
+    if g.cur >= 0 {
+        match a.decls[g.fns[g.cur].decl].d {
+            Fn f => {
+                for i in 0..f.f.rows.n {
+                    let it = a.rows[hast::at(a, f.f.rows, i)];
+                    if it.name.parts == 1 && same_name(a, src, it.name.tok, g.caps[c].name) && it.args.n > 0 { return cap_named(g, a, src, it.name.tok, it.args); }
+                }
+            },
+            _ => {},
+        }
+    }
+    var only = -1;
+    for k in 0..g.caps.len { if g.caps[k].tmpl == c { if only >= 0 { return -1; } only = k; } }
+    return only;
+}

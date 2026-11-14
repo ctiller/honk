@@ -1,0 +1,258 @@
+// What a shrink meets beyond its own statement (language §5.1, §5.2,
+// §9.6): the stores a loop's later iterations carry to it, the names a
+// nested function called after it uses, the length a shrink back under
+// append must restore, and what an excl lend freezes while it lives.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .generic;
+import .linear;
+import .roots;
+import .shrinks;
+
+// Whether resize sh, made under append, shrinks back to a recorded
+// length (§5.2): its argument is a `let` initialized to the length of the
+// identical path, from a variable that cannot be rebound (a parameter or a
+// `let`, §7.1) through its fields, and nothing binds the `let` by writable
+// reference.
+fn shrinks_back(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, nhi: i64) -> bool {
+    let m = sh.back;
+    let mt = text_of(a, src, m);
+    let rt = text_of(a, src, sh.recv);
+    var p = sh.recv;
+    var going = true;
+    while going {
+        match a.nodes[p].e {
+            Dot d => { p = d.obj; },
+            Ident _ => { going = false; },
+            _ => { return false; },
+        }
+    }
+    let root = text_of(a, src, p);
+    var init = -1;
+    for k in nlo..nhi {
+        if a.nodes[k].pos >= a.nodes[m].pos { continue; }
+        match a.nodes[k].e {
+            VarDecl v => {
+                if v.names.n != 1 { continue; }
+                let nm = name_text(a, src, hast::at(a, v.names, 0));
+                // A variable declared `var` here, reached under append: a
+                // reference binding, rebindable.
+                if nm == root && v.kind == hast::DeclKind.Var { return false; }
+                if nm == mt && v.kind == hast::DeclKind.Let && v.inits.n == 1 && (init < 0 || a.nodes[k].pos > a.nodes[init].pos) { init = k; }
+            },
+            _ => {},
+        }
+    }
+    if init < 0 { return false; }
+    var ok = false;
+    match a.nodes[init].e {
+        VarDecl v => {
+            let x = hast::at(a, v.inits, 0);
+            match a.nodes[x].e { Dot d => { ok = g.nres[x] == R_LEN && text_of(a, src, d.obj) == rt; }, _ => {} }
+        },
+        _ => {},
+    }
+    if !ok { return false; }
+    for k in nlo..nhi { if binds_writably(g, a, src, k, mt) { return false; } }
+    return true;
+}
+
+fn text_of(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] { return src[a.nodes[e].pos..a.nodes[e].end]; }
+
+// Whether node k binds the variable named nm by a writable reference:
+// `&nm`, `r .= nm`, or nm lent to a writable reference parameter.
+fn binds_writably(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, nm: const u8[:]) -> bool {
+    match a.nodes[k].e {
+        Unary u => { return u.op == htok::Kind.BitAnd && names(a, src, u.expr, nm); },
+        Assign x => { return x.op == htok::Kind.DotAssign && x.rhs.n == 1 && names(a, src, hast::at(a, x.rhs, 0), nm); },
+        Call c => {
+            if g.nres[k] != R_FN || g.naux[k] < 0 { return false; }
+            let f = g.fns[g.naux[k]];
+            var extra = 0;
+            match a.nodes[c.callee].e { Dot _ => { extra = 1; }, _ => {} }
+            for i in 0..c.args.n {
+                let x = hast::at(a, c.args, i);
+                if i + extra >= f.n || !names(a, src, strip_excl(a, x), nm) { continue; }
+                let pt = g.pinfo[f.first + extra + i].ty;
+                if pt >= 0 && g.types[pt].k == TK.Ref && g.types[pt].b != 1 { return true; }
+            }
+            return false;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn names(a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
+    match a.nodes[e].e { Ident _ => { return text_of(a, src, e) == nm; }, _ => {} }
+    return false;
+}
+
+// A local holding an excl lend (freeze sh): no use of the lent storage
+// directly while the holder is still used after it (§9.6).
+fn judge_freeze(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, from: i64, to: i64, nlo: i64, nhi: i64) {
+    let start = a.nodes[sh.node].end;
+    // Rebinding the holder ends its lend.
+    var stop = to;
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            Assign x => {
+                if x.op != htok::Kind.DotAssign || x.lhs.n != 1 || a.nodes[k].pos < start || a.nodes[k].pos >= stop { continue; }
+                let l = hast::at(a, x.lhs, 0);
+                if g.nres[l] == R_LOCAL && g.naux[l] == sh.xoff { stop = a.nodes[k].pos; }
+            },
+            _ => {},
+        }
+    }
+    var last = -1;
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos < start || n.pos >= stop || g.nres[k] != R_LOCAL || g.naux[k] != sh.xoff { continue; }
+        match n.e { Ident _ => { if effective(g, n.pos) > last { last = effective(g, n.pos); } }, _ => {} }
+    }
+    if last < 0 { return; }
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos < start || effective(g, n.pos) >= last || g.nres[k] != R_LOCAL { continue; }
+        if g.naux[k] != sh.t1 && g.naux[k] != sh.t2 { continue; }
+        match n.e { Ident _ => {}, _ => { continue; } }
+        var m: u8[>..] = [];
+        format(m, f"cannot use {src[n.pos..n.end]}: it is lent exclusively to {name_text(a, src, sh.arr)}");
+        error(g, n.pos, m);
+        return;
+    }
+}
+
+// The shrinks in loop e's body (shrinks[mark..]) against what its body
+// stored after them: a holder declared outside the loop and named in it
+// that the body left rooted in the shrunk array reaches the next
+// iteration's shrink (§5.1 rules 3 and 4, §9.2 loops).
+fn loop_carried(g: Prog&, a: hast::Ast&, e: i64, mark: i64) {
+    let lo = a.nodes[e].pos;
+    let hi = a.nodes[e].end;
+    let end = g.shrinks.len;
+    for i in mark..end {
+        if failed(g) { return; }
+        let sh = g.shrinks[i];
+        // (a break leaves only the innermost loop)
+        if sh.op == M_FREEZE || sh.op == M_MOVE || sh.exits || (sh.leaves && sh.from == lo) || sh.arr < 0 || sh.carried >= 0 { continue; }
+        let k0 = scope_by_name(g, sh.arr);
+        if k0 < 0 { continue; }
+        let first = g.held.len;
+        let wmark = g.hwhy.len;
+        find_holders(g, Root { depth: g.scopes[k0].depth, name: sh.arr }, false);
+        for c in 0..(g.held.len - first) / 2 {
+            let off = g.held[first + 2 * c];
+            let name = g.held[first + 2 * c + 1];
+            var known = false;
+            for q in 0..sh.n { if g.held[sh.first + 2 * q + 1] == name { known = true; } }
+            if known || a.toks[name].pos >= lo { continue; }
+            // Where the body names it last after the shrink: the store; and
+            // whether the next iteration reads it before the shrink.
+            var at = -1;
+            var read = false;
+            for k in 0..a.nodes.len {
+                let n = a.nodes[k];
+                if n.pos < lo || n.pos >= hi || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
+                match n.e { Ident _ => { if at < 0 || n.pos > a.nodes[sh.node].pos && n.pos > at { at = n.pos; } }, _ => { continue; } }
+                if n.pos < a.nodes[sh.node].pos && !assigned_at(a, k, lo, hi) { read = true; }
+            }
+            if at < 0 || emptied_first(g, a, e, off, a.nodes[sh.node].pos) { continue; }
+            // Judged after the shrink's own holders (judge_shrinks).
+            var c2 = sh;
+            c2.carried = at;
+            c2.n1 = name;
+            c2.n2 = if read { g.hwhy[first / 2 + c] } else { -1 };
+            c2.n = 0;
+            g.held.resize(first);
+            g.hwhy.resize(wmark);
+            g.shrinks.push(c2);
+            break;
+        }
+        g.held.resize(first);
+        g.hwhy.resize(wmark);
+    }
+}
+
+// Whether loop e's body overwrites the holder at frame offset off, in a
+// statement of its own before pos, on every iteration: what the previous
+// iteration stored there is gone by then (§5.1 emptied holders).
+fn emptied_first(g: Prog&, a: hast::Ast&, e: i64, off: i64, pos: i64) -> bool {
+    var body = -1;
+    match a.nodes[e].e { While w => { body = w.body; }, Loop l => { body = l.body; }, For f => { body = f.body; }, _ => {} }
+    if body < 0 { return false; }
+    match a.nodes[body].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                if a.nodes[s].pos >= pos { return false; }
+                match a.nodes[s].e {
+                    Assign x => {
+                        if x.lhs.n != 1 { continue; }
+                        let r = place_root(a, hast::at(a, x.lhs, 0));
+                        if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == off { return true; }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether node k (in a loop's span lo..hi) is the variable an assignment
+// writes whole, not a read of it.
+fn assigned_at(a: hast::Ast&, k: i64, lo: i64, hi: i64) -> bool {
+    for j in 0..a.nodes.len {
+        let n = a.nodes[j];
+        if n.pos < lo || n.pos >= hi { continue; }
+        match n.e { Assign x => { if x.lhs.n == 1 && hast::at(a, x.lhs, 0) == k { return true; } }, _ => {} }
+    }
+    return false;
+}
+
+// The scope declared by name token tok, or -1.
+fn scope_by_name(g: Prog&, tok: i64) -> i64 {
+    for k in 0..g.scopes.len { if g.scopes[k].name == tok { return k; } }
+    return -1;
+}
+
+// Whether a nested function that names holder `name` is called after
+// shrink sh: its call uses it (§5.1 liveness).
+fn nested_use(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool {
+    let nm = name_text(a, src, name);
+    // (a call shrinking through a nested function: that call too)
+    let after = if sh.op == M_CALL { a.nodes[sh.node].pos } else { a.nodes[sh.node].end };
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            DeclStmt d => {
+                let dn = a.decls[d.decl];
+                if dn.pos < from || dn.pos >= to || dn.pos < a.toks[name].pos { continue; }
+                let f = fn_decl_of(a, d.decl);
+                if f.name.tok < 0 { continue; }
+                var names = false;
+                for j in nlo..nhi {
+                    let n = a.nodes[j];
+                    if n.pos < dn.pos || n.end > dn.end { continue; }
+                    match n.e { Ident _ => { if text_of(a, src, j) == nm { names = true; } }, _ => {} }
+                }
+                if !names { continue; }
+                let fname = name_text(a, src, f.name.tok);
+                for j in nlo..nhi {
+                    let n = a.nodes[j];
+                    if n.pos < after || n.pos >= to || (n.pos >= dn.pos && n.pos < dn.end) { continue; }
+                    match n.e { Call c => { match a.nodes[c.callee].e { Ident _ => { if text_of(a, src, c.callee) == fname { return true; } }, _ => {} } }, _ => {} }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}

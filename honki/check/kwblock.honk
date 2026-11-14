@@ -1,0 +1,135 @@
+// `block { ... }` (language §6.4): an expression a break leaves with its
+// value, counted among the loops a break may leave but a continue passes
+// through.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .roots;
+import .floats;
+
+// A `block` counts in g.loops as this many loops: a break target that a
+// continue passes through (§6.4).
+let BLOCK_LOOP: i64 = 1048576;
+
+fn in_loop(g: Prog&, a: hast::Ast&, e: i64, what: const u8[:]) {
+    let n = if what[0] == 'b' { g.loops } else { g.loops % BLOCK_LOOP };
+    if n == 0 && g.in_cfx {
+        error(g, a.nodes[e].pos, if what[0] == 'b' { "break cannot cross a const for expansion boundary" } else { "continue cannot cross a const for expansion boundary" });
+        return;
+    }
+    if n == 0 { error(g, a.nodes[e].pos, what); }
+}
+
+// `block { ... }` (§6.4): its value is its tail's, or a break's; the
+// breaks either all carry a value, agreeing with the tail, or none does.
+fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast::List, tail: i64, want: i64) -> i64 {
+    let bt = g.brk_ty;
+    g.brk_ty = if want >= 0 { want } else { -1 };
+    g.loops += BLOCK_LOOP;
+    g.kblk++;
+    let kb = g.kb; let kl = g.kb_loops; let kd = g.kb_depth; let kn = g.kb_breaks;
+    g.kb_breaks = 0;
+    g.kb = e; g.kb_loops = g.loops; g.kb_depth = g.depth;
+    let blm = g.brk_lm; g.brk_lm = g.brk_n;
+    let t = check_block(g, a, src, stmts, tail, want);
+    g.brk_n = g.brk_lm; g.brk_lm = blm;
+    g.kb = kb; g.kb_loops = kl; g.kb_depth = kd;
+    g.kblk--;
+    g.loops -= BLOCK_LOOP;
+    let vt = g.brk_ty;
+    g.brk_ty = bt;
+    let brk = g.kb_breaks > 0;
+    g.kb_breaks = kn;
+    if vt < 0 || !brk || failed(g) { return t; }
+    if t == g.t_never { return vt; }
+    if tail < 0 { no_tail(g, a, src, e); return vt; }
+    // (A literal tail adapts to the breaks' type, as at a destination.)
+    let tt = if !widens(g, t, vt) && adapts(g, a, src, tail) { check(g, a, src, tail, vt) } else { t };
+    if !widens(g, tt, vt) && !failed(g) { mismatch(g, a, src, a.nodes[tail].pos, vt, tt); }
+    return vt;
+}
+
+// A block whose value is wanted falls through with none (§2.3, §6.4):
+// reported at its `{`.
+fn no_tail(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var at = a.nodes[e].pos;
+    while at < src.len && src[at] != '{' { at++; }
+    if !failed(g) { error(g, at, "block used as a value must end in an expression"); }
+}
+
+// A break value of type t that the breaks so far do not take: when all of
+// them and it are literals, they join as literals do (`break 1` and `break
+// 2.5` are f64s, §6.3), and the earlier ones are checked again at t.
+fn break_join(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64) -> bool {
+    if g.brk_n == g.brk_lm || !widens(g, g.brk_ty, t) || !adapts(g, a, src, v) { return false; }
+    for i in g.brk_lm..g.brk_n { if !adapts(g, a, src, g.brk_vals[i]) { return false; } }
+    g.brk_ty = t;
+    for i in g.brk_lm..g.brk_n { let x = g.brk_vals[i]; conv(g, x, check(g, a, src, x, t), t); }
+    return true;
+}
+
+fn note_break(g: Prog&, v: i64) {
+    if g.brk_n < g.brk_vals.len { g.brk_vals[g.brk_n] = v; } else { g.brk_vals.push(v); }
+    g.brk_n++;
+}
+
+// The type two branches join at (§6.4): never gives way to the other.
+fn join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> i64 {
+    if x == g.t_never { return y; }
+    if y == g.t_never { return x; }
+    if widens(g, x, y) { return y; }
+    if widens(g, y, x) { return x; }
+    // Index types of different arrays join as plain integers (§3.11).
+    if is_int(g, x) && is_int(g, y) && (g.types[x].b != 0 || g.types[y].b != 0) {
+        let px = plain(g, x);
+        let py = plain(g, y);
+        if widens(g, px, py) { return py; }
+        if widens(g, py, px) { return px; }
+    }
+    // Different variants of one ADT join at the ADT (§8.2).
+    let u = g.types[x];
+    let v = g.types[y];
+    if (u.k == TK.Variant || u.k == TK.Enum) && (v.k == TK.Variant || v.k == TK.Enum) && u.a == v.a { return mk(g, TK.Enum, u.a, 0); }
+    if !failed(g) {
+        var m: u8[>..] = [];
+        m.append("branches have mismatched types: ");
+        type_name(g, a, src, x, m);
+        m.append(" vs ");
+        type_name(g, a, src, y, m);
+        error(g, pos, m);
+    }
+    return x;
+}
+
+// The type an if's branches (tb of type t, eb of f) join at, each
+// converted to it: a destination's float type when each is a literal or
+// an integer (§6.3: the width follows the destination), a literal branch
+// checked again at it.
+fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb: i64, t: i64, f: i64, want: i64) -> i64 {
+    var j = join(g, a, src, pos, t, f);
+    var tt = t;
+    var ft = f;
+    let ta = adapts(g, a, src, bare_tail(a, tb));
+    let fa = adapts(g, a, src, bare_tail(a, eb));
+    if !failed(g) && want >= 0 && is_float(g, want) && is_float(g, j) && j != want && (ta || is_int(g, t)) && (fa || is_int(g, f)) {
+        if ta { tt = check(g, a, src, tb, want); }
+        if fa { ft = check(g, a, src, eb, want); }
+        j = want;
+    } else if !failed(g) && ta && !fa && f != j && f != g.t_never && (is_int(g, f) || is_float(g, f)) {
+        // A literal branch beside a typed one takes its type (§6.3).
+        tt = check(g, a, src, tb, f);
+        if !failed(g) { j = f; }
+    }
+    conv(g, tb, tt, j);
+    conv(g, eb, ft, j);
+    return j;
+}
+
+// A branch `{ e }`'s e, else the branch.
+fn bare_tail(a: hast::Ast&, b: i64) -> i64 {
+    match a.nodes[b].e { Block x => { if x.stmts.n == 0 && x.tail >= 0 && !x.keyword { return x.tail; } }, _ => {} }
+    return b;
+}

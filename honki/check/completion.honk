@@ -1,0 +1,124 @@
+// Normal completion inference (language §7.3): whether a function can
+// resume its caller. One whose every path ends execution (exit,
+// native_stack_overflow_abort), loops forever, ends in unwind, or calls
+// only functions that do not resume, does not: a call of it is a value of type never. A plain return
+// anywhere in it resumes; a capability member's call, abort's included,
+// is assumed to; and a call back into the cycle being judged is assumed to.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .generic;
+import .stmt;
+
+// Whether function f cannot resume its caller (memo in Prog.nores: 0
+// unknown, 1 being judged, 2 resumes, 3 does not).
+fn no_resume(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> bool {
+    while g.nores.len < g.fns.len { g.nores.push(0); }
+    let m = g.nores[f];
+    if m != 0 { return m == 3; }
+    g.nores[f] = 1;
+    let fd = fn_decl_of(a, g.fns[f].decl);
+    let nm = name_text(a, src, g.fns[f].name);
+    let r = fd.body >= 0 && !plain_return(a, src, fd.body, nm) && never_completes(g, a, src, fd.body, nm, 0);
+    g.nores[f] = if r { 3 } else { 2 };
+    return r;
+}
+
+// Whether the source of e holds a `return` of function fname's own: not
+// one in a nested function, nor a `return … from` another (§7.9). (A
+// block literal's return is its writer's, §7.6.)
+fn plain_return(a: hast::Ast&, src: const u8[:], e: i64, fname: const u8[:]) -> bool {
+    let from = a.nodes[e].pos;
+    let to = a.nodes[e].end;
+    // (The tokens are in source order: the first at or after `from`.)
+    var lo = 0;
+    var hi = a.toks.len;
+    while lo < hi { let mid = (lo + hi) / 2; if a.toks[mid].pos < from { lo = mid + 1; } else { hi = mid; } }
+    var t = lo;
+    while t < a.toks.len && a.toks[t].pos < to {
+        let k = a.toks[t].kind;
+        if k == htok::Kind.Fn && t + 1 < a.toks.len && a.toks[t + 1].kind == htok::Kind.Ident {
+            // A nested function: past its body.
+            var j = t;
+            while j < a.toks.len && a.toks[j].kind != htok::Kind.LCurly { j++; }
+            var depth = 0;
+            while j < a.toks.len {
+                if a.toks[j].kind == htok::Kind.LCurly { depth++; }
+                if a.toks[j].kind == htok::Kind.RCurly { depth--; if depth == 0 { break; } }
+                j++;
+            }
+            t = j + 1;
+            continue;
+        }
+        if k == htok::Kind.Return && !returns_elsewhere(a, src, t, to, fname) { return true; }
+        t++;
+    }
+    return false;
+}
+
+// Whether the `return` at token t names another function with `from`.
+fn returns_elsewhere(a: hast::Ast&, src: const u8[:], t: i64, to: i64, fname: const u8[:]) -> bool {
+    var j = t + 1;
+    var depth = 0;
+    while j < a.toks.len && a.toks[j].pos < to {
+        let k = a.toks[j].kind;
+        if k == htok::Kind.LCurly || k == htok::Kind.LParen || k == htok::Kind.LBracket { depth++; }
+        if k == htok::Kind.RCurly || k == htok::Kind.RParen || k == htok::Kind.RBracket { if depth == 0 { return false; } depth--; }
+        if depth == 0 && k == htok::Kind.Semi { return false; }
+        if depth == 0 && k == htok::Kind.Ident && hast::text(a, src, j) == "from" && j + 1 < a.toks.len {
+            return hast::text(a, src, j + 1) != fname;
+        }
+        j++;
+    }
+    return false;
+}
+
+// Whether evaluating e never completes normally (in function fname).
+fn never_completes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, fname: const u8[:], depth: i64) -> bool {
+    if e < 0 || depth > 64 { return false; }
+    match a.nodes[e].e {
+        Block b => {
+            for i in 0..b.stmts.n { if never_completes(g, a, src, hast::at(a, b.stmts, i), fname, depth + 1) { return !b.keyword || !breaks(a, e); } }
+            return b.tail >= 0 && never_completes(g, a, src, b.tail, fname, depth + 1);
+        },
+        Call c => { return call_never(g, a, src, c.callee); },
+        Become b => { return never_completes(g, a, src, b.call, fname, depth + 1); },
+        Unwind _ => { return true; },
+        // (`return ... from` another function leaves this one without
+        // resuming its caller, §7.9.)
+        Return r => { return r.from.tok >= 0 && name_text(a, src, r.from.tok) != fname; },
+        If x => {
+            if never_completes(g, a, src, x.cond, fname, depth + 1) { return true; }
+            return x.else_b >= 0 && never_completes(g, a, src, x.then_b, fname, depth + 1) && never_completes(g, a, src, x.else_b, fname, depth + 1);
+        },
+        Loop l => { return !breaks(a, l.body); },
+        Match m => {
+            if m.arms.n == 0 { return false; }
+            for i in 0..m.arms.n { if !never_completes(g, a, src, a.arms[hast::at(a, m.arms, i)].body, fname, depth + 1) { return false; } }
+            return true;
+        },
+        VarDecl v => { for i in 0..v.inits.n { if never_completes(g, a, src, hast::at(a, v.inits, i), fname, depth + 1) { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether a call of what callee names never returns: exit, or functions
+// of its name none of which resumes.
+fn call_never(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> bool {
+    var tok = -1;
+    match a.nodes[callee].e { Ident x => { tok = leaf(x.name); }, _ => { return false; } }
+    let nm = name_text(a, src, tok);
+    var found = false;
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.name < 0 || fi.blk >= 0 || name_text(a, src, fi.name) != nm { continue; }
+        match fi.kind { Plain => {}, _ => { return false; } }
+        found = true;
+        if !no_resume(g, a, src, f) { return false; }
+    }
+    if found { return true; }
+    return nm == "exit" || nm == "native_stack_overflow_abort";
+}

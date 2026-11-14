@@ -5,6 +5,7 @@
 // arguments from its arguments' types; a literal binds what nothing else
 // does at its default type.
 namespace hchk;
+import .fields;
 import syntax.ast;
 import syntax.token;
 import .types;
@@ -15,11 +16,14 @@ import .expr;
 import .call;
 import .clone;
 import .linear;
+import .array;
+import .places;
+import .instances;
 
 // Grows the per-node, per-arm, per-pattern, per-step and per-declaration
 // facts to cover syntax copied since.
 fn grow_facts(g: Prog&, a: hast::Ast&) {
-    while g.nty.len < a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nfirst.push(false); g.nconv.push(-1); }
+    while g.nty.len < a.nodes.len { g.nty.push(-1); g.nres.push(R_NONE); g.naux.push(0); g.nref.push(false); g.nx.push(-1); g.nmv.push(false); g.nfh.push(-1); g.nwant.push(false); g.nborrow.push(false); g.nfirst.push(false); g.nconv.push(-1); }
     while g.arm_v.len < a.arms.len { g.arm_v.push(-1); }
     while g.pat_v.len < a.patitems.len { g.pat_v.push(-1); g.pat_hi.push(-1); }
     while g.calc_ty.len < a.calcs.len { g.calc_ty.push(-1); }
@@ -120,7 +124,7 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
     let fd = fn_decl_of(a, g.fns[f].decl);
     let gens = fd.generics;
     let pos = a.nodes[e].pos;
-    if tyargs.n > gens.n { error(g, pos, "too many type arguments"); return -1; }
+    if tyargs.n > written_generics(a, fd) { error(g, pos, "too many explicit type arguments"); return -1; }
     let first = g.targs.len;
     for k in 0..gens.n { g.targs.push(-1); }
     // Home sources of function-value parameters (funval.honk).
@@ -135,41 +139,61 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
     }
     let extra = if recv >= 0 { 1 } else { 0 };
     let nvals = fd.params.n - extra;
-    if args.n < nvals { return -2; }   // the caller reports the arity
-    g.fha[hb] = nvals;
+    // Trailing parameters a call omits take their defaults, which bind no
+    // type argument (§7.1).
+    var nv = nvals;
+    if args.n < nvals {
+        for i in args.n + extra..fd.params.n { if a.params[hast::at(a, fd.params, i)].default < 0 { return -2; } }   // the caller reports the arity
+        nv = args.n;
+    }
+    g.fha[hb] = nv;
     // Typed arguments first, then literals at their default types.
     for pass in 0..2 {
-        for i in 0..fd.params.n {
+        for i in 0..nv + extra {
             let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
-            if a.params[hast::at(a, fd.params, i)].ty < 0 { unsupported(g, a.params[hast::at(a, fd.params, i)].pos, "an untyped parameter"); return -1; }
-            let lit = flexible(a, x) || empty_literal(a, x);
+            let lit = flexible(a, x) || empty_literal(a, x) || lit_branches(g, a, src, x);
             if (pass == 0) == lit { continue; }
             if pass == 1 && empty_literal(a, x) { continue; }
-            let t = settle(g, check(g, a, src, x, -1));
+            var t = settle(g, check(g, a, src, x, -1));
             if failed(g) { return -1; }
+            t = untyped_arg(g, a, fd, i, x, t);
             unify(g, a, src, gens, first, a.params[hast::at(a, fd.params, i)].ty, t);
         }
     }
     // Extra arguments, then a trailing block, bind function values (§7.6).
     var next = 0;
-    for j in nvals..args.n + 1 {
+    for j in nv..args.n + 1 {
         let x = if j < args.n { hast::at(a, args, j) } else { trailing };
         if x < 0 { continue; }
         while next < gens.n && g.targs[first + next] != -1 { next++; }
         if next >= gens.n { return -2; }
         let v, hk, hx = fn_binding(g, a, src, x);
-        if v > -2 { error(g, a.nodes[x].pos, "an argument to a function-value parameter is a function name or a block literal"); return -1; }
+        if v > -2 { error(g, a.nodes[x].pos, "a function value must be a function name or block literal"); return -1; }
         g.targs[first + next] = v;
         g.fha[hb + 1 + 2 * next] = hk;
         g.fha[hb + 2 + 2 * next] = hx;
     }
-    g.fextra = args.n - nvals;
+    g.fextra = args.n - nv;
     for k in 0..gens.n {
         if g.targs[first + k] != -1 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
-        if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
+        let dt = default_targ(g, a, src, gp);
+        if dt >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
-        format(m, f"cannot infer type argument {name_text(a, src, gp.name)} of {name_text(a, src, fd.name.tok)}: write it");
+        let ip = implicit_param(a, fd, k);
+        var dp = -1;
+        for i in nv + extra..fd.params.n { if dp < 0 && mentions(a, src, a.params[hast::at(a, fd.params, i)].ty, gp.name) { dp = i; } }
+        // (An argument's type that no T makes the parameter's: f does not
+        // match the call, §7.1.)
+        var given = false;
+        for i in 0..nv + extra { if mentions(a, src, a.params[hast::at(a, fd.params, i)].ty, gp.name) { given = true; } }
+        if ip < 0 && given {
+            var text = name_text(a, src, fd.name.tok);
+            match a.nodes[e].e { Call c => { if recv < 0 { text = src[a.nodes[c.callee].pos..a.nodes[c.callee].end]; } }, _ => {} }
+            format(m, f"no matching overload for call to {text}");
+        } else if ip >= 0 { format(m, f"cannot infer a type for argument {ip + 1}"); }
+        else if dp >= 0 { format(m, f"cannot infer {name_text(a, src, gp.name)}, which the default of parameter {name_text(a, src, a.params[hast::at(a, fd.params, dp)].name)} does not decide"); }
+        else { format(m, f"cannot infer type argument {name_text(a, src, gp.name)} of {name_text(a, src, fd.name.tok)}: write it"); }
         error(g, pos, m);
         return -1;
     }
@@ -177,6 +201,13 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
     for k in 0..gens.n { if g.targs[first + k] <= -2 { any = true; } }
     if any { g.nfh[e] = hb; }
     return instantiate_fn(g, a, src, f, first, pos);
+}
+
+// The type an untyped parameter i of fd takes from argument x of type t
+// (§4.1): a non-fixed lvalue binds by reference, read-only where it is.
+fn untyped_arg(g: Prog&, a: hast::Ast&, fd: hast::FnDecl, i: i64, x: i64, t: i64) -> i64 {
+    if !untyped(a, fd, i) || g.types[t].k == TK.Ref || !non_fixed(g, t) || rvalue(g, a, x) || !is_place(g, a, x) { return t; }
+    return mk(g, TK.Ref, t, if read_only_path(g, a, x) { 1 } else { 0 });
 }
 
 fn empty_literal(a: hast::Ast&, e: i64) -> bool {
@@ -236,21 +267,36 @@ fn instantiate_struct(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, first: 
         if g.structs[k].tmpl == s && same_targs(g, g.structs[k].targs, first, gens.n) { return mk(g, TK.Struct, k, 0); }
     }
     let tmpl = g.structs[s];
+    // Each instance a field of the one before needs: no more than 16 (§3.2).
+    var chain = 0;
+    for i in 0..g.inst_n { let x = g.inst_stack[i]; if x < 0 && g.structs[-1 - x].tmpl == s { chain++; } }
+    if chain >= 16 { long_struct_chain(g, a, src, s, first, gens.n); return g.t_unit; }
     var fields = hast::List { first: 0, n: 0 };
     var dreq = -1;
     match a.decls[tmpl.decl].d { Struct sd => { fields = sd.fields; dreq = sd.dreq; }, _ => {} }
     let k = g.structs.len;
-    g.structs.push(SInfo { decl: tmpl.decl, name: tmpl.name, first: g.flds.len, n: fields.n, size: 0, done: false,
+    g.structs.push(SInfo { decl: tmpl.decl, name: tmpl.name, first: g.flds.len, n: 0, size: 0, done: false,
         tracked: tmpl.tracked, dreq: -1, tmpl: s, targs: first, root: tmpl.root });
+    note_pads(g, a, k, fields);
+    fields = real_fields(a, fields);
+    g.structs[k].n = fields.n;
     let t = mk(g, TK.Struct, k, 0);
     let lo, hi = push_env(g, a, gens, first);
     // Every field's type first: resolving one may record another instance.
     let base = g.tpool.len;
+    if g.inst_n < g.inst_stack.len { g.inst_stack[g.inst_n] = -1 - k; } else { g.inst_stack.push(-1 - k); }
+    g.inst_n++;
     for i in 0..fields.n { g.tpool.push(resolve(g, a, src, a.fields[hast::at(a, fields, i)].ty)); }
+    g.inst_n--;
+    if failed(g) { g.structs[k].n = 0; pop_env(g, lo, hi); return t; }   // (left unmade)
     g.structs[k].first = g.flds.len;
     for i in 0..fields.n {
         let fl = a.fields[hast::at(a, fields, i)];
-        g.flds.push(FInfo { name: fl.name, ty: g.tpool[base + i], offset: 0, default: fl.default, pos: fl.pos });
+        let ft = g.tpool[base + i];
+        var cnst = false;
+        if fl.ty >= 0 && g.types[ft].k != TK.Slice && g.types[ft].k != TK.Ref { match a.types[fl.ty].right { Const => { cnst = true; }, _ => {} } }
+        match fl.mode { Const => { cnst = true; }, _ => {} }
+        g.flds.push(FInfo { name: fl.name, ty: ft, offset: 0, default: fl.default, pos: fl.pos, cnst: cnst, lt: let_field(fl) });
         no_nested_root(g, a, src, a.decls[tmpl.decl].pos, g.tpool[base + i]);
     }
     layout(g, a, src, k, 0);
@@ -277,11 +323,19 @@ fn instantiate_enum(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64, first: i
         if g.enums[k].tmpl == en && same_targs(g, g.enums[k].targs, first, gens.n) { return mk(g, TK.Enum, k, 0); }
     }
     let tmpl = g.enums[en];
+    // Each instance a field of the one before needs: no more than 16 (§3.2).
+    var chain = 0;
+    for i in 0..g.inst_n { let x = g.inst_stack[i]; if x >= 0 && g.enums[x].tmpl == en { chain++; } }
+    if chain >= 16 { long_chain(g, a, src, en); return g.t_unit; }
     let k = g.enums.len;
     g.enums.push(EInfo { decl: tmpl.decl, name: tmpl.name, first: 0, n: 0, size: 0, done: false, tracked: tmpl.tracked, tmpl: en, targs: first });
     let t = mk(g, TK.Enum, k, 0);
     let lo, hi = push_env(g, a, gens, first);
+    if g.inst_n < g.inst_stack.len { g.inst_stack[g.inst_n] = k; } else { g.inst_stack.push(k); }
+    g.inst_n++;
     enum_variants(g, a, src, k);
+    g.inst_n--;
+    if failed(g) { pop_env(g, lo, hi); return t; }
     layout_enum(g, a, src, k, 0);
     // Each variant's discharge predicate, checked for this instance.
     for v in 0..g.enums[k].n {
@@ -312,7 +366,7 @@ fn infer_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, en: i64, v
             gens = ed.generics;
             for k in 0..ed.variants.n {
                 let v = a.variants[hast::at(a, ed.variants, k)];
-                if same_name(a, src, v.name, vname) { fields = v.fields; }
+                if same_name(a, src, v.name, vname) { fields = real_fields(a, v.fields); }
             }
         },
         _ => {},
@@ -338,9 +392,12 @@ fn infer_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, en: i64, v
     for k in 0..gens.n {
         if g.targs[first + k] >= 0 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
-        if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
+        let dt = default_targ(g, a, src, gp);
+        if dt >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
-        format(m, f"cannot infer type argument {name_text(a, src, gp.name)} of {name_text(a, src, g.enums[en].name)}: write it");
+        // (A variant named bare, E.B, has nothing to infer from: §7.7.)
+        if inits.n == 0 { format(m, f"generic enum {name_text(a, src, g.enums[en].name)} needs type arguments to name a variant"); }
+        else { format(m, f"cannot infer type argument {name_text(a, src, gp.name)} of {name_text(a, src, g.enums[en].name)}: write it"); }
         error(g, pos, m);
         return -1;
     }
@@ -358,13 +415,39 @@ fn enum_type_args(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64, args: hast
     for k in 0..args.n { g.targs[first + k] = resolve(g, a, src, hast::at(a, args, k)); }
     for k in args.n..gens.n {
         let gp = a.generics[hast::at(a, gens, k)];
-        if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
+        let dt = default_targ(g, a, src, gp);
+        if dt >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         format(m, f"{name_text(a, src, g.enums[en].name)} needs its type argument {name_text(a, src, gp.name)}");
         error(g, pos, m);
         return g.t_unit;
     }
+    g.inst_pos = pos;
     return instantiate_enum(g, a, src, en, first);
+}
+
+// Generic struct s's instances chained too deep: the one being made (its
+// arguments at targs[first..]), and the first three.
+fn long_struct_chain(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, first: i64, n: i64) {
+    var m: u8[>..] = [];
+    let nm = name_text(a, src, g.structs[s].name);
+    format(m, f"instantiating {nm}<");
+    for i in 0..n { if i > 0 { m.append(", "); } type_name(g, a, src, g.targs[first + i], m); }
+    format(m, f"> would chain more than 16 instantiations of {nm}, each needed by the one before (");
+    var shown = 0;
+    for i in 0..g.inst_n { let x = g.inst_stack[i]; if x < 0 && g.structs[-1 - x].tmpl == s && shown < 3 { type_name(g, a, src, mk(g, TK.Struct, -1 - x, 0), m); m.append(", "); shown++; } }
+    m.append("...)");
+    error(g, g.inst_pos, m);
+}
+
+// Generic enum en's instances chained too deep, the first three named.
+fn long_chain(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64) {
+    var m: u8[>..] = [];
+    format(m, f"would chain more than 16 instantiations of {name_text(a, src, g.enums[en].name)}, each needed by the one before (");
+    var shown = 0;
+    for i in 0..g.inst_n { let x = g.inst_stack[i]; if x >= 0 && g.enums[x].tmpl == en && shown < 3 { type_name(g, a, src, mk(g, TK.Enum, x, 0), m); m.append(", "); shown++; } }
+    m.append("...)");
+    error(g, g.inst_pos, m);
 }
 
 // The type arguments of a generic struct named without them, at a
@@ -373,7 +456,7 @@ fn infer_struct_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: i64, i
     if want >= 0 && g.types[want].k == TK.Struct && g.structs[g.types[want].a].tmpl == s { return want; }
     let gens = struct_generics(a, g.structs[s].decl);
     var fields = hast::List { first: 0, n: 0 };
-    match a.decls[g.structs[s].decl].d { Struct sd => { fields = sd.fields; }, _ => {} }
+    match a.decls[g.structs[s].decl].d { Struct sd => { fields = real_fields(a, sd.fields); }, _ => {} }
     let first = g.targs.len;
     for k in 0..gens.n { g.targs.push(-1); }
     for pass in 0..2 {
@@ -395,30 +478,34 @@ fn infer_struct_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: i64, i
     for k in 0..gens.n {
         if g.targs[first + k] >= 0 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
-        if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
+        let dt = default_targ(g, a, src, gp);
+        if dt >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
-        format(m, f"cannot infer type argument {name_text(a, src, gp.name)} of {name_text(a, src, g.structs[s].name)}: write it");
+        format(m, f"cannot infer generic parameter {name_text(a, src, gp.name)} of {name_text(a, src, g.structs[s].name)}; use {name_text(a, src, g.structs[s].name)}<...> {{ }}");
         error(g, a.nodes[e].pos, m);
         return g.t_unit;
     }
+    g.inst_pos = a.nodes[e].pos;
     return instantiate_struct(g, a, src, s, first);
 }
 
 // A named generic struct's type from its written type arguments.
 fn struct_type_args(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, args: hast::List, pos: i64) -> i64 {
     let gens = struct_generics(a, g.structs[s].decl);
-    if args.n > gens.n { error(g, pos, "too many type arguments"); return g.t_unit; }
+    if args.n > gens.n { var m: u8[>..] = []; format(m, f"struct {name_text(a, src, g.structs[s].name)} takes {gens.n} type argument(s), {args.n} given"); error(g, pos, m); return g.t_unit; }
     let first = g.targs.len;
     for k in 0..gens.n { g.targs.push(-1); }
     for k in 0..args.n { g.targs[first + k] = resolve(g, a, src, hast::at(a, args, k)); }
     for k in args.n..gens.n {
         let gp = a.generics[hast::at(a, gens, k)];
-        if gp.default >= 0 { g.targs[first + k] = resolve(g, a, src, gp.default); continue; }
+        let dt = default_targ(g, a, src, gp);
+        if dt >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         format(m, f"{name_text(a, src, g.structs[s].name)} needs its type argument {name_text(a, src, gp.name)}");
         error(g, pos, m);
         return g.t_unit;
     }
+    g.inst_pos = pos;
     return instantiate_struct(g, a, src, s, first);
 }
 
@@ -441,6 +528,109 @@ fn restore_fn_state(g: Prog&, s: FnState) {
 fn type_param_named(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> bool {
     match a.types[tn].t {
         Named n => { return n.name.parts == 1 && !n.name.global && n.args.n == 0 && tenv_lookup(g, a, src, n.name.tok) >= 0; },
+        _ => {},
+    }
+    return false;
+}
+
+// `W<A, B>` for a generic alias W (language §3.2): its type with its
+// parameters bound to the arguments, or -2 when no generic alias has the
+// name. An alias is transparent: each use expands it anew.
+fn generic_alias(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, args: hast::List, pos: i64) -> i64 {
+    let ad = alias_decl(g, a, src, name);
+    if ad < 0 { return -2; }
+    var gens = hast::List { first: 0, n: 0 };
+    var ty = -1;
+    match a.decls[ad].d { Alias al => { gens = al.generics; ty = al.ty; }, _ => {} }
+    if gens.n == 0 { return -2; }
+    if args.n != gens.n {
+        var m: u8[>..] = [];
+        format(m, f"alias {name_text(a, src, name)} takes {gens.n} type argument(s), {args.n} given");
+        error(g, pos, m);
+        return g.t_unit;
+    }
+    if g.alias_depth > 16 {
+        var m: u8[>..] = [];
+        format(m, f"type alias cycle involving: {name_text(a, src, name)}");
+        error(g, pos, m);
+        return g.t_unit;
+    }
+    let first = g.targs.len;
+    for k in 0..args.n { g.targs.push(resolve(g, a, src, hast::at(a, args, k))); }
+    if failed(g) { return g.t_unit; }
+    let lo, hi = push_env(g, a, gens, first);
+    g.alias_depth++;
+    let t = resolve(g, a, src, ty);
+    g.alias_depth--;
+    pop_env(g, lo, hi);
+    return t;
+}
+
+// Untyped parameters (language §7.1): each is implicitly generic over a
+// type, a generic parameter after the written ones that its name token
+// names, so its type node names it and a call infers it from its argument.
+// Not for externs or exports (§7.10, §7.11), nor nested functions.
+fn implicit_generics(g: Prog&, a: hast::Ast&) {
+    for d in 0..a.decls.len {
+        if d < g.dnest.len && g.dnest[d] { continue; }
+        var f = fn_decl_of(a, d);
+        match f.kind { Plain => {}, _ => { continue; } }
+        var untyped = false;
+        for i in 0..f.params.n { if a.params[hast::at(a, f.params, i)].ty < 0 { untyped = true; } }
+        if !untyped || f.body < 0 { continue; }
+        let mark = a.scratch.len;
+        for k in 0..f.generics.n { a.scratch.push(hast::at(a, f.generics, k)); }
+        for i in 0..f.params.n {
+            let pi = hast::at(a, f.params, i);
+            let p = a.params[pi];
+            if p.ty >= 0 { continue; }
+            a.generics.push(hast::Generic { name: p.name, bound: -1, default: -1, is_eff: false, pos: p.pos });
+            a.scratch.push(a.generics.len - 1);
+            a.params[pi].ty = hast::type_node(a, hast::Type.Named { name: hast::QName { tok: p.name, parts: 1, global: false }, args: hast::List { first: 0, n: 0 } }, p.pos);
+        }
+        f.generics = hast::close_list(a, mark);
+        a.scratch.resize(mark);
+        a.decls[d].d = hast::Decl.Fn { f: f };
+    }
+}
+
+// How many of function declaration fd's generic parameters are written
+// (the rest stand for its untyped parameters).
+fn written_generics(a: hast::Ast&, fd: hast::FnDecl) -> i64 {
+    var n = fd.generics.n;
+    while n > 0 && implicit_param(a, fd, n - 1) >= 0 { n--; }
+    return n;
+}
+
+// The parameter generic parameter k of fd stands for, or -1.
+fn implicit_param(a: hast::Ast&, fd: hast::FnDecl, k: i64) -> i64 {
+    let nm = a.generics[hast::at(a, fd.generics, k)].name;
+    for i in 0..fd.params.n { if a.params[hast::at(a, fd.params, i)].name == nm { return i; } }
+    return -1;
+}
+
+// Whether parameter i of fd was written without a type.
+fn untyped(a: hast::Ast&, fd: hast::FnDecl, i: i64) -> bool {
+    let nm = a.params[hast::at(a, fd.params, i)].name;
+    for k in 0..fd.generics.n { if a.generics[hast::at(a, fd.generics, k)].name == nm { return true; } }
+    return false;
+}
+
+// Whether type node tn mentions the name tok.
+fn mentions(a: hast::Ast&, src: const u8[:], tn: i64, tok: i64) -> bool {
+    if tn < 0 { return false; }
+    match a.types[tn].t {
+        Named n => {
+            if n.name.parts == 1 && same_name(a, src, n.name.tok, tok) { return true; }
+            for k in 0..n.args.n { if mentions(a, src, hast::at(a, n.args, k), tok) { return true; } }
+        },
+        Array x => { return mentions(a, src, x.elem, tok); },
+        Slice x => { return mentions(a, src, x.elem, tok); },
+        Ref x => { return mentions(a, src, x.sub, tok); },
+        Opt x => { return mentions(a, src, x.sub, tok); },
+        Variant x => { return mentions(a, src, x.adt, tok); },
+        VarMode x => { return mentions(a, src, x.sub, tok); },
+        Refined x => { return mentions(a, src, x.base, tok); },
         _ => {},
     }
     return false;

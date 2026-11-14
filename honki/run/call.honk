@@ -27,13 +27,18 @@ import .effects;
 import .externs;
 import .defaults;
 import .indexing;
+import .programs;
+
+let BECOME: i64 = 1000000;   // Out.o of a return that is a `become`, plus its arguments' cells
 
 fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, callee: i64, args: hast::List) -> Out {
     let pos = a.nodes[e].pos;
     if g.nres[e] == hchk::R_BUILTIN { return eval_builtin(g, a, src, st, e, g.naux[e], args); }
+    if g.nres[e] == hchk::R_PROGRAM { return eval_program(g, a, src, st, e, callee, args); }
     if g.nres[e] == hchk::R_TEMP { load(st, st.frame, g.naux[e], hchk::size(g, g.nty[e])); return normal(); }   // old(e)
     if g.nres[e] == hchk::R_PERFORM { return perform(g, a, src, st, e, args); }
     if g.nres[e] == hchk::R_ATOMIC { return eval_atomic(g, a, src, st, e, args); }
+    if g.nres[e] == hchk::R_MOVEFROM { match a.nodes[callee].e { Dot d => { return eval_move_from(g, a, src, st, e, d.obj, hast::at(a, args, 0)); }, _ => {} } }
     if g.nres[e] == hchk::R_AINDEX { match a.nodes[callee].e { Dot d => { return eval_index_method(g, a, src, st, e, d.obj, args); }, _ => {} } }
     if g.nres[e] == hchk::R_AMETHOD {
         // `xs.m(args)`, or `m(xs, args)` (nx 1).
@@ -43,11 +48,56 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
             _ => {},
         }
     }
+    let base = st.sp;
+    let lmark = st.ln;
+    let pa = push_call(g, a, src, st, e, callee, args);
+    if pa.k != OUT_NORMAL { st.ln = lmark; return pa; }
+    let f = dispatched(g, st, e, base, g.naux[e]);
+    if f < 0 { st.ln = lmark; return stuck(); }
+    st.rt_check = g.nx[e] == 2 && g.nres[e] != hchk::R_FCALL;   // marked by the checker: `f(x) by { runtime_check(); }`
+    // A function value runs under the handlers where it was passed
+    // (effects §3.4): theirs, copied above those installed since.
+    let hdepth = pa.code;
+    let saved_hn = st.hn;
+    if hdepth >= 0 && hdepth < st.hn {
+        for i in 0..hdepth {
+            let h = st.hs[i];
+            if st.hn < st.hs.len { st.hs[st.hn] = h; } else { st.hs.push(h); }
+            st.hn++;
+        }
+        // Those of the capabilities its bound names, the receiver's (§3.4).
+        for j in 0..g.frecv.len / 2 {
+            if g.frecv[2 * j] != e { continue; }
+            for i in hdepth..saved_hn {
+                let h = st.hs[i];
+                if h.cap != g.frecv[2 * j + 1] { continue; }
+                if st.hn < st.hs.len { st.hs[st.hn] = h; } else { st.hs.push(h); }
+                st.hn++;
+            }
+        }
+    }
+    var r = call_fn(g, a, src, st, f, base, pos, true, pa.s);
+    st.hn = saved_hn;
+    var j = lmark;
+    while drops(r.k) && j < st.ln {
+        let x = st.lent[3 * j + 2];
+        let d = discharge(g, a, src, st, st.lent[3 * j], st.lent[3 * j + 1], g.nty[x], a.nodes[x].pos);
+        if d.k != OUT_NORMAL { r = d; }
+        j++;
+    }
+    st.ln = lmark;
+    return r;
+}
+
+// Pushes call e's arguments (its receiver's, its defaults, its function
+// values' homes) for function g.naux[e]; normal with the callee's static
+// link in s (-2: none given), or how evaluating them ended.
+fn push_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, callee: i64, args: hast::List) -> Out {
     let f = g.naux[e];
     let fi = g.fns[f];
-    let base = st.sp;
     var k = 0;
     var link: i64 = -2;
+    var hdepth = -1;
     if g.nres[e] == hchk::R_FCALL {
         // `F(args)`: its home, from the slot the instance was given (§7.6).
         let fr = up(st, g.nx[e] / 65536);
@@ -55,6 +105,7 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
         let c = cell(st, fr, g.nx[e] % 65536);
         link = c.s;
         if c.s >= 0 && !valid(st, c.s, c.b) { return stuck(); }
+        hdepth = c.n;
     }
     let hb = g.nfh[e];
     let nargs = if hb >= 0 { g.fha[hb] } else { args.n };
@@ -68,12 +119,11 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
             _ => {},
         }
     }
-    let lmark = st.ln;
     for i in 0..nargs {
         let x = hast::at(a, args, i);
         let pt = g.pinfo[fi.first + k + i].ty;
         let o = eval_arg(g, a, src, st, x, pt);
-        if o.k != OUT_NORMAL { st.ln = lmark; return o; }
+        if o.k != OUT_NORMAL { return o; }
         // A linear temporary lent to the call is dropped after it (§9.8).
         if g.types[pt].k == hchk::TK.Ref && !hchk::is_place(g, a, x) && hchk::linear(g, g.nty[x]) {
             let c = st.vs[st.sp - 1];
@@ -110,19 +160,47 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
                 let fr = up(st, x / 65536);
                 h = if fr >= 0 { cell(st, fr, x % 65536).s } else { -1 };
             }
-            push(st, Cell { t: -3, b: if h >= 0 { serial_of(st, h) } else { 0 }, s: h, o: 0, n: 0 });
+            // n: the handlers in force where it is passed, which handle what
+            // it performs (effects §3.4); one passed on keeps its own.
+            var hn = st.hn;
+            if kind == hchk::H_SLOT { let fr = up(st, x / 65536); if fr >= 0 { hn = cell(st, fr, x % 65536).n; } }
+            push(st, Cell { t: -3, b: if h >= 0 { serial_of(st, h) } else { 0 }, s: h, o: 0, n: hn });
         }
     }
-    st.rt_check = g.nx[e] == 2 && g.nres[e] != hchk::R_FCALL;   // marked by the checker: `f(x) by { runtime_check(); }`
-    var r = call_fn(g, a, src, st, f, base, pos, true, link);
-    var j = lmark;
-    while drops(r.k) && j < st.ln {
-        let x = st.lent[3 * j + 2];
-        let d = discharge(g, a, src, st, st.lent[3 * j], st.lent[3 * j + 1], g.nty[x], a.nodes[x].pos);
-        if d.k != OUT_NORMAL { r = d; }
-        j++;
+    return Out { k: OUT_NORMAL, code: hdepth, s: link, o: 0, pos: 0 };
+}
+
+// `become f(args)` (language §7.12): the call's arguments are evaluated,
+// then the function ends as a return does (its defers run, its storage
+// goes) carrying the call, which call_fn makes in its place: a return
+// whose o is BECOME plus the arguments' cell count, code the callee and s
+// its link.
+fn run_become(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, call: i64) -> Out {
+    match a.nodes[call].e {
+        Call c => {
+            let mark = st.sp;
+            let pa = push_call(g, a, src, st, call, c.callee, c.args);
+            if pa.k != OUT_NORMAL { return pa; }
+            return Out { k: OUT_RETURN, code: g.naux[call], s: pa.s, o: BECOME + st.sp - mark, pos: a.nodes[call].pos };
+        },
+        _ => {},
     }
-    st.ln = lmark;
+    return stuck();
+}
+
+fn becomes(r: Out) -> bool { return r.k == OUT_RETURN && r.o >= BECOME; }
+
+// A call of f, its arguments at vs[base..], and of each function a
+// `become` hands on to, in turn: one native frame for the chain.
+fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool, link0: i64) -> Out {
+    var r = call_once(g, a, src, st, f, base, pos, checked, link0);
+    while becomes(r) {
+        let n = r.o - BECOME;
+        let top = st.sp - n;
+        for i in 0..n { st.vs[base + i] = st.vs[top + i]; }
+        st.sp = base + n;
+        r = call_once(g, a, src, st, r.code, base, r.pos, true, r.s);
+    }
     return r;
 }
 
@@ -169,6 +247,7 @@ fn eval_arg(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, arg: i64, 
 fn eval_builtin(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, b: i64, args: hast::List) -> Out {
     let pos = a.nodes[e].pos;
     if b == hchk::B_GHOST { return normal(); }   // evidence; a run executes none
+    if b == hchk::B_TRIM { push(st, scalar(g.t_bool, 1)); return normal(); }
     if b == hchk::B_DEFAULT { return eval_default(g, a, src, st, hchk::settle(g, g.nty[e])); }
     var x = if args.n > 0 { hast::at(a, args, 0) } else { -1 };
     // x.bytes_of(): the receiver is the argument.
@@ -182,9 +261,9 @@ fn eval_builtin(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64
             if o.k != OUT_NORMAL { st.ttop = first; return o; }
         }
         tput(st, 10);
-        write(st, 1, st.text[first..st.ttop]);
+        let o = print_out(g, a, src, st, first);
         st.ttop = first;
-        return normal();
+        return o;
     }
     if b == hchk::B_FORMAT {
         let first = st.ttop;
@@ -278,7 +357,7 @@ fn fn_decl(a: hast::Ast&, d: i64) -> hast::FnDecl {
 // must meet them instead.
 // `link0`: the static link, when the caller knows it (a block or nested
 // function called as a function value), else -2.
-fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool, link0: i64) -> Out {
+fn call_once(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool, link0: i64) -> Out {
     let fi = g.fns[f];
     if fi.ext > 0 { return call_extern(g, st, f, base); }
     if fi.ext == hchk::X_UNKNOWN { return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: pos }; }
@@ -287,6 +366,11 @@ fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, bas
     // §10.4), a call into none fits by the implementation's sizing.
     let need = fi.fbytes + FRAME_CONSTANT;
     if st.stack_used + need > st.stack_budget && recursive(g, a, st, f) { return check_out(hval::CK_STACK, pos); }
+    // (Each activation nests the interpreter's own calls, about 120 KB of
+    // its memory: a run deeper than HOSTED_DEPTH, which small frames under
+    // a large enough budget reach, is not defined by honki yet rather than
+    // held in that much memory.)
+    if st.depth >= HOSTED_DEPTH { return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: pos }; }
     st.stack_used += need;
     let caller = st.cur;
     let caller_measure = st.measure;
@@ -337,13 +421,13 @@ fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, bas
     st.depth--;
     // The result's cells sit above base; the frame and every storage made
     // since go.
-    end_arrays(st, frame, saved_frame, amark, base, if r.k == OUT_NORMAL || r.k == OUT_RETURN { st.sp - base } else { 0 });
+    end_arrays(st, frame, saved_frame, amark, base, if r.k == OUT_NORMAL || r.k == OUT_RETURN || r.k == OUT_RETFROM { st.sp - base } else { 0 });
     free_from(st, frame);
     st.frame = saved_frame;
     st.cur = caller;
     st.measure = caller_measure;
     st.has_measure = caller_has;
-    if r.k == OUT_RETURN { r = normal(); }
+    if r.k == OUT_RETURN && !becomes(r) { r = normal(); }
     return r;
 }
 
@@ -428,7 +512,7 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
     let base = st.sp;
     var body = eval(g, a, src, st, fd.body);
     if body.k == OUT_RETFROM && body.code == f { body = ends(OUT_RETURN); }   // `return … from f` arrives (§7.9)
-    if body.k != OUT_NORMAL && body.k != OUT_RETURN { return body; }
+    if (body.k != OUT_NORMAL && body.k != OUT_RETURN) || becomes(body) { return body; }
     if body.k == OUT_NORMAL && !convert(g, st, g.nty[fd.body], fi.ret) { return stuck(); }
     // The result is the top rsize cells; move it down to base.
     let top = st.sp - rsize;
@@ -470,5 +554,44 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
         let r = ghost(g, a, src, st, fd.by);
         if r.k != OUT_NORMAL { return r; }
     }
+    return normal();
+}
+
+// The function call e runs, its arguments pushed from base: f, or the case
+// function its dispatched argument's tag selects (§8.2).
+fn dispatched(g: hchk::Prog&, st: St&, e: i64, base: i64, f: i64) -> i64 {
+    let d = hchk::disp_of(g, e);
+    if d < 0 { return f; }
+    let p = g.disp[d + 1];
+    var off = 0;
+    for i in 0..p { off += hchk::size(g, g.pinfo[g.fns[f].first + i].ty); }
+    let c = st.vs[base + off];
+    var tag = c.b;
+    if g.types[g.pinfo[g.fns[f].first + p].ty].k == hchk::TK.Ref {
+        if !valid(st, c.s, c.b) { return -1; }
+        tag = cell(st, c.s, c.o).b;
+    }
+    if tag >= g.disp[d + 2] as! u64 { return -1; }
+    return g.disp[d + 3 + (tag as! i64)];
+}
+
+// `dst.move_from(src)` (§3.3): the elements copied as memmove does.
+fn eval_move_from(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, dst: i64, from: i64) -> Out {
+    let dt = hchk::settle(g, g.nty[dst]);
+    let elem = g.types[dt].a;
+    let es = hchk::size(g, elem);
+    let o1 = eval_arg(g, a, src, st, dst, hchk::mk(g, hchk::TK.Slice, elem, 0));
+    if o1.k != OUT_NORMAL { return o1; }
+    let o2 = eval_arg(g, a, src, st, from, hchk::mk(g, hchk::TK.Slice, elem, 1));
+    if o2.k != OUT_NORMAL { return o2; }
+    let s = pop(st);
+    let d = pop(st);
+    if !valid(st, d.s, d.b) || !valid(st, s.s, s.b) { return stuck(); }
+    if d.n != s.n { return check_out(hval::CK_RANGE, a.nodes[e].pos); }
+    let n = d.n * es;
+    // (Through the value stack: the ranges may overlap.)
+    for i in 0..n { push(st, cell(st, s.s, s.o + i)); }
+    var i = n - 1;
+    while i >= 0 { put(st, d.s, d.o + i, pop(st)); i--; }
     return normal();
 }

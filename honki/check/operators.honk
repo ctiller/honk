@@ -5,6 +5,7 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .shrinks;
 import .rootstruct;
 import .floats;
 import .names;
@@ -19,6 +20,9 @@ import .array;
 import .stmt;
 import .literals;
 import .expr;
+import .elementwise;
+import .nonneg;
+import .instances;
 
 fn check_unary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, x: i64, want: i64) -> i64 {
     if op == htok::Kind.Not {
@@ -27,6 +31,7 @@ fn check_unary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind
     }
     if op == htok::Kind.BitAnd {
         let t = check(g, a, src, x, -1);
+        if is_place(g, a, x) && !read_only_path(g, a, x) { note_wref(g, a, src, x, a.nodes[x].pos); }
         if !is_place(g, a, x) { unsupported(g, a.nodes[e].pos, "a reference to a temporary"); }
         return set(g, e, mk(g, TK.Ref, t, 0));
     }
@@ -51,7 +56,8 @@ fn check_unary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind
         },
         _ => {},
     }
-    let t = check(g, a, src, x, want);
+    let t = decoded(g, check(g, a, src, x, want));
+    if aggregate(g, t) && op == htok::Kind.Minus { return check_negate(g, a, src, e, t); }
     if g.types[t].k == TK.Array || g.types[t].k == TK.Struct { unsupported(g, a.nodes[e].pos, "elementwise arithmetic"); return t; }
     if is_float(g, t) && op == htok::Kind.Minus { return set(g, e, t); }
     if op == htok::Kind.BitNot && !is_int(g, t) {
@@ -62,18 +68,24 @@ fn check_unary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind
         return g.t_unit;
     }
     if !is_int(g, t) { error(g, a.nodes[e].pos, "an arithmetic operator needs an integer"); return g.t_unit; }
-    if op == htok::Kind.Minus && !signed_ik(ik(g, t)) && !flexible(a, x) { error(g, a.nodes[e].pos, "unary - requires a signed integer"); }
+    if op == htok::Kind.Minus && !signed_ik(ik(g, t)) && !flexible(a, x) {
+        var m: u8[>..] = [];
+        m.append("cannot negate a value of unsigned type ");
+        type_name(g, a, src, t, m);
+        m.append(" (convert with `as`)");
+        error(g, a.nodes[e].pos, m);
+    }
     return set(g, e, t);
 }
 
 fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, l: i64, r: i64, want: i64) -> i64 {
-    if op == htok::Kind.DotEq || op == htok::Kind.DotNeq { unsupported(g, a.nodes[e].pos, "reference identity .== and .!="); return g.t_bool; }
+    if op == htok::Kind.DotEq || op == htok::Kind.DotNeq { return check_identity(g, a, src, e, op, l, r); }
     if op == htok::Kind.AndAnd || op == htok::Kind.OrOr {
         // The right operand runs where the left one is true (&&) or false
         // (||), narrowing what that says is not null (§3.8).
         check_cond(g, a, src, l);
         let mark = g.narrowed.len;
-        narrow_cond(g, a, l, op == htok::Kind.AndAnd);
+        narrow_cond(g, a, src, l, op == htok::Kind.AndAnd);
         check_cond(g, a, src, r);
         g.narrowed.resize(mark);
         return g.t_bool;
@@ -86,20 +98,28 @@ fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
         let k = opt_local(g, a, x);
         if k >= 0 { t = g.scopes[k].ty; g.nty[x] = t; g.nref[x] = false; }
         check(g, a, src, if is_null(a, l) { l } else { r }, t);
-        if !failed(g) && g.types[t].k != TK.Opt { error(g, a.nodes[x].pos, "only an optional reference is compared with null"); }
+        if !failed(g) && g.types[t].k != TK.Opt {
+            var m: u8[>..] = [];
+            m.append("only optionals compare against null, not ");
+            type_name(g, a, src, t, m);
+            error(g, a.nodes[x].pos, m);
+        }
         res(g, e, R_OPERANDS, t);
         return g.t_bool;
     }
     if op == htok::Kind.Shl || op == htok::Kind.Shr {
         let t = check(g, a, src, l, if flexible(a, l) { want } else { -1 });
         check(g, a, src, r, -1);
-        if !is_int(g, t) && !failed(g) { error(g, a.nodes[e].pos, "a shift needs an integer"); }
+        if !is_int(g, t) && !failed(g) { int_operands(g, a, src, e, "shift", l, r, t); }
         return t;
     }
     if fn_named(g, a, src, l) || fn_named(g, a, src, r) { fn_operand(g, a, src, e, op, l, r); return g.t_unit; }
     let cmp = is_cmp(op);
     let lf = adapts(g, a, src, l);
-    let rf = adapts(g, a, src, r);
+    // (A division by a named constant runs at run time, whatever it holds:
+    // the divisor is a value, §6.2.)
+    let rf = adapts(g, a, src, r) && !((op == htok::Kind.Div || op == htok::Kind.Mod) && !flexible(a, r) && int_shape(g, a, src, r, 0));
+    if !cmp { let et = check_elementwise(g, a, src, e, op, l, r, lf, rf); if et != -2 { return et; } }
     var t = -1;
     if lf && rf && want < 0 && (u64_literal(a, src, l) && negative_literal(a, r) || u64_literal(a, src, r) && negative_literal(a, l)) {
         error(g, a.nodes[e].pos, "constant operands have no common type");
@@ -122,21 +142,46 @@ fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
         t = float_side(g, a, src, r, t, cmp, want);
         conv(g, l, lt, t);
     } else {
-        let lt = settle(g, check(g, a, src, l, -1));
-        let rt = settle(g, check(g, a, src, r, -1));
+        var lt = settle(g, check(g, a, src, l, -1));
+        // A view the left operand evaluated to is live through the right
+        // one (§5.1 rule 1).
+        let lmark = g.liveops.len;
+        live_operand(g, a, l, lt);
+        var rt = settle(g, check(g, a, src, r, -1));
+        g.liveops.resize(lmark);
+        // Index types of different arrays meet as plain integers (§3.11).
+        if is_int(g, lt) && is_int(g, rt) && g.types[lt].b != g.types[rt].b { lt = plain(g, lt); rt = plain(g, rt); }
+        // A float operand of literals and integers takes the other's
+        // narrower float type (§6.1 rules 4, 5).
+        if is_float(g, lt) && is_float(g, rt) && lt != rt {
+            if widens(g, rt, lt) && float_adapts(g, a, l) { lt = settle(g, check(g, a, src, l, rt)); }
+            else if widens(g, lt, rt) && float_adapts(g, a, r) { rt = settle(g, check(g, a, src, r, lt)); }
+        }
         if widens(g, lt, rt) { t = rt; conv(g, l, lt, t); }
         else if widens(g, rt, lt) { t = lt; conv(g, r, rt, t); }
         else if cmp && (lt == g.t_u64 || rt == g.t_u64) && is_int(g, lt) && is_int(g, rt) {
             // §6.1: u64 against a signed operand known non-negative, as
             // `.len`; the rule's `let` form is not built yet.
             let signed_side = if lt == g.t_u64 { r } else { l };
-            if g.nres[signed_side] == R_LEN { t = g.t_u64; }
-            else { unsupported(g, a.nodes[e].pos, "comparing u64 with a let known non-negative"); return g.t_unit; }
+            let via, key = nonneg_let(g, a, src, signed_side, 0);
+            // (Spec code compares exactly, §6.1.)
+            if g.nres[signed_side] == R_LEN || g.nres[signed_side] == R_CAP || g.in_ensures { t = g.t_u64; }
+            else if key >= 0 { t = g.t_u64; g.nn_uses.push(e); g.nn_uses.push(via); g.nn_uses.push(key); g.nn_uses.push(signed_side); }
+            else {
+                var m: u8[>..] = [];
+                m.append("comparing ");
+                type_name(g, a, src, lt, m);
+                m.append(" with ");
+                type_name(g, a, src, rt, m);
+                m.append(" needs the signed side to be known non-negative (a literal, .len/.cap, or a `let` bound to one); convert it with `as` otherwise");
+                error(g, a.nodes[e].pos, m);
+                return g.t_unit;
+            }
         }
         else if !failed(g) { binary_mismatch(g, a, src, e, op, lt, rt); return g.t_unit; }
     }
     if t < 0 || failed(g) { return g.t_unit; }
-    t = settle(g, t);
+    t = decoded(g, settle(g, t));   // a varint operand is read as an i64 (§3.6)
     res(g, e, R_OPERANDS, t);
     let k = g.types[t].k;
     if root_in(g, t, 0) >= 0 && !failed(g) { error(g, a.nodes[e].pos, "root owners do not support value operators; operate on their fields instead"); return g.t_unit; }
@@ -149,9 +194,9 @@ fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
     let bits = op == htok::Kind.BitAnd || op == htok::Kind.BitOr || op == htok::Kind.Xor;
     if k == TK.Bool && bits { return t; }
     if k == TK.Array || k == TK.Struct { unsupported(g, a.nodes[e].pos, "elementwise arithmetic"); return t; }
-    if k == TK.Float && bits && !failed(g) { error(g, a.nodes[e].pos, "a bitwise operator needs integers"); return t; }
-    if k != TK.Int && k != TK.Float && !failed(g) { error(g, a.nodes[e].pos, "an arithmetic operator needs integers or floats"); }
-    return t;
+    if k == TK.Float && bits && !failed(g) { int_operands(g, a, src, e, "bitwise operator", l, r, t); return t; }
+    if k != TK.Int && k != TK.Float && !failed(g) { not_applicable(g, a, src, e, op, l, r, t); }
+    return plain(g, t);   // `w + 1` is no index type (§3.11)
 }
 
 // Whether e, a plain name, names a function where it is used, not a
@@ -178,6 +223,7 @@ fn fn_operand(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind,
     let lt = if lfn { -1 } else { settle(g, check(g, a, src, l, -1)) };
     let rt = if rfn { -1 } else { settle(g, check(g, a, src, r, -1)) };
     if failed(g) { return; }
+    if is_cmp(op) { error(g, a.nodes[e].pos, "these values cannot be compared"); return; }
     var m: u8[>..] = [];
     format(m, f"operator {htok::name(op)} cannot be applied to ");
     if lfn { m.append("fn"); } else { type_name(g, a, src, lt, m); }
@@ -189,11 +235,17 @@ fn fn_operand(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind,
 fn binary_mismatch(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, lt: i64, rt: i64) {
     if failed(g) { return; }
     var m: u8[>..] = [];
-    m.append(htok::name(op));
-    m.append(" requires operands of the same type, got ");
+    let ordered = is_cmp(op) && op != htok::Kind.Eq && op != htok::Kind.Neq;
+    let num = (is_int(g, lt) || is_float(g, lt)) && (is_int(g, rt) || is_float(g, rt));
+    if ordered && !num { m.append("ordering comparison requires numeric operands, got "); }
+    else if num { format(m, f"operands of {htok::name(op)} have no common type: "); }
+    // (An optional is not transparent: an arithmetic operator takes none, §3.8.)
+    else if !is_cmp(op) && (g.types[lt].k == TK.Opt || g.types[rt].k == TK.Opt) { format(m, f"operator {htok::name(op)} cannot be applied to "); }
+    else { format(m, f"{htok::name(op)} requires operands of the same type, got "); }
     type_name(g, a, src, lt, m);
     m.append(" and ");
     type_name(g, a, src, rt, m);
+    if num && !ordered { m.append(" (convert one with `as`)"); }
     error(g, a.nodes[e].pos, m);
 }
 
@@ -214,4 +266,30 @@ fn comparable(g: Prog&, t: i64) -> bool {
         _ => { return false; },
     }
     return false;
+}
+
+// An arithmetic operator on operands that are not numbers (§6.1): named
+// with each operand's type, a literal's its default one.
+fn not_applicable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, l: i64, r: i64, t: i64) {
+    var m: u8[>..] = [];
+    format(m, f"operator {htok::name(op)} cannot be applied to ");
+    type_name(g, a, src, operand_type(g, a, l, t), m);
+    m.append(" and ");
+    type_name(g, a, src, operand_type(g, a, r, t), m);
+    error(g, a.nodes[e].pos, m);
+}
+
+// An operator that takes integers given others (§6.1).
+fn int_operands(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:], l: i64, r: i64, t: i64) {
+    var m: u8[>..] = [];
+    format(m, f"{what} requires integer operands, got ");
+    type_name(g, a, src, operand_type(g, a, l, t), m);
+    m.append(" and ");
+    type_name(g, a, src, operand_type(g, a, r, t), m);
+    error(g, a.nodes[e].pos, m);
+}
+
+fn operand_type(g: Prog&, a: hast::Ast&, x: i64, t: i64) -> i64 {
+    if flexible(a, x) { return if has_flt(a, x) { g.t_f64 } else { g.t_i64 }; }
+    return if g.nty[x] >= 0 { settle(g, g.nty[x]) } else { t };
 }

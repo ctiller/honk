@@ -9,6 +9,7 @@ import syntax.token;
 import .types;
 import .expr;
 import .stmt;
+import .decls;
 
 fn is_null(a: hast::Ast&, e: i64) -> bool { match a.nodes[e].e { NullLit => { return true; }, _ => {} } return false; }
 
@@ -36,13 +37,15 @@ fn unnarrow(g: Prog&, k: i64) { for i in 0..g.narrowed.len { if g.narrowed[i] ==
 
 // Narrows what condition e says is not null when it is `positive` (true)
 // or not (false).
-fn narrow_cond(g: Prog&, a: hast::Ast&, e: i64, positive: bool) {
+fn narrow_cond(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, positive: bool) {
     match a.nodes[e].e {
         Ident _ => { if positive { narrow(g, opt_local(g, a, e)); } },
-        Unary u => { if u.op == htok::Kind.Not { narrow_cond(g, a, u.expr, !positive); } },
+        Unary u => { if u.op == htok::Kind.Not { narrow_cond(g, a, src, u.expr, !positive); } },
         Binary b => {
-            if b.op == htok::Kind.AndAnd && positive { narrow_cond(g, a, b.lhs, true); narrow_cond(g, a, b.rhs, true); }
-            else if b.op == htok::Kind.OrOr && !positive { narrow_cond(g, a, b.lhs, false); narrow_cond(g, a, b.rhs, false); }
+            // (What the right operand runs may rebind what the left one
+            // narrowed.)
+            if b.op == htok::Kind.AndAnd && positive { narrow_cond(g, a, src, b.lhs, true); unnarrow_in(g, a, src, b.rhs); narrow_cond(g, a, src, b.rhs, true); }
+            else if b.op == htok::Kind.OrOr && !positive { narrow_cond(g, a, src, b.lhs, false); unnarrow_in(g, a, src, b.rhs); narrow_cond(g, a, src, b.rhs, false); }
             else if (b.op == htok::Kind.Neq && positive) || (b.op == htok::Kind.Eq && !positive) {
                 if is_null(a, b.rhs) { narrow(g, opt_local(g, a, b.lhs)); }
                 else if is_null(a, b.lhs) { narrow(g, opt_local(g, a, b.rhs)); }
@@ -57,5 +60,52 @@ fn check_cond(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
     let t = check(g, a, src, e, g.t_bool);
     if failed(g) || t == g.t_bool || t == g.t_never { return; }
     if g.types[t].k == TK.Opt && g.types[t].a >= 0 { return; }
-    mismatch(g, a, src, a.nodes[e].pos, g.t_bool, t);
+    if opt_local(g, a, e) >= 0 { return; }   // (a narrowed optional is still one)
+    var m: u8[>..] = [];
+    m.append("condition must be bool or an optional, got ");
+    type_name(g, a, src, t, m);
+    error(g, a.nodes[e].pos, m);
+}
+
+// Un-narrows each narrowed local that evaluating e may rebind to null
+// (§3.8): rebinding it, or calling code that does.
+fn unnarrow_in(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var live = false;
+    for i in 0..g.narrowed.len { if g.narrowed[i] >= 0 { live = true; } }
+    if !live || e < 0 { return; }
+    for i in 0..g.narrowed.len {
+        let k = g.narrowed[i];
+        if k >= 0 && rebinds_null(g, a, src, a.nodes[e].pos, a.nodes[e].end, name_text(a, src, g.scopes[k].name), 0) { g.narrowed[i] = -1; }
+    }
+}
+
+// Whether the source from..to may rebind a local named nm to null: a
+// `nm .= null` there, or a nested function named there (called, or passed
+// as a function value) whose body does (§7.5, §7.6). (Block literals are
+// in the source itself.)
+fn rebinds_null(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, nm: const u8[:], depth: i64) -> bool {
+    if depth > 8 { return false; }
+    var lo = 0;
+    var hi = a.toks.len;
+    while lo < hi { let mid = (lo + hi) / 2; if a.toks[mid].pos < from { lo = mid + 1; } else { hi = mid; } }
+    var t = lo;
+    while t < a.toks.len && a.toks[t].pos < to {
+        if a.toks[t].kind == htok::Kind.Ident {
+            let tx = hast::text(a, src, t);
+            if tx == nm && t + 2 < a.toks.len && a.toks[t + 1].kind == htok::Kind.DotAssign && a.toks[t + 2].kind == htok::Kind.NullLit { return true; }
+            if tx != nm && nested_rebinds(g, a, src, tx, nm, depth) { return true; }
+        }
+        t++;
+    }
+    return false;
+}
+
+fn nested_rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], fname: const u8[:], nm: const u8[:], depth: i64) -> bool {
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.outer < 0 || fi.name < 0 || name_text(a, src, fi.name) != fname { continue; }
+        let fd = fn_decl_of(a, fi.decl);
+        if fd.body >= 0 && rebinds_null(g, a, src, a.nodes[fd.body].pos, a.nodes[fd.body].end, nm, depth + 1) { return true; }
+    }
+    return false;
 }

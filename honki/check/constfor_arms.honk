@@ -1,0 +1,241 @@
+// `const for` sources and fragments beyond statements (language §6.5):
+// each source's entries and their binders, shared by statement fragments
+// (constfor.honk), match arms and struct initializers; and `variants<E>`,
+// whose V binder is a variant: a type, a value, a pattern, a constructor.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .clone;
+import .generic;
+import .constfor;
+import .globals;
+import .patterns;
+import .literals;
+
+// What binding a const for entry changed, to restore.
+struct CfxEnv { mark: i64, lo: i64, hi: i64, typed: bool, loops: i64, infx: bool }
+
+// Where a const for's source (`fields`, `variants`, `types` or `[`) is:
+// after the `in` that follows its binders.
+fn source_pos(a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
+    var i = a.nodes[e].pos;
+    while i < src.len && src[i] != '>' { i++; }
+    i++;
+    while i < src.len && (src[i] == ' ' || src[i] == '\n' || src[i] == '\t') { i++; }
+    i += 2;   // in
+    while i < src.len && (src[i] == ' ' || src[i] == '\n' || src[i] == '\t') { i++; }
+    return i;
+}
+
+// How many entries const for e's source has; 0 after a diagnostic.
+fn cf_count(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, source: hast::Expansion, args: hast::List) -> i64 {
+    match source {
+        Types => { return args.n; },
+        Constants => {
+            for k in 0..args.n { if !constant(g, a, src, hast::at(a, args, k)) { return 0; } }
+            return args.n;
+        },
+        Fields => {
+            let t = resolve(g, a, src, hast::at(a, args, 0));
+            if failed(g) { return 0; }
+            let u = g.types[t];
+            if u.k == TK.Struct { return g.structs[u.a].n; }
+            if u.k == TK.Variant { return g.vars[g.enums[u.a].first + u.b].fn_; }
+            source_error(g, a, src, e, "fields requires a concrete struct or variant type, got ", t);
+            return 0;
+        },
+        Variants => {
+            let t = resolve(g, a, src, hast::at(a, args, 0));
+            if failed(g) { return 0; }
+            if g.types[t].k == TK.Enum { return g.enums[g.types[t].a].n; }
+            source_error(g, a, src, e, "variants requires a concrete ADT type, got ", t);
+            return 0;
+        },
+    }
+    return 0;
+}
+
+fn source_error(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:], t: i64) {
+    var m: u8[>..] = [];
+    m.append(what);
+    type_name(g, a, src, t, m);
+    error(g, source_pos(a, src, e), m);
+}
+
+// Binds entry i of a source's binders (names) for a fragment's copy; break
+// and continue do not cross the expansion's boundary (§6.5).
+fn cf_bind(g: Prog&, a: hast::Ast&, src: const u8[:], source: hast::Expansion, args: hast::List, names: hast::List, i: i64) -> CfxEnv {
+    var sv = CfxEnv { mark: g.cenv_hi, lo: g.tenv_lo, hi: g.tenv_hi, typed: false, loops: g.loops, infx: g.in_cfx };
+    let b0 = hast::at(a, names, 0);
+    match source {
+        Types => {
+            let t = resolve(g, a, src, hast::at(a, args, i));
+            let l, h = tenv_extend(g, b0, t);
+            sv.lo = l;
+            sv.hi = h;
+            sv.typed = true;
+            bind_const(g, CB_TYPE, b0, t, 0);
+        },
+        Constants => { bind_const(g, CB_CONST, b0, hast::at(a, args, i), 0); },
+        Fields => {
+            let t = resolve(g, a, src, hast::at(a, args, 0));
+            let u = g.types[t];
+            let first = if u.k == TK.Variant { g.vars[g.enums[u.a].first + u.b].ffirst } else { g.structs[u.a].first };
+            bind_const(g, CB_NAME, b0, g.flds[first + i].name, 0);
+            bind_const(g, CB_FIELD, hast::at(a, names, 1), t, i);
+        },
+        Variants => {
+            let t = resolve(g, a, src, hast::at(a, args, 0));
+            let en = g.types[t].a;
+            bind_const(g, CB_NAME, b0, g.vars[g.enums[en].first + i].name, 0);
+            bind_const(g, CB_VARIANT, hast::at(a, names, 1), mk(g, TK.Variant, en, i), 0);
+        },
+    }
+    g.loops = 0;
+    g.in_cfx = true;
+    return sv;
+}
+
+fn cf_unbind(g: Prog&, sv: CfxEnv) {
+    g.loops = sv.loops;
+    g.in_cfx = sv.infx;
+    g.cenv_hi = sv.mark;
+    if sv.typed { pop_env(g, sv.lo, sv.hi); }
+}
+
+// The arms const for ce generates, each entry's copy checked in turn as
+// the match's own arms (§6.5).
+fn expand_arms(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ce: i64) -> bool {
+    var names = hast::List { first: 0, n: 0 };
+    var args = hast::List { first: 0, n: 0 };
+    var arms = hast::List { first: 0, n: 0 };
+    var source = hast::Expansion.Types;
+    match a.nodes[ce].e { ConstFor x => { names = x.names; args = x.args; arms = x.arms; source = x.source; }, _ => {} }
+    let n = cf_count(g, a, src, ce, source, args);
+    for i in 0..n {
+        if failed(g) { return false; }
+        let sv = cf_bind(g, a, src, source, args, names, i);
+        let copy = clone_arms(a, arms);
+        grow_facts(g, a);
+        let ok = match_arms(g, a, src, cx, copy);
+        cf_unbind(g, sv);
+        if !ok { return false; }
+    }
+    return !failed(g);
+}
+
+// The variant binder tok names, if it is one: its variant type, else -1.
+fn variant_binder(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let k = cenv_find(g, a, src, tok);
+    return if k >= 0 && g.cenv[k] == CB_VARIANT { g.cenv[k + 2] } else { -1 };
+}
+
+// Whether tok is a variant binder whose variant is not one of match type
+// st's (reported).
+fn variant_owner(g: Prog&, a: hast::Ast&, src: const u8[:], st: i64, tok: i64, pos: i64) -> bool {
+    let vt = variant_binder(g, a, src, tok);
+    if vt < 0 { return false; }
+    let v = g.types[vt];
+    if g.types[st].k == TK.Enum && g.types[st].a == v.a { return false; }
+    var m: u8[>..] = [];
+    format(m, f"const for variant {name_text(a, src, g.vars[g.enums[v.a].first + v.b].name)} belongs to ");
+    type_name(g, a, src, mk(g, TK.Enum, v.a, 0), m);
+    m.append(", not ");
+    type_name(g, a, src, st, m);
+    error(g, pos, m);
+    return true;
+}
+
+// The variant of enum type st a pattern names (tok), a variant binder's
+// included; -1 after a diagnostic.
+fn arm_variant(g: Prog&, a: hast::Ast&, src: const u8[:], st: i64, tok: i64, pos: i64) -> i64 {
+    if variant_owner(g, a, src, st, tok, pos) { return -1; }
+    let vt = variant_binder(g, a, src, tok);
+    if vt >= 0 { return g.types[vt].b; }
+    let v = find_variant(g, a, src, g.types[st].a, tok);
+    if v < 0 { no_variant(g, a, src, pos, g.types[st].a, tok); }
+    return v;
+}
+
+// Whether tok, an arm's binder pattern, is a constant binder, which has no
+// payload (reported).
+fn const_binder(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, pos: i64) -> bool {
+    let k = cenv_find(g, a, src, tok);
+    var m: u8[>..] = [];
+    if k < 0 || g.cenv[k] != CB_CONST {
+        // A named constant (§3.1) is no variant either.
+        let gq = if lookup(g, a, src, tok) < 0 { find_global(g, a, src, tok) } else { -1 };
+        if gq < 0 || g.globals[gq].kind == G_ATOMIC { return false; }
+        format(m, f"constant pattern {name_text(a, src, tok)} has no payload to bind");
+        error(g, pos, m);
+        return true;
+    }
+    let ok, v = const_value(g, a, src, g.cenv[k + 2]);
+    format(m, f"constant pattern {v} has no payload to bind");
+    error(g, pos, m);
+    return true;
+}
+
+// A variant binder as a value: a variant without a payload (§3.5).
+fn variant_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, k: i64) -> i64 {
+    let v = g.types[g.cenv[k + 2]];
+    if g.vars[g.enums[v.a].first + v.b].payload {
+        var m: u8[>..] = [];
+        format(m, f"const for variant {name_text(a, src, g.cenv[k + 1])} is ");
+        name_into(a, src, g.vars[g.enums[v.a].first + v.b].name, m);
+        m.append(", which has a payload: construct it with ");
+        name_into(a, src, g.cenv[k + 1], m);
+        m.append(" { ... }");
+        error(g, a.nodes[e].pos, m);
+        return g.t_unit;
+    }
+    res(g, e, R_VARIANT, v.b);
+    return set(g, e, mk(g, TK.Enum, v.a, 0));
+}
+
+fn name_into(a: hast::Ast&, src: const u8[:], tok: i64, out: u8[>..]&) { out.append(name_text(a, src, tok)); }
+
+// The initializers const for ce generates in a literal of type lt (fields
+// s), each entry's copy checked in turn as the literal's own (§6.5).
+fn expand_inits(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: SInfo, lt: i64, ce: i64, base: i64) -> bool {
+    var names = hast::List { first: 0, n: 0 };
+    var args = hast::List { first: 0, n: 0 };
+    var inits = hast::List { first: 0, n: 0 };
+    var source = hast::Expansion.Types;
+    match a.nodes[ce].e { ConstFor x => { names = x.names; args = x.args; inits = x.inits; source = x.source; }, _ => {} }
+    let n = cf_count(g, a, src, ce, source, args);
+    for i in 0..n {
+        if failed(g) { return false; }
+        let sv = cf_bind(g, a, src, source, args, names, i);
+        let copy = clone_inits(a, inits);
+        grow_facts(g, a);
+        let ok = walk_inits(g, a, src, e, s, lt, copy, base);
+        cf_unbind(g, sv);
+        if !ok { return false; }
+    }
+    return !failed(g);
+}
+
+// An initializer named by a field accessor binder names its field, which
+// must be one of literal type lt's (§6.5).
+fn accessor_init(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, lt: i64) -> bool {
+    let b = cenv_find(g, a, src, a.inits[k].name);
+    if b < 0 || g.cenv[b] != CB_FIELD { return true; }
+    let owner = g.cenv[b + 2];
+    if owner != lt {
+        var m: u8[>..] = [];
+        m.append("const for accessor belongs to ");
+        type_name(g, a, src, owner, m);
+        m.append(", not ");
+        type_name(g, a, src, lt, m);
+        error(g, a.inits[k].pos, m);
+        return false;
+    }
+    let u = g.types[owner];
+    let first = if u.k == TK.Variant { g.vars[g.enums[u.a].first + u.b].ffirst } else { g.structs[u.a].first };
+    a.inits[k].name = g.flds[first + g.cenv[b + 3]].name;
+    return true;
+}

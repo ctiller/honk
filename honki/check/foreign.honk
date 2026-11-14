@@ -1,0 +1,205 @@
+// The C boundary (language §7.10, §7.11): what an `extern fn` or an
+// export's signature may be. Both are top-level, non-generic and fully
+// typed, return at most one value, and have a C symbol that is a C
+// identifier and not a C keyword; only fixed layouts cross (§13): scalars,
+// flat aggregates, plain references to them, slices, and (into an extern)
+// builders. An export takes no defaults or resizable arrays, has a symbol
+// of its own outside the runtime's, and leaves only by its own returns.
+namespace hchk;
+import syntax.ast;
+import syntax.lexer;
+import .types;
+import .decls;
+import .generic;
+import .roots;
+import .cycles;
+
+// Whether s is a C99 keyword.
+fn c_keyword(s: const u8[:]) -> bool {
+    for k in 0..37 {
+        let w = match k {
+            0 => "auto",
+            1 => "break",
+            2 => "case",
+            3 => "char",
+            4 => "const",
+            5 => "continue",
+            6 => "default",
+            7 => "do",
+            8 => "double",
+            9 => "else",
+            10 => "enum",
+            11 => "extern",
+            12 => "float",
+            13 => "for",
+            14 => "goto",
+            15 => "if",
+            16 => "inline",
+            17 => "int",
+            18 => "long",
+            19 => "register",
+            20 => "restrict",
+            21 => "return",
+            22 => "short",
+            23 => "signed",
+            24 => "sizeof",
+            25 => "static",
+            26 => "struct",
+            27 => "switch",
+            28 => "typedef",
+            29 => "union",
+            30 => "unsigned",
+            31 => "void",
+            32 => "volatile",
+            33 => "while",
+            34 => "_Bool",
+            35 => "_Complex",
+            36 => "_Imaginary",
+            _ => "",
+        };
+        if s == w { return true; }
+    }
+    return false;
+}
+
+fn c_ident(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for i in 0..s.len {
+        let ch = s[i];
+        let alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+        if !alpha && !(i > 0 && ch >= '0' && ch <= '9') { return false; }
+    }
+    return true;
+}
+
+// Why a value of type t cannot cross to C as a parameter (by value, or
+// what a reference parameter points to), or "".
+fn no_cross(g: Prog&, t: i64, exp: bool) -> const u8[:] {
+    let u = g.types[t];
+    match u.k {
+        Ref => {
+            if u.c != 0 { return "only plain references cross"; }
+            let v = g.types[u.a];
+            if v.k == TK.Ref || v.k == TK.Slice || v.k == TK.Opt { return "nested references and slices do not cross"; }
+            if v.k == TK.Arr { return if v.b == A_GROW || v.b == A_GROWSHRINK { "" } else { "only fixed-size values cross by value" }; }
+            if holds_view(g, u.a) { return "values holding references do not cross"; }
+            return "";
+        },
+        Slice => { return if holds_view(g, u.a) { "values holding references do not cross" } else { "" }; },
+        Opt => { return "optionals do not cross"; },
+        Arr => { return if u.b == A_LIMITED && u.c >= 0 && !holds_view(g, t) { "" } else { "only fixed-size values cross by value" }; },
+        _ => {},
+    }
+    if holds_view(g, t) { return "values holding references do not cross"; }
+    return "";
+}
+
+// Whether t is a resizable array or a reference to one.
+fn resizable_arg(g: Prog&, t: i64) -> bool {
+    let u = if g.types[t].k == TK.Ref { g.types[g.types[t].a] } else { g.types[t] };
+    return u.k == TK.Arr && (u.b == A_GROW || u.b == A_GROWSHRINK);
+}
+
+// Whether body e (not its nested functions) returns a value, or leaves by
+// `return ... from` a function other than f or one nested in it: 1, 2.
+fn exits(a: hast::Ast&, src: const u8[:], e: i64, f: i64, nested: i64[>..]&, c: Cyc&) -> i64 {
+    if e < 0 { return 0; }
+    var r = 0;
+    match a.nodes[e].e {
+        Return x => {
+            if x.from.tok >= 0 {
+                var ok = same_name(a, src, x.from.tok, f);
+                for k in 0..nested.len { if same_name(a, src, x.from.tok, nested[k]) { ok = true; } }
+                if !ok { return 2; }
+            } else if x.vals.n > 0 { r = 1; }
+        },
+        DeclStmt d => {
+            match a.decls[d.decl].d { Fn x => { nested.push(x.f.name.tok); return if exits(a, src, x.f.body, f, nested, c) == 2 { 2 } else { 0 }; }, _ => {} }
+            return 0;
+        },
+        FunVal v => { return exits(a, src, v.body, f, nested, c); },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    for k in 0..n { let s = exits(a, src, c.kid[mark + k], f, nested, c); if s > r { r = s; } }
+    c.kid.resize(mark);
+    return r;
+}
+
+// The symbol of extern or export f: a C identifier, not a C keyword, and
+// for an export none of the runtime's.
+fn foreign_symbol(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl, pos: i64, what: const u8[:], name: const u8[:]) -> bool {
+    var m: u8[>..] = [];
+    var sym: u8[>..] = [];
+    if f.cname >= 0 { hlex::str_value(src, a.toks[f.cname], sym); } else { sym.append(name); }
+    let exp = f.kind == hast::FnKind.Export;
+    if !c_ident(sym) { format(m, f"{what} fn {name}: C symbol \"{sym}\" is not a C identifier"); }
+    else if c_keyword(sym) { format(m, f"{what} fn {name}: C symbol {sym} is a C keyword"); }
+    else if exp && sym.len >= 3 && (sym[..3] == "hk_" || sym[..3] == "gs_") { format(m, f"C symbols beginning with {sym[..3]} are reserved"); }
+    else if exp && (sym[..] == "main" || sym[..] == "honk_init" || sym[..] == "honk_exit") { format(m, f"export fn {name}: C symbol {sym} is reserved"); }
+    if m.len > 0 { error(g, pos, m); return false; }
+    return true;
+}
+
+// Checks extern or export f (declaration i, at pos); false if rejected. A
+// message is built only once the types it names are resolved: no growable
+// local is live across resolve's calls, which may reach back here (§7.8).
+fn foreign_sig(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl, pos: i64) -> bool {
+    let exp = f.kind == hast::FnKind.Export;
+    let what = if exp { "export" } else { "extern" };
+    let name = name_text(a, src, leaf(f.name));
+    if !foreign_symbol(g, a, src, f, pos, what, name) { return false; }
+    if f.generics.n > 0 || f.rets.n > 1 {
+        var m: u8[>..] = [];
+        let sep = if exp { ":" } else { "" };
+        if f.generics.n > 0 { format(m, f"{what} fn {name}{sep} cannot be generic"); } else { format(m, f"{what} fn {name}{sep} returns at most one value"); }
+        error(g, pos, m);
+        return false;
+    }
+    for k in 0..f.params.n {
+        let p = a.params[hast::at(a, f.params, k)];
+        let pn = name_text(a, src, p.name);
+        if p.ty < 0 || (exp && p.default >= 0) {
+            var m: u8[>..] = [];
+            if p.ty < 0 { format(m, f"{what} fn {name}: parameter {pn} needs a type"); } else { format(m, f"export fn {name}: parameter {pn} cannot have a default"); }
+            error(g, pos, m);
+            return false;
+        }
+        let t = resolve(g, a, src, p.ty);
+        if failed(g) { return false; }
+        let why = if exp && resizable_arg(g, t) { "-" } else { no_cross(g, t, exp) };
+        if why.len > 0 {
+            var m: u8[>..] = [];
+            if why == "-" { format(m, f"export fn {name}: parameter {pn} is a resizable array, which is prohibited at the export boundary"); }
+            else { format(m, f"{what} fn {name}: parameter {pn} of type "); type_name(g, a, src, t, m); format(m, f" cannot cross to C: {why}"); }
+            error(g, pos, m);
+            return false;
+        }
+    }
+    if f.rets.n == 1 {
+        let t = resolve(g, a, src, hast::at(a, f.rets, 0));
+        if failed(g) { return false; }
+        let u = g.types[t];
+        let ok = if u.k == TK.Slice { exp && u.b == 1 && u.a == g.t_u8 } else { u.k != TK.Ref && u.k != TK.Opt && no_cross(g, t, exp).len == 0 };
+        if !ok {
+            var m: u8[>..] = [];
+            format(m, f"{what} fn {name}: cannot return ");
+            type_name(g, a, src, t, m);
+            m.append(" to C: only fixed-size values cross by value");
+            error(g, pos, m);
+            return false;
+        }
+    }
+    if exp {
+        var nested: i64[>..] = [];
+        var c = Cyc {};
+        let x = exits(a, src, f.body, leaf(f.name), nested, c);
+        var m: u8[>..] = [];
+        if x == 2 { format(m, f"export fn {name}: cannot use return ... from across the C boundary"); }
+        if x == 1 && f.rets.n == 0 { format(m, f"export fn {name}: a returned value needs an explicit return type"); }
+        if m.len > 0 { error(g, pos, m); return false; }
+    }
+    return true;
+}

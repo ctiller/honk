@@ -1,0 +1,123 @@
+// Comparing u64 with a signed operand known non-negative (language §6.1):
+// a literal, a .len or .cap, or a `let` bound to one (or to such a let),
+// with no writable reference bound to it anywhere in the program. Each
+// comparison resting on a let and each writable reference to a let are
+// noted while bodies are checked; judge_nonneg pairs them afterwards.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .globals;
+import .nested;
+
+// The let a name x is bound to, when it is known non-negative: the token
+// naming the let x reads (via), and the let whose own value is known
+// (key, the end of the chain of lets); -1, -1 otherwise.
+fn nonneg_let(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, depth: i64) -> i64, i64 {
+    if depth > 16 { return -1, -1; }
+    match a.nodes[x].e { Ident _ => {}, _ => { return -1, -1; } }
+    var name = -1;
+    var init = -1;
+    if g.nres[x] == R_LOCAL || g.nres[x] == R_UPVAL {
+        let s = binding_of(g, a, src, x);
+        if s.name < 0 || s.mutable || s.is_ref || s.init < 0 { return -1, -1; }
+        name = s.name;
+        init = s.init;
+    } else if g.nres[x] == R_GLOBAL {
+        let gq = g.naux[x];
+        if gq < 0 || gq >= g.globals.len || g.globals[gq].kind != G_LET || g.globals[gq].init < 0 { return -1, -1; }
+        name = g.globals[gq].name;
+        init = g.globals[gq].init;
+    } else { return -1, -1; }
+    if known_nonneg(g, a, init) { return name, name; }
+    let via, key = nonneg_let(g, a, src, init, depth + 1);
+    return if key >= 0 { name } else { -1 }, key;
+}
+
+fn known_nonneg(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { IntLit _ => { return true; }, _ => {} }
+    return g.nres[e] == R_LEN || g.nres[e] == R_CAP;
+}
+
+// The let a writable reference to place x would be bound to: its name
+// token, or -1.
+// The local or free variable x names, or one named -1.
+fn binding_of(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> Scope {
+    if g.nres[x] == R_UPVAL { let u = upvalue_scope(g, a, src, x); if u >= 0 { return g.snaps[u]; } }
+    else { let k = scope_of(g, x); if k >= 0 { return g.scopes[k]; } }
+    return Scope { name: -1, ty: -1, offset: -1, mutable: false, is_ref: false };
+}
+
+fn let_key(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64 {
+    var y = x;
+    match a.nodes[y].e { Unary u => { if u.op == htok::Kind.BitAnd { y = u.expr; } }, _ => {} }
+    match a.nodes[y].e { Ident _ => {}, _ => { return -1; } }
+    if g.nres[y] == R_LOCAL || g.nres[y] == R_UPVAL {
+        let s = binding_of(g, a, src, y);
+        return if s.name >= 0 && !s.mutable && !s.is_ref { s.name } else { -1 };
+    }
+    if g.nres[y] == R_GLOBAL && g.naux[y] >= 0 && g.naux[y] < g.globals.len && g.globals[g.naux[y]].kind == G_LET { return g.globals[g.naux[y]].name; }
+    return -1;
+}
+
+// A writable reference bound to place x at pos.
+fn note_wref(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, pos: i64) {
+    let k = let_key(g, a, src, x);
+    if k < 0 { return; }
+    g.nn_refs.push(k);
+    g.nn_refs.push(pos);
+}
+
+// Where offset pos is, as `file.honk:line`.
+fn pos_text(g: Prog&, src: const u8[:], pos: i64, out: u8[>..]&) {
+    var f = 0;
+    for i in 0..g.fstarts.len { if g.fstarts[i] <= pos { f = i; } }
+    if g.fstarts.len > 0 { out.append(g.fnames[(if f == 0 { 0 } else { g.fname_end[f - 1] })..g.fname_end[f]]); }
+    var line = 1;
+    let from = if g.fstarts.len > 0 { g.fstarts[f] } else { 0 };
+    for i in from..pos { if src[i] == '\n' { line++; } }
+    format(out, f":{line}");
+}
+
+// Once every body is checked: each comparison resting on a let some
+// writable reference is bound to (the earlier of the two reported).
+fn judge_nonneg(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.nn_uses.len / 4 {
+        let e = g.nn_uses[4 * i];
+        let via = g.nn_uses[4 * i + 1];
+        let key = g.nn_uses[4 * i + 2];
+        let signed_side = g.nn_uses[4 * i + 3];
+        for j in 0..g.nn_refs.len / 2 {
+            if g.nn_refs[2 * j] != key { continue; }
+            let rpos = g.nn_refs[2 * j + 1];
+            let cpos = a.nodes[e].pos;
+            var m: u8[>..] = [];
+            match a.nodes[e].e {
+                Binary b => {
+                    if rpos < cpos {
+                        m.append("comparing ");
+                        type_name(g, a, src, settle(g, g.nty[b.lhs]), m);
+                        m.append(" with ");
+                        type_name(g, a, src, settle(g, g.nty[b.rhs]), m);
+                        format(m, f" relies on {name_text(a, src, via)} being non-negative, ");
+                        if via != key { format(m, f"which rests on {name_text(a, src, key)}, "); }
+                        format(m, f"but a writable reference bound to {name_text(a, src, key)} at ");
+                        pos_text(g, src, rpos, m);
+                        m.append(" may make it negative");
+                        error(g, cpos, m);
+                    } else {
+                        format(m, f"{name_text(a, src, key)} is bound to a writable reference here, through which it may become negative, while the comparison with a u64 at ");
+                        pos_text(g, src, cpos, m);
+                        m.append(" relies on its value being non-negative");
+                        error(g, rpos, m);
+                    }
+                },
+                _ => {},
+            }
+            return;
+        }
+    }
+}

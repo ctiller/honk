@@ -8,6 +8,10 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .constness;
+import .elementwise;
+import .shrinks;
+import .instances;
 import .rootstruct;
 import .floats;
 import .names;
@@ -22,6 +26,8 @@ import .array;
 import .stmt;
 import .literals;
 import .operators;
+import .nestorder;
+import .roslot;
 
 fn set(g: Prog&, e: i64, t: i64) -> i64 { g.nty[e] = t; return t; }
 fn res(g: Prog&, e: i64, r: i64, aux: i64) { g.nres[e] = r; g.naux[e] = aux; }
@@ -36,6 +42,9 @@ fn widens(g: Prog&, from: i64, to: i64) -> bool {
     let f = g.types[from];
     let t = g.types[to];
     if f.k == TK.Int && t.k == TK.Int {
+        // An index type widens to a plain integer, or to an index or bound
+        // type of its array; a bound type to a bound one (language §3.11).
+        if t.b != 0 && (f.b != t.b || f.c > t.c) { return false; }
         if signed_ik(f.a) == signed_ik(t.a) { return width_ik(f.a) <= width_ik(t.a); }
         return !signed_ik(f.a) && width_ik(f.a) < width_ik(t.a);
     }
@@ -53,6 +62,8 @@ fn widens(g: Prog&, from: i64, to: i64) -> bool {
     // in either mode (§3.5); an ADT's value is the same in both.
     if f.k == TK.Variant && t.k == TK.Enum { return f.a == t.a; }
     if f.k == TK.Enum && t.k == TK.Enum { return f.a == t.a; }
+    // References into different pools are different types (§3.9).
+    if (f.k == TK.Ref || f.k == TK.Opt) && (t.k == TK.Ref || t.k == TK.Opt) && f.d != 0 && t.d != 0 && f.d != t.d { return false; }
     // A relative reference and a plain one to the same target, either way
     // (§3.9: stored, a reference is re-encoded; loaded, it is plain).
     if (f.k == TK.Ref || f.k == TK.Opt) && f.k == t.k && f.c != t.c && f.a == t.a && (f.b == t.b || t.b == 1) { return true; }
@@ -102,10 +113,20 @@ fn is_cmp(op: htok::Kind) -> bool {
 
 fn mismatch(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, want: i64, got: i64) {
     var m: u8[>..] = [];
+    if want >= 0 && got >= 0 && g.types[got].k == TK.Opt && g.types[got].a < 0 && g.types[want].k != TK.Opt {
+        m.append("null is only a value of optional types, not ");
+        type_name(g, a, src, want, m);
+        error(g, pos, m);
+        return;
+    }
     m.append("expected a value of type ");
     type_name(g, a, src, want, m);
     m.append(", got ");
     type_name(g, a, src, got, m);
+    if want >= 0 && got >= 0 && g.types[want].k == TK.Int {
+        if g.types[got].k == TK.Int { m.append(" (narrowing and sign changes require an explicit `as`)"); }
+        if g.types[got].k == TK.Float { m.append(" (a float converts to an integer only with an explicit `as`)"); }
+    }
     error(g, pos, m);
 }
 
@@ -115,7 +136,19 @@ fn expect(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
     conv(g, e, t, want);
     if want >= 0 && !widens(g, t, want) && !failed(g) {
         let k = g.types[t].k;
-        if k == TK.Array || g.types[want].k == TK.Array { unsupported(g, a.nodes[e].pos, "elementwise array arithmetic or an array conversion"); return t; }
+        if g.types[want].k == TK.Array && array_fit(g, a, src, e, t, want) { return t; }
+        // A read-only view where a writable one is held (§9.5).
+        if g.types[want].k == TK.Slice && g.types[want].b == 0 && g.types[t].k == TK.Slice && g.types[t].a == g.types[want].a { ro_store(g, a, src, e, want); if failed(g) { return t; } }
+        if g.types[want].k == TK.Int && g.types[t].k == TK.Int {
+            let named, v = named_int(g, a, src, e);
+            if named {
+                let mag = if v < 0 { (0 - v) as! u64 } else { v as! u64 };
+                if !const_fits(g, want, v < 0, mag) { const_error(g, a, src, a.nodes[e].pos, v < 0, mag, want); }
+                return t;
+            }
+        }
+        if failed(g) { return t; }
+        match a.nodes[e].e { Block b => { if b.tail < 0 && t == g.t_unit { no_tail(g, a, src, e); return t; } }, _ => {} }
         mismatch(g, a, src, a.nodes[e].pos, want, t);
     }
     return t;
@@ -174,7 +207,7 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             if !ok { error(g, n.pos, "integer literal out of range"); return g.t_unit; }
             if is_int(g, want) {
                 if !const_fits(g, want, false, v) { const_error(g, a, src, n.pos, false, v, want); }
-                return set(g, e, want);
+                return set(g, e, plain(g, want));   // a literal has no index type (§3.11)
             }
             // An integer constant converts to a float (§6.3).
             if is_float(g, want) { return set(g, e, want); }
@@ -201,7 +234,7 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
                 let p = hast::at(a, f.parts, i);
                 match a.nodes[p].e {
                     FStrText _ => {},
-                    _ => { printable(g, a, p, check(g, a, src, p, -1)); },
+                    _ => { printable(g, a, src, p, check(g, a, src, p, -1)); },
                 }
             }
             return set(g, e, mk(g, TK.Slice, g.t_u8, 0));
@@ -212,6 +245,19 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
         As c => {
             let from = check(g, a, src, c.expr, -1);
             let to = resolve(g, a, src, c.ty);
+            if is_int(g, to) && g.types[to].b != 0 && !failed(g) {
+                // Into an index or bound type: checked, from an integer (§3.11).
+                var m: u8[>..] = [];
+                if c.unchecked { m.append("as! cannot make a "); type_name(g, a, src, to, m); error(g, n.pos, m); return g.t_unit; }
+                if !is_int(g, from) {
+                    m.append("only an integer converts to ");
+                    type_name(g, a, src, to, m);
+                    m.append(", not ");
+                    type_name(g, a, src, from, m);
+                    error(g, n.pos, m);
+                    return g.t_unit;
+                }
+            }
             if !is_num(g, from) || !is_num(g, to) { unsupported(g, n.pos, "a conversion other than between integers and floats"); }
             let pred, binder = refinement(g, a, src, c.ty);
             if pred >= 0 {
@@ -229,27 +275,37 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             let t = check(g, a, src, x.obj, -1);
             // The statement reads the array's elements after its index.
             let lmark = g.liveops.len;
-            if is_arr(g, settle(g, t)) && is_place(g, a, x.obj) { let o = owner(g, a, x.obj); if o.name >= 0 { g.liveops.push(o.depth); g.liveops.push(o.name); g.liveops.push(x.obj); g.liveops.push(1); } }
+            live_elements(g, a, x.obj, t);
             expect_int(g, a, src, x.idx);
             g.liveops.resize(lmark);
             let u = g.types[t];
             if u.k != TK.Array && u.k != TK.Slice && u.k != TK.Arr { return not_indexable(g, a, src, n.pos, t); }
+            // A sequential array, of variable-size elements, is only iterated (§3.3).
+            if u.k != TK.Array && non_fixed(g, u.a) && !failed(g) { error(g, n.pos, if u.k == TK.Slice { "slices of variable-size elements cannot be indexed" } else { "arrays of variable-size elements cannot be indexed, only iterated; for random access, keep your own array of references to them (§3.3)" }); return g.t_unit; }
             if u.k == TK.Array { temp_rel_read(g, a, src, x.obj, t); }
+            // A reference element is followed, as a reference field is.
+            if g.types[u.a].k == TK.Ref && g.types[u.a].c == 0 { g.nref[e] = true; return set(g, e, g.types[u.a].a); }
             return set(g, e, u.a);
         },
         Slice x => {
             let t = check(g, a, src, x.obj, -1);
+            let lmark = g.liveops.len;
+            live_elements(g, a, x.obj, t);
             if x.lo >= 0 { expect_int(g, a, src, x.lo); }
             if x.hi >= 0 { expect_int(g, a, src, x.hi); }
-            if x.lo_from_end || x.hi_from_end { unsupported(g, n.pos, "a slice bound from the end"); }
+            g.liveops.resize(lmark);
             let u = g.types[t];
             if t == g.t_str { return set(g, e, g.t_bytes); }
+            if (u.k == TK.Arr || u.k == TK.Slice) && non_fixed(g, u.a) && (x.lo >= 0 || x.hi >= 0) && !failed(g) {
+                error(g, n.pos, if u.k == TK.Slice { "slices of variable-size elements can only be re-sliced whole ([..])" } else { "arrays of variable-size elements can only be sliced whole ([..])" });
+                return g.t_unit;
+            }
             // A view of a read-only place is read-only (§9.5).
             if u.k == TK.Array || u.k == TK.Arr { return set(g, e, mk(g, TK.Slice, u.a, if is_place(g, a, x.obj) && read_only_path(g, a, x.obj) { 1 } else { 0 })); }
             if u.k == TK.Slice { return set(g, e, t); }
             return not_indexable(g, a, src, n.pos, t);
         },
-        Call c => { return check_call(g, a, src, e, c.callee, c.args, c.tyargs, c.trailing, want); },
+        Call c => { let t = check_call(g, a, src, e, c.callee, c.args, c.tyargs, c.trailing, want); unnarrow_in(g, a, src, e); return t; },
         ArrayLit x => { return check_array_lit(g, a, src, e, x.elems, x.fill, x.count, x.cap, want); },
         StructLit s => { return check_struct_lit(g, a, src, e, s.ty, s.inits, s.rest, want); },
         Quant q => { return set(g, e, check_quant(g, a, src, e, q.binders, q.body)); },
@@ -341,12 +397,13 @@ fn collect_formats(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
 }
 
-fn printable(g: Prog&, a: hast::Ast&, e: i64, t: i64) {
+fn printable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    note_render(g, a, src, e, t);
     if fmt_fn(g, t) >= 0 { return; }
     let u = g.types[t];
     match u.k {
         Unit => { unsupported(g, a.nodes[e].pos, "printing a value of this type"); },
-        Never => { unsupported(g, a.nodes[e].pos, "printing a value of this type"); },
+        Never => {},   // (never produced: what computes it does not complete, §7.3)
         _ => {},   // scalars, byte strings, and arrays, structs and enums structurally (§3.7)
     }
 }
@@ -377,6 +434,16 @@ fn check_ident(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName
     }
     let b = cenv_find(g, a, src, q.tok);
     if b >= 0 { return check_binder(g, a, src, e, b, want); }
+    // A type parameter hides a global of its name (§11.1).
+    let tv = tenv_lookup(g, a, src, q.tok);
+    if tv >= 0 {
+        var m: u8[>..] = [];
+        format(m, f"type parameter {name_text(a, src, q.tok)} is bound to the type ");
+        type_name(g, a, src, tv, m);
+        m.append(", not a value");
+        error(g, a.nodes[e].pos, m);
+        return g.t_unit;
+    }
     // A free variable of a nested function (§7.5).
     let lv, si = upvalue_find(g, a, src, q.tok);
     if lv <= 0 {
@@ -390,6 +457,7 @@ fn check_ident(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QName
         g.nref[e] = s.is_ref;
         return set(g, e, s.ty);
     }
+    if declared_later(g, a, src, q.tok) { var m: u8[>..] = []; format(m, f"unknown identifier: {name_text(a, src, q.tok)}"); error(g, a.nodes[e].pos, m); return g.t_unit; }
     unknown(g, a, src, a.nodes[e].pos, "unknown variable: ", q.tok);
     return g.t_unit;
 }
@@ -447,7 +515,8 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
                 if v < 0 { no_variant(g, a, src, a.nodes[e].pos, en, name); return g.t_unit; }
                 if g.vars[g.enums[en].first + v].payload {
                     var m: u8[>..] = [];
-                    format(m, f"variant {name_text(a, src, name)} has a payload: write {name_text(a, src, name)} {{ ... }}");
+                    let en_name = name_text(a, src, g.enums[en].name);
+                    format(m, f"variant {en_name}.{name_text(a, src, name)} has a payload; construct it with {en_name}.{name_text(a, src, name)} {{ ... }}");
                     error(g, a.nodes[e].pos, m);
                     return g.t_unit;
                 }
@@ -489,10 +558,19 @@ fn check_dot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, name: 
         }
     }
     var m: u8[>..] = [];
-    m.append("no field ");
-    m.append(nm);
-    m.append(" on ");
-    type_name(g, a, src, t, m);
+    if u.k == TK.Struct || u.k == TK.Variant {
+        m.append(if u.k == TK.Variant { "variant " } else if g.structs[u.a].root { "root struct " } else { "struct " });
+        type_name(g, a, src, t, m);
+        format(m, f" has no field {nm}");
+    } else if u.k == TK.Opt {
+        m.append("optional value must be narrowed (if/guard/assert) before use");
+    } else if nm == "cap" && (u.k == TK.Slice || u.k == TK.Array || u.k == TK.Str || u.k == TK.Arr) {
+        m.append(".cap is not available on ");
+        type_name(g, a, src, t, m);
+    } else {
+        m.append("no field access on a value of type ");
+        type_name(g, a, src, t, m);
+    }
     error(g, a.nodes[e].pos, m);
     return g.t_unit;
 }

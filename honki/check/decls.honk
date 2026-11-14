@@ -2,6 +2,8 @@
 // declared once (language §11.1), and the types their signatures write
 // (language §3). A body is checked later, against these signatures.
 namespace hchk;
+import .fields;
+import .programs;
 import syntax.ast;
 import syntax.token;
 import syntax.lexer;
@@ -18,6 +20,12 @@ import .effects;
 import .externs;
 import .rootstruct;
 import .relref;
+import .foreign;
+import .pdefaults;
+import .infer;
+import .instances;
+import .variants;
+import .rights;
 
 // A name token's text; "" for none (-1).
 fn name_text(a: hast::Ast&, src: const u8[:], t: i64) -> const u8[:] { return if t < 0 { "" } else { hast::text(a, src, t) }; }
@@ -29,15 +37,9 @@ fn same_name(a: hast::Ast&, src: const u8[:], x: i64, y: i64) -> bool {
 // The int kind a primitive type token names, or -1 (bool is 1).
 fn prim(k: htok::Kind) -> i64 {
     match k {
-        TI8 => { return I8; },
-        TI16 => { return I16; },
-        TI32 => { return I32; },
-        TI64 => { return I64; },
-        TU8 => { return U8; },
-        TU16 => { return U16; },
-        TU32 => { return U32; },
-        TU64 => { return U64; },
-        TBool => { return 1; },
+        TI8 => { return I8; }, TI16 => { return I16; }, TI32 => { return I32; }, TI64 => { return I64; },
+        TU8 => { return U8; }, TU16 => { return U16; }, TU32 => { return U32; }, TU64 => { return U64; },
+        TVarint => { return VARINT; }, TBool => { return 1; },
         _ => { return -1; },
     }
     return -1;
@@ -53,19 +55,6 @@ fn find_enum(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> i64 {
         }
     }
     return best;
-}
-
-// The index of enum en's variant named by token t, or -1.
-fn find_variant(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64, t: i64) -> i64 {
-    let e = g.enums[en];
-    for k in 0..e.n { if same_name(a, src, g.vars[e.first + k].name, t) { return k; } }
-    return -1;
-}
-
-fn no_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, en: i64, t: i64) {
-    var m: u8[>..] = [];
-    format(m, f"enum {name_text(a, src, g.enums[en].name)} has no variant named {name_text(a, src, t)}");
-    error(g, pos, m);
 }
 
 // A variant with no fields has no size, so it is no element (§3.5).
@@ -110,7 +99,7 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
     match node.t {
         Unit => { t = g.t_unit; },
         Prim p => {
-            match p.kind { TF32 => { return right_of(g, node, g.t_f32); }, TF64 => { return right_of(g, node, g.t_f64); }, _ => {} }
+            match p.kind { TF32 => { return right_of(g, a, node, g.t_f32); }, TF64 => { return right_of(g, a, node, g.t_f64); }, _ => {} }
             let k = prim(p.kind);
             if k < 0 { unsupported(g, pos, "a varint type"); return g.t_unit; }
             t = if k == 1 { g.t_bool } else { int_ty(g, k) };
@@ -120,7 +109,10 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
             let nm = leaf(n.name);
             let plain = n.name.parts == 1 && !n.name.global;
             if !plain && qualifier_var(g, a, src, n.name) { return g.t_unit; }
-            if plain && n.args.n == 0 { let p = tenv_lookup(g, a, src, nm); if p >= 0 { return right_of(g, node, p); } }
+            if plain && n.args.n == 0 { let p = tenv_lookup(g, a, src, nm); if p >= 0 { return right_of(g, a, node, p); } }
+            // A variants<E> binder names its variant's type (§6.5).
+            if plain && n.args.n == 0 { let vk = cenv_find(g, a, src, nm); if vk >= 0 && g.cenv[vk] == CB_VARIANT { return g.cenv[vk + 2]; } }
+            if plain && n.args.n == 0 { let it = inst_named(g, a, src, nm); if it >= 0 { return it; } }   // an instance (effects §3.7)
             if plain && n.args.n == 0 && cenv_find(g, a, src, nm) >= 0 {
                 var m: u8[>..] = [];
                 format(m, f"const for binding {name_text(a, src, nm)} is not a type");
@@ -128,20 +120,15 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
                 return g.t_unit;
             }
             let s = find_struct(g, a, src, nm);
-            if s >= 0 && g.structs[s].generic { return right_of(g, node, struct_type_args(g, a, src, s, n.args, pos)); }
+            if s >= 0 && g.structs[s].generic { return right_of(g, a, node, struct_type_args(g, a, src, s, n.args, pos)); }
             let en = find_enum(g, a, src, nm);
-            if en >= 0 && g.enums[en].generic { return right_of(g, node, enum_type_args(g, a, src, en, n.args, pos)); }
-            if n.args.n > 0 { unsupported(g, pos, "type arguments to this type"); return g.t_unit; }
+            if en >= 0 && (s < 0 || rank(g, a, src, g.enums[en].decl, nm) <= rank(g, a, src, g.structs[s].decl, nm)) && g.enums[en].generic { return right_of(g, a, node, enum_type_args(g, a, src, en, n.args, pos)); }
+            if n.args.n > 0 { let ga = generic_alias(g, a, src, nm, n.args, pos); if ga != -2 { return right_of(g, a, node, ga); } let pt = program_type(g, a, src, nm, n.args, pos); if pt != -2 { return pt; } unsupported(g, pos, "type arguments to this type"); return g.t_unit; }
             if s >= 0 { t = mk(g, TK.Struct, s, 0); }
             else if en >= 0 { t = mk(g, TK.Enum, en, 0); }
             else {
                 let al = find_alias_at(g, a, src, nm, pos);
-                if al == -2 {
-                    var m: u8[>..] = [];
-                    format(m, f"unknown type: {name_text(a, src, nm)}");
-                    unsupported(g, pos, m);   // an enum, capability or generic parameter honki lacks yet
-                    return g.t_unit;
-                }
+                if al == -2 { unknown_type(g, a, src, pos, nm); return g.t_unit; }
                 t = al;
             }
         },
@@ -156,10 +143,10 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
             }
             if kind != 0 {
                 let e = resolve(g, a, src, x.elem);
-                if is_arr(g, e) {
-                    // Elements are fixed-size, or variable in T[] and T[>..]
-                    // (§3.3): never resizable; honki has no variable ones yet.
-                    if g.types[e].b == A_VAR && (kind == A_VAR || kind == A_GROW) { unsupported(g, pos, "an array of variable-size elements"); return g.t_unit; }
+                // Elements are fixed-size, or variable in T[] and T[>..]
+                // (§3.3, a sequential array): never resizable.
+                // (T[..k] is fixed-class, §3.3.)
+                if is_arr(g, e) && !fixed_limited(g, e) && !(g.types[e].b == A_VAR && (kind == A_VAR || kind == A_GROW)) {
                     var m: u8[>..] = [];
                     m.append("elements of this array must be fixed-size, not ");
                     type_name(g, a, src, e, m);
@@ -175,10 +162,11 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
                     if x.len == htok::Kind.TU8 { c = 255; }
                     else if x.len == htok::Kind.TU16 { c = 65535; }
                     else if x.len == htok::Kind.TU64 { c = 9223372036854775807; }
-                    else if x.len != htok::Kind.Eof && x.len != htok::Kind.TU32 { unsupported(g, pos, "a varint length"); return g.t_unit; }
+                    else if x.len == htok::Kind.TVarint { c = 9223372036854775806; }   // ULEB128, full range (§3.6); a type of its own
+                    else if x.len != htok::Kind.Eof && x.len != htok::Kind.TU32 { unsupported(g, pos, "this length type"); return g.t_unit; }
                 }
                 t = mk3(g, TK.Arr, e, kind, c);
-                return right_of(g, node, t);
+                return right_of(g, a, node, t);
             }
             let e = resolve(g, a, src, x.elem);
             no_empty_variant(g, a, src, pos, e);
@@ -196,20 +184,20 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
             t = mk(g, TK.Slice, e, 0);
         },
         Ref x => {
-            if x.rel != htok::Kind.Eof { t = resolve_rel(g, a, src, pos, x.sub, x.rel, x.pool); return right_of(g, node, t); }
+            if x.rel != htok::Kind.Eof { t = resolve_rel(g, a, src, x.sub, x.rel, x.pool); return right_of(g, a, node, t); }
             t = mk(g, TK.Ref, resolve(g, a, src, x.sub), 0);
         },
         Refined x => { t = resolve(g, a, src, x.base); },
         Opt o => {
             // T? is T&? (§3.8): an optional reference.
             let s = resolve(g, a, src, o.sub);
-            t = if g.types[s].k == TK.Ref { mk3(g, TK.Opt, g.types[s].a, g.types[s].b, g.types[s].c) } else { mk(g, TK.Opt, s, 0) };
+            t = if g.types[s].k == TK.Ref { mk4(g, TK.Opt, g.types[s].a, g.types[s].b, g.types[s].c, g.types[s].d) } else { mk(g, TK.Opt, s, 0) };
         },
         Variant x => {
             let et = resolve(g, a, src, x.adt);
-            if g.types[et].k != TK.Enum { if !failed(g) { error(g, pos, "a variant of a type that is not an enum"); } return g.t_unit; }
+            if g.types[et].k != TK.Enum { if !failed(g) { var m: u8[>..] = []; m.append("variant type of non-ADT type "); type_name(g, a, src, et, m); error(g, pos, m); } return g.t_unit; }
             let v = find_variant(g, a, src, g.types[et].a, x.name);
-            if v < 0 { no_variant(g, a, src, pos, g.types[et].a, x.name); return g.t_unit; }
+            if v < 0 { no_variant(g, a, src, a.toks[x.name].pos, g.types[et].a, x.name); return g.t_unit; }
             t = mk(g, TK.Variant, g.types[et].a, v);
         },
         VarMode x => {
@@ -225,44 +213,10 @@ fn resolve(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64 {
         },
         Rowed _ => { unsupported(g, pos, "this type: an effect-rowed type"); return g.t_unit; },
         Fn _ => { unsupported(g, pos, "this type: a function type"); return g.t_unit; },
-        Index _ => { unsupported(g, pos, "this type: an index type"); return g.t_unit; },
+        Index x => { t = resolve_index(g, a, src, prim(x.storage), x.upto, x.pool); },
         _ => { unsupported(g, pos, "this type"); return g.t_unit; },
     }
-    return right_of(g, node, t);
-}
-
-// A type's written right (§9.6) applied to its reference or slice: Ref's b
-// is 0 write, 1 const (read), 2 append, 3 excl. (Rights are recorded here;
-// honki does not enforce them yet.)
-fn right_of(g: Prog&, node: hast::TypeNode, t0: i64) -> i64 {
-    var t = t0;
-    let pos = node.pos;
-    match node.right {
-        Const => {
-            let u = g.types[t];
-            match u.k {
-                Slice => { t = mk(g, TK.Slice, u.a, 1); },
-                Ref => { t = mk(g, TK.Ref, u.a, 1); },
-                Opt => { t = mk(g, TK.Opt, u.a, 1); },
-                _ => {},
-            }
-        },
-        Plain => {},
-        Append => { t = with_right(g, pos, t, 2, "append"); },
-        Excl => { t = with_right(g, pos, t, 3, "excl"); },
-    }
-    return t;
-}
-
-fn with_right(g: Prog&, pos: i64, t: i64, r: i64, what: const u8[:]) -> i64 {
-    let u = g.types[t];
-    if u.k != TK.Ref {
-        var m: u8[>..] = [];
-        format(m, f"{what} requires a reference");
-        error(g, pos, m);
-        return t;
-    }
-    return mk(g, TK.Ref, u.a, r);
+    return right_of(g, a, node, t);
 }
 
 // A refinement's predicate and binder (`it` unless named) on a type node,
@@ -366,7 +320,7 @@ fn find_alias_at(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, pos: i64)
         match a.decls[i].d {
             Alias al => {
                 if i == ad {
-                    if al.generics.n > 0 { unsupported(g, a.decls[i].pos, "a generic alias"); return g.t_unit; }
+                    if al.generics.n > 0 { var m: u8[>..] = []; format(m, f"alias {name_text(a, src, name)} takes {al.generics.n} type argument(s), 0 given"); error(g, pos, m); return g.t_unit; }
                     // A cycle through aliases (an alias met again while it resolves).
                     var k = 0;
                     while k < g.aliases.len {
@@ -426,15 +380,17 @@ fn enum_variants(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64) {
                 for k in 0..ed.variants.n {
                     let v = a.variants[hast::at(a, ed.variants, k)];
                     if v.dreq >= 0 && !ed.tracked { unsupported(g, v.pos, "discharge requires in an enum that is not tracked"); return; }
-                    for j in 0..v.fields.n {
-                        let tn = a.fields[hast::at(a, v.fields, j)].ty;
+                    let vf = real_fields(a, v.fields);   // (a payload's pads take no cell)
+                    for j in 0..vf.n {
+                        let tn = a.fields[hast::at(a, vf, j)].ty;
                         let ft = resolve(g, a, src, tn);
                         g.tpool.push(ft);
                         no_nested_root(g, a, src, a.decls[g.enums[en].decl].pos, ft);
                         // No mode lets an ADT hold itself by value (§3.4, §3.5).
                         if holds_enum(g, ft, en, 0) && !failed(g) {
                             var m: u8[>..] = [];
-                            format(m, f"enum {name_text(a, src, g.enums[en].name)} contains itself by value");
+                            if g.types[ft].k == TK.Variant { format(m, f"variant {name_text(a, src, g.enums[en].name)}.{name_text(a, src, a.variants[hast::at(a, ed.variants, g.types[ft].b)].name)} contains itself by value"); }
+                            else { format(m, f"enum {name_text(a, src, g.enums[en].name)} contains itself by value"); }
                             error(g, a.types[tn].pos, m);
                             return;
                         }
@@ -446,9 +402,10 @@ fn enum_variants(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64) {
                 var at_ = base;
                 for k in 0..ed.variants.n {
                     let v = a.variants[hast::at(a, ed.variants, k)];
-                    g.vars.push(VInfo { name: v.name, ffirst: g.flds.len, fn_: v.fields.n, size: 0, payload: v.payload, dreq: v.dreq });
-                    for j in 0..v.fields.n {
-                        let f = a.fields[hast::at(a, v.fields, j)];
+                    let vf = real_fields(a, v.fields);
+                    g.vars.push(VInfo { name: v.name, ffirst: g.flds.len, fn_: vf.n, size: 0, payload: v.payload, dreq: v.dreq });
+                    for j in 0..vf.n {
+                        let f = a.fields[hast::at(a, vf, j)];
                         g.flds.push(FInfo { name: f.name, ty: g.tpool[at_], offset: 0, default: f.default, pos: f.pos });
                         at_++;
                     }
@@ -534,6 +491,7 @@ fn fn_proven(a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool {
 
 // Collects the declarations of every module of a.
 fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    implicit_generics(g, a);
     // Structs first, so signatures can name them.
     for i in 0..a.decls.len {
         let d = a.decls[i];
@@ -574,25 +532,24 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for s in 0..g.structs.len {
         if g.structs[s].generic { continue; }   // its instances have the fields
         match a.decls[g.structs[s].decl].d {
-            Struct sd => {
+            Struct sd0 => {
+                note_pads(g, a, s, sd0.fields);
+                let rf = real_fields(a, sd0.fields);
                 // Every field's type first: resolving one may record another
                 // struct's fields (an instance, generic.honk).
                 let base = g.tpool.len;
-                for k in 0..sd.fields.n {
-                    let f = a.fields[hast::at(a, sd.fields, k)];
-                    match f.mode {
-                        Plain => {},
-                        _ => { unsupported(g, f.pos, "a let, const, spec or pad field"); return; },
-                    }
+                for k in 0..rf.n {
+                    let f = a.fields[hast::at(a, rf, k)];
+                    match f.mode { Spec => { unsupported(g, f.pos, "a spec field"); return; }, _ => {} }
                     let ft = resolve(g, a, src, f.ty);
                     g.tpool.push(ft);
                     no_nested_root(g, a, src, a.decls[g.structs[s].decl].pos, ft);
                 }
                 if failed(g) { return; }
                 g.structs[s].first = g.flds.len;
-                g.structs[s].n = sd.fields.n;
-                for k in 0..sd.fields.n {
-                    let f = a.fields[hast::at(a, sd.fields, k)];
+                g.structs[s].n = rf.n;
+                for k in 0..rf.n {
+                    let f = a.fields[hast::at(a, rf, k)];
                     let ft = g.tpool[base + k];
                     if g.types[ft].k == TK.Array && g.types[ft].b == 0 {
                         var m: u8[>..] = [];
@@ -604,7 +561,8 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     var cnst = false;
                     // `const` before a slice or reference qualifies the view, not the field.
                     if f.ty >= 0 && g.types[ft].k != TK.Slice && g.types[ft].k != TK.Ref { match a.types[f.ty].right { Const => { cnst = true; }, _ => {} } }
-                    g.flds.push(FInfo { name: f.name, ty: ft, offset: 0, default: f.default, pos: f.pos, cnst: cnst });
+                    match f.mode { Const => { cnst = true; }, _ => {} }   // `const f: T` is `let f: const T`
+                    g.flds.push(FInfo { name: f.name, ty: ft, offset: 0, default: f.default, pos: f.pos, cnst: cnst, lt: let_field(f) });
                 }
             },
             _ => {},
@@ -623,7 +581,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     // Every alias resolves, so an error in one never used is found.
     for i in 0..a.decls.len {
         match a.decls[i].d {
-            Alias al => { find_alias(g, a, src, leaf(al.name)); },
+            Alias al => { if al.generics.n == 0 { find_alias(g, a, src, leaf(al.name)); } },
             _ => {},
         }
         if failed(g) { return; }
@@ -644,7 +602,7 @@ fn collect(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             Global _ => {},   // collected with the types
             Capability _ => {},
             CapGroup _ => {},
-            Handler _ => {},
+            Handler _ => {}, ExternBlock _ => {},   // its functions are declarations of their own
             _ => { unsupported(g, d.pos, "this declaration"); },
         }
         if failed(g) { return; }
@@ -656,19 +614,20 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
     let pos = a.decls[i].pos;
     let fname = if f.name.tok >= 0 { leaf(f.name) } else { -1 };
     match f.kind {
-        Plain => {}, Program => {}, Spec => {}, Proof => {}, Extern => {},
+        Plain => {}, Program => {}, Spec => {}, Proof => {}, Extern => {}, Export => {},
         Member => { return; },   // a capability's or handler's (effects.honk)
         Effect => { return; },
         _ => { unsupported(g, pos, "this kind of function"); return; },
     }
-    if f.kind == hast::FnKind.Program && (f.name.tok < 0 || name_text(a, src, f.name.tok) != "main") { unsupported(g, pos, "a program other than main"); return; }
+    if (f.kind == hast::FnKind.Extern || f.kind == hast::FnKind.Export) && !inst && !foreign_sig(g, a, src, i, f, pos) { return; }
+    if f.kind == hast::FnKind.Program && !program_params(g, a, src, f) { return; }
     // An extern's C symbol: its `= "symbol"`, else its name (§7.10).
     var ext = -1;
     if f.kind == hast::FnKind.Extern {
         var sym: u8[>..] = [];
         if f.cname >= 0 { hlex::str_value(src, a.toks[f.cname], sym); } else { sym.append(name_text(a, src, fname)); }
         ext = ext_code(sym);
-        if f.generics.n > 0 || f.body >= 0 { unsupported(g, pos, "a generic extern function or one with a body"); return; }
+        if f.body >= 0 { unsupported(g, pos, "an extern function with a body"); return; }
     }
     if f.body < 0 && f.kind != hast::FnKind.Proof && ext < 0 { unsupported(g, pos, "a demand or an out-of-line body"); return; }
     if f.body < 0 && ext < 0 { unsupported(g, pos, "a proof without a claim"); return; }
@@ -679,14 +638,18 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
         if pr == "checkfree" { while g.cfree.len <= i { g.cfree.push(false); } g.cfree[i] = true; continue; }
         if pr != "proven" && pr != "total" && pr != "abortfree" { unsupported(g, pos, "this verified property"); return; }
     }
+    if !inst || (i < g.dnest.len && g.dnest[i]) { check_default_names(g, a, src, f); if failed(g) { return; } }
     if !inst && f.generics.n > 0 {
         // A template: checked per instantiation (generic.honk).
         for k in 0..f.generics.n {
             let gp = a.generics[hast::at(a, f.generics, k)];
             var fnb = false;
-            if gp.bound >= 0 { match a.types[gp.bound].t { Fn _ => { fnb = true; }, _ => {} } }
-            if (gp.bound >= 0 && !fnb) || gp.is_eff { unsupported(g, gp.pos, "a bounded or effect generic parameter"); return; }
+            if gp.bound >= 0 { match a.types[gp.bound].t { Fn _ => { fnb = true; }, Rowed r => { match a.types[r.sub].t { Fn _ => { fnb = true; }, _ => {} } }, _ => {} } }   // a function bound, its row unjudged
+            if (gp.bound >= 0 && !fnb && bound_cap(g, a, src, gp) < 0) || gp.is_eff { unsupported(g, gp.pos, "a bounded or effect generic parameter"); return; }
         }
+        for k in 0..f.params.n { template_pools(g, a, src, f.generics, a.params[hast::at(a, f.params, k)].ty); }
+        for k in 0..f.rets.n { template_pools(g, a, src, f.generics, hast::at(a, f.rets, k)); }
+        if failed(g) { return; }
         g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: fname, first: 0, n: f.params.n, ret: g.t_unit, frame: 0, rslot: 0, old_first: 0, old_n: 0,
             kind: f.kind, verified: false, total: false, pos: pos, generic: true });
         return;
@@ -713,6 +676,7 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
         ret = tuple_type(g, base, f.rets.n);
     }
     if f.kind == hast::FnKind.Proof { ret = g.t_bool; }
+    if !f.has_rets && f.rets.n == 0 && f.kind == hast::FnKind.Plain && f.body >= 0 && infers(a, f.body) { ret = -1; }   // inferred (infer.honk)
     if f.kind == hast::FnKind.Program && ret != g.t_unit && ret != g.t_i64 {
         error(g, a.toks[f.name.tok].pos, "program main's result is () or i64 (language §11.3)");
         return;
@@ -726,7 +690,7 @@ fn collect_fn(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, f: hast::FnDecl
         }
     }
     g.fns.push(FnInfo { proven: fn_proven(a, src, f), decl: i, name: fname, first: first, n: f.params.n, ret: ret, frame: off, rslot: 0, old_first: 0, old_n: 0,
-        kind: f.kind, verified: verified, total: total, pos: at, ext: ext });
+        kind: f.kind, verified: verified, total: total, pos: at, ext: ext, infer: if ret < 0 { INFER_PENDING } else { 0 } });
     root_signature(g, a, src, g.fns.len - 1);
     if failed(g) { return; }
     // An overload of the same parameter types is a duplicate (§7.1).

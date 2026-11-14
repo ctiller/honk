@@ -15,6 +15,7 @@ import .linear;
 import .call;
 import .text;
 import .array;
+import .effects;
 
 fn fuel(st: St&) -> bool { st.fuel--; return st.fuel >= 0; }
 
@@ -108,10 +109,22 @@ fn place(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Ou
             if (hchk::signed_ik(hchk::ik(g, it)) && (i as! i64) < 0) || i >= len as! u64 {
                 return Out { k: OUT_CHECK, code: hval::CK_INDEX, s: i as! i64, o: len, pos: n.pos };
             }
+            if g.nref[e] { return follow(st, base.s, base.o + (i as! i64) * hchk::size(g, et)); }
             return at(base.s, base.o + (i as! i64) * hchk::size(g, et));
         },
         ProofBy p => { return place(g, a, src, st, p.expr); },
         Excl x => { return place(g, a, src, st, x.expr); },
+        // A branch place (check/roots.honk): the storage its taken branch names.
+        If x => {
+            if !hchk::branch_place(g, a, e) { return temp(g, a, src, st, e); }
+            let c = eval(g, a, src, st, x.cond);
+            if c.k != OUT_NORMAL { return c; }
+            return place(g, a, src, st, if pop_bits(st) != 0 { x.then_b } else { x.else_b });
+        },
+        Block b => {
+            if b.keyword || b.stmts.n != 0 || b.tail < 0 { return temp(g, a, src, st, e); }
+            return place(g, a, src, st, b.tail);
+        },
         Call c => {
             if !g.nref[e] { return temp(g, a, src, st, e); }
             // A reference result names its place.
@@ -199,6 +212,7 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
             if g.nres[e] == hchk::R_CONSTV { push(st, scalar(t, g.naux[e] as! u64)); return normal(); }
             if g.nres[e] == hchk::R_CSTR { return eval(g, a, src, st, g.naux[e]); }
             if g.nres[e] == hchk::R_CNAME { let s = st.lits[e]; push(st, Cell { t: g.t_bytes, b: serial_of(st, s), s: s, o: 0, n: st.stos[s].n }); return normal(); }
+            if g.nres[e] == hchk::R_VARIANT { push_variant(g, st, t, g.naux[e]); return normal(); }
             return load_place(g, a, src, st, e);
         },
         Dot d => {
@@ -229,7 +243,7 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
             return load_place(g, a, src, st, e);
         },
         Index _ => { return load_place(g, a, src, st, e); },
-        Slice x => { return eval_slice(g, a, src, st, e, x.obj, x.lo, x.hi); },
+        Slice x => { return eval_slice(g, a, src, st, e, x.obj, x.lo, x.hi, x.lo_from_end, x.hi_from_end); },
         Unary u => { return eval_unary(g, a, src, st, e, u.op, u.expr); },
         Binary b => { return eval_binary(g, a, src, st, e, b.op, b.lhs, b.rhs); },
         As c => {
@@ -238,6 +252,15 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
             let x = pop(st);
             let v, k = hval::cast(hval::V { t: code(g, g.nty[c.expr]), b: x.b }, code(g, t), c.unchecked);
             if k != hval::CK_NONE { return check_out(k, n.pos); }
+            if g.types[t].k == hchk::TK.Int && g.types[t].b != 0 {
+                // Into an index or bound type: within its array (§3.11).
+                let po, len = pool_len(g, a, src, st, t);
+                if po.k != OUT_NORMAL { return po; }
+                let neg = hval::is_signed(code(g, t)) && (v.b as! i64) < 0;
+                if neg || v.b > len as! u64 || (g.types[t].c == 0 && v.b == len as! u64) {
+                    return Out { k: OUT_CHECK, code: hval::CK_INDEX, s: v.b as! i64, o: len, pos: n.pos };
+                }
+            }
             push(st, scalar(t, v.b));
             let pred = g.nx[e];
             if pred >= 0 {
@@ -274,13 +297,14 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
                     return discharge_top(g, a, src, st, g.nty[x.fill], a.nodes[x.fill].pos);
                 }
                 for i in 0..count {
-                    let o = eval(g, a, src, st, x.fill);
+                    let o = eval_arg(g, a, src, st, x.fill, g.types[t].a);
                     if o.k != OUT_NORMAL { return o; }
                 }
                 return normal();
             }
+            // (A reference element names its place, §3.8.)
             for i in 0..x.elems.n {
-                let o = eval(g, a, src, st, hast::at(a, x.elems, i));
+                let o = eval_arg(g, a, src, st, hast::at(a, x.elems, i), g.types[t].a);
                 if o.k != OUT_NORMAL { return o; }
             }
             return normal();
@@ -319,7 +343,7 @@ fn load_place(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) 
 }
 
 
-fn eval_slice(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, obj: i64, lo: i64, hi: i64) -> Out {
+fn eval_slice(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, obj: i64, lo: i64, hi: i64, lo_end: bool, hi_end: bool) -> Out {
     let ot = g.nty[obj];
     let u = g.types[ot];
     var s = -1;
@@ -342,8 +366,9 @@ fn eval_slice(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     }
     var l: u64 = 0;
     var h: u64 = len as! u64;
-    if lo >= 0 { let r, v = eval_int(g, a, src, st, lo); if r.k != OUT_NORMAL { return r; } l = v; }
-    if hi >= 0 { let r, v = eval_int(g, a, src, st, hi); if r.k != OUT_NORMAL { return r; } h = v; }
+    // `^k` is len - k (§3.10).
+    if lo >= 0 { let r, v = eval_int(g, a, src, st, lo); if r.k != OUT_NORMAL { return r; } l = v; if lo_end { if v > len as! u64 { return check_out(hval::CK_RANGE, a.nodes[e].pos); } l = (len as! u64) - v; } }
+    if hi >= 0 { let r, v = eval_int(g, a, src, st, hi); if r.k != OUT_NORMAL { return r; } h = v; if hi_end { if v > len as! u64 { return check_out(hval::CK_RANGE, a.nodes[e].pos); } h = (len as! u64) - v; } }
     if (l as! i64) < 0 || (h as! i64) < 0 || l > h || h > len as! u64 { return check_out(hval::CK_RANGE, a.nodes[e].pos); }
     let es = hchk::size(g, if u.k == hchk::TK.Str { g.t_u8 } else { u.a });
     push(st, Cell { t: g.nty[e], b: serial_of(st, s), s: s, o: o + (l as! i64) * es, n: (h - l) as! i64 });
@@ -375,6 +400,17 @@ fn eval_unary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     }
     let o = eval(g, a, src, st, x);
     if o.k != OUT_NORMAL { return o; }
+    if hchk::aggregate(g, t) {
+        // Memberwise (§6.1).
+        let n = hchk::size(g, t);
+        for i in 0..n {
+            let lt = hchk::leaf_at(g, t, i);
+            let r, ck = hval::neg(code(g, lt), st.vs[st.sp - n + i].b);
+            if ck != hval::CK_NONE { return check_out(ck, a.nodes[e].pos); }
+            st.vs[st.sp - n + i] = scalar(lt, r);
+        }
+        return normal();
+    }
     let c = pop(st);
     if op == htok::Kind.Not { push(st, scalar(t, if c.b == 0 { 1 } else { 0 })); return normal(); }
     let k = code(g, t);
@@ -385,18 +421,45 @@ fn eval_unary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     return normal();
 }
 
+// An identity operand's address, pushed as a reference cell (null: s -1).
+fn identity_of(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, x: i64) -> Out {
+    let t = hchk::settle(g, g.nty[x]);
+    if g.types[t].k == hchk::TK.Opt && !g.nref[x] { return eval(g, a, src, st, x); }
+    var y = x;
+    match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { y = u.expr; } }, _ => {} }
+    if g.types[t].k == hchk::TK.Ref && y == x {
+        let o = eval(g, a, src, st, x);
+        return o;
+    }
+    let p = place(g, a, src, st, y);
+    if p.k != OUT_NORMAL { return p; }
+    push(st, ref_cell(st, t, p.s, p.o));
+    return normal();
+}
+
 fn eval_binary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, op: htok::Kind, l: i64, r: i64) -> Out {
     let t = g.nty[e];
-    let lo = eval(g, a, src, st, l);
+    let lo = if op == htok::Kind.DotEq || op == htok::Kind.DotNeq { identity_of(g, a, src, st, l) } else { eval(g, a, src, st, l) };
     if lo.k != OUT_NORMAL { return lo; }
     if op == htok::Kind.AndAnd || op == htok::Kind.OrOr {
         let c = pop(st);
         if (c.b != 0) == (op == htok::Kind.OrOr) { push(st, c); return normal(); }
         return eval(g, a, src, st, r);
     }
+    if op == htok::Kind.DotEq || op == htok::Kind.DotNeq {
+        // The addresses both name (§3.8): the left's is on the stack.
+        let ro = identity_of(g, a, src, st, r);
+        if ro.k != OUT_NORMAL { return ro; }
+        let y = pop(st);
+        let x = pop(st);
+        let same = x.s == y.s && (x.s < 0 || x.o == y.o);
+        push(st, scalar(t, if same == (op == htok::Kind.DotEq) { 1 } else { 0 }));
+        return normal();
+    }
     let ro = eval(g, a, src, st, r);
     if ro.k != OUT_NORMAL { return ro; }
     let ct = g.naux[e];   // the operands' common type
+    if hchk::aggregate(g, ct) && !hchk::is_cmp(op) { return memberwise(g, st, ct, op_of(op), hchk::size(g, g.nty[l]), hchk::size(g, g.nty[r]), a.nodes[e].pos); }
     let k = code(g, if op == htok::Kind.Shl || op == htok::Kind.Shr { t } else { ct });
     let o = op_of(op);
     if op == htok::Kind.Eq || op == htok::Kind.Neq {
@@ -414,6 +477,29 @@ fn eval_binary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64,
     let v, ck = hval::binary(o, k, x.b, y.b);
     if ck != hval::CK_NONE { return check_out(ck, a.nodes[e].pos); }
     push(st, scalar(t, v.b));
+    return normal();
+}
+
+// An aggregate t's arithmetic (§6.1) on the value stack: the left operand
+// (nl cells) under the right (nr): either may be one scalar for every
+// leaf. The result's cells replace both.
+fn memberwise(g: hchk::Prog&, st: St&, t: i64, o: i64, nl: i64, nr: i64, pos: i64) -> Out {
+    let n = hchk::size(g, t);
+    let xl = st.sp - nl - nr;
+    let xr = st.sp - nr;
+    let base = st.sp;
+    for i in 0..n {
+        let lt = hchk::leaf_at(g, t, i);
+        let x = st.vs[xl + (if nl == n { i } else { 0 })];
+        let y = st.vs[xr + (if nr == n { i } else { 0 })];
+        if x.t < 0 || y.t < 0 { return stuck(); }
+        let v, ck = hval::binary(o, code(g, lt), x.b, y.b);
+        if ck != hval::CK_NONE { return check_out(ck, pos); }
+        push(st, scalar(lt, v.b));
+    }
+    // (Computed above the operands, then moved down over them.)
+    for i in 0..n { st.vs[xl + i] = st.vs[base + i]; }
+    st.sp = xl + n;
     return normal();
 }
 
@@ -445,7 +531,7 @@ fn equal(g: hchk::Prog&, st: St&, t: i64, x: i64, y: i64) -> i64 {
             // Optionals compare by what they name, null only with null.
             let cx = st.vs[x];
             let cy = st.vs[y];
-            if cx.s < 0 || cy.s < 0 { return if cx.s < 0 && cy.s < 0 { 1 } else { 0 }; }
+            if cx.s == -1 || cy.s == -1 { return if cx.s == -1 && cy.s == -1 { 1 } else { 0 }; }
             return if cx.s == cy.s && cx.o == cy.o { 1 } else { 0 };
         },
         _ => {
@@ -483,6 +569,7 @@ fn eval_struct_lit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: 
         load(st, s, 0, hchk::size(g, t));
         return normal();
     }
+    if t == g.t_unit { return normal(); }   // `()` has no cells
     let si = g.structs[g.types[t].a];
     let s = alloc(st, si.size);
     let o = fill_fields(g, a, src, st, s, 0, si, inits, rest);

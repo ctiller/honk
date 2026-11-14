@@ -1,0 +1,436 @@
+// Recursive cycles (language §7.8): once every body is checked, the call
+// graph's strongly connected components. A function in a cycle calls into
+// it (a call to a function of its component) with none of its non-fixed
+// storage live: no by-value non-fixed parameter, no non-fixed local in
+// scope or being initialized, no non-fixed temporary of the statement
+// evaluated before the call (or in the header of an if, match, while or
+// for around it), not inside a non-fixed value under construction, and a
+// non-fixed result only where it is built in place (returned, the value
+// of a declaration, pushed or appended). Its parameters are all typed.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .expr;
+import .array;
+import .generic;
+import .tuples;
+import .cyclestore;
+import .infer;
+
+// The walk's state, outside the recursion (§7.8's scratch-mark pattern).
+root struct Cyc {
+    kid: i64[>..<] = [],    // children being visited (marks per level)
+    path: i64[>..<] = [],   // the nodes from the body down to the one visited
+    live: i64[>..<] = [],   // non-fixed by-value locals in scope: their declarations
+    comp: i64[>..] = [],    // per function: its component, -1 if in no cycle
+    cur: i64 = -1,          // the function walked
+    init: i64 = -1,         // the non-fixed local whose initializer is walked
+}
+
+// The children of e evaluated as part of it, in evaluation order, pushed
+// on c.kid. Nested functions and blocks are functions of their own.
+fn kids(a: hast::Ast&, e: i64, c: Cyc&) {
+    match a.nodes[e].e {
+        FStr f => { for i in 0..f.parts.n { c.kid.push(hast::at(a, f.parts, i)); } },
+        Unary u => { c.kid.push(u.expr); },
+        Excl u => { c.kid.push(u.expr); },
+        Binary b => { c.kid.push(b.lhs); c.kid.push(b.rhs); },
+        As x => { c.kid.push(x.expr); },
+        Dot d => { c.kid.push(d.obj); },
+        Index x => { c.kid.push(x.obj); c.kid.push(x.idx); },
+        Slice s => { c.kid.push(s.obj); c.kid.push(s.lo); c.kid.push(s.hi); },
+        Call x => {
+            match a.nodes[x.callee].e { Dot d => { c.kid.push(d.obj); }, _ => {} }
+            for i in 0..x.args.n { c.kid.push(hast::at(a, x.args, i)); }
+            c.kid.push(x.trailing);
+        },
+        ArrayLit l => { for i in 0..l.elems.n { c.kid.push(hast::at(a, l.elems, i)); } c.kid.push(l.fill); c.kid.push(l.count); },
+        StructLit s => { for i in 0..s.inits.n { c.kid.push(a.inits[hast::at(a, s.inits, i)].val); } },
+        Block b => { for i in 0..b.stmts.n { c.kid.push(hast::at(a, b.stmts, i)); } c.kid.push(b.tail); },
+        If x => { c.kid.push(x.cond); c.kid.push(x.then_b); c.kid.push(x.else_b); },
+        While w => { c.kid.push(w.cond); c.kid.push(w.body); },
+        Loop l => { c.kid.push(l.body); },
+        For f => { c.kid.push(f.iter); c.kid.push(f.body); },
+        Range r => { c.kid.push(r.lo); c.kid.push(r.hi); },
+        Match m => { c.kid.push(m.scrutinee); for i in 0..m.arms.n { c.kid.push(a.arms[hast::at(a, m.arms, i)].body); } },
+        Return r => { for i in 0..r.vals.n { c.kid.push(hast::at(a, r.vals, i)); } },
+        Break b => { c.kid.push(b.val); },
+        Assign s => { for i in 0..s.lhs.n { c.kid.push(hast::at(a, s.lhs, i)); } for i in 0..s.rhs.n { c.kid.push(hast::at(a, s.rhs, i)); } },
+        IncDec i => { c.kid.push(i.lhs); },
+        VarDecl v => { for i in 0..v.inits.n { c.kid.push(hast::at(a, v.inits, i)); } },
+        Guard x => { c.kid.push(x.cond); c.kid.push(x.else_b); },
+        With w => { for i in 0..w.args.n { c.kid.push(hast::at(a, w.args, i)); } c.kid.push(w.body); },
+        ProofBy p => { c.kid.push(p.expr); },
+        _ => {},
+    }
+}
+
+// The user function call e calls, or -1.
+fn callee_of(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e { Call _ => {}, _ => { return -1; } }
+    let r = g.nres[e];
+    if r != R_FN && r != R_METHOD && r != R_FCALL { return -1; }
+    let f = g.naux[e];
+    if f < 0 || f >= g.fns.len || g.fns[f].generic || g.fns[f].ext >= 0 { return -1; }
+    return f;
+}
+
+fn fn_body(g: Prog&, a: hast::Ast&, f: i64) -> i64 {
+    let fi = g.fns[f];
+    if fi.generic || fi.ext >= 0 || fi.decl < 0 { return -1; }
+    return fn_decl_of(a, fi.decl).body;
+}
+
+// The calls under e (not in nested functions or blocks), as edges from f:
+// pairs on out.
+fn edges(g: Prog&, a: hast::Ast&, e: i64, f: i64, c: Cyc&, out: i64[>..]&) {
+    if e < 0 { return; }
+    match a.nodes[e].e { FunVal _ => { return; }, DeclStmt _ => { return; }, _ => {} }
+    let h = callee_of(g, a, e);
+    if h >= 0 { out.push(f); out.push(h); }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    for i in 0..n { edges(g, a, c.kid[mark + i], f, c, out); }
+    c.kid.resize(mark);
+}
+
+// Each function's component (Tarjan's, iterative): c.comp, -1 for a
+// function in no cycle.
+fn components(g: Prog&, a: hast::Ast&, c: Cyc&) {
+    let n = g.fns.len;
+    var ed: i64[>..] = [];
+    for f in 0..n { edges(g, a, fn_body(g, a, f), f, c, ed); }
+    // Adjacency: per function, its edges' callees in adj[off[f]..off[f + 1]].
+    var off: i64[>..] = [];
+    for f in 0..n + 1 { off.push(0); }
+    var k = 0;
+    while k < ed.len { off[ed[k] + 1]++; k += 2; }
+    for f in 0..n { off[f + 1] += off[f]; }
+    var adj: i64[>..] = [];
+    var fill: i64[>..] = [];
+    for f in 0..n { fill.push(off[f]); }
+    for i in 0..ed.len / 2 { adj.push(0); }
+    k = 0;
+    while k < ed.len { adj[fill[ed[k]]] = ed[k + 1]; fill[ed[k]]++; k += 2; }
+    var index: i64[>..] = [];
+    var low: i64[>..] = [];
+    var on: bool[>..] = [];
+    var selfe: bool[>..] = [];
+    for f in 0..n { index.push(-1); low.push(0); on.push(false); selfe.push(false); c.comp.push(-1); }
+    k = 0;
+    while k < ed.len { if ed[k] == ed[k + 1] { selfe[ed[k]] = true; } k += 2; }
+    var stk: i64[>..<] = [];
+    var work: i64[>..<] = [];   // pairs: function, next edge
+    var next = 0;
+    for root in 0..n {
+        if index[root] >= 0 { continue; }
+        work.push(root); work.push(off[root]);
+        index[root] = next; low[root] = next; next++; stk.push(root); on[root] = true;
+        while work.len > 0 {
+            let v = work[work.len - 2];
+            let ei = work[work.len - 1];
+            if ei < off[v + 1] {
+                work[work.len - 1] = ei + 1;
+                let w = adj[ei];
+                if index[w] < 0 {
+                    index[w] = next; low[w] = next; next++; stk.push(w); on[w] = true;
+                    work.push(w); work.push(off[w]);
+                } else if on[w] && index[w] < low[v] { low[v] = index[w]; }
+                continue;
+            }
+            work.resize(work.len - 2);
+            if work.len > 0 { let u = work[work.len - 2]; if low[v] < low[u] { low[u] = low[v]; } }
+            if low[v] != index[v] { continue; }
+            // v roots a component: in a cycle if it has two members or a
+            // call to itself.
+            var m = stk.len - 1;
+            while stk[m] != v { m--; }
+            let cyc = stk.len - m > 1 || selfe[v];
+            for j in m..stk.len { on[stk[j]] = false; if cyc { c.comp[stk[j]] = v; } }
+            stk.resize(m);
+        }
+    }
+}
+
+// The name a diagnostic gives function f: a block's is its home's.
+fn cyc_name(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> const u8[:] {
+    var u = f;
+    while u >= 0 && g.fns[u].name < 0 { u = g.fns[u].outer; }
+    return if u < 0 { "global initialization" } else { name_text(a, src, g.fns[u].name) };
+}
+
+// Whether a value of type t takes a data stack (§7.8): a non-fixed one,
+// or a fixed array of them.
+fn nf_class(g: Prog&, t: i64) -> bool {
+    if g.types[t].k == TK.Array { return nf_class(g, g.types[t].a); }
+    return non_fixed(g, t);
+}
+
+// Whether e's value is a non-fixed temporary (not storage a name reaches).
+fn nf_temp(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e { FStr _ => { return true; }, _ => {} }
+    if !rvalue(g, a, e) || g.nref[e] || g.nty[e] < 0 { return false; }
+    return nf_class(g, settle(g, g.nty[e]));
+}
+
+// The first non-fixed temporary e evaluates and keeps to the end of its
+// statement (e itself if own), or -1. A nested block's are gone by then.
+fn find_temp(g: Prog&, a: hast::Ast&, e: i64, own: bool, c: Cyc&) -> i64 {
+    if e < 0 { return -1; }
+    if own && nf_temp(g, a, e) { return e; }
+    match a.nodes[e].e {
+        If x => { return find_temp(g, a, x.cond, true, c); },
+        Match m => { return find_temp(g, a, m.scrutinee, true, c); },
+        Block _ => { return -1; }, Loop _ => { return -1; }, While _ => { return -1; }, For _ => { return -1; },
+        FunVal _ => { return -1; }, DeclStmt _ => { return -1; },
+        Binary b => { if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr { return find_temp(g, a, b.lhs, true, c); } },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    var found = -1;
+    for i in 0..n { if found < 0 { found = find_temp(g, a, c.kid[mark + i], true, c); } }
+    c.kid.resize(mark);
+    return found;
+}
+
+// Whether operand i of n is built in place: a returned or declared value,
+// the right of `=`, the value pushed or appended.
+fn in_place_operand(g: Prog&, a: hast::Ast&, n: i64, i: i64) -> bool {
+    match a.nodes[n].e {
+        Return _ => { return true; },
+        VarDecl _ => { return true; },
+        Assign s => { return s.op == htok::Kind.Assign && i >= s.lhs.n; },
+        Call _ => { return i == 1 && pushes(g, n); },
+        _ => {},
+    }
+    return false;
+}
+
+fn pushes(g: Prog&, n: i64) -> bool { return g.nres[n] == R_AMETHOD && (g.naux[n] == M_PUSH || g.naux[n] == M_APPEND); }
+
+// The first temporary live at the call on top of c.path: from the
+// operands each node on the path evaluated before the child it leads to
+// (all of the call's own), and the headers of the controls around it.
+// Its node, and whether it is an argument of the call itself.
+fn live_temp(g: Prog&, a: hast::Ast&, c: Cyc&) -> i64, bool {
+    let top = c.path.len - 1;
+    for k in 0..c.path.len {
+        let n = c.path[k];
+        let next = if k < top { c.path[k + 1] } else { -1 };
+        var t = -1;
+        match a.nodes[n].e {
+            Block _ => {},
+            If x => { if next != x.cond { t = find_temp(g, a, x.cond, true, c); } },
+            Match m => { if next != m.scrutinee { t = find_temp(g, a, m.scrutinee, true, c); } },
+            While w => { if next != w.cond { t = find_temp(g, a, w.cond, true, c); } },
+            For f => {
+                var in_range = false;
+                match a.nodes[f.iter].e { Range r => { in_range = next == r.lo || next == r.hi; }, _ => {} }
+                if next != f.iter && !in_range { t = find_temp(g, a, f.iter, true, c); }
+            },
+            Loop _ => {},
+            _ => {
+                let mark = c.kid.len;
+                kids(a, n, c);
+                let cnt = c.kid.len - mark;
+                for i in 0..cnt {
+                    let ch = c.kid[mark + i];
+                    if next >= 0 && ch == next { break; }
+                    if ch < 0 { continue; }
+                    t = find_temp(g, a, ch, !in_place_operand(g, a, n, i), c);
+                    if t >= 0 { c.kid.resize(mark); return t, t == ch && k == top; }
+                }
+                c.kid.resize(mark);
+            },
+        }
+        if t >= 0 { return t, false; }
+    }
+    return -1, false;
+}
+
+// Whether the value of the call at c.path[k] flows unchanged into what
+// is built in place: a return, a declaration, a pushed value, or the
+// function's result.
+fn built_in_place(g: Prog&, a: hast::Ast&, c: Cyc&, k: i64, h: i64) -> bool {
+    var exiting = false;
+    var i = k - 1;
+    while i >= 0 {
+        let p = c.path[i];
+        let ch = c.path[i + 1];
+        if exiting {
+            match a.nodes[p].e { Loop _ => { exiting = false; }, While _ => { return false; }, For _ => { return false; }, _ => {} }
+            i--;
+            continue;
+        }
+        match a.nodes[p].e {
+            Break _ => { exiting = true; },
+            Block b => { if b.tail != ch { return false; } },
+            If x => { if ch == x.cond || x.else_b < 0 { return false; } },
+            Match m => { if ch == m.scrutinee { return false; } },
+            Return r => {
+                // Built in the destination only as the target's own type.
+                let target = if g.nx[p] >= 0 { g.nx[p] } else { c.cur };
+                let tr = g.fns[target].ret;
+                if r.vals.n == 1 { return tr == g.fns[h].ret; }
+                for j in 0..r.vals.n {
+                    if hast::at(a, r.vals, j) == ch && is_tuple(g, tr) { return g.flds[g.structs[g.types[tr].a].first + j].ty == g.fns[h].ret; }
+                }
+                return false;
+            },
+            VarDecl _ => { return true; },
+            Call x => { return pushes(g, p) && x.args.n > 0 && hast::at(a, x.args, x.args.n - 1) == ch; },
+            _ => { return false; },
+        }
+        i--;
+    }
+    return !exiting && (g.fns[c.cur].blk >= 0 || g.fns[c.cur].ret == g.fns[h].ret);
+}
+
+fn where_at(src: const u8[:], pos: i64, m: u8[>..]&) {
+    let line, col = hlex::line_col(src, pos);
+    format(m, f"line {line}");
+}
+
+fn cyc_error(g: Prog&, pos: i64, m: u8[>..]&) { error(g, pos, m); }
+
+// The call e (on top of c.path) calls h, in c.cur's cycle.
+fn judge_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, h: i64, c: Cyc&) {
+    let f = c.cur;
+    let pos = a.nodes[e].pos;
+    var m: u8[>..] = [];
+    let name = cyc_name(g, a, src, f);
+    if g.fns[f].tmpl >= 0 {
+        let fd = fn_decl_of(a, g.fns[g.fns[f].tmpl].decl);
+        for i in 0..fd.params.n {
+            if untyped(a, fd, i) { format(m, f"function {name} is in a recursive cycle and needs fully explicit parameter types"); cyc_error(g, pos, m); return; }
+        }
+    }
+    let fi = g.fns[f];
+    // A result inferred across the cycle's back edges (§7.1).
+    let own = fn_decl_of(a, fi.decl);
+    if !own.has_rets && own.rets.n == 0 && own.kind == hast::FnKind.Plain && fi.blk < 0 && own.body >= 0 && value_return(a, own.body) {
+        if fi.ret >= 0 && g.types[fi.ret].k == TK.Ref { format(m, f"function {name} is in a recursive cycle and returns a reference, which needs an explicit result type (§7.8)"); }
+        else { format(m, f"function {name} is in a recursive cycle and needs an explicit result type (§7.8)"); }
+        cyc_error(g, pos, m);
+        return;
+    }
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        if g.types[p.ty].k != TK.Ref && non_fixed(g, p.ty) {
+            format(m, f"{name} calls into its recursive cycle while by-value non-fixed-size parameter {name_text(a, src, p.name)} is in scope, as it is for the whole body (§7.8): take it by reference or as a slice");
+            cyc_error(g, pos, m);
+            return;
+        }
+    }
+    if c.live.len > 0 {
+        let d = c.live[0];
+        var nm = -1;
+        match a.nodes[d].e { VarDecl v => { nm = hast::at(a, v.names, 0); }, _ => {} }
+        format(m, f"{name} calls into its recursive cycle while non-fixed-size local {name_text(a, src, nm)} (declared at ");
+        where_at(src, a.nodes[d].pos, m);
+        m.append(") is in scope (§7.8): end its scope before the call");
+        cyc_error(g, pos, m);
+        return;
+    }
+    let t, direct = live_temp(g, a, c);
+    if t >= 0 {
+        let text = src[a.nodes[t].pos..a.nodes[t].end];
+        if direct { format(m, f"{name} calls into its recursive cycle with the non-fixed-size temporary {text} as an argument (§7.8): pass it in from outside the cycle"); }
+        else {
+            format(m, f"{name} calls into its recursive cycle while the non-fixed-size temporary {text} (evaluated at ");
+            where_at(src, a.nodes[t].pos, m);
+            m.append(") is live (§7.8): a temporary lives to the end of its statement, so build it in a statement before the call, or pass it in from outside the cycle");
+        }
+        cyc_error(g, pos, m);
+        return;
+    }
+    if non_fixed_result(g, g.fns[h].ret) && !built_in_place(g, a, c, c.path.len - 1, h) {
+        if g.fns[h].blk >= 0 { format(m, f"{name} calls into its recursive cycle inside the block it calls here, whose non-fixed-size value would land in a temporary, holding a data stack across the call (§7.8): return it as the whole result, or take an output buffer by reference and build into it in place"); }
+        else { format(m, f"{name} calls into its recursive cycle through {cyc_name(g, a, src, h)}, whose non-fixed-size result would land in a temporary here, holding a data stack across the call (§7.8): return it as the whole result, or take an output buffer by reference and build into it in place"); }
+        cyc_error(g, pos, m);
+        return;
+    }
+    if c.init >= 0 {
+        var nm = -1;
+        match a.nodes[c.init].e { VarDecl v => { nm = hast::at(a, v.names, 0); }, _ => {} }
+        format(m, f"{name} calls into its recursive cycle while initializing non-fixed-size local {name_text(a, src, nm)}, which is built in place (§7.8)");
+        cyc_error(g, pos, m);
+        return;
+    }
+    // A value under construction around the call.
+    var k = c.path.len - 2;
+    while k >= 0 {
+        let p = c.path[k];
+        var what = "";
+        match a.nodes[p].e {
+            FStr _ => { what = "an interpolated literal, whose text"; },
+            ArrayLit _ => { if g.nty[p] >= 0 && non_fixed(g, settle(g, g.nty[p])) { what = "a non-fixed-size array literal, which"; } },
+            StructLit _ => { if g.nty[p] >= 0 && non_fixed(g, settle(g, g.nty[p])) { what = "a non-fixed-size struct literal, which"; } },
+            Block _ => { return; },
+            _ => {},
+        }
+        if what.len > 0 {
+            format(m, f"{name} calls into its recursive cycle inside {what} is under construction (§7.8): a value under construction holds a data stack across the call; make the call in a statement of its own first, or take an output buffer by reference and build into it in place");
+            cyc_error(g, pos, m);
+            return;
+        }
+        k--;
+    }
+}
+
+// Whether a result of type t (or one of several) is non-fixed.
+fn non_fixed_result(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    if is_tuple(g, t) {
+        let s = g.structs[g.types[t].a];
+        for i in 0..s.n { if nf_class(g, g.flds[s.first + i].ty) { return true; } }
+        return false;
+    }
+    return g.types[t].k != TK.Ref && nf_class(g, t);
+}
+
+// Walks function c.cur's body from e, judging its calls into its cycle.
+fn walk_cycle(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: Cyc&) {
+    if e < 0 || failed(g) { return; }
+    match a.nodes[e].e { FunVal _ => { return; }, DeclStmt _ => { return; }, _ => {} }
+    let lmark = c.live.len;
+    let pmark = c.path.len;
+    c.path.push(e);
+    var decl = false;
+    let init = c.init;
+    match a.nodes[e].e {
+        VarDecl v => {
+            if v.names.n == 1 && v.inits.n <= 1 && !g.nref[e] && g.nty[e] >= 0 && non_fixed(g, g.nty[e]) { decl = true; c.init = e; }
+        },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    for i in 0..n { walk_cycle(g, a, src, c.kid[mark + i], c); }
+    c.kid.resize(mark);
+    c.init = init;
+    let h = callee_of(g, a, e);
+    if h >= 0 && c.comp[h] >= 0 && c.comp[h] == c.comp[c.cur] { judge_call(g, a, src, e, h, c); }
+    c.path.resize(pmark);
+    match a.nodes[e].e { Block _ => { c.live.resize(lmark); }, _ => {} }
+    if decl { c.live.push(e); }
+}
+
+fn check_cycles(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var c = Cyc {};
+    components(g, a, c);
+    for f in 0..g.fns.len {
+        if failed(g) { return; }
+        if c.comp[f] < 0 { continue; }
+        c.cur = f;
+        walk_cycle(g, a, src, fn_body(g, a, f), c);
+    }
+    if !failed(g) { check_cycle_stores(g, a, c); }
+}

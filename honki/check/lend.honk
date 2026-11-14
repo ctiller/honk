@@ -1,0 +1,175 @@
+// Lending storage excl to a call (language §5.1, §9.6): two arguments
+// that overlap conflict, and the lend is an excl use that may shrink
+// what it reaches, judged as a shrink at the call (roots.honk).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .shrinks;
+import .expr;
+import .call;
+import .roots;
+
+// An excl lend of a call's argument while another argument reaches the
+// same storage (§9.6). Another argument lending a variable that holds
+// views of it is a holder the call's shrink judges (§5.1, roots.honk).
+fn excl_conflicts(g: Prog&, a: hast::Ast&, src: const u8[:], args: hast::List, n: i64, recv: i64, fi: FnInfo) {
+    for i in 0..n {
+        let x = hast::at(a, args, i);
+        if failed(g) || !is_excl(a, x) { continue; }
+        let o = owner(g, a, x);
+        if o.name < 0 { continue; }
+        for j in -1..n {
+            let y = if j < 0 { recv } else { hast::at(a, args, j) };
+            if y < 0 || j == i { continue; }
+            var hit = false;
+            if is_place(g, a, y) { let p = owner(g, a, y); hit = p.name == o.name && p.depth == o.depth; }
+            let pt = g.pinfo[fi.first + (if recv >= 0 { 1 } else { 0 }) + j].ty;
+            let yt = g.nty[strip_excl(a, y)];
+            let lent = j >= 0 && g.types[pt].k == TK.Ref && yt >= 0 && g.types[yt].k != TK.Ref && !g.nref[strip_excl(a, y)] && is_place(g, a, strip_excl(a, y));
+            if !hit && !lent && holds_view(g, g.nty[y]) { let r = root(g, a, y); hit = r.name == o.name && r.depth == o.depth; }
+            if hit {
+                var m: u8[>..] = [];
+                format(m, f"cannot lend {name_text(a, src, o.name)} exclusively: it is also lent to another argument");
+                error(g, a.nodes[x].pos, m);
+                return;
+            }
+        }
+    }
+}
+
+// The excl lends a local's initializer makes (`excl x`, in a branch or a
+// field): each an excl use of x, judged as a shrink is (§9.6).
+fn note_lends(g: Prog&, a: hast::Ast&, e: i64) {
+    if e < 0 { return; }
+    match a.nodes[e].e {
+        Excl x => {
+            let n = g.shrinks.len;
+            note_shrink(g, a, e, x.expr, M_LEND);
+            if g.shrinks.len > n { g.shrinks[n].recv = x.expr; }
+        },
+        If x => { note_lends(g, a, x.then_b); note_lends(g, a, x.else_b); },
+        Block b => { note_lends(g, a, b.tail); },
+        StructLit s => { for i in 0..s.inits.n { note_lends(g, a, a.inits[hast::at(a, s.inits, i)].val); } },
+        _ => {},
+    }
+}
+
+fn is_excl_init(a: hast::Ast&, e: i64) -> bool { return e >= 0 && is_excl(a, e); }
+
+// Local `name` (at frame offset off), bound at e: holding an excl lend
+// (as an excl reference, or in a field), it freezes the lent storage while
+// it lives (§9.6), judged once its last use is known (shrinks.honk).
+fn note_freeze(g: Prog&, a: hast::Ast&, e: i64, init: i64, name: i64, off: i64, excl_ref: bool) {
+    if init < 0 || failed(g) { return; }
+    var r1 = Root { depth: -1, name: -2 };
+    var r2 = Root { depth: -1, name: -2 };
+    if excl_ref {
+        if branch_place(g, a, init) { r1, r2 = branch_owners(g, a, init); }
+        else if is_place(g, a, strip_excl(a, init)) { r1 = owner(g, a, strip_excl(a, init)); }
+    } else {
+        match a.nodes[init].e {
+            StructLit s => {
+                for i in 0..s.inits.n {
+                    let v = a.inits[hast::at(a, s.inits, i)].val;
+                    if v < 0 || !is_excl(a, v) { continue; }
+                    let o = owner(g, a, strip_excl(a, v));
+                    if r1.name == -2 { r1 = o; } else { r2 = o; }
+                }
+            },
+            _ => {},
+        }
+    }
+    let t1 = local_at(g, r1);
+    let t2 = local_at(g, r2);
+    if t1 < 0 && t2 < 0 { return; }
+    g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
+        xoff: off, t1: t1, n1: r1.name, t2: t2, n2: r2.name });
+}
+
+// The frame offset of the local (not a reference) root r names, or -1.
+fn local_at(g: Prog&, r: Root) -> i64 {
+    if r.name < 0 { return -1; }
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name == r.name && s.depth == r.depth && !s.is_ref && !s.fnv { return s.offset; }
+    }
+    return -1;
+}
+
+// The shrinks a call of fi at e makes by lending its arguments excl.
+fn note_call_shrinks(g: Prog&, a: hast::Ast&, e: i64, fi: FnInfo, args: hast::List, nargs: i64, extra: i64) {
+    // A call lending an argument excl may shrink it: an excl use there,
+    // whatever the callee's body does (§5.1).
+    for i in 0..nargs {
+        let x = hast::at(a, args, i);
+        let pt = g.types[g.pinfo[fi.first + extra + i].ty];
+        // A holder lent excl may shrink what its excl reference fields
+        // reach: each of its roots (§5.1, §9.6).
+        if pt.k == TK.Ref && pt.b == 3 && !is_arr(g, pt.a) && excl_fields(g, pt.a) && !failed(g) {
+            var px = x;
+            match a.nodes[x].e { Excl y => { px = y.expr; }, _ => {} }
+            let hr = place_root(a, px);
+            let hk = if hr >= 0 { scope_of(g, hr) } else { -1 };
+            if hk >= 0 && !g.scopes[hk].is_ref {
+                let h = g.scopes[hk];
+                shrink_call_at(g, a, e, x, Root { depth: h.rdepth, name: h.rname }, fi.name, h.name);
+                shrink_call_at(g, a, e, x, Root { depth: h.rdepth2, name: h.rname2 }, fi.name, h.name);
+            }
+        }
+        // So may a whole assignment through a lend of storage that owns
+        // a resizable array (§5.1: whole assignment is a shrink).
+        if pt.k == TK.Ref && pt.b == 3 && (is_arr(g, pt.a) || owns_resizable(g, pt.a)) && !failed(g) {
+            var px = x;
+            match a.nodes[x].e { Excl y => { px = y.expr; }, _ => {} }
+            note_shrink(g, a, e, px, M_CALL);
+            if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
+                g.shrinks[g.shrinks.len - 1].callee = fi.name;
+                g.shrinks[g.shrinks.len - 1].alo = a.nodes[x].pos;
+                g.shrinks[g.shrinks.len - 1].ahi = a.nodes[x].end;
+            }
+        }
+    }
+}
+
+// Whether a value of type t owns a resizable array that is not a limited
+// one: a field or element of it, not reached through a reference.
+fn owns_resizable(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    match u.k {
+        Arr => { return u.b == A_GROW || u.b == A_GROWSHRINK; },
+        Array => { return owns_resizable(g, u.a); },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n { if owns_resizable(g, g.flds[s.first + i].ty) { return true; } }
+            return false;
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
+// Whether a value of type t holds an excl reference to an array (a field).
+fn excl_fields(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    if u.k != TK.Struct { return false; }
+    let s = g.structs[u.a];
+    for i in 0..s.n {
+        let f = g.types[g.flds[s.first + i].ty];
+        if f.k == TK.Ref && f.b == 3 && is_arr(g, f.a) { return true; }
+    }
+    return false;
+}
+
+// A call shrink at e of the storage rooted at o, lent by argument x.
+// The holder lent (named lender) is the shrink's way in, no holder of it.
+fn shrink_call_at(g: Prog&, a: hast::Ast&, e: i64, x: i64, o: Root, callee: i64, lender: i64) {
+    if o.name < 0 { return; }
+    note_shrink_at(g, e, o, M_CALL);
+    if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
+        let sh = g.shrinks[g.shrinks.len - 1];
+        for c in 0..sh.n { if g.held[sh.first + 2 * c + 1] == lender { g.held[sh.first + 2 * c] = -1000000; } }
+        g.shrinks[g.shrinks.len - 1].callee = callee;
+        g.shrinks[g.shrinks.len - 1].alo = a.nodes[x].pos;
+        g.shrinks[g.shrinks.len - 1].ahi = a.nodes[x].end;
+    }
+}
