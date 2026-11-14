@@ -4,8 +4,10 @@
 // serial it had, and an offset, so a use after the storage ended is seen
 // (the run is stuck) rather than reading whatever reuses the cells.
 // Storages are a stack: a call's end frees its frame and every storage
-// made after it. The heap, the storages and the value stack are arrays
-// that only grow, each with its own top, so honki shrinks nothing (§9.6).
+// made after it, and a block's end or a loop pass's those it made that
+// nothing outside it names (end_scope). The heap, the storages and the
+// value stack are arrays that only grow, each with its own top, so honki
+// shrinks nothing (§9.6).
 namespace hrun;
 import syntax.ast;
 import check.types;
@@ -15,7 +17,9 @@ import .value;
 // reference or slice the storage, serial (in b), offset and length.
 struct Cell { t: i64, b: u64, s: i64, o: i64, n: i64 }
 
-struct Sto { first: i64, n: i64, serial: u64, live: bool }
+// `esc`: a cell naming it was stored in an older storage or an array, so
+// it may outlive the scope that made it (end_scope).
+struct Sto { first: i64, n: i64, serial: u64, live: bool, esc: bool = false }
 
 // An array's storage (language §3.3, §5): segments of cells in the pools,
 // chained, so its elements never move as it grows (§5: memory below the
@@ -154,7 +158,7 @@ fn ends(k: i64) -> Out { return Out { k: k, code: 0, s: -1, o: 0, pos: 0 }; }
 // Memory a run grows takes fuel, so the fuel a run is given bounds honki's
 // own memory as it bounds its steps, and more fuel always suffices
 // (targets §5.1, §5.2); storage reused takes none. A storage's cell takes
-// a unit (a call's temporaries stay until it returns); an array's, a unit
+// a unit (a scope's temporaries stay until it ends); an array's, a unit
 // for eight (its segments are reused once it dies). Whether the fuel paid
 // for them: if not, it is spent, nothing is grown, and the run ends at its
 // next step, the cells it lacks read as unwritten and written nowhere.
@@ -195,6 +199,24 @@ fn free_from(st: St&, s: i64) {
     st.stop = s;
 }
 
+// A block's or a loop pass's end (§5: memory is reused only once its
+// owning scope ends): ends the storages made since `mark` but those a value
+// leaving it names, its cells vs[base..sp] or the place o, and those that
+// escaped, with everything older than them.
+fn end_scope(st: St&, mark: i64, base: i64, o: Out) {
+    var from = mark;
+    for k in mark..st.stop { if st.stos[k].esc { from = k + 1; } }
+    for j in base..st.sp { if st.vs[j].s >= from && st.vs[j].s < st.stop { from = st.vs[j].s + 1; } }
+    if o.s >= from && o.s < st.stop { from = o.s + 1; }
+    free_from(st, from);
+}
+
+// A cell stored at storage s (an array if s <= -2): one naming a newer
+// storage lets it escape the scope that made it.
+fn note(st: St&, s: i64, c: Cell) {
+    if c.s >= 0 && c.s < st.stop && (s <= -2 || c.s > s) { st.stos[c.s].esc = true; }
+}
+
 // Whether a reference's storage s with serial b is still there.
 fn valid(st: St&, s: i64, b: u64) -> bool {
     if s <= -2 {
@@ -217,6 +239,7 @@ fn cell(st: St&, s: i64, o: i64) -> Cell {
     return hget(st, st.stos[s].first + o);
 }
 fn put(st: St&, s: i64, o: i64, c: Cell) {
+    note(st, s, c);
     if s <= -2 { pset(st, aslot(st, s, o), c); return; }
     hset(st, st.stos[s].first + o, c);
     own(st, s, o, c);
@@ -329,7 +352,12 @@ fn unit_cell() -> Cell { return scalar(-1, 0); }
 fn load(st: St&, s: i64, o: i64, n: i64) {
     if s <= -2 { for i in 0..n { push(st, cell(st, s, o + i)); } return; }
     let base = st.stos[s].first + o;
-    for i in 0..n { push(st, hget(st, base + i)); }
+    if base + n > st.heap.len { for i in 0..n { push(st, hget(st, base + i)); } return; }
+    for i in 0..n {   // (push, inline: a large value's cells are many)
+        let c = st.heap[base + i];
+        if st.sp < st.vs.len { st.vs[st.sp] = c; } else { st.vs.push(c); }
+        st.sp++;
+    }
 }
 
 // Pops n cells into (s, o).
@@ -342,7 +370,12 @@ fn store(st: St&, s: i64, o: i64, n: i64) {
     }
     let base = st.stos[s].first + o;
     let top = st.sp - n;
-    for i in 0..n { hset(st, base + i, st.vs[top + i]); own(st, s, o + i, st.vs[top + i]); }
+    let fits = base + n <= st.heap.len;
+    for i in 0..n {
+        let c = st.vs[top + i];
+        if c.s != -1 { note(st, s, c); own(st, s, o + i, c); }   // (a scalar names no storage)
+        if fits { st.heap[base + i] = c; } else { hset(st, base + i, c); }
+    }
     st.sp = top;
 }
 
