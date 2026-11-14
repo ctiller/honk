@@ -145,14 +145,25 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
         gs_onst_longjmp(gs_unwind_to, jb);
     }
 }
-#else
+#elif defined(__linux__)
+/* The jump gs_onst_longjmp makes: it goes back to the stack that entered
+   each stack it leaves before jumping, since a longjmp may only go up the
+   stack it runs on (glibc checks it), and an entered stack can lie above
+   the one the jump's target is on. */
+static GS_TLS gs_onst *gs_unwind_to;
+static GS_TLS jmp_buf *gs_unwind_jb;
+
 /* A jump out to the region entered when `to` was the innermost stack. */
 static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
-    while (gs_onst_head != to) gs_onst_leave(gs_onst_head);
+    if (gs_onst_head != to) {
+        gs_unwind_to = to;
+        gs_unwind_jb = jb;
+        setcontext(&gs_onst_head->back);
+        gs_panic("cannot leave the program's native stack");
+    }
     gs_longjmp(*jb, 1);
 }
 
-#ifdef __linux__
 static void gs_onst_entry(void) {
     gs_onst *s = gs_onst_head;
     s->f(s->arg);
@@ -188,8 +199,19 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     GS_SET_STACK_LIMIT((uintptr_t)base + page + GS_STACK_HEADROOM);
     swapcontext(&s.back, &s.ctx);
     gs_onst_leave(&s);
+    if (gs_unwind_jb) {
+        jmp_buf *jb = gs_unwind_jb;
+        gs_unwind_jb = NULL;
+        gs_onst_longjmp(gs_unwind_to, jb);
+    }
 }
 #else
+/* A jump out to the region entered when `to` was the innermost stack. */
+static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
+    while (gs_onst_head != to) gs_onst_leave(gs_onst_head);
+    gs_longjmp(*jb, 1);
+}
+
 /* Without a stack to switch to, the budget bounds the calls on this one. */
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     char here;
@@ -199,6 +221,5 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     f(arg);
     GS_SET_STACK_LIMIT(saved);
 }
-#endif
 #endif
 "#####;

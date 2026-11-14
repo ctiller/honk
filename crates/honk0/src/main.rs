@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
-use honk0::cli_build::{BuildOptions, build_file, run_file};
+use honk0::cli_build::{BuildOptions, COMPILER_STACK, build_file, on_compiler_stack, run_file};
 use honk0::exec::run_full_suite;
 use honk0::loader::stdlib_dirs;
 use honk0::runner::{run_parse_suite, run_typecheck_suite};
@@ -267,7 +267,24 @@ fn main() -> ExitCode {
             *at = format!("{}:{}", l.file(), l.line());
         }
     }));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli))) {
+    // The passes run on the compiler's stack (cli_build.rs), and so do the
+    // suite's checks on the pool's threads. Programs keep the stack of the
+    // thread that runs them: a JIT worker's and `run`'s are the main thread.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(COMPILER_STACK)
+        .build_global();
+    let own_stack = matches!(
+        cli.command,
+        Commands::JitWorker { .. } | Commands::Run { .. }
+    );
+    let go = move || {
+        if own_stack {
+            run(cli)
+        } else {
+            on_compiler_stack(|| run(cli))
+        }
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(go)) {
         Ok(code) => code,
         Err(payload) => {
             eprintln!("internal error: {}", panic_message(payload.as_ref()));

@@ -213,17 +213,35 @@ fn status_code(status: std::process::ExitStatus) -> i32 {
 
 /// `run <file> [-- <args>]`: the program's status once it is built (tools
 /// §7.3), its standard streams those of the command.
+/// The stack honk0's passes run on: they recurse once per level of a
+/// program's nesting, which nothing bounds (stages §6.4). It is reserved,
+/// not committed, so a program touches only what its depth uses.
+pub const COMPILER_STACK: usize = 1 << 30;
+
+/// `f` on a thread of `COMPILER_STACK` bytes, a panic in it passed on.
+pub fn on_compiler_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let t = std::thread::Builder::new()
+            .stack_size(COMPILER_STACK)
+            .spawn_scoped(s, f)
+            .expect("cannot start the compiler's thread");
+        t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
+/// Compiles on the compiler's stack; the program then runs on the caller's
+/// thread, whose native stack it is given.
 pub fn run_file(path: &Path, args: &[String], stdlib_dirs: &[PathBuf]) -> Result<i32, String> {
     crate::cli::set_named(&[path.to_path_buf()]);
     let src = std::fs::read_to_string(path).map_err(|e| read_error(path, &e))?;
-    let (_, mut ast) = check_file(path, stdlib_dirs, false, false)?;
-    if let Some(e) = report_warnings(&ast, path, stdlib_dirs, false) {
-        return Err(e);
-    }
-    let (c_text, jit_text) = match compile_ast_for_exec(path, &src, &mut ast) {
-        Ok(r) => r,
-        Err(e) => return Err(first_error(&ast).unwrap_or_else(|| plain_error(&e, ""))),
-    };
+    let (c_text, jit_text) = on_compiler_stack(|| {
+        let (_, mut ast) = check_file(path, stdlib_dirs, false, false)?;
+        if let Some(e) = report_warnings(&ast, path, stdlib_dirs, false) {
+            return Err(e);
+        }
+        compile_ast_for_exec(path, &src, &mut ast)
+            .map_err(|e| first_error(&ast).unwrap_or_else(|| plain_error(&e, "")))
+    })?;
     if let Some(jit_c) = jit_text {
         return run_jit(&jit_c, path, args).map_err(|e| plain_error(&e, ""));
     }
