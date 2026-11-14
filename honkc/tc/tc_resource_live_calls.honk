@@ -1,0 +1,239 @@
+// The calls liveness steps into: a static over-approximation of its call
+// graph, the graph's strongly connected components, and per-body summaries.
+// A body none of whose component is being walked is walked the same way
+// wherever it is called, so its walk is summarized once per set of the live
+// places it can affect (the places rooted where it may unbind them).
+namespace resource_live_calls;
+import core.core;
+import demand.core;
+import core.list;
+import core.core_ast;
+import core.core_ast_nodes;
+import core.core_ast_decls;
+import core.core_resource_flow;
+import core.core_resource_places;
+import front.clone_walk;
+import .tc_resource_data;
+
+struct Link { v: i64, next: i64 }
+struct Summary { key: core::List, result: core::List, next: i64 }
+root struct Graph {
+    count: i64 = 0,
+    links: Link[>..] = [],
+    callees: dictionary<i64, i64> = dictionary<i64, i64> {},
+    callers: dictionary<i64, i64> = dictionary<i64, i64> {},
+    unbinders: dictionary<i64, i64> = dictionary<i64, i64> {},
+    component: dictionary<i64, i64> = dictionary<i64, i64> {},
+    order: dictionary<i64, i64> = dictionary<i64, i64> {},
+    low: dictionary<i64, i64> = dictionary<i64, i64> {},
+    open: dictionary<i64, bool> = dictionary<i64, bool> {},
+    stack: i64[>..] = [],
+    depth: i64 = 0,
+    active: i64[>..] = [],
+    reached: dictionary<i64, bool> = dictionary<i64, bool> {},
+    reaches: dictionary<core::ResourcePlaceKey, bool> = dictionary<core::ResourcePlaceKey, bool> {},
+    heads: dictionary<i64, i64> = dictionary<i64, i64> {},
+    summaries: Summary[>..] = [],
+}
+capability Lc {
+    fn g() -> Graph&;
+}
+handler Own(var g: Graph) for Lc {
+    fn g() { g }
+}
+
+fn link(table: dictionary<i64, i64>&, key: i64, v: i64) {
+    let head = table.get(key);
+    Lc::g().links.push(Link { v: v, next: if head { head } else { -1 } });
+    table.insert(key, Lc::g().links.len - 1);
+}
+fn first(table: dictionary<i64, i64>&, key: i64) -> i64 { let head = table.get(key); return if head { head } else { -1 }; }
+
+// The body a call steps into, as liveness finds it; -1 for none.
+fn callee_body(n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 { return -1; }
+    let spec = core::Core::callinfos()[ci].spec_;
+    let body = if spec >= 0 { core::spec_at(spec).body } else { -1 };
+    return if body >= 0 { body } else { core::Core::callinfos()[ci].fv_body };
+}
+fn callee_params(n: i64) -> core::List {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 { return core::empty(); }
+    let spec = core::Core::callinfos()[ci].spec_;
+    return if spec >= 0 { core::spec_at(spec).params } else { core::Core::callinfos()[ci].fv_params };
+}
+fn root_of(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Unary u => { return root_of(u.expr); },
+        Ident _ => { return core::Core::nodes()[n].vdef; },
+        Dot d => { return root_of(d.obj); },
+        Index x => { return root_of(x.obj); },
+        _ => { return -1; },
+    }
+}
+
+// Body d's calls, and the roots whose places d's own code may unbind: its
+// declarations, the parameters of what it calls, and what it assigns.
+// Closures written in d are walked only when called.
+fn scan(d: i64) {
+    var work: i64[>..] = [];
+    work.push(d);
+    while work.len > 0 {
+        let n = work[work.len - 1];
+        work.pop();
+        var deeper = true;
+        match core::Core::nodes()[n].kind {
+            FunVal _ => { deeper = n == d; },
+            Call _ => {
+                let b = callee_body(n);
+                if b >= 0 {
+                    link(Lc::g().callees, d, b); link(Lc::g().callers, b, d);
+                    let ps = callee_params(n);
+                    for i in 0..core::len(ps) { link(Lc::g().unbinders, core::at(ps, i), d); }
+                }
+            },
+            VarDecl _ => { let defs = core::defs_of(n); for i in 0..core::len(defs) { link(Lc::g().unbinders, core::at(defs, i), d); } },
+            Assign a => {
+                let r = root_of(a.lhs);
+                if r >= 0 { link(Lc::g().unbinders, r, d); }
+                let ps = resource_data::decode(core::resource_address_get(a.lhs)).places;
+                for i in 0..core::len(ps) { link(Lc::g().unbinders, core::Core::pairs()[core::at(ps, i)].a, d); }
+            },
+            _ => {},
+        }
+        if deeper { clone::children(n) { c => { work.push(c); } } }
+    }
+}
+
+// Tarjan's algorithm: a component is numbered after every component it reaches.
+fn connect(v: i64) {
+    let index = Lc::g().count;
+    Lc::g().count += 1;
+    Lc::g().order.insert(v, index); Lc::g().low.insert(v, index);
+    if Lc::g().depth == Lc::g().stack.len { Lc::g().stack.push(v); } else { Lc::g().stack[Lc::g().depth] = v; }
+    Lc::g().depth += 1; Lc::g().open.insert(v, true);
+    var e = first(Lc::g().callees, v);
+    while e >= 0 {
+        let w = Lc::g().links[e].v;
+        if !Lc::g().order.contains(w) {
+            connect(w);
+            let lw = first(Lc::g().low, w);
+            if lw < first(Lc::g().low, v) { Lc::g().low.insert(v, lw); }
+        } else if Lc::g().open.contains(w) {
+            let ow = first(Lc::g().order, w);
+            if ow < first(Lc::g().low, v) { Lc::g().low.insert(v, ow); }
+        }
+        e = Lc::g().links[e].next;
+    }
+    if first(Lc::g().low, v) == index {
+        let id = Lc::g().active.len;
+        Lc::g().active.push(0);
+        loop {
+            Lc::g().depth -= 1;
+            let w = Lc::g().stack[Lc::g().depth];
+            Lc::g().open.remove(w);
+            Lc::g().component.insert(w, id);
+            if w == v { break; }
+        }
+    }
+}
+
+// The bodies reachable from roots, scanned and grouped into components.
+fn build(roots: core::List) {
+    var work: i64[>..] = [];
+    var seen = dictionary<i64, bool> {};
+    for i in 0..core::len(roots) { work.push(core::at(roots, i)); }
+    while work.len > 0 {
+        let d = work[work.len - 1];
+        work.pop();
+        if seen.contains(d) { continue; }
+        seen.insert(d, true);
+        scan(d);
+        var e = first(Lc::g().callees, d);
+        while e >= 0 { work.push(Lc::g().links[e].v); e = Lc::g().links[e].next; }
+    }
+    for i in 0..core::len(roots) { let r = core::at(roots, i); if !Lc::g().order.contains(r) { connect(r); } }
+}
+
+fn enter(body: i64) {
+    core::resource_active_enter(body);
+    let c = first(Lc::g().component, body);
+    if c >= 0 { Lc::g().active[c] += 1; }
+}
+fn leave(body: i64) {
+    core::resource_active_leave(body);
+    let c = first(Lc::g().component, body);
+    if c >= 0 { Lc::g().active[c] -= 1; }
+}
+// No body of body's component is being walked, so no call in its walk is
+// cut short by the walk that reached it.
+fn summarized(body: i64) -> bool {
+    let c = first(Lc::g().component, body);
+    return c >= 0 && Lc::g().active[c] == 0;
+}
+
+// Whether body from may reach body to.
+fn reaches(from: i64, to: i64) -> bool {
+    let a = first(Lc::g().component, from); let b = first(Lc::g().component, to);
+    if a == b { return true; }
+    if a < b { return false; }
+    if !Lc::g().reached.contains(to) {
+        Lc::g().reached.insert(to, true);
+        var work: i64[>..] = [];
+        work.push(to);
+        while work.len > 0 {
+            let d = work[work.len - 1];
+            work.pop();
+            var e = first(Lc::g().callers, d);
+            while e >= 0 {
+                let c = Lc::g().links[e].v;
+                let key = core::ResourcePlaceKey { root: to, path: c };
+                if !Lc::g().reaches.contains(key) { Lc::g().reaches.insert(key, true); work.push(c); }
+                e = Lc::g().links[e].next;
+            }
+        }
+    }
+    return Lc::g().reaches.contains(core::ResourcePlaceKey { root: to, path: from });
+}
+// Whether body's walk may unbind place p: a body it reaches unbinds p's root.
+fn affects(body: i64, p: i64) -> bool {
+    let root = core::Core::pairs()[p].a;
+    if root < 0 { return false; }
+    var e = first(Lc::g().unbinders, root);
+    while e >= 0 { if reaches(body, Lc::g().links[e].v) { return true; } e = Lc::g().links[e].next; }
+    return false;
+}
+
+// The places of live body's walk may affect, in place order.
+fn key(body: i64, live: core::List) -> core::List {
+    var ks: i64[>..] = [];
+    for i in 0..core::len(live) {
+        let p = core::at(live, i);
+        if affects(body, p) {
+            var j = ks.len; ks.push(p);
+            while j > 0 && ks[j - 1] > p { ks[j] = ks[j - 1]; j -= 1; }
+            ks[j] = p;
+        }
+    }
+    let mark = core::Core::scratch().len;
+    for i in 0..ks.len { core::Core::scratch().push(ks[i]); }
+    return core::close(mark);
+}
+fn same(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) { return false; }
+    for i in 0..core::len(a) { if core::at(a, i) != core::at(b, i) { return false; } }
+    return true;
+}
+// The summary of body for key k, -1 if there is none yet.
+fn find(body: i64, k: core::List) -> i64 {
+    var e = first(Lc::g().heads, body);
+    while e >= 0 { if same(Lc::g().summaries[e].key, k) { return e; } e = Lc::g().summaries[e].next; }
+    return -1;
+}
+fn remember(body: i64, k: core::List, result: core::List) -> i64 {
+    Lc::g().summaries.push(Summary { key: k, result: result, next: first(Lc::g().heads, body) });
+    Lc::g().heads.insert(body, Lc::g().summaries.len - 1);
+    return Lc::g().summaries.len - 1;
+}
+fn result(i: i64) -> core::List { Lc::g().summaries[i].result }
