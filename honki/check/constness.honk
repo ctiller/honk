@@ -1,0 +1,105 @@
+// Per-instantiation constness (language §9.5): a parameter declared `T&`,
+// not const, specializes to its caller's constness, so a read-only
+// argument for one is an error wherever the callee, or what it passes the
+// parameter on to, writes through it. While bodies are checked, each
+// write through such a parameter (cw: quads of function, parameter,
+// place, kind) and each passing on of one (cf: quads of function,
+// parameter, callee, its parameter) is noted, as is each call given a
+// read-only argument for one (cro: pairs of callee, parameter); once all
+// bodies are checked, judge_constness reports the first such call whose
+// specialization writes.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+
+let CW_ASSIGN: i64 = -1;   // the parameter itself assigned whole
+let CW_PATH: i64 = -2;     // a place reached through it assigned or modified
+// (A kind >= 0 is the name token of an array method writing it.)
+
+// Whether parameter type t is a reference that specializes to its
+// caller's constness: neither const nor excl.
+fn specializes(g: Prog&, t: i64) -> bool { return g.types[t].k == TK.Ref && g.types[t].b != 1 && g.types[t].b != 3; }
+
+// The index of the parameter of function f whose slot local node x names,
+// when it specializes, or -1.
+fn spec_param(g: Prog&, a: hast::Ast&, f: i64, x: i64) -> i64 {
+    if f < 0 || x < 0 || g.nres[x] != R_LOCAL { return -1; }
+    match a.nodes[x].e { Ident _ => {}, _ => { return -1; } }
+    let fi = g.fns[f];
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        if p.name >= 0 && p.offset == g.naux[x] && specializes(g, p.ty) { return i; }
+    }
+    return -1;
+}
+
+// A write of place e (kind as above), noted where it is through a
+// parameter that specializes.
+fn note_write(g: Prog&, a: hast::Ast&, e: i64, kind: i64) {
+    let root = place_root(a, e);
+    let p = spec_param(g, a, g.cur, root);
+    if p < 0 { return; }
+    g.cw.push(g.cur);
+    g.cw.push(p);
+    g.cw.push(e);
+    g.cw.push(if kind == CW_ASSIGN && root != e { CW_PATH } else { kind });
+}
+
+// A call of f with these arguments (recv, when >= 0, its first): its
+// read-only arguments for parameters that specialize, and the caller's
+// own such parameters it passes on.
+fn note_constness(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, nargs: i64) {
+    if failed(g) { return; }
+    let fi = g.fns[f];
+    let n = nargs + (if recv >= 0 { 1 } else { 0 });
+    for i in 0..n {
+        if i >= fi.n { break; }
+        if !specializes(g, g.pinfo[fi.first + i].ty) { continue; }
+        let arg = if recv >= 0 { if i == 0 { recv } else { hast::at(a, args, i - 1) } } else { hast::at(a, args, i) };
+        var x = arg;
+        match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
+        if ref_of_read_only(g, a, arg) || (is_place(g, a, x) && read_only_path(g, a, x)) { g.cro.push(f); g.cro.push(i); continue; }
+        let p = spec_param(g, a, g.cur, place_root(a, x));
+        if p >= 0 { g.cf.push(g.cur); g.cf.push(p); g.cf.push(f); g.cf.push(i); }
+    }
+}
+
+// The first write (its index in cw) through parameter p of f, there or
+// where f passes it on, or -1; seen holds the pairs already searched.
+fn first_write(g: Prog&, f: i64, p: i64, seen: i64[>..]&) -> i64 {
+    for i in 0..seen.len / 2 { if seen[2 * i] == f && seen[2 * i + 1] == p { return -1; } }
+    seen.push(f);
+    seen.push(p);
+    for i in 0..g.cw.len / 4 { if g.cw[4 * i] == f && g.cw[4 * i + 1] == p { return 4 * i; } }
+    for i in 0..g.cf.len / 4 {
+        if g.cf[4 * i] == f && g.cf[4 * i + 1] == p {
+            let w = first_write(g, g.cf[4 * i + 2], g.cf[4 * i + 3], seen);
+            if w >= 0 { return w; }
+        }
+    }
+    return -1;
+}
+
+// Once every body is checked: a read-only argument whose specialization
+// writes is an error at the write (§9.5).
+fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.cro.len / 2 {
+        var seen: i64[>..] = [];
+        let w = first_write(g, g.cro[2 * i], g.cro[2 * i + 1], seen);
+        if w < 0 { continue; }
+        let kind = g.cw[w + 3];
+        let pos = a.nodes[g.cw[w + 2]].pos;
+        if kind == CW_ASSIGN { error(g, pos, "cannot write through this reference: non-writable provenance (§9.5)"); }
+        else if kind == CW_PATH { error(g, pos, "cannot assign through this path (const, or a read-only instantiation, §9.5)"); }
+        else {
+            var m: u8[>..] = [];
+            format(m, f"cannot .{name_text(a, src, kind)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");
+            error(g, pos, m);
+        }
+        return;
+    }
+}
