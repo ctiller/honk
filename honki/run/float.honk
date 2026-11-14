@@ -108,14 +108,79 @@ fn frender(t: i64, b: u64, out: u8[>..]&) {
 }
 
 // The value of float literal text s (§2: decimal, or hex with a binary
-// exponent; `_` separates digits) at type t: the nearest binary64 (std's
-// parse_flt rounds correctly), then rounded to t.
+// exponent; `_` separates digits) at type t, rounded once from the text
+// (§6.3). A hex one rounds at t's width directly. A decimal one is the
+// nearest binary64 (std's parse_flt rounds correctly), and at f32 that
+// rounded again, which differs from rounding once only where the binary64
+// is a tie of two f32s the text is not: the text then decides.
 fn literal(t: i64, s: const u8[:]) -> u64 {
     var digits: u8[>..] = [];
     for c in s { if c != '_' { digits.push(c); } }
-    if digits.len > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X') { return fb(t, hex_float(digits[2..])); }
+    if digits.len > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X') {
+        if t == T_F32 { return bits_of32(hex_float(digits[2..], 24, -149) as f32); }
+        return bits_of(hex_float(digits[2..], 53, -1074));
+    }
     let x, ok = parse_flt(digits);
-    return fb(t, x);
+    if t != T_F32 || x != x || x <= 0.0 { return fb(t, x); }
+    let f = bits_of32(x as f32);
+    let other = if fv(T_F32, f) > x { f - 1 } else { f + 1 };
+    let mid = (fv(T_F32, f) + fv(T_F32, other)) * 0.5;
+    if mid != x { return f; }
+    let c = text_vs(digits, mid);
+    if c == 0 { return f; }
+    let hi = if fv(T_F32, f) > fv(T_F32, other) { f } else { other };
+    let lo = if hi == f { other } else { f };
+    return if c > 0 { hi } else { lo };
+}
+
+// Big naturals: little-endian 32-bit limbs.
+fn big_mul(x: u64[>..]&, k: u64) {
+    var c: u64 = 0;
+    for i in 0..x.len { let p = x[i] * k + c; x[i] = p & 4294967295; c = p >> 32; }
+    while c > 0 { x.push(c & 4294967295); c = c >> 32; }
+}
+
+fn big_cmp(x: u64[>..]&, y: u64[>..]&) -> i64 {
+    var n = x.len;
+    while n > 0 && x[n - 1] == 0 { n--; }
+    var m = y.len;
+    while m > 0 && y[m - 1] == 0 { m--; }
+    if n != m { return if n > m { 1 } else { -1 }; }
+    var i = n - 1;
+    while i >= 0 { if x[i] != y[i] { return if x[i] > y[i] { 1 } else { -1 }; } i--; }
+    return 0;
+}
+
+// The sign of decimal literal text d's value less finite y > 0, exactly.
+fn text_vs(d: const u8[:], y: f64) -> i64 {
+    // d = D * 10^p.
+    var dv: u64[>..] = [0];
+    var p = 0;
+    var i = 0;
+    var frac = false;
+    while i < d.len && d[i] != 'e' && d[i] != 'E' {
+        if d[i] == '.' { frac = true; }
+        else { big_mul(dv, 10); dv[0] = dv[0] + (d[i] - '0') as u64; if frac { p--; } }
+        i++;
+    }
+    if i < d.len {
+        i++;
+        var neg = false;
+        if i < d.len && (d[i] == '-' || d[i] == '+') { neg = d[i] == '-'; i++; }
+        var q = 0;
+        while i < d.len { if q < 100000 { q = q * 10 + (d[i] - '0') as i64; } i++; }
+        p += if neg { -q } else { q };
+    }
+    // y = M * 2^e.
+    let bits = bits_of(y);
+    let be = ((bits >> 52) & 2047) as! i64;
+    let mm = if be == 0 { bits & 4503599627370495 } else { (bits & 4503599627370495) | 4503599627370496 };
+    let e = if be == 0 { -1074 } else { be - 1075 };
+    var yv: u64[>..] = [mm & 4294967295, mm >> 32];
+    // Both as integers: scale by 10^-p and 2^-e where negative.
+    if p > 0 { for k in 0..p { big_mul(dv, 10); } } else { for k in 0..-p { big_mul(yv, 10); } }
+    if e > 0 { for k in 0..e { big_mul(yv, 2); } } else { for k in 0..-e { big_mul(dv, 2); } }
+    return big_cmp(dv, yv);
 }
 
 fn hex_digit(c: u8) -> u64 {
@@ -125,9 +190,10 @@ fn hex_digit(c: u8) -> u64 {
 }
 
 // `h.hhh p e` without its 0x: the hex digits (60 bits kept, a nonzero one
-// past them kept as a sticky low bit so the one rounding to 53 bits sees
-// it), times 2 to the exponent less 4 per fraction digit kept.
-fn hex_float(s: const u8[:]) -> f64 {
+// past them kept as a sticky low bit so the one rounding sees it), times 2
+// to the exponent less 4 per fraction digit kept, rounded once to prec
+// significant bits, its last bit no lower than 2^minlsb.
+fn hex_float(s: const u8[:], prec: i64, minlsb: i64) -> f64 {
     var m: u64 = 0;
     var i = 0;
     var e = 0;
@@ -150,13 +216,13 @@ fn hex_float(s: const u8[:]) -> f64 {
     e += if neg { -p } else { p };
     if m == 0 { return 0.0; }
     // m * 2^e rounded once, to nearest with ties to even (§6.3), at its
-    // last bit: 53 significant bits, or 2^-1074 for a subnormal.
+    // last bit: prec significant bits, or 2^minlsb for a subnormal.
     var msb = 63;
     while (m >> msb) & 1 == 0 { msb--; }
     let top = msb + e;
     if top > 1100 { return 1.0 / 0.0; }
     if top < -1200 { return 0.0; }
-    let lsb = if top - 52 > -1074 { top - 52 } else { -1074 };
+    let lsb = if top - (prec - 1) > minlsb { top - (prec - 1) } else { minlsb };
     let drop = lsb - e;
     var q = m;
     if drop >= 65 { q = 0; }
