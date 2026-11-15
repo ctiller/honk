@@ -85,6 +85,9 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             }
             if u.op == htok::Kind.BitNot {
                 let ok, v = const_int(g, a, src, u.expr, what, depth + 1);
+                // (at an unsigned type: within its width, §6.2)
+                let ct = const_type(g, a, src, u.expr, 0);
+                if ok && ct >= 0 && is_int(g, ct) && !signed_ik(ik(g, ct)) && width_ik(ik(g, ct)) < 64 { return true, (~v) & ((1 << width_ik(ik(g, ct))) - 1); }
                 return ok, ~v;
             }
         },
@@ -109,6 +112,8 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             }
             else if o == htok::Kind.Div || o == htok::Kind.Mod {
                 if r == 0 { error(g, a.nodes[e].pos, "constant division by zero"); return false, 0; }
+                // (i64.min % -1 is 0: only the quotient overflows, §6.2)
+                if l == min && r == -1 && o == htok::Kind.Mod { return true, 0; }
                 if l == min && r == -1 { error(g, a.nodes[e].pos, "constant division overflow"); return false, 0; }
                 else { v = if o == htok::Kind.Div { l / r } else { l % r }; }
             }
@@ -118,6 +123,12 @@ fn const_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, what: const u8[:
             else if o == htok::Kind.BitOr { v = l | r; }
             else if o == htok::Kind.Xor { v = l ^ r; }
             else { error(g, a.nodes[e].pos, "constant integer expression expected"); return false, 0; }
+            // An unsigned typed constant computes at its type: wrapping,
+            // a shift's count masked to its width (§6.2).
+            let ct = const_type(g, a, src, e, 0);
+            if ct >= 0 && is_int(g, ct) && !signed_ik(ik(g, ct)) { let okw, w = unsigned_at(g, ct, o, l as! u64, r as! u64); if okw { return true, w; } }
+            // (a signed one's shift wraps too: truncated back to its width)
+            if ct >= 0 && is_int(g, ct) && signed_ik(ik(g, ct)) && (o == htok::Kind.Shl || o == htok::Kind.Shr) { return true, signed_shift(g, ct, o, l, r); }
             if over { error(g, a.nodes[e].pos, "signed overflow in constant expression"); return false, 0; }
             return true, v;
         },
@@ -377,4 +388,78 @@ fn block_local_before(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bo
         }
     }
     return false;
+}
+
+// The integer type constant expression e computes at: a typed constant's,
+// an integer literal above i64.max's (u64), an operator's typed operand's
+// (a shift's left one); -1 for literals alone.
+fn const_type(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 16 { return -1; }
+    match a.nodes[e].e {
+        Ident _ => {
+            // (a typed constant's written integer type, read from its
+            // declaration: no type resolution here)
+            var t = -1;
+            match a.nodes[e].e {
+                Ident q => {
+                    if q.name.parts == 1 && lookup(g, a, src, q.name.tok) < 0 {
+                        let gl = find_global(g, a, src, q.name.tok);
+                        if gl >= 0 && g.globals[gl].tn >= 0 { match a.types[g.globals[gl].tn].t { Prim p => { let k = prim(p.kind); if k > 1 { t = int_ty(g, k); } }, _ => {} } }
+                    }
+                },
+                _ => {},
+            }
+            if t >= 0 && is_int(g, t) { return settle(g, t); }
+            return -1;
+        },
+        IntLit l => {
+            let v, ok = hlex::int_value(src, a.toks[l.tok]);
+            if ok && v > 9223372036854775807 { return g.t_u64; }
+        },
+
+        Unary u => { return const_type(g, a, src, u.expr, depth + 1); },
+        Binary b => {
+            let lt = const_type(g, a, src, b.lhs, depth + 1);
+            if lt >= 0 || b.op == htok::Kind.Shl || b.op == htok::Kind.Shr { return lt; }
+            return const_type(g, a, src, b.rhs, depth + 1);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Operator o on l and r at unsigned type t, wrapped to its width; false
+// where it has no value there (division by zero is the caller's).
+fn unsigned_at(g: Prog&, t: i64, o: htok::Kind, l: u64, r: u64) -> bool, i64 {
+    let w = width_ik(ik(g, t));
+    var mask: u64 = 18446744073709551615;
+    if w < 64 { mask = ((1 as u64) << w) - 1; }
+    let x = l & mask;
+    let y = r & mask;
+    var v: u64 = 0;
+    if o == htok::Kind.Plus { v = x + y; }
+    else if o == htok::Kind.Minus { v = x - y; }
+    else if o == htok::Kind.Mul { v = x * y; }
+    else if o == htok::Kind.Div { if y == 0 { return false, 0; } v = x / y; }
+    else if o == htok::Kind.Mod { if y == 0 { return false, 0; } v = x % y; }
+    else if o == htok::Kind.Shl { v = x << (r & ((w - 1) as! u64)); }
+    else if o == htok::Kind.Shr { v = x >> (r & ((w - 1) as! u64)); }
+    else if o == htok::Kind.BitAnd { v = x & y; }
+    else if o == htok::Kind.BitOr { v = x | y; }
+    else if o == htok::Kind.Xor { v = x ^ y; }
+    else { return false, 0; }
+    return true, (v & mask) as! i64;
+}
+
+// Shift o of l by r at signed type t: the count masked to its width, the
+// result truncated back to it (§6.2).
+fn signed_shift(g: Prog&, t: i64, o: htok::Kind, l: i64, r: i64) -> i64 {
+    let w = width_ik(ik(g, t));
+    let c = r & (w - 1);
+    if o == htok::Kind.Shr { return l >> c; }
+    let v = ((l as! u64) << (c as! u64)) as! i64;
+    if w >= 64 { return v; }
+    // (sign-extended from bit w - 1)
+    let sh = 64 - w;
+    return (v << sh) >> sh;
 }
