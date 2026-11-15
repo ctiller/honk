@@ -77,6 +77,10 @@ pub struct Surface {
     /// The `with` regions whose tail and unwind values are all literals, by
     /// their functions' names: they adapt to their destination (§6.4).
     pub lit_regions: HashSet<String>,
+    /// The locals a `with` binds a named handler's parameters to, by the
+    /// `with`'s position and the name: parameters, which infer their
+    /// rights (§9.7).
+    pub handler_params: HashSet<(super::Line, String)>,
     /// Each instance's capability, by the instance's name (`st` → `Store`).
     pub inst_caps: HashMap<String, String>,
     /// The capabilities each function's row names bare, not through an

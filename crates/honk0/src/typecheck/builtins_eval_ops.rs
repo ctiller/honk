@@ -163,6 +163,7 @@ impl<'a> TypeCheck<'a> {
             || (d.kind == BuiltinKind::Resize && args.len() == 3)
         {
             self.check_grow_right(args[0]);
+            self.check_local_grow_right(args[0]);
         }
         if shrink
             && matches!(ak, ArrayKind::Grow | ArrayKind::GrowShrink)

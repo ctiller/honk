@@ -8,7 +8,7 @@ use crate::ast::*;
 
 impl TypeCheck<'_> {
     /// The `excl` keyword of a lend `excl e`, if argument node `n` is one.
-    fn excl_lend_at(&self, mut n: NodeId) -> Option<crate::diag::Line> {
+    pub(super) fn excl_lend_at(&self, mut n: NodeId) -> Option<crate::diag::Line> {
         // An argument passed by reference is wrapped in an implicit `&`.
         while let NodeKind::Unary {
             op: crate::token::TType::BitAnd,
