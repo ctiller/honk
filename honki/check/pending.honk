@@ -1,0 +1,145 @@
+// A local `var x = [];` (language §4.2): a T[>..] whose T the first
+// mutation supplying an element fixes. Before it only .len may be read.
+// The local is bound with the placeholder type Prog.t_pend; Prog.pends
+// holds, per such local, its declaration, its initializer and the type
+// fixed (-1 until then); Prog.pend_uses pairs a local's entry with each
+// node that read it before then, whose type is patched when it is fixed.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .expr;
+import .array;
+import .decls;
+
+// An empty array literal: `[]`.
+fn empty_lit(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e { ArrayLit x => { return x.elems.n == 0 && x.fill < 0; }, _ => {} }
+    return false;
+}
+
+// Binds `var x = [];` pending its element type: whether init is so.
+fn pending_decl(g: Prog&, a: hast::Ast&, e: i64, kind: hast::DeclKind, name: i64, tn: i64, init: i64) -> bool {
+    if tn >= 0 || !empty_lit(a, init) { return false; }
+    if kind != hast::DeclKind.Var { error(g, a.nodes[init].pos, "a let bound to [] can never receive elements; annotate its type, or make it a var"); return true; }
+    let off = bind(g, name, g.t_pend, true, false);
+    let k = g.scopes.len - 1;
+    g.scopes[k].pend = g.pends.len;
+    g.scopes[k].rdepth = g.depth;
+    g.scopes[k].rname = name;
+    g.pends.push(e); g.pends.push(init); g.pends.push(-1);
+    g.nty[init] = g.t_pend;
+    res(g, e, R_LOCAL, off);
+    g.nty[e] = g.t_pend;
+    return true;
+}
+
+// Lets the identifier e, when it names a pending local, be read where a
+// member `name` of it is: .len, or a push or append that fixes it.
+fn pend_allow(g: Prog&, a: hast::Ast&, e: i64, nm: const u8[:]) {
+    if nm != "len" && nm != "push" && nm != "append" { return; }
+    match a.nodes[e].e { Ident _ => { g.pend_ok = e; }, _ => {} }
+}
+
+// Identifier e reads pending local k: its placeholder type where allowed;
+// otherwise an error.
+fn pend_use(g: Prog&, a: hast::Ast&, e: i64, k: i64) -> i64 {
+    if g.pend_ok != e {
+        error(g, a.nodes[e].pos, "the element type of this array is not known yet (it was declared with `= []`): push or append into it first, or annotate the declaration");
+        return g.t_unit;
+    }
+    g.pend_ok = -1;
+    g.pend_uses.push(g.scopes[k].pend); g.pend_uses.push(e);
+    return set(g, e, g.t_pend);
+}
+
+// The scope of the pending local identifier e names, or -1.
+fn pend_local(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts != 1 || q.name.global { return -1; }
+            let k = lookup(g, a, src, q.name.tok);
+            if k >= 0 && g.scopes[k].pend >= 0 && g.pends[g.scopes[k].pend + 2] < 0 { return k; }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Fixes pending local k's element type as el: its type, now T[>..].
+fn pend_set(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, el: i64, pos: i64) -> i64 {
+    no_empty_variant(g, a, src, pos, el);
+    if failed(g) { return -1; }
+    let t = mk3(g, TK.Arr, el, A_GROW, -1);
+    let p = g.scopes[k].pend;
+    g.pends[p + 2] = t;
+    g.scopes[k].ty = t;
+    g.nty[g.pends[p]] = t;
+    check(g, a, src, g.pends[p + 1], t);
+    for i in 0..g.pend_uses.len / 2 { if g.pend_uses[2 * i] == p { g.nty[g.pend_uses[2 * i + 1]] = t; } }
+    return t;
+}
+
+fn no_inference(g: Prog&, pos: i64) -> i64 {
+    if !failed(g) { error(g, pos, "cannot infer the element type of this array from this value"); }
+    return -1;
+}
+
+// The pending array recv's push or append (method m) at e fixes its
+// element type from its argument: its type, or -1 when that fails.
+fn pend_fix(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, m: i64, args: hast::List) -> i64 {
+    let k = pend_local(g, a, src, recv);
+    if k < 0 || args.n != 1 || (m != M_PUSH && m != M_APPEND) { return no_inference(g, a.nodes[e].pos); }
+    let x = hast::at(a, args, 0);
+    let at = if m == M_PUSH { a.nodes[x].pos } else { a.nodes[e].pos };
+    if empty_lit(a, x) { return no_inference(g, at); }
+    var el = -1;
+    // A string literal fixes T as u8[], each element an owned copy.
+    var strlit = false;
+    match a.nodes[x].e { StrLit _ => { strlit = true; }, _ => {} }
+    if m == M_PUSH {
+        if strlit { el = mk3(g, TK.Arr, g.t_u8, A_VAR, 4294967295); }
+        else {
+            let t = owned_text(g, a, x, decoded(g, settle(g, check(g, a, src, x, -1))));
+            if failed(g) { return -1; }
+            let u = g.types[t];
+            if u.k != TK.Opt && u.k != TK.Unit && u.k != TK.Never && t != g.t_str { el = t; }
+        }
+    } else if strlit { el = g.t_u8; }
+    else {
+        let t = settle(g, check(g, a, src, x, -1));
+        if failed(g) { return -1; }
+        let u = g.types[t];
+        if u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice { el = u.a; }
+        else if t == g.t_str { el = g.t_u8; }
+    }
+    if el < 0 { return no_inference(g, at); }
+    return pend_set(g, a, src, k, el, a.nodes[x].pos);
+}
+
+// `x = v` of a pending local x fixes its element type as v's: whether
+// that failed (reported).
+fn pend_assign(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64) -> bool {
+    let k = pend_local(g, a, src, l);
+    if k < 0 { return false; }
+    if empty_lit(a, r) { no_inference(g, a.nodes[l].pos); return true; }
+    let t = settle(g, check(g, a, src, r, -1));
+    if failed(g) { return true; }
+    let u = g.types[t];
+    if !(u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice) { no_inference(g, a.nodes[l].pos); return true; }
+    return pend_set(g, a, src, k, u.a, a.nodes[r].pos) < 0;
+}
+
+// The pending locals of scopes from mark on, as a block ends: one never
+// fixed is an error.
+fn pend_unfixed(g: Prog&, a: hast::Ast&, src: const u8[:], mark: i64) {
+    if failed(g) { return; }
+    for k in mark..g.scopes.len {
+        let p = g.scopes[k].pend;
+        if p < 0 || g.pends[p + 2] >= 0 { continue; }
+        var m: u8[>..] = [];
+        format(m, f"the element type of {name_text(a, src, g.scopes[k].name)} was never determined: nothing was pushed or appended into it, and no array was assigned to it");
+        error(g, a.nodes[g.pends[p]].pos, m);
+        return;
+    }
+}
