@@ -584,6 +584,8 @@ GS_API int64_t gs_fmt_bool(uint8_t *dst, int64_t v) {
     return v ? 4 : 5;
 }
 
+/* A nested u8 array (language §3.7): quote, backslash, newline, carriage
+   return and tab by name, other bytes outside space..'~' as \xHH. */
 GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n) {
     uint8_t *d = dst;
     *d++ = '"';
@@ -595,7 +597,16 @@ GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n) {
             case '\n': *d++ = '\\'; *d++ = 'n'; break;
             case '\r': *d++ = '\\'; *d++ = 'r'; break;
             case '\t': *d++ = '\\'; *d++ = 't'; break;
-            default: *d++ = c; break;
+            default:
+                if (c < 0x20 || c > 0x7e) {
+                    *d++ = '\\';
+                    *d++ = 'x';
+                    *d++ = (uint8_t)"0123456789abcdef"[c >> 4];
+                    *d++ = (uint8_t)"0123456789abcdef"[c & 15];
+                } else {
+                    *d++ = c;
+                }
+                break;
         }
     }
     *d++ = '"';
