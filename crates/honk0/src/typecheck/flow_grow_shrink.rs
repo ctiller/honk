@@ -262,6 +262,20 @@ impl<'a> TypeCheck<'a> {
         while let NodeKind::Unary { expr, .. } = self.ast.nodes[n].kind {
             n = expr;
         }
+        // A nested function's store of a view of the variable, a subslice
+        // included, is its call's (§5.2, §7.5).
+        let mut whole = n;
+        while let NodeKind::SliceExpr { obj, .. } | NodeKind::Unary { expr: obj, .. } =
+            self.ast.nodes[whole].kind
+        {
+            whole = obj;
+        }
+        if let Some(v) = self.ast.nodes[whole].vdef
+            && self.ast.vardefs[v].gs_rebind_at.is_some()
+            && self.ast.vardefs[v].owner_spec != self.cur_real_frame().spec
+        {
+            return Some((false, v));
+        }
         let v = self.ast.nodes[n].vdef?;
         let d = &self.ast.vardefs[v];
         if d.gs_rebind_at.is_some() {
