@@ -235,6 +235,9 @@ impl<'a> TypeCheck<'a> {
                 if let NodeKind::Ident { name, .. } | NodeKind::Dot { name, .. } =
                     &self.ast.nodes[*callee].kind
                 {
+                    if name == "\u{1f}assume" {
+                        return;
+                    }
                     on_callee(self.mention_memo.borrow_mut().intern(name));
                 }
             }

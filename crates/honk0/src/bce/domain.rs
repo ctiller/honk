@@ -588,7 +588,9 @@ impl<'a> Bce<'a> {
         (|| {
             (self.mode != Mode::Kills).then_some(())?;
             let (expr, ty) = match self.ast.nodes[ac].kind {
-                NodeKind::AsCast { expr, ty, .. } => (expr, ty),
+                NodeKind::AsCast { expr, ty, .. } => {
+                    (expr, self.ast.nodes[ac].to_type.unwrap_or(ty))
+                }
                 _ => return None,
             };
             let r = |t| match self.prim_int(t?) {

@@ -262,9 +262,10 @@ impl<'a> Bce<'a> {
     pub fn bce_walk(&mut self, n: NodeId) -> bool {
         match &self.ast.nodes[n].kind {
             NodeKind::Ident { .. } => true,
-            NodeKind::Unary { expr, .. } => {
-                let expr = *expr;
+            NodeKind::Unary { op, expr } => {
+                let (op, expr, start_gen) = (*op, *expr, self.next_gen);
                 self.walk(expr);
+                self.judge_unary(n, op, expr, start_gen);
                 true
             }
             NodeKind::Binary { op, lhs, rhs } => {
@@ -383,10 +384,13 @@ impl<'a> Bce<'a> {
     }
 
     fn walk_as_cast(&mut self, n: NodeId, expr: NodeId, ty: TypeId) -> bool {
+        let start_gen = self.next_gen;
         self.walk(expr);
         let to_type = self.ast.nodes[n].to_type.unwrap_or(ty);
         if self.ast.types[to_type].ix.is_some() {
             self.judge_index_cast(n);
+        } else {
+            self.judge_int_cast(n, start_gen);
         }
         true
     }
@@ -624,6 +628,7 @@ impl<'a> Bce<'a> {
                     self.kill_arg_storage(r);
                 }
             } else if bi == BuiltinKind::Push as i32 {
+                self.judge_push(n, recv_pid, recv_moved);
                 if recv_moved {
                     self.grow_shrink_kill(rn, 0, None);
                 } else {
@@ -631,6 +636,7 @@ impl<'a> Bce<'a> {
                 }
             } else if bi == BuiltinKind::Append as i32 {
                 let st = arg0.map_or(Term::default(), |a| self.len_term_of(a));
+                self.judge_append(n, recv_pid, recv_moved, st);
                 if recv_moved {
                     self.grow_shrink_kill(rn, 0, None);
                 } else {
@@ -671,6 +677,7 @@ impl<'a> Bce<'a> {
                     Term::default()
                 };
                 let k = (nt.ok && nt.b.kind == BaseKind::Zero && nt.off >= 0).then_some(-nt.off);
+                self.judge_popn(n, lt, nt);
                 self.grow_shrink_kill(rn, -1, k);
                 self.checked_facts(nt, lt, 0);
             } else if bi == BuiltinKind::Clear as i32 {

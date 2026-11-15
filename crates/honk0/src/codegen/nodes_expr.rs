@@ -269,6 +269,9 @@ impl<'a> CodeGen<'a> {
                 let ct_op = Self::int_ct(self.int_stg(self.operand_t(cet)), false);
                 match op {
                     TType::Minus if self.is_flt_t(cet) => format!("(-{x})"),
+                    TType::Minus if self.ast.nodes[n].nobc => {
+                        format!("({ct_op})(0u - (uint64_t)({x}))")
+                    }
                     TType::Minus => format!("gs_neg_{}({x}{ovf})", Self::int_sfx(s)),
                     TType::Not if self.is_resz_ref(cet) => format!("({x}.hdr == 0)"),
                     TType::Not => format!("(uint8_t)(!{x})"),
@@ -335,8 +338,10 @@ impl<'a> CodeGen<'a> {
                     self.gen_x(expr)
                 };
                 let st = self.ast.nodes[expr].expr_type.unwrap();
+                let unchk =
+                    unchecked || (self.ast.types[to_type].ix.is_none() && self.ast.nodes[n].nobc);
                 if let TypeKind::PrimInt(is) = self.ast.types[to_type].kind {
-                    return self.cast_int(&x, st, to_type, is, unchecked, ln);
+                    return self.cast_int(&x, st, to_type, is, unchk, ln);
                 }
                 let flt = if self.is_f32_t(Some(to_type)) {
                     "float"

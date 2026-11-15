@@ -358,6 +358,118 @@ impl Checks<'_> {
         }
         self.assert(ast, id, ns);
     }
+
+    fn invariants(
+        &self,
+        ast: &mut Ast,
+        id: NodeId,
+        int_vars: &mut HashSet<String>,
+        arr_vars: &mut HashSet<String>,
+    ) {
+        use crate::runtime_contracts::{assumable_cond, assumable_term, is_arr_type, is_i64_type};
+        match ast.nodes[id].kind.clone() {
+            NodeKind::FnDecl(_) | NodeKind::FunVal { .. } => return,
+            NodeKind::ContractStmt(c) => {
+                if c.kind == ContractKind::Invariant {
+                    let (expr, by_block) = match ast.nodes[c.expr].kind {
+                        NodeKind::ProofBy { expr, by_block } => (expr, Some(by_block)),
+                        _ => (c.expr, None),
+                    };
+                    if runtime_check_in(ast, by_block).is_none()
+                        && assumable_cond(ast, expr, int_vars, arr_vars)
+                    {
+                        let line = ast.nodes[id].line;
+                        let expr = clone_tree(ast, expr);
+                        let callee = ident(ast, "\u{1f}assume", line);
+                        ast.nodes[id].kind = NodeKind::Call {
+                            callee,
+                            tyargs: vec![],
+                            args: vec![expr],
+                            trailing: None,
+                        };
+                        ast.nodes[id].implicit = true;
+                    }
+                }
+                return;
+            }
+            NodeKind::Block { stmts, tail, .. } => {
+                let (saved_i, saved_a) = (int_vars.clone(), arr_vars.clone());
+                for s in stmts {
+                    self.invariants(ast, s, int_vars, arr_vars);
+                    if let NodeKind::VarDecl {
+                        by_ref,
+                        names,
+                        ty,
+                        inits,
+                        ..
+                    } = &ast.nodes[s].kind
+                    {
+                        let (by_ref, names, ty, inits) =
+                            (*by_ref, names.clone(), *ty, inits.clone());
+                        for n in &names {
+                            int_vars.remove(n);
+                            arr_vars.remove(n);
+                        }
+                        if !by_ref && names.len() == 1 {
+                            if is_i64_type(ast, ty)
+                                || (ty.is_none()
+                                    && inits.len() == 1
+                                    && assumable_term(ast, inits[0], int_vars, arr_vars))
+                            {
+                                int_vars.insert(names[0].clone());
+                            } else if is_arr_type(ast, ty) {
+                                arr_vars.insert(names[0].clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = tail {
+                    self.invariants(ast, t, int_vars, arr_vars);
+                }
+                *int_vars = saved_i;
+                *arr_vars = saved_a;
+                return;
+            }
+            NodeKind::ForLoop {
+                var,
+                idx_var,
+                var_type,
+                idx_type,
+                iter,
+                body,
+                ..
+            } => {
+                self.invariants(ast, iter, int_vars, arr_vars);
+                let (saved_i, saved_a) = (int_vars.clone(), arr_vars.clone());
+                if !var.is_empty() {
+                    int_vars.remove(&var);
+                    arr_vars.remove(&var);
+                    if matches!(ast.nodes[iter].kind, NodeKind::RangeExpr { .. })
+                        && (var_type.is_none() || is_i64_type(ast, var_type))
+                    {
+                        int_vars.insert(var);
+                    }
+                }
+                if !idx_var.is_empty() {
+                    int_vars.remove(&idx_var);
+                    arr_vars.remove(&idx_var);
+                    if idx_type.is_none() || is_i64_type(ast, idx_type) {
+                        int_vars.insert(idx_var);
+                    }
+                }
+                self.invariants(ast, body, int_vars, arr_vars);
+                *int_vars = saved_i;
+                *arr_vars = saved_a;
+                return;
+            }
+            _ => {}
+        }
+        let mut kids = Vec::new();
+        children(ast, id, |c| kids.push(c));
+        for c in kids {
+            self.invariants(ast, c, int_vars, arr_vars);
+        }
+    }
 }
 
 pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
@@ -388,6 +500,9 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         }
         checks.walk(ast, body, &ns, forbid);
         loops::lower(&mut checks, ast, body, &ns);
+        let (mut iv, mut av) = crate::runtime_contracts::param_scope(ast, &ast.functions[fid]);
+        let body = ast.functions[fid].body.unwrap();
+        checks.invariants(ast, body, &mut iv, &mut av);
     }
     measures::lower(&mut checks, ast, nfns);
     for (at, message) in std::mem::take(&mut checks.errors) {

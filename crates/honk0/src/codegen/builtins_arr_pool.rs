@@ -167,7 +167,7 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn emit_push(&mut self, an: &[NodeId], ln: Line) -> Vec<String> {
+    pub fn emit_push(&mut self, an: &[NodeId], nobc: bool, ln: Line) -> Vec<String> {
         let lv = self.recv_loc(an[0]);
         let v = self.array_view(&lv);
         let elem = v.elem.expect("v.elem missing");
@@ -175,10 +175,12 @@ impl<'a> CodeGen<'a> {
         let ev = self.elem_value(an[1], elem);
         let r#ref = if ak == ArrayKind::Limited {
             let (nl, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(&lv));
-            self.l(format!(
-                "int64_t {nl} = {};\nif ({nl} >= {cap}) gs_checkfail(3, {nl} + 1, {cap}, 0, GS_E_CAPACITY, {largs});",
-                v.len
-            ));
+            self.l(format!("int64_t {nl} = {};", v.len));
+            if !nobc {
+                self.l(format!(
+                    "if ({nl} >= {cap}) gs_checkfail(3, {nl} + 1, {cap}, 0, GS_E_CAPACITY, {largs});"
+                ));
+            }
             let (e, ct, eaddr) = (self.t(), self.ct(elem, true), self.elem_addr(&v, &nl));
             self.l(format!("{ct} *{e} = ({ct} *)({eaddr});"));
             self.store_elem_at(an[1], elem, &e, &ev, ln);
@@ -233,7 +235,7 @@ impl<'a> CodeGen<'a> {
         self.snapshot(elem, &format!("*{e}"))
     }
 
-    pub fn emit_append(&mut self, an: &[NodeId], ln: Line) {
+    pub fn emit_append(&mut self, an: &[NodeId], nobc: bool, ln: Line) {
         let lv = self.recv_loc(an[0]);
         let v = self.array_view(&lv);
         let elem = v.elem.expect("v.elem missing");
@@ -305,7 +307,12 @@ impl<'a> CodeGen<'a> {
             let count = self.lit_count(src);
             let (ol, at) = if ak == ArrayKind::Limited {
                 let (o, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(&lv));
-                self.l(format!("int64_t {o} = {};\nif ({o} + {count} > {cap}) gs_checkfail(3, {o} + {count}, {cap}, 0, GS_E_CAPACITY, {largs});", v.len));
+                self.l(format!("int64_t {o} = {};", v.len));
+                if !nobc {
+                    self.l(format!(
+                        "if ({o} + {count} > {cap}) gs_checkfail(3, {o} + {count}, {cap}, 0, GS_E_CAPACITY, {largs});"
+                    ));
+                }
                 let addr = self.elem_addr(&v, &o);
                 (o, addr)
             } else {
@@ -336,7 +343,16 @@ impl<'a> CodeGen<'a> {
                 Self::copy_fn(),
                 self.fixed_size(elem),
             );
-            self.l(format!("int64_t {ol} = {};\nif ({ol} + {nn} > {cap}) gs_checkfail(3, {ol} + {nn}, {cap}, 0, GS_E_CAPACITY, {largs});\n{copy_fn}({eaddr}, {}, (size_t)({nn} * {fsz}));", v.len, se.elems));
+            self.l(format!("int64_t {ol} = {};", v.len));
+            if !nobc {
+                self.l(format!(
+                    "if ({ol} + {nn} > {cap}) gs_checkfail(3, {ol} + {nn}, {cap}, 0, GS_E_CAPACITY, {largs});"
+                ));
+            }
+            self.l(format!(
+                "{copy_fn}({eaddr}, {}, (size_t)({nn} * {fsz}));",
+                se.elems
+            ));
             let lencast = self.len_cast(&lv);
             self.l(format!("{} = ({lencast})({ol} + {nn});", v.lenlv));
             return;

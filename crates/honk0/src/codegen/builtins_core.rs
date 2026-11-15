@@ -422,9 +422,9 @@ impl<'a> CodeGen<'a> {
                 }
                 if poll { vec![tv, got] } else { vec![tv] }
             }
-            BuiltinKind::Push => self.emit_push(&an, ln),
+            BuiltinKind::Push => self.emit_push(&an, self.ast.nodes[c].nobc, ln),
             BuiltinKind::Append => {
-                self.emit_append(&an, ln);
+                self.emit_append(&an, self.ast.nodes[c].nobc, ln);
                 vec![]
             }
             BuiltinKind::IndexOf => {
@@ -532,7 +532,7 @@ impl<'a> CodeGen<'a> {
                 let ol = self.t();
                 let loc_args = self.loc_args(ln);
                 self.l(format!("int64_t {ol} = {};", v.len));
-                if nn != "0" {
+                if nn != "0" && !self.ast.nodes[c].nobc {
                     self.l(format!(
                         "if ((uint64_t)({nn}) > (uint64_t){ol}) gs_checkfail(2, {ol} - (int64_t)({nn}), {ol}, {ol}, GS_E_POPN, {loc_args});"
                     ));

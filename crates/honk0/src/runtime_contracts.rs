@@ -70,6 +70,103 @@ pub(crate) fn decidable(
     ok
 }
 
+pub(crate) fn unwrap_refined(ast: &Ast, mut t: TypeId) -> (TypeId, bool) {
+    let mut has_ix = ast.types[t].ix.is_some();
+    while let TypeKind::Refined { base, .. } = ast.types[t].kind {
+        t = base;
+        has_ix |= ast.types[t].ix.is_some();
+    }
+    (t, has_ix)
+}
+
+pub(crate) fn is_i64_type(ast: &Ast, ty: Option<TypeId>) -> bool {
+    ty.is_some_and(|t| {
+        let (u, has_ix) = unwrap_refined(ast, t);
+        !has_ix && matches!(ast.types[u].kind, TypeKind::PrimInt(IntStorage::I64))
+    })
+}
+
+pub(crate) fn is_arr_type(ast: &Ast, ty: Option<TypeId>) -> bool {
+    ty.is_some_and(|t| {
+        let (t, _) = unwrap_refined(ast, t);
+        let u = ast.types[t].ref_sub().unwrap_or(t);
+        let (u, _) = unwrap_refined(ast, u);
+        matches!(
+            ast.types[u].kind,
+            TypeKind::Array { .. } | TypeKind::Slice { .. }
+        )
+    })
+}
+
+pub(crate) fn param_scope(ast: &Ast, sf: &SFunction) -> (HashSet<String>, HashSet<String>) {
+    let (mut iv, mut av) = (HashSet::new(), HashSet::new());
+    for p in &sf.params {
+        if is_i64_type(ast, p.ty) {
+            iv.insert(p.name.clone());
+        } else if is_arr_type(ast, p.ty) {
+            av.insert(p.name.clone());
+        }
+    }
+    (iv, av)
+}
+
+pub(crate) fn assumable_term(
+    ast: &Ast,
+    id: NodeId,
+    int_vars: &HashSet<String>,
+    arr_vars: &HashSet<String>,
+) -> bool {
+    match &ast.nodes[id].kind {
+        NodeKind::IntLit { val, is_uns, .. } => !*is_uns && (0..=0x3fff_ffff).contains(val),
+        NodeKind::Ident { name, ns } => ns.is_empty() && int_vars.contains(name),
+        NodeKind::Dot { obj, name, ns, .. } => {
+            ns.is_empty()
+                && name == "len"
+                && matches!(&ast.nodes[*obj].kind, NodeKind::Ident { name, ns } if ns.is_empty() && arr_vars.contains(name))
+        }
+        NodeKind::Binary {
+            op: TType::Plus | TType::Minus,
+            lhs,
+            rhs,
+        } => {
+            assumable_term(ast, *lhs, int_vars, arr_vars)
+                && assumable_term(ast, *rhs, int_vars, arr_vars)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn assumable_cond(
+    ast: &Ast,
+    id: NodeId,
+    int_vars: &HashSet<String>,
+    arr_vars: &HashSet<String>,
+) -> bool {
+    match &ast.nodes[id].kind {
+        NodeKind::Unary {
+            op: TType::Not,
+            expr,
+        } => assumable_cond(ast, *expr, int_vars, arr_vars),
+        NodeKind::Binary {
+            op: TType::AndAnd | TType::OrOr,
+            lhs,
+            rhs,
+        } => {
+            assumable_cond(ast, *lhs, int_vars, arr_vars)
+                && assumable_cond(ast, *rhs, int_vars, arr_vars)
+        }
+        NodeKind::Binary {
+            op: TType::Lt | TType::LtEq | TType::Gt | TType::GtEq | TType::Eq | TType::Neq,
+            lhs,
+            rhs,
+        } => {
+            assumable_term(ast, *lhs, int_vars, arr_vars)
+                && assumable_term(ast, *rhs, int_vars, arr_vars)
+        }
+        _ => false,
+    }
+}
+
 struct Lowering {
     fid: FnId,
     name: String,
@@ -265,26 +362,34 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         let Some(body) = sf.body else {
             continue;
         };
-        if sf.is_spec
-            || sf.is_proof
-            || sf.is_property
-            || sf.is_demand
-            || sf.is_by_only
-            || !sf.verified_props.is_empty()
-        {
+        if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
             continue;
         }
-        let clauses: Vec<_> = sf
+        let (int_vars, arr_vars) = param_scope(ast, &sf);
+        let assumes: Vec<_> = sf
             .contracts
             .iter()
             .filter(|c| {
-                // A `requires` is checked at run time only where a call
-                // discharges it with `runtime_check()` (proofs §4.1).
-                c.kind == ContractKind::Ensures && decidable(ast, c.expr, &sf.ns, &ghosts, fields)
+                c.kind == ContractKind::Requires
+                    && assumable_cond(ast, c.expr, &int_vars, &arr_vars)
             })
             .cloned()
             .collect();
-        if clauses.is_empty() {
+        let clauses: Vec<_> = if sf.verified_props.is_empty() {
+            sf.contracts
+                .iter()
+                .filter(|c| {
+                    // A `requires` is checked at run time only where a call
+                    // discharges it with `runtime_check()` (proofs §4.1).
+                    c.kind == ContractKind::Ensures
+                        && decidable(ast, c.expr, &sf.ns, &ghosts, fields)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        if assumes.is_empty() && clauses.is_empty() {
             continue;
         }
         let mut lowering = Lowering {
@@ -297,6 +402,19 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
             rets: sf.rets.clone(),
             value_return: false,
         };
+        for c in &assumes {
+            let cond = clone_tree(ast, c.expr);
+            let callee = ident(ast, "\u{1f}assume".to_owned(), c.line);
+            lowering.entry.push(ast.new_node(
+                NodeKind::Call {
+                    callee,
+                    tyargs: vec![],
+                    args: vec![cond],
+                    trailing: None,
+                },
+                c.line,
+            ));
+        }
         for c in &clauses {
             let mut c = c.clone();
             c.expr = clone_tree(ast, c.expr);

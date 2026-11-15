@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::builtins::BuiltinKind;
 use crate::diag::{CompileError, Diagnostic, Line};
 use crate::token::TType;
 
@@ -572,6 +573,103 @@ impl<'a> Bce<'a> {
         let pid = self.place_of(obj, None, None, None);
         if pid >= 0 {
             self.rel_pids.entry(v).or_default().insert(pid);
+        }
+    }
+
+    pub fn judge_unary(&mut self, n: NodeId, op: TType, expr: NodeId, start_gen: i32) {
+        if op == TType::Minus
+            && self.mode == Mode::Judge
+            && self.next_gen == start_gen
+            && let Some(tid) = self.ast.nodes[expr].expr_type
+            && let TypeKind::PrimInt(s) = self.ast.types[tid].kind
+            && s != IntStorage::Varint
+        {
+            let xt = self.term_of(Some(expr));
+            let lo_min = crate::ast::types::int_range(s)
+                .0
+                .saturating_add(1)
+                .max(1 - Self::CCAP);
+            if crate::ast::types::is_unsigned(s)
+                || (self.cmp_admissible(&xt)
+                    && self.query(Self::zero(), xt.b, Self::sat_sub(xt.off, lo_min)))
+            {
+                self.ast.nodes[n].nobc = true;
+            }
+        }
+    }
+
+    pub fn judge_int_cast(&mut self, n: NodeId, start_gen: i32) {
+        if self.mode == Mode::Judge && self.next_gen == start_gen {
+            let ct = self.cast_term(n);
+            if ct.ok && self.cmp_admissible(&ct) {
+                self.ast.nodes[n].nobc = true;
+            }
+        }
+    }
+
+    pub fn judge_push(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool) {
+        if self.mode == Mode::Judge && !recv_moved && recv_pid >= 0 {
+            let cap = self.places[recv_pid as usize].cap;
+            if cap >= 0 && self.query(self.len_base(recv_pid), Self::zero(), cap - 1) {
+                self.ast.nodes[n].nobc = true;
+            }
+        }
+    }
+
+    pub fn judge_append(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool, st: Term) {
+        if self.mode == Mode::Judge
+            && !recv_moved
+            && recv_pid >= 0
+            && st.ok
+            && self.cmp_admissible(&st)
+        {
+            let cap = self.places[recv_pid as usize].cap;
+            let sb = self.bounds_of(&st);
+            if cap >= 0
+                && sb.ok
+                && sb.lo >= 0
+                && self.query(self.len_base(recv_pid), Self::zero(), cap - sb.hi)
+            {
+                self.ast.nodes[n].nobc = true;
+            }
+        }
+    }
+
+    pub fn judge_popn(&mut self, n: NodeId, lt: Term, nt: Term) {
+        if self.mode == Mode::Judge
+            && lt.ok
+            && nt.ok
+            && self.cmp_admissible(&nt)
+            && self.query(Self::zero(), nt.b, nt.off)
+            && self.query(nt.b, lt.b, Self::sat_sub(lt.off, nt.off))
+        {
+            self.ast.nodes[n].nobc = true;
+        }
+    }
+
+    pub fn assume_head_invariants(&mut self, body: NodeId) {
+        let NodeKind::Block { stmts, .. } = &self.ast.nodes[body].kind else {
+            return;
+        };
+        for s in stmts.clone() {
+            if !self.ast.nodes[s].implicit {
+                break;
+            }
+            let NodeKind::Call { args, .. } = &self.ast.nodes[s].kind else {
+                break;
+            };
+            if self.ast.nodes[s]
+                .call_info
+                .as_ref()
+                .is_none_or(|ci| ci.builtin != BuiltinKind::Assume as i32)
+                || args.len() != 1
+            {
+                break;
+            }
+            let cond = args[0];
+            if !self.has_kill_effects(cond) {
+                self.cond_facts(cond, true);
+            }
         }
     }
 }

@@ -63,6 +63,101 @@ fn contract_decidable(nid: i64, ns: i64, fields: core::List) -> bool {
     return ok;
 }
 
+fn contract_unwrap_refined(t0: i64) -> i64, bool {
+    if t0 < 0 { return -1, false; }
+    var t = t0;
+    var has_ix = core::Core::types()[t].ix >= 0;
+    var going = true;
+    while going {
+        match core::Core::types()[t].kind {
+            Refined r => {
+                t = r.base;
+                if core::Core::types()[t].ix >= 0 { has_ix = true; }
+            },
+            _ => { going = false; },
+        }
+    }
+    return t, has_ix;
+}
+
+fn contract_is_i64_type(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    let u, has_ix = contract_unwrap_refined(ty);
+    if has_ix { return false; }
+    match core::Core::types()[u].kind {
+        PrimInt pi => { return pi.v == core::IntStorage.I64; },
+        _ => { return false; },
+    }
+}
+
+fn contract_is_arr_type(ty: i64) -> bool {
+    if ty < 0 { return false; }
+    let t, _ix0 = contract_unwrap_refined(ty);
+    var u = core::type_ref_sub(core::Core::types()[t]);
+    if u < 0 { u = t; }
+    let u2, _ix1 = contract_unwrap_refined(u);
+    match core::Core::types()[u2].kind {
+        Array _ => { return true; },
+        Slice _ => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn contract_param_scope(sf: core::SFunction) -> core::List, core::List {
+    var iv = core::empty();
+    var av = core::empty();
+    for i in 0..core::len(sf.params) {
+        let p = core::Core::params()[core::at(sf.params, i)];
+        if contract_is_i64_type(p.ty) {
+            iv = core::push(iv, p.name);
+        } else if contract_is_arr_type(p.ty) {
+            av = core::push(av, p.name);
+        }
+    }
+    return iv, av;
+}
+
+fn assumable_term(nid: i64, iv: core::List, av: core::List) -> bool {
+    if nid < 0 { return false; }
+    match core::Core::nodes()[nid].kind {
+        IntLit x => { return !x.is_uns && x.val >= 0 && x.val <= 1073741823; },
+        Ident id => { return id.ns == 0 && core::contains(iv, id.name); },
+        Dot d => {
+            if d.ns != 0 || d.name != core::intern("len") { return false; }
+            match core::Core::nodes()[d.obj].kind {
+                Ident id => { return id.ns == 0 && core::contains(av, id.name); },
+                _ => { return false; },
+            }
+        },
+        Binary b => {
+            if b.op != core::TType.Plus && b.op != core::TType.Minus { return false; }
+            return assumable_term(b.lhs, iv, av) && assumable_term(b.rhs, iv, av);
+        },
+        _ => { return false; },
+    }
+}
+
+fn assumable_cond(nid: i64, iv: core::List, av: core::List) -> bool {
+    if nid < 0 { return false; }
+    match core::Core::nodes()[nid].kind {
+        Unary u => {
+            return u.op == core::TType.Not && assumable_cond(u.expr, iv, av);
+        },
+        Binary b => {
+            if b.op == core::TType.AndAnd || b.op == core::TType.OrOr {
+                return assumable_cond(b.lhs, iv, av) && assumable_cond(b.rhs, iv, av);
+            }
+            if b.op == core::TType.Lt || b.op == core::TType.LtEq || b.op == core::TType.Gt
+                || b.op == core::TType.GtEq || b.op == core::TType.Eq || b.op == core::TType.Neq
+            {
+                return assumable_term(b.lhs, iv, av) && assumable_term(b.rhs, iv, av);
+            }
+            return false;
+        },
+        _ => { return false; },
+    }
+}
+
 fn contract_prepare(nid: i64, ctx: ContractLowering&) {
     let line = core::Core::nodes()[nid].line;
     match core::Core::nodes()[nid].kind {
@@ -215,20 +310,30 @@ fn contract_returns(nid: i64, local: bool, ctx: ContractLowering&) {
 fn lower_runtime_contracts(fields: core::List) {
     for fid in 0..core::Core::functions().len {
         let sf = core::Core::functions()[fid];
-        if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only
-            || (core::len(sf.verified_props) > 0 && !pr::Pr::st().witness) { continue; }
+        if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only { continue; }
+        let verified = core::len(sf.verified_props) > 0 && !pr::Pr::st().witness;
+        let iv, av = contract_param_scope(sf);
         var ctx = ContractLowering { fid: fid, name: sf.name, ns: sf.ns,
             ensures: core::empty(), entry: core::empty(), rets: sf.rets, serial: 0, value_return: false };
         // Check preconditions before evaluating postcondition entry snapshots.
         for pass in 0..2 {
+            if pass == 1 && verified { continue; }
             for i in 0..core::len(sf.contracts) {
                 var c = core::Core::contracts()[core::at(sf.contracts, i)];
                 let wanted = if pass == 0 { core::ContractKind.Requires } else { core::ContractKind.Ensures };
-                if c.kind != wanted || !contract_decidable(c.expr, sf.ns, fields) { continue; }
-                // A `requires` is checked at run time only where a call
-                // discharges it with `runtime_check()` (proofs §4.1), or
-                // under `--witness`.
-                if pass == 0 && !pr::Pr::st().witness { continue; }
+                if c.kind != wanted { continue; }
+                if pass == 0 && !pr::Pr::st().witness {
+                    if assumable_cond(c.expr, iv, av) {
+                        let cond = clone::clone_tree(c.expr);
+                        let callee = contract_ident(core::intern("\x1fassume"), c.line);
+                        let call = core::new_node(core::NodeKind.Call {
+                            callee: callee, tyargs: core::empty(), args: core::one(cond), trailing: -1,
+                        }, c.line);
+                        ctx.entry = core::push(ctx.entry, call);
+                    }
+                    continue;
+                }
+                if !contract_decidable(c.expr, sf.ns, fields) { continue; }
                 c.expr = clone::clone_tree(c.expr);
                 contract_prepare(c.expr, ctx);
                 if pass == 0 { ctx.entry = core::push(ctx.entry, contract_check(c, 0)); }
@@ -257,6 +362,8 @@ fn lower_runtime_contracts(fields: core::List) {
             } else { tail = if core::len(results) > 0 { core::at(results, 0) } else { -1 }; }
         }
         for i in 0..core::len(stmts) { ctx.entry = core::push(ctx.entry, core::at(stmts, i)); }
-        core::Core::functions()[fid].body = contract_block(ctx.entry, tail, sf.line);
+        let nb = contract_block(ctx.entry, tail, sf.line);
+        core::Core::nodes()[nb].origin = clone::origin_of(sf.body);
+        core::Core::functions()[fid].body = nb;
     }
 }

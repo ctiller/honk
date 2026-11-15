@@ -212,6 +212,9 @@ impl<'a> Bce<'a> {
             } else {
                 Flow::default()
             };
+            if !condbreaks && !self.has_kill_effects(cond) {
+                self.assume_head_invariants(body);
+            }
             self.walk(cond);
             let (exitf, killfree) = (self.flow.clone(), !self.has_kill_effects(cond));
             if killfree {
