@@ -1,0 +1,210 @@
+// to_bytes and from_bytes (language §12, §13): an array's image is its
+// payload's length as ULEB128, then each element's C image (§13.2), as
+// honk0 and honkc lay it out. Laid out here for fixed-size elements; one
+// holding a varint, an array of its own or a reference is not defined by
+// honki yet, nor a verified index type (its pool bounds it).
+namespace hrun;
+import syntax.ast;
+import check.types;
+import check.decls;
+import .value;
+import .state;
+import .eval;
+import .array;
+
+fn eval_serial(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    var recv = -1;
+    var name: const u8[:] = "";
+    match a.nodes[e].e {
+        Call c => {
+            match a.nodes[c.callee].e {
+                Dot d => { recv = d.obj; name = hchk::name_text(a, src, d.name); },
+                Ident q => { name = hchk::name_text(a, src, q.name.tok + 2 * (q.name.parts - 1)); },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let undef = Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: a.nodes[e].pos };
+    if name == "from_bytes" { return from_bytes(g, a, src, st, e, args, undef); }
+    let x = if recv >= 0 { recv } else { hast::at(a, args, 0) };
+    let n = args.n + (if recv >= 0 { 1 } else { 0 });
+    let out = if n == 2 { hast::at(a, args, args.n - 1) } else { -1 };
+    let t = hchk::settle(g, g.nty[x]);
+    if t < 0 || g.types[t].k == hchk::TK.Ref { return undef; }
+    let o = eval(g, a, src, st, x);
+    if o.k != OUT_NORMAL { return o; }
+    var p = normal();
+    if out >= 0 { p = place(g, a, src, st, out); if p.k != OUT_NORMAL { return p; } }
+    let first = st.ttop;
+    let r = image_text(g, st, t);
+    if r < 0 { st.ttop = first; return if r == -1 { undef } else { stuck() }; }
+    // (appended to out, §12)
+    if out >= 0 { let ra = append_text(g, st, p, first); st.ttop = first; return ra; }
+    let n = st.ttop - first;
+    let rt = hchk::settle(g, g.nty[e]);
+    let arr = aalloc(st, n);
+    for i in 0..n { put(st, arr, i, scalar(g.t_u8, st.text[first + i] as u64)); }
+    st.ttop = first;
+    push(st, handle(rt, st, arr, n));
+    return normal();
+}
+
+// The image of the array of type t on the value stack, taken off it, put
+// on st.text: 0, or -1 where honki lays out no image of its elements, -2
+// where its storage is gone.
+fn image_text(g: hchk::Prog&, st: St&, t: i64) -> i64 {
+    let u = g.types[t];
+    let es = hchk::size(g, u.a);
+    var cnt = 0;
+    var s = -1;
+    var at = 0;
+    if u.k == hchk::TK.Array { cnt = u.b; at = st.sp - cnt * es; }
+    else {
+        let c = pop(st);
+        if !valid(st, c.s, c.b) { return -2; }
+        cnt = c.n;
+        s = c.s;
+        at = c.o;
+    }
+    var cs: Cell[>..] = [];
+    // (s -1: on the value stack; an array storage's number is below -1)
+    for i in 0..cnt * es { cs.push(if s == -1 { st.vs[at + i] } else { cell(st, s, at + i) }); }
+    if s == -1 { st.sp = at; }
+    var pay: u8[>..] = [];
+    for i in 0..cnt { if !cimage(g, u.a, cs, i * es, pay) { return -1; } }
+    var z = pay.len as! u64;
+    while z >= 128 { tput(st, ((z & 127) | 128) as! u8); z = z >> 7; }
+    tput(st, z as! u8);
+    for b in pay { tput(st, b); }
+    return 0;
+}
+
+// from_bytes<T>(b): T's elements decoded from a valid image, and true; an
+// empty T and false where it is not one (§12's validation).
+fn from_bytes(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List, undef: Out) -> Out {
+    let tt = hchk::settle(g, g.nty[e]);
+    if tt < 0 || g.types[tt].k != hchk::TK.Struct { return undef; }
+    let si = g.structs[g.types[tt].a];
+    if si.n != 2 { return undef; }
+    let at = hchk::settle(g, g.flds[si.first].ty);
+    let et = g.types[at].a;
+    if !fixed_image(g, et, 0) { return undef; }
+    let o = eval(g, a, src, st, hast::at(a, args, 0));
+    if o.k != OUT_NORMAL { return o; }
+    let c = pop(st);
+    if !valid(st, c.s, c.b) { return stuck(); }
+    var bs: u8[>..] = [];
+    for i in 0..c.n { bs.push(cell(st, c.s, c.o + i).b as! u8); }
+    let es = hchk::size(g, et);
+    let w = hchk::csize(g, et);
+    // The prefix: canonical ULEB128, the rest's exact length.
+    var v: u64 = 0;
+    var k = 0;
+    var ok = false;
+    var sh = 0;
+    while k < bs.len && k < 10 {
+        let b = bs[k];
+        v = v | (((b & 127) as u64) << sh);
+        k++;
+        if b < 128 { ok = !(k > 1 && b == 0); break; }
+        sh += 7;
+    }
+    var cs: Cell[>..] = [];
+    var cnt = 0;
+    if ok && v == (bs.len - k) as! u64 && w > 0 && (v as! i64) % w == 0 {
+        cnt = (v as! i64) / w;
+        for i in 0..cnt { if ok { ok = cdecode(g, et, bs, k + i * w, cs); } }
+    } else { ok = false; }
+    if !ok { cnt = 0; }
+    let arr = aalloc(st, if cnt * es > 0 { cnt * es } else { es });
+    if ok { for i in 0..cnt * es { put(st, arr, i, cs[i]); } }
+    push(st, handle(at, st, arr, cnt));
+    push(st, scalar(g.t_bool, if ok { 1 } else { 0 }));
+    return normal();
+}
+
+// Whether a value of type t has a C image honki lays out and checks.
+fn fixed_image(g: hchk::Prog&, t: i64, depth: i64) -> bool {
+    if depth > 8 { return false; }
+    let u = g.types[hchk::settle(g, t)];
+    match u.k {
+        Bool => { return true; },
+        Int => { return u.b == 0 && !hchk::is_varint(g, hchk::settle(g, t)); },
+        Float => { return true; },
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { if !fixed_image(g, g.flds[si.first + i].ty, depth + 1) { return false; } } return true; },
+        Array => { return fixed_image(g, u.a, depth + 1); },
+        Enum => {
+            if u.b == 1 { return false; }
+            let en = g.enums[u.a];
+            for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if !fixed_image(g, g.flds[vi.ffirst + j].ty, depth + 1) { return false; } } }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Decodes a value of type t from bs[at..] onto cs, as cimage lays it out;
+// whether it is valid (§12: a bool 0 or 1, a tag in range).
+fn cdecode(g: hchk::Prog&, t: i64, bs: const u8[:], at: i64, cs: Cell[>..]&) -> bool {
+    let st0 = hchk::settle(g, t);
+    let u = g.types[st0];
+    let w = hchk::csize(g, t);
+    if at + w > bs.len { return false; }
+    match u.k {
+        Bool => { if bs[at] > 1 { return false; } cs.push(scalar(st0, bs[at] as u64)); return true; },
+        Int => {
+            var b: u64 = 0;
+            for k in 0..w { b = b | ((bs[at + k] as u64) << (8 * k)); }
+            cs.push(scalar(st0, hval::norm(code(g, st0), b)));
+            return true;
+        },
+        Float => {
+            var b: u64 = 0;
+            for k in 0..w { b = b | ((bs[at + k] as u64) << (8 * k)); }
+            cs.push(scalar(st0, b));
+            return true;
+        },
+        Struct => {
+            let si = g.structs[u.a];
+            var off = 0;
+            let base = cs.len;
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                off += hchk::pad_bytes(g, u.a, i, off, f.ty);
+                while cs.len < base + f.offset { cs.push(scalar(-1, 0)); }
+                if !cdecode(g, f.ty, bs, at + off, cs) { return false; }
+                off += hchk::csize(g, f.ty);
+            }
+            while cs.len < base + hchk::size(g, st0) { cs.push(scalar(-1, 0)); }
+            return true;
+        },
+        Array => {
+            let ew = hchk::csize(g, u.a);
+            for i in 0..u.b { if !cdecode(g, u.a, bs, at + i * ew, cs) { return false; } }
+            return true;
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            let tw = if en.n > 256 { 2 } else { 1 };
+            var tag = bs[at] as i64;
+            if tw == 2 { tag = tag | ((bs[at + 1] as i64) << 8); }
+            if tag >= en.n { return false; }
+            let base = cs.len;
+            cs.push(scalar(st0, tag as u64));
+            let vi = g.vars[en.first + tag];
+            var off = at + tw;
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                while cs.len < base + 1 + f.offset { cs.push(scalar(-1, 0)); }
+                if !cdecode(g, f.ty, bs, off, cs) { return false; }
+                off += hchk::csize(g, f.ty);
+            }
+            while cs.len < base + hchk::size(g, st0) { cs.push(scalar(-1, 0)); }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
