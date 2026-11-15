@@ -47,8 +47,9 @@ impl<'a> TypeCheck<'a> {
             if tf < 0 {
                 self.error(r, format!("return from {from}: no enclosing call of {from} on this compile-time call path"));
             }
-        } else if self.frames.last().is_some_and(|f| f.isfunval) {
-            let named = self.named_spec(self.frames.last().and_then(|f| f.lexspec));
+        } else if self.frames[self.region_owner_frame()].isfunval {
+            let fv = self.region_owner_frame();
+            let named = self.named_spec(self.frames[fv].lexspec);
             if named.is_none() {
                 self.error(r, "return outside of a function");
             }
@@ -57,7 +58,7 @@ impl<'a> TypeCheck<'a> {
                 self.error(r, "cannot resolve the enclosing function of this value");
             }
         } else {
-            tf = self.frames.len() as isize - 1;
+            tf = self.region_owner_frame() as isize;
             if self.frames[tf as usize].sf.is_none() {
                 self.error(r, "return outside of a function");
             }

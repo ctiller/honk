@@ -290,6 +290,23 @@ impl<'a> TypeCheck<'a> {
         self.localfns_version.set(self.localfns_version.get() + 1);
     }
 
+    /// Whether `sf` is the synthetic function an unwinding `with` region
+    /// lowers to (effects §3.2).
+    pub fn is_region_fn(&self, sf: Option<FnId>) -> bool {
+        sf.is_some_and(|f| self.ast.functions[f].name.starts_with("__region_"))
+    }
+
+    /// The innermost frame outside every region function: the one a plain
+    /// `return` in a region belongs to, as the region is lowered only after
+    /// typechecking (effects §3.2).
+    pub fn region_owner_frame(&self) -> usize {
+        let mut fi = self.frames.len() - 1;
+        while fi > 0 && self.is_region_fn(self.frames[fi].sf) {
+            fi = usize::try_from(self.frames[fi].lexframe).unwrap_or(fi - 1);
+        }
+        fi
+    }
+
     pub fn frame_of_spec(&self, sp: Option<FnSpecId>) -> isize {
         let Some(spec) = sp else { return -1 };
         for i in (0..self.frames.len()).rev() {
