@@ -132,6 +132,41 @@ impl<'a> TypeCheck<'a> {
         Some((argnodes, argvals))
     }
 
+    /// A value, no storage, passed to a plain `T&` parameter of a call's one
+    /// candidate, its type otherwise the parameter's: a reference binds an
+    /// lvalue (language §3.8), reported at the argument.
+    fn unnamed_storage_arg(&mut self, cands: &[FnId], argnodes: &[NodeId], argvals: &[Val]) {
+        let [sf] = cands else { return };
+        for (i, (&a, v)) in argnodes.iter().zip(argvals).enumerate() {
+            let Some(pt) = self.ast.functions[*sf].params.get(i).and_then(|p| p.ty) else {
+                continue;
+            };
+            let TypeKind::Ref {
+                sub,
+                len_storage: None,
+                ..
+            } = self.ast.types[pt].kind
+            else {
+                continue;
+            };
+            let value = !(v.lvalue || v.storagebranches || v.isnull || v.emptyarr || v.hasslot)
+                && !matches!(self.ast.nodes[a].kind, NodeKind::Call { .. });
+            let Some(t) = v.ty.filter(|_| value) else {
+                continue;
+            };
+            if self.ast.types[pt].cq
+                || self.ast.types[sub].cq
+                || t == self.fntype
+                || is_ref_or_slice(&self.ast.types[t])
+                || self.has_generics(sub)
+                || !self.top_const_eq(t, sub)
+            {
+                continue;
+            }
+            self.error(a, "a mutable reference argument must name storage");
+        }
+    }
+
     /// The rest of resolve_call, once the arguments are discovered.
     fn finish_call(
         &mut self,
@@ -225,6 +260,7 @@ impl<'a> TypeCheck<'a> {
                         }
                     }
                 }
+                self.unnamed_storage_arg(cands, &argnodes, &argvals);
                 self.error(
                     c,
                     format!("no matching overload for call to {name}{failures}"),
