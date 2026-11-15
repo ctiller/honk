@@ -36,7 +36,10 @@ changing one or both.
 * `honki` defines the **platform capabilities** (effects §3.5) itself, in
   place of the standard library's defaults that call native code: writes go
   to the output trace, and what a run reads (standard input, arguments,
-  files, the clock) comes from its inputs and its tape.
+  files, the clock) comes from its inputs and its tape. With no handler
+  installed, both of `Clock`'s clocks start at 0, `Random::seed` is a tape
+  draw, the environment `Env` reads is one of the run's inputs, and a call
+  of `Process` is outside `honki`.
 * **Threads** (language §11.2) run in `honki` as workers interleaved with
   the main program, sharing its globals and queues. A thread runs until it
   pauses: at `qget` while its queue is empty, at `thread_wait` while the
