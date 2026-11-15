@@ -161,7 +161,7 @@ impl<'a> TypeCheck<'a> {
         for i in fi..=last {
             let mut cyclecall = self.ast.nodes[callnode].line;
             for j in (i + 1)..=last {
-                if self.frames[j].callline.line > 0 {
+                if self.frames[j].callline.line > 0 && !self.is_region_fn(self.frames[j].sf) {
                     cyclecall = self.frames[j].callline;
                     break;
                 }
@@ -204,7 +204,7 @@ impl<'a> TypeCheck<'a> {
                 self.vars.len()
             };
             let (start, cyclecall) = (self.frames[i].varbase, self.frames[i].cyclecall);
-            let fn_name = self.frame_fn_name(i);
+            let fn_name = self.frame_fn_name(self.outside_regions(i));
             for vi in start..end {
                 let v = self.vars[vi];
                 let ty = match self.ast.vardefs[v].ty {
@@ -567,7 +567,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn no_inferred_ref_result(&mut self, spec: FnSpecId, at: Line) {
         let sf = self.ast.fnspecs[spec].sf;
-        if self.ast.functions[sf].has_rets {
+        if self.ast.functions[sf].has_rets || self.is_region_fn(Some(sf)) {
             return;
         }
         let rets = self.ast.fnspecs[spec].rets.clone();

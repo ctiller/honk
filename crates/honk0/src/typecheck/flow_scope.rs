@@ -296,6 +296,17 @@ impl<'a> TypeCheck<'a> {
         sf.is_some_and(|f| self.ast.functions[f].name.starts_with("__region_"))
     }
 
+    /// Frame `i`, or the one a region function's frame `i` runs in: a
+    /// region's call is no call written, its locals are its function's,
+    /// and it takes its body's type, needing no result declared (effects
+    /// §3.2).
+    pub fn outside_regions(&self, mut i: usize) -> usize {
+        while i > 0 && self.is_region_fn(self.frames[i].sf) {
+            i -= 1;
+        }
+        i
+    }
+
     /// The innermost frame outside every region function: the one a plain
     /// `return` in a region belongs to, as the region is lowered only after
     /// typechecking (effects §3.2).
