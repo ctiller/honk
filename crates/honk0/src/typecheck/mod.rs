@@ -435,6 +435,7 @@ impl<'a> TypeCheck<'a> {
             castverdicts: Vec::new(),
             lastcallrets: Vec::new(),
             become_call: None,
+            become_ops: HashSet::new(),
             litchecks: Vec::new(),
             litrecord: true,
             contextualfloats: HashSet::new(),

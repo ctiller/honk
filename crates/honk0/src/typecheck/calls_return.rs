@@ -94,6 +94,7 @@ impl<'a> TypeCheck<'a> {
         let prev_become = self.become_call;
         if ns == crate::parser::capability::EXIT_BECOME && vals_nodes.len() == 1 {
             self.become_call = Some((vals_nodes[0], tspec));
+            self.become_ops.insert(vals_nodes[0]);
         }
         if vals_nodes.len() == 1 {
             let one = if rets_known && tspec_rets.len() == 1 {

@@ -634,6 +634,9 @@ pub struct TypeCheck<'a> {
     pub lastcallrets: Vec<Val>,
     /// The operand call of the `become` being checked, with the spec it ends.
     pub become_call: Option<(NodeId, FnSpecId)>,
+    /// Every `become`'s operand call checked so far: a call into the
+    /// caller's recursive cycle that releases its frame first (§7.8).
+    pub become_ops: HashSet<NodeId>,
     pub litchecks: Vec<LitCheck>,
     pub litrecord: bool,
     pub contextualfloats: HashSet<NodeId>,

@@ -188,6 +188,16 @@ impl<'a> TypeCheck<'a> {
             self.no_inferred_ref_result(f_spec, cyclecall);
         }
         for i in fi..=last {
+            // A `become` releases its frame's data-stack regions before
+            // the call, so it is exempt (§7.8, §7.12).
+            let out = if i < last {
+                self.frames[i + 1].call
+            } else {
+                Some(callnode)
+            };
+            if out.is_some_and(|c| self.become_ops.contains(&c)) {
+                continue;
+            }
             let end = if i < last {
                 self.frames[i + 1].varbase
             } else {
