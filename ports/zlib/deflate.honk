@@ -1,0 +1,188 @@
+// RFC 1951 DEFLATE compression (LZ77 sliding-window matcher + Huffman block encoding).
+
+namespace zlib;
+
+import std;
+import .huffman;
+import .trees;
+
+pub let NO_COMPRESSION: i64 = 0;
+pub let BEST_SPEED: i64 = 1;
+pub let BEST_COMPRESSION: i64 = 9;
+pub let DEFAULT_COMPRESSION: i64 = -1;
+
+let GOOD_LENGTH: i64[10] = [0, 4, 4, 4, 4, 8, 8, 8, 32, 32];
+let MAX_LAZY: i64[10]    = [0, 4, 5, 6, 4, 16, 16, 32, 128, 258];
+let NICE_LENGTH: i64[10] = [0, 8, 16, 32, 16, 32, 128, 128, 258, 258];
+let MAX_CHAIN: i64[10]   = [0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096];
+
+let WIN_SIZE: i64 = 32768;
+let MAX_MATCH: i64 = 258;
+let MIN_MATCH: i64 = 3;
+let MAX_BLOCK_TOKENS: i64 = 16384;
+let MAX_STORED_BYTES: i64 = 65535;
+
+fn hash3(src: const u8[:], pos: i64, hash_mask: i64) -> i64 {
+    let b0: u64 = src[pos];
+    let b1: u64 = src[pos + 1];
+    let b2: u64 = src[pos + 2];
+    let tri: u64 = b0 | (b1 << 8) | (b2 << 16);
+    let h: u64 = ((tri * 0x1e35a7bd) & 0xffffffff) >> 17;
+    return (h as i64) & hash_mask;
+}
+
+fn insert_hash(src: const u8[:], pos: i64, head: i32[>..]&, prev: i32[>..]&,
+               win_mask: i64, hash_mask: i64) -> i64 {
+    if pos + MIN_MATCH > src.len { return -1; }
+    let h = hash3(src, pos, hash_mask);
+    let old: i64 = head[h];
+    prev[pos & win_mask] = head[h];
+    head[h] = pos as i32;
+    return old;
+}
+
+fn longest_match(src: const u8[:], pos: i64, first_cand: i64, prev_len: i64,
+                 prev: const i32[:], win_size: i64, win_mask: i64,
+                 max_chain: i64, nice_len: i64) -> i64, i64 {
+    let limit = min(MAX_MATCH, src.len - pos);
+    if limit < MIN_MATCH || first_cand < 0 || prev_len >= limit { return 0, 0; }
+
+    var best_len = prev_len;
+    var best_dist = 0;
+    let min_pos = max(0, pos - win_size);
+    var cand = first_cand;
+    var chain = max_chain;
+    if prev_len >= GOOD_LENGTH[6] { chain >>= 2; }
+    if chain < 1 { chain = 1; }
+
+    while cand >= min_pos && chain > 0 {
+        chain--;
+        if src[cand + best_len] == src[pos + best_len] &&
+           src[cand] == src[pos] &&
+           src[cand + 1] == src[pos + 1] {
+            var m = 2;
+            while m < limit && src[cand + m] == src[pos + m] { m++; }
+            if m > best_len {
+                best_len = m;
+                best_dist = pos - cand;
+                if m >= nice_len || m >= limit { break; }
+            }
+        }
+        let next_cand: i64 = prev[cand & win_mask];
+        if next_cand >= cand { break; }
+        cand = next_cand;
+    }
+    if best_len < MIN_MATCH { return 0, 0; }
+    return best_len, best_dist;
+}
+
+fn record_literal(b: u8, tokens: LzToken[>..]&, lit_freq: i32[286]&) {
+    tokens.push(LzToken { lit_len: b, dist: 0 });
+    lit_freq[b]++;
+}
+
+fn record_match(len: i64, dist: i64, tokens: LzToken[>..]&,
+                lit_freq: i32[286]&, dist_freq: i32[30]&) {
+    tokens.push(LzToken { lit_len: len as u16, dist: dist as u16 });
+    let lsym, _leb, _lev = length_code(len);
+    let dsym, _deb, _dev = dist_code(dist);
+    lit_freq[lsym]++;
+    dist_freq[dsym]++;
+}
+
+// Appends an RFC 1951 DEFLATE stream compressing `src` at `level` (0..9, or -1 for default 6)
+// into `bw` and `out`, then byte-aligns the bitstream.
+fn deflate_stream(bw: BitWriter&, out: u8[>..]&, src: const u8[:], level: i64) {
+    let lvl = if level < 0 { 6 } else { clamp(level, 0, 9) };
+    if lvl == 0 {
+        if src.len == 0 {
+            emit_stored_block(bw, out, src, true);
+            flush_bits_align(bw, out);
+            return;
+        }
+        var p = 0;
+        while p < src.len {
+            let take = min(MAX_STORED_BYTES, src.len - p);
+            let is_last = p + take >= src.len;
+            emit_stored_block(bw, out, src[p..p + take], is_last);
+            p += take;
+        }
+        flush_bits_align(bw, out);
+        return;
+    }
+
+    let win_size = min(WIN_SIZE, next_pow2(max(16, src.len)));
+    let win_mask = win_size - 1;
+    let hash_size = min(32768, max(256, win_size));
+    let hash_mask = hash_size - 1;
+
+    var head: i32[>..] = [];
+    head.resize(hash_size, -1);
+    var prev: i32[>..] = [];
+    prev.resize(win_size, -1);
+    var tokens: LzToken[>..] = [];
+    var lit_freq: i32[286] = [0; 286];
+    var dist_freq: i32[30] = [0; 30];
+    lit_freq[256] = 1;
+
+    let max_chain = MAX_CHAIN[lvl];
+    let nice_len = NICE_LENGTH[lvl];
+    let max_lazy = MAX_LAZY[lvl];
+    let use_lazy = lvl >= 4;
+
+    var block_start = 0;
+    var pos = 0;
+
+    while pos < src.len {
+        if tokens.len >= MAX_BLOCK_TOKENS || (pos - block_start) + MAX_MATCH > MAX_STORED_BYTES {
+            flush_deflate_block(bw, out, src[block_start..pos], tokens, lit_freq, dist_freq, false);
+            tokens.clear();
+            lit_freq = [0; 286];
+            dist_freq = [0; 30];
+            lit_freq[256] = 1;
+            block_start = pos;
+        }
+
+        let cand = insert_hash(src, pos, head, prev, win_mask, hash_mask);
+        var mlen, mdist = longest_match(src, pos, cand, MIN_MATCH - 1, prev, win_size, win_mask, max_chain, nice_len);
+
+        if mlen >= MIN_MATCH && use_lazy && mlen < max_lazy && pos + 1 < src.len {
+            let next_cand = insert_hash(src, pos + 1, head, prev, win_mask, hash_mask);
+            let nlen, ndist = longest_match(src, pos + 1, next_cand, mlen, prev, win_size, win_mask, max_chain, nice_len);
+            if nlen > mlen {
+                record_literal(src[pos], tokens, lit_freq);
+                pos++;
+                mlen = nlen;
+                mdist = ndist;
+                record_match(mlen, mdist, tokens, lit_freq, dist_freq);
+                for k in 1..mlen {
+                    let _ = insert_hash(src, pos + k, head, prev, win_mask, hash_mask);
+                }
+                pos += mlen;
+                continue;
+            }
+            for k in 2..mlen {
+                let _ = insert_hash(src, pos + k, head, prev, win_mask, hash_mask);
+            }
+            record_match(mlen, mdist, tokens, lit_freq, dist_freq);
+            pos += mlen;
+        } else if mlen >= MIN_MATCH {
+            if !use_lazy && mlen > max_lazy {
+                // Fast levels (1..3): only insert the end of long matches into the hash table.
+                let _ = insert_hash(src, pos + mlen - 1, head, prev, win_mask, hash_mask);
+            } else {
+                for k in 1..mlen {
+                    let _ = insert_hash(src, pos + k, head, prev, win_mask, hash_mask);
+                }
+            }
+            record_match(mlen, mdist, tokens, lit_freq, dist_freq);
+            pos += mlen;
+        } else {
+            record_literal(src[pos], tokens, lit_freq);
+            pos++;
+        }
+    }
+
+    flush_deflate_block(bw, out, src[block_start..src.len], tokens, lit_freq, dist_freq, true);
+    flush_bits_align(bw, out);
+}
