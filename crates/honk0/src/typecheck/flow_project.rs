@@ -21,6 +21,7 @@ impl<'a> TypeCheck<'a> {
             vd.const_use,
         );
         let constwhat = std::mem::take(&mut vd.const_what);
+        let nonnegwhat = std::mem::take(&mut vd.nonneg_what);
         *vd = VarDef::new(String::new(), Line::default());
         vd.components = components;
         vd.captured = captured;
@@ -30,6 +31,7 @@ impl<'a> TypeCheck<'a> {
         vd.slot_ref = slotref;
         vd.const_use = constuse;
         vd.const_what = constwhat;
+        vd.nonneg_what = nonnegwhat;
         previous
     }
 

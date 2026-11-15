@@ -346,6 +346,8 @@ pub struct VarDef {
     pub narrowed: Option<TypeId>,
     pub captured: bool,
     pub nonneg_use: Option<NodeId>,
+    /// What that comparison relies on, as its error words it.
+    pub nonneg_what: String,
     pub mark_use: Option<NodeId>,
     /// The `resize` call that shrinks back to this recorded length.
     pub mark_call: Option<NodeId>,
