@@ -19,12 +19,14 @@ import .eval;
 import .call;
 import .array;
 import .defaults;
+import .platform;
 
 let TH_RUN: i64 = 0;     // runnable
 let TH_QGET: i64 = 1;    // waiting for a message of type th_wt
 let TH_WAIT: i64 = 2;    // waiting for worker th_wt to end
 let TH_OK: i64 = 3;      // ended normally
 let TH_FAIL: i64 = 4;    // a contained worker that aborted
+let TH_TIMED: i64 = 5;   // waiting for a message of type th_wt until clock_ns reaches th_dl
 
 // The next logged interaction of the running thread (its index in the
 // log), or -1: it is past its log, running live.
@@ -101,6 +103,7 @@ fn spawn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args:
     st.th_lh.push(-1);
     st.th_lt.push(-1);
     st.th_ran.push(false);
+    st.th_dl.push(0);
     st.sp = base;
     push(st, scalar(g.t_i64, id as u64));
     rp_log(st, 1);
@@ -159,6 +162,9 @@ fn wait(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: 
 fn runnable(st: St&, t: i64) -> bool {
     if st.th_st[t] == TH_QGET && qcount(st, st.th_wt[t]) > 0 { st.th_st[t] = TH_RUN; }
     if st.th_st[t] == TH_WAIT && (st.th_st[st.th_wt[t]] == TH_OK || st.th_st[st.th_wt[t]] == TH_FAIL) { st.th_st[t] = TH_RUN; }
+    if st.th_st[t] == TH_TIMED && qcount(st, st.th_wt[t]) > 0 { st.th_st[t] = TH_RUN; }
+    // (its time passed: it continues to find the queue still empty)
+    if st.th_st[t] == TH_TIMED && st.clk_m >= st.th_dl[t] { st.th_st[t] = TH_RUN; st.th_yield[t] = true; }
     return st.th_st[t] == TH_RUN;
 }
 
@@ -174,11 +180,16 @@ fn yields(st: St&) -> bool {
 }
 
 // sleep_ms(ms) unhandled: a pause (targets §5.5).
+// It advances both clocks by ms once, when it completes.
 fn sleep(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
     let o = eval(g, a, src, st, hast::at(a, args, 0));
     if o.k != OUT_NORMAL { return o; }
-    drop_n(st, 1);
-    return sleep_point(st, a.nodes[e].pos);
+    let ms = pop(st).b as! i64;
+    if rp_next(st) >= 0 { return normal(); }
+    if yields(st) { return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+    clocks_sleep(st, ms);
+    rp_log(st, 0);
+    return normal();
 }
 
 // The pause at a sleep_ms, at pos: once, and logged as passed.
@@ -244,7 +255,8 @@ fn qlimit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args
 // qget<T>(ms): the message and true, or T's default and false after a
 // pause that lets another thread continue.
 fn qtake(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List, wait: bool) -> Out {
-    if args.n > 0 { let o = eval(g, a, src, st, hast::at(a, args, 0)); if o.k != OUT_NORMAL { return o; } drop_n(st, 1); }
+    var ms: i64 = 0;
+    if args.n > 0 { let o = eval(g, a, src, st, hast::at(a, args, 0)); if o.k != OUT_NORMAL { return o; } ms = pop(st).b as! i64; }
     let t = qtype(g, e);
     let r = rp_next(st);
     if r >= 0 {
@@ -261,7 +273,17 @@ fn qtake(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args:
     let base = st.sp;
     if m < 0 {
         if wait { st.th_st[st.tid] = TH_QGET; st.th_wt[st.tid] = t; return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
-        if yields(st) { return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+        if args.n > 0 {
+            // A timed qget waits for a message until its time has passed on
+            // clock_ns (targets §5.5); one of no time does not wait.
+            if st.th_yield[st.tid] { st.th_yield[st.tid] = false; }
+            else if ms > 0 {
+                st.th_st[st.tid] = TH_TIMED;
+                st.th_wt[st.tid] = t;
+                st.th_dl[st.tid] = st.clk_m + (if ms > 9223372036854 { 9223372036854775807 - st.clk_m } else { ms * 1000000 });
+                return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos };
+            }
+        } else if yields(st) { return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
         let d = eval_default(g, a, src, st, t);
         if d.k != OUT_NORMAL { return d; }
         push(st, scalar(g.t_bool, 0));
@@ -297,13 +319,22 @@ fn run_threads(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64,
     st.th_lh.push(-1);
     st.th_lt.push(-1);
     st.th_ran.push(false);
+    st.th_dl.push(0);
     var from_t = 0;
     loop {
         // The first runnable thread after the one that paused, in turn,
         // so that each continues.
         var pick = -1;
         for k in 0..st.th_fn.len { let t = (from_t + k) % st.th_fn.len; if pick < 0 && runnable(st, t) { pick = t; } }
-        if pick < 0 { return stuck(); }
+        if pick < 0 {
+            // No thread can continue but one waiting for its time: the
+            // clocks reach the earliest such time (targets §5.5).
+            var due = -1;
+            for t in 0..st.th_fn.len { if st.th_st[t] == TH_TIMED && (due < 0 || st.th_dl[t] < st.th_dl[due]) { due = t; } }
+            if due < 0 { return stuck(); }
+            clocks_by(st, st.th_dl[due] - st.clk_m);
+            continue;
+        }
         st.tid = pick;
         st.lg_cur = st.th_lh[pick];
         st.seen_w = 0;
