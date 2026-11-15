@@ -10,4 +10,5 @@
 * [Lean kernel checker (`lean-kernel`)](crates/lean-kernel/src/lib.rs)
 * [Self-hosted compiler (`honkc`)](honkc/README.md)
 * [Standard and proof library (`stdlib`)](stdlib/README.md)
+* [Library ports (`ports`)](ports/README.md)
 * [Language acceptance cases (`tests`)](tests/README.md)

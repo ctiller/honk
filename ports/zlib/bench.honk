@@ -1,0 +1,202 @@
+// Benchmark suite for `ports/zlib`, comparing throughput (MB/s) and compression
+// ratio against the host's C `zlib` implementation (via Python's `zlib` module).
+
+import std;
+import os;
+import .zlib;
+
+let BENCH_SIZE: i64 = 1048576; // 1 MiB per workload
+
+let PY_BENCH = """
+    import sys, time, zlib
+
+    data = sys.stdin.buffer.read()
+    n = len(data)
+
+    def bench(fn, iters):
+        fn()
+        t0 = time.perf_counter_ns()
+        for _ in range(iters):
+            res = fn()
+        dt = max(1, time.perf_counter_ns() - t0)
+        mb_s = (n * iters * 1e9) / (dt * 1048576.0)
+        return mb_s, res
+
+    adler_mbs, _ = bench(lambda: zlib.adler32(data), 50)
+    crc_mbs, _ = bench(lambda: zlib.crc32(data), 50)
+    c1_mbs, c1 = bench(lambda: zlib.compress(data, 1), 10)
+    c6_mbs, c6 = bench(lambda: zlib.compress(data, 6), 5)
+    c9_mbs, c9 = bench(lambda: zlib.compress(data, 9), 3)
+    unc_mbs, _ = bench(lambda: zlib.decompress(c6), 20)
+
+    print(f"{adler_mbs:.1f} {crc_mbs:.1f} {c1_mbs:.1f} {len(c1)} {c6_mbs:.1f} {len(c6)} {c9_mbs:.1f} {len(c9)} {unc_mbs:.1f}")
+    """;
+
+fn find_python() -> const u8[:] {
+    for cmd in ["python3", "python"] {
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        var argv: const u8[:][>..] = [cmd, "-c", "import zlib; print(zlib.ZLIB_VERSION)"];
+        match Process::run(argv[..], "", out, err) {
+            Ok status => { if status.value == 0 && out.len > 0 { return cmd; } },
+            Err _ => {},
+        }
+    }
+    return "";
+}
+
+fn make_text_workload(out: u8[>..]&) {
+    var line = 0;
+    while out.len < BENCH_SIZE {
+        format(out, f"[{line}] GET /api/v1/projects/honk/ports/zlib?level=6&format=rfc1950 HTTP/1.1 200 OK (latency={(line * 17) & 255}ms)\n");
+        line++;
+    }
+    if out.len > BENCH_SIZE {
+        // Keep exact 1 MiB slice by copying into fresh buffer if needed, or stop at BENCH_SIZE.
+    }
+}
+
+fn make_repetitive_workload(out: u8[>..]&) {
+    let phrases: const u8[:][4] = [
+        "Honk is a systems programming language with static memory layout and effect handlers. ",
+        "RFC 1951 specifies the DEFLATE compressed data format using LZ77 and Huffman coding. ",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ];
+    var i = 0;
+    while out.len < BENCH_SIZE {
+        out.append(phrases[i & 3]);
+        i++;
+    }
+}
+
+fn make_binary_workload(out: u8[>..]&) {
+    var rng: u64 = 0x123456789abcdef0;
+    var i = 0;
+    while out.len < BENCH_SIZE {
+        if (i & 3) != 0 {
+            out.push(((i >> 2) & 0xff) as u8);
+            out.push(((i >> 10) & 0xff) as u8);
+            out.push(0);
+            out.push(1);
+        } else {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            out.push((rng & 0xff) as u8);
+            out.push(((rng >> 8) & 0x3f) as u8);
+            out.push(((rng >> 16) & 0x1f) as u8);
+            out.push(((rng >> 24) & 0x0f) as u8);
+        }
+        i++;
+    }
+}
+
+fn mbs(bytes: i64, iters: i64, dt_ns: i64) -> i64 {
+    let safe_dt = max(1, dt_ns);
+    return (bytes * iters * 1000000000) / (safe_dt * 1048576);
+}
+
+fn run_workload(name: const u8[:], raw_in: const u8[:], py: const u8[:]) {
+    let data = if raw_in.len > BENCH_SIZE { raw_in[..BENCH_SIZE] } else { raw_in };
+    let n = data.len;
+
+    // 1. Adler-32
+    let adler_iters = 50;
+    var adler_sink: u32 = 0;
+    let t_a0 = Clock::clock_ns();
+    for i in adler_iters { adler_sink ^= zlib::adler32(data); }
+    let adler_mbs = mbs(n, adler_iters, Clock::clock_ns() - t_a0);
+
+    // 2. CRC-32
+    let crc_iters = 50;
+    var crc_sink: u32 = 0;
+    let t_c0 = Clock::clock_ns();
+    for i in crc_iters { crc_sink ^= zlib::crc32(data); }
+    let crc_mbs = mbs(n, crc_iters, Clock::clock_ns() - t_c0);
+
+    // 3. Compress Level 1
+    let c1_iters = 10;
+    var c1_len = 0;
+    let t_1 = Clock::clock_ns();
+    for i in c1_iters {
+        var c1: u8[>..] = [];
+        zlib::compress(c1, data, 1);
+        c1_len = c1.len;
+    }
+    let c1_mbs = mbs(n, c1_iters, Clock::clock_ns() - t_1);
+
+    // 4. Compress Level 6
+    let c6_iters = 5;
+    var c6_saved: u8[>..] = [];
+    let t_6 = Clock::clock_ns();
+    for i in c6_iters {
+        var c6: u8[>..] = [];
+        zlib::compress(c6, data, 6);
+        if i == 0 { c6_saved.append(c6); }
+    }
+    let c6_mbs = mbs(n, c6_iters, Clock::clock_ns() - t_6);
+
+    // 5. Compress Level 9
+    let c9_iters = 3;
+    var c9_len = 0;
+    let t_9 = Clock::clock_ns();
+    for i in c9_iters {
+        var c9: u8[>..] = [];
+        zlib::compress(c9, data, 9);
+        c9_len = c9.len;
+    }
+    let c9_mbs = mbs(n, c9_iters, Clock::clock_ns() - t_9);
+
+    // 6. Uncompress (from Level 6 stream)
+    let unc_iters = 20;
+    let t_u = Clock::clock_ns();
+    for i in unc_iters {
+        var dec: u8[>..] = [];
+        let ok = zlib::uncompress(dec, c6_saved);
+        if !ok || dec.len != n { abort("benchmark uncompress failed"); }
+    }
+    let unc_mbs = mbs(n, unc_iters, Clock::clock_ns() - t_u);
+
+    if adler_sink == 0xffffffff && crc_sink == 0xffffffff { print(""); }
+
+    let pct1 = (c1_len * 1000) / n;
+    let pct6 = (c6_saved.len * 1000) / n;
+    let pct9 = (c9_len * 1000) / n;
+
+    print(f"=== Workload: {name} ({n} bytes) ===");
+    print(f"  Honk ports/zlib:  adler32={adler_mbs} MB/s  crc32={crc_mbs} MB/s  inflate={unc_mbs} MB/s");
+    print(f"                    L1={c1_mbs} MB/s ({c1_len} B, {pct1 / 10}.{pct1 % 10}%)  L6={c6_mbs} MB/s ({c6_saved.len} B, {pct6 / 10}.{pct6 % 10}%)  L9={c9_mbs} MB/s ({c9_len} B, {pct9 / 10}.{pct9 % 10}%)");
+
+    if py.len > 0 {
+        var py_out: u8[>..] = [];
+        var py_err: u8[>..] = [];
+        var argv: const u8[:][>..] = [py, "-c", PY_BENCH];
+        match Process::run(argv[..], data, py_out, py_err) {
+            Ok status => {
+                if status.value == 0 {
+                    var end = py_out.len;
+                    while end > 0 && (py_out[end - 1] == '\n' || py_out[end - 1] == '\r') { end--; }
+                    print(f"  C zlib (ref):     [adler32 crc32 L1_MB/s L1_B L6_MB/s L6_B L9_MB/s L9_B inflate_MB/s] = {py_out[..end]}");
+                }
+            },
+            Err _ => {},
+        }
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    let py = find_python();
+
+    var w_text: u8[>..] = [];
+    make_text_workload(w_text);
+    run_workload("structured-logs-1MB", w_text, py);
+
+    var w_rep: u8[>..] = [];
+    make_repetitive_workload(w_rep);
+    run_workload("repetitive-phrases-1MB", w_rep, py);
+
+    var w_bin: u8[>..] = [];
+    make_binary_workload(w_bin);
+    run_workload("mixed-binary-1MB", w_bin, py);
+}
