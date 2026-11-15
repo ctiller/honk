@@ -155,6 +155,7 @@ GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
     else if (err == GS_E_SLICE || err == GS_E_RESIZEDOWN || err == GS_E_RESIZENEG ||
              err == GS_E_POP || err == GS_E_POPN || err == GS_E_MOVEFROM)
         GS_FAIL_KIND(2, 0, 0, 0);
+    else if (err == GS_E_RELOFF || err == GS_E_RELNULL) GS_FAIL_KIND(6, 0, 0, 0);
     else if (err == GS_E_ASSERT) GS_FAIL_KIND(8, 0, 0, 0);
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }
