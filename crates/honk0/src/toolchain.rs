@@ -449,10 +449,7 @@ fn describe_toolchain(name: &str, cc: &str, env_overrides: HashMap<String, Strin
     let desc = format!("{name} {version}");
     let id = format!(
         "{name}-{version}-{}",
-        fnv1a_hex8(&format!(
-            "{cc}|{style}|/Ob0|/wd4717|{}",
-            CC_STRICT.join(" ")
-        ))
+        fnv1a_hex8(&format!("{cc}|{style}|/O2|/wd4717|{}", CC_STRICT.join(" ")))
     );
     Toolchain {
         name: name.to_string(),
@@ -529,9 +526,12 @@ pub fn compile_c_executable(
     cmd.envs(&tc.env_overrides);
     if tc.style == "msvc" {
         let large = std::fs::metadata(c_path).is_ok_and(|m| m.len() >= 4 * 1024 * 1024);
-        let opt = if large { "/Od" } else { "/O1" };
-        cmd.args(["/nologo", opt, "/Ob0", "/wd4717"])
-            .arg(format!("/Fe:{}", exe_path.display()))
+        if large {
+            cmd.args(["/nologo", "/Od", "/Ob0", "/wd4717"]);
+        } else {
+            cmd.args(["/nologo", "/O2", "/wd4717"]);
+        }
+        cmd.arg(format!("/Fe:{}", exe_path.display()))
             .arg(format!("/Fo:{}\\", build_dir.display()))
             .arg(c_path);
         if let Some(rt) = rt_obj {
