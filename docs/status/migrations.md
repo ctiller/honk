@@ -11,8 +11,11 @@ replacing namespaces and imports.
 
 * **Branch**: `migration-moves-and-modules` (local), at `63866e45`, with
   `main` merged through `d6ac2ace`.
-* **Specification**: done. The move and module rules are written into
-  `docs/design/` on the branch.
+* **Specification**: not acceptable as written. The branch's move and
+  module text carries recommendations the owner never answered (MO23–MO32
+  and others), and departs from his answers MO9a and MO19b. The move and
+  module rules are to be written afresh from his answers; the branch is
+  not to land as it is.
 * **Corpus and standard library**: migrated, the `zlib` port included;
   every `pub fn` that performs effects writes its row.
 * **Sources**: `honkc`'s and `honki`'s own sources are in the new language.

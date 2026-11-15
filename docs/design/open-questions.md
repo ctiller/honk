@@ -1,8 +1,8 @@
 # Open questions
 
-What the owner has decided but the specification does not yet say, and what
-is still undecided. A decision leaves this list when a reviewed change writes
-it into the specification.
+Questions the owner has not answered. Nothing here is decided, and none of
+it may be implemented or written into the specification until he answers.
 
-* [Decided, not yet in the specification](open-questions-open-1.md): six
-  answers, each with its ★ pick.
+* [Unanswered follow-ups](open-questions-open-1.md): six questions. An
+  earlier version of these files called them decided with their ★
+  recommendations; the owner never accepted those.
