@@ -159,7 +159,7 @@ impl<'a> CodeGen<'a> {
                 let src = self.gen_pure(an[1]);
                 let loc_args = self.loc_args(ln);
                 self.l(format!(
-                    "if ({count} != {src}.len) gs_abort(GS_E_MOVEFROM, {loc_args});"
+                    "if ({count} != {src}.len) gs_checkfail(2, 0, {src}.len, {count}, GS_E_MOVEFROM, {loc_args});"
                 ));
                 let elem = dst.elem.expect("dst elem missing");
                 let size = self.fixed_size(elem);
@@ -450,7 +450,6 @@ impl<'a> CodeGen<'a> {
                 let sv = self.gen_pure(an[1]);
                 let elem = v.elem.expect("v.elem missing");
                 let esz = self.fixed_size(elem);
-                let fail = self.fail_call("GS_E_ARRAYSLICE", an.get(2).copied(), ln);
                 let i = self.t();
                 self.l(format!("int64_t {i} = 0;"));
                 let pool_check = self.ast.nodes[c].call_info.as_ref().unwrap().pool_check;
@@ -467,6 +466,9 @@ impl<'a> CodeGen<'a> {
                         "uint64_t {off} = (uint64_t)((uintptr_t){sv}.data - (uintptr_t)({}));",
                         v.elems
                     ));
+                    let lo = format!("(int64_t)({off} / {esz})");
+                    let check = format!("2, {lo}, {lo} + {sv}.len, {}", v.len);
+                    let fail = self.fail_call(&check, "GS_E_ARRAYSLICE", an.get(2).copied(), ln);
                     self.l(format!(
                         "if ({off} % {esz} || {off} / {esz} >= (uint64_t)({}) || (uint64_t){sv}.len > (uint64_t)({}) - {off} / {esz}) {fail};\n{i} = (int64_t)({off} / {esz});",
                         v.len, v.len
@@ -489,7 +491,7 @@ impl<'a> CodeGen<'a> {
                     if !nobc {
                         let loc_args = self.loc_args(ln);
                         self.l(format!(
-                            "if ({} <= 0) gs_abort(GS_E_POP, {loc_args});",
+                            "if ({} <= 0) gs_checkfail(2, -1, 0, 0, GS_E_POP, {loc_args});",
                             v.len
                         ));
                     }
@@ -501,7 +503,9 @@ impl<'a> CodeGen<'a> {
                     self.l(format!("int64_t {nl} = {} - 1;", v.len));
                     if !nobc {
                         let loc_args = self.loc_args(ln);
-                        self.l(format!("if ({nl} < 0) gs_abort(GS_E_POP, {loc_args});"));
+                        self.l(format!(
+                            "if ({nl} < 0) gs_checkfail(2, -1, 0, 0, GS_E_POP, {loc_args});"
+                        ));
                     }
                     let lencast = self.len_cast(&rlv);
                     let eaddr = self.elem_addr(&v, &nl);
@@ -530,7 +534,7 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("int64_t {ol} = {};", v.len));
                 if nn != "0" {
                     self.l(format!(
-                        "if ((uint64_t)({nn}) > (uint64_t){ol}) gs_abort(GS_E_POPN, {loc_args});"
+                        "if ((uint64_t)({nn}) > (uint64_t){ol}) gs_checkfail(2, {ol} - (int64_t)({nn}), {ol}, {ol}, GS_E_POPN, {loc_args});"
                     ));
                 }
                 let lencast = self.len_cast(&rlv);
@@ -571,13 +575,15 @@ impl<'a> CodeGen<'a> {
                 let loc_args = self.loc_args(ln);
                 self.l(format!("int64_t {ol} = {};", v.len));
                 self.l(format!(
-                    "if ((int64_t)({nn}) < 0) gs_abort(GS_E_RESIZENEG, {loc_args});"
+                    "if ((int64_t)({nn}) < 0) gs_checkfail(2, {nn}, {ol}, {ol}, GS_E_RESIZENEG, {loc_args});"
                 ));
                 self.l(format!("if ({nn} < {ol}) {{"));
                 self.ind += 1;
                 if !fv.is_empty() {
                     // resize(n, v) only grows (§3.3).
-                    self.l(format!("gs_abort(GS_E_RESIZEDOWN, {loc_args});"));
+                    self.l(format!(
+                        "gs_checkfail(2, {ol}, {nn}, {ol}, GS_E_RESIZEDOWN, {loc_args});"
+                    ));
                 }
                 let lencast = self.len_cast(&rlv);
                 self.l(format!("{} = ({lencast}){nn};", v.lenlv));
@@ -592,12 +598,14 @@ impl<'a> CodeGen<'a> {
                 self.l(format!("}} else if ({nn} > {ol}) {{"));
                 self.ind += 1;
                 if fv.is_empty() {
-                    self.l(format!("gs_abort(GS_E_RESIZEFILL, {loc_args});"));
+                    self.l(format!(
+                        "gs_checkfail(2, {nn}, {ol}, {ol}, GS_E_RESIZEFILL, {loc_args});"
+                    ));
                 } else {
                     if ak == ArrayKind::Limited {
                         let cap = self.limited_cap(&rlv);
                         self.l(format!(
-                            "if ({nn} > {cap}) gs_abort(GS_E_CAPACITY, {loc_args});"
+                            "if ({nn} > {cap}) gs_checkfail(3, {nn}, {cap}, 0, GS_E_CAPACITY, {loc_args});"
                         ));
                     }
                     let mut cur = String::new();

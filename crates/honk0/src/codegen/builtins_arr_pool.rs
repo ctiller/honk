@@ -176,7 +176,7 @@ impl<'a> CodeGen<'a> {
         let r#ref = if ak == ArrayKind::Limited {
             let (nl, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(&lv));
             self.l(format!(
-                "int64_t {nl} = {};\nif ({nl} >= {cap}) gs_abort(GS_E_CAPACITY, {largs});",
+                "int64_t {nl} = {};\nif ({nl} >= {cap}) gs_checkfail(3, {nl} + 1, {cap}, 0, GS_E_CAPACITY, {largs});",
                 v.len
             ));
             let (e, ct, eaddr) = (self.t(), self.ct(elem, true), self.elem_addr(&v, &nl));
@@ -305,7 +305,7 @@ impl<'a> CodeGen<'a> {
             let count = self.lit_count(src);
             let (ol, at) = if ak == ArrayKind::Limited {
                 let (o, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(&lv));
-                self.l(format!("int64_t {o} = {};\nif ({o} + {count} > {cap}) gs_abort(GS_E_CAPACITY, {largs});", v.len));
+                self.l(format!("int64_t {o} = {};\nif ({o} + {count} > {cap}) gs_checkfail(3, {o} + {count}, {cap}, 0, GS_E_CAPACITY, {largs});", v.len));
                 let addr = self.elem_addr(&v, &o);
                 (o, addr)
             } else {
@@ -336,7 +336,7 @@ impl<'a> CodeGen<'a> {
                 Self::copy_fn(),
                 self.fixed_size(elem),
             );
-            self.l(format!("int64_t {ol} = {};\nif ({ol} + {nn} > {cap}) gs_abort(GS_E_CAPACITY, {largs});\n{copy_fn}({eaddr}, {}, (size_t)({nn} * {fsz}));", v.len, se.elems));
+            self.l(format!("int64_t {ol} = {};\nif ({ol} + {nn} > {cap}) gs_checkfail(3, {ol} + {nn}, {cap}, 0, GS_E_CAPACITY, {largs});\n{copy_fn}({eaddr}, {}, (size_t)({nn} * {fsz}));", v.len, se.elems));
             let lencast = self.len_cast(&lv);
             self.l(format!("{} = ({lencast})({ol} + {nn});", v.lenlv));
             return;
@@ -356,22 +356,27 @@ impl<'a> CodeGen<'a> {
     ) -> String {
         let (nv, x) = (self.t(), self.gen_x(n));
         self.l(format!("int64_t {nv} = (int64_t)({x});"));
-        let (esz, fail) = (self.fixed_size(elem), self.fail_call(error, msg, ln));
+        let esz = self.fixed_size(elem);
+        let check = format!("3, {nv}, (int64_t)(GS_STACK_RESERVE / {esz}), 0");
+        let fail = self.fail_call(&check, error, msg, ln);
         self.l(format!(
             "if ((uint64_t){nv} > GS_STACK_RESERVE / {esz}) {fail};"
         ));
         nv
     }
 
-    pub fn fail_call(&mut self, error: &str, msg: Option<NodeId>, ln: Line) -> String {
+    /// A failed check's call (effects §3.3): `check` is its Check member's
+    /// kind and operands, and the caller's message `msg`, if any, replaces
+    /// `error`'s in the default abort (language §9.3).
+    pub fn fail_call(&mut self, check: &str, error: &str, msg: Option<NodeId>, ln: Line) -> String {
         let largs = self.loc_args(ln);
         if let Some(m) = msg
             && let NodeKind::StrLit { val, .. } = &self.ast.nodes[m].kind
         {
             let (cstr, sz) = (Self::c_str(val), val.len());
-            return format!("gs_abort_msg((const uint8_t *){cstr}, {sz}, {largs})");
+            return format!("gs_checkfail_msg({check}, (const uint8_t *){cstr}, {sz}, {largs})");
         }
-        format!("gs_abort({error}, {largs})")
+        format!("gs_checkfail({check}, {error}, {largs})")
     }
 
     pub fn bulk_default_loop(&mut self, loop_node: NodeId) -> bool {

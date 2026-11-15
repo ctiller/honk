@@ -97,8 +97,10 @@ enum Commands {
     JitWorker { manifest: PathBuf, start_idx: usize },
 }
 
+/// A program's status as the platform reports it: the low 8 bits of its
+/// exit code, as a built binary's (tools §7.3).
 fn status(code: i32) -> ExitCode {
-    ExitCode::from(code.clamp(0, 255) as u8)
+    ExitCode::from(code as u8)
 }
 
 fn report(res: Result<(), String>) -> ExitCode {

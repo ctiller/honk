@@ -517,6 +517,7 @@ impl<'a> TypeCheck<'a> {
                     let rets = tc.ast.functions[sf].rets.clone();
                     let generics = tc.ast.functions[sf].generics.clone();
                     tc.signature_names(&params, &rets, &generics);
+                    tc.no_variant_format_hook(sf);
                 }
                 for st in 0..tc.ast.structs.len() {
                     let fields = tc.ast.structs[st].fields.clone();

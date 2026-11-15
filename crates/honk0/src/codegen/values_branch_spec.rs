@@ -209,7 +209,7 @@ impl<'a> CodeGen<'a> {
         let fsz = self.fixed_size(self.ast.types[et].sub().unwrap());
         let lct = Self::int_ct(self.len_store(et), true);
         let (vl, ve) = (v.len, v.elems);
-        self.l(format!("int64_t {nn} = {vl};\nif ({nn} > {asz}) gs_abort(GS_E_CAPACITY, {la});\n{cp}({dst}.e, {ve}, (size_t)({nn} * {fsz}));\n{dst}.len = ({lct}){nn};"));
+        self.l(format!("int64_t {nn} = {vl};\nif ({nn} > {asz}) gs_checkfail(3, {nn}, {asz}, 0, GS_E_CAPACITY, {la});\n{cp}({dst}.e, {ve}, (size_t)({nn} * {fsz}));\n{dst}.len = ({lct}){nn};"));
     }
 
     pub fn adapts_to_limited(&self, n: NodeId, want: TypeId) -> bool {

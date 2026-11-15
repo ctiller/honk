@@ -362,6 +362,25 @@ impl<'a> TypeCheck<'a> {
         seen.path.pop();
     }
 
+    /// A variant type has no format hook of its own: its values render
+    /// through its enum's, so declaring one is an error (§3.7).
+    pub fn no_variant_format_hook(&mut self, sf: FnId) {
+        let f = &self.ast.functions[sf];
+        if f.name != "format" || f.params.len() != 2 || !f.generics.is_empty() {
+            return;
+        }
+        let Some(pt) = f.params[1].ty else { return };
+        let line = f.params[1].line;
+        let mut t = self.subst(pt);
+        if let TypeKind::Ref { sub, .. } = self.ast.types[t].kind {
+            t = sub;
+        }
+        if matches!(self.ast.types[t].kind, TypeKind::Variant { .. }) {
+            let ts = self.type_str(t);
+            self.error_line(line, format!("a format overload cannot take a variant type: {ts} has no hook of its own, and its values render through their enum's (§3.7)"));
+        }
+    }
+
     pub fn user_format(
         &mut self,
         c: NodeId,

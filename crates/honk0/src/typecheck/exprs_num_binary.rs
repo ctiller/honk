@@ -81,6 +81,16 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// A named constant's zero divisor (`10 / Z`, `let Z = 0;`): unfolded, the
+    /// expression adapts as `10 / 0` does and fails Check::divide at run
+    /// time (language §3.1, §6.2).
+    fn named_zero_divisor(op: TType, rv: &Val) -> bool {
+        (op == TType::Div || op == TType::Mod)
+            && rv.ck == ConstKind::Int
+            && rv.ival == 0
+            && rv.constfrom.is_some()
+    }
+
     fn fold_bin_int(
         &mut self,
         b: NodeId,
@@ -107,7 +117,7 @@ impl<'a> TypeCheck<'a> {
                 v.flexint = true;
                 v.litlo = llo;
                 v.lithi = lhi;
-            } else if (lv.flexint || rv.flexint)
+            } else if (lv.flexint || rv.flexint || Self::named_zero_divisor(op, rv))
                 && let Some((rlo, rhi)) = Self::flex_consts(rv)
             {
                 v.flexint = true;
