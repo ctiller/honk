@@ -1,0 +1,346 @@
+// RFC 1951 Huffman tree construction and block emission (stored, fixed, dynamic).
+
+namespace zlib;
+
+import std;
+import .huffman;
+
+struct BitWriter {
+    bit_buf: u64 = 0,
+    bit_cnt: i64 = 0,
+}
+
+fn write_bits(bw: BitWriter&, out: u8[>..]&, val: u32, n: i64) {
+    if n <= 0 { return; }
+    bw.bit_buf |= (val as u64) << (bw.bit_cnt as u64);
+    bw.bit_cnt += n;
+    while bw.bit_cnt >= 8 {
+        out.push((bw.bit_buf & 0xff) as u8);
+        bw.bit_buf >>= 8;
+        bw.bit_cnt -= 8;
+    }
+}
+
+fn flush_bits_align(bw: BitWriter&, out: u8[>..]&) {
+    if bw.bit_cnt > 0 {
+        out.push((bw.bit_buf & 0xff) as u8);
+        bw.bit_buf = 0;
+        bw.bit_cnt = 0;
+    }
+}
+
+// Writes one stored block (`BTYPE = 00`) of at most 65535 bytes.
+fn emit_stored_block(bw: BitWriter&, out: u8[>..]&, slice: const u8[:], bfinal: bool) {
+    write_bits(bw, out, if bfinal { 1 } else { 0 }, 1);
+    write_bits(bw, out, 0, 2);
+    flush_bits_align(bw, out);
+    let len = slice.len as u16;
+    let nlen = ~len;
+    out.push((len & 0xff) as u8);
+    out.push((len >> 8) as u8);
+    out.push((nlen & 0xff) as u8);
+    out.push((nlen >> 8) as u8);
+    out.append(slice);
+}
+
+// An LZ77 token in a block buffer:
+// - `dist == 0`: literal byte `lit_len` (0..255).
+// - `dist > 0`: match of length `lit_len` (3..258) at distance `dist` (1..32768).
+struct LzToken {
+    lit_len: u16,
+    dist: u16,
+}
+
+// Builds canonical Huffman code lengths (`<= max_bits`) from symbol frequencies `freq`.
+fn build_code_lengths(freq: const i32[:], max_bits: i64, lengths: u8[>..]&) {
+    lengths.resize(freq.len, 0);
+    for i in lengths.len { lengths[i] = 0; }
+
+    var active_sym: i32[288] = [0; 288];
+    var active_freq: i64[288] = [0; 288];
+    var k = 0;
+    for s in freq.len {
+        if freq[s] > 0 {
+            active_sym[k] = s as i32;
+            active_freq[k] = freq[s];
+            k++;
+        }
+    }
+
+    if k == 0 {
+        lengths[0] = 1;
+        lengths[1] = 1;
+        return;
+    }
+    if k == 1 {
+        let s0: i64 = active_sym[0];
+        let s1: i64 = if s0 == 0 { 1 } else { 0 };
+        lengths[s0] = 1;
+        lengths[s1] = 1;
+        return;
+    }
+
+    // Insertion sort active symbols by (freq ascending, sym ascending).
+    for i in 1..k {
+        let sf = active_freq[i];
+        let ss = active_sym[i];
+        var j = i;
+        while j > 0 && (active_freq[j - 1] > sf ||
+                        (active_freq[j - 1] == sf && active_sym[j - 1] > ss)) {
+            active_freq[j] = active_freq[j - 1];
+            active_sym[j] = active_sym[j - 1];
+            j--;
+        }
+        active_freq[j] = sf;
+        active_sym[j] = ss;
+    }
+
+    // Two-queue Huffman construction over sorted leaves 0..k and internal nodes k..2*k-1.
+    var node_freq: i64[576] = [0; 576];
+    var parent: i32[576] = [0; 576];
+    for i in k { node_freq[i] = active_freq[i]; }
+
+    var leaf_pos = 0;
+    var int_pos = k;
+    var next_int = k;
+    for step in k - 1 {
+        var a = 0;
+        if leaf_pos < k && (int_pos >= next_int || node_freq[leaf_pos] <= node_freq[int_pos]) {
+            a = leaf_pos;
+            leaf_pos++;
+        } else {
+            a = int_pos;
+            int_pos++;
+        }
+        var b = 0;
+        if leaf_pos < k && (int_pos >= next_int || node_freq[leaf_pos] <= node_freq[int_pos]) {
+            b = leaf_pos;
+            leaf_pos++;
+        } else {
+            b = int_pos;
+            int_pos++;
+        }
+        node_freq[next_int] = node_freq[a] + node_freq[b];
+        parent[a] = next_int as i32;
+        parent[b] = next_int as i32;
+        next_int++;
+    }
+
+    // Compute depths top-down from root `next_int - 1`.
+    var depth: i32[576] = [0; 576];
+    var node = next_int - 2;
+    while node >= 0 {
+        let p: i64 = parent[node];
+        depth[node] = depth[p] + 1;
+        node--;
+    }
+
+    var bl_count: i32[16] = [0; 16];
+    for i in k {
+        var d: i64 = depth[i];
+        if d > max_bits { d = max_bits; }
+        bl_count[d]++;
+    }
+
+    // Enforce the Kraft inequality at `max_bits` when depths were clamped.
+    var weight: i64 = 0;
+    for b in 1..max_bits + 1 {
+        let shift = (max_bits - b) as u64;
+        weight += bl_count[b] * ((1 as i64) << shift);
+    }
+    let target: i64 = (1 as i64) << (max_bits as u64);
+    var excess = weight - target;
+    while excess > 0 {
+        var b = max_bits - 1;
+        while b > 0 && bl_count[b] == 0 { b--; }
+        bl_count[b]--;
+        bl_count[b + 1] += 2;
+        bl_count[max_bits]--;
+        excess--;
+    }
+
+    // Assign shortest bit lengths to highest-frequency symbols (breaking ties by smaller symbol ID).
+    var idx = k - 1;
+    for b in 1..max_bits + 1 {
+        for c in bl_count[b] {
+            let sym: i64 = active_sym[idx];
+            lengths[sym] = b as u8;
+            idx--;
+        }
+    }
+}
+
+struct RleToken {
+    sym: u8,
+    extra_bits: u8,
+    extra_val: u8,
+}
+
+fn rle_encode_lengths(combined: const u8[:], rle: RleToken[>..]&, cl_freq: i32[19]&) {
+    var i = 0;
+    let n = combined.len;
+    while i < n {
+        let cur = combined[i];
+        var run = 1;
+        while i + run < n && combined[i + run] == cur { run++; }
+        if cur == 0 {
+            var rem = run;
+            while rem >= 11 {
+                let take = min(rem, 138);
+                rle.push(RleToken { sym: 18, extra_bits: 7, extra_val: (take - 11) as u8 });
+                cl_freq[18]++;
+                rem -= take;
+            }
+            if rem >= 3 {
+                rle.push(RleToken { sym: 17, extra_bits: 3, extra_val: (rem - 3) as u8 });
+                cl_freq[17]++;
+                rem = 0;
+            }
+            while rem > 0 {
+                rle.push(RleToken { sym: 0, extra_bits: 0, extra_val: 0 });
+                cl_freq[0]++;
+                rem--;
+            }
+        } else {
+            rle.push(RleToken { sym: cur, extra_bits: 0, extra_val: 0 });
+            cl_freq[cur]++;
+            var rem = run - 1;
+            while rem >= 3 {
+                let take = min(rem, 6);
+                rle.push(RleToken { sym: 16, extra_bits: 2, extra_val: (take - 3) as u8 });
+                cl_freq[16]++;
+                rem -= take;
+            }
+            while rem > 0 {
+                rle.push(RleToken { sym: cur, extra_bits: 0, extra_val: 0 });
+                cl_freq[cur]++;
+                rem--;
+            }
+        }
+        i += run;
+    }
+}
+
+fn emit_tokens(bw: BitWriter&, out: u8[>..]&, tokens: const LzToken[:],
+               lit_codes: const u16[:], lit_lens: const u8[:],
+               dist_codes: const u16[:], dist_lens: const u8[:]) {
+    for tok in tokens {
+        if tok.dist == 0 {
+            let sym: i64 = tok.lit_len;
+            write_bits(bw, out, lit_codes[sym], lit_lens[sym]);
+        } else {
+            let lsym, leb, lev = length_code(tok.lit_len);
+            write_bits(bw, out, lit_codes[lsym], lit_lens[lsym]);
+            if leb > 0 { write_bits(bw, out, lev, leb); }
+            let dsym, deb, dev = dist_code(tok.dist);
+            write_bits(bw, out, dist_codes[dsym], dist_lens[dsym]);
+            if deb > 0 { write_bits(bw, out, dev, deb); }
+        }
+    }
+    write_bits(bw, out, lit_codes[256], lit_lens[256]);
+}
+
+fn tree_payload_bits(lit_freq: const i32[286]&, dist_freq: const i32[30]&,
+                     lit_lens: const u8[:], dist_lens: const u8[:]) -> i64 {
+    var bits: i64 = 0;
+    for s in 286 {
+        let f: i64 = lit_freq[s];
+        if f > 0 {
+            bits += f * lit_lens[s];
+            if s >= 257 && s < 286 {
+                bits += f * LENGTH_EXTRA[s - 257];
+            }
+        }
+    }
+    for d in 30 {
+        let f: i64 = dist_freq[d];
+        if f > 0 {
+            bits += f * (dist_lens[d] + DIST_EXTRA[d]);
+        }
+    }
+    return bits;
+}
+
+// Flushes one block of tokens (`raw_slice` is the uncompressed byte range of the block),
+// choosing whichever of stored, fixed Huffman, or dynamic Huffman is smallest in bits.
+fn flush_deflate_block(bw: BitWriter&, out: u8[>..]&, raw_slice: const u8[:],
+                       tokens: const LzToken[:], lit_freq: const i32[286]&,
+                       dist_freq: const i32[30]&, bfinal: bool) {
+    var dyn_lit_lens: u8[>..] = [];
+    var dyn_dist_lens: u8[>..] = [];
+    build_code_lengths(lit_freq[..], MAX_BITS, dyn_lit_lens);
+    build_code_lengths(dist_freq[..], MAX_BITS, dyn_dist_lens);
+
+    var hlit = 286;
+    while hlit > 257 && dyn_lit_lens[hlit - 1] == 0 { hlit--; }
+    var hdist = 30;
+    while hdist > 1 && dyn_dist_lens[hdist - 1] == 0 { hdist--; }
+
+    var combined: u8[>..] = [];
+    combined.append(dyn_lit_lens[..hlit]);
+    combined.append(dyn_dist_lens[..hdist]);
+
+    var rle: RleToken[>..] = [];
+    var cl_freq: i32[19] = [0; 19];
+    rle_encode_lengths(combined, rle, cl_freq);
+
+    var cl_lens: u8[>..] = [];
+    build_code_lengths(cl_freq[..], 7, cl_lens);
+
+    var hclen = 19;
+    while hclen > 4 && cl_lens[CL_ORDER[hclen - 1]] == 0 { hclen--; }
+
+    var dyn_bits: i64 = 3 + 5 + 5 + 4 + hclen * 3;
+    for r in rle {
+        dyn_bits += cl_lens[r.sym] + r.extra_bits;
+    }
+    dyn_bits += tree_payload_bits(lit_freq, dist_freq, dyn_lit_lens, dyn_dist_lens);
+
+    let fixed_bits: i64 = 3 + tree_payload_bits(lit_freq, dist_freq, FIXED_LIT_LENS[..], FIXED_DIST_LENS[..]);
+
+    let pad_bits = (8 - ((bw.bit_cnt + 3) & 7)) & 7;
+    let stored_Cost: i64 = if raw_slice.len <= 65535 {
+        3 + pad_bits + 32 + raw_slice.len * 8
+    } else {
+        fixed_bits + dyn_bits + 1000000
+    };
+
+    if stored_Cost <= fixed_bits && stored_Cost <= dyn_bits {
+        emit_stored_block(bw, out, raw_slice, bfinal);
+    } else if fixed_bits <= dyn_bits {
+        var fixed_lit_codes: u16[>..] = [];
+        var fixed_dist_codes: u16[>..] = [];
+        canonical_codes(FIXED_LIT_LENS[..], fixed_lit_codes);
+        canonical_codes(FIXED_DIST_LENS[..], fixed_dist_codes);
+        write_bits(bw, out, if bfinal { 1 } else { 0 }, 1);
+        write_bits(bw, out, 1, 2);
+        emit_tokens(bw, out, tokens, fixed_lit_codes, FIXED_LIT_LENS[..],
+                    fixed_dist_codes, FIXED_DIST_LENS[..]);
+    } else {
+        var dyn_lit_codes: u16[>..] = [];
+        var dyn_dist_codes: u16[>..] = [];
+        var cl_codes: u16[>..] = [];
+        canonical_codes(dyn_lit_lens, dyn_lit_codes);
+        canonical_codes(dyn_dist_lens, dyn_dist_codes);
+        canonical_codes(cl_lens, cl_codes);
+
+        write_bits(bw, out, if bfinal { 1 } else { 0 }, 1);
+        write_bits(bw, out, 2, 2);
+        write_bits(bw, out, (hlit - 257) as u32, 5);
+        write_bits(bw, out, (hdist - 1) as u32, 5);
+        write_bits(bw, out, (hclen - 4) as u32, 4);
+        for i in hclen {
+            let csym: i64 = CL_ORDER[i];
+            write_bits(bw, out, cl_lens[csym], 3);
+        }
+        for r in rle {
+            let rsym: i64 = r.sym;
+            write_bits(bw, out, cl_codes[rsym], cl_lens[rsym]);
+            if r.extra_bits > 0 {
+                write_bits(bw, out, r.extra_val, r.extra_bits);
+            }
+        }
+        emit_tokens(bw, out, tokens, dyn_lit_codes, dyn_lit_lens,
+                    dyn_dist_codes, dyn_dist_lens);
+    }
+}

@@ -1,0 +1,328 @@
+// Differential fuzzer for `ports/zlib` against the host's C `zlib` (via Python's `zlib` module).
+//
+// Verifies in both directions across edge cases and 200+ randomized fuzz inputs:
+// 1. Checksums: `zlib::adler32` and `zlib::crc32` vs C `zlib.adler32` and `zlib.crc32`.
+// 2. Honk -> C `zlib`: C `zlib.decompress` on Honk's `deflate_raw`, `compress`, and `gzip` outputs.
+// 3. C `zlib` -> Honk: Honk's `inflate_raw`, `uncompress`, and `gunzip` on C `zlib`'s outputs
+//    across compression levels 0..9.
+// 4. Corruption fuzzing: mutated and truncated streams are rejected cleanly without modifying `out`.
+
+import std;
+import os;
+import binary;
+import .zlib;
+
+let PY_ORACLE = """
+    import sys, struct, zlib
+
+    data = sys.stdin.buffer.read()
+    pos = 0
+    out = bytearray()
+    cases = 0
+
+    while pos < len(data):
+        lvl = data[pos]
+        if lvl == 255:
+            lvl = -1
+        pos += 1
+        plen, rlen, zlen, glen, h_adler, h_crc = struct.unpack_from('<IIIIII', data, pos)
+        pos += 24
+        payload = data[pos:pos+plen]; pos += plen
+        h_raw = data[pos:pos+rlen]; pos += rlen
+        h_zlib = data[pos:pos+zlen]; pos += zlen
+        h_gzip = data[pos:pos+glen]; pos += glen
+
+        c_adler = zlib.adler32(payload) & 0xffffffff
+        c_crc = zlib.crc32(payload) & 0xffffffff
+        if c_adler != h_adler:
+            sys.stderr.write(f'case {cases}: adler32 mismatch: C={c_adler:#x} Honk={h_adler:#x}\n')
+            sys.exit(1)
+        if c_crc != h_crc:
+            sys.stderr.write(f'case {cases}: crc32 mismatch: C={c_crc:#x} Honk={h_crc:#x}\n')
+            sys.exit(1)
+
+        if zlib.decompress(h_raw, -15) != payload:
+            sys.stderr.write(f'case {cases}: C inflate_raw(honk) != payload\n')
+            sys.exit(1)
+        if zlib.decompress(h_zlib, 15) != payload:
+            sys.stderr.write(f'case {cases}: C uncompress(honk) != payload\n')
+            sys.exit(1)
+        if zlib.decompress(h_gzip, 31) != payload:
+            sys.stderr.write(f'case {cases}: C gunzip(honk) != payload\n')
+            sys.exit(1)
+
+        co_raw = zlib.compressobj(lvl, zlib.DEFLATED, -15)
+        c_raw = co_raw.compress(payload) + co_raw.flush()
+        co_z = zlib.compressobj(lvl, zlib.DEFLATED, 15)
+        c_zlib = co_z.compress(payload) + co_z.flush()
+        co_g = zlib.compressobj(lvl, zlib.DEFLATED, 31)
+        c_gzip = co_g.compress(payload) + co_g.flush()
+
+        out += struct.pack('<III', len(c_raw), len(c_zlib), len(c_gzip))
+        out += c_raw + c_zlib + c_gzip
+        cases += 1
+
+    sys.stdout.buffer.write(out)
+    """;
+
+fn find_python() -> const u8[:] {
+    for cmd in ["python3", "python"] {
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        var argv: const u8[:][>..] = [cmd, "-c", "import zlib; print(zlib.ZLIB_VERSION)"];
+        match Process::run(argv[..], "", out, err) {
+            Ok status => { if status.value == 0 && out.len > 0 { return cmd; } },
+            Err _ => {},
+        }
+    }
+    return "";
+}
+
+fn next_rand(state: u64&) -> u64 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+}
+
+fn must(cond: bool, msg: const u8[:]) {
+    if !cond { abort(msg); }
+}
+
+// Appends a test case to the batch buffer and keeps its payload in `payloads`
+// (framed by length) so we can verify C->Honk decompression on the response.
+fn add_case(batch: u8[>..]&, payloads: u8[>..]&, payload: const u8[:], level: i64) {
+    var h_raw: u8[>..] = [];
+    var h_zlib: u8[>..] = [];
+    var h_gzip: u8[>..] = [];
+    zlib::deflate_raw(h_raw, payload, level);
+    zlib::compress(h_zlib, payload, level);
+    zlib::gzip(h_gzip, payload, level);
+
+    // Also verify Honk self-roundtrip immediately.
+    var check: u8[>..] = [];
+    must(zlib::inflate_raw(check, h_raw) && check == payload, "Honk self-roundtrip failed");
+
+    let lvl_byte: u8 = if level < 0 { 255 } else { level as u8 };
+    batch.push(lvl_byte);
+    binary::write_u32le(batch, payload.len as u32);
+    binary::write_u32le(batch, h_raw.len as u32);
+    binary::write_u32le(batch, h_zlib.len as u32);
+    binary::write_u32le(batch, h_gzip.len as u32);
+    binary::write_u32le(batch, zlib::adler32(payload));
+    binary::write_u32le(batch, zlib::crc32(payload));
+    batch.append(payload);
+    batch.append(h_raw);
+    batch.append(h_zlib);
+    batch.append(h_gzip);
+
+    binary::write_u32le(payloads, payload.len as u32);
+    payloads.append(payload);
+}
+
+fn build_edge_cases(batch: u8[>..]&, payloads: u8[>..]&, count: i64&) {
+    // 1. Empty, single byte, and boundary sizes around 5552 (Adler NMAX), 32768 (window), 65535 (stored block).
+    for sz in [0, 1, 2, 3, 4, 15, 255, 256, 257, 258, 259, 5552, 5553, 32768, 65535, 65536, 65537] {
+        var buf: u8[>..] = [];
+        for i in sz {
+            buf.push(((i * 37 + (i >> 4)) & 0x3f) as u8);
+        }
+        let lvl = (sz % 9) + 1;
+        add_case(batch, payloads, buf, lvl);
+        count++;
+    }
+
+    // 2. Single-symbol block (all 'Z's) across levels 0, 1, 6, 9.
+    var onesym: u8[>..] = [];
+    onesym.resize(4000, 'Z');
+    for lvl in [0, 1, 6, 9] {
+        add_case(batch, payloads, onesym, lvl);
+        count++;
+    }
+
+    // 3. Fibonacci symbol frequencies (forces raw Huffman tree depth > 15 bits, testing Kraft length-limiting).
+    var fib_data: u8[>..] = [];
+    var f0 = 1;
+    var f1 = 1;
+    for sym in 18 {
+        for r in f0 {
+            fib_data.push(sym as u8);
+            // Interleave a unique separator sequence so LZ77 does not collapse the runs.
+            fib_data.push((200 + (r & 31)) as u8);
+        }
+        let next = f0 + f1;
+        f0 = f1;
+        f1 = next;
+    }
+    add_case(batch, payloads, fib_data, 6);
+    count++;
+
+    // 4. Exact 32768-byte maximum distance match of length 258.
+    var max_dist: u8[>..] = [];
+    for i in 258 { max_dist.push((i & 0xff) as u8); }
+    for i in 32768 - 258 { max_dist.push((0x80 ^ ((i * 17) & 0x7f)) as u8); }
+    for i in 258 { max_dist.push((i & 0xff) as u8); }
+    add_case(batch, payloads, max_dist, 9);
+    count++;
+}
+
+fn build_random_cases(batch: u8[>..]&, payloads: u8[>..]&, count: i64&) {
+    var rng: u64 = 0x853c49e6748fea9b;
+    let masks: u8[8] = [0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+
+    for case_idx in 200 {
+        let len = (next_rand(rng) % 8192) as i64;
+        let mask = masks[(next_rand(rng) & 7) as i64];
+        let lvl = ((next_rand(rng) % 10) as i64);
+        var buf: u8[>..] = [];
+        var i = 0;
+        while i < len {
+            let r = next_rand(rng);
+            if (r & 3) == 0 && buf.len >= 4 {
+                // Inject a repeated substring from earlier in buf.
+                let dist = ((next_rand(rng) % (min(buf.len, 32768) as u64)) as i64) + 1;
+                let mlen = min(((next_rand(rng) % 64) as i64) + 3, len - i);
+                let start = buf.len - dist;
+                for k in mlen {
+                    let b = buf[start + k];
+                    buf.push(b);
+                }
+                i += mlen;
+            } else {
+                buf.push(((r >> 8) as! u8) & mask);
+                i++;
+            }
+        }
+        add_case(batch, payloads, buf, lvl);
+        count++;
+    }
+}
+
+fn fuzz_corruptions(sample_payload: const u8[:]) {
+    var z: u8[>..] = [];
+    var g: u8[>..] = [];
+    var r: u8[>..] = [];
+    zlib::compress(z, sample_payload, 6);
+    zlib::gzip(g, sample_payload, 6);
+    zlib::deflate_raw(r, sample_payload, 6);
+
+    var out: u8[>..] = ['S', 'A', 'F', 'E'];
+
+    // Every prefix truncation of zlib and gzip must fail and preserve `out`.
+    for cut in z.len {
+        must(!zlib::uncompress(out, z[..cut]), "truncated zlib accepted");
+        must(out == "SAFE", "truncated zlib modified out");
+    }
+    for cut in g.len {
+        must(!zlib::gunzip(out, g[..cut]), "truncated gzip accepted");
+        must(out == "SAFE", "truncated gzip modified out");
+    }
+
+    // Flipping each byte in zlib and gzip must either fail (preserving `out`) or,
+    // if an unused padding bit in a stored block was flipped, still match checksums.
+    var rng: u64 = 0xdeadbeefcafebabe;
+    for trial in 300 {
+        var bad_z: u8[>..] = [];
+        bad_z.append(z);
+        let pos = (next_rand(rng) % (bad_z.len as u64)) as i64;
+        let bit: u8 = (1 as u8) << ((next_rand(rng) & 7) as u8);
+        bad_z[pos] ^= bit;
+        var test_out: u8[>..] = ['S', 'A', 'F', 'E'];
+        if zlib::uncompress(test_out, bad_z) {
+            must(test_out[4..] == sample_payload, "corrupt zlib yielded wrong payload");
+        } else {
+            must(test_out == "SAFE", "corrupt zlib modified out");
+        }
+
+        var bad_g: u8[>..] = [];
+        bad_g.append(g);
+        let gpos = (next_rand(rng) % (bad_g.len as u64)) as i64;
+        bad_g[gpos] ^= bit;
+        var gtest_out: u8[>..] = ['S', 'A', 'F', 'E'];
+        if zlib::gunzip(gtest_out, bad_g) {
+            must(gtest_out[4..] == sample_payload, "corrupt gzip yielded wrong payload");
+        } else {
+            must(gtest_out == "SAFE", "corrupt gzip modified out");
+        }
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    let py = find_python();
+    if py.len == 0 {
+        print("python with zlib not found on PATH");
+        exit(1);
+    }
+
+    var batch: u8[>..] = [];
+    var payloads: u8[>..] = [];
+    var count = 0;
+
+    build_edge_cases(batch, payloads, count);
+    build_random_cases(batch, payloads, count);
+
+    var py_out: u8[>..] = [];
+    var py_err: u8[>..] = [];
+    var argv: const u8[:][>..] = [py, "-c", PY_ORACLE];
+    match Process::run(argv[..], batch, py_out, py_err) {
+        Ok status => {
+            if status.value != 0 {
+                print(f"C zlib oracle failed (status {status.value}):\n{py_err}");
+                exit(1);
+            }
+        },
+        Err _ => {
+            print("failed to spawn python oracle");
+            exit(1);
+        },
+    }
+
+    // Verify Honk decompression of every C-compressed stream returned by Python.
+    var p_pos = 0;
+    var c_pos = 0;
+    for idx in count {
+        let plen = binary::u32le(payloads, p_pos) as i64;
+        p_pos += 4;
+        let expected = payloads[p_pos..p_pos + plen];
+        p_pos += plen;
+
+        let rlen = binary::u32le(py_out, c_pos) as i64;
+        let zlen = binary::u32le(py_out, c_pos + 4) as i64;
+        let glen = binary::u32le(py_out, c_pos + 8) as i64;
+        c_pos += 12;
+
+        let c_raw = py_out[c_pos..c_pos + rlen];
+        c_pos += rlen;
+        let c_zlib = py_out[c_pos..c_pos + zlen];
+        c_pos += zlen;
+        let c_gzip = py_out[c_pos..c_pos + glen];
+        c_pos += glen;
+
+        var dec_raw: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !zlib::inflate_raw(dec_raw, c_raw, err) || dec_raw != expected {
+            print(f"case {idx}: Honk inflate_raw(C) failed: {err}");
+            exit(1);
+        }
+
+        var dec_zlib: u8[>..] = [];
+        if !zlib::uncompress(dec_zlib, c_zlib, err) || dec_zlib != expected {
+            print(f"case {idx}: Honk uncompress(C) failed: {err}");
+            exit(1);
+        }
+
+        var dec_gzip: u8[>..] = [];
+        if !zlib::gunzip(dec_gzip, c_gzip, err) || dec_gzip != expected {
+            print(f"case {idx}: Honk gunzip(C) failed: {err}");
+            exit(1);
+        }
+    }
+    must(p_pos == payloads.len, "payloads not fully consumed");
+    must(c_pos == py_out.len, "py_out not fully consumed");
+
+    var sample: u8[>..] = [];
+    for i in 250 { format(sample, f"corruption-fuzz-test-{i}-abcdef0123456789;"); }
+    fuzz_corruptions(sample);
+
+    print(f"differential fuzzer passed: {count} bidirectional cases + 300 corruption trials verified against C zlib");
+}

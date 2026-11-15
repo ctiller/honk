@@ -1,0 +1,325 @@
+// RFC 1951 §3.2 DEFLATE decompression (inflate).
+
+namespace zlib;
+
+import std;
+import .huffman;
+
+struct BitReader {
+    src: const u8[:],
+    pos: i64 = 0,
+    bit_buf: u64 = 0,
+    bit_cnt: i64 = 0,
+}
+
+fn make_bit_reader(src: const u8[:], pos: i64) -> BitReader {
+    return BitReader { src: src, pos: pos, bit_buf: 0, bit_cnt: 0 };
+}
+
+fn fill_bits(br: BitReader&, need: i64) {
+    while br.bit_cnt < need && br.pos < br.src.len {
+        let b: u64 = br.src[br.pos];
+        br.bit_buf |= b << (br.bit_cnt as u64);
+        br.bit_cnt += 8;
+        br.pos++;
+    }
+}
+
+fn read_bits(br: BitReader&, n: i64) -> u32, bool {
+    if n == 0 { return 0, true; }
+    fill_bits(br, n);
+    if br.bit_cnt < n { return 0, false; }
+    let mask: u64 = ((1 as u64) << (n as u64)) - 1;
+    let v = (br.bit_buf & mask) as u32;
+    br.bit_buf >>= n as u64;
+    br.bit_cnt -= n;
+    return v, true;
+}
+
+// Drops remaining bits in the current byte and rewinds any prefetched whole
+// bytes back into `br.pos`.
+fn align_byte(br: BitReader&) {
+    let rem = br.bit_cnt & 7;
+    br.bit_buf >>= rem as u64;
+    br.bit_cnt -= rem;
+    br.pos -= br.bit_cnt >> 3;
+    br.bit_buf = 0;
+    br.bit_cnt = 0;
+}
+
+fn decode_sym(br: BitReader&, tab: HuffTable&) -> i32, bool {
+    fill_bits(br, MAX_BITS);
+    let fast_idx = (br.bit_buf & 511) as i64;
+    let entry = tab.fast[fast_idx];
+    if entry != 0 {
+        let len = (entry >> 16) as i64;
+        if len <= br.bit_cnt {
+            br.bit_buf >>= len as u64;
+            br.bit_cnt -= len;
+            return (entry & 0xffff) as i32, true;
+        }
+    }
+    var code: i32 = 0;
+    for len in 1..tab.max_len + 1 {
+        if len > br.bit_cnt { return 0, false; }
+        let bit = ((br.bit_buf >> ((len - 1) as u64)) & 1) as i32;
+        code = (code << 1) | bit;
+        let count = tab.count[len];
+        let first = tab.first_code[len];
+        if code >= first && code - first < count {
+            br.bit_buf >>= len as u64;
+            br.bit_cnt -= len;
+            let sym: i32 = tab.syms[tab.first_sym[len] + (code - first)];
+            return sym, true;
+        }
+    }
+    return 0, false;
+}
+
+fn inflate_Stored(br: BitReader&, out: u8[>..]&, err: u8[>..]&) -> bool {
+    align_byte(br);
+    if br.pos + 4 > br.src.len {
+        err.append("zlib: truncated stored block header");
+        return false;
+    }
+    let b0: u32 = br.src[br.pos];
+    let b1: u32 = br.src[br.pos + 1];
+    let b2: u32 = br.src[br.pos + 2];
+    let b3: u32 = br.src[br.pos + 3];
+    let len: u32 = b0 | (b1 << 8);
+    let nlen: u32 = b2 | (b3 << 8);
+    br.pos += 4;
+    if (len ^ nlen) != 0xffff {
+        err.append("zlib: stored block length complement mismatch");
+        return false;
+    }
+    let count = len as i64;
+    if br.pos + count > br.src.len {
+        err.append("zlib: truncated stored block payload");
+        return false;
+    }
+    out.append(br.src[br.pos..br.pos + count]);
+    br.pos += count;
+    return true;
+}
+
+fn build_dynamic_tables(br: BitReader&, lit_tab: HuffTable&, dist_tab: HuffTable&, err: u8[>..]&) -> bool {
+    let hlit_raw, ok1 = read_bits(br, 5);
+    let hdist_raw, ok2 = read_bits(br, 5);
+    let hclen_raw, ok3 = read_bits(br, 4);
+    if !ok1 || !ok2 || !ok3 {
+        err.append("zlib: truncated dynamic block header");
+        return false;
+    }
+    let hlit = (hlit_raw as i64) + 257;
+    let hdist = (hdist_raw as i64) + 1;
+    let hclen = (hclen_raw as i64) + 4;
+    if hlit > 286 || hdist > 30 {
+        err.append("zlib: dynamic tree symbol count out of range");
+        return false;
+    }
+
+    var cl_lens: u8[19] = [0; 19];
+    for i in hclen {
+        let v, ok = read_bits(br, 3);
+        if !ok {
+            err.append("zlib: truncated code-length tree");
+            return false;
+        }
+        cl_lens[CL_ORDER[i]] = v as u8;
+    }
+    var cl_tab = HuffTable {};
+    if !build_huff_table(cl_lens[..], false, cl_tab) {
+        err.append("zlib: invalid code-length Huffman tree");
+        return false;
+    }
+
+    let total = hlit + hdist;
+    var lengths: u8[318] = [0; 318];
+    var idx = 0;
+    while idx < total {
+        let sym, ok = decode_sym(br, cl_tab);
+        if !ok {
+            err.append("zlib: invalid symbol in code-length stream");
+            return false;
+        }
+        if sym < 16 {
+            lengths[idx] = sym as u8;
+            idx++;
+        } else if sym == 16 {
+            if idx == 0 {
+                err.append("zlib: repeat code 16 with no previous length");
+                return false;
+            }
+            let extra, eok = read_bits(br, 2);
+            if !eok {
+                err.append("zlib: truncated repeat code 16");
+                return false;
+            }
+            let rep = 3 + (extra as i64);
+            if idx + rep > total {
+                err.append("zlib: code-length repeat overflows tree size");
+                return false;
+            }
+            let prev = lengths[idx - 1];
+            for k in rep {
+                lengths[idx] = prev;
+                idx++;
+            }
+        } else if sym == 17 {
+            let extra, eok = read_bits(br, 3);
+            if !eok {
+                err.append("zlib: truncated repeat code 17");
+                return false;
+            }
+            let rep = 3 + (extra as i64);
+            if idx + rep > total {
+                err.append("zlib: zero repeat 17 overflows tree size");
+                return false;
+            }
+            for k in rep {
+                lengths[idx] = 0;
+                idx++;
+            }
+        } else {
+            let extra, eok = read_bits(br, 7);
+            if !eok {
+                err.append("zlib: truncated repeat code 18");
+                return false;
+            }
+            let rep = 11 + (extra as i64);
+            if idx + rep > total {
+                err.append("zlib: zero repeat 18 overflows tree size");
+                return false;
+            }
+            for k in rep {
+                lengths[idx] = 0;
+                idx++;
+            }
+        }
+    }
+
+    if lengths[256] == 0 {
+        err.append("zlib: dynamic literal/length tree missing end-of-block symbol");
+        return false;
+    }
+    if !build_huff_table(lengths[..hlit], false, lit_tab) {
+        err.append("zlib: invalid dynamic literal/length Huffman tree");
+        return false;
+    }
+    if !build_huff_table(lengths[hlit..total], true, dist_tab) {
+        err.append("zlib: invalid dynamic distance Huffman tree");
+        return false;
+    }
+    return true;
+}
+
+fn inflate_huff_block(br: BitReader&, lit_tab: HuffTable&, dist_tab: HuffTable&,
+                      stream_start: i64, out: u8[>..]&, err: u8[>..]&) -> bool {
+    loop {
+        let sym, ok = decode_sym(br, lit_tab);
+        if !ok {
+            err.append("zlib: invalid or truncated literal/length code");
+            return false;
+        }
+        if sym < 256 {
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return true;
+        } else {
+            let len_idx: i64 = sym - 257;
+            if len_idx >= 29 {
+                err.append("zlib: reserved literal/length symbol");
+                return false;
+            }
+            var length: i64 = LENGTH_BASE[len_idx];
+            let len_extra: i64 = LENGTH_EXTRA[len_idx];
+            if len_extra > 0 {
+                let eb, eok = read_bits(br, len_extra);
+                if !eok {
+                    err.append("zlib: truncated length extra bits");
+                    return false;
+                }
+                length += eb as i64;
+            }
+
+            let dsym, dok = decode_sym(br, dist_tab);
+            if !dok || dsym >= 30 {
+                err.append("zlib: invalid or reserved distance symbol");
+                return false;
+            }
+            var dist: i64 = DIST_BASE[dsym];
+            let dist_extra: i64 = DIST_EXTRA[dsym];
+            if dist_extra > 0 {
+                let eb, eok = read_bits(br, dist_extra);
+                if !eok {
+                    err.append("zlib: truncated distance extra bits");
+                    return false;
+                }
+                dist += eb as i64;
+            }
+
+            let produced = out.len - stream_start;
+            if dist > produced {
+                err.append("zlib: match distance exceeds output history");
+                return false;
+            }
+
+            let copy_from = out.len - dist;
+            for k in length {
+                let b = out[copy_from + k];
+                out.push(b);
+            }
+        }
+    }
+}
+
+// Decompresses one RFC 1951 DEFLATE stream starting at `br`, appending to `out`.
+// On success, aligns `br` to the next byte boundary and returns true.
+// On failure, leaves `out` unchanged, appends a reason to `err`, and returns false.
+fn inflate_stream(br: BitReader&, out: u8[>..]&, err: u8[>..]&) -> bool {
+    var decoded: u8[>..] = [];
+    var fixed_ready = false;
+    var fixed_lit = HuffTable {};
+    var fixed_dist = HuffTable {};
+
+    loop {
+        let bfinal, ok1 = read_bits(br, 1);
+        let btype, ok2 = read_bits(br, 2);
+        if !ok1 || !ok2 {
+            err.append("zlib: truncated block header");
+            return false;
+        }
+        if btype == 0 {
+            if !inflate_Stored(br, decoded, err) {
+                return false;
+            }
+        } else if btype == 1 {
+            if !fixed_ready {
+                let _ = build_huff_table(FIXED_LIT_LENS[..], false, fixed_lit);
+                let _ = build_huff_table(FIXED_DIST_LENS[..], false, fixed_dist);
+                fixed_ready = true;
+            }
+            if !inflate_huff_block(br, fixed_lit, fixed_dist, 0, decoded, err) {
+                return false;
+            }
+        } else if btype == 2 {
+            var lit_tab = HuffTable {};
+            var dist_tab = HuffTable {};
+            if !build_dynamic_tables(br, lit_tab, dist_tab, err) ||
+               !inflate_huff_block(br, lit_tab, dist_dist_ref(dist_tab), 0, decoded, err) {
+                return false;
+            }
+        } else {
+            err.append("zlib: reserved block type 3");
+            return false;
+        }
+        if bfinal == 1 {
+            align_byte(br);
+            out.append(decoded);
+            return true;
+        }
+    }
+}
+
+fn dist_dist_ref(t: HuffTable&) -> HuffTable& { return t; }
