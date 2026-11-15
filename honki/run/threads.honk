@@ -1,0 +1,278 @@
+// Threads (language §11.2, targets §5.1): workers interleaved with the
+// main program. A thread runs until it pauses at a qget on an empty queue,
+// a thread_wait on a running worker, a qput its queue's limit refuses or a
+// qpoll finding its queue empty; then another runnable thread continues
+// (the first: honki has no tape to choose by yet). A thread that continues
+// runs again from its start, replaying its earlier interactions from a
+// log: what each returned, its spawns, its queue operations, its writes
+// made once. Threads share no memory but the globals' atomics (§11.1), so
+// a thread's run is fixed by what its interactions returned.
+namespace hrun;
+import syntax.ast;
+import check.types;
+import check.decls;
+import .value;
+import .state;
+import .eval;
+import .call;
+import .array;
+import .defaults;
+
+let TH_RUN: i64 = 0;     // runnable
+let TH_QGET: i64 = 1;    // waiting for a message of type th_wt
+let TH_WAIT: i64 = 2;    // waiting for worker th_wt to end
+let TH_OK: i64 = 3;      // ended normally
+let TH_FAIL: i64 = 4;    // a contained worker that aborted
+
+// The next logged interaction of the running thread (its index in the
+// log), or -1: it is past its log, running live.
+fn rp_next(st: St&) -> i64 {
+    while st.lg_cur < st.lg_t.len {
+        let i = st.lg_cur;
+        st.lg_cur++;
+        if st.lg_t[i] == st.tid { return i; }
+    }
+    return -1;
+}
+
+// Logs an interaction of the running thread: the cells at the top n of the
+// value stack (left there).
+fn rp_log(st: St&, n: i64) {
+    st.lg_t.push(st.tid);
+    st.lg_f.push(st.lg_cells.len);
+    st.lg_n.push(n);
+    for k in 0..n { st.lg_cells.push(st.vs[st.sp - n + k]); }
+    st.lg_cur = st.lg_t.len;
+}
+
+// Pushes logged interaction i's cells.
+fn rp_push(st: St&, i: i64) { for k in 0..st.lg_n[i] { push(st, st.lg_cells[st.lg_f[i] + k]); } }
+
+fn eval_thread(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    let pos = a.nodes[e].pos;
+    var name: const u8[:] = "";
+    match a.nodes[e].e { Call c => { match a.nodes[c.callee].e { Ident q => { name = hchk::name_text(a, src, q.name.tok); }, _ => {} } }, _ => {} }
+    if !st.threads_on { return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: pos }; }
+    if name == "hardware_threads" { push(st, scalar(g.t_i64, 1)); return normal(); }
+    if name == "thread_spawn" || name == "thread_spawn_contained" { return spawn(g, a, src, st, e, args, name == "thread_spawn_contained"); }
+    if name == "thread_wait" { return wait(g, a, src, st, e, args); }
+    if name == "qput" { return qput(g, a, src, st, e, args); }
+    if name == "qlimit" { return qlimit(g, a, src, st, e, args); }
+    if name == "qget" || name == "qpoll" { return qtake(g, a, src, st, e, args, name == "qget" && args.n == 0); }
+    return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: pos };
+}
+
+fn spawn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List, contained: bool) -> Out {
+    var f = -1;
+    var i = 0;
+    while i < g.spawnf.len { if g.spawnf[i] == e { f = g.spawnf[i + 1]; } i += 2; }
+    if f < 0 { return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+    // Its arguments, copied (§11.2).
+    let base = st.sp;
+    let fi = g.fns[f];
+    for k in 0..fi.n {
+        let o = eval_arg(g, a, src, st, hast::at(a, args, k + 1), g.pinfo[fi.first + k].ty);
+        if o.k != OUT_NORMAL { return o; }
+    }
+    let r = rp_next(st);
+    if r >= 0 { st.sp = base; rp_push(st, r); return normal(); }
+    let id = st.th_fn.len;
+    st.th_fn.push(f);
+    st.th_af.push(st.th_args.len);
+    st.th_an.push(st.sp - base);
+    for k in base..st.sp { st.th_args.push(st.vs[k]); }
+    st.th_st.push(TH_RUN);
+    st.th_wt.push(-1);
+    st.th_cont.push(contained);
+    st.th_yield.push(false);
+    st.th_writes.push(0);
+    st.th_mf.push(0);
+    st.th_mn.push(0);
+    st.sp = base;
+    push(st, scalar(g.t_i64, id as u64));
+    rp_log(st, 1);
+    return normal();
+}
+
+// thread_wait(id) / thread_wait(id, msg): whether the worker ended normally,
+// pausing while it runs; an unknown id or the thread's own aborts.
+fn wait(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    let o = eval(g, a, src, st, hast::at(a, args, 0));
+    if o.k != OUT_NORMAL { return o; }
+    let id = pop(st).b as! i64;
+    var r = rp_next(st);
+    if r < 0 {
+        if id <= 0 || id >= st.th_fn.len || id == st.tid {
+            st.abort_msg.append(if id == st.tid { "thread_wait on the waiting thread itself" } else { "thread_wait on an unknown worker id" });
+            return abort_at(a.nodes[e].pos);
+        }
+        if st.th_st[id] != TH_OK && st.th_st[id] != TH_FAIL {
+            st.th_st[st.tid] = TH_WAIT;
+            st.th_wt[st.tid] = id;
+            return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos };
+        }
+        push(st, scalar(g.t_bool, if st.th_st[id] == TH_OK { 1 } else { 0 }));
+        rp_log(st, 1);
+        r = st.lg_t.len - 1;
+        // (the abort message, to its first waiter alone, §11.2)
+        if args.n > 1 && st.th_mn[id] > 0 {
+            let p = place(g, a, src, st, hast::at(a, args, 1));
+            if p.k != OUT_NORMAL { return p; }
+            let first = st.ttop;
+            for k in 0..st.th_mn[id] { tput(st, st.th_msg[st.th_mf[id] + k]); }
+            let ra = append_text(g, st, p, first);
+            st.ttop = first;
+            if ra.k != OUT_NORMAL { return ra; }
+            st.th_mn[id] = -st.th_mn[id];
+        }
+        return normal();
+    }
+    // (replayed: the message it appended, again, to this thread's array)
+    rp_push(st, r);
+    if args.n > 1 && st.th_mn[id] < 0 {
+        let p = place(g, a, src, st, hast::at(a, args, 1));
+        if p.k != OUT_NORMAL { return p; }
+        let first = st.ttop;
+        for k in 0..(0 - st.th_mn[id]) { tput(st, st.th_msg[st.th_mf[id] + k]); }
+        let ra = append_text(g, st, p, first);
+        st.ttop = first;
+        if ra.k != OUT_NORMAL { return ra; }
+    }
+    return normal();
+}
+
+// The queue a message of type t goes in: its messages' count and limit.
+fn qcount(st: St&, t: i64) -> i64 { var n = 0; for i in 0..st.qm_t.len { if st.qm_live[i] && st.qm_t[i] == t { n++; } } return n; }
+fn qlim(st: St&, t: i64) -> i64 { var n = -1; for i in 0..st.ql_t.len { if st.ql_t[i] == t { n = st.ql_n[i]; } } return n; }
+
+// qput(v): true, v queued; false where the queue's limit refuses it, after
+// a pause that lets another thread continue.
+fn qput(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    let x = hast::at(a, args, 0);
+    let t = hchk::settle(g, g.nty[x]);
+    let base = st.sp;
+    let o = eval(g, a, src, st, x);
+    if o.k != OUT_NORMAL { return o; }
+    let r = rp_next(st);
+    if r >= 0 { st.sp = base; rp_push(st, r); return normal(); }
+    let lim = qlim(st, t);
+    if lim >= 0 && qcount(st, t) >= lim {
+        if !st.th_yield[st.tid] { st.th_yield[st.tid] = true; return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+        st.th_yield[st.tid] = false;
+        st.sp = base;
+        push(st, scalar(g.t_bool, 0));
+        rp_log(st, 1);
+        return normal();
+    }
+    st.qm_t.push(t);
+    st.qm_f.push(st.q_cells.len);
+    st.qm_n.push(st.sp - base);
+    st.qm_live.push(true);
+    for k in base..st.sp { st.q_cells.push(st.vs[k]); }
+    st.sp = base;
+    push(st, scalar(g.t_bool, 1));
+    rp_log(st, 1);
+    return normal();
+}
+
+fn qlimit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List) -> Out {
+    let o = eval(g, a, src, st, hast::at(a, args, 0));
+    if o.k != OUT_NORMAL { return o; }
+    let n = pop(st).b as! i64;
+    let r = rp_next(st);
+    if r >= 0 { return normal(); }
+    if n <= 0 { st.abort_msg.append("qlimit needs a positive capacity"); return abort_at(a.nodes[e].pos); }
+    let t = qtype(g, e);
+    st.ql_t.push(t);
+    st.ql_n.push(n);
+    rp_log(st, 0);
+    return normal();
+}
+
+// qget<T>() (wait: pausing until a message comes), qpoll<T>() and
+// qget<T>(ms): the message and true, or T's default and false after a
+// pause that lets another thread continue.
+fn qtake(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, args: hast::List, wait: bool) -> Out {
+    if args.n > 0 { let o = eval(g, a, src, st, hast::at(a, args, 0)); if o.k != OUT_NORMAL { return o; } drop_n(st, 1); }
+    let t = qtype(g, e);
+    let r = rp_next(st);
+    if r >= 0 { rp_push(st, r); return normal(); }
+    var m = -1;
+    for i in 0..st.qm_t.len { if m < 0 && st.qm_live[i] && st.qm_t[i] == t { m = i; } }
+    let base = st.sp;
+    if m < 0 {
+        if wait { st.th_st[st.tid] = TH_QGET; st.th_wt[st.tid] = t; return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+        if !st.th_yield[st.tid] { st.th_yield[st.tid] = true; return Out { k: OUT_PAUSE, code: 0, s: -1, o: 0, pos: a.nodes[e].pos }; }
+        st.th_yield[st.tid] = false;
+        let d = eval_default(g, a, src, st, t);
+        if d.k != OUT_NORMAL { return d; }
+        push(st, scalar(g.t_bool, 0));
+        rp_log(st, st.sp - base);
+        return normal();
+    }
+    st.qm_live[m] = false;
+    for k in 0..st.qm_n[m] { push(st, st.q_cells[st.qm_f[m] + k]); }
+    if !wait { push(st, scalar(g.t_bool, 1)); }
+    rp_log(st, st.sp - base);
+    return normal();
+}
+
+// Runs program main (function f, its arguments at vs[base..sp]) with the
+// workers it spawns: each runnable thread in turn until main ends, the
+// first runnable one continuing at each pause (targets §5.1).
+fn run_threads(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64) -> Out {
+    st.threads_on = true;
+    st.th_fn.push(f);
+    st.th_af.push(st.th_args.len);
+    st.th_an.push(st.sp - base);
+    for k in base..st.sp { st.th_args.push(st.vs[k]); }
+    st.th_st.push(TH_RUN);
+    st.th_wt.push(-1);
+    st.th_cont.push(false);
+    st.th_yield.push(false);
+    st.th_writes.push(0);
+    st.th_mf.push(0);
+    st.th_mn.push(0);
+    loop {
+        // The threads a message or an ended worker lets continue.
+        var pick = -1;
+        for t in 0..st.th_fn.len {
+            if st.th_st[t] == TH_QGET && qcount(st, st.th_wt[t]) > 0 { st.th_st[t] = TH_RUN; }
+            if st.th_st[t] == TH_WAIT && (st.th_st[st.th_wt[t]] == TH_OK || st.th_st[st.th_wt[t]] == TH_FAIL) { st.th_st[t] = TH_RUN; }
+            if pick < 0 && st.th_st[t] == TH_RUN { pick = t; }
+        }
+        if pick < 0 { return stuck(); }
+        st.tid = pick;
+        st.lg_cur = 0;
+        st.seen_w = 0;
+        st.sp = base;
+        st.hn = 0;
+        st.dn = 0;
+        for k in 0..st.th_an[pick] { push(st, st.th_args[st.th_af[pick] + k]); }
+        let from = st.abort_msg.len;
+        let o = call_fn(g, a, src, st, st.th_fn[pick], base, pos, true, -2);
+        if o.k == OUT_PAUSE { continue; }
+        if pick == 0 { st.threads_on = false; return o; }
+        if o.k == OUT_NORMAL || o.k == OUT_RETURN { st.th_st[pick] = TH_OK; continue; }
+        // A contained worker's abort ends it alone (§11.2).
+        if st.th_cont[pick] && (o.k == OUT_ABORT || o.k == OUT_CHECK) {
+            st.th_st[pick] = TH_FAIL;
+            st.th_mf[pick] = st.th_msg.len;
+            if o.k == OUT_ABORT { st.th_msg.append(st.abort_msg[from..]); } else { st.th_msg.append(hval::check_text(o.code)); }
+            st.th_mn[pick] = st.th_msg.len - st.th_mf[pick];
+            st.abort_from = st.abort_msg.len;   // (handled: a later abort's message is its own)
+            continue;
+        }
+        st.threads_on = false;
+        return o;
+    }
+    return stuck();
+}
+
+// The message type queue call e names (check/threads.honk).
+fn qtype(g: hchk::Prog&, e: i64) -> i64 {
+    var t = -1;
+    var i = 0;
+    while i < g.qtyp.len { if g.qtyp[i] == e { t = hchk::settle(g, g.qtyp[i + 1]); } i += 2; }
+    return t;
+}
