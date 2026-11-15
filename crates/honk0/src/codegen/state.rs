@@ -363,7 +363,6 @@ pub struct CodeGen<'a> {
     pub pdata: String,
     pub data: String,
     pub gblock: String,
-    pub threadglobals: HashMap<FnSpecId, Vec<VarDefId>>,
     pub protos: String,
     pub usedexterns: Vec<FnSpecId>,
     pub dlbinds: usize,

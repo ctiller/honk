@@ -109,8 +109,8 @@ impl Surface {
 }
 
 /// An atomic's methods (language §11.1) as the prelude's helpers over the
-/// variable honk0 keeps it in: `a.load()` reads it, `a.add(v)` is
-/// `platform::atomic_add(a, v)`, and so on.
+/// variable honk0 keeps it in: `a.load()` is `platform::atomic_load(a)`,
+/// `a.add(v)` is `platform::atomic_add(a, v, "a")`, and so on.
 pub fn lower_atomics(ast: &mut super::Ast) {
     use super::NodeKind;
     if ast.surface.atomics.is_empty() {
@@ -141,10 +141,7 @@ pub fn lower_atomics(ast: &mut super::Ast) {
         }
         let leaf = leaf.to_string();
         let helper = match method.as_str() {
-            "load" if args.is_empty() => {
-                ast.nodes[n].kind = ast.nodes[obj].kind.clone();
-                continue;
-            }
+            "load" if args.is_empty() => "atomic_load",
             "store" => "atomic_store",
             "add" => "atomic_add",
             "exchange" => "atomic_exchange",
@@ -164,7 +161,9 @@ pub fn lower_atomics(ast: &mut super::Ast) {
         );
         if let NodeKind::Call { args, .. } = &mut ast.nodes[n].kind {
             args.insert(0, obj);
-            args.push(name_lit);
+            if helper != "atomic_load" {
+                args.push(name_lit);
+            }
         }
     }
 }

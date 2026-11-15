@@ -54,7 +54,6 @@ impl<'a> CodeGen<'a> {
             pdata: String::new(),
             data: String::new(),
             gblock: String::new(),
-            threadglobals: HashMap::new(),
             protos: String::new(),
             usedexterns: Vec::new(),
             dlbinds: 0,
@@ -266,14 +265,10 @@ impl<'a> CodeGen<'a> {
         } else {
             &self.gblock
         };
-        let gl_def = if self.usesthreads {
-            "#define GS_GL ((gs_globals_t *)gs_gl)\n"
-        } else {
-            "#define GS_GL (&gs_globals_main)\n"
-        };
+        // One instance every thread program shares (language §11.2).
         let _ = write!(
             self.data,
-            "typedef struct {{\n{gblock_body}}} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n{gl_def}"
+            "typedef struct {{\n{gblock_body}}} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n#define GS_GL (&gs_globals_main)\n"
         );
         let num_specs = self.ast.fnspecs.len();
         for sp in 0..num_specs {

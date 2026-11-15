@@ -462,13 +462,6 @@ GS_API void gs_qfree(gs_queue *q);
 GS_PROGRAM_STATE GS_TLS gs_stack *gs_stks;
 GS_PROGRAM_STATE GS_TLS int64_t gs_nstks;
 
-/* The current program instance's globals (goose_spec.md 11.1), a struct the
-   compiler lays out: main's is its one static instance, a worker's a fresh
-   copy of the globals its program uses, taken from the spawning instance
-   at spawn like the arguments (11.2). No global is shared between program
-   instances; the only C statics a program shares are read-only ones. */
-GS_PROGRAM_STATE GS_TLS void *gs_gl;
-
 #define GS(i) (&gs_stks[i])
 
 static GS_UNUSED void gs_stack_init(gs_stack *s) {
@@ -503,7 +496,7 @@ static GS_UNUSED void gs_rt_stats(void) {
 
 #if GS_NEED_THREADS
 /* A worker's thread program: its entry thunk opens the stack block, whose
-   count the compiler knows, and allocates the globals instance. */
+   count the compiler knows; it uses the program's one globals instance. */
 static GS_UNUSED void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
     entry(args);
     gs_rt_stats();
@@ -512,8 +505,6 @@ static GS_UNUSED void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
 /* What the thread program holds once it has returned or aborted; the
    runtime releases the regions after this. */
 static GS_UNUSED void gs_thread_release(void) {
-    free(gs_gl);
-    gs_gl = NULL;
     free(gs_stks);
     gs_stks = NULL;
     gs_nstks = 0;

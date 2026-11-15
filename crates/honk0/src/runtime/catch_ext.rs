@@ -38,6 +38,39 @@ static GS_UNUSED void gs_atomic_written(sl_u8 name) {
     memcpy(m + sizeof pre - 1 + n, post, sizeof post - 1);
     gs_abort_msg((const uint8_t *)m, (int64_t)(sizeof pre - 1 + n + sizeof post - 1), NULL, 0);
 }
+/* An atomic's operations (language §11.1), on the integer or bool its
+   pointer's type sizes, sequentially consistent: its value, and whether it
+   held e and now holds v. Type-generic, so macros; the arguments are
+   evaluated without side effects (the prelude's platform::atomic_*). */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define gs_atomic_load(p)                                                     \
+    (sizeof *(p) == 1   ? (int64_t)_InterlockedOr8((volatile char *)(p), 0)   \
+     : sizeof *(p) == 2 ? (int64_t)_InterlockedOr16((volatile short *)(p), 0) \
+     : sizeof *(p) == 4 ? (int64_t)_InterlockedOr((volatile long *)(p), 0)    \
+                        : (int64_t)_InterlockedOr64((volatile __int64 *)(p), 0))
+#define gs_atomic_cas(p, e, v)                                                         \
+    (sizeof *(p) == 1 ? _InterlockedCompareExchange8((volatile char *)(p), (char)(v),  \
+                                                     (char)(e)) == (char)(e)           \
+     : sizeof *(p) == 2                                                                \
+         ? _InterlockedCompareExchange16((volatile short *)(p), (short)(v), (short)(e)) \
+               == (short)(e)                                                           \
+     : sizeof *(p) == 4                                                                \
+         ? _InterlockedCompareExchange((volatile long *)(p), (long)(v), (long)(e))     \
+               == (long)(e)                                                            \
+         : _InterlockedCompareExchange64((volatile __int64 *)(p), (__int64)(v),        \
+                                         (__int64)(e)) == (__int64)(e))
+#elif defined(__TINYC__)
+#define gs_atomic_load(p) \
+    __extension__({ __typeof__(*(p)) gs_v_; __atomic_load((p), &gs_v_, 5); gs_v_; })
+#define gs_atomic_cas(p, e, v) \
+    __atomic_compare_exchange((p), &(__typeof__(*(p))){e}, &(__typeof__(*(p))){v}, 0, 5, 5)
+#else
+#define gs_atomic_load(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define gs_atomic_cas(p, e, v) \
+    __atomic_compare_exchange_n((p), &(__typeof__(*(p))){e}, (v), 0, __ATOMIC_SEQ_CST, \
+                                __ATOMIC_SEQ_CST)
+#endif
 GS_API int64_t gs_caught_arg(int64_t i);
 GS_API const uint8_t *gs_caught_data(void);
 GS_API int64_t gs_caught_size(void);

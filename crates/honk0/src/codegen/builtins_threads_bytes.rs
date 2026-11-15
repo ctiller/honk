@@ -39,93 +39,6 @@ impl<'a> CodeGen<'a> {
         self.l(format!("*{cntp} = {lenv};"));
     }
 
-    pub fn thread_globals(&mut self, entry: FnSpecId) -> Vec<VarDefId> {
-        if let Some(res) = self.threadglobals.get(&entry) {
-            return res.clone();
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut named = std::collections::BTreeSet::new();
-        let mut namedtypes = std::collections::HashSet::new();
-        fn rec(
-            cg: &CodeGen,
-            sp_id: FnSpecId,
-            seen: &mut std::collections::BTreeSet<FnSpecId>,
-            named: &mut std::collections::BTreeSet<VarDefId>,
-            namedtypes: &mut std::collections::HashSet<TypeId>,
-        ) {
-            if !seen.insert(sp_id) {
-                return;
-            }
-            let Some(body) = cg.ast.fnspecs[sp_id].body else {
-                return;
-            };
-            fn walk(
-                cg: &CodeGen,
-                n: NodeId,
-                seen: &mut std::collections::BTreeSet<FnSpecId>,
-                named: &mut std::collections::BTreeSet<VarDefId>,
-                namedtypes: &mut std::collections::HashSet<TypeId>,
-            ) {
-                crate::clone::walk::node_named_arrays(cg.ast, n, namedtypes, &mut |a, _| {
-                    named.insert(a);
-                });
-                if let NodeKind::Ident { .. } = cg.ast.nodes[n].kind
-                    && let Some(v) = cg.ast.nodes[n].vdef
-                    && cg.ast.vardefs[v].is_global
-                {
-                    named.insert(v);
-                }
-                if let NodeKind::Call { .. } = cg.ast.nodes[n].kind
-                    && let Some(ci) = &cg.ast.nodes[n].call_info
-                {
-                    if let Some(sp) = ci.spec {
-                        rec(cg, sp, seen, named, namedtypes);
-                    }
-                    for &d in &ci.dispatch {
-                        rec(cg, d, seen, named, namedtypes);
-                    }
-                    for &(_, fs) in &ci.fmt_specs {
-                        rec(cg, fs, seen, named, namedtypes);
-                    }
-                }
-                crate::clone::walk::run_children(cg.ast, n, |ch| {
-                    walk(cg, ch, seen, named, namedtypes)
-                });
-            }
-            walk(cg, body, seen, named, namedtypes);
-        }
-        rec(self, entry, &mut seen, &mut named, &mut namedtypes);
-        // A root global lives in its components: the worker sees all of
-        // them (§11.2, §3.4).
-        let mut todo: Vec<VarDefId> = named.iter().copied().collect();
-        while let Some(v) = todo.pop() {
-            for &c in &self.ast.vardefs[v].components {
-                if named.insert(c) {
-                    todo.push(c);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for &g in &self.ast.globals {
-            let mut defs = self.ast.nodes[g].defs.clone();
-            let mut i = 0;
-            while i < defs.len() {
-                defs.extend(self.ast.vardefs[defs[i]].components.iter().copied());
-                i += 1;
-            }
-            for d in defs {
-                if named.contains(&d)
-                    && !self.gstatic.contains_key(&d)
-                    && !self.gshared.contains(&d)
-                {
-                    out.push(d);
-                }
-            }
-        }
-        self.threadglobals.insert(entry, out.clone());
-        out
-    }
-
     pub fn emit_thread_spawn(&mut self, c: NodeId, an: &[NodeId]) -> Vec<String> {
         self.usesthreads = true;
         let sp = self.ast.nodes[c]
@@ -166,34 +79,6 @@ impl<'a> CodeGen<'a> {
                 ));
             } else {
                 self.gen_construct(an[1 + i], &stk, Some(pt), &format!("(*{cntp})"));
-            }
-            let top = self.top(&stk);
-            self.l(format!("*{szp} = {top} - (uint8_t *)({szp} + 1);"));
-        }
-        let t_globals = self.thread_globals(sp);
-        for d in t_globals {
-            let szp = self.t();
-            let top = self.top(&stk);
-            self.l(format!("gs_i64 *{szp} = (gs_i64 *){top};"));
-            self.bump(&stk, "8");
-            let lv = self.var_loc(d);
-            let d_type = self.ast.vardefs[d].ty.unwrap();
-            if self.is_resz(d_type) {
-                self.emit_rz_image(lv, d_type, &stk, self.ast.nodes[c].line);
-            } else if self.is_bytes_t(d_type) {
-                let n = self.t();
-                let szx = self.size_x(d_type, &lv.s);
-                let top = self.top(&stk);
-                self.l(format!(
-                    "int64_t {n} = {szx};\nGS_MEMCPY({top}, {}, (size_t){n});",
-                    lv.s
-                ));
-                self.bump(&stk, &n);
-            } else {
-                let fsz = self.fixed_size(d_type);
-                let top = self.top(&stk);
-                self.l(format!("GS_MEMCPY({top}, &{}, {fsz});", lv.s));
-                self.bump(&stk, &fsz.to_string());
             }
             let top = self.top(&stk);
             self.l(format!("*{szp} = {top} - (uint8_t *)({szp} + 1);"));
@@ -291,47 +176,6 @@ impl<'a> CodeGen<'a> {
         }
         if ki.needssp {
             args.push("0".to_string());
-        }
-        let _ = writeln!(
-            b,
-            "    gs_gl = calloc(1, sizeof(gs_globals_t));\n    if (!gs_gl) gs_panic(\"out of memory copying globals\");"
-        );
-        let t_globals = self.thread_globals(sp);
-        for d in t_globals {
-            let gn = self.gnames[&d].clone();
-            let _ = writeln!(
-                b,
-                "    {{\n        int64_t sz = *(gs_i64 *)p; p += 8; uint8_t *img = p; p += sz;"
-            );
-            let d_type = self.ast.vardefs[d].ty.unwrap();
-            if self.is_resz(d_type) {
-                let stk = self.gstks[&d].clone();
-                regions += 1;
-                let _ = writeln!(b, "        gs_stack_init({stk});");
-                if self.is_frame_obj(d_type) {
-                    let th = self.fo_tail_hdr(d_type, &gn);
-                    let pre = self.fo_prefix_size(d_type);
-                    let _ = writeln!(
-                        b,
-                        "        GS_MEMCPY(&{gn}, img + 8, {pre});\n        {th}.base = {stk}->top;\n        {th}.len = *(gs_i64 *)img;\n        GS_MEMCPY({stk}->top, img + 8 + {pre}, (size_t)(sz - 8 - {pre}));\n        {stk}->top += sz - 8 - {pre};"
-                    );
-                } else {
-                    let _ = writeln!(
-                        b,
-                        "        {gn}.base = {stk}->top;\n        {gn}.len = *(gs_i64 *)img;\n        GS_MEMCPY({stk}->top, img + 8, (size_t)(sz - 8));\n        {stk}->top += sz - 8;"
-                    );
-                }
-            } else if self.is_bytes_t(d_type) {
-                let stk = self.gstks[&d].clone();
-                regions += 1;
-                let _ = writeln!(
-                    b,
-                    "        gs_stack_init({stk});\n        {gn} = {stk}->top;\n        GS_MEMCPY({stk}->top, img, (size_t)sz);\n        {stk}->top += sz;"
-                );
-            } else {
-                let _ = writeln!(b, "        GS_MEMCPY(&{gn}, img, (size_t)sz);");
-            }
-            let _ = writeln!(b, "    }}");
         }
         let argstr = args.join(", ");
         let _ = writeln!(b, "    {}({argstr});\n}}\n", ki.cname);

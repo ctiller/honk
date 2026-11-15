@@ -58,7 +58,7 @@ impl CodeGen<'_> {
     pub fn program_init_tail() -> String {
         let budget = crate::global_eval::init_stack();
         format!(
-            "    gs_register_syms(GS_FN_SYMS_PTR, GS_FN_SYMS_CNT);\n    gs_gl = &gs_globals_main;\n    gs_on_stack({budget}, gs_init_globals, NULL);\n    gs_program_initialized = 1;\n}}\n\n"
+            "    gs_register_syms(GS_FN_SYMS_PTR, GS_FN_SYMS_CNT);\n    gs_on_stack({budget}, gs_init_globals, NULL);\n    gs_program_initialized = 1;\n}}\n\n"
         )
     }
 
