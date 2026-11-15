@@ -93,6 +93,7 @@ The base language reference:
 * [5.2 Demands through `honki`](05.2-demands-through-honki.md)
 * [5.3 Compiled code and `lower`](05.3-compiled-code-and-lower.md)
 * [5.4 The trusted base](05.4-trusted-base.md)
+* [5.5 Runs, threads, and the tape](05.5-runs-threads-and-the-tape.md)
 * [Compilers and stages](06-bootstrap-roadmap.md)
 * [7. Tools](07-tools.md)
 * [7.1 Commands](07.1-commands.md)
