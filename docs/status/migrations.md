@@ -9,18 +9,20 @@ together. `main` follows the specification as it stands until one lands.
 Move by default, written borrows and references as values; modules
 replacing namespaces and imports.
 
-* **Branch**: `migration-moves-and-modules` (local), at `0673e7dc` on
-  `main` `9619c137`; `main` has moved since and is not yet merged.
+* **Branch**: `migration-moves-and-modules` (local), at `63866e45`, with
+  `main` merged through `d6ac2ace`.
 * **Specification**: done. The move and module rules are written into
   `docs/design/` on the branch.
-* **Corpus and standard library**: migrated, the `zlib` port included.
+* **Corpus and standard library**: migrated, the `zlib` port included;
+  every `pub fn` that performs effects writes its row.
 * **Sources**: `honkc`'s and `honki`'s own sources are in the new language.
-* **honki**: migrated. On the branch its `test` passes 3,177 cases, with
-  874 known failures and no unlisted failures.
-* **honk0, honkc**: migrated. On the branch `honk0 test` reports 223 known
-  failures and stage-2 `honkc test` 221, each with no unlisted failures;
-  the baselines name what they do not check yet: written borrows at
-  reference destinations, moves, privacy, and `show` hooks.
-* **Gates on the branch**: the stage-2 and stage-3 C are identical;
-  `cargo fmt --check`, clippy and `cargo test -p honk0 --test repo_gates`
-  pass; the full `cargo test` and the native suite are not yet run.
+* **honki**: migrated. On the branch its `test` passes 3,289 cases, with
+  789 known failures and no unlisted failures; written borrows at slice,
+  field, element and typed-`let` destinations, `T&&`, and some module rules
+  are not yet checked.
+* **honk0, honkc**: migrated. On the branch `honk0 test` reports 138 known
+  failures and stage-2 `honkc test` 147, each with no unlisted failures; the
+  baselines name what they do not check yet: written borrows, `T&&`, moves,
+  privacy, and parts of the `show` hooks.
+* **Gates on the branch**: `cargo fmt --check`, clippy, the full
+  `cargo test --workspace`, and the stage-2 and stage-3 C fixed point pass.
