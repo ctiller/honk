@@ -8,6 +8,9 @@ import .shrinks;
 import .expr;
 import .call;
 import .roots;
+import .places;
+import .nestsum;
+import .decls;
 
 // An excl lend of a call's argument while another argument reaches the
 // same storage (§9.6). Another argument lending a variable that holds
@@ -202,4 +205,122 @@ fn frozen_use(g: Prog&, a: hast::Ast&, src: const u8[:], at: i64, v: i64, off: i
         error(g, n.pos, m);
         return;
     }
+}
+
+// A trailing block that lends a variable it captures excl, or shrinks it,
+// captures it exclusively: another argument naming it, or a nested callee
+// capturing it, is a second lend overlapping that one (§7.6, §9.6).
+fn block_conflicts(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, args: hast::List, n: i64) {
+    var tr = -1;
+    var callee = -1;
+    match a.nodes[e].e { Call c => { tr = c.trailing; callee = c.callee; }, _ => {} }
+    if tr < 0 || failed(g) { return; }
+    let lo = a.nodes[tr].pos;
+    let hi = a.nodes[tr].end;
+    for k in 0..a.nodes.len {
+        let nd = a.nodes[k];
+        if nd.pos < lo || nd.end > hi { continue; }
+        var x = -1;
+        match nd.e {
+            Excl q => { x = q.expr; },
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        if m == "clear" || m == "pop" || m == "pop_n" || m == "resize" { x = d.obj; }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if x < 0 { continue; }
+        match a.nodes[x].e { Ident _ => {}, _ => { continue; } }
+        let nm = src[a.nodes[x].pos..a.nodes[x].end];
+        if declared_within(a, src, lo, hi, nm) { continue; }
+        var hit = false;
+        for j in 0..n {
+            let y = place_root(a, hast::at(a, args, j));
+            if y >= 0 && src[a.nodes[y].pos..a.nodes[y].end] == nm { hit = true; }
+        }
+        if !hit { hit = nested_captures(a, src, callee, nm); }
+        if !hit && block_holder(g, a, src, e, callee, lo, hi, nm) { return; }
+        if hit {
+            var m: u8[>..] = [];
+            format(m, f"cannot lend {nm} exclusively: it is also lent to another argument");
+            error(g, lo, m);
+            return;
+        }
+    }
+}
+
+// Whether a variable named nm is declared in [lo, hi).
+fn declared_within(a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, nm: const u8[:]) -> bool {
+    for k in 0..a.nodes.len {
+        let nd = a.nodes[k];
+        if nd.pos < lo || nd.end > hi { continue; }
+        match nd.e {
+            VarDecl v => { for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == nm { return true; } } },
+            FunVal f => { for i in 0..f.params.n { if name_text(a, src, a.params[hast::at(a, f.params, i)].name) == nm { return true; } } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether callee c names a nested function whose body names nm: a
+// capture of it, which each call lends (§7.6).
+fn nested_captures(a: hast::Ast&, src: const u8[:], c: i64, nm: const u8[:]) -> bool {
+    match a.nodes[c].e { Ident _ => {}, _ => { return false; } }
+    let cn = src[a.nodes[c].pos..a.nodes[c].end];
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            DeclStmt d => {
+                let dn = a.decls[d.decl];
+                match dn.d {
+                    Fn f => {
+                        if name_text(a, src, f.f.name.tok) != cn || f.f.body < 0 { continue; }
+                        let b = a.nodes[f.f.body];
+                        var i = b.pos;
+                        while i + nm.len <= b.end {
+                            if src[i..i + nm.len] == nm && !word_byte(src[i - 1]) && (i + nm.len >= src.len || !word_byte(src[i + nm.len])) { return true; }
+                            i++;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// A variable the block also captures that may hold a view of nm, which it
+// captures exclusively: lent to the same call (§5.1, §9.7). Reported.
+fn block_holder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, lo: i64, hi: i64, nm: const u8[:]) -> bool {
+    var k0 = -1;
+    for k in 0..g.scopes.len { if g.scopes[k].name >= 0 && name_text(a, src, g.scopes[k].name) == nm { k0 = k; } }
+    if k0 < 0 || g.scopes[k0].is_ref { return false; }
+    let first = g.held.len;
+    let wmark = g.hwhy.len;
+    find_holders(g, Root { depth: g.scopes[k0].depth, name: g.scopes[k0].name }, false);
+    var found = -1;
+    for c in 0..(g.held.len - first) / 2 {
+        let hn = g.held[first + 2 * c + 1];
+        let w = name_text(a, src, hn);
+        if w == nm || found >= 0 || declared_within(a, src, lo, hi, w) { continue; }
+        for k in 0..a.nodes.len {
+            let nd = a.nodes[k];
+            if nd.pos < lo || nd.end > hi { continue; }
+            match nd.e { Ident q => { if q.name.parts == 1 && name_text(a, src, q.name.tok) == w { found = hn; } }, _ => {} }
+        }
+    }
+    g.held.resize(first);
+    g.hwhy.resize(wmark);
+    if found < 0 { return false; }
+    var m: u8[>..] = [];
+    format(m, f"cannot call {src[a.nodes[callee].pos..a.nodes[callee].end]}: it shrinks {nm} while {name_text(a, src, found)} is still used");
+    error(g, a.nodes[e].pos, m);
+    return true;
 }
