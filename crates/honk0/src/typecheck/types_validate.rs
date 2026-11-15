@@ -158,7 +158,13 @@ impl<'a> TypeCheck<'a> {
                 let inst = &self.ast.enuminsts[inst_id];
                 let en_name = &self.ast.enums[en].name;
                 if !inst.validated && !varmode {
-                    self.error_line(l, format!("enum {en_name} contains itself by value"));
+                    // Held by a field of its own: at the field's type.
+                    let own = self.typechain.last().is_some_and(|&c| {
+                        matches!(self.ast.types[c].kind, TypeKind::Enum { inst: Some(i), .. } if i == inst_id)
+                    });
+                    let tl = self.ast.types[t].line;
+                    let at = if own && tl.line > 0 { tl } else { l };
+                    self.error_line(at, format!("enum {en_name} contains itself by value"));
                 }
                 if inst.validated && !varmode && !inst.all_fixed {
                     self.error_line(l, format!("enum {en_name} has non-fixed-size payloads and can only be used in variable mode ({en_name}..)"));
