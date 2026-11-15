@@ -62,7 +62,13 @@ impl<'a> TypeCheck<'a> {
             }
             self.ast.fnspecs[tspec].rets_known = true;
             if self.ast.fnspecs[tspec].in_cycle {
-                let at_line = self.ast.nodes[at].line;
+                // At its first call into the cycle (§7.8).
+                let joined = self.ast.fnspecs[tspec].joined_at;
+                let at_line = if joined.line > 0 {
+                    joined
+                } else {
+                    self.ast.nodes[at].line
+                };
                 self.no_inferred_ref_result(tspec, at_line);
             }
         } else if vals.len() != self.ast.fnspecs[tspec].rets.len() {

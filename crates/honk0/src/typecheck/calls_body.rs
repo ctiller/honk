@@ -438,6 +438,17 @@ impl<'a> TypeCheck<'a> {
             }
             self.ast.fnspecs[spec].rets_known = true;
         }
+        if !self.ast.fnspecs[spec].rets_known
+            && self
+                .ast
+                .surface
+                .lit_regions
+                .contains(&self.ast.functions[sf].name)
+            && let Some(t) = self.region_want.take()
+        {
+            self.ast.fnspecs[spec].rets.push(t);
+            self.ast.fnspecs[spec].rets_known = true;
+        }
 
         if self.ast.fnspecs[spec].body.is_none() {
             let body_node = self.ast.functions[sf].body.unwrap();
@@ -504,11 +515,17 @@ impl<'a> TypeCheck<'a> {
                         dests.push(self.result_dest(spec, i));
                     }
                     let save_multidests = std::mem::replace(&mut self.multidests, dests);
+                    // A `with` region's value is its body's, as a block's is
+                    // (effects §3.2): not copied implicitly (§4.1).
+                    let region = self.is_region_fn(Some(sf));
                     let tv = if self.ast.fnspecs[spec].rets_known {
                         self.check_value(&mut tail_node, expected, false, false, false)
                     } else {
                         self.check_inferred_result(&mut tail_node, spec)
                     };
+                    if region && self.is_non_fixed_lvalue(&tv) {
+                        self.implicit_copy_error(tail_node);
+                    }
                     if let NodeKind::Block {
                         tail: ref mut bt, ..
                     } = self.ast.nodes[body_node].kind

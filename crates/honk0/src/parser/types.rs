@@ -219,6 +219,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                         }
                     } else {
                         let o = self.ast.ref_to(t, line, true);
+                        // `append T?` is an optional reference declared append.
+                        if std::mem::take(&mut append) {
+                            self.ast.surface.append_refs.insert(o);
+                        }
                         if constq {
                             self.ast.types[o].cq = true;
                             constq = false;

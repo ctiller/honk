@@ -472,7 +472,10 @@ impl<'a> TypeCheck<'a> {
                     unbound.len()
                 )
             } else {
-                "cannot infer all generic parameters (use explicit <...>)".to_string()
+                // Nothing passed decides it (§7.7).
+                let fname = &self.ast.functions[sf].name;
+                let g = unbound.first().map_or("", |g| g.as_str());
+                format!("cannot infer type argument {g} of {fname} (use explicit <...>)")
             };
             return false;
         }

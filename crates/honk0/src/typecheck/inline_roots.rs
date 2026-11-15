@@ -80,8 +80,15 @@ impl<'a> TypeCheck<'a> {
                 NodeKind::Ident { .. } | NodeKind::FunVal { .. }
             )
         {
+            // (an `if` or a `match` names its offending leaf)
+            let at = match self.ast.nodes[n].kind {
+                NodeKind::IfExpr { .. } | NodeKind::MatchExpr { .. } => {
+                    self.bad_fn_leaf(n).unwrap_or(n)
+                }
+                _ => n,
+            };
             self.error(
-                n,
+                at,
                 "a function value must be a function name or block literal (§7.6); evaluate runtime expressions separately",
             );
         }
@@ -103,6 +110,27 @@ impl<'a> TypeCheck<'a> {
             self.abandon();
         }
         v
+    }
+
+    /// The first branch leaf of `x` that is neither a function name nor a
+    /// block literal; a block with statements is itself a leaf.
+    fn bad_fn_leaf(&self, x: NodeId) -> Option<NodeId> {
+        match &self.ast.nodes[x].kind {
+            NodeKind::IfExpr { then_b, else_b, .. } => self
+                .bad_fn_leaf(*then_b)
+                .or_else(|| else_b.and_then(|e| self.bad_fn_leaf(e))),
+            NodeKind::MatchExpr { arms, .. } => arms
+                .iter()
+                .filter_map(|a| a.body)
+                .find_map(|b| self.bad_fn_leaf(b)),
+            NodeKind::Block {
+                stmts,
+                tail: Some(t),
+                ..
+            } if stmts.is_empty() => self.bad_fn_leaf(*t),
+            NodeKind::Ident { .. } | NodeKind::FunVal { .. } => None,
+            _ => Some(x),
+        }
     }
 
     pub fn mentions_unknown(&self, t: TypeId) -> bool {

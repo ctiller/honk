@@ -537,6 +537,10 @@ impl<'a> Lowerer<'a> {
                             .local_display
                             .insert((line, p.name.clone()), shown);
                     }
+                    self.ast
+                        .surface
+                        .handler_params
+                        .insert((line, p.name.clone()));
                     stmts.push(self.ast.new_node(decl, line));
                 }
                 let mut members = hd.members;
@@ -563,6 +567,9 @@ impl<'a> Lowerer<'a> {
         } else {
             String::new()
         };
+        if unwinds && super::exits::literal_region(self.ast, &members, body) {
+            self.ast.surface.lit_regions.insert(region.clone());
+        }
         for m in &members {
             self.next += 1;
             let name = format!("__honk_op_{}_{}_{}", mangle(&effect), m.name, self.next);

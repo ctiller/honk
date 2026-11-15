@@ -70,6 +70,7 @@ mod resource_slots;
 mod resources;
 pub mod rights;
 mod rights_capture;
+mod rights_local;
 mod rights_shrink;
 mod rights_source;
 pub mod roots_unreached;
@@ -439,6 +440,7 @@ impl<'a> TypeCheck<'a> {
             litchecks: Vec::new(),
             litrecord: true,
             contextualfloats: HashSet::new(),
+            region_want: None,
             redo: None,
             discovered: HashMap::new(),
             threadedclasses: HashMap::new(),

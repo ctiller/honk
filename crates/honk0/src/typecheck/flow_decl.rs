@@ -438,6 +438,12 @@ impl<'a> TypeCheck<'a> {
                 self.ast.vardefs[d].mark_of = Some(*obj);
             }
         }
+        // A reference declared `append` bound to a local holding less (§9.6).
+        if let (Some(t), [init]) = (ty, inits.as_slice())
+            && !global
+        {
+            self.check_rebind_right(t, *init);
+        }
     }
 
     pub fn check_binding_root(&mut self, d: VarDefId, v: &Val, at: NodeId) {

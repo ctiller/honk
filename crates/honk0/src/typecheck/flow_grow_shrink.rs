@@ -253,6 +253,31 @@ impl<'a> TypeCheck<'a> {
         })
     }
 
+    /// Whether the value stored reaches a grow-shrink array through a
+    /// variable rebound into it (§5.2): through a reference to that slice
+    /// variable (true), or from a nested function capturing the variable
+    /// (false); and that variable.
+    pub fn rebind_store(&self) -> Option<(bool, VarDefId)> {
+        let mut n = self.fitnode?;
+        while let NodeKind::Unary { expr, .. } = self.ast.nodes[n].kind {
+            n = expr;
+        }
+        let v = self.ast.nodes[n].vdef?;
+        let d = &self.ast.vardefs[v];
+        if d.gs_rebind_at.is_some() {
+            return (d.owner_spec != self.cur_real_frame().spec).then_some((false, v));
+        }
+        let slot_ref = d.ty.is_some_and(|t| {
+            matches!(self.ast.types[t].kind, TypeKind::Ref { sub, .. }
+                if matches!(self.ast.types[sub].kind, TypeKind::Slice { .. }))
+        });
+        let r = d.ref_prov.roots.alts.iter().find_map(|a| {
+            a.root
+                .filter(|&r| self.ast.vardefs[r].gs_rebind_at.is_some())
+        })?;
+        slot_ref.then_some((true, r))
+    }
+
     pub fn never_stored_error(&self, root: VarDefId, may: bool, reach: bool) -> String {
         let stored = ": such a reference lives in a variable, is passed down or returned, and is never stored (§5.2)";
         if reach {

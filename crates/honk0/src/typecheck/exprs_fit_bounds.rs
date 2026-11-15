@@ -229,8 +229,15 @@ impl<'a> TypeCheck<'a> {
             )
         };
         if let Some(nu) = nonneg_use {
-            let nu_line = self.where_line(self.ast.nodes[nu].line);
-            self.error(at, format!("{name} is bound to a writable reference here, through which it may become negative, while the comparison with a u64 at {nu_line} relies on its value being non-negative (§4.4, §6.1); convert the signed side with `as` there"));
+            // Reported at the later of the two places (§6.1).
+            if src_before(self.ast.nodes[at].line, self.ast.nodes[nu].line) {
+                let what = self.ast.vardefs[d].nonneg_what.clone();
+                let at_line = self.where_line(self.ast.nodes[at].line);
+                self.error(nu, format!("{what}, but a writable reference bound to {name} at {at_line} may make it negative (§4.4, §6.1); convert it with `as`"));
+            } else {
+                let msg = nonneg_binding_msg(&name, &self.where_line(self.ast.nodes[nu].line));
+                self.error(self.bound_name(at), msg);
+            }
         }
         if let Some(mu) = mark_use {
             // The resize is then no shrink back: through a parameter, it
@@ -262,14 +269,35 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
-    pub fn rely_on_nonneg(&mut self, v: &Val, at: NodeId) -> Option<VarDefId> {
+    /// Where a reference is bound to a variable: the variable `&v` names.
+    pub fn bound_name(&self, n: NodeId) -> NodeId {
+        match self.ast.nodes[n].kind {
+            NodeKind::Unary {
+                op: crate::token::TType::BitAnd,
+                expr,
+            } => expr,
+            _ => n,
+        }
+    }
+
+    /// `cmp` words the comparison, as "comparing u64 with i64".
+    pub fn rely_on_nonneg(&mut self, v: &Val, at: NodeId, cmp: &str) -> Option<VarDefId> {
         let mut cur = v.nonnegfrom;
         while let Some(d) = cur {
             if self.ast.vardefs[d].ref_write.is_some() {
                 return Some(d);
             }
             if self.ast.vardefs[d].nonneg_use.is_none() {
+                let via = v.nonnegfrom.map_or(d, |f| f);
+                let via_name = &self.ast.vardefs[via].name;
+                let rest = if via != d {
+                    format!(", which rests on {}", self.ast.vardefs[d].name)
+                } else {
+                    String::new()
+                };
+                let what = format!("{cmp} relies on {via_name} being non-negative{rest}");
                 self.ast.vardefs[d].nonneg_use = Some(at);
+                self.ast.vardefs[d].nonneg_what = what;
             }
             cur = self.ast.vardefs[d].nonneg_from;
         }
@@ -388,4 +416,17 @@ impl<'a> TypeCheck<'a> {
         let t_str = ty.map(|t| self.type_str(t)).unwrap_or_default();
         self.error(at, format!("{name} is a var of type {t_str}, which does not fix its {what}, while the {extent_what} at {eu_line} relies on it keeping its initializer's (§3.3); declare {name} let, or give it a type that fixes its {what}"));
     }
+}
+
+/// Whether `a` comes before `b` in the source.
+pub fn src_before(a: crate::diag::Line, b: crate::diag::Line) -> bool {
+    (a.file_idx, a.line, a.col) < (b.file_idx, b.line, b.col)
+}
+
+/// A u64 comparison's error at the binding of a writable reference to the
+/// `let` it relies on, the comparison being at `cmp_line` (§6.1).
+pub fn nonneg_binding_msg(name: &str, cmp_line: &str) -> String {
+    format!(
+        "{name} is bound to a writable reference here, through which it may become negative, while the comparison with a u64 at {cmp_line} relies on its value being non-negative (§4.4, §6.1); convert the signed side with `as` there"
+    )
 }

@@ -364,7 +364,17 @@ impl<'a> TypeCheck<'a> {
                     format!("cannot call {member}: it shrinks {shrunk} while {vname} is still used, and {vname} may refer into {shrunk} (§9.6)"),
                 );
             }
-            let where_str = self.where_line(self.ast.vardefs[v].line);
+            if let Some(l) = self.ast.vardefs[v].gs_rebind_at
+                && super::exprs_fit_bounds::src_before(self.ast.nodes[at].line, l)
+            {
+                self.error(
+                    at,
+                    format!("cannot {op} while {vname} is in scope: a reference into it is stored there at {}:{}, which the next iteration reaches (§5.1)", l.line, l.col),
+                );
+            }
+            // (where its name is written)
+            let vl = crate::ast::scopes::name_at(self.ast, self.ast.vardefs[v].line, &vname);
+            let where_str = format!("{}:{}", vl.line, vl.col);
             let reason = if via {
                 "the slice it refers to may point into "
             } else {
@@ -466,7 +476,8 @@ impl TypeCheck<'_> {
             return Some((call, self.callee_written(call)));
         }
         let sf = f.sf?;
-        if self.depth(Some(v)) > f.scopebase as i32 {
+        // A `with` region's body is its function's own code (effects §3.2).
+        if self.depth(Some(v)) > f.scopebase as i32 || self.is_region_fn(Some(sf)) {
             return None;
         }
         let mut call = f.call?;

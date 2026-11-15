@@ -346,6 +346,11 @@ pub struct VarDef {
     pub narrowed: Option<TypeId>,
     pub captured: bool,
     pub nonneg_use: Option<NodeId>,
+    /// What that comparison relies on, as its error words it.
+    pub nonneg_what: String,
+    /// Where an assignment first rebound this variable into a grow-shrink
+    /// array, when it pointed into none before (§5.2).
+    pub gs_rebind_at: Option<crate::diag::Line>,
     pub mark_use: Option<NodeId>,
     /// The `resize` call that shrinks back to this recorded length.
     pub mark_call: Option<NodeId>,

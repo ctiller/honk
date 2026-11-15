@@ -181,7 +181,12 @@ impl<'a> TypeCheck<'a> {
                                 }
                                 return Some(self.ast.int_types[IntStorage::U64 as usize]);
                             }
-                            if let Some(w) = self.rely_on_nonneg(sv, at) {
+                            let cmp = format!(
+                                "comparing {} with {}",
+                                self.type_str(lt),
+                                self.type_str(rt)
+                            );
+                            if let Some(w) = self.rely_on_nonneg(sv, at, &cmp) {
                                 let d = sv.nonnegfrom.unwrap();
                                 let (d_name, w_name) =
                                     (&self.ast.vardefs[d].name, &self.ast.vardefs[w].name);
@@ -192,8 +197,18 @@ impl<'a> TypeCheck<'a> {
                                 };
                                 let rw_node = self.ast.vardefs[w].ref_write.unwrap();
                                 let where_s = self.where_line(self.ast.nodes[rw_node].line);
-                                let (lt_s, rt_s) = (self.type_str(lt), self.type_str(rt));
-                                self.error(at, format!("comparing {lt_s} with {rt_s} relies on {d_name} being non-negative{rest}, but a writable reference bound to {w_name} at {where_s} may make it negative (§4.4, §6.1); convert it with `as`"));
+                                // Reported at the later of the two places (§6.1).
+                                if super::exprs_fit_bounds::src_before(
+                                    self.ast.nodes[at].line,
+                                    self.ast.nodes[rw_node].line,
+                                ) {
+                                    let at_s = self.where_line(self.ast.nodes[at].line);
+                                    let msg =
+                                        super::exprs_fit_bounds::nonneg_binding_msg(w_name, &at_s);
+                                    self.error(self.bound_name(rw_node), msg);
+                                } else {
+                                    self.error(at, format!("{cmp} relies on {d_name} being non-negative{rest}, but a writable reference bound to {w_name} at {where_s} may make it negative (§4.4, §6.1); convert it with `as`"));
+                                }
                             }
                             return Some(self.ast.int_types[IntStorage::U64 as usize]);
                         }

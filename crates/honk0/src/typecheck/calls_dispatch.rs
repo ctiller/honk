@@ -232,6 +232,7 @@ impl<'a> TypeCheck<'a> {
         // cases declare them (§8.2, §9.6).
         self.check_excl_lends(c, argnodes, argvals, &matches[0].paramtypes);
         self.check_lend_markers(c, argnodes, &matches[0].paramtypes);
+        self.check_lend_rights(argnodes, &matches[0].paramtypes, matches[0].sf);
 
         let mut armvals = argvals.to_vec();
         let mut first: Option<FnSpecId> = None;
