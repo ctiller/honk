@@ -148,3 +148,43 @@ pub fn op_function(
     ast.functions.push(sf);
     fid
 }
+
+/// The region of a `with` whose handler unwinds, as a nested function
+/// `name` (effects §3.2 case 2): its declaration, and a call of it.
+pub fn region_function(
+    ast: &mut Ast,
+    name: &str,
+    body: NodeId,
+    owner: Option<FnId>,
+    line: crate::diag::Line,
+) -> (NodeId, NodeId) {
+    let mut sf = new_function(
+        name.to_string(),
+        Vec::new(),
+        Vec::new(),
+        Some(body),
+        true,
+        line,
+    );
+    sf.outer = owner;
+    let f = ast.functions.len();
+    ast.functions.push(sf);
+    let decl = ast.new_node(NodeKind::FnDecl(f), line);
+    let callee = ast.new_node(
+        NodeKind::Ident {
+            name: name.to_string(),
+            ns: String::new(),
+        },
+        line,
+    );
+    let call = ast.new_node(
+        NodeKind::Call {
+            callee,
+            tyargs: Vec::new(),
+            args: Vec::new(),
+            trailing: None,
+        },
+        line,
+    );
+    (decl, call)
+}

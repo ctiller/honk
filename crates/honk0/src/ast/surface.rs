@@ -66,6 +66,11 @@ pub struct Surface {
     /// The same, by the function the rendering call is in, for the calls
     /// rendering synthesizes.
     pub render_copies_in: HashMap<FnId, Vec<FnId>>,
+    /// A bare member call of a generic capability (effects §3.1), by the
+    /// operation lowering bound it to, the innermost: the operations of the
+    /// instantiations around it that it may name, innermost first; its
+    /// arguments rank those visible, a tie going to the first.
+    pub bare_ops: HashMap<String, Vec<String>>,
     /// Reference types declared `append` (language §9.6).
     pub append_refs: HashSet<super::TypeId>,
     /// Temporaries passed to a const reference parameter: the call

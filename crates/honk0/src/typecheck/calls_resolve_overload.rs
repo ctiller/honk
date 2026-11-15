@@ -188,7 +188,10 @@ impl<'a> TypeCheck<'a> {
             )
         };
 
-        if tied.len() > 1 {
+        // A bare generic capability member call's tie goes to the
+        // innermost instantiation, its first candidate (effects §3.1).
+        let bare = self.bare_ops_of(name).is_some();
+        if tied.len() > 1 && !bare {
             ambiguous(self, &tied);
         }
         if tied.is_empty() {
@@ -227,7 +230,7 @@ impl<'a> TypeCheck<'a> {
                     format!("no matching overload for call to {name}{failures}"),
                 );
             }
-            if converting.len() > 1 {
+            if converting.len() > 1 && !bare {
                 ambiguous(self, &converting);
             }
             best = converting[0].clone();
@@ -237,7 +240,7 @@ impl<'a> TypeCheck<'a> {
         self.judge_call_casts(cands, &best, &argnodes, &argvals, |tc, trial| {
             let (mut ties, mut conv) = (Vec::new(), Vec::new());
             tc.match_candidates(c, (cands, env), trial, (&mut ties, &mut conv), None, name);
-            if ties.len() == 1 {
+            if ties.len() == 1 || (bare && !ties.is_empty()) {
                 return tc.same_match(&ties[0], &best);
             }
             let adt = trial.iter().any(|av| {

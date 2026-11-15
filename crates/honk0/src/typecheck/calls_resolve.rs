@@ -223,6 +223,10 @@ impl<'a> TypeCheck<'a> {
         }
         let mut env = None;
         let mut cands = self.lookup_local_fns(&name, &mut env);
+        let bare = self.bare_ops_of(&name);
+        if let Some(names) = &bare {
+            cands = self.bare_op_candidates(names, &mut env);
+        }
         // The built-in functions are the global namespace's, and join its
         // set of their name (§11.1).
         let mut global_set = false;
@@ -261,6 +265,15 @@ impl<'a> TypeCheck<'a> {
                 expected,
             );
             if !nomatch {
+                if bare.is_some()
+                    && let Some(sp) = self.ast.nodes[c].call_info.as_ref().and_then(|i| i.spec)
+                {
+                    let chosen = self.ast.functions[self.ast.fnspecs[sp].sf].name.clone();
+                    self.ast.nodes[id].kind = NodeKind::Ident {
+                        name: chosen,
+                        ns: String::new(),
+                    };
+                }
                 return v;
             }
             let mut fallback = self.builtinfallback.clone();
@@ -304,6 +317,29 @@ impl<'a> TypeCheck<'a> {
             *args = c_args;
         }
         ret
+    }
+
+    /// The candidates of a bare generic capability member call naming
+    /// operation `name` (effects §3.1).
+    pub fn bare_ops_of(&self, name: &str) -> Option<Vec<String>> {
+        self.ast.surface.bare_ops.get(name).cloned()
+    }
+
+    /// The operations a bare generic capability member call may name
+    /// (effects §3.1), innermost first: those visible from here.
+    fn bare_op_candidates(&mut self, names: &[String], env: &mut Option<FnSpecId>) -> Vec<FnId> {
+        let mut out = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            let mut e = None;
+            let fs = self.lookup_local_fns(n, &mut e);
+            if i == 0 {
+                *env = e;
+            } else if e != *env {
+                continue;
+            }
+            out.extend(fs);
+        }
+        out
     }
 
     pub fn lookup_local_fns(&mut self, name: &str, env: &mut Option<FnSpecId>) -> Vec<FnId> {

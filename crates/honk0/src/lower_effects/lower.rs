@@ -16,6 +16,10 @@ type Env = Vec<(String, usize)>;
 
 struct With {
     ops: HashMap<String, String>,
+    /// The instantiation it installs: its capability's type arguments
+    /// as written (`bool` for `Emit<bool>`); one of another instantiation
+    /// leaves it in scope (effects §3.1).
+    inst: String,
     decls: Vec<NodeId>,
     /// Copies of nested functions, declared beside their originals (which
     /// may capture locals the region declares).
@@ -52,10 +56,19 @@ pub struct Lowerer<'a> {
     pristine: HashMap<FnId, FnId>,
     /// Such a function's row before the handlers around it were removed.
     pristine_rows: HashMap<FnId, Row>,
+    /// Bare generic member calls' candidates (Surface::bare_ops), each
+    /// with its `with`.
+    bare: HashMap<String, Vec<(usize, String)>>,
 }
 
 fn mangle(s: &str) -> String {
     s.replace("::", "_")
+}
+
+/// The innermost `with` around a point handling effect `e`: the latest
+/// installed, since withs are numbered as they are entered.
+fn innermost(env: &Env, e: &str) -> Option<usize> {
+    env.iter().filter(|(h, _)| h == e).map(|&(_, w)| w).max()
 }
 
 impl<'a> Lowerer<'a> {
@@ -73,6 +86,7 @@ impl<'a> Lowerer<'a> {
             declared: Vec::new(),
             pristine: HashMap::new(),
             pristine_rows: HashMap::new(),
+            bare: HashMap::new(),
         }
     }
 
@@ -425,19 +439,9 @@ impl<'a> Lowerer<'a> {
             }
             NodeKind::Ident { name, ns } => match self.callee(&name, &ns).0 {
                 Callee::Thread(b) => spawn = b.starts_with("thread_spawn"),
-                Callee::Op(e, op) => {
-                    if let Some(&(_, w)) = env.iter().find(|(h, _)| *h == e)
-                        && let Some(target) = self.withs[w].ops.get(&op)
-                    {
-                        let target = target.clone();
-                        self.ast.nodes[callee].kind = NodeKind::Ident {
-                            name: target,
-                            ns: String::new(),
-                        };
-                    }
-                }
+                Callee::Op(e, op) => self.bind_op(callee, &e, &op, env),
                 Callee::Print if !self.is_local("print", at) => {
-                    if let Some(&(_, w)) = env.iter().find(|(h, _)| h == "Stdio")
+                    if let Some(w) = innermost(env, "Stdio")
                         && let Some(target) = self.withs[w].ops.get("write_out")
                     {
                         let target = target.clone();
@@ -491,6 +495,36 @@ impl<'a> Lowerer<'a> {
                     ns: String::new(),
                 };
             }
+        }
+    }
+
+    /// A member call `C::op` binds to the innermost `with` of `C` having
+    /// it; of a generic capability, each instantiation around it is a
+    /// candidate its arguments rank (effects §3.1).
+    fn bind_op(&mut self, callee: NodeId, e: &str, op: &str, env: &Env) {
+        // (with, operation), innermost first.
+        let mut names: Vec<(usize, String)> = env
+            .iter()
+            .filter(|(h, _)| h == e)
+            .filter_map(|&(_, w)| Some((w, self.withs[w].ops.get(op)?.clone())))
+            .collect();
+        names.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        let Some((_, first)) = names.first().cloned() else {
+            return;
+        };
+        self.ast.nodes[callee].kind = NodeKind::Ident {
+            name: first.clone(),
+            ns: String::new(),
+        };
+        if names.len() > 1 {
+            // Other calls bound to the same operation may see other
+            // instantiations around them: the visible ones are ranked.
+            let known = self.bare.entry(first.clone()).or_default();
+            names.retain(|x| !known.contains(x));
+            known.append(&mut names);
+            known.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+            let ops = known.iter().map(|x| x.1.clone()).collect();
+            self.ast.surface.bare_ops.insert(first, ops);
         }
     }
 
@@ -551,8 +585,13 @@ impl<'a> Lowerer<'a> {
             None => (inline_members, inline_tyargs),
         };
         let idx = self.withs.len();
+        let inst: Vec<String> = tyargs
+            .iter()
+            .map(|&t| crate::dump::type_str(self.ast, t))
+            .collect();
         self.withs.push(With {
             ops: HashMap::new(),
+            inst: inst.join(", "),
             decls: Vec::new(),
             beside: Vec::new(),
             owner: self.owner,
@@ -609,9 +648,10 @@ impl<'a> Lowerer<'a> {
             }
         }
         let es = with_effects(self.ast, n);
+        let inst = &self.withs[idx].inst;
         let mut inner: Env = env
             .iter()
-            .filter(|(e, _)| !es.contains(e))
+            .filter(|(e, w)| !es.contains(e) || self.withs[*w].inst != *inst)
             .cloned()
             .collect();
         inner.extend(es.into_iter().map(|e| (e, idx)));
@@ -620,7 +660,7 @@ impl<'a> Lowerer<'a> {
         let beside = std::mem::take(&mut self.withs[idx].beside);
         super::placement::place_copies(self.ast, body, &mut stmts, beside);
         if unwinds {
-            let call = region_function(self.ast, &region, body, self.owner, line);
+            let call = super::handlers::region_function(self.ast, &region, body, self.owner, line);
             stmts.push(call.0);
             self.ast.nodes[n].kind = NodeKind::Block {
                 stmts,
@@ -640,46 +680,6 @@ impl<'a> Lowerer<'a> {
             broken_at: -1,
         };
     }
-}
-
-/// The region of a `with` whose handler unwinds, as a nested function
-/// `name` (effects §3.2 case 2): its declaration, and a call of it.
-fn region_function(
-    ast: &mut Ast,
-    name: &str,
-    body: NodeId,
-    owner: Option<FnId>,
-    line: crate::diag::Line,
-) -> (NodeId, NodeId) {
-    let mut sf = super::handlers::new_function(
-        name.to_string(),
-        Vec::new(),
-        Vec::new(),
-        Some(body),
-        true,
-        line,
-    );
-    sf.outer = owner;
-    let f = ast.functions.len();
-    ast.functions.push(sf);
-    let decl = ast.new_node(NodeKind::FnDecl(f), line);
-    let callee = ast.new_node(
-        NodeKind::Ident {
-            name: name.to_string(),
-            ns: String::new(),
-        },
-        line,
-    );
-    let call = ast.new_node(
-        NodeKind::Call {
-            callee,
-            tyargs: Vec::new(),
-            args: Vec::new(),
-            trailing: None,
-        },
-        line,
-    );
-    (decl, call)
 }
 
 /// `return v from orig` inside a copy returns from the copy.
