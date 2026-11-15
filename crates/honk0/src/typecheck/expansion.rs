@@ -212,35 +212,72 @@ impl<'a> TypeCheck<'a> {
         n: NodeId,
         visiting: &mut HashSet<NodeId>,
     ) -> Option<NodeId> {
+        // An implicit conversion, or a cast of a constant: the constant has
+        // the target type (§6.5).
         if let NodeKind::AsCast {
-            expr: child, ty, ..
+            expr: child,
+            ty,
+            unchecked,
         } = self.ast.nodes[n].kind
-            && self.ast.nodes[n].implicit
         {
-            let c = self.expansion_constant(child, visiting)?;
-            if let NodeKind::IntLit { val, is_uns, .. } = self.ast.nodes[c].kind {
-                let fval = if is_uns {
-                    val as u64 as f64
-                } else {
-                    val as f64
-                };
-                let line = self.ast.nodes[n].line;
+            let implicit = self.ast.nodes[n].implicit;
+            let ty = if implicit { ty } else { self.subst(ty) };
+            let cast = !implicit && self.const_expr(child, 0);
+            let to_float = matches!(self.ast.types[ty].kind, TypeKind::PrimFloat { .. });
+            if let TypeKind::PrimInt(s) = self.ast.types[ty].kind
+                && s != IntStorage::Varint
+                && self.ast.types[ty].ix.is_none()
+                && cast
+            {
+                let c = self.expansion_constant(child, visiting)?;
+                if let NodeKind::IntLit { val, is_uns, .. } = self.ast.nodes[c].kind
+                    && (unchecked || fits_int_storage(val, is_uns, s))
+                {
+                    let val = wrap_storage(val, s);
+                    let is_uns = s == IntStorage::U64 && val < 0;
+                    let attr = String::new();
+                    let line = self.ast.nodes[n].line;
+                    let i = self
+                        .ast
+                        .new_node(NodeKind::IntLit { val, attr, is_uns }, line);
+                    self.ast.nodes[i].fixed_type = Some(self.ast.plain_of(ty));
+                    return Some(i);
+                }
+                // Out of range or from a float, the cast runs where the
+                // binder stands (§6.3).
+                return Some(clone_tree(self.ast, n));
+            }
+            if implicit || (to_float && cast) {
                 let is_f32 = matches!(
                     self.ast.types[ty].kind,
                     TypeKind::PrimFloat { is_f32: true }
                 );
-                let final_val = if is_f32 { (fval as f32) as f64 } else { fval };
-                let f = self.ast.new_node(
-                    NodeKind::FltLit {
-                        val: final_val,
-                        attr: String::new(),
-                    },
-                    line,
-                );
-                self.ast.nodes[f].fixed_type = Some(ty);
-                return Some(f);
+                let c = self.expansion_constant(child, visiting)?;
+                let line = self.ast.nodes[n].line;
+                let f = match &self.ast.nodes[c].kind {
+                    NodeKind::IntLit { val, is_uns, .. } => {
+                        let fval = if *is_uns {
+                            *val as u64 as f64
+                        } else {
+                            *val as f64
+                        };
+                        let val = if is_f32 { (fval as f32) as f64 } else { fval };
+                        let attr = String::new();
+                        Some(self.ast.new_node(NodeKind::FltLit { val, attr }, line))
+                    }
+                    NodeKind::FltLit { val, attr } if !implicit => {
+                        let val = if is_f32 { flt_at_f32(*val, attr) } else { *val };
+                        let attr = attr.clone();
+                        Some(self.ast.new_node(NodeKind::FltLit { val, attr }, line))
+                    }
+                    _ => None,
+                };
+                if let Some(f) = f {
+                    self.ast.nodes[f].fixed_type = Some(ty);
+                    return Some(f);
+                }
+                self.error(n, "unsupported conversion in const for constant source");
             }
-            self.error(n, "unsupported conversion in const for constant source");
         }
 
         let mut v = Val::default();
@@ -300,23 +337,38 @@ impl<'a> TypeCheck<'a> {
             return Some(clone_tree(self.ast, n));
         }
 
+        // A negated float literal, or a negated cast of one (§6.5).
         if let NodeKind::Unary {
             op: TType::Minus,
             expr: child,
         } = self.ast.nodes[n].kind
-            && let NodeKind::FltLit { val, attr } = &self.ast.nodes[child].kind
         {
-            let line = self.ast.nodes[n].line;
-            // The text keeps the literal's value at f32 (§6.3).
-            let attr = if attr.is_empty() {
-                String::new()
-            } else {
-                format!("-{attr}")
+            let c = match self.ast.nodes[child].kind {
+                NodeKind::FltLit { .. } => Some(child),
+                NodeKind::AsCast { expr, .. }
+                    if !self.ast.nodes[child].implicit && self.const_expr(expr, 0) =>
+                {
+                    self.expansion_constant(child, visiting)
+                }
+                _ => None,
             };
-            return Some(
-                self.ast
-                    .new_node(NodeKind::FltLit { val: -val, attr }, line),
-            );
+            if let Some(c) = c
+                && let NodeKind::FltLit { val, attr } = &self.ast.nodes[c].kind
+            {
+                let line = self.ast.nodes[n].line;
+                // The text keeps the literal's value at f32 (§6.3).
+                let attr = if attr.is_empty() {
+                    String::new()
+                } else {
+                    format!("-{attr}")
+                };
+                let fixed = self.ast.nodes[c].fixed_type;
+                let f = self
+                    .ast
+                    .new_node(NodeKind::FltLit { val: -val, attr }, line);
+                self.ast.nodes[f].fixed_type = fixed;
+                return Some(f);
+            }
         }
 
         'named: {
