@@ -1,6 +1,7 @@
-# A format overload declared for a variant type is still used
+# A format overload declared for a variant type is accepted
 
-Language §3.7 gives a variant type no format hook of its own, but `honki`,
-`honk0` and `honkc` all use `fn format(out: append u8[>..]&, h: Tone.Hi)`
-for `{h}`, printing `hi` instead of `Hi { 2 }`. Fix: say whether declaring
-one is an error, make the implementations follow it, and add a case.
+Language §3.7 makes declaring a format overload whose value parameter has a
+variant type an error, but `honki`, `honk0` and `honkc` accept
+`fn format(out: append u8[>..]&, h: Tone.Hi)` and use it for `{h}`,
+printing `hi` instead of rejecting the declaration. Fix: reject it at the
+declaration, and add a case.
