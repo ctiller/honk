@@ -9,19 +9,18 @@ together. `main` follows the specification as it stands until one lands.
 Move by default, written borrows and references as values; modules
 replacing namespaces and imports.
 
-* **Branch**: `migration-moves-and-modules` (local), at `143891fc` on
-  `main` `6228e90e`.
+* **Branch**: `migration-moves-and-modules` (local), at `0673e7dc` on
+  `main` `9619c137`; `main` has moved since and is not yet merged.
 * **Specification**: done. The move and module rules are written into
   `docs/design/` on the branch.
-* **Corpus and standard library**: rewritten. No `import`, `namespace`,
-  `.=` or free `copy(x)` remains under `tests/` or `stdlib/`; the standard
-  library is package `std`.
-* **honki**: migrated. On the branch its `test` passes 2,983 cases, with
-  1,025 known failures and no unlisted failures. The baseline names the
-  rules it does not check yet: privacy and inline modules, written borrows
-  at reference destinations, reference levels in comparisons, and moves
-  through match binders and captures.
-* **honk0, honkc**: not migrated.
-* **Gates on the branch**: `cargo test -p honk0 --test repo_gates` passes
-  5 of 5. honk0's and honkc's acceptance suites and the C fixed point fail
-  until they are migrated.
+* **Corpus and standard library**: migrated, the `zlib` port included.
+* **Sources**: `honkc`'s and `honki`'s own sources are in the new language.
+* **honki**: migrated. On the branch its `test` passes 3,177 cases, with
+  874 known failures and no unlisted failures.
+* **honk0, honkc**: migrated. On the branch `honk0 test` reports 223 known
+  failures and stage-2 `honkc test` 221, each with no unlisted failures;
+  the baselines name what they do not check yet: written borrows at
+  reference destinations, moves, privacy, and `show` hooks.
+* **Gates on the branch**: the stage-2 and stage-3 C are identical;
+  `cargo fmt --check`, clippy and `cargo test -p honk0 --test repo_gates`
+  pass; the full `cargo test` and the native suite are not yet run.
