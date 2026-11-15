@@ -146,7 +146,26 @@ impl<'a> TypeCheck<'a> {
             if !self.curdst.varbind || self.curdst.roots.none() || is_global_dst {
                 let mut reach = false;
                 if let Some(gs) = self.stored_into_grow_shrink(v, &roots, t, holder, &mut reach) {
-                    let wording = Self::may_point_wording(&roots, gs);
+                    let wording = match self.rebind_store() {
+                        // Through a reference to the slice variable: what
+                        // it views now, its rebind (§5.2).
+                        Some((true, _)) => false,
+                        // From a nested function: at the call that stores.
+                        Some((false, v)) => {
+                            if let Some(call) = self.frames.last().and_then(|f| f.call) {
+                                let callee = self.callee_written(call);
+                                let msg = self.never_stored_error(gs, false, reach);
+                                let (vn, rest) = (
+                                    &self.ast.vardefs[v].name,
+                                    msg.strip_prefix("storing ").unwrap_or(&msg),
+                                );
+                                let msg = format!("calling {callee} stores {vn}, {rest}");
+                                self.error(call, msg);
+                            }
+                            false
+                        }
+                        None => Self::may_point_wording(&roots, gs),
+                    };
                     self.fitfail = self.never_stored_error(gs, wording, reach);
                     return false;
                 }

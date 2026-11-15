@@ -340,7 +340,7 @@ pub fn check_namespace_names(ast: &mut Ast) {
 
 /// Where `name` is first written as a word on `at`'s line from `at` on: a
 /// global's name after its `let`, `const` or `atomic`.
-fn name_at(ast: &Ast, at: crate::diag::Line, name: &str) -> crate::diag::Line {
+pub fn name_at(ast: &Ast, at: crate::diag::Line, name: &str) -> crate::diag::Line {
     let Some(text) = ast.sources.get(at.file_idx) else {
         return at;
     };

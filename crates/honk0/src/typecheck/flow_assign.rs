@@ -623,24 +623,22 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
-        let vd_ty = self.ast.vardefs[vd].ty.unwrap();
-        let vd_ref_prov = self.ast.vardefs[vd].ref_prov.clone();
-        let was = self.grow_shrink_taint(&vd_ref_prov, vd_ty, None);
-        if was.is_none() {
-            let mut reach = false;
-            if let Some(gs) = self.grow_shrink_taint(&rv.prov, vd_ty, Some(&mut reach)) {
-                let vd_name = &self.ast.vardefs[vd].name;
-                let gs_str = if reach {
-                    self.reached_through_str(gs)
-                } else {
-                    self.ast.vardefs[gs].name.clone()
+        // A rebind into a grow-shrink array is no error by itself; the
+        // stores and shrinks it makes unsafe are (§5.2).
+        if self.ast.vardefs[vd].gs_rebind_at.is_none() {
+            let vd_ty = self.ast.vardefs[vd].ty.unwrap();
+            let vd_ref_prov = self.ast.vardefs[vd].ref_prov.clone();
+            if self.grow_shrink_taint(&vd_ref_prov, vd_ty, None).is_none()
+                && self.grow_shrink_taint(&rv.prov, vd_ty, None).is_some()
+            {
+                // (at the variable assigned)
+                let n = match self.ast.nodes[at].kind {
+                    NodeKind::Assign { lhs, .. } => lhs,
+                    _ => at,
                 };
-                self.error(at, format!(
-                    "re-binding {vd_name} to a reference that may point into a grow-shrink array ({gs_str}), where it pointed into none, is not supported; declare a new variable (§5.2)"
-                ));
+                self.ast.vardefs[vd].gs_rebind_at = Some(self.ast.nodes[n].line);
             }
         }
-
         self.add_binding(vd, &rv.prov.roots) || changed
     }
 
