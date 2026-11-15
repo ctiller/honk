@@ -101,6 +101,41 @@ impl Check<'_> {
         v
     }
 
+    /// The region function a lowered catch region runs when `cond` is its
+    /// test and `then_b` its call (lower_effects/catch.rs).
+    fn catch_region(&self, cond: NodeId, then_b: NodeId) -> Option<FnSpecId> {
+        let NodeKind::Call { callee, .. } = self.ast.nodes[cond].kind else {
+            return None;
+        };
+        let NodeKind::Ident { name, ns } = &self.ast.nodes[callee].kind else {
+            return None;
+        };
+        if ns != "platform" || (name != "catch_abort" && name != "catch_check") {
+            return None;
+        }
+        let NodeKind::Block {
+            ref stmts,
+            tail: Some(call),
+            ..
+        } = self.ast.nodes[then_b].kind
+        else {
+            return None;
+        };
+        let spec = self.ast.nodes[call].call_info.as_deref()?.spec?;
+        (stmts.is_empty() && self.ast.fnspecs[spec].body.is_some()).then_some(spec)
+    }
+
+    /// A region function's body run in place: its returns end the region.
+    fn region(&mut self, spec: FnSpecId, s: State, moving: bool) -> Exits {
+        let body = self.ast.fnspecs[spec].body.unwrap();
+        let rets = self.ast.fnspecs[spec].rets.clone();
+        let old_results = std::mem::replace(&mut self.results, rets);
+        let mut out = self.eval(body, s, moving);
+        self.results = old_results;
+        join(&mut out.next, out.returns.take());
+        out
+    }
+
     fn moves_to(&self, t: Option<TypeId>) -> bool {
         !t.is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Ref { .. }))
     }
@@ -290,7 +325,21 @@ impl Check<'_> {
             } => {
                 let mut out = self.eval(cond, s, false);
                 if let Some(s) = out.next.take() {
-                    out.merge(self.eval(then_b, s.clone(), moving));
+                    // A lowered `with Abort` or `with Check` region (effects
+                    // §3.3, lower_effects/catch.rs) runs its body where it
+                    // stands, and its handler only once the body has
+                    // unwound: from the body's state, as on the body's own
+                    // path (language §11.3).
+                    let caught = else_b.and_then(|_| self.catch_region(cond, then_b));
+                    let region = match caught {
+                        Some(spec) => self.region(spec, s.clone(), moving),
+                        None => self.eval(then_b, s.clone(), moving),
+                    };
+                    let s = match &region.next {
+                        Some(after) if caught.is_some() => after.clone(),
+                        _ => s,
+                    };
+                    out.merge(region);
                     out.merge(else_b.map_or_else(
                         || Exits::next(s.clone()),
                         |b| self.eval(b, s.clone(), moving),
