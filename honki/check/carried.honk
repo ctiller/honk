@@ -325,19 +325,36 @@ fn carried_gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64
     for k in 0..a.nodes.len {
         let n = a.nodes[k];
         if n.pos < lo || n.end > hi || failed(g) { continue; }
+        // The values the body stores: assigned to a field or element, or
+        // pushed or appended into an array.
+        var v1 = -1;
+        var vargs = hast::List { first: 0, n: 0 };
         match n.e {
             Assign x => {
                 if x.lhs.n != 1 || x.rhs.n != 1 { continue; }
                 let l = hast::at(a, x.lhs, 0);
                 match a.nodes[l].e { Ident _ => { continue; }, _ => {} }
-                let r = hast::at(a, x.rhs, 0);
-                match a.nodes[r].e { Ident _ => {}, _ => { continue; } }
-                if g.nres[r] != R_LOCAL || g.nty[l] < 0 { continue; }
-                let sk = lookup_by_offset(g, g.naux[r]);
-                if sk < 0 || g.scopes[sk].gsv < 0 || a.toks[g.scopes[sk].name].pos >= lo { continue; }
-                no_gs_store(g, a, src, r, g.nty[l], a.nodes[r].pos);
+                if g.nty[l] < 0 { continue; }
+                v1 = hast::at(a, x.rhs, 0);
+            },
+            Call c => {
+                match a.nodes[c.callee].e { Dot d => { let w = name_text(a, src, d.name); if w == "push" || w == "append" { vargs = c.args; } }, _ => {} }
             },
             _ => {},
+        }
+        for i in -1..vargs.n {
+            let v = if i < 0 { v1 } else { hast::at(a, vargs, i) };
+            if v < 0 { continue; }
+            // (each variable from outside the loop in it, viewing one now)
+            for q in 0..a.nodes.len {
+                let r = a.nodes[q];
+                if r.pos < a.nodes[v].pos || r.end > a.nodes[v].end || failed(g) { continue; }
+                match r.e { Ident _ => {}, _ => { continue; } }
+                if g.nres[q] != R_LOCAL || g.nty[q] < 0 || !holds_view(g, g.nty[q]) { continue; }
+                let sk = lookup_by_offset(g, g.naux[q]);
+                if sk < 0 || g.scopes[sk].gsv < 0 || a.toks[g.scopes[sk].name].pos >= lo { continue; }
+                no_gs_store(g, a, src, q, g.nty[q], r.pos);
+            }
         }
     }
 }
@@ -362,33 +379,79 @@ fn nested_gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64) 
     let hi = a.decls[fi.decl].end;
     for q in 0..a.nodes.len {
         let n = a.nodes[q];
-        if n.pos < lo || n.end > hi { continue; }
+        if n.pos < lo || n.end > hi || failed(g) { continue; }
+        // The values stored: assigned to a field or element, or pushed or
+        // appended into an array.
+        var v1 = -1;
+        var vargs = hast::List { first: 0, n: 0 };
         match n.e {
             Assign x => {
                 if x.lhs.n != 1 || x.rhs.n != 1 { continue; }
                 match a.nodes[hast::at(a, x.lhs, 0)].e { Ident _ => { continue; }, _ => {} }
-                let r = hast::at(a, x.rhs, 0);
-                match a.nodes[r].e {
-                    Ident v => {
-                        if v.name.parts != 1 { continue; }
-                        let nm = name_text(a, src, v.name.tok);
-                        if declared_within(a, src, lo, hi, nm) { continue; }
-                        var k = g.scopes.len - 1;
-                        while k >= 0 && name_text(a, src, g.scopes[k].name) != nm { k--; }
-                        if k < 0 { continue; }
-                        let gv = ref_gsv(g, k);
-                        if gv < 0 { continue; }
-                        var m: u8[>..] = [];
-                        format(m, f"calling {name_text(a, src, fi.name)} stores {nm}, a reference into {name_text(a, src, g.scopes[gv].name)}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored");
-                        error(g, a.nodes[e].pos, m);
-                        return;
-                    },
-                    _ => {},
-                }
+                v1 = hast::at(a, x.rhs, 0);
+            },
+            Call c => {
+                match a.nodes[c.callee].e { Dot d => { let w = name_text(a, src, d.name); if w == "push" || w == "append" { vargs = c.args; } }, _ => {} }
+            },
+            _ => {},
+        }
+        for i in -1..vargs.n {
+            let v = if i < 0 { v1 } else { hast::at(a, vargs, i) };
+            if v < 0 { continue; }
+            let id, gv = captured_gs_in(g, a, src, a.nodes[v].pos, a.nodes[v].end, lo, hi);
+            if id < 0 { continue; }
+            var m: u8[>..] = [];
+            format(m, f"calling {name_text(a, src, fi.name)} stores {src[a.nodes[id].pos..a.nodes[id].end]}, a reference into {name_text(a, src, g.scopes[gv].name)}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored");
+            error(g, a.nodes[e].pos, m);
+            return;
+        }
+    }
+}
+
+// In [vlo, vhi) of a nested body spanning [lo, hi): the first variable it
+// captures that views a grow-shrink array now, and the array's scope; or
+// -1.
+fn captured_gs_in(g: Prog&, a: hast::Ast&, src: const u8[:], vlo: i64, vhi: i64, lo: i64, hi: i64) -> i64, i64 {
+    for q in 0..a.nodes.len {
+        let n = a.nodes[q];
+        if n.pos < vlo || n.end > vhi { continue; }
+        match n.e {
+            Ident v => {
+                if v.name.parts != 1 { continue; }
+                let nm = name_text(a, src, v.name.tok);
+                if declared_within(a, src, lo, hi, nm) { continue; }
+                var k = g.scopes.len - 1;
+                while k >= 0 && name_text(a, src, g.scopes[k].name) != nm { k--; }
+                if k < 0 { continue; }
+                let gv = ref_gsv(g, k);
+                if gv >= 0 { return q, gv; }
             },
             _ => {},
         }
     }
+    return -1, -1;
+}
+
+// A nested body rebinding a variable it captures to a view of a grow-shrink
+// array it also captures (`s = related[..]`): from the call on, the
+// variable views it (§5.2).
+fn nested_gs_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], lhs: i64, rhs: i64, lo: i64, hi: i64) {
+    var nm: const u8[:] = "";
+    match a.nodes[lhs].e { Ident q => { if q.name.parts != 1 { return; } nm = name_text(a, src, q.name.tok); }, _ => { return; } }
+    if declared_within(a, src, lo, hi, nm) { return; }
+    var arr = -1;
+    match a.nodes[rhs].e { Slice x => { arr = x.obj; }, Ident _ => { arr = rhs; }, _ => { return; } }
+    var an: const u8[:] = "";
+    match a.nodes[arr].e { Ident q => { if q.name.parts != 1 { return; } an = name_text(a, src, q.name.tok); }, _ => { return; } }
+    var k = g.scopes.len - 1;
+    while k >= 0 && name_text(a, src, g.scopes[k].name) != nm { k--; }
+    var ka = g.scopes.len - 1;
+    while ka >= 0 && name_text(a, src, g.scopes[ka].name) != an { ka--; }
+    if k < 0 || ka < 0 || g.scopes[k].is_ref { return; }
+    let at = g.types[settle(g, g.scopes[ka].ty)];
+    var gv = -1;
+    if at.k == TK.Arr && at.b == A_GROWSHRINK { gv = ka; } else { gv = ref_gsv(g, ka); }
+    if gv >= 0 { g.scopes[k].gsv = gv; g.scopes[k].rback = false; }
 }
 
 // The root of a reference result's value e (§7.3, §9.2): a place names its
