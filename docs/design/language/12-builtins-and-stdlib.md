@@ -25,7 +25,7 @@ is an error):
 | `qget` | `qget<T>(ms: i64) -> T, bool` | Timed dequeue waiting up to `ms` milliseconds (§11.2). |
 | `qpoll` | `qpoll<T>() -> T, bool` | Non-blocking poll on $T$'s queue (§11.2). |
 | `qlimit` | `qlimit<T>(n: i64)` | Sets maximum message limit for $T$'s queue (§11.2). |
-| `to_bytes` | `to_bytes(a) -> u8[>..]` | Serializes array `a` into its image: its packed layout (§13), little-endian (§3.9). |
+| `to_bytes` | `to_bytes(a) -> u8[>..]` | Serializes array `a` into its image: the payload's byte length as a ULEB128 varint, then the payload, `a`'s packed layout (§13), little-endian (§3.9). |
 | `to_bytes` | `to_bytes(a, out)` | Appends serialized image of `a` into growable byte array `out`. |
 | `bytes_of` | `bytes_of(a) -> const u8[:]` | Read-only byte view directly exposing the element region of `a` (§3.9, §9.5). |
 | `from_bytes` | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | Validates binary image `b` and constructs a verified container (§9.4). |
