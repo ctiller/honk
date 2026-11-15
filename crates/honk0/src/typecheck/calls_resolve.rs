@@ -1,6 +1,6 @@
 use super::state::*;
 use crate::ast::*;
-use crate::builtins::{BF_MEMBER, BF_PROPERTY, lookup_builtin};
+use crate::builtins::{BF_MEMBER, BF_PROPERTY, lookup_builtin, method_only};
 use crate::clone::clone_node;
 
 /// The builtin a call's name may mean: the global namespace's, written
@@ -238,7 +238,8 @@ impl<'a> TypeCheck<'a> {
                 _ => {}
             }
         }
-        let bd = lookup_builtin(global_leaf(&name));
+        // A free call names no method-only member (§12).
+        let bd = lookup_builtin(global_leaf(&name)).filter(|d| !method_only(d));
         if !cands.is_empty() {
             let mut nopre: Option<NodeId> = None;
             let entryreach = self.reachable;

@@ -160,6 +160,22 @@ GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
     gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
 }
 
+/* A failed check (effects §3.3) whose Check member is k (GS_FAIL_KIND)
+   with operands a, b and c; the default abort reports err's message. */
+GS_API GS_NORETURN void gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err,
+                                     const char *file, int line) {
+    GS_FAIL_KIND(k, a, b, c);
+    gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
+}
+
+/* gs_checkfail with the caller's message (range_index, check_length). */
+GS_API GS_NORETURN void gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c,
+                                         const uint8_t *msg, int64_t len, const char *file,
+                                         int line) {
+    GS_FAIL_KIND(k, a, b, c);
+    gs_fail(msg, len, file, line);
+}
+
 GS_API GS_NORETURN void gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
     GS_FAIL_KIND(8, 0, 0, 0);
     gs_fail((const char *)msg, len, file, line);

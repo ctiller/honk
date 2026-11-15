@@ -481,7 +481,6 @@ fn removed_str(ast: &mut Ast) -> bool {
         if let NodeKind::Call { callee, .. } = &ast.nodes[n].kind
             && matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "str" && ns.is_empty())
             && !ast.surface.fliterals.contains(&n)
-            && !in_stdlib(ast, ast.nodes[n].line)
         {
             let l = ast.nodes[n].line;
             return report(ast, l, "unknown function: str".into());

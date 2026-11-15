@@ -419,7 +419,7 @@ impl<'a> CodeGen<'a> {
             self.l(format!("int64_t {t} = {cv};"));
             let loc = self.loc_args(line);
             self.l(format!(
-                "if ({t} < 0 || {t} > (int64_t)UINT32_MAX) gs_abort(GS_E_CAPRANGE, {loc});"
+                "if ({t} < 0 || {t} > (int64_t)UINT32_MAX) gs_checkfail(3, {t}, 0, 0, GS_E_CAPRANGE, {loc});"
             ));
             let top = self.top(stk);
             self.l(format!("*(gs_u32 *){top} = (uint32_t){t};"));

@@ -103,13 +103,13 @@ macro_rules! def {
 }
 
 pub const BUILTIN_DEFS: [BuiltinDef; 35] = [
-    def!(BuiltinKind::Print, "print", 0, 99, "", "", 0, "", 0),
-    def!(BuiltinKind::Str, "str", 0, 99, "", "", 0, "", 0),
+    def!(BuiltinKind::Print, "print", 0, 255, "", "", 0, "", 0),
+    def!(BuiltinKind::Str, "str", 0, 255, "", "", 0, "", 0),
     def!(
         BuiltinKind::Format,
         "format",
         1,
-        99,
+        256,
         "",
         "",
         BR_GROWABLE,
@@ -384,6 +384,16 @@ pub const BUILTIN_DEFS: [BuiltinDef; 35] = [
 
 pub fn lookup_builtin(name: &str) -> Option<&'static BuiltinDef> {
     BUILTIN_DEFS.iter().find(|d| d.name == name)
+}
+
+/// An array member reached by method syntax alone (language §7.1, §12):
+/// every call member but format, to_bytes and bytes_of, also functions.
+pub fn method_only(d: &BuiltinDef) -> bool {
+    d.flags & (BF_MEMBER | BF_PROPERTY) == BF_MEMBER
+        && !matches!(
+            d.kind,
+            BuiltinKind::Format | BuiltinKind::ToBytes | BuiltinKind::BytesOf
+        )
 }
 
 pub fn builtin_of(kind: BuiltinKind) -> &'static BuiltinDef {

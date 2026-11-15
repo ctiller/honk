@@ -13,6 +13,10 @@ fn scalars(bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count()
 }
 
+/// Tools §7.2's limit: a literal of more than 255 parts may be refused.
+const FSTR_PARTS_LIMIT: &str =
+    "an interpolated literal has more than 255 parts, the limit (tools §7.2)";
+
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
@@ -107,6 +111,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         self.fstr_text(text, line, &mut parts);
+        if parts.len() > 255 {
+            self.fail_at(line, FSTR_PARTS_LIMIT);
+        }
         let callee = self.ast.new_node(
             NodeKind::Ident {
                 name: "str".into(),
