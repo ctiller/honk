@@ -12,6 +12,7 @@ import .places;
 import .nestsum;
 import .decls;
 import .nested;
+import .instances;
 
 // An excl lend of a call's argument while another argument reaches the
 // same storage (§9.6). Another argument lending a variable that holds
@@ -434,6 +435,23 @@ fn declared_right(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64) -> i64 {
         },
         // (an owned field: the right of what reaches it)
         Dot d => { if g.nref[p] { return 3; } return declared_right(g, a, src, d.obj); },
+        // A result written `T&` grants what the returned expression does,
+        // a parameter's specialized to its argument's (§9.7): the least
+        // right of the arguments it may be rooted in.
+        Call c => {
+            if g.nres[p] != R_FN || g.naux[p] < 0 || g.naux[p] >= g.fns.len { return 3; }
+            let fi = g.fns[g.naux[p]];
+            if fi.ret < 0 || g.types[fi.ret].k != TK.Ref || g.types[fi.ret].b != 0 { return 3; }
+            var r = 3;
+            for i in 0..c.args.n {
+                if i >= fi.n { continue; }
+                let pt = g.pinfo[fi.first + i].ty;
+                if pt < 0 || g.types[pt].k != TK.Ref || g.types[pt].b != 0 { continue; }
+                let h = declared_right(g, a, src, strip_excl(a, hast::at(a, c.args, i)));
+                if h < r { r = h; }
+            }
+            return r;
+        },
         _ => {},
     }
     return 3;
@@ -453,8 +471,20 @@ fn lend_rights(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::Li
         if have >= 2 { continue; }
         let pt = g.pinfo[fi.first + extra + i].ty;
         if pt < 0 || g.types[pt].k != TK.Ref || g.types[pt].b == 1 { continue; }
-        var need = g.types[pt].b;
-        if need == 0 && fi.decl >= 0 && grows_param(a, src, fi.decl, g.pinfo[fi.first + extra + i].name) { need = 2; }
+        let need = g.types[pt].b;
+        // An inferred append right fails that specialization of the body,
+        // reported at the growth it does not grant (§9.7, as §9.5's).
+        if need == 0 && fi.decl >= 0 {
+            let site = grows_param(g, a, src, fi.decl, g.pinfo[fi.first + extra + i].name, 0);
+            if site >= 0 {
+                var m: u8[>..] = [];
+                var recv = site;
+                match a.nodes[site].e { Call c => { match a.nodes[c.callee].e { Dot dd => { recv = dd.obj; }, _ => {} } }, _ => {} }
+                format(m, f"growing {src[a.nodes[recv].pos..a.nodes[recv].end]} needs the append right");
+                error(g, a.nodes[site].pos, m);
+                return;
+            }
+        }
         if need <= have { continue; }
         var m: u8[>..] = [];
         format(m, f"lending {src[a.nodes[x].pos..a.nodes[x].end]} needs the {if need == 3 { "excl" } else { "append" }} right");
@@ -463,9 +493,10 @@ fn lend_rights(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::Li
     }
 }
 
-// Whether function declaration d's body grows its parameter named at pn:
-// a push, append, or growing resize of it (§9.7's inferred right).
-fn grows_param(a: hast::Ast&, src: const u8[:], d: i64, pn: i64) -> bool {
+// Where function declaration d's body grows its parameter named at pn (a
+// push, append, or growing resize of it, §9.7's inferred right), or -1.
+fn grows_param(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, pn: i64, depth: i64) -> i64 {
+    if depth > 8 { return -1; }
     let lo = a.decls[d].pos;
     let hi = a.decls[d].end;
     for k in 0..a.nodes.len {
@@ -474,10 +505,12 @@ fn grows_param(a: hast::Ast&, src: const u8[:], d: i64, pn: i64) -> bool {
         match n.e {
             Call c => {
                 match a.nodes[c.callee].e {
+                    // (lent on to a function whose body grows it)
+                    Ident fq => { if fq.name.parts == 1 { let at = passes_on(g, a, src, fq.name.tok, c.args, pn, depth); if at >= 0 { return at; } } },
                     Dot dd => {
                         let w = name_text(a, src, dd.name);
                         if !(w == "push" || w == "append" || (w == "resize" && c.args.n == 2)) { continue; }
-                        match a.nodes[dd.obj].e { Ident q => { if q.name.parts == 1 && same_name(a, src, q.name.tok, pn) { return true; } }, _ => {} }
+                        match a.nodes[dd.obj].e { Ident q => { if q.name.parts == 1 && same_name(a, src, q.name.tok, pn) { return k; } }, _ => {} }
                     },
                     _ => {},
                 }
@@ -485,19 +518,59 @@ fn grows_param(a: hast::Ast&, src: const u8[:], d: i64, pn: i64) -> bool {
             _ => {},
         }
     }
-    return false;
+    return -1;
+}
+
+// Where a call of the function named at tok passes pn, as an argument to
+// an unwritten-right reference parameter, to a body that grows it, or -1.
+fn passes_on(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, args: hast::List, pn: i64, depth: i64) -> i64 {
+    for i in 0..args.n {
+        match a.nodes[hast::at(a, args, i)].e {
+            Ident q => {
+                if q.name.parts != 1 || !same_name(a, src, q.name.tok, pn) { continue; }
+                for f in 0..g.fns.len {
+                    let fi = g.fns[f];
+                    if fi.decl < 0 || fi.name < 0 || fi.tmpl >= 0 || i >= fi.n || !same_name(a, src, fi.name, tok) { continue; }
+                    let pt = g.pinfo[fi.first + i].ty;
+                    if pt < 0 || g.types[pt].k != TK.Ref || g.types[pt].b != 0 { continue; }
+                    let at = grows_param(g, a, src, fi.decl, g.pinfo[fi.first + i].name, depth + 1);
+                    if at >= 0 { return at; }
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
 }
 
 // The local just bound from init by a declared reference: what init is,
 // a local declared with a lesser right, cannot lend it more (§9.6).
 fn rebind_right(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) {
     let kn = g.scopes.len - 1;
-    if kn < 0 || !g.scopes[kn].wright || failed(g) { return; }
+    if kn < 0 || failed(g) { return; }
     let x = strip_excl(a, init);
     let have = declared_right(g, a, src, x);
+    // An unannotated reference takes its initializer's right (§9.7).
+    if !g.scopes[kn].wright {
+        if g.scopes[kn].is_ref && !is_excl(a, init) && have < 2 && have != 1 { g.scopes[kn].right = have; g.scopes[kn].wright = true; }
+        return;
+    }
     let need = g.scopes[kn].right;
     if have >= need || x == init && is_excl(a, init) { return; }
     var m: u8[>..] = [];
     format(m, f"lending {src[a.nodes[x].pos..a.nodes[x].end]} needs the {if need == 3 { "excl" } else { "append" }} right");
     error(g, a.nodes[x].pos, m);
+}
+
+// A binding declared dt and initialized by init: an excl lend needs an
+// excl destination, and an excl destination an excl lend (§9.6).
+fn excl_binding(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64, dt: i64) {
+    let u = g.types[dt];
+    let dest = (u.k == TK.Ref || u.k == TK.Opt) && u.a >= 0 && u.b == 3;
+    if is_excl(a, init) && !dest { excl_lend_error(g, a, src, init); return; }
+    if dest && u.k == TK.Ref && !is_excl(a, init) && !excl_result(g, init) && is_place(g, a, init) {
+        var m: u8[>..] = [];
+        format(m, f"lending {src[a.nodes[init].pos..a.nodes[init].end]} to an excl reference needs excl");
+        error(g, a.nodes[init].pos, m);
+    }
 }
