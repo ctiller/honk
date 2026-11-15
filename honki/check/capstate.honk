@@ -151,11 +151,12 @@ fn perform_shrinks(g: Prog&, a: hast::Ast&, e: i64) {
     if mi >= 0 { shrink_states(g, a, e, inst, mi, g.mems[mi].name, -1, -1); }
 }
 
-// A call e of function f (or a format overload an interpolated literal
-// runs at e): the states the members it performs, directly or through the
-// functions it calls (a few levels), shrink, of the instances in scope.
-fn fn_state_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, alo: i64, ahi: i64, depth: i64) {
-    if failed(g) || f < 0 || depth > 2 || g.fns[f].decl < 0 || g.fns[f].outer >= 0 { return; }
+// The states (instance, parameter pairs on out) a call of function f
+// shrinks: those the members it performs shrink, directly, through the
+// functions it calls or the format overloads its interpolated literals
+// run (a few levels), of the instances in scope.
+fn fn_states(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, depth: i64, out: i64[>..]&) {
+    if f < 0 || depth > 2 || g.fns[f].decl < 0 || g.fns[f].outer >= 0 { return; }
     let lo = a.decls[g.fns[f].decl].pos;
     let hi = a.decls[g.fns[f].decl].end;
     for k in 0..a.nodes.len {
@@ -173,12 +174,21 @@ fn fn_state_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, a
                             let inst = g.types[ic].a;
                             let m = find_member(g, a, src, cap, q.name.tok + 2);
                             if m < 0 { continue; }
-                            shrink_states(g, a, e, inst, g.insts[inst].mfirst + (m - g.caps[cap].first), g.fns[f].name, alo, ahi);
+                            let sm = g.mems[g.insts[inst].mfirst + (m - g.caps[cap].first)].sshr;
+                            for p in 0..64 { if (sm >> p) & 1 == 1 { out.push(inst); out.push(p); } }
                         } else if q.name.parts == 1 {
-                            for u in 0..g.fns.len { if g.fns[u].outer < 0 && g.fns[u].tmpl < 0 && u != f && name_text(a, src, g.fns[u].name) == name_text(a, src, q.name.tok) { fn_state_shrinks(g, a, src, e, u, alo, ahi, depth + 1); } }
+                            for u in 0..g.fns.len { if g.fns[u].outer < 0 && g.fns[u].tmpl < 0 && u != f && name_text(a, src, g.fns[u].name) == name_text(a, src, q.name.tok) { fn_states(g, a, src, u, depth + 1, out); } }
                         }
                     },
                     _ => {},
+                }
+            },
+            FStr x => {
+                for i in 0..x.parts.n {
+                    let p = hast::at(a, x.parts, i);
+                    if g.nty[p] < 0 { continue; }
+                    let h = fmt_fn(g, settle(g, g.nty[p]));
+                    if h >= 0 && h != f { fn_states(g, a, src, h, depth + 1, out); }
                 }
             },
             _ => {},
@@ -186,16 +196,96 @@ fn fn_state_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, a
     }
 }
 
-// An interpolated literal e: each part's format overload runs at e, a
-// call whose later parts are live while it does (§3.7, §5.1 rule 1).
+// A call e of function f: a shrink of each state it shrinks, its
+// arguments live but the span [alo, ahi) (§5.1 rule 1).
+fn fn_state_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, alo: i64, ahi: i64, depth: i64) {
+    if failed(g) || f < 0 { return; }
+    var sts: i64[>..] = [];
+    fn_states(g, a, src, f, depth, sts);
+    var i = 0;
+    while i < sts.len {
+        let r = state_root(g, a, sts[i], sts[i + 1]);
+        i += 2;
+        if r.name < 0 { continue; }
+        let n = g.shrinks.len;
+        note_shrink_at(g, e, r, M_CALL);
+        if g.shrinks.len > n { g.shrinks[n].callee = g.fns[f].name; g.shrinks[n].alo = alo; g.shrinks[n].ahi = ahi; }
+    }
+}
+
+// The format overloads rendering a value of type t runs: its own, and
+// those of what it holds (fields, elements, payloads, what it refers to).
+fn render_hooks(g: Prog&, t: i64, depth: i64, out: i64[>..]&) {
+    if t < 0 || depth > 6 { return; }
+    let st = settle(g, t);
+    let h = fmt_fn(g, st);
+    if h >= 0 { for x in out { if x == h { return; } } out.push(h); return; }
+    let u = g.types[st];
+    match u.k {
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { render_hooks(g, g.flds[si.first + i].ty, depth + 1, out); } },
+        Enum => { let en = g.enums[u.a]; for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { render_hooks(g, g.flds[vi.ffirst + j].ty, depth + 1, out); } } },
+        Variant => { let vi = g.vars[g.enums[u.a].first + u.b]; for j in 0..vi.fn_ { render_hooks(g, g.flds[vi.ffirst + j].ty, depth + 1, out); } },
+        Array => { render_hooks(g, u.a, depth + 1, out); },
+        Arr => { render_hooks(g, u.a, depth + 1, out); },
+        Slice => { render_hooks(g, u.a, depth + 1, out); },
+        Ref => { render_hooks(g, u.a, depth + 1, out); },
+        Opt => { render_hooks(g, u.a, depth + 1, out); },
+        _ => {},
+    }
+}
+
+// Whether the value of part p may refer into state root r.
+fn refers_into(g: Prog&, a: hast::Ast&, p: i64, r: Root) -> bool {
+    let x = root(g, a, p);
+    if x.name == r.name && x.depth == r.depth { return true; }
+    if is_place(g, a, p) { let o = owner(g, a, p); if o.name == r.name && o.depth == r.depth { return true; } }
+    let pr = place_root(a, p);
+    let k = if pr >= 0 { scope_of(g, pr) } else { -1 };
+    return k >= 0 && rooted_in(g, g.scopes[k], r);
+}
+
+// An interpolated literal e: each part's format overloads run at e, a call
+// whose later parts are live while it does (§3.7, §5.1 rule 1); a part
+// that itself refers into a state they shrink is rendered across it.
 fn fstr_state_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, parts: hast::List) {
     for i in 0..parts.n {
         let p = hast::at(a, parts, i);
         match a.nodes[p].e { FStrText _ => { continue; }, _ => {} }
-        if g.nty[p] < 0 { continue; }
-        let h = fmt_fn(g, settle(g, g.nty[p]));
-        if h >= 0 { fn_state_shrinks(g, a, src, e, h, a.nodes[e].pos, a.nodes[p].end, 0); }
+        if g.nty[p] < 0 || failed(g) { continue; }
+        var hs: i64[>..] = [];
+        render_hooks(g, g.nty[p], 0, hs);
+        // (a part's own overload taking it by value gets a copy: nothing of
+        // it is read across the call)
+        let own = fmt_fn(g, settle(g, g.nty[p]));
+        let whole = own >= 0 && g.fns[own].n > 1 && g.types[g.pinfo[g.fns[own].first + 1].ty].k != TK.Ref;
+        for h in hs {
+            var sts: i64[>..] = [];
+            fn_states(g, a, src, h, 0, sts);
+            var j = 0;
+            while j < sts.len {
+                let r = state_root(g, a, sts[j], sts[j + 1]);
+                let gs = state_growshrink(g, a, sts[j], sts[j + 1]);
+                j += 2;
+                if r.name < 0 || (h == own && whole) || !refers_into(g, a, p, r) { continue; }
+                let stx = state_text(g, a, src, r.name);
+                var m: u8[>..] = [];
+                format(m, f"cannot call {name_text(a, src, g.fns[h].name)}, which shrinks {stx}: the interpolated literal runs it in the middle of rendering {src[a.nodes[p].pos..a.nodes[p].end]}, which may refer into {stx} ({if gs { "§5.2" } else { "§5.1" }})");
+                error(g, a.nodes[e].pos, m);
+                return;
+            }
+            fn_state_shrinks(g, a, src, e, h, a.nodes[e].pos, a.nodes[p].end, 0);
+        }
     }
+}
+
+// Whether instance inst's state parameter p is a grow-shrink array.
+fn state_growshrink(g: Prog&, a: hast::Ast&, inst: i64, p: i64) -> bool {
+    let ii = g.insts[inst];
+    if ii.han < 0 || g.hans[ii.han].pfirst < 0 { return false; }
+    let t = g.pinfo[g.hans[ii.han].pfirst + p].ty;
+    if t < 0 { return false; }
+    let u = g.types[settle(g, t)];
+    return u.k == TK.Arr && u.b == A_GROWSHRINK;
 }
 
 // How a shrink of state root r names it: `inst.state`, or the
