@@ -37,6 +37,18 @@ changing one or both.
   place of the standard library's defaults that call native code: writes go
   to the output trace, and what a run reads (standard input, arguments,
   files, the clock) comes from its inputs and its tape.
+* **Threads** (language §11.2) run in `honki` as workers interleaved with
+  the main program, sharing its globals and queues. A thread runs until it
+  pauses: at `qget` while its queue is empty, at `thread_wait` while the
+  worker it names runs, at `sleep_ms`, at a `qput` the queue's limit
+  refuses, or at a `qpoll` finding its queue empty. `qget` and
+  `thread_wait` stay paused until they can complete; the others leave the
+  thread runnable, and their call completes as language §11.2 says when it
+  continues. At each pause the tape picks the thread that continues: the
+  next choice, reduced below the number of runnable threads, counts them
+  with the main program first and then in the order they were spawned; an
+  exhausted tape picks the first. A run in which no thread can continue is
+  stuck.
 * **Memory** is typed places (language §3.8) plus storage identities, so
   slot reuse, relocation, and stored and self-relative references (language
   §3.9, §9.4) are observable.
@@ -62,7 +74,7 @@ changing one or both.
   bytes, language §10.4's model, and a reservation of 2 GiB. SPIR-V
   declares no budget: its backend requires a program without a recursive cycle
   (language §7.8), so `Check::stack` cannot arise there. A worker's budget
-  binds compiled code alone, threads being outside `honki` (below).
+  binds a worker's calls in `honki` as in compiled code.
 * **`honkic`**, a tool of its own, translates the library's Honk source,
   its state threaded by reference and each step spending fuel from a
   counter, into Lean state-passing functions (proofs §4.3). The library is
@@ -73,6 +85,5 @@ Design debt: how the tape reaches a program's own `extern fn` (language
 reacts to it, is not yet designed; a run calling one is outside `honki`
 until it is. Whether implementations
 may choose among several permitted float results, as SPIR-V allows, with
-`honki` choosing by the tape, is undecided. Threads (language §11.2) are
-outside `honki`; interactions across threads and programs may get a proof
-language of their own.
+`honki` choosing by the tape, is undecided. Interactions across threads
+and programs may get a proof language of their own.
