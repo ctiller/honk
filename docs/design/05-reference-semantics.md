@@ -46,9 +46,11 @@ changing one or both.
   thread runnable, and their call completes as language §11.2 says when it
   continues. At each pause the tape picks the thread that continues: the
   next choice, reduced below the number of runnable threads, counts them
-  with the main program first and then in the order they were spawned; an
-  exhausted tape picks the first. A run in which no thread can continue is
-  stuck.
+  from the thread after the one that paused, in turn (the main program
+  first and then the workers in the order they were spawned, wrapping
+  around); an exhausted tape picks the first of them, so that a thread that
+  polls lets each other runnable thread continue. A run in which no thread
+  can continue is stuck.
 * **Memory** is typed places (language §3.8) plus storage identities, so
   slot reuse, relocation, and stored and self-relative references (language
   §3.9, §9.4) are observable.
