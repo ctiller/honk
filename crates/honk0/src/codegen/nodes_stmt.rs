@@ -568,7 +568,7 @@ impl<'a> CodeGen<'a> {
                 let (nn, cap, loc_a) = (self.t(), self.limited_cap(&lv), self.loc_args(ln));
                 self.l(format!("int64_t {nn} = (int64_t)*(gs_u32 *)({src} + 4);"));
                 self.l(format!(
-                    "if ({nn} > {cap}) gs_abort(GS_E_CAPACITY, {loc_a});"
+                    "if ({nn} > {cap}) gs_checkfail(3, {nn}, {cap}, 0, GS_E_CAPACITY, {loc_a});"
                 ));
                 self.l(format!("*(gs_u32 *)(({}) + 4) = (uint32_t){nn};", lv.s));
                 let sub_ty = self.ast.types[t].array_sub().expect("a limited array");

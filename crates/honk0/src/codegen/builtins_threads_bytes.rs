@@ -396,7 +396,7 @@ impl<'a> CodeGen<'a> {
             let (ol, largs, cap) = (self.t(), self.loc_args(ln), self.limited_cap(lv));
             let eaddr = self.elem_addr(&v, &ol);
             self.l(format!(
-                "int64_t {ol} = {};\nif ({ol} + {n} > {cap}) gs_abort(GS_E_CAPACITY, {largs});",
+                "int64_t {ol} = {};\nif ({ol} + {n} > {cap}) gs_checkfail(3, {ol} + {n}, {cap}, 0, GS_E_CAPACITY, {largs});",
                 v.len
             ));
             self.l(format!("{copy_fn}({eaddr}, {src}, (size_t){n});"));

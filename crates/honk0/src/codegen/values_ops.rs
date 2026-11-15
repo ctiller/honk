@@ -647,7 +647,7 @@ impl<'a> CodeGen<'a> {
         if !self.ast.nodes[se].nobc {
             let largs = self.loc_args(self.ast.nodes[se].line);
             self.l(format!(
-                "if ({lov} < 0 || {hiv} < {lov} || {hiv} > {lenv}) gs_abort(GS_E_SLICE, {largs});"
+                "if ({lov} < 0 || {hiv} < {lov} || {hiv} > {lenv}) gs_checkfail(2, {lov}, {hiv}, {lenv}, GS_E_SLICE, {largs});"
             ));
         }
 
