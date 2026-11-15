@@ -36,7 +36,9 @@ changing one or both.
 * `honki` defines the **platform capabilities** (effects §3.5) itself, in
   place of the standard library's defaults that call native code: writes go
   to the output trace, and what a run reads (standard input, arguments,
-  files, the clock) comes from its inputs and its tape (§5.5).
+  files, the clock) comes from its inputs and its tape (§5.5). With no
+  handler installed, the environment `Env` reads is one of the run's
+  inputs, and a call of `Process` is outside `honki`.
 * **Threads** (language §11.2) run in `honki` interleaved, as §5.5 says.
 * **Memory** is typed places (language §3.8) plus storage identities, so
   slot reuse, relocation, and stored and self-relative references (language

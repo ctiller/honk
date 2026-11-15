@@ -32,6 +32,12 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 }
 ```
 
+A bare member call of a generic capability (`Emit::emit(42)` for `Emit<T>`)
+names one of the instantiations that the enclosing `with`s install or the
+function's written row names, the arguments choosing among them as for an
+overload set (language §7.1); with no candidate, `T` is inferred from the
+arguments (language §7.7).
+
 * `/ {}` is the empty row.
 * `pub` functions state their unhandled row explicitly (omitting `/ ...` on
   a `pub fn` means `/ {}`).
