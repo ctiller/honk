@@ -640,6 +640,9 @@ pub struct TypeCheck<'a> {
     pub litchecks: Vec<LitCheck>,
     pub litrecord: bool,
     pub contextualfloats: HashSet<NodeId>,
+    /// The numeric destination of an all-literal region's call, its
+    /// result type once its function is checked (§6.4).
+    pub region_want: Option<TypeId>,
     /// The argument a call's recheck is checking (resolve_call).
     pub redo: Option<NodeId>,
     /// Each call's arguments as its last discovery found them.

@@ -563,6 +563,9 @@ impl<'a> Lowerer<'a> {
         } else {
             String::new()
         };
+        if unwinds && super::exits::literal_region(self.ast, &members, body) {
+            self.ast.surface.lit_regions.insert(region.clone());
+        }
         for m in &members {
             self.next += 1;
             let name = format!("__honk_op_{}_{}_{}", mangle(&effect), m.name, self.next);

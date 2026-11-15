@@ -438,6 +438,17 @@ impl<'a> TypeCheck<'a> {
             }
             self.ast.fnspecs[spec].rets_known = true;
         }
+        if !self.ast.fnspecs[spec].rets_known
+            && self
+                .ast
+                .surface
+                .lit_regions
+                .contains(&self.ast.functions[sf].name)
+            && let Some(t) = self.region_want.take()
+        {
+            self.ast.fnspecs[spec].rets.push(t);
+            self.ast.fnspecs[spec].rets_known = true;
+        }
 
         if self.ast.fnspecs[spec].body.is_none() {
             let body_node = self.ast.functions[sf].body.unwrap();

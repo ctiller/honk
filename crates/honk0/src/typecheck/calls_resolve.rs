@@ -122,6 +122,17 @@ impl<'a> TypeCheck<'a> {
             ),
             _ => unreachable!(),
         };
+        // An all-literal region adapts to its numeric destination (§6.4).
+        self.region_want = match &self.ast.nodes[callee].kind {
+            NodeKind::Ident { name, .. } if self.ast.surface.lit_regions.contains(name) => expected
+                .filter(|&t| {
+                    matches!(
+                        self.ast.types[t].kind,
+                        TypeKind::PrimInt(_) | TypeKind::PrimFloat { .. }
+                    )
+                }),
+            _ => None,
+        };
         if !implicit {
             for t in tyargs_list {
                 self.const_names_in(t);

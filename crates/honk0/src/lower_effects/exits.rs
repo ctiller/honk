@@ -74,3 +74,67 @@ fn become_never(ast: &mut Ast, n: NodeId) {
         ast.nodes[n].kind = ast.nodes[v].kind.clone();
     }
 }
+
+/// Whether a region's value is all literals: its body's tail and every
+/// `unwind` value in `members` (language §6.4 rule 5, the unwinds counting
+/// as branches), so it adapts to its destination.
+pub fn literal_region(ast: &Ast, members: &[HandlerMember], body: NodeId) -> bool {
+    let mut vals = Vec::new();
+    for m in members {
+        unwind_values(ast, m.body, &mut vals);
+    }
+    let tail = match &ast.nodes[body].kind {
+        NodeKind::Block { tail, .. } => *tail,
+        _ => None,
+    };
+    tail.is_some_and(|t| adapts(ast, t))
+        && vals.into_iter().all(|v| v.is_some_and(|v| adapts(ast, v)))
+}
+
+/// The value of each `unwind` in `n` outside nested functions.
+fn unwind_values(ast: &Ast, n: NodeId, out: &mut Vec<Option<NodeId>>) {
+    if let NodeKind::Return { vals, from, .. } = &ast.nodes[n].kind
+        && from == EXIT_UNWIND
+    {
+        out.push(if vals.len() == 1 { Some(vals[0]) } else { None });
+    }
+    if matches!(ast.nodes[n].kind, NodeKind::FnDecl(_)) {
+        return;
+    }
+    let mut kids = Vec::new();
+    children(ast, n, |c| kids.push(c));
+    for c in kids {
+        unwind_values(ast, c, out);
+    }
+}
+
+/// Whether `n` is literal-like: a numeric literal, or branches and
+/// arithmetic all of them (language §6.4).
+fn adapts(ast: &Ast, n: NodeId) -> bool {
+    use crate::token::TType as T;
+    match &ast.nodes[n].kind {
+        NodeKind::IntLit { .. } | NodeKind::FltLit { .. } => true,
+        NodeKind::Unary { op, expr } => matches!(op, T::Minus | T::BitNot) && adapts(ast, *expr),
+        NodeKind::Binary { op, lhs, rhs } => match op {
+            T::Shl | T::Shr => adapts(ast, *lhs),
+            T::Plus | T::Minus | T::Mul | T::Div | T::Mod | T::BitAnd | T::BitOr | T::Xor => {
+                adapts(ast, *lhs) && adapts(ast, *rhs)
+            }
+            _ => false,
+        },
+        NodeKind::Block {
+            stmts,
+            tail: Some(t),
+            ..
+        } => stmts.is_empty() && adapts(ast, *t),
+        NodeKind::IfExpr {
+            then_b,
+            else_b: Some(e),
+            ..
+        } => adapts(ast, *then_b) && adapts(ast, *e),
+        NodeKind::MatchExpr { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| a.body.is_some_and(|b| adapts(ast, b)))
+        }
+        _ => false,
+    }
+}
