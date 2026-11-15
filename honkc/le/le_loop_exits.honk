@@ -1,0 +1,208 @@
+// `continue` and `break` that leave a region to a loop around it (honk0
+// lower_effects/loop_exits.rs; language §6.4). A region that unwinds
+// becomes a function (effects §3.2), which a loop exit cannot leave, so
+// such a loop's body becomes one too, whose result says how the iteration
+// ended:
+//
+//     while c { B }
+//
+// becomes
+//
+//     while c { fn __region_lbN() -> i64 { B'; 0 }
+//               let k = __region_lbN();
+//               if k == 1 { continue; }  if k == 2 { break; } }
+//
+// where `B'` is `B` with its own `continue` as `return 1 from
+// __region_lbN` and its own valueless `break` as `return 2 from …`. Its
+// plain `return`s still return from the enclosing function, as a region's
+// do. A loop contract's statements stay at the head of the body.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import front.clone;
+import front.clone_walk;
+import .le_state;
+import .le_handlers;
+import .le_exits;
+import .le_rows;
+import .le_catch;
+
+// Rewrites every loop whose body leaves a region by a loop exit.
+fn lower_loop_exits() {
+    var next = 0;
+    let nf = core::Core::functions().len;
+    for f in 0..nf {
+        let b = core::Core::functions()[f].body;
+        if b >= 0 { next = lx_walk(b, f, next); }
+    }
+}
+
+fn lx_loop_body(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        While w => { return w.body; },
+        LoopExpr l => { return l.body; },
+        ForLoop fl => { return fl.body; },
+        _ => { return -1; },
+    }
+}
+
+fn lx_walk(n: i64, owner: i64, next0: i64) -> i64 {
+    var next = next0;
+    match core::Core::nodes()[n].kind {
+        FnDecl d => { return next; },
+        _ => {},
+    }
+    let body = lx_loop_body(n);
+    if body >= 0 {
+        var region_exit = false;
+        var valued = false;
+        lx_scan(body, false, false, region_exit, valued);
+        if region_exit && !valued {
+            next++;
+            let lb = lx_transform(body, owner, next);
+            let lbb = core::Core::functions()[lb].body;
+            if lbb >= 0 { next = lx_walk(lbb, lb, next); }
+        }
+    }
+    let mark = core::Core::scratch().len;
+    clone::children(n) { ch => core::Core::scratch().push(ch); };
+    let kids = core::close(mark);
+    for i in 0..core::len(kids) { next = lx_walk(core::at(kids, i), owner, next); }
+    return next;
+}
+
+// Whether the `with` at `n` lowers to a function: its handler unwinds, or
+// it is a catch region (already a `__region_` function by now).
+fn lx_unwinds(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        WithExpr w => {
+            var members = w.inline_members;
+            if !w.is_inline {
+                let h = named_handler(w.handler_name);
+                if h >= 0 { members = core::Core::handlers()[h].members; }
+            }
+            for i in 0..core::len(members) {
+                if has_exit(core::Core::hmembers()[core::at(members, i)].body, exit_unwind()) { return true; }
+            }
+            return false;
+        },
+        _ => { return false; },
+    }
+}
+
+fn lx_is_region(f: i64) -> bool {
+    return core::starts_with(core::text(core::Core::functions()[f].name), "__region_");
+}
+
+// Finds the body's own loop exits: one inside a region (`region_exit`),
+// and any `break` with a value (`valued`), which this lowering leaves.
+fn lx_scan(n: i64, in_region: bool, in_block: bool, region_exit: bool&, valued: bool&) {
+    match core::Core::nodes()[n].kind {
+        Continue => { if in_region { region_exit = true; } return; },
+        Break b => {
+            if !in_block {
+                if b.v >= 0 { valued = true; }
+                if in_region { region_exit = true; }
+                return;
+            }
+        },
+        While w => { return; },
+        LoopExpr l => { return; },
+        ForLoop fl => { return; },
+        FunVal fv => { return; },
+        EarlyBlock eb => { lx_scan(eb.v, in_region, true, region_exit, valued); return; },
+        FnDecl d => {
+            let b = core::Core::functions()[d.v].body;
+            if lx_is_region(d.v) && b >= 0 { lx_scan(b, true, in_block, region_exit, valued); }
+            return;
+        },
+        WithExpr w => {
+            lx_scan(w.body, in_region || lx_unwinds(n), in_block, region_exit, valued);
+            return;
+        },
+        _ => {},
+    }
+    let mark = core::Core::scratch().len;
+    clone::children(n) { ch => core::Core::scratch().push(ch); };
+    let kids = core::close(mark);
+    for i in 0..core::len(kids) { lx_scan(core::at(kids, i), in_region, in_block, region_exit, valued); }
+}
+
+// The body's own `continue` and `break` as returns of 1 and 2 from `lb`.
+fn lx_rewrite(n: i64, in_block: bool, lb: i64) {
+    var code = 0;
+    match core::Core::nodes()[n].kind {
+        Continue => { code = 1; },
+        Break b => { if !in_block && b.v < 0 { code = 2; } },
+        While w => { return; },
+        LoopExpr l => { return; },
+        ForLoop fl => { return; },
+        FunVal fv => { return; },
+        EarlyBlock eb => { lx_rewrite(eb.v, true, lb); return; },
+        FnDecl d => {
+            let b = core::Core::functions()[d.v].body;
+            if lx_is_region(d.v) && b >= 0 { lx_rewrite(b, in_block, lb); }
+            return;
+        },
+        WithExpr w => { lx_rewrite(w.body, in_block, lb); return; },
+        _ => {},
+    }
+    let line = core::Core::nodes()[n].line;
+    if code != 0 {
+        core::Core::nodes()[n].kind = core::NodeKind.Return { vals: core::one(int_node(code, line)), from_: lb, ns: 0 };
+        return;
+    }
+    let mark = core::Core::scratch().len;
+    clone::children(n) { ch => core::Core::scratch().push(ch); };
+    let kids = core::close(mark);
+    for i in 0..core::len(kids) { lx_rewrite(core::at(kids, i), in_block, lb); }
+}
+
+// `if k == code { exit }`.
+fn lx_dispatch(k: i64, code: i64, exit: core::NodeKind, line: core::Line) -> i64 {
+    let cond = mk(core::NodeKind.Binary { op: core::TType.Eq, lhs: sident(k, line), rhs: int_node(code, line) }, line);
+    let then_b = block_node(core::one(mk(exit, line)), -1, line);
+    return mk(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: -1 }, line);
+}
+
+fn lx_is_contract(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        ContractStmt c => { return true; },
+        _ => { return false; },
+    }
+}
+
+// Makes the loop body at `body` the function `__region_lbK`; returns it.
+fn lx_transform(body: i64, owner: i64, k: i64) -> i64 {
+    let line = core::Core::nodes()[body].line;
+    var stmts = core::one(body);
+    var tail = -1;
+    match core::Core::nodes()[body].kind {
+        Block b => { stmts = b.stmts; tail = b.tail; },
+        _ => {},
+    }
+    var lead = 0;
+    while lead < core::len(stmts) && lx_is_contract(core::at(stmts, lead)) { lead++; }
+    let rm = core::Core::scratch().len;
+    for i in lead..core::len(stmts) { core::Core::scratch().push(core::at(stmts, i)); }
+    if tail >= 0 { core::Core::scratch().push(tail); }
+    let rest = core::close(rm);
+    let name = core::intern(f"__region_lb{k}");
+    let inner = block_node(rest, int_node(0, line), line);
+    lx_rewrite(inner, false, name);
+    var sf = new_function(name, core::empty(), core::one(i64_type(line)), inner, true, line);
+    sf.outer = owner;
+    let f = push_function(sf);
+    let kname = core::intern(f"__region_lbk{k}");
+    let call = scall(name, core::empty(), line);
+    let hm = core::Core::scratch().len;
+    for i in 0..lead { core::Core::scratch().push(core::at(stmts, i)); }
+    core::Core::scratch().push(mk(core::NodeKind.FnDecl { v: f }, line));
+    core::Core::scratch().push(decl_node(kname, false, -1, call, line));
+    core::Core::scratch().push(lx_dispatch(kname, 1, core::NodeKind.Continue, line));
+    core::Core::scratch().push(lx_dispatch(kname, 2, core::NodeKind.Break { v: -1 }, line));
+    let head = core::close(hm);
+    core::Core::nodes()[body].kind = core::NodeKind.Block { stmts: head, tail: -1, broken_at: -1 };
+    return f;
+}

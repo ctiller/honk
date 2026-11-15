@@ -11,6 +11,7 @@ mod exits;
 mod freeze;
 mod handlers;
 mod index_pools;
+mod loop_exits;
 mod lower;
 mod placement;
 mod receiver;
@@ -42,6 +43,7 @@ pub fn lower_effects(ast: &mut Ast) {
     crate::ast::surface::expand_groups(ast);
     exits::lower_become(ast);
     catch::lower_catches(ast);
+    loop_exits::lower_loop_exits(ast);
     if checks::check_excl_results(ast) {
         return;
     }
