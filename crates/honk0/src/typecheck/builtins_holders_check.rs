@@ -476,7 +476,8 @@ impl TypeCheck<'_> {
             return Some((call, self.callee_written(call)));
         }
         let sf = f.sf?;
-        if self.depth(Some(v)) > f.scopebase as i32 {
+        // A `with` region's body is its function's own code (effects §3.2).
+        if self.depth(Some(v)) > f.scopebase as i32 || self.is_region_fn(Some(sf)) {
             return None;
         }
         let mut call = f.call?;
