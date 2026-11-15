@@ -151,7 +151,9 @@ fn receiver_right(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
         Dot d => {
             let ot = g.nty[d.obj];
             if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b; }
-            if g.nref[e] { return field_ref_right(g, d.obj, e); }
+            // (an excl field reached through a path without excl grants at
+            // most append, §9.6)
+            if g.nref[e] { let r = field_ref_right(g, d.obj, e); return if r == 3 && !excl_path(g, a, d.obj) { 2 } else { r }; }
             return receiver_right(g, a, d.obj);
         },
         Index x => { return receiver_right(g, a, x.obj); },
@@ -232,13 +234,17 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
     let grow = m == M_PUSH || m == M_APPEND || (m == M_RESIZE && args.n == 2);
     if grow && u.b != A_LIMITED && written_right(g, a, recv) && receiver_right(g, a, recv) < 2 && !failed(g) {
         var msg: u8[>..] = [];
-        format(msg, f"growing {src[a.nodes[recv].pos..a.nodes[recv].end]} needs the append right");
-        error(g, pos, msg);
+        // (a field, by its name: the right is its declaration's)
+        var at = pos;
+        var nm = src[a.nodes[recv].pos..a.nodes[recv].end];
+        match a.nodes[recv].e { Dot d => { at = a.toks[d.name].pos; nm = name_text(a, src, d.name); }, _ => {} }
+        format(msg, f"growing {nm} needs the append right");
+        error(g, at, msg);
         return g.t_unit;
     }
     if shrink && size(g, elem) == 0 { unsupported(g, pos, "shrinking an array of zero-size elements"); }
     if shrink && receiver_borrowed(g, a, src, pos, recv, name_text(a, src, name)) { return g.t_unit; }
-    if shrink { note_shrink(g, a, e, recv, m); }
+    if shrink { note_shrink(g, a, e, recv, m); if member_shrink(g, a, src, recv) { return g.t_unit; } }
     // A shrink needs the excl right (§9.6), except a grow-shrink array's
     // shrink back to a length a let recorded (§5.2), which needs append,
     // and a limited array's, which its fixed storage lets write do (§9.6).
@@ -252,7 +258,7 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
         }
         if !back {
             var msg: u8[>..] = [];
-            format(msg, f"shrinking {src[a.nodes[recv].pos..a.nodes[recv].end]} needs the excl right");
+            format(msg, f"shrinking {src[a.nodes[recv].pos..a.nodes[recv].end]} needs the excl right (§9.6)");
             error(g, pos, msg);
             return g.t_unit;
         }
@@ -335,7 +341,8 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
 // a capability member's parameter. A function's own parameter takes the
 // rights its body uses.
 fn written_right(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    match a.nodes[e].e { Ident _ => {}, _ => { return false; } }
+    // (a reference field grants the right its type declares, §9.7)
+    match a.nodes[e].e { Ident _ => {}, Dot _ => { return g.nref[e]; }, _ => { return false; } }
     let k = scope_of(g, e);
     return k >= 0 && g.scopes[k].is_ref && g.scopes[k].wright;
 }
@@ -487,4 +494,49 @@ fn not_storage(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, init: i64) 
     var m: u8[>..] = [];
     format(m, f"binding {name_text(a, src, name)} to a reference rooted at a temporary, which does not outlive it");
     error(g, a.nodes[init].pos, m);
+}
+
+// A handler member's body shrinking the target of one of the handler's
+// parameters: only a member declared excl, or excl(p), may (effects §3.7).
+fn member_shrink(g: Prog&, a: hast::Ast&, src: const u8[:], recv: i64) -> bool {
+    if g.ctl_m < 0 || g.hscope == 0 || failed(g) { return false; }
+    match a.nodes[recv].e { Ident _ => {}, _ => { return false; } }
+    let k = scope_of(g, recv);
+    if k < 0 || k >= g.hscope { return false; }
+    let mi = g.mems[g.ctl_m];
+    if mi.decl < 0 { return false; }
+    match a.decls[mi.decl].d {
+        Fn x => {
+            if x.f.is_excl || x.f.excl_members.n > 0 { return false; }
+            var m: u8[>..] = [];
+            format(m, f"{name_text(a, src, x.f.name.tok)} shrinks {src[a.nodes[recv].pos..a.nodes[recv].end]} but is not declared excl");
+            error(g, a.nodes[recv].pos, m);
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether the path e reaches its storage with the excl right throughout:
+// a local it owns, an excl reference, their fields and elements, never a
+// slice's element (a slice grants read or write) nor what a reference
+// without excl reaches (§9.6).
+fn excl_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { return receiver_right(g, a, e) == 3; },
+        Dot d => {
+            let ot = g.nty[d.obj];
+            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 3; }
+            return excl_path(g, a, d.obj);
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Slice { return false; }
+            if ot >= 0 && g.types[ot].k == TK.Ref && g.types[g.types[ot].a].k == TK.Slice { return false; }
+            return excl_path(g, a, x.obj);
+        },
+        _ => {},
+    }
+    return true;
 }
