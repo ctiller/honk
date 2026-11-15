@@ -13,10 +13,9 @@ the language to match it.
 | `tests/` | Durable Honk inputs, handwritten oracles, negative controls, and rejection diagnostics |
 | `crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/` | Replaceable implementation and library code (<= 750 LOC per file) |
 
-Compiler code, internal APIs, and component checks are replaceable; acceptance behavior
-survives their rewrites. Retain useful checks or replace their evidence, moving
-behavioral regressions into the end-to-end corpus. Old unit tests are not an
-implementation contract.
+Compiler code, internal APIs, component checks, and old unit tests are replaceable;
+acceptance behavior survives their rewrites. Retain useful checks or replace their
+evidence, moving behavioral regressions into the end-to-end corpus.
 
 An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
@@ -28,7 +27,7 @@ strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
 `counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`
-(strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
+(strings), `tape` (integers, targets §5.5), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
 ---
@@ -111,6 +110,7 @@ the second, which must have one, matches when each of its lines is in an
 unindented stderr line (tools §7.2).
 Capture the native or JIT run once; the correct expectation must match it,
 the wrong one not.
+
 
 Compilers print each warning the language defines on standard error as
 `<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
