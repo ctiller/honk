@@ -5,9 +5,9 @@ namespace zlib;
 import std;
 
 let MAX_BITS: i64 = 15;
-let FAST_BITS: i64 = 9;
-let FAST_SIZE: i64 = 512;
-let FAST_MASK: u32 = 511;
+let FAST_BITS: i64 = 10;
+let FAST_SIZE: i64 = 1024;
+let FAST_MASK: u32 = 1023;
 
 let LENGTH_BASE: i32[29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -28,6 +28,37 @@ let DIST_EXTRA: u8[30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
 ];
+
+fn make_len_code_tab() -> u8[259] {
+    var tab: u8[259] = [0; 259];
+    for len in 3..258 {
+        var i = 0;
+        while i + 1 < 28 && LENGTH_BASE[i + 1] <= len { i++; }
+        tab[len] = i as u8;
+    }
+    tab[258] = 28;
+    return tab;
+}
+
+fn make_dist_code_tab() -> u8[512] {
+    var tab: u8[512] = [0; 512];
+    for d in 256 {
+        let dist = d + 1;
+        var i = 0;
+        while i + 1 < 16 && DIST_BASE[i + 1] <= dist { i++; }
+        tab[d] = i as u8;
+    }
+    for d in 256 {
+        let dist = (d << 7) + 1;
+        var i = 16;
+        while i + 1 < 30 && DIST_BASE[i + 1] <= dist { i++; }
+        tab[256 + d] = i as u8;
+    }
+    return tab;
+}
+
+let LEN_CODE_TAB: u8[259] = make_len_code_tab();
+let DIST_CODE_TAB: u8[512] = make_dist_code_tab();
 
 // Permutation of code-length alphabet (RFC 1951 §3.2.7).
 let CL_ORDER: u8[19] = [
@@ -63,9 +94,7 @@ fn bit_reverse(code: u16, len: i64) -> u16 {
 
 // Maps match length `len` (3..258) to (literal/length symbol 257..285, extra bits, extra value).
 fn length_code(len: i64) -> i64, i64, u16 {
-    if len == 258 { return 285, 0, 0; }
-    var i = 0;
-    while i + 1 < 28 && LENGTH_BASE[i + 1] <= len { i++; }
+    let i: i64 = LEN_CODE_TAB[len];
     let eb: i64 = LENGTH_EXTRA[i];
     let ev = (len - LENGTH_BASE[i]) as u16;
     return 257 + i, eb, ev;
@@ -73,22 +102,23 @@ fn length_code(len: i64) -> i64, i64, u16 {
 
 // Maps match distance `dist` (1..32768) to (distance symbol 0..29, extra bits, extra value).
 fn dist_code(dist: i64) -> i64, i64, u16 {
-    var lo = 0;
-    var hi = 29;
-    while lo < hi {
-        let mid = (lo + hi + 1) >> 1;
-        if DIST_BASE[mid] <= dist { lo = mid; } else { hi = mid - 1; }
-    }
+    let d = dist - 1;
+    let idx = if d < 256 { d } else { 256 + (d >> 7) };
+    let lo: i64 = DIST_CODE_TAB[idx & 511];
     let eb: i64 = DIST_EXTRA[lo];
     let ev = (dist - DIST_BASE[lo]) as u16;
     return lo, eb, ev;
 }
 
 // Canonical Huffman decoding table:
-// - `fast[b]` holds `(len << 16) | sym` for codes with `1 <= len <= FAST_BITS`, else 0.
+// - `fast[b]` holds `(val << 16) | (op << 8) | (eb << 4) | len` for `1 <= len <= FAST_BITS`, else 0:
+//   - `op == 0`: literal / code-length symbol `val` (`0..255`), `eb == 0`
+//   - `op == 1`: length or distance base `val` (`3..258` or `1..24577`) with `eb` extra bits (`0..13`)
+//   - `op == 2`: end-of-block (`256`)
+//   - `op == 3`: invalid/reserved symbol (`>= 286` or `>= 30`)
 // - `count[len]`, `first_code[len]`, `first_sym[len]`, and `syms` decode `len > FAST_BITS`.
 struct HuffTable {
-    fast: u32[512] = [0; 512],
+    fast: u32[1024] = [0; 1024],
     count: i32[16] = [0; 16],
     first_code: i32[16] = [0; 16],
     first_sym: i32[16] = [0; 16],
@@ -99,8 +129,8 @@ struct HuffTable {
 // Builds `tab` from symbol bit-lengths `lengths` (each in 0..15).
 // Returns false if the code lengths oversubscribe the Kraft inequality or,
 // when `!allow_incomplete`, do not form a complete prefix code.
-fn build_huff_table(lengths: const u8[:], allow_incomplete: bool, tab: HuffTable&) -> bool {
-    tab.fast = [0; 512];
+fn build_huff_table(lengths: const u8[:], allow_incomplete: bool, is_dist: bool, tab: HuffTable&) -> bool {
+    tab.fast = [0; 1024];
     tab.count = [0; 16];
     tab.first_code = [0; 16];
     tab.first_sym = [0; 16];
@@ -150,7 +180,34 @@ fn build_huff_table(lengths: const u8[:], allow_incomplete: bool, tab: HuffTable
             tab.syms[slot] = sym as u16;
             if len <= FAST_BITS {
                 let rev: i64 = bit_reverse(c as u16, len);
-                let entry: u32 = (sym as u32) | ((len as u32) << 16);
+                var op: u32 = 0;
+                var eb: u32 = 0;
+                var val: u32 = sym as u32;
+                if is_dist {
+                    if sym < 30 {
+                        op = 1;
+                        eb = DIST_EXTRA[sym];
+                        val = DIST_BASE[sym] as u32;
+                    } else {
+                        op = 3;
+                    }
+                } else {
+                    if sym < 256 {
+                        op = 0;
+                        val = sym as u32;
+                    } else if sym == 256 {
+                        op = 2;
+                        val = 256;
+                    } else if sym < 286 {
+                        let lidx = sym - 257;
+                        op = 1;
+                        eb = LENGTH_EXTRA[lidx];
+                        val = LENGTH_BASE[lidx] as u32;
+                    } else {
+                        op = 3;
+                    }
+                }
+                let entry: u32 = (val << 16) | (op << 8) | (eb << 4) | (len as u32);
                 let step = 1 << len;
                 var idx = rev;
                 while idx < FAST_SIZE {
@@ -162,6 +219,21 @@ fn build_huff_table(lengths: const u8[:], allow_incomplete: bool, tab: HuffTable
     }
     return true;
 }
+
+fn make_fixed_lit_table() -> HuffTable {
+    var tab = HuffTable {};
+    let _ = build_huff_table(FIXED_LIT_LENS[..], false, false, tab);
+    return tab;
+}
+
+fn make_fixed_dist_table() -> HuffTable {
+    var tab = HuffTable {};
+    let _ = build_huff_table(FIXED_DIST_LENS[..], false, true, tab);
+    return tab;
+}
+
+let FIXED_LIT_TABLE: HuffTable = make_fixed_lit_table();
+let FIXED_DIST_TABLE: HuffTable = make_fixed_dist_table();
 
 // Computes the bit-reversed canonical code for each symbol with `lengths[sym] > 0`.
 fn canonical_codes(lengths: const u8[:], codes: u16[>..]&) {
