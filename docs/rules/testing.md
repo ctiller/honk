@@ -26,8 +26,8 @@ keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
 read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`
-(strings), `tape` (integers, targets §5.5), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
+`counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`,
+`tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
 
 ```honk
 ---
