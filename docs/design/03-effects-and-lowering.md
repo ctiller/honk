@@ -39,8 +39,10 @@ set's candidates are ranked (language §7.1). Where several rank best,
 which is no error here, the innermost `with`'s wins (`Emit::count()` under
 `with Emit<bool>` and an inner `with Emit<i64>` is `Emit<i64>`'s), and
 among tied instantiations the written row alone names, the one whose
-handler is innermost where the call runs; with no candidate, `T` is
-inferred from the arguments (language §7.7).
+handler is innermost where the call runs, which is an error where the
+member's parameter or result types differ among them (the call would have
+no one type); with no candidate, `T` is inferred from the arguments
+(language §7.7).
 
 * `/ {}` is the empty row.
 * `pub` functions state their unhandled row explicitly (omitting `/ ...` on
