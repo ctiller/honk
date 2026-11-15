@@ -348,11 +348,34 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub fn emit_user_format(&mut self, out: &mut Loc, lv: Loc, sp: FnSpecId, ln: Line) {
+    /// A variant's value as its fixed-size enum's, which the enum's format
+    /// hook takes (§3.7).
+    fn variant_as_enum(&mut self, mut lv: Loc, et: TypeId, ln: Line) -> Loc {
+        let vt = lv.t.expect("variant type");
+        if !lv.val {
+            let x = self.load_loc(lv, vt, ln);
+            let mut tv = self.t();
+            self.fixed_local(vt, &mut tv, "", false);
+            self.l(format!("{tv} = {x};"));
+            lv = raw_loc(tv, vt, true);
+        }
+        let s = self.adapt_to_fixed(lv, et, ln);
+        raw_loc(s, et, true)
+    }
+
+    pub fn emit_user_format(&mut self, out: &mut Loc, mut lv: Loc, sp: FnSpecId, ln: Line) {
         assert!(!out.hdr.is_empty() && !out.stk.is_empty());
         self.push_sc(SC_PLAIN);
         let r = self.rref_of(&out.hdr, &out.stk);
         let pt = self.ast.fnspecs[sp].arg_types[1];
+        let want = self.ast.types[pt].ref_sub().unwrap_or(pt);
+        if lv
+            .t
+            .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Variant { .. }))
+            && matches!(self.ast.types[want].kind, TypeKind::Enum { .. })
+        {
+            lv = self.variant_as_enum(lv, want, ln);
+        }
         let mut arg = if let TypeKind::Ref { sub, .. } = self.ast.types[pt].kind {
             self.ref_arg(&lv, sub, ln)
         } else {

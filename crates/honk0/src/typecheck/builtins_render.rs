@@ -389,6 +389,18 @@ impl<'a> TypeCheck<'a> {
         out: &Val,
         arg: NodeId,
     ) -> Option<FnSpecId> {
+        // A variant's value renders through its enum's hook (§3.7), the
+        // value made a fixed-size enum's for it.
+        if let TypeKind::Variant { adt, .. } = self.ast.types[t].kind
+            && self.class_of(adt) == SizeClass::Fixed
+        {
+            let mut v = value.clone();
+            v.ty = Some(adt);
+            let sp = self.user_format(c, adt, &v, out, arg)?;
+            let ci = self.ast.nodes[c].call_info.get_or_insert_with(Box::default);
+            ci.fmt_specs.push((t, sp));
+            return Some(sp);
+        }
         let tns = self.ast.nominal_ns(t).to_string();
         if let Some(sp) = self.user_format_in(c, t, &tns, value, out, arg) {
             return Some(sp);
