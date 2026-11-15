@@ -112,6 +112,12 @@ unindented stderr line (tools §7.2).
 Capture the native or JIT run once; the correct expectation must match it,
 the wrong one not.
 
+A success case may declare `tape`, a list of the choices `honki` runs it on
+(targets §5.1; empty by default), to reach an interleaving of its threads, a
+clock's advance, or a seed that the empty tape does not. Its oracle must
+still hold of every run compiled code may make, so `tape` only picks among
+runs the oracle allows; compilers ignore it.
+
 Compilers print each warning the language defines on standard error as
 `<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
 list of lines of the form `<line>:<column>: <text>`, must match the

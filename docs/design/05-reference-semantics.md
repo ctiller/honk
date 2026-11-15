@@ -13,7 +13,12 @@ changing one or both.
   runner, which runs one call on literal arguments. It depends on no
   compiler; `honkc` uses it for proof checks. The `honki` binary
   (`honki/driver/`) runs programs, the acceptance suite, and witness calls
-  with it, and carries no semantics.
+  with it, and carries no semantics. `honki run` and `honki call` take a
+  run's tape as `--tape <choices>` or `--tape @<file>`, its choices
+  separated by commas or white space, each a decimal `u64` or a negative
+  decimal standing for its two's-complement bits; `--tape-out <file>`
+  writes the choices the run took there in that form, so that a run, stuck
+  or failing ones included, replays exactly.
 * The **reference checker** gives the static semantics: it accepts a program
   or rejects it with a diagnostic (tools §7.2). It gives `honki` an accepted
   program with its names resolved and its types and instantiations (language
@@ -36,7 +41,16 @@ changing one or both.
 * `honki` defines the **platform capabilities** (effects §3.5) itself, in
   place of the standard library's defaults that call native code: writes go
   to the output trace, and what a run reads (standard input, arguments,
-  files, the clock) comes from its inputs and its tape.
+  files, the clock) comes from its inputs and its tape. Its two clocks,
+  `Clock::time_ns` and `Clock::clock_ns`, each start at 0, and each read
+  advances the clock it reads by `d + 1` nanoseconds and returns the time
+  then, `d` being the tape's next choice read as signed (its 64 bits as an
+  `i64`), and any `d` below −1 counting as −1. So an exhausted tape (`d` =
+  0) makes each read 1 ns later than the one before, a choice of
+  2^64 − 1 (`d` = −1) repeats the time, and neither clock goes back.
+  `sleep_ms(ms)` advances both clocks by `ms` milliseconds (none for `ms` ≤
+  0), as a `qget<T>(ms)` that ends without a message does. `Random::seed`
+  returns the tape's next choice.
 * **Threads** (language §11.2) run in `honki` as workers interleaved with
   the main program, sharing its globals and queues. A thread runs until it
   pauses: at `qget` while its queue is empty, at `thread_wait` while the
@@ -60,10 +74,14 @@ changing one or both.
   move or discharge is stuck. That no program the reference checker accepts
   gets stuck is a theorem relating the two.
 * A run is a function of the program, its inputs, one **tape** of choices
-  (proofs §4.5), from which `Fuzz` draws are taken, and its **stack
+  (proofs §4.5), and its **stack
   parameters**, those of the target being built (§5.3) and the budget
   global initializers run under (language §11.1). A call into a
   recursive cycle past the budget is `Check::stack`, as language §10.4 says.
+  The run takes the tape's choices, `u64`s, in the order it makes them, 0
+  once the tape is spent: each `Fuzz` draw, each pick of the thread that
+  continues at a pause where two or more are runnable, each clock read, and
+  `Random::seed`. A spent tape gives each the default these bullets name.
   Floating-point operations follow IEEE 754. Executable integer arithmetic
   is at operand width (language §6.2); spec code's is on `int`, exact,
   neither wrapping nor performing a `Check`, and its `real` arithmetic is
