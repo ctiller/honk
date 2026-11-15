@@ -20,7 +20,7 @@ that records them, checked on Linux x86_64 with `rustc 1.97.1`,
   Programs run through the native C toolchain; this runner has no JIT.
 * **Reference interpreter**: `honki` builds with the stage-2 compiler, its
   demands' `ensures` proved. Its `test`, which peaks near 0.95 GB, passes
-  3,385 cases with 689 known failures (72 of them not defined by honki
+  3,388 cases with 686 known failures (72 of them not defined by honki
   yet) and no unlisted failures.
 * **C bootstrap**: stage-2 and stage-3 emitted C are byte-identical
   (SHA-256 `83684ea35aa1593f892df4a84c48c6b1a05da001b392b85a8657bc7bc8e33ab5`).
