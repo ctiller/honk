@@ -230,6 +230,24 @@ impl<'a> Lexer<'a> {
     }
 
     pub(super) fn lex_char_literal(&mut self, ast: &mut Ast, start: usize) {
+        if self.pos < self.source.len()
+            && (self.source[self.pos].is_ascii_alphabetic() || self.source[self.pos] == b'_')
+        {
+            let mut end = self.pos + 1;
+            while end < self.source.len()
+                && (self.source[end].is_ascii_alphanumeric() || self.source[end] == b'_')
+            {
+                end += 1;
+            }
+            if end >= self.source.len() || self.source[end] != b'\'' {
+                self.pos = end;
+                self.next = TType::Ident;
+                self.nextattr = std::str::from_utf8(&self.source[start..self.pos])
+                    .unwrap_or("")
+                    .to_string();
+                return;
+            }
+        }
         if self.pos < self.source.len() && self.source[self.pos] == b'\'' {
             let col = self.col_of(start, self.next_tok_line_start);
             self.error_at(ast, self.next_tokline, col, "empty character literal");

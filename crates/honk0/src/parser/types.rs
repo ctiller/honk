@@ -32,8 +32,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut append = false;
         // `right?` (§14): one of const, append and excl.
         let mut right: Option<String> = None;
+        let mut lifetime: Option<String> = None;
         loop {
-            if self.lex.token == TType::Const && !is_const {
+            if self.lex.token == TType::Ident
+                && self.lex.attr.starts_with('\'')
+                && lifetime.is_none()
+            {
+                lifetime = Some(self.lex.attr.clone());
+                self.advance();
+            } else if self.lex.token == TType::Const && !is_const {
                 if let Some(r) = &right {
                     self.fail(format!("a type takes one right, not {r} and const (§14)"));
                 }
@@ -282,7 +289,131 @@ impl<'a, 'b> Parser<'a, 'b> {
                 .new_type(TypeKind::Refined { base: t, pred }, w_line);
         }
 
+        if let Some(lt) = lifetime {
+            self.ast.surface.type_lifetime.insert(t, lt);
+        }
+
         t
+    }
+
+    pub fn finish_binary_node(
+        &mut self,
+        op: TType,
+        is_disjoint: bool,
+        l: NodeId,
+        r: NodeId,
+        line: crate::diag::Line,
+    ) -> NodeId {
+        if let (NodeKind::Ident { name: la, .. }, NodeKind::Ident { name: rb, .. }) = (
+            self.ast.nodes[l].kind.clone(),
+            self.ast.nodes[r].kind.clone(),
+        ) && la.starts_with('\'')
+            && rb.starts_with('\'')
+        {
+            let holds = self.eval_lifetime_rel(op, is_disjoint, &la, &rb);
+            let id = self.ast.new_node(NodeKind::BoolLit(holds), line);
+            return self.ast.finish(id, self.prev_loc());
+        }
+        let id = self
+            .ast
+            .new_node(NodeKind::Binary { op, lhs: l, rhs: r }, line);
+        self.ast.finish(id, self.prev_loc())
+    }
+
+    pub fn eval_lifetime_rel(&mut self, op: TType, is_disjoint: bool, la: &str, rb: &str) -> bool {
+        if self.in_requires_contract {
+            self.pending_lifetime_rels
+                .push((op, is_disjoint, la.to_string(), rb.to_string()));
+            return true;
+        }
+        let edges = self.lifetime_outlives_edges();
+        let outlives = |x: &str, y: &str| x == y || edges.iter().any(|(a, b, _)| a == x && b == y);
+        let strict_outlives = |x: &str, y: &str| {
+            edges
+                .iter()
+                .any(|(a, b, strict)| a == x && b == y && *strict)
+        };
+        let disjoint = |x: &str, y: &str| {
+            let from_rel = self.pending_lifetime_rels.iter().any(|(ro, dj, a, b)| {
+                let pair = (a == x && b == y) || (a == y && b == x);
+                pair && (*dj || matches!(ro, TType::Neq | TType::Gt | TType::Lt))
+            });
+            let from_excl = x != y
+                && self.cur_param_lifetimes.iter().any(|(l, _)| l == x)
+                && self.cur_param_lifetimes.iter().any(|(l, _)| l == y)
+                && self
+                    .cur_param_lifetimes
+                    .iter()
+                    .any(|(l, ex)| *ex && (l == x || l == y));
+            from_rel || from_excl
+        };
+        if is_disjoint {
+            disjoint(la, rb)
+        } else {
+            match op {
+                TType::Eq => outlives(la, rb) && outlives(rb, la),
+                TType::Neq => disjoint(la, rb),
+                TType::GtEq => outlives(la, rb),
+                TType::LtEq => outlives(rb, la),
+                TType::Gt => strict_outlives(la, rb),
+                TType::Lt => strict_outlives(rb, la),
+                _ => false,
+            }
+        }
+    }
+
+    pub fn lifetime_outlives_edges(&self) -> Vec<(String, String, bool)> {
+        let mut edges = Vec::new();
+        for (op, is_disjoint, a, b) in &self.pending_lifetime_rels {
+            if *is_disjoint {
+                continue;
+            }
+            match op {
+                TType::Eq => {
+                    edges.push((a.clone(), b.clone(), false));
+                    edges.push((b.clone(), a.clone(), false));
+                }
+                TType::GtEq => edges.push((a.clone(), b.clone(), false)),
+                TType::Gt => edges.push((a.clone(), b.clone(), true)),
+                TType::LtEq => edges.push((b.clone(), a.clone(), false)),
+                TType::Lt => edges.push((b.clone(), a.clone(), true)),
+                _ => {}
+            }
+        }
+        loop {
+            let mut added = false;
+            let snap = edges.clone();
+            for (a, b, s1) in &snap {
+                for (c, d, s2) in &snap {
+                    if b == c {
+                        let s = *s1 || *s2;
+                        if !edges
+                            .iter()
+                            .any(|(x, y, st)| x == a && y == d && (*st || !s))
+                        {
+                            edges.push((a.clone(), d.clone(), s));
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        edges
+    }
+
+    pub fn record_fn_lifetimes(&mut self, fn_id: FnId) {
+        for (lt, _) in &self.cur_param_lifetimes {
+            self.ast
+                .surface
+                .fn_lifetime_outlives
+                .insert((fn_id, lt.clone(), lt.clone()));
+        }
+        for (a, b, _) in self.lifetime_outlives_edges() {
+            self.ast.surface.fn_lifetime_outlives.insert((fn_id, a, b));
+        }
     }
 
     pub fn parse_type_primary(&mut self, varmode: bool) -> TypeId {

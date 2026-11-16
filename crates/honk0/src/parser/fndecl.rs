@@ -239,6 +239,16 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         let stack_budget = self.parse_program_tail(is_program, has_effect_row);
 
+        let saved_param_lt = std::mem::take(&mut self.cur_param_lifetimes);
+        let saved_rels = std::mem::take(&mut self.pending_lifetime_rels);
+        for p in &params {
+            if let Some(ty) = p.ty
+                && let Some(lt) = self.ast.surface.type_lifetime.get(&ty)
+            {
+                self.cur_param_lifetimes
+                    .push((lt.clone(), self.ast.types[ty].excl));
+            }
+        }
         let contracts = self.parse_contracts(false);
         // `programdecl := ... blockexpr` (§14): a program is never a demand.
         if is_program && self.lex.token != TType::LCurly {
@@ -261,6 +271,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let is_checkfree = verified_props.iter().any(|p| p == "checkfree")
             || (nested && outer.is_some_and(|o| self.ast.functions[o].checkfree));
         let fn_id = self.ast.functions.len();
+        self.record_fn_lifetimes(fn_id);
         self.ast.functions.push(SFunction {
             name: name.clone(),
             ns: ns.clone(),
@@ -377,6 +388,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
 
         let end = self.prev_loc();
+        self.cur_param_lifetimes = saved_param_lt;
+        self.pending_lifetime_rels = saved_rels;
         self.current_generics.truncate(saved);
         self.bind_generic_names(first_type, &generics);
 
@@ -475,7 +488,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 self.expect(TType::BitOr);
             }
-            let expr = self.parse_expr_no_struct_lit();
+            let expr = {
+                let prev = self.in_requires_contract;
+                self.in_requires_contract = kind == ContractKind::Requires;
+                let e = self.parse_expr_no_struct_lit();
+                self.in_requires_contract = prev;
+                e
+            };
             if let NodeKind::ProofBy { .. } = self.ast.nodes[expr].kind {
                 let at = self.ast.nodes[expr].line;
                 if kind == ContractKind::Requires {

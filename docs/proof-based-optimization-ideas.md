@@ -98,11 +98,9 @@ Even with existing BCE facts (and especially once `requires` and `invariant` fee
   - Use narrower SIMD lanes in auto-vectorized loops.
   - Use 32-bit/16-bit division/modulo instructions instead of 64-bit division when operands are proven to fit in 32/16 bits.
 
-### 3.6 Aliasing (`restrict`) & In-Place Mutation from Tracked / Linear Ownership
-- Honk's `tracked` / linear resource system and reference rules guarantee when two slice/reference parameters cannot alias.
-- Codegen can emit C `restrict` (`__restrict`) qualifiers on non-aliasing slice data pointers (`uint8_t * __restrict data`), allowing the C backend to vectorize slice-to-slice loops (`dst[i] = src[i]`) without runtime overlap checks.
+### 3.6 Aliasing (`restrict`) & First-Class Lifetime Algebra (`'a >= 'b`, `'a disjoint 'b`)
+- Honk's `tracked` / linear ownership and parameter lifetime labels (`buf: 'a excl F&, out: 'b MessageView&`) participate directly in the proof language (`requires 'a >= 'b`, `assert 'a disjoint 'b by ...`).
+- By expressing lifetime duration (`'a >= 'b`, `'a > 'b`, `'a == 'b`) and non-overlapping storage (`'a disjoint 'b`) in contracts and assertions, the compiler both checks borrow escapes at signature boundaries and can emit C `__restrict` qualifiers on non-aliasing slice pointers to enable SIMD vectorization without runtime overlap checks.
 
 ### 3.7 Algebraic & Spec-Equivalence Rewrites
-- When a pure `spec fn` or `property` proves an algebraic identity (associativity, commutativity, idempotence, or equivalence between a reference spec and a lookup table / bit-twiddling fast path), the optimizer can:
-  - Replace an $O(N)$ specification helper with a proven-equivalent $O(1)$ bit-manipulation or table-lookup implementation.
-  - Memoize or hoist pure calls out of loops (Loop-Invariant Code Motion) whenever the proof/effect system certifies purity (`/{}` effects and no mutable reference parameters).
+- When a pure `spec fn` or `property` proves an algebraic identity (associativity, commutativity, idempotence, or equivalence between a reference spec and a lookup table / bit-twiddling fast path), the optimizer can replace an $O(N)$ specification helper with a proven-equivalent $O(1)$ implementation or hoist pure calls out of loops.

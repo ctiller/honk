@@ -51,6 +51,9 @@ pub struct Parser<'a, 'b> {
     pub file_verified: Vec<String>,
     pub parsing_program: bool,
     pub parsing_atomic: bool,
+    pub in_requires_contract: bool,
+    pub cur_param_lifetimes: Vec<(String, bool)>,
+    pub pending_lifetime_rels: Vec<(TType, bool, String, String)>,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -83,6 +86,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             file_verified: Vec::new(),
             parsing_program: false,
             parsing_atomic: false,
+            in_requires_contract: false,
+            cur_param_lifetimes: Vec::new(),
+            pending_lifetime_rels: Vec::new(),
         }
     }
 

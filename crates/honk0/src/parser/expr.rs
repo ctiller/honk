@@ -470,23 +470,27 @@ impl<'a, 'b> Parser<'a, 'b> {
             if self.stmt_ended {
                 return l;
             }
-            let prec = bin_prec(self.lex.token);
+            let is_disjoint = self.is_contextual("disjoint");
+            let prec = if is_disjoint {
+                4
+            } else {
+                bin_prec(self.lex.token)
+            };
             if prec < min_prec || prec == 0 {
                 return l;
             }
-            let op = self.lex.token;
+            let op = if is_disjoint {
+                TType::Neq
+            } else {
+                self.lex.token
+            };
             let line = self.loc();
             self.advance();
             let (sl, se) = (self.stmt_level, self.stmt_ended);
-            self.stmt_level = false;
-            self.stmt_ended = false;
+            (self.stmt_level, self.stmt_ended) = (false, false);
             let r = self.parse_binary(prec + 1);
-            self.stmt_level = sl;
-            self.stmt_ended = se;
-            let id = self
-                .ast
-                .new_node(NodeKind::Binary { op, lhs: l, rhs: r }, line);
-            l = self.ast.finish(id, self.prev_loc());
+            (self.stmt_level, self.stmt_ended) = (sl, se);
+            l = self.finish_binary_node(op, is_disjoint, l, r, line);
         }
     }
 

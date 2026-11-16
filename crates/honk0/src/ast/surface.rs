@@ -104,6 +104,10 @@ pub struct Surface {
     pub atomics: HashSet<String>,
     /// Capability groups (`capability Os = { ... };`), by qualified name.
     pub groups: HashMap<String, Vec<EffectRef>>,
+    /// Parameter lifetime label (`'a`) written on a type (§9.7).
+    pub type_lifetime: HashMap<super::TypeId, String>,
+    /// Pairs `(fn_id, 'a, 'b)` where `'a >= 'b` holds on `fn_id` (§9.7).
+    pub fn_lifetime_outlives: HashSet<(super::FnId, String, String)>,
 }
 
 impl Surface {
