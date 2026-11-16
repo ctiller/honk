@@ -43,14 +43,30 @@ checked, while contracts keep their meaning and are assumed wherever a proof
 would establish them (proofs §4). A `runtime_check()` discharge is not a
 proof and still checks at run time.
 
-### Demands and evidence
+### Build order: demands and evidence before code generation
 
-Each `honkc` pass has a demand file (its structs, functions, and contracts;
-proofs §4.4), and `honkc check` on the demand alone verifies
-well-typedness. `honkc generate-fuzzers <files>` writes one admit-mode Honk
-program with a fuzzer per obligation discharged by `fuzz()` or `fuzz(gen)`;
-run with a fuzzer's name, it runs that fuzzer and reports its samples and
-any counterexample. Obligations take the evidence tiers of proofs §4.4.
+`honkc` is built with its evidence ahead of its back end, so demands
+constrain each pass as it is written (proofs §4.4):
+
+1. **Demands first.** Each pass gets a demand file (its structs, functions,
+   and contracts) before its implementation; `honkc check` on the demand
+   alone verifies well-typedness.
+2. **Front end, then evidence.** The front end comes first, then the evidence
+   machinery, then `ExecFn`, lowering, and code generation, written against
+   demands that already have evidence. Until `honkc` generates code, `honk0`
+   builds and runs it (§6.3 stage 1).
+3. **Fuzzing before proof.** The first evidence tier is `fuzz` (proofs §4.4):
+   `honkc generate-fuzzers <files>` writes one ordinary admit-mode Honk
+   program containing a fuzzer per obligation discharged by `fuzz()` or
+   `fuzz(gen)`, and `honk0` builds it; run with a fuzzer's name, the program
+   runs that one fuzzer and reports its samples and any counterexample.
+   Built-in proof automation and the kernel checker follow and replace
+   fuzzing one obligation at a time.
+4. **Generator demands during the bootstrap.** A custom generator's
+   soundness and retraction demands (`verified(proven)`, proofs §4.4) cannot
+   be proved before the prover exists: until it does, `honkc` accepts them at
+   `sorry`, counts them in the `check` report, and keeps forbidding `sorry`
+   for every other demand.
 
 ## 6.3 Stage chain and fixed point
 
@@ -68,19 +84,3 @@ any counterexample. Obligations take the evidence tiers of proofs §4.4.
    acceptance suite's ok and rejection cases with the `honki` library
    (targets §5.1), a proof-phase rejection only by its witness
    (testing.md); `honki` emits no C.
-
-## 6.4 Implementation limits
-
-Every compiler supports at least these minimums, and a program beyond a limit
-the compiler has is a compile error naming that limit:
-
-| Limit | Minimum |
-|---|---|
-| nested calls on one call path checked in call-graph order (language §10.1) | 501 |
-| data stacks of one program (language §10.3) | 1024 |
-| nodes one `const for` expansion generates (language §6.5) | 100,000 |
-| iterations a loop body is checked under before its state settles (language §9.2) | 16 |
-| rounds of a recursive cycle's return-root fixpoint (language §7.8) | 8 |
-
-No input crashes a compiler: each is compiled or rejected with a diagnostic,
-and an internal error is a compiler bug.

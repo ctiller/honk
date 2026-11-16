@@ -7,10 +7,6 @@ The owner has not answered these. The letters are options, not decisions.
 - **F12 (Q38 plain initializers).** Which also count as plain: (a) field
   paths of names (`p.b`) and `as!` (which performs no Check), but not
   indexing (which can); (b) none of them.
-- **F20 (from honk0, Q71).** `qput(p)` with `p: const i64[>..]&`, a
-  reference to non-fixed storage, against §4.1's rvalue-or-copy rule
-  (tests/threads/codegen_threads.honk relies on it): (a) allowed, queuing a
-  copy of the pointee's value; (b) an error, write `qput(copy(p))`.
 - **F22 (from honk0, case doubt).** tests/typing/float_literal_lets.honk and
   errors_tc/float_let_literal_{written,nested} word "a writable reference to
   an adaptable `let` is an error" as conditional on an adapting use, where

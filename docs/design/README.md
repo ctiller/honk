@@ -68,7 +68,6 @@ The base language reference:
 * [11.2 Concurrency](language/11.2-concurrency.md)
 * [11.3 Programs](language/11.3-programs.md)
 * [12. Builtins and the standard library](language/12-builtins-and-stdlib.md)
-* [12.1 Pooled sets](language/12.1-pooled-sets.md)
 * [12.2 Math and bit counts](language/12.2-math.md)
 * [13. Representation and calling convention](language/13-c-representation.md) (§13.1 Data stacks; §13.2 Value layouts; §13.3 Calling convention; §13.4 Guard pages)
 * [14. Grammar](language/14-grammar.md)

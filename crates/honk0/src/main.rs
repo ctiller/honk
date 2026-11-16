@@ -260,7 +260,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let _ = cli.admit; // accepted as written; honk0 always admits (stages §6.2)
     // A panic is an internal compiler error: `internal error: <message>` and
-    // status 101 (tools §7.3), never a bare panic trace. The hook only
+    // status 3 (tools §7.3), never a bare panic trace. The hook only
     // records where it happened; the test runner catches its own cases'.
     std::panic::set_hook(Box::new(|info| {
         if let Some(l) = info.location()
@@ -295,7 +295,7 @@ fn main() -> ExitCode {
             {
                 eprintln!("  at {at}");
             }
-            ExitCode::from(101)
+            ExitCode::from(3)
         }
     }
 }

@@ -203,7 +203,7 @@ impl<'a> TypeCheck<'a> {
                 };
             }
             BuiltinKind::QPut => {
-                let av = self.check_value(&mut args[0], None, false, false, false);
+                let av = self.check_value(&mut args[0], None, false, true, false);
                 self.no_untyped_empty_array(&av, args[0], d.name);
                 let av_ty = av.ty.unwrap();
                 if matches!(
