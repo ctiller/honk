@@ -33,16 +33,13 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 ```
 
 A bare member call of a generic capability (`Emit::emit(42)` for `Emit<T>`)
-names one of the instantiations that the enclosing `with`s install or the
+names the instantiation among those the enclosing `with`s install or the
 function's written row names, the arguments ranking them as an overload
-set's candidates are ranked (language §7.1). Where several rank best,
-which is no error here, the innermost `with`'s wins (`Emit::count()` under
-`with Emit<bool>` and an inner `with Emit<i64>` is `Emit<i64>`'s), and
-among tied instantiations the written row alone names, the one whose
-handler is innermost where the call runs, which is an error where the
-member's parameter or result types differ among them (the call would have
-no one type); with no candidate, `T` is inferred from the arguments
-(language §7.7).
+set's candidates are ranked (language §7.1); a tie between distinct
+instantiations (`Emit::count()` when both `Emit<bool>` and `Emit<i64>` are in
+scope) is an ambiguity compile error, disambiguated by writing the capability's
+type arguments (`Emit<i64>::count()`); with no candidate in scope, `T` is
+inferred from the arguments (language §7.7).
 
 * `/ {}` is the empty row.
 * `pub` functions state their unhandled row explicitly (omitting `/ ...` on
@@ -52,7 +49,7 @@ no one type); with no candidate, `T` is inferred from the arguments
   overload it resolves to.
 * A written row bounds its function: every capability the function uses and
   does not handle appears in it.
-* A bare capability or an instance in a row may be marked `excl G` or
+* A capability in a row may be marked `excl G` or
   `excl(entries) G` when the function calls an `excl` member of it (§3.7),
   for a member `entries` that no index type names.
 * The implicit `Check` and `Abort` capabilities (§3.3), and the implicit
