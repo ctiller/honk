@@ -11,7 +11,7 @@ Every type belongs to exactly one *size class*:
 
 An ordinary compound type's class is the max over its parts (fixed < variable < resizable), subject to the placement rules in §3.4. Root structs retain their class regardless of their fields; references to them are fixed-size.
 
-Additionally, a type is **flat** if it contains no references, slices, or relative references at any depth and is not a root struct. Only flat values, of types naming no capability instance (§3.11, effects §3.7), may cross thread boundaries (§11.2).
+Additionally, a type is **flat** if it contains no references, slices, or relative references at any depth and is not a root struct. Only flat values, of types naming no capability pool (§3.11, effects §3.7), may cross thread boundaries (§11.2).
 
 ## 1.2 Memory model
 

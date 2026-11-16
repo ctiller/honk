@@ -87,7 +87,8 @@ member's parameters, and every path through it ends in one of four exits:
 
 Falling off the end of a control body is a compile error, except on a path
 that completion inference (language §7.3) shows does not continue, such as a
-call of `exit` or `native_stack_overflow_abort`. A plain `return` and a bare `guard c;` are compile errors
+call of `exit`, `native_stack_overflow_abort`, or a function/member whose
+`ensures` constant-evaluates to `false` (`abort`). A plain `return` and a bare `guard c;` are compile errors
 in a control body. `resume` and `unwind` belong to the nearest control body:
 they cannot appear in a nested function, block literal, or `defer` inside it.
 In a named handler or a capability's default (§3.6), `unwind e` is checked
@@ -124,17 +125,15 @@ capability Abort {
 
 `abort("no")` therefore types as whatever its position needs (`if c { x }
 else { abort("no") }`), and as `()` where nothing constrains it (language
-§7.1). Like every contract, `ensures false` is proved when proofs are
-checked and assumed, not checked, in admit mode (proofs §4); the types never
-depend on it. A member's `ensures` is a proof obligation only, never a
-run-time check (`Check::contract`, language §9.3). A member that always
-resumes is a `fn` member.
+§7.1), and because its `ensures false` constant-evaluates to `false`,
+completion inference treats it as non-resuming (language §7.3). Like every
+contract, `ensures false` is proved when proofs are checked and assumed, not
+checked, in admit mode (proofs §4). A member's `ensures` is a proof obligation
+only, never a run-time check (`Check::contract`, language §9.3). A member that
+always resumes is a `fn` member.
 
 A member may also be declared with whole-function properties
 (`verified(checkfree) fn nodes() -> T[>..]&;`, proofs §4.1). Every handler's
 body for that member must have them, as a `verified` function's body must,
 and a call of the member counts as a call of a function that has them, so a
 `verified(checkfree)` function may call it.
-
-`with g = Arena([], []) { ... }` names the handler instance it installs, for
-types and generic arguments inside the region (§3.7).
