@@ -26,7 +26,7 @@ fieldlist := field ("," field)* ","?
 field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
 generics := "<" gparam ("," gparam)* ","? ">"
-gparam := ident (":" type)? ("=" type)? | "{" ident (":" type)? ("=" type)? "}"     (§7.6: {F} is a function-value parameter)
+gparam := ident ("=" type)? | "{" ident (":" type)? "}"     (§7.6: {F} is a function-value parameter)
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := verifiedattr? ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
@@ -73,8 +73,11 @@ uint := "u8" | "u16" | "u32" | "u64" | "varint"
 postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"
   | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
-intlit := ([0-9] [0-9_]* | "0x" [0-9A-Fa-f_]+ | "0b" [01_]+) numsuffix?     (§2.2)
-numsuffix := "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
+intlit := ([0-9] [0-9_]* | "0x" [0-9A-Fa-f_]+ | "0b" [01_]+) intsuffix?     (§2.2)
+floatlit := ([0-9] [0-9_]* ("." [0-9_]+)? ([eE] [+-]? [0-9_]+)?
+  | "0x" [0-9A-Fa-f_]+ ("." [0-9A-Fa-f_]+)? [pP] [+-]? [0-9_]+) floatsuffix?     (§2.2)
+intsuffix := "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+floatsuffix := "f32" | "f64"
 charlit := "'" ... "'"      (§2.2: a character literal, an integer constant)
 ```
 

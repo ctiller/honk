@@ -6,11 +6,11 @@ The syntax follows C and Rust: `{}` blocks, `//` and `/* */` comments (block com
 
 A `.honk` file may open with a `---` line, a sequence of `key: value` entries (optional trailing commas or newlines) using Honk literals (strings `"..."`, raw multiline strings `"""..."""`, integers, booleans, arrays `[...]`, and records `{ key: value, ... }`), and a closing `---` line before declarations.
 
-Frontmatter is parsed by the standard lexer and literal parser and carries module build metadata, specification links (`spec`), and test oracles (`expect`, `stdout`, `wrong_stdout`, `stderr`, `exit`, `line`, `column`, `message`, `warnings`).
+Frontmatter is parsed by the standard lexer and literal parser and carries module build metadata, specification links (`spec`), and test oracles (`expect`, `stdout`, `stderr`, `exit`, `line`, `column`, `message`, `warnings`).
 
 ## 2.2 Literals
 
-* **Integer**: decimal, `0x` hex, and `0b` binary; the full unsigned 64-bit range is accepted in each (a value above `i64.max` is a `u64` constant, §6.2). Numeric literals may contain `_` digit separators and may end with a numeric type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Character literals `'a'` are integer constants.
+* **Integer**: decimal, `0x` hex, and `0b` binary; the full unsigned 64-bit range is accepted in each (a value above `i64.max` is a `u64` constant, §6.2). Numeric literals may contain `_` digit separators and may end with a numeric type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64` on integer literals; `f32`, `f64` on float or decimal literals). Character literals `'a'` are integer constants.
 * **Float**: with `.` and/or a decimal exponent (`1.5`, `2.5e-3`); C99-style hex floats with a mandatory binary exponent (`0x1.8p3`). A `.` starts a fraction only when a digit follows, so `1..2` lexes as a range.
 * **String**: `"..."`, with escapes `\n \t \r \0 \\ \" \' \xNN` (two hex digits). A `"..."`, `f"..."`, or `'...'` literal ends on its line: a raw line break inside one is a compile error, and multiline text is a raw string.
 * **Interpolated string**: `f"..."`, a string with the same escapes in which `{` opens an expression ended by its matching `}` (braces inside the expression's own string and character literals do not count), and `{{` and `}}` are literal braces outside expressions (§3.7).
@@ -29,7 +29,7 @@ Frontmatter is parsed by the standard lexer and literal parser and carries modul
 
 The language is **expression-oriented**: `if`, `match`, `block` and a bare `{ ... }` block are expressions; a block's value is its trailing expression. Assignment and `++`/`--` are *statements*, not expressions. A trailing construct that cannot supply a value is a statement rather than the block's value. Such constructs are an `if` without a final `else` (including an `else if` chain) or with a branch that cannot supply a value, a `match` with an arm that cannot, a `loop` none of whose `break`s carries a value (§6.4), and a block or scope ending in one of those. A function whose result type is inferred, and a function value's body, may therefore end in one of them and produce nothing.
 
-**Statement termination**: Expression statements end with `;`. A statement that *is* a block-ended construct needs no `;`: `if`, `match`, `block`, the loops, `guard … else { }`, a nested `fn`, or a call with a trailing function block (§7.6). Such a statement ends at its closing `}`. Operators never continue it (`foo(1) { it }` followed by `-x;` is two statements), and using one as an *operand* requires parens (`let v = (if c { 1 } else { 2 }) + 3;`). A redundant `;` after a block is harmless. Trailing commas are allowed in every comma-separated bracketed list: struct/array literals, call arguments, parameter and generic lists, field lists, match arms.
+**Statement termination**: Expression statements end with `;`. A statement that *is* a block-ended construct needs no `;`: `if`, `match`, `block`, the loops, `guard … else { }`, a nested `fn`, or a call with a trailing function block (§7.6). Such a statement ends at its closing `}`. Operators never continue it (`foo(1) { x => x }` followed by `-x;` is two statements), and using one as an *operand* requires parens (`let v = (if c { 1 } else { 2 }) + 3;`). A redundant `;` after a block is harmless. Trailing commas are allowed in every comma-separated bracketed list: struct/array literals, call arguments, parameter and generic lists, field lists, match arms.
 
 ## 2.4 Type syntax and qualification
 
