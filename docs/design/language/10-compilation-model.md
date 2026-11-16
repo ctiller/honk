@@ -66,14 +66,9 @@ gigabytes each) separated by unmapped guard gaps. Pages commit on demand via
 guard pages or kernel fault handlers. A global virtual-address budget (such as
 32 TB) bounds the maximum number of concurrent worker threads (§11.2). Each
 program (§11.3) and worker runs on a native stack that holds its **budget** of
-abstract frames. The target declares each budget, a **frame constant** of 0
-to 64 bytes, and its **frame model**, what an activation's abstract frame
-counts (targets §5.1), so an activation's abstract frame size is fixed by
-the source and the target. The host C target's model is the total size
-(§13.2) of the function's parameters and of every fixed local and temporary
-the function declares or its expressions produce, each counted once, plus
-its frame constant of 64 bytes. The implementation sizes each real stack so
-that any chain of calls whose abstract frames fit the budget fits it.
+call frames (8 MiB by default on the host C target, or as declared by
+`stack(n)`, §11.3). How frame sizes and stack consumption are measured is
+target- and implementation-defined ([targets §5.1](../05-reference-semantics.md#51-the-reference-checker-and-honki)).
 A call into a recursive cycle past the budget is `Check::stack` (§7.8, §9.3).
 Targets lacking address-space reservation fall back to index-based references
 and checked bounds.
