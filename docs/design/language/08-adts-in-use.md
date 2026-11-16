@@ -86,11 +86,13 @@ let a = area(s);     // s: Shape — dispatches on the tag, like a match
   `Shape.Circle` < `Shape` (fixed mode) < `Shape..` (variable mode), and
   type unification selects the minimum shape required by an expression's or
   variable's initializers, branches, elements, and downstream uses (§4.2, §4.4,
-  §6.4): a single variant stays `Shape.Circle` (and `[K.Drop, K.Drop]` stays
-  `K.Drop[2]`) when only used as that variant, widens to `Shape` / `K[2]` when
-  mixed with other fixed-size variants or passed to a `Shape` / `K` consumer,
-  and widens to `Shape..` when a variable-size variant, an `&` payload binder,
-  or a `Shape..` consumer requires variable mode.
+  §6.4): a single variant stays `Shape.Circle` (and `[Shape.Circle { r: 1.0 },
+  Shape.Circle { r: 2.0 }]` stays `Shape.Circle[2]`) when only used as that
+  variant, widens to `Shape` when mixed with other fixed-size variants, when
+  the variant is payload-less in an array (`[K.Drop, K.Drop]` is `K[2]`, §3.4),
+  or when passed to a `Shape` consumer, and widens to `Shape..` when a
+  variable-size variant, an `&` payload binder, or a `Shape..` consumer
+  requires variable mode.
 * Calling an overload set with the ADT type (or a reference to it)
   performs tag dispatch via jump table. Exhaustiveness is checked as for
   `match`: every variant must have exactly one applicable overload, and

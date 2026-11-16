@@ -4,9 +4,6 @@ The owner has not answered these. The letters are options, not decisions.
 
 ## Follow-ups to coverage round 1
 
-- **F12 (Q38 plain initializers).** Which also count as plain: (a) field
-  paths of names (`p.b`) and `as!` (which performs no Check), but not
-  indexing (which can); (b) none of them.
 - **F22 (from honk0, case doubt).** tests/typing/float_literal_lets.honk and
   errors_tc/float_let_literal_{written,nested} word "a writable reference to
   an adaptable `let` is an error" as conditional on an adapting use, where

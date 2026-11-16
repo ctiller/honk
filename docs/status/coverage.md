@@ -101,7 +101,7 @@ honkc (branch outcomes missed / measured):
 | `tc/tc_exprs_lval_operands.honk` | 105 / 535 | held-operand paths; missing cases |
 | `proof/proof_exec.honk` | 99 / 378 | obligation generation for rarer expressions; missing cases |
 | `tc/tc_roots_exemplars.honk` | 97 / 291 | `check_exemplars` is dead: `exemplars` is never set |
-| `tc/tc_exprs_init_lit.honk` | 94 / 378 | `init_order_safe` operand kinds; spec silent (open question F12) |
+| `tc/tc_exprs_init_lit.honk` | 94 / 378 | `init_order_safe` operand kinds |
 | `core/core_ast_token.honk`, `front/p0_util.honk` | 125 / 200 | total token maps whose callers pass only operators; dead arms |
 
 honk0 (branches missed / total):
@@ -115,7 +115,7 @@ honk0 (branches missed / total):
 | `typecheck/exprs_casts.rs` | 74 / 276 | `let … else` invariants (dead) and cast pairs; missing cases |
 | `typecheck/flow_prov.rs` | 70 / 302 | provenance of held references; missing cases |
 | `codegen/emit_spec.rs` | 68 / 446 | `alias_target` and global byte views; missing cases |
-| `typecheck/exprs_init_lit.rs` | 68 / 236 | `init_order_safe` as honkc; spec silent (F12) |
+| `typecheck/exprs_init_lit.rs` | 68 / 236 | `init_order_safe` as honkc |
 | `lexer/literals.rs` | 65 / 240 | `0b` literals (§2.2) never lexed: missing case; `_` separators: dead or missing rejection |
 | `typecheck/builtins_callee_live_shrinks.rs` | 63 / 240 | live shrinks across callees; missing cases |
 | `typecheck/builtins_kill.rs` | 62 / 358 | multi-line diagnostic wording; error paths |
