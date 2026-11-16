@@ -1,7 +1,5 @@
 # 14. Grammar
 
-The grammar is exhaustive: source it does not derive is a compile error.
-
 ```text
 sourcefile := frontmatter? module
 frontmatter := "---" eol frontentry* "---" eol
@@ -74,7 +72,8 @@ uint := "u8" | "u16" | "u32" | "u64" | "varint"
 postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"
   | "&" ("<" uint ("in" poolpath)? ">")? | "?" | ".." | "." ident
-intlit := [0-9]+ | "0x" [0-9A-Fa-f]+ | "0b" [01]+     (§2.2)
+intlit := ([0-9] [0-9_]* | "0x" [0-9A-Fa-f_]+ | "0b" [01_]+) numsuffix?     (§2.2)
+numsuffix := "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
 charlit := "'" ... "'"      (§2.2: a character literal, an integer constant)
 ```
 

@@ -147,7 +147,7 @@ pub fn int_range(s: IntStorage) -> (i64, i64) {
 }
 
 pub fn fits_int_storage(v: i64, uns: bool, s: IntStorage) -> bool {
-    if uns {
+    if uns && v < 0 {
         return s == IntStorage::U64;
     }
     let (lo, hi) = int_range(s);

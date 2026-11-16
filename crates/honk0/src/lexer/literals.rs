@@ -303,16 +303,11 @@ impl<'a> Lexer<'a> {
             .to_string();
     }
 
-    /// Ends the number at start..self.pos: language §2.2 allows no `_`
-    /// separator in it and no type suffix after it, so either is an error,
-    /// and a suffix is still taken into the token.
-    pub(super) fn end_number(&mut self, ast: &mut Ast, start: usize) {
-        if let Some(i) = self.source[start..self.pos].iter().position(|&b| b == b'_') {
-            let col = self.col_of(start + i, self.next_tok_line_start);
-            self.error_at(ast, self.next_tokline, col, "`_` in a numeric literal");
-        }
-        if self.pos >= self.source.len() || !self.source[self.pos].is_ascii_alphabetic() {
-            return;
+    pub(super) fn parse_suffix(&mut self, ast: &mut Ast) -> Option<String> {
+        if self.pos >= self.source.len()
+            || (!self.source[self.pos].is_ascii_alphabetic() && self.source[self.pos] != b'_')
+        {
+            return None;
         }
         let sstart = self.pos;
         while self.pos < self.source.len()
@@ -320,14 +315,22 @@ impl<'a> Lexer<'a> {
         {
             self.pos += 1;
         }
-        let s = String::from_utf8_lossy(&self.source[sstart..self.pos]).into_owned();
-        let col = self.col_of(sstart, self.next_tok_line_start);
-        self.error_at(
-            ast,
-            self.next_tokline,
-            col,
-            format!("invalid numeric suffix: {s}"),
-        );
+        let s = std::str::from_utf8(&self.source[sstart..self.pos])
+            .unwrap_or("")
+            .to_string();
+        match s.as_str() {
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => Some(s),
+            _ => {
+                let col = self.col_of(sstart, self.next_tok_line_start);
+                self.error_at(
+                    ast,
+                    self.next_tokline,
+                    col,
+                    format!("invalid numeric suffix: {s}"),
+                );
+                None
+            }
+        }
     }
 
     pub(super) fn lex_number(&mut self, ast: &mut Ast, start: usize, c: u8) {
@@ -410,7 +413,7 @@ impl<'a> Lexer<'a> {
             if is_hex_float {
                 let text = std::str::from_utf8(&self.source[start..self.pos]).unwrap_or("");
                 let clean: String = text.chars().filter(|&ch| ch != '_').collect();
-                self.end_number(ast, start);
+                let _ = self.parse_suffix(ast);
                 self.next = TType::FltLit;
                 self.nextfval = parse_c_double(&clean);
                 self.nextattr = text.to_string();
@@ -425,8 +428,10 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            self.end_number(ast, start);
-            let is_uns = val > i64::MAX as u64;
+            let suf = self.parse_suffix(ast);
+            let is_uns = suf
+                .as_deref()
+                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;
@@ -465,8 +470,10 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            self.end_number(ast, start);
-            let is_uns = val > i64::MAX as u64;
+            let suf = self.parse_suffix(ast);
+            let is_uns = suf
+                .as_deref()
+                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;
@@ -532,9 +539,9 @@ impl<'a> Lexer<'a> {
         }
 
         let num_end = self.pos;
-        self.end_number(ast, start);
+        let suf = self.parse_suffix(ast);
 
-        if is_float {
+        if is_float || matches!(suf.as_deref(), Some("f32" | "f64")) {
             let clean: String = std::str::from_utf8(&self.source[start..num_end])
                 .unwrap_or("")
                 .chars()
@@ -555,7 +562,9 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            let is_uns = val > i64::MAX as u64;
+            let is_uns = suf
+                .as_deref()
+                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;

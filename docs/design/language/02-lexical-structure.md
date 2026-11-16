@@ -10,7 +10,7 @@ Frontmatter is parsed by the standard lexer and literal parser and carries modul
 
 ## 2.2 Literals
 
-* **Integer**: decimal, `0x` hex, and `0b` binary; the full unsigned 64-bit range is accepted in each (a value above `i64.max` is a `u64` constant, §6.2). A numeric literal takes no type suffix (`5u8`, `1f32`) and no `_` digit separator. Character literals `'a'` are integer constants.
+* **Integer**: decimal, `0x` hex, and `0b` binary; the full unsigned 64-bit range is accepted in each (a value above `i64.max` is a `u64` constant, §6.2). Numeric literals may contain `_` digit separators and may end with a numeric type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Character literals `'a'` are integer constants.
 * **Float**: with `.` and/or a decimal exponent (`1.5`, `2.5e-3`); C99-style hex floats with a mandatory binary exponent (`0x1.8p3`). A `.` starts a fraction only when a digit follows, so `1..2` lexes as a range.
 * **String**: `"..."`, with escapes `\n \t \r \0 \\ \" \' \xNN` (two hex digits). A `"..."`, `f"..."`, or `'...'` literal ends on its line: a raw line break inside one is a compile error, and multiline text is a raw string.
 * **Interpolated string**: `f"..."`, a string with the same escapes in which `{` opens an expression ended by its matching `}` (braces inside the expression's own string and character literals do not count), and `{{` and `}}` are literal braces outside expressions (§3.7).
