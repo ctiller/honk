@@ -36,8 +36,7 @@ is an error):
 
 ## Array members
 
-Array types provide members reached only by method syntax (`a.push(v)`,
-never `push(a, v)`, §7.1):
+Array types provide built-in properties (`.len`, `.cap`) and operations that can be called via method syntax or free-function syntax (`a.push(v)` or `push(a, v)`, §7.1):
 
 | Member | Applicable Types | Semantics |
 |---|---|---|
