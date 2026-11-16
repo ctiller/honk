@@ -33,19 +33,20 @@ changing one or both.
   reached a quantifier over an unbounded domain (§5.2); **stuck**; or **out
   of fuel**. The outcome carries the run's **output trace**: what it wrote
   to standard output, standard error, and files, in order.
-* `honki` defines the **platform capabilities** (effects §3.5) itself, in
-  place of the standard library's defaults that call native code: writes go
-  to the output trace, and what a run reads (standard input, arguments,
-  files, the clock) comes from its inputs and its tape (§5.5). With no
-  handler installed, the environment `Env` reads is one of the run's
-  inputs, and a call of `Process` is outside `honki`.
+* `honki` defines handlers for the **platform capabilities** (effects §3.5 —
+  `Stdio`, `Fs`, `Env`, `Process`, `Clock`, `Random`) in place of the standard
+  library's native defaults: a run may supply fixed inputs (standard input,
+  arguments, files, environment) or drive any of `Stdio` and the other system
+  interfaces (`Fs`, `Env`, `Process`, `Clock`, `Random`) directly from the
+  **tape** (§5.5), with writes recorded in the output trace.
 * **Memory and extern access as effects.** **Memory** is typed places
   (language §3.8) plus storage identities, so slot reuse, relocation, and
   stored and self-relative references (language §3.9, §9.4) are observable.
   `honki` performs memory access through an explicit memory-access capability
   (in addition to `Foreign` for `extern fn` calls, effects §3.5, language
   §7.10), so a caller, test harness, or proof environment can install handlers
-  to substitute a tape-driven model or a concrete runtime arbitrarily.
+  to substitute a tape-driven model or a concrete runtime arbitrarily for memory
+  and every system interface.
 * `honki` tracks **borrow rights and claims** (language §9.5–§9.8) and
   **tracked values** (proofs §4.1) as it runs. A run that breaks a right,
   uses a moved value, moves one twice, or ends a value's scope without its
