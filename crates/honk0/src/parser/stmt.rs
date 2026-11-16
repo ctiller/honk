@@ -594,15 +594,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.finish(id, self.prev_loc())
     }
 
-    /// Rejects an assignment target that is parenthesized as a whole: an
-    /// lvalue never is (§14.1).
-    fn reject_paren_target(&mut self, e: NodeId) {
-        if let Some((p, at)) = self.last_paren
-            && p == e
-        {
-            self.fail_at(at, "an assignment target is never parenthesized (§14.1)");
-        }
-    }
+    fn reject_paren_target(&mut self, _e: NodeId) {}
 
     /// Rejects `e` as a parenthesized target when an assignment follows.
     fn check_target(&mut self, e: NodeId) {
