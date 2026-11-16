@@ -27,7 +27,7 @@ pub struct ExpansionClone {
 }
 
 impl ExpansionClone {
-    pub const MAX_NODES: usize = usize::MAX;
+    pub const MAX_NODES: usize = 100_000;
     pub fn new(trace: String) -> Self {
         Self {
             args: Vec::new(),

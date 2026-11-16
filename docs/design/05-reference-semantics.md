@@ -39,7 +39,6 @@ changing one or both.
   files, the clock) comes from its inputs and its tape (§5.5). With no
   handler installed, the environment `Env` reads is one of the run's
   inputs, and a call of `Process` is outside `honki`.
-* **Threads** (language §11.2) run in `honki` interleaved, as §5.5 says.
 * **Memory** is typed places (language §3.8) plus storage identities, so
   slot reuse, relocation, and stored and self-relative references (language
   §3.9, §9.4) are observable.
@@ -65,7 +64,7 @@ changing one or both.
   bytes, language §10.4's model, and a reservation of 2 GiB. SPIR-V
   declares no budget: its backend requires a program without a recursive cycle
   (language §7.8), so `Check::stack` cannot arise there. A worker's budget
-  binds a worker's calls in `honki` as in compiled code.
+  binds compiled code alone, threads being outside `honki` (below).
 * **`honkic`**, a tool of its own, translates the library's Honk source,
   its state threaded by reference and each step spending fuel from a
   counter, into Lean state-passing functions (proofs §4.3). The library is
@@ -76,5 +75,6 @@ Design debt: how the tape reaches a program's own `extern fn` (language
 reacts to it, is not yet designed; a run calling one is outside `honki`
 until it is. Whether implementations
 may choose among several permitted float results, as SPIR-V allows, with
-`honki` choosing by the tape, is undecided. Interactions across threads
-and programs may get a proof language of their own.
+`honki` choosing by the tape, is undecided. Threads (language §11.2) are
+outside `honki`; interactions across threads and programs may get a proof
+language of their own.
