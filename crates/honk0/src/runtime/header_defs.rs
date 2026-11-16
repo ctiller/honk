@@ -507,9 +507,8 @@ static GS_UNUSED int gs_memeq(const void *a, const void *b, size_t n) {
 #define GS_DIVS(T, a, b, f, l) \
     ((T)(b) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
-    ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
-     : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \
-               ? (t) + ((T)(b) < 0 ? -(int64_t)(T)(b) : (int64_t)(T)(b)) : (t)))
+    ((void)(t), (T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
+     : (T)((int64_t)(T)(a) % (int64_t)(T)(b)))
 
 #define gs_div_u8(a, b, f, l)  GS_DIVU(uint8_t, a, b, f, l)
 #define gs_div_u16(a, b, f, l) GS_DIVU(uint16_t, a, b, f, l)

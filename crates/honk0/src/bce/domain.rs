@@ -530,14 +530,16 @@ impl<'a> Bce<'a> {
     pub fn ranged_op_term(&mut self, b: NodeId) -> Term {
         (|| {
             (self.mode != Mode::Kills).then_some(())?;
-            (self.prim_int(Self::op_type(self.ast, b)?) != Some(IntStorage::Varint))
-                .then_some(())?;
-            let (_, rhs, op) = self.bin_args(b)?;
+            let s = self.prim_int(Self::op_type(self.ast, b)?)?;
+            (s != IntStorage::Varint).then_some(())?;
+            let (lhs, rhs, op) = self.bin_args(b)?;
             let rt = self.term_opt(rhs)?;
             let m = self.tmp_base();
             let pos = self.q(z(), rt.b, rt.off);
             if op == TType::Mod {
-                self.ge_zero(m);
+                if is_unsigned(s) || self.non_neg(lhs) {
+                    self.ge_zero(m);
+                }
                 let c = cond(pos, rt.off - 1, ssub(-rt.off, 1));
                 let target = cond(pos, rt.b, z());
                 (pos || (rt.b.kind == BaseKind::Zero && rt.off < 0))

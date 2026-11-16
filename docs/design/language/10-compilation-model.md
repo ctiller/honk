@@ -127,7 +127,7 @@ The analysis leverages:
   callees without paths to a container cannot modify its length.
 * **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time
   constants.
-* **Total operations**: Euclidean modulo (`%`) and completed `pop`/`pop_n`
+* **Total operations**: non-negative modulo (`%`) and completed `pop`/`pop_n`
   operations introduce known non-negative and upper-bound relations.
 
 Whole-program compilation propagates facts across calls: call sites pass the

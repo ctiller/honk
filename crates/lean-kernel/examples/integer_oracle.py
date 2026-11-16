@@ -29,7 +29,7 @@ def arithmetic (division : Bool) (a b : Int) : Outcome :=
     let q := Int.tdiv a b
     if q < -9223372036854775808 ∨ q > 9223372036854775807 then .overflow
     else .value q
-  else .value (Int.emod a b)
+  else .value (Int.tmod a b)
 
 """
 
@@ -70,7 +70,7 @@ program main(args: const u8[:][:]) / { Stdio, Foreign } {
     var values: i64[>..] = [""" + ", ".join(map(str, VALUES)) + """];
     for a in values { for b in values {
         show(exec_model::IntBinary.TruncDiv, a, b);
-        show(exec_model::IntBinary.EuclideanMod, a, b);
+        show(exec_model::IntBinary.TruncMod, a, b);
     } }
 }
 """

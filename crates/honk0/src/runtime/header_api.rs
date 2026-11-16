@@ -1,14 +1,10 @@
 pub const RUNTIME_H_API: &str = r#####"
      : (int64_t)(a) / (int64_t)(b))
-/* i64.min % -1 would trap, and is exactly 0 as every x % -1 is; |b| is
-   unsigned, so a divisor of i64.min (unrepresentable negated) works. */
+/* i64.min % -1 would trap, and is exactly 0 as every x % -1 is. */
 #define gs_mod_i64(t, a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
+    ((void)(t), (int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
      : (int64_t)(b) == -1 ? (int64_t)0 \
-     : ((t) = (int64_t)(a) % (int64_t)(b)) < 0 \
-         ? (int64_t)((uint64_t)(t) + ((int64_t)(b) < 0 ? 0u - (uint64_t)(int64_t)(b) \
-                                                       : (uint64_t)(int64_t)(b))) \
-         : (t))
+     : (int64_t)(a) % (int64_t)(b))
 
 #if GS_DEBUG
 #define GS_DIVOPS_S(SFX, T, MIN, MAX) \

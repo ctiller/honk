@@ -184,21 +184,11 @@ pub fn mul_ov(a: i64, b: i64, r: &mut i64) -> bool {
     ov
 }
 
-pub fn euclid_mod(a: i64, b: i64) -> i64 {
+pub fn trunc_mod(a: i64, b: i64) -> i64 {
     if b == -1 {
         return 0;
     }
-    let r = a % b;
-    if r < 0 {
-        let b_abs = if b < 0 {
-            0u64.wrapping_sub(b as u64)
-        } else {
-            b as u64
-        };
-        (r as u64).wrapping_add(b_abs) as i64
-    } else {
-        r
-    }
+    a % b
 }
 
 pub fn fold_int_op(op: TType, la: i64, rb: i64, s: IntStorage, out: &mut i64) -> bool {
@@ -267,7 +257,7 @@ pub fn fold_int_op(op: TType, la: i64, rb: i64, s: IntStorage, out: &mut i64) ->
             if b == 0 {
                 return false;
             }
-            r = euclid_mod(a, b);
+            r = trunc_mod(a, b);
         }
         TType::BitAnd => r = a & b,
         TType::BitOr => r = a | b,
