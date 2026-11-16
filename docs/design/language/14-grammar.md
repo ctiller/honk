@@ -15,7 +15,7 @@ topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
 qname := "::"? ident ("::" ident)* (tyargs "::" ident)?     (x, ns::x, ::x, ::ns::x, std::ns::x; a capability member C::m, C<T>::m, ns::C::m)
-poolpath := qname "." ident     (a capability or capability parameter, then a pool member)
+poolpath := qname tyargs? "." ident     (a capability or capability parameter, then a pool member)
 
 struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
 structtail := "invariant" expr ";" | dischreq | ".."
@@ -26,7 +26,7 @@ fieldlist := field ("," field)* ","?
 field := ("let" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
 generics := "<" gparam ("," gparam)* ","? ">"
-gparam := ident (":" qname)? ("=" type)? | "{" ident (":" type)? "}"     (§7.6: {F} is a function-value parameter; effects §3.7: G: Cap is a capability parameter)
+gparam := ident (":" qname tyargs?)? ("=" type)? | "{" ident (":" type)? "}"     (§7.6: {F} is a function-value parameter; effects §3.7: G: Cap is a capability parameter)
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := verifiedattr? ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
