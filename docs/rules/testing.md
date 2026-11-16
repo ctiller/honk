@@ -10,7 +10,7 @@ the language to match it.
 | Directory | Role |
 |---|---|
 | `docs/design/`, `docs/rules/`, `honki/` | Durable language, effect, proof, target, and repository contracts |
-| `tests/` | Durable Honk inputs, handwritten oracles, negative controls, and rejection diagnostics |
+| `tests/` | Durable Honk inputs, handwritten oracles, and rejection diagnostics |
 | `crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/` | Replaceable implementation and library code (<= 750 LOC per file) |
 
 Compiler code, internal APIs, component checks, and old unit tests are replaceable;

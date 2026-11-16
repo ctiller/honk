@@ -2,7 +2,7 @@
 
 Specifications, designs, repository policy, and acceptance tests require independent
 falsification review before landing. This includes test inputs, oracles,
-negative controls, and changes to what the test harness counts as passing. An author
+and changes to what the test harness counts as passing. An author
 does not approve or land their own contract changes.
 
 The reference checker and `honki` (`honki/`) are specification
