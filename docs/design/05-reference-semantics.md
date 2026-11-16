@@ -39,9 +39,13 @@ changing one or both.
   files, the clock) comes from its inputs and its tape (§5.5). With no
   handler installed, the environment `Env` reads is one of the run's
   inputs, and a call of `Process` is outside `honki`.
-* **Memory** is typed places (language §3.8) plus storage identities, so
-  slot reuse, relocation, and stored and self-relative references (language
-  §3.9, §9.4) are observable.
+* **Memory and extern access as effects.** **Memory** is typed places
+  (language §3.8) plus storage identities, so slot reuse, relocation, and
+  stored and self-relative references (language §3.9, §9.4) are observable.
+  `honki` performs memory access through an explicit memory-access capability
+  (in addition to `Foreign` for `extern fn` calls, effects §3.5, language
+  §7.10), so a caller, test harness, or proof environment can install handlers
+  to substitute a tape-driven model or a concrete runtime arbitrarily.
 * `honki` tracks **borrow rights and claims** (language §9.5–§9.8) and
   **tracked values** (proofs §4.1) as it runs. A run that breaks a right,
   uses a moved value, moves one twice, or ends a value's scope without its
@@ -54,8 +58,7 @@ changing one or both.
   recursive cycle past the budget is `Check::stack`, as language §10.4 says.
   Floating-point operations follow IEEE 754. Executable integer arithmetic
   is at operand width (language §6.2); spec code's is on `int`, exact,
-  neither wrapping nor performing a `Check`, and its `real` arithmetic is
-  exact on rationals, each with `nan` besides (proofs §4.6).
+  and its `real` arithmetic is exact on rationals (proofs §4.6).
 * Each **target** declares its stack budgets, for a program and for a worker,
   its frame size model (language §10.4), and its data-stack reservation, the
   `reservation_limit` of `check_length` (language §3.3). The host C target

@@ -95,19 +95,24 @@ Target representation and calling conventions follow §13.
 
 ## 10.5 Bounds-check elimination
 
-The bounds and capacity checks required by §9.3 (`Check::index`, `Check::range`,
-and `Check::capacity`) are elided wherever the compiler proves they cannot fail.
-Bounds-check elimination runs after optimization on each specialization and is
-required to be sound: any check not proved redundant remains in the emitted
-code. It discharges at least: constant indices and
-capacities within fixed or limited extents; index types within their array
-(§3.11); indices bounded by a `b.len >= a.len` assertion; `for` sequence
-indices; indices guarded by an enclosing `0 <= i < a.len` (`a[i]` as a
-receiver too, as in `a[i][j]`) while `a` and `i` are unchanged; and checks
-repeated along one path. A `verified(checkfree)` function (proofs §4.1) is
-judged before optimization on exactly these discharges, the facts below, and proofs: a bounds
-or capacity check they leave is a compile error naming it, even where an
-optimization would remove it.
+The checks of §9.3 (`Check::index`, `Check::range`, `Check::capacity`,
+`Check::overflow`, `Check::divide`, and `Check::convert`) are obligations in
+the evidence hierarchy (proofs §4.1, §4.4) and are discharged automatically at
+tier `proven` (with no written `by` clause and no runtime check emitted)
+wherever built-in automation (proofs §4.2) and the analysis below prove they
+cannot fail. Any check not proved automatically requires a `by` clause
+(`by { runtime_check(); }` for `checked`, `by { fuzz(); }` for `fuzz`,
+`by { sorry("..."); }` for `sorry`, or `by { ... }` for `proven`), except under
+`--admit` (`honk0`, stages §6.1). Built-in analysis discharges at least:
+constant indices and capacities within fixed or limited extents; index types
+within their array (§3.11); indices bounded by a `b.len >= a.len` assertion;
+`for` sequence indices; indices guarded by an enclosing `0 <= i < a.len`
+(`a[i]` as a receiver too, as in `a[i][j]`) while `a` and `i` are unchanged;
+and checks repeated along one path. A `verified(checkfree)` function (proofs
+§4.1, §4.4) requires every obligation in the function and its callees (block
+literals judged on their own body) to have tier `>= fuzz` (`fuzz` or `proven`,
+forbidding `checked` and `sorry`), judged before optimization on these
+discharges, the facts below, and proofs.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`
