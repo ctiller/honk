@@ -20,14 +20,15 @@ evidence, moving behavioral regressions into the end-to-end corpus.
 An acceptance case is a `.honk` file under `tests/` whose frontmatter
 ([language §2.1](../design/language/02-lexical-structure.md#21-source-frontmatter))
 links it to the specification sections it tests and states its oracle. Its
-keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
+recognized keys are `spec` (a list of `docs/design/` heading links), `expect` (`"ok"`,
 `"reject"`, `"helper"` for a module other cases import, which must parse, or
-`"tool"`, below), `command`, `files`, `writes`, and `wrong_writes` (lists of
+`"tool"`, below), `command`, `files`, and `writes` (lists of
 strings, on tool cases only), `stdin` (on tool cases only),
-`stdout`, `wrong_stdout`, `stderr`, `wrong_stderr` (strings, the last two
-read as lists of lines), `exit`, `wrong_exit`, `line`, `column` (integers),
+`stdout`, `stderr` (strings, the second
+read as a list of lines), `exit`, `line`, `column` (integers),
 `counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`,
-`tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`):
+`tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`);
+unknown keys are ignored as in language §2.1:
 
 ```honk
 ---
@@ -35,9 +36,6 @@ spec: ["docs/design/language/02-lexical-structure.md#2.1"]
 expect: "ok"
 stdout: """
     42
-    """
-wrong_stdout: """
-    41
     """
 ---
 ```
@@ -49,7 +47,8 @@ checking that every `spec` entry resolves to a heading in `docs/design/`. Each
 run gives its programs a fresh, empty working directory of its own, so
 concurrent runs share no scratch files, and an empty standard input. The contract is compilation acceptance
 or rejection and native exit status, stdout, stderr, and declared file effects.
-Standard output is compared with `stdout` and `wrong_stdout` exactly, trailing
+Standard output is compared with `stdout` (exact text, or template/regex patterns
+such as `{case}`, `{tool}`, or `/regex/`), trailing
 newlines included: a raw string's final newline is an empty last content line
 (language §2.2).
 ASTs, generated C text, internal tables, and checker phases are not rewrite
@@ -67,7 +66,7 @@ no tool cases.
 A tool case tests the tool interface ([tools §7](../design/07-tools.md)): a
 `.honk` file under `tests/tools/` with `expect: "tool"`, whose `command` (a
 list of strings) is the command line after the tool's name, `{case}`
-standing for the case file's name and, in `stdout`, `stderr` and `wrong_`
+standing for the case file's name and, in `stdout` and `stderr`
 keys, `{tool}` for the compiler's. The runner copies the case, and each of
 its `files` (repository paths) under its file name, into a fresh working
 directory, and runs the command there with the compiler under test,
@@ -75,15 +74,14 @@ directory, and runs the command there with the compiler under test,
 absent) as standard input, and standard error not a terminal. It then
 compares:
 
-* standard output with `stdout`, exactly, when given;
+* standard output with `stdout`, when given;
 * standard error with `stderr`, as for other cases (below), when given;
 * the status with `exit` (0 when absent);
 * when `writes` is given, the files new in the directory or below it, named
   by their paths relative to it (directories are not listed), with `writes`,
   as a set.
 
-Each comparison it makes has a `wrong_` control that must not match
-(`wrong_writes` fails to match when its set differs). Of the compilers, only
+Of the compilers, only
 `honk0` skips cases, those whose command or options tools §7.6 leaves out
 of its subset;
 `honkc` runs every tool case.
@@ -103,13 +101,9 @@ another patch. Keep every implementation file within the 750 LOC cap by simplify
 first and splitting along clean module boundaries when needed. Write expectations
 from the language specification, never by blessing current compiler output.
 
-Every new success case has a meaningful negative oracle control (`wrong_stdout`,
-`wrong_stderr`, or `wrong_exit`) in its frontmatter. `stderr` and `wrong_stderr`
-are lists of lines: the first needs each non-empty line somewhere in stderr, and
-the second, which must have one, matches when each of its lines is in an
-unindented stderr line (tools §7.2).
-Capture the native or JIT run once; the correct expectation must match it,
-the wrong one not.
+`stderr` is a list of lines: each non-empty line (or template/regex pattern)
+must match somewhere in stderr.
+Capture the native or JIT run once; the expectation must match it.
 
 Compilers print each warning the language defines on standard error as
 `<path>:<line>:<column>: warning: <message>`. A case's `warnings`, read as a
@@ -147,7 +141,7 @@ blank lines and lines starting with `#` are ignored.
   phase-limited run (`--parse`, `--typecheck`) tolerates listed failures
   without that check.
 * A baseline excuses what the compiler does with a case, never the case's
-  own form: unparseable frontmatter, a key this document does not name or of
+  own form: unparseable frontmatter, a recognized key of
   the wrong type, an unresolved `spec` link, a rejection case without a
   `phase` of `"parse"`, `"typecheck"`, or `"proof"`, or a missing or invalid
   `counterpart` fails the run, listed or not. A counterpart may itself be

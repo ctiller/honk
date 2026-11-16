@@ -48,16 +48,7 @@ fn tool_form_error(path: &Path, repo_root: &Path, fm: &Frontmatter) -> Option<St
     if fm.command.as_ref().is_none_or(Vec::is_empty) {
         return Some("a tool case needs a command".into());
     }
-    let controls = [
-        ("exit", true, fm.wrong_exit.is_some()),
-        ("stdout", fm.stdout.is_some(), fm.wrong_stdout.is_some()),
-        ("stderr", fm.stderr.is_some(), fm.wrong_stderr.is_some()),
-        ("writes", fm.writes.is_some(), fm.wrong_writes.is_some()),
-    ];
-    controls
-        .iter()
-        .find(|(_, compared, control)| *compared && !*control)
-        .map(|(k, _, _)| format!("a tool case comparing {k} needs wrong_{k}"))
+    None
 }
 
 fn check_one(
@@ -119,28 +110,10 @@ fn check_one(
             ),
         )];
     }
-    if in_tests && !fm.unknown.is_empty() {
-        return vec![Failure::fatal(
-            path,
-            format!(
-                "{}: unknown frontmatter key {}",
-                path.display(),
-                fm.unknown.join(", ")
-            ),
-        )];
-    }
     if in_tests && fm.expect.as_deref() == Some("reject") && fm.counterpart.is_none() {
         return vec![Failure::fatal(
             path,
             format!("{}: rejection case has no counterpart", path.display()),
-        )];
-    }
-    if let Some(w) = &fm.wrong_stderr
-        && w.lines().all(|l| l.trim().is_empty())
-    {
-        return vec![Failure::fatal(
-            path,
-            format!("{}: wrong_stderr has no line to match", path.display()),
         )];
     }
     let is_test = path

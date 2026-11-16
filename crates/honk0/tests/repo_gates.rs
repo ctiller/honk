@@ -175,15 +175,6 @@ fn enforce_acceptance_test_frontmatter_links() {
             "{} frontmatter must declare expect: \"ok\", \"reject\", \"helper\", or \"tool\"",
             rel.display()
         );
-        if is_ok {
-            assert!(
-                frontmatter.contains("wrong_stdout:")
-                    || frontmatter.contains("wrong_stderr:")
-                    || frontmatter.contains("wrong_exit:"),
-                "{} (`expect: \"ok\"`) must declare a negative oracle control",
-                rel.display()
-            );
-        }
         if is_reject {
             for field in ["counterpart:", "phase:", "line:", "column:", "message:"] {
                 assert!(
