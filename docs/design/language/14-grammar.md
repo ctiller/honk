@@ -26,7 +26,7 @@ fieldlist := field ("," field)* ","?
 field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
 generics := "<" gparam ("," gparam)* ","? ">"
-gparam := ident (":" type)? ("=" type)?
+gparam := ident (":" type)? ("=" type)? | "{" ident (":" type)? ("=" type)? "}"     (§7.6: {F} is a function-value parameter)
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := verifiedattr? ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?

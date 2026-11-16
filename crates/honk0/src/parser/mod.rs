@@ -334,6 +334,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             && self.lex.token != TType::Eof
         {
             let l = self.loc();
+            let braced = if self.lex.token == TType::LCurly {
+                self.advance();
+                true
+            } else {
+                false
+            };
             if self.is_contextual("effect") {
                 self.advance();
             }
@@ -373,6 +379,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 None
             };
             self.current_generics.push(name.clone());
+            if braced {
+                self.expect(TType::RCurly);
+            }
             params.push(GenericParam {
                 name,
                 bound,
