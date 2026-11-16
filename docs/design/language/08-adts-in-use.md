@@ -31,10 +31,10 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   that matches is taken. A constant or a range bound is an integer literal
   or a named constant, either one optionally negated: `GROUND`,
   `world::GATE`, `::GATE`, `LO..HI`, `-LIMIT..0`. A named constant is a
-  `let` or `const` global whose initializer is a constant expression,
+  global or local `let` whose initializer is a constant expression (§3.1),
   taken at that value; an array size may name the same kind of constant
-  (§11.1). The name resolves lexically (§11.1): a local, type
-  parameter, or nested function of that name hides the global and is not a
+  (§3.3, §11.1). The name resolves lexically (§11.1): a non-constant local, type
+  parameter, or nested function of that name hides the outer constant and is not a
   constant, and an `atomic` global is not a constant. A bare name is a
   variant when the scrutinee is an ADT, and a constant when it is an
   integer; as a constant it binds nothing.
@@ -82,10 +82,15 @@ let a = area(s);     // s: Shape — dispatches on the tag, like a match
 ```
 
 * Variant types (`Shape.Circle`) are first-class types, usable directly and
-  behind references (`Shape.Circle&`). A variant value converts implicitly to
-  its ADT where the ADT is expected. A branch join of different variants of
-  one ADT has the ADT type, and so does an array literal of its variants,
-  even all of one variant (`[K.Drop, K.Drop]` is a `K[2]`, §4.2).
+  behind references (`Shape.Circle&`). ADT types form a shape hierarchy
+  `Shape.Circle` < `Shape` (fixed mode) < `Shape..` (variable mode), and
+  type unification selects the minimum shape required by an expression's or
+  variable's initializers, branches, elements, and downstream uses (§4.2, §4.4,
+  §6.4): a single variant stays `Shape.Circle` (and `[K.Drop, K.Drop]` stays
+  `K.Drop[2]`) when only used as that variant, widens to `Shape` / `K[2]` when
+  mixed with other fixed-size variants or passed to a `Shape` / `K` consumer,
+  and widens to `Shape..` when a variable-size variant, an `&` payload binder,
+  or a `Shape..` consumer requires variable mode.
 * Calling an overload set with the ADT type (or a reference to it)
   performs tag dispatch via jump table. Exhaustiveness is checked as for
   `match`: every variant must have exactly one applicable overload, and

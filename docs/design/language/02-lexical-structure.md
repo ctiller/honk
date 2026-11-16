@@ -39,7 +39,7 @@ Type syntax is postfix throughout: `T[k]` array of T, `T&` reference to T, `T[:]
 
 ## 2.5 Evaluation order
 
-Evaluation order is left-to-right everywhere: operands, arguments, and field initializers. Named struct literals keep field initializers in construction order by requiring declaration order (§4.2). Overlapping copies have memmove semantics.
+Evaluation order is left-to-right everywhere: operands, arguments, and field initializers (fixed-size named struct fields evaluate in written order; variable-size fields require declaration order so in-place offsets are known, §4.2). Overlapping copies have memmove semantics.
 
 An earlier by-value operand is read before a later operand executes; a reference or slice retains its address or view, not a snapshot of its contents. Indexing and slicing sample the receiver's region and length before their index or bounds run. Assignment resolves the destination first; compound assignment also reads its old value before the right-hand side. Whole-resizable assignment clears before constructing (§4.4).
 

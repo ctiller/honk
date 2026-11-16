@@ -23,7 +23,7 @@ dischreq := "discharge" "requires" expr ";"
 enum := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? ("invariant" expr ";")* "}"
 variant := ident ("{" fieldlist? dischreq? "}")?
 fieldlist := field ("," field)* ","?
-field := ("let" | "const" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
+field := ("let" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
 generics := "<" gparam ("," gparam)* ","? ">"
 gparam := ident ("=" type)? | "{" ident (":" type)? "}"     (§7.6: {F} is a function-value parameter)
@@ -57,7 +57,7 @@ externmember := "fn" declname "(" params? ")" ("->" rettypes)?
 params := param ("," param)* ","?
 param := "var"? ident (":" type ("=" expr)?)?
 rettypes := type ("," type)*
-globaldecl := ("let" | "const" | "atomic") declname (":" type)? "=" expr ";"
+globaldecl := ("let" | "atomic") declname (":" type)? "=" expr ";"
 
 type := lifetime? right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr
