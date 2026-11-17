@@ -19,8 +19,7 @@ impl Ctx<'_> {
     fn subst_path(&self, path: &str, env: &Env) -> Option<String> {
         let mut parts = path.splitn(3, '.');
         let (x, m) = (parts.next()?, parts.next()?);
-        // An instance name is local: `ns::G` is a namespace file's `G`.
-        let k = *env.get(x).or_else(|| env.get(x.rsplit("::").next()?))?;
+        let k = self.named_instance(x, "", env)?;
         let base = self.insts[k]
             .pools
             .get(m)
@@ -39,7 +38,9 @@ impl Ctx<'_> {
         let (Some(x), Some(m)) = (parts.next(), parts.next()) else {
             return;
         };
-        let Some(&k) = env.get(x) else { return };
+        let Some(k) = self.named_instance(x, "", env) else {
+            return;
+        };
         let (leaf, ns, _) = split_name(&self.insts[k].orig, "");
         let Some(e) = self
             .ast

@@ -5,14 +5,27 @@ use crate::ast::*;
 use crate::clone::children;
 
 impl Ctx<'_> {
+    /// Resolve a concrete capability by qualified name; generic parameters
+    /// retain their local name when the namespace has no such declaration.
+    pub fn named_instance(&self, name: &str, ns: &str, env: &Env) -> Option<usize> {
+        let (leaf, scope, _) = split_name(name, ns);
+        env.get(&Ast::qualified_name(scope, leaf))
+            .copied()
+            .or_else(|| {
+                (!self.declares_type(scope, leaf))
+                    .then(|| env.get(leaf).copied())
+                    .flatten()
+            })
+    }
+
     /// The instance a type argument names, if it names one in `env`.
     pub fn inst_arg(&self, t: TypeId, env: &Env) -> Option<usize> {
         match &self.ast.types[t].kind {
             TypeKind::Unresolved { name, ns, args, .. }
             | TypeKind::Generic { name, ns, args, .. }
-                if args.is_empty() && (ns.is_empty() || !self.declares_type(ns, name)) =>
+                if args.is_empty() =>
             {
-                env.get(name).copied()
+                self.named_instance(name, ns, env)
             }
             _ => None,
         }
@@ -140,14 +153,7 @@ impl Ctx<'_> {
     pub fn row(&mut self, row: Vec<EffectRef>, env: &Env) -> Vec<EffectRef> {
         row.into_iter()
             .map(|mut e| {
-                // A namespace's file names its generics with the namespace.
-                let own = e.ns.is_empty()
-                    || !self
-                        .ast
-                        .effects
-                        .iter()
-                        .any(|x| x.qname == Ast::qualified_name(&e.ns, &e.name));
-                if own && let Some(&k) = env.get(&e.name) {
+                if let Some(k) = self.named_instance(&e.name, &e.ns, env) {
                     let (leaf, ns, _) = split_name(&self.insts[k].cap, "");
                     e.name = leaf.to_string();
                     e.ns = ns.to_string();
@@ -169,7 +175,7 @@ impl Ctx<'_> {
         let (leaf, q_ns, _) = split_name(&name, &ns);
         let (leaf, q_ns) = (leaf.to_string(), q_ns.to_string());
         // g::m(...) and G::m(...): a member of the instance's capability.
-        if let Some(&k) = env.get(&q_ns) {
+        if let Some(k) = self.named_instance(&q_ns, &ns, env) {
             let cap = self.insts[k].cap.clone();
             self.ast.nodes[callee].kind = NodeKind::Ident {
                 name: format!("{cap}::{leaf}"),
