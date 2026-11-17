@@ -141,7 +141,6 @@ pub fn lower_instances(ast: &mut Ast) {
     names.insert("Self".into());
     names.extend(cx.generic_fns.values().flatten().map(|e| e.2.clone()));
     names.extend(cx.generic_types.values().map(|e| e.2.clone()));
-    let root = |p: &str| p.split('.').next().unwrap_or("").to_string();
     let dropped: Vec<Decl> = cx.generic_types.values().map(|e| e.0).collect();
     for t in 0..cx.ast.types.len() {
         let gone = match &cx.ast.types[t].kind {
@@ -163,18 +162,31 @@ pub fn lower_instances(ast: &mut Ast) {
         .into_iter()
         .chain(0..cx.ast.types.len())
     {
-        let te = &mut cx.ast.types[t];
-        if te
+        let stale_name = |path: &str, ns: &str| {
+            let root = path.split('.').next().unwrap_or("");
+            let (leaf, scope, _) = split_name(root, ns);
+            names.contains(&Ast::qualified_name(scope, leaf))
+                || (!cx.declares_type(scope, leaf) && names.contains(leaf))
+        };
+        let te = &cx.ast.types[t];
+        let stale_index = te
             .ix
             .as_ref()
-            .is_some_and(|ix| names.contains(&root(&ix.name)))
-        {
+            .is_some_and(|ix| stale_name(&ix.name, &ix.ns));
+        let stale_pool = match &te.kind {
+            TypeKind::Ref {
+                pool_name, pool_ns, ..
+            } => stale_name(pool_name, pool_ns),
+            _ => false,
+        };
+        let te = &mut cx.ast.types[t];
+        if stale_index {
             te.ix = None;
         }
-        if let TypeKind::Ref {
-            pool_name, pool_ns, ..
-        } = &mut te.kind
-            && names.contains(&root(pool_name))
+        if stale_pool
+            && let TypeKind::Ref {
+                pool_name, pool_ns, ..
+            } = &mut te.kind
         {
             pool_name.clear();
             pool_ns.clear();

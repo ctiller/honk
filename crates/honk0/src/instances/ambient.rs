@@ -133,7 +133,8 @@ fn node_caps(
         NodeKind::Ident { name, ns } => {
             let (_, prefix, qualified) = split_name(name, ns);
             if qualified {
-                own.extend(cap(ast, prefix, "").filter(|c| needed.contains(c)));
+                let scope = if name.starts_with("::") { "" } else { ns };
+                own.extend(cap(ast, prefix, scope).filter(|c| needed.contains(c)));
             }
         }
         NodeKind::VarDecl { ty, .. } => ts.extend(ty),
