@@ -635,6 +635,19 @@ impl<'a> TailRecursion<'a> {
 }
 
 impl<'a> Optimizer<'a> {
+    pub fn has_become(&self, body: NodeId) -> bool {
+        let mut pending = vec![body];
+        while let Some(n) = pending.pop() {
+            if matches!(&self.ast.nodes[n].kind, NodeKind::Return { ns, .. }
+                if ns == crate::parser::capability::EXIT_BECOME)
+            {
+                return true;
+            }
+            run_children(self.ast, n, |ch| pending.push(ch));
+        }
+        false
+    }
+
     pub fn tail_recurse(&mut self, sp: FnSpecId) {
         TailRecursion::new(self.ast, sp, &mut self.facts, &mut self.tail_loops).run();
     }

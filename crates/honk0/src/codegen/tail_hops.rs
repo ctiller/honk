@@ -1,4 +1,4 @@
-//! `become` into another function of the caller's recursive cycle
+//! `become` into another function with matching result channels
 //! (language §7.12): a trampoline, so a chain of them runs in constant
 //! native stack whatever the C compiler does with tail calls. (A `become`
 //! into the function itself is a loop already, `optimize::tre`.)
@@ -83,11 +83,9 @@ fn find(uf: &mut HashMap<FnSpecId, FnSpecId>, s: FnSpecId) -> FnSpecId {
 }
 
 impl CodeGen<'_> {
-    fn cycle_head(&self, mut s: FnSpecId) -> FnSpecId {
-        while let Some(link) = self.ast.fnspecs[s].cycle_link {
-            s = link;
-        }
-        s
+    fn hop_same_results(&self, a: FnSpecId, b: FnSpecId) -> bool {
+        let (ar, br) = (&self.ast.fnspecs[a].rets, &self.ast.fnspecs[b].rets);
+        ar.len() == br.len() && ar.iter().zip(br).all(|(&a, &b)| self.t_eq(a, b))
     }
 
     /// Whether `sp` can take part in a hop: its parameters are fixed values
@@ -95,8 +93,7 @@ impl CodeGen<'_> {
     /// passes through it.
     fn hop_capable(&self, sp: FnSpecId) -> bool {
         let (f, info) = (&self.ast.fnspecs[sp], &self.sinfo[&sp]);
-        f.in_cycle
-            && f.body.is_some()
+        f.body.is_some()
             && !self.ast.functions[f.sf].is_extern
             && f.rets.iter().all(|&t| !self.is_frame_obj(t))
             && !info.hasrf
@@ -158,7 +155,7 @@ impl CodeGen<'_> {
             for (c, g) in found {
                 let ok = live.contains(&g)
                     && self.hop_capable(g)
-                    && self.cycle_head(g) == self.cycle_head(sp)
+                    && self.hop_same_results(g, sp)
                     && (!self.sinfo[&g].needssp || self.sinfo[&sp].needssp);
                 if ok {
                     edges.push((sp, c, g));

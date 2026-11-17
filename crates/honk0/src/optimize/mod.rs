@@ -67,7 +67,10 @@ impl<'a> Optimizer<'a> {
             opt.cur_spec = Some(sp);
             opt.setup_base_case(sp);
             opt.tail_recurse(sp);
+            // Keep frame exits and their calls intact until trampoline lowering.
+            opt.can_inline = !opt.ast.fnspecs[sp].body.is_some_and(|b| opt.has_become(b));
             opt.opt_body(sp);
+            opt.can_inline = true;
             opt.scan(sp);
         }
         opt.cur_spec = None;
@@ -618,6 +621,7 @@ impl<'a> Optimizer<'a> {
         let (mut node_count, mut nest, mut nested_calls) = (0, 0, false);
 
         if let Some(body) = self.ast.fnspecs[sp].body {
+            noin |= self.has_become(body);
             let mut stack = vec![(body, 0)];
             while let Some((n, mut d)) = stack.pop() {
                 node_count += 1;

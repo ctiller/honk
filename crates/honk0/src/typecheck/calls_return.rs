@@ -153,8 +153,7 @@ impl<'a> TypeCheck<'a> {
                 diverged = true;
             } else if v.ty == Some(self.ast.void_type)
                 && ns == crate::parser::capability::EXIT_BECOME
-                && rets_known
-                && tspec_rets.is_empty()
+                && (!rets_known || tspec_rets.is_empty())
             {
                 // `become f(..)` of a function with no result, from one
                 // (§7.12): the call, then a return.
