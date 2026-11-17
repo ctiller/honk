@@ -75,20 +75,19 @@ and checked bounds.
 ### The 48-bit size limit
 
 A data stack reserves an implementation-defined amount, at most $2^{48}$
-bytes; a program needing more fails `Check::capacity` (§9.3). In every
-conforming implementation:
-* No single value exceeds $2^{48}$ bytes.
-* No array exceeds $2^{48}$ elements.
+bytes; needing more fails `Check::capacity` (§9.3). In every conforming
+implementation:
+* No single value exceeds $2^{48}$ bytes, and no array exceeds $2^{48}$ elements.
 * Lengths, capacities, indices, and byte offsets fall in $[0, 2^{48}]$;
   `.len` and `.cap` are non-negative by construction.
 
 Hence:
-* **Overflow-free arithmetic**: calculations such as `len - 1`, `i + 1`,
-  `len * 2`, and `i * sizeof(T)` cannot overflow 64-bit signed integers.
-* **Signed defaults**: `.len` returns `i64` (§3.1) without losing usable
-  range or triggering unsigned wraparound in differences.
-* **Type-level non-negativity**: loop ranges and mixed-sign comparisons are
-  valid without ad-hoc dynamic checks (§6.1).
+* **Overflow-free arithmetic**: `len - 1`, `i + 1`, `len * 2`, and
+  `i * sizeof(T)` cannot overflow `i64`.
+* **Signed defaults**: `.len` returns `i64` (§3.1) without losing range or
+  unsigned wraparound in differences.
+* **Type-level non-negativity**: loop ranges and mixed-sign comparisons need no
+  ad-hoc dynamic checks (§6.1).
 
 Target representation and calling conventions follow §13.
 
@@ -99,19 +98,20 @@ The §9.3 checks (`Check::index`, `Check::range`, `Check::capacity`,
 the evidence hierarchy (proofs §4.1, §4.4) and are discharged automatically at
 tier `proven` (with no written `by` and no runtime check) wherever
 built-in automation (proofs §4.2) and the analysis below prove they cannot
-fail. Any unproved check requires a `by` clause (`by { runtime_check(); }` for
-`checked`, `by { fuzz(); }` for `fuzz`, `by { sorry("..."); }` for `sorry`, or
-`by { ... }` for `proven`), except under `--admit` (`honk0`, stages §6.1).
-Built-in analysis discharges at least: constant indices and capacities within
-fixed or limited extents; index types within their array (§3.11); indices
-bounded by a `b.len >= a.len` assertion; `for` sequence indices; indices
-guarded by an enclosing `0 <= i < a.len` (`a[i]` as a receiver too, as in
-`a[i][j]`) while `a` and `i` are unchanged; and checks repeated along one path.
-A `verified(abortfree)` function (proofs §4.1, §4.4) requires every obligation
-in the function and its callees (block literals judged on their own body) to
-have tier `>= fuzz` (`fuzz` or `proven`, forbidding `checked` and `sorry`) and
-no unhandled `Abort`, judged before optimization on these discharges, the facts
-below, and proofs.
+fail. Any unproved check requires a `by` (`by { runtime_check(); }` for
+`checked`, `by { runtime_check(); fuzz(); }` for `checked_fuzz`, `by { fuzz(); }`
+for `fuzz`, `by { sorry("..."); }` for `sorry`, or `by { ... }` for `proven`),
+except under `--admit` (`honk0`, stages §6.1). Built-in analysis discharges at
+least: constant indices and capacities within fixed or limited extents; index
+types within their array (§3.11); indices bounded by a `b.len >= a.len`
+assertion; `for` sequence indices; indices guarded by an enclosing `0 <= i <
+a.len` (`a[i]` as a receiver too, as in `a[i][j]`) while `a` and `i` are
+unchanged; and checks repeated along one path. A `verified(abortfree)` function
+(proofs §4.1, §4.4) requires every obligation in the function and its callees
+(block literals judged on their own body) to have tier `>= fuzz` (`fuzz` or
+`proven`, forbidding `checked_fuzz`, `checked`, and `sorry`) and no unhandled
+`Abort`, judged before optimization on these discharges, the facts below, and
+proofs.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`
