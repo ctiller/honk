@@ -78,6 +78,15 @@ impl<'a> TypeCheck<'a> {
             if self.type_eq(lt, rt) {
                 return Some(lt);
             }
+            // A u64 comparison needs a named signed operand's non-negativity
+            // (§6.1), not its exact initializer value as a literal.
+            let nonneg_cmp = cmp
+                && ((matches!(self.ast.types[lt].kind, TypeKind::PrimInt(IntStorage::U64))
+                    && rv.nonneg
+                    && rv.nonnegfrom.is_some())
+                    || (matches!(self.ast.types[rt].kind, TypeKind::PrimInt(IntStorage::U64))
+                        && lv.nonneg
+                        && lv.nonnegfrom.is_some()));
             let (lconst, rconst) = (
                 lv.ck == ConstKind::Int || lv.litint || lv.flexint,
                 rv.ck == ConstKind::Int || rv.litint || rv.flexint,
@@ -91,6 +100,7 @@ impl<'a> TypeCheck<'a> {
                 self.record_lit_adapt(rv, lt, line);
                 return Some(lt);
             }
+            let (lconst, rconst) = (lconst && !nonneg_cmp, rconst && !nonneg_cmp);
             if lconst && rconst {
                 if lv.uns || rv.uns {
                     let neg = |x: &Val| {

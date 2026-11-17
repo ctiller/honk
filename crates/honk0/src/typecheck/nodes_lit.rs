@@ -245,6 +245,10 @@ impl<'a> TypeCheck<'a> {
                 let is_flt = self.ast.vardefs[vd].ty.is_some_and(|vt| {
                     matches!(self.ast.types[vt].kind, TypeKind::PrimFloat { .. })
                 });
+                // A writable alias prevents treating a local's initial
+                // integer value as its value at subsequent reads.
+                let int_constant = self.ast.vardefs[vd].const_lit
+                    && (self.ast.vardefs[vd].is_global || self.ast.vardefs[vd].ref_write.is_none());
                 if self.ast.vardefs[vd].const_lit && is_flt {
                     v.litfloat = true;
                     if self.ast.vardefs[vd].const_flt {
@@ -252,14 +256,14 @@ impl<'a> TypeCheck<'a> {
                         v.fval = self.ast.vardefs[vd].const_fval;
                     }
                     v.constfrom = Some(vd);
-                } else if self.ast.vardefs[vd].const_not {
+                } else if int_constant && self.ast.vardefs[vd].const_not {
                     v.flexint = true;
                     v.notconst = true;
                     let cval = self.ast.vardefs[vd].const_val;
                     v.litlo = !cval;
                     v.lithi = !cval;
                     v.constfrom = Some(vd);
-                } else if self.ast.vardefs[vd].const_lit {
+                } else if int_constant {
                     v.ck = ConstKind::Int;
                     v.ival = self.ast.vardefs[vd].const_val;
                     v.uns = self.ast.vardefs[vd].const_uns;

@@ -410,7 +410,7 @@ impl<'a> TypeCheck<'a> {
             let constlit = !is_var
                 && ann.is_none()
                 && !by_ref
-                && ((global && (v.ck == ConstKind::Int || v.notconst)) || fltlit);
+                && (v.ck == ConstKind::Int || v.notconst || fltlit);
             self.ast.vardefs[d].const_lit = constlit;
             self.ast.vardefs[d].const_not = constlit && v.notconst;
             self.ast.vardefs[d].const_val = if v.notconst { !v.litlo } else { v.ival };

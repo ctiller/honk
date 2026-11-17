@@ -199,7 +199,11 @@ impl<'a> TypeCheck<'a> {
     /// note_writable_ref reports.
     pub fn adaptable_let(&self, d: VarDefId) -> bool {
         let vd = &self.ast.vardefs[d];
-        vd.const_lit && vd.const_use.is_none()
+        vd.const_lit
+            && vd.const_use.is_none()
+            && vd
+                .ty
+                .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::PrimFloat { .. }))
     }
 
     pub fn note_writable_ref(&mut self, d: VarDefId, at: NodeId) {
