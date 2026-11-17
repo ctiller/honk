@@ -175,7 +175,8 @@ impl Ctx<'_> {
         let (leaf, q_ns, _) = split_name(&name, &ns);
         let (leaf, q_ns) = (leaf.to_string(), q_ns.to_string());
         // g::m(...) and G::m(...): a member of the instance's capability.
-        if let Some(k) = self.named_instance(&q_ns, &ns, env) {
+        let scope = if name.starts_with("::") { "" } else { &ns };
+        if let Some(k) = self.named_instance(&q_ns, scope, env) {
             let cap = self.insts[k].cap.clone();
             self.ast.nodes[callee].kind = NodeKind::Ident {
                 name: format!("{cap}::{leaf}"),
