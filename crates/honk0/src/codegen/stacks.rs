@@ -347,10 +347,20 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_any(&mut self, n: NodeId, d: Dst) {
+        // A non-completing value accepts any destination (§7.3), but writes none.
+        let d = if self.ast.nodes[n].no_value {
+            Dst::discard()
+        } else {
+            d
+        };
         if self.fillvalues.contains_key(&n) {
             self.leaf_any(n, &d);
         } else {
             self.cg_any(n, d);
+        }
+        if self.ast.nodes[n].no_value {
+            let loc = self.loc_args(self.ast.nodes[n].line);
+            self.l(format!("GS_UNREACHABLE({loc});"));
         }
     }
 

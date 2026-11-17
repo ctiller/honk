@@ -298,6 +298,8 @@ pub struct Node {
     pub line: Line,
     pub end: Line,
     pub expr_type: Option<TypeId>,
+    /// Evaluating this checked expression cannot complete normally.
+    pub no_value: bool,
     pub nf_temp: bool,
     pub origin: Option<NodeId>,
     pub expansion_trace: String,
@@ -356,6 +358,7 @@ impl Node {
             line,
             end: line,
             expr_type: None,
+            no_value: false,
             nf_temp: false,
             origin: None,
             expansion_trace: String::new(),
