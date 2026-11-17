@@ -78,9 +78,9 @@ code emission):
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
     lifetime, and discharges `e`'s obligations with `{ ... }`.
   * `fn name(params) -> Ret by { ... }` (or a trailing `by { ... }` after a
-    body) attaches an out-of-line proof block (with parameters, `old(...)`, and
-    `result` in scope) to `fn name` as the evidence of each `ensures`:
-    `{ ... } by { runtime_check(); }` checks every one on return. `return by { ... }`
+    body) attaches a proof block (with parameters, `old(...)`, and `result` in
+    scope) as the evidence of each `ensures` and unproved body obligation:
+    `{ ... } by { runtime_check(); }` checks them at run time. `return by { ... }`
     attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` carrying predicate `P(it)`, including index refinements

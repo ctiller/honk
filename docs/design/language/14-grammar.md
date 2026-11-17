@@ -42,7 +42,7 @@ fndecl := verifiedattr? fnqual? "fn" declname generics?
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
   (an "extern" fndecl's row, if written, is "/" "{" "}", as in externmember)
 programdecl := "program" declname "(" params? ")" ("->" rettypes)?
-  "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr
+  "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr ("by" blockexpr)?
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
   contract* (expr contract*)? ("by" blockexpr)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?

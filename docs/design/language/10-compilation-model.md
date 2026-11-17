@@ -20,30 +20,29 @@ Each function is compiled once per unique tuple:
 Free variables of nested functions are treated as hidden parameters (§7.5).
 
 Inside each specialization, reference roots and assigned stack indices are
-compile-time constants. Array pushes compile to direct pointer bumps of
-statically known globals. Where code-size reduction is desired, the compiler
-may pass hidden runtime stack indices to share a single generated body across
-compatible contexts (§4.3, §7.4).
+compile-time constants, and array pushes compile to direct pointer bumps of
+known globals. Where code-size reduction is desired, the compiler may pass
+runtime stack indices to share one generated body across compatible contexts
+(§4.3, §7.4).
 
 ## 10.3 Stack assignment
 
 Stack assignment uses a deterministic whole-program algorithm:
 
-1. **Traversal**: traverse specializations depth-first starting from `main`
-   and from each other program (§11.3).
+1. **Traversal**: traverse specializations depth-first from `main` and each
+   other program (§11.3).
 2. **Environment**: each specialization maintains a compile-time stack
-   environment containing the watermark of stack indices in use on entry and a
-   mapping from active nonfixed locals, by-value parameters, and in-flight
-   returns to stack indices.
+   environment with the entry watermark of stack indices and a mapping from
+   active nonfixed locals, by-value parameters, and in-flight returns to stack
+   indices.
 3. **Allocation and reuse**: assign each newly live resizable container and
-   data-stack-resident variable value the lowest index currently unused.
-   Indices are released upon lexical scope exit, enabling sequential reuse
-   across sibling scopes and scratch buffers inside recursive cycles (§7.8).
-4. **Returns**: pending nonfixed return destinations remain in the active set
-   from the call site until consumed, guaranteeing safety across `return from`
-   unwinding (§7.9).
-5. **Stack count**: $N$ equals the maximum index reached anywhere plus one.
-   Worker thread programs compute $N'$ via the same algorithm (§11.2).
+   data-stack-resident variable value the lowest unused index. Indices are
+   released on lexical scope exit, enabling sequential reuse across sibling
+   scopes and scratch buffers inside recursive cycles (§7.8).
+4. **Returns**: pending nonfixed return destinations remain active from the call
+   site until consumed, ensuring safety across `return from` unwinding (§7.9).
+5. **Stack count**: $N$ equals the maximum index reached plus one. Worker
+   thread programs compute $N'$ via the same algorithm (§11.2).
 
 ### Frame layouts and large locals
 
@@ -121,8 +120,9 @@ The analysis leverages:
 * **Type disjointness**: array mutations through references affect only arrays
   of the matching type.
 * **Monotonicity**: grow-only arrays (`[>..]`) shrink only via `pop`, `pop_n`,
-  `resize`, `clear`, or whole assignment (§5.1); intervening `push` calls
-  preserve lower bounds.
+  `resize`, `clear`, or whole assignment (§5.1), so intervening `push` calls
+  preserve lower bounds; a local initialized to `>= 0` and only incremented by
+  non-negative amounts while bounded above by `.len` preserves `0 <= i`.
 * **Static roots**: references carry static roots per specialization (§9.2);
   callees without paths to a container cannot modify its length.
 * **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time
@@ -132,6 +132,5 @@ The analysis leverages:
   upper-bound relations.
 
 Whole-program compilation propagates facts across calls: call sites pass the
-meet of proved arguments to non-inlined callees, and call-graph fixpoint
-analysis ensures calls invalidate only relations on reachable, mutable
-containers.
+meet of proved arguments to callees, and call-graph fixpoint analysis
+invalidates only relations on reachable, mutable containers.
