@@ -4,6 +4,10 @@ import syntax.ast;
 import .types;
 import .decls;
 import .generic;
+import .names;
+import .constfor;
+import .instances;
+import .rights;
 
 // The type the generic parameter named by token tok names here, or -1.
 fn tenv_lookup(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
@@ -45,64 +49,73 @@ fn same_targs(g: Prog&, x: i64, y: i64, n: i64) -> bool {
     return true;
 }
 
-// Qualification belongs to a type use, not to values copied from its storage.
+// Resolve structural type and value qualification together. Each alias argument
+// is visited once; a copied value does not inherit its storage's qualification.
 fn resolve_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> TypeArg {
-    let t = resolve(g, a, src, tn);
-    return TypeArg { ty: t, cval: const_typed(g, a, src, tn, t) };
+    if tn < 0 { return TypeArg { ty: g.t_unit }; }
+    let node = a.types[tn];
+    var arg = TypeArg { ty: g.t_unit };
+    match node.t {
+        Named n => { arg = named_arg(g, a, src, n.name, n.args, node.pos); },
+        Refined x => { arg = resolve_arg(g, a, src, x.base); },
+        _ => { arg.ty = resolve_shape(g, a, src, tn); },
+    }
+    if arg.ty < 0 || failed(g) { return arg; }
+    match node.right {
+        Const => {
+            let t, view = const_inner(g, a, node, arg.ty);
+            arg.ty = t;
+            if !view { arg.cval = true; }
+        },
+        _ => { arg.ty = right_of(g, a, node, arg.ty); },
+    }
+    let k = g.types[arg.ty].k;
+    if k == TK.Slice || k == TK.Ref || k == TK.Opt { arg.cval = false; }
+    return arg;
 }
 
-// A const value annotation, including transparent aliases and substituted
-// parameters. References and slices carry their qualification in their type.
-fn const_typed(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64, t: i64) -> bool {
-    if tn < 0 || t < 0 || failed(g) { return false; }
-    let k = g.types[t].k;
-    if k == TK.Slice || k == TK.Ref || k == TK.Opt { return false; }
-    match a.types[tn].right {
-        Const => {
-            // In a postfix array-of-views chain, const qualifies the inner view.
-            var e = t;
-            while g.types[e].k == TK.Array || g.types[e].k == TK.Arr { e = g.types[e].a; }
-            if e != t && (g.types[e].k == TK.Slice || g.types[e].k == TK.Ref || g.types[e].k == TK.Opt) && g.types[e].b == 1 { return false; }
-            return true;
-        },
-        _ => {},
+// Name lookup chooses one declaration and retains that declaration's complete
+// type argument, including qualification, through aliases and substitution.
+fn named_arg(g: Prog&, a: hast::Ast&, src: const u8[:], name: hast::QName, args: hast::List, pos: i64) -> TypeArg {
+    if name.parts == 1 && args.n == 0 && name_text(a, src, name.tok) == "never" { return TypeArg { ty: g.t_never }; }
+    let nm = leaf(name);
+    let plain = name.parts == 1 && !name.global;
+    if !plain && qualifier_var(g, a, src, name) { return TypeArg { ty: g.t_unit }; }
+    if plain && args.n == 0 {
+        var i = g.tenv_hi - 1;
+        while i >= g.tenv_lo {
+            if same_name(a, src, g.tenv[i].name, nm) { return g.tenv[i].arg; }
+            i--;
+        }
+        let vk = cenv_find(g, a, src, nm);
+        if vk >= 0 && g.cenv[vk] == CB_VARIANT { return TypeArg { ty: g.cenv[vk + 2] }; }
+        let it = inst_named(g, a, src, nm);
+        if it >= 0 { return TypeArg { ty: it }; }
+        if vk >= 0 {
+            var m: u8[>..] = [];
+            format(m, f"const for binding {name_text(a, src, nm)} is not a type");
+            error(g, pos, m);
+            return TypeArg { ty: g.t_unit };
+        }
     }
-    match a.types[tn].t {
-        Refined x => { return const_typed(g, a, src, x.base, t); },
-        Named n => {
-            let nm = leaf(n.name);
-            if n.name.parts == 1 && !n.name.global && n.args.n == 0 {
-                var i = g.tenv_hi - 1;
-                while i >= g.tenv_lo {
-                    if same_name(a, src, g.tenv[i].name, nm) { return g.tenv[i].arg.cval; }
-                    i--;
-                }
-                // Variant binders and effect instances also precede declarations.
-                if cenv_find(g, a, src, nm) >= 0 || inst_named(g, a, src, nm) >= 0 { return false; }
-            }
-            let s, en = nominal_type_name(g, a, src, nm, n.args.n);
-            if s >= 0 || en >= 0 { return false; }
-            let ad = alias_decl(g, a, src, nm);
-            if ad < 0 { return false; }
-            match a.decls[ad].d {
-                Alias al => {
-                    if al.generics.n == 0 { return alias_arg(g, a, src, nm, a.types[tn].pos).cval; }
-                    if al.generics.n != n.args.n { return false; }
-                    let first = g.targs.len;
-                    for i in 0..n.args.n { g.targs.push(TypeArg { ty: -1 }); }
-                    for i in 0..n.args.n { g.targs[first + i] = resolve_arg(g, a, src, hast::at(a, n.args, i)); }
-                    if failed(g) { return false; }
-                    let lo, hi = push_env(g, a, al.generics, first);
-                    let c = const_typed(g, a, src, al.ty, t);
-                    pop_env(g, lo, hi);
-                    return c;
-                },
-                _ => {},
-            }
-        },
-        _ => {},
+    let s, en = nominal_type_name(g, a, src, nm, args.n);
+    if s >= 0 && g.structs[s].generic { return TypeArg { ty: struct_type_args(g, a, src, s, args, pos) }; }
+    if en >= 0 && g.enums[en].generic { return TypeArg { ty: enum_type_args(g, a, src, en, args, pos) }; }
+    if args.n > 0 {
+        if plain && no_type_args(g, a, src, nm, pos) { return TypeArg { ty: g.t_unit }; }
+        let al = generic_alias(g, a, src, nm, args, pos);
+        if al.ty != -2 { return al; }
+        let pt = program_type(g, a, src, nm, args, pos);
+        if pt != -2 { return TypeArg { ty: pt }; }
+        unsupported(g, pos, "type arguments to this type");
+        return TypeArg { ty: g.t_unit };
     }
-    return false;
+    if s >= 0 { return TypeArg { ty: mk(g, TK.Struct, s, 0) }; }
+    if en >= 0 { return TypeArg { ty: mk(g, TK.Enum, en, 0) }; }
+    let al = alias_arg(g, a, src, nm, pos);
+    if al.ty != -2 { return al; }
+    unknown_type(g, a, src, pos, nm);
+    return TypeArg { ty: g.t_unit };
 }
 
 // The environment with generic parameter tok naming t too.
