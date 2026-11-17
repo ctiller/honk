@@ -7,8 +7,8 @@ use super::state::*;
 
 impl TypeCheck<'_> {
     /// Whether `e` is a constant expression: a literal, negated or cast; an
-    /// integer expression of them; a named constant; or a fill, struct, or
-    /// array literal of constant expressions. Float arithmetic is none.
+    /// arithmetic expression of them; a named constant; or a fill, struct,
+    /// or array literal of constant expressions.
     pub fn const_expr(&self, e: NodeId, depth: u32) -> bool {
         if depth > 64 {
             return false;
@@ -23,7 +23,7 @@ impl TypeCheck<'_> {
                 self.const_expr(*expr, d)
             }
             NodeKind::Binary { lhs, rhs, .. } => {
-                !self.float_arith(e) && self.const_expr(*lhs, d) && self.const_expr(*rhs, d)
+                self.const_expr(*lhs, d) && self.const_expr(*rhs, d)
             }
             NodeKind::Ident { name, ns } => self
                 .named_constant_init(name, ns)
@@ -55,17 +55,33 @@ impl TypeCheck<'_> {
         }
     }
 
-    /// Whether `e` is float arithmetic: an operator with a float literal
-    /// among its operands (§3.1).
-    pub fn float_arith(&self, e: NodeId) -> bool {
-        fn has_float(ast: &Ast, n: NodeId) -> bool {
-            if matches!(ast.nodes[n].kind, NodeKind::FltLit { .. }) {
-                return true;
-            }
-            let mut found = false;
-            crate::clone::children(ast, n, |c| found = found || has_float(ast, c));
-            found
+    pub fn computed_float_constant(
+        &mut self,
+        init: NodeId,
+        def: VarDefId,
+        at: NodeId,
+    ) -> Option<NodeId> {
+        if !self.ast.vardefs[def].const_flt
+            || !self.constant_computation(init)
+            || !self.const_expr(init, 0)
+        {
+            return None;
         }
-        matches!(self.ast.nodes[e].kind, NodeKind::Binary { .. }) && has_float(self.ast, e)
+        let val = self.ast.vardefs[def].const_fval;
+        let attr = String::new();
+        let line = self.ast.nodes[at].line;
+        Some(self.ast.new_node(NodeKind::FltLit { val, attr }, line))
+    }
+
+    /// Computed initializers use the value cached by declaration checking.
+    /// Literal initializers retain their spelling for destination rounding.
+    fn constant_computation(&self, e: NodeId) -> bool {
+        match self.ast.nodes[e].kind {
+            NodeKind::Binary { .. } => true,
+            NodeKind::Unary { expr, .. } | NodeKind::AsCast { expr, .. } => {
+                self.constant_computation(expr)
+            }
+            _ => false,
+        }
     }
 }

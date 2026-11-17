@@ -269,13 +269,7 @@ impl<'a> TypeCheck<'a> {
                             TType::Plus => x + y,
                             TType::Minus => x - y,
                             TType::Mul => x * y,
-                            _ => {
-                                if y != 0.0 {
-                                    x / y
-                                } else {
-                                    0.0
-                                }
-                            }
+                            _ => x / y,
                         };
                         if is_f32_c {
                             v.fval = (v.fval as f32) as f64;

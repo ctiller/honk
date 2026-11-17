@@ -371,7 +371,7 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
-        'named: {
+        {
             if let NodeKind::Ident { name, ns } = &self.ast.nodes[n].kind {
                 let (name, ns) = (name.clone(), ns.clone());
                 if let Some(g) = self.ast.lookup_global(&name, &ns) {
@@ -385,8 +385,7 @@ impl<'a> TypeCheck<'a> {
                         if !visiting.insert(g) {
                             self.error(n, "cycle in const for constant initializer");
                         }
-                        // A non-scalar named constant is listed by its name, and
-                        // float arithmetic makes no named constant (§3.1).
+                        // A non-scalar named constant is listed by its name (§3.1).
                         if matches!(
                             self.ast.nodes[inits[0]].kind,
                             NodeKind::ArrayLit { .. } | NodeKind::StructLit { .. }
@@ -395,12 +394,12 @@ impl<'a> TypeCheck<'a> {
                             visiting.remove(&g);
                             return Some(clone_tree(self.ast, n));
                         }
-                        if self.float_arith(inits[0]) {
-                            break 'named;
-                        }
                         use_ctx.named = Some(defs[0]);
                         self.rely_on_constant(&mut use_ctx, defs[0]);
-                        let mut c = self.expansion_constant(inits[0], visiting)?;
+                        let mut c = match self.computed_float_constant(inits[0], defs[0], n) {
+                            Some(c) => c,
+                            None => self.expansion_constant(inits[0], visiting)?,
+                        };
                         visiting.remove(&g);
                         let t = self.ast.vardefs[defs[0]].ty.or(g_ty);
                         let is_flt_t = t.is_some_and(|tv| {
