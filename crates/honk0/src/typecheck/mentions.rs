@@ -227,8 +227,22 @@ impl<'a> TypeCheck<'a> {
                     self.ensure_node_mentions(body);
                     let memo = self.mention_memo.borrow();
                     let bm = memo.nodes[body].as_ref().unwrap();
-                    bm.idents.iter().for_each(|&id| on_ident(id));
-                    bm.callees.iter().for_each(|&c| on_callee(c));
+                    let captured = |id| {
+                        !self.ast.functions[*sf]
+                            .params
+                            .iter()
+                            .any(|p| memo.sym_to_id.get(&p.name) == Some(&id))
+                    };
+                    bm.idents
+                        .iter()
+                        .copied()
+                        .filter(|&id| captured(id))
+                        .for_each(&mut *on_ident);
+                    bm.callees
+                        .iter()
+                        .copied()
+                        .filter(|&id| captured(id))
+                        .for_each(&mut *on_callee);
                 }
             }
             NodeKind::Call { callee, .. } => {

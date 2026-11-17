@@ -63,6 +63,7 @@ mod names;
 pub mod nodes_lit;
 pub mod nodes_ops;
 pub mod nodes_struct_lit;
+mod pool_regions;
 mod resource_borrows;
 mod resource_liveness;
 mod resource_places;
