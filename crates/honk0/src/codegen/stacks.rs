@@ -455,7 +455,7 @@ impl<'a> CodeGen<'a> {
             p.push(format!("{f_ty}{m}"));
             let _ = write!(sets, " {pn}.{f_name} = {m};");
         }
-        d.then(|| writeln!(self.paramcopies, "    {ct} {pn};{sets}"));
+        d.then(|| writeln!(self.paramcopies, "    {ct} {pn};\n   {sets}"));
     }
 
     fn emit_split_root(&mut self, p: &mut Vec<String>, pt: TypeId, pn: &str, d: bool) {
@@ -486,7 +486,7 @@ impl<'a> CodeGen<'a> {
         }
         if d {
             let ct = self.ct(sub, false);
-            let _ = writeln!(self.paramcopies, "    {ct} {pn};{sets}");
+            let _ = writeln!(self.paramcopies, "    {ct} {pn};\n   {sets}");
         }
     }
 

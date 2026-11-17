@@ -44,6 +44,7 @@ fn standalone_c_compiles_under_strict_flags() {
         "crates/honk0/tests/fixtures/stdlib_regex.honk",
         "crates/honk0/tests/fixtures/stdlib_json.honk",
         "tests/tools/build_runtime_extern.honk",
+        "tests/codegen/unused_slice_parameters.honk",
     ]
     .iter()
     .enumerate()
