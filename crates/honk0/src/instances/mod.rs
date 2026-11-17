@@ -7,6 +7,7 @@
 //! installation; their original templates are removed before typechecking.
 
 mod ambient;
+mod rename;
 mod spec;
 mod util;
 mod walk;

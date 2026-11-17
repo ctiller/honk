@@ -1,11 +1,8 @@
 //! Helpers for instance specialization: paths, storage, and literal
 //! shapes.
 
-use std::collections::HashMap;
-
 use super::spec::storage;
 use crate::ast::*;
-use crate::clone::children;
 
 pub(super) fn qual(ns: &str) -> String {
     if ns.is_empty() {
@@ -92,22 +89,6 @@ pub(super) fn empty_like(ast: &mut Ast, at: NodeId) -> NodeId {
         },
         line,
     )
-}
-
-pub(super) fn rename_idents(ast: &mut Ast, n: NodeId, renames: &HashMap<String, String>) {
-    if let NodeKind::Ident { name, ns } = &mut ast.nodes[n].kind
-        && !name.contains("::")
-        && let Some(r) = renames.get(name.as_str())
-    {
-        // The hoisted global is the root namespace's.
-        *name = r.clone();
-        ns.clear();
-    }
-    let mut kids = Vec::new();
-    children(ast, n, |c| kids.push(c));
-    for c in kids {
-        rename_idents(ast, c, renames);
-    }
 }
 
 /// The grow-only array a reference type `T[>..]&` refers to.

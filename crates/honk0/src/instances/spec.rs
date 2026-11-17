@@ -553,7 +553,7 @@ impl Ctx<'_> {
         }
         for m in &mut h2.members {
             let b = clone_tree(self.ast, m.body);
-            rename_idents(self.ast, b, &renames);
+            super::rename::member(self.ast, b, &m.params, &renames);
             m.params = self.params(m.params.clone(), &env);
             m.body = b;
         }
