@@ -1,7 +1,7 @@
 //! Rename captured handler parameters while preserving lexical bindings.
 use crate::ast::*;
 use crate::clone::children;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Renames = HashMap<String, String>;
 
@@ -32,6 +32,16 @@ fn arm(ast: &mut Ast, arm: MatchArm, renames: &Renames) {
     }
 }
 
+fn declaration_name(ast: &Ast, n: NodeId) -> Option<&str> {
+    match ast.nodes[n].kind {
+        NodeKind::FnDecl(f) => Some(&ast.functions[f].name),
+        NodeKind::StructDecl(s) => Some(&ast.structs[s].name),
+        NodeKind::EnumDecl(e) => Some(&ast.enums[e].name),
+        NodeKind::AliasDecl(a) => Some(&ast.aliases[a].name),
+        _ => None,
+    }
+}
+
 fn walk(ast: &mut Ast, n: NodeId, renames: &Renames) {
     if renames.is_empty() {
         return;
@@ -48,12 +58,21 @@ fn walk(ast: &mut Ast, n: NodeId, renames: &Renames) {
         }
         NodeKind::Block { stmts, tail, .. } => {
             let mut inner = renames.clone();
+            let mut locals = HashSet::new();
             for &s in &stmts {
-                if let NodeKind::FnDecl(f) = ast.nodes[s].kind {
-                    inner.remove(&ast.functions[f].name);
+                if let NodeKind::VarDecl { names, .. } = &ast.nodes[s].kind {
+                    locals.extend(names.iter().map(String::as_str));
+                }
+                if let Some(name) = declaration_name(ast, s)
+                    && !locals.contains(name)
+                {
+                    inner.remove(name);
                 }
             }
             for s in stmts {
+                if let Some(name) = declaration_name(ast, s) {
+                    inner.remove(name);
+                }
                 walk(ast, s, &inner);
                 if let NodeKind::VarDecl { names, .. } = &ast.nodes[s].kind {
                     for name in names {
