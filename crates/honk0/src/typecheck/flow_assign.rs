@@ -430,7 +430,7 @@ impl<'a> TypeCheck<'a> {
             }
             self.error(
                 a,
-                "cannot write through this reference: non-writable provenance (§9.5)",
+                "cannot assign through this path; cannot write through this reference: non-writable provenance (§9.5)",
             );
         }
         if let TypeKind::PrimInt(is) = self.ast.types[pt].kind

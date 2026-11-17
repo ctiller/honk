@@ -171,6 +171,7 @@ impl<'a> TypeCheck<'a> {
                 }
                 self.ast.vardefs[vd].ref_root_known = true;
                 self.ast.vardefs[vd].ref_prov.writable = ra.writable;
+                self.ast.vardefs[vd].ref_prov.const_path = !ra.writable;
                 self.ast.vardefs[vd].ref_prov.reusable = ra.reusable;
                 self.ast.vardefs[vd].ref_prov.byte_view = ra.byte_view;
             } else if self.holds_plain_ref(pt) {

@@ -211,17 +211,20 @@ impl<'a> TypeCheck<'a> {
                 .or(self.ast.vardefs[vd].ty)
                 .unwrap();
             v.ty = Some(self.load_type(t));
+            let cq = self.ast.vardefs[vd]
+                .ty
+                .is_some_and(|vt| self.ast.types[vt].cq);
+            let constant = self.ast.vardefs[vd].is_global && !self.ast.vardefs[vd].is_var;
             if matches!(
                 self.ast.types[t].kind,
                 TypeKind::Ref { .. } | TypeKind::Slice { .. }
             ) {
                 v.prov = self.ref_prov_of(vd);
+                v.prov.const_path |= cq || constant;
+                v.prov.writable &= !cq && !constant;
                 v.lvalue = matches!(self.ast.types[t].kind, TypeKind::Slice { .. });
                 if v.lvalue {
                     v.slot.set(Some(vd), true, None, false);
-                    let cq = self.ast.vardefs[vd]
-                        .ty
-                        .is_some_and(|vt| self.ast.types[vt].cq);
                     v.slot.writable = v.prov.writable && !self.ast.vardefs[vd].copy_bind && !cq;
                     v.hasslot = true;
                 }
@@ -231,11 +234,8 @@ impl<'a> TypeCheck<'a> {
             } else {
                 v.set(Some(vd), true, None, false);
                 v.prov.byte_view = self.ast.vardefs[vd].content_byte_view;
-                let cq = self.ast.vardefs[vd]
-                    .ty
-                    .is_some_and(|vt| self.ast.types[vt].cq);
+                v.prov.const_path = cq || constant;
                 // A constant global grants read only (language §9.6, §11.1).
-                let constant = self.ast.vardefs[vd].is_global && !self.ast.vardefs[vd].is_var;
                 v.prov.writable = !self.ast.vardefs[vd].copy_bind && !cq && !constant;
                 v.prov.reusable = self.ast.vardefs[vd].reusable;
                 v.nonneg = self.ast.vardefs[vd].nonneg;

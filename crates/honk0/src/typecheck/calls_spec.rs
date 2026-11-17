@@ -139,12 +139,6 @@ impl<'a> TypeCheck<'a> {
             };
             let r = ar.root(&self.ast.vardefs);
             argroots[i] = r;
-            // Through a const reference to a slice slot, the slice keeps
-            // the slot's writability (`const` is shallow, §9.5); the slot
-            // itself is read-only by its type.
-            let shallow = self.ast.types[pt].ref_sub().is_some_and(|s| {
-                matches!(self.ast.types[s].kind, TypeKind::Slice { .. }) && !self.ast.types[s].cq
-            });
             // An adaptable float `let` has no writable reference (§6.3): a
             // parameter written without a right takes it read-only (§9.5,
             // §9.7).
@@ -154,8 +148,7 @@ impl<'a> TypeCheck<'a> {
                 .any(|a| a.root.is_some_and(|d| self.adaptable_let(d)));
             let mut ra = RootArg::default();
             ra.unknown = if isrs { ar.none() } else { ar.unknown() };
-            ra.writable =
-                argvals[i].prov.writable && !adapts && (!self.ast.types[pt].cq || shallow);
+            ra.writable = argvals[i].prov.writable && !adapts && !self.ast.types[pt].cq;
             ra.reusable = if self.ast.types[pt].carries_pool(&self.ast.types) {
                 argvals[i].prov.reusable
             } else {

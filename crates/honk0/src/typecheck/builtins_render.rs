@@ -301,7 +301,7 @@ impl<'a> TypeCheck<'a> {
                         false,
                     );
                     v.prov.roots.take_alts(&read_root);
-                    v.writable = tc.slot_load_writable(ft, val.writable);
+                    v.writable = tc.slot_load_writable(ft, val.writable, val.const_path);
                 }
                 v
             };

@@ -304,7 +304,12 @@ impl<'a> TypeCheck<'a> {
             if let TypeKind::Ref { sub, optional, .. } = self.ast.types[t].kind
                 && !optional
             {
+                let ref_cq = self.ast.types[t].cq;
                 t = sub;
+                if ref_cq || self.ast.types[t].cq || !iterprov.writable {
+                    iterprov.writable = false;
+                    iterprov.const_path = true;
+                }
                 iterprov.roots.clear_reads();
                 if matches!(self.ast.types[t].kind, TypeKind::Slice { .. }) {
                     iterprov = self.slot_view(&iv, t);
@@ -436,7 +441,8 @@ impl<'a> TypeCheck<'a> {
             && elemtype.is_some()
             && (!by_ref || matches!(self.ast.types[elemtype.unwrap()].kind, TypeKind::Ref { .. }));
         if readback {
-            iterprov.writable = self.slot_load_writable(elemtype.unwrap(), iterprov.writable);
+            iterprov.writable =
+                self.slot_load_writable(elemtype.unwrap(), iterprov.writable, iterprov.const_path);
         }
         let seqprov = iterprov.clone();
         let mut head = self.save_flow();

@@ -94,6 +94,7 @@ impl<'a> TypeCheck<'a> {
                         };
                         m.take_alts(&a.prov.roots);
                         m.prov.writable = a.prov.writable;
+                        m.prov.const_path = a.prov.const_path;
                         v = if first {
                             m
                         } else {
@@ -108,8 +109,12 @@ impl<'a> TypeCheck<'a> {
                         v.prov.writable = true;
                     }
                     v.prov.writable = v.prov.writable && ri.writable;
+                    if is_ros {
+                        v.prov.const_path |= !ri.writable;
+                    }
                 }
                 v.prov.writable = v.prov.writable && !self.ast.types[ret_ty].cq;
+                v.prov.const_path |= self.ast.types[ret_ty].cq;
                 let mut u8view = false;
                 if backedge {
                     let mut ps = Vec::new();
@@ -168,6 +173,7 @@ impl<'a> TypeCheck<'a> {
         };
         mapped.take_alts(&init_roots);
         mapped.prov.writable = true;
+        mapped.prov.const_path = v.prov.const_path;
         for k in (tf + 1..self.frames.len()).rev() {
             let s = self.frames[k].spec;
             if self.frames[k].isfunval || s.is_none() || s == self.frames[tf].spec {
@@ -225,6 +231,7 @@ impl<'a> TypeCheck<'a> {
             }
             out.prov.roots.unknown = out.prov.roots.unknown || mapped.prov.roots.unknown;
             out.prov.writable = out.prov.writable && mapped.prov.writable;
+            out.prov.const_path |= mapped.prov.const_path;
             out.prov.byte_view = out.prov.byte_view || mapped.prov.byte_view;
             out.prov.fresh_view = out.prov.fresh_view || mapped.prov.fresh_view;
             mapped = out;
@@ -237,6 +244,7 @@ impl<'a> TypeCheck<'a> {
         }
         v.take_alts(&mapped.prov.roots);
         v.prov.writable = v.prov.writable && mapped.prov.writable;
+        v.prov.const_path |= mapped.prov.const_path;
         v.prov.fresh_view = v.prov.fresh_view || mapped.prov.fresh_view;
     }
 

@@ -200,6 +200,9 @@ impl Roots {
 pub struct Prov {
     pub roots: Roots,
     pub writable: bool,
+    /// Read-only due to a const value/path; distinct from nonwritable holders
+    /// such as by-value binders and temporaries, whose mutable slots stay usable.
+    pub const_path: bool,
     pub byte_view: bool,
     pub fresh_view: bool,
     pub reusable: i32,

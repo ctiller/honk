@@ -39,10 +39,12 @@ impl<'a> TypeCheck<'a> {
                 let vd_ty = self.ast.vardefs[vd].ty;
                 let narrowed = self.ast.vardefs[vd].narrowed;
                 let is_cq = vd_ty.is_some_and(|t| self.ast.types[t].cq);
+                let constant = self.ast.vardefs[vd].is_global && !self.ast.vardefs[vd].is_var;
                 let mut prov = Prov::default();
                 prov.roots.set(Some(vd), true, None, false);
                 prov.byte_view = self.ast.vardefs[vd].content_byte_view;
-                prov.writable = !self.ast.vardefs[vd].copy_bind && !is_cq;
+                prov.writable = !self.ast.vardefs[vd].copy_bind && !is_cq && !constant;
+                prov.const_path = is_cq || constant;
                 prov.reusable = self.ast.vardefs[vd].reusable;
                 let lv = LVal {
                     ty: if narrowed.is_some() { narrowed } else { vd_ty },
@@ -125,6 +127,7 @@ impl<'a> TypeCheck<'a> {
                 self.check_int_any(idx);
                 if self.ast.types[lv_ty].cq {
                     lv.prov.writable = false;
+                    lv.prov.const_path = true;
                 }
                 lv.letbound = false;
                 lv.ty = Some(elem);
@@ -196,6 +199,9 @@ impl<'a> TypeCheck<'a> {
         };
         lv.ty = Some(sub);
         lv.prov.reached = Some(self.load_type(sub));
+        if !lv.prov.writable || self.ast.types[ty].cq {
+            lv.prov.const_path = true;
+        }
         lv.var = None;
         lv.letbound = false;
         lv.throughref = true;
@@ -347,22 +353,16 @@ impl<'a> TypeCheck<'a> {
         lv.prov.fresh_view = false;
         lv.prov.reached = None;
         lv.intemp = false;
-        // A `const (T[:])&` is read-only as a slot, but the slice it leads
-        // to keeps that slot's writability: `const` is shallow (§9.5).
-        let shallow = matches!(self.ast.types[ty].kind, TypeKind::Ref { sub, .. }
-            if matches!(self.ast.types[sub].kind, TypeKind::Slice { .. }) && !self.ast.types[sub].cq);
-        lv.prov.writable = if shallow {
-            lv.prov.writable
-        } else if lv.isslot {
-            self.slot_load_writable(ty, lv.prov.writable)
+        lv.prov.writable = if lv.isslot {
+            self.slot_load_writable(ty, lv.prov.writable, lv.prov.const_path)
         } else {
             lv.prov.writable && !self.ast.types[ty].cq
         };
     }
 
-    pub fn slot_load_writable(&mut self, t: TypeId, path: bool) -> bool {
+    pub fn slot_load_writable(&mut self, t: TypeId, path: bool, const_path: bool) -> bool {
         let selfrel = is_self_rel_ref(&self.ast.types[t]);
-        !self.ast.types[t].cq && (path || !selfrel)
+        !self.ast.types[t].cq && !const_path && (path || !selfrel)
     }
 
     pub fn container_read(&mut self, mut lv: LVal) -> Val {

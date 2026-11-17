@@ -367,6 +367,7 @@ impl<'a> TypeCheck<'a> {
         out.roots.alts.clear();
         if self.ast.types[slice].cq {
             out.writable = false;
+            out.const_path = true;
         }
         for a in &p.roots.alts {
             let Some(r) = a.root else {
@@ -401,6 +402,7 @@ impl<'a> TypeCheck<'a> {
                 let href = self.ast.vardefs[h_vd].ref_prov.clone();
                 out.roots.add_roots(&href.roots);
                 out.writable = out.writable && href.writable;
+                out.const_path |= href.const_path;
                 out.byte_view = out.byte_view || href.byte_view;
                 out.fresh_view = out.fresh_view || href.fresh_view;
                 continue;
@@ -411,6 +413,7 @@ impl<'a> TypeCheck<'a> {
                 let v = self.ref_prov_of(r);
                 out.roots.add_roots(&v.roots);
                 out.writable = out.writable && v.writable;
+                out.const_path |= v.const_path;
                 out.byte_view = out.byte_view || v.byte_view;
                 out.fresh_view = out.fresh_view || v.fresh_view;
                 continue;

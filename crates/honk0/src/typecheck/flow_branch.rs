@@ -143,6 +143,7 @@ impl<'a> TypeCheck<'a> {
         v.take_alts(&a.prov.roots);
         v.add_roots(&b.prov.roots);
         v.prov.writable = a.prov.writable && b.prov.writable;
+        v.prov.const_path = a.prov.const_path || b.prov.const_path;
         v.prov.reusable = a.prov.reusable & b.prov.reusable;
         v.prov.byte_view = a.prov.byte_view || b.prov.byte_view;
         v.prov.fresh_view = a.prov.fresh_view || b.prov.fresh_view;

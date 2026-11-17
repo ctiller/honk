@@ -226,6 +226,11 @@ impl<'a> TypeCheck<'a> {
             } else {
                 a.prov.writable
             };
+            x.prov.const_path = if view {
+                a.held.const_path
+            } else {
+                a.prov.const_path
+            };
             v = if first {
                 x
             } else {

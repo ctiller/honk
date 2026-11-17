@@ -86,6 +86,7 @@ impl<'a> TypeCheck<'a> {
                 self.ast.nodes[d].field_idx = i as i32;
                 if self.ast.types[t].cq {
                     lv.prov.writable = false;
+                    lv.prov.const_path = true;
                 }
                 lv.letbound = f.is_const;
                 lv.letname = f.name.clone();
@@ -132,6 +133,7 @@ impl<'a> TypeCheck<'a> {
                 self.ast.nodes[d].field_idx = i as i32;
                 if self.ast.types[t].cq {
                     lv.prov.writable = false;
+                    lv.prov.const_path = true;
                 }
                 lv.letbound = f.is_const;
                 lv.letname = f.name.clone();
