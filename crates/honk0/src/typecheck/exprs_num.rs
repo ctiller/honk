@@ -435,6 +435,21 @@ impl<'a> TypeCheck<'a> {
         let numeric = |t: TypeId, ast: &Ast| {
             is_int_t(&ast.types[t]) || matches!(ast.types[t].kind, TypeKind::PrimFloat { .. })
         };
+        // An operand that never produces a value imposes no numeric width.
+        if self.ast.nodes[l].no_value && numeric(rt, self.ast) {
+            lt = rt;
+            *lv = Val {
+                ty: Some(lt),
+                ..Default::default()
+            };
+        }
+        if self.ast.nodes[r].no_value && numeric(lt, self.ast) {
+            rt = lt;
+            *rv = Val {
+                ty: Some(rt),
+                ..Default::default()
+            };
+        }
         if op == TType::Eq || op == TType::Neq {
             if lv.isnull || rv.isnull {
                 let (other_node, other) = if lv.isnull { (r, rt) } else { (l, lt) };
