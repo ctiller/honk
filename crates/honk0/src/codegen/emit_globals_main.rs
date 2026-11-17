@@ -615,7 +615,7 @@ impl<'a> CodeGen<'a> {
         }
         ret
     }
-
+    // Function values use the C ABI; only pointees need packed alignment.
     pub fn extern_proto(&mut self, sp: FnSpecId) -> String {
         let sf = self.ast.fnspecs[sp].sf;
         let dylib = !self.ast.functions[sf].dylib.is_empty();
@@ -625,7 +625,7 @@ impl<'a> CodeGen<'a> {
         let ret = if rets.is_empty() {
             "void".into()
         } else {
-            self.ct(rets[0], true)
+            self.ct(rets[0], false)
         };
         let name = if dylib {
             format!("(*{})", self.dl_slot(sp))
@@ -635,7 +635,7 @@ impl<'a> CodeGen<'a> {
         let mut s_types = Vec::new();
         let mut p = Vec::new();
         for (i, &t) in arg_types.iter().enumerate() {
-            let ct = self.ct(t, true);
+            let ct = self.ct(t, false);
             p.push(format!("{ct} a{i}"));
             s_types.push(ct);
         }

@@ -43,6 +43,7 @@ fn standalone_c_compiles_under_strict_flags() {
         "crates/honk0/tests/fixtures/queue_bounds.honk",
         "crates/honk0/tests/fixtures/stdlib_regex.honk",
         "crates/honk0/tests/fixtures/stdlib_json.honk",
+        "tests/tools/build_runtime_extern.honk",
     ]
     .iter()
     .enumerate()
