@@ -119,7 +119,6 @@ impl<'a> TypeCheck<'a> {
                 self.error(c, format!("{} cannot write {ts} out: {why}", d.name));
             }
             if d.kind == BuiltinKind::BytesOf {
-                self.no_temporary_literal(args[0], rv.ty.unwrap());
                 let mut v = Val {
                     ty: Some(self.cu8slice),
                     ..Default::default()

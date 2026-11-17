@@ -719,6 +719,12 @@ impl<'a> CodeGen<'a> {
                 self.ast.types[et].sub().unwrap(),
                 self.ast.nodes[al].line,
             );
+            if !self.is_fix(sub) {
+                self.ast.nodes[al].expr_type = Some(self.ast.array_of(sub, ArrayKind::Var, ln, 0));
+                let lv = self.gen_loc(al);
+                self.ast.nodes[al].expr_type = Some(et);
+                return self.load_loc(lv, et, ln);
+            }
             self.ast.nodes[al].expr_type = Some(self.ast.array_of(sub, ArrayKind::Fixed, ln, cnt));
             let av = self.gen_fixed_array_lit(al);
             self.ast.nodes[al].expr_type = Some(et);

@@ -525,9 +525,9 @@ impl<'a> CodeGen<'a> {
                 if let NodeKind::ArrayLit { .. } = self.ast.nodes[n].kind
                     && let Some(et) = self.ast.nodes[n].expr_type
                     && let TypeKind::Slice { sub } = self.ast.types[et].kind
-                    && self.is_fix(sub)
                 {
-                    needssp |= self.lit_count(n) > NATIVE_VALUE_LIMIT / self.fixed_size(sub).max(1);
+                    needssp |= !self.is_fix(sub)
+                        || self.lit_count(n) > NATIVE_VALUE_LIMIT / self.fixed_size(sub).max(1);
                 }
                 if let NodeKind::MatchExpr { arms, .. } = &self.ast.nodes[n].kind {
                     for arm in arms.clone() {

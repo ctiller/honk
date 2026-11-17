@@ -382,8 +382,6 @@ impl<'a> TypeCheck<'a> {
         let line = self.ast.nodes[n].line;
         let mut elem: Option<TypeId> = None;
         let (mut wantcount, mut capacity) = (-1i64, -1i64);
-        let atslice =
-            expected.is_some_and(|exp| matches!(self.ast.types[exp].kind, TypeKind::Slice { .. }));
 
         if let Some(exp) = expected {
             match self.ast.types[exp].kind {
@@ -471,9 +469,6 @@ impl<'a> TypeCheck<'a> {
             } else {
                 Some(self.natural_array_type(elem.unwrap(), cnt, line, n))
             };
-            if atslice {
-                self.no_temporary_literal(n, v.ty.unwrap());
-            }
             let tr = self.temp_root();
             v.set(Some(tr), false, None, false);
             self.holder_from_lit(&mut v, &deep);
@@ -568,9 +563,6 @@ impl<'a> TypeCheck<'a> {
         } else {
             Some(self.natural_array_type(elem_ty, cnt, line, n))
         };
-        if atslice {
-            self.no_temporary_literal(n, v.ty.unwrap());
-        }
         let tr = self.temp_root();
         v.set(Some(tr), false, None, false);
         self.holder_from_lit(&mut v, &deep);

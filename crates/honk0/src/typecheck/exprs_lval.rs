@@ -73,7 +73,7 @@ impl<'a> TypeCheck<'a> {
                 lv
             }
             NodeKind::Dot { obj, .. } => {
-                let mut lv = self.lvalue_base(obj, false);
+                let mut lv = self.lvalue_base(obj);
                 let base = lv.ty;
                 self.deref_lvalue(&mut lv, obj);
                 self.check_accessor_owner(
@@ -95,7 +95,7 @@ impl<'a> TypeCheck<'a> {
                 lv
             }
             NodeKind::Index { obj, idx } => {
-                let mut lv = self.lvalue_base(obj, false);
+                let mut lv = self.lvalue_base(obj);
                 self.deref_lvalue(&mut lv, obj);
                 self.slice_provenance(&mut lv, obj);
                 let lv_ty = lv.ty.unwrap();
@@ -146,7 +146,7 @@ impl<'a> TypeCheck<'a> {
         lv
     }
 
-    pub fn lvalue_base(&mut self, n: NodeId, cmpview: bool) -> LVal {
+    pub fn lvalue_base(&mut self, n: NodeId) -> LVal {
         let saved_dst = std::mem::take(&mut self.curdst);
         let res = if matches!(
             self.ast.nodes[n].kind,
@@ -156,9 +156,6 @@ impl<'a> TypeCheck<'a> {
         } else {
             let v = self.check_v(n, None);
             self.no_untyped_empty_array(&v, n, "an index, slice or field of it");
-            if !cmpview && let Some(t) = v.ty {
-                self.no_temporary_literal(n, t);
-            }
             self.ast.nodes[n].expr_type = v.ty;
             let mut lv = LVal {
                 ty: v.ty,
@@ -174,16 +171,6 @@ impl<'a> TypeCheck<'a> {
         };
         self.curdst = saved_dst;
         res
-    }
-
-    pub fn no_temporary_literal(&mut self, n: NodeId, t: TypeId) {
-        if !matches!(self.ast.nodes[n].kind, NodeKind::ArrayLit { .. })
-            || self.class_of(t) == SizeClass::Fixed
-        {
-            return;
-        }
-        let tstr = self.type_str(t);
-        self.error(n, format!("an array literal of variable-size elements is a {tstr}, built only in a construction context (§4.2), never as a temporary for a slice or reference to view; bind it to a variable first"));
     }
 
     pub fn deref_lvalue(&mut self, lv: &mut LVal, at: NodeId) {

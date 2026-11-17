@@ -297,9 +297,6 @@ impl<'a> TypeCheck<'a> {
         } else {
             let iv = self.check_v(iter, None);
             self.no_untyped_empty_array(&iv, iter, "a for loop");
-            if let Some(it) = iv.ty {
-                self.no_temporary_literal(iter, it);
-            }
             self.ast.nodes[iter].expr_type = iv.ty;
             let mut t = iv.ty.unwrap();
             iterprov = iv.prov.clone();

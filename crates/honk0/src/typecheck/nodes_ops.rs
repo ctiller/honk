@@ -133,7 +133,7 @@ impl<'a> TypeCheck<'a> {
             _ => unreachable!(),
         };
         let cmp_view = self.ast.nodes[n].cmp_view;
-        let mut lv = self.lvalue_base(obj, cmp_view);
+        let mut lv = self.lvalue_base(obj);
         self.deref_lvalue(&mut lv, obj);
         self.slice_provenance(&mut lv, obj);
         let lv_ty = lv.ty.unwrap();
