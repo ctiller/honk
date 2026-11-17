@@ -477,12 +477,27 @@ impl Ctx<'_> {
             orig: cap_q.clone(),
             pools,
         });
-        for &a in &args {
-            self.walk(a, outer);
-        }
         let env: Env = HashMap::from([("Self".to_string(), k), (cap_q.clone(), k)]);
         if let Some(c) = cap_id {
             self.insts[k].cap = self.own_cap(c, k, &env);
+        }
+        for (i, &a) in args.iter().enumerate() {
+            // Supply omitted arguments before instance specialization drops
+            // the unspecialized declaration. Initializers still see outer.
+            if let Some(pt) = hd.params.get(i).and_then(|p| p.ty)
+                && let NodeKind::StructLit { ty, .. } = self.ast.nodes[a].kind
+                && let TypeKind::Struct { st, args, .. } = &self.ast.types[ty].kind
+                && args.is_empty()
+                && !self.ast.structs[*st].generics.is_empty()
+                && let TypeKind::Struct { st: pst, .. } = self.ast.types[pt].kind
+                && *st == pst
+            {
+                let t = self.subst(pt, &env);
+                if let NodeKind::StructLit { ty, .. } = &mut self.ast.nodes[a].kind {
+                    *ty = t;
+                }
+            }
+            self.walk(a, outer);
         }
         let renames: HashMap<String, String> = hd
             .params

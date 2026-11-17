@@ -67,8 +67,22 @@ impl<'a> TypeCheck<'a> {
             return v;
         }
 
-        if let TypeKind::Struct { st, args, .. } = self.ast.types[t].kind.clone() {
+        if let TypeKind::Struct { st, mut args, .. } = self.ast.types[t].kind.clone() {
             let st_generics = self.ast.structs[st].generics.clone();
+            if args.is_empty()
+                && !st_generics.is_empty()
+                && let Some(exp) = expected
+                && let TypeKind::Struct {
+                    st: expected_st,
+                    args: expected_args,
+                    ..
+                } = self.ast.types[exp].kind.clone()
+                && expected_st == st
+                && expected_args.len() == st_generics.len()
+            {
+                args = expected_args;
+                t = self.ast.struct_of(st, args.clone(), self.ast.nodes[n].line);
+            }
             if args.is_empty() && !st_generics.is_empty() {
                 let source_indices = self.ast.nodes[n].source_field_indices.clone();
                 let written: Vec<FieldInit> = if source_indices.is_empty() {
