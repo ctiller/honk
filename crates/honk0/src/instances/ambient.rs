@@ -198,20 +198,6 @@ pub(super) fn explicit_dependencies(ast: &mut Ast) {
     for t in 0..ast.types.len() {
         type_caps(ast, t, &mut seen, &mut needed);
     }
-    for sf in &ast.functions {
-        needed.extend(
-            sf.generics
-                .iter()
-                .filter_map(|g| bound_capability(ast, g))
-                .filter(|&c| {
-                    ast.effects[c].members.iter().any(|m| {
-                        m.rets
-                            .iter()
-                            .any(|&t| super::util::grow_ref(ast, Some(t)).is_some())
-                    })
-                }),
-        );
-    }
     if needed.is_empty() {
         return;
     }
