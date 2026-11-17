@@ -88,12 +88,7 @@ impl<'a> TypeCheck<'a> {
                 } else if d.kind == BuiltinKind::Exit {
                     self.check_int_any(args[0]);
                 }
-                // An abort written as a statement is assumed to resume
-                // (language §7.3); one in a value position types as needed.
-                let at = crate::clone::origin_of(self.ast, c);
-                if !(d.kind == BuiltinKind::Abort && self.ast.surface.abort_stmts.contains(&at)) {
-                    self.reachable = false;
-                }
+                self.reachable = false;
                 return self.void_val();
             }
             BuiltinKind::ThreadSpawn | BuiltinKind::ThreadSpawnContained => {

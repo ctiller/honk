@@ -33,7 +33,6 @@ pub fn lower_effects(ast: &mut Ast) {
     {
         return;
     }
-    crate::ast::surface::note_abort_statements(ast);
     receiver::copy_receivers(ast);
     note_bare_rows(ast);
     crate::instances::lower_instances(ast);

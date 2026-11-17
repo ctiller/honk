@@ -99,9 +99,6 @@ pub struct Surface {
     pub global_inits: HashMap<NodeId, (crate::diag::Line, bool)>,
     /// Errors found while parsing that belong to the typecheck phase.
     pub deferred: Vec<(crate::diag::Line, String)>,
-    /// `abort(...)` calls written as statements: completion inference
-    /// assumes they resume (language §7.3).
-    pub abort_stmts: HashSet<NodeId>,
     /// Atomic globals (language §11.1), by qualified name.
     pub atomics: HashSet<String>,
     /// Capability groups (`capability Os = { ... };`), by qualified name.
@@ -365,22 +362,4 @@ fn atomic_misuse(ast: &mut super::Ast) -> bool {
         }
     }
     false
-}
-
-/// Records the `abort(...)` calls written as statements (language §7.3).
-pub fn note_abort_statements(ast: &mut super::Ast) {
-    use super::NodeKind;
-    let mut found = Vec::new();
-    for n in &ast.nodes {
-        if let NodeKind::Block { stmts, .. } = &n.kind {
-            for &s in stmts {
-                if let NodeKind::Call { callee, .. } = &ast.nodes[s].kind
-                    && matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "abort" && ns.is_empty())
-                {
-                    found.push(s);
-                }
-            }
-        }
-    }
-    ast.surface.abort_stmts.extend(found);
 }
