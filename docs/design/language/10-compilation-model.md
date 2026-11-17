@@ -21,9 +21,9 @@ Free variables of nested functions are treated as hidden parameters (§7.5).
 
 Inside each specialization, reference roots and assigned stack indices are
 compile-time constants, and array pushes compile to direct pointer bumps of
-known globals. Where code-size reduction is desired, the compiler may pass
-runtime stack indices to share one generated body across compatible contexts
-(§4.3, §7.4).
+statically known globals. Where code-size reduction is desired, the compiler
+may pass hidden runtime stack indices to share one generated body across
+compatible contexts (§4.3, §7.4).
 
 ## 10.3 Stack assignment
 
@@ -94,24 +94,24 @@ Target representation and calling conventions follow §13.
 
 ## 10.5 Bounds-check elimination
 
-The checks of §9.3 (`Check::index`, `Check::range`, `Check::capacity`,
+The §9.3 checks (`Check::index`, `Check::range`, `Check::capacity`,
 `Check::overflow`, `Check::divide`, and `Check::convert`) are obligations in
 the evidence hierarchy (proofs §4.1, §4.4) and are discharged automatically at
-tier `proven` (with no written `by` clause and no runtime check emitted)
-wherever built-in automation (proofs §4.2) and the analysis below prove they
-cannot fail. Any check not proved automatically requires a `by` clause
-(`by { runtime_check(); }` for `checked`, `by { fuzz(); }` for `fuzz`,
-`by { sorry("..."); }` for `sorry`, or `by { ... }` for `proven`), except under
-`--admit` (`honk0`, stages §6.1). Built-in analysis discharges at least:
-constant indices and capacities within fixed or limited extents; index types
-within their array (§3.11); indices bounded by a `b.len >= a.len` assertion;
-`for` sequence indices; indices guarded by an enclosing `0 <= i < a.len`
-(`a[i]` as a receiver too, as in `a[i][j]`) while `a` and `i` are unchanged;
-and checks repeated along one path. A `verified(abortfree)` function (proofs
-§4.1, §4.4) requires every obligation in the function and its callees (block
-literals judged on their own body) to have tier `>= fuzz` (`fuzz` or `proven`,
-forbidding `checked` and `sorry`) and no unhandled `Abort`, judged before
-optimization on these discharges, the facts below, and proofs.
+tier `proven` (with no written `by` and no runtime check) wherever
+built-in automation (proofs §4.2) and the analysis below prove they cannot
+fail. Any unproved check requires a `by` clause (`by { runtime_check(); }` for
+`checked`, `by { fuzz(); }` for `fuzz`, `by { sorry("..."); }` for `sorry`, or
+`by { ... }` for `proven`), except under `--admit` (`honk0`, stages §6.1).
+Built-in analysis discharges at least: constant indices and capacities within
+fixed or limited extents; index types within their array (§3.11); indices
+bounded by a `b.len >= a.len` assertion; `for` sequence indices; indices
+guarded by an enclosing `0 <= i < a.len` (`a[i]` as a receiver too, as in
+`a[i][j]`) while `a` and `i` are unchanged; and checks repeated along one path.
+A `verified(abortfree)` function (proofs §4.1, §4.4) requires every obligation
+in the function and its callees (block literals judged on their own body) to
+have tier `>= fuzz` (`fuzz` or `proven`, forbidding `checked` and `sorry`) and
+no unhandled `Abort`, judged before optimization on these discharges, the facts
+below, and proofs.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`
@@ -132,5 +132,5 @@ The analysis leverages:
   upper-bound relations.
 
 Whole-program compilation propagates facts across calls: call sites pass the
-meet of proved arguments to callees, and call-graph fixpoint analysis
-invalidates only relations on reachable, mutable containers.
+meet of proved arguments to non-inlined callees, and call-graph fixpoint
+analysis invalidates only relations on reachable, mutable containers.

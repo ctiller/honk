@@ -10,12 +10,11 @@ The reference checker and `honki` (`honki/`) are specification
 **Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`) and filing open contract defects (`docs/findings/<slug>.md`) do not require a review gate.**
 An implementation author may commit and land implementation changes directly after running the
 applicable gates, climbing the reviewed acceptance tests, and may file a finding in
-[docs/findings/](../findings/) (plus a baseline entry for any case it blocks) whenever the
-specification or a test is contradictory, ambiguous, or wrong. Implementations, internal APIs,
-and component unit tests may be replaced freely under [the rebuild rule](README.md#rebuild)
-so long as acceptance behavior does not regress; changing an acceptance test's claim or
-resolving a finding by editing `docs/design/`, `docs/rules/`, `honki/`, or `tests/` still
-requires review.
+[docs/findings/](../findings/) whenever the specification or a test is contradictory, ambiguous,
+or wrong. Implementations, internal APIs, and component unit tests may be replaced freely under
+[the rebuild rule](README.md#rebuild) so long as acceptance behavior does not regress; adding a
+baseline entry, changing an acceptance test's claim, or resolving a finding by editing
+`docs/design/`, `docs/rules/`, `honki/`, or `tests/` still requires review.
 
 * **Fresh.** A new reviewer per review of a spec or test contract change, never reused.
 * **Unsteered.** Started with [the prompt](#the-prompt) and the repository path, nothing else:
