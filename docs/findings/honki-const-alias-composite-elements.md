@@ -2,8 +2,8 @@
 
 `docs/design/language/03.2-structs.md` makes aliases transparent, and
 `docs/design/language/09.5-writability.md` forbids modifying const value
-fields. `honki/check/typeargs.honk` preserves qualification at a top-level
-type use but not inside an array element:
+fields. `honki/check/decls.honk` resolves aliases inside array element
+types without preserving their const value qualification:
 
 ```honk
 import os;
