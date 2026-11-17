@@ -288,7 +288,7 @@ impl<'a> TypeCheck<'a> {
                 return Some(d);
             }
             if self.ast.vardefs[d].nonneg_use.is_none() {
-                let via = v.nonnegfrom.map_or(d, |f| f);
+                let via = v.nonnegfrom.unwrap_or(d);
                 let via_name = &self.ast.vardefs[via].name;
                 let rest = if via != d {
                     format!(", which rests on {}", self.ast.vardefs[d].name)

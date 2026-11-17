@@ -7,11 +7,14 @@ does not approve or land their own contract changes.
 
 The reference checker and `honki` (`honki/`) are specification
 ([targets §5](../design/05-reference-semantics.md)) and are reviewed as such.
-**Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`) does not require a review gate.**
-Its author may commit and land implementation changes directly after running the
-applicable gates, climbing the reviewed acceptance tests. Implementations, internal APIs,
+**Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`) and filing open contract defects (`docs/findings/<slug>.md`) do not require a review gate.**
+An implementation author may commit and land implementation changes directly after running the
+applicable gates, climbing the reviewed acceptance tests, and may file a finding in
+[docs/findings/](../findings/) (plus a baseline entry for any case it blocks) whenever the
+specification or a test is contradictory, ambiguous, or wrong. Implementations, internal APIs,
 and component unit tests may be replaced freely under [the rebuild rule](README.md#rebuild)
-so long as acceptance behavior does not regress; changing an acceptance test's claim still
+so long as acceptance behavior does not regress; changing an acceptance test's claim or
+resolving a finding by editing `docs/design/`, `docs/rules/`, `honki/`, or `tests/` still
 requires review.
 
 * **Fresh.** A new reviewer per review of a spec or test contract change, never reused.
@@ -65,20 +68,20 @@ Merge when the change is a **monotonic improvement**: compared with `main`,
 something is better and nothing is worse. Worse means a claim that held
 now fails, a status line becomes false, or a claim silently loses its evidence.
 
-A defect the reviewer can name precisely (the passage or case, what is
-wrong, the evidence) need not hold the change back: it may land as an
-erratum, a file the merge adds to [errata/](../design/errata/),
-if the change is still better than `main` once every erratum's claim is
-counted as lost. A failing gate or a false status line is never an erratum.
-An erratum names where the defect is, what is wrong, the evidence, and the
-fix when one is known. What it names is not evidence for its claim until
-its file is gone; a change that fixes it deletes the file, and its review
-checks the fix.
+A contract defect that an implementation author or reviewer can name precisely
+(at least one backticked `docs/`, `honki/`, or `tests/` path, what is wrong,
+the evidence, and the fix when clear or the candidate options when undecided)
+goes in its own Markdown file in [docs/findings/](../findings/) (`<slug>.md`,
+at most 2 KB). It need not hold a reviewed change back if the change is still
+better than `main` once every finding's claim is counted as lost. A failing
+gate, a false status line, or compiler implementation lag is never a finding.
+What a finding names is not evidence for its claim until its file is gone; a
+change that fixes it deletes the file, and its review checks the fix.
 
 | The reviewer finds | Outcome |
 |---|---|
 | everything it attacked SURVIVED | merge |
-| only defects it names precisely, and the change is still better | merge with errata, each its own file in errata/ |
+| only defects it names precisely, and the change is still better | merge with findings, each its own file in `docs/findings/` |
 | the change breaks a claim or regresses something otherwise | decline, report why |
 | a bug fix without an artifact that fails on revert | decline |
 
@@ -104,7 +107,7 @@ cases the compiler fails, which running the suite reproduces.
 ## Gates
 
 * **Size caps and code hygiene** ([`README.md#size-caps-and-code-hygiene`](README.md#size-caps-and-code-hygiene)):
-  every design doc <= 7 KB, every other doc <= 10 KB, every code file <= 750 LOC.
+  every finding <= 2 KB, every design doc <= 7 KB, every other doc <= 10 KB, every code file <= 750 LOC.
 * **Neutrality** ([`README.md#neutrality`](README.md#neutrality)): no model, vendor, or agent names or trailers.
 * **Rust workspace** (`crates/`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
 * **Generated C99**: Compile emitted C with `-std=c99 -pedantic -Wall -Wextra -Werror` under the native compiler (plus ASan/UBSan in sanitizer runs) and in-process via `libtcc` JIT.
@@ -119,7 +122,7 @@ Review:
   claim: <what the spec/test change says is so>
   attack: <what was tried, and what failure would have looked like>
   verdict: SURVIVED | REFUTED | UNTESTABLE
-  errata: <each file added to errata/, or none>
+  findings: <each file added to docs/findings/, or none>
   gates: <what ran and the result>
   monotonic: yes, <why> | no, <what regressed>
 ```

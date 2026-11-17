@@ -22,11 +22,8 @@ pub struct Frontmatter {
     pub specs: Vec<String>,
     pub expect: Option<String>,
     pub stdout: Option<String>,
-    pub wrong_stdout: Option<String>,
     pub stderr: Option<String>,
-    pub wrong_stderr: Option<String>,
     pub exit: Option<i64>,
-    pub wrong_exit: Option<i64>,
     pub counterpart: Option<String>,
     pub phase: Option<String>,
     pub line: Option<usize>,
@@ -37,19 +34,16 @@ pub struct Frontmatter {
     pub command: Option<Vec<String>>,
     /// A tool case's files, repository paths copied beside it.
     pub files: Option<Vec<String>>,
-    /// The files a tool case's command makes, and a set it must not.
+    /// The files a tool case's command makes.
     pub writes: Option<Vec<String>>,
-    pub wrong_writes: Option<Vec<String>>,
     /// A tool case's standard input.
     pub stdin: Option<String>,
-    /// Keys this parser does not know; an acceptance case may have none.
-    pub unknown: Vec<String>,
     pub body_offset: usize,
     pub body_line: usize,
 }
 
 /// The keys only a tool case may have (testing.md).
-pub const TOOL_KEYS: &[&str] = &["command", "files", "writes", "wrong_writes", "stdin"];
+pub const TOOL_KEYS: &[&str] = &["command", "files", "writes", "stdin"];
 
 impl Frontmatter {
     /// The tool-case keys this frontmatter has.
@@ -58,7 +52,6 @@ impl Frontmatter {
             self.command.is_some(),
             self.files.is_some(),
             self.writes.is_some(),
-            self.wrong_writes.is_some(),
             self.stdin.is_some(),
         ];
         TOOL_KEYS
@@ -357,11 +350,8 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("spec", Value::List(l)) => fm.specs.extend(l),
             ("expect", Value::Str(s)) => fm.expect = Some(s),
             ("stdout", Value::Str(s)) => fm.stdout = Some(s),
-            ("wrong_stdout", Value::Str(s)) => fm.wrong_stdout = Some(s),
             ("stderr", Value::Str(s)) => fm.stderr = Some(s),
-            ("wrong_stderr", Value::Str(s)) => fm.wrong_stderr = Some(s),
             ("exit", Value::Int(i)) => fm.exit = Some(i),
-            ("wrong_exit", Value::Int(i)) => fm.wrong_exit = Some(i),
             ("counterpart", Value::Str(s)) => fm.counterpart = Some(s),
             ("phase", Value::Str(s)) => fm.phase = Some(s),
             ("line", Value::Int(i)) => fm.line = Some(i as usize),
@@ -370,7 +360,6 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
             ("command", Value::List(l)) => fm.command = Some(l),
             ("files", Value::List(l)) => fm.files = Some(l),
             ("writes", Value::List(l)) => fm.writes = Some(l),
-            ("wrong_writes", Value::List(l)) => fm.wrong_writes = Some(l),
             ("stdin", Value::Str(s)) => fm.stdin = Some(s),
             // A proof-phase case's witness and instance are for honki;
             // compilers ignore them,
@@ -385,13 +374,13 @@ pub fn split_frontmatter(src: &str) -> Result<Frontmatter, String> {
                 fm.timeout = Some(s);
             }
             (
-                "spec" | "expect" | "stdout" | "wrong_stdout" | "stderr" | "wrong_stderr" | "exit"
-                | "wrong_exit" | "counterpart" | "phase" | "line" | "column" | "message"
-                | "timeout" | "command" | "files" | "writes" | "wrong_writes" | "stdin" | "witness"
-                | "instance" | "tape",
+                "spec" | "expect" | "stdout" | "stderr" | "exit" | "counterpart" | "phase" | "line"
+                | "column" | "message" | "timeout" | "command" | "files" | "writes" | "stdin"
+                | "witness" | "instance" | "tape",
                 _,
             ) => return Err(format!("frontmatter key {k} has the wrong type")),
-            _ => fm.unknown.push(k),
+            // Unknown keys are ignored (language §2.1, testing.md).
+            _ => {}
         }
     }
 

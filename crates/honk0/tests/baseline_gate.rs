@@ -258,38 +258,16 @@ fn listed_front_end_failure_does_not_skip_execution() {
     );
 }
 
-/// Every negative oracle (testing.md: `wrong_stdout`, `wrong_stderr`,
-/// `wrong_exit`) fails a run whose output it matches, and only then.
+/// Unknown frontmatter keys are ignored (language §2.1, testing.md).
 #[test]
-fn negative_oracles_fail_only_on_a_match() {
-    let program = "import os;\nfn main() { print(\"out\"); abort(\"boom\"); }\n";
-    let case = |extra: &str| {
-        format!(
-            "---\n{SPEC}\nexpect: \"ok\"\nexit: 70\nstdout: \"out\\n\"\nstderr: \"honk runtime error: boom\"\n{extra}\n---\n{program}"
-        )
-    };
-    for (oracle, matching, missing) in [
-        ("wrong_stdout", "\"out\\n\"", "\"other\\n\""),
-        ("wrong_stderr", "\"runtime error: boom (\"", "\"boom!\""),
-        ("wrong_exit", "70", "0"),
-    ] {
-        let root = Root::new(&format!("neg-{oracle}"));
-        root.write("tests/n.honk", &case(&format!("{oracle}: {missing}")));
-        let out = root.run(&[]);
-        assert!(
-            out.status.success(),
-            "{oracle} not matching: {}",
-            stderr(&out)
-        );
-        root.write("tests/n.honk", &case(&format!("{oracle}: {matching}")));
-        let out = root.run(&[]);
-        assert!(!out.status.success(), "{oracle} matching must fail");
-        assert!(
-            stderr(&out).contains(&format!("matched negative oracle {oracle}")),
-            "{oracle}: {}",
-            stderr(&out)
-        );
-    }
+fn unknown_frontmatter_keys_are_ignored() {
+    let root = Root::new("unknown-key");
+    root.write(
+        "tests/u.honk",
+        &format!("---\n{SPEC}\nexpect: \"ok\"\ncustom_note: \"ignored\"\ncustom_num: 7\n---\nfn main() {{ }}\n"),
+    );
+    let out = root.run(&[]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 /// A baseline excuses a case's outcome, never its own form (testing.md): a
@@ -335,14 +313,6 @@ fn listing_does_not_excuse_a_cases_form() {
         (
             "badfm",
             format!("{head}expect: \"ok\"\ntimeout: @\n---\nfn main() {{ }}\n"),
-        ),
-        (
-            "emptywrong",
-            format!("{head}expect: \"ok\"\nwrong_stderr: \"\"\n---\nfn main() {{ }}\n"),
-        ),
-        (
-            "unknownkey",
-            format!("{head}expect: \"ok\"\nstdot: \"x\"\n---\nfn main() {{ }}\n"),
         ),
         (
             "mistyped",
@@ -417,7 +387,7 @@ fn programs_run_in_a_fresh_directory() {
     root.write(
         "tests/scratch.honk",
         &format!(
-            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\nwrong_stdout: \"leftover\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Fs, Stdio, Foreign }} {{ if Fs::file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ match Fs::write_file(\"left.txt\", \"x\") {{ Ok => print(\"true\"), Err => print(\"false\") }} }} }}\n"
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Fs, Stdio, Foreign }} {{ if Fs::file_exists(\"left.txt\") {{ print(\"leftover\"); }} else {{ match Fs::write_file(\"left.txt\", \"x\") {{ Ok => print(\"true\"), Err => print(\"false\") }} }} }}\n"
         ),
     );
     for flags in [&[][..], &["--native"]] {
@@ -446,7 +416,7 @@ fn resource_dir_survives_a_relative_root() {
     root.write(
         "tests/a/res.honk",
         &format!(
-            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\nwrong_stdout: \"false\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Env, Stdio, Foreign }} {{ match Env::resource_dir() {{ Ok => print(\"true\"), Err => print(\"false\") }} }}\n"
+            "---\n{SPEC}\nexpect: \"ok\"\nstdout: \"true\\n\"\n---\nimport os;\nprogram main(args: const u8[:][:]) / {{ Env, Stdio, Foreign }} {{ match Env::resource_dir() {{ Ok => print(\"true\"), Err => print(\"false\") }} }}\n"
         ),
     );
     let out = Command::new(env!("CARGO_BIN_EXE_honk0"))

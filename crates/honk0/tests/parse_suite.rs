@@ -61,10 +61,10 @@ fn falsify_parse_verifier_controls() {
     let dirs = stdlib_dirs(Some(root.join("stdlib").to_str().unwrap()), None);
     let dummy_path = root.join("tests/syntax/synthetic.honk");
 
-    let valid_ok = "---\nspec: [\"docs/design/language/02-lexical-elements.md#2\"]\nexpect: \"ok\"\nwrong_stdout: \"bad\"\n---\nfn main() {\n    let x = 1;\n}\n";
+    let valid_ok = "---\nspec: [\"docs/design/language/02-lexical-elements.md#2\"]\nexpect: \"ok\"\n---\nfn main() {\n    let x = 1;\n}\n";
     assert!(verify_source_parse(&dummy_path, valid_ok, &root, &dirs).is_ok());
 
-    let broken_ok = "---\nspec: [\"docs/design/language/02-lexical-elements.md#2\"]\nexpect: \"ok\"\nwrong_stdout: \"bad\"\n---\nfn main() {\n    let x = ;\n}\n";
+    let broken_ok = "---\nspec: [\"docs/design/language/02-lexical-elements.md#2\"]\nexpect: \"ok\"\n---\nfn main() {\n    let x = ;\n}\n";
     assert!(
         verify_source_parse(&dummy_path, broken_ok, &root, &dirs).is_err(),
         "must reject syntax error in expect: \"ok\" test"

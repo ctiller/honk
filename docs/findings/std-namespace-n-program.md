@@ -1,6 +1,6 @@
 # Whether std::n reaches a program's namespace n
 
-Language §11.1 says the library's "`namespace n` is `std::n`" but not
+`docs/design/language/11.1-modules-and-globals.md` says the library's "`namespace n` is `std::n`" but not
 whether a program's declarations in a namespace the library shares (a file
 with `namespace ascii;` declaring `fn shout()`) are reachable as
 `std::ascii::shout`; "Files may share a namespace" reads yes, "its global

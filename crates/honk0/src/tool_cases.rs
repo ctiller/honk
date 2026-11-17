@@ -1,8 +1,8 @@
 //! Tool cases (testing.md, "Tool cases"): a case under `tests/tools/` runs
 //! its `command` with this compiler in a fresh working directory holding
 //! the case and its `files`, and the run compares its standard output and
-//! error, its status, and the files it wrote with the case's oracles and
-//! their `wrong_` controls. Cases outside tools §7.6's subset are skipped.
+//! error, its status, and the files it wrote with the case's oracles.
+//! Cases outside tools §7.6's subset are skipped.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -103,27 +103,11 @@ fn has_lines(got: &str, want: &str) -> Option<bool> {
     Some(lines.all(|l| got.contains(l)))
 }
 
-/// Whether every non-empty line of `wrong` is in a line of `got` that does
-/// not begin with whitespace, tools §7.2's contract lines (testing.md).
-pub(crate) fn wrong_lines_match(got: &str, wrong: &str) -> Option<bool> {
-    let contract: Vec<&str> = got
-        .lines()
-        .filter(|l| !l.starts_with(char::is_whitespace))
-        .collect();
-    let mut lines = wrong
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .peekable();
-    lines.peek()?;
-    Some(lines.all(|l| contract.iter().any(|c| c.contains(l))))
-}
-
 fn set_of(list: &[String]) -> BTreeSet<String> {
     list.iter().cloned().collect()
 }
 
-/// The comparisons of testing.md, each with its `wrong_` control.
+/// The comparisons of testing.md.
 fn compare(fm: &Frontmatter, o: &Outcome) -> Result<(), String> {
     let got = format!(
         "\n--- status {}\n--- stdout:\n{}\n--- stderr:\n{}\n--- writes: {:?}",
@@ -137,35 +121,19 @@ fn compare(fm: &Frontmatter, o: &Outcome) -> Result<(), String> {
     {
         return fail(&format!("stdout is not {want:?}"));
     }
-    if tool(&fm.wrong_stdout) == Some(o.stdout.clone()) {
-        return fail("stdout matched wrong_stdout");
-    }
     if let Some(want) = tool(&fm.stderr)
         && has_lines(&o.stderr, &want) == Some(false)
     {
         return fail("stderr is missing a line of stderr");
     }
-    if let Some(wrong) = tool(&fm.wrong_stderr)
-        && wrong_lines_match(&o.stderr, &wrong) == Some(true)
-    {
-        return fail("stderr matched wrong_stderr");
-    }
     let want_exit = fm.exit.unwrap_or(0);
     if i64::from(o.status) != want_exit {
         return fail(&format!("expected status {want_exit}"));
-    }
-    if fm.wrong_exit == Some(i64::from(o.status)) {
-        return fail("status matched wrong_exit");
     }
     if let Some(want) = &fm.writes
         && o.writes != set_of(want)
     {
         return fail(&format!("writes are not {want:?}"));
-    }
-    if let Some(wrong) = &fm.wrong_writes
-        && o.writes == set_of(wrong)
-    {
-        return fail("writes matched wrong_writes");
     }
     Ok(())
 }

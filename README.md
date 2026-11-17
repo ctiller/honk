@@ -1,6 +1,7 @@
 # Honk
 
 * [Design and specification](docs/design/README.md)
+* [Open findings](docs/findings/)
 * [Repository rules](docs/rules/README.md)
 * [Falsification review policy](docs/rules/review.md)
 * [Test ladder and acceptance criteria](docs/rules/testing.md)

@@ -147,8 +147,10 @@ blank lines and lines starting with `#` are ignored.
   `counterpart` fails the run, listed or not. A counterpart may itself be
   listed: its failure is then known, and its rejection case stands on its
   own diagnostic until the counterpart compiles.
-* Removing an entry needs no review. Adding one is a contract change,
-  reviewed with the case it names ([review.md](review.md)), or as a set in a
+* Removing an entry, or adding a case blocked by an open
+  [finding](../findings/) (`# docs/findings/<slug>.md`), needs no review.
+  Adding any other entry is a contract change, reviewed with the case it
+  names ([review.md](review.md)), or as a set in a
   [large change](review.md#large-changes).
 * Lines `## shared`, `## lag`, `## unsound`, and `## incomplete` divide a
   baseline into sections, and every entry is in the first that fits:

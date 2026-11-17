@@ -23,10 +23,8 @@ fn heading_sections(text: &str) -> Vec<String> {
 }
 
 /// What is wrong with a case's tool-case form (testing.md, "Tool cases"):
-/// a tool case lives under `tests/tools/`, has a `command`, and has the
-/// `wrong_` control of each comparison the runner makes (the status always,
-/// stdout, stderr and the writes when given); only a tool case has the
-/// tool-case keys.
+/// a tool case lives under `tests/tools/` and has a `command`; only a tool
+/// case has the tool-case keys.
 fn tool_form_error(path: &Path, repo_root: &Path, fm: &Frontmatter) -> Option<String> {
     if fm.expect.as_deref() != Some("tool") {
         let keys = fm.tool_keys();

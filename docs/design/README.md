@@ -102,7 +102,7 @@ The base language reference:
 * [7.5 Obligations](07.5-obligations.md)
 * [7.6 `honk0`'s subset](07.6-honk0-subset.md)
 
-## errata
+## findings and open questions
 
-* [Known defects](errata/), one file each
+* [Open findings](../findings/), one file each
 * [Open questions](open-questions.md)

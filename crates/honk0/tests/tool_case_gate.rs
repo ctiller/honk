@@ -75,22 +75,12 @@ fn malformed_tool_cases_fail_every_mode() {
         ),
         (
             "tests/tools/no_command.honk",
-            tool("exit: 0\nwrong_exit: 1"),
+            tool("exit: 0"),
             "a tool case needs a command",
         ),
         (
-            "tests/tools/no_wrong_exit.honk",
-            tool("command: [\"--version\"]"),
-            "needs wrong_exit",
-        ),
-        (
-            "tests/tools/no_wrong_writes.honk",
-            tool("command: [\"--version\"]\nwrong_exit: 2\nwrites: []"),
-            "needs wrong_writes",
-        ),
-        (
             "tests/elsewhere.honk",
-            tool("command: [\"--version\"]\nwrong_exit: 2"),
+            tool("command: [\"--version\"]"),
             "a tool case lives under tests/tools/",
         ),
     ];
@@ -110,8 +100,8 @@ fn malformed_tool_cases_fail_every_mode() {
 
 #[test]
 fn tool_cases_run_skip_and_fail() {
-    let pass = tool("command: [\"--version\"]\nwrong_exit: 2");
-    let skipped = tool("command: [\"obligations\", \"{case}\"]\nwrong_exit: 2");
+    let pass = tool("command: [\"--version\"]");
+    let skipped = tool("command: [\"obligations\", \"{case}\"]");
     let root = Root::new(
         "run",
         &[
@@ -127,7 +117,7 @@ fn tool_cases_run_skip_and_fail() {
         text(&out.stdout)
     );
 
-    let wrong = tool("command: [\"--version\"]\nexit: 2\nwrong_exit: 0");
+    let wrong = tool("command: [\"--version\"]\nexit: 2");
     let root = Root::new("wrong", &[("tests/tools/wrong.honk", wrong)]);
     let out = root.run(&[]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));

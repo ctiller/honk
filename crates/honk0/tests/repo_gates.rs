@@ -61,13 +61,102 @@ fn enforce_doc_size_caps() {
         let bytes = fs::metadata(&file).expect("metadata").len();
         let rel = file.strip_prefix(&root).unwrap_or(&file);
         let is_design = rel.starts_with(Path::new("docs").join("design"));
-        let limit = if is_design { 7 * 1024 } else { 10 * 1024 };
+        let is_finding = rel.starts_with(Path::new("docs").join("findings"));
+        let limit = if is_finding {
+            2 * 1024
+        } else if is_design {
+            7 * 1024
+        } else {
+            10 * 1024
+        };
         assert!(
             bytes <= limit,
             "{} is {} bytes, exceeding cap of {} bytes",
             rel.display(),
             bytes,
             limit
+        );
+    }
+}
+
+#[test]
+fn enforce_findings_format_and_links() {
+    let root = repo_root();
+    let findings_dir = root.join("docs").join("findings");
+    let mut files = Vec::new();
+    walk_files(&findings_dir, &mut files);
+
+    for file in files {
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        assert_eq!(
+            file.extension().and_then(|e| e.to_str()),
+            Some("md"),
+            "{} in docs/findings/ must have .md extension",
+            rel.display()
+        );
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'),
+            "{} stem `{stem}` must be a lowercase slug",
+            rel.display()
+        );
+        let content = fs::read_to_string(&file).expect("read finding");
+        assert!(
+            content.starts_with("# "),
+            "{} must start with a `# ` heading",
+            rel.display()
+        );
+        let mut cited_contract_paths = 0usize;
+        let parts: Vec<&str> = content.split('`').collect();
+        for (i, span) in parts.iter().enumerate() {
+            if i % 2 == 0 {
+                continue;
+            }
+            let token = span.trim();
+            if !(token.starts_with("docs/")
+                || token.starts_with("tests/")
+                || token.starts_with("honki/")
+                || token.starts_with("stdlib/")
+                || token.starts_with("honkc/")
+                || token.starts_with("crates/"))
+            {
+                continue;
+            }
+            if token.contains('*') || token.ends_with('/') {
+                continue;
+            }
+            assert!(
+                !token.contains(' ') && !token.contains('<') && !token.contains('>'),
+                "{} has malformed backticked path `{token}`",
+                rel.display()
+            );
+            let path_part = token
+                .split('#')
+                .next()
+                .unwrap_or(token)
+                .split(':')
+                .next()
+                .unwrap_or(token);
+            let target = root.join(path_part);
+            assert!(
+                target.is_file(),
+                "{} cites non-existent file path `{path_part}`",
+                rel.display()
+            );
+            if path_part.starts_with("docs/")
+                || path_part.starts_with("tests/")
+                || path_part.starts_with("honki/")
+            {
+                cited_contract_paths += 1;
+            }
+        }
+        assert!(
+            cited_contract_paths >= 1,
+            "{} must cite at least one existing backticked file path in docs/, tests/, or honki/",
+            rel.display()
         );
     }
 }

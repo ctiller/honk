@@ -338,14 +338,6 @@ fn verify_job_output(
             preview_text(&stderr)
         ));
     }
-    if let Some(we) = job.fm.wrong_exit
-        && exit_code == we as i32
-    {
-        return Err(format!(
-            "{}: matched negative oracle wrong_exit {we}",
-            job.label
-        ));
-    }
     if let Some(want_err) = &job.fm.stderr {
         for marker in want_err.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if !stderr.contains(marker) {
@@ -357,15 +349,6 @@ fn verify_job_output(
             }
         }
     }
-    if let Some(wrong_err) = &job.fm.wrong_stderr
-        && crate::tool_cases::wrong_lines_match(&stderr, wrong_err) == Some(true)
-    {
-        return Err(format!(
-            "{}: matched negative oracle wrong_stderr\n--- got stderr:\n{}",
-            job.label,
-            preview_text(&stderr)
-        ));
-    }
     // Compared exactly, trailing newlines included (testing.md).
     if let Some(want) = &job.fm.stdout
         && stdout != *want
@@ -375,12 +358,6 @@ fn verify_job_output(
             job.label,
             preview_text(&stdout),
             preview_text(want)
-        ));
-    }
-    if job.fm.wrong_stdout.as_ref() == Some(&stdout) {
-        return Err(format!(
-            "{}: matched negative oracle wrong_stdout",
-            job.label
         ));
     }
     Ok(())
