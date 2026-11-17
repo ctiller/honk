@@ -481,6 +481,7 @@ impl<'a> TypeCheck<'a> {
             let mut defs = Vec::with_capacity(names.len());
             for name in names {
                 let vd = tc.ast.new_var_def(name, line);
+                tc.ast.vardefs[vd].decl = Some(g);
                 tc.ast.vardefs[vd].is_var = is_var;
                 tc.ast.vardefs[vd].is_global = true;
                 tc.ast.vardefs[vd].global_index = globalindex;

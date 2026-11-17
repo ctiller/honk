@@ -301,6 +301,7 @@ impl std::ops::DerefMut for Val {
 #[derive(Debug, Clone, Default)]
 pub struct VarDef {
     pub name: String,
+    pub decl: Option<NodeId>,
     pub ty: Option<TypeId>,
     pub line: Line,
     pub is_var: bool,
@@ -525,6 +526,7 @@ impl Default for LiveShrink {
 #[derive(Debug, Clone)]
 pub struct RetRoot {
     pub alts: Roots,
+    pub right: u8,
     pub writable: bool,
     pub byte_view: bool,
     pub fresh_view: bool,
@@ -539,6 +541,7 @@ impl Default for RetRoot {
     fn default() -> Self {
         Self {
             alts: Roots::default(),
+            right: 3,
             writable: true,
             byte_view: false,
             fresh_view: false,

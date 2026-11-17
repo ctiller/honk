@@ -341,8 +341,8 @@ impl<'a> TypeCheck<'a> {
         self.check_excl_lends(c, &argnodes, &argvals, &best.paramtypes);
         self.check_lend_markers(c, &argnodes, &best.paramtypes);
         self.check_lend_rights(&argnodes, &best.paramtypes, best.sf);
-        let spec = self.get_or_create_spec(&best, &mut argvals, c);
         let opt_nodes: Vec<Option<NodeId>> = argnodes.iter().map(|&n| Some(n)).collect();
+        let spec = self.get_or_create_spec(&best, &mut argvals, c, &opt_nodes);
         self.apply_callee_shrinks(c, spec, &argvals, name, &opt_nodes);
         self.apply_callee_grows(c, spec, &argvals, name);
 

@@ -158,8 +158,9 @@ impl<'a> TypeCheck<'a> {
         }
 
         let shrink = (d.flags & BF_SHRINKS) != 0;
-        if matches!(d.kind, BuiltinKind::Push | BuiltinKind::Append)
-            || (d.kind == BuiltinKind::Resize && args.len() == 3)
+        if matches!(ak, ArrayKind::Grow | ArrayKind::GrowShrink)
+            && (matches!(d.kind, BuiltinKind::Push | BuiltinKind::Append)
+                || (d.kind == BuiltinKind::Resize && args.len() == 3))
         {
             self.check_grow_right(args[0]);
             self.check_local_grow_right(args[0]);

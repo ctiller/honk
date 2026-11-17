@@ -561,6 +561,7 @@ impl<'a> TypeCheck<'a> {
         for (p, q) in a.ret_roots.iter().zip(&b.ret_roots) {
             if !p.alts.same(&q.alts, CompareMode::Cycle)
                 || p.writable != q.writable
+                || p.right != q.right
                 || p.byte_view != q.byte_view
                 || p.fresh_view != q.fresh_view
                 || p.set != q.set

@@ -33,8 +33,10 @@ impl<'a> TypeCheck<'a> {
         mi: &MatchInfo,
         argvals: &mut Vec<Val>,
         callnode: NodeId,
+        argnodes: &[Option<NodeId>],
     ) -> FnSpecId {
         let sf = mi.sf.unwrap();
+        let arg_rights = self.call_arg_rights(sf, &mi.paramtypes, argnodes);
         if self.ast.functions[sf].broken_sig {
             self.abandon();
         }
@@ -496,6 +498,9 @@ impl<'a> TypeCheck<'a> {
                     continue;
                 }
             }
+            if self.ast.fnspecs[spec].arg_rights != arg_rights {
+                continue;
+            }
             let spec_arg_types = self.ast.fnspecs[spec].arg_types.clone();
             if !self.type_args_eq(&spec_arg_types, &mi.paramtypes) {
                 continue;
@@ -677,6 +682,7 @@ impl<'a> TypeCheck<'a> {
         self.ast.fnspecs[spec].lex_parent = mi.env;
         self.ast.fnspecs[spec].narrowed_env = narrowedenv;
         self.ast.fnspecs[spec].arg_types = mi.paramtypes.clone();
+        self.ast.fnspecs[spec].arg_rights = arg_rights;
         self.ast.fnspecs[spec].roots = roots;
         self.ast.fnspecs[spec].views = views;
         self.ast.fnspecs[spec].lit_params = mi.litparams.clone();
