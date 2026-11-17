@@ -120,6 +120,7 @@ impl<'a> TypeCheck<'a> {
                 tc.ast.nodes[vd].defs.push(new_id);
                 new_id
             };
+            tc.ast.vardefs[d].decl = Some(vd);
             tc.ast.vardefs[d].name = names[i].clone();
             tc.ast.vardefs[d].line = line;
             tc.ast.vardefs[d].is_var = is_var;

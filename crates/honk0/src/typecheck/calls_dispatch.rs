@@ -248,7 +248,7 @@ impl<'a> TypeCheck<'a> {
             } else {
                 vt
             });
-            let spec = self.get_or_create_spec(mi, &mut armvals, c);
+            let spec = self.get_or_create_spec(mi, &mut armvals, c, &opt_nodes);
             self.apply_callee_shrinks(c, spec, &armvals, name, &opt_nodes);
             self.apply_callee_grows(c, spec, &armvals, name);
 

@@ -12,8 +12,8 @@ import front.clone;
 import front.clone_walk;
 import .tc;
 
-// The rights a reference grants, in order: write 0, append 2, excl 3.
-fn rloc_append() -> i64 { return 2; }
+// Rights are capability bits: write 1, growth 2, exclusive shrink 4.
+fn rloc_append() -> i64 { return 3; }
 
 // The right of a reference type written `T&`, `append T&`, `excl T&` (or
 // their optionals), or -1 if t is none.
@@ -21,55 +21,169 @@ fn written_right(t: i64) -> i64 {
     var is_ref = false;
     match core::Core::types()[t].kind {
         Ref r => { is_ref = true; },
+        Slice _ => { is_ref = true; },
         _ => {},
     }
     if !is_ref { return -1; }
-    if core::Core::types()[t].excl_ { return 3; }
-    if core::surface_append_refs_has(t) { return 2; }
-    return 0;
+    if core::Core::types()[t].excl_ { return 7; }
+    if core::surface_append_refs_has(t) { return if core::Core::types()[t].cq { 2 } else { 3 }; }
+    return if core::Core::types()[t].cq { 0 } else { 1 };
 }
 
-// The type a local's declaration writes, or -1.
-fn declared_type(vd: i64) -> i64 {
-    if vd < 0 || vd >= tc::Tc::var_info().len { return -1; }
+// An initializer expression and the result it supplies to this binding.
+struct ReferenceSource { expression: i64, result: i64 }
+
+fn local_reference_init(vd: i64) -> i64, ReferenceSource {
+    let none = ReferenceSource { expression: -1, result: 0 };
+    if vd < 0 || vd >= tc::Tc::var_info().len { return -1, none; }
     let ni = tc::Tc::var_info()[vd].decl;
-    if ni <= 0 { return -1; }
+    if ni <= 0 { return -1, none; }
     match core::Core::nodes()[ni].kind {
-        VarDecl v => { if v.ty >= 0 && core::contains(v.names, core::Core::vardefs()[vd].name) { return v.ty; } },
-        _ => {},
-    }
-    return -1;
-}
-
-// The right path x holds when it is a local declared with a reference
-// type, a re-borrow of one, or an owned field reached through one; -1 for
-// anything else (a parameter infers its own).
-fn local_right(x0: i64) -> i64 {
-    let x = tc::lent(x0);
-    match core::Core::nodes()[x].kind {
-        Dot d => {
-            // (a reference field grants its own declaration's right)
-            let et = core::Core::nodes()[x].expr_type;
-            if core::Core::nodes()[x].field_idx >= 0 && et >= 0 && tc::rl_is_ref(et) { return -1; }
-            return local_right(d.obj);
-        },
-        Call c => { return result_right(x); },
-        Ident q => {
-            var vd = core::Core::nodes()[x].vdef;
-            var hop = 0;
-            while vd >= 0 && hop < 64 {
-                let d = core::Core::vardefs()[vd];
-                if d.is_param || d.is_global || core::surface_handler_param_has(d.line, d.name) { return -1; }
-                if d.ty < 0 || !tc::rl_is_ref(d.ty) { return -1; }
-                let t = declared_type(vd);
-                if t >= 0 { return written_right(t); }
-                vd = tc::bound_to_ref_var(vd);
-                hop++;
+        VarDecl v => {
+            for i in 0..core::len(v.names) {
+                if core::at(v.names, i) == core::Core::vardefs()[vd].name {
+                    let multiple = core::len(v.inits) == 1 && core::len(v.names) > 1;
+                    let initializer = if multiple { 0 } else { i };
+                    let expression = if initializer < core::len(v.inits) { core::at(v.inits, initializer) } else { -1 };
+                    return v.ty, ReferenceSource { expression: expression, result: if multiple { i } else { 0 } };
+                }
             }
         },
         _ => {},
     }
+    return -1, none;
+}
+
+fn source_right(source: ReferenceSource, seen: core::List) -> i64 {
+    if source.expression < 0 { return -1; }
+    let expression = tc::lent(source.expression);
+    match core::Core::nodes()[expression].kind {
+        Call _ => { return result_right(expression, source.result); },
+        _ => { return local_right_at(expression, seen); },
+    }
+}
+
+fn branch_rights(expressions: core::List, seen: core::List) -> i64 {
+    var right = -1;
+    for i in 0..core::len(expressions) {
+        let r = local_right_at(core::at(expressions, i), seen);
+        if r >= 0 { right = if right >= 0 { right & r } else { r }; }
+    }
+    return right;
+}
+
+// Unqualified local references inherit their source's right capped at
+// append. Stored reference fields and elements retain their declared right.
+fn local_right(x: i64) -> i64 { return local_right_at(x, core::empty()); }
+
+fn local_right_at(x0: i64, seen0: core::List) -> i64 {
+    let x = tc::lent(x0);
+    if core::contains(seen0, x) { return -1; }
+    let seen = core::push(seen0, x);
+    match core::Core::nodes()[x].kind {
+        Dot d => {
+            var t = core::Core::nodes()[d.obj].expr_type;
+            if t < 0 { return -1; }
+            if core::Core::types()[t].cq { return 0; }
+            match core::Core::types()[t].kind { Ref r => { t = r.sub; }, _ => {}, }
+            match core::Core::types()[t].kind {
+                Struct st => {
+                    let fs = core::Core::structs()[st.st].fields;
+                    for i in 0..core::len(fs) {
+                        let f = core::Core::fields()[core::at(fs, i)];
+                        if f.name == d.name && f.ty >= 0 {
+                            let r = written_right(f.ty);
+                            if r >= 0 { return r & 3; }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            return local_right_at(d.obj, seen);
+        },
+        Index d => {
+            var t = core::Core::nodes()[d.obj].expr_type;
+            if t < 0 { return -1; }
+            if core::Core::types()[t].cq { return 0; }
+            match core::Core::types()[t].kind { Ref r => { t = r.sub; }, _ => {}, }
+            var sub = -1;
+            match core::Core::types()[t].kind {
+                Array a => { sub = a.sub; },
+                Slice a => { sub = a.sub; },
+                _ => {},
+            }
+            if sub >= 0 {
+                let r = written_right(sub);
+                if r >= 0 { return r & 3; }
+            }
+            return local_right_at(d.obj, seen);
+        },
+        Call _ => { return result_right(x, 0); },
+        SliceExpr _ => {
+            let t = core::Core::nodes()[x].expr_type;
+            return if t >= 0 { written_right(t) } else { -1 };
+        },
+        Block b => { return if b.tail >= 0 { local_right_at(b.tail, seen) } else { -1 }; },
+        IfExpr b => {
+            if b.else_b < 0 { return -1; }
+            return branch_rights(core::push(core::one(b.then_b), b.else_b), seen);
+        },
+        MatchExpr m => {
+            var expressions = core::empty();
+            for i in 0..core::len(m.arms) {
+                let body = core::Core::arms()[core::at(m.arms, i)].body;
+                if body >= 0 { expressions = core::push(expressions, body); }
+            }
+            return branch_rights(expressions, seen);
+        },
+        Ident _ => {
+            let vd = core::Core::nodes()[x].vdef;
+            if vd < 0 { return -1; }
+            let d = core::Core::vardefs()[vd];
+            if d.ty < 0 { return -1; }
+            if d.is_global && !d.is_var { return 0; }
+            if written_right(d.ty) < 0 {
+                return if core::Core::types()[d.ty].cq { 0 } else { rloc_append() };
+            }
+            if d.is_param {
+                if d.owner_spec >= 0 {
+                    let ps = core::spec_at(d.owner_spec).params;
+                    for i in 0..core::len(ps) {
+                        if core::at(ps, i) == vd {
+                            let sf = core::spec_at(d.owner_spec).sf;
+                            let fps = core::Core::functions()[sf].params;
+                            if i < core::len(fps) {
+                                let t = core::Core::params()[core::at(fps, i)].ty;
+                                if t >= 0 && (core::Core::types()[t].cq || core::Core::types()[t].excl_ || core::surface_append_refs_has(t)) {
+                                    return written_right(t);
+                                }
+                            }
+                            let rs = core::spec_at(d.owner_spec).arg_rights;
+                            return if i < core::len(rs) { core::at(rs, i) } else { -1 };
+                        }
+                    }
+                }
+                return written_right(d.ty);
+            }
+            let written, init = local_reference_init(vd);
+            if written >= 0 && (core::Core::types()[written].cq || core::Core::types()[written].excl_ || core::surface_append_refs_has(written)) {
+                return written_right(written);
+            }
+            let r = source_right(init, seen);
+            if r >= 0 { return if r > rloc_append() { rloc_append() } else { r }; }
+            return if written >= 0 { 1 } else { -1 };
+        },
+        _ => {},
+    }
     return -1;
+}
+
+// A rebind preserves an explicitly declared growth right.
+fn check_reference_rebind_right(lhs: i64, rhs: i64) {
+    let vd = core::Core::nodes()[lhs].vdef;
+    let written, init = local_reference_init(vd);
+    let need = if written >= 0 { written_right(written) } else { -1 };
+    if need >= 0 { check_lend_right(rhs, need & 3); }
 }
 
 // Growing through a local declared without `append` (§9.6): reported at
@@ -77,7 +191,7 @@ fn local_right(x0: i64) -> i64 {
 fn check_local_grow_right(recv0: i64) {
     let recv = tc::lent(recv0);
     let r = local_right(recv);
-    if r < 0 || r >= rloc_append() { return; }
+    if r < 0 || (r & 2) != 0 { return; }
     var name = 0;
     var atl = core::Core::nodes()[recv].line;
     match core::Core::nodes()[recv].kind {
@@ -97,20 +211,20 @@ fn check_local_grow_right(recv0: i64) {
 // Lending arg where need is wanted (§9.6, §9.7).
 fn check_lend_right(arg0: i64, need: i64) {
     let arg = tc::lent(arg0);
-    if need < rloc_append() { return; }
+    if (need & 2) == 0 { return; }
     let r = local_right(arg);
-    if r < 0 || r >= need { return; }
-    let right = if need == 3 { "excl" } else { "append" };
+    if r < 0 || (r & need) == need { return; }
+    let right = if need == 7 { "excl" } else { "append" };
     tc::error(arg, core::intern(f"lending {core::text(tc::expr_str(arg))} needs the {right} right (§9.6)"));
 }
 
 // A reference declared with type t bound to init (§9.6).
 fn check_rebind_right(t: i64, init: i64) {
     let right = written_right(t);
-    if right == rloc_append() { check_lend_right(init, rloc_append()); }
+    if right >= 0 { check_lend_right(init, right & 3); }
     // An excl lend to a destination declared without excl, where it is
     // made (§9.6).
-    if right >= 0 && right < 3 {
+    if right >= 0 && right < 7 {
         let at = tc::excl_lend_at(init);
         if at.line > 0 {
             tc::error_line(at, core::intern(f"excl lend of {core::text(tc::expr_str(tc::lent(init)))} to a destination without excl (§9.6)"));
@@ -118,135 +232,70 @@ fn check_rebind_right(t: i64, init: i64) {
     }
 }
 
-// Each argument a call lends to a reference parameter declared `append`;
-// or one written `T&`, which specializes to the right lent it (§9.7): a
-// body growing it then needs append there.
+// Explicit parameter rights are obligations; unqualified parameters take
+// their argument's right in the specialization, capped at append.
 fn check_lend_rights(nodes: core::List, params: core::List, sf: i64) {
     let n = if core::len(nodes) < core::len(params) { core::len(nodes) } else { core::len(params) };
     for i in 0..n {
-        let need = written_right(core::at(params, i));
-        if need == rloc_append() { check_lend_right(core::at(nodes, i), need); }
-        if need == 0 && sf >= 0 && local_right(core::at(nodes, i)) == 0 {
-            let fparams = core::Core::functions()[sf].params;
-            if i < core::len(fparams) {
-                let at, name = param_growth(sf, core::Core::params()[core::at(fparams, i)].name, 0);
-                if at.line > 0 { tc::error_line(at, core::intern(f"growing {core::text(name)} needs the append right (§9.6)")); }
+        var t = core::at(params, i);
+        if sf >= 0 {
+            let ps = core::Core::functions()[sf].params;
+            if i < core::len(ps) {
+                let pt = core::Core::params()[core::at(ps, i)].ty;
+                if pt >= 0 { t = pt; }
             }
         }
+        let right = written_right(t);
+        if right >= 0 { check_lend_right(core::at(nodes, i), right & 3); }
     }
 }
 
-// Where function f's body grows its parameter pn: directly, or through a
-// function it passes it on to as one written `T&` (§9.7); line 0 for none.
-fn param_growth(f: i64, pn: i64, depth: i64) -> core::Line, i64 {
-    let body = core::Core::functions()[f].body;
-    if body < 0 || depth > 8 { return core::line_default(), 0; }
-    let at = grows_at(body, pn);
-    if at.line > 0 { return at, pn; }
-    let mark = tc::Tc::scratch().len;
-    passes_on(body, pn);
-    let np = (tc::Tc::scratch().len - mark) / 2;
-    var hit = core::line_default();
-    var hname = 0;
-    for k in 0..np {
-        if hit.line > 0 { break; }
-        let callee = tc::Tc::scratch()[mark + 2 * k];
-        let ai = tc::Tc::scratch()[mark + 2 * k + 1];
-        var g = -1;
-        var count = 0;
-        for fi in 0..core::Core::functions().len {
-            if core::Core::functions()[fi].name == callee && !core::Core::functions()[fi].is_extern { g = fi; count++; }
+fn call_arg_rights(sf: i64, params: core::List, nodes: core::List) -> core::List {
+    var rights = core::empty();
+    let ps = core::Core::functions()[sf].params;
+    for i in 0..core::len(params) {
+        let t = core::at(params, i);
+        var right = 0;
+        if written_right(t) >= 0 {
+            var written = t;
+            if i < core::len(ps) {
+                let pt = core::Core::params()[core::at(ps, i)].ty;
+                if pt >= 0 { written = pt; }
+            }
+            if core::Core::functions()[sf].is_extern || core::Core::types()[written].cq || core::Core::types()[written].excl_ || core::surface_append_refs_has(written) {
+                right = written_right(written);
+                if right < 0 { right = 0; }
+            } else {
+                let node = if i < core::len(nodes) { core::at(nodes, i) } else { -1 };
+                let r = if node >= 0 { local_right(node) } else { -1 };
+                var cap = 3;
+                match core::Core::types()[t].kind { Slice _ => { cap = 1; }, _ => {}, }
+                right = if r >= 0 { r & cap } else { cap };
+            }
         }
-        if count != 1 { continue; }
-        let gps = core::Core::functions()[g].params;
-        if ai >= core::len(gps) { continue; }
-        let p = core::Core::params()[core::at(gps, ai)];
-        if p.ty < 0 || written_right(p.ty) != 0 { continue; }
-        let a2, n2 = param_growth(g, p.name, depth + 1);
-        if a2.line > 0 { hit = a2; hname = n2; }
+        rights = core::push(rights, right);
     }
-    tc::Tc::trim_scratch(mark);
-    return hit, hname;
+    return rights;
 }
 
-// The right a call's result written `T&` grants: that of the argument
-// whose parameter its body returns (§9.7); -1 for none.
-fn result_right(x: i64) -> i64 {
-    var args = core::empty();
-    match core::Core::nodes()[x].kind {
-        Call c => { args = c.args; },
-        _ => { return -1; },
-    }
+// Results inherit the rights of all returned expressions (§9.7).
+fn result_right(x: i64, result: i64) -> i64 {
     let ci = core::Core::nodes()[x].call_info;
     if ci < 0 { return -1; }
     let spec = core::Core::callinfos()[ci].spec_;
     if spec < 0 { return -1; }
-    let sf = core::spec_at(spec).sf;
-    let func = core::Core::functions()[sf];
-    if core::len(func.rets) != 1 || written_right(core::at(func.rets, 0)) != 0 || func.body < 0 { return -1; }
-    let tail = core::tail_of(func.body);
-    if tail < 0 { return -1; }
-    var name = -1;
-    match core::Core::nodes()[tail].kind {
-        Ident q => { name = q.name; },
-        _ => { return -1; },
-    }
-    for i in 0..core::len(func.params) {
-        if core::Core::params()[core::at(func.params, i)].name == name {
-            if i < core::len(args) { return local_right(core::at(args, i)); }
+    let func = core::Core::functions()[core::spec_at(spec).sf];
+    if result < core::len(func.rets) {
+        let t = core::at(func.rets, result);
+        if func.is_extern || core::Core::types()[t].cq || core::Core::types()[t].excl_ || core::surface_append_refs_has(t) {
+            return written_right(t);
         }
     }
-    return -1;
-}
-
-// Where the body at n grows the variable named name directly (a push,
-// append, or growing resize of it): the variable as written; line 0 for
-// none.
-fn grows_at(n: i64, name: i64) -> core::Line {
-    match core::Core::nodes()[n].kind {
-        Call c => {
-            match core::Core::nodes()[c.callee].kind {
-                Dot d => {
-                    let m = d.name;
-                    if m == core::intern("push") || m == core::intern("append") || (m == core::intern("resize") && core::len(c.args) == 2) {
-                        match core::Core::nodes()[d.obj].kind {
-                            Ident q => { if q.name == name { return core::Core::nodes()[d.obj].line; } },
-                            _ => {},
-                        }
-                    }
-                },
-                _ => {},
-            }
-        },
-        FnDecl f => { return core::line_default(); },
-        _ => {},
+    // Backedges read the previous completed round. Return checking removes
+    // rights from the initial lattice top until cycle equality.
+    let rec, known = tc::record_of(spec);
+    if known && result < core::len(rec.ret_roots) {
+        return core::Core::retroots()[core::at(rec.ret_roots, result)].right;
     }
-    var found = core::line_default();
-    clone::children(n) { ch =>
-        if found.line == 0 { found = grows_at(ch, name); }
-    };
-    return found;
-}
-
-// The calls in the body at n passing the variable named name as an
-// argument: pushed on scratch as (callee name, argument index) pairs.
-fn passes_on(n: i64, name: i64) {
-    match core::Core::nodes()[n].kind {
-        Call c => {
-            match core::Core::nodes()[c.callee].kind {
-                Ident f => {
-                    for i in 0..core::len(c.args) {
-                        match core::Core::nodes()[core::at(c.args, i)].kind {
-                            Ident q => { if q.name == name { tc::Tc::scratch().push(f.name); tc::Tc::scratch().push(i); } },
-                            _ => {},
-                        }
-                    }
-                },
-                _ => {},
-            }
-        },
-        FnDecl f => { return; },
-        _ => {},
-    }
-    clone::children(n) { ch => passes_on(ch, name); };
+    return 3;
 }

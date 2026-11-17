@@ -304,6 +304,7 @@ pub struct FnSpec {
     pub lex_parent: Option<FnSpecId>,
     pub is_fun_val: bool,
     pub arg_types: Vec<TypeId>,
+    pub arg_rights: Vec<u8>,
     pub roots: Vec<RootArg>,
     pub views: Vec<RootArg>,
     pub narrowed_env: Vec<VarDefId>,

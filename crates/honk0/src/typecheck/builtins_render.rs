@@ -534,14 +534,9 @@ impl<'a> TypeCheck<'a> {
                 let ts = self.type_str(t);
                 self.error(if arg != 0 { arg } else { self.cur.renderarg.unwrap_or(c) }, format!("copying a value of type {ts}, which contains self-relative references, into the format overload taking it by value is not supported; take it by reference"));
             }
-            let sp = self.get_or_create_spec(&mi, &mut argvals, c);
-            self.apply_callee_shrinks(
-                c,
-                sp,
-                &argvals,
-                "format",
-                &[None, if arg != 0 { Some(arg) } else { None }],
-            );
+            let nodes = [None, if arg != 0 { Some(arg) } else { None }];
+            let sp = self.get_or_create_spec(&mi, &mut argvals, c, &nodes);
+            self.apply_callee_shrinks(c, sp, &argvals, "format", &nodes);
             self.apply_callee_rebinds(sp);
             self.apply_callee_grows(c, sp, &argvals, "format");
             let sf_id = self.ast.fnspecs[sp].sf;

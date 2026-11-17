@@ -343,6 +343,9 @@ impl<'a> TypeCheck<'a> {
             self.constslot = saved_constslot;
         }
         self.ast.nodes[rhs].expr_type = v.ty;
+        if !v.isnull {
+            self.check_reference_rebind_right(lhs, rhs);
+        }
 
         if let Some(vd) = lv.var {
             self.no_let_reassign(a, vd, "rebind", "bound");

@@ -96,6 +96,9 @@ impl<'a> TypeCheck<'a> {
         };
         for (i, val) in vals.iter().enumerate() {
             let rt = self.ast.fnspecs[tspec].rets[i];
+            let right_node = ret_nodes.get(i).copied().or_else(|| (i == 0).then_some(at));
+            let right = right_node.and_then(|n| self.local_right(n)).unwrap_or(3) & 3;
+            self.ast.fnspecs[tspec].record.ret_roots[i].right &= right;
             if let Some(p) = ret_nodes
                 .get(i)
                 .and_then(|&n| self.returned_param(tspec, n))
