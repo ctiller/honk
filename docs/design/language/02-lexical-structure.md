@@ -6,7 +6,7 @@ The syntax follows C and Rust: `{}` blocks, `//` and `/* */` comments (block com
 
 A `.honk` file may open with a `---` line, a sequence of `key: value` entries (optional trailing commas or newlines) using Honk literals (strings `"..."`, raw multiline strings `"""..."""`, integers, booleans, arrays `[...]`, and records `{ key: value, ... }`), and a closing `---` line before declarations.
 
-Frontmatter is parsed by the standard lexer and literal parser and carries module build metadata, specification links (`spec`), and test oracles (`expect`, `stdout`, `stderr`, `exit`, `line`, `column`, `message`, `warnings`).
+Frontmatter is parsed by the standard lexer and literal parser and carries module build metadata, specification links (`spec`), and test oracles (`expect`, `stdout`, `stderr`, `exit`, `line`, `column`, `message`, `warnings`); tools and test runners ignore keys they do not recognize.
 
 ## 2.2 Literals
 

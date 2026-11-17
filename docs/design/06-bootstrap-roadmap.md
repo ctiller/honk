@@ -53,8 +53,8 @@ constrain each pass as it is written (proofs §4.4):
    alone verifies well-typedness.
 2. **Front end, then evidence.** The front end comes first, then the evidence
    machinery, then `ExecFn`, lowering, and code generation, written against
-   demands that already have evidence. Until `honkc` generates code, `honk0`
-   builds and runs it (§6.3 stage 1).
+   demands that already have evidence. In stage 1 (§6.3), `honk0` builds
+   `honkc0` from `honkc/`.
 3. **Fuzzing before proof.** The first evidence tier is `fuzz` (proofs §4.4):
    `honkc generate-fuzzers <files>` writes one ordinary admit-mode Honk
    program containing a fuzzer per obligation discharged by `fuzz()` or

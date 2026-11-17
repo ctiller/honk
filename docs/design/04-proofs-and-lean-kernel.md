@@ -100,11 +100,10 @@ code emission):
   * `proven`: requires every obligation to have tier `proven` (forbidding
     `fuzz`, `runtime_check()`, and `sorry`), written on a declaration or at
     file top (`verified(proven);`).
-  * `checkfree`: requires every obligation in the function and its callees (a
-    function, capability member, or block literal judged on its own body;
-    builtins and `extern fn`s are checkfree) to have tier `>= fuzz` (`fuzz` or
-    `proven`, forbidding `checked` / `runtime_check()`, `sorry`, and lower
-    tiers), so no runtime `Check` is emitted.
   * `abortfree`: no run in `honki` ends in an unhandled `Check` or `Abort`
-    (targets §5.2).
+    (targets §5.2): every obligation in the function and its callees (a
+    function, capability member, or block literal judged on its own body;
+    builtins and `extern fn`s are `abortfree`) has tier `>= fuzz` (`fuzz` or
+    `proven`, forbidding `checked` / `runtime_check()` and `sorry`), so no
+    runtime `Check` is emitted, and no unhandled `Abort` escapes.
   * `total`: empty row, `abortfree`, and termination (targets §5.2).

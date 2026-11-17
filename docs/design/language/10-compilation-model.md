@@ -108,29 +108,30 @@ constant indices and capacities within fixed or limited extents; index types
 within their array (§3.11); indices bounded by a `b.len >= a.len` assertion;
 `for` sequence indices; indices guarded by an enclosing `0 <= i < a.len`
 (`a[i]` as a receiver too, as in `a[i][j]`) while `a` and `i` are unchanged;
-and checks repeated along one path. A `verified(checkfree)` function (proofs
+and checks repeated along one path. A `verified(abortfree)` function (proofs
 §4.1, §4.4) requires every obligation in the function and its callees (block
 literals judged on their own body) to have tier `>= fuzz` (`fuzz` or `proven`,
-forbidding `checked` and `sorry`), judged before optimization on these
-discharges, the facts below, and proofs.
+forbidding `checked` and `sorry`) and no unhandled `Abort`, judged before
+optimization on these discharges, the facts below, and proofs.
 
 The analysis leverages:
 * **Index types**: values of `I in a` are statically bounded by `a.len`
   because `a` never shrinks (§3.11). An index of `a` used on `b` requires only
   proving `a.len <= b.len`.
-* **Type disjointness**: array mutations through references affect only
-  arrays of the matching type.
-* **Monotonicity**: grow-only arrays (`[>..]`) shrink only via explicit `pop`,
-  `pop_n`, `resize`, `clear`, or whole assignment (§5.1); intervening `push`
-  operations preserve prior lower bounds.
+* **Type disjointness**: array mutations through references affect only arrays
+  of the matching type.
+* **Monotonicity**: grow-only arrays (`[>..]`) shrink only via `pop`, `pop_n`,
+  `resize`, `clear`, or whole assignment (§5.1); intervening `push` calls
+  preserve lower bounds.
 * **Static roots**: references carry static roots per specialization (§9.2);
   callees without paths to a container cannot modify its length.
 * **Static extents**: `T[k]` lengths and `[..k]` capacities are compile-time
   constants.
-* **Total operations**: non-negative modulo (`%`) and completed `pop`/`pop_n`
-  operations introduce known non-negative and upper-bound relations.
+* **Total operations**: modulo (`%`) on a non-negative dividend (`rem_euclid`
+  on any dividend) and completed `pop`/`pop_n` introduce non-negative and
+  upper-bound relations.
 
 Whole-program compilation propagates facts across calls: call sites pass the
-meet of proved arguments to non-inlined callees. Callee effects are summarized
-via call-graph fixpoint analysis, ensuring calls invalidate only relations
-pertaining to reachable, mutable containers.
+meet of proved arguments to non-inlined callees, and call-graph fixpoint
+analysis ensures calls invalidate only relations on reachable, mutable
+containers.
