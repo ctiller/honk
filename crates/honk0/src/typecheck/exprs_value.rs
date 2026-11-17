@@ -334,6 +334,9 @@ impl<'a> TypeCheck<'a> {
         if refcopy && self.argpath == Some(*n) {
             copied.refcopies.push(*n);
         }
+        if !callsite {
+            self.check_pool_store(v.ty, *n);
+        }
         v.storagebranches = copied.storagebranches;
         v.implicitcopy = copied.implicitcopy;
         v.refcopies = copied.refcopies;

@@ -1,5 +1,5 @@
 //! Types under instance names, specialized declarations, and the hoisted
-//! storage and handler of an installed instance.
+//! pool identities and handler of an installation.
 
 use std::collections::HashMap;
 
@@ -432,28 +432,10 @@ impl Ctx<'_> {
             .ast
             .find_ns(cns)
             .and_then(|t| t.effect_map.get(cleaf).copied());
-        // Pools: a member whose body is a path from a var parameter.
-        // A var parameter is hoisted when its argument can start a global
-        // (a constant) or be appended to one (an array); any other stays
-        // the region's local, as an ordinary handler's does.
-        let hoisted: Vec<Param> = hd
+        // Keep handler parameters in the region. Only a pool's identity is
+        // global: its slot points at this invocation's local storage.
+        let pooled: Vec<Param> = hd
             .params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let mut p = p.clone();
-                p.is_var &= args
-                    .get(i)
-                    .is_some_and(|&a| is_static(self.ast, a) || is_array(self.ast, p.ty));
-                p
-            })
-            .collect();
-        // A grow-only array the handler borrows is a pool too when a member
-        // returns it (effects §3.7): it gets a global as well, which stands
-        // for the lent array (codegen keeps it as a reference the region
-        // binds), so index types and specializations name it as they name
-        // an owned pool. The handler's members keep the reference.
-        let pooled: Vec<Param> = hoisted
             .iter()
             .map(|p| {
                 let mut p = p.clone();
@@ -461,95 +443,114 @@ impl Ctx<'_> {
                 p
             })
             .collect();
+        let mut bindings = Vec::new();
         let mut pools = HashMap::new();
         for m in &hd.members {
-            if let Some(p) = member_path(self.ast, m, &pooled, k) {
-                pools.insert(m.name.clone(), p);
-            }
+            let Some(path) = member_path(self.ast, m, &pooled, k) else {
+                continue;
+            };
+            let Some(t) = cap_id
+                .and_then(|c| {
+                    self.ast.effects[c]
+                        .members
+                        .iter()
+                        .find(|cm| cm.name == m.name)
+                        .and_then(|cm| cm.rets.first())
+                        .copied()
+                })
+                .and_then(|t| grow_ref(self.ast, Some(t)))
+            else {
+                continue;
+            };
+            let global = storage(k, &m.name);
+            pools.insert(m.name.clone(), global.clone());
+            bindings.push((m.name.clone(), path, global, t));
         }
-        let borrowed: Vec<bool> = hoisted
-            .iter()
-            .zip(&pooled)
-            .map(|(p, q)| {
-                let s = storage(k, &p.name);
-                !p.is_var && q.is_var && pools.values().any(|v| v.split('.').next() == Some(&s))
-            })
-            .collect();
-        let cap_leaf = split_name(&cap_q, "").0.to_string();
-        self.ast.surface.inst_caps.insert(g.clone(), cap_leaf);
+        self.ast
+            .surface
+            .inst_caps
+            .insert(g.clone(), cleaf.to_string());
         self.insts.push(Inst {
             name: g.clone(),
             cap: cap_q.clone(),
             orig: cap_q.clone(),
-            pools: pools.clone(),
+            pools,
         });
-        for (m, p) in &pools {
-            self.show(p.clone(), format!("{g}.{m}"));
-        }
-        let mut arg_env = outer.clone();
-        arg_env.insert(g.clone(), k);
         for &a in &args {
-            self.walk(a, &arg_env);
+            self.walk(a, outer);
         }
-        let env: Env = HashMap::from([("Self".to_string(), k)]);
+        let env: Env = HashMap::from([("Self".to_string(), k), (cap_q.clone(), k)]);
         if let Some(c) = cap_id {
             self.insts[k].cap = self.own_cap(c, k, &env);
         }
-        let mut rest = Vec::new();
+        let renames: HashMap<String, String> = hd
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), storage(k, &format!("arg_{}", p.name))))
+            .collect();
         let mut entry = Vec::new();
-        let mut kept = Vec::new();
-        let mut renames = HashMap::new();
-        for (i, p) in hoisted.iter().enumerate() {
-            let arg = args.get(i).copied();
-            if borrowed[i] {
-                let gname = storage(k, &p.name);
-                let local = format!("{gname}__b");
-                self.show(gname.clone(), format!("{g}.{}", p.name));
-                self.show(local.clone(), p.name.clone());
-                let mut kp = hd.params[i].clone();
-                kp.name = local.clone();
-                kept.push(kp);
-                rest.extend(arg);
-                renames.insert(p.name.clone(), local.clone());
-                self.ast.surface.borrowed_pools.insert(local, gname.clone());
-                let ty = grow_ref(self.ast, p.ty).map(|t| self.subst(t, &env));
-                let init = empty_like(self.ast, arg.unwrap_or(0));
-                self.hoist(gname, ty, init);
-                continue;
+        for (member, path, global, t) in bindings {
+            let t = self.subst(t, &env);
+            let init = empty_like(self.ast, hd.members[0].body);
+            self.hoist(global.clone(), Some(t), init);
+            self.show(global.clone(), format!("{g}.{member}"));
+            let local = format!("{global}__b");
+            self.show(local.clone(), format!("{g}.{member}"));
+            self.ast
+                .surface
+                .pool_capabilities
+                .insert(global.clone(), cap_q.clone());
+            self.ast
+                .surface
+                .borrowed_pools
+                .insert(local.clone(), global);
+            let line = self.ast.nodes[init].line;
+            let path = path.replacen(&format!("__i{k}_"), &format!("__i{k}_arg_"), 1);
+            let mut parts = path.split('.');
+            let mut value = self.ast.new_node(
+                NodeKind::Ident {
+                    name: parts.next().unwrap().to_string(),
+                    ns: String::new(),
+                },
+                line,
+            );
+            for part in parts {
+                value = self.ast.new_node(
+                    NodeKind::Dot {
+                        obj: value,
+                        name: part.to_string(),
+                        ns: String::new(),
+                        incomplete: false,
+                    },
+                    line,
+                );
             }
-            if !p.is_var {
-                kept.push(hd.params[i].clone());
-                rest.extend(arg);
-                continue;
-            }
-            let gname = storage(k, &p.name);
-            self.show(gname.clone(), format!("{g}.{}", p.name));
-            let ty = p.ty.map(|t| self.subst(t, &env));
-            if let (Some(a), Some(t)) = (arg, ty) {
-                adopt_type(self.ast, a, t);
-            }
-            let (init, start) = match arg {
-                Some(a) if is_static(self.ast, a) => (a, None),
-                Some(a) => (empty_like(self.ast, a), Some(a)),
-                None => (empty_like(self.ast, 0), None),
-            };
-            self.hoist(gname.clone(), ty, init);
-            if let Some(a) = start {
-                entry.push(append_to(self.ast, &gname, a));
-            }
+            let decl = self.ast.new_node(
+                NodeKind::VarDecl {
+                    is_var: false,
+                    is_const: false,
+                    is_global: false,
+                    is_pub: false,
+                    by_ref: false,
+                    results: false,
+                    names: vec![local],
+                    ns: String::new(),
+                    ty: None,
+                    inits: vec![value],
+                    doc: String::new(),
+                },
+                line,
+            );
+            entry.push(decl);
         }
-        // The handler, reading the globals.
         let mut h2 = hd.clone();
         h2.name = format!("{}__i{k}", hd.name);
         h2.qname = Ast::qualified_name(&hd.ns, &h2.name);
         h2.effect_name = self.insts[k].cap.clone();
-        h2.params = self.params(kept, &env);
-        renames.extend(
-            hoisted
-                .iter()
-                .filter(|p| p.is_var)
-                .map(|p| (p.name.clone(), storage(k, &p.name))),
-        );
+        h2.params = self.params(hd.params.clone(), &env);
+        for p in &mut h2.params {
+            p.name = renames[&p.name].clone();
+        }
         for m in &mut h2.members {
             let b = clone_tree(self.ast, m.body);
             rename_idents(self.ast, b, &renames);
@@ -566,10 +567,10 @@ impl Ctx<'_> {
         for b in bodies {
             self.walk(b, &env);
         }
-        (hq, rest, entry)
+        (hq, args, entry)
     }
 
-    /// A global `var gname: ty = init` holding an instance's storage.
+    /// A typed global identity emitted as a region-bound reference slot.
     fn hoist(&mut self, gname: String, ty: Option<TypeId>, init: NodeId) {
         let line = self.ast.nodes[init].line;
         let decl = self.ast.new_node(
@@ -606,7 +607,16 @@ impl Ctx<'_> {
     /// One whose members name `Self` is specialized to K; any other is
     /// a copy `C__iK` whose handler handles `C` too.
     pub fn own_cap(&mut self, c: EffectId, k: usize, env: &Env) -> String {
-        let named_self = self.mentions_self(c);
+        let named_self = self.mentions_self(c)
+            || self.ast.effects[c].members.iter().any(|m| {
+                m.rets
+                    .iter()
+                    .chain(m.params.iter().filter_map(|p| p.ty.as_ref()))
+                    .any(|&t| {
+                        names(self.ast, t, &self.ast.effects[c].qname)
+                            || super::ambient::type_depends_on(self.ast, t, c)
+                    })
+            });
         let c2 = self.spec_cap(c, k, env, named_self);
         if !named_self {
             let orig = self.ast.effects[c].qname.clone();

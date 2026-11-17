@@ -653,6 +653,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn check_block_val(&mut self, b: NodeId, expected: Option<TypeId>, wantvalue: bool) -> Val {
+        self.check_pool_installation(b);
         let expansion_boundary = self.ast.nodes[b].expansion_boundary;
         let onpath = self.argpath == Some(b);
         let onjoin = self.joinpath == Some(b);
@@ -709,6 +710,7 @@ impl<'a> TypeCheck<'a> {
         if !self.reachable {
             v.ty = None;
         }
+        self.check_pool_destination(v.ty, self.cur_depth() - 1, b);
         self.blockpos.pop();
         self.pop_scope();
         if let Some(t_node) = final_tail {

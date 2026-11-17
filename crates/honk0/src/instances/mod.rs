@@ -1,27 +1,12 @@
-//! Capability instances and pools (effects §3.7), as honk0 maps them onto
-//! its older global-pool core before effects are lowered.
+//! Capability installations and pool identities (effects §3.7).
 //!
-//! Each `with g = H(args) { ... }` is instance K: every `var` parameter `p`
-//! of `H` becomes a global `__iK_p` (so `g.nodes` names a global's
-//! component path, as index and pool types need), `H` becomes `H__iK`
-//! reading those globals, and the capability becomes `C__iK`, so that
-//! `g::m(...)` reaches K's handler past any inner handler of `C`: one
-//! whose members name `Self` is specialized to K, any other is a copy
-//! whose handler also handles bare `C` (`surface.cap_alias`). A
-//! function, struct, enum, or alias generic over an
-//! instance (`G: C`) is specialized per instance it is used with
-//! (`f<g>` calls `f__iK`), with `G.m` naming instance K's pool and `G::m`
-//! calling `C__iK::m`. The originals are dropped.
-//!
-//! A borrowed grow-only array a member returns is a pool as well: it gets a
-//! global `__iK_p` for types to name, which codegen keeps as a reference
-//! the region binds to the lent array, while `H__iK`'s members use the
-//! region's reference (`__iK_p__b`) as they used the parameter.
-//!
-//! This is not re-entrant: an instance's storage is one global, so a `with`
-//! that recursion reaches again shares it. (A borrowed pool's reference is
-//! put back as it was when its region ends.)
+//! Each named handler installation keeps its parameters in the `with`
+//! region. A pool member has a global identity for index and relative
+//! types, backed by a reference slot which the region binds and restores
+//! on every exit. Capability-generic declarations specialize per
+//! installation; their original templates are removed before typechecking.
 
+mod ambient;
 mod spec;
 mod util;
 mod walk;
@@ -96,6 +81,10 @@ fn instance_param(ast: &Ast, generics: &[GenericParam]) -> Option<(usize, String
 }
 
 pub fn lower_instances(ast: &mut Ast) {
+    ambient::explicit_dependencies(ast);
+    if !ast.diagnostics.is_empty() {
+        return;
+    }
     let mut cx = Ctx {
         ast,
         insts: Vec::new(),
@@ -116,6 +105,7 @@ pub fn lower_instances(ast: &mut Ast) {
     if cx.ast.surface.with_instances.is_empty()
         && cx.generic_types.is_empty()
         && cx.generic_fns.is_empty()
+        && !(0..cx.ast.nodes.len()).any(|n| cx.ambient_pool(n).is_some())
     {
         return;
     }

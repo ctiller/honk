@@ -1,5 +1,4 @@
-//! The rewrite of code under instance names: types, calls `f<g>` and
-//! `g::m(...)`, and each `with g = H(...)` installing an instance.
+//! Types and calls specialized under each ambient handler installation.
 
 use super::{Ctx, Decl, Env};
 use crate::ast::*;
@@ -33,6 +32,9 @@ impl Ctx<'_> {
     pub fn walk(&mut self, n: NodeId, env: &Env) {
         if let Some(g) = self.ast.surface.with_instances.get(&n).cloned() {
             return self.install(n, g, env);
+        }
+        if let Some(cap) = self.ambient_pool(n) {
+            return self.install(n, cap, env);
         }
         let kind = self.ast.nodes[n].kind.clone();
         match kind {
@@ -88,6 +90,31 @@ impl Ctx<'_> {
         for c in kids {
             self.walk(c, env);
         }
+    }
+
+    pub fn ambient_pool(&self, n: NodeId) -> Option<String> {
+        let NodeKind::WithExpr {
+            handler_name,
+            is_inline: false,
+            ..
+        } = &self.ast.nodes[n].kind
+        else {
+            return None;
+        };
+        let h = crate::lower_effects::named_handler(self.ast, handler_name)?;
+        let hd = &self.ast.handlers[h];
+        let cap = crate::lower_effects::effect_qname(self.ast, &hd.effect_name, &hd.ns);
+        let (leaf, ns, _) = split_name(&cap, "");
+        let c = *self.ast.find_ns(ns)?.effect_map.get(leaf)?;
+        self.ast.effects[c]
+            .members
+            .iter()
+            .any(|m| {
+                m.rets
+                    .iter()
+                    .any(|&t| super::util::grow_ref(self.ast, Some(t)).is_some())
+            })
+            .then_some(cap)
     }
 
     pub fn params(&mut self, mut ps: Vec<Param>, env: &Env) -> Vec<Param> {

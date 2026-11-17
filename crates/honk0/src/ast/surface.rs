@@ -57,6 +57,8 @@ pub struct Surface {
     /// codegen keeps as a reference the region binds (`__i0_nodes__b` binds
     /// `__i0_nodes`).
     pub borrowed_pools: HashMap<String, String>,
+    /// The ambient capability each region-bound pool slot belongs to.
+    pub pool_capabilities: HashMap<String, String>,
     /// Defaults written out at a call (their copy), and that call.
     pub spelled_defaults: Vec<(NodeId, NodeId)>,
     /// For a rendering call (`print`, `str`, `format`) inside a `with`:

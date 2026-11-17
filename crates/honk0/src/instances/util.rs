@@ -80,17 +80,6 @@ pub(super) fn member_path(
         .then(|| format!("{}{rest}", storage(k, &root)))
 }
 
-pub(super) fn is_static(ast: &Ast, n: NodeId) -> bool {
-    match &ast.nodes[n].kind {
-        NodeKind::Ident { .. } | NodeKind::Call { .. } => false,
-        _ => {
-            let mut ok = true;
-            children(ast, n, |c| ok &= is_static(ast, c));
-            ok
-        }
-    }
-}
-
 /// `[]`, the empty start of hoisted storage an argument is appended to.
 pub(super) fn empty_like(ast: &mut Ast, at: NodeId) -> NodeId {
     let line = ast.nodes.get(at).map_or(Default::default(), |n| n.line);
@@ -100,36 +89,6 @@ pub(super) fn empty_like(ast: &mut Ast, at: NodeId) -> NodeId {
             fill_val: None,
             fill_count: None,
             cap_expr: None,
-        },
-        line,
-    )
-}
-
-/// `g.append(a)`.
-pub(super) fn append_to(ast: &mut Ast, g: &str, a: NodeId) -> NodeId {
-    let line = ast.nodes[a].line;
-    let obj = ast.new_node(
-        NodeKind::Ident {
-            name: g.to_string(),
-            ns: String::new(),
-        },
-        line,
-    );
-    let callee = ast.new_node(
-        NodeKind::Dot {
-            obj,
-            name: "append".into(),
-            ns: String::new(),
-            incomplete: false,
-        },
-        line,
-    );
-    ast.new_node(
-        NodeKind::Call {
-            callee,
-            tyargs: Vec::new(),
-            args: vec![a],
-            trailing: None,
         },
         line,
     )
@@ -151,29 +110,6 @@ pub(super) fn rename_idents(ast: &mut Ast, n: NodeId, renames: &HashMap<String, 
     }
 }
 
-/// `State {}` given for a parameter of type `State<T>` is a `State<T>`
-/// literal: a global's initializer has no expected type to infer it from.
-pub(super) fn adopt_type(ast: &mut Ast, a: NodeId, t: TypeId) {
-    let NodeKind::StructLit { ty, .. } = &ast.nodes[a].kind else {
-        return;
-    };
-    // (Both are resolved to structs by now.)
-    let same = match (&ast.types[*ty].kind, &ast.types[t].kind) {
-        (
-            TypeKind::Struct {
-                st: s1, args: a1, ..
-            },
-            TypeKind::Struct {
-                st: s2, args: a2, ..
-            },
-        ) => s1 == s2 && a1.is_empty() && !a2.is_empty(),
-        _ => false,
-    };
-    if same && let NodeKind::StructLit { ty, .. } = &mut ast.nodes[a].kind {
-        *ty = t;
-    }
-}
-
 /// The grow-only array a reference type `T[>..]&` refers to.
 pub(super) fn grow_ref(ast: &Ast, t: Option<TypeId>) -> Option<TypeId> {
     let TypeKind::Ref { sub, .. } = ast.types[t?].kind else {
@@ -187,10 +123,6 @@ pub(super) fn grow_ref(ast: &Ast, t: Option<TypeId>) -> Option<TypeId> {
         }
     )
     .then_some(sub)
-}
-
-pub(super) fn is_array(ast: &Ast, t: Option<TypeId>) -> bool {
-    t.is_some_and(|t| matches!(ast.types[t].kind, TypeKind::Array { .. }))
 }
 
 /// Where type `t` names instance `g` (`u32 in g.nodes`, `T&<u32 in g.p>`,
