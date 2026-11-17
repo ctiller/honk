@@ -491,7 +491,7 @@ impl<'a> TypeCheck<'a> {
                         format!("{kind} {}", self.ast.functions[w].name)
                     })
                     .unwrap_or_else(|| "a global initializer".to_string());
-                self.error(c, format!("verified(checkfree) fn {t_qname} calls a block written in {writer_desc}, which is not checkfree: the bounds checks left in it would run inside {t_qname} (§4.1)"));
+                self.error(c, format!("verified(abortfree) fn {t_qname} calls a block written in {writer_desc}, which is not abortfree: the bounds checks left in it would run inside {t_qname} (§4.1)"));
             }
         }
         let mut f = Frame::new();

@@ -138,7 +138,7 @@ pub struct EffectMember {
     pub excl: Option<Vec<String>>,
     /// The default body (effects §3.6).
     pub default: Option<NodeId>,
-    /// Declared `verified(checkfree)`: every handler's body for it is
+    /// Declared `verified(abortfree)`: every handler's body for it is
     /// checkfree, and a call of it is a checkfree callee (proofs §4.1).
     pub checkfree: bool,
 }

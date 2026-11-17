@@ -41,9 +41,9 @@ fn names(ast: &Ast, id: NodeId, what: &[&str]) -> bool {
 }
 
 /// The `verified(...)` property among `props` that forbids `runtime_check()`:
-/// `proven` or `checkfree` (proofs §4.1, §4.4).
+/// `proven` or `abortfree` (proofs §4.1, §4.4).
 pub(crate) fn forbidding(props: &[String]) -> Option<&'static str> {
-    ["proven", "checkfree"]
+    ["proven", "abortfree"]
         .into_iter()
         .find(|p| props.iter().any(|q| q == p))
 }
@@ -491,12 +491,12 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         let forbid = forbidding(&sf.verified_props);
         // The trailing `by` block is the `ensures`' evidence (proofs §4.1);
         // `forbidden_evidence` reports it under `verified(proven)`.
-        if forbid == Some("checkfree")
+        if forbid == Some("abortfree")
             && let Some(at) = runtime_check_in(ast, sf.by_block)
         {
             checks
                 .errors
-                .push((at, "verified(checkfree) forbids runtime_check".to_owned()));
+                .push((at, "verified(abortfree) forbids runtime_check".to_owned()));
         }
         checks.walk(ast, body, &ns, forbid);
         loops::lower(&mut checks, ast, body, &ns);

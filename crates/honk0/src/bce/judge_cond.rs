@@ -243,7 +243,7 @@ impl<'a> Bce<'a> {
         let msg = match (self.ast.surface.checkfree_bodies.get(qname), what) {
             (Some(body), Some(what)) => format!("{body} keeps a bounds check: {what}: {why}"),
             (Some(body), None) => format!("{body} keeps a bounds check: {why}"),
-            (None, _) => format!("verified(checkfree) fn {qname} keeps a bounds check: {why}"),
+            (None, _) => format!("verified(abortfree) fn {qname} keeps a bounds check: {why}"),
         };
         for f in &self.checkfree_fails {
             if f.line.file_idx == l.file_idx && f.line.line == l.line && f.why == msg {

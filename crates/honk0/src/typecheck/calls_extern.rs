@@ -110,7 +110,7 @@ impl<'a> TypeCheck<'a> {
         self.error(
             at,
             format!(
-                "verified(checkfree) fn {} calls {}, which is not checkfree: the bounds checks left in it would run inside {} (§4.1)",
+                "verified(abortfree) fn {} calls {}, which is not abortfree: the bounds checks left in it would run inside {} (§4.1)",
                 t_qname, callee_qname, t_qname
             ),
         );

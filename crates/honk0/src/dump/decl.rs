@@ -153,7 +153,7 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
             }
             let outer_cf = sf.outer.is_some_and(|out| ast.functions[out].checkfree);
             if sf.checkfree && !(sf.is_nested && outer_cf) {
-                s.push_str("verified(checkfree) ");
+                s.push_str("verified(abortfree) ");
             }
             let program = ast.surface.programs.get(fn_id);
             s.push_str(if program.is_some() { "program " } else { "fn " });

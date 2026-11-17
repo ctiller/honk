@@ -138,14 +138,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut members = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
             let mline = self.loc();
-            // `verified(checkfree) fn m(...)` (effects §3.1, proofs §4.1).
+            // `verified(abortfree) fn m(...)` (effects §3.1, proofs §4.1).
             let mut checkfree = false;
             if self.is_contextual("verified") {
                 self.advance();
                 if self.lex.token == TType::LParen {
                     self.advance();
                     while self.lex.token != TType::RParen && self.lex.token != TType::Eof {
-                        checkfree |= self.expect_ident() == "checkfree";
+                        checkfree |= self.expect_ident() == "abortfree";
                         if self.lex.token != TType::Comma {
                             break;
                         }
