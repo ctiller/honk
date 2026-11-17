@@ -47,10 +47,10 @@ checking that every `spec` entry resolves to a heading in `docs/design/`. Each
 run gives its programs a fresh, empty working directory of its own, so
 concurrent runs share no scratch files, and an empty standard input. The contract is compilation acceptance
 or rejection and native exit status, stdout, stderr, and declared file effects.
-Standard output is compared with `stdout` (exact text, or template/regex patterns
-such as `{case}`, `{tool}`, or `/regex/`), trailing
-newlines included: a raw string's final newline is an empty last content line
-(language §2.2).
+Standard output is compared with `stdout` (after normalizing `\r\n` to `\n`,
+exact text or template/regex patterns such as `{case}`, `{tool}`, or `/regex/`),
+trailing newlines included: a raw string's final newline is an empty last
+content line (language §2.2).
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
 

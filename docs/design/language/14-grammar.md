@@ -62,7 +62,7 @@ globaldecl := ("let" | "atomic") declname (":" type)? "=" expr ";"
 type := lifetime? right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr
 lifetime := "'" ident     (§9.7: parameter lifetime label, e.g. 'a, 'b)
-right := "const" | "append" | "excl"     ("append" and "excl" qualify the first "&" postfix; T? counts as T&?)
+right := "const" "append"? | "append" | "excl"     ("const append", "append", and "excl" qualify the first "&" postfix; T? counts as T&?)
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
   | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "int" | "nat" | "real"
