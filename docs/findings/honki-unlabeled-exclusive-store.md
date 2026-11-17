@@ -5,7 +5,7 @@ bound before a lower-right borrow derived from an `excl` parameter can be
 stored into another parameter. `honki` accepts this program (exit 0):
 
 ```honk
-struct V { a: u8[:] = "" }
+struct V { a: const u8[:] = "" }
 fn fill<F>(buf: excl F&, out: V&) {
     out.a = buf[..];
 }
