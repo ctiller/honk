@@ -43,13 +43,14 @@ impl<'a> TypeCheck<'a> {
             if argvals[i].none() {
                 continue;
             }
-            if let Some(cp) = self.ast.vardefs[pr].class_pool
-                && (!argvals[i].exact()
-                    || self.pool_of(argvals[i].root(&self.ast.vardefs)) != Some(cp))
-            {
-                let p_name = &self.ast.vardefs[p].name;
-                let cp_name = &self.ast.vardefs[cp].name;
-                self.error(callnode, format!("recursive call passes {p_name} rooted outside {cp_name}, which the cycle's entry call rooted there (§3.9)"));
+            let pools = self.ast.vardefs[pr].class_pools.clone();
+            let actual = self.pools_of(argvals[i].root(&self.ast.vardefs));
+            for cp in pools {
+                if !argvals[i].exact() || !actual.contains(&cp) {
+                    let p_name = &self.ast.vardefs[p].name;
+                    let cp_name = &self.ast.vardefs[cp].name;
+                    self.error(callnode, format!("recursive call passes {p_name} rooted outside {cp_name}, which the cycle's entry call rooted there (§3.9)"));
+                }
             }
             if !self.ast.vardefs[pr].pool_class {
                 continue;

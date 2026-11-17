@@ -285,7 +285,7 @@ impl<'a> TypeCheck<'a> {
                 ra.cls = cls;
                 ra.concrete = true;
                 ra.writable = true;
-                ra.pool = Some(pool);
+                ra.pools = vec![pool];
                 let mut elems = Vec::new();
                 let mut open = Vec::new();
                 self.array_elems_reached(t, &mut elems, &mut open);

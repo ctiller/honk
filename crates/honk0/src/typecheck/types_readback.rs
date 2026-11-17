@@ -473,8 +473,7 @@ impl<'a> TypeCheck<'a> {
         }
         let recvroot = rv.root(&self.ast.vardefs);
         let aroot = av.root(&self.ast.vardefs);
-        let recvpool = self.pool_of(recvroot);
-        if aroot != recvroot && !(recvpool.is_some() && self.pool_of(aroot) == recvpool) {
+        if aroot != recvroot && !self.same_pool_root(aroot, recvroot) {
             return false;
         }
         let Some(r) = recvroot else { return false };

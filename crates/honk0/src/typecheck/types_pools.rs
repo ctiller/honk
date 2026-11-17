@@ -340,43 +340,57 @@ impl<'a> TypeCheck<'a> {
         else {
             return false;
         };
-        self.ast.vardefs.iter().any(|v| {
+        self.vars.iter().any(|&vd| {
+            let v = &self.ast.vardefs[vd];
             v.name == *local
                 && v.ref_prov.roots.exact()
                 && v.ref_prov.roots.root(&self.ast.vardefs) == Some(root)
         })
     }
 
-    pub fn pool_of(&mut self, r: Option<VarDefId>) -> Option<VarDefId> {
-        let r = r?;
-        if self.ast.vardefs[r].is_global {
-            if self.poolglobals.contains(&r) || self.poolowners.contains(&r) {
-                return Some(r);
-            } else {
-                return None;
-            }
-        }
-        if let Some(cp) = self.ast.vardefs[r].class_pool {
-            return Some(cp);
-        }
-        if let Some(co) = self.ast.vardefs[r].component_owner
-            && let Some(owner) = self.pool_of(Some(co))
+    /// Pool names proved to denote this exact physical root. Sorting makes
+    /// the facts a stable specialization key; alternatives never add facts.
+    pub fn pools_of(&mut self, r: Option<VarDefId>) -> Vec<VarDefId> {
+        let Some(r) = r else { return Vec::new() };
+        let mut pools = self.ast.vardefs[r].class_pools.clone();
+        if self.ast.vardefs[r].is_global
+            && (self.poolglobals.contains(&r) || self.poolowners.contains(&r))
         {
-            let o_ty = self.ast.vardefs[owner].ty;
-            let c_base = self.ast.vardefs[r].component_base;
-            if let (Some(ot), Some(cb)) = (o_ty, c_base)
-                && self.type_eq(ot, cb)
-            {
-                let cf = self.ast.vardefs[r].component_field;
-                if cf >= 0 && (cf as usize) < self.ast.vardefs[owner].components.len() {
-                    let c = self.ast.vardefs[owner].components[cf as usize];
-                    if self.poolglobals.contains(&c) {
-                        return Some(c);
+            pools.push(r);
+        }
+        if let Some(co) = self.ast.vardefs[r].component_owner {
+            for owner in self.pools_of(Some(co)) {
+                let o_ty = self.ast.vardefs[owner].ty;
+                let c_base = self.ast.vardefs[r].component_base;
+                if let (Some(ot), Some(cb)) = (o_ty, c_base)
+                    && self.type_eq(ot, cb)
+                {
+                    let cf = self.ast.vardefs[r].component_field;
+                    if cf >= 0 && (cf as usize) < self.ast.vardefs[owner].components.len() {
+                        let c = self.ast.vardefs[owner].components[cf as usize];
+                        if self.poolglobals.contains(&c) {
+                            pools.push(c);
+                        }
                     }
                 }
             }
         }
-        None
+        for &pool in &self.poolglobals {
+            if self.borrowed_pool_at(pool, Some(r)) {
+                pools.push(pool);
+            }
+        }
+        pools.sort_unstable();
+        pools.dedup();
+        pools
+    }
+
+    /// Both sets contain only identities proved for one root, so a shared
+    /// identity proves equality; a union of possible roots would not.
+    pub fn same_pool_root(&mut self, a: Option<VarDefId>, b: Option<VarDefId>) -> bool {
+        let a = self.pools_of(a);
+        let b = self.pools_of(b);
+        a.iter().any(|p| b.contains(p))
     }
 
     pub fn validate_pool(&mut self, t: TypeId) {

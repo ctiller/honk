@@ -445,15 +445,11 @@ impl<'a> TypeCheck<'a> {
                     }
                     let want = dt_pool.or_else(|| self.curdst.roots.root(&self.ast.vardefs));
                     let links_root = links.root(&self.ast.vardefs);
-                    let have = if dt_pool.is_some() {
-                        self.pool_of(links_root)
-                    } else {
-                        links_root
-                    };
+                    let have_pool = dt_pool.is_some_and(|p| self.pools_of(links_root).contains(&p));
                     let fits = if let Some(p) = dt_pool {
                         want.is_some()
                             && links.exact()
-                            && (have == want || self.borrowed_pool_at(p, links_root))
+                            && (have_pool || self.borrowed_pool_at(p, links_root))
                     } else {
                         let curdst = self.curdst.clone();
                         let fitnode = self.fitnode.unwrap_or(0);

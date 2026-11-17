@@ -223,7 +223,7 @@ impl<'a> TypeCheck<'a> {
                         })
                     }));
             if ra.exact {
-                ra.pool = self.pool_of(r);
+                ra.pools = self.pools_of(r);
             }
             let ra_exact = ra.exact;
             roots[i] = ra;
@@ -316,7 +316,7 @@ impl<'a> TypeCheck<'a> {
             va.slot_read = (gsroot || gspointee) && hp.roots.all_slot_read();
             va.byte_view = hp.byte_view;
             if va.exact {
-                va.pool = self.pool_of(hr);
+                va.pools = self.pools_of(hr);
             }
             let va_exact = va.exact;
             views[i] = va;

@@ -316,8 +316,7 @@ impl<'a> TypeCheck<'a> {
         let same = dest.result.is_none()
             && have.is_some()
             && want.is_some()
-            && (have == want
-                || (self.pool_of(have).is_some() && self.pool_of(have) == self.pool_of(want)));
+            && (have == want || self.same_pool_root(have, want));
         if same {
             if record && dest.track_used {
                 self.curdst.used = true;

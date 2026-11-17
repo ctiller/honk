@@ -327,7 +327,9 @@ pub struct VarDef {
     pub depth: i32,
     pub class_from: Option<VarDefId>,
     pub pool_class: bool,
-    pub class_pool: Option<VarDefId>,
+    /// Sorted identities proved for this same exact root, never alternatives.
+    /// Shared parameter classes intersect these facts.
+    pub class_pools: Vec<VarDefId>,
     pub grow_shrink: bool,
     pub gs_via: bool,
     pub gs_elems: Vec<TypeId>,
@@ -396,7 +398,9 @@ pub struct RootArg {
     pub held_exact: bool,
     pub concrete: bool,
     pub via: Vec<(FnSpecId, usize)>,
-    pub pool: Option<VarDefId>,
+    /// Sorted identities proved for the same exact argument root, not a union
+    /// of alternative roots. Included in specialization equality.
+    pub pools: Vec<VarDefId>,
     pub depth: i32,
     pub depth_key: i32,
 }
@@ -412,7 +416,7 @@ impl PartialEq for RootArg {
             && self.gs_via == o.gs_via
             && self.slot_read == o.slot_read
             && self.byte_view == o.byte_view
-            && self.pool == o.pool
+            && self.pools == o.pools
             && self.held_exact == o.held_exact
             && self.unknown == o.unknown
     }
@@ -439,7 +443,7 @@ impl Default for RootArg {
             held_exact: false,
             concrete: false,
             via: Vec::new(),
-            pool: None,
+            pools: Vec::new(),
             depth: 0,
             depth_key: 0,
         }

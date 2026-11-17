@@ -134,7 +134,7 @@ impl<'a> TypeCheck<'a> {
                             .as_ref()
                             .and_then(|avs| avs[i].root(&self.ast.vardefs));
                         self.ast.vardefs[rv].pool_class = true;
-                        self.ast.vardefs[rv].class_pool = ra.pool;
+                        self.ast.vardefs[rv].class_pools = ra.pools.clone();
                         self.ast.vardefs[rv].grow_shrink = ra.grow_shrink;
                         self.ast.vardefs[rv].gs_via = ra.gs_via;
                         self.ast.vardefs[rv].gs_elems = ra.gs_elems.clone();
@@ -145,9 +145,9 @@ impl<'a> TypeCheck<'a> {
                     let mut reach = self.ast.vardefs[cr].class_reach.clone();
                     self.reached_through_refs(pt, &mut reach);
                     self.ast.vardefs[cr].class_reach = reach;
-                    if ra.pool.is_none() {
-                        self.ast.vardefs[cr].class_pool = None;
-                    }
+                    self.ast.vardefs[cr]
+                        .class_pools
+                        .retain(|p| ra.pools.contains(p));
                     let is_ref = matches!(self.ast.types[pt].kind, TypeKind::Ref { .. });
                     let sub_ty = match &self.ast.types[pt].kind {
                         TypeKind::Ref { sub, .. } => Some(*sub),
@@ -277,7 +277,7 @@ impl<'a> TypeCheck<'a> {
                     self.ast.vardefs[rv].class_from = argvals
                         .as_ref()
                         .and_then(|avs| avs[i].held.roots.root(&self.ast.vardefs));
-                    self.ast.vardefs[rv].class_pool = va.pool;
+                    self.ast.vardefs[rv].class_pools = va.pools.clone();
                     self.ast.vardefs[rv].grow_shrink = va.grow_shrink;
                     self.ast.vardefs[rv].gs_via = va.gs_via;
                     self.ast.vardefs[rv].gs_elems = va.gs_elems.clone();
@@ -288,9 +288,9 @@ impl<'a> TypeCheck<'a> {
                 self.reached_through_refs(pt_sub, &mut reach);
                 self.ast.vardefs[rv_id].class_reach = reach;
                 self.ast.vardefs[rv_id].pool_class = false;
-                if va.pool.is_none() {
-                    self.ast.vardefs[rv_id].class_pool = None;
-                }
+                self.ast.vardefs[rv_id]
+                    .class_pools
+                    .retain(|p| va.pools.contains(p));
                 self.ast.vardefs[rv_id].content_byte_view |= va.byte_view;
                 if matches!(self.ast.types[pt_sub].kind, TypeKind::Slice { .. }) || !va.held_exact {
                     exactrefs[cls_idx] = false;
