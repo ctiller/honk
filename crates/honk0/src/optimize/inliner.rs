@@ -14,6 +14,7 @@ impl Inliner {
         }
         opt.ast.nodes[r].expr_type = opt.ast.nodes[n].expr_type;
         opt.ast.nodes[r].nobc = opt.ast.nodes[n].nobc;
+        opt.ast.nodes[r].no_value = opt.ast.nodes[n].no_value;
         opt.ast.nodes[r].expansion_trace = opt.ast.nodes[n].expansion_trace.clone();
 
         self.cp_depth -= 1;

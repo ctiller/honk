@@ -391,6 +391,7 @@ impl<'a> Optimizer<'a> {
 
     pub fn opt(&mut self, n: NodeId) -> NodeId {
         let r = self.opt_node(n);
+        self.ast.nodes[r].no_value |= self.ast.nodes[n].no_value;
         // What replaces a temporary a const reference names is one too.
         if r != n && self.ast.surface.temp_refs.contains(&n) {
             self.ast.surface.temp_refs.insert(r);

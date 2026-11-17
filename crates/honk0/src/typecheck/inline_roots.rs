@@ -73,7 +73,9 @@ impl<'a> TypeCheck<'a> {
     pub fn check_v(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
         let pushed = self.descend(n);
         let cyclecalls = self.frames.last().map_or(0, |f| f.cyclecalls);
+        let reachable = self.reachable;
         let v = self.check_node(n, expected);
+        self.ast.nodes[n].no_value = reachable && !self.reachable;
         if v.ty == Some(self.fntype)
             && !matches!(
                 self.ast.nodes[n].kind,
