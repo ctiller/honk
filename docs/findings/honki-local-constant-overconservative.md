@@ -2,20 +2,18 @@
 
 `docs/design/language/03.1-scalars.md` §3.1: "with `x: u8` and
 `let Z = 300;`, `x / Z` is a compile error". `honki/check/nonneg.honk`'s
-`let_only_read` keeps a let a named constant only when every name spelled
-as it later in its function is a whitelisted value read, so a by-value
-call argument or a shadowing binding's use disqualifies it. `honki`
-accepts (main too):
+`let_written` disqualifies a let named as any call argument or receiver,
+or any same-named binding later in the function, so `honki` accepts:
 
 * `let z = 300; let q = id(z); ... x / z` with `fn id(v: i64) -> i64`
   (by value, nothing mutates `z`);
-* `let z = 300; if c { let z = 5; let y = z.bump(); } ... x / z` (only
-  the shadowing `z` is written);
-* `let z = 300; fn inner(q: u8) -> i64 { q / z }` (a nested function's
-  use does not adapt);
+* `let z = 300; if c { let z = 5; z.bump(); } ... x / z` (only the
+  shadowing `z` is written);
 
 and rejects `let n = 3; let q = id(n); let a: i64[n] = [1, 2, 3];`
-("array size n names a local variable"), which §3.1 allows.
+("array size n names a local variable"), which §3.1 allows. A use in a
+nested function (`let z = 300; fn inner(q: u8) -> i64 { q / z }`) also
+does not adapt.
 
-Fix: judge each use by the declaration it resolves to, and a call
-argument by the resolved callee's parameter.
+Fix: disqualify only writes of this binding: writable-reference
+parameters of the resolved callee and bindings that resolve to it.
