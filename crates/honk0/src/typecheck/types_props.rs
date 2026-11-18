@@ -162,6 +162,36 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    // Resizable array headers have fixed offsets; their elements live separately.
+    // Ordinary resizable structs inherit variable layout only from their fields.
+    pub fn variable_stored_layout(&mut self, t: TypeId) -> bool {
+        self.variable_stored_layout_in(t, &mut HashSet::new())
+    }
+
+    fn variable_stored_layout_in(&mut self, t: TypeId, visiting: &mut HashSet<TypeId>) -> bool {
+        match self.class_of(t) {
+            SizeClass::Variable => return true,
+            SizeClass::Resizable => {},
+            _ => return false,
+        }
+        match self.ast.types[t].kind {
+            TypeKind::Array { .. } => false,
+            TypeKind::Struct { .. } => {
+                // Valid by-value layouts are acyclic. Stay conservative if an
+                // incomplete or malformed layout nevertheless reaches us.
+                if !visiting.insert(t) {
+                    return true;
+                }
+                let dependent = self.field_type_runs(t).into_iter().flatten().flatten()
+                    .any(|ft| self.variable_stored_layout_in(ft, visiting));
+                visiting.remove(&t);
+                dependent
+            }
+            // Resizable ADTs are stored on the data stack, not as frame objects.
+            _ => true,
+        }
+    }
+
     pub fn is_flat(&mut self, t: TypeId) -> bool {
         match &self.ast.types[t].kind {
             TypeKind::Ref { .. } | TypeKind::Slice { .. } => false,

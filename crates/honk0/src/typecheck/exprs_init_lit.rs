@@ -487,11 +487,11 @@ impl<'a> TypeCheck<'a> {
                 }
             }
             let mut reorderable = vec![-1i32; fields.len()];
-            // A non-fixed field and every following offset depend on
+            // A variable stored field and every following offset depend on
             // declaration-order construction, even for pure initializers.
             let mut layout_dependent = false;
             for (i, &ft) in ftypes.iter().enumerate() {
-                layout_dependent |= self.class_of(ft) != SizeClass::Fixed;
+                layout_dependent |= self.variable_stored_layout(ft);
                 if layout_dependent {
                     reorderable[i] = 0;
                 }
