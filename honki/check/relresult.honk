@@ -1,80 +1,458 @@
-// Results holding relative references (language §3.9, §4.3): a function's
-// result is built in its caller's destination, so a link it sets from a
-// parameter must point within the root that destination is in. The
-// function records which parameter its result's links are rooted at; each
-// call records where its result lands (an element pushed into an array
-// lands in the array's root; any other result, in a root of its own), and
-// the calls are judged once every body is checked.
+// Results holding relative references (language §3.9, §4.3, §7.3): a
+// function's result is built in its caller's destination, so a link it
+// sets must point within the root that destination is in. A literal
+// building a result records that its result's root (Result f) must equal
+// its link's: a root of a frame (Fixed: a local of a function, which a
+// block's result may name, a block running beside its home), or a
+// parameter's (Param: whatever each call passes for it). Each call of f
+// records where its result lands: a root of the caller's, its parameter's
+// storage, its own result, a resize fill or a copy at another
+// representation. Once every body is checked, each requirement is judged
+// at each call of its function, and what a call cannot decide passes to
+// the caller as a requirement of its own.
 namespace hchk;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .decls;
 import .expr;
 import .relref;
 import .indexing;
+import .roots;
+import .nested;
+import .funval;
+
+// Terms: kind, then up to four values.
+let RT_FIXED: i64 = 0;    // a root of function a's frame: depth b, name c (a root struct component: of local d's storage)
+let RT_PARAM: i64 = 1;    // function a's parameter b's root (c: the root struct component of what it names, or -1)
+let RT_RESULT: i64 = 2;   // where function a's result lands
+let RT_FILL: i64 = 3;     // a resize fill (no destination of its own)
+let RT_LAYOUT: i64 = 4;   // a copy at another representation
+let RT_UNKNOWN: i64 = 5;  // a root honki does not determine: nothing about it is judged
+let RT_TEMP: i64 = 6;     // a temporary, argument slot or new local: a root nothing else is in
+
+struct RTerm { k: i64, a: i64, b: i64, c: i64, d: i64 = -1 }
+
+fn rt(k: i64, x: i64, y: i64, z: i64) -> RTerm { return RTerm { k: k, a: x, b: y, c: z }; }
+fn rt_unknown() -> RTerm { return rt(RT_UNKNOWN, 0, 0, 0); }
+fn rt_same(x: RTerm, y: RTerm) -> bool { return x.k == y.k && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d; }
+fn rt_push(xs: i64[>..]&, t: RTerm) { xs.push(t.k); xs.push(t.a); xs.push(t.b); xs.push(t.c); xs.push(t.d); }
+fn rt_at(xs: i64[>..]&, i: i64) -> RTerm { return RTerm { k: xs[i], a: xs[i + 1], b: xs[i + 2], c: xs[i + 3], d: xs[i + 4] }; }
 
 // A relative link v of a literal whose location this function does not
-// know, rooted at r: within a result, a parameter's root is the caller's
-// to match; a local of the function is gone when the result lands.
+// know, rooted at r: where the literal is a result, it records that the
+// result lands in the link's root; a local of the function whose result
+// it is is gone when the result lands. False where the literal is no
+// result, or honki does not determine the link's root.
 fn rel_result(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, r: Root) -> bool {
-    if g.cur < 0 || r.name < 0 { return false; }
-    let p = param_index(g, r);
-    if p >= 0 {
-        var i = 0;
-        while i < g.rres.len { if g.rres[i] == g.cur && g.rres[i + 1] == p { return true; } i += 3; }
-        g.rres.push(g.cur); g.rres.push(p); g.rres.push(v);
+    if g.cur < 0 { return false; }
+    let lit = lit_of(g, a, v);
+    let rf = result_fn(g, a, src, if lit >= 0 { lit } else { v });
+    if rf < 0 { return false; }
+    let x = link_term(g, a, v, r);
+    // (only static data is known to be no storage root)
+    let stat = x.k == RT_UNKNOWN && r.name < 0 && static_origin(g, a, src, v, 0);
+    if x.k == RT_UNKNOWN && !stat { return false; }
+    if stat || (x.k == RT_FIXED && x.a == rf) {
+        var m: u8[>..] = [];
+        m.append("a relative reference must point within the same root as its location (§3.9)");
+        if x.k == RT_FIXED && x.c >= 0 { format(m, f"; this reference is rooted at {name_text(a, src, x.c)}"); }
+        if stat { m.append("; this reference is rooted at static data"); }
+        error(g, a.nodes[v].pos, m);
         return true;
     }
-    if r.depth > 0 {
-        error(g, a.nodes[v].pos, "a relative reference must point within the same root as its location (§3.9)");
-        return true;
+    rel_require(g, rf, rt(RT_RESULT, rf, 0, 0), x, v);
+    return true;
+}
+
+// The root a link v (rooted at r here) names, as a term.
+fn link_term(g: Prog&, a: hast::Ast&, v: i64, r: Root) -> RTerm {
+    let vt = g.nty[v];
+    return node_term(g, a, v, vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt), r);
+}
+
+// The root of v, as root() (via_root) or owner() reads it in the function
+// being checked and finds r, as a term: a block's captured local's is its
+// home's; a root struct's component (language §3.4) is known only as one
+// of the local or parameter the path names directly.
+fn node_term(g: Prog&, a: hast::Ast&, v: i64, via_root: bool, r: Root) -> RTerm {
+    let b, cdot, own = base_walk(g, a, v, via_root);
+    if b >= 0 && upvalue_scope(g, b) >= 0 { return upval_term(g, a, b, cdot, own); }
+    // (a local a branch rebound may name either root it was given)
+    let k = if b >= 0 { scope_of(g, b) } else { -1 };
+    if k >= 0 && several_roots(g.scopes[k], own) { return rt_unknown(); }
+    if !is_comp(g, r.name) { return frame_term(g, g.cur, r, -1); }
+    if b < 0 || cdot < 0 || component_at(g, a, dot_obj(a, cdot), cdot) != r.name { return rt_unknown(); }
+    let base = owner(g, a, dot_obj(a, cdot));
+    if base.depth != r.depth || base.name < 0 || is_comp(g, base.name) { return rt_unknown(); }
+    return frame_term(g, g.cur, r, base.name);
+}
+
+// The local path v is reached from (-1 where a step reads through a
+// reference, or a component of an element or of another component), its
+// topmost step naming a root struct component (-1: none), and whether
+// that local is read as owner() reads it.
+fn base_walk(g: Prog&, a: hast::Ast&, v: i64, via_root: bool) -> i64, i64, bool {
+    var x = v;
+    var own = !via_root;
+    var cdot = -1;
+    var steps = 0;
+    while x >= 0 && steps < 64 {
+        steps++;
+        var next = -1;
+        match a.nodes[x].e {
+            Ident _ => { return x, cdot, own; },
+            Excl e => { next = e.expr; },
+            ProofBy p => { next = p.expr; },
+            Unary u => { if u.op == htok::Kind.BitAnd && !own { own = true; next = u.expr; } },
+            As c => { if !own { next = c.expr; } },
+            Dot d => {
+                let ot = g.nty[d.obj];
+                if own && cdot < 0 && !g.nref[x] && ot >= 0 && g.types[ot].k != TK.Ref {
+                    if component_at(g, a, d.obj, x) >= 0 { cdot = x; }
+                    next = d.obj;
+                }
+            },
+            Index i => { let ot = g.nty[i.obj]; if own && cdot < 0 && ot >= 0 && g.types[ot].k != TK.Slice { next = i.obj; } },
+            _ => {},
+        }
+        x = next;
+    }
+    return -1, -1, own;
+}
+
+// The root a captured local b names, in its home's frame (cdot: the step
+// naming a component of it, as base_walk finds it).
+fn upval_term(g: Prog&, a: hast::Ast&, b: i64, cdot: i64, own: bool) -> RTerm {
+    var f = g.cur;
+    for i in 0..g.nx[b] { if f >= 0 { f = g.fns[f].outer; } }
+    let s = g.snaps[upvalue_scope(g, b)];
+    // (as root() and owner() read a local's: a reference's root, or what
+    // a value holds, else its own storage; one with several roots is not
+    // known exactly)
+    if several_roots(s, own) { return rt_unknown(); }
+    let sr = if s.is_ref || !own { Root { depth: s.rdepth, name: s.rname } } else { Root { depth: s.depth, name: s.name } };
+    if cdot < 0 { return frame_term(g, f, sr, -1); }
+    let comp = component_at(g, a, dot_obj(a, cdot), cdot);
+    if comp < 0 || sr.name < 0 || is_comp(g, sr.name) { return rt_unknown(); }
+    return frame_term(g, f, Root { depth: sr.depth, name: comp }, sr.name);
+}
+
+// Whether local s, read as owner() (own) or root() reads it, may name
+// more than one root.
+fn several_roots(s: Scope, own: bool) -> bool {
+    if !s.is_ref && own { return false; }
+    return s.rname2 != -2 || (!s.is_ref && s.xr >= 0);
+}
+
+// Whether root name n is a root struct's component: its field's declaration.
+fn is_comp(g: Prog&, n: i64) -> bool {
+    if n < 0 { return false; }
+    for i in 0..g.structs.len {
+        let si = g.structs[i];
+        if !si.root { continue; }
+        for k in 0..si.n { if g.flds[si.first + k].name == n { return true; } }
     }
     return false;
 }
 
-// Records call e of f, whose result holds relative links: where it lands.
-fn note_rel_call(g: Prog&, e: i64, f: i64) {
-    if g.cur < 0 { return; }
-    let into = g.rd_node == e;
-    g.rcalls.push(e); g.rcalls.push(f);
-    g.rcalls.push(if into { g.rd_depth } else { -9 }); g.rcalls.push(if into { g.rd_name } else { -9 });
+// The component of the root struct node base holds that node above (a
+// field of base) names, as its field's declaration token, or -1.
+fn component_at(g: Prog&, a: hast::Ast&, base: i64, above: i64) -> i64 {
+    if above < 0 { return -1; }
+    match a.nodes[above].e { Dot _ => {}, _ => { return -1; } }
+    var t = g.nty[base];
+    if t < 0 { return -1; }
+    t = settle(g, t);
+    if g.types[t].k == TK.Ref { t = g.types[t].a; }
+    if g.types[t].k != TK.Struct || !g.structs[g.types[t].a].root { return -1; }
+    let si = g.structs[g.types[t].a];
+    for k in 0..si.n { if g.flds[si.first + k].offset == g.naux[above] { return g.flds[si.first + k].name; } }
+    return -1;
 }
 
-// Every call of a function whose result's links are rooted at a parameter:
-// that argument must be rooted where the result lands.
-fn rel_results(g: Prog&, a: hast::Ast&) {
-    var i = 0;
-    while i < g.rres.len && !failed(g) {
-        let f = g.rres[i];
-        let p = g.rres[i + 1];
-        i += 3;
-        var c = 0;
-        while c < g.rcalls.len && !failed(g) {
-            let e = g.rcalls[c];
-            let callee = g.rcalls[c + 1];
-            let dd = g.rcalls[c + 2];
-            let dn = g.rcalls[c + 3];
-            c += 4;
-            if callee != f { continue; }
-            // The argument's root, from the call's record of its references.
-            var ad = -8;
-            var an = -8;
-            var k = 0;
-            while k < g.ixcall.len {
-                if g.ixcall[k + 4] == e && p < g.ixcall[k + 2] { let at = g.ixcall[k + 3] + p * 6; ad = g.ixarg[at]; an = g.ixarg[at + 1]; }
-                k += 5;
+fn dot_obj(a: hast::Ast&, x: i64) -> i64 { match a.nodes[x].e { Dot d => { return d.obj; }, _ => {} } return -1; }
+
+// Root r of function f's frame as a term: a parameter's, or a root of the
+// frame's own; a root struct component of the parameter or local named
+// own. Unknown where it is neither.
+fn frame_term(g: Prog&, f: i64, r: Root, own: i64) -> RTerm {
+    if f < 0 || r.name < 0 || r.depth < 0 { return rt_unknown(); }
+    let comp = is_comp(g, r.name);
+    if comp && own < 0 { return rt_unknown(); }
+    let n = if comp { own } else { r.name };
+    if r.depth == 0 {
+        let fi = g.fns[f];
+        for k in 0..fi.n { if g.pinfo[fi.first + k].name == n { return rt(RT_PARAM, f, k, if comp { r.name } else { -1 }); } }
+        return rt_unknown();
+    }
+    return RTerm { k: RT_FIXED, a: f, b: r.depth, c: r.name, d: if comp { own } else { -1 } };
+}
+
+// Whether v, a reference, names static data: a string literal's bytes or
+// a global's storage, directly or through the locals it was bound from.
+fn static_origin(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, depth: i64) -> bool {
+    if v < 0 || depth > 16 { return false; }
+    match a.nodes[v].e {
+        StrLit _ => { return true; },
+        Index x => { return static_origin(g, a, src, x.obj, depth + 1); },
+        Dot d => { return static_origin(g, a, src, d.obj, depth + 1); },
+        Slice x => { return static_origin(g, a, src, x.obj, depth + 1); },
+        Unary u => { return u.op == htok::Kind.BitAnd && static_origin(g, a, src, u.expr, depth + 1); },
+        Ident q => {
+            if g.nres[v] == R_GLOBAL { return true; }
+            if g.nres[v] != R_LOCAL || q.name.parts != 1 { return false; }
+            // (bound once, by a let, from what it was bound to)
+            let k = scope_of(g, v);
+            if k < 0 || g.scopes[k].mutable { return false; }
+            let tok = g.scopes[k].name;
+            let lo, hi = fn_nodes(g);
+            for j in lo..hi {
+                match a.nodes[j].e {
+                    VarDecl d => {
+                        if d.names.n != 1 || d.inits.n != 1 || hast::at(a, d.names, 0) != tok { continue; }
+                        return static_origin(g, a, src, hast::at(a, d.inits, 0), depth + 1);
+                    },
+                    _ => {},
+                }
             }
-            if dn >= -9 && dn != -9 && ad == dd && an == dn { continue; }
-            if dn == -10 { error(g, a.nodes[e].pos, "a result containing relative links to its destination cannot be a resize fill value"); }
-            else if dn == -11 { error(g, a.nodes[e].pos, "a result containing relative links to its destination cannot change representation"); }
-            else { error(g, a.nodes[e].pos, "a relative reference must point within the same root as its location (§3.9)"); }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The struct literal one of whose fields' values is v, or -1.
+fn lit_of(g: Prog&, a: hast::Ast&, v: i64) -> i64 {
+    let lo, hi = fn_nodes(g);
+    for k in lo..hi {
+        match a.nodes[k].e {
+            StructLit s => { for i in 0..s.inits.n { if a.inits[hast::at(a, s.inits, i)].val == v { return k; } } },
+            _ => {},
         }
     }
+    return -1;
+}
+
+// The nodes of the function being checked.
+fn fn_nodes(g: Prog&) -> i64, i64 {
+    let fi = g.fns[g.cur];
+    if fi.tmpl >= 0 || fi.blk >= 0 { return fi.nlo, fi.nhi; }
+    return 0, g.n0;
+}
+
+// The function whose result the value of node e is (its body's value, a
+// return's, through branches, breaks and literals holding it), or -1.
+fn result_fn(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
+    if g.cur < 0 || g.fns[g.cur].decl < 0 { return -1; }
+    var body = -1;
+    match a.decls[g.fns[g.cur].decl].d { Fn f => { body = f.f.body; }, _ => {} }
+    let lo, hi = fn_nodes(g);
+    var x = e;
+    var steps = 0;
+    while steps < 256 {
+        steps++;
+        if x == body { return g.cur; }
+        let p = parent_of(g, a, x, lo, hi);
+        if p < 0 { return -1; }
+        match a.nodes[p].e {
+            Return r => { return ret_target(g, a, src, r.from); },
+            Break _ => { x = break_target(g, a, p, lo, hi); if x < 0 { return -1; } },
+            Block _ => { x = p; }, If _ => { x = p; }, Match _ => { x = p; },
+            StructLit _ => { x = p; }, ArrayLit _ => { x = p; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+
+// The node of which e is the value, a branch, a tail, or an element.
+fn parent_of(g: Prog&, a: hast::Ast&, e: i64, lo: i64, hi: i64) -> i64 {
+    for k in lo..hi {
+        if k == e { continue; }
+        match a.nodes[k].e {
+            Block b => { if b.tail == e { return k; } },
+            If x => { if x.then_b == e || x.else_b == e { return k; } },
+            Match m => { for i in 0..m.arms.n { if a.arms[hast::at(a, m.arms, i)].body == e { return k; } } },
+            Return r => { for i in 0..r.vals.n { if hast::at(a, r.vals, i) == e { return k; } } },
+            Break b => { if b.val == e { return k; } },
+            StructLit s => { for i in 0..s.inits.n { if a.inits[hast::at(a, s.inits, i)].val == e { return k; } } },
+            ArrayLit l => { for i in 0..l.elems.n { if hast::at(a, l.elems, i) == e { return k; } } },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// The loop or keyword block break node b leaves: the innermost holding it.
+fn break_target(g: Prog&, a: hast::Ast&, b: i64, lo: i64, hi: i64) -> i64 {
+    let p = a.nodes[b].pos;
+    var best = -1;
+    for k in lo..hi {
+        let n = a.nodes[k];
+        if p < n.pos || p >= n.end { continue; }
+        var target = false;
+        match n.e { Loop _ => { target = true; }, While _ => { target = true; }, For _ => { target = true; }, Block x => { target = x.keyword; }, FunVal _ => { if best >= 0 && a.nodes[best].pos <= n.pos { best = -1; } }, _ => {} }
+        if target && (best < 0 || (n.pos >= a.nodes[best].pos && n.end <= a.nodes[best].end)) { best = k; }
+    }
+    return best;
+}
+
+// The function a return (`return ... from` name, or plain) leaves.
+fn ret_target(g: Prog&, a: hast::Ast&, src: const u8[:], from: hast::QName) -> i64 {
+    var f = lexical_fn(g, g.cur);
+    if from.tok < 0 || from.parts == 0 { return f; }
+    let nm = from.tok + 2 * (from.parts - 1);
+    while f >= 0 {
+        if g.fns[f].name >= 0 && same_name(a, src, g.fns[f].name, nm) { return f; }
+        f = g.fns[f].outer;
+    }
+    return -1;
+}
+
+// Records requirement x == y on function f (v: the link it began at).
+fn rel_require(g: Prog&, f: i64, x: RTerm, y: RTerm, v: i64) {
+    var i = 0;
+    while i < g.rres.len {
+        if g.rres[i] == f {
+            let p = rt_at(g.rres, i + 1);
+            let q = rt_at(g.rres, i + 6);
+            if (rt_same(p, x) && rt_same(q, y)) || (rt_same(p, y) && rt_same(q, x)) { return; }
+        }
+        i += 12;
+    }
+    g.rres.push(f); rt_push(g.rres, x); rt_push(g.rres, y); g.rres.push(v);
+}
+
+// Records call e of f, whose result holds relative links: where it lands
+// (a call no store or result takes is built in storage of its own).
+fn note_rel_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64) {
+    if g.cur < 0 { return; }
+    var d = rt(RT_TEMP, 0, 0, 0);
+    if g.rd_node == e {
+        let r = Root { depth: g.rd_depth, name: g.rd_name };
+        if g.rd_name == -10 { d = rt(RT_FILL, 0, 0, 0); }
+        else if g.rd_at >= 0 { d = node_term(g, a, g.rd_at, false, r); }
+        else { d = frame_term(g, g.cur, r, -1); }
+    } else {
+        let rf = result_fn(g, a, src, e);
+        if rf >= 0 { d = rt(RT_RESULT, rf, 0, 0); }
+    }
+    g.rcalls.push(e); g.rcalls.push(f); g.rcalls.push(g.cur); rt_push(g.rcalls, d);
+}
+
+// Call e of function value f with args: what each argument is rooted at,
+// as a direct call's are (indexing.honk).
+fn note_fcall(g: Prog&, a: hast::Ast&, e: i64, f: i64, args: hast::List) {
+    if g.cur < 0 { return; }
+    if failed(g) { return; }
+    g.rxcall.push(f); g.rxcall.push(g.cur); g.rxcall.push(args.n); g.rxcall.push(g.ixarg.len); g.rxcall.push(e);
+    note_args(g, a, -1, args, args.n, 0);
 }
 
 // Call e's result, assigned at another representation than its own (a
 // fixed array into a limited one), has no destination its links may name.
 fn relabel_rel_call(g: Prog&, e: i64) {
     var c = 0;
-    while c < g.rcalls.len { if g.rcalls[c] == e { g.rcalls[c + 3] = -11; } c += 4; }
+    while c < g.rcalls.len { if g.rcalls[c] == e { g.rcalls[c + 3] = RT_LAYOUT; } c += 8; }
+}
+
+// Every requirement, at every call of its function.
+fn rel_results(g: Prog&, a: hast::Ast&) {
+    var i = 0;
+    while i < g.rres.len && !failed(g) {
+        let f = g.rres[i];
+        let x = rt_at(g.rres, i + 1);
+        let y = rt_at(g.rres, i + 6);
+        let v = g.rres[i + 11];
+        i += 12;
+        if x.k == RT_RESULT || y.k == RT_RESULT {
+            var c = 0;
+            while c < g.rcalls.len && !failed(g) {
+                let e = g.rcalls[c];
+                let callee = g.rcalls[c + 1];
+                let caller = g.rcalls[c + 2];
+                let d = rt_at(g.rcalls, c + 3);
+                c += 8;
+                if callee == f { rel_at_call(g, a, f, e, caller, d, x, y, v); }
+            }
+        } else {
+            rel_at_calls(g, a, g.ixcall, f, x, y, v);
+            rel_at_calls(g, a, g.rxcall, f, x, y, v);
+        }
+    }
+}
+
+// Requirement x == y of f, which names no result, at each call of f calls records.
+fn rel_at_calls(g: Prog&, a: hast::Ast&, calls: i64[>..]&, f: i64, x: RTerm, y: RTerm, v: i64) {
+    var k = 0;
+    while k < calls.len && !failed(g) {
+        let callee = calls[k];
+        let caller = calls[k + 1];
+        let e = calls[k + 4];
+        k += 5;
+        if callee == f { rel_at_call(g, a, f, e, caller, rt_unknown(), x, y, v); }
+    }
+}
+
+// Requirement x == y of f at its call e in caller, whose result lands at d.
+fn rel_at_call(g: Prog&, a: hast::Ast&, f: i64, e: i64, caller: i64, d: RTerm, x0: RTerm, y0: RTerm, v: i64) {
+    let x = rel_subst(g, f, e, d, x0);
+    let y = rel_subst(g, f, e, d, y0);
+    if rt_same(x, y) && x.k != RT_UNKNOWN { return; }
+    let what: const u8[:] = if g.fns[f].blk >= 0 { "a block result" } else { "a result" };
+    var m: u8[>..] = [];
+    if x.k == RT_FILL || y.k == RT_FILL { format(m, f"{what} containing relative links to its destination cannot be a resize fill value, which is built once and copied (§3.9)"); error(g, a.nodes[e].pos, m); return; }
+    if x.k == RT_LAYOUT || y.k == RT_LAYOUT { format(m, f"{what} containing relative links to its destination cannot change representation (§3.9)"); error(g, a.nodes[e].pos, m); return; }
+    if x.k == RT_TEMP || y.k == RT_TEMP { error(g, a.nodes[e].pos, "a relative reference must point within the same root as its location (§3.9)"); return; }
+    if x.k == RT_UNKNOWN || y.k == RT_UNKNOWN { unsupported(g, a.nodes[e].pos, "a relative reference whose location's root honki does not judge yet"); return; }
+    // (a function's own storage is never where anything else is: not
+    // another frame's, nor its or an enclosing function's parameters' or
+    // result's)
+    let mine = (x.k == RT_FIXED && encloses(g, y.a, x.a)) || (y.k == RT_FIXED && encloses(g, x.a, y.a));
+    if mine || (x.k == RT_FIXED && y.k == RT_FIXED) {
+        error(g, a.nodes[e].pos, "a relative reference must point within the same root as its location (§3.9)");
+        return;
+    }
+    // (judged at the calls of the caller, or of the innermost function
+    // around it whose parameter or result it names)
+    var h = caller;
+    while h >= 0 && !((x.k != RT_FIXED && x.a == h) || (y.k != RT_FIXED && y.a == h)) { h = g.fns[h].outer; }
+    if h < 0 { unsupported(g, a.nodes[e].pos, "a relative reference whose location's root honki does not judge yet"); return; }
+    rel_require(g, h, x, y, v);
+}
+
+// Whether function f is outer or nested within it.
+fn encloses(g: Prog&, outer: i64, f: i64) -> bool {
+    var h = f;
+    var steps = 0;
+    while h >= 0 && steps < 256 { if h == outer { return true; } h = g.fns[h].outer; steps++; }
+    return false;
+}
+
+// Term t of f's, as call e (whose result lands at d) gives it: a
+// parameter's, the root its argument was recorded at.
+fn rel_subst(g: Prog&, f: i64, e: i64, d: RTerm, t: RTerm) -> RTerm {
+    if t.k == RT_RESULT && t.a == f { return d; }
+    if t.k != RT_PARAM || t.a != f { return t; }
+    var at = call_args(g.ixcall, f, e, t.b);
+    if at < 0 { at = call_args(g.rxcall, f, e, t.b); }
+    if at < 0 { return rt_unknown(); }
+    let q = rt_at(g.ixterm, at / 6 * 5);
+    if t.c < 0 { return q; }
+    // (a component of what it names: that component of the argument's,
+    // when the argument is a whole local or parameter)
+    if q.k == RT_PARAM && q.c < 0 { return rt(RT_PARAM, q.a, q.b, t.c); }
+    if q.k == RT_FIXED && q.d < 0 && !is_comp(g, q.c) { return RTerm { k: RT_FIXED, a: q.a, b: q.b, c: t.c, d: q.c }; }
+    return rt_unknown();
+}
+
+// Where in ixarg call e of f, recorded in calls, has argument p, or -1.
+fn call_args(calls: i64[>..]&, f: i64, e: i64, p: i64) -> i64 {
+    var k = 0;
+    while k < calls.len {
+        if calls[k] == f && calls[k + 4] == e && p < calls[k + 2] { return calls[k + 3] + p * 6; }
+        k += 5;
+    }
+    return -1;
 }
