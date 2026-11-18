@@ -38,15 +38,43 @@ pub fn eval_global_initializers(path: &Path, src: &str, ast: &mut Ast) {
     let Ok(jit_c) = crate::exec::jit_c_for(path, src, ast) else {
         return;
     };
-    let Ok(Some((g, msg, kind))) = crate::jit::eval_globals(&jit_c, path) else {
+    let Ok(Some(failure)) = crate::jit::eval_globals(&jit_c, path) else {
         return;
     };
+    let crate::jit::GlobalFailure {
+        global: g,
+        message: msg,
+        kind,
+        site,
+    } = failure;
     let (Some(NodeKind::VarDecl { names, .. }), Some(&(at, _))) = (
         ast.nodes.get(g).map(|n| &n.kind),
         ast.surface.global_inits.get(&g),
     ) else {
         return;
     };
+    if kind == 5
+        && site > 0
+        && let Some(node) = ast.nodes.get((site - 1) as usize)
+        && node.constant_zero_divisor
+        && matches!(
+            node.kind,
+            NodeKind::Binary {
+                op: crate::token::TType::Div | crate::token::TType::Mod,
+                ..
+            }
+        )
+    {
+        let (at, _) = crate::clone::loc_of_node(ast, (site - 1) as usize);
+        ast.diagnostics.clear();
+        ast.report(Diagnostic::new(
+            at.file_idx,
+            at.line,
+            at.col,
+            "constant division by zero",
+        ));
+        return;
+    }
     let name = names[0].clone();
     let why = match CHECK.get(kind as usize).filter(|k| !k.is_empty()) {
         Some(k) => format!("fails Check::{k}"),

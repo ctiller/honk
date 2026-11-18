@@ -81,7 +81,14 @@ pub fn run_jit(csrc: &str, prog_path: &Path, prog_args: &[String]) -> Result<i32
 /// §11.1) through its `gs_eval_globals_entry`: the global (its declaration's
 /// node id) whose initializer failed, the message, and the failed check's
 /// kind (0 for an abort); None when every initializer completed.
-pub fn eval_globals(csrc: &str, prog_path: &Path) -> Result<Option<(usize, String, i64)>, String> {
+pub struct GlobalFailure {
+    pub global: usize,
+    pub message: String,
+    pub kind: i64,
+    pub site: i64,
+}
+
+pub fn eval_globals(csrc: &str, prog_path: &Path) -> Result<Option<GlobalFailure>, String> {
     let mut found = None;
     let code = run_jit_entry(
         csrc,
@@ -91,21 +98,28 @@ pub fn eval_globals(csrc: &str, prog_path: &Path) -> Result<Option<(usize, Strin
         &mut |s| unsafe {
             let msg = CString::new("gs_eval_message").unwrap();
             let kind = CString::new("gs_eval_failed_kind").unwrap();
-            let (m, k) = (
+            let site = CString::new("gs_eval_failed_site").unwrap();
+            let (m, k, at) = (
                 tcc_get_symbol(s, msg.as_ptr()),
                 tcc_get_symbol(s, kind.as_ptr()),
+                tcc_get_symbol(s, site.as_ptr()),
             );
-            if !m.is_null() && !k.is_null() {
+            if !m.is_null() && !k.is_null() && !at.is_null() {
                 let text = CStr::from_ptr(m as *const c_char)
                     .to_string_lossy()
                     .into_owned();
-                found = Some((text, *(k as *const i64)));
+                found = Some((text, *(k as *const i64), *(at as *const i64)));
             }
         },
     )?;
     Ok(found
         .filter(|_| code >= 0)
-        .map(|(m, k)| (code as usize, m, k)))
+        .map(|(message, kind, site)| GlobalFailure {
+            global: code as usize,
+            message,
+            kind,
+            site,
+        }))
 }
 
 /// The values of the `n` globals embed_file paths name, after running the

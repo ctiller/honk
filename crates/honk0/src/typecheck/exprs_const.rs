@@ -296,6 +296,9 @@ impl<'a> TypeCheck<'a> {
                 let TypeKind::PrimInt(vs) = self.ast.types[v_ty].kind else {
                     return false;
                 };
+                if (op == TType::Div || op == TType::Mod) && r.ival == 0 {
+                    self.error(n, "constant division by zero");
+                }
                 if op == TType::Div && !is_unsigned(vs) && l.ival == i64::MIN && r.ival == -1 {
                     self.error(n, "constant division overflow");
                 }
