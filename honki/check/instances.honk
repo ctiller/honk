@@ -1,11 +1,11 @@
-// Capability instances (effects §3.7): `with g = H(args)` names the
-// instance it installs, `Self` in a capability or handler declaration names
-// the instance being installed, and a generic parameter bounded by a
-// capability (`G: Graph`) stands for one. An instance is a type (TK.Inst)
-// with no cells, so what is generic over one specializes per instance (§3.7
-// Specialization); its members' types are its capability's with `Self`
-// naming it. A named instance is a scope entry of its type, so nested
-// functions see it as they see locals.
+// Capability instances (effects §3.7): each `with` installation, each
+// named handler, and each capability (its own) has one, and a generic
+// parameter bounded by a capability (`G: Graph`) stands for one. An
+// instance is a type (TK.Inst) with no cells, so what is generic over one
+// specializes per instance (§3.7 Specialization). Pools are named by the
+// capability (`Graph.nodes`, `G.nodes`): an index, bound or pool-relative
+// type keeps the capability's own instance, whichever installation handles
+// it where the value is used.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
@@ -21,19 +21,18 @@ import .roots;
 import .capdecl;
 import .capstate;
 
-// A new instance of capability c (installed at with node `node`, named by
-// token `name`, handled by named handler han or inline): its id. Its
-// members' types are resolved with `Self` naming it, unless `own` (the
-// capability's own `Self`, whose members are the capability's).
-fn new_inst(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, node: i64, name: i64, han: i64, own: bool) -> i64 {
+// A new instance of capability c (installed at with node `node`, handled
+// by named handler han or inline): its id. Its members are copies of the
+// capability's, unless `own` (the capability's own instance, whose members
+// are the capability's).
+fn new_inst(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, node: i64, han: i64, own: bool) -> i64 {
     let id = g.insts.len;
     let t = mk(g, TK.Inst, id, 0);
     let ci = g.caps[c];
-    g.insts.push(InstInfo { cap: c, node: node, name: name, han: han, mfirst: ci.first, ty: t });
+    g.insts.push(InstInfo { cap: c, node: node, han: han, mfirst: ci.first, ty: t });
     if own || ci.decl < 0 { return id; }
     let first = g.mems.len;
     let lo0, hi0 = cap_env(g, a, c);
-    let lo, hi = tenv_extend(g, g.self_tok, TypeArg { ty: t });
     for k in 0..ci.n {
         let m = g.mems[ci.first + k];
         match a.decls[m.decl].d {
@@ -52,7 +51,6 @@ fn new_inst(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, node: i64, name: 
             _ => {},
         }
     }
-    pop_env(g, lo, hi);
     pop_env(g, lo0, hi0);
     g.insts[id].mfirst = first;
     member_state(g, a, src, id);
@@ -60,8 +58,7 @@ fn new_inst(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, node: i64, name: 
 }
 
 // The instance a name token names here, as its type, or -1: a generic
-// parameter or `Self` bound to one, or a with's binder in scope (in this
-// function, or one it is nested in).
+// parameter bound to one (in this function, or one it is nested in).
 fn inst_named(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
     let t = tenv_lookup(g, a, src, tok);
     if t >= 0 { return if g.types[t].k == TK.Inst { t } else { -1 }; }
@@ -193,7 +190,11 @@ fn into_pool(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, code: i64) {
             Call _ => { at = pool_at(g, base); break; },
             Ident _ => {
                 let k = scope_of(g, base);
-                if k >= 0 && !g.scopes[k].is_ref && base != x && g.insts[(code - 1) / 65536].han >= 0 { at = -2; }
+                // (a local is the pool only where an inline handler installed
+                // around it captures it)
+                let ic = inst_of_cap(g, g.insts[(code - 1) / 65536].cap);
+                let named = ic < 0 || g.insts[g.types[ic].a].han >= 0;
+                if k >= 0 && !g.scopes[k].is_ref && base != x && named { at = -2; }
                 // (an array a reference parameter names, indexed: the caller's, not the pool)
                 var direct = false;
                 match a.nodes[x].e { Index i => { direct = i.obj == base; }, _ => {} }
@@ -223,23 +224,10 @@ fn stored_ref(g: Prog&, e: i64) -> bool {
     return g.nref[e] || (t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt));
 }
 
-// A type name that resolves to nothing: an instance's name out of its
-// with (§3.7: a type naming one exists only where its name is in scope),
-// else a construct honki has not built yet.
+// A type name that resolves to nothing: an error, or a construct honki
+// has not built yet.
 fn unknown_type(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, nm: i64) {
     var m: u8[>..] = [];
-    for e in 0..a.nodes.len {
-        match a.nodes[e].e {
-            With w => {
-                if w.binder >= 0 && same_name(a, src, w.binder, nm) {
-                    format(m, f"no instance {name_text(a, src, nm)} is in scope");
-                    error(g, a.toks[nm].pos, m);
-                    return;
-                }
-            },
-            _ => {},
-        }
-    }
     // A name the program declares nowhere is an error; the proof types
     // (proofs §4.6) and what is declared somewhere are honki's to build yet.
     let txt = name_text(a, src, nm);
@@ -315,10 +303,18 @@ fn self_in_pool(g: Prog&, a: hast::Ast&, src: const u8[:], lit: i64, x: i64, ft:
 }
 
 // The pool code of the array node e names: a pool member's result, or -1.
+// The code is its capability's, however many installations handle it
+// (§3.7), so it is known after the scope of the call is gone.
 fn pool_at(g: Prog&, e: i64) -> i64 {
-    let inst = perform_inst(g, e);
-    if inst < 0 { return -1; }
-    return 1 + inst * 65536 + (g.naux[e] - g.caps[g.insts[inst].cap].first);
+    if g.nres[e] != R_PERFORM { return -1; }
+    let m = g.naux[e];
+    for c in 0..g.caps.len {
+        if m >= g.caps[c].first && m < g.caps[c].first + g.caps[c].n {
+            let o = own_inst(g, c);
+            return if o >= 0 { 1 + o * 65536 + (m - g.caps[c].first) } else { -1 };
+        }
+    }
+    return -1;
 }
 
 // The instance member call e calls, named or the innermost of its
@@ -365,37 +361,36 @@ fn receiver_caps(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, u: i64, k: i
 }
 
 // The code an index, bound or pool-relative type keeps for the pool its
-// name tokens (`X.m`) name (language §3.9, §3.11): 1 + the instance *
-// 65536 + m's place among its capability's members, or -1 after an error
-// that `what` (the construct) begins. X is an instance, m a pool member of
-// it: a `fn` member returning a grow-only array reference (§3.7).
+// name tokens (`X.m`, `ns::X.m`) name (language §3.9, §3.11): 1 + the
+// instance * 65536 + m's place among its capability's members, or -1 after
+// an error that `what` (the construct) begins. X is a capability, or a
+// capability parameter (`G: Graph`), m a pool member of it: a `fn` member
+// returning a grow-only array reference (§3.7).
 fn pool_code(g: Prog&, a: hast::Ast&, src: const u8[:], pool: hast::List, what: const u8[:]) -> i64 {
-    let x = hast::at(a, pool, 0);
-    let at = a.toks[x].pos;
-    let it = inst_named(g, a, src, x);
+    // (X's namespace qualifiers first: `ns::X.m`, §11.1)
+    var q = 0;
+    while q + 1 < pool.n && a.toks[hast::at(a, pool, q) + 1].kind == htok::Kind.ColonColon { q++; }
+    let x = hast::at(a, pool, q);
+    let n = pool.n - q;
+    let at = a.toks[hast::at(a, pool, 0)].pos;
+    let it = pool_owner(g, a, src, x);
     var msg: u8[>..] = [];
-    if pool.n > 2 && it >= 0 {
-        for k in 0..pool.n { if k > 0 { msg.push('.'); } msg.append(name_text(a, src, hast::at(a, pool, k))); }
+    if n > 2 && it >= 0 {
+        for k in q..pool.n { if k > q { msg.push('.'); } msg.append(name_text(a, src, hast::at(a, pool, k))); }
         msg.append(" is not a member of one");
         error(g, at, msg);
         return -1;
     }
-    let known = lookup(g, a, src, x) >= 0 || upvalue_find(g, a, src, x) > 0 || find_global(g, a, src, x) >= 0;
-    if pool.n == 2 && it < 0 && !known {
-        format(msg, f"no instance {name_text(a, src, x)} is in scope");
-        error(g, at, msg);
-        return -1;
-    }
-    if it < 0 || pool.n != 2 {
-        format(msg, f"{what} must be a pool member of a capability instance");
-        if pool.n == 1 && lookup(g, a, src, x) >= 0 { format(msg, f", and {name_text(a, src, x)} is a local array"); }
-        else if pool.n == 1 && find_global(g, a, src, x) >= 0 && g.globals[find_global(g, a, src, x)].kind == G_LET { format(msg, f", and {name_text(a, src, x)} is a let constant"); }
+    if it < 0 || n != 2 {
+        format(msg, f"{what} must be a pool member of a capability");
+        if n == 1 && lookup(g, a, src, x) >= 0 { format(msg, f", and {name_text(a, src, x)} is a local array"); }
+        else if n == 1 && find_global(g, a, src, x) >= 0 && g.globals[find_global(g, a, src, x)].kind == G_LET { format(msg, f", and {name_text(a, src, x)} is a let constant"); }
         error(g, at, msg);
         return -1;
     }
     let inst = g.types[it].a;
     let c = g.insts[inst].cap;
-    let mt = hast::at(a, pool, 1);
+    let mt = hast::at(a, pool, q + 1);
     let m = find_member(g, a, src, c, mt);
     if m < 0 {
         format(msg, f"{name_text(a, src, x)}'s capability {name_text(a, src, g.caps[c].name)} has no member {name_text(a, src, mt)}");
@@ -403,21 +398,58 @@ fn pool_code(g: Prog&, a: hast::Ast&, src: const u8[:], pool: hast::List, what: 
         return -1;
     }
     if !never_shrinks(g, a, src, c, m, x, mt) { return -1; }
-    if !is_pool(g, a, src, g.mems[inst_member(g, c, inst, m)], x, mt, what) { return -1; }
-    // An index counts elements of a sequential array not (§3.3, §3.11).
-    let rt = g.mems[inst_member(g, c, inst, m)].ret;
-    if what == "the array of an index type" && rt >= 0 && g.types[rt].k == TK.Ref && is_arr(g, g.types[rt].a) && non_fixed(g, g.types[g.types[rt].a].a) {
-        format(msg, f"{name_text(a, src, x)}.{name_text(a, src, mt)} holds variable-size elements, which cannot be indexed");
-        error(g, at, msg);
-        return -1;
-    }
+    let mx = inst_member(g, c, inst, m);
+    if g.mems[mx].ret < 0 {
+        // (of a capability being collected: judged once its members'
+        // results are known, pool_pending)
+        g.poolpend.push(mx); g.poolpend.push(x); g.poolpend.push(mt); g.poolpend.push(if what == "a relative reference's pool" { 1 } else { 0 });
+    } else if !pool_fits(g, a, src, mx, x, mt, what) { return -1; }
     return 1 + inst * 65536 + (m - g.caps[c].first);
 }
 
-// Whether member mi, named as `x.mt`, is a pool member: a `fn` member
+// Whether member mx, named as `x.mt` in what, is a pool member an index
+// may count (§3.3, §3.11: not a sequential array's); if not, says so at x.
+fn pool_fits(g: Prog&, a: hast::Ast&, src: const u8[:], mx: i64, x: i64, mt: i64, what: const u8[:]) -> bool {
+    if !is_pool(g, a, src, mx, x, mt, what) { return false; }
+    let rt = g.mems[mx].ret;
+    if what == "the array of an index type" && rt >= 0 && g.types[rt].k == TK.Ref && is_arr(g, g.types[rt].a) && non_fixed(g, g.types[g.types[rt].a].a) {
+        var msg: u8[>..] = [];
+        format(msg, f"{name_text(a, src, x)}.{name_text(a, src, mt)} holds variable-size elements, which cannot be indexed");
+        error(g, a.toks[x].pos, msg);
+        return false;
+    }
+    return true;
+}
+
+// The pools named while the capabilities were collected (pool_code), once
+// their members' results are known.
+fn pool_pending(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.poolpend.len && !failed(g) {
+        let mx = g.poolpend[i];
+        g.poolpend[i] = -1;   // (judged)
+        if mx >= 0 && g.mems[mx].ret >= 0 { pool_fits(g, a, src, mx, g.poolpend[i + 1], g.poolpend[i + 2], if g.poolpend[i + 3] == 1 { "a relative reference's pool" } else { "the array of an index type" }); }
+        i += 4;
+    }
+}
+
+// The instance whose pools token tok names, as its type, or -1 (§3.7): a
+// capability's name names its own, which every installation of it
+// handles, as does a capability parameter bound to an installation.
+fn pool_owner(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let it = inst_named(g, a, src, tok);
+    if it >= 0 { let o = own_inst(g, g.insts[g.types[it].a].cap); return if o >= 0 { g.insts[o].ty } else { it }; }
+    let c = find_cap(g, a, src, tok);
+    if c < 2 || g.caps[c].generic { return -1; }
+    let o = own_inst(g, c);
+    return if o >= 0 { g.insts[o].ty } else { -1 };
+}
+
+// Whether member mx, named as `x.mt`, is a pool member: a `fn` member
 // returning a grow-only array reference (§3.7); if not, says so at x. One
 // of a capability being collected, its result not known yet, is taken.
-fn is_pool(g: Prog&, a: hast::Ast&, src: const u8[:], mi: MemInfo, x: i64, mt: i64, what: const u8[:]) -> bool {
+fn is_pool(g: Prog&, a: hast::Ast&, src: const u8[:], mx: i64, x: i64, mt: i64, what: const u8[:]) -> bool {
+    let mi = g.mems[mx];
     let rt = mi.ret;
     if rt < 0 { return true; }
     let at = a.toks[x].pos;
@@ -430,13 +462,17 @@ fn is_pool(g: Prog&, a: hast::Ast&, src: const u8[:], mi: MemInfo, x: i64, mt: i
         let ms = name_text(a, src, mt);
         if g.types[rt].k == TK.Ref && is_arr(g, g.types[rt].a) {
             format(msg, f"in {xs}.{ms}: {what} must be a grow-only resizable pool member ({xs}.{ms}: T[>..]), not ");
-            // (the member's Self is the instance it is named through)
+            // (the member's capability named as it is named here: G for
+            // the capability G stands for)
             var tn: u8[>..] = [];
             type_name(g, a, src, g.types[rt].a, tn);
+            var cn: const u8[:] = "";
+            for c in 2..g.caps.len { if mx >= g.caps[c].first && mx < g.caps[c].first + g.caps[c].n { cn = name_text(a, src, g.caps[c].name); } }
             var i = 0;
             while i < tn.len {
-                let word = i + 4 <= tn.len && tn[i..i + 4] == "Self" && (i == 0 || !ident_byte(tn[i - 1])) && (i + 4 == tn.len || !ident_byte(tn[i + 4]));
-                if word { msg.append(xs); i += 4; } else { msg.push(tn[i]); i++; }
+                let k = cn.len;
+                let word = k > 0 && i + k <= tn.len && tn[i..i + k] == cn && (i == 0 || !ident_byte(tn[i - 1])) && (i + k == tn.len || !ident_byte(tn[i + k]));
+                if word { msg.append(xs); i += k; } else { msg.push(tn[i]); i++; }
             }
         } else {
             format(msg, f"{what} must be a pool member returning a grow-only array, and {xs}.{ms} returns ");
@@ -445,13 +481,12 @@ fn is_pool(g: Prog&, a: hast::Ast&, src: const u8[:], mi: MemInfo, x: i64, mt: i
         error(g, at, msg);
         return false;
     }
-    format(msg, f"{what} must be a pool member of a capability instance returning a grow-only array (T[>..]&), and {name_text(a, src, x)}.{name_text(a, src, mt)} returns ");
+    format(msg, f"{what} must be a pool member of a capability returning a grow-only array (T[>..]&), and {name_text(a, src, x)}.{name_text(a, src, mt)} returns ");
     if g.types[rt].k == TK.Ref && g.types[rt].b == 2 { msg.append("append "); }
     if g.types[rt].k == TK.Ref && g.types[rt].b == 3 { msg.append("excl "); }
     type_name(g, a, src, rt, msg);
     error(g, at, msg);
     return false;
-    return 1 + inst * 65536 + (m - g.caps[c].first);
 }
 
 // Whether no member of capability c may shrink its pool member m, which an
@@ -502,23 +537,27 @@ fn template_pools(g: Prog&, a: hast::Ast&, src: const u8[:], gens: hast::List, t
         _ => {},
     }
     if pool.n == 0 { return; }
-    let x = hast::at(a, pool, 0);
+    var q = 0;
+    while q + 1 < pool.n && a.toks[hast::at(a, pool, q) + 1].kind == htok::Kind.ColonColon { q++; }
+    let x = hast::at(a, pool, q);
     var c = -1;
+    var param = false;
     for k in 0..gens.n {
         let gp = a.generics[hast::at(a, gens, k)];
-        if same_name(a, src, gp.name, x) { c = bound_cap(g, a, src, gp); }
+        if q == 0 && same_name(a, src, gp.name, x) { c = bound_cap(g, a, src, gp); param = true; }
     }
+    // (else a capability, named as at any declaration, §3.7)
+    if !param { c = find_cap(g, a, src, x); if c >= 0 && g.caps[c].generic { c = -1; } }
     var msg: u8[>..] = [];
-    if c < 0 || pool.n < 2 {
-        // At a declaration, only its own instance parameters are in scope.
-        format(msg, f"{what} must be a pool member of a capability instance");
+    if c < 2 || pool.n - q < 2 {
+        format(msg, f"{what} must be a pool member of a capability");
         error(g, a.toks[x].pos, msg);
         return;
     }
-    let mt = hast::at(a, pool, 1);
-    if pool.n > 2 {
+    let mt = hast::at(a, pool, q + 1);
+    if pool.n - q > 2 {
         var path: u8[>..] = [];
-        for k in 0..pool.n { if k > 0 { path.push('.'); } path.append(name_text(a, src, hast::at(a, pool, k))); }
+        for k in q..pool.n { if k > q { path.push('.'); } path.append(name_text(a, src, hast::at(a, pool, k))); }
         format(msg, f"{path[..]} is a path under {name_text(a, src, x)}.{name_text(a, src, mt)}");
         error(g, a.toks[x].pos, msg);
         return;
@@ -536,7 +575,7 @@ fn template_pools(g: Prog&, a: hast::Ast&, src: const u8[:], gens: hast::List, t
         error(g, a.toks[x].pos, msg);
         return;
     }
-    if is_pool(g, a, src, g.mems[m], x, mt, what) { never_shrinks(g, a, src, c, m, x, mt); }
+    if is_pool(g, a, src, m, x, mt, what) { never_shrinks(g, a, src, c, m, x, mt); }
 }
 
 // `I in X.m` or `I upto X.m` (language §3.11): an integer type (Int, b its
