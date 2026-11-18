@@ -125,7 +125,7 @@ impl<'a> TypeCheck<'a> {
         }
         v.isnull = a.isnull && b.isnull;
         v.emptyarr = a.emptyarr && b.emptyarr;
-        v.fresharray = a.fresharray && b.fresharray;
+        v.fresharray = self.array_branch_constructs(a) && self.array_branch_constructs(b);
         v.emptybranches = a.emptybranches
             || b.emptybranches
             || self.is_untyped_empty_array(a.ty)

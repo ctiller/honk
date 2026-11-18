@@ -251,7 +251,7 @@ pub struct Val {
     pub fval32: Option<f64>,
     pub strlit: bool,
     pub emptyarr: bool,
-    /// Every branch constructs a fresh array literal.
+    /// Every branch constructs an owned array from a literal or fixed-size value.
     pub fresharray: bool,
     /// An unresolved empty-array branch contributed to this provisional join.
     pub emptybranches: bool,

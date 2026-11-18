@@ -4,6 +4,14 @@ use crate::token::ArrayKind;
 use super::state::*;
 
 impl TypeCheck<'_> {
+    pub(super) fn array_branch_constructs(&mut self, v: &Val) -> bool {
+        v.fresharray
+            || v.ty.is_some_and(|t| {
+                self.ast.types[t].is_array_kind(ArrayKind::Fixed)
+                    && self.class_of(t) == SizeClass::Fixed
+            })
+    }
+
     /// Keep owned array construction provisional across every sibling join.
     pub(super) fn array_construction_context(
         &mut self,
@@ -16,7 +24,12 @@ impl TypeCheck<'_> {
         }
         let ae = self.is_untyped_empty_array(a.ty);
         let be = self.is_untyped_empty_array(b.ty);
-        if !ae && !be && !a.emptybranches && !b.emptybranches && !(a.fresharray && b.fresharray) {
+        if !ae
+            && !be
+            && !a.emptybranches
+            && !b.emptybranches
+            && !(self.array_branch_constructs(a) && self.array_branch_constructs(b))
+        {
             return None;
         }
         let (atyp, btyp) = (a.ty?, b.ty?);
