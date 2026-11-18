@@ -26,6 +26,7 @@ import .linear;
 import .decls;
 import .expr;
 import .pending;
+import .litjoin;
 import .call;
 import .array;
 import .roots;
@@ -37,6 +38,7 @@ import .kwblock;
 import .constness;
 import .nonneg;
 import .tailcall;
+import .declcaps;
 import .extent;
 import .infer;
 import .instances;
@@ -151,6 +153,13 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Block b => { return if b.keyword { check_kw_block(g, a, src, e, b.stmts, b.tail, want) } else { check_block(g, a, src, b.stmts, b.tail, want) }; },
         If x => {
             if want < 0 && bare_branch(g, a, e) { return g.t_unit; }   // (a [] branch, §4.2)
+            // Literal array branches, and a [] beside others, join at their
+            // shape (§6.4 rule 5, litjoin.honk).
+            let em = g.empties.len;
+            let tl = want < 0 && x.else_b >= 0 && lit_leaves(a, x.then_b);
+            let el = want < 0 && x.else_b >= 0 && lit_leaves(a, x.else_b);
+            if tl { mark_empties(g, a, x.then_b); }
+            if el { mark_empties(g, a, x.else_b); }
             check_cond(g, a, src, x.cond);
             // What each path leaves its references rooted in joins (§9.8).
             let ns = g.scopes.len;
@@ -172,7 +181,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 return g.t_unit;
             }
             narrow_cond(g, a, src, x.cond, false);
-            let f = check(g, a, src, x.else_b, if t == g.t_never { want } else { settle(g, t) });
+            let f = check(g, a, src, x.else_b, if t == g.t_never || t == g.t_empty { want } else { settle(g, t) });
             if want >= 0 && g.types[settle(g, want)].k == TK.Slice { g.ajoin--; aj_resolve(g, a, x.then_b, x.else_b, ajm); }
             let joined = g.nbranch.len;
             join_narrowed(g, nm, tn, t == g.t_never, f == g.t_never); g.narrowed.resize(nm); restage(g, joined); g.nbranch.resize(tn);
@@ -181,6 +190,9 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             if f == g.t_never { restore_roots(g, after_then, ns); }
             else if t != g.t_never { join_roots(g, after_then, ns); }
             g.rsv_top = before;
+            let sj = if_shape(g, a, src, e, x.then_b, x.else_b, t, f, tl, el);
+            g.empties.resize(em);
+            if sj >= 0 { return sj; }
             let j = if lit_text(g, t) && lit_text(g, f) && (t == g.t_str || f == g.t_str) { g.t_str } else { branch_join(g, a, src, n.pos, x.then_b, x.else_b, settle(g, t), settle(g, f), want) };
             // A read-only branch makes a joined view read-only (§9.5).
             if g.types[j].k == TK.Slice && (branch_ro(g, a, x.then_b) || branch_ro(g, a, x.else_b)) { return mk(g, TK.Slice, g.types[j].a, 1); }
@@ -228,6 +240,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             let smark = g.shrinks.len; let nm = g.narrowed.len;   // (what the body narrows, a break may skip)
             check(g, a, src, l.body, -1);
             loop_carried(g, a, src, e, smark); g.narrowed.resize(nm); loop_breaks_end(g, lbp);
+            if g.brk_ty == g.t_empty { no_break_type(g, a, g.brk_lm, g.brk_n); }   // (no break gave a [] its type)
             keep_breaks(g, e); g.brk_n = g.brk_lm; g.brk_lm = blm;
             let vt = g.brk_ty;
             g.brk_ty = bt;
@@ -325,10 +338,15 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             if g.kb >= 0 && g.loops == g.kb_loops { g.kb_breaks++; }
             if b.val >= 0 {
                 if g.brk_ty == -2 && !failed(g) { error(g, n.pos, "break with a value exits loop/block only"); return g.t_never; }
-                ectx(g, b.val, 12); let t = settle(g, to_want(g, a, b.val, g.brk_ty, check(g, a, src, b.val, g.brk_ty)));
+                // (a [] break waits for the others' type; a literal array
+                // beside earlier breaks' has its own length, §6.4 rule 5)
+                let bw = if g.brk_ty == g.t_empty || (g.brk_n > g.brk_lm && g.brk_ty >= 0 && g.types[g.brk_ty].k == TK.Array && lit_leaves(a, b.val)) { -1 } else { g.brk_ty };
+                ectx(g, b.val, 12); var t = settle(g, to_want(g, a, b.val, bw, check(g, a, src, b.val, bw)));
                 if g.brk_ty < 0 { g.brk_ty = t; }
-                else if !widens(g, t, g.brk_ty) && !break_join(g, a, src, b.val, t) && !failed(g) { mismatch(g, a, src, a.nodes[b.val].pos, g.brk_ty, t); }
-                note_break(g, b.val);
+                else if t != g.brk_ty && break_shape(g, a, src, b.val, t) { t = g.brk_ty; }   // (before widening: a literal's own length, §6.4 rule 5)
+                else if widens(g, t, g.brk_ty) {}
+                else if !break_join(g, a, src, b.val, t) && !failed(g) { mismatch(g, a, src, a.nodes[b.val].pos, g.brk_ty, t); }
+                note_break(g, e, b.val);
                 conv(g, b.val, t, g.brk_ty);
                 no_implicit_copy(g, a, src, b.val, g.brk_ty);
                 consume(g, a, src, b.val);
@@ -526,62 +544,6 @@ fn check_var(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::Decl
     if !failed(g) { decl_captures(g, a, src, names); }
 }
 
-// `<T>` written before a declared name binds T to its type in the rest of
-// the block (§4.4): a name declared without a value, where its first
-// assignment fixes the type (pending.honk).
-fn decl_captures(g: Prog&, a: hast::Ast&, src: const u8[:], names: hast::List) {
-    for i in 0..names.n {
-        let nm = hast::at(a, names, i);
-        let k = lookup(g, a, src, nm);
-        if k >= 0 && g.scopes[k].ty != g.t_undecl { bind_caps(g, a, src, nm, g.scopes[k].ty); }
-        if failed(g) { return; }
-    }
-}
-
-// Binds the captures written before declared name nm: a type capture to
-// type t; a lifetime capture (`<'a>`) to the variable's lifetime in its
-// block (§4.4). §9.7 relates labels on parameters only, so honki defines
-// a captured lifetime only where nothing later in its block names it. Not
-// defined yet: two type or two lifetime captures of one name, and a
-// captured lifetime named in its block.
-fn bind_caps(g: Prog&, a: hast::Ast&, src: const u8[:], nm: i64, t: i64) {
-    var j = 0;
-    var tys = 0;
-    var lts = 0;
-    while j + 1 < a.vcaps.len {
-        if a.vcaps[j] == nm {
-            let c = a.vcaps[j + 1];
-            let pos = a.toks[c].pos;
-            if name_text(a, src, c)[0] == '\'' {
-                lts++;
-                if lts > 1 { unsupported(g, pos, "two lifetime captures of one name"); return; }
-                if label_named(a, src, c) { unsupported(g, pos, "a captured lifetime named in its block"); return; }
-            } else {
-                tys++;
-                if tys > 1 { unsupported(g, pos, "two type captures of one name"); return; }
-                tenv_extend(g, c, TypeArg { ty: t });
-            }
-        }
-        j += 2;
-    }
-}
-
-// Whether the label token c is named again before the end of the block
-// that holds it.
-fn label_named(a: hast::Ast&, src: const u8[:], c: i64) -> bool {
-    let at = a.toks[c].pos;
-    var end = src.len + 1;
-    for k in 0..a.nodes.len {
-        let n = a.nodes[k];
-        match n.e { Block _ => { if n.pos <= at && at < n.end && n.end < end { end = n.end; } }, _ => {} }
-    }
-    for i in c + 1..a.toks.len {
-        if a.toks[i].pos >= end { break; }
-        if a.toks[i].kind == htok::Kind.Ident && name_text(a, src, i) == name_text(a, src, c) { return true; }
-    }
-    return false;
-}
-
 fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::DeclKind, names: hast::List, tn: i64, inits: hast::List, rebind: bool) {
     let pos = a.nodes[e].pos;
     if inits.n >= 1 && valueless_if(g, a, hast::at(a, inits, 0)) { return; }
@@ -703,6 +665,8 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     g.scopes[g.scopes.len - 1].rback = read_back(g, a, init, is_ref);
     g.scopes[g.scopes.len - 1].gsv = gs_view(g, a, init, if is_ref { mk(g, TK.Ref, t, 0) } else { t });
     g.scopes[g.scopes.len - 1].fadapt = tn < 0 && !mutable && t == g.t_f64 && float_adapts(g, a, init);
+    // An unmutated let of an integer constant expression is a named constant (§3.1).
+    if !is_ref && !mutable && init >= 0 && names.n == 1 && is_int(g, t) && int_shape(g, a, src, init, 0) && let_only_read(g, a, src, hast::at(a, names, 0), pos) { g.scopes[g.scopes.len - 1].cinit = init; g.scopes[g.scopes.len - 1].cadapt = tn < 0; }
     // An unmarked borrow grants append, or read when read-only (§9.6).
     if is_ref { g.scopes[g.scopes.len - 1].right = if ro { 1 } else { 2 }; }
     if tn >= 0 { let dt = resolve(g, a, src, tn); if (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && g.types[dt].b > 1 && g.types[dt].a >= 0 { g.scopes[g.scopes.len - 1].right = g.types[dt].b; g.scopes[g.scopes.len - 1].wright = true; } if is_rel(g, dt) && g.types[dt].d != 0 { into_pool(g, a, src, init, g.types[dt].d); } }   // (a reference declared with a right grants it, one without takes its initializer's, §9.7; a pool-relative one points into its pool, §3.9)

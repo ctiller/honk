@@ -121,3 +121,103 @@ fn judge_nonneg(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         }
     }
 }
+
+// Whether every use of the let named tok, declared at pos, reads its value
+// where nothing can bind it by reference; only such a let may be a named
+// constant (§3.1: its contents are not mutated; §3.8: a destination
+// expecting a reference binds an lvalue without `&`). Every plain name
+// spelled as tok after pos in the function declaring it (nested functions
+// included) counts as a use, whatever it resolves to, so a shadowing
+// binding's uses only make this stricter. A use reads only as an operand
+// of an arithmetic, bitwise, comparison or logical operator or of an `as`
+// to a primitive type; an index, slice or range bound; an array size, fill
+// count or capacity; a match pattern; an interpolation (unless a format
+// hook takes a writable reference); the value an `=` or compound
+// assignment stores (§4.4: an overwrite copy; `.=` rebinds); or the
+// initializer of a let or var whose type is primitive or inferred (a
+// fixed-size value is then copied, §3.8). Any other use disqualifies it.
+fn let_only_read(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, pos: i64) -> bool {
+    var lo = 0;
+    var hi = src.len;
+    for d in 0..a.decls.len {
+        match a.decls[d].d {
+            Fn f => {
+                if f.f.body < 0 { continue; }
+                let b = a.nodes[f.f.body];
+                if b.pos <= pos && pos < b.end && b.pos >= lo && b.end <= hi { lo = b.pos; hi = b.end; }
+            },
+            _ => {},
+        }
+    }
+    var uses: i64[>..] = [];
+    for i in 0..a.nodes.len { if a.nodes[i].pos >= pos && a.nodes[i].pos < hi && names_tok(a, src, i, tok) { uses.push(i); } }
+    if uses.len == 0 { return true; }
+    let fmt = format_writes(g, a, src);
+    for i in 0..a.nodes.len {
+        let n = a.nodes[i];
+        if n.pos < lo || n.pos >= hi { continue; }
+        match n.e {
+            Binary b => { if value_op(b.op) { read_at(uses, b.lhs); read_at(uses, b.rhs); } },
+            Unary u => { if u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot || u.op == htok::Kind.Not { read_at(uses, u.expr); } },
+            As x => { if prim_type(a, x.ty) { read_at(uses, x.expr); } },
+            Index x => { read_at(uses, x.idx); },
+            Slice x => { read_at(uses, x.lo); read_at(uses, x.hi); },
+            Range r => { read_at(uses, r.lo); read_at(uses, r.hi); },
+            ArrayLit l => { read_at(uses, l.count); read_at(uses, l.cap); },
+            FStr f => { if !fmt { for k in 0..f.parts.n { read_at(uses, hast::at(a, f.parts, k)); } } },
+            Assign x => { if x.op != htok::Kind.DotAssign { for k in 0..x.rhs.n { read_at(uses, hast::at(a, x.rhs, k)); } } },
+            VarDecl v => { if !v.rebind && (v.ty < 0 || prim_type(a, v.ty)) { for k in 0..v.inits.n { read_at(uses, hast::at(a, v.inits, k)); } } },
+            _ => {},
+        }
+    }
+    for t in 0..a.types.len {
+        if a.types[t].pos < lo || a.types[t].pos >= hi { continue; }
+        match a.types[t].t { Array x => { read_at(uses, x.size); }, _ => {} }
+    }
+    for r in 0..a.arms.len {
+        if a.arms[r].pos < lo || a.arms[r].pos >= hi { continue; }
+        let items = a.arms[r].items;
+        for k in 0..items.n { let it = a.patitems[hast::at(a, items, k)]; read_at(uses, it.lo); read_at(uses, it.hi); }
+    }
+    for u in uses { if u >= 0 { return false; } }
+    return true;
+}
+
+// Marks node e read, when it is one of uses.
+fn read_at(uses: i64[>..]&, e: i64) {
+    if e < 0 { return; }
+    for j in 0..uses.len { if uses[j] == e { uses[j] = -1; } }
+}
+
+// Whether op computes a value from its operands' values (§6.1).
+fn value_op(op: htok::Kind) -> bool {
+    return op == htok::Kind.Plus || op == htok::Kind.Minus || op == htok::Kind.Mul || op == htok::Kind.Div || op == htok::Kind.Mod
+        || op == htok::Kind.Eq || op == htok::Kind.Neq || op == htok::Kind.Lt || op == htok::Kind.Gt || op == htok::Kind.LtEq || op == htok::Kind.GtEq
+        || op == htok::Kind.Shl || op == htok::Kind.Shr || op == htok::Kind.BitAnd || op == htok::Kind.BitOr || op == htok::Kind.Xor
+        || op == htok::Kind.AndAnd || op == htok::Kind.OrOr;
+}
+
+// Whether type node t is a primitive type (bool, varint, i8 .. f64).
+fn prim_type(a: hast::Ast&, t: i64) -> bool {
+    if t < 0 { return false; }
+    match a.types[t].t { Prim _ => { return true; }, _ => {} }
+    return false;
+}
+
+// Whether e is the plain name tok names.
+fn names_tok(a: hast::Ast&, src: const u8[:], e: i64, tok: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e { Ident q => { return q.name.parts == 1 && !q.name.global && same_name(a, src, q.name.tok, tok); }, _ => {} }
+    return false;
+}
+
+// Whether a format hook (§3.7) takes the value it formats by writable reference.
+fn format_writes(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.name < 0 || fi.n != 2 || name_text(a, src, fi.name) != "format" { continue; }
+        let t = g.pinfo[fi.first + 1].ty;
+        if t >= 0 && g.types[t].k == TK.Ref && g.types[t].b != 1 { return true; }
+    }
+    return false;
+}

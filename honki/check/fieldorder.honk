@@ -1,0 +1,186 @@
+// The order a struct or variant literal constructs its fields in (language
+// §4.2, §2.5, §3.2): a DAG over its field steps (supplied initializers and
+// omitted defaults) with declaration-order edges between two steps either
+// of which is not free (impure, performing a runtime Check or a nonlocal
+// exit, or of a variable-size layout dependency) and written-order edges
+// between supplied initializers. A cycle is an error; a literal written out
+// of declaration order runs the walk recorded in Prog.fo.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .array;
+import .relref;
+import .literals;
+
+// A literal e of s's fields written out of declaration order: its DAG's
+// topological walk recorded (Prog.fo: e, n, then the n fields in the order
+// they run), or a cycle reported.
+fn check_init_order(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: SInfo, inits: hast::List) {
+    if failed(g) { return; }
+    let n = s.n;
+    var at: i64[>..] = [];     // per field: its written index, or -1 (omitted)
+    for j in 0..n { at.push(-1); }
+    var prev = -1;
+    var permuted = false;
+    for i in 0..inits.n {
+        let k = init_field(g, a, src, s, a.inits[hast::at(a, inits, i)].name);
+        if k < 0 { continue; }
+        at[k] = i;
+        if k < prev { permuted = true; }
+        prev = k;
+    }
+    if !permuted { return; }
+    // Which steps are free; a variable-size field, and every field after
+    // one, depends on its layout.
+    var free: bool[>..] = [];
+    var seq = false;
+    for j in 0..n {
+        let f = g.flds[s.first + j];
+        if f.ty >= 0 && non_fixed(g, f.ty) { seq = true; }
+        let stored_checked = f.ty >= 0 && (is_rel(g, f.ty) || (g.types[f.ty].k == TK.Arr && g.types[f.ty].b == A_LIMITED));
+        let x = if at[j] >= 0 { a.inits[hast::at(a, inits, at[j])].val } else { f.default };
+        free.push(!seq && !stored_checked && (x < 0 || free_expr(g, a, src, x, 0)));
+    }
+    // Kahn's walk, the earliest declared step first among those ready.
+    var done: bool[>..] = [];
+    for j in 0..n { done.push(false); }
+    var walk: i64[>..] = [];
+    for q in 0..n {
+        var pick = -1;
+        for j in 0..n { if pick < 0 && !done[j] && ready(at, free, done, j) { pick = j; } }
+        if pick < 0 { cycle_error(g, a, src, s, inits, at); return; }
+        done[pick] = true;
+        walk.push(pick);
+    }
+    g.fo.push(e); g.fo.push(n);
+    for q in 0..n { g.fo.push(walk[q]); }
+}
+
+// Whether step j has no unrun predecessor: no supplied initializer written
+// before it, nor a step declared before it where either is not free.
+fn ready(at: i64[>..]&, free: bool[>..]&, done: bool[>..]&, j: i64) -> bool {
+    for i in 0..at.len {
+        if done[i] || i == j { continue; }
+        if at[j] >= 0 && at[i] >= 0 && at[i] < at[j] { return false; }
+        if i < j && (!free[i] || !free[j]) { return false; }
+    }
+    return true;
+}
+
+// The first initializer written after one declared later: the cycle, reported.
+fn cycle_error(g: Prog&, a: hast::Ast&, src: const u8[:], s: SInfo, inits: hast::List, at: i64[>..]&) {
+    var last = -1;
+    var last_name = -1;
+    for i in 0..inits.n {
+        let fi = a.inits[hast::at(a, inits, i)];
+        let k = init_field(g, a, src, s, fi.name);
+        if k < 0 { continue; }
+        if k < last {
+            var m: u8[>..] = [];
+            format(m, f"field initializers must follow declaration order: {name_text(a, src, fi.name)} comes before {name_text(a, src, last_name)} (reordering may cross a side effect, runtime check, nonlocal exit, or variable-size layout)");
+            error(g, a.nodes[fi.val].pos, m);
+            return;
+        }
+        last = k;
+        last_name = fi.name;
+    }
+}
+
+// Whether evaluating e is free: pure, check-free and completing (§4.2):
+// a literal or constant expression, a name or a field of one, an
+// unchecked cast, comparisons and logic of free operands, literals of
+// them, branches of them, or a call of a function whose body is free.
+fn free_expr(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 8 { return false; }
+    // (a constant division may divide by zero, Check::divide, §6.2)
+    if flexible(a, e) && !divides(a, e) { return true; }
+    match a.nodes[e].e {
+        IntLit _ => { return true; }, FltLit _ => { return true; }, BoolLit _ => { return true; },
+        StrLit _ => { return true; }, NullLit => { return true; }, Ident _ => { return true; },
+        Dot d => { return free_expr(g, a, src, d.obj, depth + 1); },
+        As c => { return c.unchecked && free_expr(g, a, src, c.expr, depth + 1); },
+        Unary u => {
+            let neg = u.op == htok::Kind.Minus && is_float(g, settle(g, g.nty[u.expr]));   // (signed negation may overflow)
+            return (u.op == htok::Kind.Not || u.op == htok::Kind.BitNot || neg) && free_expr(g, a, src, u.expr, depth + 1);
+        },
+        Binary b => {
+            // Comparisons, logic, bitwise operations and shifts (whose
+            // counts are masked) check nothing; arithmetic checks only a
+            // signed overflow or an integer division (§6.2).
+            let o = b.op;
+            let logic = o == htok::Kind.AndAnd || o == htok::Kind.OrOr || o == htok::Kind.BitAnd || o == htok::Kind.BitOr || o == htok::Kind.Xor || o == htok::Kind.Shl || o == htok::Kind.Shr;
+            let t = settle(g, g.nty[b.lhs]);
+            let wraps = t >= 0 && (is_float(g, t) || (is_int(g, t) && !signed_ik(ik(g, t)) && o != htok::Kind.Div && o != htok::Kind.Mod));
+            let arith = o == htok::Kind.Plus || o == htok::Kind.Minus || o == htok::Kind.Mul || o == htok::Kind.Div || o == htok::Kind.Mod;
+            return (is_cmp(o) || logic || (arith && wraps)) && free_expr(g, a, src, b.lhs, depth + 1) && free_expr(g, a, src, b.rhs, depth + 1);
+        },
+        StructLit l => { for i in 0..l.inits.n { if !free_expr(g, a, src, a.inits[hast::at(a, l.inits, i)].val, depth + 1) { return false; } } return true; },
+        ArrayLit l => { if l.fill >= 0 || l.cap >= 0 { return false; } for i in 0..l.elems.n { if !free_expr(g, a, src, hast::at(a, l.elems, i), depth + 1) { return false; } } return true; },
+        Block b => { return !b.keyword && b.stmts.n == 0 && free_expr(g, a, src, b.tail, depth + 1); },
+        If x => { return free_expr(g, a, src, x.cond, depth + 1) && free_expr(g, a, src, x.then_b, depth + 1) && free_expr(g, a, src, x.else_b, depth + 1); },
+        Call c => {
+            for i in 0..c.args.n { if !free_expr(g, a, src, hast::at(a, c.args, i), depth + 1) { return false; } }
+            if c.trailing >= 0 { return false; }
+            // (the function the call resolved to; a capability member's,
+            // a builtin's or a method call is not free)
+            if g.nres[e] != R_FN || g.naux[e] < 0 || g.naux[e] >= g.fns.len { return false; }
+            let fi = g.fns[g.naux[e]];
+            return fi.decl >= 0 && fi.kind == hast::FnKind.Plain && free_body(g, a, src, fi.decl, depth + 1) && free_defaults(g, a, src, fi.decl, c.args.n, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether function declaration d's body is free: its lets' initializers,
+// its returned value and its tail all free.
+fn free_body(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, depth: i64) -> bool {
+    var body = -1;
+    match a.decls[d].d { Fn f => { body = f.f.body; }, _ => { return false; } }
+    if body < 0 { return false; }
+    match a.nodes[body].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let x = hast::at(a, b.stmts, i);
+                match a.nodes[x].e {
+                    VarDecl v => { for k in 0..v.inits.n { if !free_expr(g, a, src, hast::at(a, v.inits, k), depth) { return false; } } },
+                    Return r => { if r.from.tok >= 0 { return false; } for k in 0..r.vals.n { if !free_expr(g, a, src, hast::at(a, r.vals, k), depth) { return false; } } },
+                    _ => { return false; },
+                }
+            }
+            return b.tail < 0 || free_expr(g, a, src, b.tail, depth);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The record of literal e's walk in Prog.fo, or -1 (declaration order).
+fn field_walk(g: Prog&, e: i64) -> i64 {
+    var i = 0;
+    while i + 1 < g.fo.len { if g.fo[i] == e { return i; } i += 2 + g.fo[i + 1]; }
+    return -1;
+}
+
+// Whether the defaults of declaration d's parameters from the n-th on, run
+// for a call writing n arguments (§7.1), are free.
+fn free_defaults(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, n: i64, depth: i64) -> bool {
+    match a.decls[d].d {
+        Fn f => { for i in n..f.f.params.n { let x = a.params[hast::at(a, f.f.params, i)].default; if x >= 0 && !free_expr(g, a, src, x, depth) { return false; } } },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether constant expression e divides or takes a remainder.
+fn divides(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Binary b => { return b.op == htok::Kind.Div || b.op == htok::Kind.Mod || divides(a, b.lhs) || divides(a, b.rhs); },
+        Unary u => { return divides(a, u.expr); },
+        _ => {},
+    }
+    return false;
+}

@@ -2,15 +2,20 @@
 // resume its caller. One whose every path ends execution (exit,
 // native_stack_overflow_abort), loops forever, ends in unwind, or calls
 // only functions that do not resume, does not: a call of it is a value of type never. A plain return
-// anywhere in it resumes; a capability member's call, abort's included,
-// is assumed to; and a call back into the cycle being judged is assumed to.
+// anywhere in it resumes; a capability member's call resumes unless its
+// `ensures` is constant false (abort and Check's members, effects §3.3);
+// and a call back into the cycle being judged is assumed to.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .effects;
+import .dispatch;
 import .decls;
 import .generic;
 import .stmt;
+import .expr;
+import .consts;
 
 // Whether function f cannot resume its caller (memo in Prog.nores: 0
 // unknown, 1 being judged, 2 resumes, 3 does not).
@@ -119,7 +124,13 @@ fn never_completes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, fname: con
 // of its name none of which resumes.
 fn call_never(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> bool {
     var tok = -1;
-    match a.nodes[callee].e { Ident x => { tok = leaf(x.name); }, _ => { return false; } }
+    match a.nodes[callee].e {
+        Ident x => {
+            tok = leaf(x.name);
+            if x.name.parts >= 2 && find_cap(g, a, src, tok - 2) >= 0 { return member_never(g, a, src, tok - 2, tok); }
+        },
+        _ => { return false; },
+    }
     let nm = name_text(a, src, tok);
     // A function-value parameter of the instance judged: what it is bound
     // to (§7.6).
@@ -145,7 +156,76 @@ fn call_never(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> bool {
         if !no_resume(g, a, src, f) { return false; }
     }
     if found { return true; }
-    return nm == "exit" || nm == "native_stack_overflow_abort";
+    return nm == "exit" || nm == "native_stack_overflow_abort" || nm == "abort";
+}
+
+// Whether capability ct's member mt never resumes: its `ensures` is
+// constant false, as the prelude's members' are (§7.3, effects §3.3).
+fn member_never(g: Prog&, a: hast::Ast&, src: const u8[:], ct: i64, mt: i64) -> bool {
+    if ct < 0 { return false; }
+    let c = find_cap(g, a, src, ct);
+    if c < 0 { return false; }
+    let m = find_member(g, a, src, c, mt);
+    return m >= 0 && mem_never(g, a, src, m);
+}
+
+// Whether member m's `ensures` is constant false: the prelude's members',
+// or one whose clause evaluates so at compile time (§7.3, §3.1).
+fn mem_never(g: Prog&, a: hast::Ast&, src: const u8[:], m: i64) -> bool {
+    let md = g.mems[m].decl;
+    if md < 0 { return true; }
+    match a.decls[md].d {
+        Fn f => {
+            for i in 0..f.f.contracts.n {
+                let k = a.contracts[hast::at(a, f.f.contracts, i)];
+                if k.kind == hast::ContractKind.Ensures {
+                    // (its names resolve where the capability is declared,
+                    // not among the caller's locals, its own parameters and
+                    // `result` first, none a constant, §11.1, §7.3)
+                    let sf = g.sfloor; g.sfloor = g.scopes.len; g.no_up++;
+                    let mark = g.scopes.len;
+                    let mi = g.mems[m];
+                    if mi.pfirst < 0 && f.f.params.n > 0 { g.sfloor = sf; g.no_up--; return false; }
+                    if mi.pfirst >= 0 { for j in 0..mi.pn { g.scopes.push(Scope { name: g.pinfo[mi.pfirst + j].name, ty: g.pinfo[mi.pfirst + j].ty, offset: -1, mutable: false, is_ref: false }); } }
+                    g.scopes.push(Scope { name: -2, ty: mi.ret, offset: -1, mutable: false, is_ref: false });
+                    let known, v = const_bool(g, a, src, k.expr, 0);
+                    g.scopes.resize(mark);
+                    g.sfloor = sf; g.no_up--;
+                    if known && !v { return true; }
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The value of e where it is a compile-time constant bool: `true`,
+// `false`, `!`, `&&`, `||` of such, or a comparison of integer constant
+// expressions (§3.1); known false otherwise.
+fn const_bool(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> bool, bool {
+    if e < 0 || depth > 16 { return false, false; }
+    match a.nodes[e].e {
+        BoolLit b => { return true, b.v; },
+        Unary u => { if u.op == htok::Kind.Not { let k, v = const_bool(g, a, src, u.expr, depth + 1); return k, !v; } },
+        Binary b => {
+            if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                let lk, lv = const_bool(g, a, src, b.lhs, depth + 1);
+                let rk, rv = const_bool(g, a, src, b.rhs, depth + 1);
+                if !lk || !rk { return false, false; }
+                return true, if b.op == htok::Kind.AndAnd { lv && rv } else { lv || rv };
+            }
+            if is_cmp(b.op) && int_shape(g, a, src, b.lhs, 0) && int_shape(g, a, src, b.rhs, 0) && !failed(g) {
+                let ok1, l = const_int(g, a, src, b.lhs, "a constant", 0);
+                let ok2, r = const_int(g, a, src, b.rhs, "a constant", 0);
+                if !ok1 || !ok2 { return false, false; }
+                let o = b.op;
+                return true, if o == htok::Kind.Eq { l == r } else if o == htok::Kind.Neq { l != r } else if o == htok::Kind.Lt { l < r } else if o == htok::Kind.LtEq { l <= r } else if o == htok::Kind.Gt { l > r } else { l >= r };
+            }
+        },
+        _ => {},
+    }
+    return false, false;
 }
 
 // The function a function-value type parameter named tok is bound to in
@@ -161,4 +241,13 @@ fn bound_fn(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
         return if v <= -2 && fbind_kind(v) == 0 { -2 - fbind_x(v) } else { -1 };
     }
     return -1;
+}
+
+// Whether call e of f cannot resume: f cannot, nor can any case function
+// a dispatching call may reach (§7.3, §8.2).
+fn call_no_resume(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64) -> bool {
+    let d = disp_of(g, e);
+    if d < 0 { return no_resume(g, a, src, f); }
+    for i in 0..g.disp[d + 2] { let k = g.disp[d + 3 + i]; if k >= 0 && !no_resume(g, a, src, k) { return false; } }
+    return true;
 }
