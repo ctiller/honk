@@ -1,0 +1,260 @@
+// What a handler keeps (effects §3.7, language §9.2): a named handler's
+// member storing one of its reference parameters into the handler's state
+// keeps it as long as the instance lives, so the argument a perform gives
+// that parameter must outlive the instance: given directly, through a
+// function passing its own parameter on, or as a part a format overload
+// is handed (§3.7). Each store is reported where the member makes it.
+//
+// Handlers are checked after function bodies, so each body records its
+// sites, and the stores are judged once every body is: a site whose
+// capability's instance the function installs itself is judged against
+// that instance; otherwise the function keeps what the site keeps, and its
+// own callers judge that (§9.2: parameters take their roots from each call
+// site).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .roots;
+import .places;
+import .expr;
+import .formats;
+import .instances;
+import .capstate;
+
+// A store `l .= r` or `l = r` in the body of a named handler's member:
+// state parameter into which l leads, from the member's parameter r names
+// (both as resolved), on Prog.mstore: quads (handler, capability member,
+// its parameter, the node r).
+fn note_member_store(g: Prog&, a: hast::Ast&, op: htok::Kind, l: i64, r: i64) {
+    if g.ctl_han < 0 || g.hscope == 0 || failed(g) { return; }
+    let pr = place_root(a, l);
+    let k = if pr >= 0 { scope_of(g, pr) } else { -1 };
+    if k < g.hbase || k >= g.hscope { return; }
+    match a.nodes[r].e { Ident _ => {}, _ => { return; } }
+    let j = scope_of(g, r);
+    let n = g.mems[g.ctl_m].pn;
+    if j < g.ctl_pbase || j >= g.ctl_pbase + n { return; }
+    // (`=` copies a value: only one holding views keeps any)
+    if op != htok::Kind.DotAssign && !holds_view(g, g.nty[r]) && !g.scopes[j].is_ref { return; }
+    g.mstore.push(g.ctl_han); g.mstore.push(g.ctl_m); g.mstore.push(j - g.ctl_pbase); g.mstore.push(r);
+}
+
+// Records a site of the function being checked: target (a function, or
+// capability member m as -2 - m) given, for its parameter i, a value
+// rooted at r.
+fn note_site(g: Prog&, target: i64, i: i64, r: Root) {
+    let c = g.cur;
+    if c < 0 || (r.depth < 0 && i >= 0) || failed(g) { return; }
+    // A parameter of the function's own: the caller's storage (depth 0).
+    var cls = -1;
+    if r.depth == 0 && i >= 0 {
+        let fi = g.fns[c];
+        for j in 0..fi.n { if g.pinfo[fi.first + j].name == r.name { cls = j; } }
+        if cls < 0 { return; }
+    }
+    let off = g.kenv.len;
+    for k in g.sfloor..g.scopes.len {
+        let t = g.scopes[k].ty;
+        // (one a `with` installs: a capability's own instance is its caller's)
+        if t >= 0 && g.types[t].k == TK.Inst && g.insts[g.types[t].a].node >= 0 { g.kenv.push(g.types[t].a); g.kenv.push(g.scopes[k].depth); }
+    }
+    g.ksites.push(c); g.ksites.push(target); g.ksites.push(i); g.ksites.push(cls); g.ksites.push(r.depth);
+    g.ksites.push(off); g.ksites.push((g.kenv.len - off) / 2);
+}
+
+// The root of argument x given for a parameter of type pt: storage lent
+// to a reference parameter is rooted where it lies, a value made for it
+// is a temporary.
+fn kept_root(g: Prog&, a: hast::Ast&, x: i64, pt: i64) -> Root {
+    let xt = g.nty[x];
+    if pt >= 0 && g.types[pt].k == TK.Ref && xt >= 0 && g.types[xt].k != TK.Ref && g.types[xt].k != TK.Opt && !g.nref[x] {
+        if is_place(g, a, x) { return owner(g, a, x); }
+        return Root { depth: g.depth, name: -1 };
+    }
+    return root(g, a, x);
+}
+
+// A perform of capability member m with args.
+fn perform_kept(g: Prog&, a: hast::Ast&, m: i64, args: hast::List) {
+    let mi = g.mems[m];
+    if mi.pfirst < 0 || failed(g) { return; }
+    for i in 0..args.n {
+        let pt = g.pinfo[mi.pfirst + i].ty;
+        if i < mi.pn && (g.types[pt].k == TK.Ref || holds_view(g, pt)) { note_site(g, -2 - m, i, kept_root(g, a, hast::at(a, args, i), pt)); }
+    }
+}
+
+// A call of function f with args.
+fn call_kept(g: Prog&, a: hast::Ast&, f: i64, args: hast::List) {
+    if f < 0 || failed(g) { return; }
+    let fi = g.fns[f];
+    // (the call itself: what f keeps of its own)
+    note_site(g, f, -1, static_root());
+    for i in 0..args.n {
+        if i >= fi.n { break; }
+        let pt = g.pinfo[fi.first + i].ty;
+        if g.types[pt].k == TK.Ref || holds_view(g, pt) { note_site(g, f, i, kept_root(g, a, hast::at(a, args, i), pt)); }
+    }
+}
+
+// Part p of an interpolated literal: each format overload rendering it is
+// handed what it renders where that lies (§3.7).
+fn fstr_kept(g: Prog&, a: hast::Ast&, p: i64) {
+    if g.nty[p] < 0 || failed(g) { return; }
+    // (a varint renders as the i64 it decodes to, §3.6)
+    let pt = settle(g, g.nty[p]);
+    let vi = is_varint(g, pt) || ((g.types[pt].k == TK.Ref || g.types[pt].k == TK.Opt) && is_varint(g, g.types[pt].a));
+    let hm = g.hk_top;
+    render_hooks(g, if vi { g.t_i64 } else { g.nty[p] }, 0, hm);
+    let he = g.hk_top;
+    for q in hm..he {
+        let h = g.hk_stack[q];
+        if g.fns[h].n >= 2 { note_site(g, h, 1, part_root(g, a, p, g.pinfo[g.fns[h].first + 1].ty)); }
+    }
+    g.hk_top = hm;
+}
+
+// Where the value of type ht a part p holds lies: behind a reference,
+// where that points; within the value, where p lies, or a temporary when
+// p is no storage of that type: a value computed, a varint's decoded
+// value, a fixed-mode ADT's payload, rendered from a copy (§3.6, §3.7).
+fn part_root(g: Prog&, a: hast::Ast&, p: i64, ht: i64) -> Root {
+    let pt = settle(g, g.nty[p]);
+    let h = settle(g, if ht >= 0 && g.types[ht].k == TK.Ref { g.types[ht].a } else { ht });
+    let temp = Root { depth: g.depth, name: -1 };
+    let u = g.types[pt];
+    if u.k == TK.Ref || u.k == TK.Opt {
+        // (a varint is decoded to a value of its own)
+        if is_varint(g, u.a) { return temp; }
+        return root(g, a, p);
+    }
+    if u.k == TK.Slice || is_varint(g, g.nty[p]) { return if is_varint(g, g.nty[p]) { temp } else { root(g, a, p) }; }
+    var r = static_root();
+    let inl, behind = occurs(g, pt, h, 0);
+    if inl { r = if is_place(g, a, p) && !(u.k == TK.Enum && u.b == 0 && pt != h) { part_owner(g, a, p) } else { temp }; }
+    if behind { r = deeper(r, root(g, a, p)); }
+    return r;
+}
+
+// The storage place p lies in: a narrowed optional reference on its path
+// reads what it names (§3.8).
+fn part_owner(g: Prog&, a: hast::Ast&, p: i64) -> Root {
+    match a.nodes[p].e {
+        Ident _ => { let k = scope_of(g, p); if k >= 0 && !g.scopes[k].is_ref && g.types[settle(g, g.scopes[k].ty)].k == TK.Opt { return root(g, a, p); } },
+        Dot d => {
+            if g.nref[p] { return owner(g, a, p); }
+            let ot = g.nty[d.obj];
+            if ot >= 0 && (g.types[settle(g, ot)].k == TK.Opt || g.types[settle(g, ot)].k == TK.Ref) { return root(g, a, d.obj); }
+            if is_place(g, a, d.obj) { return part_owner(g, a, d.obj); }
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[settle(g, ot)].k != TK.Slice && is_place(g, a, x.obj) { return part_owner(g, a, x.obj); }
+        },
+        _ => {},
+    }
+    return owner(g, a, p);
+}
+
+// Whether a value of type t holds one of type h within itself, and
+// whether it does behind a reference or slice.
+fn occurs(g: Prog&, t: i64, h: i64, depth: i64) -> bool, bool {
+    if t < 0 || depth > 12 { return false, false; }
+    let st = settle(g, t);
+    if st == h { return true, false; }
+    let u = g.types[st];
+    var inl = false;
+    var behind = false;
+    match u.k {
+        Ref => { let i2, b2 = occurs(g, u.a, h, depth + 1); behind = i2 || b2; },
+        Opt => { let i2, b2 = occurs(g, u.a, h, depth + 1); behind = i2 || b2; },
+        Slice => { let i2, b2 = occurs(g, u.a, h, depth + 1); behind = i2 || b2; },
+        Array => { let i2, b2 = occurs(g, u.a, h, depth + 1); inl = i2; behind = b2; },
+        Arr => { let i2, b2 = occurs(g, u.a, h, depth + 1); inl = i2; behind = b2; },
+        Struct => { let si = g.structs[u.a]; for k in 0..si.n { let i2, b2 = occurs(g, g.flds[si.first + k].ty, h, depth + 1); inl = inl || i2; behind = behind || b2; } },
+        Enum => { let en = g.enums[u.a]; for v in 0..en.n { let vi = g.vars[en.first + v]; for k in 0..vi.fn_ { let i2, b2 = occurs(g, g.flds[vi.ffirst + k].ty, h, depth + 1); inl = inl || i2; behind = behind || b2; } } },
+        Variant => { let vi = g.vars[g.enums[u.a].first + u.b]; for k in 0..vi.fn_ { let i2, b2 = occurs(g, g.flds[vi.ffirst + k].ty, h, depth + 1); inl = inl || i2; behind = behind || b2; } },
+        _ => {},
+    }
+    return inl, behind;
+}
+
+// Once every body and handler is checked: what each function keeps, to a
+// fixpoint, then each site judged.
+fn judge_kept(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    if failed(g) { return; }
+    var grew = true;
+    while grew {
+        grew = false;
+        var s = 0;
+        while s < g.ksites.len { if site_kept(g, a, src, s, false) { grew = true; } s += 7; }
+    }
+    var s = 0;
+    while s < g.ksites.len && !failed(g) { site_kept(g, a, src, s, true); s += 7; }
+}
+
+// Site s: what its target keeps of the value, and what the target keeps
+// of its own (cls -1 of keeps). Judged where the function installs the
+// instance (when judge), else kept by the function; whether that grew.
+fn site_kept(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, judge: bool) -> bool {
+    let c = g.ksites[s];
+    let t = g.ksites[s + 1];
+    let i = g.ksites[s + 2];
+    let cls = g.ksites[s + 3];
+    let d = g.ksites[s + 4];
+    var grew = false;
+    if t <= -2 { return reach(g, a, src, s, -2 - t, i, cls, d, judge); }
+    var q = 0;
+    let n = g.keeps.len;
+    while q < n {
+        if g.keeps[q] == t {
+            let m = g.keeps[q + 1];
+            let mi = g.keeps[q + 2];
+            let ks = g.keeps[q + 3];
+            // (its own storage: the caller's local; a parameter of it: this argument)
+            if ks < 0 && i < 0 { if reach(g, a, src, s, m, mi, -1, 1 << 40, judge) { grew = true; } }
+            else if ks >= 0 && ks == i { if reach(g, a, src, s, m, mi, cls, d, judge) { grew = true; } }
+        }
+        q += 4;
+    }
+    return grew;
+}
+
+// Site s gives capability member m's parameter i a value of class cls
+// (a parameter of the site's function, or -1 for storage at depth d).
+fn reach(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, m: i64, i: i64, cls: i64, d: i64, judge: bool) -> bool {
+    let c = g.ksites[s];
+    var cap = -1;
+    for k in 0..g.caps.len { if m >= g.caps[k].first && m < g.caps[k].first + g.caps[k].n { cap = k; } }
+    if cap < 0 { return false; }
+    // The innermost instance of cap the function installs here.
+    var inst = -1;
+    var idepth = 0;
+    let off = g.ksites[s + 5];
+    for k in 0..g.ksites[s + 6] { let x = g.kenv[off + 2 * k]; if inst_is(g, x, cap) { inst = x; idepth = g.kenv[off + 2 * k + 1]; } }
+    if inst >= 0 {
+        if !judge || g.insts[inst].han < 0 || cls >= 0 || d <= idepth { return false; }
+        var q = 0;
+        while q < g.mstore.len {
+            if g.mstore[q] == g.insts[inst].han && g.mstore[q + 1] == m && g.mstore[q + 2] == i {
+                let v = g.mstore[q + 3];
+                var msg: u8[>..] = [];
+                msg.append("storing a reference rooted at ");
+                msg.append(src[a.nodes[v].pos..a.nodes[v].end]);
+                msg.append(", which does not outlive the destination");
+                error(g, a.nodes[v].pos, msg);
+                return false;
+            }
+            q += 4;
+        }
+        return false;
+    }
+    if judge { return false; }
+    // Kept by the function, for its callers to judge.
+    var q = 0;
+    while q < g.keeps.len { if g.keeps[q] == c && g.keeps[q + 1] == m && g.keeps[q + 2] == i && g.keeps[q + 3] == cls { return false; } q += 4; }
+    g.keeps.push(c); g.keeps.push(m); g.keeps.push(i); g.keeps.push(cls);
+    return true;
+}
