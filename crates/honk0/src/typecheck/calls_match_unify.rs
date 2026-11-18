@@ -21,9 +21,10 @@ impl<'a> TypeCheck<'a> {
         av: &mut Val,
         b: &mut Vec<(String, TypeId)>,
         tier: &mut i32,
+        declaration: Option<FnId>,
     ) -> Option<TypeId> {
         let nbind = b.len();
-        if let Some(ct) = self.unify_arg_raw(pt, av, b, tier) {
+        if let Some(ct) = self.unify_arg_raw(pt, av, b, tier, declaration) {
             return Some(ct);
         }
         if let Some(av_ty) = av.ty
@@ -31,7 +32,7 @@ impl<'a> TypeCheck<'a> {
         {
             b.truncate(nbind);
             let mut dv = self.decay_ref(av);
-            if let Some(ct) = self.unify_arg_raw(pt, &mut dv, b, tier) {
+            if let Some(ct) = self.unify_arg_raw(pt, &mut dv, b, tier, None) {
                 return Some(ct);
             }
         }
@@ -44,9 +45,18 @@ impl<'a> TypeCheck<'a> {
         av: &mut Val,
         b: &mut Vec<(String, TypeId)>,
         tier: &mut i32,
+        declaration: Option<FnId>,
     ) -> Option<TypeId> {
         let written = pt;
         let pt_subst = self.subst(pt);
+        // Reuse fitting's substitution, before candidate-inferred bindings.
+        // Unresolved generic instances remain speculative during selection.
+        if let Some(sf) = declaration
+            && !self.has_generics(pt_subst)
+        {
+            let concrete = self.decl_type(written, pt_subst);
+            self.validate_type(concrete, self.ast.functions[sf].line, ValidPos::Param);
+        }
         let own = |tc: &mut TypeCheck<'_>, b: &mut [(String, TypeId)]| -> Option<TypeId> {
             let ct = tc.subst_own(pt_subst, b);
             Some(tc.decl_type(written, ct))
@@ -89,14 +99,14 @@ impl<'a> TypeCheck<'a> {
             let st = self.storage_type(av).unwrap();
             rv.ty = Some(self.ast.ref_to(st, self.ast.types[pt_subst].line, false));
             rv.lvalue = false;
-            return self.unify_arg_raw(pt, &mut rv, b, tier);
+            return self.unify_arg_raw(pt, &mut rv, b, tier, None);
         }
         // A temporary passed down to a const reference parameter (§9.2).
         if self.temp_binds_const_ref(av, pt_subst) {
             let mut rv = av.clone();
             let st = av.ty.unwrap();
             rv.ty = Some(self.ast.ref_to(st, self.ast.types[pt_subst].line, false));
-            return self.unify_arg_raw(pt, &mut rv, b, tier);
+            return self.unify_arg_raw(pt, &mut rv, b, tier, None);
         }
         let at = self.natural_type(av)?;
         let hadgen = self.has_generics(pt_subst);

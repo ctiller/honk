@@ -519,8 +519,11 @@ impl<'a> TypeCheck<'a> {
                     }
                     _ => return false,
                 };
-                // A fixed-mode enum with non-fixed payloads fails validation.
-                debug_assert!(varmode || allfixed);
+                // Invalid concrete declarations are diagnosed before fitting.
+                // A speculative generic candidate may still have this shape.
+                if !varmode && !allfixed {
+                    return false;
+                }
                 v.ty = Some(dt);
                 true
             }

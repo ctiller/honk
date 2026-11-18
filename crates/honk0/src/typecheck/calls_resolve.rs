@@ -696,7 +696,7 @@ impl<'a> TypeCheck<'a> {
                 tc.fitfail.clear();
                 let is_slice = p_ty.is_some_and(|t| matches!(tc.ast.types[t].kind, TypeKind::Slice { .. }));
                 if !is_slice { tc.no_array_join(&v); }
-                if tc.unify_arg(pt, &mut v, &mut nobindings, &mut tier).is_none() {
+                if tc.unify_arg(pt, &mut v, &mut nobindings, &mut tier, None).is_none() {
                     let pt_str = tc.type_str(pt);
                     let v_str = if tc.fitfail.is_empty() { format!("it is {}", tc.type_str(v.ty.unwrap())) } else { tc.fitfail.clone() };
                     tc.error(d, format!("the default of parameter {p_name} cannot be passed as {pt_str}: {v_str}"));

@@ -369,6 +369,7 @@ impl<'a> TypeCheck<'a> {
                 &mut argvals[i],
                 &mut mi.bindings,
                 &mut mi.tier,
+                Some(sf),
             );
             if ct.is_none() {
                 let st = self.subst_own(p_ty.unwrap(), &mut mi.bindings);

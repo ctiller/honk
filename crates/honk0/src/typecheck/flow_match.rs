@@ -37,20 +37,25 @@ impl<'a> TypeCheck<'a> {
         self.ast.nodes[scrutinee].expr_type = sv.ty;
         let st = sv.ty.unwrap();
 
-        let mut enumtype = None;
-        if let TypeKind::Ref { sub, optional, .. } = self.ast.types[st].kind {
+        let enumtype = if let TypeKind::Ref { sub, optional, .. } = self.ast.types[st].kind {
             if optional {
                 self.error(
                     m,
                     "optional value must be narrowed (if/guard/assert), not matched",
                 );
             }
-            if matches!(self.ast.types[sub].kind, TypeKind::Enum { .. }) {
-                enumtype = Some(sub);
+            match self.ast.types[sub].kind {
+                TypeKind::Enum { .. } => Some(sub),
+                TypeKind::Variant { adt, .. } => Some(adt),
+                _ => None,
             }
-        } else if matches!(self.ast.types[st].kind, TypeKind::Enum { .. }) {
-            enumtype = Some(st);
-        }
+        } else {
+            match self.ast.types[st].kind {
+                TypeKind::Enum { .. } => Some(st),
+                TypeKind::Variant { adt, .. } => Some(adt),
+                _ => None,
+            }
+        };
 
         for arm in &arms {
             if let Some(pat) = &arm.pat {
