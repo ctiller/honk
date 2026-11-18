@@ -1,0 +1,194 @@
+// Array branches joined at their minimum shape (language §6.4 rule 5,
+// §4.2): literal ones of one element type and different lengths at T[],
+// and a `[]` branch at the shape its siblings give it. Until they do, a
+// [] branch (one Prog.empties lists, or a break's value) has the
+// placeholder type Prog.t_empty.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .expr;
+import .pending;
+
+// Whether e is a literal array value: an array literal of literals ([]
+// among them), or branches (an if's, a match's arms, a statement-free
+// block's tail) all of them (§6.4 rule 6). Checking one again is safe.
+fn lit_leaves(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        ArrayLit l => {
+            if l.fill >= 0 || l.cap >= 0 { return false; }
+            for i in 0..l.elems.n { if !flexible(a, hast::at(a, l.elems, i)) { return false; } }
+            return true;
+        },
+        Block b => { return !b.keyword && b.stmts.n == 0 && lit_leaves(a, b.tail); },
+        If x => { return lit_leaves(a, x.then_b) && lit_leaves(a, x.else_b); },
+        Match m => {
+            if m.arms.n == 0 { return false; }
+            for i in 0..m.arms.n { let r = a.arms[hast::at(a, m.arms, i)]; if r.expansion >= 0 || !lit_leaves(a, r.body) { return false; } }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Lists e and the branches under it (Prog.empties): a [] there may wait
+// for its siblings' element type.
+fn mark_empties(g: Prog&, a: hast::Ast&, e: i64) {
+    if e < 0 { return; }
+    g.empties.push(e);
+    match a.nodes[e].e {
+        Block b => { if !b.keyword && b.stmts.n == 0 { mark_empties(g, a, b.tail); } },
+        If x => { mark_empties(g, a, x.then_b); mark_empties(g, a, x.else_b); },
+        Match m => { for i in 0..m.arms.n { let r = a.arms[hast::at(a, m.arms, i)]; if r.expansion < 0 { mark_empties(g, a, r.body); } } },
+        _ => {},
+    }
+}
+
+fn marked(g: Prog&, e: i64) -> bool {
+    for i in 0..g.empties.len { if g.empties[i] == e { return true; } }
+    return false;
+}
+
+// The minimum shape array branches of types x and y (xl, yl: whether
+// literal) join at: [] beside an array or a view, the shape holding both;
+// literals of one element type and different lengths, T[]. Else -1.
+fn lit_join(g: Prog&, x: i64, y: i64, xl: bool, yl: bool) -> i64 {
+    if x < 0 || y < 0 { return -1; }
+    if y == g.t_empty && x != g.t_empty { return lit_join(g, y, x, yl, xl); }
+    let u = g.types[y];
+    if x == g.t_empty {
+        if y == g.t_empty || y == g.t_never { return x; }
+        if u.k == TK.Arr || u.k == TK.Slice || (u.k == TK.Array && u.b == 0) { return y; }
+        if u.k == TK.Array && yl { return mk3(g, TK.Arr, u.a, A_VAR, 4294967295); }
+        return -1;
+    }
+    let v = g.types[x];
+    if xl && yl && u.k == TK.Array && v.k == TK.Array && u.b != v.b && settle(g, u.a) == settle(g, v.a) { return mk3(g, TK.Arr, u.a, A_VAR, 4294967295); }
+    return -1;
+}
+
+// Branch b, of type t, at the joined shape j: a literal one checked again.
+fn reshape(g: Prog&, a: hast::Ast&, src: const u8[:], b: i64, lit: bool, j: i64) {
+    if b >= 0 && lit && j != g.t_empty { check(g, a, src, b, j); }
+}
+
+// An if's branches tb and eb (of types t and f; tl, el: whether literal)
+// joined at their array shape (§6.4 rule 5), reshaped: its type; -1 when
+// they do not join so; t_unit when a [] among them takes none (reported).
+fn if_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, tb: i64, eb: i64, t: i64, f: i64, tl: bool, el: bool) -> i64 {
+    if (!tl && !el) || failed(g) { return -1; }
+    let j = lit_join(g, settle(g, t), settle(g, f), tl, el);
+    if j < 0 {
+        if t == g.t_empty || f == g.t_empty { no_sibling(g, a, e); return g.t_unit; }
+        return -1;
+    }
+    reshape(g, a, src, tb, tl, j);
+    reshape(g, a, src, eb, el, j);
+    return empty_out(g, a, e, j);
+}
+
+// A [] branch of e no sibling gives an element type: an error at it.
+fn no_sibling(g: Prog&, a: hast::Ast&, e: i64) {
+    if failed(g) { return; }
+    let x = bare_value(a, e);
+    error(g, a.nodes[if x >= 0 { x } else { e }].pos, "cannot infer the element type of []: a [] branch takes none from the other branches");
+}
+
+// The type t of e, a construct joining branches: a [] branch's
+// placeholder stays where e is itself a branch its siblings may type;
+// elsewhere nothing will, an error.
+fn empty_out(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> i64 {
+    if t != g.t_empty || marked(g, e) { return t; }
+    no_sibling(g, a, e);
+    return g.t_unit;
+}
+
+// The breaks' values vals[lo..hi] of a loop or block that took the
+// placeholder type: an error at the first [] among them.
+fn no_break_type(g: Prog&, a: hast::Ast&, lo: i64, hi: i64) {
+    if failed(g) { return; }
+    for i in lo..hi { if empty_lit(a, g.brk_vals[i]) { error(g, a.nodes[g.brk_vals[i]].pos, "cannot infer array element type"); return; } }
+    if lo < hi { error(g, a.nodes[g.brk_vals[lo]].pos, "cannot infer array element type"); }
+}
+
+// Whether the breaks' values vals[lo..hi] are all literal arrays.
+fn lit_breaks(g: Prog&, a: hast::Ast&, lo: i64, hi: i64) -> bool {
+    for i in lo..hi { if !lit_leaves(a, g.brk_vals[i]) { return false; } }
+    return true;
+}
+
+// A break's value v of type t beside the earlier breaks' (§6.4): joined
+// at their array shape, every literal one checked again at it, which is
+// the breaks' type now. Whether they so joined.
+fn break_shape(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64) -> bool {
+    if g.brk_n == g.brk_lm || failed(g) { return false; }
+    let pl = lit_breaks(g, a, g.brk_lm, g.brk_n);
+    let vl = lit_leaves(a, v);
+    let j = lit_join(g, g.brk_ty, t, pl, vl);
+    if j < 0 { return false; }
+    for i in g.brk_lm..g.brk_n { let x = g.brk_vals[i]; reshape(g, a, src, x, lit_leaves(a, x), j); }
+    reshape(g, a, src, v, vl, j);
+    g.brk_ty = j;
+    return true;
+}
+
+// A block's tail (of type t) beside its breaks' values vals[lo..hi] (of
+// type vt), joined at their array shape: its type; -1 when they do not
+// join so; t_unit when a [] takes none (reported).
+fn tail_shape(g: Prog&, a: hast::Ast&, src: const u8[:], tail: i64, t: i64, vt: i64, lo: i64, hi: i64) -> i64 {
+    if failed(g) { return -1; }
+    let tl = lit_leaves(a, tail);
+    let j = lit_join(g, vt, settle(g, t), lit_breaks(g, a, lo, hi), tl);
+    if j < 0 || j == g.t_empty {
+        if vt == g.t_empty { no_break_type(g, a, lo, hi); return g.t_unit; }
+        if t == g.t_empty { no_sibling(g, a, tail); return g.t_unit; }
+        return -1;
+    }
+    for i in lo..hi { let x = g.brk_vals[i]; reshape(g, a, src, x, lit_leaves(a, x), j); }
+    reshape(g, a, src, tail, tl, j);
+    return j;
+}
+
+// Collects onto out the values e may take (§6.4): e, or its branches' (an
+// if's, a match's arms, a block's tail, a keyword block's or a loop's
+// breaks' values): whether each is an array literal.
+fn arr_values(a: hast::Ast&, e: i64, out: i64[>..<]&) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        ArrayLit l => { out.push(e); return l.fill < 0 && l.cap < 0; },
+        Block b => {
+            if !b.keyword { return b.stmts.n == 0 && arr_values(a, b.tail, out); }
+            for i in 0..b.stmts.n { if !break_values(a, hast::at(a, b.stmts, i), out) { return false; } }
+            return b.tail < 0 || arr_values(a, b.tail, out);
+        },
+        If x => { return arr_values(a, x.then_b, out) && arr_values(a, x.else_b, out); },
+        Match m => {
+            for i in 0..m.arms.n { let r = a.arms[hast::at(a, m.arms, i)]; if r.expansion >= 0 || !arr_values(a, r.body, out) { return false; } }
+            return m.arms.n > 0;
+        },
+        Loop l => { return break_values(a, l.body, out); },
+        _ => {},
+    }
+    return false;
+}
+
+// The values of the breaks in statement s that leave the construct it is
+// in (not those of a loop or keyword block within it) onto out: whether
+// each is an array literal.
+fn break_values(a: hast::Ast&, s: i64, out: i64[>..<]&) -> bool {
+    if s < 0 { return true; }
+    match a.nodes[s].e {
+        Break b => { return arr_values(a, b.val, out); },
+        Block b => {
+            if b.keyword { return true; }
+            for i in 0..b.stmts.n { if !break_values(a, hast::at(a, b.stmts, i), out) { return false; } }
+            return break_values(a, b.tail, out);
+        },
+        If x => { return break_values(a, x.then_b, out) && break_values(a, x.else_b, out); },
+        Guard x => { return break_values(a, x.else_b, out); },
+        Match m => { for i in 0..m.arms.n { if !break_values(a, a.arms[hast::at(a, m.arms, i)].body, out) { return false; } } },
+        _ => {},
+    }
+    return true;
+}
