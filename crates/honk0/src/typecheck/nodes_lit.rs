@@ -356,7 +356,10 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn check_array_lit(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
-        let mut v = Val::default();
+        let mut v = Val {
+            fresharray: true,
+            ..Default::default()
+        };
         let mut deep = LitDeep::default();
         let (elems, fill_val, fill_count, cap_expr) = match &self.ast.nodes[n].kind {
             NodeKind::ArrayLit {

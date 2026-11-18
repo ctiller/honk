@@ -251,6 +251,10 @@ pub struct Val {
     pub fval32: Option<f64>,
     pub strlit: bool,
     pub emptyarr: bool,
+    /// Every branch constructs a fresh array literal.
+    pub fresharray: bool,
+    /// An unresolved empty-array branch contributed to this provisional join.
+    pub emptybranches: bool,
     pub isnull: bool,
     pub unsized_param: Option<VarDefId>,
     pub r#unsized: bool,

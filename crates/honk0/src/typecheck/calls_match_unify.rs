@@ -145,7 +145,13 @@ impl<'a> TypeCheck<'a> {
         let mut d = dt;
         let mut t = av.ty.unwrap();
         while matches!(self.ast.types[t].kind, TypeKind::Array { .. }) {
-            if !self.ast.types[t].is_array_kind(ArrayKind::Fixed) {
+            if !matches!(
+                self.ast.types[t].kind,
+                TypeKind::Array {
+                    akind: ArrayKind::Fixed | ArrayKind::Var,
+                    ..
+                }
+            ) {
                 return None;
             }
             match self.ast.types[d].kind {
@@ -188,12 +194,12 @@ impl<'a> TypeCheck<'a> {
         }
 
         fn rebuild(tc: &mut TypeCheck<'_>, t: TypeId, d: TypeId) -> TypeId {
-            let (sub, line, size) = match tc.ast.types[t].kind {
-                TypeKind::Array { sub, size, .. } => (sub, tc.ast.types[t].line, size),
-                _ => return d,
+            let mut kind = tc.ast.types[t].kind.clone();
+            let TypeKind::Array { sub, .. } = &mut kind else {
+                return d;
             };
-            let new_sub = rebuild(tc, sub, d);
-            tc.ast.array_of(new_sub, ArrayKind::Fixed, line, size)
+            *sub = rebuild(tc, *sub, d);
+            tc.ast.new_type(kind, tc.ast.types[t].line)
         }
         Some(rebuild(self, av.ty.unwrap(), d))
     }

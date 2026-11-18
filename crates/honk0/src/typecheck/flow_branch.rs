@@ -73,15 +73,11 @@ impl<'a> TypeCheck<'a> {
         }
         let mut v = Val::default();
 
-        if a.ty.is_some()
-            && b.ty.is_some()
-            && self.is_untyped_empty_array(a.ty) != self.is_untyped_empty_array(b.ty)
-            && wantvalue
+        if let Some(t) = self.array_construction_context(a, b, at) {
+            v.ty = Some(t);
+        } else if let (Some((alo, ahi)), Some((blo, bhi))) =
+            (Self::int_consts(a), Self::int_consts(b))
         {
-            self.error(at, "cannot infer the element type of []: a [] branch takes none from the other branches (§6.4)");
-        }
-
-        if let (Some((alo, ahi)), Some((blo, bhi))) = (Self::int_consts(a), Self::int_consts(b)) {
             self.rely_on_named(a, at);
             self.rely_on_named(b, at);
             v.ty = if self.type_eq(a.ty.unwrap(), b.ty.unwrap()) {
@@ -129,6 +125,11 @@ impl<'a> TypeCheck<'a> {
         }
         v.isnull = a.isnull && b.isnull;
         v.emptyarr = a.emptyarr && b.emptyarr;
+        v.fresharray = a.fresharray && b.fresharray;
+        v.emptybranches = a.emptybranches
+            || b.emptybranches
+            || self.is_untyped_empty_array(a.ty)
+            || self.is_untyped_empty_array(b.ty);
         if a.litelems && b.litelems && self.type_eq(a.ty.unwrap(), b.ty.unwrap()) && v.ty == a.ty {
             v.litelems = true;
             v.litlo = a.litlo.min(b.litlo);
@@ -163,6 +164,10 @@ impl<'a> TypeCheck<'a> {
         }
         if !breach {
             return a.clone();
+        }
+
+        if self.array_construction_context(a, b, at).is_some() {
+            return self.merge_vals(a, areach, b, breach, at, wantvalue);
         }
 
         let elem = |tc: &Self, x: &Val| -> Option<TypeId> {
@@ -486,14 +491,15 @@ impl<'a> TypeCheck<'a> {
         self.joinpath = saved_joinpath;
         self.cur.joinprobes -= 1;
 
-        // A branch whose value is a call typed by a generic's default takes
-        // its type from a sibling branch of known type instead (§7.1).
-        if let Some(t) = self.sibling_for_default(x) {
+        // Recheck unresolved literals and defaulted calls with sibling context.
+        if let Some(t) = self.sibling_context(x, &v) {
             self.restore_flow(&entry);
             self.cur.pendingwarnings.truncate(warnbase);
             self.cur.growlog.truncate(growbase);
             return check(self, Some(t));
         }
+
+        self.check_empty_break_context(x, &v);
 
         if v.joinslice && !v.joinhasslice {
             if self.argpath != Some(x) {
@@ -531,41 +537,6 @@ impl<'a> TypeCheck<'a> {
             self.retype_branches(x, vt);
         }
         self.temp_copy(v)
-    }
-
-    /// For an `if` or `match` with a branch valued by a call whose generic
-    /// fell back to its default: the type of a sibling branch that is known.
-    fn sibling_for_default(&self, x: NodeId) -> Option<TypeId> {
-        let mut tails = Vec::new();
-        self.branch_tails(x, &mut tails);
-        let defaulted = |n: NodeId| self.defaulted_calls.contains(&n);
-        if !tails.iter().any(|&t| defaulted(t)) {
-            return None;
-        }
-        tails.into_iter().filter(|&t| !defaulted(t)).find_map(|t| {
-            let ty = self.ast.nodes[t].expr_type?;
-            let ty = self.ast.types[ty].ref_sub().unwrap_or(ty);
-            (!matches!(self.ast.types[ty].kind, TypeKind::Void)).then_some(ty)
-        })
-    }
-
-    fn branch_tails(&self, x: NodeId, out: &mut Vec<NodeId>) {
-        match &self.ast.nodes[x].kind {
-            NodeKind::IfExpr { then_b, else_b, .. } => {
-                self.branch_tails(*then_b, out);
-                if let Some(e) = else_b {
-                    self.branch_tails(*e, out);
-                }
-            }
-            NodeKind::MatchExpr { arms, .. } => {
-                for b in arms.iter().filter_map(|a| a.body) {
-                    self.branch_tails(b, out);
-                }
-            }
-            NodeKind::Block { tail: Some(t), .. } => out.push(*t),
-            NodeKind::Block { .. } => {}
-            _ => out.push(x),
-        }
     }
 
     pub fn check_if(&mut self, x: NodeId, expected: Option<TypeId>, wantvalue: bool) -> Val {
