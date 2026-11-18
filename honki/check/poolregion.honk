@@ -1,0 +1,117 @@
+// Pool regions (effects §3.7): each `with` installation has its own pool
+// storage, so a value whose type names a capability's pool (`u32 in
+// Graph.nodes`, a struct with such a field) lives within the `with` that
+// handles the capability, and no nested `with` for it may be installed
+// while one naming the outer pool is still live.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .effects;
+import .instances;
+
+// The code of a pool of capability c that type t names (an index, bound
+// or pool-relative type over one of its members, or a type holding one),
+// or 0. (Types holding themselves do so through references: depth bounds
+// the walk.)
+fn pool_named(g: Prog&, t: i64, c: i64, depth: i64) -> i64 {
+    if t < 0 || depth > 12 { return 0; }
+    let u = g.types[t];
+    match u.k {
+        Int => { if u.b != 0 && g.insts[(u.b - 1) / 65536].cap == c { return u.b; } },
+        Ref => {
+            if u.d != 0 && g.insts[(u.d - 1) / 65536].cap == c { return u.d; }
+            return pool_named(g, u.a, c, depth + 1);
+        },
+        Opt => {
+            if u.d != 0 && g.insts[(u.d - 1) / 65536].cap == c { return u.d; }
+            return pool_named(g, u.a, c, depth + 1);
+        },
+        Array => { return pool_named(g, u.a, c, depth + 1); },
+        Slice => { return pool_named(g, u.a, c, depth + 1); },
+        Arr => { return pool_named(g, u.a, c, depth + 1); },
+        Struct => {
+            let si = g.structs[u.a];
+            for k in 0..si.n { let p = pool_named(g, g.flds[si.first + k].ty, c, depth + 1); if p != 0 { return p; } }
+        },
+        Enum => {
+            let ei = g.enums[u.a];
+            for v in 0..ei.n {
+                let vi = g.vars[ei.first + v];
+                for k in 0..vi.fn_ { let p = pool_named(g, g.flds[vi.ffirst + k].ty, c, depth + 1); if p != 0 { return p; } }
+            }
+        },
+        Variant => { return pool_named(g, mk(g, TK.Enum, u.a, 0), c, depth + 1); },
+        _ => {},
+    }
+    return 0;
+}
+
+// The with at node e handling capability c, whose region is body, of
+// type t: its value must not name c's pool, which ends with it.
+fn region_escape(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, body: i64, t: i64) {
+    if failed(g) || c < 2 || g.caps[c].decl < 0 { return; }
+    let code = pool_named(g, t, c, 0);
+    if code == 0 { return; }
+    // At the value's type where the value writes it (`0 as (u32 in
+    // Graph.nodes)`), else at the value.
+    var v = body;
+    var going = true;
+    while going && v >= 0 { match a.nodes[v].e { Block b => { if b.tail >= 0 { v = b.tail; } else { going = false; } }, _ => { going = false; } } }
+    var at = a.nodes[if v >= 0 { v } else { body }].pos;
+    if v >= 0 { match a.nodes[v].e { As x => { at = a.types[x.ty].pos; }, _ => {} } }
+    var m: u8[>..] = [];
+    m.append("the with's value, of type ");
+    type_name(g, a, src, t, m);
+    m.append(", names ");
+    pool_name(g, a, src, code, m);
+    format(m, f": it outlives the with that handles {name_text(a, src, g.caps[c].name)} (effects §3.7)");
+    error(g, at, m);
+}
+
+// The with at node e installs a handler for capability c: each local in
+// scope whose type names c's pool, recorded to be judged once the
+// function's uses are known (pool_nest_judge).
+fn pool_nest_note(g: Prog&, e: i64, c: i64) {
+    if c < 2 || g.caps[c].decl < 0 { return; }
+    for k in g.sfloor..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name < 0 || s.fnv || pool_named(g, s.ty, c, 0) == 0 { continue; }
+        g.poolnest.push(e);
+        g.poolnest.push(s.offset);
+        g.poolnest.push(s.name);
+        g.poolnest.push(c);
+    }
+}
+
+// The nested withs noted in the function whose source is [from, to) and
+// whose nodes are nodes[nlo..nhi]: an error where a local naming the outer
+// pool is used after the with begins (§3.7).
+fn pool_nest_judge(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, nlo: i64, nhi: i64) {
+    var i = 0;
+    while i < g.poolnest.len {
+        let e = g.poolnest[i];
+        i += 4;
+        if e < 0 || a.nodes[e].pos < from || a.nodes[e].pos >= to { continue; }
+        g.poolnest[i - 4] = -1;   // (judged)
+        let at = a.nodes[e].pos;
+        let off = g.poolnest[i - 3];
+        let name = g.poolnest[i - 2];
+        let c = g.poolnest[i - 1];
+        if failed(g) { continue; }
+        for k in nlo..nhi {
+            let n = a.nodes[k];
+            if n.pos <= at || n.pos >= to || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
+            match n.e {
+                Ident q => {
+                    if q.name.parts != 1 || !same_name(a, src, q.name.tok, name) { continue; }
+                    var m: u8[>..] = [];
+                    format(m, f"nested handler for {name_text(a, src, g.caps[c].name)} while {name_text(a, src, name)} names the outer pool and is still live (effects §3.7)");
+                    error(g, at, m);
+                    break;
+                },
+                _ => {},
+            }
+        }
+    }
+}
