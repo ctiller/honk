@@ -349,7 +349,9 @@ impl<'a> TypeCheck<'a> {
                 .iter()
                 .map(|&t| self.subst_env(t, e))
                 .collect();
-            if required.as_ref().is_some_and(|r| !self.type_args_eq(r, &args))
+            if required
+                .as_ref()
+                .is_some_and(|r| !self.type_args_eq(r, &args))
                 || seen.iter().any(|s| self.type_args_eq(s, &args))
             {
                 continue;
