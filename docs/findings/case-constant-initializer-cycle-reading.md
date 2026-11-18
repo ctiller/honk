@@ -11,8 +11,8 @@ makes "a cycle among sizes" an error. A's use of B is a compile-time use
 (A is a size) of a later `let`; whether B is a named constant at all
 depends on its initializer evaluating, which needs A.
 
-`honki` resolves A as a size, follows B, and reports "a constant defined in
-terms of itself" at the same position.
+`honki` reports the case's own diagnostic at 11:9, so the case passes; the
+question is only whether §11.1 and §3.3 settle that oracle.
 
 Options: say a named constant must be evaluable without the dependency it
 is reached through (then the cycle is the error and the oracle changes),
