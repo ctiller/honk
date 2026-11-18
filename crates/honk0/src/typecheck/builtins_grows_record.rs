@@ -321,7 +321,10 @@ impl<'a> TypeCheck<'a> {
                 continue;
             }
             let rounds = self.ast.fnspecs[sp].rounds;
-            let cached_uses = self.specuses.get(&sp).is_some_and(|(r, _, _)| *r == rounds);
+            let cached_uses = self
+                .specuses
+                .get(&sp)
+                .is_some_and(|uses| uses.rounds == rounds);
             if !cached_uses {
                 let mut sp_vars = Vec::new();
                 let mut sp_callees = Vec::new();
@@ -345,11 +348,18 @@ impl<'a> TypeCheck<'a> {
                         },
                     );
                 }
-                self.specuses.insert(sp, (rounds, sp_vars, sp_callees));
+                self.specuses.insert(
+                    sp,
+                    SpecializationUses {
+                        rounds,
+                        paths: sp_vars,
+                        callees: sp_callees,
+                    },
+                );
             }
-            let (_, ref sp_vars, ref sp_callees) = self.specuses[&sp];
-            named.extend_from_slice(sp_vars);
-            for &c_sp in sp_callees {
+            let uses = &self.specuses[&sp];
+            named.extend_from_slice(&uses.paths);
+            for &c_sp in &uses.callees {
                 if !walked.contains(&c_sp) {
                     to_visit.push(c_sp);
                 }

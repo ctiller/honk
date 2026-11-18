@@ -551,6 +551,12 @@ pub enum TcAbort {
 pub const MAXCHAIN: usize = 20;
 pub const MAXNESTEDSPECS: usize = 16;
 
+pub struct SpecializationUses {
+    pub rounds: i32,
+    pub paths: Vec<(VarDefId, Option<NodeId>)>,
+    pub callees: Vec<FnSpecId>,
+}
+
 pub struct TypeCheck<'a> {
     pub ast: &'a mut Ast,
     pub stabletypes: StableTypeGraph,
@@ -673,7 +679,7 @@ pub struct TypeCheck<'a> {
     pub growconflicts: Vec<GrowConflict>,
     // Captured variable and typed use path; None is a conservative pending use.
     pub namedoutside: HashMap<FnSpecId, Vec<(VarDefId, Option<NodeId>)>>,
-    pub specuses: HashMap<FnSpecId, (i32, Vec<(VarDefId, Option<NodeId>)>, Vec<FnSpecId>)>,
+    pub specuses: HashMap<FnSpecId, SpecializationUses>,
     pub nested_by_name: HashMap<String, Vec<(usize, usize, FnId)>>,
     pub itemerrors: HashSet<String>,
     pub failedglobals: HashSet<VarDefId>,
