@@ -375,6 +375,8 @@ pub struct CodeGen<'a> {
     pub locrefs: BTreeMap<(usize, usize), String>,
     pub layouts: HashMap<LayoutKey, Layout>,
     pub used: HashSet<String>,
+    // Locals from every emitted function: later globals must not hide them.
+    pub localused: HashSet<String>,
     pub ixmangles: HashMap<VarDefId, i32>,
     pub mangleowners: HashMap<String, Vec<(TypeId, String)>>,
     pub mangles: HashSet<String>,

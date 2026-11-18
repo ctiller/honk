@@ -529,7 +529,7 @@ impl<'a> CodeGen<'a> {
                     format!("{base}_{n}")
                 }
             })
-            .find(|s| self.used.insert(s.clone()))
+            .find(|s| !self.localused.contains(s) && self.used.insert(s.clone()))
             .unwrap()
     }
 
