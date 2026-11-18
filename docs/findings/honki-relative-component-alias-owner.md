@@ -13,7 +13,7 @@ fn alloc_with<{F}>(pool: P&) -> Node& { return pool.items.push(F()); }
 alloc_with(pool) { linked(first, 2) };
 ```
 
-is `honki does not define this yet` at the call `F()` (`honkc` accepts;
+is `honki does not define this yet` at the block's call `linked(first, …)` (`tests/stdlib/stdlib_slot_pool_builder.honk` 38:39) (`honkc` accepts;
 `main`'s honki rejects it). `tests/stdlib/stdlib_slot_pool_builder.honk`
 (line 38) stops the same way. Fix: record the owner a component root is
 taken from with the root (`Root`), so a reference local carries it.
