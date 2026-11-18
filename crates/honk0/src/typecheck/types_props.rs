@@ -171,7 +171,7 @@ impl<'a> TypeCheck<'a> {
     fn variable_stored_layout_in(&mut self, t: TypeId, visiting: &mut HashSet<TypeId>) -> bool {
         match self.class_of(t) {
             SizeClass::Variable => return true,
-            SizeClass::Resizable => {},
+            SizeClass::Resizable => {}
             _ => return false,
         }
         match self.ast.types[t].kind {
@@ -182,7 +182,11 @@ impl<'a> TypeCheck<'a> {
                 if !visiting.insert(t) {
                     return true;
                 }
-                let dependent = self.field_type_runs(t).into_iter().flatten().flatten()
+                let dependent = self
+                    .field_type_runs(t)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
                     .any(|ft| self.variable_stored_layout_in(ft, visiting));
                 visiting.remove(&t);
                 dependent
