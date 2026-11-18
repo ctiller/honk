@@ -5,8 +5,7 @@
 // offset in the pool plus 1, each range-checked against its width, and an
 // optional self-relative one may not encode as 0 (Check::convert, §9.3).
 // Where honki does not lay a storage out (a frame's or the globals' but
-// for the values note_root notes, an element that is not fixed-size), no
-// check is made.
+// for the values note_root notes) or a value in it, no check is made.
 namespace hrun;
 import check.types;
 import check.array;
@@ -150,8 +149,7 @@ fn note_root(g: hchk::Prog&, st: St&, s: i64, off: i64, t: i64) {
 }
 
 // Cell o's byte offset in its storage root, and the root (a storage and
-// the cell it begins at): an element's in array storage s of a fixed
-// element type, or within a value note_root noted in frame or globals
+// the cell it begins at): an element's in array storage s, or within a value note_root noted in frame or globals
 // storage s; -1 for any other. A limited array of static capacity lies in
 // the value holding its handle, its elements after its length field
 // (§13.2), so its cells are counted in that value's root where it has one.
@@ -175,10 +173,18 @@ fn root_byte(g: hchk::Prog&, st: St&, s: i64, o: i64, depth: i64) -> i64, i64, i
     let hu = g.types[hchk::settle(g, w.ht)];
     if hu.k != hchk::TK.Arr && hu.k != hchk::TK.Slice { return -1, 0, 0; }
     let et = hu.a;
-    if et < 0 || var_class(g, et) { return -1, 0, 0; }
+    if et < 0 { return -1, 0, 0; }
     let es = hchk::size(g, et);
     if es <= 0 { return -1, 0, 0; }
     let i = o / es;
+    if var_class(g, et) {
+        // (variable-size elements follow one another, each as long as its
+        // own bytes, §13.2)
+        var b = 0;
+        for j in 0..i { let n = vlen(g, st, s, j * es, et, 0); if n < 0 { return -1, 0, 0; } b += n; }
+        let r = vbyte(g, st, s, i * es, et, o % es, 0);
+        return if r < 0 { -1 } else { b + r }, s, 0;
+    }
     let r = cbyte(g, cells_at(st, s, i * es, es), 0, et, o % es);
     if r < 0 { return -1, 0, 0; }
     if hu.k == hchk::TK.Arr && hu.b == hchk::A_LIMITED && hu.c >= 0 && w.hs != -1 && valid(st, w.hs, w.hb) {
@@ -189,6 +195,125 @@ fn root_byte(g: hchk::Prog&, st: St&, s: i64, o: i64, depth: i64) -> i64, i64, i
         }
     }
     return i * lsize(g, et) + r, s, 0;
+}
+
+// The bytes of the value of type t at cell at of storage s (§13.2): a
+// variable-class one's as its value makes them (a varint's ULEB128, a
+// variable array's length and elements, a variable-mode ADT's tag and
+// active payload, §3.2: bare pads none); -1 where honki does not lay it out.
+fn vlen(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, depth: i64) -> i64 {
+    if t < 0 || depth > 16 { return -1; }
+    let tt = hchk::settle(g, t);
+    if !var_class(g, tt) { return lsize(g, tt); }
+    let u = g.types[tt];
+    match u.k {
+        Int => { let v = cell(st, s, at).b; return uleb_len((v << 1) ^ ((v as! i64 >> 63) as! u64)); },
+        Struct => {
+            let si = g.structs[u.a];
+            var n = pads_before(g, si.pfirst, si.pn, si.n);
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                let w = vlen(g, st, s, at + f.offset, f.ty, depth + 1);
+                if w < 0 { return -1; }
+                n += pads_before(g, si.pfirst, si.pn, i) + w;
+            }
+            return n;
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            var n = 0;
+            for i in 0..u.b { let w = vlen(g, st, s, at + i * es, u.a, depth + 1); if w < 0 { return -1; } n += w; }
+            return n;
+        },
+        Enum => {
+            if u.b != 1 { return -1; }
+            let en = g.enums[u.a];
+            let tag = cell(st, s, at).b;
+            if tag >= en.n as! u64 { return -1; }
+            let vi = g.vars[en.first + (tag as! i64)];
+            var n = (if en.n > 256 { 2 } else { 1 }) + pads_before(g, vi.pfirst, vi.pn, vi.fn_);
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                let w = vlen(g, st, s, at + 1 + f.offset, f.ty, depth + 1);
+                if w < 0 { return -1; }
+                n += pads_before(g, vi.pfirst, vi.pn, j) + w;
+            }
+            return n;
+        },
+        Arr => {
+            if u.b != hchk::A_VAR { return -1; }
+            let h = cell(st, s, at);
+            if h.t < 0 || !valid(st, h.s, h.b) { return -1; }
+            let lw = var_len_width(u.c);
+            var n = if lw == 0 { uleb_len(h.n as! u64) } else { lw };
+            let es = hchk::size(g, u.a);
+            for i in 0..(h.n as i64) { let w = vlen(g, st, h.s, h.o + i * es, u.a, depth + 1); if w < 0 { return -1; } n += w; }
+            return n;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The byte offset of cell c within the value of type t at cell at of
+// storage s, its parts as vlen measures them; -1 where honki does not lay
+// it out.
+fn vbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64, depth: i64) -> i64 {
+    if t < 0 || c < 0 || depth > 16 { return -1; }
+    let tt = hchk::settle(g, t);
+    if !var_class(g, tt) { return cbyte(g, cells_at(st, s, at, hchk::size(g, tt)), 0, tt, c); }
+    let u = g.types[tt];
+    var first = 0;
+    var n = 0;
+    var pf = 0;
+    var pn = 0;
+    var off = 0;
+    var cell0 = 0;
+    match u.k {
+        Struct => { let si = g.structs[u.a]; first = si.first; n = si.n; pf = si.pfirst; pn = si.pn; },
+        Enum => {
+            let en = g.enums[u.a];
+            if c == 0 { return 0; }
+            let tag = cell(st, s, at).b;
+            if u.b != 1 || tag >= en.n as! u64 { return -1; }
+            let vi = g.vars[en.first + (tag as! i64)];
+            first = vi.ffirst; n = vi.fn_; pf = vi.pfirst; pn = vi.pn;
+            off = if en.n > 256 { 2 } else { 1 };
+            cell0 = 1;
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            if es <= 0 { return -1; }
+            for i in 0..c / es { let w = vlen(g, st, s, at + i * es, u.a, depth + 1); if w < 0 { return -1; } off += w; }
+            let r = vbyte(g, st, s, at + (c / es) * es, u.a, c % es, depth + 1);
+            return if r < 0 { -1 } else { off + r };
+        },
+        // (a varint's or a variable array's own cell: its first byte)
+        Int => { return if c == 0 { 0 } else { -1 }; },
+        Arr => { return if c == 0 { 0 } else { -1 }; },
+        _ => { return -1; },
+    }
+    for j in 0..n {
+        let f = g.flds[first + j];
+        off += pads_before(g, pf, pn, j);
+        let k = hchk::size(g, f.ty);
+        if c >= cell0 + f.offset && c < cell0 + f.offset + k {
+            let r = vbyte(g, st, s, at + cell0 + f.offset, f.ty, c - cell0 - f.offset, depth + 1);
+            return if r < 0 { -1 } else { off + r };
+        }
+        let w = vlen(g, st, s, at + cell0 + f.offset, f.ty, depth + 1);
+        if w < 0 { return -1; }
+        off += w;
+    }
+    return -1;
+}
+
+// The bytes of v as ULEB128 (§3.6).
+fn uleb_len(v0: u64) -> i64 {
+    var v = v0;
+    var n = 1;
+    while v >= 128 { v = v >> 7; n++; }
+    return n;
 }
 
 // Storing reference cell c into a slot of relative type rt at (hs, ho):
