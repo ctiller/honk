@@ -26,9 +26,10 @@ impl<'a> TypeCheck<'a> {
                 if delayed && bp.idx < i {
                     continue;
                 }
+                // A binding does not hide the type inside its own initializer.
                 let hidden_by_value = stmts.iter().enumerate().any(|(j, &s)| {
                     j > i
-                        && j <= bp.idx
+                        && j < bp.idx
                         && matches!(&self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
                             if names.iter().any(|n| n == name))
                 });
