@@ -15,7 +15,7 @@ are unchanged from the compiler checks at `5cd7dad1`. No Windows result is recor
 * **Self-hosted acceptance**: `honkc test` reports 33 known failures and
   73 unlisted failures (106 failures in total). It runs programs through the native C toolchain.
   The acceptance gate is not green.
-* **Reference interpreter**: `honki/driver/main.honk` at `7e2dd938` builds with
+* **Reference interpreter**: `honki/driver/main.honk` at `5258e0d6` builds with
   `honkc`. At `8322dc30`, `honki test --failing` reports 3,164 passed,
   705 known failures (145 not defined yet), 181 unlisted failures and
   no listed-but-passing cases. The acceptance gate is not green.
