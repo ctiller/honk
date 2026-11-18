@@ -725,6 +725,9 @@ impl<'a> CodeGen<'a> {
             }
         }
         self.fnused.insert(name.clone());
+        // Unlike fnused, this survives reset_fn_state: typedefs generated
+        // later are placed before all bodies in the final translation unit.
+        self.localused.insert(name.clone());
         name
     }
 }

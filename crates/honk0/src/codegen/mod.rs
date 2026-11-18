@@ -66,6 +66,7 @@ impl<'a> CodeGen<'a> {
             locrefs: BTreeMap::new(),
             layouts: HashMap::new(),
             used: HashSet::new(),
+            localused: HashSet::new(),
             ixmangles: HashMap::new(),
             mangleowners: HashMap::new(),
             mangles: HashSet::new(),
@@ -196,6 +197,13 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn run(&mut self, runtime_ext_text: &str) {
+        // ABI spellings are fixed. Reserve them before assigning any generated
+        // identifiers, including typedefs discovered while emitting bodies.
+        for f in &self.ast.functions {
+            if (f.is_extern || f.is_export) && !f.cname.is_empty() {
+                self.used.insert(f.cname.clone());
+            }
+        }
         for t in &self.ast.types {
             if let TypeKind::Ref { pool: Some(p), .. } = t.kind {
                 self.poolglobals.insert(p);
