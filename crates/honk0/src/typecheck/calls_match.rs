@@ -291,20 +291,6 @@ impl<'a> TypeCheck<'a> {
             .replace(self.ast.functions[sf].generics.clone());
         let saved_litrecord = std::mem::replace(&mut self.litrecord, false);
 
-        // Declaration validity precedes argument fitting. Do not validate a
-        // speculative generic instance: another overload may be selected.
-        let params = self.ast.functions[sf].params.clone();
-        let declaration = self.ast.functions[sf].line;
-        for param in params {
-            if let Some(written) = param.ty {
-                let substituted = self.subst(written);
-                if !self.has_generics(substituted) {
-                    let concrete = self.decl_type(written, substituted);
-                    self.validate_type(concrete, declaration, ValidPos::Param);
-                }
-            }
-        }
-
         let late = |tc: &Self, av: &Val| -> i32 {
             if av.emptyarr || av.isnull {
                 return 3;
@@ -383,6 +369,7 @@ impl<'a> TypeCheck<'a> {
                 &mut argvals[i],
                 &mut mi.bindings,
                 &mut mi.tier,
+                Some(sf),
             );
             if ct.is_none() {
                 let st = self.subst_own(p_ty.unwrap(), &mut mi.bindings);
