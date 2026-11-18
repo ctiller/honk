@@ -147,6 +147,39 @@ impl<'a> TypeCheck<'a> {
             })
     }
 
+    /// Whether a type declaration in an active block has entered scope after
+    /// the matching local variable declaration (§11.1).
+    pub fn block_type_hides_var(&self, name: &str, v: VarDefId) -> bool {
+        let base = self.frames.last().map_or(0, |f| f.scopebase);
+        self.blockpos
+            .iter()
+            .filter(|bp| bp.scopeidx >= base)
+            .any(|bp| {
+                let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
+                    return false;
+                };
+                stmts.iter().take(bp.idx + 1).any(|s| {
+                    let declared = match self.ast.nodes[*s].kind {
+                        NodeKind::StructDecl(i) => {
+                            Some((&self.ast.structs[i].name, self.ast.nodes[*s].line))
+                        }
+                        NodeKind::EnumDecl(i) => {
+                            Some((&self.ast.enums[i].name, self.ast.nodes[*s].line))
+                        }
+                        NodeKind::AliasDecl(i) => {
+                            Some((&self.ast.aliases[i].name, self.ast.nodes[*s].line))
+                        }
+                        _ => self
+                            .local_type_names
+                            .get(s)
+                            .map(|n| (n, self.ast.nodes[*s].line)),
+                    };
+                    declared
+                        .is_some_and(|(n, line)| n == name && later(line, self.ast.vardefs[v].line))
+                })
+            })
+    }
+
     /// Records the name a block's type declaration `n` declares.
     pub fn note_local_type(&mut self, n: NodeId) {
         let name = match self.ast.nodes[n].kind {
