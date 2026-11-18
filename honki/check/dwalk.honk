@@ -1,0 +1,313 @@
+// The walk of definite assignment (dflow.honk): expressions and
+// statements in execution order (§2.5), branches joined, loops to a fixed
+// point, each exit of a block running its deferred statements (§6.6).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .places;
+import .effects;
+import .dflow;
+
+fn kill(w: Dw&) { w.cur = ds_dead(); }
+
+fn d_block(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tail: i64) {
+    let lmark = w.lvs.len;
+    let dmark = w.dfs.len;
+    w.lvs.push(Lv { f: w.cf, df: w.dfs.len, sk: ds_dead() });
+    for i in 0..stmts.n { dwalk(w, g, a, src, hast::at(a, stmts, i)); }
+    dwalk(w, g, a, src, tail);
+    // Its normal end: what a guard skipped joins; its deferred statements
+    // run, newest first.
+    w.cur = ds_join(w.cur, w.lvs[lmark].sk);
+    if !w.cur.dead {
+        var i = w.dfs.len - 1;
+        while i >= dmark { w.indefer++; dwalk(w, g, a, src, w.dfs[i]); w.indefer--; i--; }
+    }
+    w.dfs.resize(dmark);
+    w.lvs.resize(lmark);
+}
+
+// A loop: its head state joined with every back edge until it holds.
+fn d_loop(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], cond: i64, body: i64, exits_at_head: bool) {
+    let k = w.lps.len;
+    w.lps.push(Lp { b: ds_dead(), c: ds_dead(), k: true, lv: w.lvs.len });
+    var head = w.cur;
+    var rounds = 0;
+    while !failed(g) {
+        w.cur = head;
+        dwalk(w, g, a, src, cond);
+        if exits_at_head { w.lps[k].b = ds_join(w.lps[k].b, w.cur); }
+        dwalk(w, g, a, src, body);
+        w.cur = ds_join(w.cur, w.lps[k].c);
+        let next = ds_join(head, w.cur);
+        if ds_eq(next, head) { break; }
+        head = next;
+        rounds++;
+        if rounds > 200 { unsupported(g, a.nodes[body].pos, "a loop honki does not follow to its end"); break; }
+    }
+    w.cur = w.lps[k].b;
+    w.lps.resize(k);
+}
+
+// break (which 1) of the innermost loop or block of this frame, or
+// continue (2) of its innermost loop.
+fn d_exit(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], which: i64) {
+    var j = w.lps.len - 1;
+    while which == 2 && j >= w.fs[w.cf].lp && !w.lps[j].k { j--; }
+    if j < w.fs[w.cf].lp { kill(w); return; }
+    run_defers(w, g, a, src, w.lps[j].lv);
+    if which == 1 { w.lps[j].b = ds_join(w.lps[j].b, w.cur); } else { w.lps[j].c = ds_join(w.lps[j].c, w.cur); }
+    kill(w);
+}
+
+// An assignment's destination, but for the local it is rooted at: what
+// it evaluates to find the place (§2.5).
+fn d_dest(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], l: i64) {
+    match a.nodes[l].e {
+        Ident _ => {},
+        Dot d => { d_dest(w, g, a, src, d.obj); },
+        Index x => { d_dest(w, g, a, src, x.obj); dwalk(w, g, a, src, x.idx); },
+        Slice s => { d_dest(w, g, a, src, s.obj); dwalk(w, g, a, src, s.lo); dwalk(w, g, a, src, s.hi); },
+        Excl x => { d_dest(w, g, a, src, x.expr); },
+        ProofBy p => { d_dest(w, g, a, src, p.expr); },
+        _ => { dwalk(w, g, a, src, l); },
+    }
+}
+
+fn d_assign(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kind, lhs: hast::List, rhs: hast::List) {
+    // `r .= x` of an optional declared without a value binds it (§3.8).
+    if op == htok::Kind.DotAssign && lhs.n == 1 && is_ident(a, hast::at(a, lhs, 0)) && local_slot(w, g, a, hast::at(a, lhs, 0), true) >= 0 {
+        for i in 0..rhs.n { dwalk(w, g, a, src, hast::at(a, rhs, i)); }
+        d_set(w, g, a, src, e, hast::at(a, lhs, 0), true);
+        return;
+    }
+    if op != htok::Kind.Assign {
+        // (the old value is read before the right-hand side, §2.5)
+        for i in 0..lhs.n { dwalk(w, g, a, src, hast::at(a, lhs, i)); }
+        for i in 0..rhs.n { dwalk(w, g, a, src, hast::at(a, rhs, i)); }
+        return;
+    }
+    for i in 0..lhs.n { d_dest(w, g, a, src, hast::at(a, lhs, i)); }
+    for i in 0..rhs.n { dwalk(w, g, a, src, hast::at(a, rhs, i)); }
+    for i in 0..lhs.n {
+        let l = hast::at(a, lhs, i);
+        if is_ident(a, l) { d_set(w, g, a, src, e, l, false); continue; }
+        // A part written: the local it is in must be assigned.
+        let r = place_root(a, l);
+        if r >= 0 { d_use(w, g, a, src, r); }
+    }
+}
+
+fn d_call_node(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, args: hast::List) {
+    match a.nodes[callee].e { Dot d => { dwalk(w, g, a, src, d.obj); }, _ => {} }
+    for i in 0..args.n { dwalk(w, g, a, src, hast::at(a, args, i)); }
+    if w.cur.dead || failed(g) { return; }
+    d_call(w, g, a, src, e);
+}
+
+fn dwalk(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 || w.cur.dead || failed(g) { return; }
+    w.steps++;
+    if w.steps > 20000000 { unsupported(g, a.nodes[e].pos, "a program whose calls honki does not follow to their end"); return; }
+    let n = a.nodes[e];
+    match n.e {
+        Ident _ => { if g.nres[e] == R_LOCAL || g.nres[e] == R_UPVAL { d_use(w, g, a, src, e); } },
+        Dot d => { dwalk(w, g, a, src, d.obj); },
+        Index x => { dwalk(w, g, a, src, x.obj); dwalk(w, g, a, src, x.idx); },
+        Slice x => { dwalk(w, g, a, src, x.obj); dwalk(w, g, a, src, x.lo); dwalk(w, g, a, src, x.hi); },
+        Elem x => { dwalk(w, g, a, src, x.obj); },
+        Unary u => { dwalk(w, g, a, src, u.expr); },
+        Excl x => { dwalk(w, g, a, src, x.expr); },
+        As c => { dwalk(w, g, a, src, c.expr); },
+        Range r => { dwalk(w, g, a, src, r.lo); dwalk(w, g, a, src, r.hi); },
+        ProofBy p => { dwalk(w, g, a, src, p.expr); },
+        Binary b => {
+            dwalk(w, g, a, src, b.lhs);
+            if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                // The right operand may not run.
+                let skip = w.cur;
+                dwalk(w, g, a, src, b.rhs);
+                w.cur = ds_join(w.cur, skip);
+            } else { dwalk(w, g, a, src, b.rhs); }
+        },
+        FStr f => {
+            for i in 0..f.parts.n { dwalk(w, g, a, src, hast::at(a, f.parts, i)); }
+            side_exits(w, g, a, src, w.mreach);   // (a format overload may perform)
+        },
+        Call c => {
+            d_call_node(w, g, a, src, e, c.callee, c.args);
+            if g.nty[e] == g.t_never { kill(w); }
+        },
+        ArrayLit x => {
+            for i in 0..x.elems.n { dwalk(w, g, a, src, hast::at(a, x.elems, i)); }
+            dwalk(w, g, a, src, x.fill); dwalk(w, g, a, src, x.count); dwalk(w, g, a, src, x.cap);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n { dwalk(w, g, a, src, a.inits[hast::at(a, s.inits, i)].val); }
+            side_exits(w, g, a, src, w.mreach);   // (a field's default may perform)
+        },
+        Block b => {
+            if !b.keyword { d_block(w, g, a, src, b.stmts, b.tail); return; }
+            // `block { ... }` (§6.4): left at its end and at each break.
+            let k = w.lps.len;
+            w.lps.push(Lp { b: ds_dead(), c: ds_dead(), k: false, lv: w.lvs.len });
+            d_block(w, g, a, src, b.stmts, b.tail);
+            w.cur = ds_join(w.cur, w.lps[k].b);
+            w.lps.resize(k);
+        },
+        If x => {
+            dwalk(w, g, a, src, x.cond);
+            let saved = w.cur;
+            dwalk(w, g, a, src, x.then_b);
+            let then_s = w.cur;
+            w.cur = saved;
+            dwalk(w, g, a, src, x.else_b);
+            w.cur = ds_join(w.cur, then_s);
+        },
+        While x => { d_loop(w, g, a, src, x.cond, x.body, true); },
+        Loop l => { d_loop(w, g, a, src, -1, l.body, false); },
+        For f => { dwalk(w, g, a, src, f.iter); d_loop(w, g, a, src, -1, f.body, true); },
+        Match m => {
+            dwalk(w, g, a, src, m.scrutinee);
+            let entry = w.cur;
+            var acc = ds_dead();
+            for i in 0..m.arms.n {
+                w.cur = entry;
+                dwalk(w, g, a, src, a.arms[hast::at(a, m.arms, i)].body);
+                acc = ds_join(acc, w.cur);
+            }
+            w.cur = acc;
+        },
+        Return r => {
+            for i in 0..r.vals.n { dwalk(w, g, a, src, hast::at(a, r.vals, i)); }
+            if w.cur.dead || failed(g) { return; }
+            if g.nx[e] >= 0 && g.nres[e] != R_MEMBER_RETURN { return_to(w, g, a, src, g.nx[e]); return; }
+            run_defers(w, g, a, src, w.fs[w.cf].lv);
+            w.fs[w.cf].x = ds_join(w.fs[w.cf].x, w.cur);
+            kill(w);
+        },
+        Become b => {
+            // Its arguments, then the function ends, then the call runs in
+            // its place (§7.12).
+            match a.nodes[b.call].e {
+                Call c => {
+                    match a.nodes[c.callee].e { Dot d => { dwalk(w, g, a, src, d.obj); }, _ => {} }
+                    for i in 0..c.args.n { dwalk(w, g, a, src, hast::at(a, c.args, i)); }
+                    if w.cur.dead || failed(g) { return; }
+                    let f = g.naux[b.call];
+                    if g.nres[b.call] == R_FCALL || (f >= 0 && f < g.fns.len && g.fns[f].outer >= 0) { unsupported(g, n.pos, "become of a nested function or function value, for definite assignment"); return; }
+                    run_defers(w, g, a, src, w.fs[w.cf].lv);
+                    d_call(w, g, a, src, b.call);
+                },
+                _ => { dwalk(w, g, a, src, b.call); },
+            }
+            if w.cur.dead { return; }
+            w.fs[w.cf].x = ds_join(w.fs[w.cf].x, w.cur);
+            kill(w);
+        },
+        Break b => { dwalk(w, g, a, src, b.val); if !w.cur.dead { d_exit(w, g, a, src, 1); } },
+        Continue => { d_exit(w, g, a, src, 2); },
+        Resume r => { dwalk(w, g, a, src, r.val); kill(w); },
+        Unwind u => { dwalk(w, g, a, src, u.val); kill(w); },
+        Assign x => { d_assign(w, g, a, src, e, x.op, x.lhs, x.rhs); },
+        IncDec x => { dwalk(w, g, a, src, x.lhs); },
+        VarDecl v => {
+            for i in 0..v.inits.n { dwalk(w, g, a, src, hast::at(a, v.inits, i)); }
+            if v.names.n == 1 && v.inits.n == 0 {
+                let t = hast::at(a, v.names, 0);
+                if t < w.trk.len && w.trk[t] != 0 && g.nres[e] == R_LOCAL { d_declare(w, g, a, e, t); }
+            }
+        },
+        Guard x => {
+            dwalk(w, g, a, src, x.cond);
+            let k = w.lvs.len - 1;
+            if k < 0 { return; }
+            if x.else_b < 0 { w.lvs[k].sk = ds_join(w.lvs[k].sk, w.cur); return; }
+            // `guard c else { s } rest` is `if c { rest } else { s }` (§6.4):
+            // an else that completes skips the rest of the block.
+            let saved = w.cur;
+            dwalk(w, g, a, src, x.else_b);
+            w.lvs[k].sk = ds_join(w.lvs[k].sk, w.cur);
+            w.cur = saved;
+        },
+        Defer d => { w.dfs.push(d.stmt); },
+        With x => {
+            for i in 0..x.args.n { dwalk(w, g, a, src, hast::at(a, x.args, i)); }
+            if !region_unwinds(g, a, src, e) { dwalk(w, g, a, src, x.body); return; }
+            let k = w.uws.len;
+            w.uws.push(Uw { s: ds_dead(), lv: w.lvs.len });
+            dwalk(w, g, a, src, x.body);
+            w.cur = ds_join(w.cur, ds_keep(w.uws[k].s, below(w, w.cf + 1)));
+            w.uws.resize(k);
+        },
+        ConstFor _ => { if g.nres[e] == R_CONSTFOR { for k in 0..g.nx[e] { dwalk(w, g, a, src, g.cfx[g.naux[e] + k]); } } },
+        _ => {},
+    }
+}
+
+// Whether the handler with node e installs may unwind (effects §3.1):
+// an unwind in its members, or in any named handler of its name.
+fn region_unwinds(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    var spans: i64[>..] = [];
+    match a.nodes[e].e {
+        With w => {
+            if w.inline { spans.push(a.nodes[e].pos); spans.push(a.nodes[w.body].pos); }
+            else { for i in 0..g.hans.len { if g.hans[i].decl >= 0 && same_name(a, src, g.hans[i].name, q_leaf(w.handler)) { spans.push(a.decls[g.hans[i].decl].pos); spans.push(a.decls[g.hans[i].decl].end); } } }
+        },
+        _ => {},
+    }
+    var i = 0;
+    while i < spans.len {
+        for k in 0..a.nodes.len {
+            let n = a.nodes[k];
+            if n.pos < spans[i] || n.end > spans[i + 1] { continue; }
+            match n.e { Unwind _ => { return true; }, _ => {} }
+        }
+        i += 2;
+    }
+    return false;
+}
+
+// The children of e, every one (nested functions' and blocks' bodies,
+// const for copies), pushed on out.
+fn node_kids(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..<]&) {
+    match a.nodes[e].e {
+        FStr f => { for i in 0..f.parts.n { out.push(hast::at(a, f.parts, i)); } },
+        Unary u => { out.push(u.expr); },
+        Excl u => { out.push(u.expr); },
+        Binary b => { out.push(b.lhs); out.push(b.rhs); },
+        As x => { out.push(x.expr); },
+        Dot d => { out.push(d.obj); },
+        Index x => { out.push(x.obj); out.push(x.idx); },
+        Slice s => { out.push(s.obj); out.push(s.lo); out.push(s.hi); },
+        Elem x => { out.push(x.obj); },
+        Call x => { out.push(x.callee); for i in 0..x.args.n { out.push(hast::at(a, x.args, i)); } out.push(x.trailing); },
+        ArrayLit l => { for i in 0..l.elems.n { out.push(hast::at(a, l.elems, i)); } out.push(l.fill); out.push(l.count); out.push(l.cap); },
+        StructLit s => { for i in 0..s.inits.n { out.push(a.inits[hast::at(a, s.inits, i)].val); } },
+        FunVal f => { out.push(f.body); },
+        Block b => { for i in 0..b.stmts.n { out.push(hast::at(a, b.stmts, i)); } out.push(b.tail); },
+        If x => { out.push(x.cond); out.push(x.then_b); out.push(x.else_b); },
+        While x => { out.push(x.cond); out.push(x.body); },
+        Loop l => { out.push(l.body); },
+        For f => { out.push(f.iter); out.push(f.body); },
+        Range r => { out.push(r.lo); out.push(r.hi); },
+        Match m => { out.push(m.scrutinee); for i in 0..m.arms.n { out.push(a.arms[hast::at(a, m.arms, i)].body); } },
+        ConstFor _ => { if g.nres[e] == R_CONSTFOR { for k in 0..g.nx[e] { out.push(g.cfx[g.naux[e] + k]); } } },
+        Return r => { for i in 0..r.vals.n { out.push(hast::at(a, r.vals, i)); } },
+        Break b => { out.push(b.val); },
+        Resume r => { out.push(r.val); },
+        Unwind u => { out.push(u.val); },
+        Become b => { out.push(b.call); },
+        Defer d => { out.push(d.stmt); },
+        Assign s => { for i in 0..s.lhs.n { out.push(hast::at(a, s.lhs, i)); } for i in 0..s.rhs.n { out.push(hast::at(a, s.rhs, i)); } },
+        IncDec i => { out.push(i.lhs); },
+        VarDecl v => { for i in 0..v.inits.n { out.push(hast::at(a, v.inits, i)); } },
+        Guard x => { out.push(x.cond); out.push(x.else_b); },
+        With w => { for i in 0..w.args.n { out.push(hast::at(a, w.args, i)); } out.push(w.body); },
+        ProofBy p => { out.push(p.expr); },
+        DeclStmt d => { match a.decls[d.decl].d { Fn x => { out.push(x.f.body); }, _ => {} } },
+        _ => {},
+    }
+}
