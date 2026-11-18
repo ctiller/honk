@@ -2,7 +2,7 @@
 
 Serial acceptance checks at `b202947a` on Linux x86_64 with Rust/Cargo 1.97.1,
 Git 2.51.0 and GCC 15.2.0. Acceptance remains incomplete: 102 failures in
-`honk0` and 106 in `honkc`. Compiler, interpreter and standard-library sources
+`honk0` and 106 in `honkc`. Compiler and standard-library sources
 are unchanged from the compiler checks at `5cd7dad1`. No Windows result is recorded.
 
 * **Rust workspace**: formatting, clippy with warnings denied, and
@@ -15,8 +15,8 @@ are unchanged from the compiler checks at `5cd7dad1`. No Windows result is recor
 * **Self-hosted acceptance**: `honkc test` reports 33 known failures and
   73 unlisted failures (106 failures in total). It runs programs through the native C toolchain.
   The acceptance gate is not green.
-* **Reference interpreter**: `honki/driver/main.honk` builds with the
-  self-built compiler. At `8322dc30`, `honki test --failing` reports 3,164 passed,
+* **Reference interpreter**: `honki/driver/main.honk` at `7e2dd938` builds with
+  `honkc`. At `8322dc30`, `honki test --failing` reports 3,164 passed,
   705 known failures (145 not defined yet), 181 unlisted failures and
   no listed-but-passing cases. The acceptance gate is not green.
 * **Bootstrap chain**: `honk0` builds `honkc`; self-built compilers build
