@@ -103,7 +103,13 @@ impl<'a> TypeCheck<'a> {
                 .filter(|_| branch || matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
                 .and_then(|f| self.ast.functions[f].params.get(i + off).and_then(|p| p.ty))
                 .map(|pt| self.subst_env(pt, envs[0]))
-                .map(|pt| if branch { pt } else { self.ast.types[pt].ref_sub().unwrap_or(pt) })
+                .map(|pt| {
+                    if branch {
+                        pt
+                    } else {
+                        self.ast.types[pt].ref_sub().unwrap_or(pt)
+                    }
+                })
                 .filter(|&pt| !self.has_generics(pt));
             let saved_argpath = self.argpath;
             self.argpath = Some(a);
