@@ -11,9 +11,12 @@ arrays", §3.3) would index a sequential array.
 
 `honkc` and `honk0` reject each such type where it is written (`struct S
 { xs: varint[2] }`, a payload `B { s: varint[2] }`, `let a: S[2]`,
-`u8[][2]`): "fixed array elements must be fixed-size: varint". `honki`
+`u8[][2]`): "fixed array elements must be fixed-size: varint" (": S",
+": u8[]" for the last two). `honki`
 (`honki/check/`) accepts all four and runs them (`s.xs[1]` prints 300).
-I found no case under `tests/` that covers it.
+I found no case under `tests/` that covers it. Related text: §3.4
+permits variable values as "array elements (making the array
+sequential)", and §4.2 types a literal of variable elements as `T[]`.
 
 Options:
 1. `T[k]` elements must be fixed-size: add `T[k]` to §3.3's first
