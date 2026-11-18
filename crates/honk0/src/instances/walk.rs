@@ -164,6 +164,8 @@ impl Ctx<'_> {
     }
 
     fn call(&mut self, n: NodeId, callee: NodeId, tyargs: Vec<TypeId>, env: &Env) {
+        self.ast.nodes[callee].cap_type =
+            self.ast.nodes[callee].cap_type.map(|t| self.subst(t, env));
         let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
             let t2: Vec<TypeId> = tyargs.iter().map(|&t| self.subst(t, env)).collect();
             if let NodeKind::Call { tyargs, .. } = &mut self.ast.nodes[n].kind {

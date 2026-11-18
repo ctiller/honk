@@ -223,7 +223,7 @@ impl<'a> TypeCheck<'a> {
         }
         let mut env = None;
         let mut cands = self.lookup_local_fns(&name, &mut env);
-        let bare = self.bare_ops_of(&name);
+        let bare = self.ast.surface.bare_ops.get(&id).cloned();
         if let Some(names) = &bare {
             cands = self.bare_op_candidates(names, &mut env);
         }
@@ -317,12 +317,6 @@ impl<'a> TypeCheck<'a> {
             *args = c_args;
         }
         ret
-    }
-
-    /// The candidates of a bare generic capability member call naming
-    /// operation `name` (effects §3.1).
-    pub fn bare_ops_of(&self, name: &str) -> Option<Vec<String>> {
-        self.ast.surface.bare_ops.get(name).cloned()
     }
 
     /// The operations a bare generic capability member call may name

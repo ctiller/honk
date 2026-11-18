@@ -589,6 +589,12 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
         ast.nodes[id].expansion_trace.clone()
     };
 
+    ast.nodes[new_id].cap_type = ast.nodes[id]
+        .cap_type
+        .map(|t| clone_expansion_type(ast, t, exp));
+    if let Some(candidates) = ast.surface.bare_ops.get(&id).cloned() {
+        ast.surface.bare_ops.insert(new_id, candidates);
+    }
     ast.nodes[new_id].end = end;
     ast.nodes[new_id].origin = Some(orig);
     ast.nodes[new_id].expansion_binding = binding;

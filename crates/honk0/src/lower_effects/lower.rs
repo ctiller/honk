@@ -56,9 +56,6 @@ pub struct Lowerer<'a> {
     pristine: HashMap<FnId, FnId>,
     /// Such a function's row before the handlers around it were removed.
     pristine_rows: HashMap<FnId, Row>,
-    /// Bare generic member calls' candidates (Surface::bare_ops), each
-    /// with its `with`.
-    bare: HashMap<String, Vec<(usize, String)>>,
 }
 
 fn mangle(s: &str) -> String {
@@ -86,7 +83,6 @@ impl<'a> Lowerer<'a> {
             declared: Vec::new(),
             pristine: HashMap::new(),
             pristine_rows: HashMap::new(),
-            bare: HashMap::new(),
         }
     }
 
@@ -502,10 +498,21 @@ impl<'a> Lowerer<'a> {
     /// it; of a generic capability, each instantiation around it is a
     /// candidate its arguments rank (effects §3.1).
     fn bind_op(&mut self, callee: NodeId, e: &str, op: &str, env: &Env) {
+        let required = self.ast.nodes[callee].cap_type.map(|t| {
+            let (TypeKind::Generic { args, .. } | TypeKind::Unresolved { args, .. }) =
+                &self.ast.types[t].kind
+            else {
+                unreachable!()
+            };
+            args.iter()
+                .map(|&t| crate::dump::type_str(self.ast, t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         // (with, operation), innermost first.
         let mut names: Vec<(usize, String)> = env
             .iter()
-            .filter(|(h, _)| h == e)
+            .filter(|(h, w)| h == e && required.as_ref().is_none_or(|r| &self.withs[*w].inst == r))
             .filter_map(|&(_, w)| Some((w, self.withs[w].ops.get(op)?.clone())))
             .collect();
         names.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
@@ -516,16 +523,10 @@ impl<'a> Lowerer<'a> {
             name: first.clone(),
             ns: String::new(),
         };
-        if names.len() > 1 {
-            // Other calls bound to the same operation may see other
-            // instantiations around them: the visible ones are ranked.
-            let known = self.bare.entry(first.clone()).or_default();
-            names.retain(|x| !known.contains(x));
-            known.append(&mut names);
-            known.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
-            let ops = known.iter().map(|x| x.1.clone()).collect();
-            self.ast.surface.bare_ops.insert(first, ops);
-        }
+        self.ast
+            .surface
+            .bare_ops
+            .insert(callee, names.into_iter().map(|x| x.1).collect());
     }
 
     fn lower_with(&mut self, n: NodeId, env: &Env) {

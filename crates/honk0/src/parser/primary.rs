@@ -46,6 +46,21 @@ impl<'a, 'b> Parser<'a, 'b> {
         if self.lex.token == TType::LParen || (self.lex.token == TType::LCurly && !self.in_cond) {
             return Some(tyargs);
         }
+        if self.lex.token == TType::ColonColon {
+            let suffix = self.lex.save_state();
+            self.advance();
+            if self.lex.token == TType::Ident {
+                self.advance();
+                if self.lex.token == TType::Lt {
+                    let _ = self.try_parse_tyargs();
+                }
+                if self.lex.token == TType::LParen {
+                    self.lex.restore_state(suffix);
+                    return Some(tyargs);
+                }
+            }
+            self.lex.restore_state(suffix);
+        }
         if self.lex.token == TType::Dot && !self.in_cond {
             let s2 = self.lex.save_state();
             self.advance();
@@ -142,6 +157,36 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.lex.token == TType::Lt
                     && let Some(tyargs) = self.try_parse_tyargs()
                 {
+                    if self.lex.token == TType::ColonColon {
+                        self.advance();
+                        let member = self.expect_ident_context("capability member");
+                        let cap = self.ast.new_type(
+                            TypeKind::Unresolved {
+                                name: name.clone(),
+                                ns: ns.clone(),
+                                args: tyargs,
+                                varmode: false,
+                                expansion_binding: 0,
+                                expansion_error: String::new(),
+                            },
+                            line,
+                        );
+                        let member_args = if self.lex.token == TType::Lt {
+                            self.parse_tyargs()
+                        } else {
+                            Vec::new()
+                        };
+                        self.expect_context(TType::LParen, "capability member call");
+                        let callee = self.ast.new_node(
+                            NodeKind::Ident {
+                                name: format!("{name}::{member}"),
+                                ns,
+                            },
+                            line,
+                        );
+                        self.ast.nodes[callee].cap_type = Some(cap);
+                        return self.parse_call_rest(callee, member_args, line);
+                    }
                     if self.lex.token == TType::LParen {
                         self.advance();
                         let callee = self.ast.new_node(
