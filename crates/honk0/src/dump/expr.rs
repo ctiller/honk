@@ -184,6 +184,10 @@ fn cat_flt(s: &mut String, v: f64) {
 
 pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_only: bool) {
     let nid = written_node(ast, nid, written_only);
+    if written_only && let Some(name) = ast.surface.written_callee.get(&nid) {
+        s.push_str(name);
+        return;
+    }
     let node = &ast.nodes[nid];
 
     match &node.kind {

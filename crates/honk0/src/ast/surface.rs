@@ -58,6 +58,10 @@ pub struct Surface {
     /// A handler parameter that `with g = H(...)` declares as a local, by
     /// where and under what name: shown as `g.name`.
     pub local_display: HashMap<(super::Line, String), String>,
+    /// The callee spelling before an instance operation replaces it with a
+    /// generated function name. Keying by node keeps distinct installations
+    /// and generic capability arguments separate in source diagnostics.
+    pub written_callee: HashMap<NodeId, String>,
     /// A pool its handler borrows (effects §3.7), by the region's
     /// reference to it: the global that index types name for it, which
     /// codegen keeps as a reference the region binds (`__i0_nodes__b` binds
@@ -117,6 +121,7 @@ impl Surface {
         self.fliterals.retain(|&n| n < nodes_len);
         self.with_instances.retain(|&n, _| n < nodes_len);
         self.bare_ops.retain(|&n, _| n < nodes_len);
+        self.written_callee.retain(|&n, _| n < nodes_len);
     }
 }
 

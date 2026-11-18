@@ -48,6 +48,35 @@ fn own_arrays(ast: &Ast, params: &[Param], members: &[HandlerMember]) -> Vec<Str
     out
 }
 
+/// The one member exposing a handler parameter directly as capability
+/// storage. An ambiguous or projected parameter has no single member name.
+pub fn direct_storage_member(ast: &Ast, members: &[HandlerMember], p: &str) -> Option<String> {
+    let mut found = None;
+    for m in members {
+        if !m.params.is_empty() {
+            continue;
+        }
+        let NodeKind::Block {
+            stmts,
+            tail: Some(t),
+            ..
+        } = &ast.nodes[m.body].kind
+        else {
+            continue;
+        };
+        if !stmts.is_empty()
+            || !matches!(&ast.nodes[*t].kind, NodeKind::Ident { name, .. } if name == p)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(m.name.clone());
+    }
+    found
+}
+
 /// Where the body first shrinks array `a` by a method call (`a.pop()`, at
 /// its receiver), so a diagnostic about the touch lands at that shrink.
 fn first_shrink(ast: &Ast, n: NodeId, a: &str) -> Option<Line> {

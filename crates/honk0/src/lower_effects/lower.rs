@@ -506,6 +506,13 @@ impl<'a> Lowerer<'a> {
         let Some((_, first)) = names.first().cloned() else {
             return;
         };
+        if let NodeKind::Ident { name, .. } = &self.ast.nodes[callee].kind {
+            self.ast
+                .surface
+                .written_callee
+                .entry(callee)
+                .or_insert_with(|| name.clone());
+        }
         self.ast.nodes[callee].kind = NodeKind::Ident {
             name: first.clone(),
             ns: String::new(),
@@ -556,8 +563,31 @@ impl<'a> Lowerer<'a> {
                         inits: vec![a],
                         doc: String::new(),
                     };
-                    if let Some(g) = self.ast.surface.with_instances.get(&n) {
-                        let shown = format!("{g}.{}", p.name);
+                    let direct =
+                        super::excl_touch::direct_storage_member(self.ast, &hd.members, &p.name);
+                    let shown =
+                        self.ast
+                            .surface
+                            .with_instances
+                            .get(&n)
+                            .map(|g| format!("{g}.{}", direct.as_deref().unwrap_or(&p.name)))
+                            .or_else(|| {
+                                let member = direct.as_deref()?;
+                                let cap =
+                                    self.ast
+                                        .surface
+                                        .cap_alias
+                                        .get(&effect)
+                                        .or_else(|| {
+                                            self.ast.surface.display.iter().find_map(
+                                                |(from, to)| (from == &effect).then_some(to),
+                                            )
+                                        })
+                                        .unwrap_or(&effect);
+                                let (leaf, _, _) = super::split_name(cap, "");
+                                Some(format!("{leaf}.{member}"))
+                            });
+                    if let Some(shown) = shown {
                         self.ast
                             .surface
                             .local_display

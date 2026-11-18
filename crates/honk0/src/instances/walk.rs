@@ -180,6 +180,11 @@ impl Ctx<'_> {
         let scope = if name.starts_with("::") { "" } else { &ns };
         if let Some(k) = self.named_instance(&q_ns, scope, env) {
             let cap = self.insts[k].cap.clone();
+            self.ast
+                .surface
+                .written_callee
+                .entry(callee)
+                .or_insert_with(|| name.clone());
             self.ast.nodes[callee].kind = NodeKind::Ident {
                 name: format!("{cap}::{leaf}"),
                 ns: String::new(),

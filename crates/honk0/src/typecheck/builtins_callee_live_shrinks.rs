@@ -490,7 +490,11 @@ impl<'a> TypeCheck<'a> {
         let NodeKind::Ident { name, .. } = &self.ast.nodes[arg].kind else {
             return None;
         };
-        Some(name.clone())
+        Some(
+            self.ast.nodes[arg]
+                .vdef
+                .map_or_else(|| name.clone(), |v| self.var_display(v)),
+        )
     }
 
     fn map_callee_roots(

@@ -504,6 +504,26 @@ impl Ctx<'_> {
             .iter()
             .map(|p| (p.name.clone(), storage(k, &format!("arg_{}", p.name))))
             .collect();
+        // A direct handler parameter returned by exactly one capability
+        // member denotes that member's storage. Keep this identity on its
+        // instance-unique renamed binding, rather than substituting
+        // generated identifier text in a completed diagnostic.
+        for p in &hd.params {
+            let root = storage(k, &p.name);
+            let members: Vec<&str> = hd
+                .members
+                .iter()
+                .filter(|m| member_path(self.ast, m, &pooled, k).as_deref() == Some(root.as_str()))
+                .map(|m| m.name.as_str())
+                .collect();
+            if let [member] = members.as_slice() {
+                let shown = format!("{g}.{member}");
+                self.ast
+                    .surface
+                    .local_display
+                    .insert((p.line, renames[&p.name].clone()), shown);
+            }
+        }
         let mut entry = Vec::new();
         for (member, path, global, t) in bindings {
             let t = self.subst(t, &env);
