@@ -1,0 +1,365 @@
+// Differential fuzzer for `ports/unicode` against libutf8proc 2.10.0
+// (Unicode 16.0.0), called in-process.
+//
+// Run (seed and iteration count optional; defaults 1 and 100000):
+//   eval "$(python3 -I ports/oracles.py utf8proc)"    # pinned oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release ports/unicode/fuzz_diff.honk -o /tmp/unicode_fuzz
+//   /tmp/unicode_fuzz [seed] [iterations]
+//
+// Phases:
+// 1. Every code point -2..0x110001 and a few far out of range: every
+//    utf8proc_property_t field, category, charwidth(_ambiguous), to/is
+//    lower/upper/title, codepoint_valid, encode_char, and decompose_char and
+//    map under the normalization, case-folding, lump and charbound options.
+// 2. utf8proc_iterate on every 1-, 2- and 3-byte input and on 4-byte inputs
+//    covering every lead and second byte, each at every truncated length.
+// 3. `iterations` random strings biased toward combining marks, Hangul jamo
+//    and syllables, emoji, ZWJ, regional indicators, Indic virama sequences,
+//    decomposable and ignorable characters, and invalid UTF-8: utf8proc_map
+//    under NFD/NFC/NFKD/NFKC/NFKC_Casefold, CASEFOLD, CHARBOUND and random
+//    option sets (error codes included), and stateful and stateless
+//    grapheme breaks over the decoded code points.
+// The first mismatch prints a reproducer (seed, iteration, input hex) and exits 1.
+
+import std;
+import os;
+import ffi;
+import .unicode;
+
+extern "libutf8proc.so.3" {
+    fn utf8proc_version() -> u64;
+    fn utf8proc_iterate(s: const u8&, n: i64, dst: i32&) -> i64;
+    fn utf8proc_codepoint_valid(uc: i32) -> bool;
+    fn utf8proc_encode_char(uc: i32, dst: u8[4]&) -> i64;
+    fn utf8proc_get_property(uc: i32) -> u64;
+    fn utf8proc_category(uc: i32) -> i32;
+    fn utf8proc_charwidth(uc: i32) -> i32;
+    fn utf8proc_charwidth_ambiguous(uc: i32) -> bool;
+    fn utf8proc_tolower(uc: i32) -> i32;
+    fn utf8proc_toupper(uc: i32) -> i32;
+    fn utf8proc_totitle(uc: i32) -> i32;
+    fn utf8proc_islower(uc: i32) -> i32;
+    fn utf8proc_isupper(uc: i32) -> i32;
+    fn utf8proc_decompose_char(uc: i32, dst: i32[64]&, bufsize: i64, options: i32, last_boundclass: i32&) -> i64;
+    fn utf8proc_map(s: const u8&, n: i64, dst: u64&, options: i32) -> i64;
+    fn utf8proc_grapheme_break(c1: i32, c2: i32) -> bool;
+    fn utf8proc_grapheme_break_stateful(c1: i32, c2: i32, state: i32&) -> bool;
+}
+// utf8proc_map's result is malloc'd; 2.10.0 exports no utf8proc_free.
+extern "libc.so.6" {
+    fn free(p: u64);
+}
+
+let NFD = unicode::STABLE | unicode::DECOMPOSE;
+let NFC = unicode::STABLE | unicode::COMPOSE;
+let NFKD = unicode::STABLE | unicode::DECOMPOSE | unicode::COMPAT;
+let NFKC = unicode::STABLE | unicode::COMPOSE | unicode::COMPAT;
+let NFKC_CF = unicode::STABLE | unicode::COMPOSE | unicode::COMPAT | unicode::CASEFOLD | unicode::IGNORE;
+let LUMPED = unicode::DECOMPOSE | unicode::LUMP | unicode::STRIPMARK | unicode::NLF2LF;
+
+fn hex(out: u8[>..]&, s: const u8[:]) {
+    for b in s { format_uint(out, b, 16, 2, '0'); }
+}
+
+fn fail(what: const u8[:], seed: u64, iter: i64, input: const u8[:], detail: const u8[:]) / { Stdio } {
+    var h: u8[>..] = [];
+    hex(h, input);
+    print(f"MISMATCH {what}: seed {seed} iteration {iter} input hex [{h}] {detail}");
+    exit(1);
+}
+
+fn fail_cp(what: const u8[:], cp: i32, mine: i64, c: i64) / { Stdio } {
+    print(f"MISMATCH {what}: code point {cp} (0x{format_hex(cp)}): honk {mine}, utf8proc {c}");
+    exit(1);
+}
+
+fn format_hex(cp: i32) -> u8[>..] {
+    var s: u8[>..] = [];
+    format_uint(s, cp as! u32, 16, 4, '0');
+    return s;
+}
+
+// utf8proc_map through the C library; false on an error code, kept in `code`.
+fn c_map(out: u8[>..]&, s: const u8[:], options: i64, code: i64&) / { Foreign } {
+    var dummy: u8 = 0;
+    var p: u64 = 0;
+    let n = if s.len == 0 { utf8proc_map(dummy, 0, p, options as i32) } else { utf8proc_map(s[0], s.len, p, options as i32) };
+    code = n;
+    if n >= 0 { ffi::bytes(p, n, out); }
+    if p != 0 { free(p); }
+}
+
+fn check_map(s: const u8[:], options: i64, seed: u64, iter: i64) / { Stdio, Foreign } {
+    var mine: u8[>..] = [];
+    let n = unicode::map(mine, s, options);
+    var theirs: u8[>..] = [];
+    var code: i64 = 0;
+    c_map(theirs, s, options, code);
+    if n != code || (n >= 0 && mine != theirs) {
+        var d: u8[>..] = [];
+        format(d, f"options {options}: honk {n} [");
+        hex(d, mine);
+        format(d, f"] utf8proc {code} [");
+        hex(d, theirs);
+        d.push(']');
+        fail("map", seed, iter, s, d);
+    }
+}
+
+// Phase 1 helpers.
+fn check_property(cp: i32) / { Stdio, Foreign } {
+    let p = unicode::get_property(cp);
+    let raw = ffi::bytes(utf8proc_get_property(cp), 24);
+    let h0 = raw[0] | (raw[1] as u16 << 8);
+    let h1 = raw[2] | (raw[3] as u16 << 8);
+    let h2 = raw[4] | (raw[5] as u16 << 8);
+    let h3 = raw[6] | (raw[7] as u16 << 8);
+    let comb: u16 = raw[18] | (raw[19] as u16 << 8);
+    let bits: u32 = raw[20] | (raw[21] as u32 << 8) | (raw[22] as u32 << 16) | (raw[23] as u32 << 24);
+    if p.category != h0 { fail_cp("category", cp, p.category, h0); }
+    if p.combining_class != h1 { fail_cp("combining_class", cp, p.combining_class, h1); }
+    if p.bidi_class != h2 { fail_cp("bidi_class", cp, p.bidi_class, h2); }
+    if p.decomp_type != h3 { fail_cp("decomp_type", cp, p.decomp_type, h3); }
+    if p.comb_issecond != ((comb >> 15) == 1) { fail_cp("comb_issecond", cp, 0, 0); }
+    let clen = if p.comb_index == 0xffff { 0 } else { p.comb_length as i64 };
+    if clen != ((comb >> 10) & 31) { fail_cp("comb_length", cp, clen, (comb >> 10) & 31); }
+    if p.bidi_mirrored != ((bits & 1) != 0) { fail_cp("bidi_mirrored", cp, 0, 0); }
+    if p.comp_exclusion != ((bits & 2) != 0) { fail_cp("comp_exclusion", cp, 0, 0); }
+    if p.ignorable != ((bits & 4) != 0) { fail_cp("ignorable", cp, 0, 0); }
+    if p.control_boundary != ((bits & 8) != 0) { fail_cp("control_boundary", cp, 0, 0); }
+    if p.charwidth != ((bits >> 4) & 3) { fail_cp("charwidth", cp, p.charwidth, (bits >> 4) & 3); }
+    if p.ambiguous_width != ((bits & 64) != 0) { fail_cp("ambiguous_width", cp, 0, 0); }
+    if p.boundclass != ((bits >> 8) & 63) { fail_cp("boundclass", cp, p.boundclass, (bits >> 8) & 63); }
+    if p.indic_conjunct_break != ((bits >> 14) & 3) { fail_cp("indic_conjunct_break", cp, p.indic_conjunct_break, (bits >> 14) & 3); }
+
+    if unicode::category(cp) != utf8proc_category(cp) { fail_cp("category()", cp, unicode::category(cp), utf8proc_category(cp)); }
+    if unicode::charwidth(cp) != utf8proc_charwidth(cp) { fail_cp("charwidth()", cp, unicode::charwidth(cp), utf8proc_charwidth(cp)); }
+    if unicode::charwidth_ambiguous(cp) != utf8proc_charwidth_ambiguous(cp) { fail_cp("charwidth_ambiguous", cp, 0, 0); }
+    if unicode::tolower(cp) != utf8proc_tolower(cp) { fail_cp("tolower", cp, unicode::tolower(cp), utf8proc_tolower(cp)); }
+    if unicode::toupper(cp) != utf8proc_toupper(cp) { fail_cp("toupper", cp, unicode::toupper(cp), utf8proc_toupper(cp)); }
+    if unicode::totitle(cp) != utf8proc_totitle(cp) { fail_cp("totitle", cp, unicode::totitle(cp), utf8proc_totitle(cp)); }
+    if unicode::islower(cp) != (utf8proc_islower(cp) != 0) { fail_cp("islower", cp, 0, 0); }
+    if unicode::isupper(cp) != (utf8proc_isupper(cp) != 0) { fail_cp("isupper", cp, 0, 0); }
+    if unicode::codepoint_valid(cp) != utf8proc_codepoint_valid(cp) { fail_cp("codepoint_valid", cp, 0, 0); }
+
+    var enc: u8[>..] = [];
+    let n = unicode::encode_char(enc, cp);
+    var cenc: u8[4] = [0; 4];
+    let cn = utf8proc_encode_char(cp, cenc);
+    if n != cn || enc != cenc[..cn] { fail_cp("encode_char", cp, n, cn); }
+}
+
+fn check_decompose_char(cp: i32, options: i64) / { Stdio, Foreign } {
+    var mine: i32[>..] = [];
+    var lb: i32 = 0;
+    let n = unicode::decompose_char(mine, cp, options, lb);
+    var theirs: i32[64] = [0; 64];
+    var clb: i32 = 0;
+    let cn = utf8proc_decompose_char(cp, theirs, 64, options as i32, clb);
+    if n != cn || lb != clb || (n > 0 && mine != theirs[..cn]) {
+        print(f"options {options}: honk {mine} state {lb}, utf8proc {theirs[..max(cn, 0)]} state {clb}");
+        fail_cp("decompose_char", cp, n, cn);
+    }
+}
+
+fn phase_codepoints() -> i64 / { Stdio, Foreign } {
+    var count = 0;
+    let decomp_opts: i64[7] = [
+        unicode::DECOMPOSE, unicode::DECOMPOSE | unicode::COMPAT, unicode::CASEFOLD, NFKC_CF,
+        LUMPED, unicode::CHARBOUND, unicode::REJECTNA | unicode::STRIPNA | unicode::DECOMPOSE,
+    ];
+    let forms: i64[6] = [NFD, NFC, NFKD, NFKC, NFKC_CF, unicode::CASEFOLD | unicode::CHARBOUND];
+    var extra: i32[6] = [-0x7fffffff - 1, -1000, 0x110000 + 1000, 0x7fffffff, 0xfffffff, 0x200000];
+    var s: u8[>..] = [];
+    for cp: i32 in -2..0x110002 {
+        check_property(cp);
+        for o in decomp_opts { check_decompose_char(cp, o); }
+        if cp >= 0 && cp < 0x110000 && (cp < 0xd800 || cp > 0xdfff) {
+            s.clear();
+            unicode::encode_char(s, cp);
+            for o in forms { check_map(s, o, 0, cp); }
+        }
+        count++;
+    }
+    for cp in extra {
+        check_property(cp);
+        for o in decomp_opts { check_decompose_char(cp, o); }
+        count++;
+    }
+    return count;
+}
+
+fn check_iterate(b: u8[4]&, n: i64) / { Stdio, Foreign } {
+    let mn, mc = unicode::iterate(b[..n]);
+    var cc: i32 = 0;
+    let cn = utf8proc_iterate(b[0], n, cc);
+    if mn != cn || mc != cc {
+        fail("iterate", 0, 0, b[..n], f"honk {mn} {mc}, utf8proc {cn} {cc}");
+    }
+}
+
+fn phase_iterate() -> i64 / { Stdio, Foreign } {
+    var count = 0;
+    var b: u8[4] = [0; 4];
+    let tails: u8[8] = [0x00, 0x41, 0x7f, 0x80, 0x9f, 0xa0, 0xbf, 0xc0];
+    for b0 in 256 {
+        b[0] = b0 as u8;
+        for b1 in 256 {
+            b[1] = b1 as u8;
+            if b0 < 0xf0 {
+                for b2 in 256 {
+                    b[2] = b2 as u8;
+                    b[3] = 0x80;
+                    for n in 1..5 { check_iterate(b, n); }
+                    count += 4;
+                }
+            } else {
+                for t2 in tails {
+                    for t3 in tails {
+                        b[2] = t2;
+                        b[3] = t3;
+                        for n in 1..5 { check_iterate(b, n); }
+                        count += 4;
+                    }
+                }
+            }
+        }
+    }
+    return count;
+}
+
+// Phase 3: random strings from biased pools.
+let EMOJI: i32[12] = [0x1f468, 0x1f469, 0x1f467, 0x1f466, 0x2764, 0x1f926, 0x1f91d, 0x2642, 0x1f3f3, 0x1f308, 0x261d, 0x1f600];
+let INDIC: i32[14] = [0x0915, 0x0937, 0x094d, 0x093c, 0x0924, 0x0930, 0x0995, 0x09cd, 0x0d15, 0x0d4d, 0x0a95, 0x0acd, 0x0941, 0x200c];
+let DECOMPOSABLE: i32[16] = [0x00c0, 0x01d5, 0x1e9b, 0x0344, 0x0f73, 0xfb01, 0x00df, 0x2126, 0x212b, 0x1e0a, 0xf900, 0x3300, 0xff21, 0x1d400, 0x2460, 0x0130];
+let IGNORABLE: i32[8] = [0x00ad, 0x034f, 0x200b, 0x2060, 0xfe0f, 0xfe00, 0xe0001, 0x180b];
+let INVALID: const u8[:][10] = ["\x80", "\xc0\xaf", "\xed\xa0\x80", "\xf5\x80\x80\x80", "\xe0\x80\x80", "\xf4\x90\x80\x80", "\xe2\x82", "\xf0\x9f\x98", "\xff", "\xc2"];
+
+fn pick(r: rng&, xs: const i32[:]) -> i32 { xs[rand_int(r, xs.len)] }
+fn range_cp(r: rng&, lo: i32, hi: i32) -> i32 { lo + rand_int(r, hi - lo + 1) as i32 }
+
+fn random_atom(out: u8[>..]&, r: rng&) {
+    let k = rand_int(r, 24);
+    var cp: i32 = -1;
+    if k < 3 { cp = range_cp(r, 0x20, 0x7e); }
+    else if k < 5 { cp = range_cp(r, 0x300, 0x36f); }
+    else if k == 5 { cp = pick(r, [0x0316, 0x0323, 0x0345, 0x05b0, 0x0e48, 0x1dce, 0x20d0, 0x302a]); }
+    else if k == 6 { cp = range_cp(r, 0x1100, 0x1112); }
+    else if k == 7 { cp = range_cp(r, 0x1160, 0x1175); }
+    else if k == 8 { cp = range_cp(r, 0x11a7, 0x11c3); }
+    else if k == 9 { cp = range_cp(r, 0xac00, 0xd7a3); }
+    else if k == 10 { cp = pick(r, EMOJI); }
+    else if k == 11 { cp = range_cp(r, 0x1f3fb, 0x1f3ff); }
+    else if k == 12 { cp = 0x200d; }
+    else if k == 13 { cp = range_cp(r, 0x1f1e6, 0x1f1ff); }
+    else if k == 14 || k == 15 { cp = pick(r, INDIC); }
+    else if k == 16 { cp = pick(r, DECOMPOSABLE); }
+    else if k == 17 { cp = pick(r, IGNORABLE); }
+    else if k == 18 { cp = pick(r, [0x0d, 0x0a, 0x0b, 0x0c, 0x09, 0x85, 0x2028, 0x2029, 0x00, 0x1f, 0x7f, 0x9f]); }
+    else if k == 19 { cp = range_cp(r, 0xa0, 0x24f); }
+    else if k == 20 { cp = pick(r, [0x2018, 0x2019, 0x2212, 0x2044, 0x2236, 0x3008, 0x2216, 0x02c6, 0x02cd, 0x2223, 0x223c, 0x3000, 0x2010, 0xfe4f]); }
+    else if k == 21 {
+        out.append(INVALID[rand_int(r, INVALID.len)]);
+        return;
+    } else {
+        // Any scalar value, mostly from the BMP.
+        cp = if rand_int(r, 4) == 0 { range_cp(r, 0x10000, 0x10ffff) } else { range_cp(r, 0, 0xffff) };
+        if cp >= 0xd800 && cp <= 0xdfff { cp = 0xfffd; }
+    }
+    unicode::encode_char(out, cp);
+}
+
+fn random_options(r: rng&) -> i64 {
+    var o = (rand_u64(r) & 0x7fff) as i64;
+    if rand_int(r, 8) != 0 && (o & unicode::COMPOSE) != 0 { o &= ~unicode::DECOMPOSE; }
+    // C reads outside its tables for the -1 break marker under COMPOSE/DECOMPOSE.
+    if (o & (unicode::COMPOSE | unicode::DECOMPOSE)) != 0 { o &= ~unicode::CHARBOUND; }
+    return o;
+}
+
+fn check_graphemes(s: const u8[:], seed: u64, iter: i64) / { Stdio, Foreign } {
+    var state: i32 = 0;
+    var cstate: i32 = 0;
+    var prev: i32 = -1;
+    var i = 0;
+    while i < s.len {
+        let n, c = unicode::iterate(s[i..]);
+        if n < 0 {
+            // Restart after invalid bytes, as a caller would.
+            i++;
+            prev = -1;
+            state = 0;
+            cstate = 0;
+            continue;
+        }
+        if prev >= 0 {
+            let mine = unicode::grapheme_break_stateful(prev, c, state);
+            let theirs = utf8proc_grapheme_break_stateful(prev, c, cstate);
+            if mine != theirs || state != cstate {
+                fail("grapheme_break_stateful", seed, iter, s, f"at byte {i}: honk {mine} state {state}, utf8proc {theirs} state {cstate}");
+            }
+            if unicode::grapheme_break(prev, c) != utf8proc_grapheme_break(prev, c) {
+                fail("grapheme_break", seed, iter, s, f"at byte {i}");
+            }
+        }
+        prev = c;
+        i += n;
+    }
+}
+
+fn phase_random(seed: u64, iterations: i64) -> i64 / { Stdio, Foreign } {
+    var r = rng { s: seed };
+    let fixed: i64[7] = [NFD, NFC, NFKD, NFKC, NFKC_CF, unicode::CASEFOLD, unicode::CHARBOUND];
+    var s: u8[>..] = [];
+    var count = 0;
+    for iter in iterations {
+        s.clear();
+        let atoms = rand_int(r, 1 + rand_int(r, 40));
+        // Mostly valid strings, so normalization gets past the decoder.
+        let valid = rand_int(r, 4) != 0;
+        for a in atoms {
+            let at = s.len;
+            random_atom(s, r);
+            if valid && !unicode::validate(s[at..]) {
+                s.resize(at);
+                s.push('x');
+            }
+        }
+        for o in fixed { check_map(s, o, seed, iter); }
+        let o = random_options(r);
+        if (o & unicode::NULLTERM) != 0 {
+            // C reads up to 4 bytes past each code point it decodes under NULLTERM.
+            for z in 4 { s.push(0); }
+        }
+        check_map(s, o, seed, iter);
+        check_graphemes(s, seed, iter);
+        count += 9;
+    }
+    return count;
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    var seed: u64 = 1;
+    var iterations = 100000;
+    if args.len > 1 {
+        let v, ok = parse_uint(args[1]);
+        if !ok { print("usage: fuzz_diff [seed] [iterations]"); exit(2); }
+        seed = v;
+    }
+    if args.len > 2 {
+        let v, ok = parse_int(args[2]);
+        if !ok || v < 0 { print("usage: fuzz_diff [seed] [iterations]"); exit(2); }
+        iterations = v;
+    }
+    let cver = ffi::cstr(utf8proc_version());
+    if cver != unicode::version() {
+        print(f"oracle is utf8proc {cver}, expected {unicode::version()}");
+        exit(1);
+    }
+    let t0 = Clock::clock_ns();
+    let c1 = phase_codepoints();
+    let c2 = phase_iterate();
+    let c3 = phase_random(seed, iterations);
+    let ms = (Clock::clock_ns() - t0) / 1000000;
+    print(f"unicode fuzz_diff ok vs utf8proc {cver}: {c1} code points, {c2} iterate inputs, {iterations} random strings ({c3} checks), seed {seed}, {ms} ms");
+}

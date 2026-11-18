@@ -1,0 +1,414 @@
+// Differential fuzzer for `ports/diff` against FreeBSD `diff` and `patch` from
+// chimerautils 15.1.2, run as `bsddiff` and `bsdpatch` from PATH (any other
+// build is refused).
+//
+//   eval "$(python3 -I ports/oracles.py chimerautils)"    # bsddiff, bsdpatch on PATH
+//   ./target/release/honk0 build --release ports/diff/fuzz_diff.honk -o /tmp/fuzz_diff
+//   /tmp/fuzz_diff [seed] [iterations] [scratch_dir]
+//
+// Defaults: seed 1, 10000 oracle cases, scratch /tmp/honk-diff-fuzz. First an
+// in-process self-check runs 20x as many cases: applying the script gives b,
+// its length equals an O(NM) LCS, `patch` undoes `unified`, and `patch`
+// rejects that diff with one context or deleted line altered. Then each
+// oracle case writes a and b to the scratch directory and checks:
+// 1. distance == that of `bsddiff -d` (minimal, see below);
+// 2. bsdpatch with our unified diff turns a into b, with no offset or fuzz;
+// 3. our `patch` with bsddiff's unified diff turns a into b;
+// 4. where the minimal script is unique, the unified texts are identical;
+// 5. equal inputs give no output, and the exit statuses agree.
+// Every fourth case runs plain `bsddiff -U` (no -d) for 2, 3 and 5.
+//
+// chimerautils builds FreeBSD diff without libdiff, so `-A myers` and
+// `-A patience` are accepted and ignored: every diff is Stone's (Hunt-McIlroy)
+// LCS over 32-bit line hashes. Without -d it gives up on a line after
+// max(256, sqrt n) candidates, so it may be longer than minimal; with -d
+// (--minimal) the LCS of the hashes is exact. Then hash-equal lines that
+// differ are unmatched again; VOCAB's hashes are distinct, so here that
+// happens only to a last line without a newline against the same text with
+// one (the hash ignores the newline), which costs 2 per such pair. So property 1 is exact unless
+// such a pair exists; then ours <= bsddiff -d <= the hash-class LCS distance
+// + 4, and property 4 needs bsddiff's distance to be ours.
+
+import std;
+import os;
+import .diff;
+
+// Small vocabulary, so lines match often; some lines look like diff syntax.
+let VOCAB: const u8[:][12] = [
+    "a", "b", "c", "d", "", "-a", "+b", " c", "\\ x", "@@ -1 +1 @@", "--- a", "x y z",
+];
+
+fn hex(out: u8[>..]&, s: const u8[:]) {
+    for c in s { format_uint(out, c, 16, 2, '0'); }
+}
+
+// Renders vocabulary indices as text and as line classes; without `nl`
+// the last line has no newline and so is a different class.
+fn render(text: u8[>..]&, ids: i64[>..]&, seq: const i64[:], nl: bool) {
+    for k in seq.len {
+        let w = seq[k];
+        text.append(VOCAB[w]);
+        if k + 1 < seq.len || nl || VOCAB[w].len == 0 {
+            text.push('\n');
+            ids.push(w);
+        } else {
+            ids.push(w + VOCAB.len);
+        }
+    }
+}
+
+fn word(r: rng&, v: i64) -> i64 { rand_int(r, v) }
+
+// One random insert, delete, replace or move on src, into dst.
+fn mutate(dst: i64[>..]&, src: const i64[:], r: rng&, v: i64) {
+    let n = src.len;
+    let p = rand_int(r, n + 1);
+    let k = min(1 + rand_int(r, 4), n - p);
+    let op = if k == 0 { 0 } else { rand_int(r, 4) };
+    if op == 3 {
+        var rest: i64[>..] = [];
+        rest.append(src[..p]);
+        rest.append(src[p + k..]);
+        let q = rand_int(r, rest.len + 1);
+        dst.append(rest[..q]);
+        dst.append(src[p..p + k]);
+        dst.append(rest[q..]);
+        return;
+    }
+    dst.append(src[..p]);
+    if op != 1 {
+        for _ in 1 + rand_int(r, 4) { dst.push(word(r, v)); }
+    }
+    dst.append(src[(if op == 0 { p } else { p + k })..]);
+}
+
+// Base sequence with up to `edits` mutations applied.
+fn edited(out: i64[>..]&, base: const i64[:], edits: i64, r: rng&, v: i64) {
+    var cur: i64[>..] = [];
+    cur.append(base);
+    for _ in edits {
+        var next: i64[>..] = [];
+        mutate(next, cur, r, v);
+        cur.clear();
+        cur.append(next);
+    }
+    out.append(cur);
+}
+
+root struct Case {
+    a: u8[>..] = [],
+    b: u8[>..] = [],
+    ia: i64[>..] = [],
+    ib: i64[>..] = [],
+}
+
+// Exhaustive: every pair of sequences over {a, b} of length <= 3, with each
+// final-newline combination: 15 * 15 * 4 = 900 cases.
+let SMALL: i64 = 900;
+
+fn small_seq(out: i64[>..]&, n: i64) {
+    // n in 0..15 enumerates lengths 0..3 then the binary digits.
+    var len = 0;
+    var base = 1;
+    var m = n;
+    while m >= base {
+        m -= base;
+        len++;
+        base *= 2;
+    }
+    for k in len { out.push((m >> k) & 1); }
+}
+
+fn make_case(c: Case&, it: i64, r: rng&) {
+    var sa: i64[>..] = [];
+    var sb: i64[>..] = [];
+    var nla = true;
+    var nlb = true;
+    if it < SMALL {
+        small_seq(sa, it % 15);
+        small_seq(sb, (it / 15) % 15);
+        nla = ((it / 225) & 1) == 0;
+        nlb = ((it / 450) & 1) == 0;
+    } else {
+        let v = if rand_int(r, 4) == 0 { VOCAB.len } else { 1 + rand_int(r, 5) };
+        let big = rand_int(r, 16) == 0;
+        let n = if big { rand_int(r, 300) } else { rand_int(r, 30) };
+        var base: i64[>..] = [];
+        for _ in n { base.push(word(r, v)); }
+        let shape = rand_int(r, 8);
+        if shape == 0 {
+            // Unrelated random files.
+            sa.append(base);
+            for _ in rand_int(r, 30) { sb.push(word(r, v)); }
+        } else if shape == 1 {
+            sa.append(base);
+            sb.append(base);
+        } else {
+            let ea = if shape < 4 { rand_int(r, 4) } else { 0 };
+            edited(sa, base, ea, r, v);
+            edited(sb, base, 1 + rand_int(r, if big { 12 } else { 5 }), r, v);
+        }
+        nla = rand_int(r, 4) != 0;
+        nlb = if rand_int(r, 2) == 0 { nla } else { rand_int(r, 4) != 0 };
+    }
+    render(c.a, c.ia, sa, nla);
+    render(c.b, c.ib, sb, nlb);
+}
+
+let PRIME: u64 = 2305843009213693951;   // 2^61 - 1
+
+// The LCS length of x and y and the number of distinct longest common
+// subsequence alignments modulo 2^61 - 1.
+fn lcs(x: const i64[:], y: const i64[:]) -> i64, u64 {
+    let m = y.len;
+    var lp: i64[>..] = [];
+    var cp: u64[>..] = [];
+    var lc: i64[>..] = [];
+    var cc: u64[>..] = [];
+    lp.resize(m + 1, 0);
+    cp.resize(m + 1, 1);
+    lc.resize(m + 1, 0);
+    cc.resize(m + 1, 1);
+    for i in x.len {
+        lc[0] = 0;
+        cc[0] = 1;
+        for j in 1..m + 1 {
+            let eq = x[i] == y[j - 1];
+            let l = if eq { lp[j - 1] + 1 } else { max(lp[j], lc[j - 1]) };
+            var c: u64 = 0;
+            if lp[j] == l { c = (c + cp[j]) % PRIME; }
+            if lc[j - 1] == l { c = (c + cc[j - 1]) % PRIME; }
+            if lp[j - 1] == l { c = (c + PRIME - cp[j - 1]) % PRIME; }
+            if eq { c = (c + cp[j - 1]) % PRIME; }
+            lc[j] = l;
+            cc[j] = c;
+        }
+        for j in m + 1 {
+            lp[j] = lc[j];
+            cp[j] = cc[j];
+        }
+    }
+    return lp[m], cp[m];
+}
+
+fn report(seed: u64, it: i64, c: const Case&, what: const u8[:], extra: const u8[:]) / { Stdio } {
+    var s: u8[>..] = [];
+    format(s, f"MISMATCH seed={seed} iteration={it}: {what}\na=");
+    hex(s, c.a);
+    s.append("\nb=");
+    hex(s, c.b);
+    format(s, f"\n--- a ---\n{c.a}\n--- b ---\n{c.b}\n{extra}");
+    print(s);
+    exit(1);
+}
+
+// Oracle-free checks, including that a diff with a changed context or
+// deleted line is rejected with `out` untouched; returns the distance.
+fn self_check(seed: u64, it: i64, c: const Case&, ctx: i64, r: rng&) -> i64 / { Stdio } {
+    var s: diff::Change[>..] = [];
+    diff::script(s, c.a, c.b);
+    var back: u8[>..] = [];
+    if !diff::apply(back, c.a, c.b, s) || back != c.b { report(seed, it, c, "apply(script) != b", ""); }
+    let d = diff::distance(s);
+    if c.ia.len * c.ib.len <= 250000 {
+        let l, _n = lcs(c.ia, c.ib);
+        if d != c.ia.len + c.ib.len - 2 * l {
+            report(seed, it, c, f"distance {d} != LCS distance {c.ia.len + c.ib.len - 2 * l}", "");
+        }
+    }
+    var u: u8[>..] = [];
+    let differ = diff::unified(u, c.a, c.b, "a", "b", ctx);
+    if differ != (c.a != c.b) || (u.len == 0) == differ {
+        report(seed, it, c, "unified status", u);
+    }
+    var p: u8[>..] = [];
+    var err: u8[>..] = [];
+    if !diff::patch(p, c.a, u, err) || p != c.b { report(seed, it, c, f"patch(unified) != b: {err}", u); }
+
+    // Bytes inside ' ' and '-' lines of the hunks, any of which must match a.
+    var spots: i64[>..] = [];
+    var nl = 0;
+    var start = 0;
+    for i in u.len {
+        if u[i] != '\n' { continue; }
+        if nl >= 2 && (u[start] == ' ' || u[start] == '-') {
+            for k in start + 1..i { spots.push(k); }
+        }
+        nl++;
+        start = i + 1;
+    }
+    if spots.len > 0 {
+        var bad: u8[>..] = [];
+        bad.append(u);
+        let k = spots[rand_int(r, spots.len)];
+        bad[k] = if bad[k] == '#' { '%' } else { '#' };
+        var keep: u8[>..] = ['K'];
+        if diff::patch(keep, c.a, bad) || keep != "K" { report(seed, it, c, "corrupt diff accepted", bad); }
+    }
+    return d;
+}
+
+fn run(argv: const u8[:][:], input: const u8[:], out: u8[>..]&) -> i64 / { Process } {
+    var err: u8[>..] = [];
+    match Process::run(argv, input, out, err) {
+        Ok status => { return status.value; },
+        Err _ => { return -1; },
+    }
+}
+
+// Exits unless `prog --version` prints `want`.
+fn require_version(prog: const u8[:], want: const u8[:]) / { Os } {
+    var out: u8[>..] = [];
+    var argv: const u8[:][>..] = [prog, "--version"];
+    if run(argv, "", out) != 0 || out != want {
+        print(f"oracle {prog} is not chimerautils 15.1.2's ({want[..want.len - 1]}): build it with ports/oracles.py");
+        exit(2);
+    }
+}
+
+// Whether bsddiff's hash can pair a last line without a newline with the same
+// text plus one in the other file (ids w + VOCAB.len against w).
+fn jackpot(ia: const i64[:], ib: const i64[:]) -> bool {
+    let v = VOCAB.len;
+    if ia.len > 0 && ia[ia.len - 1] >= v && contains(ib, ia[ia.len - 1] - v) { return true; }
+    if ib.len > 0 && ib[ib.len - 1] >= v && contains(ia, ib[ib.len - 1] - v) { return true; }
+    return false;
+}
+
+// The edit distance over bsddiff's hash classes, where a missing final
+// newline does not count.
+fn hash_distance(ia: const i64[:], ib: const i64[:]) -> i64 {
+    let v = VOCAB.len;
+    var ha: i64[>..] = [];
+    var hb: i64[>..] = [];
+    for w in ia { ha.push(w % v); }
+    for w in ib { hb.push(w % v); }
+    let l, _n = lcs(ha, hb);
+    return ha.len + hb.len - 2 * l;
+}
+
+// Returns 1 when the texts were compared byte for byte (property 4), and 1
+// when bsddiff -d was longer than minimal through a hash-paired last line.
+fn check_oracle(seed: u64, it: i64, c: const Case&, d: i64, ctx: i64, dir: const u8[:]) -> i64, i64 / { Os } {
+    let pa = f"{dir}/a.txt";
+    let pb = f"{dir}/b.txt";
+    let po = f"{dir}/out.txt";
+    let pr = f"{dir}/rej.txt";
+    let ok_a = match Fs::write_file(pa, c.a) { Ok _ => true, Err _ => false };
+    let ok_b = match Fs::write_file(pb, c.b) { Ok _ => true, Err _ => false };
+    if !ok_a || !ok_b { print(f"cannot write to {dir}"); exit(2); }
+    let minimal = it % 4 != 0;
+    let uopt = f"-U{ctx}";
+    var g: u8[>..] = [];
+    var dargv: const u8[:][>..] = ["bsddiff", uopt, "-L", "a", "-L", "b"];
+    if minimal { dargv.push("-d"); }
+    dargv.push(pa);
+    dargv.push(pb);
+    let st = run(dargv, "", g);
+    if st < 0 || st > 1 { print(f"bsddiff failed with status {st}"); exit(2); }
+
+    var u: u8[>..] = [];
+    let differ = diff::unified(u, c.a, c.b, "a", "b", ctx);
+    if (st == 1) != differ { report(seed, it, c, f"exit status: bsddiff {st}, ours differ={differ}", g); }
+    if !differ {
+        if g.len != 0 || u.len != 0 { report(seed, it, c, "equal inputs gave output", g); }
+        return 0, 0;
+    }
+
+    // 1. bsddiff's distance: its -/+ lines after the two header lines.
+    var gd = 0;
+    var nl = 0;
+    var at_start = true;
+    for ch in g {
+        if at_start && nl >= 2 && (ch == '-' || ch == '+') { gd++; }
+        at_start = ch == '\n';
+        if ch == '\n' { nl++; }
+    }
+    let jp = jackpot(c.ia, c.ib);
+    if gd < d { report(seed, it, c, f"distance: ours {d} > bsddiff {gd}", g); }
+    if minimal && !jp && gd != d { report(seed, it, c, f"distance: ours {d}, bsddiff -d {gd}", g); }
+    let longer = if minimal && gd > d { 1 } else { 0 };
+    if minimal && jp && c.ia.len * c.ib.len <= 250000 {
+        let hd = hash_distance(c.ia, c.ib);
+        if gd > hd + 4 { report(seed, it, c, f"distance: bsddiff -d {gd} > hash distance {hd} + 4", g); }
+    }
+
+    // 2. bsdpatch applies ours where its header says.
+    var pout: u8[>..] = [];
+    match Fs::delete_file(po) { Ok _ => {}, Err _ => {} }
+    var pargv: const u8[:][>..] = ["bsdpatch", "-f", "-F0", "-r", pr, "-o", po, pa];
+    let pst = run(pargv, u, pout);
+    var got: u8[>..] = [];
+    match Fs::read_file(po) { Ok t => { got.append(t.value); }, Err _ => {} }
+    if pst != 0 || got != c.b || find(pout, "(offset") >= 0 || find(pout, "fuzz") >= 0 {
+        var e: u8[>..] = [];
+        format(e, f"ours:\n{u}bsdpatch status {pst}: {pout}\npatched:\n{got}");
+        report(seed, it, c, "bsdpatch(ours) != b", e);
+    }
+
+    // 3. Our patch applies bsddiff's.
+    var p: u8[>..] = [];
+    var err: u8[>..] = [];
+    if !diff::patch(p, c.a, g, err) || p != c.b { report(seed, it, c, f"patch(bsddiff) != b: {err}", g); }
+
+    // 4. A unique minimal script gives identical text.
+    if minimal && gd == d && c.ia.len * c.ib.len <= 250000 {
+        let _l, n = lcs(c.ia, c.ib);
+        if n == 1 && u != g {
+            var e: u8[>..] = [];
+            format(e, f"bsddiff:\n{g}ours:\n{u}");
+            report(seed, it, c, "unique script, different text", e);
+        }
+        if n == 1 { return 1, longer; }
+    }
+    return 0, longer;
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    var seed: u64 = 1;
+    var iters = 10000;
+    var dir: const u8[:] = "/tmp/honk-diff-fuzz";
+    if args.len > 1 {
+        let v, ok = parse_uint(args[1]);
+        if !ok { print("usage: fuzz_diff [seed] [iterations] [scratch_dir]"); exit(2); }
+        seed = v;
+    }
+    if args.len > 2 {
+        let v, ok = parse_int(args[2]);
+        if !ok { print("usage: fuzz_diff [seed] [iterations] [scratch_dir]"); exit(2); }
+        iters = v;
+    }
+    if args.len > 3 { dir = args[3]; }
+    require_version("bsddiff", "FreeBSD diff 20260206\n");
+    require_version("bsdpatch", "patch 2.0-12u11 FreeBSD\n");
+    if !Fs::is_dir(dir) {
+        let made = match Fs::make_dir(dir) { Ok _ => true, Err _ => false };
+        if !made { print(f"cannot create {dir}"); exit(2); }
+    }
+
+    // In-process: 20x the cases, oracle-free properties only.
+    var r = rng { s: seed ^ 0x5eed };
+    var self_total = 0;
+    let self_iters = 20 * iters;
+    for it in self_iters {
+        var c = Case {};
+        make_case(c, it, r);
+        self_total += self_check(seed, it, c, rand_int(r, 6), r);
+    }
+
+    var ro = rng { s: seed };
+    var unique = 0;
+    var longer = 0;
+    var total = 0;
+    for it in iters {
+        var c = Case {};
+        make_case(c, it, ro);
+        let ctx = if rand_int(ro, 2) == 0 { 3 } else { rand_int(ro, 6) };
+        let d = self_check(seed, it, c, ctx, ro);
+        total += d;
+        let un, lo = check_oracle(seed, it, c, d, ctx, dir);
+        unique += un;
+        longer += lo;
+    }
+    print(f"diff fuzz ok: seed {seed}, {self_iters} self-check cases (distance {self_total}), {iters} cases vs chimerautils 15.1.2 bsddiff + bsdpatch (distance {total}, {unique} unique compared byte for byte, {longer} where bsddiff -d was longer through a last line without newline)");
+}
