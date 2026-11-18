@@ -1,10 +1,47 @@
-// Which operations may perform Check (effects §3.3; language §6.2,
-// §6.3, §9.3), for definite assignment's walk (dwalk.honk): a region
-// whose Check handler may unwind may end at one.
+// Where definite assignment's walk (dflow.honk) finds that a region whose
+// handler may unwind (effects §3.1) may end. A call or perform may end
+// any such region. An operation that may perform Check (effects §3.3,
+// language §6.2, §6.3, §9.3) may end a Check handler's, or, the Check
+// unhandled there performing Abort::abort where it failed, an Abort
+// handler's; `abort` an Abort handler's (§12); print a Stdio handler's
+// (effects §3.5). A point's kind: PT_ANY, or the capability it performs
+// (CAP_CHECK for a Check operation).
 namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
+import .generic;
+import .effects;
+import .array;
+import .indexing;
+import .call;
+import .threads;
+import .movefrom;
+import .programs;
+import .formats;
+import .dflow;
+
+let PT_ANY: i64 = -100;
+
+// Whether a point of kind k may end region uws[i]: its handler may be
+// the one the point performs to (for a Check operation, a Check handler,
+// or an Abort handler, the Check unhandled performing Abort::abort, §3.3),
+// or a handler installed inside the region may be, whose member may
+// perform anything, handled around that handler's `with`, so by the
+// region's (§3.4).
+fn uw_reach(w: Dw&, i: i64, k: i64) -> bool {
+    if k == PT_ANY || handles(w.uws[i].cap, k) { return true; }
+    for j in w.uws[i].hp + 1..w.hws.len { if handles(w.hws[j], k) { return true; } }
+    return false;
+}
+
+// Whether a handler of capability cap (-1: one honki does not name) may
+// handle what a point of kind k performs.
+fn handles(cap: i64, k: i64) -> bool {
+    if cap < 0 { return true; }
+    if k == CAP_CHECK { return cap == CAP_CHECK || cap == CAP_ABORT; }
+    return cap == k;
+}
 
 // Whether arithmetic at type t (an operand's or, memberwise, a leaf's,
 // §6.1) may perform Check (§6.2): signed `+ - *` and unary `-` overflow,
@@ -65,4 +102,76 @@ fn cast_checks(g: Prog&, unchecked: bool, from: i64, to: i64) -> bool {
     if fk == tk { return false; }
     if signed_ik(fk) == signed_ik(tk) { return width_ik(tk) < width_ik(fk); }
     return !(signed_ik(tk) && width_ik(tk) > width_ik(fk));
+}
+
+// Whether storing a value of type t, whole or by a literal of it, may
+// perform Check: a limited array's capacity (`Check::capacity`, §9.3)
+// or a relative reference's offset (`Check::convert`, §3.9), anywhere in
+// it.
+fn store_checks(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    match u.k {
+        Ref => { return u.c != 0; },
+        Opt => { return u.c != 0; },
+        Arr => { return u.b == A_LIMITED || store_checks(g, u.a, depth + 1); },
+        Array => { return store_checks(g, u.a, depth + 1); },
+        Struct => { let s = g.structs[u.a]; for i in 0..s.n { if store_checks(g, g.flds[s.first + i].ty, depth + 1) { return true; } } },
+        Enum => { return payload_checks(g, u.a, depth); },
+        Variant => { return payload_checks(g, u.a, depth); },
+        _ => {},
+    }
+    return false;
+}
+
+fn payload_checks(g: Prog&, en: i64, depth: i64) -> bool {
+    let e = g.enums[en];
+    for v in 0..e.n {
+        let vi = g.vars[e.first + v];
+        for j in 0..vi.fn_ { if store_checks(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } }
+    }
+    return false;
+}
+
+// Whether rendering a value of type t runs a format overload (§3.7).
+fn fmt_hooked(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    if fmt_fn(g, t) >= 0 { return true; }
+    var seen: i64[>..] = [];
+    return hooked_part(g, t, seen, 0) >= 0;
+}
+
+// The kind of point call e is, or -1 for none.
+fn call_point(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    let r = g.nres[e];
+    let x = g.naux[e];
+    if r == R_PERFORM || r == R_FN || r == R_METHOD || r == R_FCALL { return PT_ANY; }
+    // (a program's run is handled like a call; its build reserves, §11.3)
+    if r == R_PROGRAM { return if g.nx[e] == PG_RUN { PT_ANY } else if g.nx[e] == PG_BUILD { CAP_CHECK } else { -1 }; }
+    if r == R_MOVEFROM { return CAP_CHECK; }
+    if r == R_AINDEX { return if x == IX_INDEX_OF { -1 } else { CAP_CHECK }; }
+    var callee = -1;
+    var args = hast::List { first: 0, n: 0 };
+    match a.nodes[e].e { Call c => { callee = c.callee; args = c.args; }, _ => {} }
+    if r == R_AMETHOD {
+        // (§3.3, §9.3: a shrink checks its count; growth a limited array's
+        // capacity, and what it stores)
+        if x == M_CLEAR { return -1; }
+        if x == M_PUSH || x == M_APPEND {
+            var t = -1;
+            if callee >= 0 { match a.nodes[callee].e { Dot d => { t = g.nty[d.obj]; }, _ => {} } }
+            if t >= 0 && g.types[t].k == TK.Ref { t = g.types[t].a; }
+            if t >= 0 && g.types[t].k == TK.Arr && g.types[t].b != A_LIMITED && !store_checks(g, g.types[t].a, 0) { return -1; }
+        }
+        return CAP_CHECK;
+    }
+    if r == R_BUILTIN {
+        if x == B_ABORT { return CAP_ABORT; }
+        if x == B_PRINT { return g.cap_stdio; }
+        // (`qlimit` of zero and `thread_wait` on an unknown worker abort,
+        // §9.3, §11.2)
+        if x == B_THREAD { return CAP_ABORT; }
+        if x == B_FORMAT && args.n >= 2 && fmt_hooked(g, g.nty[hast::at(a, args, 1)]) { return PT_ANY; }
+    }
+    return -1;
 }
