@@ -189,6 +189,15 @@ impl<'a> CodeGen<'a> {
             let eq = self.gen_equality(lt, &lc, &rc);
             return format!("(uint8_t)({}{eq})", eq_str(op, "", "!"));
         }
+        if isint && self.ast.nodes[n].constant_zero_divisor {
+            // Divide has no language arguments; caught arg 0 carries its site.
+            let site = n + 1;
+            let loc = self.loc_args(ln);
+            let ct = self.ct(lt, true);
+            return format!(
+                "((void)({lc}), (void)({rc}), gs_checkfail_msg(5, {site}, 0, 0, (const uint8_t *)\"division by zero\", 16, {loc}), ({ct})0)"
+            );
+        }
         let nonneg = self.ast.nodes[n].nonneg || self.ast.nodes[n].nobc;
         let mut x = self.arith_x(op, lt, (&lc, &rc), ln, nonneg, ("", ""));
         if let Some(dv) = self.as_division(n) {

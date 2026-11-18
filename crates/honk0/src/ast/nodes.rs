@@ -313,6 +313,8 @@ pub struct Node {
     pub synth: bool,
     pub lit_float: bool,
     pub flex_int: bool,
+    /// Integer division/remainder whose checked divisor is constant zero.
+    pub constant_zero_divisor: bool,
     pub nonneg: bool,
     pub nobc: bool,
     pub implicit: bool,
@@ -373,6 +375,7 @@ impl Node {
             synth: false,
             lit_float: false,
             flex_int: false,
+            constant_zero_divisor: false,
             nonneg: false,
             nobc: false,
             implicit: false,

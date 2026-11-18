@@ -81,14 +81,9 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
-    /// A named constant's zero divisor (`10 / Z`, `let Z = 0;`): unfolded, the
-    /// expression adapts as `10 / 0` does and fails Check::divide at run
-    /// time (language §3.1, §6.2).
-    fn named_zero_divisor(op: TType, rv: &Val) -> bool {
-        (op == TType::Div || op == TType::Mod)
-            && rv.ck == ConstKind::Int
-            && rv.ival == 0
-            && rv.constfrom.is_some()
+    /// Zero divisors stay executable and keep literal-style adaptation (§6.2).
+    fn constant_zero_divisor(op: TType, rv: &Val) -> bool {
+        (op == TType::Div || op == TType::Mod) && rv.ck == ConstKind::Int && rv.ival == 0
     }
 
     fn fold_bin_int(
@@ -99,16 +94,7 @@ impl<'a> TypeCheck<'a> {
         rv: &Val,
         v: &mut Val,
         (trial, shift): (bool, bool),
-    ) -> bool {
-        if trial
-            && lv.ck == ConstKind::Int
-            && rv.ck == ConstKind::Int
-            && (op == TType::Div || op == TType::Mod)
-            && rv.ival == 0
-            && rv.constfrom.is_none()
-        {
-            return false;
-        }
+    ) {
         self.fold_int(op, lv, rv, v, b);
         if v.ck != ConstKind::Int
             && let Some((llo, lhi)) = Self::flex_consts(lv)
@@ -117,7 +103,7 @@ impl<'a> TypeCheck<'a> {
                 v.flexint = true;
                 v.litlo = llo;
                 v.lithi = lhi;
-            } else if (lv.flexint || rv.flexint || Self::named_zero_divisor(op, rv))
+            } else if (lv.flexint || rv.flexint || Self::constant_zero_divisor(op, rv))
                 && let Some((rlo, rhi)) = Self::flex_consts(rv)
             {
                 v.flexint = true;
@@ -128,7 +114,6 @@ impl<'a> TypeCheck<'a> {
                 self.ast.nodes[b].flex_int = v.flexint;
             }
         }
-        true
     }
 
     pub fn numeric_binary(
@@ -148,6 +133,9 @@ impl<'a> TypeCheck<'a> {
         self.unifytrial = self.unifytrial || trial;
         self.litrecord = self.litrecord && !trial;
         *ct = None;
+        if !trial {
+            self.ast.nodes[b].constant_zero_divisor = false;
+        }
 
         let res = (|| -> Val {
             match op {
@@ -209,7 +197,6 @@ impl<'a> TypeCheck<'a> {
                         self.ast.nodes[lhs].expr_type = v.ty;
                     }
                     lv.ty = v.ty;
-                    // Only `/` and `%` fail to fold.
                     self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, true));
                     v
                 }
@@ -230,9 +217,7 @@ impl<'a> TypeCheck<'a> {
                         ty: Some(common),
                         ..Default::default()
                     };
-                    if !self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, false)) {
-                        return Val::default();
-                    }
+                    self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, false));
                     v
                 }
                 TType::Plus | TType::Minus | TType::Mul | TType::Div | TType::Mod => {
@@ -252,9 +237,11 @@ impl<'a> TypeCheck<'a> {
                         ..Default::default()
                     };
                     if is_int_t(&self.ast.types[common]) {
-                        if !self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, false)) {
-                            return Val::default();
+                        if !trial {
+                            self.ast.nodes[b].constant_zero_divisor =
+                                Self::constant_zero_divisor(op, &rv);
                         }
+                        self.fold_bin_int(b, op, &lv, &rv, &mut v, (trial, false));
                     } else if lv.ck == ConstKind::Flt && rv.ck == ConstKind::Flt && op != TType::Mod
                     {
                         let mut x = lv.fval;

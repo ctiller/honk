@@ -30,10 +30,8 @@ impl<'a> TypeCheck<'a> {
             return;
         };
         if (op == TType::Div || op == TType::Mod) && r.ival == 0 {
-            if r.constfrom.is_some() {
-                return;
-            }
-            self.error(at, "constant division by zero");
+            // Executable operations retain their Check::divide failure.
+            return;
         }
         let mut res = 0;
         if !fold_int_op(op, l.ival, r.ival, s, &mut res) {
