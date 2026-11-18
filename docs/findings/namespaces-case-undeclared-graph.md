@@ -9,10 +9,12 @@ it calls `image::Arena::pool()`, where `Arena` is a handler, though
 qualifier in `a::x` to mean a namespace or a capability.
 
 Evidence: honk0 and honkc reject the case with "unknown type:
-image::Graph"; with `image::Graph` written `image::Nodes`, they report
-"Arena is a handler, not a namespace". honki, given both corrections,
-checks the case cleanly and runs it, printing the expected lines, up to
-its `thread_spawn`, which honki's run leaves not defined.
+image::Graph" (95:46). With both corrections below, honki checks the
+case cleanly and runs it, printing the expected lines up to its
+`thread_spawn`, which honki's run leaves not defined; honk0 and honkc
+then stop earlier, at `tests/syntax/ns/image.honk:46:55` ("the element
+type of this array is not known yet"), so the case needs that fixed too
+for the compilers.
 
 Fix: write `image::Nodes` for `image::Graph` and `image::Nodes::pool()`
 for `image::Arena::pool()` (or declare what the case means by `Graph`),
