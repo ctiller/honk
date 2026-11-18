@@ -1,25 +1,30 @@
-# honki roots a nested function's result only at its arguments
+# honki roots a captured local nowhere in another nested function or a block
 
-`honki/check/roots.honk`'s `root` gives a call's result the deepest root
-of its arguments, and in a nested function `root` takes a captured
-variable (`R_UPVAL`) as static data and `owner` as unnamed caller storage.
-So a nested function returning a view of a local it captures gives its
-call a result rooted at static data, and `honki` accepts each of these, where
-language §9.2 (Return: a result's roots are those its returns give; Store)
-and §7.5 reject them (honk0 rejects them):
+`honki/check/roots.honk`'s `root` takes a captured variable (`R_UPVAL`) as
+static data, and `honki/check/retroots.honk`'s `call_roots` reads a nested
+function's summary term for a captured variable (and any untraced term) as
+every written argument's where the caller does not declare that variable:
+none, for a nested function without arguments. So honki accepts each of
+these, which language §9.2 (Store, Return) and §7.5 reject (honkc does,
+at 4:47 below and at the `return`, store or `walk`'s return in the rest):
 
 ```honk
-fn walk() -> const u8[:] {
+fn walk(kept: (const u8[:])[>..]&) {
     var mine: u8[>..] = "abc";
     fn get() -> const u8[:] { return mine[..]; }
-    return get();   // a view of mine, which dies with walk
+    fn put(k2: (const u8[:])[>..]&) { k2.push(get()); }   // or k2.push(mine[..])
+    put(kept);
 }
 ```
 
-and `kept.push(get())` into a caller's array, with `get` returning
-`mine[..]`, `mine[0]` by reference, or a captured slice `s = mine[..]`.
+`each(1) { i => return get(); };` in a `walk` returning `const u8[:]`
+(`each<{F}>` calling `F(i)`); `each(1) { i => kept.push(mine[..]); };`;
+and a nested `get` whose untraced return leaves `mine` (`for x in arr {
+return x; }`, `arr` holding `mine[..]`, or `return { let y = mine[..]; y
+};`) returned by `walk`. A nested function returning `mine[..]` called
+where `mine` is declared is rooted at `mine` (fixed, with
+`tests/errors_tc/nested_result_captured_return.honk`).
 
-Fix: give a call's result the roots its callee's returns give (§9.2
-Merged values), mapped through the call's arguments and, for a captured
-variable, to that variable where the call is; across a recursive cycle,
-by §7.8's return-root fixpoint.
+Fix: root a captured variable where its declaring function holds it, at
+the depth of the call that reaches the nested function or block, and read
+a nested callee's untraced terms as every variable it captures too.
