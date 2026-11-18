@@ -16,6 +16,7 @@ import .linear;
 import .roots;
 import .shrinks;
 import .formats;
+import .heldfield;
 
 // Whether resize sh, made under append, shrinks back to a recorded
 // length (§5.2): its argument is a `let` initialized to the length of the
@@ -210,7 +211,16 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
                 match n.e { Ident _ => { if at < 0 || n.pos > a.nodes[sh.node].pos && n.pos > at { at = n.pos; } }, _ => { continue; } }
                 if n.pos < a.nodes[sh.node].pos && !assigned_at(a, k, lo, hi) { read = true; }
             }
-            if at < 0 || emptied_first(g, a, e, off, a.nodes[sh.node].pos) { continue; }
+            // (overwritten before the shrink each pass: what the previous
+            // pass stored there is gone, unless a local of the pass read it
+            // out first and is used after the shrink, §5.1 emptied holders)
+            let sp = a.nodes[sh.node].pos;
+            var ep = -1;
+            if holder_emptied(g, a, src, sh, name, 0, a.nodes.len) { ep = emptied_at(g, a, e, off, sp); if ep < 0 { ep = sp; } }
+            var rbe = -1;
+            var rbw = 0;
+            if ep >= 0 { rbe, rbw = read_before(g, a, e, off, ep, a.nodes[sh.node].pos); }
+            if at < 0 || (ep >= 0 && rbe < 0) { continue; }
             // Judged after the shrink's own holders (judge_shrinks).
             var c2 = sh;
             c2.carried = at;
@@ -218,7 +228,8 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
             c2.n2 = if read { g.hwhy[first / 2 + c] } else { -1 };
             // (a local of the pass read out of it before the shrink and used
             // after it is what is still used, §5.1)
-            if read { let rb = readback_local(g, a, src, e, off, a.nodes[sh.node].pos); if rb >= 0 { c2.n1 = rb; c2.n2 = 1 + rb_why(g, name); } }
+            if rbe >= 0 { c2.n1 = rbe; c2.n2 = rbw + rb_why(g, name); }
+            else if read { let rb = readback_local(g, a, src, e, off, a.nodes[sh.node].pos); if rb >= 0 { c2.n1 = rb; c2.n2 = 1 + rb_why(g, name); } }
             c2.n = 0;
             g.held.resize(first);
             g.hwhy.resize(wmark);
@@ -230,31 +241,71 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
     }
 }
 
-// Whether loop e's body overwrites the holder at frame offset off, in a
-// statement of its own before pos, on every iteration: what the previous
-// iteration stored there is gone by then (§5.1 emptied holders).
-fn emptied_first(g: Prog&, a: hast::Ast&, e: i64, off: i64, pos: i64) -> bool {
+// Where loop e's body last stores into the holder at frame offset off, in
+// a statement of its own before pos (once the holder is emptied there,
+// what the previous iteration stored is gone after it), or -1.
+fn emptied_at(g: Prog&, a: hast::Ast&, e: i64, off: i64, pos: i64) -> i64 {
     var body = -1;
     match a.nodes[e].e { While w => { body = w.body; }, Loop l => { body = l.body; }, For f => { body = f.body; }, _ => {} }
-    if body < 0 { return false; }
+    if body < 0 { return -1; }
     match a.nodes[body].e {
         Block b => {
+            var last = -1;
             for i in 0..b.stmts.n {
                 let s = hast::at(a, b.stmts, i);
-                if a.nodes[s].pos >= pos { return false; }
+                if a.nodes[s].pos >= pos { return last; }
                 match a.nodes[s].e {
                     Assign x => {
                         if x.lhs.n != 1 { continue; }
                         let r = place_root(a, hast::at(a, x.lhs, 0));
-                        if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == off { return true; }
+                        if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == off { last = a.nodes[s].pos; }
                     },
                     _ => {},
                 }
             }
+            return last;
         },
         _ => {},
     }
-    return false;
+    return -1;
+}
+
+// A local declared in loop e's body before ep, its initializer reading
+// the holder at frame offset off, and named after sp (by declaration): its
+// declaration token, or -1; and why it holds what it read (still_used's
+// codes: 1 a reference or slice, 2 storage a reference was stored into).
+fn read_before(g: Prog&, a: hast::Ast&, e: i64, off: i64, ep: i64, sp: i64) -> i64, i64 {
+    let lo = a.nodes[e].pos;
+    let hi = a.nodes[e].end;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.pos >= ep { continue; }
+        match n.e {
+            VarDecl v => {
+                if v.names.n != 1 || v.inits.n != 1 { continue; }
+                let init = hast::at(a, v.inits, 0);
+                var reads = false;
+                for q in 0..a.nodes.len {
+                    let m = a.nodes[q];
+                    if m.pos < a.nodes[init].pos || m.end > a.nodes[init].end || g.nres[q] != R_LOCAL || g.naux[q] != off { continue; }
+                    match m.e { Ident _ => { reads = true; }, _ => {} }
+                }
+                if !reads { continue; }
+                let b = hast::at(a, v.names, 0);
+                for q in 0..a.nodes.len {
+                    let m = a.nodes[q];
+                    if m.pos <= sp || m.pos >= hi || q >= g.ndecl.len || g.ndecl[q] != b { continue; }
+                    let t = g.nty[q];
+                    let view = g.nref[q] || (t >= 0 && (g.types[settle(g, t)].k == TK.Slice || g.types[settle(g, t)].k == TK.Str));
+                    // (only a local that may hold a view carries one, §5.1)
+                    if !g.nref[q] && (t < 0 || !holds_view(g, settle(g, t))) { continue; }
+                    match m.e { Ident _ => { return b, if view { 1 } else { 2 }; }, _ => {} }
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1, 0;
 }
 
 // Whether node k (in a loop's span lo..hi) is the variable an assignment
