@@ -89,7 +89,7 @@ impl<'a> TypeCheck<'a> {
                 TypeKind::Array { .. } | TypeKind::Slice { .. }
             )
         {
-            v.ty = Some(match self.ast.types[t].kind {
+            v.ty = Some(match self.ast.types[t].kind.clone() {
                 TypeKind::Array {
                     sub,
                     akind: ArrayKind::Fixed,
