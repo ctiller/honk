@@ -391,7 +391,8 @@ impl<'a> CodeGen<'a> {
         let mut piece = 0usize;
         for (i, &u) in v.iter().enumerate() {
             let c = u as char;
-            if u == b'"' || u == b'\\' {
+            // `\?` keeps `??x` from forming a C trigraph.
+            if u == b'"' || u == b'\\' || u == b'?' {
                 s.push('\\');
                 s.push(c);
             } else if (32..127).contains(&u) {
