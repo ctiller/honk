@@ -16,10 +16,8 @@ type Env = Vec<(String, usize)>;
 
 struct With {
     ops: HashMap<String, String>,
-    /// The instantiation it installs: its capability's type arguments
-    /// as written (`bool` for `Emit<bool>`); one of another instantiation
-    /// leaves it in scope (effects §3.1).
-    inst: String,
+    /// Installed capability arguments, resolved in the operation's lexical environment.
+    args: Vec<TypeId>,
     decls: Vec<NodeId>,
     /// Copies of nested functions, declared beside their originals (which
     /// may capture locals the region declares).
@@ -498,21 +496,10 @@ impl<'a> Lowerer<'a> {
     /// it; of a generic capability, each instantiation around it is a
     /// candidate its arguments rank (effects §3.1).
     fn bind_op(&mut self, callee: NodeId, e: &str, op: &str, env: &Env) {
-        let required = self.ast.nodes[callee].cap_type.map(|t| {
-            let (TypeKind::Generic { args, .. } | TypeKind::Unresolved { args, .. }) =
-                &self.ast.types[t].kind
-            else {
-                unreachable!()
-            };
-            args.iter()
-                .map(|&t| crate::dump::type_str(self.ast, t))
-                .collect::<Vec<_>>()
-                .join(", ")
-        });
         // (with, operation), innermost first.
         let mut names: Vec<(usize, String)> = env
             .iter()
-            .filter(|(h, w)| h == e && required.as_ref().is_none_or(|r| &self.withs[*w].inst == r))
+            .filter(|(h, _)| h == e)
             .filter_map(|&(_, w)| Some((w, self.withs[w].ops.get(op)?.clone())))
             .collect();
         names.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
@@ -523,10 +510,14 @@ impl<'a> Lowerer<'a> {
             name: first.clone(),
             ns: String::new(),
         };
-        self.ast
-            .surface
-            .bare_ops
-            .insert(callee, names.into_iter().map(|x| x.1).collect());
+        let candidates = names
+            .into_iter()
+            .map(|(w, name)| crate::ast::surface::CapabilityOp {
+                name,
+                args: self.withs[w].args.clone(),
+            })
+            .collect();
+        self.ast.surface.bare_ops.insert(callee, candidates);
     }
 
     fn lower_with(&mut self, n: NodeId, env: &Env) {
@@ -586,13 +577,9 @@ impl<'a> Lowerer<'a> {
             None => (inline_members, inline_tyargs),
         };
         let idx = self.withs.len();
-        let inst: Vec<String> = tyargs
-            .iter()
-            .map(|&t| crate::dump::type_str(self.ast, t))
-            .collect();
         self.withs.push(With {
             ops: HashMap::new(),
-            inst: inst.join(", "),
+            args: tyargs.clone(),
             decls: Vec::new(),
             beside: Vec::new(),
             owner: self.owner,
@@ -649,12 +636,8 @@ impl<'a> Lowerer<'a> {
             }
         }
         let es = with_effects(self.ast, n);
-        let inst = &self.withs[idx].inst;
-        let mut inner: Env = env
-            .iter()
-            .filter(|(e, w)| !es.contains(e) || self.withs[*w].inst != *inst)
-            .cloned()
-            .collect();
+        // Shadowing depends on substituted types and is settled by member lookup.
+        let mut inner = env.clone();
         inner.extend(es.into_iter().map(|e| (e, idx)));
         self.walk(body, &inner);
         stmts.append(&mut self.withs[idx].decls);

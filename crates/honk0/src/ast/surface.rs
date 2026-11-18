@@ -3,7 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{EffectRef, FnId, NodeId};
+use super::{EffectRef, FnId, NodeId, TypeId};
+
+#[derive(Debug, Clone)]
+pub struct CapabilityOp {
+    pub name: String,
+    pub args: Vec<TypeId>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
@@ -69,7 +75,7 @@ pub struct Surface {
     /// rendering synthesizes.
     pub render_copies_in: HashMap<FnId, Vec<FnId>>,
     /// Capability member candidates at each callee node (effects §3.1).
-    pub bare_ops: HashMap<NodeId, Vec<String>>,
+    pub bare_ops: HashMap<NodeId, Vec<CapabilityOp>>,
     /// Reference types declared `append` (language §9.6).
     pub append_refs: HashSet<super::TypeId>,
     /// Temporaries passed to a const reference parameter: the call

@@ -6,15 +6,15 @@ impl<'a> TypeCheck<'a> {
     pub fn match_candidates(
         &mut self,
         c: NodeId,
-        cands_env: (&[FnId], Option<FnSpecId>),
+        cands_env: (&[FnId], &[Option<FnSpecId>]),
         argvals: &mut [Val],
         matches: (&mut Vec<MatchInfo>, &mut Vec<MatchInfo>),
         mut failures: Option<&mut String>,
         name: &str,
     ) {
-        let (cands, env) = cands_env;
+        let (cands, envs) = cands_env;
         let (tied, converting) = matches;
-        for &sf in cands {
+        for (&sf, &env) in cands.iter().zip(envs) {
             let mut mi = MatchInfo {
                 sf: Some(sf),
                 env,
@@ -41,13 +41,13 @@ impl<'a> TypeCheck<'a> {
     pub fn contextual_float_call(
         &mut self,
         c: NodeId,
-        cands_env: (&[FnId], Option<FnSpecId>),
+        cands_env: (&[FnId], &[Option<FnSpecId>]),
         args: (&[NodeId], &mut [Val]),
         best: &mut MatchInfo,
         expected: Option<TypeId>,
         name: &str,
     ) {
-        let (cands, env) = cands_env;
+        let (cands, envs) = cands_env;
         let (argnodes, argvals) = args;
         let sf = best.sf.unwrap();
         if self.ast.functions[sf].is_extern || self.ast.functions[sf].rets.len() != 1 {
@@ -122,7 +122,7 @@ impl<'a> TypeCheck<'a> {
         let (mut tied, mut converting) = (Vec::new(), Vec::new());
         self.match_candidates(
             c,
-            (cands, env),
+            (cands, envs),
             &mut trial,
             (&mut tied, &mut converting),
             None,
@@ -130,6 +130,7 @@ impl<'a> TypeCheck<'a> {
         );
         if tied.len() != 1
             || tied[0].sf != Some(sf)
+            || tied[0].env != best.env
             || !self.bindings_eq(&tied[0].bindings, &bindings)
         {
             return;
@@ -144,6 +145,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn same_match(&mut self, a: &MatchInfo, b: &MatchInfo) -> bool {
         if a.sf != b.sf
+            || a.env != b.env
             || a.nwritten != b.nwritten
             || a.litparams != b.litparams
             || a.paramtypes.len() != b.paramtypes.len()

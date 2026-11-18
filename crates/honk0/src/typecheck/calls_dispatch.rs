@@ -7,7 +7,7 @@ impl<'a> TypeCheck<'a> {
         &mut self,
         c: NodeId,
         cands: &[FnId],
-        env: Option<FnSpecId>,
+        envs: &[Option<FnSpecId>],
         args: (&mut [NodeId], &mut [Val]),
         name: &str,
         entryreach: bool,
@@ -66,7 +66,7 @@ impl<'a> TypeCheck<'a> {
                 let (mut onlymatch, mut onlyconverting) =
                     (MatchInfo::default(), MatchInfo::default());
                 let (mut count, mut converting) = (0, 0);
-                for &sf in cands {
+                for (&sf, &env) in cands.iter().zip(envs) {
                     let mut mi = MatchInfo {
                         sf: Some(sf),
                         env,
@@ -132,7 +132,7 @@ impl<'a> TypeCheck<'a> {
 
         self.judge_call_casts(cands, &matches[0], argnodes, argvals, |tc, trial| {
             let (mut ties, mut conv) = (Vec::new(), Vec::new());
-            tc.match_candidates(c, (cands, env), trial, (&mut ties, &mut conv), None, name);
+            tc.match_candidates(c, (cands, envs), trial, (&mut ties, &mut conv), None, name);
             if !ties.is_empty() {
                 return false;
             }
