@@ -3,6 +3,97 @@ use crate::ast::*;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
+    // Share field mapping and binding rules between struct and variant literals.
+    fn infer_literal_args(
+        &mut self,
+        n: NodeId,
+        inits: &[FieldInit],
+        fields: &[Field],
+        generics: &[GenericParam],
+        owner: &str,
+    ) -> Vec<TypeId> {
+        let source_indices = self.ast.nodes[n].source_field_indices.clone();
+        let written: Vec<FieldInit> = if source_indices.is_empty() {
+            inits.to_vec()
+        } else {
+            let mut w = Vec::new();
+            for idx in source_indices {
+                let fname = &fields[idx].name;
+                for fi in inits {
+                    if &fi.name == fname {
+                        w.push(fi.clone());
+                    }
+                }
+            }
+            w
+        };
+        let mut b: Vec<(String, TypeId)> = Vec::new();
+        let named = !written.is_empty() && !written[0].name.is_empty();
+        let mut pos = 0usize;
+        for fi in written {
+            let field = if named {
+                fields
+                    .iter()
+                    .find(|f2| !f2.is_pad && f2.name == fi.name)
+                    .cloned()
+            } else {
+                while pos < fields.len() && fields[pos].is_pad {
+                    pos += 1;
+                }
+                if pos < fields.len() {
+                    let f = fields[pos].clone();
+                    pos += 1;
+                    Some(f)
+                } else {
+                    None
+                }
+            };
+            let Some(field) = field else {
+                continue;
+            };
+            if matches!(self.ast.nodes[fi.val].kind, NodeKind::SelfRef) {
+                continue;
+            }
+            let av = self.check_v(fi.val, None);
+            self.ast.nodes[fi.val].expr_type = av.ty;
+            self.judge_cast_at(fi.val, None, &av);
+            if let Some(nt) = self.natural_type(&av) {
+                let fty = field.ty.unwrap();
+                if !self.bind_types(fty, nt, &mut b)
+                    && matches!(self.ast.types[fty].kind, TypeKind::Slice { .. })
+                {
+                    let at = match self.ast.types[nt].ref_sub() {
+                        Some(sub) if self.ast.types[nt].is_plain_ref() => sub,
+                        _ => nt,
+                    };
+                    if let (
+                        TypeKind::Slice { sub: fs },
+                        TypeKind::Array { sub: asub, .. },
+                    ) = (&self.ast.types[fty].kind, &self.ast.types[at].kind)
+                    {
+                        let (fs, asub) = (*fs, *asub);
+                        self.bind_types(fs, asub, &mut b);
+                    }
+                }
+            }
+        }
+        let mut infer_args = Vec::new();
+        for g in generics {
+            let bound = b.iter().find(|(n, _)| n == &g.name).map(|(_, bt)| *bt);
+            let Some(bound_ty) = bound else {
+                self.error(
+                    n,
+                    format!(
+                        "cannot infer generic parameter {} of {}; use {}<...> {{ }}",
+                        g.name, owner, owner
+                    ),
+                );
+            };
+            infer_args.push(bound_ty);
+        }
+        infer_args
+    }
+
     pub fn check_struct_lit(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
         let (ty, mut inits) = match &self.ast.nodes[n].kind {
             NodeKind::StructLit { ty, inits, .. } => (*ty, inits.clone()),
@@ -35,7 +126,7 @@ impl<'a> TypeCheck<'a> {
         let mut t = self.subst(ty);
 
         if let TypeKind::Variant {
-            adt, name, variant, ..
+            mut adt, name, variant, ..
         } = self.ast.types[t].kind.clone()
         {
             if !matches!(self.ast.types[adt].kind, TypeKind::Enum { .. }) {
@@ -44,9 +135,41 @@ impl<'a> TypeCheck<'a> {
                     format!("variant literal of non-ADT type {}", self.type_str(adt)),
                 );
             }
+            let TypeKind::Enum { en, args, varmode, .. } = self.ast.types[adt].kind.clone() else {
+                unreachable!();
+            };
+            let Some(vi) = self.ast.enums[en].variant_index(&name) else {
+                if self.ast.enums[en].broken {
+                    self.abandon();
+                }
+                let owner = self.ast.enums[en].name.clone();
+                self.error(n, format!("enum {owner} has no variant named {name}"));
+            };
+            let generics = self.ast.enums[en].generics.clone();
+            if args.is_empty() && !generics.is_empty() {
+                let context = expected.map(|exp| match self.ast.types[exp].kind {
+                    TypeKind::Variant { adt, .. } => adt,
+                    _ => exp,
+                });
+                let contextual = context.and_then(|exp| match &self.ast.types[exp].kind {
+                    TypeKind::Enum { en: other, args, .. }
+                        if *other == en && args.len() == generics.len() => Some(args.clone()),
+                    _ => None,
+                });
+                let inferred = if let Some(args) = contextual {
+                    args
+                } else {
+                    let fields = self.ast.enums[en].variants[vi].fields.clone();
+                    let owner = self.ast.enums[en].name.clone();
+                    self.infer_literal_args(n, &inits, &fields, &generics, &owner)
+                };
+                let line = self.ast.nodes[n].line;
+                adt = self.ast.enum_of(en, inferred, varmode, line);
+                t = self.ast.variant_of(adt, name.clone(), line);
+            }
             let ei = self.get_enum_inst(adt);
             let en_id = self.ast.enuminsts[ei].en;
-            let vi = variant.unwrap_or_else(|| self.ast.enums[en_id].find_variant(&name).unwrap());
+            let vi = variant.unwrap_or(vi);
             self.ast.nodes[n].einst = Some(ei);
             self.ast.nodes[n].variant = Some(vi);
             let same = expected.is_some_and(|exp| {
@@ -84,91 +207,10 @@ impl<'a> TypeCheck<'a> {
                 t = self.ast.struct_of(st, args.clone(), self.ast.nodes[n].line);
             }
             if args.is_empty() && !st_generics.is_empty() {
-                let source_indices = self.ast.nodes[n].source_field_indices.clone();
-                let written: Vec<FieldInit> = if source_indices.is_empty() {
-                    inits.clone()
-                } else {
-                    let mut w = Vec::new();
-                    for idx in source_indices {
-                        let fname = &self.ast.structs[st].fields[idx].name;
-                        for fi in &inits {
-                            if &fi.name == fname {
-                                w.push(fi.clone());
-                            }
-                        }
-                    }
-                    w
-                };
-                let mut b: Vec<(String, TypeId)> = Vec::new();
-                let named = !written.is_empty() && !written[0].name.is_empty();
-                let mut pos = 0usize;
-                for fi in written {
-                    let field = if named {
-                        self.ast.structs[st]
-                            .fields
-                            .iter()
-                            .find(|f2| !f2.is_pad && f2.name == fi.name)
-                            .cloned()
-                    } else {
-                        while pos < self.ast.structs[st].fields.len()
-                            && self.ast.structs[st].fields[pos].is_pad
-                        {
-                            pos += 1;
-                        }
-                        if pos < self.ast.structs[st].fields.len() {
-                            let f = self.ast.structs[st].fields[pos].clone();
-                            pos += 1;
-                            Some(f)
-                        } else {
-                            None
-                        }
-                    };
-                    let Some(field) = field else {
-                        continue;
-                    };
-                    if matches!(self.ast.nodes[fi.val].kind, NodeKind::SelfRef) {
-                        continue;
-                    }
-                    let av = self.check_v(fi.val, None);
-                    self.ast.nodes[fi.val].expr_type = av.ty;
-                    self.judge_cast_at(fi.val, None, &av);
-                    if let Some(nt) = self.natural_type(&av) {
-                        let fty = field.ty.unwrap();
-                        if !self.bind_types(fty, nt, &mut b)
-                            && matches!(self.ast.types[fty].kind, TypeKind::Slice { .. })
-                        {
-                            let at = match self.ast.types[nt].ref_sub() {
-                                Some(sub) if self.ast.types[nt].is_plain_ref() => sub,
-                                _ => nt,
-                            };
-                            if let (
-                                TypeKind::Slice { sub: fs },
-                                TypeKind::Array { sub: asub, .. },
-                            ) = (&self.ast.types[fty].kind, &self.ast.types[at].kind)
-                            {
-                                let (fs, asub) = (*fs, *asub);
-                                self.bind_types(fs, asub, &mut b);
-                            }
-                        }
-                    }
-                }
-                let mut infer_args = Vec::new();
-                let st_name = self.ast.structs[st].name.clone();
-                for g in &st_generics {
-                    let bound = b.iter().find(|(n, _)| n == &g.name).map(|(_, bt)| *bt);
-                    let Some(bound_ty) = bound else {
-                        self.error(
-                            n,
-                            format!(
-                                "cannot infer generic parameter {} of {}; use {}<...> {{ }}",
-                                g.name, st_name, st_name
-                            ),
-                        );
-                    };
-                    infer_args.push(bound_ty);
-                }
-                let line = self.ast.nodes[n].line;
-                t = self.ast.struct_of(st, infer_args, line);
+                let fields = self.ast.structs[st].fields.clone();
+                let owner = self.ast.structs[st].name.clone();
+                let infer_args = self.infer_literal_args(n, &inits, &fields, &st_generics, &owner);
+                t = self.ast.struct_of(st, infer_args, self.ast.nodes[n].line);
             }
             let inst_id = self.get_struct_inst(t);
             self.ast.nodes[n].sinst = Some(inst_id);
