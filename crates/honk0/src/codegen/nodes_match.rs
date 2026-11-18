@@ -58,7 +58,11 @@ impl<'a> CodeGen<'a> {
     ) {
         let (binder, v) = (arm.binder.unwrap(), arm.variants[0]);
         let nominal = matches!(self.ast.types[et].kind, TypeKind::Variant { .. });
-        let vt = if nominal { et } else { self.variant_type(et, v) };
+        let vt = if nominal {
+            et
+        } else {
+            self.variant_type(et, v)
+        };
         let mut bn = self.local_name(binder);
         let v_nm = Self::sanitize(&self.ast.enums[en].variants[v].name);
         let (vm, ts) = (
@@ -77,7 +81,10 @@ impl<'a> CodeGen<'a> {
             }
             _ => String::new(),
         };
-        if (vm || nominal) && self.is_resz(vt) && !sv.is_empty() && !arm.pat.as_ref().is_some_and(|pt| pt.by_ref)
+        if (vm || nominal)
+            && self.is_resz(vt)
+            && !sv.is_empty()
+            && !arm.pat.as_ref().is_some_and(|pt| pt.by_ref)
         {
             // A resizable payload binds by value as a header over the
             // payload in place: its layout is a resizable struct's.
@@ -126,7 +133,8 @@ impl<'a> CodeGen<'a> {
             TypeKind::Ref { sub, .. } => (sub, true),
             _ => (st, false),
         };
-        if let TypeKind::Variant { adt, variant, name } = self.ast.types[payload_type].kind.clone() {
+        if let TypeKind::Variant { adt, variant, name } = self.ast.types[payload_type].kind.clone()
+        {
             let ei = self.ei_of(adt);
             let en = self.ast.enuminsts[ei].en;
             let vi = variant.unwrap_or_else(|| self.ast.enums[en].find_variant(&name).unwrap());
@@ -134,7 +142,9 @@ impl<'a> CodeGen<'a> {
             let ptr = if self.is_resz(payload_type) {
                 let mut lv = self.gen_loc(scrutinee);
                 self.deref_if_ref(&mut lv);
-                if !lv.hdr.is_empty() { len = self.rz_len_lv(payload_type, &lv.hdr); }
+                if !lv.hdr.is_empty() {
+                    len = self.rz_len_lv(payload_type, &lv.hdr);
+                }
                 lv.s
             } else if by_ref {
                 self.gen_pure(scrutinee)
@@ -143,25 +153,37 @@ impl<'a> CodeGen<'a> {
             };
             let p = self.t();
             self.l(format!("uint8_t *{p} = (uint8_t *)({ptr});"));
-            let arm = arms.iter().find(|arm| arm.variants.contains(&vi)
-                || arm.pat.as_ref().is_some_and(|pat| pat.is_wildcard))
+            let arm = arms
+                .iter()
+                .find(|arm| {
+                    arm.variants.contains(&vi)
+                        || arm.pat.as_ref().is_some_and(|pat| pat.is_wildcard)
+                })
                 .expect("validated variant match is exhaustive");
             self.l("{");
             self.in_scope(|cg| {
-                if let Some(pattern) = &arm.pat { cg.coverage_hit(pattern.at, "match_arm"); }
+                if let Some(pattern) = &arm.pat {
+                    cg.coverage_hit(pattern.at, "match_arm");
+                }
                 if arm.binder.is_some() {
                     cg.bind_match_arm(arm, payload_type, en, &len, &p, by_ref);
                 } else {
                     cg.l(format!("(void){p};"));
                 }
-                if let Some(body) = arm.body { cg.gen_any(body, d.clone()); }
+                if let Some(body) = arm.body {
+                    cg.gen_any(body, d.clone());
+                }
             });
             self.l("}");
             self.termjump = false;
             return;
         }
         let et_opt = match self.ast.types[st].kind {
-            TypeKind::Ref { sub, .. } if matches!(self.ast.types[sub].kind, TypeKind::Enum { .. }) => Some((sub, true)),
+            TypeKind::Ref { sub, .. }
+                if matches!(self.ast.types[sub].kind, TypeKind::Enum { .. }) =>
+            {
+                Some((sub, true))
+            }
             TypeKind::Enum { .. } => Some((st, false)),
             _ => None,
         };
@@ -237,5 +259,4 @@ impl<'a> CodeGen<'a> {
         self.l("}");
         self.termjump = false;
     }
-
 }
