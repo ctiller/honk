@@ -423,6 +423,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         fn start(ast: &Ast, n: NodeId) -> Line {
             match &ast.nodes[n].kind {
                 NodeKind::Binary { lhs, .. } => start(ast, *lhs),
+                NodeKind::ProofBy { expr, .. } => start(ast, *expr),
                 _ => ast.nodes[n].line,
             }
         }
