@@ -239,11 +239,17 @@ impl<'a> Bce<'a> {
         let Some(sp) = chosen else {
             return;
         };
-        let qname = &self.ast.functions[sp.sf].qname;
+        let sf = &self.ast.functions[sp.sf];
+        let qname = &sf.qname;
+        let property = if sf.verified_props.iter().any(|p| p == "total") {
+            "total"
+        } else {
+            "abortfree"
+        };
         let msg = match (self.ast.surface.checkfree_bodies.get(qname), what) {
             (Some(body), Some(what)) => format!("{body} keeps a bounds check: {what}: {why}"),
             (Some(body), None) => format!("{body} keeps a bounds check: {why}"),
-            (None, _) => format!("verified(abortfree) fn {qname} keeps a bounds check: {why}"),
+            (None, _) => format!("verified({property}) fn {qname} keeps a bounds check: {why}"),
         };
         for f in &self.checkfree_fails {
             if f.line.file_idx == l.file_idx && f.line.line == l.line && f.why == msg {

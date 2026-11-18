@@ -268,7 +268,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
 
         let outer = self.cur_fn;
-        let is_checkfree = verified_props.iter().any(|p| p == "abortfree")
+        // Total functions include abortfreedom (proofs §4.1).
+        let is_checkfree = verified_props
+            .iter()
+            .any(|p| p == "abortfree" || p == "total")
             || (nested && outer.is_some_and(|o| self.ast.functions[o].checkfree));
         let fn_id = self.ast.functions.len();
         self.record_fn_lifetimes(fn_id);
