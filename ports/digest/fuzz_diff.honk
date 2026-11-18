@@ -1,0 +1,235 @@
+// Differential fuzzer for `ports/digest` against OpenSSL 3.5.8 libcrypto
+// (`libcrypto.so`, bound in-process; any other version is refused).
+//
+//   eval "$(python3 -I ports/oracles.py openssl)"    # pinned oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release ports/digest/fuzz_diff.honk -o /tmp/digest_fuzz
+//   /tmp/digest_fuzz [seed] [iterations]        (defaults: seed 1, 100000 iterations)
+//
+// Each case takes one of the seven algorithms (MD5, SHA-1, SHA-224/256/384/512,
+// SHA-512/256), a key and a message, and checks the one-shot, fixed-size and randomly
+// chunked streamed digests and the one-shot and streamed HMAC against libcrypto's
+// one-shot `MD5`...`SHA512`, `EVP_Digest(EVP_sha512_256())` and `HMAC`.
+// Phase 1 is every message length 0..300 under every algorithm (each block-boundary
+// and padding edge, with a key of the same length); phase 2 is `iterations` random
+// cases with messages up to 20000 bytes and keys up to 300. The first mismatch prints
+// a reproducer (seed, iteration, key and message hex) and exits 1.
+
+import std;
+import os;
+import ffi;
+import .digest;
+
+extern "libcrypto.so" {
+    fn MD5(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn SHA1(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn SHA224(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn SHA256(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn SHA384(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn SHA512(d: const u8&, n: u64, md: u8[64]&) -> u64;
+    fn EVP_md5() -> u64;
+    fn EVP_sha1() -> u64;
+    fn EVP_sha224() -> u64;
+    fn EVP_sha256() -> u64;
+    fn EVP_sha384() -> u64;
+    fn EVP_sha512() -> u64;
+    fn EVP_sha512_256() -> u64;
+    fn EVP_Digest(d: const u8&, n: u64, md: u8[64]&, md_len: u32&, t: u64, engine: u64) -> i32;
+    fn HMAC(t: u64, key: const u8&, key_len: i32, d: const u8&, n: u64, md: u8[64]&, md_len: u32&) -> u64;
+    fn OpenSSL_version(t: i32) -> u64;
+    fn OpenSSL_version_num() -> u64;
+}
+
+let ALGS: digest::Algorithm[7] = [
+    digest::Algorithm.Md5, digest::Algorithm.Sha1, digest::Algorithm.Sha224, digest::Algorithm.Sha256,
+    digest::Algorithm.Sha384, digest::Algorithm.Sha512, digest::Algorithm.Sha512_256,
+];
+let ALG_NAMES: const u8[:][7] = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512-256"];
+
+let ZERO: u8 = 0;  // stands in for the data pointer of an empty buffer
+
+fn evp(i: i64) -> u64 {
+    match i {
+        0 => EVP_md5(),
+        1 => EVP_sha1(),
+        2 => EVP_sha224(),
+        3 => EVP_sha256(),
+        4 => EVP_sha384(),
+        5 => EVP_sha512(),
+        _ => EVP_sha512_256(),
+    }
+}
+
+// libcrypto's one-shot digest of `msg` under algorithm index `i`.
+fn oracle_digest(i: i64, msg: const u8[:], out: u8[>..]&) {
+    var md: u8[64] = [0; 64];
+    let p: const u8& = if msg.len > 0 { msg[0] } else { ZERO };
+    let n = msg.len as u64;
+    match i {
+        0 => { MD5(p, n, md); },
+        1 => { SHA1(p, n, md); },
+        2 => { SHA224(p, n, md); },
+        3 => { SHA256(p, n, md); },
+        4 => { SHA384(p, n, md); },
+        5 => { SHA512(p, n, md); },
+        _ => {
+            var len: u32 = 0;
+            if EVP_Digest(p, n, md, len, EVP_sha512_256(), 0) != 1 { abort("EVP_Digest failed"); }
+        },
+    }
+    out.append(md[..digest::digest_len(ALGS[i])]);
+}
+
+fn oracle_hmac(i: i64, key: const u8[:], msg: const u8[:], out: u8[>..]&) {
+    var md: u8[64] = [0; 64];
+    var len: u32 = 0;
+    let kp: const u8& = if key.len > 0 { key[0] } else { ZERO };
+    let mp: const u8& = if msg.len > 0 { msg[0] } else { ZERO };
+    if HMAC(evp(i), kp, key.len as i32, mp, msg.len as u64, md, len) == 0 { abort("HMAC failed"); }
+    out.append(md[..len as i64]);
+}
+
+// The fixed-size one-shot wrapper for algorithm index `i`.
+fn typed_digest(i: i64, msg: const u8[:], out: u8[>..]&) {
+    match i {
+        0 => out.append(digest::md5(msg)),
+        1 => out.append(digest::sha1(msg)),
+        2 => out.append(digest::sha224(msg)),
+        3 => out.append(digest::sha256(msg)),
+        4 => out.append(digest::sha384(msg)),
+        5 => out.append(digest::sha512(msg)),
+        _ => out.append(digest::sha512_256(msg)),
+    }
+}
+
+// Random chunk boundaries: mostly short chunks near block sizes, sometimes empty or large.
+fn chunk_len(r: rng&, left: i64) -> i64 {
+    let k = rand_int(r, 8);
+    let n = if k == 0 { 0 } else if k < 4 { rand_int(r, 8) + 1 } else if k < 7 { rand_int(r, 140) } else { rand_int(r, 1000) };
+    return min(n, left);
+}
+
+struct Case {
+    seed: u64,
+    iter: i64,
+    alg: i64,
+}
+
+fn hex_line(label: const u8[:], b: const u8[:]) / { Stdio } {
+    var s: u8[>..] = [];
+    s.append(label);
+    digest::hex(s, b);
+    print(s);
+}
+
+fn fail(c: Case, what: const u8[:], key: const u8[:], msg: const u8[:], chunk_seed: u64,
+        want: const u8[:], got: const u8[:]) / { Stdio } {
+    // Phase-1 cases carry iter -1 - len.
+    print(f"MISMATCH {what} alg={ALG_NAMES[c.alg]} seed={c.seed} iter={c.iter} len={msg.len} keylen={key.len} chunk_seed={chunk_seed}");
+    hex_line("  key:  ", key);
+    hex_line("  msg:  ", msg);
+    hex_line("  want: ", want);
+    hex_line("  got:  ", got);
+    exit(1);
+}
+
+// Checks one (algorithm, key, message) case five ways; `cr` drives the chunkings.
+fn check_case(c: Case, key: const u8[:], msg: const u8[:], cr: rng&) / { Stdio, Foreign } {
+    let alg = ALGS[c.alg];
+    let chunk_seed = cr.s;
+
+    var want: u8[>..] = [];
+    oracle_digest(c.alg, msg, want);
+    var got: u8[>..] = [];
+    digest::digest(alg, msg, got);
+    if got != want { fail(c, "digest", key, msg, chunk_seed, want, got); }
+    got.clear();
+    typed_digest(c.alg, msg, got);
+    if got != want { fail(c, "typed digest", key, msg, chunk_seed, want, got); }
+
+    var s = digest::hasher(alg);
+    var pos = 0;
+    while pos < msg.len {
+        let n = chunk_len(cr, msg.len - pos);
+        digest::update(s, msg[pos..pos + n]);
+        pos += n;
+    }
+    got.clear();
+    digest::finish(s, got);
+    if got != want { fail(c, "streamed digest", key, msg, chunk_seed, want, got); }
+
+    var hwant: u8[>..] = [];
+    oracle_hmac(c.alg, key, msg, hwant);
+    got.clear();
+    digest::hmac(alg, key, msg, got);
+    if got != hwant { fail(c, "hmac", key, msg, chunk_seed, hwant, got); }
+
+    var m = digest::hmac_init(alg, key);
+    pos = 0;
+    while pos < msg.len {
+        let n = chunk_len(cr, msg.len - pos);
+        digest::update(m, msg[pos..pos + n]);
+        pos += n;
+    }
+    got.clear();
+    digest::finish(m, got);
+    if got != hwant { fail(c, "streamed hmac", key, msg, chunk_seed, hwant, got); }
+}
+
+// Message bytes from one of several shapes: uniform, constant, low-entropy, or ASCII.
+fn fill(r: rng&, n: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    let shape = rand_int(r, 5);
+    let c = rand_u64(r) as! u8;
+    for i in n {
+        let b: u8 = match shape {
+            0 => c,
+            1 => (rand_u64(r) & 1) as! u8 * 0xff,
+            2 => ('a' + rand_int(r, 26)) as! u8,
+            _ => rand_u64(r) as! u8,
+        };
+        out.push(b);
+    }
+    return out;
+}
+
+fn arg_int(a: const u8[:]) -> i64 / { Stdio } {
+    let v, ok = parse_int(a);
+    if !ok { print(f"bad integer argument: {a}"); exit(2); }
+    return v;
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    let seed = if args.len > 1 { arg_int(args[1]) as! u64 } else { 1 };
+    let iters = if args.len > 2 { arg_int(args[2]) } else { 100000 };
+    if OpenSSL_version_num() != 0x30500080 {
+        print(f"oracle is {ffi::cstr(OpenSSL_version(0))}, pinned 3.5.8: see ports/oracles.py");
+        exit(1);
+    }
+    var r = rng { s: seed };
+    var cases = 0;
+
+    // Phase 1: every length 0..300 under every algorithm.
+    for len in 301 {
+        for a in 7 {
+            let msg = fill(r, len);
+            let key = fill(r, len);
+            var cr = rng { s: rand_u64(r) };
+            check_case(Case { seed: seed, iter: -1 - len, alg: a }, key, msg, cr);
+            cases++;
+        }
+    }
+
+    // Phase 2: random lengths, keys and chunkings.
+    for it in iters {
+        let a = rand_int(r, 7);
+        let k = rand_int(r, 16);
+        let len = if k < 10 { rand_int(r, 600) } else if k < 15 { rand_int(r, 3000) } else { rand_int(r, 20001) };
+        let msg = fill(r, len);
+        let key = fill(r, rand_int(r, 301));
+        var cr = rng { s: rand_u64(r) };
+        check_case(Case { seed: seed, iter: it, alg: a }, key, msg, cr);
+        cases++;
+    }
+
+    print(f"digest fuzz ok: seed={seed} {cases} cases x 5 checks (digest, typed, streamed, hmac, streamed hmac) vs {ffi::cstr(OpenSSL_version(0))}");
+}
