@@ -148,8 +148,16 @@ impl<'a> CodeGen<'a> {
                 lv.s
             } else if by_ref {
                 self.gen_pure(scrutinee)
-            } else {
+            } else if self.is_bytes_t(payload_type) {
                 self.gen_ptr(scrutinee, None)
+            } else {
+                let value = self.gen_x(scrutinee);
+                let value = if Self::is_cname(&value) {
+                    value
+                } else {
+                    self.snapshot(payload_type, &value)
+                };
+                format!("&{value}")
             };
             let p = self.t();
             self.l(format!("uint8_t *{p} = (uint8_t *)({ptr});"));
