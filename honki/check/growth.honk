@@ -17,6 +17,7 @@ import .generic;
 import .lend;
 import .shrinks;
 import .wholeassign;
+import .postuse;
 
 // recv.push(x) of an element built in place, or recv.append(x).
 fn under_construction(g: Prog&, a: hast::Ast&, src: const u8[:], recv: i64, x: i64, append: bool) {
@@ -32,23 +33,16 @@ fn assign_construction(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, v: i64
     construction_growth(g, a, src, var_owner(g, a, l), g.nty[l], v, what);
 }
 
-// The first call x makes that grows storage o, a value of type oty under
-// construction, reported.
-fn construction_growth(g: Prog&, a: hast::Ast&, src: const u8[:], o0: Root, oty: i64, x: i64, what: const u8[:]) {
-    let o = Under { r: o0, ty: oty };
-    if failed(g) || o0.name < 0 || oty < 0 { return; }
+// The calls x makes, each recorded with storage o, a value of type oty
+// under construction there (what names it): whether one grows o is known
+// once every body is checked (postuse.honk).
+fn construction_growth(g: Prog&, a: hast::Ast&, src: const u8[:], o: Root, oty: i64, x: i64, what: const u8[:]) {
+    if failed(g) || o.name < 0 || oty < 0 { return; }
+    let wf = g.umsg.len;
+    g.umsg.append(what);
     var c = Cyc {};
-    let call, tok = grow_walk(g, a, src, o, x, c);
-    if call < 0 { return; }
-    var fnm = src[a.nodes[call].pos..a.nodes[call].end];
-    match a.nodes[call].e { Call k => { fnm = src[a.nodes[k.callee].pos..a.nodes[k.callee].end]; }, _ => {} }
-    var m: u8[>..] = [];
-    format(m, f"cannot call {fnm}, which grows {name_text(a, src, tok)}: the {what} is still under construction, and the growth would land inside it (§1.3)");
-    error(g, a.nodes[call].pos, m);
+    grow_walk(g, a, o, oty, x, c, wf, what.len);
 }
-
-// Storage r, holding a value of type ty under construction.
-struct Under { r: Root, ty: i64 }
 
 // The storage place e is in, a captured variable's included.
 fn var_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
@@ -63,160 +57,28 @@ fn var_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
 // The storage variable s names: its own, or a reference's target.
 fn scope_storage(s: Scope) -> Root { return if s.is_ref { scope_root(s) } else { Root { depth: s.depth, name: s.name } }; }
 
-// The calls under e in evaluation order (not in nested functions or
-// blocks): the first that grows o, and the grown storage's name.
-fn grow_walk(g: Prog&, a: hast::Ast&, src: const u8[:], o: Under, e: i64, c: Cyc&) -> i64, i64 {
-    if e < 0 { return -1, -1; }
-    match a.nodes[e].e { FunVal _ => { return -1, -1; }, DeclStmt _ => { return -1, -1; }, _ => {} }
+// The calls under e (not in nested functions or blocks, which are
+// functions of their own), recorded in evaluation order: each with what
+// each argument's storage is (its root, type, and the root of what it
+// holds).
+fn grow_walk(g: Prog&, a: hast::Ast&, o: Root, oty: i64, e: i64, c: Cyc&, wf: i64, wn: i64) {
+    if e < 0 { return; }
+    match a.nodes[e].e { FunVal _ => { return; }, DeclStmt _ => { return; }, _ => {} }
     let mark = c.kid.len;
     kids(a, e, c);
     let n = c.kid.len - mark;
-    for i in 0..n {
-        let k, t = grow_walk(g, a, src, o, c.kid[mark + i], c);
-        if k >= 0 { c.kid.resize(mark); return k, t; }
-    }
+    for i in 0..n { grow_walk(g, a, o, oty, c.kid[mark + i], c, wf, wn); }
     c.kid.resize(mark);
-    let t = call_grows(g, a, src, e, o);
-    return if t >= 0 { e } else { -1 }, t;
-}
-
-// Whether call e grows storage o: the name of o's root then, else -1.
-fn call_grows(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, o: Under) -> i64 {
     var args = hast::List { first: 0, n: 0 };
-    var callee = -1;
-    match a.nodes[e].e { Call c => { args = c.args; callee = c.callee; }, _ => { return -1; } }
-    if g.nres[e] == R_FN && g.naux[e] >= 0 {
-        let fi = g.fns[g.naux[e]];
-        let d = if fi.tmpl >= 0 { g.fns[fi.tmpl].decl } else { fi.decl };
-        if d >= 0 {
-            for i in 0..args.n {
-                if i >= fi.n { continue; }
-                let pt = g.pinfo[fi.first + i].ty;
-                if pt < 0 { continue; }
-                let arg = strip_excl(a, hast::at(a, args, i));
-                let pn = g.pinfo[fi.first + i].name;
-                let base = if is_place(g, a, arg) { var_owner(g, a, arg) } else { Root { depth: g.depth, name: -1 } };
-                let t = grown_in(g, a, src, a.decls[d].pos, a.decls[d].end, pn, base, g.nty[arg], root(g, a, arg), o, 0);
-                if t >= 0 { return t; }
-            }
-        }
+    match a.nodes[e].e { Call k => { args = k.args; }, _ => { return; } }
+    let at = g.pu.len;
+    g.pu.push(PU_GROW); g.pu.push(0); g.pu.push(e); g.pu.push(o.depth); g.pu.push(o.name); g.pu.push(oty);
+    g.pu.push(wf); g.pu.push(wn); g.pu.push(args.n);
+    for i in 0..args.n {
+        let arg = strip_excl(a, hast::at(a, args, i));
+        let base = if is_place(g, a, arg) { var_owner(g, a, arg) } else { Root { depth: g.depth, name: -1 } };
+        let held = root(g, a, arg);
+        g.pu.push(base.depth); g.pu.push(base.name); g.pu.push(g.nty[arg]); g.pu.push(held.depth); g.pu.push(held.name);
     }
-    // A nested function it may call: what its body grows of what it
-    // captures (§7.5).
-    match a.nodes[callee].e { Ident q => { if q.name.parts != 1 { return -1; } }, _ => { return -1; } }
-    var spans: i64[>..] = [];
-    wa_reach(g, a, src, name_text(a, src, wa_tok(a, callee)), spans, 0);
-    var k = 0;
-    while k < spans.len {
-        for j in 0..g.n0 {
-            let n = a.nodes[j];
-            if n.pos < spans[k] || n.end > spans[k + 1] { continue; }
-            let gr = growth_recv(a, src, j);
-            if gr < 0 { continue; }
-            let pr = place_root(a, gr);
-            if pr < 0 { continue; }
-            let s, ok = wa_named(g, a, src, wa_tok(a, pr));
-            if !ok { continue; }
-            let t = mapped(g, a, src, gr, pr, scope_storage(s), s.ty, scope_root(s), o);
-            if t >= 0 { return t; }
-        }
-        k += 2;
-    }
-    return -1;
-}
-
-// The receiver of node j when it grows an array (push, append, resize to
-// a value), else -1.
-fn growth_recv(a: hast::Ast&, src: const u8[:], j: i64) -> i64 {
-    match a.nodes[j].e {
-        Call c => {
-            match a.nodes[c.callee].e {
-                Dot d => {
-                    let w = name_text(a, src, d.name);
-                    if w == "push" || w == "append" || (w == "resize" && c.args.n == 2) { return d.obj; }
-                },
-                _ => {},
-            }
-        },
-        _ => {},
-    }
-    return -1;
-}
-
-// What the body [lo, hi) grows through parameter pn (or lends on to a
-// function that grows it), its argument's storage base, of type ty,
-// holding references rooted at held: o's root's name if o, else -1.
-fn grown_in(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, pn: i64, base: Root, ty: i64, held: Root, o: Under, depth: i64) -> i64 {
-    if depth > 4 { return -1; }
-    for j in 0..g.n0 {
-        let n = a.nodes[j];
-        if n.pos < lo || n.end > hi { continue; }
-        let gr = growth_recv(a, src, j);
-        if gr >= 0 {
-            let pr = place_root(a, gr);
-            if pr >= 0 && same_name(a, src, wa_tok(a, pr), pn) {
-                let t = mapped(g, a, src, gr, pr, base, ty, held, o);
-                if t >= 0 { return t; }
-            }
-            continue;
-        }
-        // (pn lent on whole to a function's reference parameter)
-        match n.e {
-            Call c => {
-                match a.nodes[c.callee].e { Ident _ => {}, _ => { continue; } }
-                for i in 0..c.args.n {
-                    let x = strip_excl(a, hast::at(a, c.args, i));
-                    if !same_name(a, src, wa_tok(a, x), pn) { continue; }
-                    for f in 0..g.fns.len {
-                        let fi = g.fns[f];
-                        if fi.decl < 0 || fi.name < 0 || fi.tmpl >= 0 || i >= fi.n || !same_name(a, src, fi.name, wa_tok(a, c.callee)) { continue; }
-                        let pt = g.pinfo[fi.first + i].ty;
-                        if pt < 0 || g.types[pt].k != TK.Ref { continue; }
-                        let t = grown_in(g, a, src, a.decls[fi.decl].pos, a.decls[fi.decl].end, g.pinfo[fi.first + i].name, base, ty, held, o, depth + 1);
-                        if t >= 0 { return t; }
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    return -1;
-}
-
-// Growth receiver gr, a path from pr, mapped onto the caller's storage
-// base (of type ty, its references rooted at held): a field holding a
-// reference leads to what those name, a root struct's field to its own
-// storage (§3.4). o's root's name if that is o, else -1.
-fn mapped(g: Prog&, a: hast::Ast&, src: const u8[:], gr: i64, pr: i64, base: Root, ty: i64, held: Root, o: Under) -> i64 {
-    var steps: i64[>..] = [];
-    var q = gr;
-    while q != pr {
-        match a.nodes[q].e { Dot d => { steps.push(d.name); q = d.obj; }, Index x => { q = x.obj; }, _ => { q = pr; } }
-    }
-    var r = base;
-    var t = ty;
-    var i = steps.len - 1;
-    while i >= 0 {
-        if t < 0 { return -1; }
-        var u = g.types[settle(g, t)];
-        if (u.k == TK.Ref || u.k == TK.Opt) && u.a >= 0 { t = u.a; u = g.types[settle(g, t)]; }
-        if u.k != TK.Struct { return -1; }
-        let si = g.structs[u.a];
-        var fty = -1;
-        var ftok = -1;
-        for k in 0..si.n { if same_name(a, src, g.flds[si.first + k].name, steps[i]) { fty = g.flds[si.first + k].ty; ftok = g.flds[si.first + k].name; } }
-        if fty < 0 { return -1; }
-        let fu = g.types[settle(g, fty)];
-        if (fu.k == TK.Ref || fu.k == TK.Opt) && fu.c == 0 { r = held; }
-        else if si.root && r.name >= 0 { r = Root { depth: r.depth, name: ftok }; }
-        t = fty;
-        i--;
-    }
-    if r.name < 0 || r.name != o.r.name || r.depth != o.r.depth { return -1; }
-    // (a root names storage; what is under construction there is of
-    // o's type, which holds the array grown only if that is its type or
-    // in it by value)
-    if t >= 0 && (g.types[settle(g, t)].k == TK.Ref || g.types[settle(g, t)].k == TK.Opt) { t = g.types[settle(g, t)].a; }
-    if !holds_value(g, o.ty, t, 0) { return -1; }
-    return o.r.name;
+    g.pu[at + 1] = g.pu.len - at;
 }

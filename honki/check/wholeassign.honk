@@ -13,6 +13,7 @@ import .roots;
 import .cycles;
 import .generic;
 import .nested;
+import .postuse;
 
 // What a whole assignment of place l (of type t) judges: its root
 // variable, and the storage that may be what it assigns.
@@ -22,16 +23,13 @@ struct WAssign {
     ty: i64,          // the storage assigned: t, settled
     anchor: i64 = -1, // past the path's last reference, the storage it names: of any value holding it
     self_: bool = true,   // a by-value field of the variable may be what that reference names
-    fn_: i64 = -1,    // with call: the call reported, and why (WHY_*)
-    why: i64 = 0,
-    via: i64 = -1,    // the variable named that may refer to l
+    why: i64 = 0,     // WHY_*
     at: i64 = -1,     // the node reported
     chain: i64[>..] = [],   // the types of l's path, its variable's first: storage l is in
 }
 
 let WHY_SAME: i64 = 1;    // names l, or what holds it
 let WHY_ALIAS: i64 = 2;   // names what may refer to l
-let WHY_CYCLE: i64 = 3;   // a call into a recursive cycle still being checked
 
 // The right-hand side r of `l = r` (assignment e), a whole assignment of
 // type t: the first use of l it makes (§4.4), reported with the shrink
@@ -60,21 +58,10 @@ fn whole_assign_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, 
     if !wa_walk(g, a, src, w, r, c) { return; }
     var m: u8[>..] = [];
     let lt = src[a.nodes[l].pos..a.nodes[l].end];
-    var at = -1;
-    if w.fn_ >= 0 {
-        var fnm = src[a.nodes[w.fn_].pos..a.nodes[w.fn_].end];
-        match a.nodes[w.fn_].e { Call x => { fnm = src[a.nodes[x.callee].pos..a.nodes[x.callee].end]; }, _ => {} }
-        let x = name_text(a, src, wa_name(g, pr));
-        if w.why == WHY_CYCLE { format(m, f"cannot call {fnm} in the value assigned to {lt}: {fnm}, still being checked, may use {x} (§4.4, §7.8)"); }
-        else if w.why == WHY_SAME { format(m, f"cannot call {fnm} in the value assigned to {lt}: {fnm} uses {x} (§4.4)"); }
-        else { format(m, f"cannot call {fnm} in the value assigned to {lt}: {fnm} uses {name_text(a, src, w.via)}, which may refer to {lt} (§4.4)"); }
-        at = a.nodes[w.fn_].pos;
-    } else {
-        let ut = src[a.nodes[w.at].pos..a.nodes[w.at].end];
-        if w.why == WHY_SAME { format(m, f"cannot use {ut} in the value assigned to {lt}: that value is built over the old contents of {lt} (§4.4)"); }
-        else { format(m, f"cannot use {ut} in the value assigned to {lt}: {ut} may refer to {lt} (§4.4)"); }
-        at = a.nodes[w.at].pos;
-    }
+    let ut = src[a.nodes[w.at].pos..a.nodes[w.at].end];
+    if w.why == WHY_SAME { format(m, f"cannot use {ut} in the value assigned to {lt}: that value is built over the old contents of {lt} (§4.4)"); }
+    else { format(m, f"cannot use {ut} in the value assigned to {lt}: {ut} may refer to {lt} (§4.4)"); }
+    let at = a.nodes[w.at].pos;
     let i = g.shrinks.len - 1;
     if i < 0 || g.shrinks[i].node != e { error(g, at, m); return; }
     g.shrinks[i].upos = at;
@@ -129,7 +116,7 @@ fn wa_walk(g: Prog&, a: hast::Ast&, src: const u8[:], w: WAssign&, e: i64, c: Cy
         if wa_walk(g, a, src, w, k, c) { c.kid.resize(mark); return true; }
     }
     c.kid.resize(mark);
-    match a.nodes[e].e { Call x => { return wa_call(g, a, src, w, e, x.callee, trailing); }, _ => {} }
+    match a.nodes[e].e { Call _ => { wa_call(g, a, w, e); }, _ => {} }
     return false;
 }
 
@@ -149,8 +136,8 @@ fn wa_place(g: Prog&, a: hast::Ast&, src: const u8[:], w: WAssign&, u: i64, v: i
     if id == -1 { return false; }
     if id == w.id {
         // The common path: where u and l part, u's field there.
-        let up = wa_steps(a, src, u);
-        let lp = wa_steps(a, src, w.l);
+        let up = wa_steps(g, a, u);
+        let lp = wa_steps(g, a, w.l);
         var i = 0;
         while i < up.len && i < lp.len && up[i] == lp[i] { i++; }
         if i == up.len || (i == lp.len && owns_resizable(g, settle(g, g.nty[u]))) { w.why = WHY_SAME; w.at = u; return true; }
@@ -179,15 +166,16 @@ fn wa_refers(g: Prog&, a: hast::Ast&, s: Scope, w: WAssign&) -> bool {
     return wa_alias(g, w, s.ty) || reaches(g, w, s.ty, false, 0);
 }
 
-// The field names from a place's variable down to it ("[]" an element).
-fn wa_steps(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:][>..] {
-    var out: const u8[:][>..] = [];
+// The fields from a place's variable down to it, as resolved (their
+// offsets; -1 an element).
+fn wa_steps(g: Prog&, a: hast::Ast&, e: i64) -> i64[>..] {
+    var out: i64[>..] = [];
     var q = e;
     var going = true;
     while going {
         match a.nodes[q].e {
-            Dot d => { out.push(name_text(a, src, d.name)); q = d.obj; },
-            Index x => { out.push("[]"); q = x.obj; },
+            Dot d => { out.push(if g.nres[q] == R_FIELD { g.naux[q] } else { -2 }); q = d.obj; },
+            Index x => { out.push(-1); q = x.obj; },
             Excl x => { q = x.expr; },
             _ => { going = false; },
         }
@@ -207,6 +195,8 @@ fn holds_value(g: Prog&, x: i64, y: i64, depth: i64) -> bool {
         Struct => { let s = g.structs[u.a]; for i in 0..s.n { if holds_value(g, g.flds[s.first + i].ty, y, depth + 1) { return true; } } },
         Array => { return holds_value(g, u.a, y, depth + 1); },
         Arr => { return holds_value(g, u.a, y, depth + 1); },
+        Enum => { let en = g.enums[u.a]; for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if holds_value(g, g.flds[vi.ffirst + j].ty, y, depth + 1) { return true; } } } },
+        Variant => { let vi = g.vars[g.enums[u.a].first + u.b]; for j in 0..vi.fn_ { if holds_value(g, g.flds[vi.ffirst + j].ty, y, depth + 1) { return true; } } },
         _ => {},
     }
     return false;
@@ -226,85 +216,28 @@ fn reaches(g: Prog&, w: WAssign&, h: i64, elems: bool, depth: i64) -> bool {
         Struct => { let s = g.structs[u.a]; for i in 0..s.n { if reaches(g, w, g.flds[s.first + i].ty, elems, depth + 1) { return true; } } },
         Array => { return reaches(g, w, u.a, elems, depth + 1); },
         Arr => { return reaches(g, w, u.a, elems, depth + 1); },
+        Enum => { let en = g.enums[u.a]; for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if reaches(g, w, g.flds[vi.ffirst + j].ty, elems, depth + 1) { return true; } } } },
+        Variant => { let vi = g.vars[g.enums[u.a].first + u.b]; for j in 0..vi.fn_ { if reaches(g, w, g.flds[vi.ffirst + j].ty, elems, depth + 1) { return true; } } },
         _ => {},
     }
     return false;
 }
 
-// Call e of callee (its trailing block trailing): whether what it runs
-// uses w.l: the block, or a nested function the name may call (§7.5),
-// whose bodies are read as written.
-fn wa_call(g: Prog&, a: hast::Ast&, src: const u8[:], w: WAssign&, e: i64, callee: i64, trailing: i64) -> bool {
-    var spans: i64[>..] = [];
-    if trailing >= 0 { spans.push(a.nodes[trailing].pos); spans.push(a.nodes[trailing].end); }
-    match a.nodes[callee].e { Ident _ => { wa_reach(g, a, src, name_text(a, src, wa_tok(a, callee)), spans, 0); }, _ => {} }
-    if spans.len == 0 { return false; }
-    let ln = name_text(a, src, wa_name(g, place_root(a, w.l)));
-    // A call back into the function being checked is not known in full:
-    // it may use every variable it captures (§7.8).
-    let me = if g.cur >= 0 && g.fns[g.cur].decl >= 0 { a.decls[g.fns[g.cur].decl].pos } else { -1 };
-    let lr = place_root(a, w.l);
-    if g.nres[lr] == R_UPVAL && me >= 0 {
-        var k = 0;
-        while k < spans.len { if spans[k] == me { w.fn_ = e; w.why = WHY_CYCLE; return true; } k += 2; }
-    }
-    var k = 0;
-    while k < spans.len {
-        for j in 0..g.n0 {
-            let n = a.nodes[j];
-            if n.pos < spans[k] || n.end > spans[k + 1] { continue; }
-            match n.e {
-                Ident q => {
-                    if q.name.parts != 1 { continue; }
-                    let nm = name_text(a, src, q.name.tok);
-                    if nm == ln { w.fn_ = e; w.why = WHY_SAME; return true; }
-                    let s, ok = wa_named(g, a, src, q.name.tok);
-                    if ok && wa_refers(g, a, s, w) { w.fn_ = e; w.why = WHY_ALIAS; w.via = s.name; return true; }
-                },
-                _ => {},
-            }
-        }
-        k += 2;
-    }
-    return false;
-}
-
-fn wa_tok(a: hast::Ast&, e: i64) -> i64 { match a.nodes[e].e { Ident q => { return q.name.tok; }, _ => {} } return -1; }
-
-// The variable token tok names here, local or captured.
-fn wa_named(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> Scope, bool {
-    let k = lookup(g, a, src, tok);
-    if k >= 0 { return g.scopes[k], !g.scopes[k].fnv; }
-    let lv, si = upvalue_find(g, a, src, tok);
-    if lv > 0 { return g.snaps[si], true; }
-    return Scope { name: -1, ty: -1, offset: 0, mutable: false, is_ref: false }, false;
-}
-
-// Pushes on spans the bodies of the nested functions named nm in the
-// current top function, and of those their bodies call, each once.
-fn wa_reach(g: Prog&, a: hast::Ast&, src: const u8[:], nm: const u8[:], spans: i64[>..]&, depth: i64) {
-    if depth > 4 || g.cur < 0 { return; }
-    var top = g.cur;
-    while g.fns[top].outer >= 0 { top = g.fns[top].outer; }
-    if g.fns[top].decl < 0 { return; }
-    let tlo = a.decls[g.fns[top].decl].pos;
-    let thi = a.decls[g.fns[top].decl].end;
-    for f in 0..g.fns.len {
+// Call e in the value assigned to w.l: what it runs is known once every
+// body is checked (postuse.honk), so the variables it may use are recorded:
+// l's own, and the reference variables that may refer to it.
+fn wa_call(g: Prog&, a: hast::Ast&, w: WAssign&, e: i64) {
+    let pr = place_root(a, w.l);
+    let at = g.pu.len;
+    g.pu.push(PU_USE); g.pu.push(0); g.pu.push(e); g.pu.push(w.l); g.pu.push(w.id);
+    g.pu.push(if g.nres[pr] == R_UPVAL { 1 } else { 0 }); g.pu.push(g.cur); g.pu.push(0);
+    for k in g.sfloor..g.scopes.len { let s = g.scopes[k]; if wa_refers(g, a, s, w) { g.pu.push(s.name); } }
+    var f = g.cur;
+    while f >= 0 && g.fns[f].outer >= 0 {
         let fi = g.fns[f];
-        if fi.outer < 0 || fi.decl < 0 || name_text(a, src, fi.name) != nm { continue; }
-        let lo = a.decls[fi.decl].pos;
-        let hi = a.decls[fi.decl].end;
-        if lo < tlo || hi > thi { continue; }
-        var seen = false;
-        var k = 0;
-        while k < spans.len { if spans[k] == lo { seen = true; } k += 2; }
-        if seen { continue; }
-        spans.push(lo);
-        spans.push(hi);
-        for j in 0..g.n0 {
-            let n = a.nodes[j];
-            if n.pos < lo || n.end > hi { continue; }
-            match n.e { Call c => { match a.nodes[c.callee].e { Ident q => { if q.name.parts == 1 { wa_reach(g, a, src, name_text(a, src, q.name.tok), spans, depth + 1); } }, _ => {} } }, _ => {} }
-        }
+        for j in fi.snap_first..fi.snap_first + fi.snap_n { let s = g.snaps[j]; if wa_refers(g, a, s, w) { g.pu.push(s.name); } }
+        f = fi.outer;
     }
+    g.pu[at + 7] = g.pu.len - at - 8;
+    g.pu[at + 1] = g.pu.len - at;
 }

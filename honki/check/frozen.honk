@@ -1,0 +1,161 @@
+// What an excl lend to a call freezes (language §9.6): every other path to
+// its target while the call runs, its other arguments and its trailing
+// block included.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .shrinks;
+import .lend;
+import .nestsum;
+import .postuse;
+import .wholeassign;
+
+// Whether value y, not a place, may view storage o: a literal of views
+// any of whose parts may, a view of such a temporary, or a call's result
+// holding views of what its arguments name (§9.2).
+fn may_view(g: Prog&, a: hast::Ast&, y: i64, o: Root) -> bool {
+    if y < 0 { return false; }
+    if is_place(g, a, y) { let p = owner(g, a, y); return p.name == o.name && p.depth == o.depth; }
+    match a.nodes[y].e {
+        StructLit s => { for i in 0..s.inits.n { if may_view(g, a, a.inits[hast::at(a, s.inits, i)].val, o) { return true; } } return false; },
+        ArrayLit l => { for i in 0..l.elems.n { if may_view(g, a, hast::at(a, l.elems, i), o) { return true; } } return false; },
+        Slice x => { if !is_place(g, a, x.obj) { return may_view(g, a, x.obj, o); } },
+        Index x => { if !is_place(g, a, x.obj) { return may_view(g, a, x.obj, o); } },
+        Unary u => { if u.op == htok::Kind.BitAnd { return may_view(g, a, u.expr, o); } },
+        Call c => {
+            if g.nres[y] == R_FN && holds_view(g, g.nty[y]) {
+                for i in 0..c.args.n { if may_view(g, a, strip_excl(a, hast::at(a, c.args, i)), o) { return true; } }
+            }
+        },
+        _ => {},
+    }
+    if !holds_view(g, g.nty[y]) { return false; }
+    let r = root(g, a, y);
+    return r.name == o.name && r.depth == o.depth;
+}
+
+// Whether place y is read through a reference held in the holder that
+// place x, lent excl and holding excl references, is in: a container read
+// may lead to whatever its stores do, x's exclusive targets among them
+// (§9.2, §9.6).
+fn holder_read(g: Prog&, a: hast::Ast&, x: i64, y: i64) -> bool {
+    if !is_place(g, a, x) || !is_place(g, a, y) { return false; }
+    let hx = place_root(a, x);
+    let hy = place_root(a, y);
+    if hx < 0 || hy < 0 || g.nres[hx] != R_LOCAL || g.nres[hy] != R_LOCAL || g.naux[hx] != g.naux[hy] || g.nref[hx] { return false; }
+    let xt = g.nty[x];
+    if xt < 0 || !excl_fields(g, settle(g, xt)) { return false; }
+    var q = y;
+    var thru = false;
+    while q != hy {
+        match a.nodes[q].e { Dot d => { thru = thru || g.nref[q]; q = d.obj; }, Index i => { q = i.obj; }, _ => { q = hy; } }
+    }
+    return thru;
+}
+
+// The variable lent by excl argument x: its declaration, or -1.
+fn lent_var(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    let pr = place_root(a, strip_excl(a, x));
+    if pr < 0 { return -1; }
+    match a.nodes[pr].e { Ident _ => {}, _ => { return -1; } }
+    if g.nres[pr] != R_LOCAL && g.nres[pr] != R_UPVAL { return -1; }
+    return wa_name(g, pr);
+}
+
+// Call e lending x excl to nested function fi: whether the function, or
+// what it calls, also captures x's variable is known once every body is
+// checked (postuse.honk, §7.5, §9.7).
+fn note_capture_lend(g: Prog&, a: hast::Ast&, e: i64, x: i64) {
+    let v = lent_var(g, a, x);
+    if v < 0 { return; }
+    g.pu.push(PU_LEND); g.pu.push(5); g.pu.push(e); g.pu.push(v); g.pu.push(x);
+}
+
+// A call's trailing block runs while the call holds its arguments' excl
+// lends: it may not name a variable lent (§9.6), judged once the block's
+// instances are checked (postuse.honk).
+fn trailing_frozen(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, args: hast::List, n: i64, fi: FnInfo, extra: i64) {
+    var tr = -1;
+    match a.nodes[e].e { Call c => { tr = c.trailing; }, _ => {} }
+    if tr < 0 || failed(g) { return; }
+    for i in 0..n {
+        let x = hast::at(a, args, i);
+        if !is_excl(a, x) || extra + i >= fi.n { continue; }
+        let v = lent_var(g, a, x);
+        if v < 0 { continue; }
+        g.pu.push(PU_FROZEN); g.pu.push(6); g.pu.push(e); g.pu.push(tr); g.pu.push(v); g.pu.push(g.pinfo[fi.first + extra + i].name);
+    }
+}
+
+// A named handler's argument lent excl: its parameter is live for the
+// with's whole region, which may not name the variable lent (§9.6,
+// effects §3.7). hn names the handler; judged once the region is checked
+// (postuse.honk).
+fn with_frozen(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, hn: i64, args: hast::List) {
+    var body = -1;
+    match a.nodes[e].e { With w => { body = w.body; }, _ => { return; } }
+    if body < 0 || failed(g) { return; }
+    for i in 0..args.n {
+        let x = hast::at(a, args, i);
+        if !is_excl(a, x) { continue; }
+        let v = lent_var(g, a, x);
+        if v < 0 { continue; }
+        g.pu.push(PU_WITH); g.pu.push(6); g.pu.push(body); g.pu.push(v); g.pu.push(hn); g.pu.push(g.cur);
+    }
+}
+
+// The first node naming variable v (its declaration) as a capture in the
+// functions fs reach, or -1; with lo < hi, also as a local of fs's own in
+// [lo, hi) (their own uses elsewhere are not reached from there).
+fn names_var(g: Prog&, a: hast::Ast&, fs: i64[>..]&, v: i64, lo: i64, hi: i64) -> i64 {
+    var set: i64[>..] = [];
+    for f in fs { if !has(set, f) { reach(g, a, f, set); } }
+    var best = -1;
+    for f in set {
+        let first, n = fsum(g, a, f);
+        for j in 0..n {
+            let q = first + 3 * j;
+            if g.fs[q] != FS_UP && !(g.fs[q] == FS_LOCAL && lo < hi) { continue; }
+            if g.fs[q + 2] != v { continue; }
+            let k = g.fs[q + 1];
+            if lo < hi && has(fs, f) && (a.nodes[k].pos < lo || a.nodes[k].pos >= hi) { continue; }
+            if best < 0 || a.nodes[k].pos < a.nodes[best].pos { best = k; }
+        }
+    }
+    return best;
+}
+
+fn judge_lend(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    var ts: i64[>..] = [];
+    call_targets(g, g.pu[i + 2], ts);
+    if names_var(g, a, ts, g.pu[i + 3], 0, 0) < 0 { return; }
+    let xp = strip_excl(a, g.pu[i + 4]);
+    var m: u8[>..] = [];
+    format(m, f"cannot lend {src[a.nodes[xp].pos..a.nodes[xp].end]} exclusively: it is also lent to another argument");
+    error(g, a.nodes[g.pu[i + 4]].pos, m);
+}
+
+fn judge_frozen(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let tr = g.pu[i + 3];
+    var ts: i64[>..] = [];
+    for f in 0..g.fns.len { if g.fns[f].blk >= 0 && g.fns[f].decl >= 0 && a.decls[g.fns[f].decl].pos == a.nodes[tr].pos { ts.push(f); } }
+    let k = names_var(g, a, ts, g.pu[i + 4], 0, 0);
+    if k < 0 { return; }
+    var m: u8[>..] = [];
+    format(m, f"cannot use {src[a.nodes[k].pos..a.nodes[k].end]}: it is lent exclusively to {name_text(a, src, g.pu[i + 5])} (§9.6)");
+    error(g, a.nodes[k].pos, m);
+}
+
+fn judge_with(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let body = g.pu[i + 2];
+    var ts: i64[>..] = [g.pu[i + 5]];
+    let k = names_var(g, a, ts, g.pu[i + 3], a.nodes[body].pos, a.nodes[body].end);
+    if k < 0 { return; }
+    var m: u8[>..] = [];
+    format(m, f"cannot use {src[a.nodes[k].pos..a.nodes[k].end]}: it is lent exclusively to {name_text(a, src, g.pu[i + 4])} (§9.6, effects §3.7)");
+    error(g, a.nodes[k].pos, m);
+}
