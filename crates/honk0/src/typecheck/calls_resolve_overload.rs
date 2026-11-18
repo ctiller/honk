@@ -1,5 +1,6 @@
 use crate::ast::*;
 
+use super::diag_subst::is_branch_construct;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
@@ -89,20 +90,20 @@ impl<'a> TypeCheck<'a> {
         {
             pe.discovering = true;
         }
-        // A call argument of an already resolved callee takes its expected
-        // type from the parameter, so a defaulted generic of its own binds
-        // from there (language §7.1).
+        // A resolved parameter supplies context to calls and branch constructs:
+        // generic defaults and branch shapes use that destination (§7.1, §6.4).
         let single = if cands.len() == 1 {
             Some(cands[0])
         } else {
             None
         };
         for (i, a) in c_args.into_iter().enumerate() {
+            let branch = is_branch_construct(self.ast, a);
             let want = single
-                .filter(|_| matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
+                .filter(|_| branch || matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
                 .and_then(|f| self.ast.functions[f].params.get(i + off).and_then(|p| p.ty))
                 .map(|pt| self.subst_env(pt, envs[0]))
-                .map(|pt| self.ast.types[pt].ref_sub().unwrap_or(pt))
+                .map(|pt| if branch { pt } else { self.ast.types[pt].ref_sub().unwrap_or(pt) })
                 .filter(|&pt| !self.has_generics(pt));
             let saved_argpath = self.argpath;
             self.argpath = Some(a);
