@@ -1,0 +1,335 @@
+// Destructuring (language §4.4, §6.4, §6.5, §14.1). The destructured value
+// is bound to a temporary named by its pattern's opening token (`{` or
+// `[`, which no identifier spells), and each binder to a read of its part,
+// so what checks and runs a pattern sees ordinary declarations:
+//     let P { x, y: py } = e;    let {t} = e; let x = {t}.x; let py = {t}.y;
+//     for [a, b] in xs { B }     for {t} in xs { let a = {t}[0]; let b = {t}[1]; B }
+//     if let E.V { f } = e { B } else C
+//                                match e { V {t} => { let f = {t}.f; B }, _ => C }
+//     guard let E.V { f } = e else C; R
+//                                that if let of the rest R of its block (§6.4)
+//     [a, b] = e;                { let {t} = e; a = {t}[0]; b = {t}[1]; }
+// A form honki does not define yet is marked on its pattern (hast::Pat).
+namespace hparse;
+import demand.parser;
+import .ast;
+import .token;
+
+// Whether a pattern starts at the cursor: `[`, `::`, or a name followed by
+// `{`, `.`, `::` or `<`, which no declared or for binder's name is.
+fn starts_pattern(a: hast::Ast&, p: Parser&) -> bool {
+    let k = p_kind(a, p);
+    if k == htok::Kind.LBracket || k == htok::Kind.ColonColon { return true; }
+    if k != htok::Kind.Ident { return false; }
+    let nk = p_nkind(a, p);
+    return nk == htok::Kind.LCurly || nk == htok::Kind.Dot || nk == htok::Kind.ColonColon || nk == htok::Kind.Lt;
+}
+
+// Whether a pattern starts at the token after the cursor's (a `let`'s).
+fn p_nx_pattern(a: hast::Ast&, p: Parser&) -> bool {
+    let k = p_nkind(a, p);
+    if k == htok::Kind.LBracket || k == htok::Kind.ColonColon { return true; }
+    if k != htok::Kind.Ident { return false; }
+    let nk = p_n2kind(a, p);
+    return nk == htok::Kind.LCurly || nk == htok::Kind.Dot || nk == htok::Kind.ColonColon || nk == htok::Kind.Lt;
+}
+
+fn new_pat(a: hast::Ast&, kind: hast::PatKind, ty: i64, field: i64, name: i64, kids: hast::List, rest: bool, temp: i64, pos: i64) -> i64 {
+    a.pats.push(hast::Pat { kind: kind, ty: ty, field: field, name: name, kids: kids, rest: rest, temp: temp, bad: 0, pos: pos, assign: false });
+    return a.pats.len - 1;
+}
+
+fn bind_pat(a: hast::Ast&, field: i64, name: i64, rest: bool, pos: i64) -> i64 {
+    return new_pat(a, hast::PatKind.Bind, -1, field, name, p_empty(), rest, -1, pos);
+}
+
+fn mark_bad(a: hast::Ast&, pid: i64, code: i64) { if a.pats[pid].bad == 0 { a.pats[pid].bad = code; } }
+
+// Whether pattern pid names a variant (`E.V { ... }`).
+fn pat_variant(a: hast::Ast&, pid: i64) -> bool {
+    if a.pats[pid].kind != hast::PatKind.Struct { return false; }
+    match a.types[a.pats[pid].ty].t { Variant _ => { return true; }, _ => { return false; } }
+}
+
+// The pattern at the cursor; in_array: an array pattern's element.
+fn parse_dpattern(a: hast::Ast&, p: Parser&, in_array: bool) -> i64 {
+    let pos = p_pos(a, p);
+    let mark = a.scratch.len;
+    var pid = -1;
+    if p_kind(a, p) == htok::Kind.LBracket {
+        let open = p.i;
+        p_adv(a, p);
+        var rest = false;
+        while p_kind(a, p) != htok::Kind.RBracket && p_kind(a, p) != htok::Kind.Eof {
+            let kpos = p_pos(a, p);
+            if p_kind(a, p) == htok::Kind.DotDot {
+                p_adv(a, p);
+                rest = true;
+                var nm = -1;
+                if p_kind(a, p) == htok::Kind.Ident { nm = expect_ident_ctx(a, p, "array pattern"); }
+                a.scratch.push(bind_pat(a, -1, nm, true, kpos));
+            } else if starts_pattern(a, p) {
+                let k = parse_dpattern(a, p, true);
+                a.scratch.push(k);
+            } else {
+                let nm = expect_ident_ctx(a, p, "array pattern");
+                a.scratch.push(bind_pat(a, -1, nm, false, kpos));
+            }
+            if p_kind(a, p) != htok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        expect_ctx(a, p, htok::Kind.RBracket, "array pattern");
+        let kids = hast::close_list(a, mark);
+        a.scratch.resize(mark);
+        pid = new_pat(a, hast::PatKind.Array, -1, -1, -1, kids, false, open, pos);
+        if rest { mark_bad(a, pid, hast::PB_REST); }
+    } else {
+        let name = parse_qname(a, p);
+        var args = p_empty();
+        if p_kind(a, p) == htok::Kind.Lt { args = parse_named_args(a, p); }
+        var ty = mk_t(a, p, hast::Type.Named { name: name, args: args }, pos);
+        if p_kind(a, p) == htok::Kind.Dot {
+            p_adv(a, p);
+            let v = expect_ident_ctx(a, p, "variant pattern");
+            ty = mk_t(a, p, hast::Type.Variant { adt: ty, name: v }, pos);
+        }
+        let open = p.i;
+        expect_ctx(a, p, htok::Kind.LCurly, "struct pattern");
+        var rest = false;
+        while p_kind(a, p) != htok::Kind.RCurly && p_kind(a, p) != htok::Kind.Eof {
+            if p_kind(a, p) == htok::Kind.DotDot { p_adv(a, p); rest = true; break; }
+            let kpos = p_pos(a, p);
+            let f = expect_ident_ctx(a, p, "struct pattern");
+            var k = -1;
+            if p_kind(a, p) != htok::Kind.Colon { k = bind_pat(a, f, f, false, kpos); }
+            else {
+                p_adv(a, p);
+                if starts_pattern(a, p) { k = parse_dpattern(a, p, false); a.pats[k].field = f; }
+                else { k = bind_pat(a, f, expect_ident_ctx(a, p, "struct pattern"), false, kpos); }
+            }
+            a.scratch.push(k);
+            if p_kind(a, p) != htok::Kind.Comma { break; }
+            p_adv(a, p);
+        }
+        expect_ctx(a, p, htok::Kind.RCurly, "struct pattern");
+        let kids = hast::close_list(a, mark);
+        a.scratch.resize(mark);
+        pid = new_pat(a, hast::PatKind.Struct, ty, -1, -1, kids, rest, open, pos);
+    }
+    if in_array { mark_bad(a, pid, hast::PB_NESTED); }
+    return pid;
+}
+
+// A read of temporary temp's part at path[..n]: element i for i >= 0,
+// field token f for -2 - f.
+fn read_of(a: hast::Ast&, temp: i64, path: i64[>..]&, n: i64, pos: i64, end: i64) -> i64 {
+    var e = hast::node(a, hast::Expr.Ident { name: hast::QName { tok: temp, parts: 1, global: false } }, pos, end);
+    for j in 0..n {
+        let s = path[j];
+        if s >= 0 { e = hast::node(a, hast::Expr.Elem { obj: e, i: s }, pos, end); }
+        else { e = hast::node(a, hast::Expr.Dot { obj: e, name: -2 - s }, pos, end); }
+    }
+    return e;
+}
+
+// Pattern pid's binders onto scratch, each a declaration at [pos, end)
+// reading its part of temporary temp, or for assign an assignment of it,
+// pid being at path[..n].
+fn emit_binders(a: hast::Ast&, temp: i64, pid: i64, path: i64[>..]&, n: i64, kind: hast::DeclKind, pos: i64, end: i64) {
+    let pt = a.pats[pid];
+    for i in 0..pt.kids.n {
+        let k = hast::at(a, pt.kids, i);
+        let kp = a.pats[k];
+        if kp.kind == hast::PatKind.Bind && kp.rest { continue; }   // (an array's `..`)
+        let step = if pt.kind == hast::PatKind.Array { i } else { -2 - kp.field };
+        if path.len > n { path[n] = step; } else { path.push(step); }
+        if kp.kind != hast::PatKind.Bind { emit_binders(a, temp, k, path, n + 1, kind, pos, end); }
+        else if a.pats[pid].assign || assigning(a, temp) {
+            let lhs = one_list(a, hast::node(a, hast::Expr.Ident { name: hast::QName { tok: kp.name, parts: 1, global: false } }, pos, end));
+            let rhs = one_list(a, read_of(a, temp, path, n + 1, pos, end));
+            a.scratch.push(hast::node(a, hast::Expr.Assign { op: htok::Kind.Assign, lhs: lhs, rhs: rhs }, pos, end));
+        } else {
+            let r = read_of(a, temp, path, n + 1, pos, end);
+            let names = one_list(a, kp.name);
+            let inits = one_list(a, r);
+            a.scratch.push(hast::node(a, hast::Expr.VarDecl { kind: kind, names: names, ty: -1, inits: inits, rebind: false }, pos, end));
+        }
+    }
+}
+
+// The binders of pattern pid as a list of declarations at the token at
+// the cursor (a body's `{`), which they open.
+fn binders_here(a: hast::Ast&, p: Parser&, pid: i64) -> hast::List {
+    let mark = a.scratch.len;
+    var path: i64[>..] = [];
+    let at = p_pos(a, p);
+    emit_binders(a, a.pats[pid].temp, pid, path, 0, hast::DeclKind.Let, at, a.toks[p.i].end);
+    let l = hast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return l;
+}
+
+// `let`/`var` PAT (= | .=) values; at the cursor, onto scratch: the
+// temporary's declaration, then its binders' at the `;`.
+fn parse_let_pattern(a: hast::Ast&, p: Parser&) {
+    let pos = p_pos(a, p);
+    let kind = if p_kind(a, p) == htok::Kind.Var { hast::DeclKind.Var } else { hast::DeclKind.Let };
+    p_adv(a, p);
+    let pid = parse_dpattern(a, p, false);
+    if pat_variant(a, pid) { mark_bad(a, pid, hast::PB_REFUTABLE); }
+    let rebind = p_kind(a, p) == htok::Kind.DotAssign;
+    if rebind { mark_bad(a, pid, hast::PB_REBIND); }
+    let im = a.scratch.len;
+    if rebind || p_kind(a, p) == htok::Kind.Assign {
+        p_adv(a, p);
+        loop {
+            let e = parse_expr(a, p);
+            a.scratch.push(e);
+            if p_kind(a, p) == htok::Kind.Comma { p_adv(a, p); } else { break; }
+        }
+    } else { mark_bad(a, pid, hast::PB_NOVALUE); }
+    let inits = hast::close_list(a, im);
+    a.scratch.resize(im);
+    if inits.n > 1 { mark_bad(a, pid, hast::PB_VALUES); }
+    let ie = p.pe;
+    let semi = p_pos(a, p);
+    expect_ctx(a, p, htok::Kind.Semi, "variable declaration");
+    let names = one_list(a, a.pats[pid].temp);
+    a.scratch.push(hast::node(a, hast::Expr.VarDecl { kind: kind, names: names, ty: -1, inits: inits, rebind: rebind }, pos, ie));
+    var path: i64[>..] = [];
+    emit_binders(a, a.pats[pid].temp, pid, path, 0, kind, semi, p.pe);
+}
+
+// `for [&]PAT[, i[: T]] in iter { ... }`, the cursor at PAT.
+fn parse_for_pattern(a: hast::Ast&, p: Parser&, pos: i64, by_ref: bool) -> i64 {
+    let pid = parse_dpattern(a, p, false);
+    if pat_variant(a, pid) { mark_bad(a, pid, hast::PB_REFUTABLE); }
+    if by_ref { mark_bad(a, pid, hast::PB_BYREF); }
+    var idx = -1;
+    var idx_ty = -1;
+    if p_kind(a, p) == htok::Kind.Comma {
+        p_adv(a, p);
+        idx = expect_ident_ctx(a, p, "for index binding");
+        if p_kind(a, p) == htok::Kind.Colon { p_adv(a, p); idx_ty = parse_type(a, p, true); }
+    }
+    expect_ctx(a, p, htok::Kind.In, "for statement");
+    var iter = parse_expr_no_struct_lit(a, p);
+    if p_kind(a, p) == htok::Kind.DotDot {
+        p_adv(a, p);
+        let hi = parse_expr_no_struct_lit(a, p);
+        iter = mk(a, p, hast::Expr.Range { lo: iter, hi: hi }, pos);
+    }
+    let body = parse_block_pre(a, p, binders_here(a, p, pid));
+    return mk(a, p, hast::Expr.For { by_ref: by_ref, name: a.pats[pid].temp, var_ty: -1, idx: idx,
+                                    idx_ty: idx_ty, iter: iter, body: body }, pos);
+}
+
+// The match an `if let` of pattern pid over scrut is: its binders' arm
+// running then_b, and a `_` arm running else_b, or an empty block at
+// [wpos, wend) for none.
+fn if_let_match(a: hast::Ast&, p: Parser&, pid: i64, scrut: i64, then_b: i64, else_b: i64, pos: i64, wpos: i64, wend: i64) -> i64 {
+    var variant = -1;
+    match a.types[a.pats[pid].ty].t { Variant v => { variant = v.name; }, _ => {} }
+    let other = if else_b >= 0 { else_b } else { hast::node(a, hast::Expr.Block { stmts: p_empty(), tail: -1, keyword: false }, wpos, wend) };
+    let mark = a.scratch.len;
+    a.arms.push(hast::Arm { wild: false, variant: variant, by_ref: false, binder: a.pats[pid].temp, items: p_empty(),
+                           body: then_b, expansion: -1, pos: a.pats[pid].pos });
+    a.scratch.push(a.arms.len - 1);
+    a.arms.push(hast::Arm { wild: true, variant: -1, by_ref: false, binder: -1, items: p_empty(), body: other, expansion: -1, pos: wpos });
+    a.scratch.push(a.arms.len - 1);
+    let arms = hast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return mk(a, p, hast::Expr.Match { scrutinee: scrut, arms: arms }, pos);
+}
+
+// `let PAT = e` after `if` or `guard` (the cursor at `let`): the pattern
+// and the scrutinee.
+fn parse_let_head(a: hast::Ast&, p: Parser&, ctx: const u8[:]) -> i64, i64 {
+    p_adv(a, p);
+    let pid = parse_dpattern(a, p, false);
+    if !pat_variant(a, pid) { mark_bad(a, pid, hast::PB_IRREFUTABLE); }
+    expect_ctx(a, p, htok::Kind.Assign, ctx);
+    return pid, parse_expr_no_struct_lit(a, p);
+}
+
+// `if let PAT = e { ... } [else ...]`, the cursor at `let` after the `if` at pos.
+fn parse_if_let(a: hast::Ast&, p: Parser&, pos: i64, wend: i64) -> i64 {
+    let pid, scrut = parse_let_head(a, p, "if let");
+    let then_b = parse_block_pre(a, p, binders_here(a, p, pid));
+    var else_b = -1;
+    if p_kind(a, p) == htok::Kind.Else {
+        p_adv(a, p);
+        if p_kind(a, p) == htok::Kind.If { else_b = parse_if(a, p); }
+        else { else_b = parse_block_expr(a, p); }
+    }
+    return if_let_match(a, p, pid, scrut, then_b, else_b, pos, pos, wend);
+}
+
+// `guard let PAT = e (else { ... } | ;)` and the rest of its block, which
+// it runs where the pattern matches (§6.4), the cursor at `guard`; and
+// whether that rest ends in a value, which the match then is the block's.
+fn parse_guard_let(a: hast::Ast&, p: Parser&) -> i64, bool {
+    let pos = p_pos(a, p);
+    let wend = a.toks[p.i].end;
+    p_adv(a, p);
+    let pid, scrut = parse_let_head(a, p, "guard let");
+    var else_b = -1;
+    if p_kind(a, p) == htok::Kind.Else {
+        p_adv(a, p);
+        else_b = parse_block_expr(a, p);
+        if p_kind(a, p) == htok::Kind.Semi { p_adv(a, p); }
+    } else {
+        expect_ctx(a, p, htok::Kind.Semi, "guard");
+    }
+    let rpos = p.pe - 1;
+    let mark = a.scratch.len;
+    { var path: i64[>..] = []; emit_binders(a, a.pats[pid].temp, pid, path, 0, hast::DeclKind.Let, rpos, p.pe); }
+    let tail = parse_stmts(a, p);
+    if tail >= 0 && else_b < 0 { mark_bad(a, pid, hast::PB_VALUED); }
+    // (one the block's earlier statements may call, §7.5)
+    for i in mark..a.scratch.len { match a.nodes[a.scratch[i]].e { DeclStmt _ => { mark_bad(a, pid, hast::PB_DECLS); }, _ => {} } }
+    let stmts = hast::close_list(a, mark);
+    a.scratch.resize(mark);
+    let rest = hast::node(a, hast::Expr.Block { stmts: stmts, tail: tail, keyword: false }, rpos, p_pos(a, p));
+    return if_let_match(a, p, pid, scrut, rest, else_b, pos, pos, wend), tail >= 0;
+}
+
+// Whether temporary temp's pattern is an assignment's.
+fn assigning(a: hast::Ast&, temp: i64) -> bool {
+    for i in 0..a.pats.len { if a.pats[i].temp == temp { return a.pats[i].assign; } }
+    return false;
+}
+
+// `PAT = values;` at the cursor, as a block of the temporary's declaration
+// and the assignments to its binders; -1, the cursor where it was, if
+// what is there is not a pattern before `=`.
+fn parse_assign_pattern(a: hast::Ast&, p: Parser&) -> i64 {
+    let pos = p_pos(a, p);
+    let mark = a.scratch.len;
+    let sv = p_spec_begin(p);
+    let pid = parse_dpattern(a, p, false);
+    let parsed = p_spec_end(p, sv);
+    a.scratch.resize(mark);
+    if !parsed || p_kind(a, p) != htok::Kind.Assign { p_restore(p, sv); return -1; }
+    a.pats[pid].assign = true;
+    if pat_variant(a, pid) { mark_bad(a, pid, hast::PB_REFUTABLE); }
+    p_adv(a, p);
+    loop {
+        let e = parse_expr(a, p);
+        a.scratch.push(e);
+        if p_kind(a, p) == htok::Kind.Comma { p_adv(a, p); } else { break; }
+    }
+    let inits = hast::close_list(a, mark);
+    a.scratch.resize(mark);
+    if inits.n > 1 { mark_bad(a, pid, hast::PB_VALUES); }
+    let ie = p.pe;
+    let semi = p_pos(a, p);
+    expect_ctx(a, p, htok::Kind.Semi, "assignment statement");
+    let names = one_list(a, a.pats[pid].temp);
+    a.scratch.push(hast::node(a, hast::Expr.VarDecl { kind: hast::DeclKind.Let, names: names, ty: -1, inits: inits, rebind: false }, pos, ie));
+    var path: i64[>..] = [];
+    emit_binders(a, a.pats[pid].temp, pid, path, 0, hast::DeclKind.Let, semi, p.pe);
+    let stmts = hast::close_list(a, mark);
+    a.scratch.resize(mark);
+    return hast::node(a, hast::Expr.Block { stmts: stmts, tail: -1, keyword: false }, pos, p.pe);
+}

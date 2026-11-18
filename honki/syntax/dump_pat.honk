@@ -1,0 +1,157 @@
+// Printing destructuring (syntax/parse_pat.honk) as written: a temporary's
+// declaration or for binder as its pattern, without the binder
+// declarations that read it, and the match an `if let` or `guard let` is
+// as that `if let`, and the block a destructuring assignment is as it.
+namespace hparse;
+import demand.parser;
+import .ast;
+import .dump_type;
+import .dump_expr;
+
+// Whether token t names a destructuring's temporary.
+fn is_ptemp(a: hast::Ast&, t: i64) -> bool {
+    if t < 0 { return false; }
+    let k = a.toks[t].kind;
+    return k == htok::Kind.LCurly || k == htok::Kind.LBracket;
+}
+
+// The pattern whose temporary t names, or -1.
+fn pat_named(a: hast::Ast&, t: i64) -> i64 {
+    for i in 0..a.pats.len { if a.pats[i].temp == t { return i; } }
+    return -1;
+}
+
+// The number of declarations pattern pid's binders are (emit_binders).
+fn binder_count(a: hast::Ast&, pid: i64) -> i64 {
+    if pid < 0 { return 0; }
+    var n = 0;
+    let pt = a.pats[pid];
+    for i in 0..pt.kids.n {
+        let k = hast::at(a, pt.kids, i);
+        if a.pats[k].kind == hast::PatKind.Bind && a.pats[k].rest { continue; }
+        n += if a.pats[k].kind == hast::PatKind.Bind { 1 } else { binder_count(a, k) };
+    }
+    return n;
+}
+
+// The binder declarations after statement s: those of the temporary it declares.
+fn binders_after(a: hast::Ast&, s: i64) -> i64 {
+    match a.nodes[s].e {
+        VarDecl v => { if v.names.n == 1 && is_ptemp(a, hast::at(a, v.names, 0)) { return binder_count(a, pat_named(a, hast::at(a, v.names, 0))); } },
+        _ => {},
+    }
+    return 0;
+}
+
+fn put_pattern(a: hast::Ast&, src: const u8[:], pid: i64, ind: i64, out: u8[>..]&) {
+    let pt = a.pats[pid];
+    if pt.kind == hast::PatKind.Bind {
+        if pt.rest { out.append(".."); }
+        if pt.name >= 0 { put_tok(a, src, pt.name, out); }
+        return;
+    }
+    if pt.kind == hast::PatKind.Array {
+        out.push('[');
+        for i in 0..pt.kids.n {
+            if i > 0 { out.append(", "); }
+            put_pattern(a, src, hast::at(a, pt.kids, i), ind, out);
+        }
+        out.push(']');
+        return;
+    }
+    put_type(a, src, pt.ty, ind, out);
+    out.append(" {");
+    for i in 0..pt.kids.n {
+        out.append(if i > 0 { ", " } else { " " });
+        let k = hast::at(a, pt.kids, i);
+        let kp = a.pats[k];
+        put_tok(a, src, kp.field, out);
+        if kp.kind != hast::PatKind.Bind { out.append(": "); put_pattern(a, src, k, ind, out); }
+        else if kp.name != kp.field { out.append(": "); put_tok(a, src, kp.name, out); }
+    }
+    if pt.rest { out.append(if pt.kids.n > 0 { ", .." } else { " .." }); }
+    out.append(" }");
+}
+
+// A for's binder: its name or pattern.
+fn put_binder(a: hast::Ast&, src: const u8[:], t: i64, ind: i64, out: u8[>..]&) {
+    if is_ptemp(a, t) { put_pattern(a, src, pat_named(a, t), ind, out); } else { put_tok(a, src, t, out); }
+}
+
+// Block b, without its first skip statements.
+fn put_block_skip(a: hast::Ast&, src: const u8[:], b: i64, skip: i64, ind: i64, out: u8[>..]&) {
+    match a.nodes[b].e {
+        Block x => {
+            if x.keyword { out.append("block "); }
+            out.push('{');
+            put_block_from(a, src, x.stmts, skip, x.tail, ind, out);
+        },
+        _ => { put_expr(a, src, b, ind, out); },
+    }
+}
+
+// A temporary's declaration as its pattern's: true, or false if v is none.
+fn put_let_pattern(a: hast::Ast&, src: const u8[:], kind: hast::DeclKind, names: hast::List, inits: hast::List, rebind: bool, ind: i64, out: u8[>..]&) -> bool {
+    if names.n != 1 || !is_ptemp(a, hast::at(a, names, 0)) { return false; }
+    put_decl_kind(kind, out);
+    put_pattern(a, src, pat_named(a, hast::at(a, names, 0)), ind, out);
+    if inits.n > 0 {
+        out.append(if rebind { " .= " } else { " = " });
+        put_exprs(a, src, inits, ind, out);
+    }
+    return true;
+}
+
+// The match of an `if let` as it: true, or false if it is none.
+fn put_if_let(a: hast::Ast&, src: const u8[:], scrut: i64, arms: hast::List, ind: i64, out: u8[>..]&) -> bool {
+    if arms.n != 2 { return false; }
+    let m = a.arms[hast::at(a, arms, 0)];
+    let w = a.arms[hast::at(a, arms, 1)];
+    if !is_ptemp(a, m.binder) || !w.wild { return false; }
+    let pid = pat_named(a, m.binder);
+    out.append("if let ");
+    put_pattern(a, src, pid, ind, out);
+    out.append(" = ");
+    put_operand(a, src, scrut, ind, 0, out);
+    out.push(' ');
+    put_block_skip(a, src, m.body, binder_count(a, pid), ind, out);
+    var empty = false;
+    match a.nodes[w.body].e { Block b => { empty = b.stmts.n == 0 && b.tail < 0 && !b.keyword; }, _ => {} }
+    if !empty {
+        out.append(" else ");
+        put_expr(a, src, w.body, ind, out);
+    }
+    return true;
+}
+
+// The pattern of the destructuring assignment block b is, or -1.
+fn assign_pattern(a: hast::Ast&, b: i64) -> i64 {
+    match a.nodes[b].e {
+        Block x => {
+            if x.keyword || x.stmts.n == 0 { return -1; }
+            match a.nodes[hast::at(a, x.stmts, 0)].e {
+                VarDecl v => {
+                    if v.names.n != 1 || !is_ptemp(a, hast::at(a, v.names, 0)) { return -1; }
+                    let pid = pat_named(a, hast::at(a, v.names, 0));
+                    if pid >= 0 && a.pats[pid].assign { return pid; }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Block b as the destructuring assignment it is: true, or false if none.
+fn put_assign_pattern(a: hast::Ast&, src: const u8[:], b: i64, ind: i64, out: u8[>..]&) -> bool {
+    let pid = assign_pattern(a, b);
+    if pid < 0 { return false; }
+    put_pattern(a, src, pid, ind, out);
+    out.append(" = ");
+    match a.nodes[b].e {
+        Block x => { match a.nodes[hast::at(a, x.stmts, 0)].e { VarDecl v => { put_exprs(a, src, v.inits, ind, out); }, _ => {} } },
+        _ => {},
+    }
+    return true;
+}

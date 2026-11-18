@@ -1,0 +1,186 @@
+// Destructuring (language §4.4, §6.4, §6.5, §14.1). The parser binds the
+// destructured value to a temporary named by its pattern's opening token
+// and each binder to a read of its part (syntax/parse_pat.honk), so a
+// pattern's binders are ordinary declarations; here the pattern is judged
+// against its temporary's type, once that is bound. honki defines a
+// pattern over plain data: values of fixed size holding no reference,
+// resource, index type or generic instance, which a binder copies. A
+// struct or variant pattern names each field once, all of them unless it
+// ends in `..`; an array pattern binds each element of a fixed array.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+
+// Whether token t names a destructuring's temporary (`{` or `[`), which
+// only its binders' reads name: lookup finds it by identity.
+fn ptemp(a: hast::Ast&, t: i64) -> bool {
+    if t < 0 { return false; }
+    let k = a.toks[t].kind;
+    return k == htok::Kind.LCurly || k == htok::Kind.LBracket;
+}
+
+// The pattern whose temporary t names, or -1.
+fn pat_of(a: hast::Ast&, t: i64) -> i64 {
+    for i in 0..a.pats.len { if a.pats[i].temp == t { return i; } }
+    return -1;
+}
+
+fn bad_what(code: i64) -> const u8[:] {
+    if code == hast::PB_REBIND { return "a destructuring declaration with .="; }
+    if code == hast::PB_NOVALUE { return "a destructuring declaration without a value"; }
+    if code == hast::PB_VALUES { return "a destructuring declaration of several values"; }
+    if code == hast::PB_REFUTABLE { return "a variant pattern in a declaration or for"; }
+    if code == hast::PB_IRREFUTABLE { return "a struct or array pattern after if let or guard let"; }
+    if code == hast::PB_REST { return "an array pattern with .."; }
+    if code == hast::PB_NESTED { return "a pattern in an array pattern"; }
+    if code == hast::PB_BYREF { return "a destructuring for binder by reference"; }
+    if code == hast::PB_DECLS { return "a guard let before a nested declaration"; }
+    return "a destructuring";
+}
+
+// After an if let's arm of temporary t gave its block's value of type bt:
+// a bare guard let's rest gives the value of the block it ends, which
+// honki defines only as () (as for a bare guard, check/stmt.honk).
+fn guard_value(g: Prog&, a: hast::Ast&, t: i64, bt: i64) {
+    if !ptemp(a, t) || failed(g) || bt == g.t_unit || bt == g.t_never { return; }
+    let pid = pat_of(a, t);
+    if pid >= 0 && a.pats[pid].bad == hast::PB_VALUED { unsupported(g, a.pats[pid].pos, "a guard; in a block with a value"); }
+}
+
+// The first form in pattern pid honki does not define, reported: whether
+// there is one.
+fn pattern_bad(g: Prog&, a: hast::Ast&, pid: i64) -> bool {
+    let pt = a.pats[pid];
+    if pt.bad != 0 && pt.bad != hast::PB_VALUED { unsupported(g, pt.pos, bad_what(pt.bad)); return true; }
+    for i in 0..pt.kids.n { if pattern_bad(g, a, hast::at(a, pt.kids, i)) { return true; } }
+    return false;
+}
+
+// Whether pattern pid binds some name twice: binders' names under root.
+fn binds_twice(a: hast::Ast&, src: const u8[:], root: i64, pid: i64) -> bool {
+    let pt = a.pats[pid];
+    if pt.kind == hast::PatKind.Bind { return pt.name >= 0 && binders_named(a, src, root, pt.name) > 1; }
+    for i in 0..pt.kids.n { if binds_twice(a, src, root, hast::at(a, pt.kids, i)) { return true; } }
+    return false;
+}
+
+fn binders_named(a: hast::Ast&, src: const u8[:], pid: i64, t: i64) -> i64 {
+    let pt = a.pats[pid];
+    if pt.kind == hast::PatKind.Bind { return if pt.name >= 0 && name_text(a, src, pt.name) == name_text(a, src, t) { 1 } else { 0 }; }
+    var n = 0;
+    for i in 0..pt.kids.n { n += binders_named(a, src, hast::at(a, pt.kids, i), t); }
+    return n;
+}
+
+// Before temporary t is bound: whether its pattern is a form honki does
+// not define, reported.
+fn destructure_bad(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> bool {
+    if !ptemp(a, t) { return false; }
+    let pid = pat_of(a, t);
+    if pid < 0 || failed(g) { return false; }
+    if pattern_bad(g, a, pid) { return true; }
+    if binds_twice(a, src, pid, pid) { unsupported(g, a.pats[pid].pos, "a pattern binding a name twice"); return true; }
+    return false;
+}
+
+// Once temporary t is bound: its pattern judged against its type.
+fn destructure_fits(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
+    if !ptemp(a, t) { return; }
+    let pid = pat_of(a, t);
+    if pid < 0 || failed(g) { return; }
+    var k = g.scopes.len - 1;
+    while k >= g.sfloor && g.scopes[k].name != t { k--; }
+    if k < g.sfloor { return; }
+    if g.scopes[k].is_ref || !plain_data(g, g.scopes[k].ty, 0) { unsupported(g, a.pats[pid].pos, "destructuring a value of this type"); return; }
+    pattern_fits(g, a, src, pid, g.scopes[k].ty);
+}
+
+// Whether a value of type t is plain data (above).
+fn plain_data(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 32 { return false; }
+    let u = g.types[settle(g, t)];
+    match u.k {
+        Bool => { return true; },
+        Float => { return true; },
+        Int => { return u.b == 0 && u.a != VARINT; },
+        Array => { return plain_data(g, u.a, depth + 1); },
+        Struct => {
+            let si = g.structs[u.a];
+            if si.tracked || si.root || si.generic || si.tmpl >= 0 || si.pn != 0 || si.prog >= 0 || si.name < 0 { return false; }
+            for i in 0..si.n { if !plain_data(g, g.flds[si.first + i].ty, depth + 1) { return false; } }
+            return true;
+        },
+        Enum => { return u.b == 0 && plain_enum(g, u.a, depth); },
+        Variant => { return plain_enum(g, u.a, depth); },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn plain_enum(g: Prog&, en: i64, depth: i64) -> bool {
+    let ei = g.enums[en];
+    if ei.lin || ei.tracked || ei.generic || ei.tmpl >= 0 { return false; }
+    for v in 0..ei.n {
+        let vi = g.vars[ei.first + v];
+        for i in 0..vi.fn_ { if !plain_data(g, g.flds[vi.ffirst + i].ty, depth + 1) { return false; } }
+    }
+    return true;
+}
+
+// Pattern pid against a value of type t.
+fn pattern_fits(g: Prog&, a: hast::Ast&, src: const u8[:], pid: i64, t: i64) {
+    let pt = a.pats[pid];
+    let st = settle(g, t);
+    let u = g.types[st];
+    if pt.kind == hast::PatKind.Bind { return; }
+    if pt.kind == hast::PatKind.Array {
+        if u.k != TK.Array { unsupported(g, pt.pos, "an array pattern over a value that is not a fixed array"); return; }
+        if u.b != pt.kids.n { unsupported(g, pt.pos, "an array pattern of another length than its array"); return; }
+        return;
+    }
+    let want = resolve(g, a, src, pt.ty);
+    if failed(g) { return; }
+    if settle(g, want) != st { mismatch(g, a, src, pt.pos, want, st); return; }
+    var first = 0;
+    var n = 0;
+    if u.k == TK.Struct { first = g.structs[u.a].first; n = g.structs[u.a].n; }
+    else if u.k == TK.Variant { let vi = g.vars[g.enums[u.a].first + u.b]; first = vi.ffirst; n = vi.fn_; }
+    else { unsupported(g, pt.pos, "a pattern of a type that is neither a struct nor a variant"); return; }
+    for i in 0..pt.kids.n {
+        let kid = a.pats[hast::at(a, pt.kids, i)];
+        let nm = name_text(a, src, kid.field);
+        var j = -1;
+        for f in 0..n { if name_text(a, src, g.flds[first + f].name) == nm { j = f; } }
+        if j < 0 {
+            var m: u8[>..] = [];
+            m.append(if u.k == TK.Variant { "variant " } else { "struct " });
+            type_name(g, a, src, st, m);
+            format(m, f" has no field {nm}");
+            error(g, kid.pos, m);
+            return;
+        }
+        for h in 0..i { if name_text(a, src, a.pats[hast::at(a, pt.kids, h)].field) == nm { unsupported(g, kid.pos, "a pattern naming a field twice"); return; } }
+        pattern_fits(g, a, src, hast::at(a, pt.kids, i), g.flds[first + j].ty);
+        if failed(g) { return; }
+    }
+    if !pt.rest && pt.kids.n < n { unsupported(g, pt.pos, "a pattern leaving fields unnamed without .."); }
+}
+
+// A temporary's declaration (syntax/parse_pat.honk).
+fn check_temp_decl(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast::DeclKind, names: hast::List, inits: hast::List, rebind: bool) {
+    let t = hast::at(a, names, 0);
+    if destructure_bad(g, a, src, t) { return; }
+    check_var(g, a, src, e, kind, names, -1, inits, rebind);
+    destructure_fits(g, a, src, t);
+}
+
+// Element i of fixed array obj, a binder's read.
+fn check_elem(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, obj: i64, i: i64) -> i64 {
+    let t = settle(g, check(g, a, src, obj, -1));
+    if failed(g) { return g.t_unit; }
+    if g.types[t].k != TK.Array || i < 0 || i >= g.types[t].b { error(g, a.nodes[e].pos, "an array pattern of another length than its array"); return g.t_unit; }
+    return set(g, e, g.types[t].a);
+}
