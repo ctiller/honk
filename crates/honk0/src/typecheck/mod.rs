@@ -666,17 +666,18 @@ impl<'a> TypeCheck<'a> {
     }
 }
 
-pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
+pub fn typecheck_program(ast: &mut Ast, unlowered: &Ast, library: bool, nomain: bool) {
     // A call cycle (§7.8) is found while checking, but what a function's callers
     // may assume depends on it being in one. So check again from the parsed
     // program, with the cycles found so far marked, until no new one appears.
-    let mut parsed: Option<Ast> = None;
     let n = ast.functions.len();
+    let identities: Vec<_> = ast
+        .functions
+        .iter()
+        .map(|f| (f.ns.clone(), f.name.clone(), f.line))
+        .collect();
     let mut known = vec![false; n];
     calls_cycle::premark_recursive_fns(ast, &mut known);
-    if ast.functions.iter().any(|f| !f.is_rec) {
-        parsed = Some(ast.clone());
-    }
     let time_passes = std::env::var_os("HONK0_TIME").is_some();
     let mut pass_num = 0usize;
     loop {
@@ -715,9 +716,28 @@ pub fn typecheck_program(ast: &mut Ast, library: bool, nomain: bool) {
             resources::check(ast);
             return;
         }
-        *ast = parsed.as_ref().unwrap().clone();
+        // Retain the smaller parsed program rather than a second copy of all
+        // effect-specialized bodies throughout checking. Recreate those bodies
+        // only when discovering a cycle actually requires another pass.
+        *ast = unlowered.clone();
+        crate::erase_proofs::erase_proofs(ast);
+        crate::lower_effects::lower_effects(ast);
+        if !ast.diagnostics.is_empty() {
+            return;
+        }
+        assert_eq!(
+            ast.functions.len(),
+            n,
+            "effect replay changed function count"
+        );
         for (f, &k) in known.iter().enumerate() {
-            ast.functions[f].is_rec = k;
+            let sf = &mut ast.functions[f];
+            assert_eq!(
+                (&sf.ns, &sf.name, sf.line),
+                (&identities[f].0, &identities[f].1, identities[f].2),
+                "effect replay changed function identity"
+            );
+            sf.is_rec = k;
         }
     }
 }
