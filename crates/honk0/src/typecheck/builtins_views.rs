@@ -315,7 +315,7 @@ impl<'a> TypeCheck<'a> {
         let growonly = self.grow_only_tail(arr);
         for t in self.shrink_targets(roots, Some(arr), false, growonly) {
             let bound = if t.bound { Some(arr) } else { None };
-            let r_name = &self.ast.vardefs[t.root.unwrap()].name;
+            let r_name = self.var_display(t.root.unwrap());
             if growonly {
                 let what = if t.root == root && self.shrink_by_path {
                     recv.to_string()

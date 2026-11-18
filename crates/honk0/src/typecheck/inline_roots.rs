@@ -455,11 +455,18 @@ impl<'a> TypeCheck<'a> {
     /// (`let P .= Graph::nodes()`) is shown as the global, which is what the
     /// message's other parts call it.
     pub fn receiver_str(&self, n: NodeId, v: &Val) -> String {
-        if matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
-            && let Some(r) = v.root(&self.ast.vardefs)
-            && self.ast.vardefs[r].is_global
-        {
-            return self.var_display(r);
+        if matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. }) {
+            if let Some(r) = v.root(&self.ast.vardefs)
+                && self.ast.vardefs[r].is_global
+            {
+                return self.var_display(r);
+            }
+            if let Some(var) = self.ast.nodes[n].vdef {
+                let shown = self.var_display(var);
+                if shown != self.ast.vardefs[var].name {
+                    return shown;
+                }
+            }
         }
         self.expr_str(n)
     }

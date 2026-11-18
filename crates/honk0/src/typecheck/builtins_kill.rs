@@ -36,7 +36,7 @@ impl<'a> TypeCheck<'a> {
                 format!("{op} through a reference whose array is not known (§5.1)"),
             );
         }
-        let expr = self.expr_str(recv);
+        let expr = self.receiver_str(recv, rv);
         self.shrink_through(at, op, &expr, &roots, at_type, ShrinkBalance::Unbalanced);
     }
 
