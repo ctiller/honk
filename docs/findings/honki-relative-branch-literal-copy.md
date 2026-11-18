@@ -17,3 +17,8 @@ function's result is built in its caller's
 (`docs/design/language/07.3-returns-and-placement.md`), so no copy is
 made. Fix: treat an `if`/`match` of literals in result position as built
 in place.
+
+The same rejection stops `tests/coverage/tcf_relative_branch_built_in_place.honk`
+(19:5, `make`'s `if`, one branch returning) and
+`tests/storage/relative_block_results.honk` (32:26, an `if` that is a
+trailing block's result).
