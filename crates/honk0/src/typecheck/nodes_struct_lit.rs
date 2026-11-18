@@ -170,7 +170,17 @@ impl<'a> TypeCheck<'a> {
                 };
                 let line = self.ast.nodes[n].line;
                 adt = self.ast.enum_of(en, inferred, varmode, line);
+                let original = self.ast.types[t].clone();
                 t = self.ast.variant_of(adt, name.clone(), line);
+                self.ast.types[t].kind = TypeKind::Variant {
+                    adt, name: name.clone(), variant: Some(vi),
+                };
+                self.ast.types[t].cq = original.cq;
+                self.ast.types[t].excl = original.excl;
+                self.ast.types[t].tracked = original.tracked;
+                self.ast.types[t].alias_use = original.alias_use;
+                self.ast.types[t].ix = original.ix;
+                self.ast.types[t].effects = original.effects;
             }
             let ei = self.get_enum_inst(adt);
             let en_id = self.ast.enuminsts[ei].en;
