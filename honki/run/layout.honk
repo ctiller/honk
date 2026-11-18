@@ -16,12 +16,51 @@ import syntax.ast;
 import .value;
 import .state;
 
+// The bytes of a fixed value of type t in its C layout (§13.2): csize's,
+// but a limited array `T[..k]` is its length field, the smallest unsigned
+// integer holding k, then k element slots (one when k is 0).
+fn lsize(g: hchk::Prog&, t: i64) -> i64 {
+    if t < 0 { return 0; }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            var n = 0;
+            for i in 0..si.n { n += hchk::pad_bytes(g, u.a, i, n, g.flds[si.first + i].ty); n += lsize(g, g.flds[si.first + i].ty); }
+            n += hchk::pad_bytes(g, u.a, si.n, n, -1);
+            return if n > 0 { n } else { 1 };
+        },
+        Array => { return (if u.b > 0 { u.b } else { 1 }) * lsize(g, u.a); },
+        Arr => {
+            if u.b == hchk::A_LIMITED && u.c >= 0 { return len_width(u.c) + (if u.c > 0 { u.c } else { 1 }) * lsize(g, u.a); }
+            return hchk::csize(g, tt);
+        },
+        Enum => {
+            var most = 0;
+            for v in 0..g.enums[u.a].n {
+                let vi = g.vars[g.enums[u.a].first + v];
+                var n = 0;
+                for j in 0..vi.fn_ { n += lsize(g, g.flds[vi.ffirst + j].ty); }
+                if n > most { most = n; }
+            }
+            return (if g.enums[u.a].n <= 256 { 1 } else { 2 }) + most;
+        },
+        _ => {},
+    }
+    return hchk::csize(g, tt);
+}
+
+// The bytes of a limited array's length field: the smallest unsigned
+// integer holding its capacity k (§13.2).
+fn len_width(k: i64) -> i64 { return if k <= 255 { 1 } else if k <= 65535 { 2 } else if k <= 4294967295 { 4 } else { 8 }; }
+
 // The byte offset (§13: packed fields with their pads, a fixed array's
 // elements in order, an enum's tag then its variant's payload) of cell c
-// within the value of fixed type t at (s, at); -1 where honki does not lay
-// it out.
-fn cbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64) -> i64 {
-    if t < 0 || c < 0 { return -1; }
+// within the value of fixed type t at cs[at..]; -1 where honki does not
+// lay it out.
+fn cbyte(g: hchk::Prog&, cs: Cell[:], at: i64, t: i64, c: i64) -> i64 {
+    if t < 0 || c < 0 || at < 0 || at >= cs.len { return -1; }
     let tt = hchk::settle(g, t);
     let u = g.types[tt];
     match u.k {
@@ -33,10 +72,10 @@ fn cbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64) -> i64 {
                 off += hchk::pad_bytes(g, u.a, i, off, f.ty);
                 let n = hchk::size(g, f.ty);
                 if c >= f.offset && c < f.offset + n {
-                    let r = cbyte(g, st, s, at + f.offset, f.ty, c - f.offset);
+                    let r = cbyte(g, cs, at + f.offset, f.ty, c - f.offset);
                     return if r < 0 { -1 } else { off + r };
                 }
-                off += hchk::csize(g, f.ty);
+                off += lsize(g, f.ty);
             }
             return -1;
         },
@@ -44,27 +83,26 @@ fn cbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64) -> i64 {
             let es = hchk::size(g, u.a);
             if es <= 0 { return -1; }
             let i = c / es;
-            let r = cbyte(g, st, s, at + i * es, u.a, c % es);
-            return if r < 0 { -1 } else { i * hchk::csize(g, u.a) + r };
+            let r = cbyte(g, cs, at + i * es, u.a, c % es);
+            return if r < 0 { -1 } else { i * lsize(g, u.a) + r };
         },
         Enum => {
             // (variable mode: its payload's layout is the active one's alone)
             if u.b == 1 { return -1; }
             let en = g.enums[u.a];
-            let tagb = if en.n <= 256 { 1 } else { 2 };
             if c == 0 { return 0; }
-            let tag = cell(st, s, at).b as! i64;
+            let tag = cs[at].b as! i64;
             if tag < 0 || tag >= en.n { return -1; }
             let vi = g.vars[en.first + tag];
-            var off = tagb;
+            var off = if en.n <= 256 { 1 } else { 2 };
             for j in 0..vi.fn_ {
                 let f = g.flds[vi.ffirst + j];
                 let n = hchk::size(g, f.ty);
                 if c >= 1 + f.offset && c < 1 + f.offset + n {
-                    let r = cbyte(g, st, s, at + 1 + f.offset, f.ty, c - 1 - f.offset);
+                    let r = cbyte(g, cs, at + 1 + f.offset, f.ty, c - 1 - f.offset);
                     return if r < 0 { -1 } else { off + r };
                 }
-                off += hchk::csize(g, f.ty);
+                off += lsize(g, f.ty);
             }
             return -1;
         },
@@ -73,9 +111,18 @@ fn cbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64) -> i64 {
         Float => { return if c == 0 { 0 } else { -1 }; },
         Ref => { return if c == 0 { 0 } else { -1 }; },
         Opt => { return if c == 0 { 0 } else { -1 }; },
+        // (a limited array's own cell: its length field's)
+        Arr => { return if c == 0 && u.b == hchk::A_LIMITED && u.c >= 0 { 0 } else { -1 }; },
         _ => { return -1; },
     }
     return -1;
+}
+
+// The cells of storage s from o on, n of them.
+fn cells_at(st: St&, s: i64, o: i64, n: i64) -> Cell[>..] {
+    var cs: Cell[>..] = [];
+    for i in 0..n { cs.push(cell(st, s, o + i)); }
+    return cs;
 }
 
 // A value of type t at slot `off` of frame or globals storage s: noted as a
@@ -106,7 +153,7 @@ fn root_byte(g: hchk::Prog&, st: St&, s: i64, o: i64) -> i64, i64 {
             let off = st.rroots[i + 1];
             let t = st.rroots[i + 2];
             if st.rroots[i] == s && valid(st, s, st.rroots[i + 3] as! u64) && o >= off && o < off + hchk::size(g, t) {
-                return cbyte(g, st, s, off, t, o - off), off;
+                return cbyte(g, cells_at(st, s, off, hchk::size(g, t)), 0, t, o - off), off;
             }
             i += 4;
         }
@@ -118,12 +165,12 @@ fn root_byte(g: hchk::Prog&, st: St&, s: i64, o: i64) -> i64, i64 {
     let hu = g.types[hchk::settle(g, ht)];
     if hu.k != hchk::TK.Arr && hu.k != hchk::TK.Slice { return -1, 0; }
     let et = hu.a;
-    if et < 0 || hchk::non_fixed(g, et) { return -1, 0; }
+    if et < 0 || var_class(g, et) { return -1, 0; }
     let es = hchk::size(g, et);
     if es <= 0 { return -1, 0; }
     let i = o / es;
-    let r = cbyte(g, st, s, i * es, et, o % es);
-    return if r < 0 { -1 } else { i * hchk::csize(g, et) + r }, 0;
+    let r = cbyte(g, cells_at(st, s, i * es, es), 0, et, o % es);
+    return if r < 0 { -1 } else { i * lsize(g, et) + r }, 0;
 }
 
 // Storing reference cell c into a slot of relative type rt at (hs, ho):
@@ -209,4 +256,187 @@ fn slot_type(g: hchk::Prog&, a: hast::Ast&, l: i64) -> i64 {
         _ => {},
     }
     return -1;
+}
+
+// The cells an image is laid out from: n elements of type et, es cells
+// each, read from storage src at cell so (src -1: a copy, not in storage),
+// their bytes from out[start] on.
+struct Img { src: i64, so: i64, et: i64, es: i64, n: i64, start: i64 }
+
+// Cell at of image im's cells: cs's, or its storage's.
+fn cget(st: St&, cs: Cell[:], im: Img, at: i64) -> Cell { return if im.src == -1 { cs[at] } else { cell(st, im.src, im.so + at) }; }
+
+// Cell ti of image im's cells: its byte offset from the image's start.
+fn img_byte(g: hchk::Prog&, st: St&, cs: Cell[:], im: Img, ti: i64) -> i64 {
+    if ti < 0 || im.es <= 0 || ti >= im.n * im.es { return -1; }
+    let i = ti / im.es;
+    let r = if im.src == -1 { cbyte(g, cs, i * im.es, im.et, ti % im.es) } else { cbyte(g, cells_at(st, im.src, im.so + i * im.es, im.es), 0, im.et, ti % im.es) };
+    return if r < 0 { -1 } else { i * lsize(g, im.et) + r };
+}
+
+// The C image (§13.2) of the value of type t in cells cs[at..] appended to
+// out: packed little-endian scalars, fields with their padding, an enum's
+// tag then its largest payload's room, a relative reference's encoded
+// offset (§3.9), a limited array's length then its slots, those past its
+// length written as no value (their places in out added to un, a start
+// and a length each). Whether honki lays one out for t.
+fn cimage(g: hchk::Prog&, st: St&, t: i64, cs: Cell[:], at: i64, out: u8[>..]&, un: i64[>..]&, im: Img) -> bool {
+    let u = g.types[hchk::settle(g, t)];
+    if at < 0 || (im.src == -1 && at + hchk::size(g, t) > cs.len) { return false; }
+    match u.k {
+        Bool => { out.push(cget(st, cs, im, at).b as! u8); return true; },
+        Int => {
+            // (a varint: canonical ULEB128 of its zigzag form, §3.6, §13.2)
+            if hchk::is_varint(g, hchk::settle(g, t)) { let v = cget(st, cs, im, at).b; uleb(out, (v << 1) ^ ((v as! i64 >> 63) as! u64)); return true; }
+            for k in 0..hchk::csize(g, t) { out.push(((cget(st, cs, im, at).b >> (8 * k)) & 255) as! u8); }
+            return true;
+        },
+        Float => { for k in 0..hchk::csize(g, t) { out.push(((cget(st, cs, im, at).b >> (8 * k)) & 255) as! u8); } return true; },
+        Struct => {
+            let si = g.structs[u.a];
+            let from = out.len;
+            // (in a variable-class layout a bare pad inserts nothing, §3.2)
+            let var_ = var_class(g, hchk::settle(g, t));
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                let pb = if var_ { pads_before(g, si.pfirst, si.pn, i) } else { hchk::pad_bytes(g, u.a, i, out.len - from, f.ty) };
+                for k in 0..pb { out.push(0); }
+                if !cimage(g, st, f.ty, cs, at + f.offset, out, un, im) { return false; }
+            }
+            let pe = if var_ { pads_before(g, si.pfirst, si.pn, si.n) } else { hchk::pad_bytes(g, u.a, si.n, out.len - from, -1) };
+            for k in 0..pe { out.push(0); }
+            if out.len == from { out.push(0); }
+            return true;
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b { if !cimage(g, st, u.a, cs, at + i * es, out, un, im) { return false; } }
+            if u.b == 0 { for k in 0..lsize(g, u.a) { out.push(0); } }
+            return true;
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            let tag = cget(st, cs, im, at).b;
+            if tag >= en.n as! u64 { return false; }
+            out.push((tag & 255) as! u8);
+            if en.n > 256 { out.push(((tag >> 8) & 255) as! u8); }
+            let from = out.len;
+            let vi = g.vars[en.first + (tag as! i64)];
+            if u.b == 1 {
+                // Variable mode: the tag, then the active payload alone, its
+                // `pad n`s inserted and its bare pads not (§13.2, §3.2).
+                for j in 0..vi.fn_ {
+                    let f = g.flds[vi.ffirst + j];
+                    for k in 0..pads_before(g, vi.pfirst, vi.pn, j) { out.push(0); }
+                    if !cimage(g, st, f.ty, cs, at + 1 + f.offset, out, un, im) { return false; }
+                }
+                for k in 0..pads_before(g, vi.pfirst, vi.pn, vi.fn_) { out.push(0); }
+                return true;
+            }
+            for j in 0..vi.fn_ { let f = g.flds[vi.ffirst + j]; if !cimage(g, st, f.ty, cs, at + 1 + f.offset, out, un, im) { return false; } }
+            let room = lsize(g, t) - (if en.n > 256 { 2 } else { 1 });
+            while out.len - from < room { out.push(0); }
+            return true;
+        },
+        Ref => { return rel_image(g, st, u, cs, at, out, im); },
+        Opt => { return rel_image(g, st, u, cs, at, out, im); },
+        Arr => {
+            // `T[..k]`: its length, then its elements, then slots no value has
+            // written (§13.2, §5.3); `T[]`: its length at its length type
+            // (u32 by default, varint as ULEB128, §3.3), then its elements.
+            let lim = u.b == hchk::A_LIMITED && u.c >= 0;
+            if !lim && u.b != hchk::A_VAR { return false; }
+            let h = cget(st, cs, im, at);
+            if h.t < 0 || !valid(st, h.s, h.b) { return false; }
+            let n = h.n as i64;
+            if u.b == hchk::A_VAR && var_len_width(u.c) == 0 { uleb(out, n as! u64); }
+            else { for k in 0..(if lim { len_width(u.c) } else { var_len_width(u.c) }) { out.push((((n as! u64) >> (8 * k)) & 255) as! u8); } }
+            let es = hchk::size(g, u.a);
+            let im2 = Img { src: h.s, so: h.o, et: u.a, es: es, n: n, start: out.len };
+            for i in 0..n { if !cimage(g, st, u.a, cs, i * es, out, un, im2) { return false; } }
+            if !lim { return true; }
+            let rest = ((if u.c > 0 { u.c } else { 1 }) - n) * lsize(g, u.a);
+            if rest > 0 { un.push(out.len); un.push(rest); }
+            for k in 0..rest { out.push(0); }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// A relative reference's image (§13.2, §3.9): 0 for null, a self-relative
+// one's target less its field, both in the image. Not laid out: a plain or
+// non-null pool-relative reference, a varint offset, a link to what the
+// image does not hold.
+fn rel_image(g: hchk::Prog&, st: St&, u: hchk::Ty, cs: Cell[:], at: i64, out: u8[>..]&, im: Img) -> bool {
+    if u.c == 0 || u.c == 2 { return false; }
+    let c = cget(st, cs, im, at);
+    var off: i64 = 0;
+    if c.s == -1 && c.n != REL {
+        if c.b != 0 || u.k != hchk::TK.Opt { return false; }
+    } else if u.d != 0 {
+        // (measured from its pool, not the image: whether an image may
+        // hold one, which from_bytes may not take, §12, is not settled)
+        return false;
+    } else {
+        if var_class(g, im.et) { return false; }   // (its elements' bytes are not where lsize puts them)
+        var ti = -1;
+        if c.s == -1 { ti = at + c.o as i64; }
+        else if im.src != -1 && c.s == im.src && c.o >= im.so { ti = c.o as i64 - im.so; }
+        let tb = img_byte(g, st, cs, im, ti);
+        if tb < 0 { return false; }
+        off = im.start + tb - out.len;
+    }
+    for k in 0..hchk::width_ik(u.c) / 8 { out.push((((off as! u64) >> (8 * k)) & 255) as! u8); }
+    return true;
+}
+
+// v as canonical ULEB128 (§3.6).
+fn uleb(out: u8[>..]&, v0: u64) {
+    var v = v0;
+    while v >= 128 { out.push(((v & 127) | 128) as! u8); v = v >> 7; }
+    out.push(v as! u8);
+}
+
+// The bytes of a variable array's length field, by the bound its length
+// type gives (decls.honk): 0 for varint, a ULEB128 of its own.
+fn var_len_width(c: i64) -> i64 {
+    if c == 255 { return 1; }
+    if c == 65535 { return 2; }
+    if c == 4294967295 { return 4; }
+    if c == 9223372036854775807 { return 8; }
+    return 0;
+}
+
+// The bytes a struct's or variant's `pad n` entries add before its field k
+// (pads at pfirst, pn of them, in Prog.spads): a bare pad adds none, as in
+// a variable-class layout (§3.2).
+fn pads_before(g: hchk::Prog&, pfirst: i64, pn: i64, k: i64) -> i64 {
+    var n = 0;
+    for i in 0..pn { if g.spads[pfirst + 2 * i] == k && g.spads[pfirst + 2 * i + 1] > 0 { n += g.spads[pfirst + 2 * i + 1]; } }
+    return n;
+}
+
+// Whether type t's layout is variable-class (§3.4, §13.2): it holds a
+// varint, a variable or bounded array, or a variable-mode ADT, so its bytes
+// vary with its value.
+fn var_class(g: hchk::Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    match u.k {
+        Int => { return hchk::is_varint(g, tt); },
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { if var_class(g, g.flds[si.first + i].ty) { return true; } } return false; },
+        Array => { return var_class(g, u.a); },
+        Enum => {
+            if u.b == 1 { return true; }
+            let en = g.enums[u.a];
+            for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if var_class(g, g.flds[vi.ffirst + j].ty) { return true; } } }
+            return false;
+        },
+        Arr => { return !(u.b == hchk::A_LIMITED && u.c >= 0); },
+        _ => {},
+    }
+    return false;
 }

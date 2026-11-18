@@ -1,0 +1,222 @@
+// from_bytes's decoding (language §12): a C image (§13.2) read back into
+// cells, as cimage (layout.honk) lays it out, each step validated: a bool
+// 0 or 1, a tag in range, a canonical ULEB128 varint, a length its type and
+// the payload hold, a self-relative link to an element's start within the
+// payload. Elements that are variable-size follow one another.
+namespace hrun;
+import check.types;
+import check.array;
+import check.fields;
+import .value;
+import .state;
+import .array;
+import .layout;
+
+// Where the decoding's elements are: their image from bs[k] on, w bytes
+// (fixed-size ones) and es cells each, of type et. Its cells are st.dlen
+// cells of array storage st.dsto, a storage of the run's own (one of the
+// interpreter's arrays, grown as the run's are, would share their growth).
+struct Dcs { k: i64, w: i64, es: i64, et: i64 }
+// A decoded self-relative link's storage, until the elements have theirs: o
+// is its target's cell among them.
+let DEC_LINK: i32 = -5;
+
+// Whether honki decodes an image of variable-size type t: what cimage lays
+// out, without references or index types.
+fn var_image(g: hchk::Prog&, t: i64, depth: i64) -> bool {
+    if depth > 8 || t < 0 { return false; }
+    let u = g.types[hchk::settle(g, t)];
+    match u.k {
+        Bool => { return true; },
+        Int => { return u.b == 0; },
+        Float => { return true; },
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { if !var_image(g, g.flds[si.first + i].ty, depth + 1) { return false; } } return true; },
+        Array => { return var_image(g, u.a, depth + 1); },
+        Enum => {
+            let en = g.enums[u.a];
+            for v in 0..en.n { let vi = g.vars[en.first + v]; for j in 0..vi.fn_ { if !var_image(g, g.flds[vi.ffirst + j].ty, depth + 1) { return false; } } }
+            return true;
+        },
+        Arr => { return (u.b == hchk::A_VAR || (u.b == hchk::A_LIMITED && u.c >= 0)) && var_image(g, u.a, depth + 1); },
+        _ => {},
+    }
+    return false;
+}
+
+// A ULEB128 at bs[at..]: its value and the position after it, or -1 where
+// it is not canonical (§3.6: no redundant zero byte, at most 64 bits).
+fn read_uleb(bs: const u8[:], at: i64) -> u64, i64 {
+    var v: u64 = 0;
+    var k = at;
+    var sh = 0;
+    while k < bs.len && k - at < 10 {
+        let b = bs[k];
+        if sh == 63 && b > 1 { return 0, -1; }
+        v = v | (((b & 127) as u64) << (sh as! u64));
+        k++;
+        if b < 128 { return v, if k - at > 1 && b == 0 { -1 } else { k }; }
+        sh += 7;
+    }
+    return 0, -1;
+}
+
+// Decodes a value of type t from bs[at..] onto the decoding's cells: the position after
+// it, or -1 where the image is not a valid one.
+fn vdecode(g: hchk::Prog&, st: St&, t: i64, bs: const u8[:], at: i64, dc: Dcs) -> i64 {
+    let st0 = hchk::settle(g, t);
+    let u = g.types[st0];
+    if at < 0 || at > bs.len { return -1; }
+    match u.k {
+        Bool => { if at + 1 > bs.len || bs[at] > 1 { return -1; } dpush(st, scalar(st0, bs[at] as u64)); return at + 1; },
+        Int => {
+            if hchk::is_varint(g, st0) {
+                // (zigzag, §3.6)
+                let z, next = read_uleb(bs, at);
+                if next < 0 { return -1; }
+                dpush(st, scalar(st0, if (z & 1) == 1 { ~(z >> 1) } else { z >> 1 }));
+                return next;
+            }
+            let w = hchk::csize(g, t);
+            if at + w > bs.len { return -1; }
+            var b: u64 = 0;
+            for k in 0..w { b = b | ((bs[at + k] as u64) << (8 * k)); }
+            dpush(st, scalar(st0, hval::norm(code(g, st0), b)));
+            return at + w;
+        },
+        Float => {
+            let w = hchk::csize(g, t);
+            if at + w > bs.len { return -1; }
+            var b: u64 = 0;
+            for k in 0..w { b = b | ((bs[at + k] as u64) << (8 * k)); }
+            dpush(st, scalar(st0, b));
+            return at + w;
+        },
+        Struct => {
+            let si = g.structs[u.a];
+            let var_ = var_class(g, st0);
+            var pos = at;
+            let base = st.dlen;
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                pos += if var_ { pads_before(g, si.pfirst, si.pn, i) } else { hchk::pad_bytes(g, u.a, i, pos - at, f.ty) };
+                while st.dlen < base + f.offset { dpush(st, scalar(st0, 0)); }   // (cells no field of it holds)
+                pos = vdecode(g, st, f.ty, bs, pos, dc);
+                if pos < 0 { return -1; }
+            }
+            pos += if var_ { pads_before(g, si.pfirst, si.pn, si.n) } else { hchk::pad_bytes(g, u.a, si.n, pos - at, -1) };
+            if pos == at { pos++; }   // (an empty struct's byte)
+            while st.dlen < base + hchk::size(g, st0) { dpush(st, scalar(st0, 0)); }   // (cells no field of it holds)
+            return if pos > bs.len { -1 } else { pos };
+        },
+        Array => {
+            var pos = at;
+            for i in 0..u.b { pos = vdecode(g, st, u.a, bs, pos, dc); if pos < 0 { return -1; } }
+            if u.b == 0 { pos += lsize(g, u.a); }
+            return if pos > bs.len { -1 } else { pos };
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            let tw = if en.n > 256 { 2 } else { 1 };
+            if at + tw > bs.len { return -1; }
+            var tag = bs[at] as i64;
+            if tw == 2 { tag = tag | ((bs[at + 1] as i64) << 8); }
+            if tag >= en.n { return -1; }
+            let base = st.dlen;
+            dpush(st, scalar(st0, tag as u64));
+            let vi = g.vars[en.first + tag];
+            var pos = at + tw;
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                if u.b == 1 { pos += pads_before(g, vi.pfirst, vi.pn, j); }
+                while st.dlen < base + 1 + f.offset { dpush(st, scalar(st0, 0)); }   // (cells no field of it holds)
+                pos = vdecode(g, st, f.ty, bs, pos, dc);
+                if pos < 0 { return -1; }
+            }
+            if u.b == 1 { pos += pads_before(g, vi.pfirst, vi.pn, vi.fn_); }
+            else { pos = at + lsize(g, st0); }   // (fixed mode: the largest payload's room)
+            while st.dlen < base + hchk::size(g, st0) { dpush(st, scalar(st0, 0)); }   // (cells no field of it holds)
+            return if pos > bs.len { -1 } else { pos };
+        },
+        Arr => { return dec_array(g, st, st0, u, bs, at, dc); },
+        Ref => { return dec_link(g, st, st0, u, bs, at, dc); },
+        Opt => { return dec_link(g, st, st0, u, bs, at, dc); },
+        _ => {},
+    }
+    return -1;
+}
+
+// A variable or limited array's image at bs[at..] (§13.2): its length, in
+// range of its type and the payload, then its elements, then a limited
+// one's unwritten slots; decoded into storage of its own.
+fn dec_array(g: hchk::Prog&, st: St&, t: i64, u: hchk::Ty, bs: const u8[:], at: i64, dc: Dcs) -> i64 {
+    let lim = u.b == hchk::A_LIMITED && u.c >= 0;
+    if !lim && u.b != hchk::A_VAR { return -1; }
+    var n: u64 = 0;
+    var pos = at;
+    let lw = if lim { len_width(u.c) } else { var_len_width(u.c) };
+    if lw == 0 {
+        let v, next = read_uleb(bs, at);
+        if next < 0 { return -1; }
+        n = v;
+        pos = next;
+    } else {
+        if at + lw > bs.len { return -1; }
+        for k in 0..lw { n = n | ((bs[at + k] as u64) << (8 * k)); }
+        pos = at + lw;
+    }
+    // (each element takes a byte at least: no more of them than bytes left)
+    if n > u.c as! u64 || n > (bs.len - pos) as! u64 { return -1; }
+    let cnt = n as! i64;
+    let es = hchk::size(g, u.a);
+    let mark = st.dlen;
+    for i in 0..cnt { pos = vdecode(g, st, u.a, bs, pos, dc); if pos < 0 { return -1; } }
+    if lim { pos += ((if u.c > 0 { u.c } else { 1 }) - cnt) * lsize(g, u.a); if pos > bs.len { return -1; } }
+    let room = if lim { u.c } else { cnt };
+    let s = aalloc(st, if room * es > 0 { room * es } else { 1 });
+    for i in 0..cnt * es { put(st, s, i, cell(st, st.dsto, mark + i)); }
+    st.dlen = mark;
+    let h = handle(t, st, s, cnt);
+    dpush(st, h);
+    return pos;
+}
+
+// A self-relative reference's image at bs[at..] (§13.2): a signed offset
+// from its field to an element's start within the payload (§12), 0 null
+// where it is optional.
+fn dec_link(g: hchk::Prog&, st: St&, t: i64, u: hchk::Ty, bs: const u8[:], at: i64, dc: Dcs) -> i64 {
+    if u.c == 0 || u.c == 2 || u.d != 0 || var_class(g, dc.et) { return -1; }
+    let w = hchk::width_ik(u.c) / 8;
+    if at + w > bs.len { return -1; }
+    var b: u64 = 0;
+    for k in 0..w { b = b | ((bs[at + k] as u64) << (8 * k)); }
+    var off = b as! i64;
+    let sh = (8 * w - 1) as! u64;
+    if w < 8 && (b >> sh) != 0 { off = off - (1 << (8 * w)); }
+    if off == 0 && u.k == hchk::TK.Opt { dpush(st, null_cell(t)); return at + w; }
+    let pay = bs.len - dc.k;
+    let field = at - dc.k;
+    // (bounded first: an offset as large as i64's cannot be added)
+    if off < 0 - pay || off > pay { return -1; }
+    let target = field + off;
+    if target < 0 || target >= pay || dc.w <= 0 || target % dc.w != 0 { return -1; }
+    if hchk::settle(g, u.a) != hchk::settle(g, dc.et) { return -1; }   // (an element is what it may name)
+    dpush(st, Cell { t: t as i32, s: DEC_LINK, o: ((target / dc.w) * dc.es) as i32, n: 0, b: 0 });
+    return at + w;
+}
+
+// Appends cell c to the decoding's cells.
+fn dpush(st: St&, c: Cell) {
+    agrow(st, st.dsto, st.dlen + 1);
+    put(st, st.dsto, st.dlen, c);
+    st.dlen++;
+}
+
+// Each array the cells of array storage s name (decoded inside an
+// element) lives as long as array `outer` does.
+fn adopt_all(st: St&, outer: i64, s: i64, n: i64, depth: i64) {
+    if depth > 16 { return; }
+    for i in 0..n {
+        let c = cell(st, s, i);
+        if c.s <= -2 && c.t >= 0 && valid(st, c.s, c.b) && c.s != outer { adopt(st, outer, c); adopt_all(st, outer, c.s, acap(st, c.s), depth + 1); }
+    }
+}
