@@ -21,8 +21,9 @@ app(xs, xs) { a, b => a.push(Node { id: 2, next: b[0] }); };
 
 A link rebound through a variant reference is judged the same way: with
 `enum S { Nil, Cons { v: u8, next: S..&<u16>? } }`, `fn link(c: S.Cons&,
-t: S..&) { c.next .= t; }` gets `this reference is rooted at t`, where
-`honk0` and `honkc` accept it.
+t: S..&) { c.next .= t; }` called with a `t` from `c`'s own array gets
+`this reference is rooted at t` in `honki`, where `honk0` and `honkc` run
+it (they reject the declaration alone, as `honki` does).
 
 Fix: judge a direct store's link against its location per call, as a
 result's is.
