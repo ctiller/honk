@@ -20,35 +20,40 @@ import .funval;
 import .dispatch;
 import .dwalk;
 
-// A state: the locals (slots) that may be unassigned, those that may be
-// assigned; dead where no path reaches.
-struct DS { un: u64 = 0, as_: u64 = 0, dead: bool = false }
-
+// A state: the locals (slots, 64 to a word) that may be unassigned,
+// those that may be assigned; dead where no path reaches. It is a record
+// in Dw.pool (ds_new): its width n in words, whether dead, n words of the
+// first, n of the second; a slot past its width is in neither.
 let DW_ANY: u64 = 9223372036854775808;   // bit 63 of reach: any function
 
 // A frame: its function, static link (-1 none, -2 a frame not walked),
 // homes (Dw.hs[hs..+2 hn]: slot, frame), entry and exits, whether a
-// recursive call widened the entry or stood on the exits, and the levels
-// and loops below it.
-struct Fr { f: i64, link: i64, hs: i64, hn: i64, e: DS, x: DS, r: bool = false, u: bool = false, lv: i64, lp: i64 }
+// recursive call widened the entry or stood on the exits, the levels and
+// loops below it, its serial, and whether its walk reached a frame below
+// (an exit to it, a recursive call into it: its result is no function of
+// its entry alone).
+struct Fr { f: i64, link: i64, hs: i64, hn: i64, e: i64, x: i64, r: bool = false, u: bool = false, lv: i64, lp: i64, sr: i64, imp: bool = false }
 // A block level: its frame, first deferred statement, the state a guard
 // skips to its end.
-struct Lv { f: i64, df: i64, sk: DS }
+struct Lv { f: i64, df: i64, sk: i64 }
 // A loop or `block`: its break and continue states, whether it has
 // continue, its level.
-struct Lp { b: DS, c: DS, k: bool, lv: i64 }
-// A region whose handler may unwind: the state at its end, its level.
-struct Uw { s: DS, lv: i64 }
+struct Lp { b: i64, c: i64, k: bool, lv: i64 }
+// A region whose handler may unwind: the state at its end, its level and
+// frame.
+struct Uw { s: i64, lv: i64, f: i64 }
 
 root struct Dw {
-    cur: DS = DS {},
+    pool: u64[>..<] = [],
+    cur: i64 = -1,
     trk: i64[>..] = [],          // per token: 1 a var, 2 a let declared without a value
     seen: bool[>..] = [],        // per token: whether a walk declared it
-    sd: i64[>..] = [],           // per slot: its frame's depth,
+    sd: i64[>..] = [],           // per slot: its frame's depth (-1 free),
     stok: i64[>..] = [],         // and its local's name token
     fs: Fr[>..<] = [],
     hs: i64[>..<] = [],
     cf: i64 = -1,
+    ser: i64 = 0,
     lvs: Lv[>..<] = [],
     dfs: i64[>..<] = [],
     indefer: i64 = 0,
@@ -56,31 +61,135 @@ root struct Dw {
     uws: Uw[>..<] = [],
     // `return ... from` targets (tg) a function's code may reach, by bit
     tg: i64[>..] = [], reach: u64[>..] = [], mreach: u64 = 0,
-    steps: i64 = 0,
+    // calls walked: callee, link's serial, homes (ch[chs..+2 chn]: slot,
+    // serial), the slots of the frames it reaches (mm: as un), its entry
+    // and the state after on those slots
+    mf: i64[>..<] = [], ml: i64[>..<] = [], mhs: i64[>..<] = [], mhn: i64[>..<] = [], ch: i64[>..<] = [],
+    mm: i64[>..<] = [], me: i64[>..<] = [], mr: i64[>..<] = [],
 }
 
-fn ds_dead() -> DS { return DS { un: 0, as_: 0, dead: true }; }
-
-fn ds_join(x: DS, y: DS) -> DS {
-    if x.dead { return y; }
-    if y.dead { return x; }
-    return DS { un: x.un | y.un, as_: x.as_ | y.as_, dead: false };
+// A new state of n words: dead, or no slot in either.
+fn ds_new(w: Dw&, n: i64, dead: bool) -> i64 {
+    let h = w.pool.len;
+    w.pool.push(n as u64);
+    w.pool.push(if dead { 1 } else { 0 });
+    for i in 0..2 * n { w.pool.push(0); }
+    return h;
 }
 
-fn ds_le(x: DS, y: DS) -> bool {
-    if x.dead { return true; }
-    if y.dead { return false; }
-    return (x.un & ~y.un) == 0 && (x.as_ & ~y.as_) == 0;
+fn ds_dead(w: Dw&) -> i64 { return ds_new(w, 0, true); }
+fn isdead(w: Dw&, h: i64) -> bool { return w.pool[h + 1] != 0; }
+fn ds_n(w: Dw&, h: i64) -> i64 { return w.pool[h] as i64; }
+// Word i of the may-be-unassigned (as: may-be-assigned) slots.
+fn ds_w(w: Dw&, h: i64, i: i64, as_: bool) -> u64 {
+    let n = ds_n(w, h);
+    if i >= n { return 0; }
+    return w.pool[h + 2 + i + (if as_ { n } else { 0 })];
+}
+fn ds_put(w: Dw&, h: i64, i: i64, as_: bool, v: u64) { let n = ds_n(w, h); w.pool[h + 2 + i + (if as_ { n } else { 0 })] = v; }
+
+fn wider(x: i64, y: i64) -> i64 { return if x > y { x } else { y }; }
+
+fn ds_join(w: Dw&, x: i64, y: i64) -> i64 {
+    if isdead(w, x) { return y; }
+    if isdead(w, y) { return x; }
+    let n = wider(ds_n(w, x), ds_n(w, y));
+    let r = ds_new(w, n, false);
+    for i in 0..n {
+        let u = ds_w(w, x, i, false) | ds_w(w, y, i, false);
+        let v = ds_w(w, x, i, true) | ds_w(w, y, i, true);
+        ds_put(w, r, i, false, u); ds_put(w, r, i, true, v);
+    }
+    return r;
 }
 
-fn ds_eq(x: DS, y: DS) -> bool { return ds_le(x, y) && ds_le(y, x); }
+fn ds_le(w: Dw&, x: i64, y: i64) -> bool {
+    if isdead(w, x) { return true; }
+    if isdead(w, y) { return false; }
+    for i in 0..ds_n(w, x) {
+        if (ds_w(w, x, i, false) & ~ds_w(w, y, i, false)) != 0 || (ds_w(w, x, i, true) & ~ds_w(w, y, i, true)) != 0 { return false; }
+    }
+    return true;
+}
 
-fn ds_keep(x: DS, m: u64) -> DS { return DS { un: x.un & m, as_: x.as_ & m, dead: x.dead }; }
+fn ds_eq(w: Dw&, x: i64, y: i64) -> bool { return ds_le(w, x, y) && ds_le(w, y, x); }
 
-// The slots of frames below depth d.
-fn below(w: Dw&, d: i64) -> u64 {
-    var m: u64 = 0;
-    for i in 0..w.sd.len { if w.sd[i] < d { m = m | ((1 as u64) << i); } }
+fn bit_of(s: i64) -> u64 { return (1 as u64) << (s % 64); }
+
+fn has_slot(w: Dw&, h: i64, s: i64, as_: bool) -> bool { return (ds_w(w, h, s / 64, as_) & bit_of(s)) != 0; }
+
+// h with slot s set as given: a new state (others may hold h).
+fn ds_with(w: Dw&, h: i64, s: i64, un: bool, as_: bool) -> i64 {
+    let n = wider(ds_n(w, h), s / 64 + 1);
+    let r = ds_new(w, n, isdead(w, h));
+    for i in 0..n {
+        let u = ds_w(w, h, i, false);
+        let v = ds_w(w, h, i, true);
+        ds_put(w, r, i, false, u); ds_put(w, r, i, true, v);
+    }
+    let b = bit_of(s);
+    let u = ds_w(w, r, s / 64, false);
+    let v = ds_w(w, r, s / 64, true);
+    ds_put(w, r, s / 64, false, if un { u | b } else { u & ~b });
+    ds_put(w, r, s / 64, true, if as_ { v | b } else { v & ~b });
+    return r;
+}
+
+// x with the bits of the slots of frames below depth d alone (keep) or
+// of the others alone.
+fn keep_below(w: Dw&, x: i64, d: i64) -> i64 { return keep_part(w, x, d, true); }
+fn keep_part(w: Dw&, x: i64, d: i64, low: bool) -> i64 {
+    let n = ds_n(w, x);
+    let r = ds_new(w, n, isdead(w, x));
+    for i in 0..n {
+        var m: u64 = 0;
+        for j in 0..64 {
+            let s = 64 * i + j;
+            if s < w.sd.len && (w.sd[s] >= 0 && w.sd[s] < d) == low { m = m | bit_of(s); }
+        }
+        let u = ds_w(w, x, i, false) & m;
+        let v = ds_w(w, x, i, true) & m;
+        ds_put(w, r, i, false, u); ds_put(w, r, i, true, v);
+    }
+    return r;
+}
+
+// x on the slots of mask m (its first words) alone (inside) or off them.
+fn ds_mask(w: Dw&, x: i64, m: i64, inside: bool) -> i64 {
+    let n = ds_n(w, x);
+    let r = ds_new(w, n, isdead(w, x));
+    for i in 0..n {
+        let k = if inside { ds_w(w, m, i, false) } else { ~ds_w(w, m, i, false) };
+        let u = ds_w(w, x, i, false) & k;
+        let v = ds_w(w, x, i, true) & k;
+        ds_put(w, r, i, false, u); ds_put(w, r, i, true, v);
+    }
+    return r;
+}
+
+// The slots of x and y together, dead where dd is.
+fn ds_or(w: Dw&, x: i64, y: i64, dd: bool) -> i64 {
+    let n = wider(ds_n(w, x), ds_n(w, y));
+    let r = ds_new(w, n, dd);
+    for i in 0..n {
+        let u = ds_w(w, x, i, false) | ds_w(w, y, i, false);
+        let v = ds_w(w, x, i, true) | ds_w(w, y, i, true);
+        ds_put(w, r, i, false, u); ds_put(w, r, i, true, v);
+    }
+    return r;
+}
+
+// The slots of the frames a callee linked to link, given the homes from
+// hstart, reaches: their static links' frames (§7.5, §7.6).
+fn reached(w: Dw&, link: i64, hstart: i64) -> i64 {
+    var on: bool[>..] = [];
+    for k in 0..w.fs.len { on.push(false); }
+    var c = link;
+    while c >= 0 { on[c] = true; c = w.fs[c].link; }
+    var i = hstart + 1;
+    while i < w.hs.len { c = w.hs[i]; while c >= 0 { on[c] = true; c = w.fs[c].link; } i += 2; }
+    let m = ds_new(w, (w.sd.len + 63) / 64, false);
+    for s in 0..w.sd.len { if w.sd[s] >= 0 && w.sd[s] < on.len && on[w.sd[s]] { let u = ds_w(w, m, s / 64, false) | bit_of(s); ds_put(w, m, s / 64, false, u); } }
     return m;
 }
 
@@ -125,10 +234,10 @@ fn local_slot(w: Dw&, g: Prog&, a: hast::Ast&, e: i64, bound: bool) -> i64 {
 
 // A use of identifier e: its local must be assigned (§4.4).
 fn d_use(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
-    if w.cur.dead || failed(g) { return; }
+    if isdead(w, w.cur) || failed(g) { return; }
     let s = local_slot(w, g, a, e, false);
     if s < 0 || failed(g) { return; }
-    if ((w.cur.un >> s) & 1) != 0 {
+    if has_slot(w, w.cur, s, false) {
         var m: u8[>..] = [];
         format(m, f"variable {name_text(a, src, w.stok[s])} may be used before it is assigned");
         error(g, a.nodes[e].pos, m);
@@ -138,48 +247,49 @@ fn d_use(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
 // Identifier l assigned whole at assignment e, or (rebind) an optional
 // bound by `.=`: once for a let (§3.8, §4.4).
 fn d_set(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, rebind: bool) {
-    if w.cur.dead || failed(g) { return; }
+    if isdead(w, w.cur) || failed(g) { return; }
     let s = local_slot(w, g, a, l, rebind);
     if s < 0 || failed(g) { return; }
-    let bit = (1 as u64) << s;
-    if w.trk[w.stok[s]] == 2 && (w.cur.as_ & bit) != 0 {
+    if w.trk[w.stok[s]] == 2 && has_slot(w, w.cur, s, true) {
         var m: u8[>..] = [];
         if rebind { format(m, f"cannot rebind let {name_text(a, src, w.stok[s])}, which may be bound already"); }
         else { format(m, f"cannot assign to let {name_text(a, src, w.stok[s])}, which may be assigned already"); }
         error(g, a.nodes[e].pos, m);
         return;
     }
-    w.cur.un = w.cur.un & ~bit;
-    w.cur.as_ = w.cur.as_ | bit;
+    w.cur = ds_with(w, w.cur, s, false, true);
 }
 
 // Declaration e of local tok, without a value: unassigned.
 fn d_declare(w: Dw&, g: Prog&, a: hast::Ast&, e: i64, tok: i64) {
-    if w.cur.dead || failed(g) { return; }
+    if isdead(w, w.cur) || failed(g) { return; }
     var s = slot_of(w, w.cf, tok);
+    if s < 0 { s = slot_of(w, -1, -1); }   // (a slot a frame walked before left)
     if s < 0 {
-        if w.sd.len >= 63 { unsupported(g, a.nodes[e].pos, "more locals declared without a value than honki follows"); return; }
-        w.sd.push(w.cf); w.stok.push(tok);
+        w.sd.push(-1); w.stok.push(-1);
         s = w.sd.len - 1;
     }
+    w.sd[s] = w.cf; w.stok[s] = tok;
     w.seen[tok] = true;
-    let bit = (1 as u64) << s;
-    w.cur.un = w.cur.un | bit;
-    w.cur.as_ = w.cur.as_ & ~bit;
+    w.cur = ds_with(w, w.cur, s, true, false);
 }
 
 // --- frames -------------------------------------------------------------------
 
 // Walks function f's body as a frame (link, homes from hstart): the
-// state after, its own locals' slots cleared.
-fn walk_frame(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, link: i64, hstart: i64, body: i64) {
-    if w.fs.len >= 256 { unsupported(g, a.nodes[body].pos, "calls nested deeper than honki follows"); return; }
+// state after, its own locals' slots freed. A call's walk whose result
+// stands on its entry alone is kept for the calls that find the same
+// callee, link, homes and entry (memo).
+fn walk_frame(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, link: i64, hstart: i64, body: i64, memo: bool) {
     let d = w.fs.len;
     let mark = w.fs.len;
-    w.fs.push(Fr { f: f, link: link, hs: hstart, hn: (w.hs.len - hstart) / 2, e: w.cur, x: ds_dead(), lv: w.lvs.len, lp: w.lps.len });
+    let m = if memo { reached(w, link, hstart) } else { ds_new(w, 0, false) };
+    let e0 = ds_mask(w, w.cur, m, true);
+    w.ser++;
+    w.fs.push(Fr { f: f, link: link, hs: hstart, hn: (w.hs.len - hstart) / 2, e: w.cur, x: ds_dead(w), lv: w.lvs.len, lp: w.lps.len, sr: w.ser });
     let cf = w.cf;
     let gc = g.cur;
-    var rounds = 0;
+    // (each round widens its entry or its exits: a finite lattice)
     while !failed(g) {
         w.fs[d].r = false;
         w.fs[d].u = false;
@@ -188,27 +298,59 @@ fn walk_frame(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, link: i
         w.cf = d;
         if f >= 0 { g.cur = f; }
         dwalk(w, g, a, src, body);
-        w.fs[d].x = ds_join(w.fs[d].x, w.cur);
+        w.fs[d].x = ds_join(w, w.fs[d].x, w.cur);
         w.cf = cf;
         g.cur = gc;
-        if !w.fs[d].r && !(w.fs[d].u && !ds_eq(x0, w.fs[d].x)) { break; }
-        rounds++;
-        if rounds > 200 { unsupported(g, a.nodes[body].pos, "a recursion honki does not follow to its end"); break; }
+        if !w.fs[d].r && !(w.fs[d].u && !ds_eq(w, x0, w.fs[d].x)) { break; }
     }
-    w.cur = ds_keep(w.fs[d].x, below(w, d));
+    w.cur = keep_below(w, w.fs[d].x, d);
+    if memo && !w.fs[d].imp && !failed(g) {
+        w.mf.push(f); w.ml.push(serial(w, link)); w.mhs.push(w.ch.len); w.mhn.push(w.fs[d].hn);
+        for i in 0..w.fs[d].hn { w.ch.push(w.hs[hstart + 2 * i]); w.ch.push(serial(w, w.hs[hstart + 2 * i + 1])); }
+        w.mm.push(m); w.me.push(e0); w.mr.push(ds_mask(w, w.cur, m, true));
+    }
+    for i in 0..w.sd.len { if w.sd[i] >= d { w.sd[i] = -1; w.stok[i] = -1; } }
     w.fs.resize(mark);
 }
+
+fn serial(w: Dw&, k: i64) -> i64 { return if k >= 0 { w.fs[k].sr } else { k }; }
+
+// The state after a call of f (link, homes from hstart) from the current
+// state, found by an earlier walk of it from the same state of the slots
+// it reaches, the others as they are (its walk could name no other: one
+// declared since is out of its scope, §7.5): whether there was one.
+fn memo_find(w: Dw&, f: i64, link: i64, hstart: i64) -> bool {
+    let n = (w.hs.len - hstart) / 2;
+    let ls = serial(w, link);
+    for c in 0..w.mf.len {
+        if w.mf[c] != f || w.ml[c] != ls || w.mhn[c] != n || !ds_eq(w, w.me[c], ds_mask(w, w.cur, w.mm[c], true)) { continue; }
+        var same = true;
+        for i in 0..n { if w.ch[w.mhs[c] + 2 * i] != w.hs[hstart + 2 * i] || w.ch[w.mhs[c] + 2 * i + 1] != serial(w, w.hs[hstart + 2 * i + 1]) { same = false; } }
+        if !same { continue; }
+        let r = w.mr[c];
+        if isdead(w, r) { w.cur = ds_dead(w); return true; }
+        let rest = ds_mask(w, w.cur, w.mm[c], false);
+        w.cur = ds_or(w, r, rest, false);
+        return true;
+    }
+    return false;
+}
+
+// The walks of the frames above k reach it: theirs stand on more than
+// their entries.
+fn reach_down(w: Dw&, k: i64) { for j in k + 1..w.fs.len { w.fs[j].imp = true; } }
 
 // A call back into frame k (the same function, link and homes): its
 // inner activation's own locals are its own, so the call joins what is
 // below k into k's entry and stands on k's exits.
 fn recur(w: Dw&, k: i64) {
-    let m = below(w, k);
-    let s = ds_keep(w.cur, m);
-    if !ds_le(s, ds_keep(w.fs[k].e, m)) { w.fs[k].e = ds_join(w.fs[k].e, s); w.fs[k].r = true; }
+    reach_down(w, k);
+    let s = keep_below(w, w.cur, k);
+    if !ds_le(w, s, keep_below(w, w.fs[k].e, k)) { w.fs[k].e = ds_join(w, w.fs[k].e, s); w.fs[k].r = true; }
     w.fs[k].u = true;
-    let r = ds_keep(w.fs[k].x, m);
-    w.cur = DS { un: r.un | (w.cur.un & ~m), as_: r.as_ | (w.cur.as_ & ~m), dead: r.dead };
+    let r = keep_below(w, w.fs[k].x, k);
+    let own = keep_part(w, w.cur, k, false);
+    w.cur = ds_or(w, r, own, isdead(w, r));
 }
 
 fn same_frame(w: Dw&, f: i64, link: i64, hstart: i64) -> i64 {
@@ -229,7 +371,7 @@ fn same_frame(w: Dw&, f: i64, link: i64, hstart: i64) -> i64 {
 fn run_defers(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) {
     if w.indefer > 0 { return; }   // a deferred statement does not exit (§6.6)
     var k = w.lvs.len - 1;
-    while k >= lv && !w.cur.dead && !failed(g) {
+    while k >= lv && !isdead(w, w.cur) && !failed(g) {
         let to = if k + 1 < w.lvs.len { w.lvs[k + 1].df } else { w.dfs.len };
         var i = to - 1;
         while i >= w.lvs[k].df {
@@ -247,7 +389,7 @@ fn run_defers(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) {
 
 // The state the path leaves through the levels down to lv, which goes on
 // as it was.
-fn leaving(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) -> DS {
+fn leaving(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], lv: i64) -> i64 {
     let saved = w.cur;
     run_defers(w, g, a, src, lv);
     let s = w.cur;
@@ -267,14 +409,24 @@ fn targeted(w: Dw&, g: Prog&, k: i64, b: u64) -> bool {
 // Code that may `return ... from` the functions of bits b, reached here:
 // each frame of theirs may be left from here.
 fn side_exits(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], b: u64) {
-    if b == 0 || w.cur.dead { return; }
-    for k in 0..w.fs.len { if targeted(w, g, k, b) { let s = leaving(w, g, a, src, w.fs[k].lv); w.fs[k].x = ds_join(w.fs[k].x, s); } }
+    if b == 0 || isdead(w, w.cur) { return; }
+    for k in 0..w.fs.len {
+        if !targeted(w, g, k, b) { continue; }
+        reach_down(w, k);
+        let s = keep_below(w, leaving(w, g, a, src, w.fs[k].lv), k + 1);
+        w.fs[k].x = ds_join(w, w.fs[k].x, s);
+    }
 }
 
 // A call or perform where a handler around it may unwind (effects §3.1):
 // its region may end here.
 fn unwind_point(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    for i in 0..w.uws.len { if !w.cur.dead { let s = leaving(w, g, a, src, w.uws[i].lv); w.uws[i].s = ds_join(w.uws[i].s, s); } }
+    for i in 0..w.uws.len {
+        if isdead(w, w.cur) { continue; }
+        reach_down(w, w.uws[i].f);
+        let s = keep_below(w, leaving(w, g, a, src, w.uws[i].lv), w.uws[i].f + 1);
+        w.uws[i].s = ds_join(w, w.uws[i].s, s);
+    }
 }
 
 // `return ... from`, or a block's lexical return: to the innermost frame
@@ -282,10 +434,11 @@ fn unwind_point(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:]) {
 fn return_to(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
     var k = w.fs.len - 1;
     while k >= 0 && !(w.fs[k].f >= 0 && (w.fs[k].f == t || g.fns[w.fs[k].f].tmpl == t)) { k--; }
-    if k < 0 { run_defers(w, g, a, src, 0); w.cur = ds_dead(); return; }
+    if k < 0 { run_defers(w, g, a, src, 0); w.cur = ds_dead(w); return; }
+    reach_down(w, k);
     run_defers(w, g, a, src, w.fs[k].lv);
-    w.fs[k].x = ds_join(w.fs[k].x, w.cur);
-    w.cur = ds_dead();
+    w.fs[k].x = ds_join(w, w.fs[k].x, keep_below(w, w.cur, k + 1));
+    w.cur = ds_dead(w);
 }
 
 // --- calls ------------------------------------------------------------------------
@@ -294,7 +447,7 @@ fn return_to(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
 // when it can reach a frame's locals (a nested function, or one given a
 // function value whose home is a frame); otherwise only its exits.
 fn d_callee(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64) {
-    if f < 0 || f >= g.fns.len || w.cur.dead || failed(g) { return; }
+    if f < 0 || f >= g.fns.len || isdead(w, w.cur) || failed(g) { return; }
     let fi = g.fns[f];
     if fi.generic { if fi.outer >= 0 { unsupported(g, a.nodes[e].pos, "a call of a generic nested function honki did not instantiate"); } return; }
     if fi.ext >= 0 || fi.decl < 0 { return; }
@@ -323,7 +476,7 @@ fn d_callee(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64) {
         }
     }
     let k = if any { same_frame(w, f, link, hstart) } else { -1 };
-    if any && k < 0 { walk_frame(w, g, a, src, f, link, hstart, body); }
+    if any && k < 0 && !memo_find(w, f, link, hstart) { walk_frame(w, g, a, src, f, link, hstart, body, true); }
     w.hs.resize(hstart);
     if !any { side_exits(w, g, a, src, w.reach[f]); } else if k >= 0 { recur(w, k); }
 }
@@ -338,11 +491,11 @@ fn d_call(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
     if d < 0 { d_callee(w, g, a, src, e, g.naux[e]); return; }
     // (a case dispatched by value: each it may pick)
     let before = w.cur;
-    var acc = ds_dead();
+    var acc = ds_dead(w);
     for v in 0..g.disp[d + 2] {
         w.cur = before;
         d_callee(w, g, a, src, e, g.disp[d + 3 + v]);
-        acc = ds_join(acc, w.cur);
+        acc = ds_join(w, acc, w.cur);
     }
     w.cur = acc;
 }
@@ -472,6 +625,13 @@ fn member_captures(w: Dw&, g: Prog&, a: hast::Ast&) {
     }
 }
 
+// After a root's walk: its states, and the calls kept (whose frames
+// have all ended), are spent.
+fn end_root(w: excl Dw&) {
+    w.pool.clear();
+    w.mf.clear(); w.ml.clear(); w.mhs.clear(); w.mhn.clear(); w.ch.clear(); w.mm.clear(); w.me.clear(); w.mr.clear();
+}
+
 fn judge_assignment(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     var w = Dw {};
     tracked_decls(w, g, a);
@@ -492,15 +652,17 @@ fn judge_assignment(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             let gens = fn_generics(a, g.fns[fi.tmpl].decl);
             for j in 0..gens.n { if g.targs[fi.targs + j].ty <= -2 { w.hs.push(fslot(g, f, j)); w.hs.push(-2); } }
         }
-        w.cur = DS {};
-        walk_frame(w, g, a, src, f, if fi.outer >= 0 { -2 } else { -1 }, hstart, body);
+        w.cur = ds_new(w, 0, false);
+        walk_frame(w, g, a, src, f, if fi.outer >= 0 { -2 } else { -1 }, hstart, body, false);
         w.hs.resize(hstart);
+        end_root(excl w);
     }
     for i in 0..g.globals.len {
         let x = g.globals[i].init;
         if x < 0 || failed(g) || !declares(w, g, a, x) { continue; }
-        w.cur = DS {};
-        walk_frame(w, g, a, src, g.globals[i].owner, -1, w.hs.len, x);
+        w.cur = ds_new(w, 0, false);
+        walk_frame(w, g, a, src, g.globals[i].owner, -1, w.hs.len, x, false);
+        end_root(excl w);
     }
     // A free variable of a local no walk declared (one in a default, a
     // member, a proof): not judged yet.
