@@ -351,52 +351,66 @@ impl<'a> TypeCheck<'a> {
             },
             &mut |tc, sp, call_node, _args| {
                 let mut named = Vec::new();
-                let pending = tc.named_outside(sp, &mut named);
+                let pending = tc.named_paths_outside(sp, &mut named);
                 let sp_name = tc.ast.functions[tc.ast.fnspecs[sp].sf].name.clone();
-                for v in named {
-                    for b in &built.alts {
-                        let Some(b_root) = b.root else { continue };
-                        if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
-                            continue;
+                for (v, path) in named {
+                    if path.is_some_and(|p| {
+                        tc.value_field_path(p)
+                            && tc.value_field_path(lval)
+                            && tc.fields_apart(p, lval, target)
+                    }) {
+                        continue;
+                    }
+                    // A whole-owner use reaches all its components. Projected
+                    // sibling reads were proved disjoint above.
+                    let vars: Vec<_> = std::iter::once(v)
+                        .chain(tc.ast.vardefs[v].components.iter().copied())
+                        .collect();
+                    for v in vars {
+                        for b in &built.alts {
+                            let Some(b_root) = b.root else { continue };
+                            if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
+                                continue;
+                            }
+                            let mut root = None;
+                            let may = tc.reaches_built(
+                                v,
+                                ReachesBuiltQuery {
+                                    built: b_root,
+                                    exact: b.exact,
+                                    lval,
+                                    target,
+                                    arr,
+                                },
+                                &mut root,
+                            );
+                            if may == Alias::No {
+                                continue;
+                            }
+                            let refers = tc.ast.vardefs[v].ty.is_some_and(|vt| {
+                                matches!(tc.ast.types[vt].kind, TypeKind::Ref { .. })
+                                    && Some(v) != lvvar
+                            });
+                            let v_name = &tc.ast.vardefs[v].name;
+                            let via = if pending {
+                                format!("{sp_name}, still being checked, may use {v_name}")
+                            } else {
+                                format!("{sp_name} uses {v_name}")
+                            };
+                            let why = if refers {
+                                format!("{via}, which may refer to {what}")
+                            } else {
+                                via
+                            };
+                            reports.borrow_mut().push((
+                                call_node,
+                                may,
+                                root,
+                                b_root,
+                                format!("call {sp_name}"),
+                                why,
+                            ));
                         }
-                        let mut root = None;
-                        let may = tc.reaches_built(
-                            v,
-                            ReachesBuiltQuery {
-                                built: b_root,
-                                exact: b.exact,
-                                lval,
-                                target,
-                                arr,
-                            },
-                            &mut root,
-                        );
-                        if may == Alias::No {
-                            continue;
-                        }
-                        let refers = tc.ast.vardefs[v].ty.is_some_and(|vt| {
-                            matches!(tc.ast.types[vt].kind, TypeKind::Ref { .. })
-                                && Some(v) != lvvar
-                        });
-                        let v_name = &tc.ast.vardefs[v].name;
-                        let via = if pending {
-                            format!("{sp_name}, still being checked, may use {v_name}")
-                        } else {
-                            format!("{sp_name} uses {v_name}")
-                        };
-                        let why = if refers {
-                            format!("{via}, which may refer to {what}")
-                        } else {
-                            via
-                        };
-                        reports.borrow_mut().push((
-                            call_node,
-                            may,
-                            root,
-                            b_root,
-                            format!("call {sp_name}"),
-                            why,
-                        ));
                     }
                 }
             },
@@ -569,6 +583,22 @@ impl<'a> TypeCheck<'a> {
             run_children(self.ast, curr, |ch| worklist.push(ch));
             worklist[start..].reverse();
         }
+    }
+
+    fn value_field_path(&self, mut n: NodeId) -> bool {
+        // A field dereference can leave the owner's storage. Keep those
+        // captures in the root analysis instead of proving them disjoint
+        // from the final field's type alone.
+        while let NodeKind::Dot { obj, .. } = self.ast.nodes[n].kind {
+            let Some(t) = self.ast.nodes[n].expr_type else {
+                return false;
+            };
+            if matches!(self.ast.types[t].kind, TypeKind::Ref { .. }) {
+                return false;
+            }
+            n = obj;
+        }
+        matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
     }
 
     pub fn fields_apart(&mut self, use_node: NodeId, lval: NodeId, target: TypeId) -> bool {
