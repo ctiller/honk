@@ -5,6 +5,45 @@ use crate::token::TType;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
+    fn local_types_at_declaration(&self, frame: usize) -> Vec<LocalTypeName> {
+        let mut types = self.frames[frame]
+            .decl
+            .map(|d| self.declsites[d].local_types.clone())
+            .unwrap_or_default();
+        let base = self.frames[frame].scopebase;
+        for bp in self.blockpos.iter().filter(|bp| bp.scopeidx >= base) {
+            let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
+                continue;
+            };
+            for (i, &node) in stmts.iter().enumerate() {
+                let Some(name) = self.local_type_decl_name(node) else {
+                    continue;
+                };
+                let delayed = stmts[..i].iter().any(|&s| {
+                    matches!(&self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
+                        if names.iter().any(|n| n == name))
+                });
+                if delayed && bp.idx < i {
+                    continue;
+                }
+                let hidden_by_value = stmts.iter().enumerate().any(|(j, &s)| {
+                    j > i
+                        && j <= bp.idx
+                        && matches!(self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
+                            if names.iter().any(|n| n == name))
+                });
+                if !hidden_by_value {
+                    types.push(LocalTypeName {
+                        node,
+                        name: name.to_string(),
+                        depth: bp.scopeidx as i32 + 1,
+                    });
+                }
+            }
+        }
+        types
+    }
+
     pub fn new_var(
         &mut self,
         name: &str,
@@ -196,6 +235,7 @@ impl<'a> TypeCheck<'a> {
         let top = self.frames.len() - 1;
         let mut site = DeclSite::default();
         let generics = self.ast.functions[sf].generics.clone();
+        site.local_types = self.local_types_at_declaration(top);
         let visible =
             |tc: &Self, v: VarDefId| !generics.iter().any(|g| g.name == tc.ast.vardefs[v].name);
         for i in (self.frames[top].varbase..self.vars.len()).rev() {
@@ -219,6 +259,7 @@ impl<'a> TypeCheck<'a> {
             && self.declsiteof.get(&(self.frames[top].lexspec, prev_sf))
                 == Some(&(self.declsites.len() - 1))
             && prev_site.vars == site.vars
+            && prev_site.local_types == site.local_types
         {
             self.declsites.len() - 1
         } else {

@@ -108,10 +108,18 @@ pub struct OuterFn {
     pub order: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTypeName {
+    pub node: NodeId,
+    pub name: String,
+    pub depth: i32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DeclSite {
     pub vars: Vec<VarDefId>,
     pub fns: Vec<OuterFn>,
+    pub local_types: Vec<LocalTypeName>,
     pub fn_by_name: HashMap<String, Vec<OuterFn>>,
 }
 
