@@ -1,0 +1,238 @@
+// Memory as an effect (targets §5.1). A run reaches memory, typed places
+// (language §3.8) in storages with identities, only through the Memory
+// capability, so whoever runs honki may install a handler of its own in
+// place of Store, honki's (honki::run installs a fresh one around each
+// run). A storage is a stack storage, numbered 0, 1, ... and ended newest
+// first (a call's frame, a string literal, a temporary), or an array's,
+// numbered -2, -3, ... and ended on its own (language §3.3, §5). A cell is
+// a place's scalar or a reference's storage, serial, offset and length
+// (state.honk Cell). Memory a run grows takes fuel (targets §5.1, §5.2):
+// a member that may grow it takes what it costs from `fuel_left`.
+namespace hrun;
+import .state;
+
+capability Memory {
+    // A new stack storage of n unwritten cells, numbered one past the
+    // newest; its number.
+    fn alloc(n: i64, fuel_left: i64&) -> i64;
+    // Ends the stack storages from s on, the newest; their numbers and
+    // cells may be reused (language §9.4).
+    fn free_from(s: i64);
+    // How many stack storages there are: free_from(top()) ends none.
+    fn top() -> i64;
+    // A new array storage of `cells` unwritten cells; its number.
+    fn aalloc(cells: i64, fuel_left: i64&) -> i64;
+    // Grows array storage s to at least `cells` cells in place: none of
+    // its cells moves (language §5.1).
+    fn agrow(s: i64, cells: i64, fuel_left: i64&);
+    // The cells array storage s holds.
+    fn acap(s: i64) -> i64;
+    // Ends array storage s; its cells may be reused (language §9.4).
+    fn adie(s: i64);
+    // Storage s's serial, never 0: a reference names its storage with it,
+    // so a reference that outlives the storage is seen to (language §3.8:
+    // a reference never dangles).
+    fn serial(s: i64) -> u64;
+    // Whether storage s, with serial b, has not ended.
+    fn valid(s: i64, b: u64) -> bool;
+    // Cell o of storage s.
+    fn cell(s: i64, o: i64) -> Cell;
+    // Writes cell o of storage s.
+    fn put(s: i64, o: i64, c: Cell);
+    // Cells o.. of storage s, into `into`, as cell would read them.
+    fn read(s: i64, o: i64, into: Cell[:]);
+    // Writes `from` to cells o.. of storage s, as put would.
+    fn write(s: i64, o: i64, from: const Cell[:]);
+    // Writes c to the n cells o.. of storage s, as put would.
+    fn fill(s: i64, o: i64, n: i64, c: Cell);
+}
+
+// Store's storages: their cells in two pools, the heap and the arrays'
+// pool, that only grow, so honki shrinks nothing (language §9.6). Stack
+// storages are a stack over heap[..htop] (htop past heap.len only once
+// the run's fuel could not pay for them, alloc). honki's data stacks are
+// reserved large (driver/main.honk), so fuel alone bounds what the pools
+// hold.
+root struct Storages {
+    heap: Cell[>..] = [],
+    htop: i64 = 0,
+    stos: Sto[>..] = [],
+    stop: i64 = 0,
+    serial: u64 = 0,          // the newest storage's serial
+    arrs: ASto[>..] = [],
+    asegs: ASeg[>..] = [],
+    apool: Cell[>..] = [],    // the arrays' segments' cells
+    apn: i64 = 0,             // where the next new segment starts (past apool.len only once fuel could not pay)
+    afree: i64[>..] = [],     // per size class (2^k cells): a chain of free segments, or -1
+}
+
+struct Sto { first: i64, n: i64, serial: u64, live: bool }
+
+// An array's storage: segments of cells in the pool, chained, so its
+// cells never move as it grows (language §5: memory below the top never
+// moves).
+struct ASto { head: i64, tail: i64, cells: i64, serial: u64, live: bool }
+struct ASeg { first: i64, n: i64, next: i64 }
+
+// honki's memory.
+handler Store(var m: Storages) for Memory {
+    fn alloc(n, fuel_left) { salloc(m, n, fuel_left) }
+    fn free_from(s) { sfree(m, s); }
+    fn top() { m.stop }
+    fn aalloc(cells, fuel_left) { anew(m, cells, fuel_left) }
+    fn agrow(s, cells, fuel_left) { sgrow(m, s, cells, fuel_left); }
+    fn acap(s) { m.arrs[-2 - s].cells }
+    fn adie(s) { sdie(m, -2 - s); }
+    fn serial(s) { if s <= -2 { m.arrs[-2 - s].serial } else { m.stos[s].serial } }
+    fn valid(s, b) { svalid(m, s, b) }
+    fn cell(s, o) { if s <= -2 { pget(m, aslot(m, s, o)) } else { hget(m, m.stos[s].first + o) } }
+    fn put(s, o, c) { if s <= -2 { pset(m, aslot(m, s, o), c); } else { hset(m, m.stos[s].first + o, c); } }
+    fn read(s, o, into) {
+        if s <= -2 { for i in 0..into.len { into[i] = pget(m, aslot(m, s, o + i)); } }
+        else {
+            let base = m.stos[s].first + o;
+            if base + into.len <= m.heap.len { for i in 0..into.len { into[i] = m.heap[base + i]; } }
+            else { for i in 0..into.len { into[i] = hget(m, base + i); } }
+        }
+    }
+    fn write(s, o, from) {
+        if s <= -2 { for i in 0..from.len { pset(m, aslot(m, s, o + i), from[i]); } }
+        else {
+            let base = m.stos[s].first + o;
+            if base + from.len <= m.heap.len { for i in 0..from.len { m.heap[base + i] = from[i]; } }
+            else { for i in 0..from.len { hset(m, base + i, from[i]); } }
+        }
+    }
+    fn fill(s, o, n, c) {
+        if s <= -2 { for i in 0..n { pset(m, aslot(m, s, o + i), c); } }
+        else {
+            let base = m.stos[s].first + o;
+            if base + n <= m.heap.len { for i in 0..n { m.heap[base + i] = c; } }
+            else { for i in 0..n { hset(m, base + i, c); } }
+        }
+    }
+}
+
+// Memory a run grows takes fuel, so the fuel a run is given bounds honki's
+// own memory as it bounds its steps, and more fuel always suffices
+// (targets §5.1, §5.2); storage reused takes none. A stack storage's cell
+// takes a unit (a scope's temporaries stay until it ends); an array's, a
+// unit for eight (its segments are reused once it dies). Whether the fuel
+// paid for them: if not, it is spent, nothing is grown, and the run ends
+// at its next step, the cells it lacks read as unwritten and written
+// nowhere (pget, hget).
+fn pay(fuel_left: i64&, units: i64) -> bool {
+    if units <= 0 { return true; }
+    if fuel_left >= units { fuel_left -= units; return true; }
+    fuel_left = 0;
+    return false;
+}
+
+fn salloc(m: Storages&, n: i64, fuel_left: i64&) -> i64 {
+    let paid = pay(fuel_left, m.htop + n - m.heap.len);
+    m.serial++;
+    let sto = Sto { first: m.htop, n: n, serial: m.serial, live: true };
+    if m.stop < m.stos.len { m.stos[m.stop] = sto; } else { m.stos.push(sto); }
+    m.stop++;
+    for i in 0..n {
+        let c = Cell { t: -1, s: -1, o: 0, n: 0, b: 0 };
+        if m.htop < m.heap.len { m.heap[m.htop] = c; } else if paid { m.heap.push(c); }
+        m.htop++;
+    }
+    return m.stop - 1;
+}
+
+fn sfree(m: Storages&, s: i64) {
+    if s < 0 || s >= m.stop { return; }
+    m.htop = m.stos[s].first;
+    for k in s..m.stop { m.stos[k].live = false; }
+    m.stop = s;
+}
+
+fn svalid(m: Storages&, s: i64, b: u64) -> bool {
+    if s <= -2 {
+        let i = -2 - s;
+        return i < m.arrs.len && m.arrs[i].serial == b && m.arrs[i].live;
+    }
+    return s >= 0 && s < m.stop && m.stos[s].serial == b && m.stos[s].live;
+}
+
+// The pool index of cell o of array storage s.
+fn aslot(m: Storages&, s: i64, o: i64) -> i64 {
+    var k = m.arrs[-2 - s].head;
+    var off = o;
+    while off >= m.asegs[k].n { off -= m.asegs[k].n; k = m.asegs[k].next; }
+    return m.asegs[k].first + off;
+}
+
+fn anew(m: Storages&, cells: i64, fuel_left: i64&) -> i64 {
+    m.serial++;
+    let k = aseg(m, if cells > 0 { cells } else { 1 }, fuel_left);
+    // (a segment of at least one cell; the capacity, as asked, may be 0)
+    m.arrs.push(ASto { head: k, tail: k, cells: if cells > 0 { cells } else { 0 }, serial: m.serial, live: true });
+    return -2 - (m.arrs.len - 1);
+}
+
+// A segment of at least n unwritten cells: one a dead array left, or a
+// new one of n cells. Dead segments are free by size class, the class of
+// size z the largest k with 2^k <= z, so one from class k' (2^k' >= n)
+// always fits. An array's capacity is the cells asked for, not its
+// segments' sizes.
+fn aseg(m: Storages&, n: i64, fuel_left: i64&) -> i64 {
+    var c = 0;
+    while (1 << c) < n { c++; }
+    while m.afree.len <= c { m.afree.push(-1); }
+    var k = m.afree[c];
+    if k >= 0 { m.afree[c] = m.asegs[k].next; }
+    else if c > 0 && m.afree[c - 1] >= 0 && m.asegs[m.afree[c - 1]].n >= n {
+        k = m.afree[c - 1];
+        m.afree[c - 1] = m.asegs[k].next;
+    }
+    if k >= 0 {
+        m.asegs[k].next = -1;
+        let first = m.asegs[k].first;
+        for i in 0..m.asegs[k].n { pset(m, first + i, Cell { t: -1, s: -1, o: 0, n: 0, b: 0 }); }
+        return k;
+    }
+    let paid = pay(fuel_left, (n + 7) / 8);
+    let first = m.apn;
+    m.asegs.push(ASeg { first: first, n: n, next: -1 });
+    if paid { for i in 0..n { m.apool.push(Cell { t: -1, s: -1, o: 0, n: 0, b: 0 }); } }
+    m.apn += n;
+    return m.asegs.len - 1;
+}
+
+// A cell of an array segment, or of a storage; past what fuel paid for
+// (only once the run is ending, its fuel spent), an unwritten one, and a
+// write there goes nowhere.
+fn pget(m: Storages&, i: i64) -> Cell { return if i < m.apool.len { m.apool[i] } else { Cell { t: -1, s: -1, o: 0, n: 0, b: 0 } }; }
+fn pset(m: Storages&, i: i64, c: Cell) { if i < m.apool.len { m.apool[i] = c; } }
+fn hget(m: Storages&, i: i64) -> Cell { return if i < m.heap.len { m.heap[i] } else { Cell { t: -1, s: -1, o: 0, n: 0, b: 0 } }; }
+fn hset(m: Storages&, i: i64, c: Cell) { if i < m.heap.len { m.heap[i] = c; } }
+
+// Array storage i dies: its segments are free for reuse.
+fn sdie(m: Storages&, i: i64) {
+    m.arrs[i].live = false;
+    var k = m.arrs[i].head;
+    while k >= 0 {
+        let next = m.asegs[k].next;
+        let size = m.asegs[k].n;
+        var c = 0;
+        while (2 << c) <= size { c++; }
+        while m.afree.len <= c { m.afree.push(-1); }
+        m.asegs[k].next = m.afree[c];
+        m.afree[c] = k;
+        k = next;
+    }
+}
+
+// A new segment chained at the array's end.
+fn sgrow(m: Storages&, s: i64, cells: i64, fuel_left: i64&) {
+    let i = -2 - s;
+    if m.arrs[i].cells >= cells { return; }
+    let more = if cells - m.arrs[i].cells > m.arrs[i].cells { cells - m.arrs[i].cells } else { m.arrs[i].cells };
+    let k = aseg(m, more, fuel_left);
+    m.asegs[m.arrs[i].tail].next = k;
+    m.arrs[i].tail = k;
+    m.arrs[i].cells += more;
+}

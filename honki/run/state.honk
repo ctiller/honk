@@ -1,33 +1,27 @@
-// honki's run state (targets §5.1). Memory is storages of typed cells: a
-// call's frame is one storage, a string literal one, a temporary one. A
-// storage has a serial, and a reference or slice names its storage, the
-// serial it had, and an offset, so a use after the storage ended is seen
-// (the run is stuck) rather than reading whatever reuses the cells.
+// honki's run state (targets §5.1). Memory is storages of typed cells,
+// reached through the Memory capability (memory.honk) by the functions
+// here: a call's frame is one storage, a string literal one, a temporary
+// one. A storage has a serial, and a reference or slice names its storage,
+// the serial it had, and an offset, so a use after the storage ended is
+// seen (the run is stuck) rather than reading whatever reuses the cells.
 // Storages are a stack: a call's end frees its frame and every storage
 // made after it, and a block's end or a loop pass's those it made that
-// nothing outside it names (end_scope). The heap, the storages and the
-// value stack are arrays that only grow, each with its own top, so honki
-// shrinks nothing (§9.6).
+// nothing outside it names (end_scope). The state's arrays only grow,
+// each with its own top, so honki shrinks nothing (§9.6).
 namespace hrun;
 import syntax.ast;
 import check.types;
 import .value;
+import .memory;
 
 // A cell: its type (-1 before it is written), its scalar bits, and for a
 // reference or slice the storage, serial (in b), offset and length.
 struct Cell { t: i32, s: i32, o: i32, n: i32, b: u64 }
 
-// `esc`: a cell naming it was stored in an older storage or an array, so
-// it may outlive the scope that made it (end_scope).
-struct Sto { first: i64, n: i64, serial: u64, live: bool, esc: bool = false }
-
-// An array's storage (language §3.3, §5): segments of cells in the pools,
-// chained, so its elements never move as it grows (§5: memory below the
-// top never moves). It lives until the scope owning it ends: its owner, a
-// frame storage, and the cell there its handle (of type ht) was last
-// stored in, its slot. A cell names it by storage number -2 - its index.
-struct ASto { head: i64, tail: i64, cells: i64, serial: u64, live: bool, owner: i64, slot: i64 = -1, ht: i64 = -1 }
-struct ASeg { first: i64, n: i64, next: i64 }
+// What decides when an array storage dies (§5: at its owning scope's
+// end): its serial, its owner, a frame storage, and the cell there its
+// handle (of type ht) was last stored in, its slot.
+struct AOwn { serial: u64, owner: i64, slot: i64 = -1, ht: i64 = -1 }
 
 // An installed handler (effects §3.1): its capability, its with node, the
 // frame its members run in, and its inline members or named handler.
@@ -92,15 +86,6 @@ let INST_CALL: i64 = 4;       // a call re-entering a cycle: the callee's measur
 struct Wr { stream: i64, first: i64, n: i64 }
 
 root struct St {
-    // The storages' cells, a stack: heap[..htop] (htop past heap.len only
-    // once the run's fuel could not pay for them, run/state.honk alloc).
-    // honki's data stacks are reserved large (driver/main.honk), so fuel
-    // alone bounds what heap and apool hold.
-    heap: Cell[>..] = [],
-    htop: i64 = 0,
-    stos: Sto[>..] = [],
-    stop: i64 = 0,
-    serial: u64 = 0,
     vs: Cell[>..] = [],       // values being computed: vs[..sp]
     sp: i64 = 0,
     frame: i64 = -1,          // the running call's frame storage
@@ -130,14 +115,12 @@ root struct St {
     hn: i64 = 0,
     defers: i64[>..] = [],    // deferred statements of the running blocks: defers[..dn]
     dn: i64 = 0,
-    arrs: ASto[>..] = [],
-    asegs: ASeg[>..] = [],
-    apool: Cell[>..] = [],    // the arrays' segments' cells
-    apn: i64 = 0,             // where the next new segment starts (past apool.len only once fuel could not pay)
-    afree: i64[>..] = [],     // per size class (2^k cells): a chain of free segments, or -1
+    esc: bool[>..] = [],      // per stack storage: a cell naming it was stored in an older storage or an array, so it may outlive the scope that made it (end_scope)
+    aown: AOwn[>..] = [],     // per array storage
     text: u8[>..] = [],       // texts being rendered: text[..ttop], nested prints above outer ones
     ttop: i64 = 0,
-    lits: i64[>..] = [],
+    lits: i64[>..] = [],      // per node: a string literal's or embedded file's bytes, as litc[lits[e]], or -1 (text.honk)
+    litc: Cell[>..] = [],     // ... a slice of their storage
     gstore: i64 = -1,         // the globals' storage (globals.honk)
     gready: bool[>..] = [],   // per global: its initializer has run
     in_init: bool = false,    // the globals' initializers are being evaluated
@@ -169,34 +152,16 @@ fn stuck() -> Out { return Out { k: OUT_STUCK, code: 0, s: -1, o: 0, pos: 0 }; }
 fn hole(pos: i64) -> Out { return Out { k: OUT_HOLE, code: 0, s: -1, o: 0, pos: pos }; }
 fn ends(k: i64) -> Out { return Out { k: k, code: 0, s: -1, o: 0, pos: 0 }; }
 
-// Memory a run grows takes fuel, so the fuel a run is given bounds honki's
-// own memory as it bounds its steps, and more fuel always suffices
-// (targets §5.1, §5.2); storage reused takes none. A storage's cell takes
-// a unit (a scope's temporaries stay until it ends); an array's, a unit
-// for eight (its segments are reused once it dies). Whether the fuel paid
-// for them: if not, it is spent, nothing is grown, and the run ends at its
-// next step, the cells it lacks read as unwritten and written nowhere.
-fn pay(st: St&, units: i64) -> bool {
-    if units <= 0 { return true; }
-    if st.fuel >= units { st.fuel -= units; return true; }
-    st.fuel = 0;
-    return false;
-}
-
 // A new storage of n unwritten cells.
 fn alloc(st: St&, n: i64) -> i64 {
-    let paid = pay(st, st.htop + n - st.heap.len);
-    st.serial++;
-    let sto = Sto { first: st.htop, n: n, serial: st.serial, live: true };
-    if st.stop < st.stos.len { st.stos[st.stop] = sto; } else { st.stos.push(sto); }
-    st.stop++;
-    for i in 0..n {
-        let c = Cell { t: -1, s: -1, o: 0, n: 0, b: 0 };
-        if st.htop < st.heap.len { st.heap[st.htop] = c; } else if paid { st.heap.push(c); }
-        st.htop++;
-    }
-    return st.stop - 1;
+    let s = Memory::alloc(n, st.fuel);
+    while st.esc.len <= s { st.esc.push(false); }
+    st.esc[s] = false;
+    return s;
 }
+
+// The number of stack storages: a mark free_from ends those made since.
+fn top(st: St&) -> i64 { return Memory::top(); }
 
 // The frame `level` functions out from the running one (static links).
 fn up(st: St&, level: i64) -> i64 {
@@ -206,149 +171,73 @@ fn up(st: St&, level: i64) -> i64 {
 }
 
 // Ends every storage from s on (they are the newest).
-fn free_from(st: St&, s: i64) {
-    if s < 0 || s >= st.stop { return; }
-    st.htop = st.stos[s].first;
-    for k in s..st.stop { st.stos[k].live = false; }
-    st.stop = s;
-}
+fn free_from(st: St&, s: i64) { Memory::free_from(s); }
 
 // A block's or a loop pass's end (§5: memory is reused only once its
 // owning scope ends): ends the storages made since `mark` but those a value
 // leaving it names, its cells vs[base..sp] or the place o, and those that
 // escaped, with everything older than them.
 fn end_scope(st: St&, mark: i64, base: i64, o: Out) {
+    let stop = top(st);
     var from = mark;
-    for k in mark..st.stop { if st.stos[k].esc { from = k + 1; } }
-    for j in base..st.sp { if st.vs[j].s >= from && st.vs[j].s < st.stop { from = st.vs[j].s + 1; } }
-    if o.s >= from && o.s < st.stop { from = o.s + 1; }
+    for k in mark..stop { if st.esc[k] { from = k + 1; } }
+    for j in base..st.sp { if st.vs[j].s >= from && st.vs[j].s < stop { from = st.vs[j].s + 1; } }
+    if o.s >= from && o.s < stop { from = o.s + 1; }
     free_from(st, from);
 }
 
 // A cell stored at storage s (an array if s <= -2): one naming a newer
-// storage lets it escape the scope that made it.
+// storage lets it escape the scope that made it. (One no longer there is
+// noted to no effect: alloc clears the mark when its number is reused.)
 fn note(st: St&, s: i64, c: Cell) {
-    if c.s >= 0 && c.s < st.stop && (s <= -2 || c.s > s) { st.stos[c.s].esc = true; }
+    if c.s >= 0 && c.s < st.esc.len && (s <= -2 || c.s > s) { st.esc[c.s] = true; }
 }
 
 // Whether a reference's storage s with serial b is still there.
-fn valid(st: St&, s: i64, b: u64) -> bool {
-    if s <= -2 {
-        let i = -2 - s;
-        return i < st.arrs.len && st.arrs[i].serial == b && st.arrs[i].live;
-    }
-    return s >= 0 && s < st.stop && st.stos[s].serial == b && st.stos[s].live;
-}
+fn valid(st: St&, s: i64, b: u64) -> bool { return Memory::valid(s, b); }
 
-// The pool index of cell o of array storage s.
-fn aslot(st: St&, s: i64, o: i64) -> i64 {
-    var k = st.arrs[-2 - s].head;
-    var off = o;
-    while off >= st.asegs[k].n { off -= st.asegs[k].n; k = st.asegs[k].next; }
-    return st.asegs[k].first + off;
-}
-
-fn cell(st: St&, s: i64, o: i64) -> Cell {
-    if s <= -2 { return pget(st, aslot(st, s, o)); }
-    return hget(st, st.stos[s].first + o);
-}
+fn cell(st: St&, s: i64, o: i64) -> Cell { return Memory::cell(s, o); }
 fn put(st: St&, s: i64, o: i64, c: Cell) {
     note(st, s, c);
-    if s <= -2 { pset(st, aslot(st, s, o), c); return; }
-    hset(st, st.stos[s].first + o, c);
-    own(st, s, o, c);
+    Memory::put(s, o, c);
+    if s > -2 { own(st, s, o, c); }
 }
+
+// Writes scalar c to the n cells o.. of storage s.
+fn fill(st: St&, s: i64, o: i64, n: i64, c: Cell) { Memory::fill(s, o, n, c); }
 
 // An array whose handle is stored in stack storage s, at o, is owned by
 // it: it dies when s ends, or the block declaring that cell's variable
 // (§5). A reference into the array or a slice of it owns nothing.
 fn own(st: St&, s: i64, o: i64, c: Cell) {
-    if c.s <= -2 && -2 - c.s < st.arrs.len && st.arrs[-2 - c.s].serial == c.b && st.arrs[-2 - c.s].ht == c.t {
-        st.arrs[-2 - c.s].owner = s;
-        st.arrs[-2 - c.s].slot = o;
+    if c.s <= -2 && -2 - c.s < st.aown.len && st.aown[-2 - c.s].serial == c.b && st.aown[-2 - c.s].ht == c.t {
+        st.aown[-2 - c.s].owner = s;
+        st.aown[-2 - c.s].slot = o;
     }
 }
 
-// A segment of at least n unwritten cells: one a dead array left, or a
-// new one of n cells. Dead segments are free by size class, the class of
-// size z the largest k with 2^k <= z, so one from class k' (2^k' >= n)
-// always fits. An array's capacity is the cells asked for, not its
-// segments' sizes.
-fn aseg(st: St&, n: i64) -> i64 {
-    var c = 0;
-    while (1 << c) < n { c++; }
-    while st.afree.len <= c { st.afree.push(-1); }
-    var k = st.afree[c];
-    if k >= 0 { st.afree[c] = st.asegs[k].next; }
-    else if c > 0 && st.afree[c - 1] >= 0 && st.asegs[st.afree[c - 1]].n >= n {
-        k = st.afree[c - 1];
-        st.afree[c - 1] = st.asegs[k].next;
-    }
-    if k >= 0 {
-        st.asegs[k].next = -1;
-        let first = st.asegs[k].first;
-        for i in 0..st.asegs[k].n { pset(st, first + i, Cell { t: -1, s: -1, o: 0, n: 0, b: 0 }); }
-        return k;
-    }
-    let paid = pay(st, (n + 7) / 8);
-    let first = st.apn;
-    st.asegs.push(ASeg { first: first, n: n, next: -1 });
-    if paid { for i in 0..n { st.apool.push(Cell { t: -1, s: -1, o: 0, n: 0, b: 0 }); } }
-    st.apn += n;
-    return st.asegs.len - 1;
-}
-
-// A cell of an array segment, or of a storage; past what fuel paid for
-// (only once the run is ending, its fuel spent), an unwritten one, and a
-// write there goes nowhere.
-fn pget(st: St&, i: i64) -> Cell { return if i < st.apool.len || st.fuel > 0 { st.apool[i] } else { Cell { t: -1, s: -1, o: 0, n: 0, b: 0 } }; }
-fn pset(st: St&, i: i64, c: Cell) { if i < st.apool.len || st.fuel > 0 { st.apool[i] = c; } }
-fn hget(st: St&, i: i64) -> Cell { return if i < st.heap.len || st.fuel > 0 { st.heap[i] } else { Cell { t: -1, s: -1, o: 0, n: 0, b: 0 } }; }
-fn hset(st: St&, i: i64, c: Cell) { if i < st.heap.len || st.fuel > 0 { st.heap[i] = c; } }
-
-// Array storage i dies: its segments are free for reuse.
-fn adie(st: St&, i: i64) {
-    st.arrs[i].live = false;
-    var k = st.arrs[i].head;
-    while k >= 0 {
-        let next = st.asegs[k].next;
-        let size = st.asegs[k].n;
-        var c = 0;
-        while (2 << c) <= size { c++; }
-        while st.afree.len <= c { st.afree.push(-1); }
-        st.asegs[k].next = st.afree[c];
-        st.afree[c] = k;
-        k = next;
-    }
-}
+// Array storage i (storage number -2 - i) dies.
+fn adie(st: St&, i: i64) { Memory::adie(-2 - i); }
 
 // A new array storage of `cells` cells, owned by the running frame; its
 // storage number.
 fn aalloc(st: St&, cells: i64) -> i64 {
-    st.serial++;
-    let k = aseg(st, if cells > 0 { cells } else { 1 });
-    // (a segment of at least one cell; the capacity, as asked, may be 0)
-    st.arrs.push(ASto { head: k, tail: k, cells: if cells > 0 { cells } else { 0 }, serial: st.serial, live: true, owner: st.frame });
-    return -2 - (st.arrs.len - 1);
-}
-
-// Grows array storage s to at least `cells` cells, in place: a new
-// segment chained at its end.
-fn agrow(st: St&, s: i64, cells: i64) {
+    let s = Memory::aalloc(cells, st.fuel);
     let i = -2 - s;
-    if st.arrs[i].cells >= cells { return; }
-    let more = if cells - st.arrs[i].cells > st.arrs[i].cells { cells - st.arrs[i].cells } else { st.arrs[i].cells };
-    let k = aseg(st, more);
-    st.asegs[st.arrs[i].tail].next = k;
-    st.arrs[i].tail = k;
-    st.arrs[i].cells += more;
+    let w = AOwn { serial: serial_of(st, s), owner: st.frame };
+    while st.aown.len < i { st.aown.push(AOwn { serial: 0, owner: -1 }); }
+    if i < st.aown.len { st.aown[i] = w; } else { st.aown.push(w); }
+    return s;
 }
 
-fn acap(st: St&, s: i64) -> i64 { return st.arrs[-2 - s].cells; }
+// Grows array storage s to at least `cells` cells, in place.
+fn agrow(st: St&, s: i64, cells: i64) { Memory::agrow(s, cells, st.fuel); }
+
+fn acap(st: St&, s: i64) -> i64 { return Memory::acap(s); }
 
 // The serial of storage s, of either kind, and whether it is live.
-fn serial_of(st: St&, s: i64) -> u64 { return if s <= -2 { st.arrs[-2 - s].serial } else { st.stos[s].serial }; }
-fn alive(st: St&, s: i64) -> bool { return if s <= -2 { st.arrs[-2 - s].live } else { s >= 0 && s < st.stop && st.stos[s].live }; }
+fn serial_of(st: St&, s: i64) -> u64 { return Memory::serial(s); }
+fn alive(st: St&, s: i64) -> bool { return (s <= -2 || (s >= 0 && s < top(st))) && Memory::valid(s, Memory::serial(s)); }
 
 fn push(st: St&, c: Cell) {
     if st.sp < st.vs.len { st.vs[st.sp] = c; } else { st.vs.push(c); }
@@ -371,33 +260,20 @@ fn unit_cell() -> Cell { return scalar(-1, 0); }
 
 // Pushes the n cells at (s, o).
 fn load(st: St&, s: i64, o: i64, n: i64) {
-    if s <= -2 { for i in 0..n { push(st, cell(st, s, o + i)); } return; }
-    let base = st.stos[s].first + o;
-    if base + n > st.heap.len { for i in 0..n { push(st, hget(st, base + i)); } return; }
-    for i in 0..n {   // (push, inline: a large value's cells are many)
-        let c = st.heap[base + i];
-        if st.sp < st.vs.len { st.vs[st.sp] = c; } else { st.vs.push(c); }
-        st.sp++;
-    }
+    while st.vs.len < st.sp + n { st.vs.push(unit_cell()); }
+    Memory::read(s, o, st.vs[st.sp..st.sp + n]);
+    st.sp += n;
 }
 
 // Pops n cells into (s, o).
 fn store(st: St&, s: i64, o: i64, n: i64) {
-    if s <= -2 {
-        let top = st.sp - n;
-        for i in 0..n { put(st, s, o + i, st.vs[top + i]); }
-        st.sp = top;
-        return;
-    }
-    let base = st.stos[s].first + o;
-    let top = st.sp - n;
-    let fits = base + n <= st.heap.len;
+    let first = st.sp - n;
     for i in 0..n {
-        let c = st.vs[top + i];
-        if c.s != -1 { note(st, s, c); own(st, s, o + i, c); }   // (a scalar names no storage)
-        if fits { st.heap[base + i] = c; } else { hset(st, base + i, c); }
+        let c = st.vs[first + i];
+        if c.s != -1 { note(st, s, c); if s > -2 { own(st, s, o + i, c); } }   // (a scalar names no storage)
     }
-    st.sp = top;
+    Memory::write(s, o, st.vs[first..st.sp]);
+    st.sp = first;
 }
 
 // The bits of the scalar on top of the value stack, popped.
