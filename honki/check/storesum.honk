@@ -7,6 +7,7 @@
 // parameters its initializer names, and a call carries its callee's
 // summary over to its arguments, to a fixpoint.
 namespace hchk;
+import .destroot;
 import syntax.ast;
 import .types;
 import .carried;
@@ -332,7 +333,7 @@ fn apply_summary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv
         if dx < 0 { continue; }
         if !into && lit_holders_store(g, a, f, recv, args, d, sm, dx) { continue; }
         if !into { continue; }
-        outlives_store(g, a, src, f, recv, args, d, sm, dx);
+        outlives_store(g, a, src, e, f, recv, args, d, sm, dx);
         // The local holding the holders: a reference argument's own; a
         // view's, the array it views.
         var k = -1;
@@ -394,14 +395,24 @@ fn store_from_args(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List,
 // What f's summary stores into its parameter d (given dx), from the
 // parameters in mask sm, must outlive what dx refers to (§9.1): a view
 // held by value, or the storage a reference argument names.
-fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
+fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
     // (a call back into the function: its cycle's own rule judges it, §7.8)
     if failed(g) || f == g.cur { return; }
     let fi = g.fns[f];
-    var dest = owner(g, a, strip_lend(a, dx));
+    let px = strip_lend(a, dx);
+    var dest = owner(g, a, px);
     // (storage a conditional names: what it stores outlives either, §9.2)
     if branch_place(g, a, dx) { let b1, b2 = branch_owners(g, a, dx); dest = if b2.name != -2 && b2.depth < b1.depth { b2 } else { b1 }; }
+    // An argument that may name or view any of several storages: the
+    // store may land in the outermost (destroot.honk).
+    let sl = g.nty[px] >= 0 && g.types[settle(g, g.nty[px])].k == TK.Slice;
+    let outer = if sl { dest_root(g, a, px) } else { dest_owner(g, a, px) };
+    let via = outer.name >= 0 && outer.depth < dest.depth && outer.depth < (if sl { root(g, a, px) } else { owner(g, a, px) }).depth;
+    if via { dest = outer; }
     if dest.name == -2 && dest.depth < 0 { return; }
+    // (storage that holds no reference or slice keeps none, §9.1)
+    let dt = g.types[settle(g, g.pinfo[fi.first + d].ty)];
+    if (dt.k == TK.Slice || dt.k == TK.Ref) && !holds_view(g, dt.a) { return; }
     for s in 0..fi.n {
         if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
         let sx = arg_at(a, recv, args, s);
@@ -410,9 +421,25 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
         let st = g.types[pt];
         var r = static_root();
         if st.k == TK.Ref && !holds_view(g, st.a) { let px = strip_lend(a, sx); if is_place(g, a, px) { r = owner(g, a, px); } }
-        else if st.k != TK.Ref && holds_view(g, pt) { r = root(g, a, sx); }
+        else if st.k != TK.Ref && holds_view(g, pt) {
+            // (what a slice's elements hold, read out of what it views, §9.5)
+            r = if via && st.k == TK.Slice && holds_view(g, st.a) { elems_root(g, a, strip_lend(a, sx)) } else { arg_view_root(g, a, sx, pt) };
+        }
+        else if st.k == TK.Ref { r = held_root(g, a, strip_lend(a, sx)); }   // (what the storage a reference names holds, §9.5)
         else { continue; }
-        if r.depth <= dest.depth || r.name < 0 { continue; }
+        // A temporary lasts for its statement: it outlives only what is in
+        // a scope the statement opens (§9.2).
+        if r.name == -1 { if dest.name == -1 || dest.depth > r.depth { continue; } }
+        else if r.depth <= dest.depth || r.name < 0 { continue; }
+        // Through an argument that may lead to several storages: at the
+        // call, naming the one the value does not outlive.
+        if via {
+            var m: u8[>..] = [];
+            let rn = stored_name(a, src, r);
+            format(m, f"call {name_text(a, src, fi.name)} stores a reference rooted at {rn} through its parameter {name_text(a, src, g.pinfo[fi.first + d].name)}, whose argument may point into {name_text(a, src, outer.name)}, which {rn} does not outlive");
+            error(g, a.nodes[e].pos, m);
+            return;
+        }
         // Reported where the store is, naming what it stores there, as a
         // body checked for this call would (else at the argument).
         let t = top_at(g, a, a.decls[fi.decl].pos);
@@ -428,6 +455,14 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
         error(g, a.nodes[sx].pos, m);
         return;
     }
+}
+
+// The root of argument x given for a view parameter of type pt: an array
+// made for it (a literal, empty or not, or an interpolated literal's
+// text) is a temporary of the statement (§4.2, §9.2).
+fn arg_view_root(g: Prog&, a: hast::Ast&, x: i64, pt: i64) -> Root {
+    if g.types[settle(g, pt)].k == TK.Slice { match a.nodes[x].e { ArrayLit _ => { return Root { depth: g.depth, name: -1 }; }, FStr _ => { return Root { depth: g.depth, name: -1 }; }, _ => {} } }
+    return root(g, a, x);
 }
 
 fn add_store(g: Prog&, k: i64, r: Root) {
