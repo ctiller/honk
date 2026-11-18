@@ -16,7 +16,8 @@ on that order:
 (`docs/design/07.2-diagnostics.md` orders diagnostics by a breadth-first
 traversal of the imports; nothing makes that the initialization order.)
 `honki` (`honki/load.honk` `init_fixed`) abstains where an initializer
-reads a global of a file imports do not order relative to its own.
+reads a global of a file imports do not order relative to its own, taking
+a file on an import cycle as ordered with no other.
 
 Fix (undecided): state the order (e.g. a depth-first postorder of the
 imports in source order, or the §7.2 traversal reversed), or make such a
