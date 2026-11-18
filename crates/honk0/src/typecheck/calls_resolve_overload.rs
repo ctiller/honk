@@ -98,11 +98,12 @@ impl<'a> TypeCheck<'a> {
             None
         };
         for (i, a) in c_args.into_iter().enumerate() {
-            let branch = is_branch_construct(self.ast, a);
+            let branch = nomatch.is_none() && is_branch_construct(self.ast, a);
             let want = single
                 .filter(|_| branch || matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
                 .and_then(|f| self.ast.functions[f].params.get(i + off).and_then(|p| p.ty))
                 .map(|pt| self.subst_env(pt, envs[0]))
+                .filter(|&pt| !branch || !matches!(self.ast.types[pt].kind, TypeKind::Ref { .. }))
                 .map(|pt| {
                     if branch {
                         pt
