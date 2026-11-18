@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::token::IntStorage;
+use crate::token::{ArrayKind, IntStorage};
 
 use super::diag_subst::is_branch_construct;
 use super::state::*;
@@ -73,15 +73,36 @@ impl<'a> TypeCheck<'a> {
         }
         let mut v = Val::default();
 
-        if a.ty.is_some()
-            && b.ty.is_some()
-            && self.is_untyped_empty_array(a.ty) != self.is_untyped_empty_array(b.ty)
-            && wantvalue
+        // Keep the probe open until the whole construct can be checked with
+        // its sibling's element type; each branch still owns its temporary.
+        let empty_sibling = if self.is_untyped_empty_array(a.ty) {
+            b.ty
+        } else if self.is_untyped_empty_array(b.ty) {
+            a.ty
+        } else {
+            None
+        };
+        if let Some(t) = empty_sibling
+            && !self.is_untyped_empty_array(Some(t))
+            && matches!(
+                self.ast.types[t].kind,
+                TypeKind::Array { .. } | TypeKind::Slice { .. }
+            )
         {
-            self.error(at, "cannot infer the element type of []: a [] branch takes none from the other branches (§6.4)");
-        }
-
-        if let (Some((alo, ahi)), Some((blo, bhi))) = (Self::int_consts(a), Self::int_consts(b)) {
+            v.ty = Some(match self.ast.types[t].kind {
+                TypeKind::Array {
+                    sub,
+                    akind: ArrayKind::Fixed,
+                    ..
+                } if self.array_size(t) != 0 => {
+                    self.ast
+                        .array_of(sub, ArrayKind::Var, self.ast.nodes[at].line, 0)
+                }
+                _ => t,
+            });
+        } else if let (Some((alo, ahi)), Some((blo, bhi))) =
+            (Self::int_consts(a), Self::int_consts(b))
+        {
             self.rely_on_named(a, at);
             self.rely_on_named(b, at);
             v.ty = if self.type_eq(a.ty.unwrap(), b.ty.unwrap()) {
@@ -486,9 +507,8 @@ impl<'a> TypeCheck<'a> {
         self.joinpath = saved_joinpath;
         self.cur.joinprobes -= 1;
 
-        // A branch whose value is a call typed by a generic's default takes
-        // its type from a sibling branch of known type instead (§7.1).
-        if let Some(t) = self.sibling_for_default(x) {
+        // Recheck unresolved literals and defaulted calls with sibling context.
+        if let Some(t) = self.sibling_context(x, v.ty) {
             self.restore_flow(&entry);
             self.cur.pendingwarnings.truncate(warnbase);
             self.cur.growlog.truncate(growbase);
@@ -533,11 +553,17 @@ impl<'a> TypeCheck<'a> {
         self.temp_copy(v)
     }
 
-    /// For an `if` or `match` with a branch valued by a call whose generic
-    /// fell back to its default: the type of a sibling branch that is known.
-    fn sibling_for_default(&self, x: NodeId) -> Option<TypeId> {
+    /// Context supplied by siblings to empty arrays or defaulted calls.
+    fn sibling_context(&self, x: NodeId, joined: Option<TypeId>) -> Option<TypeId> {
         let mut tails = Vec::new();
         self.branch_tails(x, &mut tails);
+        if tails
+            .iter()
+            .any(|&t| self.is_untyped_empty_array(self.ast.nodes[t].expr_type))
+            && joined.is_some_and(|t| !self.is_untyped_empty_array(Some(t)))
+        {
+            return joined;
+        }
         let defaulted = |n: NodeId| self.defaulted_calls.contains(&n);
         if !tails.iter().any(|&t| defaulted(t)) {
             return None;
@@ -562,7 +588,7 @@ impl<'a> TypeCheck<'a> {
                     self.branch_tails(b, out);
                 }
             }
-            NodeKind::Block { tail: Some(t), .. } => out.push(*t),
+            NodeKind::Block { tail: Some(t), .. } => self.branch_tails(*t, out),
             NodeKind::Block { .. } => {}
             _ => out.push(x),
         }
