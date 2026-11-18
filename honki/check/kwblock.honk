@@ -10,6 +10,8 @@ import .stmt;
 import .roots;
 import .floats;
 import .litjoin;
+import .optional;
+import .linear;
 
 // A `block` counts in g.loops as this many loops: a break target that a
 // continue passes through (§6.4).
@@ -38,9 +40,13 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
     let nm = g.narrowed.len;
     let em = g.empties.len;
     if want < 0 && lit_leaves(a, tail) { mark_empties(g, a, tail); }   // (a [] tail takes the breaks' type, §6.4)
+    let lbp = loop_breaks_begin(g);
     let t = check_block(g, a, src, stmts, tail, want);
     g.empties.resize(em);
-    g.narrowed.resize(nm);   // (a break may leave it before what it narrowed, §3.8)
+    // What holds past it holds at its end and at every break (§6.4).
+    if t != g.t_never { loop_break_note(g); }
+    g.narrowed.resize(nm);
+    loop_breaks_end(g, lbp);
     let blo = g.brk_lm; let bhi = g.brk_n;
     g.brk_n = g.brk_lm; g.brk_lm = blm;
     g.kb = kb; g.kb_loops = kl; g.kb_depth = kd;
@@ -57,6 +63,16 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
     // Array values join at their shape (§6.4 rule 5).
     let sj = tail_shape(g, a, src, tail, t, vt, blo, bhi);
     if sj >= 0 { return sj; }
+    // Stored fixed arrays of different lengths join at an owned T[], each
+    // copied into it (§6.4 rule 5), the breaks then carrying its cells.
+    let ut = g.types[settle(g, t)]; let uv = g.types[vt];
+    if (ut.k == TK.Array || (ut.k == TK.Arr && ut.b == A_VAR)) && (uv.k == TK.Array || (uv.k == TK.Arr && uv.b == A_VAR)) && settle(g, ut.a) == settle(g, uv.a) && !widens(g, settle(g, t), vt) {
+        let j = if ut.k == TK.Arr { settle(g, t) } else { join(g, a, src, a.nodes[tail].pos, settle(g, t), vt) };
+        if failed(g) { return g.t_unit; }
+        for i in blo..bhi { let x = g.brk_vals[i]; conv_branch(g, x, settle(g, g.nty[x]), j); g.nx[g.brk_es[i]] = size(g, j); }
+        conv_branch(g, tail, settle(g, t), j);
+        return j;
+    }
     // References beside their pointee's value read as that value (§3.8).
     // (The breaks have sized their values already: as the reference's.)
     if g.types[vt].k == TK.Ref && settle(g, g.types[vt].a) == settle(g, t) && size(g, t) == size(g, vt) {
@@ -68,6 +84,7 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
     // (A literal tail adapts to the breaks' type, as at a destination.)
     let tt = if !widens(g, t, vt) && adapts(g, a, src, tail) { check(g, a, src, tail, vt) } else { t };
     if !widens(g, tt, vt) && !failed(g) { mismatch(g, a, src, a.nodes[tail].pos, vt, tt); }
+    conv_branch(g, tail, tt, vt);
     return vt;
 }
 
@@ -87,6 +104,20 @@ fn break_join(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64) -> bool
     for i in g.brk_lm..g.brk_n { if !adapts(g, a, src, g.brk_vals[i]) { return false; } }
     g.brk_ty = t;
     for i in g.brk_lm..g.brk_n { let x = g.brk_vals[i]; conv(g, x, check(g, a, src, x, t), t); }
+    return true;
+}
+
+// A break's stored fixed array v (type t) beside earlier breaks' of
+// another length: all join at an owned T[], each copied into it (§6.4
+// rule 5), the earlier breaks then carrying its cells.
+fn stored_break_join(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64) -> bool {
+    if g.brk_n == g.brk_lm || failed(g) { return false; }
+    let u = g.types[g.brk_ty]; let w = g.types[t];
+    if !((u.k == TK.Array || (u.k == TK.Arr && u.b == A_VAR)) && (w.k == TK.Array || (w.k == TK.Arr && w.b == A_VAR)) && settle(g, u.a) == settle(g, w.a)) { return false; }
+    let j = if w.k == TK.Arr { t } else { join(g, a, src, a.nodes[v].pos, g.brk_ty, t) };
+    if failed(g) || g.types[j].k != TK.Arr { return false; }
+    for i in g.brk_lm..g.brk_n { let x = g.brk_vals[i]; conv_branch(g, x, settle(g, g.nty[x]), j); g.nx[g.brk_es[i]] = size(g, j); }
+    g.brk_ty = j;
     return true;
 }
 
@@ -116,6 +147,13 @@ fn join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> 
     let u = g.types[x];
     let v = g.types[y];
     if (u.k == TK.Variant || u.k == TK.Enum) && (v.k == TK.Variant || v.k == TK.Enum) && u.a == v.a { return mk(g, TK.Enum, u.a, 0); }
+    // Fixed arrays of one element type and different lengths join at an
+    // owned T[], the selected one copied into it (§6.4 rule 5, §4.1).
+    // (Linear elements would move instead: honki does not define that yet.)
+    if u.k == TK.Array && v.k == TK.Array && settle(g, u.a) == settle(g, v.a) {
+        if linear(g, u.a) { unsupported(g, pos, "fixed arrays of linear elements joined at T[]"); return x; }
+        return mk3(g, TK.Arr, u.a, A_VAR, 4294967295);
+    }
     if !failed(g) {
         var m: u8[>..] = [];
         m.append("branches have mismatched types: ");
@@ -148,6 +186,24 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
         let other = if t == g.t_null { f } else { t };
         if other == g.t_never || other == g.t_null || widens(g, other, want) || settle(g, other) == settle(g, g.types[want].a) { return want; }
     }
+    // At a fixed array's destination, array branches of other lengths do
+    // not widen: the offending branch is reported (§6.4 rule 5, tools §7.2).
+    if want >= 0 && t >= 0 && f >= 0 && g.types[settle(g, want)].k == TK.Array && g.types[t].k == TK.Array && g.types[f].k == TK.Array && t != f && !failed(g) {
+        let bad = if settle(g, want) == t { eb } else { tb };
+        mismatch(g, a, src, a.nodes[bare_tail(a, bad)].pos, settle(g, want), if bad == eb { f } else { t });
+        return want;
+    }
+    // Arrays at a slice's destination join as that slice, viewing the
+    // selected one (§6.4 rule 7).
+    if want >= 0 && t >= 0 && f >= 0 && g.types[settle(g, want)].k == TK.Slice && g.types[t].k == TK.Array && g.types[f].k == TK.Array {
+        let e = settle(g, g.types[settle(g, want)].a);
+        // (branches all literals are literal-like instead, rule 6)
+        if settle(g, g.types[t].a) == e && settle(g, g.types[f].a) == e && (is_place(g, a, bare_tail(a, tb)) || is_place(g, a, bare_tail(a, eb))) {
+            view_branch(g, a, tb); view_branch(g, a, eb);
+            conv_branch(g, tb, t, settle(g, want)); conv_branch(g, eb, f, settle(g, want));
+            return settle(g, want);
+        }
+    }
     var j = join(g, a, src, pos, t, f);
     var tt = t;
     var ft = f;
@@ -162,9 +218,23 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
         tt = check(g, a, src, tb, f);
         if !failed(g) { j = f; }
     }
-    conv(g, tb, tt, j);
-    conv(g, eb, ft, j);
+    conv_branch(g, tb, tt, j);
+    conv_branch(g, eb, ft, j);
     return j;
+}
+
+// A fixed array branch b viewed as the slice its if joins at (§6.4 rule
+// 7): storage it names; an array it builds (a literal, a call's value) is
+// a temporary of the branch, which the view does not outlive (§9.2);
+// honki does not define other shapes here yet.
+fn view_branch(g: Prog&, a: hast::Ast&, b: i64) {
+    let x = bare_tail(a, b);
+    if failed(g) || is_place(g, a, x) { return; }
+    match a.nodes[x].e {
+        ArrayLit _ => { error(g, a.nodes[x].pos, "the block's value is a slice rooted at a temporary, which does not outlive it"); },
+        Call _ => { error(g, a.nodes[x].pos, "the block's value is a slice rooted at a temporary, which does not outlive it"); },
+        _ => { unsupported(g, a.nodes[x].pos, "a slice viewing an array branch that names no storage"); },
+    }
 }
 
 // A branch `{ e }`'s e, else the branch.

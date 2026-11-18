@@ -20,6 +20,7 @@ import .shrinks;
 import .generic;
 import .funval;
 import .array;
+import .optional;
 
 let G_LET: i64 = 0;
 let G_ATOMIC: i64 = 2;
@@ -43,6 +44,39 @@ fn collect_global(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, kind: hast:
     g.globals.push(GInfo { decl: d, name: nm, kind: k, ty: -1, tn: ty, init: init, off: 0, frame: 0 });
 }
 
+// The globals in initialization order (§11.1): imported files first
+// (Prog.finit), each file's in declaration order.
+fn global_order(g: Prog&, a: hast::Ast&) {
+    var n = 0;
+    if g.finit.len == 0 { for i in 0..g.globals.len { put_order(g, n, i); n++; } return; }
+    for fi in 0..g.finit.len {
+        let f = g.finit[fi];
+        let from = g.fstarts[f];
+        let to = if f + 1 < g.fstarts.len { g.fstarts[f + 1] } else { 9223372036854775807 };
+        for i in 0..g.globals.len { let p = a.decls[g.globals[i].decl].pos; if p >= from && p < to { put_order(g, n, i); n++; } }
+    }
+}
+
+// Whether imports fix the order of global i's and j's initializers
+// (§11.1): the same file's run in declaration order, and a file's after
+// those it imports (load.honk init_fixed); other files' order is not
+// written, and honki takes no verdict from the one it uses.
+fn init_order_fixed(g: Prog&, a: hast::Ast&, i: i64, j: i64) -> bool {
+    let n = g.fstarts.len;
+    if g.fpre.len != n * n { return true; }   // (one order throughout)
+    let x = file_at(g, a.decls[g.globals[i].decl].pos);
+    let y = file_at(g, a.decls[g.globals[j].decl].pos);
+    return x == y || g.fpre[x * n + y] || g.fpre[y * n + x];
+}
+
+fn file_at(g: Prog&, pos: i64) -> i64 {
+    var m = 0;
+    for k in 0..g.fstarts.len { if g.fstarts[k] <= pos { m = k; } }
+    return m;
+}
+
+fn put_order(g: Prog&, n: i64, i: i64) { if n < g.gorder.len { g.gorder[n] = i; } else { g.gorder.push(i); } }
+
 fn find_global(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
     var best = -1;
     var br = 99;
@@ -58,12 +92,14 @@ fn find_global(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
 // Checks every initializer, in declaration order, and lays the globals
 // out in their storage.
 fn check_globals(g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    for i in 0..g.globals.len {
+    global_order(g, a);
+    for oi in 0..g.globals.len {
+        let i = g.gorder[oi];
         if failed(g) { return; }
         let gi = g.globals[i];
         // An initializer declaring nested functions or blocks is their
         // enclosing function: they name its locals (§7.5, §11.1).
-        g.cur = init_owner(g, a, i);
+        g.cur = init_owner(g, a, i); g.ginit = i;
         g.frame = 0;
         g.depth = 1;
         g.ret = g.t_unit;
@@ -75,7 +111,13 @@ fn check_globals(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             t = resolve(g, a, src, gi.tn);
             root_global(g, a, src, a.decls[gi.decl].pos, t);
             if failed(g) { return; }
-            expect(g, a, src, gi.init, t);
+            if g.types[t].k == TK.Opt {
+                // null, a reference, an optional, or storage to name (§3.8).
+                let it = check(g, a, src, gi.init, t);
+                if !failed(g) && !widens(g, it, t) && !(settle(g, it) == g.types[t].a && is_place(g, a, gi.init)) { mismatch(g, a, src, a.nodes[gi.init].pos, t, it); }
+                ro_store(g, a, src, gi.init, t);   // (a constant's storage, §9.5)
+            }
+            else { expect(g, a, src, gi.init, t); ro_store(g, a, src, gi.init, t); }   // (a writable slot takes no read-only view, §9.5)
         }
         else { t = settle(g, check(g, a, src, gi.init, -1)); g.globals[i].fadapt = gi.kind != G_ATOMIC && t == g.t_f64 && float_adapts(g, a, gi.init); }
         // Its shrinks, judged as a function body's (§5.1, §5.2).
@@ -83,7 +125,7 @@ fn check_globals(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         g.shrinks.resize(sm); g.held.resize(hm); g.hwhy.resize(wm);
         g.scopes.resize(mark);
         if g.cur >= 0 { g.fns[g.cur].frame = g.frame; }
-        g.cur = -1;
+        g.cur = -1; g.ginit = -1;
         if failed(g) { return; }
         // A constant zero divisor is an error where it is written; other
         // failures are the initializer's at its run (§11.1).
@@ -116,10 +158,15 @@ fn check_global(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, i: i64) -> i6
         res(g, e, R_GLOBAL, i);
         return set(g, e, resolve(g, a, src, gi.tn));
     }
+    if gi.tn < 0 && g.ginit >= 0 && !init_order_fixed(g, a, g.ginit, i) {
+        // (Whether its type is known yet turns on an order not written.)
+        unordered(g, a, src, a.nodes[e].pos, g.ginit, i);
+        return g.t_unit;
+    }
     if gi.ty < 0 {
         // Its type comes from an initializer not checked yet.
         var m: u8[>..] = [];
-        format(m, f"variable {name_text(a, src, gi.name)} may be used before it is assigned: globals initialize in declaration order");
+        format(m, f"variable {name_text(a, src, gi.name)} may be used before it is assigned: globals initialize in declaration order, imported files first");
         error(g, a.nodes[e].pos, m);
         return g.t_unit;
     }
@@ -130,12 +177,25 @@ fn check_global(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, i: i64) -> i6
         return g.t_unit;
     }
     res(g, e, R_GLOBAL, i);
+    // A narrowed optional reads as its reference (§3.8).
+    if g.types[gi.ty].k == TK.Opt && narrowed(g, GNARROW + i) { g.nref[e] = true; return set(g, e, g.types[gi.ty].a); }
     return set(g, e, gi.ty);
+}
+
+// Global i's initializer names global j, of a file imports do not order
+// relative to its own: honki abstains.
+fn unordered(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, i: i64, j: i64) {
+    var m: u8[>..] = [];
+    format(m, f"the initializer of {name_text(a, src, g.globals[i].name)} reads {name_text(a, src, g.globals[j].name)}, of a file whose initialization order relative to its own no import fixes");
+    unsupported(g, pos, m);
 }
 
 // `x.m(args)` on atomic global i.
 fn check_atomic(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, i: i64, name: i64, args: hast::List) -> i64 {
-    let t = g.globals[i].ty;
+    if g.ginit >= 0 && !init_order_fixed(g, a, g.ginit, i) { unordered(g, a, src, a.nodes[e].pos, g.ginit, i); return g.t_unit; }
+    // (one whose initializer is not checked yet has its written type, §11.1)
+    let t = if g.globals[i].ty >= 0 || g.globals[i].tn < 0 { g.globals[i].ty } else { resolve(g, a, src, g.globals[i].tn) };
+    if t < 0 { unsupported(g, a.nodes[e].pos, "an atomic whose type is not known yet"); return g.t_unit; }
     let m = name_text(a, src, name);
     let pos = a.nodes[e].pos;
     var op = 0;
