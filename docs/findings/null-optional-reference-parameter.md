@@ -13,5 +13,6 @@ pass void? as i64?&"); `honki` now reports `does not define this yet`.
 
 Options: a reference parameter to an optional takes `null` as a read-only
 temporary (the case stands; the plain call is accepted too), or it takes
-only a place (the case's last four lines are errors and move to rejection
+only a place (the case's two calls passing `null` to a reference, lines 75-76,
+are errors and move to rejection
 cases).
