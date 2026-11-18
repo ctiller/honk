@@ -7,11 +7,12 @@ demand's contracts, but not how an implementation is matched to its
 demand nor whether its result type, its parameters' types, or a demanded
 field's type must equal the demand's.
 
-Evidence: `honki/check/demands.honk` pairs a demand only with the body of
-its written parameter types, and with `fn f(x: i64) -> i64;` and
-`fn f(x: i64) -> bool { ... }` reports "does not define this yet"; it
-still pairs `struct S { x: i64, .. }` with `struct S { x: bool }` by field
-name alone.
+Evidence: `honki/check/demands.honk` pairs a demand only with a body of
+its name and identical written signature, and an open struct only with a
+concrete one declaring each demanded field with its written type; a
+demand beside a function of its name with another signature (`fn f(x:
+i64) -> i64;` and `fn f(x: bool) -> i64 { 2 }`), or a demanded field
+typed otherwise, is reported as "does not define this yet".
 
 Options: (a) the implementation's signature (or field type) must equal
 the demand's, else a compile error; (b) it must convert to it (a result
