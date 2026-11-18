@@ -20,8 +20,9 @@ import .decls;
 // in the function whose body is body, source [from, to) and nodes
 // nodes[nlo..nhi]; and the first place the region names it, or -1.
 fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off: i64, name: i64, is_ref: bool, level: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool, bool, i64 {
-    // The places it is named: as the local, or (a capture) in a nested
-    // function or function value by its name.
+    // The places it is named: where a name resolves to it, as this
+    // function's local or as a capture of its declaration (in a nested
+    // function, or a function value's checked copies), never by name alone.
     var ms: i64[>..] = [];
     var nested: i64[>..] = [];   // pairs: the ranges of nested functions and function values
     for k in nlo..nhi {
@@ -33,37 +34,48 @@ fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off
             _ => {},
         }
     }
-    for k in nlo..nhi {
+    for k in 0..a.nodes.len {
         let n = a.nodes[k];
         if n.pos < from || n.pos >= to { continue; }
         match n.e {
             Ident q => {
                 if q.name.parts != 1 || !same_name(a, src, q.name.tok, name) { continue; }
-                let mine = if level == 0 { g.nres[k] == R_LOCAL && g.naux[k] == off } else { g.nres[k] == R_UPVAL && g.nx[k] == level };
-                if mine || in_ranges(nested[..], n.pos) { ms.push(n.pos); }
+                var mine = false;
+                if g.nres[k] == R_UPVAL { let u = g.ncapture[k]; mine = u >= 0 && u < g.snaps.len && g.snaps[u].name == name; }
+                else if g.nres[k] == R_LOCAL { mine = level == 0 && k >= nlo && k < nhi && g.naux[k] == off && !in_ranges(nested[..], n.pos); }
+                if mine { ms.push(n.pos); }
             },
             _ => {},
         }
     }
     var captured = false;
     for p in ms { if in_ranges(nested[..], p) { captured = true; } }
-    // The calls that may read it: of a nested function naming it, or of a
+    // The nested functions that read it, directly or through those they
+    // name (a call, or one passed as a function value): their ranges, to a
+    // fixpoint.
+    var rd: i64[>..] = [];
+    var grew = true;
+    while grew {
+        grew = false;
+        var i = 0;
+        while i + 1 < nested.len {
+            let lo = nested[i];
+            let hi = nested[i + 1];
+            i += 2;
+            if in_ranges(rd[..], lo) { continue; }
+            if named_in(ms[..], lo, hi) || names_reader(g, a, src, rd[..], lo, hi) { rd.push(lo); rd.push(hi); grew = true; }
+        }
+    }
+    // The places that may read it so: naming such a function, or calling a
     // function value where one names it.
     for k in nlo..nhi {
         let n = a.nodes[k];
         if n.pos < from || n.pos >= to { continue; }
-        match n.e {
-            Call c => {
-                var reads = captured && g.nres[c.callee] == R_LOCAL;
-                if g.nres[k] == R_FN && g.naux[k] >= 0 && g.naux[k] < g.fns.len {
-                    let f = g.fns[g.naux[k]];
-                    let d = if f.tmpl >= 0 { g.fns[f.tmpl].decl } else { f.decl };
-                    if d >= 0 && named_in(ms[..], a.decls[d].pos, a.decls[d].end) { reads = true; }
-                }
-                if reads { ms.push(n.pos); }
-            },
-            _ => {},
-        }
+        var reads = false;
+        let fr = fn_range_lo(g, a, src, k);
+        if fr >= 0 && in_ranges(rd[..], fr) { reads = true; }
+        match n.e { Call c => { if captured && g.nres[c.callee] == R_LOCAL { reads = true; } }, _ => {} }
+        if reads { ms.push(n.pos); }
     }
     var lv = Live { w: w, off: off, name: name, is_ref: is_ref, level: level, w_in: false, w_out: false };
     // (a captured local lives on in its own function after this one)
@@ -76,6 +88,39 @@ fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off
 }
 
 struct Live { w: i64, off: i64, name: i64, is_ref: bool, level: i64, w_in: bool, w_out: bool }
+
+// The start of the declaration of the function node k names (a call of
+// it, or its name as a value), or -1.
+fn fn_range_lo(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) -> i64 {
+    // (a function named as a value, §7.6: the nearest declared before it)
+    match a.nodes[k].e {
+        Ident q => {
+            if g.nres[k] != R_FN && g.nres[k] != R_LOCAL && g.nres[k] != R_UPVAL && g.nres[k] != R_GLOBAL && q.name.parts == 1 {
+                var best = -1;
+                for d in 0..a.decls.len {
+                    match a.decls[d].d { Fn f => { if f.f.name.tok >= 0 && a.decls[d].pos < a.nodes[k].pos && a.decls[d].pos > best && same_name(a, src, f.f.name.tok, q.name.tok) { best = a.decls[d].pos; } }, _ => {} }
+                }
+                return best;
+            }
+        },
+        _ => {},
+    }
+    if g.nres[k] != R_FN || g.naux[k] < 0 || g.naux[k] >= g.fns.len { return -1; }
+    let f = g.fns[g.naux[k]];
+    let d = if f.tmpl >= 0 { g.fns[f.tmpl].decl } else { f.decl };
+    return if d >= 0 { a.decls[d].pos } else { -1 };
+}
+
+// Whether [lo, hi) names a function whose declaration starts a range in rs.
+fn names_reader(g: Prog&, a: hast::Ast&, src: const u8[:], rs: const i64[:], lo: i64, hi: i64) -> bool {
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.pos >= hi { continue; }
+        let fr = fn_range_lo(g, a, src, k);
+        if fr >= 0 && in_ranges(rs, fr) { return true; }
+    }
+    return false;
+}
 
 fn in_ranges(rs: const i64[:], p: i64) -> bool {
     var i = 0;
