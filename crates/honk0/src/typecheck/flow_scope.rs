@@ -29,7 +29,7 @@ impl<'a> TypeCheck<'a> {
                 let hidden_by_value = stmts.iter().enumerate().any(|(j, &s)| {
                     j > i
                         && j <= bp.idx
-                        && matches!(self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
+                        && matches!(&self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
                             if names.iter().any(|n| n == name))
                 });
                 if !hidden_by_value {
