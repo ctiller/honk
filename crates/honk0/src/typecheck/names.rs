@@ -147,9 +147,12 @@ impl<'a> TypeCheck<'a> {
             })
     }
 
-    /// Whether a type declaration in an active block has entered scope after
-    /// the matching local variable declaration (§11.1).
+    /// Whether a block's local type is the innermost meaning of this value
+    /// name (§11.1).
     pub fn block_type_hides_var(&self, name: &str, v: VarDefId) -> bool {
+        if name.contains("::") {
+            return false;
+        }
         let base = self.frames.last().map_or(0, |f| f.scopebase);
         self.blockpos
             .iter()
@@ -158,25 +161,36 @@ impl<'a> TypeCheck<'a> {
                 let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
                     return false;
                 };
-                stmts.iter().take(bp.idx + 1).any(|s| {
+                let ty = stmts.iter().enumerate().find_map(|(i, s)| {
                     let declared = match self.ast.nodes[*s].kind {
-                        NodeKind::StructDecl(i) => {
-                            Some((&self.ast.structs[i].name, self.ast.nodes[*s].line))
-                        }
-                        NodeKind::EnumDecl(i) => {
-                            Some((&self.ast.enums[i].name, self.ast.nodes[*s].line))
-                        }
-                        NodeKind::AliasDecl(i) => {
-                            Some((&self.ast.aliases[i].name, self.ast.nodes[*s].line))
-                        }
-                        _ => self
-                            .local_type_names
-                            .get(s)
-                            .map(|n| (n, self.ast.nodes[*s].line)),
+                        NodeKind::StructDecl(i) => Some(self.ast.structs[i].name.as_str()),
+                        NodeKind::EnumDecl(i) => Some(self.ast.enums[i].name.as_str()),
+                        NodeKind::AliasDecl(i) => Some(self.ast.aliases[i].name.as_str()),
+                        _ => self.local_type_names.get(s).map(String::as_str),
                     };
-                    declared
-                        .is_some_and(|(n, line)| n == name && later(line, self.ast.vardefs[v].line))
-                })
+                    (declared == Some(name)).then_some(i)
+                });
+                let Some(type_idx) = ty else {
+                    return false;
+                };
+                let type_depth = bp.scopeidx as i32 + 1;
+                if self.ast.vardefs[v].depth > type_depth {
+                    return false;
+                }
+                let delayed = stmts[..type_idx].iter().any(|s| {
+                    matches!(&self.ast.nodes[*s].kind, NodeKind::VarDecl { names, .. }
+                        if names.iter().any(|n| n == name))
+                });
+                if delayed && bp.idx < type_idx {
+                    return false;
+                }
+                let later_value = stmts.iter().enumerate().any(|(i, s)| {
+                    i > type_idx
+                        && i <= bp.idx
+                        && matches!(self.ast.nodes[*s].kind, NodeKind::VarDecl { .. })
+                        && self.ast.nodes[*s].defs.contains(&v)
+                });
+                !later_value
             })
     }
 
