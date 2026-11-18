@@ -1,0 +1,138 @@
+// Stores relative to a pool (language §3.9): what a stored reference
+// points into, which must be that pool.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .nested;
+import .instances;
+
+// A reference v stored into storage relative to pool `code` (language
+// §3.9): it must point into that pool. What v is rooted at is judged where
+// it shows: an element of a pool member's result, a value of a
+// pool-relative type, or storage a local of this function owns, which is
+// no pool but where an inline handler captures it as one.
+fn into_pool(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, code: i64) {
+    if failed(g) || v < 0 { return; }
+    var at = -1;   // what it points into: a pool's code, or -2 for no pool
+    var x = v;
+    match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
+    let t = g.nty[x];
+    if t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt) && g.types[t].d != 0 { at = g.types[t].d; }
+    var base = x;
+    var steps = 0;
+    while at == -1 && steps < 64 {
+        steps++;
+        match a.nodes[base].e {
+            // A reference read out of storage points wherever it was set.
+            Index i => { if stored_ref(g, base) { break; } base = i.obj; },
+            Dot d => { if stored_ref(g, base) { break; } base = d.obj; },
+            Call _ => { at = pool_at(g, base); break; },
+            Ident _ => {
+                let k = scope_of(g, base);
+                // (a local is the pool only where an inline handler installed
+                // around it returns it from the pool's member)
+                let ic = inst_of_cap(g, g.insts[(code - 1) / 65536].cap);
+                let named = ic < 0 || g.insts[g.types[ic].a].han >= 0;
+                // (the local's declaration: this function's, or one it captures)
+                var btok = -1;
+                var bref = true;
+                if k >= 0 { btok = g.scopes[k].name; bref = g.scopes[k].is_ref; }
+                else if upvalue_scope(g, base) >= 0 { let sc = g.snaps[upvalue_scope(g, base)]; btok = sc.name; bref = sc.is_ref; }
+                if btok >= 0 && !bref && base != x && (named || !inline_pool(g, a, src, g.insts[g.types[ic].a].node, code, x, base, btok)) { at = -2; }
+                // (an array a reference parameter names, indexed: the caller's, not the pool)
+                var direct = false;
+                match a.nodes[x].e { Index i => { direct = i.obj == base; }, _ => {} }
+                if k >= 0 && g.scopes[k].is_ref && direct && g.cur >= 0 && param_named(g, a, src, g.scopes[k].name) { at = -2; }
+                break;
+            },
+            _ => { break; },
+        }
+    }
+    if at == -1 || at == code { return; }
+    let ii = g.insts[(code - 1) / 65536];
+    var m: u8[>..] = [];
+    // (named as the declaration names it: a type parameter bound to the instance, §7.7)
+    var pn: u8[>..] = [];
+    var k = g.tenv_hi - 1;
+    while k >= g.tenv_lo && pn.len == 0 { if g.tenv[k].arg.ty == ii.ty && g.tenv[k].name >= 0 { pn.append(name_text(a, src, g.tenv[k].name)); } k--; }
+    if pn.len == 0 { type_name(g, a, src, ii.ty, pn); }
+    let mem = name_text(a, src, g.mems[g.caps[ii.cap].first + (code - 1) % 65536].name);
+    format(m, f"a relative reference in {pn}.{mem} must point into {pn}.{mem}");
+    error(g, a.nodes[v].pos, m);
+}
+
+// Whether the inline handler installed at with node w returns, from the
+// member of pool code, the storage path x (from the local node base names)
+// lies in: the local visible at the with (not one the region declares
+// over it), or the component of it the member names (`with Graph { fn
+// nodes() { st.items } }`, §3.7, language §3.4).
+fn inline_pool(g: Prog&, a: hast::Ast&, src: const u8[:], w: i64, code: i64, x: i64, base: i64, btok: i64) -> bool {
+    if w < 0 { return false; }
+    let ii = g.insts[(code - 1) / 65536];
+    let mn = g.mems[g.caps[ii.cap].first + (code - 1) % 65536].name;
+    var members = hast::List { first: 0, n: 0 };
+    match a.nodes[w].e { With wx => { members = wx.members; }, _ => { return false; } }
+    for j in 0..members.n {
+        match a.decls[hast::at(a, members, j)].d {
+            Fn f => {
+                if f.f.body < 0 || !same_name(a, src, f.f.name.tok, mn) { continue; }
+                var t = f.f.body;
+                var going = true;
+                while going { match a.nodes[t].e { Block b => { if b.tail >= 0 { t = b.tail; } else { going = false; } }, _ => { going = false; } } }
+                // (the member's path: its local, then its fields)
+                var tb = t;
+                var tf: i64[>..] = [];
+                going = true;
+                while going { match a.nodes[tb].e { Dot d => { tf.push(d.name); tb = d.obj; }, _ => { going = false; } } }
+                var tn = -1;
+                match a.nodes[tb].e { Ident q => { if q.name.parts == 1 { tn = q.name.tok; } }, _ => {} }
+                if tn < 0 { return false; }
+                // The local of that name visible at the with: the one
+                // declared last before it, in this function or one it is
+                // nested in (by its declaration token).
+                if visible_at(g, a, src, tn, a.nodes[w].pos) != btok { return false; }
+                // x's fields from its local, which must begin with the member's.
+                var xf: i64[>..] = [];
+                var y = x;
+                going = true;
+                while going && y != base { match a.nodes[y].e { Dot d => { xf.push(d.name); y = d.obj; }, Index i => { y = i.obj; }, _ => { going = false; } } }
+                if tf.len > xf.len { return false; }
+                for q in 0..tf.len { if !same_name(a, src, tf[tf.len - 1 - q], xf[xf.len - 1 - q]) { return false; } }
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The declaration token of the local named as token tn that is declared
+// last before offset p among this function's scopes and those it sees of
+// the functions it is nested in, or -1.
+fn visible_at(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64, p: i64) -> i64 {
+    var best = -1;
+    for s in g.sfloor..g.scopes.len { best = later_decl(a, src, g.scopes[s], tn, p, best); }
+    var f = g.cur;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let fi = g.fns[f];
+        for i in fi.snap_first..fi.snap_first + fi.snap_n { best = later_decl(a, src, g.snaps[i], tn, p, best); }
+        f = fi.outer;
+    }
+    return best;
+}
+
+fn later_decl(a: hast::Ast&, src: const u8[:], sc: Scope, tn: i64, p: i64, best: i64) -> i64 {
+    if sc.name < 0 || sc.fnv || !same_name(a, src, sc.name, tn) || a.toks[sc.name].pos >= p { return best; }
+    return if best < 0 || a.toks[sc.name].pos > a.toks[best].pos { sc.name } else { best };
+}
+
+// Whether node e reads a reference held in storage (an element or field of
+// reference type), not a place in it.
+fn stored_ref(g: Prog&, e: i64) -> bool {
+    let t = g.nty[e];
+    return g.nref[e] || (t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt));
+}
+
