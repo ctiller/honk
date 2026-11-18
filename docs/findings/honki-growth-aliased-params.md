@@ -20,6 +20,15 @@ program main(args: const u8[:][:]) / { Stdio, Foreign } {
 import os;
 ```
 
-Fix: treat a grown reference parameter as possibly the receiver's storage
-when their types match and neither is `excl`; add the case under
-`tests/errors_tc/`.
+The fix this finding first proposed (any two non-excl reference
+parameters of one type may alias) contradicts
+`tests/lifetimes/construct_grow_ok.honk`, which accepts
+`fn f(x: i64[>..]&, y: i64[>..]&) { x.append(mk(y)); }` when every call
+site passes distinct arrays. The reviewed cases settle the rule by call
+site instead: parameters a call site passes one array to (or arrays it
+cannot tell apart) share a root class, and the growth is reported in the
+callee (`tests/errors_tc/construct_grow_class.honk`, `h(x, x)` here, and
+`construct_grow_class_inexact`, `construct_grow_inexact_same_type`,
+`construct_grow_contents_rebound`, all in `tests/baseline/honki.txt`).
+Fix: implement those classes in `honki/check/postuse.honk` (`mapped`);
+this example is then `construct_grow_class`'s.
