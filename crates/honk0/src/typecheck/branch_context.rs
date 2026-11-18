@@ -1,8 +1,74 @@
 use crate::ast::*;
+use crate::token::ArrayKind;
 
 use super::state::*;
 
 impl TypeCheck<'_> {
+    /// Keep owned array construction provisional across every sibling join.
+    pub(super) fn empty_array_context(&mut self, a: &Val, b: &Val, at: NodeId) -> Option<TypeId> {
+        if (a.joinslice && !a.joinhasslice) || (b.joinslice && !b.joinhasslice) {
+            return None;
+        }
+        let ae = self.is_untyped_empty_array(a.ty);
+        let be = self.is_untyped_empty_array(b.ty);
+        if !ae && !be && !a.emptybranches && !b.emptybranches {
+            return None;
+        }
+        let (atyp, btyp) = (a.ty?, b.ty?);
+        if ae != be {
+            let t = if ae { btyp } else { atyp };
+            return match self.ast.types[t].kind.clone() {
+                TypeKind::Array {
+                    sub,
+                    akind: ArrayKind::Fixed,
+                    ..
+                } if self.array_size(t) != 0 => {
+                    Some(
+                        self.ast
+                            .array_of(sub, ArrayKind::Var, self.ast.nodes[at].line, 0),
+                    )
+                }
+                TypeKind::Array { .. } | TypeKind::Slice { .. } => Some(t),
+                _ => None,
+            };
+        }
+        let (
+            TypeKind::Array {
+                sub: asub,
+                akind: ak,
+                ..
+            },
+            TypeKind::Array {
+                sub: bsub,
+                akind: bk,
+                ..
+            },
+        ) = (
+            self.ast.types[atyp].kind.clone(),
+            self.ast.types[btyp].kind.clone(),
+        )
+        else {
+            return None;
+        };
+        if !self.type_eq(asub, bsub) {
+            return None;
+        }
+        if self.type_eq(atyp, btyp) {
+            return Some(atyp);
+        }
+        match (ak, bk) {
+            (ArrayKind::Fixed, ArrayKind::Fixed) => {
+                Some(
+                    self.ast
+                        .array_of(asub, ArrayKind::Var, self.ast.nodes[at].line, 0),
+                )
+            }
+            (ArrayKind::Fixed, _) => Some(btyp),
+            (_, ArrayKind::Fixed) => Some(atyp),
+            _ => None,
+        }
+    }
+
     /// Context supplied by siblings to empty arrays or defaulted calls.
     pub(super) fn sibling_context(&self, x: NodeId, joined: Option<TypeId>) -> Option<TypeId> {
         let mut tails = Vec::new();

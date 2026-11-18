@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::token::{ArrayKind, IntStorage};
+use crate::token::IntStorage;
 
 use super::diag_subst::is_branch_construct;
 use super::state::*;
@@ -73,33 +73,8 @@ impl<'a> TypeCheck<'a> {
         }
         let mut v = Val::default();
 
-        // Keep the probe open until the whole construct can be checked with
-        // its sibling's element type; each branch still owns its temporary.
-        let empty_sibling = if self.is_untyped_empty_array(a.ty) {
-            b.ty
-        } else if self.is_untyped_empty_array(b.ty) {
-            a.ty
-        } else {
-            None
-        };
-        if let Some(t) = empty_sibling
-            && !self.is_untyped_empty_array(Some(t))
-            && matches!(
-                self.ast.types[t].kind,
-                TypeKind::Array { .. } | TypeKind::Slice { .. }
-            )
-        {
-            v.ty = Some(match self.ast.types[t].kind.clone() {
-                TypeKind::Array {
-                    sub,
-                    akind: ArrayKind::Fixed,
-                    ..
-                } if self.array_size(t) != 0 => {
-                    self.ast
-                        .array_of(sub, ArrayKind::Var, self.ast.nodes[at].line, 0)
-                }
-                _ => t,
-            });
+        if let Some(t) = self.empty_array_context(a, b, at) {
+            v.ty = Some(t);
         } else if let (Some((alo, ahi)), Some((blo, bhi))) =
             (Self::int_consts(a), Self::int_consts(b))
         {
@@ -150,6 +125,10 @@ impl<'a> TypeCheck<'a> {
         }
         v.isnull = a.isnull && b.isnull;
         v.emptyarr = a.emptyarr && b.emptyarr;
+        v.emptybranches = a.emptybranches
+            || b.emptybranches
+            || self.is_untyped_empty_array(a.ty)
+            || self.is_untyped_empty_array(b.ty);
         if a.litelems && b.litelems && self.type_eq(a.ty.unwrap(), b.ty.unwrap()) && v.ty == a.ty {
             v.litelems = true;
             v.litlo = a.litlo.min(b.litlo);
@@ -184,6 +163,10 @@ impl<'a> TypeCheck<'a> {
         }
         if !breach {
             return a.clone();
+        }
+
+        if self.empty_array_context(a, b, at).is_some() {
+            return self.merge_vals(a, areach, b, breach, at, wantvalue);
         }
 
         let elem = |tc: &Self, x: &Val| -> Option<TypeId> {
