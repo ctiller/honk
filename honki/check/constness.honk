@@ -28,7 +28,8 @@ let CW_ASSIGN: i64 = -1;   // the parameter itself assigned whole
 let CW_PATH: i64 = -2;     // a place reached through it assigned, or anything compound-assigned
 let CW_MODIFY: i64 = -3;   // stepped (`++`, `--`)
 // (A kind >= 0 is the name token of an array method writing it.)
-let CW_STORE: i64 = -1000000;   // what it reaches stored into a writable slot of type CW_STORE - kind
+let CW_STORE: i64 = -1000000;   // what it reaches stored into a writable slot of type (CW_STORE - kind) / 2
+let CW_EXTERN: i64 = -1000000000000;   // given extern function and parameter CW_EXTERN - kind (as CP_FN codes them)
 
 // Whether parameter type t specializes to its caller's constness: a
 // reference neither const nor excl, or a slice not const.
@@ -166,10 +167,10 @@ fn place_param(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
         match a.nodes[x].e {
             Unary u => { if u.op != htok::Kind.BitAnd { return -1; } x = u.expr; },
             Excl v => { x = v.expr; },
-            Dot d => { if is_ref_call(g, a, d.obj) { x = d.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, e)); } },
-            Index i => { if is_ref_call(g, a, i.obj) { x = i.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, e)); } },
+            Dot d => { if is_ref_call(g, a, d.obj) { x = d.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); } },
+            Index i => { if is_ref_call(g, a, i.obj) { x = i.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); } },
             Call _ => { if !g.nref[x] { return -1; } return call_param(g, a, src, x); },
-            _ => { return spec_param(g, a, src, g.cur, spec_root(g, a, e)); },
+            _ => { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); },
         }
     }
     return -1;
@@ -241,8 +242,27 @@ fn note_write(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: i64) {
 
 // A view e stored into writable slot `slot` (a slice or reference not
 // const), reached through a parameter that specializes: read-only where
-// that parameter is (§9.5), noted as a write of it.
+// that parameter is (§9.5), noted as a write of it. (`&x` names x's own
+// slot, a const one there: the kind's low bit.)
 fn note_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64) {
+    note_view(g, e, view_param(g, a, src, e), CW_STORE - 2 * slot - (if is_amp(a, e) { 1 } else { 0 }));
+}
+
+// The same for e given extern function f's parameter i, writable there
+// (§7.10).
+fn note_extern_arg(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, i: i64) {
+    note_view(g, e, view_param(g, a, src, e), CW_EXTERN - (f * CP_FN + i));
+}
+
+fn note_view(g: Prog&, e: i64, p: i64, kind: i64) {
+    if p <= CP_PEND { g.cwp.push(CP_PEND - p); g.cwp.push(e); g.cwp.push(kind); return; }
+    if p < 0 { return; }
+    g.cw.push(p / CP_FN); g.cw.push(p % CP_FN); g.cw.push(e); g.cw.push(kind);
+}
+
+// The specializing parameter view e is reached through (place_param's
+// code), or -1.
+fn view_param(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
     var x = e;
     var going = true;
     while going {
@@ -253,13 +273,10 @@ fn note_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64) {
             _ => { going = false; },
         }
     }
-    if !is_place(g, a, x) && !is_ref_call(g, a, x) { return; }
-    let p = place_param(g, a, src, x);
-    // (`&x` names x's own slot, a const one there: the kind's low bit)
-    let k = CW_STORE - 2 * slot - (if x != e && is_amp(a, e) { 1 } else { 0 });
-    if p <= CP_PEND { g.cwp.push(CP_PEND - p); g.cwp.push(e); g.cwp.push(k); return; }
-    if p < 0 { return; }
-    g.cw.push(p / CP_FN); g.cw.push(p % CP_FN); g.cw.push(e); g.cw.push(k);
+    // (a call's slice result is as writable as what it returns, §9.5)
+    let vcall = is_call(a, x) && !g.nref[x] && g.nty[x] >= 0 && g.types[settle(g, g.nty[x])].k == TK.Slice;
+    if !is_place(g, a, x) && !is_ref_call(g, a, x) && !vcall { return -1; }
+    return if vcall { call_param(g, a, src, x) } else { place_param(g, a, src, x) };
 }
 
 fn is_amp(a: hast::Ast&, e: i64) -> bool {
@@ -402,7 +419,16 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         // (a write in a library function is reported where the program
         // calls it: the instance's call path, user_pos)
         if g.cw[w] >= 0 && g.cw[w] < g.fns.len { g.cur = g.cw[w]; }
-        if kind <= CW_STORE {
+        if kind <= CW_EXTERN {
+            let xf = g.fns[(CW_EXTERN - kind) / CP_FN];
+            let p = g.pinfo[xf.first + (CW_EXTERN - kind) % CP_FN];
+            var m: u8[>..] = [];
+            format(m, f"extern fn {name_text(a, src, xf.name)}: parameter {name_text(a, src, p.name)} of type ");
+            type_name(g, a, src, p.ty, m);
+            m.append(" takes a writable value; a read-only one needs the parameter declared const");
+            error(g, pos, m);
+        }
+        else if kind <= CW_STORE {
             let slot = (CW_STORE - kind) / 2;
             let st = g.types[slot];
             var m: u8[>..] = [];
