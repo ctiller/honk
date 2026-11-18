@@ -487,6 +487,15 @@ impl<'a> TypeCheck<'a> {
                 }
             }
             let mut reorderable = vec![-1i32; fields.len()];
+            // A non-fixed field and every following offset depend on
+            // declaration-order construction, even for pure initializers.
+            let mut layout_dependent = false;
+            for (i, &ft) in ftypes.iter().enumerate() {
+                layout_dependent |= self.class_of(ft) != SizeClass::Fixed;
+                if layout_dependent {
+                    reorderable[i] = 0;
+                }
+            }
             let get_init_val = |target_idx: usize| -> Option<NodeId> {
                 for (i, &fidx) in field_indices.iter().enumerate() {
                     if fidx == target_idx {
@@ -535,7 +544,7 @@ impl<'a> TypeCheck<'a> {
                         }
                     }
                     let (lo_name, hi_name) = (&fields[lo].name, &fields[hi].name);
-                    self.error(lo_val, format!("field initializers must follow declaration order: {lo_name} comes before {hi_name}; reordering may cross a side effect, runtime check, or nonlocal exit; supplied fields in declaration order: {order}; fields are evaluated and constructed front-to-back"));
+                    self.error(lo_val, format!("field initializers must follow declaration order: {lo_name} comes before {hi_name}; reordering may cross a side effect, runtime check, nonlocal exit, or layout dependency; supplied fields in declaration order: {order}; fields are evaluated and constructed front-to-back"));
                 }
             }
         }
