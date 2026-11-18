@@ -16,6 +16,7 @@ import .lend;
 import .capstate;
 import .poolregion;
 import .heldfield;
+import .wholeassign;
 
 // A shrink of the array at place recv (§5.1, §5.2): the locals in scope
 // whose references or slices are rooted in it are its candidate holders;
@@ -52,6 +53,8 @@ fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
             if k >= 0 && g.scopes[k].rback && pi < g.hwhy.len && g.hwhy[pi] % 16 == 1 { g.held[sh.first + 2 * c] = -1000000; }
         }
     }
+    // (after: a whole-array reference read back is still a borrow, §5.2)
+    whole_borrows(g, a, i, recv);
     match a.nodes[recv].e { Ident _ => { let k = scope_of(g, recv); g.shrinks[i].merged = k >= 0 && g.scopes[k].is_ref && g.scopes[k].rname2 != -2; }, _ => {} }
     let hk = if pr >= 0 { scope_of(g, pr) } else { -1 };
     g.shrinks[i].hst = if hk < 0 || g.scopes[hk].is_ref { 3 } else { held_state(g, hk) };
@@ -69,6 +72,80 @@ fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
     }
     let hk = if thru { scope_of(g, q) } else { -1 };
     if hk >= 0 && !g.scopes[hk].is_ref && (g.scopes[hk].rname2 != -2 || g.scopes[hk].xr >= 0) { g.shrinks[i].inexact = true; }
+}
+
+// Shrink i's reference variables to the whole storage shrunk or to what
+// holds it by value: each a borrow of it, conflicting with the shrink
+// while live unless the shrink is made through it (§5.1 rule 4, §9.6).
+// Holders of i (why 9; 1 for one that may be an element's).
+fn whole_borrows(g: Prog&, a: hast::Ast&, i: i64, recv: i64) {
+    let rt = g.nty[recv];
+    if rt < 0 || g.shrinks[i].first + 2 * g.shrinks[i].n != g.held.len { return; }
+    let o = owner(g, a, recv);
+    let pr = place_root(a, strip_excl(a, recv));
+    let via = if pr >= 0 { scope_of(g, pr) } else { -1 };
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if !s.is_ref || s.elem || s.fnv || s.name < 0 || k == via || s.ty < 0 { continue; }
+        // (to the storage whole or to what holds it, or, not known to be
+        // whole, to what may be an element of an array it owns: a
+        // reference into it, §5.1 rule 3)
+        if !rooted_in(g, s, o) || !(holds_value(g, s.ty, rt, 0) || owned_elem(g, rt, s.ty, 0)) { continue; }
+        // (one the receiver's reference was borrowed from: the shrink is
+        // made through it too)
+        if via >= 0 && lent_from(g, a, g.scopes[via].name, s.name, 0) { continue; }
+        var seen = false;
+        for c in 0..g.shrinks[i].n { if g.held[g.shrinks[i].first + 2 * c + 1] == s.name { seen = true; } }
+        if seen { continue; }
+        g.held.push(s.offset);
+        g.held.push(s.name);
+        while g.hwhy.len < g.held.len / 2 - 1 { g.hwhy.push(0); }
+        g.hwhy.push(if holds_value(g, s.ty, rt, 0) { 9 } else { 1 });
+        g.shrinks[i].n++;
+    }
+}
+
+// Whether a value of type t may be (in) an element of a resizable array
+// a value of type x owns by value.
+fn owned_elem(g: Prog&, x: i64, t: i64, depth: i64) -> bool {
+    if x < 0 || depth > 8 { return false; }
+    let u = g.types[settle(g, x)];
+    match u.k {
+        Arr => { return holds_value(g, u.a, t, 0); },
+        Array => { return owned_elem(g, u.a, t, depth + 1); },
+        Struct => { let si = g.structs[u.a]; for i in 0..si.n { if owned_elem(g, g.flds[si.first + i].ty, t, depth + 1) { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether reference variable r (its declaration token) was bound or
+// rebound to a borrow of reference variable from, or of one bound so.
+fn lent_from(g: Prog&, a: hast::Ast&, r: i64, from: i64, depth: i64) -> bool {
+    if depth > 8 { return false; }
+    for k in 0..a.nodes.len {
+        var src = -1;
+        match a.nodes[k].e {
+            VarDecl v => { if v.names.n == 1 && v.inits.n == 1 && hast::at(a, v.names, 0) == r { src = hast::at(a, v.inits, 0); } },
+            Assign x => {
+                if x.op == htok::Kind.DotAssign && x.lhs.n == 1 && x.rhs.n == 1 {
+                    let l = hast::at(a, x.lhs, 0);
+                    match a.nodes[l].e { Ident _ => { if l < g.ndecl.len && g.ndecl[l] == r { src = hast::at(a, x.rhs, 0); } }, _ => {} }
+                }
+            },
+            _ => {},
+        }
+        if src < 0 { continue; }
+        let q = strip_excl(a, src);
+        match a.nodes[q].e {
+            Ident _ => {
+                if q >= g.ndecl.len || g.ndecl[q] < 0 { continue; }
+                if g.ndecl[q] == from || lent_from(g, a, g.ndecl[q], from, depth + 1) { return true; }
+            },
+            _ => {},
+        }
+    }
+    return false;
 }
 
 // Argument x, bound to a parameter of type pt: a reference or view into
@@ -443,7 +520,7 @@ fn still_used(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, 
     } else if sh.op == M_CALL {
         let verb: const u8[:] = if sh.inexact { "may shrink" } else { "shrinks" };
         format(m, f"cannot call {name_text(a, src, sh.callee)}: it {verb} {arr} while {v} is still used, and {v} may refer into {arr} (§5.1)");
-    } else if sh.gs && why != 2 && why != 7 && why != 8 {
+    } else if sh.gs && why != 2 && why != 7 && why != 8 && why != 9 {
         // A variable viewing a grow-shrink array's elements (§5.2), named
         // with where it was bound unless the array is a merge or an element.
         let reason: const u8[:] = if why == 5 { "the slice it refers to may point into " } else { "it may refer into " };
@@ -567,6 +644,7 @@ fn why_text(why: i64) -> const u8[:] {
     if why == 6 { return ": what it refers to may hold a reference or slice into it"; }
     if why == 7 { return ": a reference to a slice that may point into it was stored there"; }
     if why == 8 { return ": a reference to what may hold a reference or slice into it was stored there"; }
+    if why == 9 { return ": it borrows it whole"; }
     return "";
 }
 
