@@ -1,0 +1,390 @@
+// Inferred rights (language §9.6, §9.7). The right an expression grants
+// is a term: a constant right (0 write, 1 read, 2 append, 3 excl) bounded
+// by the rights of parameters written without one, which specialize to
+// their callers' capped at append, and of calls' results written without
+// one, which match their returned expressions capped at append. A term
+// id t < 0 is the constant -1 - t; t >= 0 indexes Prog.rtm:
+// [c, np, nd, params..., atoms...], a param encoded as constness.honk's
+// f * CP_FN + i, an atom an index into Prog.rca: [f, k, n, terms...],
+// call of f's result k, with the term of its argument for each of its n
+// parameters. Growth (and a lend to a declared append) through a term
+// that is not constant is judged once every body is checked
+// (judge_rights): results' rights at a fixpoint (§9.7's recursive cycle),
+// then each parameter whose growth is needed, there and wherever it is
+// passed on, against every argument given it.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .call;
+import .array;
+import .places;
+import .constness;
+import .shrinks;
+import .tuples;
+import .nested;
+import .generic;
+
+fn rconst(c: i64) -> i64 { return -1 - c; }
+
+fn rmk(g: Prog&, c: i64, ps: const i64[:], ds: const i64[:]) -> i64 {
+    if ps.len == 0 && ds.len == 0 { return rconst(c); }
+    let t = g.rtm.len;
+    g.rtm.push(c); g.rtm.push(ps.len); g.rtm.push(ds.len);
+    g.rtm.append(ps);
+    g.rtm.append(ds);
+    return t;
+}
+
+// Term t's constant, its params and atoms appended to ps and ds.
+fn rparts(g: Prog&, t: i64, ps: i64[>..]&, ds: i64[>..]&) -> i64 {
+    if t < 0 { return -1 - t; }
+    let np = g.rtm[t + 1];
+    let nd = g.rtm[t + 2];
+    for i in 0..np { ps.push(g.rtm[t + 3 + i]); }
+    for i in 0..nd { ds.push(g.rtm[t + 3 + np + i]); }
+    return g.rtm[t];
+}
+
+// The least of terms t and u (§9.6's lattice).
+fn rmin(g: Prog&, t: i64, u: i64) -> i64 {
+    if t < 0 && u < 0 { return if t > u { t } else { u }; }
+    var ps: i64[>..] = [];
+    var ds: i64[>..] = [];
+    let c = rparts(g, t, ps, ds);
+    let d = rparts(g, u, ps, ds);
+    return rmk(g, if c < d { c } else { d }, ps, ds);
+}
+
+fn rcap(g: Prog&, t: i64, c: i64) -> i64 { return rmin(g, t, rconst(c)); }
+
+fn rconst_of(g: Prog&, t: i64) -> i64 { return if t < 0 { -1 - t } else { g.rtm[t] }; }
+
+// The term for a parameter p (index i of the function being checked) of
+// type u: written without a right, its caller's capped at append.
+fn rparam(g: Prog&, u: Ty, i: i64) -> i64 {
+    if u.k != TK.Ref || u.b != 0 || g.cur < 0 { return rconst(if u.k == TK.Ref { u.b } else { 3 }); }
+    var ps: i64[>..] = [g.cur * CP_FN + i];
+    var ds: i64[>..] = [];
+    return rmk(g, 2, ps, ds);
+}
+
+// The right expression e grants.
+fn rterm(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
+    if e < 0 { return rconst(3); }
+    match a.nodes[e].e {
+        Excl _ => { return rconst(3); },
+        Unary u => { if u.op == htok::Kind.BitAnd { return rterm(g, a, src, u.expr); } },
+        ProofBy p => { return rterm(g, a, src, p.expr); },
+        Ident _ => {
+            if g.nres[e] == R_LOCAL {
+                let k = scope_of(g, e);
+                if k < 0 { return rconst(3); }
+                return if g.scopes[k].rtm != -1 { g.scopes[k].rtm } else { rconst(g.scopes[k].right) };
+            }
+            if g.nres[e] == R_UPVAL {
+                let k = upvalue_scope(g, e);
+                if k < 0 { return rconst(3); }
+                return if g.snaps[k].rtm != -1 { g.snaps[k].rtm } else { rconst(g.snaps[k].right) };
+            }
+        },
+        // A reference field grants the right its type declares, an excl
+        // one at most append through a path without excl (§9.6, §9.7);
+        // an owned one what reaches it.
+        Dot d => {
+            if g.nref[e] { let r = field_ref_right(g, d.obj, e); return rconst(if r == 3 && !excl_path(g, a, d.obj) { 2 } else { r }); }
+            return rterm(g, a, src, d.obj);
+        },
+        // (an element that is a reference: the right its type declares)
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 {
+                let u = g.types[settle(g, ot)];
+                if (u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice) && u.a >= 0 && g.types[u.a].k == TK.Ref { return rconst(g.types[u.a].b); }
+            }
+            return rterm(g, a, src, x.obj);
+        },
+        Call _ => { return rcall(g, a, src, e, 0); },
+        If x => { if x.else_b < 0 { return rconst(3); } return rmin(g, rterm(g, a, src, x.then_b), rterm(g, a, src, x.else_b)); },
+        Block b => { return rterm(g, a, src, b.tail); },
+        Match m => {
+            var t = rconst(3);
+            for i in 0..m.arms.n { t = rmin(g, t, rterm(g, a, src, a.arms[hast::at(a, m.arms, i)].body)); }
+            return t;
+        },
+        _ => {},
+    }
+    return rconst(3);
+}
+
+// The right call e's result k grants: what its type writes, or, written
+// without one, an atom judged once its returns are known (§9.7 Returns).
+fn rcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, k: i64) -> i64 {
+    if g.nres[e] != R_FN && g.nres[e] != R_METHOD { return rconst(3); }
+    let f = g.naux[e];
+    if f < 0 || f >= g.fns.len { return rconst(3); }
+    let fi = g.fns[f];
+    var rt = fi.ret;
+    if rt >= 0 && is_tuple(g, rt) { let si = g.structs[g.types[rt].a]; rt = if k < si.n { g.flds[si.first + k].ty } else { -1 }; }
+    if rt < 0 || (g.types[rt].k != TK.Ref && g.types[rt].k != TK.Opt) { return rconst(3); }
+    if g.types[rt].b != 0 { return rconst(g.types[rt].b); }
+    // (a body to infer from: not an extern or capability member's, §9.7)
+    if fi.decl < 0 || fn_decl_of(a, fi.decl).body < 0 { return rconst(3); }
+    var c = hast::List { first: 0, n: 0 };
+    var recv = -1;
+    match a.nodes[e].e { Call x => { c = x.args; match a.nodes[x.callee].e { Dot d => { recv = d.obj; }, _ => {} } }, _ => { return rconst(3); } }
+    let extra = if recv >= 0 && fi.n == c.n + 1 { 1 } else { 0 };
+    let at = g.rca.len;
+    g.rca.push(f); g.rca.push(k); g.rca.push(fi.n);
+    for j in 0..fi.n { g.rca.push(rconst(3)); }
+    for j in 0..fi.n {
+        if j >= c.n + extra { break; }
+        let y = if j < extra { recv } else { hast::at(a, c, j - extra) };
+        g.rca[at + 3 + j] = rterm(g, a, src, y);
+    }
+    var ps: i64[>..] = [];
+    var ds: i64[>..] = [at];
+    return rmk(g, 2, ps, ds);
+}
+
+// What function f returns as its result k (v): its right, for its calls
+// (§9.7 Returns).
+fn note_rret(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, k: i64, v: i64) {
+    if f < 0 || v < 0 || failed(g) { return; }
+    g.rret.push(f); g.rret.push(k); g.rret.push(rterm(g, a, src, v));
+}
+
+// Growth through e (site), or the lend of e to a destination declared
+// append (lend true): needs append (§9.6). A constant term is judged
+// now; one with parameters or results, once every body is checked.
+fn need_append(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, at: i64, lend: bool) -> bool {
+    let t = rterm(g, a, src, e);
+    if t >= 0 { g.rob.push(g.cur); g.rob.push(e); g.rob.push(at); g.rob.push(t); g.rob.push(if lend { 1 } else { 0 }); return true; }
+    if -1 - t >= 2 { return true; }
+    rights_error(g, a, src, e, at, lend);
+    return false;
+}
+
+// (a field grown is named by its name: the right is its declaration's)
+fn rights_error(g: Prog&, a: hast::Ast&, src: const u8[:], site: i64, at0: i64, lend: bool) {
+    var m: u8[>..] = [];
+    var at = at0;
+    var nm = src[a.nodes[site].pos..a.nodes[site].end];
+    if !lend { match a.nodes[site].e { Dot d => { at = a.toks[d.name].pos; nm = name_text(a, src, d.name); }, _ => {} } }
+    if lend { format(m, f"lending {nm} needs the append right"); }
+    else { format(m, f"growing {nm} needs the append right (§9.6)"); }
+    error(g, at, m);
+}
+
+// Argument x of a call of f for its parameter i, written without a right:
+// what that parameter's specialization needs, x must grant (§9.7).
+fn note_rlend(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, x: i64) {
+    let t = rterm(g, a, src, x);
+    if t < 0 && -1 - t >= 2 { return; }
+    g.rln.push(g.cur); g.rln.push(f * CP_FN + i); g.rln.push(t);
+}
+
+// The right term t grants once results are known (sums: per result
+// key, its constant and the parameters it is bounded by, flat pairs),
+// its parameters appended to ps.
+fn reval(g: Prog&, t: i64, sk: const i64[:], sc: const i64[:], sp: const i64[:], ps: i64[>..]&, depth: i64) -> i64 {
+    if t < 0 { return -1 - t; }
+    var c = g.rtm[t];
+    let np = g.rtm[t + 1];
+    let nd = g.rtm[t + 2];
+    for i in 0..np { radd(ps, g.rtm[t + 3 + i]); }
+    if depth > 32 { return c; }
+    for i in 0..nd {
+        let at = g.rtm[t + 3 + np + i];
+        let f = g.rca[at];
+        let key = f * 64 + g.rca[at + 1];
+        let n = g.rca[at + 2];
+        var ki = -1;
+        for j in 0..sk.len { if sk[j] == key { ki = j; } }
+        if ki < 0 { if c > 2 { c = 2; } continue; }
+        if sc[ki] < c { c = sc[ki]; }
+        for j in 0..sp.len / 2 {
+            if sp[2 * j] != ki { continue; }
+            let p = sp[2 * j + 1];
+            // (the callee's own parameter: its argument here)
+            if p / CP_FN == f && p % CP_FN < n { let r = reval(g, g.rca[at + 3 + p % CP_FN], sk, sc, sp, ps, depth + 1); if r < c { c = r; } }
+            else { radd(ps, p); }
+        }
+    }
+    return c;
+}
+
+fn radd(ps: i64[>..]&, p: i64) -> bool {
+    for q in ps { if q == p { return false; } }
+    ps.push(p);
+    return true;
+}
+
+// Once every body is checked: results' rights at a fixpoint, then each
+// growth through a term, and each parameter whose growth is needed
+// against every argument given it, there or passed on (§9.6, §9.7).
+fn judge_rights(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    if failed(g) || (g.rob.len == 0 && g.rln.len == 0) { return; }
+    var sk: i64[>..] = [];
+    var sc: i64[>..] = [];
+    var sp: i64[>..] = [];
+    var more = true;
+    while more {
+        more = false;
+        for r in 0..g.rret.len / 3 {
+            let key = g.rret[3 * r] * 64 + g.rret[3 * r + 1];
+            var ki = -1;
+            for j in 0..sk.len { if sk[j] == key { ki = j; } }
+            if ki < 0 { ki = sk.len; sk.push(key); sc.push(2); more = true; }
+            var ps: i64[>..] = [];
+            let c = reval(g, g.rret[3 * r + 2], sk, sc, sp, ps, 0);
+            if c < sc[ki] { sc[ki] = c; more = true; }
+            for p in ps {
+                var have = false;
+                for j in 0..sp.len / 2 { if sp[2 * j] == ki && sp[2 * j + 1] == p { have = true; } }
+                if !have { sp.push(ki); sp.push(p); more = true; }
+            }
+        }
+    }
+    // Parameters whose growth is needed, each with the growth (its rob
+    // record) that needs it.
+    var rq: i64[>..] = [];
+    var rw: i64[>..] = [];
+    for o in 0..g.rob.len / 5 {
+        var ps: i64[>..] = [];
+        let c = reval(g, g.rob[5 * o + 3], sk, sc, sp, ps, 0);
+        if c < 2 { g.cur = g.rob[5 * o]; rights_error(g, a, src, g.rob[5 * o + 1], g.rob[5 * o + 2], g.rob[5 * o + 4] == 1); return; }
+        for p in ps { if radd(rq, p) { rw.push(o); } }
+    }
+    more = true;
+    while more {
+        more = false;
+        for l in 0..g.rln.len / 3 {
+            var w = -1;
+            for j in 0..rq.len { if rq[j] == g.rln[3 * l + 1] { w = rw[j]; } }
+            if w < 0 { continue; }
+            var ps: i64[>..] = [];
+            let c = reval(g, g.rln[3 * l + 2], sk, sc, sp, ps, 0);
+            if c < 2 { g.cur = g.rob[5 * w]; rights_error(g, a, src, g.rob[5 * w + 1], g.rob[5 * w + 2], g.rob[5 * w + 4] == 1); return; }
+            for p in ps { if radd(rq, p) { rw.push(w); more = true; } }
+        }
+    }
+}
+
+// The binding just made from init, of a reference (or optional one)
+// written without a right, takes init's right capped at append; one
+// written with a right needs init to grant it (§9.6, §9.7).
+fn bind_right(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) {
+    let kn = g.scopes.len - 1;
+    if kn < 0 || failed(g) { return; }
+    let x = strip_excl(a, init);
+    let s = g.scopes[kn];
+    let view = s.is_ref || (s.ty >= 0 && g.types[s.ty].k == TK.Opt);
+    if !s.wright {
+        if !view || is_excl(a, init) || s.ro { return; }
+        let t = rcap(g, rterm(g, a, src, x), 2);
+        g.scopes[kn].rtm = t;
+        let c = rconst_of(g, t);
+        if c == 0 && s.is_ref { g.scopes[kn].right = 0; }
+        return;
+    }
+    if x == init && is_excl(a, init) { return; }
+    if s.right == 2 { need_append(g, a, src, x, a.nodes[x].pos, true); return; }
+    if s.right == 3 && declared_right(g, a, src, x) < 3 {
+        var m: u8[>..] = [];
+        format(m, f"lending {src[a.nodes[x].pos..a.nodes[x].end]} needs the excl right");
+        error(g, a.nodes[x].pos, m);
+    }
+}
+
+// Storing a value rooted at r into dest (§9.7, no escape into storage): a
+// borrow of an excl parameter's target goes into another parameter's
+// storage only when their lifetime labels make the first at least the
+// second, by one label on both or the function's requires clauses.
+fn excl_escape(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, r: Root, at: i64) -> bool {
+    if g.cur < 0 || r.depth != 0 || dest.depth != 0 || r.name < 0 || dest.name < 0 || r.name == dest.name { return false; }
+    // (the parameters of the function being checked, or, captured by a
+    // nested one, of a function enclosing it, §7.5)
+    let ff, from = param_named(g, r.name);
+    let fo, into = param_named(g, dest.name);
+    if from < 0 || into < 0 { return false; }
+    let p = g.pinfo[g.fns[ff].first + from];
+    if p.ty < 0 || g.types[p.ty].k != TK.Ref || g.types[p.ty].b != 3 { return false; }
+    // A bound is stated by one function's own labels and requires.
+    if ff == fo {
+        let fd = fn_decl_of(a, fn_decl(g, ff));
+        let la = a.types[a.params[hast::at(a, fd.params, from)].ty].label;
+        let lb = a.types[a.params[hast::at(a, fd.params, into)].ty].label;
+        if la >= 0 && lb >= 0 && outlives(a, src, la, lb, fd) { return false; }
+    }
+    var m: u8[>..] = [];
+    format(m, f"a borrow of {name_text(a, src, r.name)}, an excl parameter, cannot escape into {name_text(a, src, dest.name)} without lifetime labels making its lifetime at least that one's (§9.7)");
+    error(g, at, m);
+    return true;
+}
+
+// Whether label la's lifetime is at least lb's: the same label, or by the
+// relations function fd's own requires clauses state, closed under
+// transitivity (§9.7).
+fn outlives(a: hast::Ast&, src: const u8[:], la: i64, lb: i64, fd: hast::FnDecl) -> bool {
+    var seen: i64[>..] = [la];
+    var i = 0;
+    while i < seen.len {
+        let x = seen[i];
+        i++;
+        if name_text(a, src, x) == name_text(a, src, lb) { return true; }
+        for k in 0..a.lrel.len / 4 {
+            if !in_requires(a, fd, a.lrel[4 * k]) { continue; }
+            let l = a.lrel[4 * k + 1];
+            let op = a.lrel[4 * k + 2];
+            let rr = a.lrel[4 * k + 3];
+            var y = -1;
+            if (op == hast::LR_GE || op == hast::LR_EQ) && name_text(a, src, l) == name_text(a, src, x) { y = rr; }
+            if (op == hast::LR_LE || op == hast::LR_EQ) && name_text(a, src, rr) == name_text(a, src, x) { y = l; }
+            if y < 0 { continue; }
+            var have = false;
+            for s in seen { if name_text(a, src, s) == name_text(a, src, y) { have = true; } }
+            if !have { seen.push(y); }
+        }
+    }
+    return false;
+}
+
+// Whether a relation at position pos is a requires clause of fd's, or a
+// top-level conjunct of one (§9.7: under `||` or `!` it states no bound).
+fn in_requires(a: hast::Ast&, fd: hast::FnDecl, pos: i64) -> bool {
+    for i in 0..fd.contracts.n {
+        let c = a.contracts[hast::at(a, fd.contracts, i)];
+        match c.kind { Requires => {}, _ => { continue; } }
+        if conjunct_at(a, c.expr, pos) { return true; }
+    }
+    return false;
+}
+
+// The function, from the one being checked outward, one of whose
+// parameters is declared at name token tok, and its index; -1, -1 if none.
+fn param_named(g: Prog&, tok: i64) -> i64, i64 {
+    var f = g.cur;
+    while f >= 0 {
+        let fi = g.fns[f];
+        if fn_decl(g, f) >= 0 { for i in 0..fi.n { if g.pinfo[fi.first + i].name == tok { return f, i; } } }
+        f = fi.outer;
+    }
+    return -1, -1;
+}
+
+fn fn_decl(g: Prog&, f: i64) -> i64 { let fi = g.fns[f]; return if fi.tmpl >= 0 { g.fns[fi.tmpl].decl } else { fi.decl }; }
+
+// Whether node e of a requires clause is a lifetime relation (its
+// placeholder, parse_expr.honk) at pos, or a top-level `&&` conjunct is.
+fn conjunct_at(a: hast::Ast&, e: i64, pos: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        Binary b => { if b.op == htok::Kind.AndAnd { return conjunct_at(a, b.lhs, pos) || conjunct_at(a, b.rhs, pos); } },
+        BoolLit _ => { return a.nodes[e].pos == pos; },
+        _ => {},
+    }
+    return false;
+}

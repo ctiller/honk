@@ -34,6 +34,7 @@ import .indexing;
 import .abortfree;
 import .storesum;
 import .constness;
+import .rterms;
 import .programs;
 import .completion;
 import .cycles;
@@ -302,57 +303,6 @@ fn excl_result(g: Prog&, e: i64) -> bool {
 
 fn is_excl(a: hast::Ast&, e: i64) -> bool { match a.nodes[e].e { Excl _ => { return true; }, _ => {} } return false; }
 
-// Every field default, checked where its struct or variant is declared
-// (§3.2, §7.1): a mistyped or circular one is an error whether or not a
-// literal omits it.
-fn check_field_defaults(g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    // A generic struct's instance: its defaults name its type arguments (§7.7).
-    for si in 0..g.structs.len {
-        let s = g.structs[si];
-        if s.tmpl < 0 { continue; }
-        let lo, hi = push_env(g, a, struct_generics(a, s.decl), s.targs);
-        default_fields(g, a, src, s.first, s.n);
-        pop_env(g, lo, hi); if failed(g) { return; }
-    }
-    // The rest; a generic template's fields have no types until instantiated.
-    for si in 0..g.structs.len { let s = g.structs[si]; if s.generic || s.tmpl >= 0 { for k in s.first..s.first + s.n { if g.flds[k].default >= 0 && g.nty[g.flds[k].default] < 0 { g.nty[g.flds[k].default] = g.t_unit; } } } }
-    default_fields(g, a, src, 0, g.flds.len);
-}
-
-fn default_fields(g: Prog&, a: hast::Ast&, src: const u8[:], first: i64, n: i64) {
-    for k in first..first + n {
-        let f = g.flds[k];
-        if f.default < 0 || g.nty[f.default] >= 0 { continue; }
-        g.cur = -1;
-        g.frame = 0;
-        g.depth = 1;
-        let smark = g.scopes.len;
-        let dmark = g.dstack.len;
-        if !enter_default(g, f.default) { continue; }
-        expect(g, a, src, f.default, f.ty);
-        g.dstack.resize(dmark);
-        g.scopes.resize(smark);
-        if failed(g) { return; }
-    }
-}
-
-// Starts checking default d: false if it is being checked already (it
-// would take itself without end, §7.1).
-fn enter_default(g: Prog&, d: i64) -> bool {
-    for i in 0..g.dstack.len { if g.dstack[i] == d { return false; } }
-    g.dstack.push(d);
-    let i = g.dstack.len - 1;
-    if i < g.dtys.len { g.dtys[i] = g.dty_next; } else { g.dtys.push(g.dty_next); }
-    g.dty_next = -1;
-    return true;
-}
-
-// The type whose field default d was entered for, or -1 (§7.1's message).
-fn default_owner(g: Prog&, d: i64) -> i64 {
-    for i in 0..g.dstack.len { if g.dstack[i] == d && i < g.dtys.len { return g.dtys[i]; } }
-    return -1;
-}
-
 fn has_defaults(a: hast::Ast&, fi: FnInfo) -> bool {
     match a.decls[fi.decl].d {
         Fn x => { for i in 0..x.f.params.n { if a.params[hast::at(a, x.f.params, i)].default >= 0 { return true; } } },
@@ -537,8 +487,8 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
         if u.k == TK.Ref {
             bind(g, p.name, u.a, true, true);
             g.scopes[g.scopes.len - 1].ro = u.b == 1;   // a `const T&` parameter (§9.5)
-            g.scopes[g.scopes.len - 1].right = u.b;
-        } else { let pn = a.params[hast::at(a, fd.params, i)]; bind_value_param(g, p.name, p.ty, p.cval, pn.is_var); }
+            g.scopes[g.scopes.len - 1].right = u.b; if u.b == 0 { g.scopes[g.scopes.len - 1].rtm = rparam(g, u, i); }   // (written without one, its caller's right, §9.7)
+        } else { let pn = a.params[hast::at(a, fd.params, i)]; bind_value_param(g, p.name, p.ty, p.cval, pn.is_var); g.scopes[g.scopes.len - 1].emask = p.emask; }
         g.scopes[g.scopes.len - 1].rdepth = 0;
         g.scopes[g.scopes.len - 1].rname = p.name;
         if fi.ptemp && (u.k == TK.Ref || holds_view(g, p.ty)) { g.scopes[g.scopes.len - 1].rdepth = 1; g.scopes[g.scopes.len - 1].rname = -1; }
@@ -585,7 +535,7 @@ fn check_fn_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, fd: hast::Fn
         if fi.ret >= 0 && g.types[fi.ret].k == TK.Ref {
             // A reference result names storage that outlives the call.
             let t = check(g, a, src, fd.body, g.types[fi.ret].a);
-            if t != g.t_never { want_ref(g, a, src, fd.body, fi.ret); note_ret_param(g, a, src, tail_of(a, fd.body)); }
+            if t != g.t_never { want_ref(g, a, src, fd.body, fi.ret); note_ret_param(g, a, src, tail_of(a, fd.body)); note_rret(g, a, src, f, 0, tail_of(a, fd.body)); }
         } else {
         let t = check(g, a, src, fd.body, fi.ret);
         conv(g, fd.body, settle(g, t), fi.ret);
@@ -728,7 +678,7 @@ fn check_program(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     if !failed(g) { check_call_graph(g, a, src); }
     // (After the bodies, so that `self` of such a type is reported where
     // it is written.)
-    if !failed(g) { rel_pointees_fixed(g, a, src); if !failed(g) { judge_constness(g, a, src); } }
+    if !failed(g) { rel_pointees_fixed(g, a, src); if !failed(g) { judge_constness(g, a, src); } if !failed(g) { judge_rights(g, a, src); } }
     if !failed(g) { judge_abortfree(g, a, src); }
     if !failed(g) { rel_results(g, a); }
     if !failed(g) { index_requirements(g, a, src); } if !failed(g) { gs_stores(g, a, src); }

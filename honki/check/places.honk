@@ -54,10 +54,10 @@ fn writable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mode: i64) {
     // (A let binding is not reassigned, whatever its type: §4.4.)
     let kb = match a.nodes[e].e { Ident _ => { if whole && !g.nref[e] && g.nres[e] == R_LOCAL { scope_of(g, e) } else { -1 } }, _ => { -1 } };
     if kb >= 0 && g.scopes[kb].letb && !g.scopes[kb].deferred { immutable(g, a, src, e, kb); return; }
-    // (A const-typed field is assigned whole as its holder allows: its
-    // contents are what const keeps, §9.5.)
+    // (A const-typed field or element is assigned whole as its holder
+    // allows: its contents are what const keeps, §9.5.)
     var ro = read_only_path(g, a, e);
-    if whole && ro && g.wmethod < 0 { match a.nodes[e].e { Dot d => { if !g.nref[e] && field_const(g, d.obj, e) { ro = read_only_path(g, a, d.obj); } }, _ => {} } }
+    if whole && ro && g.wmethod < 0 { match a.nodes[e].e { Dot d => { if !g.nref[e] && field_const(g, d.obj, e) { ro = read_only_path(g, a, d.obj); } }, Index x => { if elems_const(g, a, x.obj) { ro = read_only_path(g, a, x.obj); } }, _ => {} } }
     // (a scalar's ++ or -- assigns it whole, as += does, §9.5)
     let step_whole = mode == W_STEP && g.nty[e] >= 0 && (is_int(g, g.nty[e]) || is_float(g, g.nty[e]));
     if ro && !(g.wmethod < 0 && (mode != W_STEP || step_whole) && mode != W_REBIND && cval_whole(g, a, e)) {
@@ -66,7 +66,7 @@ fn writable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mode: i64) {
         let through = match a.nodes[e].e { Ident _ => { g.nref[e] && !(k >= 0 && g.scopes[k].gview) }, _ => { false } };
         // (a method growing or shrinking it writes it through that path)
         if g.wmethod >= 0 && !through { var m: u8[>..] = []; format(m, f"cannot .{name_text(a, src, g.wmethod)} through a non-writable value (let, const, or a read-only instantiation, §9.5)"); error(g, a.nodes[e].pos, m); return; }
-        error(g, a.nodes[e].pos, if whole && through { "cannot write through this reference: non-writable provenance (§9.5)" }
+        error(g, a.nodes[e].pos, if whole && through { "cannot assign through this path; cannot write through this reference: non-writable provenance (§9.5)" }
             else if mode != W_STEP { "cannot assign through this path (const, or a read-only instantiation, §9.5)" }
             else { "cannot modify through this path (const, or a read-only instantiation, §9.5)" });
         return;
@@ -179,8 +179,8 @@ fn note_ro_return(g: Prog&, a: hast::Ast&, v: i64) {
 
 // Whether a place is reached through a read-only path (§9.5): a const
 // local, a reference local or field whose target is read-only, a const
-// slice; `const` is shallow, so a writable slice or reference read from a
-// const value is still writable.
+// slice; `const` is transitive, so a slice or reference read through a
+// read-only path is read-only too.
 fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     if is_varint(g, g.nty[e]) { return true; }   // a reference to a varint is read-only (§3.6)
     match a.nodes[e].e {
@@ -195,15 +195,15 @@ fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
             return k >= 0 && (g.scopes[k].ro || g.scopes[k].cval || g.scopes[k].fadapt);
         },
         Dot d => {
-            // A relative reference points within its own root (§3.9): no
-            // more writable than the path to it.
-            if g.nref[e] { return field_ref_ro(g, d.obj, e) || (rel_field(g, d.obj, e) && read_only_path(g, a, d.obj)); }
+            // A reference read through a const path is read-only (§9.5's
+            // transitive const), as is a relative one's (§3.9).
+            if g.nref[e] { return field_ref_ro(g, d.obj, e) || read_only_path(g, a, d.obj); }
             if field_const(g, d.obj, e) { return true; }
-            // (through a reference element: as writable as the reference,
-            // whatever holds it, §9.5's shallow const)
-            match a.nodes[d.obj].e { Index x => { let at = g.nty[x.obj]; if at >= 0 && (g.types[at].k == TK.Array || g.types[at].k == TK.Arr || g.types[at].k == TK.Slice) && g.types[g.types[at].a].k == TK.Ref { return g.types[g.types[at].a].b == 1; } }, _ => {} }
+            // (through a reference element: read-only as the reference is,
+            // or as what holds it is, §9.5's transitive const)
+            match a.nodes[d.obj].e { Index x => { let at = g.nty[x.obj]; if at >= 0 && (g.types[at].k == TK.Array || g.types[at].k == TK.Arr || g.types[at].k == TK.Slice) && g.types[g.types[at].a].k == TK.Ref { return g.types[g.types[at].a].b == 1 || read_only_path(g, a, d.obj); } }, _ => {} }
             let ot = g.nty[d.obj];
-            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 1 || (is_rel(g, ot) && read_only_path(g, a, d.obj)); }
+            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 1 || read_only_path(g, a, d.obj); }
             return read_only_path(g, a, d.obj);
         },
         ProofBy p => { return read_only_path(g, a, p.expr); },
@@ -212,23 +212,74 @@ fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
             let ot = g.nty[x.obj];
             if ot < 0 { return false; }
             let u = g.types[ot];
-            if u.k == TK.Slice { return u.b == 1; }
-            return read_only_path(g, a, x.obj);
+            // (a slice's elements: read-only as it is, or as the path it
+            // is read through is, §9.5)
+            if u.k == TK.Slice { return u.b == 1 || (is_place(g, a, x.obj) && read_only_path(g, a, x.obj)); }
+            return elems_const(g, a, x.obj) || read_only_path(g, a, x.obj);
         },
         _ => { return false; },
     }
     return false;
 }
 
-// Whether the field read by Dot e (on obj) is declared const.
+// Whether the elements of array place e are const values (§9.5): e is a
+// local or field declared an array of them, or an element d indexings
+// down of one whose elements that deep are.
+fn elems_const(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    var x = e;
+    var d = 0;
+    var going = true;
+    while going {
+        match a.nodes[x].e {
+            Index i => {
+                let ot = g.nty[i.obj];
+                if ot < 0 || (g.types[ot].k != TK.Array && g.types[ot].k != TK.Arr) { return false; }
+                x = i.obj;
+                d++;
+            },
+            _ => { going = false; },
+        }
+    }
+    if d > 60 { return false; }
+    return (decl_emask(g, a, x) >> (d as! u64)) & 1 == 1;
+}
+
+// The emask (TypeArg's) of the local or field place x is declared with.
+fn decl_emask(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    match a.nodes[x].e {
+        Ident _ => {
+            if g.nres[x] == R_UPVAL { let k = upvalue_scope(g, x); return if k >= 0 { g.snaps[k].emask } else { 0 }; }
+            let k = scope_of(g, x);
+            return if k >= 0 { g.scopes[k].emask } else { 0 };
+        },
+        Dot d => {
+            var ot = g.nty[d.obj];
+            if ot < 0 || g.nres[x] != R_FIELD { return 0; }
+            if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
+            let u = g.types[ot];
+            if u.k != TK.Struct && u.k != TK.Variant { return 0; }
+            let first = if u.k == TK.Struct { g.structs[u.a].first } else { g.vars[g.enums[u.a].first + u.b].ffirst };
+            let n = if u.k == TK.Struct { g.structs[u.a].n } else { g.vars[g.enums[u.a].first + u.b].fn_ };
+            let off = if u.k == TK.Variant { g.naux[x] - 1 } else { g.naux[x] };
+            for i in 0..n { let f = g.flds[first + i]; if f.offset == off { return f.emask; } }
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// Whether the field read by Dot e (on obj), a struct's or a variant's,
+// is declared const.
 fn field_const(g: Prog&, obj: i64, e: i64) -> bool {
     var ot = g.nty[obj];
     if ot < 0 { return false; }
     if g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
     let u = g.types[ot];
-    if u.k != TK.Struct { return false; }
-    let si = g.structs[u.a];
-    for i in 0..si.n { let f = g.flds[si.first + i]; if f.offset == g.naux[e] && f.cnst { return true; } }
+    if u.k != TK.Struct && u.k != TK.Variant { return false; }
+    let first = if u.k == TK.Struct { g.structs[u.a].first } else { g.vars[g.enums[u.a].first + u.b].ffirst };
+    let n = if u.k == TK.Struct { g.structs[u.a].n } else { g.vars[g.enums[u.a].first + u.b].fn_ };
+    let off = if u.k == TK.Variant { g.naux[e] - 1 } else { g.naux[e] };   // (after the tag)
+    for i in 0..n { let f = g.flds[first + i]; if f.offset == off && f.cnst { return true; } }
     return false;
 }
 

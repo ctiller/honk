@@ -7,6 +7,7 @@ import syntax.token;
 import syntax.lexer;
 import .stmtfor;
 import .types;
+import .quants;
 import .carried;
 import .shrinks;
 import .lend;
@@ -29,6 +30,7 @@ import .call;
 import .array;
 import .roots;
 import .effects;
+import .rterms;
 import .patterns;
 import .places;
 import .kwblock;
@@ -293,7 +295,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 let v = hast::at(a, r.vals, 0);
                 if g.ret >= 0 && g.types[g.ret].k == TK.Ref {
                     let t = check(g, a, src, v, g.types[g.ret].a);
-                    if t != g.t_never { want_ref(g, a, src, v, g.ret); note_ret_param(g, a, src, v); note_ro_return(g, a, v); }
+                    if t != g.t_never { want_ref(g, a, src, v, g.ret); note_ret_param(g, a, src, v); note_ro_return(g, a, v); note_rret(g, a, src, g.cur, 0, v); }
                     // A result inferred as a reference is judged at each later return (§7.1).
                     if (g.fns[g.cur].infer == INFER_CHECKING || dies_msg(g)) && g.err_pos == a.nodes[v].pos { g.err_pos = n.pos; }
                     return g.t_never;
@@ -602,7 +604,6 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         let off = bind(g, hast::at(a, names, 0), dt, kind == hast::DeclKind.Var, false);
         g.scopes[g.scopes.len - 1].deferred = true;
         g.scopes[g.scopes.len - 1].letb = kind != hast::DeclKind.Var;
-        g.scopes[g.scopes.len - 1].ro = kind == hast::DeclKind.Const;
         res(g, e, R_LOCAL, off);
         g.nty[e] = dt;
         return;
@@ -620,8 +621,9 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     if !rebind && pending_decl(g, a, e, kind, hast::at(a, names, 0), tn, init) { return; }
     var t = -1;
     var cval = false;
+    var emask = 0;
     if tn >= 0 && is_varint(g, resolve_at(g, a, src, tn, pos)) && !failed(g) { error(g, a.types[tn].pos, "varint is a storage type: only fields and array elements"); return; }
-    if tn >= 0 { let arg = resolve_arg(g, a, src, tn); t = arg.ty; cval = arg.cval; fixed_mode(g, a, src, pos, t, 0); if !is_root(g, t) { no_nested_root(g, a, src, pos, t); } if failed(g) { return; } }
+    if tn >= 0 { let arg = resolve_arg(g, a, src, tn); t = arg.ty; cval = arg.cval; emask = arg.emask; fixed_mode(g, a, src, pos, t, 0); if !is_root(g, t) { no_nested_root(g, a, src, pos, t); } if failed(g) { return; } }
     if !rebind { g.root_lit = init; }   // a root owner's literal is built here (§3.4)
     // Its relative fields are judged against the new local (§3.9).
     if !rebind && names.n == 1 { lit_into(g, a, init, Root { depth: g.depth, name: hast::at(a, names, 0) }); }
@@ -661,6 +663,9 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         no_implicit_copy(g, a, src, init, t);
     } else {
         ectx(g, init, 10); t = owned_text(g, a, init, decoded(g, settle(g, check(g, a, src, init, -1))));
+        // A slice read through a read-only path is read-only, and so is the
+        // variable it initializes (§9.5: const is transitive).
+        if g.types[t].k == TK.Slice && g.types[t].b == 0 && is_place(g, a, init) && read_only_path(g, a, init) { t = mk(g, TK.Slice, g.types[t].a, 1); }
         let_rel_copy(g, a, src, kind, names, init, t);
         if g.types[t].k == TK.Ref { let rt = t; t = g.types[t].a; is_ref = !branch_copy(g, a, src, init, t) && !branch_value(g, a, init, rt); }
         // An untyped binding of a non-fixed lvalue binds it by reference (§4.1).
@@ -682,14 +687,15 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     g.scopes[g.scopes.len - 1].letb = !mutable;
     // `let alias = &x` of an owned local x names x (§9.8).
     if is_ref && !mutable && !rebind { g.scopes[g.scopes.len - 1].alias_of = exact_alias(g, a, init); }
-    // A const local, or a reference bound read-only (§9.5).
-    var ro = kind == hast::DeclKind.Const;
+    // A reference bound read-only (§9.5).
+    var ro = false;
     if is_ref && tn >= 0 { let dt = resolve(g, a, src, tn); if g.types[dt].k == TK.Ref && g.types[dt].b == 1 { ro = true; } }
     if is_ref && tn < 0 && ref_of_read_only(g, a, init) { ro = true; }
     if g.types[t].k == TK.Opt && g.types[t].b == 1 { ro = true; }
     if rebind && is_place(g, a, init) && read_only_path(g, a, init) { ro = true; }
     g.scopes[g.scopes.len - 1].ro = ro;
     g.scopes[g.scopes.len - 1].cval = !is_ref && cval;
+    g.scopes[g.scopes.len - 1].emask = if is_ref { 0 } else { emask };
     g.scopes[g.scopes.len - 1].gview = is_ref && names_global(g, a, init);
     if !is_ref && !mutable { g.scopes[g.scopes.len - 1].init = init; }
     if is_ref && !ro && is_place(g, a, init) { note_wref(g, a, src, init, a.nodes[init].pos); }
@@ -699,13 +705,13 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     g.scopes[g.scopes.len - 1].fadapt = tn < 0 && !mutable && t == g.t_f64 && float_adapts(g, a, init);
     // An unmarked borrow grants append, or read when read-only (§9.6).
     if is_ref { g.scopes[g.scopes.len - 1].right = if ro { 1 } else { 2 }; }
-    if tn >= 0 { let dt = resolve(g, a, src, tn); if (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && g.types[dt].b != 1 && g.types[dt].a >= 0 { g.scopes[g.scopes.len - 1].right = g.types[dt].b; g.scopes[g.scopes.len - 1].wright = true; } if is_rel(g, dt) && g.types[dt].d != 0 { into_pool(g, a, src, init, g.types[dt].d); } }   // (a declared T& grants the right it writes, §9.6; a pool-relative one points into its pool, §3.9)
+    if tn >= 0 { let dt = resolve(g, a, src, tn); if (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && g.types[dt].b > 1 && g.types[dt].a >= 0 { g.scopes[g.scopes.len - 1].right = g.types[dt].b; g.scopes[g.scopes.len - 1].wright = true; } if is_rel(g, dt) && g.types[dt].d != 0 { into_pool(g, a, src, init, g.types[dt].d); } }   // (a reference declared with a right grants it, one without takes its initializer's, §9.7; a pool-relative one points into its pool, §3.9)
     if is_ref && is_excl(a, init) && !g.scopes[g.scopes.len - 1].wright { g.scopes[g.scopes.len - 1].right = 3; }
     // An excl lend to a declared reference without excl, and one with excl
     // lent without it, are errors at the binding (§9.6).
     if tn >= 0 && init >= 0 && !failed(g) { excl_binding(g, a, src, init, resolve(g, a, src, tn)); }
     // A reference to a T& parameter's storage writes through it (§9.5).
-    if is_ref { g.scopes[g.scopes.len - 1].cparam = binding_param(g, a, src, init); }
+    if is_ref || g.types[t].k == TK.Slice { g.scopes[g.scopes.len - 1].cparam = binding_param(g, a, src, init); }   // (a slice views what it was read from)
     // What it holds (or, as a reference, names) is rooted where its
     // initializer is (§9.2).
     var r = if is_ref { if rvalue(g, a, init) || !is_place(g, a, init) { root(g, a, init) } else { owner(g, a, init) } } else { root(g, a, init) };
