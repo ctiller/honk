@@ -113,6 +113,7 @@ fn no_implicit_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
     if e < 0 || failed(g) || g.nty[e] == g.t_never { return; }
     // A conditional's or block's value is one of its leaves' (§4.1, §6.4);
     // `&x` there is copied as x is (§3.8).
+    match a.nodes[e].e { If _ => { vm_leaves(g, a, src, e); }, Match _ => { vm_leaves(g, a, src, e); }, Block _ => { vm_leaves(g, a, src, e); }, _ => {} }
     match a.nodes[e].e {
         If x => { if x.else_b >= 0 { no_implicit_copy(g, a, src, x.then_b, t); no_implicit_copy(g, a, src, x.else_b, t); } return; },
         Match m => { for i in 0..m.arms.n { no_implicit_copy(g, a, src, a.arms[hast::at(a, m.arms, i)].body, t); } return; },
@@ -130,11 +131,12 @@ fn no_implicit_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
         _ => {},
     }
     no_rel_copy(g, a, src, e, t);
-    if failed(g) || !non_fixed(g, t) || rvalue(g, a, e) || copied_in(g, e, t) { return; }
+    // (A call's reference result names storage, §7.1: no rvalue.)
+    if failed(g) || !non_fixed(g, t) || (rvalue(g, a, e) && !(is_call(a, e) && g.nref[e])) || copied_in(g, e, t) { return; }
     if root_in(g, t, 0) >= 0 { error(g, a.nodes[e].pos, "root owners cannot be copied; bind a reference instead"); return; }
     var m: u8[>..] = [];
-    m.append(src[a.nodes[e].pos..a.nodes[e].end]);
-    m.append(" is not fixed-size and is not copied implicitly");
+    let x = src[a.nodes[e].pos..a.nodes[e].end];
+    format(m, f"{x} is not fixed-size and is not copied implicitly (§4.1): pass copy({x}) for a copy");
     error(g, a.nodes[e].pos, m);
 }
 
@@ -228,6 +230,8 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
         error(g, pos, msg);
         return g.t_unit;
     }
+    // A conditional's value it works on is a copy (§4.1).
+    if branch_copy(g, a, src, recv, rt) && failed(g) { return g.t_unit; }
     if !is_place(g, a, recv) && !(is_call(a, recv) && g.nref[recv]) {   // (a call's reference result names its storage, §3.8)
         // (A temporary is read-only, as a literal is: §9.2, §9.5.)
         var msg: u8[>..] = [];
@@ -293,7 +297,7 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
         g.rd_node = rdn; g.rd_depth = rdd; g.rd_name = rdm; g.rd_at = rda;
         // (an element holding relative references is built where it stays, §3.9)
         if non_fixed(g, elem) || self_rel(g, elem) { under_construction(g, a, src, recv, x, false); }
-        ro_store(g, a, src, x, elem);
+        ro_store(g, a, src, x, elem); link_store(g, a, src, recv, x, elem);
         no_gs_store(g, a, src, x, elem, a.nodes[x].pos);
         let dr = store_dest(g, a, recv);
         if no_temp_field(g, a, x) { return g.t_unit; }
@@ -347,7 +351,10 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
     let nt = check(g, a, src, n, g.t_i64);
     g.liveops.resize(lmark);
     if !is_int(g, nt) && !failed(g) { error(g, a.nodes[n].pos, "a count must be an integer"); }
-    if args.n == 2 && self_rel(g, elem) && !is_call(a, hast::at(a, args, 1)) && !failed(g) {   // (a call's result: relresult.honk)
+    // (An element that is itself a link takes the fill's target, encoded
+    // from each slot, §3.9: no encoded offset is copied.)
+    let link = (g.types[elem].k == TK.Ref || g.types[elem].k == TK.Opt) && g.types[elem].c != 0;
+    if args.n == 2 && self_rel(g, elem) && !link && !is_call(a, hast::at(a, args, 1)) && !failed(g) {   // (a call's result: relresult.honk)
         var m: u8[>..] = [];
         m.append(".resize copies its fill value into every slot it adds: copying a value of type ");
         type_name(g, a, src, elem, m);
@@ -358,12 +365,26 @@ fn check_array_method(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i
     if args.n == 2 {
         // (a fill value is copied into each new element: no destination of its own)
         let rdn = g.rd_node; let rdm = g.rd_name; g.rd_node = hast::at(a, args, 1); g.rd_name = -10;
-        expect(g, a, src, hast::at(a, args, 1), elem);
+        if link { check_arg(g, a, src, hast::at(a, args, 1), elem); link_store(g, a, src, recv, hast::at(a, args, 1), elem); } else { expect(g, a, src, hast::at(a, args, 1), elem); }
         g.rd_node = rdn; g.rd_name = rdm;
         no_linear_copy(g, a, src, hast::at(a, args, 1), elem);
         // (each slot it adds holds the fill's views, as a push's would, §5.1)
         if holds_view(g, elem) { check_store_as(g, a, src, store_dest(g, a, recv), hast::at(a, args, 1), elem); g.dest_via = -2; root_container(g, a, recv, hast::at(a, args, 1)); } }
     return set(g, e, g.t_unit);
+}
+
+// An element of type elem that is itself a link, given x by a push or a
+// resize fill into recv: it must point within recv's root, or into its pool
+// (§3.9), as a literal's link field must.
+fn link_store(g: Prog&, a: hast::Ast&, src: const u8[:], recv: i64, x: i64, elem: i64) {
+    let u = g.types[elem];
+    if failed(g) || !((u.k == TK.Ref || u.k == TK.Opt) && u.c != 0) { return; }
+    if u.d != 0 { into_pool(g, a, src, x, u.d); return; }
+    let o = owner(g, a, recv);
+    // (a link read out of storage points within its location's root)
+    let lo = owner(g, a, x);
+    if stored_link(g, a, x) && lo.name >= 0 && !is_comp(g, lo.name) && lo.name == o.name && lo.depth == o.depth { return; }
+    rel_root(g, a, src, x, o.name, o.depth);
 }
 
 // The receiver of a push or append is borrowed while its argument is
@@ -418,13 +439,35 @@ fn call_shrinks_receiver(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
 // there (§4.1, §6.4).
 fn branch_copy(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> bool {
     // (A linear value moves out of the branch it names, §9.8.)
-    if !non_fixed(g, t) || linear(g, t) { return false; }
+    // (a variable-mode ADT is of the variable class, §3.5)
+    let vm = g.types[t].k == TK.Enum && g.types[t].b == 1;
+    if !(non_fixed(g, t) || vm) || linear(g, t) { return false; }
     match a.nodes[e].e {
         If _ => {}, Match _ => {}, Block _ => {},
         _ => { return false; },
     }
+    if vm && !non_fixed(g, t) { vm_leaves(g, a, src, e); return true; }
     no_implicit_copy(g, a, src, e, t);
     return true;
+}
+
+// The leaves of conditional e, of a variable-mode ADT: one naming storage
+// is copied only by copy() (§4.1).
+fn vm_leaves(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 || failed(g) || g.nty[e] == g.t_never { return; }
+    match a.nodes[e].e {
+        If x => { if x.else_b >= 0 { vm_leaves(g, a, src, x.then_b); vm_leaves(g, a, src, x.else_b); } return; },
+        Match m => { for i in 0..m.arms.n { vm_leaves(g, a, src, a.arms[hast::at(a, m.arms, i)].body); } return; },
+        Block b => { if !b.keyword { vm_leaves(g, a, src, b.tail); } return; },
+        _ => {},
+    }
+    let t = g.nty[e];
+    // (a linear one moves, §9.8)
+    if t < 0 || !(g.types[settle(g, t)].k == TK.Enum && g.types[settle(g, t)].b == 1) || linear(g, settle(g, t)) || (rvalue(g, a, e) && !(is_call(a, e) && g.nref[e])) { return; }
+    var m: u8[>..] = [];
+    let x = src[a.nodes[e].pos..a.nodes[e].end];
+    format(m, f"{x} is not fixed-size and is not copied implicitly (§4.1): pass copy({x}) for a copy");
+    error(g, a.nodes[e].pos, m);
 }
 
 // Whether e, a conditional or block of reference type rt bound by an
