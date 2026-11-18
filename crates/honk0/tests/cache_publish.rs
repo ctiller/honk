@@ -103,3 +103,56 @@ fn single_builds_publish_only_the_executable_and_failures_leave_nothing() {
     }
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+/// Generated programs expose evaluator entries even when their main is empty.
+/// Batch linking must isolate those entries, including pending embed paths.
+#[test]
+fn generated_program_evaluators_are_private_to_each_batch_unit() {
+    honk0::cli_build::on_compiler_stack(|| {
+        let root = repo_root();
+        let cache = root
+            .join("target")
+            .join("cache-publish-evaluators")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let tc = find_toolchain(&cache).expect("a C toolchain");
+        let rt = ensure_runtime_object(tc, &cache).expect("runtime object");
+        let mut sources = Vec::new();
+        for status in [3, 4] {
+            let path = cache.join(format!("program_{status}.honk"));
+            let src = format!(
+                "let path: const u8[:] = \"unused\";\nprogram main() -> i64 / {{}} {{ {status} }}\n"
+            );
+            std::fs::write(&path, &src).unwrap();
+            let (_, mut ast) = honk0::runner::check_file(
+                &path,
+                &[root.join("stdlib")],
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(ast.diagnostics.is_empty(), "{:?}", ast.diagnostics);
+            // Keep a pending path so actual codegen emits the auxiliary entry.
+            let path_var = ast
+                .vardefs
+                .iter()
+                .position(|v| v.name == "path")
+                .unwrap();
+            ast.embed_paths.push(path_var);
+            let (c, _) =
+                honk0::exec::compile_ast_to_c(&path, &src, &mut ast, false, true).unwrap();
+            assert!(c.contains("int gs_eval_paths_entry("));
+            sources.push(c);
+        }
+        let exe = compile_c_programs(tc, &sources, &rt, &cache).expect("generated batch links");
+        for (unit, status) in [3, 4].into_iter().enumerate() {
+            let result = std::process::Command::new(&exe)
+                .arg(unit.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(result.code(), Some(status));
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    });
+}

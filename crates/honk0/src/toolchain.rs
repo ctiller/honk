@@ -621,7 +621,19 @@ fn build_batch(
     for (k, src) in c_sources.iter().enumerate() {
         let unit_path = build_dir.join(format!("unit_{k}.c"));
         let renamed = if let Some(pos) = src.rfind("\nint main(int argc, char **argv) {") {
-            let mut s = String::with_capacity(src.len() + 32);
+            let mut s = String::with_capacity(src.len() + 512);
+            // Public evaluator entries belong to this program, like its main.
+            for name in [
+                "gs_eval_message",
+                "gs_eval_failed_kind",
+                "gs_eval_failed_site",
+                "gs_eval_globals_entry",
+                "gs_eval_path_data",
+                "gs_eval_path_len",
+                "gs_eval_paths_entry",
+            ] {
+                s.push_str(&format!("#define {name} gs_multi_{k}_{name}\n"));
+            }
             s.push_str(&src[..pos]);
             s.push_str(&format!(
                 "\nint gs_multi_main_{k}(int argc, char **argv) {{"
