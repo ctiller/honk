@@ -681,7 +681,8 @@ impl<'a> TypeCheck<'a> {
             self.in_param_default(c, best, env, i, |tc| {
                 let saved_argpath = tc.argpath;
                 tc.argpath = Some(d);
-                v = tc.check_v(d, None);
+                let want = super::diag_subst::is_branch_construct(tc.ast, d).then_some(pt);
+                v = tc.check_v(d, want);
                 tc.argpath = saved_argpath;
                 let d_line = tc.ast.nodes[d].line;
                 tc.require_complete(v.ty.unwrap(), d_line);

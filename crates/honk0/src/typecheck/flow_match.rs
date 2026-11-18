@@ -126,7 +126,7 @@ impl<'a> TypeCheck<'a> {
                 result = tc.join_branches(
                     (&result, resultreach),
                     (&av, aflow.reachable),
-                    m,
+                    arm_body,
                     wantvalue,
                     onjoin,
                 );
