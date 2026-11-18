@@ -24,12 +24,20 @@ let PU_FROZEN: i64 = 3; // a trailing block run while its call holds an excl len
 let PU_WITH: i64 = 4;   // a with region holding a handler's excl lend (frozen.honk)
 let PU_LEND: i64 = 5;   // a call lending a variable excl, maybe also captured (frozen.honk)
 let PU_DIRECT: i64 = 6; // a use a whole assignment's value names (wholeassign.honk): reported
+let PU_HELD: i64 = 7;   // a shrink while a reference parameter's other field is used (shrinks.honk)
 
 let FS_CALL: i64 = 1;   // a call (node) of a function (x)
 let FS_UP: i64 = 2;     // a captured variable named (node): its declaration (x)
 let FS_GROW: i64 = 3;   // a growth (call x) of the array at node
 let FS_GLOBAL: i64 = 4; // a global named (node): x as wa_id gives it
 let FS_LOCAL: i64 = 5;  // a local named (node): its declaration (x)
+let FS_STORE: i64 = 6;  // an assignment (node) of a value holding views into a place of local offset x
+
+// Parameter p (Prog.pinfo) is at frame offset off in its body.
+fn note_param(g: Prog&, p: i64, off: i64) {
+    while g.poffs.len <= p { g.poffs.push(-1); }
+    g.poffs[p] = off;
+}
 
 // The functions call e may run directly.
 fn call_targets(g: Prog&, e: i64, out: i64[>..]&) {
@@ -84,6 +92,13 @@ fn fsum(g: Prog&, a: hast::Ast&, f: i64) -> i64, i64 {
                 if g.nres[k] == R_UPVAL && g.ncapture[k] >= 0 { g.fs.push(FS_UP); g.fs.push(k); g.fs.push(g.snaps[g.ncapture[k]].name); }
                 if g.nres[k] == R_GLOBAL { g.fs.push(FS_GLOBAL); g.fs.push(k); g.fs.push(-2 - g.naux[k]); }
                 if g.nres[k] == R_LOCAL && k < g.ndecl.len && g.ndecl[k] >= 0 { g.fs.push(FS_LOCAL); g.fs.push(k); g.fs.push(g.ndecl[k]); }
+            },
+            Assign x => {
+                if x.lhs.n == 1 && x.rhs.n == 1 {
+                    let l = hast::at(a, x.lhs, 0);
+                    let lr = place_root(a, l);
+                    if lr >= 0 && g.nres[lr] == R_LOCAL && holds_view(g, g.nty[l]) && !ref_free(g, a, hast::at(a, x.rhs, 0)) { g.fs.push(FS_STORE); g.fs.push(k); g.fs.push(g.naux[lr]); }
+                }
             },
             Call c => {
                 ts.resize(0);
@@ -149,6 +164,7 @@ fn judge_post(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         else if g.pu[i] == PU_WITH { judge_with(g, a, src, i); }
         else if g.pu[i] == PU_LEND { judge_lend(g, a, src, i); }
         else if g.pu[i] == PU_DIRECT { judge_direct(g, i); }
+        else if g.pu[i] == PU_HELD { judge_held(g, a, i); }
         i += g.pu[i + 1];
     }
 }
@@ -327,4 +343,73 @@ fn mapped(g: Prog&, a: hast::Ast&, gr: i64, pr: i64, base: Root, ty: i64, held: 
     if t >= 0 && (g.types[settle(g, t)].k == TK.Ref || g.types[settle(g, t)].k == TK.Opt) { t = g.types[settle(g, t)].a; }
     if !holds_value(g, o.ty, t, 0) { return -1; }
     return o.r.name;
+}
+
+// A shrink in function f (at pos) while another field of its reference
+// parameter p is used: the field holds what f's callers stored (§9.5
+// read-back rule 3, §5.1 rule 4). Reported when a call passes a local
+// holder whose records name the storage shrunk (need: held_state), or f
+// stores a view into the holder, or hands it on, before the shrink.
+fn judge_held(g: Prog&, a: hast::Ast&, i: i64) {
+    let pos = g.pu[i + 2];
+    let f = g.pu[i + 5];
+    let p = g.pu[i + 6];
+    let need = g.pu[i + 7];
+    let fi = g.fns[f];
+    let pi = fi.first + p;
+    var hit = pi < g.pprec.len && g.pprec[pi] >= need;
+    if !hit && pi < g.poffs.len {
+        let off = g.poffs[pi];
+        let first, n = fsum(g, a, f);
+        for j in 0..n {
+            let q = first + 3 * j;
+            let k = g.fs[q + 1];
+            if a.nodes[k].pos >= pos { continue; }
+            if g.fs[q] == FS_STORE && g.fs[q + 2] == off { hit = true; }
+            if g.fs[q] == FS_GROW {
+                let pr = place_root(a, k);
+                let t = g.nty[k];
+                if pr >= 0 && g.nres[pr] == R_LOCAL && g.naux[pr] == off && t >= 0 && g.types[settle(g, t)].k == TK.Arr && holds_view(g, g.types[settle(g, t)].a) { hit = true; }
+            }
+        }
+    }
+    if !hit { return; }
+    var m: u8[>..] = [];
+    m.append(g.umsg[g.pu[i + 3]..g.pu[i + 3] + g.pu[i + 4]]);
+    error(g, pos, m);
+}
+
+// Whether f calls itself, directly or through what it calls.
+fn recursive(g: Prog&, a: hast::Ast&, f: i64) -> bool {
+    var seen: i64[>..] = [f];
+    var i = 0;
+    while i < seen.len && seen.len < 4096 {
+        let first, n = fsum(g, a, seen[i]);
+        i++;
+        for j in 0..n {
+            let q = first + 3 * j;
+            if g.fs[q] != FS_CALL { continue; }
+            let t = g.fs[q + 2];
+            if t == f { return true; }
+            if !has(seen, t) { seen.push(t); }
+        }
+    }
+    return seen.len >= 4096;
+}
+
+// The call's reference arguments: for each parameter, the most a local
+// holder passed for it may hold (held_state, Prog.pprec).
+fn note_precision(g: Prog&, a: hast::Ast&, fi: FnInfo, recv: i64, args: hast::List, n: i64) {
+    let extra = if recv >= 0 { 1 } else { 0 };
+    for i in -extra..n {
+        let x = strip_excl(a, if i < 0 { recv } else { hast::at(a, args, i) });
+        let pi = fi.first + extra + i;
+        if extra + i >= fi.n { continue; }
+        let pt = g.pinfo[pi].ty;
+        if pt < 0 || g.types[pt].k != TK.Ref { continue; }
+        var st = 0;
+        match a.nodes[x].e { Ident _ => { let k = scope_of(g, x); if k >= 0 && !g.scopes[k].is_ref { st = held_state(g, k); } }, _ => {} }
+        while g.pprec.len <= pi { g.pprec.push(0); }
+        if st > g.pprec[pi] { g.pprec[pi] = st; }
+    }
 }

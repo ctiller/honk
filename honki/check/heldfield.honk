@@ -1,0 +1,209 @@
+// A shrink of a holder's field while another field of it is still used
+// (language §5.1 rule 4, §9.6): a holder holds what is stored in it, so a
+// field that may hold a view into the part shrunk, read after the shrink,
+// conflicts with it, unless the holder's records, or every caller's for a
+// reference parameter (§9.5 read-back rule 3), keep it off the holder, or
+// the field was emptied first (§5.1 emptied holders).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .stmt;
+import .shrinks;
+import .wholeassign;
+import .postuse;
+
+// A shrink of a field of a holder: another field of the same holder that
+// may hold a reference or slice into the shrunk elements, read after it
+// (or in its loop), is still used (§5.1 rule 4, §9.6: the target holds
+// what it stores). Reported.
+fn held_field(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, nhi: i64) -> bool {
+    if sh.recv < 0 || sh.op == M_MOVE || sh.op == M_LEND || sh.op == M_CALL { return false; }
+    let r = strip_excl(a, sh.recv);
+    let pr = place_root(a, r);
+    if pr < 0 || pr == r || pr >= g.ndecl.len || g.ndecl[pr] < 0 { return false; }
+    let rt = g.nty[r];
+    if rt < 0 { return false; }
+    let lp = wa_steps(g, a, r);
+    // (through a reference field, the shrunk storage is what the holder's
+    // records name; else the holder's own)
+    var thru = false;
+    var q = r;
+    while q != pr { match a.nodes[q].e { Dot d => { thru = thru || g.nref[q]; q = d.obj; }, Index x => { q = x.obj; }, _ => { q = pr; } } }
+    let need = if thru { 2 } else { 3 };
+    let end = effective(g, a.nodes[sh.node].end);
+    for k in nlo..nhi {
+        match a.nodes[k].e { Dot _ => {}, _ => { continue; } }
+        if g.nres[k] != R_FIELD || g.nty[k] < 0 { continue; }
+        let pos = a.nodes[k].pos;
+        let later = effective(g, pos) > end;
+        let in_loop = sh.from >= 0 && pos >= sh.from && pos < sh.to && !sh.leaves && pos < a.nodes[sh.node].pos;
+        if !later && !in_loop { continue; }
+        let v = wa_chain(a, g, k);
+        if v < 0 || v >= g.ndecl.len || g.ndecl[v] != g.ndecl[pr] { continue; }
+        let ut = if g.nref[k] { mk(g, TK.Ref, g.nty[k], 0) } else { g.nty[k] };
+        if !views_owned(g, ut, settle(g, rt)) { continue; }
+        // (not the array shrunk, nor a part of it)
+        let up = wa_steps(g, a, k);
+        var i = 0;
+        while i < up.len && i < lp.len && up[i] == lp[i] { i++; }
+        if i == up.len || i == lp.len || sh.hst < need || emptied(g, a, sh, k, g.ndecl[pr], nlo, nhi) { continue; }
+        // The holder's field there, which holds it: a reference to a
+        // slice (7) or to what holds views (8), else a view of it (2).
+        var d = k;
+        for j in 0..up.len - i - 1 { match a.nodes[d].e { Dot x => { d = x.obj; }, _ => {} } }
+        let rk = ref_kind(g, if g.nref[d] { mk(g, TK.Ref, g.nty[d], 0) } else { g.nty[d] }, 0);
+        let why = if rk == 1 { 7 } else if rk == 2 { 8 } else { 2 };
+        var m: u8[>..] = [];
+        // (a local holder is named as its holders are, §5.1 rule 4)
+        if g.nref[pr] { format(m, f"cannot {op_text(sh.op)} {src[a.nodes[r].pos..a.nodes[r].end]} while {src[a.nodes[d].pos..a.nodes[d].end]} is still used{why_text(why)} (§5.1, §9.6)"); }
+        else { format(m, f"cannot {op_text(sh.op)} {shrunk_text(a, src, sh)} while {src[a.nodes[pr].pos..a.nodes[pr].end]} is still used{why_text(why)} (§5.1)"); }
+        // A reference parameter's holder holds what its callers stored
+        // there, known once every call is checked (§9.5 read-back rule 3).
+        let p = param_of(g, g.ndecl[pr]);
+        if p >= 0 {
+            let at = g.pu.len;
+            g.pu.push(7); g.pu.push(0); g.pu.push(a.nodes[sh.node].pos); g.pu.push(g.umsg.len); g.pu.push(m.len); g.pu.push(g.cur); g.pu.push(p); g.pu.push(need);   // (PU_HELD)
+            g.pu[at + 1] = g.pu.len - at;
+            g.umsg.append(m);
+            return false;
+        }
+        error(g, a.nodes[sh.node].pos, m);
+        return true;
+    }
+    return false;
+}
+
+// Whether holder use k reads only a field of it that holds no reference
+// or slice: none of what it holds (§5.1 rule 4).
+fn view_free_field(g: Prog&, a: hast::Ast&, k: i64, nlo: i64, nhi: i64) -> bool {
+    if g.nref[k] { return false; }   // (a reference: its field is what it refers to)
+    for j in nlo..nhi {
+        match a.nodes[j].e { Dot d => { if d.obj == k { return g.nres[j] == R_FIELD && !g.nref[j] && g.nty[j] >= 0 && !holds_view(g, g.nty[j]); } }, _ => {} }
+    }
+    return false;
+}
+
+// Whether the field u names is emptied before shrink sh (§5.1 emptied
+// holders): a statement of the shrink's block before it overwrites that
+// field with a reference-free value, or rebinds it to a parameter other
+// than the holder h (disjoint from it, §9.6), and every statement between
+// is free of calls and of stores into the field. Read conservatively:
+// anything else keeps what the field held.
+fn emptied(g: Prog&, a: hast::Ast&, sh: Shrink, u: i64, h: i64, nlo: i64, nhi: i64) -> bool {
+    let at = a.nodes[sh.node].pos;
+    var blk = -1;
+    var idx = -1;
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            Block b => {
+                for i in 0..b.stmts.n {
+                    let st = a.nodes[hast::at(a, b.stmts, i)];
+                    if st.pos <= at && at < st.end && (blk < 0 || a.nodes[k].end - a.nodes[k].pos < a.nodes[blk].end - a.nodes[blk].pos) { blk = k; idx = i; }
+                }
+            },
+            _ => {},
+        }
+    }
+    if blk < 0 { return false; }
+    let up = wa_steps(g, a, u);
+    var stmts = hast::List { first: 0, n: 0 };
+    match a.nodes[blk].e { Block b => { stmts = b.stmts; }, _ => { return false; } }
+    var i = idx - 1;
+    while i >= 0 {
+        let st = hast::at(a, stmts, i);
+        match a.nodes[st].e {
+            Assign x => {
+                if x.lhs.n != 1 || x.rhs.n != 1 { return false; }
+                let l = hast::at(a, x.lhs, 0);
+                let r = hast::at(a, x.rhs, 0);
+                if has_call(a, st, nlo, nhi) { return false; }
+                let lr = place_root(a, l);
+                if lr >= 0 && lr < g.ndecl.len && g.ndecl[lr] == h {
+                    let lp = wa_steps(g, a, l);
+                    var j = 0;
+                    while j < lp.len && j < up.len && lp[j] == up[j] { j++; }
+                    if j == lp.len && j == up.len {
+                        if x.op == htok::Kind.Assign { return ref_free(g, a, r); }
+                        if x.op == htok::Kind.DotAssign { return other_param(g, a, r, h); }
+                        return false;
+                    }
+                    // (into the field, or the holder whole: a store there)
+                    if j == lp.len || j == up.len { return false; }
+                }
+            },
+            _ => { return false; },
+        }
+        i--;
+    }
+    return false;
+}
+
+// Whether e makes a value holding no reference: `[]`, a string literal or null.
+fn ref_free(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        ArrayLit l => { return l.elems.n == 0 && l.fill < 0; },
+        StrLit _ => { return true; },
+        NullLit => { return true; },
+        _ => {},
+    }
+    return false;
+}
+
+// The index of the current function's parameter declared at token h, or -1.
+fn param_of(g: Prog&, h: i64) -> i64 {
+    if g.cur < 0 { return -1; }
+    let fi = g.fns[g.cur];
+    for p in 0..fi.n { if g.pinfo[fi.first + p].name == h { return p; } }
+    return -1;
+}
+
+// What local holder k's records name, through the holders they name
+// (§5.1 rule 4): 3 the holder itself, 2 other storage only, 1 nothing.
+fn held_state(g: Prog&, k: i64) -> i64 {
+    let me = g.scopes[k];
+    var any = false;
+    var todo: i64[>..] = [k];
+    var i = 0;
+    while i < todo.len && todo.len < 256 {
+        let s = g.scopes[todo[i]];
+        i++;
+        var rs: i64[>..] = [];
+        if s.rname >= 0 { rs.push(s.rdepth); rs.push(s.rname); }
+        if s.rname2 >= 0 { rs.push(s.rdepth2); rs.push(s.rname2); }
+        var x = s.xr;
+        while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
+        var j = 0;
+        while j < rs.len {
+            any = true;
+            if rs[j] == me.depth && rs[j + 1] == me.name { return 3; }
+            for q in 0..g.scopes.len {
+                let t = g.scopes[q];
+                if t.name == rs[j + 1] && t.depth == rs[j] && !t.is_ref && !t.fnv && !has(todo, q) { todo.push(q); }
+            }
+            j += 2;
+        }
+    }
+    return if any { 2 } else { 1 };
+}
+
+// Whether e names a parameter of the function, other than h.
+fn other_param(g: Prog&, a: hast::Ast&, e: i64, h: i64) -> bool {
+    match a.nodes[e].e { Ident _ => {}, _ => { return false; } }
+    if g.nres[e] != R_LOCAL || e >= g.ndecl.len || g.ndecl[e] < 0 || g.ndecl[e] == h || g.cur < 0 { return false; }
+    let fi = g.fns[g.cur];
+    for p in 0..fi.n { if g.pinfo[fi.first + p].name == g.ndecl[e] { return true; } }
+    return false;
+}
+
+// Whether statement st holds a call.
+fn has_call(a: hast::Ast&, st: i64, nlo: i64, nhi: i64) -> bool {
+    let lo = a.nodes[st].pos;
+    let hi = a.nodes[st].end;
+    for k in nlo..nhi { match a.nodes[k].e { Call _ => { if a.nodes[k].pos >= lo && a.nodes[k].end <= hi { return true; } }, _ => {} } }
+    return false;
+}
+
