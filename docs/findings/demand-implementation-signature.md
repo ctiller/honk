@@ -14,7 +14,8 @@ its name and identical written signature, and an open struct only with a
 concrete one declaring each demanded executable field with its written
 type and no field named as a demanded `spec` field; a demand beside a
 function of its name with another signature (`fn f(x: i64) -> i64;` and
-`fn f(x: bool) -> i64 { 2 }`), a demanded field typed otherwise, or a
+`fn f(x: bool) -> i64 { 2 }`) or a generic body (`fn f<T>(x: T)` beside
+`fn f(x: T);`, T a struct), a demanded field typed otherwise, or a
 concrete struct restating a demanded `spec` field (`spec m: i64` demanded,
 `m: i64` or `spec m: bool` declared) is reported as "does not define this
 yet".
