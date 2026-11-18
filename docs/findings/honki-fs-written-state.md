@@ -2,9 +2,8 @@
 
 `docs/design/05.5-runs-threads-and-the-tape.md` §5.5 has `honki`'s `Fs`
 draw its outcomes from the tape: writes succeed on a spent tape, and an
-"unseeded" lookup is `IoError.NotFound`. §5.1
-(`docs/design/05-reference-semantics.md`) lets a run supply fixed files
-that "seed the initial state". Neither says whether a file the run itself
+"unseeded" lookup is `IoError.NotFound`; a run's fixed files
+"seed the initial state". It does not say whether a file the run itself
 writes, appends, renames or deletes is then what `read_file`,
 `file_exists`, `is_dir` and `list_dir` see, or whether those still draw
 from the tape.
