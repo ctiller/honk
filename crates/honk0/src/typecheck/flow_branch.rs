@@ -73,7 +73,7 @@ impl<'a> TypeCheck<'a> {
         }
         let mut v = Val::default();
 
-        if let Some(t) = self.empty_array_context(a, b, at) {
+        if let Some(t) = self.array_construction_context(a, b, at) {
             v.ty = Some(t);
         } else if let (Some((alo, ahi)), Some((blo, bhi))) =
             (Self::int_consts(a), Self::int_consts(b))
@@ -125,6 +125,7 @@ impl<'a> TypeCheck<'a> {
         }
         v.isnull = a.isnull && b.isnull;
         v.emptyarr = a.emptyarr && b.emptyarr;
+        v.fresharray = a.fresharray && b.fresharray;
         v.emptybranches = a.emptybranches
             || b.emptybranches
             || self.is_untyped_empty_array(a.ty)
@@ -165,7 +166,7 @@ impl<'a> TypeCheck<'a> {
             return a.clone();
         }
 
-        if self.empty_array_context(a, b, at).is_some() {
+        if self.array_construction_context(a, b, at).is_some() {
             return self.merge_vals(a, areach, b, breach, at, wantvalue);
         }
 
@@ -491,7 +492,7 @@ impl<'a> TypeCheck<'a> {
         self.cur.joinprobes -= 1;
 
         // Recheck unresolved literals and defaulted calls with sibling context.
-        if let Some(t) = self.sibling_context(x, v.ty) {
+        if let Some(t) = self.sibling_context(x, &v) {
             self.restore_flow(&entry);
             self.cur.pendingwarnings.truncate(warnbase);
             self.cur.growlog.truncate(growbase);

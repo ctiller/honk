@@ -93,6 +93,7 @@ impl<'a> TypeCheck<'a> {
                 constfrom: v.constfrom,
                 isnull: v.isnull,
                 emptyarr: v.emptyarr,
+                fresharray: v.fresharray,
                 emptybranches: v.emptybranches,
                 litelems: v.litelems,
                 contents: v.contents.clone(),

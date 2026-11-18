@@ -5,13 +5,18 @@ use super::state::*;
 
 impl TypeCheck<'_> {
     /// Keep owned array construction provisional across every sibling join.
-    pub(super) fn empty_array_context(&mut self, a: &Val, b: &Val, at: NodeId) -> Option<TypeId> {
+    pub(super) fn array_construction_context(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        at: NodeId,
+    ) -> Option<TypeId> {
         if (a.joinslice && !a.joinhasslice) || (b.joinslice && !b.joinhasslice) {
             return None;
         }
         let ae = self.is_untyped_empty_array(a.ty);
         let be = self.is_untyped_empty_array(b.ty);
-        if !ae && !be && !a.emptybranches && !b.emptybranches {
+        if !ae && !be && !a.emptybranches && !b.emptybranches && !(a.fresharray && b.fresharray) {
             return None;
         }
         let (atyp, btyp) = (a.ty?, b.ty?);
@@ -69,8 +74,12 @@ impl TypeCheck<'_> {
         }
     }
 
-    /// Context supplied by siblings to empty arrays or defaulted calls.
-    pub(super) fn sibling_context(&self, x: NodeId, joined: Option<TypeId>) -> Option<TypeId> {
+    /// Context for fresh arrays, unresolved empty branches, and defaulted calls.
+    pub(super) fn sibling_context(&self, x: NodeId, v: &Val) -> Option<TypeId> {
+        let joined = v.ty;
+        if v.fresharray && !self.is_untyped_empty_array(joined) {
+            return joined;
+        }
         let mut tails = Vec::new();
         self.branch_tails(x, &mut tails);
         if tails
