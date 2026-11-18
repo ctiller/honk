@@ -1,0 +1,150 @@
+// Streaming XXH3, one state for both widths (xxhash.h XXH3_64bits_reset*,
+// XXH3_64bits_update, XXH3_64bits_digest, XXH3_128bits_digest).
+
+namespace xxhash;
+
+import std;
+import .common;
+import .xxh3;
+
+let INTERNAL_BUFFER_SIZE: i64 = 256;
+let INTERNAL_BUFFER_STRIPES: i64 = 4;
+
+// Streaming XXH3 state. A state reset with a custom secret borrows it, as C's
+// does, so the secret must outlive the state. Copy a state to fork a hash.
+pub struct Xxh3State {
+    acc: u64[8] = INIT_ACC,
+    custom_secret: u8[192] = [0; 192],
+    buffer: u8[256] = [0; 256],
+    buffered: i64 = 0,
+    stripes_so_far: i64 = 0,
+    stripes_per_block: i64 = 16,
+    secret_limit: i64 = 128,
+    total_len: u64 = 0,
+    seed: u64 = 0,
+    use_seed: bool = false,
+    // Whether the secret is custom_secret, derived from the seed, or ext.
+    own_secret: bool = false,
+    ext: const u8[:] = K_SECRET[..],
+}
+
+fn active_secret(st: const Xxh3State&) -> const u8[:] {
+    if st.own_secret { return st.custom_secret[..]; }
+    return st.ext;
+}
+
+// XXH3_64bits_reset_withSeed (XXH3_64bits_reset for seed 0); the 128-bit
+// digest of the same state is XXH3_128bits_withSeed's.
+pub fn xxh3_reset(seed: u64 = 0) -> Xxh3State {
+    if seed == 0 { return Xxh3State {}; }
+    var st = Xxh3State { seed: seed, use_seed: true, own_secret: true, .. };
+    init_custom_secret(st.custom_secret, seed);
+    return st;
+}
+
+// XXH3_64bits_reset_withSecret; `secret` holds at least SECRET_SIZE_MIN bytes.
+pub fn xxh3_reset_with_secret(secret: const u8[:]) -> Xxh3State {
+    check_secret(secret);
+    let limit = secret.len - STRIPE_LEN;
+    return Xxh3State { stripes_per_block: limit / SECRET_CONSUME_RATE, secret_limit: limit, ext: secret, .. };
+}
+
+// XXH3_consumeStripes: returns the bytes of `input` consumed.
+fn consume_stripes(acc: u64[8]&, so_far: i64&, per_block: i64, input: const u8[:], nb_stripes: i64,
+                   secret: const u8[:], secret_limit: i64) -> i64 {
+    var stripes = nb_stripes;
+    var pos = 0;
+    var sec_off = so_far * SECRET_CONSUME_RATE;
+    if stripes >= per_block - so_far {
+        var this_iter = per_block - so_far;
+        loop {
+            accumulate(acc, input[pos..], secret[sec_off..], this_iter);
+            scramble(acc, secret[secret_limit..secret_limit + STRIPE_LEN]);
+            pos += this_iter * STRIPE_LEN;
+            stripes -= this_iter;
+            this_iter = per_block;
+            sec_off = 0;
+            if stripes < per_block { break; }
+        }
+        so_far = 0;
+    }
+    if stripes > 0 {
+        accumulate(acc, input[pos..], secret[sec_off..], stripes);
+        pos += stripes * STRIPE_LEN;
+        so_far += stripes;
+    }
+    return pos;
+}
+
+// Feeds `data` to `st`, in any chunking.
+pub fn xxh3_update(st: Xxh3State&, data: const u8[:]) {
+    let secret = active_secret(st);
+    st.total_len += data.len as u64;
+    if data.len <= INTERNAL_BUFFER_SIZE - st.buffered {
+        st.buffer[st.buffered..st.buffered + data.len].move_from(data);
+        st.buffered += data.len;
+        return;
+    }
+    var pos = 0;
+    if st.buffered > 0 {
+        let load = INTERNAL_BUFFER_SIZE - st.buffered;
+        st.buffer[st.buffered..].move_from(data[..load]);
+        pos = load;
+        consume_stripes(st.acc, st.stripes_so_far, st.stripes_per_block, st.buffer[..],
+                        INTERNAL_BUFFER_STRIPES, secret, st.secret_limit);
+        st.buffered = 0;
+    }
+    if data.len - pos > INTERNAL_BUFFER_SIZE {
+        let nb_stripes = (data.len - pos - 1) / STRIPE_LEN;
+        pos += consume_stripes(st.acc, st.stripes_so_far, st.stripes_per_block, data[pos..],
+                               nb_stripes, secret, st.secret_limit);
+        // The digest may need the last consumed stripe's bytes.
+        st.buffer[INTERNAL_BUFFER_SIZE - STRIPE_LEN..].move_from(data[pos - STRIPE_LEN..pos]);
+    }
+    let rest = data.len - pos;
+    st.buffer[..rest].move_from(data[pos..]);
+    st.buffered = rest;
+}
+
+// XXH3_digest_long: the accumulators with the buffered tail folded in.
+fn digest_long(st: const Xxh3State&, secret: const u8[:]) -> u64[8] {
+    var acc = st.acc;
+    if st.buffered >= STRIPE_LEN {
+        let nb_stripes = (st.buffered - 1) / STRIPE_LEN;
+        var so_far = st.stripes_so_far;
+        consume_stripes(acc, so_far, st.stripes_per_block, st.buffer[..], nb_stripes, secret, st.secret_limit);
+        accumulate(acc, st.buffer[st.buffered - STRIPE_LEN..st.buffered],
+                   secret[st.secret_limit - SECRET_LASTACC_START..], 1);
+    } else {
+        var last: u8[64] = [0; 64];
+        let catchup = STRIPE_LEN - st.buffered;
+        last[..catchup].move_from(st.buffer[INTERNAL_BUFFER_SIZE - catchup..]);
+        last[catchup..].move_from(st.buffer[..st.buffered]);
+        accumulate(acc, last[..], secret[st.secret_limit - SECRET_LASTACC_START..], 1);
+    }
+    return acc;
+}
+
+// The XXH3 64-bit hash of everything fed to `st`; `st` is unchanged.
+pub fn xxh3_64_digest(st: const Xxh3State&) -> u64 {
+    let secret = active_secret(st);
+    let n = st.total_len as i64;
+    if n > MIDSIZE_MAX {
+        let acc = digest_long(st, secret);
+        return finalize_long_64(acc, secret, st.total_len);
+    }
+    if st.use_seed { return xxh3_64(st.buffer[..n], st.seed); }
+    return xxh3_64_with_secret(st.buffer[..n], secret[..st.secret_limit + STRIPE_LEN]);
+}
+
+// The XXH3 128-bit hash of everything fed to `st`; `st` is unchanged.
+pub fn xxh3_128_digest(st: const Xxh3State&) -> Hash128 {
+    let secret = active_secret(st);
+    let n = st.total_len as i64;
+    if n > MIDSIZE_MAX {
+        let acc = digest_long(st, secret);
+        return finalize_long_128(acc, secret[..st.secret_limit + STRIPE_LEN], st.total_len);
+    }
+    if st.use_seed { return xxh3_128(st.buffer[..n], st.seed); }
+    return xxh3_128_with_secret(st.buffer[..n], secret[..st.secret_limit + STRIPE_LEN]);
+}

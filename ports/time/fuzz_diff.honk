@@ -1,0 +1,757 @@
+// Differential fuzzer for `ports/time` against glibc (checked with 2.43),
+// called in-process through `extern "libc.so.6"`: gmtime_r, timegm,
+// localtime_r, mktime, strftime, with setenv("TZ") + tzset to pick zones.
+//
+//   ./target/release/honk0 build ports/time/fuzz_diff.honk -o /tmp/time_fuzz
+//   /tmp/time_fuzz [seed] [iterations]
+//
+// Phases, each scaled by `iterations` (default 100000, about a minute):
+// 1. gmtime: edges, glibc's range limits (found by bisecting glibc) and
+//    20x iterations random i64 seconds of every magnitude.
+// 2. timegm: 2x iterations denormalized struct tm, small and full-range fields.
+// 3. strftime: 2x iterations random formats over every conversion, flag,
+//    width and E/O modifier plus literal text, on normalized and wild tm.
+// 4. zones: every file under /usr/share/zoneinfo, and iterations/200 random
+//    POSIX TZ rules: localtime at each transition (+-1 s, +-2 days) and at
+//    random times, mktime with tm_isdst -1/0/1 and fields pushed into gaps.
+// 5. iterations/500 synthetic TZif v1/v2/v3 files (leap seconds, odd types,
+//    corrupted bytes), written to /tmp and given to glibc as TZ=/path.
+// 6. iterations RFC 3339 round trips, the text checked against strftime.
+// The first mismatch prints a reproducer (seed, iteration, input in hex) and exits 1.
+
+import std;
+import os;
+import ffi;
+import binary;
+import .time;
+
+struct CTm {
+    sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
+    pad 4,
+    gmtoff: i64,
+    zone: u64,
+}
+
+extern "libc.so.6" {
+    fn c_gmtime_r(t: i64&, tm: CTm&) -> u64 = "gmtime_r";
+    fn c_timegm(tm: CTm&) -> i64 = "timegm";
+    fn c_localtime_r(t: i64&, tm: CTm&) -> u64 = "localtime_r";
+    fn c_mktime(tm: CTm&) -> i64 = "mktime";
+    fn c_strftime(s: u8&, max: u64, fmt: u8&, tm: CTm&) -> u64 = "strftime";
+    fn c_setenv(name: u8&, val: u8&, overwrite: i32) -> i32 = "setenv";
+    fn c_tzset() = "tzset";
+    fn c_strdup(s: u8&) -> u64 = "strdup";
+    fn c_version() -> u64 = "gnu_get_libc_version";
+}
+
+// glibc leaves a failed call's tm alone, so a wday it ignores marks failure.
+let SENTINEL: i32 = 12345;
+
+// The generator, its seed, glibc's mktime offset guess (which every mktime
+// and strftime %s moves, so the Honk side is given the same), and a count.
+struct Cx { r: rng, seed: u64, guess: i64 = 0, n: i64 = 0 }
+
+fn ri(cx: Cx&, n: i64) -> i64 { rand_int(cx.r, n) }
+fn rr(cx: Cx&, lo: i64, hi: i64) -> i64 { lo + rand_int(cx.r, hi - lo + 1) }
+
+// A random i64 of random bit length and sign.
+fn rand_mag(cx: Cx&) -> i64 {
+    let bits = 1 + ri(cx, 63);
+    let v = (rand_u64(cx.r) >> ((64 - bits) as u64)) as! i64;
+    return if ri(cx, 2) == 0 { v } else { -v };
+}
+
+// A struct tm field: mostly in range, else a little out, or anywhere in int.
+fn rand_field(cx: Cx&, lo: i64, hi: i64) -> i32 {
+    let k = ri(cx, 16);
+    if k < 9 { return rr(cx, lo, hi) as i32; }
+    if k < 13 { return rr(cx, lo - 400, hi + 400) as i32; }
+    if k < 14 { return (if ri(cx, 2) == 0 { 2147483647 - ri(cx, 3) } else { -2147483648 + ri(cx, 3) }) as i32; }
+    if k < 15 { return rr(cx, -100000, 100000) as i32; }
+    return rand_u64(cx.r) as! i32;
+}
+
+fn rand_tm(cx: Cx&) -> time::Tm {
+    let k = ri(cx, 8);
+    let year = if k < 4 { rr(cx, -200, 300) as i32 } else if k < 5 { rr(cx, -1900, 8100) as i32 } else { rand_field(cx, 0, 200) };
+    return time::Tm {
+        sec: rand_field(cx, 0, 60), min: rand_field(cx, 0, 59), hour: rand_field(cx, 0, 23),
+        mday: rand_field(cx, 1, 31), mon: rand_field(cx, 0, 11), year: year,
+        wday: rand_field(cx, 0, 6), yday: rand_field(cx, 0, 365), isdst: rr(cx, -1, 1) as i32,
+        gmtoff: 0, zone: "",
+    };
+}
+
+fn new_ctm() -> CTm {
+    CTm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: 0 }
+}
+
+fn ctm_of(tm: const time::Tm&, zone: u64) -> CTm {
+    CTm { sec: tm.sec, min: tm.min, hour: tm.hour, mday: tm.mday, mon: tm.mon, year: tm.year,
+          wday: tm.wday, yday: tm.yday, isdst: tm.isdst, gmtoff: tm.gmtoff, zone: zone }
+}
+
+fn hex(out: u8[>..]&, v: i64) {
+    out.append("0x");
+    format_uint(out, v as! u64, 16, 16, '0');
+}
+
+fn show_tm(out: u8[>..]&, tm: const time::Tm&) {
+    format(out, f"{{sec {tm.sec} min {tm.min} hour {tm.hour} mday {tm.mday} mon {tm.mon} year {tm.year} ");
+    format(out, f"wday {tm.wday} yday {tm.yday} isdst {tm.isdst} gmtoff {tm.gmtoff} zone '{tm.zone}'}}");
+}
+
+fn show_ctm(out: u8[>..]&, c: const CTm&) {
+    format(out, f"{{sec {c.sec} min {c.min} hour {c.hour} mday {c.mday} mon {c.mon} year {c.year} ");
+    format(out, f"wday {c.wday} yday {c.yday} isdst {c.isdst} gmtoff {c.gmtoff} zone '");
+    if c.zone != 0 { ffi::cstr(c.zone, out); }
+    out.append("'}");
+}
+
+fn fail(cx: const Cx&, phase: const u8[:], detail: const u8[:]) {
+    print(f"MISMATCH phase={phase} seed={cx.seed} iteration={cx.n}\n{detail}");
+    exit(1);
+}
+
+// Whether the Honk and C struct tm agree in every field, zone text included.
+fn same_tm(a: const time::Tm&, c: const CTm&) -> bool {
+    if a.sec != c.sec || a.min != c.min || a.hour != c.hour || a.mday != c.mday || a.mon != c.mon ||
+        a.year != c.year || a.wday != c.wday || a.yday != c.yday || a.isdst != c.isdst || a.gmtoff != c.gmtoff {
+        return false;
+    }
+    var z: u8[>..] = [];
+    if c.zone != 0 { ffi::cstr(c.zone, z); }
+    return z == a.zone;
+}
+
+fn cstring(s: const u8[:]) -> u8[>..] {
+    var b: u8[>..] = [];
+    b.append(s);
+    b.push(0);
+    return b;
+}
+
+fn set_tz(name: const u8[:]) {
+    var k = cstring("TZ");
+    var v = cstring(name);
+    c_setenv(k[0], v[0], 1);
+    c_tzset();
+}
+
+// ---- gmtime ---------------------------------------------------------------
+
+fn check_gmtime(cx: Cx&, t: i64) {
+    cx.n++;
+    let tm, ok = time::gmtime(t);
+    var c = new_ctm();
+    var tv = t;
+    let cok = c_gmtime_r(tv, c) != 0;
+    if ok != cok || (ok && !same_tm(tm, c)) {
+        var s: u8[>..] = [];
+        s.append("t=");
+        hex(s, t);
+        format(s, f" ({t})\nhonk ok={ok} ");
+        show_tm(s, tm);
+        format(s, f"\nglibc ok={cok} ");
+        show_ctm(s, c);
+        fail(cx, "gmtime", s);
+    }
+}
+
+// The largest t (dir 1) or smallest (dir -1) glibc's gmtime_r accepts.
+fn gmtime_limit(dir: i64) -> i64 {
+    var ok = 0;
+    var bad = if dir > 0 { 9223372036854775807 } else { -9223372036854775807 - 1 };
+    loop {
+        let mid = (ok >> 1) + (bad >> 1);
+        if mid == ok || mid == bad { break; }
+        var c = new_ctm();
+        var tv = mid;
+        if c_gmtime_r(tv, c) != 0 { ok = mid; } else { bad = mid; }
+    }
+    return ok;
+}
+
+fn phase_gmtime(cx: Cx&, iters: i64) {
+    let edges: i64[15] = [0, 1, -1, 59, 60, 86399, 86400, -86400, -86401, 951782400, 951868799,
+                          2147483647, -2147483648, 253402300799, -62135596800];
+    for t in edges { check_gmtime(cx, t); }
+    let hi = gmtime_limit(1);
+    let lo = gmtime_limit(-1);
+    for d in -2000..2000 {
+        check_gmtime(cx, hi + d);
+        check_gmtime(cx, lo + d);
+    }
+    // Every day from 1600 to 2400, at a random second of it.
+    var t = -11676096000;
+    while t < 13569465600 {
+        check_gmtime(cx, t + ri(cx, 86400));
+        t += 86400;
+    }
+    for i in iters * 20 {
+        let k = ri(cx, 4);
+        let v = if k == 0 { rr(cx, lo - 100000, hi + 100000) }
+            else if k == 1 { rr(cx, -100000000000, 100000000000) }
+            else { rand_mag(cx) };
+        check_gmtime(cx, v);
+    }
+}
+
+// ---- timegm ---------------------------------------------------------------
+
+fn phase_timegm(cx: Cx&, iters: i64) {
+    for i in iters * 2 {
+        cx.n++;
+        let inp = rand_tm(cx);
+        var mine = inp;
+        let t, ok = time::timegm(mine);
+        var c = ctm_of(inp, 0);
+        c.wday = SENTINEL;
+        let ct = c_timegm(c);
+        let cok = c.wday != SENTINEL;
+        if ok != cok || (ok && (t != ct || !same_tm(mine, c))) {
+            var s: u8[>..] = [];
+            s.append("input ");
+            show_tm(s, inp);
+            format(s, f"\nhonk ok={ok} t={t} ");
+            show_tm(s, mine);
+            format(s, f"\nglibc ok={cok} t={ct} ");
+            show_ctm(s, c);
+            fail(cx, "timegm", s);
+        }
+    }
+}
+
+// ---- strftime -------------------------------------------------------------
+
+let CONVS = "aAbBcCdDeFgGhHIjklmMnpPrRsStTuUVwWxXyYzZ%";
+let FLAGS = "_-0^#";
+
+fn rand_format(cx: Cx&, out: u8[>..]&) {
+    let parts = 1 + ri(cx, 8);
+    for p in parts {
+        if ri(cx, 5) == 0 {
+            for j in 1 + ri(cx, 4) { out.push((32 + ri(cx, 95)) as u8); }
+            if ri(cx, 20) == 0 { out.push((128 + ri(cx, 128)) as u8); }
+            continue;
+        }
+        out.push('%');
+        if ri(cx, 3) == 0 {
+            for j in 1 + ri(cx, 2) { out.push(FLAGS[ri(cx, FLAGS.len)]); }
+        }
+        let w = ri(cx, 12);
+        if w < 2 {
+            format(out, f"{ri(cx, if w == 0 { 10 } else { 40 })}");
+        } else if w == 2 {
+            format(out, f"{ri(cx, 600)}");
+        } else if w == 3 && ri(cx, 10) == 0 {
+            out.append(if ri(cx, 2) == 0 { "2147483647" } else { "99999999999" });
+        }
+        let m = ri(cx, 8);
+        if m == 0 { out.push('E'); } else if m == 1 { out.push('O'); }
+        if ri(cx, 30) == 0 {
+            // An unknown conversion, or the format ending inside one.
+            if p == parts - 1 && ri(cx, 2) == 0 { continue; }
+            out.push((33 + ri(cx, 94)) as u8);
+        } else {
+            out.push(CONVS[ri(cx, CONVS.len)]);
+        }
+    }
+}
+
+fn phase_strftime(cx: Cx&, iters: i64) {
+    set_tz("UTC0");
+    var z, zok = time::posix_tz("UTC0");
+    let names: const u8[:][6] = ["GMT", "EST", "", "+0530", "abcDEF", "UTC"];
+    var ptrs: u64[6] = [0; 6];
+    for name, i in names {
+        var b = cstring(name);
+        ptrs[i] = c_strdup(b[0]);
+    }
+    var buf: u8[600] = [0; 600];
+    for i in iters * 2 {
+        cx.n++;
+        var tm = time::Tm {};
+        if ri(cx, 2) == 0 {
+            let t = if ri(cx, 4) == 0 { rand_mag(cx) } else { rr(cx, -100000000000, 100000000000) };
+            let g, ok = time::gmtime(t);
+            tm = g;
+            tm.isdst = rr(cx, -1, 2) as i32;
+        } else {
+            tm = rand_tm(cx);
+            tm.isdst = rand_field(cx, -1, 2);
+        }
+        let zi = ri(cx, 6);
+        tm.zone = names[zi];
+        let k = ri(cx, 4);
+        tm.gmtoff = if k == 0 { rr(cx, -100000, 100000) } else if k == 1 { rand_mag(cx) } else { rr(cx, -24, 24) * 1800 };
+        var fmt: u8[>..] = [];
+        rand_format(cx, fmt);
+        let max = if ri(cx, 8) == 0 { ri(cx, 40) } else { 600 };
+
+        var mine: u8[>..] = [];
+        z.guess = cx.guess;
+        let ok = time::strftime(mine, max, fmt, tm, z);
+        var cfmt = cstring(fmt);
+        var c = ctm_of(tm, ptrs[zi]);
+        let n = c_strftime(buf[0], max as u64, cfmt[0], c) as i64;
+        cx.guess = z.guess;
+        // C returns 0 both for an empty result and for one too long.
+        let same = if ok { (mine.len == n && buf[..n] == mine) || (mine.len == 0 && n == 0) } else { n == 0 };
+        if !same {
+            var s: u8[>..] = [];
+            s.append("format hex ");
+            for b in fmt { format_uint(s, b, 16, 2, '0'); }
+            format(s, f" \"{fmt}\" max {max}\ntm ");
+            show_tm(s, tm);
+            format(s, f"\nhonk ok={ok} \"{mine}\"\nglibc n={n} \"{buf[..n]}\"");
+            fail(cx, "strftime", s);
+        }
+    }
+}
+
+// ---- zones ------------------------------------------------------------------
+
+fn check_local(cx: Cx&, t: i64, z: const time::Zone&, name: const u8[:]) {
+    cx.n++;
+    let tm, ok = time::localtime(t, z);
+    var c = new_ctm();
+    var tv = t;
+    let cok = c_localtime_r(tv, c) != 0;
+    if ok != cok || (ok && !same_tm(tm, c)) {
+        var s: u8[>..] = [];
+        format(s, f"TZ={name} t=");
+        hex(s, t);
+        format(s, f" ({t})\nhonk ok={ok} ");
+        show_tm(s, tm);
+        format(s, f"\nglibc ok={cok} ");
+        show_ctm(s, c);
+        fail(cx, "localtime", s);
+    }
+}
+
+fn check_mktime(cx: Cx&, inp: const time::Tm&, z: time::Zone&, name: const u8[:]) {
+    cx.n++;
+    var mine = inp;
+    let g0 = cx.guess;
+    z.guess = cx.guess;
+    let t, ok = time::mktime(mine, z);
+    var c = ctm_of(inp, 0);
+    c.wday = SENTINEL;
+    let ct = c_mktime(c);
+    let cok = c.wday != SENTINEL;
+    cx.guess = z.guess;
+    if ok != cok || (ok && (t != ct || !same_tm(mine, c))) {
+        var s: u8[>..] = [];
+        format(s, f"TZ={name} guess={g0} input ");
+        show_tm(s, inp);
+        format(s, f"\nhonk ok={ok} t={t} ");
+        show_tm(s, mine);
+        format(s, f"\nglibc ok={cok} t={ct} ");
+        show_ctm(s, c);
+        fail(cx, "mktime", s);
+    }
+}
+
+// localtime at t, then mktime on its fields with a random isdst hint, and
+// again with a field pushed by up to a few hours (into any gap or overlap).
+fn probe(cx: Cx&, t: i64, z: time::Zone&, name: const u8[:]) {
+    check_local(cx, t, z, name);
+    let base, ok = time::localtime(t, z);
+    if !ok { return; }
+    var inp = time::Tm { sec: base.sec, min: base.min, hour: base.hour, mday: base.mday, mon: base.mon,
+                        year: base.year, isdst: rr(cx, -1, 1) as i32, .. };
+    check_mktime(cx, inp, z, name);
+    let k = ri(cx, 5);
+    if k == 0 { inp.min = (inp.min + rr(cx, -150, 150)) as i32; }
+    else if k == 1 { inp.sec = (inp.sec + rr(cx, -9000, 9000)) as i32; }
+    else if k == 2 { inp.hour = (inp.hour + rr(cx, -3, 3)) as i32; }
+    else if k == 3 { inp.mday = (inp.mday + rr(cx, -2, 2)) as i32; }
+    else { inp.sec = rand_field(cx, 0, 60); inp.min = rand_field(cx, 0, 59); }
+    inp.isdst = rr(cx, -1, 1) as i32;
+    check_mktime(cx, inp, z, name);
+}
+
+// Appends the times in [a, b) where the zone's offset or DST flag changes,
+// found by stepping a day at a time and bisecting.
+fn changes(z: const time::Zone&, a: i64, b: i64, out: i64[>..]&) {
+    var t = a;
+    var prev, pok = time::localtime(t, z);
+    if !pok { return; }
+    while t < b {
+        let nt = t + 86400;
+        let cur, cok = time::localtime(nt, z);
+        if !cok { return; }
+        if cur.gmtoff != prev.gmtoff || cur.isdst != prev.isdst {
+            var lo = t;
+            var hi = nt;
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                let m, mok = time::localtime(mid, z);
+                if m.gmtoff == prev.gmtoff && m.isdst == prev.isdst { lo = mid; } else { hi = mid; }
+            }
+            out.push(hi);
+        }
+        prev = cur;
+        t = nt;
+    }
+}
+
+fn test_zone(cx: Cx&, name: const u8[:], z: time::Zone&, samples: i64) {
+    var points: i64[>..] = [];
+    for tr in z.trans { points.push(tr); }
+    // Changes under the footer rule (or the POSIX rule): two random years
+    // between 1900 and 2100, and two after 2037.
+    let from = rr(cx, -70, 130) * 31556952;
+    changes(z, from, from + 2 * 31556952, points);
+    let late = 2140000000 + ri(cx, 2000000000);
+    changes(z, late, late + 2 * 31556952, points);
+    for p in points {
+        for d in [-1, 0, 1] { probe(cx, p + d, z, name); }
+        probe(cx, p + rr(cx, -172800, 172800), z, name);
+    }
+    for i in samples {
+        let k = ri(cx, 3);
+        let t = if k == 0 { rand_mag(cx) } else if k == 1 { rr(cx, -5000000000, 5000000000) }
+            else { rr(cx, -70000000000, 70000000000) };
+        probe(cx, t, z, name);
+    }
+}
+
+// Every file under dir, as paths relative to it, one a line.
+fn zone_files(root: const u8[:], out: u8[>..]&) {
+    var pending: u8[>..] = ['\n'];     // directories still to list, relative
+    var pos = 0;
+    while pos < pending.len {
+        var e = pos;
+        while pending[e] != '\n' { e++; }
+        var rel: u8[>..] = [];
+        rel.append(pending[pos..e]);
+        pos = e + 1;
+        var dir: u8[>..] = [];
+        dir.append(root);
+        if rel.len > 0 { format(dir, f"/{rel}"); }
+        var names: u8[>..] = [];
+        match Fs::list_dir(dir) {
+            Ok r => { names.append(r.value); },
+            Err _ => {},
+        }
+        for name in split(names, '\n') {
+            if name.len == 0 { continue; }
+            var relp: u8[>..] = [];
+            if rel.len > 0 { format(relp, f"{rel}/{name}"); } else { relp.append(name); }
+            var path: u8[>..] = [];
+            format(path, f"{root}/{relp}");
+            if Fs::is_dir(path) {
+                pending.append(relp);
+                pending.push('\n');
+            } else {
+                out.append(relp);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+// A random abbreviation: three or more letters, or <...> with digits and signs.
+fn rand_abbr(cx: Cx&, out: u8[>..]&) {
+    if ri(cx, 4) == 0 {
+        out.push('<');
+        out.push(if ri(cx, 2) == 0 { '+' } else { '-' });
+        for i in 2 + ri(cx, 3) { out.push(('0' + ri(cx, 10)) as u8); }
+        out.push('>');
+        return;
+    }
+    // A leading Q keeps the name off every zoneinfo file.
+    out.push('Q');
+    for i in 2 + ri(cx, 3) { out.push(('A' + ri(cx, 26)) as u8); }
+}
+
+fn rand_hms(cx: Cx&, out: u8[>..]&, max_h: i64) {
+    format(out, f"{ri(cx, max_h + 1)}");
+    if ri(cx, 2) == 0 {
+        format(out, f":{ri(cx, 60)}");
+        if ri(cx, 3) == 0 { format(out, f":{ri(cx, 60)}"); }
+    }
+}
+
+fn rand_date(cx: Cx&, out: u8[>..]&) {
+    let k = ri(cx, 4);
+    if k < 2 {
+        format(out, f"M{1 + ri(cx, 12)}.{1 + ri(cx, 5)}.{ri(cx, 7)}");
+    } else if k == 2 {
+        format(out, f"J{1 + ri(cx, 365)}");
+    } else {
+        format(out, f"{ri(cx, 366)}");
+    }
+    if ri(cx, 2) == 0 {
+        out.push('/');
+        if ri(cx, 4) == 0 { out.push('-'); }
+        rand_hms(cx, out, if ri(cx, 4) == 0 { 167 } else { 25 });
+    }
+}
+
+// A random POSIX TZ string: mostly well formed, sometimes with a byte
+// changed. A footer always gets rules with its DST name: without them glibc
+// looks for a posixrules file, and failing to find one frees the TZif data
+// it is reading (a use after free, outside what can be matched).
+fn rand_posix(cx: Cx&, out: u8[>..]&, footer: bool) {
+    rand_abbr(cx, out);
+    let s = ri(cx, 3);
+    if s == 0 { out.push('-'); } else if s == 1 { out.push('+'); }
+    rand_hms(cx, out, if ri(cx, 6) == 0 { 30 } else { 14 });
+    if ri(cx, 5) != 0 {
+        rand_abbr(cx, out);
+        if ri(cx, 2) == 0 {
+            if ri(cx, 2) == 0 { out.push('-'); }
+            rand_hms(cx, out, 15);
+        }
+        if footer || ri(cx, 10) != 0 {
+            out.push(',');
+            rand_date(cx, out);
+            out.push(',');
+            rand_date(cx, out);
+        }
+    }
+    if ri(cx, 15) == 0 && out.len > 0 {
+        // Never a digit, sign or M: glibc keeps a month that fails to parse
+        // and indexes its day table with it, out of bounds past 12.
+        var c: u8 = 'M';
+        while c == 'M' || c == '+' || c == '-' || (c >= '0' && c <= '9') { c = (33 + ri(cx, 94)) as u8; }
+        out[ri(cx, out.len)] = c;
+    }
+}
+
+fn phase_zones(cx: Cx&, iters: i64) -> i64 {
+    var list: u8[>..] = [];
+    zone_files("/usr/share/zoneinfo", list);
+    var zones = 0;
+    for name in split(list, '\n') {
+        if name.len == 0 { continue; }
+        set_tz(name);
+        var z = time::tz(name);
+        test_zone(cx, name, z, 20);
+        zones++;
+    }
+    for name in ["", ":UTC", "UTC0", "EST5EDT", "Asia/Kolkata", "QQQ5QRR", "QAB-5:45"] {
+        set_tz(name);
+        var z = time::tz(name);
+        test_zone(cx, name, z, 50);
+        zones++;
+    }
+    for i in max(iters / 200, 1) {
+        var spec: u8[>..] = [];
+        rand_posix(cx, spec, false);
+        set_tz(spec);
+        var z = time::tz(spec);
+        test_zone(cx, spec, z, 20);
+        zones++;
+    }
+    return zones;
+}
+
+// ---- synthetic TZif -----------------------------------------------------------
+
+fn put32(out: u8[>..]&, v: i64) { binary::write_u32be(out, v as! u32); }
+fn put64(out: u8[>..]&, v: i64) { binary::write_u64be(out, v as! u64); }
+
+// A TZif data block: header and body, times `width` bytes wide.
+fn tzif_block(out: u8[>..]&, version: u8, width: i64, trans: const i64[:], idx: const u8[:],
+              offs: const i64[:], dsts: const u8[:], abbrs: const u8[:], chars: const u8[:],
+              leap_at: const i64[:], leap_corr: const i64[:], nstd: i64, nut: i64, flags: const u8[:]) {
+    out.append("TZif");
+    out.push(version);
+    for i in 15 { out.push(0); }
+    put32(out, nut);
+    put32(out, nstd);
+    put32(out, leap_at.len);
+    put32(out, trans.len);
+    put32(out, offs.len);
+    put32(out, chars.len);
+    for t in trans { if width == 4 { put32(out, t); } else { put64(out, t); } }
+    out.append(idx);
+    for i in offs.len {
+        put32(out, offs[i]);
+        out.push(dsts[i]);
+        out.push(abbrs[i]);
+    }
+    out.append(chars);
+    for i in leap_at.len {
+        if width == 4 { put32(out, leap_at[i]); } else { put64(out, leap_at[i]); }
+        put32(out, leap_corr[i]);
+    }
+    for i in nstd { out.push(flags[i]); }
+    for i in nut { out.push(flags[i]); }
+}
+
+fn rand_tzif(cx: Cx&) -> u8[>..] {
+    var out: u8[>..] = [];
+    let vk = ri(cx, 3);
+    let version: u8 = if vk == 0 { 0 } else if vk == 1 { '2' } else { '3' };
+    var chars: u8[>..] = [];
+    var offs: i64[>..] = [];
+    var dsts: u8[>..] = [];
+    var abbrs: u8[>..] = [];
+    let ntypes = 1 + ri(cx, 5);
+    for i in ntypes {
+        let k = ri(cx, 4);
+        offs.push(if k == 0 { rr(cx, -90000, 90000) } else { rr(cx, -56, 56) * 900 });
+        dsts.push(if ri(cx, 3) == 0 { 1 } else { 0 });
+        if i > 0 && ri(cx, 3) == 0 {
+            // Share another's bytes, or in version 2+ point at the end,
+            // which glibc reads on into the footer (version 1: past its buffer).
+            abbrs.push(ri(cx, chars.len + (if version != 0 { 1 } else { 0 })) as u8);
+        } else {
+            abbrs.push(chars.len as u8);
+            var a: u8[>..] = [];
+            rand_abbr(cx, a);
+            chars.append(a);
+            chars.push(0);
+        }
+    }
+    var trans: i64[>..] = [];
+    var idx: u8[>..] = [];
+    let ntrans = ri(cx, 25);
+    var t = rr(cx, -3000000000, 2000000000);
+    for i in ntrans {
+        trans.push(t);
+        idx.push(ri(cx, ntypes) as u8);
+        t += rr(cx, 1, 40000000);
+    }
+    var leap_at: i64[>..] = [];
+    var leap_corr: i64[>..] = [];
+    if ri(cx, 3) == 0 {
+        var lt = rr(cx, 0, 1000000000);
+        var corr = 0;
+        for i in 1 + ri(cx, 6) {
+            corr += if ri(cx, 6) == 0 { -1 } else { 1 };
+            leap_at.push(lt);
+            leap_corr.push(corr);
+            lt += if ri(cx, 3) == 0 { 1 } else { rr(cx, 2, 100000000) };
+        }
+    }
+    let nstd = if ri(cx, 2) == 0 { ntypes } else { 0 };
+    let nut = if ri(cx, 2) == 0 { ntypes } else { 0 };
+    var flags: u8[>..] = [];
+    for i in ntypes { flags.push(ri(cx, 2) as u8); }
+    var t32: i64[>..] = [];
+    for x in trans { t32.push((x as! i32)); }
+    tzif_block(out, version, 4, t32, idx, offs, dsts, abbrs, chars, leap_at, leap_corr, nstd, nut, flags);
+    var data_end = out.len;
+    if version != 0 {
+        tzif_block(out, version, 8, trans, idx, offs, dsts, abbrs, chars, leap_at, leap_corr, nstd, nut, flags);
+        data_end = out.len;
+        out.push('\n');
+        if ri(cx, 4) != 0 {
+            var spec: u8[>..] = [];
+            rand_posix(cx, spec, true);
+            out.append(spec);
+        }
+        if ri(cx, 8) != 0 { out.push('\n'); }
+    }
+    // Corrupt one byte, or cut the end off before any footer.
+    let m = ri(cx, 8);
+    // Version 1 data has nothing after it, so a lost NUL reads off glibc's buffer.
+    if m == 0 && version != 0 { out[ri(cx, data_end)] = rand_u64(cx.r) as! u8; }
+    var cut: u8[>..] = [];
+    cut.append(if m == 1 { out[..ri(cx, data_end)] } else { out[..] });
+    return cut;
+}
+
+fn phase_tzif(cx: Cx&, iters: i64) -> i64 {
+    let count = max(iters / 500, 1);
+    for i in count {
+        var data = rand_tzif(cx);
+        var path: u8[>..] = [];
+        format(path, f"/tmp/honk_time_fuzz_{cx.seed}_{i}.tzif");
+        match Fs::write_file(path, data) {
+            Ok _ => {},
+            Err _ => { print("cannot write a TZif file to /tmp"); exit(1); },
+        }
+        set_tz(path);
+        var z = time::tz(path);
+        let n0 = cx.n;
+        test_zone(cx, path, z, 10);
+        match Fs::delete_file(path) { Ok _ => {}, Err _ => {}, }
+    }
+    return count;
+}
+
+// ---- RFC 3339 -------------------------------------------------------------------
+
+fn phase_rfc3339(cx: Cx&, iters: i64) {
+    var buf: u8[64] = [0; 64];
+    var fmt = cstring("%04Y-%m-%dT%H:%M:%S");
+    for i in iters {
+        cx.n++;
+        let sec = if ri(cx, 8) == 0 { rand_mag(cx) % 400000000000000 } else { rr(cx, -62167219200, 253402300799) };
+        let nsec = if ri(cx, 4) == 0 { 0 } else { ri(cx, 1000000000) };
+        let offset = if ri(cx, 3) == 0 { 0 } else { rr(cx, -1439, 1439) * 60 };
+        let digits = rr(cx, -1, 9);
+        let st = time::Stamp { sec: sec, nsec: nsec, offset: offset };
+        var text: u8[>..] = [];
+        let ok = time::format_rfc3339(text, st, digits);
+        var bad = !ok;
+        var keep = nsec;
+        if digits >= 0 {
+            for k in 9 - digits { keep /= 10; }
+            for k in 9 - digits { keep *= 10; }
+        }
+        let back, pok = time::parse_rfc3339(text);
+        let year_ok = text[0] != '-' && text[0] != '+';
+        if year_ok && (!pok || back.sec != sec || back.nsec != keep || back.offset != offset) { bad = true; }
+        // The date and time text must be strftime's for the local time.
+        let tm, gok = time::gmtime(sec + offset);
+        if year_ok && gok {
+            var c = ctm_of(tm, 0);
+            let n = c_strftime(buf[0], 64, fmt[0], c) as i64;
+            if n != 19 || text[..19] != buf[..19] { bad = true; }
+        }
+        if bad {
+            var s: u8[>..] = [];
+            s.append("sec ");
+            hex(s, sec);
+            format(s, f" nsec {nsec} offset {offset} digits {digits}\ntext \"{text}\" parsed ok={pok} sec {back.sec} nsec {back.nsec} offset {back.offset}");
+            fail(cx, "rfc3339", s);
+        }
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    var seed: u64 = 1;
+    var iters = 100000;
+    if args.len > 1 {
+        let v, ok = parse_uint(args[1]);
+        if ok { seed = v; }
+    }
+    if args.len > 2 {
+        let v, ok = parse_int(args[2]);
+        if ok { iters = v; }
+    }
+    var cx = Cx { r: rng { s: seed }, seed: seed };
+    // Each phase's cases and seconds, for the summary.
+    var counts: i64[6] = [0; 6];
+    var secs: i64[6] = [0; 6];
+    var zones = 0;
+    var files = 0;
+    let start = Clock::clock_ns();
+    for p in 6 {
+        let n0 = cx.n;
+        let t0 = Clock::clock_ns();
+        if p == 0 { phase_gmtime(cx, iters); }
+        else if p == 1 { phase_timegm(cx, iters); }
+        else if p == 2 { phase_strftime(cx, iters); }
+        else if p == 3 { zones = phase_zones(cx, iters); }
+        else if p == 4 { files = phase_tzif(cx, iters); }
+        else { phase_rfc3339(cx, iters); }
+        counts[p] = cx.n - n0;
+        secs[p] = (Clock::clock_ns() - t0) / 1000000;
+    }
+    let total = (Clock::clock_ns() - start) / 1000000000;
+    var s: u8[>..] = [];
+    format(s, f"time fuzz ok vs glibc {ffi::cstr(c_version())}: seed {seed}, {cx.n} cases in {total}s: ");
+    format(s, f"gmtime {counts[0]} ({secs[0]}ms), timegm {counts[1]} ({secs[1]}ms), strftime {counts[2]} ({secs[2]}ms), ");
+    format(s, f"localtime+mktime {counts[3]} over {zones} zones ({secs[3]}ms) and {counts[4]} over {files} TZif files ");
+    format(s, f"({secs[4]}ms), rfc3339 {counts[5]} ({secs[5]}ms)");
+    print(s);
+}

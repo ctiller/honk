@@ -1,0 +1,283 @@
+// Differential fuzzer for `ports/xxhash` against C libxxhash 0.8.3
+// (XXH_versionNumber() 803; any other version is refused), called in-process
+// through `extern "libxxhash.so"`.
+//
+//   eval "$(python3 -I ports/oracles.py xxhash)"    # pinned oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release ports/xxhash/fuzz_diff.honk -o /tmp/xxh_fuzz
+//   /tmp/xxh_fuzz [seed=1] [iterations=100000]
+//
+// Each case compares XXH32, XXH64, XXH3_64bits and XXH3_128bits, seeded and
+// unseeded, XXH3 with a custom secret, the canonical forms, and Honk's streaming
+// states fed in a random chunking (with digests taken mid-stream) against C's
+// one-shot and streaming results. Phase 1 covers every length 0..2112 (all XXH3
+// size classes and the stripe/block boundaries of the default and a 147-byte
+// secret); phase 2 draws random lengths up to 64 KiB, seeds, secrets and
+// chunkings. The first mismatch prints a reproducer and exits 1.
+
+import std;
+import os;
+import .xxhash;
+
+struct C128 { low64: u64, high64: u64 }
+
+extern "libxxhash.so" {
+    fn XXH_versionNumber() -> u32;
+    fn XXH32(d: const u8&, n: u64, seed: u32) -> u32;
+    fn XXH64(d: const u8&, n: u64, seed: u64) -> u64;
+    fn XXH3_64bits_withSeed(d: const u8&, n: u64, seed: u64) -> u64;
+    fn XXH3_64bits_withSecret(d: const u8&, n: u64, s: const u8&, sn: u64) -> u64;
+    fn XXH3_128bits_withSeed(d: const u8&, n: u64, seed: u64) -> C128;
+    fn XXH3_128bits_withSecret(d: const u8&, n: u64, s: const u8&, sn: u64) -> C128;
+    fn XXH32_canonicalFromHash(dst: u8[4]&, h: u32);
+    fn XXH64_canonicalFromHash(dst: u8[8]&, h: u64);
+    fn XXH128_canonicalFromHash(dst: u8[16]&, h: C128);
+    fn XXH32_createState() -> u64;
+    fn XXH32_reset(st: u64, seed: u32) -> i32;
+    fn XXH32_update(st: u64, d: const u8&, n: u64) -> i32;
+    fn XXH32_digest(st: u64) -> u32;
+    fn XXH64_createState() -> u64;
+    fn XXH64_reset(st: u64, seed: u64) -> i32;
+    fn XXH64_update(st: u64, d: const u8&, n: u64) -> i32;
+    fn XXH64_digest(st: u64) -> u64;
+    fn XXH3_createState() -> u64;
+    fn XXH3_64bits_reset_withSeed(st: u64, seed: u64) -> i32;
+    fn XXH3_64bits_reset_withSecret(st: u64, s: const u8&, sn: u64) -> i32;
+    fn XXH3_64bits_update(st: u64, d: const u8&, n: u64) -> i32;
+    fn XXH3_64bits_digest(st: u64) -> u64;
+    fn XXH3_128bits_digest(st: u64) -> C128;
+}
+
+let ZERO: u8[1] = [0];
+
+// C wants a pointer even for an empty input; any byte will do.
+fn p(d: const u8[:]) -> const u8& {
+    if d.len == 0 { return ZERO[0]; }
+    return d[0];
+}
+
+struct Ctx {
+    seed: u64,
+    iter: i64,
+    cases: i64 = 0,
+    checks: i64 = 0,
+    st32: u64,
+    st64: u64,
+    st3: u64,
+    st3s: u64,
+}
+
+fn hex(out: u8[>..]&, d: const u8[:]) {
+    for b in d { format_uint(out, b, 16, 2, '0'); }
+}
+
+fn fail(ctx: const Ctx&, what: const u8[:], data: const u8[:], hseed: u64, secret: const u8[:],
+        got: u64, want: u64, chunks: const u8[:]) / { Stdio } {
+    var s: u8[>..] = [];
+    let where = if ctx.iter < 0 { "exhaustive phase" } else { "iteration" };
+    format(s, f"MISMATCH {what}: fuzz seed {ctx.seed} {where} {ctx.iter}, len {data.len} hash seed {hseed}\n");
+    format(s, f"  honk {got} != C {want}\n");
+    if chunks.len > 0 { format(s, f"  update chunk lengths {chunks}\n"); }
+    if secret.len > 0 {
+        s.append("  secret ");
+        hex(s, secret);
+        s.append("\n");
+    }
+    s.append("  input ");
+    hex(s, data);
+    print(s);
+    exit(1);
+}
+
+fn eq(ctx: Ctx&, what: const u8[:], data: const u8[:], hseed: u64, secret: const u8[:], got: u64, want: u64,
+      chunks: const u8[:] = "") / { Stdio } {
+    ctx.checks++;
+    if got != want { fail(ctx, what, data, hseed, secret, got, want, chunks); }
+}
+
+fn eq128(ctx: Ctx&, what: const u8[:], data: const u8[:], hseed: u64, secret: const u8[:],
+         got: xxhash::Hash128, want: C128, chunks: const u8[:] = "") / { Stdio } {
+    eq(ctx, what, data, hseed, secret, got.low64, want.low64, chunks);
+    eq(ctx, what, data, hseed, secret, got.high64, want.high64, chunks);
+}
+
+// Every one-shot function and canonical form on `data`.
+fn check_oneshot(ctx: Ctx&, data: const u8[:], seed: u64, secret: const u8[:]) / { Stdio, Foreign } {
+    let n = data.len as u64;
+    let seed32 = seed as! u32;
+    let h32 = xxhash::xxh32(data, seed32);
+    eq(ctx, "XXH32", data, seed32, "", h32, XXH32(p(data), n, seed32));
+    eq(ctx, "XXH32 seed 0", data, 0, "", xxhash::xxh32(data), XXH32(p(data), n, 0));
+    let h64 = xxhash::xxh64(data, seed);
+    eq(ctx, "XXH64", data, seed, "", h64, XXH64(p(data), n, seed));
+    eq(ctx, "XXH64 seed 0", data, 0, "", xxhash::xxh64(data), XXH64(p(data), n, 0));
+    eq(ctx, "XXH3_64bits_withSeed", data, seed, "", xxhash::xxh3_64(data, seed), XXH3_64bits_withSeed(p(data), n, seed));
+    eq(ctx, "XXH3_64bits", data, 0, "", xxhash::xxh3_64(data), XXH3_64bits_withSeed(p(data), n, 0));
+    eq(ctx, "XXH3_64bits_withSecret", data, 0, secret, xxhash::xxh3_64_with_secret(data, secret),
+       XXH3_64bits_withSecret(p(data), n, secret[0], secret.len as u64));
+    let h128 = xxhash::xxh3_128(data, seed);
+    let c128 = XXH3_128bits_withSeed(p(data), n, seed);
+    eq128(ctx, "XXH3_128bits_withSeed", data, seed, "", h128, c128);
+    eq128(ctx, "XXH3_128bits", data, 0, "", xxhash::xxh3_128(data), XXH3_128bits_withSeed(p(data), n, 0));
+    eq128(ctx, "XXH3_128bits_withSecret", data, 0, secret, xxhash::xxh3_128_with_secret(data, secret),
+          XXH3_128bits_withSecret(p(data), n, secret[0], secret.len as u64));
+
+    var c4: u8[4] = [0; 4];
+    var c8: u8[8] = [0; 8];
+    var c16: u8[16] = [0; 16];
+    XXH32_canonicalFromHash(c4, h32);
+    XXH64_canonicalFromHash(c8, h64);
+    XXH128_canonicalFromHash(c16, c128);
+    let ok = xxhash::xxh32_canonical(h32) == c4 && xxhash::xxh64_canonical(h64) == c8
+        && xxhash::xxh128_canonical(h128) == c16
+        && xxhash::xxh32_from_canonical(c4) == h32 && xxhash::xxh64_from_canonical(c8) == h64
+        && xxhash::xxh128_from_canonical(c16) == h128;
+    eq(ctx, "canonical forms", data, seed, "", if ok { 1 } else { 0 }, 1);
+    ctx.cases++;
+}
+
+// Chunk sizes from a mix of scales so buffer fills, exact stripes and
+// multi-block updates all occur.
+fn chunk_len(r: rng&, left: i64) -> i64 {
+    let k = rand_int(r, 6);
+    var c = 0;
+    if k == 0 { c = 0; }
+    else if k == 1 { c = rand_int(r, 8) + 1; }
+    else if k == 2 { c = rand_int(r, 64) + 1; }
+    else if k == 3 { c = rand_int(r, 300) + 1; }
+    else if k == 4 { c = rand_int(r, 2048) + 1; }
+    else { c = left; }
+    return min(c, left);
+}
+
+// Streams `data` in a random chunking through Honk's and C's states, comparing
+// digests mid-stream and at the end against C's states and one-shot results.
+fn check_stream(ctx: Ctx&, r: rng&, data: const u8[:], seed: u64, secret: const u8[:]) / { Stdio, Foreign } {
+    let seed32 = seed as! u32;
+    var s32 = xxhash::xxh32_reset(seed32);
+    var s64 = xxhash::xxh64_reset(seed);
+    var s3 = xxhash::xxh3_reset(seed);
+    var s3s = xxhash::xxh3_reset_with_secret(secret);
+    XXH32_reset(ctx.st32, seed32);
+    XXH64_reset(ctx.st64, seed);
+    XXH3_64bits_reset_withSeed(ctx.st3, seed);
+    XXH3_64bits_reset_withSecret(ctx.st3s, secret[0], secret.len as u64);
+    var log: u8[>..] = [];
+    var pos = 0;
+    loop {
+        let c = chunk_len(r, data.len - pos);
+        let chunk = data[pos..pos + c];
+        xxhash::xxh32_update(s32, chunk);
+        xxhash::xxh64_update(s64, chunk);
+        xxhash::xxh3_update(s3, chunk);
+        xxhash::xxh3_update(s3s, chunk);
+        let cn = c as u64;
+        XXH32_update(ctx.st32, p(chunk), cn);
+        XXH64_update(ctx.st64, p(chunk), cn);
+        XXH3_64bits_update(ctx.st3, p(chunk), cn);
+        XXH3_64bits_update(ctx.st3s, p(chunk), cn);
+        pos += c;
+        format(log, f"{c} ");
+        let done = pos == data.len;
+        if done || rand_int(r, 4) == 0 {
+            let prefix = data[..pos];
+            eq(ctx, "XXH32 stream", prefix, seed32, "", xxhash::xxh32_digest(s32), XXH32_digest(ctx.st32), log);
+            eq(ctx, "XXH64 stream", prefix, seed, "", xxhash::xxh64_digest(s64), XXH64_digest(ctx.st64), log);
+            eq(ctx, "XXH3_64bits stream", prefix, seed, "", xxhash::xxh3_64_digest(s3), XXH3_64bits_digest(ctx.st3), log);
+            eq128(ctx, "XXH3_128bits stream", prefix, seed, "", xxhash::xxh3_128_digest(s3), XXH3_128bits_digest(ctx.st3), log);
+            eq(ctx, "XXH3_64bits secret stream", prefix, 0, secret, xxhash::xxh3_64_digest(s3s),
+               XXH3_64bits_digest(ctx.st3s), log);
+            eq128(ctx, "XXH3_128bits secret stream", prefix, 0, secret, xxhash::xxh3_128_digest(s3s),
+                  XXH3_128bits_digest(ctx.st3s), log);
+        }
+        if done { break; }
+    }
+    let n = data.len as u64;
+    eq(ctx, "XXH3_64bits stream vs one-shot", data, seed, "", xxhash::xxh3_64_digest(s3), XXH3_64bits_withSeed(p(data), n, seed), log);
+    eq(ctx, "XXH64 stream vs one-shot", data, seed, "", xxhash::xxh64_digest(s64), XXH64(p(data), n, seed), log);
+}
+
+fn fill_random(r: rng&, n: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    let mode = rand_int(r, 8);
+    for i in n {
+        if mode == 0 { out.push(0); }
+        else if mode == 1 { out.push(0xff); }
+        else if mode == 2 { out.push((rand_u64(r) & 3) as! u8); }
+        else { out.push(rand_u64(r) as! u8); }
+    }
+    return out;
+}
+
+fn random_seed(r: rng&) -> u64 {
+    let k = rand_int(r, 6);
+    if k == 0 { return 0; }
+    if k == 1 { return rand_u64(r) & 0xff; }
+    if k == 2 { return 0x9E3779B185EBCA8D; }
+    if k == 3 { return ~(rand_u64(r) & 0xff); }
+    return rand_u64(r);
+}
+
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    var seed: u64 = 1;
+    var iterations = 100000;
+    if args.len > 1 {
+        let v, ok = parse_uint(args[1]);
+        if !ok { print("usage: fuzz_diff [seed] [iterations]"); exit(2); }
+        seed = v;
+    }
+    if args.len > 2 {
+        let v, ok = parse_int(args[2]);
+        if !ok || v < 0 { print("usage: fuzz_diff [seed] [iterations]"); exit(2); }
+        iterations = v;
+    }
+    if XXH_versionNumber() != 803 {
+        print(f"oracle is libxxhash {XXH_versionNumber()}, pinned 803: see ports/oracles.py");
+        exit(1);
+    }
+    print(f"xxhash fuzz_diff: oracle libxxhash XXH_versionNumber() = {XXH_versionNumber()}, seed {seed}, iterations {iterations}");
+
+    var ctx = Ctx {
+        seed: seed, iter: -1,
+        st32: XXH32_createState(), st64: XXH64_createState(),
+        st3: XXH3_createState(), st3s: XXH3_createState(),
+    };
+    var r = rng { s: seed };
+
+    // Phase 1: every length through 2112 (default secret: 1024-byte blocks; the
+    // 147-byte secret: 640-byte blocks) on one buffer, seeds 0, PRIME64 and random.
+    var buf: u8[>..] = [];
+    for i in 2112 { buf.push(rand_u64(r) as! u8); }
+    var secret: u8[>..] = [];
+    for i in 147 { secret.push(rand_u64(r) as! u8); }
+    let fixed_seeds: u64[3] = [0, 0x9E3779B185EBCA8D, rand_u64(r)];
+    for n in 2113 {
+        for s in fixed_seeds {
+            check_oneshot(ctx, buf[..n], s, secret);
+        }
+        check_stream(ctx, r, buf[..n], fixed_seeds[n % 3], secret);
+    }
+    // Minimum-size secret at every length through 600.
+    for n in 601 {
+        check_oneshot(ctx, buf[..n], 0, secret[..136]);
+    }
+    let phase1 = ctx.cases;
+
+    // Phase 2: random lengths, contents, seeds, secrets and chunkings.
+    var sec: u8[>..] = [];
+    for it in iterations {
+        ctx.iter = it;
+        let k = rand_int(r, 10);
+        var n = 0;
+        if k < 5 { n = rand_int(r, 513); }
+        else if k < 8 { n = rand_int(r, 4097); }
+        else { n = rand_int(r, 65537); }
+        let data = fill_random(r, n);
+        let sl = if rand_int(r, 4) == 0 { 136 } else { 136 + rand_int(r, 400) };
+        sec.clear();
+        for i in sl { sec.push(rand_u64(r) as! u8); }
+        let hs = random_seed(r);
+        check_oneshot(ctx, data, hs, sec);
+        if rand_int(r, 2) == 0 { check_stream(ctx, r, data, hs, sec); }
+    }
+    print(f"ok: {phase1} exhaustive + {iterations} random cases, {ctx.checks} comparisons, no mismatch");
+}

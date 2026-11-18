@@ -1,0 +1,428 @@
+// XXH3 one-shot hashing, 64- and 128-bit, scalar path (xxhash.h XXH3_64bits*,
+// XXH3_128bits*): distinct code for 0, 1-3, 4-8, 9-16, 17-128, 129-240 and
+// longer inputs, the last striped over a 192-byte or custom secret.
+
+namespace xxhash;
+
+import std;
+import .common;
+import .xxh64;
+
+// The 128-bit result, laid out as C's XXH128_hash_t.
+pub struct Hash128 { low64: u64, high64: u64 }
+
+// The shortest custom secret XXH3 accepts, and the default secret's size.
+pub let SECRET_SIZE_MIN: i64 = 136;
+pub let SECRET_DEFAULT_SIZE: i64 = 192;
+
+let STRIPE_LEN: i64 = 64;
+let SECRET_CONSUME_RATE: i64 = 8;
+let MIDSIZE_MAX: i64 = 240;
+let MIDSIZE_STARTOFFSET: i64 = 3;
+let MIDSIZE_LASTOFFSET: i64 = 17;
+let SECRET_LASTACC_START: i64 = 7;
+let SECRET_MERGEACCS_START: i64 = 11;
+
+// XXH3_kSecret.
+let K_SECRET: u8[192] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+];
+
+// XXH3_INIT_ACC.
+let INIT_ACC: u64[8] = [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1];
+
+fn check_secret(secret: const u8[:]) {
+    if secret.len < SECRET_SIZE_MIN { abort("xxhash: XXH3 secret shorter than SECRET_SIZE_MIN"); }
+}
+
+fn avalanche3(h: u64) -> u64 {
+    xorshift64(xorshift64(h, 37) * PRIME_MX1, 32)
+}
+
+fn rrmxmx(h: u64, len: u64) -> u64 {
+    var x = h ^ rotl64(h, 49) ^ rotl64(h, 24);
+    x *= PRIME_MX2;
+    x ^= (x >> 35) + len;
+    x *= PRIME_MX2;
+    return xorshift64(x, 28);
+}
+
+// XXH3_mix16B. Reads and the 128-bit multiply are written out: honk0
+// --release builds at -O1, which neither inlines helpers nor merges byte loads.
+fn mix16(input: const u8[:], i: i64, secret: const u8[:], j: i64, seed: u64) -> u64 {
+    let c = input[i..i + 16];
+    let k = secret[j..j + 16];
+    let in_lo: u64 = c[0] | (c[1] as u64) << 8 | (c[2] as u64) << 16 | (c[3] as u64) << 24
+        | (c[4] as u64) << 32 | (c[5] as u64) << 40 | (c[6] as u64) << 48 | (c[7] as u64) << 56;
+    let in_hi: u64 = c[8] | (c[9] as u64) << 8 | (c[10] as u64) << 16 | (c[11] as u64) << 24
+        | (c[12] as u64) << 32 | (c[13] as u64) << 40 | (c[14] as u64) << 48 | (c[15] as u64) << 56;
+    let key_lo: u64 = k[0] | (k[1] as u64) << 8 | (k[2] as u64) << 16 | (k[3] as u64) << 24
+        | (k[4] as u64) << 32 | (k[5] as u64) << 40 | (k[6] as u64) << 48 | (k[7] as u64) << 56;
+    let key_hi: u64 = k[8] | (k[9] as u64) << 8 | (k[10] as u64) << 16 | (k[11] as u64) << 24
+        | (k[12] as u64) << 32 | (k[13] as u64) << 40 | (k[14] as u64) << 48 | (k[15] as u64) << 56;
+    let lhs = in_lo ^ (key_lo + seed);
+    let rhs = in_hi ^ (key_hi - seed);
+    let lo_lo = (lhs & 0xFFFFFFFF) * (rhs & 0xFFFFFFFF);
+    let hi_lo = (lhs >> 32) * (rhs & 0xFFFFFFFF);
+    let lo_hi = (lhs & 0xFFFFFFFF) * (rhs >> 32);
+    let hi_hi = (lhs >> 32) * (rhs >> 32);
+    let cross = (lo_lo >> 32) + (hi_lo & 0xFFFFFFFF) + lo_hi;
+    let upper = (hi_lo >> 32) + (cross >> 32) + hi_hi;
+    let lower = (cross << 32) | (lo_lo & 0xFFFFFFFF);
+    return lower ^ upper;
+}
+
+// ---- 64-bit, up to 240 bytes ----
+
+fn len_0to16_64(input: const u8[:], secret: const u8[:], seed: u64) -> u64 {
+    let len = input.len;
+    let ulen = len as u64;
+    if len > 8 {
+        let bitflip1 = (read64(secret, 24) ^ read64(secret, 32)) + seed;
+        let bitflip2 = (read64(secret, 40) ^ read64(secret, 48)) - seed;
+        let lo = read64(input, 0) ^ bitflip1;
+        let hi = read64(input, len - 8) ^ bitflip2;
+        return avalanche3(ulen + swap64(lo) + hi + mul128_fold64(lo, hi));
+    }
+    if len >= 4 {
+        let s = seed ^ ((swap32(seed as! u32) as u64) << 32);
+        let input1: u64 = read32(input, 0);
+        let input2: u64 = read32(input, len - 4);
+        let bitflip = (read64(secret, 8) ^ read64(secret, 16)) - s;
+        return rrmxmx((input2 + (input1 << 32)) ^ bitflip, ulen);
+    }
+    if len > 0 {
+        let combined: u32 = ((input[0] as u32) << 16) | ((input[len >> 1] as u32) << 24)
+                          | input[len - 1] | ((len as u32) << 8);
+        let bitflip = (read32(secret, 0) ^ read32(secret, 4)) + seed;
+        return xxh64_avalanche(combined ^ bitflip);
+    }
+    return xxh64_avalanche(seed ^ (read64(secret, 56) ^ read64(secret, 64)));
+}
+
+fn len_17to128_64(input: const u8[:], secret: const u8[:], seed: u64) -> u64 {
+    let len = input.len;
+    var acc = (len as u64) * PRIME64_1;
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc += mix16(input, 48, secret, 96, seed);
+                acc += mix16(input, len - 64, secret, 112, seed);
+            }
+            acc += mix16(input, 32, secret, 64, seed);
+            acc += mix16(input, len - 48, secret, 80, seed);
+        }
+        acc += mix16(input, 16, secret, 32, seed);
+        acc += mix16(input, len - 32, secret, 48, seed);
+    }
+    acc += mix16(input, 0, secret, 0, seed);
+    acc += mix16(input, len - 16, secret, 16, seed);
+    return avalanche3(acc);
+}
+
+fn len_129to240_64(input: const u8[:], secret: const u8[:], seed: u64) -> u64 {
+    let len = input.len;
+    var acc = (len as u64) * PRIME64_1;
+    for i in 8 {
+        acc += mix16(input, 16 * i, secret, 16 * i, seed);
+    }
+    var acc_end = mix16(input, len - 16, secret, SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET, seed);
+    acc = avalanche3(acc);
+    let rounds = len / 16;
+    for i in 8..rounds {
+        acc_end += mix16(input, 16 * i, secret, 16 * (i - 8) + MIDSIZE_STARTOFFSET, seed);
+    }
+    return avalanche3(acc + acc_end);
+}
+
+// ---- long inputs ----
+
+// XXH3_accumulate: `nb_stripes` 64-byte stripes from `input`, the secret
+// advancing 8 bytes per stripe. Stripe n's lane i keys on secret word n + i, so
+// each batch of up to 32 stripes decodes its 39 secret words once. Input
+// reads are written out, as in mix16.
+fn accumulate(acc: u64[8]&, input: const u8[:], secret: const u8[:], nb_stripes: i64) {
+    var a0 = acc[0];
+    var a1 = acc[1];
+    var a2 = acc[2];
+    var a3 = acc[3];
+    var a4 = acc[4];
+    var a5 = acc[5];
+    var a6 = acc[6];
+    var a7 = acc[7];
+    var w: u64[39] = [0; 39];
+    var done = 0;
+    while done < nb_stripes {
+        let cnt = min(32, nb_stripes - done);
+        for j in cnt + 7 { w[j] = read64(secret, (done + j) * 8); }
+        var off = done * 64;
+        for n in cnt {
+            let s = input[off..off + 64];
+            let k = w[n..n + 8];
+            off += 64;
+            let d0: u64 = s[0] | (s[1] as u64) << 8 | (s[2] as u64) << 16 | (s[3] as u64) << 24
+                | (s[4] as u64) << 32 | (s[5] as u64) << 40 | (s[6] as u64) << 48 | (s[7] as u64) << 56;
+            let d1: u64 = s[8] | (s[9] as u64) << 8 | (s[10] as u64) << 16 | (s[11] as u64) << 24
+                | (s[12] as u64) << 32 | (s[13] as u64) << 40 | (s[14] as u64) << 48 | (s[15] as u64) << 56;
+            let d2: u64 = s[16] | (s[17] as u64) << 8 | (s[18] as u64) << 16 | (s[19] as u64) << 24
+                | (s[20] as u64) << 32 | (s[21] as u64) << 40 | (s[22] as u64) << 48 | (s[23] as u64) << 56;
+            let d3: u64 = s[24] | (s[25] as u64) << 8 | (s[26] as u64) << 16 | (s[27] as u64) << 24
+                | (s[28] as u64) << 32 | (s[29] as u64) << 40 | (s[30] as u64) << 48 | (s[31] as u64) << 56;
+            let d4: u64 = s[32] | (s[33] as u64) << 8 | (s[34] as u64) << 16 | (s[35] as u64) << 24
+                | (s[36] as u64) << 32 | (s[37] as u64) << 40 | (s[38] as u64) << 48 | (s[39] as u64) << 56;
+            let d5: u64 = s[40] | (s[41] as u64) << 8 | (s[42] as u64) << 16 | (s[43] as u64) << 24
+                | (s[44] as u64) << 32 | (s[45] as u64) << 40 | (s[46] as u64) << 48 | (s[47] as u64) << 56;
+            let d6: u64 = s[48] | (s[49] as u64) << 8 | (s[50] as u64) << 16 | (s[51] as u64) << 24
+                | (s[52] as u64) << 32 | (s[53] as u64) << 40 | (s[54] as u64) << 48 | (s[55] as u64) << 56;
+            let d7: u64 = s[56] | (s[57] as u64) << 8 | (s[58] as u64) << 16 | (s[59] as u64) << 24
+                | (s[60] as u64) << 32 | (s[61] as u64) << 40 | (s[62] as u64) << 48 | (s[63] as u64) << 56;
+            let k0 = d0 ^ k[0];
+            let k1 = d1 ^ k[1];
+            let k2 = d2 ^ k[2];
+            let k3 = d3 ^ k[3];
+            let k4 = d4 ^ k[4];
+            let k5 = d5 ^ k[5];
+            let k6 = d6 ^ k[6];
+            let k7 = d7 ^ k[7];
+            a0 += d1 + (k0 & 0xFFFFFFFF) * (k0 >> 32);
+            a1 += d0 + (k1 & 0xFFFFFFFF) * (k1 >> 32);
+            a2 += d3 + (k2 & 0xFFFFFFFF) * (k2 >> 32);
+            a3 += d2 + (k3 & 0xFFFFFFFF) * (k3 >> 32);
+            a4 += d5 + (k4 & 0xFFFFFFFF) * (k4 >> 32);
+            a5 += d4 + (k5 & 0xFFFFFFFF) * (k5 >> 32);
+            a6 += d7 + (k6 & 0xFFFFFFFF) * (k6 >> 32);
+            a7 += d6 + (k7 & 0xFFFFFFFF) * (k7 >> 32);
+        }
+        done += cnt;
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+    acc[2] = a2;
+    acc[3] = a3;
+    acc[4] = a4;
+    acc[5] = a5;
+    acc[6] = a6;
+    acc[7] = a7;
+}
+
+// XXH3_scrambleAcc with the 64 secret bytes `key`.
+fn scramble(acc: u64[8]&, key: const u8[:]) {
+    for i in 8 {
+        acc[i] = (xorshift64(acc[i], 47) ^ read64(key, 8 * i)) * PRIME32_1;
+    }
+}
+
+fn hash_long_loop(acc: u64[8]&, input: const u8[:], secret: const u8[:]) {
+    let len = input.len;
+    let stripes_per_block = (secret.len - STRIPE_LEN) / SECRET_CONSUME_RATE;
+    let block_len = STRIPE_LEN * stripes_per_block;
+    let nb_blocks = (len - 1) / block_len;
+    let scramble_key = secret[secret.len - STRIPE_LEN..];
+    for b in nb_blocks {
+        accumulate(acc, input[b * block_len..], secret, stripes_per_block);
+        scramble(acc, scramble_key);
+    }
+    let nb_stripes = ((len - 1) - block_len * nb_blocks) / STRIPE_LEN;
+    accumulate(acc, input[nb_blocks * block_len..], secret, nb_stripes);
+    accumulate(acc, input[len - STRIPE_LEN..], secret[secret.len - STRIPE_LEN - SECRET_LASTACC_START..], 1);
+}
+
+fn merge_accs(acc: const u64[8]&, secret: const u8[:], start: u64) -> u64 {
+    var r = start;
+    for i in 4 {
+        r += mul128_fold64(acc[2 * i] ^ read64(secret, 16 * i), acc[2 * i + 1] ^ read64(secret, 16 * i + 8));
+    }
+    return avalanche3(r);
+}
+
+fn finalize_long_64(acc: const u64[8]&, secret: const u8[:], len: u64) -> u64 {
+    merge_accs(acc, secret[SECRET_MERGEACCS_START..], len * PRIME64_1)
+}
+
+fn finalize_long_128(acc: const u64[8]&, secret: const u8[:], len: u64) -> Hash128 {
+    Hash128 {
+        low64: finalize_long_64(acc, secret, len),
+        high64: merge_accs(acc, secret[secret.len - STRIPE_LEN - SECRET_MERGEACCS_START..], ~(len * PRIME64_2)),
+    }
+}
+
+// XXH3_initCustomSecret: the default secret keyed by `seed`.
+fn init_custom_secret(out: u8[192]&, seed: u64) {
+    for i in 12 {
+        let lo = read64(K_SECRET, 16 * i) + seed;
+        let hi = read64(K_SECRET, 16 * i + 8) - seed;
+        for b in 8 {
+            out[16 * i + b] = (lo >> (8 * b as u64)) as! u8;
+            out[16 * i + 8 + b] = (hi >> (8 * b as u64)) as! u8;
+        }
+    }
+}
+
+fn hash_long_64(input: const u8[:], secret: const u8[:]) -> u64 {
+    var acc = INIT_ACC;
+    hash_long_loop(acc, input, secret);
+    return finalize_long_64(acc, secret, input.len as u64);
+}
+
+fn hash_long_128(input: const u8[:], secret: const u8[:]) -> Hash128 {
+    var acc = INIT_ACC;
+    hash_long_loop(acc, input, secret);
+    return finalize_long_128(acc, secret, input.len as u64);
+}
+
+// ---- 64-bit entry points ----
+
+fn xxh3_64_short(data: const u8[:], secret: const u8[:], seed: u64) -> u64 {
+    if data.len <= 16 { return len_0to16_64(data, secret, seed); }
+    if data.len <= 128 { return len_17to128_64(data, secret, seed); }
+    return len_129to240_64(data, secret, seed);
+}
+
+// XXH3_64bits_withSeed (XXH3_64bits for seed 0).
+pub fn xxh3_64(data: const u8[:], seed: u64 = 0) -> u64 {
+    if data.len <= MIDSIZE_MAX { return xxh3_64_short(data, K_SECRET, seed); }
+    if seed == 0 { return hash_long_64(data, K_SECRET); }
+    var secret: u8[192] = [0; 192];
+    init_custom_secret(secret, seed);
+    return hash_long_64(data, secret);
+}
+
+// XXH3_64bits_withSecret; `secret` holds at least SECRET_SIZE_MIN bytes.
+pub fn xxh3_64_with_secret(data: const u8[:], secret: const u8[:]) -> u64 {
+    check_secret(secret);
+    if data.len <= MIDSIZE_MAX { return xxh3_64_short(data, secret, 0); }
+    return hash_long_64(data, secret);
+}
+
+// ---- 128-bit, up to 240 bytes ----
+
+fn len_0to16_128(input: const u8[:], secret: const u8[:], seed: u64) -> Hash128 {
+    let len = input.len;
+    let ulen = len as u64;
+    if len > 8 {
+        let bitflipl = (read64(secret, 32) ^ read64(secret, 40)) - seed;
+        let bitfliph = (read64(secret, 48) ^ read64(secret, 56)) + seed;
+        let input_lo = read64(input, 0);
+        var input_hi = read64(input, len - 8);
+        var mlo, mhi = mult64to128(input_lo ^ input_hi ^ bitflipl, PRIME64_1);
+        mlo += (ulen - 1) << 54;
+        input_hi ^= bitfliph;
+        mhi += input_hi + ((input_hi & 0xFFFFFFFF) * (PRIME32_2 - 1));
+        mlo ^= swap64(mhi);
+        var hlo, hhi = mult64to128(mlo, PRIME64_2);
+        hhi += mhi * PRIME64_2;
+        return Hash128 { low64: avalanche3(hlo), high64: avalanche3(hhi) };
+    }
+    if len >= 4 {
+        let s = seed ^ ((swap32(seed as! u32) as u64) << 32);
+        let input_lo: u64 = read32(input, 0);
+        let input_hi: u64 = read32(input, len - 4);
+        let bitflip = (read64(secret, 16) ^ read64(secret, 24)) + s;
+        let keyed = (input_lo + (input_hi << 32)) ^ bitflip;
+        var lo, hi = mult64to128(keyed, PRIME64_1 + (ulen << 2));
+        hi += lo << 1;
+        lo ^= hi >> 3;
+        lo = xorshift64(lo, 35);
+        lo *= PRIME_MX2;
+        lo = xorshift64(lo, 28);
+        return Hash128 { low64: lo, high64: avalanche3(hi) };
+    }
+    if len > 0 {
+        let combinedl: u32 = ((input[0] as u32) << 16) | ((input[len >> 1] as u32) << 24)
+                           | input[len - 1] | ((len as u32) << 8);
+        let combinedh: u32 = rotl32(swap32(combinedl), 13);
+        let bitflipl = (read32(secret, 0) ^ read32(secret, 4)) + seed;
+        let bitfliph = (read32(secret, 8) ^ read32(secret, 12)) - seed;
+        return Hash128 {
+            low64: xxh64_avalanche(combinedl ^ bitflipl),
+            high64: xxh64_avalanche(combinedh ^ bitfliph),
+        };
+    }
+    let bitflipl = read64(secret, 64) ^ read64(secret, 72);
+    let bitfliph = read64(secret, 80) ^ read64(secret, 88);
+    return Hash128 { low64: xxh64_avalanche(seed ^ bitflipl), high64: xxh64_avalanche(seed ^ bitfliph) };
+}
+
+// XXH128_mix32B on the accumulator pair.
+fn mix32(acc: Hash128&, input: const u8[:], i1: i64, i2: i64, secret: const u8[:], j: i64, seed: u64) {
+    acc.low64 += mix16(input, i1, secret, j, seed);
+    acc.low64 ^= read64(input, i2) + read64(input, i2 + 8);
+    acc.high64 += mix16(input, i2, secret, j + 16, seed);
+    acc.high64 ^= read64(input, i1) + read64(input, i1 + 8);
+}
+
+fn mid_128_final(acc: const Hash128&, len: u64, seed: u64) -> Hash128 {
+    let lo = acc.low64 + acc.high64;
+    let hi = acc.low64 * PRIME64_1 + acc.high64 * PRIME64_4 + (len - seed) * PRIME64_2;
+    return Hash128 { low64: avalanche3(lo), high64: 0 - avalanche3(hi) };
+}
+
+fn len_17to128_128(input: const u8[:], secret: const u8[:], seed: u64) -> Hash128 {
+    let len = input.len;
+    var acc = Hash128 { low64: (len as u64) * PRIME64_1, high64: 0 };
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                mix32(acc, input, 48, len - 64, secret, 96, seed);
+            }
+            mix32(acc, input, 32, len - 48, secret, 64, seed);
+        }
+        mix32(acc, input, 16, len - 32, secret, 32, seed);
+    }
+    mix32(acc, input, 0, len - 16, secret, 0, seed);
+    return mid_128_final(acc, len as u64, seed);
+}
+
+fn len_129to240_128(input: const u8[:], secret: const u8[:], seed: u64) -> Hash128 {
+    let len = input.len;
+    var acc = Hash128 { low64: (len as u64) * PRIME64_1, high64: 0 };
+    var i = 32;
+    while i < 160 {
+        mix32(acc, input, i - 32, i - 16, secret, i - 32, seed);
+        i += 32;
+    }
+    acc.low64 = avalanche3(acc.low64);
+    acc.high64 = avalanche3(acc.high64);
+    i = 160;
+    while i <= len {
+        mix32(acc, input, i - 32, i - 16, secret, MIDSIZE_STARTOFFSET + i - 160, seed);
+        i += 32;
+    }
+    mix32(acc, input, len - 16, len - 32, secret, SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET - 16, 0 - seed);
+    return mid_128_final(acc, len as u64, seed);
+}
+
+// ---- 128-bit entry points ----
+
+fn xxh3_128_short(data: const u8[:], secret: const u8[:], seed: u64) -> Hash128 {
+    if data.len <= 16 { return len_0to16_128(data, secret, seed); }
+    if data.len <= 128 { return len_17to128_128(data, secret, seed); }
+    return len_129to240_128(data, secret, seed);
+}
+
+// XXH3_128bits_withSeed (XXH3_128bits for seed 0, XXH128).
+pub fn xxh3_128(data: const u8[:], seed: u64 = 0) -> Hash128 {
+    if data.len <= MIDSIZE_MAX { return xxh3_128_short(data, K_SECRET, seed); }
+    if seed == 0 { return hash_long_128(data, K_SECRET); }
+    var secret: u8[192] = [0; 192];
+    init_custom_secret(secret, seed);
+    return hash_long_128(data, secret);
+}
+
+// XXH3_128bits_withSecret; `secret` holds at least SECRET_SIZE_MIN bytes.
+pub fn xxh3_128_with_secret(data: const u8[:], secret: const u8[:]) -> Hash128 {
+    check_secret(secret);
+    if data.len <= MIDSIZE_MAX { return xxh3_128_short(data, secret, 0); }
+    return hash_long_128(data, secret);
+}

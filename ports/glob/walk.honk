@@ -1,0 +1,312 @@
+// glob(3): a transliteration of glibc 2.43 posix/glob.c (`__glob` and
+// `glob_in_dir`) without brace, tilde or GLOB_ALTDIRFUNC support, walking
+// directories with `Fs`. A path list is `text` with entry i ending at
+// `ends[i]`.
+
+namespace glob;
+
+import std;
+import os;
+
+pub let GLOB_MARK: i64 = 2;        // append '/' to each directory
+pub let GLOB_NOCHECK: i64 = 16;    // no match: return the pattern itself
+pub let GLOB_NOESCAPE: i64 = 64;   // backslash is an ordinary character
+pub let GLOB_PERIOD: i64 = 128;    // wildcards may match a leading '.'
+pub let GLOB_NOMAGIC: i64 = 2048;  // as GLOB_NOCHECK, for patterns without wildcards
+pub let GLOB_NOMATCH: i64 = 3;
+
+let GLOB_NOSORT: i64 = 4;
+let GLOB_ONLYDIR: i64 = 8192;
+let GLOB_PUBLIC: i64 = 2 | 16 | 64 | 128 | 2048;
+
+// __glob_pattern_type's results.
+let PAT_SPECIAL: i64 = 1;
+let PAT_BACKSLASH: i64 = 2;
+let PAT_BRACKET: i64 = 4;
+
+fn item(text: const u8[>..]&, ends: const i64[>..]&, i: i64) -> const u8[:] {
+    let start = if i == 0 { 0 } else { ends[i - 1] };
+    return text[start..ends[i]];
+}
+
+fn add(text: u8[>..]&, ends: i64[>..]&, s: const u8[:]) {
+    text.append(s);
+    ends.push(text.len);
+}
+
+// prefix_array: dir/name, but /name under "/" and name under "".
+fn add_prefixed(text: u8[>..]&, ends: i64[>..]&, dir: const u8[:], name: const u8[:]) {
+    if dir.len > 0 {
+        if dir != "/" { text.append(dir); }
+        text.push('/');
+    }
+    text.append(name);
+    ends.push(text.len);
+}
+
+// Whether pattern holds wildcards (PAT_SPECIAL), an unclosed '[' (PAT_BRACKET)
+// or escapes (PAT_BACKSLASH).
+fn pattern_type(p: const u8[:], quote: bool) -> i64 {
+    var ret = 0;
+    var i = 0;
+    while i < p.len {
+        let c = p[i];
+        if c == '?' || c == '*' { return PAT_SPECIAL; }
+        if c == '\\' {
+            if quote {
+                if i + 1 < p.len { i++; }
+                ret |= PAT_BACKSLASH;
+            }
+        } else if c == '[' {
+            ret |= PAT_BRACKET;
+        } else if c == ']' && (ret & PAT_BRACKET) != 0 {
+            return PAT_SPECIAL;
+        }
+        i++;
+    }
+    return ret;
+}
+
+// Whether s ends in an odd run of backslashes: an unquoted trailing one.
+fn odd_backslashes(s: const u8[:]) -> bool {
+    var k = 0;
+    while k < s.len && s[s.len - 1 - k] == '\\' { k++; }
+    return (k & 1) == 1;
+}
+
+// lstat(2) succeeds; `Fs` follows symlinks, so a dangling one is missed.
+fn exists(path: const u8[:]) -> bool / { Fs } {
+    return Fs::file_exists(path) || Fs::is_dir(path);
+}
+
+// Matches the final component `pattern` against the entries of `directory`,
+// appending each match behind `prefix` (prefix_array) unless that is empty.
+fn glob_in_dir(pattern: const u8[:], directory: const u8[:], flags: i64, prefix: const u8[:],
+               text: u8[>..]&, ends: i64[>..]&) -> i64 / { Fs } {
+    let noesc = (flags & GLOB_NOESCAPE) != 0;
+    let first = ends.len;
+    var check = (flags & GLOB_NOCHECK) != 0;
+    let meta = pattern_type(pattern, !noesc);
+    if meta == 0 {
+        if (flags & (GLOB_NOCHECK | GLOB_NOMAGIC)) != 0 || exists(f"{directory}/{pattern}") {
+            check = true;
+        }
+    } else {
+        var names: u8[>..] = [];
+        var opened = false;
+        match Fs::list_dir(directory) {
+            Ok r => {
+                // readdir also yields "." and "..", which the listing leaves out.
+                names.append(".\n..\n");
+                names.append(r.value);
+                opened = true;
+            },
+            Err e => {},
+        }
+        if opened {
+            var fnm = if (flags & GLOB_PERIOD) != 0 { 0 } else { FNM_PERIOD };
+            if noesc { fnm |= FNM_NOESCAPE; }
+            var start = 0;
+            for i in names.len {
+                if names[i] != '\n' { continue; }
+                let name = names[start..i];
+                start = i + 1;
+                if (flags & GLOB_ONLYDIR) != 0 && !Fs::is_dir(f"{directory}/{name}") { continue; }
+                if fnmatch(pattern, name, fnm) { add_prefixed(text, ends, prefix, name); }
+            }
+        }
+    }
+    if ends.len == first && check { add_prefixed(text, ends, prefix, pattern); }
+    if ends.len == first { return GLOB_NOMATCH; }
+    return 0;
+}
+
+// What a level of __glob's recursion does with the level below it.
+let K_LEAF: i64 = 0;    // no recursion: a literal directory part
+let K_TRAIL: i64 = 1;   // "dir/": glob "dir" with GLOB_MARK
+let K_META: i64 = 2;    // "dir/file" with wildcards in dir: glob dir, then file in each
+
+// One activation of __glob on pattern[..plen]: `orig` is its flags before a
+// K_TRAIL level drops GLOB_NOCHECK; `fstart` starts a K_META level's filename.
+struct Level { kind: i64, plen: i64, flags: i64, orig: i64, fstart: i64 }
+
+// The K_LEAF level: globs a final component in a directory free of wildcards.
+// Returns glob_in_dir's status and whether __glob goes on to `no_matches`
+// with `orig` flags.
+fn glob_leaf(p: const u8[:], flags: i64, text: u8[>..]&, ends: i64[>..]&) -> i64, bool / { Fs } {
+    if p.len == 0 { return GLOB_NOMATCH, true; }
+    let noesc = (flags & GLOB_NOESCAPE) != 0;
+    var slash = -1;
+    for i in p.len {
+        if p[i] == '/' { slash = i; }
+    }
+    if slash < 0 { return glob_in_dir(p, ".", flags, "", text, ends), false; }
+    if slash == 0 || (slash == 1 && p[0] == '\\' && !noesc) {
+        return glob_in_dir(p[slash + 1..], "/", flags, "/", text, ends), false;
+    }
+    var f = flags;
+    var dir: u8[>..] = [];
+    if (pattern_type(p[..slash], !noesc) & PAT_BACKSLASH) != 0 {
+        // Unescape; a trailing lone backslash goes.
+        var i = 0;
+        while i < slash {
+            if p[i] == '\\' {
+                i++;
+                if i < slash { dir.push(p[i]); }
+            } else {
+                dir.push(p[i]);
+            }
+            i++;
+        }
+        f &= ~(GLOB_NOCHECK | GLOB_NOMAGIC);
+    } else {
+        dir.append(p[..slash]);
+    }
+    let first = ends.len;
+    let st = glob_in_dir(p[slash + 1..], dir, f, dir, text, ends);
+    if st == GLOB_NOMATCH && f != flags && ends.len == first { return st, true; }
+    return st, false;
+}
+
+// The levels of __glob's recursion on `pattern`, outermost first.
+fn glob_levels(pattern: const u8[:], flags0: i64, levels: Level[>..]&) {
+    var plen = pattern.len;
+    var flags = flags0;
+    loop {
+        let p = pattern[..plen];
+        var f = flags;
+        // POSIX: a trailing slash matches only directories.
+        if plen > 0 && p[plen - 1] == '/' { f |= GLOB_ONLYDIR; }
+        let noesc = (f & GLOB_NOESCAPE) != 0;
+        var slash = -1;
+        for i in plen {
+            if p[i] == '/' { slash = i; }
+        }
+        if slash > 1 || (slash == 1 && (p[0] != '\\' || noesc)) {
+            if slash + 1 == plen && slash > 1 {
+                let orig = f;
+                var dirlen = slash;
+                if !noesc && odd_backslashes(p[..dirlen]) {
+                    dirlen--;
+                    f &= ~(GLOB_NOCHECK | GLOB_NOMAGIC);
+                }
+                while dirlen > 1 && p[dirlen - 1] == '/' && p[dirlen - 2] == '/' { dirlen--; }
+                levels.push(Level { kind: K_TRAIL, plen: plen, flags: f, orig: orig, fstart: 0 });
+                plen = dirlen;
+                flags = f | GLOB_MARK;
+                continue;
+            }
+            if (pattern_type(p[..slash], !noesc) & (PAT_SPECIAL | PAT_BRACKET)) != 0 {
+                var dirlen = slash;
+                if !noesc && odd_backslashes(p[..dirlen]) { dirlen--; }
+                levels.push(Level { kind: K_META, plen: plen, flags: f, orig: f, fstart: slash + 1 });
+                plen = dirlen;
+                flags = (f & GLOB_NOESCAPE) | GLOB_NOSORT | GLOB_ONLYDIR;
+                continue;
+            }
+        }
+        levels.push(Level { kind: K_LEAF, plen: plen, flags: f, orig: f, fstart: 0 });
+        return;
+    }
+}
+
+// Appends the matches of `pattern` to the store as entries b..e and returns
+// __glob's status, b and e.
+fn glob_list(pattern: const u8[:], flags0: i64, text: u8[>..]&, ends: i64[>..]&) -> i64, i64, i64 / { Fs } {
+    var levels: Level[>..] = [];
+    glob_levels(pattern, flags0, levels);
+    var status = 0;
+    var b = ends.len;
+    var e = ends.len;
+    var li = levels.len - 1;
+    while li >= 0 {
+        let lv = levels[li];
+        li--;
+        let p = pattern[..lv.plen];
+        var flags = lv.flags;
+        var nomatch = false;
+        let fresh = ends.len;
+        if lv.kind == K_LEAF {
+            let st, nm = glob_leaf(p, flags, text, ends);
+            status = st;
+            nomatch = nm;
+            if st != 0 && !nm {
+                b = ends.len;
+                e = b;
+                continue;
+            }
+        } else if lv.kind == K_TRAIL {
+            // A success passes through unmarked and unsorted (`goto out`).
+            if status == 0 { continue; }
+            if status != GLOB_NOMATCH || flags == lv.orig {
+                b = ends.len;
+                e = b;
+                continue;
+            }
+            flags = lv.orig;
+            nomatch = true;
+        } else if status != 0 {
+            if (flags & GLOB_NOCHECK) == 0 || status != GLOB_NOMATCH {
+                b = ends.len;
+                e = b;
+                continue;
+            }
+            nomatch = true;
+        } else {
+            let filename = p[lv.fstart..];
+            for i in b..e {
+                var d: u8[>..] = [];
+                d.append(item(text, ends, i));
+                glob_in_dir(filename, d, flags & ~(GLOB_NOCHECK | GLOB_NOMAGIC), d, text, ends);
+            }
+            nomatch = ends.len == fresh;
+        }
+        if nomatch {
+            if (flags & GLOB_NOCHECK) == 0 {
+                status = GLOB_NOMATCH;
+                b = ends.len;
+                e = b;
+                continue;
+            }
+            add(text, ends, p);
+        }
+        status = 0;
+        // Mark directories, then sort with the marks in place.
+        let fe = ends.len;
+        for i in fresh..fe {
+            var path: u8[>..] = [];
+            path.append(item(text, ends, i));
+            text.append(path);
+            if (flags & GLOB_MARK) != 0 && Fs::is_dir(path) { text.push('/'); }
+            ends.push(text.len);
+        }
+        b = ends.len;
+        var order: i64[>..] = [];
+        for i in fe..b { order.push(i); }
+        if (flags & GLOB_NOSORT) == 0 {
+            // collated_compare: strcoll, which is strcmp in the C locale.
+            sort(order[..]) { x, y => compare(item(text, ends, x), item(text, ends, y)) < 0 };
+        }
+        for i in order {
+            var path: u8[>..] = [];
+            path.append(item(text, ends, i));
+            add(text, ends, path);
+        }
+        e = ends.len;
+    }
+    return status, b, e;
+}
+
+// Appends each path matching `pattern` and a '\n' to `out`, sorted bytewise,
+// as glibc's glob(pattern, flags) lists them; returns 0, or GLOB_NOMATCH with
+// nothing appended. `flags` takes the GLOB_* constants above.
+pub fn glob(out: u8[>..]&, pattern: const u8[:], flags: i64) -> i64 / { Fs } {
+    var text: u8[>..] = [];
+    var ends: i64[>..] = [];
+    let status, b, e = glob_list(cstr(pattern), flags & GLOB_PUBLIC, text, ends);
+    for i in b..e {
+        out.append(item(text, ends, i));
+        out.push('\n');
+    }
+    return status;
+}

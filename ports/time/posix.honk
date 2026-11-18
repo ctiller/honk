@@ -1,0 +1,284 @@
+// POSIX TZ rule strings ("EST5EDT,M3.2.0,M11.1.0"), parsed and applied as
+// glibc's tzset.c does: its defaults, clamps and partial results on
+// malformed input included, since a TZif footer goes through the same code.
+
+namespace time;
+
+import std;
+
+let RULE_J0: i64 = 0;   // n: zero-based day of year, Feb 29 counted
+let RULE_J1: i64 = 1;   // Jn: one-based, Feb 29 never counted
+let RULE_M: i64 = 2;    // Mm.n.d: day d of week n of month m
+
+// glibc's __mon_yday, both rows back to back as C lays them out.
+let MON_YDAY: i64[26] = [
+    0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365,
+    0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366,
+];
+
+// glibc's tz_rule, its name as a range of Zone.names. computed_for is 0 as
+// memset leaves it until the rule parses, when it becomes -1.
+struct Rule {
+    name_at: i64 = 0,
+    name_len: i64 = 0,
+    kind: i64 = 0,
+    m: i64 = 0,
+    n: i64 = 0,
+    d: i64 = 0,
+    secs: i64 = 0,
+    offset: i64 = 0,
+    computed_for: i64 = 0,
+}
+
+// The byte at i, 0 past the end as at a C string's NUL.
+fn at(s: const u8[:], i: i64) -> u8 { if i < s.len { s[i] } else { 0 } }
+
+fn is_digit_c(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_alpha_c(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn is_space_c(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+// scanf's %hu at p: whitespace, a sign, digits, read as strtoul does and
+// truncated to 16 bits. The value and end, or ok false if no digits.
+fn scan_u16(s: const u8[:], p: i64) -> i64, i64, bool {
+    var i = p;
+    while is_space_c(at(s, i)) { i++; }
+    var neg = false;
+    if at(s, i) == '+' || at(s, i) == '-' {
+        neg = at(s, i) == '-';
+        i++;
+    }
+    if !is_digit_c(at(s, i)) { return 0, p, false; }
+    var v: u64 = 0;
+    var over = false;
+    while is_digit_c(at(s, i)) {
+        let d = (at(s, i) - '0') as u64;
+        if v > (18446744073709551615 - d) / 10 { over = true; } else { v = v * 10 + d; }
+        i++;
+    }
+    if over { v = 18446744073709551615; } else if neg { v = ~v + 1; }
+    return (v & 0xffff) as i64, i, true;
+}
+
+// sscanf(s, "%hu%n:%hu%n:%hu%n"): how many numbers matched, and the
+// position after the last one (p when none did).
+fn scan_hms(s: const u8[:], p: i64, hh: i64&, mm: i64&, ss: i64&) -> i64, i64 {
+    let a, e1, ok1 = scan_u16(s, p);
+    if !ok1 { return 0, p; }
+    hh = a;
+    if at(s, e1) != ':' { return 1, e1; }
+    let b, e2, ok2 = scan_u16(s, e1 + 1);
+    if !ok2 { return 1, e1; }
+    mm = b;
+    if at(s, e2) != ':' { return 2, e2; }
+    let c, e3, ok3 = scan_u16(s, e2 + 1);
+    if !ok3 { return 2, e2; }
+    ss = c;
+    return 3, e3;
+}
+
+fn parse_tzname(s: const u8[:], pos: i64&, r: Rule&, names: u8[>..]&) -> bool {
+    var start = pos;
+    var p = pos;
+    while is_alpha_c(at(s, p)) { p++; }
+    var end = p;
+    if p - start < 3 {
+        p = pos;
+        if at(s, p) != '<' { return false; }
+        p++;
+        start = p;
+        while true {
+            let c = at(s, p);
+            if !(is_alpha_c(c) || is_digit_c(c) || c == '+' || c == '-') { break; }
+            p++;
+        }
+        end = p;
+        if at(s, p) != '>' || end - start < 3 { return false; }
+        p++;
+    }
+    r.name_at = names.len;
+    r.name_len = end - start;
+    names.append(s[start..end]);
+    pos = p;
+    return true;
+}
+
+fn parse_offset(s: const u8[:], pos: i64&, which: i64, std_r: Rule&, dst_r: Rule&) -> bool {
+    var tz = pos;
+    let c = at(s, tz);
+    if which == 0 && (c == 0 || (c != '+' && c != '-' && !is_digit_c(c))) { return false; }
+    var sign: i64 = -1;
+    if c == '-' || c == '+' {
+        if c == '-' { sign = 1; }
+        tz++;
+    }
+    pos = tz;
+    var hh = 0;
+    var mm = 0;
+    var ss = 0;
+    let n, consumed = scan_hms(s, tz, hh, mm, ss);
+    if n > 0 {
+        let off = sign * (min(ss, 59) + min(mm, 59) * 60 + min(hh, 24) * 3600);
+        if which == 0 { std_r.offset = off; } else { dst_r.offset = off; }
+    } else if which == 0 {
+        std_r.offset = 0;
+        return false;
+    } else {
+        // DST defaults to an hour ahead of standard time.
+        dst_r.offset = std_r.offset + 3600;
+    }
+    pos = if n > 0 { consumed } else { tz };
+    return true;
+}
+
+fn parse_rule(s: const u8[:], pos: i64&, r: Rule&, is_std: bool) -> bool {
+    var tz = pos;
+    if at(s, tz) == ',' { tz++; }
+    let c = at(s, tz);
+    if c == 'J' || is_digit_c(c) {
+        r.kind = if c == 'J' { RULE_J1 } else { RULE_J0 };
+        if r.kind == RULE_J1 {
+            tz++;
+            if !is_digit_c(at(s, tz)) { return false; }
+        }
+        var d: u64 = 0;
+        var over = false;
+        let start = tz;
+        while is_digit_c(at(s, tz)) {
+            let dig = (at(s, tz) - '0') as u64;
+            if d > (18446744073709551615 - dig) / 10 { over = true; } else { d = d * 10 + dig; }
+            tz++;
+        }
+        if tz == start || over || d > 365 { return false; }
+        if r.kind == RULE_J1 && d == 0 { return false; }
+        r.d = d as i64;
+    } else if c == 'M' {
+        r.kind = RULE_M;
+        // sscanf(tz, "M%hu.%hu.%hu%n"): each match lands even if a later one fails.
+        let m, e1, ok1 = scan_u16(s, tz + 1);
+        if !ok1 { return false; }
+        r.m = m;
+        if at(s, e1) != '.' { return false; }
+        let n, e2, ok2 = scan_u16(s, e1 + 1);
+        if !ok2 { return false; }
+        r.n = n;
+        if at(s, e2) != '.' { return false; }
+        let d, e3, ok3 = scan_u16(s, e2 + 1);
+        if !ok3 { return false; }
+        r.d = d;
+        if r.m < 1 || r.m > 12 || r.n < 1 || r.n > 5 || r.d > 6 { return false; }
+        tz = e3;
+    } else if c == 0 {
+        // No rule: the US rules since 2007, as glibc falls back to.
+        r.kind = RULE_M;
+        if is_std { r.m = 3; r.n = 2; r.d = 0; } else { r.m = 11; r.n = 1; r.d = 0; }
+    } else {
+        return false;
+    }
+    let e = at(s, tz);
+    if e != 0 && e != '/' && e != ',' { return false; }
+    if e == '/' {
+        tz++;
+        if at(s, tz) == 0 { return false; }
+        let negative = at(s, tz) == '-';
+        if negative { tz++; }
+        var hh = 2;
+        var mm = 0;
+        var ss = 0;
+        let n, consumed = scan_hms(s, tz, hh, mm, ss);
+        if n > 0 { tz = consumed; }
+        let secs = hh * 3600 + mm * 60 + ss;
+        r.secs = if negative { -secs } else { secs };
+    } else {
+        r.secs = 7200;
+    }
+    r.computed_for = -1;
+    pos = tz;
+    return true;
+}
+
+// glibc's __tzset_parse_tz. Names go to `names`; true if the whole string
+// is a well-formed rule.
+fn parse_posix(spec: const u8[:], std_r: Rule&, dst_r: Rule&, names: u8[>..]&) -> bool {
+    // A C string ends at its first NUL.
+    var len = 0;
+    while len < spec.len && spec[len] != 0 { len++; }
+    let s = spec[..len];
+    std_r = Rule {};
+    dst_r = Rule {};
+    std_r.name_at = names.len;
+    dst_r.name_at = names.len;
+    var pos = 0;
+    if !(parse_tzname(s, pos, std_r, names) && parse_offset(s, pos, 0, std_r, dst_r)) { return false; }
+    if at(s, pos) == 0 {
+        dst_r.name_at = std_r.name_at;
+        dst_r.name_len = std_r.name_len;
+        dst_r.offset = std_r.offset;
+        return true;
+    }
+    var ok = parse_tzname(s, pos, dst_r, names);
+    if ok { parse_offset(s, pos, 1, std_r, dst_r); }
+    if parse_rule(s, pos, std_r, true) {
+        if !parse_rule(s, pos, dst_r, false) { ok = false; }
+    } else {
+        ok = false;
+    }
+    return ok && pos == s.len;
+}
+
+// glibc's compute_change: when in `year` the rule's change happens. year is
+// 1900 + tm_year as C computes it, wrapped to an int.
+fn rule_change(r: const Rule&, year: i64, fresh: bool) -> i64 {
+    // A rule that failed to parse has computed_for 0 and a cached change
+    // of 0 until glibc first computes it, which only a fresh parse shows.
+    if fresh && year != -1 && r.computed_for == year { return 0; }
+    var t: i64 = 0;
+    if year > 1970 {
+        let y1 = year - 1;
+        t = w32((year - 1970) * 365 + (y1 / 4 - 492) - (y1 / 100 - 19) + (y1 / 400 - 4)) * 86400;
+    }
+    let leap: i64 = if is_leap(year) { 1 } else { 0 };
+    if r.kind == RULE_J1 {
+        t += (r.d - 1) * 86400;
+        if r.d >= 60 && leap == 1 { t += 86400; }
+    } else if r.kind == RULE_J0 {
+        t += r.d * 86400;
+    } else {
+        let row = leap * 13 + r.m;
+        let before = mon_yday_flat(row - 1);
+        t += before * 86400;
+        // Zeller's congruence: the weekday of the month's first day.
+        let m1 = (r.m + 9) % 12 + 1;
+        let yy0 = if r.m <= 2 { w32(year - 1) } else { year };
+        let yy1 = yy0 / 100;
+        let yy2 = yy0 % 100;
+        var dow = ((26 * m1 - 2) / 10 + 1 + yy2 + yy2 / 4 + yy1 / 4 - 2 * yy1) % 7;
+        if dow < 0 { dow += 7; }
+        var d = r.d - dow;
+        if d < 0 { d += 7; }
+        let mdays = mon_yday_flat(row) - before;
+        var i = 1;
+        while i < r.n {
+            if d + 7 >= mdays { break; }
+            d += 7;
+            i++;
+        }
+        t += d * 86400;
+    }
+    return t - r.offset + r.secs;
+}
+
+// An entry of the flattened __mon_yday; 0 outside it, where C reads past.
+fn mon_yday_flat(i: i64) -> i64 { if i >= 0 && i < 26 { MON_YDAY[i] } else { 0 } }
+
+// glibc's __tz_compute: whether t, whose UTC year (since 1900) is
+// tm_year, falls in DST under the pair of rules.
+// `fresh`: the rules were just parsed, as a TZif footer is on every call;
+// a TZ string's rules stay parsed, their cache filled by earlier calls.
+fn rule_isdst(t: i64, tm_year: i64, std_r: const Rule&, dst_r: const Rule&, fresh: bool) -> bool {
+    let year = w32(1900 + tm_year);
+    let c0 = rule_change(std_r, year, fresh);
+    let c1 = rule_change(dst_r, year, fresh);
+    // A southern-hemisphere rule's DST runs over the new year.
+    if c0 > c1 { return t < c1 || t >= c0; }
+    return t >= c0 && t < c1;
+}
