@@ -127,9 +127,10 @@ impl<'a> TypeCheck<'a> {
 
     /// A visible local type, including declaration-order shadowing (§11.1).
     fn block_type_named(&self, q: &str) -> bool {
-        self.frames.len().checked_sub(1).is_some_and(|frame| {
-            self.visible_local_types(frame).iter().any(|t| t.name == q)
-        })
+        self.frames
+            .len()
+            .checked_sub(1)
+            .is_some_and(|frame| self.visible_local_types(frame).iter().any(|t| t.name == q))
     }
 
     pub(super) fn local_type_decl_name(&self, n: NodeId) -> Option<&str> {
