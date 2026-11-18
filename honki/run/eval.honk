@@ -18,6 +18,8 @@ import .text;
 import .array;
 import .equality;
 import .effects;
+import .exact;
+import .exactreal;
 
 fn fuel(st: St&) -> bool { st.fuel--; return st.fuel >= 0; }
 
@@ -146,6 +148,15 @@ fn eval(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
         // From the value's own type: an adaptable let's f64 is read as an
         // f32 (check/expr.honk).
         let from = if c.t >= 0 && hchk::is_num(g, c.t) { c.t } else { hchk::settle(g, g.nty[e]) };
+        // Spec code's exact conversions, their obligation recorded where a
+        // refinement of the destination is (proofs §4.6, targets §5.2).
+        if hchk::is_spec_num(g, from) || hchk::is_spec_num(g, to) || g.nob[e] != -1 {
+            let r, holds = spec_conv(g, st, c, from, to, false);
+            push(st, r);
+            let at = if g.nob[e] == -2 { a.nodes[e].pos } else { g.nob[e] };
+            if g.nob[e] != -1 { record(st, OB_REFINEMENT, at, normal(), holds); if !holds { return hole(at); } }
+            return o;
+        }
         let v, ck = hval::cast(hval::V { t: code(g, from), b: c.b }, code(g, to), false);
         push(st, scalar(to, v.b));
     }
@@ -170,12 +181,18 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
             var v: u64 = 0;
             if tk.kind == htok::Kind.CharLit { v = hlex::char_value(src, tk); }
             else { let x, ok = hlex::int_value(src, tk); v = x; }
+            if hchk::is_spec_num(g, t) { let x = int_of_bits(st, t, hval::T_U64, v); push(st, if hchk::is_float(g, t) { real_of_int(st, t, x) } else { x }); return normal(); }   // (exact, proofs §4.6)
             // At a float type, the constant converts to it (§6.3).
             if hchk::is_float(g, t) { push(st, scalar(t, hval::float_of_int(hval::T_U64, v, code(g, t)))); return normal(); }
             push(st, scalar(t, hval::norm(code(g, t), v)));
             return normal();
         },
-        FltLit l => { push(st, scalar(t, hval::literal(code(g, t), hast::text(a, src, l.tok)))); return normal(); },
+        FltLit l => {
+            // (at real, its exact decimal value, proofs §4.6)
+            if hchk::is_spec_num(g, t) { let r, ok = real_literal(st, t, hast::text(a, src, l.tok)); if !ok { return ends(OUT_UNDEFINED); } push(st, r); return normal(); }
+            push(st, scalar(t, hval::literal(code(g, t), hast::text(a, src, l.tok))));
+            return normal();
+        },
         BoolLit x => { push(st, scalar(t, if x.v { 1 } else { 0 })); return normal(); },
         SelfRef => { push(st, self_cell(t, 0 - g.naux[e])); return normal(); },
         NullLit => { push(st, null_cell(t)); return normal(); },
@@ -240,6 +257,14 @@ fn eval_node(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -
             let o = eval(g, a, src, st, c.expr);
             if o.k != OUT_NORMAL { return o; }
             let x = pop(st);
+            let ft = hchk::settle(g, g.nty[c.expr]);
+            if hchk::is_spec_num(g, ft) || hchk::is_spec_num(g, t) || g.nob[e] >= 0 {
+                // An exact conversion; one with an obligation records it at the `as` (proofs §4.6, targets §5.2).
+                let r, holds = spec_conv(g, st, x, ft, t, c.unchecked);
+                if g.nob[e] >= 0 { record(st, OB_REFINEMENT, g.nob[e], normal(), holds); if !holds { return hole(g.nob[e]); } }
+                push(st, r);
+                return normal();
+            }
             let v, k = hval::cast(hval::V { t: code(g, g.nty[c.expr]), b: x.b }, code(g, t), c.unchecked);
             if k != hval::CK_NONE { return check_with(st, k, n.pos, x.b as! i64, 0, 0); }
             if g.types[t].k == hchk::TK.Int && g.types[t].b != 0 {
@@ -384,6 +409,7 @@ fn eval_unary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
             IntLit l => {
                 if a.toks[l.tok].kind == htok::Kind.IntLit {
                     let v, ok = hlex::int_value(src, a.toks[l.tok]);
+                    if hchk::is_spec_num(g, t) { let x = ineg_cell(st, int_of_bits(st, t, hval::T_U64, v)); push(st, if hchk::is_float(g, t) { real_of_int(st, t, x) } else { x }); return normal(); }
                     if hchk::is_float(g, t) { push(st, scalar(t, hval::float_of_int(hval::T_I64, 0 - v, code(g, t)))); return normal(); }
                     push(st, scalar(t, hval::norm(code(g, t), 0 - v)));
                     return normal();
@@ -407,6 +433,7 @@ fn eval_unary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
     }
     let c = pop(st);
     if op == htok::Kind.Not { push(st, scalar(t, if c.b == 0 { 1 } else { 0 })); return normal(); }
+    if hchk::is_spec_num(g, t) { push(st, if op == htok::Kind.BitNot { inot(st, c) } else if c.n == N_REAL { rneg(st, c) } else { ineg_cell(st, c) }); return normal(); }
     let k = code(g, t);
     if op == htok::Kind.BitNot { push(st, scalar(t, hval::norm(k, ~c.b))); return normal(); }
     let r, ck = hval::neg(k, c.b);
@@ -460,6 +487,16 @@ fn eval_binary(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64,
     if hchk::aggregate(g, ct) && !hchk::is_cmp(op) { return memberwise(g, st, ct, op_of(op), hchk::size(g, g.nty[l]), hchk::size(g, g.nty[r]), a.nodes[e].pos); }
     let k = code(g, if op == htok::Kind.Shl || op == htok::Kind.Shr { t } else { ct });
     let o = op_of(op);
+    if hchk::is_spec_num(g, ct) || ((op == htok::Kind.Shl || op == htok::Kind.Shr) && hchk::is_spec_num(g, t)) {
+        // Exact (proofs §4.6).
+        let y = pop(st);
+        let x = pop(st);
+        let v, ck = spec_op(g, st, o, if hchk::is_spec_num(g, ct) { ct } else { t }, t, x, y);
+        if ck == -1 { return ends(OUT_UNDEFINED); }
+        if ck != hval::CK_NONE { return check_out(ck, a.nodes[e].pos); }
+        push(st, v);
+        return normal();
+    }
     if op == htok::Kind.Eq || op == htok::Kind.Neq {
         let size = hchk::size(g, ct);
         let same = equal(g, st, ct, st.sp - 2 * size, st.sp - size);
@@ -501,9 +538,11 @@ fn memberwise(g: hchk::Prog&, st: St&, t: i64, o: i64, nl: i64, nr: i64, pos: i6
     return normal();
 }
 
-// Whether two scalar cells are equal: floats as IEEE compares them (§4.5),
-// anything else by its bits.
-fn same_cell(g: hchk::Prog&, x: Cell, y: Cell) -> bool {
+// Whether two scalar cells are equal: spec code's exact values by value
+// (proofs §4.6), floats as IEEE compares them (§4.5), anything else by its
+// bits.
+fn same_cell(g: hchk::Prog&, st: St&, x: Cell, y: Cell) -> bool {
+    if x.t >= 0 && hchk::is_spec_num(g, x.t) { return if hchk::is_float(g, x.t) { rcmp(st, x, y) == 0 } else { icmp(st, x, y) == 0 }; }
     if x.t >= 0 && hchk::is_float(g, x.t) { return hval::fequal(code(g, x.t), x.b, y.b); }
     return x.b == y.b;
 }

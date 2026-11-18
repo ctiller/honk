@@ -9,6 +9,7 @@ import syntax.token;
 import syntax.lexer;
 import .types;
 import .quants;
+import .widen;
 import .indexing;
 import .tuples;
 import .formats;
@@ -38,47 +39,6 @@ import .pending;
 
 fn set(g: Prog&, e: i64, t: i64) -> i64 { g.nty[e] = t; return t; }
 fn res(g: Prog&, e: i64, r: i64, aux: i64) { g.nres[e] = r; g.naux[e] = aux; }
-
-// Whether a value of type `from` converts implicitly to `to` (§6.3): the
-// same type, a narrower int of the same signedness, an unsigned int into a
-// wider signed one, a string literal into `const u8[:]` or `u8[:]`, a
-// fixed array into a slice of its element type, a mutable slice into a
-// const one.
-fn widens(g: Prog&, from: i64, to: i64) -> bool {
-    if from == to || from == g.t_never { return true; }
-    let f = g.types[from];
-    let t = g.types[to];
-    if f.k == TK.Int && t.k == TK.Int {
-        // An index type widens to a plain integer, or to an index or bound
-        // type of its array; a bound type to a bound one (language §3.11).
-        if t.b != 0 && (f.b != t.b || f.c > t.c) { return false; }
-        if signed_ik(f.a) == signed_ik(t.a) { return width_ik(f.a) <= width_ik(t.a); }
-        return !signed_ik(f.a) && width_ik(f.a) < width_ik(t.a);
-    }
-    // Any integer to a float, f32 to f64, each rounded to nearest (§6.3).
-    if t.k == TK.Float { return f.k == TK.Int || (f.k == TK.Float && f.a <= t.a); }
-    if f.k == TK.Str && t.k == TK.Slice { return t.a == g.t_u8; }   // a writable one gets a copy (§3.7)
-    if (f.k == TK.Array || f.k == TK.Arr) && t.k == TK.Slice { return f.a == t.a; }
-    // A string literal, slice or fixed array initializes a non-fixed array of its element type with a copy (§3.3, §3.7).
-    if t.k == TK.Arr && (f.k == TK.Slice || f.k == TK.Array) { return f.a == t.a; }
-    if t.k == TK.Arr && f.k == TK.Str { return t.a == g.t_u8; }
-    if t.k == TK.Arr && f.k == TK.Arr { return f.a == t.a; }   // moved, or copied by copy(x)
-    if f.k == TK.Slice && t.k == TK.Slice { return f.a == t.a && t.b >= f.b; }
-    // A variant value converts to its ADT where the ADT is expected (§8.2),
-    // in either mode (§3.5); an ADT's value is the same in both.
-    if f.k == TK.Variant && t.k == TK.Enum { return f.a == t.a; }
-    if f.k == TK.Enum && t.k == TK.Enum { return f.a == t.a; }
-    // References into different pools are different types (§3.9).
-    if (f.k == TK.Ref || f.k == TK.Opt) && (t.k == TK.Ref || t.k == TK.Opt) && f.d != 0 && t.d != 0 && f.d != t.d { return false; }
-    // A relative reference and a plain one to the same target, either way
-    // (§3.9: stored, a reference is re-encoded; loaded, it is plain).
-    if (f.k == TK.Ref || f.k == TK.Opt) && f.k == t.k && f.c != t.c && f.a == t.a && (f.b == t.b || t.b == 1) { return true; }
-    if f.k == TK.Ref && t.k == TK.Opt && f.c != t.c && f.a == t.a && (f.b == t.b || t.b == 1) { return true; }
-    // `null`, a reference, or an optional reference to the same target
-    // (as read-only, or with the same right) is an optional (§3.8).
-    if t.k == TK.Opt && (f.k == TK.Opt || f.k == TK.Ref) { return f.a < 0 || (f.a == t.a && (f.b == t.b || t.b == 1)); }
-    return false;
-}
 
 fn u64_literal(a: hast::Ast&, src: const u8[:], e: i64) -> bool {
     match a.nodes[e].e {
@@ -228,6 +188,10 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             }
             // An integer constant converts to a float (§6.3).
             if is_float(g, want) { return set(g, e, want); }
+            // (in spec code an unconstrained constant is an int, proofs §4.6;
+            // an array literal's elements keep machine types: see
+            // docs/findings/honki-spec-unconstrained-constant.md)
+            if g.ghost && want < 0 && g.alit == 0 { return set(g, e, g.t_int); }
             return set(g, e, if v > 9223372036854775807 { g.t_u64 } else { g.t_i64 });
         },
         // A float literal adapts to f32 or f64, else is f64 (§6.3).
@@ -282,14 +246,18 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             // (a value that never arrives converts to anything, §6.3)
             if from == g.t_never { return set(g, e, g.t_never); }
             if !is_num(g, from) || !is_num(g, to) { unsupported(g, n.pos, "a conversion other than between integers and floats"); }
+            // No conversion leaves real but to a float (proofs §4.6).
+            if is_spec_num(g, from) && is_float(g, from) && !(is_float(g, to) && !is_spec_num(g, to)) && from != to && !failed(g) { error(g, n.pos, "no conversion leaves real but `as f32` or `as f64` (proofs §4.6)"); return g.t_unit; }
+            // In spec code an exact conversion's obligation is recorded at
+            // `as`, as a refinement of its type is (proofs §4.6, targets §5.2).
+            if g.ghost && !c.unchecked && spec_obliges(g, settle(g, from), to) { g.nob[e] = as_pos(a, src, c.expr); }
             let pred, binder = refinement(g, a, src, c.ty);
             if pred >= 0 {
                 g.nx[e] = pred;
                 let slot = check_pred(g, a, src, pred, binder, to);
                 g.nx[pred] = slot;
                 // Its refinement is recorded at `as` (targets §5.2).
-                let after = a.nodes[c.expr].end;
-                for k in 0..a.toks.len { if a.toks[k].pos >= after && hast::text(a, src, k) == "as" { g.naux[e] = a.toks[k].pos; break; } }
+                g.naux[e] = as_pos(a, src, c.expr);
             }
             return set(g, e, to);
         },
@@ -332,7 +300,7 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
             return not_indexable(g, a, src, n.pos, t);
         },
         Call c => { let t = check_call(g, a, src, e, c.callee, c.args, c.tyargs, c.trailing, want); unnarrow_call(g, a, src, e, c.args); if g.rcv_n > 0 { call_shrinks_receiver(g, a, src, e); } return t; },
-        ArrayLit x => { return check_array_lit(g, a, src, e, x.elems, x.fill, x.count, x.cap, want); },
+        ArrayLit x => { g.alit++; let t = check_array_lit(g, a, src, e, x.elems, x.fill, x.count, x.cap, want); g.alit--; return t; },
         StructLit s => { return check_struct_lit(g, a, src, e, s.ty, s.inits, s.rest, want); },
         Quant q => { return set(g, e, check_quant(g, a, src, e, q.binders, q.body)); },
         ProofBy p => {
@@ -370,6 +338,8 @@ fn check(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
 // Whether the constant (-)v is a value of int type t.
 fn const_fits(g: Prog&, t: i64, neg: bool, v: u64) -> bool {
     let k = ik(g, t);
+    if k == INT { return true; }   // (exact, proofs §4.6)
+    if k == NAT { return !neg || v == 0; }
     let w = width_ik(k);
     if neg {
         if !signed_ik(k) { return v == 0; }
