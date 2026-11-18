@@ -10,6 +10,7 @@ import .places;
 import .expr;
 import .decls;
 import .storesum;
+import .wholeassign;
 
 // The longest-lived storage the place e may lie in.
 fn dest_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
@@ -212,4 +213,121 @@ fn no_temp_field(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 fn held_root(g: Prog&, a: hast::Ast&, x: i64) -> Root {
     match a.nodes[x].e { Ident _ => { let k = scope_of(g, x); if k >= 0 && g.scopes[k].is_ref { return copied_root(g, a, x); } }, _ => {} }
     return root(g, a, x);
+}
+
+// The roots of what a value copied out of e may hold (§3.5, §5.1), each a
+// depth, name pair pushed onto out: a holder's every root; through a
+// reference, what each storage it may name holds; an element read out of
+// a slice, what each array it may view holds. A storage that is no local
+// of the function bounds the copy instead. Read conservatively: anything
+// else gives e's own root.
+fn value_roots(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
+    match a.nodes[e].e {
+        Ident _ => {
+            let k = scope_of(g, e);
+            if k < 0 { break_root(g, a, e, out); return; }
+            if g.scopes[k].is_ref { contents_of(g, g.scopes[k], out); return; }
+            roots_of(g, g.scopes[k], out);
+            return;
+        },
+        Dot d => {
+            let ot = g.nty[d.obj];
+            if g.nref[e] || (ot >= 0 && g.types[ot].k == TK.Ref) { break_root(g, a, e, out); return; }
+            value_roots(g, a, d.obj, out);
+            return;
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[settle(g, ot)].k == TK.Slice {
+                match a.nodes[x.obj].e {
+                    Ident _ => { let k = scope_of(g, x.obj); if k >= 0 && !g.scopes[k].is_ref { contents_of(g, g.scopes[k], out); return; } },
+                    _ => {},
+                }
+                break_root(g, a, e, out);
+                return;
+            }
+            if ot >= 0 && (g.types[settle(g, ot)].k == TK.Array || g.types[settle(g, ot)].k == TK.Arr) { value_roots(g, a, x.obj, out); return; }
+        },
+        Call c => {
+            // pop's result: an element of the array its receiver names
+            if g.nres[e] == R_AMETHOD && g.naux[e] == M_POP { match a.nodes[c.callee].e { Dot d => { value_roots(g, a, d.obj, out); return; }, _ => {} } }
+            // A function's result: what its arguments hold or name, and
+            // what the elements of a view argument hold (§9.2, §9.5).
+            if g.nres[e] == R_FN && !g.nref[e] {
+                break_root(g, a, e, out);
+                for i in 0..c.args.n {
+                    let x = strip_excl(a, hast::at(a, c.args, i));
+                    let xt = g.nty[x];
+                    if xt < 0 || !is_place(g, a, x) { continue; }
+                    // (only where the result may be or hold a copy of the
+                    // argument, or of a part of it: not a reference to it)
+                    let rt = settle(g, g.nty[e]);
+                    let xs = settle(g, xt);
+                    if (holds_view(g, xs) || g.nref[x]) && rt >= 0 && (holds_value(g, xs, rt, 0) || holds_value(g, rt, xs, 0)) { value_roots(g, a, x, out); }
+                    let u = g.types[xs];
+                    if u.k == TK.Slice && holds_view(g, settle(g, u.a)) && rt >= 0 && (holds_value(g, settle(g, u.a), rt, 0) || holds_value(g, rt, settle(g, u.a), 0)) { viewed_contents(g, a, x, out); }
+                }
+                return;
+            }
+        },
+        _ => {},
+    }
+    break_root(g, a, e, out);
+}
+
+// What the arrays slice x may view hold: read out of a local holder (the
+// slice variable or one holding it in a field, no reference between),
+// what each array its roots name holds; else x's root bounds it.
+fn viewed_contents(g: Prog&, a: hast::Ast&, x: i64, out: i64[>..]&) {
+    var q = x;
+    var going = true;
+    while going {
+        match a.nodes[q].e {
+            Dot d => { if g.nref[q] || g.nref[d.obj] { going = false; q = -1; } else { q = d.obj; } },
+            _ => { going = false; },
+        }
+    }
+    if q >= 0 {
+        match a.nodes[q].e {
+            Ident _ => { let k = scope_of(g, q); if k >= 0 && !g.scopes[k].is_ref { contents_of(g, g.scopes[k], out); return; } },
+            _ => {},
+        }
+    }
+    break_root(g, a, x, out);
+}
+
+fn break_root(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) { let r = root(g, a, e); out.push(r.depth); out.push(r.name); }
+
+// Scope s's own roots.
+fn roots_of(g: Prog&, s: Scope, out: i64[>..]&) {
+    if s.rname != -2 { out.push(s.rdepth); out.push(s.rname); }
+    if s.rname2 != -2 { out.push(s.rdepth2); out.push(s.rname2); }
+    var x = s.xr;
+    while x >= 0 { out.push(g.xroots[x]); out.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
+}
+
+// What each storage s (a reference, or a slice's viewed arrays) names
+// holds: that local's roots, or the storage itself when it is none.
+fn contents_of(g: Prog&, s: Scope, out: i64[>..]&) {
+    var rs: i64[>..] = [];
+    roots_of(g, s, rs);
+    var i = 0;
+    while i < rs.len {
+        var found = false;
+        for j in 0..g.scopes.len {
+            let h = g.scopes[j];
+            if h.name == rs[i + 1] && h.depth == rs[i] && !h.is_ref && !h.fnv { roots_of(g, h, out); found = true; }
+        }
+        if !found { out.push(rs[i]); out.push(rs[i + 1]); }
+        i += 2;
+    }
+}
+
+// Adds to the holder scope k every root of what a copy of v may hold.
+fn add_value_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64) {
+    if k < 0 || v < 0 { return; }
+    var rs: i64[>..] = [];
+    value_roots(g, a, v, rs);
+    var i = 0;
+    while i < rs.len { add_root(g, k, Root { depth: rs[i], name: rs[i + 1] }); i += 2; }
 }
