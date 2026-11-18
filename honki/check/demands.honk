@@ -1,0 +1,129 @@
+// Validation demands (proofs §4.1, §4.4): an open struct (`struct S {
+// ..., .. }` or `struct S;`) is completed by the concrete struct of its
+// name in its namespace, which must declare every field it demands and
+// gains its `spec` fields and invariants; a bodiless `fn` is implemented
+// by the function of its name and parameters that has a body, which
+// inherits its `verified(...)`, its `requires` (unless it states its own,
+// a weaker one) and its `ensures` (additively); and an out-of-line `fn
+// ... by { ... }` or a claimless `proof name(...) by { ... }` attaches its
+// block to the declaration it names. Each completed or attached
+// declaration is then replaced by an inert one; what stays unimplemented
+// is judged where it is used (collectfn.honk, structs.honk).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .names;
+
+// An empty `verified(...);` stands for a declaration folded into another.
+fn inert(a: hast::Ast&, d: i64) {
+    a.decls[d].d = hast::Decl.Verified { props: hast::List { first: 0, n: 0 } };
+}
+
+// The list holding x's items, then y's.
+fn joined(a: hast::Ast&, x: hast::List, y: hast::List) -> hast::List {
+    let first = a.kids.len;
+    for i in 0..x.n { a.kids.push(hast::at(a, x, i)); }
+    for i in 0..y.n { a.kids.push(hast::at(a, y, i)); }
+    return hast::List { first: first, n: x.n + y.n };
+}
+
+fn pair_demands(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for d in 0..a.decls.len {
+        if failed(g) { return; }
+        match a.decls[d].d {
+            Struct s => { if (s.open || s.bodiless) && s.generics.n == 0 { complete_struct(g, a, src, d, s); } },
+            Fn x => {
+                let k = x.f.kind;
+                if x.f.body < 0 && (k == hast::FnKind.Plain || k == hast::FnKind.Spec || k == hast::FnKind.Proof) && !g.dnest[d] { attach_fn(g, a, src, d, x.f); }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Open struct d, completed by its concrete struct if there is one.
+fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::Decl) {
+    match s {
+        Struct o => {
+            for c in 0..a.decls.len {
+                match a.decls[c].d {
+                    Struct cs => {
+                        if c == d || cs.open || cs.bodiless || !same_name(a, src, leaf(cs.name), leaf(o.name)) || !same_scope(g, a, c, d) { continue; }
+                        // Each demanded field, by name; its `spec` ones are the demand's to give.
+                        let mark = a.kids.len;
+                        for i in 0..o.fields.n {
+                            let f = a.fields[hast::at(a, o.fields, i)];
+                            var spec = false;
+                            match f.mode { Spec => { spec = true; }, Pad => { continue; }, _ => {} }
+                            if spec { a.kids.push(hast::at(a, o.fields, i)); continue; }
+                            var has = false;
+                            for j in 0..cs.fields.n { if same_name(a, src, a.fields[hast::at(a, cs.fields, j)].name, f.name) { has = true; } }
+                            if !has {
+                                var m: u8[>..] = [];
+                                format(m, f"struct {name_text(a, src, leaf(cs.name))} is missing demanded field '{name_text(a, src, f.name)}'");
+                                error(g, a.toks[leaf(cs.name)].pos, m);
+                                return;
+                            }
+                        }
+                        let specs = hast::List { first: mark, n: a.kids.len - mark };
+                        let fields = joined(a, cs.fields, specs);
+                        let invs = joined(a, cs.invariants, o.invariants);
+                        a.decls[c].d = hast::Decl.Struct { name: cs.name, root: cs.root, tracked: cs.tracked, generics: cs.generics, fields: fields,
+                            invariants: invs, dreq: cs.dreq, open: false, bodiless: false };
+                        inert(a, d);
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Bodiless function declaration d (a demand, or an out-of-line `by`).
+fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl) {
+    if f.name.tok < 0 { return; }
+    var impl = -1;
+    for c in 0..a.decls.len {
+        if c == d { continue; }
+        match a.decls[c].d {
+            Fn y => {
+                if y.f.kind != f.kind || y.f.params.n != f.params.n || y.f.name.tok < 0 || !same_name(a, src, leaf(y.f.name), leaf(f.name)) || !same_scope(g, a, c, d) { continue; }
+                // A proof's claim is its body; a function's, its body.
+                if y.f.body >= 0 && impl < 0 { impl = c; }
+            },
+            _ => {},
+        }
+    }
+    let oob = f.by >= 0 && (f.kind == hast::FnKind.Proof || (f.contracts.n == 0 && !f.has_verified));
+    if impl < 0 {
+        if oob && f.kind != hast::FnKind.Proof {
+            var m: u8[>..] = [];
+            format(m, f"out-of-line 'by' block for undeclared function '{name_text(a, src, leaf(f.name))}'");
+            error(g, a.toks[leaf(f.name)].pos, m);
+        }
+        return;   // an unimplemented demand (or a claimless proof)
+    }
+    match a.decls[impl].d {
+        Fn y => {
+            var t = y.f;
+            if f.by >= 0 && t.by < 0 { t.by = f.by; }
+            if f.has_verified { t.verified = joined(a, t.verified, f.verified); t.has_verified = true; }
+            var own_req = false;
+            for i in 0..t.contracts.n { if a.contracts[hast::at(a, t.contracts, i)].kind == hast::ContractKind.Requires { own_req = true; } }
+            let mark = a.kids.len;
+            for i in 0..f.contracts.n {
+                let c = hast::at(a, f.contracts, i);
+                if own_req && a.contracts[c].kind == hast::ContractKind.Requires { continue; }
+                a.kids.push(c);
+            }
+            t.contracts = joined(a, t.contracts, hast::List { first: mark, n: a.kids.len - mark });
+            a.decls[impl].d = hast::Decl.Fn { f: t };
+            inert(a, d);
+        },
+        _ => {},
+    }
+}
