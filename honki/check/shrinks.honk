@@ -17,6 +17,7 @@ import .capstate;
 import .poolregion;
 import .heldfield;
 import .wholeassign;
+import .liveops;
 
 // A shrink of the array at place recv (§5.1, §5.2): the locals in scope
 // whose references or slices are rooted in it are its candidate holders;
@@ -133,136 +134,6 @@ fn lent_from(g: Prog&, a: hast::Ast&, r: i64, from: i64, depth: i64) -> bool {
     return false;
 }
 
-// Argument x, bound to a parameter of type pt: a reference or view into
-// an array stays live through the statement's later operands (§5.1 rule 1).
-fn live_operand(g: Prog&, a: hast::Ast&, x: i64, pt: i64) {
-    if x < 0 || failed(g) { return; }
-    let u = g.types[pt];
-    if u.k != TK.Ref && u.k != TK.Slice { return; }
-    var px = strip_excl(a, x);
-    match a.nodes[px].e { Unary u => { if u.op == htok::Kind.BitAnd { px = u.expr; } }, _ => {} }
-    // A view computed in place (`a[..]`) is rooted where it views.
-    let view = u.k == TK.Slice && !is_place(g, a, px) && holds_view(g, g.nty[px]);
-    if !view && !is_place(g, a, px) { return; }
-    // (what the storage passed holds, when the callee may read views in it)
-    if u.a >= 0 && holds_view(g, settle(g, u.a)) { push_held_roots(g, if view { root(g, a, px) } else { owner(g, a, px) }, x, 0); }
-    if u.k == TK.Ref && !via_element(g, a, px) { return; }   // the whole array is a borrow
-    let o = if view { root(g, a, px) } else { owner(g, a, px) };
-    if o.name < 0 { return; }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(x);
-    g.liveops.push(0);
-}
-
-// The elements of obj (of type t), indexed or sliced: the statement reads
-// them after the index or bounds (§5.1 rule 1).
-fn live_elements(g: Prog&, a: hast::Ast&, obj: i64, t: i64) {
-    if t < 0 { return; }
-    let k = g.types[settle(g, t)].k;
-    var o = Root { depth: 0, name: -1 };
-    if k == TK.Arr && is_place(g, a, obj) { o = owner(g, a, obj); }
-    else if k == TK.Slice { o = root(g, a, obj); }
-    if o.name < 0 { return; }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(obj);
-    g.liveops.push(1);
-    // (elements that are views: what the storage holding them holds)
-    let el = g.types[settle(g, t)].a;
-    if el >= 0 && holds_view(g, settle(g, el)) { push_held_roots(g, o, obj, 4); }
-}
-
-// Root o's local storage, holding views: what its stores may point into,
-// live with node e (as kind) through the statement's later operands
-// (§5.1 rules 1 and 4).
-fn push_held_roots(g: Prog&, o: Root, e: i64, kind: i64) {
-    if o.name < 0 { return; }
-    for k in 0..g.scopes.len {
-        let s = g.scopes[k];
-        if s.name != o.name || s.depth != o.depth || s.is_ref || s.fnv { continue; }
-        push_live(g, Root { depth: s.rdepth, name: s.rname }, e, kind);
-        if s.rname2 != -2 { push_live(g, Root { depth: s.rdepth2, name: s.rname2 }, e, kind); }
-        var x = s.xr;
-        while x >= 0 { push_live(g, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, e, kind); x = g.xroots[x + 2]; }
-    }
-}
-
-// The sequence for loop e traverses by value: a slice, or a fixed array
-// iterated in place, stays live across the body; a resizable array is
-// re-read on every iteration (§5.1, §6.5).
-fn live_sequence(g: Prog&, a: hast::Ast&, e: i64, iter: i64) {
-    let t = g.nty[iter];
-    if t < 0 { return; }
-    let u = g.types[settle(g, t)];
-    var o = Root { depth: 0, name: -1 };
-    let place = is_place(g, a, iter);
-    if u.k == TK.Slice { o = root(g, a, iter); }
-    else if (u.k == TK.Array || (u.k == TK.Arr && u.b == A_VAR)) && place { o = owner(g, a, iter); }
-    // A temporary traversed in place: what its elements view.
-    else if (u.k == TK.Array || u.k == TK.Arr) && !place { o = root(g, a, iter); }
-    push_live(g, o, e, 3);
-    // A view built from several arguments may view any of them (§9.2).
-    match a.nodes[iter].e {
-        Call c => { for i in 0..c.args.n { let x = hast::at(a, c.args, i); if holds_view(g, g.nty[x]) { push_live(g, root(g, a, x), e, 3); } } },
-        _ => {},
-    }
-    // References and slices on the access path are read again on every
-    // iteration: from the elements of a resizable array, which must last
-    // (§6.5).
-    // (`for x in &s` reads the reference once, §6.5.)
-    if g.seq_once { return; }
-    var p = iter;
-    var going = true;
-    while going {
-        match a.nodes[p].e {
-            Dot d => { p = d.obj; },
-            Index x => {
-                let ot = g.nty[x.obj];
-                if p != iter && ot >= 0 && is_arr(g, settle(g, ot)) && (g.types[settle(g, ot)].b == A_GROW || g.types[settle(g, ot)].b == A_GROWSHRINK) && is_place(g, a, x.obj) { push_live(g, owner(g, a, x.obj), e, 3); }
-                p = x.obj;
-            },
-            _ => { going = false; },
-        }
-    }
-}
-
-fn push_live(g: Prog&, o: Root, e: i64, kind: i64) {
-    if o.name < 0 { return; }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(e);
-    g.liveops.push(kind);
-}
-
-// An assignment's destination l, in an array's elements (an element, or
-// what a reference variable bound to one names): the assignment writes it
-// after its value (§5.1 rule 1).
-fn live_dest(g: Prog&, a: hast::Ast&, l: i64) {
-    let o = dest_elems(g, a, l);
-    if o.name < 0 { return; }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(l);
-    g.liveops.push(2);
-}
-
-// The storage whose elements place p is in, or no root.
-fn dest_elems(g: Prog&, a: hast::Ast&, p: i64) -> Root {
-    match a.nodes[p].e {
-        Ident _ => { let k = scope_of(g, p); if k >= 0 && g.scopes[k].is_ref && g.scopes[k].elem { return owner(g, a, p); } },
-        Dot d => { if !g.nref[p] { return dest_elems(g, a, d.obj); } },
-        Index x => {
-            let t = g.nty[x.obj];
-            if t >= 0 && g.types[settle(g, t)].k == TK.Arr && is_place(g, a, x.obj) { return owner(g, a, x.obj); }
-            if t >= 0 && g.types[settle(g, t)].k == TK.Slice { return root(g, a, x.obj); }
-            return dest_elems(g, a, x.obj);
-        },
-        _ => {},
-    }
-    return Root { depth: 0, name: -1 };
-}
-
 fn strip_excl(a: hast::Ast&, e: i64) -> i64 { match a.nodes[e].e { Excl x => { return x.expr; }, _ => {} } return e; }
 
 // A shrink at e of the storage rooted at o.
@@ -273,7 +144,9 @@ fn note_shrink_at(g: Prog&, e: i64, o: Root, op: i64) {
     var ekind = 0;
     var q = 0;
     while q + 3 < g.liveops.len {
-        if g.liveops[q] == o.depth && g.liveops[q + 1] == o.name && early < 0 { early = g.liveops[q + 2]; ekind = g.liveops[q + 3]; }
+        // (one read out of a holder, whose emptying the judgment checks,
+        // only when no other operand refers into it)
+        if g.liveops[q] == o.depth && g.liveops[q + 1] == o.name && (early < 0 || (ekind >= L_HELD && g.liveops[q + 3] < L_HELD)) { early = g.liveops[q + 2]; ekind = g.liveops[q + 3]; }
         q += 4;
     }
     let first = g.held.len;
@@ -309,7 +182,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             error(g, a.nodes[sh.node].pos, m);
             return;
         }
-        if sh.early >= 0 {
+        if sh.early >= 0 && !(sh.ekind >= L_HELD && holder_emptied(g, a, src, sh, sh.ekind - L_HELD, nlo, nhi)) {
             // §5.1 rule 1: an earlier operand of the statement.
             var m: u8[>..] = [];
             let arr = shrunk_text(a, src, sh);
@@ -373,7 +246,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             // the caller's storage a parameter views, which lives on after
             // the function (§5.1).
             let nu = nested_use(g, a, src, sh, name, from, to, nlo, nhi);
-            if nu || caller_holder(g, a, src, name, a.nodes[sh.node].pos) {
+            if nu || caller_holder(g, a, src, name, a.nodes[sh.node].pos) || param_stored(g, name, sh.arr) {
                 let pi = (sh.first + 2 * c) / 2;
                 still_used(g, a, src, sh, name, if !nu { 2 } else if pi < g.hwhy.len { g.hwhy[pi] } else { 0 });
                 return;
@@ -564,7 +437,7 @@ fn find_holders(g: Prog&, o: Root) {
             let direct = r.name == o.name && r.depth == o.depth;
             // (a reference to a part of the storage that holds a view, as
             // s.r of an S whose v is shrunk: what that part holds, §5.1 rule 4)
-            let holds = if s.is_ref { !direct || s.elem || (s.ty >= 0 && holds_view(g, settle(g, s.ty)) && !owns_resizable(g, settle(g, s.ty)) && self_held(g, o)) } else { holds_view(g, s.ty) };
+            let holds = if s.is_ref { !direct || stored_in(g, s, r) || s.elem || (s.ty >= 0 && holds_view(g, settle(g, s.ty)) && !owns_resizable(g, settle(g, s.ty)) && self_held(g, o)) } else { holds_view(g, s.ty) };
             if !holds { continue; }
             var seen = false;
             var j = hm;
@@ -610,9 +483,11 @@ fn held_why(g: Prog&, s: Scope, direct: bool, r: Root) -> i64 {
 
 fn held_why0(g: Prog&, s: Scope, direct: bool, r: Root) -> i64 {
     let slice = !s.is_ref && is_slice_ty(g, s.ty);
+    // (a parameter's storage holding what was stored there, param_holder)
+    let pst = s.rdepth == 0 && s.rname == s.name && stored_in(g, s, r);
     if s.is_ref || slice {
-        if direct { return 1; }
         let hs = is_slice_ty(g, if s.is_ref { s.ty } else { g.types[settle(g, s.ty)].a });
+        if direct { return if pst && s.is_ref { if hs { 5 } else { 6 } } else { 1 }; }
         return if slice { if hs { 3 } else { 4 } } else { if hs { 5 } else { 6 } };
     }
     // A store record roots the holder in what the callee's source was
@@ -620,8 +495,8 @@ fn held_why0(g: Prog&, s: Scope, direct: bool, r: Root) -> i64 {
     // (an optional reference: itself what may refer into it)
     let st = settle(g, s.ty);
     if st >= 0 && g.types[st].k == TK.Opt { return 1; }
-    if direct && !s.stored { return 2; }
-    if s.stored {
+    if direct && !s.stored && !pst { return 2; }
+    if s.stored || pst {
         // What a callee stored: a reference to a slice, or to what holds
         // views, when the holder keeps one.
         let k = ref_kind(g, s.ty, 0);
