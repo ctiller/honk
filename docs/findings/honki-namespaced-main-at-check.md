@@ -7,7 +7,7 @@ expects. `docs/design/language/11.1-modules-and-globals.md` (Entry point)
 says only where execution begins, and `docs/design/07.1-commands.md` says
 `check`'s files "need not hold a `program`".
 
-Evidence (honki at `99abc648`): `honki check` exits 0 on a root file with no
+Evidence (honki at `908ac82e`): `honki check` exits 0 on a root file with no
 program and on `namespace app; program render() / {} { }`, but exits 1 on
 `namespace app; program main(args: const u8[:][:]) / {} { }`, though all
 three lack an entry point.
