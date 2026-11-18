@@ -1,0 +1,424 @@
+// Return roots (language §7.8, §9.2): a call's result has the roots its
+// callee's returns give, mapped through the call's arguments. Each
+// function's returns are summarized as terms (retterms.honk finds them):
+// static data, what argument i gives (root() as it roots that argument),
+// a view into the grow-shrink array argument i is or names (§5.2), a
+// variable the callee captures (§7.5, read where it is declared), or
+// roots honki does not trace (every argument's, as before summaries).
+// Summaries of one round of checking are read by the next: a call reads
+// its callee's own summary once the callee is checked; before that, the
+// previous round's, nowhere at all for a back edge in the first round,
+// and every argument's for a callee not checked yet. A round whose reads
+// differ from what the callees' summaries came to is not settled, and
+// only the settled round's checks stand (honki.honk load checks the
+// program again with the summaries it found, at most ROUNDS times).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .array;
+import .shrinks;
+import .carried;
+import .capstate;
+import .leafroot;
+import .funval;
+import .call;
+import .tuples;
+import .dispatch;
+
+let RS_STATIC: i64 = 0;
+let RS_PARAM: i64 = 1;
+let RS_ANY: i64 = 3;    // untraced, bounded by the call's arguments
+let RS_WILD: i64 = 5;   // untraced, maybe the caller's own (a captured variable, a function value's result)
+let RS_GSV: i64 = 6;    // a view into the elements of the grow-shrink array argument i is or names (§5.2)
+let RS_CAPT_AT: i64 = 7;     // the storage of the captured variable declared at token x (§7.5)
+let RS_CAPT_HELD: i64 = 8;   // what that captured variable holds or names
+let RS_LOOSE: i64 = 9;   // some terms stand for a callee's every argument: the deepest is sound, but no root is one of several (call_roots)
+let RS_SEEN: i64 = 4;   // (carried only: the function was checked, its summary is the terms beside it, maybe none)
+
+// Prog.rs_st per function: 0 not checked this round, 1 being checked, 2
+// checked. A function's summary terms this round and the previous round's
+// are lists: Prog.rs and Prog.rs_in hold triples (kind, value, next),
+// headed per function by Prog.rs_hd and Prog.rs_ihd (-1: none; a
+// function the previous round checked heads a list, maybe of RS_SEEN
+// alone).
+fn rs_state(g: Prog&, f: i64) -> i64 { return if f >= 0 && f < g.rs_st.len { g.rs_st[f] } else { 0 }; }
+
+fn rs_mark(g: Prog&, f: i64, s: i64) {
+    while g.rs_st.len <= f { g.rs_st.push(0); }
+    g.rs_st[f] = s;
+}
+
+fn head_of(hd: i64[>..]&, f: i64) -> i64 { return if f >= 0 && f < hd.len { hd[f] } else { -1 }; }
+
+fn in_list(xs: i64[>..]&, h: i64, k: i64, x: i64) -> bool {
+    var q = h;
+    while q >= 0 { if xs[q] == k && xs[q + 1] == x { return true; } q = xs[q + 2]; }
+    return false;
+}
+
+// Term (k, x) onto f's list in xs headed by hd.
+fn list_add(xs: i64[>..]&, hd: i64[>..]&, f: i64, k: i64, x: i64) {
+    while hd.len <= f { hd.push(-1); }
+    xs.push(k); xs.push(x); xs.push(hd[f]);
+    hd[f] = xs.len - 3;
+}
+
+// A term pushed onto Prog.rtb, a stack of pairs whose top is Prog.rtb_n
+// (only grown: functions reached from root() may hold Prog under append).
+fn rtb_push(g: Prog&, k: i64, x: i64) {
+    while g.rtb.len < g.rtb_n + 2 { g.rtb.push(0); }
+    g.rtb[g.rtb_n] = k;
+    g.rtb[g.rtb_n + 1] = x;
+    g.rtb_n += 2;
+}
+
+// f is checked: a result inferred (§7.1), or of several values, gives
+// what its returns were not traced for.
+fn rs_done(g: Prog&, f: i64) {
+    let rt = g.fns[f].ret;
+    if rt >= 0 && holds_view(g, rt) && (g.fns[f].infer != 0 || is_tuple(g, rt)) { rs_add(g, f, RS_WILD, 0); }
+    rs_mark(g, f, 2);
+}
+
+// Function f's summary gains term (k, x); one changed once read as
+// final unsettles the round.
+fn rs_add(g: Prog&, f: i64, k: i64, x: i64) {
+    if f < 0 || in_list(g.rs, head_of(g.rs_hd, f), k, x) { return; }
+    list_add(g.rs, g.rs_hd, f, k, x);
+    if rs_state(g, f) == 2 && !in_list(g.rs_in, head_of(g.rs_ihd, f), k, x) { g.rs_dirty = true; }
+}
+
+// The summary call e of f reads: 0 this round's (f checked), 1 the
+// previous round's, 2 nowhere (a back edge before any round gave one), 3
+// every argument's (f not checked yet, no round gave one). Reads other
+// than this round's own are recorded (Prog.rs_reads: function, source).
+fn rs_source(g: Prog&, f: i64) -> i64 {
+    let st = rs_state(g, f);
+    if st == 2 { return 0; }
+    let src = if head_of(g.rs_ihd, f) >= 0 { 1 } else if st == 1 && g.rs_mode == 0 { 2 } else { 3 };
+    // (every argument's is noted by its reader, once it is known to matter)
+    if src == 3 { return src; }
+    rs_note(g, f, src);
+    if src == 2 { g.rs_nowhere = true; }
+    return src;
+}
+
+// (Prog.rs_rd per function: the sources read, a bit each)
+fn rs_note(g: Prog&, f: i64, src: i64) {
+    while g.rs_rd.len <= f { g.rs_rd.push(0); }
+    let b = 1 << src;
+    if g.rs_rd[f] & b != 0 { return; }
+    g.rs_rd[f] = g.rs_rd[f] | b;
+    g.rs_reads.push(f); g.rs_reads.push(src);
+}
+
+// A read of f's summary as every argument's whose result held a root
+// other than static data: one f's own summary may change.
+fn rs_note_all(g: Prog&, f: i64) { rs_note(g, f, 3); }
+
+// Whether every summary a round read is what its function's summary came
+// to (sets of terms; every argument's matches none a checked function
+// gives), once the round is over.
+fn rs_settled(g: Prog&) -> bool {
+    if g.rs_dirty { return false; }
+    var i = 0;
+    while i + 1 < g.rs_reads.len {
+        let f = g.rs_reads[i];
+        let src = g.rs_reads[i + 1];
+        i += 2;
+        if rs_state(g, f) == 0 { continue; }
+        // (every argument's covers what a summary of parameters and static
+        // data gives, so only what it cannot cover unsettles the round)
+        if src == 3 { if beyond_args(g, f) { return false; } continue; }
+        // (nowhere is the empty summary; a summary read is joined with
+        // what this round found, as the next round's is)
+        let h = head_of(g.rs_hd, f);
+        if src == 2 { if h >= 0 { return false; } continue; }
+        var q = h;
+        while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { return false; } q = g.rs[q + 2]; }
+    }
+    return true;
+}
+
+// Whether f's summary has a term every argument's does not cover: one
+// untraced beyond the arguments, a grow-shrink view, a captured variable.
+fn beyond_args(g: Prog&, f: i64) -> bool {
+    var q = head_of(g.rs_hd, f);
+    while q >= 0 { let k = g.rs[q]; if k == RS_WILD || k == RS_GSV || k == RS_CAPT_AT || k == RS_CAPT_HELD { return true; } q = g.rs[q + 2]; }
+    return false;
+}
+
+// The summaries the next round reads, onto out after its head of three:
+// each function's this round joined with what earlier rounds gave (terms
+// only grow), and RS_SEEN for each this round checked.
+fn rs_carry(g: Prog&, out: i64[>..]&) {
+    let nf = if g.rs_ihd.len > g.rs_st.len { g.rs_ihd.len } else { g.rs_st.len };
+    for f in 0..nf {
+        var q = head_of(g.rs_ihd, f);
+        while q >= 0 { out.push(f); out.push(g.rs_in[q]); out.push(g.rs_in[q + 1]); q = g.rs_in[q + 2]; }
+        q = head_of(g.rs_hd, f);
+        while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { out.push(f); out.push(g.rs[q]); out.push(g.rs[q + 1]); } q = g.rs[q + 2]; }
+        if rs_state(g, f) > 0 && !in_list(g.rs_in, head_of(g.rs_ihd, f), RS_SEEN, 0) { out.push(f); out.push(RS_SEEN); out.push(0); }
+    }
+}
+
+// The terms of f's summary that call e reads, onto Prog.rtb: -1 when it
+// reads every argument's.
+fn rs_terms_for(g: Prog&, f: i64) -> i64 {
+    let src = rs_source(g, f);
+    if src == 3 { return -1; }
+    if src == 2 { return 0; }
+    var n = 0;
+    let ih = head_of(g.rs_ihd, f);
+    // (a checked function's: what this round found, joined with the
+    // previous round's, as the next round reads it)
+    if src == 0 {
+        var q = head_of(g.rs_hd, f);
+        while q >= 0 { if !in_list(g.rs_in, ih, g.rs[q], g.rs[q + 1]) { rtb_push(g, g.rs[q], g.rs[q + 1]); n++; } q = g.rs[q + 2]; }
+    }
+    var q = ih;
+    while q >= 0 { if g.rs_in[q] != RS_SEEN { rtb_push(g, g.rs_in[q], g.rs_in[q + 1]); n++; } q = g.rs_in[q + 2]; }
+    return n;
+}
+
+// The function call e calls, whose summary maps its result: a function
+// called by name (or method syntax), with a body; -1 for other calls.
+fn summarized_callee(g: Prog&, e: i64) -> i64 {
+    if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len { return -1; }
+    let f = g.naux[e];
+    // (a call dispatching on a variant runs one of several case functions)
+    if g.fns[f].ext >= 0 || g.fns[f].generic || g.fns[f].blk >= 0 || disp_of(g, e) >= 0 { return -1; }
+    return f;
+}
+
+// The argument call e gives f's parameter i: the receiver of a method
+// call first; -1 if none is written (a default).
+fn call_arg(g: Prog&, a: hast::Ast&, e: i64, i: i64) -> i64 {
+    match a.nodes[e].e {
+        Call c => {
+            if g.nres[e] == R_METHOD {
+                if i == 0 { match a.nodes[c.callee].e { Dot d => { return d.obj; }, _ => { return -1; } } }
+                return if i - 1 < c.args.n { hast::at(a, c.args, i - 1) } else { -1 };
+            }
+            return if i < c.args.n { hast::at(a, c.args, i) } else { -1 };
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The root of call e's result (of type t, a reference result's pointee
+// type), from what its callee's returns give (§9.2, §7.8).
+fn call_root(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> Root {
+    let r, o = call_roots(g, a, e, t);
+    return r;
+}
+
+// The roots of call e's result (of type t): the deepest, and of the
+// others the outermost (name -2 if none): a result its callee's returns
+// give from several arguments may be any of theirs (§9.2 Merged values).
+fn call_roots(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> Root, Root {
+    let f = summarized_callee(g, e);
+    let m = g.rtb_n;
+    let n = if f >= 0 { rs_terms_for(g, f) } else { -1 };
+    let meth = g.nres[e] == R_METHOD;
+    var nargs = 0;
+    match a.nodes[e].e { Call c => { nargs = c.args.n; }, _ => {} }
+    var all = n < 0;
+    var stat = false;
+    var loose = false;
+    var r0 = static_root();
+    var lo0 = Root { depth: -1, name: -2 };
+    var many0 = false;
+    for j in 0..(if n > 0 { n } else { 0 }) {
+        let k = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        if k == RS_STATIC { stat = true; }
+        if k == RS_LOOSE { loose = true; }
+        // (a variable the callee captures: where this function declares it)
+        if k == RS_CAPT_AT || k == RS_CAPT_HELD {
+            let ck = capt_scope(g, x);
+            if ck < 0 { all = true; }
+            else {
+                let cr = if k == RS_CAPT_AT { Root { depth: g.scopes[ck].depth, name: g.scopes[ck].name } } else { held_deepest(g, ck) };
+                if cr.depth >= 0 { if r0.depth >= 0 && (cr.name != r0.name || cr.depth != r0.depth) { many0 = true; } if lo0.name == -2 || cr.depth < lo0.depth { lo0 = cr; } r0 = deeper(r0, cr); }
+            }
+        }
+        // (a parameter given no argument: its default's)
+        if k == RS_ANY || k == RS_WILD || (k == RS_PARAM && x >= nargs + (if meth { 1 } else { 0 })) { all = true; }
+    }
+    // Each argument's root as given, in their order (a method call's
+    // receiver: not rooted here, as before summaries).
+    var r = r0;
+    var many = many0;
+    // (each root found, onto Prog.rtb above the terms)
+    let b = g.rtb_n;
+    if lo0.name != -2 { rtb_push(g, lo0.depth, lo0.name); }
+    if r0.depth >= 0 && (r0.name != lo0.name || r0.depth != lo0.depth) { rtb_push(g, r0.depth, r0.name); }
+    match a.nodes[e].e {
+        Call c => {
+            for i in 0..c.args.n {
+                let p = if meth { i + 1 } else { i };
+                var want = all;
+                for j in 0..(if n > 0 { n } else { 0 }) { if g.rtb[m + 2 * j] == RS_PARAM && g.rtb[m + 2 * j + 1] == p { want = true; } }
+                if !want { continue; }
+                let ri = arg_root(g, a, e, i, hast::at(a, c.args, i), t);
+                if ri.depth < 0 { continue; }
+                if r.depth >= 0 && (ri.name != r.name || ri.depth != r.depth) { many = true; }
+                rtb_push(g, ri.depth, ri.name);
+                r = deeper(r, ri);
+            }
+        },
+        _ => {},
+    }
+    // (of the roots other than the deepest, the outermost)
+    var lo = Root { depth: -1, name: -2 };
+    var q = b;
+    while q + 1 < g.rtb_n {
+        let d = g.rtb[q];
+        let nm = g.rtb[q + 1];
+        if (nm != r.name || d != r.depth) && (lo.name == -2 || d < lo.depth) { lo = Root { depth: d, name: nm }; }
+        q += 2;
+    }
+    g.rtb_n = m;
+    // (every argument's matters unless it is static data, which the
+    // summary's would be too, but for a nested callee's, whose summary
+    // may name what it captures)
+    if n < 0 && f >= 0 && (r.depth >= 0 || g.fns[f].outer >= 0) { rs_note_all(g, f); }
+    // (only a summary says the result is one of several; every argument's
+    // is the deepest alone, as before)
+    if all || loose || !many || lo.name == -2 { return r, Root { depth: -1, name: -2 }; }
+    return r, lo;
+}
+
+// The root argument x (call e's i-th written) gives a result of type t:
+// storage lent to a reference parameter is rooted there, an element read
+// out of a view where its elements are, a view where it is rooted, and an
+// array given for a view where it lies (or a temporary).
+fn arg_root(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64, t: i64) -> Root {
+    let xt = g.nty[x];
+    if lent_place(g, a, e, i, x) { return owner(g, a, strip_excl(a, x)); }
+    if xt >= 0 && g.types[settle(g, xt)].k == TK.Slice && settle(g, g.types[settle(g, xt)].a) == settle(g, t) && holds_view(g, t) { return elems_root(g, a, x); }
+    if holds_view(g, xt) { return root(g, a, x); }
+    // (A fixed-size value goes by copy, which no result views.)
+    if is_place(g, a, x) && holds_view(g, t) && xt >= 0 && non_fixed(g, settle(g, xt)) { return owner(g, a, x); }
+    if holds_view(g, t) && xt >= 0 && (g.types[xt].k == TK.Array || g.types[xt].k == TK.Arr) { return if is_place(g, a, x) { owner(g, a, x) } else { Root { depth: g.depth, name: -1 } }; }
+    return static_root();
+}
+
+let CK_OK: i64 = 0;
+let CK_FAILED: i64 = 1;
+let CK_AGAIN: i64 = 2;
+let CK_UNSETTLED: i64 = 3;
+let ROUNDS: i64 = 8;
+
+// One round of checking the program (check_program) reading what carry
+// holds of earlier rounds: records of their own length, then the round,
+// its mode, then summary terms; the last one is the latest (none for the
+// first round). Only a settled round's checks stand (language §7.8):
+// CK_AGAIN, with a record for the next round appended, where this one
+// read a summary its function did not come to, or failed where a back
+// edge was read as rooted nowhere (the next reads it as every argument's);
+// CK_UNSETTLED past ROUNDS rounds.
+fn check_settled(g: Prog&, a: hast::Ast&, src: const u8[:], carry: i64[>..]&) -> i64 {
+    var last = -1;
+    var i = 0;
+    while i < carry.len && carry[i] > 0 { last = i; i += carry[i]; }
+    let round = if last >= 0 { carry[last + 1] } else { 0 };
+    if last >= 0 {
+        g.rs_mode = carry[last + 2];
+        var q = last + 3;
+        while q + 2 < last + carry[last] { list_add(g.rs_in, g.rs_ihd, carry[q], carry[q + 1], carry[q + 2]); q += 3; }
+    }
+    let ok = check_program(g, a, src);
+    let settled = g.rs_mode == 1 || rs_settled(g);
+    if settled && (ok || !g.rs_nowhere || g.rs_mode != 0) { return if ok { CK_OK } else { CK_FAILED }; }
+    if !settled && round + 1 >= ROUNDS { return CK_UNSETTLED; }
+    var next: i64[>..] = [0, round + 1, if settled { 1 } else { 0 }];
+    rs_carry(g, next);
+    next[0] = next.len;
+    carry.append(next[..]);
+    return CK_AGAIN;
+}
+
+// Call e's result stored as a value of type dt: the grow-shrink array (a
+// scope) it may point into, as its callee's returns give it (§5.2), and
+// whether it may be another value too; -1 if none.
+fn call_gs(g: Prog&, a: hast::Ast&, e: i64, dt: i64) -> i64, bool {
+    let f = summarized_callee(g, e);
+    if f < 0 { return -1, false; }
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, f);
+    var k = -1;
+    var other = false;
+    for j in 0..(if n > 0 { n } else { 0 }) {
+        let kind = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        var kj = -1;
+        let y = if kind == RS_PARAM || kind == RS_GSV { call_arg(g, a, e, x) } else { -1 };
+        if y >= 0 && kind == RS_GSV { let ka = gs_array(g, a, y); kj = if ka >= 0 { ka } else { gs_view(g, a, y, g.nty[y]) }; }
+        // (an argument given for a reference or view parameter is what it
+        // returns; a value's copy holds only references stored in it,
+        // which never point into a grow-shrink array's elements, §5.2)
+        let pk = if x < g.fns[f].n { g.types[settle(g, g.pinfo[g.fns[f].first + x].ty)].k } else { TK.Struct };
+        if y >= 0 && kind == RS_PARAM && (pk == TK.Ref || pk == TK.Opt || pk == TK.Slice) { kj = gs_view(g, a, y, dt); if kj >= 0 && gs_maybe(g, a, y) { other = true; } }
+        // (a view of no grow-shrink array's elements: its other terms say what it is)
+        if (kind == RS_GSV && kj < 0) || kind == RS_LOOSE { continue; }
+        if kj < 0 { other = true; } else if k < 0 { k = kj; } else if k != kj { other = true; }
+    }
+    g.rtb_n = m;
+    return k, other;
+}
+
+// Whether argument y, viewing a grow-shrink array, may be another value
+// instead: one of several roots a variable holds, or a call's that may be.
+fn gs_maybe(g: Prog&, a: hast::Ast&, y: i64) -> bool {
+    match a.nodes[y].e {
+        Ident _ => { let v = scope_of(g, y); return v >= 0 && (g.scopes[v].rname2 != -2 || g.scopes[v].gsm); },
+        Call _ => { let k, mb = call_gs(g, a, y, g.nty[y]); return mb; },
+        _ => {},
+    }
+    return false;
+}
+
+// The scope of the variable declared at token x, a variable of the
+// function being checked's own (not one it captures), or -1.
+fn capt_scope(g: Prog&, x: i64) -> i64 {
+    var k = g.scopes.len - 1;
+    while k >= g.sfloor { if g.scopes[k].name == x && !g.scopes[k].fnv { return k; } k--; }
+    return -1;
+}
+
+// The deepest of the roots variable k holds (or, a reference, names), as
+// root() reads it.
+fn held_deepest(g: Prog&, k: i64) -> Root {
+    var r = scope_root(g.scopes[k]);
+    var x = if g.scopes[k].is_ref { -1 } else { g.scopes[k].xr };
+    while x >= 0 { r = deeper(r, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+    return r;
+}
+
+// Of what call e's callee's returns give, the deepest of the variables it
+// captures that this function declares (static data if none).
+fn capt_root(g: Prog&, a: hast::Ast&, e: i64) -> Root {
+    let f = summarized_callee(g, e);
+    if f < 0 || g.fns[f].outer < 0 { return static_root(); }
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, f);
+    if n < 0 { rs_note_all(g, f); }
+    var r = static_root();
+    for j in 0..(if n > 0 { n } else { 0 }) {
+        let k = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        if k != RS_CAPT_AT && k != RS_CAPT_HELD { continue; }
+        let ck = capt_scope(g, x);
+        if ck >= 0 { r = deeper(r, if k == RS_CAPT_AT { Root { depth: g.scopes[ck].depth, name: g.scopes[ck].name } } else { held_deepest(g, ck) }); }
+    }
+    g.rtb_n = m;
+    return r;
+}

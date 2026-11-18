@@ -1,0 +1,370 @@
+// What a function's returns give (language §9.2 Return, Merged values;
+// §7.8): the terms of retroots.honk's summary, found where each return is
+// checked, as root() and owner() root its value, leaf by leaf. A root
+// they join (a local's binding, a match arm's or block break's value) is
+// one root standing for maybe several: one of the caller's storage there
+// is not known to be a given parameter's, and is every argument's.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .array;
+import .shrinks;
+import .carried;
+import .funval;
+import .retroots;
+
+// A return of value e in the function being checked: its terms join the
+// summary of the function it returns from (a block's: not traced).
+fn note_return(g: Prog&, a: hast::Ast&, e: i64) {
+    let c = g.cur;
+    if c < 0 || failed(g) || g.ctl_m >= 0 || e < 0 { return; }
+    if g.fns[c].blk >= 0 { rs_add(g, lexical_fn(g, c), RS_WILD, 0); return; }
+    let m = g.rtb_n;
+    ret_terms(g, a, e);
+    // (a view into a grow-shrink array a parameter names, §5.2)
+    let gk = gs_view(g, a, e, g.ret);
+    if gk >= 0 { let p = param_index(g, Root { depth: 0, name: g.scopes[gk].name }); if p >= 0 && g.scopes[gk].depth == 1 { push_term(g, RS_GSV, p); } }
+    var i = m;
+    while i + 1 < g.rtb_n { rs_add(g, c, g.rtb[i], g.rtb[i + 1]); i += 2; }
+    g.rtb_n = m;
+}
+
+fn push_term(g: Prog&, k: i64, x: i64) { rtb_push(g, k, x); }
+
+// The root r stands for (joined when it may stand for several roots; the
+// contents of the storage it names when elems).
+fn root_term(g: Prog&, r: Root, joined: bool, elems: bool) {
+    if r.depth < 0 { push_term(g, RS_STATIC, 0); return; }
+    if r.depth == 0 {
+        // (one joined, or no parameter's, may be what this function
+        // captures: untraced)
+        let p = if joined || r.name < 0 { -1 } else { param_index(g, r) };
+        if p >= 0 { push_term(g, RS_PARAM, p); } else { push_term(g, RS_WILD, 0); }
+        return;
+    }
+    // (a function's own storage: its return is an error; its contents:
+    // what that holder holds)
+    if !elems || r.name < 0 { return; }
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if s.name == r.name && s.depth == r.depth && !s.is_ref { held_terms(g, k); return; }
+    }
+    push_term(g, RS_WILD, 0);
+}
+
+// What local k holds (or, a reference, names): what its binding gave it
+// while its roots are still the ones that binding left (Prog.vt), else
+// its roots, joined.
+fn held_terms(g: Prog&, k: i64) {
+    let s = g.scopes[k];
+    let q = if s.name >= 0 && s.name < g.vt_tok.len { g.vt_tok[s.name] } else { -1 };
+    if q >= 0 && g.vt[q + 1] == g.cur && g.vt[q + 2] == s.rdepth && g.vt[q + 3] == s.rname && g.vt[q + 4] == s.rdepth2 && g.vt[q + 5] == s.rname2 && (s.is_ref || g.vt[q + 6] == s.xr) {
+        for j in 0..g.vt[q + 8] { push_term(g, g.vtl[g.vt[q + 7] + 2 * j], g.vtl[g.vt[q + 7] + 2 * j + 1]); }
+        return;
+    }
+    // (a parameter's own binding is its argument's; any other is joined)
+    let own = s.rdepth == 0 && s.rname == s.name && s.rname2 == -2 && s.xr < 0;
+    root_term(g, Root { depth: s.rdepth, name: s.rname }, !own, false);
+    if s.rname2 != -2 { root_term(g, Root { depth: s.rdepth2, name: s.rname2 }, true, false); }
+    if s.is_ref { return; }
+    var x = s.xr;
+    while x >= 0 { root_term(g, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, true, false); x = g.xroots[x + 2]; }
+}
+
+// A returned value e, as ret_root roots it.
+fn ret_terms(g: Prog&, a: hast::Ast&, e: i64) {
+    if g.nty[e] == g.t_never { return; }
+    if g.types[g.ret].k == TK.Ref { ref_terms(g, a, e, 0); return; }
+    if recorded_terms(g, a, e) { return; }
+    if g.types[g.ret].k == TK.Slice { branch_terms(g, a, e, g.ret, 0); return; }
+    val_terms(g, a, e, 0);
+}
+
+// A match arm's or loop's value recorded while its scopes lived.
+fn recorded_terms(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    var key = e;
+    match a.nodes[e].e { Loop _ => { key = -10 - a.nodes[e].pos; }, _ => {} }
+    var rec = false;
+    var i = 0;
+    while i + 2 < g.armroot.len { if g.armroot[i] == key { rec = true; root_term(g, Root { depth: g.armroot[i + 1], name: g.armroot[i + 2] }, true, false); } i += 3; }
+    return rec;
+}
+
+fn ref_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
+    if e < 0 || g.nty[e] == g.t_never { return; }
+    if d > 32 { push_term(g, RS_WILD, 0); return; }
+    if recorded_terms(g, a, e) { return; }
+    match a.nodes[e].e {
+        If x => { if x.else_b >= 0 { ref_terms(g, a, x.then_b, d + 1); ref_terms(g, a, x.else_b, d + 1); return; } },
+        Match m => { for i in 0..m.arms.n { ref_terms(g, a, a.arms[hast::at(a, m.arms, i)].body, d + 1); } return; },
+        Block b => { if b.tail >= 0 { ref_terms(g, a, b.tail, d + 1); } return; },
+        _ => {},
+    }
+    if g.nty[e] >= 0 && g.types[g.nty[e]].k != TK.Ref && is_place(g, a, e) { own_terms(g, a, e, d + 1); return; }
+    val_terms(g, a, e, d + 1);
+}
+
+// A branch's value as a view of type t (branch_root): an array is viewed
+// where it lies.
+fn branch_terms(g: Prog&, a: hast::Ast&, b: i64, t: i64, d: i64) {
+    if b < 0 { return; }
+    let bt = g.nty[b];
+    if t >= 0 && g.types[t].k == TK.Slice && bt >= 0 && (g.types[bt].k == TK.Array || g.types[bt].k == TK.Arr) {
+        match a.nodes[b].e {
+            Block x => { kw_terms(g, b); if x.tail >= 0 { branch_terms(g, a, x.tail, t, d + 1); } return; },
+            _ => {},
+        }
+        own_terms(g, a, b, d + 1);
+        return;
+    }
+    val_terms(g, a, b, d + 1);
+}
+
+// The breaks of `block` e, if it is one (kw_roots).
+fn kw_terms(g: Prog&, e: i64) {
+    var i = 0;
+    while i + 2 < g.kbrk.len { if g.kbrk[i] == e { root_term(g, Root { depth: g.kbrk[i + 1], name: g.kbrk[i + 2] }, true, false); } i += 3; }
+}
+
+// The storage place e lies in, as owner() finds it.
+fn own_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
+    if d > 32 { push_term(g, RS_WILD, 0); return; }
+    match a.nodes[e].e {
+        Ident _ => {
+            if g.nres[e] == R_GLOBAL { push_term(g, RS_STATIC, 0); return; }
+            let k = scope_of(g, e);
+            if k < 0 { if g.nres[e] == R_UPVAL { capt_term(g, e, true); } else { push_term(g, RS_WILD, 0); } return; }
+            if g.scopes[k].is_ref { held_terms(g, k); }
+            return;
+        },
+        Dot x => {
+            let ot = g.nty[x.obj];
+            if g.nref[e] || (ot >= 0 && g.types[ot].k == TK.Ref) { val_terms(g, a, x.obj, d + 1); return; }
+            own_terms(g, a, x.obj, d + 1);
+            return;
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Slice { val_terms(g, a, x.obj, d + 1); return; }
+            own_terms(g, a, x.obj, d + 1);
+            return;
+        },
+        ProofBy p => { own_terms(g, a, p.expr, d + 1); return; },
+        Excl x => { own_terms(g, a, x.expr, d + 1); return; },
+        Call _ => {
+            // (a reference result names what its callee's returns give; any
+            // other value is a temporary)
+            if g.nres[e] != R_PERFORM && g.nref[e] { val_terms(g, a, e, d + 1); return; }
+            if g.nres[e] == R_PERFORM { push_term(g, RS_WILD, 0); }
+            return;
+        },
+        _ => {},
+    }
+}
+
+// What value e holds or views, as root() roots it.
+fn val_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
+    if d > 32 { push_term(g, RS_WILD, 0); return; }
+    let t = g.nty[e];
+    match a.nodes[e].e {
+        StrLit _ => { push_term(g, RS_STATIC, 0); return; },
+        Ident _ => {
+            let k = scope_of(g, e);
+            if k >= 0 { held_terms(g, k); return; }
+            // (a captured variable: not traced; anything else names static data)
+            if g.nres[e] == R_UPVAL { capt_term(g, e, false); } else { push_term(g, RS_STATIC, 0); }
+            return;
+        },
+        Unary u => { if u.op == htok::Kind.BitAnd { own_terms(g, a, u.expr, d + 1); } else { push_term(g, RS_STATIC, 0); } return; },
+        Slice x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && (g.types[ot].k == TK.Slice || ot == g.t_str) { val_terms(g, a, x.obj, d + 1); } else { own_terms(g, a, x.obj, d + 1); }
+            return;
+        },
+        Index x => { elem_terms(g, a, x.obj, d + 1); return; },
+        Dot x => { val_terms(g, a, x.obj, d + 1); return; },
+        ArrayLit x => {
+            if t >= 0 && g.types[t].k == TK.Array && g.types[t].b == 0 { return; }
+            // (viewed as a slice: a temporary, which no return gives)
+            if t >= 0 && g.types[t].k == TK.Slice && (x.elems.n > 0 || x.fill >= 0) { return; }
+            let et = if t >= 0 && (g.types[t].k == TK.Array || g.types[t].k == TK.Arr || g.types[t].k == TK.Slice) { g.types[t].a } else { -1 };
+            let refel = et >= 0 && (g.types[et].k == TK.Ref || g.types[et].k == TK.Opt);
+            for i in 0..x.elems.n {
+                let y = hast::at(a, x.elems, i);
+                let yt = g.nty[y];
+                if g.nborrow[y] || (refel && is_place(g, a, y) && yt >= 0 && g.types[yt].k != TK.Ref && !g.nref[y]) { own_terms(g, a, y, d + 1); } else { val_terms(g, a, y, d + 1); }
+            }
+            if x.fill >= 0 { val_terms(g, a, x.fill, d + 1); }
+            return;
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                if fi.val < 0 { continue; }
+                let ft = g.nty[fi.val];
+                if g.nborrow[fi.val] || (is_place(g, a, fi.val) && !holds_view(g, ft) && ref_field(g, t, i, fi.val)) { own_terms(g, a, fi.val, d + 1); } else { val_terms(g, a, fi.val, d + 1); }
+            }
+            return;
+        },
+        Call c => {
+            if g.nres[e] == R_PERFORM { push_term(g, RS_WILD, 0); return; }
+            if g.nres[e] == R_BUILTIN && g.naux[e] == B_BYTES_OF { match a.nodes[c.callee].e { Dot x => { own_terms(g, a, x.obj, d + 1); return; }, _ => {} } }
+            if g.nres[e] == R_AMETHOD {
+                let pop = g.naux[e] == M_POP;
+                var obj = -1;
+                match a.nodes[c.callee].e { Dot x => { obj = x.obj; }, _ => { if c.args.n > 0 { obj = hast::at(a, c.args, 0); } } }
+                if obj >= 0 { if pop { val_terms(g, a, obj, d + 1); } else { own_terms(g, a, obj, d + 1); } return; }
+            }
+            call_terms(g, a, e, d + 1);
+            return;
+        },
+        If x => { branch_terms(g, a, x.then_b, t, d + 1); branch_terms(g, a, x.else_b, t, d + 1); return; },
+        Block b => { kw_terms(g, e); if b.tail >= 0 { branch_terms(g, a, b.tail, t, d + 1); } else { push_term(g, RS_STATIC, 0); } return; },
+        ProofBy p => { val_terms(g, a, p.expr, d + 1); return; },
+        Excl x => { val_terms(g, a, x.expr, d + 1); return; },
+        As x => { val_terms(g, a, x.expr, d + 1); return; },
+        Match _ => { push_term(g, RS_WILD, 0); return; },
+        _ => {},
+    }
+    push_term(g, RS_STATIC, 0);
+}
+
+// What the elements of obj (an array or slice) hold, as elems_root reads
+// them: a view's elements are rooted where it is, a local holder's view's
+// where that holder's contents are.
+fn elem_terms(g: Prog&, a: hast::Ast&, obj: i64, d: i64) {
+    let t = g.nty[obj];
+    if t < 0 || g.types[settle(g, t)].k != TK.Slice { val_terms(g, a, obj, d); return; }
+    match a.nodes[obj].e {
+        Ident _ => {
+            let k = scope_of(g, obj);
+            if k >= 0 {
+                let s = g.scopes[k];
+                let own = s.rdepth == 0 && s.rname == s.name && s.rname2 == -2 && s.xr < 0;
+                root_term(g, Root { depth: s.rdepth, name: s.rname }, !own, true);
+                if s.rname2 != -2 { root_term(g, Root { depth: s.rdepth2, name: s.rname2 }, true, true); }
+                var x = if s.is_ref { -1 } else { s.xr };
+                while x >= 0 { root_term(g, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, true, true); x = g.xroots[x + 2]; }
+                return;
+            }
+        },
+        _ => {},
+    }
+    let r = root(g, a, obj);
+    if r.depth >= 1 { push_term(g, RS_WILD, 0); return; }
+    val_terms(g, a, obj, d);
+}
+
+// Call e's result: what its callee's summary gives, each parameter's term
+// read as its argument's; every argument's where none is known.
+fn call_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
+    // (a function value's or an operation's result: untraced)
+    if g.nres[e] == R_FCALL || g.nres[e] == R_PERFORM { push_term(g, RS_WILD, 0); return; }
+    let f = summarized_callee(g, e);
+    let m = g.rtb_n;
+    let n = if f >= 0 { rs_terms_for(g, f) } else { -1 };
+    // (the callee's terms sit at m; this call's go after them)
+    let top = m + 2 * (if n > 0 { n } else { 0 });
+    var all = n < 0;
+    for j in 0..(if n > 0 { n } else { 0 }) {
+        let k = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        if k == RS_ANY { all = true; }
+        else if k == RS_WILD || k == RS_LOOSE { push_term(g, k, 0); }
+        else if k == RS_CAPT_AT || k == RS_CAPT_HELD { capt_here(g, k, x); }
+        else if k == RS_STATIC { push_term(g, RS_STATIC, 0); }
+        else { let y = call_arg(g, a, e, x); if y < 0 { all = true; } else { arg_terms(g, a, e, x, y, d); } }
+    }
+    if all {
+        // (each argument's, a method call's receiver too: maybe more than
+        // its summary will give)
+        if n < 0 { push_term(g, RS_LOOSE, 0); }
+        match a.nodes[e].e {
+            Call c => {
+                if g.nres[e] == R_METHOD { let y = call_arg(g, a, e, 0); if y >= 0 { arg_terms(g, a, e, 0, y, d); } }
+                for i in 0..c.args.n { arg_terms(g, a, e, i, hast::at(a, c.args, i), d); }
+            },
+            _ => {},
+        }
+    }
+    var j = 0;
+    while top + j < g.rtb_n { g.rtb[m + j] = g.rtb[top + j]; j++; }
+    g.rtb_n = m + j;
+    // (what the summary will give may be untraced where every argument's
+    // was static data: noted whatever it gave)
+    if n < 0 && f >= 0 { rs_note_all(g, f); }
+}
+
+// The terms argument x gives (arg_root).
+fn arg_terms(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64, d: i64) {
+    let t0 = g.nty[e];
+    let t = ref_result_ty(g, a, e, t0);
+    let xt = g.nty[x];
+    if lent_place(g, a, e, i, x) { own_terms(g, a, strip_excl(a, x), d + 1); return; }
+    if xt >= 0 && g.types[settle(g, xt)].k == TK.Slice && settle(g, g.types[settle(g, xt)].a) == settle(g, t) && holds_view(g, t) { elem_terms(g, a, x, d + 1); return; }
+    if holds_view(g, xt) { val_terms(g, a, x, d + 1); return; }
+    if is_place(g, a, x) && holds_view(g, t) && xt >= 0 && non_fixed(g, settle(g, xt)) { own_terms(g, a, x, d + 1); return; }
+    if holds_view(g, t) && xt >= 0 && (g.types[xt].k == TK.Array || g.types[xt].k == TK.Arr) && is_place(g, a, x) { own_terms(g, a, x, d + 1); }
+}
+
+let VT: i64 = 9;
+
+// Local k (the newest scope) declared with initializer init, a reference
+// when is_ref, of type t: the terms its binding gives it, as stmt.honk
+// roots it (a reference names the place, or what a reference value
+// names; a view a conditional chooses has each branch's; an array bound
+// to a slice is viewed where it lies), recorded with the roots that
+// binding left: Prog.vt entries (name, function, rdepth, rname, rdepth2,
+// rname2, xr, first, count) of pairs in Prog.vtl, the newest for each
+// name at Prog.vt_tok.
+fn note_decl_terms(g: Prog&, a: hast::Ast&, k: i64, init: i64, is_ref: bool, t: i64) {
+    if g.cur < 0 || failed(g) || init < 0 || (!is_ref && !holds_view(g, t)) { return; }
+    let m = g.rtb_n;
+    if is_ref { ref_terms(g, a, init, 0); }
+    else {
+        var done = false;
+        match a.nodes[init].e { If x => { if x.else_b >= 0 { branch_terms(g, a, x.then_b, t, 0); branch_terms(g, a, x.else_b, t, 0); done = true; } }, _ => {} }
+        let it = g.nty[init];
+        if !done && g.types[t].k == TK.Slice && is_place(g, a, init) && it >= 0 && (g.types[settle(g, it)].k == TK.Arr || g.types[settle(g, it)].k == TK.Array) { own_terms(g, a, init, 0); done = true; }
+        if !done { val_terms(g, a, init, 0); }
+    }
+    let s = g.scopes[k];
+    if s.name >= 0 { while g.vt_tok.len <= s.name { g.vt_tok.push(-1); } g.vt_tok[s.name] = g.vt.len; }
+    g.vt.push(s.name); g.vt.push(g.cur); g.vt.push(s.rdepth); g.vt.push(s.rname); g.vt.push(s.rdepth2); g.vt.push(s.rname2); g.vt.push(s.xr);
+    g.vt.push(g.vtl.len); g.vt.push((g.rtb_n - m) / 2);
+    var i = m;
+    while i + 1 < g.rtb_n { g.vtl.push(g.rtb[i]); g.vtl.push(g.rtb[i + 1]); i += 2; }
+    g.rtb_n = m;
+}
+
+// Captured variable e (an upvalue, §7.5): its own storage (own) or what it
+// holds or names, as a term naming its declaration, which the function
+// that declares it reads as that variable's (call_terms, call_roots).
+fn capt_term(g: Prog&, e: i64, own: bool) {
+    let u = upvalue_scope(g, e);
+    if u < 0 || g.snaps[u].name < 0 { push_term(g, RS_WILD, 0); return; }
+    let sn = g.snaps[u];
+    push_term(g, if own && !sn.is_ref { RS_CAPT_AT } else { RS_CAPT_HELD }, sn.name);
+}
+
+// Captured variable X (declared at token x) as call e's callee gives it
+// (kind RS_CAPT_AT: its storage; else what it holds), here: a variable of
+// this function's own, or captured here too.
+fn capt_here(g: Prog&, kind: i64, x: i64) {
+    let k = own_scope_named(g, x);
+    if k < 0 { push_term(g, kind, x); return; }
+    if kind == RS_CAPT_AT { root_term(g, Root { depth: g.scopes[k].depth, name: g.scopes[k].name }, false, false); return; }
+    held_terms(g, k);
+}
+
+// The scope of this function's own variable declared at token x, or -1.
+fn own_scope_named(g: Prog&, x: i64) -> i64 {
+    var k = g.scopes.len - 1;
+    while k >= g.sfloor { if g.scopes[k].name == x && !g.scopes[k].fnv { return k; } k--; }
+    return -1;
+}
