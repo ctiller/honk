@@ -66,10 +66,8 @@ impl<'a> TypeCheck<'a> {
                         Some(sub) if self.ast.types[nt].is_plain_ref() => sub,
                         _ => nt,
                     };
-                    if let (
-                        TypeKind::Slice { sub: fs },
-                        TypeKind::Array { sub: asub, .. },
-                    ) = (&self.ast.types[fty].kind, &self.ast.types[at].kind)
+                    if let (TypeKind::Slice { sub: fs }, TypeKind::Array { sub: asub, .. }) =
+                        (&self.ast.types[fty].kind, &self.ast.types[at].kind)
                     {
                         let (fs, asub) = (*fs, *asub);
                         self.bind_types(fs, asub, &mut b);
@@ -126,7 +124,10 @@ impl<'a> TypeCheck<'a> {
         let mut t = self.subst(ty);
 
         if let TypeKind::Variant {
-            mut adt, name, variant, ..
+            mut adt,
+            name,
+            variant,
+            ..
         } = self.ast.types[t].kind.clone()
         {
             if !matches!(self.ast.types[adt].kind, TypeKind::Enum { .. }) {
@@ -135,7 +136,10 @@ impl<'a> TypeCheck<'a> {
                     format!("variant literal of non-ADT type {}", self.type_str(adt)),
                 );
             }
-            let TypeKind::Enum { en, args, varmode, .. } = self.ast.types[adt].kind.clone() else {
+            let TypeKind::Enum {
+                en, args, varmode, ..
+            } = self.ast.types[adt].kind.clone()
+            else {
                 unreachable!();
             };
             let Some(vi) = self.ast.enums[en].variant_index(&name) else {
@@ -152,8 +156,9 @@ impl<'a> TypeCheck<'a> {
                     _ => exp,
                 });
                 let contextual = context.and_then(|exp| match &self.ast.types[exp].kind {
-                    TypeKind::Enum { en: other, args, .. }
-                        if *other == en && args.len() == generics.len() => Some(args.clone()),
+                    TypeKind::Enum {
+                        en: other, args, ..
+                    } if *other == en && args.len() == generics.len() => Some(args.clone()),
                     _ => None,
                 });
                 let inferred = if let Some(args) = contextual {
