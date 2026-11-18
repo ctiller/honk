@@ -125,36 +125,12 @@ impl<'a> TypeCheck<'a> {
         Some(format!("{q} is a {what}, not a namespace"))
     }
 
-    /// Whether a block of the function being checked declares a struct,
-    /// enum or type named `q`, which is in scope throughout the block
-    /// (§11.1), whether or not its declaration has been checked.
+    /// A visible local type, including declaration-order shadowing (§11.1).
     fn block_type_named(&self, q: &str) -> bool {
-        if self
-            .frames
-            .last()
-            .and_then(|f| f.decl)
-            .is_some_and(|d| self.declsites[d].local_types.iter().any(|t| t.name == q))
-        {
-            return true;
-        }
-        let base = self.frames.last().map_or(0, |f| f.scopebase);
-        self.blockpos
-            .iter()
-            .filter(|bp| bp.scopeidx >= base)
-            .any(|bp| {
-                let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
-                    return false;
-                };
-                stmts.iter().any(|s| {
-                    let n = match self.ast.nodes[*s].kind {
-                        NodeKind::StructDecl(i) => Some(&self.ast.structs[i].name),
-                        NodeKind::EnumDecl(i) => Some(&self.ast.enums[i].name),
-                        NodeKind::AliasDecl(i) => Some(&self.ast.aliases[i].name),
-                        _ => self.local_type_names.get(s),
-                    };
-                    n.is_some_and(|n| n == q)
-                })
-            })
+        self.frames
+            .len()
+            .checked_sub(1)
+            .is_some_and(|frame| self.visible_local_types(frame).iter().any(|t| t.name == q))
     }
 
     pub(super) fn local_type_decl_name(&self, n: NodeId) -> Option<&str> {

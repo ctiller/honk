@@ -5,7 +5,7 @@ use crate::token::TType;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
-    fn local_types_at_declaration(&self, frame: usize) -> Vec<LocalTypeName> {
+    pub(super) fn visible_local_types(&self, frame: usize) -> Vec<LocalTypeName> {
         let mut types = self.frames[frame]
             .decl
             .map(|d| self.declsites[d].local_types.clone())
@@ -26,9 +26,10 @@ impl<'a> TypeCheck<'a> {
                 if delayed && bp.idx < i {
                     continue;
                 }
+                // A binding does not hide the type inside its own initializer.
                 let hidden_by_value = stmts.iter().enumerate().any(|(j, &s)| {
                     j > i
-                        && j <= bp.idx
+                        && j < bp.idx
                         && matches!(&self.ast.nodes[s].kind, NodeKind::VarDecl { names, .. }
                             if names.iter().any(|n| n == name))
                 });
@@ -235,7 +236,7 @@ impl<'a> TypeCheck<'a> {
         let top = self.frames.len() - 1;
         let mut site = DeclSite::default();
         let generics = self.ast.functions[sf].generics.clone();
-        site.local_types = self.local_types_at_declaration(top);
+        site.local_types = self.visible_local_types(top);
         let visible =
             |tc: &Self, v: VarDefId| !generics.iter().any(|g| g.name == tc.ast.vardefs[v].name);
         for i in (self.frames[top].varbase..self.vars.len()).rev() {
