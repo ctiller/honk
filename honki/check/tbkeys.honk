@@ -1,0 +1,199 @@
+// Borrows of tracked owners (language §9.8), followed once every body is
+// checked: the places that hold a reference (slots) and the owners each
+// may target, along every path of a function, through the nested
+// functions, blocks and callees it runs (tbwalk.honk). A move of an owner
+// leaves the slots targeting it dangling, unless it moves to an in-scope
+// local and each such slot is exact, which then targets the destination;
+// a later read of a dangling slot is the move's error.
+//
+// A place is a key: an activation (a body being walked, or -1 for one
+// outside the walk), a variable's declaration token, and steps below it
+// (a field's offset, a constant index i as -(i + 10), any index as -2).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+
+root struct TB {
+    kf: i64[>..] = [],      // keys: act, decl, n, then n steps; a key is its offset here
+    st: i64[>..] = [],      // the current state: (slot, target, at) triples; a target below -1 is -2 - the owner moved at node at
+    live: bool = true,      // the current state is reachable
+    vars: i64[>..] = [],    // (act, decl) declared in the walk
+    alias: i64[>..] = [],   // (act, decl, key): a variable naming another place exactly
+    defers: i64[>..] = [],  // per open block: deferred statements, -1 opening one
+    inl: i64[>..] = [],     // functions being walked, innermost last, and their activations
+    brk: i64[>..] = [], brkl: i64[>..] = [],     // states leaving loops by break; per loop, whether any did
+    cont: i64[>..] = [], contl: i64[>..] = [],   // and by continue
+    rets: i64[>..] = [], retl: i64[>..] = [],    // states leaving walked functions by return
+    sv: i64[>..] = [],      // saved states: frames of (entries, their count, live)
+    kid: i64[>..] = [],     // children being walked
+    nact: i64 = 0,
+    err: bool = false,
+}
+
+fn kact(tb: excl TB&, k: i64) -> i64 { return tb.kf[k]; }
+fn kdecl(tb: excl TB&, k: i64) -> i64 { return tb.kf[k + 1]; }
+fn kn(tb: excl TB&, k: i64) -> i64 { return tb.kf[k + 2]; }
+fn kstep(tb: excl TB&, k: i64, i: i64) -> i64 { return tb.kf[k + 3 + i]; }
+
+// The key of act, decl and steps, made once.
+fn kmake(tb: excl TB&, act: i64, decl: i64, steps: const i64[:]) -> i64 {
+    var k = 0;
+    while k < tb.kf.len {
+        let n = tb.kf[k + 2];
+        if tb.kf[k] == act && tb.kf[k + 1] == decl && n == steps.len {
+            var same = true;
+            for i in 0..n { if tb.kf[k + 3 + i] != steps[i] { same = false; } }
+            if same { return k; }
+        }
+        k += 3 + n;
+    }
+    let at = tb.kf.len;
+    tb.kf.push(act); tb.kf.push(decl); tb.kf.push(steps.len);
+    for s in steps { tb.kf.push(s); }
+    return at;
+}
+
+// Key k with one more step.
+fn kplus(tb: excl TB&, k: i64, step: i64) -> i64 {
+    var s: i64[>..] = [];
+    for i in 0..kn(excl tb, k) { s.push(kstep(excl tb, k, i)); }
+    s.push(step);
+    return kmake(excl tb, kact(excl tb, k), kdecl(excl tb, k), s);
+}
+
+// Key k with its prefix from replaced by to (from a prefix of k).
+fn krebase(tb: excl TB&, k: i64, from: i64, to: i64) -> i64 {
+    var s: i64[>..] = [];
+    for i in 0..kn(excl tb, to) { s.push(kstep(excl tb, to, i)); }
+    for i in kn(excl tb, from)..kn(excl tb, k) { s.push(kstep(excl tb, k, i)); }
+    return kmake(excl tb, kact(excl tb, to), kdecl(excl tb, to), s);
+}
+
+fn step_meets(x: i64, y: i64) -> bool { return x == y || (x == -2 && y <= -2) || (y == -2 && x <= -2); }
+
+// Whether place x may be place y or lie within it.
+fn kwithin(tb: excl TB&, x: i64, y: i64) -> bool {
+    if kact(excl tb, x) != kact(excl tb, y) || kdecl(excl tb, x) != kdecl(excl tb, y) || kn(excl tb, y) > kn(excl tb, x) { return false; }
+    for i in 0..kn(excl tb, y) { if !step_meets(kstep(excl tb, x, i), kstep(excl tb, y, i)) { return false; } }
+    return true;
+}
+
+// Whether places x and y may overlap.
+fn koverlap(tb: excl TB&, x: i64, y: i64) -> bool { return kwithin(excl tb, x, y) || kwithin(excl tb, y, x); }
+
+// Whether k names one place: no step stands for any index.
+fn kexact(tb: excl TB&, k: i64) -> bool { for i in 0..kn(excl tb, k) { if kstep(excl tb, k, i) == -2 { return false; } } return true; }
+
+// --- states ----------------------------------------------------------------
+
+fn st_add(tb: excl TB&, slot: i64, target: i64, at: i64) {
+    var i = 0;
+    while i < tb.st.len { if tb.st[i] == slot && tb.st[i + 1] == target { return; } i += 3; }
+    tb.st.push(slot); tb.st.push(target); tb.st.push(at);
+}
+
+// Slot s (and every slot within it) no longer holds what it held.
+fn st_clear(tb: excl TB&, s: i64) {
+    var out: i64[>..] = [];
+    var i = 0;
+    while i < tb.st.len {
+        if !(kwithin(excl tb, tb.st[i], s) && kexact(excl tb, s)) { out.push(tb.st[i]); out.push(tb.st[i + 1]); out.push(tb.st[i + 2]); }
+        i += 3;
+    }
+    tb.st.clear();
+    tb.st.append(out);
+}
+
+// The targets slot place s (or a slot within it) may hold, appended to out
+// as (slot, target, at) triples.
+fn st_of(tb: excl TB&, s: i64, out: i64[>..]&) {
+    var i = 0;
+    while i < tb.st.len {
+        if kwithin(excl tb, tb.st[i], s) || kwithin(excl tb, s, tb.st[i]) { out.push(tb.st[i]); out.push(tb.st[i + 1]); out.push(tb.st[i + 2]); }
+        i += 3;
+    }
+}
+
+// Joins state other (live or not) into the current one.
+fn st_join(tb: excl TB&, other: const i64[:], olive: bool) {
+    if !olive { return; }
+    if !tb.live { tb.st.clear(); tb.st.append(other); tb.live = true; return; }
+    var i = 0;
+    while i < other.len { st_add(excl tb, other[i], other[i + 1], other[i + 2]); i += 3; }
+}
+
+fn st_same(x: const i64[:], y: const i64[:]) -> bool {
+    if x.len != y.len { return false; }
+    var i = 0;
+    while i < x.len {
+        var found = false;
+        var j = 0;
+        while j < y.len { if y[j] == x[i] && y[j + 1] == x[i + 1] { found = true; } j += 3; }
+        if !found { return false; }
+        i += 3;
+    }
+    return true;
+}
+
+// The activation declaring decl, innermost first; -1 outside the walk.
+fn act_of(tb: excl TB&, decl: i64) -> i64 {
+    var i = tb.vars.len - 2;
+    while i >= 0 { if tb.vars[i + 1] == decl { return tb.vars[i]; } i -= 2; }
+    return -1;
+}
+
+fn declare_var(tb: excl TB&, act: i64, decl: i64) { tb.vars.push(act); tb.vars.push(decl); }
+
+fn alias_of(tb: excl TB&, act: i64, decl: i64) -> i64 {
+    var i = tb.alias.len - 3;
+    while i >= 0 { if tb.alias[i] == act && tb.alias[i + 1] == decl { return tb.alias[i + 2]; } i -= 3; }
+    return -1;
+}
+
+// --- saved states ------------------------------------------------------------
+
+// Saves the current state as a frame: the end of it.
+fn sv_push(tb: excl TB&) -> i64 {
+    let cur = copy(tb.st);
+    tb.sv.append(cur);
+    tb.sv.push(tb.st.len / 3);
+    tb.sv.push(if tb.live { 1 } else { 0 });
+    return tb.sv.len;
+}
+
+// Where the frame ending at end starts.
+fn sv_start(tb: excl TB&, end: i64) -> i64 { return end - 2 - 3 * tb.sv[end - 2]; }
+
+// The current state becomes the frame ending at end.
+fn sv_load(tb: excl TB&, end: i64) {
+    let lo = sv_start(excl tb, end);
+    tb.st.clear();
+    for i in lo..end - 2 { tb.st.push(tb.sv[i]); }
+    tb.live = tb.sv[end - 1] == 1;
+}
+
+// The frame ending at end joins the current state.
+fn sv_join(tb: excl TB&, end: i64) {
+    if tb.sv[end - 1] != 1 { return; }
+    let lo = sv_start(excl tb, end);
+    if !tb.live { tb.st.clear(); tb.live = true; }
+    var i = lo;
+    while i < end - 2 { st_add(excl tb, tb.sv[i], tb.sv[i + 1], tb.sv[i + 2]); i += 3; }
+}
+
+// Whether the current state is the frame ending at end.
+fn sv_same(tb: excl TB&, end: i64) -> bool {
+    if (tb.sv[end - 1] == 1) != tb.live { return false; }
+    let lo = sv_start(excl tb, end);
+    if end - 2 - lo != tb.st.len { return false; }
+    var i = lo;
+    while i < end - 2 {
+        var found = false;
+        var j = 0;
+        while j < tb.st.len { if tb.st[j] == tb.sv[i] && tb.st[j + 1] == tb.sv[i + 1] { found = true; } j += 3; }
+        if !found { return false; }
+        i += 3;
+    }
+    return true;
+}
