@@ -83,7 +83,11 @@ fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::D
     }
 }
 
-// Bodiless function declaration d (a demand, or an out-of-line `by`).
+// Bodiless function declaration d: an out-of-line `by` (a `by` block) or
+// a demand. Its implementation is the function of its name, scope, kind
+// and written parameter types that has a body; one whose types honki
+// cannot compare as written, or whose result differs, is not defined yet
+// (the spec does not say whether types must match).
 fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl) {
     if f.name.tok < 0 { return; }
     var impl = -1;
@@ -91,14 +95,22 @@ fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl)
         if c == d { continue; }
         match a.decls[c].d {
             Fn y => {
-                if y.f.kind != f.kind || y.f.params.n != f.params.n || y.f.name.tok < 0 || !same_name(a, src, leaf(y.f.name), leaf(f.name)) || !same_scope(g, a, c, d) { continue; }
-                // A proof's claim is its body; a function's, its body.
-                if y.f.body >= 0 && impl < 0 { impl = c; }
+                if y.f.kind != f.kind || y.f.body < 0 || y.f.params.n != f.params.n || y.f.name.tok < 0 || !same_name(a, src, leaf(y.f.name), leaf(f.name)) || !same_scope(g, a, c, d) { continue; }
+                var same = 1;
+                for k in 0..f.params.n {
+                    let r = same_type(a, src, a.params[hast::at(a, f.params, k)].ty, a.params[hast::at(a, y.f.params, k)].ty);
+                    if r == 2 { unsupported(g, a.decls[d].pos, "a demand whose parameter types honki cannot match to its implementation's"); return; }
+                    if r == 0 { same = 0; }
+                }
+                if same == 1 {
+                    if impl >= 0 { unsupported(g, a.decls[d].pos, "a demand with two implementations"); return; }
+                    impl = c;
+                }
             },
             _ => {},
         }
     }
-    let oob = f.by >= 0 && (f.kind == hast::FnKind.Proof || (f.contracts.n == 0 && !f.has_verified));
+    let oob = f.by >= 0;
     if impl < 0 {
         if oob && f.kind != hast::FnKind.Proof {
             var m: u8[>..] = [];
@@ -110,7 +122,20 @@ fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl)
     match a.decls[impl].d {
         Fn y => {
             var t = y.f;
-            if f.by >= 0 && t.by < 0 { t.by = f.by; }
+            if oob {
+                // (contracts or properties on a `by` declaration: not defined yet)
+                if f.contracts.n > 0 || f.has_verified || t.by >= 0 { unsupported(g, a.decls[d].pos, "an out-of-line by with contracts, or a second by"); return; }
+                t.by = f.by;
+                a.decls[impl].d = hast::Decl.Fn { f: t };
+                inert(a, d);
+                return;
+            }
+            // A demand: its results as the implementation's.
+            if f.kind != hast::FnKind.Proof {
+                var rs = if f.rets.n == t.rets.n && f.has_rets == t.has_rets { 1 } else { 0 };
+                for k in 0..f.rets.n { if rs == 1 { rs = same_type(a, src, hast::at(a, f.rets, k), hast::at(a, t.rets, k)); } }
+                if rs != 1 { unsupported(g, a.decls[d].pos, "an implementation whose result differs from its demand's"); return; }
+            }
             if f.has_verified { t.verified = joined(a, t.verified, f.verified); t.has_verified = true; }
             var own_req = false;
             for i in 0..t.contracts.n { if a.contracts[hast::at(a, t.contracts, i)].kind == hast::ContractKind.Requires { own_req = true; } }
@@ -126,4 +151,82 @@ fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl)
         },
         _ => {},
     }
+}
+
+// Whether type nodes x and y are written alike: 1 yes, 0 no, 2 cannot tell
+// (a form honki does not compare).
+fn same_type(a: hast::Ast&, src: const u8[:], x: i64, y: i64) -> i64 {
+    if x < 0 || y < 0 { return if x == y { 1 } else { 0 }; }
+    let tx = a.types[x];
+    let ty = a.types[y];
+    if tx.tracked != ty.tracked || right_code(tx.right) != right_code(ty.right) { return 0; }
+    match tx.t {
+        Unit => { match ty.t { Unit => { return 1; }, Named _ => { return 2; }, _ => { return 0; } } },
+        Prim p => { match ty.t { Prim q => { return if p.kind == q.kind { 1 } else { 0 }; }, Named _ => { return 2; }, _ => { return 0; } } },
+        Named n => {
+            match ty.t {
+                Named m => {
+                    if n.name.parts != m.name.parts || n.name.global != m.name.global || n.args.n != m.args.n { return 0; }
+                    for k in 0..n.name.parts { if name_text(a, src, n.name.tok + 2 * k) != name_text(a, src, m.name.tok + 2 * k) { return 0; } }
+                    var r = 1;
+                    for k in 0..n.args.n { let q = same_type(a, src, hast::at(a, n.args, k), hast::at(a, m.args, k)); if q == 2 { return 2; } if q == 0 { r = 0; } }
+                    return r;
+                },
+                _ => { return 2; },   // (an alias may name the other)
+            }
+        },
+        Slice sl => { match ty.t { Slice s2 => { return same_type(a, src, sl.elem, s2.elem); }, Named _ => { return 2; }, _ => { return 0; } } },
+        Opt o => { match ty.t { Opt o2 => { return same_type(a, src, o.sub, o2.sub); }, Named _ => { return 2; }, _ => { return 0; } } },
+        Ref r => {
+            match ty.t {
+                Ref r2 => { if r.rel != htok::Kind.Eof || r2.rel != htok::Kind.Eof { return 2; } return same_type(a, src, r.sub, r2.sub); },
+                Named _ => { return 2; },
+                _ => { return 0; },
+            }
+        },
+        _ => {},
+    }
+    return 2;
+}
+
+fn right_code(r: hast::Right) -> i64 {
+    match r { Plain => { return 0; }, Const => { return 1; }, Append => { return 2; }, Excl => { return 3; } }
+    return 0;
+}
+
+// Whether the function being checked is the entry point, `program main`,
+// whose calls are reachable (proofs §4.4: build and run require every
+// reachable demand implemented).
+fn in_main(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
+    return g.cur >= 0 && g.fns[g.cur].kind == hast::FnKind.Program && g.fns[g.cur].name >= 0 && name_text(a, src, g.fns[g.cur].name) == "main";
+}
+
+// Call e of unimplemented demand fi: an error where reachable (in main);
+// elsewhere, whether it is reachable is not judged yet.
+fn demand_called(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, fi: FnInfo) {
+    if fi.kind == hast::FnKind.Plain && in_main(g, a, src) {
+        var m: u8[>..] = [];
+        format(m, f"function {name_text(a, src, fi.name)} is an unimplemented demand");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+    unsupported(g, a.nodes[e].pos, "a call of an unimplemented demand that may not be reachable");
+}
+
+// Whether type node t names a spec type (`int`, `nat`, `real`, proofs
+// §4.6), in itself or an element, target or argument.
+fn spec_type_named(a: hast::Ast&, src: const u8[:], t: i64) -> bool {
+    if t < 0 { return false; }
+    match a.types[t].t {
+        Named n => {
+            if n.name.parts == 1 { let w = name_text(a, src, n.name.tok); if w == "int" || w == "nat" || w == "real" { return true; } }
+            for k in 0..n.args.n { if spec_type_named(a, src, hast::at(a, n.args, k)) { return true; } }
+        },
+        Array x => { return spec_type_named(a, src, x.elem); },
+        Slice x => { return spec_type_named(a, src, x.elem); },
+        Ref x => { return spec_type_named(a, src, x.sub); },
+        Opt x => { return spec_type_named(a, src, x.sub); },
+        _ => {},
+    }
+    return false;
 }
