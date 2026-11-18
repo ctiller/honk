@@ -9,8 +9,10 @@ printing the environment that points the fuzzers at the pinned builds:
 `extern "lib"` resolves through LD_LIBRARY_PATH and Process::run through
 PATH, ahead of the host's copies.
 
-glibc (the glob and time oracle) is the process's own C library and cannot
-be swapped in-process; those fuzzers name the host's version in their output.
+A C library cannot be loaded beside the host's, so libc behaviour is checked
+against musl out of process: `musl` builds musl and then compiles each
+ports/<port>/oracle/<name>.c statically against it into bin/<name>, a program
+the fuzzer feeds batches of cases on stdin.
 """
 
 import argparse
@@ -23,6 +25,16 @@ import tarfile
 import urllib.request
 
 UCD = "https://www.unicode.org/Public/16.0.0/ucd/"
+
+# chimerautils' meson setup needs libxo and libacl for the whole tree even to
+# build one target, so diff and patch are compiled directly with the project's
+# flags. An empty config-compat.h declares every compat function.
+BSD_CC = ["cc", "-std=c99", "-O2", "-Wno-unused-result", "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64",
+          "-D_CHIMERAUTILS_BUILD", "-Dlint", "-Iinclude", "-Isrc.freebsd/include"]
+BSD_COMPAT = ["src.freebsd/compat/strftime.c", "src.freebsd/compat/mktemp.c", "src.compat/strtonum.c",
+              "src.compat/strlfuncs.c", "src.compat/err.c", "src.compat/reallocf.c"]
+BSD_DIFF = "src.freebsd/diffutils/diff/"
+BSD_PATCH = "src.freebsd/patch/"
 
 # name: (version, url, sha256, build steps, products to install as (built path, kind))
 PINS = {
@@ -47,19 +59,31 @@ PINS = {
         [["make", "-j{jobs}", "libutf8proc.so"]],
         [("libutf8proc.so.3.1.0", "lib"), ("libutf8proc.so.3", "lib"), ("libutf8proc.so", "lib")],
     ),
-    "diffutils": (
-        "3.12",
-        "https://ftp.gnu.org/gnu/diffutils/diffutils-3.12.tar.xz",
-        "7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd",
-        [["./configure", "--disable-nls"], ["make", "-j{jobs}"]],
-        [("src/diff", "bin")],
+    "zlib": (
+        "1.4",
+        "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+        "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+        [["./configure"], ["make", "-j{jobs}", "libz.so.1.4"]],
+        [("libz.so.1.4", "lib"), ("libz.so.1", "lib"), ("libz.so", "lib")],
     ),
-    "patch": (
-        "2.8",
-        "https://ftp.gnu.org/gnu/patch/patch-2.8.tar.xz",
-        "f87cee69eec2b4fcbf60a396b030ad6aa3415f192aa5f7ee84cad5e11f7f5ae3",
-        [["./configure"], ["make", "-j{jobs}"]],
-        [("src/patch", "bin")],
+    "musl": (
+        "1.2.6",
+        "https://musl.libc.org/releases/musl-1.2.6.tar.gz",
+        "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
+        [["./configure", "--prefix={src}/inst", "--disable-shared"], ["make", "-j{jobs}"], ["make", "install"]],
+        [],
+    ),
+    # FreeBSD diff and patch, installed as bsddiff and bsdpatch.
+    "chimerautils": (
+        "15.1.2",
+        "https://github.com/chimera-linux/chimerautils/archive/refs/tags/v15.1.2.tar.gz",
+        "b03e279e0e291968852094ec2946329ac450c863eda909bed0b8a2e1baf884fe",
+        [["touch", "include/config-compat.h"],
+         BSD_CC + ["-o", "bsddiff"] + [BSD_DIFF + f for f in ("diff.c", "diffdir.c", "diffreg.c", "pr.c", "xmalloc.c")]
+         + BSD_COMPAT + ["-lm"],
+         BSD_CC + ["-o", "bsdpatch"] + [BSD_PATCH + f for f in ("patch.c", "backupfile.c", "inp.c", "mkpath.c", "pch.c", "util.c")]
+         + BSD_COMPAT],
+        [("bsddiff", "bin"), ("bsdpatch", "bin")],
     ),
 }
 
@@ -107,7 +131,7 @@ def build(name, dest, jobs):
             t.extractall(src, filter="data")
         log = os.path.join(src, ".honk-build.log")
         for step in steps:
-            argv = [a.format(jobs=jobs) for a in step]
+            argv = [a.format(jobs=jobs, src=src) for a in step]
             print(f"{name}: {' '.join(argv)}", file=sys.stderr)
             with open(log, "a") as lf:
                 r = subprocess.run(argv, cwd=src, stdout=lf, stderr=lf)
@@ -125,7 +149,30 @@ def build(name, dest, jobs):
             os.symlink(os.readlink(built), out)
         else:
             shutil.copy2(built, out)
+    if name == "musl":
+        musl_oracles(dest, os.path.join(src, "inst", "bin", "musl-gcc"), ver)
     print(f"{name} {ver}: ok", file=sys.stderr)
+
+
+# Each program gets HONK_MUSL_VERSION, so a fuzzer can refuse a stale build.
+def musl_oracles(dest, cc, ver):
+    ports = os.path.dirname(os.path.abspath(__file__))
+    for port in sorted(os.listdir(ports)):
+        d = os.path.join(ports, port, "oracle")
+        if not os.path.isdir(d):
+            continue
+        for c in sorted(f for f in os.listdir(d) if f.endswith(".c")):
+            src, out = os.path.join(d, c), os.path.join(dest, "bin", c[:-2])
+            # Rebuild only when stale, and swap in atomically: fuzzers may be running it.
+            if os.path.exists(out) and os.path.getmtime(out) >= max(os.path.getmtime(src), os.path.getmtime(cc)):
+                continue
+            argv = [cc, "-static", "-O2", "-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror",
+                    f'-DHONK_MUSL_VERSION="{ver}"', "-o", out + ".tmp", src]
+            r = subprocess.run(argv)
+            if r.returncode != 0:
+                sys.exit(f"musl oracle {port}/oracle/{c} failed to compile")
+            os.replace(out + ".tmp", out)
+            print(f"musl oracle: bin/{c[:-2]}", file=sys.stderr)
 
 
 def fetch_ucd(dest):

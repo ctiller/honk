@@ -1,42 +1,31 @@
-// Benchmarks for `ports/time` against glibc in-process (extern "libc.so.6"):
-// nanoseconds per call of gmtime, timegm, localtime and mktime in
-// America/New_York, and strftime("%c"), over the same inputs.
+// Benchmarks for `ports/time` against musl 1.2.6: nanoseconds per call of
+// gmtime, timegm, localtime and mktime in America/New_York, and
+// strftime("%c"), over the same inputs. musl runs in the oracle program
+// (ports/time/oracle/musl_time.c, static, -O2), whose 'B' request times its
+// own loop, so process start-up and the pipe are not counted.
 //
-//   ./target/release/honk0 build ports/time/bench.honk -o /tmp/time_bench && /tmp/time_bench
+//   eval "$(python3 -I ports/oracles.py musl)"
+//   ./target/release/honk0 build --release ports/time/bench.honk -o /tmp/time_bench && /tmp/time_bench
 
 import std;
 import os;
+import binary;
 import .time;
-
-struct CTm {
-    sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
-    pad 4,
-    gmtoff: i64,
-    zone: u64,
-}
-
-extern "libc.so.6" {
-    fn c_gmtime_r(t: i64&, tm: CTm&) -> u64 = "gmtime_r";
-    fn c_timegm(tm: CTm&) -> i64 = "timegm";
-    fn c_localtime_r(t: i64&, tm: CTm&) -> u64 = "localtime_r";
-    fn c_mktime(tm: CTm&) -> i64 = "mktime";
-    fn c_strftime(s: u8&, max: u64, fmt: u8&, tm: CTm&) -> u64 = "strftime";
-    fn c_setenv(name: u8&, val: u8&, overwrite: i32) -> i32 = "setenv";
-    fn c_tzset() = "tzset";
-}
 
 let N: i64 = 1000000;
 
-fn ctm(tm: const time::Tm&) -> CTm {
-    CTm { sec: tm.sec, min: tm.min, hour: tm.hour, mday: tm.mday, mon: tm.mon, year: tm.year,
-          wday: tm.wday, yday: tm.yday, isdst: tm.isdst, gmtoff: tm.gmtoff, zone: 0 }
-}
-
 fn report(name: const u8[:], honk_ns: i64, c_ns: i64, sink: i64) {
     var s: u8[>..] = [];
-    format(s, f"{name}: honk {honk_ns / N}.{(honk_ns % N) / 100000} ns, glibc {c_ns / N}.{(c_ns % N) / 100000} ns");
+    format(s, f"{name}: honk {honk_ns / N}.{(honk_ns % N) / 100000} ns, musl {c_ns / N}.{(c_ns % N) / 100000} ns");
     format(s, f" (ratio {(honk_ns * 100 / max(c_ns, 1)) as f64 / 100.0}) [{sink & 1}]");
     print(s);
+}
+
+fn put_tm(io: u8[>..]&, tm: const time::Tm&) {
+    for v in [tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, tm.wday, tm.yday, tm.isdst] {
+        binary::write_u32le(io, v as! u32);
+    }
+    binary::write_u64le(io, tm.gmtoff as! u64);
 }
 
 program main() / { Os, Foreign } {
@@ -49,21 +38,45 @@ program main() / { Os, Foreign } {
         tms.push(tm);
     }
 
+    // musl: TZ, then one timed loop per function over the same inputs.
+    let zone = "America/New_York";
+    var req: u8[>..] = ['Z'];
+    binary::write_u32le(req, zone.len as u32);
+    req.append(zone);
+    for f in 5 {
+        req.push('B');
+        req.push(f as u8);
+        binary::write_u32le(req, N as u32);
+        for i in N {
+            if f == 0 || f == 2 {
+                binary::write_u64le(req, times[i] as! u64);
+            } else {
+                var tm = tms[i];
+                if f == 3 { tm.isdst = -1; }
+                put_tm(req, tm);
+            }
+        }
+    }
+    var resp: u8[>..] = [];
+    var err: u8[>..] = [];
+    var argv: const u8[:][>..] = ["musl_time"];
+    let ran = match Process::run(argv, req, resp, err) { Ok st => st.value == 0, Err _ => false };
+    if !ran {
+        print("musl_time did not run: eval \"$(python3 -I ports/oracles.py musl)\" puts it on PATH");
+        exit(2);
+    }
+    var pos = 0;
+    for k in 2 { pos += 4 + (binary::u32le(resp, pos) as i64); }
+    var c_ns: i64[5] = [0; 5];
+    for f in 5 { c_ns[f] = binary::u64le(resp, pos + 16 * f) as! i64; }
+
     var sink = 0;
     var t0 = Clock::clock_ns();
     for t in times {
         let tm, ok = time::gmtime(t);
         sink += tm.mday;
     }
-    let h_gm = Clock::clock_ns() - t0;
-    t0 = Clock::clock_ns();
-    for t in times {
-        var c = ctm(tms[0]);
-        var tv = t;
-        c_gmtime_r(tv, c);
-        sink += c.mday;
-    }
-    report("gmtime", h_gm, Clock::clock_ns() - t0, sink);
+    report("gmtime", Clock::clock_ns() - t0, c_ns[0], sink);
 
     t0 = Clock::clock_ns();
     for tm in tms {
@@ -71,35 +84,15 @@ program main() / { Os, Foreign } {
         let t, ok = time::timegm(m);
         sink += t;
     }
-    let h_tg = Clock::clock_ns() - t0;
-    t0 = Clock::clock_ns();
-    for tm in tms {
-        var c = ctm(tm);
-        sink += c_timegm(c);
-    }
-    report("timegm", h_tg, Clock::clock_ns() - t0, sink);
+    report("timegm", Clock::clock_ns() - t0, c_ns[1], sink);
 
-    var tzk: u8[3] = ['T', 'Z', 0];
-    var tzv: u8[>..] = [];
-    tzv.append("America/New_York");
-    tzv.push(0);
-    c_setenv(tzk[0], tzv[0], 1);
-    c_tzset();
-    var z = time::tz("America/New_York");
+    let z = time::tz(zone);
     t0 = Clock::clock_ns();
     for t in times {
         let tm, ok = time::localtime(t, z);
         sink += tm.hour;
     }
-    let h_lt = Clock::clock_ns() - t0;
-    t0 = Clock::clock_ns();
-    for t in times {
-        var c = ctm(tms[0]);
-        var tv = t;
-        c_localtime_r(tv, c);
-        sink += c.hour;
-    }
-    report("localtime New_York", h_lt, Clock::clock_ns() - t0, sink);
+    report("localtime New_York", Clock::clock_ns() - t0, c_ns[2], sink);
 
     t0 = Clock::clock_ns();
     for tm in tms {
@@ -108,16 +101,9 @@ program main() / { Os, Foreign } {
         let t, ok = time::mktime(m, z);
         sink += t;
     }
-    let h_mk = Clock::clock_ns() - t0;
-    t0 = Clock::clock_ns();
-    for tm in tms {
-        var c = ctm(tm);
-        c.isdst = -1;
-        sink += c_mktime(c);
-    }
-    report("mktime New_York", h_mk, Clock::clock_ns() - t0, sink);
+    report("mktime New_York", Clock::clock_ns() - t0, c_ns[3], sink);
 
-    var u = time::utc();
+    let u = time::utc();
     var out: u8[>..] = [];
     t0 = Clock::clock_ns();
     for tm in tms {
@@ -125,13 +111,5 @@ program main() / { Os, Foreign } {
         time::strftime(out, 256, "%c", tm, u);
         sink += out.len;
     }
-    let h_sf = Clock::clock_ns() - t0;
-    var buf: u8[256] = [0; 256];
-    var fmt: u8[3] = ['%', 'c', 0];
-    t0 = Clock::clock_ns();
-    for tm in tms {
-        var c = ctm(tm);
-        sink += c_strftime(buf[0], 256, fmt[0], c) as i64;
-    }
-    report("strftime %c", h_sf, Clock::clock_ns() - t0, sink);
+    report("strftime %c", Clock::clock_ns() - t0, c_ns[4], sink);
 }

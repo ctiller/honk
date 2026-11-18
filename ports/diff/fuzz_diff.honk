@@ -1,7 +1,8 @@
-// Differential fuzzer for `ports/diff` against GNU diffutils `diff` 3.12
-// and GNU `patch` 2.8, run as programs found on PATH (other versions are refused).
+// Differential fuzzer for `ports/diff` against FreeBSD `diff` and `patch` from
+// chimerautils 15.1.2, run as `bsddiff` and `bsdpatch` from PATH (any other
+// build is refused).
 //
-//   eval "$(python3 -I ports/oracles.py diffutils patch)"    # pinned oracles on PATH
+//   eval "$(python3 -I ports/oracles.py chimerautils)"    # bsddiff, bsdpatch on PATH
 //   ./target/release/honk0 build --release ports/diff/fuzz_diff.honk -o /tmp/fuzz_diff
 //   /tmp/fuzz_diff [seed] [iterations] [scratch_dir]
 //
@@ -10,12 +11,23 @@
 // its length equals an O(NM) LCS, `patch` undoes `unified`, and `patch`
 // rejects that diff with one context or deleted line altered. Then each
 // oracle case writes a and b to the scratch directory and checks:
-// 1. distance == that of `diff --minimal` (the true minimum);
-// 2. GNU patch with our unified diff turns a into b;
-// 3. our `patch` with GNU's unified diff turns a into b;
+// 1. distance == that of `bsddiff -d` (minimal, see below);
+// 2. bsdpatch with our unified diff turns a into b, with no offset or fuzz;
+// 3. our `patch` with bsddiff's unified diff turns a into b;
 // 4. where the minimal script is unique, the unified texts are identical;
 // 5. equal inputs give no output, and the exit statuses agree.
-// Every fourth case runs plain `diff -U` (no --minimal) for 2, 3 and 5.
+// Every fourth case runs plain `bsddiff -U` (no -d) for 2, 3 and 5.
+//
+// chimerautils builds FreeBSD diff without libdiff, so `-A myers` and
+// `-A patience` are accepted and ignored: every diff is Stone's (Hunt-McIlroy)
+// LCS over 32-bit line hashes. Without -d it gives up on a line after
+// max(256, sqrt n) candidates, so it may be longer than minimal; with -d
+// (--minimal) the LCS of the hashes is exact. Then hash-equal lines that
+// differ are unmatched again; VOCAB's hashes are distinct, so here that
+// happens only to a last line without a newline against the same text with
+// one (the hash ignores the newline), which costs 2 per such pair. So property 1 is exact unless
+// such a pair exists; then ours <= bsddiff -d <= the hash-class LCS distance
+// + 4, and property 4 needs bsddiff's distance to be ours.
 
 import std;
 import os;
@@ -244,43 +256,66 @@ fn run(argv: const u8[:][:], input: const u8[:], out: u8[>..]&) -> i64 / { Proce
     }
 }
 
-// Exits unless `prog --version` starts with `want`.
+// Exits unless `prog --version` prints `want`.
 fn require_version(prog: const u8[:], want: const u8[:]) / { Os } {
     var out: u8[>..] = [];
     var argv: const u8[:][>..] = [prog, "--version"];
-    if run(argv, "", out) != 0 || !out.starts_with(want) {
-        print(f"oracle {prog} is not {want}: see ports/oracles.py");
+    if run(argv, "", out) != 0 || out != want {
+        print(f"oracle {prog} is not chimerautils 15.1.2's ({want[..want.len - 1]}): build it with ports/oracles.py");
         exit(2);
     }
 }
 
-// Returns 1 when the texts were compared byte for byte (property 4).
-fn check_oracle(seed: u64, it: i64, c: const Case&, d: i64, ctx: i64, dir: const u8[:]) -> i64 / { Os } {
+// Whether bsddiff's hash can pair a last line without a newline with the same
+// text plus one in the other file (ids w + VOCAB.len against w).
+fn jackpot(ia: const i64[:], ib: const i64[:]) -> bool {
+    let v = VOCAB.len;
+    if ia.len > 0 && ia[ia.len - 1] >= v && contains(ib, ia[ia.len - 1] - v) { return true; }
+    if ib.len > 0 && ib[ib.len - 1] >= v && contains(ia, ib[ib.len - 1] - v) { return true; }
+    return false;
+}
+
+// The edit distance over bsddiff's hash classes, where a missing final
+// newline does not count.
+fn hash_distance(ia: const i64[:], ib: const i64[:]) -> i64 {
+    let v = VOCAB.len;
+    var ha: i64[>..] = [];
+    var hb: i64[>..] = [];
+    for w in ia { ha.push(w % v); }
+    for w in ib { hb.push(w % v); }
+    let l, _n = lcs(ha, hb);
+    return ha.len + hb.len - 2 * l;
+}
+
+// Returns 1 when the texts were compared byte for byte (property 4), and 1
+// when bsddiff -d was longer than minimal through a hash-paired last line.
+fn check_oracle(seed: u64, it: i64, c: const Case&, d: i64, ctx: i64, dir: const u8[:]) -> i64, i64 / { Os } {
     let pa = f"{dir}/a.txt";
     let pb = f"{dir}/b.txt";
     let po = f"{dir}/out.txt";
+    let pr = f"{dir}/rej.txt";
     let ok_a = match Fs::write_file(pa, c.a) { Ok _ => true, Err _ => false };
     let ok_b = match Fs::write_file(pb, c.b) { Ok _ => true, Err _ => false };
     if !ok_a || !ok_b { print(f"cannot write to {dir}"); exit(2); }
     let minimal = it % 4 != 0;
     let uopt = f"-U{ctx}";
     var g: u8[>..] = [];
-    var dargv: const u8[:][>..] = ["diff", uopt, "--label", "a", "--label", "b"];
-    if minimal { dargv.push("--minimal"); }
+    var dargv: const u8[:][>..] = ["bsddiff", uopt, "-L", "a", "-L", "b"];
+    if minimal { dargv.push("-d"); }
     dargv.push(pa);
     dargv.push(pb);
     let st = run(dargv, "", g);
-    if st < 0 || st > 1 { print(f"diff failed with status {st}"); exit(2); }
+    if st < 0 || st > 1 { print(f"bsddiff failed with status {st}"); exit(2); }
 
     var u: u8[>..] = [];
     let differ = diff::unified(u, c.a, c.b, "a", "b", ctx);
-    if (st == 1) != differ { report(seed, it, c, f"exit status: GNU {st}, ours differ={differ}", g); }
+    if (st == 1) != differ { report(seed, it, c, f"exit status: bsddiff {st}, ours differ={differ}", g); }
     if !differ {
         if g.len != 0 || u.len != 0 { report(seed, it, c, "equal inputs gave output", g); }
-        return 0;
+        return 0, 0;
     }
 
-    // 1. GNU's distance: its -/+ lines after the two header lines.
+    // 1. bsddiff's distance: its -/+ lines after the two header lines.
     var gd = 0;
     var nl = 0;
     var at_start = true;
@@ -289,38 +324,44 @@ fn check_oracle(seed: u64, it: i64, c: const Case&, d: i64, ctx: i64, dir: const
         at_start = ch == '\n';
         if ch == '\n' { nl++; }
     }
-    if minimal && gd != d { report(seed, it, c, f"distance: ours {d}, diff --minimal {gd}", g); }
-    if !minimal && gd < d { report(seed, it, c, f"distance: ours {d} > diff {gd}", g); }
+    let jp = jackpot(c.ia, c.ib);
+    if gd < d { report(seed, it, c, f"distance: ours {d} > bsddiff {gd}", g); }
+    if minimal && !jp && gd != d { report(seed, it, c, f"distance: ours {d}, bsddiff -d {gd}", g); }
+    let longer = if minimal && gd > d { 1 } else { 0 };
+    if minimal && jp && c.ia.len * c.ib.len <= 250000 {
+        let hd = hash_distance(c.ia, c.ib);
+        if gd > hd + 4 { report(seed, it, c, f"distance: bsddiff -d {gd} > hash distance {hd} + 4", g); }
+    }
 
-    // 2. GNU patch applies ours.
+    // 2. bsdpatch applies ours where its header says.
     var pout: u8[>..] = [];
-    var pargv: const u8[:][>..] = ["patch", "-s", "-f", "--fuzz=0", "--no-backup-if-mismatch",
-                                   "-r", "-", "-o", po, pa];
+    match Fs::delete_file(po) { Ok _ => {}, Err _ => {} }
+    var pargv: const u8[:][>..] = ["bsdpatch", "-f", "-F0", "-r", pr, "-o", po, pa];
     let pst = run(pargv, u, pout);
     var got: u8[>..] = [];
     match Fs::read_file(po) { Ok t => { got.append(t.value); }, Err _ => {} }
-    if pst != 0 || got != c.b {
+    if pst != 0 || got != c.b || find(pout, "(offset") >= 0 || find(pout, "fuzz") >= 0 {
         var e: u8[>..] = [];
-        format(e, f"ours:\n{u}patch status {pst}: {pout}\npatched:\n{got}");
-        report(seed, it, c, "GNU patch(ours) != b", e);
+        format(e, f"ours:\n{u}bsdpatch status {pst}: {pout}\npatched:\n{got}");
+        report(seed, it, c, "bsdpatch(ours) != b", e);
     }
 
-    // 3. Our patch applies GNU's.
+    // 3. Our patch applies bsddiff's.
     var p: u8[>..] = [];
     var err: u8[>..] = [];
-    if !diff::patch(p, c.a, g, err) || p != c.b { report(seed, it, c, f"patch(GNU) != b: {err}", g); }
+    if !diff::patch(p, c.a, g, err) || p != c.b { report(seed, it, c, f"patch(bsddiff) != b: {err}", g); }
 
     // 4. A unique minimal script gives identical text.
-    if minimal && c.ia.len * c.ib.len <= 250000 {
+    if minimal && gd == d && c.ia.len * c.ib.len <= 250000 {
         let _l, n = lcs(c.ia, c.ib);
         if n == 1 && u != g {
             var e: u8[>..] = [];
-            format(e, f"GNU:\n{g}ours:\n{u}");
+            format(e, f"bsddiff:\n{g}ours:\n{u}");
             report(seed, it, c, "unique script, different text", e);
         }
-        if n == 1 { return 1; }
+        if n == 1 { return 1, longer; }
     }
-    return 0;
+    return 0, longer;
 }
 
 program main(args: const u8[:][:]) / { Os, Foreign } {
@@ -338,8 +379,8 @@ program main(args: const u8[:][:]) / { Os, Foreign } {
         iters = v;
     }
     if args.len > 3 { dir = args[3]; }
-    require_version("diff", "diff (GNU diffutils) 3.12\n");
-    require_version("patch", "GNU patch 2.8\n");
+    require_version("bsddiff", "FreeBSD diff 20260206\n");
+    require_version("bsdpatch", "patch 2.0-12u11 FreeBSD\n");
     if !Fs::is_dir(dir) {
         let made = match Fs::make_dir(dir) { Ok _ => true, Err _ => false };
         if !made { print(f"cannot create {dir}"); exit(2); }
@@ -357,6 +398,7 @@ program main(args: const u8[:][:]) / { Os, Foreign } {
 
     var ro = rng { s: seed };
     var unique = 0;
+    var longer = 0;
     var total = 0;
     for it in iters {
         var c = Case {};
@@ -364,7 +406,9 @@ program main(args: const u8[:][:]) / { Os, Foreign } {
         let ctx = if rand_int(ro, 2) == 0 { 3 } else { rand_int(ro, 6) };
         let d = self_check(seed, it, c, ctx, ro);
         total += d;
-        unique += check_oracle(seed, it, c, d, ctx, dir);
+        let un, lo = check_oracle(seed, it, c, d, ctx, dir);
+        unique += un;
+        longer += lo;
     }
-    print(f"diff fuzz ok: seed {seed}, {self_iters} self-check cases (distance {self_total}), {iters} cases vs GNU diff 3.12 + patch (distance {total}, {unique} unique compared byte for byte)");
+    print(f"diff fuzz ok: seed {seed}, {self_iters} self-check cases (distance {self_total}), {iters} cases vs chimerautils 15.1.2 bsddiff + bsdpatch (distance {total}, {unique} unique compared byte for byte, {longer} where bsddiff -d was longer through a last line without newline)");
 }

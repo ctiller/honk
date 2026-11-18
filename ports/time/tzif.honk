@@ -1,143 +1,145 @@
-// TZif (RFC 8536, versions 1 to 3), read as glibc's __tzfile_read reads it:
-// version 2+ files use their 64-bit block and footer rule, and what glibc
-// rejects is rejected here.
+// TZif data as musl's do_tzset and scan_trans read it: in place, through
+// the header's counts and nothing else. A version other than '1' means the
+// 64-bit block follows the 32-bit one; a final newline means a footer rule.
 
 namespace time;
 
 import std;
-import binary;
 
-let TZIF_HEADER: i64 = 44;
+// musl's zi_dotprod weights: the size of the 32-bit block from its counts.
+let V1_WEIGHTS: i64[6] = [1, 1, 8, 5, 6, 1];
 
-// The six counts of a TZif header at `at`, in file order; false if short or
-// not TZif. Counts are read as glibc does: as C ints cast to size_t.
-fn tzif_header(data: const u8[:], at: i64, counts: i64[6]&) -> bool {
-    if at < 0 || at + TZIF_HEADER > data.len { return false; }
-    if data[at..at + 4] != "TZif" { return false; }
-    for i in 6 {
-        let v = binary::u32be(data, at + 20 + 4 * i) as i64;
-        // A negative int is a huge size_t, which no file holds.
-        if v >= 2147483648 { return false; }
-        counts[i] = v;
+fn parse_tzif(data: const u8[:]) -> Zone, bool {
+    if data.len < 44 || data[..4] != "TZif" { return utc(), false; }
+    var trans = 44;
+    var scale = 2;
+    if data[4] != '1' {
+        var skip = 0;
+        for w, i in V1_WEIGHTS { skip += (read32(data, 20 + 4 * i) * w) & 0xffffffff; }
+        trans = skip + 88;
+        scale = 3;
     }
-    return true;
+    let timecnt = read32(data, trans - 12);
+    let index = trans + ((timecnt << scale) & 0xffffffff);
+    let types = index + timecnt;
+    let abbrevs = types + ((6 * read32(data, trans - 8)) & 0xffffffff);
+    let abbrevs_end = abbrevs + read32(data, trans - 4);
+
+    var n0: u8[>..] = [];
+    var n1: u8[>..] = [];
+    var r = Rules {};
+    if data[data.len - 1] == '\n' {
+        // The footer starts after the newline before the last.
+        var s = data.len - 2;
+        while s >= 0 && data[s] != '\n' { s--; }
+        if s < 0 { return utc(), false; }
+        parse_posix(data, s + 1, n0, n1, r);
+    } else {
+        footerless(data, types, abbrevs, n0, n1, r);
+    }
+    var bytes: u8[>..] = [];
+    bytes.append(data);
+    return Zone {
+        tzif: true, scale: scale, trans: trans, index: index, types: types, abbrevs: abbrevs,
+        abbrevs_end: abbrevs_end, rules: r, data: copy(bytes), name0: copy(n0), name1: copy(n1),
+    }, true;
 }
 
-// The zone of TZif bytes, footer rule included; false if glibc would
-// reject the data.
-fn parse_tzif(data: const u8[:]) -> Zone, bool {
-    var counts: i64[6] = [0; 6];
-    if !tzif_header(data, 0, counts) { return no_zone(), false; }
-    var isut = counts[0];
-    var isstd = counts[1];
-    var leapcnt = counts[2];
-    var timecnt = counts[3];
-    var typecnt = counts[4];
-    var charcnt = counts[5];
-    if isstd > typecnt || isut > typecnt { return no_zone(), false; }
-    var width = 4;
-    var pos = TZIF_HEADER;
-    if data[4] != 0 {
-        width = 8;
-        pos += timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstd + isut;
-        if !tzif_header(data, pos, counts) { return no_zone(), false; }
-        isut = counts[0];
-        isstd = counts[1];
-        leapcnt = counts[2];
-        timecnt = counts[3];
-        typecnt = counts[4];
-        charcnt = counts[5];
-        if isstd > typecnt || isut > typecnt { return no_zone(), false; }
-        pos += TZIF_HEADER;
+// No footer: tzname, offsets and daylight from the first standard and first
+// DST types, and musl's all-zero rules past the last transition.
+fn footerless(data: const u8[:], types: i64, abbrevs: i64, n0: u8[>..]&, n1: u8[>..]&, r: Rules&) {
+    var has0 = false;
+    var has1 = false;
+    var p = types;
+    while p < abbrevs && !(has0 && has1) {
+        let isdst = at(data, p + 4);
+        let name = cstr(data, abbrevs + at(data, p + 5));
+        if isdst == 0 && !has0 {
+            n0.append(name);
+            // -zi_read32() is unsigned: an offset east of UTC wraps to near 2^32.
+            r.timezone = -read32(data, p) & 0xffffffff;
+            has0 = true;
+        }
+        if isdst != 0 && !has1 {
+            n1.append(name);
+            r.dst_off = w32(-read32(data, p));
+            r.daylight = true;
+            has1 = true;
+        }
+        // Past the end every type reads as standard time at offset 0.
+        if p >= data.len { break; }
+        p += 6;
     }
-    // glibc reads garbage for a zone without types; refuse it.
-    if typecnt == 0 { return no_zone(), false; }
+    if !has0 {
+        if has1 { n0.append(n1); } else { n0.append("UTC"); }
+    }
+    if !r.daylight {
+        n1.append(n0);
+        r.dst_off = w32(r.timezone);
+    }
+}
 
-    // Version 2+: the footer is what follows the data, at least two bytes.
-    var footer = 0;
-    if width == 8 {
-        let rem = data.len - pos;
-        let fixed = timecnt * 9 + typecnt * 6 + charcnt;
-        if rem < fixed { return no_zone(), false; }
-        var tz = rem - fixed;
-        if tz < leapcnt * 12 { return no_zone(), false; }
-        tz -= leapcnt * 12;
-        if tz < isstd { return no_zone(), false; }
-        tz -= isstd;
-        if tz == 0 || tz - 1 < isut { return no_zone(), false; }
-        tz -= isut + 1;
-        if tz == 0 { return no_zone(), false; }
-        footer = tz + 1;
+// Transition m's time: 64-bit, or 32-bit sign-extended.
+fn trans_at(z: const Zone&, m: i64) -> i64 {
+    if z.scale == 3 {
+        return ((read32(z.data, z.trans + 8 * m) as u64 << 32) | read32(z.data, z.trans + 8 * m + 4) as u64) as! i64;
+    }
+    return w32(read32(z.data, z.trans + 4 * m));
+}
+
+fn type_of(z: const Zone&, m: i64) -> i64 { at(z.data, z.index + m) }
+fn type_isdst(z: const Zone&, i: i64) -> i64 { at(z.data, z.types + 6 * i + 4) }
+fn type_off(z: const Zone&, i: i64) -> i64 { w32(read32(z.data, z.types + 6 * i)) }
+
+// musl's scan_trans: the local time type in effect at t (local wall time
+// with `local`), or -1 past the last transition, where the rule decides;
+// `alt` gets a nearby type of the opposite DST flag, for mktime's hint.
+fn scan_trans(z: const Zone&, t: i64, local: bool, alt: i64&) -> i64 {
+    var off = 0;
+    var a = 0;
+    let count = (z.index - z.trans) >> z.scale;
+    var n = count;
+    if n == 0 {
+        alt = 0;
+        return 0;
+    }
+    while n > 1 {
+        let m = a + n / 2;
+        let x = trans_at(z, m);
+        if local { off = type_off(z, type_of(z, m - 1)); }
+        if t - off < x {
+            n /= 2;
+        } else {
+            a = m;
+            n -= n / 2;
+        }
+    }
+    if a == count - 1 { return -1; }
+    if a == 0 {
+        let x = trans_at(z, 0);
+        // The lowest-numbered standard type, else type 0.
+        var j = 0;
+        var k = 0;
+        while k < z.abbrevs - z.types {
+            if at(z.data, z.types + k + 4) == 0 {
+                j = k / 6;
+                break;
+            }
+            k += 6;
+        }
+        if local { off = type_off(z, j); }
+        if t - off < x {
+            alt = type_of(z, 0);
+            return j;
+        }
+    }
+    let here = type_isdst(z, type_of(z, a));
+    if a > 0 && type_isdst(z, type_of(z, a - 1)) != here {
+        alt = type_of(z, a - 1);
+    } else if a + 1 < count && type_isdst(z, type_of(z, a + 1)) != here {
+        alt = type_of(z, a + 1);
     } else {
-        let need = timecnt * 5 + typecnt * 6 + charcnt + leapcnt * 8 + isstd + isut;
-        if data.len - pos < need { return no_zone(), false; }
+        alt = type_of(z, a);
     }
-
-    var trans: i64[>..] = [];
-    for i in timecnt {
-        let p = pos + i * width;
-        let v: i64 = if width == 4 { (binary::u32be(data, p) as! i32) } else { binary::u64be(data, p) as! i64 };
-        trans.push(v);
-    }
-    pos += timecnt * width;
-    var idx: u8[>..] = [];
-    for i in timecnt {
-        let b = data[pos + i];
-        if b >= typecnt { return no_zone(), false; }
-        idx.push(b);
-    }
-    pos += timecnt;
-    var types: LocalType[>..] = [];
-    for i in typecnt {
-        let p = pos + 6 * i;
-        let isdst = data[p + 4];
-        let abbr = data[p + 5];
-        if isdst > 1 || abbr > charcnt { return no_zone(), false; }
-        types.push(LocalType {
-            offset: (binary::u32be(data, p) as! i32),
-            isdst: isdst == 1,
-            abbr: abbr,
-            isstd: false,
-            isut: false,
-        });
-    }
-    pos += typecnt * 6;
-    var names: u8[>..] = [];
-    names.append(data[pos..pos + charcnt]);
-    pos += charcnt;
-    var leaps: LeapSecond[>..] = [];
-    for i in leapcnt {
-        let p = pos + i * (width + 4);
-        let at: i64 = if width == 4 { (binary::u32be(data, p) as! i32) } else { binary::u64be(data, p) as! i64 };
-        let corr = (binary::u32be(data, p + width) as! i32) as i64;
-        leaps.push(LeapSecond { at: at, corr: corr });
-    }
-    pos += leapcnt * (width + 4);
-    for i in isstd { types[i].isstd = data[pos + i] != 0; }
-    pos += isstd;
-    for i in isut { types[i].isut = data[pos + i] != 0; }
-    pos += isut;
-
-    // The footer: a newline, the rule, and one byte glibc drops (the
-    // closing newline); a C string, so it ends at a NUL. glibc keeps it right
-    // after the abbreviations, where an abbreviation without its NUL, or
-    // one indexed at charcnt, runs on into it; names keeps that layout.
-    var spec: const u8[:] = "";
-    if footer >= 2 && data[pos] == '\n' {
-        let raw = data[pos + 1..pos + footer - 1];
-        names.append(raw);
-        names.push(0);
-        var n = 0;
-        while n < raw.len && raw[n] != 0 { n++; }
-        spec = raw[..n];
-    }
-    let abbr_end = names.len;
-    var sr = Rule {};
-    var dr = Rule {};
-    if spec.len > 0 { parse_posix(spec, sr, dr, names); }
-    return Zone {
-        tzfile: true, has_rule: spec.len > 0, chars: abbr_end, std: sr, dst: dr,
-        trans: copy(trans), trans_type: copy(idx), types: copy(types), names: copy(names),
-        leaps: copy(leaps),
-    }, true;
+    return type_of(z, a);
 }

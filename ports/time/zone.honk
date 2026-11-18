@@ -1,103 +1,159 @@
-// Time zones: TZif data with its footer rule, or a POSIX TZ rule alone, and
-// the ways to make one, after glibc's tzset_internal.
+// Time zones as musl's do_tzset leaves them: TZif data read in place, and
+// the POSIX rule pair (from TZ, the TZif footer, or a footerless file's
+// types), with musl's lookup of the TZ value.
 
 namespace time;
 
 import std;
 import os;
 
-// A local time type: its UTC offset, DST flag and abbreviation (an index
-// into the zone's abbreviation bytes).
-struct LocalType { offset: i64, isdst: bool, abbr: i64, isstd: bool, isut: bool }
+// musl's int rule[5]: kind 'M', 'J' or 0 (a zero-based day), then the
+// month or day, week, weekday, and the time of day of the change.
+struct Rule { kind: i64 = 0, x: i64 = 0, week: i64 = 0, wday: i64 = 0, secs: i64 = 0 }
 
-// From `at` on, TAI - UTC is `corr` seconds more than at the epoch.
-struct LeapSecond { at: i64, corr: i64 }
-
-// A time zone. With `tzfile`, the TZif transitions and types, then the
-// footer rule (`has_rule`) for times past the last transition; without it,
-// the POSIX rule pair alone. `std` is the rule for DST's start and `dst`
-// for its end, as glibc's tz_rules hold them.
-pub struct Zone {
-    tzfile: bool = false,
-    has_rule: bool = false,
-    chars: i64 = 0,              // TZif abbreviation (and footer) bytes at the front of names
-    std: Rule = Rule {},
-    dst: Rule = Rule {},
-    guess: i64 = 0,              // mktime's offset guess, glibc's localtime_offset
-    trans: i64[] = [],
-    trans_type: u8[] = [],
-    types: LocalType[] = [],
-    names: u8[] = [],
-    leaps: LeapSecond[] = [],
+// The rule pair and offsets, as seconds west of UTC as musl keeps them.
+struct Rules {
+    timezone: i64 = 0,        // standard time
+    dst_off: i64 = 0,         // DST
+    daylight: bool = false,
+    r0: Rule = Rule {},       // DST starts
+    r1: Rule = Rule {},       // DST ends
 }
 
-fn no_zone() -> Zone { Zone {} }
+// A time zone. With `tzif`, the file's bytes and musl's offsets into them
+// (trans, index, types, abbrevs: its pointers, unchecked); the rules apply
+// past the last transition, and alone without `tzif`.
+pub struct Zone {
+    tzif: bool = false,
+    scale: i64 = 2,           // log2 of a transition time's width
+    trans: i64 = 0,
+    index: i64 = 0,
+    types: i64 = 0,
+    abbrevs: i64 = 0,
+    abbrevs_end: i64 = 0,
+    rules: Rules = Rules {},
+    data: u8[] = [],
+    name0: u8[] = [],         // tzname[0], standard time's abbreviation
+    name1: u8[] = [],         // tzname[1], DST's
+}
 
 // UTC, named "UTC".
 pub fn utc() -> Zone {
-    let z, ok = posix_tz("UTC0");
+    let z, ok = posix_tz("UTC");
     return z;
 }
 
-// The zone of a POSIX TZ string such as "EST5EDT,M3.2.0,M11.1.0" or
-// "<+0530>-5:30". The zone is glibc's reading of the string, whatever it
-// holds; the bool says whether the string is well formed.
-pub fn posix_tz(spec: const u8[:]) -> Zone, bool {
-    var names: u8[>..] = [];
-    var sr = Rule {};
-    var dr = Rule {};
-    let ok = parse_posix(spec, sr, dr, names);
-    return Zone { std: sr, dst: dr, names: copy(names), .. }, ok;
+// musl's tzname[i]: the abbreviation of standard time (0) or DST (1).
+pub fn tzname(z: const Zone&, i: i64) -> const u8[:] {
+    return if i == 0 { z.name0[..] } else { z.name1[..] };
 }
 
-// The zone of TZif file bytes; false if they are not TZif glibc accepts.
+// The zone of a POSIX TZ string such as "EST5EDT,M3.2.0,M11.1.0" or
+// "<+0530>-5:30", read as musl reads it, whatever it holds. The bool says
+// whether the string is well formed by POSIX, which musl does not check.
+pub fn posix_tz(spec: const u8[:]) -> Zone, bool {
+    var n0: u8[>..] = [];
+    var n1: u8[>..] = [];
+    var r = Rules {};
+    let end = parse_posix(spec, 0, n0, n1, r);
+    return Zone { rules: r, name0: copy(n0), name1: copy(n1), .. }, end == spec.len && rules_valid(spec);
+}
+
+// The zone of TZif file bytes; false if musl would not take them (shorter
+// than a header, or not "TZif"), or if they end in a newline with no other
+// before it, where musl scans off the front of the file for the footer.
 pub fn tzif(data: const u8[:]) -> Zone, bool {
     return parse_tzif(data);
 }
 
-// The TZif zone in /usr/share/zoneinfo/<name> (or at an absolute path);
-// false if it cannot be read or is not TZif.
+let SEARCH: const u8[:][3] = ["/usr/share/zoneinfo/", "/share/zoneinfo/", "/etc/zoneinfo/"];
+
+// The TZif zone musl reads for TZ=name (a leading ':' dropped): the file
+// itself for a name starting with '/' or '.', else the first file found
+// under musl's three zoneinfo directories for a name without '.' of at most
+// 255 bytes. False if there is none, or it is not TZif.
 pub fn load_zone(name: const u8[:]) -> Zone, bool / { Fs } {
-    var path: u8[>..] = [];
-    if name.len > 0 && name[0] == '/' {
-        path.append(name);
+    var s = cstr(name, 0);
+    if s.len > 0 && s[0] == ':' { s = s[1..]; }
+    var data: u8[>..] = [];
+    if s.len > 0 && (s[0] == '/' || s[0] == '.') {
+        if !map_file(s, data) { return utc(), false; }
     } else {
-        // Like a setuid glibc, stay inside the zone directory.
-        if name.len == 0 || find(name, "..") >= 0 { return no_zone(), false; }
-        path.append("/usr/share/zoneinfo/");
-        path.append(name);
+        if s.len > 255 || find(s, ".") >= 0 { return utc(), false; }
+        var found = false;
+        for dir in SEARCH {
+            if found { break; }
+            var path: u8[>..] = [];
+            path.append(dir);
+            path.append(s);
+            found = map_file(path, data);
+        }
+        if !found { return utc(), false; }
     }
+    return parse_tzif(data);
+}
+
+// musl's __map_file: an empty file fails to map, like a missing one.
+fn map_file(path: const u8[:], out: u8[>..]&) -> bool / { Fs } {
     match Fs::read_file(path) {
-        Ok r => { return parse_tzif(r.value); },
-        Err _ => { return no_zone(), false; },
+        Ok r => {
+            if r.value.len == 0 { return false; }
+            out.append(r.value);
+            return true;
+        },
+        Err _ => { return false; },
     }
 }
 
-// The zone glibc uses for TZ=name: UTC for "", a leading ':' dropped, the
-// zoneinfo file if there is one, else name read as a POSIX TZ string.
+// The zone musl uses for TZ=name: UTC for "" or an overlong value; name as
+// a POSIX string when it starts with an abbreviation followed by an offset,
+// or is UTC or GMT; otherwise the TZif file (see load_zone), or UTC.
 pub fn tz(name: const u8[:]) -> Zone / { Fs } {
-    if name.len == 0 { return tz_file_or_rule("Universal"); }
-    if name[0] == ':' { return tz_file_or_rule(name[1..]); }
-    return tz_file_or_rule(name);
+    let s = cstr(name, 0);
+    if s.len == 0 || s.len > 4097 { return utc(); }
+    if s[0] != ':' {
+        var abbr: u8[>..] = [];
+        let p = get_name(s, 0, abbr);
+        let c = at(s, p);
+        if p != 0 && (c == '+' || c == '-' || is_digit(c) || abbr == "UTC" || abbr == "GMT") {
+            let z, ok = posix_tz(s);
+            return z;
+        }
+    }
+    let z, ok = load_zone(s);
+    return z;
 }
 
-fn tz_file_or_rule(name: const u8[:]) -> Zone / { Fs } {
-    // An empty name (TZ=":") is UTC, as glibc's default.
-    if name.len == 0 { return utc(); }
-    let z, ok = load_zone(name);
-    if ok { return z; }
-    let p, valid = posix_tz(name);
-    return p;
-}
+// The byte at i, 0 past the end: a C string's NUL, or the zeros that fill
+// the rest of the page musl maps a file into.
+fn at(s: const u8[:], i: i64) -> u8 { if i >= 0 && i < s.len { s[i] } else { 0 } }
 
-// The abbreviation of local time type i: a C string in the TZif bytes.
-fn type_name(z: const Zone&, i: i64) -> const u8[:] {
-    let start = z.types[i].abbr;
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// The C string at i: up to its NUL, or the end.
+fn cstr(s: const u8[:], i: i64) -> const u8[:] {
+    let start = clamp(i, 0, s.len);
     var end = start;
-    while end < z.chars && z.names[end] != 0 { end++; }
-    return z.names[start..end];
+    while end < s.len && s[end] != 0 { end++; }
+    return s[start..end];
 }
 
-fn rule_name(z: const Zone&, r: const Rule&) -> const u8[:] {
-    return z.names[r.name_at..r.name_at + r.name_len];
+// A big-endian u32 at i, as musl's zi_read32.
+fn read32(s: const u8[:], i: i64) -> i64 {
+    return (at(s, i) as i64 << 24) | (at(s, i + 1) as i64 << 16) | (at(s, i + 2) as i64 << 8) | at(s, i + 3);
+}
+
+// Whether %Z may print `name` under z: musl prints a tm_zone only if it is
+// "UTC", tzname[0] or [1], or points into the TZif abbreviations; a slice
+// cannot be told apart by address, so here the text must be one of those.
+fn zone_owns(z: const Zone&, name: const u8[:]) -> bool {
+    if name == "UTC" || name == z.name0 || name == z.name1 { return true; }
+    if !z.tzif { return false; }
+    var o = z.abbrevs;
+    let end = min(z.abbrevs_end, z.data.len + 1);
+    while o < end {
+        if cstr(z.data, o) == name { return true; }
+        o++;
+    }
+    return false;
 }
