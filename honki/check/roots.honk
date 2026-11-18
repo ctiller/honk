@@ -25,6 +25,7 @@ import .call;
 import .leafroot;
 import .capstate;
 import .destroot;
+import .gsstore;
 
 struct Root { depth: i64, name: i64 }
 
@@ -569,114 +570,6 @@ fn view_fields(g: Prog&, t: i64) -> i64 {
     let s = g.structs[u.a];
     for i in 0..s.n { n += view_fields(g, g.flds[s.first + i].ty); }
     return n;
-}
-
-// The scope of the grow-shrink array (a local, or what a reference names)
-// value e points into, as a stored value of type dt (§5.2): a slice of
-// it, a borrow of one of its elements, its bytes, or a local bound to one
-// of those. A value read out of an element, or a reference to the whole
-// array, points into no element of it. -1 for none.
-fn gs_view(g: Prog&, a: hast::Ast&, e: i64, dt: i64) -> i64 {
-    if e < 0 || dt < 0 || !holds_view(g, dt) { return -1; }
-    match a.nodes[e].e {
-        Slice x => { return gs_array(g, a, x.obj); },
-        Excl x => { return gs_elem(g, a, x.expr); },
-        Unary u => { if u.op == htok::Kind.BitAnd { let k = gs_elem(g, a, u.expr); if k >= 0 { return k; } match a.nodes[u.expr].e { Ident _ => { let v = scope_of(g, u.expr); return if v >= 0 { ref_gsv(g, v) } else { -1 }; }, _ => {} } } return -1; },
-        Call c => {
-            if g.nres[e] == R_BUILTIN && g.naux[e] == B_BYTES_OF {
-                match a.nodes[c.callee].e { Dot d => { return gs_array(g, a, d.obj); }, _ => {} }
-                if c.args.n > 0 { return gs_array(g, a, hast::at(a, c.args, 0)); }
-            }
-            return -1;
-        },
-        If x => { let k = gs_view(g, a, x.then_b, dt); return if k >= 0 { k } else { gs_view(g, a, x.else_b, dt) }; },
-        Block b => { return if b.tail >= 0 { gs_view(g, a, b.tail, dt) } else { -1 }; },
-        Ident _ => {
-            let k = scope_of(g, e);
-            if k >= 0 { let v = ref_gsv(g, k); if v >= 0 { return v; } }
-            // The array itself stored as a slice views its elements.
-            if g.types[dt].k == TK.Slice { let s = gs_array(g, a, e); if s >= 0 { return s; } }
-            // A place stored as a reference: borrowed where it is.
-            let t = g.nty[e];
-            if t >= 0 && g.types[t].k != TK.Ref && g.types[dt].k == TK.Ref { return gs_elem(g, a, e); }
-            return -1;
-        },
-        _ => {},
-    }
-    // An element place stored as a reference (auto-borrowed).
-    let t = g.nty[e];
-    if t >= 0 && g.types[t].k != TK.Ref && g.types[t].k != TK.Slice && (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && is_place(g, a, e) { return gs_elem(g, a, e); }
-    return -1;
-}
-
-// The grow-shrink array scope expression x (an array place) is, or -1.
-fn gs_array(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
-    let t = g.nty[x];
-    if t < 0 { return -1; }
-    let u = g.types[settle(g, t)];
-    if u.k != TK.Arr || u.b != A_GROWSHRINK { return -1; }
-    let r = place_root(a, x);
-    if r < 0 { return -1; }
-    let k = scope_of(g, r);
-    if r == x || k < 0 { return k; }   // a local or parameter itself
-    // A tail field the variable owns is its own; one reached through a
-    // reference read out of a local holder is where that holder's stores
-    // lead, else (a parameter's) the variable's.
-    var thru = false;
-    var q = x;
-    while q != r {
-        match a.nodes[q].e { Dot d => { thru = thru || g.nref[q]; q = d.obj; }, Index i => { thru = thru || g.nref[q]; q = i.obj; }, _ => { q = r; } }
-    }
-    let h = g.scopes[k];
-    if thru && !h.is_ref && h.rname >= 0 && h.rname2 == -2 {
-        for j in 0..g.scopes.len { if g.scopes[j].name == h.rname && g.scopes[j].depth == h.rdepth && !g.scopes[j].is_ref { return j; } }
-    }
-    return k;
-}
-
-// The grow-shrink array whose element place p is reached through, or -1.
-fn gs_elem(g: Prog&, a: hast::Ast&, p: i64) -> i64 {
-    match a.nodes[p].e {
-        Index x => { let k = gs_array(g, a, x.obj); return if k >= 0 { k } else { gs_elem(g, a, x.obj) }; },
-        Dot d => { return gs_elem(g, a, d.obj); },
-        _ => {},
-    }
-    return -1;
-}
-
-// Value e stored at a destination of type dt (a field, element, literal
-// part or global): never a view into a grow-shrink array (§5.2), which
-// lives in variables only; the error at pos.
-fn no_gs_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, dt: i64, pos: i64) {
-    if failed(g) { return; }
-    let k = gs_view(g, a, e, dt);
-    if k < 0 { return; }
-    // At the branch that views it.
-    var x = e;
-    var at = pos;
-    var going = true;
-    while going {
-        match a.nodes[x].e {
-            If b => { x = if gs_view(g, a, b.then_b, dt) >= 0 { b.then_b } else { b.else_b }; at = a.nodes[x].pos; },
-            Block b => { x = b.tail; at = a.nodes[x].pos; },
-            _ => { going = false; },
-        }
-    }
-    // A reference to a variable viewing it, or a variable whose roots
-    // merge views of it with others, leads into it only maybe (§9.2).
-    var maybe = false;
-    match a.nodes[x].e {
-        Ident _ => {
-            let v = scope_of(g, x);
-            if v >= 0 { maybe = (g.types[dt].k == TK.Ref && is_slice_ty(g, g.scopes[v].ty)) || g.scopes[v].rname2 != -2; }
-        },
-        _ => {},
-    }
-    var m: u8[>..] = [];
-    let nm = name_text(a, src, g.scopes[k].name);
-    if maybe { format(m, f"storing a reference that may point into {nm}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored"); }
-    else { format(m, f"storing a reference into {nm}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored"); }
-    error(g, at, m);
 }
 
 // Whether the error (past a const for's note) is a returned reference's
