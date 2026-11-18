@@ -1,22 +1,24 @@
 # Bootstrap status
 
-Serial acceptance checks at `44ae9e01` on Linux x86_64 with Rust/Cargo 1.97.1,
-Git 2.51.0 and GCC 15.2.0. Acceptance remains incomplete: 113 failures in
-`honk0` and 116 in `honkc`. Compiler and standard-library sources
+Serial acceptance checks at `831aae9b` on Linux x86_64 with Rust/Cargo 1.97.1,
+Git 2.51.0 and GCC 15.2.0. Acceptance remains incomplete: 122 failures in
+`honk0` and 125 in `honkc`. Compiler and standard-library sources
 are unchanged from the compiler checks at `5cd7dad1`. No Windows result is recorded.
 
 * **Rust workspace**: formatting, clippy with warnings denied, and
   `cargo test --workspace` pass at `68318cf0`, including native strict
   C99 acceptance and the standalone C gate.
-* **Bootstrap acceptance**: `honk0 test` verifies 4,566 files, matches
-  2,519 rejection tests, executes 1,582 programs and runs 29 tool cases:
-  113 known failures and no unlisted failures. Proof-only rejections are
+* **Bootstrap acceptance**: `honk0 test` verifies 4,591 files, matches
+  2,531 rejection tests, executes 1,586 programs and runs 29 tool cases:
+  122 known failures and no unlisted failures. Proof-only rejections are
   skipped after earlier phases under admission; this is not proof verification.
-* **Self-hosted acceptance**: `honkc test` reports 56 known failures and
-  60 unlisted failures (116 failures in total). It runs programs through the native C toolchain.
-  The acceptance gate is not green.
-* **Reference interpreter**: `honki/driver/main.honk` at `5258e0d6` builds with
-  `honkc`. At `8322dc30`, `honki test --failing` reports 3,164 passed,
+* **Self-hosted acceptance**: `honkc test` reports 65 known failures and
+  60 unlisted failures (125 failures in total). It runs programs through the native C toolchain.
+  The acceptance gate is not green. With `PWD` absent, passing an absolute
+  `--stdlib` path adds a prelude failure: it is loaded twice.
+* **Reference interpreter**: `honki/driver/main.honk` at `831aae9b` compiles
+  via `honkc`-emitted C and a separate strict C99 native compilation.
+  At `8322dc30`, `honki test --failing` reports 3,164 passed,
   705 known failures (145 not defined yet), 181 unlisted failures and
   no listed-but-passing cases. The acceptance gate is not green.
 * **Bootstrap chain**: `honk0` builds `honkc`; self-built compilers build
