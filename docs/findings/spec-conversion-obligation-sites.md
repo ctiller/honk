@@ -12,8 +12,11 @@ or `var`, an assignment, a cast, and a callee's parameters. Two conversions
 * a float operand meeting a `real` (`(a + b) - (a as real + b)`: `b`
   converts with obligation `is_finite(b)`), which has no destination.
 
-`honki/check/floats.honk` (`conv`) records both at the converted
-expression's own first token, which no text names.
+`honki/check/floats.honk` (`conv`) records each at the innermost `let`,
+`var`, assignment or call whose value it is checking, else at the
+converted expression's first token: in `let r: real = (a / 0.0) + x;`
+the operand's `is_finite` obligation is recorded at the `let`, as the
+binding's refinement would be. No text names either position.
 
 Fix: name the position for each in §5.2 (candidates: the `return` or the
 body's tail; the operand, or the operator token), or say these
