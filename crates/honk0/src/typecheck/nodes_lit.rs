@@ -661,7 +661,9 @@ impl TypeCheck<'_> {
         };
         let mut fb = None;
         if !self.ast.nodes[obj].expansion_error.is_empty()
-            || self.lookup_var(&name, &ns, None).is_some()
+            || self
+                .lookup_var(&name, &ns, None)
+                .is_some_and(|v| !self.block_type_hides_var(&name, v))
             || self.lookup_type_param(&name, &mut fb).is_some()
             || fb.is_some()
         {
