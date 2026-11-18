@@ -1,0 +1,254 @@
+// The linear arithmetic of the automation floor (proofs §4.2) as
+// verified(abortfree) is judged (abortfree.honk): facts and obligations are
+// linear forms over atoms (a place's text: a local, a field path, an
+// array's `.len` or `.cap`), and an obligation follows when the facts with
+// its negation have no integer solution, found by Fourier-Motzkin
+// elimination, tightened for integers (a strict `<` is `+ 1 <=`, and a
+// form divided by its coefficients' gcd rounds its constant down).
+// Elimination is complete over the rationals, so honki misses only the
+// rare consequences that need integrality beyond that tightening.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .expr;
+import .names;
+
+// Atom kinds: a place, an array's `.len`, a limited array's `.cap`.
+let AT_PLACE: i64 = 0;
+let AT_LEN: i64 = 1;
+let AT_CAP: i64 = 2;
+
+// The facts at one index (affacts.honk). Atoms: 5 entries each (the text's
+// and its root's offsets into `text`, its kind). Candidates: lo, hi (the
+// scope its places must be unchanged in, lo -1 for a fact that always
+// holds), ix (-1: unchanged anywhere in it), a validity (0 unjudged, 1
+// holds, 2 not), n, k, then n triples (atom, coefficient, anywhere): the
+// fact `sum coefficient * atom + k >= 0`, an atom with `anywhere` judged
+// over the whole scope (a `for`'s bound, read once).
+root struct Lin {
+    text: u8[>..] = [],
+    atoms: i64[>..] = [],
+    cands: i64[>..] = [],
+}
+
+fn atom_text(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[5 * i]..L.atoms[5 * i + 1]]; }
+fn atom_root(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[5 * i + 2]..L.atoms[5 * i + 3]]; }
+fn atom_kind(L: Lin&, i: i64) -> i64 { return L.atoms[5 * i + 4]; }
+
+// The atom of text t (root r, kind k), interned; a new one brings the
+// facts that always hold of it: a length is >= 0 (and a fixed array's is
+// its length, a limited one's at most its capacity), a capacity is the
+// static one, and an integer is within its machine type (proofs §4.2).
+fn atom(g: Prog&, L: Lin&, t: const u8[:], r: const u8[:], k: i64, ty: i64) -> i64 {
+    for i in 0..L.atoms.len / 5 { if atom_kind(L, i) == k && atom_text(L, i) == t { return i; } }
+    let id = L.atoms.len / 5;
+    let tp = L.text.len;
+    L.text.append(t);
+    let rp = L.text.len;
+    L.text.append(r);
+    L.atoms.push(tp); L.atoms.push(rp); L.atoms.push(rp); L.atoms.push(L.text.len); L.atoms.push(k);
+    let u = if ty >= 0 { g.types[settle(g, ty)] } else { Ty { k: TK.Unit, a: 0, b: 0, c: 0 } };
+    if k == AT_LEN {
+        static_fact(L, id, 1, 0);
+        if ty >= 0 && u.k == TK.Array { static_fact(L, id, -1, u.b); static_fact(L, id, 1, -u.b); }
+        if ty >= 0 && u.k == TK.Arr && u.b == A_LIMITED && u.c >= 0 { static_fact(L, id, -1, u.c); }
+    } else if k == AT_CAP {
+        if ty >= 0 && u.k == TK.Arr && u.b == A_LIMITED && u.c >= 0 { static_fact(L, id, -1, u.c); static_fact(L, id, 1, -u.c); }
+    } else if ty >= 0 && u.k == TK.Int {
+        let lo, hi, both = int_range(u.a);
+        if lo >= 0 || both { static_fact(L, id, 1, -lo); }
+        if both { static_fact(L, id, -1, hi); }
+    }
+    return id;
+}
+
+// An int kind's range: its low end (0 for any unsigned kind), its high
+// end, and whether both fit the forms' magnitudes.
+fn int_range(k: i64) -> i64, i64, bool {
+    if k == U8 { return 0, 255, true; }
+    if k == U16 { return 0, 65535, true; }
+    if k == U32 { return 0, 4294967295, true; }
+    if k == U64 { return 0, 0, false; }
+    if k == I8 { return -128, 127, true; }
+    if k == I16 { return -32768, 32767, true; }
+    if k == I32 { return -2147483648, 2147483647, true; }
+    return -1, 0, false;
+}
+
+// The fact `c * atom + k >= 0`, always holding.
+fn static_fact(L: Lin&, at: i64, c: i64, k: i64) {
+    L.cands.push(-1); L.cands.push(-1); L.cands.push(-1); L.cands.push(1);
+    L.cands.push(1); L.cands.push(k); L.cands.push(at); L.cands.push(c); L.cands.push(0);
+}
+
+// Adds form f (pairs (atom, coefficient)) with constant k as a fact
+// holding while its places are unchanged in scope [lo, hi) before ix
+// (before_use); an atom in any_of, anywhere in it.
+fn add_fact(L: Lin&, f: const i64[:], any_of: const i64[:], lo: i64, hi: i64, ix: i64, k: i64) {
+    let n = f.len / 2;
+    L.cands.push(lo); L.cands.push(hi); L.cands.push(ix); L.cands.push(if lo < 0 { 1 } else { 0 });
+    L.cands.push(n); L.cands.push(k);
+    for i in 0..n {
+        L.cands.push(f[2 * i]);
+        L.cands.push(f[2 * i + 1]);
+        var any = 0;
+        for j in 0..any_of.len { if any_of[j] == f[2 * i] { any = 1; } }
+        L.cands.push(any);
+    }
+}
+
+// Adds scale * e to form f; whether e is linear in places, and its
+// constant part. A place is an atom; `x.len` and `x.cap` are atoms of x.
+fn lin_expr(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, f: i64[>..]&, e: i64, scale: i64) -> bool, i64 {
+    if scale > 1048576 || scale < -1048576 { return false, 0; }
+    match a.nodes[e].e {
+        IntLit l => {
+            let v, ok = hlex::int_value(src, a.toks[l.tok]);
+            if !ok || v > 1073741824 || scale > 1048576 || scale < -1048576 { return false, 0; }
+            return true, scale * (v as! i64);
+        },
+        Unary u => { if u.op == htok::Kind.Minus { return lin_expr(g, a, src, L, f, u.expr, -scale); } },
+        Binary b => {
+            if b.op == htok::Kind.Plus || b.op == htok::Kind.Minus {
+                let ok1, k1 = lin_expr(g, a, src, L, f, b.lhs, scale);
+                if !ok1 { return false, 0; }
+                let ok2, k2 = lin_expr(g, a, src, L, f, b.rhs, if b.op == htok::Kind.Plus { scale } else { -scale });
+                return ok2, k1 + k2;
+            }
+            if b.op == htok::Kind.Mul {
+                let okl, cl = int_const(a, src, b.lhs);
+                if okl { return lin_expr(g, a, src, L, f, b.rhs, scale * cl); }
+                let okr, cr = int_const(a, src, b.rhs);
+                if okr { return lin_expr(g, a, src, L, f, b.lhs, scale * cr); }
+            }
+        },
+        Ident _ => { term(f, place_atom(g, a, src, L, e), scale); return true, 0; },
+        Dot d => {
+            let nm = name_text(a, src, d.name);
+            if (nm == "len" || nm == "cap") && place_root(a, d.obj) >= 0 {
+                term(f, len_atom(g, a, src, L, d.obj, if nm == "len" { AT_LEN } else { AT_CAP }), scale);
+                return true, 0;
+            }
+            if place_root(a, e) >= 0 { term(f, place_atom(g, a, src, L, e), scale); return true, 0; }
+        },
+        _ => {},
+    }
+    return false, 0;
+}
+
+fn int_const(a: hast::Ast&, src: const u8[:], e: i64) -> bool, i64 {
+    match a.nodes[e].e {
+        IntLit l => { let v, ok = hlex::int_value(src, a.toks[l.tok]); if ok && v <= 1000000 { return true, v as! i64; } },
+        _ => {},
+    }
+    return false, 0;
+}
+
+fn term(f: i64[>..]&, at: i64, c: i64) { f.push(at); f.push(c); }
+
+fn place_atom(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, e: i64) -> i64 {
+    let r = place_root(a, e);
+    return atom(g, L, src[a.nodes[e].pos..a.nodes[e].end], src[a.nodes[r].pos..a.nodes[r].end], AT_PLACE, g.nty[e]);
+}
+
+// The atom `x.len` (or `x.cap`, k) of array value x (root "" if x is no
+// place: it then holds only what its type says).
+fn len_atom(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, x: i64, k: i64) -> i64 {
+    let r = place_root(a, x);
+    var t: u8[>..] = [];
+    t.append(src[a.nodes[x].pos..a.nodes[x].end]);
+    t.append(if k == AT_LEN { ".len" } else { ".cap" });
+    return atom(g, L, t[..], if r >= 0 { src[a.nodes[r].pos..a.nodes[r].end] } else { "" }, k, g.nty[x]);
+}
+
+// Adds a comparison's facts (`<`, `<=`, `>`, `>=`, `==`, `!=` negated)
+// to L: `positive`, that it holds, else that it does not.
+fn cmp_fact(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, e: i64, positive: bool, lo: i64, hi: i64, ix: i64) {
+    match a.nodes[e].e {
+        Binary b => {
+            var op = b.op;
+            if !positive {
+                if op == htok::Kind.Lt { op = htok::Kind.GtEq; } else if op == htok::Kind.LtEq { op = htok::Kind.Gt; }
+                else if op == htok::Kind.Gt { op = htok::Kind.LtEq; } else if op == htok::Kind.GtEq { op = htok::Kind.Lt; }
+                else if op == htok::Kind.Neq { op = htok::Kind.Eq; } else { return; }
+            }
+            // rhs - lhs (+ the strictness) >= 0, or its reverse.
+            var sl = -1;
+            var k0 = 0;
+            if op == htok::Kind.Lt { k0 = -1; } else if op == htok::Kind.Gt { sl = 1; k0 = -1; } else if op == htok::Kind.GtEq { sl = 1; }
+            else if op != htok::Kind.LtEq && op != htok::Kind.Eq { return; }
+            var f: i64[>..] = [];
+            let ok1, k1 = lin_expr(g, a, src, L, f, b.lhs, sl);
+            if !ok1 { return; }
+            let ok2, k2 = lin_expr(g, a, src, L, f, b.rhs, -sl);
+            if !ok2 { return; }
+            add_fact(L, f[..], f[..0], lo, hi, ix, k0 + k1 + k2);
+            if op == htok::Kind.Eq {
+                for i in 0..f.len / 2 { f[2 * i + 1] = -f[2 * i + 1]; }
+                add_fact(L, f[..], f[..0], lo, hi, ix, -(k1 + k2));
+            }
+        },
+        _ => {},
+    }
+}
+
+// Whether the rows (stride m + 1: m coefficients, then the constant, each
+// `sum + k >= 0`) have no integer solution, by eliminating each atom in
+// turn. A row too large to combine safely is dropped, which only weakens
+// the facts.
+fn refuted(rows0: const i64[:], m: i64) -> bool {
+    let w = m + 1;
+    var rows: i64[>..<] = [];
+    for r in 0..rows0.len / w { if keep_row(rows0, r * w, m, rows) { return true; } }
+    for v in 0..m {
+        var next: i64[>..<] = [];
+        let n = rows.len / w;
+        for r in 0..n { if rows[r * w + v] == 0 { next.append(rows[r * w..r * w + w]); } }
+        for p in 0..n {
+            let cp = rows[p * w + v];
+            if cp <= 0 { continue; }
+            for q in 0..n {
+                let cq = rows[q * w + v];
+                if cq >= 0 { continue; }
+                var row: i64[>..] = [];
+                for j in 0..w { row.push(rows[p * w + j] * -cq + rows[q * w + j] * cp); }
+                if keep_row(row[..], 0, m, next) { return true; }
+                if next.len / w > 4000 { return false; }
+            }
+        }
+        rows.clear();
+        rows.append(next[..]);
+    }
+    return false;
+}
+
+// Normalizes row src[at..at + m + 1] onto out (gcd-divided, its constant
+// rounded down); whether it is a contradiction (no atom, constant < 0).
+// A row with a coefficient or constant past 2^30 is dropped, so that
+// combining two rows cannot overflow.
+fn keep_row(src: const i64[:], at: i64, m: i64, out: i64[>..<]&) -> bool {
+    var gd = 0;
+    for j in 0..m {
+        let c = src[at + j];
+        if c > 1073741824 || c < -1073741824 { return false; }
+        gd = gcd(gd, if c < 0 { -c } else { c });
+    }
+    let k = src[at + m];
+    if k > 1073741824 || k < -1073741824 { return false; }
+    if gd == 0 { return k < 0; }
+    for j in 0..m { out.push(src[at + j] / gd); }
+    var q = k / gd;
+    if k % gd != 0 && k < 0 { q -= 1; }
+    out.push(q);
+    return false;
+}
+
+fn gcd(x: i64, y: i64) -> i64 {
+    var p = x;
+    var q = y;
+    while q != 0 { let t = p % q; p = q; q = t; }
+    return p;
+}
