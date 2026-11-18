@@ -1,0 +1,219 @@
+// Pure-Honk port of OpenSSL libcrypto's message digests:
+// - MD5 (RFC 1321) and SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/256 (FIPS 180-4),
+//   one-shot (`md5`, `sha256`, ..., `digest`) and streaming (`hasher`, `update`, `finish`).
+// - HMAC over each (RFC 2104): `hmac`, and streaming `hmac_init`, `update`, `finish`.
+// - `hex`, lowercase hex rendering as OpenSSL's `dgst` prints it.
+// Outputs match libcrypto's `MD5`, `SHA1`, ..., `EVP_sha512_256` and `HMAC` byte for byte.
+// Unlike `*_Final`, `finish` leaves the state reset (an HMAC state re-keyed), ready for reuse.
+
+namespace digest;
+
+import std;
+import .md5;
+import .sha1;
+import .sha256;
+import .sha512;
+import .hmac;
+
+pub enum Algorithm { Md5, Sha1, Sha224, Sha256, Sha384, Sha512, Sha512_256 }
+
+// Streaming digest state. `h32` holds MD5/SHA-1/SHA-2-256 chaining words, `h64` SHA-2-512's.
+pub struct Hasher {
+    alg: Algorithm,
+    h32: u32[8] = [0; 8],
+    h64: u64[8] = [0; 8],
+    buf: u8[128] = [0; 128],
+    buf_len: i64 = 0,
+    total: u64 = 0,  // bytes absorbed; SHA-384/512's 128-bit bit count never needs more
+}
+
+// Digest size in bytes.
+pub fn digest_len(alg: Algorithm) -> i64 {
+    match alg {
+        Md5 => 16,
+        Sha1 => 20,
+        Sha224 => 28,
+        Sha256 => 32,
+        Sha384 => 48,
+        Sha512 => 64,
+        Sha512_256 => 32,
+    }
+}
+
+// Compression block size in bytes (also HMAC's key block size).
+pub fn block_len(alg: Algorithm) -> i64 {
+    match alg {
+        Md5, Sha1, Sha224, Sha256 => 64,
+        Sha384, Sha512, Sha512_256 => 128,
+    }
+}
+
+// A fresh streaming state for `alg`.
+pub fn hasher(alg: Algorithm) -> Hasher {
+    var s = Hasher { alg: alg };
+    reset(s);
+    return s;
+}
+
+// Returns `s` to the empty-message state of its algorithm.
+pub fn reset(s: Hasher&) {
+    match s.alg {
+        Md5 => { for i in 4 { s.h32[i] = MD5_IV[i]; } },
+        Sha1 => { for i in 5 { s.h32[i] = SHA1_IV[i]; } },
+        Sha224 => { for i in 8 { s.h32[i] = SHA224_IV[i]; } },
+        Sha256 => { for i in 8 { s.h32[i] = SHA256_IV[i]; } },
+        Sha384 => { for i in 8 { s.h64[i] = SHA384_IV[i]; } },
+        Sha512 => { for i in 8 { s.h64[i] = SHA512_IV[i]; } },
+        Sha512_256 => { for i in 8 { s.h64[i] = SHA512_256_IV[i]; } },
+    }
+    s.buf_len = 0;
+    s.total = 0;
+}
+
+fn compress(alg: Algorithm, h32: u32[8]&, h64: u64[8]&, p: const u8[:]) {
+    match alg {
+        Md5 => md5_blocks(h32, p),
+        Sha1 => sha1_blocks(h32, p),
+        Sha224, Sha256 => sha256_blocks(h32, p),
+        Sha384, Sha512, Sha512_256 => sha512_blocks(h64, p),
+    }
+}
+
+// Absorbs `data`; any chunking of a message gives the same digest.
+pub fn update(s: Hasher&, data: const u8[:]) {
+    let bl = block_len(s.alg);
+    s.total += data.len as u64;
+    var pos = 0;
+    if s.buf_len > 0 {
+        let take = min(bl - s.buf_len, data.len);
+        s.buf[s.buf_len..s.buf_len + take].move_from(data[..take]);
+        s.buf_len += take;
+        pos = take;
+        if s.buf_len < bl { return; }
+        compress(s.alg, s.h32, s.h64, s.buf[..bl]);
+        s.buf_len = 0;
+    }
+    let whole = (data.len - pos) / bl * bl;
+    if whole > 0 {
+        compress(s.alg, s.h32, s.h64, data[pos..pos + whole]);
+        pos += whole;
+    }
+    let rest = data.len - pos;
+    if rest > 0 {
+        s.buf[..rest].move_from(data[pos..]);
+        s.buf_len = rest;
+    }
+}
+
+// Pads, writes the digest into `out[..digest_len(s.alg)]`, then resets `s`.
+pub fn finish_into(s: Hasher&, out: u8[:]) {
+    let bl = block_len(s.alg);
+    let field = if bl == 64 { 8 } else { 16 };  // length field size
+    var n = s.buf_len;
+    s.buf[n] = 0x80;
+    n++;
+    if n > bl - field {
+        for i in n..bl { s.buf[i] = 0; }
+        compress(s.alg, s.h32, s.h64, s.buf[..bl]);
+        n = 0;
+    }
+    for i in n..bl { s.buf[i] = 0; }
+    let bits = s.total << 3;
+    if s.alg == Algorithm.Md5 {
+        for i in 8 { s.buf[56 + i] = (bits >> (8 * i)) as! u8; }
+    } else {
+        for i in 8 { s.buf[bl - 1 - i] = (bits >> (8 * i)) as! u8; }
+        if field == 16 { s.buf[bl - 9] = (s.total >> 61) as! u8; }
+    }
+    compress(s.alg, s.h32, s.h64, s.buf[..bl]);
+
+    let dl = digest_len(s.alg);
+    if s.alg == Algorithm.Md5 {
+        for i in dl { out[i] = (s.h32[i >> 2] >> (8 * (i & 3))) as! u8; }
+    } else if bl == 64 {
+        for i in dl { out[i] = (s.h32[i >> 2] >> (24 - 8 * (i & 3))) as! u8; }
+    } else {
+        for i in dl { out[i] = (s.h64[i >> 3] >> (56 - 8 * (i & 7))) as! u8; }
+    }
+    reset(s);
+}
+
+// Appends the digest to `out`, then resets `s`.
+pub fn finish(s: Hasher&, out: u8[>..]&) {
+    let at = out.len;
+    out.resize(at + digest_len(s.alg), 0);
+    finish_into(s, out[at..]);
+}
+
+// Appends the `alg` digest of `data` to `out`.
+pub fn digest(alg: Algorithm, data: const u8[:], out: u8[>..]&) {
+    var s = hasher(alg);
+    update(s, data);
+    finish(s, out);
+}
+
+pub fn md5(data: const u8[:]) -> u8[16] {
+    var s = hasher(Algorithm.Md5);
+    update(s, data);
+    var d: u8[16] = [0; 16];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha1(data: const u8[:]) -> u8[20] {
+    var s = hasher(Algorithm.Sha1);
+    update(s, data);
+    var d: u8[20] = [0; 20];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha224(data: const u8[:]) -> u8[28] {
+    var s = hasher(Algorithm.Sha224);
+    update(s, data);
+    var d: u8[28] = [0; 28];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha256(data: const u8[:]) -> u8[32] {
+    var s = hasher(Algorithm.Sha256);
+    update(s, data);
+    var d: u8[32] = [0; 32];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha384(data: const u8[:]) -> u8[48] {
+    var s = hasher(Algorithm.Sha384);
+    update(s, data);
+    var d: u8[48] = [0; 48];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha512(data: const u8[:]) -> u8[64] {
+    var s = hasher(Algorithm.Sha512);
+    update(s, data);
+    var d: u8[64] = [0; 64];
+    finish_into(s, d[..]);
+    return d;
+}
+
+pub fn sha512_256(data: const u8[:]) -> u8[32] {
+    var s = hasher(Algorithm.Sha512_256);
+    update(s, data);
+    var d: u8[32] = [0; 32];
+    finish_into(s, d[..]);
+    return d;
+}
+
+let HEX_DIGITS = "0123456789abcdef";
+
+// Appends `bytes` to `out` as lowercase hex.
+pub fn hex(out: u8[>..]&, bytes: const u8[:]) {
+    for b in bytes {
+        out.push(HEX_DIGITS[b >> 4]);
+        out.push(HEX_DIGITS[b & 15]);
+    }
+}

@@ -1,58 +1,32 @@
-// Benchmark suite for `ports/zlib`, comparing throughput (MB/s) and compression
-// ratio against the host's C `zlib` implementation (via Python's `zlib` module).
+// Benchmarks for `ports/zlib` against zlib 1.4 (`libz.so.1`, called in-process;
+// any other version is refused): MB/s for Adler-32, CRC-32, compress at levels
+// 1, 6 and 9, and uncompress of the level-6 stream, with compressed sizes, on
+// three 1 MiB workloads. Each side uncompresses its own level-6 stream.
+//
+//   eval "$(python3 -I ports/oracles.py zlib)"    # pinned oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release ports/zlib/bench.honk -o /tmp/zlib_bench && /tmp/zlib_bench
 
 import std;
 import os;
+import ffi;
 import .zlib;
 
-let BENCH_SIZE: i64 = 1048576; // 1 MiB per workload
-
-let PY_BENCH = """
-    import sys, time, zlib
-
-    data = sys.stdin.buffer.read()
-    n = len(data)
-
-    def bench(fn, iters):
-        fn()
-        t0 = time.perf_counter_ns()
-        for _ in range(iters):
-            res = fn()
-        dt = max(1, time.perf_counter_ns() - t0)
-        mb_s = (n * iters * 1e9) / (dt * 1048576.0)
-        return mb_s, res
-
-    adler_mbs, _ = bench(lambda: zlib.adler32(data), 50)
-    crc_mbs, _ = bench(lambda: zlib.crc32(data), 50)
-    c1_mbs, c1 = bench(lambda: zlib.compress(data, 1), 10)
-    c6_mbs, c6 = bench(lambda: zlib.compress(data, 6), 5)
-    c9_mbs, c9 = bench(lambda: zlib.compress(data, 9), 3)
-    unc_mbs, _ = bench(lambda: zlib.decompress(c6), 20)
-
-    print(f"{adler_mbs:.1f} {crc_mbs:.1f} {c1_mbs:.1f} {len(c1)} {c6_mbs:.1f} {len(c6)} {c9_mbs:.1f} {len(c9)} {unc_mbs:.1f}")
-    """;
-
-fn find_python() -> const u8[:] {
-    for cmd in ["python3", "python"] {
-        var out: u8[>..] = [];
-        var err: u8[>..] = [];
-        var argv: const u8[:][>..] = [cmd, "-c", "import zlib; print(zlib.ZLIB_VERSION)"];
-        match Process::run(argv[..], "", out, err) {
-            Ok status => { if status.value == 0 && out.len > 0 { return cmd; } },
-            Err _ => {},
-        }
-    }
-    return "";
+extern "libz.so.1" {
+    fn c_zlibVersion() -> u64 = "zlibVersion";
+    fn c_adler32_z(adler: u64, d: const u8&, n: u64) -> u64 = "adler32_z";
+    fn c_crc32_z(crc: u64, d: const u8&, n: u64) -> u64 = "crc32_z";
+    fn c_compressBound(n: u64) -> u64 = "compressBound";
+    fn c_compress2(dst: u8&, dst_len: u64&, src: const u8&, n: u64, level: i32) -> i32 = "compress2";
+    fn c_uncompress(dst: u8&, dst_len: u64&, src: const u8&, n: u64) -> i32 = "uncompress";
 }
+
+let BENCH_SIZE: i64 = 1048576; // 1 MiB per workload
 
 fn make_text_workload(out: u8[>..]&) {
     var line = 0;
     while out.len < BENCH_SIZE {
         format(out, f"[{line}] GET /api/v1/projects/honk/ports/zlib?level=6&format=rfc1950 HTTP/1.1 200 OK (latency={(line * 17) & 255}ms)\n");
         line++;
-    }
-    if out.len > BENCH_SIZE {
-        // Keep exact 1 MiB slice by copying into fresh buffer if needed, or stop at BENCH_SIZE.
     }
 }
 
@@ -97,115 +71,176 @@ fn mbs(bytes: i64, iters: i64, dt_ns: i64) -> i64 {
     return (bytes * iters * 1000000000) / (safe_dt * 1048576);
 }
 
-fn run_workload(name: const u8[:], raw_in: const u8[:], py: const u8[:]) {
-    let data = if raw_in.len > BENCH_SIZE { raw_in[..BENCH_SIZE] } else { raw_in };
+fn pct(len: i64, n: i64) -> u8[>..] {
+    var s: u8[>..] = [];
+    let x = (len * 1000) / n;
+    format(s, f"{len} B, {x / 10}.{x % 10}%");
+    return s;
+}
+
+// Throughput and sizes for one implementation on one workload.
+struct Result {
+    adler: i64 = 0,
+    crc: i64 = 0,
+    l1: i64 = 0,
+    l6: i64 = 0,
+    l9: i64 = 0,
+    inflate: i64 = 0,
+    l1_len: i64 = 0,
+    l6_len: i64 = 0,
+    l9_len: i64 = 0,
+}
+
+let ADLER_ITERS: i64 = 50;
+let CRC_ITERS: i64 = 50;
+let C1_ITERS: i64 = 10;
+let C6_ITERS: i64 = 5;
+let C9_ITERS: i64 = 3;
+let UNC_ITERS: i64 = 20;
+
+fn honk_run(data: const u8[:]) -> Result / { Clock } {
     let n = data.len;
+    var r = Result {};
 
-    // 1. Adler-32
-    let adler_iters = 50;
     var adler_sink: u32 = zlib::adler32(data);
-    let t_a0 = Clock::clock_ns();
-    for i in adler_iters { adler_sink ^= zlib::adler32(data); }
-    let adler_mbs = mbs(n, adler_iters, Clock::clock_ns() - t_a0);
+    var t = Clock::clock_ns();
+    for i in ADLER_ITERS { adler_sink ^= zlib::adler32(data); }
+    r.adler = mbs(n, ADLER_ITERS, Clock::clock_ns() - t);
 
-    // 2. CRC-32
-    let crc_iters = 50;
     var crc_sink: u32 = zlib::crc32(data);
-    let t_c0 = Clock::clock_ns();
-    for i in crc_iters { crc_sink ^= zlib::crc32(data); }
-    let crc_mbs = mbs(n, crc_iters, Clock::clock_ns() - t_c0);
+    t = Clock::clock_ns();
+    for i in CRC_ITERS { crc_sink ^= zlib::crc32(data); }
+    r.crc = mbs(n, CRC_ITERS, Clock::clock_ns() - t);
+    if adler_sink == 0xffffffff && crc_sink == 0xffffffff { abort("unreachable sink"); }
 
-    // 3. Compress Level 1
-    let c1_iters = 10;
     var c1_warm: u8[>..] = [];
     zlib::compress(c1_warm, data, 1);
-    var c1_len = c1_warm.len;
-    let t_1 = Clock::clock_ns();
-    for i in c1_iters {
+    r.l1_len = c1_warm.len;
+    t = Clock::clock_ns();
+    for i in C1_ITERS {
         var c1: u8[>..] = [];
         zlib::compress(c1, data, 1);
-        c1_len = c1.len;
     }
-    let c1_mbs = mbs(n, c1_iters, Clock::clock_ns() - t_1);
+    r.l1 = mbs(n, C1_ITERS, Clock::clock_ns() - t);
 
-    // 4. Compress Level 6
-    let c6_iters = 5;
     var c6_saved: u8[>..] = [];
     zlib::compress(c6_saved, data, 6);
-    let t_6 = Clock::clock_ns();
-    for i in c6_iters {
+    r.l6_len = c6_saved.len;
+    t = Clock::clock_ns();
+    for i in C6_ITERS {
         var c6: u8[>..] = [];
         zlib::compress(c6, data, 6);
     }
-    let c6_mbs = mbs(n, c6_iters, Clock::clock_ns() - t_6);
+    r.l6 = mbs(n, C6_ITERS, Clock::clock_ns() - t);
 
-    // 5. Compress Level 9
-    let c9_iters = 3;
     var c9_warm: u8[>..] = [];
     zlib::compress(c9_warm, data, 9);
-    var c9_len = c9_warm.len;
-    let t_9 = Clock::clock_ns();
-    for i in c9_iters {
+    r.l9_len = c9_warm.len;
+    t = Clock::clock_ns();
+    for i in C9_ITERS {
         var c9: u8[>..] = [];
         zlib::compress(c9, data, 9);
-        c9_len = c9.len;
     }
-    let c9_mbs = mbs(n, c9_iters, Clock::clock_ns() - t_9);
+    r.l9 = mbs(n, C9_ITERS, Clock::clock_ns() - t);
 
-    // 6. Uncompress (from Level 6 stream)
-    let unc_iters = 20;
     {
         var dec_warm: u8[>..] = [];
-        let ok_warm = zlib::uncompress(dec_warm, c6_saved);
-        if !ok_warm || dec_warm.len != n { abort("benchmark uncompress warmup failed"); }
+        if !zlib::uncompress(dec_warm, c6_saved) || dec_warm != data { abort("Honk uncompress warmup failed"); }
     }
-    let t_u = Clock::clock_ns();
-    for i in unc_iters {
+    t = Clock::clock_ns();
+    for i in UNC_ITERS {
         var dec: u8[>..] = [];
-        let ok = zlib::uncompress(dec, c6_saved);
-        if !ok || dec.len != n { abort("benchmark uncompress failed"); }
+        if !zlib::uncompress(dec, c6_saved) || dec.len != n { abort("Honk uncompress failed"); }
     }
-    let unc_mbs = mbs(n, unc_iters, Clock::clock_ns() - t_u);
+    r.inflate = mbs(n, UNC_ITERS, Clock::clock_ns() - t);
+    return r;
+}
 
-    if adler_sink == 0xffffffff && crc_sink == 0xffffffff { print(""); }
+// C's compress2 at `level` into `dst`, which holds compressBound bytes; returns the length.
+fn c_compress_into(dst: u8[>..]&, data: const u8[:], level: i64) -> i64 / { Foreign } {
+    var len: u64 = dst.len as u64;
+    if c_compress2(dst[0], len, data[0], data.len as u64, level as i32) != 0 { abort("compress2 failed"); }
+    return len as i64;
+}
 
-    let pct1 = (c1_len * 1000) / n;
-    let pct6 = (c6_saved.len * 1000) / n;
-    let pct9 = (c9_len * 1000) / n;
+fn c_run(data: const u8[:]) -> Result / { Clock, Foreign } {
+    let n = data.len;
+    let nu = n as u64;
+    var r = Result {};
 
-    print(f"=== Workload: {name} ({n} bytes) ===");
-    print(f"  Honk ports/zlib:  adler32={adler_mbs} MB/s  crc32={crc_mbs} MB/s  inflate={unc_mbs} MB/s");
-    print(f"                    L1={c1_mbs} MB/s ({c1_len} B, {pct1 / 10}.{pct1 % 10}%)  L6={c6_mbs} MB/s ({c6_saved.len} B, {pct6 / 10}.{pct6 % 10}%)  L9={c9_mbs} MB/s ({c9_len} B, {pct9 / 10}.{pct9 % 10}%)");
+    var adler_sink = c_adler32_z(1, data[0], nu);
+    var t = Clock::clock_ns();
+    for i in ADLER_ITERS { adler_sink ^= c_adler32_z(1, data[0], nu); }
+    r.adler = mbs(n, ADLER_ITERS, Clock::clock_ns() - t);
 
-    if py.len > 0 {
-        var py_out: u8[>..] = [];
-        var py_err: u8[>..] = [];
-        var argv: const u8[:][>..] = [py, "-c", PY_BENCH];
-        match Process::run(argv[..], data, py_out, py_err) {
-            Ok status => {
-                if status.value == 0 {
-                    var end = py_out.len;
-                    while end > 0 && (py_out[end - 1] == '\n' || py_out[end - 1] == '\r') { end--; }
-                    print(f"  C zlib (ref):     [adler32 crc32 L1_MB/s L1_B L6_MB/s L6_B L9_MB/s L9_B inflate_MB/s] = {py_out[..end]}");
-                }
-            },
-            Err _ => {},
-        }
+    var crc_sink = c_crc32_z(0, data[0], nu);
+    t = Clock::clock_ns();
+    for i in CRC_ITERS { crc_sink ^= c_crc32_z(0, data[0], nu); }
+    r.crc = mbs(n, CRC_ITERS, Clock::clock_ns() - t);
+    if adler_sink == 0xffffffff && crc_sink == 0xffffffff { abort("unreachable sink"); }
+
+    // Buffers are sized once, outside the timed loops.
+    var dst: u8[>..] = [];
+    dst.resize(c_compressBound(nu) as i64, 0);
+
+    r.l1_len = c_compress_into(dst, data, 1);
+    t = Clock::clock_ns();
+    for i in C1_ITERS { c_compress_into(dst, data, 1); }
+    r.l1 = mbs(n, C1_ITERS, Clock::clock_ns() - t);
+
+    r.l9_len = c_compress_into(dst, data, 9);
+    t = Clock::clock_ns();
+    for i in C9_ITERS { c_compress_into(dst, data, 9); }
+    r.l9 = mbs(n, C9_ITERS, Clock::clock_ns() - t);
+
+    t = Clock::clock_ns();
+    for i in C6_ITERS { c_compress_into(dst, data, 6); }
+    r.l6 = mbs(n, C6_ITERS, Clock::clock_ns() - t);
+    r.l6_len = c_compress_into(dst, data, 6);
+
+    var dec: u8[>..] = [];
+    dec.resize(n, 0);
+    var dec_len: u64 = nu;
+    if c_uncompress(dec[0], dec_len, dst[0], r.l6_len as u64) != 0 || dec_len != nu || dec != data {
+        abort("C uncompress warmup failed");
     }
+    t = Clock::clock_ns();
+    for i in UNC_ITERS {
+        dec_len = nu;
+        if c_uncompress(dec[0], dec_len, dst[0], r.l6_len as u64) != 0 || dec_len != nu { abort("C uncompress failed"); }
+    }
+    r.inflate = mbs(n, UNC_ITERS, Clock::clock_ns() - t);
+    return r;
+}
+
+fn report(who: const u8[:], r: Result, n: i64) / { Stdio } {
+    print(f"  {who}  adler32={r.adler} MB/s  crc32={r.crc} MB/s  inflate={r.inflate} MB/s");
+    print(f"              L1={r.l1} MB/s ({pct(r.l1_len, n)})  L6={r.l6} MB/s ({pct(r.l6_len, n)})  L9={r.l9} MB/s ({pct(r.l9_len, n)})");
+}
+
+fn run_workload(name: const u8[:], raw_in: const u8[:]) / { Stdio, Clock, Foreign } {
+    let data = if raw_in.len > BENCH_SIZE { raw_in[..BENCH_SIZE] } else { raw_in };
+    print(f"=== Workload: {name} ({data.len} bytes) ===");
+    report("Honk ports/zlib:", honk_run(data), data.len);
+    report("C zlib 1.4:     ", c_run(data), data.len);
 }
 
 program main(args: const u8[:][:]) / { Os, Foreign } {
-    let py = find_python();
+    let version = ffi::cstr(c_zlibVersion());
+    if version != "1.4" {
+        print(f"oracle is zlib {version}, pinned 1.4: see ports/oracles.py");
+        exit(1);
+    }
 
     var w_text: u8[>..] = [];
     make_text_workload(w_text);
-    run_workload("structured-logs-1MB", w_text, py);
+    run_workload("structured-logs-1MB", w_text);
 
     var w_rep: u8[>..] = [];
     make_repetitive_workload(w_rep);
-    run_workload("repetitive-phrases-1MB", w_rep, py);
+    run_workload("repetitive-phrases-1MB", w_rep);
 
     var w_bin: u8[>..] = [];
     make_binary_workload(w_bin);
-    run_workload("mixed-binary-1MB", w_bin, py);
+    run_workload("mixed-binary-1MB", w_bin);
 }

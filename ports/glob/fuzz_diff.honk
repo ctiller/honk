@@ -1,0 +1,586 @@
+// Differential fuzzer for `ports/glob` against musl 1.2.6's `fnmatch` and
+// `glob`, run out of process by ports/glob/oracle/musl_glob.c (found on
+// PATH; other musl versions are refused).
+//
+//   eval "$(python3 -I ports/oracles.py musl)"    # builds bin/musl_glob, puts it on PATH
+//   ./target/release/honk0 build --release ports/glob/fuzz_diff.honk -o /tmp/glob_fuzz
+//   /tmp/glob_fuzz [seed] [iterations] [glob_iterations] [tmpdir]
+//
+// Defaults: seed 1, 1000000 random fnmatch cases, 20000 glob cases, /tmp.
+// fnmatch: every pattern of up to 3 bytes over a 15-byte alphabet against
+// every string of up to 3 bytes over a 10-byte one, under all 32 flag sets;
+// then random cases: grammar-built patterns (escapes, brackets with ranges,
+// classes, equivalence classes, collating symbols, malformed forms, bytes
+// above 0x7f) against random strings and strings built to match them, and
+// fully random bytes. glob: random trees of names with wildcard bytes in
+// them, built with `Fs` under <tmpdir>/honk-glob-fuzz-<seed> and removed
+// afterwards, globbed with random patterns, absolute and relative to the
+// tree (both processes chdir there), under random GLOB_MARK/NOCHECK/
+// NOESCAPE/PERIOD flags. Cases go to musl_glob in batches, one process per
+// batch; the first mismatch prints a reproducer and exits 1.
+
+import std;
+import os;
+import binary;
+import .glob;
+
+extern fn c_chdir(path: u8&) -> i32 = "chdir";
+
+let PAT_ALPHA = "ab.\\/*?[]!^-:A\xe9";
+let STR_ALPHA = "ab./\\-A[]\xe9";
+let CHARS = "ab.A-:/!^][\\Bz0 *?\t\x7f\xe9\xff";
+let CLASSES: const u8[:][16] = [
+    "alpha", "upper", "lower", "digit", "punct", "space", "alnum", "xdigit",
+    "blank", "cntrl", "graph", "print", "bogus", "", "Alpha", "alphaz",
+];
+let NAME_ALPHA = "ab.A-[]*?\\!";
+let BATCH: i64 = 20000;
+let GLOB_BATCH: i64 = 500;
+
+fn hex(out: u8[>..]&, s: const u8[:]) {
+    for b in s { format_uint(out, b, 16, 2, '0'); }
+}
+
+fn put_u32(out: u8[>..]&, v: i64) {
+    for k in 4 { out.push((v >> (8 * k)) as! u8); }
+}
+
+fn put_str(out: u8[>..]&, s: const u8[:]) {
+    put_u32(out, s.len);
+    out.append(s);
+}
+
+// The u32 at *at in data, advancing past it.
+fn get_u32(data: const u8[:], at: i64&) -> i64 {
+    let v = binary::u32le(data, at) as i64;
+    at += 4;
+    return v;
+}
+
+// Runs musl_glob on a batch of requests, appending its answers to out.
+fn oracle(input: const u8[:], out: u8[>..]&) / { Process, Stdio } {
+    var err: u8[>..] = [];
+    var argv: const u8[:][>..] = ["musl_glob"];
+    match Process::run(argv, input, out, err) {
+        Ok status => {
+            if status.value != 0 {
+                print(f"musl_glob exited with status {status.value}: {err}");
+                exit(2);
+            }
+        },
+        Err e => {
+            print("musl_glob is not on PATH: run eval \"$(python3 -I ports/oracles.py musl)\"");
+            exit(2);
+        },
+    }
+}
+
+// Exits unless musl_glob was built against musl 1.2.6.
+fn require_version() / { Process, Stdio } {
+    var out: u8[>..] = [];
+    oracle("V", out);
+    var at = 0;
+    let n = if out.len >= 4 { get_u32(out, at) } else { 0 };
+    let v = if 4 + n <= out.len { out[4..4 + n] } else { out[..0] };
+    if v != "1.2.6" {
+        print(f"musl_glob is built against musl \"{v}\", not 1.2.6: rebuild it with ports/oracles.py");
+        exit(2);
+    }
+}
+
+fn pick(r: rng&, s: const u8[:]) -> u8 { s[rand_int(r, s.len)] }
+
+// Appends a bracket expression, sometimes malformed.
+fn gen_bracket(r: rng&, out: u8[>..]&) {
+    out.push('[');
+    let neg = rand_int(r, 4);
+    if neg == 0 { out.push('!'); } else if neg == 1 { out.push('^'); }
+    if rand_int(r, 5) == 0 { out.push(']'); }
+    if rand_int(r, 8) == 0 { out.push('-'); }
+    for k in rand_int(r, 4) {
+        let kind = rand_int(r, 11);
+        if kind < 4 {
+            out.push(pick(r, CHARS));
+        } else if kind < 6 {
+            out.push(pick(r, CHARS));
+            out.push('-');
+            out.push(pick(r, CHARS));
+        } else if kind == 6 {
+            out.append("[:");
+            out.append(CLASSES[rand_int(r, 16)]);
+            if rand_int(r, 8) != 0 { out.append(":]"); }
+        } else if kind == 7 {
+            out.append("[=");
+            out.push(pick(r, CHARS));
+            if rand_int(r, 6) != 0 { out.append("=]"); }
+        } else if kind == 8 {
+            out.append("[.");
+            out.push(pick(r, CHARS));
+            if rand_int(r, 6) == 0 { out.push(pick(r, CHARS)); }
+            if rand_int(r, 6) != 0 { out.append(".]"); }
+            if rand_int(r, 3) == 0 {
+                out.push('-');
+                out.push(pick(r, CHARS));
+            }
+        } else if kind == 9 {
+            // A range ending where a class or symbol opens.
+            out.push(pick(r, CHARS));
+            out.append("-[");
+            out.push(pick(r, ":.="));
+            out.append(CLASSES[rand_int(r, 4)]);
+            if rand_int(r, 4) != 0 { out.append(":]"); }
+        } else {
+            out.push('\\');
+            if rand_int(r, 8) != 0 { out.push(pick(r, CHARS)); }
+        }
+    }
+    if rand_int(r, 8) != 0 { out.push(']'); }
+}
+
+// A grammar-built pattern in `pat` and, token by token, a string in `like`
+// that tends to match it.
+fn gen_pattern(r: rng&, pat: excl u8[>..]&, like: excl u8[>..]&) {
+    pat.clear();
+    like.clear();
+    for t in rand_int(r, 7) {
+        let kind = rand_int(r, 12);
+        if kind < 4 {
+            let c = pick(r, CHARS);
+            pat.push(c);
+            like.push(c);
+        } else if kind < 6 {
+            pat.push('*');
+            for k in rand_int(r, 3) { like.push(pick(r, STR_ALPHA)); }
+        } else if kind == 6 {
+            pat.push('?');
+            like.push(pick(r, STR_ALPHA));
+        } else if kind == 7 {
+            let c = pick(r, CHARS);
+            pat.push('\\');
+            pat.push(c);
+            like.push(c);
+        } else if kind < 10 {
+            gen_bracket(r, pat);
+            like.push(pick(r, CHARS));
+        } else if kind == 10 {
+            pat.push('/');
+            like.push('/');
+        } else {
+            pat.push(pick(r, PAT_ALPHA));
+            like.push(pick(r, STR_ALPHA));
+        }
+    }
+    if rand_int(r, 20) == 0 { pat.push('\\'); }
+    // Mutate the string now and then.
+    if like.len > 0 && rand_int(r, 4) == 0 { like[rand_int(r, like.len)] = pick(r, CHARS); }
+    if rand_int(r, 6) == 0 { like.append("/x"); }
+}
+
+fn report_fnmatch(seed: u64, iter: i64, pat: const u8[:], s: const u8[:], flags: i64, h: bool, c: bool) {
+    var msg: u8[>..] = [];
+    format(msg, f"MISMATCH fnmatch seed={seed} iteration={iter} flags={flags} pattern=");
+    hex(msg, pat);
+    msg.append(" string=");
+    hex(msg, s);
+    format(msg, f" honk={h} musl={c}");
+    print(msg);
+    exit(1);
+}
+
+// All strings of up to 3 bytes over `alpha`, as `text` and `ends`.
+fn all_strings(alpha: const u8[:], text: u8[>..]&, ends: i64[>..]&) {
+    ends.push(0);
+    for a in alpha {
+        text.push(a);
+        ends.push(text.len);
+    }
+    for a in alpha {
+        for b in alpha {
+            text.push(a);
+            text.push(b);
+            ends.push(text.len);
+        }
+    }
+    for a in alpha {
+        for b in alpha {
+            for c in alpha {
+                text.push(a);
+                text.push(b);
+                text.push(c);
+                ends.push(text.len);
+            }
+        }
+    }
+}
+
+fn entry(text: const u8[:], ends: const i64[:], i: i64) -> const u8[:] {
+    let start = if i == 0 { 0 } else { ends[i - 1] };
+    return text[start..ends[i]];
+}
+
+// Every pattern against every string under every flag set: one 'S'
+// request per pattern. Returns the cases, how many matched, and how many
+// musl left undefined.
+fn exhaustive(seed: u64) -> i64, i64, i64 / { Process, Stdio } {
+    var pt: u8[>..] = [];
+    var pe: i64[>..] = [];
+    var st: u8[>..] = [];
+    var se: i64[>..] = [];
+    all_strings(PAT_ALPHA, pt, pe);
+    all_strings(STR_ALPHA, st, se);
+    var strs: u8[>..] = [];
+    put_u32(strs, se.len);
+    for j in se.len { put_str(strs, entry(st, se, j)); }
+    var req: u8[>..] = [];
+    for i in pe.len {
+        req.push('S');
+        put_str(req, entry(pt, pe, i));
+        req.append(strs);
+    }
+    var ans: u8[>..] = [];
+    oracle(req, ans);
+    var at = 0;
+    var count = 0;
+    var hits = 0;
+    var undefined = 0;
+    for i in pe.len {
+        let p = entry(pt, pe, i);
+        for j in se.len {
+            let s = entry(st, se, j);
+            let matches = get_u32(ans, at);
+            let undef = get_u32(ans, at);
+            for flags in 32 {
+                count++;
+                if ((undef >> flags) & 1) != 0 {
+                    undefined++;
+                    continue;
+                }
+                let c = ((matches >> flags) & 1) != 0;
+                if glob::fnmatch(p, s, flags) != c { report_fnmatch(seed, -1, p, s, flags, !c, c); }
+                if c { hits++; }
+            }
+        }
+    }
+    return count, hits, undefined;
+}
+
+// Returns how many cases matched and how many musl left undefined.
+fn random_fnmatch(seed: u64, iterations: i64) -> i64, i64 / { Process, Stdio } {
+    var hits = 0;
+    var undefined = 0;
+    var r = rng { s: seed };
+    var pat: u8[>..] = [];
+    var like: u8[>..] = [];
+    var s: u8[>..] = [];
+    var done = 0;
+    while done < iterations {
+        let n = min(BATCH, iterations - done);
+        var req: u8[>..] = [];
+        var pt: u8[>..] = [];
+        var pe: i64[>..] = [];
+        var st: u8[>..] = [];
+        var se: i64[>..] = [];
+        var fl: i64[>..] = [];
+        for k in n {
+            let flags = rand_int(r, 32);
+            if ((done + k) & 3) == 3 {
+                // Fully random bytes, NUL included: both sides stop at it.
+                pat.clear();
+                s.clear();
+                for q in rand_int(r, 12) { pat.push(rand_int(r, 256) as! u8); }
+                for q in rand_int(r, 12) { s.push(rand_int(r, 256) as! u8); }
+            } else {
+                gen_pattern(r, excl pat, excl like);
+                s.clear();
+                if ((done + k) & 3) == 2 {
+                    for q in rand_int(r, 9) { s.push(pick(r, STR_ALPHA)); }
+                } else {
+                    s.append(like);
+                }
+            }
+            req.push('F');
+            put_u32(req, flags);
+            put_str(req, pat);
+            put_str(req, s);
+            pt.append(pat);
+            pe.push(pt.len);
+            st.append(s);
+            se.push(st.len);
+            fl.push(flags);
+        }
+        var ans: u8[>..] = [];
+        oracle(req, ans);
+        for k in n {
+            let p = entry(pt, pe, k);
+            let t = entry(st, se, k);
+            if ans[k] == 2 {
+                undefined++;
+                continue;
+            }
+            let c = ans[k] == 0;
+            if glob::fnmatch(p, t, fl[k]) != c { report_fnmatch(seed, done + k, p, t, fl[k], !c, c); }
+            if c { hits++; }
+        }
+        done += n;
+    }
+    return hits, undefined;
+}
+
+// ---- glob ----------------------------------------------------------------
+
+// Paths under root, parents before children, as lines.
+fn tree_paths(root: const u8[:], out: u8[>..]&) / { Fs } {
+    var queue: u8[>..] = [];
+    queue.append(root);
+    queue.push('\n');
+    var start = 0;
+    var i = 0;
+    while i < queue.len {
+        if queue[i] == '\n' {
+            var dir: u8[>..] = [];
+            dir.append(queue[start..i]);
+            start = i + 1;
+            out.append(dir);
+            out.push('\n');
+            if Fs::is_dir(dir) {
+                match Fs::list_dir(dir) {
+                    Ok listing => {
+                        var s0 = 0;
+                        for j in listing.value.len {
+                            if listing.value[j] == '\n' {
+                                format(queue, f"{dir}/{listing.value[s0..j]}\n");
+                                s0 = j + 1;
+                            }
+                        }
+                    },
+                    Err e => {},
+                }
+            }
+        }
+        i++;
+    }
+}
+
+// Removes root and everything under it.
+fn remove_tree(root: const u8[:]) / { Fs } {
+    if !Fs::is_dir(root) { return; }
+    var paths: u8[>..] = [];
+    tree_paths(root, paths);
+    var ends: i64[>..] = [];
+    for c, i in paths {
+        if c == '\n' { ends.push(i); }
+    }
+    var k = ends.len - 1;
+    while k >= 0 {
+        let start = if k == 0 { 0 } else { ends[k - 1] + 1 };
+        let p = paths[start..ends[k]];
+        if Fs::is_dir(p) { Fs::delete_dir(p); } else { Fs::delete_file(p); }
+        k--;
+    }
+}
+
+fn gen_name(r: rng&, out: u8[>..]&) {
+    if rand_int(r, 6) == 0 { out.push('.'); }
+    for k in rand_int(r, 3) + 1 { out.push(pick(r, NAME_ALPHA)); }
+}
+
+// A random tree of files and directories under root, its names in `names`.
+fn build_tree(r: rng&, root: const u8[:], names: u8[>..]&) / { Fs } {
+    var dirs: u8[>..] = [];
+    dirs.append(root);
+    dirs.push('\n');
+    var start = 0;
+    var depth_of: i64[>..] = [0];
+    var d = 0;
+    var i = 0;
+    while i < dirs.len {
+        if dirs[i] == '\n' {
+            var dir: u8[>..] = [];
+            dir.append(dirs[start..i]);
+            start = i + 1;
+            let depth = depth_of[d];
+            d++;
+            for k in rand_int(r, 6) {
+                var name: u8[>..] = [];
+                gen_name(r, name);
+                if name == "." || name == ".." { continue; }
+                let path = f"{dir}/{name}";
+                if Fs::is_dir(path) || Fs::file_exists(path) { continue; }
+                names.append(name);
+                names.push('\n');
+                if depth < 3 && rand_int(r, 5) < 2 {
+                    Fs::make_dir(path);
+                    format(dirs, f"{path}\n");
+                    depth_of.push(depth + 1);
+                } else {
+                    Fs::write_file(path, "");
+                }
+            }
+        }
+        i++;
+    }
+}
+
+// A glob pattern component.
+fn gen_component(r: rng&, names: const u8[:], out: u8[>..]&) {
+    if rand_int(r, 4) == 0 && names.len > 0 {
+        // An existing name, maybe with a byte swapped for a wildcard.
+        var at = rand_int(r, names.len);
+        while at > 0 && names[at - 1] != '\n' { at--; }
+        let first = out.len;
+        while names[at] != '\n' {
+            out.push(names[at]);
+            at++;
+        }
+        if rand_int(r, 2) == 0 && out.len > first {
+            out[first + rand_int(r, out.len - first)] = pick(r, "*?");
+        }
+        return;
+    }
+    for t in rand_int(r, 4) + 1 {
+        let kind = rand_int(r, 10);
+        if kind < 4 {
+            out.push(pick(r, NAME_ALPHA));
+        } else if kind < 6 {
+            out.push('*');
+        } else if kind == 6 {
+            out.push('?');
+        } else if kind == 7 {
+            out.push('\\');
+            out.push(pick(r, NAME_ALPHA));
+        } else {
+            gen_bracket(r, out);
+        }
+    }
+}
+
+fn chdir(path: const u8[:]) / { Foreign } {
+    var b: u8[>..] = [];
+    b.append(path);
+    b.push(0);
+    if c_chdir(b[0]) != 0 { abort("chdir failed"); }
+}
+
+// Globs one batch of random patterns over the tree at root; returns how
+// many found anything.
+fn glob_batch(r: rng&, seed: u64, first: i64, n: i64, root: const u8[:], names: const u8[:]) -> i64 / { Os, Foreign } {
+    let publics: i64[4] = [glob::GLOB_MARK, glob::GLOB_NOCHECK, glob::GLOB_NOESCAPE, glob::GLOB_PERIOD];
+    var req: u8[>..] = [];
+    var pt: u8[>..] = [];
+    var pe: i64[>..] = [];
+    var fl: i64[>..] = [];
+    var pat: u8[>..] = [];
+    for k in n {
+        pat.clear();
+        let absolute = rand_int(r, 2) == 0;
+        if absolute {
+            pat.append(root);
+            pat.push('/');
+        }
+        for c in rand_int(r, 4) + 1 {
+            if c > 0 {
+                pat.push('/');
+                if rand_int(r, 12) == 0 { pat.push('/'); }
+            }
+            gen_component(r, names, pat);
+        }
+        if rand_int(r, 6) == 0 { pat.push('/'); }
+        // A relative pattern opening with "\\/" would glob the real root.
+        if !absolute && pat.len > 1 && pat[0] == '\\' && pat[1] == '/' { pat[0] = 'a'; }
+        var flags = 0;
+        for f in publics {
+            if rand_int(r, 3) == 0 { flags |= f; }
+        }
+        req.push('G');
+        put_u32(req, flags);
+        put_str(req, root);
+        put_str(req, pat);
+        pt.append(pat);
+        pe.push(pt.len);
+        fl.push(flags);
+    }
+    var ans: u8[>..] = [];
+    oracle(req, ans);
+    var at = 0;
+    var hits = 0;
+    for k in n {
+        let p = entry(pt, pe, k);
+        let cs = get_u32(ans, at);
+        var c: u8[>..] = [];
+        for q in get_u32(ans, at) {
+            let len = get_u32(ans, at);
+            c.append(ans[at..at + len]);
+            c.push('\n');
+            at += len;
+        }
+        var h: u8[>..] = [];
+        let hs = glob::glob(h, p, fl[k]);
+        if hs != cs || h != c {
+            var msg: u8[>..] = [];
+            format(msg, f"MISMATCH glob seed={seed} iteration={first + k} flags={fl[k]} cwd={root} pattern=");
+            hex(msg, p);
+            format(msg, f" ({p})\nhonk status {hs}:\n{h}musl status {cs}:\n{c}");
+            print(msg);
+            exit(1);
+        }
+        if cs == 0 { hits++; }
+    }
+    return hits;
+}
+
+// Returns how many cases found anything.
+fn fuzz_glob(seed: u64, iterations: i64, tmp: const u8[:]) -> i64 / { Os, Foreign } {
+    var r = rng { s: seed ^ 0x9e3779b97f4a7c15 };
+    let base = f"{tmp}/honk-glob-fuzz-{seed}";
+    remove_tree(base);
+    Fs::make_dir(base);
+    // Five single-child levels above the tree keep ".." walks inside base.
+    var root: u8[>..] = [];
+    root.append(base);
+    for k in 5 {
+        root.append("/g");
+        Fs::make_dir(root);
+    }
+    root.append("/t");
+    var names: u8[>..] = [];
+    var hits = 0;
+    var done = 0;
+    while done < iterations {
+        remove_tree(root);
+        Fs::make_dir(root);
+        names.clear();
+        build_tree(r, root, names);
+        chdir(root);
+        let n = min(GLOB_BATCH, iterations - done);
+        hits += glob_batch(r, seed, done, n, root, names);
+        done += n;
+    }
+    chdir(tmp);
+    remove_tree(base);
+    return hits;
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    var seed: u64 = 1;
+    var iterations = 1000000;
+    var glob_iterations = 20000;
+    var tmp: const u8[:] = "/tmp";
+    if args.len > 1 {
+        let v, ok = parse_uint(args[1]);
+        if ok { seed = v; }
+    }
+    if args.len > 2 {
+        let v, ok = parse_int(args[2]);
+        if ok { iterations = v; }
+    }
+    if args.len > 3 {
+        let v, ok = parse_int(args[3]);
+        if ok { glob_iterations = v; }
+    }
+    if args.len > 4 { tmp = args[4]; }
+    require_version();
+    let cases, hits, eundef = exhaustive(seed);
+    let rhits, rundef = random_fnmatch(seed, iterations);
+    let ghits = fuzz_glob(seed, glob_iterations, tmp);
+    print(f"glob fuzz seed {seed}: fnmatch {cases} exhaustive ({hits} match) + {iterations} random ({rhits} match), {eundef + rundef} undefined in musl, glob {glob_iterations} ({ghits} non-empty): all agree with musl 1.2.6");
+}

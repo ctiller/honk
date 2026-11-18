@@ -93,3 +93,92 @@ fn bound_capture(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, r: i64, nf: 
         _ => {},
     }
 }
+
+// Whether the path from Ident x (a holder of type ty) in [lo, hi) of top
+// function t reaches a resizable field of it, by field names.
+fn own_arr_read(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, x: i64, ty: i64, lo: i64, hi: i64) -> bool {
+    var cur = x; var ct = settle(g, ty); var steps = 0;
+    while steps < 8 && ct >= 0 && g.types[ct].k == TK.Struct {
+        var next = -1; var nt = -1;
+        for j in g.toff[t]..g.toff[t + 1] { let k = g.tnodes[j]; match a.nodes[k].e { Dot d => { if d.obj == cur && a.nodes[k].pos >= lo && a.nodes[k].end <= hi { let si = g.structs[g.types[ct].a]; for f in 0..si.n { if name_text(a, src, g.flds[si.first + f].name) == name_text(a, src, d.name) { next = k; nt = settle(g, g.flds[si.first + f].ty); } } } }, _ => {} } }
+        if next < 0 { return false; }
+        // (a view of it, as the direct store would be: not its length)
+        if is_arr(g, nt) { return viewed_whole(g, a, t, next, lo, hi); }
+        cur = next; ct = nt; steps++;
+    }
+    return false;
+}
+
+// Whether array node x, in [lo, hi) of top function t, is read as a view
+// or element (sliced, indexed, or named whole), not only measured
+// (`.len`) or called on.
+fn viewed_whole(g: Prog&, a: hast::Ast&, t: i64, x: i64, lo: i64, hi: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos < lo || a.nodes[k].end > hi { continue; }
+        match a.nodes[k].e {
+            Dot d => { if d.obj == x { continue; } },
+            Slice s => { if s.obj == x { return true; } },
+            Index i => { if i.obj == x { return true; } },
+            _ => {},
+        }
+    }
+    // (named only through fields of it: its length, or a method)
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e { Dot d => { if d.obj == x && a.nodes[k].pos >= lo && a.nodes[k].end <= hi { return false; } }, _ => {} }
+    }
+    return true;
+}
+
+// What nested function nf's call e gives its parameters, which value v
+// in its body names (by declaration), captured holder h now holds: the
+// argument's storage, lent to a reference, or what a view argument views
+// (§5.1, §7.5; each call stores what it is given). By declaration: a
+// local of the body shadowing the parameter is not it.
+fn call_arg_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64, h: i64, t: i64, v: i64) {
+    var args = hast::List { first: 0, n: 0 };
+    match a.nodes[e].e { Call c => { args = c.args; }, _ => { return; } }
+    let fi = g.fns[nf];
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos < a.nodes[v].pos || a.nodes[k].end > a.nodes[v].end { continue; }
+        var tok = -1;
+        match a.nodes[k].e { Ident q => { if q.name.parts == 1 && !q.name.global { tok = q.name.tok; } }, _ => {} }
+        if tok < 0 { continue; }
+        for p in 0..fi.n {
+            if p >= args.n { continue; }
+            // (by declaration where the read was resolved to one; a local
+            // of the body shadowing the parameter is not it)
+            let dk = if k < g.ndecl.len { g.ndecl[k] } else { -1 };
+            if dk >= 0 && dk != g.pinfo[fi.first + p].name { continue; }
+            if dk < 0 && (!same_name(a, src, g.pinfo[fi.first + p].name, tok) || shadowed_at(g, a, src, t, body_pos(g, a, nf), a.nodes[k].pos, tok)) { continue; }
+            let x = strip_excl(a, hast::at(a, args, p));
+            let pt = g.types[settle(g, g.pinfo[fi.first + p].ty)];
+            if pt.k == TK.Ref && is_place(g, a, x) { add_store(g, h, owner(g, a, x)); }
+            if holds_view(g, settle(g, g.pinfo[fi.first + p].ty)) || pt.k == TK.Ref { add_store(g, h, root(g, a, x)); }
+        }
+    }
+}
+
+// Where nested function nf's body starts (-1: anywhere).
+fn body_pos(g: Prog&, a: hast::Ast&, nf: i64) -> i64 { let b = fn_body(g, a, nf); return if b >= 0 { a.nodes[b].pos } else { -1 }; }
+
+// A value of a local given for f's by-value parameter d, holding writable
+// references to holders: what f stores from the parameters in sm into d
+// lands in what those references name, the locals the value is rooted in
+// (§5.1, §9.2).
+fn held_ref_stores(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
+    let pr = place_root(a, strip_lend(a, dx));
+    let k0 = if pr >= 0 { scope_of(g, pr) } else { -1 };
+    if k0 < 0 { return; }
+    let h = g.scopes[k0];
+    var rs: i64[>..] = [h.rdepth, h.rname, h.rdepth2, h.rname2];
+    var x = h.xr;
+    while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
+    var i = 0;
+    while i < rs.len {
+        if rs[i + 1] >= 0 { for j in 0..g.scopes.len { let s = g.scopes[j]; if s.name == rs[i + 1] && s.depth == rs[i] && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, f, recv, args, d, sm, j); } } }
+        i += 2;
+    }
+}

@@ -1,0 +1,303 @@
+// fnmatch(3): a port of musl 1.2.6 src/regex/fnmatch.c (Rich Felker's "Sea
+// of Stars" matcher) as it runs in the C locale, where MB_CUR_MAX is 1:
+// every byte is one character, bytes 0x80..0xff decode to 0xdf80..0xdfff,
+// which no class holds and case folding leaves alone.
+
+namespace glob;
+
+import std;
+
+pub let FNM_PATHNAME: i64 = 1;
+pub let FNM_NOESCAPE: i64 = 2;
+pub let FNM_PERIOD: i64 = 4;
+pub let FNM_LEADING_DIR: i64 = 8;
+pub let FNM_CASEFOLD: i64 = 16;
+
+// pat_next's results besides a character.
+let END: i64 = 0;
+let BRACKET: i64 = -3;
+let QUESTION: i64 = -4;
+let STAR: i64 = -5;
+
+// C's (size_t)-1: no length bound, only the NUL.
+let UNBOUNDED: i64 = 1 << 62;
+
+// The byte at i, or the C string's NUL past the end.
+fn at(s: const u8[:], i: i64) -> u8 {
+    if i < s.len { return s[i]; }
+    return 0;
+}
+
+// mbtowc in the C locale.
+fn wc(b: u8) -> i64 {
+    if b < 0x80 { return b; }
+    return 0xdf00 + b as i64;
+}
+
+// The prefix before the first NUL: C sees no further.
+fn cstr(s: const u8[:]) -> const u8[:] {
+    for i in s.len {
+        if s[i] == 0 { return s[..i]; }
+    }
+    return s;
+}
+
+// The next character of str from i with at most n left: it and its length.
+fn str_next(s: const u8[:], i: i64, n: i64) -> i64, i64 {
+    if n == 0 { return 0, 0; }
+    return wc(at(s, i)), 1;
+}
+
+// The next token of pat from i with at most m left: a character, END,
+// BRACKET, QUESTION or STAR, and its length.
+fn pat_next(pat: const u8[:], i: i64, m: i64, flags: i64) -> i64, i64 {
+    if m == 0 || at(pat, i) == 0 { return END, 0; }
+    let c = pat[i];
+    if c == '\\' && at(pat, i + 1) != 0 && (flags & FNM_NOESCAPE) == 0 { return wc(pat[i + 1]), 2; }
+    if c == '[' {
+        var k = 1;
+        if k < m && (at(pat, i + k) == '^' || at(pat, i + k) == '!') { k++; }
+        if k < m && at(pat, i + k) == ']' { k++; }
+        while k < m && at(pat, i + k) != 0 && at(pat, i + k) != ']' {
+            let z = at(pat, i + k + 1);
+            if k + 1 < m && z != 0 && at(pat, i + k) == '[' && (z == ':' || z == '.' || z == '=') {
+                k += 2;
+                if k < m && at(pat, i + k) != 0 { k++; }
+                while k < m && at(pat, i + k) != 0 && (at(pat, i + k - 1) != z || at(pat, i + k) != ']') { k++; }
+                if k == m || at(pat, i + k) == 0 { break; }
+            }
+            k++;
+        }
+        // Unterminated: the '[' is an ordinary character.
+        if k == m || at(pat, i + k) == 0 { return '[', 1; }
+        return BRACKET, k + 1;
+    }
+    if c == '*' { return STAR, 1; }
+    if c == '?' { return QUESTION, 1; }
+    return wc(c), 1;
+}
+
+// towupper, else towlower: only ASCII letters change in the C locale.
+fn casefold(k: i64) -> i64 {
+    if k >= 'a' && k <= 'z' { return k - 32; }
+    if k >= 'A' && k <= 'Z' { return k + 32; }
+    return k;
+}
+
+// wctype(3): 1..12, or 0 for a name it does not know.
+fn class_id(name: const u8[:]) -> i64 {
+    if name == "alnum" { return 1; }
+    if name == "alpha" { return 2; }
+    if name == "blank" { return 3; }
+    if name == "cntrl" { return 4; }
+    if name == "digit" { return 5; }
+    if name == "graph" { return 6; }
+    if name == "lower" { return 7; }
+    if name == "print" { return 8; }
+    if name == "punct" { return 9; }
+    if name == "space" { return 10; }
+    if name == "upper" { return 11; }
+    if name == "xdigit" { return 12; }
+    return 0;
+}
+
+// iswctype(3) for the characters the C locale decodes to: those above
+// 0x7f are in no class.
+fn in_class(c: i64, id: i64) -> bool {
+    if id == 0 || c > 0x7f { return false; }
+    let digit = c >= '0' && c <= '9';
+    let upper = c >= 'A' && c <= 'Z';
+    let lower = c >= 'a' && c <= 'z';
+    let graph = c >= 0x21 && c <= 0x7e;
+    if id == 1 { return digit || upper || lower; }
+    if id == 2 { return upper || lower; }
+    if id == 3 { return c == ' ' || c == '\t'; }
+    if id == 4 { return c < 0x20 || c == 0x7f; }
+    if id == 5 { return digit; }
+    if id == 6 { return graph; }
+    if id == 7 { return lower; }
+    if id == 8 { return graph || c == ' '; }
+    if id == 9 { return graph && !digit && !upper && !lower; }
+    if id == 10 { return c == ' ' || (c >= '\t' && c <= '\r'); }
+    if id == 11 { return upper; }
+    return digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// Whether k (or its fold) is in the bracket expression at pat[i], which
+// pat_next has found closed. [.x.] and [=x=] match nothing, an unknown
+// [:class:] nothing; a range end is read again as the next element, and a
+// range starts from the last single character (or the opening '[').
+fn match_bracket(pat: const u8[:], i: i64, k: i64, kfold: i64) -> bool {
+    var p = i + 1;
+    var inv = false;
+    if at(pat, p) == '^' || at(pat, p) == '!' {
+        inv = true;
+        p++;
+    }
+    if at(pat, p) == ']' {
+        if k == ']' { return !inv; }
+        p++;
+    } else if at(pat, p) == '-' {
+        if k == '-' { return !inv; }
+        p++;
+    }
+    var w = wc(pat[p - 1]);
+    // musl would read past the NUL beyond here; pat_next's scan keeps
+    // this one from getting there, so the guards only end a loop.
+    while at(pat, p) != ']' {
+        if p >= pat.len { return false; }
+        if pat[p] == '-' && at(pat, p + 1) != ']' {
+            if p + 1 >= pat.len { return false; }
+            let w2 = wc(pat[p + 1]);
+            if w <= w2 && ((k >= w && k <= w2) || (kfold >= w && kfold <= w2)) { return !inv; }
+            p++;
+            continue;
+        }
+        let z = at(pat, p + 1);
+        if pat[p] == '[' && (z == ':' || z == '.' || z == '=') {
+            let p0 = p + 2;
+            p += 3;
+            while at(pat, p - 1) != z || at(pat, p) != ']' {
+                if p >= pat.len { return false; }
+                p++;
+            }
+            if z == ':' && p - 1 - p0 < 16 {
+                let id = class_id(pat[p0..p - 1]);
+                if in_class(k, id) || in_class(kfold, id) { return !inv; }
+            }
+            p++;
+            continue;
+        }
+        w = wc(pat[p]);
+        if w == k || w == kfold { return !inv; }
+        p++;
+    }
+    return inv;
+}
+
+// Whether token c (BRACKET at pat[i], QUESTION or a character) matches k.
+fn token_matches(pat: const u8[:], i: i64, c: i64, k: i64, flags: i64) -> bool {
+    let kfold = if (flags & FNM_CASEFOLD) != 0 { casefold(k) } else { k };
+    if c == BRACKET { return match_bracket(pat, i, k, kfold); }
+    return c == QUESTION || k == c || kfold == c;
+}
+
+// fnmatch_internal: pat[pi..] (at most m bytes) against str[si..] (at
+// most n): a head up to the first star, a tail after the last, and the
+// star-separated components between found leftmost in turn.
+fn match_internal(pat: const u8[:], pi0: i64, m0: i64, str: const u8[:], si0: i64, n0: i64, flags: i64) -> bool {
+    var pi = pi0;
+    var m = m0;
+    var si = si0;
+    var n = n0;
+    if (flags & FNM_PERIOD) != 0 && at(str, si) == '.' && at(pat, pi) != '.' { return false; }
+    loop {
+        let c, pinc = pat_next(pat, pi, m, flags);
+        if c == STAR {
+            pi++;
+            m--;
+            break;
+        }
+        let k, sinc = str_next(str, si, n);
+        if k <= 0 { return c == END; }
+        si += sinc;
+        n -= sinc;
+        if !token_matches(pat, pi, c, k, flags) { return false; }
+        pi += pinc;
+        m -= pinc;
+    }
+
+    let endpat = pi + min(m, pat.len - pi);
+    // The last star, and how many characters the tail after it needs.
+    var ptail = pi;
+    var tailcnt = 0;
+    var p = pi;
+    while p < endpat {
+        let c, pinc = pat_next(pat, p, endpat - p, flags);
+        if c == STAR {
+            tailcnt = 0;
+            ptail = p + 1;
+        } else {
+            tailcnt++;
+        }
+        p += pinc;
+    }
+
+    let endstr = si + min(n, str.len - si);
+    if endstr - si < tailcnt { return false; }
+    let stail = endstr - tailcnt;
+    p = ptail;
+    var s = stail;
+    loop {
+        let c, pinc = pat_next(pat, p, endpat - p, flags);
+        p += pinc;
+        let k, sinc = str_next(str, s, endstr - s);
+        if k <= 0 {
+            if c != END { return false; }
+            break;
+        }
+        s += sinc;
+        if !token_matches(pat, p - pinc, c, k, flags) { return false; }
+    }
+
+    // Each component up to its star, at the first place it fits.
+    while pi < ptail {
+        p = pi;
+        s = si;
+        var star = false;
+        loop {
+            let c, pinc = pat_next(pat, p, ptail - p, flags);
+            p += pinc;
+            if c == STAR {
+                pi = p;
+                si = s;
+                star = true;
+                break;
+            }
+            let k, sinc = str_next(str, s, stail - s);
+            if k == 0 { return false; }
+            if !token_matches(pat, p - pinc, c, k, flags) { break; }
+            s += sinc;
+        }
+        if !star { si++; }
+    }
+    return true;
+}
+
+// Whether `string` matches the shell `pattern` under the FNM_* `flags`, as
+// musl's fnmatch returns 0. As in C, a NUL byte ends either argument.
+pub fn fnmatch(pattern: const u8[:], string: const u8[:], flags: i64) -> bool {
+    let pat = cstr(pattern);
+    let str = cstr(string);
+    if (flags & FNM_PATHNAME) != 0 {
+        // Component by component: an unescaped or escaped '/' in the
+        // pattern against each '/' of the string.
+        var pi = 0;
+        var si = 0;
+        loop {
+            var s = si;
+            while s < str.len && str[s] != '/' { s++; }
+            var p = pi;
+            var c = END;
+            var inc = 0;
+            loop {
+                let c1, inc1 = pat_next(pat, p, UNBOUNDED, flags);
+                c = c1;
+                inc = inc1;
+                if c == END || c == '/' { break; }
+                p += inc;
+            }
+            let sc: i64 = at(str, s);
+            if c != sc && (sc == 0 || (flags & FNM_LEADING_DIR) == 0) { return false; }
+            if !match_internal(pat, pi, p - pi, str, si, s - si, flags) { return false; }
+            if c == END { return true; }
+            si = s + 1;
+            pi = p + inc;
+        }
+    } else if (flags & FNM_LEADING_DIR) != 0 {
+        for s in str.len {
+            if str[s] == '/' && match_internal(pat, 0, UNBOUNDED, str, 0, s, flags) { return true; }
+        }
+    }
+    return match_internal(pat, 0, UNBOUNDED, str, 0, UNBOUNDED, flags);
+}
