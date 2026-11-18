@@ -40,7 +40,12 @@ impl<'a> TypeCheck<'a> {
             let agree = self.scopes[si].breaktype.is_some()
                 && !prior.joinslice
                 && !prior.litint
-                && !prior.litfloat;
+                && !prior.litfloat
+                && !self.is_untyped_empty_array(prior.ty)
+                && !(self.scopes[si].onjoinpath
+                    && prior
+                        .ty
+                        .is_some_and(|t| matches!(self.ast.types[t].kind, TypeKind::Array { .. })));
             let expected = if agree { prior.ty } else { be };
             let unstored = agree
                 && self.copies_branch(be)
@@ -81,12 +86,14 @@ impl<'a> TypeCheck<'a> {
                 prov: v.prov.clone(),
                 ty: v.ty,
                 litint,
-                litlo,
-                lithi,
+                litlo: if v.litelems { v.litlo } else { litlo },
+                lithi: if v.litelems { v.lithi } else { lithi },
                 nonneg,
                 litfloat: self.lit_float(&v),
                 constfrom: v.constfrom,
                 isnull: v.isnull,
+                emptyarr: v.emptyarr,
+                litelems: v.litelems,
                 contents: v.contents.clone(),
                 ..Default::default()
             };
@@ -103,7 +110,7 @@ impl<'a> TypeCheck<'a> {
             exit.joinb = v.joinb;
             exit.fnv = v.fnv.clone();
 
-            if v.emptyarr {
+            if v.emptyarr && !onjoinpath && !onargpath {
                 self.error(val_node, "cannot infer array element type");
             }
             let sc_onjoinpath = self.scopes[si].onjoinpath;
