@@ -671,8 +671,9 @@ pub struct TypeCheck<'a> {
     pub cur: BodyState,
     pub outerbodies: Vec<BodyState>,
     pub growconflicts: Vec<GrowConflict>,
-    pub namedoutside: HashMap<FnSpecId, Vec<VarDefId>>,
-    pub specuses: HashMap<FnSpecId, (i32, Vec<VarDefId>, Vec<FnSpecId>)>,
+    // Captured variable and typed use path; None is a conservative pending use.
+    pub namedoutside: HashMap<FnSpecId, Vec<(VarDefId, Option<NodeId>)>>,
+    pub specuses: HashMap<FnSpecId, (i32, Vec<(VarDefId, Option<NodeId>)>, Vec<FnSpecId>)>,
     pub nested_by_name: HashMap<String, Vec<(usize, usize, FnId)>>,
     pub itemerrors: HashSet<String>,
     pub failedglobals: HashSet<VarDefId>,

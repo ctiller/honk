@@ -274,6 +274,28 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn named_outside(&mut self, spec: FnSpecId, out: &mut Vec<VarDefId>) -> bool {
+        let mut paths = Vec::new();
+        let pending = self.named_paths_outside(spec, &mut paths);
+        // Shrink checking needs a conservative projection of each captured
+        // holder, including every component of a root owner.
+        let mut seen = HashSet::new();
+        for (v, _) in paths {
+            for x in std::iter::once(v).chain(self.ast.vardefs[v].components.iter().copied()) {
+                if seen.insert(x) {
+                    out.push(x);
+                }
+            }
+        }
+        pending
+    }
+
+    // Preserve typed field paths for construction checks; None denotes a
+    // conservative whole-variable use while a specialization is pending.
+    pub fn named_paths_outside(
+        &mut self,
+        spec: FnSpecId,
+        out: &mut Vec<(VarDefId, Option<NodeId>)>,
+    ) -> bool {
         if let Some(cached) = self.namedoutside.get(&spec) {
             out.clone_from(cached);
             return false;
@@ -308,10 +330,12 @@ impl<'a> TypeCheck<'a> {
                     let mut c_seen = HashSet::new();
                     self.each_use(
                         body,
-                        &mut |tc, v, _node| {
+                        &mut |tc, v, node| {
                             let vd = &tc.ast.vardefs[v];
-                            if (vd.is_global || vd.owner_spec != Some(sp)) && v_seen.insert(v) {
-                                sp_vars.push(v);
+                            if (vd.is_global || vd.owner_spec != Some(sp))
+                                && v_seen.insert((v, node))
+                            {
+                                sp_vars.push((v, Some(node)));
                             }
                         },
                         &mut |_tc, callee, _call, _args| {
@@ -333,24 +357,19 @@ impl<'a> TypeCheck<'a> {
         }
 
         let mut seen = HashSet::new();
-        let mut add = |tc: &Self, v: VarDefId, out_vec: &mut Vec<VarDefId>| {
-            if seen.insert(v) {
-                out_vec.push(v);
-            }
-            for &c in &tc.ast.vardefs[v].components {
-                if seen.insert(c) {
-                    out_vec.push(c);
-                }
+        let mut add = |v, path, out_vec: &mut Vec<_>| {
+            if seen.insert((v, path)) {
+                out_vec.push((v, path));
             }
         };
 
-        for &v in &named {
+        for &(v, path) in &named {
             let is_global = self.ast.vardefs[v].is_global;
             let outside_owner = self.ast.vardefs[v]
                 .owner_spec
                 .is_none_or(|os| !walked.contains(&os));
             if is_global || outside_owner {
-                add(self, v, out);
+                add(v, path, out);
             }
         }
 
@@ -359,12 +378,12 @@ impl<'a> TypeCheck<'a> {
             for g in globals {
                 if matches!(&self.ast.nodes[g].kind, NodeKind::VarDecl { .. }) {
                     for &gd in &self.ast.nodes[g].defs {
-                        add(self, gd, out);
+                        add(gd, None, out);
                     }
                 }
             }
             for vd in self.vars.clone() {
-                add(self, vd, out);
+                add(vd, None, out);
             }
         } else {
             self.namedoutside.insert(spec, out.clone());

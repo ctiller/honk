@@ -351,52 +351,62 @@ impl<'a> TypeCheck<'a> {
             },
             &mut |tc, sp, call_node, _args| {
                 let mut named = Vec::new();
-                let pending = tc.named_outside(sp, &mut named);
+                let pending = tc.named_paths_outside(sp, &mut named);
                 let sp_name = tc.ast.functions[tc.ast.fnspecs[sp].sf].name.clone();
-                for v in named {
-                    for b in &built.alts {
-                        let Some(b_root) = b.root else { continue };
-                        if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
-                            continue;
+                for (v, path) in named {
+                    if path.is_some_and(|p| tc.fields_apart(p, lval, target)) {
+                        continue;
+                    }
+                    // A whole-owner use reaches all its components. Projected
+                    // sibling reads were proved disjoint above.
+                    let vars: Vec<_> = std::iter::once(v)
+                        .chain(tc.ast.vardefs[v].components.iter().copied())
+                        .collect();
+                    for v in vars {
+                        for b in &built.alts {
+                            let Some(b_root) = b.root else { continue };
+                            if tc.is_temp(Some(b_root)) || tc.captures_apart(v, b_root) {
+                                continue;
+                            }
+                            let mut root = None;
+                            let may = tc.reaches_built(
+                                v,
+                                ReachesBuiltQuery {
+                                    built: b_root,
+                                    exact: b.exact,
+                                    lval,
+                                    target,
+                                    arr,
+                                },
+                                &mut root,
+                            );
+                            if may == Alias::No {
+                                continue;
+                            }
+                            let refers = tc.ast.vardefs[v].ty.is_some_and(|vt| {
+                                matches!(tc.ast.types[vt].kind, TypeKind::Ref { .. })
+                                    && Some(v) != lvvar
+                            });
+                            let v_name = &tc.ast.vardefs[v].name;
+                            let via = if pending {
+                                format!("{sp_name}, still being checked, may use {v_name}")
+                            } else {
+                                format!("{sp_name} uses {v_name}")
+                            };
+                            let why = if refers {
+                                format!("{via}, which may refer to {what}")
+                            } else {
+                                via
+                            };
+                            reports.borrow_mut().push((
+                                call_node,
+                                may,
+                                root,
+                                b_root,
+                                format!("call {sp_name}"),
+                                why,
+                            ));
                         }
-                        let mut root = None;
-                        let may = tc.reaches_built(
-                            v,
-                            ReachesBuiltQuery {
-                                built: b_root,
-                                exact: b.exact,
-                                lval,
-                                target,
-                                arr,
-                            },
-                            &mut root,
-                        );
-                        if may == Alias::No {
-                            continue;
-                        }
-                        let refers = tc.ast.vardefs[v].ty.is_some_and(|vt| {
-                            matches!(tc.ast.types[vt].kind, TypeKind::Ref { .. })
-                                && Some(v) != lvvar
-                        });
-                        let v_name = &tc.ast.vardefs[v].name;
-                        let via = if pending {
-                            format!("{sp_name}, still being checked, may use {v_name}")
-                        } else {
-                            format!("{sp_name} uses {v_name}")
-                        };
-                        let why = if refers {
-                            format!("{via}, which may refer to {what}")
-                        } else {
-                            via
-                        };
-                        reports.borrow_mut().push((
-                            call_node,
-                            may,
-                            root,
-                            b_root,
-                            format!("call {sp_name}"),
-                            why,
-                        ));
                     }
                 }
             },
