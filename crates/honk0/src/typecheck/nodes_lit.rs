@@ -200,6 +200,9 @@ impl<'a> TypeCheck<'a> {
         }
         self.local_qualifier(&name, n);
         if let Some(vd) = self.lookup_var(&name, &ns, Some(n)) {
+            if self.block_type_hides_var(&name, vd) {
+                self.error(n, format!("{name} is a type, not a value"));
+            }
             self.ast.nodes[n].vdef = Some(vd);
             if self.deferbodies != 0 {
                 self.note_defer_mention(vd);

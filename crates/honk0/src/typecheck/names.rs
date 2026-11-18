@@ -105,10 +105,12 @@ impl<'a> TypeCheck<'a> {
         }
         let q = name.split_once("::")?.0.to_string();
         let mut fb = None;
-        let what = if self
+        let local = self
             .lookup_var(&q, "", None)
-            .is_some_and(|v| !self.ast.vardefs[v].is_global)
-        {
+            .filter(|&v| !self.ast.vardefs[v].is_global);
+        let what = if local.is_some_and(|v| self.block_type_hides_var(&q, v)) {
+            "type"
+        } else if local.is_some() {
             "variable"
         } else if !self.lookup_local_fns(&q, &mut None).is_empty() {
             "function"
@@ -127,6 +129,14 @@ impl<'a> TypeCheck<'a> {
     /// enum or type named `q`, which is in scope throughout the block
     /// (§11.1), whether or not its declaration has been checked.
     fn block_type_named(&self, q: &str) -> bool {
+        if self
+            .frames
+            .last()
+            .and_then(|f| f.decl)
+            .is_some_and(|d| self.declsites[d].local_types.iter().any(|t| t.name == q))
+        {
+            return true;
+        }
         let base = self.frames.last().map_or(0, |f| f.scopebase);
         self.blockpos
             .iter()
@@ -144,6 +154,68 @@ impl<'a> TypeCheck<'a> {
                     };
                     n.is_some_and(|n| n == q)
                 })
+            })
+    }
+
+    pub(super) fn local_type_decl_name(&self, n: NodeId) -> Option<&str> {
+        match self.ast.nodes[n].kind {
+            NodeKind::StructDecl(i) => Some(&self.ast.structs[i].name),
+            NodeKind::EnumDecl(i) => Some(&self.ast.enums[i].name),
+            NodeKind::AliasDecl(i) => Some(&self.ast.aliases[i].name),
+            _ => self.local_type_names.get(&n),
+        }
+        .map(String::as_str)
+    }
+
+    /// Whether a block's local type is the innermost meaning of this value
+    /// name (§11.1).
+    pub fn block_type_hides_var(&self, name: &str, v: VarDefId) -> bool {
+        if name.contains("::") {
+            return false;
+        }
+        let var_depth = self.ast.vardefs[v].depth;
+        let declared_type = self.frames.last().and_then(|f| f.decl).is_some_and(|d| {
+            self.declsites[d]
+                .local_types
+                .iter()
+                .any(|t| t.name == name && var_depth <= t.depth)
+        });
+        if declared_type {
+            return true;
+        }
+        let base = self.frames.last().map_or(0, |f| f.scopebase);
+        self.blockpos
+            .iter()
+            .filter(|bp| bp.scopeidx >= base)
+            .any(|bp| {
+                let NodeKind::Block { stmts, .. } = &self.ast.nodes[bp.block].kind else {
+                    return false;
+                };
+                let ty = stmts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, s)| (self.local_type_decl_name(*s) == Some(name)).then_some(i));
+                let Some(type_idx) = ty else {
+                    return false;
+                };
+                let type_depth = bp.scopeidx as i32 + 1;
+                if self.ast.vardefs[v].depth > type_depth {
+                    return false;
+                }
+                let delayed = stmts[..type_idx].iter().any(|s| {
+                    matches!(&self.ast.nodes[*s].kind, NodeKind::VarDecl { names, .. }
+                        if names.iter().any(|n| n == name))
+                });
+                if delayed && bp.idx < type_idx {
+                    return false;
+                }
+                let later_value = stmts.iter().enumerate().any(|(i, s)| {
+                    i > type_idx
+                        && i <= bp.idx
+                        && matches!(self.ast.nodes[*s].kind, NodeKind::VarDecl { .. })
+                        && self.ast.nodes[*s].defs.contains(&v)
+                });
+                !later_value
             })
     }
 
