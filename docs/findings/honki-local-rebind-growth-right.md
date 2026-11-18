@@ -6,7 +6,7 @@ its growth capability (`write` vs `append` when writable, or `read` vs
 `const append` when `const`) across its initializer and all `.=` rebindings to
 it.
 
-`honki/check/lend.honk` (`rebind_right`) and `honki/check/rebind.honk`
+`honki/check/rterms.honk` (`bind_right`) and `honki/check/rebind.honk`
 (`check_rebind`) set an unqualified local's right from its initializer alone and
 do not narrow its growth capability when `.=` rebinds it to a reference without
 `append`.
