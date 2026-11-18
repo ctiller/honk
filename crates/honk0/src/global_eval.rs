@@ -65,7 +65,7 @@ pub fn eval_global_initializers(path: &Path, src: &str, ast: &mut Ast) {
             }
         )
     {
-        let at = node.line;
+        let (at, _) = crate::clone::loc_of_node(ast, (site - 1) as usize);
         ast.diagnostics.clear();
         ast.report(Diagnostic::new(
             at.file_idx,
