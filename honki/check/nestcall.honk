@@ -188,14 +188,106 @@ fn held_ref_stores(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List,
 // function): a shrink of it there, named by the captured variable's
 // declaration as a place reached through the caller's own capture is
 // (§5.1 captured locals, §7.5).
-fn upvalue_shrink(g: Prog&, a: hast::Ast&, e: i64, nf: i64, p: i64) {
+fn upvalue_shrink(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64, p: i64) {
     let pr = place_root(a, strip_excl(a, p));
-    if pr < 0 || g.nres[pr] != R_UPVAL || pr >= g.ndecl.len || g.ndecl[pr] < 0 || g.ncapture[pr] < 0 { return; }
-    let d = g.ndecl[pr];
-    for k in 0..g.scopes.len { if g.scopes[k].name == d { return; } }
-    let c = g.snaps[g.ncapture[pr]];
-    let r = if c.is_ref { Root { depth: 0, name: c.rname } } else { Root { depth: 0, name: d } };
+    if pr < 0 { return; }
+    var r = Root { depth: 0, name: -2 };
+    if g.nres[pr] == R_UPVAL && pr < g.ndecl.len && g.ndecl[pr] >= 0 && g.ncapture[pr] >= 0 {
+        let d = g.ndecl[pr];
+        for k in 0..g.scopes.len { if g.scopes[k].name == d { return; } }
+        let c = g.snaps[g.ncapture[pr]];
+        r = if c.is_ref { Root { depth: 0, name: c.rname } } else { Root { depth: 0, name: d } };
+    } else if g.nres[pr] == 0 {
+        // (a body not checked yet: its name as nf's declaration saw it)
+        match a.nodes[pr].e { Ident q => { if q.name.parts == 1 && !q.name.global { r = snap_root(g, a, src, nf, q.name.tok, a.nodes[pr].pos, true); } }, _ => {} }
+    }
     if r.name < 0 { return; }
     note_shrink_at(g, e, r, M_CALL);
-    if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e { g.shrinks[g.shrinks.len - 1].callee = g.fns[nf].name; }
+    // (named as the function e calls, which may reach nf's body through another)
+    let cf = if g.nres[e] == R_FN && g.naux[e] >= 0 { g.naux[e] } else { nf };
+    if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e { g.shrinks[g.shrinks.len - 1].callee = g.fns[cf].name; }
+}
+
+// The storage token tok, named at pos in nested function nf's body where
+// no check has resolved it yet, captures as the scopes in force where nf
+// (or a function it is nested in) was declared see it (§7.5): the root a
+// caller reaches it by, a local of its own (when local) or the enclosing
+// storage; name -2 when a parameter or a local of the body hides it, or no
+// capture names it.
+fn snap_root(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, tok: i64, pos0: i64, local: bool) -> Root {
+    let none = Root { depth: 0, name: -2 };
+    var pos = pos0;
+    var f = nf;
+    var d = -2;
+    while f >= 0 && g.fns[f].outer >= 0 && d == -2 {
+        let fi = g.fns[f];
+        if fi.decl < 0 { return none; }
+        for i in 0..fi.n { if same_name(a, src, g.pinfo[fi.first + i].name, tok) { return none; } }
+        let lo = a.decls[fi.decl].pos;
+        let t = top_at(g, a, lo);
+        if t < 0 || shadowed_at(g, a, src, t, lo, pos, tok) { return none; }
+        var i = fi.snap_first + fi.snap_n - 1;
+        while i >= fi.snap_first && d == -2 {
+            let c = g.snaps[i];
+            // (an array, or what a reference names: storage, not a view's value)
+            if !c.fnv && c.name >= 0 && scope_named(a, src, c, tok) { d = if c.is_ref { c.rname } else if c.ty >= 0 && (is_arr(g, settle(g, c.ty)) || g.types[settle(g, c.ty)].k == TK.Array) { c.name } else { -1 }; }
+            i--;
+        }
+        pos = lo;
+        f = fi.outer;
+    }
+    if d < 0 { return none; }
+    if local { for k in 0..g.scopes.len { let s = g.scopes[k]; if s.name == d && !s.fnv { return if s.is_ref { scope_root(s) } else { Root { depth: s.depth, name: d } }; } } }
+    return Root { depth: 0, name: d };
+}
+
+// Call e's result, of a nested function returning a reference or view:
+// rooted, beyond r, in the captured storage its returned values are
+// places of, by its body's text where it is not checked yet (§7.5, §9.2).
+fn nested_result_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, r: Root) -> Root {
+    if g.nres[e] != R_FN || g.naux[e] < 0 { return r; }
+    let nf = g.naux[e];
+    let fi = g.fns[nf];
+    if fi.outer < 0 || fi.decl < 0 || fi.blk >= 0 { return r; }
+    let fd = fn_decl_of(a, fi.decl);
+    if fd.body < 0 { return r; }
+    var out = r;
+    let lo = a.decls[fi.decl].pos;
+    let hi = a.decls[fi.decl].end;
+    var vals: i64[>..] = [];
+    match a.nodes[fd.body].e { Block b => { if b.tail >= 0 { vals.push(b.tail); } }, _ => {} }
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || inner_fn(a, fi.decl, n.pos) { continue; }
+        match n.e { Return x => { if x.from.tok < 0 && x.vals.n == 1 { vals.push(hast::at(a, x.vals, 0)); } }, _ => {} }
+    }
+    for v in vals {
+        var q = v;
+        var going = true;
+        while going {
+            match a.nodes[q].e {
+                Slice x => { q = x.obj; }, Index x => { q = x.obj; }, Dot x => { q = x.obj; },
+                Unary u => { q = u.expr; }, Excl x => { q = x.expr; },
+                _ => { going = false; },
+            }
+        }
+        match a.nodes[q].e {
+            Ident x => {
+                if x.name.parts != 1 || x.name.global || (g.nres[q] != 0 && g.nres[q] != R_UPVAL) { continue; }
+                let c = snap_root(g, a, src, nf, x.name.tok, a.nodes[q].pos, true);
+                if c.name >= 0 { out = deeper(out, c); }
+            },
+            _ => {},
+        }
+    }
+    return out;
+}
+
+// Whether pos lies in a function declared inside declaration d.
+fn inner_fn(a: hast::Ast&, d: i64, pos: i64) -> bool {
+    for k in 0..a.decls.len {
+        if k == d || a.decls[k].pos <= a.decls[d].pos || a.decls[k].end > a.decls[d].end { continue; }
+        match a.decls[k].d { Fn _ => { if pos >= a.decls[k].pos && pos < a.decls[k].end { return true; } }, _ => {} }
+    }
+    return false;
 }
