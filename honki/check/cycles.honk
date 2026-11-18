@@ -19,6 +19,8 @@ import .generic;
 import .tuples;
 import .cyclestore;
 import .infer;
+import .dispatch;
+import .rootstruct;
 
 // The walk's state, outside the recursion (§7.8's scratch-mark pattern).
 root struct Cyc {
@@ -91,6 +93,9 @@ fn edges(g: Prog&, a: hast::Ast&, e: i64, f: i64, c: Cyc&, out: i64[>..]&) {
     match a.nodes[e].e { FunVal _ => { return; }, DeclStmt _ => { return; }, _ => {} }
     let h = callee_of(g, a, e);
     if h >= 0 { out.push(f); out.push(h); }
+    // (a tag-dispatched call may run each of its cases, §8.2)
+    let d = disp_of(g, e);
+    if d >= 0 { for v in 0..g.disp[d + 2] { let k = g.disp[d + 3 + v]; if k >= 0 && k != h && !g.fns[k].generic && g.fns[k].ext < 0 { out.push(f); out.push(k); } } }
     let mark = c.kid.len;
     kids(a, e, c);
     let n = c.kid.len - mark;
@@ -168,6 +173,30 @@ fn cyc_name(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> const u8[:] {
 fn nf_class(g: Prog&, t: i64) -> bool {
     if g.types[t].k == TK.Array { return nf_class(g, g.types[t].a); }
     return non_fixed(g, t);
+}
+
+// Whether a local of type t claims a data stack (§7.8): a non-fixed one,
+// a root owner only with a dynamic component (§3.4: "An owner with
+// dynamic components cannot live across recursive cycle calls").
+fn local_nf(g: Prog&, t: i64) -> bool {
+    let u = g.types[t];
+    if u.k == TK.Struct && g.structs[u.a].root {
+        let s = g.structs[u.a];
+        for i in 0..s.n { if dynamic_part(g, g.flds[s.first + i].ty, 0) { return true; } }
+        return false;
+    }
+    return non_fixed(g, t);
+}
+
+// Whether a component of type t is dynamic (§3.4): variable or resizable
+// (§1.1), a variable-mode ADT included (§3.5), held directly or inside.
+fn dynamic_part(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 { return false; }
+    let u = g.types[t];
+    if u.k == TK.Enum && (u.b == 1 || var_only(g, u.a)) { return true; }
+    if u.k == TK.Array { return dynamic_part(g, u.a, depth + 1); }
+    if u.k == TK.Struct && !g.structs[u.a].root { let si = g.structs[u.a]; for i in 0..si.n { if dynamic_part(g, g.flds[si.first + i].ty, depth + 1) { return true; } } }
+    return non_fixed(g, t) || var_size(g, t, 0);
 }
 
 // Whether e's value is a non-fixed temporary (not storage a name reaches).
@@ -415,7 +444,7 @@ fn walk_cycle(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: Cyc&) {
     let init = c.init;
     match a.nodes[e].e {
         VarDecl v => {
-            if v.names.n == 1 && v.inits.n <= 1 && !g.nref[e] && g.nty[e] >= 0 && non_fixed(g, g.nty[e]) { decl = true; c.init = e; }
+            if v.names.n == 1 && v.inits.n <= 1 && !g.nref[e] && g.nty[e] >= 0 && local_nf(g, g.nty[e]) { decl = true; c.init = e; }
         },
         _ => {},
     }
@@ -426,10 +455,41 @@ fn walk_cycle(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: Cyc&) {
     c.kid.resize(mark);
     c.init = init;
     let h = callee_of(g, a, e);
-    if h >= 0 && c.comp[h] >= 0 && c.comp[h] == c.comp[c.cur] { judge_call(g, a, src, e, h, c); }
+    if h >= 0 && disp_of(g, e) >= 0 { judge_dispatch(g, a, src, e, c); }
+    else if h >= 0 && c.comp[h] >= 0 && c.comp[h] == c.comp[c.cur] { judge_call(g, a, src, e, h, c); }
     c.path.resize(pmark);
     match a.nodes[e].e { Block _ => { c.live.resize(lmark); }, _ => {} }
     if decl { c.live.push(e); }
+}
+
+// A tag-dispatched call e, one of whose cases is in c.cur's cycle: a case
+// taking a non-fixed variant by value holds a copy of the argument, a
+// non-fixed temporary, across the call into the cycle (§7.8).
+fn judge_dispatch(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: Cyc&) {
+    let d = disp_of(g, e);
+    if d < 0 { return; }
+    let p = g.disp[d + 1];
+    var into = -1;
+    for v in 0..g.disp[d + 2] { let k = g.disp[d + 3 + v]; if k >= 0 && k < c.comp.len && c.comp[k] >= 0 && c.comp[k] == c.comp[c.cur] { into = k; } }
+    if into < 0 { return; }
+    for v in 0..g.disp[d + 2] {
+        let k = g.disp[d + 3 + v];
+        if k < 0 || p >= g.fns[k].n { continue; }
+        let pi = g.pinfo[g.fns[k].first + p];
+        let pt = g.types[pi.ty];
+        if pt.k != TK.Variant { continue; }
+        let vi = g.vars[g.enums[pt.a].first + pt.b];
+        var nf = false;
+        for j in 0..vi.fn_ { let ft = g.flds[vi.ffirst + j].ty; if nf_class(g, ft) || var_size(g, ft, 0) { nf = true; } }
+        if !nf { continue; }
+        var m: u8[>..] = [];
+        format(m, f"{cyc_name(g, a, src, c.cur)} calls into its recursive cycle through {cyc_name(g, a, src, into)} while case parameter {name_text(a, src, pi.name)} holds a by-value copy of non-fixed-size ");
+        type_name(g, a, src, pi.ty, m);
+        format(m, " (§7.8)");
+        cyc_error(g, a.nodes[e].pos, m);
+        return;
+    }
+    judge_call(g, a, src, e, into, c);
 }
 
 fn check_cycles(g: Prog&, a: hast::Ast&, src: const u8[:]) {
