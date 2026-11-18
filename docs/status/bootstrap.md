@@ -26,8 +26,8 @@ and GCC 15.2.0. Acceptance remains incomplete: 121 failures in `honk0` and
 * **Proof implementation**: `honkc check` runs the internal proof checker,
   but compiler evidence labels do not establish Lean-kernel verification.
   `crates/lean-kernel` still contains only the `Level` enum. The open
-  [reference annotation defect](../findings/honki-ignores-abortfree.md)
-  prevents a claim of agreement on `abortfree`.
+  [reference gap](../findings/honki-abortfree-unjudged-checks.md), which
+  judges only bounds checks, prevents a claim of agreement on `abortfree`.
 
 [Architecture status](architecture-and-direction.md) records implementation
 limits, [coverage status](coverage.md) the older measured coverage, and

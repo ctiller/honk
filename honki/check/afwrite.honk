@@ -1,0 +1,269 @@
+// What can change a place a verified(abortfree) fact reads (language
+// §10.5, proofs §4.2: a fact holds while the places it reads are
+// unchanged), within the function abortfree.honk is judging: the names
+// that can write a local through references, and the changes, growths
+// and rebindings of it between a fact and its use.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .stmt;
+import .array;
+import .effects;
+import .names;
+
+// The text a node covers.
+fn ntext(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] { return src[a.nodes[e].pos..a.nodes[e].end]; }
+
+// Whether node e lies within node s's span.
+fn within(a: hast::Ast&, e: i64, s: i64) -> bool { return s >= 0 && a.nodes[e].pos >= a.nodes[s].pos && a.nodes[e].end <= a.nodes[s].end; }
+
+// The text of the local a place is reached from, or "" for a value that
+// is no place.
+fn root_text(a: hast::Ast&, src: const u8[:], e: i64) -> const u8[:] {
+    let p = place_root(a, e);
+    return if p >= 0 { ntext(a, src, p) } else { "" };
+}
+
+// Whether node c, a change within a fact's scope [lo, hi), can happen
+// between the fact and its use at ix: before ix, or anywhere in a loop
+// within the scope that evaluates ix again, a `while`'s condition holding
+// ix included (ix -1: anywhere in the scope).
+fn before_use(g: Prog&, a: hast::Ast&, c: i64, lo: i64, hi: i64, ix: i64) -> bool {
+    if a.nodes[c].pos < lo || a.nodes[c].end > hi { return false; }
+    if ix < 0 || a.nodes[c].end <= a.nodes[ix].pos { return true; }
+    for l in g.cf_lo..g.cf_hi {
+        let n = a.nodes[l];
+        if n.pos < lo || n.end > hi || !within(a, c, l) { continue; }
+        match n.e {
+            For f => { if within(a, ix, f.body) { return true; } },
+            While w => { if within(a, ix, w.cond) || within(a, ix, w.body) { return true; } },
+            Loop l2 => { if within(a, ix, l2.body) { return true; } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether name x is one of ws's (pairs of source offsets).
+fn named_in(src: const u8[:], ws: i64[>..]&, x: const u8[:]) -> bool {
+    if x.len == 0 { return false; }
+    for i in 0..ws.len / 2 { if src[ws[2 * i]..ws[2 * i + 1]] == x { return true; } }
+    return false;
+}
+
+// Whether type t holds a writable reference: is one, or a struct with a
+// field that holds one.
+fn holds_wref(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    let ty = g.types[t];
+    if ty.k == TK.Ref { return ty.b != 1; }
+    if ty.k != TK.Struct { return false; }
+    let si = g.structs[ty.a];
+    for j in 0..si.n { if holds_wref(g, g.flds[si.first + j].ty) { return true; } }
+    return false;
+}
+
+// Whether value e can carry a reference to what one of ws's names
+// reaches: a `&y` within it (`&` of a reference is the reference it
+// holds, §3.8); a struct literal's reference field given such a place;
+// e itself such a place, when `bound` or a struct holding a writable
+// reference (a copy holds it too); or a call given one of ws's places for
+// a writable reference parameter, returning a struct holding a reference
+// or, `bound`, a reference.
+fn carries(g: Prog&, a: hast::Ast&, src: const u8[:], ws: i64[>..]&, e: i64, bound: bool) -> bool {
+    let st = g.nty[e];
+    let copy = st >= 0 && g.types[st].k == TK.Struct && holds_wref(g, st);
+    if (bound || copy) && named_in(src, ws, root_text(a, src, e)) { return true; }
+    for k in g.cf_lo..g.cf_hi {
+        if !within(a, k, e) { continue; }
+        match a.nodes[k].e {
+            Unary u => { if u.op == htok::Kind.BitAnd && named_in(src, ws, root_text(a, src, u.expr)) { return true; } },
+            Call c => {
+                if g.nres[k] != R_FN && g.nres[k] != R_METHOD { continue; }
+                let rt = g.fns[g.naux[k]].ret;
+                let held = if g.types[rt].k == TK.Ref { bound } else { holds_wref(g, rt) };
+                if held && wref_arg(g, a, src, ws, k, c.args) { return true; }
+            },
+            StructLit sl => {
+                let t = g.nty[k];
+                if t < 0 || g.types[t].k != TK.Struct { continue; }
+                let si = g.structs[g.types[t].a];
+                for i in 0..sl.inits.n {
+                    let fi = a.inits[hast::at(a, sl.inits, i)];
+                    if fi.val < 0 || fi.name < 0 || !named_in(src, ws, root_text(a, src, fi.val)) { continue; }
+                    for j in 0..si.n { if same_name(a, src, g.flds[si.first + j].name, fi.name) && g.types[g.flds[si.first + j].ty].k == TK.Ref { return true; } }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether call k gives one of ws's places for a writable reference
+// parameter (`&y` written out names y as `y` does), or a value that can
+// carry a reference to one for a parameter holding a writable reference.
+fn wref_arg(g: Prog&, a: hast::Ast&, src: const u8[:], ws: i64[>..]&, k: i64, args: hast::List) -> bool {
+    let fi = g.fns[g.naux[k]];
+    let extra = if g.nres[k] == R_METHOD { 1 } else { 0 };
+    for i in 0..args.n {
+        if extra + i >= fi.n { break; }
+        let pty = g.pinfo[fi.first + extra + i].ty;
+        let pt = g.types[pty];
+        var x = hast::at(a, args, i);
+        match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
+        if pt.k == TK.Ref && pt.b != 1 && named_in(src, ws, root_text(a, src, x)) { return true; }
+        if holds_wref(g, pty) && pt.k != TK.Ref && carries(g, a, src, ws, hast::at(a, args, i), holds_wref(g, g.nty[x])) { return true; }
+    }
+    return false;
+}
+
+// Adds the root of place e to ws; whether it was new.
+fn add_writer(a: hast::Ast&, ws: i64[>..]&, src: const u8[:], e: i64) -> bool {
+    let p = place_root(a, e);
+    if p < 0 || named_in(src, ws, ntext(a, src, p)) { return false; }
+    ws.push(a.nodes[p].pos);
+    ws.push(a.nodes[p].end);
+    return true;
+}
+
+// The names that can write what the local named r holds, as pairs of
+// source offsets: r itself; anything the function binds or assigns a
+// reference reaching one of them (`&y` within its value, `.= y`, a
+// declared reference type bound to y), so a struct holding such a
+// reference too; and, r a reference parameter, every writable reference
+// parameter, which the caller may have given the same place, and every
+// parameter holding one.
+fn writers(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:]) -> i64[>..] {
+    var ws: i64[>..] = [];
+    let body = g.cf_body;
+    for k in g.cf_lo..g.cf_hi {
+        if body < 0 || !within(a, k, body) { continue; }
+        match a.nodes[k].e { Ident _ => { if ntext(a, src, k) == r && ws.len == 0 { ws.push(a.nodes[k].pos); ws.push(a.nodes[k].end); } }, _ => {} }
+    }
+    if ws.len == 0 { return ws; }
+    if g.cf_fn >= 0 {
+        let fi = g.fns[g.cf_fn];
+        var r_ref = false;
+        for i in 0..fi.n {
+            let p = g.pinfo[fi.first + i];
+            if p.name >= 0 && name_text(a, src, p.name) == r && g.types[p.ty].k == TK.Ref { r_ref = true; }
+        }
+        for i in 0..fi.n {
+            let p = g.pinfo[fi.first + i];
+            let pt = g.types[p.ty];
+            if r_ref && p.name >= 0 && holds_wref(g, p.ty) { ws.push(a.toks[p.name].pos); ws.push(a.toks[p.name].end); }
+        }
+    }
+    var grew = true;
+    while grew {
+        grew = false;
+        for k in g.cf_lo..g.cf_hi {
+            if !within(a, k, body) { continue; }
+            match a.nodes[k].e {
+                VarDecl v => {
+                    if v.inits.n != v.names.n { continue; }
+                    var typed = false;
+                    if v.ty >= 0 { match a.types[v.ty].t { Ref _ => { typed = true; }, _ => {} } }
+                    for i in 0..v.names.n {
+                        let nm = name_text(a, src, hast::at(a, v.names, i));
+                        if !named_in(src, ws, nm) && carries(g, a, src, ws, hast::at(a, v.inits, i), v.rebind || typed) {
+                            let t = a.toks[hast::at(a, v.names, i)];
+                            ws.push(t.pos);
+                            ws.push(t.end);
+                            grew = true;
+                        }
+                    }
+                },
+                Assign s => {
+                    for i in 0..s.rhs.n {
+                        if !carries(g, a, src, ws, hast::at(a, s.rhs, i), s.op == htok::Kind.DotAssign) { continue; }
+                        for j in 0..s.lhs.n { if add_writer(a, ws, src, hast::at(a, s.lhs, j)) { grew = true; } }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return ws;
+}
+
+// Whether what the local named r holds may grow between a fact about it,
+// in scope [lo, hi), and its use at ix (before_use): a push or append to
+// it or through a reference that can write it (writers).
+fn grows(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, hi: i64, ix: i64) -> bool {
+    if r.len == 0 { return true; }
+    let ws = writers(g, a, src, r);
+    for k in g.cf_lo..g.cf_hi {
+        if !before_use(g, a, k, lo, hi, ix) { continue; }
+        match a.nodes[k].e {
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        if (m == "push" || m == "append") && named_in(src, ws, root_text(a, src, d.obj)) { return true; }
+                    },
+                    // `push(xs, v)` is `xs.push(v)` (§7.1).
+                    Ident _ => { if g.nres[k] == R_AMETHOD && c.args.n > 0 && named_in(src, ws, root_text(a, src, hast::at(a, c.args, 0))) { return true; } },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether the local named r may change between a fact about it, in scope
+// [lo, hi), and its use at ix (before_use), or the fact may name something
+// else there: anything reached from r, or from a reference that can write
+// it (writers), assigned, stepped (`++`, `--`), lent excl, given for a
+// writable reference parameter (or a reference to it, in a struct, for a
+// parameter holding one), or shrunk or rebuilt by a method (a push
+// only grows it); or r declared again (a `let`, a `for`'s binders, a
+// match arm's, a block's parameters). A const reference to it changes
+// nothing.
+fn changes(g: Prog&, a: hast::Ast&, src: const u8[:], r: const u8[:], lo: i64, hi: i64, ix: i64) -> bool {
+    if r.len == 0 { return true; }
+    let ws = writers(g, a, src, r);
+    for k in g.cf_lo..g.cf_hi {
+        // A binder holding the use binds r anew there too.
+        let encl = ix >= 0 && within(a, ix, k) && a.nodes[k].pos >= lo && a.nodes[k].end <= hi;
+        if !before_use(g, a, k, lo, hi, ix) {
+            if !encl { continue; }
+            match a.nodes[k].e {
+                For f => { if name_text(a, src, f.name) == r || (f.idx >= 0 && name_text(a, src, f.idx) == r) { return true; } },
+                Match m => { for i in 0..m.arms.n { let arm = a.arms[hast::at(a, m.arms, i)]; if arm.binder >= 0 && name_text(a, src, arm.binder) == r { return true; } } },
+                FunVal fv => { for i in 0..fv.params.n { let pn = a.params[hast::at(a, fv.params, i)].name; if pn >= 0 && name_text(a, src, pn) == r { return true; } } },
+                _ => {},
+            }
+            continue;
+        }
+        match a.nodes[k].e {
+            Assign s => { for i in 0..s.lhs.n { if named_in(src, ws, root_text(a, src, hast::at(a, s.lhs, i))) { return true; } } },
+            IncDec x => { if named_in(src, ws, root_text(a, src, x.lhs)) { return true; } },
+            Excl x2 => { if named_in(src, ws, root_text(a, src, x2.expr)) { return true; } },
+            VarDecl v => { for i in 0..v.names.n { if name_text(a, src, hast::at(a, v.names, i)) == r { return true; } } },
+            For f => { if name_text(a, src, f.name) == r || (f.idx >= 0 && name_text(a, src, f.idx) == r) { return true; } },
+            Match m => { for i in 0..m.arms.n { let arm = a.arms[hast::at(a, m.arms, i)]; if arm.binder >= 0 && name_text(a, src, arm.binder) == r { return true; } } },
+            FunVal fv => { for i in 0..fv.params.n { let pn = a.params[hast::at(a, fv.params, i)].name; if pn >= 0 && name_text(a, src, pn) == r { return true; } } },
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        if named_in(src, ws, root_text(a, src, d.obj)) && m != "push" && m != "append" && m != "len" { return true; }
+                    },
+                    _ => {},
+                }
+                // A place given for a writable reference parameter, or a
+                // reference to it for a parameter holding one.
+                if (g.nres[k] == R_FN || g.nres[k] == R_METHOD) && wref_arg(g, a, src, ws, k, c.args) { return true; }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
