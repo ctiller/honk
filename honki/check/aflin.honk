@@ -20,9 +20,12 @@ import .names;
 let AT_PLACE: i64 = 0;
 let AT_LEN: i64 = 1;
 let AT_CAP: i64 = 2;
+let AT_MOD: i64 = 3;   // `x % y`, its node kept (affacts.honk's mod_facts)
 
-// The facts at one index (affacts.honk). Atoms: 5 entries each (the text's
-// and its root's offsets into `text`, its kind). Candidates: lo, hi (the
+// The facts at one index (affacts.honk). Atoms: 6 entries each (the text's
+// and its roots' offsets into `text`, its kind, its node or -1); its roots
+// are the locals it reads, space-separated, the one it is reached from
+// first. Candidates: lo, hi (the
 // scope its places must be unchanged in, lo -1 for a fact that always
 // holds), ix (-1: unchanged anywhere in it), a validity (0 unjudged, 1
 // holds, 2 not), n, k, then n triples (atom, coefficient, anywhere): the
@@ -34,25 +37,43 @@ root struct Lin {
     cands: i64[>..] = [],
 }
 
-fn atom_text(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[5 * i]..L.atoms[5 * i + 1]]; }
-fn atom_root(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[5 * i + 2]..L.atoms[5 * i + 3]]; }
-fn atom_kind(L: Lin&, i: i64) -> i64 { return L.atoms[5 * i + 4]; }
+fn atom_text(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[6 * i]..L.atoms[6 * i + 1]]; }
+fn atom_roots(L: Lin&, i: i64) -> const u8[:] { return L.text[L.atoms[6 * i + 2]..L.atoms[6 * i + 3]]; }
+fn atom_kind(L: Lin&, i: i64) -> i64 { return L.atoms[6 * i + 4]; }
+fn atom_node(L: Lin&, i: i64) -> i64 { return L.atoms[6 * i + 5]; }
+
+// Its first root (the local it is reached from).
+fn atom_root(L: Lin&, i: i64) -> const u8[:] {
+    let r = atom_roots(L, i);
+    var n = 0;
+    while n < r.len && r[n] != ' ' { n++; }
+    return r[..n];
+}
+
+// Whether it reads one local alone, as the whole place or its `.len`.
+fn plain(L: Lin&, i: i64) -> bool {
+    let r = atom_roots(L, i);
+    let t = atom_text(L, i);
+    if r.len == 0 || r.len != atom_root(L, i).len { return false; }
+    if atom_kind(L, i) == AT_PLACE { return t == r; }
+    return atom_kind(L, i) == AT_LEN && t.len == r.len + 4 && t[..r.len] == r;
+}
 
 // The atom of text t (root r, kind k), interned; a new one brings the
 // facts that always hold of it: a length is >= 0 (and a fixed array's is
 // its length, a limited one's at most its capacity), a capacity is the
 // static one, and an integer is within its machine type (proofs §4.2).
-fn atom(g: Prog&, L: Lin&, t: const u8[:], r: const u8[:], k: i64, ty: i64) -> i64 {
-    for i in 0..L.atoms.len / 5 { if atom_kind(L, i) == k && atom_text(L, i) == t { return i; } }
-    let id = L.atoms.len / 5;
+fn atom(g: Prog&, L: Lin&, t: const u8[:], r: const u8[:], k: i64, ty: i64, nd: i64) -> i64 {
+    for i in 0..L.atoms.len / 6 { if atom_kind(L, i) == k && atom_text(L, i) == t { return i; } }
+    let id = L.atoms.len / 6;
     let tp = L.text.len;
     L.text.append(t);
     let rp = L.text.len;
     L.text.append(r);
-    L.atoms.push(tp); L.atoms.push(rp); L.atoms.push(rp); L.atoms.push(L.text.len); L.atoms.push(k);
+    L.atoms.push(tp); L.atoms.push(rp); L.atoms.push(rp); L.atoms.push(L.text.len); L.atoms.push(k); L.atoms.push(nd);
     let u = if ty >= 0 { g.types[settle(g, ty)] } else { Ty { k: TK.Unit, a: 0, b: 0, c: 0 } };
     if k == AT_LEN {
-        static_fact(L, id, 1, 0);
+        if arrayish(g, ty) { static_fact(L, id, 1, 0); }
         if ty >= 0 && u.k == TK.Array { static_fact(L, id, -1, u.b); static_fact(L, id, 1, -u.b); }
         if ty >= 0 && u.k == TK.Arr && u.b == A_LIMITED && u.c >= 0 { static_fact(L, id, -1, u.c); }
     } else if k == AT_CAP {
@@ -101,7 +122,9 @@ fn add_fact(L: Lin&, f: const i64[:], any_of: const i64[:], lo: i64, hi: i64, ix
 }
 
 // Adds scale * e to form f; whether e is linear in places, and its
-// constant part. A place is an atom; `x.len` and `x.cap` are atoms of x.
+// constant part. A place is an atom; `x.len` and `x.cap` are atoms of x,
+// and `x % y` one of its own. Arithmetic is exact only where it cannot
+// wrap: signed (an overflow stops the run, language §6.2), not unsigned.
 fn lin_expr(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, f: i64[>..]&, e: i64, scale: i64) -> bool, i64 {
     if scale > 1048576 || scale < -1048576 { return false, 0; }
     match a.nodes[e].e {
@@ -110,8 +133,15 @@ fn lin_expr(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, f: i64[>..]&, e:
             if !ok || v > 1073741824 || scale > 1048576 || scale < -1048576 { return false, 0; }
             return true, scale * (v as! i64);
         },
-        Unary u => { if u.op == htok::Kind.Minus { return lin_expr(g, a, src, L, f, u.expr, -scale); } },
+        Unary u => { if u.op == htok::Kind.Minus && exact(g, e) { return lin_expr(g, a, src, L, f, u.expr, -scale); } },
         Binary b => {
+            if b.op == htok::Kind.Mod {
+                var r: u8[>..] = [];
+                if !reads(a, src, e, r) { return false, 0; }
+                term(f, atom(g, L, src[a.nodes[e].pos..a.nodes[e].end], r[..], AT_MOD, g.nty[e], e), scale);
+                return true, 0;
+            }
+            if !exact(g, e) { return false, 0; }
             if b.op == htok::Kind.Plus || b.op == htok::Kind.Minus {
                 let ok1, k1 = lin_expr(g, a, src, L, f, b.lhs, scale);
                 if !ok1 { return false, 0; }
@@ -128,11 +158,19 @@ fn lin_expr(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, f: i64[>..]&, e:
         Ident _ => { term(f, place_atom(g, a, src, L, e), scale); return true, 0; },
         Dot d => {
             let nm = name_text(a, src, d.name);
-            if (nm == "len" || nm == "cap") && place_root(a, d.obj) >= 0 {
-                term(f, len_atom(g, a, src, L, d.obj, if nm == "len" { AT_LEN } else { AT_CAP }), scale);
-                return true, 0;
-            }
-            if place_root(a, e) >= 0 { term(f, place_atom(g, a, src, L, e), scale); return true, 0; }
+            var r: u8[>..] = [];
+            if !reads(a, src, d.obj, r) { return false, 0; }
+            // (a struct's field named len is a field like any other)
+            let ot = g.nty[d.obj];
+            if (nm == "len" || nm == "cap") && (ot < 0 || arrayish(g, ot)) { term(f, len_atom(g, a, src, L, d.obj, if nm == "len" { AT_LEN } else { AT_CAP }), scale); }
+            else { term(f, place_atom(g, a, src, L, e), scale); }
+            return true, 0;
+        },
+        Index _ => {
+            var r: u8[>..] = [];
+            if !reads(a, src, e, r) { return false, 0; }
+            term(f, place_atom(g, a, src, L, e), scale);
+            return true, 0;
         },
         _ => {},
     }
@@ -149,19 +187,55 @@ fn int_const(a: hast::Ast&, src: const u8[:], e: i64) -> bool, i64 {
 
 fn term(f: i64[>..]&, at: i64, c: i64) { f.push(at); f.push(c); }
 
+// Whether type t is an array's or a slice's (through a reference), whose
+// `.len` is >= 0.
+fn arrayish(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    var u = g.types[settle(g, t)];
+    if u.k == TK.Ref && u.a >= 0 { u = g.types[settle(g, u.a)]; }
+    return u.k == TK.Array || u.k == TK.Slice || u.k == TK.Arr || u.k == TK.Str;
+}
+
+// Whether node e's type is a signed integer's, whose arithmetic is exact
+// wherever it completes.
+fn exact(g: Prog&, e: i64) -> bool {
+    let t = g.nty[e];
+    if t < 0 { return false; }
+    let u = g.types[settle(g, t)];
+    return u.k == TK.Int && signed_ik(u.a);
+}
+
+// Appends to r the locals e reads, space-separated, a place's root first:
+// whether e is built of locals, field and `.len` reads, indexing, integer
+// literals and arithmetic alone.
+fn reads(a: hast::Ast&, src: const u8[:], e: i64, r: u8[>..]&) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { if r.len > 0 { r.push(' '); } r.append(src[a.nodes[e].pos..a.nodes[e].end]); return true; },
+        IntLit _ => { return true; },
+        Dot d => { return reads(a, src, d.obj, r); },
+        Index x => { return reads(a, src, x.obj, r) && reads(a, src, x.idx, r); },
+        Unary u => { return u.op == htok::Kind.Minus && reads(a, src, u.expr, r); },
+        Binary b => { return reads(a, src, b.lhs, r) && reads(a, src, b.rhs, r); },
+        _ => {},
+    }
+    return false;
+}
+
 fn place_atom(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, e: i64) -> i64 {
-    let r = place_root(a, e);
-    return atom(g, L, src[a.nodes[e].pos..a.nodes[e].end], src[a.nodes[r].pos..a.nodes[r].end], AT_PLACE, g.nty[e]);
+    var r: u8[>..] = [];
+    let ok = reads(a, src, e, r);
+    return atom(g, L, src[a.nodes[e].pos..a.nodes[e].end], if ok { r[..] } else { "" }, AT_PLACE, g.nty[e], -1);
 }
 
 // The atom `x.len` (or `x.cap`, k) of array value x (root "" if x is no
 // place: it then holds only what its type says).
 fn len_atom(g: Prog&, a: hast::Ast&, src: const u8[:], L: Lin&, x: i64, k: i64) -> i64 {
-    let r = place_root(a, x);
+    var r: u8[>..] = [];
+    let ok = place_root(a, x) >= 0 && reads(a, src, x, r);
     var t: u8[>..] = [];
     t.append(src[a.nodes[x].pos..a.nodes[x].end]);
     t.append(if k == AT_LEN { ".len" } else { ".cap" });
-    return atom(g, L, t[..], if r >= 0 { src[a.nodes[r].pos..a.nodes[r].end] } else { "" }, k, g.nty[x]);
+    return atom(g, L, t[..], if ok { r[..] } else { "" }, k, g.nty[x], -1);
 }
 
 // Adds a comparison's facts (`<`, `<=`, `>`, `>=`, `==`, `!=` negated)
