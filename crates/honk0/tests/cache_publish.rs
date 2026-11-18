@@ -125,23 +125,13 @@ fn generated_program_evaluators_are_private_to_each_batch_unit() {
                 "let path: const u8[:] = \"unused\";\nprogram main() -> i64 / {{}} {{ {status} }}\n"
             );
             std::fs::write(&path, &src).unwrap();
-            let (_, mut ast) = honk0::runner::check_file(
-                &path,
-                &[root.join("stdlib")],
-                false,
-                false,
-            )
-            .unwrap();
+            let (_, mut ast) =
+                honk0::runner::check_file(&path, &[root.join("stdlib")], false, false).unwrap();
             assert!(ast.diagnostics.is_empty(), "{:?}", ast.diagnostics);
             // Keep a pending path so actual codegen emits the auxiliary entry.
-            let path_var = ast
-                .vardefs
-                .iter()
-                .position(|v| v.name == "path")
-                .unwrap();
+            let path_var = ast.vardefs.iter().position(|v| v.name == "path").unwrap();
             ast.embed_paths.push(path_var);
-            let (c, _) =
-                honk0::exec::compile_ast_to_c(&path, &src, &mut ast, false, true).unwrap();
+            let (c, _) = honk0::exec::compile_ast_to_c(&path, &src, &mut ast, false, true).unwrap();
             assert!(c.contains("int gs_eval_paths_entry("));
             sources.push(c);
         }
