@@ -1,328 +1,607 @@
-// Differential fuzzer for `ports/zlib` against the host's C `zlib` (via Python's `zlib` module).
+// Differential fuzzer for `ports/zlib` against zlib 1.4 (`libz.so.1`, bound
+// in-process; any other version is refused).
 //
-// Verifies in both directions across edge cases and 200+ randomized fuzz inputs:
-// 1. Checksums: `zlib::adler32` and `zlib::crc32` vs C `zlib.adler32` and `zlib.crc32`.
-// 2. Honk -> C `zlib`: C `zlib.decompress` on Honk's `deflate_raw`, `compress`, and `gzip` outputs.
-// 3. C `zlib` -> Honk: Honk's `inflate_raw`, `uncompress`, and `gunzip` on C `zlib`'s outputs
-//    across compression levels 0..9.
-// 4. Corruption fuzzing: mutated and truncated streams are rejected cleanly without modifying `out`.
+//   eval "$(python3 -I ports/oracles.py zlib)"    # pinned oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release ports/zlib/fuzz_diff.honk -o /tmp/zlib_fuzz
+//   /tmp/zlib_fuzz [seed] [iterations]        (defaults: seed 1, 100000 iterations)
+//
+// Each case checks, against C:
+// - adler32 and crc32, whole and from a random start value, and adler32_combine
+//   and crc32_combine over a random split and over random values and lengths;
+// - Honk -> C: zlib's inflate accepts Honk's raw, zlib and gzip output and
+//   returns the input;
+// - C -> Honk: Honk decodes C's one-shot raw, zlib and gzip deflate, and a C
+//   stream built from random input chunks, flush modes (none, partial, sync,
+//   full, block), output space, window bits, memLevel and strategy, and a
+//   two-member gzip from C;
+// - corruption: a truncated, bit-flipped, overwritten or extended stream
+//   decodes in Honk exactly as in C's inflate, and when Honk rejects it, `out`
+//   is untouched.
+// Honk's deflate is its own LZ77 matcher (hash, chains, block splits differ
+// from zlib's), so compressed bytes are not expected to match; the summary
+// reports, per level, how many raw streams were byte-identical, how often
+// Honk's was smaller or larger, and Honk's total size against C's.
+// Phase 1 runs boundary inputs (empty, 1 byte, Adler NMAX, the 32 KiB window,
+// 64 KiB stored-block and window-slide edges, long runs, incompressible data)
+// at every level and framing, every truncation of one input's streams, and
+// hand-made distance code sets zlib rejects or accepts;
+// phase 2 runs `iterations` random structured
+// inputs. The first mismatch prints a reproducer (seed, iteration, level,
+// input and stream hex) and exits 1.
 
 import std;
 import os;
-import binary;
+import ffi;
 import .zlib;
 
-let PY_ORACLE = """
-    import sys, struct, zlib
+// zlib.h's z_stream on x86_64, with C's padding spelled out.
+struct ZStream {
+    next_in: u64 = 0,
+    avail_in: u32 = 0,
+    pad0: u32 = 0,
+    total_in: u64 = 0,
+    next_out: u64 = 0,
+    avail_out: u32 = 0,
+    pad1: u32 = 0,
+    total_out: u64 = 0,
+    msg: u64 = 0,
+    state: u64 = 0,
+    zalloc: u64 = 0,
+    zfree: u64 = 0,
+    opaque: u64 = 0,
+    data_type: i32 = 0,
+    pad2: u32 = 0,
+    adler: u64 = 0,
+    reserved: u64 = 0,
+}
+let ZSTREAM_SIZE: i32 = 112;
 
-    data = sys.stdin.buffer.read()
-    pos = 0
-    out = bytearray()
-    cases = 0
+extern "libz.so.1" {
+    fn c_zlibVersion() -> u64 = "zlibVersion";
+    fn c_adler32_z(adler: u64, d: const u8&, n: u64) -> u64 = "adler32_z";
+    fn c_crc32_z(crc: u64, d: const u8&, n: u64) -> u64 = "crc32_z";
+    fn c_adler32_combine(a1: u64, a2: u64, len2: i64) -> u64 = "adler32_combine";
+    fn c_crc32_combine(c1: u64, c2: u64, len2: i64) -> u64 = "crc32_combine";
+    fn c_deflateInit2(s: ZStream&, level: i32, method: i32, wbits: i32, mem: i32, strategy: i32,
+                      version: const u8&, size: i32) -> i32 = "deflateInit2_";
+    fn c_deflate(s: ZStream&, flush: i32) -> i32 = "deflate";
+    fn c_deflateEnd(s: ZStream&) -> i32 = "deflateEnd";
+    fn c_inflateInit2(s: ZStream&, wbits: i32, version: const u8&, size: i32) -> i32 = "inflateInit2_";
+    fn c_inflate(s: ZStream&, flush: i32) -> i32 = "inflate";
+    fn c_inflateEnd(s: ZStream&) -> i32 = "inflateEnd";
+}
 
-    while pos < len(data):
-        lvl = data[pos]
-        if lvl == 255:
-            lvl = -1
-        pos += 1
-        plen, rlen, zlen, glen, h_adler, h_crc = struct.unpack_from('<IIIIII', data, pos)
-        pos += 24
-        payload = data[pos:pos+plen]; pos += plen
-        h_raw = data[pos:pos+rlen]; pos += rlen
-        h_zlib = data[pos:pos+zlen]; pos += zlen
-        h_gzip = data[pos:pos+glen]; pos += glen
+extern "libc.so.6" {
+    // memmove(p, p, 0) returns p: the address of a Honk byte, for z_stream's pointers.
+    fn c_addr(dst: const u8&, src: const u8&, n: u64) -> u64 = "memmove";
+}
 
-        c_adler = zlib.adler32(payload) & 0xffffffff
-        c_crc = zlib.crc32(payload) & 0xffffffff
-        if c_adler != h_adler:
-            sys.stderr.write(f'case {cases}: adler32 mismatch: C={c_adler:#x} Honk={h_adler:#x}\n')
-            sys.exit(1)
-        if c_crc != h_crc:
-            sys.stderr.write(f'case {cases}: crc32 mismatch: C={c_crc:#x} Honk={h_crc:#x}\n')
-            sys.exit(1)
+let ZVER = "1.4\0";
+let ZERO: u8[1] = [0];
 
-        if zlib.decompress(h_raw, -15) != payload:
-            sys.stderr.write(f'case {cases}: C inflate_raw(honk) != payload\n')
-            sys.exit(1)
-        if zlib.decompress(h_zlib, 15) != payload:
-            sys.stderr.write(f'case {cases}: C uncompress(honk) != payload\n')
-            sys.exit(1)
-        if zlib.decompress(h_gzip, 31) != payload:
-            sys.stderr.write(f'case {cases}: C gunzip(honk) != payload\n')
-            sys.exit(1)
+let Z_OK: i32 = 0;
+let Z_STREAM_END: i32 = 1;
+let Z_BUF_ERROR: i32 = -5;
+let Z_FINISH: i32 = 4;
+// Flushes a stream may use between chunks: none, partial, sync, full, block.
+let FLUSHES: i32[5] = [0, 1, 2, 3, 5];
 
-        co_raw = zlib.compressobj(lvl, zlib.DEFLATED, -15)
-        c_raw = co_raw.compress(payload) + co_raw.flush()
-        co_z = zlib.compressobj(lvl, zlib.DEFLATED, 15)
-        c_zlib = co_z.compress(payload) + co_z.flush()
-        co_g = zlib.compressobj(lvl, zlib.DEFLATED, 31)
-        c_gzip = co_g.compress(payload) + co_g.flush()
+// Window bits per framing: raw, zlib, gzip.
+let RAW: i64 = 0;
+let ZLIB: i64 = 1;
+let GZIP: i64 = 2;
+let FRAMING_NAMES: const u8[:][3] = ["raw", "zlib", "gzip"];
 
-        out += struct.pack('<III', len(c_raw), len(c_zlib), len(c_gzip))
-        out += c_raw + c_zlib + c_gzip
-        cases += 1
+fn p(d: const u8[:]) -> const u8& {
+    if d.len == 0 { return ZERO[0]; }
+    return d[0];
+}
 
-    sys.stdout.buffer.write(out)
-    """;
+fn addr(d: const u8[:]) -> u64 / { Foreign } {
+    return c_addr(p(d), p(d), 0);
+}
 
-fn find_python() -> const u8[:] {
-    for cmd in ["python3", "python"] {
-        var out: u8[>..] = [];
-        var err: u8[>..] = [];
-        var argv: const u8[:][>..] = [cmd, "-c", "import zlib; print(zlib.ZLIB_VERSION)"];
-        match Process::run(argv[..], "", out, err) {
-            Ok status => { if status.value == 0 && out.len > 0 { return cmd; } },
-            Err _ => {},
+fn wbits(framing: i64, bits: i64) -> i32 {
+    let b = bits as i32;
+    return if framing == RAW { -b } else if framing == ZLIB { b } else { b + 16 };
+}
+
+// Deflate parameters for one C stream.
+struct Params {
+    level: i64 = -1,
+    bits: i64 = 15,
+    mem: i64 = 8,
+    strategy: i64 = 0,
+}
+
+// How a C stream is fed: zero `seed` means one shot with ample output space.
+struct Feed {
+    seed: u64 = 0,
+}
+
+struct Case {
+    seed: u64,
+    iter: i64,
+    level: i64,
+}
+
+struct Stats {
+    cases: i64 = 0,
+    checks: i64 = 0,
+    same: i64[10] = [0; 10],
+    smaller: i64[10] = [0; 10],
+    larger: i64[10] = [0; 10],
+    total: i64[10] = [0; 10],
+    honk_bytes: i64[10] = [0; 10],
+    c_bytes: i64[10] = [0; 10],
+}
+
+fn hex(out: u8[>..]&, d: const u8[:]) {
+    for b in d { format_uint(out, b, 16, 2, '0'); }
+}
+
+fn fail(c: Case, what: const u8[:], input: const u8[:], stream: const u8[:]) / { Stdio } {
+    var s: u8[>..] = [];
+    let where = if c.iter < 0 { "phase-1 case" } else { "iteration" };
+    format(s, f"MISMATCH {what}: seed {c.seed} {where} {c.iter} level {c.level} len {input.len}\n");
+    if stream.len > 0 {
+        s.append("  stream ");
+        hex(s, stream);
+        s.append("\n");
+    }
+    s.append("  input ");
+    hex(s, input);
+    print(s);
+    exit(1);
+}
+
+fn check(st: Stats&, ok: bool, c: Case, what: const u8[:], input: const u8[:], stream: const u8[:]) / { Stdio } {
+    st.checks++;
+    if !ok { fail(c, what, input, stream); }
+}
+
+// Random chunk lengths over several scales, sometimes empty.
+fn chunk_len(r: rng&, left: i64) -> i64 {
+    let k = rand_int(r, 8);
+    let n = if k == 0 { 0 } else if k < 3 { rand_int(r, 8) + 1 } else if k < 6 { rand_int(r, 600) } else { rand_int(r, 20000) };
+    return min(n, left);
+}
+
+// C's deflate of `src` in `framing`, appended to `out`. A nonzero `feed.seed`
+// splits the input into random chunks with random flushes between them and
+// gives deflate random amounts of output space.
+fn c_deflate_stream(out: u8[>..]&, src: const u8[:], framing: i64, prm: Params, feed: Feed) / { Foreign } {
+    var s = ZStream {};
+    if c_deflateInit2(s, prm.level as i32, 8, wbits(framing, prm.bits), prm.mem as i32, prm.strategy as i32,
+                      ZVER[0], ZSTREAM_SIZE) != Z_OK {
+        abort("deflateInit2_ failed");
+    }
+    var r = rng { s: feed.seed };
+    let chunked = feed.seed != 0;
+    // One shot gets room for the whole stream, so stored blocks are not cut short.
+    var buf: u8[>..] = [];
+    buf.resize(if chunked { 65536 } else { src.len + (src.len >> 3) + 65536 }, 0);
+    var pos = 0;
+    loop {
+        let n = if chunked { chunk_len(r, src.len - pos) } else { src.len - pos };
+        let finish = pos + n == src.len;
+        let flush = if finish { Z_FINISH } else { FLUSHES[rand_int(r, 5)] };
+        s.next_in = addr(src[pos..pos + n]);
+        s.avail_in = n as u32;
+        loop {
+            let room = if chunked && rand_int(r, 2) == 0 { rand_int(r, 64) + 1 } else { buf.len };
+            s.next_out = addr(buf);
+            s.avail_out = room as u32;
+            let ret = c_deflate(s, flush);
+            out.append(buf[..room - s.avail_out]);
+            if ret == Z_STREAM_END { break; }
+            if ret != Z_OK && ret != Z_BUF_ERROR { abort("deflate failed"); }
+            // A call that leaves output space has consumed the input and completed the flush.
+            if s.avail_out != 0 && s.avail_in == 0 { break; }
         }
+        pos += n;
+        if finish { break; }
     }
-    return "";
+    if s.avail_in != 0 { abort("deflate left input"); }
+    c_deflateEnd(s);
 }
 
-fn next_rand(state: u64&) -> u64 {
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    return state;
+fn c_compress(out: u8[>..]&, src: const u8[:], framing: i64, level: i64) / { Foreign } {
+    c_deflate_stream(out, src, framing, Params { level: level }, Feed {});
 }
 
-fn must(cond: bool, msg: const u8[:]) {
-    if !cond { abort(msg); }
-}
-
-// Appends a test case to the batch buffer and keeps its payload in `payloads`
-// (framed by length) so we can verify C->Honk decompression on the response.
-fn add_case(batch: u8[>..]&, payloads: u8[>..]&, payload: const u8[:], level: i64) {
-    var h_raw: u8[>..] = [];
-    var h_zlib: u8[>..] = [];
-    var h_gzip: u8[>..] = [];
-    zlib::deflate_raw(h_raw, payload, level);
-    zlib::compress(h_zlib, payload, level);
-    zlib::gzip(h_gzip, payload, level);
-
-    // Also verify Honk self-roundtrip immediately.
-    var check: u8[>..] = [];
-    must(zlib::inflate_raw(check, h_raw) && check == payload, "Honk self-roundtrip failed");
-
-    let lvl_byte: u8 = if level < 0 { 255 } else { level as u8 };
-    batch.push(lvl_byte);
-    binary::write_u32le(batch, payload.len as u32);
-    binary::write_u32le(batch, h_raw.len as u32);
-    binary::write_u32le(batch, h_zlib.len as u32);
-    binary::write_u32le(batch, h_gzip.len as u32);
-    binary::write_u32le(batch, zlib::adler32(payload));
-    binary::write_u32le(batch, zlib::crc32(payload));
-    batch.append(payload);
-    batch.append(h_raw);
-    batch.append(h_zlib);
-    batch.append(h_gzip);
-
-    binary::write_u32le(payloads, payload.len as u32);
-    payloads.append(payload);
-}
-
-fn build_edge_cases(batch: u8[>..]&, payloads: u8[>..]&, count: i64&) {
-    // 1. Empty, single byte, and boundary sizes around 5552 (Adler NMAX), 32768 (window), 65535 (stored block).
-    for sz in [0, 1, 2, 3, 4, 15, 255, 256, 257, 258, 259, 5552, 5553, 32768, 65535, 65536, 65537] {
-        var buf: u8[>..] = [];
-        for i in sz {
-            buf.push(((i * 37 + (i >> 4)) & 0x3f) as u8);
+// C's inflate of the whole of `src` in `framing`: true and the data appended
+// to `out` only for a complete stream with nothing after it.
+fn c_inflate_stream(out: u8[>..]&, src: const u8[:], framing: i64) -> bool / { Foreign } {
+    var s = ZStream {};
+    if c_inflateInit2(s, wbits(framing, 15), ZVER[0], ZSTREAM_SIZE) != Z_OK {
+        abort("inflateInit2_ failed");
+    }
+    var buf: u8[>..] = [];
+    buf.resize(65536, 0);
+    var got: u8[>..] = [];
+    s.next_in = addr(src);
+    s.avail_in = src.len as u32;
+    var ok = false;
+    loop {
+        s.next_out = addr(buf);
+        s.avail_out = buf.len as u32;
+        let ret = c_inflate(s, 0);
+        got.append(buf[..buf.len - s.avail_out]);
+        if ret == Z_STREAM_END {
+            ok = s.avail_in == 0;
+            break;
         }
-        let lvl = (sz % 9) + 1;
-        add_case(batch, payloads, buf, lvl);
-        count++;
+        // Errors, a dictionary request, or input exhausted with output space to spare.
+        if ret != Z_OK || s.avail_out != 0 { break; }
     }
-
-    // 2. Single-symbol block (all 'Z's) across levels 0, 1, 6, 9.
-    var onesym: u8[>..] = [];
-    onesym.resize(4000, 'Z');
-    for lvl in [0, 1, 6, 9] {
-        add_case(batch, payloads, onesym, lvl);
-        count++;
-    }
-
-    // 3. Fibonacci symbol frequencies (forces raw Huffman tree depth > 15 bits, testing Kraft length-limiting).
-    var fib_data: u8[>..] = [];
-    var f0 = 1;
-    var f1 = 1;
-    for sym in 18 {
-        for r in f0 {
-            fib_data.push(sym as u8);
-            // Interleave a unique separator sequence so LZ77 does not collapse the runs.
-            fib_data.push((200 + (r & 31)) as u8);
-        }
-        let next = f0 + f1;
-        f0 = f1;
-        f1 = next;
-    }
-    add_case(batch, payloads, fib_data, 6);
-    count++;
-
-    // 4. Exact 32768-byte maximum distance match of length 258.
-    var max_dist: u8[>..] = [];
-    for i in 258 { max_dist.push((i & 0xff) as u8); }
-    for i in 32768 - 258 { max_dist.push((0x80 ^ ((i * 17) & 0x7f)) as u8); }
-    for i in 258 { max_dist.push((i & 0xff) as u8); }
-    add_case(batch, payloads, max_dist, 9);
-    count++;
+    c_inflateEnd(s);
+    if ok { out.append(got); }
+    return ok;
 }
 
-fn build_random_cases(batch: u8[>..]&, payloads: u8[>..]&, count: i64&) {
-    var rng: u64 = 0x853c49e6748fea9b;
-    let masks: u8[8] = [0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+fn honk_compress(out: u8[>..]&, src: const u8[:], framing: i64, level: i64) {
+    if framing == RAW { zlib::deflate_raw(out, src, level); }
+    else if framing == ZLIB { zlib::compress(out, src, level); }
+    else { zlib::gzip(out, src, level); }
+}
 
-    for case_idx in 200 {
-        let len = (next_rand(rng) % 8192) as i64;
-        let mask = masks[(next_rand(rng) & 7) as i64];
-        let lvl = ((next_rand(rng) % 10) as i64);
-        var buf: u8[>..] = [];
-        var i = 0;
-        while i < len {
-            let r = next_rand(rng);
-            if (r & 3) == 0 && buf.len >= 4 {
-                // Inject a repeated substring from earlier in buf.
-                let dist = ((next_rand(rng) % (min(buf.len, 32768) as u64)) as i64) + 1;
-                let mlen = min(((next_rand(rng) % 64) as i64) + 3, len - i);
-                let start = buf.len - dist;
-                for k in mlen {
-                    let b = buf[start + k];
-                    buf.push(b);
-                }
-                i += mlen;
-            } else {
-                buf.push(((r >> 8) as! u8) & mask);
-                i++;
+fn honk_decompress(out: u8[>..]&, src: const u8[:], framing: i64) -> bool {
+    if framing == RAW { return zlib::inflate_raw(out, src); }
+    if framing == ZLIB { return zlib::uncompress(out, src); }
+    return zlib::gunzip(out, src);
+}
+
+// Honk decodes `stream` exactly as C does, and rejection leaves `out` untouched.
+fn check_decode(st: Stats&, c: Case, what: const u8[:], input: const u8[:], stream: const u8[:], framing: i64) / { Stdio, Foreign } {
+    var want: u8[>..] = [];
+    let c_ok = c_inflate_stream(want, stream, framing);
+    var got: u8[>..] = ['S', 'A', 'F', 'E'];
+    let h_ok = honk_decompress(got, stream, framing);
+    let verdict = f"{what} ({FRAMING_NAMES[framing]}): C {if c_ok { "accepts" } else { "rejects" }}, Honk {if h_ok { "accepts" } else { "rejects" }}";
+    check(st, h_ok == c_ok, c, verdict, input, stream);
+    check(st, got[..4] == "SAFE", c, f"{verdict}, and wrote over `out`", input, stream);
+    if h_ok {
+        check(st, got[4..] == want, c, f"{verdict} with different bytes", input, stream);
+    } else {
+        check(st, got.len == 4, c, f"{verdict}, and appended to `out`", input, stream);
+    }
+}
+
+fn check_checksums(st: Stats&, c: Case, input: const u8[:], r: rng&) / { Stdio, Foreign } {
+    let n = input.len as u64;
+    let a = zlib::adler32(input);
+    let k = c_crc32_z(0, p(input), n);
+    check(st, a == c_adler32_z(1, p(input), n), c, "adler32", input, "");
+    check(st, zlib::crc32(input) == k, c, "crc32", input, "");
+
+    // From a random start: any 32-bit CRC, an Adler-32 with both halves reduced.
+    let a0 = (rand_int(r, 65521) as u32) | ((rand_int(r, 65521) as u32) << 16);
+    let k0 = rand_u64(r) as! u32;
+    check(st, zlib::adler32_update(a0, input) == c_adler32_z(a0, p(input), n), c, "adler32_update", input, "");
+    check(st, zlib::crc32_update(k0, input) == c_crc32_z(k0, p(input), n), c, "crc32_update", input, "");
+
+    // Combine over a split of the input.
+    let cut = rand_int(r, input.len + 1);
+    let len2 = input.len - cut;
+    let a1 = zlib::adler32(input[..cut]);
+    let a2 = zlib::adler32(input[cut..]);
+    let k1 = zlib::crc32(input[..cut]);
+    let k2 = zlib::crc32(input[cut..]);
+    let ha = zlib::adler32_combine(a1, a2, len2);
+    let hk = zlib::crc32_combine(k1, k2, len2);
+    check(st, ha == c_adler32_combine(a1, a2, len2) && ha == a, c, "adler32_combine split", input, "");
+    check(st, hk == c_crc32_combine(k1, k2, len2) && hk == k, c, "crc32_combine split", input, "");
+
+    // Combine over arbitrary values and lengths up to 2^62. A zero-length second
+    // part carries its real checksum: zlib 1.4 xors any crc2 in, older zlib
+    // and Honk return crc1.
+    let shift = rand_int(r, 63);
+    let big = (rand_u64(r) >> (63 - shift)) as! i64;
+    let x1 = rand_u64(r) as! u32;
+    let x2 = rand_u64(r) as! u32;
+    let y2 = if big == 0 { 0 } else { x2 };
+    check(st, zlib::adler32_combine(x1, x2, big) == c_adler32_combine(x1, x2, big), c,
+          f"adler32_combine({x1}, {x2}, {big})", input, "");
+    check(st, zlib::crc32_combine(x1, y2, big) == c_crc32_combine(x1, y2, big), c,
+          f"crc32_combine({x1}, {y2}, {big})", input, "");
+}
+
+// Mutates a copy of `s`: truncation, bit flips, a byte overwrite, or appended bytes.
+fn corrupt(s: const u8[:], r: rng&) -> u8[>..] {
+    var out: u8[>..] = [];
+    let kind = rand_int(r, 4);
+    if kind == 0 || s.len == 0 {
+        out.append(s[..if s.len == 0 { 0 } else { rand_int(r, s.len) }]);
+        return out;
+    }
+    out.append(s);
+    if kind == 1 {
+        for f in rand_int(r, 3) + 1 {
+            // Bias toward the header and trailer, where most framing checks live.
+            let pos = if rand_int(r, 2) == 0 { rand_int(r, min(out.len, 12)) } else { rand_int(r, out.len) };
+            let at = if rand_int(r, 4) == 0 { out.len - 1 - pos } else { pos };
+            out[at] ^= (1 as u8) << (rand_int(r, 8) as u8);
+        }
+    } else if kind == 2 {
+        out[rand_int(r, out.len)] = rand_u64(r) as! u8;
+    } else {
+        for e in rand_int(r, 20) + 1 { out.push(rand_u64(r) as! u8); }
+    }
+    return out;
+}
+
+// Every check on one input at one level; `r` drives the random choices.
+fn check_case(st: Stats&, c: Case, input: const u8[:], r: rng&) / { Stdio, Foreign } {
+    check_checksums(st, c, input, r);
+    let lvl_idx = if c.level < 0 { 6 } else { c.level };
+
+    for f in 3 {
+        // Honk -> C.
+        var hs: u8[>..] = [];
+        honk_compress(hs, input, f, c.level);
+        var back: u8[>..] = [];
+        check(st, c_inflate_stream(back, hs, f) && back == input, c,
+              f"C inflate of Honk {FRAMING_NAMES[f]} stream", input, hs);
+
+        // C -> Honk, one shot.
+        var cs: u8[>..] = [];
+        c_compress(cs, input, f, c.level);
+        var dec: u8[>..] = [];
+        check(st, honk_decompress(dec, cs, f) && dec == input, c,
+              f"Honk decode of C {FRAMING_NAMES[f]} stream", input, cs);
+
+        if f == RAW {
+            st.total[lvl_idx]++;
+            if hs == cs { st.same[lvl_idx]++; }
+            if hs.len < cs.len { st.smaller[lvl_idx]++; }
+            if hs.len > cs.len { st.larger[lvl_idx]++; }
+            // Sizes from random inputs only: the hand-picked 32 KiB-distance input
+            // (beyond zlib's 32506-byte reach) would dominate the sums.
+            if c.iter >= 0 {
+                st.honk_bytes[lvl_idx] += hs.len;
+                st.c_bytes[lvl_idx] += cs.len;
             }
         }
-        add_case(batch, payloads, buf, lvl);
-        count++;
+
+        // Corruption of either side's stream must decode as C decodes it.
+        let src = if rand_int(r, 2) == 0 { hs[..] } else { cs[..] };
+        let bad = corrupt(src, r);
+        check_decode(st, c, "corrupted stream", input, bad, f);
+    }
+
+    // C -> Honk, streamed with random chunks, flushes and parameters.
+    let f = rand_int(r, 3);
+    let prm = Params {
+        level: c.level,
+        bits: if rand_int(r, 2) == 0 { 15 } else { rand_int(r, 7) + 9 },
+        mem: if rand_int(r, 2) == 0 { 8 } else { rand_int(r, 9) + 1 },
+        strategy: if rand_int(r, 2) == 0 { 0 } else { rand_int(r, 5) },
+    };
+    let feed = Feed { seed: rand_u64(r) | 1 };
+    var cs: u8[>..] = [];
+    c_deflate_stream(cs, input, f, prm, feed);
+    var dec: u8[>..] = [];
+    check(st, honk_decompress(dec, cs, f) && dec == input, c,
+          f"Honk decode of C streamed {FRAMING_NAMES[f]} (bits {prm.bits} mem {prm.mem} strategy {prm.strategy} feed seed {feed.seed})",
+          input, cs);
+
+    // Two C gzip members: Honk's gunzip reads concatenated members.
+    let cut = rand_int(r, input.len + 1);
+    var two: u8[>..] = [];
+    c_compress(two, input[..cut], GZIP, c.level);
+    c_compress(two, input[cut..], GZIP, rand_int(r, 10));
+    var cat: u8[>..] = [];
+    check(st, zlib::gunzip(cat, two) && cat == input, c, f"Honk gunzip of two C members split at {cut}", input, two);
+
+    st.cases++;
+}
+
+// Every prefix of Honk's and C's streams for one input decodes as in C (that is, fails).
+fn check_truncations(st: Stats&, seed: u64) / { Stdio, Foreign } {
+    var input: u8[>..] = [];
+    for i in 250 { format(input, f"corruption-fuzz-test-{i}-abcdef0123456789;"); }
+    let c = Case { seed: seed, iter: -1 - EDGE_COUNT, level: 6 };
+    for f in 3 {
+        var hs: u8[>..] = [];
+        honk_compress(hs, input, f, 6);
+        var cs: u8[>..] = [];
+        c_compress(cs, input, f, 6);
+        for cut in hs.len { check_decode(st, c, "truncated Honk stream", input, hs[..cut], f); }
+        for cut in cs.len { check_decode(st, c, "truncated C stream", input, cs[..cut], f); }
     }
 }
 
-fn fuzz_corruptions(sample_payload: const u8[:]) {
-    var z: u8[>..] = [];
-    var g: u8[>..] = [];
-    var r: u8[>..] = [];
-    zlib::compress(z, sample_payload, 6);
-    zlib::gzip(g, sample_payload, 6);
-    zlib::deflate_raw(r, sample_payload, 6);
+// Raw blocks coding literal 0 then end-of-block, with distance code lengths
+// [2, 0] and [2, 2, 2] (incomplete: zlib says "invalid distances set"), and
+// [1, 0], [0, 0] and [1, 1], which zlib accepts.
+let CODE_SETS: const u8[:][5] = [
+    "05c101090000008020ffaf3604", "05c201090000008020ffafb612", "05c101090000008020ffaf5604",
+    "05c101090000008020ffaf1604", "05c101090000008020ffaf5605",
+];
 
-    var out: u8[>..] = ['S', 'A', 'F', 'E'];
-
-    // Every prefix truncation of zlib and gzip must fail and preserve `out`.
-    for cut in z.len {
-        must(!zlib::uncompress(out, z[..cut]), "truncated zlib accepted");
-        must(out == "SAFE", "truncated zlib modified out");
+fn unhex(h: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    var i = 0;
+    while i + 1 < h.len {
+        let hi = if h[i] <= '9' { h[i] - '0' } else { h[i] - 'a' + 10 };
+        let lo = if h[i + 1] <= '9' { h[i + 1] - '0' } else { h[i + 1] - 'a' + 10 };
+        out.push((hi << 4) | lo);
+        i += 2;
     }
-    for cut in g.len {
-        must(!zlib::gunzip(out, g[..cut]), "truncated gzip accepted");
-        must(out == "SAFE", "truncated gzip modified out");
-    }
+    return out;
+}
 
-    // Flipping each byte in zlib and gzip must either fail (preserving `out`) or,
-    // if an unused padding bit in a stored block was flipped, still match checksums.
-    var rng: u64 = 0xdeadbeefcafebabe;
-    for trial in 300 {
-        var bad_z: u8[>..] = [];
-        bad_z.append(z);
-        let pos = (next_rand(rng) % (bad_z.len as u64)) as i64;
-        let bit: u8 = (1 as u8) << ((next_rand(rng) & 7) as u8);
-        bad_z[pos] ^= bit;
-        var test_out: u8[>..] = ['S', 'A', 'F', 'E'];
-        if zlib::uncompress(test_out, bad_z) {
-            must(test_out[4..] == sample_payload, "corrupt zlib yielded wrong payload");
+fn check_code_sets(st: Stats&, seed: u64) / { Stdio, Foreign } {
+    for i in CODE_SETS.len {
+        let c = Case { seed: seed, iter: -2 - EDGE_COUNT - i, level: -1 };
+        check_decode(st, c, "hand-made distance code set", [0 as u8], unhex(CODE_SETS[i]), RAW);
+    }
+}
+
+// ---- inputs -----------------------------------------------------------------
+
+// Bytes from a random 2^k alphabet with back-references into what came before.
+fn structured(r: rng&, n: i64) -> u8[>..] {
+    var buf: u8[>..] = [];
+    let mask = ((1 as u32) << (rand_int(r, 8) + 1) as u32) - 1;
+    let refs = rand_int(r, 5);
+    while buf.len < n {
+        if rand_int(r, 4) < refs && buf.len >= 4 {
+            let dist = rand_int(r, min(buf.len, 32768)) + 1;
+            let mlen = min(rand_int(r, if rand_int(r, 8) == 0 { 300 } else { 40 }) + 3, n - buf.len);
+            let start = buf.len - dist;
+            for k in mlen {
+                let b = buf[start + k];
+                buf.push(b);
+            }
         } else {
-            must(test_out == "SAFE", "corrupt zlib modified out");
-        }
-
-        var bad_g: u8[>..] = [];
-        bad_g.append(g);
-        let gpos = (next_rand(rng) % (bad_g.len as u64)) as i64;
-        bad_g[gpos] ^= bit;
-        var gtest_out: u8[>..] = ['S', 'A', 'F', 'E'];
-        if zlib::gunzip(gtest_out, bad_g) {
-            must(gtest_out[4..] == sample_payload, "corrupt gzip yielded wrong payload");
-        } else {
-            must(gtest_out == "SAFE", "corrupt gzip modified out");
+            buf.push(((rand_u64(r) as! u32) & mask) as! u8);
         }
     }
+    return buf;
+}
+
+fn words(r: rng&, n: i64) -> u8[>..] {
+    let vocab: const u8[:][12] = ["the ", "zlib ", "deflate ", "honk ", "window ", "a ", "of ", "stream\n",
+                                  "huffman ", "0123 ", "inflate, ", "block. "];
+    var buf: u8[>..] = [];
+    while buf.len < n { buf.append(vocab[rand_int(r, 12)]); }
+    var out: u8[>..] = [];
+    out.append(buf[..n]);
+    return out;
+}
+
+fn runs(r: rng&, n: i64) -> u8[>..] {
+    var buf: u8[>..] = [];
+    while buf.len < n {
+        let b = rand_u64(r) as! u8;
+        let k = min(n - buf.len, if rand_int(r, 4) == 0 { rand_int(r, 2000) + 1 } else { rand_int(r, 300) + 1 });
+        for i in k { buf.push(b); }
+    }
+    return buf;
+}
+
+fn noise(r: rng&, n: i64) -> u8[>..] {
+    var buf: u8[>..] = [];
+    for i in n { buf.push(rand_u64(r) as! u8); }
+    return buf;
+}
+
+// Mostly short inputs, some across one and two 32 KiB windows, a few near 64 KiB.
+fn random_input(r: rng&) -> u8[>..] {
+    let k = rand_int(r, 32);
+    let n = if k < 20 { rand_int(r, 600) } else if k < 28 { rand_int(r, 8192) }
+        else if k < 31 { rand_int(r, 70000) } else { 65536 + rand_int(r, 600) - 300 };
+    let shape = rand_int(r, 8);
+    if shape < 4 { return structured(r, n); }
+    if shape < 6 { return words(r, n); }
+    if shape == 6 { return runs(r, n); }
+    return noise(r, n);
+}
+
+let EDGE_SIZES: i64[21] = [0, 1, 2, 3, 4, 15, 255, 256, 257, 258, 259, 5552, 5553, 32767, 32768, 32769,
+                           65535, 65536, 65537, 98304, 131075];
+let EDGE_COUNT: i64 = 33;
+
+// The `i`th boundary input.
+fn edge_input(r: rng&, i: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    if i < 21 {
+        for k in EDGE_SIZES[i] { out.push(((k * 37 + (k >> 4)) & 0x3f) as u8); }
+        return out;
+    }
+    let j = i - 21;
+    if j < 3 {
+        out.push(if j == 0 { 0 } else if j == 1 { 0x5a } else { 0xff });
+    } else if j == 3 {
+        // A run past three 64 KiB stored blocks.
+        out.resize(200000, 0);
+    } else if j == 4 {
+        return runs(r, 100000);
+    } else if j == 5 {
+        // Incompressible, at and past the stored-block size.
+        return noise(r, 65535);
+    } else if j == 6 {
+        return noise(r, 70000);
+    } else if j == 7 {
+        // A 32 KiB random block three times: every match is at the maximum
+        // distance, and they cross the 64 KiB point where zlib slides its window.
+        let blk = noise(r, 32768);
+        for k in 3 { out.append(blk); }
+    } else if j == 8 {
+        // Fibonacci symbol frequencies: Huffman lengths beyond 15 bits before limiting.
+        var f0 = 1;
+        var f1 = 1;
+        for sym in 18 {
+            for k in f0 {
+                out.push(sym as u8);
+                out.push((200 + (k & 31)) as u8);
+            }
+            let next = f0 + f1;
+            f0 = f1;
+            f1 = next;
+        }
+    } else if j == 9 {
+        // A 258-byte match at exactly 32768 back.
+        for k in 258 { out.push((k & 0xff) as u8); }
+        for k in 32768 - 258 { out.push((0x80 ^ ((k * 17) & 0x7f)) as u8); }
+        for k in 258 { out.push((k & 0xff) as u8); }
+    } else if j == 10 {
+        return words(r, 100000);
+    } else {
+        return structured(r, 150000);
+    }
+    return out;
+}
+
+fn arg_int(a: const u8[:]) -> i64 / { Stdio } {
+    let v, ok = parse_int(a);
+    if !ok { print(f"bad integer argument: {a}"); exit(2); }
+    return v;
+}
+
+fn permille(a: i64, b: i64) -> u8[>..] {
+    var s: u8[>..] = [];
+    let x = if b == 0 { 0 } else { (a * 1000 + b / 2) / b };
+    format(s, f"{x / 1000}.");
+    format_uint(s, (x % 1000) as u64, 10, 3, '0');
+    return s;
 }
 
 program main(args: const u8[:][:]) / { Os, Foreign } {
-    let py = find_python();
-    if py.len == 0 {
-        print("python with zlib not found on PATH");
+    let seed = if args.len > 1 { arg_int(args[1]) as! u64 } else { 1 };
+    let iters = if args.len > 2 { arg_int(args[2]) } else { 100000 };
+    let version = ffi::cstr(c_zlibVersion());
+    if version != "1.4" {
+        print(f"oracle is zlib {version}, pinned 1.4: see ports/oracles.py");
         exit(1);
     }
+    var r = rng { s: seed };
+    var st = Stats {};
 
-    var batch: u8[>..] = [];
-    var payloads: u8[>..] = [];
-    var count = 0;
-
-    build_edge_cases(batch, payloads, count);
-    build_random_cases(batch, payloads, count);
-
-    var py_out: u8[>..] = [];
-    var py_err: u8[>..] = [];
-    var argv: const u8[:][>..] = [py, "-c", PY_ORACLE];
-    match Process::run(argv[..], batch, py_out, py_err) {
-        Ok status => {
-            if status.value != 0 {
-                print(f"C zlib oracle failed (status {status.value}):\n{py_err}");
-                exit(1);
-            }
-        },
-        Err _ => {
-            print("failed to spawn python oracle");
-            exit(1);
-        },
-    }
-
-    // Verify Honk decompression of every C-compressed stream returned by Python.
-    var p_pos = 0;
-    var c_pos = 0;
-    for idx in count {
-        let plen = binary::u32le(payloads, p_pos) as i64;
-        p_pos += 4;
-        let expected = payloads[p_pos..p_pos + plen];
-        p_pos += plen;
-
-        let rlen = binary::u32le(py_out, c_pos) as i64;
-        let zlen = binary::u32le(py_out, c_pos + 4) as i64;
-        let glen = binary::u32le(py_out, c_pos + 8) as i64;
-        c_pos += 12;
-
-        let c_raw = py_out[c_pos..c_pos + rlen];
-        c_pos += rlen;
-        let c_zlib = py_out[c_pos..c_pos + zlen];
-        c_pos += zlen;
-        let c_gzip = py_out[c_pos..c_pos + glen];
-        c_pos += glen;
-
-        var dec_raw: u8[>..] = [];
-        var err: u8[>..] = [];
-        if !zlib::inflate_raw(dec_raw, c_raw, err) || dec_raw != expected {
-            print(f"case {idx}: Honk inflate_raw(C) failed: {err}");
-            exit(1);
-        }
-
-        var dec_zlib: u8[>..] = [];
-        if !zlib::uncompress(dec_zlib, c_zlib, err) || dec_zlib != expected {
-            print(f"case {idx}: Honk uncompress(C) failed: {err}");
-            exit(1);
-        }
-
-        var dec_gzip: u8[>..] = [];
-        if !zlib::gunzip(dec_gzip, c_gzip, err) || dec_gzip != expected {
-            print(f"case {idx}: Honk gunzip(C) failed: {err}");
-            exit(1);
+    // Phase 1: boundary inputs at every level, default included.
+    var er = rng { s: 0x853c49e6748fea9b };
+    for i in EDGE_COUNT {
+        let e = edge_input(er, i);
+        for lvl in -1..10 {
+            check_case(st, Case { seed: seed, iter: -1 - i, level: lvl }, e, r);
         }
     }
-    must(p_pos == payloads.len, "payloads not fully consumed");
-    must(c_pos == py_out.len, "py_out not fully consumed");
+    check_truncations(st, seed);
+    check_code_sets(st, seed);
+    let edge_cases = st.cases;
 
-    var sample: u8[>..] = [];
-    for i in 250 { format(sample, f"corruption-fuzz-test-{i}-abcdef0123456789;"); }
-    fuzz_corruptions(sample);
+    // Phase 2: random inputs and levels.
+    for it in iters {
+        let input = random_input(r);
+        let lvl = rand_int(r, 11) - 1;
+        check_case(st, Case { seed: seed, iter: it, level: lvl }, input, r);
+    }
 
-    print(f"differential fuzzer passed: {count} bidirectional cases + 300 corruption trials verified against C zlib");
+    print(f"zlib fuzz ok: seed={seed} {st.cases} cases ({edge_cases} boundary), {st.checks} checks vs zlib {version}");
+    print("  raw deflate by level: byte-identical/cases, Honk smaller/larger, Honk bytes / C bytes (phase 2)");
+    for l in 10 {
+        print(f"    L{l}: {st.same[l]}/{st.total[l]}, {st.smaller[l]}/{st.larger[l]}, {st.honk_bytes[l]} / {st.c_bytes[l]} = {permille(st.honk_bytes[l], st.c_bytes[l])}");
+    }
 }
