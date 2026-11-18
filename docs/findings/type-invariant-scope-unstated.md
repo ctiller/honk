@@ -8,9 +8,8 @@ which names an invariant may use: a struct's fields, as
 `tests/proofs/demand_codec_helper.honk`'s `invariant tag >= 0;` suggests,
 and, for an enum, which variant's payload.
 
-Evidence: `honki/check/decls.honk` can neither typecheck an invariant nor
-record its obligation, so it reports "does not define this yet" for any
-struct or enum with one, keeping `tests/proofs/demand_codec.honk` and
+Evidence: with neither stated, `honki/check/decls.honk` abstains,
+reporting "does not define this yet" for any struct or enum with one, keeping `tests/proofs/demand_codec.honk` and
 `tests/coverage/syn_decl_forms.honk` listed.
 
 Fix: state the scope and placement in §4.1 and targets §5.2; then honki
