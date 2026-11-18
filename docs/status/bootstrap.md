@@ -1,19 +1,19 @@
 # Bootstrap status
 
-Serial acceptance checks at `6534dfe6` on Linux x86_64 with Rust/Cargo 1.97.1,
-Git 2.51.0 and GCC 15.2.0. Acceptance remains incomplete: 112 failures in
-`honk0` and 115 in `honkc`. Compiler and standard-library sources
+Serial acceptance checks at `44ae9e01` on Linux x86_64 with Rust/Cargo 1.97.1,
+Git 2.51.0 and GCC 15.2.0. Acceptance remains incomplete: 113 failures in
+`honk0` and 116 in `honkc`. Compiler and standard-library sources
 are unchanged from the compiler checks at `5cd7dad1`. No Windows result is recorded.
 
 * **Rust workspace**: formatting, clippy with warnings denied, and
   `cargo test --workspace` pass at `68318cf0`, including native strict
   C99 acceptance and the standalone C gate.
-* **Bootstrap acceptance**: `honk0 test` verifies 4,562 files, matches
-  2,516 rejection tests, executes 1,582 programs and runs 29 tool cases:
-  112 known failures and no unlisted failures. Proof-only rejections are
+* **Bootstrap acceptance**: `honk0 test` verifies 4,566 files, matches
+  2,519 rejection tests, executes 1,582 programs and runs 29 tool cases:
+  113 known failures and no unlisted failures. Proof-only rejections are
   skipped after earlier phases under admission; this is not proof verification.
-* **Self-hosted acceptance**: `honkc test` reports 55 known failures and
-  60 unlisted failures (115 failures in total). It runs programs through the native C toolchain.
+* **Self-hosted acceptance**: `honkc test` reports 56 known failures and
+  60 unlisted failures (116 failures in total). It runs programs through the native C toolchain.
   The acceptance gate is not green.
 * **Reference interpreter**: `honki/driver/main.honk` at `5258e0d6` builds with
   `honkc`. At `8322dc30`, `honki test --failing` reports 3,164 passed,
