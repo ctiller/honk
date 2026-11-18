@@ -12,6 +12,8 @@ import .generic;
 import .constfor;
 import .effects;
 import .instances;
+import .overload;
+import .rows;
 
 // The declared capabilities (§3.1), a generic one a template, and their
 // members by name.
@@ -194,11 +196,12 @@ fn cap_in_scope(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64) -> i64 {
     return only;
 }
 
-// A bare call of generic capability c's member at token mt: among the
-// instantiations the withs in scope install (innermost first) and the
-// written row names, the first the arguments fit; else the one in scope
-// (§3.1, effects §3.1).
-fn cap_by_args(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, mt: i64, args: hast::List) -> i64 {
+// A bare call of generic capability c's member at token mt (the call at
+// pos): among the instantiations the withs in scope install and the
+// written row names, the one the arguments rank best, as an overload
+// set's candidates are ranked (language §7.1); a tie is an ambiguity
+// error; with none, the one in scope (effects §3.1).
+fn cap_by_args(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, mt: i64, args: hast::List, pos: i64) -> i64 {
     // (on Prog.hk_stack, no array of its own across the checker's recursion,
     // §7.8: the candidates, then the arguments' types)
     let hm = g.hk_top;
@@ -208,8 +211,6 @@ fn cap_by_args(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, mt: i64, args:
         if t >= 0 && g.types[t].k == TK.Inst { let k = g.insts[g.types[t].a].cap; if g.caps[k].tmpl == c { hk_add(g, hm, k); } }
         i--;
     }
-    let nw = g.hk_top - hm;   // (those the withs in scope install)
-    g.tie_n = 0;
     if g.cur >= 0 && g.fns[g.cur].decl >= 0 {
         match a.decls[g.fns[g.cur].decl].d {
             Fn f => {
@@ -228,70 +229,50 @@ fn cap_by_args(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, mt: i64, args:
     if nc < 2 { g.hk_top = hm; return cap_in_scope(g, a, src, c); }
     for j in 0..args.n { let t = settle(g, check(g, a, src, hast::at(a, args, j), -1)); hk_push(g, t); }
     if failed(g) { g.hk_top = hm; return -1; }
+    var best = -1;
+    var brank = RK_NONE;
+    var tied = -1;
     for q in 0..nc {
         let k = g.hk_stack[hm + q];
-        let m = find_member(g, a, src, k, mt);
-        if m < 0 { continue; }
-        let mi = g.mems[m];
-        if mi.pfirst < 0 || mi.pn != args.n { continue; }
-        var fits = true;
-        for j in 0..args.n {
-            let pt = g.pinfo[mi.pfirst + j].ty;
-            let t = g.hk_stack[hm + nc + j];
-            let lit = t == g.t_lit && (is_int(g, pt) || is_float(g, pt));
-            if !lit && !widens(g, t, pt) { fits = false; }
-        }
-        if fits {
-            // Tied among the row's alone: the handler innermost where the
-            // call runs picks (effects §3.1), so each candidate is kept.
-            if q >= nw { for r in q..nc { let k2 = g.hk_stack[hm + r]; if member_fits(g, a, src, k2, mt, args.n, hm + nc) { if g.tie_n < g.tie_caps.len { g.tie_caps[g.tie_n] = k2; } else { g.tie_caps.push(k2); } g.tie_n++; } } }
-            if g.tie_n < 2 { g.tie_n = 0; }
-            g.hk_top = hm;
-            if g.tie_n >= 2 && !tie_signatures(g, a, src, mt) { return -1; }
-            return k;
-        }
+        let r = member_rank(g, a, src, k, mt, args.n, hm + nc);
+        if r >= RK_NONE { continue; }
+        if r < brank { best = k; brank = r; tied = -1; } else if r == brank { tied = k; }
     }
     g.hk_top = hm;
-    return cap_in_scope(g, a, src, c);
+    if best < 0 { return cap_in_scope(g, a, src, c); }
+    if tied >= 0 {
+        var m: u8[>..] = [];
+        format(m, f"ambiguous call of {name_text(a, src, g.caps[c].name)}::{name_text(a, src, mt)}: ");
+        cap_label(g, a, src, best, m);
+        m.append(" and ");
+        cap_label(g, a, src, tied, m);
+        format(m, f" match equally well; name the instantiation, as in ");
+        cap_label(g, a, src, best, m);
+        format(m, f"::{name_text(a, src, mt)}");
+        error(g, pos, m);
+        return -1;
+    }
+    return best;
 }
 
 fn hk_push(g: Prog&, x: i64) { if g.hk_top < g.hk_stack.len { g.hk_stack[g.hk_top] = x; } else { g.hk_stack.push(x); } g.hk_top++; }
 fn hk_add(g: Prog&, mark: i64, x: i64) { for q in mark..g.hk_top { if g.hk_stack[q] == x { return; } } hk_push(g, x); }
 
-// Whether capability k's member at token mt takes n arguments of the types
-// at hk_stack[at..].
-fn member_fits(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, mt: i64, n: i64, at: i64) -> bool {
+// How capability k's member at token mt matches n arguments of the types
+// at hk_stack[at..]: its worst argument's rank (language §7.1), RK_NONE if
+// it takes them not.
+fn member_rank(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, mt: i64, n: i64, at: i64) -> i64 {
     let m = find_member(g, a, src, k, mt);
-    if m < 0 { return false; }
+    if m < 0 { return RK_NONE; }
     let mi = g.mems[m];
-    if mi.pfirst < 0 || mi.pn != n { return false; }
+    if mi.pfirst < 0 || mi.pn != n { return RK_NONE; }
+    var worst = RK_EXACT;
     for j in 0..n {
         let pt = g.pinfo[mi.pfirst + j].ty;
         let t = g.hk_stack[at + j];
-        if !(t == g.t_lit && (is_int(g, pt) || is_float(g, pt))) && !widens(g, t, pt) { return false; }
+        // (an integer literal: exact at i64, its default, §3.1)
+        let r = if t == g.t_lit { if pt == g.t_i64 { RK_EXACT } else if is_int(g, pt) { RK_COERCE } else if is_float(g, pt) { RK_INT_FLOAT } else { RK_NONE } } else { arg_rank(g, t, 0, pt) };
+        if r > worst { worst = r; }
     }
-    return true;
-}
-
-// A tie among instantiations decided where the call runs gives the call
-// one type only where the member's signature is one in all of them: one
-// whose parameter or result types differ is an error (effects §3.1).
-fn tie_signatures(g: Prog&, a: hast::Ast&, src: const u8[:], mt: i64) -> bool {
-    let m0 = find_member(g, a, src, g.tie_caps[0], mt);
-    for r in 1..g.tie_n {
-        let m1 = find_member(g, a, src, g.tie_caps[r], mt);
-        if m0 < 0 || m1 < 0 { continue; }
-        var same = g.mems[m0].ret == g.mems[m1].ret && g.mems[m0].pn == g.mems[m1].pn;
-        if same && g.mems[m0].pfirst >= 0 && g.mems[m1].pfirst >= 0 { for j in 0..g.mems[m0].pn { if g.pinfo[g.mems[m0].pfirst + j].ty != g.pinfo[g.mems[m1].pfirst + j].ty { same = false; } } }
-        if same { continue; }
-        var m: u8[>..] = [];
-        format(m, f"the call of {name_text(a, src, mt)} is tied between ");
-        cap_label(g, a, src, g.tie_caps[0], m);
-        m.append(" and ");
-        cap_label(g, a, src, g.tie_caps[r], m);
-        format(m, f", whose {name_text(a, src, mt)} differ in type: name the instantiation");
-        error(g, a.toks[mt].pos, m);
-        return false;
-    }
-    return true;
+    return worst;
 }
