@@ -145,7 +145,7 @@ pub fn diag_line(ast: &Ast, d: &Diagnostic) -> String {
 pub fn error_report(
     files: &[PathBuf],
     stdlib_dirs: &[PathBuf],
-    first: &Ast,
+    first: Ast,
     (library, nomain): (bool, bool),
 ) -> Option<String> {
     const MAX_ERRORS: usize = 20;
@@ -167,7 +167,10 @@ pub fn error_report(
         }
         new
     };
-    add(first, &mut found, &mut held);
+    add(&first, &mut found, &mut held);
+    // Recovery needs only the owned reports and function IDs. Release the
+    // failed check's arenas before allocating those of the next check.
+    drop(first);
     let mut skipped = 0;
     while found.len() < MAX_ERRORS && held.len() > skipped {
         skipped = held.len();
@@ -280,7 +283,7 @@ pub fn check_files(files: &[PathBuf], stdlib_dirs: &[PathBuf], parse_only: bool)
             let report = if parse_only {
                 first_error(&ast)
             } else {
-                error_report(files, stdlib_dirs, &ast, (false, true))
+                error_report(files, stdlib_dirs, ast, (false, true))
             };
             let status = match report {
                 Some(e) => {
