@@ -1,0 +1,212 @@
+// Where a run's cells are in their C layout (language §13): a cell's byte
+// offset in the array storage holding it, and the relative-reference
+// stores that layout decides (§3.9): a self-relative one's offset is its
+// target's address less its field's, a pool-relative one's its target's
+// offset in the pool plus 1, each range-checked against its width, and an
+// optional self-relative one may not encode as 0 (Check::convert, §9.3).
+// Where honki does not lay a storage out (a frame's or the globals', an
+// element that is not fixed-size), no check is made.
+namespace hrun;
+import check.types;
+import check.array;
+import check.fields;
+import check.relref;
+import check.rebind;
+import syntax.ast;
+import .value;
+import .state;
+
+// The byte offset (§13: packed fields with their pads, a fixed array's
+// elements in order, an enum's tag then its variant's payload) of cell c
+// within the value of fixed type t at (s, at); -1 where honki does not lay
+// it out.
+fn cbyte(g: hchk::Prog&, st: St&, s: i64, at: i64, t: i64, c: i64) -> i64 {
+    if t < 0 || c < 0 { return -1; }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            var off = 0;
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                off += hchk::pad_bytes(g, u.a, i, off, f.ty);
+                let n = hchk::size(g, f.ty);
+                if c >= f.offset && c < f.offset + n {
+                    let r = cbyte(g, st, s, at + f.offset, f.ty, c - f.offset);
+                    return if r < 0 { -1 } else { off + r };
+                }
+                off += hchk::csize(g, f.ty);
+            }
+            return -1;
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            if es <= 0 { return -1; }
+            let i = c / es;
+            let r = cbyte(g, st, s, at + i * es, u.a, c % es);
+            return if r < 0 { -1 } else { i * hchk::csize(g, u.a) + r };
+        },
+        Enum => {
+            // (variable mode: its payload's layout is the active one's alone)
+            if u.b == 1 { return -1; }
+            let en = g.enums[u.a];
+            let tagb = if en.n <= 256 { 1 } else { 2 };
+            if c == 0 { return 0; }
+            let tag = cell(st, s, at).b as! i64;
+            if tag < 0 || tag >= en.n { return -1; }
+            let vi = g.vars[en.first + tag];
+            var off = tagb;
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                let n = hchk::size(g, f.ty);
+                if c >= 1 + f.offset && c < 1 + f.offset + n {
+                    let r = cbyte(g, st, s, at + 1 + f.offset, f.ty, c - 1 - f.offset);
+                    return if r < 0 { -1 } else { off + r };
+                }
+                off += hchk::csize(g, f.ty);
+            }
+            return -1;
+        },
+        Bool => { return if c == 0 { 0 } else { -1 }; },
+        Int => { return if c == 0 && !hchk::is_varint(g, tt) { 0 } else { -1 }; },
+        Float => { return if c == 0 { 0 } else { -1 }; },
+        Ref => { return if c == 0 { 0 } else { -1 }; },
+        Opt => { return if c == 0 { 0 } else { -1 }; },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+// A value of type t at slot `off` of frame or globals storage s: noted as a
+// storage root if it holds self-relative links, which only such a value
+// (built in place, never copied) can hold there (§3.9). A note of storage
+// that has ended is reused.
+fn note_root(g: hchk::Prog&, st: St&, s: i64, off: i64, t: i64) {
+    if s < 0 || t < 0 || !hchk::self_rel(g, hchk::settle(g, t)) { return; }
+    // (into the place of a note of storage that has ended, or of this slot's)
+    var i = 0;
+    while i < st.rroots.len {
+        let rs = st.rroots[i];
+        if !valid(st, rs, st.rroots[i + 3] as! u64) || (rs == s && st.rroots[i + 1] == off) { break; }
+        i += 4;
+    }
+    if i == st.rroots.len { for k in 0..4 { st.rroots.push(0); } }
+    st.rroots[i] = s; st.rroots[i + 1] = off; st.rroots[i + 2] = t; st.rroots[i + 3] = serial_of(st, s) as! i64;
+}
+
+// Cell o's byte offset in its storage root: an element's in array storage
+// s of a fixed element type, or within a value note_root noted in frame or
+// globals storage s; -1 for any other. Second, which root of s it is in.
+fn root_byte(g: hchk::Prog&, st: St&, s: i64, o: i64) -> i64, i64 {
+    if s == -1 { return -1, 0; }
+    if s >= 0 {
+        var i = 0;
+        while i < st.rroots.len {
+            let off = st.rroots[i + 1];
+            let t = st.rroots[i + 2];
+            if st.rroots[i] == s && valid(st, s, st.rroots[i + 3] as! u64) && o >= off && o < off + hchk::size(g, t) {
+                return cbyte(g, st, s, off, t, o - off), off;
+            }
+            i += 4;
+        }
+        return -1, 0;
+    }
+    if -2 - s >= st.aown.len { return -1, 0; }
+    let ht = st.aown[-2 - s].ht;
+    if ht < 0 { return -1, 0; }
+    let hu = g.types[hchk::settle(g, ht)];
+    if hu.k != hchk::TK.Arr && hu.k != hchk::TK.Slice { return -1, 0; }
+    let et = hu.a;
+    if et < 0 || hchk::non_fixed(g, et) { return -1, 0; }
+    let es = hchk::size(g, et);
+    if es <= 0 { return -1, 0; }
+    let i = o / es;
+    let r = cbyte(g, st, s, i * es, et, o % es);
+    return if r < 0 { -1 } else { i * hchk::csize(g, et) + r }, 0;
+}
+
+// Storing reference cell c into a slot of relative type rt at (hs, ho):
+// normal if its offset fits, else Check::convert at pos.
+fn rel_check(g: hchk::Prog&, st: St&, rt: i64, c: Cell, hs: i64, ho: i64, pos: i64) -> Out {
+    if rt < 0 { return normal(); }
+    let u = g.types[hchk::settle(g, rt)];
+    // (a varint offset has no width to exceed, §3.6; null and `self` are
+    // judged where they are written)
+    if (u.k != hchk::TK.Ref && u.k != hchk::TK.Opt) || u.c == 0 || u.c == 2 || c.s == -1 { return normal(); }
+    let w = hchk::width_ik(u.c);
+    let tb, troot = root_byte(g, st, c.s, c.o);
+    if tb < 0 { return normal(); }
+    if u.d != 0 {
+        // (target − base(pool)) + 1, unsigned (§3.9, §13)
+        let off = tb + 1;
+        if w < 64 && off > (1 << w) - 1 { return check_with(st, hval::CK_CONVERT, pos, off, 0, 0); }
+        return normal();
+    }
+    // (a link within one storage root, §3.9, §9.2: elsewhere not judged here)
+    if c.s != hs { return normal(); }
+    let fb, froot = root_byte(g, st, hs, ho);
+    if fb < 0 || froot != troot { return normal(); }
+    let off = tb - fb;
+    if off == 0 && u.k == hchk::TK.Opt { return check_with(st, hval::CK_CONVERT, pos, off, 0, 0); }
+    if w < 64 && (off < 0 - (1 << (w - 1)) || off > (1 << (w - 1)) - 1) { return check_with(st, hval::CK_CONVERT, pos, off, 0, 0); }
+    return normal();
+}
+
+// Each relative reference in the value of type t at (s, o): stored there,
+// as rel_check judges it.
+fn rel_scan(g: hchk::Prog&, st: St&, t: i64, s: i64, o: i64, pos: i64) -> Out {
+    if t < 0 { return normal(); }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    if hchk::is_rel(g, tt) { return rel_check(g, st, tt, cell(st, s, o), s, o, pos); }
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                let r = rel_scan(g, st, f.ty, s, o + f.offset, pos);
+                if r.k != OUT_NORMAL { return r; }
+            }
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b {
+                let r = rel_scan(g, st, u.a, s, o + i * es, pos);
+                if r.k != OUT_NORMAL { return r; }
+            }
+        },
+        Enum => {
+            if u.b == 1 { return normal(); }
+            let en = g.enums[u.a];
+            let tag = cell(st, s, o).b as! i64;
+            if tag < 0 || tag >= en.n { return normal(); }
+            let vi = g.vars[en.first + tag];
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                let r = rel_scan(g, st, f.ty, s, o + 1 + f.offset, pos);
+                if r.k != OUT_NORMAL { return r; }
+            }
+        },
+        _ => {},
+    }
+    return normal();
+}
+
+// The declared type of the slot place l names (a field or element), which
+// may be relative where l's own type is what it refers to; -1 for others.
+fn slot_type(g: hchk::Prog&, a: hast::Ast&, l: i64) -> i64 {
+    match a.nodes[l].e {
+        Dot d => { return hchk::field_slot(g, d.obj, l); },
+        Index x => {
+            var ot = g.nty[x.obj];
+            if ot < 0 { return -1; }
+            if g.types[ot].k == hchk::TK.Ref { ot = g.types[ot].a; }
+            let u = g.types[hchk::settle(g, ot)];
+            if u.k == hchk::TK.Arr || u.k == hchk::TK.Array || u.k == hchk::TK.Slice { return u.a; }
+            return -1;
+        },
+        _ => {},
+    }
+    return -1;
+}
