@@ -76,34 +76,47 @@ fn region_escape(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, body: i64, t
 }
 
 // The with at node e installs a handler for capability c: it and the
-// locals in scope whose types name c's pool, recorded to be judged once
-// the function's uses are known (pool_nest_judge): e, c, n, then n pairs
-// of a frame offset and a name.
+// locals in scope whose types name c's pool, those of this function and
+// those it captures, recorded to be judged once the function's uses are
+// known (pool_nest_judge): e, c, n, then n quads of a frame offset, a
+// name, whether it is a reference, and how many functions out it is.
 fn pool_nest_note(g: Prog&, e: i64, c: i64) {
     if c < 2 || g.caps[c].decl < 0 { return; }
     g.poolnest.push(e);
     g.poolnest.push(c);
     let at = g.poolnest.len;
     g.poolnest.push(0);
-    for k in g.sfloor..g.scopes.len {
-        let s = g.scopes[k];
-        if s.name < 0 || s.fnv || pool_named(g, s.ty, c) == 0 { continue; }
-        g.poolnest.push(s.offset);
-        g.poolnest.push(s.name);
-        g.poolnest[at] = g.poolnest[at] + 1;
+    for k in g.sfloor..g.scopes.len { nest_local(g, at, g.scopes[k], c, 0); }
+    var f = g.cur;
+    var level = 1;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let fi = g.fns[f];
+        for i in fi.snap_first..fi.snap_first + fi.snap_n { nest_local(g, at, g.snaps[i], c, level); }
+        f = fi.outer;
+        level++;
     }
+}
+
+fn nest_local(g: Prog&, at: i64, s: Scope, c: i64, level: i64) {
+    if s.name < 0 || s.fnv || pool_named(g, s.ty, c) == 0 { return; }
+    g.poolnest.push(s.offset);
+    g.poolnest.push(s.name);
+    g.poolnest.push(if s.is_ref { 1 } else { 0 });
+    g.poolnest.push(level);
+    g.poolnest[at] = g.poolnest[at] + 1;
 }
 
 // The withs noted in the function whose source is [from, to) and whose
 // nodes are nodes[nlo..nhi]: what leaves each by a return or a break out
 // of it must not name its pool, nor may a local naming the pool be live
-// where it begins (a nested installation) or ends (the pool's value
+// where it begins (a nested installation) or is left (the pool's value
 // outlives it), §3.7.
 fn pool_nest_judge(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, nlo: i64, nhi: i64) {
     var body = -1;
+    var fname = -1;
     for d in 0..a.decls.len {
         if a.decls[d].pos != from || a.decls[d].end != to { continue; }
-        match a.decls[d].d { Fn f => { body = f.f.body; }, _ => {} }
+        match a.decls[d].d { Fn f => { body = f.f.body; fname = f.f.name.tok; }, _ => {} }
     }
     // (in a copy, its own body node: the copy's node at the body's place)
     if body >= 0 && (body < nlo || body >= nhi) {
@@ -117,16 +130,16 @@ fn pool_nest_judge(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64
         let c = g.poolnest[i + 1];
         let n = g.poolnest[i + 2];
         let first = i + 3;
-        i = first + 2 * n;
+        i = first + 4 * n;
         if e < 0 || a.nodes[e].pos < from || a.nodes[e].pos >= to { continue; }
         g.poolnest[first - 3] = -1;   // (judged)
         if failed(g) { continue; }
-        exits_judge(g, a, src, e, c, nlo, nhi);
+        exits_judge(g, a, src, e, c, fname, from, to, nlo, nhi);
         for k in 0..n {
             if failed(g) { break; }
-            let off = g.poolnest[first + 2 * k];
-            let name = g.poolnest[first + 2 * k + 1];
-            let live_in, live_out, store = live_around(g, a, src, body, e, off, name, from, to, nlo, nhi);
+            let q = first + 4 * k;
+            let name = g.poolnest[q + 1];
+            let live_in, live_out, store = live_around(g, a, src, body, e, g.poolnest[q], name, g.poolnest[q + 2] == 1, g.poolnest[q + 3], from, to, nlo, nhi);
             var m: u8[>..] = [];
             let cn = name_text(a, src, g.caps[c].name);
             let vn = name_text(a, src, name);
@@ -141,9 +154,11 @@ fn pool_nest_judge(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64
     }
 }
 
-// The returns in the region of the with at node e (handling c), and the
-// breaks leaving it: what they carry must not name c's pool.
-fn exits_judge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: i64, nlo: i64, nhi: i64) {
+// What leaves the region of the with at node e (handling c, in function
+// fname whose source is [from, to)) by a return, by a break out of it, or
+// by a `return ... from fname` in a nested function the region calls
+// (language §7.9): it must not name c's pool.
+fn exits_judge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: i64, fname: i64, from: i64, to: i64, nlo: i64, nhi: i64) {
     var body = -1;
     match a.nodes[e].e { With w => { body = w.body; }, _ => {} }
     if body < 0 { return; }
@@ -154,21 +169,77 @@ fn exits_judge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, c: i64, nlo: i
         if n.pos < lo || n.pos >= hi || failed(g) { continue; }
         match n.e {
             Return r => {
-                if inside_kind(a, nlo, nhi, lo, hi, n.pos, false) { continue; }
-                for j in 0..r.vals.n { let v = hast::at(a, r.vals, j); pool_escape(g, a, src, c, v, g.nty[v], "the value returned"); }
+                // (a nested function's return is its own, unless from this one)
+                if in_nested_fn(a, nlo, nhi, lo, hi, n.pos) && !from_names(a, src, r.from, fname) { continue; }
+                for j in 0..r.vals.n { let v = hast::at(a, r.vals, j); pool_escape(g, a, src, c, v, typed(g, a, v), "the value returned"); }
             },
             Break b => {
                 if b.val < 0 || inside_kind(a, nlo, nhi, lo, hi, n.pos, true) { continue; }
-                pool_escape(g, a, src, c, b.val, g.nty[b.val], "the value a break carries out");
+                pool_escape(g, a, src, c, b.val, typed(g, a, b.val), "the value a break carries out");
+            },
+            Call _ => {
+                // A function nested in this one the region calls, returning
+                // from this one: judged once every body is checked
+                // (pool_exit_calls).
+                if g.nres[k] != R_FN || g.naux[k] < 0 || g.naux[k] >= g.fns.len || g.fns[g.naux[k]].decl < 0 { continue; }
+                let d = a.decls[g.fns[g.naux[k]].decl];
+                if d.pos <= from || d.end > to { continue; }
+                g.poolexit.push(c); g.poolexit.push(g.naux[k]); g.poolexit.push(fname);
             },
             _ => {},
         }
     }
 }
 
+// The nested functions withs call (exits_judge): a `return ... from` the
+// function holding the with, in one, must not carry a value naming the
+// with's pool out (language §7.9, effects §3.7).
+fn pool_exit_calls(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.poolexit.len && !failed(g) {
+        let c = g.poolexit[i];
+        let d = a.decls[g.fns[g.poolexit[i + 1]].decl];
+        let fname = g.poolexit[i + 2];
+        i += 3;
+        for q in 0..a.nodes.len {
+            let m = a.nodes[q];
+            if m.pos < d.pos || m.end > d.end || failed(g) { continue; }
+            match m.e {
+                Return r => {
+                    if !from_names(a, src, r.from, fname) { continue; }
+                    for j in 0..r.vals.n { let v = hast::at(a, r.vals, j); pool_escape(g, a, src, c, v, typed(g, a, v), "the value returned"); }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// Whether `return ... from` names function name fname.
+fn from_names(a: hast::Ast&, src: const u8[:], from: hast::QName, fname: i64) -> bool {
+    return from.parts > 0 && from.tok >= 0 && fname >= 0 && same_name(a, src, from.tok + 2 * (from.parts - 1), fname);
+}
+
+// Node v's type, or a checked copy's at its place (a block's body is
+// checked as copies, funval.honk).
+fn typed(g: Prog&, a: hast::Ast&, v: i64) -> i64 {
+    if g.nty[v] >= 0 { return g.nty[v]; }
+    for k in 0..a.nodes.len { if a.nodes[k].pos == a.nodes[v].pos && a.nodes[k].end == a.nodes[v].end && g.nty[k] >= 0 { return g.nty[k]; } }
+    return -1;
+}
+
+// Whether offset p lies, within [lo, hi), in a nested function there.
+fn in_nested_fn(a: hast::Ast&, nlo: i64, nhi: i64, lo: i64, hi: i64, p: i64) -> bool {
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || p < n.pos || p >= n.end { continue; }
+        match n.e { DeclStmt _ => { return true; }, _ => {} }
+    }
+    return false;
+}
+
 // Whether offset p lies, within [lo, hi), in a function value or nested
-// function there (its returns are its own), or, for loops, a loop there
-// (a break leaves only it).
+// function there, or, for loops, a loop there (a break leaves only it).
 fn inside_kind(a: hast::Ast&, nlo: i64, nhi: i64, lo: i64, hi: i64, p: i64, loops: bool) -> bool {
     for k in nlo..nhi {
         let n = a.nodes[k];
@@ -179,6 +250,7 @@ fn inside_kind(a: hast::Ast&, nlo: i64, nhi: i64, lo: i64, hi: i64, p: i64, loop
             While _ => { if loops { return true; } },
             Loop _ => { if loops { return true; } },
             For _ => { if loops { return true; } },
+            Block b => { if loops && b.keyword { return true; } },
             _ => {},
         }
     }

@@ -1,20 +1,25 @@
 // Liveness of one local at a `with` (effects §3.7): whether some path
-// from where the with begins, or from where it ends, reads the local
-// before assigning it anew. Back edges of loops, breaks and continues,
-// and calls of the nested functions and function values that name the
-// local count (a call of a nested function is a read where it is made);
-// a write other than a whole assignment of the local is taken as a read.
+// from where the with begins, or from where any way out of it leads (its
+// end, a break or continue leaving it), reads the local before it is
+// assigned anew. Back edges of loops, breaks and continues, deferred
+// statements (read when their scope ends, language §6.6) and calls of the
+// nested functions and function values that name the local count (a call
+// of a nested function is a read where it is made). Only a whole
+// assignment of a local that is no reference is a new value: any other
+// write, a store through a reference included, is taken as a read. Inside
+// an operand, what is written after the with is taken as read after it.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
 import .decls;
 
-// Whether the local at frame offset off named name is live where the with
-// at node w begins and where it ends, in the function whose body is body,
-// source [from, to) and nodes nodes[nlo..nhi]; and the first place the
-// region names it, or -1.
-fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off: i64, name: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool, bool, i64 {
+// Whether the local at frame offset off named name (is_ref: a reference;
+// level > 0: a local of the function level functions out, which this one
+// captures) is live where the with at node w begins and where it is left,
+// in the function whose body is body, source [from, to) and nodes
+// nodes[nlo..nhi]; and the first place the region names it, or -1.
+fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off: i64, name: i64, is_ref: bool, level: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool, bool, i64 {
     // The places it is named: as the local, or (a capture) in a nested
     // function or function value by its name.
     var ms: i64[>..] = [];
@@ -34,7 +39,8 @@ fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off
         match n.e {
             Ident q => {
                 if q.name.parts != 1 || !same_name(a, src, q.name.tok, name) { continue; }
-                if (g.nres[k] == R_LOCAL && g.naux[k] == off) || in_ranges(nested[..], n.pos) { ms.push(n.pos); }
+                let mine = if level == 0 { g.nres[k] == R_LOCAL && g.naux[k] == off } else { g.nres[k] == R_UPVAL && g.nx[k] == level };
+                if mine || in_ranges(nested[..], n.pos) { ms.push(n.pos); }
             },
             _ => {},
         }
@@ -59,8 +65,9 @@ fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off
             _ => {},
         }
     }
-    var lv = Live { w: w, off: off, name: name, w_in: false, w_out: false };
-    let l = live_before(g, a, src, ms[..], lv, body, false, false, false);
+    var lv = Live { w: w, off: off, name: name, is_ref: is_ref, level: level, w_in: false, w_out: false };
+    // (a captured local lives on in its own function after this one)
+    let l = live_before(g, a, src, ms[..], lv, body, level > 0, level > 0, level > 0);
     var store = -1;
     var wb = -1;
     match a.nodes[w].e { With x => { wb = x.body; }, _ => {} }
@@ -68,7 +75,7 @@ fn live_around(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, w: i64, off
     return lv.w_in, lv.w_out, store;
 }
 
-struct Live { w: i64, off: i64, name: i64, w_in: bool, w_out: bool }
+struct Live { w: i64, off: i64, name: i64, is_ref: bool, level: i64, w_in: bool, w_out: bool }
 
 fn in_ranges(rs: const i64[:], p: i64) -> bool {
     var i = 0;
@@ -83,15 +90,31 @@ fn named_in(ms: const i64[:], lo: i64, hi: i64) -> bool {
 
 // Whether the local is live before node e runs, given whether it is live
 // after it (out), after the innermost loop (brk) and at its head (cont).
-// Records at the with lv.w where it begins and ends.
+// Records at the with lv.w whether it is live where it begins and where
+// it is left.
 fn live_before(g: Prog&, a: hast::Ast&, src: const u8[:], ms: const i64[:], lv: Live&, e: i64, out: bool, brk: bool, cont: bool) -> bool {
     if e < 0 { return out; }
     let n = a.nodes[e];
     match n.e {
         Block b => {
-            var l = live_before(g, a, src, ms, lv, b.tail, out, brk, cont);
+            // A keyword block is what its breaks leave.
+            let bk = if b.keyword { out } else { brk };
+            // From the first deferred statement naming it on, it is read
+            // when the block ends, however it ends.
+            var di = b.stmts.n;
+            for i in 0..b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                match a.nodes[s].e { Defer _ => { if di == b.stmts.n && named_in(ms, a.nodes[s].pos, a.nodes[s].end) { di = i; } }, _ => {} }
+            }
+            var l = live_before(g, a, src, ms, lv, b.tail, out || di < b.stmts.n, bk || di < b.stmts.n, cont || di < b.stmts.n);
+            if di < b.stmts.n { l = true; }
             var i = b.stmts.n - 1;
-            while i >= 0 { l = live_before(g, a, src, ms, lv, hast::at(a, b.stmts, i), l, brk, cont); i--; }
+            while i >= 0 {
+                let after = i > di;
+                let li = live_before(g, a, src, ms, lv, hast::at(a, b.stmts, i), l || after, bk || after, cont || after);
+                l = if after || i == di { true } else { li };
+                i--;
+            }
             return l;
         },
         If x => {
@@ -124,15 +147,15 @@ fn live_before(g: Prog&, a: hast::Ast&, src: const u8[:], ms: const i64[:], lv: 
             for r in 0..2 { h = out || live_before(g, a, src, ms, lv, x.body, h, out, h); }
             return live_before(g, a, src, ms, lv, x.iter, h, brk, cont);
         },
-        Return r => { return named_in(ms, n.pos, n.end); },
+        Return _ => { return operand(g, a, src, ms, lv, e, false, brk, cont); },
         Break x => { return live_before(g, a, src, ms, lv, x.val, brk, brk, cont); },
         Continue => { return cont; },
         Assign x => {
-            // A whole assignment of the local, after its value: a new one.
-            if x.lhs.n == 1 && x.rhs.n == 1 && x.op == htok::Kind.Assign && is_it(g, a, src, lv, hast::at(a, x.lhs, 0)) {
-                return named_in(ms, a.nodes[hast::at(a, x.rhs, 0)].pos, a.nodes[hast::at(a, x.rhs, 0)].end);
+            // A whole assignment of a local, after its value: a new one.
+            if !lv.is_ref && x.lhs.n == 1 && x.rhs.n == 1 && x.op == htok::Kind.Assign && is_it(g, a, src, lv, hast::at(a, x.lhs, 0)) {
+                return live_before(g, a, src, ms, lv, hast::at(a, x.rhs, 0), false, brk, cont);
             }
-            return named_in(ms, n.pos, n.end) || out;
+            return operand(g, a, src, ms, lv, e, out, brk, cont);
         },
         VarDecl x => {
             var l = out;
@@ -142,17 +165,74 @@ fn live_before(g: Prog&, a: hast::Ast&, src: const u8[:], ms: const i64[:], lv: 
         },
         With x => {
             let l = live_before(g, a, src, ms, lv, x.body, out, brk, cont);
-            if e == lv.w { lv.w_in = l; lv.w_out = out; }
+            if e == lv.w {
+                lv.w_in = l;
+                let bo, co = leaves(a, x.body);
+                lv.w_out = out || (bo && brk) || (co && cont);
+            }
             return named_in(ms, n.pos, a.nodes[x.body].pos) || l;
         },
         DeclStmt _ => { return out; },
-        _ => { return named_in(ms, n.pos, n.end) || out; },
+        Defer _ => { return out; },   // (read where its scope ends: Block)
+        _ => { return operand(g, a, src, ms, lv, e, out, brk, cont); },
     }
     return out;
 }
 
+// Node e evaluated as a whole: what it names is read, and a with it holds
+// is entered after what is written before it and left before what is
+// written after it.
+fn operand(g: Prog&, a: hast::Ast&, src: const u8[:], ms: const i64[:], lv: Live&, e: i64, out: bool, brk: bool, cont: bool) -> bool {
+    let n = a.nodes[e];
+    let w = a.nodes[lv.w];
+    if lv.w == e || w.pos < n.pos || w.end > n.end { return named_in(ms, n.pos, n.end) || out; }
+    let after = named_in(ms, w.end, n.end);
+    let l = live_before(g, a, src, ms, lv, lv.w, after || out, brk, cont);
+    return named_in(ms, n.pos, w.pos) || l;
+}
+
+// Whether region body holds a break, and a continue, that leaves it: one
+// in no loop, keyword block, nested function or function value within it.
+fn leaves(a: hast::Ast&, body: i64) -> bool, bool {
+    let lo = a.nodes[body].pos;
+    let hi = a.nodes[body].end;
+    var bo = false;
+    var co = false;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.pos >= hi { continue; }
+        var jump = 0;
+        match n.e { Break _ => { jump = 1; }, Continue => { jump = 2; }, _ => {} }
+        if jump == 0 || enclosed(a, lo, hi, n.pos, jump == 1) { continue; }
+        if jump == 1 { bo = true; } else { co = true; }
+    }
+    return bo, co;
+}
+
+// Whether offset p lies, within [lo, hi), in a loop, a nested function or
+// function value, or (brk) a keyword block.
+fn enclosed(a: hast::Ast&, lo: i64, hi: i64, p: i64, brk: bool) -> bool {
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || p < n.pos || p >= n.end { continue; }
+        match n.e {
+            While _ => { return true; }, Loop _ => { return true; }, For _ => { return true; },
+            FunVal _ => { return true; }, DeclStmt _ => { return true; },
+            Block b => { if brk && b.keyword { return true; } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
 // Whether node x is the local itself.
 fn is_it(g: Prog&, a: hast::Ast&, src: const u8[:], lv: Live&, x: i64) -> bool {
-    match a.nodes[x].e { Ident q => { return q.name.parts == 1 && same_name(a, src, q.name.tok, lv.name) && g.nres[x] == R_LOCAL && g.naux[x] == lv.off; }, _ => {} }
+    match a.nodes[x].e {
+        Ident q => {
+            if q.name.parts != 1 || !same_name(a, src, q.name.tok, lv.name) { return false; }
+            return if lv.level == 0 { g.nres[x] == R_LOCAL && g.naux[x] == lv.off } else { g.nres[x] == R_UPVAL && g.nx[x] == lv.level };
+        },
+        _ => {},
+    }
     return false;
 }
