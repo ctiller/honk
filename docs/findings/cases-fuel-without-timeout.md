@@ -13,6 +13,9 @@ by default). These cases have no `timeout`, run out of "short"'s fuel in
   `tests/stdlib/stdlib_each_utf8.honk`, `tests/stdlib/stdlib_base64.honk`,
   `tests/codegen/loop_invariant_divisors_32.honk`.
 
+* `timeout: "eternal"` (not "long"): `tests/stdlib/stdlib_slice_pool_model.honk`
+  (matches with 2,000,000,000 fuel).
+
 `tests/stdlib/parse_flt_reference.honk` still runs out under "long".
 
 Options: mark each with the `timeout` it needs; or shrink their

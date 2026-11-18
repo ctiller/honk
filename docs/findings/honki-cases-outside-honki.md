@@ -10,8 +10,9 @@ and run each accepted program, skipping only tool cases.
 So `tests/baseline/honki.txt` lists cases `honki` can never pass as
 written: the 29 under `tests/threads/` and others that start workers, such
 as `tests/coverage/cga_worker_root_globals.honk` and
-`tests/coverage/eff_worker_own_defaults.honk` (`honki run` ends "not
-defined by honki yet"). Their entries are permanent, not a backlog.
+`tests/coverage/eff_worker_own_defaults.honk`, and those using §11.2's
+queues without one, such as `tests/codegen/append_limited_queue.honk`
+(`honki run` ends "not defined by honki yet"). Their entries are permanent, not a backlog.
 
 Options: testing.md lets `honki` skip cases that need threads or a
 program's own extern, as it skips tool cases (a frontmatter key or a
