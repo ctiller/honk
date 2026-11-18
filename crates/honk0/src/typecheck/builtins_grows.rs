@@ -354,7 +354,11 @@ impl<'a> TypeCheck<'a> {
                 let pending = tc.named_paths_outside(sp, &mut named);
                 let sp_name = tc.ast.functions[tc.ast.fnspecs[sp].sf].name.clone();
                 for (v, path) in named {
-                    if path.is_some_and(|p| tc.fields_apart(p, lval, target)) {
+                    if path.is_some_and(|p| {
+                        tc.value_field_path(p)
+                            && tc.value_field_path(lval)
+                            && tc.fields_apart(p, lval, target)
+                    }) {
                         continue;
                     }
                     // A whole-owner use reaches all its components. Projected
@@ -579,6 +583,22 @@ impl<'a> TypeCheck<'a> {
             run_children(self.ast, curr, |ch| worklist.push(ch));
             worklist[start..].reverse();
         }
+    }
+
+    fn value_field_path(&self, mut n: NodeId) -> bool {
+        // A field dereference can leave the owner's storage. Keep those
+        // captures in the root analysis instead of proving them disjoint
+        // from the final field's type alone.
+        while let NodeKind::Dot { obj, .. } = self.ast.nodes[n].kind {
+            let Some(t) = self.ast.nodes[n].expr_type else {
+                return false;
+            };
+            if matches!(self.ast.types[t].kind, TypeKind::Ref { .. }) {
+                return false;
+            }
+            n = obj;
+        }
+        matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
     }
 
     pub fn fields_apart(&mut self, use_node: NodeId, lval: NodeId, target: TypeId) -> bool {
