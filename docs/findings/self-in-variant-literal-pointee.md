@@ -11,3 +11,7 @@ constructed type". For `enum S { Nil, C { v: varint, me: X&<u16> } }` and
   reject ("self here is a value of type S..").
 
 Options: the variant type (`S.C`), the variable-mode ADT (`S..`), or both.
+
+`tests/storage/self_relative_adt_payloads.honk` (114:44) writes
+`rs.push(R.Ring { v: 1, next: self })` with `next: R..&<u16>`, which
+`honki` rejects the same way.
