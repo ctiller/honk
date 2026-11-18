@@ -281,11 +281,11 @@ pub struct BlockPos {
 }
 
 /// A call's discovered arguments (resolve_call), for the candidates,
-/// environment and receiver count in `key`, and whether code after them
+/// per-candidate environments and receiver count in `key`, and whether code after them
 /// was reachable.
 #[derive(Debug, Clone)]
 pub struct Discovered {
-    pub key: (Vec<FnId>, Option<FnSpecId>, usize),
+    pub key: (Vec<FnId>, Vec<Option<FnSpecId>>, usize),
     pub nodes: Vec<NodeId>,
     pub vals: Vec<Val>,
     pub reach: bool,

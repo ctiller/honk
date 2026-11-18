@@ -3,16 +3,17 @@ use crate::ast::*;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
+    /// Candidate functions and their lexical environments have matching positions.
     pub fn resolve_call(
         &mut self,
         c: NodeId,
-        cands_env: (&[FnId], Option<FnSpecId>),
+        cands_env: (&[FnId], &[Option<FnSpecId>]),
         name: &str,
         pre: (Option<&mut Val>, &mut Option<NodeId>),
         entry_nomatch: (bool, Option<&mut bool>),
         expected: Option<TypeId>,
     ) -> Val {
-        let (cands, env) = cands_env;
+        let (cands, envs) = cands_env;
         let (preval, prenode) = pre;
         let (entryreach, mut nomatch) = entry_nomatch;
 
@@ -34,13 +35,13 @@ impl<'a> TypeCheck<'a> {
         if redo {
             self.redo = None;
         }
-        let key = (cands.to_vec(), env, argnodes.len());
+        let key = (cands.to_vec(), envs.to_vec(), argnodes.len());
         if let Some(d) = self.discovered.get(&c).filter(|d| redo && d.key == key) {
             argnodes.extend_from_slice(&d.nodes);
             argvals.extend_from_slice(&d.vals);
             self.reachable &= d.reach;
         } else {
-            let found = self.discover_args(c, cands, argnodes.len(), &mut nomatch);
+            let found = self.discover_args(c, (cands, envs), argnodes.len(), &mut nomatch);
             let Some((nodes, vals)) = found else {
                 return Val::default();
             };
@@ -59,7 +60,7 @@ impl<'a> TypeCheck<'a> {
         }
         self.finish_call(
             c,
-            (cands, env),
+            (cands, envs),
             name,
             (prenode, entryreach, nomatch),
             (argnodes, argvals),
@@ -73,10 +74,11 @@ impl<'a> TypeCheck<'a> {
     fn discover_args(
         &mut self,
         c: NodeId,
-        cands: &[FnId],
+        cands_env: (&[FnId], &[Option<FnSpecId>]),
         off: usize,
         nomatch: &mut Option<&mut bool>,
     ) -> Option<(Vec<NodeId>, Vec<Val>)> {
+        let (cands, envs) = cands_env;
         let (mut argnodes, mut argvals) = (Vec::new(), Vec::new());
         let c_args = match &self.ast.nodes[c].kind {
             NodeKind::Call { args, .. } => args.clone(),
@@ -99,6 +101,7 @@ impl<'a> TypeCheck<'a> {
             let want = single
                 .filter(|_| matches!(self.ast.nodes[a].kind, NodeKind::Call { .. }))
                 .and_then(|f| self.ast.functions[f].params.get(i + off).and_then(|p| p.ty))
+                .map(|pt| self.subst_env(pt, envs[0]))
                 .map(|pt| self.ast.types[pt].ref_sub().unwrap_or(pt))
                 .filter(|&pt| !self.has_generics(pt));
             let saved_argpath = self.argpath;
@@ -171,13 +174,13 @@ impl<'a> TypeCheck<'a> {
     fn finish_call(
         &mut self,
         c: NodeId,
-        cands_env: (&[FnId], Option<FnSpecId>),
+        cands_env: (&[FnId], &[Option<FnSpecId>]),
         name: &str,
         pre_nomatch: (&mut Option<NodeId>, bool, Option<&mut bool>),
         args: (Vec<NodeId>, Vec<Val>),
         expected: Option<TypeId>,
     ) -> Val {
-        let (cands, env) = cands_env;
+        let (cands, envs) = cands_env;
         let (prenode, entryreach, mut nomatch) = pre_nomatch;
         let (mut argnodes, mut argvals) = args;
         for &sf in cands {
@@ -191,7 +194,7 @@ impl<'a> TypeCheck<'a> {
         let mut failures = String::new();
         self.match_candidates(
             c,
-            (cands, env),
+            (cands, envs),
             &mut argvals,
             (&mut tied, &mut converting),
             Some(&mut failures),
@@ -230,7 +233,7 @@ impl<'a> TypeCheck<'a> {
             let v = self.try_dispatch(
                 c,
                 cands,
-                env,
+                envs,
                 (&mut argnodes, &mut argvals),
                 name,
                 entryreach,
@@ -272,7 +275,7 @@ impl<'a> TypeCheck<'a> {
         let nm_is_some = nomatch.is_some();
         self.judge_call_casts(cands, &best, &argnodes, &argvals, |tc, trial| {
             let (mut ties, mut conv) = (Vec::new(), Vec::new());
-            tc.match_candidates(c, (cands, env), trial, (&mut ties, &mut conv), None, name);
+            tc.match_candidates(c, (cands, envs), trial, (&mut ties, &mut conv), None, name);
             if ties.len() == 1 {
                 return tc.same_match(&ties[0], &best);
             }
@@ -298,7 +301,7 @@ impl<'a> TypeCheck<'a> {
 
         self.contextual_float_call(
             c,
-            (cands, env),
+            (cands, envs),
             (&argnodes, &mut argvals),
             &mut best,
             expected,

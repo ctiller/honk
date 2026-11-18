@@ -358,7 +358,7 @@ impl<'a> TypeCheck<'a> {
             let mut nopre: Option<NodeId> = None;
             return self.resolve_call(
                 c,
-                (&cands, fb.env),
+                (&cands, &vec![fb.env; cands.len()]),
                 &name,
                 (None, &mut nopre),
                 (self.reachable, None),

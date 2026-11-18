@@ -224,8 +224,9 @@ impl<'a> TypeCheck<'a> {
         let mut env = None;
         let mut cands = self.lookup_local_fns(&name, &mut env);
         let bare = self.ast.surface.bare_ops.get(&id).cloned();
+        let mut envs = Vec::new();
         if let Some(names) = &bare {
-            cands = self.bare_op_candidates(id, names, &mut env);
+            (cands, envs) = self.bare_op_candidates(id, names);
         }
         // The built-in functions are the global namespace's, and join its
         // set of their name (§11.1).
@@ -242,6 +243,9 @@ impl<'a> TypeCheck<'a> {
                 _ => {}
             }
         }
+        if bare.is_none() {
+            envs = vec![env; cands.len()];
+        }
         // Callable array members use the same receiver-first arguments in free
         // and method syntax (§7.1, §12); properties remain non-callable.
         let bd = lookup_builtin(global_leaf(&name));
@@ -252,7 +256,7 @@ impl<'a> TypeCheck<'a> {
             let has_nomatch = bd.is_some() && global_set;
             let v = self.resolve_call(
                 c,
-                (&cands, env),
+                (&cands, &envs),
                 &name,
                 (None, &mut nopre),
                 (
@@ -326,8 +330,7 @@ impl<'a> TypeCheck<'a> {
         &mut self,
         callee: NodeId,
         candidates: &[crate::ast::surface::CapabilityOp],
-        env: &mut Option<FnSpecId>,
-    ) -> Vec<FnId> {
+    ) -> (Vec<FnId>, Vec<Option<FnSpecId>>) {
         let required = self.ast.nodes[callee].cap_type.map(|t| {
             let (TypeKind::Generic { args, .. } | TypeKind::Unresolved { args, .. }) =
                 self.ast.types[t].kind.clone()
@@ -337,7 +340,7 @@ impl<'a> TypeCheck<'a> {
             args.into_iter().map(|t| self.subst(t)).collect::<Vec<_>>()
         });
         let mut seen: Vec<Vec<TypeId>> = Vec::new();
-        let mut out = Vec::new();
+        let (mut out, mut envs) = (Vec::new(), Vec::new());
         for candidate in candidates {
             let mut e = None;
             let fs = self.lookup_local_fns(&candidate.name, &mut e);
@@ -356,18 +359,14 @@ impl<'a> TypeCheck<'a> {
             {
                 continue;
             }
-            if out.is_empty() {
-                *env = e;
-            } else if e != *env {
-                continue;
-            }
+            envs.extend(std::iter::repeat_n(e, fs.len()));
             seen.push(args);
             out.extend(fs);
         }
         if out.is_empty() && required.is_some() {
             self.error(callee, "no matching capability instantiation in scope");
         }
-        out
+        (out, envs)
     }
 
     pub fn lookup_local_fns(&mut self, name: &str, env: &mut Option<FnSpecId>) -> Vec<FnId> {
@@ -530,7 +529,7 @@ impl<'a> TypeCheck<'a> {
             let mut prenode = Some(d_obj);
             return self.resolve_call(
                 c,
-                (&cands, env),
+                (&cands, &vec![env; cands.len()]),
                 &d_name,
                 (Some(&mut ov), &mut prenode),
                 (entryreach, None),
