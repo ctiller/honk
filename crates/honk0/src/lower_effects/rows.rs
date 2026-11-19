@@ -181,6 +181,9 @@ impl Rows {
             }
         }
         if !qualified {
+            // Past a handler's copy of a top-level function, only what the
+            // handler generated for it is in scope (§11.1).
+            let mut generated_only = false;
             let mut c = ctx;
             while let Some(f) = c {
                 if let Some(ns_fns) = self.nested.get(leaf) {
@@ -188,11 +191,13 @@ impl Rows {
                         .iter()
                         .copied()
                         .filter(|&n| ast.functions[n].outer == Some(f))
+                        .filter(|&n| !generated_only || ast.is_handler_generated(n))
                         .collect();
                     if !here.is_empty() {
                         return Callee::Fns(here);
                     }
                 }
+                generated_only |= ast.is_top_level_copy(f);
                 c = ast.functions[f].outer;
             }
         }
@@ -445,7 +450,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                     if let Some(p) = sf.params.iter().find(|p| p.name == *name) {
                         return p.ty.and_then(|t| self.type_kind(t));
                     }
-                    c = sf.outer;
+                    c = lexical_outer(self.ast, f);
                 }
                 None
             }
@@ -578,7 +583,7 @@ pub fn locals_of(ast: &Ast, ctx: Option<FnId>) -> HashSet<String> {
         if let Some(b) = sf.body {
             local_names(ast, b, &mut s);
         }
-        c = sf.outer;
+        c = lexical_outer(ast, g);
     }
     s
 }
@@ -604,7 +609,7 @@ pub fn local_positions_of(ast: &Ast, ctx: Option<FnId>) -> Locals {
         if let Some(b) = sf.body {
             local_positions(ast, b, &mut out);
         }
-        c = sf.outer;
+        c = lexical_outer(ast, g);
     }
     out
 }
@@ -687,9 +692,19 @@ pub fn bound_before(
         }) {
             return false;
         }
-        c = ast.functions[g].outer;
+        c = lexical_outer(ast, g);
     }
     true
+}
+
+/// The function whose locals are in scope around `f`'s: none around a
+/// handler's copy of a top-level function, declared where the handler is
+/// installed but naming no local there (§11.1).
+pub fn lexical_outer(ast: &Ast, f: FnId) -> Option<FnId> {
+    if ast.is_top_level_copy(f) {
+        return None;
+    }
+    ast.functions[f].outer
 }
 
 pub fn local_names(ast: &Ast, n: NodeId, out: &mut HashSet<String>) {

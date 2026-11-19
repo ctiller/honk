@@ -4,30 +4,38 @@ use super::state::*;
 use crate::ast::*;
 
 impl TypeCheck<'_> {
-    pub fn handler_capture_site(&self, sf: FnId) -> Option<usize> {
+    /// The declaration site whose names a handler copy `sf` keeps:
+    /// `Some(Some(d))` for a copy of a nested function declared at `d`;
+    /// `Some(None)` for a copy of a top-level function, whose body names
+    /// no local of the function installing the handler (§11.1).
+    pub fn handler_capture_site(&self, sf: FnId) -> Option<Option<usize>> {
         let source = self.ast.functions[sf].handled_original?;
+        if self.ast.is_top_level_copy(sf) {
+            return Some(None);
+        }
         if !self.ast.functions[source].is_nested {
             return None;
         }
         let mut env = self.frames.last().and_then(|f| f.lexspec);
         loop {
             if let Some(&d) = self.declsiteof.get(&(env, source)) {
-                return Some(d);
+                return Some(Some(d));
             }
             let parent = env?;
             env = self.ast.fnspecs[parent].lex_parent;
         }
     }
 
-    pub fn preserve_handler_captures(&self, original: usize, site: &mut DeclSite) {
-        let original = &self.declsites[original];
+    pub fn preserve_handler_captures(&self, original: Option<usize>, site: &mut DeclSite) {
+        let empty = DeclSite::default();
+        let original = original.map_or(&empty, |d| &self.declsites[d]);
         site.vars = original.vars.clone();
         site.local_types = original.local_types.clone();
         // Bound operations and specialized callees are generated at the
         // handler. Ordinary names still resolve where the source was declared.
         site.fns.retain(|o| {
             let f = &self.ast.functions[o.sf];
-            (f.handled_original.is_some() || f.name.starts_with("__honk_op_"))
+            self.ast.is_handler_generated(o.sf)
                 && !original
                     .fns
                     .iter()
