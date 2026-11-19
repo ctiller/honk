@@ -371,79 +371,12 @@ impl<'a> TypeCheck<'a> {
         if out.is_empty()
             && let Some((effect, args)) = unbounded
         {
-            let leaf = crate::ast::split_name(&effect, "").0;
-            let shown = format!(
-                "{leaf}<{}>",
-                args.iter()
-                    .map(|&t| self.type_str(t))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let written = match &self.ast.nodes[callee].kind {
-                NodeKind::Ident { name, .. } => self
-                    .ast
-                    .surface
-                    .written_callee
-                    .get(&callee)
-                    .unwrap_or(name)
-                    .clone(),
-                _ => String::new(),
-            };
-            let op = crate::ast::split_name(&written, "").0;
-            let what = if required.is_some() {
-                format!("{shown}::{op}")
-            } else {
-                written.clone()
-            };
-            self.error(
-                callee,
-                format!("unhandled capability {shown} in call to {what} (effects §3.1)"),
-            );
+            self.unbounded_instantiation(callee, &effect, &args, required.is_some());
         }
         if out.is_empty() && required.is_some() {
             self.error(callee, "no matching capability instantiation in scope");
         }
         (out, envs)
-    }
-
-    /// Whether the written rows an operation `op` crosses on its way out
-    /// of the function here name its capability `effect<args>` (effects
-    /// §3.1: a written row bounds its function). A row that names `effect`
-    /// only at other arguments does not; one that does not name it at all
-    /// is judged by name before typechecking.
-    fn row_admits(&mut self, op: FnId, effect: &str, args: &[TypeId]) -> bool {
-        let mut at = self.cur_real_frame().sf;
-        while let Some(g) = at {
-            let mut o = self.ast.functions[op].outer;
-            while let Some(h) = o {
-                if h == g {
-                    return true;
-                }
-                o = self.ast.functions[h].outer;
-            }
-            let mut original = g;
-            while let Some(f) = self.ast.functions[original].handled_original {
-                original = f;
-            }
-            let named: Vec<Vec<TypeId>> = (self.ast.surface.written_rows.get(&original))
-                .into_iter()
-                .flatten()
-                .filter(|(e, _)| e == effect)
-                .map(|(_, a)| a.clone())
-                .collect();
-            if !named.is_empty() {
-                let mut admitted = false;
-                for row in named {
-                    let row: Vec<TypeId> = row.into_iter().map(|t| self.subst(t)).collect();
-                    admitted |= self.type_args_eq(&row, args);
-                }
-                if !admitted {
-                    return false;
-                }
-            }
-            at = self.ast.functions[g].outer;
-        }
-        true
     }
 
     pub fn lookup_local_fns(&mut self, name: &str, env: &mut Option<FnSpecId>) -> Vec<FnId> {
