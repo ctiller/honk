@@ -190,6 +190,9 @@ pub struct HolderFlow {
     /// The store events of the branches no path reaches the one being
     /// checked from: [lo, hi) made in branch node n ("along all paths").
     pub branch_hidden: Vec<(usize, usize, NodeId)>,
+    /// Where each function's class store events were made: the store
+    /// events of (spec, class event) ("along all paths").
+    pub class_hits: HashMap<(FnSpecId, usize), Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -459,6 +462,9 @@ pub struct CallOrder {
     pub before: usize,
     pub classorigins: Option<Vec<isize>>,
     pub classbase: usize,
+    /// The callee's class events before `before` that no path to the shrink
+    /// makes.
+    pub skip: Vec<usize>,
 }
 
 impl CallOrder {
@@ -467,6 +473,12 @@ impl CallOrder {
             base: usize::MAX,
             ..Default::default()
         }
+    }
+
+    /// Whether the callee's class event `o` is not made on a path to the
+    /// shrink before it.
+    pub fn after(&self, o: usize) -> bool {
+        o >= self.before || self.skip.contains(&o)
     }
 }
 

@@ -424,7 +424,7 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
         let o = origins[k];
-        o >= 0 && (o as usize) >= self.callorder.before
+        o >= 0 && self.callorder.after(o as usize)
     }
 
     pub fn drop_kills(&mut self, container: Option<VarDefId>) {

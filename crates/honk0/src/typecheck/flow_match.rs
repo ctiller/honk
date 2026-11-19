@@ -86,8 +86,11 @@ impl<'a> TypeCheck<'a> {
         let mut acc = FlowState::default();
 
         let hidden_mark = self.holder_flow.branch_hidden.len();
+        let entry_contents = self.save_contents();
+        let mut gathered = Vec::new();
         let mut do_arm = |tc: &mut Self, arm: &mut MatchArm, binder: Option<VarDefId>| {
             tc.restore_flow(&entry);
+            tc.restore_contents(&entry_contents);
             let arm_lo = tc.storeevents.len();
             tc.push_scope(ScopeKind::Plain, None);
             if let Some(b) = binder {
@@ -122,6 +125,7 @@ impl<'a> TypeCheck<'a> {
             tc.holder_flow
                 .branch_hidden
                 .push((arm_lo, tc.storeevents.len(), arm_body));
+            tc.gather_contents(&mut gathered, &entry_contents);
             let aflow = tc.save_flow();
             if !tc.reachable {
                 av.ty = None;
@@ -580,6 +584,7 @@ impl<'a> TypeCheck<'a> {
         self.holder_flow.branch_hidden.truncate(hidden_mark);
         if !first {
             self.restore_flow(&acc);
+            self.restore_contents(&gathered);
         }
         self.reachable = resultreach;
         if !wantvalue {

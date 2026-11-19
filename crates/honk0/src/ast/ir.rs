@@ -612,6 +612,9 @@ pub struct ShrinkOrder {
     pub external: Option<VarDefId>,
     pub bound: Option<TypeId>,
     pub before: usize,
+    /// The class events before `before` made on no path to the shrink
+    /// (language §5.1 "along all paths").
+    pub skip: Vec<usize>,
     pub kills: Vec<(usize, String)>,
 }
 
