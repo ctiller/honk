@@ -647,6 +647,9 @@ impl<'a> TypeCheck<'a> {
 
     pub fn no_let_assign(&mut self, at: NodeId, lv: &LVal) {
         if lv.letbound && lv.copyof.is_none() {
+            if let Some(v) = lv.var {
+                self.no_let_reassign(at, v, "assign to", "assigned");
+            }
             self.error(at, format!("cannot assign to let {} (§4.4)", lv.letname));
         }
     }
