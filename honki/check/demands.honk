@@ -29,6 +29,15 @@ fn joined(a: hast::Ast&, x: hast::List, y: hast::List) -> hast::List {
 }
 
 fn pair_demands(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    // Fold multiple open struct declarations of the same name first (proofs §4.4).
+    for d in 0..a.decls.len {
+        if failed(g) { return; }
+        match a.decls[d].d {
+            Struct s => { if (s.open || s.bodiless) && !g.dnest[d] && s.generics.n == 0 { fold_open_struct(g, a, src, d, s); } },
+            _ => {},
+        }
+    }
+    var oobs: i64[>..] = [];
     for d in 0..a.decls.len {
         if failed(g) { return; }
         match a.decls[d].d {
@@ -36,10 +45,88 @@ fn pair_demands(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             Struct s => { if (s.open || s.bodiless) && g.dnest[d] { unsupported(g, a.decls[d].pos, "an open struct in a block"); return; } if (s.open || s.bodiless) && s.generics.n == 0 { complete_struct(g, a, src, d, s); } },
             Fn x => {
                 let k = x.f.kind;
-                if x.f.body < 0 && (k == hast::FnKind.Plain || k == hast::FnKind.Spec || k == hast::FnKind.Proof) && !g.dnest[d] { attach_fn(g, a, src, d, x.f); }
+                if x.f.body < 0 && (k == hast::FnKind.Plain || k == hast::FnKind.Spec || k == hast::FnKind.Proof) && !g.dnest[d] {
+                    if x.f.by < 0 { attach_fn(g, a, src, d, x.f, oobs); } else { oobs.push(d); }
+                }
             },
             _ => {},
         }
+    }
+    for i in 0..oobs.len {
+        if failed(g) { return; }
+        let d = oobs[i];
+        match a.decls[d].d { Fn x => { attach_fn(g, a, src, d, x.f, oobs); }, _ => {} }
+    }
+}
+
+fn in_oobs(oobs: const i64[:], d: i64) -> bool {
+    for i in 0..oobs.len { if oobs[i] == d { return true; } }
+    return false;
+}
+
+fn same_expr(a: hast::Ast&, src: const u8[:], x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 { return x == y; }
+    var i = 0;
+    var j = 0;
+    while i < a.toks.len && a.toks[i].pos < a.nodes[x].pos { i++; }
+    while j < a.toks.len && a.toks[j].pos < a.nodes[y].pos { j++; }
+    while i < a.toks.len && a.toks[i].end <= a.nodes[x].end && j < a.toks.len && a.toks[j].end <= a.nodes[y].end {
+        if hast::text(a, src, i) != hast::text(a, src, j) { return false; }
+        i++; j++;
+    }
+    return !(i < a.toks.len && a.toks[i].end <= a.nodes[x].end) && !(j < a.toks.len && a.toks[j].end <= a.nodes[y].end);
+}
+
+fn fold_open_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::Decl) {
+    match s {
+        Struct o => {
+            for c in 0..d {
+                match a.decls[c].d {
+                    Struct cs => {
+                        if g.dnest[c] || !(cs.open || cs.bodiless) || !same_name(a, src, leaf(cs.name), leaf(o.name)) || !same_scope(g, a, c, d) { continue; }
+                        if cs.dreq >= 0 && o.dreq >= 0 && !same_expr(a, src, cs.dreq, o.dreq) {
+                            var m: u8[>..] = [];
+                            format(m, f"struct {name_text(a, src, leaf(o.name))} has markers that do not match its demand");
+                            error(g, a.toks[leaf(o.name)].pos, m);
+                            return;
+                        }
+                        let mark = a.kids.len;
+                        for i in 0..o.fields.n {
+                            let fid = hast::at(a, o.fields, i);
+                            let f = a.fields[fid];
+                            match f.mode { Pad => { continue; }, _ => {} }
+                            var dup = false;
+                            for j in 0..cs.fields.n {
+                                let cf = a.fields[hast::at(a, cs.fields, j)];
+                                match cf.mode { Pad => { continue; }, _ => {} }
+                                if !same_name(a, src, cf.name, f.name) { continue; }
+                                dup = true;
+                                var fspec = false;
+                                var cspec = false;
+                                match f.mode { Spec => { fspec = true; }, _ => {} }
+                                match cf.mode { Spec => { cspec = true; }, _ => {} }
+                                if fspec != cspec || same_type(a, src, f.ty, cf.ty) != 1 {
+                                    var m: u8[>..] = [];
+                                    format(m, f"field '{name_text(a, src, f.name)}' of struct {name_text(a, src, leaf(o.name))} does not match its demand");
+                                    error(g, f.pos, m);
+                                    return;
+                                }
+                            }
+                            if !dup { a.kids.push(fid); }
+                        }
+                        let extra = hast::List { first: mark, n: a.kids.len - mark };
+                        let fields = joined(a, cs.fields, extra);
+                        let invs = joined(a, cs.invariants, o.invariants);
+                        a.decls[c].d = hast::Decl.Struct { name: cs.name, root: cs.root || o.root, tracked: cs.tracked || o.tracked, generics: cs.generics, fields: fields,
+                            invariants: invs, dreq: if cs.dreq >= 0 { cs.dreq } else { o.dreq }, open: true, bodiless: false };
+                        inert(a, d);
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
     }
 }
 
@@ -52,20 +139,37 @@ fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::D
                     Struct cs => {
                         // (a block's struct is the block's, not the namespace's, language §11.1)
                         if c == d || g.dnest[c] || cs.open || cs.bodiless || !same_name(a, src, leaf(cs.name), leaf(o.name)) || !same_scope(g, a, c, d) { continue; }
-                        // (a demand's tracked, root or discharge requires: whether the
-                        // concrete struct must repeat or inherits it is open, a finding)
-                        if o.tracked || o.root || o.dreq >= 0 || cs.tracked != o.tracked || cs.root != o.root { unsupported(g, a.decls[d].pos, "an open struct marked tracked, root or with a discharge requires, or completed by one so marked"); return; }
+                        // A concrete struct inherits its demand's markers or repeats them;
+                        // adding markers the demand lacks, or contradicting its discharge
+                        // requires, is an error (proofs §4.4).
+                        if (cs.tracked && !o.tracked) || (cs.root && !o.root) || (cs.dreq >= 0 && (o.dreq < 0 || !same_expr(a, src, cs.dreq, o.dreq))) {
+                            var m: u8[>..] = [];
+                            format(m, f"struct {name_text(a, src, leaf(cs.name))} has markers that do not match its demand");
+                            error(g, a.toks[leaf(cs.name)].pos, m);
+                            return;
+                        }
                         // Each demanded field, by name; its `spec` ones are the demand's to give.
                         let mark = a.kids.len;
                         for i in 0..o.fields.n {
                             let f = a.fields[hast::at(a, o.fields, i)];
                             var spec = false;
                             match f.mode { Spec => { spec = true; }, Pad => { continue; }, _ => {} }
-                            // (a concrete struct restating one: whether it may, and of what
-                            // type, is open, a finding)
                             if spec {
-                                for j in 0..cs.fields.n { if same_name(a, src, a.fields[hast::at(a, cs.fields, j)].name, f.name) { unsupported(g, a.decls[c].pos, "a concrete struct restating a demanded spec field"); return; } }
-                                a.kids.push(hast::at(a, o.fields, i));
+                                var restated = false;
+                                for j in 0..cs.fields.n {
+                                    let cf = a.fields[hast::at(a, cs.fields, j)];
+                                    if !same_name(a, src, cf.name, f.name) { continue; }
+                                    restated = true;
+                                    var cspec = false;
+                                    match cf.mode { Spec => { cspec = true; }, _ => {} }
+                                    if !cspec || same_type(a, src, f.ty, cf.ty) != 1 {
+                                        var m: u8[>..] = [];
+                                        format(m, f"field '{name_text(a, src, f.name)}' of struct {name_text(a, src, leaf(cs.name))} does not match its demand");
+                                        error(g, cf.pos, m);
+                                        return;
+                                    }
+                                }
+                                if !restated { a.kids.push(hast::at(a, o.fields, i)); }
                                 continue;
                             }
                             var has = false;
@@ -73,8 +177,14 @@ fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::D
                                 let cf = a.fields[hast::at(a, cs.fields, j)];
                                 if !same_name(a, src, cf.name, f.name) { continue; }
                                 has = true;
-                                // (a field typed otherwise than demanded: a finding)
-                                if same_type(a, src, f.ty, cf.ty) != 1 { unsupported(g, a.decls[c].pos, "a demanded field whose type is written otherwise"); return; }
+                                var cspec = false;
+                                match cf.mode { Spec => { cspec = true; }, _ => {} }
+                                if cspec || same_type(a, src, f.ty, cf.ty) != 1 {
+                                    var m: u8[>..] = [];
+                                    format(m, f"field '{name_text(a, src, f.name)}' of struct {name_text(a, src, leaf(cs.name))} does not match its demand");
+                                    error(g, cf.pos, m);
+                                    return;
+                                }
                             }
                             if !has {
                                 var m: u8[>..] = [];
@@ -86,8 +196,8 @@ fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::D
                         let specs = hast::List { first: mark, n: a.kids.len - mark };
                         let fields = joined(a, cs.fields, specs);
                         let invs = joined(a, cs.invariants, o.invariants);
-                        a.decls[c].d = hast::Decl.Struct { name: cs.name, root: cs.root, tracked: cs.tracked, generics: cs.generics, fields: fields,
-                            invariants: invs, dreq: cs.dreq, open: false, bodiless: false };
+                        a.decls[c].d = hast::Decl.Struct { name: cs.name, root: cs.root || o.root, tracked: cs.tracked || o.tracked, generics: cs.generics, fields: fields,
+                            invariants: invs, dreq: if cs.dreq >= 0 { cs.dreq } else { o.dreq }, open: false, bodiless: false };
                         inert(a, d);
                         return;
                     },
@@ -101,18 +211,18 @@ fn complete_struct(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, s: hast::D
 
 // Bodiless function declaration d: an out-of-line `by` (a `by` block) or
 // a demand. Its implementation is the function of its name, scope, kind
-// and written parameter types that has a body; one whose types honki
-// cannot compare as written, or whose result differs, is not defined yet
-// (the spec does not say whether types must match).
-fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl) {
+// and written parameter types that has a body (or, for an out-of-line
+// `by` when no body exists, the bodiless demand of that signature).
+fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl, oobs: const i64[:]) {
     if f.name.tok < 0 { return; }
     var impl = -1;
+    var dem = -1;
     for c in 0..a.decls.len {
         if c == d { continue; }
         match a.decls[c].d {
             Fn y => {
                 // (a block's function is the block's, not the namespace's, language §11.1)
-                if g.dnest[c] || y.f.kind != f.kind || y.f.body < 0 || y.f.params.n != f.params.n || y.f.name.tok < 0 || !same_name(a, src, leaf(y.f.name), leaf(f.name)) || !same_scope(g, a, c, d) { continue; }
+                if g.dnest[c] || y.f.kind != f.kind || (in_oobs(oobs, c) && f.by >= 0) || y.f.params.n != f.params.n || y.f.name.tok < 0 || !same_name(a, src, leaf(y.f.name), leaf(f.name)) || !same_scope(g, a, c, d) { continue; }
                 // (a generic body's parameter types name its own type parameters:
                 // never the demand's written alike)
                 var same = if y.f.generics.n == f.generics.n && y.f.generics.n == 0 { 1 } else { 0 };
@@ -122,21 +232,19 @@ fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl)
                     if r == 0 { same = 0; }
                 }
                 if same == 1 {
-                    if impl >= 0 { unsupported(g, a.decls[d].pos, "a demand with two implementations"); return; }
-                    impl = c;
+                    if y.f.body >= 0 {
+                        if impl >= 0 { unsupported(g, a.decls[d].pos, "a demand with two implementations"); return; }
+                        impl = c;
+                    } else if dem < 0 { dem = c; }
                 }
             },
             _ => {},
         }
     }
     let oob = f.by >= 0;
-    // (a demand beside a function of its name with another signature: an
-    // overload or a mismatched implementation, a finding)
-    if !oob && named_elsewhere(g, a, src, d, impl, f) { unsupported(g, a.decls[d].pos, "a demand beside a function of its name with another signature"); return; }
+    if impl < 0 && oob && f.kind != hast::FnKind.Proof && dem >= 0 { impl = dem; }
     if impl < 0 {
-        // (a `by` for a declaration of its name that has no body, or another
-        // signature: not defined yet)
-        if oob && f.kind != hast::FnKind.Proof && named_elsewhere(g, a, src, d, -1, f) { unsupported(g, a.decls[d].pos, "an out-of-line by for a function no body of its signature implements"); return; }
+        // (a `by` for a declaration of its name that has another signature)
         if oob && f.kind != hast::FnKind.Proof {
             var m: u8[>..] = [];
             format(m, f"out-of-line 'by' block for undeclared function '{name_text(a, src, leaf(f.name))}'");
@@ -155,28 +263,67 @@ fn attach_fn(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, f: hast::FnDecl)
                 inert(a, d);
                 return;
             }
-            // A demand: its results as the implementation's.
+            // A demand: its results must equal the implementation's (proofs §4.4).
             if f.kind != hast::FnKind.Proof {
                 var rs = if f.rets.n == t.rets.n && f.has_rets == t.has_rets { 1 } else { 0 };
                 for k in 0..f.rets.n { if rs == 1 { rs = same_type(a, src, hast::at(a, f.rets, k), hast::at(a, t.rets, k)); } }
-                if rs != 1 { unsupported(g, a.decls[d].pos, "an implementation whose result differs from its demand's"); return; }
+                if rs == 2 { unsupported(g, a.decls[d].pos, "an implementation whose result type honki cannot compare to its demand's"); return; }
+                if rs == 0 {
+                    var m: u8[>..] = [];
+                    format(m, f"implementation of '{name_text(a, src, leaf(t.name))}' has a result type that does not match its demand");
+                    error(g, a.toks[leaf(t.name)].pos, m);
+                    return;
+                }
+            }
+            if f.by >= 0 {
+                if t.by >= 0 { unsupported(g, a.decls[d].pos, "an out-of-line by with contracts, or a second by"); return; }
+                t.by = f.by;
             }
             if f.has_verified { t.verified = joined(a, t.verified, f.verified); t.has_verified = true; }
             // Inherited contracts read the demand's parameters by name where
             // written (language §11.1); how they map onto differently named
-            // ones, and which of two `requires` binds callers, is not settled.
+            // ones is not settled.
             if f.contracts.n > 0 {
                 for k in 0..f.params.n { if !same_name(a, src, a.params[hast::at(a, f.params, k)].name, a.params[hast::at(a, t.params, k)].name) { unsupported(g, a.decls[d].pos, "an implementation inheriting contracts whose parameters are named otherwise than its demand's"); return; } }
             }
-            // (an implementation's own requires: whether it binds callers, is
-            // an error, or only its body's obligation is open, §4.4, a finding)
-            if has_requires(a, t.contracts) { unsupported(g, a.decls[d].pos, "an implementation stating a requires"); return; }
-            t.contracts = joined(a, t.contracts, f.contracts);
+            // An implementation requires not implied by the demand's is an error (proofs §4.4).
+            if has_requires(a, t.contracts) && !requires_match(a, src, f.contracts, t.contracts) {
+                if has_requires(a, f.contracts) { unsupported(g, a.decls[d].pos, "an implementation requires clause not written identically to its demand's"); return; }
+                var m: u8[>..] = [];
+                format(m, f"implementation of '{name_text(a, src, leaf(t.name))}' adds a requires clause not implied by its demand");
+                error(g, a.toks[leaf(t.name)].pos, m);
+                return;
+            }
+            t.contracts = joined(a, non_requires(a, t.contracts), f.contracts);
             a.decls[impl].d = hast::Decl.Fn { f: t };
             inert(a, d);
         },
         _ => {},
     }
+}
+
+fn requires_match(a: hast::Ast&, src: const u8[:], dem: hast::List, imp: hast::List) -> bool {
+    for i in 0..imp.n {
+        let ic = a.contracts[hast::at(a, imp, i)];
+        if ic.kind != hast::ContractKind.Requires { continue; }
+        var found = false;
+        for j in 0..dem.n {
+            let dc = a.contracts[hast::at(a, dem, j)];
+            if dc.kind == hast::ContractKind.Requires && same_expr(a, src, dc.expr, ic.expr) { found = true; }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+fn non_requires(a: hast::Ast&, cs: hast::List) -> hast::List {
+    let first = a.kids.len;
+    var n = 0;
+    for i in 0..cs.n {
+        let k = hast::at(a, cs, i);
+        if a.contracts[k].kind != hast::ContractKind.Requires { a.kids.push(k); n++; }
+    }
+    return hast::List { first: first, n: n };
 }
 
 // Whether a namespace function other than d and impl has bodiless
@@ -243,12 +390,11 @@ fn in_main(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
     return g.cur >= 0 && g.fns[g.cur].kind == hast::FnKind.Program && g.fns[g.cur].name >= 0 && name_text(a, src, g.fns[g.cur].name) == "main";
 }
 
-// Call e of unimplemented demand fi: an error where reachable (in main);
-// elsewhere, whether it is reachable is not judged yet.
+// Call e of unimplemented demand fi: an error where reachable (in main,
+// executable or ghost code, proofs §4.4); elsewhere, whether it is
+// reachable is not judged yet.
 fn demand_called(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, fi: FnInfo) {
-    // (a call in spec code, erased before emission: whether it is reachable
-    // is open, a finding)
-    if fi.kind == hast::FnKind.Plain && in_main(g, a, src) && !g.ghost && g.sctx == 0 {
+    if in_main(g, a, src) {
         var m: u8[>..] = [];
         format(m, f"function {name_text(a, src, fi.name)} is an unimplemented demand");
         error(g, a.nodes[e].pos, m);
