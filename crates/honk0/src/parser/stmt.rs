@@ -79,7 +79,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             let is_decl_or_control = match self.lex.token {
                 TType::Let
                 | TType::Var
-                | TType::Const
                 | TType::Struct
                 | TType::Enum
                 | TType::Type
@@ -87,6 +86,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | TType::Extern
                 | TType::Export
                 | TType::Defer => true,
+                TType::Const => self.lex.next == TType::For,
                 _ => {
                     (self.is_contextual("tracked")
                         && matches!(self.lex.next, TType::Struct | TType::Enum))
@@ -402,7 +402,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             return Some(self.parse_const_for(line));
         }
 
-        if matches!(self.lex.token, TType::Let | TType::Var | TType::Const) {
+        if matches!(self.lex.token, TType::Let | TType::Var) {
             let vd = self.parse_var_decl(false, false);
             self.expect_context(TType::Semi, "variable declaration");
             return Some(vd);

@@ -177,7 +177,8 @@ impl Parser<'_, '_> {
 
     pub fn starts_next(&mut self, declaration: bool) -> bool {
         match self.lex.token {
-            TType::Let | TType::Var | TType::Const | TType::Extern | TType::Export => true,
+            TType::Let | TType::Var | TType::Extern | TType::Export => true,
+            TType::Const => !declaration && self.lex.next == TType::For,
             TType::Fn => self.lex.next == TType::Ident || self.lex.next == TType::ColonColon,
             TType::Import | TType::Namespace | TType::Struct | TType::Enum | TType::Type => {
                 declaration

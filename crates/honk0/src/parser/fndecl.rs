@@ -530,7 +530,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         let line = self.loc();
         let doc = self.lex.leading_doc.clone();
         let mut is_var = false;
-        let mut is_const = false;
         if self.lex.token == TType::Var {
             if is_global {
                 self.check_global_var();
@@ -539,16 +538,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.advance();
         } else if self.lex.token == TType::Let {
             self.advance();
-        } else if self.lex.token == TType::Const {
-            is_const = true;
-            self.advance();
         } else if is_global && self.is_contextual("atomic") {
             // honk0 keeps an atomic as a variable its methods rewrite to.
             is_var = true;
             self.advance();
             self.parsing_atomic = true;
         } else {
-            self.fail("let, var or const expected");
+            self.fail("let or var expected");
         }
 
         let mut names = Vec::new();
@@ -625,7 +621,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let node_id = self.ast.new_node(
             NodeKind::VarDecl {
                 is_var,
-                is_const,
+                is_const: false,
                 is_global,
                 is_pub,
                 by_ref,

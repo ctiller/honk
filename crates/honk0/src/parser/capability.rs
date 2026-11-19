@@ -381,7 +381,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 .get(self.file_idx)
                 .is_some_and(|(p, _)| p.replace('\\', "/").contains("stdlib/"));
         if !stdlib {
-            self.fail("a global is declared with let, const or atomic (§11.1)");
+            self.fail("a global is a constant or an atomic (§11.1)");
         }
     }
 

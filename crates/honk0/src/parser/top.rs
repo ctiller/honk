@@ -216,7 +216,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 TType::Struct
                     | TType::Enum
                     | TType::Type
-                    | TType::Const
                     | TType::Var
                     | TType::Let
                     | TType::Fn
@@ -276,7 +275,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             return Some(self.parse_handler_decl(is_pub, is_local, None));
         }
 
-        if matches!(self.lex.token, TType::Const | TType::Var | TType::Let)
+        if matches!(self.lex.token, TType::Var | TType::Let)
             || (!is_local && self.is_contextual("atomic") && self.lex.next == TType::Ident)
         {
             let id = self.parse_var_decl(!is_local, is_pub);
