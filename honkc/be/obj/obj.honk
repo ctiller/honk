@@ -1,0 +1,359 @@
+// The object writer's builder (demand/be_obj.honk): sections, symbols
+// and relocations, kept as flat records in one root struct. A section's
+// bytes are chunks of one byte pool, in order (LLVM's fragments); names
+// live in another. elf.honk lays the object out.
+namespace obj;
+import demand.be_obj;
+import be.types;
+import .elf;
+
+// ELF constants (System V gABI, "Sections" and "Symbol Table").
+let SHT_PROGBITS = 1;
+let SHT_SYMTAB = 2;
+let SHT_STRTAB = 3;
+let SHT_RELA = 4;
+let SHT_NOBITS = 8;
+let SHF_WRITE = 1;
+let SHF_ALLOC = 2;
+let SHF_EXECINSTR = 4;
+let SHF_INFO_LINK = 0x40;
+
+struct Sec {
+    name: i64,   // offset in Obj.names
+    name_len: i64,
+    sh_type: i64,
+    sh_flags: i64,
+    entsize: i64,
+    align: i64,
+    size: i64,
+    sym: i64,   // its STT_SECTION symbol, -1 = none yet
+}
+
+struct Sym {
+    name: i64,   // offset in Obj.names; a section symbol's is unused
+    name_len: i64,
+    sec: i64,   // -1 = undefined
+    value: i64,
+    size: i64,
+    bind: Bind,
+    kind: SymKind,
+    is_section: bool,
+}
+
+// data[start..start + len] at the end of section sec so far.
+struct Chunk {
+    sec: i64,
+    start: i64,
+    len: i64,
+}
+
+struct Rel {
+    sec: i64,
+    r: be::Reloc,
+}
+
+root struct Obj {
+    machine: Machine = Machine.X86_64,
+    secs: Sec[>..] = [],
+    syms: Sym[>..] = [],
+    chunks: Chunk[>..] = [],
+    data: u8[>..] = [],
+    rels: Rel[>..] = [],
+    names: u8[>..] = [],
+}
+
+fn init(o: Obj&, m: Machine) {
+    o.machine = m;
+}
+
+fn machine(o: const Obj&) -> Machine {
+    return o.machine;
+}
+
+fn section_count(o: const Obj&) -> i64 {
+    return o.secs.len;
+}
+
+fn symbol_count(o: const Obj&) -> i64 {
+    return o.syms.len;
+}
+
+// Misuse checks (demand/be_obj.honk): an internal error names it.
+fn check_sec(o: const Obj&, sec: i64) {
+    if sec < 0 || sec >= o.secs.len {
+        abort(f"obj: no section {sec}");
+    }
+}
+
+fn check_bytes(o: const Obj&, sec: i64) {
+    check_sec(o, sec);
+    if o.secs[sec].sh_type == SHT_NOBITS {
+        abort("obj: bytes for a NOBITS section");
+    }
+}
+
+fn check_sym(o: const Obj&, sym: i64) {
+    if sym < 0 || sym >= o.syms.len {
+        abort(f"obj: no symbol {sym}");
+    }
+}
+
+fn check_name(name: const u8[:]) {
+    if name.len == 0 {
+        abort("obj: an empty name");
+    }
+}
+
+fn check_align(align: i64) {
+    if align <= 0 || (align & (align - 1)) != 0 {
+        abort(f"obj: alignment {align} is not a power of two");
+    }
+}
+
+fn check_offset(value: i64, size: i64) {
+    if value < 0 || size < 0 {
+        abort("obj: a negative offset or size");
+    }
+}
+
+// A relocation patching r.at.. of a section `size` bytes long.
+fn check_reloc(o: const Obj&, r: be::Reloc, size: i64) {
+    check_sym(o, r.sym);
+    if reloc_type(o.machine, r.kind) < 0 {
+        abort("obj: a relocation kind the machine lacks");
+    }
+    if r.at < 0 || r.at + reloc_width(r.kind) > size {
+        abort(f"obj: a relocation at {r.at} outside its {size} bytes");
+    }
+}
+
+// The offset of name in o.names.
+fn add_name(o: Obj&, name: const u8[:]) -> i64 {
+    let at = o.names.len;
+    o.names.append(name);
+    return at;
+}
+
+fn add_custom_section(o: Obj&, name: const u8[:], sh_type: i64, sh_flags: i64, entsize: i64, align: i64) -> i64 {
+    check_name(name);
+    check_align(align);
+    if sh_type <= 0 || sh_flags < 0 || entsize < 0 {
+        abort("obj: bad section header fields");
+    }
+    let at = add_name(o, name);
+    o.secs.push(Sec {
+        name: at,
+        name_len: name.len,
+        sh_type: sh_type,
+        sh_flags: sh_flags,
+        entsize: entsize,
+        align: align,
+        size: 0,
+        sym: -1,
+    });
+    return o.secs.len - 1;
+}
+
+fn add_section(o: Obj&, name: const u8[:], kind: SecKind, align: i64) -> i64 {
+    return match kind {
+        Text => add_custom_section(o, name, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, align),
+        Rodata => add_custom_section(o, name, SHT_PROGBITS, SHF_ALLOC, 0, align),
+        Data => add_custom_section(o, name, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, align),
+        Bss => add_custom_section(o, name, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, align),
+    };
+}
+
+fn section_size(o: const Obj&, sec: i64) -> i64 {
+    check_sec(o, sec);
+    return o.secs[sec].size;
+}
+
+fn is_nobits(o: const Obj&, sec: i64) -> bool {
+    check_sec(o, sec);
+    return o.secs[sec].sh_type == SHT_NOBITS;
+}
+
+fn append(o: Obj&, sec: i64, bytes: const u8[:]) -> i64 {
+    check_bytes(o, sec);
+    let at = o.secs[sec].size;
+    if bytes.len == 0 {
+        return at;
+    }
+    let n = o.chunks.len;
+    if n > 0 && o.chunks[n - 1].sec == sec && o.chunks[n - 1].start + o.chunks[n - 1].len == o.data.len {
+        o.chunks[n - 1].len += bytes.len;
+    } else {
+        o.chunks.push(Chunk { sec: sec, start: o.data.len, len: bytes.len });
+    }
+    o.data.append(bytes);
+    o.secs[sec].size += bytes.len;
+    return at;
+}
+
+fn reserve(o: Obj&, sec: i64, n: i64) -> i64 {
+    check_offset(0, n);
+    let at = o.secs[sec].size;
+    if is_nobits(o, sec) {
+        o.secs[sec].size += n;
+        return at;
+    }
+    var zeros: u8[>..] = [];
+    zeros.resize(n, 0);
+    return append(o, sec, zeros);
+}
+
+fn align_section(o: Obj&, sec: i64, align: i64) {
+    check_sec(o, sec);
+    check_align(align);
+    if o.secs[sec].align < align {
+        o.secs[sec].align = align;
+    }
+    let size = o.secs[sec].size;
+    let gap = (align - size % align) % align;
+    reserve(o, sec, gap);
+}
+
+fn new_symbol(o: Obj&, name: const u8[:], sec: i64, value: i64, size: i64, bind: Bind, kind: SymKind) -> i64 {
+    check_name(name);
+    let at = add_name(o, name);
+    o.syms.push(Sym {
+        name: at,
+        name_len: name.len,
+        sec: sec,
+        value: value,
+        size: size,
+        bind: bind,
+        kind: kind,
+        is_section: false,
+    });
+    return o.syms.len - 1;
+}
+
+fn add_symbol(o: Obj&, name: const u8[:], sec: i64, value: i64, size: i64, bind: Bind, kind: SymKind) -> i64 {
+    check_sec(o, sec);
+    check_offset(value, size);
+    return new_symbol(o, name, sec, value, size, bind, kind);
+}
+
+fn declare(o: Obj&, name: const u8[:], bind: Bind, kind: SymKind) -> i64 {
+    return new_symbol(o, name, -1, 0, 0, bind, kind);
+}
+
+fn add_undefined(o: Obj&, name: const u8[:]) -> i64 {
+    return new_symbol(o, name, -1, 0, 0, Bind.Global, SymKind.NoType);
+}
+
+fn is_defined(o: const Obj&, sym: i64) -> bool {
+    check_sym(o, sym);
+    return o.syms[sym].sec >= 0;
+}
+
+fn define(o: Obj&, sym: i64, sec: i64, value: i64, size: i64) {
+    if is_defined(o, sym) {
+        abort("obj: a symbol defined twice");
+    }
+    check_sec(o, sec);
+    check_offset(value, size);
+    o.syms[sym].sec = sec;
+    o.syms[sym].value = value;
+    o.syms[sym].size = size;
+}
+
+fn section_symbol(o: Obj&, sec: i64) -> i64 {
+    check_sec(o, sec);
+    if o.secs[sec].sym >= 0 {
+        return o.secs[sec].sym;
+    }
+    o.syms.push(Sym {
+        name: 0,
+        name_len: 0,
+        sec: sec,
+        value: 0,
+        size: 0,
+        bind: Bind.Local,
+        kind: SymKind.NoType,
+        is_section: true,
+    });
+    o.secs[sec].sym = o.syms.len - 1;
+    return o.syms.len - 1;
+}
+
+// x86-64: System V AMD64 psABI, table "Relocation Types": R_X86_64_64 = 1,
+// R_X86_64_PC32 = 2, R_X86_64_PLT32 = 4, R_X86_64_REX_GOTPCRELX = 42.
+// aarch64: ELF for the Arm 64-bit Architecture (AAELF64), §5.7:
+// R_AARCH64_ABS64 = 257, R_AARCH64_PREL32 = 261,
+// R_AARCH64_ADR_PREL_PG_HI21 = 275, R_AARCH64_ADD_ABS_LO12_NC = 277,
+// R_AARCH64_JUMP26 = 282, R_AARCH64_CALL26 = 283,
+// R_AARCH64_LDST64_ABS_LO12_NC = 286.
+fn reloc_type(m: Machine, k: be::RelocKind) -> i64 {
+    return match m {
+        X86_64 => match k {
+            Abs64 => 1,
+            Abs32 => 10,
+            Abs32S => 11,
+            Pc32 => 2,
+            Plt32 => 4,
+            GotPcRel => 42,
+            GotPcRelNoRex => 41,
+            _ => -1,
+        },
+        Aarch64 => match k {
+            Abs64 => 257,
+            Pc32 => 261,
+            A64AdrPrelPgHi21 => 275,
+            A64AddAbsLo12Nc => 277,
+            A64Jump26 => 282,
+            A64Call26 => 283,
+            A64LdSt8AbsLo12Nc => 278,
+            A64LdSt16AbsLo12Nc => 284,
+            A64LdSt32AbsLo12Nc => 285,
+            A64LdSt64AbsLo12Nc => 286,
+            A64LdSt128AbsLo12Nc => 299,
+            A64AdrGotPage => 311,
+            A64Ld64GotLo12Nc => 312,
+            _ => -1,
+        },
+    };
+}
+
+fn reloc_width(k: be::RelocKind) -> i64 {
+    return match k {
+        Abs64 => 8,
+        _ => 4,
+    };
+}
+
+fn add_reloc(o: Obj&, sec: i64, r: be::Reloc) {
+    check_bytes(o, sec);
+    check_reloc(o, r, o.secs[sec].size);
+    o.rels.push(Rel { sec: sec, r: r });
+}
+
+fn add_code(o: Obj&, sec: i64, bytes: const u8[:], relocs: const be::Reloc[:]) -> i64 {
+    for r in relocs {
+        check_reloc(o, r, bytes.len);
+    }
+    let at = append(o, sec, bytes);
+    for r in relocs {
+        o.rels.push(Rel { sec: sec, r: be::Reloc { at: r.at + at, kind: r.kind, sym: r.sym, addend: r.addend } });
+    }
+    return at;
+}
+
+fn complete(o: const Obj&) -> bool {
+    for s in o.syms {
+        if s.bind == Bind.Local && s.sec < 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn write(o: const Obj&, path: const u8[:]) -> bool / { Fs } {
+    var out: u8[>..] = [];
+    emit(o, out);
+    return match Fs::write_file(path, out) {
+        Ok v => true,
+        Err e => false,
+    };
+}

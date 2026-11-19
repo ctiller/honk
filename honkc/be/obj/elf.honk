@@ -1,0 +1,305 @@
+// ELF64 little-endian relocatable output (demand/be_obj.honk emit), after
+// the System V gABI ("ELF Header", "Sections", "Symbol Table",
+// "Relocation") and LLVM's ELFObjectWriter: the header, each section's
+// contents in header order (aligned), then the section header table.
+namespace obj;
+import demand.be_obj;
+import be.types;
+import .obj;
+
+let EHDR_SIZE = 64;
+let SHDR_SIZE = 64;
+let SYM_SIZE = 24;
+let RELA_SIZE = 24;
+let ET_REL = 1;
+let EM_X86_64 = 62;
+let EM_AARCH64 = 183;
+let STT_SECTION = 3;
+// The first reserved section index: SHN_LORESERVE (extended numbering
+// past it is not written yet).
+let SHN_LORESERVE = 0xff00;
+
+// One section header, its contents already in the output.
+struct Hdr {
+    name: i64,   // offset in .shstrtab
+    sh_type: i64,
+    flags: i64,
+    offset: i64,
+    size: i64,
+    link: i64,
+    info: i64,
+    align: i64,
+    entsize: i64,
+}
+
+fn put(out: u8[>..]&, v: i64, n: i64) {
+    for i in 0..n {
+        out.push(((v >> (8 * i)) & 0xff) as! u8);
+    }
+}
+
+fn put16(out: u8[>..]&, v: i64) {
+    put(out, v, 2);
+}
+
+fn put32(out: u8[>..]&, v: i64) {
+    put(out, v, 4);
+}
+
+fn put64(out: u8[>..]&, v: i64) {
+    put(out, v, 8);
+}
+
+fn set64(out: u8[>..]&, at: i64, v: i64) {
+    for i in 0..8 {
+        out[at + i] = ((v >> (8 * i)) & 0xff) as! u8;
+    }
+}
+
+// Zero bytes until out[base..] is a multiple of align long.
+fn pad_to(out: u8[>..]&, base: i64, align: i64) {
+    while (out.len - base) % align != 0 {
+        out.push(0);
+    }
+}
+
+// The offset of name, NUL-terminated, appended to a string table.
+fn add_str(tab: u8[>..]&, name: const u8[:]) -> i64 {
+    let at = tab.len;
+    tab.append(name);
+    tab.push(0);
+    return at;
+}
+
+// Indexes 0..n by key (each in 0..nb), stable: order lists them grouped
+// by key, start[k]..start[k + 1] the group of key k.
+fn bucket(keys: const i64[:], nb: i64, order: i64[>..]&, start: i64[>..]&) {
+    start.resize(nb + 1, 0);
+    for k in keys {
+        start[k + 1] += 1;
+    }
+    for b in 0..nb {
+        start[b + 1] += start[b];
+    }
+    var fill: i64[>..] = [];
+    fill.append(start[..nb]);
+    order.resize(keys.len, 0);
+    for i in 0..keys.len {
+        order[fill[keys[i]]] = i;
+        fill[keys[i]] += 1;
+    }
+}
+
+fn bind_value(b: Bind) -> i64 {
+    return match b {
+        Local => 0,
+        Global => 1,
+        Weak => 2,
+    };
+}
+
+fn kind_value(k: SymKind) -> i64 {
+    return match k {
+        NoType => 0,
+        Object => 1,
+        Func => 2,
+    };
+}
+
+fn put_sym(out: u8[>..]&, name: i64, info: i64, shndx: i64, value: i64, size: i64) {
+    put32(out, name);
+    out.push(info as! u8);
+    out.push(0);   // st_other: STV_DEFAULT
+    put16(out, shndx);
+    put64(out, value);
+    put64(out, size);
+}
+
+fn put_hdr(out: u8[>..]&, h: Hdr) {
+    put32(out, h.name);
+    put32(out, h.sh_type);
+    put64(out, h.flags);
+    put64(out, 0);   // sh_addr
+    put64(out, h.offset);
+    put64(out, h.size);
+    put32(out, h.link);
+    put32(out, h.info);
+    put64(out, h.align);
+    put64(out, h.entsize);
+}
+
+fn put_ehdr(out: u8[>..]&, m: Machine, shnum: i64, shstrndx: i64) {
+    // e_ident: ELFMAG, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE.
+    out.append([0x7f, 'E', 'L', 'F', 2, 1, 1, 0]);
+    put64(out, 0);   // EI_ABIVERSION and padding
+    put16(out, ET_REL);
+    put16(out, match m {
+        X86_64 => EM_X86_64,
+        Aarch64 => EM_AARCH64,
+    });
+    put32(out, 1);   // e_version: EV_CURRENT
+    put64(out, 0);   // e_entry
+    put64(out, 0);   // e_phoff
+    put64(out, 0);   // e_shoff, set once known
+    put32(out, 0);   // e_flags
+    put16(out, EHDR_SIZE);
+    put16(out, 0);   // e_phentsize
+    put16(out, 0);   // e_phnum
+    put16(out, SHDR_SIZE);
+    put16(out, shnum);
+    put16(out, shstrndx);
+}
+
+fn emit(o: const Obj&, out: u8[>..]&) {
+    if !complete(o) {
+        abort("obj: a local symbol is not defined");
+    }
+    let base = out.len;
+    let nsec = o.secs.len;
+    // Chunks and relocations grouped by section.
+    var keys: i64[>..] = [];
+    for c in o.chunks {
+        keys.push(c.sec);
+    }
+    var chunk_order: i64[>..] = [];
+    var chunk_start: i64[>..] = [];
+    bucket(keys, nsec, chunk_order, chunk_start);
+    keys.clear();
+    for r in o.rels {
+        keys.push(r.sec);
+    }
+    var rel_order: i64[>..] = [];
+    var rel_start: i64[>..] = [];
+    bucket(keys, nsec, rel_order, rel_start);
+    // Section header indexes: each section, then its .rela if any.
+    var shndx: i64[>..] = [];
+    var next = 1;
+    for i in 0..nsec {
+        shndx.push(next);
+        next += if rel_start[i + 1] > rel_start[i] {
+            2
+        } else {
+            1
+        };
+    }
+    let note = next;
+    let symtab = note + 1;
+    let strtab = note + 2;
+    let shstrtab = note + 3;
+    let shnum = note + 4;
+    if shnum >= SHN_LORESERVE {
+        abort("obj: too many sections for an ELF header without extended numbering");
+    }
+    // Symbol indexes: the null symbol, locals, then the rest.
+    var index: i64[>..] = [];
+    index.resize(o.syms.len, 0);
+    var k = 1;
+    for i in 0..o.syms.len {
+        if o.syms[i].bind == Bind.Local {
+            index[i] = k;
+            k++;
+        }
+    }
+    let first_global = k;
+    for i in 0..o.syms.len {
+        if o.syms[i].bind != Bind.Local {
+            index[i] = k;
+            k++;
+        }
+    }
+    // .strtab and .symtab.
+    var str: u8[>..] = [0];
+    var sym: u8[>..] = [];
+    put_sym(sym, 0, 0, 0, 0, 0);
+    for pass in 0..2 {
+        for s in o.syms {
+            if (s.bind == Bind.Local) != (pass == 0) {
+                continue;
+            }
+            let name = if s.is_section {
+                0
+            } else {
+                add_str(str, o.names[s.name..s.name + s.name_len])
+            };
+            let ty = if s.is_section {
+                STT_SECTION
+            } else {
+                kind_value(s.kind)
+            };
+            let sec = if s.sec >= 0 {
+                shndx[s.sec]
+            } else {
+                0
+            };
+            put_sym(sym, name, (bind_value(s.bind) << 4) | ty, sec, s.value, s.size);
+        }
+    }
+    // The contents, in header order.
+    put_ehdr(out, o.machine, shnum, shstrtab);
+    var shstr: u8[>..] = [0];
+    var hdrs: Hdr[>..] = [];
+    hdrs.push(Hdr { name: 0, sh_type: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
+    for i in 0..nsec {
+        let s = o.secs[i];
+        let name = o.names[s.name..s.name + s.name_len];
+        pad_to(out, base, s.align);
+        let at = out.len - base;
+        if s.sh_type != SHT_NOBITS {
+            for j in chunk_start[i]..chunk_start[i + 1] {
+                let c = o.chunks[chunk_order[j]];
+                out.append(o.data[c.start..c.start + c.len]);
+            }
+        }
+        hdrs.push(Hdr {
+            name: add_str(shstr, name),
+            sh_type: s.sh_type,
+            flags: s.sh_flags,
+            offset: at,
+            size: s.size,
+            link: 0,
+            info: 0,
+            align: s.align,
+            entsize: s.entsize,
+        });
+        if rel_start[i + 1] > rel_start[i] {
+            pad_to(out, base, 8);
+            let rat = out.len - base;
+            for j in rel_start[i]..rel_start[i + 1] {
+                let r = o.rels[rel_order[j]].r;
+                put64(out, r.at);
+                put64(out, (index[r.sym] << 32) | reloc_type(o.machine, r.kind));
+                put64(out, r.addend);
+            }
+            var rname: u8[>..] = [];
+            rname.append(".rela");
+            rname.append(name);
+            hdrs.push(Hdr {
+                name: add_str(shstr, rname),
+                sh_type: SHT_RELA,
+                flags: SHF_INFO_LINK,
+                offset: rat,
+                size: out.len - base - rat,
+                link: symtab,
+                info: shndx[i],
+                align: 8,
+                entsize: RELA_SIZE,
+            });
+        }
+    }
+    // .note.GNU-stack: empty, not SHF_EXECINSTR, so the stack is not executable.
+    hdrs.push(Hdr { name: add_str(shstr, ".note.GNU-stack"), sh_type: SHT_PROGBITS, flags: 0, offset: out.len - base, size: 0, link: 0, info: 0, align: 1, entsize: 0 });
+    pad_to(out, base, 8);
+    hdrs.push(Hdr { name: add_str(shstr, ".symtab"), sh_type: SHT_SYMTAB, flags: 0, offset: out.len - base, size: sym.len, link: strtab, info: first_global, align: 8, entsize: SYM_SIZE });
+    out.append(sym);
+    hdrs.push(Hdr { name: add_str(shstr, ".strtab"), sh_type: SHT_STRTAB, flags: 0, offset: out.len - base, size: str.len, link: 0, info: 0, align: 1, entsize: 0 });
+    out.append(str);
+    let shstr_name = add_str(shstr, ".shstrtab");
+    hdrs.push(Hdr { name: shstr_name, sh_type: SHT_STRTAB, flags: 0, offset: out.len - base, size: shstr.len, link: 0, info: 0, align: 1, entsize: 0 });
+    out.append(shstr);
+    // The section header table.
+    pad_to(out, base, 8);
+    set64(out, base + 40, out.len - base);   // e_shoff
+    for h in hdrs {
+        put_hdr(out, h);
+    }
+}

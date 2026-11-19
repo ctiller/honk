@@ -52,7 +52,7 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
 `enum RelocKind { Abs64, Pc32, Plt32, GotPcRel, A64Call26, A64Jump26,
 A64AdrPrelPgHi21, A64AddAbsLo12Nc, A64LdSt64AbsLo12Nc }`, and
 `struct Reloc { at: i64, kind: RelocKind, sym: i64, addend: i64 }`
-(`sym` an index into the object's symbol table).
+(`sym` an object's symbol id, be/obj).
 
 ## Testing
 
