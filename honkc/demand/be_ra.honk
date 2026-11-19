@@ -1,0 +1,274 @@
+// Demand: target-independent register allocation for honk's own backend
+// (honkc/be/README.md, be/ra), modelled on Cranelift's regalloc2: its input
+// is a VCode function (Func) in virtual registers, as the x64 and a64
+// instruction selectors produce it, and a register file (Target); its
+// output (Out) gives each operand a location and lists the moves, spill
+// stores and reloads to insert between instructions and on edges.
+//
+// The allocator is a linear scan over live intervals with second-chance
+// binpacking (Traub, Holloway and Smith, PLDI 1998): blocks are walked in
+// layout order keeping each live vreg in a register or in its spill slot;
+// an interval is split wherever its value leaves a register (it gets a
+// second chance at a register at its next use, by a reload), evicting the
+// value used furthest ahead; a spilled vreg is stored once, after its
+// definition. Block edges are reconciled by parallel moves.
+// check verifies an allocation symbolically, as regalloc2's checker does:
+// it is the allocator's oracle in tests and may run in debug builds.
+//
+// ## The input contract (what instruction selection produces)
+//
+// * Vregs are numbered from 0 by new_vreg, each of a class. The function
+//   is in SSA form: each vreg is defined exactly once, by one Def or
+//   EarlyDef operand or as one block's parameter, and the definition
+//   dominates every use (a use the definition does not reach is rejected
+//   by verify where liveness sees it, and by check otherwise).
+// * Blocks are laid out in creation order (the order code is emitted in);
+//   instructions go to the block made last. Block 0 is the entry: it has
+//   no parameters and no predecessors. Every block is non-empty and ends
+//   in its only Branch or Ret instruction.
+// * A Branch's successors are its block's edges, added with add_edge in
+//   any order (the emitter maps edges to its branch's targets). An edge
+//   passes one argument per parameter of its target, of the parameter's
+//   class: on the edge, the parameters take the arguments' values at once
+//   (regalloc2's blockparams). A Branch has no defs and no clobbers; its
+//   uses (a condition, a table index) are read before any edge's moves. A
+//   Ret has no edges.
+// * Function arguments are defined by an instruction (an "args"
+//   pseudo-instruction at the top of the entry block) with Fixed defs in
+//   the argument registers; results are Fixed uses of a Ret. A call uses
+//   its arguments Fixed, defines its results Fixed and clobbers the
+//   caller-saved registers.
+// * A Move instruction is a copy: one Reg use and one Reg def of the same
+//   class. The allocator places the def in the use's register when it
+//   can, and the emitter then skips it.
+//
+// ## Program points and operand semantics (regalloc2's)
+//
+// Instruction i has an early point, where Uses are read and EarlyDefs are
+// written, and a late point, where Defs are written. Clobbers are
+// destroyed at the late point, before Defs land: a Def may be fixed to a
+// clobbered register (a call's result), a vreg live across the
+// instruction is never in one. Hence a Def may share a register with a
+// Use that dies at the instruction, an EarlyDef never shares one with a
+// Use, and a value live across the instruction shares with neither.
+//
+// ## Misuse
+//
+// Ill-formed input is an internal error: allocate aborts naming it (verify
+// reports it without aborting). So is a function whose constraints at
+// one instruction need more registers of a class than the Target has.
+namespace ra;
+
+// A register class: integer (general-purpose) or floating-point/vector.
+enum Class {
+    Int,
+    Float,
+}
+
+// When an operand is accessed (regalloc2's OperandKind with its position).
+enum Kind {
+    Use,   // read at the early point
+    Def,   // written at the late point
+    EarlyDef,   // written at the early point: never in a Use's register
+}
+
+// Where an operand must be.
+enum Cons {
+    Reg,   // any register of its vreg's class
+    Any,   // Use: a register of the class or the vreg's spill slot; a Def treats it as Reg
+    Stack,   // the vreg's spill slot
+    Fixed,   // the physical register `preg`
+    Reuse,   // Def only: where use operand `input` (a Reg Use of the same instruction and class) is
+}
+
+// One operand of an instruction.
+struct Operand {
+    vreg: i64,
+    kind: Kind,
+    cons: Cons,
+    preg: i64,   // Fixed: the register; else -1
+    input: i64,   // Reuse: the index of the reused operand among its instruction's operands; else -1
+}
+
+// What an instruction is to the allocator.
+enum InsnKind {
+    Normal,
+    Move,   // a register copy (see the contract)
+    Branch,   // ends its block; the block's edges are its successors
+    Ret,   // ends its block and the function
+}
+
+// An instruction: its operands are ops[op_start..op_start + op_count], its
+// clobbered registers clobbers[clob_start..clob_start + clob_count].
+struct Insn {
+    kind: InsnKind,
+    blk: i64,   // its block
+    op_start: i64,
+    op_count: i64,
+    clob_start: i64,
+    clob_count: i64,
+}
+
+// A block: instructions [first, end), parameters
+// params[param_start..param_start + param_count].
+struct Block {
+    first: i64,
+    end: i64,
+    param_start: i64,
+    param_count: i64,
+}
+
+// A control-flow edge and the arguments it passes, args[arg_start..
+// arg_start + arg_count], one per parameter of `to`.
+struct Edge {
+    from: i64,
+    to: i64,
+    arg_start: i64,
+    arg_count: i64,
+}
+
+// A VCode function, built with the functions below. Ids are i64 indices
+// into these arrays.
+root struct Func {
+    classes: Class[>..] = [],   // by vreg
+    blocks: Block[>..] = [],
+    insns: Insn[>..] = [],
+    ops: Operand[>..] = [],
+    clobbers: i64[>..] = [],
+    params: i64[>..] = [],
+    edges: Edge[>..] = [],
+    args: i64[>..] = [],
+}
+
+// A new vreg of class c: its number.
+fn new_vreg(f: Func&, c: Class) -> i64;
+
+// A new empty block after the others: its id. Instructions added from now
+// on go to it.
+fn new_block(f: Func&) -> i64;
+
+// Appends parameter v to block b (its parameters are added before any
+// other block's).
+fn add_param(f: Func&, b: i64, v: i64);
+
+// A new instruction of kind k at the end of the newest block: its index.
+// Its operands and clobbers are added next, before the next instruction.
+fn add_insn(f: Func&, k: InsnKind) -> i64;
+
+// Operands of the newest instruction, in operand order.
+fn use_reg(f: Func&, v: i64);
+fn use_any(f: Func&, v: i64);
+fn use_stack(f: Func&, v: i64);
+fn use_fixed(f: Func&, v: i64, preg: i64);
+fn def_reg(f: Func&, v: i64);
+fn def_stack(f: Func&, v: i64);
+fn def_fixed(f: Func&, v: i64, preg: i64);
+// A def in the register of operand `input` of this instruction.
+fn def_reuse(f: Func&, v: i64, input: i64);
+fn early_def_reg(f: Func&, v: i64);
+fn early_def_fixed(f: Func&, v: i64, preg: i64);
+// The newest instruction destroys preg (at its late point).
+fn clobber(f: Func&, preg: i64);
+
+// A new edge from block `from` (ending in a Branch) to block `to`: its id.
+// Its arguments are added next, with add_arg, before another edge.
+fn add_edge(f: Func&, from: i64, to: i64) -> i64;
+fn add_arg(f: Func&, e: i64, v: i64);
+
+// --- the register file -------------------------------------------------------
+
+// A physical register: its class, whether a callee must preserve it, and
+// whether the allocator may place vregs in it.
+struct PReg {
+    class: Class,
+    callee_saved: bool,
+    allocatable: bool,
+}
+
+// The target's registers, numbered by the target (x64: 0..15 the GPRs by
+// hardware number, 16..31 xmm0..xmm15), with the allocatable ones in
+// preference order and one scratch register per class: never allocated,
+// it is free between instructions for the allocator's moves (cycles in a
+// parallel move, memory-to-memory moves). Fixed operands may name any
+// register but a scratch.
+root struct Target {
+    pregs: PReg[>..] = [],
+    order: i64[>..] = [],   // allocatable registers, preferred first
+    scratch_int: i64 = -1,
+    scratch_float: i64 = -1,
+}
+
+// A new register of class c: its number (they count from 0).
+fn add_preg(t: Target&, c: Class, callee_saved: bool) -> i64;
+// Makes p allocatable, after those made so far in preference.
+fn allocatable(t: Target&, p: i64);
+// Makes p (a non-allocatable register of class c) the class's scratch.
+fn set_scratch(t: Target&, c: Class, p: i64);
+
+// --- the result --------------------------------------------------------------
+
+// A location is a physical register p (0 <= p < slot_loc(0)) or spill slot
+// s (slot_loc(s)). Slots are 8 bytes each, numbered from 0; the emitter
+// lays them out in the frame.
+fn slot_loc(s: i64) -> i64;
+fn is_slot(loc: i64) -> bool;
+// The slot of a slot location.
+fn slot_of(loc: i64) -> i64;
+
+// A copy inserted by the allocator: `to` takes what `from` holds. Never
+// both slots. `vreg` is the value `to` holds afterwards and `src` the one
+// `from` holds before: the same vreg, except on an edge where `to` takes
+// a block parameter (vreg) from its argument (src). from == to only
+// renames an argument to its parameter in place: no code.
+struct Edit {
+    point: i64,   // 2i: before instruction i; 2i + 1: after it; -1 on an edge
+    edge: i64,   // the edge it sits on, else -1
+    from: i64,
+    to: i64,
+    cls: Class,
+    vreg: i64,
+    src: i64,
+}
+
+// An allocation of a Func.
+//
+// Edits on instructions are emitted in the order given (by point), around
+// their instructions. Edits on an edge (edge_edits, grouped by edge in
+// increasing edge order) belong in a block of their own between the
+// edge's ends: the emitter points the branch's target for that edge at
+// it, and it ends with a jump to the edge's target. They arise only on
+// critical edges (a source with several successors to a target with
+// several predecessors) and on edges from a branch with operands whose
+// target has several predecessors; else an edge's moves sit before the
+// branch of a source with one successor or at the top of a target with
+// one predecessor.
+root struct Out {
+    allocs: i64[>..] = [],   // per f.ops entry: its location
+    param_locs: i64[>..] = [],   // per f.params entry: its location at its block's entry
+    edits: Edit[>..] = [],
+    edge_edits: Edit[>..] = [],
+    slots: i64 = 0,   // spill slots used
+    callee_saved: i64[>..] = [],   // the callee-saved registers written, increasing
+    // Counts for tests and tuning: moves between registers, spill stores,
+    // reloads (edits of each sort, renames excluded).
+    moves: i64 = 0,
+    stores: i64 = 0,
+    loads: i64 = 0,
+}
+
+// The empty string when f is well formed for t (the contract above), else
+// what is wrong with it.
+fn verify(f: const Func&, t: const Target&, err: u8[>..]&);
+
+// Allocates f's vregs to t's registers and slots into o (empty before).
+// Aborts on misuse (verify's complaint).
+fn allocate(f: const Func&, t: const Target&, o: Out&);
+
+// Checks that o is a correct allocation of f for t: every operand's
+// location meets its constraint and, at its point, holds its vreg's value
+// on every path (symbolic execution of instructions, clobbers and edits
+// over the CFG, to a fixpoint); edits move what they claim; defs of one
+// instruction do not collide; scratch registers hold no operand; and the
+// callee-saved list covers every callee-saved register written. Appends
+// each problem found (a line each) to err; empty when correct.
+fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&);
