@@ -1,0 +1,315 @@
+// A64 loads, stores, PC-relative addressing, branches and exception
+// instructions (demand/be_a64.honk). Fixed bits from the Arm Architecture
+// Reference Manual's A64 encoding index ("Loads and Stores", "Branches,
+// Exception Generating and System instructions", "PC-rel. addressing").
+namespace a64;
+import demand.be_a64;
+
+// --- access kinds ---------------------------------------------------------
+
+fn acc_size(a: Acc) -> i64 {
+    match a {
+        B => 1,
+        H => 2,
+        W => 4,
+        X => 8,
+        Sb => 1,
+        Sh => 2,
+        Sw => 4,
+        SbW => 1,
+        ShW => 2,
+        S => 4,
+        D => 8,
+        Q => 16,
+    }
+}
+
+fn acc_storable(a: Acc) -> bool {
+    match a {
+        Sb => false,
+        Sh => false,
+        Sw => false,
+        SbW => false,
+        ShW => false,
+        _ => true,
+    }
+}
+
+// log2 of the access size: the scale of a scaled offset.
+fn acc_log2(a: Acc) -> i64 {
+    match acc_size(a) {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => 4,
+    }
+}
+
+// The size:2 (bits 30-31), V (26) and opc:2 (22-23) fields of a single
+// register load or store. Integer: size = log2(bytes), opc 00 store, 01
+// load, 10 load signed into X, 11 load signed into W. FP: V = 1, size
+// 10 (S) or 11 (D) with opc 00/01; Q is size 00 with opc 10/11.
+fn ldst_bits(a: Acc, load: bool) -> u32 {
+    if !load && !acc_storable(a) {
+        abort("a64: a signed load kind is no store");
+    }
+    let ld: u32 = if load {
+        1
+    } else {
+        0
+    };
+    let size_v_opc: u32 = match a {
+        B => (0 << 30) | (ld << 22),
+        H => (1 << 30) | (ld << 22),
+        W => (2 << 30) | (ld << 22),
+        X => (3 << 30) | (ld << 22),
+        Sb => (0 << 30) | (2 << 22),
+        Sh => (1 << 30) | (2 << 22),
+        Sw => (2 << 30) | (2 << 22),
+        SbW => (0 << 30) | (3 << 22),
+        ShW => (1 << 30) | (3 << 22),
+        S => (2 << 30) | (1 << 26) | (ld << 22),
+        D => (3 << 30) | (1 << 26) | (ld << 22),
+        Q => (0 << 30) | (1 << 26) | ((2 | ld) << 22),
+    };
+    return size_v_opc;
+}
+
+// --- unsigned offset: size 111 V 01 opc imm12 Rn Rt (0x39000000) ------------
+
+fn ldst_uoff(a: Acc, load: bool, rt: i64, rn: i64, off: i64) -> u32 {
+    let size = acc_size(a);
+    if off % size != 0 {
+        abort("a64: unaligned scaled offset");
+    }
+    return 0x3900_0000 | ldst_bits(a, load) | (fld(off / size, 12, "scaled offset") << 10) | (rg(rn) << 5) | rg(rt);
+}
+
+fn ldr_uoff(a: Acc, rt: i64, rn: i64, off: i64) -> u32 {
+    return ldst_uoff(a, true, rt, rn, off);
+}
+fn str_uoff(a: Acc, rt: i64, rn: i64, off: i64) -> u32 {
+    return ldst_uoff(a, false, rt, rn, off);
+}
+
+// --- imm9 forms: size 111 V 00 opc 0 imm9 xx Rn Rt (0x38000000) -------------
+// xx: 00 unscaled (LDUR/STUR), 01 post-index, 11 pre-index.
+
+fn ldst_imm9(a: Acc, load: bool, rt: i64, rn: i64, off: i64, xx: u32) -> u32 {
+    return 0x3800_0000 | ldst_bits(a, load) | (sfld(off, 9, "imm9") << 12) | (xx << 10) | (rg(rn) << 5) | rg(rt);
+}
+
+fn idx_xx(idx: Idx) -> u32 {
+    match idx {
+        Off => {
+            abort("a64: an indexed load or store needs Pre or Post");
+            0
+        },
+        Pre => 3,
+        Post => 1,
+    }
+}
+
+fn ldur(a: Acc, rt: i64, rn: i64, off: i64) -> u32 {
+    return ldst_imm9(a, true, rt, rn, off, 0);
+}
+fn stur(a: Acc, rt: i64, rn: i64, off: i64) -> u32 {
+    return ldst_imm9(a, false, rt, rn, off, 0);
+}
+fn ldr_idx(a: Acc, rt: i64, rn: i64, off: i64, idx: Idx) -> u32 {
+    return ldst_imm9(a, true, rt, rn, off, idx_xx(idx));
+}
+fn str_idx(a: Acc, rt: i64, rn: i64, off: i64, idx: Idx) -> u32 {
+    return ldst_imm9(a, false, rt, rn, off, idx_xx(idx));
+}
+
+// --- register offset: size 111 V 00 opc 1 Rm option:3 S 10 Rn Rt -------------
+// 0x38200800; option UXTW 010, LSL 011, SXTW 110, SXTX 111.
+
+fn ldst_reg(a: Acc, load: bool, rt: i64, rn: i64, rm: i64, ext: Extend, scaled: bool) -> u32 {
+    let ok = ext == Extend.Uxtw || ext == Extend.Uxtx || ext == Extend.Sxtw || ext == Extend.Sxtx;
+    if !ok {
+        abort("a64: register offset extend must be UXTW, LSL, SXTW or SXTX");
+    }
+    let s: u32 = if scaled {
+        0x1000
+    } else {
+        0
+    };
+    return 0x3820_0800 | ldst_bits(a, load) | (rg(rm) << 16) | (extend_code(ext) << 13) | s | (rg(rn) << 5) | rg(rt);
+}
+
+fn ldr_reg(a: Acc, rt: i64, rn: i64, rm: i64, ext: Extend, scaled: bool) -> u32 {
+    return ldst_reg(a, true, rt, rn, rm, ext, scaled);
+}
+fn str_reg(a: Acc, rt: i64, rn: i64, rm: i64, ext: Extend, scaled: bool) -> u32 {
+    return ldst_reg(a, false, rt, rn, rm, ext, scaled);
+}
+
+// --- literal: opc:2 011 V 00 imm19 Rt (0x18000000) --------------------------
+// W opc 00, X 01, LDRSW 10 (V 0); S 00, D 01, Q 10 (V 1).
+
+fn ldr_lit(a: Acc, rt: i64, off: i64) -> u32 {
+    let opc_v: u32 = match a {
+        W => 0,
+        X => 0x4000_0000,
+        Sw => 0x8000_0000,
+        S => 0x0400_0000,
+        D => 0x4400_0000,
+        Q => 0x8400_0000,
+        _ => {
+            abort("a64: no literal load of this kind");
+            0
+        },
+    };
+    return fix_set(0x1800_0000 | opc_v | rg(rt), FixKind.Imm19, off);
+}
+
+// --- pairs: opc:2 101 V 0 idx:3 L imm7 Rt2 Rn Rt (0x28000000) ----------------
+// idx: post 001, signed offset 010, pre 011. opc: W/S 00, LDPSW/D 01,
+// X/Q 10. imm7 is off scaled by the size.
+
+fn ldst_pair(a: Acc, load: bool, rt: i64, rt2: i64, rn: i64, off: i64, idx: Idx) -> u32 {
+    let opc_v: u32 = match a {
+        W => 0,
+        Sw => 0x4000_0000,
+        X => 0x8000_0000,
+        S => 0x0400_0000,
+        D => 0x4400_0000,
+        Q => 0x8400_0000,
+        _ => {
+            abort("a64: no pair load or store of this kind");
+            0
+        },
+    };
+    if a == Acc.Sw && !load {
+        abort("a64: no STPSW");
+    }
+    let size = acc_size(a);
+    if off % size != 0 {
+        abort("a64: unaligned pair offset");
+    }
+    let i: u32 = match idx {
+        Post => 1,
+        Off => 2,
+        Pre => 3,
+    };
+    let l: u32 = if load {
+        0x0040_0000
+    } else {
+        0
+    };
+    return 0x2800_0000 | opc_v | (i << 23) | l | (sfld(off / size, 7, "pair offset") << 15) | (rg(rt2) << 10) | (rg(rn) << 5) | rg(rt);
+}
+
+fn ldp(a: Acc, rt: i64, rt2: i64, rn: i64, off: i64, idx: Idx) -> u32 {
+    return ldst_pair(a, true, rt, rt2, rn, off, idx);
+}
+fn stp(a: Acc, rt: i64, rt2: i64, rn: i64, off: i64, idx: Idx) -> u32 {
+    return ldst_pair(a, false, rt, rt2, rn, off, idx);
+}
+
+// --- PC-relative fields -----------------------------------------------------
+
+fn fix_fits(k: FixKind, delta: i64) -> bool {
+    match k {
+        Imm26 => delta % 4 == 0 && delta >= -(1 << 27) && delta < (1 << 27),
+        Imm19 => delta % 4 == 0 && delta >= -(1 << 20) && delta < (1 << 20),
+        Imm14 => delta % 4 == 0 && delta >= -(1 << 15) && delta < (1 << 15),
+        Adr21 => delta >= -(1 << 20) && delta < (1 << 20),
+    }
+}
+
+fn fix_apply(word: u32, k: FixKind, delta: i64) -> u32 {
+    let d = delta as! u64;
+    let w4 = (delta >> 2) as! u64;
+    match k {
+        // imm26 at 0..25.
+        Imm26 => (word & ~0x03ff_ffff) | ((w4 & 0x03ff_ffff) as! u32),
+        // imm19 at 5..23.
+        Imm19 => (word & ~0x00ff_ffe0) | (((w4 & 0x7_ffff) as! u32) << 5),
+        // imm14 at 5..18.
+        Imm14 => (word & ~0x0007_ffe0) | (((w4 & 0x3fff) as! u32) << 5),
+        // immlo (2 bits) at 29..30, immhi (19 bits) at 5..23.
+        Adr21 => (word & ~0x60ff_ffe0) | (((d & 3) as! u32) << 29) | ((((d >> 2) & 0x7_ffff) as! u32) << 5),
+    }
+}
+
+// word with field k set to delta; aborts when delta does not fit.
+fn fix_set(word: u32, k: FixKind, delta: i64) -> u32 {
+    if !fix_fits(k, delta) {
+        abort("a64: PC-relative offset out of range");
+    }
+    return fix_apply(word, k, delta);
+}
+
+// --- PC-relative addressing: op immlo:2 10000 immhi:19 Rd --------------------
+// ADR 0x10000000, ADRP 0x90000000.
+
+fn adr(rd: i64, off: i64) -> u32 {
+    return fix_set(0x1000_0000 | rg(rd), FixKind.Adr21, off);
+}
+fn adrp(rd: i64, pages: i64) -> u32 {
+    return fix_set(0x9000_0000 | rg(rd), FixKind.Adr21, pages);
+}
+
+// --- branches -----------------------------------------------------------
+// B 000101 imm26 (0x14000000), BL 100101 imm26 (0x94000000);
+// B.cond 0101010 0 imm19 0 cond (0x54000000);
+// CBZ sf 011010 0 imm19 Rt (0x34000000), CBNZ op = 1 (0x35000000);
+// TBZ b5 011011 0 b40:5 imm14 Rt (0x36000000), TBNZ (0x37000000).
+
+fn b(off: i64) -> u32 {
+    return fix_set(0x1400_0000, FixKind.Imm26, off);
+}
+fn bl(off: i64) -> u32 {
+    return fix_set(0x9400_0000, FixKind.Imm26, off);
+}
+fn b_cond(c: Cond, off: i64) -> u32 {
+    return fix_set(0x5400_0000 | cond_code(c), FixKind.Imm19, off);
+}
+fn cbz(w: Width, rt: i64, off: i64) -> u32 {
+    return fix_set(0x3400_0000 | sf(w) | rg(rt), FixKind.Imm19, off);
+}
+fn cbnz(w: Width, rt: i64, off: i64) -> u32 {
+    return fix_set(0x3500_0000 | sf(w) | rg(rt), FixKind.Imm19, off);
+}
+
+fn tb(base: u32, rt: i64, bit: i64, off: i64) -> u32 {
+    let n = fld(bit, 6, "test bit");
+    return fix_set(base | ((n >> 5) << 31) | ((n & 31) << 19) | rg(rt), FixKind.Imm14, off);
+}
+fn tbz(rt: i64, bit: i64, off: i64) -> u32 {
+    return tb(0x3600_0000, rt, bit, off);
+}
+fn tbnz(rt: i64, bit: i64, off: i64) -> u32 {
+    return tb(0x3700_0000, rt, bit, off);
+}
+
+// Unconditional branch (register): 1101011 opc:4 11111 000000 Rn 00000.
+// BR 0xd61f0000, BLR 0xd63f0000, RET 0xd65f0000.
+fn br(rn: i64) -> u32 {
+    return 0xd61f_0000 | (rg(rn) << 5);
+}
+fn blr(rn: i64) -> u32 {
+    return 0xd63f_0000 | (rg(rn) << 5);
+}
+fn ret_x(rn: i64) -> u32 {
+    return 0xd65f_0000 | (rg(rn) << 5);
+}
+fn ret() -> u32 {
+    return ret_x(30);
+}
+
+// BRK: 11010100 001 imm16 000 00 (0xd4200000). UDF: 0000000000000000
+// imm16. NOP: the hint 0xd503201f.
+fn brk(imm16: i64) -> u32 {
+    return 0xd420_0000 | (fld(imm16, 16, "imm16") << 5);
+}
+fn udf(imm16: i64) -> u32 {
+    return fld(imm16, 16, "imm16");
+}
+fn nop() -> u32 {
+    return 0xd503_201f;
+}
