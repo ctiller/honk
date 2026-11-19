@@ -575,7 +575,7 @@ impl<'a> TypeCheck<'a> {
                 }
             }
         }
-        self.blockpos.pop();
+        self.finish_block(cloned_body);
         if self.is_untyped_empty_array(v.ty) {
             let tail_err = body_tail.unwrap_or(cloned_body);
             self.error(tail_err, "cannot infer the element type of []: a block's value is checked without its call's destination type (§7.6); end the block with an annotated local instead, as in `let e: T[] = []; e`");

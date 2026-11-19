@@ -564,7 +564,7 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
             }
-            self.blockpos.pop();
+            self.finish_block(body_node);
         }));
 
         if let Err(payload) = res {

@@ -83,10 +83,16 @@ impl<'a> TypeCheck<'a> {
                 }
             }
         }
-        self.check_uncalled_nested(b);
         if let Some(bp) = self.blockpos.last_mut() {
             bp.idx = stmts.len();
         }
+    }
+
+    /// Check unused declarations after the tail has had its chance to
+    /// call them, while their lexical scope is still available.
+    pub fn finish_block(&mut self, b: NodeId) {
+        self.check_uncalled_nested(b);
+        self.blockpos.pop();
     }
 
     pub fn escaping_continue(&self, n: NodeId) -> bool {

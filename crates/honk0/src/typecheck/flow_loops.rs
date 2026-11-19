@@ -21,7 +21,7 @@ impl<'a> TypeCheck<'a> {
         if let Some(t) = tail {
             self.check_stmt_expr(t);
         }
-        self.blockpos.pop();
+        self.finish_block(body);
     }
 
     pub fn check_loop_passes<F: FnMut(&mut Self)>(

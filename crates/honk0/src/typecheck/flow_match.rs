@@ -652,7 +652,7 @@ impl<'a> TypeCheck<'a> {
         if !self.reachable {
             v.ty = None;
         }
-        self.blockpos.pop();
+        self.finish_block(body);
         let sc = self.scopes.last().cloned().unwrap();
         self.pop_scope();
         self.ast.nodes[body].expr_type = Some(v.ty.unwrap_or(self.ast.void_type));

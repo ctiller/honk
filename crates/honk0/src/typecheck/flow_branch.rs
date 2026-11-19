@@ -686,7 +686,7 @@ impl<'a> TypeCheck<'a> {
             v.ty = None;
         }
         self.check_pool_destination(v.ty, self.cur_depth() - 1, b);
-        self.blockpos.pop();
+        self.finish_block(b);
         self.pop_scope();
         if let Some(t_node) = final_tail {
             self.check_branch_root(&v, self.cur_depth(), t_node, "block");
