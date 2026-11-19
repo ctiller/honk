@@ -96,7 +96,7 @@ impl<'a> TypeCheck<'a> {
         let pos = indices.partition_point(|&idx| idx < from);
         let store_count = self.storeevents.len();
         for &i in &indices[pos..] {
-            if i >= store_count || self.stored_later(i) {
+            if i >= store_count || self.stored_later(i) || self.store_hidden(i) {
                 continue;
             }
             let e = self.storeevents[i].clone();
@@ -185,7 +185,7 @@ impl<'a> TypeCheck<'a> {
         }
 
         for &i in &indices[pos..] {
-            if i >= store_count || self.stored_later(i) {
+            if i >= store_count || self.stored_later(i) || self.store_hidden(i) {
                 continue;
             }
             let e = self.storeevents[i].clone();
@@ -612,6 +612,25 @@ impl TypeCheck<'_> {
             self.ast.vardefs[p].ty.is_some_and(|t| {
                 self.ast.types[t].excl && matches!(self.ast.types[t].kind, TypeKind::Ref { .. })
             }) && self.ref_root_of(p) == Some(r)
+        })
+    }
+}
+
+impl TypeCheck<'_> {
+    /// Whether store event `i` was made in a branch from which no path
+    /// reaches the code being checked: an if's then branch while its else
+    /// is checked, an earlier match arm while a later one is (§5.1).
+    pub fn store_hidden(&self, i: usize) -> bool {
+        let Some(e) = self.storeevents.get(i) else {
+            return false;
+        };
+        self.branch_hidden.iter().any(|&(lo, hi, n)| {
+            let (a, b) = (self.ast.nodes[n].line, self.ast.nodes[n].end);
+            lo <= i
+                && i < hi
+                && e.at.file_idx == a.file_idx
+                && (a.line, a.col) <= (e.at.line, e.at.col)
+                && (e.at.line, e.at.col) <= (b.line, b.col)
         })
     }
 }

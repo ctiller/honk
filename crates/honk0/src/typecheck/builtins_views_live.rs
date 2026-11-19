@@ -647,7 +647,7 @@ impl<'a> TypeCheck<'a> {
         let pos = indices.partition_point(|&idx| idx < start);
         let n_events = self.storeevents.len();
         for &i in &indices[pos..] {
-            if i >= n_events || self.stored_later(i) {
+            if i >= n_events || self.stored_later(i) || self.store_hidden(i) {
                 continue;
             }
             let e = self.storeevents[i].clone();

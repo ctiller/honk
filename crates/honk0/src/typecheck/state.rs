@@ -636,6 +636,10 @@ pub struct TypeCheck<'a> {
     /// The holder path the assignment being checked stores into: its base
     /// and kill path (§5.1 emptied holders).
     pub store_path: Option<(VarDefId, String)>,
+    /// The store events of the branches no path reaches the one being
+    /// checked from: [lo, hi) made in branch node n (§5.1 "along all
+    /// paths").
+    pub branch_hidden: Vec<(usize, usize, NodeId)>,
     pub cyclerounds: Vec<CycleRound>,
     pub retvalnode: Option<NodeId>,
     pub namedresultuses: Vec<NamedResultUse>,
