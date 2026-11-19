@@ -5,10 +5,10 @@
 Proof and demand code uses Honk syntax and types, and is ghost (erased before
 code emission):
 
-* **`spec fn`**: pure mathematical functions for specifications; may be
-  bodiless (`spec fn valid(d: const Doc&) -> bool;`) in a demand and defined
-  elsewhere in the namespace. `reveal f;` and `hide f;` control whether `f`'s
-  body is unfolded by automation.
+* **`spec fn`**: pure mathematical functions for specs; may be bodiless
+  (`spec fn valid(d: const Doc&) -> bool;`) in a demand and defined elsewhere
+  in the namespace. `reveal f;` and `hide f;` control whether automation unfolds
+  `f`'s body.
 * **`proof` declarations**: static theorems and demands
   (`proof [name]<T>(params) [requires P;] body [decreases D;] [by { ... }];`),
   checked for termination and exported into ambient facts:
@@ -26,36 +26,34 @@ code emission):
     `invariant P` on loops (language §6.4), and `decreases D` on loops and
     recursion (language §6.4, §7.8).
   * A `Check` operation (`index`, `range`, `capacity`, `overflow`, `divide`,
-    `convert`, language §9.3), a call's `requires` (at the call), a function's
-    `ensures` (at each return), an `assert`, a loop `invariant`, a `decreases`
-    (language §6.4, §7.8), a refinement binding/assignment/cast, and a
-    `tracked` discharge are obligations taking evidence from `unimplemented <
-    unverified < sorry < checked < checked_fuzz < fuzz < proven` (§4.4). An
-    obligation with no written `by` that built-in automation (§4.2, language
-    §10.5) proves is discharged at `proven`, emitting no runtime check;
-    otherwise it needs a `by` (`by { ... }` for `proven`, `by { fuzz(); }` for
-    `fuzz`, `by { runtime_check(); fuzz(); }` for `checked_fuzz`,
-    `by { runtime_check(); }` for `checked`, or `by { sorry("..."); }` for
-    `sorry`), except under `--admit` (`honk0`, stages §6.1, §6.2). None is
-    checked at run time without `runtime_check()`. An assumed obligation
-    (`sorry`, `fuzz`, or `--admit`) without a runtime check is a proof hole:
-    compiled code owes nothing past it where false (targets §5.3).
-  * A `requires` takes its evidence at each call (`f(x) by { ... }`), a
-    function's `ensures` in its trailing `by` block, and a member's `ensures`
-    at each `resume` (effects §3.1): a `by` on `requires` or `ensures` is a
-    compile error (language §14.1). In a `proof` declaration, a call with no
-    `by` of its own takes the declaration's evidence.
+    `convert`, language §9.3), a call's `requires`, a function's `ensures` (at
+    each return), an `assert`, a loop `invariant`, a `decreases` (language §6.4,
+    §7.8), a refinement binding/assignment/cast, and a `tracked` discharge are
+    obligations taking evidence from `unimplemented < unverified < sorry <
+    checked < checked_fuzz < fuzz < proven` (§4.4). One with no written `by`
+    that automation (§4.2, language §10.5) proves is `proven` (no runtime
+    check); else it needs `by { ... }` (`proven`), `by { fuzz(); }` (`fuzz`),
+    `by { runtime_check(); fuzz(); }` (`checked_fuzz`), `by { runtime_check(); }`
+    (`checked`), or `by { sorry("..."); }` (`sorry`), except under `--admit`
+    (stages §6.1, §6.2). None runs a check without `runtime_check()`. An assumed
+    obligation (`sorry`, `fuzz`, or `--admit`) without a runtime check is a
+    proof hole: compiled code owes nothing past it where false (targets §5.3).
+  * `requires` takes evidence at each call (`f(x) by { ... }`), a function's
+    `ensures` in its trailing `by` block, and a member's `ensures` at each
+    `resume` (effects §3.1); a `by` on `requires` or `ensures` is a compile
+    error (language §14.1). In a `proof` declaration, a call with no `by` of its
+    own takes the declaration's evidence.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct` declarations may declare ghost `spec` fields (`spec model: T`),
     type `invariant P;` clauses, and trailing `..` (`struct Name { ..., .. }`,
     or `struct Name;` for `{ .. }`) completed by the concrete `struct` in the
-    same namespace; `enum`s may also carry `invariant P;` clauses.
+    namespace; `enum`s may also carry `invariant P;` clauses.
   * Type `invariant`s hold at every construction and field mutation.
     Multi-assignment (`x.a, x.b = ...;`) and block proofs (`{ ... } by { ... }`)
     defer the check and allow ghost updates until the end of the assignment or
     `by` block.
 * **Quantifiers**: `forall x: T, y: U, P` and `exists x: T, P` are boolean spec
-  expressions (in `spec fn`s, contracts, and proofs), whose body `P` extends as
+  expressions (in `spec fn`s, contracts, and proofs) whose body `P` extends as
   far as it can. A `by` block proves `exists` with `use e;`, leaving `P` with
   `e` for the bound name; outside `by` blocks `use` is an identifier (language
   §14.1).
@@ -70,17 +68,20 @@ code emission):
     obligation by property testing; `sorry("prose reason")` assumes one, with a
     warning (tools §7.2).
   * `runtime_check()` in `by { ... }` discharges a decidable obligation at
-    `checked` (or `checked_fuzz` when paired with `fuzz(...)`, in either order)
-    by evaluating it at run time where it arises, a false one performing its
+    `checked` (or `checked_fuzz` with `fuzz(...)`, in either order) by
+    evaluating it at run time where it arises, a false one performing its
     `Check` (`Check::contract` for contracts/asserts/refinements, language
     §9.3). One on a `proof` declaration, a quantified obligation (`forall` or
-    `exists`, bounded or not), or a `calc` step is a compile error.
+    `exists`, bounded or not), or a `calc` step is a compile error. Calling the
+    built-in `runtime_check`, `fuzz`, or `sorry` outside a `by` block is a
+    compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
     lifetime, and discharges `e`'s obligations with `{ ... }`.
-  * `fn name(params) -> Ret by { ... }` (or a trailing `by { ... }` after a
-    body) attaches a proof block (with parameters, `old(...)`, and `result` in
-    scope) as the evidence of each `ensures` and unproved body obligation:
+  * `fn name(params) -> Ret by { ... }` (or trailing `by { ... }`) attaches a
+    proof block (`old(...)`, `result`, parameters in scope) to the matching `fn`
+    body or bodiless `fn` demand in the namespace (inheriting onto the body when
+    paired) as evidence of each `ensures` and unproved body obligation:
     `{ ... } by { runtime_check(); }` checks them at run time. `return by { ... }`
     attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
@@ -90,21 +91,20 @@ code emission):
 * **Linear `tracked` types**:
   `tracked struct` and `tracked enum` declare move-only values (exec or ghost).
   One may end its scope unmoved only where its type's (or active variant's)
-  `discharge requires P(it);` holds (proved, or assumed under `--admit`); one
-  with no such clause must be moved. Storage ownership and tracked values obey
-  the same resource-flow rules (language §9.8) across parameters, results,
-  aggregates, and control-flow paths; admission never permits duplication or
-  use after move.
+  `discharge requires P(it);` holds (proved, or assumed under `--admit`); else
+  it must be moved. Storage ownership and tracked values obey the same
+  resource-flow rules (language §9.8) across parameters, results, aggregates,
+  and control flow; admission never permits duplication or use after move.
 * **Whole-function and evidence properties (`verified(p, q)`)**:
   predicates `property spec fn name(f: Fn) -> bool` over a function's checked
   form `Fn` (targets §5.1), plus built-in properties:
-  * `proven`: requires every obligation to have tier `proven` (forbidding
-    `fuzz`, `checked_fuzz`, `runtime_check()`, and `sorry`), written on a
-    declaration or at file top (`verified(proven);`).
+  * `proven`: every obligation has tier `proven` (forbidding `fuzz`,
+    `checked_fuzz`, `runtime_check()`, and `sorry`), written on a declaration or
+    at file top (`verified(proven);`).
   * `abortfree`: no run in `honki` ends in an unhandled `Check` or `Abort`
     (targets §5.2): every obligation in the function and its callees (block
     literals judged on their own body; builtins and `extern fn`s are
     `abortfree`) has tier `>= fuzz` (`fuzz` or `proven`, forbidding
-    `checked_fuzz`, `checked` / `runtime_check()`, and `sorry`), so no runtime
-    `Check` is emitted, and no unhandled `Abort` escapes.
+    `checked_fuzz`, `checked` / `runtime_check()`, and `sorry`), emitting no
+    runtime `Check`, and no unhandled `Abort` escapes.
   * `total`: empty row, `abortfree`, and termination (targets §5.2).
