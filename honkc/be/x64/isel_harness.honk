@@ -1,0 +1,276 @@
+// The native side of isel_check: a C harness for a module's runs, linked
+// with the module's object by `cc` and run; its output read back into
+// each case's native outcome, compared with the interpreter's.
+namespace x64;
+
+import os;
+import be.types;
+import demand.be_ir;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .isel_check;
+import be.ir.print;
+
+let PREFIX = "hk_";
+
+fn hex64(out: u8[>..]&, v: u64) {
+    out.append("0x");
+    var k = 60;
+    while k >= 0 {
+        out.push("0123456789abcdef"[((v >> k) & 15) as! i64]);
+        k = k - 4;
+    }
+}
+
+// An argument's bits as the harness passes them: an integer's unused
+// upper bits are junk.
+fn junked(t: be::Ty, v: u64) -> u64 {
+    let w = 8 * be::ty_size(t);
+    let junk: u64 = 0xa5c3e1f00f1e3c5a;
+    return if be::ty_is_float(t) || w == 64 {
+        v
+    } else {
+        v | (junk << w)
+    };
+}
+
+// How the harness reads parameter k of type t from its argument array.
+fn c_arg(out: u8[>..]&, t: be::Ty, k: i64) {
+    match t {
+        F32 => format(out, f"F((uint32_t)a[{k}])"),
+        F64 => format(out, f"D(a[{k}])"),
+        _ => format(out, f"a[{k}]"),
+    }
+}
+
+fn c_param(t: be::Ty) -> const u8[:] {
+    return match t {
+        F32 => "float",
+        F64 => "double",
+        _ => "u64",
+    };
+}
+
+// The declaration of function f as C sees it, as `fn<f>`.
+fn c_decl(out: u8[>..]&, f: i64) / { ir::Ir } {
+    let n = nresults(f);
+    let name = ir::name_of(ir::Ir::funcs()[f].name);
+    if n == 2 {
+        format(out, f"struct S{f} {{ {c_field(result_ty(f, 0))} r0; {c_field(result_ty(f, 1))} r1; }};\n");
+    } else if n > 2 {
+        format(out, f"struct S{f} {{ u64 r[{n}]; }};\n");
+    }
+    if n == 0 {
+        out.append("void");
+    } else if n == 1 {
+        out.append(c_param(result_ty(f, 0)));
+    } else {
+        format(out, f"struct S{f}");
+    }
+    format(out, f" fn{f}(");
+    let np = nparams(f);
+    if np == 0 {
+        out.append("void");
+    }
+    for k in 0..np {
+        if k > 0 {
+            out.append(", ");
+        }
+        out.append(c_param(param_ty(f, k)));
+    }
+    format(out, f") __asm__(\"{PREFIX}{name}\");\n");
+}
+
+fn c_field(t: be::Ty) -> const u8[:] {
+    return if be::ty_is_float(t) {
+        "double"
+    } else {
+        "u64"
+    };
+}
+
+// How C reads result k of a call's value `r` as 64 bits.
+fn c_result(out: u8[>..]&, f: i64, k: i64) / { ir::Ir } {
+    let n = nresults(f);
+    let t = result_ty(f, k);
+    if n == 1 {
+        out.append(match t {
+            F32 => "BF(r)",
+            F64 => "BD(r)",
+            _ => "r",
+        });
+    } else if n == 2 {
+        if be::ty_is_float(t) {
+            format(out, f"BD(r.r{k})");
+        } else {
+            format(out, f"r.r{k}");
+        }
+    } else {
+        format(out, f"r.r[{k}]");
+    }
+}
+
+// The harness for r's native cases and module m's traps.
+fn c_source(r: const Runs&, m: const Module&, out: u8[>..]&) / { ir::Ir } {
+    out.append("#include \"harness.h\"\n");
+    for f in 0..ir::Ir::funcs().len {
+        let name = ir::name_of(ir::Ir::funcs()[f].name);
+        if ir::Ir::funcs()[f].has_body {
+            c_decl(out, f);
+            format(out, f"extern const char T{f}[] __asm__(\"{PREFIX}{name}\");\n");
+        } else {
+            format(out, f"void X{f}(void) __asm__(\"{PREFIX}{name}\");\nvoid X{f}(void) {{ abort(); }}\n");
+        }
+    }
+    out.append("const struct trap isel_trap_table[] = {\n");
+    for t in m.traps {
+        format(out, f"    {{ T{t.func}, {t.at}, {t.code} }},\n");
+    }
+    out.append("    { 0, 0, 0 }\n};\n");
+    // one runner per function: it calls the function on an argument array
+    for f in 0..ir::Ir::funcs().len {
+        if !ir::Ir::funcs()[f].has_body {
+            continue;
+        }
+        let n = nresults(f);
+        format(out, f"static void run{f}(const u64 *a, int k) {{\n    ");
+        if n == 1 {
+            format(out, f"{c_param(result_ty(f, 0))} r = ");
+        } else if n > 1 {
+            format(out, f"struct S{f} r = ");
+        }
+        format(out, f"fn{f}(");
+        for p in 0..nparams(f) {
+            if p > 0 {
+                out.append(", ");
+            }
+            c_arg(out, param_ty(f, p), p);
+        }
+        out.append(");\n    printf(\"R%d");
+        for j in 0..n {
+            out.append(" %llx");
+        }
+        out.append("\\n\", k");
+        for j in 0..n {
+            out.append(", (unsigned long long)");
+            c_result(out, f, j);
+        }
+        out.append(");\n}\n");
+    }
+    out.append("static const u64 A[] = {\n");
+    for k in 0..r.cases.len {
+        let cs = r.cases[k];
+        if !cs.native {
+            continue;
+        }
+        for p in 0..nparams(cs.func) {
+            hex64(out, junked(param_ty(cs.func, p), r.args[cs.args + p]));
+            out.append("ull,\n");
+        }
+    }
+    out.append("0 };\nstatic const struct { void (*run)(const u64 *, int); int k, at; } C[] = {\n");
+    var at = 0;
+    for k in 0..r.cases.len {
+        let cs = r.cases[k];
+        if !cs.native {
+            continue;
+        }
+        format(out, f"    {{ run{cs.func}, {k}, {at} }},\n");
+        at = at + nparams(cs.func);
+    }
+    out.append("    { 0, 0, 0 }\n};\n");
+    out.append("int main(void) {\n    setup();\n    for (int c = 0; C[c].run; c++) {\n        if (!start_run()) continue;\n        int t = sigsetjmp(env, 1);\n        if (t) printf(\"R%d trap %d\\n\", C[c].k, t);\n        else C[c].run(A + C[c].at, C[c].k);\n        fflush(stdout);\n        _exit(0);\n    }\n    return 0;\n}\n");
+}
+
+fn hex_of(s: const u8[:]) -> u64 {
+    var v: u64 = 0;
+    for b in s {
+        let d = if b >= '0' && b <= '9' {
+            (b - '0') as u64
+        } else {
+            (b - 'a') as u64 + 10
+        };
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+fn dec_of(s: const u8[:]) -> i64 {
+    var v = 0;
+    for b in s {
+        v = v * 10 + (b - '0');
+    }
+    return v;
+}
+
+// Compares the harness's output with each native case's interpreter
+// outcome; appends each difference to why. How many it compared.
+fn compare_output(r: const Runs&, text: const u8[:], label: const u8[:], why: u8[>..]&) -> i64 / { ir::Ir } {
+    var seen: bool[>..] = [];
+    for k in 0..r.cases.len {
+        seen.push(false);
+    }
+    var compared = 0;
+    var from = 0;
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] != '\n' {
+            continue;
+        }
+        let line = text[from..i];
+        from = i + 1;
+        if line.len < 2 || line[0] != 'R' {
+            continue;
+        }
+        let sp = find(line, ' ', 0);
+        let k = dec_of(line[1..sp]);
+        if k < 0 || k >= r.cases.len {
+            continue;
+        }
+        seen[k] = true;
+        let cs = r.cases[k];
+        var got: u8[>..] = [];
+        let rest = if sp < line.len {
+            line[sp + 1..]
+        } else {
+            line[sp..]
+        };
+        if rest.len > 5 && rest[..5] == "trap " {
+            let code = dec_of(rest[5..]);
+            if code >= 1000 {
+                format(got, f"signal {code - 1000}");
+            } else {
+                got.append("trap ");
+                ir::trap_name(code, got);
+            }
+        } else {
+            var j = 0;
+            var p = 0;
+            while p < rest.len {
+                let q = find(rest, ' ', p);
+                if j > 0 {
+                    got.append(", ");
+                }
+                let t = result_ty(cs.func, j);
+                let w = 8 * be::ty_size(t);
+                var v = hex_of(rest[p..q]);
+                if w < 64 {
+                    v = v & ((1 << w) - 1);
+                }
+                ir::format_value(got, t, v);
+                j++;
+                p = q + 1;
+            }
+        }
+        compared++;
+        let want = case_text(r, cs.got, cs.gotn);
+        if got[..] != want {
+            format(why, f"{label}: {case_text(r, cs.line, cs.linen)}: native {got}, interpreter {want}\n");
+        }
+    }
+    for k in 0..r.cases.len {
+        if r.cases[k].native && !seen[k] {
+            format(why, f"{label}: {case_text(r, r.cases[k].line, r.cases[k].linen)}: no native outcome (the harness died)\n");
+        }
+    }
+    return compared;
+}

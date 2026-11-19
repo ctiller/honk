@@ -1,0 +1,218 @@
+// Instruction selection and emission's tests, run from the repository
+// root by `honk0 run honkc/be/x64/isel_test.honk` (directories of .clif
+// cases may be named as arguments; by default be/ir's cases and
+// honkc/be/testdata/x64/isel). Each module with run or fuzz lines is
+// compiled twice, allocated by be/ra (its allocation checked by
+// ra::check) and by the trivial alloc_spill, into an ELF object; its runs
+// are linked with a generated C harness by `cc` and run natively. The
+// oracle is the IR interpreter (isel_check.honk), and a run line's claim
+// where it makes one. Objects and harnesses go to build/be_x64_isel.
+// Prints each failure, then a summary; 1 if any failed.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.obj.obj;
+import honkc.be.x64.isel;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.isel_check;
+import honkc.be.x64.isel_harness;
+
+let WORK = "build/be_x64_isel";
+let HARNESS = "honkc/be/testdata/x64/isel";
+
+struct Stats {
+    files: i64 = 0,
+    runs: i64 = 0,
+    native: i64 = 0,
+    skipped: i64 = 0,
+    failed: i64 = 0,
+    edits: i64[6] = [0; 6],   // moves, stores, loads by ra, then by alloc_spill
+}
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn run(argv: const u8[:][:], out: u8[>..]&, err: u8[>..]&) -> i64 {
+    return match Process::run(argv, "", out, err) {
+        Ok v => v.value,
+        Err e => -1,
+    };
+}
+
+fn has_errors(src: const u8[:]) -> bool {
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let t = x64::strip(src[from..i]);
+        from = i + 1;
+        if t.len > 8 && t[..8] == "; error:" {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn alloc_name(how: x64::Alloc) -> const u8[:] {
+    return match how {
+        Ra => "ra",
+        Spill => "spill",
+    };
+}
+
+// Compiles the module with allocator `how`, links and runs its harness.
+fn native(r: const x64::Runs&, base: const u8[:], how: x64::Alloc, st: Stats&, why: u8[>..]&) / { ir::Ir, Os } {
+    let label = alloc_name(how);
+    var o = obj::Obj {};
+    obj::init(o, obj::Machine.X86_64);
+    var m = x64::Module {};
+    x64::compile_module(o, x64::PREFIX, how, m);
+    let at = if how == x64::Alloc.Ra {
+        0
+    } else {
+        3
+    };
+    st.edits[at] = st.edits[at] + m.moves;
+    st.edits[at + 1] = st.edits[at + 1] + m.stores;
+    st.edits[at + 2] = st.edits[at + 2] + m.loads;
+    if m.ra_errors.len > 0 {
+        format(why, f"{label}: ra::check:\n{m.ra_errors}");
+    }
+    let objp = f"{WORK}/{base}_{label}.o";
+    let cp = f"{WORK}/{base}_{label}.c";
+    let exe = f"{WORK}/{base}_{label}";
+    if !obj::write(o, objp) {
+        format(why, f"{label}: cannot write {objp}\n");
+        return;
+    }
+    var c: u8[>..] = [];
+    x64::c_source(r, m, c);
+    match Fs::write_file(cp, c) {
+        Ok v => {},
+        Err e => {
+            format(why, f"{label}: cannot write {cp}\n");
+            return;
+        },
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    if run(["cc", "-O0", "-I", HARNESS, "-o", exe, cp, objp], out, err) != 0 {
+        format(why, f"{label}: cc failed:\n{err}");
+        return;
+    }
+    var out2: u8[>..] = [];
+    var err2: u8[>..] = [];
+    run(["timeout", "60", exe], out2, err2);
+    st.native = st.native + x64::compare_output(r, out2, label, why);
+}
+
+fn check_file(path: const u8[:], base: const u8[:], st: Stats&, why: u8[>..]&) {
+    var src: u8[>..] = [];
+    if !slurp(path, src) {
+        why.append("cannot read it\n");
+        return;
+    }
+    if has_errors(src) {
+        return;
+    }
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) > 0 {
+            format(why, f"rejected:\n{err}\n");
+            return;
+        }
+        var r = x64::Runs {};
+        x64::read_runs(src, r, why);
+        x64::interpret(r, why);
+        var any = false;
+        for cs in r.cases {
+            st.runs++;
+            if cs.native {
+                any = true;
+            } else {
+                st.skipped++;
+            }
+        }
+        if !any {
+            return;
+        }
+        st.files++;
+        native(r, base, x64::Alloc.Ra, st, why);
+        native(r, base, x64::Alloc.Spill, st, why);
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    var dirs: u8[>..] = [];
+    if args.len > 1 {
+        for k in 1..args.len {
+            dirs.append(args[k]);
+            dirs.push('\n');
+        }
+    } else {
+        dirs.append("honkc/be/testdata/ir\nhonkc/be/testdata/x64/isel\n");
+    }
+    if !Fs::is_dir("build") {
+        Fs::make_dir("build");
+    }
+    if !Fs::is_dir(WORK) {
+        Fs::make_dir(WORK);
+    }
+    var st = Stats {};
+    var dfrom = 0;
+    for di in 0..dirs.len {
+        if dirs[di] != '\n' {
+            continue;
+        }
+        let dir = dirs[dfrom..di];
+        dfrom = di + 1;
+        var names: u8[>..] = [];
+        match Fs::list_dir(dir) {
+            Ok v => {
+                names.append(v.value);
+            },
+            Err e => {
+                Stdio::write_err(f"{dir}: error: cannot read the directory\n");
+                return 1;
+            },
+        }
+        var from = 0;
+        for i in 0..names.len + 1 {
+            if i < names.len && names[i] != '\n' {
+                continue;
+            }
+            let name = names[from..i];
+            from = i + 1;
+            if name.len <= 5 || name[name.len - 5..] != ".clif" {
+                continue;
+            }
+            var why: u8[>..] = [];
+            check_file(f"{dir}/{name}", name[..name.len - 5], st, why);
+            if why.len > 0 {
+                st.failed++;
+                Stdio::write_err(f"{dir}/{name}:\n{why}");
+            }
+        }
+    }
+    print(f"{st.files} modules, {st.runs} runs ({st.skipped} interpreter-only), {st.native} native outcomes compared, {st.failed} modules failed");
+    print(f"allocator edits (moves, spill stores, reloads): ra {st.edits[0]}, {st.edits[1]}, {st.edits[2]}; alloc_spill {st.edits[3]}, {st.edits[4]}, {st.edits[5]}");
+    return if st.failed > 0 {
+        1
+    } else {
+        0
+    };
+}

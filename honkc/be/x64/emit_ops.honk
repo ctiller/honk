@@ -1,0 +1,372 @@
+// Emission of integer arithmetic (demand/be_x64_isel.honk). Narrow values
+// have unspecified upper bits: additive, bitwise and multiplicative
+// results are computed at 32 bits (their low bits are right), while
+// comparisons run at the type's own width and right shifts, division and
+// the bit counts extend their operands first.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import .x64;
+import .x64_regs;
+import .emit;
+import .emit_enc;
+import .emit_float;
+
+// The x86 condition of an integer comparison.
+fn icc(cc: ir::Cond) -> Cond {
+    return match cc {
+        Eq => Cond.E,
+        Ne => Cond.Ne,
+        Slt => Cond.L,
+        Sle => Cond.Le,
+        Sgt => Cond.G,
+        Sge => Cond.Ge,
+        Ult => Cond.B,
+        Ule => Cond.Be,
+        Ugt => Cond.A,
+        Uge => Cond.Ae,
+        _ => abort("x64: not an integer condition"),
+    };
+}
+
+fn alu_of(op: ir::Op) -> Alu {
+    return match op {
+        Iadd => Alu.Add,
+        Isub => Alu.Sub,
+        Band => Alu.And,
+        Bor => Alu.Or,
+        Bxor => Alu.Xor,
+        _ => abort("x64: not an ALU operation"),
+    };
+}
+
+fn shift_of(op: ir::Op) -> Shift {
+    return match op {
+        Ishl => Shift.Shl,
+        Ushr => Shift.Shr,
+        Sshr => Shift.Sar,
+        Rotl => Shift.Rol,
+        Rotr => Shift.Ror,
+        _ => abort("x64: not a shift"),
+    };
+}
+
+// The smallest value of integer type t, sign-extended.
+fn min_of(t: be::Ty) -> i64 {
+    return match t {
+        I8 => -128,
+        I16 => -32768,
+        I32 => -2147483648,
+        _ => 0x8000000000000000 as! i64,
+    };
+}
+
+fn emit_arith(c: Code&, e: Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, i: i64) {
+    let t = m.ty;
+    let wt = wty(t);
+    match m.op {
+        Iconst => {
+            let d = opg(rf, o, i, 0);
+            if m.imm == 0 {
+                alu_rr(c, Alu.Xor, be::Ty.I32, d, d);
+            } else if t == be::Ty.I64 {
+                mov_ri(c, be::Ty.I64, d, m.imm);
+            } else {
+                mov_ri(c, be::Ty.I32, d, m.imm & 0xffffffff);
+            }
+        },
+        Alu => {
+            let d = opg(rf, o, i, 2);
+            if m.iop == ir::Op.Imul {
+                imul_rr(c, wt, d, opg(rf, o, i, 1));
+            } else {
+                alu_rr(c, alu_of(m.iop), wt, d, opg(rf, o, i, 1));
+            }
+        },
+        AluImm => {
+            let d = opg(rf, o, i, 1);
+            if m.iop == ir::Op.Imul {
+                imul_rri(c, wt, d, opg(rf, o, i, 0), m.imm);
+            } else {
+                alu_ri(c, alu_of(m.iop), wt, d, m.imm);
+            }
+        },
+        Unary => {
+            let op = if m.iop == ir::Op.Ineg {
+                Unary.Neg
+            } else {
+                Unary.Not
+            };
+            unary(c, op, wt, opg(rf, o, i, 1));
+        },
+        Shift => {
+            let d = opg(rf, o, i, 2);
+            let sh = shift_of(m.iop);
+            if be::ty_size(t) >= 4 || sh == Shift.Rol || sh == Shift.Ror {
+                shift_rc(c, sh, t, d);
+            } else {
+                widen_for_shift(c, sh, t, d);
+                shift_rc(c, sh, be::Ty.I32, d);
+            }
+        },
+        ShiftImm => {
+            let d = opg(rf, o, i, 1);
+            let sh = shift_of(m.iop);
+            if m.imm == 0 {
+                return;
+            }
+            if be::ty_size(t) >= 4 || sh == Shift.Rol || sh == Shift.Ror {
+                shift_ri(c, sh, t, d, m.imm);
+            } else {
+                widen_for_shift(c, sh, t, d);
+                shift_ri(c, sh, be::Ty.I32, d, m.imm);
+            }
+        },
+        MinMax => {
+            let d = opg(rf, o, i, 2);
+            let b = opg(rf, o, i, 1);
+            alu_rr(c, Alu.Cmp, t, d, b);
+            let cond = match m.iop {
+                Smin => Cond.G,
+                Smax => Cond.L,
+                Umin => Cond.A,
+                _ => Cond.B,
+            };
+            cmov_rr(c, cond, wt, d, b);
+        },
+        Iabs => {
+            let a = opg(rf, o, i, 0);
+            let d = opg(rf, o, i, 1);
+            mov_rr(c, be::Ty.I64, d, a);
+            unary(c, Unary.Neg, t, d);
+            cmov_rr(c, Cond.S, wt, d, a);
+        },
+        Bits => emit_bits(c, m, opg(rf, o, i, 0), opg(rf, o, i, 1)),
+        Div => emit_div(c, e, m, opg(rf, o, i, 2)),
+        MulHi => {
+            let op = if m.iop == ir::Op.Smulhi {
+                MulDiv.Imul
+            } else {
+                MulDiv.Mul
+            };
+            muldiv(c, op, be::Ty.I64, opg(rf, o, i, 1));
+        },
+        MulHiNarrow => {
+            let a = opg(rf, o, i, 0);
+            let b = opg(rf, o, i, 1);
+            let d = opg(rf, o, i, 2);
+            if m.iop == ir::Op.Smulhi {
+                movsx_rr(c, t, be::Ty.I64, R11, b);
+                movsx_rr(c, t, be::Ty.I64, d, a);
+                imul_rr(c, be::Ty.I64, d, R11);
+                shift_ri(c, Shift.Sar, be::Ty.I64, d, 8 * be::ty_size(t));
+            } else {
+                movzx_rr(c, t, be::Ty.I64, R11, b);
+                movzx_rr(c, t, be::Ty.I64, d, a);
+                imul_rr(c, be::Ty.I64, d, R11);
+                shift_ri(c, Shift.Shr, be::Ty.I64, d, 8 * be::ty_size(t));
+            }
+        },
+        Ovf => emit_ovf(c, m, opg(rf, o, i, 1), opg(rf, o, i, 2), opg(rf, o, i, 3)),
+        UmulOvf64 => {
+            muldiv(c, MulDiv.Mul, be::Ty.I64, opg(rf, o, i, 1));
+            setcc(c, Cond.O, opg(rf, o, i, 4));
+        },
+        Icmp => {
+            alu_rr(c, Alu.Cmp, m.from, opg(rf, o, i, 0), opg(rf, o, i, 1));
+            setcc(c, icc(m.cc), opg(rf, o, i, 2));
+        },
+        IcmpImm => {
+            alu_ri(c, Alu.Cmp, m.from, opg(rf, o, i, 0), m.imm);
+            setcc(c, icc(m.cc), opg(rf, o, i, 1));
+        },
+        Select => {
+            let cr = opg(rf, o, i, 0);
+            test_rr(c, m.from, cr, cr);
+            select_move(c, Cond.Ne, t, rf, o, i, 1, 3);
+        },
+        SelectIcmp => {
+            let x = opg(rf, o, i, 0);
+            var k = 1;
+            if m.has_imm {
+                alu_ri(c, Alu.Cmp, m.from, x, m.imm);
+            } else {
+                alu_rr(c, Alu.Cmp, m.from, x, opg(rf, o, i, 1));
+                k = 2;
+            }
+            select_move(c, icc(m.cc), t, rf, o, i, k, k + 2);
+        },
+        Ext => {
+            let a = opg(rf, o, i, 0);
+            let d = opg(rf, o, i, 1);
+            if m.signed {
+                movsx_rr(c, m.from, be::Ty.I64, d, a);
+            } else {
+                movzx_rr(c, m.from, be::Ty.I64, d, a);
+            }
+        },
+        _ => emit_float(c, e, m, rf, o, i),
+    }
+}
+
+// dst = a (operand k) when the flags satisfy cond; dst (operand kd) holds
+// the other value already.
+fn select_move(c: Code&, cond: Cond, t: be::Ty, rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64, kd: i64) {
+    if be::ty_is_float(t) {
+        let skip = new_label(c);
+        jcc(c, invert(cond), skip);
+        movaps(c, opx(rf, o, i, kd), opx(rf, o, i, k));
+        bind(c, skip);
+    } else {
+        cmov_rr(c, cond, wty(t), opg(rf, o, i, kd), opg(rf, o, i, k));
+    }
+}
+
+// Extends an I8 or I16 d to 32 bits as a right shift needs.
+fn widen_for_shift(c: Code&, sh: Shift, t: be::Ty, d: Gpr) {
+    if sh == Shift.Shr {
+        movzx_rr(c, t, be::Ty.I32, d, d);
+    } else if sh == Shift.Sar {
+        movsx_rr(c, t, be::Ty.I32, d, d);
+    }
+}
+
+fn emit_bits(c: Code&, m: MInst, a: Gpr, d: Gpr) {
+    let t = m.ty;
+    let w = 8 * be::ty_size(t);
+    let wt = wty(t);
+    var src = a;
+    if w < 32 {
+        movzx_rr(c, t, be::Ty.I32, d, a);
+        src = d;
+    }
+    match m.iop {
+        Clz => {
+            bsr_rr(c, wt, d, src);
+            mov_ri(c, be::Ty.I64, R11, -1);
+            cmov_rr(c, Cond.E, wt, d, R11);
+            unary(c, Unary.Neg, wt, d);
+            alu_ri(c, Alu.Add, wt, d, w - 1);
+        },
+        Ctz => {
+            if w < 32 {
+                alu_ri(c, Alu.Or, be::Ty.I32, d, 1 << w);
+                bsf_rr(c, be::Ty.I32, d, d);
+            } else {
+                bsf_rr(c, wt, d, src);
+                mov_ri(c, be::Ty.I32, R11, w);
+                cmov_rr(c, Cond.E, wt, d, R11);
+            }
+        },
+        _ => popcnt_rr(c, wt, d, src),
+    }
+}
+
+// sdiv, udiv, srem, urem: the dividend in rax (high half rdx), divisor d.
+fn emit_div(c: Code&, e: Em&, m: MInst, d: Gpr) {
+    let t = m.ty;
+    let narrow = be::ty_size(t) < 4;
+    test_rr(c, t, d, d);
+    jcc(c, Cond.E, stub(c, e, ir::TRAP_INT_DIVZ));
+    if m.iop == ir::Op.Udiv || m.iop == ir::Op.Urem {
+        if narrow {
+            movzx_rr(c, t, be::Ty.I32, RAX, RAX);
+            movzx_rr(c, t, be::Ty.I32, R11, d);
+            alu_rr(c, Alu.Xor, be::Ty.I32, RDX, RDX);
+            muldiv(c, MulDiv.Div, be::Ty.I32, R11);
+        } else {
+            alu_rr(c, Alu.Xor, be::Ty.I32, RDX, RDX);
+            muldiv(c, MulDiv.Div, t, d);
+        }
+        return;
+    }
+    // x / -1 is -x (MIN / -1 traps), x % -1 is 0: idiv would fault on MIN.
+    let go = new_label(c);
+    let done = new_label(c);
+    alu_ri(c, Alu.Cmp, t, d, -1);
+    jcc(c, Cond.Ne, go);
+    if m.iop == ir::Op.Sdiv {
+        if t == be::Ty.I64 {
+            mov_ri(c, be::Ty.I64, R11, min_of(t));
+            alu_rr(c, Alu.Cmp, be::Ty.I64, RAX, R11);
+        } else {
+            alu_ri(c, Alu.Cmp, t, RAX, min_of(t));
+        }
+        jcc(c, Cond.E, stub(c, e, ir::TRAP_INT_OVF));
+        unary(c, Unary.Neg, be::Ty.I64, RAX);
+    } else {
+        alu_rr(c, Alu.Xor, be::Ty.I32, RDX, RDX);
+    }
+    jmp(c, done);
+    bind(c, go);
+    if narrow {
+        movsx_rr(c, t, be::Ty.I32, RAX, RAX);
+        movsx_rr(c, t, be::Ty.I32, R11, d);
+        ext_ax(c, be::Ty.I32);
+        muldiv(c, MulDiv.Idiv, be::Ty.I32, R11);
+    } else {
+        ext_ax(c, t);
+        muldiv(c, MulDiv.Idiv, t, d);
+    }
+    bind(c, done);
+}
+
+// The overflow ops but I64 umul: d (holding a) = d op b, flag = overflow.
+fn emit_ovf(c: Code&, m: MInst, b: Gpr, d: Gpr, flag: Gpr) {
+    let t = m.ty;
+    match m.iop {
+        SaddOverflow => {
+            alu_rr(c, Alu.Add, t, d, b);
+            setcc(c, Cond.O, flag);
+        },
+        UaddOverflow => {
+            alu_rr(c, Alu.Add, t, d, b);
+            setcc(c, Cond.B, flag);
+        },
+        SsubOverflow => {
+            alu_rr(c, Alu.Sub, t, d, b);
+            setcc(c, Cond.O, flag);
+        },
+        UsubOverflow => {
+            alu_rr(c, Alu.Sub, t, d, b);
+            setcc(c, Cond.B, flag);
+        },
+        SmulOverflow => {
+            if t != be::Ty.I8 {
+                imul_rr(c, t, d, b);
+                setcc(c, Cond.O, flag);
+            } else {
+                movsx_rr(c, t, be::Ty.I32, R11, b);
+                movsx_rr(c, t, be::Ty.I32, d, d);
+                imul_rr(c, be::Ty.I32, d, R11);
+                movsx_rr(c, t, be::Ty.I32, R11, d);
+                alu_rr(c, Alu.Cmp, be::Ty.I32, R11, d);
+                setcc(c, Cond.Ne, flag);
+            }
+        },
+        _ => {
+            if t == be::Ty.I32 {
+                movzx_rr(c, t, be::Ty.I64, R11, b);
+                movzx_rr(c, t, be::Ty.I64, d, d);
+                imul_rr(c, be::Ty.I64, d, R11);
+                mov_rr(c, be::Ty.I64, R11, d);
+                shift_ri(c, Shift.Shr, be::Ty.I64, R11, 32);
+            } else {
+                movzx_rr(c, t, be::Ty.I32, R11, b);
+                movzx_rr(c, t, be::Ty.I32, d, d);
+                imul_rr(c, be::Ty.I32, d, R11);
+                let high = if t == be::Ty.I8 {
+                    0xff00
+                } else {
+                    0xffff0000
+                };
+                test_ri(c, be::Ty.I32, d, high);
+            }
+            setcc(c, Cond.Ne, flag);
+        },
+    }
+}
