@@ -1,0 +1,346 @@
+// The verifier (demand/be_ir.honk): a function's shape, each value
+// defined once, definitions dominating uses, and (verify_types.honk)
+// operand and result types. Dominators are Cooper, Harvey and Kennedy's
+// iteration over the reverse postorder of the blocks the entry reaches;
+// an unreachable block is checked for shape and types, its uses only for
+// being defined.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .verify_types;
+
+// The check's context: the function, the block, and the error count.
+struct V { f: i64, b: i64 = -1, n: i64 = 0 }
+
+// Reports msg against v's function and block.
+fn report(v: V&, errs: u8[>..]&, msg: const u8[:]) / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    errs.push('%');
+    errs.append(Ir::bytes()[fr.name.first..fr.name.first + fr.name.n]);
+    errs.append(": ");
+    if v.b >= 0 { format(errs, f"block{v.b - fr.bbase}: "); }
+    errs.append(msg);
+    errs.push('\n');
+    v.n++;
+}
+
+// `vN` for value x of the function, as text.
+fn vname(f: i64, x: i64, out: u8[>..]&) / { Ir } { format(out, f"v{x - Ir::funcs()[f].vbase}"); }
+
+fn verify(errs: u8[>..]&) -> i64 / { Ir } {
+    var n = 0;
+    for f in 0..Ir::funcs().len {
+        if Ir::funcs()[f].has_body { n += verify_func(f, errs); }
+    }
+    return n;
+}
+
+fn verify_func(f: i64, errs: u8[>..]&) -> i64 / { Ir } {
+    var v = V { f: f };
+    let fr = Ir::funcs()[f];
+    if !fr.has_body { return 0; }
+    if fr.layout.n == 0 {
+        report(v, errs, "has no blocks");
+        return v.n;
+    }
+    if !check_layout(v, errs) { return v.n; }
+    check_defs(v, errs);
+    let entry = at(fr.layout, 0);
+    let s = Ir::sigs()[fr.sig];
+    v.b = entry;
+    if !types_match(Ir::blocks()[entry].params, s.params) {
+        report(v, errs, "the entry block's parameters do not match the signature");
+    }
+    for k in 0..fr.layout.n {
+        v.b = at(fr.layout, k);
+        check_block(v, errs);
+    }
+    v.b = -1;
+    check_dominance(v, errs);
+    return v.n;
+}
+
+// Whether the values of run vs (in Ir::lists()) have the types of run ts
+// (in Ir::tys()).
+fn types_match(vs: Run, ts: Run) -> bool / { Ir } {
+    if vs.n != ts.n { return false; }
+    for k in 0..vs.n {
+        if ty_of(at(vs, k)) != Ir::tys()[ts.first + k] { return false; }
+    }
+    return true;
+}
+
+// Every layout entry is one of the function's blocks, once; false if not
+// (nothing more is checked then).
+fn check_layout(v: V&, errs: u8[>..]&) -> bool / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    var seen: bool[>..<] = [];
+    seen.resize(fr.nblocks, false);
+    for k in 0..fr.layout.n {
+        let b = at(fr.layout, k);
+        if b < fr.bbase || b >= fr.bbase + fr.nblocks {
+            report(v, errs, "the layout holds a block of another function");
+            return false;
+        }
+        if seen[b - fr.bbase] {
+            report(v, errs, f"block{b - fr.bbase} is laid out twice");
+            return false;
+        }
+        seen[b - fr.bbase] = true;
+    }
+    return true;
+}
+
+// Each value's definition record agrees with the one block parameter or
+// instruction result that defines it.
+fn check_defs(v: V&, errs: u8[>..]&) / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    var count: i64[>..<] = [];
+    count.resize(fr.nvals, 0);
+    for k in 0..fr.layout.n {
+        let b = at(fr.layout, k);
+        let ps = Ir::blocks()[b].params;
+        for j in 0..ps.n { note_def(v, errs, count, at(ps, j), Def.Param, b, j); }
+        var i = Ir::blocks()[b].first;
+        while i >= 0 {
+            let rs = Ir::insts()[i].results;
+            for j in 0..rs.n { note_def(v, errs, count, at(rs, j), Def.Result, i, j); }
+            i = Ir::insts()[i].next;
+        }
+    }
+}
+
+fn note_def(v: V&, errs: u8[>..]&, count: i64[>..<]&, x: i64, def: Def, at: i64, idx: i64) / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    var m: u8[>..] = [];
+    if x < fr.vbase || x >= fr.vbase + fr.nvals {
+        report(v, errs, "a definition names a value of another function");
+        return;
+    }
+    vname(v.f, x, m);
+    count[x - fr.vbase] += 1;
+    if count[x - fr.vbase] == 2 {
+        m.append(" is defined twice");
+        report(v, errs, m);
+        return;
+    }
+    let d = Ir::values()[x];
+    if d.def != def || d.at != at || d.idx != idx {
+        m.append("'s definition record disagrees with where it is defined");
+        report(v, errs, m);
+    }
+}
+
+// The block is not empty, ends in its one terminator, and its
+// instructions say they are in it; each passes check_inst.
+fn check_block(v: V&, errs: u8[>..]&) / { Ir } {
+    let bk = Ir::blocks()[v.b];
+    if bk.first < 0 {
+        report(v, errs, "is empty");
+        return;
+    }
+    var i = bk.first;
+    while i >= 0 {
+        let n = Ir::insts()[i];
+        if n.blk != v.b { report(v, errs, f"{op_name(n.op)} says it is in another block"); }
+        if is_terminator(n.op) && n.next >= 0 { report(v, errs, f"{op_name(n.op)} is not at the block's end"); }
+        if !is_terminator(n.op) && n.next < 0 { report(v, errs, "does not end in a terminator"); }
+        check_inst(v, errs, i);
+        i = n.next;
+    }
+}
+
+// The blocks instruction i branches to, appended to out.
+fn successors(i: i64, out: i64[>..<]&) / { Ir } {
+    let cs = Ir::insts()[i].calls;
+    for k in 0..cs.n { out.push(Ir::calls()[cs.first + k].dest); }
+}
+
+// The function's blocks in reverse postorder from the entry; rpo[b - bbase]
+// gets each reachable block's index in it, -1 for the rest.
+fn reverse_postorder(f: i64, order: i64[>..<]&, rpo: i64[>..<]&) / { Ir } {
+    let fr = Ir::funcs()[f];
+    rpo.resize(fr.nblocks, -1);
+    var post: i64[>..<] = [];
+    var stack: i64[>..<] = [];   // pairs: block, next successor to visit
+    var succ: i64[>..<] = [];
+    var state: i64[>..<] = [];   // 0 new, 1 on the stack, 2 done
+    state.resize(fr.nblocks, 0);
+    let entry = at(fr.layout, 0);
+    stack.push(entry);
+    stack.push(0);
+    state[entry - fr.bbase] = 1;
+    while stack.len > 0 {
+        let b = stack[stack.len - 2];
+        let k = stack[stack.len - 1];
+        succ.clear();
+        if Ir::blocks()[b].last >= 0 { successors(Ir::blocks()[b].last, succ); }
+        if k < succ.len {
+            stack[stack.len - 1] = k + 1;
+            let s = succ[k];
+            if s >= fr.bbase && s < fr.bbase + fr.nblocks && Ir::blocks()[s].placed && state[s - fr.bbase] == 0 {
+                state[s - fr.bbase] = 1;
+                stack.push(s);
+                stack.push(0);
+            }
+        } else {
+            stack.pop_n(2);
+            state[b - fr.bbase] = 2;
+            post.push(b);
+        }
+    }
+    for k in 0..post.len {
+        let b = post[post.len - 1 - k];
+        order.push(b);
+        rpo[b - fr.bbase] = k;
+    }
+}
+
+// The common dominator of blocks a and b (local numbers).
+fn intersect(a: i64, b: i64, idom: const i64[:], rpo: const i64[:]) -> i64 {
+    var x = a;
+    var y = b;
+    while x != y {
+        while rpo[x] > rpo[y] { x = idom[x]; }
+        while rpo[y] > rpo[x] { y = idom[y]; }
+    }
+    return x;
+}
+
+// Immediate dominators (local block numbers; -1 if unreachable).
+fn dominators(f: i64, order: const i64[:], rpo: const i64[:], idom: i64[>..<]&) / { Ir } {
+    let fr = Ir::funcs()[f];
+    idom.resize(fr.nblocks, -1);
+    // predecessors, as runs of a flat array
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks + 1, 0);
+    var succ: i64[>..<] = [];
+    for b in order {
+        succ.clear();
+        successors(Ir::blocks()[b].last, succ);
+        for s in succ {
+            if s >= fr.bbase && s < fr.bbase + fr.nblocks && rpo[s - fr.bbase] >= 0 { npred[s - fr.bbase + 1] += 1; }
+        }
+    }
+    for k in 0..fr.nblocks { npred[k + 1] += npred[k]; }
+    var fill: i64[>..<] = [];
+    fill.append(npred[..fr.nblocks]);
+    var preds: i64[>..<] = [];
+    preds.resize(npred[fr.nblocks], 0);
+    for b in order {
+        succ.clear();
+        successors(Ir::blocks()[b].last, succ);
+        for s in succ {
+            if s >= fr.bbase && s < fr.bbase + fr.nblocks && rpo[s - fr.bbase] >= 0 {
+                preds[fill[s - fr.bbase]] = b - fr.bbase;
+                fill[s - fr.bbase] += 1;
+            }
+        }
+    }
+    let entry = order[0] - fr.bbase;
+    idom[entry] = entry;
+    var changed = true;
+    while changed {
+        changed = false;
+        for k in 1..order.len {
+            let b = order[k] - fr.bbase;
+            var nd = -1;
+            for j in npred[b]..npred[b + 1] {
+                let p = preds[j];
+                if idom[p] < 0 { continue; }
+                nd = if nd < 0 {
+                    p
+                } else {
+                    intersect(p, nd, idom, rpo)
+                };
+            }
+            if nd != idom[b] {
+                idom[b] = nd;
+                changed = true;
+            }
+        }
+    }
+}
+
+// Whether block a dominates block b (local numbers, b reachable).
+fn dominates(a: i64, b: i64, idom: const i64[:]) -> bool {
+    var x = b;
+    loop {
+        if x == a { return true; }
+        if idom[x] == x || idom[x] < 0 { return false; }
+        x = idom[x];
+    }
+    return false;
+}
+
+fn check_dominance(v: V&, errs: u8[>..]&) / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    reverse_postorder(v.f, order, rpo);
+    var idom: i64[>..<] = [];
+    dominators(v.f, order, rpo, idom);
+    var here: bool[>..<] = [];   // defined earlier in the block being walked
+    here.resize(fr.nvals, false);
+    var uses: i64[>..<] = [];
+    var marked: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = at(fr.layout, k);
+        v.b = b;
+        let reach = rpo[b - fr.bbase] >= 0;
+        let ps = Ir::blocks()[b].params;
+        for j in 0..ps.n { mark(here, marked, at(ps, j) - fr.vbase); }
+        var i = Ir::blocks()[b].first;
+        while i >= 0 {
+            let n = Ir::insts()[i];
+            uses.clear();
+            for j in 0..n.args.n { uses.push(at(n.args, j)); }
+            for c in n.calls.first..n.calls.first + n.calls.n {
+                let a = Ir::calls()[c].args;
+                for j in 0..a.n { uses.push(at(a, j)); }
+            }
+            for x in uses { check_use(v, errs, x, n.op, reach, here, idom); }
+            for j in 0..n.results.n {
+                let r = at(n.results, j);
+                if r >= fr.vbase && r < fr.vbase + fr.nvals { mark(here, marked, r - fr.vbase); }
+            }
+            i = n.next;
+        }
+        for x in marked { here[x] = false; }
+        marked.clear();
+    }
+}
+
+fn mark(here: bool[>..<]&, marked: i64[>..<]&, x: i64) {
+    if x >= 0 && x < here.len {
+        here[x] = true;
+        marked.push(x);
+    }
+}
+
+fn check_use(v: V&, errs: u8[>..]&, x: i64, op: Op, reach: bool, here: const bool[:], idom: const i64[:]) / { Ir } {
+    let fr = Ir::funcs()[v.f];
+    var m: u8[>..] = [];
+    if x < fr.vbase || x >= fr.vbase + fr.nvals {
+        report(v, errs, f"{op_name(op)} uses a value of another function");
+        return;
+    }
+    vname(v.f, x, m);
+    let d = Ir::values()[x];
+    if d.def == Def.Undef {
+        format(m, f" is used by {op_name(op)} but not defined");
+        report(v, errs, m);
+        return;
+    }
+    if here[x - fr.vbase] || !reach { return; }
+    let db = if d.def == Def.Param {
+        d.at
+    } else {
+        Ir::insts()[d.at].blk
+    };
+    if db == v.b || !dominates(db - fr.bbase, v.b - fr.bbase, idom) {
+        format(m, f"'s definition does not dominate its use by {op_name(op)}");
+        report(v, errs, m);
+    }
+}
