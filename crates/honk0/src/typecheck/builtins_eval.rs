@@ -440,7 +440,10 @@ impl<'a> TypeCheck<'a> {
                     ty: Some(vt),
                     ..Default::default()
                 };
-                v.set(None, true, None, false);
+                // An optional default is typed null, with no storage root.
+                if !self.ast.types[vt].is_optional() {
+                    v.set(None, true, None, false);
+                }
                 v.writable = true;
                 if !self.ast.types[vt].is_ref_or_slice() {
                     v = self.temp_copy(&v);
