@@ -106,6 +106,10 @@ pub struct Surface {
     /// The `with` regions whose tail and unwind values are all literals, by
     /// their functions' names: they adapt to their destination (§6.4).
     pub lit_regions: HashSet<String>,
+    /// The functions handling a capability member whose `ensures` does not
+    /// constant-evaluate to `false`, by name: a call of one is assumed to
+    /// resume, whatever its body does (language §7.3).
+    pub resuming_ops: HashSet<String>,
     /// The locals a `with` binds a named handler's parameters to, by the
     /// `with`'s position and the name: parameters, which infer their
     /// rights (§9.7).

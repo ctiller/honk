@@ -447,9 +447,94 @@ pub fn erase_proofs(ast: &mut Ast) {
             sf.broken_sig = true;
         }
     }
-    for eff in &mut ast.effects {
-        for m in &mut eff.members {
+    for e in 0..ast.effects.len() {
+        for i in 0..ast.effects[e].members.len() {
+            let m = &ast.effects[e].members[i];
+            let ns = &ast.effects[e].ns;
+            let never = m.contracts.iter().any(|c| {
+                c.kind == ContractKind::Ensures
+                    && const_eval(ast, ns, &m.params, c.expr, 0) == Some(Cv::Bool(false))
+            });
+            let m = &mut ast.effects[e].members[i];
+            m.never_resumes = never;
             m.contracts.clear();
         }
+    }
+}
+
+/// A compile-time constant (language §3.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cv {
+    Int(i64),
+    Bool(bool),
+}
+
+/// The constant a member's contract expression `n` evaluates to, reading
+/// the globals of namespace `ns`, where its capability is declared
+/// (§11.1); None where it is not constant (it names `result`, a parameter,
+/// or anything else).
+fn const_eval(ast: &Ast, ns: &str, params: &[Param], n: NodeId, depth: usize) -> Option<Cv> {
+    use crate::token::TType;
+    if depth > 32 {
+        return None;
+    }
+    match &ast.nodes[n].kind {
+        NodeKind::BoolLit(b) => Some(Cv::Bool(*b)),
+        NodeKind::IntLit { val, .. } => Some(Cv::Int(*val)),
+        NodeKind::Unary { op, expr } => {
+            match (op, const_eval(ast, ns, params, *expr, depth + 1)?) {
+                (TType::Not, Cv::Bool(b)) => Some(Cv::Bool(!b)),
+                (TType::Minus, Cv::Int(v)) => v.checked_neg().map(Cv::Int),
+                _ => None,
+            }
+        }
+        NodeKind::Binary { op, lhs, rhs } => {
+            let l = const_eval(ast, ns, params, *lhs, depth + 1)?;
+            let r = const_eval(ast, ns, params, *rhs, depth + 1)?;
+            match (l, r) {
+                (Cv::Bool(a), Cv::Bool(b)) => match op {
+                    TType::AndAnd => Some(Cv::Bool(a && b)),
+                    TType::OrOr => Some(Cv::Bool(a || b)),
+                    TType::Eq => Some(Cv::Bool(a == b)),
+                    TType::Neq => Some(Cv::Bool(a != b)),
+                    _ => None,
+                },
+                (Cv::Int(a), Cv::Int(b)) => match op {
+                    TType::Eq => Some(Cv::Bool(a == b)),
+                    TType::Neq => Some(Cv::Bool(a != b)),
+                    TType::Lt => Some(Cv::Bool(a < b)),
+                    TType::Gt => Some(Cv::Bool(a > b)),
+                    TType::LtEq => Some(Cv::Bool(a <= b)),
+                    TType::GtEq => Some(Cv::Bool(a >= b)),
+                    TType::Plus => a.checked_add(b).map(Cv::Int),
+                    TType::Minus => a.checked_sub(b).map(Cv::Int),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        NodeKind::Ident { name, ns: ins } => {
+            if !ins.is_empty() || name == "result" || params.iter().any(|p| &p.name == name) {
+                return None;
+            }
+            for &g in &ast.globals {
+                if let NodeKind::VarDecl {
+                    is_var: false,
+                    names,
+                    ns: gns,
+                    inits,
+                    ..
+                } = &ast.nodes[g].kind
+                    && gns == ns
+                    && names.len() == 1
+                    && &names[0] == name
+                    && inits.len() == 1
+                {
+                    return const_eval(ast, ns, &[], inits[0], depth + 1);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }

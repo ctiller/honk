@@ -191,6 +191,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 excl,
                 default,
                 checkfree,
+                never_resumes: false,
             });
         }
         self.expect(TType::RCurly);
