@@ -61,8 +61,8 @@ fn note_loop_judgment(g: Prog&, a: hast::Ast&, kind: i64, v: i64, pos: i64, dest
     g.ljud_n = q + LJ;
 }
 
-// At loop e's end: each judgment recorded whose variable is still in
-// scope, made with what the body left in it, unless the body assigns the
+// At loop e's end: each judgment recorded in it whose variable is still
+// in scope, made with what the body left in it, unless the body assigns the
 // variable anew before it each pass; the record is spent with the
 // outermost loop.
 fn loop_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
@@ -70,7 +70,11 @@ fn loop_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
     while q < g.ljud_n && !failed(g) {
         let v = g.ljud[q + 1];
         let b = g.ljud[q + 5];
-        if b < g.scopes.len && g.scopes[b].name == g.ljud[q + 6] && !loop_reset(g, a, e, b, g.ljud[q + 2]) {
+        let at = g.ljud[q + 2];
+        // (only e's back edge is known here: a judgment outside e is made
+        // again at the end of the loop holding it)
+        let inside = at >= a.nodes[e].pos && at < a.nodes[e].end;
+        if inside && b < g.scopes.len && g.scopes[b].name == g.ljud[q + 6] && !reset_in(g, a, g.scopes[b].offset, a.nodes[e].pos, a.nodes[e].end, at, at + 1, a.nodes[e].pos, at) {
             if g.ljud[q] == LJ_RETURN {
                 let r = ret_root(g, a, v);
                 if r.depth >= 1 {
@@ -93,21 +97,24 @@ fn loop_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
     if g.loops <= 1 { g.ljud_n = 0; }
 }
 
-// Whether code at position q may run after code written at [lo, hi) of
-// the same function: later in it and not in another branch of a
-// conditional holding both, or anywhere in a loop holding both.
-fn may_follow(a: hast::Ast&, lo: i64, hi: i64, q: i64) -> bool {
+// Whether what code written at [lo, hi) of a function leaves in its
+// variable at frame offset off may reach position q of it: q is later and
+// not in another branch of a conditional holding both, or a loop holds
+// both; either path not crossing a statement assigning the variable afresh
+// (reset_in).
+fn may_follow(g: Prog&, a: hast::Ast&, off: i64, lo: i64, hi: i64, q: i64) -> bool {
     if q >= lo && q < hi { return false; }
     let mn = if q < lo { q } else { lo };
     let mx = if q < lo { hi } else { q + 1 };
     var after = q >= hi;
+    var l = -1;   // (the innermost loop holding both)
     for k in 0..a.nodes.len {
         let n = a.nodes[k];
         if n.pos > mn || n.end < mx { continue; }
         match n.e {
-            While _ => { return true; },
-            Loop _ => { return true; },
-            For _ => { return true; },
+            While _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
+            Loop _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
+            For _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
             If x => { if x.else_b >= 0 && apart(a, x.then_b, x.else_b, lo, q) { after = false; } },
             Match m => {
                 for i in 0..m.arms.n {
@@ -118,7 +125,15 @@ fn may_follow(a: hast::Ast&, lo: i64, hi: i64, q: i64) -> bool {
             _ => {},
         }
     }
-    return after;
+    // (straight on: a reset between the two in a block holding both)
+    if after && !reset_in(g, a, off, 0, 1 << 60, lo, q + 1, hi, q) { return true; }
+    if l < 0 { return false; }
+    // (around the loop: a reset after the code, to the loop's end, unless a
+    // continue may skip it, or one from the loop's start to q)
+    let llo = a.nodes[l].pos;
+    let lhi = a.nodes[l].end;
+    if !continues(a, llo, lhi) && reset_in(g, a, off, llo, lhi, lo, hi, hi, lhi) { return false; }
+    return !reset_in(g, a, off, llo, lhi, q, q + 1, llo, q);
 }
 
 // Whether position p lies in node x and q in node y.
@@ -126,33 +141,40 @@ fn apart(a: hast::Ast&, x: i64, y: i64, p: i64, q: i64) -> bool {
     return x >= 0 && y >= 0 && a.nodes[x].pos <= p && p < a.nodes[x].end && a.nodes[y].pos <= q && q < a.nodes[y].end;
 }
 
-// Whether loop e's body, among its own statements ending before pos,
-// assigns the variable of scope b whole (`x = v`) a value v that reads no
-// variable's views: what a previous pass left in it is gone at pos.
-fn loop_reset(g: Prog&, a: hast::Ast&, e: i64, b: i64, pos: i64) -> bool {
-    var body = -1;
-    match a.nodes[e].e { While w => { body = w.body; }, Loop l => { body = l.body; }, For f => { body = f.body; }, _ => {} }
-    if body < 0 { return false; }
-    match a.nodes[body].e {
-        Block k => {
-            for i in 0..k.stmts.n {
-                let s = hast::at(a, k.stmts, i);
-                if a.nodes[s].end > pos { return false; }
-                match a.nodes[s].e {
-                    Assign x => {
-                        if x.op != htok::Kind.Assign || x.lhs.n != 1 || x.rhs.n != 1 { continue; }
-                        let l = hast::at(a, x.lhs, 0);
-                        match a.nodes[l].e { Ident _ => { if scope_of(g, l) == b && view_free(g, a, hast::at(a, x.rhs, 0)) { return true; } }, _ => {} }
-                    },
-                    _ => {},
-                }
-            }
-        },
-        _ => {},
-    }
+// Whether [lo, hi) holds a continue.
+fn continues(a: hast::Ast&, lo: i64, hi: i64) -> bool {
+    for k in 0..a.nodes.len { let n = a.nodes[k]; if n.pos >= lo && n.end <= hi { match n.e { Continue => { return true; }, _ => {} } } }
     return false;
 }
 
+// Whether a block within [lo, hi) holding [plo, phi), and not that range
+// itself, has among its own statements within [slo, shi) one assigning the
+// variable at frame offset off whole (`x = v`) a value v reading no
+// variable's views: what the variable held before is gone after it.
+fn reset_in(g: Prog&, a: hast::Ast&, off: i64, lo: i64, hi: i64, plo: i64, phi: i64, slo: i64, shi: i64) -> bool {
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || n.pos > plo || n.end < phi || (n.pos == plo && n.end == phi) { continue; }
+        match n.e {
+            Block bk => {
+                for i in 0..bk.stmts.n {
+                    let st = hast::at(a, bk.stmts, i);
+                    if a.nodes[st].pos < slo || a.nodes[st].end > shi { continue; }
+                    match a.nodes[st].e {
+                        Assign x => {
+                            if x.op != htok::Kind.Assign || x.lhs.n != 1 || x.rhs.n != 1 { continue; }
+                            let l = hast::at(a, x.lhs, 0);
+                            match a.nodes[l].e { Ident _ => { if g.nres[l] == R_LOCAL && g.naux[l] == off && view_free(g, a, hast::at(a, x.rhs, 0)) { return true; } }, _ => {} }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
 // Whether value v reads no variable's views: each variable it names that
 // holds one is read only through a field or element path holding none.
 fn view_free(g: Prog&, a: hast::Ast&, v: i64) -> bool {
