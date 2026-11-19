@@ -24,8 +24,15 @@ pub(crate) fn runtime_check_in(ast: &Ast, by_block: Option<NodeId>) -> Option<No
     };
     stmts.iter().chain(tail.iter()).copied().find(|&s| {
         matches!(&ast.nodes[s].kind, NodeKind::Call { callee, .. }
-            if matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check"))
+            if is_runtime_check_name(&ast.nodes[*callee].kind))
     })
+}
+
+/// Whether `callee` names the `runtime_check` builtin, as `runtime_check`
+/// or from the global namespace as `::runtime_check` (language §11.1).
+pub(crate) fn is_runtime_check_name(callee: &NodeKind) -> bool {
+    matches!(callee, NodeKind::Ident { name, .. }
+        if name == "runtime_check" || name == "::runtime_check")
 }
 
 fn names(ast: &Ast, id: NodeId, what: &[&str]) -> bool {
@@ -337,8 +344,7 @@ impl Checks<'_> {
                 }
             }
             NodeKind::Call { callee, .. } if forbid.is_some() => {
-                if matches!(&ast.nodes[callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check")
-                {
+                if is_runtime_check_name(&ast.nodes[callee].kind) {
                     let p = forbid.unwrap_or_default();
                     self.errors
                         .push((id, format!("verified({p}) forbids runtime_check")));
@@ -506,8 +512,16 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     }
     measures::lower(&mut checks, ast, nfns);
     for (at, message) in std::mem::take(&mut checks.errors) {
-        let line = ast.nodes[at].line;
+        let mut line = ast.nodes[at].line;
         let end = ast.nodes[at].end;
+        // `::sorry()` is reported at the name it reaches (language §11.1).
+        if let NodeKind::Call { callee, .. } = &ast.nodes[at].kind
+            && let NodeKind::Ident { name, .. } = &ast.nodes[*callee].kind
+            && name.starts_with("::")
+            && ast.nodes[*callee].line == line
+        {
+            line.col += 2;
+        }
         ast.report(Diagnostic {
             file_idx: line.file_idx,
             line: line.line,
