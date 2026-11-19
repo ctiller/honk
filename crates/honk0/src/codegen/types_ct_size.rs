@@ -346,7 +346,14 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_size_walk(&mut self, b: &mut String, t: TypeId, q: &str) {
-        if self.is_fix(t) {
+        // A variable-mode variant's payload has a variable-class layout, in
+        // which a bare `pad` inserts nothing (language §3.2, §3.5).
+        let vm_payload = matches!(self.ast.types[t].kind, TypeKind::Variant { .. })
+            && self
+                .field_runs(t)
+                .iter()
+                .any(|r| r.fields.iter().any(|f| f.is_pad && f.pad_size < 0));
+        if self.is_fix(t) && !vm_payload {
             let _ = writeln!(b, "    {q} += {};", self.fixed_size(t));
             return;
         }
