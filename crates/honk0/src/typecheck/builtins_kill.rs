@@ -416,10 +416,16 @@ impl<'a> TypeCheck<'a> {
         let Some(part_t) = part else {
             return true;
         };
-        if self.ast.functions[self.ast.fnspecs[spec].sf].is_nested
-            || self.ast.fnspecs[spec].is_fun_val
-        {
+        if self.ast.fnspecs[spec].is_fun_val {
             return true;
+        }
+        // A nested function's call voids an emptying only when it captures
+        // something: the holder or the array among it (§5.1).
+        if self.ast.functions[self.ast.fnspecs[spec].sf].is_nested {
+            let mut named = Vec::new();
+            if self.named_outside(spec, &mut named) || !named.is_empty() {
+                return true;
+            }
         }
         for (_, fb) in &self.ast.fnspecs[spec].fn_vals {
             if fb.fv.is_some() {
@@ -542,7 +548,11 @@ impl<'a> TypeCheck<'a> {
                             && wl.line > 0
                         {
                             let where_str = tc.where_line(wl);
-                            tc.error(c, format!("cannot {op} {what} while {vname} is still used: a reference into it was stored there at {where_str} (§5.1)"));
+                            // Named as the shrink writes its target, beside
+                            // the holder's other field (§5.1 rule 4).
+                            let written = tc.shrink_written(c, what);
+                            let vname = tc.holder_field_path(v, &written);
+                            tc.error(c, format!("cannot {op} {written} while {vname} is still used: a reference into it was stored there at {where_str} (§5.1)"));
                         }
                     }
                     if let Some((call, callee)) = tc.member_call_outside(v) {

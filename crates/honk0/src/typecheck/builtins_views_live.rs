@@ -223,16 +223,7 @@ impl<'a> TypeCheck<'a> {
                 && a.root == Some(ctx.root)
                 && let Some(holder) = self.caller_stored_holder(ctx.current, ctx.root, ctx.what)
             {
-                // As the shrink writes its target: `t.r.clear()`, `s.path = ..`.
-                let written = match &self.ast.nodes[ctx.at].kind {
-                    NodeKind::Call { callee, .. } => match &self.ast.nodes[*callee].kind {
-                        NodeKind::Dot { obj, .. } => Some(self.expr_str(*obj)),
-                        _ => None,
-                    },
-                    NodeKind::Assign { lhs, .. } => Some(self.expr_str(*lhs)),
-                    _ => None,
-                }
-                .unwrap_or_else(|| ctx.what.to_string());
+                let written = self.shrink_written(ctx.at, ctx.what);
                 let prefix = ctx
                     .prefix
                     .strip_suffix(ctx.what)
@@ -254,6 +245,20 @@ impl<'a> TypeCheck<'a> {
                 ));
             }
         }
+    }
+
+    /// As shrink `at` writes its target: `t.r` for `t.r.clear()`, `s.path`
+    /// for `s.path = ..`; else `what`.
+    pub fn shrink_written(&self, at: NodeId, what: &str) -> String {
+        match &self.ast.nodes[at].kind {
+            NodeKind::Call { callee, .. } => match &self.ast.nodes[*callee].kind {
+                NodeKind::Dot { obj, .. } => Some(self.expr_str(*obj)),
+                _ => None,
+            },
+            NodeKind::Assign { lhs, .. } => Some(self.expr_str(*lhs)),
+            _ => None,
+        }
+        .unwrap_or_else(|| what.to_string())
     }
 
     fn view_judges(
