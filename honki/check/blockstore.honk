@@ -1,0 +1,508 @@
+// Stores a block makes into what its home holds (language §5.1, §7.6):
+// every call of a function value is statically inlined, so a store the
+// block's body makes into a variable it captures, or through one of its
+// parameters into what the call that binds the block lends, is a store
+// record of that variable at the call. Each is recorded while the block's
+// instance is checked, as what it stores (atoms, below), and carried over
+// to the home's variables, found by declaration, once the call is.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .roots;
+import .places;
+import .expr;
+import .destroot;
+import .storesum;
+import .leafroot;
+import .infer;
+import .nested;
+import .funval;
+import .retroots;
+import .generic;
+
+// Prog.bstore: sextuples (block instance, destination kind, destination,
+// atom kind, x, y). A destination is a variable the block captures (its
+// snapshot x) or what its parameter x refers to or views.
+let BD_CAP: i64 = 0;
+let BD_PARAM: i64 = 1;
+let BA_ROOT: i64 = 0;    // the home's storage (depth x, name y)
+let BA_HELD: i64 = 1;    // what the home's variable (depth x, name y) holds
+let BA_PARAM: i64 = 2;   // what the block's parameter x refers to or views
+let BA_PHELD: i64 = 3;   // what that holds
+
+// Prog.bedge: quintuples (block instance, the instance calling it, the
+// block's parameter, the caller's parameter its argument is rooted at,
+// whether it is an element of that one's).
+
+fn bs_inst(g: Prog&) -> i64 { let c = g.cur; return if c >= 0 && g.fns[c].blk >= 0 { c } else { -1 }; }
+
+// The snapshot entry identifier e names in block instance c, captured
+// from its home directly, or -1.
+fn bs_cap(g: Prog&, c: i64, e: i64) -> i64 {
+    if g.nres[e] != R_UPVAL { return -1; }
+    let u = g.ncapture[e];
+    let fi = g.fns[c];
+    return if u >= fi.snap_first && u < fi.snap_first + fi.snap_n && !g.snaps[u].fnv { u } else { -1 };
+}
+
+fn bs_push(g: Prog&, c: i64, dk: i64, dx: i64, k: i64, x: i64, y: i64) {
+    var q = 0;
+    while q < g.bstore.len {
+        if g.bstore[q] == c && g.bstore[q + 1] == dk && g.bstore[q + 2] == dx && g.bstore[q + 3] == k && g.bstore[q + 4] == x && g.bstore[q + 5] == y { return; }
+        q += 6;
+    }
+    g.bstore.push(c); g.bstore.push(dk); g.bstore.push(dx); g.bstore.push(k); g.bstore.push(x); g.bstore.push(y);
+}
+
+// Root r as block instance c's body roots it (held: what that storage
+// holds). Its own storage dies before its home's (statestore.honk
+// reports a store of it); a parameter's or a captured variable's is the
+// call's or the home's.
+fn bs_root(g: Prog&, c: i64, dk: i64, dx: i64, r: Root, held: bool) {
+    if r.name < 0 || r.depth >= 1 { return; }
+    let fi = g.fns[c];
+    for j in 0..fi.n { if g.pinfo[fi.first + j].name == r.name { bs_push(g, c, dk, dx, if held { BA_PHELD } else { BA_PARAM }, j, 0); return; } }
+    let kind = if held { BA_HELD } else { BA_ROOT };
+    for i in fi.snap_first..fi.snap_first + fi.snap_n {
+        let s = g.snaps[i];
+        if !s.fnv && !s.is_ref && s.name == r.name { bs_push(g, c, dk, dx, kind, s.depth, r.name); return; }
+    }
+    for i in fi.snap_first..fi.snap_first + fi.snap_n {
+        let s = g.snaps[i];
+        if s.fnv || !s.is_ref { continue; }
+        if s.rname == r.name { bs_push(g, c, dk, dx, kind, s.rdepth, r.name); return; }
+        if s.rname2 == r.name { bs_push(g, c, dk, dx, kind, s.rdepth2, r.name); return; }
+    }
+    // (else storage the home does not name: not judged here)
+}
+
+// What a captured reference's storage holds, or (own) that storage.
+fn bs_capref(g: Prog&, c: i64, dk: i64, dx: i64, s: Scope, kind: i64) {
+    if s.rname >= 0 { bs_push(g, c, dk, dx, kind, s.rdepth, s.rname); }
+    if s.rname2 >= 0 { bs_push(g, c, dk, dx, kind, s.rdepth2, s.rname2); }
+}
+
+// The roots of value e (roots.honk root), a captured variable's named by
+// its declaration.
+fn bs_val(g: Prog&, a: hast::Ast&, c: i64, dk: i64, dx: i64, e: i64, depth: i64) {
+    if e < 0 || depth > 16 { return; }
+    let t = g.nty[e];
+    match a.nodes[e].e {
+        Ident _ => {
+            let u = bs_cap(g, c, e);
+            if u >= 0 {
+                let s = g.snaps[u];
+                if s.is_ref { bs_capref(g, c, dk, dx, s, BA_HELD); } else { bs_push(g, c, dk, dx, BA_HELD, s.depth, s.name); }
+                return;
+            }
+            let k = scope_of(g, e);
+            if k < 0 { return; }
+            let s = g.scopes[k];
+            // (a copy of what a reference names holds what its storage does)
+            bs_root(g, c, dk, dx, Root { depth: s.rdepth, name: s.rname }, s.is_ref);
+            bs_root(g, c, dk, dx, Root { depth: s.rdepth2, name: s.rname2 }, s.is_ref);
+            var x = if s.is_ref { -1 } else { s.xr };
+            while x >= 0 { bs_root(g, c, dk, dx, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, false); x = g.xroots[x + 2]; }
+            return;
+        },
+        Slice x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && (g.types[ot].k == TK.Slice || ot == g.t_str) { bs_val(g, a, c, dk, dx, x.obj, depth + 1); } else { bs_own(g, a, c, dk, dx, x.obj, depth + 1); }
+            return;
+        },
+        Index x => { bs_elems(g, a, c, dk, dx, x.obj, depth + 1); return; },
+        Dot d => { bs_val(g, a, c, dk, dx, d.obj, depth + 1); return; },
+        Unary u => { if u.op == htok::Kind.BitAnd { bs_own(g, a, c, dk, dx, u.expr, depth + 1); } return; },
+        Excl x => { bs_val(g, a, c, dk, dx, x.expr, depth + 1); return; },
+        As x => { bs_val(g, a, c, dk, dx, x.expr, depth + 1); return; },
+        ProofBy p => { bs_val(g, a, c, dk, dx, p.expr, depth + 1); return; },
+        If x => { bs_val(g, a, c, dk, dx, x.then_b, depth + 1); bs_val(g, a, c, dk, dx, x.else_b, depth + 1); return; },
+        ArrayLit x => {
+            let et = if t >= 0 && (g.types[t].k == TK.Array || g.types[t].k == TK.Arr || g.types[t].k == TK.Slice) { g.types[t].a } else { -1 };
+            let refel = et >= 0 && (g.types[et].k == TK.Ref || g.types[et].k == TK.Opt);
+            for i in 0..x.elems.n {
+                let y = hast::at(a, x.elems, i);
+                let yt = g.nty[y];
+                if g.nborrow[y] || (refel && is_place(g, a, y) && yt >= 0 && g.types[yt].k != TK.Ref && !g.nref[y]) { bs_own(g, a, c, dk, dx, y, depth + 1); } else { bs_val(g, a, c, dk, dx, y, depth + 1); }
+            }
+            if x.fill >= 0 { bs_val(g, a, c, dk, dx, x.fill, depth + 1); }
+            return;
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                if fi.val < 0 { continue; }
+                if g.nborrow[fi.val] || (is_place(g, a, fi.val) && !holds_view(g, g.nty[fi.val]) && ref_field(g, t, i, fi.val)) { bs_own(g, a, c, dk, dx, fi.val, depth + 1); } else { bs_val(g, a, c, dk, dx, fi.val, depth + 1); }
+            }
+            return;
+        },
+        _ => {},
+    }
+    bs_root(g, c, dk, dx, root(g, a, e), false);
+}
+
+// The storage place p is in (roots.honk owner).
+fn bs_own(g: Prog&, a: hast::Ast&, c: i64, dk: i64, dx: i64, p: i64, depth: i64) {
+    if depth > 16 { return; }
+    match a.nodes[p].e {
+        Ident _ => {
+            let u = bs_cap(g, c, p);
+            if u >= 0 {
+                let s = g.snaps[u];
+                if s.is_ref { bs_capref(g, c, dk, dx, s, BA_ROOT); } else { bs_push(g, c, dk, dx, BA_ROOT, s.depth, s.name); }
+                return;
+            }
+        },
+        Dot d => {
+            let ot = g.nty[d.obj];
+            if g.nref[p] || (ot >= 0 && g.types[ot].k == TK.Ref) { bs_val(g, a, c, dk, dx, d.obj, depth + 1); return; }
+            // (a root struct's component is storage of its own, roots.honk)
+            if !(ot >= 0 && g.types[ot].k == TK.Struct && g.structs[g.types[ot].a].root) { bs_own(g, a, c, dk, dx, d.obj, depth + 1); return; }
+        },
+        Index x => {
+            let ot = g.nty[x.obj];
+            if ot >= 0 && g.types[ot].k == TK.Slice { bs_val(g, a, c, dk, dx, x.obj, depth + 1); } else { bs_own(g, a, c, dk, dx, x.obj, depth + 1); }
+            return;
+        },
+        Excl x => { bs_own(g, a, c, dk, dx, x.expr, depth + 1); return; },
+        ProofBy x => { bs_own(g, a, c, dk, dx, x.expr, depth + 1); return; },
+        _ => {},
+    }
+    bs_root(g, c, dk, dx, owner(g, a, p), false);
+}
+
+// What the elements of array or slice x hold.
+fn bs_elems(g: Prog&, a: hast::Ast&, c: i64, dk: i64, dx: i64, x: i64, depth: i64) {
+    if depth > 16 { return; }
+    match a.nodes[x].e {
+        Ident _ => {
+            let view = is_slice_ty(g, g.nty[x]);
+            let u = bs_cap(g, c, x);
+            if u >= 0 {
+                let s = g.snaps[u];
+                if s.is_ref || view { bs_capref(g, c, dk, dx, s, BA_HELD); } else { bs_push(g, c, dk, dx, BA_HELD, s.depth, s.name); }
+                return;
+            }
+            let k = scope_of(g, x);
+            if k < 0 { return; }
+            let s = g.scopes[k];
+            if s.is_ref || view {
+                bs_root(g, c, dk, dx, Root { depth: s.rdepth, name: s.rname }, true);
+                bs_root(g, c, dk, dx, Root { depth: s.rdepth2, name: s.rname2 }, true);
+                return;
+            }
+        },
+        Slice y => { bs_elems(g, a, c, dk, dx, y.obj, depth + 1); return; },
+        _ => {},
+    }
+    bs_val(g, a, c, dk, dx, x, depth + 1);
+}
+
+// Whether place l stores into the storage a slice parameter, root node
+// pr, views: through its elements, not a reference or another view.
+fn bs_viewed(g: Prog&, a: hast::Ast&, l: i64, pr: i64) -> bool {
+    var q = l;
+    while q >= 0 {
+        match a.nodes[q].e {
+            Dot d => { if g.nref[q] { return false; } q = d.obj; },
+            Index x => {
+                if g.nref[q] { return false; }
+                if x.obj == pr { return is_slice_ty(g, g.nty[pr]); }
+                if g.nty[x.obj] >= 0 && g.types[settle(g, g.nty[x.obj])].k == TK.Slice { return false; }
+                q = x.obj;
+            },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
+// The destination place l is in, for the block being checked: a
+// variable it captures (kind BD_CAP) or what its parameter refers to or
+// views (BD_PARAM); kind -1 if neither. A reference's own rebinding
+// (rebind) stores into neither.
+fn bs_dest(g: Prog&, a: hast::Ast&, c: i64, l: i64, rebind: bool) -> i64, i64 {
+    let pr = place_root(a, l);
+    if pr < 0 { return -1, 0; }
+    // (a reference rebound in place is stored where the field or element
+    // holding it is)
+    var lp = l;
+    if rebind { match a.nodes[l].e { Dot d => { lp = d.obj; }, Index x => { lp = x.obj; }, _ => {} } }
+    let u = bs_cap(g, c, pr);
+    if u >= 0 {
+        if !own_path(g, a, lp) || (rebind && l == pr && g.snaps[u].is_ref) { return -1, 0; }
+        return BD_CAP, u;
+    }
+    let k = scope_of(g, pr);
+    if k < 0 { return -1, 0; }
+    let s = g.scopes[k];
+    if s.fnv || s.rdepth != 0 || s.rname != s.name { return -1, 0; }
+    let fi = g.fns[c];
+    for j in 0..fi.n {
+        if g.pinfo[fi.first + j].name != s.name { continue; }
+        if s.is_ref && own_path(g, a, lp) && !(rebind && l == pr) { return BD_PARAM, j; }
+        if !s.is_ref && bs_viewed(g, a, lp, pr) { return BD_PARAM, j; }
+    }
+    return -1, 0;
+}
+
+// A store, in the block being checked, of v into place l: mode 1 binds
+// v's storage (`.=`, a reference element), 2 copies the elements of v
+// (append), 0 copies v.
+fn bs_store(g: Prog&, a: hast::Ast&, l: i64, v: i64, mode: i64) {
+    let c = bs_inst(g);
+    if c < 0 || v < 0 || l < 0 || failed(g) { return; }
+    let dk, dx = bs_dest(g, a, c, l, mode == 1);
+    if dk < 0 { return; }
+    if mode == 1 { bs_own(g, a, c, dk, dx, v, 0); } else if mode == 2 { bs_elems(g, a, c, dk, dx, v, 0); } else { bs_val(g, a, c, dk, dx, v, 0); }
+}
+
+// A call, in the block being checked, of f with a store summary: what it
+// stores from parameter s into what parameter d refers to (storesum.honk
+// store_from_args), dx and sx the arguments.
+fn bs_summary(g: Prog&, a: hast::Ast&, f: i64, d: i64, dx: i64, s: i64, sx: i64) {
+    let c = bs_inst(g);
+    if c < 0 || failed(g) || s == d { return; }
+    let dk, di = bs_dest(g, a, c, strip_lend(a, dx), false);
+    if dk < 0 { return; }
+    let fi = g.fns[f];
+    let st = g.types[g.pinfo[fi.first + s].ty];
+    let px = strip_lend(a, sx);
+    if st.k != TK.Ref { if holds_view(g, g.pinfo[fi.first + s].ty) && may_elem(g, a, sx) { bs_val(g, a, c, dk, di, sx, 0); } return; }
+    if holds_view(g, st.a) { bs_val(g, a, c, dk, di, px, 0); return; }
+    let whole = is_arr(g, st.a) || g.types[settle(g, st.a)].k == TK.Array;
+    if is_place(g, a, px) && (via_element(g, a, px) || whole) { bs_own(g, a, c, dk, di, px, 0); }
+}
+
+// A call of block instance k from the instance being checked, with
+// arguments args: which of the caller's parameters each is rooted at.
+fn bs_edge(g: Prog&, a: hast::Ast&, k: i64, args: hast::List) {
+    let c = g.cur;
+    if c < 0 || k < 0 { return; }
+    let cf = g.fns[c];
+    for i in 0..args.n {
+        if i >= g.fns[k].n { break; }
+        let y = strip_lend(a, hast::at(a, args, i));
+        let pt = g.pinfo[g.fns[k].first + i].ty;
+        var elem = 0;
+        var r = static_root();
+        if g.types[pt].k == TK.Ref && is_place(g, a, y) { r = owner(g, a, y); }
+        else {
+            match a.nodes[y].e { Index x => { if is_slice_ty(g, g.nty[x.obj]) { elem = 1; r = root(g, a, x.obj); } }, _ => {} }
+            if elem == 0 { r = root(g, a, y); }
+        }
+        if r.depth != 0 || r.name < 0 { continue; }
+        for p in 0..cf.n {
+            if g.pinfo[cf.first + p].name != r.name { continue; }
+            var q = 0;
+            var seen = false;
+            while q < g.bedge.len { if g.bedge[q] == k && g.bedge[q + 1] == c && g.bedge[q + 2] == i && g.bedge[q + 3] == p && g.bedge[q + 4] == elem { seen = true; } q += 5; }
+            if !seen { g.bedge.push(k); g.bedge.push(c); g.bedge.push(i); g.bedge.push(p); g.bedge.push(elem); }
+        }
+    }
+}
+
+// The home's variable (not one of the scopes a call's body opened) named
+// by declaration name at depth, or -1.
+fn bs_home(g: Prog&, name: i64, depth: i64, is_ref: bool) -> i64 {
+    var i = g.scopes.len - 1;
+    while i >= g.sfloor { let s = g.scopes[i]; if !s.fnv && s.name == name && s.depth == depth && s.is_ref == is_ref { return i; } i--; }
+    return -1;
+}
+
+fn bs_add(out: i64[>..]&, r: Root) { if r.name >= 0 { out.push(r.depth); out.push(r.name); } }
+
+// What the home's variable r holds now: its roots; r itself where no
+// variable of the home is r (a parameter's storage, holding what its
+// caller's does).
+fn bs_held(g: Prog&, r: Root, out: i64[>..]&) {
+    if r.name < 0 { return; }
+    let k = bs_home(g, r.name, r.depth, false);
+    if k < 0 { bs_add(out, r); return; }
+    let s = g.scopes[k];
+    bs_add(out, Root { depth: s.rdepth, name: s.rname });
+    bs_add(out, Root { depth: s.rdepth2, name: s.rname2 });
+    var x = s.xr;
+    while x >= 0 { bs_add(out, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+}
+
+// What argument x, given for parameter type pt, refers to or views.
+fn bs_arg(g: Prog&, a: hast::Ast&, x: i64, pt: i64, out: i64[>..]&) {
+    let px = strip_lend(a, x);
+    let xt = g.nty[px];
+    let arr = xt >= 0 && (g.types[settle(g, xt)].k == TK.Array || is_arr(g, settle(g, xt)));
+    if is_place(g, a, px) && (g.types[pt].k == TK.Ref || arr) { bs_add(out, owner(g, a, px)); return; }
+    match a.nodes[px].e {
+        Ident _ => { let k = scope_of(g, px); if k >= 0 && !g.scopes[k].is_ref { bs_held(g, Root { depth: g.scopes[k].depth, name: g.scopes[k].name }, out); return; } },
+        _ => {},
+    }
+    bs_add(out, root(g, a, px));
+}
+
+// The home's roots of atom (kind, x, y) of block instance k, called by
+// instance f (recv, args the home's call of it).
+fn bs_atom(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List, kind: i64, x: i64, y: i64, out: i64[>..]&) {
+    if kind == BA_ROOT { bs_add(out, Root { depth: x, name: y }); return; }
+    if kind == BA_HELD { bs_held(g, Root { depth: x, name: y }, out); return; }
+    // (a parameter's: what each call of the block from f gives it)
+    var q = 0;
+    while q < g.bedge.len {
+        if g.bedge[q] == k && g.bedge[q + 1] == f && g.bedge[q + 2] == x {
+            let p = g.bedge[q + 3];
+            let ax = arg_at(a, recv, args, p);
+            if ax >= 0 {
+                let pt = g.pinfo[g.fns[f].first + p].ty;
+                if kind == BA_PARAM && g.bedge[q + 4] == 0 { bs_arg(g, a, ax, pt, out); }
+                else {
+                    var mid: i64[>..] = [];
+                    bs_arg(g, a, ax, pt, mid);
+                    var i = 0;
+                    while i < mid.len { bs_held(g, Root { depth: mid[i], name: mid[i + 1] }, out); i += 2; }
+                }
+            }
+        }
+        q += 5;
+    }
+}
+
+// Home variable h holds what roots (pairs) name now: a store record, or
+// through a reference, one of each holder it may name (destroot.honk).
+fn bs_put(g: Prog&, h: i64, roots: i64[>..]&) {
+    if h < 0 { return; }
+    var i = 0;
+    while i < roots.len {
+        let r = Root { depth: roots[i], name: roots[i + 1] };
+        if g.scopes[h].is_ref { store_candidates(g, g.scopes[h], r); } else { add_store(g, h, r); }
+        i += 2;
+    }
+}
+
+// Destination (dk, dx) of block instance k, in the home.
+fn bs_into(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List, dk: i64, dx: i64, roots: i64[>..]&) {
+    if dk == BD_CAP { let s = g.snaps[dx]; bs_put(g, bs_home(g, s.name, s.depth, s.is_ref), roots); return; }
+    var q = 0;
+    while q < g.bedge.len {
+        if g.bedge[q] == k && g.bedge[q + 1] == f && g.bedge[q + 2] == dx && g.bedge[q + 4] == 0 {
+            let ax = arg_at(a, recv, args, g.bedge[q + 3]);
+            if ax >= 0 {
+                let pt = g.pinfo[g.fns[f].first + g.bedge[q + 3]].ty;
+                if g.types[pt].k == TK.Ref {
+                    let hr = place_root(a, strip_lend(a, ax));
+                    if hr >= 0 { bs_put(g, scope_of(g, hr), roots); }
+                } else {
+                    var mid: i64[>..] = [];
+                    bs_arg(g, a, ax, pt, mid);
+                    var i = 0;
+                    while i < mid.len { bs_put(g, bs_home(g, mid[i + 1], mid[i], false), roots); i += 2; }
+                }
+            }
+        }
+        q += 5;
+    }
+}
+
+// A call of instance f (recv, args, trailing) from the function being
+// checked: the stores of each block it binds, checked by now, are this
+// function's (§5.1, §7.6).
+fn block_stores(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, trailing: i64) {
+    if g.bstore.len == 0 || failed(g) { return; }
+    for i in 0..args.n + 1 {
+        let n = if i < args.n { hast::at(a, args, i) } else { trailing };
+        if n < 0 { continue; }
+        match a.nodes[n].e { FunVal _ => {}, _ => { continue; } }
+        for bi in 0..g.blks.len {
+            if g.blks[bi].node != n || g.blks[bi].outer != g.cur { continue; }
+            for k in 0..g.fns.len {
+                if g.fns[k].blk != bi { continue; }
+                var q = 0;
+                while q < g.bstore.len {
+                    if g.bstore[q] == k {
+                        var out: i64[>..] = [];
+                        bs_atom(g, a, k, f, recv, args, g.bstore[q + 3], g.bstore[q + 4], g.bstore[q + 5], out);
+                        if out.len > 0 { bs_into(g, a, k, f, recv, args, g.bstore[q + 1], g.bstore[q + 2], out); }
+                    }
+                    q += 6;
+                }
+            }
+        }
+    }
+}
+
+// Whether block literal b may store: it assigns, or calls a method or a
+// function of two arguments or more (a store summary's, storesum.honk).
+// (Its nodes precede it, each within its text.)
+fn bs_may_store(a: hast::Ast&, b: i64) -> bool {
+    let lo = a.nodes[b].pos;
+    let hi = a.nodes[b].end;
+    var k = b - 1;
+    while k >= 0 && a.nodes[k].pos >= lo && a.nodes[k].end <= hi {
+        match a.nodes[k].e {
+            Assign _ => { return true; },
+            Call c => {
+                match a.nodes[c.callee].e { Dot _ => { if c.args.n >= 1 { return true; } }, _ => { if c.args.n >= 2 { return true; } } }
+            },
+            _ => {},
+        }
+        k--;
+    }
+    return false;
+}
+
+// Whether function hf's check is under way around a callee checked at
+// its call (bs_now): a block it writes stores into it at that call.
+fn bs_home_live(g: Prog&, hf: i64) -> bool {
+    var i = 0;
+    while i < g.bnow.len { if g.bnow[i] >= 0 && g.bnow[i + 1] == hf { return true; } i += 2; }
+    return false;
+}
+
+// Instance f, which a call binds a block literal to (args, trailing),
+// checked at the call unless it is checked or being checked already: the
+// block runs inside it, where it is written (§7.6), and its stores are
+// the caller's there (block_stores).
+fn bs_now(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::List, trailing: i64) {
+    if failed(g) || g.fns[f].tmpl < 0 || g.fns[f].infer != 0 || g.fns[f].blk >= 0 || rs_skipped(g, f) { return; }
+    // (not where a block's return would see a result still inferred, or
+    // a handler or member being checked: there it is checked later, and
+    // its stores are not on record here)
+    if g.ret < 0 || g.ctl_m >= 0 || g.ctl_md >= 0 || g.ctl_han >= 0 || g.ctl_resume >= 0 || g.ctl_with >= 0 || g.in_dflt != 0 || g.no_up != 0 { return; }
+    var lit = trailing >= 0 && bs_may_store(a, trailing);
+    for i in 0..args.n { match a.nodes[hast::at(a, args, i)].e { FunVal _ => { lit = lit || bs_may_store(a, hast::at(a, args, i)); }, _ => {} } }
+    if !lit { return; }
+    // (pairs: the instance, and the function whose check it interrupts)
+    var slot = -1;
+    var i = 0;
+    while i < g.bnow.len { if g.bnow[i] == f { return; } if g.bnow[i] < 0 { slot = i; } i += 2; }
+    if slot < 0 { slot = g.bnow.len; g.bnow.push(-1); g.bnow.push(-1); }
+    g.bnow[slot] = f;
+    g.bnow[slot + 1] = g.cur;
+    let s = save_check_state(g);
+    // (the caller's scopes and live operands are put out of reach, named
+    // by nothing: checked later, f would not see them)
+    // (on Prog, never shrunk: f may call back into this caller, §7.8)
+    let hm = g.bhide.len;
+    let om = g.bhops.len;
+    for i in 0..g.scopes.len { g.bhide.push(g.scopes[i]); g.scopes[i].name = -2; g.scopes[i].rname = -2; g.scopes[i].rname2 = -2; g.scopes[i].xr = -1; g.scopes[i].fnv = false; g.scopes[i].ty = g.t_unit; }
+    for i in 0..g.liveops.len { g.bhops.push(g.liveops[i]); }
+    var q = 1;
+    while q < g.liveops.len { g.liveops[q] = -2; q += 4; }
+    let mark = g.scopes.len;
+    let lmark = g.liveops.len;
+    let ra = g.rs_at;
+    g.sfloor = mark;
+    g.cenv_hi = 0;
+    g.in_cfx = false;
+    g.rs_at = f;
+    let lo, hi = inst_env(g, a, f);
+    check_inferring(g, a, src, f);
+    pop_env(g, lo, hi);
+    g.scopes.resize(mark);
+    for i in 0..mark { g.scopes[i] = g.bhide[hm + i]; }
+    g.liveops.resize(lmark);
+    for i in 0..lmark { g.liveops[i] = g.bhops[om + i]; }
+    restore_check_state(g, s);
+    if !failed(g) { g.rs_at = ra; }
+    g.bnow[slot] = -1;
+    g.bnow[slot + 1] = -1;
+}
