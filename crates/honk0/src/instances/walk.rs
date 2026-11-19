@@ -43,6 +43,12 @@ impl Ctx<'_> {
     }
 
     pub fn walk(&mut self, n: NodeId, env: &Env) {
+        if let NodeKind::WithExpr { inline_tyargs, .. } = self.ast.nodes[n].kind.clone() {
+            let args = inline_tyargs.into_iter().map(|t| self.subst(t, env)).collect();
+            if let NodeKind::WithExpr { inline_tyargs, .. } = &mut self.ast.nodes[n].kind {
+                *inline_tyargs = args;
+            }
+        }
         if let Some(g) = self.ast.surface.with_instances.get(&n).cloned() {
             return self.install(n, g, env);
         }
