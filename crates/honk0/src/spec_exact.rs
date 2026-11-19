@@ -454,6 +454,19 @@ impl Exact {
                 for &i in &inits {
                     self.walk(ast, i, env);
                 }
+                // An `ensures`' `old(e)`, bound at entry: spec code, so exact.
+                if ty.is_none()
+                    && names.len() == 1
+                    && inits.len() == 1
+                    && names[0].starts_with("#honk_contract_old_")
+                    && let Some((n, st)) = self.spec_value(ast, inits[0], env)
+                {
+                    if let NodeKind::VarDecl { inits, .. } = &mut ast.nodes[id].kind {
+                        inits[0] = n;
+                    }
+                    env.vars.push((names[0].clone(), st));
+                    return;
+                }
                 let st = match ty {
                     Some(t) => st_of(ast, t),
                     None if names.len() == 1 && inits.len() == 1 => infer(ast, inits[0], env),
@@ -555,6 +568,25 @@ impl Exact {
         self.used = false;
         let v = self.ex(ast, id, &mut env2).ok()?;
         (v.st == St::Bool && self.used).then_some(v.node)
+    }
+
+    /// A spec value bound by executable code: exactly, where that differs.
+    fn spec_value(&mut self, ast: &mut Ast, id: NodeId, env: &Env) -> Option<(NodeId, St)> {
+        let mut env2 = Env {
+            vars: env.vars.clone(),
+        };
+        self.used = false;
+        let v = self.ex(ast, id, &mut env2).ok()?;
+        let v = if v.st == St::CInt {
+            V {
+                node: self.to_int(ast, &v).ok()?,
+                st: St::Int,
+                k: 0,
+            }
+        } else {
+            v
+        };
+        (self.used && v.st.exact()).then_some((v.node, v.st))
     }
 
     fn to_int(&mut self, ast: &mut Ast, v: &V) -> Fail<NodeId> {
