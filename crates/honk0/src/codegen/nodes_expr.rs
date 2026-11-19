@@ -295,7 +295,13 @@ impl<'a> CodeGen<'a> {
                         self.fail(ln, "variant constant in a non-fixed context reached GenX");
                     }
                     let (mut tv, tc) = (self.t(), self.tag_const(ei, vc));
-                    self.fixed_local(et_id, &mut tv, "", false);
+                    // Zeroed where the other variants' payloads leave bytes a copy reads.
+                    let init = if self.has_uninit_slots(et_id) {
+                        "{0}"
+                    } else {
+                        ""
+                    };
+                    self.fixed_local(et_id, &mut tv, init, false);
                     self.l(format!("{tv}.tag = {tc};"));
                     return tv;
                 }

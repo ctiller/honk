@@ -1,6 +1,6 @@
 //! Gate: every positive acceptance program, compiled through emitted C99 and
 //! the native toolchain under the repository's strict flags, matches its oracle;
-//! and the standalone `.c` form of a sample compiles under the same flags.
+//! and the standalone `.c` form of a sample compiles under the same flags at -O1.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +45,7 @@ fn standalone_c_compiles_under_strict_flags() {
         "crates/honk0/tests/fixtures/stdlib_json.honk",
         "tests/tools/build_runtime_extern.honk",
         "tests/codegen/unused_slice_parameters.honk",
+        "tests/tools/build_payloadless_variant_copies.honk",
     ]
     .iter()
     .enumerate()
@@ -61,6 +62,9 @@ fn standalone_c_compiles_under_strict_flags() {
         assert!(built.status.success(), "{case}: honk0 build -o .c failed");
         let cc_out = Command::new(&cc)
             .args(honk0::toolchain::CC_STRICT)
+            // Optimized, as native builds are: some warnings (maybe-uninitialized)
+            // need the optimizer's data flow.
+            .arg("-O1")
             .arg("-c")
             .arg(&c_path)
             .arg("-o")
