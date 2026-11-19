@@ -27,5 +27,4 @@ Fix: apply §5.1's liveness rule only to resizable arrays, and let
 after a shrink. `range_index`: settle containment (length, so the abort
 stands, or capacity, so it returns 1). Whole assignment: say whether
 retained references survive it (then the same) or not (then reject it
-as §5.1 does `a = ...`). Each needs a case; `trim_memory` then also
-needs fuel (`docs/findings/cases-fuel-without-timeout.md`).
+as §5.1 does `a = ...`). Each needs a case.
