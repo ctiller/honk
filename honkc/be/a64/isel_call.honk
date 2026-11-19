@@ -1,0 +1,189 @@
+// A64 instruction selection of the calling convention (demand/
+// be_a64_isel.honk, AAPCS64): the entry block's arguments, returns, and
+// calls, direct and indirect.
+namespace a64;
+import demand.be_a64;
+import demand.be_a64_isel;
+import demand.be_ir;
+import be.types;
+import demand.be_ra;
+import .isel;
+
+// Where each of the types tys goes: an ra register (X0..X7 for ints,
+// V0..V7 for floats, in order), or -1 and an offset (8-byte slots in
+// order) in the stack or result area. Returns the area's bytes.
+fn classify(tys: ir::Run, regs: i64[>..]&, offs: i64[>..]&) -> i64 / { ir::Ir } {
+    var ni = 0;
+    var nf = 0;
+    var off = 0;
+    for k in 0..tys.n {
+        let t = ir::Ir::tys()[tys.first + k];
+        if be::ty_is_float(t) && nf < 8 {
+            regs.push(vreg(nf));
+            offs.push(-1);
+            nf++;
+        } else if !be::ty_is_float(t) && ni < 8 {
+            regs.push(xreg(ni));
+            offs.push(-1);
+            ni++;
+        } else {
+            regs.push(-1);
+            offs.push(off);
+            off += 8;
+        }
+    }
+    return off;
+}
+
+// The access of an 8-byte slot holding a value of type t.
+fn slot_acc(t: be::Ty) -> Acc {
+    return match t {
+        F32 => Acc.S,
+        F64 => Acc.D,
+        _ => Acc.X,
+    };
+}
+
+fn round16(x: i64) -> i64 {
+    return (x + 15) / 16 * 16;
+}
+
+// Block 0: the arguments arrive (Args, LoadArg) and jump to the IR entry.
+fn lower_entry(vc: ra::Func&, vf: VFunc&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[vf.func];
+    let s = ir::Ir::sigs()[fr.sig];
+    var regs: i64[>..] = [];
+    var offs: i64[>..] = [];
+    classify(s.params, regs, offs);
+    var rregs: i64[>..] = [];
+    var roffs: i64[>..] = [];
+    let mem = classify(s.results, rregs, roffs);
+    ra::new_block(vc);
+    var vals: i64[>..] = [];
+    for k in 0..s.params.n {
+        vals.push(ra::new_vreg(vc, class_of(ir::Ir::tys()[s.params.first + k])));
+    }
+    put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.Args });
+    for k in 0..s.params.n {
+        if regs[k] >= 0 {
+            ra::def_fixed(vc, vals[k], regs[k]);
+        }
+    }
+    if mem > 0 {
+        vf.retptr = new_int(vc);
+        ra::def_fixed(vc, vf.retptr, xreg(8));
+    }
+    for k in 0..s.params.n {
+        if regs[k] < 0 {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.LoadArg, acc: slot_acc(ir::Ir::tys()[s.params.first + k]), imm: offs[k] });
+            ra::def_reg(vc, vals[k]);
+        }
+    }
+    put(vc, vf, ra::InsnKind.Branch, MInst { op: MOp.Jump, e0: vc.edges.len, nedges: 1 });
+    let e = ra::add_edge(vc, 0, 1);
+    for v in vals {
+        ra::add_arg(vc, e, v);
+    }
+}
+
+fn lower_return(vc: ra::Func&, vf: VFunc&, i: i64) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[vf.func];
+    let s = ir::Ir::sigs()[fr.sig];
+    var regs: i64[>..] = [];
+    var offs: i64[>..] = [];
+    classify(s.results, regs, offs);
+    for k in 0..s.results.n {
+        if regs[k] < 0 {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.StoreRet, acc: slot_acc(ir::Ir::tys()[s.results.first + k]), imm: offs[k] });
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, k)));
+            ra::use_reg(vc, vf.retptr);
+        }
+    }
+    put(vc, vf, ra::InsnKind.Ret, MInst { op: MOp.Ret });
+    for k in 0..s.results.n {
+        if regs[k] >= 0 {
+            ra::use_fixed(vc, vr(vc, vf, ir::arg(i, k)), regs[k]);
+        }
+    }
+}
+
+// The registers a call clobbers: the allocatable caller-saved ones.
+fn clobber_caller_saved(vc: ra::Func&) {
+    for n in 0..16 {
+        ra::clobber(vc, xreg(n));
+    }
+    for n in 0..8 {
+        ra::clobber(vc, vreg(n));
+    }
+    for n in 16..31 {
+        ra::clobber(vc, vreg(n));
+    }
+}
+
+fn lower_call(vc: ra::Func&, vf: VFunc&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let ind = n.op == ir::Op.CallIndirect;
+    let sig = if ind {
+        ir::Ir::sigrefs()[n.ref]
+    } else {
+        ir::Ir::funcs()[n.ref].sig
+    };
+    let s = ir::Ir::sigs()[sig];
+    let skip = if ind {
+        1
+    } else {
+        0
+    };
+    var regs: i64[>..] = [];
+    var offs: i64[>..] = [];
+    let out = classify(s.params, regs, offs);
+    if round16(out) > vf.out_size {
+        vf.out_size = round16(out);
+    }
+    var rregs: i64[>..] = [];
+    var roffs: i64[>..] = [];
+    let mem = classify(s.results, rregs, roffs);
+    if round16(mem) > vf.ret_size {
+        vf.ret_size = round16(mem);
+    }
+    for k in 0..s.params.n {
+        if regs[k] < 0 {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.StoreArg, acc: slot_acc(ir::Ir::tys()[s.params.first + k]), imm: offs[k] });
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, skip + k)));
+        }
+    }
+    var p = -1;
+    if mem > 0 {
+        p = new_int(vc);
+        put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.RetAddr });
+        ra::def_reg(vc, p);
+    }
+    put(vc, vf, ra::InsnKind.Normal, MInst { op: if ind {
+        MOp.CallInd
+    } else {
+        MOp.Call
+    }, sym: n.ref });
+    if ind {
+        ra::use_reg(vc, vr(vc, vf, ir::arg(i, 0)));
+    }
+    for k in 0..s.params.n {
+        if regs[k] >= 0 {
+            ra::use_fixed(vc, vr(vc, vf, ir::arg(i, skip + k)), regs[k]);
+        }
+    }
+    if p >= 0 {
+        ra::use_fixed(vc, p, xreg(8));
+    }
+    for k in 0..s.results.n {
+        if rregs[k] >= 0 {
+            ra::def_fixed(vc, vr(vc, vf, ir::res(i, k)), rregs[k]);
+        }
+    }
+    clobber_caller_saved(vc);
+    for k in 0..s.results.n {
+        if rregs[k] < 0 {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.LoadRet, acc: slot_acc(ir::Ir::tys()[s.results.first + k]), imm: roffs[k] });
+            ra::def_reg(vc, vr(vc, vf, ir::res(i, k)));
+        }
+    }
+}

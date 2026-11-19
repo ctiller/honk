@@ -1,0 +1,577 @@
+// A64 instruction selection of the IR's value instructions (demand/
+// be_a64_isel.honk): arithmetic, bits, comparisons as values, conversions,
+// floats and memory. Narrow ints are extended where their upper bits
+// would show (isel.honk).
+namespace a64;
+import demand.be_a64;
+import demand.be_a64_isel;
+import demand.be_ir;
+import be.types;
+import demand.be_ra;
+import .isel;
+
+fn mi(op: MOp, w: Width) -> MInst {
+    return MInst { op: op, w: w };
+}
+
+fn alu(op: MOp, a: Alu, w: Width) -> MInst {
+    return MInst { op: op, alu: a, w: w };
+}
+
+fn falu(op: MOp, a: Alu, fs: FSz) -> MInst {
+    return MInst { op: op, alu: a, fs: fs };
+}
+
+// rd = rn op #imm.
+fn put_ri(vc: ra::Func&, vf: VFunc&, a: Alu, w: Width, rd: i64, rn: i64, imm: i64) {
+    put_rr(vc, vf, MInst { op: MOp.AluImm, alu: a, w: w, imm: imm }, rd, rn);
+}
+
+fn put_move(vc: ra::Func&, vf: VFunc&, rd: i64, rn: i64) {
+    put(vc, vf, ra::InsnKind.Move, MInst { op: MOp.Move });
+    ra::def_reg(vc, rd);
+    ra::use_reg(vc, rn);
+}
+
+fn lower_op(vc: ra::Func&, vf: VFunc&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if n.results.n == 0 {
+        lower_mem(vc, vf, i);
+        return;
+    }
+    let rd = vr(vc, vf, ir::res(i, 0));
+    let t = ir::ty_of(ir::res(i, 0));
+    let w = wid(t);
+    match n.op {
+        Iconst => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.MovImm, w: w, imm: n.imm });
+            ra::def_reg(vc, rd);
+        },
+        F32const,
+        F64const => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.FImm, fs: fsz(t), imm: n.imm });
+            ra::def_reg(vc, rd);
+        },
+        Iadd,
+        Isub => {
+            lower_addsub(vc, vf, i, rd);
+        },
+        Imul => {
+            put_rrr(vc, vf, alu(MOp.Alu3, Alu.Mul, w), rd, vr(vc, vf, ir::arg(i, 0)), vr(vc, vf, ir::arg(i, 1)));
+        },
+        Umulhi,
+        Smulhi => {
+            lower_mulhi(vc, vf, i, rd);
+        },
+        Sdiv,
+        Udiv,
+        Srem,
+        Urem => {
+            lower_div(vc, vf, i, rd);
+        },
+        Smin,
+        Smax,
+        Umin,
+        Umax => {
+            let cc = match n.op {
+                Smin => ir::Cond.Slt,
+                Smax => ir::Cond.Sgt,
+                Umin => ir::Cond.Ult,
+                _ => ir::Cond.Ugt,
+            };
+            let c = icmp_spec(vc, vf, cc, ir::arg(i, 0), ir::arg(i, 1), false);
+            put(vc, vf, ra::InsnKind.Normal, with_cmp(MInst { op: MOp.CSel, w: w }, c));
+            ra::def_reg(vc, rd);
+            cmp_uses(vc, c);
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 0)));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 1)));
+        },
+        Band,
+        Bor,
+        Bxor => {
+            let a = match n.op {
+                Band => Alu.And,
+                Bor => Alu.Orr,
+                _ => Alu.Eor,
+            };
+            let x = vr(vc, vf, ir::arg(i, 0));
+            if folds_const(i, 1) {
+                let isc, k = const_of(ir::arg(i, 1));
+                put_ri(vc, vf, a, w, rd, x, logic_imm(t, k) as! i64);
+            } else {
+                put_rrr(vc, vf, alu(MOp.Alu3, a, w), rd, x, vr(vc, vf, ir::arg(i, 1)));
+            }
+        },
+        Ishl,
+        Ushr,
+        Sshr => {
+            lower_shift(vc, vf, i, rd);
+        },
+        Rotl,
+        Rotr => {
+            lower_rot(vc, vf, i, rd);
+        },
+        Ineg => {
+            put_rr(vc, vf, alu(MOp.Alu2, Alu.Neg, w), rd, vr(vc, vf, ir::arg(i, 0)));
+        },
+        Bnot => {
+            put_rr(vc, vf, alu(MOp.Alu2, Alu.Mvn, w), rd, vr(vc, vf, ir::arg(i, 0)));
+        },
+        Iabs => {
+            put_rr(vc, vf, alu(MOp.Alu2, Alu.Abs, w), rd, ext_val(vc, vf, ir::arg(i, 0), true));
+        },
+        Clz,
+        Ctz,
+        Popcnt => {
+            lower_bits(vc, vf, i, rd);
+        },
+        SaddOverflow,
+        UaddOverflow,
+        SsubOverflow,
+        UsubOverflow,
+        SmulOverflow,
+        UmulOverflow => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.Overflow, w: w, iop: n.op, ty: t });
+            ra::early_def_reg(vc, rd);
+            ra::early_def_reg(vc, vr(vc, vf, ir::res(i, 1)));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 0)));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 1)));
+            ra::early_def_reg(vc, new_int(vc));
+        },
+        Icmp,
+        Fcmp => {
+            let c = if n.op == ir::Op.Icmp {
+                icmp_spec(vc, vf, n.cc, ir::arg(i, 0), ir::arg(i, 1), folds_const(i, 1))
+            } else {
+                fcmp_spec(vc, vf, n.cc, ir::arg(i, 0), ir::arg(i, 1))
+            };
+            put(vc, vf, ra::InsnKind.Normal, with_cmp(MInst { op: MOp.CSet, w: Width.W }, c));
+            ra::def_reg(vc, rd);
+            cmp_uses(vc, c);
+        },
+        _ => {
+            lower_conv(vc, vf, i, rd, t);
+        },
+    }
+}
+
+fn lower_addsub(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let w = wid(t);
+    let x = vr(vc, vf, ir::arg(i, 0));
+    let add = n.op == ir::Op.Iadd;
+    if !folds_const(i, 1) {
+        put_rrr(vc, vf, alu(MOp.Alu3, if add {
+            Alu.Add
+        } else {
+            Alu.Sub
+        }, w), rd, x, vr(vc, vf, ir::arg(i, 1)));
+        return;
+    }
+    let isc, k = const_of(ir::arg(i, 1));
+    let z = zext(k, tbits(t));
+    if imm12_ok(z) {
+        put_ri(vc, vf, if add {
+            Alu.Add
+        } else {
+            Alu.Sub
+        }, w, rd, x, z);
+    } else {
+        put_ri(vc, vf, if add {
+            Alu.Sub
+        } else {
+            Alu.Add
+        }, w, rd, x, 0 - sext(k, tbits(t)));
+    }
+}
+
+fn rd_value(i: i64) -> i64 / { ir::Ir } {
+    return ir::res(i, 0);
+}
+
+fn lower_mulhi(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let signed = n.op == ir::Op.Smulhi;
+    if t == be::Ty.I64 {
+        put_rrr(vc, vf, alu(MOp.Alu3, if signed {
+            Alu.Smulh
+        } else {
+            Alu.Umulh
+        }, Width.X), rd, vr(vc, vf, ir::arg(i, 0)), vr(vc, vf, ir::arg(i, 1)));
+        return;
+    }
+    let pw = if t == be::Ty.I32 {
+        Width.X
+    } else {
+        Width.W
+    };
+    let bits = tbits(t);
+    let a = extend(vc, vf, vr(vc, vf, ir::arg(i, 0)), bits, signed, pw);
+    let b = extend(vc, vf, vr(vc, vf, ir::arg(i, 1)), bits, signed, pw);
+    let p = new_int(vc);
+    put_rrr(vc, vf, alu(MOp.Alu3, Alu.Mul, pw), p, a, b);
+    put_ri(vc, vf, Alu.Lsr, pw, rd, p, bits);
+}
+
+fn lower_div(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let w = wid(t);
+    let signed = n.op == ir::Op.Sdiv || n.op == ir::Op.Srem;
+    let a = ext_val(vc, vf, ir::arg(i, 0), signed);
+    let b = ext_val(vc, vf, ir::arg(i, 1), signed);
+    let z = Cmp { ck: CmpKind.Test, cw: w, cimm: 0, cc: Cond.Eq, a: b };
+    put(vc, vf, ra::InsnKind.Normal, with_cmp(MInst { op: MOp.TrapIf, trap: ir::TRAP_INT_DIVZ }, z));
+    cmp_uses(vc, z);
+    if n.op == ir::Op.Sdiv {
+        put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.DivCheck, w: w, imm: tbits(t), trap: ir::TRAP_INT_OVF });
+        ra::use_reg(vc, a);
+        ra::use_reg(vc, b);
+    }
+    let d = if signed {
+        Alu.Sdiv
+    } else {
+        Alu.Udiv
+    };
+    if n.op == ir::Op.Sdiv || n.op == ir::Op.Udiv {
+        put_rrr(vc, vf, alu(MOp.Alu3, d, w), rd, a, b);
+        return;
+    }
+    let q = new_int(vc);
+    put_rrr(vc, vf, alu(MOp.Alu3, d, w), q, a, b);
+    put(vc, vf, ra::InsnKind.Normal, alu(MOp.Alu4, Alu.Msub, w));
+    ra::def_reg(vc, rd);
+    ra::use_reg(vc, q);
+    ra::use_reg(vc, b);
+    ra::use_reg(vc, a);
+}
+
+fn lower_shift(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let w = wid(t);
+    let bits = tbits(t);
+    let a = match n.op {
+        Ishl => Alu.Lsl,
+        Ushr => Alu.Lsr,
+        _ => Alu.Asr,
+    };
+    let src = if n.op == ir::Op.Ishl {
+        vr(vc, vf, ir::arg(i, 0))
+    } else {
+        ext_val(vc, vf, ir::arg(i, 0), n.op == ir::Op.Sshr)
+    };
+    if folds_const(i, 1) {
+        let isc, x = const_of(ir::arg(i, 1));
+        let k = x & (bits - 1);
+        if k == 0 {
+            put_move(vc, vf, rd, vr(vc, vf, ir::arg(i, 0)));
+        } else {
+            put_ri(vc, vf, a, w, rd, src, k);
+        }
+        return;
+    }
+    var amt = vr(vc, vf, ir::arg(i, 1));
+    if bits < 32 {
+        let m = new_int(vc);
+        put_ri(vc, vf, Alu.And, Width.W, m, amt, bits - 1);
+        amt = m;
+    }
+    put_rrr(vc, vf, alu(MOp.Alu3, a, w), rd, src, amt);
+}
+
+fn lower_rot(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let w = wid(t);
+    let bits = tbits(t);
+    let left = n.op == ir::Op.Rotl;
+    let folded = folds_const(i, 1);
+    var k = 0;
+    if folded {
+        let isc, x = const_of(ir::arg(i, 1));
+        k = x & (bits - 1);
+        if k == 0 {
+            put_move(vc, vf, rd, vr(vc, vf, ir::arg(i, 0)));
+            return;
+        }
+    }
+    if bits >= 32 {
+        let x = vr(vc, vf, ir::arg(i, 0));
+        if folded {
+            put_ri(vc, vf, Alu.Ror, w, rd, x, if left {
+                bits - k
+            } else {
+                k
+            });
+            return;
+        }
+        var amt = vr(vc, vf, ir::arg(i, 1));
+        if left {
+            let m = new_int(vc);
+            put_rr(vc, vf, alu(MOp.Alu2, Alu.Neg, w), m, amt);
+            amt = m;
+        }
+        put_rrr(vc, vf, alu(MOp.Alu3, Alu.Ror, w), rd, x, amt);
+        return;
+    }
+    // narrow: (z >> k) | (z << (bits - k)) for rotr, the mirror for rotl
+    let z = ext_val(vc, vf, ir::arg(i, 0), false);
+    let r1 = new_int(vc);
+    let r2 = new_int(vc);
+    let first = if left {
+        Alu.Lsl
+    } else {
+        Alu.Lsr
+    };
+    let second = if left {
+        Alu.Lsr
+    } else {
+        Alu.Lsl
+    };
+    if folded {
+        put_ri(vc, vf, first, Width.W, r1, z, k);
+        put_ri(vc, vf, second, Width.W, r2, z, bits - k);
+    } else {
+        let kk = new_int(vc);
+        put_ri(vc, vf, Alu.And, Width.W, kk, vr(vc, vf, ir::arg(i, 1)), bits - 1);
+        let c = put_const(vc, vf, Width.W, bits);
+        let back = new_int(vc);
+        put_rrr(vc, vf, alu(MOp.Alu3, Alu.Sub, Width.W), back, c, kk);
+        put_rrr(vc, vf, alu(MOp.Alu3, first, Width.W), r1, z, kk);
+        put_rrr(vc, vf, alu(MOp.Alu3, second, Width.W), r2, z, back);
+    }
+    put_rrr(vc, vf, alu(MOp.Alu3, Alu.Orr, Width.W), rd, r1, r2);
+}
+
+fn lower_bits(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(rd_value(i));
+    let w = wid(t);
+    let bits = tbits(t);
+    let x = vr(vc, vf, ir::arg(i, 0));
+    if n.op == ir::Op.Clz && bits >= 32 {
+        put_rr(vc, vf, alu(MOp.Alu2, Alu.Clz, w), rd, x);
+        return;
+    }
+    let a = match n.op {
+        Clz => Alu.Clz,
+        Ctz => Alu.Ctz,
+        _ => Alu.Popcnt,
+    };
+    put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.Bits, alu: a, w: w, imm: bits });
+    ra::early_def_reg(vc, rd);
+    ra::use_reg(vc, x);
+    if a == Alu.Popcnt {
+        ra::early_def_reg(vc, new_int(vc));
+    }
+}
+
+fn lower_conv(vc: ra::Func&, vf: VFunc&, i: i64, rd: i64, t: be::Ty) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let a = ir::arg(i, 0);
+    let s = ir::ty_of(a);
+    let w = wid(t);
+    match n.op {
+        Uextend,
+        Sextend => {
+            put_rr(vc, vf, MInst { op: MOp.Ext, w: w, imm: tbits(s), imm2: if n.op == ir::Op.Sextend {
+                1
+            } else {
+                0
+            } }, rd, vr(vc, vf, a));
+        },
+        Ireduce => {
+            put_move(vc, vf, rd, vr(vc, vf, a));
+        },
+        Bitcast => {
+            if be::ty_is_float(s) == be::ty_is_float(t) {
+                put_move(vc, vf, rd, vr(vc, vf, a));
+            } else if be::ty_is_float(t) {
+                put_rr(vc, vf, MInst { op: MOp.FmovFromGpr, fs: fsz(t) }, rd, vr(vc, vf, a));
+            } else {
+                put_rr(vc, vf, MInst { op: MOp.FmovToGpr, fs: fsz(s) }, rd, vr(vc, vf, a));
+            }
+        },
+        Fpromote => {
+            put_rr(vc, vf, falu(MOp.FAlu2, Alu.FcvtD, FSz.S), rd, vr(vc, vf, a));
+        },
+        Fdemote => {
+            put_rr(vc, vf, falu(MOp.FAlu2, Alu.FcvtS, FSz.D), rd, vr(vc, vf, a));
+        },
+        FcvtFromSint,
+        FcvtFromUint => {
+            let signed = n.op == ir::Op.FcvtFromSint;
+            put_rr(vc, vf, MInst { op: MOp.IntToFp, w: wid(s), fs: fsz(t), imm2: if signed {
+                1
+            } else {
+                0
+            } }, rd, ext_val(vc, vf, a, signed));
+        },
+        FcvtToSint,
+        FcvtToUint,
+        FcvtToSintSat,
+        FcvtToUintSat => {
+            let signed = n.op == ir::Op.FcvtToSint || n.op == ir::Op.FcvtToSintSat;
+            let sat = n.op == ir::Op.FcvtToSintSat || n.op == ir::Op.FcvtToUintSat;
+            let m = MInst { op: if sat {
+                MOp.FpToIntSat
+            } else {
+                MOp.FpToInt
+            }, w: w, fs: fsz(s), imm: tbits(t), imm2: if signed {
+                1
+            } else {
+                0
+            } };
+            put(vc, vf, ra::InsnKind.Normal, m);
+            if sat {
+                ra::def_reg(vc, rd);
+                ra::use_reg(vc, vr(vc, vf, a));
+            } else {
+                ra::early_def_reg(vc, rd);
+                ra::use_reg(vc, vr(vc, vf, a));
+                ra::early_def_reg(vc, new_float(vc));
+            }
+        },
+        Fadd,
+        Fsub,
+        Fmul,
+        Fdiv => {
+            let f = match n.op {
+                Fadd => Alu.Fadd,
+                Fsub => Alu.Fsub,
+                Fmul => Alu.Fmul,
+                _ => Alu.Fdiv,
+            };
+            put_rrr(vc, vf, falu(MOp.FAlu3, f, fsz(t)), rd, vr(vc, vf, a), vr(vc, vf, ir::arg(i, 1)));
+        },
+        Fmin,
+        Fmax,
+        Fcopysign => {
+            let op = if n.op == ir::Op.Fcopysign {
+                MOp.FCopysign
+            } else {
+                MOp.FMinMax
+            };
+            put(vc, vf, ra::InsnKind.Normal, falu(op, if n.op == ir::Op.Fmax {
+                Alu.Fmax
+            } else {
+                Alu.Fmin
+            }, fsz(t)));
+            ra::early_def_reg(vc, rd);
+            ra::use_reg(vc, vr(vc, vf, a));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 1)));
+            if op == MOp.FMinMax {
+                ra::early_def_reg(vc, new_float(vc));
+            } else {
+                ra::early_def_reg(vc, new_int(vc));
+                ra::early_def_reg(vc, new_int(vc));
+            }
+        },
+        Fneg,
+        Fabs,
+        Sqrt,
+        Ceil,
+        Floor,
+        Trunc,
+        Nearest => {
+            let f = match n.op {
+                Fneg => Alu.Fneg,
+                Fabs => Alu.Fabs,
+                Sqrt => Alu.Fsqrt,
+                Ceil => Alu.Frintp,
+                Floor => Alu.Frintm,
+                Trunc => Alu.Frintz,
+                _ => Alu.Frintn,
+            };
+            put_rr(vc, vf, falu(MOp.FAlu2, f, fsz(t)), rd, vr(vc, vf, a));
+        },
+        _ => {
+            lower_mem(vc, vf, i);
+        },
+    }
+}
+
+// The access of a load of `size` bytes to type t, sign-extending when signed.
+fn load_acc(t: be::Ty, size: i64, signed: bool) -> Acc {
+    if be::ty_is_float(t) {
+        return if size == 4 {
+            Acc.S
+        } else {
+            Acc.D
+        };
+    }
+    let wide = t == be::Ty.I64;
+    return match size {
+        1 => if !signed {
+            Acc.B
+        } else if wide {
+            Acc.Sb
+        } else {
+            Acc.SbW
+        },
+        2 => if !signed {
+            Acc.H
+        } else if wide {
+            Acc.Sh
+        } else {
+            Acc.ShW
+        },
+        4 => if signed && wide {
+            Acc.Sw
+        } else {
+            Acc.W
+        },
+        _ => Acc.X,
+    };
+}
+
+fn store_acc(t: be::Ty, size: i64) -> Acc {
+    if be::ty_is_float(t) {
+        return if size == 4 {
+            Acc.S
+        } else {
+            Acc.D
+        };
+    }
+    return match size {
+        1 => Acc.B,
+        2 => Acc.H,
+        4 => Acc.W,
+        _ => Acc.X,
+    };
+}
+
+fn lower_mem(vc: ra::Func&, vf: VFunc&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let fr = ir::Ir::funcs()[vf.func];
+    match n.op {
+        Load => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.Load, acc: load_acc(n.ty, n.size, n.signed), imm: n.imm });
+            ra::def_reg(vc, vr(vc, vf, ir::res(i, 0)));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 0)));
+        },
+        Store => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.Store, acc: store_acc(n.ty, n.size), imm: n.imm });
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 0)));
+            ra::use_reg(vc, vr(vc, vf, ir::arg(i, 1)));
+        },
+        StackAddr => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.StackAddr, imm: n.ref - fr.sbase, imm2: n.imm });
+            ra::def_reg(vc, vr(vc, vf, ir::res(i, 0)));
+        },
+        FuncAddr => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.SymAddr, sym: n.ref });
+            ra::def_reg(vc, vr(vc, vf, ir::res(i, 0)));
+        },
+        DataAddr => {
+            put(vc, vf, ra::InsnKind.Normal, MInst { op: MOp.SymAddr, imm: n.imm, sym: ir::Ir::funcs().len + n.ref });
+            ra::def_reg(vc, vr(vc, vf, ir::res(i, 0)));
+        },
+        _ => {
+            abort(f"a64: cannot select {ir::op_name(n.op)}");
+        },
+    }
+}

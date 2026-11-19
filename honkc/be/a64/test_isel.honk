@@ -1,0 +1,556 @@
+// The a64 instruction selector's tests (demand/be_a64_isel.honk), run from
+// the repository root: `honk0 run honkc/be/a64/test_isel.honk`. Each
+// module of honkc/be/testdata/ir and honkc/be/testdata/a64isel (but the
+// `; error:` cases) is compiled by compile_module to an aarch64 object,
+// linked by ld.lld at fixed addresses with testdata/a64isel/harness.s
+// (assembled by clang), and then:
+// * disassembled by llvm-objdump: no word may be `<unknown>`, and where
+//   testdata/a64isel/<case>.objdump exists, each of its blocks (a
+//   function's label, then its instructions) must appear exactly;
+// * run, for each `; run: %f(args) ...` line, on the A64 simulator of
+//   testdata/a64isel (an oracle decoding the words independently of the
+//   encoder) and on be/ir's interpreter: same results, or the same trap.
+//   The interpreter's heap_oob and bad_call are skipped: a native run of
+//   an out-of-bounds access or a call to a non-function is undefined.
+//   Float results that are NaN on both sides count as equal (the payload
+//   of a NaN an operation makes is the host's in the interpreter); each
+//   such case is counted.
+// Every module is compiled twice: as is, and with every conditional
+// branch forced long (opts.cond_range 8), which must run the same.
+// Prints each failure and a summary; 1 if any failed.
+import os;
+import std;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.print;
+import honkc.be.obj.obj;
+import honkc.be.a64.a64;
+import honkc.be.a64.isel;
+import honkc.be.a64.emit;
+import honkc.be.testdata.a64isel.sim;
+import honkc.be.testdata.a64isel.sim_int;
+import honkc.be.testdata.a64isel.sim_fp;
+import honkc.be.testdata.a64isel.vcode;
+
+let WORK = "build/be_a64_isel";
+let TESTDATA = "honkc/be/testdata/a64isel";
+
+root struct Tally {
+    checks: i64 = 0,
+    failed: i64 = 0,
+    runs: i64 = 0,
+    skipped: i64 = 0,
+    nans: i64 = 0,
+    lld: u8[>..] = [],
+    objdump: u8[>..] = [],
+    clang: u8[>..] = [],
+}
+
+fn fail(t: Tally&, what: const u8[:]) / { Stdio } {
+    t.failed++;
+    Stdio::write_err(f"{what}\n");
+}
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool / { Fs } {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn run(argv: const u8[:][:], out: u8[>..]&, err: u8[>..]&) -> i64 / { Process } {
+    return match Process::run(argv, "", out, err) {
+        Ok v => v.value,
+        Err e => -1,
+    };
+}
+
+fn find_tool(names: const u8[:][:], tool: u8[>..]&) / { Process } {
+    for n in names {
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        if run([n, "--version"], out, err) == 0 {
+            tool.append(n);
+            return;
+        }
+    }
+}
+
+fn strip(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+// The lines of text, as start and end offsets.
+fn lines(text: const u8[:], ls: i64[>..]&) {
+    var from = 0;
+    for i in 0..text.len + 1 {
+        if i == text.len || text[i] == '\n' {
+            ls.push(from);
+            ls.push(i);
+            from = i + 1;
+        }
+    }
+}
+
+// The line with each run of blanks one space, none ls the ends, and
+// any `//` comment dropped.
+fn norm(line: const u8[:], out: u8[>..]&) {
+    var gap = false;
+    for i in 0..line.len {
+        let c = line[i];
+        if c == '/' && i + 1 < line.len && line[i + 1] == '/' {
+            break;
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            gap = out.len > 0;
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+}
+
+// --- building and linking ---------------------------------------------------------
+
+// Compiles the module to <WORK>/<stem>.o and links <stem>: whether it did.
+fn build(t: Tally&, stem: const u8[:], opts: a64::EmitOpts) -> bool / { Os, ir::Ir } {
+    var o = obj::Obj {};
+    a64::compile_module(o, opts);
+    let obj_path = f"{WORK}/{stem}.o";
+    if !obj::write(o, obj_path) {
+        fail(t, f"{stem}: cannot write {obj_path}");
+        return false;
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let tool: const u8[:] = t.lld[..];
+    let st = run([tool, "-static", "--no-relax", "-e", "_start", "--section-start=.text=0x10000", "--section-start=.data=0x400000",
+        "-o", f"{WORK}/{stem}", f"{WORK}/harness.o", obj_path], out, err);
+    if st != 0 {
+        fail(t, f"{stem}: ld.lld exited {st}: {err}");
+        return false;
+    }
+    return true;
+}
+
+// The disassembly of <WORK>/<stem> must hold no unknown word and the
+// blocks of the case's .objdump file.
+fn disasm_check(t: Tally&, case: const u8[:], stem: const u8[:]) / { Os } {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    t.checks++;
+    let tool: const u8[:] = t.objdump[..];
+    let st = run([tool, "-d", "--no-show-raw-insn", "--no-leading-addr", f"{WORK}/{stem}"], out, err);
+    if st != 0 {
+        fail(t, f"{stem}: llvm-objdump exited {st}: {err}");
+        return;
+    }
+    var got: u8[>..] = [];
+    var ls: i64[>..] = [];
+    lines(out, ls);
+    var glines: i64[>..] = [];   // normalized lines, as offsets into got
+    for k in 0..ls.len / 2 {
+        let from = got.len;
+        norm(out[ls[2 * k]..ls[2 * k + 1]], got);
+        glines.push(from);
+        glines.push(got.len);
+        if got[from..].len >= 9 && got[from..from + 9] == "<unknown>" {
+            fail(t, f"{stem}: llvm-objdump finds an unknown word");
+        }
+    }
+    var want: u8[>..] = [];
+    if !slurp(f"{TESTDATA}/{case}.objdump", want) {
+        return;
+    }
+    t.checks++;
+    var wl: i64[>..] = [];
+    lines(want, wl);
+    var k = 0;
+    while k < wl.len / 2 {
+        var first: u8[>..] = [];
+        norm(want[wl[2 * k]..wl[2 * k + 1]], first);
+        if first.len == 0 {
+            k++;
+            continue;
+        }
+        var g = 0;
+        while g < glines.len / 2 && got[glines[2 * g]..glines[2 * g + 1]] != first[..] {
+            g++;
+        }
+        if g == glines.len / 2 {
+            fail(t, f"{stem}: no {first} in the disassembly");
+            return;
+        }
+        k++;
+        g++;
+        while k < wl.len / 2 {
+            var w: u8[>..] = [];
+            norm(want[wl[2 * k]..wl[2 * k + 1]], w);
+            if w.len == 0 {
+                break;
+            }
+            let gl: const u8[:] = if g < glines.len / 2 {
+                got[glines[2 * g]..glines[2 * g + 1]]
+            } else {
+                ""
+            };
+            if gl != w[..] {
+                fail(t, f"{stem}: after {first}: got `{gl}`, want `{w}`");
+                return;
+            }
+            k++;
+            g++;
+        }
+    }
+}
+
+// --- runs -----------------------------------------------------------------------
+
+fn split_commas(s: const u8[:], parts: i64[>..]&) {
+    var from = 0;
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == ',' {
+            parts.push(from);
+            parts.push(i);
+            from = i + 1;
+        }
+    }
+}
+
+fn mask_of(ty: be::Ty) -> u64 {
+    let n = be::ty_size(ty) * 8;
+    return if n == 64 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        ((1 as u64) << (n as! u64)) - 1
+    };
+}
+
+// Junk for the bits of an argument register above its value.
+let JUNK: u64 = 0xa5c3_96e1_5a3c_691e;
+
+// Runs %f(args) of the executable elf on the simulator: its outcome and
+// results (as the interpreter gives them: ints masked to their type).
+fn sim_call(elf: const u8[:], f: i64, args: const u64[:], results: u64[>..]&, why: u8[>..]&) -> i64 / { ir::Ir } {
+    var s = a64sim::Sim {};
+    a64sim::load(s, elf, why);
+    if why.len > 0 {
+        return -1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let addr, found = a64sim::symbol(elf, ir::Ir::bytes()[fr.name.first..fr.name.first + fr.name.n]);
+    if !found {
+        why.append("no such symbol in the executable");
+        return -1;
+    }
+    for k in 0..31 {
+        s.x[k] = JUNK ^ ((k as! u64) * 0x0101_0101_0101_0101);
+    }
+    for k in 0..32 {
+        s.v[k] = JUNK ^ ((k as! u64) * 0x1010_1010_1010_1010);
+    }
+    let sig = ir::Ir::sigs()[fr.sig];
+    // AAPCS64: ints in X0..X7, floats in V0..V7, then 8-byte stack slots;
+    // results likewise, the rest in an area X8 points at.
+    let area = a64sim::STACK_TOP - 1024;
+    var nstack = 0;
+    var ni = 0;
+    var nf = 0;
+    for k in 0..sig.params.n {
+        let ty = ir::Ir::tys()[sig.params.first + k];
+        if be::ty_is_float(ty) && nf < 8 {
+            nf++;
+        } else if !be::ty_is_float(ty) && ni < 8 {
+            ni++;
+        } else {
+            nstack++;
+        }
+    }
+    s.sp = area - 1024 - (((nstack * 8 + 15) / 16 * 16) as! u64);
+    ni = 0;
+    nf = 0;
+    var off = 0;
+    for k in 0..sig.params.n {
+        let ty = ir::Ir::tys()[sig.params.first + k];
+        let x = (args[k] & mask_of(ty)) | (JUNK & ~mask_of(ty));
+        if be::ty_is_float(ty) && nf < 8 {
+            s.v[nf] = x;
+            nf++;
+        } else if !be::ty_is_float(ty) && ni < 8 {
+            s.x[ni] = x;
+            ni++;
+        } else {
+            a64sim::write(s, s.sp + (off as! u64), 8, x);
+            off += 8;
+        }
+    }
+    s.x[8] = area;
+    s.pc = addr;
+    let outcome = a64sim::run(s, 20000000);
+    if outcome != a64sim::OUT_RETURNED {
+        if outcome == a64sim::OUT_UNDECODED {
+            var h: u8[>..] = [];
+            format(h, f"stopped at {s.pc - 4}: word {s.word as u64}");
+            why.append(h);
+        }
+        return outcome;
+    }
+    ni = 0;
+    nf = 0;
+    off = 0;
+    for k in 0..sig.results.n {
+        let ty = ir::Ir::tys()[sig.results.first + k];
+        var x: u64 = 0;
+        if be::ty_is_float(ty) && nf < 8 {
+            x = s.v[nf];
+            nf++;
+        } else if !be::ty_is_float(ty) && ni < 8 {
+            x = s.x[ni];
+            ni++;
+        } else {
+            x = a64sim::read(s, area + (off as! u64), 8);
+            off += 8;
+        }
+        results.push(x & mask_of(ty));
+    }
+    return 0;
+}
+
+fn is_nan_bits(ty: be::Ty, x: u64) -> bool {
+    return if ty == be::Ty.F32 {
+        x & 0x7f80_0000 == 0x7f80_0000 && x & 0x7f_ffff != 0
+    } else if ty == be::Ty.F64 {
+        x & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && x & 0xf_ffff_ffff_ffff != 0
+    } else {
+        false
+    };
+}
+
+// One `; run:` line's call, on both: a failure appended to why.
+fn check_run(t: Tally&, elf: const u8[:], claim: const u8[:], why: u8[>..]&) / { ir::Ir } {
+    let c = strip(claim);
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    if c.len == 0 || c[0] != '%' || close >= c.len {
+        format(why, f"malformed run line: {c}");
+        return;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        format(why, f"no function {c[..open]}");
+        return;
+    }
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    let argtext = strip(c[open + 1..close]);
+    if argtext.len > 0 {
+        var parts: i64[>..] = [];
+        split_commas(argtext, parts);
+        for k in 0..parts.len / 2 {
+            let v, ok = ir::parse_value(strip(argtext[parts[2 * k]..parts[2 * k + 1]]), ir::Ir::tys()[sig.params.first + k]);
+            args.push(v);
+        }
+    }
+    var want: u64[>..] = [];
+    let expect = ir::run(f, args, want, 1000000);
+    if expect == ir::TRAP_HEAP_OOB || expect == ir::RUN_BAD_CALL {
+        t.skipped++;
+        return;
+    }
+    t.runs++;
+    var got: u64[>..] = [];
+    var err: u8[>..] = [];
+    let outcome = sim_call(elf, f, args, got, err);
+    let call = c[..close + 1];
+    if err.len > 0 {
+        format(why, f"{call}: simulator: {err}");
+        return;
+    }
+    if outcome != expect {
+        var a: u8[>..] = [];
+        var b: u8[>..] = [];
+        ir::trap_name(outcome, a);
+        ir::trap_name(expect, b);
+        format(why, f"{call}: outcome {outcome} ({a}), the interpreter's {expect} ({b})");
+        return;
+    }
+    if expect != ir::RUN_RETURNED {
+        return;
+    }
+    var nan = false;
+    for k in 0..want.len {
+        let ty = ir::Ir::tys()[sig.results.first + k];
+        if got[k] == want[k] {
+            continue;
+        }
+        if is_nan_bits(ty, got[k]) && is_nan_bits(ty, want[k]) {
+            nan = true;
+            continue;
+        }
+        var g: u8[>..] = [];
+        var w: u8[>..] = [];
+        ir::format_value(g, ty, got[k]);
+        ir::format_value(w, ty, want[k]);
+        format(why, f"{call}: result {k} is {g}, the interpreter's {w}");
+        return;
+    }
+    if nan {
+        t.nans++;
+    }
+}
+
+// The case: built twice, disassembled, run.
+fn check_case(t: Tally&, dir: const u8[:], name: const u8[:]) / { Os } {
+    var src: u8[>..] = [];
+    if !slurp(f"{dir}/{name}", src) {
+        fail(t, f"{name}: cannot read it");
+        return;
+    }
+    let stem = name[..name.len - 5];
+    var runs: i64[>..] = [];
+    var ls: i64[>..] = [];
+    lines(src, ls);
+    for k in 0..ls.len / 2 {
+        let l = strip(src[ls[2 * k]..ls[2 * k + 1]]);
+        if l.len > 8 && l[..8] == "; error:" {
+            return;
+        }
+        if l.len > 6 && l[..6] == "; run:" {
+            let off = ls[2 * k] + (src[ls[2 * k]..ls[2 * k + 1]].len - strip(src[ls[2 * k]..ls[2 * k + 1]]).len);
+            runs.push(off + 6);
+            runs.push(ls[2 * k + 1]);
+        }
+    }
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) > 0 {
+            fail(t, f"{name}: does not verify: {err}");
+            return;
+        }
+        vcode_check(t, name, stem);
+        for pass in 0..2 {
+            let opts = if pass == 0 {
+                a64::EmitOpts {}
+            } else {
+                a64::EmitOpts { cond_range: 8 }
+            };
+            var s: u8[>..] = [];
+            s.append(stem);
+            if pass == 1 {
+                s.append("_long");
+            }
+            t.checks++;
+            if !build(t, s, opts) {
+                continue;
+            }
+            if pass == 0 {
+                disasm_check(t, stem, s);
+            }
+            var elf: u8[>..] = [];
+            slurp(f"{WORK}/{s}", elf);
+            for k in 0..runs.len / 2 {
+                var why: u8[>..] = [];
+                t.checks++;
+                check_run(t, elf, src[runs[2 * k]..runs[2 * k + 1]], why);
+                if why.len > 0 {
+                    fail(t, f"{s}: {why}");
+                }
+            }
+        }
+    }
+}
+
+// The case's VCode, printed, must be testdata/a64isel/<case>.vcode where
+// that exists.
+fn vcode_check(t: Tally&, name: const u8[:], stem: const u8[:]) / { Os, ir::Ir } {
+    var want: u8[>..] = [];
+    if !slurp(f"{TESTDATA}/{stem}.vcode", want) {
+        return;
+    }
+    t.checks++;
+    var got: u8[>..] = [];
+    a64vc::print_module(got);
+    if got[..] != want[..] {
+        fail(t, f"{name}: the VCode differs:\n{got}");
+    }
+}
+
+fn each_case(t: Tally&, dir: const u8[:]) / { Os } {
+    var names: u8[>..] = [];
+    match Fs::list_dir(dir) {
+        Ok v => {
+            names.append(v.value);
+        },
+        Err e => {
+            fail(t, f"{dir}: cannot read the directory");
+            return;
+        },
+    }
+    var ls: i64[>..] = [];
+    lines(names, ls);
+    for k in 0..ls.len / 2 {
+        let name = names[ls[2 * k]..ls[2 * k + 1]];
+        if name.len > 5 && name[name.len - 5..] == ".clif" {
+            check_case(t, dir, name);
+        }
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    var t = Tally {};
+    find_tool(["ld.lld"], t.lld);
+    find_tool(["llvm-objdump", "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18"], t.objdump);
+    find_tool(["clang-20", "clang-19", "clang-18", "clang"], t.clang);
+    if t.lld.len == 0 || t.objdump.len == 0 || t.clang.len == 0 {
+        Stdio::write_err("be/a64 isel: skipped (needs ld.lld, llvm-objdump and clang)\n");
+        return 0;
+    }
+    if !Fs::is_dir("build") {
+        Fs::make_dir("build");
+    }
+    if !Fs::is_dir(WORK) {
+        Fs::make_dir(WORK);
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let tool: const u8[:] = t.clang[..];
+    if run([tool, "--target=aarch64-linux-gnu", "-c", f"{TESTDATA}/harness.s", "-o", f"{WORK}/harness.o"], out, err) != 0 {
+        Stdio::write_err(f"be/a64 isel: cannot assemble the harness: {err}\n");
+        return 1;
+    }
+    each_case(t, "honkc/be/testdata/ir");
+    each_case(t, TESTDATA);
+    print(f"be/a64 isel: {t.checks} checks, {t.failed} failed; {t.runs} runs, {t.skipped} skipped, {t.nans} with NaN payloads apart");
+    return if t.failed > 0 {
+        1
+    } else {
+        0
+    };
+}
