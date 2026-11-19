@@ -614,16 +614,26 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn judge_push(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool) {
+    pub fn judge_push(&mut self, n: NodeId, rn: Option<NodeId>, recv_pid: i32, recv_moved: bool) {
         if self.mode == Mode::Judge && !recv_moved && recv_pid >= 0 {
             let cap = self.places[recv_pid as usize].cap;
             if cap >= 0 && self.query(self.len_base(recv_pid), Self::zero(), cap - 1) {
                 self.ast.nodes[n].nobc = true;
             }
         }
+        if !self.ast.nodes[n].nobc && self.limited_recv(rn, recv_pid) {
+            self.kept_array_op(n, rn, "push", "may exceed {x}'s capacity");
+        }
     }
 
-    pub fn judge_append(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool, st: Term) {
+    pub fn judge_append(
+        &mut self,
+        n: NodeId,
+        rn: Option<NodeId>,
+        recv_pid: i32,
+        recv_moved: bool,
+        st: Term,
+    ) {
         if self.mode == Mode::Judge
             && !recv_moved
             && recv_pid >= 0
@@ -640,9 +650,12 @@ impl<'a> Bce<'a> {
                 self.ast.nodes[n].nobc = true;
             }
         }
+        if !self.ast.nodes[n].nobc && self.limited_recv(rn, recv_pid) {
+            self.kept_array_op(n, rn, "append", "may exceed {x}'s capacity");
+        }
     }
 
-    pub fn judge_popn(&mut self, n: NodeId, lt: Term, nt: Term) {
+    pub fn judge_popn(&mut self, n: NodeId, rn: Option<NodeId>, lt: Term, nt: Term) {
         if self.mode == Mode::Judge
             && lt.ok
             && nt.ok
@@ -652,6 +665,56 @@ impl<'a> Bce<'a> {
         {
             self.ast.nodes[n].nobc = true;
         }
+        if !self.ast.nodes[n].nobc {
+            self.kept_array_op(n, rn, "pop_n", "may remove more than {x} holds");
+        }
+    }
+
+    /// Whether the receiver `rn` of a push or append is a limited array,
+    /// whose capacity `Check::capacity` checks (language §9.3).
+    fn limited_recv(&self, rn: Option<NodeId>, recv_pid: i32) -> bool {
+        if recv_pid >= 0 && self.places[recv_pid as usize].cap >= 0 {
+            return true;
+        }
+        let Some(mut t) = rn.and_then(|r| self.ast.nodes[r].expr_type) else {
+            return false;
+        };
+        while let TypeKind::Ref { sub, .. } = self.ast.types[t].kind {
+            t = sub;
+        }
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::Array {
+                akind: ArrayKind::Limited,
+                ..
+            }
+        )
+    }
+
+    /// A `push`, `append`, `pop`, or `pop_n` check (`Check::capacity` or
+    /// `Check::range`, language §9.3) kept at `n` in a verified(abortfree)
+    /// body (§10.5): `why` with `{x}` for the receiver.
+    pub fn kept_array_op(&mut self, n: NodeId, rn: Option<NodeId>, op: &str, why: &str) {
+        if self.mode != Mode::Judge || self.probing {
+            return;
+        }
+        let NodeKind::Call { callee, .. } = self.ast.nodes[n].kind else {
+            return;
+        };
+        // Reported at the method's name, past the receiver and its `.`.
+        let mut line = self.ast.nodes[n].line;
+        if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
+            let end = self.ast.nodes[obj].end;
+            if end.line == line.line && end.file_idx == line.file_idx {
+                line.col = end.col + 2;
+            }
+        }
+        if !self.in_checkfree_span(line) {
+            return;
+        }
+        let x = rn.map(|r| self.expr_text(r)).unwrap_or_default();
+        let why = why.replace("{x}", &x);
+        self.kept_in_checkfree(line, &format!("{x}.{op} {why}"));
     }
 
     pub fn assume_head_invariants(&mut self, body: NodeId) {

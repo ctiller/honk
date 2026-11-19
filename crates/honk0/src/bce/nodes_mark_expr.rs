@@ -628,7 +628,7 @@ impl<'a> Bce<'a> {
                     self.kill_arg_storage(r);
                 }
             } else if bi == BuiltinKind::Push as i32 {
-                self.judge_push(n, recv_pid, recv_moved);
+                self.judge_push(n, rn, recv_pid, recv_moved);
                 if recv_moved {
                     self.grow_shrink_kill(rn, 0, None);
                 } else {
@@ -636,7 +636,7 @@ impl<'a> Bce<'a> {
                 }
             } else if bi == BuiltinKind::Append as i32 {
                 let st = arg0.map_or(Term::default(), |a| self.len_term_of(a));
-                self.judge_append(n, recv_pid, recv_moved, st);
+                self.judge_append(n, rn, recv_pid, recv_moved, st);
                 if recv_moved {
                     self.grow_shrink_kill(rn, 0, None);
                 } else {
@@ -660,6 +660,9 @@ impl<'a> Bce<'a> {
                 {
                     self.ast.nodes[n].nobc = true;
                 }
+                if !self.ast.nodes[n].nobc {
+                    self.kept_array_op(n, rn, "pop", "may find {x} empty");
+                }
                 self.grow_shrink_kill(rn, -1, Some(-1));
                 if lt.ok && lt.b.kind != BaseKind::Zero {
                     self.add_fact_b(Base::default(), lt.b, lt.off - 1);
@@ -677,7 +680,7 @@ impl<'a> Bce<'a> {
                     Term::default()
                 };
                 let k = (nt.ok && nt.b.kind == BaseKind::Zero && nt.off >= 0).then_some(-nt.off);
-                self.judge_popn(n, lt, nt);
+                self.judge_popn(n, rn, lt, nt);
                 self.grow_shrink_kill(rn, -1, k);
                 self.checked_facts(nt, lt, 0);
             } else if bi == BuiltinKind::Clear as i32 {
