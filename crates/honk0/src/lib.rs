@@ -31,6 +31,7 @@ pub mod runtime;
 mod runtime_checks;
 mod runtime_contracts;
 pub mod spec_links;
+pub mod spec_types;
 pub mod tcc_exe;
 pub mod token;
 pub mod tool_cases;

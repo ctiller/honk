@@ -216,6 +216,7 @@ impl<'a> Resolver<'a> {
                 }
                 if expansion_binding != 0
                     || generics.is_some_and(|g| g.iter().any(|p| p.name == name))
+                    || crate::spec_types::spec_type(self.ast, tid).is_some()
                 {
                     return;
                 }
