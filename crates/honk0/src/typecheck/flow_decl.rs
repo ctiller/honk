@@ -408,17 +408,30 @@ impl<'a> TypeCheck<'a> {
                     TypeKind::PrimFloat { is_f32: false }
                 ) && self.lit_float(&v)
             });
-            let constlit = !is_var
-                && ann.is_none()
-                && !by_ref
-                && (v.ck == ConstKind::Int || v.notconst || fltlit);
+            let integer = if !is_var && !by_ref {
+                self.integer_initializer_value(curr_init, &v, ann)
+            } else {
+                None
+            };
+            let cached = integer.as_ref().unwrap_or(&v);
+            let constlit = !is_var && ann.is_none() && !by_ref && (integer.is_some() || fltlit);
+            let constint = integer.is_some();
+            self.ast.vardefs[d].const_int = constint;
             self.ast.vardefs[d].const_lit = constlit;
-            self.ast.vardefs[d].const_not = constlit && v.notconst;
-            self.ast.vardefs[d].const_val = if v.notconst { !v.litlo } else { v.ival };
-            self.ast.vardefs[d].const_uns = v.uns;
+            self.ast.vardefs[d].const_not = constlit && cached.notconst;
+            self.ast.vardefs[d].const_val = if cached.notconst {
+                !cached.litlo
+            } else {
+                cached.ival
+            };
+            self.ast.vardefs[d].const_uns = cached.uns;
             self.ast.vardefs[d].const_flt = v.ck == ConstKind::Flt;
             self.ast.vardefs[d].const_fval = v.fval;
-            self.ast.vardefs[d].const_from = if constlit { v.constfrom } else { None };
+            self.ast.vardefs[d].const_from = if constlit || constint {
+                cached.constfrom
+            } else {
+                None
+            };
 
             finish(
                 self,

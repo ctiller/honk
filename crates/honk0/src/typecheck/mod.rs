@@ -28,6 +28,7 @@ pub mod calls_return;
 pub mod calls_return_merge;
 pub mod calls_spec;
 pub mod calls_spec_env;
+mod constant_scopes;
 pub mod diag_subst;
 pub mod expansion;
 pub mod expansion_consts;
@@ -59,6 +60,7 @@ pub mod flow_scope;
 pub mod inline_helpers;
 pub mod inline_roots;
 mod kill_params;
+mod local_constants;
 mod mentions;
 mod names;
 pub mod nodes_lit;
@@ -495,6 +497,7 @@ impl<'a> TypeCheck<'a> {
 
         let init_ok = tc.check_root(
             |tc| {
+                tc.mark_global_constant_scopes();
                 tc.resolve_pools();
                 tc.resolve_index_types();
                 tc.no_root_struct_pads();

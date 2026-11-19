@@ -381,7 +381,7 @@ impl<'a> TypeCheck<'a> {
                             {
                                 let (id_name, id_ns) = (name.clone(), ns.clone());
                                 tc.const_name(target_node, "match pattern");
-                                let g = tc.ast.lookup_global(&id_name, &id_ns);
+                                let g = tc.lookup_var(&id_name, &id_ns, None);
                                 if g.is_none() {
                                     tc.error(
                                         n,

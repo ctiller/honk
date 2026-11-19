@@ -19,8 +19,12 @@ impl<'a> TypeCheck<'a> {
         if !expansion_error.is_empty() {
             self.error(id, expansion_error);
         }
+        if self.ast.nodes[id].const_global_scope {
+            return;
+        }
         if let Some(vd) = self.lookup_var(&name, &ns, None)
             && !self.ast.vardefs[vd].is_global
+            && !self.local_integer_constant(vd)
         {
             self.error(
                 id,
@@ -39,6 +43,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn const_names_in(&mut self, t: TypeId) {
         self.size_names(t, &mut |tc, id, w| tc.const_name(id, w));
+        self.freeze_constant_sizes(t);
     }
 
     pub fn signature_names(
@@ -119,6 +124,14 @@ impl<'a> TypeCheck<'a> {
         visiting: &mut HashSet<NodeId>,
         mut use_ctx: Option<&mut ConstUse>,
     ) -> bool {
+        if let Some(size) = self.ast.nodes[n].const_size {
+            v.ty = Some(self.ast.int_types[IntStorage::I64 as usize]);
+            v.ck = ConstKind::Int;
+            v.ival = size;
+            v.uns = false;
+            *literal = false;
+            return true;
+        }
         match self.ast.nodes[n].kind.clone() {
             NodeKind::IntLit { val, is_uns, .. } => {
                 let fixed = self.ast.nodes[n].fixed_type;
@@ -136,6 +149,19 @@ impl<'a> TypeCheck<'a> {
                 true
             }
             NodeKind::Ident { name, ns } => {
+                if visiting.is_empty()
+                    && !self.ast.nodes[n].const_global_scope
+                    && let Some(d) = self.lookup_var(&name, &ns, None)
+                    && !self.ast.vardefs[d].is_global
+                {
+                    return self.local_integer_value(d, n, v, literal, use_ctx);
+                }
+                if visiting.is_empty()
+                    && !self.ast.nodes[n].const_global_scope
+                    && self.scope_name_kind(&name).is_some()
+                {
+                    return false;
+                }
                 let Some(g) = self.ast.lookup_global(&name, &ns) else {
                     return false;
                 };
@@ -196,11 +222,21 @@ impl<'a> TypeCheck<'a> {
                     return false;
                 }
                 let mut adapts = *literal;
-                if let NodeKind::Ident { name, ns } = &self.ast.nodes[child].kind
-                    && let Some(g) = self.ast.lookup_global(name, ns)
-                    && let NodeKind::VarDecl { ty, .. } = &self.ast.nodes[g].kind
-                {
-                    adapts = ty.is_none();
+                if let NodeKind::Ident { name, ns } = self.ast.nodes[child].kind.clone() {
+                    let local = if visiting.is_empty() && !self.ast.nodes[child].const_global_scope
+                    {
+                        self.lookup_var(&name, &ns, None)
+                            .filter(|&d| !self.ast.vardefs[d].is_global)
+                    } else {
+                        None
+                    };
+                    if let Some(d) = local {
+                        adapts = self.ast.vardefs[d].const_lit;
+                    } else if let Some(g) = self.ast.lookup_global(&name, &ns)
+                        && let NodeKind::VarDecl { ty, .. } = &self.ast.nodes[g].kind
+                    {
+                        adapts = ty.is_none();
+                    }
                 }
                 let TypeKind::PrimInt(s) = self.ast.types[v.ty.unwrap()].kind else {
                     return false;
@@ -351,6 +387,15 @@ impl<'a> TypeCheck<'a> {
         let NodeKind::Ident { name, ns } = self.ast.nodes[id].kind.clone() else {
             return false;
         };
+        if visiting.is_empty()
+            && !self.ast.nodes[id].const_global_scope
+            && (self
+                .lookup_var(&name, &ns, None)
+                .is_some_and(|d| !self.ast.vardefs[d].is_global)
+                || self.scope_name_kind(&name).is_some())
+        {
+            return false;
+        }
         let Some(g) = self.ast.lookup_global(&name, &ns) else {
             return false;
         };
