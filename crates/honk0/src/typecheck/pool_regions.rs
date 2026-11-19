@@ -70,9 +70,7 @@ impl TypeCheck<'_> {
         if installed.is_empty() {
             return;
         }
-        let Some(spec) = self.cur_real_frame().spec else {
-            return;
-        };
+        let spec = self.cur_real_frame().spec;
         let mut bindings = Vec::new();
         for v in self.vars.clone() {
             let name = self.ast.vardefs[v].name.clone();
@@ -215,14 +213,19 @@ impl TypeCheck<'_> {
 
 /// Only binding liveness runs on a rejected tree: absent type/call facts do
 /// not require instantiating types or running availability/borrow checking.
+/// An installation in a global initializer is judged over the
+/// initializers (language §11.1).
 pub(super) fn roots(ast: &Ast) -> HashSet<NodeId> {
-    let seeds = ast
-        .surface
-        .pool_installations
-        .values()
-        .filter(|p| !p.bindings.is_empty())
-        .filter_map(|p| ast.fnspecs[p.spec].body)
-        .collect();
+    let mut seeds = HashSet::new();
+    for p in ast.surface.pool_installations.values() {
+        if p.bindings.is_empty() {
+            continue;
+        }
+        match p.spec {
+            Some(spec) => seeds.extend(ast.fnspecs[spec].body),
+            None => seeds.extend(ast.globals.iter().copied()),
+        }
+    }
     super::resource_liveness::caller_roots(ast, seeds)
 }
 pub(super) fn check_liveness(ast: &mut Ast) {

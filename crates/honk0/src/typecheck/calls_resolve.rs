@@ -347,6 +347,7 @@ impl<'a> TypeCheck<'a> {
         });
         let mut seen: Vec<Vec<TypeId>> = Vec::new();
         let (mut out, mut envs) = (Vec::new(), Vec::new());
+        let mut unbounded = None;
         for candidate in candidates {
             let mut e = None;
             let fs = self.lookup_local_fns(&candidate.name, &mut e);
@@ -365,9 +366,18 @@ impl<'a> TypeCheck<'a> {
             {
                 continue;
             }
+            if !self.row_admits(fs[0], &candidate.effect, &args) {
+                unbounded.get_or_insert((candidate.effect.clone(), args));
+                continue;
+            }
             envs.extend(std::iter::repeat_n(e, fs.len()));
             seen.push(args);
             out.extend(fs);
+        }
+        if out.is_empty()
+            && let Some((effect, args)) = unbounded
+        {
+            self.unbounded_instantiation(callee, &effect, &args, required.is_some());
         }
         if out.is_empty() && required.is_some() {
             self.error(callee, "no matching capability instantiation in scope");

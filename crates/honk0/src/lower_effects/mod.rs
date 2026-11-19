@@ -69,6 +69,7 @@ pub fn lower_effects(ast: &mut Ast) {
     }
     defaults::install_defaults(ast, &rows);
     defaults::drop_handled_originals(ast, &rows);
+    keep_written_rows(ast);
     for sf in &mut ast.functions {
         sf.effects.clear();
         sf.has_effect_row = false;
@@ -145,6 +146,26 @@ fn print_without_os(ast: &mut Ast) -> bool {
         "unknown function: print".to_string(),
     ));
     true
+}
+
+/// Records the generic capability instantiations each written row names,
+/// which typechecking compares a body's instantiations against (§3.1).
+fn keep_written_rows(ast: &mut Ast) {
+    for f in 0..ast.functions.len() {
+        let sf = &ast.functions[f];
+        if !(sf.has_effect_row || sf.is_pub) {
+            continue;
+        }
+        let row: Vec<(String, Vec<crate::ast::TypeId>)> = sf
+            .effects
+            .iter()
+            .filter(|e| !e.args.is_empty())
+            .map(|e| (effect_qname(ast, &e.name, &e.ns), e.args.clone()))
+            .collect();
+        if !row.is_empty() {
+            ast.surface.written_rows.insert(f, row);
+        }
+    }
 }
 
 /// Records the capabilities each function's row names bare (effects §3.7),
