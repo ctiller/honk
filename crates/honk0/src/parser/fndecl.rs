@@ -603,7 +603,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         if is_global {
             if inits.is_empty() && !is_var {
-                self.fail("let and const global declarations require an initializer");
+                self.fail("let global declarations require an initializer");
             }
             // Every global has one, an atomic included (§11.1).
             if inits.is_empty() && atomic {
