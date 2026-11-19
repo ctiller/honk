@@ -21,7 +21,8 @@ and rejects these at another position or naming another root:
 * `cycle_read_through_global` (21:25, "rooted at nodes"; expects 25:13,
   `left_node`)
 * `cycle_read_through_local` (22:5, "rooted in mine"; expects 25:55)
-* `cycle_unknown_root_store` (27:5, "rooted in n"; expects 26:24, `p`)
+* `cycle_unknown_root_store` (26:26, "storing a reference rooted at p, which
+  does not outlive the destination"; expects 26:24)
 
 `honki/check/cyclestore.honk` (the cycle store rule) and
 `honki/check/retroots.honk` (return-root rounds) give none of these the

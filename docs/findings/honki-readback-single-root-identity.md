@@ -29,6 +29,12 @@ fixes the last two but accepts `tests/errors_tc/relative_readback_*.honk`
 and `index_of_*_other_root.honk`: `root` folds a holder's several store
 roots into the deepest (`deeper`), so the multiplicity is gone.
 
+The same rooting rejects valid returns, in a function `-> i64&` taking
+`p: i64&`, of what a local holds only `p`'s root for (rule 2, §9.2
+Return), each needing an ok case: `var arr: (i64&)[1] = [p]; return
+arr[0];` ("rooted in arr"), `s.push(p); return s[0];` ("rooted in s"),
+and `st.push(p); return if c { st.pop() } else { p };` ("rooted in st").
+
 Fix: carry a read-back's root set (or an inexact mark) from the holder's
 store records into bindings and rebindings, and judge identity uses on
 it.

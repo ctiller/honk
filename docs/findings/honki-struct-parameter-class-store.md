@@ -7,9 +7,10 @@ storage behind a parameter". A callee storing, through a reference field
 of its struct parameter, a view derived from another reference field of
 the same parameter (`c.inputs.push(key(c.storage))`) needs the call to
 judge the source storage against each storage the argument's fields may
-lead to. `honki/check/storesum.honk` (`store_from_args`,
-`outlives_store`) skips a parameter's store from itself (`s == d`) and
-judges only the argument's own owner, so `honki check` accepts:
+lead to. `honki/check/storesum.honk` (`outlives_store`) skips a
+parameter's store from itself (`s == d`), and
+`honki/check/storeargs.honk` (`store_from_args`) records one only as a
+view of the holder itself, so `honki check` accepts:
 
 * `tests/errors_tc/class_store_view_outlived.honk`
 * `tests/errors_tc/store_class_view_reached.honk`

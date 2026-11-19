@@ -12,8 +12,11 @@ function", which fails `tests/stdlib/stdlib_json.honk`,
 `tests/lifetimes/nested_rebind_loop.honk` and
 `tests/threads/thread_static_views.honk` there.
 
-`honki/check/call.honk` (`want_ref`) and `honki/check/carried.honk`
-(`ref_ret_root`) take `owner()` of the narrowed local, its own slot.
+`honki/check/call.honk` (`want_ref`, through `narrowed_owner`) takes
+the deeper of what the narrowed local names and its own slot, and
+`honki/check/carried.honk` (`ref_ret_root`) its slot, so `fn f(p: i64&)
+-> i64& { var r: i64&? = p; guard r else { return p; } return r; }` is
+rejected too (1:70, "rooted in r").
 Taking `root()` instead is unsound: an optional whose initializer names
 a local (`var loc = Node { key: 5, next: null }; var c: Node? = loc;
 if c { return c; }` in `fn m(n: Node&) -> Node?`) is rooted by its
