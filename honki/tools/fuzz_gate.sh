@@ -6,7 +6,7 @@
 # image codec). Any FAIL fails the gate.
 #   usage: honki/tools/fuzz_gate.sh [samples] [seed]
 #   env:   HONKC (default build/honkc), STDLIB (default stdlib/)
-# Every step runs under a memory cap with no swap (docs/rules/README.md).
+# Every step runs under a memory cap with no swap.
 set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd)
 HONKC=${HONKC:-$R/build/honkc}
