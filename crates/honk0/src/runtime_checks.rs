@@ -50,6 +50,9 @@ pub(crate) fn forbidding(props: &[String]) -> Option<&'static str> {
 
 pub(crate) struct Checks<'a> {
     ghosts: HashSet<(String, String)>,
+    /// The ghost functions a check cannot run: a spec function with a
+    /// body runs, exactly (proofs §4.6).
+    unrunnable: HashSet<(String, String)>,
     fields: &'a HashSet<String>,
     /// A twin per callee and calling line, so a failed check reports the
     /// call (language §9.3).
@@ -61,7 +64,9 @@ impl Checks<'_> {
     /// Whether `expr` can be evaluated at run time; if not, the
     /// `runtime_check()` call `at` is reported.
     pub(crate) fn evaluable(&mut self, ast: &Ast, expr: NodeId, ns: &str, at: NodeId) -> bool {
-        if self.decidable(ast, expr, ns) && !names(ast, expr, &["forall", "exists"]) {
+        if decidable(ast, expr, ns, &self.unrunnable, self.fields)
+            && !names(ast, expr, &["old", "forall", "exists"])
+        {
             return true;
         }
         let msg = if names(ast, expr, &["forall", "exists"]) {
@@ -475,6 +480,13 @@ impl Checks<'_> {
 pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     let mut checks = Checks {
         ghosts: ghost_functions(ast),
+        unrunnable: {
+            let runs: HashSet<(String, String)> = (ast.functions.iter())
+                .filter(|f| f.is_spec && f.body.is_some() && f.generics.is_empty())
+                .map(|f| (f.ns.clone(), f.name.clone()))
+                .collect();
+            ghost_functions(ast).difference(&runs).cloned().collect()
+        },
         fields,
         twins: HashMap::new(),
         errors: Vec::new(),

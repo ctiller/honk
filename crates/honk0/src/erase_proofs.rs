@@ -440,6 +440,8 @@ pub fn erase_proofs(ast: &mut Ast) {
     }
 
     crate::runtime_contracts::lower(ast, &spec_field_names);
+    // Spec code's integers and reals, exact where it runs (proofs §4.6).
+    crate::spec_exact::lower(ast);
     for sf in &mut ast.functions {
         sf.contracts.clear();
         sf.by_block = None;
