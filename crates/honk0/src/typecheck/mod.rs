@@ -96,26 +96,11 @@ pub use state::*;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::Once;
 
 use crate::ast::*;
 use crate::diag::{CompileError, Diagnostic, Line};
 use crate::token::IntStorage;
 use crate::type_queries::StableTypeGraph;
-
-static PANIC_HOOK_INIT: Once = Once::new();
-
-pub fn ensure_tc_panic_hook() {
-    PANIC_HOOK_INIT.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if info.payload().is::<TcAbort>() {
-                return;
-            }
-            prev(info);
-        }));
-    });
-}
 
 #[derive(Clone)]
 pub struct GlobalFlow {
@@ -347,7 +332,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn new(ast: &'a mut Ast, library: bool, nomain: bool) -> Self {
-        ensure_tc_panic_hook();
+        diag_subst::ensure_tc_panic_hook();
         let nodes_cap = ast.nodes.len();
         let temproot = ast.new_var_def("<temporary>".to_string(), Line::default());
         ast.vardefs[temproot].is_temp = true;

@@ -631,3 +631,18 @@ impl<'a> TypeCheck<'a> {
         }
     }
 }
+
+static PANIC_HOOK_INIT: std::sync::Once = std::sync::Once::new();
+
+/// A checker abort unwinds silently; other panics keep the default hook.
+pub fn ensure_tc_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().is::<TcAbort>() {
+                return;
+            }
+            prev(info);
+        }));
+    });
+}
