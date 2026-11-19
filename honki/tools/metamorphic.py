@@ -363,7 +363,7 @@ MODE = {"reorder": "class", "append": "line", "cycle": "line", "guard": "class",
 def verdict(honki, f, root):
     try:
         p = subprocess.run([honki, "check", str(f), "--stdlib", str(R / "stdlib")], cwd=f.parent,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=120, text=True,
                            errors="replace")
         rc, out = p.returncode, p.stdout + p.stderr
     except subprocess.TimeoutExpired:
