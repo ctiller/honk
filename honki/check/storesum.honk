@@ -585,14 +585,18 @@ fn apply_nested(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64) {
                 if h >= 0 && holds_view(g, g.scopes[h].ty) { store_from(g, a, src, h, t, a.nodes[r].pos, a.nodes[r].end); call_arg_stores(g, a, src, e, nf, h, t, r); if s.op == htok::Kind.DotAssign { bound_capture(g, a, src, h, r, nf, t, lo); } }
                 nested_gs_rebind(g, a, src, hast::at(a, s.lhs, 0), r, lo, hi);
                 // (a whole assignment of a captured array: a shrink, §5.1)
-                match a.nodes[hast::at(a, s.lhs, 0)].e { Ident _ => { if h >= 0 && s.op == htok::Kind.Assign && is_arr(g, g.scopes[h].ty) { nested_shrink(g, a, src, e, nf, h); } }, _ => {} }
+                // (one lent to a parameter is shrunk by the call's excl use itself)
+                let hc = captured_root(g, a, src, hast::at(a, s.lhs, 0));
+                match a.nodes[hast::at(a, s.lhs, 0)].e { Ident _ => { if hc >= 0 && s.op == htok::Kind.Assign && is_arr(g, g.scopes[hc].ty) { nested_shrink(g, a, src, e, nf, hc); } }, _ => {} }
             },
             Call c => {
                 match a.nodes[c.callee].e {
                     Dot d => {
                         let m = name_text(a, src, d.name);
-                        let h = dest_holder(g, a, src, e, nf, d.obj);
                         let shrinks = m == "pop" || m == "pop_n" || m == "clear" || (m == "resize" && c.args.n == 1);
+                        // (a holder lent to a parameter takes its stores; one
+                        // shrunk there is the call's excl use itself, §5.1)
+                        let h = if shrinks { captured_root(g, a, src, d.obj) } else { dest_holder(g, a, src, e, nf, d.obj) };
                         if h < 0 {
                             let k = captured_ref(g, a, src, d.obj);
                             if shrinks { if k >= 0 { nested_shrink(g, a, src, e, nf, k); } else { upvalue_shrink(g, a, src, e, nf, d.obj, if m == "resize" { hast::at(a, c.args, 0) } else { -1 }); } }
@@ -649,86 +653,6 @@ fn find_top_fn(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
         match a.decls[g.tops[u]].d { Fn x => { if x.f.name.tok >= 0 && name_text(a, src, leaf(x.f.name)) == name { return u; } }, _ => {} }
     }
     return -1;
-}
-
-fn taint(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64) {
-    var k = 0;
-    while k < g.gstaint.len { if g.gstaint[k] == f && g.gstaint[k + 1] == i { return; } k += 2; }
-    g.gstaint.push(f);
-    g.gstaint.push(i);
-    gs_scan(g, a, src, f, i, false);
-}
-
-// Whether node x is the identifier of parameter i of function f.
-fn is_param(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, f: i64, i: i64) -> bool {
-    match a.nodes[x].e {
-        Ident q => { return q.name.parts == 1 && !q.name.global && name_text(a, src, q.name.tok) == name_text(a, src, g.pinfo[g.fns[f].first + i].name); },
-        Excl y => { return is_param(g, a, src, y.expr, f, i); },
-        _ => {},
-    }
-    return false;
-}
-
-// The parameters calls passed grow-shrink views (§5.2): a store of one
-// into a literal, a field, an element or an array is rejected where it is
-// stored, naming it (found when the parameter is marked); once every body
-// is checked, passing one on marks the callee's parameter in turn.
-fn gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:]) {
-    var w = 0;
-    while w < g.gstaint.len && !failed(g) {
-        gs_scan(g, a, src, g.gstaint[w], g.gstaint[w + 1], true);
-        w += 2;
-    }
-}
-
-// Function f's stores of its parameter i; with pass_on, its calls passing
-// it on instead (their callees resolved once f is checked).
-fn gs_scan(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, pass_on: bool) {
-    let fi = g.fns[f];
-    if fi.decl < 0 || i >= fi.n || failed(g) { return; }
-    let lo = a.decls[fi.decl].pos;
-    let hi = a.decls[fi.decl].end;
-    let t = top_at(g, a, lo);
-    if t < 0 || t + 1 >= g.toff.len { return; }
-    for j in g.toff[t]..g.toff[t + 1] {
-        let k = g.tnodes[j];
-        let n = a.nodes[k];
-        if n.pos < lo || n.end > hi { continue; }
-        var stored = -1;
-        match n.e {
-            StructLit x => { for q in 0..x.inits.n { let v = a.inits[hast::at(a, x.inits, q)].val; if v >= 0 && is_param(g, a, src, v, f, i) { stored = v; } } },
-            ArrayLit x => {
-                for q in 0..x.elems.n { if is_param(g, a, src, hast::at(a, x.elems, q), f, i) { stored = hast::at(a, x.elems, q); } }
-                if x.fill >= 0 && is_param(g, a, src, x.fill, f, i) { stored = x.fill; }
-            },
-            Assign s => {
-                if s.lhs.n == 1 && s.rhs.n == 1 && is_param(g, a, src, hast::at(a, s.rhs, 0), f, i) {
-                    match a.nodes[hast::at(a, s.lhs, 0)].e { Ident _ => {}, _ => { stored = hast::at(a, s.rhs, 0); } }
-                }
-            },
-            Call c => {
-                match a.nodes[c.callee].e {
-                    Dot d => {
-                        let m = name_text(a, src, d.name);
-                        if m == "push" || m == "append" || m == "resize" { for q in 0..c.args.n { if is_param(g, a, src, hast::at(a, c.args, q), f, i) { stored = hast::at(a, c.args, q); } } }
-                    },
-                    Ident q => {
-                        if pass_on && g.nres[k] == R_FN && g.naux[k] >= 0 {
-                            for p in 0..c.args.n { if is_param(g, a, src, hast::at(a, c.args, p), f, i) { taint(g, a, src, g.naux[k], p); } }
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            _ => {},
-        }
-        if stored >= 0 && !pass_on {
-            var m: u8[>..] = [];
-            format(m, f"storing a reference into {name_text(a, src, g.pinfo[fi.first + i].name)}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored");
-            error(g, a.nodes[stored].pos, m);
-            return;
-        }
-    }
 }
 
 // In struct literal e, the field value whose place is based on the name at
