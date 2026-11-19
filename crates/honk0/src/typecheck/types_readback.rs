@@ -3,6 +3,44 @@ use crate::ast::*;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
+    /// A pool's type identity names its installation, not static storage.
+    /// Inside a specialization, use its abstract root rather than a caller's
+    /// concrete variable, so a cached result remains valid at other calls.
+    fn pool_readback_root(&mut self, pool: VarDefId) -> VarDefId {
+        if self.frames.is_empty() {
+            return pool;
+        }
+        let frame = self.cur_real_frame();
+        let (spec, base) = (frame.spec, frame.varbase);
+        if let Some(spec) = spec {
+            for root in self.ast.fnspecs[spec].class_roots.clone() {
+                if root != usize::MAX && self.pools_of(Some(root)).contains(&pool) {
+                    return root;
+                }
+            }
+        }
+        let name = &self.ast.vardefs[pool].name;
+        if let Some(local) = self
+            .ast
+            .surface
+            .borrowed_pools
+            .iter()
+            .find(|(_, global)| *global == name)
+            .map(|(local, _)| local)
+        {
+            for &v in self.vars[base..].iter().rev() {
+                let binding = &self.ast.vardefs[v];
+                if binding.name == *local
+                    && binding.ref_prov.roots.exact()
+                    && let Some(root) = binding.ref_prov.roots.root(&self.ast.vardefs)
+                {
+                    return root;
+                }
+            }
+        }
+        pool
+    }
+
     pub fn temp_contents(&mut self, v: &Val, contents: &mut ReadBack) -> bool {
         let r = v.root(&self.ast.vardefs);
         let is_temp = r.is_some_and(|id| self.ast.vardefs[id].is_temp);
@@ -40,7 +78,8 @@ impl<'a> TypeCheck<'a> {
             }
         }
         if relative && let TypeKind::Ref { pool: Some(p), .. } = self.ast.types[rt].kind {
-            out.set(Some(p), true, None, false);
+            let root = self.pool_readback_root(p);
+            out.set(Some(root), true, None, false);
             return out;
         }
         let of_opt = if crate::ast::types::is_ref_or_slice(&self.ast.types[rt]) {
