@@ -22,27 +22,94 @@ import .formats;
 import .dflow;
 import .dwalk;
 import .decls;
+import .dreach;
 
 let PT_ANY: i64 = -100;
 
-// Whether a point of kind k may end region uws[i]: its handler may be
-// the one the point performs to (for a Check operation, a Check handler,
-// or an Abort handler, the Check unhandled performing Abort::abort, §3.3),
-// or a handler installed inside the region may be, whose member may
-// perform anything, handled around that handler's `with`, so by the
-// region's (§3.4).
-fn uw_reach(w: Dw&, i: i64, k: i64) -> bool {
-    if k == PT_ANY || handles(w.uws[i].cap, k) { return true; }
-    for j in w.uws[i].hp + 1..w.hws.len { if handles(w.hws[j], k) { return true; } }
+// The regions a point of kind k may end, by Dw.uws index (effects §3.1):
+// a call's (PT_ANY), every one; otherwise the innermost handler of the
+// capability it performs takes it (§3.1, §3.4), a Check going on to
+// Abort::abort where it failed only when no Check handler is installed
+// (§3.3), a capability's default being installed outside every region
+// (§3.6). That handler's region, if it may unwind; and, unless its
+// members are quiet, every region outside it, which their operations
+// may reach (§3.4). Past a frame entered as a function value, whose
+// operations are handled where the value was passed (§3.4), every
+// region out from there.
+fn uw_hits(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) {
+    let hm = w.hit.len;
+    for i in 0..w.uws.len { w.hit.push(k == PT_ANY); }
+    if k == PT_ANY { return; }
+    var kk = k;
+    while kk >= 0 {
+        var j = w.hws.len - 1;
+        while j >= 0 {
+            let h = w.hws[j];
+            if h.f > w.cf || crosses_fv(w, h.f) {
+                for i in 0..w.uws.len { if w.uws[i].hp <= j { w.hit[hm + i] = true; } }
+                return;
+            }
+            if h.cap < 0 { if h.reg >= 0 { w.hit[hm + h.reg] = true; } j--; continue; }   // (it may handle it)
+            if h.cap == kk {
+                if h.reg >= 0 { w.hit[hm + h.reg] = true; }
+                if !quiet_at(w, g, a, src, h.e) { for i in 0..w.uws.len { if w.uws[i].hp < j { w.hit[hm + i] = true; } } }
+                return;
+            }
+            j--;
+        }
+        kk = if kk == CAP_CHECK { CAP_ABORT } else { -1 };
+    }
+}
+
+// Whether a frame above frame f, up to the current one, was entered as a
+// function value.
+fn crosses_fv(w: Dw&, f: i64) -> bool {
+    var c = f + 1;
+    while c <= w.cf && c < w.fs.len { if c >= 0 && w.fs[c].fv { return true; } c++; }
     return false;
 }
 
-// Whether a handler of capability cap (-1: one honki does not name) may
-// handle what a point of kind k performs.
-fn handles(cap: i64, k: i64) -> bool {
-    if cap < 0 { return true; }
-    if k == CAP_CHECK { return cap == CAP_CHECK || cap == CAP_ABORT; }
-    return cap == k;
+fn quiet_at(w: Dw&, g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    for i in 0..w.qn.len { if w.qn[i] == e { return w.qv[i]; } }
+    let q = quiet(g, a, src, e);
+    w.qn.push(e); w.qv.push(q);
+    return q;
+}
+
+// Whether the members of the handler with node e installs can perform
+// nothing: no call, become, f-string, or operation that may check.
+fn quiet(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    var spans: i64[>..] = [];
+    match a.nodes[e].e {
+        With x => {
+            if x.inline { for i in 0..x.members.n { let d = hast::at(a, x.members, i); spans.push(a.decls[d].pos); spans.push(a.decls[d].end); } }
+            else { for i in 0..g.hans.len { if g.hans[i].decl >= 0 && same_name(a, src, g.hans[i].name, q_leaf(x.handler)) { spans.push(a.decls[g.hans[i].decl].pos); spans.push(a.decls[g.hans[i].decl].end); } } }
+        },
+        _ => { return false; },
+    }
+    if spans.len == 0 { return false; }
+    for n in 0..a.nodes.len {
+        if !in_spans(spans, a.nodes[n].pos) { continue; }
+        if !quiet_node(g, a, n) { return false; }
+    }
+    return true;
+}
+
+fn quiet_node(g: Prog&, a: hast::Ast&, n: i64) -> bool {
+    match a.nodes[n].e {
+        IntLit _ => { return true; }, FltLit _ => { return true; }, StrLit _ => { return true; },
+        BoolLit _ => { return true; }, NullLit => { return true; }, Ident _ => { return true; },
+        Excl _ => { return true; }, Dot _ => { return true; }, Block _ => { return true; },
+        If _ => { return true; }, Match _ => { return true; }, Return _ => { return true; },
+        Resume _ => { return true; }, Unwind _ => { return true; }, Break _ => { return true; },
+        Continue => { return true; }, VarDecl _ => { return true; }, Guard _ => { return true; },
+        Range _ => { return true; }, Elem _ => { return true; },
+        Unary u => { if u.op != htok::Kind.Minus || !arith_checks(g, g.nty[n], false, 0) { return true; } match a.nodes[u.expr].e { IntLit _ => { return true; }, FltLit _ => { return true; }, _ => {} } },
+        Binary b => { return !op_checks(g, b.op, g.nty[n]); },
+        Assign x => { if x.op != htok::Kind.Assign && x.op != htok::Kind.DotAssign { return false; } for i in 0..x.lhs.n { let l = hast::at(a, x.lhs, i); if indexed(a, l) || store_checks(g, g.nty[l], 0) { return false; } } return true; },
+        _ => {},
+    }
+    return false;
 }
 
 // Whether arithmetic at type t (an operand's or, memberwise, a leaf's,
@@ -147,6 +214,9 @@ fn fmt_hooked(g: Prog&, t: i64) -> bool {
 fn call_point(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
     let r = g.nres[e];
     let x = g.naux[e];
+    // (a perform of no instance goes to its capability's innermost handler,
+    // as the run's handler_at finds it)
+    if r == R_PERFORM && g.nx[e] > -10 && x >= 0 { for c in 0..g.caps.len { if x >= g.caps[c].first && x < g.caps[c].first + g.caps[c].n { return c; } } }
     if r == R_PERFORM || r == R_FN || r == R_METHOD || r == R_FCALL { return PT_ANY; }
     // (a program's run is handled like a call; its build reserves, §11.3)
     if r == R_PROGRAM { return if g.nx[e] == PG_RUN { PT_ANY } else if g.nx[e] == PG_BUILD { CAP_CHECK } else { -1 }; }
