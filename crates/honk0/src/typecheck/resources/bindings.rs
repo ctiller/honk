@@ -40,8 +40,14 @@ impl Check<'_> {
                 (value, !by_ref && self.moves_to(dest))
             })
             .collect::<Vec<_>>();
+        let follow = self.local_move_follows(n, &initializers, by_ref, &s);
+        self.retarget = follow.map(|f| f.0);
         let mut out = self.sequence(inputs, s);
+        self.retarget = None;
         if let Some(s) = &mut out.next {
+            if let Some((_, src, dst)) = follow {
+                s.3.retarget(src, dst);
+            }
             for (i, &v) in self.ast.nodes[n].defs.iter().enumerate() {
                 if self.track_slots {
                     if let Some(&init) = initializers.get(i) {
@@ -75,6 +81,78 @@ impl Check<'_> {
         }
         out
     }
+    /// `let u = t;` with `t` a tracked local whose every live borrow sits in
+    /// an exact slot: the move updates those borrows to target `u` (§9.8).
+    /// The initializer, `t` and `u`.
+    fn local_move_follows(
+        &mut self,
+        n: NodeId,
+        inits: &[NodeId],
+        by_ref: bool,
+        s: &State,
+    ) -> Option<(NodeId, VarDefId, VarDefId)> {
+        if by_ref || !self.track_slots || inits.len() != 1 {
+            return None;
+        }
+        let [dst] = self.ast.nodes[n].defs[..] else {
+            return None;
+        };
+        let init = inits[0];
+        if !matches!(self.ast.nodes[init].kind, NodeKind::Ident { .. }) {
+            return None;
+        }
+        let src = self.binding(init)?;
+        if self.ast.vardefs[src].is_param || self.ast.vardefs[src].is_global {
+            return None;
+        }
+        let live = self.live_after.get(&init).cloned().unwrap_or_default();
+        for (p, t) in &s.3.refs {
+            if !live
+                .iter()
+                .any(|q| crate::typecheck::resource_places::overlaps(p, q))
+            {
+                continue;
+            }
+            let reaches = t.unknown || t.places.iter().any(|q| q.0 == src);
+            // The destination outlives the borrow (§9.2): declared in its
+            // block or an enclosing one.
+            if reaches && self.ast.vardefs[dst].depth > self.ast.vardefs[p.0].depth {
+                return None;
+            }
+            if reaches
+                && (t.unknown
+                    || t.places.len() != 1
+                    || !self.exact_slot(p)
+                    || !self.exact_slot(t.places.iter().next()?))
+            {
+                return None;
+            }
+        }
+        Some((init, src, dst))
+    }
+
+    /// A slot named by a local and struct fields, never an element, a
+    /// variant's payload or a parameter's pointee.
+    fn exact_slot(&self, p: &FieldPath) -> bool {
+        let d = &self.ast.vardefs[p.0];
+        if d.is_global {
+            return false;
+        }
+        let Some(mut t) = d.ty else {
+            return false;
+        };
+        for &f in &p.1 {
+            let TypeKind::Struct { inst: Some(i), .. } = self.ast.types[t].kind else {
+                return false;
+            };
+            let Some(Some(ft)) = self.ast.structinsts[i].ftypes.get(f) else {
+                return false;
+            };
+            t = *ft;
+        }
+        true
+    }
+
     pub(super) fn assign(
         &mut self,
         op: crate::token::TType,

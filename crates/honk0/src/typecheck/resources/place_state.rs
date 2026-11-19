@@ -234,7 +234,8 @@ impl Check<'_> {
         }
         if moving {
             let live = self.live_after.get(&n).cloned().unwrap_or_default();
-            if !self.collecting && (s.3.borrowed(v, &live) || s.2.contains(&v)) {
+            let follows = self.retarget == Some(n) && !s.2.contains(&v);
+            if !self.collecting && !follows && (s.3.borrowed(v, &live) || s.2.contains(&v)) {
                 self.errors.push((
                     self.ast.nodes[n].line,
                     format!(

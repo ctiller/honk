@@ -330,6 +330,16 @@ impl Slots {
                             .any(|(q, t)| overlaps(p, q) && self.reaches(t, target, seen)))
             })
     }
+    /// Every reference to `src` or a place inside it targets `dst` instead.
+    pub fn retarget(&mut self, src: VarDefId, dst: VarDefId) {
+        for t in self.refs.values_mut() {
+            t.places = t
+                .places
+                .drain()
+                .map(|(v, p)| if v == src { (dst, p) } else { (v, p) })
+                .collect();
+        }
+    }
     pub fn borrowed(&self, owner: VarDefId, live: &HashSet<FieldPath>) -> bool {
         self.borrowed_place(&(owner, Vec::new()), live)
     }

@@ -58,6 +58,9 @@ struct Check<'a> {
     track_slots: bool,
     collecting: bool,
     addresses: HashMap<NodeId, super::resource_slots::Targets>,
+    /// A tracked local moving to an in-scope local whose live borrows all
+    /// sit in exact slots: they follow it (language §9.8).
+    retarget: Option<NodeId>,
 }
 
 impl Check<'_> {
@@ -427,6 +430,7 @@ pub(super) fn is_linear(ast: &Ast, t: TypeId) -> bool {
         track_slots: false,
         collecting: false,
         addresses: HashMap::new(),
+        retarget: None,
     }
     .linear(t)
 }
@@ -448,6 +452,7 @@ pub fn check(ast: &mut Ast) {
         track_slots: false,
         collecting: false,
         addresses: HashMap::new(),
+        retarget: None,
     };
     checker.collecting = true;
     for spec in ast.fnspecs.iter() {
