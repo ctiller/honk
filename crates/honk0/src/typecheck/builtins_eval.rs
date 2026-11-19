@@ -19,6 +19,68 @@ impl<'a> TypeCheck<'a> {
         args: &mut [NodeId],
         precv: Option<&mut Val>,
     ) -> Val {
+        use super::calls_spec_env::FailKind;
+        if self.catch.frames == 0 {
+            return self.check_builtin_kind(c, d, args, precv);
+        }
+        // `abort` performs Abort::abort and a failed contract
+        // Check::contract (§12, §9.3): neither continues.
+        // (a with Check's dispatch ends in an `abort` of the caught
+        // message for a kind no member takes, which is never run, catch.rs)
+        let fallback = args.len() == 1
+            && matches!(&self.ast.nodes[args[0]].kind,
+                NodeKind::Ident { name, .. } if name.starts_with("__caught_"));
+        match d.kind {
+            BuiltinKind::Abort if !fallback => self.note_fail(FailKind::Abort),
+            BuiltinKind::ContractFail => self.note_fail(FailKind::Check),
+            _ => {}
+        }
+        let recv_ty = precv.as_ref().and_then(|v| v.ty);
+        let v = self.check_builtin_kind(c, d, args, precv);
+        let k = match d.kind {
+            // (a shrink checks its count; growth a limited array's
+            // capacity, and what it stores, §3.3, §9.3)
+            BuiltinKind::Push | BuiltinKind::Append => {
+                let t = recv_ty.or_else(|| args.first().and_then(|&a| self.ast.nodes[a].expr_type));
+                let mut t = t;
+                while let Some(tt) = t
+                    && let TypeKind::Ref { sub, .. } = self.ast.types[tt].kind
+                {
+                    t = Some(sub);
+                }
+                match t.map(|t| self.ast.types[t].kind.clone()) {
+                    Some(TypeKind::Array { akind, sub, .. })
+                        if akind != ArrayKind::Limited && !self.store_checks(sub) =>
+                    {
+                        None
+                    }
+                    _ => Some(FailKind::Check),
+                }
+            }
+            BuiltinKind::Pop
+            | BuiltinKind::PopN
+            | BuiltinKind::Resize
+            | BuiltinKind::MoveFrom
+            | BuiltinKind::RangeIndex
+            | BuiltinKind::CheckLength => Some(FailKind::Check),
+            // (`qlimit` of zero and `thread_wait` on an unknown worker
+            // abort, §9.3, §11.2)
+            BuiltinKind::ThreadWait | BuiltinKind::QLimit => Some(FailKind::Abort),
+            _ => None,
+        };
+        if let Some(k) = k {
+            self.note_fail(k);
+        }
+        v
+    }
+
+    fn check_builtin_kind(
+        &mut self,
+        c: NodeId,
+        d: &'static BuiltinDef,
+        args: &mut [NodeId],
+        precv: Option<&mut Val>,
+    ) -> Val {
         let c_line = self.ast.nodes[c].line;
         let (c_tyargs, c_trailing) = match &self.ast.nodes[c].kind {
             NodeKind::Call {

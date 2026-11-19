@@ -119,6 +119,20 @@ pub struct Surface {
     /// The `with` regions whose tail and unwind values are all literals, by
     /// their functions' names: they adapt to their destination (§6.4).
     pub lit_regions: HashSet<String>,
+    /// The functions handling a capability member whose `ensures` does not
+    /// constant-evaluate to `false`, by name: a call of one is assumed to
+    /// resume, whatever its body does (language §7.3).
+    pub resuming_ops: HashSet<String>,
+    /// The catch regions (`with Abort` / `with Check`, effects §3.3), by
+    /// their functions' names: whether each handles Check (else Abort).
+    pub catch_regions: HashMap<String, bool>,
+    /// A catch region's handler members' functions, by name: the region's.
+    pub catch_handlers: HashMap<String, String>,
+    /// The names erased proof code reads (§4.4: a read before assignment is
+    /// an error there too), by the node standing where it was: the node a
+    /// `by` was attached to, or an empty block in an erased statement's
+    /// place. Each is the read's identifier node.
+    pub ghost_reads: HashMap<NodeId, Vec<NodeId>>,
     /// The locals a `with` binds a named handler's parameters to, by the
     /// `with`'s position and the name: parameters, which infer their
     /// rights (§9.7).
@@ -152,6 +166,7 @@ impl Surface {
         self.with_instances.retain(|&n, _| n < nodes_len);
         self.bare_ops.retain(|&n, _| n < nodes_len);
         self.written_callee.retain(|&n, _| n < nodes_len);
+        self.ghost_reads.retain(|&n, _| n < nodes_len);
     }
 }
 

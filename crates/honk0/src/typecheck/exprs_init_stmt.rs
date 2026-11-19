@@ -382,10 +382,26 @@ impl<'a> TypeCheck<'a> {
         let saved_dst = std::mem::take(&mut self.curdst);
         let saved_inreturn = std::mem::replace(&mut self.inreturn, false);
         let pushed = self.descend(n);
+        if self.reachable
+            && let Some(reads) = self.ast.surface.ghost_reads.get(&n)
+        {
+            let reads = reads.clone();
+            self.check_ghost_reads(&reads);
+        }
         match &self.ast.nodes[n].kind {
             NodeKind::VarDecl { .. } => self.check_var_decl(n, false),
-            NodeKind::Assign { .. } => self.check_assign(n),
-            NodeKind::IncDec { .. } => self.check_inc_dec(n),
+            NodeKind::Assign { .. } => {
+                self.check_assign(n);
+                if self.catch.frames > 0 {
+                    self.note_assign_fail(n);
+                }
+            }
+            NodeKind::IncDec { .. } => {
+                self.check_inc_dec(n);
+                if self.catch.frames > 0 {
+                    self.note_assign_fail(n);
+                }
+            }
             NodeKind::FnDecl(_) => self.declare_local_fn(n),
             NodeKind::Defer(_) => self.check_defer(n),
             _ => self.check_stmt_expr(n),

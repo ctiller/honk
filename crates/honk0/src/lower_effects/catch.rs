@@ -207,9 +207,14 @@ fn lower_one(ast: &mut Ast, n: NodeId, owner: Option<FnId>, k: usize) {
     let mut b = B { ast, line };
     let mut stmts = Vec::new();
     let region = format!("__region_c{k}");
+    b.ast.surface.catch_regions.insert(region.clone(), check);
     stmts.push(b.func(&region, Vec::new(), body, owner));
     for m in &inline_members {
         let name = format!("__catch{k}_{}", m.name);
+        b.ast
+            .surface
+            .catch_handlers
+            .insert(name.clone(), region.clone());
         let mut params = m.params.clone();
         for (i, p) in params.iter_mut().enumerate() {
             if p.ty.is_none() {

@@ -40,8 +40,51 @@ impl<'a> TypeCheck<'a> {
         self.check_block_val(body, None, false);
         self.deferbodies -= 1;
         self.pop_scope();
+        // What it assigns, run at each exit of the enclosing scope (§4.4,
+        // §6.6): a defer that does not complete leaves the scope another
+        // way, which its body's exits noted.
+        if self.reachable {
+            let mut fx = Vec::new();
+            for e in &saved.locals {
+                let d = &self.ast.vardefs[e.var];
+                if d.assigned && !e.state.assigned {
+                    fx.push((e.var, true));
+                } else if d.maybe_assigned && !e.state.maybeassigned {
+                    fx.push((e.var, false));
+                }
+            }
+            if let Some(s) = self.scopes.last_mut() {
+                s.defer_fx.extend(fx);
+            }
+        }
         self.restore_flow(&saved);
         self.ast.nodes[d].expr_type = Some(self.ast.void_type);
+    }
+
+    /// Deferred statements' assignments `fx` take effect.
+    pub fn apply_defer_fx(&mut self, fx: &[(VarDefId, bool)]) {
+        for &(v, sure) in fx {
+            self.ast.vardefs[v].maybe_assigned = true;
+            if sure {
+                self.ast.vardefs[v].assigned = true;
+            }
+        }
+    }
+
+    /// What the deferred statements of every scope from `base` up run as a
+    /// return or `return … from` leaves them (§6.6): the state it leaves
+    /// with, undone by the returned list.
+    pub fn leave_defers(&mut self, base: usize) -> Vec<(VarDefId, bool, bool)> {
+        let mut undo = Vec::new();
+        for i in base..self.scopes.len() {
+            for k in 0..self.scopes[i].defer_fx.len() {
+                let (v, sure) = self.scopes[i].defer_fx[k];
+                let d = &self.ast.vardefs[v];
+                undo.push((v, d.assigned, d.maybe_assigned));
+                self.apply_defer_fx(&[(v, sure)]);
+            }
+        }
+        undo
     }
 
     pub fn in_defer_body(&self) -> bool {

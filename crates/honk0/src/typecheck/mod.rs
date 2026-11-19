@@ -474,6 +474,7 @@ impl<'a> TypeCheck<'a> {
             pending_locals: HashSet::new(),
             local_type_names: HashMap::new(),
             dump_written: false,
+            catch: CatchState::default(),
         };
 
         let mut globalindex = 0usize;

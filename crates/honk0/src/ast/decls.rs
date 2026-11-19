@@ -141,6 +141,9 @@ pub struct EffectMember {
     /// Declared `verified(abortfree)`: every handler's body for it is
     /// checkfree, and a call of it is a checkfree callee (proofs §4.1).
     pub checkfree: bool,
+    /// An `ensures` constant-evaluates to `false`: a call of it does not
+    /// resume (language §7.3). Kept when proofs are erased.
+    pub never_resumes: bool,
 }
 
 #[derive(Debug, Clone)]

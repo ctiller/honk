@@ -264,6 +264,14 @@ impl<'a> TypeCheck<'a> {
         let v = self.check_assigned_value(a, target, arr, &built, dest);
         self.note_kill(lhs, &lv.prov.roots, Some(target), &v, killat);
 
+        // A store that may exceed a capacity ends a catch region before
+        // the local is assigned (§9.3, effects §3.3).
+        if self.catch.frames > 0
+            && matches!(self.ast.nodes[lhs].kind, NodeKind::Ident { .. })
+            && self.store_checks(target)
+        {
+            self.note_fail(super::calls_spec_env::FailKind::Check);
+        }
         if let Some(vd) = lv.var {
             self.no_let_reassign(a, vd, "assign to", "assigned");
             if matches!(self.ast.types[target].kind, TypeKind::Slice { .. }) {

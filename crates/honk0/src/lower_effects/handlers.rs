@@ -129,6 +129,10 @@ pub fn op_function(
     }
     let body = clone_tree(ast, m.body);
     super::exits::rewrite_exits(ast, body, region);
+    // A call of it resumes unless the member's `ensures` is `false` (§7.3).
+    if decl.as_ref().is_some_and(|d| !d.never_resumes) {
+        ast.surface.resuming_ops.insert(name.clone());
+    }
     let mut sf = new_function(name, params, rets, Some(body), !top, m.line);
     // A body for a member declared checkfree must be (proofs §4.1).
     sf.checkfree = decl.as_ref().is_some_and(|d| d.checkfree);

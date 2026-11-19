@@ -228,6 +228,30 @@ impl<'a> TypeCheck<'a> {
             })
     }
 
+    /// Erased proof code's reads (`reads`, identifier nodes) here: each
+    /// local of this function it names must be assigned (§4.4). The first
+    /// that may not be is reported.
+    pub fn check_ghost_reads(&mut self, reads: &[NodeId]) {
+        let top = self.frames.len() - 1;
+        let varbase = self.frames[top].varbase;
+        for &r in reads {
+            let NodeKind::Ident { name, .. } = &self.ast.nodes[r].kind else {
+                continue;
+            };
+            let found = (varbase..self.vars.len())
+                .rev()
+                .map(|i| self.vars[i])
+                .find(|&v| &self.ast.vardefs[v].name == name);
+            if let Some(v) = found
+                && !self.ast.vardefs[v].is_global
+                && !self.ast.vardefs[v].assigned
+            {
+                self.require_assigned(v, r);
+                return;
+            }
+        }
+    }
+
     pub fn require_assigned(&mut self, vd: VarDefId, at: NodeId) {
         if self.ast.vardefs[vd].assigned {
             return;

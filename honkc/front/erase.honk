@@ -108,12 +108,15 @@ fn unwrap_proof_by(names: core::List) {
         if is_proof {
             var inner = nid;
             var going = true;
+            let rm = core::Core::scratch().len;
             while going {
                 match core::Core::nodes()[inner].kind {
-                    ProofBy p => { inner = p.expr; },
+                    ProofBy p => { ghost_reads(p.by_block); inner = p.expr; },
                     _ => { going = false; },
                 }
             }
+            let reads = core::close(rm);
+            if core::len(reads) > 0 { core::surface_set_ghost_reads(nid, reads); }
             let inner_kind = core::Core::nodes()[inner].kind;
             let inner_end = core::Core::nodes()[inner].end;
             core::Core::nodes()[nid].kind = inner_kind;
@@ -188,17 +191,27 @@ fn remove_ghost_stmts(names: core::List) {
                     pr::Pr::node_info()[nid].block_tail = b.tail;
                     let fidx = core::Core::nodes()[nid].line.file_idx;
                     if fidx >= 0 { pr::pr_set_file_ghost(fidx); }
-                    let mark = core::Core::scratch().len;
+                    // (an erased statement's reads are checked where it stood)
+                    var phs: i64[>..] = [];
                     for i in 0..core::len(b.stmts) {
                         let st = core::at(b.stmts, i);
-                        if !is_ghost_stmt(st, names) { core::Core::scratch().push(st); }
+                        if !is_ghost_stmt(st, names) { phs.push(st); }
                         else if st < pr::Pr::node_info().len && pr::Pr::node_info()[st].exec >= 0 {
-                            core::Core::scratch().push(pr::Pr::node_info()[st].exec);
+                            phs.push(pr::Pr::node_info()[st].exec);
+                        } else {
+                            let ph = ghost_placeholder(st);
+                            if ph >= 0 { phs.push(ph); }
                         }
                     }
-                    let stmts = core::close(mark);
                     var tail = b.tail;
-                    if tail >= 0 && is_ghost_stmt(tail, names) { tail = -1; }
+                    if tail >= 0 && is_ghost_stmt(tail, names) {
+                        let ph = ghost_placeholder(tail);
+                        if ph >= 0 { phs.push(ph); }
+                        tail = -1;
+                    }
+                    let mark = core::Core::scratch().len;
+                    for i in 0..phs.len { core::Core::scratch().push(phs[i]); }
+                    let stmts = core::close(mark);
                     core::Core::nodes()[nid].kind = core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: b.broken_at };
                 }
             },
@@ -290,6 +303,15 @@ fn remove_erased_fns() {
         for i in 0..core::len(ms) {
             let mid = core::at(ms, i);
             let mcs = core::Core::members()[mid].contracts;
+            let ens = core::Core::effects()[eff].ns;
+            let mps = core::Core::members()[mid].params;
+            for j in 0..core::len(mcs) {
+                let c = core::Core::contracts()[core::at(mcs, j)];
+                if c.kind == core::ContractKind.Ensures {
+                    let k, v = member_const(ens, mps, c.expr, 0);
+                    if k == CV_BOOL && v == 0 { core::Core::members()[mid].never_resumes = true; }
+                }
+            }
             if core::len(mcs) > 0 {
                 let mname = core::Core::members()[mid].name;
                 pr::pr_ensure_sym(mname);
@@ -400,5 +422,130 @@ fn erase_proofs() {
             },
             _ => {},
         }
+    }
+}
+
+let CV_NONE: i64 = 0;
+let CV_INT: i64 = 1;
+let CV_BOOL: i64 = 2;
+
+// The constant a member's contract expression n evaluates to (its kind,
+// CV_NONE where it is not constant, and value), reading the globals of
+// namespace ns, where its capability is declared (§11.1): it names
+// `result`, a parameter, or anything else, and it is not constant.
+fn member_const(ns: i64, params: core::List, n: i64, depth: i64) -> i64, i64 {
+    if depth > 32 { return CV_NONE, 0; }
+    match core::Core::nodes()[n].kind {
+        BoolLit b => { return CV_BOOL, if b.v { 1 } else { 0 }; },
+        IntLit x => { return CV_INT, x.val; },
+        Unary u => {
+            let k, v = member_const(ns, params, u.expr, depth + 1);
+            if k == CV_BOOL && u.op == core::TType.Not { return CV_BOOL, 1 - v; }
+            if k == CV_INT && u.op == core::TType.Minus && v != -9223372036854775807 - 1 { return CV_INT, -v; }
+            return CV_NONE, 0;
+        },
+        Binary b => {
+            let lk, l = member_const(ns, params, b.lhs, depth + 1);
+            if lk == CV_NONE { return CV_NONE, 0; }
+            let rk, r = member_const(ns, params, b.rhs, depth + 1);
+            if rk != lk { return CV_NONE, 0; }
+            let op = b.op;
+            if lk == CV_BOOL {
+                if op == core::TType.AndAnd { return CV_BOOL, l & r; }
+                if op == core::TType.OrOr { return CV_BOOL, l | r; }
+                if op == core::TType.Eq { return CV_BOOL, if l == r { 1 } else { 0 }; }
+                if op == core::TType.Neq { return CV_BOOL, if l != r { 1 } else { 0 }; }
+                return CV_NONE, 0;
+            }
+            if op == core::TType.Eq { return CV_BOOL, if l == r { 1 } else { 0 }; }
+            if op == core::TType.Neq { return CV_BOOL, if l != r { 1 } else { 0 }; }
+            if op == core::TType.Lt { return CV_BOOL, if l < r { 1 } else { 0 }; }
+            if op == core::TType.Gt { return CV_BOOL, if l > r { 1 } else { 0 }; }
+            if op == core::TType.LtEq { return CV_BOOL, if l <= r { 1 } else { 0 }; }
+            if op == core::TType.GtEq { return CV_BOOL, if l >= r { 1 } else { 0 }; }
+            // (arithmetic past i64 is not a constant honkc folds)
+            if op == core::TType.Plus && (r >= 0 && l <= 9223372036854775807 - r || r < 0 && l >= -9223372036854775807 - 1 - r) { return CV_INT, l + r; }
+            if op == core::TType.Minus && (r <= 0 && l <= 9223372036854775807 + r || r > 0 && l >= -9223372036854775807 - 1 + r) { return CV_INT, l - r; }
+            return CV_NONE, 0;
+        },
+        Ident id => {
+            if id.ns != 0 || id.name == core::intern("result") { return CV_NONE, 0; }
+            for i in 0..core::len(params) {
+                if core::Core::params()[core::at(params, i)].name == id.name { return CV_NONE, 0; }
+            }
+            for i in 0..core::globals_len() {
+                let g = core::globals_at(i);
+                match core::Core::nodes()[g].kind {
+                    VarDecl d => {
+                        if !d.is_var && d.ns == ns && core::len(d.names) == 1 && core::at(d.names, 0) == id.name && core::len(d.inits) == 1 {
+                            return member_const(ns, core::empty(), core::at(d.inits, 0), depth + 1);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return CV_NONE, 0;
+        },
+        _ => {},
+    }
+    return CV_NONE, 0;
+}
+
+// An empty block standing for erased statement st, which its reads are
+// checked at; -1 when st reads nothing.
+fn ghost_placeholder(st: i64) -> i64 {
+    let mark = core::Core::scratch().len;
+    ghost_reads(st);
+    let reads = core::close(mark);
+    if core::len(reads) == 0 { return -1; }
+    let line = core::Core::nodes()[st].line;
+    let ph = core::new_node(core::NodeKind.Block { stmts: core::empty(), tail: -1, broken_at: -1 }, line);
+    core::surface_set_ghost_reads(ph, reads);
+    return ph;
+}
+
+// Pushes onto Core's scratch, in node order, the identifiers proof code n
+// reads that it does not declare itself (a quantifier's binders, its own
+// locals), outside nested functions.
+fn ghost_reads(n: i64) {
+    var bound: i64[>..] = [];
+    var idents: i64[>..] = [];
+    var stack: i64[>..] = [];
+    stack.push(n);
+    while stack.len > 0 {
+        let c = stack[stack.len - 1];
+        stack.resize(stack.len - 1);
+        var descend = true;
+        match core::Core::nodes()[c].kind {
+            Ident x => { if x.ns == 0 { idents.push(c); } },
+            VarDecl d => { for i in 0..core::len(d.names) { bound.push(core::at(d.names, i)); } },
+            ForLoop f => { bound.push(f.var_); bound.push(f.idx_var); },
+            FunVal f => { for i in 0..core::len(f.params) { bound.push(core::Core::params()[core::at(f.params, i)].name); } },
+            FnDecl d => { descend = false; },
+            _ => {},
+        }
+        if descend { clone::children(c) { k => stack.push(k); }; }
+    }
+    // (in node order, as honk0 sorts them)
+    var i = 1;
+    while i < idents.len {
+        var j = i;
+        while j > 0 && idents[j - 1] > idents[j] {
+            let t = idents[j];
+            idents[j] = idents[j - 1];
+            idents[j - 1] = t;
+            j--;
+        }
+        i++;
+    }
+    for k in 0..idents.len {
+        var name = -1;
+        match core::Core::nodes()[idents[k]].kind {
+            Ident x => { name = x.name; },
+            _ => {},
+        }
+        var b = false;
+        for q in 0..bound.len { if bound[q] == name { b = true; break; } }
+        if !b { core::Core::scratch().push(idents[k]); }
     }
 }

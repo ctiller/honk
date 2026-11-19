@@ -281,6 +281,9 @@ pub struct Scope {
     pub breakflows: bool,
     pub backedge: FlowState,
     pub backedges: bool,
+    /// What the deferred statements declared in this scope assign when
+    /// they run at its exit (§6.6): each local, and whether surely.
+    pub defer_fx: Vec<(VarDefId, bool)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -696,4 +699,16 @@ pub struct TypeCheck<'a> {
     /// the check erases the declaration (§11.1).
     pub local_type_names: HashMap<NodeId, String>,
     pub dump_written: bool,
+    pub catch: CatchState,
+}
+
+/// The catch regions (`with Abort` / `with Check`, effects §3.3) being
+/// checked.
+#[derive(Debug, Default)]
+pub struct CatchState {
+    /// How many catch regions' frames are on the frame stack.
+    pub frames: usize,
+    /// Per catch region, by its function's name: the locals it may have
+    /// assigned where it may end, for its handler's start (§4.4).
+    pub fail: HashMap<String, Vec<VarDefId>>,
 }

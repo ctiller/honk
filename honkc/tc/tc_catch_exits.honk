@@ -1,0 +1,425 @@
+// Port of honk0 typecheck/calls_spec_env.rs's catch-region part: where a
+// catch region (`with Abort` / `with Check` lowered to a catch, effects
+// §3.3) may end. A point that may perform Check or Abort::abort ends the
+// innermost region taking it there, and its handler runs from what may be
+// assigned at that point (§4.4: an uninitialized `let` is assigned once on
+// every path). A call may end any (its callee may perform either, past
+// what this frame's check sees).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import .tc_types_props;
+
+// A point's kind: a call (every region around it), an operation that may
+// perform Check (§6.2, §6.3, §9.3: the innermost Check region, or, with
+// none, the innermost Abort region, Check unhandled performing
+// Abort::abort where it failed), or `abort` (§12: the innermost Abort
+// region).
+let FAIL_ANY: i64 = 0;
+let FAIL_CHECK: i64 = 1;
+let FAIL_ABORT: i64 = 2;
+
+// Region function sf's frame being entered or left: counts the catch
+// regions on the stack, and seeds a catch handler's start with what its
+// region may have assigned where it ended.
+fn enter_catch_frame(sf: i64, entering: bool) {
+    let name = core::Core::functions()[sf].name;
+    if core::surface_catch_region_has(name) {
+        if entering {
+            tc::Tc::st().catch_frames += 1;
+            tc::Tc::catch_from().insert(name, tc::Tc::catch_fail().len);
+        } else {
+            tc::Tc::st().catch_frames -= 1;
+        }
+        return;
+    }
+    if !entering {
+        return;
+    }
+    let region = core::surface_catch_handler(name);
+    if region < 0 {
+        return;
+    }
+    var from = 0;
+    let fp = tc::Tc::catch_from().get(region);
+    if fp {
+        from = fp;
+    } else {
+        return;
+    }
+    for i in from..tc::Tc::catch_fail().len {
+        let p = tc::Tc::catch_fail()[i];
+        if p.a == region {
+            core::Core::vardefs()[p.b].maybe_assigned = true;
+        }
+    }
+}
+
+// Whether frame i is a catch region's that a point of kind want takes.
+fn catch_frame_takes(i: i64, want: i64) -> bool {
+    let sf = tc::Tc::frames()[i].sf;
+    if sf < 0 {
+        return false;
+    }
+    let name = core::Core::functions()[sf].name;
+    if !core::surface_catch_region_has(name) {
+        return false;
+    }
+    if want == FAIL_ANY {
+        return true;
+    }
+    let is_check = core::surface_catch_region_is_check(name);
+    return if want == FAIL_CHECK {
+        is_check
+    } else {
+        !is_check
+    };
+}
+
+// A point of kind k here: each region it may end records what may be
+// assigned now.
+fn note_fail(k: i64) {
+    if tc::Tc::st().catch_frames == 0 || !tc::Tc::st().reachable {
+        return;
+    }
+    var want = k;
+    var found = false;
+    while true {
+        var i = tc::Tc::frames().len - 1;
+        while i >= 0 {
+            if catch_frame_takes(i, want) {
+                record_fail(i);
+                found = true;
+                if want != FAIL_ANY {
+                    break;
+                }
+            }
+            i--;
+        }
+        if !found && want == FAIL_CHECK {
+            want = FAIL_ABORT;
+            continue;
+        }
+        break;
+    }
+}
+
+fn record_fail(i: i64) {
+    let ex = tc::Tc::frames()[i].exits;
+    if ex < 0 {
+        return;
+    }
+    let region = core::Core::functions()[tc::Tc::frames()[i].sf].name;
+    var start = 0;
+    let fp = tc::Tc::catch_from().get(region);
+    if fp {
+        start = fp;
+    }
+    let vars = tc::Tc::bodyexits()[ex].vars;
+    for j in 0..core::len(vars) {
+        let v = core::at(vars, j);
+        if !core::Core::vardefs()[v].maybe_assigned {
+            continue;
+        }
+        var seen = false;
+        for q in start..tc::Tc::catch_fail().len {
+            let p = tc::Tc::catch_fail()[q];
+            if p.a == region && p.b == v {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            tc::Tc::catch_fail().push(core::Pair { a: region, b: v });
+        }
+    }
+}
+
+// Whether spec is part of how a catch region is lowered (le_catch.honk):
+// the region, a handler member (both checked where they are called, their
+// points with them), or the runtime's catch frame.
+fn catch_machinery(spec: i64) -> bool {
+    let sf = core::spec_at(spec).sf;
+    let name = core::Core::functions()[sf].name;
+    if core::surface_catch_region_has(name) || core::surface_catch_handler(name) >= 0 {
+        return true;
+    }
+    if core::Core::functions()[sf].ns != core::intern("platform") {
+        return false;
+    }
+    let t = core::text(name);
+    return t.len >= 6 && (t[0..6] == "catch_" || t[0..6] == "caught");
+}
+
+// t through refinements and references.
+fn ce_base(t: i64) -> i64 {
+    var b = t;
+    for i in 0..16 {
+        match core::Core::types()[b].kind {
+            Refined r => {
+                b = r.base;
+            },
+            Ref r => {
+                b = r.sub;
+            },
+            _ => {
+                return b;
+            },
+        }
+    }
+    return b;
+}
+
+// Whether arithmetic at type t may perform Check (§6.2): signed `+ - *`
+// and unary `-` overflow, `/` and `%` divide by zero (or overflow at
+// `T.min / -1`). Unsigned arithmetic wraps; floats check nothing. An index
+// or bound type (§3.11), or any other, may.
+fn arith_checks(t: i64, div: bool) -> bool {
+    if t < 0 {
+        return true;
+    }
+    if core::Core::types()[t].ix >= 0 {
+        return true;
+    }
+    let b = ce_base(t);
+    if core::Core::types()[b].ix >= 0 {
+        return true;
+    }
+    match core::Core::types()[b].kind {
+        PrimFloat f => {
+            return false;
+        },
+        PrimInt p => {
+            return div || !core::intstorage_is_unsigned(p.v);
+        },
+        _ => {
+            return true;
+        },
+    }
+    return true;
+}
+
+// Whether binary or compound operator op at type t may perform Check:
+// arithmetic only (§6.2: shift counts are masked; `&`, `|`, `^` and
+// comparisons check nothing).
+fn op_checks(op: core::TType, t: i64) -> bool {
+    if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul
+        || op == core::TType.PlusEq || op == core::TType.MinusEq || op == core::TType.MulEq {
+        return arith_checks(t, false);
+    }
+    if op == core::TType.Div || op == core::TType.Mod || op == core::TType.DivEq || op == core::TType.ModEq {
+        return arith_checks(t, true);
+    }
+    return false;
+}
+
+fn ce_width(s: core::IntStorage) -> i64 {
+    match s {
+        I8,
+        U8 => {
+            return 8;
+        },
+        I16,
+        U16 => {
+            return 16;
+        },
+        I32,
+        U32 => {
+            return 32;
+        },
+        _ => {
+            return 64;
+        },
+    }
+    return 64;
+}
+
+fn ce_int(t: i64) -> core::IntStorage, bool {
+    match core::Core::types()[ce_base(t)].kind {
+        PrimInt p => {
+            return p.v, true;
+        },
+        _ => {},
+    }
+    return core::IntStorage.I64, false;
+}
+
+// Whether `x as T` from type from to type to may perform Check (§6.3): a
+// conversion to a float never does, nor one to an integer type that holds
+// every value of from; an index or bound type checks against its array
+// (§3.11).
+fn cast_checks(from: i64, to: i64) -> bool {
+    if from < 0 || to < 0 {
+        return true;
+    }
+    match core::Core::types()[to].kind {
+        PrimFloat f => {
+            return false;
+        },
+        _ => {},
+    }
+    if core::Core::types()[from].ix >= 0 || core::Core::types()[to].ix >= 0 {
+        return true;
+    }
+    let f, fok = ce_int(from);
+    let t, tok = ce_int(to);
+    if !fok || !tok {
+        return true;
+    }
+    if f == t {
+        return false;
+    }
+    if f == core::IntStorage.Varint || t == core::IntStorage.Varint {
+        return true;
+    }
+    let fw = ce_width(f);
+    let tw = ce_width(t);
+    let fu = core::intstorage_is_unsigned(f);
+    let tu = core::intstorage_is_unsigned(t);
+    if fu == tu {
+        return tw < fw;
+    }
+    return !(!tu && tw > fw);
+}
+
+// Whether storing a value of type t may perform Check: a limited array's
+// capacity (§9.3), or a relative reference's offset (§3.9), anywhere in
+// it.
+fn store_checks(t: i64) -> bool {
+    return store_checks_at(t, 0);
+}
+
+fn store_checks_at(t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 16 {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Refined r => {
+            return store_checks_at(r.base, depth + 1);
+        },
+        Ref r => {
+            return r.has_len;
+        },
+        Array a => {
+            return a.akind == core::ArrayKind.Limited || store_checks_at(a.sub, depth + 1);
+        },
+        Struct s => {},
+        Enum e => {},
+        Variant v => {},
+        _ => {
+            return false;
+        },
+    }
+    let runs = run_count(t);
+    for r in 0..runs {
+        let fts = run_ftypes(t, r);
+        for i in 0..core::len(fts) {
+            if store_checks_at(core::at(fts, i), depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Value node n, checked to v: the point it is.
+fn note_node_fail(n: i64, v: core::Val) {
+    var checks = false;
+    let constant = v.ck != core::ConstKind.None;
+    match core::Core::nodes()[n].kind {
+        Index x => {
+            checks = true;
+        },
+        SliceExpr x => {
+            checks = true;
+        },
+        Binary b => {
+            if !constant {
+                var t = core::Core::nodes()[b.lhs].expr_type;
+                if t < 0 {
+                    t = v.ty;
+                }
+                checks = op_checks(b.op, t);
+            }
+        },
+        Unary u => {
+            if u.op == core::TType.Minus && !constant {
+                var lit = false;
+                match core::Core::nodes()[u.expr].kind {
+                    IntLit l => {
+                        lit = true;
+                    },
+                    FltLit l => {
+                        lit = true;
+                    },
+                    _ => {},
+                }
+                checks = !lit && arith_checks(v.ty, false);
+            }
+        },
+        AsCast c => {
+            if !c.unchecked && !constant {
+                checks = cast_checks(core::Core::nodes()[c.expr].expr_type, v.ty);
+            }
+        },
+        _ => {},
+    }
+    if checks {
+        note_fail(FAIL_CHECK);
+    }
+}
+
+// Assignment or `++`/`--` statement a, checked: the point it is (an
+// indexed target's index, compound arithmetic, a store that may exceed a
+// capacity; a whole local's first store is judged before it is assigned,
+// by check_assign_body).
+fn note_assign_fail(a: i64) {
+    var op = core::TType.PlusEq;
+    var lhs = -1;
+    match core::Core::nodes()[a].kind {
+        Assign x => {
+            op = x.op;
+            lhs = x.lhs;
+        },
+        IncDec x => {
+            lhs = x.lhs;
+        },
+        _ => {
+            return;
+        },
+    }
+    let lt = core::Core::nodes()[lhs].expr_type;
+    var indexed = false;
+    var cur = lhs;
+    var walking = true;
+    while walking {
+        walking = false;
+        match core::Core::nodes()[cur].kind {
+            Index x => {
+                indexed = true;
+            },
+            SliceExpr x => {
+                indexed = true;
+            },
+            Dot d => {
+                cur = d.obj;
+                walking = true;
+            },
+            _ => {},
+        }
+    }
+    var is_ident = false;
+    match core::Core::nodes()[lhs].kind {
+        Ident x => {
+            is_ident = true;
+        },
+        _ => {},
+    }
+    if indexed || op_checks(op, lt) || (op == core::TType.Assign && !is_ident && lt >= 0 && store_checks(lt)) {
+        note_fail(FAIL_CHECK);
+    }
+}

@@ -6,6 +6,20 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub fn check_node(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
+        let v = self.check_node_kind(n, expected);
+        if self.catch.frames > 0 {
+            self.note_node_fail(n, &v);
+        }
+        if self.reachable
+            && let Some(reads) = self.ast.surface.ghost_reads.get(&n)
+        {
+            let reads = reads.clone();
+            self.check_ghost_reads(&reads);
+        }
+        v
+    }
+
+    fn check_node_kind(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
         match self.ast.nodes[n].kind {
             NodeKind::IntLit { .. } => self.check_int_lit(n),
             NodeKind::FltLit { .. } => self.check_flt_lit(n),

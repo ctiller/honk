@@ -496,13 +496,24 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn callees_return(&mut self, c: NodeId, specs: &[FnSpecId], argsreach: bool) {
+        // A callee may end any catch region around the call (effects §3.3).
+        if argsreach && self.catch.frames > 0 && !specs.iter().all(|&sp| self.catch_machinery(sp)) {
+            self.note_fail(super::calls_spec_env::FailKind::Any);
+        }
         let mut mayreturn = false;
         for &sp in specs {
             let sf = self.ast.fnspecs[sp].sf;
             self.checkfree_callee(c, sf);
             self.apply_callee_rebinds(sp);
             let rec = self.record_of(sp);
-            mayreturn = mayreturn || rec.is_none() || rec.unwrap().may_return;
+            // A capability member's handler is assumed to resume unless the
+            // member's `ensures` is `false` (§7.3).
+            let resumes = self
+                .ast
+                .surface
+                .resuming_ops
+                .contains(&self.ast.functions[sf].name);
+            mayreturn = mayreturn || rec.is_none() || rec.unwrap().may_return || resumes;
         }
         self.reachable = self.reachable && argsreach && mayreturn;
     }
