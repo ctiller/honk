@@ -9,12 +9,11 @@ in `tests/baseline/honki.txt`, so an entry for such a case is never
 reported, failing or passing.
 
 Evidence: `tests/proofs/array_move_from_value_reject.honk` and
-`tests/proofs/nested_slice_from_end_reject.honk`, listed since
-`honki.txt` was added, have no `witness`; `honki test` skips them like the 261
+`tests/proofs/nested_slice_from_end_reject.honk` have no `witness`; `honki test` skips them like the 261
 other witness-less proof cases, and `honki test --search` finds the
 witness `main()` for each (the run records the assertion at the case's
-line and column false). They were the only such entries; this branch
-removes them.
+line and column false). A baseline entry for such a case is never
+checked, so it can stay listed after the case passes.
 
 Candidate options: the suite reports a listed case it does not judge
 (as "listed but not judged", failing the run); or `testing.md` says

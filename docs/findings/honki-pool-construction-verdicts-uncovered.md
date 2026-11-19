@@ -1,6 +1,6 @@
 # Spec-settled pool-construction and reference-result verdicts no case pins
 
-honki gives these verdicts (main gave the opposite); no case under
+honki gives these verdicts; no case under
 `tests/` pins them. Each needs the case named.
 
 With `struct N<G: Graph> { link: N<G>&<u32 in G.nodes>?, key: i64 }`,
