@@ -26,7 +26,7 @@ impl Binder {
             self.hide(&name);
             return;
         }
-        let boundary = |n| matches!(&ast.nodes[n].kind, NodeKind::VarDecl { names, .. } if names.contains(&name));
+        let boundary = |n: NodeId| matches!(&ast.nodes[n].kind, NodeKind::VarDecl { names, .. } if names.contains(&name));
         let start = stmts[..i]
             .iter()
             .rposition(|&n| boundary(n))
