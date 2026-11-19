@@ -123,6 +123,9 @@ impl Ctx<'_> {
         };
         let (leaf, ns, _) = split_name(&cap, "");
         let c = *self.ast.find_ns(ns)?.effect_map.get(leaf)?;
+        if *is_inline && !super::ambient::pool_identity_needed(self.ast, c) {
+            return None;
+        }
         self.ast.effects[c]
             .members
             .iter()
@@ -269,12 +272,15 @@ impl Ctx<'_> {
             handler_name,
             handler_args,
             body,
+            is_inline,
             ..
         } = self.ast.nodes[n].kind.clone()
         else {
             return;
         };
-        let Some(h) = crate::lower_effects::named_handler(self.ast, &handler_name) else {
+        let Some(h) =
+            crate::lower_effects::named_handler(self.ast, &handler_name).filter(|_| !is_inline)
+        else {
             return self.install_inline(n, g, env);
         };
         let k = self.insts.len();

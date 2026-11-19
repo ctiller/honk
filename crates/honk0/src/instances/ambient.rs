@@ -6,6 +6,31 @@ use std::collections::{BTreeSet, HashSet};
 
 type Caps = BTreeSet<EffectId>;
 
+/// Ordinary grow-array results do not require an installation's global pool
+/// identity. Create one only when an index, bound or relative type names it.
+pub(super) fn pool_identity_needed(ast: &Ast, c: EffectId) -> bool {
+    let generics = ast
+        .functions
+        .iter()
+        .flat_map(|f| &f.generics)
+        .chain(ast.structs.iter().flat_map(|s| &s.generics))
+        .chain(ast.enums.iter().flat_map(|e| &e.generics))
+        .chain(ast.aliases.iter().flat_map(|a| &a.generics));
+    let bound_names: HashSet<&str> = generics
+        .filter(|g| bound_capability(ast, g) == Some(c))
+        .map(|g| g.name.as_str())
+        .collect();
+    let names_cap = |name: &str, ns: &str| {
+        name.split_once('.').is_some_and(|(root, _)| {
+            cap(ast, root, ns) == Some(c) || (ns.is_empty() && bound_names.contains(root))
+        })
+    };
+    ast.types.iter().any(|t| {
+        t.ix.as_ref().is_some_and(|ix| names_cap(&ix.name, &ix.ns))
+            || matches!(&t.kind, TypeKind::Ref { pool_name, pool_ns, .. } if names_cap(pool_name, pool_ns))
+    })
+}
+
 fn cap(ast: &Ast, name: &str, ns: &str) -> Option<EffectId> {
     let (leaf, ns, _) = split_name(name, ns);
     ast.find_ns(ns)?.effect_map.get(leaf).copied()
