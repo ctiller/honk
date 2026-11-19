@@ -1,0 +1,133 @@
+// A conditional excl lend (`if c { excl a } else { excl b }`) to an excl
+// parameter: an excl borrow whose root is inexact, an excl use of every
+// candidate (language §5.1 "Inexact roots", §9.6).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .places;
+import .roots;
+import .call;
+import .array;
+import .names;
+
+// Whether e is a conditional each branch of which lends excl.
+fn excl_branches(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        If x => { return x.else_b >= 0 && excl_branch(a, x.then_b) && excl_branch(a, x.else_b); },
+        _ => {},
+    }
+    return false;
+}
+
+fn excl_branch(a: hast::Ast&, b: i64) -> bool {
+    match a.nodes[b].e {
+        Block x => { return x.stmts.n == 0 && x.tail >= 0 && (is_excl(a, x.tail) || excl_branches(a, x.tail)); },
+        If _ => { return excl_branches(a, b); },
+        _ => {},
+    }
+    return false;
+}
+
+// The storage each branch of excl_branches conditional e lends, as
+// places, onto out.
+fn excl_leaves(a: hast::Ast&, e: i64, out: i64[>..]&) {
+    match a.nodes[e].e {
+        If x => { excl_leaves(a, x.then_b, out); excl_leaves(a, x.else_b, out); },
+        Block x => { if x.tail >= 0 { excl_leaves(a, x.tail, out); } },
+        Excl x => { out.push(x.expr); },
+        _ => {},
+    }
+}
+
+// Whether checked argument x is a conditional excl lend (its value no
+// reference already): the call is an excl use of each candidate.
+fn cond_lent(g: Prog&, a: hast::Ast&, x: i64) -> bool {
+    if !excl_branches(a, x) || g.nty[x] < 0 { return false; }
+    return g.types[settle(g, g.nty[x])].k != TK.Ref;
+}
+
+// The first storage conditional e lends without the excl right, or -1.
+fn unright_leaf(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    if !excl_branches(a, e) { return -1; }
+    var xs: i64[>..] = [];
+    excl_leaves(a, e, xs);
+    for x in xs { if receiver_right(g, a, x) < 3 { return x; } }
+    return -1;
+}
+
+// Whether honki judges conditional lend arg, for an excl parameter whose
+// target has type pointee, with all it knows of an excl lend: a direct
+// argument of a call of a top-level function, without a trailing block,
+// whose result holds no reference, made in a top-level function, of
+// target storage that holds no reference or slice, each candidate a
+// local's or a parameter's, where the callee stores nothing from one
+// parameter into another. Others stay rejected as main's checker
+// rejects them.
+fn cond_lend_ok(g: Prog&, a: hast::Ast&, arg: i64, pointee: i64) -> bool {
+    if g.arg_call < 0 || g.arg_callee < 0 || g.cur < 0 || holds_view(g, pointee) { return false; }
+    var direct = false;
+    match a.nodes[g.arg_call].e {
+        Call c => {
+            if c.trailing >= 0 { return false; }
+            for i in 0..c.args.n { if hast::at(a, c.args, i) == arg { direct = true; } }
+        },
+        _ => {},
+    }
+    if !direct { return false; }
+    let fi = g.fns[g.arg_callee];
+    let cf = g.fns[g.cur];
+    if fi.outer >= 0 || fi.blk >= 0 || fi.shared_frame || cf.outer >= 0 || cf.blk >= 0 || cf.shared_frame { return false; }
+    if !stores_nothing_between(g, a, fi) { return false; }
+    if fi.ret >= 0 {
+        let k = g.types[settle(g, fi.ret)].k;
+        if k != TK.Unit && k != TK.Never && k != TK.Bool && k != TK.Int && k != TK.Float { return false; }
+    }
+    var xs: i64[>..] = [];
+    excl_leaves(a, arg, xs);
+    for y in xs {
+        let pr = place_root(a, y);
+        if pr < 0 || !is_place(g, a, y) || g.nres[pr] != R_LOCAL { return false; }
+        match a.nodes[pr].e { Ident _ => {}, _ => { return false; } }
+    }
+    return true;
+}
+
+// A candidate of conditional lend arg that is the receiver of a call
+// whose element is being built, borrowed until the call (§9.6): reported.
+fn cond_borrowed(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64) -> bool {
+    var xs: i64[>..] = [];
+    excl_leaves(a, arg, xs);
+    for x in xs {
+        let m = borrowed_by(g, owner(g, a, x));
+        if m < 0 { continue; }
+        var msg: u8[>..] = [];
+        format(msg, f"cannot lend {src[a.nodes[x].pos..a.nodes[x].end]} exclusively: it is the receiver of {name_text(a, src, m)}, borrowed until the call");
+        error(g, a.nodes[arg].pos, msg);
+        return true;
+    }
+    return false;
+}
+
+// Whether parameter i of fi is an excl reference.
+fn excl_param(g: Prog&, fi: FnInfo, i: i64) -> bool {
+    if i >= fi.n { return false; }
+    let pt = g.types[g.pinfo[fi.first + i].ty];
+    return pt.k == TK.Ref && pt.b == 3;
+}
+
+// Whether top-level callee fi may store nothing of one parameter into
+// another: its body's summary records no such store and its signature
+// links no parameters by a lifetime label (§9.2).
+fn stores_nothing_between(g: Prog&, a: hast::Ast&, fi: FnInfo) -> bool {
+    if fi.decl < 0 || fi.ext >= 0 || fi.n > 64 { return false; }
+    let t = top_at(g, a, a.decls[fi.decl].pos);
+    if t < 0 || t >= g.sum_off.len || g.sum_off[t] < 0 { return false; }
+    for d in 0..g.sum_n[t] { let sm = g.seff[g.sum_off[t] + d] as! u64; if sm & ~(1 << d) != 0 { return false; } }
+    var body = -1;
+    match a.decls[fi.decl].d { Fn x => { body = x.f.body; }, _ => { return false; } }
+    let hi = if body >= 0 { a.nodes[body].pos } else { a.decls[fi.decl].end };
+    for i in 0..a.toks.len { if a.toks[i].pos >= a.decls[fi.decl].pos && a.toks[i].pos < hi && a.toks[i].kind == htok::Kind.Lifetime { return false; } }
+    return true;
+}

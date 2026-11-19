@@ -16,4 +16,10 @@ buf.push(5);` and prints `r`, `honki run` accepts:
 * `var r: i64& .= o[0]; r .= first();`;
 * `use2(first(), clr())`, `clr` clearing `buf`.
 
+honki also accepts `tests/errors_tc/shrink_global_let_stale_capture.honk`
+(nested `pick` returns `out`, which its nested `keep` sets to `s` after
+`s = bs[0].name[..]`) and `shrink_global_let_stale_slot.honk` (nested
+`pick` returns `s`, assigned by `aim(s, bs[0].name[..])` through a
+reference), each clearing `bs` while `P = pick()` is used.
+
 Fix: root these results as a checked body's are; add each case.
