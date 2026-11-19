@@ -19,7 +19,7 @@ let first .= p.push(Node { id: 1, me: self });
 b.push(linked(first, 2));
 ```
 
-`honki run` (and `main`'s) prints `2`; `honkc` rejects at 10:12 (the
+`honki check` accepts it and `honki run` runs it, on main as well; `honkc` rejects at 10:12 (the
 `linked` call, with the program's `import std;` first and the `main`
 header on line 4). With `a.push(linked(first, 2))` instead, both reject.
 `honki-relative-loop-rebind-read.md` covers a rebinding later in a loop;

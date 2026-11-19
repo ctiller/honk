@@ -11,7 +11,8 @@ let second .= a.alloc_with() { Node { id: 2, me: self, next: first } };
 ```
 
 The block's literal links into `b.items` from a slot of `a.items`,
-which `docs/design/language/03.9-relative-references.md` (§3.4) forbids;
+which `docs/design/language/03.4-placement-rules.md` (§3.4) and
+`docs/design/language/03.9-relative-references.md` (§3.9) forbid;
 `honkc` rejects at 7:19 (the call). `honki check` reports `honki does
 not define this yet` at 7:66 (`first`), and the same for the valid
 `b.alloc_with() { Node { id: 2, me: self, next: first } }`, which
