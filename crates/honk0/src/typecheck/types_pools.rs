@@ -187,7 +187,7 @@ impl<'a> TypeCheck<'a> {
                 self.error_line(
                     line,
                     format!(
-                        "in {pool_name}: a relative reference's pool must be a pool member of a capability instance, and no {pool_name} is in scope at this declaration; use the self-relative form {ts}&<{ls_name}> instead (§3.9)"
+                        "in {pool_name}: a relative reference's pool must be a pool member of a capability, and no {pool_name} is in scope at this declaration; use the self-relative form {ts}&<{ls_name}> instead (§3.9)"
                     ),
                 );
             };

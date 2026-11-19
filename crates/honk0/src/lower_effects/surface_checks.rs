@@ -198,8 +198,8 @@ fn pool_members(ast: &mut Ast) -> bool {
                     crate::dump::dump_type(ast, ft, &mut ts, usize::MAX);
                 }
                 let msg = format!(
-                    "{root}.{} is a let component: its pool member returns const {ts}&",
-                    f.name
+                    "{}.{} is a let component: its pool member returns const {ts}&",
+                    ast.effects[e].name, m.name
                 );
                 return report(ast, at, msg);
             }

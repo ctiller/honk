@@ -198,7 +198,11 @@ impl<'a> TypeCheck<'a> {
                 };
             }
             BuiltinKind::QPut => {
+                // The element must be flat before its copy is judged: an
+                // implicit copy of the argument is deferred past that check.
+                let saved_argpath = self.argpath.replace(args[0]);
                 let av = self.check_value(&mut args[0], None, false, true, false);
+                self.argpath = saved_argpath;
                 self.no_untyped_empty_array(&av, args[0], d.name);
                 let av_ty = av.ty.unwrap();
                 if matches!(
@@ -208,6 +212,12 @@ impl<'a> TypeCheck<'a> {
                 {
                     let ts = self.type_str(av_ty);
                     self.error(c, format!("queue elements must be flat (§11.2), not {ts}"));
+                }
+                if let Some(ic) = av.implicitcopy {
+                    self.implicit_copy_error(ic);
+                }
+                for r in av.refcopies.clone() {
+                    self.ref_copy_warning(r);
                 }
                 if self.holds_index_t(av_ty) {
                     self.thread_index_error(c, av_ty);
