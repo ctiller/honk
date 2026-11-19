@@ -101,6 +101,7 @@ The base language reference:
 * [7.4 Language server](07.4-language-server.md)
 * [7.5 Obligations](07.5-obligations.md)
 * [7.6 `honk0`'s subset](07.6-honk0-subset.md)
+* [7.7 Formatting: `honkfmt`](07.7-formatting.md)
 
 ## findings and open questions
 
