@@ -650,6 +650,7 @@ impl<'a> Bce<'a> {
                 self.index_arrays.extend(ix.arr);
             }
         }
+        self.find_pool_storage();
         self.checkfree_spans();
         self.build_call_graph();
         self.compute_effects();

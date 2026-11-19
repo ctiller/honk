@@ -24,8 +24,15 @@ pub(crate) fn runtime_check_in(ast: &Ast, by_block: Option<NodeId>) -> Option<No
     };
     stmts.iter().chain(tail.iter()).copied().find(|&s| {
         matches!(&ast.nodes[s].kind, NodeKind::Call { callee, .. }
-            if matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check"))
+            if is_runtime_check_name(&ast.nodes[*callee].kind))
     })
+}
+
+/// Whether `callee` names the `runtime_check` builtin, as `runtime_check`
+/// or from the global namespace as `::runtime_check` (language §11.1).
+pub(crate) fn is_runtime_check_name(callee: &NodeKind) -> bool {
+    matches!(callee, NodeKind::Ident { name, .. }
+        if name == "runtime_check" || name == "::runtime_check")
 }
 
 fn names(ast: &Ast, id: NodeId, what: &[&str]) -> bool {
@@ -337,8 +344,7 @@ impl Checks<'_> {
                 }
             }
             NodeKind::Call { callee, .. } if forbid.is_some() => {
-                if matches!(&ast.nodes[callee].kind, NodeKind::Ident { name, .. } if name == "runtime_check")
-                {
+                if is_runtime_check_name(&ast.nodes[callee].kind) {
                     let p = forbid.unwrap_or_default();
                     self.errors
                         .push((id, format!("verified({p}) forbids runtime_check")));
@@ -479,6 +485,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         twins: HashMap::new(),
         errors: Vec::new(),
     };
+    evidence::record_block_evidence(ast);
     let nfns = ast.functions.len();
     for fid in 0..nfns {
         checks.forbidden_evidence(ast, fid);
@@ -506,7 +513,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     }
     measures::lower(&mut checks, ast, nfns);
     for (at, message) in std::mem::take(&mut checks.errors) {
-        let line = ast.nodes[at].line;
+        let line = evidence::evidence_line(ast, at);
         let end = ast.nodes[at].end;
         ast.report(Diagnostic {
             file_idx: line.file_idx,

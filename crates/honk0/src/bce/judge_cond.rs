@@ -51,6 +51,13 @@ impl<'a> Bce<'a> {
             self.record_line(line, ok);
             if !ok && self.in_checkfree_span(line) {
                 let why = self.why_index_kept(idx, Some(obj), it, lent, -1, None);
+                let shown = self.index_text(ix, obj, idx);
+                let why = match self.expr_text(idx) {
+                    folded if folded != shown => {
+                        why.replace(&format!("{folded} "), &format!("{shown} "))
+                    }
+                    _ => why,
+                };
                 let what = self.expr_text(ix);
                 self.kept_in_checkfree_at(line, &why, Some(&what));
             }
@@ -197,9 +204,7 @@ impl<'a> Bce<'a> {
     }
 
     pub fn in_checkfree_span(&self, l: Line) -> bool {
-        self.checkfree_spans
-            .iter()
-            .any(|sp| sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi)
+        self.checkfree_spans.iter().any(|sp| sp.contains(l))
     }
 
     pub fn expr_text(&self, n: NodeId) -> String {
@@ -223,10 +228,10 @@ impl<'a> Bce<'a> {
     pub fn kept_in_checkfree_at(&mut self, l: Line, why: &str, what: Option<&str>) {
         let mut chosen: Option<&Span> = None;
         for sp in &self.checkfree_spans {
-            if sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi {
+            if sp.contains(l) {
                 match chosen {
                     Some(cur) => {
-                        if sp.hi - sp.lo < cur.hi - cur.lo {
+                        if sp.size() < cur.size() {
                             chosen = Some(sp);
                         }
                     }
@@ -247,6 +252,9 @@ impl<'a> Bce<'a> {
             "abortfree"
         };
         let msg = match (self.ast.surface.checkfree_bodies.get(qname), what) {
+            _ if sp.block => {
+                format!("a block verified({property}) fn {qname} calls keeps a bounds check: {why}")
+            }
             (Some(body), Some(what)) => format!("{body} keeps a bounds check: {what}: {why}"),
             (Some(body), None) => format!("{body} keeps a bounds check: {why}"),
             (None, _) => format!("verified({property}) fn {qname} keeps a bounds check: {why}"),
@@ -311,7 +319,10 @@ impl<'a> Bce<'a> {
                      index type is"
                 );
             }
-            return format!("the analysis cannot relate {xs} to {against}");
+            // Nothing the analysis tracks bounds it (proofs §4.2: a fact
+            // holds while the places it reads are unchanged).
+            let rel = if slack < 0 { " < " } else { " <= " };
+            return format!("nothing shows {xs}{rel}{against}");
         }
         if !self.query(Self::zero(), xt.b, xt.off) {
             return format!("nothing shows {xs} >= 0");
@@ -613,16 +624,26 @@ impl<'a> Bce<'a> {
         }
     }
 
-    pub fn judge_push(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool) {
+    pub fn judge_push(&mut self, n: NodeId, rn: Option<NodeId>, recv_pid: i32, recv_moved: bool) {
         if self.mode == Mode::Judge && !recv_moved && recv_pid >= 0 {
             let cap = self.places[recv_pid as usize].cap;
             if cap >= 0 && self.query(self.len_base(recv_pid), Self::zero(), cap - 1) {
                 self.ast.nodes[n].nobc = true;
             }
         }
+        if !self.ast.nodes[n].nobc && self.limited_recv(rn, recv_pid) {
+            self.kept_array_op(n, rn, "push", "may exceed {x}'s capacity");
+        }
     }
 
-    pub fn judge_append(&mut self, n: NodeId, recv_pid: i32, recv_moved: bool, st: Term) {
+    pub fn judge_append(
+        &mut self,
+        n: NodeId,
+        rn: Option<NodeId>,
+        recv_pid: i32,
+        recv_moved: bool,
+        st: Term,
+    ) {
         if self.mode == Mode::Judge
             && !recv_moved
             && recv_pid >= 0
@@ -639,9 +660,12 @@ impl<'a> Bce<'a> {
                 self.ast.nodes[n].nobc = true;
             }
         }
+        if !self.ast.nodes[n].nobc && self.limited_recv(rn, recv_pid) {
+            self.kept_array_op(n, rn, "append", "may exceed {x}'s capacity");
+        }
     }
 
-    pub fn judge_popn(&mut self, n: NodeId, lt: Term, nt: Term) {
+    pub fn judge_popn(&mut self, n: NodeId, rn: Option<NodeId>, lt: Term, nt: Term) {
         if self.mode == Mode::Judge
             && lt.ok
             && nt.ok
@@ -650,6 +674,9 @@ impl<'a> Bce<'a> {
             && self.query(nt.b, lt.b, Self::sat_sub(lt.off, nt.off))
         {
             self.ast.nodes[n].nobc = true;
+        }
+        if !self.ast.nodes[n].nobc {
+            self.kept_array_op(n, rn, "pop_n", "may remove more than {x} holds");
         }
     }
 

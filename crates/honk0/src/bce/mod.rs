@@ -2,6 +2,7 @@ pub mod domain;
 pub mod global_inv;
 pub mod inline_alias;
 pub mod judge_cond;
+pub mod kept_ops;
 pub mod kills_effects;
 pub mod nodes_mark_expr;
 pub mod nodes_stmt;
@@ -54,33 +55,6 @@ pub fn index_in_range_by_type(ast: &Ast, ix: NodeId) -> bool {
 }
 
 impl<'a> Bce<'a> {
-    pub fn checkfree_spans(&mut self) {
-        for sf_idx in 0..self.ast.functions.len() {
-            let sf = &self.ast.functions[sf_idx];
-            if !sf.checkfree {
-                continue;
-            }
-            let Some(body) = sf.body else { continue };
-            let file = sf.line.file_idx;
-            let lo = sf.line.line;
-            let mut hi = lo;
-            let mut stack = vec![body];
-            while let Some(curr) = stack.pop() {
-                let n = &self.ast.nodes[curr];
-                if n.line.file_idx == file {
-                    hi = hi.max(n.line.line);
-                }
-                crate::clone::children(self.ast, curr, |ch| stack.push(ch));
-            }
-            self.checkfree_spans.push(Span {
-                sf: sf_idx,
-                file,
-                lo,
-                hi,
-            });
-        }
-    }
-
     pub fn sat_add(a: i64, b: i64) -> i64 {
         if a == Self::INF || b == Self::INF {
             return Self::INF;
@@ -618,7 +592,11 @@ impl<'a> Bce<'a> {
         self.tmp_len.clear();
         let arrays: Vec<VarDefId> = self.index_arrays.iter().copied().collect();
         for a in arrays {
-            let pid = self.place_of_var(Some(a));
+            // A borrowed pool's identity is the array its region lends.
+            let pid = match self.pool_storage.get(&a).copied() {
+                Some(storage) => self.place_of(storage, None, None, None),
+                None => self.place_of_var(Some(a)),
+            };
             self.ix_pid.insert(a, pid);
         }
     }

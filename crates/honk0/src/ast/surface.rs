@@ -107,6 +107,15 @@ pub struct Surface {
     /// A handler's body for a checkfree member, by its function's name:
     /// how diagnostics name it (`Arena's body for Table::at`).
     pub checkfree_bodies: HashMap<String, String>,
+    /// The `runtime_check()` and `sorry` evidence each block literal's body
+    /// uses, by its FunVal node: a `verified(abortfree)` function calling
+    /// the block forbids it (proofs §4.1, block literals judged on their own
+    /// body).
+    pub block_evidence: HashMap<NodeId, Vec<(super::Line, &'static str)>>,
+    /// The bodies of block literals a `verified(abortfree)` function calls,
+    /// written outside one: the function and the body's first and last
+    /// positions. Their bounds checks are judged as the function's (§10.5).
+    pub checkfree_blocks: Vec<(super::FnId, super::Line, super::Line)>,
     /// The `with` regions whose tail and unwind values are all literals, by
     /// their functions' names: they adapt to their destination (§6.4).
     pub lit_regions: HashSet<String>,
