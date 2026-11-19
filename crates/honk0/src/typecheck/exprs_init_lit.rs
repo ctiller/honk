@@ -445,7 +445,7 @@ impl<'a> TypeCheck<'a> {
             let saved_dst = component
                 .map(|comp| std::mem::replace(&mut self.curdst, Dest::from_var(comp, false)));
             if matches!(self.ast.nodes[fi.val].kind, NodeKind::SelfRef) {
-                self.check_self_init(fi.val, ft, selft);
+                self.check_self_init(fi.val, ft, selft, sl);
                 self.check_self_offset(fi.val, (ft, selft), fields, ftypes, fidx);
             } else {
                 let saved_slot = std::mem::replace(&mut self.constslot, true);
@@ -551,7 +551,39 @@ impl<'a> TypeCheck<'a> {
         deep
     }
 
-    pub fn check_self_init(&mut self, n: NodeId, ft: TypeId, selft: TypeId) {
+    /// Whether `sub`, a relative reference's pointee, is the very variant
+    /// the literal `sl` of ADT `selft` constructs (`E.V`, §3.9).
+    fn self_variant_fits(&self, sub: TypeId, selft: TypeId, sl: NodeId) -> bool {
+        let enum_of = |t: TypeId| match &self.ast.types[t].kind {
+            TypeKind::Enum { en, .. } => Some(*en),
+            TypeKind::Variant { adt, .. } => match &self.ast.types[*adt].kind {
+                TypeKind::Enum { en, .. } => Some(*en),
+                _ => None,
+            },
+            _ => None,
+        };
+        let TypeKind::Variant {
+            variant: Some(v), ..
+        } = self.ast.types[sub].kind
+        else {
+            return false;
+        };
+        let NodeKind::StructLit { ty, .. } = self.ast.nodes[sl].kind else {
+            return false;
+        };
+        let lit = self.ast.nodes[sl].expr_type.unwrap_or(ty);
+        let lit_variant = [lit, ty]
+            .into_iter()
+            .find_map(|t| match self.ast.types[t].kind {
+                TypeKind::Variant {
+                    variant: Some(lv), ..
+                } => Some(lv),
+                _ => None,
+            });
+        lit_variant == Some(v) && enum_of(sub).is_some() && enum_of(sub) == enum_of(selft)
+    }
+
+    pub fn check_self_init(&mut self, n: NodeId, ft: TypeId, selft: TypeId, sl: NodeId) {
         let (sub, opt, ls, pool) = match &self.ast.types[ft].kind {
             TypeKind::Ref {
                 sub,
@@ -575,7 +607,7 @@ impl<'a> TypeCheck<'a> {
             let fts = self.type_str(ft);
             self.error(n, format!("self cannot initialize the optional relative reference {fts}: offset 0 is its null (§3.9)"));
         }
-        if !self.type_eq(sub, selft) {
+        if !self.type_eq(sub, selft) && !self.self_variant_fits(sub, selft, sl) {
             let (sts, fts) = (self.type_str(selft), self.type_str(ft));
             self.error(
                 n,

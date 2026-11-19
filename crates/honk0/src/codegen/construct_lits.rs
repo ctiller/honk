@@ -611,7 +611,12 @@ impl<'a> CodeGen<'a> {
                 }
                 let init = init.unwrap();
                 let rv = if matches!(self.ast.nodes[init].kind, NodeKind::SelfRef) {
-                    selfbase.to_string()
+                    // A pointee `E.V` is the variant's payload, past its tag
+                    // (language §3.9).
+                    match self.self_variant_tag(ft) {
+                        Some(tag) => format!("((uint8_t *)({selfbase}) + {tag})"),
+                        None => selfbase.to_string(),
+                    }
                 } else {
                     self.gen_x(init)
                 };
@@ -635,5 +640,22 @@ impl<'a> CodeGen<'a> {
                 self.gen_construct(init, stk, Some(ft), out_lenlv);
             }
         }
+    }
+}
+
+impl CodeGen<'_> {
+    /// A relative reference to a variant `E.V`: the size of `E`'s tag, which
+    /// the referenced payload follows.
+    fn self_variant_tag(&self, ft: TypeId) -> Option<i64> {
+        let TypeKind::Ref { sub, .. } = self.ast.types[ft].kind else {
+            return None;
+        };
+        let TypeKind::Variant { adt, .. } = self.ast.types[sub].kind else {
+            return None;
+        };
+        let TypeKind::Enum { en, .. } = self.ast.types[adt].kind else {
+            return None;
+        };
+        Some(self.tag_size(en))
     }
 }
