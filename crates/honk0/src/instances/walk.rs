@@ -60,12 +60,16 @@ impl Ctx<'_> {
         }
         let kind = self.ast.nodes[n].kind.clone();
         match kind {
-            NodeKind::FnDecl(f) => {
-                self.fn_types(f, env);
-                if let Some(b) = self.ast.functions[f].body {
-                    self.walk(b, env);
-                }
+            NodeKind::Block { stmts, tail, .. } => {
+                self.walk_nested_block(&stmts, tail, env);
                 return;
+            }
+            NodeKind::FnDecl(f) => {
+                self.walk_nested_declaration(f, env);
+                return;
+            }
+            NodeKind::Ident { .. } => {
+                self.bind_nested(n, env);
             }
             NodeKind::Call { callee, tyargs, .. } => self.call(n, callee, tyargs, env),
             NodeKind::VarDecl { ty: Some(t), .. } => {
@@ -180,6 +184,18 @@ impl Ctx<'_> {
     fn call(&mut self, n: NodeId, callee: NodeId, tyargs: Vec<TypeId>, env: &Env) {
         self.ast.nodes[callee].cap_type =
             self.ast.nodes[callee].cap_type.map(|t| self.subst(t, env));
+        if self
+            .ast
+            .surface
+            .local_functions
+            .contains_key(&crate::clone::origin_of(self.ast, callee))
+        {
+            let args = tyargs.into_iter().map(|t| self.subst(t, env)).collect();
+            if let NodeKind::Call { tyargs, .. } = &mut self.ast.nodes[n].kind {
+                *tyargs = args;
+            }
+            return;
+        }
         let NodeKind::Ident { name, ns } = self.ast.nodes[callee].kind.clone() else {
             let t2: Vec<TypeId> = tyargs.iter().map(|&t| self.subst(t, env)).collect();
             if let NodeKind::Call { tyargs, .. } = &mut self.ast.nodes[n].kind {

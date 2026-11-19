@@ -69,6 +69,12 @@ pub fn clone_tree(ast: &mut Ast, id: NodeId) -> NodeId {
 /// A copy of function `f`, as an expansion copies it: the copy's FnDecl node
 /// (at `line`) and the copy.
 pub fn clone_fn(ast: &mut Ast, f: FnId, line: Line) -> (NodeId, FnId) {
+    let (node, function, _) = clone_fn_mapped(ast, f, line);
+    (node, function)
+}
+
+/// A whole function copy and the identities of every declaration it copied.
+pub fn clone_fn_mapped(ast: &mut Ast, f: FnId, line: Line) -> (NodeId, FnId, HashMap<FnId, FnId>) {
     let decl = ast.new_node(NodeKind::FnDecl(f), line);
     let mut ctx = ExpansionClone::new(String::new());
     // A whole function is copied, however large: past `const for`'s limit,
@@ -76,7 +82,7 @@ pub fn clone_fn(ast: &mut Ast, f: FnId, line: Line) -> (NodeId, FnId) {
     ctx.max_nodes = usize::MAX;
     let copied = clone_node(ast, decl, &mut Some(&mut ctx));
     match ast.nodes[copied].kind {
-        NodeKind::FnDecl(c) => (copied, c),
+        NodeKind::FnDecl(c) => (copied, c, ctx.functions),
         _ => unreachable!("a FnDecl clones to a FnDecl"),
     }
 }
@@ -262,6 +268,8 @@ fn clone_fn_decl(ast: &mut Ast, sf: FnId, exp: &mut Option<&mut ExpansionClone>)
     let copy = ast.functions[sf].clone();
     let copy_id = ast.functions.len();
     ast.functions.push(copy);
+    let source = ast.surface.function_sources.get(&sf).copied().unwrap_or(sf);
+    ast.surface.function_sources.insert(copy_id, source);
     ctx.functions.insert(sf, copy_id);
     if let Some(outer) = ast.functions[copy_id].outer
         && let Some(&new_outer) = ctx.functions.get(&outer)

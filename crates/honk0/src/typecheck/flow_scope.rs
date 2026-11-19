@@ -239,6 +239,7 @@ impl<'a> TypeCheck<'a> {
         }
         let top = self.frames.len() - 1;
         let mut site = DeclSite::default();
+        let capture_site = self.handler_capture_site(sf);
         let generics = self.ast.functions[sf].generics.clone();
         site.local_types = self.visible_local_types(top);
         let visible =
@@ -257,6 +258,7 @@ impl<'a> TypeCheck<'a> {
             false
         });
         let site_idx = if generics.is_empty()
+            && capture_site.is_none()
             && let Some(prev_site) = self.declsites.last()
             && let Some(&(prev_scope, prev_sf)) = self.localfns.last()
             && prev_scope == self.scopes.len() - 1
@@ -305,6 +307,9 @@ impl<'a> TypeCheck<'a> {
             site.fns
                 .retain(|o| !generics.iter().any(|g| g.name == ast.functions[o.sf].name));
             self.shadow_site(&mut site, n_cur, &blk);
+            if let Some(original) = capture_site {
+                self.preserve_handler_captures(original, &mut site);
+            }
             let idx = self.declsites.len();
             let sf_name = &self.ast.functions[sf].name;
             if !self.declsite_fn_names.contains(sf_name) {

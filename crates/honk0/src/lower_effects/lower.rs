@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use super::handlers::op_function;
 use super::rows::*;
 use crate::ast::*;
-use crate::clone::{children, clone_fn, clone_node};
+use crate::clone::{children, clone_fn_mapped, clone_node};
 
 /// The handlers around a point: each effect, and the `with` handling it.
 type Env = Vec<(String, usize)>;
@@ -198,7 +198,8 @@ impl<'a> Lowerer<'a> {
                 None => f,
             };
             let line = self.ast.functions[f].line;
-            let (copied, c) = clone_fn(self.ast, src, line);
+            let (copied, c, copies) = clone_fn_mapped(self.ast, src, line);
+            self.rows.copy_rows(&copies);
             let orig = self.ast.functions[f].name.clone();
             let sf = &mut self.ast.functions[c];
             sf.name = copy.clone();
@@ -216,6 +217,7 @@ impl<'a> Lowerer<'a> {
             if let Some(b) = sf.body {
                 retarget_returns(self.ast, b, &orig, &copy);
             }
+            self.rows.register_copies(self.ast, &copies);
             if self.ast.functions[f].is_nested {
                 self.withs[at].beside.push((f, copied));
             } else {
@@ -233,12 +235,8 @@ impl<'a> Lowerer<'a> {
         );
         let saved = (self.ctx, self.owner);
         let depth = self.declared.len();
-        for (i, &c) in made_fns.iter().enumerate() {
-            self.ctx = if fns[i] < self.rows.rows.len() {
-                Some(fns[i])
-            } else {
-                saved.0
-            };
+        for &c in &made_fns {
+            self.ctx = Some(c);
             self.owner = Some(c);
             if let Some(b) = self.ast.functions[c].body {
                 self.walk(b, &walk_env);
@@ -282,7 +280,8 @@ impl<'a> Lowerer<'a> {
                         self.pristine_rows.insert(f, r.clone());
                     }
                     let line = self.ast.functions[f].line;
-                    let (_, c) = clone_fn(self.ast, f, line);
+                    let (_, c, copies) = clone_fn_mapped(self.ast, f, line);
+                    self.rows.copy_rows(&copies);
                     self.pristine.insert(f, c);
                 }
                 if let Some(b) = self.ast.functions[f].body {

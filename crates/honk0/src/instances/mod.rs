@@ -7,6 +7,7 @@
 //! installation; their original templates are removed before typechecking.
 
 mod ambient;
+mod nested;
 mod pool_bindings;
 mod pool_dependencies;
 mod rename;
@@ -62,6 +63,7 @@ pub struct Ctx<'a> {
     /// of its scope (reported once).
     pub inst_names: Vec<String>,
     pub out_of_scope: std::collections::HashSet<crate::diag::Line>,
+    nested: nested::NestedFunctions,
 }
 
 /// The capability a generic bound names, if it is one.
@@ -100,6 +102,7 @@ pub fn lower_instances(ast: &mut Ast) {
         cur_global: None,
         inst_names: Vec::new(),
         out_of_scope: Default::default(),
+        nested: Default::default(),
     };
     cx.collect();
     if std::env::var_os("HONK0_DEBUG_INST").is_some() {
@@ -133,6 +136,7 @@ pub fn lower_instances(ast: &mut Ast) {
         cx.walk(g, &Env::new());
     }
     cx.cur_global = None;
+    cx.attach_nested_copies();
     cx.name_sole_instances();
     cx.drop_originals();
     // Every type still naming a pool through an instance name or generic

@@ -13,8 +13,8 @@ struct Decls {
     /// By name, every declaration of a copy (`f__withN`), nested functions'
     /// bodies included: its block and FnDecl node.
     made: HashMap<String, Vec<(NodeId, NodeId)>>,
-    /// By function, its declaration outside any nested function's body.
-    direct: HashMap<FnId, (NodeId, NodeId)>,
+    /// By function, its declaration, including inside copied function bodies.
+    by_function: HashMap<FnId, (NodeId, NodeId)>,
 }
 
 impl Decls {
@@ -38,9 +38,7 @@ impl Decls {
                     if name.contains("__with") {
                         self.made.entry(name.clone()).or_default().push((n, s));
                     }
-                    if !nested {
-                        self.direct.entry(g).or_insert((n, s));
-                    }
+                    self.by_function.entry(g).or_insert((n, s));
                 }
             }
         }
@@ -100,7 +98,10 @@ pub fn place_copies(
             }
             continue;
         }
-        if let Some(&(b, s)) = decls.direct.get(&f) {
+        if let Some(&(b, s)) = decls.by_function.get(&f) {
+            if let NodeKind::FnDecl(copy) = ast.nodes[d].kind {
+                ast.functions[copy].outer = ast.functions[f].outer;
+            }
             insert_after(ast, b, s, d);
             decls.add_placed(ast, b, d, false);
         } else {
@@ -117,9 +118,7 @@ impl Decls {
             if name.contains("__with") {
                 self.made.entry(name.clone()).or_default().push((b, d));
             }
-            if !nested {
-                self.direct.entry(g).or_insert((b, d));
-            }
+            self.by_function.entry(g).or_insert((b, d));
         }
         self.add(ast, d, nested);
     }
