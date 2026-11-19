@@ -15,10 +15,12 @@ import be.ir.build;
 import .state;
 import .types;
 import .emit;
+import .ops;
 import .expr;
 import .place;
 import .stmt;
 import .rz;
+import .arr;
 import .host;
 
 fn call_info(n: i64) -> core::CallInfo {
@@ -45,6 +47,12 @@ fn arg_nodes(n: i64, nparams: i64) -> core::List {
 // rdst[first..first + nret] (D_NONE where the result is a scalar or
 // discarded); the call instruction, its scalar results in order.
 fn spec_call(n: i64, sp: i64, first: i64) -> i64 {
+    return spec_call_then(n, sp, first, false);
+}
+
+// spec_call, `become`'s way when tail: the arguments evaluated, then the
+// function's `defer`s run and its data stacks restored, then the call.
+fn spec_call_then(n: i64, sp: i64, first: i64, tail: bool) -> i64 {
     let f = lower::Lw::spec_func()[sp];
     if f < 0 {
         unsupported("a call of a spec that was not lowered");
@@ -95,11 +103,60 @@ fn spec_call(n: i64, sp: i64, first: i64) -> i64 {
         push_arg(core::at(an, i), core::at(s.arg_types, i));
     }
     let csp = callee_sp();
+    if tail {
+        restore_tops(0);
+    }
     var args: i64[>..] = [csp];
     args.append(lower::Lw::scratch()[mark..]);
     lower::Lw::trim_scratch(mark);
     here();
     return ir::call(f, args);
+}
+
+// `become call` (§7.12) from the spec being lowered: its results are the
+// call's.
+fn become_call(c: i64) -> bool {
+    if call_kind(c) != 2 {
+        return false;
+    }
+    let info = call_info(c);
+    let cur = lower::Lw::sc().cur;
+    let rets = core::spec_at(cur).rets;
+    let crets = core::spec_at(info.spec_).rets;
+    if core::len(rets) != core::len(crets) {
+        return false;
+    }
+    let first = lower::Lw::rdst().len;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        let ty2, sc2 = scalar(core::at(crets, k));
+        if sc != sc2 {
+            lower::Lw::trim_rdst(first);
+            return false;
+        }
+        lower::Lw::rdst().push(if sc {
+            dst_none()
+        } else {
+            lower::Lw::rdst()[lower::Lw::sc().rets + k]
+        });
+    }
+    let i = spec_call_then(c, info.spec_, first, true);
+    let mark = lower::Lw::scratch().len;
+    var j = 0;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            let v = coerce(ir::res(i, j), core::at(crets, k), rt);
+            lower::Lw::scratch().push(v);
+            j++;
+        }
+    }
+    ir::ret(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    lower::Lw::sc().dead = true;
+    return true;
 }
 
 // Pushes the IR arguments of node a for a parameter of type pt onto
@@ -136,6 +193,9 @@ fn push_arg(a: i64, pt: i64) {
 
 // The address a reference argument passes.
 fn ref_arg(a: i64) -> i64 {
+    if is_null(a) {
+        return k64(0);
+    }
     let et = core::Core::nodes()[a].expr_type;
     if et >= 0 && is_plain_ref(et) {
         return val(a);
@@ -296,13 +356,12 @@ fn call_stmt(n: i64) {
 // Call n's (fixed aggregate) value written to addr.
 fn call_into(n: i64, addr: i64) {
     let kind = call_kind(n);
+    if kind == 0 {
+        builtin_into(n, addr);
+        return;
+    }
     if kind != 2 {
-        let et = core::Core::nodes()[n].expr_type;
-        if slice_sub(et) >= 0 && kind == 0 {
-            builtin_into(n, addr);
-            return;
-        }
-        unsupported("an aggregate value of a builtin or extern");
+        unsupported("an aggregate value of an extern");
         return;
     }
     let info = call_info(n);
@@ -371,7 +430,39 @@ fn builtin_call(n: i64, want: bool) -> i64 {
             return -1;
         },
         Push => {
-            return rz_push(core::at(an, 0), core::at(an, 1));
+            return arr_push(core::at(an, 0), core::at(an, 1), ln);
+        },
+        Format => {
+            format_call(n, an);
+            return -1;
+        },
+        Append => {
+            arr_append(core::at(an, 0), core::at(an, 1), ln);
+            return -1;
+        },
+        Pop => {
+            let a = arr_pop(n, core::at(an, 0), ln);
+            if !want {
+                return -1;
+            }
+            let r = recv_type(core::at(an, 0));
+            return load_as(a, elem_type(r), core::Core::nodes()[n].expr_type);
+        },
+        PopN => {
+            arr_pop_n(n, core::at(an, 0), core::at(an, 1), ln);
+            return -1;
+        },
+        Clear => {
+            arr_clear(core::at(an, 0));
+            return -1;
+        },
+        Resize => {
+            arr_resize(core::at(an, 0), core::at(an, 1), if core::len(an) > 2 {
+                core::at(an, 2)
+            } else {
+                -1
+            }, ln);
+            return -1;
         },
         Len => {
             return member_val(n, core::at(an, 0), info.builtin);
@@ -410,7 +501,29 @@ fn builtin_call(n: i64, want: bool) -> i64 {
 }
 
 fn builtin_into(n: i64, addr: i64) {
-    unsupported("a builtin's slice value");
+    let info = call_info(n);
+    let def = core::builtin_def(info.builtin);
+    let an = core::arg_nodes(n);
+    let ln = core::Core::nodes()[n].line;
+    match def.kind {
+        Pop => {
+            let a = arr_pop(n, core::at(an, 0), ln);
+            let r = recv_type(core::at(an, 0));
+            copy_bytes(addr, a, size_of(elem_type(r)));
+        },
+        _ => {
+            unsupported(f"the value of the builtin {def.name}");
+        },
+    }
+}
+
+// The array type of a builtin's receiver node.
+fn recv_type(n: i64) -> i64 {
+    var t = core::Core::nodes()[n].expr_type;
+    while is_plain_ref(t) || is_fat_ref(t) {
+        t = ref_sub(t);
+    }
+    return t;
 }
 
 // print(pieces...) (cg's emit_builtin Print): the text built on a fresh
@@ -436,6 +549,32 @@ fn print_call(n: i64, an: core::List) {
     let len = bin(ir::Op.Isub, bin(ir::Op.Iadd, c, k64(1)), b);
     rt_call("gs_out_bytes", [b, len], 0);
     close_scope(sc);
+}
+
+// format(recv, pieces...) (cg's Format): the text appended to a resizable
+// u8 array, at its stack's top.
+fn format_call(n: i64, an: core::List) {
+    let info = call_info(n);
+    if core::len(info.fmt_specs) > 0 {
+        unsupported("format with a type's own format");
+        return;
+    }
+    let r = recv_of(core::at(an, 0));
+    if !r.rz {
+        unsupported("format into a limited array");
+        return;
+    }
+    let cur = slot(8);
+    store_slot(cur, top_of(r_stk(r)));
+    for i in 1..core::len(an) {
+        format_piece(core::at(an, i), cur);
+    }
+    let c = load_slot(cur, be::Ty.I64);
+    let stk = r_stk(r);
+    let added = bin(ir::Op.Isub, c, top_of(stk));
+    store_v(c, stk, 0);
+    let h = r_h(r);
+    store_v(bin(ir::Op.Iadd, load64(h, 8), added), h, 8);
 }
 
 // Writes the text of node a at the address in slot cur, which moves past it.
