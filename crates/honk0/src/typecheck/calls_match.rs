@@ -381,6 +381,27 @@ impl<'a> TypeCheck<'a> {
                 .unwrap();
                 let (at_str, pt_str) = (self.type_str(at), self.type_str(p_ty.unwrap()));
                 *why = format!("argument {}: cannot pass {at_str} as {pt_str}", i + 1);
+                // A [] takes its elements from the parameter's type (§4.2):
+                // when that names a type variable nothing bound, nothing
+                // decides it (§7.7).
+                let undecided = self.ast.functions[sf]
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .find(|g| {
+                        !mi.bindings.iter().any(|(n, _)| n == g) && names_generic(self.ast, st, g)
+                    });
+                if argvals[i].emptyarr
+                    && matches!(
+                        self.ast.types[st].kind,
+                        TypeKind::Array { .. } | TypeKind::Slice { .. }
+                    )
+                    && let Some(g) = undecided
+                {
+                    let fname = &self.ast.functions[sf].name;
+                    *why =
+                        format!("cannot infer type argument {g} of {fname} (use explicit <...>)");
+                }
                 let mut litwhy = String::new();
                 let mut tofloat = false;
                 if argvals[i].litelems

@@ -158,8 +158,9 @@ impl<'a> TypeCheck<'a> {
                 let inst = &self.ast.enuminsts[inst_id];
                 let en_name = &self.ast.enums[en].name;
                 if !inst.validated && !varmode {
-                    // Held by a field of its own: at the field's type.
-                    let own = self.typechain.last().is_some_and(|&c| {
+                    // Held by a field of its own, or of a type it holds:
+                    // at the field's type (tools §7.2).
+                    let own = self.typechain.iter().any(|&c| {
                         matches!(self.ast.types[c].kind, TypeKind::Enum { inst: Some(i), .. } if i == inst_id)
                     });
                     let tl = self.ast.types[t].line;
