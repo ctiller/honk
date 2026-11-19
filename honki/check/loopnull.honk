@@ -1,0 +1,185 @@
+// A relative link stored through an optional local (language §3.9): one
+// initialized to null before a loop and bound only within it has, at uses
+// earlier in the body, the root of that rebinding (§9.2 Rebinding and
+// loops): such a link is judged at the loop's end, against what the body's
+// rebindings left the optional rooted at.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .places;
+import .roots;
+import .relref;
+import .indexing;
+import .optional;
+
+// `obj.f .= v` for relative field f, obj an optional local still bound to
+// nothing but its null: whether deferred to the loop's end (else judged
+// as before).
+fn null_bound_link(g: Prog&, a: hast::Ast&, src: const u8[:], obj: i64, v: i64) -> bool {
+    let k = opt_local(g, a, obj);
+    if !nlocal(k) || failed(g) || v < 0 || is_null(a, v) { return false; }
+    let s = g.scopes[k];
+    if s.rname != -2 || s.rname2 != -2 || s.xr >= 0 { return false; }
+    if g.loops != 1 || !null_before(g, a, s, g.loop_from) || !exact_arg(g, a, v) || !stable_root(g, a, v, g.loop_from, 0) { return false; }
+    let vt = g.nty[v];
+    let r = if vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt) { root(g, a, v) } else { owner(g, a, v) };
+    if r.name < 0 { return false; }
+    // (Prog.nlrel is only grown, holding nlrel_n entries' words)
+    while g.nlrel.len < g.nlrel_n + 6 { g.nlrel.push(0); }
+    let q = g.nlrel_n;
+    g.nlrel[q] = k; g.nlrel[q + 1] = s.name; g.nlrel[q + 2] = r.depth; g.nlrel[q + 3] = r.name; g.nlrel[q + 4] = v; g.nlrel[q + 5] = g.loop_from;
+    g.nlrel_n = q + 6;
+    return true;
+}
+
+// Whether value v keeps one root on every pass of the loop at lo: it is
+// bound once from storage of a variable no pass gives other storage (one
+// that owns it, or a let reference, declared before the loop): the element
+// a push or append adds, a reference to a place, or the place, never a
+// reference read back out of storage.
+fn stable_root(g: Prog&, a: hast::Ast&, v: i64, lo: i64, depth: i64) -> bool {
+    if v < 0 || depth > 4 { return false; }
+    var x = v;
+    match a.nodes[x].e { Excl e => { x = e.expr; }, _ => {} }
+    var base = -1;
+    match a.nodes[x].e {
+        Call c => { if g.nres[x] == R_AMETHOD { match a.nodes[c.callee].e { Dot d => { base = place_root(a, d.obj); }, _ => {} } } },
+        Unary u => { if u.op == htok::Kind.BitAnd && exact_arg(g, a, u.expr) { base = place_root(a, u.expr); } },
+        _ => { if (place_root(a, x) == x || !g.nref[x]) && exact_arg(g, a, x) { base = place_root(a, x); } },
+    }
+    if base < 0 || g.nres[base] != R_LOCAL { return false; }
+    let k = scope_of(g, base);
+    if k < 0 { return false; }
+    let sc = g.scopes[k];
+    let before = sc.name >= 0 && a.toks[sc.name].pos < lo;
+    let tk = g.types[settle(g, sc.ty)].k;
+    if !sc.is_ref && tk != TK.Opt && tk != TK.Slice && tk != TK.Ref { return before; }
+    // (a reference parameter names its caller's storage throughout)
+    if sc.is_ref && param_index(g, Root { depth: 0, name: sc.name }) >= 0 { return true; }
+    if !sc.is_ref || sc.mutable || sc.rback || sc.rname2 != -2 { return false; }
+    if before { return true; }
+    // (a let reference of the loop's body: what its binding names)
+    for q in 0..a.nodes.len {
+        match a.nodes[q].e {
+            VarDecl d => { if d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == sc.name { return stable_root(g, a, hast::at(a, d.inits, 0), lo, depth + 1); } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether node k, a use of the variable in the body of loop e (its body
+// block body) by its frame slot, is `k.f` (what it names, §3.8), the
+// condition of an `if` (1), or the left side of a `.=` that is a statement
+// of the body itself (2); else 0.
+fn loop_use(a: hast::Ast&, k: i64, body: i64, lo: i64, hi: i64) -> i64 {
+    for q in 0..a.nodes.len {
+        let n = a.nodes[q];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e {
+            Dot d => { if d.obj == k { return 1; } },
+            If x => { if x.cond == k { return 1; } },
+            Assign x => {
+                if x.lhs.n == 1 && hast::at(a, x.lhs, 0) == k {
+                    if x.op != htok::Kind.DotAssign { return 0; }
+                    match a.nodes[body].e { Block bk => { for i in 0..bk.stmts.n { if hast::at(a, bk.stmts, i) == q { return 2; } } }, _ => {} }
+                    return 0;
+                }
+            },
+            _ => {},
+        }
+    }
+    return 0;
+}
+
+// Whether [lo, hi) holds a function, block literal, handler, defer or
+// expansion, whose uses of a variable are not resolved where this is
+// judged, or bind it on other paths.
+fn opaque_in(a: hast::Ast&, lo: i64, hi: i64) -> bool {
+    for q in 0..a.nodes.len {
+        let n = a.nodes[q];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e { DeclStmt _ => { return true; }, FunVal _ => { return true; }, With _ => { return true; }, Defer _ => { return true; }, ConstFor _ => { return true; }, _ => {} }
+    }
+    return false;
+}
+
+// Whether, in loop e, local s (by its frame slot) is used only as `s.f`,
+// as an `if`'s condition and in one `s .= ...` statement of the body
+// itself: every pass leaves s what that statement binds or what s held
+// before (§9.2 Merged values: no continue, block break or match arm binds
+// it elsewhere). Anything else is not judged here.
+fn single_rebind(g: Prog&, a: hast::Ast&, s: Scope, e: i64) -> bool {
+    let lo = a.nodes[e].pos;
+    let hi = a.nodes[e].end;
+    let body = match a.nodes[e].e { For f => { f.body }, While w => { w.body }, Loop l => { l.body }, _ => { -1 } };
+    if body < 0 || opaque_in(a, lo, hi) { return false; }
+    var rebinds = 0;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || g.nres[k] != R_LOCAL || g.naux[k] != s.offset { continue; }
+        match n.e {
+            Ident _ => {
+                let u = loop_use(a, k, body, lo, hi);
+                if u == 0 { return false; }
+                if u == 2 { rebinds++; }
+            },
+            _ => {},
+        }
+    }
+    return rebinds == 1;
+}
+
+// Whether local s is declared `= null` (its declaration found by its name
+// token) and not used between that and the loop at lo (by its frame slot),
+// nothing there able to bind it unseen.
+fn null_before(g: Prog&, a: hast::Ast&, s: Scope, lo: i64) -> bool {
+    var from = -1;
+    for q in 0..a.nodes.len {
+        match a.nodes[q].e {
+            VarDecl d => { if d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == s.name && is_null(a, hast::at(a, d.inits, 0)) { from = a.nodes[q].end; } },
+            _ => {},
+        }
+    }
+    if from < 0 || from > lo || opaque_in(a, from, lo) { return false; }
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos >= from && n.pos < lo && g.nres[k] == R_LOCAL && g.naux[k] == s.offset { return false; }
+    }
+    return true;
+}
+
+// At loop e's end: each deferred link of its body (one loop deep),
+// against the root the body left its optional at; left undefined where
+// that is none, or several.
+fn null_link_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var q = 0;
+    var keep = 0;
+    while q + 5 < g.nlrel_n {
+        let k = g.nlrel[q];
+        let at = g.nlrel[q + 5];
+        let v = g.nlrel[q + 4];
+        let inside = at >= a.nodes[e].pos && at < a.nodes[e].end;
+        if inside && !failed(g) {
+            var rn = -2;
+            var rd = -1;
+            // (its uses, now all checked, by its frame slot)
+            let mine = k < g.scopes.len && g.scopes[k].name == g.nlrel[q + 1] && single_rebind(g, a, g.scopes[k], e);
+            if mine && g.scopes[k].rname2 == -2 && g.scopes[k].xr < 0 { rn = g.scopes[k].rname; rd = g.scopes[k].rdepth; }
+            // (else, as without the rule: rooted elsewhere)
+            if rn < 0 || rn != g.nlrel[q + 3] || rd != g.nlrel[q + 2] {
+                var m: u8[>..] = [];
+                format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted at {name_text(a, src, g.nlrel[q + 3])}");
+                error(g, a.nodes[v].pos, m);
+            }
+            q += 6;
+            continue;
+        }
+        for j in 0..6 { g.nlrel[keep + j] = g.nlrel[q + j]; }
+        keep += 6;
+        q += 6;
+    }
+    g.nlrel_n = keep;
+}

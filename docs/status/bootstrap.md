@@ -24,8 +24,7 @@ Neither compiler has completed acceptance. No Windows result is recorded.
   through honkc and strict native C99. Emission took 243.53 seconds and
   peaked at 3.10 GiB. Interpreter acceptance was not remeasured. The last
   recorded full result, at `8322dc30`, had 705 known failures (145 not defined
-  yet) and 181 unlisted failures. Two typed local constant cases fail as
-  recorded in [the finding](../findings/honki-typed-local-constant-values.md).
+  yet) and 181 unlisted failures.
 * **Rust workspace**: formatting, clippy with warnings denied, and
   `cargo test --workspace` pass at `9a1b2953`, including strict native C99
   acceptance and the generated-program batch-linking regression check.
