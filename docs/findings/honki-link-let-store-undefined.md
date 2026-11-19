@@ -17,6 +17,8 @@ does not judge yet" at `l`. Before `link_store` (`honki/check/array.honk`)
 was added, honki did not check a pushed link's root at all: it accepted this
 program and printed the node, but it also accepted `t.links.push(l)` with
 `l` read out of another local's `links`. A struct literal's link field given
-such an `l` stops the same way. `same_var_link` in
+such an `l` stops the same way. So does a let initialized `null`:
+`tests/storage/relative_store_facts.honk` at 78:22, `heads[1].link .= o;`
+after `let o: Head? = null;`. `same_var_link` in
 `honki/check/indexing.honk` already follows a let to a link read out of the
 same local, and the store check could do the same.
