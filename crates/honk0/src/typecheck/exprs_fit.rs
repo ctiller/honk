@@ -120,6 +120,14 @@ impl<'a> TypeCheck<'a> {
                     if self.depth(a.root) <= self.depth(d.root) {
                         continue;
                     }
+                    // Read back through a parameter from a local holder of
+                    // its caller's with a single recorded target root, it
+                    // keeps that root (§9.5 rule 3, caller precision).
+                    if let Some(held) = self.caller_precise_held(a)
+                        && self.depth(held) <= self.depth(d.root)
+                    {
+                        continue;
+                    }
                     let a_name = a
                         .root
                         .map(|r| self.ast.vardefs[r].name.clone())
@@ -596,5 +604,27 @@ impl<'a> TypeCheck<'a> {
             }
         }
         None
+    }
+
+    /// The single root the caller's holder behind parameter class root
+    /// `a.root` recorded, when `a` was read back out of it in a function
+    /// outside any recursive cycle (§9.5 rule 3).
+    fn caller_precise_held(&self, a: &RootAlt) -> Option<Option<VarDefId>> {
+        let r = a.root?;
+        if !a.classread || !self.is_class_root(Some(r)) {
+            return None;
+        }
+        let h = self.ast.vardefs[r].class_from?;
+        let hd = &self.ast.vardefs[h];
+        if hd.is_global || hd.ty.is_none_or(|t| is_ref_or_slice(&self.ast.types[t])) {
+            return None;
+        }
+        let spec = self.cur_real_frame().spec?;
+        let sf = self.ast.fnspecs[spec].sf;
+        if self.ast.fnspecs[spec].in_cycle || self.fn_is_rec(sf) {
+            return None;
+        }
+        let c = &hd.contents;
+        (!c.unknown && c.alts.len() == 1).then(|| c.alts[0].root)
     }
 }
