@@ -11,6 +11,8 @@ import core.core_ast_surface;
 import core.core_ast_decls;
 import .clone;
 import .clone_walk;
+import .d0_expr;
+import .d0_type;
 import proof.proof_state;
 
 // Reports `msg` at `line`..`end` (honk0's Diagnostic { file_idx, line,
@@ -68,28 +70,63 @@ fn merge_props(t: i64, props: core::List) {
     }
 }
 
+// The block functions around nested function f's body: those declared in
+// a function enclosing it (their blocks are not tracked here).
+fn outer_locals(f: i64, locals: i64[>..]&) {
+    var outers: i64[>..] = [];
+    var o = core::Core::functions()[f].outer;
+    while o >= 0 { outers.push(o); o = core::Core::functions()[o].outer; }
+    if outers.len == 0 { return; }
+    for g in 0..core::Core::functions().len {
+        let go = core::Core::functions()[g].outer;
+        if !core::Core::functions()[g].is_nested || go < 0 { continue; }
+        for k in 0..outers.len { if outers[k] == go { locals.push(core::Core::functions()[g].name); break; } }
+    }
+}
+
+fn has_sym(xs: const i64[:], x: i64) -> bool {
+    for i in 0..xs.len { if xs[i] == x { return true; } }
+    return false;
+}
+
 // Calls and open-struct constructions in fn f's body that name an
 // unimplemented demand (the ids on scratch from `demands`..`demands_end`).
+// An unqualified call names a block's function before the namespace's
+// (language §11.1): `locals` holds those around each node.
 fn check_demand_uses(f: i64, demands: i64, demands_end: i64) {
     let body = core::Core::functions()[f].body;
     let fn_ns = core::Core::functions()[f].ns;
-    let top = core::Core::scratch().len;
-    core::Core::scratch().push(body);
-    while core::Core::scratch().len > top {
-        let curr = core::Core::scratch()[core::Core::scratch().len - 1];
-        core::Core::trim(core::Core::scratch().len - 1);
+    var locals: i64[>..] = [];
+    outer_locals(f, locals);
+    var stack: i64[>..] = [body];
+    var depths: i64[>..] = [locals.len];
+    while stack.len > 0 {
+        let curr = stack[stack.len - 1];
+        locals.resize(depths[depths.len - 1]);
+        stack.resize(stack.len - 1);
+        depths.resize(depths.len - 1);
         match core::Core::nodes()[curr].kind {
+            Block b => {
+                for i in 0..core::len(b.stmts) {
+                    match core::Core::nodes()[core::at(b.stmts, i)].kind {
+                        FnDecl fd => { locals.push(core::Core::functions()[fd.v].name); },
+                        _ => {},
+                    }
+                }
+            },
             Call c => {
                 match core::Core::nodes()[c.callee].kind {
                     Ident id => {
                         let leaf, qns, q = core::split_name(id.name, if id.ns == 0 { fn_ns } else { id.ns });
-                        for k in demands..demands_end {
-                            let d = core::Core::scratch()[k];
-                            if core::Core::functions()[d].name == leaf
-                                && (core::Core::functions()[d].ns == qns || core::Core::functions()[d].ns == 0) {
-                                report_range(core::Core::nodes()[curr].line, core::Core::nodes()[curr].end,
-                                    msg_unimplemented_demand(core::Core::functions()[d].qname));
-                                break;
+                        if !(id.ns == 0 && has_sym(locals, id.name)) {
+                            for k in demands..demands_end {
+                                let d = core::Core::scratch()[k];
+                                if core::Core::functions()[d].name == leaf
+                                    && (core::Core::functions()[d].ns == qns || core::Core::functions()[d].ns == 0) {
+                                    report_range(core::Core::nodes()[curr].line, core::Core::nodes()[curr].end,
+                                        msg_unimplemented_demand(core::Core::functions()[d].qname));
+                                    break;
+                                }
                             }
                         }
                     },
@@ -109,8 +146,64 @@ fn check_demand_uses(f: i64, demands: i64, demands_end: i64) {
             },
             _ => {},
         }
-        clone::children(curr) { c => core::Core::scratch().push(c); };
+        let n = locals.len;
+        clone::children(curr) { c => { stack.push(c); depths.push(n); } };
     }
+}
+
+fn type_text(t: i64) -> i64 {
+    var s: u8[>..] = [];
+    d0::dump_type(s, t);
+    return core::intern(s);
+}
+
+fn expr_text(n: i64) -> i64 {
+    var s: u8[>..] = [];
+    d0::dump_node(s, n, 0, true);
+    return core::intern(s);
+}
+
+// Whether fn t has demand d's written parameter types; a function of its
+// name with others is a distinct overload (proofs §4.4). A generic
+// declaration's types name its own type parameters: only their count is
+// compared (honk0 erase_proofs/demand_sigs.rs).
+fn same_params(d: i64, t: i64) -> bool {
+    let a = core::Core::functions()[d];
+    let b = core::Core::functions()[t];
+    if core::len(a.params) != core::len(b.params) { return false; }
+    if core::len(a.generics) > 0 || core::len(b.generics) > 0 { return true; }
+    for i in 0..core::len(a.params) {
+        let x = core::Core::params()[core::at(a.params, i)].ty;
+        let y = core::Core::params()[core::at(b.params, i)].ty;
+        if x < 0 || y < 0 { if x != y { return false; } continue; }
+        if type_text(x) != type_text(y) { return false; }
+    }
+    return true;
+}
+
+fn has_requires(cs: core::List) -> bool {
+    for i in 0..core::len(cs) { if core::Core::contracts()[core::at(cs, i)].kind == core::ContractKind.Requires { return true; } }
+    return false;
+}
+
+// Reports implementation t of demand d if its result type differs or it
+// adds a `requires`; implication is judged as written: a demand with its
+// own `requires` implies any (which implies which is not judged here).
+fn check_impl(d: i64, t: i64) {
+    let a = core::Core::functions()[d];
+    let b = core::Core::functions()[t];
+    if core::len(a.generics) > 0 || core::len(b.generics) > 0 { return; }
+    var rets_differ = core::len(a.rets) != core::len(b.rets);
+    for i in 0..core::len(a.rets) {
+        if !rets_differ && type_text(core::at(a.rets, i)) != type_text(core::at(b.rets, i)) { rets_differ = true; }
+    }
+    var m: u8[>..] = [];
+    m.append("implementation of '");
+    m.append(core::text(b.name));
+    if rets_differ { m.append("' has a result type that does not match its demand"); }
+    else if !has_requires(a.contracts) && has_requires(b.contracts) { m.append("' adds a requires clause not implied by its demand"); }
+    else { return; }
+    core::report(core::diag_new(b.name_at.file_idx, b.name_at.line, b.name_at.col, core::intern(m)));
 }
 
 fn connect_demands_and_by_blocks() {
@@ -159,7 +252,10 @@ fn connect_demands_and_by_blocks() {
         for t in 0..fn_len {
             if t != d && !core::Core::functions()[t].is_demand && !core::Core::functions()[t].is_by_only
                 && core::Core::functions()[t].is_spec && !core::Core::functions()[t].is_proof
-                && core::Core::functions()[t].ns == ns && core::Core::functions()[t].name == name {
+                && !core::Core::functions()[t].is_nested
+                && core::Core::functions()[t].ns == ns && core::Core::functions()[t].name == name
+                && same_params(d, t) {
+                check_impl(d, t);
                 merge_props(t, props);
                 prepend_contracts(t, cs);
                 pr::pr_ensure_fn(d);
@@ -183,9 +279,14 @@ fn connect_demands_and_by_blocks() {
         let cs = core::Core::functions()[d].contracts;
         var implemented = false;
         for t in 0..fn_len {
+            // (a block's function is the block's, not the namespace's,
+            // language §11.1; other parameter types declare an overload)
             if t != d && !core::Core::functions()[t].is_demand && !core::Core::functions()[t].is_by_only
                 && !core::Core::functions()[t].is_spec && !core::Core::functions()[t].is_proof
-                && core::Core::functions()[t].ns == ns && core::Core::functions()[t].name == name {
+                && !core::Core::functions()[t].is_nested
+                && core::Core::functions()[t].ns == ns && core::Core::functions()[t].name == name
+                && same_params(d, t) {
+                check_impl(d, t);
                 implemented = true;
                 core::Core::functions()[t].checkfree = core::Core::functions()[t].checkfree || cf;
                 merge_props(t, props);
