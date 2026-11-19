@@ -94,6 +94,7 @@ impl Check<'_> {
                 }
                 TypeKind::Variant { adt, .. } => self.linear(*adt),
                 TypeKind::Array { sub, .. } => self.linear(*sub),
+                TypeKind::Refined { base, .. } => self.linear(*base),
                 TypeKind::Ref { .. } => ty.excl,
                 _ => false,
             };
@@ -460,7 +461,11 @@ pub fn check(ast: &mut Ast) {
         checker.results = spec.rets.clone();
         if let Some(body) = spec.body {
             let mut s = State::default();
-            s.1.extend(spec.params.iter().copied());
+            for &v in &spec.params {
+                if ast.vardefs[v].ty.is_some_and(|t| checker.linear(t)) {
+                    s.1.insert(v);
+                }
+            }
             let out = checker.eval(body, s, checker.moves_to(spec.rets.first().copied()));
             checker.exit_scope(&out, &spec.params, body);
         }
@@ -491,7 +496,11 @@ pub fn check(ast: &mut Ast) {
         checker.results = spec.rets.clone();
         if let Some(body) = spec.body {
             let mut s = State::default();
-            s.1.extend(spec.params.iter().copied());
+            for &v in &spec.params {
+                if ast.vardefs[v].ty.is_some_and(|t| checker.linear(t)) {
+                    s.1.insert(v);
+                }
+            }
             let out = checker.eval(body, s, checker.moves_to(spec.rets.first().copied()));
             checker.exit_scope(&out, &spec.params, body);
         }

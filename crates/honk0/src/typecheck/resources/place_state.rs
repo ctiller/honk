@@ -109,7 +109,9 @@ impl PlaceState {
             .retain(|p, _| p.0 != place.0 || !p.1.starts_with(&place.1));
         self.lengths
             .retain(|p, _| p.0 != place.0 || !p.1.starts_with(&place.1));
-        self.absent.insert(place, absent);
+        if absent != self.absent(&place) {
+            self.absent.insert(place, absent);
+        }
     }
 
     pub(super) fn length(&self, owner: VarDefId, path: &[usize]) -> Option<usize> {

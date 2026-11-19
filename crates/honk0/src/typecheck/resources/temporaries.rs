@@ -153,7 +153,13 @@ impl Check<'_> {
 
     /// A `return` moves its values to by-value results.
     pub(super) fn ret(&mut self, vals: Vec<NodeId>, s: State) -> Exits {
-        let first = vals.first().copied();
+        let track_ret = self
+            .results
+            .first()
+            .copied()
+            .is_some_and(|t| self.linear(t))
+            || self.track_slots;
+        let first = vals.first().copied().filter(|_| track_ret);
         let first_lengths = first.map(|v| self.length_facts(v, &s)).unwrap_or_default();
         let inputs = vals
             .into_iter()
