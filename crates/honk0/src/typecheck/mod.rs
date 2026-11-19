@@ -85,6 +85,7 @@ pub mod state;
 pub mod subst_types;
 pub mod types_inst;
 pub mod types_named_result;
+pub mod types_pool_members;
 pub mod types_pools;
 pub mod types_props;
 pub mod types_readback;

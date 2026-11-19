@@ -181,6 +181,7 @@ impl<'a> TypeCheck<'a> {
             let g = self.ast.lookup_global(base_name, &pool_ns);
             let g_def = g.and_then(|gid| self.ast.nodes[gid].defs.first().copied());
             let Some(first_def) = g_def else {
+                self.check_pool_member_result(&pool_name, &pool_ns, line, false);
                 let ts = self.type_str(sub);
                 let ls_name = len_storage.map_or("".to_string(), |s| s.name().to_string());
                 self.error_line(
@@ -222,10 +223,11 @@ impl<'a> TypeCheck<'a> {
             let g = self.ast.lookup_global(base_name, &ns);
             let g_def = g.and_then(|gid| self.ast.nodes[gid].defs.first().copied());
             let Some(first_def) = g_def else {
+                self.check_pool_member_result(&name, &ns, line, true);
                 self.error_line(
                     line,
                     format!(
-                        "the array of an index type must be a pool member of a capability instance, and {name} is a local array: a local or parameter has no name where a type is declared (§3.11)"
+                        "the array of an index type must be a pool member of a capability, and {name} is a local array: a local or parameter has no name where a type is declared (§3.11)"
                     ),
                 );
             };
@@ -261,7 +263,7 @@ impl<'a> TypeCheck<'a> {
         if is_grow && !is_var {
             self.error_line(
                 name_at,
-                format!("the array of an index type must be a pool member of a capability instance, and {full_name} is a let constant"),
+                format!("the array of an index type must be a pool member of a capability, and {full_name} is a let constant"),
             );
         }
         if at_opt.is_some_and(|at| {
