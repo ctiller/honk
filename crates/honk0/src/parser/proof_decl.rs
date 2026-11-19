@@ -86,6 +86,7 @@ impl Parser<'_, '_> {
             by_block: None,
             broken: false,
             broken_sig: false,
+            handled_original: None,
             specs: Vec::new(),
             line,
             name_at: line,

@@ -186,9 +186,7 @@ impl<'a> TypeCheck<'a> {
         let named: HashSet<String> = named.into_iter().map(str::to_string).collect();
         let env = self.frames.last().and_then(|f| f.lexspec);
         for sf in fns {
-            if named.contains(&self.ast.functions[sf].name)
-                || self.ast.fnspecs.iter().any(|sp| sp.sf == sf)
-            {
+            if named.contains(&self.ast.functions[sf].name) || self.body_checked(sf) {
                 continue;
             }
             let (cur, reachable) = (self.cur.clone(), self.reachable);
@@ -340,6 +338,23 @@ impl<'a> TypeCheck<'a> {
         }
         self.ast.functions[sf].specs.push(spec);
         self.check_spec_body(spec, Some(&mut args), sf_line, None);
+    }
+
+    /// A checked handler copy checks the source body too; its unbound
+    /// operations must not be checked again outside that handler.
+    fn body_checked(&self, sf: FnId) -> bool {
+        self.ast.fnspecs.iter().any(|sp| {
+            let mut f = sp.sf;
+            loop {
+                if f == sf {
+                    return true;
+                }
+                let Some(original) = self.ast.functions[f].handled_original else {
+                    return false;
+                };
+                f = original;
+            }
+        })
     }
 
     pub fn scan_foreign_from(&self, n: NodeId, names: &mut HashSet<String>, foreign: &mut bool) {

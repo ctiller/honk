@@ -222,6 +222,8 @@ pub struct SFunction {
     pub by_block: Option<NodeId>,
     pub broken: bool,
     pub broken_sig: bool,
+    /// The function whose body this handler specialization checks.
+    pub handled_original: Option<FnId>,
     pub specs: Vec<FnSpecId>,
     pub line: Line,
     /// Where its name is written.

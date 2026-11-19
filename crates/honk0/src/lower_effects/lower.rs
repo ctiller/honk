@@ -212,6 +212,7 @@ impl<'a> Lowerer<'a> {
             sf.has_effect_row = false;
             sf.effects.clear();
             sf.specs.clear();
+            sf.handled_original = Some(f);
             if let Some(b) = sf.body {
                 retarget_returns(self.ast, b, &orig, &copy);
             }
