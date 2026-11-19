@@ -1,0 +1,574 @@
+// Places (cg's gen_loc, cg_values_loc.honk and cg_values_index_place.honk):
+// the address of a variable, field or element, with its type, and fixed
+// aggregate values written to an address (struct and array literals,
+// slices, copies).
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.core;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .stmt;
+import .call;
+import .rz;
+
+// The core type i64.
+fn t_i64() -> i64 {
+    return core::at(core::Core::sc().int_types, 3);
+}
+
+fn t_u8() -> i64 {
+    return core::at(core::Core::sc().int_types, 4);
+}
+
+// The address of variable vd's storage.
+fn var_addr(vd: i64) -> i64 {
+    let a = lower::Lw::vaddr()[vd];
+    if a >= 0 {
+        return load64(slot_addr(a), 0);
+    }
+    let s = lower::Lw::vslot()[vd];
+    if s >= 0 {
+        return slot_addr(s);
+    }
+    if core::Core::vardefs()[vd].is_global {
+        here();
+        return ir::data_addr(global_data(vd), 0);
+    }
+    return unsupported("a variable of an enclosing function");
+}
+
+// The data object of global vd, declared on first use.
+fn global_data(vd: i64) -> i64 {
+    let d = lower::Lw::gdata()[vd];
+    if d >= 0 {
+        return d;
+    }
+    let t = core::Core::vardefs()[vd].ty;
+    var size = 0;
+    if is_resz(t) {
+        size = 16;
+    } else if is_fixed(t) {
+        size = size_of(t);
+    } else {
+        return unsupported(f"a global of type {type_desc(t)}");
+    }
+    var name: u8[>..] = [];
+    format(name, f"g{vd}_{core::text(core::Core::vardefs()[vd].name)}");
+    let id = ir::declare_data(name, size, 8, []);
+    lower::Lw::gdata()[vd] = id;
+    return id;
+}
+
+// Node n's storage: its address and type, which is a plain reference
+// when n names a reference variable.
+fn place_of(n: i64) -> i64, i64 {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Ident i => {
+            let vd = node.vdef;
+            if vd < 0 {
+                unsupported("a name without its variable");
+                return 0, 0;
+            }
+            return var_addr(vd), core::Core::vardefs()[vd].ty;
+        },
+        Dot d => {
+            if node.variant < 0 && core::member_of(n) < 0 {
+                let a, t = place_deref(d.obj);
+                match core::Core::types()[strip(t)].kind {
+                    Struct s => {
+                        if !is_fixed(t) {
+                            unsupported("a field of a nonfixed struct");
+                            return 0, 0;
+                        }
+                        let off, ft = field_at(t, node.field_idx);
+                        return addr_off(a, off), ft;
+                    },
+                    _ => {
+                        unsupported(f"a field of a {type_desc(t)}");
+                        return 0, 0;
+                    },
+                }
+            }
+        },
+        Index x => {
+            return index_place(n, x.obj, x.idx);
+        },
+        _ => {},
+    }
+    // A value: in a temporary.
+    let et = node.expr_type;
+    if is_plain_ref(et) {
+        return val(n), ref_sub(et);
+    }
+    let ty, sc = scalar(et);
+    if sc {
+        let s = slot(be::ty_size(ty));
+        store_slot(s, val(n));
+        return slot_addr(s), et;
+    }
+    if is_fixed(et) {
+        let s = slot(size_of(et));
+        let a = slot_addr(s);
+        val_into(n, a);
+        return a, et;
+    }
+    if is_resz(et) {
+        let h = rz_temp_of(n);
+        return h, et;
+    }
+    unsupported(f"the storage of a {type_desc(et)} value");
+    return 0, 0;
+}
+
+// place_of without its plain-reference layers.
+fn place_deref(n: i64) -> i64, i64 {
+    let a0, t0 = place_of(n);
+    var a = a0;
+    var t = t0;
+    while is_plain_ref(t) {
+        a = load64(a, 0);
+        t = ref_sub(t);
+    }
+    return a, t;
+}
+
+// place_of with as many reference layers taken as make it n's type.
+fn place_val(n: i64) -> i64, i64 {
+    let a0, t0 = place_of(n);
+    var a = a0;
+    var t = t0;
+    let want = core::Core::nodes()[n].expr_type;
+    let wref = want >= 0 && is_plain_ref(want);
+    while is_plain_ref(t) && !wref {
+        a = load64(a, 0);
+        t = ref_sub(t);
+    }
+    return a, t;
+}
+
+// An array's or slice's elements and length (I64 values), from the
+// address of its storage.
+fn elems_len(a: i64, t: i64) -> i64, i64 {
+    let ak, sub, isarr = array_kind(t);
+    if !isarr {
+        if slice_sub(t) >= 0 {
+            return load64(a, 0), load64(a, 8);
+        }
+        unsupported(f"elements of a {type_desc(t)}");
+        return 0, 0;
+    }
+    if ak == core::ArrayKind.Fixed {
+        return a, k64(array_len(t));
+    }
+    if ak == core::ArrayKind.Limited {
+        let lsz = limited_len_size(t);
+        return addr_off(a, lsz), resize_int(load_ty(ty_of_size(lsz), a, 0), be::Ty.I64, false);
+    }
+    if ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink {
+        return load64(a, 0), load64(a, 8);
+    }
+    unsupported("elements of a variable array");
+    return 0, 0;
+}
+
+fn elem_type(t: i64) -> i64 {
+    let ak, sub, isarr = array_kind(t);
+    if isarr {
+        return sub;
+    }
+    return slice_sub(t);
+}
+
+// The index of node idx as an i64.
+fn index_val(idx: i64) -> i64 {
+    let v = val(idx);
+    let t = operand_t(core::Core::nodes()[idx].expr_type);
+    if tyof(v) == be::Ty.I64 {
+        return v;
+    }
+    return resize_int(v, be::Ty.I64, is_signed_int(t));
+}
+
+// GS_IDX: i (an I64) within 0..len, else gs_idxfail.
+fn check_index(i: i64, len: i64, ln: core::Line) {
+    let bad = icmp(ir::Cond.Uge, i, len);
+    fail_if(bad, "gs_idxfail", [i, len], ln);
+}
+
+fn index_place(n: i64, obj: i64, idx: i64) -> i64, i64 {
+    let a, t = place_deref(obj);
+    let sub = elem_type(t);
+    if sub < 0 {
+        unsupported(f"an index into a {type_desc(t)}");
+        return 0, 0;
+    }
+    let base, len = elems_len(a, t);
+    let i = index_val(idx);
+    var known = false;
+    let ak, s0, isarr = array_kind(t);
+    match core::Core::nodes()[idx].kind {
+        IntLit il => {
+            known = isarr && ak == core::ArrayKind.Fixed && il.val >= 0 && il.val < array_len(t);
+        },
+        _ => {},
+    }
+    if !core::Core::nodes()[n].nobc && !known {
+        check_index(i, len, core::Core::nodes()[n].line);
+    }
+    let esz = size_of(sub);
+    let off = if esz == 1 {
+        i
+    } else {
+        bin(ir::Op.Imul, i, k64(esz))
+    };
+    return bin(ir::Op.Iadd, base, off), sub;
+}
+
+// The value of builtin member m (len, cap) of obj.
+fn member_val(n: i64, obj: i64, m: i64) -> i64 {
+    let name = core::builtin_def(m).name;
+    let a, t = place_deref(obj);
+    if name == "len" {
+        let e, l = elems_len(a, t);
+        return coerce(l, t_i64(), core::Core::nodes()[n].expr_type);
+    }
+    if name == "cap" {
+        let ak, sub, isarr = array_kind(t);
+        if isarr && ak == core::ArrayKind.Limited {
+            return coerce(k64(array_len(t)), t_i64(), core::Core::nodes()[n].expr_type);
+        }
+    }
+    return unsupported(f"the member {name}");
+}
+
+// --- fixed aggregate values --------------------------------------------------
+
+// Writes the value of node n, of fixed aggregate (or scalar) type, to addr.
+fn val_into(n: i64, addr: i64) {
+    let node = core::Core::nodes()[n];
+    let et = node.expr_type;
+    let ty, sc = scalar(et);
+    if sc {
+        store_v(val(n), addr, 0);
+        return;
+    }
+    match node.kind {
+        StructLit s => {
+            struct_lit_into(n, et, addr);
+            return;
+        },
+        ArrayLit al => {
+            array_lit_into(n, et, addr);
+            return;
+        },
+        StrLit sl => {
+            str_lit_into(n, et, addr);
+            return;
+        },
+        SliceExpr se => {
+            slice_into(n, addr);
+            return;
+        },
+        Call c => {
+            call_into(n, addr);
+            return;
+        },
+        Ident i => {},
+        Dot d => {
+            if node.variant >= 0 {
+                // A variant without a payload: its tag, the rest zero.
+                let en = core::Core::enuminsts()[ei_of(et)].en;
+                zero_bytes(addr, size_of(et));
+                store_v(kc(ty_of_size(tag_size(en)), node.variant), addr, 0);
+                return;
+            }
+        },
+        Index x => {},
+        Unary u => {
+            if u.op == core::TType.BitAnd && is_fat_ref(et) {
+                let h, st = rz_place(u.expr);
+                store_v(h, addr, 0);
+                store_v(st, addr, 8);
+                return;
+            }
+            unsupported(f"a unary operator on a {type_desc(et)}");
+            return;
+        },
+        Block x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        IfExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        InlineBlock x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        EarlyBlock x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        LoopExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        MatchExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        _ => {
+            unsupported(f"a {type_desc(et)} value of node kind {kind_name(n)}");
+            return;
+        },
+    }
+    let a, t = place_val(n);
+    if is_resz(t) || !is_fixed(t) {
+        // A slice of an array.
+        if slice_sub(et) >= 0 {
+            let e, l = elems_len(a, t);
+            store_v(e, addr, 0);
+            store_v(l, addr, 8);
+            return;
+        }
+        unsupported(f"a copy of a {type_desc(t)} as a {type_desc(et)}");
+        return;
+    }
+    if slice_sub(et) >= 0 && slice_sub(t) < 0 {
+        let e, l = elems_len(a, t);
+        store_v(e, addr, 0);
+        store_v(l, addr, 8);
+        return;
+    }
+    copy_bytes(addr, a, size_of(et));
+}
+
+// A destination at addr (a fixed aggregate of type t).
+fn mem_dst(addr: i64, t: i64) -> Dst {
+    let s = slot(8);
+    store_slot(s, addr);
+    return Dst { kind: D_MEM, slot: s, ty: t };
+}
+
+fn struct_lit_into(n: i64, t: i64, addr: i64) {
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {},
+        _ => {
+            unsupported(f"a struct literal of a {type_desc(t)}");
+            return;
+        },
+    }
+    if !is_fixed(t) {
+        unsupported("a literal of a nonfixed struct");
+        return;
+    }
+    let fields, ftypes = struct_fields(t);
+    let size = run_size(fields, ftypes);
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => {
+            inits = sl.inits;
+        },
+        _ => {},
+    }
+    let fis = core::field_indices_of(n);
+    zero_bytes(addr, size);
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            continue;
+        }
+        var init = -1;
+        for kk in 0..core::len(fis) {
+            if core::at(fis, kk) == i && kk < core::len(inits) {
+                init = core::Core::inits()[core::at(inits, kk)].val;
+            }
+        }
+        if init < 0 {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        let fa = addr_off(addr, field_off(fields, ftypes, i));
+        store_typed(init, ft, fa);
+    }
+}
+
+// Writes node n's value, converted to type t, at addr.
+fn store_typed(n: i64, t: i64, addr: i64) {
+    let ty, sc = scalar(t);
+    if sc {
+        store_v(val_as(n, t), addr, 0);
+        return;
+    }
+    if is_fixed(t) {
+        val_into(n, addr);
+        return;
+    }
+    unsupported(f"a store of a {type_desc(t)}");
+}
+
+fn array_lit_into(n: i64, t: i64, addr: i64) {
+    let ak, sub, isarr = array_kind(t);
+    var elems = core::empty();
+    var fill = -1;
+    var count = -1;
+    match core::Core::nodes()[n].kind {
+        ArrayLit a => {
+            elems = a.elems;
+            fill = a.fill_val;
+            count = a.fill_count;
+        },
+        _ => {},
+    }
+    if !isarr || !(ak == core::ArrayKind.Fixed || ak == core::ArrayKind.Limited) {
+        if slice_sub(t) >= 0 {
+            unsupported("an array literal as a slice");
+            return;
+        }
+        unsupported(f"an array literal of a {type_desc(t)}");
+        return;
+    }
+    let esz = size_of(sub);
+    var base = addr;
+    let total = size_of(t);
+    if ak == core::ArrayKind.Limited {
+        zero_bytes(addr, total);
+        let lsz = limited_len_size(t);
+        base = addr_off(addr, lsz);
+    }
+    if fill >= 0 {
+        // [v; n]: v evaluated once, stored n times.
+        let cap = array_len(t);
+        let tmp = slot(esz);
+        let ta = slot_addr(tmp);
+        store_typed(fill, sub, ta);
+        var cnt = k64(cap);
+        if count >= 0 && ak == core::ArrayKind.Limited {
+            cnt = index_val(count);
+        }
+        if ak == core::ArrayKind.Limited {
+            store_v(resize_int(cnt, ty_of_size(limited_len_size(t)), false), addr, 0);
+        }
+        let i = slot(8);
+        store_slot(i, k64(0));
+        let head = new_block();
+        let body = new_block();
+        let done = new_block();
+        start(head);
+        let iv = load_slot(i, be::Ty.I64);
+        branch(icmp(ir::Cond.Slt, iv, cnt), body, done);
+        start(body);
+        let iv2 = load_slot(i, be::Ty.I64);
+        let ea = bin(ir::Op.Iadd, base, bin(ir::Op.Imul, iv2, k64(esz)));
+        copy_bytes(ea, slot_addr(tmp), esz);
+        store_slot(i, bin(ir::Op.Iadd, iv2, k64(1)));
+        goto_(head);
+        start(done);
+        return;
+    }
+    if ak == core::ArrayKind.Limited {
+        store_v(kc(ty_of_size(limited_len_size(t)), core::len(elems)), addr, 0);
+    }
+    for i in 0..core::len(elems) {
+        store_typed(core::at(elems, i), sub, addr_off(base, i * esz));
+    }
+}
+
+fn str_lit_into(n: i64, t: i64, addr: i64) {
+    var bytes: u8[>..] = [];
+    match core::Core::nodes()[n].kind {
+        StrLit sl => {
+            for i in 0..core::len(sl.val) {
+                bytes.push(core::at(sl.val, i) as! u8);
+            }
+        },
+        _ => {},
+    }
+    if slice_sub(t) >= 0 {
+        store_v(bytes_addr(bytes, false), addr, 0);
+        store_v(k64(bytes.len), addr, 8);
+        return;
+    }
+    let ak, sub, isarr = array_kind(t);
+    if isarr && ak == core::ArrayKind.Fixed {
+        copy_bytes(addr, bytes_addr(bytes, false), bytes.len);
+        return;
+    }
+    if isarr && ak == core::ArrayKind.Limited {
+        zero_bytes(addr, size_of(t));
+        let lsz = limited_len_size(t);
+        store_v(kc(ty_of_size(lsz), bytes.len), addr, 0);
+        copy_bytes(addr_off(addr, lsz), bytes_addr(bytes, false), bytes.len);
+        return;
+    }
+    unsupported(f"a string literal as a {type_desc(t)}");
+}
+
+// A slice expression's value (a slice) at addr: obj[lo..hi], checked
+// (gs_checkfail(2, lo, hi, len, GS_E_SLICE)).
+fn slice_into(n: i64, addr: i64) {
+    var obj = -1;
+    var lo = -1;
+    var hi = -1;
+    var lo_end = false;
+    var hi_end = false;
+    match core::Core::nodes()[n].kind {
+        SliceExpr s => {
+            obj = s.obj;
+            lo = s.lo;
+            hi = s.hi;
+            lo_end = s.lo_from_end;
+            hi_end = s.hi_from_end;
+        },
+        _ => {},
+    }
+    let et = core::Core::nodes()[n].expr_type;
+    if slice_sub(et) < 0 {
+        unsupported(f"a slice expression of type {type_desc(et)}");
+        return;
+    }
+    let a, t = place_deref(obj);
+    let sub = elem_type(t);
+    let e, len = elems_len(a, t);
+    var lov = k64(0);
+    if lo >= 0 {
+        lov = index_val(lo);
+        if lo_end {
+            lov = bin(ir::Op.Isub, len, lov);
+        }
+    }
+    var hiv = len;
+    if hi >= 0 {
+        hiv = index_val(hi);
+        if hi_end {
+            hiv = bin(ir::Op.Isub, len, hiv);
+        }
+    }
+    let b1 = icmp(ir::Cond.Slt, lov, k64(0));
+    let b2 = icmp(ir::Cond.Slt, hiv, lov);
+    let b3 = icmp(ir::Cond.Sgt, hiv, len);
+    let bad = bin(ir::Op.Bor, bin(ir::Op.Bor, b1, b2), b3);
+    fail_if(bad, "gs_checkfail", [kc(be::Ty.I32, 2), lov, hiv, len, kc(be::Ty.I32, GS_E_SLICE)], core::Core::nodes()[n].line);
+    let esz = size_of(sub);
+    store_v(bin(ir::Op.Iadd, e, bin(ir::Op.Imul, lov, k64(esz))), addr, 0);
+    store_v(bin(ir::Op.Isub, hiv, lov), addr, 8);
+}
+
+// runtime.h's GS_E_* message numbers (impl_core.rs gs_errmsgs).
+let GS_E_CAPACITY: i64 = 0;
+let GS_E_SLICE: i64 = 1;
+let GS_E_ASSERT: i64 = 3;
+let GS_E_POP: i64 = 7;
+let GS_E_POPN: i64 = 15;

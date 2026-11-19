@@ -1,0 +1,443 @@
+// The host (demand/be_lower.honk): runs a lowered module's `gs_main` on
+// be/ir's interpreter, the way ir::run does, serving each call of a
+// declared function without a body (a C runtime function) itself, over
+// the interpreter's memory: what the C runtime's function (crates/honk0/
+// src/runtime) does, its text formatting done by this program's own
+// runtime (honk's `format`), which is that same C runtime.
+namespace lower;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.interp;
+import be.ir.interp_ops;
+import binary;
+import math;
+
+let EXIT_RUNTIME_ERROR: i64 = 70;
+let EXIT_CALLED: i64 = -1000;   // (never a status: gs_exit's own status is kept)
+let STATUS_CRASH: i64 = 139;   // what a trap in the program stands for
+
+// The runtime functions the host serves.
+let HOST_FUNCS: const u8[:][32] = [
+    "gs_memcpy", "gs_out_bytes", "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_bool", "gs_fmt_f64",
+    "gs_fmt_f32", "gs_f2iwrap", "gs_f2ichk", "gs_f2uchk", "fmod", "fmodf", "gs_ovf", "gs_ovf_neg",
+    "gs_divfail", "gs_divovf", "gs_idxfail", "gs_checkfail", "gs_checkfail_msg", "gs_abort",
+    "gs_abort_msg", "gs_contract_fail", "gs_asfail_i", "gs_asfail_u", "gs_exit", "gs_os_arg_count",
+    "gs_os_arg", "gs_hardware_threads", "gs_err_bytes", "gs_os_exit", "gs_memmove", "gs_memset",
+];
+
+// Whether the host serves the runtime function named name.
+fn host_has(name: const u8[:]) -> bool {
+    for h in HOST_FUNCS {
+        if h == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// runtime.h's error messages, by GS_E_* number (impl_core.rs gs_errmsgs).
+let ERR_MSGS: const u8[:][22] = [
+    "limited array capacity exceeded", "slice bounds out of range",
+    "relative reference offset overflow", "assert failed", "invalid capacity",
+    "resize growth requires a fill value", "resize to a negative length", "pop on empty array",
+    "thread_wait on an unknown thread id", "thread_wait on the current thread", "corrupt ADT tag",
+    "serialization needs a little-endian host (not supported yet)", "invalid slice length",
+    "slice not from this pool", "non-null relative reference encodes as null",
+    "pop_n count negative or beyond the array's length", "queue limit of zero or less",
+    "invalid array length", "slice not within this array", "slice pool span tree is corrupt",
+    "resize with a fill value below the length", "move_from lengths differ",
+];
+
+// What a host call came to: go on, or the program ended with a status.
+struct Served { ended: bool, status: i64 }
+
+fn go_on() -> Served {
+    return Served { ended: false, status: 0 };
+}
+
+fn off_of(addr: u64) -> i64 {
+    return (addr - (ir::MEM_BASE as! u64)) as! i64;
+}
+
+fn in_mem(m: ir::Machine&, addr: u64, n: i64) -> bool {
+    return n >= 0 && ir::in_mem(m, addr, n);
+}
+
+// The NUL-terminated text at addr.
+fn c_text(m: ir::Machine&, addr: u64, out: u8[>..]&) {
+    if !in_mem(m, addr, 1) {
+        out.append("?");
+        return;
+    }
+    var i = off_of(addr);
+    while i < m.mem.len && m.mem[i] != 0 {
+        out.push(m.mem[i]);
+        i++;
+    }
+}
+
+fn put_bytes(m: ir::Machine&, addr: u64, text: const u8[:]) -> bool {
+    if !in_mem(m, addr, text.len) {
+        return false;
+    }
+    let o = off_of(addr);
+    for i in 0..text.len {
+        m.mem[o + i] = text[i];
+    }
+    return true;
+}
+
+// A check's failure (gs_fail): `honk runtime error: <msg> (<file>:<line>)`.
+fn fail_msg(m: ir::Machine&, err: u8[>..]&, msg: const u8[:], file: u64, line: u64) -> Served {
+    err.append("honk runtime error: ");
+    err.append(msg);
+    if file != 0 {
+        err.append(" (");
+        c_text(m, file, err);
+        format(err, f":{(line as! u32) as! i32})\n");
+    } else {
+        err.push('\n');
+    }
+    return Served { ended: true, status: EXIT_RUNTIME_ERROR };
+}
+
+fn sx64(v: u64) -> i64 {
+    return v as! i64;
+}
+
+fn f64_at(bits: u64) -> f64 {
+    return ::binary::f64_of_bits(bits);
+}
+
+fn f32_at(bits: u64) -> f32 {
+    return ::binary::f32_of_bits(bits as! u32);
+}
+
+// The text of a float as gs_fmt_f64 / gs_fmt_f32 write it.
+fn float_text(bits: u64, is32: bool, out: u8[>..]&) {
+    if is32 {
+        let x = f32_at(bits);
+        format(out, f"{x}");
+    } else {
+        let x = f64_at(bits);
+        format(out, f"{x}");
+    }
+}
+
+// gs_f2iwrap: truncation toward zero, wrapped modulo 2^64; NaN and the
+// infinities give 0.
+fn f2iwrap(d: f64) -> i64 {
+    if d >= -9223372036854775808.0 && d < 9223372036854775808.0 {
+        return d as! i64;
+    }
+    if d - d != 0.0 {
+        return 0;
+    }
+    var t = trunc(d) % 18446744073709551616.0;
+    if t < 0.0 {
+        t += 18446744073709551616.0;
+    }
+    return (t as! u64) as! i64;
+}
+
+// Serves the call of runtime function name on args, its results to res.
+fn serve(m: ir::Machine&, name: const u8[:], a: const u64[:], res: u64[>..]&, out: u8[>..]&, err: u8[>..]&) -> Served {
+    if name == "gs_memcpy" || name == "gs_memmove" {
+        let n = sx64(a[2]);
+        if n > 0 {
+            if !in_mem(m, a[0], n) || !in_mem(m, a[1], n) {
+                return fail_msg(m, err, "be/ir host: memcpy out of memory", 0, 0);
+            }
+            let d = off_of(a[0]);
+            let s = off_of(a[1]);
+            if d < s {
+                for i in 0..n {
+                    m.mem[d + i] = m.mem[s + i];
+                }
+            } else {
+                var i = n - 1;
+                while i >= 0 {
+                    m.mem[d + i] = m.mem[s + i];
+                    i--;
+                }
+            }
+        }
+        res.push(a[0]);
+        return go_on();
+    }
+    if name == "gs_memset" {
+        let n = sx64(a[2]);
+        if n > 0 {
+            if !in_mem(m, a[0], n) {
+                return fail_msg(m, err, "be/ir host: memset out of memory", 0, 0);
+            }
+            let d = off_of(a[0]);
+            for i in 0..n {
+                m.mem[d + i] = (a[1] & 255) as! u8;
+            }
+        }
+        res.push(a[0]);
+        return go_on();
+    }
+    if name == "gs_out_bytes" || name == "gs_err_bytes" {
+        let n = sx64(a[1]);
+        if n > 0 {
+            if !in_mem(m, a[0], n) {
+                return fail_msg(m, err, "be/ir host: output out of memory", 0, 0);
+            }
+            let o = off_of(a[0]);
+            if name == "gs_out_bytes" {
+                out.append(m.mem[o..o + n]);
+            } else {
+                err.append(m.mem[o..o + n]);
+            }
+        }
+        return go_on();
+    }
+    if name == "gs_fmt_i64" || name == "gs_fmt_u64" || name == "gs_fmt_bool" || name == "gs_fmt_f64" || name == "gs_fmt_f32" {
+        var t: u8[>..] = [];
+        if name == "gs_fmt_i64" {
+            format(t, f"{sx64(a[1])}");
+        } else if name == "gs_fmt_u64" {
+            format(t, f"{a[1]}");
+        } else if name == "gs_fmt_bool" {
+            t.append(if a[1] != 0 {
+                "true"
+            } else {
+                "false"
+            });
+        } else {
+            float_text(a[1], name == "gs_fmt_f32", t);
+        }
+        if !put_bytes(m, a[0], t) {
+            return fail_msg(m, err, "be/ir host: text out of memory", 0, 0);
+        }
+        res.push(t.len as! u64);
+        return go_on();
+    }
+    if name == "gs_f2iwrap" {
+        res.push(f2iwrap(f64_at(a[0])) as! u64);
+        return go_on();
+    }
+    if name == "gs_f2ichk" || name == "gs_f2uchk" {
+        let d = f64_at(a[0]);
+        let is32 = a[1] != 0;
+        var lo = 0;
+        var hi = 0;
+        var tname: u8[>..] = [];
+        var file: u64 = 0;
+        var line: u64 = 0;
+        var ok = true;
+        var v: i64 = 0;
+        if name == "gs_f2ichk" {
+            lo = sx64(a[2]);
+            hi = sx64(a[3]);
+            c_text(m, a[4], tname);
+            file = a[5];
+            line = a[6];
+            ok = d >= -9223372036854775808.0 && d < 9223372036854775808.0;
+            if ok {
+                v = d as! i64;
+                ok = v >= lo && v <= hi;
+            }
+            if ok && (v as f64) != d {
+                return as_fail_f(m, err, "changes the value", a[0], is32, tname, file, line);
+            }
+            if !ok {
+                return as_fail_f(m, err, "out of range", a[0], is32, tname, file, line);
+            }
+            res.push(v as! u64);
+            return go_on();
+        }
+        tname.append("u64");
+        file = a[2];
+        line = a[3];
+        if !(d >= 0.0 && d < 18446744073709551616.0) {
+            return as_fail_f(m, err, "out of range", a[0], is32, tname, file, line);
+        }
+        let u = d as! u64;
+        if (u as! f64) != d {
+            return as_fail_f(m, err, "changes the value", a[0], is32, tname, file, line);
+        }
+        res.push(u);
+        return go_on();
+    }
+    if name == "fmod" {
+        res.push(::binary::bits_of_f64(f64_at(a[0]) % f64_at(a[1])));
+        return go_on();
+    }
+    if name == "fmodf" {
+        res.push(::binary::bits_of_f32(f32_at(a[0]) % f32_at(a[1])));
+        return go_on();
+    }
+    if name == "gs_ovf" {
+        var t: u8[>..] = [];
+        format(t, f"integer overflow: {sx64(a[0])} ");
+        c_text(m, a[1], t);
+        format(t, f" {sx64(a[2])} at ");
+        c_text(m, a[3], t);
+        return fail_msg(m, err, t, a[4], a[5]);
+    }
+    if name == "gs_ovf_neg" {
+        var t: u8[>..] = [];
+        format(t, f"integer overflow: -({sx64(a[0])}) at ");
+        c_text(m, a[1], t);
+        return fail_msg(m, err, t, a[2], a[3]);
+    }
+    if name == "gs_divfail" {
+        return fail_msg(m, err, "division by zero", a[0], a[1]);
+    }
+    if name == "gs_divovf" {
+        return fail_msg(m, err, "integer overflow in division", a[0], a[1]);
+    }
+    if name == "gs_idxfail" {
+        var t: u8[>..] = [];
+        format(t, f"index {sx64(a[0])} out of bounds (length {sx64(a[1])})");
+        return fail_msg(m, err, t, a[2], a[3]);
+    }
+    if name == "gs_checkfail" {
+        return fail_msg(m, err, err_msg(a[4]), a[5], a[6]);
+    }
+    if name == "gs_abort" {
+        return fail_msg(m, err, err_msg(a[0]), a[1], a[2]);
+    }
+    if name == "gs_checkfail_msg" || name == "gs_abort_msg" || name == "gs_contract_fail" {
+        let at = if name == "gs_checkfail_msg" {
+            4
+        } else {
+            0
+        };
+        let n = sx64(a[at + 1]);
+        var t: u8[>..] = [];
+        if n > 0 && in_mem(m, a[at], n) {
+            let o = off_of(a[at]);
+            t.append(m.mem[o..o + n]);
+        }
+        return fail_msg(m, err, t, a[at + 2], a[at + 3]);
+    }
+    if name == "gs_asfail_i" || name == "gs_asfail_u" {
+        var t: u8[>..] = [];
+        t.append("as conversion ");
+        c_text(m, a[0], t);
+        if name == "gs_asfail_i" {
+            format(t, f": {sx64(a[1])} as ");
+        } else {
+            format(t, f": {a[1]} as ");
+        }
+        c_text(m, a[2], t);
+        return fail_msg(m, err, t, a[3], a[4]);
+    }
+    if name == "gs_exit" || name == "gs_os_exit" {
+        return Served { ended: true, status: sx64(a[0]) & 255 };
+    }
+    if name == "gs_os_arg_count" {
+        res.push(1);
+        return go_on();
+    }
+    if name == "gs_os_arg" {
+        if a[0] == 0 {
+            return append_to(m, err, a[1], a[2], "main");
+        }
+        return go_on();
+    }
+    if name == "gs_hardware_threads" {
+        res.push(1);
+        return go_on();
+    }
+    return fail_msg(m, err, "be/ir host: an unknown runtime function", 0, 0);
+}
+
+fn err_msg(e: u64) -> const u8[:] {
+    let i = e as! i64;
+    if i >= 0 && i < ERR_MSGS.len {
+        return ERR_MSGS[i];
+    }
+    return "unknown error";
+}
+
+fn as_fail_f(m: ir::Machine&, err: u8[>..]&, why: const u8[:], bits: u64, is32: bool, tname: const u8[:], file: u64, line: u64) -> Served {
+    var t: u8[>..] = [];
+    format(t, f"as conversion {why}: ");
+    if is32 {
+        float_text(::binary::bits_of_f32(f64_at(bits) as f32), true, t);
+    } else {
+        float_text(bits, false, t);
+    }
+    format(t, f" as {tname}");
+    return fail_msg(m, err, t, file, line);
+}
+
+// gs_bld_append: text appended to the resizable u8 array whose header is
+// at hdr, on the stack at stk.
+fn append_to(m: ir::Machine&, err: u8[>..]&, hdr: u64, stk: u64, text: const u8[:]) -> Served {
+    if !in_mem(m, hdr, 16) || !in_mem(m, stk, 8) {
+        return fail_msg(m, err, "be/ir host: a header out of memory", 0, 0);
+    }
+    let top = ir::load_bytes(m, stk, 8);
+    if !put_bytes(m, top, text) {
+        return fail_msg(m, err, "be/ir host: a data stack is full", 0, 0);
+    }
+    ir::store_bytes(m, stk, 8, top + (text.len as! u64));
+    let len = ir::load_bytes(m, hdr + 8, 8);
+    ir::store_bytes(m, hdr + 8, 8, len + (text.len as! u64));
+    return go_on();
+}
+
+fn run_program(out: u8[>..]&, err: u8[>..]&, fuel: i64) -> Outcome / { ir::Ir } {
+    let f = ir::func_named("gs_main");
+    if f < 0 {
+        return Outcome { status: STATUS_CRASH, code: ir::RUN_BAD_CALL };
+    }
+    var m = ir::Machine {};
+    ir::setup(m);
+    let entered = ir::enter(m, f);
+    if entered != 0 {
+        return Outcome { status: STATUS_CRASH, code: entered };
+    }
+    var res: u64[>..] = [];
+    var steps = 0;
+    loop {
+        if steps >= fuel {
+            return Outcome { status: STATUS_CRASH, code: ir::RUN_FUEL };
+        }
+        steps++;
+        let code = ir::step(excl m);
+        if code == ir::RUN_RETURNED {
+            let st = if m.tmp.len > 0 {
+                (m.tmp[0] as! i64) & 255
+            } else {
+                0
+            };
+            return Outcome { status: st, code: code };
+        }
+        if code == ir::RUN_EXTERN {
+            let fi = m.frames.len - 1;
+            let fr = m.frames[fi];
+            let n = ir::Ir::insts()[fr.inst];
+            let name = ir::name_of(ir::Ir::funcs()[n.ref].name);
+            res.clear();
+            var args: u64[>..] = [];
+            args.append(m.tmp);
+            let s = serve(m, name, args, res, out, err);
+            if s.ended {
+                return Outcome { status: s.status, code: ir::RUN_RETURNED };
+            }
+            for k in 0..n.results.n {
+                let rv = ir::at(n.results, k);
+                let v = if k < res.len {
+                    res[k]
+                } else {
+                    0
+                };
+                ir::set(m, fr, rv, ir::mask(ir::ty_of(rv), v));
+            }
+            m.frames[fi].inst = n.next;
+            continue;
+        }
+        if code > 0 {
+            return Outcome { status: STATUS_CRASH, code: code };
+        }
+    }
+    return Outcome { status: 0, code: 0 };
+}

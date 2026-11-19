@@ -1,0 +1,486 @@
+// Calls (cg's cg_calls.honk, cg_emit_globals_main.honk's extern calls,
+// cg_builtins_core.honk): calls of the program's specs in the module's
+// convention (demand/be_lower.honk), of `extern fn`s in the C ABI's (a
+// slice or fat reference as its two words), and the builtins.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .stmt;
+import .rz;
+import .host;
+
+fn call_info(n: i64) -> core::CallInfo {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        unsupported("a call without its call info");
+    }
+    return core::Core::callinfos()[ci];
+}
+
+// The call's arguments for a spec of nparams parameters (cg's
+// call_arg_nodes), as a run of Lw::scratch().
+fn arg_nodes(n: i64, nparams: i64) -> core::List {
+    let an = core::arg_nodes(n);
+    if core::len(an) <= nparams {
+        return an;
+    }
+    return core::List { first: an.first, n: nparams };
+}
+
+// --- calls of specs ----------------------------------------------------------------
+
+// Emits call n of spec sp with its results going to the destinations
+// rdst[first..first + nret] (D_NONE where the result is a scalar or
+// discarded); the call instruction, its scalar results in order.
+fn spec_call(n: i64, sp: i64, first: i64) -> i64 {
+    let f = lower::Lw::spec_func()[sp];
+    if f < 0 {
+        unsupported("a call of a spec that was not lowered");
+        return -1;
+    }
+    let s = core::spec_at(sp);
+    if core::len(s.cycle_members) > 0 || s.in_cycle {
+        // (Recursive calls are fine; nothing extra is passed.)
+    }
+    let an = arg_nodes(n, core::len(s.params));
+    if core::len(an) != core::len(s.params) {
+        unsupported("a call with defaulted arguments");
+        return -1;
+    }
+    let mark = lower::Lw::scratch().len;
+    // Fixed aggregate results and resizable ones: their addresses first.
+    let rets = s.rets;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            continue;
+        }
+        let d = lower::Lw::rdst()[first + k];
+        if is_resz(rt) {
+            if d.kind != D_STACK {
+                unsupported("a resizable result without its destination");
+                return -1;
+            }
+            let h = load_slot(d.slot, be::Ty.I64);
+            lower::Lw::scratch().push(h);
+            let st = load_slot(d.stk, be::Ty.I64);
+            lower::Lw::scratch().push(st);
+        } else if is_fixed(rt) {
+            var a = -1;
+            if d.kind == D_MEM {
+                a = load_slot(d.slot, be::Ty.I64);
+            } else {
+                a = slot_addr(slot(size_of(rt)));
+            }
+            lower::Lw::scratch().push(a);
+        } else {
+            unsupported(f"a result of type {type_desc(rt)}");
+            return -1;
+        }
+    }
+    for i in 0..core::len(an) {
+        push_arg(core::at(an, i), core::at(s.arg_types, i));
+    }
+    let csp = callee_sp();
+    var args: i64[>..] = [csp];
+    args.append(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    here();
+    return ir::call(f, args);
+}
+
+// Pushes the IR arguments of node a for a parameter of type pt onto
+// Lw::scratch().
+fn push_arg(a: i64, pt: i64) {
+    let ty, sc = scalar(pt);
+    if sc && !is_plain_ref(pt) {
+        let v = val_as(a, pt);
+        lower::Lw::scratch().push(v);
+        return;
+    }
+    if is_plain_ref(pt) {
+        let v = ref_arg(a);
+        lower::Lw::scratch().push(v);
+        return;
+    }
+    if is_fat_ref(pt) {
+        let h, st = rz_ref_arg(a);
+        lower::Lw::scratch().push(h);
+        lower::Lw::scratch().push(st);
+        return;
+    }
+    if is_fixed(pt) {
+        // A copy the callee owns.
+        let s = slot(size_of(pt));
+        let addr = slot_addr(s);
+        store_typed(a, pt, addr);
+        let a2 = slot_addr(s);
+        lower::Lw::scratch().push(a2);
+        return;
+    }
+    unsupported(f"a parameter of type {type_desc(pt)}");
+}
+
+// The address a reference argument passes.
+fn ref_arg(a: i64) -> i64 {
+    let et = core::Core::nodes()[a].expr_type;
+    if et >= 0 && is_plain_ref(et) {
+        return val(a);
+    }
+    let p, t = place_deref(a);
+    return p;
+}
+
+// A fat reference argument's header and stack addresses.
+fn rz_ref_arg(a: i64) -> i64, i64 {
+    match core::Core::nodes()[a].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                return rz_place(u.expr);
+            }
+        },
+        _ => {},
+    }
+    return rz_place(a);
+}
+
+// An extern call (cg's emit_extern_call): its result, or the call.
+fn extern_call(n: i64, sp: i64) -> i64 {
+    let s = core::spec_at(sp);
+    let fd = core::Core::functions()[s.sf];
+    if fd.dylib != 0 || fd.takes_loc || fd.reads_all_tops {
+        unsupported("an extern of a library, or one that takes the caller's place");
+        return -1;
+    }
+    let name = core::text(fd.cname);
+    if !host_has(name) {
+        unsupported(f"the extern {name}");
+        return -1;
+    }
+    let an = arg_nodes(n, core::len(s.arg_types));
+    let mark = lower::Lw::scratch().len;
+    for i in 0..core::len(an) {
+        let pt = core::at(s.arg_types, i);
+        let a = core::at(an, i);
+        let ty, sc = scalar(pt);
+        if sc {
+            let v = if is_plain_ref(pt) {
+                ref_arg(a)
+            } else {
+                val_as(a, pt)
+            };
+            lower::Lw::scratch().push(v);
+        } else if is_fat_ref(pt) {
+            let h, st = rz_ref_arg(a);
+            lower::Lw::scratch().push(h);
+            lower::Lw::scratch().push(st);
+        } else if slice_sub(pt) >= 0 {
+            let p, t = place_val(a);
+            let e, l = elems_len(p, t);
+            lower::Lw::scratch().push(e);
+            lower::Lw::scratch().push(l);
+        } else {
+            unsupported(f"an extern parameter of type {type_desc(pt)}");
+            return -1;
+        }
+    }
+    var ps: be::Ty[>..] = [];
+    for v in lower::Lw::scratch()[mark..] {
+        ps.push(tyof(v));
+    }
+    var rs: be::Ty[>..] = [];
+    if core::len(s.rets) > 1 {
+        unsupported("an extern of several results");
+        return -1;
+    }
+    if core::len(s.rets) == 1 {
+        rs.push(scalar_or_abort(core::at(s.rets, 0)));
+    }
+    let f = rt_func(name, ps, rs);
+    var args: i64[>..] = [];
+    args.append(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    return call1(f, args);
+}
+
+// The kind of call n: 0 a builtin, 1 an extern, 2 a spec; aborts on the
+// others.
+fn call_kind(n: i64) -> i64 {
+    let info = call_info(n);
+    if info.builtin >= 0 {
+        return 0;
+    }
+    if info.fv_body >= 0 {
+        unsupported("a call of a function value");
+    }
+    if core::len(info.dispatch) > 0 {
+        unsupported("a dispatching call");
+    }
+    if info.spec_ < 0 {
+        unsupported("a call without its spec");
+    }
+    if info.spec_ >= core::Core::fnspecs().len {
+        unsupported(f"a call of spec {info.spec_} of {core::Core::fnspecs().len}");
+    }
+    if core::Core::functions()[core::spec_at(info.spec_).sf].is_extern {
+        return 1;
+    }
+    return 2;
+}
+
+// Destinations for a spec's results: none, but for aggregates, temps.
+fn rdst_none(nret: i64) -> i64 {
+    let first = lower::Lw::rdst().len;
+    for k in 0..nret {
+        lower::Lw::rdst().push(dst_none());
+    }
+    return first;
+}
+
+// The value of call n (its first result, a scalar).
+fn call_val(n: i64) -> i64 {
+    let kind = call_kind(n);
+    if kind == 0 {
+        return builtin_call(n, true);
+    }
+    let info = call_info(n);
+    if kind == 1 {
+        return extern_call(n, info.spec_);
+    }
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    let c = spec_call(n, info.spec_, first);
+    let ty, sc = scalar(core::at(rets, 0));
+    if !sc {
+        unsupported("a call's value of an aggregate type");
+        return -1;
+    }
+    return coerce(ir::res(c, 0), core::at(rets, 0), core::Core::nodes()[n].expr_type);
+}
+
+fn call_stmt(n: i64) {
+    let kind = call_kind(n);
+    if kind == 0 {
+        builtin_call(n, false);
+        return;
+    }
+    let info = call_info(n);
+    if kind == 1 {
+        extern_call(n, info.spec_);
+        return;
+    }
+    let rets = core::spec_at(info.spec_).rets;
+    for k in 0..core::len(rets) {
+        if is_resz(core::at(rets, k)) {
+            let a, t = place_of(n);
+            return;
+        }
+    }
+    let first = rdst_none(core::len(rets));
+    spec_call(n, info.spec_, first);
+}
+
+// Call n's (fixed aggregate) value written to addr.
+fn call_into(n: i64, addr: i64) {
+    let kind = call_kind(n);
+    if kind != 2 {
+        let et = core::Core::nodes()[n].expr_type;
+        if slice_sub(et) >= 0 && kind == 0 {
+            builtin_into(n, addr);
+            return;
+        }
+        unsupported("an aggregate value of a builtin or extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    lower::Lw::rdst()[first] = mem_dst(addr, core::at(rets, 0));
+    spec_call(n, info.spec_, first);
+}
+
+// Call n's resizable value appended to d.
+fn call_construct(n: i64, d: Dst) {
+    let kind = call_kind(n);
+    if kind != 2 {
+        unsupported("a resizable value of a builtin or extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    lower::Lw::rdst()[first] = d;
+    spec_call(n, info.spec_, first);
+}
+
+// Call n's results bound to the variables defs (each with its slot).
+fn call_multi(n: i64, defs: core::List) {
+    let kind = call_kind(n);
+    if kind != 2 {
+        unsupported("several results of a builtin or extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if !sc {
+            lower::Lw::rdst()[first + k] = mem_dst(var_addr(core::at(defs, k)), rt);
+        }
+    }
+    let c = spec_call(n, info.spec_, first);
+    var j = 0;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            let vd = core::at(defs, k);
+            let v = ir::res(c, j);
+            store_v(coerce(v, rt, core::Core::vardefs()[vd].ty), var_addr(vd), 0);
+            j++;
+        }
+    }
+}
+
+// --- builtins ----------------------------------------------------------------------
+
+// A builtin call: its value when `want` (else -1).
+fn builtin_call(n: i64, want: bool) -> i64 {
+    let info = call_info(n);
+    let def = core::builtin_def(info.builtin);
+    let an = core::arg_nodes(n);
+    let ln = core::Core::nodes()[n].line;
+    match def.kind {
+        Print => {
+            print_call(n, an);
+            return -1;
+        },
+        Push => {
+            return rz_push(core::at(an, 0), core::at(an, 1));
+        },
+        Len => {
+            return member_val(n, core::at(an, 0), info.builtin);
+        },
+        Assume => {
+            return -1;
+        },
+        Assert => {
+            let c = truth(core::at(an, 0));
+            let bad = icmp(ir::Cond.Eq, c, kc(tyof(c), 0));
+            fail_if(bad, "gs_abort", [kc(be::Ty.I32, GS_E_ASSERT)], ln);
+            return -1;
+        },
+        Abort => {
+            let p, t = place_val(core::at(an, 0));
+            let e, l = elems_len(p, t);
+            fail_at("gs_abort_msg", [e, l], ln);
+            return -1;
+        },
+        ContractFail => {
+            let p, t = place_val(core::at(an, 0));
+            let e, l = elems_len(p, t);
+            fail_at("gs_contract_fail", [e, l], ln);
+            return -1;
+        },
+        Exit => {
+            let x = val_as(core::at(an, 0), t_i64());
+            rt_fail("gs_exit", [x]);
+            return -1;
+        },
+        _ => {
+            return unsupported(f"the builtin {def.name}");
+        },
+    }
+    return -1;
+}
+
+fn builtin_into(n: i64, addr: i64) {
+    unsupported("a builtin's slice value");
+}
+
+// print(pieces...) (cg's emit_builtin Print): the text built on a fresh
+// data stack of the scope, then gs_out_bytes.
+fn print_call(n: i64, an: core::List) {
+    let info = call_info(n);
+    if core::len(info.fmt_specs) > 0 {
+        unsupported("print with a type's own format");
+        return;
+    }
+    let sc = open_scope();
+    let stk = take_stack();
+    let base = slot(8);
+    store_slot(base, top_of(load_slot(stk, be::Ty.I64)));
+    let cur = slot(8);
+    store_slot(cur, load_slot(base, be::Ty.I64));
+    for i in 0..core::len(an) {
+        format_piece(core::at(an, i), cur);
+    }
+    let c = load_slot(cur, be::Ty.I64);
+    store_v(kc(be::Ty.I8, 10), c, 0);
+    let b = load_slot(base, be::Ty.I64);
+    let len = bin(ir::Op.Isub, bin(ir::Op.Iadd, c, k64(1)), b);
+    rt_call("gs_out_bytes", [b, len], 0);
+    close_scope(sc);
+}
+
+// Writes the text of node a at the address in slot cur, which moves past it.
+fn format_piece(a: i64, cur: i64) {
+    let t = operand_t(core::Core::nodes()[a].expr_type);
+    let s, isint = int_of(t);
+    if isint {
+        let v = val_as(a, t);
+        let at = load_slot(cur, be::Ty.I64);
+        let wide = resize_int(v, be::Ty.I64, !core::intstorage_is_unsigned(s));
+        let len = rt_call(if s == core::IntStorage.U64 {
+            "gs_fmt_u64"
+        } else {
+            "gs_fmt_i64"
+        }, [at, wide], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    if is_bool(t) {
+        let v = val(a);
+        let at = load_slot(cur, be::Ty.I64);
+        let len = rt_call("gs_fmt_bool", [at, resize_int(v, be::Ty.I64, false)], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    let isf, is32 = float_of(t);
+    if isf {
+        let v = val(a);
+        let at = load_slot(cur, be::Ty.I64);
+        let len = rt_call(if is32 {
+            "gs_fmt_f32"
+        } else {
+            "gs_fmt_f64"
+        }, [at, v], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    let sub = elem_type(t);
+    if sub >= 0 && core::is_u8(core::Core::types()[strip(sub)]) {
+        let p, pt = place_val(a);
+        let e, l = elems_len(p, pt);
+        let at = load_slot(cur, be::Ty.I64);
+        copy_bytes_dyn(at, e, l);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), l));
+        return;
+    }
+    unsupported(f"text of a {type_desc(t)}");
+}

@@ -1,0 +1,322 @@
+// Data stacks and resizable values (language §13.1, §13.2; cg's
+// cg_stacks.honk, cg_construct_*.honk, cg_builtins_arr_pool.honk).
+//
+// The module's data stacks: the data object gs_stacks holds each stack's
+// top (an I64 address, `gs_stack.top`), gs_dstack their memory, STACK_BYTES
+// a stack. A stack's address (C's `gs_stack *`) is that of its top in
+// gs_stacks. The resizable globals own stacks 0..n; a spec's own stacks
+// are its `sp` parameter plus the relative indices it takes, in scopes
+// (Lw::sc().stknext), as cg takes them. A resizable value's header
+// (`gs_rhdr { base, len }`) lives in the frame; its elements from base at
+// the top of its stack.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+
+let NSTACKS: i64 = 64;
+let STACK_BYTES: i64 = 262144;
+
+fn stacks_data() -> i64 {
+    if lower::Lw::sc().gs_stacks < 0 {
+        lower::Lw::sc().gs_stacks = ir::declare_data("gs_stacks", NSTACKS * 8, 8, []);
+        lower::Lw::sc().gs_dstack = ir::declare_data("gs_dstack", NSTACKS * STACK_BYTES, 16, []);
+    }
+    return lower::Lw::sc().gs_stacks;
+}
+
+// The address of stack number i (an I64 value).
+fn stack_at(i: i64) -> i64 {
+    here();
+    let base = ir::data_addr(stacks_data(), 0);
+    return bin(ir::Op.Iadd, base, bin(ir::Op.Imul, i, k64(8)));
+}
+
+// The spec's stack sp + rel.
+fn own_stack(rel: i64) -> i64 {
+    let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
+    return stack_at(bin(ir::Op.Iadd, sp, k64(rel)));
+}
+
+// The data stack index the callee of a call made now starts at.
+fn callee_sp() -> i64 {
+    let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
+    return bin(ir::Op.Iadd, sp, k64(lower::Lw::sc().stknext));
+}
+
+// A fresh stack of the spec's for a value of this scope: its address, in
+// a slot.
+fn take_stack() -> i64 {
+    let rel = lower::Lw::sc().stknext;
+    lower::Lw::sc().stknext = rel + 1;
+    let s = slot(8);
+    store_slot(s, own_stack(rel));
+    return s;
+}
+
+fn top_of(stk: i64) -> i64 {
+    return load64(stk, 0);
+}
+
+// Records that the top of the stack (address in slot stk) goes back to
+// what it is now when the scope ends.
+fn save_top(stk: i64) {
+    let b = slot(8);
+    store_slot(b, top_of(load_slot(stk, be::Ty.I64)));
+    lower::Lw::saves().push(Save { stk: stk, base: b });
+}
+
+// Puts back the tops saved since mark (without forgetting them).
+fn restore_tops(mark: i64) {
+    if is_dead() {
+        return;
+    }
+    var i = lower::Lw::saves().len - 1;
+    while i >= mark {
+        let sv = lower::Lw::saves()[i];
+        store_v(load_slot(sv.base, be::Ty.I64), load_slot(sv.stk, be::Ty.I64), 0);
+        i--;
+    }
+}
+
+// A scope: the saves and stack count at its start.
+struct Scope { saves: i64, stknext: i64 }
+
+fn open_scope() -> Scope {
+    return Scope { saves: lower::Lw::saves().len, stknext: lower::Lw::sc().stknext };
+}
+
+fn close_scope(s: Scope) {
+    restore_tops(s.saves);
+    lower::Lw::trim_saves(s.saves);
+    lower::Lw::sc().stknext = s.stknext;
+}
+
+// --- resizable places -----------------------------------------------------------
+
+// A resizable value's header address and its stack's address, from node n
+// (a variable, a global, or through a fat reference).
+fn rz_place(n: i64) -> i64, i64 {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Ident i => {
+            let vd = node.vdef;
+            let t = core::Core::vardefs()[vd].ty;
+            if is_resz(t) {
+                if core::Core::vardefs()[vd].is_global {
+                    let h = var_addr(vd);
+                    return h, stack_at(k64(global_stack(vd)));
+                }
+                let s = lower::Lw::vstk()[vd];
+                if s < 0 {
+                    unsupported("a resizable variable without its stack");
+                    return 0, 0;
+                }
+                return var_addr(vd), load_slot(s, be::Ty.I64);
+            }
+            if is_fat_ref(t) {
+                let r = var_addr(vd);
+                return load64(r, 0), load64(r, 8);
+            }
+        },
+        _ => {},
+    }
+    let et = node.expr_type;
+    if et >= 0 && is_fat_ref(et) {
+        let a, t = place_of(n);
+        return load64(a, 0), load64(a, 8);
+    }
+    unsupported(f"a resizable place of node kind {kind_name(n)}");
+    return 0, 0;
+}
+
+fn is_fat_ref(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return !r.has_len && is_resz(r.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The stack index of resizable global vd.
+fn global_stack(vd: i64) -> i64 {
+    let g = lower::Lw::gstk()[vd];
+    if g >= 0 {
+        return g;
+    }
+    let n = lower::Lw::sc().nglobal_stacks;
+    lower::Lw::sc().nglobal_stacks = n + 1;
+    lower::Lw::gstk()[vd] = n;
+    return n;
+}
+
+// A temporary resizable value of node n's type on a fresh stack of the
+// scope: its header's address.
+fn rz_temp_of(n: i64) -> i64 {
+    let t = core::Core::nodes()[n].expr_type;
+    let h = slot(16);
+    let stk = take_stack();
+    save_top(stk);
+    let ha = slot_addr(h);
+    store_v(top_of(load_slot(stk, be::Ty.I64)), ha, 0);
+    store_v(k64(0), ha, 8);
+    construct(n, stack_dst(h, stk, t));
+    return slot_addr(h);
+}
+
+// A destination appending to the header in slot h on the stack whose
+// address is in slot stk.
+fn stack_dst(h: i64, stk: i64, t: i64) -> Dst {
+    let hs = slot(8);
+    store_slot(hs, slot_addr(h));
+    return Dst { kind: D_STACK, slot: hs, ty: t, stk: stk };
+}
+
+// A destination appending to the header at address h (a value) on the
+// stack at address stk (a value).
+fn stack_dst_at(h: i64, stk: i64, t: i64) -> Dst {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let ss = slot(8);
+    store_slot(ss, stk);
+    return Dst { kind: D_STACK, slot: hs, ty: t, stk: ss };
+}
+
+// --- appending ---------------------------------------------------------------------
+
+// Appends count elements of esz bytes from src to the destination.
+fn append_elems(d: Dst, src: i64, count: i64, esz: i64) {
+    let h = load_slot(d.slot, be::Ty.I64);
+    let stk = load_slot(d.stk, be::Ty.I64);
+    let top = top_of(stk);
+    let n = if esz == 1 {
+        count
+    } else {
+        bin(ir::Op.Imul, count, k64(esz))
+    };
+    copy_bytes_dyn(top, src, n);
+    store_v(bin(ir::Op.Iadd, top, n), stk, 0);
+    store_v(bin(ir::Op.Iadd, load64(h, 8), count), h, 8);
+}
+
+// Appends node e's value as one element of type sub; the new element's
+// address.
+fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
+    let stk0 = load_slot(d.stk, be::Ty.I64);
+    let top = top_of(stk0);
+    let esz = size_of(sub);
+    // The element is built where it goes, the top moved past it after.
+    let at = slot(8);
+    store_slot(at, top);
+    store_v(bin(ir::Op.Iadd, top, k64(esz)), stk0, 0);
+    store_typed(e, sub, load_slot(at, be::Ty.I64));
+    let h = load_slot(d.slot, be::Ty.I64);
+    store_v(bin(ir::Op.Iadd, load64(h, 8), k64(1)), h, 8);
+    return load_slot(at, be::Ty.I64);
+}
+
+// Appends the value of node n (an array, slice or resizable value) to the
+// resizable destination d (cg's gen_construct).
+fn construct(n: i64, d: Dst) {
+    let node = core::Core::nodes()[n];
+    let ak, sub, isarr = array_kind(d.ty);
+    if !isarr || !(ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink) {
+        unsupported(f"a resizable value of type {type_desc(d.ty)}");
+        return;
+    }
+    match node.kind {
+        ArrayLit a => {
+            if a.fill_val >= 0 {
+                unsupported("a fill literal into a resizable array");
+                return;
+            }
+            for i in 0..core::len(a.elems) {
+                append_one(d, core::at(a.elems, i), sub);
+            }
+            return;
+        },
+        StrLit sl => {
+            var bytes: u8[>..] = [];
+            for i in 0..core::len(sl.val) {
+                bytes.push(core::at(sl.val, i) as! u8);
+            }
+            append_elems(d, bytes_addr(bytes, false), k64(bytes.len), 1);
+            return;
+        },
+        Call c => {
+            call_construct(n, d);
+            return;
+        },
+        Ident i => {},
+        Dot x => {},
+        Index x => {},
+        SliceExpr x => {},
+        Block x => {
+            expr_to(n, d);
+            return;
+        },
+        IfExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        InlineBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        EarlyBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        LoopExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        MatchExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        _ => {
+            unsupported(f"a resizable value of node kind {kind_name(n)}");
+            return;
+        },
+    }
+    let a, t = place_deref(n);
+    let e, len = elems_len(a, t);
+    append_elems(d, e, len, size_of(sub));
+}
+
+// recv.push(e) (cg's emit_push): the new element's address.
+fn rz_push(recv: i64, e: i64) -> i64 {
+    let h, stk = rz_place(recv);
+    let t = core::Core::nodes()[recv].expr_type;
+    var at = t;
+    if is_fat_ref(at) {
+        at = ref_sub(at);
+    }
+    let ak, sub, isarr = array_kind(at);
+    if !isarr {
+        unsupported(f"push onto a {type_desc(at)}");
+        return 0;
+    }
+    if ak == core::ArrayKind.Limited {
+        unsupported("push onto a limited array");
+        return 0;
+    }
+    return append_one(stack_dst_at(h, stk, at), e, sub);
+}

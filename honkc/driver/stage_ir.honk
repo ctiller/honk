@@ -1,0 +1,183 @@
+// The hidden `--backend ir` of `run` and `test`: the checked program
+// lowered to be/ir (honkc/be/lower) and run on be/ir's interpreter, its
+// runtime calls served by be/lower's host. A debugging and measuring aid
+// for honk's own backend; the C path (stage_build, stage_test) is
+// unchanged by it.
+namespace stage;
+import os;
+import core.core_all;
+import front.load_path;
+import be.ir.ir;
+import be.ir.verify;
+import be.ir.print;
+import be.lower.lower;
+import be.lower.host;
+import be.lower.dump;
+import .stage_state;
+import .stage_util;
+import .stage_diag;
+import .stage_verify;
+import .stage_fm;
+import .stage_baseline;
+import .cli_args;
+
+let MODE_IR: i64 = 12;   // `run --backend ir`: lower and run the program
+let MODE_IR_CASE: i64 = 13;   // a suite case through the IR (suite::T::st().ir_*)
+
+// What one program's lowering and run came to (suite::T::st().ir_kind).
+let IR_RAN: i64 = 0;   // it ran: ir_status, stdout in cbuf, stderr in ir_err
+let IR_UNSUPPORTED: i64 = 1;   // be/lower does not lower some construct (ir_err says which)
+let IR_BROKEN: i64 = 2;   // lowering failed otherwise, or the module did not verify
+
+let IR_FUEL: i64 = 2000000000;
+
+// Lowers the checked program in the current core region and runs it on
+// the interpreter; the outcome goes to suite::T::st()'s ir_* fields and
+// stdout to suite::T::cbuf(). `HONKC_IR_DUMP` set prints the module.
+fn lower_and_run() {
+    suite::T::trim_cbuf(0);
+    suite::T::st().ir_kind = IR_BROKEN;
+    suite::T::st().ir_status = 0;
+    suite::T::st().ir_err = -1;
+    var tree: u8[>..] = [];
+    if suite::env_text("HONKC_IR_TREE", tree) {
+        var text: u8[>..] = [];
+        for sp in 0..core::Core::fnspecs().len {
+            if core::spec_at(sp).live && core::spec_at(sp).body >= 0 {
+                lower::dump_spec(sp, text);
+            }
+        }
+        Stdio::write_err(text);
+    }
+    var nocatch: u8[>..] = [];
+    if suite::env_text("HONKC_IR_NOCATCH", nocatch) {
+        // A debugging aid: a failed check in the lowering reports where.
+        with ir::Own(ir::State {}) {
+            lower::lower_program();
+        }
+    }
+    with ir::Own(ir::State {}) {
+        var failed = false;
+        with Abort {
+            effect abort(msg) {
+                suite::T::st().ir_err = suite::str_of(msg);
+                failed = true;
+                unwind
+            }
+        } {
+            lower::lower_program();
+        }
+        var dump: u8[>..] = [];
+        if suite::env_text("HONKC_IR_DUMP", dump) {
+            var text: u8[>..] = [];
+            ir::print_module(text);
+            Stdio::write_err(text);
+        }
+        if failed {
+            let msg = suite::str_text(suite::T::st().ir_err);
+            if msg.len >= lower::UNSUPPORTED.len && msg[..lower::UNSUPPORTED.len] == lower::UNSUPPORTED {
+                suite::T::st().ir_kind = IR_UNSUPPORTED;
+            }
+            return;
+        }
+        var errs: u8[>..] = [];
+        if ir::verify(errs) > 0 {
+            var m: u8[>..] = [];
+            format(m, f"the lowered module does not verify:\n{errs}");
+            suite::T::st().ir_err = suite::str_of(m);
+            return;
+        }
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        var ran = false;
+        var oc = lower::Outcome { status: 0, code: 0 };
+        with Abort {
+            effect abort(msg) {
+                var m: u8[>..] = [];
+                format(m, f"the host failed: {msg}");
+                suite::T::st().ir_err = suite::str_of(m);
+                unwind
+            }
+        } {
+            oc = lower::run_program(out, err, IR_FUEL);
+            ran = true;
+        }
+        if !ran {
+            return;
+        }
+        if oc.code != ir::RUN_RETURNED && oc.status != lower::EXIT_RUNTIME_ERROR && oc.status != lower::EXIT_CALLED {
+            var m: u8[>..] = [];
+            ir::trap_name(oc.code, m);
+            format(err, "\nbe/ir interpreter: ");
+            err.append(m);
+            err.push('\n');
+        }
+        suite::T::cbuf().append(out);
+        suite::T::st().ir_err = suite::str_of(err);
+        suite::T::st().ir_status = oc.status;
+        suite::T::st().ir_kind = IR_RAN;
+    }
+}
+
+// `run --backend ir`'s pass in the current region: true if the type
+// checker wants another pass; status is the command's.
+fn ir_run_pass(o: cli::Opts, root: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: bool[>..]&, status: i64&) -> bool {
+    let again = front(root, extras, stdlib, known, true, o.admit, false, []);
+    if again {
+        return true;
+    }
+    if core::error_count() > 0 {
+        report_all(o);
+        status = 1;
+        return false;
+    }
+    lower_and_run();
+    let kind = suite::T::st().ir_kind;
+    if kind != IR_RAN {
+        Stdio::write_err(f"error: --backend ir: {suite::str_text(suite::T::st().ir_err)}\n");
+        status = 1;
+        return false;
+    }
+    Stdio::write_out(suite::T::cbuf());
+    Stdio::write_err(suite::str_text(suite::T::st().ir_err));
+    status = suite::T::st().ir_status;
+    return false;
+}
+
+// A suite case's pass (MODE_IR_CASE): the suite's front phase (as
+// suite_pass and suite_tail), then lower_and_run. A front error leaves
+// ir_kind IR_BROKEN with the error in ir_err.
+fn ir_case_pass(root: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: bool[>..]&) -> bool {
+    suite::T::st().ir_kind = IR_BROKEN;
+    suite::T::st().ir_err = suite::str_of("the front end rejected it");
+    let ok = suite::front_parse(root, extras, stdlib);
+    if core::error_count() > 0 {
+        return false;
+    }
+    let again = suite::front_rest(ok, false, false, known);
+    if again {
+        return true;
+    }
+    if core::error_count() == 0 {
+        pr::check_proofs(false);
+    }
+    if core::error_count() == 0 {
+        let src = suite::str_text(suite::T::st().cur_src);
+        let has_bce = suite::contains(src, "// bce:");
+        suite::opt_bce(if has_bce {
+            1
+        } else {
+            2
+        }, has_bce);
+    }
+    global_eval::resolve_embed_paths(root);
+    if core::error_count() > 0 {
+        let d = suite::first_diag();
+        var m: u8[>..] = [];
+        format(m, f"front end error at {d.line}:{d.col}: {core::text(d.message)}");
+        suite::T::st().ir_err = suite::str_of(m);
+        return false;
+    }
+    lower_and_run();
+    return false;
+}

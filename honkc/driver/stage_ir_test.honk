@@ -1,0 +1,249 @@
+// `test --backend ir` (stage_ir.honk): the acceptance programs that expect
+// `ok` with a stdout oracle, each lowered to be/ir and run on its
+// interpreter, its exit status, stdout and stderr verified as the native
+// suite verifies them (stage_exec's verify_job_output). A program some
+// reached function of which be/lower does not lower yet is `unsupported`;
+// one the front end rejects is `front`; one that lowers and then fails is
+// `failed`. Cases run in forked shards, each writing its verdicts as it
+// goes, so a shard that dies loses only the case it was on.
+// HONKC_IR_ONLY=<substring> limits the run to the paths that contain it.
+namespace suite;
+import os;
+import core.core_all;
+import front.load_path;
+import .stage_state;
+import .stage_util;
+import .stage_fm;
+import .stage_baseline;
+import .stage_verify;
+import .stage_exec;
+import .stage_cases;
+import .stage_process;
+import .stage_ir;
+import .stage_pipe;
+
+let V_PASS: u8 = 'P';
+let V_FAIL: u8 = 'F';
+let V_UNSUPPORTED: u8 = 'U';
+let V_FRONT: u8 = 'R';
+let V_SKIP: u8 = 'S';
+
+// Whether the case with frontmatter fm and text src is one this runs.
+fn ir_selected(fm: Fm, src: const u8[:]) -> bool {
+    return fm.present && str_is(fm.expect, "ok") && fm.stdout >= 0 && fm.stdin < 0 && fm.files.n < 0
+        && fm.command.n < 0 && fm.writes.n < 0 && !has_marker(src, "// parse-only:");
+}
+
+// One case: its verdict letter, and a message (failures, unsupported).
+fn ir_case(path: const u8[:], stdlib: const u8[:], msg: u8[>..]&) -> u8 {
+    var src: u8[>..] = [];
+    var re: u8[>..] = [];
+    if !read_source(path, src, re) {
+        msg.append(re);
+        return V_FAIL;
+    }
+    let fm, ferr = fm_extract(src);
+    if ferr >= 0 || !ir_selected(fm, src) {
+        return V_SKIP;
+    }
+    suite::T::st().cur_fm = fm;
+    suite::T::st().cur_src = str_of(src);
+    var ob: u8[>..] = [];
+    var one: u8[:][>..] = [];
+    single(path, ob, one);
+    suite::T::st().mode = stage::MODE_IR_CASE;
+    let st = stage::run_files(quiet(), one[..], stdlib);
+    let kind = suite::T::st().ir_kind;
+    if kind == stage::IR_UNSUPPORTED {
+        msg.append(str_text(suite::T::st().ir_err));
+        return V_UNSUPPORTED;
+    }
+    if kind != stage::IR_RAN {
+        msg.append(str_text(suite::T::st().ir_err));
+        return if load::contains_text(msg, "front end") {
+            V_FRONT
+        } else {
+            V_FAIL
+        };
+    }
+    var out: u8[>..] = [];
+    out.append(suite::T::cbuf());
+    let job = Job { label: str_of(path), path: str_of(path), c_file: 0, fm: fm };
+    let bad = verify_job_output(job, suite::T::st().ir_status, out, str_text(suite::T::st().ir_err));
+    if bad >= 0 {
+        msg.append(str_text(bad));
+        return V_FAIL;
+    }
+    return V_PASS;
+}
+
+// A verdict record: `<letter> <path length> <message length>\n<path><message>`.
+fn ir_record(rec: u8[>..]&, v: u8, path: const u8[:], msg: const u8[:]) {
+    rec.push(v);
+    format(rec, f" {path.len} {msg.len}\n");
+    rec.append(path);
+    rec.append(msg);
+}
+
+fn ir_shard(files: const i64[:], shard: i64, shards: i64, stdlib: const u8[:], out_path: const u8[:]) {
+    var rec: u8[>..] = [];
+    var i = shard;
+    while i < files.len {
+        let path = str_text(files[i]);
+        var msg: u8[>..] = [];
+        let v = ir_case(path, stdlib, msg);
+        if v != V_SKIP {
+            ir_record(rec, v, path, msg);
+            write_all(out_path, rec);
+        }
+        i += shards;
+    }
+    write_all(out_path, rec);
+}
+
+// The number at data[pos..] up to the byte `end`.
+fn ir_num(data: const u8[:], pos: i64&, end: u8) -> i64 {
+    var n = 0;
+    while pos < data.len && data[pos] != end {
+        n = n * 10 + (data[pos] - '0');
+        pos++;
+    }
+    pos++;
+    return n;
+}
+
+// The reason of an unsupported verdict, cut to its first line.
+fn ir_reason(msg: const u8[:]) -> const u8[:] {
+    let e = load::find_byte(msg, '\n', 0);
+    return if e < 0 {
+        msg
+    } else {
+        msg[..e]
+    };
+}
+
+fn test_ir(root: const u8[:], stdlib: const u8[:]) -> i64 {
+    var hs: u8[>..] = [];
+    var std_dir: u8[>..] = [];
+    if stdlib.len > 0 || env_text("HONK_STDLIB", hs) {
+        std_dir.append(stdlib);
+    } else {
+        join_path(root, "stdlib", std_dir);
+    }
+    collect_suite_files(root);
+    var only: u8[>..] = [];
+    let limit = env_text("HONKC_IR_ONLY", only);
+    var files: i64[>..] = [];
+    for f in suite::T::files() {
+        if !limit || load::contains_text(str_text(f), only) {
+            files.push(f);
+        }
+    }
+    var run_dir: u8[>..] = [];
+    var derr: u8[>..] = [];
+    if !scratch_dir("irtest", run_dir, derr) {
+        Stdio::write_err(f"error: {derr}\n");
+        return 1;
+    }
+    let avail = platform::acceptance_worker_capacity();
+    var shards = if avail < 16 {
+        avail
+    } else {
+        16
+    };
+    if shards < 1 {
+        shards = 1;
+    }
+    if files.len < shards {
+        shards = if files.len > 0 {
+            files.len
+        } else {
+            1
+        };
+    }
+    var pids: i64[>..] = [];
+    for shard in 0..shards {
+        var p: u8[>..] = [];
+        format(p, f"{run_dir}/shard-{shard}");
+        let pid = platform::worker_fork();
+        if pid == 0 {
+            ir_shard(files, shard, shards, std_dir, p);
+            platform::worker_exit(0);
+        }
+        pids.push(pid);
+    }
+    for pid in pids {
+        if pid > 0 {
+            platform::worker_wait(pid);
+        }
+    }
+    var counts: i64[5] = [0, 0, 0, 0, 0];
+    var reasons: i64[>..] = [];   // Strs
+    var reason_n: i64[>..] = [];
+    var report: u8[>..] = [];
+    for shard in 0..shards {
+        var p: u8[>..] = [];
+        format(p, f"{run_dir}/shard-{shard}");
+        var data: u8[>..] = [];
+        if !read_all(p, data) {
+            format(report, f"FAIL: shard {shard} left no verdicts\n");
+            counts[1] += 1;
+            continue;
+        }
+        var pos = 0;
+        while pos < data.len {
+            let v = data[pos];
+            pos += 2;
+            let pl = ir_num(data, pos, ' ');
+            let ml = ir_num(data, pos, '\n');
+            let path = data[pos..pos + pl];
+            pos += pl;
+            let msg = data[pos..pos + ml];
+            pos += ml;
+            if v == V_PASS {
+                counts[0] += 1;
+            } else if v == V_FAIL {
+                counts[1] += 1;
+                format(report, f"FAIL: {path}\n  {msg}\n");
+            } else if v == V_UNSUPPORTED {
+                counts[2] += 1;
+                let r = ir_reason(msg);
+                var k = 0;
+                while k < reasons.len && str_text(reasons[k]) != r {
+                    k++;
+                }
+                if k == reasons.len {
+                    reasons.push(str_of(r));
+                    reason_n.push(0);
+                }
+                reason_n[k] += 1;
+            } else {
+                counts[3] += 1;
+            }
+        }
+    }
+    remove_dir_all(run_dir);
+    // The unsupported reasons, most frequent first.
+    for i in 1..reasons.len {
+        var j = i;
+        while j > 0 && reason_n[j] > reason_n[j - 1] {
+            let a = reasons[j];
+            reasons[j] = reasons[j - 1];
+            reasons[j - 1] = a;
+            let b = reason_n[j];
+            reason_n[j] = reason_n[j - 1];
+            reason_n[j - 1] = b;
+            j--;
+        }
+    }
+    for k in 0..reasons.len {
+        format(report, f"unsupported {reason_n[k]}: {str_text(reasons[k])}\n");
+    }
+    Stdio::write_err(report);
+    Stdio::write_out(f"honkc test --backend ir: {counts[0]} passed, {counts[1]} failed, {counts[2]} unsupported, {counts[3]} rejected by the front end\n");
+    return if counts[1] > 0 {
+        1
+    } else {
+        0
+    };
+}
