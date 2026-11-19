@@ -42,11 +42,13 @@ changing one or both.
 * **Memory and extern access as effects.** **Memory** is typed places
   (language §3.8) plus storage identities, so slot reuse, relocation, and
   stored and self-relative references (language §3.9, §9.4) are observable.
-  `honki` performs memory access through an explicit memory-access capability
-  (in addition to `Foreign` for `extern fn` calls, effects §3.5, language
-  §7.10), so a caller, test harness, or proof environment can install handlers
-  to substitute a tape-driven model or a concrete runtime arbitrarily for memory
-  and every system interface.
+  `honki` performs memory access through the `Memory` capability (in addition
+  to `Foreign` for `extern fn` calls, effects §3.5, language §7.10).
+  `honki::run` and compile-time global initializer evaluation in `honki::load`
+  (language §11.1) install `honki`'s own deterministic `Store` handler; a
+  caller of `honki::start`, `honki::run_main`, or `honki::call` may install its
+  own `Memory` handler instead (including a tape-driven model or concrete
+  runtime).
 * `honki` tracks **borrow rights and claims** (language §9.5–§9.8) and
   **tracked values** (proofs §4.1) as it runs. A run that breaks a right,
   uses a moved value, moves one twice, or ends a value's scope without its
