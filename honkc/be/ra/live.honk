@@ -1,0 +1,409 @@
+// Liveness and live intervals (ra.honk). Program points: instruction i has
+// its early point 2i and its late point 2i + 1; block b spans
+// [2 * first, 2 * end). A vreg's interval is a sorted list of disjoint
+// half-open ranges of points, built from block liveness (a backward
+// dataflow over bit sets) as Wimmer and Franz's BuildIntervals does: a
+// use at i extends its range to 2i + 1, a def starts it at its point, a
+// value live out of a block covers to the block's end, and an edge's
+// arguments are live out of its source.
+namespace ra;
+
+import demand.be_ra;
+
+root struct Live {
+    words: i64 = 0,   // per bit set: 32 vregs a word
+    live_in: i64[>..] = [],   // block b's set at words * b
+    live_out: i64[>..] = [],
+    // Ranges of vreg v: from[k], to[k] for k in rbeg[v]..rbeg[v + 1], ascending.
+    rbeg: i64[>..] = [],
+    from: i64[>..] = [],
+    to: i64[>..] = [],
+    // Use points of v, ascending: upos[ubeg[v]..ubeg[v + 1]]. An edge's
+    // argument is used at its source's branch.
+    ubeg: i64[>..] = [],
+    upos: i64[>..] = [],
+    def_insn: i64[>..] = [],   // -1 for a block parameter or an undefined vreg
+    def_block: i64[>..] = [],
+    // Points where register p is wanted by a fixed operand (of vreg cvreg,
+    // -1 for a clobber): cpos[cbeg[p]..cbeg[p + 1]], ascending.
+    cbeg: i64[>..] = [],
+    cpos: i64[>..] = [],
+    cvreg: i64[>..] = [],
+    // Edges out of block b: sedge[sbeg[b]..sbeg[b + 1]]; into it: pedge[pbeg[b]..].
+    sbeg: i64[>..] = [],
+    sedge: i64[>..] = [],
+    pbeg: i64[>..] = [],
+    pedge: i64[>..] = [],
+}
+
+fn bit_get(set: const i64[:], base: i64, v: i64) -> bool {
+    return ((set[base + v / 32] >> (v % 32)) & 1) != 0;
+}
+
+fn bit_set(set: i64[>..]&, base: i64, v: i64) {
+    set[base + v / 32] = set[base + v / 32] | (1 << (v % 32));
+}
+
+fn is_live_in(lv: const Live&, b: i64, v: i64) -> bool {
+    return bit_get(lv.live_in, lv.words * b, v);
+}
+
+fn is_live_out(lv: const Live&, b: i64, v: i64) -> bool {
+    return bit_get(lv.live_out, lv.words * b, v);
+}
+
+// Whether the operand is read at the early point and not a def.
+fn op_point(op: Operand, i: i64) -> i64 {
+    return if op.kind == Kind.Def {
+        2 * i + 1
+    } else {
+        2 * i
+    };
+}
+
+fn liveness(f: const Func&, lv: Live&) {
+    let nb = f.blocks.len;
+    let nv = f.classes.len;
+    let w = (nv + 31) / 32;
+    lv.words = w;
+    edges_csr(f, lv);
+    var gen: i64[>..] = [];
+    var kill: i64[>..] = [];
+    gen.resize(w * nb, 0);
+    kill.resize(w * nb, 0);
+    lv.live_in.resize(w * nb, 0);
+    lv.live_out.resize(w * nb, 0);
+    for b in 0..nb {
+        let blk = f.blocks[b];
+        for j in blk.param_start..blk.param_start + blk.param_count {
+            bit_set(kill, w * b, f.params[j]);
+        }
+        for i in blk.first..blk.end {
+            let ins = f.insns[i];
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                let op = f.ops[j];
+                if op.kind == Kind.Use && !bit_get(kill, w * b, op.vreg) {
+                    bit_set(gen, w * b, op.vreg);
+                }
+            }
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                if f.ops[j].kind != Kind.Use {
+                    bit_set(kill, w * b, f.ops[j].vreg);
+                }
+            }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        var b = nb;
+        while b > 0 {
+            b--;
+            // out = the successors' live-ins and the edges' arguments.
+            for k in lv.sbeg[b]..lv.sbeg[b + 1] {
+                let e = f.edges[lv.sedge[k]];
+                for x in 0..w {
+                    lv.live_out[w * b + x] = lv.live_out[w * b + x] | lv.live_in[w * e.to + x];
+                }
+                for a in e.arg_start..e.arg_start + e.arg_count {
+                    bit_set(lv.live_out, w * b, f.args[a]);
+                }
+            }
+            for x in 0..w {
+                let n = gen[w * b + x] | (lv.live_out[w * b + x] & ~kill[w * b + x]);
+                if n != lv.live_in[w * b + x] {
+                    lv.live_in[w * b + x] = n;
+                    changed = true;
+                }
+            }
+        }
+    }
+    intervals(f, lv);
+    use_points(f, lv);
+}
+
+fn edges_csr(f: const Func&, lv: Live&) {
+    let nb = f.blocks.len;
+    lv.sbeg.resize(nb + 1, 0);
+    lv.pbeg.resize(nb + 1, 0);
+    for e in f.edges {
+        lv.sbeg[e.from + 1]++;
+        lv.pbeg[e.to + 1]++;
+    }
+    for b in 0..nb {
+        lv.sbeg[b + 1] += lv.sbeg[b];
+        lv.pbeg[b + 1] += lv.pbeg[b];
+    }
+    var sfill: i64[>..] = [];
+    var pfill: i64[>..] = [];
+    for b in 0..nb {
+        sfill.push(lv.sbeg[b]);
+        pfill.push(lv.pbeg[b]);
+    }
+    lv.sedge.resize(f.edges.len, 0);
+    lv.pedge.resize(f.edges.len, 0);
+    for e in 0..f.edges.len {
+        let ed = f.edges[e];
+        lv.sedge[sfill[ed.from]] = e;
+        sfill[ed.from]++;
+        lv.pedge[pfill[ed.to]] = e;
+        pfill[ed.to]++;
+    }
+}
+
+// Ranges built back to front as linked lists (head the earliest), then
+// laid out per vreg.
+root struct Ranges {
+    head: i64[>..] = [],
+    from: i64[>..] = [],
+    to: i64[>..] = [],
+    next: i64[>..] = [],
+}
+
+fn add_range(r: Ranges&, v: i64, from: i64, to: i64) {
+    let h = r.head[v];
+    if h >= 0 && r.from[h] <= to {
+        if from < r.from[h] {
+            r.from[h] = from;
+        }
+        if to > r.to[h] {
+            r.to[h] = to;
+        }
+        return;
+    }
+    r.from.push(from);
+    r.to.push(to);
+    r.next.push(h);
+    r.head[v] = r.from.len - 1;
+}
+
+// A def at point p in a block starting at bfrom: the value starts there,
+// or lives at p alone when nothing later in the block reads it.
+fn start_range(r: Ranges&, v: i64, bfrom: i64, p: i64) {
+    let h = r.head[v];
+    if h >= 0 && r.from[h] == bfrom && r.to[h] > p {
+        r.from[h] = p;
+    } else {
+        add_range(r, v, p, p + 1);
+    }
+}
+
+fn intervals(f: const Func&, lv: Live&) {
+    let nv = f.classes.len;
+    var r = Ranges {};
+    r.head.resize(nv, -1);
+    lv.def_insn.resize(nv, -1);
+    lv.def_block.resize(nv, -1);
+    var b = f.blocks.len;
+    while b > 0 {
+        b--;
+        let blk = f.blocks[b];
+        let bfrom = 2 * blk.first;
+        let bto = 2 * blk.end;
+        for x in 0..lv.words {
+            let word = lv.live_out[lv.words * b + x];
+            if word == 0 {
+                continue;
+            }
+            for y in 0..32 {
+                if ((word >> y) & 1) != 0 {
+                    add_range(r, 32 * x + y, bfrom, bto);
+                }
+            }
+        }
+        var i = blk.end;
+        while i > blk.first {
+            i--;
+            let ins = f.insns[i];
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                let op = f.ops[j];
+                if op.kind != Kind.Use {
+                    start_range(r, op.vreg, bfrom, op_point(op, i));
+                    lv.def_insn[op.vreg] = i;
+                    lv.def_block[op.vreg] = b;
+                }
+            }
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                let op = f.ops[j];
+                if op.kind == Kind.Use {
+                    add_range(r, op.vreg, bfrom, 2 * i + 1);
+                }
+            }
+        }
+        for j in blk.param_start..blk.param_start + blk.param_count {
+            lv.def_block[f.params[j]] = b;
+        }
+    }
+    // Lay the lists out, earliest first.
+    lv.rbeg.resize(nv + 1, 0);
+    for v in 0..nv {
+        lv.rbeg[v] = lv.from.len;
+        var k = r.head[v];
+        while k >= 0 {
+            lv.from.push(r.from[k]);
+            lv.to.push(r.to[k]);
+            k = r.next[k];
+        }
+    }
+    lv.rbeg[nv] = lv.from.len;
+}
+
+fn use_points(f: const Func&, lv: Live&) {
+    let nv = f.classes.len;
+    lv.ubeg.resize(nv + 1, 0);
+    for op in f.ops {
+        if op.kind == Kind.Use {
+            lv.ubeg[op.vreg + 1]++;
+        }
+    }
+    for a in f.args {
+        lv.ubeg[a + 1]++;
+    }
+    for v in 0..nv {
+        lv.ubeg[v + 1] += lv.ubeg[v];
+    }
+    var fill: i64[>..] = [];
+    for v in 0..nv {
+        fill.push(lv.ubeg[v]);
+    }
+    lv.upos.resize(lv.ubeg[nv], 0);
+    for b in 0..f.blocks.len {
+        let blk = f.blocks[b];
+        for i in blk.first..blk.end {
+            let ins = f.insns[i];
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                let op = f.ops[j];
+                if op.kind == Kind.Use {
+                    lv.upos[fill[op.vreg]] = 2 * i;
+                    fill[op.vreg]++;
+                }
+            }
+        }
+        for k in lv.sbeg[b]..lv.sbeg[b + 1] {
+            let e = f.edges[lv.sedge[k]];
+            for a in e.arg_start..e.arg_start + e.arg_count {
+                lv.upos[fill[f.args[a]]] = 2 * (blk.end - 1);
+                fill[f.args[a]]++;
+            }
+        }
+    }
+}
+
+// Fixed-register wants per register, for choosing registers that stay free.
+fn conflicts(f: const Func&, npregs: i64, lv: Live&) {
+    lv.cbeg.resize(npregs + 1, 0);
+    for i in 0..f.insns.len {
+        let ins = f.insns[i];
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if f.ops[j].cons == Cons.Fixed {
+                lv.cbeg[f.ops[j].preg + 1]++;
+            }
+        }
+        for j in ins.clob_start..ins.clob_start + ins.clob_count {
+            lv.cbeg[f.clobbers[j] + 1]++;
+        }
+    }
+    for p in 0..npregs {
+        lv.cbeg[p + 1] += lv.cbeg[p];
+    }
+    var fill: i64[>..] = [];
+    for p in 0..npregs {
+        fill.push(lv.cbeg[p]);
+    }
+    lv.cpos.resize(lv.cbeg[npregs], 0);
+    lv.cvreg.resize(lv.cbeg[npregs], 0);
+    for i in 0..f.insns.len {
+        let ins = f.insns[i];
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            let op = f.ops[j];
+            if op.cons == Cons.Fixed {
+                lv.cpos[fill[op.preg]] = op_point(op, i);
+                lv.cvreg[fill[op.preg]] = op.vreg;
+                fill[op.preg]++;
+            }
+        }
+        for j in ins.clob_start..ins.clob_start + ins.clob_count {
+            let p = f.clobbers[j];
+            lv.cpos[fill[p]] = 2 * i + 1;
+            lv.cvreg[fill[p]] = -1;
+            fill[p]++;
+        }
+    }
+}
+
+// Whether v is live at point p: p lies in one of its ranges.
+fn covers(lv: const Live&, v: i64, p: i64) -> bool {
+    var lo = lv.rbeg[v];
+    var hi = lv.rbeg[v + 1];
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if lv.to[mid] <= p {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < lv.rbeg[v + 1] && lv.from[lo] <= p;
+}
+
+// The end of v's range holding p (p itself when none does).
+fn range_end(lv: const Live&, v: i64, p: i64) -> i64 {
+    for k in lv.rbeg[v]..lv.rbeg[v + 1] {
+        if lv.from[k] <= p && p < lv.to[k] {
+            return lv.to[k];
+        }
+    }
+    return p;
+}
+
+// The first use of v at a point >= p and < limit, or -1.
+fn next_use_in(lv: const Live&, v: i64, p: i64, limit: i64) -> i64 {
+    var lo = lv.ubeg[v];
+    var hi = lv.ubeg[v + 1];
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if lv.upos[mid] < p {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < lv.ubeg[v + 1] && lv.upos[lo] < limit {
+        return lv.upos[lo];
+    }
+    return -1;
+}
+
+// The first point >= p where register r is wanted by a fixed operand of
+// a vreg other than v, or a clobber; a large number when none is.
+fn free_until(lv: const Live&, r: i64, v: i64, p: i64) -> i64 {
+    var lo = lv.cbeg[r];
+    var hi = lv.cbeg[r + 1];
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if lv.cpos[mid] < p {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    while lo < lv.cbeg[r + 1] {
+        if lv.cvreg[lo] != v {
+            return lv.cpos[lo];
+        }
+        lo++;
+    }
+    return 1 << 40;
+}
+
+// Where block 0's live-in set names a vreg, the input reads a vreg before
+// any definition reaches it.
+fn entry_ok(f: const Func&, lv: const Live&, err: u8[>..]&) -> bool {
+    for v in 0..f.classes.len {
+        if is_live_in(lv, 0, v) {
+            err.append(f"v{v} is used where its definition may not have run\n");
+            return false;
+        }
+    }
+    return true;
+}

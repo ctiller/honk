@@ -1,0 +1,468 @@
+// Random VCode functions (test.honk), each allocated and passed through
+// both oracles (test_util's alloc_checked: check, and execution). A
+// function has up to eight blocks: block b always reaches b + 1 and may
+// branch to any block but the entry (loops, self-loops, critical edges);
+// block parameters of both classes; instructions with register, any,
+// stack, fixed and reuse operands, early defs, moves, calls (fixed
+// arguments and results, the convention's clobbers) and division-like
+// instructions (two fixed registers in and out). Uses read only values
+// whose definitions dominate them (dominators computed here), so the
+// functions are in SSA form.
+namespace ra;
+
+import demand.be_ra;
+import .test_util;
+import .test_exec;
+
+let DEBUG = false;
+
+struct Rng {
+    s: u64,
+}
+
+fn rnd(g: Rng&, n: i64) -> i64 {
+    g.s = mix(g.s);
+    return ((g.s >> 11) % (n as! u64)) as! i64;
+}
+
+// What a register file's calling convention fixes.
+root struct Conv {
+    int_args: i64[>..] = [],
+    float_args: i64[>..] = [],
+    int_ret: i64 = 0,
+    float_ret: i64 = 0,
+    clobbers: i64[>..] = [],
+}
+
+fn conv_for(t: const Target&, which: i64, cv: Conv&) {
+    if which == 0 {
+        cv.int_args.append([0, 1]);
+        cv.float_args.push(4);
+        cv.int_ret = 0;
+        cv.float_ret = 4;
+        cv.clobbers.append([0, 1, 4, 5]);
+    } else if which == 1 {
+        cv.int_args.append([7, 6, 2, 1]);
+        cv.float_args.append([16, 17]);
+        cv.int_ret = 0;
+        cv.float_ret = 16;
+        cv.clobbers.append([0, 1, 2, 6, 7, 8, 9, 10, 11]);
+        for n in 16..32 {
+            cv.clobbers.push(n);
+        }
+    } else {
+        cv.int_args.append([0, 1, 2, 3]);
+        cv.float_args.append([31, 32]);
+        cv.int_ret = 0;
+        cv.float_ret = 31;
+        for n in 0..19 {
+            cv.clobbers.push(n);
+        }
+        for n in 0..8 {
+            cv.clobbers.push(31 + n);
+        }
+        for n in 16..32 {
+            cv.clobbers.push(31 + n);
+        }
+    }
+}
+
+fn nalloc(t: const Target&, c: Class) -> i64 {
+    var n = 0;
+    for p in t.order {
+        if t.pregs[p].class == c {
+            n++;
+        }
+    }
+    return n;
+}
+
+root struct Gen {
+    avail: i64[>..] = [],   // values usable at the point being generated
+    need: i64[>..] = [0, 0],   // registers an instruction wants at E, by class
+}
+
+fn cls_index(c: Class) -> i64 {
+    return if c == Class.Int {
+        0
+    } else {
+        1
+    };
+}
+
+// A random available value of class c, or -1.
+fn any_of(f: const Func&, g: Rng&, gn: const Gen&, c: Class) -> i64 {
+    var n = 0;
+    for v in gn.avail {
+        if f.classes[v] == c {
+            n++;
+        }
+    }
+    if n == 0 {
+        return -1;
+    }
+    var k = rnd(g, n);
+    for v in gn.avail {
+        if f.classes[v] == c {
+            if k == 0 {
+                return v;
+            }
+            k--;
+        }
+    }
+    return -1;
+}
+
+fn rand_class(g: Rng&) -> Class {
+    return if rnd(g, 3) == 0 {
+        Class.Float
+    } else {
+        Class.Int
+    };
+}
+
+// A new value of class c defined by the instruction being made.
+fn fresh(f: Func&, gn: Gen&, c: Class) -> i64 {
+    let v = new_vreg(f, c);
+    gn.avail.push(v);
+    return v;
+}
+
+// One instruction, in the newest block.
+fn gen_insn(f: Func&, t: const Target&, cv: const Conv&, g: Rng&, gn: Gen&) {
+    let kind = rnd(g, 12);
+    if kind == 0 {
+        // A move.
+        let c = rand_class(g);
+        let u = any_of(f, g, gn, c);
+        if u < 0 {
+            return;
+        }
+        add_insn(f, InsnKind.Move);
+        use_reg(f, u);
+        def_reg(f, fresh(f, gn, c));
+        return;
+    }
+    if kind == 1 {
+        // A call: fixed arguments of both classes, a fixed result, clobbers.
+        var defs: i64[>..] = [];
+        add_insn(f, InsnKind.Normal);
+        for k in 0..rnd(g, cv.int_args.len + 1) {
+            use_fixed(f, any_of(f, g, gn, Class.Int), cv.int_args[k]);
+        }
+        for k in 0..rnd(g, cv.float_args.len + 1) {
+            use_fixed(f, any_of(f, g, gn, Class.Float), cv.float_args[k]);
+        }
+        let c = rand_class(g);
+        def_fixed(f, new_vreg(f, c), if c == Class.Int {
+            cv.int_ret
+        } else {
+            cv.float_ret
+        });
+        gn.avail.push(f.classes.len - 1);
+        for p in cv.clobbers {
+            clobber(f, p);
+        }
+        return;
+    }
+    if kind == 2 {
+        // Division-like: two values in two fixed registers, one in any, two out.
+        let a = any_of(f, g, gn, Class.Int);
+        let b = any_of(f, g, gn, Class.Int);
+        let d = any_of(f, g, gn, Class.Int);
+        add_insn(f, InsnKind.Normal);
+        use_fixed(f, a, cv.int_args[0]);
+        use_fixed(f, b, cv.int_args[1]);
+        use_reg(f, d);
+        def_fixed(f, fresh(f, gn, Class.Int), cv.int_args[0]);
+        def_fixed(f, fresh(f, gn, Class.Int), cv.int_args[1]);
+        return;
+    }
+    // An ordinary instruction.
+    add_insn(f, InsnKind.Normal);
+    let ins = f.insns.len - 1;
+    gn.need[0] = 0;
+    gn.need[1] = 0;
+    for k in 0..rnd(g, 4) {
+        let c = rand_class(g);
+        let u = any_of(f, g, gn, c);
+        let ci = cls_index(c);
+        let sort = rnd(g, 8);
+        if sort == 0 {
+            use_stack(f, u);
+        } else if sort == 1 {
+            use_any(f, u);
+        } else if gn.need[ci] + 1 < nalloc(t, c) {
+            use_reg(f, u);
+            gn.need[ci]++;
+        } else {
+            use_any(f, u);
+        }
+    }
+    let nuse = f.insns[ins].op_count;
+    var ndef = [0, 0];
+    for k in 0..rnd(g, 3) {
+        let c = rand_class(g);
+        let ci = cls_index(c);
+        let sort = rnd(g, 8);
+        if ndef[ci] + 1 >= nalloc(t, c) {
+            continue;
+        }
+        ndef[ci]++;
+        if sort == 0 {
+            def_stack(f, fresh(f, gn, c));
+        } else if sort == 1 && gn.need[ci] + 1 < nalloc(t, c) {
+            early_def_reg(f, fresh(f, gn, c));
+            gn.need[ci]++;
+        } else if sort == 2 && reusable(f, ins, nuse, c) >= 0 && gn.need[ci] + 1 < nalloc(t, c) {
+            def_reuse(f, fresh(f, gn, c), reusable(f, ins, nuse, c));
+            gn.need[ci]++;
+        } else {
+            def_reg(f, fresh(f, gn, c));
+        }
+    }
+}
+
+// The first Reg use of class c among the instruction's first n operands
+// not yet reused, or -1.
+fn reusable(f: const Func&, ins: i64, n: i64, c: Class) -> i64 {
+    let i0 = f.insns[ins].op_start;
+    for k in 0..n {
+        let op = f.ops[i0 + k];
+        if op.kind != Kind.Use || op.cons != Cons.Reg || f.classes[op.vreg] != c {
+            continue;
+        }
+        var taken = false;
+        for j in i0 + n..f.ops.len {
+            if f.ops[j].cons == Cons.Reuse && f.ops[j].input == k {
+                taken = true;
+            }
+        }
+        if !taken {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// A random function for register file `which` (0 tiny, 1 x64, 2 a64).
+fn gen_func(f: Func&, t: const Target&, which: i64, seed: i64) {
+    var g = Rng { s: mix(seed as! u64 + 77) };
+    var cv = Conv {};
+    conv_for(t, which, cv);
+    let nb = 1 + rnd(g, 8);
+    // Successors: b + 1, and maybe one more (not the entry).
+    var succ2: i64[>..] = [];
+    for b in 0..nb {
+        succ2.push(if b + 1 < nb && nb > 1 && rnd(g, 2) == 0 {
+            1 + rnd(g, nb - 1)
+        } else {
+            -1
+        });
+    }
+    // Dominators as bit masks: dom[b] = {b} + the meet of its predecessors'.
+    var dom: i64[>..] = [];
+    for b in 0..nb {
+        dom.push(if b == 0 {
+            1
+        } else {
+            (1 << nb) - 1
+        });
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for b in 1..nb {
+            var m = (1 << nb) - 1;
+            for p in 0..nb {
+                if p + 1 == b || succ2[p] == b {
+                    m = m & dom[p];
+                }
+            }
+            m = m | (1 << b);
+            if m != dom[b] {
+                dom[b] = m;
+                changed = true;
+            }
+        }
+    }
+    var defined_in: i64[>..] = [];   // block of each vreg
+    var gn = Gen {};
+    // What each block may pass: pool[pstart[b]..pstart[b + 1]].
+    var pool: i64[>..] = [];
+    var pstart: i64[>..] = [];
+    for b in 0..nb {
+        new_block(f);
+        gn.avail.clear();
+        for v in 0..f.classes.len {
+            if defined_in[v] != b && ((dom[b] >> defined_in[v]) & 1) != 0 {
+                gn.avail.push(v);
+            }
+        }
+        if b > 0 {
+            for k in 0..rnd(g, 4) {
+                let p = new_vreg(f, rand_class(g));
+                add_param(f, b, p);
+                gn.avail.push(p);
+                defined_in.push(b);
+            }
+        } else {
+            add_insn(f, InsnKind.Normal);
+            def_fixed(f, fresh(f, gn, Class.Int), cv.int_args[0]);
+            def_fixed(f, fresh(f, gn, Class.Int), cv.int_args[1]);
+            def_fixed(f, fresh(f, gn, Class.Float), cv.float_args[0]);
+        }
+        for k in 0..rnd(g, 7) {
+            gen_insn(f, t, cv, g, gn);
+        }
+        while defined_in.len < f.classes.len {
+            defined_in.push(b);
+        }
+        pstart.push(pool.len);
+        if b + 1 == nb {
+            add_insn(f, InsnKind.Ret);
+            use_fixed(f, any_of(f, g, gn, Class.Int), cv.int_ret);
+            if rnd(g, 2) == 0 {
+                use_fixed(f, any_of(f, g, gn, Class.Float), cv.float_ret);
+            }
+            continue;
+        }
+        add_insn(f, InsnKind.Branch);
+        if rnd(g, 2) == 0 {
+            use_reg(f, any_of(f, g, gn, Class.Int));
+        }
+        // Edges are added once every block has its parameters.
+        for v in gn.avail {
+            pool.push(v);
+        }
+    }
+    pstart.push(pool.len);
+    edges_for(f, succ2, g, pool, pstart);
+}
+
+// Each block's edges, each argument a random value the block may pass
+// of its parameter's class.
+fn edges_for(f: Func&, succ2: const i64[:], g: Rng&, pool: const i64[:], pstart: const i64[:]) {
+    var gn = Gen {};
+    for b in 0..f.blocks.len - 1 {
+        gn.avail.clear();
+        for k in pstart[b]..pstart[b + 1] {
+            gn.avail.push(pool[k]);
+        }
+        let targets = [b + 1, succ2[b]];
+        for to in targets {
+            if to < 0 {
+                continue;
+            }
+            let e = add_edge(f, b, to);
+            let tb = f.blocks[to];
+            for k in 0..tb.param_count {
+                add_arg(f, e, any_of(f, g, gn, f.classes[f.params[tb.param_start + k]]));
+            }
+        }
+    }
+}
+
+// Random functions on the three register files.
+fn check_random(r: Report&, count: i64) {
+    for which in 0..3 {
+        var bad = 0;
+        // What the functions exercised, as a coverage summary.
+        var spilled = 0;
+        var on_edges = 0;
+        var cycles = 0;
+        for seed in 0..count {
+            var t = Target {};
+            if which == 0 {
+                tiny_target(t);
+            } else if which == 1 {
+                x64_target(t);
+            } else {
+                a64_target(t);
+            }
+            var f = Func {};
+            gen_func(f, t, which, seed + 1000 * which);
+            var o = Out {};
+            if DEBUG {
+                print(f"random {which}/{seed}");
+            }
+            if !alloc_checked(r, f"random {which}/{seed}", f, t, o) {
+                bad++;
+                if bad > 3 {
+                    break;
+                }
+            }
+            if o.stores > 0 {
+                spilled++;
+            }
+            if o.edge_edits.len > 0 {
+                on_edges++;
+            }
+            for ed in o.edits {
+                if ed.from == scratch(t, ed.cls) {
+                    cycles++;
+                }
+            }
+            for ed in o.edge_edits {
+                if ed.from == scratch(t, ed.cls) {
+                    cycles++;
+                }
+            }
+        }
+        print(f"random on register file {which}: {count} functions, {spilled} spilling, {on_edges} with edge moves, {cycles} moves out of the scratch");
+    }
+}
+
+// Prints random function `seed` of register file `which`, its
+// allocation and what the oracles say of it (for debugging).
+fn debug_one(which: i64, seed: i64) {
+    var t = Target {};
+    if which == 0 {
+        tiny_target(t);
+    } else if which == 1 {
+        x64_target(t);
+    } else {
+        a64_target(t);
+    }
+    var f = Func {};
+    gen_func(f, t, which, seed + 1000 * which);
+    var txt: u8[>..] = [];
+    func_text(f, txt);
+    print(txt);
+    var o = Out {};
+    allocate(f, t, o);
+    var at: u8[>..] = [];
+    for i in 0..f.insns.len {
+        for x in 0..o.edits.len {
+            let ed = o.edits[x];
+            if ed.point == 2 * i {
+                at.append(f"    {ed.from} -> {ed.to} v{ed.src}->v{ed.vreg}\n");
+            }
+        }
+        at.append(f"  {i}:");
+        let ins = f.insns[i];
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            at.append(f" v{f.ops[j].vreg}@{o.allocs[j]}");
+        }
+        at.push('\n');
+        for x in 0..o.edits.len {
+            let ed = o.edits[x];
+            if ed.point == 2 * i + 1 {
+                at.append(f"    {ed.from} -> {ed.to} v{ed.src}->v{ed.vreg}\n");
+            }
+        }
+    }
+    for ed in o.edge_edits {
+        at.append(f"  edge {ed.edge}: {ed.from} -> {ed.to} v{ed.src}->v{ed.vreg}\n");
+    }
+    for k in 0..f.params.len {
+        at.append(f"  param v{f.params[k]} at {o.param_locs[k]}\n");
+    }
+    print(at);
+    var err: u8[>..] = [];
+    check(f, t, o, err);
+    print(f"check: {err}");
+    err.clear();
+    exec_compare(f, t, o, 0, 400, err);
+    print(f"exec: {err}");
+}
