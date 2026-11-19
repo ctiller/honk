@@ -1,0 +1,140 @@
+// Differential fuzzer for stdlib's `hash_set` and dictionary's `keep_if`
+// against FreeBSD's red-black tree (fuzz/oracle/ordmap.c over sys/tree.h,
+// built into libordmap.so by ports/oracles.py), used as a set.
+//
+//   eval "$(python3 -I ports/oracles.py ordmap)"
+//   ./target/release/honk0 build --release fuzz/hash_set/fuzz_diff.honk -o /tmp/hash_set_fuzz
+//   /tmp/hash_set_fuzz [seed] [iterations]        (defaults: seed 1, 2000 iterations)
+//
+// Each iteration builds two sets from a random key distribution (a dense
+// range, a wide one, or keys sharing their low bits so every probe collides
+// and removals shift long runs), applies random inserts, removes and lookups
+// to one of them, then one of keep_if, union_with, intersect_with or
+// difference_with, checking every result against the oracle and comparing
+// both sets in full after each step. The first mismatch prints the seed,
+// iteration and step, and exits 1.
+import os;
+import std;
+import hash_set;
+
+extern "libordmap.so" {
+    fn om_reset(id: i64) -> i64;
+    fn om_insert(id: i64, k: i64, v: i64) -> i64;
+    fn om_get(id: i64, k: i64, v: i64&) -> i64;
+    fn om_remove(id: i64, k: i64) -> i64;
+    fn om_len(id: i64) -> i64;
+    fn om_dump(id: i64, ks: i64&, vs: i64&, cap: i64) -> i64;
+}
+
+struct Case { seed: u64, iter: i64, step: i64 }
+
+fn fail(c: Case, what: const u8[:]) / { Stdio } {
+    print(f"hash_set mismatch: seed={c.seed} iteration={c.iter} step={c.step}: {what}");
+    exit(1);
+}
+
+fn key(r: rng&, dist: i64) -> i64 {
+    match dist {
+        0 => rand_int(r, 64),
+        1 => (rand_u64(r) >> 1) as! i64 - 4611686018427387904,
+        _ => rand_int(r, 512) << 32,
+    }
+}
+
+fn in_oracle(id: i64, k: i64) -> bool / { Foreign } {
+    var v: i64 = 0;
+    om_get(id, k, v) == 1
+}
+
+// The set holds exactly the oracle's keys.
+fn agree(c: Case, s: hash_set<i64>&, id: i64) / { Stdio, Foreign } {
+    let n = om_len(id);
+    if s.len() != n { fail(c, f"len {s.len()}, oracle {n}"); }
+    var ks: i64[>..] = [];
+    var vs: i64[>..] = [];
+    ks.resize(n + 1, 0);
+    vs.resize(n + 1, 0);
+    om_dump(id, ks[0], vs[0], n);
+    for i in n { if !s.contains(ks[i]) { fail(c, f"missing {ks[i]}"); } }
+    var extra = false;
+    s.each() { k => if !in_oracle(id, k) { extra = true; } };
+    if extra { fail(c, "holds a key the oracle lacks"); }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    let seed = if args.len > 1 { arg_int(args[1]) as! u64 } else { 1 };
+    let iters = if args.len > 2 { arg_int(args[2]) } else { 2000 };
+    var r = rng { s: seed };
+    var checks = 0;
+    for it in iters {
+        let dist = rand_int(r, 3);
+        var a = hash_set<i64> {};
+        var b = hash_set<i64> {};
+        om_reset(0);
+        om_reset(1);
+        let ops = 1 + rand_int(r, 600);
+        for step in ops {
+            let c = Case { seed: seed, iter: it, step: step };
+            let k = key(r, dist);
+            let which = rand_int(r, 10);
+            if which < 5 {
+                if a.insert(k) != (om_insert(0, k, 0) == 1) { fail(c, f"insert {k}"); }
+            } else if which < 7 {
+                if a.remove(k) != (om_remove(0, k) == 1) { fail(c, f"remove {k}"); }
+            } else if which < 9 {
+                if a.contains(k) != in_oracle(0, k) { fail(c, f"contains {k}"); }
+            } else {
+                if b.insert(k) != (om_insert(1, k, 0) == 1) { fail(c, f"insert into b {k}"); }
+            }
+            checks += 1;
+            if step % 97 == 0 { agree(c, a, 0); }
+        }
+        let c = Case { seed: seed, iter: it, step: ops };
+        agree(c, a, 0);
+        agree(c, b, 1);
+        // One whole-set operation, mirrored on the oracle key by key.
+        var ks: i64[>..] = [];
+        var vs: i64[>..] = [];
+        let n = om_len(0);
+        ks.resize(n + 1, 0);
+        vs.resize(n + 1, 0);
+        om_dump(0, ks[0], vs[0], n);
+        match rand_int(r, 4) {
+            0 => {
+                let m = 2 + rand_int(r, 5);
+                var calls = 0;
+                a.keep_if() { k => calls += 1; (k % m + m) % m == 0 };
+                if calls != n { fail(c, f"keep_if called {calls} times for {n} keys"); }
+                for i in n { if (ks[i] % m + m) % m != 0 { om_remove(0, ks[i]); } }
+            },
+            1 => {
+                a.union_with(b);
+                let bn = om_len(1);
+                var bk: i64[>..] = [];
+                var bv: i64[>..] = [];
+                bk.resize(bn + 1, 0);
+                bv.resize(bn + 1, 0);
+                om_dump(1, bk[0], bv[0], bn);
+                for i in bn { om_insert(0, bk[i], 0); }
+            },
+            2 => {
+                a.intersect_with(b);
+                for i in n { if !in_oracle(1, ks[i]) { om_remove(0, ks[i]); } }
+            },
+            _ => {
+                a.difference_with(b);
+                for i in n { if in_oracle(1, ks[i]) { om_remove(0, ks[i]); } }
+            },
+        }
+        agree(c, a, 0);
+        agree(c, b, 1);
+        checks += 1;
+    }
+    print(f"hash_set fuzz ok: seed={seed} {iters} iterations, {checks} checks vs FreeBSD sys/tree.h");
+}
+
+fn arg_int(a: const u8[:]) -> i64 / { Stdio } {
+    let v, ok = parse_int(a);
+    if !ok { print(f"bad integer argument: {a}"); exit(2); }
+    return v;
+}

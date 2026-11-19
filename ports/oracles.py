@@ -13,6 +13,9 @@ A C library cannot be loaded beside the host's, so libc behaviour is checked
 against musl out of process: `musl` builds musl and then compiles each
 ports/<port>/oracle/<name>.c statically against it into bin/<name>, a program
 the fuzzer feeds batches of cases on stdin.
+
+`ordmap` fetches FreeBSD's sys/tree.h and builds fuzz/oracle/ordmap.c over it
+into lib/libordmap.so, the ordered map stdlib's containers are fuzzed against.
 """
 
 import argparse
@@ -86,6 +89,13 @@ PINS = {
         [("bsddiff", "bin"), ("bsdpatch", "bin")],
     ),
 }
+
+# FreeBSD's red-black tree header, compiled with the flags FreeBSD builds it
+# under: its parent-pointer bits alias, and GCC misreads one rotation.
+TREE_H = ("14.3.0", "https://raw.githubusercontent.com/freebsd/freebsd-src/release/14.3.0/sys/sys/tree.h",
+          "bf03fea3c344fec4aefdddb565578eac35bd016ee93a973f608031556acd0e7b")
+ORDMAP_CC = ["cc", "-shared", "-fPIC", "-O2", "-std=c99", "-Wall", "-Wextra", "-Werror",
+             "-fno-strict-aliasing", "-Wno-maybe-uninitialized"]
 
 # Unicode 16.0.0 data: ports/unicode/gen/gen_tables.py's inputs (their hashes
 # are in the header of ports/unicode/tables.bin) and the conformance files.
@@ -183,8 +193,21 @@ def fetch_ucd(dest):
     print(f"ucd 16.0.0: ok ({d})", file=sys.stderr)
 
 
+def build_ordmap(dest):
+    ver, url, sha = TREE_H
+    inc = os.path.join(dest, "src", f"freebsd-tree-{ver}")
+    os.makedirs(os.path.join(inc, "sys"), exist_ok=True)
+    fetch(url, sha, os.path.join(inc, "sys", "tree.h"))
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fuzz", "oracle", "ordmap.c")
+    out = os.path.join(dest, "lib", "libordmap.so")
+    if subprocess.run(ORDMAP_CC + ["-isystem", inc, "-o", out + ".tmp", src]).returncode != 0:
+        sys.exit("ordmap: fuzz/oracle/ordmap.c failed to compile")
+    os.replace(out + ".tmp", out)
+    print(f"ordmap (FreeBSD {ver} sys/tree.h): ok", file=sys.stderr)
+
+
 def main():
-    names = sorted(PINS) + ["ucd"]
+    names = sorted(PINS) + ["ordmap", "ucd"]
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dest", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "oracles"))
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
@@ -194,7 +217,12 @@ def main():
     for sub in ("dl", "src", "lib", "bin"):
         os.makedirs(os.path.join(dest, sub), exist_ok=True)
     for name in a.names or names:
-        fetch_ucd(dest) if name == "ucd" else build(name, dest, a.jobs)
+        if name == "ucd":
+            fetch_ucd(dest)
+        elif name == "ordmap":
+            build_ordmap(dest)
+        else:
+            build(name, dest, a.jobs)
     lib, bin_ = os.path.join(dest, "lib"), os.path.join(dest, "bin")
     print(f'export LD_LIBRARY_PATH="{lib}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}" PATH="{bin_}:$PATH"')
 
