@@ -1,0 +1,67 @@
+# `honkc/be`: honk's own backend
+
+Machine code for `lower(p, target)` ([targets §5.3](../../docs/design/05.3-compiled-code-and-lower.md)),
+targets HostC (the C emitter, `honkc/cg`), X86 (x86-64), Aarch64 and SpirV.
+A compiler's internal representations are its own (§5.3): everything here is
+implementation, measured by the acceptance suite. Inspiration: Cranelift
+(CLIF, VCode, regalloc2), LLVM (MC layer, object writers).
+
+## Pipeline
+
+```
+checked, effect-lowered program (honkc core AST, as cg consumes it)
+  -> be/lower:  AST -> IR                  (mirrors honkc/cg, per node kind)
+  -> be/ir:     SSA IR, verified           (printer, interpreter for tests)
+  -> be/opt:    IR passes (later)
+  -> be/x64, be/a64: instruction selection -> VCode (virtual registers)
+  -> be/ra:     register allocation (linear scan first) -> physical regs
+  -> be/x64, be/a64: encoding -> Code (bytes + relocations + labels)
+  -> be/obj:    ELF64 relocatable object (Linux first; COFF, Mach-O later)
+  -> system linker with the C runtime (crates/honk0/src/runtime) at first
+```
+SpirV gets its own path from the IR (structured control flow), later.
+
+## Modules and their contracts
+
+Each module has a demand file `honkc/demand/be_<module>.honk` before its
+implementation (stages §6.2), and stays independent of the rest of honkc
+except `be/lower`. Files obey the 750-line cap and honkfmt (new files are
+canonical: `honk0 run honkfmt/main.honk -- <file>`).
+
+* **`be/types.honk`** (shared, below): `Ty`, `Reloc`, `RelocKind`.
+* **`be/ir`**: functions of blocks with block parameters (no phi), values
+  numbered per function, instructions over `Ty` (Cranelift-like: `iconst`,
+  `iadd`..., `icmp`, `brif`, `jump`, `br_table`, `load`/`store` with a size
+  and offset, `stack_addr`, `sym_addr`, `call`, `call_indirect`, `return`,
+  `trap`). Builder API, verifier (SSA dominance, types), a text printer and
+  parser (`.clif`-like, for golden tests), and an interpreter (the oracle
+  for `be/lower` and the target pipelines).
+* **`be/x64`**, **`be/a64`**: an assembler layer first (encode one machine
+  instruction into `Code`, labels and fixups, relocations), then
+  instruction selection from IR to VCode and emission after allocation.
+  Calling conventions: SysV AMD64 and AAPCS64 (Windows x64 later).
+* **`be/ra`**: target-independent register allocation over VCode
+  (liveness, linear scan with splitting/spilling; later regalloc2-style).
+* **`be/obj`**: object files from sections, symbols and relocations:
+  ELF64 for x86-64 (`R_X86_64_*`) and aarch64 (`R_AARCH64_*`).
+
+## Shared types
+
+`be/types.honk` holds what crosses module lines:
+`enum Ty { I8, I16, I32, I64, F32, F64 }` (addresses are `I64`),
+`enum RelocKind { Abs64, Pc32, Plt32, GotPcRel, A64Call26, A64Jump26,
+A64AdrPrelPgHi21, A64AddAbsLo12Nc, A64LdSt64AbsLo12Nc }`, and
+`struct Reloc { at: i64, kind: RelocKind, sym: i64, addend: i64 }`
+(`sym` an index into the object's symbol table).
+
+## Testing
+
+`honk0 run honkc/be/test.honk` runs every module's unit tests (golden
+files under `honkc/be/testdata/<module>/`):
+* x64 encodings are checked against GNU `objdump -d` where installed;
+* ELF objects are linked with the system `cc` and run (x86-64);
+* aarch64 and SpirV need `qemu-aarch64`, aarch64 binutils and
+  `spirv-val`, which this host lacks: their tests check fixed encodings
+  from the architecture manuals until those tools are present;
+* end to end, `honkc test` with the native backend selected runs the
+  acceptance suite (the contract), as the C backend does today.
