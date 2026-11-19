@@ -63,7 +63,7 @@ pub struct Ctx<'a> {
     /// of its scope (reported once).
     pub inst_names: Vec<String>,
     pub out_of_scope: std::collections::HashSet<crate::diag::Line>,
-    pub nested: nested::NestedFunctions,
+    nested: nested::NestedFunctions,
 }
 
 /// The capability a generic bound names, if it is one.

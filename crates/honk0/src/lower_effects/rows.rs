@@ -108,6 +108,28 @@ pub fn named_handler(ast: &Ast, name: &str) -> Option<HandlerId> {
 }
 
 impl Rows {
+    /// Body copies retain their source rows, including nested declarations.
+    pub fn copy_rows(&mut self, copies: &HashMap<FnId, FnId>) {
+        for (&source, &copy) in copies {
+            let row = self.rows.get(source).cloned().unwrap_or_default();
+            self.rows
+                .resize_with(self.rows.len().max(copy + 1), Row::new);
+            self.rows[copy] = row;
+        }
+    }
+
+    /// Resolve nested calls in a copied body against its own declarations.
+    pub fn register_copies(&mut self, ast: &Ast, copies: &HashMap<FnId, FnId>) {
+        let mut functions: Vec<FnId> = copies.values().copied().collect();
+        functions.sort_unstable();
+        for f in functions {
+            let sf = &ast.functions[f];
+            if sf.is_nested {
+                self.nested.entry(sf.name.clone()).or_default().push(f);
+            }
+        }
+    }
+
     pub fn new(ast: &Ast) -> Self {
         let effects = (0..ast.effects.len())
             .map(|e| (ast.effects[e].qname.clone(), e))

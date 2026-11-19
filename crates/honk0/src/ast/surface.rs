@@ -272,7 +272,7 @@ pub fn display_names(msg: &str, table: &[(String, String)]) -> String {
     let mut out = msg
         .replace("platform::Unit", "()")
         .replace("platform::Result", "Result");
-    if out.contains("__i") || out.contains("__honk_op_") {
+    if out.contains("__i") || out.contains("__pool") || out.contains("__honk_op_") {
         let mut t: Vec<&(String, String)> = table.iter().collect();
         t.sort_by_key(|e| std::cmp::Reverse(e.0.len()));
         for (from, to) in t {
