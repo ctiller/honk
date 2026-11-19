@@ -7,7 +7,7 @@ does not approve or land their own contract changes.
 
 The reference checker and `honki` (`honki/`) are specification
 ([targets §5](../design/05-reference-semantics.md)) and are reviewed as such.
-**Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`) and filing open contract defects (`docs/findings/<slug>.md`) do not require a review gate.**
+**Compiler and tool implementation (`crates/honk0/`, `crates/lean-kernel/`, `honkc/`, `stdlib/`), status reports (`docs/status/`), and filing open contract defects (`docs/findings/<slug>.md`) do not require a review gate.**
 An implementation author may commit and land implementation changes directly after running the
 applicable gates, climbing the reviewed acceptance tests, and may file a finding in
 [docs/findings/](../findings/) whenever the specification or a test is contradictory, ambiguous,
@@ -65,7 +65,7 @@ the compiler passes it today.
 
 Merge when the change is a **monotonic improvement**: compared with `main`,
 something is better and nothing is worse. Worse means a claim that held
-now fails, a status line becomes false, or a claim silently loses its evidence.
+now fails or a claim silently loses its evidence.
 
 A contract defect that an implementation author or reviewer can name precisely
 (at least one backticked `docs/`, `honki/`, or `tests/` path, what is wrong,
@@ -73,7 +73,7 @@ the evidence, and the fix when clear or the candidate options when undecided)
 goes in its own Markdown file in [docs/findings/](../findings/) (`<slug>.md`,
 at most 2 KB). It need not hold a reviewed change back if the change is still
 better than `main` once every finding's claim is counted as lost. A failing
-gate, a false status line, or compiler implementation lag is never a finding.
+gate or compiler implementation lag is never a finding.
 What a finding names is not evidence for its claim until its file is gone; a
 change that fixes it deletes the file, and its review checks the fix.
 
@@ -89,8 +89,8 @@ change that fixes it deletes the file, and its review checks the fix.
 A change that adds, modifies or deletes more than 200 acceptance cases is
 reviewed in two phases, by the same fresh reviewer:
 
-1. **Documents.** The reviewer attacks the change's specification, rules and
-   status edits as above, using cases only as evidence. A refuted document
+1. **Documents.** The reviewer attacks the change's specification and rules
+   edits as above, using cases only as evidence. A refuted document
    claim declines the change here.
 2. **Cases.** Once every document claim survives, the reviewer splits the
    added, modified and deleted cases into batches of at most 100. It starts
@@ -114,7 +114,11 @@ cases the compiler fails, which running the suite reproduces.
 
 ## Merge record
 
-The merge commit's body is the record, written for people, with no trailers:
+The merge commit's body is the record, written for people, with no trailers.
+`base` is the `main` commit the reviewer checked; rebasing a `SURVIVED` change
+onto a newer `main` needs no re-review unless `base..main` modifies a contract
+file (`docs/design/`, `docs/rules/`, `honki/`, or `tests/`, excluding
+`tests/baseline/` and `docs/findings/`) that the change also modifies or cites:
 
 ```text
 Review:
