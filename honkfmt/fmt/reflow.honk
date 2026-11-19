@@ -1,0 +1,281 @@
+// Reflow (tools §7.7): the line breaks honkfmt adds. A non-empty code block
+// opens and closes on lines of its own, a statement or member starts its
+// own line, and so does a match arm. Braces are told apart by the tokens
+// before them; the source's own breaks are all kept.
+namespace hfmt;
+import honkc.front.token;
+import .scan;
+import .role;
+
+let CODE: i64 = 1;   // a block of statements: a body, a block expression
+let MATCH: i64 = 2;   // a match's arms
+let MEMBERS: i64 = 3;   // a capability's, handler's or extern block's members
+let FIELDS: i64 = 4;   // a struct's fields or an enum's variants: as written
+let LITERAL: i64 = 5;   // a struct literal, a pattern, `{F}`: as written
+let ROW: i64 = 6;   // a row, `/ { Os }`: as written
+let BIND: i64 = 7;   // pending only: a pattern comes before the block
+let BRACKET: i64 = 8;   // a `(` or `[`
+let BROKEN: i64 = 9;   // a struct literal holding a block: a field to a line
+let CLAUSE: i64 = 10;   // a `;` ending a declaration's contract clause
+
+// A bracket open around the tokens: its kind, the brace kind the header
+// read so far at its level is waiting for (0: none), and whether that
+// header is in a `requires`, `ensures` or `decreases` clause.
+struct Frame { kind: i64, pending: i64, clause: bool = false }
+
+fn text_of(src: const u8[:], e: Elem) -> const u8[:] {
+    return src[e.pos..e.end];
+}
+
+// The brace kind a header starting at token i waits for, or 0.
+fn header(src: const u8[:], es: const Elem[:], ix: const i64[:], i: i64) -> i64 {
+    let k = es[ix[i]].kind;
+    let nk = if i + 1 < ix.len {
+        es[ix[i + 1]].kind
+    } else {
+        tok::Kind.Eof
+    };
+    match k {
+        If,
+        While,
+        Loop,
+        Block,
+        Defer,
+        Else,
+        Guard => {
+            return CODE;
+        },
+        Match => {
+            return MATCH;
+        },
+        For => {
+            return BIND;
+        },
+        Fn => {
+            return if nk == tok::Kind.Ident || nk == tok::Kind.ColonColon {
+                CODE
+            } else {
+                0
+            };
+        },
+        Struct,
+        Enum => {
+            return FIELDS;
+        },
+        Extern => {
+            let curly = i + 2 < ix.len && es[ix[i + 2]].kind == tok::Kind.LCurly;
+            return if nk == tok::Kind.StrLit && curly {
+                MEMBERS
+            } else {
+                0
+            };
+        },
+        Ident => {
+            let w = text_of(src, es[ix[i]]);
+            if w == "program" || w == "proof" || w == "by" || w == "with" || w == "calc" {
+                return CODE;
+            }
+            if w == "effect" && nk == tok::Kind.Ident {
+                return CODE;
+            }
+            if (w == "capability" || w == "handler") && nk == tok::Kind.Ident {
+                return MEMBERS;
+            }
+            return 0;
+        },
+        _ => {
+            return 0;
+        },
+    }
+}
+
+// The kind of the `{` at token i, at the level of frame f.
+fn brace(src: const u8[:], es: const Elem[:], rs: const i64[:], ix: const i64[:], i: i64, f: Frame&) -> i64 {
+    if rs[ix[i]] == TIGHT {
+        return LITERAL;
+    }
+    guard i > 0 else {
+        return CODE;
+    }
+    let p = es[ix[i - 1]];
+    if p.kind == tok::Kind.Div {
+        return ROW;
+    }
+    if f.pending == BIND {
+        return LITERAL;
+    }
+    if f.pending > 0 {
+        let k = f.pending;
+        f.pending = 0;
+        return k;
+    }
+    if p.kind == tok::Kind.RParen {
+        return CODE;
+    }
+    return if ends_operand(p.kind, rs[ix[i - 1]], text_of(src, p)) {
+        LITERAL
+    } else {
+        CODE
+    };
+}
+
+// Whether a token of kind k spelled w starts a statement or declaration
+// after a block (`} else`, `} by`, `} as` continue one).
+fn starts(k: tok::Kind, w: const u8[:]) -> bool {
+    if k == tok::Kind.Ident {
+        return w != "by";
+    }
+    if k == tok::Kind.Else || k == tok::Kind.As || k == tok::Kind.In {
+        return false;
+    }
+    if is_literal(k) || is_type_word(k) || k == tok::Kind.ColonColon || k == tok::Kind.SelfKw {
+        return true;
+    }
+    let n = tok::name(k);
+    return n.len > 0 && n[0] >= 'a' && n[0] <= 'z' && k != tok::Kind.Eof && k != tok::Kind.Error;
+}
+
+// Puts token i on a line of its own, unless the source does.
+fn brk(es: Elem[>..]&, ix: const i64[:], i: i64) {
+    guard i < ix.len else {
+        return;
+    }
+    if es[ix[i]].nl == 0 {
+        es[ix[i]].nl = 1;
+        es[ix[i]].moved = true;
+    }
+}
+
+fn contract_word(w: const u8[:]) -> bool {
+    return w == "requires" || w == "ensures" || w == "decreases";
+}
+
+fn breaks_statements(kind: i64) -> bool {
+    return kind == 0 || kind == CODE || kind == MEMBERS;
+}
+fn opens_lines(kind: i64) -> bool {
+    return kind == CODE || kind == MATCH || kind == MEMBERS;
+}
+
+// The kind of each opening bracket (indexed as ix), the index of each
+// closer's opener, and the index of the bracket each token sits in (-1:
+// none).
+fn classify(src: const u8[:], es: const Elem[:], rs: const i64[:], ix: const i64[:], kinds: i64[>..]&,
+    parent: i64[>..]&)
+{
+    var frames: Frame[>..] = [Frame { kind: 0, pending: 0 }];
+    var opens: i64[>..] = [-1];
+    for i in 0..ix.len {
+        let k = es[ix[i]].kind;
+        let f = frames.len - 1;
+        let pending = frames[f].pending;
+        kinds.push(-1);
+        parent.push(opens[opens.len - 1]);
+        if k == tok::Kind.LCurly || k == tok::Kind.LParen || k == tok::Kind.LBracket {
+            kinds[i] = if k == tok::Kind.LCurly {
+                brace(src, es, rs, ix, i, frames[f])
+            } else {
+                BRACKET
+            };
+            frames.push(Frame { kind: kinds[i], pending: 0 });
+            opens.push(i);
+        } else if k == tok::Kind.RParen || k == tok::Kind.RBracket || k == tok::Kind.RCurly {
+            guard frames.len > 1 else {
+                continue;
+            }
+            kinds[i] = opens[opens.len - 1];   // a closer's entry: its opener
+            frames.pop();
+            opens.pop();
+            parent[i] = opens[opens.len - 1];
+        } else if k == tok::Kind.Semi {
+            // A clause's `;` leaves its declaration waiting for a body or claim.
+            if pending == CODE && frames[f].clause {
+                kinds[i] = CLAUSE;
+            } else {
+                frames[f].pending = 0;
+            }
+            frames[f].clause = false;
+        } else if k == tok::Kind.Ident && pending == CODE && contract_word(text_of(src, es[ix[i]])) {
+            frames[f].clause = true;
+        } else if k == tok::Kind.Let && pending == CODE {
+            frames[f].pending = BIND;   // `if let`, `guard let`: a pattern first
+        } else if (k == tok::Kind.Assign || k == tok::Kind.In) && pending == BIND {
+            frames[f].pending = CODE;
+        } else if k == tok::Kind.Assign && pending == MEMBERS {
+            frames[f].pending = LITERAL;   // `capability G = { ... };`
+        } else {
+            let h = header(src, es, ix, i);
+            if h > 0 && pending != MEMBERS && pending != FIELDS && pending != BIND {
+                frames[f].pending = h;
+            }
+        }
+    }
+}
+
+// Adds reflow's line breaks to es (roles rs). A struct literal holding a
+// non-empty block is laid out a field to a line.
+fn reflow(src: const u8[:], es: Elem[>..]&, rs: const i64[:]) {
+    var ix: i64[>..] = [];
+    for k in 0..es.len {
+        if !is_comment(es[k]) {
+            ix.push(k);
+        }
+    }
+    var kinds: i64[>..] = [];
+    var parent: i64[>..] = [];
+    classify(src, es, rs, ix, kinds, parent);
+    for i in 0..ix.len {
+        let opens = es[ix[i]].kind == tok::Kind.LCurly;
+        let empty = i + 1 < ix.len && es[ix[i + 1]].kind == tok::Kind.RCurly;
+        if !opens || !opens_lines(kinds[i]) || empty {
+            continue;
+        }
+        var p = parent[i];
+        while p >= 0 && (kinds[p] == LITERAL || kinds[p] == BRACKET) && rs[ix[p]] != TIGHT {
+            if kinds[p] == LITERAL {
+                kinds[p] = BROKEN;
+            }
+            p = parent[p];
+        }
+    }
+    for i in 0..ix.len {
+        let k = es[ix[i]].kind;
+        let next = if i + 1 < ix.len {
+            es[ix[i + 1]].kind
+        } else {
+            tok::Kind.Eof
+        };
+        let around = if parent[i] >= 0 {
+            kinds[parent[i]]
+        } else {
+            0
+        };
+        if k == tok::Kind.LCurly {
+            if (opens_lines(kinds[i]) || kinds[i] == BROKEN) && next != tok::Kind.RCurly {
+                brk(es, ix, i + 1);
+            }
+        } else if k == tok::Kind.RCurly && kinds[i] >= 0 {
+            let kind = kinds[kinds[i]];
+            let empty = es[ix[i - 1]].kind == tok::Kind.LCurly;
+            if (opens_lines(kind) || kind == BROKEN) && !empty {
+                brk(es, ix, i);
+            }
+            let ends_block = opens_lines(kind) || kind == FIELDS;
+            if ends_block && breaks_statements(around) && i + 1 < ix.len
+                && starts(next, text_of(src, es[ix[i + 1]]))
+            {
+                brk(es, ix, i + 1);
+            }
+        } else if k == tok::Kind.Semi && kinds[i] != CLAUSE {
+            if breaks_statements(around) && next != tok::Kind.RCurly {
+                brk(es, ix, i + 1);
+            }
+        } else if k == tok::Kind.Comma {
+            if (around == MATCH || around == BROKEN) && next != tok::Kind.RCurly {
+                brk(es, ix, i + 1);
+            }
+        } else if k == tok::Kind.Else && es[ix[i - 1]].kind == tok::Kind.RCurly && ix[i - 1] + 1 == ix[i] {
+            es[ix[i]].nl = 0;   // `} else`, unless a comment comes between
+        }
+    }
+}

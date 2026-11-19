@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -164,7 +164,7 @@ fn enforce_findings_format_and_links() {
 #[test]
 fn enforce_impl_loc_and_module_hygiene() {
     let root = repo_root();
-    let impl_dirs = ["crates", "honkc", "honki", "stdlib"];
+    let impl_dirs = ["crates", "honkc", "honki", "honkfmt", "stdlib"];
     let mut files = Vec::new();
     for d in impl_dirs {
         walk_files(&root.join(d), &mut files);
@@ -225,6 +225,48 @@ fn enforce_rustfmt_clean() {
         .status()
         .expect("run cargo fmt");
     assert!(status.success(), "cargo fmt --all -- --check failed");
+}
+
+#[test]
+fn enforce_honkfmt_clean() {
+    let root = repo_root();
+    let out = Command::new(env!("CARGO_BIN_EXE_honk0"))
+        .args(["run", "honkfmt/main.honk", "--", "--check"])
+        .args(["honkc", "honki", "honkfmt", "stdlib", "ports"])
+        .current_dir(&root)
+        .output()
+        .expect("run honkfmt");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains(": error: ") || l.contains("internal error"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "honkfmt rejected files:\n{}",
+        errors.join("\n")
+    );
+    let unformatted: BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let baseline =
+        fs::read_to_string(root.join("honkfmt/baseline.txt")).expect("read honkfmt/baseline.txt");
+    let listed: BTreeSet<String> = baseline
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let new: Vec<&String> = unformatted.difference(&listed).collect();
+    assert!(
+        new.is_empty(),
+        "not in canonical form; format with `honk0 run honkfmt/main.honk -- <paths>`: {new:?}"
+    );
+    let stale: Vec<&String> = listed.difference(&unformatted).collect();
+    assert!(
+        stale.is_empty(),
+        "in canonical form, so remove from honkfmt/baseline.txt: {stale:?}"
+    );
 }
 
 #[test]
