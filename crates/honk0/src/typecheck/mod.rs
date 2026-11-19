@@ -28,6 +28,7 @@ pub mod calls_return;
 pub mod calls_return_merge;
 pub mod calls_spec;
 pub mod calls_spec_env;
+mod component_pools;
 mod constant_scopes;
 pub mod diag_subst;
 pub mod expansion;

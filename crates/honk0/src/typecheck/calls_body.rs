@@ -359,6 +359,8 @@ impl<'a> TypeCheck<'a> {
             self.ast.vardefs[h].ref_prov.fresh_view = va.byte_view;
         }
 
+        self.seed_component_pools(spec, &exactrefs);
+
         let readthrough = |tc: &Self, k: usize| -> bool {
             let Some(avs) = argvals.as_deref() else {
                 return false;

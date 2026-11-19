@@ -390,6 +390,12 @@ impl VarDef {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPool {
+    pub field: i32,
+    pub pool: VarDefId,
+}
+
 #[derive(Debug, Clone)]
 pub struct RootArg {
     pub cls: i32,
@@ -411,6 +417,7 @@ pub struct RootArg {
     /// Sorted identities proved for the same exact argument root, not a union
     /// of alternative roots. Included in specialization equality.
     pub pools: Vec<VarDefId>,
+    pub component_pools: Vec<ComponentPool>,
     pub depth: i32,
     pub depth_key: i32,
 }
@@ -427,6 +434,7 @@ impl PartialEq for RootArg {
             && self.slot_read == o.slot_read
             && self.byte_view == o.byte_view
             && self.pools == o.pools
+            && self.component_pools == o.component_pools
             && self.held_exact == o.held_exact
             && self.unknown == o.unknown
     }
@@ -454,6 +462,7 @@ impl Default for RootArg {
             concrete: false,
             via: Vec::new(),
             pools: Vec::new(),
+            component_pools: Vec::new(),
             depth: 0,
             depth_key: 0,
         }

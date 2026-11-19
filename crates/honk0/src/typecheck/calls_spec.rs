@@ -219,6 +219,7 @@ impl<'a> TypeCheck<'a> {
                     }));
             if ra.exact {
                 ra.pools = self.pools_of(r);
+                ra.component_pools = self.component_pools(r, pt);
             }
             let ra_exact = ra.exact;
             roots[i] = ra;

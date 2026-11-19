@@ -31,6 +31,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn validate_pool_args(&mut self, spec: FnSpecId, argvals: &[Val], callnode: NodeId) {
+        self.validate_component_pool_args(spec, argvals, callnode);
         let params = self.ast.fnspecs[spec].params.clone();
         for (i, &p) in params.iter().enumerate() {
             if i >= argvals.len() {
