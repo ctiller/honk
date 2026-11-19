@@ -9,14 +9,26 @@ impl Check<'_> {
         s: State,
     ) -> Exits {
         let initializers = inits.clone();
-        let variants: Vec<_> = initializers
+        let any_linear = self.ast.nodes[n]
+            .defs
             .iter()
-            .map(|&n| self.variant_facts(n, &s))
-            .collect();
-        let lengths: Vec<_> = initializers
-            .iter()
-            .map(|&n| self.length_facts(n, &s))
-            .collect();
+            .any(|&v| self.ast.vardefs[v].ty.is_some_and(|t| self.linear(t)));
+        let variants: Vec<_> = if any_linear {
+            initializers
+                .iter()
+                .map(|&n| self.variant_facts(n, &s))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let lengths: Vec<_> = if any_linear {
+            initializers
+                .iter()
+                .map(|&n| self.length_facts(n, &s))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let inputs = inits
             .into_iter()
             .enumerate()
@@ -37,6 +49,9 @@ impl Check<'_> {
                     } else {
                         s.3.bind_unknown(self.ast, v);
                     }
+                }
+                if !self.ast.vardefs[v].ty.is_some_and(|t| self.linear(t)) {
+                    continue;
                 }
                 s.0.remove(&v);
                 s.4.retain(|p| p.0 != v);
@@ -67,9 +82,18 @@ impl Check<'_> {
         rhs: NodeId,
         s: State,
     ) -> Exits {
-        let variants = self.variant_facts(rhs, &s);
-        let lengths = self.length_facts(rhs, &s);
         let lt = self.ast.nodes[lhs].expr_type;
+        let lhs_linear = lt.is_some_and(|t| self.linear(t));
+        let variants = if lhs_linear {
+            self.variant_facts(rhs, &s)
+        } else {
+            Default::default()
+        };
+        let lengths = if lhs_linear {
+            self.length_facts(rhs, &s)
+        } else {
+            Default::default()
+        };
         let moving = op != crate::token::TType::DotAssign;
         let mut out = self.eval(rhs, s, moving);
         if let Some(mut s) = out.next.take() {

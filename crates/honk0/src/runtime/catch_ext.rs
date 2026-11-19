@@ -8,8 +8,13 @@ pub const RUNTIME_CATCH_EXT: &str = r#####"
 #pragma GCC diagnostic ignored "-Wclobbered"
 #endif
 #ifdef GS_EMBEDDED_JIT
+#ifdef _WIN32
+int _setjmp(void *, void *);
+#define gs_catch_setjmp(p) _setjmp((p), 0)
+#else
 int _setjmp(void *);
 #define gs_catch_setjmp(p) _setjmp(p)
+#endif
 #else
 #include <setjmp.h>
 #ifdef _WIN32

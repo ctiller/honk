@@ -16,6 +16,7 @@ struct Targets {
 pub(super) struct Liveness<'a> {
     ast: &'a Ast,
     addresses: &'a HashMap<NodeId, super::resource_slots::Targets>,
+    pool_roots: HashSet<NodeId>,
     pub after: HashMap<NodeId, Live>,
     pub pool_errors: Vec<(crate::diag::Line, String)>,
     entries: HashMap<NodeId, Live>,
@@ -69,6 +70,7 @@ impl<'a> Liveness<'a> {
         Self {
             ast,
             addresses,
+            pool_roots: super::pool_regions::roots(ast),
             after: HashMap::new(),
             pool_errors: Vec::new(),
             entries: HashMap::new(),
@@ -362,15 +364,47 @@ impl<'a> Liveness<'a> {
                 inputs.extend(args);
                 let known = body.is_some_and(|b| !self.active.contains(&b));
                 if let Some(body) = body.filter(|_| known) {
-                    self.active.insert(body);
-                    let local = Targets {
-                        returns: live.clone(),
-                        ..Targets::default()
+                    let relevant = self.pool_roots.contains(&body)
+                        || spec.is_none_or(|s| {
+                            s.env_reads.iter().any(|e| {
+                                !self.ast.vardefs[e.var].is_global
+                                    || self.ast.vardefs[e.var].ty.is_some_and(|t| {
+                                        !super::resource_slots::shape(self.ast, t).is_empty()
+                                            || super::resources::is_linear(self.ast, t)
+                                    })
+                            }) || s.params.iter().any(|&v| {
+                                self.ast.vardefs[v].ty.is_some_and(|t| {
+                                    !super::resource_slots::shape(self.ast, t).is_empty()
+                                        || super::resources::is_linear(self.ast, t)
+                                })
+                            })
+                        });
+                    let has_ref_place = (0..params.len()).any(|i| {
+                        params
+                            .get(i)
+                            .and_then(|&v| self.ast.vardefs[v].ty)
+                            .is_some_and(|t| self.ast.types[t].is_ref_or_slice())
+                            && inputs
+                                .get(i)
+                                .and_then(|&arg| super::resource_places::place(self.ast, arg))
+                                .is_some()
+                    });
+                    let callee_live = if !relevant && !has_ref_place {
+                        Live::new()
+                    } else if !relevant {
+                        self.function(body)
+                    } else {
+                        self.active.insert(body);
+                        let local = Targets {
+                            returns: live.clone(),
+                            ..Targets::default()
+                        };
+                        let out = self.eval(body, live.clone(), &local);
+                        self.active.remove(&body);
+                        out
                     };
-                    live = self.eval(body, live, &local);
-                    self.active.remove(&body);
-                    let mut mapped = Live::new();
-                    for p in live {
+                    let mut mapped = if !relevant { live } else { Live::new() };
+                    for p in callee_live {
                         if let Some(i) = params.iter().position(|&v| v == p.0) {
                             if params
                                 .get(i)
@@ -383,7 +417,7 @@ impl<'a> Liveness<'a> {
                                 actual.1.extend(p.1);
                                 mapped.insert(actual);
                             }
-                        } else {
+                        } else if relevant {
                             mapped.insert(p);
                         }
                     }

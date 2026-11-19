@@ -27,6 +27,9 @@ impl Check<'_> {
             return;
         };
         let owned_elements = self.linear(sub);
+        if !owned_elements {
+            return;
+        }
         let root = (owner, path.clone());
         let old = s.7.length(owner, &path);
         let count = args
