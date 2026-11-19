@@ -190,6 +190,16 @@ impl<'a> TypeCheck<'a> {
         if !self.reachable || self.frames[tf].exits.is_none() {
             return;
         }
+        // The deferred statements of every scope it leaves run first.
+        let undo = self.leave_defers(self.frames[tf].scopebase);
+        self.note_exit_now(tf, added);
+        for (v, a, m) in undo.into_iter().rev() {
+            self.ast.vardefs[v].assigned = a;
+            self.ast.vardefs[v].maybe_assigned = m;
+        }
+    }
+
+    fn note_exit_now(&mut self, tf: usize, added: Option<&OuterExit>) {
         let isassigned = |tc: &Self, v: VarDefId| -> bool {
             tc.ast.vardefs[v].assigned || added.is_some_and(|a| a.assigned.contains(&v))
         };

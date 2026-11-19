@@ -22,6 +22,11 @@ impl<'a> TypeCheck<'a> {
     pub fn pop_scope(&mut self) {
         let s = self.scopes.last().expect("pop_scope on empty stack");
         let (varbase, fnbase) = (s.varbase, s.fnbase);
+        // Its deferred statements run as it ends (§6.6).
+        if self.reachable && !s.defer_fx.is_empty() {
+            let fx = s.defer_fx.clone();
+            self.apply_defer_fx(&fx);
+        }
         for i in varbase..self.vars.len() {
             let v = self.vars[i];
             if self.is_pending_array(self.ast.vardefs[v].ty) {

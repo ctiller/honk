@@ -281,6 +281,9 @@ pub struct Scope {
     pub breakflows: bool,
     pub backedge: FlowState,
     pub backedges: bool,
+    /// What the deferred statements declared in this scope assign when
+    /// they run at its exit (§6.6): each local, and whether surely.
+    pub defer_fx: Vec<(VarDefId, bool)>,
 }
 
 #[derive(Debug, Clone, Copy)]
