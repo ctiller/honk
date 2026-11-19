@@ -110,6 +110,7 @@ cases the compiler fails, which running the suite reproduces.
 * **Neutrality** ([`README.md#neutrality`](README.md#neutrality)): no model, vendor, or agent names or trailers.
 * **Rust workspace** (`crates/`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
 * **Generated C99**: Compile emitted C with `-std=c99 -pedantic -Wall -Wextra -Werror` under the native compiler (plus ASan/UBSan in sanitizer runs) and in-process via `libtcc` JIT.
+* **honki evidence** (`honki/`): `honki/tools/fuzz_gate.sh` runs every demand's `fuzz` evidence on 100000 samples, and `honki/tools/metamorphic.py` fails on a verdict a rewrite the specification judges alike changes, unless `tests/baseline/metamorphic.txt` lists it.
 
 ## Merge record
 
