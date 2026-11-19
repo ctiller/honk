@@ -26,7 +26,7 @@ recognized keys are `spec` (a list of `docs/design/` heading links), `expect` (`
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `stderr` (strings, the second
 read as a list of lines), `exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings`, `witness`, `instance`,
+`counterpart`, `phase`, `message`, `warnings`, `witness`,
 `tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`);
 unknown keys are ignored as in language §2.1:
 
@@ -122,9 +122,8 @@ not use is `"typecheck"` (targets §5.2). A proof-phase case's `witness`, if
 any, is a call of one of its functions or `proof` declarations on literal
 arguments for which `honki` evaluates its `requires` and its parameters'
 refinements true, and on which `honki`, with an empty tape, records the
-obligation at `line` and `column` false (targets §5.2), at the instance
-`instance` names (`entry`, `back-edge`, `continue`, or `call`) when given.
-`honki` judges only such proof-phase cases; compilers ignore both keys.
+obligation at `line` and `column` false (targets §5.2).
+`honki` judges only such proof-phase cases; compilers ignore `witness`.
 
 ## Baselines
 

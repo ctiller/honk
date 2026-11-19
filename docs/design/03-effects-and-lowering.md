@@ -54,7 +54,8 @@ inferred from the arguments (language §7.7).
   for a member `entries` that no index type names.
 * The implicit `Check` and `Abort` capabilities (§3.3), and the implicit
   capability of `return … from` (language §7.9), are always permitted and are
-  omitted from written rows.
+  omitted by default from written rows (naming `Check` or `Abort` explicitly in
+  a written row is allowed and redundant).
 * A **capability group** names a set of capabilities for rows:
   `capability Os = { Stdio, Fs, Env, Process, Clock, Random };`. A group in
   a row stands for its members; a group may name other groups.

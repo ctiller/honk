@@ -21,8 +21,7 @@ applies it is an owned `u8[>..]` and valid.
 Evidence: `honki check` exits 0 on the first (`honki run` prints
 `count 3`); on the second it reports at the case's position (15:21) "the
 block's value is a slice rooted at a temporary, which does not outlive
-it". `docs/findings/case-owned-join-branch-temporary.md` asks the
-neighbouring question for an owned destination.
+it".
 
 Fix: settle whether a string literal branch is a slice under rule 7 (the
 first case is an error, or becomes an ok case); give both cases a message
