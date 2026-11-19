@@ -17,6 +17,9 @@ impl Inliner {
         opt.ast.nodes[r].constant_zero_divisor = opt.ast.nodes[n].constant_zero_divisor;
         opt.ast.nodes[r].no_value = opt.ast.nodes[n].no_value;
         opt.ast.nodes[r].expansion_trace = opt.ast.nodes[n].expansion_trace.clone();
+        if opt.ast.surface.temp_refs.contains(&n) {
+            opt.ast.surface.temp_refs.insert(r);
+        }
 
         self.cp_depth -= 1;
         if self.cp_depth == 0 {

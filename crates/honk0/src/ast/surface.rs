@@ -11,6 +11,12 @@ pub struct CapabilityOp {
     pub args: Vec<TypeId>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PoolInstallation {
+    pub spec: super::FnSpecId,
+    pub bindings: Vec<(super::VarDefId, String)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
     /// Where each `with` writes its handler's or capability's name.
@@ -69,6 +75,8 @@ pub struct Surface {
     pub borrowed_pools: HashMap<String, String>,
     /// The ambient capability each region-bound pool slot belongs to.
     pub pool_capabilities: HashMap<String, String>,
+    /// Outer bindings to judge at a handler installation after specialization.
+    pub pool_installations: HashMap<NodeId, PoolInstallation>,
     /// Defaults written out at a call (their copy), and that call.
     pub spelled_defaults: Vec<(NodeId, NodeId)>,
     /// For a rendering call (`print`, `str`, `format`) inside a `with`:

@@ -432,6 +432,7 @@ pub(super) fn is_linear(ast: &Ast, t: TypeId) -> bool {
 
 pub fn check(ast: &mut Ast) {
     if !ast.diagnostics.is_empty() {
+        super::pool_regions::check_liveness(ast);
         return;
     }
     let mut checker = Check {
@@ -467,14 +468,18 @@ pub fn check(ast: &mut Ast) {
     checker.collecting = false;
     checker.errors.clear();
     let mut liveness = super::resource_liveness::Liveness::new(ast, &checker.addresses);
-    for spec in ast.fnspecs.iter() {
-        if ast.surface.resource_borrow_functions.contains(&spec.id)
-            && let Some(body) = spec.body
-        {
-            liveness.function(body);
-        }
+    let mut roots = super::pool_regions::roots(ast);
+    roots.extend(
+        ast.fnspecs
+            .iter()
+            .filter(|s| ast.surface.resource_borrow_functions.contains(&s.id))
+            .filter_map(|s| s.body),
+    );
+    for body in roots {
+        liveness.function(body);
     }
     checker.live_after = liveness.after;
+    let pool_errors = liveness.pool_errors;
     for spec in ast.fnspecs.iter() {
         // Program run/abandon bodies implement primitive handle discharge.
         let f = &ast.functions[spec.sf];
@@ -492,6 +497,7 @@ pub fn check(ast: &mut Ast) {
         }
     }
     let mut errors = checker.errors;
+    errors.extend(pool_errors);
     errors.sort_by_key(|(l, _)| (l.file_idx, l.line, l.col));
     errors.dedup_by(|a, b| {
         a.0.file_idx == b.0.file_idx && a.0.line == b.0.line && a.0.col == b.0.col && a.1 == b.1

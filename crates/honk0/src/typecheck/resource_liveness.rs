@@ -17,8 +17,48 @@ pub(super) struct Liveness<'a> {
     ast: &'a Ast,
     addresses: &'a HashMap<NodeId, super::resource_slots::Targets>,
     pub after: HashMap<NodeId, Live>,
+    pub pool_errors: Vec<(crate::diag::Line, String)>,
     entries: HashMap<NodeId, Live>,
     active: HashSet<NodeId>,
+}
+
+/// Include continuations of resolved callers of the selected bodies.
+pub(super) fn caller_roots(ast: &Ast, mut roots: HashSet<NodeId>) -> HashSet<NodeId> {
+    if roots.is_empty() {
+        return roots;
+    }
+    loop {
+        let mut grew = false;
+        for body in ast.fnspecs.iter().filter_map(|s| s.body) {
+            if roots.contains(&body) {
+                continue;
+            }
+            let mut work = vec![body];
+            let mut seen = HashSet::new();
+            while let Some(n) = work.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if matches!(
+                    ast.nodes[n].kind,
+                    NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
+                ) {
+                    continue;
+                }
+                if let Some(info) = &ast.nodes[n].call_info {
+                    let called = info.spec.and_then(|s| ast.fnspecs[s].body).or(info.fv_body);
+                    if called.is_some_and(|b| roots.contains(&b)) {
+                        grew |= roots.insert(body);
+                        break;
+                    }
+                }
+                crate::clone::children(ast, n, |c| work.push(c));
+            }
+        }
+        if !grew {
+            return roots;
+        }
+    }
 }
 
 impl<'a> Liveness<'a> {
@@ -30,6 +70,7 @@ impl<'a> Liveness<'a> {
             ast,
             addresses,
             after: HashMap::new(),
+            pool_errors: Vec::new(),
             entries: HashMap::new(),
             active: HashSet::new(),
         }
@@ -202,7 +243,23 @@ impl<'a> Liveness<'a> {
         }
     }
 
-    fn eval(&mut self, n: NodeId, mut live: Live, targets: &Targets) -> Live {
+    fn eval(&mut self, n: NodeId, live: Live, targets: &Targets) -> Live {
+        let before = self.eval_inner(n, live, targets);
+        if let Some(installation) = self.ast.surface.pool_installations.get(&n) {
+            for (var, cap) in &installation.bindings {
+                if before.iter().any(|p| p.0 == *var) {
+                    let name = &self.ast.vardefs[*var].name;
+                    self.pool_errors.push((
+                        crate::clone::loc_of_node(self.ast, n).0,
+                        format!("nested handler for {cap} while {name} names the outer pool and is still live (§3.7)"),
+                    ));
+                }
+            }
+        }
+        before
+    }
+
+    fn eval_inner(&mut self, n: NodeId, mut live: Live, targets: &Targets) -> Live {
         self.after
             .entry(n)
             .or_default()
@@ -250,7 +307,7 @@ impl<'a> Liveness<'a> {
                 let replace = op == TType::DotAssign
                     || self.ast.nodes[lhs]
                         .expr_type
-                        .is_none_or(|t| !self.ast.types[t].is_ref_or_slice());
+                        .is_some_and(|t| !self.ast.types[t].is_ref_or_slice());
                 if replace {
                     let places = self.places(lhs);
                     if places.len() == 1 && !self.addresses.get(&lhs).is_some_and(|t| t.unknown) {

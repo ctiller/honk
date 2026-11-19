@@ -70,6 +70,10 @@ impl TypeCheck<'_> {
         if installed.is_empty() {
             return;
         }
+        let Some(spec) = self.cur_real_frame().spec else {
+            return;
+        };
+        let mut bindings = Vec::new();
         for v in self.vars.clone() {
             let name = self.ast.vardefs[v].name.clone();
             if self.ast.surface.borrowed_pools.contains_key(&name) {
@@ -85,13 +89,15 @@ impl TypeCheck<'_> {
                 let Some(cap) = self.ast.surface.pool_capabilities.get(global).cloned() else {
                     continue;
                 };
-                if installed.contains(&cap)
-                    && (self.mentions_name(b, &name, &mut HashSet::new()) || self.used_after(v))
-                {
-                    self.error(b, format!("nested handler for {cap} while {name} names the outer pool and is still live (§3.7)"));
+                if installed.contains(&cap) && !bindings.contains(&(v, cap.clone())) {
+                    bindings.push((v, cap));
                 }
             }
         }
+        self.ast
+            .surface
+            .pool_installations
+            .insert(b, crate::ast::surface::PoolInstallation { spec, bindings });
     }
 
     pub fn check_pool_destination(&mut self, ty: Option<TypeId>, depth: i32, _at: NodeId) {
@@ -145,4 +151,45 @@ impl TypeCheck<'_> {
             self.check_pool_destination(ty, depth, at);
         }
     }
+}
+
+/// Only binding liveness runs on a rejected tree: absent type/call facts do
+/// not require instantiating types or running availability/borrow checking.
+pub(super) fn roots(ast: &Ast) -> HashSet<NodeId> {
+    let seeds = ast
+        .surface
+        .pool_installations
+        .values()
+        .filter(|p| !p.bindings.is_empty())
+        .filter_map(|p| ast.fnspecs[p.spec].body)
+        .collect();
+    super::resource_liveness::caller_roots(ast, seeds)
+}
+pub(super) fn check_liveness(ast: &mut Ast) {
+    let addresses = std::collections::HashMap::new();
+    let roots = roots(ast);
+    if roots.is_empty() {
+        return;
+    }
+    let mut live = super::resource_liveness::Liveness::new(ast, &addresses);
+    for body in roots {
+        live.function(body);
+    }
+    let errors = live.pool_errors;
+    for (at, message) in errors {
+        if !ast.diagnostics.iter().any(|d| {
+            d.file_idx == at.file_idx
+                && d.line == at.line
+                && d.col == at.col
+                && d.message == message
+        }) {
+            ast.report(crate::diag::Diagnostic::new(
+                at.file_idx,
+                at.line,
+                at.col,
+                message,
+            ));
+        }
+    }
+    ast.diagnostics.sort_by_key(|d| (d.file_idx, d.line, d.col));
 }
