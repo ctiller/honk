@@ -596,6 +596,11 @@ impl<'a> TypeCheck<'a> {
                             base: k.base,
                             path: k.path.clone(),
                             at: k.at.min(l.at),
+                            dirty: match (&k.dirty, &l.dirty) {
+                                (None, d) | (d, None) => d.clone(),
+                                (Some(x), Some(y)) if x == y => Some(x.clone()),
+                                _ => Some("*".to_string()),
+                            },
                         });
                     }
                 }

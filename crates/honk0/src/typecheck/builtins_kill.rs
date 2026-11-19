@@ -230,8 +230,43 @@ impl<'a> TypeCheck<'a> {
                 path.push_str(name);
                 true
             }
+            // An element of a fixed-size array value at a constant index.
+            NodeKind::Index { obj, idx } => {
+                let NodeKind::IntLit { val, .. } = self.ast.nodes[*idx].kind else {
+                    return false;
+                };
+                let Some(ot) = self.ast.nodes[*obj].expr_type else {
+                    return false;
+                };
+                if !matches!(
+                    self.ast.types[ot].kind,
+                    TypeKind::Array {
+                        akind: ArrayKind::Fixed,
+                        size,
+                        ..
+                    } if val >= 0 && val < size
+                ) || !self.kill_path(*obj, base, path)
+                {
+                    return false;
+                }
+                path.push_str(&format!("[{val}]"));
+                true
+            }
             _ => false,
         }
+    }
+
+    /// The kill path assignment `lhs` stores into, while its value is
+    /// checked (§5.1 emptied holders).
+    pub fn set_store_path(&mut self, lhs: NodeId) -> Option<(VarDefId, String)> {
+        let mut base = None;
+        let mut path = String::new();
+        let now = if self.kill_path(lhs, &mut base, &mut path) {
+            base.map(|b| (b, path))
+        } else {
+            None
+        };
+        std::mem::replace(&mut self.store_path, now)
     }
 
     pub fn note_kill(
@@ -273,11 +308,24 @@ impl<'a> TypeCheck<'a> {
         self.cur
             .kills
             .retain(|k| !(k.container == Some(container) && k.base == Some(b) && k.path == path));
+        // An emptying of the holder whose only stores since were under this
+        // path holds again from here: those stores are overwritten (§5.1).
+        for k in &mut self.cur.kills {
+            if k.container == Some(container)
+                && k.base == Some(b)
+                && path_within(&path, &k.path)
+                && k.dirty.as_ref().is_some_and(|d| path_within(d, &path))
+            {
+                k.at = at;
+                k.dirty = None;
+            }
+        }
         self.cur.kills.push(Kill {
             container: Some(container),
             base: Some(b),
             path,
             at,
+            dirty: None,
         });
     }
 
@@ -357,6 +405,23 @@ impl<'a> TypeCheck<'a> {
             }
             if !tc.can_hold_view_into(ft, arr) {
                 return true;
+            }
+            // A fixed-size array, element by element.
+            if let TypeKind::Array {
+                akind: ArrayKind::Fixed,
+                sub,
+                size,
+                ..
+            } = tc.ast.types[ft].kind
+            {
+                if size < 0 {
+                    return false;
+                }
+                let et = tc.load_type(sub);
+                return (0..size).all(|i| {
+                    let subpath = format!("{path}[{i}]");
+                    emptied(tc, c, base, arr, since, et, &subpath)
+                });
             }
             if !matches!(tc.ast.types[ft].kind, TypeKind::Struct { .. }) {
                 return false;
@@ -651,4 +716,10 @@ impl<'a> TypeCheck<'a> {
         self.shrunkclass = saved_shrunkclass;
         self.shrunkclasstype = saved_shrunkclasstype;
     }
+}
+
+/// Whether kill path `p` is `outer` or lies under it (`.a[1].r` under `.a`).
+fn path_within(p: &str, outer: &str) -> bool {
+    p.strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
 }

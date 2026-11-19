@@ -246,7 +246,9 @@ impl<'a> TypeCheck<'a> {
             lv.var.is_some() && self.is_ref_or_slice(target),
             lv.prov.reached,
         );
+        let saved_store_path = self.set_store_path(lhs);
         let v = self.check_assigned_value(a, target, arr, &built, dest);
+        self.store_path = saved_store_path;
         self.note_kill(lhs, &lv.prov.roots, Some(target), &v, killat);
 
         if let Some(vd) = lv.var {
@@ -339,7 +341,9 @@ impl<'a> TypeCheck<'a> {
             }
             wasplain = v.ty.is_some_and(|vt| self.is_plain_ref(vt));
             self.check_pool_transfer(v.ty, target, lhs);
+            let saved_store_path = self.set_store_path(lhs);
             self.must_fit(&mut v, rhs, target);
+            self.store_path = saved_store_path;
             self.check_pool_store(v.ty, lhs);
             self.curdst = saved_curdst;
             self.constslot = saved_constslot;

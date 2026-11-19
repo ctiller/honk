@@ -187,6 +187,9 @@ pub struct Kill {
     pub base: Option<VarDefId>,
     pub path: String,
     pub at: usize,
+    /// The path of the container stored into since `at`, if any (`*` for
+    /// several or one not known), which a later emptying may cover.
+    pub dirty: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -630,6 +633,9 @@ pub struct TypeCheck<'a> {
     pub shrunkclasstype: Option<TypeId>,
     pub rebuilding: bool,
     pub shrink_by_path: bool,
+    /// The holder path the assignment being checked stores into: its base
+    /// and kill path (§5.1 emptied holders).
+    pub store_path: Option<(VarDefId, String)>,
     pub cyclerounds: Vec<CycleRound>,
     pub retvalnode: Option<NodeId>,
     pub namedresultuses: Vec<NamedResultUse>,

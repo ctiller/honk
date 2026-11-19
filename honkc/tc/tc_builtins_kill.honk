@@ -295,8 +295,76 @@ fn kill_path(n: i64, base: i64&, path: i64&) -> bool {
             path = core::intern(t);
             return true;
         },
+        // An element of a fixed-size array value at a constant index.
+        Index ix => {
+            var iv: i64 = -1;
+            match core::Core::nodes()[ix.idx].kind {
+                IntLit il => { iv = il.val; },
+                _ => { return false; },
+            }
+            let ot = core::Core::nodes()[ix.obj].expr_type;
+            if ot < 0 || iv < 0 { return false; }
+            var ok = false;
+            match core::Core::types()[ot].kind {
+                Array a => { ok = a.akind == core::ArrayKind.Fixed && iv < a.size; },
+                _ => {},
+            }
+            if !ok || !tc::kill_path(ix.obj, base, path) { return false; }
+            path = core::intern(f"{core::text(path)}[{iv}]");
+            return true;
+        },
         _ => { return false; },
     }
+}
+
+// Whether kill path `p` is `outer` or lies under it (`.a[1].r` under `.a`).
+fn path_within(p: const u8[:], outer: const u8[:]) -> bool {
+    if p.len < outer.len || p[..outer.len] != outer { return false; }
+    return p.len == outer.len || p[outer.len] == '.' || p[outer.len] == '[';
+}
+
+// Sets the kill path assignment `lhs` stores into while its value is
+// checked (§5.1 emptied holders); returns the one before, as
+// (on, base, path).
+fn set_store_path(lhs: i64) -> bool, i64, i64 {
+    let on0 = tc::Tc::st().store_path_on;
+    let b0 = tc::Tc::st().store_base;
+    let p0 = tc::Tc::st().store_path;
+    var base: i64 = -1;
+    var path: i64 = 0;
+    let on = tc::kill_path(lhs, base, path) && base >= 0;
+    tc::Tc::st().store_path_on = on;
+    tc::Tc::st().store_base = base;
+    tc::Tc::st().store_path = path;
+    return on0, b0, p0;
+}
+
+fn restore_store_path(on: bool, b: i64, p: i64) {
+    tc::Tc::st().store_path_on = on;
+    tc::Tc::st().store_base = b;
+    tc::Tc::st().store_path = p;
+}
+
+// A store into a container marks the emptyings of it (§5.1): with the
+// path the assignment being checked stores into, or `*`.
+fn mark_kills_dirty(container: i64) {
+    let kills = tc::Tc::st().cur.kills;
+    var changed = false;
+    for i in 0..arena_span::len(kills) {
+        if arena_span::at(tc::Tc::kills(), kills, i).container == container { changed = true; }
+    }
+    if !changed { return; }
+    let star = core::intern("*");
+    var out = arena_span::empty<Kill>();
+    for i in 0..arena_span::len(kills) {
+        var k = arena_span::at(tc::Tc::kills(), kills, i);
+        if k.container == container {
+            let d = if tc::Tc::st().store_path_on && k.base == tc::Tc::st().store_base { tc::Tc::st().store_path } else { star };
+            k.dirty = if k.dirty < 0 || k.dirty == d { d } else { star };
+        }
+        out = arena_span::push(tc::Tc::kills(), out, k);
+    }
+    tc::Tc::st().cur.kills = out;
 }
 
 fn note_kill(lval: i64, loc: core::Roots, target: i64, v: core::Val, atn: i64) {
@@ -316,13 +384,22 @@ fn note_kill(lval: i64, loc: core::Roots, target: i64, v: core::Val, atn: i64) {
     let kills = tc::Tc::st().cur.kills;
     var kept = arena_span::empty<Kill>();
     for i in 0..arena_span::len(kills) {
-        let k = arena_span::at(tc::Tc::kills(), kills, i);
+        var k = arena_span::at(tc::Tc::kills(), kills, i);
         if !(k.container == container && k.base == b && k.path == path) {
+            // An emptying of the holder whose only stores since were under
+            // this path holds again from here: those stores are
+            // overwritten (§5.1).
+            if k.container == container && k.base == b && k.dirty >= 0
+                && path_within(core::text(path), core::text(k.path))
+                && path_within(core::text(k.dirty), core::text(path)) {
+                k.at = atn;
+                k.dirty = -1;
+            }
             kept = arena_span::push(tc::Tc::kills(), kept, k);
         }
     }
     tc::Tc::st().cur.kills = arena_span::push(tc::Tc::kills(), kept,
-        Kill { container: container, base: b, path: path, at: atn });
+        Kill { container: container, base: b, path: path, at: atn, dirty: -1 });
 }
 
 // The base a kill's container resolves to, for comparison with `base`.
@@ -376,6 +453,21 @@ fn kf_emptied(c: i64, base: i64, arr: i64, since: i64&, ft: i64, path: i64) -> b
         return true;
     }
     if !tc::can_hold_view_into(ft, arr) { return true; }
+    // A fixed-size array, element by element.
+    match core::Core::types()[ft].kind {
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed {
+                if a.size < 0 { return false; }
+                let et = tc::load_type(a.sub);
+                for i in 0..a.size {
+                    let sub = core::intern(f"{core::text(path)}[{i}]");
+                    if !tc::kf_emptied(c, base, arr, since, et, sub) { return false; }
+                }
+                return true;
+            }
+        },
+        _ => {},
+    }
     if !bk_is_struct(ft) { return false; }
     let si = tc::get_struct_inst(ft);
     let ftypes = core::Core::structinsts()[si].ftypes;
