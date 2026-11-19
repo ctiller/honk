@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Metamorphic check of honki's verdicts (the proposal's D5-D7): each
+transform below rewrites every case under tests/ into a program the
+specification judges alike, and any case whose `honki check` verdict
+changes is printed. Exit status 1 when one does.
+
+  reorder  top-level declarations in reverse order, imports, namespace
+           and globals (initialized in declaration order, language §11.1)
+           kept in place; compared as accepted, rejected or undefined,
+           since the first error follows source order (tools §7.2)
+  append   an uncalled declaration appended; same first line and status
+  cycle    an uncalled 10-parameter rotating cycle appended, its names
+           fresh (shadow tests reused ones); likewise
+  guard    `guard c else { s3 } s2` as `if c { s2 } else { s3 }`, and
+           `guard c; s2` as `if c { s2 }` (language §6.4); compared as
+           reorder is, since the two forms' messages may differ
+  unguard  the reverse: a block's last statement `if c { s2 }` as
+           `guard c; s2`
+  shadow   an uncalled function appended whose parameters, locals and
+           nested functions reuse every top-level name (language §11.1)
+  rename   every parameter name renamed throughout the file; same status
+           and message, the names mapped back
+
+usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
+Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
+HONK_CAPPED is set: every run on this host is capped (rules/README.md).
+"""
+import os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+R = Path(__file__).resolve().parents[2]
+TOPKW = {"fn", "struct", "enum", "type", "let", "atomic", "import", "namespace",
+         "capability", "handler", "proof", "program", "extern", "export", "pub",
+         "spec", "verified", "tracked", "root", "property"}
+CONTEXTUAL = {"result", "it", "self", "old", "forall", "exists", "with", "excl", "append",
+              "disjoint", "tracked", "effect", "capability", "handler", "proof", "spec", "by",
+              "requires", "ensures", "decreases", "invariant", "program", "unwind", "resume",
+              "become", "atomic", "root", "pub", "calc", "reveal", "hide", "stack", "from",
+              "upto", "property", "verified", "discharge", "sorry", "fuzz", "runtime_check", "std"}
+CYCLE = """
+fn zz_rot(zz_a: const u8[:], zz_b: const u8[:], zz_c: const u8[:], zz_d: const u8[:], zz_e: const u8[:], zz_g: const u8[:], zz_h: const u8[:], zz_i: const u8[:], zz_j: const u8[:], zz_k: const u8[:], zz_n: i64) -> const u8[:] {
+    if zz_n == 0 { return zz_a; }
+    return zz_rot(zz_b, zz_c, zz_d, zz_e, zz_g, zz_h, zz_i, zz_j, zz_k, zz_a, zz_n - 1);
+}
+"""
+CHAR = re.compile(r"'(\\.[^']*|[^\\'\n])'")
+PLAIN = "\nfn zz_unused(n: i64) -> i64 { return n + 1; }\n"
+
+
+def split_front(s):
+    """(frontmatter, body): the frontmatter runs to its closing `---` line."""
+    if not s.startswith("---\n"):
+        return "", s
+    i = s.find("\n---\n", 3)
+    return ("", s) if i < 0 else (s[:i + 5], s[i + 5:])
+
+
+def scan(s):
+    """A mask of s: True where a byte is code (not comment, string or char)."""
+    code = [True] * len(s)
+    i, n = 0, len(s)
+
+    def string(i, f):   # from the opening quote; returns the index after
+        code[i] = False
+        j = i + 1
+        while j < n and s[j] != '"':
+            if s[j] == "\\" or (f and s.startswith("{{", j)):
+                code[j:j + 2] = [False] * len(code[j:j + 2])
+                j += 2
+                continue
+            if f and s[j] == "{":
+                j = hole(j + 1)
+                continue
+            code[j] = False
+            j += 1
+        if j < n:
+            code[j] = False
+        return j + 1
+
+    def hole(j):   # inside an f-string's `{`; returns the index after its `}`
+        d = 1
+        while j < n:
+            c = s[j]
+            if c == '"':
+                j = string(j, s[j - 1:j] == "f")
+                continue
+            m = CHAR.match(s, j) if c == "'" else None
+            if m:
+                code[j:m.end()] = [False] * (m.end() - j)
+                j = m.end()
+                continue
+            if c == "{":
+                d += 1
+            elif c == "}":
+                d -= 1
+                if d == 0:
+                    return j + 1
+            j += 1
+        return j
+
+    while i < n:
+        c = s[i]
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+        elif s.startswith("/*", i):
+            d, j = 1, i + 2
+            while j < n and d:
+                if s.startswith("/*", j):
+                    d, j = d + 1, j + 2
+                elif s.startswith("*/", j):
+                    d, j = d - 1, j + 2
+                else:
+                    j += 1
+        elif s.startswith('"""', i):
+            j = s.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+        elif c == '"':
+            f = i > 0 and s[i - 1] == "f" and not (i > 1 and (s[i - 2].isalnum() or s[i - 2] == "_"))
+            i = string(i, f)
+            continue
+        elif c == "'":
+            m = CHAR.match(s, i)
+            if not m:
+                i += 1
+                continue
+            j = m.end()
+        else:
+            i += 1
+            continue
+        for x in range(i, min(j, n)):
+            code[x] = False
+        i = j
+    return code
+
+
+def lines_with_depth(s, code):
+    """[(line start offset, brace depth there)] over s."""
+    out, d = [(0, 0)], 0
+    for i, c in enumerate(s):
+        if code[i] and c in "{([":
+            d += 1
+        elif code[i] and c in "})]":
+            d -= 1
+        elif c == "\n":
+            out.append((i + 1, d))
+    return out
+
+
+def chunks(body):
+    """The top-level declarations: [(first word, text)], after a prefix."""
+    code = scan(body)
+    starts = []
+    for off, d in lines_with_depth(body, code):
+        m = re.match(r"[a-z_]+", body[off:])
+        if d == 0 and m and m.group(0) in TOPKW and code[off]:
+            starts.append((off, m.group(0)))
+    if not starts:
+        return body, []
+    pre = body[:starts[0][0]]
+    out = []
+    for k, (off, w) in enumerate(starts):
+        end = starts[k + 1][0] if k + 1 < len(starts) else len(body)
+        t = body[off:end]
+        out.append((w, t if t.endswith("\n") else t + "\n"))
+    return pre, out
+
+
+def module_attr(body):
+    return re.search(r"(?m)^verified(\([^)]*\))?\s*;", body) is not None
+
+
+def t_reorder(src):
+    front, body = split_front(src)
+    if module_attr(body):
+        return None
+    pre, cs = chunks(body)
+    pinned = {"import", "namespace", "let", "atomic"}
+    mov = [t for w, t in cs if w not in pinned]
+    if len(mov) < 2:
+        return None
+    mov.reverse()
+    out = [t if w in pinned else mov.pop(0) for w, t in cs]
+    return front + pre + "".join(out)
+
+
+def appender(decl):
+    def t(src):   # (a file ending mid-line may end in an open literal)
+        front, body = split_front(src)
+        return None if module_attr(body) or not src.endswith("\n") else src + decl
+    return t
+
+
+def block_end(s, code, i):
+    """The index of the `}` closing the block open at i, or -1."""
+    d = 0
+    for j in range(i, len(s)):
+        if code[j] and s[j] == "{":
+            d += 1
+        elif code[j] and s[j] == "}":
+            d -= 1
+            if d == 0:
+                return j
+    return -1
+
+
+def stmt_end(s, code, i):
+    """The end of the statement at i: past its `;` or its final `}`."""
+    d = 0
+    for j in range(i, len(s)):
+        if not code[j]:
+            continue
+        if s[j] in "{([":
+            d += 1
+        elif s[j] in "})]":
+            d -= 1
+            if d < 0:
+                return -1
+        elif s[j] == ";" and d == 0:
+            return j + 1
+        elif s[j] == "\n" and d == 0 and s[i:j].rstrip().endswith("}"):
+            return j
+    return -1
+
+
+def t_guard(src):
+    """One guard per file, the first that is a whole line's statement."""
+    front, body = split_front(src)
+    code = scan(body)
+    for m in re.finditer(r"(?m)^([ \t]*)guard (?!let )", body):
+        i = m.start(0) + len(m.group(1))
+        if not code[i]:
+            continue
+        e = stmt_end(body, code, i)
+        if e < 0:
+            continue
+        stmt = body[i:e]
+        # the rest of the enclosing block: up to the `}` that closes it
+        d, j = 0, e
+        while j < len(body):
+            if code[j] and body[j] in "{([":
+                d += 1
+            elif code[j] and body[j] in "})]":
+                if d == 0:
+                    break
+                d -= 1
+            j += 1
+        if j >= len(body) or body[j] != "}":
+            continue
+        rest = body[e:j]
+        sc = scan(stmt)
+        k = next((x for x in range(len(stmt)) if sc[x] and stmt.startswith(" else {", x)
+                  and block_end(stmt, sc, x + 6) == len(stmt.rstrip()) - 1), -1)
+        if k >= 0:
+            cond, els = stmt[6:k], stmt[k + 1:].rstrip()
+            new = f"if {cond} {{{rest}}} {els}"
+        elif stmt.rstrip().endswith(";") and "{" not in stmt:
+            new = f"if {stmt[6:].rstrip()[:-1]} {{{rest}}}"
+        else:
+            continue
+        return front + body[:i] + new + "\n" + body[j:]
+    return None
+
+
+def t_unguard(src):
+    """A block's last statement `if c { s2 }`, no else, as `guard c; s2`."""
+    front, body = split_front(src)
+    code = scan(body)
+    for m in re.finditer(r"(?m)^([ \t]*)if (?!let )[^\n{]*\{[ \t]*\n", body):
+        i = m.start(0) + len(m.group(1))
+        if not code[i]:
+            continue
+        o = m.end(0) - 1
+        while body[o] != "{":
+            o -= 1
+        c = block_end(body, code, o)
+        if c < 0:
+            continue
+        after = body[c + 1:]
+        if not re.match(r"[ \t]*\n[ \t]*\}", after):
+            continue
+        inner = body[o + 1:c]
+        if not inner.strip() or not inner.rstrip().endswith((";", "}")):
+            continue
+        cond = body[i + 3:o].strip()
+        return front + body[:i] + f"guard {cond};" + inner + body[c:c] + body[c + 1:]
+    return None
+
+
+def idents(s, code):
+    for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", s):
+        if code[m.start()] and s[m.end():m.end() + 1] != '"' and (m.start() == 0 or not (s[m.start() - 1].isalnum() or s[m.start() - 1] in "_'")):
+            yield m
+
+
+def t_shadow(src):
+    front, body = split_front(src)
+    if module_attr(body):
+        return None
+    names = []
+    for w, t in chunks(body)[1]:
+        m = re.match(r"(?:pub\s+)?(?:spec\s+|export\s+(?:\"[^\"]*\"\s+)?)?(?:fn|let|atomic|struct|enum|type|tracked\s+struct|root\s+struct|program)\s+([A-Za-z_][A-Za-z0-9_]*)\b(?!::)", t)
+        if m and m.group(1) not in names and m.group(1) not in CONTEXTUAL:
+            names.append(m.group(1))
+    if not names or not src.endswith("\n"):
+        return None
+    ps = ", ".join(f"{n}: i64" for n in names)
+    body2 = "".join(f"    {{ let {n} = 1; }}\n    {{ fn {n}() -> i64 {{ 0 }} }}\n" for n in names)
+    return src + f"\nfn zz_shadow({ps}) -> i64 {{\n{body2}    return 0;\n}}\n"
+
+
+def t_rename(src):
+    front, body = split_front(src)
+    if re.search(r"(?m)^\s*import\s+(\.|\w+\s+from)", body):
+        return None
+    code = scan(body)
+    params = set()
+    for m in re.finditer(r"\bfn\s+[A-Za-z_:][A-Za-z0-9_:]*\s*(<[^(]*?>)?\s*\(", body):
+        if not code[m.start()]:
+            continue
+        d, j, seg = 1, m.end(), m.end()
+        while j < len(body) and d:
+            if code[j] and body[j] in "([{<":
+                d += body[j] != "<"
+            elif code[j] and body[j] in ")]}":
+                d -= 1
+            if (d == 1 and code[j] and body[j] == ",") or d == 0:
+                pm = re.match(r"\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)", body[seg:j])
+                if pm:
+                    params.add(pm.group(1))
+                seg = j + 1
+            j += 1
+    bad = set(CONTEXTUAL)
+    for m in idents(body, code):
+        n, a, z = m.group(0), m.start(), m.end()
+        if (a > 0 and body[a - 1] == ".") or body[z:z + 1] == "(" or body[z:z + 2] == "::" or (a > 1 and body[a - 2:a] == "::"):
+            bad.add(n)
+    ren = {n for n in params if n not in bad and not n.startswith("_")}
+    if not ren:
+        return None
+    out, last = [], 0
+    for m in idents(body, code):
+        if m.group(0) in ren:
+            out.append(body[last:m.end()] + "_zq")
+            last = m.end()
+    out.append(body[last:])
+    return front + "".join(out)
+
+
+TRANSFORMS = {"reorder": t_reorder, "append": appender(PLAIN), "cycle": appender(CYCLE),
+              "guard": t_guard, "unguard": t_unguard, "shadow": t_shadow, "rename": t_rename}
+# how a transform's verdict is compared: class only, message without
+# position, or the whole first line
+MODE = {"reorder": "class", "append": "line", "cycle": "line", "guard": "class",
+        "unguard": "class", "shadow": "line", "rename": "msg"}
+
+
+def verdict(honki, f, root):
+    try:
+        p = subprocess.run([honki, "check", str(f), "--stdlib", str(R / "stdlib")], cwd=f.parent,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20, text=True,
+                           errors="replace")
+        rc, out = p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    lines = [l for l in out.splitlines() if ": warning: " not in l and l.strip()]
+    first = lines[0] if lines else ""
+    first = first.replace(str(f.parent) + "/", "").replace(f.name, "<case>").replace(str(root) + "/", "").replace(str(R) + "/", "")
+    return str(rc), first
+
+
+def same(mode, a, b):
+    (ra, la), (rb, lb) = a, b
+    if mode == "class":
+        return ra == rb
+    strip = lambda l: re.sub(r"^<case>:\d+:\d+: ", "", l).replace("_zq", "")
+    if mode == "msg":
+        return ra == rb and strip(la) == strip(lb)
+    return a == b
+
+
+def main(argv):
+    if not os.environ.get("HONK_CAPPED"):
+        cap = R / "build/cap.sh"
+        pre = [str(cap), "6G"] if cap.exists() else \
+            ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=6G", "-p", "MemorySwapMax=0"]
+        env = dict(os.environ, HONK_CAPPED="1")
+        os.execvpe(pre[0], pre + ["timeout", "7200", sys.executable, __file__] + argv, env)
+    honki, jobs, only, paths = str(R / "build/honki"), 8, list(TRANSFORMS), []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--honki", "--jobs", "--only"):
+            v = argv[i + 1]
+            if argv[i] == "--honki":
+                honki = str(Path(v).resolve())
+            elif argv[i] == "--jobs":
+                jobs = int(v)
+            else:
+                only = v.split(",")
+            i += 2
+        else:
+            paths.append(Path(argv[i]).resolve())
+            i += 1
+    paths = paths or [R / "tests"]
+    cases = sorted(c for p in paths for c in ([p] if p.is_file() else p.rglob("*.honk")))
+    cases = [c for c in cases if not re.search(r'(?m)^expect:\s*"(helper|tool)"', c.read_text(errors="replace"))]
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        work = []   # (transform, case, transformed path)
+        copied = set()
+        for t in only:
+            (tmp / t).mkdir()
+            for e in R.iterdir():   # paths like ../../ports/x resolve as in R
+                if e.name != "tests":
+                    (tmp / t / e.name).symlink_to(e)
+            for c in cases:
+                new = TRANSFORMS[t](c.read_text(errors="replace"))
+                if new is None:
+                    continue
+                d = tmp / t / c.relative_to(R).parent
+                if d not in copied:   # its helpers, for relative imports
+                    copied.add(d)
+                    shutil.copytree(c.parent, d, dirs_exist_ok=True)
+                f = d / c.name
+                f.write_text(new)
+                work.append((t, c, f))
+        with ThreadPoolExecutor(jobs) as ex:
+            base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
+            got = list(ex.map(lambda w: verdict(honki, w[2], tmp / w[0]), work))
+        diffs = 0
+        counts = {t: 0 for t in only}
+        for (t, c, f), v in zip(work, got):
+            counts[t] += 1
+            if not same(MODE[t], base[c], v):
+                diffs += 1
+                print(f"DIFF {t} {c.relative_to(R)}\n  orig: rc={base[c][0]} {base[c][1]}\n  {t}: rc={v[0]} {v[1]}")
+        print(f"{len(cases)} cases; " + ", ".join(f"{t} {counts[t]}" for t in only) + f"; {diffs} differ")
+        return 1 if diffs else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
