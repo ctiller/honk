@@ -401,7 +401,10 @@ impl<'a> TypeCheck<'a> {
                 );
             }
         } else if !argvals.is_empty() {
-            self.error(c, "a block with arguments needs named parameters (x => ...)");
+            self.error(
+                c,
+                "a block with arguments needs named parameters (x => ...)",
+            );
         }
         let mut ptypes = Vec::with_capacity(params.len());
         let c_line = self.ast.nodes[c].line;
