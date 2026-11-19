@@ -4,8 +4,10 @@
 field order at construction", so an `excl` member a default calls is an
 excl use there (`docs/design/03.7-capability-instances.md`). honki
 (`honki/check/literals.honk` `check_fields`) judges a default's shrinks
-at a construction only for a generic struct's first construction, where
-it checks the default. With `capability Data { fn zap() -> i64 excl; fn
+at a construction only where it checks the default: a generic struct's
+first instantiation, which need not be a construction (an uncalled
+`fn two(s: S<u8>) -> i64 { s.x }` declared before `main` takes it, and
+`main`'s `S<u8> {}` then goes unjudged). With `capability Data { fn zap() -> i64 excl; fn
 all() -> i64[>..<]&; }` (handler `Own(var data)`, `all` returning
 `data`), `let r .= Data::all()[0];` and `print(f"{r}")` after the
 construction, honki accepts each of these invalid programs:

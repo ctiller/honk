@@ -17,11 +17,10 @@ i++; } print(f"{GS[0]}");` is rejected at the call ("it shrinks GS2
 while GS is still used"). Fix: judge what a later pass copies (the
 loop's state joined until it stops changing) before dropping the view.
 
-Not seen at all, each accepted when `bs.clear()` runs before `GS[0]`
-is read (each needs a reject case): `fn later() { let GS2 = tmp[..];
-GS.append(GS2[..]); }`, `tmp` holding a view of `bs`; and `fn later() {
-GS.append(GS2[..]); }` called from `twice() { later();
-GS2.push(bs[0].name[..]); };` (`twice<{F}>` calling `F` twice).
+Not seen at all, accepted when `bs.clear()` runs before `GS[0]` is read
+(needs a reject case): `fn later() { GS.append(GS2[..]); }` called from
+`twice() { later(); GS2.push(bs[0].name[..]); };` (`twice<{F}>` calling
+`F` twice); the run prints the stale text.
 
 No case pins the accept of the straight-line form: `later();
 print(f"{GS[0]}");`, and `later(); GS2.clear(); print(f"{GS[0]}");`
