@@ -601,6 +601,23 @@ pub fn resolve_type_names(ast: &mut Ast) {
         }
     }
 
+    // `const` alone qualifies the first reference or slice built on the
+    // base type (§2.4): `A&` for `type A = const C;` is `const C&`.
+    for tid in 0..r.ast.types.len() {
+        let (TypeKind::Ref { sub, .. } | TypeKind::Slice { sub }) = r.ast.types[tid].kind else {
+            continue;
+        };
+        let st = &r.ast.types[sub];
+        if st.alias_use && st.cq && !crate::ast::types::is_ref_or_slice(st) {
+            let plain = r.ast.plain_of(sub);
+            r.ast.types[tid].cq = true;
+            match &mut r.ast.types[tid].kind {
+                TypeKind::Ref { sub, .. } | TypeKind::Slice { sub } => *sub = plain,
+                _ => {}
+            }
+        }
+    }
+
     for tid in 0..r.ast.types.len() {
         let (adt, name) = match &r.ast.types[tid].kind {
             TypeKind::Variant { adt, name, .. } => (*adt, name.clone()),

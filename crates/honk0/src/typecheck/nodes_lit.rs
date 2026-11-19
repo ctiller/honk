@@ -228,7 +228,12 @@ impl<'a> TypeCheck<'a> {
                 v.lvalue = matches!(self.ast.types[t].kind, TypeKind::Slice { .. });
                 if v.lvalue {
                     v.slot.set(Some(vd), true, None, false);
-                    v.slot.writable = v.prov.writable && !self.ast.vardefs[vd].copy_bind && !cq;
+                    // The variable's own slot, no more writable than its
+                    // binding (§9.5); but a slice declared `const` keeps its
+                    // elements read-only by its type (§2.4), and its slot
+                    // is writable (§4.4).
+                    v.slot.writable =
+                        (v.prov.writable || cq) && !self.ast.vardefs[vd].copy_bind && !constant;
                     v.hasslot = true;
                 }
             } else if self.ast.vardefs[vd].r#unsized {
