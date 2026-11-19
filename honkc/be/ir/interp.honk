@@ -1,0 +1,301 @@
+// The interpreter (demand/be_ir.honk): runs a function of a verified
+// module with an explicit frame stack (no recursion in the host), values
+// as bits in one register file, and a byte memory from MEM_BASE holding
+// the data objects and then each live call's stack slots. A function's
+// address (sym_addr) is FUNC_BASE + 16 * its id, outside memory, so
+// loading from it traps; call_indirect takes it back.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .interp_ops;
+
+let FUNC_BASE: i64 = 0x100000000;
+let MAX_FRAMES: i64 = 10000;
+let MAX_MEM: i64 = 64 << 20;
+
+struct Frame {
+    func: i64,
+    inst: i64,   // the instruction to run; a call while its callee runs
+    base: i64,   // the register of value vbase
+    vbase: i64,
+    sp: i64,   // memory's length before the frame's slots
+    fp: i64,   // the address of its slots
+}
+
+root struct Machine {
+    regs: u64[>..<] = [],
+    mem: u8[>..<] = [],
+    frames: Frame[>..<] = [],
+    slot_off: i64[>..<] = [],   // each slot's offset in its frame
+    frame_size: i64[>..<] = [],   // each function's
+    data_at: i64[>..<] = [],   // each data object's address
+    tmp: u64[>..<] = [],   // arguments in flight
+}
+
+fn align_up(x: i64, a: i64) -> i64 { return (x + a - 1) / a * a; }
+
+// Lays out the data objects and every function's slots.
+fn setup(m: Machine&) / { Ir } {
+    for d in 0..Ir::datas().len {
+        let dt = Ir::datas()[d];
+        let off = align_up(m.mem.len, dt.align);
+        m.mem.resize(off, 0);
+        m.data_at.push(MEM_BASE + off);
+        m.mem.append(Ir::bytes()[dt.init.first..dt.init.first + dt.init.n]);
+        m.mem.resize(off + dt.size, 0);
+    }
+    m.slot_off.resize(Ir::slots().len, 0);
+    for f in 0..Ir::funcs().len {
+        let fr = Ir::funcs()[f];
+        var size = 0;
+        for s in fr.sbase..fr.sbase + fr.nslots {
+            let sl = Ir::slots()[s];
+            size = align_up(size, sl.align);
+            m.slot_off[s] = size;
+            size += sl.size;
+        }
+        m.frame_size.push(size);
+    }
+}
+
+fn get(m: Machine&, fr: Frame, v: i64) -> u64 { return m.regs[fr.base + v - fr.vbase]; }
+fn set(m: Machine&, fr: Frame, v: i64, x: u64) { m.regs[fr.base + v - fr.vbase] = x; }
+
+// Enters function f with m.tmp as its arguments: 0, or why it cannot.
+fn enter(m: Machine&, f: i64) -> i64 / { Ir } {
+    let fr = Ir::funcs()[f];
+    if !fr.has_body { return RUN_EXTERN; }
+    if m.frames.len >= MAX_FRAMES { return TRAP_STK_OVF; }
+    let sp = m.mem.len;
+    let top = align_up(sp, 16);
+    if top + m.frame_size[f] > MAX_MEM { return TRAP_STK_OVF; }
+    m.mem.resize(top + m.frame_size[f], 0);
+    let base = m.regs.len;
+    m.regs.resize(base + fr.nvals, 0);
+    let entry = at(fr.layout, 0);
+    let ps = Ir::blocks()[entry].params;
+    for k in 0..ps.n { m.regs[base + at(ps, k) - fr.vbase] = m.tmp[k]; }
+    m.frames.push(Frame { func: f, inst: Ir::blocks()[entry].first, base: base, vbase: fr.vbase, sp: sp, fp: MEM_BASE + top });
+    return 0;
+}
+
+// Takes block call c from the top frame: its arguments, then its target.
+fn branch(m: excl Machine&, c: i64) / { Ir } {
+    let fr = m.frames[m.frames.len - 1];
+    let bc = Ir::calls()[c];
+    m.tmp.clear();
+    for k in 0..bc.args.n { m.tmp.push(get(m, fr, at(bc.args, k))); }
+    let ps = Ir::blocks()[bc.dest].params;
+    for k in 0..ps.n { set(m, fr, at(ps, k), m.tmp[k]); }
+    m.frames[m.frames.len - 1].inst = Ir::blocks()[bc.dest].first;
+}
+
+// Whether `size` bytes at addr lie in memory.
+fn in_mem(m: Machine&, addr: u64, size: i64) -> bool {
+    let lo = MEM_BASE as! u64;
+    return addr >= lo && addr - lo <= (m.mem.len as! u64) && (m.mem.len as! u64) - (addr - lo) >= (size as! u64);
+}
+
+fn load_bytes(m: Machine&, addr: u64, size: i64) -> u64 {
+    let off = (addr - (MEM_BASE as! u64)) as! i64;
+    var x: u64 = 0;
+    for k in 0..size { x |= (m.mem[off + k] as u64) << (8 * k); }
+    return x;
+}
+
+fn store_bytes(m: Machine&, addr: u64, size: i64, x: u64) {
+    let off = (addr - (MEM_BASE as! u64)) as! i64;
+    for k in 0..size { m.mem[off + k] = ((x >> (8 * k)) & 0xff) as! u8; }
+}
+
+// The function at address a, or -1.
+fn func_at(a: u64) -> i64 / { Ir } {
+    let base = FUNC_BASE as! u64;
+    if a < base || (a - base) % 16 != 0 || (a - base) / 16 >= (Ir::funcs().len as! u64) { return -1; }
+    return ((a - base) / 16) as! i64;
+}
+
+// Returns from the top frame with m.tmp's values; true when that was the
+// outermost frame.
+fn leave(m: excl Machine&) -> bool / { Ir } {
+    let fr = m.frames.pop();
+    m.regs.resize(fr.base);
+    m.mem.resize(fr.sp);
+    if m.frames.len == 0 { return true; }
+    let caller = m.frames[m.frames.len - 1];
+    let call = Ir::insts()[caller.inst];
+    for k in 0..call.results.n { set(m, caller, at(call.results, k), m.tmp[k]); }
+    m.frames[m.frames.len - 1].inst = call.next;
+    return false;
+}
+
+fn run(f: i64, args: const u64[:], results: u64[>..]&, fuel: i64) -> i64 / { Ir } {
+    var m = Machine {};
+    setup(m);
+    if args.len != Ir::sigs()[Ir::funcs()[f].sig].params.n { return RUN_BAD_CALL; }
+    m.tmp.append(args);
+    let entered = enter(m, f);
+    if entered != 0 { return entered; }
+    var steps = 0;
+    loop {
+        if steps >= fuel { return RUN_FUEL; }
+        steps++;
+        let code = step(excl m);
+        if code == RUN_RETURNED {
+            results.append(m.tmp);
+            return RUN_RETURNED;
+        }
+        if code > 0 { return code; }
+    }
+    return 0;
+}
+
+// The value operand k of instruction n, in the top frame.
+fn opnd(m: Machine&, fr: Frame, n: Inst, k: i64) -> u64 / { Ir } { return get(m, fr, at(n.args, k)); }
+
+// Runs the top frame's instruction: -1 to go on, RUN_RETURNED when the
+// outermost frame returned (its results in m.tmp), or a trap code.
+fn step(m: excl Machine&) -> i64 / { Ir } {
+    let fi = m.frames.len - 1;
+    let fr = m.frames[fi];
+    let n = Ir::insts()[fr.inst];
+    var r: u64 = 0;
+    var code = 0;
+    match n.op {
+        Iconst => { r = mask(n.ty, n.imm as! u64); },
+        F32const, F64const => { r = n.imm as! u64; },
+        Iadd, Isub, Imul, Umulhi, Smulhi, Sdiv, Udiv, Srem, Urem, Smin, Smax, Umin, Umax, Band, Bor, Bxor,
+        Ishl, Ushr, Sshr, Rotl, Rotr => {
+            let x, c = int_binary(n.op, n.ty, opnd(m, fr, n, 0), opnd(m, fr, n, 1));
+            r = x;
+            code = c;
+        },
+        SaddOverflow, UaddOverflow, SsubOverflow, UsubOverflow, SmulOverflow, UmulOverflow => {
+            let x, o = int_overflow(n.op, n.ty, opnd(m, fr, n, 0), opnd(m, fr, n, 1));
+            set(m, fr, at(n.results, 1), if o {
+                1
+            } else {
+                0
+            });
+            r = x;
+        },
+        Ineg, Iabs, Bnot, Clz, Ctz, Popcnt => { r = int_unary(n.op, n.ty, opnd(m, fr, n, 0)); },
+        Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fcopysign => { r = float_binary(n.op, n.ty, opnd(m, fr, n, 0), opnd(m, fr, n, 1)); },
+        Fneg, Fabs, Sqrt, Ceil, Floor, Trunc, Nearest => { r = float_unary(n.op, n.ty, opnd(m, fr, n, 0)); },
+        Icmp, Fcmp => {
+            let t = ty_of(at(n.args, 0));
+            let a = opnd(m, fr, n, 0);
+            let b = opnd(m, fr, n, 1);
+            let holds = if n.op == Op.Icmp {
+                icmp_holds(n.cc, t, a, b)
+            } else {
+                fcmp_holds(n.cc, t, a, b)
+            };
+            r = if holds {
+                1
+            } else {
+                0
+            };
+        },
+        Select => {
+            r = if opnd(m, fr, n, 0) != 0 {
+                opnd(m, fr, n, 1)
+            } else {
+                opnd(m, fr, n, 2)
+            };
+        },
+        Uextend, Sextend, Ireduce, Fpromote, Fdemote, FcvtToSint, FcvtToUint, FcvtToSintSat, FcvtToUintSat,
+        FcvtFromSint, FcvtFromUint, Bitcast => {
+            let x, c = convert_value(n.op, ty_of(at(n.args, 0)), n.ty, opnd(m, fr, n, 0));
+            r = x;
+            code = c;
+        },
+        Load => {
+            let addr = opnd(m, fr, n, 0) + (n.imm as! u64);
+            if !in_mem(m, addr, n.size) { return TRAP_HEAP_OOB; }
+            let x = load_bytes(m, addr, n.size);
+            r = if n.signed {
+                mask(n.ty, sx(be_ty_of_size(n.size), x) as! u64)
+            } else {
+                x
+            };
+        },
+        Store => {
+            let addr = opnd(m, fr, n, 1) + (n.imm as! u64);
+            if !in_mem(m, addr, n.size) { return TRAP_HEAP_OOB; }
+            store_bytes(m, addr, n.size, opnd(m, fr, n, 0));
+        },
+        StackAddr => { r = ((fr.fp + m.slot_off[n.ref]) as! u64) + (n.imm as! u64); },
+        FuncAddr => { r = (FUNC_BASE + 16 * n.ref) as! u64; },
+        DataAddr => { r = (m.data_at[n.ref] as! u64) + (n.imm as! u64); },
+        Call, CallIndirect => {
+            var callee = n.ref;
+            var skip = 0;
+            if n.op == Op.CallIndirect {
+                callee = func_at(opnd(m, fr, n, 0));
+                if callee < 0 || Ir::funcs()[callee].sig != Ir::sigrefs()[n.ref] { return RUN_BAD_CALL; }
+                skip = 1;
+            }
+            m.tmp.clear();
+            for k in skip..n.args.n { m.tmp.push(opnd(m, fr, n, k)); }
+            let c = enter(m, callee);
+            if c != 0 { return c; }
+            return -1;
+        },
+        Jump => {
+            branch(excl m, n.calls.first);
+            return -1;
+        },
+        Brif => {
+            let k = if opnd(m, fr, n, 0) != 0 {
+                0
+            } else {
+                1
+            };
+            branch(excl m, n.calls.first + k);
+            return -1;
+        },
+        BrTable => {
+            let x = opnd(m, fr, n, 0);
+            let k = if x < ((n.calls.n - 1) as! u64) {
+                1 + (x as! i64)
+            } else {
+                0
+            };
+            branch(excl m, n.calls.first + k);
+            return -1;
+        },
+        Return => {
+            m.tmp.clear();
+            for k in 0..n.args.n { m.tmp.push(opnd(m, fr, n, k)); }
+            return if leave(excl m) {
+                RUN_RETURNED
+            } else {
+                -1
+            };
+        },
+        Trap => { return n.imm; },
+        Trapz, Trapnz => {
+            let z = opnd(m, fr, n, 0) == 0;
+            if z == (n.op == Op.Trapz) { return n.imm; }
+        },
+    }
+    if code != 0 { return code; }
+    if n.results.n > 0 { set(m, fr, at(n.results, 0), r); }
+    m.frames[fi].inst = n.next;
+    return -1;
+}
+
+// The int type of `size` bytes.
+fn be_ty_of_size(size: i64) -> be::Ty {
+    return if size == 1 {
+        be::Ty.I8
+    } else if size == 2 {
+        be::Ty.I16
+    } else if size == 4 {
+        be::Ty.I32
+    } else {
+        be::Ty.I64
+    };
+}
