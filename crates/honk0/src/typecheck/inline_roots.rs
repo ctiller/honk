@@ -457,7 +457,7 @@ impl<'a> TypeCheck<'a> {
     pub fn receiver_str(&self, n: NodeId, v: &Val) -> String {
         if matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. }) {
             if let Some(r) = v.root(&self.ast.vardefs)
-                && self.ast.vardefs[r].is_global
+                && (self.ast.vardefs[r].is_global || self.is_instance_storage(r))
             {
                 return self.var_display(r);
             }
@@ -469,6 +469,16 @@ impl<'a> TypeCheck<'a> {
             }
         }
         self.expr_str(n)
+    }
+
+    /// An instance's storage for a handler parameter one capability member
+    /// returns: shown as that member (`Graph.nodes`).
+    pub fn is_instance_storage(&self, v: VarDefId) -> bool {
+        let d = &self.ast.vardefs[v];
+        self.ast
+            .surface
+            .local_display
+            .contains_key(&(d.line, d.name.clone()))
     }
 
     /// A variable's name as the source writes it.

@@ -220,7 +220,7 @@ impl<'a> TypeCheck<'a> {
         for (vd, arrs) in &grow_externals {
             for arr in arrs {
                 let mapped = self.map_class(spec, *vd, argvals);
-                let vd_name = &self.ast.vardefs[*vd].name;
+                let vd_name = &self.var_display(*vd);
                 self.note_grow(
                     at,
                     &mapped,
