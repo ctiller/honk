@@ -45,7 +45,14 @@ impl<'a> TypeCheck<'a> {
             } else if let TypeKind::Slice { sub } = self.ast.types[rt].kind {
                 elem = sub;
             }
-            if (recv_kind_of(&self.ast.types[rt]) & d.recv) == 0 {
+            let receiver = recv_kind_of(&self.ast.types[rt]);
+            if receiver == 0
+                && let NodeKind::Call { callee, .. } = self.ast.nodes[c].kind
+                && let NodeKind::Ident { name, .. } = &self.ast.nodes[callee].kind
+            {
+                self.error(c, format!("unknown function: {name}"));
+            }
+            if (receiver & d.recv) == 0 {
                 let ts = self.type_str(rv.ty.unwrap());
                 self.error(c, format!(".{} is not available on {ts}", d.name));
             }
