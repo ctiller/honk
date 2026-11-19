@@ -1,0 +1,121 @@
+// Benchmarks for stdlib `btree` against FreeBSD's red-black tree (sys/tree.h
+// 14.3.0 through fuzz/oracle/ordmap.c, `libordmap.so`, called in-process):
+// nanoseconds per operation for inserting n keys, finding each, missing,
+// lower_bound, an in-order walk, and removing them all, for n of 1000,
+// 100000 and 1000000 random i64 keys and for 1000000 ascending ones.
+// The oracle's times include its call across the foreign boundary, and
+// its walk copies every entry out through om_dump.
+//
+//   eval "$(python3 -I ports/oracles.py ordmap)"    # oracle on LD_LIBRARY_PATH
+//   ./target/release/honk0 build --release fuzz/btree/bench.honk -o /tmp/btree_bench && /tmp/btree_bench
+
+import std;
+import os;
+import btree;
+
+extern "libordmap.so" {
+    fn om_reset(id: i64) -> i64;
+    fn om_insert(id: i64, k: i64, v: i64) -> i64;
+    fn om_get(id: i64, k: i64, v: i64&) -> i64;
+    fn om_remove(id: i64, k: i64) -> i64;
+    fn om_ceil(id: i64, k: i64, out: i64&) -> i64;
+    fn om_dump(id: i64, ks: i64&, vs: i64&, cap: i64) -> i64;
+}
+
+struct Times { insert: i64 = 0, find: i64 = 0, miss: i64 = 0, bound: i64 = 0, walk: i64 = 0, remove: i64 = 0, sum: i64 = 0 }
+
+fn honk_run(keys: const i64[:], misses: const i64[:]) -> Times / { Clock } {
+    var t = Times {};
+    var m = btree_map<i64, i64> {};
+    var c = Clock::clock_ns();
+    for k, i in keys { m.insert(k, i); }
+    t.insert = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in keys { let g = m.get(k); if g { t.sum += g; } }
+    t.find = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in misses { if m.contains(k) { t.sum += 1; } }
+    t.miss = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in misses { let b = m.lower_bound(k); if b.valid() { t.sum += m.key(b) & 1; } }
+    t.bound = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    m.each() { k, v => t.sum += v; };
+    t.walk = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in keys { m.remove(k); }
+    t.remove = Clock::clock_ns() - c;
+    return t;
+}
+
+fn c_run(keys: const i64[:], misses: const i64[:]) -> Times / { Clock, Foreign } {
+    var t = Times {};
+    om_reset(0);
+    var c = Clock::clock_ns();
+    for k, i in keys { om_insert(0, k, i); }
+    t.insert = Clock::clock_ns() - c;
+    var v: i64 = 0;
+    c = Clock::clock_ns();
+    for k in keys { if om_get(0, k, v) == 1 { t.sum += v; } }
+    t.find = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in misses { if om_get(0, k, v) == 1 { t.sum += 1; } }
+    t.miss = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in misses { if om_ceil(0, k, v) == 1 { t.sum += v & 1; } }
+    t.bound = Clock::clock_ns() - c;
+    var ks: i64[>..] = [];
+    var vs: i64[>..] = [];
+    ks.resize(keys.len + 1, 0);
+    vs.resize(keys.len + 1, 0);
+    c = Clock::clock_ns();
+    let n = om_dump(0, ks[0], vs[0], keys.len);
+    for i in n { t.sum += vs[i]; }
+    t.walk = Clock::clock_ns() - c;
+    c = Clock::clock_ns();
+    for k in keys { om_remove(0, k); }
+    t.remove = Clock::clock_ns() - c;
+    return t;
+}
+
+fn per(ns: i64, n: i64) -> u8[>..] {
+    var s: u8[>..] = [];
+    let x = (ns * 10 + n / 2) / n;
+    format(s, f"{x / 10}.{x % 10}");
+    return s;
+}
+
+fn line(name: const u8[:], t: Times, n: i64) / { Stdio } {
+    print(f"  {name}  insert {per(t.insert, n)}  find {per(t.find, n)}  miss {per(t.miss, n)}  lower_bound {per(t.bound, n)}  walk {per(t.walk, n)}  remove {per(t.remove, n)}");
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    var r = rng { s: 12345 };
+    let sizes: i64[4] = [1000, 100000, 1000000, -1000000];
+    print("ns per operation, Honk btree against FreeBSD sys/tree.h (in-process)");
+    for sz in sizes {
+        let n = abs(sz);
+        var keys: i64[>..] = [];
+        var misses: i64[>..] = [];
+        // Even keys are present, odd ones miss.
+        for i in n {
+            keys.push(if sz < 0 { i * 2 } else { (r.rand_u64() as! i64) & -2 });
+            misses.push(((r.rand_u64() as! i64) | 1));
+        }
+        // Small sizes repeat until a million operations.
+        let reps = max(1, 1000000 / n);
+        var h = Times {};
+        var c = Times {};
+        for rep in reps {
+            let a = honk_run(keys, misses);
+            let b = c_run(keys, misses);
+            h.insert += a.insert; h.find += a.find; h.miss += a.miss; h.bound += a.bound; h.walk += a.walk; h.remove += a.remove;
+            c.insert += b.insert; c.find += b.find; c.miss += b.miss; c.bound += b.bound; c.walk += b.walk; c.remove += b.remove;
+            if a.sum != b.sum { print(f"checksum differs: {a.sum} {b.sum}"); exit(1); }
+        }
+        let order = if sz < 0 { "ascending" } else { "random" };
+        print(f"n = {n} {order}");
+        line("honk", h, n * reps);
+        line("c   ", c, n * reps);
+    }
+}
