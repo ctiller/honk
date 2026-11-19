@@ -142,7 +142,15 @@ impl Ctx<'_> {
                 .iter()
                 .any(|&t| super::util::grow_ref(self.ast, Some(t)).is_some())
         });
-        if !has_pool || (*is_inline && !super::pool_dependencies::needed(self.ast, *body, c)) {
+        // An installation of a capability with no pool still binds an
+        // instance for the capability-generic declarations its body uses
+        // (effects §3.7).
+        let needed = if has_pool {
+            !*is_inline || super::pool_dependencies::needed(self.ast, *body, c)
+        } else {
+            super::pool_dependencies::generic_needed(self.ast, *body, c)
+        };
+        if !needed {
             return None;
         }
         Some(cap)

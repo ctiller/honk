@@ -8,11 +8,11 @@ fn bound(ast: &Ast, gs: &[GenericParam], c: EffectId) -> bool {
     gs.iter().any(|g| bound_capability(ast, g) == Some(c))
 }
 
-fn type_needed(ast: &Ast, t: TypeId, c: EffectId, seen: &mut HashSet<TypeId>) -> bool {
+fn type_needed(ast: &Ast, t: TypeId, c: EffectId, paths: bool, seen: &mut HashSet<TypeId>) -> bool {
     if !seen.insert(t) {
         return false;
     }
-    if super::ambient::type_depends_on(ast, t, c) {
+    if paths && super::ambient::type_depends_on(ast, t, c) {
         return true;
     }
     let mut ts = Vec::new();
@@ -61,10 +61,20 @@ fn type_needed(ast: &Ast, t: TypeId, c: EffectId, seen: &mut HashSet<TypeId>) ->
         }
         _ => {}
     }
-    ts.into_iter().any(|t| type_needed(ast, t, c, seen))
+    ts.into_iter().any(|t| type_needed(ast, t, c, paths, seen))
 }
 
 pub(super) fn needed(ast: &Ast, body: NodeId, c: EffectId) -> bool {
+    uses(ast, body, c, true)
+}
+
+/// Whether `body` uses a declaration generic over capability `c` (a call,
+/// a type, a function value), not counting types naming `c`'s pools.
+pub(super) fn generic_needed(ast: &Ast, body: NodeId, c: EffectId) -> bool {
+    uses(ast, body, c, false)
+}
+
+fn uses(ast: &Ast, body: NodeId, c: EffectId, paths: bool) -> bool {
     let mut todo = vec![body];
     let mut seen = HashSet::new();
     let mut types = HashSet::new();
@@ -135,7 +145,10 @@ pub(super) fn needed(ast: &Ast, body: NodeId, c: EffectId) -> bool {
             }
             _ => {}
         }
-        if ts.into_iter().any(|t| type_needed(ast, t, c, &mut types)) {
+        if ts
+            .into_iter()
+            .any(|t| type_needed(ast, t, c, paths, &mut types))
+        {
             return true;
         }
         children(ast, n, |child| todo.push(child));
