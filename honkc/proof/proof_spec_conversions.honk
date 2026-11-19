@@ -1,0 +1,629 @@
+// Spec code's implicit conversions (proofs §4.6): an `int`, `nat`, or
+// signed value passed, bound, assigned, or returned to a `nat` or machine
+// integer destination owes that destination's range, recorded where a
+// refinement of it is (targets §5.2). Also the quotient of a division by a
+// variable, and a `proof` declaration's claim without a `by`.
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.core_ast_ints;
+import core.core_ast_token;
+import .proof_state;
+import .proof_omega;
+import .proof_env;
+import .proof_norm;
+import .proof_paths;
+import .proof_vc;
+import .proof_exec;
+import .proof_place_values;
+import .proof_spec_bridge;
+import .proof_spec_calls;
+import .proof_runtime_check;
+
+let SK_NONE: i64 = 0;
+let SK_MACHINE: i64 = 1;
+let SK_NAT: i64 = 2;
+let SK_INT: i64 = 3;
+
+// Whether the code being checked is spec code that converts: a `proof`
+// declaration's or `spec fn`'s own body, not a callee run inline.
+fn in_spec_code() -> bool / { Pr, core::Core } {
+    if Pr::st().call_depth > 0 || Pr::st().cur_fn < 0 {
+        return false;
+    }
+    let sf = core::Core::functions()[Pr::st().cur_fn];
+    return sf.is_proof || sf.is_spec;
+}
+
+// The spec kind of type ty0 (refinements stripped) and, for a machine
+// integer, its storage.
+fn spec_kind_of_type(ty0: i64) -> i64, core::IntStorage / { Pr, core::Core } {
+    if ty0 < 0 {
+        return SK_NONE, core::IntStorage.I64;
+    }
+    var ty = ty0;
+    for depth in 0..16 {
+        let p, refined = refined_type(ty);
+        if !refined {
+            break;
+        }
+        ty = p.a;
+    }
+    match core::Core::types()[ty].kind {
+        PrimInt p => {
+            if p.v != core::IntStorage.Varint {
+                return SK_MACHINE, p.v;
+            }
+        },
+        Generic g => {
+            if g.ns == 0 && core::len(g.args) == 0 {
+                let t = core::text(g.name);
+                if t == "nat" {
+                    return SK_NAT, core::IntStorage.I64;
+                }
+                if t == "int" {
+                    return SK_INT, core::IntStorage.I64;
+                }
+            }
+        },
+        Unresolved u => {
+            if u.ns == 0 && core::len(u.args) == 0 {
+                let t = core::text(u.name);
+                if t == "nat" {
+                    return SK_NAT, core::IntStorage.I64;
+                }
+                if t == "int" {
+                    return SK_INT, core::IntStorage.I64;
+                }
+            }
+        },
+        _ => {},
+    }
+    return SK_NONE, core::IntStorage.I64;
+}
+
+fn spec_join(ka: i64, sa: core::IntStorage, kb: i64, sb: core::IntStorage) -> i64, core::IntStorage {
+    if ka == SK_NONE || kb == SK_NONE {
+        return SK_NONE, sa;
+    }
+    if ka == SK_MACHINE && kb == SK_MACHINE && sa == sb {
+        return SK_MACHINE, sa;
+    }
+    if ka == SK_NAT && kb == SK_NAT {
+        return SK_NAT, sa;
+    }
+    return SK_INT, sa;
+}
+
+// The spec kind of the value of expression nid0 in spec code: arithmetic on
+// integers is `int` (proofs §4.6), anything else has its type's kind.
+fn spec_value_kind(nid0: i64) -> i64, core::IntStorage / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 {
+        return SK_NONE, core::IntStorage.I64;
+    }
+    match core::Core::nodes()[nid].kind {
+        IntLit _ => {
+            return SK_INT, core::IntStorage.I64;
+        },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                let k, _s = spec_value_kind(u.expr);
+                return if k == SK_NONE {
+                    SK_NONE
+                } else {
+                    SK_INT
+                }, core::IntStorage.I64;
+            }
+        },
+        Binary b => {
+            let op = b.op;
+            if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul
+                || op == core::TType.Div || op == core::TType.Mod {
+                let kl, _sl = spec_value_kind(b.lhs);
+                let kr, _sr = spec_value_kind(b.rhs);
+                if kl == SK_NONE || kr == SK_NONE {
+                    return SK_NONE, core::IntStorage.I64;
+                }
+                return SK_INT, core::IntStorage.I64;
+            }
+        },
+        IfExpr ie => {
+            if ie.else_b < 0 {
+                return SK_NONE, core::IntStorage.I64;
+            }
+            let ka, sa = spec_value_kind(ie.then_b);
+            let kb, sb = spec_value_kind(ie.else_b);
+            return spec_join(ka, sa, kb, sb);
+        },
+        Block b => {
+            return spec_value_kind(orig_block_tail(nid));
+        },
+        AsCast c => {
+            return spec_kind_of_type(c.ty);
+        },
+        Ident id => {
+            let ty = node_type(nid);
+            if ty >= 0 {
+                return spec_kind_of_type(ty);
+            }
+            return spec_kind_of_type(binding_type_of(id.name));
+        },
+        _ => {},
+    }
+    return spec_kind_of_type(node_type(nid));
+}
+
+// Records the declared type ty (-1 for none) of the binding name just made.
+fn note_spec_local(name: i64, ty: i64) / { Pr, core::Core } {
+    let idx = find_env_var(name);
+    if idx >= 0 {
+        Pr::spec_locals().insert(idx, core::Pair { a: name, b: ty });
+    }
+}
+
+// The declared type of the binding name names: a local's, or the current
+// function's parameter's; -1 if unknown.
+fn binding_type_of(name: i64) -> i64 / { Pr, core::Core } {
+    let idx = find_env_var(name);
+    if idx < 0 {
+        return -1;
+    }
+    if idx >= Pr::st().fn_param_end {
+        let p = Pr::spec_locals().get(idx);
+        if p {
+            return if p.a == name {
+                p.b
+            } else {
+                -1
+            };
+        }
+        return -1;
+    }
+    if idx < Pr::st().fn_vmark || idx >= Pr::st().fn_param_end || Pr::st().cur_fn < 0 {
+        return -1;
+    }
+    let params = core::Core::functions()[Pr::st().cur_fn].params;
+    let k = idx - Pr::st().fn_vmark;
+    if k >= core::len(params) {
+        return -1;
+    }
+    let p = core::Core::params()[core::at(params, k)];
+    return if p.name == name {
+        p.ty
+    } else {
+        -1
+    };
+}
+
+// Whether a value of kind src owes an obligation converting to dst.
+fn conversion_owes(src: i64, ss: core::IntStorage, dst: i64) -> bool {
+    if dst == SK_NAT {
+        return src == SK_INT || (src == SK_MACHINE && !core::intstorage_is_unsigned(ss));
+    }
+    if dst == SK_MACHINE {
+        return src == SK_INT || src == SK_NAT;
+    }
+    return false;
+}
+
+// A machine value's range within [lo, hi]: of ty, or of its negation.
+fn range_within(ty: i64, neg: bool, lo: i64, hi: i64, upper: bool) -> bool / { Pr, core::Core } {
+    let k, s = spec_kind_of_type(ty);
+    if k != SK_MACHINE || s == core::IntStorage.U64 {
+        return false;
+    }
+    let tlo, thi = core::int_range(s);
+    if neg {
+        if tlo == core::I64_MIN {
+            return !upper && -thi >= lo;
+        }
+        return if upper {
+            -tlo <= hi
+        } else {
+            -thi >= lo
+        };
+    }
+    return if upper {
+        thi <= hi
+    } else {
+        tlo >= lo
+    };
+}
+
+// `e >= w` (or `e <= w` when upper) for each machine value w in scope that
+// lies within the destination's bound: the current function's parameters
+// and the results of calls in e. Such a disjunct implies the bound without
+// writing the bound itself, which an i64 endpoint may not let omega write.
+fn bound_witnesses(e: i64, lo: i64, hi: i64, upper: bool) -> i64 / { Pr, core::Core } {
+    let rel = if upper {
+        REL_LE
+    } else {
+        REL_GE
+    };
+    let bound = if upper {
+        hi
+    } else {
+        lo
+    };
+    var goal = prop_rel(rel, e, lin_const(bound));
+    goal = prop_or(goal, prop_rel(rel, e, lin_const(0)));
+    // The bound moved past e's constant, and kept two inside i64 so that
+    // its negation's row is one omega writes: a stronger, sufficient claim.
+    let c0 = Pr::lins()[e].c0;
+    let moved, ov = core::sub_ov(bound, c0);
+    let edge = if upper {
+        core::I64_MAX - 2
+    } else {
+        core::I64_MIN + 2
+    };
+    var b = moved;
+    if ov || (upper && moved > edge) || (!upper && moved < edge) {
+        b = edge;
+    }
+    goal = prop_or(goal, prop_rel(rel, lin_sub(e, lin_const(c0)), lin_const(b)));
+    let params = core::Core::functions()[Pr::st().cur_fn].params;
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        // A parameter its name still names, by the value it entered with.
+        let idx = Pr::st().fn_vmark + i;
+        if idx >= Pr::st().fn_param_end || find_env_var(p.name) != idx {
+            continue;
+        }
+        let w = Pr::vars()[idx].entry_lin;
+        if w < 0 || !Pr::lins()[w].known {
+            continue;
+        }
+        if range_within(p.ty, false, lo, hi, upper) {
+            goal = prop_or(goal, prop_rel(rel, e, w));
+        }
+        if range_within(p.ty, true, lo, hi, upper) {
+            goal = prop_or(goal, prop_rel(rel, e, lin_neg(w)));
+        }
+    }
+    let terms = Pr::lins()[e].terms;
+    for i in 0..core::len(terms) {
+        let a = Pr::terms()[core::at(terms, i)].atom;
+        let sa = Pr::atoms()[a];
+        if sa.kind == ATOM_CALL && sa.name >= 0 && sa.name < core::Core::functions().len {
+            let rets = core::Core::functions()[sa.name].rets;
+            if core::len(rets) > 0 && range_within(core::at(rets, 0), false, lo, hi, upper) {
+                goal = prop_or(goal, prop_rel(rel, e, lin_atom(a)));
+            }
+        }
+    }
+    return goal;
+}
+
+// The ranges of the results of calls in e, as hypotheses.
+fn call_result_ranges(e: i64) / { Pr, core::Core } {
+    let terms = Pr::lins()[e].terms;
+    for i in 0..core::len(terms) {
+        let a = Pr::terms()[core::at(terms, i)].atom;
+        let sa = Pr::atoms()[a];
+        if sa.kind == ATOM_CALL && sa.name >= 0 && sa.name < core::Core::functions().len {
+            let rets = core::Core::functions()[sa.name].rets;
+            if core::len(rets) > 0 {
+                machine_range_hyps(core::at(rets, 0), lin_atom(a));
+            }
+        }
+    }
+}
+
+// Checks the conversion of value (expression nid, value lin e) to dest_ty
+// in spec code, recorded at line.
+fn check_spec_conversion(line: core::Line, nid: i64, dest_ty: i64, e: i64) / { Pr, core::Core } {
+    if !in_spec_code() {
+        return;
+    }
+    let src, ss = spec_value_kind(nid);
+    check_spec_conversion_from(line, nid, src, ss, dest_ty, e);
+}
+
+// An assignment's (`=`, `op=`, `++`, `--`) value e to its destination lhs,
+// recorded at the assignment's first token: rhs's value, or for an
+// arithmetic update the `int` it computes.
+fn check_spec_assign(nid: i64, lhs: i64, place: i64, rhs: i64, plain: bool, arithmetic: bool, e: i64) / { Pr, core::Core } {
+    if !in_spec_code() || (!plain && !arithmetic) {
+        return;
+    }
+    var ty = node_type(lhs);
+    if ty < 0 {
+        ty = proof_place_type(place);
+    }
+    if ty < 0 {
+        match core::Core::nodes()[lhs].kind {
+            Ident id => {
+                ty = binding_type_of(id.name);
+            },
+            _ => {},
+        }
+    }
+    let line = first_token_line(lhs);
+    if plain {
+        check_spec_conversion(line, rhs, ty, e);
+        return;
+    }
+    let kl, _sl = spec_value_kind(lhs);
+    var src = kl;
+    if rhs >= 0 {
+        let kr, _sr = spec_value_kind(rhs);
+        if kr == SK_NONE {
+            src = SK_NONE;
+        }
+    }
+    if src != SK_NONE {
+        src = SK_INT;
+    }
+    check_spec_conversion_from(line, nid, src, core::IntStorage.I64, ty, e);
+}
+
+// The line of the first token of place expression nid.
+fn first_token_line(nid0: i64) -> core::Line / { Pr, core::Core } {
+    var nid = unwrap_expr(nid0);
+    for depth in 0..64 {
+        match core::Core::nodes()[nid].kind {
+            Dot d => {
+                nid = unwrap_expr(d.obj);
+            },
+            Index x => {
+                nid = unwrap_expr(x.obj);
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    return core::Core::nodes()[nid].line;
+}
+
+// A spec fn's tail value, converted to its result type.
+fn check_spec_tail(tail: i64) / { Pr, core::Core } {
+    if tail >= 0 {
+        check_spec_return(core::Core::nodes()[tail].line, core::one(tail));
+    }
+}
+
+fn check_spec_conversion_from(line: core::Line, nid: i64, src: i64, ss: core::IntStorage, dest_ty: i64, e: i64) / { Pr, core::Core } {
+    let dst, ds = spec_kind_of_type(dest_ty);
+    if !conversion_owes(src, ss, dst) {
+        return;
+    }
+    var name: const u8[:] = "nat";
+    var pred: u8[>..] = [];
+    var lo: i64 = 0;
+    var hi: i64 = core::I64_MAX;
+    if dst == SK_NAT {
+        pred.append("it >= 0");
+    } else {
+        name = core::intstorage_name(ds);
+        if ds != core::IntStorage.U64 {
+            lo, hi = core::int_range(ds);
+        }
+        format(pred, f"{name}.min <= it && it <= {name}.max");
+    }
+    var ok = false;
+    var goal = -1;
+    let hmark = Pr::hyps().len;
+    if e >= 0 && Pr::lins()[e].known {
+        call_result_ranges(e);
+        goal = bound_witnesses(e, lo, hi, false);
+        if dst != SK_NAT {
+            goal = prop_and(goal, bound_witnesses(e, lo, hi, true));
+        }
+        ok = omega_prove(Pr::hyps()[..], goal);
+    }
+    Pr::trim_hyps(hmark);
+    var estr: u8[>..] = [];
+    format(estr, f"{core::text(fmt_expr(nid))} as {name}: {pred}");
+    let es = core::intern(estr[..]);
+    if ok {
+        add_ob(line, "refinement", TIER_PROVEN, 0, es, goal, core::empty());
+        return;
+    }
+    let at = add_ob(line, "refinement", TIER_UNVERIFIED, 0, es, -1, core::empty());
+    if at >= 0 && !Pr::st().admit && !Pr::st().in_proven {
+        var msg: u8[>..] = [];
+        format(msg, f"refinement predicate does not hold: converting {core::text(fmt_expr(nid))} to {name} needs {pred}");
+        report_proof_err(line, line, msg);
+    }
+}
+
+// The conversion of a returned or tail value nid to dest_ty, each branch of
+// an `if` under its condition.
+fn check_spec_value_conversion(line: core::Line, nid0: i64, dest_ty: i64) / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 || !in_spec_code() {
+        return;
+    }
+    match core::Core::nodes()[nid].kind {
+        IfExpr ie => {
+            if ie.else_b >= 0 {
+                let hmark = Pr::hyps().len;
+                let c = eval_prop(ie.cond);
+                Pr::hyps().push(c);
+                check_spec_value_conversion(line, ie.then_b, dest_ty);
+                Pr::trim_hyps(hmark);
+                Pr::hyps().push(prop_not(c));
+                check_spec_value_conversion(line, ie.else_b, dest_ty);
+                Pr::trim_hyps(hmark);
+                return;
+            }
+        },
+        Block b => {
+            let tail = orig_block_tail(nid);
+            if tail >= 0 && core::len(orig_block_stmts(nid)) == 0 {
+                check_spec_value_conversion(line, tail, dest_ty);
+                return;
+            }
+        },
+        _ => {},
+    }
+    check_spec_conversion(line, nid, dest_ty, eval_lin(nid));
+}
+
+// The value a spec fn returns: converted to its result type.
+fn check_spec_return(line: core::Line, vals: core::List) / { Pr, core::Core } {
+    if !in_spec_code() || core::len(vals) != 1 {
+        return;
+    }
+    let rets = core::Core::functions()[Pr::st().cur_fn].rets;
+    if core::len(rets) == 1 {
+        check_spec_value_conversion(line, core::at(vals, 0), core::at(rets, 0));
+    }
+}
+
+// The arguments of the call nid from spec code, whatever its callee.
+fn check_spec_call_target_args(nid: i64, callee: i64, args: core::List, lins: core::List) / { Pr, core::Core } {
+    if !in_spec_code() {
+        return;
+    }
+    var fid = -1;
+    let selected = bridge_selected_call(nid, Pr::st().cur_spec);
+    if selected >= 0 {
+        fid = untwin(core::spec_at(selected).sf);
+    } else {
+        match core::Core::nodes()[callee].kind {
+            Ident id => {
+                let cns = if id.ns != 0 {
+                    id.ns
+                } else {
+                    Pr::st().cur_ns
+                };
+                fid = symbolic_call_target(nid, cns, id.name, core::len(args));
+            },
+            _ => {},
+        }
+    }
+    if fid >= 0 && core::len(core::Core::functions()[fid].params) == core::len(args) {
+        check_spec_call_args(nid, fid, args, lins);
+    }
+}
+
+// The arguments of a call from spec code, converted to the parameters.
+fn check_spec_call_args(call_nid: i64, fn_id: i64, args: core::List, lins: core::List) / { Pr, core::Core } {
+    if !in_spec_code() {
+        return;
+    }
+    let params = core::Core::functions()[fn_id].params;
+    let n = if core::len(params) < core::len(args) {
+        core::len(params)
+    } else {
+        core::len(args)
+    };
+    let line = core::Core::nodes()[call_nid].line;
+    for i in 0..n {
+        let p = core::Core::params()[core::at(params, i)];
+        let lin = if i < core::len(lins) {
+            core::at(lins, i)
+        } else {
+            eval_lin(core::at(args, i))
+        };
+        check_spec_conversion(line, core::at(args, i), p.ty, lin);
+    }
+}
+
+// `x << n` or `x >> n` where x is 0: 0, for any n, in spec code
+// (proofs §4.6) as in executable code, whose count is masked (language
+// §6.1); else unknown.
+fn zero_shift_lin(x: i64) -> i64 / { Pr, core::Core } {
+    if x >= 0 && Pr::lins()[x].known && core::len(Pr::lins()[x].terms) == 0 && Pr::lins()[x].c0 == 0 {
+        return lin_const(0);
+    }
+    return lin_unknown();
+}
+
+// The value of integer rv returned as fn_id's float result: rounded to
+// that float (language §6.3), which an `ensures` compares exactly (proofs
+// §4.6), so no lin names it; else lin.
+fn float_result_lin(fn_id: i64, rv: i64, lin: i64) -> i64 / { Pr, core::Core } {
+    let rets = core::Core::functions()[fn_id].rets;
+    if core::len(rets) == 0 || core::at(rets, 0) < 0 {
+        return lin;
+    }
+    match core::Core::types()[core::at(rets, 0)].kind {
+        PrimFloat _ => {
+            let k, _s = spec_value_kind(rv);
+            if k != SK_NONE {
+                return lin_unknown();
+            }
+        },
+        _ => {},
+    }
+    return lin;
+}
+
+// ---- the quotient of a division by a variable ----
+
+// The atom for `num / den`, truncating (language §6.2), den not a constant.
+fn quot_atom(num: i64, den: i64) -> i64 / { Pr, core::Core } {
+    for i in 0..Pr::atoms().len {
+        let a = Pr::atoms()[i];
+        if a.kind == ATOM_QUOT && lin_eq(a.base, num) && lin_eq(a.arg2, den) {
+            return i;
+        }
+    }
+    Pr::atoms().push(SymAtom { kind: ATOM_QUOT, name: 0, base: num, arg2: den });
+    return Pr::atoms().len - 1;
+}
+
+// What truncation tells of q = n / d: its sign is n's times d's, or it is
+// 0, and |q| <= |n|; d == 0 tells nothing (that division's obligation).
+fn quot_semantics(aid: i64) -> i64 / { Pr, core::Core } {
+    let a = Pr::atoms()[aid];
+    let n = a.base;
+    let d = a.arg2;
+    let q = lin_atom(aid);
+    let zero = lin_const(0);
+    let nn = lin_neg(n);
+    let pos_d = prop_rel(REL_GT, d, zero);
+    let neg_d = prop_rel(REL_LT, d, zero);
+    let pos_n = prop_rel(REL_GE, n, zero);
+    let neg_n = prop_rel(REL_LT, n, zero);
+    let q_pos = prop_rel(REL_GE, q, zero);
+    let q_neg = prop_rel(REL_LE, q, zero);
+    let c1 = prop_and(prop_and(pos_n, pos_d), prop_and(q_pos, prop_rel(REL_LE, q, n)));
+    let c2 = prop_and(prop_and(neg_n, pos_d), prop_and(q_neg, prop_rel(REL_GE, q, n)));
+    let c3 = prop_and(prop_and(pos_n, neg_d), prop_and(q_neg, prop_rel(REL_GE, q, nn)));
+    let c4 = prop_and(prop_and(neg_n, neg_d), prop_and(q_pos, prop_rel(REL_LE, q, nn)));
+    let cases = prop_or(prop_or(c1, c2), prop_or(c3, c4));
+    return prop_or(prop_rel(REL_EQ, d, zero), cases);
+}
+
+// ---- a `proof` declaration's claim without a `by` ----
+
+// The claim at goal_nid after the body's statements: `proven` where
+// automation proves it (proofs §4.1), a rejection where it shows the claim
+// false under the hypotheses, else still `unimplemented`.
+fn check_bare_proof_claim(sf: core::SFunction, body: i64) / { Pr, core::Core } {
+    let stmts = orig_block_stmts(body);
+    let tail = orig_block_tail(body);
+    let goal_nid = if tail >= 0 {
+        tail
+    } else {
+        body
+    };
+    let saved_ev = Pr::st().proof_ev;
+    Pr::st().proof_ev = EV_NONE;
+    for i in 0..core::len(stmts) {
+        exec_stmt(core::at(stmts, i));
+    }
+    let goal_pid = eval_prop(goal_nid);
+    exec_expr_obligations(goal_nid);
+    Pr::st().proof_ev = saved_ev;
+    let estr = fmt_expr(goal_nid);
+    if omega_prove(Pr::hyps()[..], goal_pid) {
+        add_ob(sf.line, "demand", TIER_PROVEN, 0, estr, goal_pid, core::empty());
+    } else if omega_prove(Pr::hyps()[..], prop_not(goal_pid)) {
+        let at = add_ob(sf.line, "demand", TIER_UNVERIFIED, 0, estr, -1, core::empty());
+        if at >= 0 && !Pr::st().admit && !Pr::st().in_proven {
+            var msg: u8[>..] = [];
+            format(msg, f"proof claim does not hold: {core::text(estr)}");
+            report_proof_err(sf.line, sf.line, msg);
+        }
+    } else {
+        add_ob(sf.line, "demand", TIER_UNIMPLEMENTED, 0, sf.qname, -1, core::empty());
+    }
+}
