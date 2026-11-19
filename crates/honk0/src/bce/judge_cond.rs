@@ -51,6 +51,13 @@ impl<'a> Bce<'a> {
             self.record_line(line, ok);
             if !ok && self.in_checkfree_span(line) {
                 let why = self.why_index_kept(idx, Some(obj), it, lent, -1, None);
+                let shown = self.index_text(ix, obj, idx);
+                let why = match self.expr_text(idx) {
+                    folded if folded != shown => {
+                        why.replace(&format!("{folded} "), &format!("{shown} "))
+                    }
+                    _ => why,
+                };
                 let what = self.expr_text(ix);
                 self.kept_in_checkfree_at(line, &why, Some(&what));
             }
@@ -206,6 +213,36 @@ impl<'a> Bce<'a> {
         s
     }
 
+    /// The text of the index `idx` of the `obj[idx]` at `ix`: a literal
+    /// the optimizer put there in place of a name is shown as the name
+    /// written there, the text between the brackets (the diagnostic names
+    /// what the program says).
+    pub fn index_text(&self, ix: NodeId, obj: NodeId, idx: NodeId) -> String {
+        let (n, o, i) = (
+            &self.ast.nodes[ix],
+            &self.ast.nodes[obj],
+            &self.ast.nodes[idx],
+        );
+        let inside = |l: Line| {
+            (l.line, l.col) >= (n.line.line, n.line.col)
+                && (l.line, l.col) <= (n.end.line, n.end.col)
+        };
+        if matches!(i.kind, NodeKind::IntLit { .. })
+            && !(i.line.file_idx == n.line.file_idx && inside(i.line))
+            && n.line.line == n.end.line
+            && o.end.line == n.line.line
+            && o.end.file_idx == n.line.file_idx
+            && let Some((_, src)) = self.ast.sources.get(n.line.file_idx)
+            && let Some(text) = src.lines().nth(n.line.line.wrapping_sub(1))
+            && let Some(w) = text.get(o.end.col + 1..n.end.col.wrapping_sub(1))
+            && w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return w.to_string();
+        }
+        self.expr_text(idx)
+    }
+
     pub fn type_name(&self, t: TypeId) -> String {
         let mut s = String::new();
         crate::dump::dump_type(self.ast, t, &mut s, usize::MAX);
@@ -312,7 +349,10 @@ impl<'a> Bce<'a> {
                      index type is"
                 );
             }
-            return format!("the analysis cannot relate {xs} to {against}");
+            // Nothing the analysis tracks bounds it (proofs §4.2: a fact
+            // holds while the places it reads are unchanged).
+            let rel = if slack < 0 { " < " } else { " <= " };
+            return format!("nothing shows {xs}{rel}{against}");
         }
         if !self.query(Self::zero(), xt.b, xt.off) {
             return format!("nothing shows {xs} >= 0");
