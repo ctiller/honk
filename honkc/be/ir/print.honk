@@ -1,0 +1,395 @@
+// The IR as text (demand/be_ir.honk): CLIF's layout, as cranelift-codegen's
+// write.rs prints a function, and its immediates as immediates.rs does.
+namespace ir;
+import std;
+import demand.be_ir;
+import be.types;
+import .ir;
+
+// x in `digits` lowercase hex digits, zero-padded.
+fn hex(out: u8[>..]&, x: u64, digits: i64) {
+    format_uint(out, x, 16, digits, '0');
+}
+
+// CLIF's write_hex: 0x then 16-bit groups joined by `_`, the first
+// holding the highest set bit.
+fn write_hex(out: u8[>..]&, x: u64) {
+    var top = 63;
+    while top > 0 && (x >> top) & 1 == 0 {
+        top--;
+    }
+    var pos = top & 0xf0;
+    out.append("0x");
+    hex(out, (x >> pos) & 0xffff, 4);
+    while pos > 0 {
+        pos -= 16;
+        out.push('_');
+        hex(out, (x >> pos) & 0xffff, 4);
+    }
+}
+
+// CLIF's Imm64: decimal below 10000 (negatives too), else write_hex.
+fn format_imm(out: u8[>..]&, v: i64) {
+    if v < 10000 {
+        format(out, v);
+    } else {
+        write_hex(out, v as! u64);
+    }
+}
+
+// CLIF's Offset32: nothing for 0, else a sign and the magnitude.
+fn format_offset(out: u8[>..]&, v: i64) {
+    if v == 0 {
+        return;
+    }
+    out.push(if v < 0 {
+        '-'
+    } else {
+        '+'
+    });
+    let m = if v < 0 {
+        0 - (v as! u64)
+    } else {
+        v as! u64
+    };
+    if m < 10000 {
+        format(out, m);
+    } else {
+        write_hex(out, m);
+    }
+}
+
+// CLIF's format_float for binary32 (w 8, t 23) and binary64 (w 11, t 52).
+fn format_float(out: u8[>..]&, ty: be::Ty, bits: u64) {
+    let w = if ty == be::Ty.F32 {
+        8
+    } else {
+        11
+    };
+    let t = if ty == be::Ty.F32 {
+        23
+    } else {
+        52
+    };
+    let max_e: u64 = (1 << w) - 1;
+    let t_bits = bits & ((1 << t) - 1);
+    let e_bits = (bits >> t) & max_e;
+    let sign = (bits >> (w + t)) & 1;
+    let bias = (1 << (w - 1)) - 1;
+    let e = (e_bits as! i64) - bias;
+    let digits = (t + 3) / 4;
+    let left = t_bits << (4 * digits - t);
+    if sign != 0 {
+        out.push('-');
+    }
+    if e_bits == 0 {
+        if t_bits == 0 {
+            out.append("0.0");
+        } else {
+            out.append("0x0.");
+            hex(out, left, digits);
+            format(out, f"p{1 - bias}");
+        }
+    } else if e_bits == max_e {
+        if sign == 0 {
+            out.push('+');
+        }
+        if t_bits == 0 {
+            out.append("Inf");
+        } else {
+            let payload = t_bits & ((1 << (t - 1)) - 1);
+            if t_bits & (1 << (t - 1)) != 0 {
+                out.append("NaN");
+                if payload != 0 {
+                    out.append(":0x");
+                    hex(out, payload, 1);
+                }
+            } else {
+                out.append("sNaN:0x");
+                hex(out, payload, 1);
+            }
+        }
+    } else {
+        out.append("0x1.");
+        hex(out, left, digits);
+        format(out, f"p{e}");
+    }
+}
+
+// An int's bits at ty, sign-extended, in decimal; a float's as format_float.
+fn format_value(out: u8[>..]&, ty: be::Ty, bits: u64) {
+    if be::ty_is_float(ty) {
+        format_float(out, ty, bits);
+        return;
+    }
+    let sh = 64 - be::ty_size(ty) * 8;
+    let u = bits << sh;
+    format(out, (u as! i64) >> sh);
+}
+
+fn print_value(out: u8[>..]&, f: i64, v: i64) / { Ir } {
+    format(out, f"v{v - Ir::funcs()[f].vbase}");
+}
+
+// Values in run r of Ir::lists(), joined by `, `.
+fn print_values(out: u8[>..]&, f: i64, r: Run) / { Ir } {
+    for k in 0..r.n {
+        if k > 0 {
+            out.append(", ");
+        }
+        print_value(out, f, at(r, k));
+    }
+}
+
+fn print_block_call(out: u8[>..]&, f: i64, c: i64) / { Ir } {
+    let bc = Ir::calls()[c];
+    format(out, f"block{bc.dest - Ir::funcs()[f].bbase}");
+    if bc.args.n > 0 {
+        out.push('(');
+        print_values(out, f, bc.args);
+        out.push(')');
+    }
+}
+
+// `(i64, f64) -> i64, i8`, CLIF's Signature without a calling convention.
+fn print_sig(out: u8[>..]&, s: i64) / { Ir } {
+    let g = Ir::sigs()[s];
+    out.push('(');
+    for k in 0..g.params.n {
+        if k > 0 {
+            out.append(", ");
+        }
+        out.append(ty_name(Ir::tys()[g.params.first + k]));
+    }
+    out.push(')');
+    for k in 0..g.results.n {
+        out.append(if k == 0 {
+            " -> "
+        } else {
+            ", "
+        });
+        out.append(ty_name(Ir::tys()[g.results.first + k]));
+    }
+}
+
+fn print_name(out: u8[>..]&, r: Run) / { Ir } {
+    out.push('%');
+    out.append(Ir::bytes()[r.first..r.first + r.n]);
+}
+
+fn print_inst(out: u8[>..]&, f: i64, i: i64) / { Ir } {
+    let n = Ir::insts()[i];
+    out.append("    ");
+    if n.results.n > 0 {
+        print_values(out, f, n.results);
+        out.append(" = ");
+    }
+    if n.op == Op.Load || n.op == Op.Store {
+        mem_op_name(n.op, n.ty, n.size, n.signed, out);
+    } else {
+        out.append(op_name(n.op));
+    }
+    if has_suffix(n.op) {
+        out.push('.');
+        out.append(ty_name(n.ty));
+    }
+    match n.op {
+        Iconst => {
+            out.push(' ');
+            format_imm(out, n.imm);
+        },
+        F32const => {
+            out.push(' ');
+            format_float(out, be::Ty.F32, n.imm as! u64);
+        },
+        F64const => {
+            out.push(' ');
+            format_float(out, be::Ty.F64, n.imm as! u64);
+        },
+        Icmp,
+        Fcmp => {
+            format(out, f" {cond_name(n.cc)} ");
+            print_values(out, f, n.args);
+        },
+        Load,
+        Store => {
+            out.push(' ');
+            print_values(out, f, n.args);
+            format_offset(out, n.imm);
+        },
+        StackAddr => {
+            format(out, f" ss{n.ref - Ir::funcs()[f].sbase}");
+            format_offset(out, n.imm);
+        },
+        FuncAddr => {
+            out.push(' ');
+            print_name(out, Ir::funcs()[n.ref].name);
+        },
+        DataAddr => {
+            out.push(' ');
+            print_name(out, Ir::datas()[n.ref].name);
+            format_offset(out, n.imm);
+        },
+        Call => {
+            out.push(' ');
+            print_name(out, Ir::funcs()[n.ref].name);
+            out.push('(');
+            print_values(out, f, n.args);
+            out.push(')');
+        },
+        CallIndirect => {
+            format(out, f" sig{n.ref - Ir::funcs()[f].gbase}, ");
+            print_value(out, f, at(n.args, 0));
+            out.push('(');
+            print_values(out, f, Run { first: n.args.first + 1, n: n.args.n - 1 });
+            out.push(')');
+        },
+        Jump => {
+            out.push(' ');
+            print_block_call(out, f, n.calls.first);
+        },
+        Brif => {
+            out.push(' ');
+            print_values(out, f, n.args);
+            out.append(", ");
+            print_block_call(out, f, n.calls.first);
+            out.append(", ");
+            print_block_call(out, f, n.calls.first + 1);
+        },
+        BrTable => {
+            out.push(' ');
+            print_values(out, f, n.args);
+            out.append(", ");
+            print_block_call(out, f, n.calls.first);
+            out.append(", [");
+            for k in 1..n.calls.n {
+                if k > 1 {
+                    out.append(", ");
+                }
+                print_block_call(out, f, n.calls.first + k);
+            }
+            out.push(']');
+        },
+        Trap => {
+            out.push(' ');
+            trap_name(n.imm, out);
+        },
+        Trapz,
+        Trapnz => {
+            out.push(' ');
+            print_values(out, f, n.args);
+            out.append(", ");
+            trap_name(n.imm, out);
+        },
+        _ => {
+            if n.args.n > 0 {
+                out.push(' ');
+                print_values(out, f, n.args);
+            }
+        },
+    }
+    out.push('\n');
+}
+
+fn print_block(out: u8[>..]&, f: i64, b: i64) / { Ir } {
+    let bk = Ir::blocks()[b];
+    format(out, f"block{b - Ir::funcs()[f].bbase}");
+    if bk.params.n > 0 {
+        out.push('(');
+        for k in 0..bk.params.n {
+            if k > 0 {
+                out.append(", ");
+            }
+            let v = at(bk.params, k);
+            print_value(out, f, v);
+            format(out, f": {ty_name(ty_of(v))}");
+        }
+        out.push(')');
+    }
+    out.append(":\n");
+    var i = bk.first;
+    while i >= 0 {
+        print_inst(out, f, i);
+        i = Ir::insts()[i].next;
+    }
+}
+
+fn print_func(f: i64, out: u8[>..]&) / { Ir } {
+    let fr = Ir::funcs()[f];
+    if !fr.has_body {
+        out.append("declare ");
+        print_name(out, fr.name);
+        print_sig(out, fr.sig);
+        out.push('\n');
+        return;
+    }
+    out.append("function ");
+    print_name(out, fr.name);
+    print_sig(out, fr.sig);
+    out.append(" {\n");
+    var any = false;
+    for s in 0..fr.nslots {
+        let sl = Ir::slots()[fr.sbase + s];
+        format(out, f"    ss{s} = explicit_slot {sl.size}");
+        if sl.align > 1 {
+            format(out, f", align = {sl.align}");
+        }
+        out.push('\n');
+        any = true;
+    }
+    for g in 0..fr.nsigrefs {
+        format(out, f"    sig{g} = ");
+        print_sig(out, Ir::sigrefs()[fr.gbase + g]);
+        out.push('\n');
+        any = true;
+    }
+    for k in 0..fr.layout.n {
+        if any {
+            out.push('\n');
+        }
+        print_block(out, f, at(fr.layout, k));
+        any = true;
+    }
+    out.append("}\n");
+}
+
+fn print_data(out: u8[>..]&, d: i64) / { Ir } {
+    let dt = Ir::datas()[d];
+    out.append("data ");
+    print_name(out, dt.name);
+    if dt.init.n > 0 {
+        out.append(" [");
+        for k in 0..dt.init.n {
+            if k > 0 {
+                out.push(' ');
+            }
+            hex(out, Ir::bytes()[dt.init.first + k], 2);
+        }
+        out.push(']');
+    } else {
+        format(out, f" size {dt.size}");
+    }
+    if dt.align > 1 {
+        format(out, f", align = {dt.align}");
+    }
+    out.push('\n');
+}
+
+// Every data object, then every function, a blank line between items.
+fn print_module(out: u8[>..]&) / { Ir } {
+    var any = false;
+    for d in 0..Ir::datas().len {
+        if any {
+            out.push('\n');
+        }
+        print_data(out, d);
+        any = true;
+    }
+    for f in 0..Ir::funcs().len {
+        if any {
+            out.push('\n');
+        }
+        print_func(f, out);
+        any = true;
+    }
+}

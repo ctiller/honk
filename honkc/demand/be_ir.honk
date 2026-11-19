@@ -1,0 +1,269 @@
+// Demand: the backend's SSA IR (honkc/be/README.md, be/ir), modelled on
+// Cranelift's CLIF. A module holds data objects and functions; a function
+// is a list of blocks, each a list of instructions ending in one
+// terminator. Blocks take parameters, which a jump binds (there are no
+// phis); every value is typed (be::Ty) and defined once, by a block
+// parameter or an instruction result, and its definition dominates its
+// uses. Comparisons yield an I8 that is 0 or 1; addresses are I64.
+//
+// The builder's preconditions (ids that exist, one body open at a time,
+// sizes and alignments) are its callers' to keep; it aborts when one is
+// broken, rather than taking them as `requires` every caller would have
+// to prove.
+//
+// The module lives in the Ir capability's pools, installed by the
+// handler ir::Own. Every id is an index into its pool, global to the
+// module; a function's values, blocks, stack slots and signature
+// references are contiguous runs of their pools (its `vbase`/`nvals` and
+// so on), so one function's body is built at a time, and the text form
+// numbers them from 0 within the function (`v3` is the function's
+// value vbase + 3).
+//
+// Text form: CLIF's (cranelift-codegen's write.rs and immediates.rs), with
+// these differences: there is no calling convention after a signature;
+// `call %f(...)` names the module's function itself, not a preamble
+// `fn0`; `sym_addr.i64 %name` stands for func_addr and symbol_value;
+// `data` lines declare data objects; `declare %f(sig)` declares a
+// function without a body; there are no memory flags or source locations.
+namespace ir;
+import be.types;
+
+// --- the instructions ------------------------------------------------------
+
+enum Op {
+    Iconst, F32const, F64const,
+    // integer arithmetic, at the operands' type; wrapping
+    Iadd, Isub, Imul, Umulhi, Smulhi, Sdiv, Udiv, Srem, Urem, Smin, Smax, Umin, Umax,
+    Ineg, Iabs,
+    // two results: the wrapped value and an I8 that is 1 on overflow
+    SaddOverflow, UaddOverflow, SsubOverflow, UsubOverflow, SmulOverflow, UmulOverflow,
+    // bits; a shift or rotate amount is any int type, taken modulo the width
+    Band, Bor, Bxor, Bnot, Ishl, Ushr, Sshr, Rotl, Rotr, Clz, Ctz, Popcnt,
+    Icmp, Fcmp, Select,
+    // conversions to the instruction's type
+    Uextend, Sextend, Ireduce, Fpromote, Fdemote,
+    FcvtToSint, FcvtToUint, FcvtToSintSat, FcvtToUintSat, FcvtFromSint, FcvtFromUint, Bitcast,
+    Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fcopysign, Fneg, Fabs, Sqrt, Ceil, Floor, Trunc, Nearest,
+    // memory: Load reads `size` bytes at addr + imm, extended to ty
+    // (sign-extended when `signed`); Store writes the low `size` bytes
+    Load, Store, StackAddr, FuncAddr, DataAddr,
+    Call, CallIndirect,
+    // terminators (Trapz and Trapnz are not: they fall through)
+    Jump, Brif, BrTable, Return, Trap, Trapz, Trapnz,
+}
+
+// A comparison's condition: Eq..Uge for icmp (U = unsigned), and Eq, Ne,
+// Ord, Uno, One, Ueq, Lt..Ge and Ult..Uge for fcmp (U = unordered or).
+enum Cond { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge, Ord, Uno, One, Ueq, Lt, Le, Gt, Ge }
+
+// What defines a value. Undef only while text is parsed, or for a number
+// the text skipped.
+enum Def { Undef, Param, Result }
+
+// Trap codes (CLIF's names): user codes are 1..250.
+let TRAP_STK_OVF: i64 = 251;
+let TRAP_HEAP_OOB: i64 = 252;
+let TRAP_INT_OVF: i64 = 253;
+let TRAP_INT_DIVZ: i64 = 254;
+let TRAP_BAD_TOINT: i64 = 255;
+// The interpreter's own outcomes, beyond the traps: it returned; it ran
+// out of steps; it called a declared function with no body; call_indirect
+// reached no function, or one of another signature.
+let RUN_RETURNED: i64 = 0;
+let RUN_FUEL: i64 = 256;
+let RUN_EXTERN: i64 = 257;
+let RUN_BAD_CALL: i64 = 258;
+
+// The interpreter's first memory address (run).
+let MEM_BASE: i64 = 0x10000;
+
+// --- the records -------------------------------------------------------------
+
+// A run of ids or types in a pool: [first, first + n).
+struct Run { first: i64 = 0, n: i64 = 0 }
+
+// A signature: its parameter and result types, runs of Ir::tys().
+struct Sig { params: Run, results: Run }
+
+struct Func {
+    name: Run,   // in Ir::bytes()
+    sig: i64,
+    has_body: bool,
+    vbase: i64, nvals: i64,
+    bbase: i64, nblocks: i64,
+    sbase: i64, nslots: i64,
+    gbase: i64, nsigrefs: i64,   // signature references, for call_indirect
+    layout: Run,   // the blocks in order, in Ir::lists(); the first is the entry
+}
+
+// A data object: `size` bytes aligned to `align`, the first init.n of
+// them initialized from Ir::bytes() (init.n is 0 or size), the rest 0.
+struct Data { name: Run, size: i64, align: i64, init: Run }
+
+struct Slot { size: i64, align: i64 }
+
+struct Value {
+    ty: be::Ty,
+    def: Def,
+    at: i64,   // the block (Param) or instruction (Result)
+    idx: i64,   // its position among the block's params or the instruction's results
+}
+
+struct Block {
+    params: Run,   // values, in Ir::lists()
+    first: i64,   // first instruction, -1 if none
+    last: i64,
+    placed: bool,   // in the function's layout
+}
+
+// A branch target with its arguments (values in Ir::lists()).
+struct BlockCall { dest: i64, args: Run }
+
+struct Inst {
+    op: Op,
+    ty: be::Ty,   // the result type of a one-result instruction; a store's value type
+    cc: Cond,   // icmp, fcmp
+    size: i64,   // Load, Store: bytes accessed (1, 2, 4 or 8)
+    signed: bool,   // Load: sign-extend
+    imm: i64,   // Iconst: the value sign-extended from ty; F32const, F64const: the bits;
+    // Load, Store, StackAddr, DataAddr: the byte offset; traps: the code
+    ref: i64,   // StackAddr: slot; FuncAddr, Call: function; DataAddr: data; CallIndirect: sigref
+    args: Run,   // value operands, in Ir::lists() (CallIndirect: the callee first)
+    calls: Run,   // block calls, in Ir::calls(): Jump one, Brif then and else,
+    // BrTable the default then the table
+    results: Run,   // in Ir::lists()
+    blk: i64,
+    next: i64,   // the next instruction in the block, -1 at the end
+}
+
+// What the builder is building.
+struct Cursor { func: i64 = -1, blk: i64 = -1 }
+
+capability Ir {
+    fn funcs() -> append Func[>..]&;
+    fn sigs() -> append Sig[>..]&;
+    fn tys() -> append be::Ty[>..]&;
+    fn datas() -> append Data[>..]&;
+    fn bytes() -> append u8[>..]&;
+    fn blocks() -> append Block[>..]&;
+    fn insts() -> append Inst[>..]&;
+    fn values() -> append Value[>..]&;
+    fn lists() -> append i64[>..]&;
+    fn calls() -> append BlockCall[>..]&;
+    fn slots() -> append Slot[>..]&;
+    fn sigrefs() -> append i64[>..]&;   // a signature reference's module signature
+    fn cursor() -> Cursor&;
+}
+
+// --- building ------------------------------------------------------------
+
+// A signature (an existing equal one is reused).
+fn sig(params: const be::Ty[:], results: const be::Ty[:]) -> i64 / { Ir };
+
+// A function of signature s, without a body until begin_body.
+fn declare_func(name: const u8[:], s: i64) -> i64 / { Ir };
+
+// A data object: init's bytes, or size zero bytes when init is empty
+// (else init.len is size); align is a power of two.
+fn declare_data(name: const u8[:], size: i64, align: i64, init: const u8[:]) -> i64 / { Ir };
+
+// Opens function f's body: values, blocks, slots and signature references
+// made until end_body are f's. No other body may be open.
+fn begin_body(f: i64) / { Ir };
+// Closes the open body; its blocks' layout is their creation order.
+fn end_body() / { Ir };
+
+fn create_block() -> i64 / { Ir };
+fn block_param(b: i64, ty: be::Ty) -> i64 / { Ir };
+// Instructions are appended to block b from here on.
+fn switch_to(b: i64) / { Ir };
+fn stack_slot(size: i64, align: i64) -> i64 / { Ir };   // align a power of two
+fn sig_ref(s: i64) -> i64 / { Ir };
+
+// Each appends one instruction to the current block and returns its
+// (first) result, or the instruction for those without results.
+fn iconst(ty: be::Ty, v: i64) -> i64 / { Ir };
+fn f32const(bits: u64) -> i64 / { Ir };
+fn f64const(bits: u64) -> i64 / { Ir };
+fn unary(op: Op, a: i64) -> i64 / { Ir };   // the result has a's type
+fn binary(op: Op, a: i64, b: i64) -> i64 / { Ir };   // the result has a's type
+fn overflow(op: Op, a: i64, b: i64) -> i64, i64 / { Ir };   // the value and the flag
+fn icmp(cc: Cond, a: i64, b: i64) -> i64 / { Ir };
+fn fcmp(cc: Cond, a: i64, b: i64) -> i64 / { Ir };
+fn select(c: i64, a: i64, b: i64) -> i64 / { Ir };
+fn convert(op: Op, ty: be::Ty, a: i64) -> i64 / { Ir };
+fn load(ty: be::Ty, size: i64, signed: bool, addr: i64, offset: i64) -> i64 / { Ir };
+fn store(size: i64, v: i64, addr: i64, offset: i64) -> i64 / { Ir };
+fn stack_addr(slot: i64, offset: i64) -> i64 / { Ir };
+fn func_addr(f: i64) -> i64 / { Ir };
+fn data_addr(d: i64, offset: i64) -> i64 / { Ir };
+fn call(f: i64, args: const i64[:]) -> i64 / { Ir };
+fn call_indirect(sigref: i64, callee: i64, args: const i64[:]) -> i64 / { Ir };
+fn jump(b: i64, args: const i64[:]) -> i64 / { Ir };
+fn brif(c: i64, b1: i64, args1: const i64[:], b2: i64, args2: const i64[:]) -> i64 / { Ir };
+// targets: block calls made by block_call, at least one; the first is
+// the default.
+fn br_table(index: i64, targets: const i64[:]) -> i64 / { Ir };
+fn block_call(b: i64, args: const i64[:]) -> i64 / { Ir };
+fn ret(args: const i64[:]) -> i64 / { Ir };
+fn trap(code: i64) -> i64 / { Ir };
+fn cond_trap(op: Op, c: i64, code: i64) -> i64 / { Ir };   // Trapz or Trapnz
+
+// --- reading ---------------------------------------------------------------
+
+fn at(r: Run, k: i64) -> i64 / { Ir };   // the k-th id of a run of Ir::lists()
+fn arg(i: i64, k: i64) -> i64 / { Ir };
+fn res(i: i64, k: i64) -> i64 / { Ir };   // the k-th result
+fn param(b: i64, k: i64) -> i64 / { Ir };
+fn ty_of(v: i64) -> be::Ty / { Ir };
+fn func_named(name: const u8[:]) -> i64 / { Ir };   // -1 if none
+fn data_named(name: const u8[:]) -> i64 / { Ir };
+fn is_terminator(op: Op) -> bool;
+fn op_name(op: Op) -> const u8[:];   // Load and Store: their full-width names
+fn cond_name(cc: Cond) -> const u8[:];
+fn ty_name(t: be::Ty) -> const u8[:];
+
+// --- checking, text and running ------------------------------------------
+
+// Appends one line per problem in function f (or every function) to errs:
+// a value used undefined or defined twice; a definition that does not
+// dominate a use; a block that is empty, lacks a terminator or has one
+// before its end; a block call's argument count or types against the
+// target's parameters; operand and result types per opcode; calls against
+// signatures; slot, signature, function and data references. Returns how
+// many it appended.
+fn verify_func(f: i64, errs: u8[>..]&) -> i64 / { Ir };
+fn verify(errs: u8[>..]&) -> i64 / { Ir };
+
+// The module, or function f, as text. The text parses back (parse) into a
+// module that prints the same text.
+fn print_module(out: u8[>..]&) / { Ir };
+fn print_func(f: i64, out: u8[>..]&) / { Ir };
+// A constant's text: an int at ty, sign-extended, as CLIF's Imm64; float
+// bits as CLIF's Ieee32/Ieee64.
+fn format_imm(out: u8[>..]&, v: i64);
+fn format_float(out: u8[>..]&, ty: be::Ty, bits: u64);
+// A value's text: an int's bits at ty as a signed decimal; a float's as
+// format_float.
+fn format_value(out: u8[>..]&, ty: be::Ty, bits: u64);
+
+// Adds the module text src (its `;` comments ignored) to the module. On
+// an error it appends `line N: message` to err and returns false, the
+// module then being unusable. It does not verify.
+fn parse(src: const u8[:], err: u8[>..]&) -> bool / { Ir };
+// A value's text at ty, as format_value or format_imm writes it (an int
+// in decimal or hex, a float in CLIF's form): its bits, and whether it
+// was one.
+fn parse_value(text: const u8[:], ty: be::Ty) -> u64, bool;
+
+// Runs function f of a verified module on args (bits: an int's at its
+// type's width, a float's) and appends its results' bits to results.
+// Memory is bytes addressed from ir::MEM_BASE: the data objects, then
+// the stack, where each call's slots live until it returns; any other
+// address traps heap_oob. Returns RUN_RETURNED, a trap code, or
+// RUN_FUEL after `fuel` instructions, RUN_EXTERN or RUN_BAD_CALL.
+fn run(f: i64, args: const u64[:], results: u64[>..]&, fuel: i64) -> i64 / { Ir }
+requires fuel >= 0;
+
+// The trap code's or run outcome's name: `int_divz`, `user3`, `fuel`...
+fn trap_name(code: i64, out: u8[>..]&);

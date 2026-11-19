@@ -1,0 +1,314 @@
+// be/ir's tests: each `<case>.clif` under honkc/be/testdata/ir (or the
+// directory named) is a module in the IR's text with `;` lines saying
+// what to expect:
+//   `; error: <line>`  parsing or verifying reports this line (any number);
+//   otherwise the module verifies, prints back as its own text (the file
+//   without its `;` lines and the blank lines before the first item), and
+//   `; run: %f(a, b) == r, s` or `; run: %f(a) == trap <code>` runs %f
+//   on the interpreter with that outcome.
+// Then built.honk's functions, made with the builder, must print as the
+// text of the case it names. Prints each failure and a summary; 1 if any
+// failed.
+import os;
+import std;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.print;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import .built;
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn strip(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+// The text without its `;` lines, and without blank lines before the
+// first other line.
+fn expected_text(src: const u8[:], out: u8[>..]&) {
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let line = src[from..i];
+        from = i + 1;
+        let t = strip(line);
+        if t.len > 0 && t[0] == ';' {
+            continue;
+        }
+        if out.len == 0 && t.len == 0 {
+            continue;
+        }
+        if i == src.len && line.len == 0 {
+            continue;
+        }
+        out.append(line);
+        out.push('\n');
+    }
+}
+
+// Splits s at top-level commas into parts.
+fn split_commas(s: const u8[:], parts: i64[>..]&) {
+    var from = 0;
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == ',' {
+            parts.push(from);
+            parts.push(i);
+            from = i + 1;
+        }
+    }
+}
+
+// Checks one `; run:` line's claim; appends a failure to why.
+fn check_run(claim: const u8[:], why: u8[>..]&) / { ir::Ir } {
+    let c = strip(claim);
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if c.len == 0 || c[0] != '%' || close >= c.len || eq + 1 >= c.len {
+        format(why, f"malformed run line: {c}");
+        return;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        format(why, f"no function {c[..open]}");
+        return;
+    }
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    let argtext = strip(c[open + 1..close]);
+    if argtext.len > 0 {
+        var parts: i64[>..] = [];
+        split_commas(argtext, parts);
+        if parts.len / 2 != s.params.n {
+            format(why, f"{c[..open]} takes {s.params.n} arguments");
+            return;
+        }
+        for k in 0..s.params.n {
+            let text = strip(argtext[parts[2 * k]..parts[2 * k + 1]]);
+            let v, ok = ir::parse_value(text, ir::Ir::tys()[s.params.first + k]);
+            if !ok {
+                format(why, f"bad argument {text}");
+                return;
+            }
+            args.push(v);
+        }
+    }
+    let want = strip(c[eq + 2..]);
+    var results: u64[>..] = [];
+    let outcome = ir::run(f, args, results, 1000000);
+    var got: u8[>..] = [];
+    if outcome == ir::RUN_RETURNED {
+        for k in 0..results.len {
+            if k > 0 {
+                got.append(", ");
+            }
+            ir::format_value(got, ir::Ir::tys()[s.results.first + k], results[k]);
+        }
+    } else {
+        got.append("trap ");
+        ir::trap_name(outcome, got);
+    }
+    // The claim's own values, read and printed again, so `0x10` claims 16.
+    var wanted: u8[>..] = [];
+    if want.len > 5 && want[..5] == "trap " {
+        wanted.append(want);
+    } else {
+        var parts: i64[>..] = [];
+        split_commas(want, parts);
+        for k in 0..parts.len / 2 {
+            if k > 0 {
+                wanted.append(", ");
+            }
+            let text = strip(want[parts[2 * k]..parts[2 * k + 1]]);
+            if k >= s.results.n {
+                wanted.append(text);
+                continue;
+            }
+            let v, ok = ir::parse_value(text, ir::Ir::tys()[s.results.first + k]);
+            if !ok {
+                format(why, f"bad result {text}");
+                return;
+            }
+            ir::format_value(wanted, ir::Ir::tys()[s.results.first + k], v);
+        }
+    }
+    if got[..] != wanted[..] {
+        format(why, f"{c[..close + 1]}: got {got}, want {wanted}");
+    }
+}
+
+// The failure of one case, or "" if it passes.
+fn check(src: const u8[:], why: u8[>..]&) {
+    var errors: u8[>..] = [];   // the `; error:` lines' text, each ending in \n
+    var runs: i64[>..] = [];   // runs of src holding run claims
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let t = strip(src[from..i]);
+        let start = from;
+        from = i + 1;
+        if t.len > 8 && t[..8] == "; error:" {
+            errors.append(strip(t[8..]));
+            errors.push('\n');
+        } else if t.len > 6 && t[..6] == "; run:" {
+            let off = start + (src[start..i].len - strip(src[start..i]).len);
+            runs.push(off + 6);
+            runs.push(i);
+        }
+    }
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        let parsed = ir::parse(src, err);
+        if parsed {
+            ir::verify(err);
+        } else {
+            err.push('\n');
+        }
+        if errors.len > 0 {
+            if err[..] != errors[..] {
+                format(why, f"want errors:\n{errors}got:\n{err}");
+            }
+            return;
+        }
+        if err.len > 0 {
+            format(why, f"rejected:\n{err}");
+            return;
+        }
+        var want: u8[>..] = [];
+        expected_text(src, want);
+        var got: u8[>..] = [];
+        ir::print_module(got);
+        if got[..] != want[..] {
+            format(why, f"prints differently:\n{got}");
+            return;
+        }
+        for k in 0..runs.len / 2 {
+            check_run(src[runs[2 * k]..runs[2 * k + 1]], why);
+            if why.len > 0 {
+                return;
+            }
+        }
+    }
+}
+
+// Built case k: its verifier report, and its text against its case file's.
+fn check_built(k: i64, dir: const u8[:], name: u8[>..]&, why: u8[>..]&) {
+    with ir::Own(ir::State {}) {
+        var want: u8[>..] = [];
+        built::build(k, name, want);
+        var errs: u8[>..] = [];
+        ir::verify(errs);
+        if errs[..] != want[..] {
+            format(why, f"want errors:\n{want}got:\n{errs}");
+            return;
+        }
+        if name.len == 0 {
+            return;
+        }
+        var src: u8[>..] = [];
+        if !slurp(f"{dir}/{name}", src) {
+            why.append("cannot read its case file");
+            return;
+        }
+        var text: u8[>..] = [];
+        expected_text(src, text);
+        var got: u8[>..] = [];
+        ir::print_module(got);
+        if got[..] != text[..] {
+            format(why, f"prints differently:\n{got}");
+        }
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    let dir: const u8[:] = if args.len > 1 {
+        args[1]
+    } else {
+        "honkc/be/testdata/ir"
+    };
+    var names: u8[>..] = [];
+    match Fs::list_dir(dir) {
+        Ok v => {
+            names.append(v.value);
+        },
+        Err e => {
+            Stdio::write_err(f"{dir}: error: cannot read the directory\n");
+            return 1;
+        },
+    }
+    var cases = 0;
+    var failed = 0;
+    var from = 0;
+    for i in 0..names.len + 1 {
+        if i < names.len && names[i] != '\n' {
+            continue;
+        }
+        let name = names[from..i];
+        from = i + 1;
+        if name.len <= 5 || name[name.len - 5..] != ".clif" {
+            continue;
+        }
+        cases++;
+        var src: u8[>..] = [];
+        var why: u8[>..] = [];
+        if !slurp(f"{dir}/{name}", src) {
+            why.append("cannot read it");
+        } else {
+            check(src, why);
+        }
+        if why.len > 0 {
+            failed++;
+            Stdio::write_err(f"{name}: {why}\n");
+        }
+    }
+    for k in 0..built::COUNT {
+        cases++;
+        var why: u8[>..] = [];
+        var name: u8[>..] = [];
+        check_built(k, dir, name, why);
+        if why.len > 0 {
+            failed++;
+            Stdio::write_err(f"built case {k} ({name}): {why}\n");
+        }
+    }
+    print(f"{cases} cases, {failed} failed");
+    return if failed > 0 {
+        1
+    } else {
+        0
+    };
+}
