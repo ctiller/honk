@@ -100,7 +100,81 @@ impl TypeCheck<'_> {
             .insert(b, crate::ast::surface::PoolInstallation { spec, bindings });
     }
 
-    pub fn check_pool_destination(&mut self, ty: Option<TypeId>, depth: i32, _at: NodeId) {
+    fn pool_binding(&self, pool: VarDefId) -> Option<VarDefId> {
+        let global = &self.ast.vardefs[pool].name;
+        let (local, _) = self
+            .ast
+            .surface
+            .borrowed_pools
+            .iter()
+            .find(|(_, g)| *g == global)?;
+        self.vars
+            .iter()
+            .rev()
+            .copied()
+            .find(|&v| self.ast.vardefs[v].name == *local)
+    }
+
+    fn pool_escape(&mut self, pool: VarDefId, mut at: NodeId) -> ! {
+        let global = &self.ast.vardefs[pool].name;
+        let cap = &self.ast.surface.pool_capabilities[global];
+        let message = format!(
+            "a value naming {cap}'s pool outlives the with that handles {cap} (effects §3.7)"
+        );
+        while let NodeKind::Block {
+            tail: Some(tail), ..
+        } = self.ast.nodes[at].kind
+        {
+            at = tail;
+        }
+        if let NodeKind::AsCast { ty, .. } = self.ast.nodes[at].kind {
+            self.error_line(self.ast.types[ty].line, message);
+        }
+        self.error(at, message);
+    }
+
+    /// Failed conversion between installations of the same capability: the
+    /// source's inner pool cannot become the destination's outer pool.
+    pub fn check_pool_transfer(&mut self, source: Option<TypeId>, dest: TypeId, at: NodeId) {
+        let Some(source) = source else { return };
+        if self.ast.surface.borrowed_pools.is_empty() || source == dest {
+            return;
+        }
+        let mut sources = BTreeSet::new();
+        let mut destinations = BTreeSet::new();
+        self.pools_in_type(source, &mut HashSet::new(), &mut sources);
+        self.pools_in_type(dest, &mut HashSet::new(), &mut destinations);
+        for pool in sources {
+            let Some(binding) = self.pool_binding(pool) else {
+                continue;
+            };
+            let cap = self
+                .ast
+                .surface
+                .pool_capabilities
+                .get(&self.ast.vardefs[pool].name);
+            if cap.is_none() {
+                continue;
+            }
+            let escapes = destinations.iter().any(|&other| {
+                other != pool
+                    && cap
+                        == self
+                            .ast
+                            .surface
+                            .pool_capabilities
+                            .get(&self.ast.vardefs[other].name)
+                    && self
+                        .pool_binding(other)
+                        .is_some_and(|outer| self.depth(Some(binding)) > self.depth(Some(outer)))
+            });
+            if escapes {
+                self.pool_escape(pool, at);
+            }
+        }
+    }
+
+    pub fn check_pool_destination(&mut self, ty: Option<TypeId>, depth: i32, at: NodeId) {
         let Some(t) = ty else { return };
         if self.ast.surface.borrowed_pools.is_empty() {
             return;
@@ -108,29 +182,14 @@ impl TypeCheck<'_> {
         let mut pools = BTreeSet::new();
         self.pools_in_type(t, &mut HashSet::new(), &mut pools);
         for pool in pools {
-            let global = &self.ast.vardefs[pool].name;
-            let Some((local, _)) = self
-                .ast
-                .surface
-                .borrowed_pools
-                .iter()
-                .find(|(_, g)| *g == global)
-            else {
-                continue;
-            };
-            let Some(&binding) = self
-                .vars
-                .iter()
-                .rev()
-                .find(|&&v| self.ast.vardefs[v].name == *local)
-            else {
+            let Some(binding) = self.pool_binding(pool) else {
                 continue;
             };
             let region_depth = self.depth(Some(binding));
             if region_depth <= depth {
                 continue;
             }
-            self.error_line(self.ast.types[t].line, "a value whose type names a capability pool outlives its handler installation (§3.7)");
+            self.pool_escape(pool, at);
         }
     }
 
