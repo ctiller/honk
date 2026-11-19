@@ -1,0 +1,542 @@
+// Reading the IR's text (demand/be_ir.honk): the module's items, signatures,
+// preambles and block headers, and the literals; parse_inst.honk reads
+// instructions. Two passes: the first declares every function and data
+// object, so a call may name a function defined later; the second reads
+// the bodies. Inside a body a value or block number is made on first
+// sight (Undef until defined), so the function's runs stay contiguous.
+namespace ir;
+import std;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .build;
+import .parse_inst;
+
+// Where the parser is: the offset, the function whose body it reads, and
+// whether this is the declaring pass.
+struct P { pos: i64 = 0, func: i64 = -1, declaring: bool = true, nfuncs: i64 = 0 }
+
+fn line_of(src: const u8[:], pos: i64) -> i64 {
+    var n = 1;
+    for i in 0..pos {
+        if src[i] == '\n' { n++; }
+    }
+    return n;
+}
+
+// Reports msg at the parser's line; false, for `return fail(...)`.
+fn fail(src: const u8[:], p: P&, err: u8[>..]&, msg: const u8[:]) -> bool {
+    if err.len == 0 { format(err, f"line {line_of(src, p.pos)}: {msg}"); }
+    return false;
+}
+
+// Skips blanks, line breaks and `;` comments.
+fn skip(src: const u8[:], p: P&) {
+    while p.pos < src.len {
+        let c = src[p.pos];
+        if c == ';' {
+            while p.pos < src.len && src[p.pos] != '\n' { p.pos++; }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p.pos++;
+        } else {
+            return;
+        }
+    }
+}
+
+// The next byte after blanks, or 0 at the end.
+fn peek(src: const u8[:], p: P&) -> u8 {
+    skip(src, p);
+    return if p.pos < src.len {
+        src[p.pos]
+    } else {
+        0
+    };
+}
+
+// Whether the line ends (or a comment starts) before anything else.
+fn at_eol(src: const u8[:], p: P&) -> bool {
+    var q = p.pos;
+    while q < src.len && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') { q++; }
+    return q >= src.len || src[q] == '\n' || src[q] == ';';
+}
+
+// Consumes byte c if it comes next.
+fn eat(src: const u8[:], p: P&, c: u8) -> bool {
+    if peek(src, p) != c { return false; }
+    p.pos++;
+    return true;
+}
+
+fn expect(src: const u8[:], p: P&, err: u8[>..]&, c: u8) -> bool {
+    if eat(src, p, c) { return true; }
+    var m: u8[>..] = [];
+    m.append("expected '");
+    m.push(c);
+    m.append("'");
+    return fail(src, p, err, m);
+}
+
+fn is_word_byte(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$';
+}
+
+// The word (letters, digits, `_`, `.`, `$`) at the parser, consumed; empty if none.
+fn word(src: const u8[:], p: P&) -> const u8[:] {
+    skip(src, p);
+    let start = p.pos;
+    while p.pos < src.len && is_word_byte(src[p.pos]) { p.pos++; }
+    return src[start..p.pos];
+}
+
+// A number token: a sign, then word bytes, and a sign after a hex
+// float's `p`.
+fn number_text(src: const u8[:], p: P&) -> const u8[:] {
+    skip(src, p);
+    let start = p.pos;
+    if p.pos < src.len && (src[p.pos] == '-' || src[p.pos] == '+') { p.pos++; }
+    while p.pos < src.len {
+        let c = src[p.pos];
+        if is_word_byte(c) || c == ':' {
+            p.pos++;
+        } else if (c == '-' || c == '+') && (src[p.pos - 1] == 'p' || src[p.pos - 1] == 'P') && src[start..p.pos].len > 2 {
+            p.pos++;
+        } else {
+            break;
+        }
+    }
+    return src[start..p.pos];
+}
+
+fn digit_value(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return -1;
+}
+
+// An integer's text: a sign, then decimal digits or 0x and hex digits
+// (`_` between groups); its two's-complement bits, and whether it fits
+// 64 bits.
+fn parse_int(text: const u8[:]) -> u64, bool {
+    var s = text;
+    var neg = false;
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
+        neg = s[0] == '-';
+        s = s[1..];
+    }
+    var base: u64 = 10;
+    if s.len > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+        base = 16;
+        s = s[2..];
+    }
+    if s.len == 0 { return 0, false; }
+    var v: u64 = 0;
+    var any = false;
+    for c in s {
+        if c == '_' && base == 16 { continue; }
+        let d = digit_value(c);
+        if d < 0 || d as u64 >= base { return 0, false; }
+        if v > (0xffffffffffffffff - d as u64) / base { return 0, false; }
+        v = v * base + d as u64;
+        any = true;
+    }
+    if !any { return 0, false; }
+    return if neg {
+        0 - v
+    } else {
+        v
+    }, true;
+}
+
+// A float's text in CLIF's form (format_float), for binary32 or binary64:
+// its bits, and whether it is one and exact.
+fn parse_float(text: const u8[:], ty: be::Ty) -> u64, bool {
+    let w: i64 = if ty == be::Ty.F32 {
+        8
+    } else {
+        11
+    };
+    let t: i64 = if ty == be::Ty.F32 {
+        23
+    } else {
+        52
+    };
+    let one: u64 = 1;
+    let bias = (1 << (w - 1)) - 1;
+    let max_e = (one << w) - 1;
+    var s = text;
+    var sign: u64 = 0;
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
+        if s[0] == '-' { sign = one << (w + t); }
+        s = s[1..];
+    }
+    if s == "Inf" { return sign | (max_e << t), true; }
+    if s == "NaN" { return sign | (max_e << t) | (one << (t - 1)), true; }
+    if s.len > 4 && (s[..4] == "NaN:" || (s.len > 5 && s[..5] == "sNaN:")) {
+        let quiet = s[0] == 'N';
+        let pl, ok = parse_int(if quiet {
+            s[4..]
+        } else {
+            s[5..]
+        });
+        if !ok || pl >= (one << (t - 1)) || (!quiet && pl == 0) { return 0, false; }
+        let q = if quiet {
+            one << (t - 1)
+        } else {
+            0
+        };
+        return sign | (max_e << t) | q | pl, true;
+    }
+    if s == "0.0" { return sign, true; }
+    if s.len < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') { return 0, false; }
+    // The significand's digits, the hex digits after the point, the exponent.
+    var sig: u64 = 0;
+    var frac = 0;
+    var seen_point = false;
+    var i = 2;
+    var digits = 0;
+    while i < s.len && s[i] != 'p' && s[i] != 'P' {
+        let c = s[i];
+        i++;
+        if c == '.' {
+            if seen_point { return 0, false; }
+            seen_point = true;
+            continue;
+        }
+        let d = digit_value(c);
+        if d < 0 { return 0, false; }
+        if sig >> 56 != 0 { return 0, false; }
+        sig = (sig << 4) | d as u64;
+        digits++;
+        if seen_point { frac++; }
+    }
+    if digits == 0 { return 0, false; }
+    var exp = 0;
+    if i < s.len {
+        let e, ok = parse_int(s[i + 1..]);
+        let ev = e as! i64;
+        if !ok || ev > 100000 || ev < -100000 { return 0, false; }
+        exp = ev;
+    }
+    if sig == 0 { return sign, true; }
+    var m = 63;
+    while (sig >> m) & 1 == 0 { m--; }
+    let lead = m + exp - 4 * frac;   // the leading bit's power of two
+    let emin = 1 - bias;
+    if lead > bias { return 0, false; }
+    let mask = (one << t) - 1;
+    if lead >= emin {
+        var mant: u64 = 0;
+        if m > t {
+            if sig & ((one << (m - t)) - 1) != 0 { return 0, false; }
+            mant = (sig >> (m - t)) & mask;
+        } else {
+            mant = (sig << (t - m)) & mask;
+        }
+        return sign | (((lead + bias) as! u64) << t) | mant, true;
+    }
+    let sh = exp - 4 * frac - emin + t;
+    if sh >= 0 { return sign | (sig << sh), true; }
+    if -sh > 63 || sig & ((one << -sh) - 1) != 0 { return 0, false; }
+    return sign | (sig >> -sh), true;
+}
+
+// A value's text at ty: an int's bits masked to its width, or a float's.
+fn parse_value(text: const u8[:], ty: be::Ty) -> u64, bool {
+    if be::ty_is_float(ty) { return parse_float(text, ty); }
+    let v, ok = parse_int(text);
+    if !ok { return 0, false; }
+    let sh = 64 - be::ty_size(ty) * 8;
+    return (v << sh) >> sh, true;
+}
+
+// A decimal count (sizes, alignments), or -1.
+fn parse_count(src: const u8[:], p: P&) -> i64 {
+    let text = word(src, p);
+    if text.len == 0 || text.len > 15 { return -1; }
+    var n = 0;
+    for c in text {
+        if c < '0' || c > '9' { return -1; }
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
+
+// `prefix` then a decimal number (v12, block3, ss0): the number, or -1.
+fn numbered(text: const u8[:], prefix: const u8[:]) -> i64 {
+    if text.len <= prefix.len || text.len > prefix.len + 7 || text[..prefix.len] != prefix { return -1; }
+    var n = 0;
+    for c in text[prefix.len..] {
+        if c < '0' || c > '9' { return -1; }
+        n = n * 10 + (c - '0');
+    }
+    if text[prefix.len] == '0' && text.len > prefix.len + 1 { return -1; }
+    return n;
+}
+
+// `%name`: the name, empty if there is none.
+fn sym_name(src: const u8[:], p: P&) -> const u8[:] {
+    if peek(src, p) != '%' { return ""; }
+    p.pos++;
+    let start = p.pos;
+    while p.pos < src.len && is_word_byte(src[p.pos]) { p.pos++; }
+    return src[start..p.pos];
+}
+
+fn parse_ty(src: const u8[:], p: P&, err: u8[>..]&) -> be::Ty, bool {
+    let text = word(src, p);
+    let t, ok = ty_named(text);
+    if !ok { return t, fail(src, p, err, f"expected a type, found '{text}'"); }
+    return t, true;
+}
+
+// `(ty, ...) -> ty, ...`: the signature, or -1.
+fn parse_sig(src: const u8[:], p: P&, err: u8[>..]&) -> i64 / { Ir } {
+    var params: be::Ty[>..] = [];
+    var results: be::Ty[>..] = [];
+    if !expect(src, p, err, '(') { return -1; }
+    if !eat(src, p, ')') {
+        loop {
+            let t, ok = parse_ty(src, p, err);
+            if !ok { return -1; }
+            params.push(t);
+            if eat(src, p, ')') { break; }
+            if !expect(src, p, err, ',') { return -1; }
+        }
+    }
+    if peek(src, p) == '-' && p.pos + 1 < src.len && src[p.pos + 1] == '>' {
+        p.pos += 2;
+        loop {
+            let t, ok = parse_ty(src, p, err);
+            if !ok { return -1; }
+            results.push(t);
+            if !eat(src, p, ',') { break; }
+        }
+    }
+    return sig(params, results);
+}
+
+// `, align = N` if it comes next: N, 1 if absent, -1 if malformed.
+fn parse_align(src: const u8[:], p: P&, err: u8[>..]&) -> i64 {
+    if !eat(src, p, ',') { return 1; }
+    if word(src, p) != "align" || !expect(src, p, err, '=') { return -1; }
+    let a = parse_count(src, p);
+    if a < 1 || a & (a - 1) != 0 { return -1; }
+    return a;
+}
+
+// `data %name [bytes] | size N`, then an alignment.
+fn parse_data(src: const u8[:], p: P&, err: u8[>..]&) -> bool / { Ir } {
+    let name = sym_name(src, p);
+    if name.len == 0 { return fail(src, p, err, "expected a data object's %name"); }
+    var init: u8[>..] = [];
+    var size = 0;
+    if eat(src, p, '[') {
+        while !eat(src, p, ']') {
+            let text = word(src, p);
+            if text.len != 2 || digit_value(text[0]) < 0 || digit_value(text[1]) < 0 {
+                return fail(src, p, err, "expected a byte in two hex digits");
+            }
+            init.push((digit_value(text[0]) * 16 + digit_value(text[1])) as! u8);
+        }
+        size = init.len;
+        if size == 0 { return fail(src, p, err, "a data object's bytes are empty"); }
+    } else {
+        if word(src, p) != "size" { return fail(src, p, err, "expected '[' or 'size'"); }
+        size = parse_count(src, p);
+        if size < 0 { return fail(src, p, err, "expected a size"); }
+    }
+    let align = parse_align(src, p, err);
+    if align < 0 { return fail(src, p, err, "malformed alignment"); }
+    if p.declaring {
+        if func_named(name) >= 0 || data_named(name) >= 0 { return fail(src, p, err, f"%{name} is declared twice"); }
+        declare_data(name, size, align, init);
+    }
+    return true;
+}
+
+// `function %name sig` or `declare %name sig`: the function, -1 on an error.
+fn parse_head(src: const u8[:], p: P&, err: u8[>..]&) -> i64 / { Ir } {
+    let name = sym_name(src, p);
+    if name.len == 0 {
+        fail(src, p, err, "expected a function's %name");
+        return -1;
+    }
+    let s = parse_sig(src, p, err);
+    if s < 0 { return -1; }
+    if !p.declaring {
+        p.nfuncs++;
+        return func_named(name);
+    }
+    if func_named(name) >= 0 || data_named(name) >= 0 {
+        fail(src, p, err, f"%{name} is declared twice");
+        return -1;
+    }
+    return declare_func(name, s);
+}
+
+// Skips a body in the declaring pass, up to its `}`.
+fn skip_body(src: const u8[:], p: P&, err: u8[>..]&) -> bool {
+    if !expect(src, p, err, '{') { return false; }
+    loop {
+        let c = peek(src, p);
+        if c == 0 { return fail(src, p, err, "unterminated function body"); }
+        p.pos++;
+        if c == '}' { return true; }
+    }
+    return true;
+}
+
+fn parse(src: const u8[:], err: u8[>..]&) -> bool / { Ir } {
+    if Ir::cursor().func >= 0 { abort("ir: parse while a body is open"); }
+    var p = P {};
+    for pass in 0..2 {
+        p.pos = 0;
+        p.declaring = pass == 0;
+        while peek(src, p) != 0 {
+            let kw = word(src, p);
+            if kw == "data" {
+                if !parse_data(src, p, err) { return false; }
+            } else if kw == "declare" {
+                if parse_head(src, p, err) < 0 { return false; }
+            } else if kw == "function" {
+                let f = parse_head(src, p, err);
+                if f < 0 { return false; }
+                if p.declaring {
+                    if !skip_body(src, p, err) { return false; }
+                } else if !parse_body(src, p, err, f) {
+                    return false;
+                }
+            } else {
+                return fail(src, p, err, f"expected 'function', 'declare' or 'data', found '{kw}'");
+            }
+        }
+    }
+    return true;
+}
+
+// The value numbered n in the body being read, made Undef if new.
+fn value_ref(p: P&, n: i64) -> i64 / { Ir } {
+    let v = Ir::funcs()[p.func].vbase + n;
+    while Ir::values().len <= v {
+        Ir::values().push(Value { ty: be::Ty.I64, def: Def.Undef, at: -1, idx: 0 });
+    }
+    return v;
+}
+
+fn block_ref(p: P&, n: i64) -> i64 / { Ir } {
+    let b = Ir::funcs()[p.func].bbase + n;
+    while Ir::blocks().len <= b {
+        Ir::blocks().push(Block { params: Run {}, first: -1, last: -1, placed: false });
+    }
+    return b;
+}
+
+// `vN`: the value, or -1 with the error reported.
+fn parse_value_ref(src: const u8[:], p: P&, err: u8[>..]&) -> i64 / { Ir } {
+    let text = word(src, p);
+    let n = numbered(text, "v");
+    if n < 0 {
+        fail(src, p, err, f"expected a value, found '{text}'");
+        return -1;
+    }
+    return value_ref(p, n);
+}
+
+// `blockN(params):`, having read `blockN`; returns the block or -1.
+fn parse_block_head(src: const u8[:], p: P&, err: u8[>..]&, n: i64) -> i64 / { Ir } {
+    let b = block_ref(p, n);
+    if Ir::blocks()[b].placed {
+        fail(src, p, err, f"block{n} is defined twice");
+        return -1;
+    }
+    Ir::blocks()[b].placed = true;
+    var ps: i64[>..] = [];
+    if eat(src, p, '(') {
+        loop {
+            let v = parse_value_ref(src, p, err);
+            if v < 0 || !expect(src, p, err, ':') { return -1; }
+            let t, ok = parse_ty(src, p, err);
+            if !ok { return -1; }
+            if !define(src, p, err, v, Def.Param, b, ps.len) { return -1; }
+            Ir::values()[v].ty = t;
+            ps.push(v);
+            if eat(src, p, ')') { break; }
+            if !expect(src, p, err, ',') { return -1; }
+        }
+    }
+    Ir::blocks()[b].params = list_of(ps);
+    if !expect(src, p, err, ':') { return -1; }
+    return b;
+}
+
+// Defines value v; an error if it is already defined.
+fn define(src: const u8[:], p: P&, err: u8[>..]&, v: i64, def: Def, at: i64, idx: i64) -> bool / { Ir } {
+    if Ir::values()[v].def != Def.Undef {
+        return fail(src, p, err, f"v{v - Ir::funcs()[p.func].vbase} is defined twice");
+    }
+    Ir::values()[v] = Value { ty: be::Ty.I64, def: def, at: at, idx: idx };
+    return true;
+}
+
+// The preamble: `ssN = explicit_slot S[, align = A]` and `sigN = sig`,
+// numbered in order.
+fn parse_preamble(src: const u8[:], p: P&, err: u8[>..]&, text: const u8[:]) -> bool / { Ir } {
+    let fr = Ir::funcs()[p.func];
+    let ss = numbered(text, "ss");
+    let sg = numbered(text, "sig");
+    if !expect(src, p, err, '=') { return false; }
+    if ss >= 0 {
+        if ss != Ir::slots().len - fr.sbase { return fail(src, p, err, f"expected ss{Ir::slots().len - fr.sbase}"); }
+        if word(src, p) != "explicit_slot" { return fail(src, p, err, "expected 'explicit_slot'"); }
+        let size = parse_count(src, p);
+        if size < 0 { return fail(src, p, err, "expected a size"); }
+        let align = parse_align(src, p, err);
+        if align < 0 { return fail(src, p, err, "malformed alignment"); }
+        stack_slot(size, align);
+        return true;
+    }
+    if sg != Ir::sigrefs().len - fr.gbase { return fail(src, p, err, f"expected sig{Ir::sigrefs().len - fr.gbase}"); }
+    let s = parse_sig(src, p, err);
+    if s < 0 { return false; }
+    sig_ref(s);
+    return true;
+}
+
+// `{ preamble blocks }` of function f.
+fn parse_body(src: const u8[:], p: P&, err: u8[>..]&, f: i64) -> bool / { Ir } {
+    if !expect(src, p, err, '{') { return false; }
+    begin_body(f);
+    p.func = f;
+    var order: i64[>..] = [];
+    var cur = -1;
+    while !eat(src, p, '}') {
+        if peek(src, p) == 0 { return fail(src, p, err, "unterminated function body"); }
+        let save = p.pos;
+        let text = word(src, p);
+        let bn = numbered(text, "block");
+        if bn >= 0 {
+            cur = parse_block_head(src, p, err, bn);
+            if cur < 0 { return false; }
+            order.push(cur);
+        } else if cur < 0 && (numbered(text, "ss") >= 0 || numbered(text, "sig") >= 0) {
+            if !parse_preamble(src, p, err, text) { return false; }
+        } else if cur < 0 {
+            return fail(src, p, err, f"expected a block, found '{text}'");
+        } else {
+            p.pos = save;
+            if !parse_inst(src, p, err, cur) { return false; }
+        }
+    }
+    sync_counts(f);
+    let fr = Ir::funcs()[f];
+    for b in fr.bbase..fr.bbase + fr.nblocks {
+        if !Ir::blocks()[b].placed { return fail(src, p, err, f"block{b - fr.bbase} is not defined"); }
+    }
+    Ir::funcs()[f].layout = list_of(order);
+    infer_types(f);
+    Ir::cursor().func = -1;
+    p.func = -1;
+    return true;
+}

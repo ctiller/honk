@@ -1,0 +1,366 @@
+// Reading one instruction of the IR's text (parse.honk), and giving each
+// result whose type its operands decide that type once the body is read.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .build;
+import .parse;
+
+// How many values a plain instruction takes (not a constant, memory,
+// call, branch or trap).
+fn arity(op: Op) -> i64 {
+    return match op {
+        Iadd, Isub, Imul, Umulhi, Smulhi, Sdiv, Udiv, Srem, Urem, Smin, Smax, Umin, Umax,
+        SaddOverflow, UaddOverflow, SsubOverflow, UsubOverflow, SmulOverflow, UmulOverflow, Band,
+        Bor, Bxor, Ishl, Ushr, Sshr, Rotl, Rotr, Icmp, Fcmp, Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax,
+        Fcopysign => 2,
+        Select => 3,
+        _ => 1,
+    };
+}
+
+fn is_overflow(op: Op) -> bool {
+    return match op {
+        SaddOverflow, UaddOverflow, SsubOverflow, UsubOverflow, SmulOverflow, UmulOverflow => true,
+        _ => false,
+    };
+}
+
+// The operand whose type the first result takes, or -1 if the opcode or
+// its suffix fixes it.
+fn typed_by(op: Op) -> i64 {
+    if has_suffix(op) { return -1; }
+    return match op {
+        F32const, F64const, Icmp, Fcmp, Call, CallIndirect => -1,
+        Select => 1,
+        _ => 0,
+    };
+}
+
+// `+N` or `-N` right after an operand: the offset (0 if absent), and
+// whether it is well formed.
+fn parse_offset(src: const u8[:], p: P&) -> i64, bool {
+    if p.pos >= src.len || (src[p.pos] != '+' && src[p.pos] != '-') { return 0, true; }
+    let v, ok = parse_int(number_text(src, p));
+    let o = v as! i64;
+    return o, ok && o >= -2147483648 && o <= 2147483647;
+}
+
+// Values separated by `,`, up to (and consuming) `close`, appended to vs.
+fn parse_values_to(src: const u8[:], p: P&, err: u8[>..]&, close: u8, vs: i64[>..]&) -> bool / { Ir } {
+    if eat(src, p, close) { return true; }
+    loop {
+        let v = parse_value_ref(src, p, err);
+        if v < 0 { return false; }
+        vs.push(v);
+        if eat(src, p, close) { return true; }
+        if !expect(src, p, err, ',') { return false; }
+    }
+    return true;
+}
+
+// `blockN` or `blockN(v, ...)`, appended to cs.
+fn parse_block_call(src: const u8[:], p: P&, err: u8[>..]&, cs: BlockCall[>..]&) -> bool / { Ir } {
+    let text = word(src, p);
+    let n = numbered(text, "block");
+    if n < 0 { return fail(src, p, err, f"expected a block, found '{text}'"); }
+    let b = block_ref(p, n);
+    var vs: i64[>..] = [];
+    if p.pos < src.len && src[p.pos] == '(' {
+        p.pos++;
+        if !parse_values_to(src, p, err, ')', vs) { return false; }
+    }
+    cs.push(BlockCall { dest: b, args: list_of(vs) });
+    return true;
+}
+
+// `v, v, ...`: n values separated by `,`.
+fn parse_n_values(src: const u8[:], p: P&, err: u8[>..]&, n: i64, vs: i64[>..]&) -> bool / { Ir } {
+    for k in 0..n {
+        if k > 0 && !expect(src, p, err, ',') { return false; }
+        let v = parse_value_ref(src, p, err);
+        if v < 0 { return false; }
+        vs.push(v);
+    }
+    return true;
+}
+
+fn parse_trap_code(src: const u8[:], p: P&, err: u8[>..]&, i: i64) -> bool / { Ir } {
+    let text = word(src, p);
+    let code = trap_named(text);
+    if code < 0 { return fail(src, p, err, f"expected a trap code, found '{text}'"); }
+    Ir::insts()[i].imm = code;
+    return true;
+}
+
+// The operands of instruction i (its op and type set) into vs and cs.
+fn parse_operands(src: const u8[:], p: P&, err: u8[>..]&, i: i64, vs: i64[>..]&, cs: BlockCall[>..]&) -> bool / { Ir } {
+    let n = Ir::insts()[i];
+    let fr = Ir::funcs()[p.func];
+    match n.op {
+        Iconst => {
+            let v, ok = parse_int(number_text(src, p));
+            if !ok { return fail(src, p, err, "expected an integer"); }
+            Ir::insts()[i].imm = sext(n.ty, v as! i64);
+        },
+        F32const, F64const => {
+            let t = if n.op == Op.F32const {
+                be::Ty.F32
+            } else {
+                be::Ty.F64
+            };
+            let v, ok = parse_float(number_text(src, p), t);
+            if !ok { return fail(src, p, err, "expected an exact float in CLIF's form"); }
+            Ir::insts()[i].imm = v as! i64;
+        },
+        Icmp, Fcmp => {
+            let text = word(src, p);
+            let cc, ok = cond_named(text);
+            if !ok { return fail(src, p, err, f"expected a condition, found '{text}'"); }
+            Ir::insts()[i].cc = cc;
+            return parse_n_values(src, p, err, 2, vs);
+        },
+        Load, Store => {
+            if !parse_n_values(src, p, err, if n.op == Op.Load {
+                1
+            } else {
+                2
+            }, vs) {
+                return false;
+            }
+            let o, ok = parse_offset(src, p);
+            if !ok { return fail(src, p, err, "malformed offset"); }
+            Ir::insts()[i].imm = o;
+        },
+        StackAddr => {
+            let text = word(src, p);
+            let s = numbered(text, "ss");
+            if s < 0 || s >= Ir::slots().len - fr.sbase {
+                return fail(src, p, err, f"expected a declared stack slot, found '{text}'");
+            }
+            Ir::insts()[i].ref = fr.sbase + s;
+            let o, ok = parse_offset(src, p);
+            if !ok { return fail(src, p, err, "malformed offset"); }
+            Ir::insts()[i].imm = o;
+        },
+        FuncAddr => {
+            let name = sym_name(src, p);
+            let f = func_named(name);
+            if f >= 0 {
+                Ir::insts()[i].ref = f;
+                return true;
+            }
+            let d = data_named(name);
+            if d < 0 { return fail(src, p, err, f"no function or data object is named %{name}"); }
+            Ir::insts()[i].op = Op.DataAddr;
+            Ir::insts()[i].ref = d;
+            let o, ok = parse_offset(src, p);
+            if !ok { return fail(src, p, err, "malformed offset"); }
+            Ir::insts()[i].imm = o;
+        },
+        Call => {
+            let name = sym_name(src, p);
+            let f = func_named(name);
+            if f < 0 { return fail(src, p, err, f"no function is named %{name}"); }
+            Ir::insts()[i].ref = f;
+            if !expect(src, p, err, '(') { return false; }
+            return parse_values_to(src, p, err, ')', vs);
+        },
+        CallIndirect => {
+            let text = word(src, p);
+            let g = numbered(text, "sig");
+            if g < 0 || g >= Ir::sigrefs().len - fr.gbase {
+                return fail(src, p, err, f"expected a declared signature, found '{text}'");
+            }
+            Ir::insts()[i].ref = fr.gbase + g;
+            if !expect(src, p, err, ',') || !parse_n_values(src, p, err, 1, vs) || !expect(src, p, err, '(') {
+                return false;
+            }
+            return parse_values_to(src, p, err, ')', vs);
+        },
+        Jump => {
+            return parse_block_call(src, p, err, cs);
+        },
+        Brif => {
+            return parse_n_values(src, p, err, 1, vs) && expect(src, p, err, ',') && parse_block_call(src, p, err, cs) &&
+                expect(src, p, err, ',') && parse_block_call(src, p, err, cs);
+        },
+        BrTable => {
+            if !parse_n_values(src, p, err, 1, vs) || !expect(src, p, err, ',') || !parse_block_call(src, p, err, cs) ||
+                !expect(src, p, err, ',') || !expect(src, p, err, '[') {
+                return false;
+            }
+            if eat(src, p, ']') { return true; }
+            loop {
+                if !parse_block_call(src, p, err, cs) { return false; }
+                if eat(src, p, ']') { return true; }
+                if !expect(src, p, err, ',') { return false; }
+            }
+        },
+        Return => {
+            if at_eol(src, p) { return true; }
+            loop {
+                let v = parse_value_ref(src, p, err);
+                if v < 0 { return false; }
+                vs.push(v);
+                if !eat(src, p, ',') { return true; }
+            }
+        },
+        Trap => {
+            return parse_trap_code(src, p, err, i);
+        },
+        Trapz, Trapnz => {
+            return parse_n_values(src, p, err, 1, vs) && expect(src, p, err, ',') && parse_trap_code(src, p, err, i);
+        },
+        _ => {
+            return parse_n_values(src, p, err, arity(n.op), vs);
+        },
+    }
+    return true;
+}
+
+// How many results instruction i has.
+fn result_count(i: i64) -> i64 / { Ir } {
+    let n = Ir::insts()[i];
+    if n.op == Op.Call { return Ir::sigs()[Ir::funcs()[n.ref].sig].results.n; }
+    if n.op == Op.CallIndirect { return Ir::sigs()[Ir::sigrefs()[n.ref]].results.n; }
+    if is_overflow(n.op) { return 2; }
+    return match n.op {
+        Store, Jump, Brif, BrTable, Return, Trap, Trapz, Trapnz => 0,
+        _ => 1,
+    };
+}
+
+// One instruction, appended to block b: `[v, ... =] op[.ty] operands`.
+fn parse_inst(src: const u8[:], p: P&, err: u8[>..]&, b: i64) -> bool / { Ir } {
+    var rs: i64[>..] = [];
+    let save = p.pos;
+    var opword = word(src, p);
+    if numbered(opword, "v") >= 0 {
+        p.pos = save;
+        loop {
+            let v = parse_value_ref(src, p, err);
+            if v < 0 { return false; }
+            rs.push(v);
+            if !eat(src, p, ',') { break; }
+        }
+        if !expect(src, p, err, '=') { return false; }
+        opword = word(src, p);
+    }
+    var name = opword;
+    var suffix: const u8[:] = "";
+    for k in 0..opword.len {
+        if opword[k] == '.' {
+            name = opword[..k];
+            suffix = opword[k + 1..];
+            break;
+        }
+    }
+    var op, known = op_named(name);
+    var size = 0;
+    var signed = false;
+    if !known {
+        let mop, msize, msigned, mok = mem_op_named(name);
+        if !mok { return fail(src, p, err, f"unknown opcode '{name}'"); }
+        op = mop;
+        size = msize;
+        signed = msigned;
+    }
+    var ty = be::Ty.I64;
+    if has_suffix(op) {
+        let t, ok = ty_named(suffix);
+        if !ok { return fail(src, p, err, f"{name} needs a type suffix"); }
+        ty = t;
+    } else if suffix.len > 0 {
+        return fail(src, p, err, f"{name} takes no type suffix");
+    }
+    if op == Op.Load && size == 0 { size = be::ty_size(ty); }
+    if op == Op.F32const { ty = be::Ty.F32; }
+    if op == Op.F64const { ty = be::Ty.F64; }
+    if op == Op.Icmp || op == Op.Fcmp { ty = be::Ty.I8; }
+    let i = Ir::insts().len;
+    Ir::insts().push(Inst {
+        op: op, ty: ty, cc: Cond.Eq, size: size, signed: signed, imm: 0, ref: -1, args: Run {},
+        calls: Run {}, results: Run {}, blk: b, next: -1,
+    });
+    append_inst(b, i);
+    var vs: i64[>..] = [];
+    var cs: BlockCall[>..] = [];
+    if !parse_operands(src, p, err, i, vs, cs) { return false; }
+    Ir::insts()[i].args = list_of(vs);
+    let first = Ir::calls().len;
+    Ir::calls().append(cs);
+    Ir::insts()[i].calls = Run { first: first, n: cs.len };
+    let want = result_count(i);
+    if rs.len != want { return fail(src, p, err, f"{name} has {want} results, not {rs.len}"); }
+    for k in 0..rs.len {
+        if !define(src, p, err, rs[k], Def.Result, i, k) { return false; }
+    }
+    Ir::insts()[i].results = list_of(rs);
+    set_fixed_types(i);
+    return true;
+}
+
+// The result types that the opcode, its suffix or its callee fix.
+fn set_fixed_types(i: i64) / { Ir } {
+    let n = Ir::insts()[i];
+    if n.op == Op.Call || n.op == Op.CallIndirect {
+        let s = if n.op == Op.Call {
+            Ir::funcs()[n.ref].sig
+        } else {
+            Ir::sigrefs()[n.ref]
+        };
+        let r = Ir::sigs()[s].results;
+        for k in 0..n.results.n { Ir::values()[at(n.results, k)].ty = Ir::tys()[r.first + k]; }
+        if r.n > 0 { Ir::insts()[i].ty = Ir::tys()[r.first]; }
+        return;
+    }
+    if is_overflow(n.op) { Ir::values()[at(n.results, 1)].ty = be::Ty.I8; }
+    if typed_by(n.op) < 0 && n.results.n > 0 { Ir::values()[at(n.results, 0)].ty = n.ty; }
+}
+
+// Gives each result its operand decides the type of that operand, in
+// rounds until none changes (a forward reference may need several); one
+// that never learns it (its operand undefined, say) keeps I64, which
+// the verifier then reports. A store's type is its value's.
+fn infer_types(f: i64) / { Ir } {
+    let fr = Ir::funcs()[f];
+    var known: bool[>..<] = [];
+    known.resize(fr.nvals, false);
+    for v in fr.vbase..fr.vbase + fr.nvals {
+        let d = Ir::values()[v];
+        if d.def == Def.Param || (d.def == Def.Result && typed_by(Ir::insts()[d.at].op) < 0) {
+            known[v - fr.vbase] = true;
+        }
+        if d.def == Def.Result && d.idx > 0 { known[v - fr.vbase] = true; }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for v in fr.vbase..fr.vbase + fr.nvals {
+            let d = Ir::values()[v];
+            if known[v - fr.vbase] || d.def != Def.Result { continue; }
+            let n = Ir::insts()[d.at];
+            let a = at(n.args, typed_by(n.op));
+            if a - fr.vbase < 0 || a - fr.vbase >= fr.nvals || !known[a - fr.vbase] { continue; }
+            let t = Ir::values()[a].ty;
+            Ir::values()[v].ty = t;
+            Ir::insts()[d.at].ty = t;
+            known[v - fr.vbase] = true;
+            changed = true;
+        }
+    }
+    for b in fr.bbase..fr.bbase + fr.nblocks {
+        var i = Ir::blocks()[b].first;
+        while i >= 0 {
+            let n = Ir::insts()[i];
+            if n.op == Op.Store {
+                let t = Ir::values()[at(n.args, 0)].ty;
+                Ir::insts()[i].ty = t;
+                if n.size == 0 { Ir::insts()[i].size = be::ty_size(t); }
+            }
+            i = n.next;
+        }
+    }
+}
