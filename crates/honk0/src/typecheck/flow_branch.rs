@@ -571,8 +571,9 @@ impl<'a> TypeCheck<'a> {
         self.joinpath = saved_join;
         // The else branch is not reached from the then branch: what that
         // stored is not there (§5.1).
-        let hidden_mark = self.branch_hidden.len();
-        self.branch_hidden
+        let hidden_mark = self.holder_flow.branch_hidden.len();
+        self.holder_flow
+            .branch_hidden
             .push((then_lo, self.storeevents.len(), thenb));
 
         let aflow = self.save_flow();
@@ -603,7 +604,7 @@ impl<'a> TypeCheck<'a> {
         } else if wantvalue {
             self.error(x, "an if used as a value requires an else branch");
         }
-        self.branch_hidden.truncate(hidden_mark);
+        self.holder_flow.branch_hidden.truncate(hidden_mark);
         if let Some(eb) = elseb {
             self.ast.nodes[eb].expr_type = Some(ev.ty.unwrap_or(self.ast.void_type));
         }

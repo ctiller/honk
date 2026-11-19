@@ -624,7 +624,7 @@ impl TypeCheck<'_> {
         let Some(e) = self.storeevents.get(i) else {
             return false;
         };
-        self.branch_hidden.iter().any(|&(lo, hi, n)| {
+        self.holder_flow.branch_hidden.iter().any(|&(lo, hi, n)| {
             let (a, b) = (self.ast.nodes[n].line, self.ast.nodes[n].end);
             lo <= i
                 && i < hi

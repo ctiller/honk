@@ -266,7 +266,7 @@ impl<'a> TypeCheck<'a> {
         } else {
             None
         };
-        std::mem::replace(&mut self.store_path, now)
+        std::mem::replace(&mut self.holder_flow.store_path, now)
     }
 
     pub fn note_kill(

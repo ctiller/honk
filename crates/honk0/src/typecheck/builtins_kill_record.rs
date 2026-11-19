@@ -49,7 +49,7 @@ impl<'a> TypeCheck<'a> {
                 if k.container != e.container {
                     continue;
                 }
-                let d = match &self.store_path {
+                let d = match &self.holder_flow.store_path {
                     Some((b, p)) if k.base == Some(*b) => p.clone(),
                     _ => "*".to_string(),
                 };
