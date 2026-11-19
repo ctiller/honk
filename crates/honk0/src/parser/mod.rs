@@ -6,6 +6,7 @@ use crate::lexer::Lexer;
 use crate::token::TType;
 
 pub mod capability;
+pub mod destructure;
 pub mod expr;
 pub mod fndecl;
 mod fstr;
@@ -54,6 +55,10 @@ pub struct Parser<'a, 'b> {
     pub in_requires_contract: bool,
     pub cur_param_lifetimes: Vec<(String, bool)>,
     pub pending_lifetime_rels: Vec<(TType, bool, String, String)>,
+    /// Temporaries destructuring has named (language §4.4).
+    pub destructure_temps: usize,
+    /// Statements a declaration produced beyond its first, for the block.
+    pub extra_stmts: Vec<NodeId>,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -89,6 +94,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             in_requires_contract: false,
             cur_param_lifetimes: Vec::new(),
             pending_lifetime_rels: Vec::new(),
+            destructure_temps: 0,
+            extra_stmts: Vec::new(),
         }
     }
 
@@ -213,6 +220,38 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.fail_at(l, msg);
             }
         }
+    }
+
+    /// A block-local declaration's own type parameters, then those of the
+    /// enclosing functions (`outer`, the names around it) that its types
+    /// from `first_type` on name: it is generic over them too, each bound
+    /// as the enclosing instance binds it (language §3.2).
+    pub fn with_enclosing_generics(
+        &self,
+        first_type: usize,
+        outer: &[String],
+        mut generics: Vec<GenericParam>,
+        line: Line,
+    ) -> Vec<GenericParam> {
+        for g in outer {
+            if generics.iter().any(|p| &p.name == g) {
+                continue;
+            }
+            let named = (first_type..self.ast.types.len()).any(|i| {
+                matches!(&self.ast.types[i].kind,
+                    crate::ast::TypeKind::Unresolved { name, .. }
+                    | crate::ast::TypeKind::Generic { name, .. } if name == g)
+            });
+            if named {
+                generics.push(GenericParam {
+                    name: g.clone(),
+                    bound: None,
+                    default: None,
+                    line,
+                });
+            }
+        }
+        generics
     }
 
     pub fn bind_generic_names(&mut self, first_type: usize, generics: &[GenericParam]) {

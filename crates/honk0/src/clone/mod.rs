@@ -198,7 +198,7 @@ pub fn clone_expansion_type(
                 ..
             } = &ast.types[b].kind
             else {
-                return make_invalid(ast, "variable mode requires an ADT type".into());
+                return make_invalid(ast, "variable mode (..) requires an ADT type".into());
             };
             let (en, enum_args, line) = (*en, enum_args.clone(), ast.types[tid].line);
             b = ast.enum_of(en, enum_args, true, line);

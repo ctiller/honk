@@ -471,6 +471,7 @@ impl<'a> TypeCheck<'a> {
             itemerrors: HashSet::new(),
             failedglobals: HashSet::new(),
             pointee_errors: Vec::new(),
+            pending_locals: HashSet::new(),
             local_type_names: HashMap::new(),
             dump_written: false,
         };
@@ -642,7 +643,7 @@ impl<'a> TypeCheck<'a> {
             self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;
         }
-        self.foreign_returns = false;
+        self.check_decl_defaults();
         let mut exportcount = 0;
         for sf in 0..self.ast.functions.len() {
             if !self.ast.functions[sf].is_export {

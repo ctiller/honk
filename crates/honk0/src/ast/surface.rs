@@ -43,6 +43,10 @@ pub struct Surface {
     pub resource_borrow_functions: HashSet<super::FnSpecId>,
     /// Where each name of a declaration is written.
     pub decl_names_at: HashMap<NodeId, Vec<super::Line>>,
+    /// A local declaration's `<T>` captures (language §4.4): the index of
+    /// the name each follows and the type name it binds to that name's type,
+    /// by the declaration's position.
+    pub decl_type_caps: HashMap<super::Line, Vec<(usize, String)>>,
     /// Where a declaration's `: type` annotation starts, by the declaration's own position.
     pub decl_type_at: HashMap<super::Line, super::Line>,
     /// Functions declared `program` (language §11.3), with their `stack(n)`.

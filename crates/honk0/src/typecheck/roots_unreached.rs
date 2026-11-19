@@ -383,3 +383,83 @@ impl<'a> TypeCheck<'a> {
         }
     }
 }
+
+impl<'a> TypeCheck<'a> {
+    /// A non-generic function's parameter defaults, each checked against its
+    /// parameter's type at the declaration, whether or not a call omits it
+    /// (§7.1). Run after the calls, so a call leaving a parameter out reports
+    /// its default there first. A default that calls or constructs is checked
+    /// at the calls alone: what it calls may need a call's context (a
+    /// capability member, a handler, a cycle through defaults).
+    /// The unreached functions' checks end before it, so no `return … from`
+    /// is taken as foreign any more.
+    pub fn check_decl_defaults(&mut self) {
+        self.foreign_returns = false;
+        if !self.ast.diagnostics.is_empty() {
+            return;
+        }
+        for sf in 0..self.ast.functions.len() {
+            let f = &self.ast.functions[sf];
+            if f.is_nested || f.is_generic() || f.broken_sig {
+                continue;
+            }
+            let params = f.params.clone();
+            for (i, p) in params.iter().enumerate() {
+                let (Some(def), Some(pty)) = (p.default_val, p.ty) else {
+                    continue;
+                };
+                if !self.call_free(def) {
+                    continue;
+                }
+                let cp = self.checkpoint();
+                self.check_root(|tc| tc.check_decl_default(sf, i, def, pty), true);
+                self.restore_checkpoint(cp);
+            }
+        }
+    }
+
+    fn check_decl_default(&mut self, sf: FnId, i: usize, def: NodeId, pty: TypeId) {
+        let pt = self.subst(pty);
+        let mi = MatchInfo {
+            sf: Some(sf),
+            tier: 0,
+            bindings: Vec::new(),
+            fnvals: Vec::new(),
+            paramtypes: Vec::new(),
+            litparams: Vec::new(),
+            env: None,
+            nwritten: 0,
+        };
+        let env = self.param_default_env(&mi);
+        let d = crate::clone::clone_node(self.ast, def, &mut None);
+        self.in_param_default(d, &mi, env, i, |tc| {
+            let mut v = tc.check_v(d, Some(pt));
+            tc.must_fit(&mut v, d, pt);
+        });
+    }
+
+    /// Whether `n` is built of literals, names and operators alone.
+    fn call_free(&self, n: NodeId) -> bool {
+        let simple = matches!(
+            self.ast.nodes[n].kind,
+            NodeKind::IntLit { .. }
+                | NodeKind::FltLit { .. }
+                | NodeKind::StrLit { .. }
+                | NodeKind::BoolLit(_)
+                | NodeKind::NullLit
+                | NodeKind::Ident { .. }
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::AsCast { .. }
+                | NodeKind::Dot { .. }
+                | NodeKind::Index { .. }
+                | NodeKind::ArrayLit { .. }
+        );
+        if !simple {
+            return false;
+        }
+        let mut kids = Vec::new();
+        children(self.ast, n, |c| kids.push(c));
+        kids.into_iter().all(|c| self.call_free(c))
+    }
+}

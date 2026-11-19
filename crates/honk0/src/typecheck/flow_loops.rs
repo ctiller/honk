@@ -141,7 +141,12 @@ impl<'a> TypeCheck<'a> {
         let mut exit = FlowState::default();
         let sc = self.check_loop_passes(x, &mut head, |tc| {
             tc.check_cond(cond);
+            // The loop ends when its condition is false: the negated
+            // condition narrows there (§3.8, §6.4).
+            let entry = tc.save_flow();
+            tc.narrow_cond(cond, false);
             exit = tc.save_flow();
+            tc.restore_flow(&entry);
             tc.narrow_cond(cond, true);
             tc.check_loop_body(body);
         });

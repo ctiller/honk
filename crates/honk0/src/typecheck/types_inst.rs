@@ -22,7 +22,43 @@ impl<'a> TypeCheck<'a> {
         if self.bindonly || self.frames.is_empty() {
             return None;
         }
+        if let Some(t) = self.captured_type(name) {
+            return Some(t);
+        }
         self.lookup_binding(name)
+    }
+
+    /// The type of the variable in scope whose declaration captures it as
+    /// `name` (`var<T> x`, language §4.4).
+    fn captured_type(&self, name: &str) -> Option<TypeId> {
+        if self.ast.surface.decl_type_caps.is_empty() {
+            return None;
+        }
+        let base = self.frames.last().map_or(0, |f| f.varbase);
+        for &d in self.vars[base.min(self.vars.len())..].iter().rev() {
+            let Some(vd) = self.ast.vardefs[d].decl else {
+                continue;
+            };
+            let NodeKind::VarDecl { names, .. } = &self.ast.nodes[vd].kind else {
+                continue;
+            };
+            let Some(caps) = self
+                .ast
+                .surface
+                .decl_type_caps
+                .get(&self.ast.nodes[vd].line)
+            else {
+                continue;
+            };
+            let own = &self.ast.vardefs[d].name;
+            if caps
+                .iter()
+                .any(|(i, c)| c == name && names.get(*i) == Some(own))
+            {
+                return self.ast.vardefs[d].ty;
+            }
+        }
+        None
     }
 
     pub fn bind_generics(

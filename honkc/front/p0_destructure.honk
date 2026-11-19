@@ -1,0 +1,428 @@
+// Destructuring (honk0 parser/destructure.rs; language §4.4, §6.4, §6.5,
+// §14.1): a pattern in a declaration, a `for` binder, an `if let` /
+// `guard let`, or an assignment, rewritten as declarations and assignments
+// of each binder from a path into the destructured value. A variant
+// pattern of `if let` and `guard let` matches the value first.
+//
+// A pattern's binders go to P::dbinders, each with its path: a list of
+// steps, each a Pair { a: kind, b: value }: 0 the field b, 1 the element
+// b, 2 the element b from the end, 3 the elements from b on, followed by a
+// step 4 whose b is how many end elements are left out.
+namespace p0;
+import core.core;
+import demand.core;
+import core.core_ast;
+import core.core_ast_nodes;
+import core.core_ast_vec;
+import core.sym;
+import core.list;
+import .token;
+import .p0_state;
+import .p0_lex;
+import .p0_recover;
+import .p0_util;
+import .p0_mod;
+import .p0_types;
+import .p0_expr;
+
+// Whether a destructuring pattern starts here, where a binder name could
+// too.
+fn starts_destructure() -> bool {
+    let k = tt();
+    if k == tok::Kind.LBracket || k == tok::Kind.ColonColon {
+        return true;
+    }
+    if k == tok::Kind.Ident {
+        let n = nt();
+        return n == tok::Kind.LCurly || n == tok::Kind.Dot || n == tok::Kind.ColonColon || n == tok::Kind.Lt;
+    }
+    return false;
+}
+
+fn d_step(kind: i64, v: i64) -> i64 {
+    core::Core::pairs().push(core::Pair { a: kind, b: v });
+    return core::Core::pairs().len - 1;
+}
+
+fn d_binder(name: i64, at_l: core::Line) {
+    let mark = core::Core::scratch().len;
+    for i in s().dbase..p0::P::dsteps().len {
+        core::Core::scratch().push(p0::P::dsteps()[i]);
+    }
+    let l = core::close(mark);
+    p0::P::dbinders().push(DBinder { name: name, at: at_l, steps: l });
+}
+
+// Parses a whole pattern, adding its binders: its variant's name, or 0.
+fn parse_pattern_top() -> i64 {
+    let saved = s().dbase;
+    s().dbase = p0::P::dsteps().len;
+    let v = parse_destructure();
+    p0::P::dsteps().resize(s().dbase);
+    s().dbase = saved;
+    return v;
+}
+
+// Parses a pattern, adding its binders, with their paths under the steps
+// from s().dbase on: its variant's name, or 0.
+fn parse_destructure() -> i64 {
+    if !nest_in() {
+        return 0;
+    }
+    let v = parse_destructure_open();
+    nest_out();
+    return v;
+}
+
+fn parse_destructure_open() -> i64 {
+    if at(tok::Kind.LBracket) {
+        advance();
+        // Each element's step, on scratch (what the elements' own parses
+        // push there they take off again): those after a `..` count from
+        // the end, which is known at the `]`.
+        let idmark = core::Core::scratch().len;
+        var rest = -1;
+        var rest_count = -1;
+        var i = 0;
+        while !at(tok::Kind.RBracket) && !at(tok::Kind.Eof) {
+            if at(tok::Kind.DotDot) {
+                advance();
+                if rest >= 0 {
+                    fail("an array pattern takes one `..`");
+                }
+                rest = i;
+                let lo = d_step(3, i);
+                rest_count = d_step(4, 0);
+                core::Core::scratch().push(lo);
+                if at(tok::Kind.Ident) {
+                    let l = loc();
+                    let name = expect_ident_context("array pattern");
+                    p0::P::dsteps().push(lo);
+                    p0::P::dsteps().push(rest_count);
+                    d_binder(name, l);
+                    p0::P::dsteps().resize(p0::P::dsteps().len - 2);
+                }
+            } else {
+                let st = d_step(1, i);
+                core::Core::scratch().push(st);
+                p0::P::dsteps().push(st);
+                parse_binder_or_destructure("array pattern");
+                p0::P::dsteps().resize(p0::P::dsteps().len - 1);
+            }
+            i++;
+            if !at(tok::Kind.Comma) {
+                break;
+            }
+            advance();
+        }
+        expect_context(tok::Kind.RBracket, "array pattern");
+        let n = core::Core::scratch().len - idmark;
+        if rest >= 0 {
+            core::Core::pairs()[rest_count].b = n - rest - 1;
+            var k = rest + 1;
+            while k < n {
+                let id = core::Core::scratch()[idmark + k];
+                core::Core::pairs()[id].a = 2;
+                core::Core::pairs()[id].b = n - k;
+                k++;
+            }
+        }
+        core::Core::trim(idmark);
+        return 0;
+    }
+    let ns, name = parse_qualified_name();
+    let targs = parse_tyargs();
+    var variant: i64 = 0;
+    if at(tok::Kind.Dot) {
+        advance();
+        variant = expect_ident_context("variant pattern");
+    }
+    expect_context(tok::Kind.LCurly, "destructuring pattern");
+    while !at(tok::Kind.RCurly) && !at(tok::Kind.Eof) {
+        if at(tok::Kind.DotDot) {
+            advance();
+            if at(tok::Kind.Comma) {
+                advance();
+            }
+            break;
+        }
+        let fat = loc();
+        let fname = expect_ident_context("field pattern");
+        p0::P::dsteps().push(d_step(0, fname));
+        if at(tok::Kind.Colon) {
+            advance();
+            parse_binder_or_destructure("field pattern");
+        } else {
+            d_binder(fname, fat);
+        }
+        p0::P::dsteps().resize(p0::P::dsteps().len - 1);
+        if !at(tok::Kind.Comma) {
+            break;
+        }
+        advance();
+    }
+    expect_context(tok::Kind.RCurly, "destructuring pattern");
+    return variant;
+}
+
+fn parse_binder_or_destructure(what: const u8[:]) {
+    if starts_destructure() {
+        parse_destructure();
+        return;
+    }
+    let l = loc();
+    let name = expect_ident_context(what);
+    d_binder(name, l);
+}
+
+fn d_temp() -> i64 {
+    s().destructure_temps++;
+    return core::intern(f"__destructured{s().destructure_temps}");
+}
+
+fn d_ident(name: i64, at_l: core::Line) -> i64 {
+    let id = core::new_node(core::NodeKind.Ident { name: name, ns: s().current_ns }, at_l);
+    return core::finish(id, at_l);
+}
+
+fn d_int(v: i64, at_l: core::Line) -> i64 {
+    let id = core::new_node(core::NodeKind.IntLit { val: v, attr: 0, is_uns: false }, at_l);
+    return core::finish(id, at_l);
+}
+
+fn d_node(kind: core::NodeKind, at_l: core::Line) -> i64 {
+    let id = core::new_node(kind, at_l);
+    return core::finish(id, at_l);
+}
+
+// The expression for path steps from the variable root.
+fn d_path(root: i64, steps: core::List, at_l: core::Line) -> i64 {
+    var n = d_ident(root, at_l);
+    var k = 0;
+    while k < core::len(steps) {
+        let p = core::Core::pairs()[core::at(steps, k)];
+        if p.a == 0 {
+            n = d_node(core::NodeKind.Dot { obj: n, name: p.b, ns: 0, incomplete: false }, at_l);
+        } else if p.a == 1 {
+            n = d_node(core::NodeKind.Index { obj: n, idx: d_int(p.b, at_l) }, at_l);
+        } else if p.a == 2 {
+            let whole = d_path(root, core::List { first: steps.first, n: k }, at_l);
+            let len = d_node(core::NodeKind.Dot { obj: whole, name: core::intern("len"), ns: 0, incomplete: false }, at_l);
+            let idx = d_node(core::NodeKind.Binary { op: ttype_of(tok::Kind.Minus), lhs: len, rhs: d_int(p.b, at_l) }, at_l);
+            n = d_node(core::NodeKind.Index { obj: n, idx: idx }, at_l);
+        } else if p.a == 3 {
+            let cnt = core::Core::pairs()[core::at(steps, k + 1)].b;
+            n = d_node(core::NodeKind.SliceExpr { obj: n, lo: d_int(p.b, at_l), hi: d_int(cnt, at_l),
+                lo_from_end: false, hi_from_end: true }, at_l);
+            k++;
+        }
+        k++;
+    }
+    return n;
+}
+
+fn d_decl(is_var: bool, name: i64, init: i64, at_l: core::Line) -> i64 {
+    let id = core::new_node(core::NodeKind.VarDecl { is_var: is_var, is_const: false, is_global: false,
+        is_pub: false, by_ref: false, results: false, names: core::push(core::empty(), name), ns: s().current_ns,
+        ty: -1, inits: core::push(core::empty(), init), doc: 0 }, at_l);
+    core::finish(id, prev_loc());
+    core::decl_names_set_pair(id, core::list_pair(core::push(core::empty(), core::line_pair(at_l))));
+    return id;
+}
+
+// The declarations of binders P::dbinders()[mark..] from root, onto
+// scratch.
+fn d_binder_decls(mark: i64, root: i64, is_var: bool) {
+    for i in mark..p0::P::dbinders().len {
+        let b = p0::P::dbinders()[i];
+        let path = d_path(root, b.steps, b.at);
+        core::Core::scratch().push(d_decl(is_var, b.name, path, b.at));
+    }
+}
+
+// The binders from mark on, declared from init (from its own name when it
+// is one), onto scratch; the binders are dropped.
+fn d_decls_from(mark: i64, init: i64, is_var: bool, line: core::Line) {
+    var root: i64 = 0;
+    match core::Core::nodes()[init].kind {
+        Ident x => {
+            if x.ns == s().current_ns && !has_path_sep(x.name) {
+                root = x.name;
+            }
+        },
+        _ => {},
+    }
+    if root == 0 {
+        root = d_temp();
+        core::Core::scratch().push(d_decl(false, root, init, line));
+    }
+    d_binder_decls(mark, root, is_var);
+    p0::P::dbinders().resize(mark);
+}
+
+// `let p = e;` (language §4.4): the first declaration; the rest are left
+// in s().extra for the block.
+fn parse_destructure_decl(is_var: bool, line: core::Line) -> i64 {
+    let bmark = p0::P::dbinders().len;
+    parse_pattern_top();
+    expect_context(tok::Kind.Assign, "destructuring declaration");
+    let init = parse_expr();
+    let smark = core::Core::scratch().len;
+    d_decls_from(bmark, init, is_var, line);
+    let all = core::close(smark);
+    if core::len(all) == 0 {
+        return d_node(core::NodeKind.Block { stmts: core::empty(), tail: -1, broken_at: -1 }, line);
+    }
+    s().extra = core::List { first: all.first + 1, n: all.n - 1 };
+    return core::at(all, 0);
+}
+
+// Adds the binders of assignment target e when it spells a pattern
+// (`[a, b]`, `Point { x, y: q, .. }`); whether it does.
+fn d_expr_pattern(e: i64) -> bool {
+    match core::Core::nodes()[e].kind {
+        ArrayLit a => {
+            if a.fill_val >= 0 || a.fill_count >= 0 || a.cap_expr >= 0 {
+                return false;
+            }
+            for i in 0..core::len(a.elems) {
+                p0::P::dsteps().push(d_step(1, i));
+                let ok = d_expr_binder(core::at(a.elems, i));
+                p0::P::dsteps().resize(p0::P::dsteps().len - 1);
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
+        },
+        StructLit sl => {
+            for i in 0..core::len(sl.inits) {
+                let fi = core::Core::inits()[core::at(sl.inits, i)];
+                var name = fi.name;
+                // `Point { x, y }` parses as positional: each name is its
+                // field's binder.
+                if core::text(name).len == 0 {
+                    match core::Core::nodes()[fi.val].kind {
+                        Ident x => {
+                            name = x.name;
+                        },
+                        _ => {
+                            return false;
+                        },
+                    }
+                }
+                p0::P::dsteps().push(d_step(0, name));
+                let ok = d_expr_binder(fi.val);
+                p0::P::dsteps().resize(p0::P::dsteps().len - 1);
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn d_expr_binder(x: i64) -> bool {
+    match core::Core::nodes()[x].kind {
+        Ident i => {
+            d_binder(i.name, core::Core::nodes()[x].line);
+            return true;
+        },
+        _ => {},
+    }
+    return d_expr_pattern(x);
+}
+
+// `p = rhs;` with target e spelling a pattern: a block that takes the
+// value first, then assigns each binder; -1 when e is no pattern.
+fn d_assign(e: i64, rhs: i64, line: core::Line) -> i64 {
+    let bmark = p0::P::dbinders().len;
+    let saved = s().dbase;
+    s().dbase = p0::P::dsteps().len;
+    let ok = d_expr_pattern(e);
+    p0::P::dsteps().resize(s().dbase);
+    s().dbase = saved;
+    if !ok {
+        p0::P::dbinders().resize(bmark);
+        return -1;
+    }
+    let t = d_temp();
+    let smark = core::Core::scratch().len;
+    core::Core::scratch().push(d_decl(false, t, rhs, line));
+    for i in bmark..p0::P::dbinders().len {
+        let b = p0::P::dbinders()[i];
+        let path = d_path(t, b.steps, b.at);
+        let lhs = d_ident(b.name, b.at);
+        let a = core::new_node(core::NodeKind.Assign { op: ttype_of(tok::Kind.Assign), lhs: lhs, rhs: path }, b.at);
+        core::Core::scratch().push(core::finish(a, prev_loc()));
+    }
+    p0::P::dbinders().resize(bmark);
+    return block_node(smark, -1, line);
+}
+
+// `if let p = e then_b else else_b`, the pattern's binders from bmark on:
+// a variant pattern matches e first (§6.4); a struct or array pattern
+// always binds.
+fn d_if_let(bmark: i64, variant: i64, pat_at: core::Line, e: i64, then_b: i64, else_b: i64, line: core::Line) -> i64 {
+    let smark = core::Core::scratch().len;
+    if variant == 0 {
+        d_decls_from(bmark, e, false, line);
+        return block_node(smark, then_b, line);
+    }
+    var binder: i64 = 0;
+    if p0::P::dbinders().len > bmark {
+        binder = d_temp();
+        d_binder_decls(bmark, binder, false);
+    }
+    p0::P::dbinders().resize(bmark);
+    let body = block_node(smark, then_b, line);
+    var other = else_b;
+    if other < 0 {
+        other = block_node(core::Core::scratch().len, -1, line);
+    }
+    let vid = d_ident(variant, pat_at);
+    core::Core::patitems().push(core::PatItem { lo: vid, hi: -1, variant_owner: -1 });
+    let items = core::push(core::empty(), core::Core::patitems().len - 1);
+    let p1 = new_pattern(false, items, false, binder, pat_at, pat_at);
+    let p2 = new_pattern(true, core::empty(), false, 0, line, line);
+    core::Core::arms().push(core::MatchArm { pat: p1, body: body, expansion: -1, generated: false,
+        variants: core::empty(), binder: -1, ranges: core::empty() });
+    let a1 = core::Core::arms().len - 1;
+    core::Core::arms().push(core::MatchArm { pat: p2, body: other, expansion: -1, generated: false,
+        variants: core::empty(), binder: -1, ranges: core::empty() });
+    let a2 = core::Core::arms().len - 1;
+    let arms = core::push(core::push(core::empty(), a1), a2);
+    let m = core::new_node(core::NodeKind.MatchExpr { scrutinee: e, arms: arms }, line);
+    return core::finish(m, prev_loc());
+}
+
+// `if let` / `guard let` after the `let`: the pattern, `=`, and the
+// value; the binders are left from bmark on.
+fn parse_let_head(context: const u8[:]) -> i64, core::Line, i64 {
+    let pat_at = loc();
+    let variant = parse_pattern_top();
+    expect_context(tok::Kind.Assign, context);
+    let e = parse_expr_no_struct_lit();
+    return variant, pat_at, e;
+}
+
+// `for p in …` binding root: body starts with the declarations of the
+// pattern's binders from mark on, which are dropped.
+fn d_prepend_binders(body: i64, mark: i64, root: i64) {
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            let smark = core::Core::scratch().len;
+            d_binder_decls(mark, root, false);
+            for i in 0..core::len(b.stmts) {
+                core::Core::scratch().push(core::at(b.stmts, i));
+            }
+            let stmts = core::close(smark);
+            core::Core::nodes()[body].kind = core::NodeKind.Block { stmts: stmts, tail: b.tail, broken_at: b.broken_at };
+        },
+        _ => {},
+    }
+    p0::P::dbinders().resize(mark);
+}

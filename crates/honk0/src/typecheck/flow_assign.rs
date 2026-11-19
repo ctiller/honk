@@ -202,6 +202,21 @@ impl<'a> TypeCheck<'a> {
         } else {
             lv.ty.unwrap()
         };
+        if self.pending_locals.remove(&target) {
+            // `var x;` takes the type of the first value assigned (§4.4).
+            let checked = self.check_v(rhs, None);
+            let av = self.decay_ref(&checked);
+            let Some(nt) = self.natural_type(&av) else {
+                self.error(rhs, "cannot infer the type of this variable from this value: annotate its declaration");
+            };
+            let (line, did) = (
+                self.ast.types[target].line,
+                self.ast.types[target].detail_id,
+            );
+            self.ast.types[target] = self.ast.types[nt].clone();
+            self.ast.types[target].line = line;
+            self.ast.types[target].detail_id = did;
+        }
         let is_assigned = lv.var.is_some_and(|v| self.ast.vardefs[v].assigned);
         if lv.var.is_some() && !is_assigned {
             // First assignment of an uninitialized local constructs it.

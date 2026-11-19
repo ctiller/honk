@@ -23,8 +23,12 @@ pub(super) fn names(ast: &Ast, t: TypeId, what: &str) -> bool {
         return true;
     }
     match &te.kind {
-        TypeKind::Unresolved { name, args, .. } | TypeKind::Generic { name, args, .. } => {
-            name == what || args.iter().any(|&a| names(ast, a, what))
+        TypeKind::Unresolved { name, ns, args, .. } | TypeKind::Generic { name, ns, args, .. } => {
+            // A name written in a namespace names its qualified declaration.
+            let (leaf, scope, _) = split_name(name, ns);
+            name == what
+                || Ast::qualified_name(scope, leaf) == what
+                || args.iter().any(|&a| names(ast, a, what))
         }
         TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
             args.iter().any(|&a| names(ast, a, what))

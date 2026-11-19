@@ -48,15 +48,27 @@ impl<'a, 'b> Parser<'a, 'b> {
             let pos_before = self.lex.tok_pos;
             if self.lex.token == TType::Guard {
                 let g = self.parse_guard();
-                let rest_has_tail = if let NodeKind::IfExpr { then_b, .. } = self.ast.nodes[g].kind
-                {
+                // The rest of the block: an `if`'s then branch, or, for a
+                // `guard let`, the tail of its match arm or block.
+                let rest = match &self.ast.nodes[g].kind {
+                    NodeKind::IfExpr { then_b, .. } => Some(*then_b),
+                    NodeKind::MatchExpr { arms, .. } => {
+                        arms.first().and_then(|a| a.body).and_then(|b| {
+                            match self.ast.nodes[b].kind {
+                                NodeKind::Block { tail, .. } => tail,
+                                _ => None,
+                            }
+                        })
+                    }
+                    NodeKind::Block { tail, .. } => *tail,
+                    _ => None,
+                };
+                let rest_has_tail = rest.is_some_and(|r| {
                     matches!(
-                        self.ast.nodes[then_b].kind,
+                        self.ast.nodes[r].kind,
                         NodeKind::Block { tail: Some(_), .. }
                     )
-                } else {
-                    false
-                };
+                });
                 if rest_has_tail {
                     tail = Some(g);
                 } else {
@@ -113,6 +125,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if let Some(s) = self.parse_statement() {
                     stmts.push(s);
                 }
+                stmts.append(&mut self.extra_stmts);
                 if self.lex.tok_pos == pos_before
                     && self.lex.token != TType::RCurly
                     && self.lex.token != TType::Eof
@@ -146,6 +159,15 @@ impl<'a, 'b> Parser<'a, 'b> {
                         self.advance();
                         let rhs = self.parse_expr();
                         self.expect_context(TType::Semi, "assignment statement");
+                        // `[a, b] = …`, `Point { x, y } = …` (language §4.4).
+                        if op == TType::Assign
+                            && let Some(p) = self.expr_pattern(e)
+                        {
+                            let line = self.ast.nodes[e].line;
+                            let b = self.destructure_assign(&p, rhs, line);
+                            stmts.push(b);
+                            continue;
+                        }
                         let id = self
                             .ast
                             .new_node(NodeKind::Assign { op, lhs: e, rhs }, s_line);
@@ -570,6 +592,25 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_guard(&mut self) -> NodeId {
         let line = self.loc();
         self.advance();
+        if self.lex.token == TType::Let {
+            self.advance();
+            let p = self.parse_destructure();
+            self.expect_context(TType::Assign, "guard let");
+            let e = self.parse_expr_no_struct_lit();
+            let else_b = if self.lex.token == TType::Else {
+                self.advance();
+                let eb = self.parse_block_expr();
+                if self.lex.token == TType::Semi {
+                    self.advance();
+                }
+                Some(eb)
+            } else {
+                self.expect_context(TType::Semi, "guard");
+                None
+            };
+            let rest = self.parse_block_body(line);
+            return self.if_let(&p, e, rest, else_b, line);
+        }
         let cond = self.parse_expr_no_struct_lit();
         let else_b = if self.lex.token == TType::Else {
             self.advance();

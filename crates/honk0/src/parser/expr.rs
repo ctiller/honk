@@ -199,6 +199,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_if(&mut self) -> NodeId {
         let line = self.loc();
         self.advance();
+        if self.lex.token == TType::Let {
+            return self.parse_if_let(line);
+        }
         let cond = self.parse_expr_no_struct_lit();
         let then_b = self.parse_block_expr();
         let else_b = if self.lex.token == TType::Else {
@@ -231,7 +234,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             false
         };
-        let var = self.expect_ident_context("for binding");
+        let (var, pattern_decls) = self.parse_for_binder();
         let (mut var_type, mut idx_var, mut idx_type) = (None, String::new(), None);
         let mut idx_at = line;
         if self.lex.token == TType::Colon {
@@ -259,6 +262,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.loop_body = true;
         let body = self.parse_block_expr();
+        if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[body].kind {
+            stmts.splice(0..0, pattern_decls);
+        }
         let id = self.ast.new_node(
             NodeKind::ForLoop {
                 by_ref,
