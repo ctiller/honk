@@ -1,26 +1,27 @@
-# honki judges a field default's excl member call where the default is written
+# honki misses most excl uses a field default makes at a construction
 
 `docs/design/language/03.2-structs.md` (Defaults): "Defaults execute in
 field order at construction", so an `excl` member a default calls is an
-excl use at the construction that omits the field
-(`docs/design/03.7-capability-instances.md`), judged against what is live
-there.
+excl use there (`docs/design/03.7-capability-instances.md`). honki
+(`honki/check/literals.honk` `check_fields`) judges a default's shrinks
+at a construction only for a generic struct's first construction, where
+it checks the default. With `capability Data { fn zap() -> i64 excl; fn
+all() -> i64[>..<]&; }` (handler `Own(var data)`, `all` returning
+`data`), `let r .= Data::all()[0];` and `print(f"{r}")` after the
+construction, honki accepts each of these invalid programs:
 
-honki (`honki/check/literals.honk`) checks a generic struct's default at
-its first construction and records its shrink at the default's own
-position, where every later use of a holder counts; a non-generic
-struct's default is checked where the struct is declared and shrinks
-nothing at the construction. With `capability Data { fn zap() -> i64
-excl; fn all() -> i64[>..<]&; }` and `struct S<T> { x: i64 = Data::zap()
-}`:
+* `struct S { x: i64 = Data::zap() }`, `let s = S {};` (non-generic);
+* `struct S<T>` likewise, `S<u8> {}` built once before `r` and again
+  after it, or first in another function;
+* `struct S { x: i64 = helper() }`, `fn helper() -> i64 / { Data }
+  { return Data::zap(); }`;
+* `two(Data::all()[0], S<u8> {})` (an earlier operand, §5.1).
 
-* `let r .= Data::all()[0]; print(f"{r}"); let s = S<u8> {};`, valid
-  (`r` is dead at the construction), is rejected at the default (3:24);
-  with a non-generic `S` it is accepted.
-* `tests/errors_tc/field_default_shrink.honk` (`r` read from `fn first()
-  { data[0] }`, used after `S<u8> {}`) is accepted: `r` is not rooted in
-  `data` either. That blocks the case.
+Each needs a reject case. Candidate fix: shrink, at every construction
+taking the default, what checking the default shrank.
 
-A fix exists and was held back to land on its own: shrink at the
-construction what the default shrinks, reported at the default's call,
-and root a member's reference into part of its handler's state there.
+No case pins two verdicts honki now makes: the generic `let r .=
+Data::all()[0]; print(f"{r}"); let s = S<u8> {};` is accepted (valid:
+`r` is dead there; needs an ok case), and with `fn first() -> i64&`
+returning `data[0]`, `let r .= Data::first(); Data::zap();
+print(f"{r}")` is rejected at the zap call (§3.7; needs a reject case).
