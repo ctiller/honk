@@ -16,5 +16,11 @@ Both verdicts are right; the messages are not.
    `outer`; `bo` holds no `B&`, and `docs/design/language/09.2-roots-and-depth-check.md`
    (Store) counts only owners "capable of holding that pointee type".
 
+3. With `fn f(h: Holder&, y: i64&, x: i64&) { h.node.p .= x; h.q .= y; }`
+   (`struct Holder { node: Node&, q: i64? }`), an inner `h` whose `node`
+   is an outer `n`, and inner `y` and `x`, `f(h, y, x)` is rejected at
+   3:50 "storing a reference rooted at x, ... f is called with one rooted
+   at y": the argument for `x` is main's `x`, not `y`.
+
 Fix: name the candidate that makes the store invalid (`honki/check/`
 store diagnostics); add each message to a reject case.
