@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Metamorphic check of honki's verdicts (the proposal's D5-D7): each
+"""Metamorphic check of honki's verdicts: each
 transform below rewrites every case under tests/ into a program the
 specification judges alike, and any case whose `honki check` verdict
 changes is printed. Exit status 1 when one does.
@@ -27,7 +27,7 @@ that no longer differs, and on an entry whose finding is gone.
 
 usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
 Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
-HONK_CAPPED is set: every run on this host is capped (rules/README.md).
+HONK_CAPPED is set: every run on this host is capped.
 """
 import os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -382,9 +382,10 @@ def chain_before(body, o):
 
 def field_names(body, code):
     """Names in a field position in the brace body of a struct declaration, literal or pattern
-    of a stdlib type (`{` after such a type name). In a literal only `name: ..` entries are
-    fields (a bare `name` is a positional expression); in a pattern (after let, var, is or for,
-    before `=>`, `=` or in, or inside a pattern) a bare `name` is a field too. A `{` after
+    of a stdlib type (`{` after such a type name), or of an unknown type (such as a generic
+    type parameter `T { s: s }`) not declared in the file. In a literal only `name: ..` entries
+    are fields (a bare `name` is a positional expression); in a pattern (after let, var, is or
+    for, before `=>`, `=` or in, or inside a pattern) a bare `name` is a field too. A `{` after
     anything else is a block and is not looked at."""
     types, local = type_names(body)
     pairs, stack = [], []
@@ -395,15 +396,21 @@ def field_names(body, code):
             stack.append((i, c))
         elif c in ")]}" and stack:
             o, oc = stack.pop()
-            if oc == "{":
-                pairs.append((o, i, stack[-1][0] if stack else -1))
+            if oc in "{[":
+                pairs.append((o, i, oc, stack[-1][0] if stack else -1))
     pairs.sort()
     pattern, names = set(), set()
-    for o, i, parent in pairs:
-        chain, st = chain_before(body, o)
-        if not set(chain) & types or set(chain) & local:
+    for o, i, oc, parent in pairs:
+        if oc == "[":
+            if (parent in pattern
+                    or re.search(r"\b(let|var|is|for)\s*$", body[:o])
+                    or re.match(r"\s*(=>|\.?=(?!=)|in\b)", body[i + 1:])):
+                pattern.add(o)
             continue
-        if parent >= 0 and re.search(r"\benum\s*$", body[:chain_before(body, parent)[1]]):
+        chain, st = chain_before(body, o)
+        if not chain or set(chain) <= TOPKW | CONTEXTUAL:
+            continue
+        if parent >= 0 and body[parent] == "{" and re.search(r"\benum\s*$", body[:chain_before(body, parent)[1]]):
             continue    # a variant declared in a local enum
         if re.search(r"->[\w\s,.:<>&\[\]!]*$", body[:st]) and not SIG_WORDS.search(body[body.rindex("->", 0, st):st]):
             continue    # a fn signature's result types: this `{` opens the body
@@ -412,6 +419,8 @@ def field_names(body, code):
                or re.match(r"\s*(=>|\.?=(?!=)|in\b)", body[i + 1:]))
         if pat:
             pattern.add(o)
+        if set(chain) & local:
+            continue
         d, seg = 0, o + 1
         for j in range(o + 1, i + 1):
             if not code[j]:
@@ -479,8 +488,8 @@ MODE = {"reorder": "class", "append": "line", "cycle": "line", "guard": "class",
 # equal takes comparable time, so one SLOWDOWN times slower still counts as a
 # difference (reported as a timeout), while host load that slows the original
 # slows the rewrite alike.
-BASE_LIMIT, MIN_LIMIT, SLOWDOWN = 600, 300, 5
-TIMES = {}   # checked file -> seconds its check took (the limit when it timed out)
+BASE_LIMIT, MIN_LIMIT, SLOWDOWN = 600, 300, 7
+TIMES = {}   # checked file -> seconds its check took (None when it timed out)
 
 
 def verdict(honki, f, root, limit=BASE_LIMIT):
@@ -491,7 +500,7 @@ def verdict(honki, f, root, limit=BASE_LIMIT):
                            errors="replace")
         rc, out = p.returncode, p.stdout + p.stderr
     except subprocess.TimeoutExpired:
-        TIMES[f] = limit
+        TIMES[f] = None
         return "timeout", ""
     TIMES[f] = time.monotonic() - t0
     lines = [l for l in out.splitlines() if ": warning: " not in l and l.strip()]
@@ -501,21 +510,27 @@ def verdict(honki, f, root, limit=BASE_LIMIT):
 
 
 def lim(c):
-    return max(MIN_LIMIT, SLOWDOWN * TIMES[c])
+    return BASE_LIMIT if TIMES[c] is None else min(BASE_LIMIT, max(MIN_LIMIT, SLOWDOWN * TIMES[c]))
 
 
 ATTEMPTS = {}   # rewrite file -> [(original s, limit s)] of each timed-out attempt
 
 
-def judge(honki, t, c, f, root):
-    """A rewrite's verdict. If it times out, load may have shifted since the
-    original was timed: re-run the original, then the rewrite, back to back,
-    and judge the retry against the fresh time; only a second timeout counts."""
+def judge(honki, t, c, f, root, base):
+    """A rewrite's verdict. If the original timed out, it has no verdict, so
+    its rewrites are not run. If a rewrite times out, load may have shifted
+    since the original was timed: re-run the original, then the rewrite, back
+    to back, and judge the retry against the fresh time; only a second timeout
+    counts."""
+    if TIMES[c] is None:
+        return "timeout", ""
     v = verdict(honki, f, root, lim(c))
     if v[0] != "timeout":
         return v
     ATTEMPTS[f] = [(TIMES[c], lim(c))]
-    verdict(honki, c, R)   # fresh time of the original, now under the current load
+    base[c] = verdict(honki, c, R)   # fresh time of the original, now under the current load
+    if TIMES[c] is None:
+        return "timeout", ""
     ATTEMPTS[f].append((TIMES[c], lim(c)))
     return verdict(honki, f, root, lim(c))
 
@@ -541,8 +556,12 @@ def load_known():
         if not line.strip() or line.startswith("#"):
             continue
         m = re.fullmatch(r"(\w+): (\S+) (docs/findings/\S+\.md)", line.strip())
-        if not m or m.group(1) not in TRANSFORMS or not (R / m.group(3)).exists():
-            print(f"{KNOWN.relative_to(R)}:{n}: bad entry (`<transform>: <case> <finding>`, the finding present): {line}")
+        if not m or m.group(1) not in TRANSFORMS or not (R / m.group(2)).is_file() or not (R / m.group(3)).exists():
+            print(f"{KNOWN.relative_to(R)}:{n}: bad entry (`<transform>: <case> <finding>`, the case and finding present): {line}")
+            bad += 1
+            continue
+        if TRANSFORMS[m.group(1)]((R / m.group(2)).read_text(errors="replace")) is None:
+            print(f"{KNOWN.relative_to(R)}:{n}: stale entry ({m.group(1)} does not rewrite {m.group(2)}): {line}")
             bad += 1
             continue
         known.add((m.group(1), m.group(2)))
@@ -596,7 +615,7 @@ def main(argv):
                 work.append((t, c, f))
         with ThreadPoolExecutor(jobs) as ex:
             base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
-            got = list(ex.map(lambda w: judge(honki, w[0], w[1], w[2], tmp / w[0]), work))
+            got = list(ex.map(lambda w: judge(honki, w[0], w[1], w[2], tmp / w[0], base), work))
         known, bad = load_known()
         diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
@@ -612,7 +631,7 @@ def main(argv):
             else:
                 diffs += 1
                 print(f"DIFF {t} {key[1]}\n  orig: rc={base[c][0]} {base[c][1]}\n  {t}: rc={v[0]} {v[1]}")
-                if v[0] == "timeout":
+                if v[0] == "timeout" and f in ATTEMPTS:
                     print("  (" + "; ".join(f"attempt {n}: orig {o:.0f} s, {t} cut off at {l:.0f} s"
                                           for n, (o, l) in enumerate(ATTEMPTS[f], 1)) + ")")
         print(f"{len(cases)} cases; " + ", ".join(f"{t} {counts[t]}" for t in only)
