@@ -38,7 +38,7 @@ handlermember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettype
 
 fndecl := verifiedattr? fnqual? "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?
-  contract* (blockexpr ("by" blockexpr)? | "by" blockexpr | ("=" strlit)? ";")
+  contract* (blockexpr ("by" blockexpr ";"? )? | "by" blockexpr ";"? | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
   (an "extern" fndecl's row, if written, is "/" "{" "}", as in externmember)
 programdecl := "program" declname "(" params? ")" ("->" rettypes)?
