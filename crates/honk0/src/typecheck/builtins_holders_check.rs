@@ -505,7 +505,33 @@ impl TypeCheck<'_> {
             if !func.is_nested {
                 return None;
             }
-            let name = func.name.split("__with").next().unwrap_or(&func.name);
+            // Called from a nested function that does not own it either,
+            // the call that is the excl use is the outermost such one, made
+            // where the variable is (§5.1, §7.5).
+            let mut sf = sf;
+            for fi in (0..self.frames.len() - 1).rev() {
+                let g = &self.frames[fi + 1];
+                let outer = &self.frames[fi];
+                let (Some(osf), Some(ocall)) = (outer.sf, outer.call) else {
+                    break;
+                };
+                if g.isfunval
+                    || outer.isfunval
+                    || !self.ast.functions[osf].is_nested
+                    || self.depth(Some(v)) > outer.scopebase as i32
+                    || self.is_region_fn(Some(osf))
+                    || self.ast.functions[osf].qname.starts_with("__honk_op_")
+                {
+                    break;
+                }
+                let names = |b: NodeId| self.mentions_name(b, vname, &mut Default::default());
+                if self.ast.functions[osf].body.is_some_and(names) {
+                    break;
+                }
+                (sf, call) = (osf, ocall);
+            }
+            let fname = &self.ast.functions[sf].name;
+            let name = fname.split("__with").next().unwrap_or(fname);
             return Some((call, name.to_string()));
         }
         let NodeKind::Call { callee, .. } = &self.ast.nodes[call].kind else {
