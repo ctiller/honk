@@ -157,6 +157,42 @@ impl<'a> TypeCheck<'a> {
         }
     }
 
+    /// `__iK_m` names instance K's member `m`; one returning a resizable
+    /// array that is not grow-only is no pool (§3.9, §5.2).
+    fn instance_member_not_pool(&mut self, pool_name: &str, line: crate::diag::Line) {
+        let Some((k, m)) = pool_name
+            .strip_prefix("__i")
+            .and_then(|r| r.split_once('_'))
+            .filter(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return;
+        };
+        let suffix = format!("__i{k}");
+        let sub = self.ast.effects.iter().find_map(|e| {
+            if !e.name.ends_with(&suffix) {
+                return None;
+            }
+            let d = e.members.iter().find(|d| d.name == m && !d.is_effect)?;
+            let &rt = d.rets.first()?;
+            match self.ast.types[rt].kind {
+                TypeKind::Ref { sub, .. } => Some(sub),
+                _ => None,
+            }
+        });
+        let Some(sub) = sub else {
+            return;
+        };
+        if !matches!(self.ast.types[sub].kind, TypeKind::Array { akind, .. } if akind != ArrayKind::Grow)
+        {
+            return;
+        }
+        let ts = self.type_str(sub);
+        let msg = self.declared_generically(format!(
+            "in {pool_name}: a relative reference's pool must be a grow-only resizable pool member ({pool_name}: T[>..]), not {ts} (§3.9)"
+        ));
+        self.error_line(line, msg);
+    }
+
     pub fn resolve_pools(&mut self) {
         let n_types = self.ast.types.len();
         for tid in 0..n_types {
@@ -182,6 +218,7 @@ impl<'a> TypeCheck<'a> {
             let g_def = g.and_then(|gid| self.ast.nodes[gid].defs.first().copied());
             let Some(first_def) = g_def else {
                 self.check_pool_member_result(&pool_name, &pool_ns, line, false);
+                self.instance_member_not_pool(&pool_name, line);
                 let ts = self.type_str(sub);
                 let ls_name = len_storage.map_or("".to_string(), |s| s.name().to_string());
                 self.error_line(
