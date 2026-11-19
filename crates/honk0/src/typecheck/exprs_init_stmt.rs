@@ -392,13 +392,13 @@ impl<'a> TypeCheck<'a> {
             NodeKind::VarDecl { .. } => self.check_var_decl(n, false),
             NodeKind::Assign { .. } => {
                 self.check_assign(n);
-                if self.catch_frames > 0 {
+                if self.catch.frames > 0 {
                     self.note_assign_fail(n);
                 }
             }
             NodeKind::IncDec { .. } => {
                 self.check_inc_dec(n);
-                if self.catch_frames > 0 {
+                if self.catch.frames > 0 {
                     self.note_assign_fail(n);
                 }
             }

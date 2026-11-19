@@ -251,11 +251,11 @@ impl<'a> TypeCheck<'a> {
 
         // A store that may exceed a capacity ends a catch region before
         // the local is assigned (§9.3, effects §3.3).
-        if self.catch_frames > 0
+        if self.catch.frames > 0
             && matches!(self.ast.nodes[lhs].kind, NodeKind::Ident { .. })
             && self.store_checks(target)
         {
-            self.note_fail(super::catch_exits::FailKind::Check);
+            self.note_fail(super::calls_spec_env::FailKind::Check);
         }
         if let Some(vd) = lv.var {
             self.no_let_reassign(a, vd, "assign to", "assigned");

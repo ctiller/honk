@@ -497,8 +497,8 @@ impl<'a> TypeCheck<'a> {
 
     pub fn callees_return(&mut self, c: NodeId, specs: &[FnSpecId], argsreach: bool) {
         // A callee may end any catch region around the call (effects §3.3).
-        if argsreach && self.catch_frames > 0 && !specs.iter().all(|&sp| self.catch_machinery(sp)) {
-            self.note_fail(super::catch_exits::FailKind::Any);
+        if argsreach && self.catch.frames > 0 && !specs.iter().all(|&sp| self.catch_machinery(sp)) {
+            self.note_fail(super::calls_spec_env::FailKind::Any);
         }
         let mut mayreturn = false;
         for &sp in specs {

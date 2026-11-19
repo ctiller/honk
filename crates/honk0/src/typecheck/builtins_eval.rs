@@ -19,8 +19,8 @@ impl<'a> TypeCheck<'a> {
         args: &mut [NodeId],
         precv: Option<&mut Val>,
     ) -> Val {
-        use super::catch_exits::FailKind;
-        if self.catch_frames == 0 {
+        use super::calls_spec_env::FailKind;
+        if self.catch.frames == 0 {
             return self.check_builtin_kind(c, d, args, precv);
         }
         // `abort` performs Abort::abort and a failed contract

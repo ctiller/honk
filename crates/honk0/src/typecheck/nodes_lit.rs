@@ -7,7 +7,7 @@ use super::state::*;
 impl<'a> TypeCheck<'a> {
     pub fn check_node(&mut self, n: NodeId, expected: Option<TypeId>) -> Val {
         let v = self.check_node_kind(n, expected);
-        if self.catch_frames > 0 {
+        if self.catch.frames > 0 {
             self.note_node_fail(n, &v);
         }
         if self.reachable
