@@ -257,6 +257,7 @@ impl<'a> TypeCheck<'a> {
             false
         });
         let site_idx = if generics.is_empty()
+            && self.ast.functions[sf].handled_original.is_none()
             && let Some(prev_site) = self.declsites.last()
             && let Some(&(prev_scope, prev_sf)) = self.localfns.last()
             && prev_scope == self.scopes.len() - 1
@@ -305,6 +306,7 @@ impl<'a> TypeCheck<'a> {
             site.fns
                 .retain(|o| !generics.iter().any(|g| g.name == ast.functions[o.sf].name));
             self.shadow_site(&mut site, n_cur, &blk);
+            self.preserve_handler_captures(sf, &mut site);
             let idx = self.declsites.len();
             let sf_name = &self.ast.functions[sf].name;
             if !self.declsite_fn_names.contains(sf_name) {

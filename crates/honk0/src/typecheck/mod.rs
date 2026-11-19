@@ -58,6 +58,7 @@ pub mod flow_match;
 pub mod flow_project;
 pub mod flow_prov;
 pub mod flow_scope;
+mod handler_captures;
 pub mod inline_helpers;
 pub mod inline_roots;
 mod kill_params;
