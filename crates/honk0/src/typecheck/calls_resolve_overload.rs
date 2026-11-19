@@ -40,7 +40,7 @@ impl<'a> TypeCheck<'a> {
                 } else {
                     ""
                 };
-                return self.error(c, format!("wrong number of arguments: too few arguments: {given} given, {at_least}{required} needed"));
+                self.error(c, format!("wrong number of arguments: too few arguments: {given} given, {at_least}{required} needed"));
             }
         }
 
