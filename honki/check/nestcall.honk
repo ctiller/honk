@@ -8,6 +8,7 @@ import .roots;
 import .storesum;
 import .nested;
 import .nestsum;
+import .generic;
 
 // add_store for a nested body's store at pos, made at a call of it with
 // what the stored variable holds then: what it holds must outlive the
@@ -389,4 +390,97 @@ fn block_holds(g: Prog&, a: hast::Ast&, t: i64, k: i64, pos: i64) -> bool {
         match b.e { Block _ => { if b.pos <= n.pos && b.end >= n.end && (bl < 0 || b.pos >= a.nodes[bl].pos) { bl = g.tnodes[i]; } }, _ => {} }
     }
     return bl >= 0 && pos >= a.nodes[bl].pos && pos < a.nodes[bl].end;
+}
+
+// A callee storing through a holder it is lent may store through the
+// holder's reference fields, into the local holders those name (a store
+// into `h.node.p`, h holding a reference to n, lands in n, §3.8): when
+// every part of holder k that holds views is such a field, each of its
+// roots that is a local holder takes the store too (§5.1), when f's body
+// writes through such a field of parameter d (not rebinding the field).
+fn ref_field_targets(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, sm: u64, k: i64) {
+    if !refs_holder(g, g.scopes[k].ty, 0) || !only_ref_fields(g, g.scopes[k].ty) || !writes_through_field(g, a, src, f, d) { return; }
+    let h = g.scopes[k];
+    var rs: i64[>..] = [h.rdepth, h.rname, h.rdepth2, h.rname2];
+    var x = h.xr;
+    while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
+    var i = 0;
+    while i < rs.len {
+        let r = Root { depth: rs[i], name: rs[i + 1] };
+        i += 2;
+        if r.name < 0 { continue; }
+        for j in 0..g.scopes.len {
+            let s = g.scopes[j];
+            if j != k && s.name == r.name && s.depth == r.depth && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, f, recv, args, d, sm, j); }
+        }
+    }
+}
+
+// Whether function f's own body assigns through a reference field reached
+// from its parameter d (`h.node.p .= x`, not `h.node .= x`).
+fn writes_through_field(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, d: i64) -> bool {
+    let fi = g.fns[f];
+    if fi.decl < 0 || d >= fi.n || d >= 64 { return false; }
+    let t = top_at(g, a, a.decls[fi.decl].pos);
+    if t < 0 || t >= g.amarks.len || t + 1 >= g.toff.len { return false; }
+    let fd = fn_decl_of(a, fi.decl);
+    let pn = name_text(a, src, a.params[hast::at(a, fd.params, d)].name);
+    // (found from the body's syntax and the signature's types, as the
+    // store summaries are, whichever order the bodies are checked in)
+    for j in g.toff[t]..g.toff[t + 1] {
+        var l = -1;
+        match a.nodes[g.tnodes[j]].e { Assign s => { if s.lhs.n == 1 { l = hast::at(a, s.lhs, 0); } }, _ => {} }
+        if l < 0 { continue; }
+        var names: i64[>..] = [];
+        var q = l;
+        var going = true;
+        while going { match a.nodes[q].e { Dot x => { names.push(x.name); q = x.obj; }, _ => { going = false; } } }
+        var tok = -1;
+        match a.nodes[q].e { Ident x => { if x.name.parts == 1 && !x.name.global { tok = x.name.tok; } }, _ => {} }
+        if tok < 0 || names.len < 2 || name_text(a, src, tok) != pn || (name_mask(g, a, src, t, tok, g.amarks[t], true) >> d) & 1 == 0 { continue; }
+        // The fields named from the parameter outward: one before the
+        // last that is a reference is written through.
+        var ty = g.pinfo[fi.first + d].ty;
+        var i = names.len - 1;
+        while i >= 1 && ty >= 0 {
+            var u = g.types[settle(g, ty)];
+            if u.k == TK.Ref { ty = u.a; u = g.types[settle(g, ty)]; }
+            if u.k != TK.Struct { break; }
+            let si = g.structs[u.a];
+            var ft = -1;
+            for k in 0..si.n { if name_text(a, src, g.flds[si.first + k].name) == name_text(a, src, names[i]) { ft = g.flds[si.first + k].ty; } }
+            if ft < 0 { break; }
+            let fu = g.types[settle(g, ft)];
+            if (fu.k == TK.Ref || fu.k == TK.Opt) && fu.c == 0 { return true; }
+            ty = ft;
+            i--;
+        }
+    }
+    return false;
+}
+
+// Whether every field of struct type t that holds views is a reference
+// (or optional one) to what holds views.
+fn only_ref_fields(g: Prog&, t: i64) -> bool {
+    let u = g.types[settle(g, t)];
+    if u.k != TK.Struct { return false; }
+    let si = g.structs[u.a];
+    for i in 0..si.n {
+        let ft = g.flds[si.first + i].ty;
+        if !holds_view(g, ft) { continue; }
+        let fu = g.types[settle(g, ft)];
+        if !((fu.k == TK.Ref || fu.k == TK.Opt) && fu.c == 0 && fu.a >= 0 && holds_view(g, fu.a)) { return false; }
+    }
+    return true;
+}
+
+// Whether a value of type t has a reference field (or element) to what
+// holds views.
+fn refs_holder(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 8 { return false; }
+    let u = g.types[settle(g, t)];
+    if u.k == TK.Ref || u.k == TK.Opt { return u.c == 0 && u.a >= 0 && holds_view(g, u.a); }
+    if u.k == TK.Array || u.k == TK.Arr { return refs_holder(g, u.a, depth + 1); }
+    if u.k == TK.Struct { let si = g.structs[u.a]; for i in 0..si.n { if refs_holder(g, g.flds[si.first + i].ty, depth + 1) { return true; } } }
+    return false;
 }

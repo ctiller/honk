@@ -135,6 +135,19 @@ fn lent_from(g: Prog&, a: hast::Ast&, r: i64, from: i64, depth: i64) -> bool {
     return false;
 }
 
+// Whether node k is the sequence of a loop around shrink sh that traverses
+// a resizable array held by value, by value: not live across the body
+// (§5.1, §6.5).
+fn seq_by_value(g: Prog&, a: hast::Ast&, sh: Shrink, k: i64, nlo: i64, nhi: i64) -> bool {
+    let t = g.nty[k];
+    if g.nref[k] || t < 0 || !is_arr(g, settle(g, t)) || (g.types[settle(g, t)].b != A_GROW && g.types[settle(g, t)].b != A_GROWSHRINK) { return false; }
+    let at = a.nodes[sh.node].pos;
+    for j in nlo..nhi {
+        match a.nodes[j].e { For f => { if f.iter == k { return !f.by_ref && a.nodes[j].pos <= at && at < a.nodes[j].end; } }, _ => {} }
+    }
+    return false;
+}
+
 fn strip_excl(a: hast::Ast&, e: i64) -> i64 { match a.nodes[e].e { Excl x => { return x.expr; }, _ => {} } return e; }
 
 // A shrink at e of the storage rooted at o.
@@ -189,7 +202,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             var m: u8[>..] = [];
             let arr = shrunk_text(a, src, sh);
             let what = op_text(sh.op);
-            if sh.op == M_CALL { format(m, f"cannot call {name_text(a, src, sh.callee)}, which shrinks {arr}: "); } else { format(m, f"cannot {what} {arr}: "); }
+            if sh.op == M_CALL { format(m, f"cannot call {callee_name(g, a, src, sh)}, which shrinks {arr}: "); } else { format(m, f"cannot {what} {arr}: "); }
             let x = a.nodes[sh.early];
             if sh.ekind == 1 { format(m, f"the elements of {src[x.pos..x.end]}, which the statement reads after it, may be in {arr} (§5.1)"); }
             else if sh.ekind == 4 { format(m, f"the elements of {src[x.pos..x.end]}, which the statement reads after it, may refer into {arr} (§5.1)"); }
@@ -207,6 +220,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
                 var branch = false;
                 match x.e { If _ => { branch = true; }, Match _ => { branch = true; }, Block _ => { branch = true; }, _ => {} }
                 if branch { m.append("the value"); } else { m.append(src[x.pos..x.end]); }
+                if sh.ekind == 6 { m.append("[..]"); }   // (an array compared as a slice, §4.5)
                 format(m, f", evaluated earlier in the statement, may still refer into {arr} (§5.1)");
             }
             error(g, a.nodes[sh.node].pos, m);
@@ -221,6 +235,10 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             continue;
         }
         let at = a.nodes[sh.node].pos;
+        // (a resizable array a loop traverses by value is not live
+        // across its body, §5.1: a holder named otherwise is reported
+        // before one the loop's sequence names)
+        for pass in 0..2 {
         for c in 0..sh.n {
             let off = g.held[sh.first + 2 * c];
             let name = g.held[sh.first + 2 * c + 1];
@@ -237,7 +255,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
                 let in_rhs = sh.op == M_ASSIGN && sh.upos < 0 && n.pos >= sh.alo && n.pos < sh.ahi;
                 let later = in_call || in_rhs || effective(g, n.pos) > effective(g, a.nodes[sh.node].end) || (sh.after >= 0 && n.pos >= sh.after && n.pos < a.nodes[sh.node].pos);
                 // (unless a break follows it out of the loop, §5.1)
-                let in_loop = sh.from >= 0 && (decl < sh.from || ref_binder(a, src, name)) && n.pos >= sh.from && n.pos < sh.to && !sh.leaves;
+                let in_loop = sh.from >= 0 && (decl < sh.from || ref_binder(a, src, name)) && n.pos >= sh.from && n.pos < sh.to && !sh.leaves && !(pass == 0 && seq_by_value(g, a, sh, k, nlo, nhi));
                 if (later || in_loop) && !(name == sh.arr && view_free_field(g, a, k, nlo, nhi)) {
                     let pi = (sh.first + 2 * c) / 2;
                     still_used(g, a, src, sh, name, if pi < g.hwhy.len { g.hwhy[pi] } else { 0 });
@@ -253,6 +271,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
                 still_used(g, a, src, sh, name, if !nu { 2 } else if pi < g.hwhy.len { g.hwhy[pi] } else { 0 });
                 return;
             }
+        }
         }
         if held_field(g, a, src, sh, nlo, nhi) { return; }
         use_error(g, sh);
@@ -375,6 +394,15 @@ fn read_back(g: Prog&, a: hast::Ast&, e: i64, is_ref: bool) -> bool {
     return false;
 }
 
+// The function shrink sh calls, as named: a capability member as its call
+// writes it (`Pools::reset`).
+fn callee_name(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink) -> const u8[:] {
+    if sh.node >= 0 && g.nres[sh.node] == R_PERFORM {
+        match a.nodes[sh.node].e { Call c => { let x = a.nodes[c.callee]; match x.e { Ident _ => { return src[x.pos..x.end]; }, _ => {} } }, _ => {} }
+    }
+    return name_text(a, src, sh.callee);
+}
+
 fn op_text(op: i64) -> const u8[:] {
     return if op == M_POP { "pop" } else if op == M_CLEAR { "clear" } else if op == M_POP_N { "pop_n" } else if op == M_ASSIGN { "assign" } else { "resize" };
 }
@@ -400,7 +428,7 @@ fn still_used(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, 
         format(m, f"cannot lend {src[a.nodes[sh.recv].pos..a.nodes[sh.recv].end]} exclusively while {v} is still used (§9.6)");
     } else if sh.op == M_CALL {
         let verb: const u8[:] = if sh.inexact { "may shrink" } else { "shrinks" };
-        format(m, f"cannot call {name_text(a, src, sh.callee)}: it {verb} {arr} while {v} is still used, and {v} may refer into {arr} (§5.1)");
+        format(m, f"cannot call {callee_name(g, a, src, sh)}: it {verb} {arr} while {v} is still used, and {v} may refer into {arr} (§5.1)");
     } else if sh.gs && why != 2 && why != 7 && why != 8 && why != 9 {
         // A variable viewing a grow-shrink array's elements (§5.2), named
         // with where it was bound unless the array is a merge or an element.

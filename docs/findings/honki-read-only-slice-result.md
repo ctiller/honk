@@ -11,5 +11,9 @@ slot of type u8[:]" at 69:34: a `T[:]` result is checked as a store
 (`honki/check/stmt.honk`, `honki/check/tuples.honk`); only `T&` results
 take the returned expression's constness.
 
+`tests/errors_tc/slice_move_source_shrink.honk` returns `b[..]`, `b` a
+`let` global, from `-> i64[:]`, and honki stops there (13:53, "expected a
+value of type i64[:], got const i64[:]") before the shrink it tests.
+
 Fix: give a `T[:]` result the constness of what it returns, keeping writes
 through it rejected.
