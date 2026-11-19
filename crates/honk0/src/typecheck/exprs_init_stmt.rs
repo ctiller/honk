@@ -382,6 +382,12 @@ impl<'a> TypeCheck<'a> {
         let saved_dst = std::mem::take(&mut self.curdst);
         let saved_inreturn = std::mem::replace(&mut self.inreturn, false);
         let pushed = self.descend(n);
+        if self.reachable
+            && let Some(reads) = self.ast.surface.ghost_reads.get(&n)
+        {
+            let reads = reads.clone();
+            self.check_ghost_reads(&reads);
+        }
         match &self.ast.nodes[n].kind {
             NodeKind::VarDecl { .. } => self.check_var_decl(n, false),
             NodeKind::Assign { .. } => {

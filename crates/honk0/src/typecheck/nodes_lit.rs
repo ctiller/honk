@@ -10,6 +10,12 @@ impl<'a> TypeCheck<'a> {
         if self.catch_frames > 0 {
             self.note_node_fail(n, &v);
         }
+        if self.reachable
+            && let Some(reads) = self.ast.surface.ghost_reads.get(&n)
+        {
+            let reads = reads.clone();
+            self.check_ghost_reads(&reads);
+        }
         v
     }
 

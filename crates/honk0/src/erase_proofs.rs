@@ -365,8 +365,13 @@ pub fn erase_proofs(ast: &mut Ast) {
     for nid in 0..ast.nodes.len() {
         if matches!(ast.nodes[nid].kind, NodeKind::ProofBy { .. }) {
             let mut inner = nid;
-            while let NodeKind::ProofBy { expr, .. } = ast.nodes[inner].kind {
+            let mut reads = Vec::new();
+            while let NodeKind::ProofBy { expr, by_block } = ast.nodes[inner].kind {
+                reads.extend(ghost_reads(ast, by_block));
                 inner = expr;
+            }
+            if !reads.is_empty() {
+                ast.surface.ghost_reads.insert(nid, reads);
             }
             let inner_kind = ast.nodes[inner].kind.clone();
             let inner_end = ast.nodes[inner].end;
@@ -402,12 +407,48 @@ pub fn erase_proofs(ast: &mut Ast) {
                 _ => false,
             }
         };
-        stmts.retain(|&stmt_id| !is_ghost_stmt(ast, stmt_id));
+        // An erased statement's reads are checked where it stood.
+        let mut kept = Vec::new();
+        let mut erased: Vec<NodeId> = Vec::new();
+        for &s in &stmts {
+            if is_ghost_stmt(ast, s) {
+                erased.push(s);
+            } else {
+                kept.push(s);
+            }
+        }
         if let Some(t) = tail
             && is_ghost_stmt(ast, t)
         {
             tail = None;
+            erased.push(t);
         }
+        for s in erased {
+            let reads = ghost_reads(ast, s);
+            if reads.is_empty() {
+                continue;
+            }
+            let line = ast.nodes[s].line;
+            let ph = ast.new_node(
+                NodeKind::Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    broken_at: -1,
+                },
+                line,
+            );
+            ast.surface.ghost_reads.insert(ph, reads);
+            let at = stmts.iter().position(|&x| x == s);
+            match at {
+                // (in its place among the statements kept)
+                Some(i) => {
+                    let before = stmts[..i].iter().filter(|&&x| kept.contains(&x)).count();
+                    kept.insert(before, ph);
+                }
+                None => kept.push(ph),
+            }
+        }
+        stmts = kept;
         if let NodeKind::Block {
             stmts: ref mut b_stmts,
             tail: ref mut b_tail,
@@ -537,4 +578,33 @@ fn const_eval(ast: &Ast, ns: &str, params: &[Param], n: NodeId, depth: usize) ->
         }
         _ => None,
     }
+}
+
+/// The identifiers proof code `n` reads that it does not declare itself
+/// (a quantifier's binders, its own locals), outside nested functions.
+fn ghost_reads(ast: &Ast, n: NodeId) -> Vec<NodeId> {
+    let mut bound: HashSet<String> = HashSet::new();
+    let mut idents = Vec::new();
+    let mut stack = vec![n];
+    while let Some(c) = stack.pop() {
+        match &ast.nodes[c].kind {
+            NodeKind::Ident { ns, .. } if ns.is_empty() => idents.push(c),
+            NodeKind::VarDecl { names, .. } => bound.extend(names.iter().cloned()),
+            NodeKind::ForLoop { var, idx_var, .. } => {
+                bound.insert(var.clone());
+                bound.insert(idx_var.clone());
+            }
+            NodeKind::FunVal { params, .. } => {
+                bound.extend(params.iter().map(|p| p.name.clone()));
+            }
+            NodeKind::FnDecl(_) => continue,
+            _ => {}
+        }
+        children(ast, c, |k| stack.push(k));
+    }
+    idents.retain(
+        |&i| matches!(&ast.nodes[i].kind, NodeKind::Ident { name, .. } if !bound.contains(name)),
+    );
+    idents.sort_unstable();
+    idents
 }

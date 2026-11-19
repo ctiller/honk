@@ -615,6 +615,9 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
     if let Some(name) = ast.surface.written_callee.get(&id).cloned() {
         ast.surface.written_callee.insert(new_id, name);
     }
+    if let Some(reads) = ast.surface.ghost_reads.get(&id).cloned() {
+        ast.surface.ghost_reads.insert(new_id, reads);
+    }
     ast.nodes[new_id].end = end;
     ast.nodes[new_id].origin = Some(orig);
     ast.nodes[new_id].expansion_binding = binding;
