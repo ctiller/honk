@@ -1,34 +1,33 @@
-# honki misses a nested function storing a captured view into its parameter
+# honki misses a block storing a captured view into storage it is handed
 
-Language §7.5 (`docs/design/language/07.5-nested-functions.md`) and §9.2:
-a nested function's free variables obey root tracking, so a view of a
-captured local stored into what a reference parameter names must outlive
-what each call gives that parameter. honki accepts (`honki check` exits
-0):
+Language §7.6 (`docs/design/language/07.6-static-function-values.md`)
+and §9.2: a block's free variables obey root tracking, so a view of a
+captured local that the block stores into what it is handed must
+outlive that storage at each call. honki accepts (`honki check` exits 0,
+`honki run` prints `1`):
 
 ```honk
 struct H { s: const u8[:] }
+fn each<{F}>(h: H[>..]&) { F(h); }
+fn both<{F}>(h: H[>..]&) { var mine: H[>..] = []; each(mine, F); each(h, F); }
 program main(args: const u8[:][:]) / { Stdio, Foreign } {
     var hs: H[>..] = [];
     {
         var t: u8[>..] = "abc";
-        fn put(h: H[>..]&) { h.push(H { s: t[..] }); }
-        var mine: H[>..] = [];
-        put(mine);
-        put(hs);
+        both(hs) { h => h.push(H { s: t[..] }); };
     }
+    print(f"{hs.len}");
 }
 import os;
 ```
 
-`put(hs)` stores a view of `t` in `hs`, which outlives `t`. In a global
-initializer `honki/check/globals.honk` (`init_capture_ok`) abstains on
-exactly this shape, so `tests/errors_tc/spec_depth_init_nested_fn.honk`,
-`spec_depth_init_named_value.honk` and `spec_depth_init_block.honk` stop at
-"honki does not define this yet"; lifting that abstention makes all three
-accepted.
+`each(h, F)` stores a view of `t` in `hs`, which outlives `t`.
+`tests/errors_tc/spec_depth_init_block.honk` writes the same in a global
+initializer and expects "storing a reference rooted at t, which does
+not outlive the destination"; honki stops at 25:39 with "honki does not
+define this yet: a function written in a global initializer naming its
+local where a reference may be stored past it"
+(`honki/check/globals.honk`, `init_capture_ok`).
 
-Fix: record such a store against the parameter in the nested body, judge
-it at each call (and where the function or block is handed on, as
-`honki/check/nestcall.honk` does for a captured destination), then lift
-the abstention.
+Fix: judge such a store at each call of the block, through the
+functions it is handed to, then lift the abstention for it.
