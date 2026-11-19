@@ -2,6 +2,8 @@ pub mod c_headers;
 pub mod catch;
 pub mod catch_ext;
 pub mod coverage;
+pub mod exact;
+pub mod exact_ext;
 pub mod ext;
 pub mod header_api;
 pub mod header_defs;
@@ -28,9 +30,14 @@ pub fn runtime_file_chunks(name: &str) -> &'static [&'static str] {
             native::RUNTIME_NATIVE,
             catch::RUNTIME_CATCH,
             coverage::RUNTIME_COVERAGE,
+            exact::RUNTIME_EXACT,
         ],
         "runtime_threads.h" => &[threads::RUNTIME_THREADS],
-        "runtime_ext.h" => &[ext::RUNTIME_EXT, catch_ext::RUNTIME_CATCH_EXT],
+        "runtime_ext.h" => &[
+            ext::RUNTIME_EXT,
+            catch_ext::RUNTIME_CATCH_EXT,
+            exact_ext::RUNTIME_EXACT_EXT,
+        ],
         "runtime_os.h" => &[
             os_core::RUNTIME_OS_CORE,
             os_net::RUNTIME_OS_NET,
