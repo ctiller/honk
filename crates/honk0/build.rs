@@ -138,6 +138,7 @@ fn generate_jit_runtime(manifest_dir: &Path, tcc_build: &Path, tcc_stage: &Path)
             "catch.rs",
             "coverage.rs",
             "exact.rs",
+            "exact_real.rs",
         ],
     );
     let runtime_threads_h = join_chunks(manifest_dir, &["threads.rs"]);

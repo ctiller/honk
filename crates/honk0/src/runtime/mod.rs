@@ -4,6 +4,7 @@ pub mod catch_ext;
 pub mod coverage;
 pub mod exact;
 pub mod exact_ext;
+pub mod exact_real;
 pub mod ext;
 pub mod header_api;
 pub mod header_defs;
@@ -31,6 +32,7 @@ pub fn runtime_file_chunks(name: &str) -> &'static [&'static str] {
             catch::RUNTIME_CATCH,
             coverage::RUNTIME_COVERAGE,
             exact::RUNTIME_EXACT,
+            exact_real::RUNTIME_EXACT_REAL,
         ],
         "runtime_threads.h" => &[threads::RUNTIME_THREADS],
         "runtime_ext.h" => &[
