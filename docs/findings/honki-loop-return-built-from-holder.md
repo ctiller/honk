@@ -6,7 +6,7 @@ struct literal or call built from that variable is judged once, before
 the store later in the body. Language §9.2
 (`docs/design/language/09.2-roots-and-depth-check.md`, Rebinding and
 loops) makes `x.link` rooted at `b` at the return on the third pass;
-honk0 and honkc reject at 8:21 ("returning a reference rooted in b, which
+honk0 and honkc reject at 7:21 ("returning a reference rooted in b, which
 dies with this function"); honki accepts and prints `4.0`:
 
 ```honk
