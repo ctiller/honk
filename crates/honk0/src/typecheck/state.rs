@@ -689,6 +689,9 @@ pub struct TypeCheck<'a> {
     /// the bodies when they found no error, so that `self` of such a type
     /// is reported where it is written.
     pub pointee_errors: Vec<(Line, String)>,
+    /// The types of `var x;` declarations with neither a type nor a value,
+    /// each made the type of the first value assigned (language §4.4).
+    pub pending_locals: HashSet<TypeId>,
     /// The name each of a block's type declarations declares, kept once
     /// the check erases the declaration (§11.1).
     pub local_type_names: HashMap<NodeId, String>,

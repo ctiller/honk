@@ -526,6 +526,57 @@ impl<'a, 'b> Parser<'a, 'b> {
         contracts
     }
 
+    /// `<T>`, `<'a>`, `<T, 'a>` or `<'a, T>` before a declared name
+    /// (language §4.4): the type name it binds, if any. A lifetime label
+    /// binds nothing a type can name here.
+    fn parse_declcap(&mut self) -> Option<String> {
+        self.advance();
+        let mut ty = None;
+        for _ in 0..2 {
+            if self.lex.token == TType::Lifetime {
+                self.advance();
+            } else if self.lex.token == TType::Ident && ty.is_none() {
+                ty = Some(self.expect_ident_context("declaration capture"));
+            } else {
+                self.fail(format!(
+                    "a type or lifetime name expected in a declaration capture, found '{}'",
+                    self.tok_str()
+                ));
+                break;
+            }
+            if self.lex.token == TType::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect_context(TType::Gt, "declaration capture");
+        ty
+    }
+
+    /// `let p = e;` with `p` a destructuring pattern (language §4.4): the
+    /// first declaration, the rest left for the block.
+    fn parse_destructure_decl(&mut self, is_var: bool, line: Line) -> NodeId {
+        let p = self.parse_destructure();
+        self.expect_context(TType::Assign, "destructuring declaration");
+        let init = self.parse_expr();
+        let mut stmts = self.destructure_decl(&p, init, is_var, line);
+        if stmts.is_empty() {
+            let b = self.ast.new_node(
+                NodeKind::Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    broken_at: -1,
+                },
+                line,
+            );
+            return self.ast.finish(b, self.prev_loc());
+        }
+        let first = stmts.remove(0);
+        self.extra_stmts.extend(stmts);
+        first
+    }
+
     pub fn parse_var_decl(&mut self, is_global: bool, is_pub: bool) -> NodeId {
         let line = self.loc();
         let doc = self.lex.leading_doc.clone();
@@ -547,10 +598,19 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.fail("let or var expected");
         }
 
+        if !is_global && self.starts_destructure() {
+            return self.parse_destructure_decl(is_var, line);
+        }
         let mut names = Vec::new();
         let mut names_at = Vec::new();
+        let mut caps: Vec<(usize, String)> = Vec::new();
         let mut ns = self.current_ns.clone();
         loop {
+            if !is_global && self.lex.token == TType::Lt {
+                if let Some(t) = self.parse_declcap() {
+                    caps.push((names.len(), t));
+                }
+            }
             names_at.push(self.loc());
             if is_global {
                 let (decl_ns, name) = self.parse_decl_name("global declaration");
@@ -637,6 +697,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let end = self.prev_loc();
         self.ast.finish(node_id, end);
         self.ast.surface.decl_names_at.insert(node_id, names_at);
+        if !caps.is_empty() {
+            self.ast.surface.decl_type_caps.insert(line, caps);
+        }
         if let Some(l) = type_at {
             self.ast.surface.decl_type_at.insert(line, l);
         }

@@ -471,6 +471,7 @@ impl<'a> TypeCheck<'a> {
             itemerrors: HashSet::new(),
             failedglobals: HashSet::new(),
             pointee_errors: Vec::new(),
+            pending_locals: HashSet::new(),
             local_type_names: HashMap::new(),
             dump_written: false,
         };

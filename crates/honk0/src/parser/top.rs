@@ -434,6 +434,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        let outer = if is_local {
+            self.current_generics.clone()
+        } else {
+            Vec::new()
+        };
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
         self.bind_generic_names(first_type, &generics);
 
         let qname = Ast::qualified_name(&ns, &name);
@@ -540,6 +546,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::RCurly);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        let outer = if is_local {
+            self.current_generics.clone()
+        } else {
+            Vec::new()
+        };
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
         self.bind_generic_names(first_type, &generics);
 
         let enum_id = self.ast.enums.len();
@@ -591,6 +603,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect(TType::Semi);
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
+        let outer = if is_local {
+            self.current_generics.clone()
+        } else {
+            Vec::new()
+        };
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
         self.bind_generic_names(first_type, &generics);
 
         let alias_id = self.ast.aliases.len();

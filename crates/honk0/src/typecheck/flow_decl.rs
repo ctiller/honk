@@ -143,7 +143,7 @@ impl<'a> TypeCheck<'a> {
             {
                 t = tc.ast.const_of(t);
             }
-            if matches!(tc.ast.types[t].kind, TypeKind::Void) {
+            if matches!(tc.ast.types[t].kind, TypeKind::Void) && !tc.pending_locals.contains(&t) {
                 tc.error(vd, "initializer has no value");
             }
             if matches!(tc.ast.types[t].kind, TypeKind::Fn { .. }) {
@@ -187,6 +187,18 @@ impl<'a> TypeCheck<'a> {
             }
         };
 
+        if inits.is_empty() && ann.is_none() && !global {
+            // `var x;`: the first value assigned gives its type (§4.4).
+            for i in 0..names.len() {
+                let d = make_def(self, i);
+                let t = self.ast.new_type(TypeKind::Void, line);
+                self.pending_locals.insert(t);
+                self.ast.vardefs[d].assigned = false;
+                self.ast.vardefs[d].maybe_assigned = false;
+                finish(self, d, t, None, None, calls);
+            }
+            return;
+        }
         if inits.is_empty() {
             if ann.is_none() {
                 self.error(vd, "a declaration without an initializer needs a type");
