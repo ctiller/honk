@@ -305,6 +305,12 @@ impl<'a> TypeCheck<'a> {
             {
                 self.error(c, format!("{name} is a variable, not a function"));
             }
+            // The built-in evidence calls survive only outside a `by` block,
+            // where they are an error (proofs §4.1).
+            let leaf = global_leaf(&name);
+            if ["runtime_check", "fuzz", "sorry"].contains(&leaf) {
+                self.error(c, format!("{leaf} is only valid inside a by block"));
+            }
             self.error(c, format!("unknown function: {name}"));
         };
         if (bd.flags & BF_PROPERTY) != 0 {

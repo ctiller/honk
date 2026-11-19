@@ -4,6 +4,8 @@ use crate::ast::*;
 use crate::clone::children;
 use crate::diag::Diagnostic;
 
+mod demand_sigs;
+
 fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
     let mut cur = nid;
     loop {
@@ -140,6 +142,27 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
         }
     }
 
+    // A `spec fn` demand's implementation (proofs §4.4).
+    for d in 0..fn_len {
+        if !ast.functions[d].is_demand || !ast.functions[d].is_spec || ast.functions[d].is_proof {
+            continue;
+        }
+        for t in 0..fn_len {
+            if t != d
+                && !ast.functions[t].is_demand
+                && !ast.functions[t].is_by_only
+                && ast.functions[t].is_spec
+                && !ast.functions[t].is_proof
+                && !ast.functions[t].is_nested
+                && ast.functions[t].ns == ast.functions[d].ns
+                && ast.functions[t].name == ast.functions[d].name
+                && demand_sigs::same_params(ast, d, t)
+            {
+                demand_sigs::check_impl(ast, d, t);
+            }
+        }
+    }
+
     let mut unimplemented_fn_demands: Vec<usize> = Vec::new();
     for d in 0..fn_len {
         if !ast.functions[d].is_demand
@@ -156,14 +179,19 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
         let bb = ast.functions[d].by_block;
         let mut implemented = false;
         for t in 0..fn_len {
+            // (a block's function is the block's, not the namespace's,
+            // language §11.1; other parameter types declare an overload)
             if t != d
                 && !ast.functions[t].is_demand
                 && !ast.functions[t].is_by_only
                 && !ast.functions[t].is_spec
                 && !ast.functions[t].is_proof
+                && !ast.functions[t].is_nested
                 && ast.functions[t].ns == ns
                 && ast.functions[t].name == name
+                && demand_sigs::same_params(ast, d, t)
             {
+                demand_sigs::check_impl(ast, d, t);
                 implemented = true;
                 ast.functions[t].checkfree |= cf;
                 for p in &props {
@@ -194,12 +222,25 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
             continue;
         };
         let fn_ns = ast.functions[f].ns.clone();
-        let mut to_visit = vec![body];
+        // A block's functions, which an unqualified call names before the
+        // namespace's (language §11.1), with the stack length they hold at.
+        let mut locals = demand_sigs::outer_locals(ast, f);
+        let mut to_visit = vec![(body, locals.len())];
         let mut errs = Vec::new();
-        while let Some(curr) = to_visit.pop() {
+        while let Some((curr, depth)) = to_visit.pop() {
+            locals.truncate(depth);
+            if let NodeKind::Block { stmts, .. } = &ast.nodes[curr].kind {
+                for &st in stmts {
+                    if let NodeKind::FnDecl(g) = ast.nodes[st].kind {
+                        locals.push(ast.functions[g].name.clone());
+                    }
+                }
+            }
             match &ast.nodes[curr].kind {
                 NodeKind::Call { callee, .. } => {
-                    if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind {
+                    if let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind
+                        && !(ns.is_empty() && locals.contains(name))
+                    {
                         let (leaf, qns, _) =
                             split_name(name, if ns.is_empty() { &fn_ns } else { ns });
                         for &d in &unimplemented_fn_demands {
@@ -233,7 +274,8 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
                 }
                 _ => {}
             }
-            children(ast, curr, |c| to_visit.push(c));
+            let n = locals.len();
+            children(ast, curr, |c| to_visit.push((c, n)));
         }
         for (nid, msg) in errs {
             let line = ast.nodes[nid].line;
