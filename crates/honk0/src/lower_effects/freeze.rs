@@ -136,7 +136,15 @@ fn held(ast: &Ast, init: NodeId, out: &mut Vec<Vec<String>>) {
         }
         NodeKind::Block { tail: Some(t), .. } => held(ast, *t, out),
         NodeKind::StructLit { .. } => lends(ast, init, out),
-        NodeKind::Call { .. } if excl_result(ast, init) => lends(ast, init, out),
+        NodeKind::Call { args, .. } if excl_result(ast, init) => {
+            // Only the arguments the result may be rooted in (§9.7
+            // Returns): those whose pointee may be or reach the result's.
+            for (i, &a) in args.iter().enumerate() {
+                if result_may_root_in(ast, init, i) {
+                    lends(ast, a, out);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -239,6 +247,115 @@ fn excl_result(ast: &Ast, c: NodeId) -> bool {
                     .is_some_and(|&t| ast.types[t].excl)
             })
         })
+}
+
+/// Whether the `excl` result of call `c` may be rooted in its argument `i`
+/// (§9.2): the argument's pointee may be the result's pointee, or hold or
+/// reach one, under some overload with an `excl` result.
+fn result_may_root_in(ast: &Ast, c: NodeId, i: usize) -> bool {
+    let NodeKind::Call { callee, .. } = &ast.nodes[c].kind else {
+        return true;
+    };
+    let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind else {
+        return true;
+    };
+    let (leaf, q_ns, _) = split_name(name, ns);
+    let Some(fs) = ast.find_ns(q_ns).and_then(|t| t.function_map.get(leaf)) else {
+        return true;
+    };
+    fs.iter().any(|&f| {
+        let func = &ast.functions[f];
+        let Some(&rt) = func.rets.first() else {
+            return false;
+        };
+        if !ast.types[rt].excl {
+            return false;
+        }
+        let pointee = |t: TypeId| match ast.types[t].kind {
+            TypeKind::Ref { sub, .. } | TypeKind::Slice { sub } => Some(sub),
+            _ => None,
+        };
+        let Some(pt) = func.params.get(i).and_then(|p| p.ty) else {
+            return true;
+        };
+        match (pointee(rt), pointee(pt)) {
+            (Some(r), Some(p)) => may_reach(ast, p, r, &mut Vec::new()),
+            (_, None) => false,
+            _ => true,
+        }
+    })
+}
+
+/// Whether storage of type `from` may be, hold, or reach (through
+/// references, slices and elements) storage of type `to`; true where a
+/// type is not known yet.
+fn may_reach(ast: &Ast, from: TypeId, to: TypeId, seen: &mut Vec<String>) -> bool {
+    if may_be(ast, from, to) {
+        return true;
+    }
+    match &ast.types[from].kind {
+        TypeKind::PrimInt(_) | TypeKind::PrimFloat { .. } | TypeKind::PrimBool | TypeKind::Void => {
+            false
+        }
+        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
+            may_reach(ast, *sub, to, seen)
+        }
+        TypeKind::Struct { st, args, .. } if args.is_empty() => {
+            let sd = &ast.structs[*st];
+            if seen.contains(&sd.qname) {
+                return false;
+            }
+            seen.push(sd.qname.clone());
+            sd.fields
+                .iter()
+                .any(|f| f.ty.is_none_or(|ft| may_reach(ast, ft, to, seen)))
+        }
+        TypeKind::Unresolved { name, ns, args, .. } if args.is_empty() => {
+            let Some(&st) = ast.find_ns(ns).and_then(|t| t.struct_map.get(name)) else {
+                return true;
+            };
+            let sd = &ast.structs[st];
+            if !sd.generics.is_empty() {
+                return true;
+            }
+            if seen.contains(&sd.qname) {
+                return false;
+            }
+            seen.push(sd.qname.clone());
+            sd.fields
+                .iter()
+                .any(|f| f.ty.is_none_or(|ft| may_reach(ast, ft, to, seen)))
+        }
+        _ => true,
+    }
+}
+
+/// Whether types `a` and `b` may be the same type; true where either is not
+/// known yet.
+fn may_be(ast: &Ast, a: TypeId, b: TypeId) -> bool {
+    use TypeKind::*;
+    match (&ast.types[a].kind, &ast.types[b].kind) {
+        (PrimInt(x), PrimInt(y)) => x == y,
+        (PrimFloat { is_f32: x }, PrimFloat { is_f32: y }) => x == y,
+        (PrimBool, PrimBool) | (Void, Void) => true,
+        (
+            Array {
+                akind: ka, sub: sa, ..
+            },
+            Array {
+                akind: kb, sub: sb, ..
+            },
+        ) => ka == kb && may_be(ast, *sa, *sb),
+        (Slice { sub: sa }, Slice { sub: sb }) | (Ref { sub: sa, .. }, Ref { sub: sb, .. }) => {
+            may_be(ast, *sa, *sb)
+        }
+        (Struct { st: x, .. }, Struct { st: y, .. }) => x == y,
+        (Enum { en: x, .. }, Enum { en: y, .. }) => x == y,
+        (Unresolved { name: x, .. }, Unresolved { name: y, .. }) => x == y,
+        (Unresolved { .. } | Generic { .. } | Variant { .. }, _)
+        | (_, Unresolved { .. } | Generic { .. } | Variant { .. }) => true,
+        _ => false,
+    }
 }
 
 /// A statement binding a holder to `excl` lends: the holder and the lends.

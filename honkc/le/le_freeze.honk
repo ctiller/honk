@@ -172,6 +172,167 @@ fn excl_result(c: i64) -> bool {
     }
 }
 
+// Whether the `excl` result of call `c` may be rooted in its argument `i`
+// (§9.2): the argument's pointee may be the result's pointee, or hold or
+// reach one, under some overload with an `excl` result.
+fn result_may_root_in(c: i64, i: i64) -> bool {
+    var callee = -1;
+    match core::Core::nodes()[c].kind {
+        Call call => { callee = call.callee; },
+        _ => { return true; },
+    }
+    var fs = core::empty();
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+            fs = ns_functions(q_ns, leaf);
+        },
+        _ => { return true; },
+    }
+    for k in 0..core::len(fs) {
+        let func = core::Core::functions()[core::at(fs, k)];
+        if core::len(func.rets) == 0 { continue; }
+        let rt = core::at(func.rets, 0);
+        if !core::Core::types()[rt].excl_ { continue; }
+        if i >= core::len(func.params) { return true; }
+        let pt = core::Core::params()[core::at(func.params, i)].ty;
+        if pt < 0 { return true; }
+        let r = fr_pointee(rt);
+        let p = fr_pointee(pt);
+        if p < 0 { continue; }
+        if r < 0 { return true; }
+        var seen: i64[>..] = [];
+        if fr_may_reach(p, r, seen) { return true; }
+    }
+    return false;
+}
+
+fn fr_pointee(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Ref x => { return x.sub; },
+        Slice x => { return x.sub; },
+        _ => { return -1; },
+    }
+    return -1;
+}
+
+// Whether storage of type `from` may be, hold, or reach (through
+// references, slices and elements) storage of type `to`; true where a type
+// is not known yet.
+fn fr_may_reach(from: i64, to: i64, seen: i64[>..]&) -> bool {
+    if fr_may_be(from, to) { return true; }
+    var st = -1;
+    match core::Core::types()[from].kind {
+        PrimInt x => { return false; },
+        PrimFloat x => { return false; },
+        PrimBool => { return false; },
+        Void => { return false; },
+        Array x => { return fr_may_reach(x.sub, to, seen); },
+        Slice x => { return fr_may_reach(x.sub, to, seen); },
+        Ref x => { return fr_may_reach(x.sub, to, seen); },
+        Struct x => {
+            if core::len(x.args) > 0 { return true; }
+            st = x.st;
+        },
+        Unresolved x => {
+            if core::len(x.args) > 0 { return true; }
+            st = core::ns_struct(x.ns, x.name);
+            if st < 0 { return true; }
+            if core::len(core::Core::structs()[st].generics) > 0 { return true; }
+        },
+        _ => { return true; },
+    }
+    for j in 0..seen.len {
+        if seen[j] == st { return false; }
+    }
+    seen.push(st);
+    let fields = core::Core::structs()[st].fields;
+    for j in 0..core::len(fields) {
+        let ft = core::Core::fields()[core::at(fields, j)].ty;
+        if ft < 0 || fr_may_reach(ft, to, seen) { return true; }
+    }
+    return false;
+}
+
+// Whether types `a` and `b` may be the same type; true where either is not
+// known yet.
+fn fr_may_be(a: i64, b: i64) -> bool {
+    let ka = core::Core::types()[a].kind;
+    let kb = core::Core::types()[b].kind;
+    match kb {
+        Unresolved y => {
+            match ka {
+                Unresolved x => { return x.name == y.name; },
+                _ => { return true; },
+            }
+        },
+        Generic y => { return true; },
+        Variant y => { return true; },
+        _ => {},
+    }
+    match ka {
+        Unresolved x => { return true; },
+        Generic x => { return true; },
+        Variant x => { return true; },
+        PrimInt x => {
+            match kb {
+                PrimInt y => { return x.v == y.v; },
+                _ => { return false; },
+            }
+        },
+        PrimFloat x => {
+            match kb {
+                PrimFloat y => { return x.is_f32 == y.is_f32; },
+                _ => { return false; },
+            }
+        },
+        PrimBool => {
+            match kb {
+                PrimBool => { return true; },
+                _ => { return false; },
+            }
+        },
+        Void => {
+            match kb {
+                Void => { return true; },
+                _ => { return false; },
+            }
+        },
+        Array x => {
+            match kb {
+                Array y => { return x.akind == y.akind && fr_may_be(x.sub, y.sub); },
+                _ => { return false; },
+            }
+        },
+        Slice x => {
+            match kb {
+                Slice y => { return fr_may_be(x.sub, y.sub); },
+                _ => { return false; },
+            }
+        },
+        Ref x => {
+            match kb {
+                Ref y => { return fr_may_be(x.sub, y.sub); },
+                _ => { return false; },
+            }
+        },
+        Struct x => {
+            match kb {
+                Struct y => { return x.st == y.st; },
+                _ => { return false; },
+            }
+        },
+        Enum x => {
+            match kb {
+                Enum y => { return x.en == y.en; },
+                _ => { return false; },
+            }
+        },
+        _ => { return false; },
+    }
+    return false;
+}
+
 // Pushes on scratch the lends a holder bound to `init` keeps: an `excl`
 // lend itself, those of a branch's result, a literal's fields, or a call
 // whose result is declared `excl`.
@@ -188,7 +349,15 @@ fn held(init: i64) {
         },
         Block b => { if b.tail >= 0 { held(b.tail); } },
         StructLit s => { lends(init); },
-        Call c => { if excl_result(init) { lends(init); } },
+        Call c => {
+            // Only the arguments the result may be rooted in (§9.7 Returns):
+            // those whose pointee may be or reach the result's.
+            if excl_result(init) {
+                for i in 0..core::len(c.args) {
+                    if result_may_root_in(init, i) { lends(core::at(c.args, i)); }
+                }
+            }
+        },
         _ => {},
     }
 }
