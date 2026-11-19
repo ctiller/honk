@@ -392,6 +392,24 @@ impl<'a> CodeGen<'a> {
             let (cstr, sz) = (Self::c_str(val), val.len());
             return format!("gs_checkfail_msg({check}, (const uint8_t *){cstr}, {sz}, {largs})");
         }
+        // An interpolated message is built only on the failing path.
+        if let Some(m) = msg
+            && self.ast.surface.fliterals.contains(&m)
+        {
+            let mark = self.body.len();
+            let ind = std::mem::replace(&mut self.ind, 1);
+            // Its storage is never released: the failing path does not return.
+            let saves: Vec<usize> = self.cscopes.iter().map(|s| s.saves.len()).collect();
+            let text = self.gen_x(m);
+            for (s, &n) in self.cscopes.iter_mut().zip(&saves) {
+                s.saves.truncate(n);
+            }
+            self.ind = ind;
+            let built = self.body.split_off(mark);
+            return format!(
+                "{{\n{built}    gs_checkfail_msg({check}, (const uint8_t *)({text}).data, (int64_t)({text}).len, {largs});\n}}"
+            );
+        }
         format!("gs_checkfail({check}, {error}, {largs})")
     }
 

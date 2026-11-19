@@ -313,8 +313,11 @@ impl<'a> TypeCheck<'a> {
                     .pool_check = !self.rooted_at_receiver(&rv, &sv, elem);
             }
             if args.len() == 3 {
+                // A plain, raw or interpolated string literal (§3.3, §3.7).
+                let literal = matches!(self.ast.nodes[args[2]].kind, NodeKind::StrLit { .. })
+                    || self.ast.surface.fliterals.contains(&args[2]);
                 self.check_arg(&mut args[2], Some(self.u8slice));
-                if !matches!(self.ast.nodes[args[2]].kind, NodeKind::StrLit { .. }) {
+                if !literal {
                     self.error(
                         args[2],
                         format!(".{} takes its abort message as a string literal", d.name),
