@@ -1,0 +1,430 @@
+// Instruction selection (demand/be_x64_isel.honk): each IR opcode as VCode
+// instructions with their operand constraints. Which machine instructions
+// each becomes is emit's (emit_ops, emit_float); here are the operands
+// and what they must share: x86's two-address forms reuse their first
+// operand's register, division and the wide multiplies fix rax and rdx,
+// variable shifts fix rcx.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .x64_regs;
+import .isel;
+import be.ra.ra;
+
+// A pool entry of the two words (an existing equal one is reused).
+fn pool_entry(vc: VCode&, lo: u64, hi: u64) -> i64 {
+    for k in 0..vc.pool.len / 2 {
+        if vc.pool[2 * k] == lo && vc.pool[2 * k + 1] == hi {
+            return k;
+        }
+    }
+    vc.pool.push(lo);
+    vc.pool.push(hi);
+    return vc.pool.len / 2 - 1;
+}
+
+fn sign_mask(t: be::Ty) -> u64 {
+    return if t == be::Ty.F32 {
+        0x80000000
+    } else {
+        0x8000000000000000
+    };
+}
+
+// The integer type of a memory access of `size` bytes.
+fn size_ty(size: i64) -> be::Ty {
+    return match size {
+        1 => be::Ty.I8,
+        2 => be::Ty.I16,
+        4 => be::Ty.I32,
+        _ => be::Ty.I64,
+    };
+}
+
+fn bits_of(t: be::Ty) -> i64 {
+    return 8 * be::ty_size(t);
+}
+
+fn vr(vc: VCode&, rf: ra::Func&, v: i64) -> i64 / { ir::Ir } {
+    return vreg_of(vc, rf, v);
+}
+
+fn a0(vc: VCode&, rf: ra::Func&, i: i64) -> i64 / { ir::Ir } {
+    return vreg_of(vc, rf, ir::arg(i, 0));
+}
+
+fn a1(vc: VCode&, rf: ra::Func&, i: i64) -> i64 / { ir::Ir } {
+    return vreg_of(vc, rf, ir::arg(i, 1));
+}
+
+fn r0(vc: VCode&, rf: ra::Func&, i: i64) -> i64 / { ir::Ir } {
+    return vreg_of(vc, rf, ir::res(i, 0));
+}
+
+// A vreg no instruction reads: a def the machine writes anyway.
+fn dead(rf: ra::Func&, c: ra::Class) -> i64 {
+    return ra::new_vreg(rf, c);
+}
+
+// The common two-address form: use a, use b, def in a's register.
+fn binary(vc: VCode&, rf: ra::Func&, i: i64, m: MInst) / { ir::Ir } {
+    normal(vc, rf, m);
+    ra::use_reg(rf, a0(vc, rf, i));
+    ra::use_reg(rf, a1(vc, rf, i));
+    ra::def_reuse(rf, r0(vc, rf, i), 0);
+}
+
+// use a, def anywhere.
+fn unary_def(vc: VCode&, rf: ra::Func&, i: i64, m: MInst) / { ir::Ir } {
+    normal(vc, rf, m);
+    ra::use_reg(rf, a0(vc, rf, i));
+    ra::def_reg(rf, r0(vc, rf, i));
+}
+
+// use a, def in its register.
+fn unary_reuse(vc: VCode&, rf: ra::Func&, i: i64, m: MInst) / { ir::Ir } {
+    normal(vc, rf, m);
+    ra::use_reg(rf, a0(vc, rf, i));
+    ra::def_reuse(rf, r0(vc, rf, i), 0);
+}
+
+fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = if n.args.n > 0 {
+        ir::ty_of(ir::arg(i, 0))
+    } else {
+        n.ty
+    };
+    let rt = if n.results.n > 0 {
+        ir::ty_of(ir::res(i, 0))
+    } else {
+        t
+    };
+    match n.op {
+        Iconst => {
+            normal(vc, rf, MInst { op: MOp.Iconst, ty: n.ty, imm: n.imm });
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        F32const,
+        F64const => {
+            let bits = n.imm as! u64;
+            let k = if bits == 0 {
+                -1
+            } else {
+                pool_entry(vc, bits, 0)
+            };
+            normal(vc, rf, MInst { op: MOp.Fconst, ty: rt, aux: k });
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor,
+        Imul => {
+            if folded(i, 1) {
+                normal(vc, rf, MInst { op: MOp.AluImm, iop: n.op, ty: t, imm: const_of(ir::arg(i, 1)) });
+                ra::use_reg(rf, a0(vc, rf, i));
+                if n.op == ir::Op.Imul {
+                    ra::def_reg(rf, r0(vc, rf, i));
+                } else {
+                    ra::def_reuse(rf, r0(vc, rf, i), 0);
+                }
+            } else {
+                binary(vc, rf, i, MInst { op: MOp.Alu, iop: n.op, ty: t });
+            }
+        },
+        Umulhi,
+        Smulhi => {
+            if t == be::Ty.I64 {
+                normal(vc, rf, MInst { op: MOp.MulHi, iop: n.op, ty: t });
+                ra::use_fixed(rf, a0(vc, rf, i), rg(RAX));
+                ra::use_reg(rf, a1(vc, rf, i));
+                ra::def_fixed(rf, dead(rf, ra::Class.Int), rg(RAX));
+                ra::def_fixed(rf, r0(vc, rf, i), rg(RDX));
+            } else {
+                normal(vc, rf, MInst { op: MOp.MulHiNarrow, iop: n.op, ty: t });
+                ra::use_reg(rf, a0(vc, rf, i));
+                ra::use_reg(rf, a1(vc, rf, i));
+                ra::def_reg(rf, r0(vc, rf, i));
+            }
+        },
+        Sdiv,
+        Udiv,
+        Srem,
+        Urem => {
+            let hi = ra::new_vreg(rf, ra::Class.Int);
+            normal(vc, rf, MInst { op: MOp.DivHi });
+            ra::def_fixed(rf, hi, rg(RDX));
+            normal(vc, rf, MInst { op: MOp.Div, iop: n.op, ty: t });
+            ra::use_fixed(rf, a0(vc, rf, i), rg(RAX));
+            ra::use_fixed(rf, hi, rg(RDX));
+            ra::use_reg(rf, a1(vc, rf, i));
+            let quot = n.op == ir::Op.Sdiv || n.op == ir::Op.Udiv;
+            let q = if quot {
+                r0(vc, rf, i)
+            } else {
+                dead(rf, ra::Class.Int)
+            };
+            let r = if quot {
+                dead(rf, ra::Class.Int)
+            } else {
+                r0(vc, rf, i)
+            };
+            ra::def_fixed(rf, q, rg(RAX));
+            ra::def_fixed(rf, r, rg(RDX));
+        },
+        Smin,
+        Smax,
+        Umin,
+        Umax => binary(vc, rf, i, MInst { op: MOp.MinMax, iop: n.op, ty: t }),
+        Ineg,
+        Bnot => unary_reuse(vc, rf, i, MInst { op: MOp.Unary, iop: n.op, ty: t }),
+        Iabs => {
+            normal(vc, rf, MInst { op: MOp.Iabs, ty: t });
+            ra::use_reg(rf, a0(vc, rf, i));
+            ra::early_def_reg(rf, r0(vc, rf, i));
+        },
+        SaddOverflow,
+        UaddOverflow,
+        SsubOverflow,
+        UsubOverflow,
+        SmulOverflow,
+        UmulOverflow => lower_overflow(vc, rf, i),
+        Ishl,
+        Ushr,
+        Sshr,
+        Rotl,
+        Rotr => lower_shift(vc, rf, i),
+        Clz,
+        Ctz,
+        Popcnt => unary_def(vc, rf, i, MInst { op: MOp.Bits, iop: n.op, ty: t }),
+        Icmp => {
+            if folded(i, 1) {
+                normal(vc, rf, MInst { op: MOp.IcmpImm, from: t, cc: n.cc, imm: const_of(ir::arg(i, 1)) });
+                ra::use_reg(rf, a0(vc, rf, i));
+            } else {
+                normal(vc, rf, MInst { op: MOp.Icmp, from: t, cc: n.cc });
+                ra::use_reg(rf, a0(vc, rf, i));
+                ra::use_reg(rf, a1(vc, rf, i));
+            }
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        Fcmp => {
+            normal(vc, rf, MInst { op: MOp.Fcmp, from: t, cc: n.cc });
+            ra::use_reg(rf, a0(vc, rf, i));
+            ra::use_reg(rf, a1(vc, rf, i));
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        Select => lower_select(vc, rf, i),
+        Uextend,
+        Sextend => unary_def(vc, rf, i, MInst { op: MOp.Ext, ty: n.ty, from: t, signed: n.op == ir::Op.Sextend }),
+        Ireduce => {
+            ins(vc, rf, ra::InsnKind.Move, MInst { op: MOp.Move });
+            ra::use_reg(rf, a0(vc, rf, i));
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        Bitcast => {
+            if be::ty_is_float(t) == be::ty_is_float(n.ty) {
+                ins(vc, rf, ra::InsnKind.Move, MInst { op: MOp.Move });
+                ra::use_reg(rf, a0(vc, rf, i));
+                ra::def_reg(rf, r0(vc, rf, i));
+            } else {
+                unary_def(vc, rf, i, MInst { op: MOp.Bitcast, ty: n.ty, from: t });
+            }
+        },
+        Fpromote,
+        Fdemote => unary_def(vc, rf, i, MInst { op: MOp.CvtFF, ty: n.ty, from: t }),
+        FcvtToSint,
+        FcvtToUint,
+        FcvtToSintSat,
+        FcvtToUintSat => {
+            let signed = n.op == ir::Op.FcvtToSint || n.op == ir::Op.FcvtToSintSat;
+            let sat = n.op == ir::Op.FcvtToSintSat || n.op == ir::Op.FcvtToUintSat;
+            unary_def(vc, rf, i, MInst { op: MOp.CvtFI, ty: n.ty, from: t, signed: signed, sat: sat });
+        },
+        FcvtFromSint,
+        FcvtFromUint => {
+            let signed = n.op == ir::Op.FcvtFromSint;
+            unary_def(vc, rf, i, MInst { op: MOp.CvtIF, ty: n.ty, from: t, signed: signed });
+            if !signed && t == be::Ty.I64 {
+                ra::early_def_reg(rf, ra::new_vreg(rf, ra::Class.Int));
+            }
+        },
+        Fadd,
+        Fsub,
+        Fmul,
+        Fdiv => binary(vc, rf, i, MInst { op: MOp.Falu, iop: n.op, ty: t }),
+        Fmin,
+        Fmax => binary(vc, rf, i, MInst { op: MOp.FMinMax, iop: n.op, ty: t }),
+        Fneg,
+        Fabs => {
+            let s = sign_mask(t);
+            let mask = if n.op == ir::Op.Fneg {
+                s
+            } else {
+                s - 1
+            };
+            unary_reuse(vc, rf, i, MInst { op: MOp.FSign, iop: n.op, ty: t, aux: pool_entry(vc, mask, 0) });
+        },
+        Fcopysign => {
+            let s = sign_mask(t);
+            let sk = pool_entry(vc, s, 0);
+            let mk = pool_entry(vc, s - 1, 0);
+            binary(vc, rf, i, MInst { op: MOp.Fcopysign, ty: t, imm: mk, aux: sk });
+        },
+        Sqrt,
+        Ceil,
+        Floor,
+        Trunc,
+        Nearest => unary_def(vc, rf, i, MInst { op: MOp.FUnary, iop: n.op, ty: t }),
+        Load,
+        Store => lower_mem(vc, rf, i),
+        StackAddr => {
+            let fr = ir::Ir::funcs()[vc.func];
+            normal(vc, rf, MInst { op: MOp.StackAddr, imm: n.imm, aux: n.ref - fr.sbase });
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        FuncAddr => {
+            normal(vc, rf, MInst { op: MOp.FuncAddr, aux: n.ref });
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        DataAddr => {
+            normal(vc, rf, MInst { op: MOp.DataAddr, imm: n.imm, aux: n.ref });
+            ra::def_reg(rf, r0(vc, rf, i));
+        },
+        Call,
+        CallIndirect => lower_call(vc, rf, i),
+        _ => lower_control(vc, rf, vb, i),
+    }
+}
+
+fn lower_overflow(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(ir::arg(i, 0));
+    let flag = vreg_of(vc, rf, ir::res(i, 1));
+    if n.op == ir::Op.UmulOverflow && t == be::Ty.I64 {
+        normal(vc, rf, MInst { op: MOp.UmulOvf64, iop: n.op, ty: t });
+        ra::use_fixed(rf, a0(vc, rf, i), rg(RAX));
+        ra::use_reg(rf, a1(vc, rf, i));
+        ra::def_fixed(rf, r0(vc, rf, i), rg(RAX));
+        ra::def_fixed(rf, dead(rf, ra::Class.Int), rg(RDX));
+        ra::def_reg(rf, flag);
+        return;
+    }
+    binary(vc, rf, i, MInst { op: MOp.Ovf, iop: n.op, ty: t });
+    ra::def_reg(rf, flag);
+}
+
+// Shifts take their amount modulo the width; x86 masks the count to 5 or 6
+// bits, so an I8 or I16 shift masks it first (rotates need not).
+fn lower_shift(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(ir::arg(i, 0));
+    let w = bits_of(t);
+    if folded(i, 1) {
+        unary_reuse(vc, rf, i, MInst { op: MOp.ShiftImm, iop: n.op, ty: t, imm: const_of(ir::arg(i, 1)) & (w - 1) });
+        return;
+    }
+    var cnt = a1(vc, rf, i);
+    let rot = n.op == ir::Op.Rotl || n.op == ir::Op.Rotr;
+    if w < 32 && !rot {
+        let m = ra::new_vreg(rf, ra::Class.Int);
+        normal(vc, rf, MInst { op: MOp.AluImm, iop: ir::Op.Band, ty: be::Ty.I32, imm: w - 1 });
+        ra::use_reg(rf, cnt);
+        ra::def_reuse(rf, m, 0);
+        cnt = m;
+    }
+    normal(vc, rf, MInst { op: MOp.Shift, iop: n.op, ty: t });
+    ra::use_reg(rf, a0(vc, rf, i));
+    ra::use_fixed(rf, cnt, rg(RCX));
+    ra::def_reuse(rf, r0(vc, rf, i), 0);
+}
+
+fn lower_select(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let c = ir::arg(i, 0);
+    let rt = ir::ty_of(ir::res(i, 0));
+    let d = def_inst(c);
+    if d >= 0 && is_fused(vc, d) {
+        let m = ir::Ir::insts()[d];
+        let x = ir::arg(d, 0);
+        let imm = folded(d, 1);
+        normal(vc, rf, MInst {
+            op: MOp.SelectIcmp,
+            ty: rt,
+            from: ir::ty_of(x),
+            cc: m.cc,
+            has_imm: imm,
+            imm: if imm {
+                const_of(ir::arg(d, 1))
+            } else {
+                0
+            }
+        });
+        ra::use_reg(rf, vr(vc, rf, x));
+        if !imm {
+            ra::use_reg(rf, vr(vc, rf, ir::arg(d, 1)));
+        }
+        ra::use_reg(rf, vr(vc, rf, ir::arg(i, 1)));
+        ra::use_reg(rf, vr(vc, rf, ir::arg(i, 2)));
+        let nops = if imm {
+            3
+        } else {
+            4
+        };
+        ra::def_reuse(rf, r0(vc, rf, i), nops - 1);
+        return;
+    }
+    normal(vc, rf, MInst { op: MOp.Select, ty: rt, from: ir::ty_of(c) });
+    ra::use_reg(rf, vr(vc, rf, c));
+    ra::use_reg(rf, vr(vc, rf, ir::arg(i, 1)));
+    ra::use_reg(rf, vr(vc, rf, ir::arg(i, 2)));
+    ra::def_reuse(rf, r0(vc, rf, i), 2);
+}
+
+// Loads and stores: [addr + offset], or [rbp + slot + offset] when the
+// address is a stack slot's.
+fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let ak = if n.op == ir::Op.Load {
+        0
+    } else {
+        1
+    };
+    let addr = ir::arg(i, ak);
+    var m = MInst { op: MOp.Load, ty: n.ty, from: size_ty(n.size), signed: n.signed, imm: n.imm };
+    if folded(i, ak) {
+        let sa = ir::Ir::insts()[def_inst(addr)];
+        m.aux = sa.ref - ir::Ir::funcs()[vc.func].sbase;
+        m.imm = m.imm + sa.imm;
+    }
+    if !fits_imm32(m.imm) {
+        abort("x64: a memory offset beyond 32 bits");
+    }
+    if n.op == ir::Op.Load {
+        normal(vc, rf, m);
+        if m.aux < 0 {
+            ra::use_reg(rf, vr(vc, rf, addr));
+        }
+        ra::def_reg(rf, r0(vc, rf, i));
+        return;
+    }
+    let v = ir::arg(i, 0);
+    if folded(i, 0) {
+        m.op = MOp.StoreImm;
+        m.val = const_of(v);
+        normal(vc, rf, m);
+    } else {
+        m.op = MOp.Store;
+        normal(vc, rf, m);
+        ra::use_reg(rf, vr(vc, rf, v));
+    }
+    if m.aux < 0 {
+        ra::use_reg(rf, vr(vc, rf, addr));
+    }
+}

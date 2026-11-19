@@ -1,0 +1,261 @@
+// Demand: x86-64 instruction selection and emission for honk's own backend
+// (honkc/be/README.md, be/x64), modelled on Cranelift's x64 backend
+// (lower.isle, abi.rs, emit.rs). It turns one verified be/ir function into
+// VCode: machine instructions over virtual registers with operand
+// constraints, in be/ra's input format (a ra::Func, demand/be_ra.honk),
+// with a VCode beside it saying what each ra instruction is. After
+// allocation (a ra::Out), emit writes machine code with the be/x64
+// assembler into a Code: prologue and epilogue, the allocator's moves,
+// spills and reloads, edge blocks, out-of-line trap stubs and a literal
+// pool. compile_module drives both over a module into a be/obj object.
+//
+// ## Target
+//
+// x86-64-v2: SSE4.1 (roundss/roundsd for ceil, floor, trunc, nearest) and
+// POPCNT; clz and ctz use bsr and bsf (no LZCNT/TZCNT). Linux, System V.
+//
+// ## Values in registers
+//
+// An I8, I16 or I32 value lives in the low bits of a general-purpose
+// register whose upper bits are unspecified (as in Cranelift): every
+// instruction reads only its operands' low bits and extends them where the
+// operation needs it (division, comparisons at the type's width, right
+// shifts, conversions). A float lives in the low lane of an xmm register,
+// the other lanes unspecified.
+//
+// ## Registers (as ra sees them)
+//
+// ra registers 0..15 are the GPRs by hardware number, 16..31 xmm0..xmm15.
+// Allocatable, in preference order: rax rcx rdx rsi rdi r8 r9 r10 (caller-
+// saved) then rbx r12 r13 r14 r15 (callee-saved); xmm0..xmm14. r11 and
+// xmm15 are the scratch registers: ra's moves use them between
+// instructions, and emitted sequences use them within one. rsp and rbp
+// (the frame pointer) are never allocated.
+//
+// ## Calling convention (System V AMD64 psABI 3.2.3, for C compatibility)
+//
+// * Arguments: integer ones in rdi rsi rdx rcx r8 r9, float ones in
+//   xmm0..xmm7, in order per class; the rest on the stack, 8 bytes each in
+//   argument order, the first at [rsp + 8] at entry. Narrow integers are
+//   passed with unspecified upper bits (the callee never relies on them).
+// * Results: a function of one or two results returns them as C returns a
+//   struct of that many 8-byte fields: each integer result in the next of
+//   rax, rdx and each float one in the next of xmm0, xmm1. A function of
+//   three or more results returns them in memory, as C returns a struct of
+//   that many 8-byte fields (the MEMORY class): the caller passes the
+//   address of an area of 8 bytes per result (8-aligned) as a hidden first
+//   integer argument in rdi (the other integer arguments move up one
+//   register); the callee stores result k at [area + 8k] (a float at its
+//   width, an integer as 8 bytes whose upper bits are unspecified for a
+//   narrow one) and returns the address in rax.
+// * Callee-saved: rbx rbp r12..r15; every xmm register is caller-saved.
+//   rsp is 16-byte aligned at every call.
+//
+// ## Frame
+//
+//   [rbp + 16 + 8k]  incoming stack argument k
+//   [rbp + 8]        return address
+//   [rbp]            the caller's rbp
+//   below rbp        the callee-saved registers ra used (pushed in
+//                    increasing register order), then the IR's stack
+//                    slots (each at its alignment, at most 16), ra's spill
+//                    slots (8 bytes each), the hidden result area of calls
+//                    returning three or more results
+//   [rsp + 8k]       outgoing stack argument k
+// rsp is 16-byte aligned after the prologue and does not move in the body
+// (no pushes: outgoing arguments are stored, the area sized for the
+// largest call). Frames are not probed (no stack-clash protection yet).
+//
+// ## Traps
+//
+// Every trap is a ud2: an IR `trap` in place, a conditional trap or an
+// operation's check (division by zero, sdiv's MIN / -1, fcvt_to_*'s NaN
+// and range) as a branch to a stub after the function's code, one ud2 per
+// trap code. Each ud2 is recorded (its offset and trap code) in the trap
+// table compile_module returns; a SIGILL handler maps the faulting
+// address back to the code. Traps the interpreter has but the machine
+// does not check (heap_oob, stk_ovf) are not detected.
+//
+// ## Constants and tables
+//
+// Float constants and the sign masks of fneg, fabs and fcopysign are
+// 16-byte entries of a literal pool placed before the function's entry
+// (so that relaxation never misaligns it), read RIP-relative. br_table's
+// targets are a table of 32-bit offsets from the table's start, placed
+// right after the indirect jump; an index at or above the table's length
+// selects the default, which the table holds as its last entry.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_obj;
+
+// --- VCode ---------------------------------------------------------------------
+
+// What a VCode instruction does, with its operands in ra's operand order.
+// R = a Reg use, F(r) = a Fixed use in r; defs likewise, `reuse k` the
+// register of use k; E = an EarlyDef. `ty` is the operation's type, `from`
+// a conversion's or memory access's other type.
+enum MOp {
+    Args,   // defs F(argument registers); no code
+    LoadArg,   // def R; imm: the stack argument's offset from [rbp + 16]
+    Move,   // use R, def R (InsnKind.Move): a copy within one class
+    Iconst,   // def R; imm
+    Fconst,   // def R; aux: pool entry, or -1 for +0.0
+    Alu,   // iop Iadd Isub Imul Band Bor Bxor: use a, b; def reuse 0
+    AluImm,   // the same with b the immediate imm: use a; def reuse 0 (Imul: def R)
+    Unary,   // iop Ineg Bnot: use a; def reuse 0
+    Shift,   // iop Ishl Ushr Sshr Rotl Rotr: use a, F(rcx) count; def reuse 0
+    ShiftImm,   // the same with the count imm: use a; def reuse 0
+    MinMax,   // iop Smin Smax Umin Umax: use a, b; def reuse 0
+    Iabs,   // use a; def E
+    Bits,   // iop Clz Ctz Popcnt: use a; def R
+    DivHi,   // def F(rdx): the dividend's high half (no code)
+    Div,   // iop Sdiv Udiv Srem Urem: use F(rax), F(rdx), R divisor; defs F(rax), F(rdx)
+    MulHi,   // I64 umulhi, smulhi: use F(rax), R; defs F(rax), F(rdx)
+    MulHiNarrow,   // I8..I32 umulhi, smulhi: use a, b; def R
+    Ovf,   // overflow ops but I64 umul: use a, b; def reuse 0, def R flag
+    UmulOvf64,   // use F(rax), R; defs F(rax) value, F(rdx), R flag
+    Icmp,   // cc, from: use a, b; def R
+    IcmpImm,   // use a; def R; imm
+    Fcmp,   // cc, from: use a, b; def R
+    Select,   // use c (an int of type from), a, b; def reuse 2
+    SelectIcmp,   // cc, from: use x, y (or imm when has_imm), a, b; def reuse of b
+    Ext,   // signed: sextend, else uextend; from -> ty: use a; def R
+    Bitcast,   // between the register files: use a; def R
+    CvtFF,   // fpromote, fdemote: use a; def R
+    CvtIF,   // signed: use a; def R; unsigned from I64: def E int temp
+    CvtFI,   // signed, sat: use a; def R
+    Falu,   // iop Fadd Fsub Fmul Fdiv: use a, b; def reuse 0
+    FMinMax,   // iop Fmin Fmax: use a, b; def reuse 0
+    FSign,   // iop Fneg Fabs: use a; def reuse 0; aux: pool mask
+    Fcopysign,   // use a, b; def reuse 0; aux: sign mask, imm: magnitude mask (pool)
+    FUnary,   // iop Sqrt Ceil Floor Trunc Nearest: use a; def R
+    Load,   // from (the size as a type), signed: use addr unless aux is a slot; def R; imm offset
+    Store,   // from (the size as a type): use value, addr unless aux is a slot; imm offset
+    StoreImm,   // from: use addr unless aux is a slot; imm offset, val: the value
+    StackAddr,   // def R; aux slot; imm offset
+    FuncAddr,   // def R; aux function
+    DataAddr,   // def R; aux data object; imm offset
+    StoreArg,   // use value; imm: offset from rsp
+    RetArea,   // def R: the hidden result area's address
+    LoadRet,   // def R; imm: offset in the result area
+    Call,   // aux function: uses F(argument registers); defs F(result registers); clobbers
+    CallInd,   // use R callee, then as Call
+    StoreRet,   // use R area, R value; imm offset
+    Ret,   // uses F(result registers) (InsnKind.Ret)
+    Trap,   // imm code (InsnKind.Ret)
+    TrapIf,   // iop Trapz Trapnz: use c of type from; imm code
+    Jump,   // aux edge (InsnKind.Branch)
+    Brif,   // use c of type from; aux: the then edge, aux + 1 the else edge
+    BrIcmp,   // cc, from: use a, b (or a and imm when has_imm); edges as Brif
+    BrFcmp,   // cc, from: use a, b; edges as Brif
+    JtAddr,   // use index of type from; def E: the target's address; imm table length
+    JmpTable,   // use the address (InsnKind.Branch); aux: the default edge, then the table's; imm table length
+}
+
+// One VCode instruction: ra instruction i of the ra::Func is insts[i].
+struct MInst {
+    op: MOp,
+    iop: ir::Op = ir::Op.Iconst,
+    ty: be::Ty = be::Ty.I64,
+    from: be::Ty = be::Ty.I64,
+    cc: ir::Cond = ir::Cond.Eq,
+    signed: bool = false,
+    sat: bool = false,
+    has_imm: bool = false,
+    imm: i64 = 0,
+    val: i64 = 0,
+    aux: i64 = -1,
+}
+
+// A function's VCode beside its ra::Func, and the selector's state.
+root struct VCode {
+    func: i64 = -1,   // the IR function
+    insts: MInst[>..] = [],
+    pool: u64[>..] = [],   // literal pool entries, two words each (low first)
+    slots: i64[>..] = [],   // the IR function's stack slots: size and alignment each
+    out_args: i64 = 0,   // outgoing stack-argument bytes, the most any call needs
+    ret_area: i64 = 0,   // hidden result area bytes, the most any call needs
+    hidden: i64 = -1,   // the vreg of this function's own result-area address, or -1
+    // per IR value of the function (value - vbase):
+    vreg: i64[>..] = [],   // its vreg, -1 until needed
+    uses: i64[>..] = [],   // how many operands use it
+    reg_uses: i64[>..] = [],   // how many of those want it in a register
+    user: i64[>..] = [],   // the instruction of its last use, -1 for a block argument
+    user_arg: i64[>..] = [],   // and which of its arguments it is
+    // per IR instruction of the function (inst - ibase):
+    ibase: i64 = 0,
+    fused: bool[>..] = [],   // a comparison its single user (brif, select) performs
+}
+
+// Lowers verified IR function f (with a body) into empty vc and rf.
+fn lower(f: i64, vc: VCode&, rf: ra::Func&) / { ir::Ir };
+
+// The x86-64 register file (above) into empty t.
+fn target(t: ra::Target&);
+
+// A trivial allocator behind be/ra's interface, a baseline to test emission
+// and ra against:
+// every vreg lives in its own spill slot; each instruction's uses are
+// reloaded into registers before it and its defs stored after it; edge
+// arguments go through registers in edge blocks. Aborts when one
+// instruction or edge needs more registers of a class than t has.
+fn alloc_spill(f: const ra::Func&, t: const ra::Target&, o: ra::Out&);
+
+// --- emission ----------------------------------------------------------------
+
+// The object symbols the code refers to, by IR function and data object;
+// `local` says whether a function is defined in this object (else its
+// address is read through the GOT).
+root struct Syms {
+    funcs: i64[>..] = [],
+    local: bool[>..] = [],
+    datas: i64[>..] = [],
+}
+
+// A ud2 in emitted code: its label in the Code and its IR trap code.
+struct TrapSite {
+    label: i64,
+    code: i64,
+}
+
+// Emits vc (with rf, allocated as o) into c, empty before, and finishes
+// it: the function's entry label (after the literal pool), with its ud2
+// sites appended to traps.
+fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, c: Code&, traps: TrapSite[>..]&) -> i64;
+
+// --- a module into an object ---------------------------------------------------
+
+// The register allocator compile_module uses.
+enum Alloc {
+    Ra,   // be/ra's linear scan, its allocation checked by ra::check
+    Spill,   // alloc_spill
+}
+
+// A trap site of a compiled module: function f's ud2 at byte `at` from its
+// symbol, with IR trap code `code`.
+struct Trap {
+    func: i64,
+    at: i64,
+    code: i64,
+}
+
+root struct Module {
+    syms: i64[>..] = [],   // per IR function, its object symbol
+    traps: Trap[>..] = [],
+    text: i64 = -1,   // the object's sections
+    data: i64 = -1,
+    ra_errors: u8[>..] = [],   // ra::check's complaints, per function prefixed by its name
+    moves: i64 = 0,   // the allocator's edits over the module: moves, spill stores, reloads
+    stores: i64 = 0,
+    loads: i64 = 0,
+}
+
+// Adds IR module (verified) to o (an x86-64 Obj after init): each function
+// with a body into .text as a global function named prefix + its name,
+// each declared one as an undefined symbol of that name, each data object
+// into .data as a local object. Fills m (empty before).
+fn compile_module(o: obj::Obj&, prefix: const u8[:], how: Alloc, m: Module&) / { ir::Ir };

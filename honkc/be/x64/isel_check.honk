@@ -1,0 +1,316 @@
+// The end-to-end check of instruction selection and emission (isel_test):
+// a module's runs, each a function and its arguments, are run on the IR
+// interpreter (the oracle) and natively: the module is compiled to an ELF
+// object, linked by `cc` with a generated C harness that calls each run's
+// function through the System V convention, and the harness's output is
+// compared with the interpreter's outcome (and with the run line's own
+// claim, where it makes one). Run lines:
+//   `; run: %f(a, b) == r, s` or `== trap <code>`: the claim is checked
+//   against the interpreter, and the native outcome against both;
+//   `; run: %f(a, b)`: the native outcome against the interpreter's;
+//   `; fuzz: %f N`: N argument lists, edge values and pseudo-random ones,
+//   each native outcome against the interpreter's.
+// The harness passes integer arguments with junk in their unused upper
+// bits (they are unspecified, and code must not rely on them), traps by
+// a SIGILL handler that maps the ud2's address through the module's trap
+// table. Runs the interpreter ends with heap_oob, stk_ovf, fuel, extern
+// or bad_call are not run natively (memory and stack are the machine's).
+namespace x64;
+
+import os;
+import binary;
+import be.types;
+import demand.be_ir;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ir.interp;
+import be.ir.print;
+import be.ir.parse;
+
+struct Case {
+    func: i64,
+    args: i64,   // in Runs.args, the function's parameter count of them
+    line: i64,   // its run line, in Runs.text
+    linen: i64,
+    want: i64,   // the claim's outcome text, -1 if none
+    wantn: i64,
+    got: i64,   // the interpreter's outcome text
+    gotn: i64,
+    native: bool,
+}
+
+root struct Runs {
+    cases: Case[>..] = [],
+    args: u64[>..] = [],
+    text: u8[>..] = [],
+    rng: u64 = 0x9e3779b97f4a7c15,
+}
+
+fn strip(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+fn find(s: const u8[:], c: u8, from: i64) -> i64 {
+    var i = from;
+    while i < s.len && s[i] != c {
+        i++;
+    }
+    return i;
+}
+
+fn add_text(r: Runs&, s: const u8[:]) -> i64 {
+    let at = r.text.len;
+    r.text.append(s);
+    return at;
+}
+
+fn case_text(r: const Runs&, at: i64, n: i64) -> const u8[:] {
+    return r.text[at..at + n];
+}
+
+// --- run lines ---------------------------------------------------------------------
+
+fn param_ty(f: i64, k: i64) -> be::Ty / { ir::Ir } {
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    return ir::Ir::tys()[s.params.first + k];
+}
+
+fn result_ty(f: i64, k: i64) -> be::Ty / { ir::Ir } {
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    return ir::Ir::tys()[s.results.first + k];
+}
+
+fn nparams(f: i64) -> i64 / { ir::Ir } {
+    return ir::Ir::sigs()[ir::Ir::funcs()[f].sig].params.n;
+}
+
+fn nresults(f: i64) -> i64 / { ir::Ir } {
+    return ir::Ir::sigs()[ir::Ir::funcs()[f].sig].results.n;
+}
+
+// A `; run:` claim: its case, or a complaint in why.
+fn add_run(r: Runs&, claim: const u8[:], why: u8[>..]&) / { ir::Ir } {
+    let c = strip(claim);
+    let open = find(c, '(', 0);
+    let close = find(c, ')', open);
+    if c.len == 0 || c[0] != '%' || close >= c.len {
+        format(why, f"malformed run line: {c}\n");
+        return;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        format(why, f"no function {c[..open]}\n");
+        return;
+    }
+    let first = r.args.len;
+    let argtext = strip(c[open + 1..close]);
+    var k = 0;
+    var from = 0;
+    while argtext.len > 0 && from <= argtext.len {
+        let comma = find(argtext, ',', from);
+        if k >= nparams(f) {
+            format(why, f"too many arguments: {c}\n");
+            return;
+        }
+        let v, ok = ir::parse_value(strip(argtext[from..comma]), param_ty(f, k));
+        if !ok {
+            format(why, f"bad argument in {c}\n");
+            return;
+        }
+        r.args.push(v);
+        k++;
+        from = comma + 1;
+    }
+    if k != nparams(f) {
+        format(why, f"{c[..open]} takes {nparams(f)} arguments\n");
+        return;
+    }
+    var cs = Case { func: f, args: first, line: add_text(r, c), linen: c.len, want: -1, wantn: 0, got: 0, gotn: 0, native: true };
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if eq + 1 < c.len {
+        var w: u8[>..] = [];
+        if !claim_text(f, strip(c[eq + 2..]), w) {
+            format(why, f"bad result in {c}\n");
+            return;
+        }
+        cs.want = add_text(r, w);
+        cs.wantn = w.len;
+    }
+    r.cases.push(cs);
+}
+
+// A claim's outcome in the interpreter's text: its values read and
+// printed again, so `0x10` claims 16.
+fn claim_text(f: i64, want: const u8[:], out: u8[>..]&) -> bool / { ir::Ir } {
+    if want.len > 5 && want[..5] == "trap " {
+        out.append(want);
+        return true;
+    }
+    if want.len == 0 {
+        return nresults(f) == 0;
+    }
+    var k = 0;
+    var from = 0;
+    while from <= want.len {
+        let comma = find(want, ',', from);
+        if k >= nresults(f) {
+            return false;
+        }
+        let v, ok = ir::parse_value(strip(want[from..comma]), result_ty(f, k));
+        if !ok {
+            return false;
+        }
+        if k > 0 {
+            out.append(", ");
+        }
+        ir::format_value(out, result_ty(f, k), v);
+        k++;
+        from = comma + 1;
+    }
+    return k == nresults(f);
+}
+
+fn next_rand(r: Runs&) -> u64 {
+    var x = r.rng;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    r.rng = x;
+    return x;
+}
+
+let INT_EDGES: u64[20] = [0, 1, 0xffffffffffffffff, 2, 0xfffffffffffffffe, 7, 8, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 0x8000000000000000, 0x7fffffffffffffff, 0x8000000000000001, 33];
+
+let FLOAT_EDGES: f64[30] = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 3.5, 100.75, -100.75, 127.5, 128.0, -128.5, -129.0, 255.5, 256.0, 32767.5, 65535.75, 2147483647.5, 2147483648.0, -2147483648.75, -2147483649.0, 4294967295.5, 4294967296.0, 9223372036854775808.0, -9223372036854775808.0, 18446744073709551616.0, 1.0e300];
+
+// An argument of type t for fuzzing: an edge value or a pseudo-random one.
+fn fuzz_value(r: Runs&, t: be::Ty) -> u64 {
+    let x = next_rand(r);
+    let pick = x % 8;
+    if !be::ty_is_float(t) {
+        let w = 8 * be::ty_size(t);
+        let v = if pick < 3 {
+            INT_EDGES[(x >> 8) % 20]
+        } else if pick < 5 {
+            (x >> 8) % 64 - 32
+        } else {
+            next_rand(r)
+        };
+        return if w == 64 {
+            v
+        } else {
+            v & ((1 << w) - 1)
+        };
+    }
+    var f: f64 = 0.0;
+    if pick < 4 {
+        f = FLOAT_EDGES[(x >> 8) % 30];
+    } else if pick < 6 {
+        f = (((x >> 8) % 4001) as! i64 - 2000) / 8.0;
+    } else {
+        let bits = next_rand(r);
+        return if t == be::Ty.F32 {
+            bits & 0xffffffff
+        } else {
+            bits
+        };
+    }
+    if (x >> 20) % 4 == 0 {
+        f = -f;
+    }
+    if (x >> 24) % 16 == 0 {
+        f = f / 0.0;
+    }
+    if t == be::Ty.F32 {
+        return ::binary::bits_of_f32(f as f32);
+    }
+    return ::binary::bits_of_f64(f);
+}
+
+// A `; fuzz: %f N` line's cases.
+fn add_fuzz(r: Runs&, line: const u8[:], why: u8[>..]&) / { ir::Ir } {
+    let l = strip(line);
+    let sp = find(l, ' ', 0);
+    let f = if l.len > 0 && l[0] == '%' {
+        ir::func_named(l[1..sp])
+    } else {
+        -1
+    };
+    var n = 0;
+    for c in strip(l[sp..]) {
+        n = n * 10 + (c - '0');
+    }
+    if f < 0 || n <= 0 {
+        format(why, f"malformed fuzz line: {l}\n");
+        return;
+    }
+    for k in 0..n {
+        let first = r.args.len;
+        for p in 0..nparams(f) {
+            r.args.push(fuzz_value(r, param_ty(f, p)));
+        }
+        r.cases.push(Case { func: f, args: first, line: add_text(r, f"{l[..sp]} fuzz {k}"), linen: 0, want: -1, wantn: 0, got: 0, gotn: 0, native: true });
+        let last = r.cases.len - 1;
+        r.cases[last].linen = r.text.len - r.cases[last].line;
+    }
+}
+
+// Runs every case on the interpreter: its outcome text, whether it runs
+// natively, and its claim checked.
+fn interpret(r: Runs&, why: u8[>..]&) / { ir::Ir } {
+    for k in 0..r.cases.len {
+        let cs = r.cases[k];
+        var results: u64[>..] = [];
+        let outcome = ir::run(cs.func, r.args[cs.args..cs.args + nparams(cs.func)], results, 1000000);
+        var got: u8[>..] = [];
+        outcome_text(cs.func, outcome, results, got);
+        r.cases[k].got = add_text(r, got);
+        r.cases[k].gotn = got.len;
+        r.cases[k].native = outcome == ir::RUN_RETURNED || outcome < ir::TRAP_STK_OVF || outcome == ir::TRAP_INT_OVF || outcome == ir::TRAP_INT_DIVZ || outcome == ir::TRAP_BAD_TOINT;
+        if cs.want >= 0 && case_text(r, cs.want, cs.wantn) != got[..] {
+            format(why, f"{case_text(r, cs.line, cs.linen)}: the interpreter gives {got}\n");
+        }
+    }
+}
+
+fn outcome_text(f: i64, outcome: i64, results: const u64[:], out: u8[>..]&) / { ir::Ir } {
+    if outcome != ir::RUN_RETURNED {
+        out.append("trap ");
+        ir::trap_name(outcome, out);
+        return;
+    }
+    for k in 0..results.len {
+        if k > 0 {
+            out.append(", ");
+        }
+        ir::format_value(out, result_ty(f, k), results[k]);
+    }
+}
+
+// Reads a module's run and fuzz lines into r.
+fn read_runs(src: const u8[:], r: Runs&, why: u8[>..]&) / { ir::Ir } {
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let t = strip(src[from..i]);
+        from = i + 1;
+        if t.len > 6 && t[..6] == "; run:" {
+            add_run(r, t[6..], why);
+        } else if t.len > 7 && t[..7] == "; fuzz:" {
+            add_fuzz(r, t[7..], why);
+        }
+    }
+}

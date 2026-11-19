@@ -1,0 +1,295 @@
+// A small A64 instruction-level simulator, the oracle the a64 selector's
+// tests run linked executables on. It knows nothing of be/a64: it loads
+// an ELF executable's PT_LOAD segments, finds symbols in its .symtab and
+// decodes each instruction word from memory by the Arm Architecture
+// Reference Manual's encoding tables (A64 base and FP instructions),
+// covering the instructions the selector emits (sim_int.honk,
+// sim_fp.honk). Anything else stops the run as undecodable, naming the
+// word. Registers: X0..X30, SP (kept apart, number 31 read as SP or ZR
+// as each encoding says), V0..V31 (their low 64 bits), NZCV.
+namespace a64sim;
+import binary;
+import .sim_int;
+import .sim_fp;
+
+// How a run ends.
+let OUT_RETURNED: i64 = 0;   // reached the return address
+let OUT_FUEL: i64 = 256;   // ran out of steps
+let OUT_UNDECODED: i64 = 300;   // an instruction it does not know
+let TRAP_STK_OVF: i64 = 251;
+let TRAP_HEAP_OOB: i64 = 252;
+
+// Where the stack lives and the address a run returns to.
+let STACK_TOP: u64 = 0x7000_0000;
+let STACK_SIZE: i64 = 1 << 20;
+let RETURN_TO: u64 = 0x5eed_0000;
+
+root struct Sim {
+    x: u64[>..] = [],   // X0..X30
+    sp: u64 = 0,
+    v: u64[>..] = [],   // V0..V31, low 64 bits
+    nf: bool = false,
+    zf: bool = false,
+    cf: bool = false,
+    vf: bool = false,
+    pc: u64 = 0,
+    rbase: u64[>..] = [],   // memory regions: base, size, offset into mem
+    rsize: i64[>..] = [],
+    roff: i64[>..] = [],
+    mem: u8[>..] = [],
+    fault: u64 = 0,   // the address a faulting access touched
+    stop: i64 = -1,   // set when an instruction ends the run
+    word: u32 = 0,   // the instruction being run
+    trap_at: u64[>..] = [],   // the trap table: address, code
+    trap_code: i64[>..] = [],
+}
+
+// Reads n little-endian bytes of b at off.
+fn le(b: const u8[:], off: i64, n: i64) -> u64 {
+    var x: u64 = 0;
+    for k in 0..n {
+        x |= (b[off + k] as u64) << ((8 * k) as! u64);
+    }
+    return x;
+}
+
+fn add_region(s: Sim&, base: u64, size: i64) -> i64 {
+    s.rbase.push(base);
+    s.rsize.push(size);
+    s.roff.push(s.mem.len);
+    s.mem.resize(s.mem.len + size, 0);
+    return s.roff[s.roff.len - 1];
+}
+
+// Loads the executable's segments, a fresh stack and the trap table.
+// Empty when it worked, else why not.
+fn load(s: Sim&, elf: const u8[:], why: u8[>..]&) {
+    if elf.len < 64 || elf[..4] != "\x7fELF" || le(elf, 18, 2) != 183 {
+        why.append("not an aarch64 ELF file");
+        return;
+    }
+    let phoff = le(elf, 32, 8) as! i64;
+    let phentsize = le(elf, 54, 2) as! i64;
+    let phnum = le(elf, 56, 2) as! i64;
+    for k in 0..phnum {
+        let h = phoff + k * phentsize;
+        if le(elf, h, 4) != 1 {
+            continue;
+        }
+        let off = le(elf, h + 8, 8) as! i64;
+        let vaddr = le(elf, h + 16, 8);
+        let filesz = le(elf, h + 32, 8) as! i64;
+        let memsz = le(elf, h + 40, 8) as! i64;
+        let at = add_region(s, vaddr, memsz);
+        for j in 0..filesz {
+            s.mem[at + j] = elf[off + j];
+        }
+    }
+    add_region(s, STACK_TOP - (STACK_SIZE as! u64), STACK_SIZE);
+    let base, size = section(elf, ".honk_traps");
+    for k in 0..size / 16 {
+        let a = base + ((16 * k) as! u64);
+        s.trap_at.push(read(s, a, 8));
+        s.trap_code.push(read(s, a + 8, 8) as! i64);
+    }
+    s.x.resize(31, 0);
+    s.v.resize(32, 0);
+}
+
+// The address and size of the named section, or 0, 0.
+fn section(elf: const u8[:], name: const u8[:]) -> u64, i64 {
+    let shoff = le(elf, 40, 8) as! i64;
+    let shnum = le(elf, 60, 2) as! i64;
+    let shstr = le(elf, 62, 2) as! i64;
+    let stroff = le(elf, shoff + 64 * shstr + 24, 8) as! i64;
+    for k in 0..shnum {
+        let h = shoff + 64 * k;
+        let n = stroff + (le(elf, h, 4) as! i64);
+        if n + name.len < elf.len && elf[n..n + name.len] == name && elf[n + name.len] == 0 {
+            return le(elf, h + 16, 8), le(elf, h + 32, 8) as! i64;
+        }
+    }
+    return 0, 0;
+}
+
+// The value of the named symbol in .symtab, and whether there is one.
+fn symbol(elf: const u8[:], name: const u8[:]) -> u64, bool {
+    let shoff = le(elf, 40, 8) as! i64;
+    let shnum = le(elf, 60, 2) as! i64;
+    for k in 0..shnum {
+        let h = shoff + 64 * k;
+        if le(elf, h + 4, 4) != 2 {
+            continue;
+        }
+        let off = le(elf, h + 24, 8) as! i64;
+        let size = le(elf, h + 32, 8) as! i64;
+        let link = le(elf, h + 40, 4) as! i64;
+        let stroff = le(elf, shoff + 64 * link + 24, 8) as! i64;
+        for e in 0..size / 24 {
+            let n = stroff + (le(elf, off + 24 * e, 4) as! i64);
+            if n + name.len < elf.len && elf[n..n + name.len] == name && elf[n + name.len] == 0 {
+                return le(elf, off + 24 * e + 8, 8), true;
+            }
+        }
+    }
+    return 0, false;
+}
+
+// --- memory --------------------------------------------------------------------
+
+// The offset in mem of n bytes at addr, or -1 (the fault recorded).
+fn where(s: Sim&, addr: u64, n: i64) -> i64 {
+    for k in 0..s.rbase.len {
+        let b = s.rbase[k];
+        if addr >= b && addr - b <= (s.rsize[k] as! u64) && (s.rsize[k] as! u64) - (addr - b) >= (n as! u64) {
+            return s.roff[k] + ((addr - b) as! i64);
+        }
+    }
+    s.fault = addr;
+    return -1;
+}
+
+// Ends the run with a memory fault: stk_ovf just below the stack, else heap_oob.
+fn mem_fault(s: Sim&) {
+    let lo = STACK_TOP - (STACK_SIZE as! u64);
+    s.stop = if s.fault < lo && s.fault >= lo - 0x10000 {
+        TRAP_STK_OVF
+    } else {
+        TRAP_HEAP_OOB
+    };
+}
+
+fn read(s: Sim&, addr: u64, n: i64) -> u64 {
+    let at = where(s, addr, n);
+    if at < 0 {
+        mem_fault(s);
+        return 0;
+    }
+    return le(s.mem, at, n);
+}
+
+fn write(s: Sim&, addr: u64, n: i64, x: u64) {
+    let at = where(s, addr, n);
+    if at < 0 {
+        mem_fault(s);
+        return;
+    }
+    for k in 0..n {
+        s.mem[at + k] = ((x >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+}
+
+// --- registers ---------------------------------------------------------------------
+
+// X n, 31 reading as ZR; xs: as SP.
+fn xr(s: const Sim&, n: i64) -> u64 {
+    return if n == 31 {
+        0
+    } else {
+        s.x[n]
+    };
+}
+fn xs(s: const Sim&, n: i64) -> u64 {
+    return if n == 31 {
+        s.sp
+    } else {
+        s.x[n]
+    };
+}
+fn set_x(s: Sim&, n: i64, x: u64) {
+    if n != 31 {
+        s.x[n] = x;
+    }
+}
+fn set_xs(s: Sim&, n: i64, x: u64) {
+    if n == 31 {
+        s.sp = x;
+    } else {
+        s.x[n] = x;
+    }
+}
+
+// The low 32 bits.
+fn lo32(x: u64) -> u64 {
+    return x & 0xffff_ffff;
+}
+
+// A register value of width sf (true: 64 bits): X, or W zero-extended.
+fn wval(sf: bool, x: u64) -> u64 {
+    return if sf {
+        x
+    } else {
+        lo32(x)
+    };
+}
+
+// The bits [lo, lo + n) of w.
+fn fld(w: u32, lo: i64, n: i64) -> i64 {
+    return ((w >> (lo as! u32)) & (((1 as u32) << (n as! u32)) - 1)) as i64;
+}
+
+fn sext(x: u64, bits: i64) -> u64 {
+    let sh = (64 - bits) as! u64;
+    return (((x << sh) as! i64) >> sh) as! u64;
+}
+
+// --- running ------------------------------------------------------------------------
+
+fn undecoded(s: Sim&) {
+    s.stop = OUT_UNDECODED;
+}
+
+// Runs from pc with lr = RETURN_TO until it returns there, traps, faults
+// or takes `fuel` steps: the outcome (a trap's code, from its UDF).
+fn run(s: Sim&, fuel: i64) -> i64 {
+    s.x[30] = RETURN_TO;
+    var steps = 0;
+    while s.pc != RETURN_TO {
+        if steps >= fuel {
+            return OUT_FUEL;
+        }
+        steps++;
+        let w = read(s, s.pc, 4);
+        if s.stop >= 0 {
+            return s.stop;
+        }
+        s.word = w as! u32;
+        let at = s.pc;
+        s.pc += 4;
+        step(s, s.word, at);
+        if s.stop >= 0 {
+            return s.stop;
+        }
+    }
+    return OUT_RETURNED;
+}
+
+// Decodes and runs one word fetched from `at` (pc is already at + 4).
+fn step(s: Sim&, w: u32, at: u64) {
+    let op0 = fld(w, 25, 4);
+    if w >> 16 == 0 {
+        // UDF #imm16: a trap; the trap table, where it lists the site, agrees
+        let code = fld(w, 0, 16);
+        for k in 0..s.trap_at.len {
+            if s.trap_at[k] == at && s.trap_code[k] != code {
+                s.stop = OUT_UNDECODED;
+                return;
+            }
+        }
+        s.stop = code;
+        return;
+    }
+    if op0 == 8 || op0 == 9 {
+        dp_imm(s, w, at);
+    } else if op0 == 10 || op0 == 11 {
+        branch(s, w, at);
+    } else if op0 & 5 == 4 {
+        ldst(s, w, at);
+    } else if op0 & 7 == 5 {
+        dp_reg(s, w);
+    } else if op0 & 7 == 7 {
+        fp(s, w);
+    } else {
+        undecoded(s);
+    }
+}
