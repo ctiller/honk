@@ -269,6 +269,18 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
                 self.unnamed_storage_arg(cands, &argnodes, &argvals);
+                if let [sf] = cands {
+                    for (i, p) in self.ast.functions[*sf].params.clone().iter().enumerate() {
+                        if let Some(t) = p.ty
+                            && let Some(v) = argvals.get(i)
+                        {
+                            let t = self.subst_env(t, envs[0]);
+                            if !self.has_generics(t) && !self.mentions_unknown(t) {
+                                self.check_pool_transfer(v.ty, t, argnodes[i]);
+                            }
+                        }
+                    }
+                }
                 self.error(
                     c,
                     format!("no matching overload for call to {name}{failures}"),

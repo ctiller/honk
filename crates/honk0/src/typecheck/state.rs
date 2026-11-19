@@ -225,6 +225,8 @@ impl Default for FlowState {
 #[derive(Debug, Clone, Default)]
 pub struct Dest {
     pub roots: Roots,
+    /// The value or store establishing this destination, including its fields.
+    pub site: Option<NodeId>,
     pub result: Option<FnSpecId>,
     pub resultindex: usize,
     pub used: bool,

@@ -252,6 +252,8 @@ impl<'a> TypeCheck<'a> {
         inferred: bool,
     ) -> Val {
         let orig = *n;
+        let saved_site = self.curdst.site;
+        self.curdst.site.get_or_insert(orig);
         let mut v = self.check_v(*n, expected);
         if !callsite {
             let exp = if expected.is_some_and(|t| !matches!(self.ast.types[t].kind, TypeKind::Void))
@@ -345,6 +347,7 @@ impl<'a> TypeCheck<'a> {
         self.ast.nodes[*n].expr_type = v.ty;
         self.record_val(*n, &v);
         self.record_resource_borrowers(*n);
+        self.curdst.site = saved_site;
         v
     }
 
@@ -376,15 +379,6 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn must_fit(&mut self, v: &mut Val, n: NodeId, dt: TypeId) {
-        self.must_fit_at(v, n, dt, n);
-    }
-
-    pub fn must_fit_store(&mut self, v: &mut Val, n: NodeId, dt: TypeId, store: NodeId) {
-        self.must_fit_at(v, n, dt, store);
-        self.check_pool_store(v.ty, store);
-    }
-
-    fn must_fit_at(&mut self, v: &mut Val, n: NodeId, dt: TypeId, pool_at: NodeId) {
         let saved_rec = self.recordingrelative;
         self.recordingrelative = true;
         let vt_opt = self.decayed_type(v);
@@ -420,7 +414,7 @@ impl<'a> TypeCheck<'a> {
             if self.mentions_unknown(dt) || v.ty.is_some_and(|t| self.mentions_unknown(t)) {
                 self.abandon();
             }
-            self.check_pool_transfer(v.ty, dt, pool_at);
+            self.check_pool_transfer(v.ty, dt, self.curdst.site.unwrap_or(n));
             if !self.fitfail.is_empty() {
                 let ff = self.fitfail.clone();
                 self.error(n, ff);

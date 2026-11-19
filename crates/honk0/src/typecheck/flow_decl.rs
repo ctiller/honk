@@ -549,7 +549,7 @@ impl<'a> TypeCheck<'a> {
         target: TypeId,
         arr: Option<TypeId>,
         built: &Roots,
-        dest: Dest,
+        mut dest: Dest,
     ) -> Val {
         let (lhs, rhs) = match &self.ast.nodes[a].kind {
             NodeKind::Assign { lhs, rhs, .. } => (*lhs, *rhs),
@@ -580,6 +580,7 @@ impl<'a> TypeCheck<'a> {
         self.constslot = true;
         let base = self.cur.growlog.len();
         let mut rhs_mut = rhs;
+        dest.site = Some(lhs);
         let v = self.check_value_at(&mut rhs_mut, Some(target), dest, false);
         if let NodeKind::Assign { ref mut rhs, .. } = self.ast.nodes[a].kind {
             *rhs = rhs_mut;

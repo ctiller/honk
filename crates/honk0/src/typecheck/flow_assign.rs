@@ -338,7 +338,9 @@ impl<'a> TypeCheck<'a> {
                 }
             }
             wasplain = v.ty.is_some_and(|vt| self.is_plain_ref(vt));
-            self.must_fit_store(&mut v, rhs, target, lhs);
+            self.check_pool_transfer(v.ty, target, lhs);
+            self.must_fit(&mut v, rhs, target);
+            self.check_pool_store(v.ty, lhs);
             self.curdst = saved_curdst;
             self.constslot = saved_constslot;
         }

@@ -194,6 +194,7 @@ impl TypeCheck<'_> {
     }
 
     pub fn check_pool_store(&mut self, ty: Option<TypeId>, at: NodeId) {
+        let at = self.curdst.site.unwrap_or(at);
         if self.inreturn
             && let Some(f) = self.retframe
         {
