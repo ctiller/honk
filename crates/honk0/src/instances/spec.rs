@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use super::util::*;
 use super::{Ctx, Decl, Env, Inst};
 use crate::ast::*;
-use crate::clone::clone_tree;
+use crate::clone::{clone_fn, clone_tree};
 
 /// `__iK_p`: instance K's storage for its handler's parameter `p`.
 pub(super) fn storage(k: usize, p: &str) -> String {
@@ -301,24 +301,24 @@ impl Ctx<'_> {
         match d {
             Decl::Fn(f) => {
                 self.show(new_q.clone(), qname.clone());
-                let mut sf = self.ast.functions[f].clone();
+                let line = self.ast.functions[f].line;
+                let (node, id) = clone_fn(self.ast, f, line);
+                let sf = &mut self.ast.functions[id];
                 sf.name = new_name.clone();
                 sf.qname = new_q.clone();
                 sf.handled_original = Some(f);
                 sf.generics.remove(pos);
                 sf.specs.clear();
-                let id = self.ast.functions.len();
-                self.ast.functions.push(sf);
                 self.ast
                     .surface
                     .fn_inst
                     .insert(new_name.clone(), (k, g.clone()));
                 self.fn_types(id, &env);
                 if let Some(b) = self.ast.functions[id].body {
-                    let b2 = clone_tree(self.ast, b);
-                    crate::lower_effects::retarget_returns(self.ast, b2, &name, &new_name);
-                    self.ast.functions[id].body = Some(b2);
-                    self.walk(b2, &env);
+                    crate::lower_effects::retarget_returns(self.ast, b, &name, &new_name);
+                    let saved = std::mem::take(&mut self.nested.bindings);
+                    self.walk(b, &env);
+                    self.nested.bindings = saved;
                 }
                 self.ast
                     .ns_mut(&ns)
@@ -326,8 +326,6 @@ impl Ctx<'_> {
                     .entry(new_name)
                     .or_default()
                     .push(id);
-                let line = self.ast.functions[id].line;
-                let node = self.ast.new_node(NodeKind::FnDecl(id), line);
                 self.ast.topdecls.push(node);
             }
             Decl::Struct(s) => {

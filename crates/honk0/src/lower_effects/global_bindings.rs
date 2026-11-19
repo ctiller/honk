@@ -1,16 +1,48 @@
-//! Preserve namespace value bindings before handlers relocate function bodies.
+//! Preserve value and lexical function bindings before handlers relocate bodies.
 use crate::ast::*;
 
 #[derive(Default)]
 struct Binder {
-    locals: Vec<String>,
+    locals: Vec<(String, Vec<FnId>)>,
 }
 
 impl Binder {
     fn hide(&mut self, name: &str) {
         if !name.is_empty() {
-            self.locals.push(name.to_string());
+            self.locals.push((name.to_string(), Vec::new()));
         }
+    }
+
+    fn binding(&self, name: &str) -> Option<&Vec<FnId>> {
+        self.locals.iter().rev().find(|b| b.0 == name).map(|b| &b.1)
+    }
+
+    /// Overloads in one block segment; a value binding starts a new segment.
+    fn bind_declaration(&mut self, ast: &Ast, stmts: &[NodeId], i: usize) {
+        let Some(name) = Self::declaration(ast, stmts[i]) else {
+            return;
+        };
+        if !matches!(ast.nodes[stmts[i]].kind, NodeKind::FnDecl(_)) {
+            self.hide(&name);
+            return;
+        }
+        let boundary = |n| matches!(&ast.nodes[n].kind, NodeKind::VarDecl { names, .. } if names.contains(&name));
+        let start = stmts[..i]
+            .iter()
+            .rposition(|&n| boundary(n))
+            .map_or(0, |p| p + 1);
+        let end = stmts[i + 1..]
+            .iter()
+            .position(|&n| boundary(n))
+            .map_or(stmts.len(), |p| i + 1 + p);
+        let fns = stmts[start..end]
+            .iter()
+            .filter_map(|&n| match ast.nodes[n].kind {
+                NodeKind::FnDecl(f) if ast.functions[f].name == name => Some(f),
+                _ => None,
+            })
+            .collect();
+        self.locals.push((name, fns));
     }
 
     fn declaration(ast: &Ast, n: NodeId) -> Option<String> {
@@ -70,7 +102,12 @@ impl Binder {
         match ast.nodes[n].kind.clone() {
             NodeKind::Ident { name, ns } => {
                 let qualified = split_name(&name, &ns).2;
-                if (qualified || !self.locals.contains(&name))
+                if !qualified && let Some(fns) = self.binding(&name).filter(|fns| !fns.is_empty()) {
+                    ast.surface
+                        .local_functions
+                        .insert(crate::clone::origin_of(ast, n), fns.clone());
+                }
+                if (qualified || self.binding(&name).is_none())
                     && ast
                         .lookup_global_in(&name, &ns, ast.std_at(ast.nodes[n].line))
                         .is_some()
@@ -88,13 +125,11 @@ impl Binder {
                                 if names.contains(&name))
                         })
                     {
-                        self.hide(&name);
+                        self.bind_declaration(ast, &stmts, i);
                     }
                 }
-                for s in stmts {
-                    if let Some(name) = Self::declaration(ast, s) {
-                        self.hide(&name);
-                    }
+                for (i, &s) in stmts.iter().enumerate() {
+                    self.bind_declaration(ast, &stmts, i);
                     self.walk(ast, s);
                     if let NodeKind::VarDecl { names, .. } = &ast.nodes[s].kind {
                         for name in names {
@@ -108,7 +143,9 @@ impl Binder {
             }
             NodeKind::FnDecl(f) => {
                 let sf = ast.functions[f].clone();
-                self.hide(&sf.name);
+                if !sf.is_nested {
+                    self.hide(&sf.name);
+                }
                 for g in &sf.generics {
                     self.hide(&g.name);
                 }

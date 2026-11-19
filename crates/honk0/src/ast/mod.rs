@@ -162,6 +162,9 @@ impl Ast {
         self.nodes.truncate(m.nodes_len);
         self.surface.drop_since(m.nodes_len);
         self.functions.truncate(m.functions_len);
+        self.surface
+            .function_sources
+            .retain(|&f, _| f < m.functions_len);
         self.structs.truncate(m.structs_len);
         self.enums.truncate(m.enums_len);
         self.aliases.truncate(m.aliases_len);

@@ -262,6 +262,8 @@ fn clone_fn_decl(ast: &mut Ast, sf: FnId, exp: &mut Option<&mut ExpansionClone>)
     let copy = ast.functions[sf].clone();
     let copy_id = ast.functions.len();
     ast.functions.push(copy);
+    let source = ast.surface.function_sources.get(&sf).copied().unwrap_or(sf);
+    ast.surface.function_sources.insert(copy_id, source);
     ctx.functions.insert(sf, copy_id);
     if let Some(outer) = ast.functions[copy_id].outer
         && let Some(&new_outer) = ctx.functions.get(&outer)

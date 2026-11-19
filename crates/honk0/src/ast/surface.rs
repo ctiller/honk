@@ -19,6 +19,10 @@ pub struct PoolInstallation {
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
+    /// Lexical function bindings of source identifiers, before handler copying.
+    pub local_functions: HashMap<NodeId, Vec<FnId>>,
+    /// The source declaration of a syntactic function copy.
+    pub function_sources: HashMap<FnId, FnId>,
     /// Namespace-level return targets before specialization removes their names.
     /// Keyed by the source return node; lexical nested functions still take precedence.
     pub return_targets: HashMap<NodeId, Vec<FnId>>,
@@ -129,6 +133,7 @@ pub struct Surface {
 
 impl Surface {
     pub fn drop_since(&mut self, nodes_len: usize) {
+        self.local_functions.retain(|&n, _| n < nodes_len);
         self.return_targets.retain(|&n, _| n < nodes_len);
         self.fliterals.retain(|&n| n < nodes_len);
         self.with_instances.retain(|&n, _| n < nodes_len);
