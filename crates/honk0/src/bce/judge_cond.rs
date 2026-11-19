@@ -213,36 +213,6 @@ impl<'a> Bce<'a> {
         s
     }
 
-    /// The text of the index `idx` of the `obj[idx]` at `ix`: a literal
-    /// the optimizer put there in place of a name is shown as the name
-    /// written there, the text between the brackets (the diagnostic names
-    /// what the program says).
-    pub fn index_text(&self, ix: NodeId, obj: NodeId, idx: NodeId) -> String {
-        let (n, o, i) = (
-            &self.ast.nodes[ix],
-            &self.ast.nodes[obj],
-            &self.ast.nodes[idx],
-        );
-        let inside = |l: Line| {
-            (l.line, l.col) >= (n.line.line, n.line.col)
-                && (l.line, l.col) <= (n.end.line, n.end.col)
-        };
-        if matches!(i.kind, NodeKind::IntLit { .. })
-            && !(i.line.file_idx == n.line.file_idx && inside(i.line))
-            && n.line.line == n.end.line
-            && o.end.line == n.line.line
-            && o.end.file_idx == n.line.file_idx
-            && let Some((_, src)) = self.ast.sources.get(n.line.file_idx)
-            && let Some(text) = src.lines().nth(n.line.line.wrapping_sub(1))
-            && let Some(w) = text.get(o.end.col + 1..n.end.col.wrapping_sub(1))
-            && w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return w.to_string();
-        }
-        self.expr_text(idx)
-    }
-
     pub fn type_name(&self, t: TypeId) -> String {
         let mut s = String::new();
         crate::dump::dump_type(self.ast, t, &mut s, usize::MAX);
@@ -708,53 +678,6 @@ impl<'a> Bce<'a> {
         if !self.ast.nodes[n].nobc {
             self.kept_array_op(n, rn, "pop_n", "may remove more than {x} holds");
         }
-    }
-
-    /// Whether the receiver `rn` of a push or append is a limited array,
-    /// whose capacity `Check::capacity` checks (language §9.3).
-    fn limited_recv(&self, rn: Option<NodeId>, recv_pid: i32) -> bool {
-        if recv_pid >= 0 && self.places[recv_pid as usize].cap >= 0 {
-            return true;
-        }
-        let Some(mut t) = rn.and_then(|r| self.ast.nodes[r].expr_type) else {
-            return false;
-        };
-        while let TypeKind::Ref { sub, .. } = self.ast.types[t].kind {
-            t = sub;
-        }
-        matches!(
-            self.ast.types[t].kind,
-            TypeKind::Array {
-                akind: ArrayKind::Limited,
-                ..
-            }
-        )
-    }
-
-    /// A `push`, `append`, `pop`, or `pop_n` check (`Check::capacity` or
-    /// `Check::range`, language §9.3) kept at `n` in a verified(abortfree)
-    /// body (§10.5): `why` with `{x}` for the receiver.
-    pub fn kept_array_op(&mut self, n: NodeId, rn: Option<NodeId>, op: &str, why: &str) {
-        if self.mode != Mode::Judge || self.probing {
-            return;
-        }
-        let NodeKind::Call { callee, .. } = self.ast.nodes[n].kind else {
-            return;
-        };
-        // Reported at the method's name, past the receiver and its `.`.
-        let mut line = self.ast.nodes[n].line;
-        if let NodeKind::Dot { obj, .. } = self.ast.nodes[callee].kind {
-            let end = self.ast.nodes[obj].end;
-            if end.line == line.line && end.file_idx == line.file_idx {
-                line.col = end.col + 2;
-            }
-        }
-        if !self.in_checkfree_span(line) {
-            return;
-        }
-        let x = rn.map(|r| self.expr_text(r)).unwrap_or_default();
-        let why = why.replace("{x}", &x);
-        self.kept_in_checkfree(line, &format!("{x}.{op} {why}"));
     }
 
     pub fn assume_head_invariants(&mut self, body: NodeId) {

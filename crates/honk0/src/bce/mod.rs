@@ -2,6 +2,7 @@ pub mod domain;
 pub mod global_inv;
 pub mod inline_alias;
 pub mod judge_cond;
+pub mod kept_ops;
 pub mod kills_effects;
 pub mod nodes_mark_expr;
 pub mod nodes_stmt;
@@ -54,43 +55,6 @@ pub fn index_in_range_by_type(ast: &Ast, ix: NodeId) -> bool {
 }
 
 impl<'a> Bce<'a> {
-    pub fn checkfree_spans(&mut self) {
-        for sf_idx in 0..self.ast.functions.len() {
-            let sf = &self.ast.functions[sf_idx];
-            if !sf.checkfree {
-                continue;
-            }
-            let Some(body) = sf.body else { continue };
-            let file = sf.line.file_idx;
-            let lo = sf.line.line;
-            let mut hi = lo;
-            let mut stack = vec![body];
-            while let Some(curr) = stack.pop() {
-                let n = &self.ast.nodes[curr];
-                if n.line.file_idx == file {
-                    hi = hi.max(n.line.line);
-                }
-                crate::clone::children(self.ast, curr, |ch| stack.push(ch));
-            }
-            self.checkfree_spans.push(Span {
-                sf: sf_idx,
-                file,
-                lo: (lo, 0),
-                hi: (hi, usize::MAX),
-                block: false,
-            });
-        }
-        for &(sf, lo, hi) in &self.ast.surface.checkfree_blocks {
-            self.checkfree_spans.push(Span {
-                sf,
-                file: lo.file_idx,
-                lo: (lo.line, lo.col),
-                hi: (hi.line, hi.col),
-                block: true,
-            });
-        }
-    }
-
     pub fn sat_add(a: i64, b: i64) -> i64 {
         if a == Self::INF || b == Self::INF {
             return Self::INF;
@@ -634,73 +598,6 @@ impl<'a> Bce<'a> {
                 None => self.place_of_var(Some(a)),
             };
             self.ix_pid.insert(a, pid);
-        }
-    }
-
-    /// The storage each borrowed pool's global identity is bound to: the
-    /// local `with` region entry binds (`let __iK_p__b = storage;`, effects
-    /// §3.7). A pool bound to more than one storage maps to none.
-    pub fn find_pool_storage(&mut self) {
-        if self.ast.surface.borrowed_pools.is_empty() {
-            return;
-        }
-        type Key = (VarDefId, Vec<i32>);
-        let mut found: std::collections::BTreeMap<VarDefId, Option<(NodeId, Key)>> =
-            std::collections::BTreeMap::new();
-        for n in 0..self.ast.nodes.len() {
-            let NodeKind::VarDecl { names, inits, .. } = &self.ast.nodes[n].kind else {
-                continue;
-            };
-            let (Some(local), Some(&init)) = (names.first(), inits.first()) else {
-                continue;
-            };
-            let Some(global) = self.ast.surface.borrowed_pools.get(local) else {
-                continue;
-            };
-            let Some(gd) = self
-                .ast
-                .lookup_global(global, "")
-                .and_then(|g| self.ast.nodes[g].defs.first().copied())
-            else {
-                continue;
-            };
-            // The region binds a reference to the storage (`&storage`).
-            let init = match self.ast.nodes[init].kind {
-                NodeKind::Unary {
-                    op: crate::token::TType::BitAnd,
-                    expr,
-                } => expr,
-                _ => init,
-            };
-            let Some(key) = self.storage_key(init) else {
-                continue;
-            };
-            let e = found.entry(gd).or_insert(Some((init, key.clone())));
-            if e.as_ref().is_some_and(|(_, k)| *k != key) {
-                *e = None;
-            }
-        }
-        self.pool_storage = found
-            .into_iter()
-            .filter_map(|(g, s)| s.map(|(n, _)| (g, n)))
-            .collect();
-    }
-
-    /// A storage expression `v.f.g` as its variable and field path.
-    fn storage_key(&self, mut n: NodeId) -> Option<(VarDefId, Vec<i32>)> {
-        let mut path = Vec::new();
-        loop {
-            match self.ast.nodes[n].kind {
-                NodeKind::Ident { .. } => {
-                    path.reverse();
-                    return self.ast.nodes[n].vdef.map(|v| (v, path));
-                }
-                NodeKind::Dot { obj, .. } if self.ast.nodes[n].field_idx >= 0 => {
-                    path.push(self.ast.nodes[n].field_idx);
-                    n = obj;
-                }
-                _ => return None,
-            }
         }
     }
 
