@@ -1,0 +1,305 @@
+// The x64 tests' harness (test.honk): golden files, objdump, and the
+// encoding, relaxation and relocation checks.
+namespace x64;
+
+import os;
+import demand.be_x64;
+import be.types;
+import .test_enc;
+import .test_fix;
+import .test_exec;
+
+struct Report {
+    checks: i64 = 0,
+    failed: i64 = 0,
+}
+
+fn fail(r: Report&, msg: const u8[:]) {
+    Stdio::write_err(f"x64: {msg}\n");
+    r.failed++;
+}
+
+fn slurp(path: const u8[:], out: u8[>..<]&) -> bool {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\r';
+}
+
+// Appends s with its leading and trailing blanks dropped and each inner run
+// of blanks made one space.
+fn squeeze(s: const u8[:], out: u8[>..<]&) {
+    var gap = false;
+    var any = false;
+    for b in s {
+        if is_space(b) {
+            gap = any;
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(b);
+        any = true;
+    }
+}
+
+fn hex_digit(v: i64) -> u8 {
+    return "0123456789abcdef"[v & 15];
+}
+
+// Appends v in lowercase hex without leading zeros, as objdump writes addresses.
+fn hex(out: u8[>..<]&, v: i64) {
+    if v >= 16 {
+        hex(out, v >> 4);
+    }
+    out.push(hex_digit(v));
+}
+
+// Appends bytes as two-digit hex separated by spaces.
+fn hex_bytes(out: u8[>..<]&, bytes: const u8[:]) {
+    for i in 0..bytes.len {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push(hex_digit(bytes[i] >> 4));
+        out.push(hex_digit(bytes[i]));
+    }
+}
+
+fn hex_value(s: const u8[:]) -> i64 {
+    var v = 0;
+    for b in s {
+        let d = if b >= '0' && b <= '9' {
+            (b - '0') as i64
+        } else {
+            (b - 'a') as i64 + 10
+        };
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+// --- objdump -----------------------------------------------------------------
+
+// A disassembled instruction: its address and its text, squeezed, in Dis.text.
+struct Insn {
+    addr: i64,
+    at: i64,
+    len: i64,
+}
+
+root struct Dis {
+    text: u8[>..<] = [],
+    insns: Insn[>..<] = [],
+}
+
+// objdump's Intel-syntax disassembly of code as a raw x86-64 binary.
+fn disassemble(r: Report&, code: const u8[:], name: const u8[:], d: Dis&) -> bool {
+    let path = f"target/be_x64_{name}.bin";
+    match Fs::write_file(path, code) {
+        Ok v => {},
+        Err e => {
+            fail(r, f"cannot write {path}");
+            return false;
+        },
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    var ok = false;
+    match Process::run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", "--insn-width=16", path[..]], "", out, err) {
+        Ok v => {
+            ok = v.value == 0;
+        },
+        Err e => {},
+    }
+    match Fs::delete_file(path) {
+        Ok v => {},
+        Err e => {},
+    }
+    if !ok {
+        fail(r, f"objdump failed: {err}");
+        return false;
+    }
+    // "   1f:\t48 89 c8 \tmov    rax,rcx": address, bytes, text.
+    var from = 0;
+    for i in 0..out.len + 1 {
+        if i < out.len && out[i] != '\n' {
+            continue;
+        }
+        let line = out[from..i];
+        from = i + 1;
+        var colon = 0;
+        while colon < line.len && line[colon] != ':' {
+            colon++;
+        }
+        if colon + 1 >= line.len || line[colon + 1] != '\t' {
+            continue;
+        }
+        var tab = colon + 2;
+        while tab < line.len && line[tab] != '\t' {
+            tab++;
+        }
+        if tab >= line.len {
+            continue;
+        }
+        var a = 0;
+        while line[a] == ' ' {
+            a++;
+        }
+        let at = d.text.len;
+        squeeze(line[tab + 1..], d.text);
+        d.insns.push(Insn { addr: hex_value(line[a..colon]), at: at, len: d.text.len - at });
+    }
+    return true;
+}
+
+fn insn_text(d: const Dis&, i: i64) -> const u8[:] {
+    let n = d.insns[i];
+    return d.text[n.at..n.at + n.len];
+}
+
+// --- the encodings golden file -------------------------------------------------
+
+// A golden line `id | bytes | disassembly`, its fields squeezed in Gold.text.
+struct Row {
+    id: i64,
+    idn: i64,
+    bytes: i64,
+    bytesn: i64,
+    dis: i64,
+    disn: i64,
+    used: bool,
+}
+
+root struct Gold {
+    text: u8[>..<] = [],
+    rows: Row[>..<] = [],
+}
+
+fn load_gold(r: Report&, path: const u8[:], g: Gold&) -> bool {
+    var src: u8[>..<] = [];
+    if !slurp(path, src) {
+        fail(r, f"cannot read {path}");
+        return false;
+    }
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let line = src[from..i];
+        from = i + 1;
+        if line.len == 0 || line[0] == '#' {
+            continue;
+        }
+        var bar1 = 0;
+        while bar1 < line.len && line[bar1] != '|' {
+            bar1++;
+        }
+        var bar2 = bar1 + 1;
+        while bar2 < line.len && line[bar2] != '|' {
+            bar2++;
+        }
+        if bar2 >= line.len {
+            fail(r, f"{path}: not `id | bytes | text`: {line}");
+            continue;
+        }
+        let a = g.text.len;
+        squeeze(line[..bar1], g.text);
+        let b = g.text.len;
+        squeeze(line[bar1 + 1..bar2], g.text);
+        let c = g.text.len;
+        squeeze(line[bar2 + 1..], g.text);
+        g.rows.push(Row { id: a, idn: b - a, bytes: b, bytesn: c - b, dis: c, disn: g.text.len - c, used: false });
+    }
+    return true;
+}
+
+fn find_row(g: const Gold&, id: const u8[:]) -> i64 {
+    for i in 0..g.rows.len {
+        let w = g.rows[i];
+        if g.text[w.id..w.id + w.idn] == id {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Every tagged instruction decodes as its golden disassembly, alone over
+// its bytes, and has its golden bytes; every golden line was emitted.
+fn check_encodings(r: Report&, dir: const u8[:]) {
+    var g = Gold {};
+    if !load_gold(r, f"{dir}/encodings.txt", g) {
+        return;
+    }
+    var c = Code {};
+    var k = Tags {};
+    int_moves(c, k);
+    int_alu(c, k);
+    int_cond(c, k);
+    sse(c, k);
+    if finish(c) >= 0 {
+        fail(r, "encodings: an unbound label");
+    }
+    var d = Dis {};
+    if !disassemble(r, c.bytes, "enc", d) {
+        return;
+    }
+    var j = 0;
+    for tag in k.tags {
+        r.checks++;
+        let id = k.names[tag.at..tag.at + tag.len];
+        let row = find_row(g, id);
+        if row < 0 {
+            fail(r, f"{id}: no golden line");
+            continue;
+        }
+        if g.rows[row].used {
+            fail(r, f"{id}: emitted twice");
+        }
+        g.rows[row].used = true;
+        let w = g.rows[row];
+        while j < d.insns.len && d.insns[j].addr < tag.start {
+            j++;
+        }
+        var got: u8[>..<] = [];
+        hex_bytes(got, c.bytes[tag.start..tag.end]);
+        if j >= d.insns.len || d.insns[j].addr != tag.start {
+            fail(r, f"{id}: objdump has no instruction at its start ({got})");
+            continue;
+        }
+        let next = if j + 1 < d.insns.len {
+            d.insns[j + 1].addr
+        } else {
+            c.bytes.len
+        };
+        if next != tag.end {
+            fail(r, f"{id}: objdump decodes {next - tag.start} of its {tag.end - tag.start} bytes ({got})");
+        }
+        let want = g.text[w.dis..w.dis + w.disn];
+        if insn_text(d, j) != want {
+            fail(r, f"{id}: objdump says `{insn_text(d, j)}`, want `{want}` ({got})");
+        }
+        let wantb = g.text[w.bytes..w.bytes + w.bytesn];
+        if wantb.len > 0 && got[..] != wantb {
+            fail(r, f"{id}: bytes {got}, want {wantb}");
+        }
+    }
+    for w in g.rows {
+        if !w.used {
+            r.checks++;
+            fail(r, f"{g.text[w.id..w.id + w.idn]}: golden line never emitted");
+        }
+    }
+}

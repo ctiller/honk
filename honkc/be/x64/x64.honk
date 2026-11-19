@@ -1,0 +1,348 @@
+// The x86-64 assembler's buffer (demand/be_x64.honk): bytes, labels and
+// branch relaxation. Encoders live in x64_enc (integer),
+// x64_sse (SSE2) and x64_abi (calling convention).
+namespace x64;
+
+import demand.be_x64;
+import be.types;
+import .x64_regs;
+import .x64_enc;
+import .x64_sse;
+import .x64_abi;
+
+// Fails with Check::contract unless ok: an operand outside its encoder's
+// domain (demand/be_x64.honk).
+fn need(ok: bool) {
+    assert ok by {
+        runtime_check();
+    };
+}
+
+fn reg_ok(n: i64) -> bool {
+    return n >= 0 && n < 16;
+}
+
+fn fits_i32(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647;
+}
+
+fn is_int(t: be::Ty) -> bool {
+    return !be::ty_is_float(t);
+}
+
+// An integer type with a 16-, 32- and 64-bit form only.
+fn is_wide(t: be::Ty) -> bool {
+    return is_int(t) && t != be::Ty.I8;
+}
+
+fn is_dw(t: be::Ty) -> bool {
+    return t == be::Ty.I32 || t == be::Ty.I64;
+}
+
+fn imm_ok(t: be::Ty, v: i64) -> bool {
+    return match t {
+        I8 => v >= -128 && v <= 255,
+        I16 => v >= -32768 && v <= 65535,
+        I32 => v >= -2147483648 && v <= 4294967295,
+        I64 => fits_i32(v),
+        _ => false,
+    };
+}
+
+fn scale_ok(s: i64) -> bool {
+    return s == 1 || s == 2 || s == 4 || s == 8;
+}
+
+fn mem_ok(c: const Code&, m: Mem) -> bool {
+    return match m {
+        Base v => reg_ok(v.base.n) && fits_i32(v.disp),
+        Index v => reg_ok(v.base.n) && reg_ok(v.index.n) && v.index.n != 4 && scale_ok(v.scale) && fits_i32(v.disp),
+        Scaled v => reg_ok(v.index.n) && v.index.n != 4 && scale_ok(v.scale) && fits_i32(v.disp),
+        RipLabel v => label_ok(c, v.label) && fits_i32(v.disp),
+        RipSym v => v.sym >= 0,
+        GotSym v => v.sym >= 0,
+    };
+}
+
+fn label_ok(c: const Code&, l: i64) -> bool {
+    return l >= 0 && l < c.labels.len;
+}
+
+// The condition-code nibble of cond.
+fn cc(cond: Cond) -> i64 {
+    return match cond {
+        O => 0,
+        No => 1,
+        B => 2,
+        Ae => 3,
+        E => 4,
+        Ne => 5,
+        Be => 6,
+        A => 7,
+        S => 8,
+        Ns => 9,
+        P => 10,
+        Np => 11,
+        L => 12,
+        Ge => 13,
+        Le => 14,
+        G => 15,
+    };
+}
+
+// The condition that holds exactly when cond does not.
+fn invert(cond: Cond) -> Cond {
+    return match cond {
+        O => Cond.No,
+        No => Cond.O,
+        B => Cond.Ae,
+        Ae => Cond.B,
+        E => Cond.Ne,
+        Ne => Cond.E,
+        Be => Cond.A,
+        A => Cond.Be,
+        S => Cond.Ns,
+        Ns => Cond.S,
+        P => Cond.Np,
+        Np => Cond.P,
+        L => Cond.Ge,
+        Ge => Cond.L,
+        Le => Cond.G,
+        G => Cond.Le,
+    };
+}
+
+fn put8(c: Code&, v: i64) {
+    c.bytes.push((v & 0xff) as! u8);
+}
+
+fn put16(c: Code&, v: i64) {
+    put8(c, v);
+    put8(c, v >> 8);
+}
+
+fn put32(c: Code&, v: i64) {
+    put16(c, v);
+    put16(c, v >> 16);
+}
+
+fn put64(c: Code&, v: i64) {
+    put32(c, v);
+    put32(c, v >> 32);
+}
+
+// Overwrites the four bytes at `at` with v.
+fn patch32(c: Code&, at: i64, v: i64) {
+    for i in 0..4 {
+        c.bytes[at + i] = ((v >> (8 * i)) & 0xff) as! u8;
+    }
+}
+
+fn offset(c: const Code&) -> i64 {
+    return c.bytes.len;
+}
+
+fn new_label(c: Code&) -> i64 {
+    c.labels.push(-1);
+    return c.labels.len - 1;
+}
+
+fn bind(c: Code&, l: i64) {
+    need(label_ok(c, l) && c.labels[l] < 0);
+    c.labels[l] = c.bytes.len;
+}
+
+// A rel32 field here, to be patched with label + addend - end, where end is
+// the offset after the instruction (`tail` bytes after the field).
+fn field(c: Code&, label: i64, addend: i64, tail: i64) {
+    need(label_ok(c, label));
+    let at = c.bytes.len;
+    c.fixups.push(Fixup { kind: FixKind.Field, at: at, end: at + 4 + tail, label: label, addend: addend, cond: Cond.O, near: false });
+    put32(c, 0);
+}
+
+// A relocation of kind k against sym at the current offset.
+fn reloc(c: Code&, k: be::RelocKind, sym: i64, addend: i64) {
+    c.relocs.push(be::Reloc { at: c.bytes.len, kind: k, sym: sym, addend: addend });
+}
+
+// A relaxable branch: two placeholder bytes until finish sizes it.
+fn branch(c: Code&, k: FixKind, cond: Cond, l: i64) {
+    need(label_ok(c, l));
+    let at = c.bytes.len;
+    c.fixups.push(Fixup { kind: k, at: at, end: at + 2, label: l, addend: 0, cond: cond, near: false });
+    put16(c, 0);
+}
+
+fn jmp(c: Code&, l: i64) {
+    branch(c, FixKind.Jmp, Cond.O, l);
+}
+
+fn jcc(c: Code&, cond: Cond, l: i64) {
+    branch(c, FixKind.Jcc, cond, l);
+}
+
+fn jmp32(c: Code&, l: i64) {
+    put8(c, 0xe9);
+    field(c, l, 0, 0);
+}
+
+fn jcc32(c: Code&, cond: Cond, l: i64) {
+    put8(c, 0x0f);
+    put8(c, 0x80 + cc(cond));
+    field(c, l, 0, 0);
+}
+
+fn call(c: Code&, l: i64) {
+    put8(c, 0xe8);
+    field(c, l, 0, 0);
+}
+
+fn call_sym(c: Code&, sym: i64) {
+    need(sym >= 0);
+    put8(c, 0xe8);
+    reloc(c, be::RelocKind.Plt32, sym, -4);
+    put32(c, 0);
+}
+
+// The bytes a relaxable fixup grows by when widened: jmp 2 -> 5, jcc 2 -> 6.
+fn growth(f: Fixup) -> i64 {
+    if !f.near {
+        return 0;
+    }
+    return match f.kind {
+        Jmp => 3,
+        Jcc => 4,
+        Field => 0,
+    };
+}
+
+// How far an offset p (before relayout) moves: the growth of the widened
+// branches of fixups[f0..] that start before it. grown[i] is the total
+// growth of fixups[f0..f0 + i], whose starts increase with i.
+fn moved(c: const Code&, f0: i64, grown: const i64[:], p: i64) -> i64 {
+    var lo = f0;
+    var hi = c.fixups.len;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if c.fixups[mid].at < p {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return grown[lo - f0];
+}
+
+fn finish(c: Code&) -> i64 {
+    let f0 = c.fixed;
+    let n = c.fixups.len - f0;
+    for i in f0..c.fixups.len {
+        if c.labels[c.fixups[i].label] < 0 {
+            return c.fixups[i].label;
+        }
+    }
+    var grown: i64[>..<] = [];
+    for i in 0..n + 1 {
+        grown.push(0);
+    }
+    // Widen until every short branch reaches: growth only lengthens
+    // distances, so this ends after at most n rounds.
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            grown[i + 1] = grown[i] + growth(c.fixups[f0 + i]);
+        }
+        for i in 0..n {
+            let f = c.fixups[f0 + i];
+            if f.kind == FixKind.Field || f.near {
+                continue;
+            }
+            let target = c.labels[f.label] + moved(c, f0, grown, c.labels[f.label]);
+            let disp = target - (f.at + grown[i] + 2);
+            if disp < -128 || disp > 127 {
+                c.fixups[f0 + i].near = true;
+                changed = true;
+            }
+        }
+    }
+    relayout(c, f0, grown);
+    for i in f0..c.fixups.len {
+        let f = c.fixups[i];
+        let target = c.labels[f.label] + f.addend;
+        match f.kind {
+            Field => patch32(c, f.at, target - f.end),
+            Jmp => {
+                if f.near {
+                    c.bytes[f.at] = 0xe9;
+                    patch32(c, f.at + 1, target - (f.at + 5));
+                } else {
+                    c.bytes[f.at] = 0xeb;
+                    c.bytes[f.at + 1] = ((target - (f.at + 2)) & 0xff) as! u8;
+                }
+            },
+            Jcc => {
+                if f.near {
+                    c.bytes[f.at] = 0x0f;
+                    c.bytes[f.at + 1] = (0x80 + cc(f.cond)) as! u8;
+                    patch32(c, f.at + 2, target - (f.at + 6));
+                } else {
+                    c.bytes[f.at] = (0x70 + cc(f.cond)) as! u8;
+                    c.bytes[f.at + 1] = ((target - (f.at + 2)) & 0xff) as! u8;
+                }
+            },
+        }
+    }
+    // Resolved: a later finish sees only the fixups added after this one.
+    c.fixed = c.fixups.len;
+    return -1;
+}
+
+// Makes room for the widened branches of fixups[f0..], moving the bytes
+// after each (back to front, in place) and the labels, fixups and
+// relocations to their final offsets.
+fn relayout(c: Code&, f0: i64, grown: const i64[:]) {
+    let n = c.fixups.len - f0;
+    if grown[n] == 0 {
+        return;
+    }
+    var end = c.bytes.len;
+    for i in 0..grown[n] {
+        c.bytes.push(0);
+    }
+    var i = n;
+    while i > 0 {
+        i--;
+        let f = c.fixups[f0 + i];
+        if growth(f) == 0 {
+            continue;
+        }
+        // [f.at + 2, end) moves by the growth of fixups[f0..f0 + i + 1].
+        let by = grown[i + 1];
+        var p = end;
+        while p > f.at + 2 {
+            p--;
+            c.bytes[p + by] = c.bytes[p];
+        }
+        end = f.at + 2;
+    }
+    for l in 0..c.labels.len {
+        if c.labels[l] >= 0 {
+            c.labels[l] = c.labels[l] + moved(c, f0, grown, c.labels[l]);
+        }
+    }
+    for j in 0..c.relocs.len {
+        c.relocs[j].at = c.relocs[j].at + moved(c, f0, grown, c.relocs[j].at);
+    }
+    for j in 0..n {
+        let f = c.fixups[f0 + j];
+        if f.kind == FixKind.Field {
+            let by = moved(c, f0, grown, f.at);
+            c.fixups[f0 + j].at = f.at + by;
+            c.fixups[f0 + j].end = f.end + by;
+        } else {
+            c.fixups[f0 + j].at = f.at + grown[j];
+        }
+    }
+}
