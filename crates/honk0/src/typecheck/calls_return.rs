@@ -400,20 +400,8 @@ impl<'a> TypeCheck<'a> {
                     ),
                 );
             }
-        } else if argvals.len() == 1 {
-            params.push(Param {
-                name: "it".to_string(),
-                ty: None,
-                default_val: None,
-                is_var: false,
-                is_tracked: false,
-                line: Line::default(),
-            });
         } else if !argvals.is_empty() {
-            self.error(
-                c,
-                "a block with multiple arguments needs named parameters (x, y => ...)",
-            );
+            self.error(c, "a block with arguments needs named parameters (x => ...)");
         }
         let mut ptypes = Vec::with_capacity(params.len());
         let c_line = self.ast.nodes[c].line;
