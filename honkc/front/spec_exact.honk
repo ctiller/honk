@@ -1,0 +1,640 @@
+// Spec code where it runs (proofs §4.6; honk0 spec_exact.rs): a
+// `runtime_check()` discharge's claim, a checked contract, and the spec
+// functions they call compute integers and reals exactly. After the
+// contracts are lowered to checks, each check's condition is rewritten so
+// that every value of spec type `int`, `nat` or `real` is a handle (a
+// `u64`) the runtime's exact arithmetic (runtime/exact.rs) works on; a
+// machine value stays one where its machine meaning is the exact one. A
+// condition this cannot type is left as it was, with its machine meaning.
+// A value's spec-code type is an i64: X_* below, a machine integer's
+// X_M + its storage index, any other machine type's X_A + its type id.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_decls;
+import core.core_ast_names;
+import core.core_ast_nodes;
+import core.core_ast_scopes;
+import core.core_ast_token;
+import core.core_ast_types;
+import core.core_ast_vec;
+import .clone;
+import .clone_walk;
+import .spec_types;
+import .runtime_contracts;
+import proof.proof_state;
+import .spec_exact_ops;
+import .spec_exact_stmt;
+import .spec_exact_expr;
+
+let X_U: i64 = 0;
+let X_B: i64 = 1;
+let X_I: i64 = 2;
+let X_N: i64 = 3;
+let X_R: i64 = 4;
+let X_C: i64 = 5;
+let X_CF: i64 = 6;
+let X_F32: i64 = 7;
+let X_F64: i64 = 8;
+let X_M: i64 = 16;
+let X_A: i64 = 64;
+
+root struct XState {
+    op_name: i64[>..] = [],
+    op_fid: i64[>..] = [],
+    tw_src: i64[>..] = [],
+    tw_dst: i64[>..] = [],
+    env_n: i64[>..] = [],
+    env_s: i64[>..] = [],
+    // [0] the lowered function's namespace, [1] a twin's result type (-1
+    // none), [2] whether the condition lowered last uses exact arithmetic,
+    // [3] the first environment entry a lookup sees, [4] the environment's
+    // length.
+    meta: i64[>..] = [0, -1, 0, 0, 0],
+}
+
+fn x_is_m(st: i64) -> bool {
+    return st >= X_M && st < X_M + 9;
+}
+fn x_is_float(st: i64) -> bool {
+    return st == X_F32 || st == X_F64;
+}
+fn x_is_exact(st: i64) -> bool {
+    return st == X_I || st == X_N || st == X_R;
+}
+fn x_is_integer(st: i64) -> bool {
+    return st == X_I || st == X_N || st == X_C || x_is_m(st);
+}
+fn x_storage(st: i64) -> core::IntStorage {
+    return core::intstorage_at(st - X_M);
+}
+
+fn x_code(st: i64) -> i64 {
+    let i = st - X_M;
+    if i == 8 {
+        return 3;
+    }
+    return i;
+}
+
+// The least and greatest value of machine integer type st, the greatest as
+// an unsigned value's bits.
+fn x_range(st: i64) -> i64, u64 {
+    let s = x_storage(st);
+    if s == core::IntStorage.U64 {
+        return 0, 18446744073709551615;
+    }
+    let lo, hi = core::int_range(s);
+    return lo, hi as! u64;
+}
+
+fn x_widens(from: i64, to: i64) -> bool {
+    let a, b = x_range(from);
+    let c, d = x_range(to);
+    let bneg = b > 9223372036854775807 && from - X_M != 7;
+    let dneg = d > 9223372036854775807 && to - X_M != 7;
+    if bneg || dneg {
+        return false;
+    }
+    return c <= a && b <= d;
+}
+
+fn x_env_get(xs: XState&, name: i64) -> i64 {
+    var i = xs.meta[4] - 1;
+    while i >= xs.meta[3] {
+        if xs.env_n[i] == name {
+            return xs.env_s[i];
+        }
+        i--;
+    }
+    return X_U;
+}
+
+fn x_env_push(xs: XState&, name: i64, st: i64) {
+    let n = xs.meta[4];
+    if n < xs.env_n.len {
+        xs.env_n[n] = name;
+        xs.env_s[n] = st;
+    } else {
+        xs.env_n.push(name);
+        xs.env_s.push(st);
+    }
+    xs.meta[4] = n + 1;
+}
+
+fn x_env_trim(xs: XState&, n: i64) {
+    xs.meta[4] = n;
+}
+
+fn x_is_scalar(t: i64) -> bool {
+    if spec_type(t) != SPEC_NONE {
+        return true;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt _ => {
+            return true;
+        },
+        PrimFloat _ => {
+            return true;
+        },
+        PrimBool => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn x_st_of(t0: i64) -> i64 {
+    if t0 < 0 {
+        return X_U;
+    }
+    var t = t0;
+    var going = true;
+    while going {
+        going = false;
+        match core::Core::types()[t].kind {
+            Refined r => {
+                t = r.base;
+                going = true;
+            },
+            Ref r => {
+                if x_is_scalar(r.sub) {
+                    t = r.sub;
+                    going = true;
+                }
+            },
+            _ => {},
+        }
+    }
+    let s = spec_type(t);
+    if s == SPEC_INT {
+        return X_I;
+    }
+    if s == SPEC_NAT {
+        return X_N;
+    }
+    if s == SPEC_REAL {
+        return X_R;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return X_M + core::intstorage_index(p.v);
+        },
+        PrimFloat f => {
+            return if f.is_f32 {
+                X_F32
+            } else {
+                X_F64
+            };
+        },
+        PrimBool => {
+            return X_B;
+        },
+        Generic _ => {
+            return X_U;
+        },
+        Unresolved _ => {
+            return X_U;
+        },
+        Void => {
+            return X_U;
+        },
+        _ => {
+            return X_A + t;
+        },
+    }
+}
+
+fn x_holds_spec(t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 50 {
+        return false;
+    }
+    if spec_type(t) != SPEC_NONE {
+        return true;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            return x_holds_spec(a.sub, depth + 1);
+        },
+        Slice s => {
+            return x_holds_spec(s.sub, depth + 1);
+        },
+        Ref r => {
+            return x_holds_spec(r.sub, depth + 1);
+        },
+        Refined r => {
+            return x_holds_spec(r.base, depth + 1);
+        },
+        Struct s => {
+            for i in 0..core::len(s.args) {
+                if x_holds_spec(core::at(s.args, i), depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Enum e => {
+            for i in 0..core::len(e.args) {
+                if x_holds_spec(core::at(e.args, i), depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn x_u64_type() -> i64 {
+    return core::at(core::Core::sc().int_types, 7);
+}
+fn x_int_type(st: i64) -> i64 {
+    return core::at(core::Core::sc().int_types, st - X_M);
+}
+
+// Type t with each spec type a handle's u64; only arrays hold one. -1 if
+// this cannot.
+fn x_map_type(t: i64) -> i64 {
+    if spec_type(t) != SPEC_NONE {
+        return x_u64_type();
+    }
+    if !x_holds_spec(t, 0) {
+        return t;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            let sub = x_map_type(a.sub);
+            if sub < 0 {
+                return -1;
+            }
+            var te = core::Core::types()[t];
+            te.kind = core::TypeKind.Array { akind: a.akind, sub: sub, size_expr: a.size_expr,
+                len_storage: a.len_storage, has_len: a.has_len, size: a.size };
+            te.detail_id = core::alloc_detail_id();
+            te.twin = -1;
+            core::Core::types().push(te);
+            return core::Core::types().len - 1;
+        },
+        Refined r => {
+            return x_map_type(r.base);
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+fn x_line(id: i64) -> core::Line {
+    return core::Core::nodes()[id].line;
+}
+
+fn x_int_lit(v: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.IntLit { val: v, attr: 0, is_uns: false }, line);
+}
+
+fn x_binary(op: core::TType, lhs: i64, rhs: i64, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.Binary { op: op, lhs: lhs, rhs: rhs }, line);
+}
+
+fn x_cast(expr: i64, ty: i64, unchecked: bool, line: core::Line) -> i64 {
+    return core::new_node(core::NodeKind.AsCast { expr: expr, ty: ty, unchecked: unchecked }, line);
+}
+
+fn x_is_cmp(op: core::TType) -> bool {
+    return op == core::TType.Eq || op == core::TType.Neq || op == core::TType.Lt
+        || op == core::TType.Gt || op == core::TType.LtEq || op == core::TType.GtEq;
+}
+
+// A constant's value: a literal, maybe negated. ok, negative, magnitude.
+fn x_const(id: i64) -> bool, bool, u64 {
+    match core::Core::nodes()[id].kind {
+        IntLit x => {
+            if x.is_uns {
+                return true, false, x.val as! u64;
+            }
+            if x.val < 0 {
+                return true, true, (0 - x.val) as! u64;
+            }
+            return true, false, x.val as! u64;
+        },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                let ok, neg, m = x_const(u.expr);
+                return ok, !neg && m != 0, m;
+            }
+        },
+        _ => {},
+    }
+    return false, false, 0;
+}
+
+// Whether constant id lies strictly inside machine type st's range.
+fn x_inside(st: i64, id: i64) -> bool {
+    if !x_is_m(st) {
+        return false;
+    }
+    let ok, neg, m = x_const(id);
+    if !ok {
+        return false;
+    }
+    let lo, hi = x_range(st);
+    if neg {
+        if lo >= 0 {
+            return false;
+        }
+        let lom = (0 - lo) as! u64;
+        return m < lom;
+    }
+    if m == 0 {
+        return lo < 0;
+    }
+    return m < hi;
+}
+
+// Whether constant id is an i64.
+fn x_const_i64(id: i64) -> bool {
+    let ok, neg, m = x_const(id);
+    if !ok {
+        return false;
+    }
+    if neg {
+        return m <= 9223372036854775808;
+    }
+    return m <= 9223372036854775807;
+}
+
+// ---- finding the checks ----
+
+fn x_children(id: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    clone::children(id) {
+        c => core::Core::scratch().push(c);
+    };
+    return core::close(mark);
+}
+
+fn x_is_contract_block(b: i64) -> bool {
+    if b < 0 {
+        return false;
+    }
+    match core::Core::nodes()[b].kind {
+        Block bl => {
+            if core::len(bl.stmts) != 1 || bl.tail >= 0 {
+                return false;
+            }
+            match core::Core::nodes()[core::at(bl.stmts, 0)].kind {
+                Call c => {
+                    match core::Core::nodes()[c.callee].kind {
+                        Ident id => {
+                            return core::text(id.name) == "\x1fcontract";
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The executable code under id, finding each check.
+fn x_walk(xs: XState&, id: i64) {
+    if id < 0 {
+        return;
+    }
+    match core::Core::nodes()[id].kind {
+        FnDecl _ => {
+            return;
+        },
+        FunVal _ => {
+            return;
+        },
+        Block b => {
+            let mark = xs.meta[4];
+            for i in 0..core::len(b.stmts) {
+                x_walk(xs, core::at(b.stmts, i));
+            }
+            x_walk(xs, b.tail);
+            x_env_trim(xs, mark);
+            return;
+        },
+        VarDecl v => {
+            for i in 0..core::len(v.inits) {
+                x_walk(xs, core::at(v.inits, i));
+            }
+            // An `ensures`' `old(e)`, bound at entry: spec code, so exact.
+            if v.ty < 0 && core::len(v.names) == 1 && core::len(v.inits) == 1
+                && x_starts(core::text(core::at(v.names, 0)), "#honk_contract_old_") {
+                let n, st = x_spec_value(xs, core::at(v.inits, 0));
+                if n >= 0 {
+                    core::Core::nodes()[id].kind = core::NodeKind.VarDecl { is_var: v.is_var, is_const: v.is_const,
+                        is_global: v.is_global, is_pub: v.is_pub, by_ref: v.by_ref, results: v.results, names: v.names,
+                        ns: v.ns, ty: v.ty, inits: core::one(n), doc: v.doc };
+                    x_env_push(xs, core::at(v.names, 0), st);
+                    return;
+                }
+            }
+            var st = X_U;
+            if v.ty >= 0 {
+                st = x_st_of(v.ty);
+            } else if core::len(v.names) == 1 && core::len(v.inits) == 1 {
+                st = x_infer(xs, core::at(v.inits, 0));
+            }
+            for i in 0..core::len(v.names) {
+                x_env_push(xs, core::at(v.names, i), st);
+            }
+            return;
+        },
+        ForLoop f => {
+            x_walk(xs, f.iter);
+            let mark = xs.meta[4];
+            if f.var_ != 0 {
+                var st = X_U;
+                if f.var_type >= 0 {
+                    st = x_st_of(f.var_type);
+                } else {
+                    match core::Core::nodes()[f.iter].kind {
+                        RangeExpr r => {
+                            st = x_infer(xs, r.lo);
+                            if st == X_C {
+                                st = X_M + 3;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                x_env_push(xs, f.var_, st);
+            }
+            if f.idx_var != 0 {
+                x_env_push(xs, f.idx_var, if f.idx_type >= 0 {
+                    x_st_of(f.idx_type)
+                } else {
+                    X_M + 3
+                });
+            }
+            x_walk(xs, f.body);
+            x_env_trim(xs, mark);
+            return;
+        },
+        MatchExpr m => {
+            x_walk(xs, m.scrutinee);
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                let mark = xs.meta[4];
+                if arm.pat >= 0 && core::Core::patterns()[arm.pat].binder != 0 {
+                    x_env_push(xs, core::Core::patterns()[arm.pat].binder, X_U);
+                }
+                x_walk(xs, arm.body);
+                x_env_trim(xs, mark);
+            }
+            return;
+        },
+        Call c => {
+            if core::len(c.args) == 1 {
+                match core::Core::nodes()[c.callee].kind {
+                    Ident idn => {
+                        if core::text(idn.name) == "\x1fassert" {
+                            let n = x_root(xs, core::at(c.args, 0));
+                            if n >= 0 {
+                                core::Core::nodes()[id].kind = core::NodeKind.Call { callee: c.callee, tyargs: c.tyargs,
+                                    args: core::one(n), trailing: c.trailing };
+                            }
+                            return;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        IfExpr ie => {
+            if ie.else_b < 0 && x_is_contract_block(ie.then_b) {
+                match core::Core::nodes()[ie.cond].kind {
+                    Unary u => {
+                        if u.op == core::TType.Not {
+                            let n = x_root(xs, u.expr);
+                            if n >= 0 {
+                                core::Core::nodes()[ie.cond].kind = core::NodeKind.Unary { op: core::TType.Not, expr: n };
+                            }
+                            return;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let kids = x_children(id);
+    for i in 0..core::len(kids) {
+        x_walk(xs, core::at(kids, i));
+    }
+}
+
+fn x_starts(s: const u8[:], p: const u8[:]) -> bool {
+    return s.len >= p.len && s[..p.len] == p;
+}
+
+// A spec value bound by executable code: exactly, where that differs; -1
+// leaves it as it was.
+fn x_spec_value(xs: XState&, id: i64) -> i64, i64 {
+    let mark = xs.meta[4];
+    xs.meta[2] = 0;
+    var n, st = x_ex(xs, id);
+    x_env_trim(xs, mark);
+    if n >= 0 && st == X_C {
+        n = x_to_int(xs, n, st);
+        st = X_I;
+    }
+    if n >= 0 && xs.meta[2] != 0 && x_is_exact(st) {
+        return n, st;
+    }
+    return -1, X_U;
+}
+
+// A check's condition, exactly; -1 leaves it as it was.
+fn x_root(xs: XState&, id: i64) -> i64 {
+    let mark = xs.meta[4];
+    xs.meta[2] = 0;
+    let n, st = x_ex(xs, id);
+    x_env_trim(xs, mark);
+    if n >= 0 && st == X_B && xs.meta[2] != 0 {
+        return n;
+    }
+    return -1;
+}
+
+fn x_runnable(nid: i64, ns: i64, fields: core::List) -> bool {
+    if nid < 0 {
+        return true;
+    }
+    match core::Core::nodes()[nid].kind {
+        Ident id => {
+            if id.name == core::intern("forall") || id.name == core::intern("exists") || id.name == core::intern("old") {
+                return false;
+            }
+        },
+        Dot d => {
+            for i in 0..core::len(fields) {
+                if core::at(fields, i) == d.name {
+                    return false;
+                }
+            }
+        },
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let qns = if id.ns == 0 {
+                        ns
+                    } else {
+                        id.ns
+                    };
+                    for i in 0..core::Core::functions().len {
+                        let sf = core::Core::functions()[i];
+                        if sf.name == id.name && sf.ns == qns && (sf.is_spec || sf.is_proof || sf.is_property || sf.is_by_only)
+                            && !(sf.is_spec && !sf.is_proof && sf.body >= 0 && core::len(sf.generics) == 0) {
+                            return false;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(nid) {
+        c => if !x_runnable(c, ns, fields) {
+            ok = false;
+        }
+    };
+    return ok;
+}
+
+// Spec code's integers and reals, exact where it runs (proofs §4.6).
+fn spec_exact_lower() {
+    var xs = XState {};
+    let n = core::Core::functions().len;
+    for f in 0..n {
+        let sf = core::Core::functions()[f];
+        if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only || sf.is_extern || sf.body < 0 {
+            continue;
+        }
+        x_env_trim(xs, 0);
+        xs.meta[3] = 0;
+        for i in 0..core::len(sf.params) {
+            let p = core::Core::params()[core::at(sf.params, i)];
+            x_env_push(xs, p.name, x_st_of(p.ty));
+        }
+        xs.meta[0] = sf.ns;
+        xs.meta[1] = -1;
+        x_walk(xs, sf.body);
+    }
+}

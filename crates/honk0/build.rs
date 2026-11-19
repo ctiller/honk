@@ -137,10 +137,12 @@ fn generate_jit_runtime(manifest_dir: &Path, tcc_build: &Path, tcc_stage: &Path)
             "native.rs",
             "catch.rs",
             "coverage.rs",
+            "exact.rs",
+            "exact_real.rs",
         ],
     );
     let runtime_threads_h = join_chunks(manifest_dir, &["threads.rs"]);
-    let runtime_ext_h = join_chunks(manifest_dir, &["ext.rs", "catch_ext.rs"]);
+    let runtime_ext_h = join_chunks(manifest_dir, &["ext.rs", "catch_ext.rs", "exact_ext.rs"]);
     let runtime_os_h = join_chunks(manifest_dir, &["os_core.rs", "os_net.rs", "os_process.rs"]);
 
     let c_headers_text = fs::read_to_string(manifest_dir.join("src/runtime/c_headers.rs")).unwrap();

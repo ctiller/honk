@@ -307,6 +307,7 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
 pub fn erase_proofs(ast: &mut Ast) {
     connect_demands_and_by_blocks(ast);
     check_tracked_linear_obligations(ast);
+    crate::spec_types::check_ghost_types(ast);
 
     let spec_field_names: HashSet<String> = ast
         .structs
@@ -480,6 +481,8 @@ pub fn erase_proofs(ast: &mut Ast) {
     }
 
     crate::runtime_contracts::lower(ast, &spec_field_names);
+    // Spec code's integers and reals, exact where it runs (proofs §4.6).
+    crate::spec_exact::lower(ast);
     for sf in &mut ast.functions {
         sf.contracts.clear();
         sf.by_block = None;
