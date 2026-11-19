@@ -64,9 +64,11 @@ Array types provide built-in properties (`.len`, `.cap`) and operations that can
 
 Validation failure returns an empty container and `false`, preventing
 unverified pointers or partial structures from escaping. So
-`from_bytes<T[>..]>` whose `T` holds a plain or pool-relative reference,
-or `from_bytes<T[>..<]>` whose `T` holds a relative one, is a compile
-error. Success constructs an
+`from_bytes<T[>..]>` whose `T` (at any depth of fields, nested arrays, or
+variant payloads) holds a plain reference, a pool-relative reference, or a
+self-relative reference whose pointee is neither the element type `T` nor one
+of its variants, or `from_bytes<T[>..<]>` whose `T` holds a relative
+reference, is a compile error. Success constructs an
 independently owned copy.
 
 ## Standard library
