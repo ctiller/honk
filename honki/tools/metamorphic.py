@@ -21,6 +21,10 @@ changes is printed. Exit status 1 when one does.
   rename   every parameter name renamed throughout the file; same status
            and message, the names mapped back
 
+A difference tests/baseline/metamorphic.txt lists (`<transform>: <case>
+<finding>`) is known; the run fails on an unlisted one, on a listed one
+that no longer differs, and on an entry whose finding is gone.
+
 usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
 Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
 HONK_CAPPED is set: every run on this host is capped (rules/README.md).
@@ -380,6 +384,25 @@ def same(mode, a, b):
     return a == b
 
 
+KNOWN = R / "tests/baseline/metamorphic.txt"
+
+
+def load_known():
+    """The listed differences, {(transform, case)}, and how many entries
+    are malformed or cite a finding that is gone."""
+    known, bad = set(), 0
+    for n, line in enumerate(KNOWN.read_text().splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"(\w+): (\S+) (docs/findings/\S+\.md)", line.strip())
+        if not m or m.group(1) not in TRANSFORMS or not (R / m.group(3)).exists():
+            print(f"{KNOWN.relative_to(R)}:{n}: bad entry (`<transform>: <case> <finding>`, the finding present): {line}")
+            bad += 1
+            continue
+        known.add((m.group(1), m.group(2)))
+    return known, bad
+
+
 def main(argv):
     if not os.environ.get("HONK_CAPPED"):
         cap = R / "build/cap.sh"
@@ -428,15 +451,24 @@ def main(argv):
         with ThreadPoolExecutor(jobs) as ex:
             base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
             got = list(ex.map(lambda w: verdict(honki, w[2], tmp / w[0]), work))
-        diffs = 0
+        known, bad = load_known()
+        diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
         for (t, c, f), v in zip(work, got):
             counts[t] += 1
-            if not same(MODE[t], base[c], v):
+            key = (t, str(c.relative_to(R)))
+            if same(MODE[t], base[c], v):
+                if key in known:
+                    gone += 1
+                    print(f"LISTED BUT SAME {t} {key[1]} (remove it from {KNOWN.relative_to(R)})")
+            elif key in known:
+                listed += 1
+            else:
                 diffs += 1
-                print(f"DIFF {t} {c.relative_to(R)}\n  orig: rc={base[c][0]} {base[c][1]}\n  {t}: rc={v[0]} {v[1]}")
-        print(f"{len(cases)} cases; " + ", ".join(f"{t} {counts[t]}" for t in only) + f"; {diffs} differ")
-        return 1 if diffs else 0
+                print(f"DIFF {t} {key[1]}\n  orig: rc={base[c][0]} {base[c][1]}\n  {t}: rc={v[0]} {v[1]}")
+        print(f"{len(cases)} cases; " + ", ".join(f"{t} {counts[t]}" for t in only)
+              + f"; {diffs} differ unlisted, {listed} listed, {gone} listed but same, {bad} bad entries")
+        return 1 if diffs or gone or bad else 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
