@@ -7,6 +7,7 @@
 //! installation; their original templates are removed before typechecking.
 
 mod ambient;
+mod pool_bindings;
 mod rename;
 mod spec;
 mod util;

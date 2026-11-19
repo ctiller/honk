@@ -108,15 +108,19 @@ impl Ctx<'_> {
     pub fn ambient_pool(&self, n: NodeId) -> Option<String> {
         let NodeKind::WithExpr {
             handler_name,
-            is_inline: false,
+            is_inline,
             ..
         } = &self.ast.nodes[n].kind
         else {
             return None;
         };
-        let h = crate::lower_effects::named_handler(self.ast, handler_name)?;
-        let hd = &self.ast.handlers[h];
-        let cap = crate::lower_effects::effect_qname(self.ast, &hd.effect_name, &hd.ns);
+        let cap = if *is_inline {
+            crate::lower_effects::effect_qname(self.ast, handler_name, "")
+        } else {
+            let h = crate::lower_effects::named_handler(self.ast, handler_name)?;
+            let hd = &self.ast.handlers[h];
+            crate::lower_effects::effect_qname(self.ast, &hd.effect_name, &hd.ns)
+        };
         let (leaf, ns, _) = split_name(&cap, "");
         let c = *self.ast.find_ns(ns)?.effect_map.get(leaf)?;
         self.ast.effects[c]
@@ -329,7 +333,8 @@ impl Ctx<'_> {
             orig: cap_q.clone(),
             pools: Default::default(),
         });
-        let own: Env = Env::from([("Self".to_string(), k)]);
+        let bindings = self.inline_pool_bindings(k, cap_id, &inline_members);
+        let own: Env = Env::from([("Self".to_string(), k), (cap_q.clone(), k)]);
         if let Some(c) = cap_id {
             let c2 = self.own_cap(c, k, &own);
             self.insts[k].cap = c2.clone();
@@ -343,6 +348,16 @@ impl Ctx<'_> {
             self.walk(m.body, &members_env);
             let pool = super::spec::storage(k, &m.name);
             self.show(pool, format!("{g}.{}", m.name));
+        }
+        let mut entry = Vec::new();
+        for (member, value, t) in bindings {
+            let global = super::spec::storage(k, &member);
+            let t = self.subst(t, &own);
+            let value = crate::clone::clone_tree(self.ast, value);
+            entry.push(self.bind_pool(global, format!("{g}.{member}"), cap_q.clone(), t, value));
+        }
+        if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[body].kind {
+            stmts.splice(0..0, entry);
         }
         let mut inner = env.clone();
         inner.insert(g, k);

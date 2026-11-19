@@ -527,20 +527,7 @@ impl Ctx<'_> {
         let mut entry = Vec::new();
         for (member, path, global, t) in bindings {
             let t = self.subst(t, &env);
-            let init = empty_like(self.ast, hd.members[0].body);
-            self.hoist(global.clone(), Some(t), init);
-            self.show(global.clone(), format!("{g}.{member}"));
-            let local = format!("{global}__b");
-            self.show(local.clone(), format!("{g}.{member}"));
-            self.ast
-                .surface
-                .pool_capabilities
-                .insert(global.clone(), cap_q.clone());
-            self.ast
-                .surface
-                .borrowed_pools
-                .insert(local.clone(), global);
-            let line = self.ast.nodes[init].line;
+            let line = self.ast.nodes[hd.members[0].body].line;
             let path = path.replacen(&format!("__i{k}_"), &format!("__i{k}_arg_"), 1);
             let mut parts = path.split('.');
             let mut value = self.ast.new_node(
@@ -561,23 +548,7 @@ impl Ctx<'_> {
                     line,
                 );
             }
-            let decl = self.ast.new_node(
-                NodeKind::VarDecl {
-                    is_var: false,
-                    is_const: false,
-                    is_global: false,
-                    is_pub: false,
-                    by_ref: false,
-                    results: false,
-                    names: vec![local],
-                    ns: String::new(),
-                    ty: None,
-                    inits: vec![value],
-                    doc: String::new(),
-                },
-                line,
-            );
-            entry.push(decl);
+            entry.push(self.bind_pool(global, format!("{g}.{member}"), cap_q.clone(), t, value));
         }
         let mut h2 = hd.clone();
         h2.name = format!("{}__i{k}", hd.name);
@@ -607,7 +578,7 @@ impl Ctx<'_> {
     }
 
     /// A typed global identity emitted as a region-bound reference slot.
-    fn hoist(&mut self, gname: String, ty: Option<TypeId>, init: NodeId) {
+    pub(super) fn hoist(&mut self, gname: String, ty: Option<TypeId>, init: NodeId) {
         let line = self.ast.nodes[init].line;
         let decl = self.ast.new_node(
             NodeKind::VarDecl {
