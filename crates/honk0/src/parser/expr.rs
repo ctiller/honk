@@ -200,22 +200,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let line = self.loc();
         self.advance();
         if self.lex.token == TType::Let {
-            self.advance();
-            let p = self.parse_destructure();
-            self.expect_context(TType::Assign, "if let");
-            let e = self.parse_expr_no_struct_lit();
-            let then_b = self.parse_block_expr();
-            let else_b = if self.lex.token == TType::Else {
-                self.advance();
-                if self.lex.token == TType::If {
-                    Some(self.parse_if())
-                } else {
-                    Some(self.parse_block_expr())
-                }
-            } else {
-                None
-            };
-            return self.if_let(&p, e, then_b, else_b, line);
+            return self.parse_if_let(line);
         }
         let cond = self.parse_expr_no_struct_lit();
         let then_b = self.parse_block_expr();
@@ -249,16 +234,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             false
         };
-        let mut pattern_decls = Vec::new();
-        let var = if self.starts_destructure() {
-            // `for Point { x, y } in …` (§6.5).
-            let p = self.parse_destructure();
-            let (t, decls) = self.for_pattern(&p);
-            pattern_decls = decls;
-            t
-        } else {
-            self.expect_ident_context("for binding")
-        };
+        let (var, pattern_decls) = self.parse_for_binder();
         let (mut var_type, mut idx_var, mut idx_type) = (None, String::new(), None);
         let mut idx_at = line;
         if self.lex.token == TType::Colon {

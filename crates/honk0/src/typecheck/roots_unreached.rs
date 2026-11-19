@@ -391,7 +391,10 @@ impl<'a> TypeCheck<'a> {
     /// its default there first. A default that calls or constructs is checked
     /// at the calls alone: what it calls may need a call's context (a
     /// capability member, a handler, a cycle through defaults).
+    /// The unreached functions' checks end before it, so no `return … from`
+    /// is taken as foreign any more.
     pub fn check_decl_defaults(&mut self) {
+        self.foreign_returns = false;
         if !self.ast.diagnostics.is_empty() {
             return;
         }

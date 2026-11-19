@@ -643,7 +643,6 @@ impl<'a> TypeCheck<'a> {
             self.check_root(|tc| tc.check_unreached(i), true);
             i += 1;
         }
-        self.foreign_returns = false;
         self.check_decl_defaults();
         let mut exportcount = 0;
         for sf in 0..self.ast.functions.len() {

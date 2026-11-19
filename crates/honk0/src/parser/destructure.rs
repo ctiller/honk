@@ -545,11 +545,35 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.ast.finish(m, self.prev_loc())
     }
 
-    /// `for p in …`: the binder the loop takes, and the declarations its
-    /// body starts with.
-    pub fn for_pattern(&mut self, p: &DPat) -> (String, Vec<NodeId>) {
+    /// A `for` binder (§6.5): the name the loop binds, and the declarations
+    /// its body starts with (those of a pattern's binders).
+    pub fn parse_for_binder(&mut self) -> (String, Vec<NodeId>) {
+        if !self.starts_destructure() {
+            return (self.expect_ident_context("for binding"), Vec::new());
+        }
+        let p = self.parse_destructure();
         let t = self.temp_name();
-        let decls = self.binder_decls(p, &t, false);
+        let decls = self.binder_decls(&p, &t, false);
         (t, decls)
+    }
+
+    /// `if let p = e { … } else …`, after the `if`.
+    pub fn parse_if_let(&mut self, line: Line) -> NodeId {
+        self.advance();
+        let p = self.parse_destructure();
+        self.expect_context(TType::Assign, "if let");
+        let e = self.parse_expr_no_struct_lit();
+        let then_b = self.parse_block_expr();
+        let else_b = if self.lex.token == TType::Else {
+            self.advance();
+            if self.lex.token == TType::If {
+                Some(self.parse_if())
+            } else {
+                Some(self.parse_block_expr())
+            }
+        } else {
+            None
+        };
+        self.if_let(&p, e, then_b, else_b, line)
     }
 }

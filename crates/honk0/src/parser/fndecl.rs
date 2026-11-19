@@ -606,10 +606,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut caps: Vec<(usize, String)> = Vec::new();
         let mut ns = self.current_ns.clone();
         loop {
-            if !is_global && self.lex.token == TType::Lt {
-                if let Some(t) = self.parse_declcap() {
-                    caps.push((names.len(), t));
-                }
+            if !is_global
+                && self.lex.token == TType::Lt
+                && let Some(t) = self.parse_declcap()
+            {
+                caps.push((names.len(), t));
             }
             names_at.push(self.loc());
             if is_global {
