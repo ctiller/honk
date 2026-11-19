@@ -197,9 +197,7 @@ impl<'a> Bce<'a> {
     }
 
     pub fn in_checkfree_span(&self, l: Line) -> bool {
-        self.checkfree_spans
-            .iter()
-            .any(|sp| sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi)
+        self.checkfree_spans.iter().any(|sp| sp.contains(l))
     }
 
     pub fn expr_text(&self, n: NodeId) -> String {
@@ -223,10 +221,10 @@ impl<'a> Bce<'a> {
     pub fn kept_in_checkfree_at(&mut self, l: Line, why: &str, what: Option<&str>) {
         let mut chosen: Option<&Span> = None;
         for sp in &self.checkfree_spans {
-            if sp.file == l.file_idx && l.line >= sp.lo && l.line <= sp.hi {
+            if sp.contains(l) {
                 match chosen {
                     Some(cur) => {
-                        if sp.hi - sp.lo < cur.hi - cur.lo {
+                        if sp.size() < cur.size() {
                             chosen = Some(sp);
                         }
                     }
@@ -247,6 +245,9 @@ impl<'a> Bce<'a> {
             "abortfree"
         };
         let msg = match (self.ast.surface.checkfree_bodies.get(qname), what) {
+            _ if sp.block => {
+                format!("a block verified({property}) fn {qname} calls keeps a bounds check: {why}")
+            }
             (Some(body), Some(what)) => format!("{body} keeps a bounds check: {what}: {why}"),
             (Some(body), None) => format!("{body} keeps a bounds check: {why}"),
             (None, _) => format!("verified({property}) fn {qname} keeps a bounds check: {why}"),

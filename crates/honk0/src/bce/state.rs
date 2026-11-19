@@ -7,8 +7,30 @@ use crate::diag::Line;
 pub struct Span {
     pub sf: FnId,
     pub file: usize,
-    pub lo: usize,
-    pub hi: usize,
+    /// First and last (line, column) covered.
+    pub lo: (usize, usize),
+    pub hi: (usize, usize),
+    /// A block literal `sf` calls, judged on its own body (proofs §4.1).
+    pub block: bool,
+}
+
+impl Span {
+    pub fn contains(&self, l: crate::diag::Line) -> bool {
+        let at = (l.line, l.col);
+        self.file == l.file_idx && at >= self.lo && at <= self.hi
+    }
+
+    /// Lines, then columns, covered: the innermost of nested spans is the
+    /// smallest.
+    pub fn size(&self) -> (usize, usize) {
+        let lines = self.hi.0 - self.lo.0;
+        let cols = if lines == 0 {
+            self.hi.1.saturating_sub(self.lo.1)
+        } else {
+            usize::MAX
+        };
+        (lines, cols)
+    }
 }
 
 #[derive(Debug, Clone)]

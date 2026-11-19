@@ -484,18 +484,30 @@ impl<'a> TypeCheck<'a> {
         if let Some(t) = self.text_fn() {
             let writer_is_cf = writer.is_some_and(|w| self.ast.functions[w].checkfree);
             if Some(t) != writer && self.ast.functions[t].checkfree && !writer_is_cf {
-                let t_qname = &self.ast.functions[t].name;
-                let writer_desc = writer
-                    .map(|w| {
-                        let kind = if self.ast.surface.programs.contains_key(&w) {
-                            "program"
-                        } else {
-                            "fn"
-                        };
-                        format!("{kind} {}", self.ast.functions[w].name)
-                    })
-                    .unwrap_or_else(|| "a global initializer".to_string());
-                self.error(c, format!("verified(abortfree) fn {t_qname} calls a block written in {writer_desc}, which is not abortfree: the bounds checks left in it would run inside {t_qname} (§4.1)"));
+                // A block literal is judged on its own body (proofs §4.1):
+                // the evidence it uses, and its bounds checks (§10.5).
+                let orig = crate::clone::origin_of(self.ast, fv);
+                let tsf = &self.ast.functions[t];
+                let property = if !tsf.verified_props.iter().any(|p| p == "abortfree")
+                    && tsf.verified_props.iter().any(|p| p == "total")
+                {
+                    "total"
+                } else {
+                    "abortfree"
+                };
+                if let Some(&(at, e)) = self
+                    .ast
+                    .surface
+                    .block_evidence
+                    .get(&orig)
+                    .and_then(|uses| uses.first())
+                {
+                    self.error_line(at, format!("verified({property}) forbids {e}"));
+                }
+                let entry = (t, self.ast.nodes[fv].line, self.ast.nodes[fv].end);
+                if !self.ast.surface.checkfree_blocks.contains(&entry) {
+                    self.ast.surface.checkfree_blocks.push(entry);
+                }
             }
         }
         let mut f = Frame::new();

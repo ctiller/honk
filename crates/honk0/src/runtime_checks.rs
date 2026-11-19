@@ -485,6 +485,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         twins: HashMap::new(),
         errors: Vec::new(),
     };
+    evidence::record_block_evidence(ast);
     let nfns = ast.functions.len();
     for fid in 0..nfns {
         checks.forbidden_evidence(ast, fid);
@@ -512,16 +513,8 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     }
     measures::lower(&mut checks, ast, nfns);
     for (at, message) in std::mem::take(&mut checks.errors) {
-        let mut line = ast.nodes[at].line;
+        let line = evidence::evidence_line(ast, at);
         let end = ast.nodes[at].end;
-        // `::sorry()` is reported at the name it reaches (language §11.1).
-        if let NodeKind::Call { callee, .. } = &ast.nodes[at].kind
-            && let NodeKind::Ident { name, .. } = &ast.nodes[*callee].kind
-            && name.starts_with("::")
-            && ast.nodes[*callee].line == line
-        {
-            line.col += 2;
-        }
         ast.report(Diagnostic {
             file_idx: line.file_idx,
             line: line.line,

@@ -75,8 +75,18 @@ impl<'a> Bce<'a> {
             self.checkfree_spans.push(Span {
                 sf: sf_idx,
                 file,
-                lo,
-                hi,
+                lo: (lo, 0),
+                hi: (hi, usize::MAX),
+                block: false,
+            });
+        }
+        for &(sf, lo, hi) in &self.ast.surface.checkfree_blocks {
+            self.checkfree_spans.push(Span {
+                sf,
+                file: lo.file_idx,
+                lo: (lo.line, lo.col),
+                hi: (hi.line, hi.col),
+                block: true,
             });
         }
     }

@@ -7,6 +7,7 @@
 
 use crate::ast::*;
 use crate::clone::children;
+use crate::diag::Line;
 
 use super::Checks;
 
@@ -146,4 +147,81 @@ pub(crate) fn abortfree_property(f: &SFunction) -> Option<&'static str> {
         return Some("total");
     }
     Some("abortfree")
+}
+
+/// Where the evidence call `at` is reported: at the name it reaches, past a
+/// leading `::` (language §11.1).
+pub(crate) fn evidence_line(ast: &Ast, at: NodeId) -> Line {
+    let mut line = ast.nodes[at].line;
+    if let NodeKind::Call { callee, .. } = &ast.nodes[at].kind
+        && let NodeKind::Ident { name, .. } = &ast.nodes[*callee].kind
+        && name.starts_with("::")
+        && ast.nodes[*callee].line == line
+    {
+        line.col += 2;
+    }
+    line
+}
+
+/// Records, for every block literal in an executable function, the
+/// `runtime_check()` and `sorry` evidence its body uses: a
+/// `verified(abortfree)` function that calls the block forbids it (proofs
+/// §4.1: block literals are judged on their own body).
+pub(super) fn record_block_evidence(ast: &mut Ast) {
+    let mut found = Vec::new();
+    for sf in &ast.functions {
+        let Some(body) = sf.body else { continue };
+        if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
+            continue;
+        }
+        let shadowed: Vec<String> = sf.generics.iter().map(|g| g.name.clone()).collect();
+        find_blocks(ast, body, &shadowed, &mut found);
+    }
+    ast.surface.block_evidence = found.into_iter().collect();
+}
+
+fn find_blocks(
+    ast: &Ast,
+    id: NodeId,
+    shadowed: &[String],
+    found: &mut Vec<(NodeId, Vec<(Line, &'static str)>)>,
+) {
+    match &ast.nodes[id].kind {
+        NodeKind::FnDecl(_) => return,
+        NodeKind::FunVal { body, .. } => {
+            let mut uses = Vec::new();
+            block_uses(ast, *body, shadowed, &mut uses);
+            if !uses.is_empty() {
+                found.push((id, uses));
+            }
+        }
+        _ => {}
+    }
+    children(ast, id, |c| find_blocks(ast, c, shadowed, found));
+}
+
+fn block_uses(ast: &Ast, id: NodeId, shadowed: &[String], uses: &mut Vec<(Line, &'static str)>) {
+    let by_blocks: Vec<NodeId> = match &ast.nodes[id].kind {
+        NodeKind::FnDecl(_) => return,
+        NodeKind::Call { callee, .. } => {
+            if super::is_runtime_check_name(&ast.nodes[*callee].kind) {
+                uses.push((evidence_line(ast, id), "runtime_check"));
+            }
+            Vec::new()
+        }
+        NodeKind::AssertStmt { by_block, .. } => by_block.iter().copied().collect(),
+        NodeKind::ProofBy { by_block, .. } => vec![*by_block],
+        NodeKind::CalcStmt(steps) => steps.iter().filter_map(|s| s.by_block).collect(),
+        _ => Vec::new(),
+    };
+    for b in by_blocks {
+        if let NodeKind::Block { stmts, tail, .. } = &ast.nodes[b].kind {
+            for &st in stmts.iter().chain(tail.iter()) {
+                if evidence(ast, st, shadowed) == Some("sorry") {
+                    uses.push((evidence_line(ast, st), "sorry"));
+                }
+            }
+        }
+    }
+    children(ast, id, |c| block_uses(ast, c, shadowed, uses));
 }
