@@ -36,15 +36,37 @@ impl<'a> TypeCheck<'a> {
         } else {
             usize::MAX
         };
+        // A store a callee made after its shrink, or on no path to it, is
+        // not before this one.
+        let mut later = Vec::new();
         if is_known && let Some(os) = &self.callorder.classorigins {
             let mut b = self.callorder.classbase;
             for (k, &origin) in os.iter().enumerate() {
-                if origin < 0 || (origin as usize) < self.callorder.before {
+                if origin < 0 || !self.callorder.after(origin as usize) {
                     b = b.max(self.callorder.classbase + k + 1);
+                } else {
+                    later.push(self.callorder.classbase + k);
                 }
             }
             if before <= self.callorder.classbase + os.len() {
                 before = before.min(b);
+            }
+        }
+        let mut skip = Vec::new();
+        if is_known && before != usize::MAX {
+            for m in 0..before {
+                let hidden = later.contains(&m)
+                    || self
+                        .holder_flow
+                        .class_hits
+                        .get(&(s, m))
+                        .is_some_and(|hits| {
+                            hits.iter()
+                                .all(|&i| self.store_hidden(i) || self.stored_later(i))
+                        });
+                if hidden {
+                    skip.push(m);
+                }
             }
         }
 
@@ -80,7 +102,18 @@ impl<'a> TypeCheck<'a> {
                 && (bound.is_none() || self.type_eq(b.unwrap(), bound.unwrap()))
             {
                 let e = &mut self.ast.fnspecs[s].record.shrink_orders[idx];
-                e.before = e.before.max(before);
+                // Before either shrink on some path: before the pair.
+                let merged = e.before.max(before);
+                let ahead = |m: usize, b: usize, sk: &[usize]| m < b && !sk.contains(&m);
+                let mut maybe: Vec<usize> = e.skip.iter().chain(&skip).copied().collect();
+                if merged != usize::MAX {
+                    maybe.extend(e.before.min(before)..merged);
+                }
+                maybe.sort_unstable();
+                maybe.dedup();
+                maybe.retain(|&m| !ahead(m, e.before, &e.skip) && !ahead(m, before, &skip));
+                e.skip = maybe;
+                e.before = merged;
                 e.kills.retain(|k| kills.contains(k));
                 return;
             }
@@ -91,6 +124,7 @@ impl<'a> TypeCheck<'a> {
             external,
             bound,
             before,
+            skip,
             kills,
         });
     }

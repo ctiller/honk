@@ -425,13 +425,18 @@ impl<'a> TypeCheck<'a> {
                         before: order.before,
                         classorigins: Some(classorigins.clone()),
                         classbase,
+                        skip: order.skip.clone(),
                     };
                     // The callee empties these after the stores it made
                     // before the shrink: the kill follows those (§5.1).
                     let kill_at = storesbase
                         + origins
                             .iter()
-                            .rposition(|&o| o >= 0 && (o as usize) < order.before)
+                            .rposition(|&o| {
+                                o >= 0
+                                    && (o as usize) < order.before
+                                    && !order.skip.contains(&(o as usize))
+                            })
                             .map_or(0, |i| i + 1);
                     for (p, path) in &order.kills {
                         self.process_arg_kill(

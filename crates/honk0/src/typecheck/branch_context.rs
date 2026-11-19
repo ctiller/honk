@@ -155,4 +155,46 @@ impl TypeCheck<'_> {
             }
         }
     }
+
+    /// What each named variable holds at a branch's entry: a branch not
+    /// reached from an earlier one starts from it, not from what that one
+    /// stored (language §5.1 "along all paths", §9.2 "on every return
+    /// path").
+    pub(super) fn save_contents(&mut self) -> Vec<(VarDefId, Roots)> {
+        let mut out = Vec::new();
+        let top = self.frames.len() as isize - 1;
+        let spec = self.cur_real_frame().spec;
+        self.each_named_var(top, spec, |tc, i| {
+            let v = tc.vars[i];
+            out.push((v, tc.ast.vardefs[v].contents.clone()));
+        });
+        out
+    }
+
+    pub(super) fn restore_contents(&mut self, saved: &[(VarDefId, Roots)]) {
+        for (v, c) in saved {
+            self.ast.vardefs[*v].contents = c.clone();
+        }
+    }
+
+    /// After the branches of an if or match: what any of them stored is
+    /// held. `acc` gathers the branches' contents, those of `saved`'s
+    /// variables.
+    pub(super) fn gather_contents(
+        &self,
+        acc: &mut Vec<(VarDefId, Roots)>,
+        saved: &[(VarDefId, Roots)],
+    ) {
+        if acc.is_empty() {
+            acc.extend(
+                saved
+                    .iter()
+                    .map(|(v, _)| (*v, self.ast.vardefs[*v].contents.clone())),
+            );
+            return;
+        }
+        for (v, c) in acc.iter_mut() {
+            c.add_roots(&self.ast.vardefs[*v].contents);
+        }
+    }
 }

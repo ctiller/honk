@@ -566,6 +566,7 @@ impl<'a> TypeCheck<'a> {
             self.joinpath = Some(thenb);
         }
         let then_lo = self.storeevents.len();
+        let entry_contents = self.save_contents();
         let tv = self.check_block_val(thenb, expected, wantvalue);
         self.argpath = saved_arg;
         self.joinpath = saved_join;
@@ -578,6 +579,9 @@ impl<'a> TypeCheck<'a> {
 
         let aflow = self.save_flow();
         self.restore_flow(&entry);
+        let mut gathered = Vec::new();
+        self.gather_contents(&mut gathered, &entry_contents);
+        self.restore_contents(&entry_contents);
         let mut ev = self.void_val();
         self.narrow_cond(cond, false);
 
@@ -605,6 +609,8 @@ impl<'a> TypeCheck<'a> {
             self.error(x, "an if used as a value requires an else branch");
         }
         self.holder_flow.branch_hidden.truncate(hidden_mark);
+        self.gather_contents(&mut gathered, &entry_contents);
+        self.restore_contents(&gathered);
         if let Some(eb) = elseb {
             self.ast.nodes[eb].expr_type = Some(ev.ty.unwrap_or(self.ast.void_type));
         }

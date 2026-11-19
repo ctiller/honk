@@ -66,6 +66,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn add_store_event(&mut self, e: StoreEvent) {
+        let at = self.storeevents.len();
         self.push_store_event(e.clone());
         self.madestores.push(e.clone());
         self.note_slot_store(&e);
@@ -116,13 +117,16 @@ impl<'a> TypeCheck<'a> {
                 break;
             }
         }
-        if let Some(m) = found {
-            origin(self, m);
-            return;
-        }
-        self.ast.fnspecs[spec].record.class_events.push(e);
-        let last = self.ast.fnspecs[spec].record.class_events.len() - 1;
-        origin(self, last);
+        let m = found.unwrap_or_else(|| {
+            self.ast.fnspecs[spec].record.class_events.push(e);
+            self.ast.fnspecs[spec].record.class_events.len() - 1
+        });
+        origin(self, m);
+        self.holder_flow
+            .class_hits
+            .entry((spec, m))
+            .or_default()
+            .push(at);
     }
 
     pub fn note_slot_store(&mut self, e: &StoreEvent) {
