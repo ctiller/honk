@@ -204,7 +204,7 @@ impl<'a> TypeCheck<'a> {
                     if !is_int_t(&self.ast.types[lt]) || !is_int_t(&self.ast.types[rt]) {
                         if !trial {
                             let (lts, rts) = (self.type_str(lt), self.type_str(rt));
-                            self.error(b, format!("bitwise operator requires integer operands, got {lts} and {rts}"));
+                            self.error_line(self.ast.nodes[b].line, format!("bitwise operator requires integer operands, got {lts} and {rts}"));
                         }
                         return Val::default();
                     }

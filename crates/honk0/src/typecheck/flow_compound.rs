@@ -68,7 +68,11 @@ impl<'a> TypeCheck<'a> {
         } else {
             let op_name = op.name();
             let ts = self.type_str(st);
-            self.error(a, format!("operator {op_name} cannot be applied to {ts}"));
+            let message = format!("operator {op_name} cannot be applied to {ts}");
+            if isbit {
+                self.error_line(self.ast.nodes[a].line, message);
+            }
+            self.error(a, message);
         }
     }
 
