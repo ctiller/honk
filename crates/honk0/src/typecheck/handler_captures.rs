@@ -3,23 +3,23 @@ use super::state::*;
 use crate::ast::*;
 
 impl TypeCheck<'_> {
-    pub fn preserve_handler_captures(&self, sf: FnId, site: &mut DeclSite) {
-        let Some(source) = self.ast.functions[sf].handled_original else {
-            return;
-        };
+    pub fn handler_capture_site(&self, sf: FnId) -> Option<usize> {
+        let source = self.ast.functions[sf].handled_original?;
         if !self.ast.functions[source].is_nested {
-            return;
+            return None;
         }
         let mut env = self.frames.last().and_then(|f| f.lexspec);
-        let original = loop {
+        loop {
             if let Some(&d) = self.declsiteof.get(&(env, source)) {
-                break &self.declsites[d];
+                return Some(d);
             }
-            let Some(parent) = env else {
-                return;
-            };
+            let parent = env?;
             env = self.ast.fnspecs[parent].lex_parent;
-        };
+        }
+    }
+
+    pub fn preserve_handler_captures(&self, original: usize, site: &mut DeclSite) {
+        let original = &self.declsites[original];
         site.vars = original.vars.clone();
         site.local_types = original.local_types.clone();
         // Bound operations and specialized callees are generated at the
