@@ -142,12 +142,12 @@ impl<'a> TypeCheck<'a> {
             && let NodeKind::FunVal { params, .. } = &self.ast.nodes[fv].kind
         {
             let params = params.clone();
+            self.signature_names(&params, &[], &[]);
             for p in &params {
                 if let Some(pty) = p.ty {
                     self.const_names_in(pty);
                 }
             }
-            self.signature_names(&params, &[], &[]);
         }
 
         let saved_results = std::mem::replace(

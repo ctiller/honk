@@ -8,9 +8,11 @@ writes, appends, renames or deletes is then what `read_file`,
 `file_exists`, `is_dir` and `list_dir` see, or whether those still draw
 from the tape.
 
-`tests/stdlib/stdlib_os.honk`, `stdlib_os_replace.honk` and
-`stdlib_os_dirs.honk` read back what they wrote (`true 11 hello`, sorted
-listings), which only the first reading allows; `honki` reports "not
+`tests/stdlib/stdlib_os.honk`, `stdlib_os_replace.honk`,
+`stdlib_os_dirs.honk`, `stdlib_os_errors.honk`, `stdlib_os_stat.honk` and
+`stdlib_fs_disk.honk` read back what they wrote (`true 11 hello`, sorted
+listings, a size, `Exists` over a written file), which only the first
+reading allows; `honki` reports "not
 defined by honki yet" at the first `Fs` call.
 
 Options: the run keeps a file system, seeded by its fixed files (none in

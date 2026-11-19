@@ -1,0 +1,169 @@
+// Stores in a nested function of what its captured variables give, into
+// a variable it captures (language §7.5, §7.8, §9.2): both are variables
+// of functions enclosing it, whose activations nest, so a variable of a
+// function further out, or of the same function in an outer block,
+// outlives the other. A value rooted at a captured variable that does
+// not outlive the destination is an error where it is stored; one rooted
+// at a parameter of an enclosing function is given by that function's
+// callers, and judged there (statestore.honk).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .retroots;
+import .retterms;
+import .statestore;
+import .loopjudge;
+import .blockstore;
+
+// Where the variable declared at token x lies as the function being
+// checked captures it: how many functions out, and its scope in Prog.snaps
+// (0, -1 if it captures none).
+fn capt_pos(g: Prog&, x: i64) -> i64, i64 {
+    var f = g.cur;
+    var level = 1;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let fi = g.fns[f];
+        var i = fi.snap_first + fi.snap_n - 1;
+        while i >= fi.snap_first { if !g.snaps[i].fnv && g.snaps[i].name == x { return level, i; } i--; }
+        f = fi.outer;
+        level++;
+    }
+    return 0, -1;
+}
+
+// Value v stored (by_ref: as the storage it names) into place l, reached
+// from a variable the function being checked captures: what it holds of
+// other captured variables must outlive that variable's storage (or what
+// it names); whether an error was reported.
+fn capt_outlives(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, v: i64, by_ref: bool) -> bool {
+    if failed(g) || g.cur < 0 || g.fns[g.cur].outer < 0 || v < 0 { return false; }
+    let pr = place_root(a, l);
+    if pr < 0 || g.nres[pr] != R_UPVAL || !own_path(g, a, l) { return false; }
+    let ld = g.nx[pr];
+    let ds = g.snaps[g.ncapture[pr]];
+    // (a reference variable stores into what it names)
+    let dd = if ds.is_ref { ds.rdepth } else { ds.depth };
+    if dd < 0 { return false; }
+    let m = g.rtb_n;
+    // (a place bound by reference: its storage; a reference value: what it names)
+    let vt = g.nty[v];
+    let vref = vt >= 0 && (g.types[settle(g, vt)].k == TK.Ref || g.types[settle(g, vt)].k == TK.Opt);
+    if by_ref && is_place(g, a, v) && !g.nref[v] && !vref { own_terms(g, a, v, 0); } else { val_terms(g, a, v, 0); }
+    var bad = -1;
+    var q = m;
+    // (the function that declares the variable: its returns and stores of
+    // it were judged before this store was known; a block runs where it is
+    // written, at the call it is given to, §7.6: [blo, bhi) is the literal
+    // there; a named nested function's stores are judged at its calls,
+    // nestcall.honk)
+    var hf = g.cur;
+    var blo = -1;
+    var bhi = -1;
+    for i in 0..ld {
+        if hf < 0 { continue; }
+        if g.fns[hf].blk < 0 || g.fns[hf].decl < 0 { blo = -2; }
+        else if blo != -2 { blo = a.decls[g.fns[hf].decl].pos; bhi = a.decls[g.fns[hf].decl].end; }
+        hf = g.fns[hf].outer;
+    }
+    while q + 1 < g.rtb_n && bad < 0 {
+        let k = g.rtb[q];
+        if k == RS_CAPT_AT || k == RS_CAPT_HELD {
+            let lx, si = capt_pos(g, g.rtb[q + 1]);
+            if si >= 0 {
+                // (its storage, or the deepest of what it held where the
+                // function was declared: what it is given later is judged
+                // at the function's calls, nestcall.honk)
+                let dx = if k == RS_CAPT_HELD { snap_held(g, si) } else { g.snaps[si].depth };
+                // (a variable of a function nested further in dies first,
+                // unless it is what that function's caller gave it)
+                if (lx < ld && dx >= 1) || (lx == ld && dx > dd) { bad = g.rtb[q + 1]; }
+                else if lx == ld && !ds.is_ref && hf >= 0 && blo >= 0 && !bs_home_live(g, hf) && home_judged(g, a, src, hf, ds.name, ds.offset, dx, g.rtb[q + 1], blo, bhi) { g.rtb_n = m; return true; }
+            }
+        }
+        q += 2;
+    }
+    g.rtb_n = m;
+    if bad < 0 { return false; }
+    kept_error(g, a, src, v, name_text(a, src, bad));
+    return true;
+}
+
+// Value e stored as type dt into a field, element or global (no_gs_store):
+// one that may point into the elements of a grow-shrink array a function
+// it captures declares is never stored (§5.2); whether reported.
+fn capt_gs_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, dt: i64, pos: i64) -> bool {
+    if failed(g) || g.cur < 0 || g.fns[g.cur].outer < 0 || e < 0 || dt < 0 || !holds_view(g, dt) { return false; }
+    let m = g.rtb_n;
+    let dk = g.types[settle(g, dt)].k;
+    let et = g.nty[e];
+    let ek = if et >= 0 { g.types[settle(g, et)].k } else { TK.Unit };
+    // (a place borrowed whole: an element only through an index; a
+    // reference read out of a field or element names what it names)
+    if (dk == TK.Ref || dk == TK.Opt) && is_place(g, a, e) && !g.nref[e] && et >= 0 && ek != TK.Ref && ek != TK.Opt {
+        if !indexed(a, e) { return false; }
+        own_terms(g, a, e, 0);
+    } else { val_terms(g, a, e, 0); }
+    var gs = -1;
+    var other = false;
+    var q = m;
+    while q + 1 < g.rtb_n {
+        let k = g.rtb[q];
+        var mine = false;
+        if k == RS_CAPT_AT {
+            let lx, si = capt_pos(g, g.rtb[q + 1]);
+            if si >= 0 { let t = g.snaps[si].ty; if t >= 0 && g.types[settle(g, t)].k == TK.Arr && g.types[settle(g, t)].b == A_GROWSHRINK && !g.snaps[si].is_ref { mine = true; if gs < 0 { gs = g.rtb[q + 1]; } else if gs != g.rtb[q + 1] { other = true; } } }
+        }
+        if !mine && k != RS_LOOSE { other = true; }
+        q += 2;
+    }
+    g.rtb_n = m;
+    if gs < 0 { return false; }
+    var msg: u8[>..] = [];
+    let nm = name_text(a, src, gs);
+    if other { format(msg, f"storing a reference that may point into {nm}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored"); }
+    else { format(msg, f"storing a reference into {nm}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored"); }
+    error(g, pos, msg);
+    return true;
+}
+
+// Whether place e is reached through an index.
+fn indexed(a: hast::Ast&, e: i64) -> bool {
+    var x = e;
+    for i in 0..64 {
+        match a.nodes[x].e { Index _ => { return true; }, Dot d => { x = d.obj; }, Excl q => { x = q.expr; }, _ => { return false; } }
+    }
+    return true;
+}
+
+// The depth of the deepest root what snapshot scope si holds (or names).
+fn snap_held(g: Prog&, si: i64) -> i64 {
+    let s = g.snaps[si];
+    var d = s.rdepth;
+    if s.rname2 != -2 && s.rdepth2 > d { d = s.rdepth2; }
+    var x = if s.is_ref { -1 } else { s.xr };
+    while x >= 0 { if g.xroots[x] > d { d = g.xroots[x]; } x = g.xroots[x + 2]; }
+    return d;
+}
+
+// Function hf's returns and stores of what its variable declared at token
+// x (at frame offset off) holds, judged before a block written at [blo,
+// bhi) in it stored into x a value rooted at its variable y, at depth dy:
+// each the store may reach is reported if y does not outlive where it puts
+// it (§9.2); whether one was.
+fn home_judged(g: Prog&, a: hast::Ast&, src: const u8[:], hf: i64, x: i64, off: i64, dy: i64, y: i64, blo: i64, bhi: i64) -> bool {
+    var q = 0;
+    while q + 4 < g.hjud.len {
+        if g.hjud[q] == hf && g.hjud[q + 1] == x && may_follow(g, a, off, blo, bhi, g.hjud[q + 3]) {
+            var m: u8[>..] = [];
+            if g.hjud[q + 2] == LJ_RETURN && dy >= 1 { format(m, f"returning a reference rooted in {name_text(a, src, y)}, which dies with this function"); }
+            else if g.hjud[q + 2] == LJ_STORE && dy > g.hjud[q + 4] { format(m, f"storing a reference rooted at {name_text(a, src, y)}, which does not outlive the destination"); }
+            if m.len > 0 { error(g, g.hjud[q + 3], m); return true; }
+        }
+        q += 5;
+    }
+    return false;
+}

@@ -324,6 +324,8 @@ pub struct VarDef {
     pub nonneg: bool,
     pub nonneg_from: Option<VarDefId>,
     pub const_lit: bool,
+    /// Checked integer value of a let, including annotated storage types.
+    pub const_int: bool,
     pub const_uns: bool,
     pub const_val: i64,
     pub const_not: bool,

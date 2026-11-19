@@ -576,6 +576,9 @@ impl<'a> TypeCheck<'a> {
         what: &'static str,
         f: &mut F,
     ) {
+        if self.ast.nodes[n].const_size.is_some() {
+            return;
+        }
         match self.ast.nodes[n].kind {
             NodeKind::Ident { .. } => f(self, n, what),
             NodeKind::Unary { expr, .. } => self.const_expr_names(expr, what, f),

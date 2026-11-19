@@ -257,6 +257,11 @@ GS_API void gs_os_read_stdin(gs_rref out);
 GS_API uint8_t gs_os_read_stdin_max(gs_rref out, int64_t max);
 GS_API int64_t gs_os_arg_count(void);
 GS_API void gs_os_arg(int64_t i, gs_rref out);
+GS_API int64_t gs_os_error_kind(void);
+GS_API int64_t gs_os_error_code(void);
+GS_API uint8_t gs_os_stat(sl_u8 path, uint8_t follow, int64_t *kind, int64_t *size, int64_t *mtime,
+                          int64_t *mode);
+GS_API uint8_t gs_os_current_dir(gs_rref out);
 GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_setenv(sl_u8 name, sl_u8 val);
 GS_API uint8_t gs_os_resource_dir(gs_rref out);

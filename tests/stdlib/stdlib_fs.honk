@@ -1,0 +1,213 @@
+---
+spec: ["docs/design/03.5-platform-effects.md#3.5", "docs/design/03-effects-and-lowering.md#3.1", "docs/design/language/12-builtins-and-stdlib.md#12"]
+expect: "ok"
+stdout: """
+    make_dirs: ok true true
+    make_dirs again: ok
+    make_dirs through a file: Exists
+    copy: ok zzz
+    copy from a missing file: NotFound
+      t/a Dir 0
+      t/a/b Dir 0
+      t/a/b/three File 3
+      t/a/b/two File 2
+      t/a/l Link 0
+      t/a/one File 1
+      t/keep Dir 0
+      t/keep/k File 2
+      t/l2 Link 0
+      t/z File 3
+    walk t: ok
+      u/locked Dir 0
+    walk u: Denied
+    walk a missing tree: NotFound
+    remove t/a: ok false false true
+    remove a link: ok true true
+    remove u/locked: Denied true
+    remove a file: ok false
+    remove a missing tree: NotFound
+    remove t: ok false true
+
+    """
+---
+// stdlib/fs's tree operations reach the file system only through Fs (effects
+// §3.5), so a handler (§3.1) holding an in-memory tree answers them. The tree
+// starts with a directory t/keep holding k, symbolic links t/a/l and t/l2 to
+// it, and a directory u/locked whose listing and removal the handler
+// refuses. A walk lists each directory's entries in name order, a directory
+// before what it holds, and reports a link without entering it; removing
+// t/a, or the link t/l2 itself, removes the link and leaves t/keep/k; the
+// first Err stops a walk or a removal.
+import os;
+import fs;
+import std;
+
+// A file (1), directory (2), or link (3) to the path in data.
+struct node { path: u8[..40] = [], kind: i64 = 0, data: u8[..16] = [] }
+
+fn find(nodes: node[>..<]&, path: const u8[:]) -> i64 {
+    for i in nodes.len { if nodes[i].path[..] == path { return i; } }
+    return -1;
+}
+fn kind_at(nodes: node[>..<]&, path: const u8[:]) -> i64 {
+    let i = find(nodes, path);
+    if i < 0 { return 0; }
+    return nodes[i].kind;
+}
+fn parent(path: const u8[:]) -> const u8[:] {
+    var i = path.len;
+    while i > 0 && path[i - 1] != '/' { i -= 1; }
+    if i == 0 { return path[..0]; }
+    return path[..i - 1];
+}
+// Where a new name can go: its parent is the root or a directory.
+fn room(nodes: node[>..<]&, path: const u8[:]) -> Result<(), IoError> {
+    let p = parent(path);
+    if p.len == 0 || kind_at(nodes, p) == 2 { return Result<(), IoError>.Ok { value: () }; }
+    if kind_at(nodes, p) == 0 { return Result<(), IoError>.Err { error: IoError.NotFound }; }
+    return Result<(), IoError>.Err { error: IoError.NotDir };
+}
+fn add(nodes: node[>..<]&, path: const u8[:], kind: i64, data: const u8[:]) {
+    var n = node { kind: kind };
+    n.path.append(path);
+    n.data.append(data);
+    nodes.push(n);
+}
+fn err(e: IoError) -> Result<(), IoError> { Result<(), IoError>.Err { error: e } }
+fn ok() -> Result<(), IoError> { Result<(), IoError>.Ok { value: () } }
+fn info(nodes: node[>..<]&, i: i64, follow: bool) -> Result<FileInfo, IoError> {
+    if i < 0 { return Result<FileInfo, IoError>.Err { error: IoError.NotFound }; }
+    if follow && nodes[i].kind == 3 { return info(nodes, find(nodes, nodes[i].data[..]), false); }
+    let k = match nodes[i].kind { 1 => FileKind.File, 2 => FileKind.Dir, _ => FileKind.Link };
+    let size = if nodes[i].kind == 1 { nodes[i].data.len } else { 0 };
+    return Result<FileInfo, IoError>.Ok { value: FileInfo { kind: k, size: size, modified_ns: 0, mode: 420 } };
+}
+// The names directly below dir, sorted, one per line.
+fn listing(nodes: node[>..<]&, dir: const u8[:], out: u8[>..]&) {
+    let skip = dir.len + 1;
+    var below: i64[>..] = [];
+    for i in nodes.len {
+        let p = nodes[i].path[..];
+        if p.len > skip && p[..dir.len] == dir && p[dir.len] == '/' && position(p[skip..], '/') < 0 {
+            below.push(i);
+        }
+    }
+    sort(below) { a, b => compare(nodes[a].path[skip..], nodes[b].path[skip..]) < 0 };
+    for i in below { out.append(nodes[i].path[skip..]); out.push('\n'); }
+}
+
+handler Mem(var nodes: node[>..<]) for Fs {
+    fn read_file(path: const u8[:]) {
+        let i = find(nodes, path);
+        if i < 0 { return Result<u8[>..], IoError>.Err { error: IoError.NotFound }; }
+        if nodes[i].kind != 1 { return Result<u8[>..], IoError>.Err { error: IoError.IsDir }; }
+        var out: u8[>..] = [];
+        out.append(nodes[i].data[..]);
+        Result<u8[>..], IoError>.Ok { value: copy(out) }
+    }
+    fn write_file(path: const u8[:], data: const u8[:]) {
+        let i = find(nodes, path);
+        if i >= 0 {
+            if nodes[i].kind != 1 { return err(IoError.IsDir); }
+            nodes[i].data.clear();
+            nodes[i].data.append(data);
+            return ok();
+        }
+        match room(nodes, path) { Ok => {}, Err e => { return err(e.error); } }
+        add(nodes, path, 1, data);
+        ok()
+    }
+    fn write_file_atomic(path: const u8[:], data: const u8[:]) { err(IoError.Denied) }
+    fn append_file(path: const u8[:], data: const u8[:]) { err(IoError.Denied) }
+    fn file_exists(path: const u8[:]) { kind_at(nodes, path) == 1 }
+    fn delete_file(path: const u8[:]) {
+        let i = find(nodes, path);
+        if i < 0 { return err(IoError.NotFound); }
+        if nodes[i].kind == 2 { return err(IoError.IsDir); }
+        nodes.remove_at(i);
+        ok()
+    }
+    fn rename_file(from: const u8[:], to: const u8[:]) { err(IoError.Denied) }
+    fn make_dir(path: const u8[:]) {
+        let k = kind_at(nodes, path);
+        if k == 2 { return ok(); }
+        if k != 0 { return err(IoError.Exists); }
+        match room(nodes, path) { Ok => {}, Err e => { return err(e.error); } }
+        add(nodes, path, 2, "");
+        ok()
+    }
+    fn is_dir(path: const u8[:]) { kind_at(nodes, path) == 2 }
+    fn delete_dir(path: const u8[:]) {
+        if path == "u/locked" { return err(IoError.Denied); }
+        let i = find(nodes, path);
+        if i < 0 { return err(IoError.NotFound); }
+        if nodes[i].kind != 2 { return err(IoError.NotDir); }
+        var names: u8[>..] = [];
+        listing(nodes, path, names);
+        if names.len > 0 { return err(IoError.Other { code: 39 }); }
+        nodes.remove_at(i);
+        ok()
+    }
+    fn list_dir(path: const u8[:]) {
+        if path == "u/locked" { return Result<u8[>..], IoError>.Err { error: IoError.Denied }; }
+        var i = find(nodes, path);
+        if i >= 0 && nodes[i].kind == 3 { i = find(nodes, nodes[i].data[..]); }
+        if i < 0 { return Result<u8[>..], IoError>.Err { error: IoError.NotFound }; }
+        if nodes[i].kind != 2 { return Result<u8[>..], IoError>.Err { error: IoError.NotDir }; }
+        var out: u8[>..] = [];
+        listing(nodes, nodes[i].path[..], out);
+        Result<u8[>..], IoError>.Ok { value: copy(out) }
+    }
+    fn stat(path: const u8[:]) { info(nodes, find(nodes, path), true) }
+    fn lstat(path: const u8[:]) { info(nodes, find(nodes, path), false) }
+}
+
+fn cause(e: IoError) -> const u8[:] {
+    match e { NotFound => "NotFound", Denied => "Denied", Exists => "Exists", IsDir => "IsDir",
+              NotDir => "NotDir", Interrupted => "Interrupted", Other => "Other" }
+}
+fn done(r: Result<(), IoError>) -> const u8[:] { match r { Ok => "ok", Err e => cause(e.error) } }
+fn kind(k: FileKind) -> const u8[:] { match k { File => "File", Dir => "Dir", Link => "Link", Other => "Other" } }
+fn gone(path: const u8[:]) -> bool / { Fs } { match Fs::lstat(path) { Ok => false, Err => true } }
+fn show(label: const u8[:], r: Result<(), IoError>) / { Stdio } { print(f"{label}: {done(r)}"); }
+
+fn seeded() -> node[>..<] {
+    var nodes: node[>..<] = [];
+    add(nodes, "t", 2, "");
+    add(nodes, "t/keep", 2, "");
+    add(nodes, "t/keep/k", 1, "kk");
+    add(nodes, "t/a/l", 3, "t/keep");
+    add(nodes, "t/l2", 3, "t/keep");
+    add(nodes, "u", 2, "");
+    add(nodes, "u/locked", 2, "");
+    add(nodes, "u/locked/f", 1, "f");
+    return nodes;
+}
+
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    with Mem(seeded()) {
+        print(f"make_dirs: {done(make_dirs("t/a/b"))} {Fs::is_dir("t/a")} {Fs::is_dir("t/a/b")}");
+        show("make_dirs again", make_dirs("t/a/b/"));
+        Fs::write_file("t/a/one", "1");
+        Fs::write_file("t/a/b/two", "22");
+        Fs::write_file("t/z", "zzz");
+        show("make_dirs through a file", make_dirs("t/z/q"));
+        let c = done(copy_file("t/z", "t/a/b/three"));
+        match Fs::read_file("t/a/b/three") { Ok r => print(f"copy: {c} {r.value}"), Err => print("copy: missing") }
+        show("copy from a missing file", copy_file("t/nope", "t/x"));
+        show("walk t", walk_tree("t") { p, i => print(f"  {p} {kind(i.kind)} {i.size}"); });
+        show("walk u", walk_tree("u") { p, i => print(f"  {p} {kind(i.kind)} {i.size}"); });
+        show("walk a missing tree", walk_tree("v") { p, i => print(f"  {p}"); });
+        let r = done(remove_tree("t/a"));
+        print(f"remove t/a: {r} {Fs::is_dir("t/a")} {Fs::file_exists("t/a/one")} {Fs::file_exists("t/keep/k")}");
+        let ln = done(remove_tree("t/l2"));
+        print(f"remove a link: {ln} {gone("t/l2")} {Fs::file_exists("t/keep/k")}");
+        let l = done(remove_tree("u/locked"));
+        print(f"remove u/locked: {l} {Fs::file_exists("u/locked/f")}");
+        let z = done(remove_tree("t/z"));
+        print(f"remove a file: {z} {Fs::file_exists("t/z")}");
+        show("remove a missing tree", remove_tree("t/nope"));
+        let t = done(remove_tree("t"));
+        print(f"remove t: {t} {Fs::is_dir("t")} {gone("t/keep/k")}");
+    }
+}

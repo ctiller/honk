@@ -1,0 +1,198 @@
+// What a loop body judged of values read from variables declared before
+// the loop, judged again once the body is checked (language §9.2
+// Rebinding and loops: a loop body is checked under the state left by
+// previous iterations): a return or a store early in the body reads what
+// a store later in it leaves there for the next iteration. Each judgment
+// is recorded (Prog.ljud: kind, the value's node, the position reported,
+// the destination's depth and name, the variable's scope and name token,
+// how its root is read) while the outermost loop is checked, and made
+// again with the variables' state at each loop's end. Each is kept too for
+// what a nested function or block, checked after the function, stores
+// into the variable (captstore.honk).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .places;
+import .roots;
+import .carried;
+import .destroot;
+
+let LJ: i64 = 8;
+let LJ_RETURN: i64 = 0;
+let LJ_STORE: i64 = 1;
+let LJ_ROOT: i64 = 0;     // read by root()
+let LJ_COPIED: i64 = 2;   // by copied_root() (a copy of what a reference names)
+
+// The scope of the one variable value v reads, through fields, elements
+// and views of it, or -1.
+fn loop_base(g: Prog&, a: hast::Ast&, v: i64) -> i64 {
+    var x = v;
+    var steps = 0;
+    while x >= 0 && steps < 32 {
+        steps++;
+        match a.nodes[x].e {
+            Ident _ => { return if g.nres[x] == R_LOCAL { scope_of(g, x) } else { -1 }; },
+            Dot d => { x = d.obj; },
+            Index i => { x = i.obj; },
+            Slice s => { x = s.obj; },
+            Excl e => { x = e.expr; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+
+// A judgment in a loop body of value v (kind, reported at pos, against
+// dest, its root read as mode says).
+fn note_loop_judgment(g: Prog&, a: hast::Ast&, kind: i64, v: i64, pos: i64, dest: Root, mode: i64) {
+    if failed(g) || v < 0 || g.cur < 0 { return; }
+    let b = loop_base(g, a, v);
+    if b < 0 { return; }
+    // (what a function or block checked later stores into it is judged
+    // against this too: Prog.hjud, the function, the variable's name token,
+    // kind, position, the destination's depth)
+    if !g.scopes[b].is_ref && b >= g.sfloor { g.hjud.push(g.cur); g.hjud.push(g.scopes[b].name); g.hjud.push(kind); g.hjud.push(pos); g.hjud.push(dest.depth); }
+    if g.loops <= 0 { return; }
+    while g.ljud.len < g.ljud_n + LJ { g.ljud.push(0); }
+    let q = g.ljud_n;
+    g.ljud[q] = kind; g.ljud[q + 1] = v; g.ljud[q + 2] = pos; g.ljud[q + 3] = dest.depth;
+    g.ljud[q + 4] = dest.name; g.ljud[q + 5] = b; g.ljud[q + 6] = g.scopes[b].name; g.ljud[q + 7] = mode;
+    g.ljud_n = q + LJ;
+}
+
+// At loop e's end: each judgment recorded in it whose variable is still
+// in scope, made with what the body left in it, unless the body assigns the
+// variable anew before it each pass; the record is spent with the
+// outermost loop.
+fn loop_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var q = 0;
+    while q < g.ljud_n && !failed(g) {
+        let v = g.ljud[q + 1];
+        let b = g.ljud[q + 5];
+        let at = g.ljud[q + 2];
+        // (only e's back edge is known here: a judgment outside e is made
+        // again at the end of the loop holding it)
+        let inside = at >= a.nodes[e].pos && at < a.nodes[e].end;
+        if inside && b < g.scopes.len && g.scopes[b].name == g.ljud[q + 6] && !reset_in(g, a, g.scopes[b].offset, a.nodes[e].pos, a.nodes[e].end, at, at + 1, a.nodes[e].pos, at) {
+            if g.ljud[q] == LJ_RETURN {
+                let r = ret_root(g, a, v);
+                if r.depth >= 1 {
+                    var m: u8[>..] = [];
+                    if r.name >= 0 { format(m, f"returning a reference rooted in {name_text(a, src, r.name)}, which dies with this function"); }
+                    else { m.append("returning a reference into a temporary"); }
+                    error(g, g.ljud[q + 2], m);
+                }
+            } else {
+                let r = if g.ljud[q + 7] == LJ_COPIED { copied_root(g, a, v) } else { root(g, a, v) };
+                if r.depth > g.ljud[q + 3] {
+                    var m: u8[>..] = [];
+                    format(m, f"storing a reference rooted at {stored_name(a, src, r)}, which does not outlive the destination");
+                    error(g, g.ljud[q + 2], m);
+                }
+            }
+        }
+        q += LJ;
+    }
+    if g.loops <= 1 { g.ljud_n = 0; }
+}
+
+// Whether what code written at [lo, hi) of a function leaves in its
+// variable at frame offset off may reach position q of it: q is later and
+// not in another branch of a conditional holding both, or a loop holds
+// both; either path not crossing a statement assigning the variable afresh
+// (reset_in).
+fn may_follow(g: Prog&, a: hast::Ast&, off: i64, lo: i64, hi: i64, q: i64) -> bool {
+    if q >= lo && q < hi { return false; }
+    let mn = if q < lo { q } else { lo };
+    let mx = if q < lo { hi } else { q + 1 };
+    var after = q >= hi;
+    var l = -1;   // (the innermost loop holding both)
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos > mn || n.end < mx { continue; }
+        match n.e {
+            While _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
+            Loop _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
+            For _ => { if l < 0 || a.nodes[l].end - a.nodes[l].pos > n.end - n.pos { l = k; } },
+            If x => { if x.else_b >= 0 && apart(a, x.then_b, x.else_b, lo, q) { after = false; } },
+            Match m => {
+                for i in 0..m.arms.n {
+                    let b = a.arms[hast::at(a, m.arms, i)].body;
+                    for j in 0..m.arms.n { if j != i && apart(a, b, a.arms[hast::at(a, m.arms, j)].body, lo, q) { after = false; } }
+                }
+            },
+            _ => {},
+        }
+    }
+    // (straight on: a reset between the two in a block holding both)
+    if after && !reset_in(g, a, off, 0, 1 << 60, lo, q + 1, hi, q) { return true; }
+    if l < 0 { return false; }
+    // (around the loop: a reset after the code, to the loop's end, unless a
+    // continue may skip it, or one from the loop's start to q)
+    let llo = a.nodes[l].pos;
+    let lhi = a.nodes[l].end;
+    if !continues(a, llo, lhi) && reset_in(g, a, off, llo, lhi, lo, hi, hi, lhi) { return false; }
+    return !reset_in(g, a, off, llo, lhi, q, q + 1, llo, q);
+}
+
+// Whether position p lies in node x and q in node y.
+fn apart(a: hast::Ast&, x: i64, y: i64, p: i64, q: i64) -> bool {
+    return x >= 0 && y >= 0 && a.nodes[x].pos <= p && p < a.nodes[x].end && a.nodes[y].pos <= q && q < a.nodes[y].end;
+}
+
+// Whether [lo, hi) holds a continue.
+fn continues(a: hast::Ast&, lo: i64, hi: i64) -> bool {
+    for k in 0..a.nodes.len { let n = a.nodes[k]; if n.pos >= lo && n.end <= hi { match n.e { Continue => { return true; }, _ => {} } } }
+    return false;
+}
+
+// Whether a block within [lo, hi) holding [plo, phi), and not that range
+// itself, has among its own statements within [slo, shi) one assigning the
+// variable at frame offset off whole (`x = v`) a value v reading no
+// variable's views: what the variable held before is gone after it.
+fn reset_in(g: Prog&, a: hast::Ast&, off: i64, lo: i64, hi: i64, plo: i64, phi: i64, slo: i64, shi: i64) -> bool {
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || n.pos > plo || n.end < phi || (n.pos == plo && n.end == phi) { continue; }
+        match n.e {
+            Block bk => {
+                for i in 0..bk.stmts.n {
+                    let st = hast::at(a, bk.stmts, i);
+                    if a.nodes[st].pos < slo || a.nodes[st].end > shi { continue; }
+                    match a.nodes[st].e {
+                        Assign x => {
+                            if x.op != htok::Kind.Assign || x.lhs.n != 1 || x.rhs.n != 1 { continue; }
+                            let l = hast::at(a, x.lhs, 0);
+                            match a.nodes[l].e { Ident _ => { if g.nres[l] == R_LOCAL && g.naux[l] == off && view_free(g, a, hast::at(a, x.rhs, 0)) { return true; } }, _ => {} }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+// Whether value v reads no variable's views: each variable it names that
+// holds one is read only through a field or element path holding none.
+fn view_free(g: Prog&, a: hast::Ast&, v: i64) -> bool {
+    let lo = a.nodes[v].pos;
+    let hi = a.nodes[v].end;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi || (g.nres[k] != R_LOCAL && g.nres[k] != R_UPVAL) || g.nty[k] < 0 || !holds_view(g, g.nty[k]) { continue; }
+        match n.e { Ident _ => {}, _ => { continue; } }
+        var read = false;
+        for d in 0..a.nodes.len {
+            let m = a.nodes[d];
+            if m.pos != n.pos || m.end > hi || g.nty[d] < 0 || holds_view(g, g.nty[d]) { continue; }
+            var x = d;
+            for s in 0..32 { match a.nodes[x].e { Dot o => { x = o.obj; }, Index o => { x = o.obj; }, _ => {} } }
+            if x == k { read = true; }
+        }
+        if !read { return false; }
+    }
+    return true;
+}
