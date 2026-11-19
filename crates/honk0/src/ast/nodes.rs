@@ -315,8 +315,8 @@ pub struct Node {
     pub flex_int: bool,
     /// Integer division/remainder whose checked divisor is constant zero.
     pub constant_zero_divisor: bool,
-    /// A constant name in a type written at top level, not at its use site.
-    pub const_global_scope: bool,
+    /// A name bound at namespace scope, preserved when its syntax is cloned.
+    pub global_scope: bool,
     /// A dimension checked in its lexical scope, retained through type clones.
     pub const_size: Option<i64>,
     pub nonneg: bool,
@@ -380,7 +380,7 @@ impl Node {
             lit_float: false,
             flex_int: false,
             constant_zero_divisor: false,
-            const_global_scope: false,
+            global_scope: false,
             const_size: None,
             nonneg: false,
             nobc: false,

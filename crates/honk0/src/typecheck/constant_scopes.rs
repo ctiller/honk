@@ -45,7 +45,7 @@ impl TypeCheck<'_> {
                 if let Some(expr) = size_expr {
                     if global {
                         self.const_expr_names(expr, "array size", &mut |tc, n, _| {
-                            tc.ast.nodes[n].const_global_scope = true;
+                            tc.ast.nodes[n].global_scope = true;
                         });
                     } else {
                         // Local dimensions are checked now, before their type

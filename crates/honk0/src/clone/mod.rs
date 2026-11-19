@@ -554,7 +554,7 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
     let line = ast.nodes[id].line;
     let new_kind = clone_node_kind(ast, id, exp);
     let new_id = ast.new_node(new_kind, line);
-    ast.nodes[new_id].const_global_scope = ast.nodes[id].const_global_scope;
+    ast.nodes[new_id].global_scope = ast.nodes[id].global_scope;
     ast.nodes[new_id].const_size = ast.nodes[id].const_size;
     match &ast.nodes[new_id].kind {
         NodeKind::IntLit { .. } | NodeKind::FltLit { .. } => {

@@ -77,6 +77,10 @@ impl<'a> TypeCheck<'a> {
         ns: &str,
         use_node: Option<NodeId>,
     ) -> Option<VarDefId> {
+        if use_node.is_some_and(|n| self.ast.nodes[n].global_scope) {
+            let g = self.ast.lookup_global_in(name, ns, self.std_here())?;
+            return self.ast.nodes[g].defs.first().copied();
+        }
         let top = self.frames.len() - 1;
         let varbase = self.frames[top].varbase;
         for i in (varbase..self.vars.len()).rev() {

@@ -19,7 +19,7 @@ impl<'a> TypeCheck<'a> {
         if !expansion_error.is_empty() {
             self.error(id, expansion_error);
         }
-        if self.ast.nodes[id].const_global_scope {
+        if self.ast.nodes[id].global_scope {
             return;
         }
         if let Some(vd) = self.lookup_var(&name, &ns, None)
@@ -150,14 +150,14 @@ impl<'a> TypeCheck<'a> {
             }
             NodeKind::Ident { name, ns } => {
                 if visiting.is_empty()
-                    && !self.ast.nodes[n].const_global_scope
+                    && !self.ast.nodes[n].global_scope
                     && let Some(d) = self.lookup_var(&name, &ns, None)
                     && !self.ast.vardefs[d].is_global
                 {
                     return self.local_integer_value(d, n, v, literal, use_ctx);
                 }
                 if visiting.is_empty()
-                    && !self.ast.nodes[n].const_global_scope
+                    && !self.ast.nodes[n].global_scope
                     && self.scope_name_kind(&name).is_some()
                 {
                     return false;
@@ -223,8 +223,7 @@ impl<'a> TypeCheck<'a> {
                 }
                 let mut adapts = *literal;
                 if let NodeKind::Ident { name, ns } = self.ast.nodes[child].kind.clone() {
-                    let local = if visiting.is_empty() && !self.ast.nodes[child].const_global_scope
-                    {
+                    let local = if visiting.is_empty() && !self.ast.nodes[child].global_scope {
                         self.lookup_var(&name, &ns, None)
                             .filter(|&d| !self.ast.vardefs[d].is_global)
                     } else {
@@ -388,7 +387,7 @@ impl<'a> TypeCheck<'a> {
             return false;
         };
         if visiting.is_empty()
-            && !self.ast.nodes[id].const_global_scope
+            && !self.ast.nodes[id].global_scope
             && (self
                 .lookup_var(&name, &ns, None)
                 .is_some_and(|d| !self.ast.vardefs[d].is_global)

@@ -9,6 +9,7 @@ mod defaults;
 mod excl_touch;
 mod exits;
 mod freeze;
+mod global_bindings;
 mod handlers;
 mod index_pools;
 mod loop_exits;
@@ -33,6 +34,7 @@ pub fn lower_effects(ast: &mut Ast) {
     {
         return;
     }
+    global_bindings::bind_globals(ast);
     receiver::copy_receivers(ast);
     note_bare_rows(ast);
     crate::instances::lower_instances(ast);
