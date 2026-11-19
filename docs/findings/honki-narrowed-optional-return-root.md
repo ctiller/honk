@@ -21,5 +21,9 @@ declaration (`honki/check/stmt.honk`) at the initializer's value root,
 not at `loc`; a build taking `root()` accepted it, and its run got
 stuck. `honki check` rejects it now, as it should.
 
+honki rejects `tests/errors_tc/shrink_class_read_self.honk`,
+`shrink_class_read_var.honk` and `shrink_class_copy_rebind.honk` with this
+error at their `return` (18:9, 20:9, 22:9), not at the shrink each expects.
+
 Fix: root a narrowed optional at the storage its bindings name (the
 initializer's owner for a place, as `.=` records), then return that.

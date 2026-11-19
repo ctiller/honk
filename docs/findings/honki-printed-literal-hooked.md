@@ -21,5 +21,11 @@ parts of values rendered through reference parameters (`arrays(sa)`
 leaves `11 21`, expects `12 22`); in `rendered_reference_results`,
 `views.push(h[..])`'s result renders `0`, expects `4`.
 
+It also stops `tests/errors_tc/format_slice_ref_elem_store.honk` and
+`format_slice_ref_field_store.honk` at their hooks' writes (15:56, 16:56).
+Without printed literals (`format(o, f"{ss}")`, `print(z)`) honki
+accepts both: the hook re-pointing the element to `B::bytes()[1..]` is
+no store of a view of `g`.
+
 Fix: never render the literal through a hook; judge each hole's origin
 (binders, `const` slice elements) and hand hooks the storage in the run.
