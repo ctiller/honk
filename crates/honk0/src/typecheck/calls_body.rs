@@ -32,6 +32,7 @@ impl<'a> TypeCheck<'a> {
         self.ast.fnspecs[spec].env_reads.clear();
         let oldparams = std::mem::take(&mut self.ast.fnspecs[spec].params);
         self.ast.fnspecs[spec].params.clear();
+        self.enter_catch_frame(sf, true);
         let mut outernarrowed = Vec::new();
         let mut outerassigned = Vec::new();
         let mut exits = BodyExits::default();
@@ -624,6 +625,7 @@ impl<'a> TypeCheck<'a> {
         }
         self.pop_scope();
         self.frames.pop();
+        self.enter_catch_frame(sf, false);
         for (v, n) in outernarrowed {
             self.ast.vardefs[v].narrowed = n;
         }

@@ -384,8 +384,18 @@ impl<'a> TypeCheck<'a> {
         let pushed = self.descend(n);
         match &self.ast.nodes[n].kind {
             NodeKind::VarDecl { .. } => self.check_var_decl(n, false),
-            NodeKind::Assign { .. } => self.check_assign(n),
-            NodeKind::IncDec { .. } => self.check_inc_dec(n),
+            NodeKind::Assign { .. } => {
+                self.check_assign(n);
+                if self.catch_frames > 0 {
+                    self.note_assign_fail(n);
+                }
+            }
+            NodeKind::IncDec { .. } => {
+                self.check_inc_dec(n);
+                if self.catch_frames > 0 {
+                    self.note_assign_fail(n);
+                }
+            }
             NodeKind::FnDecl(_) => self.declare_local_fn(n),
             NodeKind::Defer(_) => self.check_defer(n),
             _ => self.check_stmt_expr(n),

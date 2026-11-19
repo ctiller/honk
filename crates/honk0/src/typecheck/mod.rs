@@ -28,6 +28,7 @@ pub mod calls_return;
 pub mod calls_return_merge;
 pub mod calls_spec;
 pub mod calls_spec_env;
+pub mod catch_exits;
 mod component_pools;
 mod constant_scopes;
 pub mod diag_subst;
@@ -473,6 +474,8 @@ impl<'a> TypeCheck<'a> {
             pointee_errors: Vec::new(),
             local_type_names: HashMap::new(),
             dump_written: false,
+            catch_frames: 0,
+            catch_fail: HashMap::new(),
         };
 
         let mut globalindex = 0usize;

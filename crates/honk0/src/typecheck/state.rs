@@ -693,4 +693,10 @@ pub struct TypeCheck<'a> {
     /// the check erases the declaration (§11.1).
     pub local_type_names: HashMap<NodeId, String>,
     pub dump_written: bool,
+    /// How many catch regions' frames (`with Abort` / `with Check`,
+    /// effects §3.3) are on the frame stack.
+    pub catch_frames: usize,
+    /// Per catch region, by its function's name: the locals it may have
+    /// assigned where it may end, for its handler's start (§4.4).
+    pub catch_fail: HashMap<String, Vec<VarDefId>>,
 }

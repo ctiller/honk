@@ -110,6 +110,11 @@ pub struct Surface {
     /// constant-evaluate to `false`, by name: a call of one is assumed to
     /// resume, whatever its body does (language §7.3).
     pub resuming_ops: HashSet<String>,
+    /// The catch regions (`with Abort` / `with Check`, effects §3.3), by
+    /// their functions' names: whether each handles Check (else Abort).
+    pub catch_regions: HashMap<String, bool>,
+    /// A catch region's handler members' functions, by name: the region's.
+    pub catch_handlers: HashMap<String, String>,
     /// The locals a `with` binds a named handler's parameters to, by the
     /// `with`'s position and the name: parameters, which infer their
     /// rights (§9.7).
