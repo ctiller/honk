@@ -23,6 +23,7 @@ pub(super) struct NestedFunctions {
     declarations: HashMap<FnId, Declaration>,
     copies: HashMap<(Vec<FnId>, EnvironmentKey), String>,
     beside: HashMap<NodeId, Vec<NodeId>>,
+    templates: Vec<FnId>,
 }
 
 impl Ctx<'_> {
@@ -69,7 +70,11 @@ impl Ctx<'_> {
             if let NodeKind::FnDecl(f) = self.ast.nodes[n].kind
                 && !self.nested.declarations.contains_key(&f)
             {
+                let first = self.ast.functions.len();
                 let (_, template) = clone_fn(self.ast, f, self.ast.nodes[n].line);
+                self.nested
+                    .templates
+                    .extend(first..self.ast.functions.len());
                 let declaration = Declaration {
                     template,
                     node: n,
@@ -141,6 +146,7 @@ impl Ctx<'_> {
         } else {
             let original = self.ast.functions[functions[0]].name.clone();
             let name = format!("{original}__pool{}", self.nested.copies.len());
+            self.show(name.clone(), original);
             self.nested.copies.insert(key, name.clone());
             let saved = self.nested.bindings.clone();
             for f in functions {
@@ -169,6 +175,18 @@ impl Ctx<'_> {
     }
 
     pub fn attach_nested_copies(&mut self) {
+        // Templates are private snapshots, not declarations or overloads that
+        // the subsequent row analysis may resolve by their original names.
+        for &f in &self.nested.templates {
+            let sf = &mut self.ast.functions[f];
+            sf.name = format!("__pool_template{f}");
+            sf.qname = Ast::qualified_name(&sf.ns, &sf.name);
+            sf.body = None;
+            sf.effects.clear();
+            sf.has_effect_row = false;
+            sf.broken = true;
+            sf.broken_sig = true;
+        }
         for n in 0..self.ast.nodes.len() {
             if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[n].kind {
                 let mut out = Vec::new();
