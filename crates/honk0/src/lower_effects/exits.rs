@@ -6,6 +6,27 @@ use crate::ast::*;
 use crate::clone::children;
 use crate::parser::capability::{EXIT_BECOME, EXIT_RESUME, EXIT_UNWIND};
 
+/// Preserve namespace lookup before handler specialization removes templates.
+/// Copies retain the source node's origin, so they share this static binding.
+pub fn bind_return_targets(ast: &mut Ast) {
+    for n in 0..ast.nodes.len() {
+        let NodeKind::Return { from, ns, .. } = &ast.nodes[n].kind else {
+            continue;
+        };
+        if from.is_empty() {
+            continue;
+        }
+        let targets = ast
+            .lookup_functions_in(from, ns, ast.std_at(ast.nodes[n].line))
+            .to_vec();
+        if !targets.is_empty() {
+            ast.surface
+                .return_targets
+                .insert(crate::clone::origin_of(ast, n), targets);
+        }
+    }
+}
+
 /// Whether `n` holds an exit marked `marker` outside nested functions.
 pub fn has_exit(ast: &Ast, n: NodeId, marker: &str) -> bool {
     if let NodeKind::Return { from, .. } = &ast.nodes[n].kind

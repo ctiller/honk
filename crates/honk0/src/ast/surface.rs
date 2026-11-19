@@ -19,6 +19,9 @@ pub struct PoolInstallation {
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
+    /// Namespace-level return targets before specialization removes their names.
+    /// Keyed by the source return node; lexical nested functions still take precedence.
+    pub return_targets: HashMap<NodeId, Vec<FnId>>,
     /// Where each `with` writes its handler's or capability's name.
     pub with_name_at: HashMap<super::NodeId, super::Line>,
     /// The `str` calls that interpolated literals parse to.
@@ -126,6 +129,7 @@ pub struct Surface {
 
 impl Surface {
     pub fn drop_since(&mut self, nodes_len: usize) {
+        self.return_targets.retain(|&n, _| n < nodes_len);
         self.fliterals.retain(|&n| n < nodes_len);
         self.with_instances.retain(|&n, _| n < nodes_len);
         self.bare_ops.retain(|&n, _| n < nodes_len);

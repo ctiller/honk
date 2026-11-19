@@ -20,6 +20,15 @@ impl<'a> TypeCheck<'a> {
             if targets.is_empty() {
                 targets = self
                     .ast
+                    .surface
+                    .return_targets
+                    .get(&crate::clone::origin_of(self.ast, r))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if targets.is_empty() {
+                targets = self
+                    .ast
                     .lookup_functions_in(&from, &ns, self.std_here())
                     .to_vec();
             }
@@ -33,8 +42,13 @@ impl<'a> TypeCheck<'a> {
                 if self.frames[i].isfunval || self.frames[i].sf.is_none() {
                     continue;
                 }
-                if targets.contains(&self.frames[i].sf.unwrap()) {
-                    tf = i as isize;
+                let mut f = self.frames[i].sf;
+                while let Some(sf) = f {
+                    if targets.contains(&sf) {
+                        tf = i as isize;
+                        break;
+                    }
+                    f = self.ast.functions[sf].handled_original;
                 }
             }
             if tf < 0 && self.foreign_returns {

@@ -304,6 +304,7 @@ impl Ctx<'_> {
                 let mut sf = self.ast.functions[f].clone();
                 sf.name = new_name.clone();
                 sf.qname = new_q.clone();
+                sf.handled_original = Some(f);
                 sf.generics.remove(pos);
                 sf.specs.clear();
                 let id = self.ast.functions.len();

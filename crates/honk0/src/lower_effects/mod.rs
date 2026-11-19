@@ -37,6 +37,7 @@ pub fn lower_effects(ast: &mut Ast) {
     global_bindings::bind_globals(ast);
     receiver::copy_receivers(ast);
     note_bare_rows(ast);
+    exits::bind_return_targets(ast);
     crate::instances::lower_instances(ast);
     crate::ast::surface::lower_atomics(ast);
     crate::ast::programs::lower_programs(ast);
