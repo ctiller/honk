@@ -1,0 +1,34 @@
+# honki loses a read-back's single recorded root where identity needs it
+
+Language §9.5 read-back rules 2, 3 and 6
+(`docs/design/language/09.5-writability.md`) let a reference read out of
+a holder whose recorded stores all target one root keep that root, and
+`index_of` (§3.3) and relative links (§3.9) need it. `honki` roots such a
+read at the holder itself, or, through a narrowed optional, at the
+optional's own slot (`honki/check/roots.honk` `owner`, `Ident`), so it
+rejects:
+
+```honk
+struct Cell { v: i64 }
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    var cells: Cell[>..] = [Cell { v: 1 }, Cell { v: 2 }];
+    var slots: (Cell&)[>..] = [];
+    slots.push(cells[1]);
+    print(f"{cells.index_of(slots[0])}");
+}
+import os;
+```
+
+(6:14, "this one is rooted at slots"). The same gap fails
+`tests/lifetimes/growshrink_slot_stores.honk` (105:14),
+`tests/lifetimes/holder_contents_readbacks.honk` (80:44),
+`tests/lifetimes/relative_readback_param.honk` (15:21) and
+`tests/storage/root_owner_links.honk` (17:25, `at .= next` with `next`
+read out of `at.next`). Rooting a narrowed optional at what it names
+fixes the last two but accepts `tests/errors_tc/relative_readback_*.honk`
+and `index_of_*_other_root.honk`: `root` folds a holder's several store
+roots into the deepest (`deeper`), so the multiplicity is gone.
+
+Fix: carry a read-back's root set (or an inexact mark) from the holder's
+store records into bindings and rebindings, and judge identity uses on
+it.
