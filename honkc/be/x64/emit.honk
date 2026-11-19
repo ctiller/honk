@@ -1,0 +1,444 @@
+// Emission (demand/be_x64_isel.honk): VCode allocated by ra::Out into
+// machine code. This file lays out the frame, writes the literal pool,
+// prologue and epilogue, the allocator's edits, blocks with fallthrough,
+// edge blocks and trap stubs, and the control, call and memory
+// instructions; emit_ops and emit_float write the arithmetic.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import .x64;
+import .x64_regs;
+import .emit_enc;
+import .emit_ops;
+import .emit_float;
+import be.ra.ra;
+
+// Emission's state for one function.
+root struct Em {
+    blabels: i64[>..] = [],   // per VCode block
+    elabels: i64[>..] = [],   // per edge: its edge block's label, or -1
+    estart: i64[>..] = [],   // per edge: its first edit in o.edge_edits
+    ecount: i64[>..] = [],
+    plabels: i64[>..] = [],   // per pool entry
+    stubs: i64[>..] = [],   // per trap code: its stub's label, or -1
+    slot_off: i64[>..] = [],   // per IR slot: its offset from rbp
+    saved: i64[>..] = [],   // the callee-saved registers pushed, in order
+    spill_base: i64 = 0,   // spill slot s is at rbp - spill_base - 8(s + 1)
+    ret_off: i64 = 0,   // the hidden result area's offset from rbp
+    sub: i64 = 0,   // what the prologue subtracts from rsp
+    next: i64 = -1,   // the label emitted next, for fallthrough
+    table: i64 = -1,   // the jump table JtAddr addressed
+}
+
+fn align_up(x: i64, a: i64) -> i64 {
+    return (x + a - 1) / a * a;
+}
+
+// --- operands --------------------------------------------------------------------
+
+// The general-purpose register of operand k of instruction i.
+fn opg(rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> Gpr {
+    let l = o.allocs[rf.insns[i].op_start + k];
+    need(l >= 0 && l < 16);
+    return Gpr { n: l };
+}
+
+fn opx(rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> Xmm {
+    let l = o.allocs[rf.insns[i].op_start + k];
+    need(l >= 16 && l < 32);
+    return Xmm { n: l - 16 };
+}
+
+fn spill_mem(e: const Em&, s: i64) -> Mem {
+    return Mem.Base { base: RBP, disp: -(e.spill_base + 8 * (s + 1)) };
+}
+
+fn wty(t: be::Ty) -> be::Ty {
+    return if t == be::Ty.I64 {
+        be::Ty.I64
+    } else {
+        be::Ty.I32
+    };
+}
+
+// --- frame -----------------------------------------------------------------------
+
+fn frame(vc: const VCode&, o: const ra::Out&, e: Em&) {
+    for p in o.callee_saved {
+        need(p >= 0 && p < 16);
+        e.saved.push(p);
+    }
+    var cur = 8 * e.saved.len;
+    for k in 0..vc.slots.len / 2 {
+        let align = vc.slots[2 * k + 1];
+        if align > 16 {
+            abort("x64: a stack slot aligned beyond 16 bytes");
+        }
+        cur = align_up(cur + vc.slots[2 * k], align);
+        e.slot_off.push(-cur);
+    }
+    cur = align_up(cur, 8);
+    e.spill_base = cur;
+    cur = cur + 8 * o.slots + vc.ret_area;
+    e.ret_off = -cur;
+    e.sub = align_up(cur + vc.out_args, 16) - 8 * e.saved.len;
+}
+
+fn prologue(c: Code&, e: const Em&) {
+    push_r(c, RBP);
+    mov_rr(c, be::Ty.I64, RBP, RSP);
+    for p in e.saved {
+        push_r(c, Gpr { n: p });
+    }
+    if e.sub > 0 {
+        alu_ri(c, Alu.Sub, be::Ty.I64, RSP, e.sub);
+    }
+}
+
+fn epilogue(c: Code&, e: const Em&) {
+    lea(c, be::Ty.I64, RSP, Mem.Base { base: RBP, disp: -8 * e.saved.len });
+    var k = e.saved.len;
+    while k > 0 {
+        k--;
+        pop_r(c, Gpr { n: e.saved[k] });
+    }
+    pop_r(c, RBP);
+    ret(c);
+}
+
+// --- labels, edits, traps ----------------------------------------------------------
+
+// The label control reaches over edge ed: its edge block's, else its target's.
+fn edge_label(rf: const ra::Func&, e: const Em&, ed: i64) -> i64 {
+    return if e.elabels[ed] >= 0 {
+        e.elabels[ed]
+    } else {
+        e.blabels[rf.edges[ed].to]
+    };
+}
+
+// jmp l, unless l comes next.
+fn jump_to(c: Code&, e: const Em&, l: i64) {
+    if l != e.next {
+        jmp(c, l);
+    }
+}
+
+// The stub that traps with code: its label.
+fn stub(c: Code&, e: Em&, code: i64) -> i64 {
+    if e.stubs[code] < 0 {
+        e.stubs[code] = new_label(c);
+    }
+    return e.stubs[code];
+}
+
+fn emit_edit(c: Code&, e: const Em&, ed: ra::Edit) {
+    if ed.from == ed.to {
+        return;
+    }
+    let int = ed.cls == ra::Class.Int;
+    if ra::is_slot(ed.from) {
+        let m = spill_mem(e, ra::slot_of(ed.from));
+        if int {
+            mov_rm(c, be::Ty.I64, Gpr { n: ed.to }, m);
+        } else {
+            movs_rm(c, be::Ty.F64, Xmm { n: ed.to - 16 }, m);
+        }
+    } else if ra::is_slot(ed.to) {
+        let m = spill_mem(e, ra::slot_of(ed.to));
+        if int {
+            mov_mr(c, be::Ty.I64, m, Gpr { n: ed.from });
+        } else {
+            movs_mr(c, be::Ty.F64, m, Xmm { n: ed.from - 16 });
+        }
+    } else if int {
+        mov_rr(c, be::Ty.I64, Gpr { n: ed.to }, Gpr { n: ed.from });
+    } else {
+        movaps(c, Xmm { n: ed.to - 16 }, Xmm { n: ed.from - 16 });
+    }
+}
+
+// --- the function ------------------------------------------------------------------
+
+fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, c: Code&, traps: TrapSite[>..]&) -> i64 {
+    var e = Em {};
+    frame(vc, o, e);
+    for b in 0..rf.blocks.len {
+        e.blabels.push(new_label(c));
+    }
+    for ed in 0..rf.edges.len {
+        e.elabels.push(-1);
+        e.estart.push(0);
+        e.ecount.push(0);
+    }
+    for k in 0..o.edge_edits.len {
+        let ed = o.edge_edits[k].edge;
+        if e.ecount[ed] == 0 {
+            e.estart[ed] = k;
+            e.elabels[ed] = new_label(c);
+        }
+        e.ecount[ed]++;
+    }
+    for k in 0..256 {
+        e.stubs.push(-1);
+    }
+    for k in 0..vc.pool.len / 2 {
+        let l = new_label(c);
+        bind(c, l);
+        e.plabels.push(l);
+        put64(c, vc.pool[2 * k] as! i64);
+        put64(c, vc.pool[2 * k + 1] as! i64);
+    }
+    let entry = new_label(c);
+    bind(c, entry);
+    prologue(c, e);
+    var ek = 0;
+    for b in 0..rf.blocks.len {
+        bind(c, e.blabels[b]);
+        e.next = if b + 1 < rf.blocks.len {
+            e.blabels[b + 1]
+        } else {
+            -1
+        };
+        let blk = rf.blocks[b];
+        for i in blk.first..blk.end {
+            while ek < o.edits.len && o.edits[ek].point == 2 * i {
+                emit_edit(c, e, o.edits[ek]);
+                ek++;
+            }
+            if ek < o.edits.len && o.edits[ek].point < 2 * i {
+                abort("x64: an allocator edit out of order");
+            }
+            emit_inst(c, e, vc, rf, o, s, i, traps);
+            while ek < o.edits.len && o.edits[ek].point == 2 * i + 1 {
+                if rf.insns[i].kind == ra::InsnKind.Branch || rf.insns[i].kind == ra::InsnKind.Ret {
+                    abort("x64: an allocator edit after a block's end");
+                }
+                emit_edit(c, e, o.edits[ek]);
+                ek++;
+            }
+        }
+    }
+    e.next = -1;
+    for ed in 0..rf.edges.len {
+        if e.elabels[ed] < 0 {
+            continue;
+        }
+        bind(c, e.elabels[ed]);
+        for k in e.estart[ed]..e.estart[ed] + e.ecount[ed] {
+            emit_edit(c, e, o.edge_edits[k]);
+        }
+        jmp(c, e.blabels[rf.edges[ed].to]);
+    }
+    for code in 0..256 {
+        if e.stubs[code] >= 0 {
+            bind(c, e.stubs[code]);
+            ud2(c);
+            traps.push(TrapSite { label: e.stubs[code], code: code });
+        }
+    }
+    if finish(c) >= 0 {
+        abort("x64: a label never bound");
+    }
+    return entry;
+}
+
+fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, i: i64, traps: TrapSite[>..]&) {
+    let m = vc.insts[i];
+    match m.op {
+        Args,
+        DivHi => {},
+        Move => {
+            let j = rf.insns[i].op_start;
+            let from = o.allocs[j];
+            let to = o.allocs[j + 1];
+            if from != to {
+                if rf.classes[rf.ops[j].vreg] == ra::Class.Int {
+                    mov_rr(c, be::Ty.I64, Gpr { n: to }, Gpr { n: from });
+                } else {
+                    movaps(c, Xmm { n: to - 16 }, Xmm { n: from - 16 });
+                }
+            }
+        },
+        LoadArg,
+        StoreArg,
+        RetArea,
+        LoadRet,
+        StoreRet,
+        Load,
+        Store,
+        StoreImm,
+        StackAddr,
+        FuncAddr,
+        DataAddr => emit_mem(c, e, m, rf, o, s, i),
+        Call => call_sym(c, s.funcs[m.aux]),
+        CallInd => call_r(c, opg(rf, o, i, 0)),
+        Ret => epilogue(c, e),
+        Trap => {
+            let l = new_label(c);
+            bind(c, l);
+            ud2(c);
+            traps.push(TrapSite { label: l, code: m.imm });
+        },
+        TrapIf => {
+            let r = opg(rf, o, i, 0);
+            test_rr(c, m.from, r, r);
+            let cond = if m.iop == ir::Op.Trapz {
+                Cond.E
+            } else {
+                Cond.Ne
+            };
+            jcc(c, cond, stub(c, e, m.imm));
+        },
+        Jump => jump_to(c, e, edge_label(rf, e, m.aux)),
+        Brif => {
+            let r = opg(rf, o, i, 0);
+            test_rr(c, m.from, r, r);
+            branch2(c, e, Cond.Ne, 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+        },
+        BrIcmp => {
+            let a = opg(rf, o, i, 0);
+            if m.has_imm {
+                alu_ri(c, Alu.Cmp, m.from, a, m.imm);
+            } else {
+                alu_rr(c, Alu.Cmp, m.from, a, opg(rf, o, i, 1));
+            }
+            branch2(c, e, icc(m.cc), 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+        },
+        BrFcmp => {
+            let cond, kind = fcmp_flags(c, m.from, m.cc, opx(rf, o, i, 0), opx(rf, o, i, 1));
+            branch2(c, e, cond, kind, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+        },
+        JtAddr => {
+            let x = opg(rf, o, i, 0);
+            let a = opg(rf, o, i, 1);
+            if m.from == be::Ty.I64 {
+                mov_rr(c, be::Ty.I64, a, x);
+            } else {
+                movzx_rr(c, m.from, be::Ty.I64, a, x);
+            }
+            mov_ri(c, be::Ty.I32, R11, m.imm);
+            alu_rr(c, Alu.Cmp, be::Ty.I64, a, R11);
+            cmov_rr(c, Cond.Ae, be::Ty.I64, a, R11);
+            e.table = new_label(c);
+            lea(c, be::Ty.I64, R11, Mem.RipLabel { label: e.table, disp: 0 });
+            movsxd_rm(c, a, Mem.Index { base: R11, index: a, scale: 4, disp: 0 });
+            alu_rr(c, Alu.Add, be::Ty.I64, a, R11);
+        },
+        JmpTable => {
+            jmp_r(c, opg(rf, o, i, 0));
+            let start = offset(c);
+            bind(c, e.table);
+            for k in 0..m.imm + 1 {
+                let ed = if k < m.imm {
+                    m.aux + 1 + k
+                } else {
+                    m.aux
+                };
+                c.fixups.push(Fixup { kind: FixKind.Field, at: offset(c), end: start, label: edge_label(rf, e, ed), addend: 0, cond: Cond.O, near: false });
+                put32(c, 0);
+            }
+        },
+        _ => emit_arith(c, e, m, rf, o, i),
+    }
+}
+
+// Jumps to `yes` when the flags satisfy cond (kind 0), cond and not
+// parity (1: fcmp eq), or cond or parity (2: fcmp ne); else to `no`.
+fn branch2(c: Code&, e: const Em&, cond: Cond, kind: i64, yes: i64, no: i64) {
+    if kind == 0 {
+        if yes == e.next {
+            jcc(c, invert(cond), no);
+            return;
+        }
+        jcc(c, cond, yes);
+    } else if kind == 1 {
+        jcc(c, Cond.P, no);
+        jcc(c, cond, yes);
+    } else {
+        jcc(c, cond, yes);
+        jcc(c, Cond.P, yes);
+    }
+    jump_to(c, e, no);
+}
+
+// The memory operand of a Load, Store or StoreImm whose address operand
+// (if any) is operand k.
+fn mem_of(e: const Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> Mem {
+    return if m.aux >= 0 {
+        Mem.Base { base: RBP, disp: e.slot_off[m.aux] + m.imm }
+    } else {
+        Mem.Base { base: opg(rf, o, i, k), disp: m.imm }
+    };
+}
+
+// An integer register's 8 bytes, or a float's own width, to or from m.
+fn store_val(c: Code&, t: be::Ty, m: Mem, rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) {
+    if be::ty_is_float(t) {
+        movs_mr(c, t, m, opx(rf, o, i, k));
+    } else {
+        mov_mr(c, be::Ty.I64, m, opg(rf, o, i, k));
+    }
+}
+
+fn load_val(c: Code&, t: be::Ty, m: Mem, rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) {
+    if be::ty_is_float(t) {
+        movs_rm(c, t, opx(rf, o, i, k), m);
+    } else {
+        mov_rm(c, be::Ty.I64, opg(rf, o, i, k), m);
+    }
+}
+
+fn emit_mem(c: Code&, e: const Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, i: i64) {
+    match m.op {
+        LoadArg => load_val(c, m.ty, Mem.Base { base: RBP, disp: 16 + m.imm }, rf, o, i, 0),
+        StoreArg => store_val(c, m.ty, Mem.Base { base: RSP, disp: m.imm }, rf, o, i, 0),
+        RetArea => lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.Base { base: RBP, disp: e.ret_off }),
+        LoadRet => load_val(c, m.ty, Mem.Base { base: RBP, disp: e.ret_off + m.imm }, rf, o, i, 0),
+        StoreRet => store_val(c, m.ty, Mem.Base { base: opg(rf, o, i, 0), disp: m.imm }, rf, o, i, 1),
+        Load => {
+            let k = if m.aux >= 0 {
+                0
+            } else {
+                1
+            };
+            let at = mem_of(e, m, rf, o, i, 0);
+            if be::ty_is_float(m.ty) {
+                movs_rm(c, m.ty, opx(rf, o, i, k), at);
+                return;
+            }
+            let dst = opg(rf, o, i, k);
+            let to = wty(m.ty);
+            if m.from == be::Ty.I64 || (m.from == be::Ty.I32 && !m.signed) {
+                mov_rm(c, m.from, dst, at);
+            } else if m.signed {
+                movsx_rm(c, m.from, to, dst, at);
+            } else {
+                movzx_rm(c, m.from, to, dst, at);
+            }
+        },
+        Store => {
+            let at = mem_of(e, m, rf, o, i, 1);
+            if be::ty_is_float(m.ty) {
+                movs_mr(c, m.ty, at, opx(rf, o, i, 0));
+            } else {
+                mov_mr(c, m.from, at, opg(rf, o, i, 0));
+            }
+        },
+        StoreImm => mov_mi(c, m.from, mem_of(e, m, rf, o, i, 0), sext(m.from, m.val)),
+        StackAddr => lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.Base { base: RBP, disp: e.slot_off[m.aux] + m.imm }),
+        FuncAddr => {
+            if s.local[m.aux] {
+                lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.RipSym { sym: s.funcs[m.aux], addend: 0 });
+            } else {
+                mov_rm(c, be::Ty.I64, opg(rf, o, i, 0), Mem.GotSym { sym: s.funcs[m.aux] });
+            }
+        },
+        DataAddr => lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.RipSym { sym: s.datas[m.aux], addend: m.imm }),
+        _ => abort("x64: not a memory instruction"),
+    }
+}
