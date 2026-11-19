@@ -20,8 +20,7 @@ field (`B { s: f(..) }`); a copy (`let u = v;`); an argument to a
 parameter written through (`w(f(..))`, `w(v)`); and the same for a
 `-> T&` result (`g(n) = 5`, `n.g() = 5`). honki rejects a `T[:]` callee
 at its return, so none of these is reached; it accepts a `-> T&` one and
-then accepts `g(n) = 5` and `n.g() = 5`. A branch closing most of them
-was declined twice: each form changes verdicts no case pins.
+then accepts `g(n) = 5` and `n.g() = 5`.
 
 Fix: add a rejection case under `tests/` for each form above, then
 accept such a callee and judge them all once every body is checked.
