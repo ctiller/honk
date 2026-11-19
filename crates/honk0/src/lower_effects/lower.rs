@@ -521,6 +521,7 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .map(|(w, name)| crate::ast::surface::CapabilityOp {
                 name,
+                effect: e.to_string(),
                 args: self.withs[w].args.clone(),
             })
             .collect();

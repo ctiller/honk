@@ -8,12 +8,15 @@ use super::{EffectRef, FnId, NodeId, TypeId};
 #[derive(Debug, Clone)]
 pub struct CapabilityOp {
     pub name: String,
+    /// The capability's qualified name.
+    pub effect: String,
     pub args: Vec<TypeId>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PoolInstallation {
-    pub spec: super::FnSpecId,
+    /// The specialization installing it; None in a global initializer.
+    pub spec: Option<super::FnSpecId>,
     pub bindings: Vec<(super::VarDefId, String)>,
 }
 
@@ -143,6 +146,11 @@ pub struct Surface {
     /// instance or a generic, by the function's name: kept from before
     /// rows are lowered.
     pub bare_rows: HashMap<String, Vec<String>>,
+    /// The generic capability instantiations each written row names
+    /// (`Count<T>` as `("Count", [T])`), by function: kept from before rows
+    /// are lowered, to bound the instantiations its body reaches through
+    /// its row (effects §3.1).
+    pub written_rows: HashMap<FnId, Vec<(String, Vec<TypeId>)>>,
     /// Each global's initializer as written: where it starts, and whether
     /// evaluating it may fail (language §11.1).
     pub global_inits: HashMap<NodeId, (crate::diag::Line, bool)>,
