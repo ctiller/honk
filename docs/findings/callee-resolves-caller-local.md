@@ -1,9 +1,8 @@
 # A handled callee's function name resolves to its caller's local
 
-`tests/effects/handled_callee_global_name.honk` (a known failure of both
-compilers) covers a handled callee's global value name meeting a caller's
-parameter. The function-name form, which rejects a valid program instead
-of misrunning it, has no case. With `honk0` and `honkc` (source at
+`tests/effects/handled_callee_global_name.honk` covers a handled callee's
+global value name meeting a caller's parameter. The function-name form,
+which rejects a valid program, has no case. With `honk0` and `honkc` (source at
 `10094219`), given
 
 ```honk
