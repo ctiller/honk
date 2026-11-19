@@ -281,6 +281,14 @@ fn note_ref_call(g: Prog&, a: hast::Ast&, e: i64, f: i64, recv: i64, args: hast:
     note_args(g, a, recv, args, nargs + extra, extra);
 }
 
+// A call e of function value target: what its arguments are rooted at,
+// in fvcall (as ixcall), for link and long-distance return requirements.
+fn note_fv_call(g: Prog&, a: hast::Ast&, e: i64, target: i64, args: hast::List) {
+    if failed(g) || g.cur < 0 { return; }
+    g.fvcall.push(target); g.fvcall.push(g.cur); g.fvcall.push(args.n); g.fvcall.push(g.ixarg.len); g.fvcall.push(e);
+    note_args(g, a, -1, args, args.n, 0);
+}
+
 // What each argument of a call (the receiver first, when extra is 1) is
 // rooted at, in ixarg, and as a term for relative results (relresult.honk).
 fn note_args(g: Prog&, a: hast::Ast&, recv: i64, args: hast::List, n: i64, extra: i64) {
@@ -291,6 +299,7 @@ fn note_args(g: Prog&, a: hast::Ast&, recv: i64, args: hast::List, n: i64, extra
         let r = if via_root { root(g, a, x) } else { owner(g, a, x) };
         g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push(if one_storage(g, a, x) { 1 } else { 0 });
         rt_push(g.ixterm, node_term(g, a, x, via_root, r));
+        g.ixex.push(exact_arg(g, a, x));
     }
 }
 
@@ -351,6 +360,136 @@ fn rel_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
 }
 
+// Every relative link from one reference parameter's pointee to
+// another's against the calls giving them: each gives both one root, or
+// passes the requirement on to its own parameters (§9.2, §3.9).
+fn pair_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.rpreq.len && !failed(g) {
+        let f = g.rpreq[i];
+        let pd = g.rpreq[i + 1];
+        let pv = g.rpreq[i + 2];
+        let v = g.rpreq[i + 3];
+        i += 4;
+        var c = 0;
+        let ni = g.ixcall.len;
+        while c < ni + g.fvcall.len && !failed(g) {
+            let fv = c >= ni;
+            let j = if fv { c - ni } else { c };
+            let n = if fv { g.fvcall[j + 2] } else { g.ixcall[j + 2] };
+            let at = if fv { g.fvcall[j + 3] } else { g.ixcall[j + 3] };
+            let caller = if fv { g.fvcall[j + 1] } else { g.ixcall[j + 1] };
+            let mine = (if fv { g.fvcall[j] } else { g.ixcall[j] }) == f && pd < n && pv < n;
+            c += 5;
+            if !mine { continue; }
+            let rd = Root { depth: g.ixarg[at + pd * 6], name: g.ixarg[at + pd * 6 + 1] };
+            let rv = Root { depth: g.ixarg[at + pv * 6], name: g.ixarg[at + pv * 6 + 1] };
+            let qd = g.ixarg[at + pd * 6 + 2];
+            let qv = g.ixarg[at + pv * 6 + 2];
+            // (one root only when nothing chose among several or read it
+            // back, §9.2, §9.5)
+            if !g.ixex[at / 6 + pv] || !g.ixex[at / 6 + pd] {
+                var m: u8[>..] = [];
+                format(m, f"a relative reference must point within the same root as its location (§3.9); a call of {name_text(a, src, g.fns[f].name)} gives this one a root that is not known exactly");
+                error(g, a.nodes[v].pos, m);
+                continue;
+            }
+            if qd >= 0 && qv >= 0 { if qd != qv { add_pair_requirement(g, caller, qd, qv, v); } continue; }
+            if rd.name >= 0 && rd.name == rv.name && rd.depth == rv.depth { continue; }
+            let pn = g.pinfo[g.fns[f].first + pv].name;
+            var m: u8[>..] = [];
+            format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted where {name_text(a, src, pn)} is, which a call of {name_text(a, src, g.fns[f].name)} roots elsewhere");
+            error(g, a.nodes[v].pos, m);
+        }
+    }
+}
+
+// Whether argument x names storage one way only (an exact root, §9.2): a
+// place reached through fields and elements from a variable of storage
+// of its own, a parameter, a global, or a let reference or slice bound
+// once to one root, never through a reference read out of storage.
+// Whether field or element q is a reference read back out of storage
+// (§9.5: inexact).
+fn read_ref(g: Prog&, q: i64) -> bool {
+    let t = g.nty[q];
+    return g.nref[q] || (t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt));
+}
+
+fn exact_arg(g: Prog&, a: hast::Ast&, x: i64) -> bool {
+    var q = x;
+    var steps = 0;
+    while steps < 64 {
+        steps++;
+        match a.nodes[q].e {
+            Excl e => { q = e.expr; },
+            Dot d => { if read_ref(g, q) { return false; } q = d.obj; },
+            Index i => { if read_ref(g, q) { return false; } q = i.obj; },
+            Ident _ => {
+                if g.nres[q] == R_GLOBAL { return g.nty[q] >= 0 && !holds_view(g, g.nty[q]) && !g.nref[q]; }
+                let k = scope_of(g, q);
+                if k < 0 { return false; }
+                let s = g.scopes[k];
+                if !s.is_ref && !g.nref[q] && !holds_view(g, s.ty) { return true; }
+                // (a reference parameter: its own calls answer for its root)
+                if s.is_ref && param_index(g, Root { depth: 0, name: s.name }) >= 0 { return true; }
+                return !s.mutable && !s.rback && s.rname2 == -2 && s.xr < 0;
+            },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
+// Every reference parameter a long-distance return to f carries out of
+// (§7.9, §9.2): each call gives it storage of f's caller (a parameter's
+// pointee, or static data) when f makes it, else passes it on to its own
+// caller's parameter; one call at least must answer.
+fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.crreq.len && !failed(g) {
+        let u = g.crreq[i];
+        let p = g.crreq[i + 1];
+        let f = g.crreq[i + 2];
+        let pos = g.crreq[i + 3];
+        i += 4;
+        var ok = false;
+        var c = 0;
+        let ni = g.ixcall.len;
+        while c < ni + g.fvcall.len && !failed(g) {
+            let fv = c >= ni;
+            let j = if fv { c - ni } else { c };
+            let n = if fv { g.fvcall[j + 2] } else { g.ixcall[j + 2] };
+            let at = if fv { g.fvcall[j + 3] } else { g.ixcall[j + 3] };
+            let caller = if fv { g.fvcall[j + 1] } else { g.ixcall[j + 1] };
+            let mine = (if fv { g.fvcall[j] } else { g.ixcall[j] }) == u && p < n;
+            c += 5;
+            if !mine { continue; }
+            let r = Root { depth: g.ixarg[at + p * 6], name: g.ixarg[at + p * 6 + 1] };
+            let q = g.ixarg[at + p * 6 + 2];
+            // (static data, never a temporary made for the call, §9.2)
+            let x = strip_excl(a, g.ixarg[at + p * 6 + 4]);
+            let xt = g.nty[x];
+            let stat = r.depth < 0 && (is_place(g, a, x) || (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Opt || g.types[xt].k == TK.Slice)));
+            ok = stat || (r.depth == 0 && q >= 0 && g.fns[caller].decl == g.fns[f].decl);
+            if !ok && r.depth == 0 && q >= 0 && g.types[g.pinfo[g.fns[caller].first + q].ty].k == TK.Ref { add_carry_requirement(g, caller, q, f, pos); ok = true; }
+            if !ok { break; }
+        }
+        if !ok { error(g, pos, "a long-distance return may only carry references to globals or static data"); }
+    }
+}
+
+fn add_carry_requirement(g: Prog&, u: i64, p: i64, f: i64, pos: i64) {
+    var i = 0;
+    while i < g.crreq.len { if g.crreq[i] == u && g.crreq[i + 1] == p && g.crreq[i + 2] == f { return; } i += 4; }
+    g.crreq.push(u); g.crreq.push(p); g.crreq.push(f); g.crreq.push(pos);
+}
+
+fn add_pair_requirement(g: Prog&, f: i64, pd: i64, pv: i64, v: i64) {
+    var i = 0;
+    while i < g.rpreq.len { if g.rpreq[i] == f && g.rpreq[i + 1] == pd && g.rpreq[i + 2] == pv { return; } i += 4; }
+    g.rpreq.push(f); g.rpreq.push(pd); g.rpreq.push(pv); g.rpreq.push(v);
+}
+
 fn add_rel_requirement(g: Prog&, f: i64, p: i64, v: i64) {
     var i = 0;
     while i < g.rxreq.len { if g.rxreq[i] == f && g.rxreq[i + 1] == p { return; } i += 3; }
@@ -362,6 +501,8 @@ fn add_rel_requirement(g: Prog&, f: i64, p: i64, v: i64) {
 // recursive call is a call like any other).
 fn index_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     rel_requirements(g, a, src);
+    pair_requirements(g, a, src);
+    carry_requirements(g, a, src);
     self_result_calls(g, a, src);
     var i = 0;
     while i < g.ixreq.len && !failed(g) {

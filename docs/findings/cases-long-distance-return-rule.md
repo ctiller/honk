@@ -8,8 +8,9 @@ returned value is", and §9.1 forbids a reference outliving its target's
 owner: a carried view rooted in a frame the return leaves is an error,
 one rooted in the target's caller is not.
 `tests/coverage/tcc_return_from_block_param_refs.honk` (ok) returns
-references to `outer`'s parameters through a block, which `honki` rejects
-with this message at 15:30.
+references to `outer`'s parameters through a block; `honki` accepts it,
+requiring of each call on the way to `outer` that a carried reference
+parameter name storage of `outer`'s caller.
 
 `exception_borrow_escape` throws `scratch[..]`, a view of `fail`'s local,
 through `stdlib/exception.honk`'s generic `handler`. `honki check` exits 0
