@@ -20,9 +20,9 @@ Neither compiler has completed acceptance. No Windows result is recorded.
   The pre-fix binary has the same failure. The full runner discards tool
   verdicts when other unlisted native failures exist, so that defect is
   additional to the 135 language-case failures above.
-* **Reference interpreter**: `honki/driver/main.honk` at `9a1b2953` compiles
-  through honkc and strict native C99. Emission took 240.49 seconds and
-  peaked at 3.09 GiB. Interpreter acceptance was not remeasured. The last
+* **Reference interpreter**: `honki/driver/main.honk` at `823270f5` compiles
+  through honkc and strict native C99. Emission took 243.53 seconds and
+  peaked at 3.10 GiB. Interpreter acceptance was not remeasured. The last
   recorded full result, at `8322dc30`, had 705 known failures (145 not defined
   yet) and 181 unlisted failures. Two typed local constant cases fail as
   recorded in [the finding](../findings/honki-typed-local-constant-values.md).
