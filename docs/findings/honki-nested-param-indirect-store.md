@@ -23,6 +23,11 @@ import os;
 ```
 
 and the same with `fn keep(p: const u8[:]) { fn inner(q: const u8[:]) { h.s = q; } inner(p); }`
-(a store through a nested function of the nested function). Fix: follow
+(a store through a nested function of the nested function).
+`tests/errors_tc/shrink_merged_readback_global.honk` stores this way:
+nested `put(ns: N[>..]&)` binds `let h = &ns[1];` and stores `G = Box
+{ n: r }`, `r` being `h` or `h.next`; honki accepts it, and `let h =
+&ns[1]; G = Box { n: h };` too, but rejects `G = Box { n: ns[1] };` at
+the clear (25:5). Fix: follow
 the parameter through the body's locals and inner calls; add both under
 `tests/errors_tc/`.

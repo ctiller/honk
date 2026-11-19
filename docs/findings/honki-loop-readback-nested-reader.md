@@ -29,5 +29,10 @@ program main(args: const u8[:][:]) / { Stdio, Foreign } {
 import os;
 ```
 
+The store may be a nested function's too:
+`tests/errors_tc/shrink_copy_readback_loop_nested.honk` (`keep()`,
+called after the shrink, stores `out[..]` into `h`, read as `s = h.s`
+on the next pass) is accepted.
+
 Fix: count a call after the shrink of a nested function naming the
 local; add this under `tests/errors_tc/`.

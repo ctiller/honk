@@ -20,3 +20,9 @@ names the case it needs.
    swapped): a reject case at the call (honki rejects there). §5.1,
    captured locals:
    "(transitively) shrinks", and rules 1 to 4 apply at the call.
+3. With `struct N { next: N&<u32>, v: i64 }`, `gsn` holding `N { next:
+   self, v: 7 }`: `let r .= gsn[0].next;`, `let x: N& = gsn[0]; let r:
+   N& = x.next;`, and `let r: N& = gsn[0].next;` with `gsn: N[>..]`,
+   each followed by `gsn.clear(); print(f"{r.v}");`: a reject case at
+   the clear (honki rejects there). §3.9: a self-relative link "points
+   strictly within the same enclosing array or storage root".
