@@ -143,7 +143,9 @@ impl<'a> TypeCheck<'a> {
             {
                 t = tc.ast.const_of(t);
             }
-            if matches!(tc.ast.types[t].kind, TypeKind::Void) {
+            // (an initializer none of whose paths completes leaves the
+            // binding unreached, §7.3)
+            if matches!(tc.ast.types[t].kind, TypeKind::Void) && (tc.reachable || v.is_none()) {
                 tc.error(vd, "initializer has no value");
             }
             if matches!(tc.ast.types[t].kind, TypeKind::Fn { .. }) {
