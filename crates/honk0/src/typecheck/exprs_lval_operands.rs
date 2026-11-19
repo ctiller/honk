@@ -579,6 +579,16 @@ impl<'a> TypeCheck<'a> {
                     f(self, ch, e.frame);
                 }
             }
+            // A call's trailing block runs inside the call, after its
+            // arguments: what it names is named later in the statement
+            // (§5.1), and live across the call's excl lends (§9.6).
+            if let NodeKind::Call {
+                trailing: Some(t), ..
+            } = self.ast.nodes[e.node].kind
+                && (last || nodepath[k + 1].node != t)
+            {
+                f(self, t, e.frame);
+            }
             if !last {
                 let next_node = nodepath[k + 1].node;
                 self.after_head(e.node, next_node, &mut |this, p| {

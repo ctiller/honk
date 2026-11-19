@@ -254,11 +254,11 @@ impl<'a> TypeCheck<'a> {
                 // An inexact excl borrow's candidates are locals and caller
                 // parameter pointees (§5.1). An instance's storage is
                 // neither: only its `excl` members shrink it (§9.6), and
-                // callers get its members' results, never `excl`.
-                let instance = c.root.is_some_and(|r| {
-                    let d = &self.ast.vardefs[r];
-                    d.is_global && d.name.starts_with("__i")
-                });
+                // callers get its members' results, never `excl`. (A
+                // `with` region's instance keeps its storage in locals.)
+                let instance = c
+                    .root
+                    .is_some_and(|r| self.ast.vardefs[r].name.starts_with("__i"));
                 if c.root.is_some() && c.root != root && !instance {
                     Self::add_shrink_target(&mut out, c.root, !c.exact, behind);
                 }

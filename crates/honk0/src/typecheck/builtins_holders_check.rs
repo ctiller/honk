@@ -505,7 +505,9 @@ impl TypeCheck<'_> {
             if !func.is_nested {
                 return None;
             }
-            let name = func.name.split("__with").next().unwrap_or(&func.name);
+            let (sf, call) = self.outermost_nested_call(v, sf, call);
+            let fname = &self.ast.functions[sf].name;
+            let name = fname.split("__with").next().unwrap_or(fname);
             return Some((call, name.to_string()));
         }
         let NodeKind::Call { callee, .. } = &self.ast.nodes[call].kind else {

@@ -44,6 +44,21 @@ impl<'a> TypeCheck<'a> {
 
     pub fn push_store_event(&mut self, e: StoreEvent) {
         let idx = self.storeevents.len();
+        if e.container.is_some() {
+            for k in &mut self.cur.kills {
+                if k.container != e.container {
+                    continue;
+                }
+                let d = match &self.holder_flow.store_path {
+                    Some((b, p)) if k.base == Some(*b) => p.clone(),
+                    _ => "*".to_string(),
+                };
+                k.dirty = Some(match k.dirty.take() {
+                    Some(x) if x != d => "*".to_string(),
+                    _ => d,
+                });
+            }
+        }
         if let Some(c) = e.container {
             self.stores_by_container.entry(c).or_default().push(idx);
         }

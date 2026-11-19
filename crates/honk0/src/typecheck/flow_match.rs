@@ -85,8 +85,10 @@ impl<'a> TypeCheck<'a> {
         let mut first = true;
         let mut acc = FlowState::default();
 
+        let hidden_mark = self.holder_flow.branch_hidden.len();
         let mut do_arm = |tc: &mut Self, arm: &mut MatchArm, binder: Option<VarDefId>| {
             tc.restore_flow(&entry);
+            let arm_lo = tc.storeevents.len();
             tc.push_scope(ScopeKind::Plain, None);
             if let Some(b) = binder {
                 tc.vars.push(b);
@@ -116,6 +118,10 @@ impl<'a> TypeCheck<'a> {
                 tc.void_val()
             };
             arm.body = Some(arm_body);
+            // The later arms are not reached from this one (§5.1).
+            tc.holder_flow
+                .branch_hidden
+                .push((arm_lo, tc.storeevents.len(), arm_body));
             let aflow = tc.save_flow();
             if !tc.reachable {
                 av.ty = None;
@@ -571,6 +577,7 @@ impl<'a> TypeCheck<'a> {
             *dst_arms = arms;
         }
 
+        self.holder_flow.branch_hidden.truncate(hidden_mark);
         if !first {
             self.restore_flow(&acc);
         }

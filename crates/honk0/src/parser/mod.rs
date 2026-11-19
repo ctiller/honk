@@ -59,6 +59,9 @@ pub struct Parser<'a, 'b> {
     pub destructure_temps: usize,
     /// Statements a declaration produced beyond its first, for the block.
     pub extra_stmts: Vec<NodeId>,
+    /// The node each relation a `requires` clause wrote evaluated to, in
+    /// step with the relations it pushed.
+    pub lifetime_rel_nodes: Vec<NodeId>,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -96,6 +99,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             pending_lifetime_rels: Vec::new(),
             destructure_temps: 0,
             extra_stmts: Vec::new(),
+            lifetime_rel_nodes: Vec::new(),
         }
     }
 

@@ -426,6 +426,7 @@ impl<'a> TypeCheck<'a> {
             shrunkclasstype: None,
             rebuilding: false,
             shrink_by_path: false,
+            holder_flow: HolderFlow::default(),
             cyclerounds: Vec::new(),
             retvalnode: None,
             namedresultuses: Vec::new(),

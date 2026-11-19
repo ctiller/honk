@@ -491,3 +491,39 @@ fn mentions(ast: &Ast, n: NodeId, x: &str) -> bool {
     crate::clone::children(ast, n, |c| found |= mentions(ast, c, x));
     found
 }
+
+impl TypeCheck<'_> {
+    /// The call that is the excl use of variable `v` a nested function `sf`
+    /// shrinks at `call`: when called from a nested function that does not
+    /// own or name `v` either, the outermost such call, made where the
+    /// variable is (§5.1, §7.5).
+    pub fn outermost_nested_call(
+        &self,
+        v: VarDefId,
+        mut sf: FnId,
+        mut call: NodeId,
+    ) -> (FnId, NodeId) {
+        let vname = &self.ast.vardefs[v].name;
+        for fi in (0..self.frames.len() - 1).rev() {
+            let (g, outer) = (&self.frames[fi + 1], &self.frames[fi]);
+            let (Some(osf), Some(ocall)) = (outer.sf, outer.call) else {
+                break;
+            };
+            let of = &self.ast.functions[osf];
+            if g.isfunval
+                || outer.isfunval
+                || !of.is_nested
+                || self.depth(Some(v)) > outer.scopebase as i32
+                || self.is_region_fn(Some(osf))
+                || of.qname.starts_with("__honk_op_")
+                || of
+                    .body
+                    .is_some_and(|b| self.mentions_name(b, vname, &mut Default::default()))
+            {
+                break;
+            }
+            (sf, call) = (osf, ocall);
+        }
+        (sf, call)
+    }
+}

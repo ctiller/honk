@@ -120,6 +120,14 @@ impl<'a> TypeCheck<'a> {
                     if self.depth(a.root) <= self.depth(d.root) {
                         continue;
                     }
+                    // Read back through a parameter from a local holder of
+                    // its caller's with a single recorded target root, it
+                    // keeps that root (§9.5 rule 3, caller precision).
+                    if let Some(held) = self.caller_precise_held(a)
+                        && self.depth(held) <= self.depth(d.root)
+                    {
+                        continue;
+                    }
                     let a_name = a
                         .root
                         .map(|r| self.ast.vardefs[r].name.clone())
@@ -137,6 +145,10 @@ impl<'a> TypeCheck<'a> {
                     self.fitfail = fail;
                     return false;
                 }
+            }
+            if let Some(fail) = self.excl_param_view_escape(&roots, &dsts) {
+                self.fitfail = fail;
+                return false;
             }
             let is_global_dst = self
                 .curdst
@@ -529,5 +541,90 @@ impl<'a> TypeCheck<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A borrow derived from an `excl` parameter stored into another
+    /// parameter's storage (§9.7): a lower-right one only where the
+    /// parameters' lifetime labels establish that the `excl` one's lifetime
+    /// is at least the other's. (`excl_param_escape` rejects storing the
+    /// `excl` borrow itself.)
+    fn excl_param_view_escape(&mut self, roots: &Roots, dsts: &[ShrinkTarget]) -> Option<String> {
+        let spec = self.cur_real_frame().spec?;
+        let sf = self.ast.fnspecs[spec].sf;
+        let params = self.ast.fnspecs[spec].params.clone();
+        let label = |tc: &Self, p: VarDefId| -> Option<String> {
+            let name = &tc.ast.vardefs[p].name;
+            let decl = tc.ast.functions[sf]
+                .params
+                .iter()
+                .find(|q| &q.name == name)?;
+            tc.ast.surface.type_lifetime.get(&decl.ty?).cloned()
+        };
+        let is_ref = |tc: &Self, p: VarDefId| {
+            tc.ast.vardefs[p]
+                .ty
+                .is_some_and(|ty| is_ref_or_slice(&tc.ast.types[ty]))
+        };
+        for &p in &params {
+            if !is_ref(self, p)
+                || !self.ast.vardefs[p]
+                    .ty
+                    .is_some_and(|ty| self.ast.types[ty].excl)
+            {
+                continue;
+            }
+            let Some(pr) = self.ref_root_of(p) else {
+                continue;
+            };
+            if !roots.alts.iter().any(|a| a.root == Some(pr)) {
+                continue;
+            }
+            for &q in &params {
+                if q == p || !is_ref(self, q) {
+                    continue;
+                }
+                let Some(qr) = self.ref_root_of(q) else {
+                    continue;
+                };
+                if qr == pr || !dsts.iter().any(|d| d.root == Some(qr)) {
+                    continue;
+                }
+                let (pn, qn) = (
+                    self.ast.vardefs[p].name.clone(),
+                    self.ast.vardefs[q].name.clone(),
+                );
+                let bounded = label(self, p).zip(label(self, q)).is_some_and(|(a, b)| {
+                    self.ast.surface.fn_lifetime_outlives.contains(&(sf, a, b))
+                });
+                if !bounded {
+                    return Some(format!(
+                        "a borrow of the excl parameter {pn} cannot escape into {qn}'s storage: no lifetime labels establish that {pn}'s lifetime is at least {qn}'s (§9.7)"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// The single root the caller's holder behind parameter class root
+    /// `a.root` recorded, when `a` was read back out of it in a function
+    /// outside any recursive cycle (§9.5 rule 3).
+    fn caller_precise_held(&self, a: &RootAlt) -> Option<Option<VarDefId>> {
+        let r = a.root?;
+        if !a.classread || !self.is_class_root(Some(r)) {
+            return None;
+        }
+        let h = self.ast.vardefs[r].class_from?;
+        let hd = &self.ast.vardefs[h];
+        if hd.is_global || hd.ty.is_none_or(|t| is_ref_or_slice(&self.ast.types[t])) {
+            return None;
+        }
+        let spec = self.cur_real_frame().spec?;
+        let sf = self.ast.fnspecs[spec].sf;
+        if self.ast.fnspecs[spec].in_cycle || self.fn_is_rec(sf) {
+            return None;
+        }
+        let c = &hd.contents;
+        (!c.unknown && c.alts.len() == 1).then(|| c.alts[0].root)
     }
 }

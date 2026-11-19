@@ -181,12 +181,26 @@ pub enum ScopeKind {
     Defer = 5,
 }
 
+/// What the emptied-holder rules (§5.1) know of the stores being made.
+#[derive(Debug, Clone, Default)]
+pub struct HolderFlow {
+    /// The holder path the assignment being checked stores into: its base
+    /// and kill path.
+    pub store_path: Option<(VarDefId, String)>,
+    /// The store events of the branches no path reaches the one being
+    /// checked from: [lo, hi) made in branch node n ("along all paths").
+    pub branch_hidden: Vec<(usize, usize, NodeId)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Kill {
     pub container: Option<VarDefId>,
     pub base: Option<VarDefId>,
     pub path: String,
     pub at: usize,
+    /// The path of the container stored into since `at`, if any (`*` for
+    /// several or one not known), which a later emptying may cover.
+    pub dirty: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -633,6 +647,7 @@ pub struct TypeCheck<'a> {
     pub shrunkclasstype: Option<TypeId>,
     pub rebuilding: bool,
     pub shrink_by_path: bool,
+    pub holder_flow: HolderFlow,
     pub cyclerounds: Vec<CycleRound>,
     pub retvalnode: Option<NodeId>,
     pub namedresultuses: Vec<NamedResultUse>,

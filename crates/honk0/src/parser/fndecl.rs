@@ -241,6 +241,7 @@ impl<'a, 'b> Parser<'a, 'b> {
 
         let saved_param_lt = std::mem::take(&mut self.cur_param_lifetimes);
         let saved_rels = std::mem::take(&mut self.pending_lifetime_rels);
+        let saved_rel_nodes = std::mem::take(&mut self.lifetime_rel_nodes);
         for p in &params {
             if let Some(ty) = p.ty
                 && let Some(lt) = self.ast.surface.type_lifetime.get(&ty)
@@ -394,6 +395,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let end = self.prev_loc();
         self.cur_param_lifetimes = saved_param_lt;
         self.pending_lifetime_rels = saved_rels;
+        self.lifetime_rel_nodes = saved_rel_nodes;
         self.current_generics.truncate(saved);
         self.bind_generic_names(first_type, &generics);
 
@@ -495,7 +497,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             let expr = {
                 let prev = self.in_requires_contract;
                 self.in_requires_contract = kind == ContractKind::Requires;
+                let (mark, nodes_mark) = (
+                    self.pending_lifetime_rels.len(),
+                    self.lifetime_rel_nodes.len(),
+                );
                 let e = self.parse_expr_no_struct_lit();
+                if self.in_requires_contract {
+                    self.keep_conjunct_lifetime_rels(e, mark, nodes_mark);
+                }
                 self.in_requires_contract = prev;
                 e
             };

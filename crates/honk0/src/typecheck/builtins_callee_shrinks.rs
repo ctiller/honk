@@ -559,6 +559,7 @@ impl<'a> TypeCheck<'a> {
             base: Some(base_id),
             path: format!("{bpath}{path}"),
             at: storesbase,
+            dirty: None,
         });
     }
 
