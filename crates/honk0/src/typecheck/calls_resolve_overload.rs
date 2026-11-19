@@ -18,6 +18,32 @@ impl<'a> TypeCheck<'a> {
         let (preval, prenode) = pre;
         let (entryreach, mut nomatch) = entry_nomatch;
 
+        // A missing required argument is known before evaluating any argument.
+        // Report it at the call, ahead of errors inside its supplied arguments.
+        if let [sf] = cands {
+            let params = &self.ast.functions[*sf].params;
+            let required = params
+                .iter()
+                .position(|p| p.default_val.is_some())
+                .unwrap_or(params.len());
+            let given = match &self.ast.nodes[c].kind {
+                NodeKind::Call { args, .. } => args.len() + usize::from(prenode.is_some()),
+                _ => unreachable!(),
+            };
+            if given < required {
+                if let Some(nm) = &mut nomatch {
+                    **nm = true;
+                    return Val::default();
+                }
+                let at_least = if required < params.len() {
+                    "at least "
+                } else {
+                    ""
+                };
+                return self.error(c, format!("wrong number of arguments: too few arguments: {given} given, {at_least}{required} needed"));
+            }
+        }
+
         let mut argnodes = Vec::new();
         let mut argvals = Vec::new();
         if let Some(pn) = prenode {
