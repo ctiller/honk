@@ -1,0 +1,395 @@
+// be/obj's tests (run from the repository root; the testdata directory may
+// be named as the argument). Objects go to build/be_obj. Each check names
+// its oracle:
+// * x64_link: the system `cc` links the x86-64 object with
+//   testdata/obj/main.c and runs it; stdout must be x64_link.out (what the
+//   C program prints by C semantics) and the status 42.
+// * x64_readelf, x64_objdump, a64_readelf: GNU readelf and objdump decode
+//   the object; their output must contain the lines of the .readelf and
+//   .objdump files in order (blanks collapsed). Those lines state the ELF
+//   fields the gABI, the psABI and AAELF64 call for, laid out by hand, in
+//   the tools' formats; the instruction bytes are the Intel SDM's and the
+//   Arm ARM's encodings (GNU as and llvm-mc agree).
+// * a64_fields: header fields and r_type numbers read from the bytes
+//   against AAELF64's values (below).
+// * misuse: each misuse the demand lists aborts; the same calls used
+//   rightly do not.
+// * a64_link: ld.lld links the aarch64 object at fixed addresses and
+//   llvm-objdump disassembles it: the branch and page offsets the linker
+//   filled in (a64_link.objdump, worked out by hand) show that each
+//   relocation names the right place, symbol and type. Skipped where
+//   ld.lld or llvm-objdump is missing.
+// Prints each failure, then a summary; 1 if any failed.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.obj.obj;
+import honkc.be.obj.test_objs;
+
+let WORK = "build/be_obj";
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool / { Fs } {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+// Runs argv: its status, -1 if it did not start.
+fn run(argv: const u8[:][:], out: u8[>..]&, err: u8[>..]&) -> i64 / { Process } {
+    return match Process::run(argv, "", out, err) {
+        Ok v => v.value,
+        Err e => -1,
+    };
+}
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+// The line with each run of blanks one space, none at the ends.
+fn norm(line: const u8[:], out: u8[>..]&) {
+    var gap = false;
+    for c in line {
+        if is_blank(c) {
+            gap = out.len > 0;
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+}
+
+// The start of each line of text, and text.len + 1 at the end.
+fn line_starts(text: const u8[:], starts: i64[>..]&) {
+    starts.push(0);
+    for i in 0..text.len {
+        if text[i] == '\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts.push(text.len + 1);
+}
+
+// Why got lacks the non-blank lines of want in order, or "" if it has them.
+fn in_order(got: const u8[:], want: const u8[:], why: u8[>..]&) {
+    var gs: i64[>..] = [];
+    line_starts(got, gs);
+    var ws: i64[>..] = [];
+    line_starts(want, ws);
+    var g = 0;
+    for w in 0..ws.len - 1 {
+        var wl: u8[>..] = [];
+        norm(want[ws[w]..ws[w + 1] - 1], wl);
+        if wl.len == 0 {
+            continue;
+        }
+        var found = false;
+        while !found && g < gs.len - 1 {
+            var gl: u8[>..] = [];
+            let end = if gs[g + 1] - 1 > got.len {
+                got.len
+            } else {
+                gs[g + 1] - 1
+            };
+            norm(got[gs[g]..end], gl);
+            g++;
+            found = gl[..] == wl[..];
+        }
+        if !found {
+            format(why, f"missing, in order: {wl}");
+            return;
+        }
+    }
+}
+
+// The output of argv (status 0) must hold the lines of testdata file
+// `want` in order.
+fn tool_check(argv: const u8[:][:], dir: const u8[:], want: const u8[:], why: u8[>..]&) / { Os } {
+    var exp: u8[>..] = [];
+    if !slurp(f"{dir}/{want}", exp) {
+        format(why, f"cannot read {dir}/{want}");
+        return;
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let st = run(argv, out, err);
+    if st != 0 {
+        format(why, f"{argv[0]} exited {st}: {err}");
+        return;
+    }
+    in_order(out, exp, why);
+}
+
+fn x64_link(dir: const u8[:], why: u8[>..]&) / { Os } {
+    let exe = f"{WORK}/x64_link";
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let o = f"{WORK}/x64.o";
+    let c = f"{dir}/main.c";
+    var argv: const u8[:][>..] = [];
+    argv.push("cc");
+    argv.push("-o");
+    argv.push(exe);
+    argv.push(o);
+    argv.push(c);
+    let st = run(argv, out, err);
+    if st != 0 {
+        format(why, f"cc exited {st}: {err}");
+        return;
+    }
+    out.clear();
+    argv.clear();
+    argv.push(exe);
+    let rc = run(argv, out, err);
+    var want: u8[>..] = [];
+    if !slurp(f"{dir}/x64_link.out", want) {
+        format(why, f"cannot read {dir}/x64_link.out");
+        return;
+    }
+    if out[..] != want[..] {
+        format(why, f"stdout:\n{out}want:\n{want}");
+    } else if rc != 42 {
+        format(why, f"status {rc}, want 42");
+    }
+}
+
+// The first of names that runs (`--version` exits 0) onto tool.
+fn find_tool(names: const u8[:][:], tool: u8[>..]&) / { Process } {
+    for n in names {
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        if run([n, "--version"], out, err) == 0 {
+            tool.append(n);
+            return;
+        }
+    }
+}
+
+// Whether a64_link ran (false: skipped).
+fn a64_link(dir: const u8[:], why: u8[>..]&) -> bool / { Os } {
+    var lld: u8[>..] = [];
+    find_tool(["ld.lld"], lld);
+    var objdump: u8[>..] = [];
+    find_tool(["llvm-objdump", "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18"], objdump);
+    if lld.len == 0 || objdump.len == 0 {
+        return false;
+    }
+    let exe = f"{WORK}/a64_link";
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let o = f"{WORK}/a64.o";
+    var argv: const u8[:][>..] = [];
+    argv.push(lld);
+    for a in ["-static", "--no-relax", "-e", "_start", "--section-start=.text=0x10000", "--section-start=.rodata=0x20000",
+        "--section-start=.data=0x30000", "-o"] {
+        argv.push(a);
+    }
+    argv.push(exe);
+    argv.push(o);
+    let st = run(argv, out, err);
+    if st != 0 {
+        format(why, f"ld.lld exited {st}: {err}");
+        return true;
+    }
+    argv.clear();
+    argv.push(objdump);
+    for a in ["-d", "-s", "-j", ".text", "-j", ".data"] {
+        argv.push(a);
+    }
+    argv.push(exe);
+    tool_check(argv, dir, "a64_link.objdump", why);
+    return true;
+}
+
+// Reads n little-endian bytes at b[at..].
+fn le(b: const u8[:], at: i64, n: i64) -> i64 {
+    var v = 0;
+    for i in 0..n {
+        v = v | (b[at + i] as i64 << (8 * i));
+    }
+    return v;
+}
+
+// AAELF64 (ELF for the Arm 64-bit Architecture) and the gABI: EM_AARCH64
+// = 183, ET_REL = 1, ELFCLASS64 = 2, ELFDATA2LSB = 1; the r_type numbers
+// of the code's relocations in order: R_AARCH64_CALL26 = 283,
+// R_AARCH64_ADR_PREL_PG_HI21 = 275, R_AARCH64_ADD_ABS_LO12_NC = 277,
+// ADR_PREL_PG_HI21 again, R_AARCH64_LDST64_ABS_LO12_NC = 286,
+// R_AARCH64_JUMP26 = 282; the data's: R_AARCH64_ABS64 = 257,
+// R_AARCH64_PREL32 = 261.
+fn a64_fields(b: const u8[:], why: u8[>..]&) {
+    if b.len < 64 || b[..4] != "\x7fELF" || b[4] != 2 || b[5] != 1 || le(b, 16, 2) != 1 || le(b, 18, 2) != 183 {
+        why.append("ident, e_type or e_machine");
+        return;
+    }
+    let shoff = le(b, 40, 8);
+    let shnum = le(b, 60, 2);
+    var types: i64[>..] = [];
+    for i in 0..shnum {
+        let h = shoff + 64 * i;
+        if le(b, h + 4, 4) == 4 {
+            let off = le(b, h + 24, 8);
+            let size = le(b, h + 32, 8);
+            for e in 0..size / 24 {
+                types.push(le(b, off + 24 * e + 8, 4));
+            }
+        }
+    }
+    let want = [283, 275, 277, 275, 286, 282, 257, 261];
+    if types[..] != want[..] {
+        format(why, f"r_types {types}");
+    }
+}
+
+// Machine-independent: kinds a machine lacks map to -1.
+fn mapping(why: u8[>..]&) {
+    if obj::reloc_type(obj::Machine.Aarch64, be::RelocKind.Plt32) != -1 ||
+        obj::reloc_type(obj::Machine.Aarch64, be::RelocKind.GotPcRel) != -1 ||
+        obj::reloc_type(obj::Machine.X86_64, be::RelocKind.A64Call26) != -1 ||
+        obj::reloc_type(obj::Machine.X86_64, be::RelocKind.GotPcRel) != 42 {
+        why.append("reloc_type");
+    }
+}
+
+// Misuse case c of an aarch64 object, each an internal error the demand
+// names; case 0 is the same object used rightly.
+fn misuse(c: i64) {
+    var o = obj::Obj {};
+    obj::init(o, obj::Machine.Aarch64);
+    let t = obj::add_section(o, ".text", obj::SecKind.Text, 4);
+    let b = obj::add_section(o, ".bss", obj::SecKind.Bss, 8);
+    let f = obj::declare(o, "f", obj::Bind.Local, obj::SymKind.Func);
+    obj::reserve(o, t, 4);
+    var out: u8[>..] = [];
+    if c == 0 {
+        obj::define(o, f, t, 0, 4);
+        obj::add_reloc(o, t, be::Reloc { at: 0, kind: be::RelocKind.A64Call26, sym: f, addend: 0 });
+        obj::emit(o, out);
+    } else if c == 1 {
+        // a kind aarch64 lacks
+        obj::add_reloc(o, t, be::Reloc { at: 0, kind: be::RelocKind.Plt32, sym: f, addend: 0 });
+    } else if c == 2 {
+        // patched bytes past the section's end
+        obj::add_reloc(o, t, be::Reloc { at: 1, kind: be::RelocKind.A64Call26, sym: f, addend: 0 });
+    } else if c == 3 {
+        // a local symbol never defined
+        obj::emit(o, out);
+    } else if c == 4 {
+        obj::define(o, f, t, 0, 4);
+        obj::define(o, f, t, 0, 4);
+    } else if c == 5 {
+        obj::align_section(o, t, 12);
+    } else if c == 6 {
+        obj::append(o, b, "x");
+    } else if c == 7 {
+        obj::section_symbol(o, 2);
+    } else {
+        obj::add_reloc(o, t, be::Reloc { at: 0, kind: be::RelocKind.A64Call26, sym: 3, addend: 0 });
+    }
+}
+
+fn aborts(c: i64) -> bool {
+    return with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        misuse(c);
+        false
+    };
+}
+
+fn misuses(why: u8[>..]&) {
+    if aborts(0) {
+        why.append("case 0 aborted");
+    }
+    for c in 1..9 {
+        if !aborts(c) {
+            format(why, f"case {c} did not abort; ");
+        }
+    }
+}
+
+fn report(name: const u8[:], why: const u8[:], failed: i64&) / { Stdio } {
+    if why.len > 0 {
+        failed++;
+        Stdio::write_err(f"{name}: {why}\n");
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    let dir: const u8[:] = if args.len > 1 {
+        args[1]
+    } else {
+        "honkc/be/testdata/obj"
+    };
+    if !Fs::is_dir(WORK) {
+        Fs::make_dir(WORK);
+    }
+    var x64 = obj::Obj {};
+    test_objs::x64(x64);
+    var a64_obj = obj::Obj {};
+    test_objs::a64(a64_obj);
+    var a64: u8[>..] = [];
+    obj::emit(a64_obj, a64);
+    var failed = 0;
+    var checks = 0;
+    var skipped = 0;
+    var why: u8[>..] = [];
+    if !obj::write(x64, f"{WORK}/x64.o") || !obj::write(a64_obj, f"{WORK}/a64.o") {
+        why.append("cannot write the objects");
+    }
+    report("write", why, failed);
+    checks++;
+    why.clear();
+    x64_link(dir, why);
+    report("x64_link", why, failed);
+    checks++;
+    why.clear();
+    tool_check(["readelf", "-W", "-h", "-S", "-s", "-r", f"{WORK}/x64.o"], dir, "x64.readelf", why);
+    report("x64_readelf", why, failed);
+    checks++;
+    why.clear();
+    tool_check(["objdump", "-dr", f"{WORK}/x64.o"], dir, "x64.objdump", why);
+    report("x64_objdump", why, failed);
+    checks++;
+    why.clear();
+    tool_check(["readelf", "-W", "-h", "-S", "-s", "-r", f"{WORK}/a64.o"], dir, "a64.readelf", why);
+    report("a64_readelf", why, failed);
+    checks++;
+    why.clear();
+    a64_fields(a64, why);
+    report("a64_fields", why, failed);
+    checks++;
+    why.clear();
+    mapping(why);
+    report("mapping", why, failed);
+    checks++;
+    why.clear();
+    misuses(why);
+    report("misuse", why, failed);
+    checks++;
+    why.clear();
+    if a64_link(dir, why) {
+        report("a64_link", why, failed);
+        checks++;
+    } else {
+        skipped++;
+        Stdio::write_err("a64_link: skipped (no ld.lld or llvm-objdump)\n");
+    }
+    print(f"be/obj: {checks} checks, {failed} failed, {skipped} skipped");
+    return if failed > 0 {
+        1
+    } else {
+        0
+    };
+}
