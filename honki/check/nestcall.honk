@@ -2,6 +2,7 @@
 // the variables it captures hold then (language §7.5, §7.6, §9.2).
 namespace hchk;
 import syntax.ast;
+import .storeargs;
 import .types;
 import .decls;
 import .roots;
@@ -9,6 +10,11 @@ import .storesum;
 import .nested;
 import .nestsum;
 import .generic;
+import .expr;
+import .places;
+import .pdefaults;
+import .lend;
+import .names;
 
 // add_store for a nested body's store at pos, made at a call of it with
 // what the stored variable holds then: what it holds must outlive the
@@ -234,11 +240,180 @@ fn dest_holder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64, p: i6
     return -1;
 }
 
+// Whether value `at` is assigned in f through a local of its own bound
+// to a conditional, not parameter `pname` itself (by declaration): one
+// that may point into what that parameter names (§9.2).
+fn alias_store(g: Prog&, a: hast::Ast&, f: i64, at: i64, pname: i64) -> bool {
+    let d = g.fns[f].decl;
+    if d < 0 || a.nodes[at].pos < a.decls[d].pos || a.nodes[at].pos >= a.decls[d].end { return false; }   // (a store of a callee's, carried)
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            Assign s => {
+                if s.lhs.n != 1 || s.rhs.n != 1 || hast::at(a, s.rhs, 0) != at { continue; }
+                let r = place_root(a, hast::at(a, s.lhs, 0));
+                return r >= 0 && r < g.ndecl.len && g.ndecl[r] >= 0 && g.ndecl[r] != pname && cond_bound(a, g.ndecl[r]);
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether the store f's summary records first for its parameter d is an
+// assignment through a reference field read below its root, a parameter
+// of the function the store is in: by the declared types along the path,
+// so that it does not depend on whether that function is checked yet.
+fn thru_ref_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, d: i64) -> bool {
+    let fi = g.fns[f];
+    let t = top_at(g, a, a.decls[fi.decl].pos);
+    if t < 0 || g.sum_off[t] < 0 { return false; }
+    let at = g.sat[2 * (g.sum_off[t] + d)];
+    if at < 0 { return false; }
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            Assign s => {
+                if s.lhs.n != 1 || s.rhs.n != 1 || hast::at(a, s.rhs, 0) != at { continue; }
+                let l = hast::at(a, s.lhs, 0);
+                let r = place_root(a, l);
+                if r < 0 { return false; }
+                var ty = root_param_ty(g, a, src, r, a.nodes[k].pos);
+                if ty < 0 { return false; }
+                var path: i64[>..] = [];
+                var q = l;
+                while q != r && q >= 0 { path.push(q); match a.nodes[q].e { Dot x => { q = x.obj; }, Index x => { q = x.obj; }, _ => { return false; } } }
+                var through = false;
+                var i = path.len - 1;
+                while i >= 0 {
+                    if through { return true; }
+                    let u = g.types[ty];
+                    match a.nodes[path[i]].e {
+                        Dot x => {
+                            if u.k != TK.Struct { return false; }
+                            let si = g.structs[u.a];
+                            var ft = -1;
+                            for j in 0..si.n { if name_text(a, src, g.flds[si.first + j].name) == name_text(a, src, x.name) { ft = settle(g, g.flds[si.first + j].ty); } }
+                            if ft < 0 { return false; }
+                            if g.types[ft].k == TK.Ref { through = true; ty = settle(g, g.types[ft].a); } else { ty = ft; }
+                        },
+                        _ => { if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice { return false; } ty = settle(g, u.a); },
+                    }
+                    i--;
+                }
+                return false;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The pointee type of parameter r (an identifier) of the function whose
+// body holds pos, by its declaration, or -1 when r names no parameter.
+fn root_param_ty(g: Prog&, a: hast::Ast&, src: const u8[:], r: i64, pos: i64) -> i64 {
+    var tok = -1;
+    match a.nodes[r].e { Ident q => { if q.name.parts == 1 && !q.name.global { tok = q.name.tok; } }, _ => {} }
+    if tok < 0 { return -1; }
+    var best = -1;
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.decl < 0 || fi.generic || fi.tmpl >= 0 || pos < a.decls[fi.decl].pos || pos >= a.decls[fi.decl].end { continue; }
+        if best < 0 || a.decls[fi.decl].end - a.decls[fi.decl].pos < a.decls[g.fns[best].decl].end - a.decls[g.fns[best].decl].pos { best = f; }
+    }
+    if best < 0 { return -1; }
+    let fb = g.fns[best];
+    for i in 0..fb.n { if same_name(a, src, g.pinfo[fb.first + i].name, tok) { let pt = settle(g, g.pinfo[fb.first + i].ty); return if g.types[pt].k == TK.Ref { settle(g, g.types[pt].a) } else { pt }; } }
+    return -1;
+}
+
+// Whether the local declared at name token d is bound to a conditional
+// (it may name either branch's storage, §9.2 Merged values).
+fn cond_bound(a: hast::Ast&, d: i64) -> bool {
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            VarDecl v => {
+                if v.names.n != 1 || hast::at(a, v.names, 0) != d || v.inits.n != 1 { continue; }
+                match a.nodes[hast::at(a, v.inits, 0)].e { If _ => { return true; }, Match _ => { return true; }, _ => { return false; } }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether the name at tok, rebound with `.=` at pos in top function t,
+// is a local declared there before as a reference to no reference slot
+// (a `.=` of it rebinds it, not what it names, §3.8): the latest
+// declaration of that name whose block holds pos.
+fn local_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64, pos: i64) -> bool {
+    var found = -1;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos >= pos { continue; }
+        match a.nodes[k].e {
+            VarDecl v => { if v.names.n == 1 && same_name(a, src, hast::at(a, v.names, 0), tok) && pos < decl_scope_end(g, a, t, k) && (found < 0 || a.nodes[k].pos > a.nodes[found].pos) { found = k; } },
+            _ => {},
+        }
+    }
+    if found < 0 { return false; }
+    match a.nodes[found].e {
+        VarDecl v => {
+            if v.ty < 0 { return v.rebind; }
+            match a.types[v.ty].t {
+                Ref r => { match a.types[r.sub].t { Ref _ => { return false; }, Opt _ => { return false; }, _ => { return true; } } },
+                Opt _ => { return true; },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// What f stores from a reference parameter into what its by-value holder
+// parameter d (given the local holder dx) leads to through references:
+// the stored reference must outlive each storage those references may
+// name that can hold one to its pointee (§9.2 Store, §9.5).
+fn held_class_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
+    let pr = place_root(a, strip_lend(a, dx));
+    let k0 = if pr >= 0 && pr == strip_lend(a, dx) { scope_of(g, pr) } else { -1 };
+    if failed(g) || k0 < 0 || g.scopes[k0].is_ref || !thru_ref_store(g, a, src, f, d) { return; }
+    // (the storages reached, two references deep at most: scopes)
+    var ks: i64[>..] = [k0];
+    var i = 0;
+    while i < ks.len && i < 64 {
+        let h = g.scopes[ks[i]];
+        var rs: i64[>..] = [h.rdepth, h.rname, h.rdepth2, h.rname2];
+        var x = if h.is_ref { -1 } else { h.xr };
+        while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
+        var j = 0;
+        while j < rs.len { if rs[j + 1] >= 0 { for q in 0..g.scopes.len { let c = g.scopes[q]; if c.name == rs[j + 1] && c.depth == rs[j] && !c.is_ref && !c.fnv { var seen = false; for z in ks { seen = seen || z == q; } if !seen { ks.push(q); } } } } j += 2; }
+        i++;
+    }
+    let fi = g.fns[f];
+    for s in 0..fi.n {
+        if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
+        let sx = arg_at(a, recv, args, s);
+        let st = g.types[settle(g, g.pinfo[fi.first + s].ty)];
+        if sx < 0 || st.k != TK.Ref || holds_view(g, st.a) || !is_place(g, a, strip_lend(a, sx)) { continue; }
+        let r = owner(g, a, strip_lend(a, sx));
+        if r.name < 0 { continue; }
+        for q in ks {
+            let c = g.scopes[q];
+            if q == k0 || c.depth >= r.depth || !refers_to(g, settle(g, c.ty), settle(g, st.a)) { continue; }
+            var m: u8[>..] = [];
+            let rn = name_text(a, src, r.name);
+            format(m, f"call {name_text(a, src, fi.name)} stores a reference rooted at {rn} into what its parameter {name_text(a, src, g.pinfo[fi.first + d].name)} leads to, which may be {name_text(a, src, c.name)}, which {rn} does not outlive");
+            error(g, a.nodes[e].pos, m);
+            return;
+        }
+    }
+}
+
 // A value of a local given for f's by-value parameter d, holding writable
 // references to holders: what f stores from the parameters in sm into d
 // lands in what those references name, the locals the value is rooted in
 // (§5.1, §9.2).
-fn held_ref_stores(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
+fn held_ref_stores(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
     let pr = place_root(a, strip_lend(a, dx));
     let k0 = if pr >= 0 { scope_of(g, pr) } else { -1 };
     if k0 < 0 { return; }
@@ -248,7 +423,7 @@ fn held_ref_stores(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List,
     while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
     var i = 0;
     while i < rs.len {
-        if rs[i + 1] >= 0 { for j in 0..g.scopes.len { let s = g.scopes[j]; if s.name == rs[i + 1] && s.depth == rs[i] && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, f, recv, args, d, sm, j); } } }
+        if rs[i + 1] >= 0 { for j in 0..g.scopes.len { let s = g.scopes[j]; if s.name == rs[i + 1] && s.depth == rs[i] && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, src, f, recv, args, d, sm, j); } } }
         i += 2;
     }
 }
@@ -481,7 +656,7 @@ fn ref_field_targets(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i6
         if r.name < 0 { continue; }
         for j in 0..g.scopes.len {
             let s = g.scopes[j];
-            if j != k && s.name == r.name && s.depth == r.depth && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, f, recv, args, d, sm, j); }
+            if j != k && s.name == r.name && s.depth == r.depth && !s.is_ref && !s.fnv && holds_view(g, s.ty) { store_from_args(g, a, src, f, recv, args, d, sm, j); }
         }
     }
 }

@@ -8,6 +8,7 @@
 // summary over to its arguments, to a fixpoint.
 namespace hchk;
 import .destroot;
+import .storeargs;
 import syntax.ast;
 import .types;
 import .blockstore;
@@ -215,7 +216,11 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                         let init = hast::at(a, v.inits, 0);
                         let m = span_mask(g, a, src, t, init, amark);
                         if m == 0 { continue; }
-                        let dm = if v.rebind { dest_mask(g, a, src, t, init, amark) } else { view_alias(g, a, src, t, init, amark) };
+                        // (a reference-typed binding of a conditional binds each
+                        // branch by reference too, §4.1)
+                        var bref = v.rebind;
+                        if v.ty >= 0 { match a.types[v.ty].t { Ref _ => { match a.nodes[init].e { If _ => { bref = true; }, Match _ => { bref = true; }, _ => {} } }, _ => {} } }
+                        let dm = if bref { dest_mask(g, a, src, t, init, amark) } else { view_alias(g, a, src, t, init, amark) };
                         for i in 0..v.names.n {
                             let nm = hast::at(a, v.names, i);
                             var found = false;
@@ -240,6 +245,8 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     if r < 0 { continue; }
                     match a.nodes[r].e {
                         Ident q => {
+                            // (`r .= x` of a local reference itself rebinds it: no store)
+                            if s.op == htok::Kind.DotAssign && r == hast::at(a, s.lhs, 0) && local_rebind(g, a, src, t, q.name.tok, a.nodes[k].pos) { continue; }
                             let v = hast::at(a, s.rhs, 0);
                             let dm = name_mask(g, a, src, t, q.name.tok, amark, true); let sm = trim_self_mask(g, a, src, t, dm, span_mask(g, a, src, t, v, amark), false);
                             add_effect(g, t, dm, sm, v, param_tok(g, a, t, sm));
@@ -311,6 +318,14 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                 srcm = trim_self_mask(g, a, src, t, dm, srcm, (sm >> d) & 1 == 1); if add_effect(g, t, dm, srcm, g.sat[2 * (g.sum_off[u] + d)], g.sat[2 * (g.sum_off[u] + d) + 1]) { changed = true; }
             }
         }
+        // What one parameter is given from another holds what that one is
+        // given by any store of the call, before or after (§9.2).
+        for t in 0..nt {
+            for d in 0..g.sum_n[t] {
+                let sm = g.seff[g.sum_off[t] + d] as! u64;
+                for s in 0..g.sum_n[t] { if s != d && (sm >> s) & 1 == 1 && add_effect(g, t, (1 as u64) << d, g.seff[g.sum_off[t] + s] as! u64, -1, -1) { changed = true; } }
+            }
+        }
         if !changed { break; }
     }
 }
@@ -333,8 +348,8 @@ fn apply_summary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv
         let into = ref_in || (pt.k != TK.Ref && wslice(g, g.pinfo[fi.first + d].ty, 0) && holds_view(g, g.pinfo[fi.first + d].ty));
         let dx = arg_at(a, recv, args, d);
         if dx < 0 { continue; }
-        if !into && lit_holders_store(g, a, f, recv, args, d, sm, dx) { continue; }
-        if !into && pt.k != TK.Ref && writes_views(g, settle(g, g.pinfo[fi.first + d].ty), 0) { held_ref_stores(g, a, f, recv, args, d, sm, dx); continue; }
+        if !into && lit_holders_store(g, a, src, f, recv, args, d, sm, dx) { continue; }
+        if !into && pt.k != TK.Ref && writes_views(g, settle(g, g.pinfo[fi.first + d].ty), 0) { held_class_store(g, a, src, e, f, recv, args, d, sm, dx); held_ref_stores(g, a, src, f, recv, args, d, sm, dx); continue; }
         if !into { continue; }
         outlives_store(g, a, src, e, f, recv, args, d, sm, dx); if ref_in { for s in 0..fi.n { if s < 64 && (sm >> s) & 1 == 1 && arg_at(a, recv, args, s) >= 0 { bs_summary(g, a, f, d, dx, s, arg_at(a, recv, args, s)); } } }
         // The local holding the holders: a reference argument's own; a
@@ -356,41 +371,11 @@ fn apply_summary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv
             // one too.
             let h = g.scopes[k];
             var j2 = g.scopes.len - 1;
-            while j2 >= 0 { if g.scopes[j2].name == h.rname && g.scopes[j2].depth == h.rdepth && !g.scopes[j2].is_ref { store_from_args(g, a, f, recv, args, d, sm, j2); } j2--; }
+            while j2 >= 0 { if g.scopes[j2].name == h.rname && g.scopes[j2].depth == h.rdepth && !g.scopes[j2].is_ref { store_from_args(g, a, src, f, recv, args, d, sm, j2); } j2--; }
         }
-        if ref_in && k >= 0 && g.scopes[k].is_ref && place_root(a, strip_lend(a, dx)) == strip_lend(a, dx) { store_from_args(g, a, f, recv, args, d, sm, k); ref_arg_holders(g, a, f, recv, args, d, sm, k); } if k < 0 || g.scopes[k].is_ref { continue; }
+        if ref_in && k >= 0 && g.scopes[k].is_ref && place_root(a, strip_lend(a, dx)) == strip_lend(a, dx) { store_from_args(g, a, src, f, recv, args, d, sm, k); ref_arg_holders(g, a, src, f, recv, args, d, sm, k); } if k < 0 || g.scopes[k].is_ref { continue; }
         if ref_in && summary_depth(g, a, src, e, f, recv, args, d, sm, k) { return; }
-        store_from_args(g, a, f, recv, args, d, sm, k); if ref_in { ref_field_targets(g, a, src, f, recv, args, d, sm, k); }
-    }
-}
-
-// Holder k now holds what f's parameters in sm, stored into parameter d,
-// may view: the roots of the arguments for them (§5.1).
-fn store_from_args(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, k: i64) {
-    let fi = g.fns[f];
-    for s in 0..fi.n {
-        if s >= 64 || (sm >> s) & 1 == 0 { continue; } if s == d { let st0 = g.types[g.pinfo[fi.first + s].ty]; if st0.k == TK.Ref && views_owned(g, settle(g, st0.a), settle(g, st0.a)) { let h0 = g.scopes[k]; add_store(g, k, if h0.is_ref { scope_root(h0) } else { Root { depth: h0.depth, name: h0.name } }); } continue; }
-        let sx = arg_or_default(g, a, f, recv, args, s); if sx < 0 { continue; }
-        let st = g.types[g.pinfo[fi.first + s].ty];
-        if holds_view(g, g.pinfo[fi.first + s].ty) && st.k != TK.Ref { if may_elem(g, a, sx) { add_store(g, k, root(g, a, sx)); } continue; }
-        // A reference to an element, stored as itself: into its array.
-        if st.k == TK.Ref && !holds_view(g, st.a) {
-            let px = strip_lend(a, sx);
-            // (or to an array, whose views are into its own storage)
-            let whole = is_arr(g, st.a) || g.types[settle(g, st.a)].k == TK.Array;
-            if is_place(g, a, px) && (via_element(g, a, px) || whole) { add_store(g, k, owner(g, a, px)); }
-            continue;
-        }
-        if st.k != TK.Ref { continue; }
-        // A holder lent by reference: what it holds.
-        let sr = place_root(a, strip_lend(a, sx));
-        let k2 = if sr >= 0 { scope_of(g, sr) } else { -1 };
-        if k2 < 0 { continue; }
-        let h = g.scopes[k2];
-        add_store(g, k, Root { depth: h.rdepth, name: h.rname });
-        add_store(g, k, Root { depth: h.rdepth2, name: h.rname2 });
-        var x = h.xr;
-        while x >= 0 { add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        store_from_args(g, a, src, f, recv, args, d, sm, k); if ref_in { ref_field_targets(g, a, src, f, recv, args, d, sm, k); }
     }
 }
 
@@ -411,6 +396,9 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, rec
     let outer = if sl { dest_root(g, a, px) } else { dest_owner(g, a, px) };
     let via = outer.name >= 0 && outer.depth < dest.depth && outer.depth < (if sl { root(g, a, px) } else { owner(g, a, px) }).depth;
     if via { dest = outer; }
+    // (a store through a reference field of what the parameter names lands
+    // where the local holder given refers, any of its records, §9.5)
+    if !via && thru_ref_store(g, a, src, f, d) && place_root(a, px) == px { let hk = scope_of(g, px); if hk >= 0 && !g.scopes[hk].is_ref { let o = outermost(g, g.scopes[hk]); if o.name >= 0 && o.depth < dest.depth { dest = o; } } }
     if dest.name == -2 && dest.depth < 0 { return; }
     // (storage that holds no reference or slice keeps none, §9.1)
     let dt = g.types[settle(g, g.pinfo[fi.first + d].ty)];
@@ -448,6 +436,11 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, rec
         let at = if t >= 0 && g.sum_off[t] >= 0 { g.sat[2 * (g.sum_off[t] + d)] } else { -1 };
         let tok = if at >= 0 { g.sat[2 * (g.sum_off[t] + d) + 1] } else { -1 };
         var m: u8[>..] = [];
+        if at >= 0 && tok >= 0 && alias_store(g, a, f, at, g.pinfo[fi.first + d].name) {
+            format(m, f"storing a reference rooted at {name_text(a, src, tok)}, which does not outlive the destination: it is reached through a reference that may point into {name_text(a, src, g.pinfo[fi.first + d].name)}");
+            error(g, a.nodes[at].pos, m);
+            return;
+        }
         if at >= 0 && tok >= 0 {
             format(m, f"storing a reference rooted at {name_text(a, src, tok)}, which does not outlive the destination (§9.2): {name_text(a, src, fi.name)} is called with one rooted at {stored_name(a, src, r)}");
             error(g, a.nodes[lit_field_named(a, src, at, tok)].pos, m);

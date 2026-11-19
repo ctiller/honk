@@ -1,6 +1,6 @@
 # honki misses a callee's view of its holder's fixed storage stored into the holder
 
-`honki/check/storesum.honk` (`store_from_args`) records a callee storing
+`honki/check/storeargs.honk` (`store_from_args`) records a callee storing
 from its reference parameter into the same parameter on the caller's
 holder only when the holder's type may view its own resizable elements
 (`views_owned`). A view of a fixed part is never recorded, so honki
