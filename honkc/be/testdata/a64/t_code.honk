@@ -1,0 +1,297 @@
+// The Code buffer (be/a64/code.honk), AAPCS64 register roles
+// (be/a64/regs.honk) and operand checks. Oracles: the manual's encoding
+// diagrams for every word (fields beside it; each also cross-checked with
+// llvm-mc -show-encoding), the ELF for the Arm 64-bit Architecture
+// (AArch64) for which relocation each instruction takes, and the Procedure
+// Call Standard for the Arm 64-bit Architecture (AAPCS64) for the
+// register roles.
+namespace a64test;
+import be.a64.a64;
+import be.types;
+import .tally;
+
+fn at(t: Tally&, off: i64, want: u32, what: const u8[:]) {
+    t.n++;
+    let got = a64::word_at(off);
+    if got != want {
+        var g: u8[>..] = [];
+        var w: u8[>..] = [];
+        hex32(g, got);
+        hex32(w, want);
+        fail(t, f"{what}: got {g}, want {w}");
+    }
+}
+
+// Labels bound before and after their uses, every fixup kind, literal
+// data, little-endian bytes.
+fn labels(t: Tally&) {
+    with a64::Own(a64::Code {}) {
+        let top = a64::new_label();
+        let done = a64::new_label();
+        let data = a64::new_label();
+        a64::bind(top);
+        a64::cbz_to(a64::Width.X, 0, done);
+        a64::emit(a64::add_imm(a64::Width.X, 0, 0, 1, false));
+        a64::b_cond_to(a64::Cond.Ne, top);
+        a64::tbnz_to(1, 3, top);
+        a64::bind(done);
+        a64::adr_to(2, data);
+        a64::bl_to(top);
+        a64::ldr_lit_to(a64::Acc.X, 3, data);
+        a64::b_to(done);
+        a64::align_zero(8);
+        a64::bind(data);
+        a64::emit_u64(0x1122_3344_5566_7788);
+        ok(t, a64::resolve() == 0, "every fixup resolves");
+        ok(t, a64::Asm::fixups().len == 0, "resolved fixups are removed");
+        ok(t, a64::pos() == 40, "40 bytes");
+        // sf=1 011010 op=0 imm19=4 Rt=0
+        at(t, 0, 0xb400_0080, "cbz x0, #16");
+        // sf=1 op=0 S=0 100010 sh=0 imm12=1 Rn=0 Rd=0
+        at(t, 4, 0x9100_0400, "add x0, x0, #1");
+        // 0101010 0 imm19=-2 0 cond=0001
+        at(t, 8, 0x54ff_ffc1, "b.ne #-8");
+        // b5=0 011011 op=1 b40=00011 imm14=-3 Rt=1
+        at(t, 12, 0x371f_ffa1, "tbnz w1, #3, #-12");
+        // op=0 immlo=00 10000 immhi=4 Rd=2
+        at(t, 16, 0x1000_0082, "adr x2, #16");
+        // op=1 00101 imm26=-5
+        at(t, 20, 0x97ff_fffb, "bl #-20");
+        // opc=01 011 V=0 00 imm19=2 Rt=3
+        at(t, 24, 0x5800_0043, "ldr x3, #8");
+        // op=0 00101 imm26=-3
+        at(t, 28, 0x17ff_fffd, "b #-12");
+        let bytes = a64::Asm::bytes();
+        ok(t, bytes[0] == 0x80 && bytes[1] == 0x00 && bytes[2] == 0x00 && bytes[3] == 0xb4, "words are little-endian");
+        ok(t, bytes[32] == 0x88 && bytes[35] == 0x55 && bytes[36] == 0x44 && bytes[39] == 0x11, "emit_u64 is little-endian");
+        a64::patch(4, a64::nop());
+        at(t, 4, 0xd503_201f, "patch");
+    }
+}
+
+// Fixups out of range or to unbound labels stay, the rest resolve.
+fn unresolved(t: Tally&) {
+    with a64::Own(a64::Code {}) {
+        let far = a64::new_label();
+        a64::tbz_to(0, 0, far);
+        a64::b_to(far);
+        while a64::pos() < 32768 {
+            a64::emit(a64::nop());
+        }
+        a64::bind(far);
+        let later = a64::new_label();
+        a64::cbz_to(a64::Width.W, 5, later);
+        ok(t, a64::resolve() == 2, "a TBZ 32 KiB away and an unbound label stay");
+        ok(t, a64::Asm::fixups().len == 2 && a64::Asm::fixups()[0].kind == a64::FixKind.Imm14, "the TBZ's fixup is kept");
+        // b5=0 011011 op=0 b40=00000 imm14=0 Rt=0: untouched.
+        at(t, 0, 0x3600_0000, "tbz w0, #0 left as emitted");
+        // op=0 00101 imm26=8191
+        at(t, 4, 0x1400_1fff, "b #32764");
+        a64::bind(later);
+        ok(t, a64::resolve() == 1, "binding the label resolves its CBZ");
+        // sf=0 011010 op=0 imm19=1 Rt=5: `later` is bound after the CBZ.
+        at(t, 32768, 0x3400_0025, "cbz w5, #4");
+        a64::align_nop(16);
+        ok(t, a64::pos() == 32784, "align_nop pads to 16 bytes");
+        at(t, 32772, 0xd503_201f, "align_nop pads with NOP");
+    }
+}
+
+// Symbol operands leave a zero field and a relocation of the right kind.
+fn relocs(t: Tally&) {
+    with a64::Own(a64::Code {}) {
+        a64::bl_sym(7, 0);
+        a64::adrp_sym(0, 3, 16);
+        a64::add_lo12_sym(0, 0, 3, 16);
+        a64::ldr_lo12_sym(a64::Acc.X, 1, 0, 4, 0);
+        a64::b_sym(9, -4);
+        a64::str_lo12_sym(a64::Acc.Q, 0, 2, 5, 8);
+        a64::ldr_lo12_sym(a64::Acc.B, 0, 9, 6, 0);
+        a64::ldr_lo12_sym(a64::Acc.W, 1, 2, 6, 0);
+        a64::adrp_got_sym(16, 8);
+        a64::ldr_got_lo12_sym(16, 16, 8);
+        // op=1 00101 imm26=0
+        at(t, 0, 0x9400_0000, "bl #0");
+        // op=1 immlo=00 10000 immhi=0 Rd=0
+        at(t, 4, 0x9000_0000, "adrp x0, #0");
+        // sf=1 op=0 S=0 100010 sh=0 imm12=0 Rn=0 Rd=0
+        at(t, 8, 0x9100_0000, "add x0, x0, #0");
+        // size=11 111 V=0 01 opc=01 imm12=0 Rn=0 Rt=1
+        at(t, 12, 0xf940_0001, "ldr x1, [x0]");
+        // op=0 00101 imm26=0
+        at(t, 16, 0x1400_0000, "b #0");
+        // size=00 111 V=1 01 opc=10 imm12=0 Rn=2 Rt=0
+        at(t, 20, 0x3d80_0040, "str q0, [x2]");
+        // size=00 111 V=0 01 opc=01 imm12=0 Rn=9 Rt=0
+        at(t, 24, 0x3940_0120, "ldrb w0, [x9]");
+        // size=10 111 V=0 01 opc=01 imm12=0 Rn=2 Rt=1
+        at(t, 28, 0xb940_0041, "ldr w1, [x2]");
+        // op=1 immlo=00 10000 immhi=0 Rd=16
+        at(t, 32, 0x9000_0010, "adrp x16, #0");
+        // size=11 111 V=0 01 opc=01 imm12=0 Rn=16 Rt=16
+        at(t, 36, 0xf940_0210, "ldr x16, [x16]");
+        let r = a64::Asm::relocs();
+        ok(t, r.len == 10, "ten relocations");
+        ok(t, r[0].at == 0 && r[0].kind == be::RelocKind.A64Call26 && r[0].sym == 7 && r[0].addend == 0, "BL: R_AARCH64_CALL26");
+        ok(t, r[1].at == 4 && r[1].kind == be::RelocKind.A64AdrPrelPgHi21 && r[1].sym == 3 && r[1].addend == 16, "ADRP: R_AARCH64_ADR_PREL_PG_HI21");
+        ok(t, r[2].at == 8 && r[2].kind == be::RelocKind.A64AddAbsLo12Nc && r[2].addend == 16, "ADD: R_AARCH64_ADD_ABS_LO12_NC");
+        ok(t, r[3].at == 12 && r[3].kind == be::RelocKind.A64LdSt64AbsLo12Nc && r[3].sym == 4, "LDR X: R_AARCH64_LDST64_ABS_LO12_NC");
+        ok(t, r[4].at == 16 && r[4].kind == be::RelocKind.A64Jump26 && r[4].sym == 9 && r[4].addend == -4, "B: R_AARCH64_JUMP26");
+        ok(t, r[5].kind == be::RelocKind.A64LdSt128AbsLo12Nc && r[5].addend == 8, "STR Q: R_AARCH64_LDST128_ABS_LO12_NC");
+        ok(t, r[6].kind == be::RelocKind.A64LdSt8AbsLo12Nc, "LDRB: R_AARCH64_LDST8_ABS_LO12_NC");
+        ok(t, r[7].kind == be::RelocKind.A64LdSt32AbsLo12Nc, "LDR W: R_AARCH64_LDST32_ABS_LO12_NC");
+        ok(t, r[8].at == 32 && r[8].kind == be::RelocKind.A64AdrGotPage && r[8].sym == 8, "ADRP GOT: R_AARCH64_ADR_GOT_PAGE");
+        ok(t, r[9].at == 36 && r[9].kind == be::RelocKind.A64Ld64GotLo12Nc, "LDR GOT: R_AARCH64_LD64_GOT_LO12_NC");
+    }
+}
+
+// mov_imm emits mov_imm_words's sequence.
+fn mov_imm_emit(t: Tally&) {
+    with a64::Own(a64::Code {}) {
+        a64::mov_imm(a64::Width.X, 5, 0x1234_5678_9abc_def0);
+        ok(t, a64::pos() == 16, "four words for 0x123456789abcdef0");
+        // sf=1 opc=10 100101 hw=00 imm16=0xdef0 Rd=5
+        at(t, 0, 0xd29b_de05, "movz x5, #0xdef0");
+        // sf=1 opc=11 100101 hw=11 imm16=0x1234 Rd=5
+        at(t, 12, 0xf2e2_4685, "movk x5, #0x1234, lsl #48");
+    }
+}
+
+// AAPCS64 6.1.1 (general-purpose registers) and 6.1.2 (SIMD and FP).
+fn aapcs64(t: Tally&) {
+    var args_ok = a64::n_arg_regs() == 8;
+    for i in 0..8 {
+        args_ok = args_ok && a64::arg_gpr(i) == i && a64::arg_fpr(i) == i;
+    }
+    ok(t, args_ok, "arguments in X0..X7 and V0..V7");
+    ok(t, a64::indirect_result_gpr() == 8, "indirect result in X8");
+    ok(t, a64::scratch_gpr(0) == 16 && a64::scratch_gpr(1) == 17, "IP0, IP1 are X16, X17");
+    var saved = 0;
+    for r in 0..32 {
+        if a64::callee_saved_gpr(r) {
+            saved++;
+        }
+    }
+    ok(t, saved == 11 && a64::callee_saved_gpr(19) && a64::callee_saved_gpr(29) && !a64::callee_saved_gpr(18) && !a64::callee_saved_gpr(30), "X19..X29 callee-saved");
+    var fsaved = 0;
+    for r in 0..32 {
+        if a64::callee_saved_fpr(r) {
+            fsaved++;
+        }
+    }
+    ok(t, fsaved == 8 && a64::callee_saved_fpr(8) && a64::callee_saved_fpr(15) && !a64::callee_saved_fpr(16), "V8..V15 callee-saved");
+    var seen: bool[32] = [false; 32];
+    var gpr_ok = a64::n_alloc_gprs() == 26;
+    for i in 0..a64::n_alloc_gprs() {
+        let r = a64::alloc_gpr(i);
+        if r < 0 || r > 28 || seen[r] || (r >= 16 && r <= 18) {
+            gpr_ok = false;
+        } else {
+            seen[r] = true;
+        }
+        // Caller-saved registers come first.
+        if i < 16 && a64::callee_saved_gpr(r) || i >= 16 && !a64::callee_saved_gpr(r) {
+            gpr_ok = false;
+        }
+    }
+    ok(t, gpr_ok, "allocatable GPRs: X0..X15 then X19..X28, never X16..X18, X29, X30, SP");
+    var fseen: bool[32] = [false; 32];
+    var fpr_ok = a64::n_alloc_fprs() == 32;
+    for i in 0..a64::n_alloc_fprs() {
+        let r = a64::alloc_fpr(i);
+        if r < 0 || r > 31 || fseen[r] {
+            fpr_ok = false;
+        } else {
+            fseen[r] = true;
+        }
+        if i < 24 && a64::callee_saved_fpr(r) || i >= 24 && !a64::callee_saved_fpr(r) {
+            fpr_ok = false;
+        }
+    }
+    ok(t, fpr_ok, "allocatable FPRs: all 32, V8..V15 last");
+}
+
+// Operands out of range abort rather than truncate.
+fn rejects(t: Tally&) {
+    let r1 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::add_imm(a64::Width.X, 0, 0, 4096, false);
+        w == 0
+    };
+    ok(t, r1, "ADD imm12 4096 aborts");
+    let r2 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::and_imm(a64::Width.X, 0, 0, 0x1234);
+        w == 0
+    };
+    ok(t, r2, "AND with a non-bitmask immediate aborts");
+    let r3 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::b(2);
+        w == 0
+    };
+    ok(t, r3, "B to an unaligned offset aborts");
+    let r4 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::ldr_uoff(a64::Acc.X, 0, 0, 4);
+        w == 0
+    };
+    ok(t, r4, "LDR X with an offset not a multiple of 8 aborts");
+    let r5 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::add_reg(a64::Width.W, 0, 1, 2, a64::Shift.Lsl, 32);
+        w == 0
+    };
+    ok(t, r5, "a W shift of 32 aborts");
+    let r6 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::movz(a64::Width.W, 0, 1, 32);
+        w == 0
+    };
+    ok(t, r6, "MOVZ W with LSL #32 aborts");
+    let r7 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::add_imm(a64::Width.X, 32, 0, 0, false);
+        w == 0
+    };
+    ok(t, r7, "register 32 aborts");
+    let r8 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::str_uoff(a64::Acc.Sw, 0, 0, 0);
+        w == 0
+    };
+    ok(t, r8, "a signed load kind is no store");
+    let r9 = with Abort {
+        effect abort(msg) {
+            unwind true
+        }
+    } {
+        let w = a64::cbz(a64::Width.X, 0, 1048576);
+        w == 0
+    };
+    ok(t, r9, "CBZ 1 MiB away aborts");
+}

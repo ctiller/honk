@@ -1,0 +1,419 @@
+// Demand: the AArch64 (A64) assembler layer of honk's own backend
+// (honkc/be/README.md, be/a64). Pure encoders turn one instruction's
+// operands into its 32-bit word, as the Arm Architecture Reference Manual
+// (A64 base and FP instruction encodings) lays it out; the Code buffer
+// (be/a64/code.honk, capability Asm) holds a section's bytes, its labels,
+// the branch fixups that resolve against them and the relocations
+// (be::Reloc) left for the object writer. AAPCS64's register roles are
+// here for instruction selection and register allocation.
+//
+// Registers are numbers 0..31. Number 31 is SP or ZR as the manual says
+// for each operand: SP for the base of a load or store and for ADD/SUB
+// (immediate and extended register) Rd/Rn and AND/ORR/EOR (immediate) Rd;
+// ZR everywhere else. FP and SIMD registers are V0..V31, named by their
+// size (S, D, Q) at each use. An operand out of its field's range aborts
+// ("a64: <operand> out of range"): no encoder truncates silently.
+namespace a64;
+
+import be.types;
+
+// Register width of an integer instruction: 32-bit (W) or 64-bit (X).
+enum Width { W, X }
+
+// FP register size of a scalar FP instruction: single (S) or double (D).
+enum FSz { S, D }
+
+// Condition codes, in their encoding order (EQ = 0000 .. NV = 1111).
+enum Cond { Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le, Al, Nv }
+
+// Shift of a shifted-register operand (ROR only for the logical group).
+enum Shift { Lsl, Lsr, Asr, Ror }
+
+// Extension of an extended-register operand (option field order).
+enum Extend { Uxtb, Uxth, Uxtw, Uxtx, Sxtb, Sxth, Sxtw, Sxtx }
+
+// What a load or store moves. B/H/W/X: an integer of 1/2/4/8 bytes, zero
+// extended into Wt (B, H, W) or Xt (X) by a load. Sb/Sh/Sw: a load sign
+// extending 1/2/4 bytes into Xt; SbW/ShW: into Wt. S/D/Q: an FP/SIMD
+// register of 4/8/16 bytes.
+enum Acc { B, H, W, X, Sb, Sh, Sw, SbW, ShW, S, D, Q }
+
+// Addressing of a pair load/store or an indexed single one: signed offset
+// (no writeback), pre-index (`[rn, #off]!`), post-index (`[rn], #off`).
+enum Idx { Off, Pre, Post }
+
+// The PC-relative fields a label fixup patches.
+enum FixKind {
+    Imm26,   // B, BL: imm26 words, +-128 MiB
+    Imm19,   // B.cond, CBZ, CBNZ, LDR (literal): imm19 words, +-1 MiB
+    Imm14,   // TBZ, TBNZ: imm14 words, +-32 KiB
+    Adr21,   // ADR: immhi:immlo bytes, +-1 MiB
+}
+
+// A use of a label: the instruction at byte `at` has a `kind` field that
+// gets the distance to label `label` once both are known.
+struct Fixup { at: i64, label: i64, kind: FixKind }
+
+// --- condition codes, immediates ------------------------------------------
+
+// The 4-bit encoding of c.
+fn cond_code(c: Cond) -> u32;
+// The condition that holds exactly when c does not (EQ <-> NE, ...).
+fn invert(c: Cond) -> Cond
+    requires c != Cond.Al && c != Cond.Nv;
+
+// The N:immr:imms field (13 bits, N at bit 12) of the logical immediate
+// `v` at width w, or -1 when v is not a bitmask immediate: a rotated run
+// of ones in an element of 2, 4, ..., 64 bits replicated to the width.
+// 0, all ones and (for W) a value above 32 bits are never encodable.
+fn bitmask_imm(v: u64, w: Width) -> i64;
+// The manual's DecodeBitMasks (wmask): the value N:immr:imms names at
+// width w, and false when the fields are a reserved encoding.
+fn bitmask_value(nimm: i64, w: Width) -> u64, bool
+    requires 0 <= nimm && nimm < 8192;
+// bitmask_value(bitmask_imm(v, w), w) is (v, true) whenever bitmask_imm(v, w)
+// >= 0 (checked over every encoding by the tests, testdata/a64/t_imm.honk).
+
+// The imm8 of FMOV (immediate) whose value has the IEEE bits `bits` (a
+// double's, or a single's in the low 32 bits), or -1 when it has none:
+// +-(16..31)/16 * 2^(-3..4).
+fn fp_imm8(bits: u64, sz: FSz) -> i64;
+// The manual's VFPExpandImm: the bits imm8 stands for.
+fn fp_imm8_value(imm8: i64, sz: FSz) -> u64
+    requires 0 <= imm8 && imm8 < 256;
+
+// The words that put the constant v (its low 32 bits for W) in rd:
+// MOVZ or MOVN alone when one 16-bit chunk differs from all zeros or all
+// ones, else ORR rd, ZR, #v when v is a bitmask immediate, else MOVZ or
+// MOVN (whichever leaves fewer chunks) and a MOVK per remaining chunk.
+// Appends 1..4 words to out.
+fn mov_imm_words(w: Width, rd: i64, v: u64, out: u32[>..]&)
+    requires 0 <= rd && rd < 31;
+
+// --- integer data processing ----------------------------------------------
+
+// MOVZ/MOVN/MOVK rd, #imm16, LSL #shift (shift 0, 16, 32, 48; W: 0, 16).
+fn movz(w: Width, rd: i64, imm16: i64, shift: i64) -> u32;
+fn movn(w: Width, rd: i64, imm16: i64, shift: i64) -> u32;
+fn movk(w: Width, rd: i64, imm16: i64, shift: i64) -> u32;
+
+// ADD/SUB/ADDS/SUBS (immediate): imm12, shifted left 12 when lsl12. Rd and
+// Rn 31 are SP for ADD/SUB; Rd 31 is ZR for ADDS/SUBS (CMP, CMN).
+fn add_imm(w: Width, rd: i64, rn: i64, imm12: i64, lsl12: bool) -> u32;
+fn sub_imm(w: Width, rd: i64, rn: i64, imm12: i64, lsl12: bool) -> u32;
+fn adds_imm(w: Width, rd: i64, rn: i64, imm12: i64, lsl12: bool) -> u32;
+fn subs_imm(w: Width, rd: i64, rn: i64, imm12: i64, lsl12: bool) -> u32;
+fn cmp_imm(w: Width, rn: i64, imm12: i64, lsl12: bool) -> u32;
+fn cmn_imm(w: Width, rn: i64, imm12: i64, lsl12: bool) -> u32;
+// MOV to or from SP: ADD rd, rn, #0.
+fn mov_sp(rd: i64, rn: i64) -> u32;
+
+// ADD/SUB/ADDS/SUBS (shifted register): rm shifted by amt (LSL, LSR,
+// ASR; amt below the width). 31 is ZR.
+fn add_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32
+    requires sh != Shift.Ror;
+fn sub_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32
+    requires sh != Shift.Ror;
+fn adds_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32
+    requires sh != Shift.Ror;
+fn subs_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32
+    requires sh != Shift.Ror;
+fn cmp_reg(w: Width, rn: i64, rm: i64) -> u32;
+fn cmn_reg(w: Width, rn: i64, rm: i64) -> u32;
+// NEG rd, rm: SUB rd, ZR, rm.
+fn neg(w: Width, rd: i64, rm: i64) -> u32;
+
+// ADD/SUB/ADDS/SUBS (extended register): rm extended by ext, then shifted
+// left by amt (0..4). Rd (ADD/SUB only) and Rn 31 are SP.
+fn add_ext(w: Width, rd: i64, rn: i64, rm: i64, ext: Extend, amt: i64) -> u32;
+fn sub_ext(w: Width, rd: i64, rn: i64, rm: i64, ext: Extend, amt: i64) -> u32;
+fn adds_ext(w: Width, rd: i64, rn: i64, rm: i64, ext: Extend, amt: i64) -> u32;
+fn subs_ext(w: Width, rd: i64, rn: i64, rm: i64, ext: Extend, amt: i64) -> u32;
+
+// AND/ORR/EOR/ANDS (immediate) with the bitmask immediate v; aborts when
+// bitmask_imm(v, w) is -1. Rd 31 is SP except for ANDS (TST).
+fn and_imm(w: Width, rd: i64, rn: i64, v: u64) -> u32;
+fn orr_imm(w: Width, rd: i64, rn: i64, v: u64) -> u32;
+fn eor_imm(w: Width, rd: i64, rn: i64, v: u64) -> u32;
+fn ands_imm(w: Width, rd: i64, rn: i64, v: u64) -> u32;
+fn tst_imm(w: Width, rn: i64, v: u64) -> u32;
+
+// AND/ORR/EOR/ANDS and their inverted-operand forms BIC/ORN/EON/BICS
+// (shifted register, any Shift).
+fn and_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn orr_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn eor_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn ands_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn bic_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn orn_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn eon_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn bics_reg(w: Width, rd: i64, rn: i64, rm: i64, sh: Shift, amt: i64) -> u32;
+fn tst_reg(w: Width, rn: i64, rm: i64) -> u32;
+// MOV rd, rm (ORR rd, ZR, rm; not for SP: mov_sp) and MVN rd, rm (ORN).
+fn mov_reg(w: Width, rd: i64, rm: i64) -> u32;
+fn mvn(w: Width, rd: i64, rm: i64) -> u32;
+
+// Bitfield moves SBFM/BFM/UBFM rd, rn, #immr, #imms (both below the width)
+// and their aliases.
+fn sbfm(w: Width, rd: i64, rn: i64, immr: i64, imms: i64) -> u32;
+fn bfm(w: Width, rd: i64, rn: i64, immr: i64, imms: i64) -> u32;
+fn ubfm(w: Width, rd: i64, rn: i64, immr: i64, imms: i64) -> u32;
+// EXTR rd, rn, rm, #lsb: bits lsb.. of rn:rm.
+fn extr(w: Width, rd: i64, rn: i64, rm: i64, lsb: i64) -> u32;
+// LSL/LSR/ASR/ROR (immediate) by 0..width-1: UBFM, UBFM, SBFM, EXTR.
+fn lsl_imm(w: Width, rd: i64, rn: i64, n: i64) -> u32;
+fn lsr_imm(w: Width, rd: i64, rn: i64, n: i64) -> u32;
+fn asr_imm(w: Width, rd: i64, rn: i64, n: i64) -> u32;
+fn ror_imm(w: Width, rd: i64, rn: i64, n: i64) -> u32;
+// UBFX/SBFX rd, rn, #lsb, #width (bits lsb..lsb+width-1, zero/sign
+// extended); BFI rd, rn, #lsb, #width (low bits of rn into rd at lsb).
+fn ubfx(w: Width, rd: i64, rn: i64, lsb: i64, nbits: i64) -> u32;
+fn sbfx(w: Width, rd: i64, rn: i64, lsb: i64, nbits: i64) -> u32;
+fn bfi(w: Width, rd: i64, rn: i64, lsb: i64, nbits: i64) -> u32;
+// SXTB/SXTH rd, Wn (to width w); SXTW Xd, Wn; UXTB/UXTH Wd, Wn (writing a
+// W register clears the upper half, so these also zero-extend to 64).
+fn sxtb(w: Width, rd: i64, rn: i64) -> u32;
+fn sxth(w: Width, rd: i64, rn: i64) -> u32;
+fn sxtw(rd: i64, rn: i64) -> u32;
+fn uxtb(rd: i64, rn: i64) -> u32;
+fn uxth(rd: i64, rn: i64) -> u32;
+
+// LSLV/LSRV/ASRV/RORV (register shifts, count mod width), UDIV, SDIV.
+fn lsl_reg(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn lsr_reg(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn asr_reg(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn ror_reg(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn udiv(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn sdiv(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+
+// MADD rd = ra + rn*rm, MSUB rd = ra - rn*rm, MUL, MNEG; SMULH/UMULH (X
+// only): the high 64 bits of the 128-bit product.
+fn madd(w: Width, rd: i64, rn: i64, rm: i64, ra: i64) -> u32;
+fn msub(w: Width, rd: i64, rn: i64, rm: i64, ra: i64) -> u32;
+fn mul(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn mneg(w: Width, rd: i64, rn: i64, rm: i64) -> u32;
+fn smulh(rd: i64, rn: i64, rm: i64) -> u32;
+fn umulh(rd: i64, rn: i64, rm: i64) -> u32;
+
+// CLZ, RBIT, REV (byte reverse of the whole register).
+fn clz(w: Width, rd: i64, rn: i64) -> u32;
+fn rbit(w: Width, rd: i64, rn: i64) -> u32;
+fn rev(w: Width, rd: i64, rn: i64) -> u32;
+
+// CSEL/CSINC/CSINV/CSNEG rd, rn, rm, c, and the aliases CSET (rd = c),
+// CSETM (rd = c ? -1 : 0), CINC (rd = c ? rn+1 : rn), CNEG (c ? -rn : rn).
+fn csel(w: Width, rd: i64, rn: i64, rm: i64, c: Cond) -> u32;
+fn csinc(w: Width, rd: i64, rn: i64, rm: i64, c: Cond) -> u32;
+fn csinv(w: Width, rd: i64, rn: i64, rm: i64, c: Cond) -> u32;
+fn csneg(w: Width, rd: i64, rn: i64, rm: i64, c: Cond) -> u32;
+fn cset(w: Width, rd: i64, c: Cond) -> u32
+    requires c != Cond.Al && c != Cond.Nv;
+fn csetm(w: Width, rd: i64, c: Cond) -> u32
+    requires c != Cond.Al && c != Cond.Nv;
+fn cinc(w: Width, rd: i64, rn: i64, c: Cond) -> u32
+    requires c != Cond.Al && c != Cond.Nv;
+fn cneg(w: Width, rd: i64, rn: i64, c: Cond) -> u32
+    requires c != Cond.Al && c != Cond.Nv;
+
+// --- loads and stores -----------------------------------------------------
+
+// The access size in bytes of a (1, 2, 4, 8 or 16).
+fn acc_size(a: Acc) -> i64;
+// Whether a is a store's kind (B, H, W, X, S, D, Q).
+fn acc_storable(a: Acc) -> bool;
+
+// LDR/STR (unsigned offset): [rn, #off], off a multiple of the size below
+// 4096 sizes. Rn 31 is SP; Rt 31 is ZR (integer kinds).
+fn ldr_uoff(a: Acc, rt: i64, rn: i64, off: i64) -> u32;
+fn str_uoff(a: Acc, rt: i64, rn: i64, off: i64) -> u32;
+// LDUR/STUR: [rn, #off], off in -256..255 bytes, unscaled.
+fn ldur(a: Acc, rt: i64, rn: i64, off: i64) -> u32;
+fn stur(a: Acc, rt: i64, rn: i64, off: i64) -> u32;
+// LDR/STR pre-index [rn, #off]! and post-index [rn], #off (-256..255).
+fn ldr_idx(a: Acc, rt: i64, rn: i64, off: i64, idx: Idx) -> u32
+    requires idx != Idx.Off;
+fn str_idx(a: Acc, rt: i64, rn: i64, off: i64, idx: Idx) -> u32
+    requires idx != Idx.Off;
+// LDR/STR (register offset): [rn, rm, ext #s], s = log2(size) when scaled
+// else 0. ext is Uxtw, Uxtx (LSL), Sxtw or Sxtx.
+fn ldr_reg(a: Acc, rt: i64, rn: i64, rm: i64, ext: Extend, scaled: bool) -> u32;
+fn str_reg(a: Acc, rt: i64, rn: i64, rm: i64, ext: Extend, scaled: bool) -> u32;
+// LDR (literal): the W, X, Sw, S, D or Q at pc + off (off a multiple of 4
+// within +-1 MiB).
+fn ldr_lit(a: Acc, rt: i64, off: i64) -> u32
+    requires a == Acc.W || a == Acc.X || a == Acc.Sw || a == Acc.S || a == Acc.D || a == Acc.Q;
+// LDP/STP rt, rt2, [rn, #off] (idx: Off, Pre, Post): a is W, X, S, D, Q,
+// or Sw for LDPSW; off a multiple of the size in -64..63 sizes.
+fn ldp(a: Acc, rt: i64, rt2: i64, rn: i64, off: i64, idx: Idx) -> u32
+    requires a == Acc.W || a == Acc.X || a == Acc.Sw || a == Acc.S || a == Acc.D || a == Acc.Q;
+fn stp(a: Acc, rt: i64, rt2: i64, rn: i64, off: i64, idx: Idx) -> u32
+    requires a == Acc.W || a == Acc.X || a == Acc.S || a == Acc.D || a == Acc.Q;
+
+// --- PC-relative, branches, exceptions --------------------------------------
+
+// ADR rd, pc + off (+-1 MiB, bytes); ADRP rd, page(pc) + pages * 4096
+// (pages within +-2^20).
+fn adr(rd: i64, off: i64) -> u32;
+fn adrp(rd: i64, pages: i64) -> u32;
+// B, BL to pc + off; B.cond, CBZ, CBNZ, TBZ, TBNZ likewise (off a multiple
+// of 4 within each FixKind's range). TBZ/TBNZ test bit `bit` (0..63; at
+// 32 and above the register is X).
+fn b(off: i64) -> u32;
+fn bl(off: i64) -> u32;
+fn b_cond(c: Cond, off: i64) -> u32;
+fn cbz(w: Width, rt: i64, off: i64) -> u32;
+fn cbnz(w: Width, rt: i64, off: i64) -> u32;
+fn tbz(rt: i64, bit: i64, off: i64) -> u32;
+fn tbnz(rt: i64, bit: i64, off: i64) -> u32;
+// BR, BLR rn; RET rn (RET is `ret_x(30)`).
+fn br(rn: i64) -> u32;
+fn blr(rn: i64) -> u32;
+fn ret_x(rn: i64) -> u32;
+fn ret() -> u32;
+// BRK #imm16, UDF #imm16, NOP.
+fn brk(imm16: i64) -> u32;
+fn udf(imm16: i64) -> u32;
+fn nop() -> u32;
+
+// Whether a byte distance fits the field of kind k (and is a multiple of
+// 4 for the word-scaled kinds).
+fn fix_fits(k: FixKind, delta: i64) -> bool;
+// word with its kind-k field set to the byte distance delta (which
+// fix_fits; the field keeps only its own bits otherwise).
+fn fix_apply(word: u32, k: FixKind, delta: i64) -> u32;
+
+// --- floating point ---------------------------------------------------------
+
+// FMOV dd, dn (register); FMOV between a GPR and an FP register of the same
+// width (W <-> S, X <-> D); FMOV rd, #imm8 (fp_imm8's encoding).
+fn fmov(sz: FSz, rd: i64, rn: i64) -> u32;
+fn fmov_to_gpr(sz: FSz, rd: i64, rn: i64) -> u32;
+fn fmov_from_gpr(sz: FSz, rd: i64, rn: i64) -> u32;
+fn fmov_imm(sz: FSz, rd: i64, imm8: i64) -> u32;
+// FADD/FSUB/FMUL/FDIV/FMIN/FMAX/FMINNM/FMAXNM rd, rn, rm.
+fn fadd(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fsub(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fmul(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fdiv(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fmin(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fmax(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fminnm(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+fn fmaxnm(sz: FSz, rd: i64, rn: i64, rm: i64) -> u32;
+// FMADD rd = ra + rn*rm; FMSUB rd = ra - rn*rm (fused).
+fn fmadd(sz: FSz, rd: i64, rn: i64, rm: i64, ra: i64) -> u32;
+fn fmsub(sz: FSz, rd: i64, rn: i64, rm: i64, ra: i64) -> u32;
+// FABS, FNEG, FSQRT, FRINTN (to nearest, ties even), FRINTP (toward
+// +inf), FRINTM (toward -inf), FRINTZ (toward zero).
+fn fabs(sz: FSz, rd: i64, rn: i64) -> u32;
+fn fneg(sz: FSz, rd: i64, rn: i64) -> u32;
+fn fsqrt(sz: FSz, rd: i64, rn: i64) -> u32;
+fn frintn(sz: FSz, rd: i64, rn: i64) -> u32;
+fn frintp(sz: FSz, rd: i64, rn: i64) -> u32;
+fn frintm(sz: FSz, rd: i64, rn: i64) -> u32;
+fn frintz(sz: FSz, rd: i64, rn: i64) -> u32;
+// FCVT to `to` from the other size.
+fn fcvt(to: FSz, rd: i64, rn: i64) -> u32;
+// FCMP rn, rm; FCMP rn, #0.0.
+fn fcmp(sz: FSz, rn: i64, rm: i64) -> u32;
+fn fcmp_zero(sz: FSz, rn: i64) -> u32;
+// FCSEL rd, rn, rm, c.
+fn fcsel(sz: FSz, rd: i64, rn: i64, rm: i64, c: Cond) -> u32;
+// SCVTF/UCVTF fp rd <- integer rn of width w; FCVTZS/FCVTZU integer rd of
+// width w <- fp rn, rounding toward zero.
+fn scvtf(sz: FSz, w: Width, rd: i64, rn: i64) -> u32;
+fn ucvtf(sz: FSz, w: Width, rd: i64, rn: i64) -> u32;
+fn fcvtzs(w: Width, sz: FSz, rd: i64, rn: i64) -> u32;
+fn fcvtzu(w: Width, sz: FSz, rd: i64, rn: i64) -> u32;
+
+// --- AAPCS64 register roles -------------------------------------------------
+
+// Integer arguments and results go in X0..X7 (arg_gpr(0..7)); X8 holds the
+// address of an indirect (memory) result; X16/X17 (IP0/IP1) are scratch
+// that veneers may clobber, and the assembler's own scratch; X18 is the
+// platform register, never allocated; X19..X29 are callee-saved (X29 the
+// frame pointer); X30 is the link register; 31 is SP. FP/SIMD arguments
+// and results go in V0..V7; V8..V15 are callee-saved in their low 64 bits
+// (D8..D15) only; the rest are caller-saved.
+fn arg_gpr(i: i64) -> i64
+    requires 0 <= i && i < 8;
+fn arg_fpr(i: i64) -> i64
+    requires 0 <= i && i < 8;
+fn n_arg_regs() -> i64;
+fn indirect_result_gpr() -> i64;
+fn callee_saved_gpr(r: i64) -> bool;
+fn callee_saved_fpr(r: i64) -> bool;
+// Allocatable registers in preference order, caller-saved first: X0..X15
+// then X19..X28 (never X16, X17, X18, X29, X30 or SP); V0..V7, V16..V31,
+// then V8..V15.
+fn n_alloc_gprs() -> i64;
+fn alloc_gpr(i: i64) -> i64
+    requires 0 <= i && i < 26;
+fn n_alloc_fprs() -> i64;
+fn alloc_fpr(i: i64) -> i64
+    requires 0 <= i && i < 32;
+// The assembler's scratch registers (IP0, IP1).
+fn scratch_gpr(i: i64) -> i64
+    requires i == 0 || i == 1;
+
+// --- the Code buffer --------------------------------------------------------
+
+// One section's machine code under construction, owned by the handler
+// a64::Own (be/a64/code.honk): its bytes (little-endian words), its labels
+// (labels()[l] is the byte offset label l is bound to, -1 while unbound),
+// the fixups waiting for labels and the relocations for the object writer.
+capability Asm {
+    fn bytes() -> append u8[>..]&;
+    fn labels() -> append i64[>..]&;
+    fn fixups() -> append Fixup[>..]&;
+    fn relocs() -> append be::Reloc[>..]&;
+    fn trim_fixups(n: i64) excl(fixups);
+}
+
+// The byte offset the next word goes to.
+fn pos() -> i64 / { Asm };
+// Appends a word (little-endian), a 64-bit literal, or zero bytes or NOPs
+// up to a multiple of n bytes (a power of two; NOPs need pos() % 4 == 0).
+fn emit(word: u32) / { Asm };
+fn emit_u64(v: u64) / { Asm };
+fn align_zero(n: i64) / { Asm };
+fn align_nop(n: i64) / { Asm };
+// The word at byte at, and replacing it.
+fn word_at(at: i64) -> u32 / { Asm };
+fn patch(at: i64, word: u32) / { Asm };
+// Appends mov_imm_words's sequence.
+fn mov_imm(w: Width, rd: i64, v: u64) / { Asm };
+
+// A new, unbound label; binding it to pos() (once: a second bind aborts).
+fn new_label() -> i64 / { Asm };
+fn bind(l: i64) / { Asm };
+// Emit the branch (or ADR, LDR literal) with its offset field zero and a
+// fixup to label l.
+fn b_to(l: i64) / { Asm };
+fn bl_to(l: i64) / { Asm };
+fn b_cond_to(c: Cond, l: i64) / { Asm };
+fn cbz_to(w: Width, rt: i64, l: i64) / { Asm };
+fn cbnz_to(w: Width, rt: i64, l: i64) / { Asm };
+fn tbz_to(rt: i64, bit: i64, l: i64) / { Asm };
+fn tbnz_to(rt: i64, bit: i64, l: i64) / { Asm };
+fn adr_to(rd: i64, l: i64) / { Asm };
+fn ldr_lit_to(a: Acc, rt: i64, l: i64) / { Asm };
+// Patches every fixup whose label is bound and in range; returns how many
+// are not (each left in fixups(), the rest removed). A later relaxation
+// pass rewrites those out of range (B.cond over +-1 MiB) as a branch round
+// an unconditional B.
+fn resolve() -> i64 / { Asm };
+
+// Instructions whose operand is a symbol: the word with that field zero
+// and a relocation (be::Reloc, RELA addend) at it. BL/B: A64Call26,
+// A64Jump26; ADRP: A64AdrPrelPgHi21; ADD (immediate, X): A64AddAbsLo12Nc;
+// LDR/STR (unsigned offset) of kind a: A64LdSt<8|16|32|64|128>AbsLo12Nc
+// by its size. Through the GOT: ADRP A64AdrGotPage, then LDR X
+// A64Ld64GotLo12Nc loads the symbol's address.
+fn bl_sym(sym: i64, addend: i64) / { Asm };
+fn b_sym(sym: i64, addend: i64) / { Asm };
+fn adrp_sym(rd: i64, sym: i64, addend: i64) / { Asm };
+fn add_lo12_sym(rd: i64, rn: i64, sym: i64, addend: i64) / { Asm };
+fn ldr_lo12_sym(a: Acc, rt: i64, rn: i64, sym: i64, addend: i64) / { Asm };
+fn str_lo12_sym(a: Acc, rt: i64, rn: i64, sym: i64, addend: i64) / { Asm };
+fn adrp_got_sym(rd: i64, sym: i64) / { Asm };
+fn ldr_got_lo12_sym(rt: i64, rn: i64, sym: i64) / { Asm };
