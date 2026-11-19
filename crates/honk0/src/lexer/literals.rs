@@ -241,7 +241,7 @@ impl<'a> Lexer<'a> {
             }
             if end >= self.source.len() || self.source[end] != b'\'' {
                 self.pos = end;
-                self.next = TType::Ident;
+                self.next = TType::Lifetime;
                 self.nextattr = std::str::from_utf8(&self.source[start..self.pos])
                     .unwrap_or("")
                     .to_string();

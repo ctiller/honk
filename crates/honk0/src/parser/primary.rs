@@ -84,6 +84,18 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_primary(&mut self) -> NodeId {
         let line = self.loc();
         match self.lex.token {
+            TType::Lifetime => {
+                let name = self.lex.attr.clone();
+                self.advance();
+                let id = self.ast.new_node(
+                    NodeKind::Ident {
+                        name,
+                        ns: String::new(),
+                    },
+                    line,
+                );
+                self.ast.finish(id, self.prev_loc())
+            }
             TType::IntLit => {
                 let (val, attr, is_uns) = (self.lex.ival, self.lex.attr.clone(), self.lex.is_uns);
                 self.advance();

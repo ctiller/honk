@@ -34,10 +34,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut right: Option<String> = None;
         let mut lifetime: Option<String> = None;
         loop {
-            if self.lex.token == TType::Ident
-                && self.lex.attr.starts_with('\'')
-                && lifetime.is_none()
-            {
+            if self.lex.token == TType::Lifetime && lifetime.is_none() {
                 lifetime = Some(self.lex.attr.clone());
                 self.advance();
             } else if self.lex.token == TType::Const && !is_const {

@@ -2,6 +2,7 @@
 pub enum TType {
     Eof,
     Ident,
+    Lifetime,
     IntLit,
     FltLit,
     StrLit,
@@ -106,6 +107,7 @@ impl TType {
         match self {
             Self::Eof => "end of file",
             Self::Ident => "identifier",
+            Self::Lifetime => "lifetime label",
             Self::IntLit => "integer literal",
             Self::FltLit => "float literal",
             Self::StrLit => "string literal",
