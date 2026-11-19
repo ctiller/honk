@@ -1,22 +1,24 @@
-# honki rejects a conditional excl lend to an excl parameter
+# honki rejects most conditional excl lends to an excl parameter
 
 `docs/design/language/05.1-grow-only-arrays.md` (shrinks across calls,
 "Inexact roots"): "an `excl` borrow whose root is inexact (`if c { excl a
 } else { excl b }`, ...) is an excl use of every candidate local and
-caller parameter pointee of matching type". Such a borrow is a valid
-argument for an `excl` parameter: the call is an excl use of `a` and of
-`b`, and §5.1's "Arguments of one call" judges each candidate against
-the other arguments.
+caller parameter pointee of matching type", and "Arguments of one call"
+judges each candidate against the other arguments.
 
-honki (`honki/check/call.honk` `check_arg`) takes only `excl x` for an
-`excl` parameter, so `drop(if c { excl a } else { excl b })`, with
-`drop(xs: excl i64[>..<]&)`, is rejected ("lending if c { excl a } else
-{ excl b } to an excl parameter needs excl"), and so is the same choice
-written `match k { 1 => excl a, _ => excl b }`. That blocks
-`tests/errors_tc/if_value_reference_argument_shrink.honk`,
-`shrink_class_pair_holder_ref.honk` and `shrink_class_pair_slice_ref.honk`,
-which expect the call's shrink of a candidate to be reported instead.
+honki (`honki/check/condlend.honk` `cond_lend_ok`) accepts such an
+argument only for a direct argument of a call of a top-level function
+with no trailing block and a scalar or no result, made in a top-level
+function, whose parameter's target holds no reference or slice, each
+candidate a local's or parameter's, the callee storing nothing of one
+parameter into another and linking none by a lifetime label. Every other form is still rejected
+("lending ... to an excl parameter needs excl"): the same choice written
+`match k { 1 => excl a, _ => excl b }`; a target holding views (`fn
+put(xs: excl Box[>..]&, s: const u8[:])`); a reference result; a call in
+a nested function or block, or of one; a callee storing `out = xs[..]`.
+Each needs the stores, result
+roots and nested-body summaries of an `excl x` lend made per candidate.
 
-A fix exists and was held back to land on its own: accept each branch's
-lend, check each candidate for the excl right and for overlap with the
-other arguments, and make the call a shrink of every candidate.
+No case pins the accepts: with `fn one(xs: excl i64[>..]&)`, `let r .=
+b[0]; print(f"{r}"); one(if c { excl a } else { excl b });` is valid
+(`r` is dead at the call) and honki accepts it. Needs an ok case.
