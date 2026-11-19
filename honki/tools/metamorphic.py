@@ -29,7 +29,7 @@ usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
 Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
 HONK_CAPPED is set: every run on this host is capped (rules/README.md).
 """
-import os, re, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -474,18 +474,50 @@ MODE = {"reorder": "class", "append": "line", "cycle": "line", "guard": "class",
         "unguard": "class", "shadow": "line", "rename": "msg"}
 
 
-def verdict(honki, f, root):
+# An original's check gets BASE_LIMIT seconds; a rewrite of it gets
+# max(MIN_LIMIT, SLOWDOWN x the original's time): a rewrite the spec calls
+# equal takes comparable time, so one SLOWDOWN times slower still counts as a
+# difference (reported as a timeout), while host load that slows the original
+# slows the rewrite alike.
+BASE_LIMIT, MIN_LIMIT, SLOWDOWN = 600, 300, 5
+TIMES = {}   # checked file -> seconds its check took (the limit when it timed out)
+
+
+def verdict(honki, f, root, limit=BASE_LIMIT):
+    t0 = time.monotonic()
     try:
         p = subprocess.run([honki, "check", str(f), "--stdlib", str(R / "stdlib")], cwd=f.parent,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=120, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=limit, text=True,
                            errors="replace")
         rc, out = p.returncode, p.stdout + p.stderr
     except subprocess.TimeoutExpired:
+        TIMES[f] = limit
         return "timeout", ""
+    TIMES[f] = time.monotonic() - t0
     lines = [l for l in out.splitlines() if ": warning: " not in l and l.strip()]
     first = lines[0] if lines else ""
     first = first.replace(str(f.parent) + "/", "").replace(f.name, "<case>").replace(str(root) + "/", "").replace(str(R) + "/", "")
     return str(rc), first
+
+
+def lim(c):
+    return max(MIN_LIMIT, SLOWDOWN * TIMES[c])
+
+
+ATTEMPTS = {}   # rewrite file -> [(original s, limit s)] of each timed-out attempt
+
+
+def judge(honki, t, c, f, root):
+    """A rewrite's verdict. If it times out, load may have shifted since the
+    original was timed: re-run the original, then the rewrite, back to back,
+    and judge the retry against the fresh time; only a second timeout counts."""
+    v = verdict(honki, f, root, lim(c))
+    if v[0] != "timeout":
+        return v
+    ATTEMPTS[f] = [(TIMES[c], lim(c))]
+    verdict(honki, c, R)   # fresh time of the original, now under the current load
+    ATTEMPTS[f].append((TIMES[c], lim(c)))
+    return verdict(honki, f, root, lim(c))
 
 
 def same(mode, a, b):
@@ -564,7 +596,7 @@ def main(argv):
                 work.append((t, c, f))
         with ThreadPoolExecutor(jobs) as ex:
             base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
-            got = list(ex.map(lambda w: verdict(honki, w[2], tmp / w[0]), work))
+            got = list(ex.map(lambda w: judge(honki, w[0], w[1], w[2], tmp / w[0]), work))
         known, bad = load_known()
         diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
@@ -580,6 +612,9 @@ def main(argv):
             else:
                 diffs += 1
                 print(f"DIFF {t} {key[1]}\n  orig: rc={base[c][0]} {base[c][1]}\n  {t}: rc={v[0]} {v[1]}")
+                if v[0] == "timeout":
+                    print("  (" + "; ".join(f"attempt {n}: orig {o:.0f} s, {t} cut off at {l:.0f} s"
+                                          for n, (o, l) in enumerate(ATTEMPTS[f], 1)) + ")")
         print(f"{len(cases)} cases; " + ", ".join(f"{t} {counts[t]}" for t in only)
               + f"; {diffs} differ unlisted, {listed} listed, {gone} listed but same, {bad} bad entries")
         return 1 if diffs or gone or bad else 0
