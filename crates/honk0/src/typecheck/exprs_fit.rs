@@ -138,6 +138,10 @@ impl<'a> TypeCheck<'a> {
                     return false;
                 }
             }
+            if let Some(fail) = self.excl_param_view_escape(&roots, &dsts) {
+                self.fitfail = fail;
+                return false;
+            }
             let is_global_dst = self
                 .curdst
                 .roots
@@ -529,5 +533,68 @@ impl<'a> TypeCheck<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A borrow derived from an `excl` parameter stored into another
+    /// parameter's storage (§9.7): a lower-right one only where the
+    /// parameters' lifetime labels establish that the `excl` one's lifetime
+    /// is at least the other's. (`excl_param_escape` rejects storing the
+    /// `excl` borrow itself.)
+    fn excl_param_view_escape(&mut self, roots: &Roots, dsts: &[ShrinkTarget]) -> Option<String> {
+        let spec = self.cur_real_frame().spec?;
+        let sf = self.ast.fnspecs[spec].sf;
+        let params = self.ast.fnspecs[spec].params.clone();
+        let label = |tc: &Self, p: VarDefId| -> Option<String> {
+            let name = &tc.ast.vardefs[p].name;
+            let decl = tc.ast.functions[sf]
+                .params
+                .iter()
+                .find(|q| &q.name == name)?;
+            tc.ast.surface.type_lifetime.get(&decl.ty?).cloned()
+        };
+        let is_ref = |tc: &Self, p: VarDefId| {
+            tc.ast.vardefs[p]
+                .ty
+                .is_some_and(|ty| is_ref_or_slice(&tc.ast.types[ty]))
+        };
+        for &p in &params {
+            if !is_ref(self, p)
+                || !self.ast.vardefs[p]
+                    .ty
+                    .is_some_and(|ty| self.ast.types[ty].excl)
+            {
+                continue;
+            }
+            let Some(pr) = self.ref_root_of(p) else {
+                continue;
+            };
+            if !roots.alts.iter().any(|a| a.root == Some(pr)) {
+                continue;
+            }
+            for &q in &params {
+                if q == p || !is_ref(self, q) {
+                    continue;
+                }
+                let Some(qr) = self.ref_root_of(q) else {
+                    continue;
+                };
+                if qr == pr || !dsts.iter().any(|d| d.root == Some(qr)) {
+                    continue;
+                }
+                let (pn, qn) = (
+                    self.ast.vardefs[p].name.clone(),
+                    self.ast.vardefs[q].name.clone(),
+                );
+                let bounded = label(self, p).zip(label(self, q)).is_some_and(|(a, b)| {
+                    self.ast.surface.fn_lifetime_outlives.contains(&(sf, a, b))
+                });
+                if !bounded {
+                    return Some(format!(
+                        "a borrow of the excl parameter {pn} cannot escape into {qn}'s storage: no lifetime labels establish that {pn}'s lifetime is at least {qn}'s (§9.7)"
+                    ));
+                }
+            }
+        }
+        None
     }
 }

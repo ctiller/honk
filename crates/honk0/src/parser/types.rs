@@ -307,8 +307,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         ) && la.starts_with('\'')
             && rb.starts_with('\'')
         {
+            let pushed = self.pending_lifetime_rels.len();
             let holds = self.eval_lifetime_rel(op, is_disjoint, &la, &rb);
             let id = self.ast.new_node(NodeKind::BoolLit(holds), line);
+            if self.pending_lifetime_rels.len() > pushed {
+                self.lifetime_rel_nodes.push(id);
+            }
             return self.ast.finish(id, self.prev_loc());
         }
         let id = self
@@ -355,6 +359,33 @@ impl<'a, 'b> Parser<'a, 'b> {
                 TType::Gt => strict_outlives(la, rb),
                 TType::Lt => strict_outlives(rb, la),
                 _ => false,
+            }
+        }
+    }
+
+    /// A `requires` clause states a lifetime bound only by the relations it
+    /// is a conjunction of (§9.7): `'a >= 'b || 'b >= 'a` states neither.
+    pub fn keep_conjunct_lifetime_rels(&mut self, expr: NodeId, mark: usize, nodes_mark: usize) {
+        fn conjuncts(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+            match ast.nodes[n].kind {
+                NodeKind::Binary {
+                    op: TType::AndAnd,
+                    lhs,
+                    rhs,
+                } => {
+                    conjuncts(ast, lhs, out);
+                    conjuncts(ast, rhs, out);
+                }
+                _ => out.push(n),
+            }
+        }
+        let mut top = Vec::new();
+        conjuncts(self.ast, expr, &mut top);
+        let rels = self.pending_lifetime_rels.split_off(mark);
+        let nodes = self.lifetime_rel_nodes.split_off(nodes_mark);
+        for (rel, n) in rels.into_iter().zip(nodes) {
+            if top.contains(&n) {
+                self.pending_lifetime_rels.push(rel);
             }
         }
     }

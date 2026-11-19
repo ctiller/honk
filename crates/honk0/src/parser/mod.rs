@@ -54,6 +54,9 @@ pub struct Parser<'a, 'b> {
     pub in_requires_contract: bool,
     pub cur_param_lifetimes: Vec<(String, bool)>,
     pub pending_lifetime_rels: Vec<(TType, bool, String, String)>,
+    /// The node each relation a `requires` clause wrote evaluated to, in
+    /// step with the relations it pushed.
+    pub lifetime_rel_nodes: Vec<NodeId>,
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
@@ -89,6 +92,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             in_requires_contract: false,
             cur_param_lifetimes: Vec::new(),
             pending_lifetime_rels: Vec::new(),
+            lifetime_rel_nodes: Vec::new(),
         }
     }
 
