@@ -11,7 +11,10 @@ by default). These cases have no `timeout`, run out of "short"'s fuel in
   `tests/stdlib/stdlib_regex.honk`;
 * `timeout: "long"` (not "moderate"): `tests/coverage/opt_tre_become_shapes.honk`,
   `tests/stdlib/stdlib_each_utf8.honk`, `tests/stdlib/stdlib_base64.honk`,
-  `tests/codegen/loop_invariant_divisors_32.honk`.
+  `tests/codegen/loop_invariant_divisors_32.honk`, and
+  `tests/runtime/trim_memory.honk` (with its limited-array lines removed,
+  which honki rejects, `docs/findings/honki-limited-retained-reference.md`;
+  it finishes, so no loop, in about 20 s and 1.5 GB).
 
 * `timeout: "eternal"` (not "long"): `tests/stdlib/stdlib_slice_pool_model.honk`
   (matches with 2,000,000,000 fuel).
