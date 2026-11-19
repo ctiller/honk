@@ -655,6 +655,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                         }
                     }
                 }
+                self.check_demand_markers(
+                    existing_id,
+                    (is_open, is_tracked, is_root),
+                    discharge_req,
+                    name_loc,
+                );
                 let st = &mut self.ast.structs[existing_id];
                 if ex_open && !is_open {
                     let mut merged = fields;
@@ -679,6 +685,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                             st.fields.push(df);
                         }
                     }
+                    // Open declarations fold together, and the concrete
+                    // struct inherits their markers (proofs §4.4).
+                    st.is_root |= is_root;
+                    st.is_tracked |= is_tracked;
                     st.invariants.extend(invariants);
                     if st.discharge_req.is_none() {
                         st.discharge_req = discharge_req;

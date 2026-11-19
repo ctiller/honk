@@ -245,3 +245,39 @@ impl Parser<'_, '_> {
         self.ast.finish(id, self.prev_loc())
     }
 }
+
+impl Parser<'_, '_> {
+    /// A concrete struct completing open declarations of its name inherits
+    /// or repeats their `tracked`, `root`, and `discharge requires` markers;
+    /// adding one they lack, or a `discharge requires` differing from theirs,
+    /// is a typecheck-phase error (proofs §4.4). `st` is the struct so far
+    /// (the open declarations' fold, or a concrete struct written first);
+    /// `new` is the declaration completing it: open, tracked, root.
+    pub(super) fn check_demand_markers(
+        &mut self,
+        st: StructId,
+        new: (bool, bool, bool),
+        dreq: Option<NodeId>,
+        name_loc: crate::diag::Line,
+    ) {
+        let (is_open, is_tracked, is_root) = new;
+        let s = &self.ast.structs[st];
+        let differs = match (dreq, s.discharge_req) {
+            (Some(a), Some(b)) => {
+                crate::dump::expr_str(self.ast, a) != crate::dump::expr_str(self.ast, b)
+            }
+            (Some(_), None) => !is_open && s.is_open,
+            _ => false,
+        };
+        // (a concrete struct written before its open declarations is judged
+        // only on its `discharge requires`: it holds no record of which
+        // markers it wrote itself)
+        let added =
+            s.is_open && !is_open && ((is_tracked && !s.is_tracked) || (is_root && !s.is_root));
+        if differs || added {
+            let msg = format!("struct {} has markers that do not match its demand", s.name);
+            let at = if s.is_open { name_loc } else { s.name_at };
+            self.ast.surface.deferred.push((at, msg));
+        }
+    }
+}
