@@ -1,0 +1,656 @@
+// The linear scan (ra.honk): blocks in layout order, instructions in order,
+// keeping each live vreg in a register (its home) or in its spill slot.
+// This is second-chance binpacking: a value leaving a register is split
+// off into its slot (no code: a spilled vreg is stored once, after its
+// definition, which dominates every point it is live at), and at its next
+// use it gets a register again by a reload. Registers are chosen to stay
+// free of fixed operands and clobbers for the rest of the value's range;
+// when none is free, the value whose next use is furthest goes (Belady).
+//
+// At instruction i (early point E = 2i, late point L = 2i + 1), occ[r] is
+// what register r holds at E: homes, and temporary copies (a fixed use's
+// register, a reused input's copy) that last for i alone. The moves into
+// occ from the registers' contents before i form one parallel move.
+namespace ra;
+
+import demand.be_ra;
+import .live;
+import .moves;
+
+root struct Scan {
+    holder: i64[>..] = [],   // per register: the vreg at home there, or -1
+    home: i64[>..] = [],   // per vreg: its register, or -1
+    spilled: bool[>..] = [],   // per vreg: its slot holds it after its definition
+    slot: i64[>..] = [],   // per vreg: its slot, or -1
+    in_slot: bool[>..] = [],   // per vreg: defined into its slot (a Stack def)
+    def_op: i64[>..] = [],   // per vreg: its defining operand, or -1
+    stamp: i64[>..] = [],   // per vreg: the last instruction it is an operand of
+    dstamp: i64[>..] = [],   // per vreg: the last instruction defining it
+    ustamp: i64[>..] = [],   // per vreg: the last instruction with a Reg use of it
+    astamp: i64[>..] = [],   // per vreg: the last instruction with an Any use of it
+    slots: i64 = 0,
+    cycle_slot: i64 = -1,
+    visited: bool[>..] = [],
+    // Block b's live-ins at entry: (entry_v[k], entry_loc[k]) for k in ebeg[b]..ebeg[b + 1].
+    ebeg: i64[>..] = [],
+    entry_v: i64[>..] = [],
+    entry_loc: i64[>..] = [],
+    // Registers' homes after block b's branch: xbeg[b]..xbeg[b + 1].
+    xbeg: i64[>..] = [],
+    exit_v: i64[>..] = [],
+    exit_r: i64[>..] = [],
+    keys: i64[>..] = [],   // per o.edits entry: its sort key (point * 4 + order)
+    // Per register, for the instruction at hand.
+    pre: i64[>..] = [],
+    occ: i64[>..] = [],
+    tmp: bool[>..] = [],
+    want: i64[>..] = [],   // the vreg a fixed use wants there, or -1
+    fe: bool[>..] = [],   // fixed at E (a fixed use or early def)
+    fl: bool[>..] = [],   // fixed at L (a fixed def or early def)
+    clob: bool[>..] = [],
+    taken: bool[>..] = [],   // holds a def of the instruction at L
+    live_l: i64[>..] = [],   // the home there that lives past L, or -1
+    cand: bool[>..] = [],
+    nmv: i64 = 0,   // the parallel move at hand is mv[..nmv]
+    mv: PMove[>..] = [],
+}
+
+fn need_slot(s: Scan&, v: i64) -> i64 {
+    if s.slot[v] < 0 {
+        s.slot[v] = s.slots;
+        s.slots++;
+    }
+    return s.slot[v];
+}
+
+// v's slot holds it from its definition on.
+fn mark_spilled(s: Scan&, v: i64) {
+    need_slot(s, v);
+    s.spilled[v] = true;
+}
+
+// v leaves registers for good: its slot will hold it from its definition.
+fn spill(s: Scan&, v: i64) {
+    need_slot(s, v);
+    s.spilled[v] = true;
+    if s.home[v] >= 0 {
+        s.holder[s.home[v]] = -1;
+        s.home[v] = -1;
+    }
+}
+
+fn set_home(s: Scan&, v: i64, r: i64) {
+    s.home[v] = r;
+    s.holder[r] = v;
+}
+
+fn run_scan(f: const Func&, t: const Target&, lv: Live&, s: Scan&, o: Out&) {
+    let nv = f.classes.len;
+    let np = t.pregs.len;
+    conflicts(f, np, lv);
+    s.holder.resize(np, -1);
+    s.home.resize(nv, -1);
+    s.spilled.resize(nv, false);
+    s.slot.resize(nv, -1);
+    s.in_slot.resize(nv, false);
+    s.def_op.resize(nv, -1);
+    s.stamp.resize(nv, -1);
+    s.dstamp.resize(nv, -1);
+    s.ustamp.resize(nv, -1);
+    s.astamp.resize(nv, -1);
+    s.visited.resize(f.blocks.len, false);
+    s.pre.resize(np, -1);
+    s.occ.resize(np, -1);
+    s.tmp.resize(np, false);
+    s.want.resize(np, -1);
+    s.fe.resize(np, false);
+    s.fl.resize(np, false);
+    s.clob.resize(np, false);
+    s.taken.resize(np, false);
+    s.live_l.resize(np, -1);
+    s.cand.resize(np, false);
+    o.allocs.resize(f.ops.len, -1);
+    o.param_locs.resize(f.params.len, -1);
+    s.xbeg.push(0);
+    for b in 0..f.blocks.len {
+        enter_block(f, t, lv, s, o, b);
+        for i in f.blocks[b].first..f.blocks[b].end {
+            alloc_insn(f, t, lv, s, o, i);
+        }
+        for r in 0..np {
+            if s.holder[r] >= 0 {
+                s.exit_v.push(s.holder[r]);
+                s.exit_r.push(r);
+            }
+        }
+        s.xbeg.push(s.exit_v.len);
+    }
+    s.ebeg.push(s.entry_v.len);
+}
+
+// Where v is after block b's branch: its register, or -1 (its slot).
+fn exit_loc(s: const Scan&, b: i64, v: i64) -> i64 {
+    for k in s.xbeg[b]..s.xbeg[b + 1] {
+        if s.exit_v[k] == v {
+            return s.exit_r[k];
+        }
+    }
+    return -1;
+}
+
+// Block b's entry state: from the processed predecessor laid out last
+// (the fall-through when there is one), each live-in where that
+// predecessor leaves it if the register is free, else in its slot; each
+// parameter in its argument's register there, or a free one, or its slot.
+fn enter_block(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Out&, b: i64) {
+    for r in 0..t.pregs.len {
+        if s.holder[r] >= 0 {
+            s.home[s.holder[r]] = -1;
+            s.holder[r] = -1;
+        }
+    }
+    var pe = -1;
+    for k in lv.pbeg[b]..lv.pbeg[b + 1] {
+        let e = lv.pedge[k];
+        let p = f.edges[e].from;
+        if s.visited[p] && (pe < 0 || p > f.edges[pe].from) {
+            pe = e;
+        }
+    }
+    let pred = if pe >= 0 {
+        f.edges[pe].from
+    } else {
+        -1
+    };
+    s.ebeg.push(s.entry_v.len);
+    for x in 0..lv.words {
+        let word = lv.live_in[lv.words * b + x];
+        if word == 0 {
+            continue;
+        }
+        for y in 0..32 {
+            if ((word >> y) & 1) == 0 {
+                continue;
+            }
+            let v = 32 * x + y;
+            let r = if pred >= 0 {
+                exit_loc(s, pred, v)
+            } else {
+                -1
+            };
+            if r >= 0 && s.holder[r] < 0 {
+                set_home(s, v, r);
+                s.entry_v.push(v);
+                s.entry_loc.push(r);
+            } else {
+                spill(s, v);
+                s.entry_v.push(v);
+                s.entry_loc.push(slot_loc(s.slot[v]));
+            }
+        }
+    }
+    let blk = f.blocks[b];
+    let start = 2 * blk.first;
+    for k in 0..blk.param_count {
+        let p = f.params[blk.param_start + k];
+        if !covers(lv, p, start) {
+            continue;
+        }
+        var r = -1;
+        if pe >= 0 {
+            r = exit_loc(s, pred, f.args[f.edges[pe].arg_start + k]);
+        }
+        if r < 0 || s.holder[r] >= 0 {
+            for q in 0..t.pregs.len {
+                s.cand[q] = s.holder[q] < 0;
+            }
+            r = pick(t, lv, s, f.classes[p], p, start);
+        }
+        if r >= 0 {
+            set_home(s, p, r);
+            o.param_locs[blk.param_start + k] = r;
+        } else {
+            spill(s, p);
+            o.param_locs[blk.param_start + k] = slot_loc(s.slot[p]);
+        }
+    }
+    s.visited[b] = true;
+}
+
+// The candidate register (cand) of class c best for v from point p: one
+// free of others' fixed operands and clobbers until v's range ends, the
+// first such in preference order, else the one free longest; -1 if none.
+fn pick(t: const Target&, lv: const Live&, s: const Scan&, c: Class, v: i64, p: i64) -> i64 {
+    let end = range_end(lv, v, p);
+    var best = -1;
+    var best_until = -1;
+    for r in t.order {
+        if !s.cand[r] || t.pregs[r].class != c {
+            continue;
+        }
+        let until = free_until(lv, r, v, p);
+        if until >= end {
+            return r;
+        }
+        if until > best_until {
+            best = r;
+            best_until = until;
+        }
+    }
+    return best;
+}
+
+// How far ahead v is next read from point p in block b: its next use in b,
+// else (live out) past b's end by its first use in a successor.
+fn next_use(f: const Func&, lv: const Live&, b: i64, v: i64, p: i64) -> i64 {
+    let bend = 2 * f.blocks[b].end;
+    let u = next_use_in(lv, v, p, bend);
+    if u >= 0 {
+        return u;
+    }
+    if !is_live_out(lv, b, v) {
+        return 1 << 50;
+    }
+    var best = 1 << 40;
+    for k in lv.sbeg[b]..lv.sbeg[b + 1] {
+        let sb = f.blocks[f.edges[lv.sedge[k]].to];
+        let w = next_use_in(lv, v, 2 * sb.first, 2 * sb.end);
+        let d = if w >= 0 {
+            w - 2 * sb.first
+        } else {
+            2 * (sb.end - sb.first) + 1000
+        };
+        if d < best {
+            best = d;
+        }
+    }
+    return bend + best;
+}
+
+// Among candidate registers of class c holding a home that instruction i
+// does not read there (it reads it from a fixed register, if at all), the
+// one whose value is read furthest ahead: that value leaves (spilled if
+// it lives past i) and the register is returned; -1 if none.
+fn evict(f: const Func&, lv: const Live&, s: Scan&, c: Class, i: i64, np: i64) -> i64 {
+    let b = f.insns[i].blk;
+    var best = -1;
+    var far = -1;
+    for r in 0..np {
+        let x = s.occ[r];
+        if !s.cand[r] || x < 0 || s.tmp[r] || s.home[x] != r || s.ustamp[x] == i || s.dstamp[x] == i || f.classes[x] != c {
+            continue;
+        }
+        let d = next_use(f, lv, b, x, 2 * i);
+        if d > far {
+            far = d;
+            best = r;
+        }
+    }
+    if best >= 0 {
+        let x = s.occ[best];
+        if covers(lv, x, 2 * i + 1) || s.astamp[x] == i {
+            spill(s, x);
+        } else {
+            s.home[x] = -1;
+            s.holder[best] = -1;
+        }
+        s.occ[best] = -1;
+    }
+    return best;
+}
+
+fn out_of_regs(i: i64, c: Class) {
+    abort(f"ra: instruction {i} needs more {class_name(c)} registers than there are");
+}
+
+// A register free at E for a value of class c (and, when `across`, free
+// at L too and not clobbered), evicting if need be.
+fn reg_at_e(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, i: i64, c: Class, v: i64, p: i64, across: bool) -> i64 {
+    let np = t.pregs.len;
+    for r in 0..np {
+        s.cand[r] = s.occ[r] < 0 && !s.fe[r] && !s.taken[r] && !(across && (s.fl[r] || s.clob[r]));
+    }
+    var r = pick(t, lv, s, c, v, p);
+    if r < 0 {
+        for q in 0..np {
+            s.cand[q] = !s.fe[q] && !s.taken[q] && !(across && (s.fl[q] || s.clob[q]));
+        }
+        r = evict(f, lv, s, c, i, np);
+    }
+    if r < 0 {
+        out_of_regs(i, c);
+    }
+    return r;
+}
+
+fn alloc_insn(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Out&, i: i64) {
+    let ins = f.insns[i];
+    let np = t.pregs.len;
+    let e = 2 * i;
+    let l = 2 * i + 1;
+    let ops0 = ins.op_start;
+    let ops1 = ins.op_start + ins.op_count;
+    // Values dead before i free their registers.
+    for r in 0..np {
+        let v = s.holder[r];
+        if v >= 0 && !covers(lv, v, e) {
+            s.home[v] = -1;
+            s.holder[r] = -1;
+        }
+    }
+    for r in 0..np {
+        s.pre[r] = s.holder[r];
+        s.occ[r] = s.holder[r];
+        s.tmp[r] = false;
+        s.want[r] = -1;
+        s.fe[r] = false;
+        s.fl[r] = false;
+        s.clob[r] = false;
+        s.taken[r] = false;
+        s.live_l[r] = -1;
+    }
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        s.stamp[op.vreg] = i;
+        if op.kind == Kind.Use && op.cons == Cons.Reg {
+            s.ustamp[op.vreg] = i;
+        }
+        if op.kind == Kind.Use && op.cons == Cons.Any {
+            s.astamp[op.vreg] = i;
+        }
+        if op.kind != Kind.Use {
+            s.dstamp[op.vreg] = i;
+            s.def_op[op.vreg] = j;
+        }
+        if op.cons == Cons.Fixed {
+            match op.kind {
+                Use => {
+                    s.fe[op.preg] = true;
+                    s.want[op.preg] = op.vreg;
+                },
+                EarlyDef => {
+                    s.fe[op.preg] = true;
+                    s.fl[op.preg] = true;
+                },
+                Def => {
+                    s.fl[op.preg] = true;
+                },
+            }
+        }
+    }
+    for j in ins.clob_start..ins.clob_start + ins.clob_count {
+        s.clob[f.clobbers[j]] = true;
+    }
+    // Homes in a register i needs move to a free register, or to their
+    // slot; one read at E only from a fixed register needs no home.
+    for r in 0..np {
+        let v = s.occ[r];
+        if v < 0 {
+            continue;
+        }
+        let across = covers(lv, v, l);
+        if !((s.fe[r] && s.want[r] != v) || ((s.fl[r] || s.clob[r]) && across)) {
+            continue;
+        }
+        s.occ[r] = -1;
+        s.holder[r] = -1;
+        s.home[v] = -1;
+        if !across && s.ustamp[v] != i && s.astamp[v] != i {
+            continue;
+        }
+        for q in 0..np {
+            s.cand[q] = s.occ[q] < 0 && !s.fe[q] && !(across && (s.fl[q] || s.clob[q]));
+        }
+        let r2 = pick(t, lv, s, f.classes[v], v, e);
+        if r2 >= 0 {
+            s.occ[r2] = v;
+            set_home(s, v, r2);
+        } else {
+            spill(s, v);
+        }
+    }
+    // Fixed uses.
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.kind != Kind.Use || op.cons != Cons.Fixed {
+            continue;
+        }
+        o.allocs[j] = op.preg;
+        let p = op.preg;
+        if s.occ[p] == op.vreg {
+            continue;
+        }
+        s.occ[p] = op.vreg;
+        if covers(lv, op.vreg, l) && !s.fl[p] && !s.clob[p] {
+            // It lives on here: the old home is free.
+            let old = s.home[op.vreg];
+            if old >= 0 {
+                s.holder[old] = -1;
+                if s.want[old] == op.vreg {
+                    s.tmp[old] = true;
+                } else {
+                    s.occ[old] = -1;
+                }
+            }
+            set_home(s, op.vreg, p);
+        } else {
+            s.tmp[p] = true;
+        }
+    }
+    // Register and Stack uses.
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.kind != Kind.Use || op.cons == Cons.Fixed || op.cons == Cons.Any {
+            continue;
+        }
+        let u = op.vreg;
+        if op.cons == Cons.Stack {
+            mark_spilled(s, u);
+            o.allocs[j] = slot_loc(s.slot[u]);
+            continue;
+        }
+        var r = s.home[u];
+        if r < 0 {
+            for q in 0..np {
+                if s.occ[q] == u {
+                    r = q;
+                }
+            }
+        }
+        if r < 0 {
+            r = reg_at_e(f, t, lv, s, i, f.classes[u], u, e, covers(lv, u, l));
+            s.occ[r] = u;
+            set_home(s, u, r);
+        }
+        o.allocs[j] = r;
+    }
+    // Reused inputs: the input's register when it dies here, else a copy.
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.cons != Cons.Reuse {
+            continue;
+        }
+        let k = ops0 + op.input;
+        let u = f.ops[k].vreg;
+        var r = o.allocs[k];
+        if covers(lv, u, l) || s.fl[r] || s.taken[r] {
+            r = reg_at_e(f, t, lv, s, i, f.classes[u], op.vreg, l, true);
+            s.occ[r] = u;
+            s.tmp[r] = true;
+            o.allocs[k] = r;
+        }
+        s.taken[r] = true;
+        o.allocs[j] = r;
+    }
+    // Early defs.
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.kind != Kind.EarlyDef {
+            continue;
+        }
+        var r = -1;
+        if op.cons == Cons.Fixed {
+            r = op.preg;
+        } else if op.cons != Cons.Stack {
+            r = reg_at_e(f, t, lv, s, i, f.classes[op.vreg], op.vreg, e, true);
+        }
+        def_at(s, o, j, op.vreg, r);
+        if r >= 0 {
+            s.occ[r] = op.vreg;
+        }
+    }
+    // Any uses last, once registers are handed out: a register if the
+    // value is in one, else its slot.
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.kind != Kind.Use || op.cons != Cons.Any {
+            continue;
+        }
+        let u = op.vreg;
+        var r = s.home[u];
+        if r < 0 {
+            for q in 0..np {
+                if s.occ[q] == u {
+                    r = q;
+                }
+            }
+        }
+        if r < 0 {
+            if !s.spilled[u] {
+                abort(f"ra: v{u} is in no register and not spilled at instruction {i}");
+            }
+            r = slot_loc(s.slot[u]);
+        }
+        o.allocs[j] = r;
+    }
+    // Late defs: registers holding nothing that lives past L.
+    for r in 0..np {
+        let v = s.occ[r];
+        if v >= 0 && !s.tmp[r] && s.home[v] == r && s.dstamp[v] != i && covers(lv, v, l) {
+            s.live_l[r] = v;
+        }
+    }
+    for j in ops0..ops1 {
+        let op = f.ops[j];
+        if op.kind != Kind.Def || op.cons == Cons.Reuse {
+            continue;
+        }
+        var r = -1;
+        if op.cons == Cons.Fixed {
+            r = op.preg;
+        } else if op.cons != Cons.Stack {
+            r = late_reg(f, t, lv, s, o, i, op.vreg);
+        }
+        def_at(s, o, j, op.vreg, r);
+    }
+    commit(f, t, s, o, i);
+}
+
+// Operand j defines v in register r, or in its slot when r < 0.
+fn def_at(s: Scan&, o: Out&, j: i64, v: i64, r: i64) {
+    if r < 0 {
+        o.allocs[j] = slot_loc(need_slot(s, v));
+        s.spilled[v] = true;
+        s.in_slot[v] = true;
+        return;
+    }
+    o.allocs[j] = r;
+    s.taken[r] = true;
+}
+
+// A register for a Def of v at L: a Move's input register when the input
+// dies, else the best free one (not clobbered when that can be), else one
+// whose value is spilled at L.
+fn late_reg(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: const Out&, i: i64, v: i64) -> i64 {
+    let np = t.pregs.len;
+    let ins = f.insns[i];
+    if ins.kind == InsnKind.Move {
+        var k = ins.op_start;
+        if f.ops[k].kind != Kind.Use {
+            k++;
+        }
+        let r = o.allocs[k];
+        if !s.taken[r] && !s.fl[r] && s.live_l[r] < 0 {
+            return r;
+        }
+    }
+    for pass in 0..2 {
+        for q in 0..np {
+            s.cand[q] = !s.taken[q] && !s.fl[q] && s.live_l[q] < 0 && (pass == 1 || !s.clob[q]);
+        }
+        let r = pick(t, lv, s, f.classes[v], v, 2 * i + 1);
+        if r >= 0 {
+            return r;
+        }
+    }
+    // Spill the live value read furthest ahead (it may be read at E).
+    let b = ins.blk;
+    var best = -1;
+    var far = -1;
+    for q in 0..np {
+        let x = s.live_l[q];
+        if x < 0 || s.taken[q] || s.fl[q] || f.classes[x] != f.classes[v] {
+            continue;
+        }
+        let d = next_use(f, lv, b, x, 2 * i + 1);
+        if d > far {
+            far = d;
+            best = q;
+        }
+    }
+    if best < 0 {
+        out_of_regs(i, f.classes[v]);
+    }
+    spill(s, s.live_l[best]);
+    s.live_l[best] = -1;
+    return best;
+}
+
+// Emits the moves into occ before i and leaves the homes after i.
+fn commit(f: const Func&, t: const Target&, s: Scan&, o: Out&, i: i64) {
+    let np = t.pregs.len;
+    s.nmv = 0;
+    for r in 0..np {
+        let v = s.occ[r];
+        if v < 0 || s.dstamp[v] == i || s.pre[r] == v {
+            continue;
+        }
+        var from = -1;
+        for q in 0..np {
+            if s.pre[q] == v {
+                from = q;
+            }
+        }
+        if from < 0 {
+            if !s.spilled[v] {
+                abort(f"ra: v{v} is in no register and not spilled at instruction {i}");
+            }
+            from = slot_loc(s.slot[v]);
+        }
+        add_move(s, PMove { from: from, to: r, cls: f.classes[v], vreg: v, src: v });
+    }
+    sequence(t, s, o, 2 * i, 1, -1);
+    // Homes after i: what lives on, then the defs.
+    for r in 0..np {
+        let v = s.holder[r];
+        if v >= 0 && (s.fl[r] || s.clob[r] || s.home[v] != r) {
+            s.holder[r] = -1;
+            if s.home[v] == r {
+                s.home[v] = -1;
+            }
+        }
+    }
+    let ins = f.insns[i];
+    for j in ins.op_start..ins.op_start + ins.op_count {
+        let op = f.ops[j];
+        let r = o.allocs[j];
+        if op.kind == Kind.Use || is_slot(r) {
+            continue;
+        }
+        let old = s.holder[r];
+        if old >= 0 && s.home[old] == r {
+            s.home[old] = -1;
+        }
+        set_home(s, op.vreg, r);
+    }
+}

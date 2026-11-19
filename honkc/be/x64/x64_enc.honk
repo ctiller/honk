@@ -1,0 +1,576 @@
+// x86-64 integer instructions (demand/be_x64.honk): prefixes, REX, ModRM,
+// SIB and displacements (SDM vol. 2A, ch. 2), and the encoders over them.
+namespace x64;
+
+import demand.be_x64;
+import be.types;
+
+// --- encoding core -------------------------------------------------------------
+
+// The operand-size prefix integer type t needs: 66 for I16.
+fn pfx(t: be::Ty) -> i64 {
+    need(is_int(t));
+    return if t == be::Ty.I16 {
+        0x66
+    } else {
+        0
+    };
+}
+
+fn wide(t: be::Ty) -> bool {
+    return t == be::Ty.I64;
+}
+
+fn byte(t: be::Ty) -> bool {
+    return t == be::Ty.I8;
+}
+
+// Whether register n, as a byte register, needs a REX prefix to mean
+// spl, bpl, sil or dil rather than ah, ch, dh or bh.
+fn rex_byte(n: i64) -> bool {
+    return n >= 4 && n < 8;
+}
+
+// v as a signed value of t's width.
+fn sext(t: be::Ty, v: i64) -> i64 {
+    let bits = 64 - 8 * be::ty_size(t);
+    return (v << bits) >> bits;
+}
+
+fn fits8(v: i64) -> bool {
+    return v >= -128 && v <= 127;
+}
+
+// An immediate of t's size (at most 4 bytes: I64 takes a sign-extended imm32).
+fn imm(c: Code&, t: be::Ty, v: i64) {
+    match t {
+        I8 => put8(c, v),
+        I16 => put16(c, v),
+        _ => put32(c, v),
+    }
+}
+
+fn imm_size(t: be::Ty) -> i64 {
+    return match t {
+        I8 => 1,
+        I16 => 2,
+        _ => 4,
+    };
+}
+
+// A REX prefix with W, R, X and B from w and the registers' fourth bits,
+// emitted when any is set or `force` asks for one.
+fn rex(c: Code&, w: bool, r: i64, x: i64, b: i64, force: bool) {
+    need(reg_ok(r) && reg_ok(x) && reg_ok(b));
+    var v = 0x40 | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+    if w {
+        v = v | 8;
+    }
+    if v != 0x40 || force {
+        put8(c, v);
+    }
+}
+
+// An opcode of one to three bytes, packed big-endian (0x0FAF is 0F AF).
+fn opcode(c: Code&, op: i64) {
+    if op > 0xffff {
+        put8(c, op >> 16);
+    }
+    if op > 0xff {
+        put8(c, op >> 8);
+    }
+    put8(c, op);
+}
+
+fn modrm(c: Code&, md: i64, reg: i64, rm: i64) {
+    put8(c, (md << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+// [prefix] [REX] opcode ModRM with a register r/m operand.
+fn enc_rr(c: Code&, prefix: i64, w: bool, op: i64, reg: i64, rm: i64, force: bool) {
+    if prefix != 0 {
+        put8(c, prefix);
+    }
+    rex(c, w, reg, 0, rm, force);
+    opcode(c, op);
+    modrm(c, 3, reg, rm);
+}
+
+// [prefix] [REX] opcode ModRM [SIB] [disp] with a memory operand, `tail`
+// bytes of immediate to follow (which a RIP-relative field counts from).
+fn enc_rm(c: Code&, prefix: i64, w: bool, op: i64, reg: i64, m: Mem, tail: i64, force: bool) {
+    if prefix != 0 {
+        put8(c, prefix);
+    }
+    var x = 0;
+    var b = 0;
+    match m {
+        Base v => {
+            b = v.base.n;
+        },
+        Index v => {
+            b = v.base.n;
+            x = v.index.n;
+        },
+        Scaled v => {
+            x = v.index.n;
+        },
+        _ => {},
+    }
+    rex(c, w, reg, x, b, force);
+    opcode(c, op);
+    amode(c, reg, m, tail, w || force || ((reg | x | b) & 8) != 0);
+}
+
+// The ModRM.mod for a displacement from base: none, disp8 or disp32. A
+// base of rbp or r13 has no form without a displacement.
+fn disp_mode(base: i64, disp: i64) -> i64 {
+    if disp == 0 && (base & 7) != 5 {
+        return 0;
+    }
+    return if fits8(disp) {
+        1
+    } else {
+        2
+    };
+}
+
+fn put_disp(c: Code&, md: i64, disp: i64) {
+    if md == 1 {
+        put8(c, disp);
+    } else if md == 2 {
+        put32(c, disp);
+    }
+}
+
+fn scale_bits(s: i64) -> i64 {
+    return if s == 1 {
+        0
+    } else if s == 2 {
+        1
+    } else if s == 4 {
+        2
+    } else {
+        3
+    };
+}
+
+// ModRM, SIB and displacement for memory operand m; `rexed` if the
+// instruction has a REX prefix (which a GOT relocation names).
+fn amode(c: Code&, reg: i64, m: Mem, tail: i64, rexed: bool) {
+    need(mem_ok(c, m));
+    match m {
+        Base v => {
+            let md = disp_mode(v.base.n, v.disp);
+            if (v.base.n & 7) == 4 {
+                // rsp and r12 as a base need a SIB: no index, base 100.
+                modrm(c, md, reg, 4);
+                put8(c, 0x24);
+            } else {
+                modrm(c, md, reg, v.base.n);
+            }
+            put_disp(c, md, v.disp);
+        },
+        Index v => {
+            let md = disp_mode(v.base.n, v.disp);
+            modrm(c, md, reg, 4);
+            put8(c, (scale_bits(v.scale) << 6) | ((v.index.n & 7) << 3) | (v.base.n & 7));
+            put_disp(c, md, v.disp);
+        },
+        Scaled v => {
+            // mod 00 with SIB base 101: no base, disp32.
+            modrm(c, 0, reg, 4);
+            put8(c, (scale_bits(v.scale) << 6) | ((v.index.n & 7) << 3) | 5);
+            put32(c, v.disp);
+        },
+        RipLabel v => {
+            modrm(c, 0, reg, 5);
+            field(c, v.label, v.disp, tail);
+        },
+        RipSym v => {
+            modrm(c, 0, reg, 5);
+            reloc(c, be::RelocKind.Pc32, v.sym, v.addend - 4 - tail);
+            put32(c, 0);
+        },
+        GotSym v => {
+            modrm(c, 0, reg, 5);
+            let k = if rexed {
+                be::RelocKind.GotPcRel
+            } else {
+                be::RelocKind.GotPcRelNoRex
+            };
+            reloc(c, k, v.sym, -4 - tail);
+            put32(c, 0);
+        },
+    }
+}
+
+// The 8-bit opcode for I8, else the full-size one.
+fn op8(t: be::Ty, small: i64, full: i64) -> i64 {
+    return if byte(t) {
+        small
+    } else {
+        full
+    };
+}
+
+// --- moves -----------------------------------------------------------------------
+
+fn mov_rr(c: Code&, t: be::Ty, dst: Gpr, src: Gpr) {
+    enc_rr(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, dst.n, byte(t) && (rex_byte(src.n) || rex_byte(dst.n)));
+}
+
+fn mov_rm(c: Code&, t: be::Ty, dst: Gpr, m: Mem) {
+    enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), dst.n, m, 0, byte(t) && rex_byte(dst.n));
+}
+
+fn mov_mr(c: Code&, t: be::Ty, m: Mem, src: Gpr) {
+    enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, m, 0, byte(t) && rex_byte(src.n));
+}
+
+fn mov_ri(c: Code&, t: be::Ty, dst: Gpr, v: i64) {
+    need(t == be::Ty.I64 || imm_ok(t, v));
+    if t == be::Ty.I64 {
+        if v >= 0 && v <= 0xffffffff {
+            mov_ri(c, be::Ty.I32, dst, v);
+        } else if v >= -2147483648 && v <= 2147483647 {
+            enc_rr(c, 0, true, 0xc7, 0, dst.n, false);
+            put32(c, v);
+        } else {
+            rex(c, true, 0, 0, dst.n, false);
+            put8(c, 0xb8 + (dst.n & 7));
+            put64(c, v);
+        }
+        return;
+    }
+    if pfx(t) != 0 {
+        put8(c, pfx(t));
+    }
+    rex(c, false, 0, 0, dst.n, byte(t) && rex_byte(dst.n));
+    put8(c, op8(t, 0xb0, 0xb8) + (dst.n & 7));
+    imm(c, t, v);
+}
+
+fn mov_mi(c: Code&, t: be::Ty, m: Mem, v: i64) {
+    need(imm_ok(t, v));
+    enc_rm(c, pfx(t), wide(t), op8(t, 0xc6, 0xc7), 0, m, imm_size(t), false);
+    imm(c, t, v);
+}
+
+fn mov_sym(c: Code&, dst: Gpr, sym: i64, addend: i64) {
+    need(sym >= 0);
+    rex(c, true, 0, 0, dst.n, false);
+    put8(c, 0xb8 + (dst.n & 7));
+    reloc(c, be::RelocKind.Abs64, sym, addend);
+    put64(c, 0);
+}
+
+// from extends to to: integer types, to I16..I64 and wider.
+fn ext_ok(from: be::Ty, to: be::Ty) -> bool {
+    return is_int(from) && is_wide(to) && be::ty_size(from) < be::ty_size(to);
+}
+
+fn movzx_rr(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, src: Gpr) {
+    need(ext_ok(from, to));
+    if from == be::Ty.I32 {
+        mov_rr(c, be::Ty.I32, dst, src);
+        return;
+    }
+    enc_rr(c, pfx(to), false, op8(from, 0x0fb6, 0x0fb7), dst.n, src.n, byte(from) && rex_byte(src.n));
+}
+
+fn movzx_rm(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, m: Mem) {
+    need(ext_ok(from, to));
+    if from == be::Ty.I32 {
+        mov_rm(c, be::Ty.I32, dst, m);
+        return;
+    }
+    enc_rm(c, pfx(to), false, op8(from, 0x0fb6, 0x0fb7), dst.n, m, 0, false);
+}
+
+fn movsx_rr(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, src: Gpr) {
+    need(ext_ok(from, to));
+    if from == be::Ty.I32 {
+        enc_rr(c, 0, true, 0x63, dst.n, src.n, false);
+        return;
+    }
+    enc_rr(c, pfx(to), wide(to), op8(from, 0x0fbe, 0x0fbf), dst.n, src.n, byte(from) && rex_byte(src.n));
+}
+
+fn movsx_rm(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, m: Mem) {
+    need(ext_ok(from, to));
+    if from == be::Ty.I32 {
+        enc_rm(c, 0, true, 0x63, dst.n, m, 0, false);
+        return;
+    }
+    enc_rm(c, pfx(to), wide(to), op8(from, 0x0fbe, 0x0fbf), dst.n, m, 0, false);
+}
+
+fn lea(c: Code&, t: be::Ty, dst: Gpr, m: Mem) {
+    need(is_wide(t));
+    enc_rm(c, pfx(t), wide(t), 0x8d, dst.n, m, 0, false);
+}
+
+// --- arithmetic and logic ----------------------------------------------------------
+
+fn alu_n(op: Alu) -> i64 {
+    return match op {
+        Add => 0,
+        Or => 1,
+        Adc => 2,
+        Sbb => 3,
+        And => 4,
+        Sub => 5,
+        Xor => 6,
+        Cmp => 7,
+    };
+}
+
+fn alu_rr(c: Code&, op: Alu, t: be::Ty, dst: Gpr, src: Gpr) {
+    let o = 8 * alu_n(op) + op8(t, 0, 1);
+    enc_rr(c, pfx(t), wide(t), o, src.n, dst.n, byte(t) && (rex_byte(src.n) || rex_byte(dst.n)));
+}
+
+fn alu_rm(c: Code&, op: Alu, t: be::Ty, dst: Gpr, m: Mem) {
+    let o = 8 * alu_n(op) + op8(t, 2, 3);
+    enc_rm(c, pfx(t), wide(t), o, dst.n, m, 0, byte(t) && rex_byte(dst.n));
+}
+
+fn alu_mr(c: Code&, op: Alu, t: be::Ty, m: Mem, src: Gpr) {
+    let o = 8 * alu_n(op) + op8(t, 0, 1);
+    enc_rm(c, pfx(t), wide(t), o, src.n, m, 0, byte(t) && rex_byte(src.n));
+}
+
+// The 80/81/83 opcode for an immediate v of t, and its size.
+fn alu_imm_op(t: be::Ty, v: i64) -> i64, i64 {
+    if byte(t) {
+        return 0x80, 1;
+    }
+    if fits8(sext(t, v)) {
+        return 0x83, 1;
+    }
+    return 0x81, imm_size(t);
+}
+
+fn alu_ri(c: Code&, op: Alu, t: be::Ty, dst: Gpr, v: i64) {
+    need(imm_ok(t, v));
+    let o, n = alu_imm_op(t, v);
+    enc_rr(c, pfx(t), wide(t), o, alu_n(op), dst.n, byte(t) && rex_byte(dst.n));
+    put_imm(c, n, v);
+}
+
+fn alu_mi(c: Code&, op: Alu, t: be::Ty, m: Mem, v: i64) {
+    need(imm_ok(t, v));
+    let o, n = alu_imm_op(t, v);
+    enc_rm(c, pfx(t), wide(t), o, alu_n(op), m, n, false);
+    put_imm(c, n, v);
+}
+
+// An immediate of n bytes.
+fn put_imm(c: Code&, n: i64, v: i64) {
+    if n == 1 {
+        put8(c, v);
+    } else if n == 2 {
+        put16(c, v);
+    } else {
+        put32(c, v);
+    }
+}
+
+fn test_rr(c: Code&, t: be::Ty, a: Gpr, b: Gpr) {
+    enc_rr(c, pfx(t), wide(t), op8(t, 0x84, 0x85), b.n, a.n, byte(t) && (rex_byte(a.n) || rex_byte(b.n)));
+}
+
+fn test_ri(c: Code&, t: be::Ty, r: Gpr, v: i64) {
+    need(imm_ok(t, v));
+    enc_rr(c, pfx(t), wide(t), op8(t, 0xf6, 0xf7), 0, r.n, byte(t) && rex_byte(r.n));
+    imm(c, t, v);
+}
+
+fn imul_rr(c: Code&, t: be::Ty, dst: Gpr, src: Gpr) {
+    need(is_wide(t));
+    enc_rr(c, pfx(t), wide(t), 0x0faf, dst.n, src.n, false);
+}
+
+fn imul_rm(c: Code&, t: be::Ty, dst: Gpr, m: Mem) {
+    need(is_wide(t));
+    enc_rm(c, pfx(t), wide(t), 0x0faf, dst.n, m, 0, false);
+}
+
+fn imul_rri(c: Code&, t: be::Ty, dst: Gpr, src: Gpr, v: i64) {
+    need(is_wide(t) && imm_ok(t, v));
+    if fits8(sext(t, v)) {
+        enc_rr(c, pfx(t), wide(t), 0x6b, dst.n, src.n, false);
+        put8(c, v);
+    } else {
+        enc_rr(c, pfx(t), wide(t), 0x69, dst.n, src.n, false);
+        imm(c, t, v);
+    }
+}
+
+fn muldiv_n(op: MulDiv) -> i64 {
+    return match op {
+        Mul => 4,
+        Imul => 5,
+        Div => 6,
+        Idiv => 7,
+    };
+}
+
+fn muldiv(c: Code&, op: MulDiv, t: be::Ty, src: Gpr) {
+    enc_rr(c, pfx(t), wide(t), op8(t, 0xf6, 0xf7), muldiv_n(op), src.n, byte(t) && rex_byte(src.n));
+}
+
+fn muldiv_m(c: Code&, op: MulDiv, t: be::Ty, m: Mem) {
+    enc_rm(c, pfx(t), wide(t), op8(t, 0xf6, 0xf7), muldiv_n(op), m, 0, false);
+}
+
+fn ext_ax(c: Code&, t: be::Ty) {
+    need(is_int(t));
+    match t {
+        I8 => {
+            put8(c, 0x66);
+            put8(c, 0x98);
+        },
+        I16 => {
+            put8(c, 0x66);
+            put8(c, 0x99);
+        },
+        I32 => put8(c, 0x99),
+        _ => {
+            put8(c, 0x48);
+            put8(c, 0x99);
+        },
+    }
+}
+
+fn unary_n(op: Unary) -> i64 {
+    return match op {
+        Not => 2,
+        Neg => 3,
+    };
+}
+
+fn unary(c: Code&, op: Unary, t: be::Ty, r: Gpr) {
+    enc_rr(c, pfx(t), wide(t), op8(t, 0xf6, 0xf7), unary_n(op), r.n, byte(t) && rex_byte(r.n));
+}
+
+fn unary_m(c: Code&, op: Unary, t: be::Ty, m: Mem) {
+    enc_rm(c, pfx(t), wide(t), op8(t, 0xf6, 0xf7), unary_n(op), m, 0, false);
+}
+
+fn shift_n(op: Shift) -> i64 {
+    return match op {
+        Rol => 0,
+        Ror => 1,
+        Rcl => 2,
+        Rcr => 3,
+        Shl => 4,
+        Shr => 5,
+        Sar => 7,
+    };
+}
+
+fn shift_ri(c: Code&, op: Shift, t: be::Ty, r: Gpr, v: i64) {
+    need(is_int(t) && v >= 0 && v < 8 * be::ty_size(t));
+    enc_rr(c, pfx(t), wide(t), op8(t, 0xc0, 0xc1), shift_n(op), r.n, byte(t) && rex_byte(r.n));
+    put8(c, v);
+}
+
+fn shift_rc(c: Code&, op: Shift, t: be::Ty, r: Gpr) {
+    enc_rr(c, pfx(t), wide(t), op8(t, 0xd2, 0xd3), shift_n(op), r.n, byte(t) && rex_byte(r.n));
+}
+
+fn setcc(c: Code&, cond: Cond, r: Gpr) {
+    enc_rr(c, 0, false, 0x0f90 + cc(cond), 0, r.n, rex_byte(r.n));
+}
+
+fn cmov_rr(c: Code&, cond: Cond, t: be::Ty, dst: Gpr, src: Gpr) {
+    need(is_wide(t));
+    enc_rr(c, pfx(t), wide(t), 0x0f40 + cc(cond), dst.n, src.n, false);
+}
+
+fn cmov_rm(c: Code&, cond: Cond, t: be::Ty, dst: Gpr, m: Mem) {
+    need(is_wide(t));
+    enc_rm(c, pfx(t), wide(t), 0x0f40 + cc(cond), dst.n, m, 0, false);
+}
+
+// --- control, stack and padding ------------------------------------------------------
+
+fn jmp_r(c: Code&, r: Gpr) {
+    enc_rr(c, 0, false, 0xff, 4, r.n, false);
+}
+
+fn jmp_m(c: Code&, m: Mem) {
+    enc_rm(c, 0, false, 0xff, 4, m, 0, false);
+}
+
+fn call_r(c: Code&, r: Gpr) {
+    enc_rr(c, 0, false, 0xff, 2, r.n, false);
+}
+
+fn call_m(c: Code&, m: Mem) {
+    enc_rm(c, 0, false, 0xff, 2, m, 0, false);
+}
+
+fn ret(c: Code&) {
+    put8(c, 0xc3);
+}
+
+fn push_r(c: Code&, r: Gpr) {
+    rex(c, false, 0, 0, r.n, false);
+    put8(c, 0x50 + (r.n & 7));
+}
+
+fn pop_r(c: Code&, r: Gpr) {
+    rex(c, false, 0, 0, r.n, false);
+    put8(c, 0x58 + (r.n & 7));
+}
+
+fn push_i(c: Code&, v: i64) {
+    need(fits_i32(v));
+    if fits8(v) {
+        put8(c, 0x6a);
+        put8(c, v);
+    } else {
+        put8(c, 0x68);
+        put32(c, v);
+    }
+}
+
+fn ud2(c: Code&) {
+    put8(c, 0x0f);
+    put8(c, 0x0b);
+}
+
+fn int3(c: Code&) {
+    put8(c, 0xcc);
+}
+
+// The SDM's recommended multi-byte NOP sequences, 1 to 9 bytes (vol. 2B, NOP).
+let NOPS: u8[45] = [
+    0x90,
+    0x66, 0x90,
+    0x0f, 0x1f, 0x00,
+    0x0f, 0x1f, 0x40, 0x00,
+    0x0f, 0x1f, 0x44, 0x00, 0x00,
+    0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+    0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn nop(c: Code&, n: i64) {
+    need(n >= 0);
+    var left = n;
+    while left > 0 {
+        let k = if left > 9 {
+            9
+        } else {
+            left
+        };
+        let at = k * (k - 1) / 2;
+        c.bytes.append(NOPS[at..at + k]);
+        left = left - k;
+    }
+}

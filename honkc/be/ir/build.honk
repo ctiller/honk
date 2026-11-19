@@ -1,0 +1,415 @@
+// Building IR (demand/be_ir.honk): signatures, functions, data, and one
+// function body at a time, instruction by instruction at the cursor.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+
+fn ty_run(ts: const be::Ty[:]) -> Run / { Ir } {
+    let first = Ir::tys().len;
+    Ir::tys().append(ts);
+    return Run { first: first, n: ts.len };
+}
+
+fn tys_of(r: Run) -> const be::Ty[:] / { Ir } {
+    return Ir::tys()[r.first..r.first + r.n];
+}
+
+fn sig(params: const be::Ty[:], results: const be::Ty[:]) -> i64 / { Ir } {
+    for s in 0..Ir::sigs().len {
+        let g = Ir::sigs()[s];
+        if tys_of(g.params) == params && tys_of(g.results) == results {
+            return s;
+        }
+    }
+    let p = ty_run(params);
+    let r = ty_run(results);
+    Ir::sigs().push(Sig { params: p, results: r });
+    return Ir::sigs().len - 1;
+}
+
+fn name_run(name: const u8[:]) -> Run / { Ir } {
+    let first = Ir::bytes().len;
+    Ir::bytes().append(name);
+    return Run { first: first, n: name.len };
+}
+
+fn declare_func(name: const u8[:], s: i64) -> i64 / { Ir } {
+    if s < 0 || s >= Ir::sigs().len {
+        abort("ir: declare_func of no signature");
+    }
+    let r = name_run(name);
+    Ir::funcs().push(Func {
+        name: r, sig: s, has_body: false, vbase: 0, nvals: 0, bbase: 0, nblocks: 0, sbase: 0,
+        nslots: 0, gbase: 0, nsigrefs: 0, layout: Run {},
+    });
+    return Ir::funcs().len - 1;
+}
+
+fn declare_data(name: const u8[:], size: i64, align: i64, init: const u8[:]) -> i64 / { Ir } {
+    if size < 0 || !power_of_two(align) || (init.len != 0 && init.len != size) {
+        abort("ir: malformed data object");
+    }
+    let r = name_run(name);
+    let first = Ir::bytes().len;
+    Ir::bytes().append(init);
+    Ir::datas().push(Data { name: r, size: size, align: align, init: Run { first: first, n: init.len } });
+    return Ir::datas().len - 1;
+}
+
+fn begin_body(f: i64) / { Ir } {
+    if f < 0 || f >= Ir::funcs().len || Ir::funcs()[f].has_body {
+        abort("ir: begin_body of no function, or of one with a body");
+    }
+    if Ir::cursor().func >= 0 {
+        abort("ir: begin_body while a body is open");
+    }
+    let fr = &Ir::funcs()[f];
+    fr.has_body = true;
+    fr.vbase = Ir::values().len;
+    fr.bbase = Ir::blocks().len;
+    fr.sbase = Ir::slots().len;
+    fr.gbase = Ir::sigrefs().len;
+    Ir::cursor().func = f;
+    Ir::cursor().blk = -1;
+}
+
+// The open function's counts, from its pools' lengths.
+fn sync_counts(f: i64) / { Ir } {
+    let nv = Ir::values().len;
+    let nb = Ir::blocks().len;
+    let ns = Ir::slots().len;
+    let ng = Ir::sigrefs().len;
+    let fr = &Ir::funcs()[f];
+    fr.nvals = nv - fr.vbase;
+    fr.nblocks = nb - fr.bbase;
+    fr.nslots = ns - fr.sbase;
+    fr.nsigrefs = ng - fr.gbase;
+}
+
+fn end_body() / { Ir } {
+    let f = Ir::cursor().func;
+    if f < 0 {
+        abort("ir: end_body with no body open");
+    }
+    sync_counts(f);
+    let fr = Ir::funcs()[f];
+    let first = Ir::lists().len;
+    for b in fr.bbase..fr.bbase + fr.nblocks {
+        Ir::lists().push(b);
+        Ir::blocks()[b].placed = true;
+    }
+    Ir::funcs()[f].layout = Run { first: first, n: fr.nblocks };
+    Ir::cursor().func = -1;
+    Ir::cursor().blk = -1;
+}
+
+fn open_func() -> i64 / { Ir } {
+    let f = Ir::cursor().func;
+    if f < 0 {
+        abort("ir: no function body is open");
+    }
+    return f;
+}
+
+fn create_block() -> i64 / { Ir } {
+    open_func();
+    Ir::blocks().push(Block { params: Run {}, first: -1, last: -1, placed: false });
+    return Ir::blocks().len - 1;
+}
+
+fn new_value(ty: be::Ty, def: Def, at: i64, idx: i64) -> i64 / { Ir } {
+    open_func();
+    Ir::values().push(Value { ty: ty, def: def, at: at, idx: idx });
+    return Ir::values().len - 1;
+}
+
+// A block's parameters are a run of Ir::lists(); one more makes a new run
+// unless the old one ends the pool.
+fn block_param(b: i64, ty: be::Ty) -> i64 / { Ir } {
+    let old = Ir::blocks()[b].params;
+    let v = new_value(ty, Def.Param, b, old.n);
+    if old.n == 0 || old.first + old.n != Ir::lists().len {
+        let first = Ir::lists().len;
+        for k in 0..old.n {
+            let p = Ir::lists()[old.first + k];
+            Ir::lists().push(p);
+        }
+        Ir::blocks()[b].params = Run { first: first, n: old.n };
+    }
+    Ir::lists().push(v);
+    Ir::blocks()[b].params.n = old.n + 1;
+    return v;
+}
+
+fn switch_to(b: i64) / { Ir } {
+    Ir::cursor().blk = b;
+}
+
+fn power_of_two(a: i64) -> bool {
+    return a >= 1 && a & (a - 1) == 0;
+}
+
+fn stack_slot(size: i64, align: i64) -> i64 / { Ir } {
+    open_func();
+    if size < 0 || !power_of_two(align) {
+        abort("ir: malformed stack slot");
+    }
+    Ir::slots().push(Slot { size: size, align: align });
+    return Ir::slots().len - 1;
+}
+
+fn sig_ref(s: i64) -> i64 / { Ir } {
+    open_func();
+    Ir::sigrefs().push(s);
+    return Ir::sigrefs().len - 1;
+}
+
+// A new instruction of op at the cursor's block, with operands args and
+// no results yet.
+fn new_inst(op: Op, ty: be::Ty, args: const i64[:]) -> i64 / { Ir } {
+    let b = Ir::cursor().blk;
+    if b < 0 {
+        abort("ir: no current block");
+    }
+    let a = list_of(args);
+    let i = Ir::insts().len;
+    Ir::insts().push(Inst {
+        op: op, ty: ty, cc: Cond.Eq, size: 0, signed: false, imm: 0, ref: -1, args: a,
+        calls: Run {}, results: Run {}, blk: b, next: -1,
+    });
+    append_inst(b, i);
+    return i;
+}
+
+// Links instruction i at the end of block b.
+fn append_inst(b: i64, i: i64) / { Ir } {
+    let last = Ir::blocks()[b].last;
+    if last < 0 {
+        Ir::blocks()[b].first = i;
+    } else {
+        Ir::insts()[last].next = i;
+    }
+    Ir::blocks()[b].last = i;
+}
+
+// Gives instruction i results of types ts; returns the first.
+fn add_results(i: i64, ts: const be::Ty[:]) -> i64 / { Ir } {
+    var ids: i64[>..] = [];
+    for k in 0..ts.len {
+        ids.push(new_value(ts[k], Def.Result, i, k));
+    }
+    let r = list_of(ids);
+    Ir::insts()[i].results = r;
+    return if ts.len > 0 {
+        ids[0]
+    } else {
+        i
+    };
+}
+
+// An instruction with one result of type ty.
+fn inst1(op: Op, ty: be::Ty, args: const i64[:]) -> i64 / { Ir } {
+    let i = new_inst(op, ty, args);
+    let t: be::Ty[1] = [ty];
+    return add_results(i, t);
+}
+
+// v sign-extended from the width of ty.
+fn sext(ty: be::Ty, v: i64) -> i64 {
+    let sh = 64 - bits(ty);
+    let u = (v as! u64) << sh;
+    return (u as! i64) >> sh;
+}
+
+fn iconst(ty: be::Ty, v: i64) -> i64 / { Ir } {
+    let r = inst1(Op.Iconst, ty, []);
+    Ir::insts()[Ir::values()[r].at].imm = sext(ty, v);
+    return r;
+}
+
+fn f32const(bits: u64) -> i64 / { Ir } {
+    let r = inst1(Op.F32const, be::Ty.F32, []);
+    Ir::insts()[Ir::values()[r].at].imm = (bits & 0xffffffff) as! i64;
+    return r;
+}
+
+fn f64const(bits: u64) -> i64 / { Ir } {
+    let r = inst1(Op.F64const, be::Ty.F64, []);
+    Ir::insts()[Ir::values()[r].at].imm = bits as! i64;
+    return r;
+}
+
+fn unary(op: Op, a: i64) -> i64 / { Ir } {
+    let args: i64[1] = [a];
+    return inst1(op, ty_of(a), args);
+}
+
+fn binary(op: Op, a: i64, b: i64) -> i64 / { Ir } {
+    let args: i64[2] = [a, b];
+    return inst1(op, ty_of(a), args);
+}
+
+fn overflow(op: Op, a: i64, b: i64) -> i64, i64 / { Ir } {
+    let args: i64[2] = [a, b];
+    let t = ty_of(a);
+    let i = new_inst(op, t, args);
+    let ts: be::Ty[2] = [t, be::Ty.I8];
+    let v = add_results(i, ts);
+    return v, v + 1;
+}
+
+fn compare(op: Op, cc: Cond, a: i64, b: i64) -> i64 / { Ir } {
+    let args: i64[2] = [a, b];
+    let r = inst1(op, be::Ty.I8, args);
+    Ir::insts()[Ir::values()[r].at].cc = cc;
+    return r;
+}
+
+fn icmp(cc: Cond, a: i64, b: i64) -> i64 / { Ir } {
+    return compare(Op.Icmp, cc, a, b);
+}
+fn fcmp(cc: Cond, a: i64, b: i64) -> i64 / { Ir } {
+    return compare(Op.Fcmp, cc, a, b);
+}
+
+fn select(c: i64, a: i64, b: i64) -> i64 / { Ir } {
+    let args: i64[3] = [c, a, b];
+    return inst1(Op.Select, ty_of(a), args);
+}
+
+fn convert(op: Op, ty: be::Ty, a: i64) -> i64 / { Ir } {
+    let args: i64[1] = [a];
+    return inst1(op, ty, args);
+}
+
+fn load(ty: be::Ty, size: i64, signed: bool, addr: i64, offset: i64) -> i64 / { Ir } {
+    let args: i64[1] = [addr];
+    let r = inst1(Op.Load, ty, args);
+    let i = Ir::values()[r].at;
+    Ir::insts()[i].size = size;
+    Ir::insts()[i].signed = signed;
+    Ir::insts()[i].imm = offset;
+    return r;
+}
+
+fn store(size: i64, v: i64, addr: i64, offset: i64) -> i64 / { Ir } {
+    let args: i64[2] = [v, addr];
+    let i = new_inst(Op.Store, ty_of(v), args);
+    Ir::insts()[i].size = size;
+    Ir::insts()[i].imm = offset;
+    return i;
+}
+
+fn stack_addr(slot: i64, offset: i64) -> i64 / { Ir } {
+    let r = inst1(Op.StackAddr, be::Ty.I64, []);
+    let i = Ir::values()[r].at;
+    Ir::insts()[i].ref = slot;
+    Ir::insts()[i].imm = offset;
+    return r;
+}
+
+fn func_addr(f: i64) -> i64 / { Ir } {
+    let r = inst1(Op.FuncAddr, be::Ty.I64, []);
+    Ir::insts()[Ir::values()[r].at].ref = f;
+    return r;
+}
+
+fn data_addr(d: i64, offset: i64) -> i64 / { Ir } {
+    let r = inst1(Op.DataAddr, be::Ty.I64, []);
+    let i = Ir::values()[r].at;
+    Ir::insts()[i].ref = d;
+    Ir::insts()[i].imm = offset;
+    return r;
+}
+
+// Gives call i the results of signature s.
+fn sig_results(i: i64, s: i64) / { Ir } {
+    var ts: be::Ty[>..] = [];
+    let r = Ir::sigs()[s].results;
+    for k in 0..r.n {
+        ts.push(Ir::tys()[r.first + k]);
+    }
+    add_results(i, ts);
+    if r.n > 0 {
+        Ir::insts()[i].ty = ts[0];
+    }
+}
+
+fn call(f: i64, args: const i64[:]) -> i64 / { Ir } {
+    let i = new_inst(Op.Call, be::Ty.I64, args);
+    Ir::insts()[i].ref = f;
+    sig_results(i, Ir::funcs()[f].sig);
+    return i;
+}
+
+fn call_indirect(sigref: i64, callee: i64, args: const i64[:]) -> i64 / { Ir } {
+    var all: i64[>..] = [callee];
+    all.append(args);
+    let i = new_inst(Op.CallIndirect, be::Ty.I64, all);
+    Ir::insts()[i].ref = sigref;
+    sig_results(i, Ir::sigrefs()[sigref]);
+    return i;
+}
+
+fn block_call(b: i64, args: const i64[:]) -> i64 / { Ir } {
+    let a = list_of(args);
+    Ir::calls().push(BlockCall { dest: b, args: a });
+    return Ir::calls().len - 1;
+}
+
+// Gives instruction i the block calls `cs`, copied into one run.
+fn set_calls(i: i64, cs: const i64[:]) / { Ir } {
+    let first = Ir::calls().len;
+    for c in cs {
+        let bc = Ir::calls()[c];
+        Ir::calls().push(bc);
+    }
+    Ir::insts()[i].calls = Run { first: first, n: cs.len };
+}
+
+fn jump(b: i64, args: const i64[:]) -> i64 / { Ir } {
+    let i = new_inst(Op.Jump, be::Ty.I64, []);
+    let c = block_call(b, args);
+    Ir::insts()[i].calls = Run { first: c, n: 1 };
+    return i;
+}
+
+fn brif(c: i64, b1: i64, args1: const i64[:], b2: i64, args2: const i64[:]) -> i64 / { Ir } {
+    let a: i64[1] = [c];
+    let i = new_inst(Op.Brif, be::Ty.I64, a);
+    let a1 = list_of(args1);
+    let a2 = list_of(args2);
+    let first = Ir::calls().len;
+    Ir::calls().push(BlockCall { dest: b1, args: a1 });
+    Ir::calls().push(BlockCall { dest: b2, args: a2 });
+    Ir::insts()[i].calls = Run { first: first, n: 2 };
+    return i;
+}
+
+fn br_table(index: i64, targets: const i64[:]) -> i64 / { Ir } {
+    if targets.len < 1 {
+        abort("ir: br_table without a default");
+    }
+    let a: i64[1] = [index];
+    let i = new_inst(Op.BrTable, be::Ty.I64, a);
+    set_calls(i, targets);
+    return i;
+}
+
+fn ret(args: const i64[:]) -> i64 / { Ir } {
+    return new_inst(Op.Return, be::Ty.I64, args);
+}
+
+fn trap(code: i64) -> i64 / { Ir } {
+    let i = new_inst(Op.Trap, be::Ty.I64, []);
+    Ir::insts()[i].imm = code;
+    return i;
+}
+
+fn cond_trap(op: Op, c: i64, code: i64) -> i64 / { Ir } {
+    let a: i64[1] = [c];
+    let i = new_inst(op, be::Ty.I64, a);
+    Ir::insts()[i].imm = code;
+    return i;
+}

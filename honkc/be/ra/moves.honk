@@ -1,0 +1,288 @@
+// Parallel moves and edge resolution (ra.honk). A parallel move is
+// sequenced as Leroy and Rideau's "Tilting at windmills" sequentialization
+// does: a move is emitted once no other pending move still reads its
+// destination; when none can be, the rest are cycles, and one is broken
+// by saving a destination in a temporary (the class's scratch register,
+// or a spare slot when the cycle holds a slot-to-slot move, which itself
+// needs the scratch). Slot-to-slot moves go through the scratch.
+namespace ra;
+
+import demand.be_ra;
+import .live;
+import .scan;
+
+// One move of a parallel move: `to` takes vreg from `from`, which holds
+// src (a block parameter's argument, or vreg itself).
+struct PMove {
+    from: i64,
+    to: i64,
+    cls: Class,
+    vreg: i64,
+    src: i64,
+}
+
+// Adds m to the parallel move at hand.
+fn add_move(s: Scan&, m: PMove) {
+    if s.nmv < s.mv.len {
+        s.mv[s.nmv] = m;
+    } else {
+        s.mv.push(m);
+    }
+    s.nmv++;
+}
+
+// Appends the edit to the instruction edits at point (sorted later by
+// point, then order, then arrival), or to edge's edits.
+fn push_edit(s: Scan&, o: Out&, m: PMove, point: i64, order: i64, edge: i64) {
+    let ed = Edit {
+        point: if edge >= 0 {
+            -1
+        } else {
+            point
+        },
+        edge: edge,
+        from: m.from,
+        to: m.to,
+        cls: m.cls,
+        vreg: m.vreg,
+        src: m.src
+    };
+    if edge >= 0 {
+        o.edge_edits.push(ed);
+    } else {
+        o.edits.push(ed);
+        s.keys.push(point * 4 + order);
+    }
+}
+
+// One move, through the scratch register when both ends are slots.
+fn emit_move(t: const Target&, s: Scan&, o: Out&, m: PMove, point: i64, order: i64, edge: i64) {
+    if m.from != m.to && is_slot(m.from) && is_slot(m.to) {
+        let sc = scratch(t, m.cls);
+        push_edit(s, o, PMove { from: m.from, to: sc, cls: m.cls, vreg: m.src, src: m.src }, point, order, edge);
+        push_edit(s, o, PMove { from: sc, to: m.to, cls: m.cls, vreg: m.vreg, src: m.src }, point, order, edge);
+        return;
+    }
+    push_edit(s, o, m, point, order, edge);
+}
+
+// Whether a pending move other than k reads move k's destination.
+fn blocked(s: const Scan&, done: const bool[:], k: i64) -> bool {
+    for m in 0..s.nmv {
+        if m != k && !done[m] && s.mv[m].from == s.mv[k].to {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the cycle through pending move k0 holds a slot-to-slot move.
+fn cycle_has_mem(s: const Scan&, done: const bool[:], k0: i64) -> bool {
+    var cur = k0;
+    for step in 0..s.nmv {
+        if is_slot(s.mv[cur].from) && is_slot(s.mv[cur].to) {
+            return true;
+        }
+        var next = -1;
+        for m in 0..s.nmv {
+            if !done[m] && s.mv[m].to == s.mv[cur].from && s.mv[m].from != s.mv[m].to {
+                next = m;
+            }
+        }
+        if next < 0 || next == k0 {
+            return false;
+        }
+        cur = next;
+    }
+    return false;
+}
+
+// Emits the parallel move s.mv in sequence at point (with order) or on edge.
+fn sequence(t: const Target&, s: Scan&, o: Out&, point: i64, order: i64, edge: i64) {
+    let n = s.nmv;
+    var done: bool[>..] = [];
+    done.resize(n, false);
+    var left = n;
+    while left > 0 {
+        var progress = false;
+        for k in 0..n {
+            if done[k] || blocked(s, done, k) {
+                continue;
+            }
+            emit_move(t, s, o, s.mv[k], point, order, edge);
+            done[k] = true;
+            left--;
+            progress = true;
+        }
+        if progress {
+            continue;
+        }
+        // Only cycles are left: save one destination, reread it from there.
+        var k0 = 0;
+        while done[k0] || s.mv[k0].from == s.mv[k0].to {
+            k0++;
+        }
+        let d0 = s.mv[k0].to;
+        var reader = 0;
+        while done[reader] || s.mv[reader].from != d0 {
+            reader++;
+        }
+        let held = s.mv[reader].src;
+        let cls = s.mv[reader].cls;
+        var tmp = scratch(t, cls);
+        if cycle_has_mem(s, done, k0) {
+            if s.cycle_slot < 0 {
+                s.cycle_slot = s.slots;
+                s.slots++;
+            }
+            tmp = slot_loc(s.cycle_slot);
+        }
+        emit_move(t, s, o, PMove { from: d0, to: tmp, cls: cls, vreg: held, src: held }, point, order, edge);
+        for m in 0..n {
+            if !done[m] && s.mv[m].from == d0 {
+                s.mv[m].from = tmp;
+            }
+        }
+    }
+}
+
+// Where v is at the end of block b: a register, or its slot.
+fn end_loc(s: const Scan&, b: i64, v: i64) -> i64 {
+    let r = exit_loc(s, b, v);
+    if r >= 0 {
+        return r;
+    }
+    if !s.spilled[v] {
+        abort(f"ra: v{v} leaves block {b} in no location");
+    }
+    return slot_loc(s.slot[v]);
+}
+
+// The moves of each edge: each live-in of its target from where the
+// source leaves it to where the target expects it (a slot needs no move:
+// it holds the value since its definition), and each live parameter from
+// its argument (into its slot too when the parameter is spilled later).
+fn resolve(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Out&) {
+    for e in 0..f.edges.len {
+        let ed = f.edges[e];
+        let src_b = ed.from;
+        let dst_b = ed.to;
+        s.nmv = 0;
+        for k in s.ebeg[dst_b]..s.ebeg[dst_b + 1] {
+            let v = s.entry_v[k];
+            let loc = s.entry_loc[k];
+            if is_slot(loc) {
+                continue;
+            }
+            let from = end_loc(s, src_b, v);
+            if from != loc {
+                add_move(s, PMove { from: from, to: loc, cls: f.classes[v], vreg: v, src: v });
+            }
+        }
+        let tb = f.blocks[dst_b];
+        for k in 0..ed.arg_count {
+            let pl = o.param_locs[tb.param_start + k];
+            if pl < 0 {
+                continue;
+            }
+            let p = f.params[tb.param_start + k];
+            let a = f.args[ed.arg_start + k];
+            let from = end_loc(s, src_b, a);
+            add_move(s, PMove { from: from, to: pl, cls: f.classes[p], vreg: p, src: a });
+            if s.spilled[p] && !is_slot(pl) {
+                add_move(s, PMove { from: from, to: slot_loc(s.slot[p]), cls: f.classes[p], vreg: p, src: a });
+            }
+        }
+        if s.nmv == 0 {
+            continue;
+        }
+        let term = f.blocks[src_b].end - 1;
+        if lv.sbeg[src_b + 1] - lv.sbeg[src_b] == 1 && f.insns[term].op_count == 0 {
+            sequence(t, s, o, 2 * term, 2, -1);
+        } else if lv.pbeg[dst_b + 1] - lv.pbeg[dst_b] == 1 {
+            sequence(t, s, o, 2 * tb.first, 0, -1);
+        } else {
+            sequence(t, s, o, -1, 0, e);
+        }
+    }
+}
+
+// Spill stores after definitions, the edits in order, and the tallies.
+fn finish(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Out&) {
+    for v in 0..f.classes.len {
+        let j = s.def_op[v];
+        if !s.spilled[v] || s.in_slot[v] || j < 0 {
+            continue;
+        }
+        let i = lv.def_insn[v];
+        push_edit(s, o, PMove { from: o.allocs[j], to: slot_loc(s.slot[v]), cls: f.classes[v], vreg: v, src: v }, 2 * i + 1, 0, -1);
+    }
+    sort_edits(s, o);
+    o.slots = s.slots;
+    var written: bool[>..] = [];
+    written.resize(t.pregs.len, false);
+    for j in 0..f.ops.len {
+        let r = o.allocs[j];
+        if f.ops[j].kind != Kind.Use && !is_slot(r) {
+            written[r] = true;
+        }
+    }
+    for ed in o.edits {
+        tally(o, written, ed);
+    }
+    for ed in o.edge_edits {
+        tally(o, written, ed);
+    }
+    for r in 0..t.pregs.len {
+        if written[r] && t.pregs[r].callee_saved {
+            o.callee_saved.push(r);
+        }
+    }
+}
+
+fn tally(o: Out&, written: bool[>..]&, ed: Edit) {
+    if ed.from == ed.to {
+        return;
+    }
+    if is_slot(ed.to) {
+        o.stores++;
+        return;
+    }
+    written[ed.to] = true;
+    if is_slot(ed.from) {
+        o.loads++;
+    } else {
+        o.moves++;
+    }
+}
+
+// Orders o.edits by key, stably (a counting sort).
+fn sort_edits(s: const Scan&, o: Out&) {
+    let n = o.edits.len;
+    var top = 0;
+    for k in s.keys {
+        if k > top {
+            top = k;
+        }
+    }
+    var at: i64[>..] = [];
+    at.resize(top + 2, 0);
+    for k in s.keys {
+        at[k + 1]++;
+    }
+    for k in 0..top + 1 {
+        at[k + 1] += at[k];
+    }
+    var sorted: Edit[>..] = [];
+    for x in 0..n {
+        sorted.push(o.edits[x]);
+    }
+    for x in 0..n {
+        let k = s.keys[x];
+        sorted[at[k]] = o.edits[x];
+        at[k]++;
+    }
+    for x in 0..n {
+        o.edits[x] = sorted[x];
+    }
+}

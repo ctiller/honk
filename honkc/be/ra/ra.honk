@@ -1,0 +1,400 @@
+// The register allocator's input and its well-formedness (demand/be_ra.honk):
+// building a Func and a Target, locations, and verify. The allocation
+// itself is in live (liveness and intervals), scan (the linear scan),
+// moves (parallel moves and edge resolution); check is the checker.
+namespace ra;
+
+import demand.be_ra;
+import .live;
+import .scan;
+import .moves;
+import .check;
+
+// Spill slot s is location SLOT + s: above every register number.
+let SLOT = 1 << 20;
+
+fn slot_loc(s: i64) -> i64 {
+    return SLOT + s;
+}
+
+fn is_slot(loc: i64) -> bool {
+    return loc >= SLOT;
+}
+
+fn slot_of(loc: i64) -> i64 {
+    return loc - SLOT;
+}
+
+// --- building a Func ---------------------------------------------------------
+
+fn new_vreg(f: Func&, c: Class) -> i64 {
+    f.classes.push(c);
+    return f.classes.len - 1;
+}
+
+fn new_block(f: Func&) -> i64 {
+    f.blocks.push(Block { first: f.insns.len, end: f.insns.len, param_start: f.params.len, param_count: 0 });
+    return f.blocks.len - 1;
+}
+
+fn add_param(f: Func&, b: i64, v: i64) {
+    if b < 0 || b >= f.blocks.len || f.blocks[b].param_start + f.blocks[b].param_count != f.params.len {
+        abort(f"ra: parameter of block {b} added out of order");
+    }
+    f.params.push(v);
+    f.blocks[b].param_count++;
+}
+
+fn add_insn(f: Func&, k: InsnKind) -> i64 {
+    if f.blocks.len == 0 {
+        abort("ra: an instruction before any block");
+    }
+    let b = f.blocks.len - 1;
+    f.insns.push(Insn { kind: k, blk: b, op_start: f.ops.len, op_count: 0, clob_start: f.clobbers.len, clob_count: 0 });
+    f.blocks[b].end = f.insns.len;
+    return f.insns.len - 1;
+}
+
+fn add_op(f: Func&, v: i64, k: Kind, c: Cons, preg: i64, input: i64) {
+    if f.insns.len == 0 {
+        abort("ra: an operand before any instruction");
+    }
+    f.ops.push(Operand { vreg: v, kind: k, cons: c, preg: preg, input: input });
+    f.insns[f.insns.len - 1].op_count++;
+}
+
+fn use_reg(f: Func&, v: i64) {
+    add_op(f, v, Kind.Use, Cons.Reg, -1, -1);
+}
+
+fn use_any(f: Func&, v: i64) {
+    add_op(f, v, Kind.Use, Cons.Any, -1, -1);
+}
+
+fn use_stack(f: Func&, v: i64) {
+    add_op(f, v, Kind.Use, Cons.Stack, -1, -1);
+}
+
+fn use_fixed(f: Func&, v: i64, preg: i64) {
+    add_op(f, v, Kind.Use, Cons.Fixed, preg, -1);
+}
+
+fn def_reg(f: Func&, v: i64) {
+    add_op(f, v, Kind.Def, Cons.Reg, -1, -1);
+}
+
+fn def_stack(f: Func&, v: i64) {
+    add_op(f, v, Kind.Def, Cons.Stack, -1, -1);
+}
+
+fn def_fixed(f: Func&, v: i64, preg: i64) {
+    add_op(f, v, Kind.Def, Cons.Fixed, preg, -1);
+}
+
+fn def_reuse(f: Func&, v: i64, input: i64) {
+    add_op(f, v, Kind.Def, Cons.Reuse, -1, input);
+}
+
+fn early_def_reg(f: Func&, v: i64) {
+    add_op(f, v, Kind.EarlyDef, Cons.Reg, -1, -1);
+}
+
+fn early_def_fixed(f: Func&, v: i64, preg: i64) {
+    add_op(f, v, Kind.EarlyDef, Cons.Fixed, preg, -1);
+}
+
+fn clobber(f: Func&, preg: i64) {
+    if f.insns.len == 0 {
+        abort("ra: a clobber before any instruction");
+    }
+    f.clobbers.push(preg);
+    f.insns[f.insns.len - 1].clob_count++;
+}
+
+fn add_edge(f: Func&, from: i64, to: i64) -> i64 {
+    f.edges.push(Edge { from: from, to: to, arg_start: f.args.len, arg_count: 0 });
+    return f.edges.len - 1;
+}
+
+fn add_arg(f: Func&, e: i64, v: i64) {
+    if e < 0 || e >= f.edges.len || f.edges[e].arg_start + f.edges[e].arg_count != f.args.len {
+        abort(f"ra: argument of edge {e} added out of order");
+    }
+    f.args.push(v);
+    f.edges[e].arg_count++;
+}
+
+// --- the register file -------------------------------------------------------
+
+fn add_preg(t: Target&, c: Class, callee_saved: bool) -> i64 {
+    t.pregs.push(PReg { class: c, callee_saved: callee_saved, allocatable: false });
+    return t.pregs.len - 1;
+}
+
+fn allocatable(t: Target&, p: i64) {
+    if p < 0 || p >= t.pregs.len || t.pregs[p].allocatable || p == t.scratch_int || p == t.scratch_float {
+        abort(f"ra: register {p} cannot be made allocatable");
+    }
+    t.pregs[p].allocatable = true;
+    t.order.push(p);
+}
+
+fn set_scratch(t: Target&, c: Class, p: i64) {
+    if p < 0 || p >= t.pregs.len || t.pregs[p].allocatable || t.pregs[p].class != c {
+        abort(f"ra: register {p} cannot be the scratch");
+    }
+    if c == Class.Int {
+        t.scratch_int = p;
+    } else {
+        t.scratch_float = p;
+    }
+}
+
+fn scratch(t: const Target&, c: Class) -> i64 {
+    return if c == Class.Int {
+        t.scratch_int
+    } else {
+        t.scratch_float
+    };
+}
+
+fn class_name(c: Class) -> u8[] {
+    return if c == Class.Int {
+        "int"
+    } else {
+        "float"
+    };
+}
+
+// --- well-formedness ---------------------------------------------------------
+
+fn bad(err: u8[>..]&, msg: const u8[:]) {
+    err.append(msg);
+    err.push('\n');
+}
+
+fn vreg_ok(f: const Func&, v: i64) -> bool {
+    return v >= 0 && v < f.classes.len;
+}
+
+fn preg_ok(t: const Target&, p: i64) -> bool {
+    return p >= 0 && p < t.pregs.len;
+}
+
+fn verify(f: const Func&, t: const Target&, err: u8[>..]&) {
+    verify_target(f, t, err);
+    verify_blocks(f, err);
+    for i in 0..f.insns.len {
+        verify_insn(f, t, i, err);
+    }
+    verify_edges(f, err);
+    if err.len == 0 {
+        verify_ssa(f, err);
+    }
+}
+
+fn verify_target(f: const Func&, t: const Target&, err: u8[>..]&) {
+    var used_int = false;
+    var used_float = false;
+    for c in f.classes {
+        if c == Class.Int {
+            used_int = true;
+        } else {
+            used_float = true;
+        }
+    }
+    if used_int && t.scratch_int < 0 {
+        bad(err, "no int scratch register");
+    }
+    if used_float && t.scratch_float < 0 {
+        bad(err, "no float scratch register");
+    }
+}
+
+fn verify_blocks(f: const Func&, err: u8[>..]&) {
+    if f.blocks.len == 0 {
+        bad(err, "no blocks");
+        return;
+    }
+    if f.blocks[0].param_count != 0 {
+        bad(err, "the entry block has parameters");
+    }
+    for b in 0..f.blocks.len {
+        let blk = f.blocks[b];
+        if blk.first >= blk.end {
+            bad(err, f"block {b} is empty");
+            continue;
+        }
+        for i in blk.first..blk.end {
+            let k = f.insns[i].kind;
+            let ends = k == InsnKind.Branch || k == InsnKind.Ret;
+            if ends && i != blk.end - 1 {
+                bad(err, f"block {b}: instruction {i} ends it early");
+            }
+            if !ends && i == blk.end - 1 {
+                bad(err, f"block {b} does not end in a branch or ret");
+            }
+        }
+        for j in blk.param_start..blk.param_start + blk.param_count {
+            if !vreg_ok(f, f.params[j]) {
+                bad(err, f"block {b}: no vreg {f.params[j]}");
+            }
+        }
+    }
+}
+
+fn verify_insn(f: const Func&, t: const Target&, i: i64, err: u8[>..]&) {
+    let ins = f.insns[i];
+    var uses = 0;
+    var defs = 0;
+    for j in ins.op_start..ins.op_start + ins.op_count {
+        let op = f.ops[j];
+        if !vreg_ok(f, op.vreg) {
+            bad(err, f"insn {i}: no vreg {op.vreg}");
+            continue;
+        }
+        let c = f.classes[op.vreg];
+        if op.kind == Kind.Use {
+            uses++;
+        } else {
+            defs++;
+        }
+        match op.cons {
+            Fixed => {
+                if !preg_ok(t, op.preg) || t.pregs[op.preg].class != c || op.preg == scratch(t, c) {
+                    bad(err, f"insn {i}: v{op.vreg} fixed to unusable register {op.preg}");
+                }
+                for k in j + 1..ins.op_start + ins.op_count {
+                    let o2 = f.ops[k];
+                    if o2.cons != Cons.Fixed || o2.preg != op.preg {
+                        continue;
+                    }
+                    let pair = (op.kind == Kind.Use && o2.kind == Kind.Def) || (op.kind == Kind.Def && o2.kind == Kind.Use);
+                    if !pair && !(op.kind == Kind.Use && o2.kind == Kind.Use && op.vreg == o2.vreg) {
+                        bad(err, f"insn {i}: register {op.preg} fixed twice");
+                    }
+                }
+            },
+            Reuse => {
+                let k = ins.op_start + op.input;
+                if op.kind != Kind.Def || op.input < 0 || op.input >= ins.op_count {
+                    bad(err, f"insn {i}: a bad reuse");
+                } else if f.ops[k].kind != Kind.Use || f.ops[k].cons != Cons.Reg || !vreg_ok(f, f.ops[k].vreg) || f.classes[f.ops[k].vreg] != c {
+                    bad(err, f"insn {i}: reuses operand {op.input}, not a Reg use of its class");
+                }
+                for k2 in ins.op_start..ins.op_start + ins.op_count {
+                    if k2 != j && f.ops[k2].cons == Cons.Reuse && f.ops[k2].input == op.input {
+                        bad(err, f"insn {i}: operand {op.input} reused twice");
+                    }
+                }
+            },
+            Any => {},
+            Reg => {},
+            Stack => {},
+        }
+    }
+    for j in ins.clob_start..ins.clob_start + ins.clob_count {
+        if !preg_ok(t, f.clobbers[j]) {
+            bad(err, f"insn {i}: clobbers no register {f.clobbers[j]}");
+        }
+    }
+    match ins.kind {
+        Branch => {
+            if defs > 0 || ins.clob_count > 0 {
+                bad(err, f"insn {i}: a branch with defs or clobbers");
+            }
+        },
+        Ret => {
+            if defs > 0 {
+                bad(err, f"insn {i}: a ret with defs");
+            }
+        },
+        Move => {
+            if uses != 1 || defs != 1 || ins.op_count != 2 || !move_ok(f, ins) {
+                bad(err, f"insn {i}: a move is one Reg use and one Reg def of a class");
+            }
+        },
+        Normal => {},
+    }
+}
+
+fn move_ok(f: const Func&, ins: Insn) -> bool {
+    let a = f.ops[ins.op_start];
+    let b = f.ops[ins.op_start + 1];
+    return a.cons == Cons.Reg && b.cons == Cons.Reg && a.kind != Kind.EarlyDef && b.kind != Kind.EarlyDef && f.classes[a.vreg] == f.classes[b.vreg];
+}
+
+fn verify_edges(f: const Func&, err: u8[>..]&) {
+    for e in 0..f.edges.len {
+        let ed = f.edges[e];
+        if ed.from < 0 || ed.from >= f.blocks.len || ed.to < 0 || ed.to >= f.blocks.len {
+            bad(err, f"edge {e}: no such block");
+            continue;
+        }
+        let fb = f.blocks[ed.from];
+        if fb.end <= fb.first || f.insns[fb.end - 1].kind != InsnKind.Branch {
+            bad(err, f"edge {e}: block {ed.from} does not end in a branch");
+        }
+        if ed.to == 0 {
+            bad(err, f"edge {e}: into the entry block");
+        }
+        let tb = f.blocks[ed.to];
+        if ed.arg_count != tb.param_count {
+            bad(err, f"edge {e}: {ed.arg_count} arguments for {tb.param_count} parameters");
+            continue;
+        }
+        for k in 0..ed.arg_count {
+            let a = f.args[ed.arg_start + k];
+            let p = f.params[tb.param_start + k];
+            if !vreg_ok(f, a) || !vreg_ok(f, p) || f.classes[a] != f.classes[p] {
+                bad(err, f"edge {e}: argument {k} does not fit its parameter");
+            }
+        }
+    }
+}
+
+// Each vreg is defined at most once; every vreg used is defined.
+fn verify_ssa(f: const Func&, err: u8[>..]&) {
+    var defs: i64[>..] = [];
+    defs.resize(f.classes.len, 0);
+    for p in f.params {
+        defs[p]++;
+    }
+    for op in f.ops {
+        if op.kind != Kind.Use {
+            defs[op.vreg]++;
+        }
+    }
+    for v in 0..f.classes.len {
+        if defs[v] > 1 {
+            bad(err, f"v{v} is defined {defs[v]} times");
+        }
+    }
+    for op in f.ops {
+        if op.kind == Kind.Use && defs[op.vreg] == 0 {
+            bad(err, f"v{op.vreg} is used but never defined");
+        }
+    }
+    for a in f.args {
+        if defs[a] == 0 {
+            bad(err, f"v{a} is passed but never defined");
+        }
+    }
+}
+
+fn allocate(f: const Func&, t: const Target&, o: Out&) {
+    var err: u8[>..] = [];
+    verify(f, t, err);
+    if err.len > 0 {
+        abort(f"ra: ill-formed input: {err}");
+    }
+    var lv = Live {};
+    liveness(f, lv);
+    if !entry_ok(f, lv, err) {
+        abort(f"ra: ill-formed input: {err}");
+    }
+    var s = Scan {};
+    run_scan(f, t, lv, s, o);
+    resolve(f, t, lv, s, o);
+    finish(f, t, lv, s, o);
+}

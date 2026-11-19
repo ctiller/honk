@@ -1,0 +1,313 @@
+// A64 immediates (demand/be_a64.honk): condition codes, the logical
+// (bitmask) immediate and its decoding, FMOV's imm8 and its expansion, and
+// the instruction sequence that materializes any constant. Encodings and
+// pseudocode from the Arm Architecture Reference Manual (A-profile): the
+// "Logical (immediate)" class with DecodeBitMasks, "Floating-point
+// immediate" with VFPExpandImm, "Move wide (immediate)".
+namespace a64;
+import demand.be_a64;
+
+fn cond_code(c: Cond) -> u32 {
+    match c {
+        Eq => 0,
+        Ne => 1,
+        Hs => 2,
+        Lo => 3,
+        Mi => 4,
+        Pl => 5,
+        Vs => 6,
+        Vc => 7,
+        Hi => 8,
+        Ls => 9,
+        Ge => 10,
+        Lt => 11,
+        Gt => 12,
+        Le => 13,
+        Al => 14,
+        Nv => 15,
+    }
+}
+
+// Condition codes pair up as cond and cond ^ 1 (the manual's
+// ConditionHolds tests cond<3:1> and inverts on cond<0>), except AL and
+// NV, which both always hold.
+fn invert(c: Cond) -> Cond {
+    match c {
+        Eq => Cond.Ne,
+        Ne => Cond.Eq,
+        Hs => Cond.Lo,
+        Lo => Cond.Hs,
+        Mi => Cond.Pl,
+        Pl => Cond.Mi,
+        Vs => Cond.Vc,
+        Vc => Cond.Vs,
+        Hi => Cond.Ls,
+        Ls => Cond.Hi,
+        Ge => Cond.Lt,
+        Lt => Cond.Ge,
+        Gt => Cond.Le,
+        Le => Cond.Gt,
+        _ => {
+            abort("a64: AL and NV have no inverse");
+            Cond.Al
+        },
+    }
+}
+
+// 2^n as a u64 (n in 0..63).
+fn bit64(n: i64) -> u64 {
+    return (1 as u64) << (n as! u64);
+}
+
+// The low n bits set (n in 0..64).
+fn ones64(n: i64) -> u64 {
+    return if n >= 64 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        bit64(n) - 1
+    };
+}
+
+// x, an element of `size` bits, rotated right by r (0 <= r < size).
+fn ror_elem(x: u64, r: i64, size: i64) -> u64 {
+    if r == 0 {
+        return x;
+    }
+    let m = ones64(size);
+    return ((x >> (r as! u64)) | (x << ((size - r) as! u64))) & m;
+}
+
+fn bitmask_imm(v: u64, w: Width) -> i64 {
+    var x = v;
+    if w == Width.W {
+        if (x >> 32) != 0 {
+            return -1;
+        }
+        x = x | (x << 32);
+    }
+    if x == 0 || x == 0xffff_ffff_ffff_ffff {
+        return -1;
+    }
+    // The smallest element whose copies make up x.
+    var size = 64;
+    while size > 2 {
+        let half = size / 2;
+        let m = ones64(half);
+        if (x & m) != ((x >> (half as! u64)) & m) {
+            break;
+        }
+        size = half;
+    }
+    let e = x & ones64(size);
+    var k = 0;
+    for i in 0..size {
+        if ((e >> (i as! u64)) & 1) != 0 {
+            k++;
+        }
+    }
+    // e is the run of k ones rotated right by immr: find r with
+    // ROR(e, r) == Ones(k), then immr = (size - r) mod size.
+    let run = ones64(k);
+    for r in 0..size {
+        if ror_elem(e, r, size) == run {
+            let immr = (size - r) % size;
+            // imms: the element size in its high bits (0 for 64 and 32,
+            // 10 for 16, 110 for 8, 1110 for 4, 11110 for 2), then k - 1.
+            let imms = ((~(size - 1)) << 1) & 0x3f | (k - 1);
+            let n = if size == 64 {
+                1
+            } else {
+                0
+            };
+            return (n << 12) | (immr << 6) | imms;
+        }
+    }
+    return -1;
+}
+
+fn bitmask_value(nimm: i64, w: Width) -> u64, bool {
+    let n = (nimm >> 12) & 1;
+    let immr = (nimm >> 6) & 0x3f;
+    let imms = nimm & 0x3f;
+    if w == Width.W && n == 1 {
+        return 0, false;
+    }
+    // len = HighestSetBit(N:NOT(imms)).
+    let combined = (n << 6) | (~imms & 0x3f);
+    var len = -1;
+    for i in 0..7 {
+        if ((combined >> i) & 1) != 0 {
+            len = i;
+        }
+    }
+    if len < 1 {
+        return 0, false;
+    }
+    let levels = (1 << len) - 1;
+    if (imms & levels) == levels {
+        return 0, false;
+    }
+    let s = imms & levels;
+    let r = immr & levels;
+    let esize = 1 << len;
+    let elem = ror_elem(ones64(s + 1), r, esize);
+    var out: u64 = 0;
+    var at = 0;
+    let total = if w == Width.X {
+        64
+    } else {
+        32
+    };
+    while at < total {
+        out = out | (elem << (at as! u64));
+        at += esize;
+    }
+    return out, true;
+}
+
+fn fp_imm8(bits: u64, sz: FSz) -> i64 {
+    // D: sign 63, exp 62..52 (11 bits), frac 51..0; S: 31, 30..23, 22..0.
+    let e_bits = if sz == FSz.D {
+        11
+    } else {
+        8
+    };
+    let f_bits = if sz == FSz.D {
+        52
+    } else {
+        23
+    };
+    let total = 1 + e_bits + f_bits;
+    if total < 64 && (bits >> (total as! u64)) != 0 {
+        return -1;
+    }
+    let sign = (bits >> ((total - 1) as! u64)) & 1;
+    let exp = (bits >> (f_bits as! u64)) & ones64(e_bits);
+    let frac = bits & ones64(f_bits);
+    // frac = efgh:Zeros(f_bits - 4).
+    if (frac & ones64(f_bits - 4)) != 0 {
+        return -1;
+    }
+    // exp = NOT(b):Replicate(b, e_bits - 3):c:d.
+    let b = (exp >> ((e_bits - 2) as! u64)) & 1;
+    let top = (exp >> ((e_bits - 1) as! u64)) & 1;
+    if top == b {
+        return -1;
+    }
+    let reps = (exp >> 2) & ones64(e_bits - 3);
+    let want = if b == 1 {
+        ones64(e_bits - 3)
+    } else {
+        0
+    };
+    if reps != want {
+        return -1;
+    }
+    let cd = exp & 3;
+    let efgh = frac >> ((f_bits - 4) as! u64);
+    return ((sign << 7) | (b << 6) | (cd << 4) | efgh) as! i64;
+}
+
+fn fp_imm8_value(imm8: i64, sz: FSz) -> u64 {
+    let v = imm8 as! u64;
+    let a = (v >> 7) & 1;
+    let b = (v >> 6) & 1;
+    let cd = (v >> 4) & 3;
+    let efgh = v & 15;
+    let e_bits = if sz == FSz.D {
+        11
+    } else {
+        8
+    };
+    let f_bits = if sz == FSz.D {
+        52
+    } else {
+        23
+    };
+    let reps = if b == 1 {
+        ones64(e_bits - 3)
+    } else {
+        0
+    };
+    let exp = ((b ^ 1) << ((e_bits - 1) as! u64)) | (reps << 2) | cd;
+    let frac = efgh << ((f_bits - 4) as! u64);
+    return (a << ((e_bits + f_bits) as! u64)) | (exp << (f_bits as! u64)) | frac;
+}
+
+fn mov_imm_words(w: Width, rd: i64, v: u64, out: u32[>..]&) {
+    if rd == 31 {
+        abort("a64: a constant cannot go to SP or ZR");
+    }
+    let n = if w == Width.X {
+        4
+    } else {
+        2
+    };
+    let x = if w == Width.X {
+        v
+    } else {
+        v & 0xffff_ffff
+    };
+    var zeros = 0;
+    var ones = 0;
+    for i in 0..n {
+        let c = (x >> ((i * 16) as! u64)) & 0xffff;
+        if c == 0 {
+            zeros++;
+        }
+        if c == 0xffff {
+            ones++;
+        }
+    }
+    // One MOVZ: at most one chunk is not zero.
+    if zeros >= n - 1 {
+        var at = 0;
+        for i in 0..n {
+            if ((x >> ((i * 16) as! u64)) & 0xffff) != 0 {
+                at = i;
+            }
+        }
+        out.push(movz(w, rd, ((x >> ((at * 16) as! u64)) & 0xffff) as! i64, at * 16));
+        return;
+    }
+    // One MOVN: at most one chunk is not all ones.
+    if ones >= n - 1 {
+        var at = 0;
+        for i in 0..n {
+            if ((x >> ((i * 16) as! u64)) & 0xffff) != 0xffff {
+                at = i;
+            }
+        }
+        out.push(movn(w, rd, (~(x >> ((at * 16) as! u64)) & 0xffff) as! i64, at * 16));
+        return;
+    }
+    if bitmask_imm(x, w) >= 0 {
+        out.push(orr_imm(w, rd, 31, x));
+        return;
+    }
+    // MOVN then MOVKs when more chunks are all ones than zero, else MOVZ
+    // then MOVKs: either way the chunks equal to the start's fill are free.
+    let inverted = ones > zeros;
+    let fill: u64 = if inverted {
+        0xffff
+    } else {
+        0
+    };
+    var first = true;
+    for i in 0..n {
+        let c = (x >> ((i * 16) as! u64)) & 0xffff;
+        if c == fill {
+            continue;
+        }
+        if first {
+            first = false;
+            if inverted {
+                out.push(movn(w, rd, (~c & 0xffff) as! i64, i * 16));
+            } else {
+                out.push(movz(w, rd, c as! i64, i * 16));
+            }
+        } else {
+            out.push(movk(w, rd, c as! i64, i * 16));
+        }
+    }
+}

@@ -1,0 +1,343 @@
+// The oracles tested against wrong answers (test.honk): allocations of
+// test_cases' functions broken by hand in ways an allocator could get
+// wrong, which check must reject (and execution, where the breakage
+// changes what the code reads, must also tell apart); and ill-formed
+// functions, which verify must reject. The wrongness of each is stated
+// by the demand's contract, not by the code under test.
+namespace ra;
+
+import demand.be_ra;
+import .live;
+import .test_util;
+import .test_exec;
+
+// A copy of o without edits[skip] (none when -1).
+fn copy_out(src: const Out&, dst: Out&, skip: i64) {
+    for a in src.allocs {
+        dst.allocs.push(a);
+    }
+    for p in src.param_locs {
+        dst.param_locs.push(p);
+    }
+    for x in 0..src.edits.len {
+        if x != skip {
+            dst.edits.push(src.edits[x]);
+        }
+    }
+    for ed in src.edge_edits {
+        dst.edge_edits.push(ed);
+    }
+    for r in src.callee_saved {
+        dst.callee_saved.push(r);
+    }
+    dst.slots = src.slots;
+}
+
+// Check must reject o; with `runs`, execution must differ too.
+fn expect_wrong(r: Report&, name: const u8[:], f: const Func&, t: const Target&, o: const Out&, runs: bool) {
+    var err: u8[>..] = [];
+    check(f, t, o, err);
+    r.checks++;
+    if err.len == 0 {
+        fail(r, f"{name}: check accepts it");
+    }
+    if !runs {
+        return;
+    }
+    var diff: u8[>..] = [];
+    for seed in 0..4 {
+        exec_compare(f, t, o, seed, 400, diff);
+    }
+    r.checks++;
+    if diff.len == 0 {
+        fail(r, f"{name}: execution agrees");
+    }
+}
+
+fn op_index(f: const Func&, i: i64, k: i64) -> i64 {
+    return f.insns[i].op_start + k;
+}
+
+// test_cases' call function: args v0 rdi, v1 rsi; v2 = call(v1 in rdi)
+// with v0 live across; v3 = v0 + v2; ret v3.
+fn call_func(f: Func&) {
+    let v0 = new_vreg(f, Class.Int);
+    let v1 = new_vreg(f, Class.Int);
+    let v2 = new_vreg(f, Class.Int);
+    let v3 = new_vreg(f, Class.Int);
+    new_block(f);
+    args2(f, v0, RDI, v1, RSI);
+    add_insn(f, InsnKind.Normal);
+    use_fixed(f, v1, RDI);
+    def_fixed(f, v2, RAX);
+    x64_clobber_call(f);
+    add_insn(f, InsnKind.Normal);
+    use_reg(f, v0);
+    use_reg(f, v2);
+    def_reuse(f, v3, 0);
+    ret1(f, v3, RAX);
+}
+
+fn neg_call(r: Report&) {
+    var t = Target {};
+    x64_target(t);
+    var f = Func {};
+    call_func(f);
+    var good = Out {};
+    if !alloc_checked(r, "neg call", f, t, good) {
+        return;
+    }
+    // v0 read from a register that never held it.
+    var o1 = Out {};
+    copy_out(good, o1, -1);
+    o1.allocs[op_index(f, 2, 0)] = RCX;
+    expect_wrong(r, "use from the wrong register", f, t, o1, true);
+    // v0 read from rdi, where it was before the call clobbered it.
+    var o2 = Out {};
+    copy_out(good, o2, -1);
+    o2.allocs[op_index(f, 2, 0)] = RDI;
+    expect_wrong(r, "use of a clobbered register", f, t, o2, true);
+    // The move saving v0 from the call dropped.
+    var o3 = Out {};
+    copy_out(good, o3, 0);
+    expect_wrong(r, "a needed move missing", f, t, o3, true);
+    // rbx written but not reported callee-saved.
+    var o4 = Out {};
+    copy_out(good, o4, -1);
+    o4.callee_saved[0] = RCX;
+    expect_wrong(r, "callee-saved register unreported", f, t, o4, false);
+    // The call's argument not in its fixed register.
+    var o5 = Out {};
+    copy_out(good, o5, -1);
+    o5.allocs[op_index(f, 1, 0)] = RSI;
+    expect_wrong(r, "fixed use elsewhere", f, t, o5, false);
+    // An edit claiming to carry v1 where v0 is.
+    var o6 = Out {};
+    copy_out(good, o6, -1);
+    o6.edits[0].src = 1;
+    o6.edits[0].vreg = 1;
+    expect_wrong(r, "edit carrying the wrong value", f, t, o6, false);
+    // Edits out of order.
+    var o7 = Out {};
+    copy_out(good, o7, -1);
+    o7.edits[0].point = 9;
+    expect_wrong(r, "edits out of order", f, t, o7, false);
+    // A register use in the scratch register.
+    var o8 = Out {};
+    copy_out(good, o8, -1);
+    o8.allocs[op_index(f, 2, 1)] = R11;
+    expect_wrong(r, "operand in the scratch", f, t, o8, false);
+    // A reuse def not where its input is.
+    var o9 = Out {};
+    copy_out(good, o9, -1);
+    o9.allocs[op_index(f, 2, 2)] = RCX;
+    expect_wrong(r, "reuse elsewhere", f, t, o9, false);
+}
+
+// Defs colliding, early defs on uses, stack operands in registers.
+fn neg_defs(r: Report&) {
+    var t = Target {};
+    x64_target(t);
+    var f = Func {};
+    let v0 = new_vreg(f, Class.Int);
+    let v1 = new_vreg(f, Class.Int);
+    let v2 = new_vreg(f, Class.Int);
+    let v3 = new_vreg(f, Class.Int);
+    let v4 = new_vreg(f, Class.Int);
+    new_block(f);
+    args2(f, v0, RDI, v1, RSI);
+    add_insn(f, InsnKind.Normal);
+    use_stack(f, v0);
+    use_reg(f, v1);
+    early_def_reg(f, v2);
+    def_reg(f, v3);
+    add_insn(f, InsnKind.Normal);
+    use_reg(f, v2);
+    use_reg(f, v3);
+    use_reg(f, v1);
+    def_reg(f, v4);
+    ret1(f, v4, RAX);
+    var good = Out {};
+    if !alloc_checked(r, "neg defs", f, t, good) {
+        return;
+    }
+    var o1 = Out {};
+    copy_out(good, o1, -1);
+    o1.allocs[op_index(f, 1, 2)] = RSI;
+    expect_wrong(r, "early def on a use's register", f, t, o1, true);
+    var o2 = Out {};
+    copy_out(good, o2, -1);
+    o2.allocs[op_index(f, 1, 3)] = good.allocs[op_index(f, 1, 2)];
+    expect_wrong(r, "two defs in one register", f, t, o2, false);
+    var o3 = Out {};
+    copy_out(good, o3, -1);
+    o3.allocs[op_index(f, 1, 0)] = RDI;
+    expect_wrong(r, "stack use in a register", f, t, o3, false);
+    var o4 = Out {};
+    copy_out(good, o4, -1);
+    o4.allocs[op_index(f, 1, 3)] = RSI;
+    expect_wrong(r, "def over a value live across", f, t, o4, true);
+}
+
+// The loop of test_flow's loop_swap, with its back edge's moves broken.
+fn neg_loop(r: Report&) {
+    var t = Target {};
+    x64_target(t);
+    var f = Func {};
+    let v0 = new_vreg(f, Class.Int);
+    let v1 = new_vreg(f, Class.Int);
+    let v2 = new_vreg(f, Class.Int);
+    let v3 = new_vreg(f, Class.Int);
+    let v4 = new_vreg(f, Class.Int);
+    let b0 = new_block(f);
+    args2(f, v0, RDI, v1, RSI);
+    add_insn(f, InsnKind.Branch);
+    let b1 = new_block(f);
+    add_param(f, b1, v2);
+    add_param(f, b1, v3);
+    add_insn(f, InsnKind.Normal);
+    use_reg(f, v2);
+    use_reg(f, v3);
+    def_reg(f, v4);
+    add_insn(f, InsnKind.Branch);
+    use_reg(f, v4);
+    let b2 = new_block(f);
+    ret1(f, v2, RAX);
+    let e0 = add_edge(f, b0, b1);
+    add_arg(f, e0, v0);
+    add_arg(f, e0, v1);
+    let back = add_edge(f, b1, b1);
+    add_arg(f, back, v3);
+    add_arg(f, back, v2);
+    add_edge(f, b1, b2);
+    var good = Out {};
+    if !alloc_checked(r, "neg loop", f, t, good) || good.edge_edits.len != 3 {
+        return;
+    }
+    // The swap's middle move dropped.
+    var o1 = Out {};
+    copy_out(good, o1, -1);
+    o1.edge_edits[1].from = o1.edge_edits[1].to;
+    o1.edge_edits[1].src = o1.edge_edits[1].vreg;
+    expect_wrong(r, "a cycle half moved", f, t, o1, true);
+    // A rename to the wrong parameter.
+    var o2 = Out {};
+    copy_out(good, o2, -1);
+    var k = 0;
+    while k < o2.edits.len && o2.edits[k].vreg == o2.edits[k].src {
+        k++;
+    }
+    if k < o2.edits.len {
+        o2.edits[k].vreg = if o2.edits[k].vreg == v2 {
+            v3
+        } else {
+            v2
+        };
+        expect_wrong(r, "argument renamed to the wrong parameter", f, t, o2, false);
+    }
+    // The back edge's moves run on the exit edge instead.
+    var o3 = Out {};
+    copy_out(good, o3, -1);
+    for x in 0..3 {
+        o3.edge_edits[x].edge = 2;
+    }
+    expect_wrong(r, "edge moves on the wrong edge", f, t, o3, true);
+}
+
+fn expect_bad(r: Report&, name: const u8[:], f: const Func&, t: const Target&, bad: bool) {
+    var err: u8[>..] = [];
+    verify(f, t, err);
+    if err.len == 0 {
+        var lv = Live {};
+        liveness(f, lv);
+        entry_ok(f, lv, err);
+    }
+    r.checks++;
+    if bad && err.len == 0 {
+        fail(r, f"{name}: verify accepts it");
+    }
+    if !bad && err.len > 0 {
+        fail(r, f"{name}: verify rejects it: {err}");
+    }
+}
+
+// Ill-formed functions, one flaw each (and the same without one).
+fn neg_verify(r: Report&) {
+    var t = Target {};
+    x64_target(t);
+    for flaw in 0..13 {
+        var f = Func {};
+        let a = new_vreg(f, Class.Int);
+        let b = new_vreg(f, Class.Int);
+        let x = new_vreg(f, Class.Float);
+        let b0 = new_block(f);
+        if flaw == 0 {
+            add_param(f, b0, b);
+        }
+        add_insn(f, InsnKind.Normal);
+        def_fixed(f, a, RDI);
+        if flaw != 1 {
+            def_fixed(f, b, if flaw == 2 {
+                RDI
+            } else {
+                RSI
+            });
+        }
+        if flaw == 3 {
+            def_reg(f, a);
+        }
+        add_insn(f, InsnKind.Normal);
+        use_fixed(f, a, RCX);
+        use_fixed(f, if flaw == 4 {
+            b
+        } else {
+            a
+        }, RCX);
+        def_fixed(f, x, if flaw == 5 {
+            RAX
+        } else if flaw == 6 {
+            31
+        } else {
+            XMM0
+        });
+        if flaw == 7 {
+            add_insn(f, InsnKind.Normal);
+            use_fixed(f, a, RAX);
+            def_reuse(f, new_vreg(f, Class.Int), 0);
+        }
+        if flaw != 8 {
+            add_insn(f, InsnKind.Branch);
+        }
+        if flaw == 9 {
+            def_reg(f, new_vreg(f, Class.Int));
+        }
+        let b1 = new_block(f);
+        let p = new_vreg(f, Class.Int);
+        add_param(f, b1, p);
+        add_insn(f, InsnKind.Normal);
+        use_reg(f, p);
+        if flaw == 10 {
+            use_reg(f, new_vreg(f, Class.Int));
+        }
+        ret1(f, b, RAX);
+        let e = add_edge(f, b0, b1);
+        if flaw != 11 {
+            add_arg(f, e, a);
+        }
+        expect_bad(r, f"verify flaw {flaw}", f, t, flaw < 12);
+    }
+    // A loop reading a value before its definition: liveness sees it.
+    var f = Func {};
+    let v = new_vreg(f, Class.Int);
+    let b0 = new_block(f);
+    add_insn(f, InsnKind.Branch);
+    let b1 = new_block(f);
+    add_insn(f, InsnKind.Normal);
+    use_reg(f, v);
+    add_insn(f, InsnKind.Normal);
+    def_reg(f, v);
+    add_insn(f, InsnKind.Branch);
+    add_edge(f, b0, b1);
+    add_edge(f, b1, b1);
+    expect_bad(r, "use before def", f, t, true);
+}

@@ -1,0 +1,254 @@
+// The tests' second oracle (test.honk): concrete execution. A Func runs
+// twice from one seed: on its vregs (what it means) and on the target's
+// registers and slots as an allocation places them, inserted edits
+// included. Each instruction's defs are a hash of its index, its operand
+// position, the step and the values its uses read; a branch picks its
+// edge by that hash; clobbers, scratch registers and every location's
+// first contents are junk. Both runs must read the same values at every
+// use, step by step (so they take the same path), for a bounded number of
+// steps. This knows nothing of the checker or the allocator.
+namespace ra;
+
+import demand.be_ra;
+
+fn mix(x: u64) -> u64 {
+    var z = x + 11400714819323198485;
+    z = (z ^ (z >> 30)) * 13787848793156543417;
+    z = (z ^ (z >> 27)) * 10723151780773322219;
+    return z ^ (z >> 31);
+}
+
+fn mix2(a: u64, b: i64) -> u64 {
+    return mix(a ^ mix(b as! u64));
+}
+
+// What a run did: per step the instruction and the hash of the values its
+// uses read.
+root struct Trace {
+    insn: i64[>..] = [],
+    hash: u64[>..] = [],
+}
+
+// The hash of instruction i's use values at step `step`, the start of its
+// defs' values.
+fn use_hash(i: i64, step: i64, vals: const u64[:]) -> u64 {
+    var h = mix2(mix(i as! u64), step);
+    for x in vals {
+        h = mix(h ^ x);
+    }
+    return h;
+}
+
+fn def_value(h: u64, k: i64) -> u64 {
+    return mix2(h, 1000 + k);
+}
+
+fn early_value(i: i64, step: i64, k: i64) -> u64 {
+    return mix2(mix2(mix(i as! u64), step), 2000 + k);
+}
+
+// The edge a branch of block b takes, or -1 when it has none.
+fn pick_edge(f: const Func&, b: i64, h: u64) -> i64 {
+    var n = 0;
+    for e in f.edges {
+        if e.from == b {
+            n++;
+        }
+    }
+    if n == 0 {
+        return -1;
+    }
+    var want = ((h >> 17) % (n as u64)) as i64;
+    for e in 0..f.edges.len {
+        if f.edges[e].from == b {
+            if want == 0 {
+                return e;
+            }
+            want--;
+        }
+    }
+    return -1;
+}
+
+// f on its vregs.
+fn run_vregs(f: const Func&, steps: i64, tr: Trace&) {
+    var env: u64[>..] = [];
+    env.resize(f.classes.len, 0);
+    var vals: u64[>..] = [];
+    var i = f.blocks[0].first;
+    for step in 0..steps {
+        let ins = f.insns[i];
+        vals.clear();
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if f.ops[j].kind == Kind.Use {
+                vals.push(env[f.ops[j].vreg]);
+            }
+        }
+        let h = use_hash(i, step, vals);
+        tr.insn.push(i);
+        tr.hash.push(h);
+        var k = 0;
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            let op = f.ops[j];
+            if op.kind == Kind.EarlyDef {
+                env[op.vreg] = early_value(i, step, k);
+            } else if op.kind == Kind.Def {
+                env[op.vreg] = if ins.kind == InsnKind.Move {
+                    vals[0]
+                } else {
+                    def_value(h, k)
+                };
+            }
+            k++;
+        }
+        if ins.kind == InsnKind.Ret {
+            return;
+        }
+        if ins.kind != InsnKind.Branch {
+            i++;
+            continue;
+        }
+        let e = pick_edge(f, ins.blk, h);
+        if e < 0 {
+            return;
+        }
+        let ed = f.edges[e];
+        let tb = f.blocks[ed.to];
+        var passed: u64[>..] = [];
+        for a in 0..ed.arg_count {
+            passed.push(env[f.args[ed.arg_start + a]]);
+        }
+        for a in 0..ed.arg_count {
+            env[f.params[tb.param_start + a]] = passed[a];
+        }
+        i = tb.first;
+    }
+}
+
+// The machine: registers then slots, by location.
+root struct Machine {
+    np: i64,
+    cells: u64[>..] = [],
+    junk: u64 = 0,
+}
+
+fn cell(m: const Machine&, loc: i64) -> i64 {
+    return if is_slot(loc) {
+        m.np + slot_of(loc)
+    } else {
+        loc
+    };
+}
+
+fn junk(m: Machine&) -> u64 {
+    m.junk = mix(m.junk + 1);
+    return m.junk;
+}
+
+fn move_cells(m: Machine&, ed: Edit) {
+    m.cells[cell(m, ed.to)] = m.cells[cell(m, ed.from)];
+}
+
+// f as allocated by o on t.
+fn run_alloc(f: const Func&, t: const Target&, o: const Out&, seed: i64, steps: i64, tr: Trace&) {
+    var m = Machine { np: t.pregs.len, junk: mix(seed as! u64) };
+    for x in 0..t.pregs.len + o.slots {
+        m.cells.push(junk(m));
+    }
+    let npt = 2 * f.insns.len;
+    var pbeg: i64[>..] = [];
+    pbeg.resize(npt + 1, 0);
+    for ed in o.edits {
+        pbeg[ed.point + 1]++;
+    }
+    for p in 0..npt {
+        pbeg[p + 1] += pbeg[p];
+    }
+    var vals: u64[>..] = [];
+    var i = f.blocks[0].first;
+    for step in 0..steps {
+        let ins = f.insns[i];
+        for x in pbeg[2 * i]..pbeg[2 * i + 1] {
+            move_cells(m, o.edits[x]);
+        }
+        // Scratch registers lose their contents between edits and code.
+        if t.scratch_int >= 0 {
+            m.cells[t.scratch_int] = junk(m);
+        }
+        if t.scratch_float >= 0 {
+            m.cells[t.scratch_float] = junk(m);
+        }
+        var k = 0;
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if f.ops[j].kind == Kind.EarlyDef {
+                m.cells[cell(m, o.allocs[j])] = early_value(i, step, k);
+            }
+            k++;
+        }
+        vals.clear();
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if f.ops[j].kind == Kind.Use {
+                vals.push(m.cells[cell(m, o.allocs[j])]);
+            }
+        }
+        let h = use_hash(i, step, vals);
+        tr.insn.push(i);
+        tr.hash.push(h);
+        for j in ins.clob_start..ins.clob_start + ins.clob_count {
+            m.cells[f.clobbers[j]] = junk(m);
+        }
+        k = 0;
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if f.ops[j].kind == Kind.Def {
+                m.cells[cell(m, o.allocs[j])] = if ins.kind == InsnKind.Move {
+                    vals[0]
+                } else {
+                    def_value(h, k)
+                };
+            }
+            k++;
+        }
+        for x in pbeg[2 * i + 1]..pbeg[2 * i + 2] {
+            move_cells(m, o.edits[x]);
+        }
+        if ins.kind == InsnKind.Ret {
+            return;
+        }
+        if ins.kind != InsnKind.Branch {
+            i++;
+            continue;
+        }
+        let e = pick_edge(f, ins.blk, h);
+        if e < 0 {
+            return;
+        }
+        for ed in o.edge_edits {
+            if ed.edge == e {
+                move_cells(m, ed);
+            }
+        }
+        i = f.blocks[f.edges[e].to].first;
+    }
+}
+
+// Empty when both runs agree, else where they part.
+fn exec_compare(f: const Func&, t: const Target&, o: const Out&, seed: i64, steps: i64, err: u8[>..]&) {
+    var a = Trace {};
+    var b = Trace {};
+    run_vregs(f, steps, a);
+    run_alloc(f, t, o, seed, steps, b);
+    let n = if a.insn.len < b.insn.len {
+        a.insn.len
+    } else {
+        b.insn.len
+    };
+    for s in 0..n {
+        if a.insn[s] != b.insn[s] || a.hash[s] != b.hash[s] {
+            err.append(f"execution parts at step {s}, instruction {a.insn[s]}\n");
+            return;
+        }
+    }
+    if a.insn.len != b.insn.len {
+        err.append(f"executions differ in length: {a.insn.len} and {b.insn.len}\n");
+    }
+}

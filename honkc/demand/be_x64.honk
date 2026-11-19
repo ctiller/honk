@@ -1,0 +1,301 @@
+// Demand: the x86-64 assembler layer of honk's own backend (honkc/be/README.md),
+// modelled on LLVM's MC layer and Cranelift's x64 emitter. It encodes one
+// machine instruction at a time into a Code buffer: bytes, labels, branches
+// to labels (fixups) and relocations for the object writer (be::Reloc).
+// Encodings follow the Intel 64 and IA-32 Architectures Software Developer's
+// Manual, volume 2; the calling convention is the System V AMD64 psABI.
+//
+// Registers are named by globals in honkc/be/x64/x64_regs.honk (RAX..R15,
+// XMM0..XMM15) and the SysV register tables by globals in
+// honkc/be/x64/x64_abi.honk (SYSV_INT_ARGS, ...).
+//
+// Branches to labels: jmp and jcc are relaxable, emitted short (rel8) and
+// widened to rel32 by finish as far as their distance needs, as LLVM's
+// relaxation does; jmp32, jcc32, call and RIP-relative label operands keep
+// a fixed rel32 field. Until finish the bytes of relaxable branches and
+// label fields are placeholders, and label offsets may still move.
+namespace x64;
+
+import be.types;
+
+// A general-purpose register by its hardware number: 0 rax, 1 rcx, 2 rdx,
+// 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8..15 r8..r15. As a byte register,
+// 4..7 are spl, bpl, sil, dil (always with a REX prefix, never ah..bh).
+struct Gpr {
+    n: i64,
+}
+
+// An SSE register xmm0..xmm15 by its number.
+struct Xmm {
+    n: i64,
+}
+
+// A condition, numbered by its condition-code nibble (SDM vol. 2, B.1.4.7).
+enum Cond {
+    O,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+// The two-operand integer operations of the 00..3F opcode block, numbered
+// by their ModRM.reg extension in the 80/81/83 immediate forms.
+enum Alu {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+// Rotates and shifts, by their C0/C1/D2/D3 ModRM.reg extension (Sar is /7).
+enum Shift {
+    Rol,
+    Ror,
+    Rcl,
+    Rcr,
+    Shl,
+    Shr,
+    Sar,
+}
+
+// One-operand F6/F7 operations: not /2, neg /3.
+enum Unary {
+    Not,
+    Neg,
+}
+
+// One-operand multiply and divide of rdx:rax (F6/F7 /4../7).
+enum MulDiv {
+    Mul,
+    Imul,
+    Div,
+    Idiv,
+}
+
+// Scalar SSE arithmetic: ss with F3, sd with F2; sqrt is unary on its source.
+enum Sse {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    Sqrt,
+}
+
+// Packed SSE bitwise operations (ps, or pd with 66), as used on scalars for
+// abs, neg and copysign.
+enum Logic {
+    And,
+    Andn,
+    Or,
+    Xor,
+}
+
+// A memory operand.
+enum Mem {
+    Base { base: Gpr, disp: i64 },   // [base + disp]
+    Index { base: Gpr, index: Gpr, scale: i64, disp: i64 },   // [base + index*scale + disp]
+    Scaled { index: Gpr, scale: i64, disp: i64 },   // [index*scale + disp32], no base
+    RipLabel { label: i64, disp: i64 },   // [rip + label + disp], within the Code
+    RipSym { sym: i64, addend: i64 },   // [rip + sym + addend], an R_X86_64_PC32
+    GotSym { sym: i64 },   // [rip + sym@GOTPCREL]: R_X86_64_REX_GOTPCRELX, or GOTPCRELX without REX
+}
+
+// How a fixup patches the code once its label's offset is final.
+enum FixKind {
+    Field,   // a rel32 field at `at`: label + addend - end
+    Jmp,   // a relaxable jmp at `at` (EB rel8, or E9 rel32 when far)
+    Jcc,   // a relaxable jcc at `at` (7x rel8, or 0F 8x rel32 when far)
+}
+
+// A reference from the code to a label.
+struct Fixup {
+    kind: FixKind,
+    at: i64,   // Field: the field's offset; Jmp, Jcc: the instruction's
+    end: i64,   // Field: the offset after its instruction
+    label: i64,
+    addend: i64,
+    cond: Cond,   // Jcc's condition
+    near: bool,   // Jmp, Jcc: widened to rel32
+}
+
+// Machine code being assembled: its bytes, each label's offset (-1 while
+// unbound), the fixups waiting on labels and the relocations for the object
+// writer, which finish leaves at their final offsets.
+root struct Code {
+    bytes: u8[>..<] = [],
+    labels: i64[>..<] = [],
+    fixups: Fixup[>..<] = [],
+    relocs: be::Reloc[>..<] = [],
+    fixed: i64 = 0,   // fixups[..fixed] were resolved by an earlier finish
+}
+
+// --- what operands may be ----------------------------------------------------
+// Each encoder checks its operands at run time (an assert discharged by
+// runtime_check, failing with Check::contract), so a caller owes no proof:
+// registers by reg_ok, integer encoders' types not float (and I16..I64 where
+// the instruction has no byte form), SSE encoders' types F32 or F64,
+// immediates by imm_ok (shift counts below the type's bits), memory
+// operands by mem_ok, labels by label_ok.
+
+// A register number 0..15.
+fn reg_ok(n: i64) -> bool;
+
+// An immediate operand of type t: any value of t, signed or unsigned, and
+// for I64 a sign-extended 32-bit one (mov_ri alone takes any I64).
+// Instruction selection asks it to choose between the ri and rr forms.
+fn imm_ok(t: be::Ty, v: i64) -> bool;
+
+// Registers in range, an index other than rsp, a scale of 1, 2, 4 or 8, a
+// displacement that fits i32, an existing label, a symbol index >= 0.
+fn mem_ok(c: const Code&, m: Mem) -> bool;
+
+// A label of c.
+fn label_ok(c: const Code&, l: i64) -> bool;
+
+// --- the buffer --------------------------------------------------------------
+
+// A new, unbound label.
+fn new_label(c: Code&) -> i64
+    ensures result == c.labels.len - 1;
+
+// Binds label l, unbound until now, to the current offset.
+fn bind(c: Code&, l: i64);
+
+// Resolves every fixup: widens the relaxable branches whose targets lie
+// beyond rel8 (until none does), moves the labels and relocations behind
+// them, and patches every branch and label field. -1, or a label that a
+// fixup names but no bind bound (the code is then unfinished).
+fn finish(c: Code&) -> i64;
+
+// The current offset: the bytes emitted so far (final after finish).
+fn offset(c: const Code&) -> i64;
+
+// The condition that holds exactly when cond does not.
+fn invert(cond: Cond) -> Cond;
+
+// Raw bytes, little-endian: data in the code (constants, jump tables).
+fn put8(c: Code&, v: i64);
+fn put16(c: Code&, v: i64);
+fn put32(c: Code&, v: i64);
+fn put64(c: Code&, v: i64);
+
+// --- integer instructions ----------------------------------------------------
+
+fn mov_rr(c: Code&, t: be::Ty, dst: Gpr, src: Gpr);
+fn mov_rm(c: Code&, t: be::Ty, dst: Gpr, m: Mem);
+fn mov_mr(c: Code&, t: be::Ty, m: Mem, src: Gpr);
+// The shortest encoding: for I64, mov r32 (zero-extending) when the value
+// fits u32, the sign-extended C7 form when it fits i32, else movabs.
+fn mov_ri(c: Code&, t: be::Ty, dst: Gpr, imm: i64);
+fn mov_mi(c: Code&, t: be::Ty, m: Mem, imm: i64);
+// movabs dst, sym + addend: an R_X86_64_64 on the 8-byte immediate.
+fn mov_sym(c: Code&, dst: Gpr, sym: i64, addend: i64);
+// Zero- and sign-extension from a narrower type. movzx to I64 writes the
+// 32-bit register (which zero-extends); from I32, movzx is mov r32.
+fn movzx_rr(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, src: Gpr);
+fn movzx_rm(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, m: Mem);
+fn movsx_rr(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, src: Gpr);
+fn movsx_rm(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, m: Mem);
+fn lea(c: Code&, t: be::Ty, dst: Gpr, m: Mem);
+
+// dst = dst op src, and the flags (cmp: the flags alone).
+fn alu_rr(c: Code&, op: Alu, t: be::Ty, dst: Gpr, src: Gpr);
+fn alu_rm(c: Code&, op: Alu, t: be::Ty, dst: Gpr, m: Mem);
+fn alu_mr(c: Code&, op: Alu, t: be::Ty, m: Mem, src: Gpr);
+// The imm8 form (83) when the value fits i8, as its sign extension to t.
+fn alu_ri(c: Code&, op: Alu, t: be::Ty, dst: Gpr, imm: i64);
+fn alu_mi(c: Code&, op: Alu, t: be::Ty, m: Mem, imm: i64);
+fn test_rr(c: Code&, t: be::Ty, a: Gpr, b: Gpr);
+fn test_ri(c: Code&, t: be::Ty, r: Gpr, imm: i64);
+
+// dst = dst * src (low half), and dst = src * imm.
+fn imul_rr(c: Code&, t: be::Ty, dst: Gpr, src: Gpr);
+fn imul_rm(c: Code&, t: be::Ty, dst: Gpr, m: Mem);
+fn imul_rri(c: Code&, t: be::Ty, dst: Gpr, src: Gpr, imm: i64);
+// rdx:rax by src: mul and imul to rdx:rax, div and idiv to rax rem rdx
+// (al and ah for I8).
+fn muldiv(c: Code&, op: MulDiv, t: be::Ty, src: Gpr);
+fn muldiv_m(c: Code&, op: MulDiv, t: be::Ty, m: Mem);
+// Sign-extends the accumulator before idiv: cbw (al to ax), cwd, cdq, cqo.
+fn ext_ax(c: Code&, t: be::Ty);
+fn unary(c: Code&, op: Unary, t: be::Ty, r: Gpr);
+fn unary_m(c: Code&, op: Unary, t: be::Ty, m: Mem);
+fn shift_ri(c: Code&, op: Shift, t: be::Ty, r: Gpr, imm: i64);
+// By cl.
+fn shift_rc(c: Code&, op: Shift, t: be::Ty, r: Gpr);
+// The byte register r = 1 if cond holds, else 0.
+fn setcc(c: Code&, cond: Cond, r: Gpr);
+fn cmov_rr(c: Code&, cond: Cond, t: be::Ty, dst: Gpr, src: Gpr);
+fn cmov_rm(c: Code&, cond: Cond, t: be::Ty, dst: Gpr, m: Mem);
+
+// --- control -----------------------------------------------------------------
+
+fn jmp(c: Code&, l: i64);
+fn jcc(c: Code&, cond: Cond, l: i64);
+fn jmp32(c: Code&, l: i64);
+fn jcc32(c: Code&, cond: Cond, l: i64);
+fn jmp_r(c: Code&, r: Gpr);
+fn jmp_m(c: Code&, m: Mem);
+fn call(c: Code&, l: i64);
+// call sym: an R_X86_64_PLT32 with addend -4.
+fn call_sym(c: Code&, sym: i64);
+fn call_r(c: Code&, r: Gpr);
+fn call_m(c: Code&, m: Mem);
+fn ret(c: Code&);
+fn push_r(c: Code&, r: Gpr);
+fn pop_r(c: Code&, r: Gpr);
+// push the sign extension of imm to 64 bits.
+fn push_i(c: Code&, imm: i64);
+fn ud2(c: Code&);
+fn int3(c: Code&);
+// n bytes of the SDM's recommended no-ops (vol. 2B, NOP), longest first.
+fn nop(c: Code&, n: i64);
+
+// --- SSE2 scalar floating point (t is F32 for ss, F64 for sd) ----------------
+
+// movss/movsd between registers (merging the upper lanes) and memory.
+fn movs_rr(c: Code&, t: be::Ty, dst: Xmm, src: Xmm);
+fn movs_rm(c: Code&, t: be::Ty, dst: Xmm, m: Mem);
+fn movs_mr(c: Code&, t: be::Ty, m: Mem, src: Xmm);
+// movaps: a whole-register copy, the move for register allocation.
+fn movaps(c: Code&, dst: Xmm, src: Xmm);
+// Bits between the files: movd (I32) and movq (I64).
+fn mov_xg(c: Code&, t: be::Ty, dst: Xmm, src: Gpr);
+fn mov_gx(c: Code&, t: be::Ty, dst: Gpr, src: Xmm);
+fn sse_rr(c: Code&, op: Sse, t: be::Ty, dst: Xmm, src: Xmm);
+fn sse_rm(c: Code&, op: Sse, t: be::Ty, dst: Xmm, m: Mem);
+// Unordered compare: ZF PF CF as SDM's UCOMISD table (unordered sets all three).
+fn ucomis_rr(c: Code&, t: be::Ty, a: Xmm, b: Xmm);
+fn ucomis_rm(c: Code&, t: be::Ty, a: Xmm, m: Mem);
+// cvtsi2ss/sd from a signed I32 or I64 register.
+fn cvtsi2s(c: Code&, from: be::Ty, to: be::Ty, dst: Xmm, src: Gpr);
+// cvttss2si/cvttsd2si: truncating, to a signed I32 or I64 register.
+fn cvtts2si(c: Code&, from: be::Ty, to: be::Ty, dst: Gpr, src: Xmm);
+// cvtss2sd (F32 to F64) and cvtsd2ss (F64 to F32).
+fn cvts2s(c: Code&, from: be::Ty, to: be::Ty, dst: Xmm, src: Xmm);
+// andps/andnps/orps/xorps (F32) or the pd forms (F64).
+fn logic_rr(c: Code&, op: Logic, t: be::Ty, dst: Xmm, src: Xmm);
+fn logic_rm(c: Code&, op: Logic, t: be::Ty, dst: Xmm, m: Mem);
+
+// --- the System V AMD64 calling convention (psABI 3.2) ------------------------
+
+// Whether a callee must preserve r: rbx, rsp, rbp, r12..r15. No xmm is.
+fn sysv_callee_saved(r: Gpr) -> bool;
