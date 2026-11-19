@@ -479,3 +479,23 @@ impl crate::parser::Parser<'_, '_> {
         }
     }
 }
+
+impl crate::parser::Parser<'_, '_> {
+    /// Undoes the declaration of an imported module's `program main`.
+    pub(super) fn forget_imported_main(&mut self, f: FnId) {
+        let file = self.file_idx;
+        let table = self.ast.ns_mut("");
+        if let Some(fs) = table.function_map.get_mut("main") {
+            fs.retain(|&g| g != f);
+            if fs.is_empty() {
+                table.function_map.remove("main");
+            }
+        }
+        if table.decl_kinds.get("main").is_some_and(|k| k.1 == file) {
+            table.decl_kinds.remove("main");
+        }
+        let sf = &mut self.ast.functions[f];
+        sf.broken = true;
+        sf.broken_sig = true;
+    }
+}

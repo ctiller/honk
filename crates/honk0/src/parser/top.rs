@@ -358,6 +358,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.parsing_program = true;
             let d = self.parse_fn_decl(false, None, is_pub, role, verified);
             if let NodeKind::FnDecl(f) = self.ast.nodes[d].kind {
+                // An imported module's global `program main` is ignored:
+                // neither declared nor checked (language §11.1).
+                if self.file_idx != 0 && self.ast.functions[f].qname == "main" {
+                    self.forget_imported_main(f);
+                    return None;
+                }
                 self.ast.surface.program_at.insert(f, decl_line);
             }
             return Some(d);
