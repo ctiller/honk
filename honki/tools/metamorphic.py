@@ -314,6 +314,120 @@ def t_shadow(src):
     return src + f"\nfn zz_shadow({ps}) -> i64 {{\n{body2}    return 0;\n}}\n"
 
 
+TYPE_DECL = re.compile(r"\b(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)")
+ALIAS_DECL = re.compile(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s*=([^;]*);")
+SIG_WORDS = re.compile(r"\b(requires|ensures|decreases|invariant|where|with)\b")
+_STDLIB = []
+
+
+def code_text(text):
+    """text with comments, strings and chars blanked."""
+    mask = scan(text)
+    return "".join(c if mask[i] else " " for i, c in enumerate(text))
+
+
+def type_names(body):
+    """Names of types whose field names the rewrite cannot see declared: the struct, enum and
+    union names of stdlib/**/*.honk, with the aliases of them, minus those the file declares
+    itself (a struct declared in the file has its declaration, literals and patterns renamed
+    together). Comments and strings are not read."""
+    if not _STDLIB:
+        decls, aliases = set(), []
+        for f in sorted((R / "stdlib").rglob("*.honk")):
+            t = code_text(f.read_text())
+            decls.update(TYPE_DECL.findall(t))
+            aliases.extend(ALIAS_DECL.findall(t))
+        _STDLIB.append((decls, aliases))
+    decls, aliases = _STDLIB[0]
+    t = code_text(body)
+    local = set(TYPE_DECL.findall(t))
+    names = decls - local
+    aliases = aliases + ALIAS_DECL.findall(t)
+    for _ in range(3):      # an alias of an alias, in any order of declaration
+        for n, rhs in aliases:
+            if n not in local and set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", rhs)) & names:
+                names.add(n)
+    return names, local
+
+
+def chain_before(body, o):
+    """The identifiers of the qualified type name (`a::T`, `E.V`, `T<..>.V`) before the `{` at o,
+    and the index where that name starts."""
+    names, k = [], o - 1
+    while True:
+        while k >= 0 and body[k].isspace():
+            k -= 1
+        if k >= 0 and body[k] == ">":
+            d = 0
+            while k >= 0:
+                d += (body[k] == ">") - (body[k] == "<")
+                k -= 1
+                if d == 0:
+                    break
+            while k >= 0 and body[k].isspace():
+                k -= 1
+        e = k + 1
+        while k >= 0 and (body[k].isalnum() or body[k] == "_"):
+            k -= 1
+        if k + 1 == e:
+            return names, e
+        names.append(body[k + 1:e])
+        if k >= 0 and body[k] == ".":
+            k -= 1
+        elif k >= 1 and body[k - 1:k + 1] == "::":
+            k -= 2
+        else:
+            return names, k + 1
+
+
+def field_names(body, code):
+    """Names in a field position in the brace body of a struct declaration, literal or pattern
+    of a stdlib type (`{` after such a type name). In a literal only `name: ..` entries are
+    fields (a bare `name` is a positional expression); in a pattern (after let, var, is or for,
+    before `=>`, `=` or in, or inside a pattern) a bare `name` is a field too. A `{` after
+    anything else is a block and is not looked at."""
+    types, local = type_names(body)
+    pairs, stack = [], []
+    for i, c in enumerate(body):
+        if not code[i]:
+            continue
+        if c in "([{":
+            stack.append((i, c))
+        elif c in ")]}" and stack:
+            o, oc = stack.pop()
+            if oc == "{":
+                pairs.append((o, i, stack[-1][0] if stack else -1))
+    pairs.sort()
+    pattern, names = set(), set()
+    for o, i, parent in pairs:
+        chain, st = chain_before(body, o)
+        if not set(chain) & types or set(chain) & local:
+            continue
+        if parent >= 0 and re.search(r"\benum\s*$", body[:chain_before(body, parent)[1]]):
+            continue    # a variant declared in a local enum
+        if re.search(r"->[\w\s,.:<>&\[\]!]*$", body[:st]) and not SIG_WORDS.search(body[body.rindex("->", 0, st):st]):
+            continue    # a fn signature's result types: this `{` opens the body
+        pat = (parent in pattern
+               or re.search(r"\b(let|var|is|for)\s*$", body[:st])
+               or re.match(r"\s*(=>|\.?=(?!=)|in\b)", body[i + 1:]))
+        if pat:
+            pattern.add(o)
+        d, seg = 0, o + 1
+        for j in range(o + 1, i + 1):
+            if not code[j]:
+                continue
+            if body[j] in "([{":
+                d += 1
+            elif body[j] in ")]}" and j < i:
+                d -= 1
+            if (d == 0 and body[j] == ",") or j == i:
+                fm = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*(:(?!:)|$)", body[seg:j])
+                if fm and (pat or fm.group(2)):
+                    names.add(fm.group(1))
+                seg = j + 1
+    return names
+
+
 def t_rename(src):
     front, body = split_front(src)
     if re.search(r"(?m)^\s*import\s+(\.|\w+\s+from)", body):
@@ -335,7 +449,7 @@ def t_rename(src):
                     params.add(pm.group(1))
                 seg = j + 1
             j += 1
-    bad = set(CONTEXTUAL)
+    bad = set(CONTEXTUAL) | field_names(body, code)
     for m in idents(body, code):
         n, a, z = m.group(0), m.start(), m.end()
         if (a > 0 and body[a - 1] == ".") or body[z:z + 1] == "(" or body[z:z + 2] == "::" or (a > 1 and body[a - 2:a] == "::"):
