@@ -1,0 +1,505 @@
+// The Honk standard library: `persistent_map`.
+// An ordered map whose updates never change it: insert, remove and the set
+// operations return a new version that shares every untouched node with the
+// old one (path copying), and every older version stays valid and unchanged.
+// A store owns the nodes of all its versions in one grow-only array; a
+// version is a small value naming its root there, and the empty map is
+// `persistent_map<K, V> {}`, a version of every store. Keys are ordered by
+// std's `less`, looked up as `a.less(b)` (language §7.1): `<` for numbers,
+// bytewise for byte slices, and a key type's own; two keys are the same key
+// when neither is less. Keys and values are fixed-size; a set is a map to `()`.
+//
+// The tree is weight-balanced (Adams) with delta 3 and ratio 2, the
+// parameters Hirai and Yamamoto (2011) prove keep insert and remove
+// balanced: no subtree weighs more than three times its sibling (a
+// subtree of n keys weighs n + 1). Each node holds its subtree's size, so
+// len is O(1) and nth and rank are O(log n); an update writes O(log n)
+// nodes, union, intersection and difference O(m log(n / m + 1)) (split and
+// join). Depth stays under 160 for any count of nodes that fits in memory.
+//
+// Nothing is ever freed: the store only grows, by the nodes each update
+// writes, whether or not a version still reaches them. compact(dst, src,
+// roots) copies just the nodes the given versions reach into another store,
+// sharing between them kept, and rewrites those versions to name dst; src
+// can then be dropped. A version belongs to the store that made it (or
+// that compact moved it to): every operation aborts on a version whose
+// store id differs from the store's, and the empty version passes with
+// any. A copy of a store keeps its id, so a version taken from one copy and
+// used with another after either grows reads the wrong nodes (type-safe
+// reuse, language §9.4): wrong keys, never memory errors. Treat `nodes` as
+// bookkeeping and change it only through these functions.
+
+import std;
+
+struct persistent_node<K, V> { key: K, val: V, left: i64, right: i64, size: i64 }
+struct persistent_map<K, V> { root: i64 = 0, store: i64 = 0 }
+struct persistent_store<K, V> { id: i64 = 0, nodes: persistent_node<K, V>[>..] = [] }
+type persistent_set<K> = persistent_map<K, ()>;
+type persistent_set_store<K> = persistent_store<K, ()>;
+
+// Store ids, from 1; a store takes one when it first writes a node.
+atomic persistent_ids: i64 = 0;
+
+// Node t is nodes[t - 1]; 0 is the empty tree.
+fn pm_size<K, V>(s: const persistent_store<K, V>&, t: i64) -> i64 {
+    if t == 0 { return 0; }
+    return s.nodes[t - 1].size;
+}
+
+fn pm_new<K, V>(s: persistent_store<K, V>&, k: K, v: V, l: i64, r: i64) -> i64 {
+    let n = pm_size(s, l) + pm_size(s, r) + 1;
+    s.nodes.push(persistent_node<K, V> { k, v, l, r, n });
+    return s.nodes.len;
+}
+
+fn pm_root<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>) -> i64 {
+    if m.root != 0 && m.store != s.id { abort("persistent_map: a version of another store"); }
+    return m.root;
+}
+
+fn pm_claim<K, V>(s: persistent_store<K, V>&) {
+    if s.id == 0 { s.id = persistent_ids.add(1) + 1; }
+}
+
+fn pm_version<K, V>(s: const persistent_store<K, V>&, t: i64) -> persistent_map<K, V> {
+    if t == 0 { return persistent_map<K, V> {}; }
+    return persistent_map<K, V> { t, s.id };
+}
+
+// Subtrees of a and b keys may be siblings: neither weighs over 3 times
+// the other.
+fn pm_fits(a: i64, b: i64) -> bool { 3 * (a + 1) >= b + 1 }
+// A rotation toward the side of a subtree whose inner grandchild has a keys
+// and outer one b is single when the inner weighs under twice the outer.
+fn pm_single(a: i64, b: i64) -> bool { a + 1 < 2 * (b + 1) }
+
+// A node over l and r, which were siblings before one of them gained or
+// lost a key, or (from link and merge) before one side was rebuilt from
+// trees that each fit; one rotation restores the balance.
+fn pm_balance<K, V>(s: persistent_store<K, V>&, k: K, v: V, l: i64, r: i64) -> i64 {
+    let sl = pm_size(s, l);
+    let sr = pm_size(s, r);
+    if pm_fits(sl, sr) && pm_fits(sr, sl) { return pm_new(s, k, v, l, r); }
+    if sl > sr {
+        let n = s.nodes[l - 1];
+        if pm_single(pm_size(s, n.right), pm_size(s, n.left)) {
+            let r2 = pm_new(s, k, v, n.right, r);
+            return pm_new(s, n.key, n.val, n.left, r2);
+        }
+        let c = s.nodes[n.right - 1];
+        let l2 = pm_new(s, n.key, n.val, n.left, c.left);
+        let r2 = pm_new(s, k, v, c.right, r);
+        return pm_new(s, c.key, c.val, l2, r2);
+    }
+    let n = s.nodes[r - 1];
+    if pm_single(pm_size(s, n.left), pm_size(s, n.right)) {
+        let l2 = pm_new(s, k, v, l, n.left);
+        return pm_new(s, n.key, n.val, l2, n.right);
+    }
+    let c = s.nodes[n.left - 1];
+    let l2 = pm_new(s, k, v, l, c.left);
+    let r2 = pm_new(s, n.key, n.val, c.right, n.right);
+    return pm_new(s, c.key, c.val, l2, r2);
+}
+
+fn pm_insert<K, V>(s: persistent_store<K, V>&, t: i64, k: K, v: V) -> i64 {
+    if t == 0 { return pm_new(s, k, v, 0, 0); }
+    let n = s.nodes[t - 1];
+    if k.less(n.key) {
+        let l = pm_insert(s, n.left, k, v);
+        return pm_balance(s, n.key, n.val, l, n.right);
+    }
+    if n.key.less(k) {
+        let r = pm_insert(s, n.right, k, v);
+        return pm_balance(s, n.key, n.val, n.left, r);
+    }
+    return pm_new(s, k, v, n.left, n.right);
+}
+
+// t with its least (or greatest) key removed; t is not empty.
+fn pm_remove_min<K, V>(s: persistent_store<K, V>&, t: i64) -> i64 {
+    let n = s.nodes[t - 1];
+    if n.left == 0 { return n.right; }
+    let l = pm_remove_min(s, n.left);
+    return pm_balance(s, n.key, n.val, l, n.right);
+}
+
+fn pm_remove_max<K, V>(s: persistent_store<K, V>&, t: i64) -> i64 {
+    let n = s.nodes[t - 1];
+    if n.right == 0 { return n.left; }
+    let r = pm_remove_max(s, n.right);
+    return pm_balance(s, n.key, n.val, n.left, r);
+}
+
+fn pm_min<K, V>(s: const persistent_store<K, V>&, t: i64) -> i64 {
+    var i = t;
+    while s.nodes[i - 1].left != 0 { i = s.nodes[i - 1].left; }
+    return i;
+}
+
+fn pm_max<K, V>(s: const persistent_store<K, V>&, t: i64) -> i64 {
+    var i = t;
+    while s.nodes[i - 1].right != 0 { i = s.nodes[i - 1].right; }
+    return i;
+}
+
+// The keys of l then r, siblings that fit, under the root taken from the
+// larger side.
+fn pm_glue<K, V>(s: persistent_store<K, V>&, l: i64, r: i64) -> i64 {
+    if l == 0 { return r; }
+    if r == 0 { return l; }
+    if pm_size(s, l) > pm_size(s, r) {
+        let m = s.nodes[pm_max(s, l) - 1];
+        let l2 = pm_remove_max(s, l);
+        return pm_balance(s, m.key, m.val, l2, r);
+    }
+    let m = s.nodes[pm_min(s, r) - 1];
+    let r2 = pm_remove_min(s, r);
+    return pm_balance(s, m.key, m.val, l, r2);
+}
+
+fn pm_remove<K, V>(s: persistent_store<K, V>&, t: i64, k: K) -> i64 {
+    if t == 0 { return 0; }
+    let n = s.nodes[t - 1];
+    if k.less(n.key) {
+        let l = pm_remove(s, n.left, k);
+        if l == n.left { return t; }
+        return pm_balance(s, n.key, n.val, l, n.right);
+    }
+    if n.key.less(k) {
+        let r = pm_remove(s, n.right, k);
+        if r == n.right { return t; }
+        return pm_balance(s, n.key, n.val, n.left, r);
+    }
+    return pm_glue(s, n.left, n.right);
+}
+
+fn pm_insert_min<K, V>(s: persistent_store<K, V>&, k: K, v: V, t: i64) -> i64 {
+    if t == 0 { return pm_new(s, k, v, 0, 0); }
+    let n = s.nodes[t - 1];
+    let l = pm_insert_min(s, k, v, n.left);
+    return pm_balance(s, n.key, n.val, l, n.right);
+}
+
+fn pm_insert_max<K, V>(s: persistent_store<K, V>&, k: K, v: V, t: i64) -> i64 {
+    if t == 0 { return pm_new(s, k, v, 0, 0); }
+    let n = s.nodes[t - 1];
+    let r = pm_insert_max(s, k, v, n.right);
+    return pm_balance(s, n.key, n.val, n.left, r);
+}
+
+// The keys of l, then k, then those of r, whatever their sizes: k goes
+// down the heavier side to where it fits.
+fn pm_link<K, V>(s: persistent_store<K, V>&, k: K, v: V, l: i64, r: i64) -> i64 {
+    if l == 0 { return pm_insert_min(s, k, v, r); }
+    if r == 0 { return pm_insert_max(s, k, v, l); }
+    let sl = pm_size(s, l);
+    let sr = pm_size(s, r);
+    if !pm_fits(sl, sr) {
+        let n = s.nodes[r - 1];
+        let a = pm_link(s, k, v, l, n.left);
+        return pm_balance(s, n.key, n.val, a, n.right);
+    }
+    if !pm_fits(sr, sl) {
+        let n = s.nodes[l - 1];
+        let a = pm_link(s, k, v, n.right, r);
+        return pm_balance(s, n.key, n.val, n.left, a);
+    }
+    return pm_new(s, k, v, l, r);
+}
+
+// The keys of l then r, whatever their sizes.
+fn pm_merge<K, V>(s: persistent_store<K, V>&, l: i64, r: i64) -> i64 {
+    if l == 0 { return r; }
+    if r == 0 { return l; }
+    let sl = pm_size(s, l);
+    let sr = pm_size(s, r);
+    if !pm_fits(sl, sr) {
+        let n = s.nodes[r - 1];
+        let a = pm_merge(s, l, n.left);
+        return pm_balance(s, n.key, n.val, a, n.right);
+    }
+    if !pm_fits(sr, sl) {
+        let n = s.nodes[l - 1];
+        let a = pm_merge(s, n.right, r);
+        return pm_balance(s, n.key, n.val, n.left, a);
+    }
+    return pm_glue(s, l, r);
+}
+
+// The keys of t below k, the node holding k (or 0), and the keys above k.
+fn pm_split<K, V>(s: persistent_store<K, V>&, t: i64, k: K) -> i64, i64, i64 {
+    if t == 0 { return 0, 0, 0; }
+    let n = s.nodes[t - 1];
+    if k.less(n.key) {
+        let l, f, r = pm_split(s, n.left, k);
+        let r2 = pm_link(s, n.key, n.val, r, n.right);
+        return l, f, r2;
+    }
+    if n.key.less(k) {
+        let l, f, r = pm_split(s, n.right, k);
+        let l2 = pm_link(s, n.key, n.val, n.left, l);
+        return l2, f, r;
+    }
+    return n.left, t, n.right;
+}
+
+// Every key of a or b, with b's value for a key in both.
+fn pm_union<K, V>(s: persistent_store<K, V>&, a: i64, b: i64) -> i64 {
+    if a == 0 { return b; }
+    if b == 0 { return a; }
+    let n = s.nodes[a - 1];
+    let bl, f, br = pm_split(s, b, n.key);
+    let l = pm_union(s, n.left, bl);
+    let r = pm_union(s, n.right, br);
+    if f == 0 { return pm_link(s, n.key, n.val, l, r); }
+    let w = s.nodes[f - 1];
+    return pm_link(s, w.key, w.val, l, r);
+}
+
+fn pm_intersection<K, V>(s: persistent_store<K, V>&, a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0; }
+    let n = s.nodes[a - 1];
+    let bl, f, br = pm_split(s, b, n.key);
+    let l = pm_intersection(s, n.left, bl);
+    let r = pm_intersection(s, n.right, br);
+    if f == 0 { return pm_merge(s, l, r); }
+    return pm_link(s, n.key, n.val, l, r);
+}
+
+fn pm_difference<K, V>(s: persistent_store<K, V>&, a: i64, b: i64) -> i64 {
+    if a == 0 { return 0; }
+    if b == 0 { return a; }
+    let n = s.nodes[b - 1];
+    let al, f, ar = pm_split(s, a, n.key);
+    let l = pm_difference(s, al, n.left);
+    let r = pm_difference(s, ar, n.right);
+    return pm_merge(s, l, r);
+}
+
+fn pm_copy<K, V>(dst: persistent_store<K, V>&, src: const persistent_store<K, V>&, memo: i64[>..]&,
+                 t: i64) -> i64 {
+    if t == 0 { return 0; }
+    if memo[t] != 0 { return memo[t]; }
+    let n = src.nodes[t - 1];
+    let l = pm_copy(dst, src, memo, n.left);
+    let r = pm_copy(dst, src, memo, n.right);
+    dst.nodes.push(persistent_node<K, V> { n.key, n.val, l, r, n.size });
+    memo[t] = dst.nodes.len;
+    return memo[t];
+}
+
+// m with key set to val.
+fn insert<K, V>(s: persistent_store<K, V>&, m: persistent_map<K, V>, key: K, val: V) -> persistent_map<K, V> {
+    let t = pm_root(s, m);
+    pm_claim(s);
+    return pm_version(s, pm_insert(s, t, key, val));
+}
+
+// m without key; m itself, writing nothing, if key is not there.
+fn remove<K, V>(s: persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> persistent_map<K, V> {
+    let t = pm_root(s, m);
+    return pm_version(s, pm_remove(s, t, key));
+}
+
+// The value for key, or null.
+fn get<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> const V? {
+    var t = pm_root(s, m);
+    while t != 0 {
+        if key.less(s.nodes[t - 1].key) {
+            t = s.nodes[t - 1].left;
+        } else if s.nodes[t - 1].key.less(key) {
+            t = s.nodes[t - 1].right;
+        } else {
+            return s.nodes[t - 1].val;
+        }
+    }
+    return null;
+}
+
+fn contains<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> bool {
+    if get(s, m, key) { return true; }
+    return false;
+}
+
+fn len<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>) -> i64 { pm_size(s, pm_root(s, m)) }
+
+// Nodes the store holds, reached or not: what compact can reclaim.
+fn node_count<K, V>(s: const persistent_store<K, V>&) -> i64 { s.nodes.len }
+
+// The least and greatest keys; false for the empty map.
+fn first<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>) -> K, bool {
+    let t = pm_root(s, m);
+    if t == 0 { return default<K>(), false; }
+    return s.nodes[pm_min(s, t) - 1].key, true;
+}
+
+fn last<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>) -> K, bool {
+    let t = pm_root(s, m);
+    if t == 0 { return default<K>(), false; }
+    return s.nodes[pm_max(s, t) - 1].key, true;
+}
+
+// The least key not below key (lower_bound), the least key above it
+// (upper_bound), and the greatest key not above it (floor); false if none.
+fn lower_bound<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> K, bool {
+    var t = pm_root(s, m);
+    var best = 0;
+    while t != 0 {
+        if s.nodes[t - 1].key.less(key) { t = s.nodes[t - 1].right; } else { best = t; t = s.nodes[t - 1].left; }
+    }
+    if best == 0 { return default<K>(), false; }
+    return s.nodes[best - 1].key, true;
+}
+
+fn upper_bound<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> K, bool {
+    var t = pm_root(s, m);
+    var best = 0;
+    while t != 0 {
+        if key.less(s.nodes[t - 1].key) { best = t; t = s.nodes[t - 1].left; } else { t = s.nodes[t - 1].right; }
+    }
+    if best == 0 { return default<K>(), false; }
+    return s.nodes[best - 1].key, true;
+}
+
+fn floor<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> K, bool {
+    var t = pm_root(s, m);
+    var best = 0;
+    while t != 0 {
+        if key.less(s.nodes[t - 1].key) { t = s.nodes[t - 1].left; } else { best = t; t = s.nodes[t - 1].right; }
+    }
+    if best == 0 { return default<K>(), false; }
+    return s.nodes[best - 1].key, true;
+}
+
+// The number of keys below key.
+fn rank<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, key: K) -> i64 {
+    var t = pm_root(s, m);
+    var below = 0;
+    while t != 0 {
+        if s.nodes[t - 1].key.less(key) {
+            below += pm_size(s, s.nodes[t - 1].left) + 1;
+            t = s.nodes[t - 1].right;
+        } else {
+            t = s.nodes[t - 1].left;
+        }
+    }
+    return below;
+}
+
+// The key and value at index i in key order, 0 <= i < len.
+fn nth<K, V>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, i: i64) -> K, V {
+    var t = pm_root(s, m);
+    if i < 0 || i >= pm_size(s, t) { abort("persistent_map.nth: index out of range"); }
+    var j = i;
+    loop {
+        let ls = pm_size(s, s.nodes[t - 1].left);
+        if j < ls {
+            t = s.nodes[t - 1].left;
+        } else if j == ls {
+            return s.nodes[t - 1].key, s.nodes[t - 1].val;
+        } else {
+            j -= ls + 1;
+            t = s.nodes[t - 1].right;
+        }
+    }
+}
+
+// F(key, val) for every entry in key order; each_range for those with
+// lo <= key < hi.
+fn each<K, V, {F}>(s: const persistent_store<K, V>&, m: persistent_map<K, V>) {
+    var path: i64[160] = [0; 160];
+    var depth = 0;
+    var t = pm_root(s, m);
+    while t != 0 || depth > 0 {
+        while t != 0 {
+            path[depth] = t;
+            depth += 1;
+            t = s.nodes[t - 1].left;
+        }
+        depth -= 1;
+        let i = path[depth];
+        F(s.nodes[i - 1].key, s.nodes[i - 1].val);
+        t = s.nodes[i - 1].right;
+    }
+}
+
+fn each_range<K, V, {F}>(s: const persistent_store<K, V>&, m: persistent_map<K, V>, lo: K, hi: K) {
+    var path: i64[160] = [0; 160];
+    var depth = 0;
+    var t = pm_root(s, m);
+    while t != 0 {
+        if s.nodes[t - 1].key.less(lo) {
+            t = s.nodes[t - 1].right;
+        } else {
+            path[depth] = t;
+            depth += 1;
+            t = s.nodes[t - 1].left;
+        }
+    }
+    while depth > 0 {
+        depth -= 1;
+        let i = path[depth];
+        if !(s.nodes[i - 1].key.less(hi)) { return; }
+        F(s.nodes[i - 1].key, s.nodes[i - 1].val);
+        t = s.nodes[i - 1].right;
+        while t != 0 {
+            path[depth] = t;
+            depth += 1;
+            t = s.nodes[t - 1].left;
+        }
+    }
+}
+
+// Every key of a or b, with b's value for a key in both (union), or the
+// value F(key, a's value, b's value) gives (union_with, which unites with
+// b's values and then writes F's over the keys the two share).
+fn union<K, V>(s: persistent_store<K, V>&, a: persistent_map<K, V>, b: persistent_map<K, V>) -> persistent_map<K, V> {
+    let ta = pm_root(s, a);
+    let tb = pm_root(s, b);
+    return pm_version(s, pm_union(s, ta, tb));
+}
+
+fn union_with<K, V, {F}>(s: persistent_store<K, V>&, a: persistent_map<K, V>,
+                         b: persistent_map<K, V>) -> persistent_map<K, V> {
+    let ta = pm_root(s, a);
+    let tb = pm_root(s, b);
+    var u = pm_union(s, ta, tb);
+    let both = pm_version(s, pm_intersection(s, ta, tb));
+    each(s, both) { k, x =>
+        let y = get(s, b, k);
+        if y { u = pm_insert(s, u, k, F(k, x, y)); }
+    };
+    return pm_version(s, u);
+}
+
+// The keys of a that are in b, with a's values.
+fn intersection<K, V>(s: persistent_store<K, V>&, a: persistent_map<K, V>,
+                      b: persistent_map<K, V>) -> persistent_map<K, V> {
+    let ta = pm_root(s, a);
+    let tb = pm_root(s, b);
+    return pm_version(s, pm_intersection(s, ta, tb));
+}
+
+// The keys of a that are not in b.
+fn difference<K, V>(s: persistent_store<K, V>&, a: persistent_map<K, V>,
+                    b: persistent_map<K, V>) -> persistent_map<K, V> {
+    let ta = pm_root(s, a);
+    let tb = pm_root(s, b);
+    return pm_version(s, pm_difference(s, ta, tb));
+}
+
+// Copies the nodes the versions in roots reach from src into dst, each
+// once however many versions share it, and rewrites roots to name them in
+// dst. dst must be another store than src.
+fn compact<K, V>(dst: persistent_store<K, V>&, src: const persistent_store<K, V>&, roots: persistent_map<K, V>[:]) {
+    if src.id != 0 && dst.id == src.id { abort("persistent_map.compact: dst is src or a copy of it"); }
+    for m in roots { pm_root(src, m); }
+    pm_claim(dst);
+    var memo: i64[>..] = [];
+    for i in src.nodes.len + 1 { memo.push(0); }
+    for &m in roots {
+        let t = pm_copy(dst, src, memo, m.root);
+        m = pm_version(dst, t);
+    }
+}
