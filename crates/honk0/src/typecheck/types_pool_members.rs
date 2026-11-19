@@ -48,4 +48,40 @@ impl TypeCheck<'_> {
         };
         self.error_line(at, format!("{requirement}, and {name} returns {shown}"));
     }
+
+    /// `__iK_m` names instance K's member `m`; one returning a resizable
+    /// array that is not grow-only is no pool (§3.9, §5.2).
+    pub fn instance_member_not_pool(&mut self, pool_name: &str, line: crate::diag::Line) {
+        let Some((k, m)) = pool_name
+            .strip_prefix("__i")
+            .and_then(|r| r.split_once('_'))
+            .filter(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return;
+        };
+        let suffix = format!("__i{k}");
+        let sub = self.ast.effects.iter().find_map(|e| {
+            if !e.name.ends_with(&suffix) {
+                return None;
+            }
+            let d = e.members.iter().find(|d| d.name == m && !d.is_effect)?;
+            let &rt = d.rets.first()?;
+            match self.ast.types[rt].kind {
+                TypeKind::Ref { sub, .. } => Some(sub),
+                _ => None,
+            }
+        });
+        let Some(sub) = sub else {
+            return;
+        };
+        if !matches!(self.ast.types[sub].kind, TypeKind::Array { akind, .. } if akind != ArrayKind::Grow)
+        {
+            return;
+        }
+        let ts = self.type_str(sub);
+        let msg = self.declared_generically(format!(
+            "in {pool_name}: a relative reference's pool must be a grow-only resizable pool member ({pool_name}: T[>..]), not {ts} (§3.9)"
+        ));
+        self.error_line(line, msg);
+    }
 }
