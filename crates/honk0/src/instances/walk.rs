@@ -109,6 +109,7 @@ impl Ctx<'_> {
         let NodeKind::WithExpr {
             handler_name,
             is_inline,
+            body,
             ..
         } = &self.ast.nodes[n].kind
         else {
@@ -123,18 +124,15 @@ impl Ctx<'_> {
         };
         let (leaf, ns, _) = split_name(&cap, "");
         let c = *self.ast.find_ns(ns)?.effect_map.get(leaf)?;
-        if *is_inline && !super::ambient::pool_identity_needed(self.ast, c) {
+        let has_pool = self.ast.effects[c].members.iter().any(|m| {
+            m.rets
+                .iter()
+                .any(|&t| super::util::grow_ref(self.ast, Some(t)).is_some())
+        });
+        if !has_pool || (*is_inline && !super::pool_dependencies::needed(self.ast, *body, c)) {
             return None;
         }
-        self.ast.effects[c]
-            .members
-            .iter()
-            .any(|m| {
-                m.rets
-                    .iter()
-                    .any(|&t| super::util::grow_ref(self.ast, Some(t)).is_some())
-            })
-            .then_some(cap)
+        Some(cap)
     }
 
     pub fn params(&mut self, mut ps: Vec<Param>, env: &Env) -> Vec<Param> {

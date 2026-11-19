@@ -8,6 +8,7 @@
 
 mod ambient;
 mod pool_bindings;
+mod pool_dependencies;
 mod rename;
 mod spec;
 mod util;
