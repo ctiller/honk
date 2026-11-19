@@ -628,8 +628,79 @@ impl<'a> Bce<'a> {
         self.tmp_len.clear();
         let arrays: Vec<VarDefId> = self.index_arrays.iter().copied().collect();
         for a in arrays {
-            let pid = self.place_of_var(Some(a));
+            // A borrowed pool's identity is the array its region lends.
+            let pid = match self.pool_storage.get(&a).copied() {
+                Some(storage) => self.place_of(storage, None, None, None),
+                None => self.place_of_var(Some(a)),
+            };
             self.ix_pid.insert(a, pid);
+        }
+    }
+
+    /// The storage each borrowed pool's global identity is bound to: the
+    /// local `with` region entry binds (`let __iK_p__b = storage;`, effects
+    /// §3.7). A pool bound to more than one storage maps to none.
+    pub fn find_pool_storage(&mut self) {
+        if self.ast.surface.borrowed_pools.is_empty() {
+            return;
+        }
+        type Key = (VarDefId, Vec<i32>);
+        let mut found: std::collections::BTreeMap<VarDefId, Option<(NodeId, Key)>> =
+            std::collections::BTreeMap::new();
+        for n in 0..self.ast.nodes.len() {
+            let NodeKind::VarDecl { names, inits, .. } = &self.ast.nodes[n].kind else {
+                continue;
+            };
+            let (Some(local), Some(&init)) = (names.first(), inits.first()) else {
+                continue;
+            };
+            let Some(global) = self.ast.surface.borrowed_pools.get(local) else {
+                continue;
+            };
+            let Some(gd) = self
+                .ast
+                .lookup_global(global, "")
+                .and_then(|g| self.ast.nodes[g].defs.first().copied())
+            else {
+                continue;
+            };
+            // The region binds a reference to the storage (`&storage`).
+            let init = match self.ast.nodes[init].kind {
+                NodeKind::Unary {
+                    op: crate::token::TType::BitAnd,
+                    expr,
+                } => expr,
+                _ => init,
+            };
+            let Some(key) = self.storage_key(init) else {
+                continue;
+            };
+            let e = found.entry(gd).or_insert(Some((init, key.clone())));
+            if e.as_ref().is_some_and(|(_, k)| *k != key) {
+                *e = None;
+            }
+        }
+        self.pool_storage = found
+            .into_iter()
+            .filter_map(|(g, s)| s.map(|(n, _)| (g, n)))
+            .collect();
+    }
+
+    /// A storage expression `v.f.g` as its variable and field path.
+    fn storage_key(&self, mut n: NodeId) -> Option<(VarDefId, Vec<i32>)> {
+        let mut path = Vec::new();
+        loop {
+            match self.ast.nodes[n].kind {
+                NodeKind::Ident { .. } => {
+                    path.reverse();
+                    return self.ast.nodes[n].vdef.map(|v| (v, path));
+                }
+                NodeKind::Dot { obj, .. } if self.ast.nodes[n].field_idx >= 0 => {
+                    path.push(self.ast.nodes[n].field_idx);
+                    n = obj;
+                }
+                _ => return None,
+            }
         }
     }
 

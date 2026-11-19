@@ -354,6 +354,9 @@ pub struct Bce<'a> {
     pub ifaces: BTreeMap<FnSpecId, Iface>,
     pub sites: BTreeMap<FnSpecId, Sites>,
     pub index_arrays: BTreeSet<VarDefId>,
+    /// A borrowed pool's global identity, which index types name, and the
+    /// storage its `with` region binds it to (effects §3.7).
+    pub pool_storage: BTreeMap<VarDefId, NodeId>,
     pub ix_pid: BTreeMap<VarDefId, i32>,
     pub tmp_len: BTreeMap<i32, (i32, i32)>,
     pub effectful_terms: HashSet<NodeId>,
@@ -424,6 +427,7 @@ impl<'a> Bce<'a> {
             ifaces: BTreeMap::new(),
             sites: BTreeMap::new(),
             index_arrays: BTreeSet::new(),
+            pool_storage: BTreeMap::new(),
             ix_pid: BTreeMap::new(),
             tmp_len: BTreeMap::new(),
             effectful_terms: HashSet::new(),
