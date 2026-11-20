@@ -16,14 +16,16 @@ judges the body once and says "into t" at the right position for
 The wording needs every call's arguments, which honki learns only by
 checking later bodies, after the store's error. Two designs were
 declined: holding the error and dropping later diagnostics (checking
-went on past them and crashed); re-checking later bodies in rounds that
-leave the store's error out (they reached honki crashes main never
-reaches, and a 24-deep call chain took ~400x longer).
+went on past them and crashed); re-checking later bodies in rounds
+without the store's error (they reached crashes main never reaches, and
+a 24-deep call chain took ~400x longer).
 
 Open, not picked:
 * how honki may learn the calls without checking past an error: a
-  pre-pass over call sites, a summary per call recorded before the store,
-  or wording that does not depend on later calls (a spec change);
+  summary per call recorded before the store, or wording that does not
+  depend on later calls (a spec change). A pass over call sites before
+  the bodies sees `excl tops[0]` but not what `tops` holds, a flow fact
+  honki learns only by checking `main`;
 * whether precision survives a recursive caller that forwards the
   parameter (rule 3 names only the function itself);
 * `growshrink_reach_holder_param.honk`'s comment says that "called from
