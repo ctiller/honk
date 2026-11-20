@@ -1,0 +1,255 @@
+// Relative references (language §3.9; cg's rel_parts, rel_origin,
+// rel_offset and emit_rel_store_at): a reference held as an offset of its
+// declared width from where it is stored (self-relative, signed), or from
+// its pool's base less one (pool-relative, unsigned); 0 is null. As a
+// value it is the address it names (0 for null), like a plain reference;
+// a store makes the offset again from the place it is stored at.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .call;
+import .rz;
+import .img;
+
+fn is_rel_ref(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return r.has_len && r.len_storage != core::IntStorage.Varint;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Relative reference type t's width in bytes, pool (-1 for none) and
+// whether it is optional.
+fn rel_info(t: i64) -> i64, i64, bool {
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return int_size(r.len_storage), r.pool, r.optional;
+        },
+        _ => {
+            return 8, -1, false;
+        },
+    }
+}
+
+// The address of the elements of pool variable vd.
+fn pool_base(vd: i64) -> i64 {
+    if vd < 0 {
+        return unsupported("a pool-relative reference without its pool");
+    }
+    if core::Core::vardefs()[vd].is_global && is_borrowed_pool(vd) {
+        return load64(var_addr(vd), 0);
+    }
+    var a = var_addr(vd);
+    var t = core::Core::vardefs()[vd].ty;
+    while is_plain_ref(t) || is_fat_ref(t) {
+        a = load64(a, 0);
+        t = ref_sub(t);
+    }
+    if is_resz(t) {
+        return load64(a, 0);
+    }
+    let e, l = elems_len(a, t);
+    return e;
+}
+
+// Where offsets of t stored at fa count from.
+fn rel_origin(fa: i64, t: i64) -> i64 {
+    let w, pool, opt = rel_info(t);
+    if pool < 0 {
+        return fa;
+    }
+    let fs = slot(8);
+    store_slot(fs, fa);
+    return bin(ir::Op.Isub, pool_base(pool), k64(1));
+}
+
+// The address the relative reference of type t at fa names (0: null).
+fn rel_load(fa: i64, t: i64) -> i64 {
+    let w, pool, opt = rel_info(t);
+    let fs = slot(8);
+    store_slot(fs, fa);
+    let raw = load_ty(ty_of_size(w), fa, 0);
+    let off = resize_int(raw, be::Ty.I64, pool < 0);
+    let os = slot(8);
+    store_slot(os, off);
+    let org = rel_origin(load_slot(fs, be::Ty.I64), t);
+    let o = load_slot(os, be::Ty.I64);
+    let p = bin(ir::Op.Iadd, org, o);
+    if !opt {
+        return p;
+    }
+    here();
+    return ir::select(icmp(ir::Cond.Eq, o, k64(0)), k64(0), p);
+}
+
+// Stores at fa the relative reference of type t naming address p (an I64;
+// 0 for null), its offset checked to fit (gs_abort GS_E_RELOFF, and
+// GS_E_RELNULL for a non-null self-relative one that would read as null).
+fn rel_store(fa: i64, t: i64, p: i64) {
+    let w, pool, opt = rel_info(t);
+    let ln = cur_line();
+    let fs = slot(8);
+    store_slot(fs, fa);
+    let ps = slot(8);
+    store_slot(ps, p);
+    let org = rel_origin(load_slot(fs, be::Ty.I64), t);
+    let pv = load_slot(ps, be::Ty.I64);
+    var off = bin(ir::Op.Isub, pv, org);
+    if opt {
+        here();
+        off = ir::select(icmp(ir::Cond.Eq, pv, k64(0)), k64(0), off);
+    }
+    let os = slot(8);
+    store_slot(os, off);
+    if opt && pool < 0 {
+        let o = load_slot(os, be::Ty.I64);
+        let bad = bin(ir::Op.Band, icmp(ir::Cond.Ne, load_slot(ps, be::Ty.I64), k64(0)), icmp(ir::Cond.Eq, o, k64(0)));
+        fail_if(bad, "gs_abort", [kc(be::Ty.I32, GS_E_RELNULL)], ln);
+    }
+    let bits = w * 8;
+    if bits < 64 {
+        let o = load_slot(os, be::Ty.I64);
+        var bad = -1;
+        if pool >= 0 {
+            bad = icmp(ir::Cond.Ugt, o, k64((1 << bits) - 1));
+        } else {
+            let lo = 0 - (1 << (bits - 1));
+            let hi = 1 << (bits - 1);
+            bad = bin(ir::Op.Bor, icmp(ir::Cond.Slt, o, k64(lo)), icmp(ir::Cond.Sge, o, k64(hi)));
+        }
+        fail_if(bad, "gs_abort", [kc(be::Ty.I32, GS_E_RELOFF)], ln);
+    }
+    store_v(resize_int(load_slot(os, be::Ty.I64), ty_of_size(w), false), load_slot(fs, be::Ty.I64), 0);
+}
+
+// The address node n (of a reference type) names: a relative or plain
+// reference's target, 0 for null, `self` the literal being built.
+fn rel_ptr(n: i64) -> i64 {
+    let node = core::Core::nodes()[n];
+    let et = node.expr_type;
+    match node.kind {
+        NullLit => {
+            return k64(0);
+        },
+        SelfRef => {
+            let sb = lower::Lw::sc().selfbase;
+            if sb < 0 {
+                return unsupported("`self` outside a literal");
+            }
+            return load_slot(sb, be::Ty.I64);
+        },
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                let a, t = place_deref(u.expr);
+                return a;
+            }
+        },
+        _ => {},
+    }
+    if et >= 0 && is_plain_ref(et) {
+        return val(n);
+    }
+    if et >= 0 && is_rel_ref(et) {
+        match node.kind {
+            Call c => {
+                let tmp = slot(size_of(et));
+                call_into(n, slot_addr(tmp));
+                return rel_load(slot_addr(tmp), et);
+            },
+            Ident x => {},
+            Dot x => {},
+            Index x => {},
+            _ => {
+                let tmp = slot(size_of(et));
+                expr_to(n, mem_dst(slot_addr(tmp), et));
+                return rel_load(slot_addr(tmp), et);
+            },
+        }
+        let a, t = place_of(n);
+        if is_rel_ref(t) {
+            return rel_load(a, t);
+        }
+        return a;
+    }
+    // A value a reference is made to.
+    let a, t = place_deref(n);
+    return a;
+}
+
+// Node n's value stored at addr as relative reference type t.
+fn rel_store_node(n: i64, t: i64, addr: i64) {
+    let as_ = slot(8);
+    store_slot(as_, addr);
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            let nt = core::Core::nodes()[n].expr_type;
+            if nt >= 0 && strip(nt) == strip(t) {
+                // The callee stores it where it goes.
+                call_into(n, addr);
+                return;
+            }
+        },
+        SelfRef => {
+            // The literal being built; a variant's payload past its tag.
+            let p = rel_ptr(n);
+            rel_store(load_slot(as_, be::Ty.I64), t, addr_off(p, self_tag(t)));
+            return;
+        },
+        _ => {},
+    }
+    let p = rel_ptr(n);
+    rel_store(load_slot(as_, be::Ty.I64), t, p);
+}
+
+// For a reference to a variant `E.V`: the size of E's tag (cg's
+// self_variant_tag); 0 otherwise.
+fn self_tag(t: i64) -> i64 {
+    let sub = ref_sub(t);
+    if sub < 0 {
+        return 0;
+    }
+    match core::Core::types()[strip(sub)].kind {
+        Variant v => {
+            match core::Core::types()[strip(v.adt)].kind {
+                Enum e => {
+                    return tag_size(e.en);
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// Opens a literal built at addr for `self`: what to give close_self.
+fn open_self(addr: i64) -> i64 {
+    let old = lower::Lw::sc().selfbase;
+    let s = slot(8);
+    store_slot(s, addr);
+    lower::Lw::sc().selfbase = s;
+    return old;
+}
+
+fn close_self(old: i64) {
+    lower::Lw::sc().selfbase = old;
+}
