@@ -9,26 +9,24 @@ accepts these reject cases:
 
 * `tests/errors_tc/class_field_whole_assign_view.honk`: `fill(excl s)`
   assigns `s.text` whole while `s.refs`, read after, holds `s.text[0]`.
-* `cycle_binding_shrink_aliased.honk`: `run(ops, excl tape)`, `ops` a
-  slice of a pool holding `Op.Loop { body: tape.ops[0..1] }`. honki
-  accepts it without recursion in `run`, and with a plain array lent
-  (`run(ops, excl text)`, `text: Op[>..]`, the pool holding `Op.Loop {
-  body: text[0..1] }`) too; with `pool: Op[:][>..]` holding
-  `tape.ops[0..1]` itself, `ops = pool[0]`, it rejects the call ("cannot
-  lend tape exclusively: it is also lent to another argument"): the
-  miss comes with the view held in a variant literal's payload.
-* `held_ref_tail_path_view.honk`: `go(excl b)` stores `b.keys[0..1]`
-  (`b.keys .= b.r`) into `b.vars.s`, then `run(excl b)` clears `b.r`.
+  `honki/check/lend.honk` (`shrink_call_at`) drops the holder lent from
+  the shrink's holders, and `s`'s records do not tell its `excl` field's
+  borrow of `text` from the view stored into `s.refs`: the literal roots
+  `s` at `text`, so `add_root` (`honki/check/roots.honk`) adds nothing
+  for the push. Keeping `s` by type alone would reject a valid program honki
+  accepts, `s.refs.push(other[0])` of another `u8[>..]&` parameter in
+  place of `s.text[0]`; the records would have to keep a stored view
+  apart from a field's borrow.
+* `tests/errors_tc/held_ref_tail_path_view.honk`: `go(excl b)` stores
+  `b.keys[0..1]` (`b.keys .= b.r`) into `b.vars.s`, then `run(excl b)`
+  clears `b.r` on the next iteration. `param_holder`
+  (`honki/check/roots.honk`) records no store through a reference field
+  (`b.vars`), and `find_holders` (`honki/check/shrinks.honk`) never
+  counts a reference parameter as a holder of its own storage.
 
 No call into `s` is needed: with `fill(excl s)` replaced by `s.text =
-['a', 'b'];`, or by `fill(excl s.text)` of a `fill(t: excl u8[>..]&)`
-clearing `t`, honki still accepts; each form needs a reject case.
-`honki/check/shrinks.honk` (`note_shrink`) removes from a shrink's
-candidates any holder whose reference field it is made through, whatever
-its other fields hold.
-
-The calls' shrinks are made in `honki/check/lend.honk`
-(`note_call_shrinks`); what each holder's own fields or a view of a
-pool reach is not among the holders judged there. Fix: count, at such a
-call, every value that may view what the holder owns or reaches,
-including the holder's own fields and the pools holding its views.
+['a', 'b'];`, or by `fill2(excl s.text)` of a `fill2(t: excl u8[>..]&)`
+clearing `t`, honki still accepts; `note_shrink` removes from a shrink's
+candidates any holder whose reference field it is made through,
+whatever its other fields hold. Each form needs a reject case, and the
+`other[0]` program an ok case, before a fix changes them.
