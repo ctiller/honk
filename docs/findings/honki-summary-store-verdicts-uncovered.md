@@ -1,0 +1,16 @@
+# honki store-summary verdicts that no case pins
+
+Each needs a case before it is evidence:
+
+* `honki/check/holdlocal.honk`: a function that pushes (`push`, `append`
+  or `resize`) a place read out of a parameter `p` into a local array
+  `loc`, and then pushes a place read out of `loc` (`loc[0]`, `loc[i].r`)
+  into what another parameter refers to, stores `p`'s views there
+  (language §9.5 read-back rule 2). Calls passing a destination that
+  outlives what `p`'s argument holds are rejected at that push; pinned
+  only for `loc.push(p.r); other.push(loc[0]);`
+  (`tests/errors_tc/growshrink_slot_param_bound.honk`). Still accepted
+  as on main, which §9.5 rule 2 rejects (each needs a reject case): the
+  same where `loc`'s name has another binding in the function (`for loc
+  in 1 { }` after the pushes), and a value pushed into `loc` through a
+  local (`let q = p.r; loc.push(q);`).
