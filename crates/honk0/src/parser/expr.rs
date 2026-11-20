@@ -69,7 +69,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {
                     let by_line = self.loc();
                     self.advance();
-                    let by_block = self.parse_block_expr();
+                    let by_block = self.parse_by_block();
                     b = self
                         .ast
                         .new_node(NodeKind::ProofBy { expr: b, by_block }, by_line);
@@ -148,7 +148,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {
                     let by_line = self.loc();
                     self.advance();
-                    let by_block = self.parse_block_expr();
+                    let by_block = self.parse_by_block();
                     r = self
                         .ast
                         .new_node(NodeKind::ProofBy { expr: r, by_block }, by_line);
@@ -181,7 +181,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.is_contextual("by") && self.lex.next == TType::LCurly {
                     let by_line = self.loc();
                     self.advance();
-                    let by_block = self.parse_block_expr();
+                    let by_block = self.parse_by_block();
                     lhs = self.ast.new_node(
                         NodeKind::ProofBy {
                             expr: lhs,

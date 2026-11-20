@@ -107,7 +107,7 @@ impl Parser<'_, '_> {
             }
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
         } else {
             let mut prop = self.parse_expr();
@@ -136,7 +136,7 @@ impl Parser<'_, '_> {
             contracts.extend(self.parse_contracts(false));
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
         }
         if self.lex.token == TType::Semi {

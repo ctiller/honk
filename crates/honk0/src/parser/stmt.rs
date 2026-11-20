@@ -30,6 +30,41 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.parse_block_body(line)
     }
 
+    /// A `by` block, in which a statement beginning with `use` is a
+    /// `usestmt` (language §14.1).
+    pub fn parse_by_block(&mut self) -> NodeId {
+        let saved = std::mem::replace(&mut self.in_by, true);
+        let b = self.parse_block_expr();
+        self.in_by = saved;
+        b
+    }
+
+    /// `use e;` in a `by` block (proofs §4.1, language §14.1), kept as a
+    /// call of `use` with the witness as its one argument.
+    fn parse_use_stmt(&mut self) -> NodeId {
+        let line = self.loc();
+        let callee = self.ast.new_node(
+            NodeKind::Ident {
+                name: self.lex.attr.clone(),
+                ns: String::new(),
+            },
+            line,
+        );
+        self.advance();
+        let e = self.parse_expr();
+        self.expect_context(TType::Semi, "use statement");
+        let id = self.ast.new_node(
+            NodeKind::Call {
+                callee,
+                tyargs: vec![],
+                args: vec![e],
+                trailing: None,
+            },
+            line,
+        );
+        self.ast.finish(id, self.prev_loc())
+    }
+
     pub fn parse_block_body(&mut self, line: Line) -> NodeId {
         let (saved_in_cond, saved_sl, saved_se) = (self.in_cond, self.stmt_level, self.stmt_ended);
         self.in_cond = false;
@@ -88,6 +123,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 return self.ast.finish(id, self.prev_loc());
             }
 
+            if self.in_by && self.is_contextual("use") {
+                let u = self.parse_use_stmt();
+                stmts.push(u);
+                continue;
+            }
             let is_decl_or_control = match self.lex.token {
                 TType::Let
                 | TType::Var
@@ -317,7 +357,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 by_block = Some(b);
             } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
             self.expect(TType::Semi);
             let id = self
@@ -343,7 +383,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             (expr, Some(by_block))
                         } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                             self.advance();
-                            (rhs_e, Some(self.parse_block_expr()))
+                            (rhs_e, Some(self.parse_by_block()))
                         } else {
                             (rhs_e, None)
                         };
@@ -358,7 +398,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                                 expr
                             } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                                 self.advance();
-                                bb = Some(self.parse_block_expr());
+                                bb = Some(self.parse_by_block());
                                 e
                             } else {
                                 e
