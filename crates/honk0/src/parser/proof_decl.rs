@@ -107,7 +107,7 @@ impl Parser<'_, '_> {
             }
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
         } else {
             let mut prop = self.parse_expr();
@@ -136,7 +136,7 @@ impl Parser<'_, '_> {
             contracts.extend(self.parse_contracts(false));
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
         }
         if self.lex.token == TType::Semi {
@@ -279,5 +279,42 @@ impl Parser<'_, '_> {
             let at = if s.is_open { name_loc } else { s.name_at };
             self.ast.surface.deferred.push((at, msg));
         }
+    }
+}
+
+impl Parser<'_, '_> {
+    /// A `by` block, in which a statement beginning with `use` is a
+    /// `usestmt` (language §14.1).
+    pub fn parse_by_block(&mut self) -> NodeId {
+        let saved = std::mem::replace(&mut self.in_by, true);
+        let b = self.parse_block_expr();
+        self.in_by = saved;
+        b
+    }
+
+    /// `use e;` in a `by` block (proofs §4.1, language §14.1), kept as a
+    /// call of `use` with the witness as its one argument.
+    pub(super) fn parse_use_stmt(&mut self) -> NodeId {
+        let line = self.loc();
+        let callee = self.ast.new_node(
+            NodeKind::Ident {
+                name: self.lex.attr.clone(),
+                ns: String::new(),
+            },
+            line,
+        );
+        self.advance();
+        let e = self.parse_expr();
+        self.expect_context(TType::Semi, "use statement");
+        let id = self.ast.new_node(
+            NodeKind::Call {
+                callee,
+                tyargs: vec![],
+                args: vec![e],
+                trailing: None,
+            },
+            line,
+        );
+        self.ast.finish(id, self.prev_loc())
     }
 }

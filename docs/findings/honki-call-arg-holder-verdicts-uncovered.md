@@ -1,21 +1,18 @@
-# honki verdicts the call-argument holder fix changed that no case pins
+# The reference checker keeps a length argument's holder live through the call
 
-`honki/check/exclhold.honk` (`call_arg_holder`, §5.1 rule 1,
-`docs/design/language/05.1-grow-only-arrays.md`) now rejects, as
-`tests/errors_tc/cycle_binding_shrink_aliased.honk`, these with
-`return tape.ops.len;` after the call: `run(ops, excl tape)` with
-`ops = pool[0..1]` and `pool` holding `Op.Loop { body:
-tape.ops[0..1] }` (also with `body: b` of `let b = tape.ops[0..1]`, and
-with a recursive `run`), and `run(pool[0..1], excl tape)`. Its review also saw rejected, with a
-return after the call: a later argument, `run2(excl tape, ops)` with
-`run2(tape: excl Tape&, program: Op[:])`; a struct reference,
-`useh(&h, excl tape)` with `h = H { r: tape.ops[0..1] }`; and the call
-inside a `for` or `if` just before the return (§9.6 keeps an argument
-live for its call). The rule settles each as invalid; each needs a
-reject case.
+`docs/design/language/02-lexical-structure.md` §2.5 reads an earlier
+by-value argument before evaluating later arguments. Under §5.1,
+`pool.len` does not keep pool's held references live through the call.
 
-Unchanged and wrong: with a statement in place of the return,
-`runn(pool.len, excl tape)` is rejected ("cannot call runn: it shrinks
-tape while pool is still used"), though `pool.len` is read by value
-first (§5.1 rule 1); it needs an ok case. With the return it is
-accepted.
+`tests/lifetimes/holder_length_argument_before_shrink_ok.honk` passes
+`pool.len` before lending tape exclusively to a callee that clears it.
+Pool holds a slice into tape, but has no later use. The case must print
+`1 0`; the reference checker reports that runn shrinks tape while pool
+is still used. Restrict `honki/check/exclhold.honk` and shrink liveness
+to arguments whose values actually retain those views.
+
+The `tests/errors_tc/holder_call_direct_reject.honk`, inline-slice,
+aliased-payload, later-argument, recursive, for-body, and if-body neighbors
+keep a holder live as an argument. The struct-reference form is pinned by
+`tests/errors_tc/holder_struct_reference_call_reject.honk`. Each must
+remain rejected: a reference or slice argument lives through the call (§9.6).

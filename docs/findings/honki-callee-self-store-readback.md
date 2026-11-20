@@ -29,4 +29,6 @@ a reference or slice into it (§5.1)"). The call's store summary
 
 Fix: at the call, root the argument's holder in itself when the callee
 stores a view of a reference parameter's storage into that parameter;
-the program above needs a reject case.
+`tests/errors_tc/callee_array_self_store_shrink_reject.honk` pins the unsafe
+clear, with `tests/lifetimes/callee_array_self_store_shrink_ok.honk` reading
+the reference before clearing as its valid neighbor.

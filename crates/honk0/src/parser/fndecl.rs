@@ -364,7 +364,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_by_only = true;
             self.fn_depth += 1;
             let saved_fn = self.cur_fn.replace(fn_id);
-            by_block = Some(self.parse_block_expr());
+            by_block = Some(self.parse_by_block());
             self.cur_fn = saved_fn;
             self.fn_depth -= 1;
             if self.lex.token == TType::Semi {
@@ -376,13 +376,15 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.fn_depth += 1;
             let saved_fn = self.cur_fn.replace(fn_id);
+            let saved_by = std::mem::replace(&mut self.in_by, false);
             let b = self.parse_block_expr();
+            self.in_by = saved_by;
             if self.ast.functions[fn_id].rets.len() > 1 {
                 self.forward_tail_call(b);
             }
             if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
                 if self.lex.token == TType::Semi {
                     self.advance();
                 }

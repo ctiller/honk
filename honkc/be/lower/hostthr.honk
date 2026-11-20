@@ -6,11 +6,14 @@
 // the caller's (Machine.floor makes its thunk's return end it), while the
 // call that needed it waits to run again. A worker's catch frames start
 // at its own (Host.cfloor); a contained one's failure ends the worker
-// with its message (gs_run_contained), any other's the program.
+// with its message (gs_run_contained), any other's the program. A timed
+// qget waits only when no thread can answer it, and then its whole time.
 // Memory the C runtime would allocate (argument copies, data stacks'
 // tops, queue nodes, messages) comes from a data stack the host keeps,
 // never given back; a worker's data stacks are stacks of their own.
 namespace lower;
+import os;
+import demand.be_lower;
 import be.types;
 import be.ir.ir;
 import be.ir.interp;
@@ -51,12 +54,17 @@ root struct Sched {
     qcount: i64[>..] = [],
     items: QItem[>..] = [],
     lo: i64 = 0,   // the items before it are all taken
+    refused: i64 = 0,   // a worker's qputs refused with nothing taken since
 }
 
-let THR_FUNCS: const u8[:][12] = [
+// A worker's qput refused this many times with nothing taken meanwhile
+// waits for a thread that cannot run while it does: unsupported.
+let REFUSALS: i64 = 100;
+
+let THR_FUNCS: const u8[:][13] = [
     "gs_ir_thread_spawn", "gs_ir_thread_stacks", "gs_ir_thread_stacks_free", "gs_thread_wait",
     "gs_free_msg", "gs_ir_free", "gs_qinit", "gs_qput", "gs_qget", "gs_qpoll", "gs_qlimit",
-    "gs_qfree",
+    "gs_qfree", "gs_qwait",
 ];
 
 fn thr_has(name: const u8[:]) -> bool {
@@ -185,6 +193,7 @@ fn first_item(ts: Sched&, k: i64) -> i64 {
 }
 
 fn take_item(ts: Sched&, i: i64) -> u64 {
+    ts.refused = 0;
     ts.items[i].taken = true;
     ts.qcount[ts.items[i].q] -= 1;
     let n = ts.items[i].node;
@@ -313,9 +322,16 @@ fn thr_serve(m: excl ir::Machine&, h: Host&, ts: Sched&, name: const u8[:], a: c
         let k = queue_no(m, a[0]);
         let size = a[2] as! i64;
         if ts.qcount[k] >= ts.qlimit[k] {
+            if current(ts) >= 0 {
+                ts.refused++;
+                if ts.refused >= REFUSALS {
+                    abort(f"{UNSUPPORTED}a worker waiting for room in a queue (the interpreter runs one thread at a time)");
+                }
+            }
             res.push(0);
             return go_on();
         }
+        ts.refused = 0;
         let nd = halloc(m, ts, 16 + size);
         if nd == 0 || (size > 0 && !in_mem(m, a[1], size)) {
             return fail_msg(excl m, h, "be/ir host: no room for a queue's message", 0, 0);
@@ -327,7 +343,7 @@ fn thr_serve(m: excl ir::Machine&, h: Host&, ts: Sched&, name: const u8[:], a: c
         res.push(1);
         return go_on();
     }
-    if name == "gs_qget" || name == "gs_qpoll" {
+    if name == "gs_qget" || name == "gs_qpoll" || name == "gs_qwait" {
         let k = queue_no(m, a[0]);
         let i = first_item(ts, k);
         if i >= 0 {
@@ -341,6 +357,15 @@ fn thr_serve(m: excl ir::Machine&, h: Host&, ts: Sched&, name: const u8[:], a: c
         let p = first_pending(ts);
         if p >= 0 {
             return start_worker(excl m, h, ts, p);
+        }
+        if name == "gs_qwait" {
+            // A timed qget (gs_qwait(q, ms)) no thread can answer: its time
+            // passes and it ends without a message (none when ms <= 0).
+            if (a[1] as! i64) > 0 {
+                platform::sleep_ms(a[1] as! i64);
+            }
+            res.push(0);
+            return go_on();
         }
         return fail_msg(excl m, h, "be/ir host: a qget no thread can ever answer", 0, 0);
     }
