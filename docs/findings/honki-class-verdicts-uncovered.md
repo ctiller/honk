@@ -4,8 +4,9 @@ Each needs a case before it is evidence:
 
 * `honki/check/growclass.honk` rejects growth during construction
   (language §4.2, §9.6, `docs/design/language/04.2-construction-contexts.md`)
-  where the call passes the two reference parameters a `match` or block
-  argument, or two fields of one local holder whose records name both
+  where the call passes the two reference parameters a block argument
+  (a `match` there is rejected first: "a mutable reference argument must
+  name storage", so that verdict is not observable), or two fields of one local holder whose records name both
   arrays (`f(h.p, h.q)`, inexact by §9.5 rule 2), or forwards its own two
   parameters that some call of it passes one array. Pinned: `f(a, a)`, a read-back reference local, a holder's
   field and an `if` argument (`tests/errors_tc/construct_grow_class*.honk`,

@@ -1,18 +1,31 @@
-# Whether assigning a local whole while a reference to it lives is an error
+# honki misses a whole assignment of a local while a reference to it lives
 
-`docs/design/language/09.6-borrow-rights.md` puts a whole assignment of a
-value holding a resizable array under `excl`, "exclusively";
-`tests/errors_tc/construct_use_format.honk` reads that as a conflict with
-a handler's live borrow (`with Sizer(&G)`, effects §3.7), and honki
-rejects `G = f"..."` in that region.
+`docs/design/language/05.1-grow-only-arrays.md` (§5.1) lists whole
+assignment `a = ...` among a grow-only array's shrinks, and its rule 4
+says: "A live reference to the whole array is a borrow of it, and
+conflicts with the shrink unless the shrink is made through it (§9.6)".
+`docs/design/language/09.6-borrow-rights.md` puts "whole assignment of a
+value holding one" under `excl`.
 
-`honki check` accepts the same against a local reference:
-`var G: u8[>..] = []; let r .= G; G = f"x{args.len}"; print(f"{r}");`.
-`honki/check/shrinks.honk` (`find_holders`) takes a reference to the whole
-array as a borrow of it, not a holder of its elements (§5.1), and no rule
-judges the borrow itself.
+`honki check` accepts this on main and on this branch, and `honki run`
+prints `x1` (so does `honkc run`):
 
-Options: a whole assignment conflicts with every live borrow of the
-variable (this program then needs a reject case under `tests/` and honki
-the rule); or only with holders of its elements (§5.1), and the handler
-case rests on effects §3.7's region alone, which should then say so.
+```honk
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    var G: u8[>..] = [];
+    let r .= G;
+    G = f"x{args.len}";
+    print(f"{r}");
+}
+import os;
+```
+
+With `G.clear();` in place of the assignment, honki rejects: "cannot
+clear G while r is still used: it borrows it whole (§5.1)". At a whole
+assignment the borrow `r` is not judged (`honki/check/shrinks.honk`'s
+`find_holders` skips it: "a borrow of it, not a holder").
+
+Fix: judge a whole assignment against a live reference to the whole
+array as a shrink is judged (§5.1 rule 4). The program needs a reject
+case under `tests/errors_tc/` as the fix's revert artifact; acceptance
+cases are not added in this push, so the case must exist first.
