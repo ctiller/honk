@@ -21,6 +21,8 @@ import .expr;
 import .place;
 import .stmt;
 import .rz;
+import .nlr;
+import .rel;
 import .adt;
 import .arr;
 import .bi;
@@ -114,7 +116,14 @@ fn spec_call_then(n: i64, sp: i64, first: i64, tail: bool) -> i64 {
     if tail {
         restore_tops(0);
     }
-    var args: i64[>..] = [csp];
+    let i = call_args(f, csp, mark);
+    rf_check(sp);
+    return i;
+}
+
+// Calls IR function f with first then Lw::scratch()[mark..] (taken off).
+fn call_args(f: i64, first: i64, mark: i64) -> i64 {
+    var args: i64[>..] = [first];
     args.append(lower::Lw::scratch()[mark..]);
     lower::Lw::trim_scratch(mark);
     here();
@@ -250,15 +259,19 @@ fn rz_ref_arg(a: i64) -> i64, i64 {
 fn extern_call(n: i64, sp: i64) -> i64 {
     let s = core::spec_at(sp);
     let fd = core::Core::functions()[s.sf];
-    if fd.dylib != 0 || fd.takes_loc || fd.reads_all_tops {
+    let name = core::text(fd.cname);
+    // In machine code the runtime's own exported functions are called as
+    // they are (its data stacks' tops live in memory here, so one that
+    // reads them all needs nothing flushed).
+    let nat = lower::Lw::sc().native && native_extern(name);
+    if fd.dylib != 0 || ((fd.takes_loc || fd.reads_all_tops) && !nat) {
         unsupported("an extern of a library, or one that takes the caller's place");
         return -1;
     }
-    let name = core::text(fd.cname);
     if name == "gs_atomic_load" || name == "gs_atomic_cas" {
         return atomic_op(n, s, name == "gs_atomic_cas");
     }
-    if !host_has(name) {
+    if !host_has(name) && !nat {
         unsupported(f"the extern {name}");
         return -1;
     }
@@ -291,6 +304,12 @@ fn extern_call(n: i64, sp: i64) -> i64 {
             unsupported(f"an extern parameter of type {type_desc(pt)}");
             return -1;
         }
+    }
+    if fd.takes_loc {
+        // The caller's place, a gs_loc { file, line } by value: two registers.
+        let f, l = loc(core::Core::nodes()[n].line);
+        lower::Lw::scratch().push(f);
+        lower::Lw::scratch().push(l);
     }
     var ps: be::Ty[>..] = [];
     for v in lower::Lw::scratch()[mark..] {
@@ -337,6 +356,22 @@ fn atomic_op(n: i64, s: core::FnSpec, cas: bool) -> i64 {
     let ps = slot(8);
     store_slot(ps, p);
     let t = ref_sub(core::at(s.arg_types, 0));
+    if lower::Lw::sc().native {
+        // In machine code, as the C compiler's sequentially consistent
+        // builtins (the glue's gs_ir_atomic_load and gs_ir_atomic_cas).
+        let ty = scalar_or_abort(t);
+        let sz = k64(be::ty_size(ty));
+        if !cas {
+            let x = rt_call("gs_ir_atomic_load", [load_slot(ps, be::Ty.I64), sz], 1);
+            return resize_int(x, ty, false);
+        }
+        let e = resize_int(val_as(core::at(an, 1), t), be::Ty.I64, false);
+        let es = slot(8);
+        store_slot(es, e);
+        let v = resize_int(val_as(core::at(an, 2), t), be::Ty.I64, false);
+        let pa = load_slot(ps, be::Ty.I64);
+        return call1(rt_func("gs_ir_atomic_cas", [be::Ty.I64, be::Ty.I64, be::Ty.I64, be::Ty.I64], [be::Ty.I8]), [pa, sz, load_slot(es, be::Ty.I64), v]);
+    }
     if !cas {
         return load_scalar(t, load_slot(ps, be::Ty.I64));
     }
@@ -396,7 +431,13 @@ fn call_val(n: i64) -> i64 {
         return fv_val(n);
     }
     if kind == 0 {
-        return builtin_call(n, true);
+        let a = builtin_call(n, true);
+        let et = core::Core::nodes()[n].expr_type;
+        if core::builtin_def(call_info(n).builtin).kind == core::BuiltinKind.Push && !is_plain_ref(et) {
+            // push's value: the element it added (it gives its address).
+            return load_as(a, et, et);
+        }
+        return a;
     }
     let info = call_info(n);
     if kind == 1 {
@@ -489,8 +530,25 @@ fn call_into(n: i64, addr: i64) {
         return;
     }
     let rets = core::spec_at(info.spec_).rets;
+    let r0 = core::at(rets, 0);
+    if is_plain_ref(r0) {
+        // A reference result where its referent's value goes: a copy.
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        let c = spec_call(n, info.spec_, rdst_none(core::len(rets)));
+        let src = ir::res(c, 0);
+        let et = core::Core::nodes()[n].expr_type;
+        if is_rel_ref(et) {
+            rel_store(load_slot(as_, be::Ty.I64), et, src);
+        } else if is_plain_ref(et) {
+            store_v(src, load_slot(as_, be::Ty.I64), 0);
+        } else {
+            copy_val(load_slot(as_, be::Ty.I64), src, et);
+        }
+        return;
+    }
     let first = rdst_none(core::len(rets));
-    lower::Lw::rdst()[first] = mem_dst(addr, core::at(rets, 0));
+    lower::Lw::rdst()[first] = mem_dst(addr, r0);
     spec_call(n, info.spec_, first);
 }
 
@@ -614,4 +672,22 @@ fn call_multi(n: i64, defs: core::List) {
             j++;
         }
     }
+}
+
+// The C runtime's exported functions (GS_API, header_api.rs) a lowered
+// program may call in machine code though the interpreter's host does not
+// serve them.
+let NATIVE_EXTERNS: const u8[:][12] = [
+    "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow", "gs_trim_memory",
+    "gs_os_write_file", "gs_os_is_dir", "gs_os_make_dir", "gs_os_time_ns", "gs_os_read_file",
+    "gs_os_append_file", "gs_os_file_exists", "gs_os_getenv",
+];
+
+fn native_extern(name: const u8[:]) -> bool {
+    for x in NATIVE_EXTERNS {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
 }

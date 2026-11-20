@@ -2,11 +2,12 @@
 // cg_stacks.honk, cg_construct_*.honk, cg_builtins_arr_pool.honk).
 //
 // The module's data stacks: the data object gs_stacks holds each stack's
-// top (an I64 address, `gs_stack.top`), gs_dstack their memory, STACK_BYTES
-// a stack. A stack's address (C's `gs_stack *`) is that of its top in
-// gs_stacks. The resizable globals own stacks 0..n; a spec's own stacks
-// are its `sp` parameter plus the relative indices it takes, in scopes
-// (Lw::sc().stknext), as cg takes them. A resizable value's header
+// top (an I64 address, `gs_stack.top`); their memory is the interpreter's
+// data-stack region or gs_ir_dstack's, stack_bytes() a stack. A stack's
+// address (C's `gs_stack *`) is that of its top. The resizable globals own
+// stacks 0..n; a spec's own stacks follow the one its `sp` parameter
+// addresses (a worker thread's tops are its own), at the relative indices
+// it takes, in scopes (Lw::sc().stknext), as cg takes them. A resizable value's header
 // (`gs_rhdr { base, len }`) lives in the frame; its elements from base at
 // the top of its stack.
 namespace lower;
@@ -21,6 +22,7 @@ import demand.be_lower;
 import be.types;
 import be.ir.ir;
 import be.ir.build;
+import be.ir.interp;
 import .state;
 import .vars;
 import .types;
@@ -33,17 +35,18 @@ import .call;
 import .bi;
 import .img;
 import .render;
+import .rel;
 
 let NSTACKS: i64 = 64;
-let STACK_BYTES: i64 = 262144;
 
-// Each data stack's bytes: on the interpreter, a part of its memory; in
-// machine code, where gs_ir_dstack's reservation commits them on use.
+// Each data stack's bytes: on the interpreter, its span in the data
+// stacks' region (ir::DSTK_BASE, taken as used); in machine code, where
+// gs_ir_dstack's reservation commits them on use.
 fn stack_bytes() -> i64 {
     return if lower::Lw::sc().native {
         NATIVE_STACK_BYTES
     } else {
-        STACK_BYTES
+        ir::DSTK_SPAN
     };
 }
 
@@ -52,9 +55,6 @@ let NATIVE_STACK_BYTES: i64 = 16 << 20;
 fn stacks_data() -> i64 {
     if lower::Lw::sc().gs_stacks < 0 {
         lower::Lw::sc().gs_stacks = ir::declare_data("gs_stacks", NSTACKS * 8, 8, []);
-        if !lower::Lw::sc().native {
-            lower::Lw::sc().gs_dstack = ir::declare_data("gs_dstack", NSTACKS * STACK_BYTES, 16, []);
-        }
     }
     return lower::Lw::sc().gs_stacks;
 }
@@ -66,16 +66,17 @@ fn stack_at(i: i64) -> i64 {
     return bin(ir::Op.Iadd, base, bin(ir::Op.Imul, i, k64(8)));
 }
 
-// The spec's stack sp + rel.
+// The spec's stack sp + rel (sp is the address of its first stack's
+// top: in gs_stacks, or in a worker thread's own tops).
 fn own_stack(rel: i64) -> i64 {
     let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
-    return stack_at(bin(ir::Op.Iadd, sp, k64(rel)));
+    return addr_off(sp, rel * 8);
 }
 
-// The data stack index the callee of a call made now starts at.
+// The first data stack (its top's address) of the callee of a call made now.
 fn callee_sp() -> i64 {
     let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
-    return bin(ir::Op.Iadd, sp, k64(lower::Lw::sc().stknext));
+    return addr_off(sp, lower::Lw::sc().stknext * 8);
 }
 
 // A fresh stack of the spec's for a value of this scope: its address, in
@@ -98,6 +99,12 @@ fn save_top(stk: i64) {
     let b = slot(8);
     store_slot(b, top_of(load_slot(stk, be::Ty.I64)));
     lower::Lw::saves().push(Save { stk: stk, base: b });
+    if lower::Lw::sc().entry >= 0 {
+        if lower::Lw::sc().dummy < 0 {
+            lower::Lw::sc().dummy = slot(8);
+        }
+        lower::Lw::einit().push(stk);
+    }
 }
 
 // Puts back the tops saved since mark and runs the `defer`s registered
@@ -543,14 +550,24 @@ fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
         len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
         return load_slot(s, be::Ty.I64);
     }
+    let esz = size_of(sub);
+    // The value first (it may grow the array itself: push's order), then
+    // the slot; a large one is built where it goes.
+    var tmp = -1;
+    if esz <= NATIVE_VALUE_LIMIT && !has_self_rel(sub) {
+        tmp = slot(esz);
+        store_typed(e, sub, slot_addr(tmp));
+    }
     let stk0 = load_slot(d.stk, be::Ty.I64);
     let top = top_of(stk0);
-    let esz = size_of(sub);
-    // The element is built where it goes, the top moved past it after.
     let at = slot(8);
     store_slot(at, top);
     store_v(bin(ir::Op.Iadd, top, k64(esz)), stk0, 0);
-    store_typed(e, sub, load_slot(at, be::Ty.I64));
+    if tmp >= 0 {
+        copy_val(load_slot(at, be::Ty.I64), slot_addr(tmp), sub);
+    } else {
+        store_typed(e, sub, load_slot(at, be::Ty.I64));
+    }
     let h = load_slot(d.slot, be::Ty.I64);
     len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
     return load_slot(at, be::Ty.I64);
@@ -679,8 +696,7 @@ fn fill_construct(d: Dst, fill: i64, count: i64, sub: i64) {
         return;
     }
     let esz = size_of(sub);
-    let tmp = slot(esz);
-    store_typed(fill, sub, slot_addr(tmp));
+    let tmp = fill_tmp(fill, sub);
     let cs = slot(8);
     store_slot(cs, index_val(count));
     let i = slot(8);
@@ -693,7 +709,7 @@ fn fill_construct(d: Dst, fill: i64, count: i64, sub: i64) {
     start(body);
     let stk = load_slot(d.stk, be::Ty.I64);
     let top = top_of(stk);
-    copy_bytes(top, slot_addr(tmp), esz);
+    fill_at(top, tmp, sub);
     store_v(bin(ir::Op.Iadd, top, k64(esz)), load_slot(d.stk, be::Ty.I64), 0);
     store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
     goto_(head);
