@@ -1,5 +1,7 @@
-// The fact pass (Validated): decisions facts make. A brif or conditional
-// trap whose condition a fact pins to one value is decided; sdiv, srem
+// The fact pass (Validated): decisions facts make. An icmp whose operands'
+// bounds (a constant's, or a trusted Range fact's) decide it becomes that
+// constant; a brif or conditional trap whose condition a fact or a
+// constant pins to one value is decided; sdiv, srem
 // and sshr with NonNeg become udiv, urem and ushr; a sextend of a value a
 // range shows nonnegative becomes a uextend; an overflow-checked
 // operation whose flag is no longer used becomes the plain one. Each
@@ -17,12 +19,119 @@ let RW_TRAP: i64 = 1;   // a trapz or trapnz removed: val its condition
 let RW_PLAIN: i64 = 2;   // an *_overflow made plain: val its flag, unused
 let RW_UNSIGNED: i64 = 3;   // made unsigned by the instruction's NonNeg fact
 let RW_EXTEND: i64 = 4;   // a sextend made a uextend: val its operand
+let RW_ICMP: i64 = 5;   // an icmp made a constant: val, val2 its operands, fact, fact2 the
+// Range facts bounding them (-1: a constant), arg the result
 
-struct Rw { kind: i64, inst: i64, val: i64 = -1, fact: i64 = -1, arg: i64 = 0 }
+struct Rw {
+    kind: i64,
+    inst: i64,
+    val: i64 = -1,
+    fact: i64 = -1,
+    arg: i64 = 0,
+    val2: i64 = -1,
+    fact2: i64 = -1,
+    cc: ir::Cond = ir::Cond.Eq,
+}
+
+// The constant value v is (an iconst's result), and whether it is one.
+fn const_val(v: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Iconst {
+        return ir::Ir::insts()[d.at].imm, true;
+    }
+    return 0, false;
+}
+
+// The bounds of int value v cfg trusts: a constant's, or its narrowest
+// Range fact's; lo, hi, the fact (-1 for a constant), and whether known.
+fn bounds(cfg: Config, v: i64) -> i64, i64, i64, bool / { ir::Ir } {
+    let k, isk = const_val(v);
+    if isk {
+        return k, k, -1, true;
+    }
+    var lo = 0;
+    var hi = 0;
+    var id = -1;
+    var x = ir::Ir::values()[v].facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if ft.kind == ir::FactKind.Range && ir::admits(ft.tier, cfg.min) && (id < 0 || (ft.a >= lo && ft.b <= hi)) {
+            lo = ft.a;
+            hi = ft.b;
+            id = x;
+        }
+        x = ft.next;
+    }
+    return lo, hi, id, id >= 0;
+}
+
+// What icmp cc gives for operands within [a1, b1] and [a2, b2] (signed,
+// as Range facts and constants read them): 1, 0, or -1 if undecided. An
+// unsigned condition is decided only when both are nonnegative.
+fn decide(cc: ir::Cond, a1: i64, b1: i64, a2: i64, b2: i64) -> i64 {
+    let uns = cc == ir::Cond.Ult || cc == ir::Cond.Ule || cc == ir::Cond.Ugt || cc == ir::Cond.Uge;
+    if uns && (a1 < 0 || a2 < 0) {
+        return -1;
+    }
+    return match cc {
+        Eq => if a1 == b1 && a2 == b2 && a1 == a2 {
+            1
+        } else if b1 < a2 || b2 < a1 {
+            0
+        } else {
+            -1
+        },
+        Ne => if a1 == b1 && a2 == b2 && a1 == a2 {
+            0
+        } else if b1 < a2 || b2 < a1 {
+            1
+        } else {
+            -1
+        },
+        Slt,
+        Ult => if b1 < a2 {
+            1
+        } else if a1 >= b2 {
+            0
+        } else {
+            -1
+        },
+        Sle,
+        Ule => if b1 <= a2 {
+            1
+        } else if a1 > b2 {
+            0
+        } else {
+            -1
+        },
+        Sgt,
+        Ugt => if a1 > b2 {
+            1
+        } else if b1 <= a2 {
+            0
+        } else {
+            -1
+        },
+        Sge,
+        Uge => if a1 >= b2 {
+            1
+        } else if b1 < a2 {
+            0
+        } else {
+            -1
+        },
+        _ => -1,
+    };
+}
 
 // The constant a fact cfg trusts pins int value v to (a range or urange
-// of one value): the constant, the fact, and whether there is one.
+// of one value), or v's own when it is a constant: the constant, the
+// fact (-1 for a constant), and whether there is one.
 fn pinned(cfg: Config, v: i64) -> i64, i64, bool / { ir::Ir } {
+    let k, isk = const_val(v);
+    if isk {
+        return k, -1, true;
+    }
     var x = ir::Ir::values()[v].facts;
     while x >= 0 {
         let ft = ir::Ir::facts()[x];
@@ -107,6 +216,23 @@ fn fold_func(f: i64, cfg: Config, st: Stats&, rws: Rw[>..<]&) / { ir::Ir } {
                     ir::Ir::insts()[i].op = unsigned_of(x.op);
                     st.unsigned += 1;
                 }
+            } else if x.op == ir::Op.Icmp {
+                let a = ir::at(x.args, 0);
+                let b = ir::at(x.args, 1);
+                let a1, b1, fa, oka = bounds(cfg, a);
+                let a2, b2, fb, okb = bounds(cfg, b);
+                let r = if oka && okb {
+                    decide(x.cc, a1, b1, a2, b2)
+                } else {
+                    -1
+                };
+                if r >= 0 {
+                    rws.push(Rw { kind: RW_ICMP, inst: i, val: a, fact: fa, arg: r, val2: b, fact2: fb, cc: x.cc });
+                    ir::Ir::insts()[i].op = ir::Op.Iconst;
+                    ir::Ir::insts()[i].imm = r;
+                    ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                    st.folded += 1;
+                }
             } else if x.op == ir::Op.Sextend {
                 let a = ir::at(x.args, 0);
                 let fid = nonneg_range(cfg, a);
@@ -162,16 +288,28 @@ fn validate(f: i64, cfg: Config, rws: const Rw[:]) -> i64 / { ir::Ir } {
         var ok = true;
         let x = ir::Ir::insts()[r.inst];
         if r.kind == RW_BRANCH || r.kind == RW_TRAP {
-            let ft = ir::Ir::facts()[r.fact];
-            ok = ir::admits(ft.tier, cfg.min) && (ft.kind == ir::FactKind.Range || ft.kind == ir::FactKind.URange) && ft.a == ft.b
-                && fact_on(r.val, r.fact);
+            var k = 0;
+            if r.fact >= 0 {
+                let ft = ir::Ir::facts()[r.fact];
+                ok = ir::admits(ft.tier, cfg.min) && (ft.kind == ir::FactKind.Range || ft.kind == ir::FactKind.URange) && ft.a == ft.b
+                    && fact_on(r.val, r.fact);
+                k = ft.a;
+            } else {
+                let c, isk = const_val(r.val);
+                ok = isk;
+                k = c;
+            }
             if r.kind == RW_BRANCH {
-                ok = ok && x.op == ir::Op.Jump && r.arg == (if ft.a != 0 {
+                ok = ok && x.op == ir::Op.Jump && r.arg == (if k != 0 {
                     0
                 } else {
                     1
                 });
             }
+        } else if r.kind == RW_ICMP {
+            let a1, b1, oka = bound_of(cfg, r.val, r.fact);
+            let a2, b2, okb = bound_of(cfg, r.val2, r.fact2);
+            ok = oka && okb && decide(r.cc, a1, b1, a2, b2) == r.arg && x.op == ir::Op.Iconst && x.imm == r.arg;
         } else if r.kind == RW_UNSIGNED {
             ok = fact_in(x.facts, r.fact) && ir::Ir::facts()[r.fact].kind == ir::FactKind.NonNeg && ir::admits(ir::Ir::facts()[r.fact].tier, cfg.min);
         } else if r.kind == RW_EXTEND {
@@ -185,6 +323,17 @@ fn validate(f: i64, cfg: Config, rws: const Rw[:]) -> i64 / { ir::Ir } {
         }
     }
     return bad;
+}
+
+// The bounds a rewrite used for value v: fact id's, which must be a
+// trusted Range fact on v, or v's constant when id is -1.
+fn bound_of(cfg: Config, v: i64, id: i64) -> i64, i64, bool / { ir::Ir } {
+    if id < 0 {
+        let k, isk = const_val(v);
+        return k, k, isk;
+    }
+    let ft = ir::Ir::facts()[id];
+    return ft.a, ft.b, fact_on(v, id) && ft.kind == ir::FactKind.Range && ir::admits(ft.tier, cfg.min);
 }
 
 // Whether fact id is in the list starting at first.
