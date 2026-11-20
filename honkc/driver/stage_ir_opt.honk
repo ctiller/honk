@@ -8,6 +8,9 @@
 //   HONKC_OPT=0                      no be/opt at all;
 //   HONKC_FACT_CHECK=1               no be/opt; the interpreter asserts every
 //                                    fact of a trusted tier (a debug oracle);
+//   HONKC_FACT_CHECK=after           be/opt, then the interpreter asserts
+//                                    every fact of a trusted tier, those the
+//                                    passes made included;
 //   HONKC_OPT_STATS=1                what the passes did, on stderr.
 // With `--admit` every obligation is assumed (tier sorry), so `--admit`
 // with HONKC_OPT_TRUST=all is the "speed of light" configuration.
@@ -101,8 +104,130 @@ fn fact_tiers(out: i64[>..]&) {
     }
 }
 
+// The integer literal node n is (a literal, or one negated), and whether.
+fn ref_int_lit(n: i64) -> i64, bool {
+    match core::Core::nodes()[n].kind {
+        IntLit il => {
+            return il.val, !il.is_uns || il.val >= 0;
+        },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                match core::Core::nodes()[u.expr].kind {
+                    IntLit il => {
+                        return -il.val, il.val > 0;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return 0, false;
+}
+
+fn ref_is_it(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Ident i => {
+            return core::text(i.name) == "it";
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Narrows [lo, hi] by predicate node p's conjuncts of the form `it OP k`
+// or `k OP it`; others narrow nothing. A conjunction's operands are
+// walked with a worklist. Also whether some conjunct bounded it above.
+fn ref_bounds(p: i64, lo0: i64, hi0: i64) -> i64, i64, bool {
+    var lo = lo0;
+    var hi = hi0;
+    let max = 0x7fffffffffffffff;
+    let min = -max - 1;
+    var above = false;
+    var work: i64[>..<] = [p];
+    while work.len > 0 {
+        let n = work.pop();
+        match core::Core::nodes()[n].kind {
+            Binary b => {
+                if b.op == core::TType.AndAnd {
+                    work.push(b.lhs);
+                    work.push(b.rhs);
+                    continue;
+                }
+                var op = b.op;
+                var k = 0;
+                var ok = false;
+                if ref_is_it(b.lhs) {
+                    let k1, ok1 = ref_int_lit(b.rhs);
+                    k = k1;
+                    ok = ok1;
+                } else if ref_is_it(b.rhs) {
+                    let k1, ok1 = ref_int_lit(b.lhs);
+                    k = k1;
+                    ok = ok1;
+                    // k OP it is it OP' k.
+                    op = if op == core::TType.Lt {
+                        core::TType.Gt
+                    } else if op == core::TType.Gt {
+                        core::TType.Lt
+                    } else if op == core::TType.LtEq {
+                        core::TType.GtEq
+                    } else if op == core::TType.GtEq {
+                        core::TType.LtEq
+                    } else {
+                        op
+                    };
+                }
+                if !ok {
+                    continue;
+                }
+                if op == core::TType.Lt || op == core::TType.LtEq || op == core::TType.Eq {
+                    above = true;
+                }
+                if op == core::TType.Lt && k > min && k - 1 < hi {
+                    hi = k - 1;
+                } else if op == core::TType.LtEq && k < hi {
+                    hi = k;
+                } else if op == core::TType.Gt && k < max && k + 1 > lo {
+                    lo = k + 1;
+                } else if op == core::TType.GtEq && k > lo {
+                    lo = k;
+                } else if op == core::TType.Eq {
+                    if k > lo {
+                        lo = k;
+                    }
+                    if k < hi {
+                        hi = k;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return lo, hi, above;
+}
+
+// The program's refinement types for be/lower (lower_program's refined):
+// by fours, each type, its base, and the bounds its predicate's
+// conjuncts `it OP k` put on an int (i64's least and greatest: none).
+fn refined_table(out: i64[>..]&) {
+    let max = 0x7fffffffffffffff;
+    let min = -max - 1;
+    for t in 0..core::Core::types().len {
+        let r, ok = pr::refined_type(t);
+        if !ok {
+            continue;
+        }
+        let lo, hi, above = ref_bounds(r.b, min, max);
+        out.push(t);
+        out.push(r.a);
+        out.push(lo);
+        out.push(hi);
+    }
+}
+
 // The knobs: be/opt's configuration, whether be/opt runs, and whether the
-// interpreter asserts facts instead.
+// interpreter asserts facts (instead of be/opt, or after it).
 fn opt_knobs() -> beopt::Config, bool, bool {
     var cfg = beopt::Config {};
     var t: u8[>..] = [];
@@ -121,11 +246,12 @@ fn opt_knobs() -> beopt::Config, bool, bool {
     let off = suite::env_text("HONKC_OPT", o) && o[..] == "0";
     var c: u8[>..] = [];
     let check = suite::env_text("HONKC_FACT_CHECK", c) && c[..] != "0";
-    return cfg, !off && !check, check;
+    let after = check && c[..] == "after";
+    return cfg, !off && (!check || after), check;
 }
 
-// After the lowered module verified: arms the fact check, or runs be/opt
-// and verifies again. False (with why) if the optimized module does not
+// After the lowered module verified: arms the fact check (HONKC_FACT_CHECK),
+// and runs be/opt and verifies again (unless the check is instead of it). False (with why) if the optimized module does not
 // verify or a validator failed.
 fn opt_module(why: u8[>..]&) -> bool {
     let cfg, run, check = opt_knobs();
@@ -134,7 +260,6 @@ fn opt_module(why: u8[>..]&) -> bool {
         ir::Ir::fact_cfg().check = true;
         ir::Ir::fact_cfg().scratch = ir::data_named("gs_dstack");
         ir::Ir::fact_cfg().restore = ir::data_named("gs_dtop");
-        return true;
     }
     if !run {
         return true;
@@ -143,7 +268,7 @@ fn opt_module(why: u8[>..]&) -> bool {
     beopt::optimize(cfg, st);
     var s: u8[>..] = [];
     if suite::env_text("HONKC_OPT_STATS", s) {
-        Stdio::write_err(f"be/opt: folded {st.folded}, plain {st.plain}, unsigned {st.unsigned}, extends {st.extends}, dead insts {st.dead_insts}, dead blocks {st.dead_blocks}, merged {st.merged}, cse {st.cse}, hoisted {st.hoisted}, invalid {st.invalid}\n");
+        Stdio::write_err(f"be/opt: folded {st.folded}, plain {st.plain}, unsigned {st.unsigned}, extends {st.extends}, dead insts {st.dead_insts}, dead blocks {st.dead_blocks}, merged {st.merged}, cse {st.cse}, hoisted {st.hoisted}, promoted {st.promoted}, params {st.params}, simplified {st.simplified}, dropped {st.dropped}, invalid {st.invalid}\n");
     }
     var d: u8[>..] = [];
     if suite::env_text("HONKC_OPT_DUMP", d) {

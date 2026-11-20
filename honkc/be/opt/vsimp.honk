@@ -1,0 +1,313 @@
+// The simplification pass's validator (simp.honk; per compilation). From
+// the function as it was (a Snap) and as it is, it derives on its own
+// what each removed value equals: a removed instruction's result, by an
+// identity over its old operands (each read through what is already
+// derived); a removed block parameter, the one value every old call
+// passes it other than itself (it then always holds it: by induction
+// over the calls). It checks that
+//   * the layout and every block's calls' targets are unchanged, a
+//     block's parameters are some of its old ones (the entry's all), no
+//     instruction is new, and one whose opcode changed is now the
+//     constant its identity gives;
+//   * every operand now is its old one under the derived equalities, a
+//     call's arguments those of the parameters its target kept;
+//   * a removed value nothing derived for is unused, and a removed
+//     instruction cannot trap or touch memory.
+// Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .simp;
+import .m2r_ssa;
+
+// Old local value v's constant, through the snapshot's definitions
+// (defk) and what the instruction is now (a rewrite to a constant
+// counts: it is checked on its own), and whether it is one.
+fn snap_const(s: Snap&, defk: const i64[:], v: i64) -> i64, bool / { ir::Ir } {
+    if v < 0 || v >= defk.len || defk[v] < 0 {
+        return 0, false;
+    }
+    let x = ir::Ir::insts()[s.insts[defk[v]]];
+    return x.imm, x.op == ir::Op.Iconst;
+}
+
+// What old instruction k equals under the equalities m: a value (old
+// local) or -1, else a constant (second, when the third is true).
+fn old_identity(f: i64, s: Snap&, defk: const i64[:], m: const i64[:], k: i64) -> i64, i64, bool / { ir::Ir } {
+    let x = s.recs[k];
+    let n = x.args.n;
+    if s.rstart[k + 1] - s.rstart[k] != 1 || n == 0 || n > 2 {
+        return -1, 0, false;
+    }
+    let op = x.op;
+    let a = claimed(m, s.ops[s.ostart[k]]);
+    let ka, ca = snap_const(s, defk, a);
+    let vb = ir::Ir::funcs()[f].vbase;
+    if n == 1 {
+        if op == ir::Op.Ineg || op == ir::Op.Bnot {
+            let d = if a < defk.len {
+                defk[a]
+            } else {
+                -1
+            };
+            if d >= 0 && s.recs[d].op == op {
+                return claimed(m, s.ops[s.ostart[d]]), 0, false;
+            }
+        } else if op == ir::Op.Bitcast && ir::ty_of(vb + a) == x.ty {
+            return a, 0, false;
+        } else if op == ir::Op.Sextend && ca {
+            return -1, ka, true;
+        } else if op == ir::Op.Uextend && ca {
+            return -1, imm_at(ka, ty_bits(ir::ty_of(vb + a)), false), true;
+        } else if op == ir::Op.Ireduce && ca {
+            return -1, imm_at(ka, ty_bits(x.ty), true), true;
+        }
+        return -1, 0, false;
+    }
+    if x.ty == be::Ty.F32 || x.ty == be::Ty.F64 {
+        return -1, 0, false;
+    }
+    let b = claimed(m, s.ops[s.ostart[k] + 1]);
+    let kb, cb = snap_const(s, defk, b);
+    let bits = ty_bits(x.ty);
+    if op == ir::Op.Iadd || op == ir::Op.Bor || op == ir::Op.Bxor {
+        if cb && kb == 0 {
+            return a, 0, false;
+        }
+        if ca && ka == 0 {
+            return b, 0, false;
+        }
+    } else if op == ir::Op.Isub {
+        if cb && kb == 0 {
+            return a, 0, false;
+        }
+    } else if op == ir::Op.Imul || op == ir::Op.Band {
+        let unit = if op == ir::Op.Imul {
+            1
+        } else {
+            -1
+        };
+        if (cb && kb == 0) || (ca && ka == 0) {
+            return -1, 0, true;
+        }
+        if cb && kb == unit {
+            return a, 0, false;
+        }
+        if ca && ka == unit {
+            return b, 0, false;
+        }
+    } else if op == ir::Op.Ishl || op == ir::Op.Ushr || op == ir::Op.Sshr || op == ir::Op.Rotl || op == ir::Op.Rotr {
+        if cb && kb % bits == 0 {
+            return a, 0, false;
+        }
+    }
+    return -1, 0, false;
+}
+
+// Whether operand now (local) is what old operand o stands for under m.
+fn same_operand(m: const i64[:], o: i64, now: i64) -> bool {
+    return now == claimed(m, o);
+}
+
+fn simp_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    if !same_layout(f, s) || fr.nvals < s.nvals {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var used: bool[>..] = [];
+    used_now(f, used);
+    var defk: i64[>..<] = [];
+    defk.resize(s.nvals, -1);
+    for k in 0..s.insts.len {
+        for r in s.rstart[k]..s.rstart[k + 1] {
+            defk[s.res[r]] = k;
+        }
+    }
+    // Which old parameters each block kept.
+    var kept: bool[>..<] = [];
+    kept.resize(s.params.len, false);
+    var gonep: i64[>..<] = [];   // indices into s.params of the dropped ones
+    var gonepb: i64[>..<] = [];   // and their blocks' positions
+    for p in 0..s.blocks.len {
+        let ps = ir::Ir::blocks()[s.blocks[p]].params;
+        var j = 0;
+        for t in s.pstart[p]..s.pstart[p + 1] {
+            if j < ps.n && ir::at(ps, j) - vb == s.params[t] {
+                kept[t] = true;
+                j += 1;
+            } else {
+                gonep.push(t);
+                gonepb.push(p);
+            }
+        }
+        if j != ps.n || (p == 0 && gonep.len > 0) {
+            bad += 1;
+        }
+    }
+    // Removed and rewritten instructions; nothing new.
+    var gonei: i64[>..<] = [];
+    var consts: i64[>..<] = [];
+    for k in 0..s.insts.len {
+        let i = s.insts[k];
+        if hm_get(keys, vals, i) < 0 {
+            gonei.push(k);
+            if !pure_op(s.recs[k].op) {
+                bad += 1;
+            }
+        } else if ir::Ir::insts()[i].op != s.recs[k].op {
+            consts.push(k);
+        }
+    }
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if hm_get(s.hkeys, s.hvals, i) < 0 {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    // Each old block call: where its arguments start in s.ops, by target.
+    var cdp: i64[>..<] = [];
+    var catv: i64[>..<] = [];
+    for k in 0..s.insts.len {
+        var at = s.ostart[k] + s.recs[k].args.n;
+        for q in s.cstart[k]..s.cstart[k + 1] {
+            cdp.push(s.pos[s.cdest[q] - fr.bbase]);
+            catv.push(at);
+            at += s.cn[q];
+        }
+    }
+    var cstart: i64[>..<] = [];
+    var citems: i64[>..<] = [];
+    bucket_runs(cdp, s.blocks.len, cstart, citems);
+    // The equalities, in rounds while one is found.
+    var m: i64[>..<] = [];
+    m.resize(s.nvals, -1);
+    var found = true;
+    var rounds = 0;
+    while found && rounds < 8 {
+        found = false;
+        rounds += 1;
+        for g in 0..gonep.len {
+            let t = gonep[g];
+            let pv = s.params[t];
+            if m[pv] >= 0 {
+                continue;
+            }
+            let p = gonepb[g];
+            let idx = t - s.pstart[p];
+            var one = -1;
+            var many = false;
+            for e in cstart[p]..cstart[p + 1] {
+                let a = claimed(m, s.ops[catv[citems[e]] + idx]);
+                if a == claimed(m, pv) {
+                    continue;
+                }
+                if one < 0 {
+                    one = a;
+                } else if a != one {
+                    many = true;
+                }
+            }
+            if !many && one >= 0 {
+                m[pv] = one;
+                found = true;
+            }
+        }
+        for k in gonei {
+            let r = s.res[s.rstart[k]];
+            if m[r] >= 0 {
+                continue;
+            }
+            let v, kc, isk = old_identity(f, s, defk, m, k);
+            if v >= 0 && claimed(m, v) != r {
+                m[r] = v;
+                found = true;
+            }
+        }
+    }
+    for k in consts {
+        let x = ir::Ir::insts()[s.insts[k]];
+        let v, kc, isk = old_identity(f, s, defk, m, k);
+        if !isk || x.op != ir::Op.Iconst || x.imm != kc || x.args.n != 0 {
+            bad += 1;
+        }
+    }
+    // A removed value nothing derived is unused (where one was derived,
+    // the operands say whether its uses took it; the verifier, that what
+    // they took is defined there).
+    for k in gonei {
+        for r in s.rstart[k]..s.rstart[k + 1] {
+            if m[s.res[r]] < 0 && used[s.res[r]] {
+                bad += 1;
+            }
+        }
+    }
+    for t in gonep {
+        let pv = s.params[t];
+        if m[pv] < 0 && used[pv] {
+            bad += 1;
+        }
+    }
+    return bad + simp_operands(f, s, keys, vals, kept, m);
+}
+
+// The operands of the kept instructions (simp_check).
+fn simp_operands(f: i64, s: Snap&, keys: const i64[:], vals: const i64[:], kept: const bool[:], m: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    var bad = 0;
+    for k in 0..s.insts.len {
+        let i = s.insts[k];
+        let x = ir::Ir::insts()[i];
+        let old = s.recs[k];
+        if hm_get(keys, vals, i) < 0 || x.op != old.op {
+            continue;
+        }
+        if x.args.n != old.args.n || x.calls.n != old.calls.n {
+            bad += 1;
+            continue;
+        }
+        var o = s.ostart[k];
+        for j in 0..x.args.n {
+            if !same_operand(m, s.ops[o], ir::at(x.args, j) - vb) {
+                bad += 1;
+            }
+            o += 1;
+        }
+        for c in 0..x.calls.n {
+            let bc = ir::Ir::calls()[x.calls.first + c];
+            let q = s.cstart[k] + c;
+            if bc.dest != s.cdest[q] {
+                bad += 1;
+                o += s.cn[q];
+                continue;
+            }
+            let p = s.pos[bc.dest - fr.bbase];
+            var j = 0;
+            for t in 0..s.cn[q] {
+                if s.pstart[p] + t < s.pstart[p + 1] && kept[s.pstart[p] + t] {
+                    if j >= bc.args.n || !same_operand(m, s.ops[o + t], ir::at(bc.args, j) - vb) {
+                        bad += 1;
+                    }
+                    j += 1;
+                }
+            }
+            if j != bc.args.n {
+                bad += 1;
+            }
+            o += s.cn[q];
+        }
+    }
+    return bad;
+}
