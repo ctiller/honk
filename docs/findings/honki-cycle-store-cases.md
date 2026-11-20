@@ -4,9 +4,8 @@ Language §7.8 (`docs/design/language/07.8-recursion.md`, cycle store
 rule, forwarded parameters, iterative return-root fixpoint) rejects these
 `tests/errors_tc/` cases; `honki check` accepts:
 
-* `cycle_holder_backedge_outlives`, `cycle_holder_growshrink`,
-  `cycle_holder_growshrink_store` (a back edge's holder result holds what
-  the return before it holds)
+* `cycle_holder_growshrink`, `cycle_holder_growshrink_store` (a back
+  edge's holder result holds what the return before it holds)
 * `cycle_store_before_join_funval` (a store relying on a parameter the
   back edge passes a local for, made in a block apply runs)
 * `cycle_read_through_target`, `cycle_read_through_two_pools`
