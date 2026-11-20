@@ -1,14 +1,8 @@
-# honki misses read-back roots in four forms
+# honki misses read-back roots in three forms
 
 Language §9.5 read-back rules (`docs/design/language/09.5-writability.md`)
 and §3.9 (a link's exact root or pool):
 
-* a `T` local in a generic instance where `T` is an `in pool` link,
-  `let t: T = v; xs[0] .= t;` with `v` into another pool, is accepted
-  (`tests/errors_tc/relative_generic_pool_root.honk`):
-  `honki/check/inpool.honk` (`pool_of`) finds no pool for `t`; the
-  same program storing the parameter itself (`xs[0] .= v;`) is
-  accepted too;
 * a handler's state given references into two owned pools and read back
   (rule 6, then rule 2) is taken as pointing into the first
   (`tests/errors_tc/inpool_readback_ambiguous.honk`, accepted);
