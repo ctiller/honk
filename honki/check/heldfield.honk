@@ -178,69 +178,102 @@ fn emptied_steps(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, up: cons
     if blk < 0 { return false; }
     var stmts = hast::List { first: 0, n: 0 };
     match a.nodes[blk].e { Block b => { stmts = b.stmts; }, _ => { return false; } }
-    var i = idx - 1;
+    return emptied_stmts(g, a, src, sh, up, h, nlo, nhi, stmts, idx - 1, 0) == 1;
+}
+
+fn emptied_block(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, up: const i64[:], h: i64, nlo: i64, nhi: i64, blk: i64, depth: i64) -> i64 {
+    if depth > 8 { return -1; }
+    match a.nodes[blk].e {
+        Block b => {
+            if b.keyword { return -1; }
+            for j in 0..b.stmts.n { match a.nodes[hast::at(a, b.stmts, j)].e { Guard _ => { return -1; }, _ => {} } }
+            if b.tail >= 0 {
+                var tsub = 0;
+                match a.nodes[b.tail].e {
+                    Block _ => { tsub = emptied_block(g, a, src, sh, up, h, nlo, nhi, b.tail, depth + 1); },
+                    _ => { if store_call(g, a, b.tail, h, sh.arr, nlo, nhi) || !store_free(a, b.tail, nlo, nhi) { return -1; } },
+                }
+                if tsub != 0 { return tsub; }
+            }
+            return emptied_stmts(g, a, src, sh, up, h, nlo, nhi, b.stmts, b.stmts.n - 1, depth + 1);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Walks stmts[start..=0] backwards: 1 if place up of h is emptied cleanly,
+// -1 if a conflicting store or call blocks it, 0 if neutral. Recurses into
+// unconditional nested blocks (no keyword/guard, §5.1).
+fn emptied_stmts(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, up: const i64[:], h: i64, nlo: i64, nhi: i64, stmts: hast::List, start: i64, depth: i64) -> i64 {
+    if depth > 8 { return -1; }
+    var i = start;
     while i >= 0 {
         let st = hast::at(a, stmts, i);
         match a.nodes[st].e {
+            Block _ => {
+                let sub = emptied_block(g, a, src, sh, up, h, nlo, nhi, st, depth + 1);
+                if sub != 0 { return sub; }
+            },
             Assign x => {
-                if x.lhs.n != 1 || x.rhs.n != 1 { return false; }
+                if x.lhs.n != 1 || x.rhs.n != 1 { return -1; }
                 let l = hast::at(a, x.lhs, 0);
                 let r = hast::at(a, x.rhs, 0);
-                if store_call(g, a, st, h, sh.arr, nlo, nhi) || !store_free(a, r, nlo, nhi) { return false; }
+                if store_call(g, a, st, h, sh.arr, nlo, nhi) || !store_free(a, r, nlo, nhi) { return -1; }
                 let lr = place_root(a, l);
                 // (through a reference, which may name h: a store there)
                 // (through a slice, which may view h's elements: an
                 // untracked store, §5.1)
-                if via_slice(g, a, l) { return false; }
-                if !(lr >= 0 && lr < g.ndecl.len && g.ndecl[lr] == h) && via_reference(g, a, l, x.op == htok::Kind.DotAssign) { return false; }
+                if via_slice(g, a, l) { return -1; }
+                if !(lr >= 0 && lr < g.ndecl.len && g.ndecl[lr] == h) && via_reference(g, a, l, x.op == htok::Kind.DotAssign) { return -1; }
                 if lr >= 0 && lr < g.ndecl.len && g.ndecl[lr] == h {
                     let lp = elem_steps(g, a, src, l);
                     var j = 0;
                     // (an element at an index not constant may be any one)
                     var may = false;
                     while j < lp.len && j < up.len && (lp[j] == up[j] || (lp[j] <= -100 && up[j] == -1) || (lp[j] == -1 && up[j] <= -100)) { may = may || lp[j] == -1 || up[j] == -1; j++; }
-                    if may && (j == lp.len || j == up.len) { return false; }
+                    if may && (j == lp.len || j == up.len) { return -1; }
                     if j == lp.len && j == up.len {
-                        if x.op == htok::Kind.Assign { return ref_free(g, a, src, r); }
+                        if x.op == htok::Kind.Assign { return if ref_free(g, a, src, r) { 1 } else { -1 }; }
                         // (rebound to null, or to a parameter disjoint from h, §5.1, §9.6)
-                        if x.op == htok::Kind.DotAssign { return view_free_lit(a, r) || other_param(g, a, r, h); }
-                        return false;
+                        if x.op == htok::Kind.DotAssign { return if view_free_lit(a, r) || other_param(g, a, r, h) { 1 } else { -1 }; }
+                        return -1;
                     }
                     // (the holder or a part holding the field assigned
                     // whole: what the value gives the field)
-                    if j == lp.len && x.op == htok::Kind.Assign { return ref_free(g, a, src, part_of(g, a, src, r, up[j..])); }
+                    if j == lp.len && x.op == htok::Kind.Assign { return if ref_free(g, a, src, part_of(g, a, src, r, up[j..])) { 1 } else { -1 }; }
                     // (into the field: a store there)
-                    if j == lp.len || j == up.len { return false; }
+                    if j == lp.len || j == up.len { return -1; }
                 }
             },
             VarDecl vd => {
                 // (a declaration between, binding nothing of h through
                 // which a reference could be stored there, calling nothing
                 // that may store into it)
-                if store_call(g, a, st, h, sh.arr, nlo, nhi) { return false; }
+                if store_call(g, a, st, h, sh.arr, nlo, nhi) { return -1; }
                 for qi in 0..vd.inits.n {
                     let y = hast::at(a, vd.inits, qi);
-                    if !store_free(a, y, nlo, nhi) { return false; }
+                    if !store_free(a, y, nlo, nhi) { return -1; }
                     let y0 = strip_excl(a, unamp(a, y));
                     let r = place_root(a, y0);
                     if r < 0 || r >= g.ndecl.len || g.ndecl[r] != h { continue; }
                     // (a reference to h's storage, through which a view may
                     // be stored there; a copy of a part of it: only one
                     // holding a writable reference or view may, §5.1)
-                    if g.nty[y] < 0 { return false; }
-                    if y0 != y || g.nref[y] { if holds_view(g, settle(g, g.nty[y])) { return false; } }
-                    else if writes_views(g, settle(g, g.nty[y]), 0) { return false; }
+                    if g.nty[y] < 0 { return -1; }
+                    if y0 != y || g.nref[y] { if holds_view(g, settle(g, g.nty[y])) { return -1; } }
+                    else if writes_views(g, settle(g, g.nty[y]), 0) { return -1; }
                 }
             },
             // (a nested function's declaration runs nothing: only an
             // invocation may store, §5.1, §7.5)
-            DeclStmt ds => { match a.decls[ds.decl].d { Fn _ => {}, _ => { return false; } } },
+            DeclStmt ds => { match a.decls[ds.decl].d { Fn _ => {}, _ => { return -1; } } },
             // (any other statement: no store, nor a call that may store, §5.1)
-            _ => { if store_call(g, a, st, h, sh.arr, nlo, nhi) || !store_free(a, st, nlo, nhi) { return false; } },
+            _ => { if store_call(g, a, st, h, sh.arr, nlo, nhi) || !store_free(a, st, nlo, nhi) { return -1; } },
         }
         i--;
     }
-    return false;
+    return 0;
 }
 
 // Whether e makes a value holding no reference: `[]`, a string literal,
