@@ -1,0 +1,118 @@
+// Demand: the A64 simulator (honkc/be/a64/sim*.honk), the machine aarch64
+// code of honk's own backend runs on where no aarch64 hardware or
+// qemu-aarch64 is (honkc/be/README.md): be/a64's isel tests and `honkc
+// test --backend a64`. It knows nothing of be/a64: it loads an ELF
+// executable's PT_LOAD segments, finds symbols in its .symtab and decodes
+// each instruction word from memory by the Arm Architecture Reference
+// Manual's encoding tables (A64 base and scalar FP instructions), with the
+// manual's pseudocode for each. An instruction it does not know stops the
+// run (OUT_UNDECODED), naming nothing it guessed.
+//
+// Registers: X0..X30, SP (kept apart; number 31 reads as SP or ZR as each
+// encoding says), V0..V31 (their low 64 bits), NZCV.
+//
+// Memory is paged (PAGE bytes): an address is mapped when it lies in a
+// reservation (reserve: the ELF's segments, a stack, a host's regions),
+// whose pages are committed, zeroed, when first touched, so reserving a
+// large region costs nothing until it is used. An access outside every
+// reservation is a fault: the run stops with TRAP_STK_OVF when the address
+// lies within 64 KiB below the stack load made, else TRAP_HEAP_OOB, the
+// address in r[R_FAULT]. Committing more than r[R_MEMMAX] bytes stops it
+// with OUT_NOMEM.
+//
+// Host calls: HLT #imm16 stops the run with OUT_HOST, the immediate in
+// r[R_HOST] and pc at the next word; a host serves the call (reading the
+// registers and memory, writing results) and resumes. Returns: the run
+// stops with OUT_RETURNED when pc reaches an address in [RETURN_TO,
+// RETURN_END), which a host uses as the link register of the frames it
+// starts (each its own address).
+namespace a64sim;
+
+// How a run ends (else a trap's code: a UDF's or BRK's immediate).
+let OUT_RETURNED: i64 = 0;   // pc reached [RETURN_TO, RETURN_END)
+let OUT_FUEL: i64 = 256;   // ran out of steps
+let OUT_UNDECODED: i64 = 300;   // an instruction it does not know
+let OUT_HOST: i64 = 301;   // HLT #imm16: a host call
+let OUT_NOMEM: i64 = 302;   // committing a page would pass mem_max
+let TRAP_STK_OVF: i64 = 251;
+let TRAP_HEAP_OOB: i64 = 252;
+
+// The stack load makes (its top and size) and the return addresses.
+let STACK_TOP: u64 = 0x7000_0000;
+let STACK_SIZE: i64 = 1 << 20;
+let RETURN_TO: u64 = 0x5eed_0000;
+let RETURN_END: u64 = 0x5eed_1000;
+
+let PAGE_BITS: u64 = 16;
+let PAGE: i64 = 1 << 16;
+
+// The registers and the run's scalars, by index in Sim.r (one array, so
+// that the decoder's functions take few arguments): X0..X30, SP, V0..V31,
+// the flags N, Z, C, V (0 or 1), PC, then FAULT (the address a faulting
+// access touched), WORD (the instruction being run), HOST (OUT_HOST's
+// immediate), STEPS (the instructions run, in all), STACK (the stack load
+// reserves below STACK_TOP), MEMMAX and PAGES (the bytes it may commit and
+// the pages it has).
+let R_SP: i64 = 31;
+let V0: i64 = 32;
+let R_N: i64 = 64;
+let R_Z: i64 = 65;
+let R_C: i64 = 66;
+let R_V: i64 = 67;
+let R_PC: i64 = 68;
+let R_FAULT: i64 = 69;
+let R_WORD: i64 = 70;
+let R_HOST: i64 = 71;
+let R_STEPS: i64 = 72;
+let R_STACK: i64 = 73;
+let R_MEMMAX: i64 = 74;
+let R_PAGES: i64 = 75;
+let NREGS: i64 = 76;
+let TLB_SIZE: i64 = 1024;
+
+root struct Sim {
+    r: u64[>..] = [],   // by R_* index
+    stop: i64 = -1,   // set when an instruction ends the run
+    mem: u8[>..] = [],   // the committed pages
+    tab: i64[>..] = [],   // a direct-mapped TLB (TLB_SIZE entries: page + 1, offset), then the committed pages' hash table (slots of page + 1, 0 empty, and offset)
+    res: u64[>..] = [],   // reservations: lo, hi
+    traps: i64[>..] = [],   // the trap table (.honk_traps): address, code
+}
+
+// Sizes r and tab (load does when r is empty): a stack of stack_size bytes
+// and at most mem_max bytes committed.
+fn setup(s: Sim&, stack_size: i64, mem_max: i64);
+
+// Loads the executable's segments (each reserved), reserves the stack
+// [STACK_TOP - r[R_STACK], STACK_TOP) and reads the trap table. Leaves why
+// empty when it worked, else says why not.
+fn load(s: Sim&, elf: const u8[:], why: u8[>..]&);
+
+// The address and size of the named section of elf, or 0, 0.
+fn section(elf: const u8[:], name: const u8[:]) -> u64, i64;
+
+// The value of the named symbol in elf's .symtab, and whether there is one.
+fn symbol(elf: const u8[:], name: const u8[:]) -> u64, bool;
+
+// Maps the size bytes from lo (page-aligned outward), uncommitted.
+fn reserve(s: Sim&, lo: u64, size: i64);
+
+// Whether the n bytes at addr are all mapped.
+fn mapped(s: Sim&, addr: u64, n: i64) -> bool;
+
+// The n (1..8) bytes at addr, little-endian; a fault sets stop and gives 0.
+fn read(s: Sim&, addr: u64, n: i64) -> u64;
+
+// Writes the low n (1..8) bytes of x at addr; a fault sets stop.
+fn write(s: Sim&, addr: u64, n: i64, x: u64);
+
+// Appends the n bytes at addr to out, or writes b at addr: false (stop
+// set) if a byte is not mapped.
+fn bytes_at(s: Sim&, addr: u64, n: i64, out: u8[>..]&) -> bool;
+fn put_bytes(s: Sim&, addr: u64, b: const u8[:]) -> bool;
+
+// Runs from pc with X30 = RETURN_TO (run), or with the registers as they
+// are (proceed), until pc reaches [RETURN_TO, RETURN_END), an instruction
+// stops it or `fuel` steps pass: the outcome (OUT_*, or a trap's code).
+fn run(s: Sim&, fuel: i64) -> i64;
+fn proceed(s: Sim&, fuel: i64) -> i64;

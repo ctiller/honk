@@ -102,12 +102,15 @@ compiler's `run`); every check states its oracle.
 | `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
 | `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
 | `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |
-| `be/a64/test_isel.honk` | IR interpreter vs an A64 simulator decoding the words; ld.lld + llvm-objdump-20 |
+| `be/a64/test_isel.honk` | IR interpreter vs the A64 simulator (`be/a64/sim*.honk`, decoding the words independently of the encoder); ld.lld + llvm-objdump-20 |
+| `honkc test --backend a64` | acceptance suite on the A64 simulator; runtime calls are `HLT #k` stubs served by `be/a64/simhost*.honk` |
 | `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
 | `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
 
 This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`:
-aarch64 code runs only in the test simulator until one is available.
+aarch64 code runs on the A64 simulator (`be/a64/sim*.honk`) until one is
+available; `--backend a64` runs the acceptance suite there, with the
+runtime's `gs_*` functions served by the host (`be/a64/simhost*.honk`).
 End to end, `honkc test` with the native backend selected runs the
 acceptance suite (the contract), as the C backend does today.
 
@@ -119,7 +122,7 @@ validation comes first, proved passes later. Work here keeps that open:
 
 * **Formal semantics per level.** `be/ir`'s interpreter is the IR's
   executable semantics (to go to Lean as `honki` does, via `honkic`); the
-  A64 simulator in `be/a64`'s tests is the seed of a machine model.
+  A64 simulator (`be/a64/sim*.honk`) is the seed of a machine model.
 * **Small passes, each with a validator.** `be/ra`'s checker validates
   register allocation; isel and `be/opt` get the same (symbolic
   per-block equivalence, facts justified at each use).
@@ -135,4 +138,5 @@ validation comes first, proved passes later. Work here keeps that open:
   prove. This axis is independent of which evidence tiers facts may come
   from (`docs/findings/optimization-levels-evidence.md`).
 * **Differential testing now.** Each program in the acceptance suite run
-  under `honki` and under `--backend ir` and `--backend x64` agrees.
+  under `honki` and under `--backend ir`, `--backend x64` and
+  `--backend a64` agrees.

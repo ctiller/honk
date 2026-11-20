@@ -1,0 +1,662 @@
+// The runtime functions the simulator's host serves (simhost.honk), as
+// the C runtime (crates/honk0/src/runtime) does them and as be/lower's
+// host (host.honk) serves them to the IR interpreter, whose text
+// formatting, float conversions and messages this reuses: memory, output,
+// formatting, failed checks, catch frames, exits, atomics, the data
+// stacks and native stacks, byte search. Exact numbers and math:
+// simhost_x.honk; threads and queues: simhost_thr.honk; slice pools'
+// span trees: simhost_sp.honk, simhost_sp2.honk.
+namespace a64host;
+import demand.be_a64_host;
+import demand.be_a64_sim;
+import be.a64.sim;
+import be.lower.host;
+import binary;
+import .simhost;
+import .simhost_thr;
+import .simhost_x;
+import .simhost_sp2;
+
+// The runtime functions served, each by its index here (rt_code).
+let RT_NAMES: const u8[:][71] = [
+    "gs_ir_memcpy", "gs_ir_memmove", "gs_ir_memset", "gs_ir_memeq", "gs_out_bytes", "gs_err_bytes",
+    "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_bool", "gs_fmt_f64", "gs_fmt_f32", "gs_fmt_quoted",
+    "gs_ir_f2iwrap", "gs_ir_f2ichk", "gs_ir_f2uchk", "fmod", "fmodf", "gs_ovf", "gs_ovf_neg",
+    "gs_divfail", "gs_divovf", "gs_idxfail", "gs_checkfail", "gs_abort", "gs_checkfail_msg",
+    "gs_abort_msg", "gs_contract_fail", "gs_asfail_i", "gs_asfail_u", "gs_exit", "gs_os_exit",
+    "gs_os_arg_count", "gs_os_arg", "gs_catch_push", "_setjmp", "gs_catch_depth", "gs_catch_end",
+    "gs_caught_kind", "gs_caught_arg", "gs_caught_msg", "gs_caught_fail_kind", "gs_atomic_written",
+    "gs_ir_atomic_load", "gs_ir_atomic_cas", "gs_ir_dstack", "gs_stack_check", "gs_on_stack",
+    "gs_find_any", "gs_find_pair", "gs_ir_thread_spawn", "gs_ir_thread_stacks",
+    "gs_ir_thread_stacks_free", "gs_thread_wait", "gs_free_msg", "gs_ir_free", "gs_qinit",
+    "gs_qput", "gs_qget", "gs_qpoll", "gs_qwait", "gs_qlimit", "gs_qfree", "gs_trim_memory",
+    "gs_os_write_stdout", "gs_os_sleep_ms", "gs_os_time_ns", "gs_os_clock_ns", "gs_os_getenv",
+    "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow",
+];
+let FIRST_THR: i64 = 49;   // RT_NAMES from gs_ir_thread_spawn to FIRST_OS are simhost_thr.honk's
+let FIRST_OS: i64 = 62;   // the platform's, from gs_trim_memory (serve_os)
+let FIRST_SP: i64 = 68;   // slice pools' span trees (simhost_sp.honk)
+let EPOCH_NS: i64 = 1_700_000_000_000_000_000;   // the wall clock's start
+let RT_X: i64 = 100;   // exact numbers and math (simhost_x.honk), served by name
+
+// A runtime function's code, -1 if the host does not serve it.
+fn rt_code(name: const u8[:]) -> i64 {
+    for k in 0..RT_NAMES.len {
+        if RT_NAMES[k] == name {
+            return k;
+        }
+    }
+    return if lower::x_has(name) {
+        RT_X
+    } else {
+        -1
+    };
+}
+
+fn served(name: const u8[:]) -> bool {
+    return rt_code(name) >= 0;
+}
+
+fn sx(v: u64) -> i64 {
+    return v as! i64;
+}
+
+// --- memory -------------------------------------------------------------------------------
+
+// Copies n bytes from src to dst (they may overlap): false if one is not mapped.
+fn copy(s: a64sim::Sim&, dst: u64, src: u64, n: i64) -> bool {
+    if n <= 0 {
+        return true;
+    }
+    if !a64sim::mapped(s, src, n) || !a64sim::mapped(s, dst, n) {
+        return false;
+    }
+    var buf: u8[>..] = [];
+    var done = 0;
+    while done < n {
+        let k = if n - done < 1 << 20 {
+            n - done
+        } else {
+            1 << 20
+        };
+        buf.clear();
+        // An overlapping copy upward goes from the end.
+        let at = if dst > src && dst - src < (n as! u64) {
+            n - done - k
+        } else {
+            done
+        };
+        a64sim::bytes_at(s, src + (at as! u64), k, buf);
+        a64sim::put_bytes(s, dst + (at as! u64), buf);
+        done += k;
+    }
+    return true;
+}
+
+fn fill(s: a64sim::Sim&, dst: u64, c: u8, n: i64) -> bool {
+    if n <= 0 {
+        return true;
+    }
+    if !a64sim::mapped(s, dst, n) {
+        return false;
+    }
+    var buf: u8[>..] = [];
+    let chunk = if n < 1 << 16 {
+        n
+    } else {
+        1 << 16
+    };
+    buf.resize(chunk, c);
+    var done = 0;
+    while done < n {
+        let k = if n - done < chunk {
+            n - done
+        } else {
+            chunk
+        };
+        a64sim::put_bytes(s, dst + (done as! u64), buf[..k]);
+        done += k;
+    }
+    return true;
+}
+
+fn same(s: a64sim::Sim&, a: u64, b: u64, n: i64) -> bool {
+    var x: u8[>..] = [];
+    var y: u8[>..] = [];
+    var done = 0;
+    while done < n {
+        let k = if n - done < 1 << 16 {
+            n - done
+        } else {
+            1 << 16
+        };
+        x.clear();
+        y.clear();
+        a64sim::bytes_at(s, a + (done as! u64), k, x);
+        a64sim::bytes_at(s, b + (done as! u64), k, y);
+        if x != y {
+            return false;
+        }
+        done += k;
+    }
+    return true;
+}
+
+// gs_bld_append: text appended to the resizable u8 array whose header is
+// at hdr, on the data stack whose top's address is stk.
+fn append_to(s: a64sim::Sim&, h: Host&, hdr: u64, stk: u64, text: const u8[:]) -> i64 {
+    if !a64sim::mapped(s, hdr, 16) || !a64sim::mapped(s, stk, 8) {
+        return host_fail(s, h, "a header out of memory");
+    }
+    let top = a64sim::read(s, stk, 8);
+    if !a64sim::mapped(s, top, text.len) || !a64sim::put_bytes(s, top, text) {
+        return host_fail(s, h, "a data stack is full");
+    }
+    a64sim::write(s, stk, 8, top + (text.len as! u64));
+    let len = a64sim::read(s, hdr + 8, 8);
+    a64sim::write(s, hdr + 8, 8, len + (text.len as! u64));
+    return GO;
+}
+
+// The text t written at buf, its length the result.
+fn put_text(s: a64sim::Sim&, h: Host&, buf: u64, t: const u8[:], res: u64[>..]&) -> i64 {
+    if !a64sim::mapped(s, buf, t.len) || !a64sim::put_bytes(s, buf, t) {
+        return host_fail(s, h, "text out of memory");
+    }
+    res.push(t.len as! u64);
+    return GO;
+}
+
+// --- formatting ------------------------------------------------------------------------
+
+fn quoted(s: a64sim::Sim&, h: Host&, a: const u64[:], res: u64[>..]&) -> i64 {
+    let n = sx(a[2]);
+    var raw: u8[>..] = [];
+    if n > 0 && (!a64sim::mapped(s, a[1], n) || !a64sim::bytes_at(s, a[1], n, raw)) {
+        return host_fail(s, h, "text out of memory");
+    }
+    var t: u8[>..] = [];
+    t.push('"');
+    let hex = "0123456789abcdef";
+    for c in raw {
+        if c == '"' {
+            t.append("\\\"");
+        } else if c == '\\' {
+            t.append("\\\\");
+        } else if c == '\n' {
+            t.append("\\n");
+        } else if c == '\r' {
+            t.append("\\r");
+        } else if c == '\t' {
+            t.append("\\t");
+        } else if c < 0x20 || c > 0x7e {
+            t.append("\\x");
+            t.push(hex[(c >> 4) as i64]);
+            t.push(hex[(c & 15) as i64]);
+        } else {
+            t.push(c);
+        }
+    }
+    t.push('"');
+    return put_text(s, h, a[0], t, res);
+}
+
+fn as_fail_f(s: a64sim::Sim&, h: Host&, why: const u8[:], bits: u64, is32: bool, tname: const u8[:], file: u64, line: u64) -> i64 {
+    fail_kind(h, 6, lower::f64_at(bits) as! i64, 0, 0);
+    var t: u8[>..] = [];
+    format(t, f"as conversion {why}: ");
+    if is32 {
+        lower::float_text(binary::bits_of_f32(lower::f64_at(bits) as f32), true, t);
+    } else {
+        lower::float_text(bits, false, t);
+    }
+    format(t, f" as {tname}");
+    return fail(s, h, t, file, line);
+}
+
+// gs_ir_f2ichk(d, f32, lo, hi, type, file, line), gs_ir_f2uchk(d, f32, file, line).
+fn f2chk(s: a64sim::Sim&, h: Host&, signed: bool, a: const u64[:], res: u64[>..]&) -> i64 {
+    let d = lower::f64_at(a[0]);
+    let is32 = a[1] != 0;
+    var tname: u8[>..] = [];
+    if signed {
+        let lo = sx(a[2]);
+        let hi = sx(a[3]);
+        c_text(s, a[4], tname);
+        var ok = d >= -9223372036854775808.0 && d < 9223372036854775808.0;
+        var v: i64 = 0;
+        if ok {
+            v = d as! i64;
+            ok = v >= lo && v <= hi;
+        }
+        if ok && v != d {
+            return as_fail_f(s, h, "changes the value", a[0], is32, tname, a[5], a[6]);
+        }
+        if !ok {
+            return as_fail_f(s, h, "out of range", a[0], is32, tname, a[5], a[6]);
+        }
+        res.push(v as! u64);
+        return GO;
+    }
+    tname.append("u64");
+    if !(d >= 0.0 && d < 18446744073709551616.0) {
+        return as_fail_f(s, h, "out of range", a[0], is32, tname, a[2], a[3]);
+    }
+    let u = d as! u64;
+    if u != d {
+        return as_fail_f(s, h, "changes the value", a[0], is32, tname, a[2], a[3]);
+    }
+    res.push(u);
+    return GO;
+}
+
+// --- failed checks -----------------------------------------------------------------------
+
+fn check_failed(s: a64sim::Sim&, h: Host&, c: i64, a: const u64[:]) -> i64 {
+    var t: u8[>..] = [];
+    if c == 17 {
+        fail_kind(h, 4, 0, 0, 0);
+        format(t, f"integer overflow: {sx(a[0])} ");
+        c_text(s, a[1], t);
+        format(t, f" {sx(a[2])} at ");
+        c_text(s, a[3], t);
+        return fail(s, h, t, a[4], a[5]);
+    }
+    if c == 18 {
+        fail_kind(h, 4, 0, 0, 0);
+        format(t, f"integer overflow: -({sx(a[0])}) at ");
+        c_text(s, a[1], t);
+        return fail(s, h, t, a[2], a[3]);
+    }
+    if c == 19 {
+        fail_kind(h, 5, 0, 0, 0);
+        return fail(s, h, "division by zero", a[0], a[1]);
+    }
+    if c == 20 {
+        fail_kind(h, 4, 0, 0, 0);
+        return fail(s, h, "integer overflow in division", a[0], a[1]);
+    }
+    if c == 21 {
+        fail_kind(h, 1, sx(a[0]), sx(a[1]), 0);
+        format(t, f"index {sx(a[0])} out of bounds (length {sx(a[1])})");
+        return fail(s, h, t, a[2], a[3]);
+    }
+    if c == 22 {
+        fail_kind(h, sx(a[0]) & 0xffffffff, sx(a[1]), sx(a[2]), sx(a[3]));
+        return fail(s, h, lower::err_msg(a[4]), a[5], a[6]);
+    }
+    if c == 23 {
+        let e = sx(a[0]) & 0xffffffff;
+        // GS_FAIL_KIND of the error (impl_core.rs gs_abort).
+        let k = if e == 0 {
+            3
+        } else if e == 1 || e == 20 || e == 6 || e == 7 || e == 15 || e == 21 {
+            2
+        } else if e == 2 || e == 14 {
+            6
+        } else if e == 3 {
+            8
+        } else {
+            0
+        };
+        fail_kind(h, k, 0, 0, 0);
+        return fail(s, h, lower::err_msg(a[0]), a[1], a[2]);
+    }
+    if c == 24 || c == 25 || c == 26 {
+        if c == 24 {
+            fail_kind(h, sx(a[0]) & 0xffffffff, sx(a[1]), sx(a[2]), sx(a[3]));
+        } else if c == 26 {
+            fail_kind(h, 8, 0, 0, 0);
+        }
+        let at = if c == 24 {
+            4
+        } else {
+            0
+        };
+        let n = sx(a[at + 1]);
+        if n > 0 && a64sim::mapped(s, a[at], n) {
+            a64sim::bytes_at(s, a[at], n, t);
+        }
+        return fail(s, h, t, a[at + 2], a[at + 3]);
+    }
+    // gs_asfail_i, gs_asfail_u
+    fail_kind(h, 6, sx(a[1]), 0, 0);
+    t.append("as conversion ");
+    c_text(s, a[0], t);
+    if c == 27 {
+        format(t, f": {sx(a[1])} as ");
+    } else {
+        format(t, f": {a[1]} as ");
+    }
+    c_text(s, a[2], t);
+    return fail(s, h, t, a[3], a[4]);
+}
+
+// --- byte search (impl_fmt.rs gs_scan_any, gs_scan_pair) -------------------------------
+
+// A ByteSet (gs_byteset): its members, kind and invert.
+fn byte_set(s: a64sim::Sim&, at: u64, members: u8[>..]&) -> i64, bool {
+    a64sim::bytes_at(s, at, 256, members);
+    return a64sim::read(s, at + 256, 1) as! i64, a64sim::read(s, at + 257, 1) != 0;
+}
+
+fn scan_any(p: const u8[:], set: const u8[:], kind: i64, invert: bool) -> i64 {
+    if p.len <= 0 {
+        return -1;
+    }
+    if kind == 0 {
+        return if invert {
+            0
+        } else {
+            -1
+        };
+    }
+    for i in 0..p.len {
+        if set[p[i] as i64] != 0 {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn find(s: a64sim::Sim&, h: Host&, pair: bool, a: const u64[:], res: u64[>..]&) -> i64 {
+    let n = sx(a[1]);
+    var p: u8[>..] = [];
+    if n > 0 && (!a64sim::mapped(s, a[0], n) || !a64sim::bytes_at(s, a[0], n, p)) {
+        return host_fail(s, h, "a search out of memory");
+    }
+    var sa: u8[>..] = [];
+    let set_at = if pair {
+        a[4]
+    } else {
+        a[2]
+    };
+    if !a64sim::mapped(s, a[2], 258) || !a64sim::mapped(s, set_at, 258) {
+        return host_fail(s, h, "a byte set out of memory");
+    }
+    let ka, ia = byte_set(s, a[2], sa);
+    if !pair {
+        res.push(scan_any(p, sa, ka, ia) as! u64);
+        return GO;
+    }
+    var sb: u8[>..] = [];
+    let kb, ib = byte_set(s, a[4], sb);
+    let d = sx(a[3]);
+    var r = -1;
+    let np = n - d;
+    if d < 0 || d >= n {
+        r = -1;
+    } else if ka == 0 {
+        r = if ia {
+            scan_any(p[d..], sb, kb, ib)
+        } else {
+            -1
+        };
+    } else if kb == 0 {
+        r = if ib {
+            scan_any(p[..np], sa, ka, ia)
+        } else {
+            -1
+        };
+    } else {
+        for i in 0..np {
+            if sa[p[i] as i64] & sb[p[i + d] as i64] != 0 {
+                r = i;
+                break;
+            }
+        }
+    }
+    res.push(r as! u64);
+    return GO;
+}
+
+// --- serving --------------------------------------------------------------------------
+
+// Serves the call of runtime function code c (rt_code of name) on args a,
+// its results to res.
+fn serve(s: a64sim::Sim&, h: Host&, xs: lower::XState&, c: i64, name: const u8[:], a: const u64[:], res: u64[>..]&) -> i64 {
+    if c == RT_X {
+        return serve_x(s, h, xs, name, a, res);
+    }
+    if c >= FIRST_SP {
+        return serve_sp(s, h, c, a, res);
+    }
+    if c >= FIRST_OS {
+        return serve_os(s, h, c, a, res);
+    }
+    if c >= FIRST_THR {
+        return serve_thr(s, h, c, a, res);
+    }
+    if c <= 1 {
+        if !copy(s, a[0], a[1], sx(a[2])) {
+            return host_fail(s, h, "memcpy out of memory");
+        }
+        res.push(a[0]);
+        return GO;
+    }
+    if c == 2 {
+        if !fill(s, a[0], (a[1] & 255) as! u8, sx(a[2])) {
+            return host_fail(s, h, "memset out of memory");
+        }
+        res.push(a[0]);
+        return GO;
+    }
+    if c == 3 {
+        let n = sx(a[2]);
+        if n > 0 && (!a64sim::mapped(s, a[0], n) || !a64sim::mapped(s, a[1], n)) {
+            return host_fail(s, h, "memeq out of memory");
+        }
+        res.push(if n <= 0 || same(s, a[0], a[1], n) {
+            1
+        } else {
+            0
+        });
+        return GO;
+    }
+    if c == 4 || c == 5 {
+        let n = sx(a[1]);
+        if n > 0 && !a64sim::mapped(s, a[0], n) {
+            return host_fail(s, h, "output out of memory");
+        }
+        if n > 0 {
+            if c == 4 {
+                a64sim::bytes_at(s, a[0], n, h.out);
+            } else {
+                a64sim::bytes_at(s, a[0], n, h.err);
+            }
+        }
+        return GO;
+    }
+    if c >= 6 && c <= 10 {
+        var t: u8[>..] = [];
+        if c == 6 {
+            format(t, f"{sx(a[1])}");
+        } else if c == 7 {
+            format(t, f"{a[1]}");
+        } else if c == 8 {
+            t.append(if a[1] != 0 {
+                "true"
+            } else {
+                "false"
+            });
+        } else {
+            lower::float_text(a[1], c == 10, t);
+        }
+        return put_text(s, h, a[0], t, res);
+    }
+    if c == 11 {
+        return quoted(s, h, a, res);
+    }
+    if c == 12 {
+        res.push(lower::f2iwrap(lower::f64_at(a[0])) as! u64);
+        return GO;
+    }
+    if c == 13 || c == 14 {
+        return f2chk(s, h, c == 13, a, res);
+    }
+    if c == 15 {
+        res.push(binary::bits_of_f64(lower::f64_at(a[0]) % lower::f64_at(a[1])));
+        return GO;
+    }
+    if c == 16 {
+        let x = binary::f32_of_bits(a[0] as! u32);
+        let y = binary::f32_of_bits(a[1] as! u32);
+        res.push(binary::bits_of_f32(x % y));
+        return GO;
+    }
+    if c >= 17 && c <= 28 {
+        return check_failed(s, h, c, a);
+    }
+    if c == 29 || c == 30 {
+        h.status = sx(a[0]) & 255;
+        return ENDED;
+    }
+    if c == 31 {
+        res.push(1);
+        return GO;
+    }
+    if c == 32 {
+        if a[0] == 0 {
+            return append_to(s, h, a[1], a[2], "main");
+        }
+        return GO;
+    }
+    return serve_catch(s, h, c, a, res);
+}
+
+// Catch frames, atomics, stacks and byte search (RT_NAMES 33..48).
+fn serve_catch(s: a64sim::Sim&, h: Host&, c: i64, a: const u64[:], res: u64[>..]&) -> i64 {
+    if c == 33 {
+        if h.ncatch >= CATCH_MAX {
+            h.err.append("honk runtime error: too many nested with Abort or with Check regions\n");
+            h.status = EXIT_RUNTIME_ERROR;
+            return ENDED;
+        }
+        res.push(catch_push(h, (a[0] & 0xffff_ffff) != 0));
+        return GO;
+    }
+    if c == 34 {
+        if !catch_set(s, h, a[0]) {
+            return host_fail(s, h, "_setjmp of no catch frame");
+        }
+        res.push(0);
+        return GO;
+    }
+    if c == 35 {
+        res.push(h.ncatch as! u64);
+        return GO;
+    }
+    if c == 36 {
+        let d = sx(a[0]);
+        if d >= 0 && h.ncatch > d {
+            h.ncatch = d;
+        }
+        return GO;
+    }
+    if c == 37 || c == 40 {
+        res.push((if c == 37 {
+            h.caught_k
+        } else {
+            h.caught_fail_k
+        }) as! u64);
+        return GO;
+    }
+    if c == 38 {
+        let i = sx(a[0]);
+        res.push(if i >= 0 && i < 3 {
+            h.caught_a[i] as! u64
+        } else {
+            0
+        });
+        return GO;
+    }
+    if c == 39 {
+        var t: u8[>..] = [];
+        t.append(h.caught[h.caught_from..h.caught_from + h.caught_n]);
+        return append_to(s, h, a[0], a[1], t);
+    }
+    if c == 41 {
+        return GO;
+    }
+    if c == 42 || c == 43 {
+        let n = sx(a[1]);
+        if n < 1 || n > 8 || !a64sim::mapped(s, a[0], n) {
+            return host_fail(s, h, "an atomic out of memory");
+        }
+        let x = a64sim::read(s, a[0], n);
+        if c == 42 {
+            res.push(x);
+            return GO;
+        }
+        let m: u64 = if n == 8 {
+            0xffff_ffff_ffff_ffff
+        } else {
+            ((1 as u64) << ((8 * n) as! u64)) - 1
+        };
+        if x == a[2] & m {
+            a64sim::write(s, a[0], n, a[3]);
+            res.push(1);
+        } else {
+            res.push(0);
+        }
+        return GO;
+    }
+    if c == 44 {
+        res.push(take_va(s, h, sx(a[0]), 0));
+        return GO;
+    }
+    if c == 45 {
+        if s.r[a64sim::R_SP] < h.limit {
+            fail_kind(h, 7, 0, 0, 0);
+            return fail(s, h, "native call stack overflow", 0, 0);
+        }
+        return GO;
+    }
+    if c == 46 {
+        return on_stack(s, h, sx(a[0]), a[1], a[2]);
+    }
+    return find(s, h, c == 48, a, res);
+}
+
+// The platform's functions be/lower calls only in machine code (its
+// NATIVE_EXTERNS). The simulated machine has an environment of its own:
+// no environment variables, clocks that advance a nanosecond an
+// instruction and as far as each sleep asks (the monotonic one from 0,
+// the wall clock from EPOCH_NS), a sleep that lets the other threads run
+// first, and data stacks whose unused pages trimming has nothing to give
+// back for.
+fn serve_os(s: a64sim::Sim&, h: Host&, c: i64, a: const u64[:], res: u64[>..]&) -> i64 {
+    if c == 62 {
+        res.push(1);
+        return GO;
+    }
+    if c == 63 {
+        let n = sx(a[1]);
+        if n > 0 && (!a64sim::mapped(s, a[0], n) || !a64sim::bytes_at(s, a[0], n, h.out)) {
+            return host_fail(s, h, "output out of memory");
+        }
+        return GO;
+    }
+    if c == 64 {
+        // The other threads that can run go first.
+        if sx(a[0]) > 0 && sx(a[0]) < 1 << 40 {
+            h.slept += sx(a[0]) * 1000000;
+        }
+        if h.ts.len > 1 {
+            yield_now(s, h);
+            return JUMPED;
+        }
+        return GO;
+    }
+    if c == 65 || c == 66 {
+        let t = (s.r[a64sim::R_STEPS] as! i64) + h.slept;
+        res.push((if c == 65 {
+            EPOCH_NS + t
+        } else {
+            t
+        }) as! u64);
+        return GO;
+    }
+    res.push(0);
+    return GO;
+}

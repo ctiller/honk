@@ -1,0 +1,495 @@
+// A small A64 instruction-level simulator (demand/be_a64_sim.honk), the
+// oracle the a64 selector's tests run linked executables on and the
+// machine `honkc test --backend a64` runs programs on. It knows nothing of
+// be/a64: it loads an ELF executable's PT_LOAD segments, finds symbols in
+// its .symtab and decodes each instruction word from memory by the Arm
+// Architecture Reference Manual's encoding tables (A64 base and FP
+// instructions), covering the instructions the selector emits
+// (sim_int.honk, sim_fp.honk). Anything else stops the run as
+// undecodable, naming the word. This file: loading, paged memory, the
+// run loop and the top of the decoder.
+namespace a64sim;
+import binary;
+import demand.be_a64_sim;
+import .sim_int;
+import .sim_fp;
+
+let PAGE_MASK: u64 = 0xffff;
+let HASH0: i64 = 2 * TLB_SIZE;   // where tab's hash table starts
+
+// Reads n little-endian bytes of b at off.
+fn le(b: const u8[:], off: i64, n: i64) -> u64 {
+    var x: u64 = 0;
+    for k in 0..n {
+        x |= (b[off + k] as u64) << ((8 * k) as! u64);
+    }
+    return x;
+}
+
+// Loads the executable's segments, a fresh stack and the trap table.
+// Empty when it worked, else why not.
+fn load(s: Sim&, elf: const u8[:], why: u8[>..]&) {
+    if s.r.len == 0 {
+        setup(s, STACK_SIZE, 1 << 30);
+    }
+    if elf.len < 64 || elf[..4] != "\x7fELF" || le(elf, 18, 2) != 183 {
+        why.append("not an aarch64 ELF file");
+        return;
+    }
+    let phoff = le(elf, 32, 8) as! i64;
+    let phentsize = le(elf, 54, 2) as! i64;
+    let phnum = le(elf, 56, 2) as! i64;
+    for k in 0..phnum {
+        let h = phoff + k * phentsize;
+        if le(elf, h, 4) != 1 {
+            continue;
+        }
+        let off = le(elf, h + 8, 8) as! i64;
+        let vaddr = le(elf, h + 16, 8);
+        let filesz = le(elf, h + 32, 8) as! i64;
+        let memsz = le(elf, h + 40, 8) as! i64;
+        reserve(s, vaddr, memsz);
+        if !put_bytes(s, vaddr, elf[off..off + filesz]) {
+            why.append("a segment does not fit the simulator's memory");
+            return;
+        }
+    }
+    let stack = s.r[R_STACK] as! i64;
+    reserve(s, STACK_TOP - (stack as! u64), stack);
+    let base, size = section(elf, ".honk_traps");
+    for k in 0..size / 16 {
+        let a = base + ((16 * k) as! u64);
+        s.traps.push(read(s, a, 8) as! i64);
+        s.traps.push(read(s, a + 8, 8) as! i64);
+    }
+}
+
+fn setup(s: Sim&, stack_size: i64, mem_max: i64) {
+    if s.r.len < NREGS {
+        s.r.resize(NREGS, 0);
+    }
+    s.r[R_STACK] = stack_size as! u64;
+    s.r[R_MEMMAX] = mem_max as! u64;
+    if s.tab.len == 0 {
+        s.tab.resize(HASH0 + 2 * 1024, 0);
+    }
+}
+
+// The address and size of the named section, or 0, 0.
+fn section(elf: const u8[:], name: const u8[:]) -> u64, i64 {
+    let shoff = le(elf, 40, 8) as! i64;
+    let shnum = le(elf, 60, 2) as! i64;
+    let shstr = le(elf, 62, 2) as! i64;
+    let stroff = le(elf, shoff + 64 * shstr + 24, 8) as! i64;
+    for k in 0..shnum {
+        let h = shoff + 64 * k;
+        let n = stroff + (le(elf, h, 4) as! i64);
+        if n + name.len < elf.len && elf[n..n + name.len] == name && elf[n + name.len] == 0 {
+            return le(elf, h + 16, 8), le(elf, h + 32, 8) as! i64;
+        }
+    }
+    return 0, 0;
+}
+
+// The value of the named symbol in .symtab, and whether there is one.
+fn symbol(elf: const u8[:], name: const u8[:]) -> u64, bool {
+    let shoff = le(elf, 40, 8) as! i64;
+    let shnum = le(elf, 60, 2) as! i64;
+    for k in 0..shnum {
+        let h = shoff + 64 * k;
+        if le(elf, h + 4, 4) != 2 {
+            continue;
+        }
+        let off = le(elf, h + 24, 8) as! i64;
+        let size = le(elf, h + 32, 8) as! i64;
+        let link = le(elf, h + 40, 4) as! i64;
+        let stroff = le(elf, shoff + 64 * link + 24, 8) as! i64;
+        for e in 0..size / 24 {
+            let n = stroff + (le(elf, off + 24 * e, 4) as! i64);
+            if n + name.len < elf.len && elf[n..n + name.len] == name && elf[n + name.len] == 0 {
+                return le(elf, off + 24 * e + 8, 8), true;
+            }
+        }
+    }
+    return 0, false;
+}
+
+// --- memory --------------------------------------------------------------------
+
+fn reserve(s: Sim&, lo: u64, size: i64) {
+    if s.r.len == 0 {
+        setup(s, STACK_SIZE, 1 << 30);
+    }
+    s.res.push(lo & ~PAGE_MASK);
+    s.res.push((lo + (size as! u64) + PAGE_MASK) & ~PAGE_MASK);
+}
+
+fn reserved(s: const Sim&, p: u64) -> bool {
+    let a = p << PAGE_BITS;
+    var k = 0;
+    while k < s.res.len {
+        if a >= s.res[k] && a < s.res[k + 1] {
+            return true;
+        }
+        k += 2;
+    }
+    return false;
+}
+
+// The hash table's slot of page p, or the empty one it would take.
+fn find_slot(s: const Sim&, p: u64) -> i64 {
+    let slots = (s.tab.len - HASH0) / 2;
+    let mask = (slots - 1) as! u64;
+    var h = (((p * 0x9e37_79b9_7f4a_7c15) >> 32) & mask) as! i64;
+    let key = (p + 1) as! i64;
+    while s.tab[HASH0 + 2 * h] != 0 && s.tab[HASH0 + 2 * h] != key {
+        h = (h + 1) & (slots - 1);
+    }
+    return h;
+}
+
+fn grow_pages(s: Sim&) {
+    var old: i64[>..] = [];
+    old.append(s.tab[HASH0..]);
+    let n = 2 * old.len;
+    s.tab.resize(HASH0 + n, 0);
+    for k in HASH0..s.tab.len {
+        s.tab[k] = 0;
+    }
+    var k = 0;
+    while k < old.len {
+        if old[k] != 0 {
+            let h = find_slot(s, (old[k] - 1) as! u64);
+            s.tab[HASH0 + 2 * h] = old[k];
+            s.tab[HASH0 + 2 * h + 1] = old[k + 1];
+        }
+        k += 2;
+    }
+}
+
+// The offset in mem of page p: committed now if reserved; -1 if it is
+// not mapped, -2 (stop set) if memory is full.
+fn page_miss(s: Sim&, p: u64) -> i64 {
+    let h = find_slot(s, p);
+    if s.tab[HASH0 + 2 * h] != 0 {
+        return s.tab[HASH0 + 2 * h + 1];
+    }
+    if !reserved(s, p) {
+        return -1;
+    }
+    if s.mem.len + PAGE > (s.r[R_MEMMAX] as! i64) {
+        s.stop = OUT_NOMEM;
+        return -2;
+    }
+    let off = s.mem.len;
+    s.mem.resize(off + PAGE, 0);
+    s.tab[HASH0 + 2 * h] = (p + 1) as! i64;
+    s.tab[HASH0 + 2 * h + 1] = off;
+    s.r[R_PAGES] += 1;
+    if 2 * (s.r[R_PAGES] as! i64) > (s.tab.len - HASH0) / 2 {
+        grow_pages(s);
+    }
+    return off;
+}
+
+// The offset in mem of page p (page_miss's answers), through the TLB.
+fn page_off(s: Sim&, p: u64) -> i64 {
+    let t = 2 * ((p & ((TLB_SIZE - 1) as! u64)) as! i64);
+    if s.tab[t] == (p + 1) as! i64 {
+        return s.tab[t + 1];
+    }
+    let o = page_miss(s, p);
+    if o >= 0 {
+        s.tab[t] = (p + 1) as! i64;
+        s.tab[t + 1] = o;
+    }
+    return o;
+}
+
+fn mapped(s: Sim&, addr: u64, n: i64) -> bool {
+    if n <= 0 {
+        return true;
+    }
+    let last = addr + ((n - 1) as! u64);
+    if last < addr {
+        return false;
+    }
+    var p = addr >> PAGE_BITS;
+    while p <= last >> PAGE_BITS {
+        if !reserved(s, p) {
+            return false;
+        }
+        p++;
+    }
+    return true;
+}
+
+// The byte at addr as 0..255, or -1 when a fault (or full memory) set stop.
+fn byte_at(s: Sim&, addr: u64) -> i64 {
+    let b = page_off(s, addr >> PAGE_BITS);
+    if b < 0 {
+        if b == -1 {
+            s.r[R_FAULT] = addr;
+            mem_fault(s);
+        }
+        return -1;
+    }
+    return s.mem[b + ((addr & PAGE_MASK) as! i64)];
+}
+
+// Ends the run with a memory fault: stk_ovf just below the stack, else heap_oob.
+fn mem_fault(s: Sim&) {
+    let lo = STACK_TOP - s.r[R_STACK];
+    let f = s.r[R_FAULT];
+    s.stop = if f < lo && f >= lo - 0x10000 {
+        TRAP_STK_OVF
+    } else {
+        TRAP_HEAP_OOB
+    };
+}
+
+fn read(s: Sim&, addr: u64, n: i64) -> u64 {
+    let o = (addr & PAGE_MASK) as! i64;
+    if o + n <= PAGE {
+        let b = page_off(s, addr >> PAGE_BITS);
+        if b < 0 {
+            if b == -1 {
+                s.r[R_FAULT] = addr;
+                mem_fault(s);
+            }
+            return 0;
+        }
+        if n == 4 {
+            return binary::u32le(s.mem, b + o);
+        }
+        if n == 8 {
+            return binary::u64le(s.mem, b + o);
+        }
+        return le(s.mem, b + o, n);
+    }
+    var x: u64 = 0;
+    for k in 0..n {
+        let c = byte_at(s, addr + (k as! u64));
+        if c < 0 {
+            return 0;
+        }
+        x |= (c as! u64) << ((8 * k) as! u64);
+    }
+    return x;
+}
+
+fn write(s: Sim&, addr: u64, n: i64, x: u64) {
+    let o = (addr & PAGE_MASK) as! i64;
+    if o + n <= PAGE {
+        let b = page_off(s, addr >> PAGE_BITS);
+        if b < 0 {
+            if b == -1 {
+                s.r[R_FAULT] = addr;
+                mem_fault(s);
+            }
+            return;
+        }
+        for k in 0..n {
+            s.mem[b + o + k] = ((x >> ((8 * k) as! u64)) & 0xff) as! u8;
+        }
+        return;
+    }
+    for k in 0..n {
+        let a = addr + (k as! u64);
+        if byte_at(s, a) < 0 {
+            return;
+        }
+        let b = page_off(s, a >> PAGE_BITS);
+        s.mem[b + ((a & PAGE_MASK) as! i64)] = ((x >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+}
+
+fn bytes_at(s: Sim&, addr: u64, n: i64, out: u8[>..]&) -> bool {
+    var a = addr;
+    var left = n;
+    while left > 0 {
+        let o = (a & PAGE_MASK) as! i64;
+        let chunk = if PAGE - o < left {
+            PAGE - o
+        } else {
+            left
+        };
+        if byte_at(s, a) < 0 {
+            return false;
+        }
+        let b = page_off(s, a >> PAGE_BITS) + o;
+        out.append(s.mem[b..b + chunk]);
+        a += chunk as! u64;
+        left -= chunk;
+    }
+    return true;
+}
+
+fn put_bytes(s: Sim&, addr: u64, data: const u8[:]) -> bool {
+    var a = addr;
+    var i = 0;
+    while i < data.len {
+        let o = (a & PAGE_MASK) as! i64;
+        let chunk = if PAGE - o < data.len - i {
+            PAGE - o
+        } else {
+            data.len - i
+        };
+        if byte_at(s, a) < 0 {
+            return false;
+        }
+        let b = page_off(s, a >> PAGE_BITS) + o;
+        for k in 0..chunk {
+            s.mem[b + k] = data[i + k];
+        }
+        a += chunk as! u64;
+        i += chunk;
+    }
+    return true;
+}
+
+// --- registers ---------------------------------------------------------------------
+
+// X n, 31 reading as ZR; xs: as SP.
+fn xr(s: const Sim&, n: i64) -> u64 {
+    return if n == 31 {
+        0
+    } else {
+        s.r[n]
+    };
+}
+fn xs(s: const Sim&, n: i64) -> u64 {
+    return s.r[n];
+}
+fn set_x(s: Sim&, n: i64, x: u64) {
+    if n != 31 {
+        s.r[n] = x;
+    }
+}
+fn set_xs(s: Sim&, n: i64, x: u64) {
+    s.r[n] = x;
+}
+
+fn bit(b: bool) -> u64 {
+    return if b {
+        1
+    } else {
+        0
+    };
+}
+
+// NZCV.
+fn set_flags(s: Sim&, n: bool, z: bool, c: bool, v: bool) {
+    s.r[R_N] = bit(n);
+    s.r[R_Z] = bit(z);
+    s.r[R_C] = bit(c);
+    s.r[R_V] = bit(v);
+}
+fn flag(s: const Sim&, k: i64) -> bool {
+    return s.r[k] != 0;
+}
+
+// The low 32 bits.
+fn lo32(x: u64) -> u64 {
+    return x & 0xffff_ffff;
+}
+
+// A register value of width sf (true: 64 bits): X, or W zero-extended.
+fn wval(sf: bool, x: u64) -> u64 {
+    return if sf {
+        x
+    } else {
+        lo32(x)
+    };
+}
+
+// The bits [lo, lo + n) of w.
+fn fld(w: u32, lo: i64, n: i64) -> i64 {
+    return ((w >> (lo as! u32)) & (((1 as u32) << (n as! u32)) - 1)) as i64;
+}
+
+fn sext(x: u64, bits: i64) -> u64 {
+    let sh = (64 - bits) as! u64;
+    return (((x << sh) as! i64) >> sh) as! u64;
+}
+
+// --- running ------------------------------------------------------------------------
+
+fn undecoded(s: Sim&) {
+    s.stop = OUT_UNDECODED;
+}
+
+fn run(s: Sim&, fuel: i64) -> i64 {
+    s.r[30] = RETURN_TO;
+    return proceed(s, fuel);
+}
+
+fn proceed(s: Sim&, fuel: i64) -> i64 {
+    s.stop = -1;
+    var steps = 0;
+    var out = OUT_RETURNED;
+    var cur: u64 = 1;   // the page of the last fetch, + 1 (0: none)
+    var base = 0;   // its offset in mem
+    while s.r[R_PC] < RETURN_TO || s.r[R_PC] >= RETURN_END {
+        if steps >= fuel {
+            out = OUT_FUEL;
+            break;
+        }
+        steps++;
+        let at = s.r[R_PC];
+        if at >> PAGE_BITS != cur - 1 || at & 3 != 0 {
+            base = page_off(s, at >> PAGE_BITS);
+            if base < 0 || at & 3 != 0 {
+                if base == -1 || at & 3 != 0 {
+                    s.r[R_FAULT] = at;
+                    mem_fault(s);
+                }
+                out = s.stop;
+                break;
+            }
+            cur = (at >> PAGE_BITS) + 1;
+        }
+        let w = binary::u32le(s.mem, base + ((at & PAGE_MASK) as! i64));
+        s.r[R_WORD] = w;
+        s.r[R_PC] = at + 4;
+        step(s, w, at);
+        if s.stop >= 0 {
+            out = s.stop;
+            break;
+        }
+    }
+    s.r[R_STEPS] += steps as! u64;
+    return out;
+}
+
+// Decodes and runs one word fetched from `at` (pc is already at + 4).
+fn step(s: Sim&, w: u32, at: u64) {
+    let op0 = fld(w, 25, 4);
+    if w >> 16 == 0 {
+        // UDF #imm16: a trap; the trap table, where it lists the site, agrees
+        let code = fld(w, 0, 16);
+        var k = 0;
+        while k < s.traps.len {
+            if s.traps[k] as! u64 == at && s.traps[k + 1] != code {
+                s.stop = OUT_UNDECODED;
+                return;
+            }
+            k += 2;
+        }
+        s.stop = code;
+        return;
+    }
+    if op0 == 8 || op0 == 9 {
+        dp_imm(s, w, at);
+    } else if op0 == 10 || op0 == 11 {
+        branch(s, w, at);
+    } else if op0 & 5 == 4 {
+        ldst(s, w, at);
+    } else if op0 & 7 == 5 {
+        dp_reg(s, w);
+    } else if op0 & 7 == 7 {
+        fp(s, w);
+    } else {
+        undecoded(s);
+    }
+}

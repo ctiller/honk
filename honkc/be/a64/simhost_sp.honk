@@ -1,0 +1,432 @@
+// std's slice_pool's span tree, served to the simulator (simhost_rt.honk):
+// gs_slice_pool_place, gs_slice_pool_free and gs_slice_pool_regrow
+// (crates/honk0/src/runtime/os_net.rs, the layout impl_io.rs), function
+// by function over the program's nodes and tree header in the
+// simulator's memory. The nodes are a resizable array of NODE-byte nodes
+// on a data stack (hdr: its base and length; stk: the stack, its top
+// first), a leaf { n, link, idx[LEAF], cnt[LEAF] }, an inner node { n,
+// link, key[FAN], max[FAN], child[FAN] }; the header { root, height,
+// chain }. Every node number, count and height read is checked as there;
+// one that is wrong aborts with GS_E_SPANTREE. Sums of indices and counts
+// wrap.
+namespace a64host;
+import demand.be_a64_host;
+import be.a64.sim;
+import be.lower.host;
+import .simhost;
+import .simhost_rt;
+
+let NODE: i64 = 512;   // GS_SPAN_NODE
+let LEAF: i64 = 31;   // GS_SPAN_LEAF
+let FAN: i64 = 20;   // GS_SPAN_FAN
+let DEPTH: i64 = 24;   // GS_SPAN_DEPTH
+let I64_MAX: i64 = 9223372036854775807;
+let E_SPANTREE: u64 = 19;
+
+// A path down the tree (gs_spcpath): the header, the nodes' base, where
+// their count and the stack's top are, and per level its node and entry.
+root struct Sp {
+    hd: u64 = 0,
+    base: u64 = 0,
+    np: u64 = 0,
+    topp: u64 = 0,
+    h: i64 = 0,
+    node: i64[>..] = [],
+    pos: i64[>..] = [],
+}
+
+// The neighbours of a span (gs_spcnear): its leaf and entry, the next
+// entry's leaf (0: none) and entry, on path q when use_q.
+struct Near { lf: u64 = 0, nl: u64 = 0, k: i64 = 0, nk: i64 = -1, use_q: bool = false }
+
+fn corrupt() {
+    abort("span tree");
+}
+
+fn ld(s: a64sim::Sim&, a: u64) -> i64 {
+    if !a64sim::mapped(s, a, 8) {
+        corrupt();
+    }
+    return a64sim::read(s, a, 8) as! i64;
+}
+
+fn st(s: a64sim::Sim&, a: u64, v: i64) {
+    if !a64sim::mapped(s, a, 8) {
+        corrupt();
+    }
+    a64sim::write(s, a, 8, v as! u64);
+}
+
+fn sum(a: i64, b: i64) -> i64 {
+    return ((a as! u64) + (b as! u64)) as! i64;
+}
+
+fn nd(p: const Sp&, i: i64) -> u64 {
+    return p.base + (i as! u64) * (NODE as! u64);
+}
+
+// Field addresses in the node at a.
+fn f_idx(a: u64, k: i64) -> u64 {
+    return a + ((16 + 8 * k) as! u64);
+}
+fn f_cnt(a: u64, k: i64) -> u64 {
+    return a + ((16 + 8 * LEAF + 8 * k) as! u64);
+}
+fn f_key(a: u64, k: i64) -> u64 {
+    return a + ((16 + 8 * k) as! u64);
+}
+fn f_max(a: u64, k: i64) -> u64 {
+    return a + ((16 + 8 * FAN + 8 * k) as! u64);
+}
+fn f_child(a: u64, k: i64) -> u64 {
+    return a + ((16 + 16 * FAN + 8 * k) as! u64);
+}
+
+// GS_SPSTART.
+fn sp_start(s: a64sim::Sim&, p: Sp&, hdr: u64, stk: u64, tree: u64) {
+    p.hd = tree;
+    p.base = ld(s, hdr) as! u64;
+    p.np = hdr + 8;
+    p.topp = stk;
+    p.node.resize(DEPTH, 0);
+    p.pos.resize(DEPTH, 0);
+}
+
+fn bad_num(s: a64sim::Sim&, p: const Sp&, i: i64) -> bool {
+    return (i as! u64) - 1 >= (ld(s, p.np) as! u64) - 1;
+}
+fn bad_in(s: a64sim::Sim&, p: const Sp&, i: i64) -> bool {
+    return bad_num(s, p, i) || (ld(s, nd(p, i)) as! u64) - 1 >= (FAN as! u64);
+}
+fn bad_leaf(s: a64sim::Sim&, p: const Sp&, i: i64) -> bool {
+    return bad_num(s, p, i) || (ld(s, nd(p, i)) as! u64) > (LEAF as! u64);
+}
+fn bad_h(h: i64) -> bool {
+    return (h as! u64) >= (DEPTH as! u64);
+}
+
+fn new_node(s: a64sim::Sim&, p: Sp&) -> i64 {
+    let i = ld(s, p.hd + 16);
+    if i != 0 {
+        if bad_num(s, p, i) {
+            corrupt();
+        }
+        st(s, p.hd + 16, ld(s, nd(p, i) + 8));
+        return i;
+    }
+    let n = ld(s, p.np);
+    st(s, p.np, n + 1);
+    if !fill(s, nd(p, n), 0, NODE) {
+        corrupt();
+    }
+    st(s, p.topp, ld(s, p.topp) + NODE);
+    return n;
+}
+
+fn drop_node(s: a64sim::Sim&, p: const Sp&, i: i64) {
+    st(s, nd(p, i) + 8, ld(s, p.hd + 16));
+    st(s, p.hd + 16, i);
+}
+
+fn open_leaf(s: a64sim::Sim&, lf: u64, at: i64) {
+    let n = ld(s, lf);
+    if (n as! u64) >= (LEAF as! u64) || (at as! u64) > (n as! u64) {
+        corrupt();
+    }
+    var j = n;
+    while j > at {
+        st(s, f_idx(lf, j), ld(s, f_idx(lf, j - 1)));
+        st(s, f_cnt(lf, j), ld(s, f_cnt(lf, j - 1)));
+        j--;
+    }
+    st(s, lf, n + 1);
+}
+
+fn close_leaf(s: a64sim::Sim&, lf: u64, at: i64) {
+    let n = ld(s, lf);
+    if (at as! u64) >= (n as! u64) {
+        corrupt();
+    }
+    st(s, lf, n - 1);
+    for j in at..n - 1 {
+        st(s, f_idx(lf, j), ld(s, f_idx(lf, j + 1)));
+        st(s, f_cnt(lf, j), ld(s, f_cnt(lf, j + 1)));
+    }
+}
+
+fn open_in(s: a64sim::Sim&, a: u64, at: i64) {
+    let n = ld(s, a);
+    if (n as! u64) >= (FAN as! u64) || (at as! u64) > (n as! u64) {
+        corrupt();
+    }
+    var j = n;
+    while j > at {
+        st(s, f_key(a, j), ld(s, f_key(a, j - 1)));
+        st(s, f_max(a, j), ld(s, f_max(a, j - 1)));
+        st(s, f_child(a, j), ld(s, f_child(a, j - 1)));
+        j--;
+    }
+    st(s, a, n + 1);
+}
+
+fn close_in(s: a64sim::Sim&, a: u64, at: i64) {
+    let n = ld(s, a);
+    if n > FAN || (at as! u64) >= (n as! u64) {
+        corrupt();
+    }
+    st(s, a, n - 1);
+    for j in at..n - 1 {
+        st(s, f_key(a, j), ld(s, f_key(a, j + 1)));
+        st(s, f_max(a, j), ld(s, f_max(a, j + 1)));
+        st(s, f_child(a, j), ld(s, f_child(a, j + 1)));
+    }
+}
+
+// gs_sp_most: the largest of the w counts from v, or stop once one reaches it.
+fn most(s: a64sim::Sim&, v: u64, w: i64, stop: i64) -> i64 {
+    var m = 0;
+    var k = 0;
+    while k < w && m < stop {
+        let x = ld(s, v + ((8 * k) as! u64));
+        if x > m {
+            m = x;
+        }
+        k++;
+    }
+    return m;
+}
+
+fn sp_max(s: a64sim::Sim&, p: const Sp&, i: i64, leaf: bool, stop: i64) -> i64 {
+    let a = nd(p, i);
+    return if leaf {
+        most(s, f_cnt(a, 0), ld(s, a), stop)
+    } else {
+        most(s, f_max(a, 0), ld(s, a), stop)
+    };
+}
+
+fn sp_key(s: a64sim::Sim&, p: const Sp&, i: i64, leaf: bool) -> i64 {
+    return if leaf {
+        ld(s, f_idx(nd(p, i), 0))
+    } else {
+        ld(s, f_key(nd(p, i), 0))
+    };
+}
+
+fn sp_fix(s: a64sim::Sim&, p: const Sp&, from: i64, was0: i64, now0: i64) {
+    var l = from;
+    var was = was0;
+    var now = now0;
+    while l > 0 {
+        let a = nd(p, p.node[l - 1]);
+        let k = p.pos[l - 1];
+        let c = p.node[l];
+        let m = ld(s, f_max(a, k));
+        let leaf = l == p.h;
+        let key = sp_key(s, p, c, leaf);
+        let nm = if now >= m {
+            now
+        } else if was < m {
+            m
+        } else {
+            sp_max(s, p, c, leaf, was)
+        };
+        if ld(s, f_key(a, k)) == key && nm == m {
+            return;
+        }
+        st(s, f_key(a, k), key);
+        st(s, f_max(a, k), nm);
+        was = m;
+        now = nm;
+        l--;
+    }
+}
+
+fn sp_find(s: a64sim::Sim&, p: Sp&, idx: i64) -> i64 {
+    var i = ld(s, p.hd);
+    p.h = ld(s, p.hd + 8);
+    if bad_h(p.h) {
+        corrupt();
+    }
+    for l in 0..p.h {
+        if bad_in(s, p, i) {
+            corrupt();
+        }
+        let a = nd(p, i);
+        let n = ld(s, a);
+        var k = 1;
+        while k < n && ld(s, f_key(a, k)) <= idx {
+            k++;
+        }
+        p.node[l] = i;
+        p.pos[l] = k - 1;
+        i = ld(s, f_child(a, k - 1));
+    }
+    p.node[p.h] = i;
+    if bad_leaf(s, p, i) {
+        corrupt();
+    }
+    let lf = nd(p, i);
+    let n = ld(s, lf);
+    var k = 0;
+    while k < n && ld(s, f_idx(lf, k)) <= idx {
+        k++;
+    }
+    p.pos[p.h] = k - 1;
+    return k - 1;
+}
+
+fn new_root(s: a64sim::Sim&, p: Sp&, a: i64, b: i64, leaf: bool) {
+    let r = new_node(s, p);
+    let rn = nd(p, r);
+    st(s, rn, 2);
+    st(s, f_key(rn, 0), sp_key(s, p, a, leaf));
+    st(s, f_max(rn, 0), sp_max(s, p, a, leaf, I64_MAX));
+    st(s, f_child(rn, 0), a);
+    st(s, f_key(rn, 1), sp_key(s, p, b, leaf));
+    st(s, f_max(rn, 1), sp_max(s, p, b, leaf, I64_MAX));
+    st(s, f_child(rn, 1), b);
+    st(s, p.hd, r);
+    st(s, p.hd + 8, ld(s, p.hd + 8) + 1);
+}
+
+fn add_child(s: a64sim::Sim&, p: Sp&, l0: i64, k0: i64, child0: i64, leaf0: bool) {
+    var l = l0;
+    var k = k0;
+    var child = child0;
+    var leaf = leaf0;
+    loop {
+        let a = nd(p, p.node[l]);
+        var o = a;
+        let key = sp_key(s, p, child, leaf);
+        let mx = sp_max(s, p, child, leaf, I64_MAX);
+        var at = k;
+        var nn = 0;
+        if ld(s, a) == FAN {
+            let half = FAN / 2;
+            nn = new_node(s, p);
+            if nn == p.node[l] {
+                corrupt();
+            }
+            let r = nd(p, nn);
+            let rn = ld(s, a) - half;
+            st(s, r, rn);
+            for j in 0..rn {
+                st(s, f_key(r, j), ld(s, f_key(a, half + j)));
+                st(s, f_max(r, j), ld(s, f_max(a, half + j)));
+                st(s, f_child(r, j), ld(s, f_child(a, half + j)));
+            }
+            st(s, a, half);
+            if k > half {
+                o = r;
+                at = k - half;
+            }
+        }
+        open_in(s, o, at);
+        st(s, f_key(o, at), key);
+        st(s, f_max(o, at), mx);
+        st(s, f_child(o, at), child);
+        if nn == 0 {
+            sp_fix(s, p, l, 0, mx);
+            return;
+        }
+        if l == 0 {
+            new_root(s, p, p.node[0], nn, false);
+            return;
+        }
+        sp_fix(s, p, l, I64_MAX, 0);
+        child = nn;
+        leaf = false;
+        k = p.pos[l - 1] + 1;
+        l--;
+    }
+}
+
+fn sp_insert(s: a64sim::Sim&, p: Sp&, k: i64, idx: i64, cnt: i64) {
+    let lf = nd(p, p.node[p.h]);
+    var o = lf;
+    var at = k;
+    var nn = 0;
+    if ld(s, lf) == LEAF {
+        let half = LEAF / 2;
+        nn = new_node(s, p);
+        if nn == p.node[p.h] {
+            corrupt();
+        }
+        let r = nd(p, nn);
+        let rn = ld(s, lf) - half;
+        st(s, r, rn);
+        for j in 0..rn {
+            st(s, f_idx(r, j), ld(s, f_idx(lf, half + j)));
+            st(s, f_cnt(r, j), ld(s, f_cnt(lf, half + j)));
+        }
+        st(s, lf, half);
+        if k > half {
+            o = r;
+            at = k - half;
+        }
+    }
+    open_leaf(s, o, at);
+    st(s, f_idx(o, at), idx);
+    st(s, f_cnt(o, at), cnt);
+    if nn == 0 {
+        sp_fix(s, p, p.h, 0, cnt);
+    } else if p.h == 0 {
+        new_root(s, p, p.node[0], nn, true);
+    } else {
+        sp_fix(s, p, p.h, I64_MAX, 0);
+        add_child(s, p, p.h - 1, p.pos[p.h - 1] + 1, nn, true);
+    }
+}
+
+fn sp_delete(s: a64sim::Sim&, p: Sp&, k: i64) {
+    let lf = nd(p, p.node[p.h]);
+    let c = ld(s, f_cnt(lf, k));
+    close_leaf(s, lf, k);
+    if ld(s, lf) > 0 || p.h == 0 {
+        sp_fix(s, p, p.h, c, 0);
+        return;
+    }
+    drop_node(s, p, p.node[p.h]);
+    var l = p.h - 1;
+    loop {
+        let a = nd(p, p.node[l]);
+        let e = p.pos[l];
+        let m = ld(s, f_max(a, e));
+        close_in(s, a, e);
+        if ld(s, a) > 0 {
+            sp_fix(s, p, l, m, 0);
+            break;
+        }
+        // A root of one child, which the functions never leave.
+        if l == 0 {
+            corrupt();
+        }
+        drop_node(s, p, p.node[l]);
+        l--;
+    }
+    while ld(s, p.hd + 8) > 0 {
+        let r = ld(s, p.hd);
+        if bad_num(s, p, r) {
+            corrupt();
+        }
+        if ld(s, nd(p, r)) != 1 {
+            break;
+        }
+        st(s, p.hd, ld(s, f_child(nd(p, r), 0)));
+        st(s, p.hd + 8, ld(s, p.hd + 8) - 1);
+        drop_node(s, p, r);
+    }
+}
+
+fn sp_take(s: a64sim::Sim&, p: Sp&, k: i64, cnt: i64) {
+    let lf = nd(p, p.node[p.h]);
+    let c = ld(s, f_cnt(lf, k));
+    if c <= cnt {
+        sp_delete(s, p, k);
+        return;
+    }
+    st(s, f_idx(lf, k), sum(ld(s, f_idx(lf, k)), cnt));
+    st(s, f_cnt(lf, k), c - cnt);
+    sp_fix(s, p, p.h, c, c - cnt);
+}

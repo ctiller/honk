@@ -11,9 +11,15 @@ need only the first assignment.
 honk0 (typecheck/flow_decl.rs, flow_assign.rs) and honkc
 (tc/tc_flow_decl.honk, tc_flow_assign.honk) give `var x;` a placeholder
 type that the first assignment checked replaces with the assigned value's
-natural type (an integer literal's `i64`). Not covered and not done: a
-later use that would narrow the type (`var x; x = 1; let y: u8 = x;`), two
-branches assigning different types first, and a use before any assignment
-in source order. `let x;` takes the same path as `var x;`. A declaration's
+natural type (an integer literal's `i64`). Still uncovered: two branches
+assigning different types first, and a use before any assignment in source
+order. `let x;` takes the same path as `var x;`. A declaration's
 `<'a>` lifetime capture (`var<'a> x`) is parsed and binds nothing: no
 case names such a label after it.
+
+`tests/typing/uninitialized_local_later_narrowing_ok.honk` now covers later
+u8 uses of both an initially unassigned var and let. All three checkers
+reject the first use as i64-to-u8 narrowing. The reference path is
+`honki/check/pending.honk` (`undecl_decl`): first assignment still fixes
+the type. Preserve usage constraints through assignment before committing
+an unconstrained literal's default width.

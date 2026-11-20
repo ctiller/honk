@@ -1,0 +1,373 @@
+// A reference read back out of a reference parameter's storage is rooted
+// at the parameter, inexact, retaining caller precision in non-recursive
+// functions when the argument names an unaliased local holder with a
+// single recorded target root (language §9.5 read-back rule 3): what each
+// call gives the parameter answers for a self-relative link made of it
+// (§3.9).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .roots;
+import .indexing;
+import .postuse;
+
+// The reference parameter whose storage optional let v was read back out
+// of, directly or through a local holder whose one recorded root that
+// storage is (its only root), or -1.
+fn readback_param(g: Prog&, a: hast::Ast&, v: i64) -> i64 {
+    match a.nodes[v].e {
+        Ident _ => {},
+        _ => {
+            return -1;
+        }
+    }
+    if g.cur < 0 || g.nres[v] != R_LOCAL {
+        return -1;
+    }
+    let k = scope_of(g, v);
+    if k < 0 {
+        return -1;
+    }
+    let s = g.scopes[k];
+    if s.mutable || s.is_ref || s.ty < 0 || g.types[s.ty].k != TK.Opt || g.types[s.ty].c != 0 || s.rdepth != 0 || s.rname < 0 || s.rname2 != -2 {
+        return -1;
+    }
+    var x = s.xr;
+    while x >= 0 {
+        if g.xroots[x] != 0 || g.xroots[x + 1] != s.rname {
+            return -1;
+        }
+        x = g.xroots[x + 2];
+    }
+    let p = param_index(g, Root { depth: 0, name: s.rname });
+    if p < 0 || g.types[g.pinfo[g.fns[g.cur].first + p].ty].k != TK.Ref {
+        return -1;
+    }
+    return p;
+}
+
+fn add_self_requirement(g: Prog&, f: i64, p: i64, v: i64) {
+    var i = 0;
+    while i < g.rsreq.len {
+        if g.rsreq[i] == f && g.rsreq[i + 1] == p {
+            return;
+        }
+        i += 3;
+    }
+    g.rsreq.push(f);
+    g.rsreq.push(p);
+    g.rsreq.push(v);
+}
+
+// Call of f from the function being checked, outside every loop: for
+// each reference parameter, whether its argument is a local holder whose
+// records name only itself (1), the caller's own reference parameter q
+// whose recorded stores are into itself only (-10 - q), or neither (0);
+// the holder's or parameter's declaration, and the argument.
+fn note_self_args(g: Prog&, a: hast::Ast&, f: i64, recv: i64, args: hast::List, nargs: i64) {
+    if failed(g) || g.cur < 0 || f < 0 {
+        return;
+    }
+    let fi = g.fns[f];
+    let extra = if recv >= 0 {
+        1
+    } else {
+        0
+    };
+    for k in 0..nargs + extra {
+        if k >= fi.n {
+            break;
+        }
+        let pt = g.pinfo[fi.first + k].ty;
+        if pt < 0 || g.types[pt].k != TK.Ref {
+            continue;
+        }
+        let x = strip_excl(a, if k < extra {
+            recv
+        } else {
+            hast::at(a, args, k - extra)
+        });
+        var st = 0;
+        var tok = -1;
+        match a.nodes[x].e {
+            Ident _ => {
+                let j = if g.nres[x] == R_LOCAL {
+                    scope_of(g, x)
+                } else {
+                    -1
+                };
+                if j >= 0 {
+                    let s = g.scopes[j];
+                    let q = param_index(g, Root { depth: 0, name: s.name });
+                    if s.is_ref && s.rdepth == 0 && s.rname == s.name && q >= 0 && g.loops == 0 && stores_only_itself(g, s) {
+                        st = -10 - q;
+                        tok = s.name;
+                    } else if !s.is_ref && !s.fnv && g.loops == 0 && holds_only_itself(g, s) {
+                        st = 1;
+                        tok = s.name;
+                    }
+                }
+            },
+            _ => {},
+        }
+        g.rsarg.push(f);
+        g.rsarg.push(k);
+        g.rsarg.push(st);
+        g.rsarg.push(g.cur);
+        g.rsarg.push(tok);
+        g.rsarg.push(x);
+    }
+}
+
+// Whether every root local holder s's records name is s itself.
+fn holds_only_itself(g: Prog&, s: Scope) -> bool {
+    if s.rname >= 0 && (s.rname != s.name || s.rdepth != s.depth) {
+        return false;
+    }
+    if s.rname2 >= 0 && (s.rname2 != s.name || s.rdepth2 != s.depth) {
+        return false;
+    }
+    var x = s.xr;
+    while x >= 0 {
+        if g.xroots[x + 1] >= 0 && (g.xroots[x + 1] != s.name || g.xroots[x] != s.depth) {
+            return false;
+        }
+        x = g.xroots[x + 2];
+    }
+    return true;
+}
+
+// Whether every store recorded into reference parameter s's storage is
+// of a reference into that storage itself.
+fn stores_only_itself(g: Prog&, s: Scope) -> bool {
+    var x = s.xr;
+    while x >= 0 {
+        if g.xroots[x + 1] >= 0 && (g.xroots[x + 1] != s.name || g.xroots[x] != 0) {
+            return false;
+        }
+        x = g.xroots[x + 2];
+    }
+    return true;
+}
+
+// Whether a function nested in f (a block or function written in it, or
+// in one nested in it) sees f's local declared at token tok.
+fn nested_sees(g: Prog&, f: i64, tok: i64) -> bool {
+    for h in 0..g.fns.len {
+        var o = g.fns[h].outer;
+        var inside = false;
+        while o >= 0 && !inside {
+            if o == f {
+                inside = true;
+            }
+            o = g.fns[o].outer;
+        }
+        if !inside {
+            continue;
+        }
+        let fi = g.fns[h];
+        for i in fi.snap_first..fi.snap_first + fi.snap_n {
+            if g.snaps[i].name == tok {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Every link made of a read-back out of a reference parameter's storage
+// against the calls giving it: each call of a non-recursive function
+// passes a holder recording only itself, or a parameter of the caller's
+// storing only into itself, which passes the requirement on to the
+// caller's calls; neither aliased before the call (§9.5 read-back rule
+// 3, §3.9).
+fn self_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.rsreq.len && !failed(g) {
+        let f = g.rsreq[i];
+        let p = g.rsreq[i + 1];
+        let v = g.rsreq[i + 2];
+        i += 3;
+        var bad = recursive(g, a, f);
+        var c = 0;
+        while c < g.rsarg.len && !bad {
+            let mine = g.rsarg[c] == f && g.rsarg[c + 1] == p;
+            let st = g.rsarg[c + 2];
+            let caller = g.rsarg[c + 3];
+            let tok = g.rsarg[c + 4];
+            let x = g.rsarg[c + 5];
+            c += 6;
+            if !mine {
+                continue;
+            }
+            if st == 0 || nested_sees(g, caller, tok) || aliased_before(g, a, caller, tok, x) {
+                bad = true;
+            } else if st <= -10 {
+                add_self_requirement(g, caller, -10 - st, v);
+            }
+        }
+        if !bad {
+            continue;
+        }
+        var m: u8[>..] = [];
+        format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted at {name_text(a, src, g.pinfo[g.fns[f].first + p].name)}");
+        if g.fns[f].name >= 0 {
+            format(m, f", where {name_text(a, src, g.fns[f].name)} is called");
+        }
+        error(g, a.nodes[v].pos, m);
+    }
+}
+
+// Whether caller's local holder or reference parameter declared at token
+// tok is used, before argument x names it in a call, otherwise than as
+// storage it stores into (an assignment's destination, a store's value
+// into itself, an array method's receiver), a read of a value holding no
+// reference or view, or such an argument: any other use may alias it, so
+// its records may not be all that was stored there (§9.5 read-back rule
+// 3: an unaliased holder).
+fn aliased_before(g: Prog&, a: hast::Ast&, caller: i64, tok: i64, x: i64) -> bool {
+    if caller < 0 || g.fns[caller].decl < 0 {
+        return true;
+    }
+    var body = -1;
+    match a.decls[g.fns[caller].decl].d {
+        Fn d => {
+            body = d.f.body;
+        },
+        _ => {}
+    }
+    if body < 0 {
+        return true;
+    }
+    let at = a.nodes[x].pos;
+    var todo: i64[>..<] = [body];
+    while todo.len > 0 {
+        let e = todo.pop();
+        if e < 0 || e == x || a.nodes[e].pos >= at {
+            continue;
+        }
+        match a.nodes[e].e {
+            Ident _ => {
+                if decl_of(g, a, e) == tok {
+                    return true;
+                }
+                continue;
+            },
+            Assign s => {
+                var into = false;
+                for i in 0..s.lhs.n {
+                    if chain_base(g, a, hast::at(a, s.lhs, i)) == tok {
+                        into = true;
+                    }
+                }
+                for i in 0..s.lhs.n {
+                    let l = hast::at(a, s.lhs, i);
+                    if chain_base(g, a, l) == tok {
+                        chain_parts(a, l, todo);
+                    } else {
+                        todo.push(l);
+                    }
+                }
+                for i in 0..s.rhs.n {
+                    let r = hast::at(a, s.rhs, i);
+                    if into && chain_base(g, a, r) == tok {
+                        chain_parts(a, r, todo);
+                    } else {
+                        todo.push(r);
+                    }
+                }
+                continue;
+            },
+            Call c => {
+                var recv = -1;
+                if g.nres[e] == R_AMETHOD {
+                    match a.nodes[c.callee].e {
+                        Dot d => {
+                            if chain_base(g, a, d.obj) == tok {
+                                recv = d.obj;
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                if recv >= 0 {
+                    chain_parts(a, recv, todo);
+                    for i in 0..c.args.n {
+                        todo.push(hast::at(a, c.args, i));
+                    }
+                    continue;
+                }
+            },
+            Dot _ => {
+                if chain_base(g, a, e) == tok {
+                    if refers(g, e) {
+                        return true;
+                    }
+                    chain_parts(a, e, todo);
+                    continue;
+                }
+            },
+            Index _ => {
+                if chain_base(g, a, e) == tok {
+                    if refers(g, e) {
+                        return true;
+                    }
+                    chain_parts(a, e, todo);
+                    continue;
+                }
+            },
+            _ => {},
+        }
+        node_kids(g, a, e, todo);
+    }
+    return false;
+}
+
+// The variable a chain of fields and elements e reads from, or -1.
+fn chain_base(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    var q = e;
+    while true {
+        match a.nodes[q].e {
+            Dot d => {
+                q = d.obj;
+            },
+            Index i => {
+                q = i.obj;
+            },
+            Ident _ => {
+                return decl_of(g, a, q);
+            },
+            _ => {
+                return -1;
+            },
+        }
+    }
+    return -1;
+}
+
+// The index expressions along chain e, pushed on todo (uses of their own).
+fn chain_parts(a: hast::Ast&, e: i64, todo: i64[>..<]&) {
+    var q = e;
+    while true {
+        match a.nodes[q].e {
+            Dot d => {
+                q = d.obj;
+            },
+            Index i => {
+                todo.push(i.idx);
+                q = i.obj;
+            },
+            _ => {
+                return;
+            },
+        }
+    }
+}
+
+// Whether node e's value names storage or holds a reference or view of
+// any kind (a relative one loaded is a plain reference, §3.9).
+fn refers(g: Prog&, e: i64) -> bool {
+    let t = g.nty[e];
+    return g.nref[e] || t < 0 || g.types[t].k == TK.Ref || g.types[t].k == TK.Opt || holds_view(g, t);
+}

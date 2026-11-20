@@ -1,0 +1,314 @@
+// Threads and typed queues on the simulator (the runtime calls be/lower's
+// thr.honk makes; the C runtime's threads.rs). The host runs one thread
+// at a time and switches between them, round robin: when the running one
+// has run SLICE instructions, sleeps, waits for a thread's end or for a
+// message, or ends. A waiting thread's registers are kept with pc at its
+// call's HLT, so the call runs again when the thread runs next, the
+// thread able to run once what it waits for is there. A timed wait ends
+// when no thread can run otherwise. Each thread has its own stack, catch
+// frames and gs_on_stack entries. Memory the C runtime would allocate
+// comes from the host's heap.
+namespace a64host;
+import demand.be_a64_host;
+import be.a64.sim;
+import .simhost;
+import .simhost_rt;
+
+// Keeps the running thread's registers and state in its record.
+fn save_thread(s: const a64sim::Sim&, h: Host&) {
+    let t = h.cur;
+    save_ctx(s, h.t_ctx, t * CTX);
+    h.ts[t].ncatch = h.ncatch;
+    h.ts[t].nstk = h.nstk;
+    h.ts[t].lo = h.lo;
+    h.ts[t].hi = h.hi;
+    h.ts[t].limit = h.limit;
+    h.ts[t].caught_from = h.caught_from;
+    h.ts[t].caught_n = h.caught_n;
+    h.ts[t].caught_k = h.caught_k;
+    h.ts[t].caught_fail_k = h.caught_fail_k;
+    h.ts[t].caught_a0 = h.caught_a[0];
+    h.ts[t].caught_a1 = h.caught_a[1];
+    h.ts[t].caught_a2 = h.caught_a[2];
+}
+
+// Makes thread t the running one, starting it if it is pending: its
+// thunk on a stack of its own, returning to THREAD_RET.
+fn load_thread(s: a64sim::Sim&, h: Host&, t: i64) {
+    h.cur = t;
+    let th = h.ts[t];
+    h.contained = th.contained;
+    h.caught_from = th.caught_from;
+    h.caught_n = th.caught_n;
+    h.caught_k = th.caught_k;
+    h.caught_fail_k = th.caught_fail_k;
+    h.caught_a[0] = th.caught_a0;
+    h.caught_a[1] = th.caught_a1;
+    h.caught_a[2] = th.caught_a2;
+    if th.state == T_PENDING {
+        h.ts[t].state = T_RUNNABLE;
+        let base = take_va(s, h, THREAD_STACK, 0);
+        h.lo = base;
+        h.hi = base + (THREAD_STACK as! u64);
+        h.limit = h.lo + HEADROOM;
+        h.ncatch = 0;
+        h.nstk = 0;
+        s.r[a64sim::R_SP] = h.hi;
+        s.r[0] = th.args;
+        s.r[30] = THREAD_RET;
+        s.r[a64sim::R_PC] = th.entry;
+        return;
+    }
+    load_ctx(s, h.t_ctx, t * CTX);
+    h.ncatch = th.ncatch;
+    h.nstk = th.nstk;
+    h.lo = th.lo;
+    h.hi = th.hi;
+    h.limit = th.limit;
+}
+
+// Whether thread t can run now.
+fn ready(h: Host&, t: i64) -> bool {
+    let th = h.ts[t];
+    if th.state == T_PENDING || th.state == T_RUNNABLE {
+        return true;
+    }
+    if th.state != T_BLOCKED {
+        return false;
+    }
+    if th.wait == W_THREAD {
+        return h.ts[th.warg].state == T_DONE;
+    }
+    return first_item(h, th.warg) >= 0;
+}
+
+// Runs the next thread after the current one (whose record is up to
+// date) that can run, the current one last; failing that, ends a timed
+// wait. False when no thread can run.
+fn switch_next(s: a64sim::Sim&, h: Host&) -> bool {
+    let n = h.ts.len;
+    for k in 1..n + 1 {
+        let t = (h.cur + k) % n;
+        if ready(h, t) {
+            if h.ts[t].state == T_BLOCKED {
+                h.ts[t].state = T_RUNNABLE;
+            }
+            load_thread(s, h, t);
+            return true;
+        }
+    }
+    for k in 1..n + 1 {
+        let t = (h.cur + k) % n;
+        if h.ts[t].state == T_BLOCKED && h.ts[t].wait == W_TIMED {
+            h.ts[t].state = T_RUNNABLE;
+            h.ts[t].timed_out = true;
+            load_thread(s, h, t);
+            return true;
+        }
+    }
+    return false;
+}
+
+// The running thread lets the others that can run go first.
+fn yield_now(s: a64sim::Sim&, h: Host&) {
+    save_thread(s, h);
+    switch_next(s, h);
+}
+
+// The running thread waits (kind, arg) before its call, which it is
+// stopped after, runs again. When no thread could ever run, the call
+// fails with why instead.
+fn wait_for(s: a64sim::Sim&, h: Host&, kind: i64, arg: i64, why: const u8[:]) -> i64 {
+    let me = h.cur;
+    s.r[a64sim::R_PC] -= 4;
+    save_thread(s, h);
+    h.ts[me].state = T_BLOCKED;
+    h.ts[me].wait = kind;
+    h.ts[me].warg = arg;
+    if switch_next(s, h) {
+        return JUMPED;
+    }
+    h.ts[me].state = T_RUNNABLE;
+    load_thread(s, h, me);
+    s.r[a64sim::R_PC] += 4;
+    return host_fail(s, h, why);
+}
+
+// The running worker's end: returned, or failed (aborted) with its
+// message in h.cmsg. The next thread runs; ENDED when none can.
+fn end_thread(s: a64sim::Sim&, h: Host&, aborted: bool) -> i64 {
+    let t = h.cur;
+    h.ts[t].state = T_DONE;
+    if aborted {
+        h.ts[t].aborted = true;
+        let n = h.cmsg.len - h.cmsg_from;
+        let a = halloc(h, n);
+        if a != 0 && a64sim::put_bytes(s, a, h.cmsg[h.cmsg_from..]) {
+            h.ts[t].msg = a;
+            h.ts[t].msglen = n;
+        }
+    }
+    if switch_next(s, h) {
+        return JUMPED;
+    }
+    h.err.append("honk runtime error: a64 host: no thread can go on\n");
+    h.status = EXIT_RUNTIME_ERROR;
+    return ENDED;
+}
+
+// The worker running now: -1 for main.
+fn current(h: Host&) -> i64 {
+    return h.cur - 1;
+}
+
+// The queue whose data object is at q (its number + 1 there), or -1.
+fn queue_no(s: a64sim::Sim&, h: Host&, q: u64) -> i64 {
+    if !a64sim::mapped(s, q, 8) {
+        return -1;
+    }
+    let k = (a64sim::read(s, q, 8) as! i64) - 1;
+    return if k >= 0 && k < h.qlimit.len {
+        k
+    } else {
+        -1
+    };
+}
+
+// The first message waiting in queue k, as an index of h.items, or -1.
+fn first_item(h: Host&, k: i64) -> i64 {
+    for i in h.qlo..h.items.len {
+        if !h.items[i].taken && h.items[i].q == k {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn take_item(h: Host&, i: i64) -> u64 {
+    h.items[i].taken = true;
+    h.qcount[h.items[i].q] -= 1;
+    let n = h.items[i].node;
+    while h.qlo < h.items.len && h.items[h.qlo].taken {
+        h.qlo++;
+    }
+    return n;
+}
+
+// Serves the thread and queue functions (RT_NAMES from FIRST_THR).
+fn serve_thr(s: a64sim::Sim&, h: Host&, c: i64, a: const u64[:], res: u64[>..]&) -> i64 {
+    if c == 49 {
+        // gs_ir_thread_spawn(entry, args, size, contained)
+        let size = sx(a[2]);
+        let args = halloc(h, size);
+        if args == 0 || !copy(s, args, a[1], size) {
+            return host_fail(s, h, "a worker cannot spawn");
+        }
+        res.push((h.ts.len - 1) as! u64);
+        h.ts.push(Thread { entry: a[0], args: args, contained: a[3] != 0, state: T_PENDING });
+        return GO;
+    }
+    if c == 50 {
+        // gs_ir_thread_stacks(n, bytes): n data stacks' tops after a count
+        let n = sx(a[0]);
+        let bytes = sx(a[1]);
+        let t = halloc(h, (n + 1) * 8);
+        if t == 0 || n < 0 || bytes < 0 {
+            return host_fail(s, h, "no room for a worker's data stacks");
+        }
+        let base = take_va(s, h, n * bytes, 0);
+        a64sim::write(s, t, 8, a[0]);
+        for i in 0..n {
+            a64sim::write(s, t + 8 + ((i * 8) as! u64), 8, base + ((i * bytes) as! u64));
+        }
+        res.push(t + 8);
+        return GO;
+    }
+    if c == 51 || c == 53 || c == 54 || c == 61 {
+        // (Memory the host gave is not given back.)
+        return GO;
+    }
+    if c == 52 {
+        // gs_thread_wait(id, msg, len, file, line)
+        let id = sx(a[0]);
+        let t = id + 1;
+        if id < 0 || t >= h.ts.len || t == h.cur {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail(s, h, lower::err_msg(if id >= 0 && t == h.cur {
+                9
+            } else {
+                8
+            }), a[3], a[4]);
+        }
+        if h.ts[t].state != T_DONE {
+            return wait_for(s, h, W_THREAD, t, "threads that wait on each other");
+        }
+        if a[1] != 0 {
+            a64sim::write(s, a[1], 8, h.ts[t].msg);
+            a64sim::write(s, a[2], 8, h.ts[t].msglen as! u64);
+            h.ts[t].msg = 0;
+            h.ts[t].msglen = 0;
+        }
+        res.push(if h.ts[t].aborted {
+            0
+        } else {
+            1
+        });
+        return GO;
+    }
+    if c == 55 {
+        a64sim::write(s, a[0], 8, (h.qlimit.len + 1) as! u64);
+        h.qlimit.push(9223372036854775807);
+        h.qcount.push(0);
+        return GO;
+    }
+    let k = queue_no(s, h, a[0]);
+    if k < 0 {
+        return host_fail(s, h, "a queue it does not know");
+    }
+    if c == 60 {
+        let n = sx(a[1]);
+        if n <= 0 {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail(s, h, lower::err_msg(16), a[2], a[3]);
+        }
+        h.qlimit[k] = n;
+        return GO;
+    }
+    if c == 56 {
+        // gs_qput(q, data, size)
+        let size = sx(a[2]);
+        if h.qcount[k] >= h.qlimit[k] {
+            res.push(0);
+            return GO;
+        }
+        let nd = halloc(h, 16 + size);
+        if nd == 0 || !copy(s, nd + 16, a[1], size) {
+            return host_fail(s, h, "no room for a queue's message");
+        }
+        a64sim::write(s, nd + 8, 8, a[2]);
+        h.items.push(QItem { q: k, node: nd });
+        h.qcount[k] += 1;
+        res.push(1);
+        return GO;
+    }
+    // gs_qget(q), gs_qpoll(q), gs_qwait(q, ms)
+    let i = first_item(h, k);
+    if i >= 0 {
+        h.ts[h.cur].timed_out = false;
+        res.push(take_item(h, i));
+        return GO;
+    }
+    if c == 58 {
+        res.push(0);
+        return GO;
+    }
+    if c == 59 {
+        if h.ts[h.cur].timed_out {
+            h.ts[h.cur].timed_out = false;
+            res.push(0);
+            return GO;
+        }
+        return wait_for(s, h, W_TIMED, k, "a timed qget no thread can end");
+    }
+    return wait_for(s, h, W_QUEUE, k, "a qget no thread can ever answer");
+}

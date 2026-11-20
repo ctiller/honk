@@ -1,0 +1,562 @@
+// The runtime host of aarch64 programs on the A64 simulator
+// (demand/be_a64_host.honk): its state, the run, a call's arguments and
+// results, the stub object, catch frames and failures, and the stacks.
+// simhost_rt.honk serves the runtime's functions, simhost_thr.honk its
+// threads and queues.
+namespace a64host;
+import demand.be_a64_host;
+import demand.be_a64_sim;
+import be.types;
+import be.ir.ir;
+import be.obj.obj;
+import be.a64.sim;
+import .simhost_rt;
+import .simhost_thr;
+
+let CTX: i64 = 69;   // a saved register state: Sim.r up to R_PC (X0..X30, SP, V0..V31, NZCV, PC)
+let MAIN_RET: u64 = 0x5eed_0000;   // a64sim::RETURN_TO: gs_main's return
+let STACK_RET: u64 = 0x5eed_0010;   // a gs_on_stack thunk's
+let THREAD_RET: u64 = 0x5eed_0020;   // a worker's thunk's
+let MAIN_STACK: i64 = 8 << 20;
+let THREAD_STACK: i64 = 8 << 20;
+let HEADROOM: u64 = 128 << 10;   // GS_STACK_HEADROOM
+let GUARD: u64 = 1 << 20;
+let VA_BASE: u64 = 0x10_0000_0000;
+let HEAP_SIZE: i64 = 1 << 32;
+let MEM_MAX: i64 = 1 << 30;
+let CATCH_MAX: i64 = 64;   // GS_CATCH_MAX, per thread
+let STK_MAX: i64 = 64;   // gs_on_stack's entered at once, per thread
+let JB_SIZE: u64 = 256;
+let SLICE: i64 = 100000;   // the instructions a thread runs before the next may
+
+// What serving a call came to.
+let GO: i64 = 0;   // its results go to the registers and the stub returns
+let ENDED: i64 = 1;   // the program ended with Host.status
+let JUMPED: i64 = 2;   // the registers were set otherwise (a catch, a stack, a worker)
+
+let T_PENDING: i64 = 0;   // a worker not started
+let T_RUNNABLE: i64 = 1;
+let T_BLOCKED: i64 = 2;   // waiting for what wait and warg say
+let T_DONE: i64 = 3;
+let W_THREAD: i64 = 1;   // thread warg's end
+let W_QUEUE: i64 = 2;   // a message in queue warg
+let W_TIMED: i64 = 3;   // the same, or the wait's end
+
+// A thread: main (0), or a worker (its id + 1). The running one's
+// registers are the simulator's and its catch depth, stacks and on-stack
+// count Host's; the others keep theirs here and in Host.t_ctx.
+struct Thread {
+    entry: u64 = 0,
+    args: u64 = 0,
+    contained: bool = false,
+    state: i64 = 1,
+    wait: i64 = 0,
+    warg: i64 = 0,
+    timed_out: bool = false,
+    aborted: bool = false,
+    msg: u64 = 0,
+    msglen: i64 = 0,
+    ncatch: i64 = 0,
+    nstk: i64 = 0,
+    lo: u64 = 0,
+    hi: u64 = 0,
+    limit: u64 = 0,
+    caught_from: i64 = 0,   // what its last catch caught (thread-local in catch.rs)
+    caught_n: i64 = 0,
+    caught_k: i64 = 0,
+    caught_fail_k: i64 = 0,
+    caught_a0: i64 = 0,
+    caught_a1: i64 = 0,
+    caught_a2: i64 = 0,
+}
+
+// A message in a queue: its queue and its node (next, size, then bytes).
+struct QItem { q: i64, node: u64, taken: bool = false }
+
+root struct Host {
+    funcs: i64[>..] = [],   // the stub table: IR function ids
+    codes: i64[>..] = [],   // and each one's rt_code
+    out: u8[>..] = [],
+    err: u8[>..] = [],
+    status: i64 = 0,
+    // Catch frames (catch.rs), CATCH_MAX per thread from thread * CATCH_MAX:
+    // whether a Check one, whether its _setjmp ran, its saved registers
+    // (CTX words) and stacks (STK words).
+    c_check: bool[>..] = [],
+    c_set: bool[>..] = [],
+    c_ctx: u64[>..] = [],
+    c_stk: u64[>..] = [],
+    ncatch: i64 = 0,   // the running thread's
+    jb_base: u64 = 0,
+    caught: u8[>..] = [],   // the texts caught; the last at caught_from
+    caught_from: i64 = 0,
+    caught_n: i64 = 0,
+    caught_k: i64 = 0,
+    caught_fail_k: i64 = 0,
+    caught_a: i64[3] = [0, 0, 0],
+    kind: i64 = 0,   // the failing check's kind (GS_FAIL_KIND) and operands
+    args: i64[3] = [0, 0, 0],
+    contained: bool = false,   // whether the running thread is a contained worker
+    cmsg: u8[>..] = [],   // a contained worker's failure, from cmsg_from
+    cmsg_from: i64 = 0,
+    // The current stack and its limit; gs_on_stack's entered and not left
+    // (STK_MAX per thread).
+    lo: u64 = 0,
+    hi: u64 = 0,
+    limit: u64 = 0,
+    stk_ctx: u64[>..] = [],
+    stk_save: u64[>..] = [],   // per entry: lo, hi, limit before it
+    nstk: i64 = 0,
+    next_va: u64 = VA_BASE,
+    slept: i64 = 0,   // the nanoseconds gs_os_sleep_ms slept
+    heap: u64 = 0,
+    heap_end: u64 = 0,
+    // Threads and queues.
+    ts: Thread[>..] = [],
+    t_ctx: u64[>..] = [],   // CTX words per thread
+    cur: i64 = 0,   // the running thread
+    qlimit: i64[>..] = [],
+    qcount: i64[>..] = [],
+    items: QItem[>..] = [],
+    qlo: i64 = 0,
+}
+
+let STK: i64 = 4;   // a catch frame's stacks: lo, hi, limit, nstk
+
+// --- the stub object ----------------------------------------------------------------
+
+fn stub_object(o: obj::Obj&, fs: const i64[:]) / { ir::Ir } {
+    obj::init(o, obj::Machine.Aarch64);
+    let text = obj::add_section(o, ".text", obj::SecKind.Text, 16);
+    for k in 0..fs.len {
+        let name = ir::name_of(ir::Ir::funcs()[fs[k]].name);
+        let sym = obj::declare(o, name, obj::Bind.Global, obj::SymKind.Func);
+        var code: u8[>..] = [];
+        let words: u32[2] = [0xd440_0000 | ((k as! u32) << 5), 0xd65f_03c0];   // HLT #k; RET
+        for w in words {
+            for b in 0..4 {
+                code.push(((w >> ((8 * b) as! u32)) & 0xff) as! u8);
+            }
+        }
+        let at = obj::add_code(o, text, code, []);
+        obj::define(o, sym, text, at, 8);
+    }
+}
+
+// --- memory the host takes -------------------------------------------------------
+
+// Address space for size bytes, reserved in s (from lo + skip), a guard
+// gap after it.
+fn take_va(s: a64sim::Sim&, h: Host&, size: i64, skip: i64) -> u64 {
+    let a = h.next_va;
+    let n = ((size as! u64) + 0xffff) & ~(0xffff as u64);
+    h.next_va += n + GUARD;
+    a64sim::reserve(s, a + (skip as! u64), size - skip);
+    return a;
+}
+
+// n bytes of the host's heap, zeroed, 16-aligned; 0 when it is full.
+fn halloc(h: Host&, n: i64) -> u64 {
+    var size = if n < 16 {
+        16
+    } else {
+        n
+    };
+    size = (size + 15) / 16 * 16;
+    if h.heap + (size as! u64) > h.heap_end {
+        return 0;
+    }
+    let a = h.heap;
+    h.heap += size as! u64;
+    return a;
+}
+
+// --- registers ------------------------------------------------------------------------
+
+fn save_ctx(s: const a64sim::Sim&, buf: u64[>..]&, at: i64) {
+    if buf.len < at + CTX {
+        buf.resize(at + CTX, 0);
+    }
+    for k in 0..CTX {
+        buf[at + k] = s.r[k];
+    }
+}
+
+fn load_ctx(s: a64sim::Sim&, buf: const u64[:], at: i64) {
+    for k in 0..CTX {
+        s.r[k] = buf[at + k];
+    }
+}
+
+fn mask_of(t: be::Ty) -> u64 {
+    let n = be::ty_size(t);
+    return if n >= 8 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        ((1 as u64) << ((8 * n) as! u64)) - 1
+    };
+}
+
+// The arguments of a call of IR function f, as AAPCS64 placed them.
+fn call_args(s: a64sim::Sim&, f: i64, a: u64[>..]&) / { ir::Ir } {
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var ni = 0;
+    var nf = 0;
+    var off: u64 = 0;
+    for k in 0..sig.params.n {
+        let t = ir::Ir::tys()[sig.params.first + k];
+        var x: u64 = 0;
+        if be::ty_is_float(t) && nf < 8 {
+            x = s.r[a64sim::V0 + nf];
+            nf++;
+        } else if !be::ty_is_float(t) && ni < 8 {
+            x = s.r[ni];
+            ni++;
+        } else {
+            x = a64sim::read(s, s.r[a64sim::R_SP] + off, 8);
+            off += 8;
+        }
+        a.push(x & mask_of(t));
+    }
+}
+
+// The results res of a call of IR function f, to where AAPCS64 wants them.
+fn call_results(s: a64sim::Sim&, f: i64, res: const u64[:]) / { ir::Ir } {
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var ni = 0;
+    var nf = 0;
+    for k in 0..sig.results.n {
+        let t = ir::Ir::tys()[sig.results.first + k];
+        let x = if k < res.len {
+            res[k] & mask_of(t)
+        } else {
+            0
+        };
+        if be::ty_is_float(t) {
+            s.r[a64sim::V0 + nf] = x;
+            nf++;
+        } else {
+            s.r[ni] = x;
+            ni++;
+        }
+    }
+}
+
+// --- catch frames and failures ------------------------------------------------------
+
+fn fail_kind(h: Host&, k: i64, a: i64, b: i64, c: i64) {
+    h.kind = k;
+    h.args[0] = a;
+    h.args[1] = b;
+    h.args[2] = c;
+}
+
+// gs_catch_push: a frame, and the address its _setjmp names it by.
+fn catch_push(h: Host&, check: bool) -> u64 {
+    let i = h.cur * CATCH_MAX + h.ncatch;
+    if h.c_check.len <= i {
+        h.c_check.resize(i + 1, false);
+        h.c_set.resize(i + 1, false);
+    }
+    h.c_check[i] = check;
+    h.c_set[i] = false;
+    h.ncatch++;
+    return h.jb_base + (i as! u64) * JB_SIZE;
+}
+
+// _setjmp(jb): the frame jb names keeps the registers and stacks.
+fn catch_set(s: a64sim::Sim&, h: Host&, jb: u64) -> bool {
+    if jb < h.jb_base || (jb - h.jb_base) % JB_SIZE != 0 {
+        return false;
+    }
+    let i = ((jb - h.jb_base) / JB_SIZE) as! i64;
+    if i < h.cur * CATCH_MAX || i >= h.cur * CATCH_MAX + h.ncatch {
+        return false;
+    }
+    save_ctx(s, h.c_ctx, i * CTX);
+    if h.c_stk.len < (i + 1) * STK {
+        h.c_stk.resize((i + 1) * STK, 0);
+    }
+    h.c_stk[i * STK] = h.lo;
+    h.c_stk[i * STK + 1] = h.hi;
+    h.c_stk[i * STK + 2] = h.limit;
+    h.c_stk[i * STK + 3] = h.nstk as! u64;
+    h.c_set[i] = true;
+    return true;
+}
+
+// gs_catch_throw: a failed check goes to the nearest Check frame, failing
+// that it and an abort to the nearest Abort frame, whose _setjmp then
+// returns 1. Whether one took it.
+fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
+    let base = h.cur * CATCH_MAX;
+    var at = -1;
+    if h.kind != 0 {
+        var i = base + h.ncatch - 1;
+        while i >= base && at < 0 {
+            if h.c_check[i] {
+                at = i;
+            }
+            i--;
+        }
+    }
+    var j = base + h.ncatch - 1;
+    while j >= base && at < 0 {
+        if !h.c_check[j] {
+            at = j;
+        }
+        j--;
+    }
+    let kind = h.kind;
+    h.kind = 0;
+    if at < 0 || !h.c_set[at] {
+        return false;
+    }
+    h.caught_from = h.caught.len;
+    h.caught_n = msg.len;
+    h.caught.append(msg);
+    h.caught_k = if h.c_check[at] {
+        kind
+    } else {
+        0
+    };
+    h.caught_fail_k = kind;
+    for k in 0..3 {
+        h.caught_a[k] = h.args[k];
+    }
+    h.ncatch = at - base;
+    load_ctx(s, h.c_ctx, at * CTX);
+    h.lo = h.c_stk[at * STK];
+    h.hi = h.c_stk[at * STK + 1];
+    h.limit = h.c_stk[at * STK + 2];
+    h.nstk = h.c_stk[at * STK + 3] as! i64;
+    s.r[0] = 1;
+    return true;
+}
+
+// The NUL-terminated text at addr.
+fn c_text(s: a64sim::Sim&, addr: u64, out: u8[>..]&) {
+    var a = addr;
+    while a64sim::mapped(s, a, 1) {
+        let c = a64sim::read(s, a, 1);
+        if c == 0 {
+            return;
+        }
+        out.push(c as! u8);
+        a++;
+    }
+    if a == addr {
+        out.append("?");
+    }
+}
+
+// A check's failure (gs_fail): to a catch frame, else the end of a
+// contained worker with its message, else `honk runtime error: <msg>
+// (<file>:<line>)` and the end of the program.
+fn fail(s: a64sim::Sim&, h: Host&, msg: const u8[:], file: u64, line: u64) -> i64 {
+    if throw_to(s, h, msg) {
+        return JUMPED;
+    }
+    var t: u8[>..] = [];
+    t.append(msg);
+    if file != 0 {
+        t.append(" (");
+        c_text(s, file, t);
+        format(t, f":{(line as! u32) as! i32})");
+    }
+    if h.contained {
+        h.cmsg_from = h.cmsg.len;
+        h.cmsg.append(t);
+        return end_thread(s, h, true);
+    }
+    h.err.append("honk runtime error: ");
+    h.err.append(t);
+    h.err.push('\n');
+    h.status = EXIT_RUNTIME_ERROR;
+    return ENDED;
+}
+
+// A failure of the host itself (memory it cannot reach).
+fn host_fail(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> i64 {
+    var t: u8[>..] = [];
+    format(t, f"a64 host: {msg}");
+    return fail(s, h, t, 0, 0);
+}
+
+// --- stacks -------------------------------------------------------------------------------
+
+// gs_on_stack(budget, f, arg): f(arg) on a stack of its own of budget
+// bytes and the headroom, above a guard page.
+fn on_stack(s: a64sim::Sim&, h: Host&, budget: i64, f: u64, arg: u64) -> i64 {
+    let page: i64 = 4096;   // the runtime's gs_page_size
+    var need = budget;
+    if need < 0 {
+        need = 0;
+    }
+    if need > 1 << 40 {
+        h.err.append("honk runtime error: the program's stack budget is too large\n");
+        h.status = EXIT_RUNTIME_ERROR;
+        return ENDED;
+    }
+    if h.nstk >= STK_MAX {
+        h.err.append("honk runtime error: a64 host: too many programs with stack(n) entered at once\n");
+        h.status = EXIT_RUNTIME_ERROR;
+        return ENDED;
+    }
+    let total = (page + (HEADROOM as! i64) + need + page - 1) / page * page;
+    let base = take_va(s, h, total, page);
+    let e = h.cur * STK_MAX + h.nstk;
+    save_ctx(s, h.stk_ctx, e * CTX);
+    if h.stk_save.len < (e + 1) * 3 {
+        h.stk_save.resize((e + 1) * 3, 0);
+    }
+    h.stk_save[e * 3] = h.lo;
+    h.stk_save[e * 3 + 1] = h.hi;
+    h.stk_save[e * 3 + 2] = h.limit;
+    h.nstk++;
+    h.lo = base + (page as! u64);
+    h.hi = base + (total as! u64);
+    h.limit = h.lo + HEADROOM;
+    s.r[a64sim::R_SP] = h.hi;
+    s.r[0] = arg;
+    s.r[30] = STACK_RET;
+    s.r[a64sim::R_PC] = f;
+    return JUMPED;
+}
+
+// The thunk of the innermost gs_on_stack returned: its call returns.
+fn leave_stack(s: a64sim::Sim&, h: Host&) {
+    h.nstk--;
+    let e = h.cur * STK_MAX + h.nstk;
+    load_ctx(s, h.stk_ctx, e * CTX);
+    h.lo = h.stk_save[e * 3];
+    h.hi = h.stk_save[e * 3 + 1];
+    h.limit = h.stk_save[e * 3 + 2];
+}
+
+// --- the run --------------------------------------------------------------------------------
+
+// Serves the host call the simulator stopped at.
+fn host_call(s: a64sim::Sim&, h: Host&, xs: lower::XState&) -> i64 / { ir::Ir } {
+    let k = (s.r[a64sim::R_HOST] as! i64);
+    if k < 0 || k >= h.funcs.len {
+        h.err.append("a64 host: a host call of no stub\n");
+        h.status = STATUS_CRASH;
+        return ENDED;
+    }
+    let f = h.funcs[k];
+    let name = ir::name_of(ir::Ir::funcs()[f].name);
+    var a: u64[>..] = [];
+    call_args(s, f, a);
+    var res: u64[>..] = [];
+    let r = serve(s, h, xs, h.codes[k], name, a, res);
+    if r == GO {
+        call_results(s, f, res);
+    }
+    return r;
+}
+
+fn crash(s: const a64sim::Sim&, h: Host&, what: const u8[:]) {
+    format(h.err, f"\na64 simulator: {what} at pc {s.r[a64sim::R_PC]}\n");
+    h.status = STATUS_CRASH;
+}
+
+fn run_program(elf: const u8[:], fs: const i64[:], fuel: i64, out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64, bool / { ir::Ir } {
+    var s = a64sim::Sim {};
+    a64sim::setup(s, MAIN_STACK, MEM_MAX);
+    a64sim::load(s, elf, why);
+    if why.len > 0 {
+        return 0, false;
+    }
+    let entry, found = a64sim::symbol(elf, "gs_main");
+    if !found {
+        why.append("no gs_main in the executable");
+        return 0, false;
+    }
+    var h = Host {};
+    h.funcs.append(fs);
+    for f in fs {
+        h.codes.push(rt_code(ir::name_of(ir::Ir::funcs()[f].name)));
+    }
+    h.hi = a64sim::STACK_TOP;
+    h.lo = h.hi - (MAIN_STACK as! u64);
+    h.limit = h.lo + HEADROOM;
+    h.heap = take_va(s, h, HEAP_SIZE, 0);
+    h.heap_end = h.heap + (HEAP_SIZE as! u64);
+    h.jb_base = take_va(s, h, 1 << 32, 0);   // (only named, never touched)
+    h.ts.push(Thread {});
+    var xs = lower::XState {};
+    s.r[a64sim::R_PC] = entry;
+    s.r[a64sim::R_SP] = h.hi;
+    s.r[30] = MAIN_RET;
+    loop {
+        let left = fuel - (s.r[a64sim::R_STEPS] as! i64);
+        if left <= 0 {
+            crash(s, h, "out of fuel");
+            break;
+        }
+        let r = a64sim::proceed(s, if left < SLICE {
+            left
+        } else {
+            SLICE
+        });
+        if r == a64sim::OUT_FUEL && left > SLICE {
+            // The thread's slice is over: the next that can run runs.
+            if h.ts.len > 1 {
+                yield_now(s, h);
+            }
+            continue;
+        }
+        if r == a64sim::OUT_HOST {
+            if host_call(s, h, xs) == ENDED {
+                break;
+            }
+            continue;
+        }
+        if r == a64sim::OUT_RETURNED {
+            if s.r[a64sim::R_PC] == MAIN_RET {
+                h.status = (s.r[0] & 255) as! i64;
+                break;
+            }
+            if s.r[a64sim::R_PC] == STACK_RET && h.nstk > 0 {
+                leave_stack(s, h);
+                continue;
+            }
+            if s.r[a64sim::R_PC] == THREAD_RET && h.cur > 0 {
+                if end_thread(s, h, false) == ENDED {
+                    break;
+                }
+                continue;
+            }
+            crash(s, h, "a return to no frame");
+            break;
+        }
+        if r == a64sim::TRAP_STK_OVF || r == a64sim::TRAP_HEAP_OOB {
+            if s.r[a64sim::R_FAULT] >= h.lo - GUARD && s.r[a64sim::R_FAULT] < h.hi {
+                // The runtime's fault handler (impl_core.rs): not a check.
+                h.err.append("honk runtime error: native call stack overflow\n");
+                h.status = EXIT_RUNTIME_ERROR;
+                break;
+            }
+            crash(s, h, f"a memory fault at {s.r[a64sim::R_FAULT]}");
+            break;
+        }
+        if r == a64sim::OUT_NOMEM {
+            crash(s, h, "out of memory");
+            break;
+        }
+        if r == a64sim::OUT_FUEL {
+            crash(s, h, "out of fuel");
+            break;
+        }
+        if r == a64sim::OUT_UNDECODED {
+            crash(s, h, f"an undecodable word {s.r[a64sim::R_WORD]}");
+            break;
+        }
+        crash(s, h, f"trap {r}");
+        break;
+    }
+    out.append(h.out);
+    err.append(h.err);
+    return h.status, true;
+}
