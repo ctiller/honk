@@ -12,6 +12,7 @@
 namespace hchk;
 import .statestore;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .blockstore;
 import .lend;
@@ -198,9 +199,25 @@ fn local_views(g: Prog&, a: hast::Ast&, args: hast::List) -> bool {
 fn bound_from(g: Prog&, a: hast::Ast&, src: const u8[:], first: i64, args: hast::List, ptemp: bool) {
     for i in 0..args.n {
         let x = hast::at(a, args, i);
+        // (a typed parameter's argument is checked after: a place, or `&`
+        // of one, is checked now, as an untyped one's argument is)
+        var px = x;
+        match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { px = u.expr; } }, _ => {} }
+        if g.nty[x] < 0 && is_place_form(a, px) { settle(g, check(g, a, src, x, -1)); }
         g.pinfo[first + i].by = g.cur;
         g.pinfo[first + i].from = if ptemp { arg_local(g, a, x) } else { arg_param(g, a, x) };
     }
+}
+
+// Whether e is written as a place: a name, or a field or element of one.
+fn is_place_form(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { return true; },
+        Dot d => { return is_place_form(a, d.obj); },
+        Index i => { return is_place_form(a, i.obj); },
+        _ => {},
+    }
+    return false;
 }
 
 // The local of the calling function argument x views, as local_views
@@ -221,6 +238,54 @@ fn arg_param(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
     return param_index(g, if via_root { root(g, a, x) } else { owner(g, a, x) });
 }
 
+// Call of instance k, whose generic parameters bound from hb (Prog.fha)
+// include a block written here: per parameter given an argument (the
+// receiver first when extra is 1), this caller, and the local of its own
+// storage the argument is rooted at, or -1 (PInfo by and from).
+fn note_block_call(g: Prog&, a: hast::Ast&, k: i64, hb: i64, ng: i64, recv: i64, args: hast::List, extra: i64, nv: i64) {
+    var blk = false;
+    for j in 0..ng { if g.fha[hb + 1 + 2 * j] == H_FRAME { blk = true; } }
+    if !blk || g.cur < 0 { return; }
+    for i in 0..nv + extra {
+        if i >= g.fns[k].n { continue; }
+        let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
+        let xt = g.nty[x];
+        let pt = g.pinfo[g.fns[k].first + i].ty;
+        // (a reference parameter: the storage the argument names; one
+        // holding views by value: what they view, or the array given for
+        // a slice)
+        var r = Root { depth: 0, name: -1 };
+        if xt >= 0 && g.types[pt].k == TK.Ref { r = if g.types[xt].k == TK.Ref || !is_place(g, a, x) { root(g, a, x) } else { owner(g, a, x) }; }
+        else if xt >= 0 && holds_view(g, pt) { r = if holds_view(g, xt) || !is_place(g, a, x) { root(g, a, x) } else { owner(g, a, x) }; }
+        g.pinfo[g.fns[k].first + i].by = g.cur;
+        g.pinfo[g.fns[k].first + i].from = if r.depth >= 1 { r.name } else { -1 };
+    }
+}
+
+// A block's lexical return of v, a reference result rooted at its
+// parameter p: what the instance calling it gives p is rooted at that
+// instance's parameter, which the call in the block's home, the function
+// it returns from, gives its argument's root; one of that function's own
+// storage dies with it (§9.2 Return, §7.6), reported at the return (pos).
+fn block_return_param(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, pos: i64) {
+    if failed(g) || g.cur < 0 || g.fns[g.cur].ptemp || g.nty[v] < 0 { return; }
+    let vt = g.nty[v];
+    if g.types[vt].k != TK.Ref && !is_place(g, a, v) { return; }
+    let r = if g.types[vt].k == TK.Ref { root(g, a, v) } else { narrowed_owner(g, a, v) };
+    let p = param_index(g, r);
+    if r.depth != 0 || p < 0 { return; }
+    let bp = g.pinfo[g.fns[g.cur].first + p];
+    let u = bp.by;
+    let q = bp.from;
+    // (only an instance the home called itself, handing it this block)
+    if u < 0 || q < 0 || g.fns[u].blk >= 0 || q >= g.fns[u].n { return; }
+    let hp = g.pinfo[g.fns[u].first + q];
+    if hp.by < 0 || hp.by != g.fns[g.cur].outer || hp.from < 0 { return; }
+    var m: u8[>..] = [];
+    format(m, f"returning a reference rooted in {name_text(a, src, hp.from)}, which dies with this function");
+    error(g, pos, m);
+}
+
 // A block's lexical return of v from a function whose result is rt (§7.6
 // lexical return, checked as `return ... from` it is, §7.9): a reference
 // result's value is judged where it is returned (pos).
@@ -229,6 +294,7 @@ fn block_return_value(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64
     let t = check(g, a, src, v, g.types[rt].a);
     if t == g.t_never || block_return_dies(g, a, src, v, rt, pos) { return; }
     want_ref(g, a, src, v, rt);
+    block_return_param(g, a, src, v, pos);
 }
 
 // Where want_ref would find v (of reference result type rt) rooted in
