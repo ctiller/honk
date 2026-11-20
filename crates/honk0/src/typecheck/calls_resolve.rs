@@ -630,13 +630,6 @@ impl<'a> TypeCheck<'a> {
         f: F,
     ) {
         let sf = mi.sf.expect("MatchInfo must have a function");
-        self.each_default_in_place(|tc, fr| {
-            if fr.defaultfn == Some(sf) && fr.defaultparam == param as isize {
-                let pname = &tc.ast.functions[sf].params[param].name;
-                let qname = &tc.ast.functions[sf].qname;
-                tc.error(c, format!("the default of parameter {pname} of {qname} leads to this call, which takes it again (§7.1)"));
-            }
-        });
         let cur_real_spec = self.cur_real_frame().spec;
         let callline = self.ast.nodes[c].line;
         let mut fr = Frame::new();
@@ -686,7 +679,11 @@ impl<'a> TypeCheck<'a> {
             let p_name = self.ast.functions[sf].params[i].name.clone();
             let p_ty = self.ast.functions[sf].params[i].ty;
             let pt = best.paramtypes[i];
-            let d = clone_node(self.ast, p_def, &mut None);
+            let d = if self.default_in_place(sf, i) {
+                self.recurring_default(c, sf, i)
+            } else {
+                clone_node(self.ast, p_def, &mut None)
+            };
             if let NodeKind::Call { args, .. } = &mut self.ast.nodes[c].kind {
                 args.insert(i - shift, d);
             }

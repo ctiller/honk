@@ -22,6 +22,9 @@ pub struct PoolInstallation {
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
+    /// By function and parameter: the function returning that parameter's
+    /// default, for a default that may recur (§7.1, §7.8).
+    pub default_thunks: HashMap<(FnId, usize), FnId>,
     /// Lexical function bindings of source identifiers, before handler copying.
     pub local_functions: HashMap<NodeId, Vec<FnId>>,
     /// The source declaration of a syntactic function copy.

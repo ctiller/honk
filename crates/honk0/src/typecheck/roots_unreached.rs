@@ -88,8 +88,10 @@ impl<'a> TypeCheck<'a> {
     /// callees are checked on the call paths that lead to them; then the rest
     /// (cycles no root reaches) in declaration order.
     pub fn unreached_order(&self) -> Vec<FnId> {
+        // A default's function runs only where its default recurs (§7.1).
+        let thunks: HashSet<FnId> = self.ast.surface.default_thunks.values().copied().collect();
         let unreached: Vec<FnId> = (0..self.ast.functions.len())
-            .filter(|&sf| self.ast.functions[sf].specs.is_empty())
+            .filter(|&sf| self.ast.functions[sf].specs.is_empty() && !thunks.contains(&sf))
             .collect();
         let mut named: HashSet<&str> = HashSet::new();
         for &sf in &unreached {
