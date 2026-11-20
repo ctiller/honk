@@ -680,9 +680,10 @@ pub fn typecheck_program(ast: &mut Ast, unlowered: &Ast, library: bool, nomain: 
         let _tc = TypeCheck::new(ast, library, nomain);
         if time_passes {
             eprintln!(
-                "  typecheck pass {}: {:.1} ms",
+                "  typecheck pass {}: {:.1} ms{}",
                 pass_num,
-                t0.elapsed().as_secs_f64() * 1000.0
+                t0.elapsed().as_secs_f64() * 1000.0,
+                crate::runner::mem_status()
             );
         }
         // Check again only if something read a function as not recursive

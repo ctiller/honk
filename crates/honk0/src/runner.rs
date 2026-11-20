@@ -88,10 +88,26 @@ impl Lap {
     }
     pub fn mark(&mut self, what: &str) {
         if let Some(t) = self.0 {
-            eprintln!("time {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            eprintln!(
+                "time {what}: {:.1} ms{}",
+                t.elapsed().as_secs_f64() * 1e3,
+                mem_status()
+            );
             self.0 = Some(std::time::Instant::now());
         }
     }
+}
+
+/// The process's peak and current resident size, for `HONK0_TIME`.
+pub fn mem_status() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map_or(String::new(), |v| v.trim().to_string())
+    };
+    format!(" (hwm {}, rss {})", field("VmHWM:"), field("VmRSS:"))
 }
 
 impl Default for Lap {
