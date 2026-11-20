@@ -20,7 +20,8 @@ fn proof_decl_vdef(nid: i64, index: i64, name: i64) -> i64 / { Pr, core::Core } 
         return bridge_binding_at(nid, index, Pr::st().cur_spec);
     }
     let line = core::Core::nodes()[nid].line;
-    return bridge_decl_vdef(name, line.file_idx, line.line);
+    let found = bridge_decl_vdef(name, line.file_idx, line.line);
+    return if found >= 0 { found } else { copy_decl_vdef(nid, index) };
 }
 
 fn exact_proof_place(n: i64) -> i64 / { Pr, core::Core } {
@@ -179,7 +180,8 @@ fn proof_param_vdef(fn_id: i64, index: i64) -> i64 / { Pr, core::Core } {
         if spec.sf == fn_id && index < core::len(spec.params) { return core::at(spec.params, index); }
         return -1;
     }
-    return callee_param_vdef(fn_id, index);
+    let own = callee_param_vdef(fn_id, index);
+    return if own >= 0 || fn_first_spec(fn_id) >= 0 { own } else { copy_param_vdef(fn_id, index) };
 }
 
 // Parameter `index`'s variable in the one specialization of `fn_id` that
@@ -345,6 +347,17 @@ fn set_place_value(place: i64, lin: i64, prop: i64) / { Pr, core::Core } {
         Pr::fields().push(EnvField { owner: owner, var_name: root, field_name: field,
             lin: lin, prop: prop, len_lin: -1, entry_len_lin: -1 });
     }
+}
+
+// A projection of a projection of an owned binding (`m.decls.n`, no
+// reference on the way) names its place's current value: the first read
+// fixes a fresh value, which the place keeps until a write forgets it.
+fn owned_place_lin(nid: i64, place: i64) -> i64 / { Pr, core::Core } {
+    if place < 0 || Pr::st().call_depth > 0 || direct_proof_place(nid) != place
+        || proof_place_binding(place) < 0 { return lin_unknown(); }
+    let l = fresh_path_lin();
+    set_place_value(place, l, -1);
+    return l;
 }
 
 fn place_value_lin(place: i64) -> i64 / { Pr, core::Core } {
@@ -520,14 +533,175 @@ fn write_reach(nid: i64) -> i64 / { Pr, core::Core } {
     return Pr::st().fn_param_end;
 }
 
+// A value of this type is only its binding's own storage: it holds no
+// reference, slice, growable array, function or type parameter through which
+// other storage is reached (-1, unknown, is not).
+fn frame_private_type(t: i64, depth: i64) -> bool / { core::Core } {
+    if t < 0 || depth > 32 { return false; }
+    match core::Core::types()[t].kind {
+        PrimInt _ => { return true; },
+        PrimFloat _ => { return true; },
+        PrimBool => { return true; },
+        Refined r => { return frame_private_type(r.base, depth + 1); },
+        Array a => {
+            return a.akind == core::ArrayKind.Fixed && frame_private_type(a.sub, depth + 1);
+        },
+        Struct s => {
+            if s.inst >= 0 {
+                let ft = core::Core::structinsts()[s.inst].ftypes;
+                for i in 0..core::len(ft) {
+                    if !frame_private_type(core::at(ft, i), depth + 1) { return false; }
+                }
+                return true;
+            }
+            if core::len(s.args) > 0 { return false; }
+            let fl = core::Core::structs()[s.st].fields;
+            for i in 0..core::len(fl) {
+                if !frame_private_type(core::Core::fields()[core::at(fl, i)].ty, depth + 1) { return false; }
+            }
+            return true;
+        },
+        Enum e => {
+            if e.inst >= 0 {
+                let vf = core::Core::enuminsts()[e.inst].vftypes;
+                for i in 0..core::len(vf) {
+                    let inner = core::pair_list(core::at(vf, i));
+                    for j in 0..core::len(inner) { if !frame_private_type(core::at(inner, j), depth + 1) { return false; } }
+                }
+                return true;
+            }
+            if core::len(e.args) > 0 { return false; }
+            let vs = core::Core::enums()[e.en].variants;
+            for i in 0..core::len(vs) {
+                let fl = core::Core::variants()[core::at(vs, i)].fields;
+                for j in 0..core::len(fl) {
+                    if !frame_private_type(core::Core::fields()[core::at(fl, j)].ty, depth + 1) { return false; }
+                }
+            }
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+
+// A parameter passed by value whose type is frame-private: a write through
+// a reference parameter cannot reach it (it is the function's own copy).
+fn private_value_param(owner: i64) -> bool / { Pr, core::Core } {
+    if owner < Pr::st().fn_vmark || owner >= Pr::st().fn_param_end { return false; }
+    let vdef = Pr::vars()[owner].vdef;
+    return vdef >= 0 && frame_private_type(core::Core::vardefs()[vdef].ty, 0);
+}
+
 fn forget_reachable_place_values(nid: i64) / { Pr, core::Core } {
     let reach = write_reach(nid);
     for i in 0..Pr::fields().len {
         if Pr::fields()[i].owner >= reach { continue; }
+        if reach == Pr::st().fn_param_end && private_value_param(Pr::fields()[i].owner) { continue; }
         let key = core::text(Pr::fields()[i].field_name);
         if key.len >= 7 && key[..7] == "#avail:" { continue; }
         Pr::fields()[i].lin = -1;
         Pr::fields()[i].prop = -1;
+    }
+}
+
+// A value of this type may hold a reference a callee writes through: a
+// mutable reference or slice, or a type parameter or type not known here.
+// Function values are not counted (their captures are the call's).
+fn may_hold_writer(t: i64, depth: i64) -> bool / { Pr, core::Core } {
+    if t < 0 || depth > 32 { return true; }
+    let ty = core::Core::types()[t];
+    match ty.kind {
+        PrimInt _ => { return false; }, PrimFloat _ => { return false; },
+        PrimBool => { return false; }, Void => { return false; }, Fn _ => { return false; },
+        Refined r => { return may_hold_writer(r.base, depth + 1); },
+        Unresolved u => {
+            if u.name < 0 || u.name >= Pr::sym_info().len { return true; }
+            let next = Pr::sym_info()[u.name].alias_type;
+            return next < 0 || next == t || may_hold_writer(next, depth + 1);
+        },
+        Ref r => { return !(ty.cq || core::Core::types()[r.sub].cq) || may_hold_writer(r.sub, depth + 1); },
+        Slice x => { return !(ty.cq || core::Core::types()[x.sub].cq) || may_hold_writer(x.sub, depth + 1); },
+        Array a => { return may_hold_writer(a.sub, depth + 1); },
+        Struct x => {
+            if x.inst >= 0 {
+                let ft = core::Core::structinsts()[x.inst].ftypes;
+                for i in 0..core::len(ft) { if may_hold_writer(core::at(ft, i), depth + 1) { return true; } }
+                return false;
+            }
+            if core::len(x.args) > 0 { return true; }
+            let fl = core::Core::structs()[x.st].fields;
+            for i in 0..core::len(fl) {
+                if may_hold_writer(core::Core::fields()[core::at(fl, i)].ty, depth + 1) { return true; }
+            }
+            return false;
+        },
+        Enum e => {
+            if e.inst >= 0 {
+                let vf = core::Core::enuminsts()[e.inst].vftypes;
+                for i in 0..core::len(vf) {
+                    let inner = core::pair_list(core::at(vf, i));
+                    for j in 0..core::len(inner) { if may_hold_writer(core::at(inner, j), depth + 1) { return true; } }
+                }
+                return false;
+            }
+            if core::len(e.args) > 0 { return true; }
+            let vs = core::Core::enums()[e.en].variants;
+            for i in 0..core::len(vs) {
+                let fl = core::Core::variants()[core::at(vs, i)].fields;
+                for j in 0..core::len(fl) {
+                    if may_hold_writer(core::Core::fields()[core::at(fl, j)].ty, depth + 1) { return true; }
+                }
+            }
+            return false;
+        },
+        Variant v => { return may_hold_writer(v.adt, depth + 1); },
+        _ => { return true; },
+    }
+}
+
+// A `let` binding (a parameter too, language §7.1) whose type is
+// frame-private: no reference to it can be written through, and it holds
+// none, so no callee reaches its storage.
+fn unreachable_let(owner: i64) -> bool / { Pr, core::Core } {
+    if owner < 0 || owner >= Pr::vars().len { return false; }
+    let vdef = Pr::vars()[owner].vdef;
+    if vdef < 0 { return false; }
+    let vd = core::Core::vardefs()[vdef];
+    return !vd.is_var && frame_private_type(vd.ty, 0);
+}
+
+// A callee given a value that holds a reference may write wherever that
+// reference leads: any field, length, or `var` binding's value, except a
+// frame-private `let` binding's.
+fn forget_held_reference_reach() / { Pr, core::Core } {
+    for i in 0..Pr::fields().len {
+        if unreachable_let(Pr::fields()[i].owner) { continue; }
+        let key = core::text(Pr::fields()[i].field_name);
+        if key.len >= 7 && key[..7] == "#avail:" { continue; }
+        Pr::fields()[i].lin = -1;
+        Pr::fields()[i].prop = -1;
+        if Pr::fields()[i].len_lin >= 0 { Pr::fields()[i].len_lin = fresh_length_lin(); }
+    }
+    for i in 0..Pr::vars().len {
+        if unreachable_let(i) { continue; }
+        let vdef = Pr::vars()[i].vdef;
+        // A slice's length is its own (a view never grows).
+        var slice = false;
+        if vdef >= 0 && core::Core::vardefs()[vdef].ty >= 0 {
+            match core::Core::types()[core::Core::vardefs()[vdef].ty].kind { Slice _ => { slice = true; }, _ => {}, }
+        }
+        if Pr::vars()[i].len_lin >= 0 && !slice { Pr::vars()[i].len_lin = fresh_length_lin(); }
+        if vdef < 0 { continue; }
+        let vd = core::Core::vardefs()[vdef];
+        var writable = vd.is_var;
+        if !writable && vd.ty >= 0 {
+            match core::Core::types()[vd.ty].kind { Ref _ => { writable = true; }, _ => {}, }
+        }
+        if writable {
+            let l = fresh_path_lin();
+            Pr::vars()[i].lin = l;
+            Pr::vars()[i].prop = prop_rel(REL_NE, l, lin_const(0));
+        }
     }
 }
 

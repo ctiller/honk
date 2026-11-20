@@ -1,9 +1,9 @@
-# honki stops the JSON cases at tree.honk 103:32, before the narrowed return
+# honki stops the JSON cases at tree.honk 143:26, before the narrowed return
 
 `docs/findings/honki-narrowed-optional-return-root.md` says
 `tests/stdlib/stdlib_json.honk`, `tests/lifetimes/nested_rebind_loop.honk`
 and `tests/threads/thread_static_views.honk` fail at `stdlib/json/tree.honk`
-156:34. `honki check` rejects each first at 103:32 (`last.next .= node`):
+156:34. `honki check` rejects each first at 143:26 (`last.next .= node`):
 "a relative reference must point within the same root as its location
 (§3.9); this reference is rooted at doc". There `last` is also rebound by
 `last .= o.last`, read back out of `outer` (language §9.5,

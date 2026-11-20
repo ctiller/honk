@@ -16,8 +16,11 @@ destinations for branch constructs, not by-value builtin parameters.
 
 honk0 and honkc both reject line 27 at 27:10 ("k is not fixed-size and is
 not copied implicitly (§4.1): pass copy(k) for a copy, or bind it by
-reference"); honki lists the case in its baseline.
+reference"); `honki check` accepts it (exit 0, no output),
+and honki lists the case in its baseline.
 
-Options: the case writes `qput(copy(k))` (the program's output is
-unchanged); or §11.2 states that `qput` takes its argument as a builtin
-operand (copying an lvalue into the queue's storage), and the case stands.
+Options: the case writes `qput(copy(k))` (the output is unchanged), but
+then no case pins honki's accept of a non-fixed lvalue at `qput`, so a
+reject case would be needed; or §11.2 states that `qput` takes its
+argument as a builtin operand (copying an lvalue into the queue's
+storage), and the case stands.

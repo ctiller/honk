@@ -15,3 +15,9 @@ value of type Cell&<varint in Pool.cells>?, got Cell" at 78:48 of
 Fix: at an optional reference destination, take a block's tail that is
 storage of the pointee type (or a reference to it) by reference, as an
 `if`'s branch, in the checker and in the run.
+
+The same case then needs a `match` arm (`match c5.v { 105 => null, _ =>
+c5 }`, 100:77, "branches have mismatched types") and a block with a
+statement at a non-optional reference destination (101:9, "a reference
+to a temporary", `branch_place` in `honki/check/roots.honk` takes only
+bare blocks).
