@@ -6,7 +6,9 @@
 // no cycle, or such a parameter of the caller, forwarded or projected
 // (found to a fixpoint). A function in a cycle storing a reference rooted
 // at any other of its parameters into memory a parameter or global
-// reaches is rejected.
+// reaches is rejected. A nested function or block in a cycle with the
+// function it is written in names that function's parameters and locals
+// as that function does.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
@@ -76,6 +78,69 @@ fn param_of(g: Prog&, f: i64, x: i64) -> i64 {
     return -1;
 }
 
+// The function, f or one it is written in (a nested function's or a
+// block's home, outward), that declares the variable Ident node x names
+// in f, by declaration; -1 if none.
+fn decl_fn(g: Prog&, a: hast::Ast&, f: i64, x: i64) -> i64 {
+    if x < 0 {
+        return -1;
+    }
+    if g.nres[x] == R_LOCAL {
+        return f;
+    }
+    if g.nres[x] != R_UPVAL || x >= g.ndecl.len || g.ndecl[x] < 0 {
+        return -1;
+    }
+    let pos = a.toks[g.ndecl[x]].pos;
+    var h = g.fns[f].outer;
+    while h >= 0 && h < g.fns.len {
+        let hi = g.fns[h];
+        for i in 0..hi.n {
+            if g.pinfo[hi.first + i].name == g.ndecl[x] {
+                return h;
+            }
+        }
+        let b = fn_body(g, a, h);
+        if b >= 0 && a.nodes[b].pos <= pos && pos < a.nodes[b].end {
+            return h;
+        }
+        h = hi.outer;
+    }
+    return -1;
+}
+
+// Whether Ident node x, in f (in a cycle), names a variable of a function
+// of f's cycle: f's own, or captured from a function it is written in
+// that is in the same cycle (§7.8: a block's body runs in the call that
+// calls it, as a member of the cycle that call is in).
+fn cyc_var(g: Prog&, a: hast::Ast&, c: Cyc&, f: i64, x: i64) -> bool {
+    let h = decl_fn(g, a, f, x);
+    return h >= 0 && c.comp[f] >= 0 && c.comp[h] == c.comp[f];
+}
+
+// The parameter (its Prog.pinfo index) Ident node x names in f: f's own,
+// or one cyc_var finds captured; -1 if none.
+fn cyc_param(g: Prog&, a: hast::Ast&, c: Cyc&, f: i64, x: i64) -> i64 {
+    if x >= 0 && g.nres[x] == R_LOCAL {
+        let i = param_of(g, f, x);
+        return if i >= 0 {
+            g.fns[f].first + i
+        } else {
+            -1
+        };
+    }
+    if !cyc_var(g, a, c, f, x) {
+        return -1;
+    }
+    let hi = g.fns[decl_fn(g, a, f, x)];
+    for i in 0..hi.n {
+        if g.pinfo[hi.first + i].name == g.ndecl[x] {
+            return hi.first + i;
+        }
+    }
+    return -1;
+}
+
 // Whether parameter type t passes references or views.
 fn passes_view(g: Prog&, t: i64) -> bool {
     return g.types[t].k == TK.Ref || holds_view(g, t);
@@ -134,15 +199,15 @@ fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&)
                 hast::at(a, args, j - extra)
             };
             let b = base_ident(a, x);
-            if b < 0 || g.nres[b] != R_LOCAL {
+            if b < 0 || (g.nres[b] != R_LOCAL && !cyc_var(g, a, c, f, b)) {
                 continue;
             }
-            let i = param_of(g, f, b);
+            let i = cyc_param(g, a, c, f, b);
             // A local's own storage, lent or viewed (not one holding a
             // reference or view from elsewhere, whose root is not judged).
             let own = !g.nref[b] && g.nty[b] >= 0 && (g.types[g.pinfo[pj].ty].k == TK.Ref || !holds_view(g, settle(g, g.nty[b])));
             let bad = if i >= 0 {
-                !ok[g.fns[f].first + i]
+                !ok[i]
             } else {
                 c.comp[f] >= 0 && own
             };
@@ -242,17 +307,24 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
     }
     if dest >= 0 && val >= 0 {
         let db = base_ident(a, dest);
-        let dp = param_of(g, f, db);
+        let dp = cyc_param(g, a, c, f, db);
+        // (storage a parameter f captures names is judged by what is
+        // stored there only)
+        let own_dp = if db >= 0 && g.nres[db] == R_LOCAL {
+            dp
+        } else {
+            -1
+        };
         // (any parameter the value may be rooted at: a reference local's
         // binding, a call's result through its callee's returns, §9.2)
         let base = g.cvs.len;
         g.cvn++;
         let tag = g.cvn;
-        val_params(g, a, f, val, tag, 0);
+        val_params(g, a, c, f, val, tag, 0);
         var bad = false;
         var q = base;
         while q < g.cvs.len {
-            if g.cvs[q] == tag && (!ok[g.fns[f].first + g.cvs[q + 1]] || (dp >= 0 && !ok[g.fns[f].first + dp])) {
+            if g.cvs[q] == tag && (!ok[g.cvs[q + 1]] || (own_dp >= 0 && !ok[own_dp])) {
                 bad = true;
             }
             q += 2;
@@ -389,9 +461,9 @@ fn forwards(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, cls: i64[>..]&, br
                 hast::at(a, args, j - extra)
             };
             let b = base_ident(a, x);
-            let i = param_of(g, f, b);
+            let i = cyc_param(g, a, c, f, b);
             if i >= 0 {
-                let r1 = find_cls(cls, g.fns[f].first + i);
+                let r1 = find_cls(cls, i);
                 let r2 = find_cls(cls, pj);
                 if r1 != r2 {
                     cls[r2] = r1;
@@ -418,24 +490,24 @@ fn forwards(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, cls: i64[>..]&, br
 // and rebindings may be; for a branch, each branch's; for a call's result,
 // those of the arguments its callee returns a parameter's root of: onto
 // Prog.cvs as (tag, parameter) pairs.
-fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
+fn val_params(g: Prog&, a: hast::Ast&, c: Cyc&, f: i64, v: i64, tag: i64, depth: i64) {
     if v < 0 || depth > 8 {
         return;
     }
     match a.nodes[v].e {
         If x => {
-            val_params(g, a, f, x.then_b, tag, depth + 1);
-            val_params(g, a, f, x.else_b, tag, depth + 1);
+            val_params(g, a, c, f, x.then_b, tag, depth + 1);
+            val_params(g, a, c, f, x.else_b, tag, depth + 1);
             return;
         },
         Match m => {
             for i in 0..m.arms.n {
-                val_params(g, a, f, a.arms[hast::at(a, m.arms, i)].body, tag, depth + 1);
+                val_params(g, a, c, f, a.arms[hast::at(a, m.arms, i)].body, tag, depth + 1);
             }
             return;
         },
         Block b => {
-            val_params(g, a, f, b.tail, tag, depth + 1);
+            val_params(g, a, c, f, b.tail, tag, depth + 1);
             return;
         },
         Call _ => {
@@ -446,12 +518,19 @@ fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
             let from = g.cvs.len;
             g.cvn++;
             let htag = g.cvn;
-            returned_params(g, a, h, fn_body(g, a, h), htag, depth + 1);
+            returned_params(g, a, c, h, fn_body(g, a, h), htag, depth + 1);
             let to = g.cvs.len;
             var q = from;
+            let hi = g.fns[h];
             while q < to {
-                if g.cvs[q] == htag {
-                    val_params(g, a, f, call_arg(g, a, v, g.cvs[q + 1]), tag, depth + 1);
+                // (one of h's own: what the call gives it; one h captures
+                // from a function of the cycle: that one)
+                if g.cvs[q] == htag && g.cvs[q + 1] >= hi.first && g.cvs[q + 1] < hi.first + hi.n {
+                    val_params(g, a, c, f, call_arg(g, a, v, g.cvs[q + 1] - hi.first), tag, depth + 1);
+                } else if g.cvs[q] == htag {
+                    let x = g.cvs[q + 1];
+                    g.cvs.push(tag);
+                    g.cvs.push(x);
                 }
                 q += 2;
             }
@@ -463,7 +542,7 @@ fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
     if b < 0 {
         return;
     }
-    let p = param_of(g, f, b);
+    let p = cyc_param(g, a, c, f, b);
     if p >= 0 {
         g.cvs.push(tag);
         g.cvs.push(p);
@@ -506,7 +585,7 @@ fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
         match n.e {
             VarDecl d => {
                 if d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == tok {
-                    val_params(g, a, f, hast::at(a, d.inits, 0), tag, depth + 1);
+                    val_params(g, a, c, f, hast::at(a, d.inits, 0), tag, depth + 1);
                 }
             },
             Assign s => {
@@ -515,7 +594,7 @@ fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
                     match a.nodes[l].e {
                         Ident _ => {
                             if l < g.ndecl.len && g.ndecl[l] == tok {
-                                val_params(g, a, f, hast::at(a, s.rhs, 0), tag, depth + 1);
+                                val_params(g, a, c, f, hast::at(a, s.rhs, 0), tag, depth + 1);
                             }
                         },
                         _ => {},
@@ -530,13 +609,13 @@ fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
 // The parameters of h whose roots what h returns (under e: each return's
 // value and its body's tail) may carry, onto Prog.cvs as val_params
 // (tagged tag).
-fn returned_params(g: Prog&, a: hast::Ast&, h: i64, e: i64, tag: i64, depth: i64) {
+fn returned_params(g: Prog&, a: hast::Ast&, c: Cyc&, h: i64, e: i64, tag: i64, depth: i64) {
     if e < 0 || depth > 8 {
         return;
     }
     match a.nodes[e].e {
         Block b => {
-            val_params(g, a, h, b.tail, tag, depth + 1);
+            val_params(g, a, c, h, b.tail, tag, depth + 1);
         },
         _ => {},
     }
@@ -548,7 +627,7 @@ fn returned_params(g: Prog&, a: hast::Ast&, h: i64, e: i64, tag: i64, depth: i64
         match n.e {
             Return r => {
                 if r.vals.n == 1 {
-                    val_params(g, a, h, hast::at(a, r.vals, 0), tag, depth + 1);
+                    val_params(g, a, c, h, hast::at(a, r.vals, 0), tag, depth + 1);
                 }
             },
             _ => {},
