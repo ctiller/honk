@@ -24,6 +24,9 @@ import .adt;
 import .arr;
 import .render;
 import .host;
+import .img;
+import .rel;
+import .bi2;
 
 import .call;
 
@@ -81,16 +84,65 @@ fn builtin_call(n: i64, want: bool) -> i64 {
         Assume => {
             return -1;
         },
+        IndexOf => {
+            // (The reference's address less the elements', in elements.)
+            let p, t = place_deref(core::at(an, 0));
+            let e, l = elems_len(p, t);
+            let es = slot(8);
+            store_slot(es, e);
+            let r = ref_arg(core::at(an, 1));
+            let d = bin(ir::Op.Isub, r, load_slot(es, be::Ty.I64));
+            let esz = size_of(elem_type(t));
+            let q = if esz == 1 {
+                d
+            } else {
+                bin(ir::Op.Sdiv, d, k64(esz))
+            };
+            return coerce(q, t_i64(), core::Core::nodes()[n].expr_type);
+        },
+        CheckLength => {
+            let t = recv_type(core::at(an, 0));
+            let esz = size_of(elem_type(t));
+            let v = val_as(core::at(an, 1), t_i64());
+            let vs = slot(8);
+            store_slot(vs, v);
+            let max = (2048 << 20) / (if esz < 1 {
+                1
+            } else {
+                esz
+            });
+            let x = load_slot(vs, be::Ty.I64);
+            check_fail_if(icmp(ir::Cond.Ugt, x, k64(max)), [kc(be::Ty.I32, 3), x, k64(max), k64(0)], GS_E_ARRAYLEN, if core::len(an) > 2 {
+                core::at(an, 2)
+            } else {
+                -1
+            }, ln);
+            return coerce(load_slot(vs, be::Ty.I64), t_i64(), core::Core::nodes()[n].expr_type);
+        },
+        RangeIndex => {
+            return range_index(n, an, info, ln);
+        },
+        Copy => {
+            return val_as(core::at(an, 0), core::Core::nodes()[n].expr_type);
+        },
+        ToBytes => {
+            if core::len(an) < 2 {
+                return unsupported("to_bytes as a value");
+            }
+            to_bytes_call(an);
+            return -1;
+        },
         Default => {
             let ty = core::at(info.ret_types, 0);
+            let et = core::Core::nodes()[n].expr_type;
             if info.default_init >= 0 {
-                return val_as(info.default_init, ty);
+                return coerce(val_as(info.default_init, ty), ty, et);
             }
             let st, sc = scalar(ty);
             if !sc {
                 return unsupported(f"the default of a {type_desc(ty)}");
             }
-            return zero_of(st);
+            return coerce(zero_of(st), ty, et);
         },
         Assert => {
             let c = truth(core::at(an, 0));
@@ -152,6 +204,27 @@ fn builtin_into(n: i64, addr: i64) {
                 return;
             }
             store_typed(di, ty, addr);
+        },
+        Copy => {
+            let et = core::Core::nodes()[n].expr_type;
+            if slice_sub(et) >= 0 {
+                // A slice of a copy of its elements (cg's bi_copy).
+                let rt = core::at(info.ret_types, 0);
+                let as_ = slot(8);
+                store_slot(as_, addr);
+                let h = rz_temp_as(core::at(an, 0), rt);
+                let e, l = elems_len(h, rt);
+                store_v(e, load_slot(as_, be::Ty.I64), 0);
+                store_v(l, load_slot(as_, be::Ty.I64), 8);
+                return;
+            }
+            store_typed(core::at(an, 0), et, addr);
+        },
+        BytesOf => {
+            bytes_of_into(an, addr);
+        },
+        Str => {
+            str_into(n, addr);
         },
         _ => {
             unsupported(f"the value of the builtin {def.name}");
@@ -249,7 +322,19 @@ fn builtin_construct(n: i64, d: Dst) {
             let di = info.default_init;
             if di >= 0 {
                 construct(di, d);
+            } else if is_image(d.ty) {
+                img_zero(d.ty, d.stk);
             }
+        },
+        Copy => {
+            construct(core::at(an, 0), d);
+        },
+        ToBytes => {
+            if core::len(an) > 1 || is_dyn_limited(d.ty) {
+                unsupported("to_bytes of this shape");
+                return;
+            }
+            to_bytes_at(an, d.slot, d.stk, d.ty);
         },
         _ => {
             unsupported(f"a resizable value of the builtin {def.name}");
@@ -274,6 +359,21 @@ fn text_off(c: i64, s: i64) {
 
 // Writes the text of node a at the address in slot cur, which moves past it.
 fn format_piece(a: i64, cur: i64) {
+    let et0 = core::Core::nodes()[a].expr_type;
+    if et0 >= 0 && is_optional_ref(et0) {
+        // `null`, or what it refers to.
+        var p = -1;
+        if is_fat_ref(et0) {
+            let h, st = rz_ref_arg(a);
+            p = h;
+        } else {
+            p = rel_ptr(a);
+        }
+        let ps = slot(8);
+        store_slot(ps, p);
+        render_ref(cur, ps, ref_sub(et0), false, 0);
+        return;
+    }
     let t = operand_t(core::Core::nodes()[a].expr_type);
     if fmt_spec_for(t) >= 0 {
         let p, pt = place_deref(a);
@@ -324,4 +424,78 @@ fn format_piece(a: i64, cur: i64) {
     // Anything else: its text by its type.
     let p, pt = place_deref(a);
     render_at(cur, p, pt, false, 0);
+}
+
+// When c holds, a failed check of the given operands (a GS_E_* error), or
+// with a literal message msg (gs_checkfail_msg) when msg >= 0 (cg's
+// fail_call).
+fn check_fail_if(c: i64, ops: const i64[:], err: i64, msg: i64, ln: core::Line) {
+    if msg < 0 {
+        var args: i64[>..] = [];
+        args.append(ops);
+        args.push(kc(be::Ty.I32, err));
+        fail_if(c, "gs_checkfail", args, ln);
+        return;
+    }
+    var bytes: u8[>..] = [];
+    match core::Core::nodes()[msg].kind {
+        StrLit sl => {
+            for i in 0..core::len(sl.val) {
+                bytes.push(core::at(sl.val, i) as! u8);
+            }
+        },
+        _ => {
+            unsupported("a check's message that is not a literal");
+            return;
+        },
+    }
+    var args: i64[>..] = [];
+    args.append(ops);
+    args.push(bytes_addr(bytes, false));
+    args.push(k64(bytes.len));
+    fail_if(c, "gs_checkfail_msg", args, ln);
+}
+
+// recv.range_index(s[, msg]) (cg's bi_range_index): where slice s starts
+// in recv's elements, 0 for an empty one; a pool check makes it lie
+// wholly inside them.
+fn range_index(n: i64, an: core::List, info: core::CallInfo, ln: core::Line) -> i64 {
+    let p, t = place_deref(core::at(an, 0));
+    let sub = elem_type(t);
+    let esz = size_of(sub);
+    let e, l = elems_len(p, t);
+    let es = slot(8);
+    store_slot(es, e);
+    let ls = slot(8);
+    store_slot(ls, l);
+    let sv = slot(16);
+    store_typed(core::at(an, 1), core::Core::nodes()[core::at(an, 1)].expr_type, slot_addr(sv));
+    let r = slot(8);
+    store_slot(r, k64(0));
+    let some = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Ne, load64(slot_addr(sv), 8), k64(0)), some, done);
+    start(some);
+    let off = bin(ir::Op.Isub, load64(slot_addr(sv), 0), load_slot(es, be::Ty.I64));
+    let os = slot(8);
+    store_slot(os, off);
+    if info.pool_check {
+        let o = load_slot(os, be::Ty.I64);
+        let lo = bin(ir::Op.Udiv, o, k64(esz));
+        let slen = load64(slot_addr(sv), 8);
+        let vlen = load_slot(ls, be::Ty.I64);
+        let b1 = icmp(ir::Cond.Ne, bin(ir::Op.Urem, o, k64(esz)), k64(0));
+        let b2 = icmp(ir::Cond.Uge, lo, vlen);
+        let b3 = icmp(ir::Cond.Ugt, slen, bin(ir::Op.Isub, vlen, lo));
+        let bad = bin(ir::Op.Bor, bin(ir::Op.Bor, b1, b2), b3);
+        check_fail_if(bad, [kc(be::Ty.I32, 2), lo, bin(ir::Op.Iadd, lo, slen), vlen], GS_E_ARRAYSLICE, if core::len(an) > 2 {
+            core::at(an, 2)
+        } else {
+            -1
+        }, ln);
+    }
+    store_slot(r, bin(ir::Op.Udiv, load_slot(os, be::Ty.I64), k64(esz)));
+    goto_(done);
+    start(done);
+    return coerce(load_slot(r, be::Ty.I64), t_i64(), core::Core::nodes()[n].expr_type);
 }
