@@ -23,3 +23,10 @@ Accepted:
    ww.h.r[..]` used after: "cannot call f: it shrinks a while k is still
    used". `docs/design/language/05.1-grow-only-arrays.md` (§5.1): the
    call is an excl use whatever its body does.
+5. Accepted: `Graph::nodes().append([N<Graph> { key: 1, link: self }])`
+   and `let P .= Graph::nodes(); P.push(N<Graph> { key: 3, link: self });`
+   (`link: N<G>&<u32 in G.nodes>`; main: "self initializes ... only in a
+   literal being built inside Graph.nodes").
+   `docs/design/language/03.9-relative-references.md` (§3.9): `self` is
+   valid "when constructing directly within `pool` (`push`, `append`, or
+   element assignment)"; §4.2 builds appended literals in place.
