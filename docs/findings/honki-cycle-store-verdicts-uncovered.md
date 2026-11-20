@@ -15,3 +15,8 @@ store rule and forwarded parameters
   f(local, q, k - 1); } return 0; } return g(n); }` is rejected at `p`
   ("references may only be passed down, not stored, inside a recursive
   cycle"). Needs a reject case.
+* In `tests/errors_tc/cycle_read_through_target.honk`, `rest` storing
+  `c.nodes.push(...)`, or a local bound to it, into `left_node.right` is
+  rejected there as that case's `r` is: a push's result is rooted where
+  its array is (§3.3) and `left_node` is not passed on. Needs reject
+  cases.

@@ -6,7 +6,7 @@ rule, forwarded parameters, iterative return-root fixpoint) rejects these
 
 * `cycle_holder_growshrink`, `cycle_holder_growshrink_store` (a back
   edge's holder result holds what the return before it holds)
-* `cycle_read_through_target`, `cycle_read_through_two_pools`
+* `cycle_read_through_two_pools`
 * `growshrink_slot_holder_rec_merge` (a holder that may be a back edge's
   result, stored)
 
