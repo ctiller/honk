@@ -483,7 +483,7 @@ impl<'a> TypeCheck<'a> {
                 tc.ast.vardefs[vd].reusable = reusable;
                 defs.push(vd);
             }
-            tc.ast.nodes[g].defs = defs;
+            tc.ast.nodes[g].defs = defs.into();
         }
 
         let init_ok = tc.check_root(

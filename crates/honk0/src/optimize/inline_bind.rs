@@ -102,7 +102,7 @@ impl Inliner {
             },
             ln,
         );
-        opt.ast.nodes[vd].defs = vec![remapped];
+        opt.ast.nodes[vd].defs = vec![remapped].into();
         opt.ast.nodes[vd].expr_type = Some(opt.ast.void_type);
         Some(vd)
     }

@@ -135,7 +135,7 @@ pub fn clone_arm(ast: &mut Ast, arm: &MatchArm, exp: &mut Option<&mut ExpansionC
                 );
                 ast.nodes[nid].end = lo_end;
                 ast.nodes[nid].origin = Some(lo_orig);
-                ast.nodes[nid].expansion_trace = ctx.trace.clone();
+                ast.nodes[nid].expansion_trace = ctx.trace.clone().into();
                 pi.lo = nid;
                 pi.variant_owner = variant_owner;
                 replaced = true;
@@ -550,12 +550,12 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
                 )
             };
             let c = ast.new_node(NodeKind::Ident { name, ns }, line);
-            ast.nodes[c].expansion_error = err;
+            ast.nodes[c].expansion_error = err.into();
             c
         };
         ast.nodes[c].end = end;
         ast.nodes[c].origin = Some(orig);
-        ast.nodes[c].expansion_trace = trace;
+        ast.nodes[c].expansion_trace = trace.into();
         return c;
     }
 
@@ -596,7 +596,7 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
     let trace = if let Some(ctx) = exp.as_ref() {
         ctx.trace.clone()
     } else {
-        ast.nodes[id].expansion_trace.clone()
+        ast.nodes[id].expansion_trace.to_string()
     };
 
     ast.nodes[new_id].cap_type = ast.nodes[id]
@@ -622,7 +622,7 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
     ast.nodes[new_id].origin = Some(orig);
     ast.nodes[new_id].expansion_binding = binding;
     ast.nodes[new_id].excl_at = ast.nodes[id].excl_at;
-    ast.nodes[new_id].expansion_trace = trace;
+    ast.nodes[new_id].expansion_trace = trace.into();
 
     if let Some(ctx) = exp.as_deref_mut()
         && let NodeKind::Dot { name, .. } = &mut ast.nodes[new_id].kind

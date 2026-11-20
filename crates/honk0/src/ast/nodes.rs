@@ -2,6 +2,7 @@ use crate::diag::Line;
 use crate::token::TType;
 
 use super::decls::*;
+use super::thin::{Thin, ThinString};
 use super::types::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,9 +305,9 @@ pub struct Node {
     pub no_value: bool,
     pub nf_temp: bool,
     pub origin: Option<NodeId>,
-    pub expansion_trace: String,
+    pub expansion_trace: ThinString,
     pub expansion_binding: usize,
-    pub expansion_error: String,
+    pub expansion_error: ThinString,
     pub fixed_type: Option<TypeId>,
     pub vdef: Option<VarDefId>,
     pub fnref: Option<FnId>,
@@ -346,15 +347,15 @@ pub struct Node {
     pub target: Option<FnId>,
     pub target_spec: Option<FnSpecId>,
     pub idx_def: Option<VarDefId>,
-    pub right_kills: Vec<VarDefId>,
-    pub breaks: Vec<NodeId>,
-    pub hoist_refs: Vec<VarDefId>,
-    pub hoist_fields: Vec<FieldPath>,
-    pub lane_mods: Vec<NodeId>,
-    pub defs: Vec<VarDefId>,
-    pub field_indices: Vec<usize>,
-    pub source_field_indices: Vec<usize>,
-    pub bindings: Vec<usize>,
+    pub right_kills: Thin<VarDefId>,
+    pub breaks: Thin<NodeId>,
+    pub hoist_refs: Thin<VarDefId>,
+    pub hoist_fields: Thin<FieldPath>,
+    pub lane_mods: Thin<NodeId>,
+    pub defs: Thin<VarDefId>,
+    pub field_indices: Thin<usize>,
+    pub source_field_indices: Thin<usize>,
+    pub bindings: Thin<usize>,
     pub call_info: Option<Box<CallInfo>>,
 }
 
@@ -370,9 +371,9 @@ impl Node {
             no_value: false,
             nf_temp: false,
             origin: None,
-            expansion_trace: String::new(),
+            expansion_trace: ThinString::new(),
             expansion_binding: 0,
-            expansion_error: String::new(),
+            expansion_error: ThinString::new(),
             fixed_type: None,
             vdef: None,
             fnref: None,
@@ -409,15 +410,15 @@ impl Node {
             target: None,
             target_spec: None,
             idx_def: None,
-            right_kills: Vec::new(),
-            breaks: Vec::new(),
-            hoist_refs: Vec::new(),
-            hoist_fields: Vec::new(),
-            lane_mods: Vec::new(),
-            defs: Vec::new(),
-            field_indices: Vec::new(),
-            source_field_indices: Vec::new(),
-            bindings: Vec::new(),
+            right_kills: Thin::new(),
+            breaks: Thin::new(),
+            hoist_refs: Thin::new(),
+            hoist_fields: Thin::new(),
+            lane_mods: Thin::new(),
+            defs: Thin::new(),
+            field_indices: Thin::new(),
+            source_field_indices: Thin::new(),
+            bindings: Thin::new(),
             call_info: None,
         }
     }

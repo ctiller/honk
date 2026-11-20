@@ -4,12 +4,14 @@ pub mod nodes;
 pub mod programs;
 pub mod scopes;
 pub mod surface;
+pub mod thin;
 pub mod types;
 
 pub use decls::*;
 pub use ir::*;
 pub use nodes::*;
 pub use scopes::NsKind;
+pub use thin::{Thin, ThinString};
 pub use types::*;
 
 use std::collections::HashMap;
