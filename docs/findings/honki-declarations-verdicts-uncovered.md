@@ -14,6 +14,14 @@ another kind an error.
 3. `call<answer>()` with a second overload `fn answer(x: i64) -> i64`:
    "answer is a function, not a type".
 
+Rejected (main accepted, printing 19) with `fn call<{F}>() -> i64 { F() }`,
+by `honki/check/funval.honk` (`fn_type_arg`): an explicit function name
+resolves where written (`docs/design/language/07.6-static-function-values.md`),
+and a value declared inside the function hides the global function.
+4. `fn outer(answer: i64) -> i64 { call<answer>() }` and
+   `for answer in 0..2 { ... call<answer>() ... }`: "a function value must
+   be a function name or block literal".
+
 Not defined yet (main accepted, printing 0): `call<::answer>()` gives
 "honki does not define this yet: unknown type: answer", as does a plain
 `call<answer>()` when the program declares `answer` as a global, or
