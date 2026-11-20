@@ -17,6 +17,8 @@ import .roots;
 import .array;
 import .generic;
 import .cycles;
+import .retroots;
+import .shrinks;
 
 // The local or parameter at the base of place or view expression e: its
 // Ident node, or -1.
@@ -241,8 +243,21 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
     if dest >= 0 && val >= 0 {
         let db = base_ident(a, dest);
         let dp = param_of(g, f, db);
-        let vp = param_of(g, f, base_ident(a, val));
-        if (dp >= 0 || (db >= 0 && g.nres[db] == R_GLOBAL)) && vp >= 0 && (!ok[g.fns[f].first + vp] || (dp >= 0 && !ok[g.fns[f].first + dp])) {
+        // (any parameter the value may be rooted at: a reference local's
+        // binding, a call's result through its callee's returns, §9.2)
+        let base = g.cvs.len;
+        g.cvn++;
+        let tag = g.cvn;
+        val_params(g, a, f, val, tag, 0);
+        var bad = false;
+        var q = base;
+        while q < g.cvs.len {
+            if g.cvs[q] == tag && (!ok[g.fns[f].first + g.cvs[q + 1]] || (dp >= 0 && !ok[g.fns[f].first + dp])) {
+                bad = true;
+            }
+            q += 2;
+        }
+        if (dp >= 0 || (db >= 0 && g.nres[db] == R_GLOBAL)) && bad {
             error(g, a.nodes[val].pos, "references may only be passed down, not stored, inside a recursive cycle (§7.8)");
             return;
         }
@@ -396,4 +411,147 @@ fn forwards(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, cls: i64[>..]&, br
         forwards(g, a, f, c.kid[mark + k], c, cls, broken);
     }
     c.kid.resize(mark);
+}
+
+// The parameters of f that value v, in f's body, may be rooted at (§9.2):
+// the one at its base; for a reference or view local, those its binding
+// and rebindings may be; for a branch, each branch's; for a call's result,
+// those of the arguments its callee returns a parameter's root of: onto
+// Prog.cvs as (tag, parameter) pairs.
+fn val_params(g: Prog&, a: hast::Ast&, f: i64, v: i64, tag: i64, depth: i64) {
+    if v < 0 || depth > 8 {
+        return;
+    }
+    match a.nodes[v].e {
+        If x => {
+            val_params(g, a, f, x.then_b, tag, depth + 1);
+            val_params(g, a, f, x.else_b, tag, depth + 1);
+            return;
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                val_params(g, a, f, a.arms[hast::at(a, m.arms, i)].body, tag, depth + 1);
+            }
+            return;
+        },
+        Block b => {
+            val_params(g, a, f, b.tail, tag, depth + 1);
+            return;
+        },
+        Call _ => {
+            let h = callee_of(g, a, v);
+            if h < 0 || g.nty[v] < 0 || !passes_view(g, settle(g, g.nty[v])) {
+                return;
+            }
+            let from = g.cvs.len;
+            g.cvn++;
+            let htag = g.cvn;
+            returned_params(g, a, h, fn_body(g, a, h), htag, depth + 1);
+            let to = g.cvs.len;
+            var q = from;
+            while q < to {
+                if g.cvs[q] == htag {
+                    val_params(g, a, f, call_arg(g, a, v, g.cvs[q + 1]), tag, depth + 1);
+                }
+                q += 2;
+            }
+            return;
+        },
+        _ => {},
+    }
+    let b = base_ident(a, v);
+    if b < 0 {
+        return;
+    }
+    let p = param_of(g, f, b);
+    if p >= 0 {
+        g.cvs.push(tag);
+        g.cvs.push(p);
+        return;
+    }
+    // (a local reference or view, read as it is, not borrowed with `&`)
+    var x = v;
+    while x != b {
+        match a.nodes[x].e {
+            Dot d => {
+                x = d.obj;
+            },
+            Index i => {
+                x = i.obj;
+            },
+            Slice l => {
+                x = l.obj;
+            },
+            Excl e => {
+                x = e.expr;
+            },
+            _ => {
+                return;
+            },
+        }
+    }
+    if g.nres[b] != R_LOCAL || b >= g.ndecl.len || g.ndecl[b] < 0 || g.nty[b] < 0 || !(g.nref[b] || holds_view(g, settle(g, g.nty[b]))) {
+        return;
+    }
+    let body = fn_body(g, a, f);
+    if body < 0 {
+        return;
+    }
+    let tok = g.ndecl[b];
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < a.nodes[body].pos || n.end > a.nodes[body].end {
+            continue;
+        }
+        match n.e {
+            VarDecl d => {
+                if d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == tok {
+                    val_params(g, a, f, hast::at(a, d.inits, 0), tag, depth + 1);
+                }
+            },
+            Assign s => {
+                if s.lhs.n == 1 && s.rhs.n == 1 {
+                    let l = hast::at(a, s.lhs, 0);
+                    match a.nodes[l].e {
+                        Ident _ => {
+                            if l < g.ndecl.len && g.ndecl[l] == tok {
+                                val_params(g, a, f, hast::at(a, s.rhs, 0), tag, depth + 1);
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// The parameters of h whose roots what h returns (under e: each return's
+// value and its body's tail) may carry, onto Prog.cvs as val_params
+// (tagged tag).
+fn returned_params(g: Prog&, a: hast::Ast&, h: i64, e: i64, tag: i64, depth: i64) {
+    if e < 0 || depth > 8 {
+        return;
+    }
+    match a.nodes[e].e {
+        Block b => {
+            val_params(g, a, h, b.tail, tag, depth + 1);
+        },
+        _ => {},
+    }
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < a.nodes[e].pos || n.end > a.nodes[e].end {
+            continue;
+        }
+        match n.e {
+            Return r => {
+                if r.vals.n == 1 {
+                    val_params(g, a, h, hast::at(a, r.vals, 0), tag, depth + 1);
+                }
+            },
+            _ => {},
+        }
+    }
 }

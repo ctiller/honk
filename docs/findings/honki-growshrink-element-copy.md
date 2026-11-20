@@ -10,7 +10,7 @@ slices retrieved from fields, elements, or globals never point into a
 grow-shrink array's elements"; the copies point into `pool`, and nothing
 is stored that views `refs`.
 
-`honki check` rejects the case at `stdlib/std/sort.honk` 250:16:
+`honki check` rejects the case at `stdlib/std/sort.honk` 334:16:
 "storing a reference into xs, which holds a grow-shrink array: such a
 reference lives in a variable, is passed down or returned, and is never
 stored". The message comes from `honki/check/captstore.honk`

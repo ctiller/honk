@@ -8,7 +8,8 @@ each accepted program, skipping only tool cases.
 
 So `tests/baseline/honki.txt` lists ok cases `honki` can never pass as
 written; `honki run` ends each "not defined by honki yet" (except
-`tests/threads/thread_static_views.honk`, rejected first in `stdlib/json/`).
+`tests/threads/thread_static_views.honk` and `tests/stdlib/stdlib_json.honk`,
+rejected first in `stdlib/json/`).
 Their entries are permanent, not a backlog:
 
 * threads: the 29 under `tests/threads/`; `tests/typing/const_types.honk`;
@@ -16,10 +17,11 @@ Their entries are permanent, not a backlog:
   `eff_worker_own_defaults.honk`, `cga_worker_globals_dispatch_format.honk`,
   `cga_worker_variable_globals.honk`, `tce_global_init_threaded_program.honk`,
   `tcf_worker_reads_holder_global.honk`,
-  `tcf_worker_reads_self_relative_global.honk`;
+  `tcf_worker_reads_self_relative_global.honk`; `tests/syntax/namespaces.honk`;
 * §11.2's queues with no worker: `tests/codegen/append_limited_queue.honk`,
   `tests/coverage/cga_queue_resizable_forms.honk`;
-* a program's own `extern fn`: `tests/typing/extern_symbol_deprecated.honk`,
+* a program's own `extern fn`: `tests/stdlib/stdlib_json.honk`,
+  `tests/typing/extern_symbol_deprecated.honk`,
   `tests/coverage/cga_extern_lib_void.honk`,
   `tests/coverage/cga_extern_missing_library_abort.honk`.
 

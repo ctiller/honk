@@ -21,13 +21,15 @@ import os;
 
 (6:14, "this one is rooted at slots"). The same gap fails
 `tests/lifetimes/growshrink_slot_stores.honk` (105:14),
-`tests/lifetimes/holder_contents_readbacks.honk` (80:44),
-`tests/lifetimes/relative_readback_param.honk` (15:21) and
-`tests/storage/root_owner_links.honk` (17:25, `at .= next` with `next`
-read out of `at.next`). Rooting a narrowed optional at what it names
-fixes the last two but accepts `tests/errors_tc/relative_readback_*.honk`
-and `index_of_*_other_root.honk`: `root` folds a holder's several store
-roots into the deepest (`deeper`), so the multiplicity is gone.
+`tests/lifetimes/holder_contents_readbacks.honk` (80:44) and
+`tests/lifetimes/relative_readback_param.honk` (15:21, the link store
+`pool[1].next .= n` for `let n = pool[0].plain`, `pool` a parameter:
+`slot_owner` in `honki/check/roots.honk` keeps a narrowed optional's own
+slot where identity is judged). Rooting it at what it names there
+accepts `tests/errors_tc/relative_readback_*.honk` and
+`index_of_*_other_root.honk`: `root` folds a holder's several store
+roots into the deepest (`deeper`), and a parameter's read-back is exact
+only per call, so the multiplicity is gone.
 
 The same rooting rejects valid returns, in a function `-> i64&` taking
 `p: i64&`, of what a local holds only `p`'s root for (rule 2, §9.2
