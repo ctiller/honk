@@ -16,7 +16,12 @@ rule, forwarded parameters, iterative return-root fixpoint) rejects these
 and rejects these at another position or naming another root:
 
 * `cycle_holder_static_param` (21:5, "rooted in local"; expects
-  `<recursive result>`)
+  `<recursive result>`). The same body in
+  `cycle_holder_local_view`, whose entry call passes main's `word`
+  rather than static data, expects (and gets) "rooted in local", so the
+  name depends on what the entry call gives `h`, which honki's check of
+  the body does not see; naming every self call's holder result
+  `<recursive result>` fails that case.
 * `cycle_read_through_global` (21:25, "rooted at nodes"; expects 25:13,
   `left_node`)
 * `cycle_read_through_local` (22:5, "rooted in mine"; expects 25:55)
