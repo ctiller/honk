@@ -1,0 +1,271 @@
+// What a call's result may view of a local slot lent to a reference
+// parameter (language §9.2: parameters take their roots from each call
+// site; Return): where the callee reads the parameter only by value
+// before it first rebinds it, the result views what the slot held as the
+// call was made, not what the call stores there.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .roots;
+import .places;
+import .storesum;
+import .holdlocal;
+import .nonneg;
+
+// Call e of user function f (receiver recv), about to apply f's store
+// summary: which of its arguments entry_only leaves out of its result.
+fn entry_args(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List) {
+    g.ecall = e;
+    g.exmark = g.xroots.len;
+    g.eargs = 0;
+    if recv >= 0 {
+        return;
+    }
+    for i in 0..args.n {
+        if i < 64 && entry_only(g, a, src, e, f, args, i) {
+            g.eargs = g.eargs | ((1 as u64) << i);
+        }
+    }
+}
+
+// Of the extra roots of a local given as call e's argument i, those the
+// call's own stores added (xroots at or past the mark), where the result
+// leaves them out: the mark, else -1.
+fn entry_mark(g: Prog&, e: i64, i: i64) -> i64 {
+    return if g.ecall == e && i < 64 && (g.eargs >> i) & 1 == 1 {
+        g.exmark
+    } else {
+        -1
+    };
+}
+
+// Whether call e of user function f leaves its argument for parameter i
+// out of what its result may view of the call's own stores: f, a plain
+// top-level function with no effects, function values or other parameter
+// a store may reach that slot through (each other one a reference to
+// storage holding no view, or a value holding none), reads parameter i
+// only by value (entry_reads); the argument is a local, not a reference,
+// that no other argument names; and the call runs once with it (repeated).
+fn entry_only(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, args: hast::List, i: i64) -> bool {
+    let fi = g.fns[f];
+    if fi.outer >= 0 || fi.blk >= 0 || fi.nf != 0 || fi.generic || fi.tmpl >= 0 || fi.decl < 0 || i >= fi.n || args.n != fi.n {
+        return false;
+    }
+    // (a reference to a view-holding slot: what a store into it may change)
+    let ip = g.types[settle(g, g.pinfo[fi.first + i].ty)];
+    if ip.k != TK.Ref || !holds_view(g, ip.a) {
+        return false;
+    }
+    for j in 0..fi.n {
+        if j == i {
+            continue;
+        }
+        let pt = g.types[settle(g, g.pinfo[fi.first + j].ty)];
+        if (pt.k == TK.Ref && holds_view(g, pt.a)) || (pt.k != TK.Ref && holds_view(g, g.pinfo[fi.first + j].ty)) {
+            return false;
+        }
+    }
+    let pr = place_root(a, strip_lend(a, hast::at(a, args, i)));
+    if pr < 0 || pr != strip_lend(a, hast::at(a, args, i)) || scope_of(g, pr) < 0 || g.scopes[scope_of(g, pr)].is_ref || repeated(g, a, e) {
+        return false;
+    }
+    for j in 0..args.n {
+        let qr = place_root(a, strip_lend(a, hast::at(a, args, j)));
+        if j != i && qr >= 0 && scope_of(g, qr) == scope_of(g, pr) {
+            return false;
+        }
+    }
+    let t = top_at(g, a, a.decls[fi.decl].pos);
+    if t < 0 || g.tops[t] != fi.decl {
+        return false;
+    }
+    match a.decls[fi.decl].d {
+        Fn x => {
+            if x.f.has_row || x.f.kind != hast::FnKind.Plain || x.f.body < 0 || i >= x.f.params.n {
+                return false;
+            }
+            return entry_reads(g, a, src, t, a.params[hast::at(a, x.f.params, i)].name);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether call e may run more than once with the same local given to it:
+// it lies in a loop, a block argument, a nested function or a defer of
+// the top-level declaration holding it (an earlier run's store into the
+// local is then part of what the slot holds when it is made).
+fn repeated(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let t = top_at(g, a, a.nodes[e].pos);
+    if t < 0 || t + 1 >= g.toff.len {
+        return true;
+    }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos > a.nodes[e].pos || a.nodes[k].end < a.nodes[e].end || k == e {
+            continue;
+        }
+        match a.nodes[k].e {
+            While _ => {
+                return true;
+            },
+            Loop _ => {
+                return true;
+            },
+            For _ => {
+                return true;
+            },
+            FunVal _ => {
+                return true;
+            },
+            DeclStmt _ => {
+                return true;
+            },
+            Defer _ => {
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether the parameter named at token ptok of top function t is used only
+// as `p[..]`, `p[i]` or `p.len` (a read of what it refers to then) and as
+// the whole target of `p = v`, every read before the first such
+// assignment, none in a loop with an assignment, and no use in a nested
+// function, a block argument or a defer; the name bound nowhere else in t.
+fn entry_reads(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, ptok: i64) -> bool {
+    var uses = 0;
+    var reads: i64[>..] = [];
+    var asgs: i64[>..] = [];
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e {
+            Ident q => {
+                if same_name(a, src, q.name.tok, ptok) {
+                    if q.name.parts != 1 || q.name.global {
+                        return false;
+                    }
+                    uses += 1;
+                }
+            },
+            Index x => {
+                if names_tok(a, src, x.obj, ptok) {
+                    reads.push(k);
+                }
+            },
+            Slice x => {
+                if names_tok(a, src, x.obj, ptok) {
+                    reads.push(k);
+                }
+            },
+            Dot x => {
+                if names_tok(a, src, x.obj, ptok) && name_text(a, src, x.name) == "len" {
+                    reads.push(k);
+                }
+            },
+            Assign s => {
+                if s.op == htok::Kind.Assign && s.lhs.n == 1 && names_tok(a, src, hast::at(a, s.lhs, 0), ptok) {
+                    asgs.push(k);
+                }
+            },
+            _ => {},
+        }
+    }
+    // (a `.len` read that is a method call's callee is no read)
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            Call c => {
+                for r in reads {
+                    if c.callee == r {
+                        return false;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if uses != reads.len + asgs.len || !sole_token(g, a, src, t, ptok, uses) {
+        return false;
+    }
+    var first = -1;
+    for s in asgs {
+        if first < 0 || a.nodes[s].pos < first {
+            first = a.nodes[s].pos;
+        }
+    }
+    for r in reads {
+        if first >= 0 && a.nodes[r].end > first {
+            return false;
+        }
+    }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        var body = false;
+        var lp = false;
+        match a.nodes[k].e {
+            While _ => {
+                lp = true;
+            },
+            Loop _ => {
+                lp = true;
+            },
+            For _ => {
+                lp = true;
+            },
+            FunVal _ => {
+                body = true;
+            },
+            DeclStmt _ => {
+                body = true;
+            },
+            Defer _ => {
+                body = true;
+            },
+            _ => {},
+        }
+        if !lp && !body {
+            continue;
+        }
+        let rin = within(a, k, reads);
+        let ain = within(a, k, asgs);
+        if (body && (rin || ain)) || (lp && rin && asgs.len > 0) || (lp && ain && reads.len > 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether any of the nodes xs lies within node k.
+fn within(a: hast::Ast&, k: i64, xs: i64[>..]&) -> bool {
+    for x in xs {
+        if a.nodes[x].pos >= a.nodes[k].pos && a.nodes[x].end <= a.nodes[k].end {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Scope s's own roots (destroot.honk roots_of), but for the extra ones at
+// or past xroots index mark.
+fn roots_before(g: Prog&, s: Scope, mark: i64, out: i64[>..]&) {
+    if s.rname != -2 {
+        out.push(s.rdepth);
+        out.push(s.rname);
+    }
+    if s.rname2 != -2 {
+        out.push(s.rdepth2);
+        out.push(s.rname2);
+    }
+    var x = s.xr;
+    while x >= 0 {
+        if x < mark {
+            out.push(g.xroots[x]);
+            out.push(g.xroots[x + 1]);
+        }
+        x = g.xroots[x + 2];
+    }
+}
