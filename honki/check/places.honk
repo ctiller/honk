@@ -26,6 +26,7 @@ import .effects;
 import .constness;
 import .patterns;
 import .stmt;
+import .typeargs;
 
 fn assignable(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) { writable(g, a, src, e, W_SET); }
 
@@ -160,7 +161,7 @@ fn ref_of_read_only(g: Prog&, a: hast::Ast&, e: i64) -> bool {
         _ => {},
     }
     let t = g.nty[e];
-    return t >= 0 && g.types[t].k == TK.Ref && g.types[t].b == 1;
+    return t >= 0 && g.types[t].k == TK.Ref && (g.types[t].b == 1 || g.types[t].b == 4);
 }
 
 // Whether function call e, of a result written `T&`, may return a
@@ -176,6 +177,8 @@ fn returns_read_only(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 // its result is written `T&` (§9.5, §9.7 Returns).
 fn note_ro_return(g: Prog&, a: hast::Ast&, v: i64) {
     if v < 0 || g.cur < 0 || g.ret < 0 || g.types[g.ret].k != TK.Ref || g.types[g.ret].b != 0 { return; }
+    let cf = call_origin(g, a, v, 0);
+    if cf >= 0 && cf != g.cur { g.cfp.push(g.cur); g.cfp.push(cf); g.cfp.push(-1); }
     if !(ref_of_read_only(g, a, v) || (is_place(g, a, v) && read_only_path(g, a, v))) { return; }
     for f in g.ro_ret { if f == g.cur { return; } }
     g.ro_ret.push(g.cur);
@@ -205,9 +208,9 @@ fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
             if field_const(g, d.obj, e) { return true; }
             // (through a reference element: read-only as the reference is,
             // or as what holds it is, §9.5's transitive const)
-            match a.nodes[d.obj].e { Index x => { let at = g.nty[x.obj]; if at >= 0 && (g.types[at].k == TK.Array || g.types[at].k == TK.Arr || g.types[at].k == TK.Slice) && g.types[g.types[at].a].k == TK.Ref { return g.types[g.types[at].a].b == 1 || read_only_path(g, a, d.obj); } }, _ => {} }
+            match a.nodes[d.obj].e { Index x => { let at = g.nty[x.obj]; if at >= 0 && (g.types[at].k == TK.Array || g.types[at].k == TK.Arr || g.types[at].k == TK.Slice) && g.types[g.types[at].a].k == TK.Ref { let rb = g.types[g.types[at].a].b; return rb == 1 || rb == 4 || read_only_path(g, a, d.obj); } }, _ => {} }
             let ot = g.nty[d.obj];
-            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 1 || read_only_path(g, a, d.obj); }
+            if ot >= 0 && g.types[ot].k == TK.Ref { return g.types[ot].b == 1 || g.types[ot].b == 4 || read_only_path(g, a, d.obj); }
             return read_only_path(g, a, d.obj);
         },
         ProofBy p => { return read_only_path(g, a, p.expr); },
@@ -218,7 +221,7 @@ fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
             let u = g.types[ot];
             // (a slice's elements: read-only as it is, or as the path it
             // is read through is, §9.5)
-            if u.k == TK.Slice { return u.b == 1 || binder_view(g, a, x.obj) || (is_place(g, a, x.obj) && read_only_path(g, a, x.obj)); }
+            if u.k == TK.Slice { return u.b == 1 || binder_view(g, a, x.obj) || elems_const(g, a, x.obj) || (is_place(g, a, x.obj) && read_only_path(g, a, x.obj)); }
             return elems_const(g, a, x.obj) || read_only_path(g, a, x.obj);
         },
         _ => { return false; },
@@ -236,8 +239,9 @@ fn elems_const(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     while going {
         match a.nodes[x].e {
             Index i => {
-                let ot = g.nty[i.obj];
-                if ot < 0 || (g.types[ot].k != TK.Array && g.types[ot].k != TK.Arr) { return false; }
+                var ot = g.nty[i.obj];
+                if ot >= 0 && g.types[ot].k == TK.Ref { ot = g.types[ot].a; }
+                if ot < 0 || (g.types[ot].k != TK.Array && g.types[ot].k != TK.Arr && g.types[ot].k != TK.Slice) { return false; }
                 x = i.obj;
                 d++;
             },
@@ -246,6 +250,58 @@ fn elems_const(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     }
     if d > 60 { return false; }
     return (decl_emask(g, a, x) >> (d as! u64)) & 1 == 1;
+}
+
+// Element const mask carried by an expression (for inferred locals and
+// reference bindings, §9.5).
+fn expr_emask(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 8 { return 0; }
+    match a.nodes[e].e {
+        Unary u => { if u.op == htok::Kind.BitAnd { return expr_emask(g, a, src, u.expr, depth + 1); } },
+        Excl x => { return expr_emask(g, a, src, x.expr, depth + 1); },
+        ProofBy p => { return expr_emask(g, a, src, p.expr, depth + 1); },
+        Block b => { return expr_emask(g, a, src, b.tail, depth + 1); },
+        If x => { return expr_emask(g, a, src, x.then_b, depth + 1) | expr_emask(g, a, src, x.else_b, depth + 1); },
+        Match m => {
+            var em = 0;
+            for i in 0..m.arms.n { em = em | expr_emask(g, a, src, a.arms[hast::at(a, m.arms, i)].body, depth + 1); }
+            return em;
+        },
+        Call _ => {
+            if (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len {
+                let fi = g.fns[g.naux[e]];
+                if fi.decl >= 0 && fi.blk < 0 {
+                    let fd = fn_decl_of(a, fi.decl);
+                    if fd.rets.n == 1 {
+                        if fi.tmpl >= 0 {
+                            let lo, hi = inst_env(g, a, g.naux[e]);
+                            let em = resolve_arg(g, a, src, hast::at(a, fd.rets, 0)).emask;
+                            pop_env(g, lo, hi);
+                            return em;
+                        }
+                        return resolve_arg(g, a, src, hast::at(a, fd.rets, 0)).emask;
+                    }
+                }
+            }
+        },
+        Index _ => {
+            var x = e;
+            var d = 0;
+            var going = true;
+            while going {
+                match a.nodes[x].e {
+                    Index i => { x = i.obj; d++; },
+                    _ => { going = false; },
+                }
+            }
+            if d > 60 { return 0; }
+            return expr_emask(g, a, src, x, depth + 1) >> (d as! u64);
+        },
+        Ident _ => { return decl_emask(g, a, e); },
+        Dot _ => { return decl_emask(g, a, e); },
+        _ => {},
+    }
+    return 0;
 }
 
 // The emask (TypeArg's) of the local or field place x is declared with.
@@ -320,7 +376,7 @@ fn field_ref_ro(g: Prog&, obj: i64, e: i64) -> bool {
     let si = g.structs[u.a];
     for i in 0..si.n {
         let f = g.flds[si.first + i];
-        if f.offset == g.naux[e] && g.types[f.ty].k == TK.Ref { return g.types[f.ty].b == 1; }
+        if f.offset == g.naux[e] && g.types[f.ty].k == TK.Ref { return g.types[f.ty].b == 1 || g.types[f.ty].b == 4; }
     }
     return false;
 }

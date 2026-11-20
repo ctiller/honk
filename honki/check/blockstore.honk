@@ -39,13 +39,12 @@ let BA_PHELD: i64 = 3;   // what that holds
 
 fn bs_inst(g: Prog&) -> i64 { let c = g.cur; return if c >= 0 && g.fns[c].blk >= 0 { c } else { -1 }; }
 
-// The snapshot entry identifier e names in block instance c, captured
-// from its home directly, or -1.
+// The snapshot entry identifier e names in block instance c (captured from
+// its home or an outer block's home), or -1.
 fn bs_cap(g: Prog&, c: i64, e: i64) -> i64 {
     if g.nres[e] != R_UPVAL { return -1; }
     let u = g.ncapture[e];
-    let fi = g.fns[c];
-    return if u >= fi.snap_first && u < fi.snap_first + fi.snap_n && !g.snaps[u].fnv { u } else { -1 };
+    return if u >= 0 && u < g.snaps.len && !g.snaps[u].fnv { u } else { -1 };
 }
 
 fn bs_push(g: Prog&, c: i64, dk: i64, dx: i64, k: i64, x: i64, y: i64) {
@@ -393,9 +392,23 @@ fn bs_put(g: Prog&, h: i64, roots: i64[>..]&) {
     }
 }
 
-// Destination (dk, dx) of block instance k, in the home.
+// Destination (dk, dx) of block instance k, in the home (or forwarded to
+// enclosing block instance g.cur when a block is nested inside a block).
 fn bs_into(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List, dk: i64, dx: i64, roots: i64[>..]&) {
-    if dk == BD_CAP { let s = g.snaps[dx]; bs_put(g, bs_home(g, s.name, s.depth, s.is_ref), roots); return; }
+    let ob = bs_inst(g);
+    if dk == BD_CAP {
+        let s = g.snaps[dx];
+        let h = bs_home(g, s.name, s.depth, s.is_ref);
+        if h >= 0 { bs_put(g, h, roots); return; }
+        if ob >= 0 {
+            let u = bs_snap_match(g, ob, s.name, s.depth);
+            if u >= 0 {
+                var i = 0;
+                while i < roots.len { bs_root(g, ob, BD_CAP, u, Root { depth: roots[i], name: roots[i + 1] }, false); i += 2; }
+            }
+        }
+        return;
+    }
     var q = 0;
     while q < g.bedge.len {
         if g.bedge[q] == k && g.bedge[q + 1] == f && g.bedge[q + 2] == dx && g.bedge[q + 4] == 0 {
@@ -404,7 +417,14 @@ fn bs_into(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List,
                 let pt = g.pinfo[g.fns[f].first + g.bedge[q + 3]].ty;
                 if g.types[pt].k == TK.Ref {
                     let hr = place_root(a, strip_lend(a, ax));
-                    if hr >= 0 { bs_put(g, scope_of(g, hr), roots); }
+                    if hr >= 0 {
+                        let hs = scope_of(g, hr);
+                        if hs >= 0 { bs_put(g, hs, roots); }
+                        else if ob >= 0 {
+                            let od, ox = bs_dest(g, a, ob, strip_lend(a, ax), false);
+                            if od >= 0 { var i = 0; while i < roots.len { bs_root(g, ob, od, ox, Root { depth: roots[i], name: roots[i + 1] }, false); i += 2; } }
+                        }
+                    }
                 } else {
                     var mid: i64[>..] = [];
                     bs_arg(g, a, ax, pt, mid);
@@ -417,11 +437,178 @@ fn bs_into(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List,
     }
 }
 
+// Snapshot entry in block instance c matching declaration (name, depth), or -1.
+fn bs_snap_match(g: Prog&, c: i64, name: i64, depth: i64) -> i64 {
+    let fi = g.fns[c];
+    for i in fi.snap_first..fi.snap_first + fi.snap_n {
+        let s = g.snaps[i];
+        if !s.fnv && s.name == name && s.depth == depth { return i; }
+    }
+    return -1;
+}
+
+// Snapshot entry in block instance c matching identifier token tok, or -1.
+fn bs_snap_name(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, tok: i64) -> i64 {
+    let fi = g.fns[c];
+    for i in fi.snap_first..fi.snap_first + fi.snap_n {
+        let s = g.snaps[i];
+        if !s.fnv && same_name(a, src, s.name, tok) { return i; }
+    }
+    return -1;
+}
+
+// Compose bedge entries when block k (called by callee f) itself calls
+// another block t: record direct edges from g.cur to t through f's args.
+fn bs_forward_edges(g: Prog&, a: hast::Ast&, k: i64, f: i64, recv: i64, args: hast::List) {
+    let cur = g.cur;
+    if cur < 0 { return; }
+    let cf = g.fns[cur];
+    var q = 0;
+    let n = g.bedge.len;
+    while q < n {
+        if g.bedge[q + 1] == k {
+            let tk = g.bedge[q];
+            let tp = g.bedge[q + 2];
+            let kp = g.bedge[q + 3];
+            let el1 = g.bedge[q + 4];
+            var r = 0;
+            while r < n {
+                if g.bedge[r] == k && g.bedge[r + 1] == f && g.bedge[r + 2] == kp {
+                    let fp = g.bedge[r + 3];
+                    let el2 = g.bedge[r + 4];
+                    let ax = arg_at(a, recv, args, fp);
+                    if ax >= 0 {
+                        let px = strip_lend(a, ax);
+                        let pt = g.pinfo[g.fns[f].first + fp].ty;
+                        var el = if el1 != 0 || el2 != 0 { 1 } else { 0 };
+                        var rt = static_root();
+                        if g.types[pt].k == TK.Ref && is_place(g, a, px) { rt = owner(g, a, px); }
+                        else { rt = root(g, a, px); }
+                        if rt.depth == 0 && rt.name >= 0 {
+                            for p in 0..cf.n {
+                                if g.pinfo[cf.first + p].name != rt.name { continue; }
+                                var s = 0;
+                                var seen = false;
+                                while s < g.bedge.len { if g.bedge[s] == tk && g.bedge[s + 1] == cur && g.bedge[s + 2] == tp && g.bedge[s + 3] == p && g.bedge[s + 4] == el { seen = true; } s += 5; }
+                                if !seen { g.bedge.push(tk); g.bedge.push(cur); g.bedge.push(tp); g.bedge.push(p); g.bedge.push(el); }
+                            }
+                        }
+                    }
+                }
+                r += 5;
+            }
+        }
+        q += 5;
+    }
+}
+
+// Root identifier token of place expression e, or -1.
+fn bs_root_tok(a: hast::Ast&, e: i64) -> i64 {
+    var x = strip_lend(a, e);
+    while x >= 0 {
+        match a.nodes[x].e {
+            Ident q => { return if q.name.parts == 1 && !q.name.global { q.name.tok } else { -1 }; },
+            Dot d => { x = d.obj; },
+            Index i => { x = i.obj; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+
+// A call inside a block to nested function nf with arguments args: record
+// nf's stores into and shrinks of the block's captured variables (§5.1, §7.6).
+fn bs_nested(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, args: hast::List, depth: i64) {
+    let c = bs_inst(g);
+    if c < 0 || nf < 0 || depth > 4 || failed(g) { return; }
+    let fi = g.fns[nf];
+    if fi.outer < 0 || fi.decl < 0 { return; }
+    let lo = a.decls[fi.decl].pos;
+    let hi = a.decls[fi.decl].end;
+    let t = top_at(g, a, lo);
+    if t < 0 || t + 1 >= g.toff.len { return; }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let kn = g.tnodes[j];
+        let nd = a.nodes[kn];
+        if nd.pos < lo || nd.end > hi { continue; }
+        match nd.e {
+            Assign s => {
+                if s.lhs.n != 1 || s.rhs.n != 1 { continue; }
+                let lh = hast::at(a, s.lhs, 0);
+                let rh = hast::at(a, s.rhs, 0);
+                let ltok = bs_root_tok(a, lh);
+                let u = if ltok >= 0 { bs_snap_name(g, a, src, c, ltok) } else { -1 };
+                if u >= 0 {
+                    // Whole assignment of a captured resizable array is a shrink.
+                    match a.nodes[lh].e { Ident _ => { if s.op == htok::Kind.Assign && is_arr(g, g.snaps[u].ty) { bs_push(g, c, BD_SHRINK, u, 0, 0, 0); } }, _ => {} }
+                    bs_nested_rhs(g, a, src, c, nf, args, BD_CAP, u, rh, s.op == htok::Kind.DotAssign);
+                }
+            },
+            Call cl => {
+                match a.nodes[cl.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        let shrinks = m == "pop" || m == "pop_n" || m == "clear" || (m == "resize" && cl.args.n == 1);
+                        let rtok = bs_root_tok(a, d.obj);
+                        let u = if rtok >= 0 { bs_snap_name(g, a, src, c, rtok) } else { -1 };
+                        if u >= 0 {
+                            if shrinks { bs_push(g, c, BD_SHRINK, u, 0, 0, 0); }
+                            if m == "push" || m == "append" || (m == "resize" && cl.args.n == 2) {
+                                for ai in 0..cl.args.n { bs_nested_rhs(g, a, src, c, nf, args, BD_CAP, u, hast::at(a, cl.args, ai), false); }
+                            }
+                        }
+                    },
+                    Ident q => {
+                        if q.name.parts == 1 && !q.name.global {
+                            for ai in 0..cl.args.n {
+                                let ax = hast::at(a, cl.args, ai);
+                                if is_excl(a, ax) {
+                                    let rtok = bs_root_tok(a, strip_excl(a, ax));
+                                    let u = if rtok >= 0 { bs_snap_name(g, a, src, c, rtok) } else { -1 };
+                                    if u >= 0 { bs_push(g, c, BD_SHRINK, u, 0, 0, 0); }
+                                }
+                            }
+                            let nf2 = find_nested_fn(g, a, src, q.name.tok);
+                            if nf2 >= 0 && nf2 != nf { bs_nested(g, a, src, nf2, cl.args, depth + 1); }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Map an expression rh inside nested function nf (called with args from
+// block c) to block store atoms for destination (dk, dx).
+fn bs_nested_rhs(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, nf: i64, args: hast::List, dk: i64, dx: i64, rh: i64, by_ref: bool) {
+    let rtok = bs_root_tok(a, rh);
+    if rtok < 0 { return; }
+    let fi = g.fns[nf];
+    for p in 0..fi.n {
+        if same_name(a, src, g.pinfo[fi.first + p].name, rtok) {
+            if p < args.n {
+                let ax = hast::at(a, args, p);
+                if by_ref { bs_own(g, a, c, dk, dx, ax, 0); } else { bs_val(g, a, c, dk, dx, ax, 0); }
+            }
+            return;
+        }
+    }
+    let ru = bs_snap_name(g, a, src, c, rtok);
+    if ru >= 0 {
+        let s = g.snaps[ru];
+        let kind = if by_ref { BA_ROOT } else { BA_HELD };
+        if s.is_ref { bs_capref(g, c, dk, dx, s, kind); } else { bs_push(g, c, dk, dx, kind, s.depth, s.name); }
+    }
+}
+
 // Call e of instance f (recv, args, trailing) from the function being
 // checked: the shrinks and stores of each block it binds, checked by now,
 // are this function's there (§5.1, §7.6).
 fn block_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List, trailing: i64) {
-    if g.bstore.len == 0 || failed(g) { return; }
+    if failed(g) { return; }
+    let ob = bs_inst(g);
     for i in 0..args.n + 1 {
         let n = if i < args.n { hast::at(a, args, i) } else { trailing };
         if n < 0 { continue; }
@@ -430,12 +617,15 @@ fn block_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv:
             if g.blks[bi].node != n || g.blks[bi].outer != g.cur { continue; }
             for k in 0..g.fns.len {
                 if g.fns[k].blk != bi { continue; }
+                bs_forward_edges(g, a, k, f, recv, args);
+                if g.bstore.len == 0 { continue; }
                 var q = 0;
                 while q < g.bstore.len {
                     if g.bstore[q] == k && g.bstore[q + 1] == BD_SHRINK {
                         let sn = g.snaps[g.bstore[q + 2]];
                         let h = bs_home(g, sn.name, sn.depth, sn.is_ref);
                         if h >= 0 { nested_shrink(g, a, src, e, f, h); if failed(g) { return; } }
+                        else if ob >= 0 { let u = bs_snap_match(g, ob, sn.name, sn.depth); if u >= 0 { bs_push(g, ob, BD_SHRINK, u, 0, 0, 0); } }
                     }
                     q += 6;
                 }
@@ -453,9 +643,7 @@ fn block_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv:
     }
 }
 
-// Whether block literal b may store or shrink: it assigns, lends excl,
-// or calls a method or a function of two arguments or more (a store
-// summary's, storesum.honk).
+// Whether block literal b may store, shrink, or call another function or block.
 // (Its nodes precede it, each within its text.)
 fn bs_may_store(a: hast::Ast&, b: i64) -> bool {
     let lo = a.nodes[b].pos;
@@ -465,9 +653,7 @@ fn bs_may_store(a: hast::Ast&, b: i64) -> bool {
         match a.nodes[k].e {
             Assign _ => { return true; },
             Excl _ => { return true; },
-            Call c => {
-                match a.nodes[c.callee].e { Dot _ => { return true; }, _ => { if c.args.n >= 2 { return true; } } }
-            },
+            Call _ => { return true; },
             _ => {},
         }
         k--;
@@ -492,7 +678,8 @@ fn bs_now(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::List, t
     // (not where a block's return would see a result still inferred, or
     // a handler or member being checked: there it is checked later, and
     // its stores are not on record here)
-    if g.ret < 0 || g.ctl_m >= 0 || g.ctl_md >= 0 || g.ctl_han >= 0 || g.ctl_resume >= 0 || g.ctl_with >= 0 || g.in_dflt != 0 || g.no_up != 0 { return; }
+    let blk_ret_ok = g.cur >= 0 && g.fns[g.cur].blk >= 0 && g.lexical_return >= 0 && g.fns[g.lexical_return].ret >= 0;
+    if (g.ret < 0 && !blk_ret_ok) || g.ctl_m >= 0 || g.ctl_md >= 0 || g.ctl_han >= 0 || g.ctl_resume >= 0 || g.ctl_with >= 0 || g.in_dflt != 0 || g.no_up != 0 { return; }
     var lit = trailing >= 0 && bs_may_store(a, trailing);
     for i in 0..args.n { match a.nodes[hast::at(a, args, i)].e { FunVal _ => { lit = lit || bs_may_store(a, hast::at(a, args, i)); }, _ => {} } }
     if !lit { return; }
