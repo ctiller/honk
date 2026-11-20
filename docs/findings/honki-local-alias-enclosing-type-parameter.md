@@ -20,3 +20,8 @@ function's instantiated environment. Block-local structs, generic or
 not, are kept as generic over the parameters they name too
 (`honki/check/localtypes.honk`); aliases and enums need the same, their
 cached results kept apart across instantiations.
+
+`tests/typing/local_alias_identity_different_enclosing_ok.honk` and
+`tests/typing/local_enum_identity_same_ok.honk` now pin these lookups;
+the alias also must retain its substituted target's identity across
+different enclosing type arguments.
