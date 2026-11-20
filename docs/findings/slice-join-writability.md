@@ -1,25 +1,17 @@
-# Whether a slice join of writable arrays is writable
+# The reference checker mishandles joined slice writability
 
-§6.4 rule 7 (`docs/design/language/06.4-control-expressions.md`) joins
-array branches "as a slice when ... usage requires a slice" and says "Array
-branches become whole-array views (`const T[:]`, §3.10)". §3.10
-(`docs/design/language/03.10-slices.md`) makes a whole-array slice `const`
-only "If the array is read-only", and §9.5's read-only origins
-(`docs/design/language/09.5-writability.md`) do not list joins.
+`docs/design/language/06.4-control-expressions.md` joins arrays as views,
+writable only when every branch permits element writes (§9.5). Joining
+must not copy the selected array at a slice destination.
 
-`tests/typing/branch_slice_joins.honk` reads the join as writable where
-every branch is: `var w: i64[:] = if c { nums } else { more }; w[0] = 100;`
-(`nums: i64[3]`, `more: i64[>..]`, both `var`) must print `100`, and
-`bump(if c { nums } else { more })` with `fn bump(xs: i64[:]) { xs[0] += 1; }`
-must write `nums`. Under rule 7's `const T[:]` both are errors (§9.5 slots;
-a read-only instantiation).
+`tests/typing/slice_join_writable_arrays_ok.honk` writes through both an
+if and a match join, selecting both arrays, and must print `11 22 13 24`.
+The reference interpreter prints `11 2 13 4`: the match writes do not reach
+the selected arrays.
+`tests/errors_tc/slice_join_match_readonly_branch_reject.honk` instead
+joins a writable slice with a const global array; the reference checker
+accepts its write. The if-shaped neighbor pins the same restriction.
 
-Observed: `honki check` rejects the case at 47:23, "cannot assign through
-this path (const, or a read-only instantiation, §9.5)", from the `bump`
-call; for `var w` it accepts and runs, but `nums` stays `[1, 2, 3]`, so
-the branch was copied, not viewed, which neither reading allows.
-
-Options (undecided): drop `const` from rule 7's parenthetical (a join is
-read-only where any branch is, as the case says), keeping the case; or keep
-it and turn the writes at lines 98-99, 124 and 129 of the case into reject cases. Either
-way honki must view, not copy, an array branch at a slice destination.
+Preserve each branch's rights and view identity through joining in
+`honki/check/kwblock.honk` and `honki/check/constness.honk`, taking the
+read-only restriction whenever any branch has it.
