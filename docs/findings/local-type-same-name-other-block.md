@@ -39,6 +39,6 @@ first. honki's handling is described in
 blocks declaring a type of one name; the local-identity cases all use one
 `Box` per program.
 
-The spec text settles the behavior; what is missing is a case (for
-example `tests/typing/local_struct_same_name_other_block_ok.honk` with the
-program above) so the compilers can be fixed against it.
+The spec text settles the behavior; what is missing is an acceptance case
+(the program above, expecting `1 2`) so the compilers can be fixed
+against it.

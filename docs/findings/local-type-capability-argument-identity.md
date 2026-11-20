@@ -1,21 +1,16 @@
 # Whether a capability argument is part of a local type's identity
 
-`docs/design/language/03.2-structs.md` ("Local declarations"): "A local
-struct or enum's nominal identity consists of its declaration, its own
-type arguments, and all type and static-function arguments of every
-enclosing function, including unused and implicitly inferred arguments.
-... Other code-specialization context (§10.2)—reference roots,
-writability, borrow rights, destination/target stacks, request kinds, and
-capability handlers—does not distinguish that identity".
-`docs/design/03.7-capability-instances.md` ("Generic capability
-parameters"): "A generic parameter bounded by a capability (`G: Graph`)
-stands for a capability matching `Graph` (such as a generic instantiation
-`Graph<Tag>`)".
+`docs/design/language/03.2-structs.md` ("Local declarations"): a local
+struct or enum's identity consists of "its declaration, its own type
+arguments, and all type and static-function arguments of every enclosing
+function ... Other code-specialization context (§10.2)—... and capability
+handlers—does not distinguish that identity".
+`docs/design/03.7-capability-instances.md`: "A generic parameter bounded
+by a capability (`G: Graph`) stands for a capability matching `Graph`
+(such as a generic instantiation `Graph<Tag>`)".
 
-The text names type arguments, static-function arguments, and capability
-*handlers*. A capability-bounded generic parameter's argument is none of
-these: it is a capability (`Emit<bool>`, `Emit<i64>`), not a handler and
-not plainly a type. So for
+A capability-bounded parameter's argument (`Emit<bool>`, `Emit<i64>`) is
+neither a handler nor plainly a type, so for
 
 ```honk
 capability Emit<T> { fn count() -> i64; }
@@ -26,19 +21,15 @@ fn pair<G: Emit, H: Emit>() / { G, H } {
 ```
 
 whether `pair<Emit<bool>, Emit<i64>>()` and `pair<Emit<i64>, Emit<bool>>()`
-return the same `Box` type is not stated.
+return one `Box` type is not stated.
 
-honk0 and honkc (branch r8-local, commits implementing the §3.2 paragraph)
-make a block-local struct or enum take on every enclosing type and
-static-function parameter, but take on a capability-bounded parameter
-only when the declaration's own types name it, as they did before. Taking
-it on unconditionally left an unbound `G` in the local type's arguments,
-because both compilers specialize capability parameters away before
-type checking. So in the example above both compilers treat the two
-results as one type (no case runs this; the example also hits
-`docs/findings/local-type-same-name-other-block.md` if combined with
-another local `Box`).
+honk0 and honkc (branch r8-local) make a local struct or enum take on
+every enclosing type and static-function parameter, but a
+capability-bounded one only when the declaration's own types name it, as
+before: taking it on always left an unbound `G` in the type's arguments,
+since both specialize capability parameters away before type checking.
+So above they treat the two results as one type. No case covers this.
 
 Options: (a) a capability argument distinguishes identity like a type
-argument; (b) it does not, like a handler; (c) it distinguishes only when
-the declaration names the parameter (what the compilers do now).
+argument; (b) it does not, like a handler; (c) it does only when the
+declaration names the parameter (what the compilers do now).
