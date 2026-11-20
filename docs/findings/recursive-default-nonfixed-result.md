@@ -13,3 +13,7 @@ and print 9, so the failure is the non-fixed temporary restriction.
 
 Include omitted default expressions in the cycle and temporary analysis
 in `honki/check/cycles.honk`, under the calling function's context.
+
+`tests/errors_tc/cycle_generic_result_in_default_reject.honk` adds the
+generic form, paired with `tests/typing/recursive_defaults_generic_fixed_ok.honk`.
+The generic default must be judged under the same non-fixed-result rule.

@@ -15,3 +15,8 @@ arguments explicitly and never evaluates a default; honki rejects it too.
 Check recursive defaults without infinite syntax expansion, and account
 for default evaluation in ordinary runtime stack checking. Preserve
 field-default cycle restrictions, which are a separate rule.
+
+`tests/typing/param_default_generic_recursive_ok.honk` is likewise
+rejected, while `tests/typing/recursive_defaults_generic_fixed_ok.honk`
+and its explicit-argument neighbor pass. Recursive default expansion must
+retain the enclosing instance's type environment too.
