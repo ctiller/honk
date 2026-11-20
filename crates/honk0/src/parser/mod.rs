@@ -26,9 +26,7 @@ pub struct Parser<'a, 'b> {
     pub file_ns: String,
     pub current_ns: String,
     pub current_generics: Vec<String>,
-    /// By position in `current_generics`: whether that parameter has a
-    /// capability bound (effects §3.7). An entry is written as its
-    /// parameter is pushed, after cutting this to the push position.
+    /// By `current_generics` position: a capability bound (effects §3.7).
     pub current_generic_capability: Vec<bool>,
     /// The `const for` binders around the parse position (§6.5).
     pub binders: Vec<String>,
@@ -231,13 +229,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
-    /// A block-local declaration's own type parameters, then those of the
-    /// enclosing functions (`outer`, the names around it): every type and
-    /// static-function parameter for a struct or enum (`all`), whose
-    /// nominal identity includes every enclosing argument, used or not;
-    /// otherwise, and for a capability parameter, those its types from
-    /// `first_type` on name. It is generic over them too, each bound as the
-    /// enclosing instance binds it (language §3.2).
+    /// A block-local declaration's own type parameters, then the enclosing
+    /// functions' (`outer`): for a struct or enum (`all`) every type and
+    /// static-function one (its identity, §3.2), else those its types from
+    /// `first_type` on name. Each is bound as the enclosing instance binds it.
     pub fn with_enclosing_generics(
         &self,
         first_type: usize,
