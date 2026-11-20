@@ -15,7 +15,12 @@ heads[0].link .= o;` (`set` over `Head?&`) is rejected at the `.=` into
 the link, "this reference is rooted at others": the checker records the
 call as giving `o` the argument's root (`null_let` in
 `honki/check/relref.honk` then judges `o` by that root), while the run
-leaves `o` null. honkc rejects `p .= v`, "cannot rebind let p".
+leaves `o` null. honkc rejects `p .= v`, "cannot rebind let p". The
+generic `fn put<T>(p: T&, v: T) { p .= v; }`, given the same `let o:
+Head? = null` (`put(o, others[0]); heads[0].link .= o;`), is accepted
+(the run prints `1`); main stopped there with "honki does not define
+this yet" (8:22). Both readings below reject it, so this accept is wrong
+under either.
 
 The spec text does not say which `.=` this is:
 
