@@ -1,29 +1,24 @@
-# honki judges a var reference by its state where the check runs
+# honki judges two pool links through a var reference short of the flow
 
 Language §9.2 (`docs/design/language/09.2-roots-and-depth-check.md`,
-"Rebinding and loops": a loop body is checked under the state previous
-iterations leave, "including rebindings by nested functions or
-callbacks"; §7.8 cycles) and §3.9 (a pool-relative link points into its
-pool). honki reads a `var` reference's root or pool where the store is
-checked, so a rebinding that reaches it later is missed:
+"Rebinding and loops"; §7.8 cycles) and §3.9 (a pool-relative link
+points into its pool). `honki/check/poolflow.honk` judges a link through
+a `var` reference by the pools its bindings reaching the link give, but
+two cases in `tests/errors_tc/` still fail:
 
-* a loop's back edge: `inpool_null_var_loop_rebind`,
-  `loop_block_rebind_feedback`, `nested_fn_reused_block_loop`,
-  `nested_fn_reused_init_block`, `inpool_null_nested_read_loop`,
-  `inpool_null_nested_read_init` (which first meets
-  `honki/check/globals.honk`'s initializer abstention);
-* a nested function or block checked once and not again where it is
-  called after a rebinding: `inpool_null_nested_read`,
-  `nested_fn_reused_pool_link`;
-* a recursive cycle's later rounds: `inpool_null_nested_read_cycle`,
-  `nested_fn_reused_cycle_member`, `cycle_outer_rebind_round`.
-
-All are in `tests/errors_tc/`; `honki check` accepts each but
-`cycle_outer_rebind_round` (rejected for another reason) and
-`inpool_null_nested_read_init` (not defined). In
-`honki/check/inpool.honk` (`pool_of`) a `var` reference's pool is "not
-known" (-1), which is accepted.
-
-Fix: carry each `var` reference's roots and pools as flow facts joined at
-loop heads (to a fixpoint) and at calls of code that may rebind it, as
-§3.8 does for narrowing, and judge each store against them.
+* `inpool_null_nested_read_init`: the variable is a local of a global
+  initializer whose block literal names it; `honki/check/globals.honk`
+  (`init_capture_ok`) abstains at 26:60 ("a function written in a global
+  initializer naming its local where a reference may be stored past
+  it") before any link is judged. Fix: judge that capture where the
+  initializer installs a handler, which that function does not yet.
+* `cycle_outer_rebind_round`: honki reports, at the expected 28:45,
+  "storing a reference rooted at cells, which does not outlive the
+  destination" (the literal's store check) before the pool link is
+  judged. Nor does the flow (`p_place`, which follows only a place in a
+  pool member's result) give a class to `spare[0]` (an element of a
+  local array, no pool) or to `cs[0]` through `let cs .=
+  Cells::cells();`. Fix: give those values their classes as
+  `honki/check/inpool.honk` `pool_of` does where the scopes are live,
+  and judge such a link ahead of that store check, which names `cells`
+  where `v` may also hold `spare`.
