@@ -1,16 +1,18 @@
-# honki types an array literal by its first element
+# honki types an array literal of fixed arrays by its first element
 
 `docs/design/language/04.2-construction-contexts.md` (§4.2): array
 literals "infer the minimum shape required by their elements ... (§4.4,
 §6.4)"; §6.4 rule 5 (`docs/design/language/06.4-control-expressions.md`):
 fixed-size array branches of different lengths widen to an owned `T[]`.
-`tests/typing/variable_size_literals.honk` (line 62) builds a literal of
-`Txt` arrays of different lengths.
 
-`honki check` reports "2 element(s) do not fill Txt[1]" at 62:40, and a
-probe `let a = [[1], [2, 3]];` gives "2 element(s) do not fill i64[1]":
-`honki/check/literals.honk` takes the first element's type as the
-element type.
+`honki check` rejects `let a = [[1], [2, 3]];` with "2 element(s) do not
+fill i64[1]": `honki/check/literals.honk` takes the first element's type
+as the element type. It joins literals of variable-size elements, each a
+`T[]` (§4.2, §3.3), as `tests/typing/variable_size_literals.honk` needs,
+but not fixed ones. `[1, 2] == [1]` is rejected too ("requires operands
+of the same type"); §4.5 compares "operands of different array kinds" as
+slices, and whether `i64[2]` and `i64[1]` are of different kinds is not
+said.
 
-Fix: join the elements' types (as branches join) before checking each
-element at the joined type.
+Fix: join fixed array literal elements of different lengths at `T[]`
+(each converted), with an ok case; for `==`, a ruling in §4.5 first.

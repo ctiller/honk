@@ -8,3 +8,9 @@ Accepted:
    (main: "struct (u8[], bool) has no field len").
    `docs/design/language/07.1-declarations-and-generics.md` (§7.1): "In
    single-value contexts, only the first return value is retained".
+2. `[[Txt { body: "a" }], [Txt { body: "bb" }, Txt { body: "ccc" }],
+   [Txt { body: "dddd" }]]` (`Txt { body: u8[] }`), a `Txt[][3]`, and
+   `ts != [Txt { body: "hey" }]` with `ts` a two-element such literal
+   (main: "do not fill Txt[1]", "requires operands of the same type").
+   §4.2 (`docs/design/language/04.2-construction-contexts.md`): a literal
+   of variable elements is a `T[]`; §4.5 compares arrays by length.
