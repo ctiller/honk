@@ -574,7 +574,8 @@ impl<'a> TypeCheck<'a> {
             return None;
         }
         let (name, ns) = (name.clone(), ns.clone());
-        if ns.is_empty() {
+        // A qualified name (`::h`) skips the scopes around the call (§11.1).
+        if ns.is_empty() && !split_name(&name, &ns).2 {
             let mut fb = None;
             if self.lookup_type_param(&name, &mut fb).is_some() {
                 return None;

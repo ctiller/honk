@@ -45,6 +45,7 @@ pub mod exprs_num;
 pub mod exprs_num_binary;
 pub mod exprs_value;
 pub mod exprs_value_ref;
+pub mod flex_locals;
 pub mod flow_assign;
 mod flow_assign_render;
 pub mod flow_branch;
@@ -457,6 +458,8 @@ impl<'a> TypeCheck<'a> {
             failedglobals: HashSet::new(),
             pointee_errors: Vec::new(),
             pending_locals: HashSet::new(),
+            flex_locals: HashMap::new(),
+            flex_assign_lhs: None,
             local_type_names: HashMap::new(),
             dump_written: false,
             catch: CatchState::default(),

@@ -725,6 +725,10 @@ pub struct TypeCheck<'a> {
     /// The types of `var x;` declarations with neither a type nor a value,
     /// each made the type of the first value assigned (language §4.4).
     pub pending_locals: HashSet<TypeId>,
+    /// Such locals given only unconstrained integer constants so far, by
+    /// type (flex_locals.rs), and the plain assignment's left side.
+    pub flex_locals: HashMap<TypeId, super::flex_locals::FlexLocal>,
+    pub flex_assign_lhs: Option<NodeId>,
     /// The name each of a block's type declarations declares, kept once
     /// the check erases the declaration (§11.1).
     pub local_type_names: HashMap<NodeId, String>,
