@@ -21,6 +21,8 @@ accepts and language §5.1 rule 4
 
 It still accepts the forms where the stored name is a `for` variable, an
 arm's binder, a later `let` of the name, or `put(OS, ...)`. One of these
-needs a reject case under `tests/errors_tc/` beside the listed one. A
-program whose nested body also has an error now reports the clear first
-when the clear is checked before that body.
+needs a reject case under `tests/errors_tc/` beside the listed one. Such
+a program with a second error now reports the clear first when that error
+is in `put`'s body or a function declared after `main` (one in `main`'s
+own statements, or a function before it, still comes first), the order
+honki already gives the clear with `G = Box { n: ns[1] };` in `put`.
