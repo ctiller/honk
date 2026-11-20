@@ -9,6 +9,9 @@ made by nested functions or blocks it calls. `honki check` on these
 * `nested_fn_reused_reset`, `null_nested_read_reset_inner_loop`: accepted;
   from the second iteration `h` is bound and the store through it keeps
   a reference into the iteration's `loc` that `bind` pointed `v` at.
+  Both store through a narrowed optional (`let x = h; if x { x.r .= v; }`),
+  which honki misses even outside a loop
+  (`docs/findings/honki-narrowed-optional-store-dest.md`).
 * `captured_holder_loop_store`: accepted; the block's next run pushes a
   link into the caller's pool while `cur` names the local array.
 * `nested_fn_reused_cycle`: rejected at 28:23 ("returning a reference
