@@ -27,6 +27,7 @@ import .nestcall;
 import .holdlocal;
 import .movestore;
 import .clsstore;
+import .ownstore;
 
 // The parameter bits the name at token tok names in top function t: one of
 // its parameters (unless a local of that name hides it there), or a local
@@ -176,7 +177,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                     let n = if x.f.params.n > 64 { 64 } else { x.f.params.n };
                     g.sum_n[t] = n;
                     g.sum_off[t] = g.seff.len;
-                    for i in 0..n { g.seff.push(0); g.sat.push(-1); g.sat.push(-1); g.sel.push(0); g.selat.push(-1); g.selat.push(-1); }
+                    for i in 0..n { g.seff.push(0); g.sown.push(0); g.scyc.push(0); g.sat.push(-1); g.sat.push(-1); g.sel.push(0); g.selat.push(-1); g.selat.push(-1); }
                 }
             },
             _ => {},
@@ -253,7 +254,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                             if s.op == htok::Kind.DotAssign && r == hast::at(a, s.lhs, 0) && local_rebind(g, a, src, t, q.name.tok, a.nodes[k].pos) { continue; }
                             let v = hast::at(a, s.rhs, 0);
                             let dm = name_mask(g, a, src, t, q.name.tok, amark, true); let sm0 = span_mask(g, a, src, t, v, amark); var vs: i64[>..] = [v]; note_self(g, a, src, t, dm, sm0, hast::at(a, s.lhs, 0), vs); let sm = trim_self_mask(g, a, src, t, dm, sm0, false);
-                            add_effect(g, t, dm, sm, v, param_tok(g, a, t, sm));
+                            add_effect(g, t, dm, sm, v, param_tok(g, a, t, sm)); add_own(g, t, dm, sm & own_mask(g, a, src, t, v, s.op == htok::Kind.DotAssign), r != hast::at(a, s.lhs, 0));
                         },
                         _ => {},
                     }
@@ -271,6 +272,7 @@ fn build_summaries(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                                             for i in 0..c.args.n { sm = sm | span_mask(g, a, src, t, hast::at(a, c.args, i), amark) | holder_mask(g, a, src, t, hast::at(a, c.args, i)); }
                                             let dm = name_mask(g, a, src, t, q.name.tok, amark, true); var vs: i64[>..] = []; for i in 0..c.args.n { vs.push(hast::at(a, c.args, i)); } note_self(g, a, src, t, dm, sm, d.obj, vs); sm = trim_self_mask(g, a, src, t, dm, sm, false);
                                             add_effect(g, t, dm, sm, if c.args.n > 0 { hast::at(a, c.args, 0) } else { -1 }, param_tok(g, a, t, sm));
+                                            for i in 0..c.args.n { add_own(g, t, dm, sm & own_mask(g, a, src, t, hast::at(a, c.args, i), false), r == d.obj); }
                                         },
                                         _ => {},
                                     }
@@ -413,6 +415,8 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, rec
     // (storage that holds no reference or slice keeps none, §9.1)
     let dt = g.types[settle(g, g.pinfo[fi.first + d].ty)];
     if (dt.k == TK.Slice || dt.k == TK.Ref) && !holds_view(g, dt.a) { return; }
+    let ft = top_at(g, a, a.decls[fi.decl].pos);
+    let om = if ft >= 0 && g.sum_off[ft] >= 0 { g.sown[g.sum_off[ft] + d] as! u64 } else { 0 };
     for s in 0..fi.n {
         if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
         let sx = arg_at(a, recv, args, s);
@@ -428,7 +432,12 @@ fn outlives_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, rec
             let sxt = g.nty[sx];
             if !via && st.k == TK.Slice && sxt >= 0 && (g.types[settle(g, sxt)].k == TK.Array || g.types[settle(g, sxt)].k == TK.Arr) && is_place(g, a, sx) { r = deeper(r, owner(g, a, sx)); }
         }
-        else if st.k == TK.Ref { r = held_root(g, a, strip_lend(a, sx)); }   // (what the storage a reference names holds, §9.5)
+        else if st.k == TK.Ref {
+            // (what the storage a reference names holds, §9.5; and that
+            // storage, where the reference itself is stored, §9.2)
+            r = held_root(g, a, strip_lend(a, sx));
+            if (om >> s) & 1 == 1 && !cycle_judges(g, a, src, f, ft, d, s) && is_place(g, a, strip_lend(a, sx)) { r = deeper(r, named_storage(g, a, strip_lend(a, sx))); }
+        }
         else { continue; }
         // A temporary lasts for its statement: it outlives only what is in
         // a scope the statement opens (§9.2).
@@ -556,6 +565,22 @@ fn store_from_at(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, t: i64, lo: 
                     add_store_at(g, a, src, k, Root { depth: s2.rdepth2, name: s2.rname2 }, n.pos);
                     var x = s2.xr;
                     while x >= 0 { add_store_at(g, a, src, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, n.pos); x = g.xroots[x + 2]; }
+                }
+            },
+            // (the value stored is a slice of a captured reference to an
+            // array: a view into what it names, §5.1, §7.5)
+            Slice x => {
+                if n.pos != lo || n.end != hi { continue; }
+                match a.nodes[x.obj].e {
+                    Ident q => {
+                        if q.name.parts != 1 || q.name.global { continue; }
+                        let kr = captured_arr_ref(g, a, src, g.an_fn, t, a.nodes[x.obj].pos, q.name.tok);
+                        if kr < 0 { continue; }
+                        let sr = g.scopes[kr];
+                        add_store_at(g, a, src, k, Root { depth: sr.rdepth, name: sr.rname }, n.pos);
+                        add_store_at(g, a, src, k, Root { depth: sr.rdepth2, name: sr.rname2 }, n.pos);
+                    },
+                    _ => {},
                 }
             },
             Call c => { perform_store(g, a, src, k, c.callee, n.pos); }, _ => {},
