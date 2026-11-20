@@ -13,3 +13,8 @@ of an optional relative place).
 
 Fix: `&` of a relative reference or optional place is the plain `T&` or
 `T?` it loads, as is a `for &x` binder over relative optional elements.
+
+Past that fix the case stops at 70:40, `cells.index_of(l)` for `let l =
+&links[1]` (`&` roots at `links`, not the pool, in
+`honki/check/roots.honk` `root`), and then at 75:45, `nodes.index_of(n)`
+for a narrowed `let n = &nodes[0].next`, rooted at its own slot.

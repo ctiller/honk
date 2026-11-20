@@ -16,4 +16,6 @@ take the returned expression's constness.
 value of type i64[:], got const i64[:]") before the shrink it tests.
 
 Fix: give a `T[:]` result the constness of what it returns, keeping writes
-through it rejected.
+through it rejected. Both cases wait on
+`docs/findings/honki-read-only-result-needs-cases.md`: accepting such a
+callee is sound only with the reject cases it lists in place.
