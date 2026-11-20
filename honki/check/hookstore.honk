@@ -1,0 +1,427 @@
+// What a function stores of a capability's state through a parameter
+// (language §3.7, §4.1, §9.2; effects §3.7). A function assigning to
+// what its reference parameter names (or to an element of what its
+// slice parameter views) a view of what a capability member returns
+// stores a view of that member's handler state there, at each call; so
+// does a format overload taking its value by writable reference, at the
+// rendering that hands it the value, and a function rendering its own
+// parameter, or giving it to a function that stores through it. Store
+// summaries (storesum.honk) relate parameters to parameters only; these
+// are kept in Prog.hkst, sextuples (function declaration, parameter,
+// capability member, the node stored, 1 when the parameter's own slot
+// takes the view and 0 when a part within what it names does, 1 when a
+// rendering makes the store). A member -1 stands for a store honki does
+// not follow: of a value made from something other than the function's
+// parameters and those members, where the function performs one.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .names;
+import .roots;
+import .places;
+import .shrinks;
+import .effects;
+import .formats;
+import .instances;
+import .capstate;
+import .staterender;
+import .statestore;
+import .storesum;
+import .roslot;
+import .hookapply;
+
+let HKN: i64 = 6;
+
+// Adds the entry unless function declaration t's one is there.
+fn add_hook_store(g: Prog&, t: i64, d: i64, m: i64, at: i64, whole: i64, rnd: i64) -> bool {
+    var i = 0;
+    while i < g.hkst.len {
+        if g.hkst[i] == t && g.hkst[i + 1] == d && g.hkst[i + 2] == m && g.hkst[i + 4] == whole && g.hkst[i + 5] == rnd {
+            return false;
+        }
+        i += HKN;
+    }
+    g.hkst.push(t);
+    g.hkst.push(d);
+    g.hkst.push(m);
+    g.hkst.push(at);
+    g.hkst.push(whole);
+    g.hkst.push(rnd);
+    return true;
+}
+
+// The capability members the performs in [lo, hi) of top function t
+// name that return a reference to their state or a view of it.
+fn state_performs(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, lo: i64, hi: i64, out: i64[>..]&) {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos < lo || a.nodes[k].end > hi {
+            continue;
+        }
+        match a.nodes[k].e {
+            Call c => {
+                let m = perform_member(g, a, src, c.callee);
+                if m < 0 {
+                    continue;
+                }
+                let rt = g.mems[m].ret;
+                var seen = false;
+                for x in out {
+                    if x == m {
+                        seen = true;
+                    }
+                }
+                if !seen && rt >= 0 && (g.types[settle(g, rt)].k == TK.Ref || holds_view(g, rt)) {
+                    out.push(m);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// The capability member callee `Cap::m` names, or -1.
+fn perform_member(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> i64 {
+    match a.nodes[callee].e {
+        Ident q => {
+            if q.name.parts != 2 {
+                return -1;
+            }
+            let cap = find_cap(g, a, src, q.name.tok);
+            if cap < 2 {
+                return -1;
+            }
+            return find_member(g, a, src, cap, q.name.tok + 2);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether value v (in top function t) names anything but t's parameters
+// and capability members: a value honki does not follow.
+fn opaque_value(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, v: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos < a.nodes[v].pos || a.nodes[k].end > a.nodes[v].end {
+            continue;
+        }
+        match a.nodes[k].e {
+            Ident q => {
+                if q.name.parts == 1 && name_mask(g, a, src, t, q.name.tok, g.amarks[t], false) != 0 {
+                    continue;
+                }
+                if q.name.parts == 2 && find_cap(g, a, src, q.name.tok) >= 2 {
+                    continue;
+                }
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether declaration d is a format overload's.
+fn is_hook(g: Prog&, d: i64) -> bool {
+    var i = 0;
+    while i < g.fmts.len {
+        if g.fns[g.fmts[i + 1]].decl == d {
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+
+// The function declaration d declares (not generic, nor a block), or -1.
+fn decl_fn(g: Prog&, d: i64) -> i64 {
+    for f in 0..g.fns.len {
+        if g.fns[f].decl == d && g.fns[f].tmpl < 0 && !g.fns[f].generic && g.fns[f].blk < 0 && g.fns[f].ext < 0 {
+            return f;
+        }
+    }
+    return -1;
+}
+
+fn build_hook_stores(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for t in 0..g.tops.len {
+        own_stores(g, a, src, t);
+    }
+    // Carried to the functions rendering their parameters and calling
+    // these, until none adds an entry (each adds one of finitely many).
+    var changed = true;
+    while changed {
+        changed = false;
+        for f in 0..g.fns.len {
+            if render_carry(g, a, src, f) {
+                changed = true;
+            }
+        }
+        var q = 0;
+        while q < g.scand.len {
+            if call_carry(g, a, src, g.scalls[g.scand[q]], g.scalls[g.scand[q] + 1], g.scand[q + 1]) {
+                changed = true;
+            }
+            q += 2;
+        }
+    }
+}
+
+// Top function t's own stores through its parameters.
+fn own_stores(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
+    if t >= g.sum_off.len || g.sum_off[t] < 0 {
+        return;
+    }
+    let f = decl_fn(g, g.tops[t]);
+    if f < 0 {
+        return;
+    }
+    let d0 = g.tops[t];
+    var all: i64[>..] = [];
+    state_performs(g, a, src, t, a.decls[d0].pos, a.decls[d0].end, all);
+    if all.len == 0 {
+        return;
+    }
+    let rnd = if is_hook(g, d0) {
+        1
+    } else {
+        0
+    };
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e {
+            Assign s => {
+                if s.lhs.n != 1 || s.rhs.n != 1 || (s.op != htok::Kind.Assign && s.op != htok::Kind.DotAssign) {
+                    continue;
+                }
+                let l = hast::at(a, s.lhs, 0);
+                let r = place_root(a, l);
+                // (`r .= x` rebinds the reference r itself)
+                if r < 0 || (s.op == htok::Kind.DotAssign && r == l) {
+                    continue;
+                }
+                let tok = plain_ident(a, r);
+                if tok < 0 {
+                    continue;
+                }
+                let dm = name_mask(g, a, src, t, tok, g.amarks[t], true);
+                let v = hast::at(a, s.rhs, 0);
+                var ms: i64[>..] = [];
+                state_performs(g, a, src, t, a.nodes[v].pos, a.nodes[v].end, ms);
+                if opaque_value(g, a, src, t, v) {
+                    ms.push(-1);
+                }
+                for i in 0..g.fns[f].n {
+                    let ok, elems = carries(g, f, i);
+                    // (a slice parameter itself is the function's own)
+                    if i >= 64 || (dm >> i) & 1 == 0 || !ok || (elems && r == l) {
+                        continue;
+                    }
+                    for m in ms {
+                        add_hook_store(g, d0, i, m, v, if r == l && !elems && m >= 0 {
+                            1
+                        } else {
+                            0
+                        }, rnd);
+                    }
+                }
+            },
+            Call c => {
+                // (a parameter given to a function no summary follows)
+                if callee_tok(a, k) >= 0 && find_top_fn(g, a, src, callee_tok(a, k)) >= 0 {
+                    continue;
+                }
+                for x in 0..c.args.n {
+                    let y = strip_lend(a, hast::at(a, c.args, x));
+                    let tok = plain_ident(a, y);
+                    if tok < 0 {
+                        continue;
+                    }
+                    let dm = name_mask(g, a, src, t, tok, g.amarks[t], true);
+                    for i in 0..g.fns[f].n {
+                        let ok, elems = carries(g, f, i);
+                        if i < 64 && (dm >> i) & 1 == 1 && ok {
+                            add_hook_store(g, d0, i, -1, y, 0, rnd);
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether parameter i of function f hands a store through it to the
+// caller: a writable reference, or a writable view of the caller's array
+// (its elements only, `elems`).
+fn carries(g: Prog&, f: i64, i: i64) -> bool, bool {
+    let u = g.types[g.pinfo[g.fns[f].first + i].ty];
+    if u.k == TK.Ref && u.b != 1 {
+        return true, false;
+    }
+    if u.k == TK.Slice && u.b == 0 {
+        return true, true;
+    }
+    return false, false;
+}
+
+// Function f's interpolated parts naming one of its parameters: what the
+// hooks rendering it store, f stores through that parameter.
+fn render_carry(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> bool {
+    let fi = g.fns[f];
+    if fi.decl < 0 || fi.n == 0 || decl_fn(g, fi.decl) != f {
+        return false;
+    }
+    let lo = a.decls[fi.decl].pos;
+    let t = top_at(g, a, lo);
+    if t < 0 {
+        return false;
+    }
+    var params = hast::List { first: 0, n: 0 };
+    match a.decls[fi.decl].d {
+        Fn x => {
+            params = x.f.params;
+        },
+        _ => {
+            return false;
+        },
+    }
+    var changed = false;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = a.nodes[g.tnodes[j]];
+        if n.pos < lo || n.end > a.decls[fi.decl].end {
+            continue;
+        }
+        match n.e {
+            FStr s => {
+                for pi in 0..s.parts.n {
+                    let x = hast::at(a, s.parts, pi);
+                    let tok = plain_ident(a, x);
+                    if tok < 0 || inner_fn(a, fi.decl, a.nodes[x].pos) {
+                        continue;
+                    }
+                    for i in 0..params.n {
+                        let pn = a.params[hast::at(a, params, i)].name;
+                        if i >= fi.n || !same_name(a, src, tok, pn) || shadowed_at(g, a, src, t, lo, a.nodes[x].pos, pn) {
+                            continue;
+                        }
+                        if render_param(g, a, f, i) {
+                            changed = true;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return changed;
+}
+
+// Parameter i of f rendered: what the hooks reached through the storage
+// it names store, f stores through it.
+fn render_param(g: Prog&, a: hast::Ast&, f: i64, i: i64) -> bool {
+    let ok, elems = carries(g, f, i);
+    if !ok {
+        return false;
+    }
+    let pt = g.types[g.pinfo[g.fns[f].first + i].ty].a;
+    let mark = g.hk_top;
+    render_hooks(g, pt, 0, mark);
+    var hs: i64[>..] = [];
+    for q in mark..g.hk_top {
+        hs.push(g.hk_stack[q]);
+    }
+    g.hk_top = mark;
+    var changed = false;
+    for h in hs {
+        let whole = !elems && fmt_fn(g, settle(g, pt)) == h;
+        var e = 0;
+        while e < g.hkst.len {
+            if g.hkst[e] == g.fns[h].decl && g.hkst[e + 1] == 1 && add_hook_store(g, g.fns[f].decl, i, g.hkst[e + 2], g.hkst[e + 3], if whole && g.hkst[e + 4] == 1 {
+                1
+            } else {
+                0
+            }, 1) {
+                changed = true;
+            }
+            e += HKN;
+        }
+    }
+    return changed;
+}
+
+// Call c in top function t of a function of top u: what u stores through
+// a parameter, t stores through its own parameter the argument names.
+fn call_carry(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, c: i64, u: i64) -> bool {
+    let f = decl_fn(g, g.tops[t]);
+    if f < 0 {
+        return false;
+    }
+    var args = hast::List { first: 0, n: 0 };
+    var recv = -1;
+    match a.nodes[c].e {
+        Call x => {
+            args = x.args;
+            match a.nodes[x.callee].e {
+                Dot d => {
+                    recv = d.obj;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var changed = false;
+    var e = 0;
+    while e < g.hkst.len {
+        if g.hkst[e] != g.tops[u] {
+            e += HKN;
+            continue;
+        }
+        let dx = arg_at(a, recv, args, g.hkst[e + 1]);
+        let m = g.hkst[e + 2];
+        let at = g.hkst[e + 3];
+        let whole = g.hkst[e + 4];
+        let rnd = g.hkst[e + 5];
+        e += HKN;
+        if dx < 0 {
+            continue;
+        }
+        let dm = dest_mask(g, a, src, t, dx, g.amarks[t]);
+        for i in 0..g.fns[f].n {
+            if i >= 64 || (dm >> i) & 1 == 0 {
+                continue;
+            }
+            let ok, elems = carries(g, f, i);
+            // (the slot of a slice parameter itself is the function's own)
+            let own = plain_ident(a, dx) >= 0 && name_mask(g, a, src, t, plain_ident(a, dx), g.amarks[t], true) == ((1 as u64) << i);
+            if !ok || (elems && own && whole == 1) {
+                continue;
+            }
+            if add_hook_store(g, g.tops[t], i, m, at, if own && !elems && whole == 1 {
+                1
+            } else {
+                0
+            }, rnd) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+// The name token of identifier e, or -1.
+fn plain_ident(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts == 1 {
+                return q.name.tok;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}

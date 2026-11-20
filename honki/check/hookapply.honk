@@ -1,0 +1,385 @@
+// Where what a function stores of a capability's state lands
+// (hookstore.honk): at a call, and at a rendering that hands a format
+// overload the value.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .names;
+import .roots;
+import .places;
+import .shrinks;
+import .effects;
+import .formats;
+import .instances;
+import .capstate;
+import .staterender;
+import .statestore;
+import .storesum;
+import .roslot;
+import .hookstore;
+
+// The storage capability member m's state is where it is performed here:
+// what this function's installation of its instance gives a reference
+// parameter of the handler (effects §3.7, §4.1); none (name -2) for an
+// instance installed elsewhere, a state the handler keeps itself, or a
+// result honki does not find in the state.
+fn hook_state_root(g: Prog&, a: hast::Ast&, src: const u8[:], m: i64) -> Root {
+    let none = Root { depth: 0, name: -2 };
+    if m < 0 {
+        return none;
+    }
+    var cap = -1;
+    for c in 2..g.caps.len {
+        if m >= g.caps[c].first && m < g.caps[c].first + g.caps[c].n {
+            cap = c;
+        }
+    }
+    if cap < 0 {
+        return none;
+    }
+    let ic = inst_of_cap(g, cap);
+    // (installed here: its region's scope, among this function's)
+    var ks = -1;
+    for k in g.sfloor..g.scopes.len {
+        if ic >= 0 && g.scopes[k].ty == ic {
+            ks = k;
+        }
+    }
+    if ks < 0 {
+        return none;
+    }
+    let ii = g.insts[g.types[ic].a];
+    if ii.han < 0 || ii.node < 0 || g.hans[ii.han].decl < 0 {
+        return none;
+    }
+    // (a slice the member returns views the state it slices, §3.10)
+    let mi = g.mems[ii.mfirst + (m - g.caps[cap].first)];
+    var p = state_of(mi);
+    match a.decls[g.hans[ii.han].decl].d {
+        Handler h => {
+            if p < 0 && mi.ret >= 0 && is_slice_ty(g, settle(g, mi.ret)) {
+                p = member_view(a, src, h.params, h.members, mi.name);
+            }
+            if p < 0 || p >= h.params.n || a.params[hast::at(a, h.params, p)].ty < 0 {
+                return none;
+            }
+            match a.types[a.params[hast::at(a, h.params, p)].ty].t {
+                Ref _ => {},
+                _ => {
+                    return none;
+                },
+            }
+        },
+        _ => {
+            return none;
+        },
+    }
+    // (the `with` checks its arguments after its body: a local it names
+    // is the one in scope where it is written, below its region)
+    match a.nodes[ii.node].e {
+        With w => {
+            if p < w.args.n {
+                let tok = plain_ident(a, strip_lend(a, hast::at(a, w.args, p)));
+                var j = ks - 1;
+                while tok >= 0 && j >= g.sfloor {
+                    let sc = g.scopes[j];
+                    if sc.name >= 0 && same_name(a, src, sc.name, tok) {
+                        return if sc.is_ref {
+                            scope_root(sc)
+                        } else {
+                            Root { depth: sc.depth, name: sc.name }
+                        };
+                    }
+                    j--;
+                }
+            }
+        },
+        _ => {},
+    }
+    return none;
+}
+
+// The state parameter (of params) whose elements the handler's member
+// named at token name returns a view of (`g[1..]`, `g[0]`), or -1.
+fn member_view(a: hast::Ast&, src: const u8[:], params: hast::List, members: hast::List, name: i64) -> i64 {
+    for j in 0..members.n {
+        match a.decls[hast::at(a, members, j)].d {
+            Fn f => {
+                if name >= 0 && f.f.name.tok >= 0 && same_name(a, src, f.f.name.tok, name) && f.f.body >= 0 {
+                    var x = f.f.body;
+                    match a.nodes[x].e {
+                        Block b => {
+                            x = b.tail;
+                        },
+                        _ => {},
+                    }
+                    if x < 0 {
+                        return -1;
+                    }
+                    match a.nodes[x].e {
+                        Slice v => {
+                            let pr = place_root(a, v.obj);
+                            return if pr >= 0 {
+                                state_index(a, src, params, pr)
+                            } else {
+                                -1
+                            };
+                        },
+                        _ => {},
+                    }
+                    return state_into(a, src, params, f.f.body);
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// The local (not a reference) root r names, or -1.
+fn holder_scope(g: Prog&, r: Root) -> i64 {
+    if r.name < 0 {
+        return -1;
+    }
+    var j = g.scopes.len - 1;
+    while j >= 0 {
+        if g.scopes[j].name == r.name && g.scopes[j].depth == r.depth && !g.scopes[j].is_ref {
+            return j;
+        }
+        j--;
+    }
+    return -1;
+}
+
+// Call (or rendering) e stores a view rooted at r into the slot place x
+// names, through parameter pn of function fn_ (§4.1): a slice variable is
+// bound to roots at one depth only (§9.2); any other holder now holds r.
+fn store_into_slot(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, x: i64, r: Root, fn_: i64, pn: i64) {
+    let o = owner(g, a, x);
+    let k = holder_scope(g, o);
+    if k < 0 {
+        return;
+    }
+    let h = g.scopes[k];
+    if is_slice_ty(g, h.ty) && h.rname >= 0 && h.rname2 == -2 && h.rdepth >= 0 && h.rdepth != r.depth {
+        let nm = name_text(a, src, h.name);
+        var m: u8[>..] = [];
+        format(m, f"storing a slice rooted at {name_text(a, src, r.name)} into {nm} through {name_text(a, src, fn_)}'s parameter {name_text(a, src, pn)}: {nm} is bound to one rooted at {name_text(a, src, h.rname)}, at a different scope depth");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+    add_store(g, k, r);
+}
+
+// Call e of user function f (receiver recv): what f stores through a
+// parameter, a view of a handler state installed here, lands in what the
+// argument names.
+fn apply_hook_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List) {
+    let fi = g.fns[f];
+    if fi.blk >= 0 || fi.decl < 0 || fi.generic || fi.tmpl >= 0 || g.hkst.len == 0 {
+        return;
+    }
+    // (a nested function is known once its block is entered: what it
+    // renders, found at its calls)
+    if fi.outer >= 0 {
+        render_carry(g, a, src, f);
+    }
+    let t = fi.decl;
+    var i = 0;
+    while i < g.hkst.len && !failed(g) {
+        let d = g.hkst[i + 1];
+        if g.hkst[i] == t && d < fi.n && arg_at(a, recv, args, d) >= 0 {
+            let r = hook_state_root(g, a, src, g.hkst[i + 2]);
+            let x = strip_lend(a, arg_at(a, recv, args, d));
+            let pt = g.types[g.pinfo[fi.first + d].ty];
+            // (one a rendering makes that honki cannot place, unless the
+            // caller's own parameter carries it to its calls)
+            let carried = fi.outer < 0 && g.fns[g.cur].outer < 0 && cur_param(g, a, x);
+            if r.name < 0 && g.hkst[i + 5] == 1 && !carried && local_slot(g, a, x, if pt.k == TK.Ref {
+                owner(g, a, x)
+            } else {
+                root(g, a, x)
+            }) {
+                untracked(g, a, e);
+                return;
+            }
+            // (a reference names a place; a view's elements lie where it
+            // views, §3.10)
+            if r.name >= 0 && pt.k == TK.Ref && is_place(g, a, x) && g.hkst[i + 4] == 1 {
+                store_into_slot(g, a, src, e, x, r, fi.name, g.pinfo[fi.first + d].name);
+            } else if r.name >= 0 && (pt.k != TK.Ref || is_place(g, a, x)) {
+                let k = holder_scope(g, if pt.k == TK.Ref {
+                    owner(g, a, x)
+                } else {
+                    root(g, a, x)
+                });
+                if k >= 0 {
+                    add_store(g, k, r);
+                }
+            }
+        }
+        i += HKN;
+    }
+}
+
+// Part p rendered at e (§3.7): each hook it reaches through storage it
+// hands writable stores what it stores through its value parameter there.
+fn render_hook_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, p: i64) {
+    if g.nty[p] < 0 || failed(g) || g.hkst.len == 0 {
+        return;
+    }
+    let pt = settle(g, g.nty[p]);
+    let ro = !is_place(g, a, p) || read_only_path(g, a, p) || binder_view(g, a, p) || match_copy(g, a, p);
+    let mark = g.hk_top;
+    render_hooks(g, g.nty[p], 0, mark);
+    var hs: i64[>..] = [];
+    for q in mark..g.hk_top {
+        hs.push(g.hk_stack[q]);
+    }
+    g.hk_top = mark;
+    for h in hs {
+        if g.fns[h].decl < 0 || failed(g) {
+            continue;
+        }
+        let whole = fmt_fn(g, pt) == h;
+        var seen: i64[>..] = [];
+        if (whole && ro) || (!whole && !reach_writable(g, pt, ro, h, seen)) {
+            continue;
+        }
+        let ht = g.fns[h].decl;
+        let vt = g.pinfo[g.fns[h].first + 1].ty;
+        var i = 0;
+        while i < g.hkst.len && !failed(g) {
+            if g.hkst[i] == ht && g.hkst[i + 1] == 1 {
+                let r = hook_state_root(g, a, src, g.hkst[i + 2]);
+                if r.name < 0 && !cur_param(g, a, p) && local_slot(g, a, p, if whole {
+                    owner(g, a, p)
+                } else {
+                    part_root(g, a, p, vt)
+                }) {
+                    untracked(g, a, e);
+                    return;
+                }
+                if r.name >= 0 && whole && g.hkst[i + 4] == 1 {
+                    store_into_slot(g, a, src, e, p, r, g.fns[h].name, g.pinfo[g.fns[h].first + 1].name);
+                } else if r.name >= 0 {
+                    let k = holder_scope(g, part_root(g, a, p, vt));
+                    if k >= 0 {
+                        add_store(g, k, r);
+                    }
+                }
+            }
+            i += HKN;
+        }
+    }
+}
+
+// Whether rendering a value of type t, read-only (ro) or not, reaches
+// hook h through storage it hands writable: as note_render judges it
+// (constness.honk render_reach).
+fn reach_writable(g: Prog&, t: i64, ro: bool, h: i64, seen: i64[>..]&) -> bool {
+    let key = 2 * t + (if ro {
+        1
+    } else {
+        0
+    });
+    for s in seen {
+        if s == key {
+            return false;
+        }
+    }
+    seen.push(key);
+    let vi = is_varint(g, t);
+    let f = fmt_fn(g, if vi {
+        g.t_i64
+    } else {
+        t
+    });
+    if f >= 0 {
+        return f == h && !(ro || vi);
+    }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                if reach_writable(g, g.flds[si.first + i].ty, ro, h, seen) {
+                    return true;
+                }
+            }
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            for v in 0..en.n {
+                let vi2 = g.vars[en.first + v];
+                for j in 0..vi2.fn_ {
+                    if reach_writable(g, g.flds[vi2.ffirst + j].ty, ro || u.b == 0, h, seen) {
+                        return true;
+                    }
+                }
+            }
+        },
+        Array => {
+            return reach_writable(g, u.a, ro, h, seen);
+        },
+        Arr => {
+            return reach_writable(g, u.a, ro, h, seen);
+        },
+        Slice => {
+            return reach_writable(g, u.a, u.b == 1, h, seen);
+        },
+        Ref => {
+            if u.c != 0 {
+                return reach_writable(g, u.a, ro, h, seen);
+            }
+        },
+        Opt => {
+            if u.c != 0 && u.a >= 0 {
+                return reach_writable(g, u.a, ro, h, seen);
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether e is a plain parameter of the function being checked, one not
+// generic, whose stores through it its calls take (hookstore.honk).
+fn cur_param(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    if g.cur < 0 || plain_ident(a, e) < 0 || g.nres[e] != R_LOCAL || decl_fn(g, g.fns[g.cur].decl) != g.cur {
+        return false;
+    }
+    let k = scope_of(g, e);
+    if k < 0 {
+        return false;
+    }
+    let fi = g.fns[g.cur];
+    for i in 0..fi.n {
+        if g.pinfo[fi.first + i].name == g.scopes[k].name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the slot place x names (its holder at root hr) is this
+// function's: one of its locals, or reached from one of its parameters.
+fn local_slot(g: Prog&, a: hast::Ast&, x: i64, hr: Root) -> bool {
+    let pr = place_root(a, x);
+    if pr >= 0 && g.cur >= 0 && g.nres[pr] == R_LOCAL && scope_of(g, pr) >= 0 {
+        let fi = g.fns[g.cur];
+        for i in 0..fi.n {
+            if g.pinfo[fi.first + i].name == g.scopes[scope_of(g, pr)].name {
+                return true;
+            }
+        }
+    }
+    return holder_scope(g, hr) >= g.sfloor;
+}
+
+// A store of a capability's state at e that honki does not place.
+fn untracked(g: Prog&, a: hast::Ast&, e: i64) {
+    unsupported(g, a.nodes[e].pos, "a capability's state stored through what a rendering or call hands on, where honki cannot place the state or does not follow the value");
+}
