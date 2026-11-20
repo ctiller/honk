@@ -8,6 +8,15 @@ use crate::token::IntStorage;
 
 use super::state::*;
 
+/// A flex local, typed `i64` until its first use demands another integer
+/// width (language §4.4): each assignment's value node and value, and the
+/// one use read so far.
+#[derive(Default)]
+pub struct FlexLocal {
+    pub values: Vec<(NodeId, Val)>,
+    pub used: Option<NodeId>,
+}
+
 impl<'a> TypeCheck<'a> {
     /// An integer constant that adapts to the width its use demands (§3.1).
     pub fn unconstrained_int(v: &Val) -> bool {
@@ -20,11 +29,11 @@ impl<'a> TypeCheck<'a> {
         let Some(t) = self.ast.vardefs[vd].ty else {
             return;
         };
-        let Some((_, used)) = self.flex_locals.get_mut(&t) else {
+        let Some(f) = self.flex_locals.get_mut(&t) else {
             return;
         };
-        match (n, *used) {
-            (Some(n), None) => *used = Some(n),
+        match (n, f.used) {
+            (Some(n), None) => f.used = Some(n),
             (Some(n), Some(u)) if n == u => {}
             _ => {
                 self.flex_locals.remove(&t);
@@ -39,7 +48,7 @@ impl<'a> TypeCheck<'a> {
         let Some(t) = v.ty else {
             return;
         };
-        if self.flex_locals.get(&t).is_none_or(|f| f.1 != Some(n))
+        if self.flex_locals.get(&t).is_none_or(|f| f.used != Some(n))
             || !matches!(self.ast.nodes[n].kind, NodeKind::Ident { .. })
             || self.ast.nodes[n].vdef.and_then(|d| self.ast.vardefs[d].ty) != Some(t)
         {
@@ -51,7 +60,7 @@ impl<'a> TypeCheck<'a> {
         if storage == IntStorage::Varint || self.ast.types[dt].ix.is_some() || self.type_eq(t, dt) {
             return;
         }
-        let (values, _) = self.flex_locals.remove(&t).unwrap_or_default();
+        let values = self.flex_locals.remove(&t).unwrap_or_default().values;
         let fits = values.iter().all(|(_, v)| {
             if v.flexint {
                 Self::flex_fits(v, storage)

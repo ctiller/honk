@@ -221,7 +221,7 @@ impl<'a> TypeCheck<'a> {
             if Self::unconstrained_int(&av)
                 && self.type_eq(nt, self.ast.int_types[IntStorage::I64 as usize])
             {
-                self.flex_locals.insert(target, (Vec::new(), None));
+                self.flex_locals.insert(target, Default::default());
             }
         }
         let is_assigned = lv.var.is_some_and(|v| self.ast.vardefs[v].assigned);
@@ -270,9 +270,9 @@ impl<'a> TypeCheck<'a> {
         );
         let saved_store_path = self.set_store_path(lhs);
         let v = self.check_assigned_value(a, target, arr, &built, dest);
-        if let Some((values, _)) = self.flex_locals.get_mut(&target) {
+        if let Some(f) = self.flex_locals.get_mut(&target) {
             if Self::unconstrained_int(&v) {
-                values.push((rhs, v.clone()));
+                f.values.push((rhs, v.clone()));
             } else {
                 self.flex_locals.remove(&target);
             }
