@@ -1,6 +1,6 @@
-# honki verdicts on results, literals, holders and pool links no case pins
+# honki verdicts on results, literals, holders, pool links no case pins
 
-Each program needs an acceptance case under `tests/`.
+Each needs an acceptance case under `tests/`.
 
 Accepted:
 1. `let x = from_bytes<u8[]>(img[..]); print(f"{x.len}");` and `let z:
@@ -9,7 +9,8 @@ Accepted:
    `docs/design/language/07.1-declarations-and-generics.md` (§7.1): "In
    single-value contexts, only the first return value is retained".
 2. `[[Txt { body: "a" }], [Txt { body: "bb" }, Txt { body: "ccc" }],
-   [Txt { body: "dddd" }]]` (`Txt { body: u8[] }`), a `Txt[][3]`, and
+   [Txt { body: "dddd" }]]` (`Txt { body: u8[] }`), a `Txt[][3]` (its
+   first written of literals alone), and
    `ts != [Txt { body: "hey" }]` with `ts` a two-element such literal
    (main: "do not fill Txt[1]", "requires operands of the same type").
    §4.2 (`docs/design/language/04.2-construction-contexts.md`): a literal
@@ -21,8 +22,8 @@ Accepted:
 4. Rejected: `f(excl ww)` with `fn f(w: excl W&)` only reading
    `w.h.r.len`, `ww` holding `excl hh`, `hh` holding `excl a`, and `k =
    ww.h.r[..]` used after: "cannot call f: it shrinks a while k is still
-   used". `docs/design/language/05.1-grow-only-arrays.md` (§5.1): the
-   call is an excl use whatever its body does.
+   used", and so through 6 and 7 holders. §5.1
+   (`docs/design/language/05.1-grow-only-arrays.md`): an excl use.
 5. Accepted: `Graph::nodes().append([N<Graph> { key: 1, link: self }])`
    and `let P .= Graph::nodes(); P.push(N<Graph> { key: 3, link: self });`
    (`link: N<G>&<u32 in G.nodes>`; main: "self initializes ... only in a

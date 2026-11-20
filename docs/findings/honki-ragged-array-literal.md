@@ -9,7 +9,9 @@ fixed-size array branches of different lengths widen to an owned `T[]`.
 fill i64[1]": `honki/check/literals.honk` takes the first element's type
 as the element type. It joins literals of variable-size elements, each a
 `T[]` (§4.2, §3.3), as `tests/typing/variable_size_literals.honk` needs,
-but not fixed ones. `[1, 2] == [1]` is rejected too ("requires operands
+only where the first is written of literals alone (checked again as the
+`T[]`): `[[Txt { body: copy(s) }], [Txt { body: "bb" }, Txt { body:
+"ccc" }]]` is still rejected, as are fixed ones. `[1, 2] == [1]` is rejected too ("requires operands
 of the same type"); §4.5 compares "operands of different array kinds" as
 slices, and whether `i64[2]` and `i64[1]` are of different kinds is not
 said.
