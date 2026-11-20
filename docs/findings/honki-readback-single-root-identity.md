@@ -20,8 +20,7 @@ import os;
 ```
 
 (6:14, "this one is rooted at slots"). The same gap fails
-`tests/lifetimes/growshrink_slot_stores.honk` (105:14),
-`tests/lifetimes/holder_contents_readbacks.honk` (80:44) and
+`tests/lifetimes/growshrink_slot_stores.honk` (105:14) and
 `tests/lifetimes/relative_readback_param.honk` (15:21, the link store
 `pool[1].next .= n` for `let n = pool[0].plain`, `pool` a parameter:
 `slot_owner` in `honki/check/roots.honk` keeps a narrowed optional's own
