@@ -1,0 +1,165 @@
+// Loop-invariant code motion (Unverified). A natural loop (the blocks
+// that reach a back edge's source without passing its header, the header
+// dominating the source) with one predecessor outside it, which ends in a
+// jump to the header (the preheader), gives up its pure instructions whose
+// operands are all defined outside it: they move to the preheader's end,
+// in order. Constants and addresses stay (selection folds them), and so
+// do divisions: a NonZero fact holds only where the loop runs.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+
+fn licm_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var inloop: bool[>..<] = [];
+    inloop.resize(fr.nblocks, false);
+    var work: i64[>..<] = [];
+    var body: i64[>..<] = [];
+    var succ: i64[>..<] = [];
+    var preds: i64[>..<] = [];
+    // Predecessors of each block, as a flat list of (block, pred) pairs.
+    for b in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for s in succ {
+            preds.push(s - fr.bbase);
+            preds.push(b - fr.bbase);
+        }
+    }
+    var defloop: bool[>..<] = [];   // per value: defined inside the loop being treated
+    defloop.resize(fr.nvals, false);
+    for hb in order {
+        let h = hb - fr.bbase;
+        // The loop's blocks: back-edge sources and what reaches them.
+        body.clear();
+        for k in 0..preds.len / 2 {
+            if preds[2 * k] == h && rpo[preds[2 * k + 1]] >= 0 && ir::dominates(h, preds[2 * k + 1], idom) {
+                work.push(preds[2 * k + 1]);
+            }
+        }
+        if work.len == 0 {
+            continue;
+        }
+        inloop[h] = true;
+        body.push(h);
+        while work.len > 0 {
+            let x = work.pop();
+            if inloop[x] {
+                continue;
+            }
+            inloop[x] = true;
+            body.push(x);
+            for k in 0..preds.len / 2 {
+                if preds[2 * k] == x && rpo[preds[2 * k + 1]] >= 0 {
+                    work.push(preds[2 * k + 1]);
+                }
+            }
+        }
+        // The preheader: the one outside predecessor, jumping to h.
+        var pre = -1;
+        var outside = 0;
+        for k in 0..preds.len / 2 {
+            if preds[2 * k] == h && !inloop[preds[2 * k + 1]] && rpo[preds[2 * k + 1]] >= 0 {
+                outside += 1;
+                pre = preds[2 * k + 1];
+            }
+        }
+        if outside == 1 && ir::Ir::insts()[ir::Ir::blocks()[pre + fr.bbase].last].op == ir::Op.Jump {
+            hoist(f, cfg, st, body, pre + fr.bbase, defloop);
+        }
+        for x in body {
+            inloop[x] = false;
+        }
+    }
+}
+
+// Whether op is cheap to leave where it is (selection folds constants
+// and addresses into their users).
+fn rematerial(op: ir::Op) -> bool {
+    return match op {
+        Iconst,
+        F32const,
+        F64const,
+        StackAddr,
+        FuncAddr,
+        DataAddr => true,
+        _ => false,
+    };
+}
+
+fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], pre: i64, defloop: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for l in body {
+        let b = l + fr.bbase;
+        let ps = ir::Ir::blocks()[b].params;
+        for j in 0..ps.n {
+            defloop[ir::at(ps, j) - fr.vbase] = true;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let rs = ir::Ir::insts()[i].results;
+            for j in 0..rs.n {
+                defloop[ir::at(rs, j) - fr.vbase] = true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    // Moving an instruction out frees its users: repeat until none moves.
+    var moved = true;
+    while moved {
+        moved = false;
+        for l in body {
+            let b = l + fr.bbase;
+            var prev = -1;
+            var i = ir::Ir::blocks()[b].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                let next = x.next;
+                var inv = x.results.n > 0 && pure_op(x.op) && !rematerial(x.op);
+                for j in 0..x.args.n {
+                    if defloop[ir::at(x.args, j) - fr.vbase] {
+                        inv = false;
+                    }
+                }
+                if inv {
+                    move_before_end(i, prev, pre);
+                    // Its facts held where it was; the preheader runs it
+                    // even when the loop's body would not.
+                    ir::Ir::insts()[i].facts = -1;
+                    for j in 0..x.results.n {
+                        defloop[ir::at(x.results, j) - fr.vbase] = false;
+                        ir::Ir::values()[ir::at(x.results, j)].facts = -1;
+                    }
+                    st.hoisted += 1;
+                    moved = true;
+                } else {
+                    prev = i;
+                }
+                i = next;
+            }
+        }
+    }
+    for l in body {
+        let b = l + fr.bbase;
+        let ps = ir::Ir::blocks()[b].params;
+        for j in 0..ps.n {
+            defloop[ir::at(ps, j) - fr.vbase] = false;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let rs = ir::Ir::insts()[i].results;
+            for j in 0..rs.n {
+                defloop[ir::at(rs, j) - fr.vbase] = false;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+}

@@ -1,0 +1,204 @@
+// The fact pass (Validated): decisions facts make. A brif or conditional
+// trap whose condition a fact pins to one value is decided; sdiv, srem
+// and sshr with NonNeg become udiv, urem and ushr; a sextend of a value a
+// range shows nonnegative becomes a uextend; an overflow-checked
+// operation whose flag is no longer used becomes the plain one. Each
+// rewrite is recorded with the fact it used, and `validate` re-checks it.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+
+let RW_BRANCH: i64 = 0;   // a brif made a jump: val its condition, arg the call taken (0 then, 1 else)
+let RW_TRAP: i64 = 1;   // a trapz or trapnz removed: val its condition
+let RW_PLAIN: i64 = 2;   // an *_overflow made plain: val its flag, unused
+let RW_UNSIGNED: i64 = 3;   // made unsigned by the instruction's NonNeg fact
+let RW_EXTEND: i64 = 4;   // a sextend made a uextend: val its operand
+
+struct Rw { kind: i64, inst: i64, val: i64 = -1, fact: i64 = -1, arg: i64 = 0 }
+
+// The constant a fact cfg trusts pins int value v to (a range or urange
+// of one value): the constant, the fact, and whether there is one.
+fn pinned(cfg: Config, v: i64) -> i64, i64, bool / { ir::Ir } {
+    var x = ir::Ir::values()[v].facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if (ft.kind == ir::FactKind.Range || ft.kind == ir::FactKind.URange) && ft.a == ft.b && ir::admits(ft.tier, cfg.min) {
+            return ft.a, x, true;
+        }
+        x = ft.next;
+    }
+    return 0, -1, false;
+}
+
+// A Range fact cfg trusts showing value v >= 0, or -1.
+fn nonneg_range(cfg: Config, v: i64) -> i64 / { ir::Ir } {
+    var x = ir::Ir::values()[v].facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if ft.kind == ir::FactKind.Range && ft.a >= 0 && ir::admits(ft.tier, cfg.min) {
+            return x;
+        }
+        x = ft.next;
+    }
+    return -1;
+}
+
+fn unsigned_of(op: ir::Op) -> ir::Op {
+    return match op {
+        Sdiv => ir::Op.Udiv,
+        Srem => ir::Op.Urem,
+        Sshr => ir::Op.Ushr,
+        _ => op,
+    };
+}
+
+fn plain_of(op: ir::Op) -> ir::Op {
+    return match op {
+        SaddOverflow,
+        UaddOverflow => ir::Op.Iadd,
+        SsubOverflow,
+        UsubOverflow => ir::Op.Isub,
+        _ => ir::Op.Imul,
+    };
+}
+
+fn fold_func(f: i64, cfg: Config, st: Stats&, rws: Rw[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            var gone = false;
+            if x.op == ir::Op.Brif {
+                let c = ir::at(x.args, 0);
+                let kv, fid, ok = pinned(cfg, c);
+                if ok {
+                    let take = if kv != 0 {
+                        0
+                    } else {
+                        1
+                    };
+                    rws.push(Rw { kind: RW_BRANCH, inst: i, val: c, fact: fid, arg: take });
+                    ir::Ir::insts()[i].op = ir::Op.Jump;
+                    ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                    ir::Ir::insts()[i].calls = ir::Run { first: x.calls.first + take, n: 1 };
+                    st.folded += 1;
+                }
+            } else if x.op == ir::Op.Trapz || x.op == ir::Op.Trapnz {
+                let c = ir::at(x.args, 0);
+                let kv, fid, ok = pinned(cfg, c);
+                if ok && (kv != 0) != (x.op == ir::Op.Trapnz) {
+                    rws.push(Rw { kind: RW_TRAP, inst: i, val: c, fact: fid });
+                    unlink(i, prev);
+                    gone = true;
+                    st.folded += 1;
+                }
+            } else if x.op == ir::Op.Sdiv || x.op == ir::Op.Srem || x.op == ir::Op.Sshr {
+                let fid = ir::find_fact(x.facts, ir::FactKind.NonNeg, cfg.min);
+                if fid >= 0 {
+                    rws.push(Rw { kind: RW_UNSIGNED, inst: i, fact: fid });
+                    ir::Ir::insts()[i].op = unsigned_of(x.op);
+                    st.unsigned += 1;
+                }
+            } else if x.op == ir::Op.Sextend {
+                let a = ir::at(x.args, 0);
+                let fid = nonneg_range(cfg, a);
+                if fid >= 0 {
+                    rws.push(Rw { kind: RW_EXTEND, inst: i, val: a, fact: fid });
+                    ir::Ir::insts()[i].op = ir::Op.Uextend;
+                    st.extends += 1;
+                }
+            }
+            if !gone {
+                prev = i;
+            }
+            i = next;
+        }
+    }
+}
+
+// The second step, after the first's rewrites are validated: overflow
+// checks whose flags nothing uses any more become plain operations.
+fn plain_func(f: i64, st: Stats&, rws: Rw[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if ir::is_overflow(x.op) {
+                let flag = ir::at(x.results, 1);
+                if uses[flag - fr.vbase] == 0 {
+                    rws.push(Rw { kind: RW_PLAIN, inst: i, val: flag });
+                    ir::Ir::insts()[i].op = plain_of(x.op);
+                    ir::Ir::insts()[i].results = ir::Run { first: x.results.first, n: 1 };
+                    // A NoWrap fact stays true of the plain operation.
+                    undefine(flag);
+                    st.plain += 1;
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// Re-checks each rewrite against the facts it used: the fact is one cfg
+// trusts, of the kind and on the value the rewrite needs; returns how
+// many fail.
+fn validate(f: i64, cfg: Config, rws: const Rw[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    var bad = 0;
+    for r in rws {
+        var ok = true;
+        let x = ir::Ir::insts()[r.inst];
+        if r.kind == RW_BRANCH || r.kind == RW_TRAP {
+            let ft = ir::Ir::facts()[r.fact];
+            ok = ir::admits(ft.tier, cfg.min) && (ft.kind == ir::FactKind.Range || ft.kind == ir::FactKind.URange) && ft.a == ft.b
+                && fact_on(r.val, r.fact);
+            if r.kind == RW_BRANCH {
+                ok = ok && x.op == ir::Op.Jump && r.arg == (if ft.a != 0 {
+                    0
+                } else {
+                    1
+                });
+            }
+        } else if r.kind == RW_UNSIGNED {
+            ok = fact_in(x.facts, r.fact) && ir::Ir::facts()[r.fact].kind == ir::FactKind.NonNeg && ir::admits(ir::Ir::facts()[r.fact].tier, cfg.min);
+        } else if r.kind == RW_EXTEND {
+            let ft = ir::Ir::facts()[r.fact];
+            ok = fact_on(r.val, r.fact) && ft.kind == ir::FactKind.Range && ft.a >= 0 && ir::admits(ft.tier, cfg.min);
+        } else if r.kind == RW_PLAIN {
+            ok = uses[r.val - fr.vbase] == 0 && x.results.n == 1;
+        }
+        if !ok {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+// Whether fact id is in the list starting at first.
+fn fact_in(first: i64, id: i64) -> bool / { ir::Ir } {
+    var x = first;
+    while x >= 0 {
+        if x == id {
+            return true;
+        }
+        x = ir::Ir::facts()[x].next;
+    }
+    return false;
+}
+
+fn fact_on(v: i64, id: i64) -> bool / { ir::Ir } {
+    return fact_in(ir::Ir::values()[v].facts, id);
+}

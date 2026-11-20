@@ -1,0 +1,179 @@
+// Common subexpressions (Unverified). Over the dominator tree, a pure
+// instruction equal to a dominating one (same opcode, type, immediates,
+// operands) takes its results; constants and addresses are left to
+// selection, which rematerializes them (licm.honk's rematerial). Within
+// a block, a load equal to an earlier load, and a call of a ReadOnly
+// function (a fact cfg trusts) equal to an earlier one, take its results
+// while no store and no call that may write memory comes between;
+// ReadOnly calls do not end that.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+import .licm;
+
+let BUCKETS: i64 = 1024;
+
+// A table entry: an instruction, the bucket's previous head.
+struct Ent { inst: i64, prev: i64 }
+
+fn key_hash(i: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    var h: u64 = hash_mix(ir::op_name(x.op).len as! u64 + 31 * (x.size as! u64));
+    h = hash_combine(h, hash_mix(x.imm as! u64));
+    h = hash_combine(h, hash_mix(x.ref as! u64));
+    for j in 0..x.args.n {
+        h = hash_combine(h, hash_mix(ir::at(x.args, j) as! u64));
+    }
+    return (h % (BUCKETS as! u64)) as! i64;
+}
+
+// Whether instructions i and j compute the same thing from the same operands.
+fn same(i: i64, j: i64) -> bool / { ir::Ir } {
+    let a = ir::Ir::insts()[i];
+    let b = ir::Ir::insts()[j];
+    if a.op != b.op || a.ty != b.ty || a.cc != b.cc || a.size != b.size || a.signed != b.signed
+        || a.imm != b.imm || a.ref != b.ref || a.args.n != b.args.n || a.results.n != b.results.n {
+        return false;
+    }
+    for k in 0..a.args.n {
+        if ir::at(a.args, k) != ir::at(b.args, k) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether a call instruction may write memory (not a ReadOnly or
+// ReadNone callee that cfg trusts).
+fn call_writes(cfg: Config, i: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op != ir::Op.Call {
+        return true;
+    }
+    return !(cfg.facts && (ir::has_func_fact(x.ref, ir::FactKind.ReadOnly, -1, cfg.min)
+        || ir::has_func_fact(x.ref, ir::FactKind.ReadNone, -1, cfg.min)));
+}
+
+// Results of instruction j now stand for those of i (sub), i removed.
+fn take_results(f: i64, sub: i64[>..<]&, i: i64, prev: i64, j: i64) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let a = ir::Ir::insts()[i].results;
+    let b = ir::Ir::insts()[j].results;
+    for k in 0..a.n {
+        sub[ir::at(a, k) - vb] = ir::at(b, k);
+    }
+    unlink(i, prev);
+}
+
+fn cse_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var sub: i64[>..<] = [];
+    sub.resize(fr.nvals, -1);
+    // Children lists of the dominator tree, as runs.
+    var nkid: i64[>..<] = [];
+    nkid.resize(fr.nblocks + 1, 0);
+    for b in order {
+        let l = b - fr.bbase;
+        if idom[l] != l {
+            nkid[idom[l] + 1] += 1;
+        }
+    }
+    for k in 0..fr.nblocks {
+        nkid[k + 1] += nkid[k];
+    }
+    var fill: i64[>..<] = [];
+    fill.append(nkid[..fr.nblocks]);
+    var kids: i64[>..<] = [];
+    kids.resize(nkid[fr.nblocks], 0);
+    for b in order {
+        let l = b - fr.bbase;
+        if idom[l] != l {
+            kids[fill[idom[l]]] = l;
+            fill[idom[l]] += 1;
+        }
+    }
+    var heads: i64[>..<] = [];
+    heads.resize(BUCKETS, -1);
+    var ents: Ent[>..<] = [];
+    // The walk: pairs of (block, entries' length at entry); -1 marks a pop.
+    var stack: i64[>..<] = [];
+    stack.push(order[0] - fr.bbase);
+    var marks: i64[>..<] = [];
+    var avail: i64[>..<] = [];   // loads and ReadOnly calls usable in the current block
+    while stack.len > 0 {
+        let l = stack.pop();
+        if l < 0 {
+            let m = marks.pop();
+            while ents.len > m {
+                let e = ents.pop();
+                heads[key_hash(e.inst)] = e.prev;
+            }
+            continue;
+        }
+        marks.push(ents.len);
+        stack.push(-1);
+        for k in nkid[l]..nkid[l + 1] {
+            stack.push(kids[k]);
+        }
+        avail.clear();
+        let b = l + fr.bbase;
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            for j in 0..x.args.n {
+                let p = x.args.first + j;
+                ir::Ir::lists()[p] = resolve(f, sub, ir::Ir::lists()[p]);
+            }
+            var gone = false;
+            if x.results.n > 0 && pure_inst(cfg, i) && !rematerial(x.op) {
+                let h = key_hash(i);
+                var e = heads[h];
+                while e >= 0 {
+                    if same(ents[e].inst, i) {
+                        take_results(f, sub, i, prev, ents[e].inst);
+                        gone = true;
+                        st.cse += 1;
+                        break;
+                    }
+                    e = ents[e].prev;
+                }
+                if !gone {
+                    ents.push(Ent { inst: i, prev: heads[h] });
+                    heads[h] = ents.len - 1;
+                }
+            } else if x.op == ir::Op.Load || (x.op == ir::Op.Call && x.results.n > 0 && !call_writes(cfg, i)) {
+                for a in avail {
+                    if same(a, i) {
+                        take_results(f, sub, i, prev, a);
+                        gone = true;
+                        st.cse += 1;
+                        break;
+                    }
+                }
+                if !gone {
+                    if avail.len >= 64 {
+                        avail.clear();
+                    }
+                    avail.push(i);
+                }
+            } else if x.op == ir::Op.Store || ((x.op == ir::Op.Call || x.op == ir::Op.CallIndirect) && call_writes(cfg, i)) {
+                avail.clear();
+            }
+            if !gone {
+                prev = i;
+            }
+            i = next;
+        }
+    }
+    apply_subst(f, sub);
+}
