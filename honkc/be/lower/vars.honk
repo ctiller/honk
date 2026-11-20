@@ -24,6 +24,8 @@ import .bi;
 import .rz;
 import .stmt;
 import .adt;
+import .img;
+import .rel;
 
 // --- variables -------------------------------------------------------------------
 
@@ -134,6 +136,27 @@ fn bind_root(vd: i64, init: i64) {
     }
 }
 
+// An image variable vd: where its image starts on a fresh stack of the
+// scope (nothing built there yet).
+fn bind_image(vd: i64) -> Dst {
+    let t = core::Core::vardefs()[vd].ty;
+    let stk = take_stack();
+    save_top(stk);
+    let img = img_begin(stk, t);
+    lower::Lw::vslot()[vd] = -1;
+    lower::Lw::vaddr()[vd] = img;
+    lower::Lw::vstk()[vd] = stk;
+    return Dst { kind: D_STACK, slot: img, ty: t, stk: stk };
+}
+
+// A destination for grown variable vd (bound by it).
+fn bind_grown(vd: i64) -> Dst {
+    if is_image(core::Core::vardefs()[vd].ty) {
+        return bind_image(vd);
+    }
+    return bind_rz(vd);
+}
+
 // Binds variable vd to node init's value (-1: the type's zero).
 fn bind_local(vd: i64, init: i64) {
     let t = core::Core::vardefs()[vd].ty;
@@ -141,16 +164,13 @@ fn bind_local(vd: i64, init: i64) {
         bind_root(vd, init);
         return;
     }
-    if is_var_array(t) {
+    if is_image(t) {
         // Its image on a fresh stack of the scope; the slot holds its address.
-        let stk = take_stack();
-        save_top(stk);
-        let img = image_new(stk, t);
-        lower::Lw::vslot()[vd] = -1;
-        lower::Lw::vaddr()[vd] = img;
-        lower::Lw::vstk()[vd] = stk;
+        let d = bind_image(vd);
         if init >= 0 {
-            construct(init, Dst { kind: D_STACK, slot: img, ty: t, stk: stk });
+            construct(init, d);
+        } else {
+            img_zero(t, d.stk);
         }
         return;
     }
@@ -187,8 +207,7 @@ fn var_decl(n: i64, inits: core::List) {
         for i in 0..core::len(defs) {
             let vd = core::at(defs, i);
             if is_grown(core::Core::vardefs()[vd].ty) {
-                unsupported("a resizable result of several");
-                return;
+                continue;
             }
             bind_slot(vd);
         }
@@ -210,14 +229,52 @@ fn assign(n: i64, op: core::TType, lhs: i64, rhs: i64) {
     if op == core::TType.DotAssign {
         // Rebinding a reference: its address slot gets rhs's address.
         let a, t = place_of(lhs);
+        if is_rel_ref(t) {
+            let as_ = slot(8);
+            store_slot(as_, a);
+            rel_store_node(rhs, t, load_slot(as_, be::Ty.I64));
+            return;
+        }
+        if is_fat_ref(t) {
+            let as_ = slot(8);
+            store_slot(as_, a);
+            let h, st = rz_ref_arg(rhs);
+            let hs = slot(8);
+            store_slot(hs, h);
+            store_v(st, load_slot(as_, be::Ty.I64), 8);
+            store_v(load_slot(hs, be::Ty.I64), load_slot(as_, be::Ty.I64), 0);
+            return;
+        }
+        if slice_sub(t) >= 0 {
+            let as_ = slot(8);
+            store_slot(as_, a);
+            let tmp = slot(16);
+            store_typed(rhs, t, slot_addr(tmp));
+            copy_bytes(load_slot(as_, be::Ty.I64), slot_addr(tmp), 16);
+            return;
+        }
         if !is_plain_ref(t) {
             unsupported(f"a rebinding of a {type_desc(t)}");
             return;
         }
-        store_v(ref_arg(rhs), a, 0);
+        let as_ = slot(8);
+        store_slot(as_, a);
+        store_v(ref_arg(rhs), load_slot(as_, be::Ty.I64), 0);
         return;
     }
-    let a0, t = place_deref(lhs);
+    let pa, pt = place_of(lhs);
+    if op == core::TType.Assign && is_rel_ref(pt) {
+        // `=` on a relative reference re-points it (§3.9), as `.=` does.
+        let as_ = slot(8);
+        store_slot(as_, pa);
+        rel_store_node(rhs, pt, load_slot(as_, be::Ty.I64));
+        return;
+    }
+    let a0, t = deref_all(pa, pt);
+    if is_dyn_limited(t) && op == core::TType.Assign {
+        dyn_limited_assign(a0, t, rhs);
+        return;
+    }
     if is_grown(t) {
         if op != core::TType.Assign {
             unsupported("a compound assignment to a resizable value");
@@ -229,6 +286,18 @@ fn assign(n: i64, op: core::TType, lhs: i64, rhs: i64) {
         let ss = slot(8);
         store_slot(ss, stk);
         // The old elements go; the new ones are built at the base.
+        if is_image(t) && !is_var_array(t) {
+            // Built above the old value, then moved down over it.
+            let ns = img_begin(ss, t);
+            construct(rhs, Dst { kind: D_STACK, slot: ns, ty: t, stk: ss });
+            let st2 = load_slot(ss, be::Ty.I64);
+            let size = bin(ir::Op.Isub, top_of(st2), load_slot(ns, be::Ty.I64));
+            let zs = slot(8);
+            store_slot(zs, size);
+            copy_bytes_dyn(load_slot(hs, be::Ty.I64), load_slot(ns, be::Ty.I64), load_slot(zs, be::Ty.I64));
+            store_v(bin(ir::Op.Iadd, load_slot(hs, be::Ty.I64), load_slot(zs, be::Ty.I64)), load_slot(ss, be::Ty.I64), 0);
+            return;
+        }
         let hv = load_slot(hs, be::Ty.I64);
         if is_var_array(t) {
             // Built anew where the old image starts.
