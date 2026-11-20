@@ -10,6 +10,10 @@ itself stored, `honki/check/ownstore.honk` `own_mask`), but accepts:
 
 * `fn inner() { rest(c, mine); } inner();` (a nested function's call);
 * `twice() { i => rest(c, mine); };` with `fn twice<{F}>() { F(0); F(1); }`;
+* `hop(c, mine);` with `fn hop(c: K[>..]&, l: Node&) { rest(c, l); }`,
+  top-level or nested in `expr` as `fn hop(l: Node&) { rest(c, l); }`
+  (the summary's own-store bits are not carried through a callee's
+  call); `honki run` of either gets stuck reading it back;
 * `rest` written `var w = K { r: l }; c.push(w);` (a local made from `l`);
 * `c.push(K { r: mine });` written in `expr` itself: `root()` in
   `honki/check/roots.honk` roots a literal's reference field given a
@@ -21,5 +25,5 @@ Each keeps a reference to `mine` in the caller's array past `expr`, and
 each needs a reject case under `tests/errors_tc/`.
 
 Fix: record a reference parameter stored whole through a local of the
-callee and through nested and block calls, and root such a literal
-field at the place.
+callee, through its calls, and through nested and block calls, and root
+such a literal field at the place.
