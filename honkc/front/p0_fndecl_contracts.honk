@@ -1,0 +1,183 @@
+// Function declarations, effect rows, lifetimes and contracts (honk0
+// parser/fndecl.rs). Split from p0_fndecl.honk.
+namespace p0;
+import core.core;
+import core.core_function_surface;
+import core.core_location_origins;
+import demand.core;
+import core.core_ast;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import core.core_ast_decls;
+import core.core_ast_vec;
+import core.sym;
+import core.list;
+import .token;
+import .p0_state;
+import .p0_lex;
+import .p0_recover;
+import .p0_util;
+import .p0_mod;
+import .p0_types;
+import .p0_expr;
+import .p0_primary;
+import .p0_stmt;
+import .p0_capability;
+import .p0_fstr;
+
+fn parse_effect_row() -> core::List {
+    if !at(tok::Kind.Div) {
+        return core::empty();
+    }
+    advance();
+    if at(tok::Kind.LCurly) {
+        return parse_row_braces();
+    }
+    let eline = loc();
+    let ns0, name0 = parse_qualified_name();
+    let ns, name = strip_global(ns0, name0);
+    var args = core::empty();
+    if at(tok::Kind.Lt) {
+        args = parse_tyargs();
+    }
+    core::Core::effectrefs().push(core::EffectRef { name: name, ns: ns, args: args, line: eline });
+    return core::one(core::Core::effectrefs().len - 1);
+}
+
+// What a function's lifetime labels state (§9.7): each parameter label
+// outlives itself, and a `requires` clause states the relations it is a
+// conjunction of (`'a >= 'b || 'b >= 'a` states neither), closed under
+// transitivity.
+fn record_fn_lifetimes(fn_id: i64, params: core::List, contracts: core::List) {
+    var edges: i64[>..] = [];
+    for i in 0..core::len(params) {
+        let ty = core::Core::params()[core::at(params, i)].ty;
+        let l = if ty >= 0 {
+            core::surface_type_lifetime(ty)
+        } else {
+            -1
+        };
+        if l >= 0 {
+            edges.push(l);
+            edges.push(l);
+        }
+    }
+    for ci in 0..core::len(contracts) {
+        let c = core::Core::contracts()[core::at(contracts, ci)];
+        if c.kind == core::ContractKind.Requires {
+            conjunct_lifetime_edges(c.expr, edges);
+        }
+    }
+    var grew = true;
+    while grew {
+        grew = false;
+        let n = edges.len;
+        var i = 0;
+        while i < n {
+            var j = 0;
+            while j < n {
+                if edges[i + 1] == edges[j] && !has_edge(edges, edges[i], edges[j + 1]) {
+                    let a = edges[i];
+                    let b = edges[j + 1];
+                    edges.push(a);
+                    edges.push(b);
+                    grew = true;
+                }
+                j += 2;
+            }
+            i += 2;
+        }
+    }
+    let o = core::Core::surface_fn_outlives();
+    var k = 0;
+    while k < edges.len {
+        o.push(fn_id);
+        o.push(edges[k]);
+        o.push(edges[k + 1]);
+        k += 2;
+    }
+}
+
+fn has_edge(edges: const i64[:], a: i64, b: i64) -> bool {
+    var i = 0;
+    while i < edges.len {
+        if edges[i] == a && edges[i + 1] == b {
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+
+fn conjunct_lifetime_edges(e: i64, edges: append i64[>..]&) {
+    match core::Core::nodes()[e].kind {
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                conjunct_lifetime_edges(b.lhs, edges);
+                conjunct_lifetime_edges(b.rhs, edges);
+            }
+            return;
+        },
+        BoolLit _ => {},
+        _ => {
+            return;
+        },
+    }
+    let rels = core::Core::surface_lifetime_rels();
+    var i = 0;
+    while i + 2 < rels.len {
+        if rels[i] == e && !has_edge(edges, rels[i + 1], rels[i + 2]) {
+            edges.push(rels[i + 1]);
+            edges.push(rels[i + 2]);
+        }
+        i += 3;
+    }
+}
+
+// A function's contracts; `member` for a capability or handler member's.
+// No `requires` or `ensures` takes a `by` (proofs §4.1).
+fn parse_contracts(member: bool) -> core::List {
+    let mark = core::Core::scratch().len;
+    while is_contextual("requires") || is_contextual("ensures") || is_contextual("decreases") {
+        let line = loc();
+        var kind = core::ContractKind.Decreases;
+        if is_contextual("requires") {
+            advance();
+            kind = core::ContractKind.Requires;
+        } else if is_contextual("ensures") {
+            advance();
+            kind = core::ContractKind.Ensures;
+        } else {
+            advance();
+        }
+        if kind == core::ContractKind.Ensures && at(tok::Kind.BitOr) {
+            advance();
+            expect_ident();
+            if at(tok::Kind.Colon) {
+                advance();
+                parse_type(false);
+            }
+            expect(tok::Kind.BitOr);
+        }
+        let expr = parse_expr_no_struct_lit();
+        match core::Core::nodes()[expr].kind {
+            ProofBy _ => {
+                let by_at = core::Core::nodes()[expr].line;
+                if kind == core::ContractKind.Requires {
+                    fail_at(by_at, "a requires takes no by: its evidence is written at each call");
+                } else if kind == core::ContractKind.Ensures && member {
+                    fail_at(by_at, "a member's ensures takes no by: each resume discharges it");
+                } else if kind == core::ContractKind.Ensures {
+                    fail_at(by_at, "an ensures takes no by: the function's trailing by block is its evidence");
+                }
+            },
+            _ => {},
+        }
+        if at(tok::Kind.Semi) {
+            advance();
+        }
+        core::Core::contracts().push(core::Contract { kind: kind, expr: expr, line: line });
+        core::Core::scratch().push(core::Core::contracts().len - 1);
+    }
+    return core::close(mark);
+}

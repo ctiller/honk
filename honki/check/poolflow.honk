@@ -1,0 +1,663 @@
+// Links into a pool through a `var` reference (language §3.9): where the
+// link is checked, honki does not know what such a variable points into
+// (inpool.honk pool_of), so the link is noted there (flow_link) and
+// judged once every body is checked, by the walk of definite assignment
+// (dflow.honk, dwalk.honk) in its pool mode. A variable's state is, per
+// pool, whether it may point into it: its declaration and each `.=` set
+// it, branches and loops join it, a loop to a fixed point, and a call of
+// a nested function or block walks the callee with it, a recursive one
+// until its entry and exits hold (§9.2 Rebinding and loops, §7.5, §7.6,
+// §7.8). A value gives the pool it is a place in (an element of a pool
+// member's result), or, a call's, those its callee's returns give, an
+// argument's where it returns its parameter. A link is rejected where
+// the variable may point into another pool; null, or a value whose pool
+// honki does not know, gives none. Where the walk cannot follow a
+// variable (lost), nothing is judged.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .effects;
+import .instances;
+import .inpool;
+import .generic;
+import .dflow;
+import .dwalk;
+import .dreach;
+
+// The classes: each pool's code (pool_at).
+fn pool_universe(w: Dw&, g: Prog&) {
+    for c in 0..g.caps.len {
+        let o = own_inst(g, c);
+        if o < 0 {
+            continue;
+        }
+        for m in 0..g.caps[c].n {
+            w.pu.push(1 + o * 65536 + m);
+        }
+    }
+}
+
+// The variables the noted links read, by declaration token (trk 1): each
+// a `var` of one name, and bound only by its declaration and by `.=` of
+// it alone; one also taken a reference to, lent exclusively, or assigned
+// with `=` is not followed.
+fn pool_tracked(w: Dw&, g: Prog&, a: hast::Ast&) -> bool {
+    for i in 0..a.toks.len {
+        w.trk.push(0);
+        w.seen.push(false);
+    }
+    var q = 0;
+    while q + 4 < g.pfj.len {
+        w.trk[g.ndecl[g.pfj[q]]] = 3;
+        q += 5;
+    }
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            VarDecl d => {
+                if d.names.n != 1 || g.nres[e] != R_LOCAL {
+                    continue;
+                }
+                let t = hast::at(a, d.names, 0);
+                if t < w.trk.len && w.trk[t] == 3 && d.kind == hast::DeclKind.Var {
+                    w.trk[t] = 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    for t in 0..w.trk.len {
+        if w.trk[t] == 3 {
+            w.trk[t] = 0;
+        }
+    }
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Unary u => {
+                if u.op == htok::Kind.BitAnd {
+                    untrack(w, g, a, u.expr);
+                }
+            },
+            Excl x => {
+                untrack(w, g, a, x.expr);
+            },
+            Assign x => {
+                if x.op != htok::Kind.DotAssign || x.lhs.n != 1 {
+                    for i in 0..x.lhs.n {
+                        untrack(w, g, a, hast::at(a, x.lhs, i));
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for t in 0..w.trk.len {
+        if w.trk[t] != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn untrack(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) {
+    if p_tracked(w, g, a, e) {
+        w.trk[g.ndecl[e]] = 0;
+    }
+}
+
+// Whether node e names a tracked variable.
+fn p_tracked(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => {},
+        _ => {
+            return false;
+        }
+    }
+    if e >= g.ndecl.len || (g.nres[e] != R_LOCAL && g.nres[e] != R_UPVAL) {
+        return false;
+    }
+    let t = g.ndecl[e];
+    return t >= 0 && t < w.trk.len && w.trk[t] == 1;
+}
+
+// The frame of the variable e names (negative: none walked).
+fn p_frame(w: Dw&, g: Prog&, e: i64) -> i64 {
+    return if g.nres[e] == R_LOCAL {
+        w.cf
+    } else {
+        up(w, w.cf, g.nx[e])
+    };
+}
+
+// The slot of class c of variable t in frame f, or -1.
+fn p_slot(w: Dw&, f: i64, t: i64, c: i64) -> i64 {
+    for i in 0..w.sd.len {
+        if w.sd[i] == f && w.stok[i] == t && w.scls[i] == c {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Whether frame f's variable declared at token t has its slots.
+fn p_declared(w: Dw&, f: i64, t: i64) -> bool {
+    for i in 0..w.sd.len {
+        if w.sd[i] == f && w.stok[i] == t {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The classes the variable e names may point into here, onto w.co;
+// false where its frame or declaration was not walked.
+fn p_classes(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let f = p_frame(w, g, e);
+    if f < 0 {
+        return false;
+    }
+    var any = false;
+    for i in 0..w.sd.len {
+        if w.sd[i] != f || w.stok[i] != g.ndecl[e] {
+            continue;
+        }
+        any = true;
+        if has_slot(w, w.cur, i, true) {
+            w.co.push(w.scls[i]);
+        }
+    }
+    return any;
+}
+
+// The variable of frame f declared at token t now points into the
+// classes w.co holds past m alone.
+fn p_set(w: Dw&, f: i64, t: i64, m: i64) {
+    let h = w.cur;
+    let n = wider(ds_n(w, h), (w.sd.len + 63) / 64);
+    let r = ds_new(w, n, isdead(w, h));
+    for i in 0..n {
+        ds_put(w, r, i, false, ds_w(w, h, i, false));
+        ds_put(w, r, i, true, ds_w(w, h, i, true));
+    }
+    for i in 0..w.sd.len {
+        if w.sd[i] != f || w.stok[i] != t {
+            continue;
+        }
+        var on = false;
+        for j in m..w.co.len {
+            if w.co[j] == w.scls[i] {
+                on = true;
+            }
+        }
+        let v = ds_w(w, r, i / 64, true);
+        ds_put(w, r, i / 64, true, if on {
+            v | bit_of(i)
+        } else {
+            v & ~bit_of(i)
+        });
+    }
+    for j in m..w.co.len {
+        if p_slot(w, f, t, w.co[j]) < 0 {
+            w.lost = true;
+        }
+    }
+    w.cur = r;
+}
+
+// Declaration e, its initializer walked: a tracked variable's slots, one
+// per class, set to what the initializer points into.
+fn p_decl(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) {
+    if isdead(w, w.cur) {
+        return;
+    }
+    match a.nodes[e].e {
+        VarDecl d => {
+            if d.names.n != 1 || g.nres[e] != R_LOCAL {
+                return;
+            }
+            let t = hast::at(a, d.names, 0);
+            if t >= w.trk.len || w.trk[t] != 1 {
+                return;
+            }
+            for c in w.pu {
+                if p_slot(w, w.cf, t, c) >= 0 {
+                    continue;
+                }
+                var s = slot_of(w, -1, -1);
+                if s < 0 {
+                    w.sd.push(-1);
+                    w.stok.push(-1);
+                    w.scls.push(-1);
+                    s = w.sd.len - 1;
+                }
+                w.sd[s] = w.cf;
+                w.stok[s] = t;
+                w.scls[s] = c;
+            }
+            w.seen[t] = true;
+            let m = w.co.len;
+            if d.inits.n == 1 {
+                p_cls(w, g, a, hast::at(a, d.inits, 0), -1);
+            }
+            let cf = w.cf;
+            p_set(w, cf, t, m);
+            w.co.resize(m);
+        },
+        _ => {},
+    }
+}
+
+// `l .= v` of tracked variable l, v walked.
+fn p_bind(w: Dw&, g: Prog&, a: hast::Ast&, l: i64, v: i64) {
+    if isdead(w, w.cur) {
+        return;
+    }
+    let f = p_frame(w, g, l);
+    if f < 0 || !p_declared(w, f, g.ndecl[l]) {
+        w.lost = true;
+        return;
+    }
+    let m = w.co.len;
+    p_cls(w, g, a, v, -1);
+    p_set(w, f, g.ndecl[l], m);
+    w.co.resize(m);
+}
+
+// A use e of a variable: the first link noted at e (in the function
+// checked there) into a pool other than a class the variable may point
+// into here is the walk's candidate (judge_pool_links reports it).
+fn p_use(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) {
+    if !p_tracked(w, g, a, e) || w.cand >= 0 {
+        return;
+    }
+    var q = 0;
+    while q + 4 < g.pfj.len && w.cand < 0 {
+        if g.pfj[q] == e && g.pfj[q + 2] == w.fs[w.cf].f {
+            let m = w.co.len;
+            if !p_classes(w, g, a, e) {
+                w.lost = true;
+                return;
+            }
+            for j in m..w.co.len {
+                if w.co[j] != g.pfj[q + 1] {
+                    w.cand = q;
+                }
+            }
+            w.co.resize(m);
+        }
+        q += 5;
+    }
+}
+
+// What value e points into, onto w.co (its classes) and, finding the
+// summary of function sf, w.cp (the parameters whose argument it is);
+// null, and what honki does not know, add none.
+fn p_cls(w: Dw&, g: Prog&, a: hast::Ast&, e: i64, sf: i64) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                p_cls(w, g, a, u.expr, sf);
+            }
+            return;
+        },
+        Excl x => {
+            p_cls(w, g, a, x.expr, sf);
+            return;
+        },
+        Ident _ => {
+            if sf < 0 && p_tracked(w, g, a, e) {
+                if !p_classes(w, g, a, e) {
+                    w.lost = true;
+                }
+                return;
+            }
+            // (a reference parameter of sf no assignment rebinds: what its
+            // argument points into)
+            if sf >= 0 && g.nres[e] == R_LOCAL && e < g.ndecl.len && g.ndecl[e] >= 0 && !p_assigned(g, a, g.ndecl[e]) {
+                let fi = g.fns[sf];
+                for k in 0..fi.n {
+                    let pt = g.pinfo[fi.first + k].ty;
+                    if g.pinfo[fi.first + k].name == g.ndecl[e] && pt >= 0 && g.types[settle(g, pt)].k == TK.Ref {
+                        w.cp.push(k);
+                        return;
+                    }
+                }
+            }
+        },
+        Call c => {
+            if g.nres[e] == R_FN {
+                p_call(w, g, a, e, c.callee, c.args, sf);
+                return;
+            }
+        },
+        _ => {},
+    }
+    let p = p_place(w, g, a, e);
+    if p != -1 {
+        w.co.push(p);
+    }
+}
+
+// Whether an assignment's left side names the local declared at token t.
+fn p_assigned(g: Prog&, a: hast::Ast&, t: i64) -> bool {
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Assign x => {
+                for i in 0..x.lhs.n {
+                    let l = hast::at(a, x.lhs, i);
+                    if l < g.ndecl.len && g.ndecl[l] == t && is_ident(a, l) {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The pool place e is in: a part of a pool member's result (pool_at), as
+// pool_of finds it; -1 where not known.
+fn p_place(w: Dw&, g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    // (each step is to a part of the node: the walk ends)
+    var base = e;
+    while true {
+        match a.nodes[base].e {
+            Index i => {
+                if stored_ref(g, base) {
+                    return -1;
+                }
+                base = i.obj;
+            },
+            Dot d => {
+                if stored_ref(g, base) {
+                    return -1;
+                }
+                base = d.obj;
+            },
+            Slice q => {
+                base = q.obj;
+            },
+            Excl x => {
+                base = x.expr;
+            },
+            Call _ => {
+                return pool_at(g, base);
+            },
+            _ => {
+                return -1;
+            },
+        }
+    }
+    return -1;
+}
+
+// Call e of function f (named, not a method): what f's returns point into
+// (p_summary), an argument's where one returns its parameter.
+fn p_call(w: Dw&, g: Prog&, a: hast::Ast&, e: i64, callee: i64, args: hast::List, sf: i64) {
+    if !is_ident(a, callee) {
+        return;
+    }
+    let f = g.naux[e];
+    if f < 0 || f >= g.fns.len {
+        return;
+    }
+    if sf < 0 {
+        p_summary(w, g, a, f);
+    } else {
+        p_need(w, f);
+    }
+    for i in 0..w.sf.len {
+        if w.sf[i] != f {
+            continue;
+        }
+        if w.sk[i] == 0 {
+            w.co.push(w.sv[i]);
+        } else if w.sv[i] < args.n {
+            p_cls(w, g, a, hast::at(a, args, w.sv[i]), sf);
+        }
+    }
+}
+
+// Function f's summary: facts (sf, sk, sv: its function, then 0 and a
+// class, or 1 and a parameter whose argument it returns), found with
+// those of the functions its returns call, round after round until one
+// adds none: facts only grow, and there are finitely many.
+fn p_summary(w: Dw&, g: Prog&, a: hast::Ast&, f: i64) {
+    for x in w.sdone {
+        if x == f {
+            return;
+        }
+    }
+    let m = w.sq.len;
+    w.sq.push(f);
+    var changed = true;
+    while changed {
+        changed = false;
+        var i = m;
+        while i < w.sq.len {
+            if p_sum_fn(w, g, a, w.sq[i]) {
+                changed = true;
+            }
+            i++;
+        }
+    }
+    for i in m..w.sq.len {
+        w.sdone.push(w.sq[i]);
+    }
+    w.sq.resize(m);
+}
+
+fn p_need(w: Dw&, f: i64) {
+    for x in w.sdone {
+        if x == f {
+            return;
+        }
+    }
+    for x in w.sq {
+        if x == f {
+            return;
+        }
+    }
+    w.sq.push(f);
+}
+
+// One round of f's summary: whether it added a fact.
+fn p_sum_fn(w: Dw&, g: Prog&, a: hast::Ast&, f: i64) -> bool {
+    let fi = g.fns[f];
+    if fi.generic || fi.ext >= 0 || fi.decl < 0 {
+        return false;
+    }
+    let body = fn_decl_of(a, fi.decl).body;
+    if body < 0 {
+        return false;
+    }
+    let rb = w.rs.len;
+    let ob = w.co.len;
+    let pb = w.cp.len;
+    p_returns(g, a, f, body, w.rs);
+    var i = rb;
+    while i < w.rs.len {
+        p_cls(w, g, a, w.rs[i], f);
+        i++;
+    }
+    var changed = false;
+    for j in ob..w.co.len {
+        if p_fact(w, f, 0, w.co[j]) {
+            changed = true;
+        }
+    }
+    for j in pb..w.cp.len {
+        if p_fact(w, f, 1, w.cp[j]) {
+            changed = true;
+        }
+    }
+    w.rs.resize(rb);
+    w.co.resize(ob);
+    w.cp.resize(pb);
+    return changed;
+}
+
+fn p_fact(w: Dw&, f: i64, k: i64, v: i64) -> bool {
+    for i in 0..w.sf.len {
+        if w.sf[i] == f && w.sk[i] == k && w.sv[i] == v {
+            return false;
+        }
+    }
+    w.sf.push(f);
+    w.sk.push(k);
+    w.sv.push(v);
+    return true;
+}
+
+// The values function f's body returns: its value and each `return v` of
+// its own (not one of a function or block literal it holds, nor one
+// leaving through a block literal; those give no class).
+fn p_returns(g: Prog&, a: hast::Ast&, f: i64, body: i64, rs: i64[>..<]&) {
+    rs.push(tail_of(a, body));
+    var stack: i64[>..<] = [];
+    var inner: bool[>..<] = [];
+    stack.push(body);
+    inner.push(false);
+    while stack.len > 0 {
+        let e = stack[stack.len - 1];
+        let fv = inner[inner.len - 1];
+        stack.resize(stack.len - 1);
+        inner.resize(inner.len - 1);
+        if e < 0 {
+            continue;
+        }
+        var kid_fv = fv;
+        match a.nodes[e].e {
+            DeclStmt _ => {
+                continue;
+            },
+            FunVal _ => {
+                kid_fv = true;
+            },
+            Return r => {
+                if !fv && g.nx[e] < 0 && r.vals.n == 1 {
+                    rs.push(hast::at(a, r.vals, 0));
+                }
+            },
+            _ => {},
+        }
+        node_kids(g, a, e, stack);
+        while inner.len < stack.len {
+            inner.push(kid_fv);
+        }
+    }
+}
+
+// Whether body declares a tracked variable of its own.
+fn p_declares(w: Dw&, g: Prog&, a: hast::Ast&, body: i64) -> bool {
+    var stack: i64[>..<] = [];
+    stack.push(body);
+    while stack.len > 0 {
+        let e = stack[stack.len - 1];
+        stack.resize(stack.len - 1);
+        if e < 0 {
+            continue;
+        }
+        match a.nodes[e].e {
+            VarDecl v => {
+                if v.names.n == 1 && hast::at(a, v.names, 0) < w.trk.len && w.trk[hast::at(a, v.names, 0)] == 1 {
+                    return true;
+                }
+            },
+            FunVal _ => {
+                continue;
+            },
+            DeclStmt _ => {
+                continue;
+            },
+            _ => {},
+        }
+        node_kids(g, a, e, stack);
+    }
+    return false;
+}
+
+// The links noted (Prog.pfj), judged by the walk in its pool mode from
+// each function declaring a variable they read, and each global's
+// initializer that does. The first candidate of a walk that followed
+// its variables throughout is reported; none where a variable is read
+// where no walk declared it.
+fn judge_pool_links(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    if g.pfj.len == 0 {
+        return;
+    }
+    var w = Dw { pm: true };
+    if !pool_tracked(w, g, a) {
+        return;
+    }
+    pool_universe(w, g);
+    member_captures(w, g, a);
+    if w.lost || failed(g) {
+        return;
+    }
+    reaches(w, g, a);
+    var found = -1;
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.generic || fi.ext >= 0 || fi.demand || fi.decl < 0 || failed(g) {
+            continue;
+        }
+        let body = fn_decl_of(a, fi.decl).body;
+        if body < 0 || !p_declares(w, g, a, body) {
+            continue;
+        }
+        let hstart = w.hs.len;
+        if fi.tmpl >= 0 {
+            let gens = fn_generics(a, g.fns[fi.tmpl].decl);
+            for j in 0..gens.n {
+                if g.targs[fi.targs + j].ty <= -2 {
+                    w.hs.push(fslot(g, f, j));
+                    w.hs.push(-2);
+                }
+            }
+        }
+        w.cur = ds_new(w, 0, false);
+        w.lost = false;
+        w.cand = -1;
+        walk_frame(w, g, a, src, f, if fi.outer >= 0 {
+            -2
+        } else {
+            -1
+        }, hstart, body, false, false);
+        w.hs.resize(hstart);
+        if !w.lost && w.cand >= 0 && found < 0 {
+            found = w.cand;
+        }
+        end_root(excl w);
+    }
+    for i in 0..g.globals.len {
+        let x = g.globals[i].init;
+        if x < 0 || failed(g) || !p_declares(w, g, a, x) {
+            continue;
+        }
+        w.cur = ds_new(w, 0, false);
+        w.lost = false;
+        w.cand = -1;
+        walk_frame(w, g, a, src, g.globals[i].owner, -1, w.hs.len, x, false, false);
+        if !w.lost && w.cand >= 0 && found < 0 {
+            found = w.cand;
+        }
+        end_root(excl w);
+    }
+    for e in 0..a.nodes.len {
+        if p_tracked(w, g, a, e) && g.nres[e] == R_UPVAL && !w.seen[g.ndecl[e]] {
+            return;
+        }
+    }
+    if found < 0 || failed(g) {
+        return;
+    }
+    var m: u8[>..] = [];
+    m.append(g.pfm[g.pfj[found + 3]..g.pfj[found + 4]]);
+    error(g, a.nodes[g.pfj[found]].pos, m);
+}

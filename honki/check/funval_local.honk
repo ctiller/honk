@@ -1,0 +1,340 @@
+// Static function values, local views and the check state (language §7.6):
+// what a call's argument is a view of, and saving and restoring the
+// checker's state around a block. Split from funval.honk.
+namespace hchk;
+import .statestore;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .blockstore;
+import .lend;
+import .defaults;
+import .shrinks;
+import .instances;
+import .decls;
+import .expr;
+import .call;
+import .pdefaults;
+import .roots;
+import .clone;
+import .generic;
+import .nested;
+import .infer;
+import .relref;
+import .relresult;
+import .constness;
+import .refresult;
+import .places;
+
+// Whether an argument is a view rooted in the calling function's storage,
+// or an array of it given for a view.
+fn local_views(g: Prog&, a: hast::Ast&, args: hast::List) -> bool {
+    for i in 0..args.n {
+        let x = hast::at(a, args, i);
+        let xt = g.nty[x];
+        if xt < 0 {
+            continue;
+        }
+        let k = g.types[xt].k;
+        if !holds_view(g, xt) && k != TK.Array && k != TK.Arr && k != TK.Ref {
+            continue;
+        }
+        let r = if holds_view(g, xt) {
+            root(g, a, x)
+        } else if is_place(g, a, x) {
+            owner(g, a, x)
+        } else {
+            Root { depth: g.depth, name: -1 }
+        };
+        if r.depth >= 1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A block instance's parameters from first, given args by the function
+// being checked: it, and what each argument is rooted at there (PInfo by
+// and from).
+fn bound_from(g: Prog&, a: hast::Ast&, src: const u8[:], first: i64, args: hast::List, ptemp: bool) {
+    for i in 0..args.n {
+        let x = hast::at(a, args, i);
+        // (a typed parameter's argument is checked after: a place, or `&`
+        // of one, is checked now, as an untyped one's argument is)
+        var px = x;
+        match a.nodes[x].e {
+            Unary u => {
+                if u.op == htok::Kind.BitAnd {
+                    px = u.expr;
+                }
+            },
+            _ => {}
+        }
+        if g.nty[x] < 0 && is_place_form(a, px) {
+            settle(g, check(g, a, src, x, -1));
+        }
+        g.pinfo[first + i].by = g.cur;
+        g.pinfo[first + i].from = if ptemp {
+            arg_local(g, a, x)
+        } else {
+            arg_param(g, a, x)
+        };
+    }
+}
+
+// Whether e is written as a place: a name, or a field or element of one.
+fn is_place_form(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => {
+            return true;
+        },
+        Dot d => {
+            return is_place_form(a, d.obj);
+        },
+        Index i => {
+            return is_place_form(a, i.obj);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The local of the calling function argument x views, as local_views
+// finds it, or -1.
+fn arg_local(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    let xt = g.nty[x];
+    if xt < 0 {
+        return -1;
+    }
+    let r = if holds_view(g, xt) {
+        root(g, a, x)
+    } else if is_place(g, a, x) {
+        owner(g, a, x)
+    } else {
+        Root { depth: 0, name: -1 }
+    };
+    return if r.depth >= 1 {
+        r.name
+    } else {
+        -1
+    };
+}
+
+// The parameter of the calling function whose caller's storage argument
+// x is rooted at, as note_args reads it, or -1.
+fn arg_param(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    let xt = g.nty[x];
+    if xt < 0 {
+        return -1;
+    }
+    let via_root = g.types[xt].k == TK.Ref || g.types[xt].k == TK.Slice || !is_place(g, a, x);
+    return param_index(g, if via_root {
+        root(g, a, x)
+    } else {
+        owner(g, a, x)
+    });
+}
+
+// Call of instance k, whose generic parameters bound from hb (Prog.fha)
+// include a block written here: per parameter given an argument (the
+// receiver first when extra is 1), this caller, and the local of its own
+// storage the argument is rooted at, or -1 (PInfo by and from).
+fn note_block_call(g: Prog&, a: hast::Ast&, k: i64, hb: i64, ng: i64, recv: i64, args: hast::List, extra: i64, nv: i64) {
+    var blk = false;
+    for j in 0..ng {
+        if g.fha[hb + 1 + 2 * j] == H_FRAME {
+            blk = true;
+        }
+    }
+    if !blk || g.cur < 0 {
+        return;
+    }
+    for i in 0..nv + extra {
+        if i >= g.fns[k].n {
+            continue;
+        }
+        let x = if i < extra {
+            recv
+        } else {
+            hast::at(a, args, i - extra)
+        };
+        let xt = g.nty[x];
+        let pt = g.pinfo[g.fns[k].first + i].ty;
+        // (a reference parameter: the storage the argument names; one
+        // holding views by value: what they view, or the array given for
+        // a slice)
+        var r = Root { depth: 0, name: -1 };
+        if xt >= 0 && g.types[pt].k == TK.Ref {
+            r = if g.types[xt].k == TK.Ref || !is_place(g, a, x) {
+                root(g, a, x)
+            } else {
+                owner(g, a, x)
+            };
+        } else if xt >= 0 && holds_view(g, pt) {
+            r = if holds_view(g, xt) || !is_place(g, a, x) {
+                root(g, a, x)
+            } else {
+                owner(g, a, x)
+            };
+        }
+        g.pinfo[g.fns[k].first + i].by = g.cur;
+        g.pinfo[g.fns[k].first + i].from = if r.depth >= 1 {
+            r.name
+        } else {
+            -1
+        };
+    }
+}
+
+// The checker's per-function state, around a block checked in the middle
+// of another function.
+struct CheckState {
+    frame: i64, ret: i64, cur: i64, lexical_return: i64, depth: i64, loops: i64, body_block: bool, returns_next: bool,
+    loop_from: i64, loop_to: i64, ctl_resume: i64, ctl_region: i64, ctl_with: i64, ctl_unwound: i64,
+    in_ensures: bool, arg_from: i64, in_cfx: bool, sfloor: i64, tlo: i64, thi: i64, cenv_hi: i64, fbytes: i64, in_defer: i64,
+}
+
+fn save_check_state(g: Prog&) -> CheckState {
+    return CheckState { frame: g.frame, ret: g.ret, cur: g.cur, lexical_return: g.lexical_return, depth: g.depth, loops: g.loops, body_block: g.body_block,
+        returns_next: g.returns_next, loop_from: g.loop_from, loop_to: g.loop_to, ctl_resume: g.ctl_resume, ctl_region: g.ctl_region,
+        ctl_with: g.ctl_with, ctl_unwound: g.ctl_unwound, in_ensures: g.in_ensures, arg_from: g.arg_from, in_cfx: g.in_cfx,
+        sfloor: g.sfloor, tlo: g.tenv_lo, thi: g.tenv_hi, cenv_hi: g.cenv_hi, fbytes: g.fbytes, in_defer: g.in_defer };
+}
+
+fn restore_check_state(g: Prog&, s: CheckState) {
+    g.frame = s.frame;
+    g.ret = s.ret;
+    g.cur = s.cur;
+    g.lexical_return = s.lexical_return;
+    g.depth = s.depth;
+    g.loops = s.loops;
+    g.body_block = s.body_block;
+    g.returns_next = s.returns_next;
+    g.loop_from = s.loop_from;
+    g.loop_to = s.loop_to;
+    g.ctl_resume = s.ctl_resume;
+    g.ctl_region = s.ctl_region;
+    g.ctl_with = s.ctl_with;
+    g.ctl_unwound = s.ctl_unwound;
+    g.in_ensures = s.in_ensures;
+    g.arg_from = s.arg_from;
+    g.in_cfx = s.in_cfx;
+    g.sfloor = s.sfloor;
+    g.tenv_lo = s.tlo;
+    g.tenv_hi = s.thi;
+    g.cenv_hi = s.cenv_hi;
+    g.fbytes = s.fbytes;
+    g.in_defer = s.in_defer;
+}
+
+// The function a plain `return` in block unit f returns from: the one the
+// block was written in (§7.6).
+fn lexical_fn(g: Prog&, f: i64) -> i64 {
+    if f < 0 {
+        return -1;
+    }
+    return if g.fns[f].blk >= 0 {
+        g.blks[g.fns[f].blk].return_to
+    } else {
+        f
+    };
+}
+
+// Of the functions overloaded with f (its name, where it is declared), the
+// one the arguments args match best, as an overloaded call picks (§7.1);
+// f when it has none.
+fn fset_pick(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::List) -> i64 {
+    let fi = g.fns[f];
+    var best = f;
+    var brank = RK_NONE + 1;
+    var many = false;
+    for k in 0..g.fns.len {
+        let c = g.fns[k];
+        if c.tmpl >= 0 || c.blk >= 0 || c.outer != fi.outer || c.name < 0 || !same_name(a, src, c.name, fi.name) {
+            continue;
+        }
+        // (one namespace's functions of the name, its library's too, §11.1)
+        if c.outer < 0 && ns_at(g, a, a.decls[c.decl].pos) != ns_at(g, a, a.decls[fi.decl].pos) {
+            continue;
+        }
+        if k != f {
+            many = true;
+        }
+        if c.n != args.n {
+            continue;
+        }
+        // A generic one whose type parameters its arguments bind, after
+        // every plain one that takes them (§7.1).
+        if c.generic {
+            if fnval_generics(a, src, c.decl, 0) == 0 && RK_GENERIC < brank {
+                brank = RK_GENERIC;
+                best = k;
+            }
+            continue;
+        }
+        var rank = RK_EXACT;
+        for i in 0..args.n {
+            let x = hast::at(a, args, i);
+            var t = -2;
+            var v: i64 = 0;
+            if flexible(a, x) && has_flt(a, x) {
+                t = -3;
+            } else if flexible(a, x) {
+                t = -1;
+                let ok, w = const_int(g, a, src, x, "an integer literal", 0);
+                v = if ok {
+                    w
+                } else {
+                    0
+                };
+            } else {
+                let t0 = check(g, a, src, x, -1);
+                t = if t0 == g.t_str {
+                    t0
+                } else {
+                    settle(g, t0)
+                };
+            }
+            let r = arg_rank(g, t, v, g.pinfo[c.first + i].ty);
+            if r > rank {
+                rank = r;
+            }
+        }
+        if rank < brank {
+            brank = rank;
+            best = k;
+        }
+    }
+    // (a set none of whose functions takes the arguments: -1)
+    if many && brank > RK_INT_FLOAT {
+        return -1;
+    }
+    return if many || g.fns[f].generic {
+        best
+    } else {
+        f
+    };
+}
+
+// Whether a call of function f with n arguments omits only parameters
+// with defaults: checked here, as a call naming f checks them (§7.1).
+fn omits_defaults(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, n: i64) -> bool {
+    let fd = fn_decl_of(a, g.fns[f].decl);
+    if n >= g.fns[f].n || g.fns[f].n != fd.params.n {
+        return false;
+    }
+    for i in n..fd.params.n {
+        if a.params[hast::at(a, fd.params, i)].default < 0 {
+            return false;
+        }
+    }
+    for i in n..fd.params.n {
+        let d = a.params[hast::at(a, fd.params, i)].default;
+        let dm = g.dstack.len;
+        if enter_default(g, d) {
+            default_arg(g, a, src, f, i, d);
+        }
+        g.dstack.resize(dm);
+    }
+    return true;
+}

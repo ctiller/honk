@@ -23,7 +23,9 @@ b.push(linked(first, 2));
 `linked` call, with the program's `import std;` first and the `main`
 header on line 4). With `a.push(linked(first, 2))` instead, both reject.
 `honki-relative-loop-rebind-read.md` covers a rebinding later in a loop;
-this one precedes the read.
+this one precedes the read. A branch's rebinding is accepted the same
+way: `var n: Node& = a[1]; if args.len > 3 { n .= b[0]; } a[0].next .= n;`
+(`Node` with `next: Node&<u32>?`).
 
 Fix: keep both roots of a reference rebound at the same depth, so a
 relative judgment through it abstains or requires each; a reject case
