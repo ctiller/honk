@@ -36,6 +36,9 @@ impl<'a> TypeCheck<'a> {
                     self.require_assigned(vd, n);
                 }
                 self.ast.nodes[n].vdef = Some(vd);
+                if !self.flex_locals.is_empty() && self.flex_assign_lhs != Some(n) {
+                    self.note_flex_use(vd, None);
+                }
                 let vd_ty = self.ast.vardefs[vd].ty;
                 let narrowed = self.ast.vardefs[vd].narrowed;
                 let is_cq = vd_ty.is_some_and(|t| self.ast.types[t].cq);

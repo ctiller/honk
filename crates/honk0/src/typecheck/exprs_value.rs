@@ -397,6 +397,9 @@ impl<'a> TypeCheck<'a> {
         }
         self.fitfail.clear();
         self.fitnode = Some(n);
+        if !self.flex_locals.is_empty() {
+            self.fix_flex_local(v, n, dt);
+        }
         let from = self.load_type(v.ty.unwrap());
         if self.fits_at(v, dt) {
             if is_int_t(&self.ast.types[dt]) && !self.type_eq(from, dt) {

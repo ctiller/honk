@@ -221,6 +221,9 @@ impl<'a> TypeCheck<'a> {
             if self.deferbodies != 0 {
                 self.note_defer_mention(vd);
             }
+            if !self.flex_locals.is_empty() {
+                self.note_flex_use(vd, Some(n));
+            }
             self.require_assigned(vd, n);
             let mut v = Val::default();
             let t = self.ast.vardefs[vd]

@@ -72,7 +72,9 @@ impl<'a> TypeCheck<'a> {
             }
         }
 
+        self.flex_assign_lhs = (op == TType::Assign).then_some(lhs);
         let mut lv = self.check_lvalue(lhs);
+        self.flex_assign_lhs = None;
         let target_ty = if let Some(vd) = lv.var {
             self.ast.vardefs[vd].ty
         } else {
@@ -216,6 +218,11 @@ impl<'a> TypeCheck<'a> {
             self.ast.types[target] = self.ast.types[nt].clone();
             self.ast.types[target].line = line;
             self.ast.types[target].detail_id = did;
+            if Self::unconstrained_int(&av)
+                && self.type_eq(nt, self.ast.int_types[IntStorage::I64 as usize])
+            {
+                self.flex_locals.insert(target, (Vec::new(), None));
+            }
         }
         let is_assigned = lv.var.is_some_and(|v| self.ast.vardefs[v].assigned);
         if lv.var.is_some() && !is_assigned {
@@ -263,6 +270,13 @@ impl<'a> TypeCheck<'a> {
         );
         let saved_store_path = self.set_store_path(lhs);
         let v = self.check_assigned_value(a, target, arr, &built, dest);
+        if let Some((values, _)) = self.flex_locals.get_mut(&target) {
+            if Self::unconstrained_int(&v) {
+                values.push((rhs, v.clone()));
+            } else {
+                self.flex_locals.remove(&target);
+            }
+        }
         self.holder_flow.store_path = saved_store_path;
         self.note_kill(lhs, &lv.prov.roots, Some(target), &v, killat);
 
