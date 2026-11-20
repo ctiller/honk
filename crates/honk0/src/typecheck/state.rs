@@ -148,6 +148,8 @@ pub struct Frame {
     pub expansiontrace: String,
     pub isfunval: bool,
     pub isdefault: bool,
+    /// A parameter default checked at its declaration (§7.1), not at a call.
+    pub decldefault: bool,
     pub tailvalue: bool,
     pub defaultfn: Option<FnId>,
     pub defaultparam: isize,

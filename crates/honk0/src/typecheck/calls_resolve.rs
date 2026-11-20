@@ -243,6 +243,11 @@ impl<'a> TypeCheck<'a> {
                 _ => {}
             }
         }
+        if cands.is_empty()
+            && let Some(v) = self.decl_default_member(c, &name, &ns)
+        {
+            return v;
+        }
         if bare.is_none() {
             envs = vec![env; cands.len()];
         }
@@ -680,7 +685,7 @@ impl<'a> TypeCheck<'a> {
             let p_ty = self.ast.functions[sf].params[i].ty;
             let pt = best.paramtypes[i];
             let d = if self.default_in_place(sf, i) {
-                self.recurring_default(c, sf, i)
+                self.recurring_default(c, sf, i, &best.bindings.clone())
             } else {
                 clone_node(self.ast, p_def, &mut None)
             };

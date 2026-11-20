@@ -15,9 +15,22 @@ impl<'a> TypeCheck<'a> {
     }
 
     /// A default that recurs (§7.1, §7.8): the call to the function returning
-    /// its value, in place of writing it out again.
-    pub(super) fn recurring_default(&mut self, c: NodeId, sf: FnId, param: usize) -> NodeId {
-        let Some(&th) = self.ast.surface.default_thunks.get(&(sf, param)) else {
+    /// its value, in place of writing it out again. A generic function's
+    /// takes the type arguments this call binds (`bindings`).
+    pub(super) fn recurring_default(
+        &mut self,
+        c: NodeId,
+        sf: FnId,
+        param: usize,
+        bindings: &[(String, TypeId)],
+    ) -> NodeId {
+        let tyargs: Option<Vec<TypeId>> = self.ast.functions[sf]
+            .generics
+            .iter()
+            .map(|g| bindings.iter().find(|(n, _)| *n == g.name).map(|&(_, t)| t))
+            .collect();
+        let (Some(&th), Some(tyargs)) = (self.ast.surface.default_thunks.get(&(sf, param)), tyargs)
+        else {
             let pname = &self.ast.functions[sf].params[param].name;
             let qname = &self.ast.functions[sf].qname;
             self.error(c, format!("the default of parameter {pname} of {qname} leads to this call, which takes it again (§7.1)"));
@@ -31,7 +44,7 @@ impl<'a> TypeCheck<'a> {
         let callee = self.ast.new_node(NodeKind::Ident { name, ns }, line);
         let call = NodeKind::Call {
             callee,
-            tyargs: Vec::new(),
+            tyargs,
             args: Vec::new(),
             trailing: None,
         };
