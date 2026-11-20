@@ -292,7 +292,7 @@ impl<'a> Optimizer<'a> {
                 },
                 op_line,
             );
-            self.ast.nodes[vd].defs = vec![nv_id];
+            self.ast.nodes[vd].defs = vec![nv_id].into();
             self.ast.nodes[vd].expr_type = Some(self.ast.void_type);
             if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[blk].kind {
                 stmts.push(vd);

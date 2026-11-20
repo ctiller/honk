@@ -54,8 +54,11 @@ pub fn compile_ast_to_c(
     let stack_cfg = stack_config_of(&cdefines);
     let runtime_ext = runtime_file_text("runtime_ext.h");
     let fname = path.to_string_lossy().replace('\\', "/");
+    let mut lap = crate::runner::Lap::new();
     let cg = CodeGen::generate(ast, &runtime_ext, false, library, &stack_cfg);
+    lap.mark("codegen");
     let c_text = assemble_c(&fname, &cg, &cdefines, separate);
+    lap.mark("assemble");
     let header = if library {
         cg.export_header()
     } else {

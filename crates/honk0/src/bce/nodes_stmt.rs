@@ -202,8 +202,8 @@ impl<'a> Bce<'a> {
             self.walk(body);
         } else {
             self.loop_view_refs(body, Some(cond), &mut hr, &mut hf);
-            self.ast.nodes[n].hoist_refs = hr;
-            self.ast.nodes[n].hoist_fields = hf;
+            self.ast.nodes[n].hoist_refs = hr.into();
+            self.ast.nodes[n].hoist_fields = hf.into();
             self.strip_kills(cond);
             self.strip_kills(body);
             let condbreaks = self.has_breaks(cond);
@@ -247,8 +247,8 @@ impl<'a> Bce<'a> {
             self.walk(body);
         } else {
             self.loop_view_refs(body, None, &mut hr, &mut hf);
-            self.ast.nodes[n].hoist_refs = hr;
-            self.ast.nodes[n].hoist_fields = hf;
+            self.ast.nodes[n].hoist_refs = hr.into();
+            self.ast.nodes[n].hoist_fields = hf.into();
             self.strip_kills(body);
             let exitf = self.flow.clone();
             self.walk(body);
@@ -384,8 +384,8 @@ impl<'a> Bce<'a> {
 
         self.loop_depth += 1;
         self.loop_view_refs(body, Some(iter), &mut hr, &mut hf);
-        self.ast.nodes[n].hoist_refs = hr;
-        self.ast.nodes[n].hoist_fields = hf;
+        self.ast.nodes[n].hoist_refs = hr.into();
+        self.ast.nodes[n].hoist_fields = hf.into();
         self.strip_kills(body);
 
         if ik == 2 || ik == 3 {

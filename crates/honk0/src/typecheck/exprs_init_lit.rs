@@ -375,7 +375,7 @@ impl<'a> TypeCheck<'a> {
             }
         }
         if self.ast.nodes[sl].source_field_indices.is_empty() {
-            self.ast.nodes[sl].source_field_indices = field_indices.clone();
+            self.ast.nodes[sl].source_field_indices = field_indices.clone().into();
         }
         let sourceorder = self.ast.nodes[sl].source_field_indices.clone();
         let mut ordered: Vec<Option<FieldInit>> = vec![None; fields.len()];
@@ -421,7 +421,7 @@ impl<'a> TypeCheck<'a> {
             inits.push(fi);
             field_indices.push(i);
         }
-        self.ast.nodes[sl].field_indices = field_indices.clone();
+        self.ast.nodes[sl].field_indices = field_indices.clone().into();
         if let NodeKind::StructLit {
             inits: ref mut sl_inits,
             ..

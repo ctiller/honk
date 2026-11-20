@@ -73,7 +73,7 @@ impl<'a> TypeCheck<'a> {
         for pe in self.cur.nodepath.iter().rev() {
             let tr = &self.ast.nodes[pe.node].expansion_trace;
             if !tr.is_empty() {
-                return tr.clone();
+                return tr.to_string();
             }
         }
         String::new()
@@ -128,7 +128,7 @@ impl<'a> TypeCheck<'a> {
         let trace = if self.ast.nodes[n].expansion_trace.is_empty() {
             self.active_expansion_trace()
         } else {
-            self.ast.nodes[n].expansion_trace.clone()
+            self.ast.nodes[n].expansion_trace.to_string()
         };
         let chain = self.chain(&trace);
         let loc = loc_of_node(self.ast, n);

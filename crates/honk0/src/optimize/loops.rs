@@ -257,7 +257,7 @@ impl<'a> LoopShaper<'a> {
             return;
         }
         ast.nodes[f].strip_k = k as i32;
-        ast.nodes[f].lane_mods = mods;
+        ast.nodes[f].lane_mods = mods.into();
     }
 
     pub fn pure_term(ast: &Ast, e: NodeId, s: VarDefId, ibs: &mut Vec<FnId>) -> bool {
