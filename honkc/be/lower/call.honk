@@ -34,6 +34,7 @@ import .img;
 import .disp;
 import .stk;
 import .place2;
+import .fb;
 
 fn call_info(n: i64) -> core::CallInfo {
     let ci = core::Core::nodes()[n].call_info;
@@ -293,14 +294,15 @@ fn extern_call(n: i64, sp: i64) -> i64 {
     // they are (its data stacks' tops live in memory here, so one that
     // reads them all needs nothing flushed).
     let nat = lower::Lw::sc().native && native_extern(name);
-    if fd.dylib != 0 || ((fd.takes_loc || fd.reads_all_tops) && !nat) {
+    let lib = fd.dylib != 0;
+    if (lib && !lower::Lw::sc().native) || ((fd.takes_loc || fd.reads_all_tops) && !nat && !lib) {
         unsupported("an extern of a library, or one that takes the caller's place");
         return -1;
     }
     if name == "gs_atomic_load" || name == "gs_atomic_cas" {
         return atomic_op(n, s, name == "gs_atomic_cas");
     }
-    if !host_has(name) && !nat {
+    if !host_has(name) && !nat && !lib {
         unsupported(f"the extern {name}");
         return -1;
     }
@@ -352,11 +354,85 @@ fn extern_call(n: i64, sp: i64) -> i64 {
     if core::len(s.rets) == 1 {
         rs.push(scalar_or_abort(core::at(s.rets, 0)));
     }
-    let f = rt_func(name, ps, rs);
     var args: i64[>..] = [];
     args.append(lower::Lw::scratch()[mark..]);
     lower::Lw::trim_scratch(mark);
+    if lib {
+        // Through the pointer gs_main's gs_dl_bind set (cg's dl_call).
+        here();
+        let fp = load64(ir::data_addr(dl_data(sp), 0), 0);
+        let i = ir::call_indirect(ir::sig_ref(ir::sig(ps, rs)), fp, args);
+        if ir::Ir::insts()[i].results.n > 0 {
+            return ir::res(i, 0);
+        }
+        return i;
+    }
+    let f = rt_func(name, ps, rs);
     return call1(f, args);
+}
+
+// The data object holding library extern spec sp's function pointer.
+fn dl_data(sp: i64) -> i64 {
+    var i = 0;
+    while i < lower::Lw::dls().len {
+        if lower::Lw::dls()[i] == sp {
+            return lower::Lw::dls()[i + 1];
+        }
+        i += 2;
+    }
+    var name: u8[>..] = [];
+    format(name, f"gs_dl{lower::Lw::dls().len / 2}");
+    let d = ir::declare_data(name, 8, 8, []);
+    lower::Lw::dls().push(sp);
+    lower::Lw::dls().push(d);
+    return d;
+}
+
+// gs_main's part, before the globals' initializers: each library extern's
+// pointer bound (cg's gs_dl_bind call over gs_dllibs and gs_dlbinds: a
+// library is { name }, a binding { lib (i32), sym, slot }).
+fn dl_bind_all() {
+    let nb = lower::Lw::dls().len / 2;
+    if nb == 0 {
+        return;
+    }
+    var libs: i64[>..] = [];   // dylib symbols, in order of first use
+    var which: i64[>..] = [];
+    for k in 0..nb {
+        let d = core::Core::functions()[core::spec_at(lower::Lw::dls()[2 * k]).sf].dylib;
+        var at = -1;
+        for j in 0..libs.len {
+            if libs[j] == d {
+                at = j;
+            }
+        }
+        if at < 0 {
+            at = libs.len;
+            libs.push(d);
+        }
+        which.push(at);
+    }
+    let ls = slot(8 * libs.len);
+    for j in 0..libs.len {
+        var t: u8[>..] = [];
+        t.append(core::text(libs[j]));
+        let a = bytes_addr(t, true);
+        here();
+        store_v(a, slot_addr(ls), 8 * j);
+    }
+    let bs = slot(24 * nb);
+    for k in 0..nb {
+        let fd = core::Core::functions()[core::spec_at(lower::Lw::dls()[2 * k]).sf];
+        var t: u8[>..] = [];
+        t.append(core::text(fd.cname));
+        let a = bytes_addr(t, true);
+        here();
+        store_v(kc(be::Ty.I32, which[k]), slot_addr(bs), 24 * k);
+        store_v(a, slot_addr(bs), 24 * k + 8);
+        here();
+        store_v(ir::data_addr(lower::Lw::dls()[2 * k + 1], 0), slot_addr(bs), 24 * k + 16);
+    }
+    rt_call("gs_dl_bind", [slot_addr(ls), k64(libs.len), slot_addr(bs), k64(nb)], 0);
 }
 
 // A catch region's entry in machine code (catch_ext.rs's macros
@@ -669,7 +745,15 @@ fn fv_val(n: i64) -> i64 {
 fn call_multi(n: i64, defs: core::List) {
     let kind = call_kind(n);
     if kind == 0 && core::builtin_def(call_info(n).builtin).kind == core::BuiltinKind.QPoll {
-        qpoll_into(n, core::at(defs, 0), core::at(defs, 1));
+        qpoll_into(n, core::at(defs, 0), core::at(defs, 1), -1);
+        return;
+    }
+    if kind == 0 && core::builtin_def(call_info(n).builtin).kind == core::BuiltinKind.FromBytes {
+        from_bytes_into(n, core::at(defs, 0), core::at(defs, 1));
+        return;
+    }
+    if kind == 0 && core::builtin_def(call_info(n).builtin).kind == core::BuiltinKind.QGet {
+        qpoll_into(n, core::at(defs, 0), core::at(defs, 1), core::at(core::arg_nodes(n), 0));
         return;
     }
     if kind != 2 {
@@ -710,10 +794,11 @@ fn call_multi(n: i64, defs: core::List) {
 // The C runtime's exported functions (GS_API, header_api.rs) a lowered
 // program may call in machine code though the interpreter's host does not
 // serve them.
-let NATIVE_EXTERNS: const u8[:][12] = [
+let NATIVE_EXTERNS: const u8[:][18] = [
     "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow", "gs_trim_memory",
     "gs_os_write_file", "gs_os_is_dir", "gs_os_make_dir", "gs_os_time_ns", "gs_os_read_file",
-    "gs_os_append_file", "gs_os_file_exists", "gs_os_getenv",
+    "gs_os_append_file", "gs_os_file_exists", "gs_os_getenv", "gs_os_clock_ns", "gs_os_sleep_ms",
+    "gs_os_rename_file", "gs_os_write_stdout", "gs_find_any", "gs_find_pair",
 ];
 
 fn native_extern(name: const u8[:]) -> bool {

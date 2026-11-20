@@ -1,0 +1,554 @@
+// Resizable images (language §13.2): a struct whose fields before its
+// resizable last one include one of variable size, or a resizable ADT,
+// "resides entirely on the data stack": one image at its stack's top,
+// its fields in order (an ADT's tag first; a bare `pad` inserts nothing),
+// its last field's elements at the end, where they grow. In place it is
+// be/lower's own header (targets §5.3; cg keeps `{ base, len }`): the
+// image's address, then the last field's own header (an array's
+// `{ base, len }`, or such a header again), so that the last field is a
+// resizable value of its own whose elements end at the stack's top. A
+// variant of a resizable ADT, as a match binds it, has the same header
+// over its payload.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .call;
+import .rz;
+import .img;
+import .adt;
+import .rel;
+import .render;
+
+// Whether t's values are resizable images.
+fn is_rimg(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            return is_resz(t) && !is_frame_obj(t);
+        },
+        Enum e => {
+            return is_resz(t);
+        },
+        Variant v => {
+            if variant_of(t) < 0 || is_fixed(t) || is_image(t) {
+                return false;
+            }
+            let fields, ftypes = rimg_run(t);
+            let k = last_real(fields);
+            return k >= 0 && is_resz(core::at(ftypes, k));
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The fields of struct or variant t.
+fn rimg_run(t: i64) -> core::List, core::List {
+    match core::Core::types()[strip(t)].kind {
+        Variant v => {
+            return variant_fields(v.adt, variant_of(t));
+        },
+        _ => {
+            return struct_fields(t);
+        },
+    }
+}
+
+// The index of the last field that is not a pad, -1 if none.
+fn last_real(fields: core::List) -> i64 {
+    var i = core::len(fields) - 1;
+    while i >= 0 && core::Core::fields()[core::at(fields, i)].is_pad {
+        i--;
+    }
+    return i;
+}
+
+// The type of a run's resizable last field, -1 if it ends otherwise.
+fn run_tail(fields: core::List, ftypes: core::List) -> i64 {
+    let k = last_real(fields);
+    if k < 0 || !is_resz(core::at(ftypes, k)) {
+        return -1;
+    }
+    return core::at(ftypes, k);
+}
+
+// The header's size: 8, then its last field's header.
+fn rimg_hdr(t: i64) -> i64 {
+    if is_enum(t) {
+        // (A variant's resizable last field is an array here.)
+        return 24;
+    }
+    let fields, ftypes = rimg_run(t);
+    let lt = run_tail(fields, ftypes);
+    if lt >= 0 && is_rimg(lt) {
+        return 8 + rimg_hdr(lt);
+    }
+    return 24;
+}
+
+// An ADT whose variants end in arrays (or in no resizable field).
+fn enum_ok(t: i64) -> bool {
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    for vi in 0..core::len(core::Core::enums()[en].variants) {
+        let fields, ftypes = variant_fields(t, vi);
+        let lt = run_tail(fields, ftypes);
+        if lt >= 0 && (is_rimg(lt) || is_frame_obj(lt)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An empty value of type t at h (an I64) on the stack at stk (an I64):
+// the image, and each tail's elements, starting at the top.
+fn rimg_init(h: i64, stk: i64, t: i64) {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let ss = slot(8);
+    store_slot(ss, stk);
+    store_v(top_of(load_slot(ss, be::Ty.I64)), load_slot(hs, be::Ty.I64), 0);
+    var lt = -1;
+    if !is_enum(t) {
+        let fields, ftypes = rimg_run(t);
+        lt = run_tail(fields, ftypes);
+    }
+    tail_init(addr_off(load_slot(hs, be::Ty.I64), 8), load_slot(ss, be::Ty.I64), lt);
+}
+
+fn tail_init(a: i64, stk: i64, lt: i64) {
+    if lt >= 0 && is_rimg(lt) {
+        rimg_init(a, stk, lt);
+        return;
+    }
+    let as_ = slot(8);
+    store_slot(as_, a);
+    store_v(top_of(stk), load_slot(as_, be::Ty.I64), 0);
+    store_v(k64(0), load_slot(as_, be::Ty.I64), 8);
+}
+
+fn check_shape(t: i64) -> bool {
+    if is_enum(t) {
+        if !enum_ok(t) {
+            unsupported("a resizable ADT whose variant ends in a struct");
+            return false;
+        }
+        return true;
+    }
+    let fields, ftypes = rimg_run(t);
+    let lt = run_tail(fields, ftypes);
+    if lt >= 0 && is_frame_obj(lt) {
+        unsupported("a resizable struct ending in a frame object");
+        return false;
+    }
+    return true;
+}
+
+// --- building ------------------------------------------------------------------------
+
+// The value of node n built at d (cg's gen_construct on such a type).
+fn rimg_construct(n: i64, d: Dst) {
+    let t = d.ty;
+    if !check_shape(t) {
+        return;
+    }
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        StructLit sl => {
+            let sb = open_self(top_at(d.stk));
+            rimg_lit(n, t, d);
+            close_self(sb);
+            return;
+        },
+        Dot x => {
+            if node.variant >= 0 && is_enum(t) {
+                // A variant of no fields.
+                rimg_init(load_slot(d.slot, be::Ty.I64), load_slot(d.stk, be::Ty.I64), t);
+                let ts = enum_tag_size(t);
+                store_v(kc(ty_of_size(ts), node.variant), top_at(d.stk), 0);
+                bump(d.stk, k64(ts));
+                tail_init(addr_off(load_slot(d.slot, be::Ty.I64), 8), load_slot(d.stk, be::Ty.I64), -1);
+                return;
+            }
+        },
+        Call c => {
+            if adt_from(n) >= 0 {
+                unsupported("a call's variant made a resizable ADT");
+                return;
+            }
+            call_construct(n, d);
+            return;
+        },
+        Block x => {
+            expr_to(n, d);
+            return;
+        },
+        IfExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        InlineBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        EarlyBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        LoopExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        MatchExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        _ => {},
+    }
+    let a, at = place_deref(n);
+    if !same_type(at, t) {
+        unsupported(f"a {type_desc(at)} made a {type_desc(t)}");
+        return;
+    }
+    rimg_copy(a, t, d);
+}
+
+// A struct or variant literal n of type t at d: the fields before the
+// last at the top, then the last as a resizable value of its own.
+fn rimg_lit(n: i64, t: i64, d: Dst) {
+    rimg_init(load_slot(d.slot, be::Ty.I64), load_slot(d.stk, be::Ty.I64), t);
+    var fields = core::empty();
+    var ftypes = core::empty();
+    if is_enum(t) {
+        let vi = core::Core::nodes()[n].variant;
+        if vi < 0 {
+            unsupported("an ADT literal without its variant");
+            return;
+        }
+        let ts = enum_tag_size(t);
+        store_v(kc(ty_of_size(ts), vi), top_at(d.stk), 0);
+        bump(d.stk, k64(ts));
+        let f2, t2 = variant_fields(t, vi);
+        fields = f2;
+        ftypes = t2;
+    } else {
+        let f2, t2 = rimg_run(t);
+        fields = f2;
+        ftypes = t2;
+    }
+    let lt = run_tail(fields, ftypes);
+    if lt < 0 {
+        fields_construct(n, fields, ftypes, d.stk);
+        tail_init(addr_off(load_slot(d.slot, be::Ty.I64), 8), load_slot(d.stk, be::Ty.I64), -1);
+        return;
+    }
+    let k = last_real(fields);
+    fields_construct_to(n, fields, ftypes, k, d.stk);
+    let ta = slot(8);
+    store_slot(ta, addr_off(load_slot(d.slot, be::Ty.I64), 8));
+    tail_init(load_slot(ta, be::Ty.I64), load_slot(d.stk, be::Ty.I64), lt);
+    let init = lit_init(n, k);
+    if init >= 0 {
+        construct(init, stack_dst_at(load_slot(ta, be::Ty.I64), load_slot(d.stk, be::Ty.I64), lt));
+    }
+}
+
+// A copy of the value of type t whose header is at a (an I64) at d: its
+// image's bytes at the top, the headers moved with them.
+fn rimg_copy(a: i64, t: i64, d: Dst) {
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let sb = slot(8);
+    store_slot(sb, load64(load_slot(as_, be::Ty.I64), 0));
+    let size = slot(8);
+    store_slot(size, bin(ir::Op.Isub, rimg_end(load_slot(as_, be::Ty.I64), t), load_slot(sb, be::Ty.I64)));
+    let t0 = slot(8);
+    store_slot(t0, top_at(d.stk));
+    copy_bytes_dyn(load_slot(t0, be::Ty.I64), load_slot(sb, be::Ty.I64), load_slot(size, be::Ty.I64));
+    bump(d.stk, load_slot(size, be::Ty.I64));
+    let delta = bin(ir::Op.Isub, load_slot(t0, be::Ty.I64), load_slot(sb, be::Ty.I64));
+    let ds = slot(8);
+    store_slot(ds, delta);
+    rebase(load_slot(d.slot, be::Ty.I64), load_slot(as_, be::Ty.I64), t, ds);
+}
+
+// The address after the last element of the value whose header is at h.
+fn rimg_end(h: i64, t: i64) -> i64 {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let r = slot(8);
+    if is_enum(t) {
+        // The tail's element type is the variant's.
+        let en = core::Core::enuminsts()[ei_of(t)].en;
+        let ts = enum_tag_size(t);
+        let tag = slot(8);
+        store_slot(tag, resize_int(load_ty(ty_of_size(ts), load64(load_slot(hs, be::Ty.I64), 0), 0), be::Ty.I64, false));
+        store_slot(r, load64(load_slot(hs, be::Ty.I64), 8));
+        let done = new_block();
+        for vi in 0..core::len(core::Core::enums()[en].variants) {
+            let fields, ftypes = variant_fields(t, vi);
+            let lt = run_tail(fields, ftypes);
+            if lt < 0 {
+                continue;
+            }
+            let this = new_block();
+            let next = new_block();
+            branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
+            start(this);
+            store_slot(r, arr_end(addr_off(load_slot(hs, be::Ty.I64), 8), lt));
+            goto_(done);
+            start(next);
+        }
+        goto_(done);
+        start(done);
+        return load_slot(r, be::Ty.I64);
+    }
+    let fields, ftypes = rimg_run(t);
+    let lt = run_tail(fields, ftypes);
+    if lt >= 0 && is_rimg(lt) {
+        return rimg_end(addr_off(h, 8), lt);
+    }
+    if lt < 0 {
+        return load64(h, 8);
+    }
+    return arr_end(addr_off(h, 8), lt);
+}
+
+// The end of the elements of the array of type t whose header is at h.
+fn arr_end(h: i64, t: i64) -> i64 {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let sub = elem_type(t);
+    let base = load64(load_slot(hs, be::Ty.I64), 0);
+    let bs = slot(8);
+    store_slot(bs, base);
+    let n = elems_bytes(load_slot(bs, be::Ty.I64), load64(load_slot(hs, be::Ty.I64), 8), sub);
+    return bin(ir::Op.Iadd, load_slot(bs, be::Ty.I64), n);
+}
+
+// The header at dh made the one at sh with its addresses moved by the
+// I64 in slot ds.
+fn rebase(dh: i64, sh: i64, t: i64, ds: i64) {
+    let d = slot(8);
+    store_slot(d, dh);
+    let s = slot(8);
+    store_slot(s, sh);
+    store_v(bin(ir::Op.Iadd, load64(load_slot(s, be::Ty.I64), 0), load_slot(ds, be::Ty.I64)), load_slot(d, be::Ty.I64), 0);
+    var lt = -1;
+    if !is_enum(t) {
+        let fields, ftypes = rimg_run(t);
+        lt = run_tail(fields, ftypes);
+    }
+    if lt >= 0 && is_rimg(lt) {
+        rebase(addr_off(load_slot(d, be::Ty.I64), 8), addr_off(load_slot(s, be::Ty.I64), 8), lt, ds);
+        return;
+    }
+    store_v(bin(ir::Op.Iadd, load64(load_slot(s, be::Ty.I64), 8), load_slot(ds, be::Ty.I64)), load_slot(d, be::Ty.I64), 8);
+    store_v(load64(load_slot(s, be::Ty.I64), 16), load_slot(d, be::Ty.I64), 16);
+}
+
+// --- places --------------------------------------------------------------------------
+
+// The place of field k of the value of struct or variant type t whose
+// header is at h: the last, resizable, its own header; the others in the
+// image.
+fn rimg_field(h: i64, t: i64, k: i64) -> i64, i64 {
+    let fields, ftypes = rimg_run(t);
+    let ft = core::at(ftypes, k);
+    if k == last_real(fields) && is_resz(ft) {
+        return addr_off(h, 8), ft;
+    }
+    return run_field_addr(load64(h, 0), fields, ftypes, k), ft;
+}
+
+// Whether field k of t is its resizable last field.
+fn is_rimg_tail(t: i64, k: i64) -> bool {
+    if !is_rimg(t) || is_enum(t) {
+        return false;
+    }
+    let fields, ftypes = rimg_run(t);
+    return k == last_real(fields) && is_resz(core::at(ftypes, k));
+}
+
+// --- text ------------------------------------------------------------------------------
+
+// The text of the value of type t whose header is at h.
+fn rimg_render(cur: i64, h: i64, t: i64, depth: i64) {
+    let hs = slot(8);
+    store_slot(hs, h);
+    if !is_enum(t) {
+        let vi = variant_of(t);
+        if vi >= 0 {
+            match core::Core::types()[strip(t)].kind {
+                Variant v => {
+                    let en = core::Core::enuminsts()[ei_of(v.adt)].en;
+                    render_lit(cur, core::text(core::Core::variants()[core::at(core::Core::enums()[en].variants, vi)].name));
+                },
+                _ => {},
+            }
+        } else {
+            render_lit(cur, type_name(t));
+        }
+        render_lit(cur, " { ");
+        let fields, ftypes = rimg_run(t);
+        rimg_fields_text(cur, hs, load64(load_slot(hs, be::Ty.I64), 0), fields, ftypes, depth);
+        return;
+    }
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    let ts = enum_tag_size(t);
+    let tag = slot(8);
+    store_slot(tag, resize_int(load_ty(ty_of_size(ts), load64(load_slot(hs, be::Ty.I64), 0), 0), be::Ty.I64, false));
+    let done = new_block();
+    for vi in 0..core::len(core::Core::enums()[en].variants) {
+        let this = new_block();
+        let next = new_block();
+        branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
+        start(this);
+        let vr = core::Core::variants()[core::at(core::Core::enums()[en].variants, vi)];
+        if core::len(vr.fields) == 0 {
+            render_lit(cur, strip_inst(core::text(core::Core::enums()[en].name)));
+            render_lit(cur, ".");
+            render_lit(cur, core::text(vr.name));
+        } else {
+            render_lit(cur, core::text(vr.name));
+            render_lit(cur, " { ");
+            let fields, ftypes = variant_fields(t, vi);
+            let base = addr_off(load64(load_slot(hs, be::Ty.I64), 0), ts);
+            rimg_fields_text(cur, hs, base, fields, ftypes, depth);
+        }
+        goto_(done);
+        start(next);
+    }
+    goto_(done);
+    start(done);
+}
+
+// The fields of a run at base (an I64), the header in slot hs.
+fn rimg_fields_text(cur: i64, hs: i64, base: i64, fields: core::List, ftypes: core::List, depth: i64) {
+    let bs = slot(8);
+    store_slot(bs, base);
+    let k = last_real(fields);
+    var first = true;
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        if !first {
+            render_lit(cur, ", ");
+        }
+        first = false;
+        let ft = core::at(ftypes, i);
+        if i == k && is_resz(ft) {
+            render_at(cur, addr_off(load_slot(hs, be::Ty.I64), 8), ft, true, depth + 1);
+            continue;
+        }
+        render_at(cur, run_field_addr(load_slot(bs, be::Ty.I64), fields, ftypes, i), ft, true, depth + 1);
+    }
+    render_lit(cur, " }");
+}
+
+// --- match ----------------------------------------------------------------------------
+
+// A match over resizable ADT type pt whose value's header is at h, on
+// the stack at st (I64s): each arm's binder a header of its variant over
+// the payload, its tail the value's, put back after the arm.
+fn rimg_match(n: i64, h: i64, st: i64, pt: i64, arms: core::List, d: Dst) {
+    if !check_shape(pt) {
+        return;
+    }
+    let hs = slot(8);
+    store_slot(hs, h);
+    let ss = slot(8);
+    store_slot(ss, st);
+    let ts = enum_tag_size(pt);
+    let tag = slot(8);
+    store_slot(tag, resize_int(load_ty(ty_of_size(ts), load64(load_slot(hs, be::Ty.I64), 0), 0), be::Ty.I64, false));
+    let done = new_block();
+    for i in 0..core::len(arms) {
+        let arm = core::Core::arms()[core::at(arms, i)];
+        let wild = arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard;
+        let body = new_block();
+        let next = new_block();
+        if wild {
+            goto_(body);
+        } else {
+            var c = kc(be::Ty.I8, 0);
+            for kk in 0..core::len(arm.variants) {
+                let eq = icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(core::at(arm.variants, kk)));
+                c = bin(ir::Op.Bor, c, eq);
+            }
+            branch(c, body, next);
+        }
+        start(body);
+        rimg_arm(arm, pt, hs, ss, ts, d);
+        goto_(done);
+        start(next);
+    }
+    fail_at("gs_abort", [kc(be::Ty.I32, GS_E_TAG)], core::Core::nodes()[n].line);
+    start(done);
+}
+
+fn rimg_arm(arm: core::MatchArm, pt: i64, hs: i64, ss: i64, ts: i64, d: Dst) {
+    let sc = open_scope();
+    var vh = -1;
+    if arm.binder >= 0 {
+        let vd = arm.binder;
+        let vt = core::Core::vardefs()[vd].ty;
+        let payload = addr_off(load64(load_slot(hs, be::Ty.I64), 0), ts);
+        if is_rimg(vt) && !is_enum(vt) {
+            // The payload in place, under a header of its own.
+            vh = slot(rimg_hdr(vt));
+            store_v(payload, slot_addr(vh), 0);
+            copy_bytes(addr_off(slot_addr(vh), 8), addr_off(load_slot(hs, be::Ty.I64), 8), 16);
+            lower::Lw::vslot()[vd] = vh;
+            lower::Lw::vaddr()[vd] = -1;
+            lower::Lw::vstk()[vd] = ss;
+        } else if is_fixed(vt) {
+            bind_slot(vd);
+            copy_val(var_addr(vd), payload, vt);
+        } else if is_image(vt) {
+            bind_image_copy(vd, payload, vt);
+        } else {
+            unsupported(f"a match binder of type {type_desc(vt)}");
+            return;
+        }
+    }
+    if arm.body >= 0 {
+        expr_to(arm.body, d);
+    }
+    if vh >= 0 && !is_dead() {
+        copy_bytes(addr_off(load_slot(hs, be::Ty.I64), 8), addr_off(slot_addr(vh), 8), 16);
+    }
+    close_scope(sc);
+}
+
+// The header and stack (I64s) of a match's scrutinee scr of resizable ADT
+// type t: a variable's, or a temporary's.
+fn rimg_scrutinee(scr: i64, t: i64) -> i64, i64 {
+    match core::Core::nodes()[scr].kind {
+        Ident x => {
+            return rz_place(scr);
+        },
+        _ => {},
+    }
+    let h = slot(resz_size(t));
+    let stk = take_stack();
+    save_top(stk);
+    rz_init(slot_addr(h), load_slot(stk, be::Ty.I64), t);
+    construct(scr, stack_dst(h, stk, t));
+    return slot_addr(h), load_slot(stk, be::Ty.I64);
+}

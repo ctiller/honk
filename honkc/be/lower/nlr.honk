@@ -5,7 +5,12 @@
 // function on the way out returns as `return` does, its `defer`s and data
 // stacks first. After a call of a spec that may return so (its `needs`), a
 // nonzero gs_rf returns from the caller too, or, in f itself, ends the
-// unwinding and returns the channels' values.
+// unwinding and returns the channels' values. An aggregate result's
+// channel (gs_lagg<spec>_<k>) holds instead where f's result goes, which f
+// sets on entry and puts back on its way out (cg's gs_lret pointer and
+// gs_fdst): the address of a fixed one, or a resizable one's header and
+// stack, beside the stack's top at f's entry (gs_ltop<spec>_<k>), where f
+// moves a value built higher up when the return lands (cg's land_value).
 namespace lower;
 import core.core;
 import core.list;
@@ -19,6 +24,8 @@ import .types;
 import .emit;
 import .expr;
 import .rz;
+import .img;
+import .place2;
 
 fn rf_data() -> i64 {
     let d = ir::data_named("gs_rf");
@@ -39,16 +46,119 @@ fn chan_data(tsp: i64, k: i64) -> i64 {
     return ir::declare_data(name, 8, 8, []);
 }
 
-// Whether `return ... from` spec tsp is lowered: its results are scalars.
+fn chan16(prefix: const u8[:], tsp: i64, k: i64) -> i64 {
+    var name: u8[>..] = [];
+    format(name, f"{prefix}{tsp}_{k}");
+    let d = ir::data_named(name);
+    if d >= 0 {
+        return d;
+    }
+    return ir::declare_data(name, 16, 8, []);
+}
+
+// Whether `return ... from` spec tsp is lowered: its results are scalars,
+// fixed aggregates, or resizable arrays (a frame object's or an image's
+// landing is not).
 fn from_ok(tsp: i64) -> bool {
     let rets = core::spec_at(tsp).rets;
     for k in 0..core::len(rets) {
-        let ty, sc = scalar(core::at(rets, k));
-        if !sc {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if !sc && !(is_fixed(rt) && !is_grown(rt)) && !rz_array(rt) && !img_result(rt) {
             return false;
         }
     }
     return true;
+}
+
+fn img_result(t: i64) -> bool {
+    return is_image(t) && !is_resz(t);
+}
+
+fn rz_array(t: i64) -> bool {
+    let ak, sub, isarr = array_kind(t);
+    return isarr && is_resz(t) && !is_frame_obj(t);
+}
+
+// Whether some spec may `return ... from` spec sp.
+fn rf_target(sp: i64) -> bool {
+    for i in 0..core::Core::fnspecs().len {
+        if core::contains(core::spec_at(i).needs, sp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// At the entry of spec sp (its results' destinations at rdst[first..]):
+// its aggregate results' channels set, their old values saved to be put
+// back as the data stacks' tops are.
+fn rf_enter(sp: i64, first: i64) {
+    let rets = core::spec_at(sp).rets;
+    var agg = false;
+    for k in 0..core::len(rets) {
+        let ty, sc = scalar(core::at(rets, k));
+        agg = agg || !sc;
+    }
+    if !agg || !from_ok(sp) || !rf_target(sp) {
+        return;
+    }
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            continue;
+        }
+        let d = lower::Lw::rdst()[first + k];
+        let ch = chan16("gs_lagg", sp, k);
+        save_data16(ch);
+        here();
+        store_v(load_slot(d.slot, be::Ty.I64), ir::data_addr(ch, 0), 0);
+        if d.kind == D_STACK {
+            here();
+            store_v(load_slot(d.stk, be::Ty.I64), ir::data_addr(ch, 0), 8);
+            let tc = chan16("gs_ltop", sp, k);
+            save_data16(tc);
+            let t0 = top_of(load_slot(d.stk, be::Ty.I64));
+            here();
+            store_v(t0, ir::data_addr(tc, 0), 0);
+        }
+    }
+}
+
+// The end of rf_enter's spec's body: the channels it set put back (its
+// saves from mark to end).
+fn rf_leave(mark: i64, end: i64) {
+    for i in mark..end {
+        if is_dead() {
+            return;
+        }
+        let sv = lower::Lw::saves()[i];
+        here();
+        copy_bytes(ir::data_addr(sv.pool, 0), slot_addr(sv.base), 16);
+    }
+}
+
+// Saves data object d's 16 bytes, put back when the tops are restored.
+fn save_data16(d: i64) {
+    here();
+    let prev = slot(16);
+    copy_bytes(slot_addr(prev), ir::data_addr(d, 0), 16);
+    lower::Lw::saves().push(Save { stk: -1, base: prev, pool: d });
+}
+
+// The destination of result k of spec tsp, from its channel.
+fn chan_dst(tsp: i64, k: i64) -> Dst {
+    let rt = core::at(core::spec_at(tsp).rets, k);
+    let ch = chan16("gs_lagg", tsp, k);
+    here();
+    let a = load64(ir::data_addr(ch, 0), 0);
+    if is_grown(rt) {
+        here();
+        let st = load64(ir::data_addr(ch, 0), 8);
+        return stack_dst_at(a, st, rt);
+    }
+    return mem_dst(a, rt);
 }
 
 // Return node n (of values vals) from the enclosing function its target
@@ -65,7 +175,31 @@ fn return_from(n: i64, vals: core::List) {
         return;
     }
     for k in 0..core::len(vals) {
-        let v = val_as(core::at(vals, k), core::at(rets, k));
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if !sc && img_result(rt) {
+            // Built at its stack's top, where land finds it (the second
+            // word of gs_ltop) to move it down.
+            here();
+            let ch = ir::data_addr(chan16("gs_lagg", tsp, k), 0);
+            let st = slot(8);
+            store_slot(st, load64(ch, 8));
+            let s = img_begin(st, rt);
+            here();
+            store_v(load_slot(s, be::Ty.I64), ir::data_addr(chan16("gs_ltop", tsp, k), 0), 8);
+            expr_to(core::at(vals, k), Dst { kind: D_STACK, slot: s, ty: rt, stk: st });
+            continue;
+        }
+        if !sc {
+            let d = chan_dst(tsp, k);
+            if rz_array(rt) {
+                // A fresh header at the stack's top (land moves it down).
+                rz_init(load_slot(d.slot, be::Ty.I64), load_slot(d.stk, be::Ty.I64), rt);
+            }
+            expr_to(core::at(vals, k), d);
+            continue;
+        }
+        let v = val_as(core::at(vals, k), rt);
         here();
         store_v(v, ir::data_addr(chan_data(tsp, k), 0), 0);
     }
@@ -118,12 +252,16 @@ fn rf_check(callee: i64) {
         start(take);
         here();
         store_v(k64(0), ir::data_addr(rf_data(), 0), 0);
+        land(cur);
         restore_tops(0);
         if !is_dead() {
             let rets = core::spec_at(cur).rets;
             let mark = lower::Lw::scratch().len;
             for k in 0..core::len(rets) {
                 let ty, sc = scalar(core::at(rets, k));
+                if !sc {
+                    continue;
+                }
                 here();
                 let v = load_ty(ty, ir::data_addr(chan_data(cur, k), 0), 0);
                 lower::Lw::scratch().push(v);
@@ -140,4 +278,52 @@ fn rf_check(callee: i64) {
         trap_here(1);
     }
     start(cont);
+}
+
+// Where a return from lands in spec cur: each resizable result built
+// above where its stack's top was at cur's entry moved down to it (its
+// destination stack had more on it then). The channels still hold this
+// call's destinations here: the tops are put back after.
+fn land(cur: i64) {
+    let rets = core::spec_at(cur).rets;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let img = img_result(rt);
+        if !rz_array(rt) && !img {
+            continue;
+        }
+        here();
+        let ch = ir::data_addr(chan16("gs_lagg", cur, k), 0);
+        let h = slot(8);
+        store_slot(h, load64(ch, 0));
+        here();
+        let st = slot(8);
+        store_slot(st, load64(ir::data_addr(chan16("gs_lagg", cur, k), 0), 8));
+        here();
+        let t0 = slot(8);
+        store_slot(t0, load64(ir::data_addr(chan16("gs_ltop", cur, k), 0), 0));
+        let base = slot(8);
+        if img {
+            // (The image starts where the caller made room: at h.)
+            store_slot(t0, load_slot(h, be::Ty.I64));
+            here();
+            store_slot(base, load64(ir::data_addr(chan16("gs_ltop", cur, k), 0), 8));
+        } else {
+            store_slot(base, load64(load_slot(h, be::Ty.I64), 0));
+        }
+        let mv = new_block();
+        let done = new_block();
+        branch(icmp(ir::Cond.Ne, load_slot(base, be::Ty.I64), load_slot(t0, be::Ty.I64)), mv, done);
+        start(mv);
+        let n = bin(ir::Op.Isub, top_of(load_slot(st, be::Ty.I64)), load_slot(base, be::Ty.I64));
+        let ns = slot(8);
+        store_slot(ns, n);
+        rt_call("gs_ir_memcpy", [load_slot(t0, be::Ty.I64), load_slot(base, be::Ty.I64), load_slot(ns, be::Ty.I64)], 0);
+        if !img {
+            store_v(load_slot(t0, be::Ty.I64), load_slot(h, be::Ty.I64), 0);
+        }
+        store_v(bin(ir::Op.Iadd, load_slot(t0, be::Ty.I64), load_slot(ns, be::Ty.I64)), load_slot(st, be::Ty.I64), 0);
+        goto_(done);
+        start(done);
+    }
 }

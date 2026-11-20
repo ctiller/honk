@@ -1,0 +1,348 @@
+// Threads and typed queues on the interpreter (the runtime calls thr.honk
+// makes; the C runtime's threads.rs). The interpreter runs one thread at
+// a time, a schedule the language allows (§11.2): a spawned worker waits
+// until something needs it, a thread_wait on it or a qget on an empty
+// queue, and then runs to its end on the same machine, its frames above
+// the caller's (Machine.floor makes its thunk's return end it), while the
+// call that needed it waits to run again. A worker's catch frames start
+// at its own (Host.cfloor); a contained one's failure ends the worker
+// with its message (gs_run_contained), any other's the program.
+// Memory the C runtime would allocate (argument copies, data stacks'
+// tops, queue nodes, messages) comes from a data stack the host keeps,
+// never given back; a worker's data stacks are stacks of their own.
+namespace lower;
+import be.types;
+import be.ir.ir;
+import be.ir.interp;
+import .host;
+
+let T_PENDING: i64 = 0;
+let T_RUNNING: i64 = 1;
+let T_DONE: i64 = 2;
+let HEAP_STACK: i64 = ir::DSTK_MAX - 1;
+let CONTAINED_ABORT: i64 = -2000;   // (never a status: a contained worker's failure)
+
+struct Worker {
+    func: i64,
+    args: u64,
+    contained: bool,
+    state: i64 = 0,
+    aborted: bool = false,
+    msg: u64 = 0,
+    msglen: i64 = 0,
+}
+
+// A worker running, and what its start replaced.
+// tops: the data stacks its thunk took (gs_ir_thread_stacks), 0 before.
+struct Running { id: i64, floor: i64, cfloor: i64, ncatch: i64, contained: bool, tops: u64 = 0 }
+
+// A message in a queue: its queue and its node (next, size, then bytes).
+struct QItem { q: i64, node: u64, taken: bool = false }
+
+root struct Sched {
+    ws: Worker[>..] = [],
+    run: Running[>..] = [],   // the first nrun are running, innermost last
+    nrun: i64 = 0,
+    heap: i64 = 0,   // the bytes of HEAP_STACK in use
+    next_stk: i64 = 64,   // the first data stack no worker had (lower's NSTACKS before)
+    free_stks: i64[>..] = [],   // the first nfree are free
+    nfree: i64 = 0,
+    qlimit: i64[>..] = [],   // per queue (its data object holds its number + 1)
+    qcount: i64[>..] = [],
+    items: QItem[>..] = [],
+    lo: i64 = 0,   // the items before it are all taken
+}
+
+let THR_FUNCS: const u8[:][12] = [
+    "gs_ir_thread_spawn", "gs_ir_thread_stacks", "gs_ir_thread_stacks_free", "gs_thread_wait",
+    "gs_free_msg", "gs_ir_free", "gs_qinit", "gs_qput", "gs_qget", "gs_qpoll", "gs_qlimit",
+    "gs_qfree",
+];
+
+fn thr_has(name: const u8[:]) -> bool {
+    for f in THR_FUNCS {
+        if f == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// n bytes of the host's memory, zeroed; 0 when it is full.
+fn halloc(m: ir::Machine&, ts: Sched&, n: i64) -> u64 {
+    var size = n;
+    if size < 8 {
+        size = 8;
+    }
+    size = (size + 15) / 16 * 16;
+    if ts.heap + size > ir::DSTK_SPAN {
+        return 0;
+    }
+    let a = ((ir::DSTK_BASE + HEAP_STACK * ir::DSTK_SPAN + ts.heap) as! u64);
+    if !ir::ensure(m, a, size) {
+        return 0;
+    }
+    ts.heap += size;
+    for i in 0..size {
+        ir::wr(m, a + (i as! u64), 0);
+    }
+    return a;
+}
+
+fn hcopy(m: ir::Machine&, to: u64, from: u64, n: i64) {
+    for i in 0..n {
+        ir::wr(m, to + (i as! u64), ir::rd(m, from + (i as! u64)));
+    }
+}
+
+// The thread running now: -1 for main.
+fn current(ts: Sched&) -> i64 {
+    return if ts.nrun > 0 {
+        ts.run[ts.nrun - 1].id
+    } else {
+        -1
+    };
+}
+
+// Starts pending worker id above the frames there are: the call that
+// needed it runs again once it ends.
+fn start_worker(m: excl ir::Machine&, h: Host&, ts: Sched&, id: i64) -> Served {
+    let w = ts.ws[id];
+    let r = Running { id: id, floor: m.floor, cfloor: h.cfloor, ncatch: h.ncatch, contained: h.contained };
+    if ts.nrun < ts.run.len {
+        ts.run[ts.nrun] = r;
+    } else {
+        ts.run.push(r);
+    }
+    ts.nrun++;
+    ts.ws[id].state = T_RUNNING;
+    m.floor = m.frames.len;
+    h.cfloor = h.ncatch;
+    h.contained = w.contained;
+    m.tmp.clear();
+    m.tmp.push(w.args);
+    let c = ir::enter(m, w.func);
+    if c != 0 {
+        return fail_msg(excl m, h, "be/ir host: a worker's thunk cannot start", 0, 0);
+    }
+    return Served { ended: false, status: 0, retry: true };
+}
+
+// The running worker's end: returned, or aborted with h.cmsg (contained).
+fn end_worker(m: excl ir::Machine&, h: Host&, ts: Sched&, aborted: bool) {
+    ts.nrun--;
+    let r = ts.run[ts.nrun];
+    while m.frames.len > m.floor {
+        let fr = m.frames.pop();
+        m.regs.resize(fr.base);
+        m.mem.resize(fr.sp);
+    }
+    m.floor = r.floor;
+    h.cfloor = r.cfloor;
+    h.ncatch = r.ncatch;
+    h.contained = r.contained;
+    ts.ws[r.id].state = T_DONE;
+    if r.tops != 0 {
+        // (An abort skipped the thunk's own gs_ir_thread_stacks_free.)
+        free_stacks(m, ts, r.tops);
+    }
+    if aborted {
+        ts.ws[r.id].aborted = true;
+        let n = h.cmsg.len - h.cmsg_from;
+        let a = halloc(m, ts, n);
+        if a != 0 {
+            for i in 0..n {
+                ir::wr(m, a + (i as! u64), h.cmsg[h.cmsg_from + i]);
+            }
+            ts.ws[r.id].msg = a;
+            ts.ws[r.id].msglen = n;
+        }
+    }
+}
+
+// The first worker still pending, -1 if none.
+fn first_pending(ts: Sched&) -> i64 {
+    for i in 0..ts.ws.len {
+        if ts.ws[i].state == T_PENDING {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn queue_no(m: ir::Machine&, q: u64) -> i64 {
+    return (ir::load_bytes(m, q, 8) as! i64) - 1;
+}
+
+// The first message waiting in queue k, as an index of ts.items, or -1.
+fn first_item(ts: Sched&, k: i64) -> i64 {
+    for i in ts.lo..ts.items.len {
+        if !ts.items[i].taken && ts.items[i].q == k {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn take_item(ts: Sched&, i: i64) -> u64 {
+    ts.items[i].taken = true;
+    ts.qcount[ts.items[i].q] -= 1;
+    let n = ts.items[i].node;
+    while ts.lo < ts.items.len && ts.items[ts.lo].taken {
+        ts.lo++;
+    }
+    return n;
+}
+
+// Gives back the data stacks whose tops are at t (gs_ir_thread_stacks').
+fn free_stacks(m: ir::Machine&, ts: Sched&, t: u64) {
+    let n = ir::load_bytes(m, t - 8, 8) as! i64;
+    for i in 0..n {
+        let top = ir::load_bytes(m, t + ((i * 8) as! u64), 8) as! i64;
+        let k = (top - ir::DSTK_BASE) / ir::DSTK_SPAN;
+        // Its bytes zeroed for the next worker, as fresh memory is.
+        let o = m.doff[k];
+        for j in 0..m.dcap[k] {
+            m.dmem[o + j] = 0;
+        }
+        if ts.nfree < ts.free_stks.len {
+            ts.free_stks[ts.nfree] = k;
+        } else {
+            ts.free_stks.push(k);
+        }
+        ts.nfree++;
+    }
+}
+
+fn thr_serve(m: excl ir::Machine&, h: Host&, ts: Sched&, name: const u8[:], a: const u64[:], res: u64[>..]&) -> Served {
+    if name == "gs_ir_thread_spawn" {
+        let size = a[2] as! i64;
+        let f = ir::func_at(a[0]);
+        let args = halloc(m, ts, size);
+        if f < 0 || args == 0 || (size > 0 && !in_mem(m, a[1], size)) {
+            return fail_msg(excl m, h, "be/ir host: a worker cannot spawn", 0, 0);
+        }
+        hcopy(m, args, a[1], size);
+        res.push(ts.ws.len as! u64);
+        ts.ws.push(Worker { func: f, args: args, contained: a[3] != 0 });
+        return go_on();
+    }
+    if name == "gs_ir_thread_stacks" {
+        let n = a[0] as! i64;
+        let t = halloc(m, ts, (n + 1) * 8);
+        if t == 0 {
+            return fail_msg(excl m, h, "be/ir host: no room for a worker's data stacks", 0, 0);
+        }
+        for i in 0..n {
+            var k = -1;
+            if ts.nfree > 0 {
+                ts.nfree--;
+                k = ts.free_stks[ts.nfree];
+            } else {
+                k = ts.next_stk;
+                ts.next_stk++;
+            }
+            if k >= HEAP_STACK {
+                return fail_msg(excl m, h, "be/ir host: no data stacks left for a worker", 0, 0);
+            }
+            ir::store_bytes(m, t + 8 + ((i * 8) as! u64), 8, (ir::DSTK_BASE + k * ir::DSTK_SPAN) as! u64);
+        }
+        ir::store_bytes(m, t, 8, a[0]);
+        if ts.nrun > 0 {
+            ts.run[ts.nrun - 1].tops = t + 8;
+        }
+        res.push(t + 8);
+        return go_on();
+    }
+    if name == "gs_ir_thread_stacks_free" {
+        if ts.nrun > 0 && ts.run[ts.nrun - 1].tops == a[0] {
+            ts.run[ts.nrun - 1].tops = 0;
+        }
+        free_stacks(m, ts, a[0]);
+        return go_on();
+    }
+    if name == "gs_thread_wait" {
+        let id = a[0] as! i64;
+        if id < 0 || id >= ts.ws.len || id == current(ts) {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail_msg(excl m, h, err_msg(if id == current(ts) {
+                9
+            } else {
+                8
+            }), a[3], a[4]);
+        }
+        let st = ts.ws[id].state;
+        if st == T_PENDING {
+            return start_worker(excl m, h, ts, id);
+        }
+        if st == T_RUNNING {
+            return fail_msg(excl m, h, "be/ir host: threads that wait on each other", 0, 0);
+        }
+        if a[1] != 0 {
+            ir::store_bytes(m, a[1], 8, ts.ws[id].msg);
+            ir::store_bytes(m, a[2], 8, ts.ws[id].msglen as! u64);
+            ts.ws[id].msg = 0;
+            ts.ws[id].msglen = 0;
+        }
+        res.push(if ts.ws[id].aborted {
+            0
+        } else {
+            1
+        });
+        return go_on();
+    }
+    if name == "gs_free_msg" || name == "gs_ir_free" || name == "gs_qfree" {
+        return go_on();
+    }
+    if name == "gs_qinit" {
+        ir::store_bytes(m, a[0], 8, (ts.qlimit.len + 1) as! u64);
+        ts.qlimit.push(9223372036854775807);
+        ts.qcount.push(0);
+        return go_on();
+    }
+    if name == "gs_qlimit" {
+        let n = a[1] as! i64;
+        if n <= 0 {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail_msg(excl m, h, err_msg(16), a[2], a[3]);
+        }
+        ts.qlimit[queue_no(m, a[0])] = n;
+        return go_on();
+    }
+    if name == "gs_qput" {
+        let k = queue_no(m, a[0]);
+        let size = a[2] as! i64;
+        if ts.qcount[k] >= ts.qlimit[k] {
+            res.push(0);
+            return go_on();
+        }
+        let nd = halloc(m, ts, 16 + size);
+        if nd == 0 || (size > 0 && !in_mem(m, a[1], size)) {
+            return fail_msg(excl m, h, "be/ir host: no room for a queue's message", 0, 0);
+        }
+        ir::store_bytes(m, nd + 8, 8, a[2]);
+        hcopy(m, nd + 16, a[1], size);
+        ts.items.push(QItem { q: k, node: nd });
+        ts.qcount[k] += 1;
+        res.push(1);
+        return go_on();
+    }
+    if name == "gs_qget" || name == "gs_qpoll" {
+        let k = queue_no(m, a[0]);
+        let i = first_item(ts, k);
+        if i >= 0 {
+            res.push(take_item(ts, i));
+            return go_on();
+        }
+        if name == "gs_qpoll" {
+            res.push(0);
+            return go_on();
+        }
+        let p = first_pending(ts);
+        if p >= 0 {
+            return start_worker(excl m, h, ts, p);
+        }
+        return fail_msg(excl m, h, "be/ir host: a qget no thread can ever answer", 0, 0);
+    }
+    return fail_msg(excl m, h, "be/ir host: an unknown thread call", 0, 0);
+}

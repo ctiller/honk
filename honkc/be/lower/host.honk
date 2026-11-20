@@ -15,6 +15,7 @@ import math;
 import .hostx;
 import .hostx3;
 import .stk;
+import .hostthr;
 
 let EXIT_RUNTIME_ERROR: i64 = 70;
 let EXIT_CALLED: i64 = -1000;   // (never a status: gs_exit's own status is kept)
@@ -57,7 +58,8 @@ let ERR_MSGS: const u8[:][22] = [
 // What a host call came to: go on, or the program ended with a status.
 // What a host call came to: go on, the program ended with a status, or a
 // failure went to a catch frame (`with Abort`, `with Check`).
-struct Served { ended: bool, status: i64, thrown: bool = false }
+// retry: the call runs again (a worker started that it waits for).
+struct Served { ended: bool, status: i64, thrown: bool = false, retry: bool = false }
 
 fn go_on() -> Served {
     return Served { ended: false, status: 0 };
@@ -84,6 +86,10 @@ root struct Host {
     stk_limit: i64 = -1,   // the frames calls may take (stk.honk), -1 until set
     budgets: i64[>..] = [],   // per program budget entered: frames then, the limit and max_frames before
     nbudget: i64 = 0,   // the entries of budgets in use (three each)
+    cfloor: i64 = 0,   // the running thread's first catch frame (hostthr.honk)
+    contained: bool = false,   // whether that thread is a contained worker
+    cmsg: u8[>..] = [],   // a contained worker's failure, as gs_fail keeps it: from cmsg_from
+    cmsg_from: i64 = 0,
 }
 
 fn fail_kind(h: Host&, k: i64, a: i64, b: i64, c: i64) {
@@ -100,7 +106,7 @@ fn throw_to(m: excl ir::Machine&, h: Host&, msg: const u8[:]) -> bool / { ir::Ir
     var at = -1;
     if h.kind != 0 {
         var i = h.ncatch - 1;
-        while i >= 0 && at < 0 {
+        while i >= h.cfloor && at < 0 {
             if h.catches[i].check {
                 at = i;
             }
@@ -108,7 +114,7 @@ fn throw_to(m: excl ir::Machine&, h: Host&, msg: const u8[:]) -> bool / { ir::Ir
         }
     }
     var j = h.ncatch - 1;
-    while j >= 0 && at < 0 {
+    while j >= h.cfloor && at < 0 {
         if !h.catches[j].check {
             at = j;
         }
@@ -178,15 +184,23 @@ fn fail_msg(m: excl ir::Machine&, h: Host&, msg: const u8[:], file: u64, line: u
     if throw_to(excl m, h, msg) {
         return Served { ended: false, status: 0, thrown: true };
     }
-    h.err.append("honk runtime error: ");
-    h.err.append(msg);
+    var t: u8[>..] = [];
+    t.append(msg);
     if file != 0 {
-        h.err.append(" (");
-        c_text(m, file, h.err);
-        format(h.err, f":{(line as! u32) as! i32})\n");
-    } else {
-        h.err.push('\n');
+        t.append(" (");
+        c_text(m, file, t);
+        format(t, f":{(line as! u32) as! i32})");
     }
+    if h.contained {
+        // A contained worker's (gs_fail): its message without the lead and
+        // the newline, for thread_wait.
+        h.cmsg_from = h.cmsg.len;
+        h.cmsg.append(t);
+        return Served { ended: true, status: CONTAINED_ABORT };
+    }
+    h.err.append("honk runtime error: ");
+    h.err.append(t);
+    h.err.push('\n');
     return Served { ended: true, status: EXIT_RUNTIME_ERROR };
 }
 
@@ -622,6 +636,7 @@ fn run_program(out: u8[>..]&, err: u8[>..]&, fuel: i64) -> Outcome / { ir::Ir } 
     var res: u64[>..] = [];
     var h = Host {};
     var xs = XState {};   // spec code's exact numbers (hostx.honk)
+    var ts = Sched {};   // workers and queues (hostthr.honk)
     var steps = 0;
     loop {
         if steps >= fuel {
@@ -629,6 +644,10 @@ fn run_program(out: u8[>..]&, err: u8[>..]&, fuel: i64) -> Outcome / { ir::Ir } 
         }
         steps++;
         let code = ir::step(excl m);
+        if code == ir::RUN_RETURNED && m.frames.len > 0 {
+            end_worker(excl m, h, ts, false);
+            continue;
+        }
         if code == ir::RUN_RETURNED {
             let st = if m.tmp.len > 0 {
                 (m.tmp[0] as! i64) & 255
@@ -646,13 +665,22 @@ fn run_program(out: u8[>..]&, err: u8[>..]&, fuel: i64) -> Outcome / { ir::Ir } 
             res.clear();
             var args: u64[>..] = [];
             args.append(m.tmp);
-            let s = serve(excl m, h, xs, name, args, res, out);
+            let s = if thr_has(name) {
+                thr_serve(excl m, h, ts, name, args, res)
+            } else {
+                serve(excl m, h, xs, name, args, res, out)
+            };
+            if s.ended && s.status == CONTAINED_ABORT {
+                end_worker(excl m, h, ts, true);
+                continue;
+            }
             if s.ended {
                 err.append(h.err);
                 return Outcome { status: s.status, code: ir::RUN_RETURNED };
             }
-            if s.thrown {
-                // A catch frame took the failure: m is where it resumes.
+            if s.thrown || s.retry {
+                // A catch frame took the failure: m is where it resumes; or
+                // a worker the call waits for runs first.
                 continue;
             }
             for k in 0..n.results.n {
@@ -673,6 +701,10 @@ fn run_program(out: u8[>..]&, err: u8[>..]&, fuel: i64) -> Outcome / { ir::Ir } 
             fail_kind(h, 7, 0, 0, 0);
             let s = fail_msg(excl m, h, "native call stack overflow", 0, 0);
             if s.thrown {
+                continue;
+            }
+            if s.status == CONTAINED_ABORT {
+                end_worker(excl m, h, ts, true);
                 continue;
             }
             err.append(h.err);

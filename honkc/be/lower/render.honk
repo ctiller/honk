@@ -28,6 +28,7 @@ import .adt;
 import .fv;
 import .img;
 import .rel;
+import .rimg;
 
 // Whether types a and b are one type: the same id, or the same struct or
 // enum instance, or the same scalar.
@@ -212,6 +213,10 @@ fn render_scalar(cur: i64, v: i64, t: i64) {
 fn type_name(t: i64) -> const u8[:] {
     var name: u8[>..] = [];
     d0::dump_type(name, t);
+    return strip_inst(name);
+}
+
+fn strip_inst(name: const u8[:]) -> const u8[:] {
     var out: u8[>..] = [];
     var i = 0;
     while i < name.len {
@@ -232,17 +237,121 @@ fn type_name(t: i64) -> const u8[:] {
     return core::text(core::intern(out));
 }
 
-// Writes the text of the value of type t at address a; depth bounds the
-// nesting this renders inline.
+// Writes the text of the value of type t at address a. A struct or ADT
+// met again inside its own text (a type reaching itself through
+// references) is rendered by a call of its render function (cg's
+// render_fn), each level by a call of its own.
 fn render_at(cur: i64, a: i64, t0: i64, nested: bool, depth: i64) {
-    if depth > 12 {
-        unsupported("text of a value nested this deep (a recursive type)");
+    if depth > 64 {
+        unsupported("text of a value nested this deep");
         return;
     }
     let t = strip(t0);
     let hook = fmt_spec_for(t0);
     if hook >= 0 {
         user_format(cur, a, t0, hook);
+        return;
+    }
+    if !is_nominal(t) {
+        render_inline(cur, a, t, nested, depth);
+        return;
+    }
+    for r in lower::Lw::rnd() {
+        if same_type(r, t) {
+            let as_ = slot(8);
+            store_slot(as_, a);
+            let csp = callee_sp();
+            let ts = if lower::Lw::sc().tstk >= 0 {
+                load_slot(lower::Lw::sc().tstk, be::Ty.I64)
+            } else {
+                k64(0)
+            };
+            store_slot(cur, call1(render_fn(t), [csp, load_slot(cur, be::Ty.I64), load_slot(as_, be::Ty.I64), ts]));
+            return;
+        }
+    }
+    let mark = lower::Lw::rnd().len;
+    lower::Lw::rnd().push(t);
+    render_inline(cur, a, t, nested, depth);
+    lower::Lw::trim_rnd(mark);
+}
+
+// A struct, an ADT or a variant: what a value can reach itself through.
+fn is_nominal(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Struct s => {
+            return true;
+        },
+        Enum e => {
+            return !is_tag_only(t);
+        },
+        Variant v => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The render function of type t in the text being written (its own
+// formats are that call's): (stacks, at, value, the text's stack) -> the
+// end of its text. Declared once, its body after the specs.
+fn render_fn(t: i64) -> i64 {
+    let c = lower::Lw::sc().tcall;
+    var i = 0;
+    while i < lower::Lw::rfn().len {
+        if same_type(lower::Lw::rfn()[i], t) && lower::Lw::rfn()[i + 1] == c {
+            return lower::Lw::rfn()[i + 2];
+        }
+        i += 3;
+    }
+    var name: u8[>..] = [];
+    format(name, f"gs_render{lower::Lw::rfn().len / 3}");
+    let f = ir::declare_func(name, ir::sig([be::Ty.I64, be::Ty.I64, be::Ty.I64, be::Ty.I64], [be::Ty.I64]));
+    lower::Lw::rfn().push(t);
+    lower::Lw::rfn().push(c);
+    lower::Lw::rfn().push(f);
+    return f;
+}
+
+// The render functions' bodies (more may be asked for on the way).
+fn lower_render_funcs() {
+    var i = 0;
+    while i < lower::Lw::rfn().len {
+        let t = lower::Lw::rfn()[i];
+        let f = lower::Lw::rfn()[i + 2];
+        let entry = open_body(f);
+        lower::Lw::sc().cur = -1;
+        lower::Lw::sc().tcall = lower::Lw::rfn()[i + 1];
+        let cs = slot(8);
+        store_slot(cs, ir::param(entry, 1));
+        let ts = slot(8);
+        store_slot(ts, ir::param(entry, 3));
+        lower::Lw::sc().tstk = ts;
+        let as_ = slot(8);
+        store_slot(as_, ir::param(entry, 2));
+        // A value whose references lead back into it runs the native
+        // stack out here, safely (language §3.7, §9.3).
+        rt_call("gs_stack_check", [], 0);
+        lower::Lw::trim_rnd(0);
+        lower::Lw::rnd().push(t);
+        render_inline(cs, load_slot(as_, be::Ty.I64), t, true, 0);
+        lower::Lw::trim_rnd(0);
+        if !is_dead() {
+            ir::ret([load_slot(cs, be::Ty.I64)]);
+            lower::Lw::sc().dead = true;
+        }
+        finish_body();
+        lower::Lw::sc().tcall = -1;
+        lower::Lw::sc().tstk = -1;
+        i += 3;
+    }
+}
+
+fn render_inline(cur: i64, a: i64, t: i64, nested: bool, depth: i64) {
+    if is_rimg(t) {
+        rimg_render(cur, a, t, depth);
         return;
     }
     let ty, sc = scalar(t);
@@ -328,7 +437,7 @@ fn render_variant(cur: i64, a: i64, adt: i64, vi: i64, depth: i64) {
     let en = core::Core::enuminsts()[ei].en;
     let vr = core::Core::variants()[core::at(core::Core::enums()[en].variants, vi)];
     if core::len(vr.fields) == 0 {
-        render_lit(cur, core::text(core::Core::enums()[en].name));
+        render_lit(cur, strip_inst(core::text(core::Core::enums()[en].name)));
         render_lit(cur, ".");
         render_lit(cur, core::text(vr.name));
         return;
