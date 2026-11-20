@@ -1,0 +1,232 @@
+// Thread globals and declaration defaults (honk0 typecheck/roots_exemplars.rs).
+// Split from tc_roots_exemplars.honk.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import front.clone_walk;
+import front.clone_named;
+import .tc_pool_sets;
+
+fn check_thread_globals(entry: i64) {
+    let seen = ex_set_new();
+    let namedtypes = 1099511627776 + ex_set_new();
+    let entry_sf = core::spec_at(entry).sf;
+    let entry_name = core::Core::functions()[entry_sf].name;
+    thread_rec(entry, entry_name, seen, namedtypes);
+}
+
+fn thread_rec(sp: i64, entry_name: i64, seen: i64, namedtypes: i64) {
+    let body = core::spec_at(sp).body;
+    if body < 0 {
+        return;
+    }
+    if !ex_set_insert(seen, sp) {
+        return;
+    }
+    thread_walk(body, entry_name, seen, namedtypes);
+}
+
+// A root owner named by a type reached from a worker is an error.
+fn thread_named_array(n: i64, a: i64, entry_name: i64) {
+    let owner = core::Core::vardefs()[a].component_owner;
+    if owner >= 0 && !core::Core::vardefs()[owner].is_global {
+        let oname = core::Core::vardefs()[owner].name;
+        error(n, core::intern(f"thread programs cannot copy root {core::text(oname)} (named by a type reached from worker {core::text(entry_name)}); construct worker-local state instead"));
+    }
+}
+
+fn thread_walk(n: i64, entry_name: i64, seen: i64, namedtypes: i64) {
+    // Workers share the globals, root ones included; no global is copied
+    // (§11.2, §3.4).
+    clone::node_named_arrays(n, namedtypes) {
+        a, is_index => thread_named_array(n, a, entry_name)
+    };
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            let g = core::Core::nodes()[n].vdef;
+            if g >= 0 && core::Core::vardefs()[g].is_global && core::Core::vardefs()[g].ty >= 0 {
+                let gt = core::Core::vardefs()[g].ty;
+                if class_of(gt) != core::SizeClass.Root && !is_flat(gt) && !static_views_only(g) {
+                    let var_str = if core::Core::vardefs()[g].is_var {
+                        " and is a var"
+                    } else {
+                        ""
+                    };
+                    error(n, core::intern(f"thread programs may access only flat globals, and `let` globals whose references lead only to static data (§11.2): {core::text(x.name)} holds references{var_str} (reached from worker {core::text(entry_name)})"));
+                }
+            }
+        },
+        _ => {},
+    }
+    let ci = core::Core::nodes()[n].call_info;
+    if ci >= 0 {
+        let cspec = core::Core::callinfos()[ci].spec_;
+        if cspec >= 0 {
+            let csf = core::spec_at(cspec).sf;
+            if core::Core::functions()[csf].is_extern {
+                let fileidx = core::Core::functions()[csf].line.file_idx;
+                let pkgidx = core::file_pkg_at(fileidx);
+                if core::Core::packages()[pkgidx].main_thread_only {
+                    let path = core::text(core::source_name(fileidx));
+                    let stem = file_stem(path);
+                    let qname = core::Core::functions()[csf].qname;
+                    error(n, core::intern(f"{stem} runs on the main thread only: {core::text(qname)} is reached from worker {core::text(entry_name)}"));
+                }
+            }
+            thread_rec(cspec, entry_name, seen, namedtypes);
+        }
+        let dispatch = core::Core::callinfos()[ci].dispatch;
+        for i in 0..core::len(dispatch) {
+            thread_rec(core::at(dispatch, i), entry_name, seen, namedtypes);
+        }
+        let fmts = core::Core::callinfos()[ci].fmt_specs;
+        for i in 0..core::len(fmts) {
+            thread_rec(core::Core::pairs()[core::at(fmts, i)].b, entry_name, seen, namedtypes);
+        }
+    }
+    clone::run_children(n) {
+        c => thread_walk(c, entry_name, seen, namedtypes)
+    };
+}
+
+// Path::file_stem: the last component without its extension.
+fn file_stem(path: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    for i in 0..path.len {
+        if path[i] == '/' {
+            start = i + 1;
+        }
+    }
+    var end: i64 = path.len;
+    var i = path.len - 1;
+    while i > start {
+        if path[i] == '.' {
+            end = i;
+            break;
+        }
+        i = i - 1;
+    }
+    return path[start..end];
+}
+
+fn scan_foreign_from(n: i64, names: i64, foreign: bool&) {
+    if foreign {
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        Return x => {
+            if x.from_ != 0 && !ex_set_has(names, x.from_) {
+                foreign = true;
+            }
+        },
+        FnDecl x => {
+            ex_set_insert(names, core::Core::functions()[x.v].name);
+            let body = core::Core::functions()[x.v].body;
+            if body >= 0 {
+                scan_foreign_from(body, names, foreign);
+            }
+            return;
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        c => scan_foreign_from(c, names, foreign)
+    };
+}
+
+// A non-generic function's parameter defaults, each checked against its
+// parameter's type at the declaration, whether or not a call omits it
+// (§7.1). Run after the calls, so a call leaving a parameter out reports
+// its default there first. A default that calls or constructs is checked
+// at the calls alone: what it calls may need a call's context (a
+// capability member, a handler, a cycle through defaults).
+fn check_decl_defaults() {
+    if core::error_count() > 0 {
+        return;
+    }
+    let nf = core::Core::functions().len;
+    for sf in 0..nf {
+        let f = core::Core::functions()[sf];
+        if f.is_nested || core::is_generic(f) || f.broken_sig {
+            continue;
+        }
+        let params = f.params;
+        for i in 0..core::len(params) {
+            let p = core::Core::params()[core::at(params, i)];
+            if p.default_val < 0 || p.ty < 0 || !call_free(p.default_val) {
+                continue;
+            }
+            check_decl_default(sf, i, p.default_val, p.ty);
+        }
+    }
+}
+
+fn check_decl_default(sf: i64, i: i64, def: i64, pty: i64) {
+    let pt = subst(pty);
+    var mi = matchinfo_default();
+    mi.sf = sf;
+    let env = param_default_env(mi);
+    let d = clone::clone_node(def, -1);
+    in_param_default(d, mi, env, i) {
+        var v = check_v(d, pt);
+        must_fit(v, d, pt);
+    };
+}
+
+// Whether n is built of literals, names and operators alone.
+fn call_free(n: i64) -> bool {
+    var simple = false;
+    match core::Core::nodes()[n].kind {
+        IntLit x => {
+            simple = true;
+        },
+        FltLit x => {
+            simple = true;
+        },
+        StrLit x => {
+            simple = true;
+        },
+        BoolLit x => {
+            simple = true;
+        },
+        NullLit => {
+            simple = true;
+        },
+        Ident x => {
+            simple = true;
+        },
+        Unary x => {
+            simple = true;
+        },
+        Binary x => {
+            simple = true;
+        },
+        AsCast x => {
+            simple = true;
+        },
+        Dot x => {
+            simple = true;
+        },
+        Index x => {
+            simple = true;
+        },
+        ArrayLit x => {
+            simple = true;
+        },
+        _ => {},
+    }
+    if !simple {
+        return false;
+    }
+    var all = true;
+    clone::children(n) {
+        c => if !call_free(c) {
+            all = false;
+        }
+    };
+    return all;
+}

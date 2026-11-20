@@ -1,0 +1,231 @@
+// Judging an index or slice against a length, the reasons a check is kept
+// (honk0 crates/honk0/src/bce/judge_cond.rs). Split from bce_judge_cond.honk.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import core.sym;
+import front.clone;
+import front.clone_walk;
+import core.core_ast;
+import core.core_ast_diag;
+import core.core_ast_display;
+import core.core_ast_surface;
+import core.core_ast_vec;
+import front.d0_expr;
+import front.d0_type;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain;
+import .bce_domain_terms;
+
+fn kept_in_checkfree(l: core::Line, why: i64) {
+    kept_in_checkfree_at(l, why, -1);
+}
+
+// kept_in_checkfree_at(l, why, what): what -1 for None; why and what are Strs.
+fn kept_in_checkfree_at(l: core::Line, why: i64, what: i64) {
+    var chosen = -1;
+    let spans = bce::Bc::checkfree_spans();
+    for i in 0..spans.len {
+        let sp = spans[i];
+        if span_has(sp, l) {
+            if chosen >= 0 {
+                if span_smaller(sp, spans[chosen]) {
+                    chosen = i;
+                }
+            } else {
+                chosen = i;
+            }
+        }
+    }
+    if chosen < 0 {
+        return;
+    }
+    let sf = core::Core::functions()[spans[chosen].sf];
+    let qname = sf.qname;
+    let property = if core::contains(sf.verified_props, core::intern("total")) {
+        "total"
+    } else {
+        "abortfree"
+    };
+    let body = core::surface_checkfree_body(qname);
+    var t: u8[>..] = [];
+    if spans[chosen].is_block {
+        format(t, f"a block verified({property}) fn {core::text(qname)} calls keeps a bounds check: {str_text(why)}");
+    } else if body >= 0 {
+        if what >= 0 {
+            format(t, f"{core::text(body)} keeps a bounds check: {str_text(what)}: {str_text(why)}");
+        } else {
+            format(t, f"{core::text(body)} keeps a bounds check: {str_text(why)}");
+        }
+    } else {
+        format(t, f"verified({property}) fn {core::text(qname)} keeps a bounds check: {str_text(why)}");
+    }
+    let fails = bce::Bc::checkfree_fails();
+    for i in 0..fails.len {
+        let f = fails[i];
+        if f.line.file_idx == l.file_idx && f.line.line == l.line && str_text(f.why) == t[..] {
+            return;
+        }
+    }
+    fails.push(KeptCheck { line: l, why: str_of(t[..]) });
+}
+
+fn name_of_ix_arr(tid: i64) -> i64 {
+    if tid < 0 {
+        return 0;
+    }
+    let ix = core::Core::types()[tid].ix;
+    if ix < 0 {
+        return 0;
+    }
+    let arr = core::Core::typeindexes()[ix].arr;
+    if arr < 0 {
+        return 0;
+    }
+    return core::Core::vardefs()[arr].name;
+}
+
+// why_index_kept(x, obj, xt, lent, slack, into): obj and into are -1 for None; returns a Str.
+fn why_index_kept(x: i64, obj: i64, xt: Term, lent: Term, slack: i64, into: i64) -> i64 {
+    let xs = str_text(expr_text(x));
+    let arr_name = name_of_ix_arr(into);
+    var t: u8[>..] = [];
+    if !lent.ok {
+        if obj >= 0 {
+            format(t, f"the length of {str_text(expr_text(obj))} is not one the analysis tracks here");
+        } else {
+            format(t, f"the length of {core::text(arr_name)} is not one the analysis tracks here");
+        }
+        return str_of(t[..]);
+    }
+    let ty = core::Core::nodes()[x].expr_type;
+    let is_idx = ty >= 0 && core::is_index_t(core::Core::types()[ty]);
+    var viewlike = false;
+    match core::Core::nodes()[x].kind {
+        Index i => {
+            viewlike = true;
+        },
+        Dot d => {
+            viewlike = true;
+        },
+        Call c => {
+            viewlike = true;
+        },
+        _ => {},
+    }
+    if viewlike && !is_idx {
+        format(t, f"{xs} is read out of an element, a field or a call result, whose value the analysis does not know; an index type (`u32 in a`) for what is stored there carries it (§3.11)");
+        return str_of(t[..]);
+    }
+    if !xt.ok {
+        var is_ident = false;
+        match core::Core::nodes()[x].kind {
+            Ident i => {
+                is_ident = true;
+            },
+            _ => {},
+        }
+        var is_u64 = false;
+        if ty >= 0 {
+            match core::Core::types()[ty].kind {
+                PrimInt p => {
+                    is_u64 = p.v == core::IntStorage.U64;
+                },
+                _ => {},
+            }
+        }
+        if is_ident && is_u64 {
+            format(t, f"{xs} is a u64 variable, which the analysis does not track; an i64 or an index type is");
+            return str_of(t[..]);
+        }
+        // Nothing the analysis tracks bounds it (proofs §4.2: a fact holds
+        // while the places it reads are unchanged).
+        let rel = if slack < 0 {
+            " < "
+        } else {
+            " <= "
+        };
+        if obj >= 0 {
+            format(t, f"nothing shows {xs}{rel}{str_text(expr_text(obj))}.len");
+        } else {
+            format(t, f"nothing shows {xs}{rel}{core::text(arr_name)}.len");
+        }
+        return str_of(t[..]);
+    }
+    if !query(zero(), xt.b, xt.off) {
+        format(t, f"nothing shows {xs} >= 0");
+        return str_of(t[..]);
+    }
+    let rel = if slack < 0 {
+        " < "
+    } else {
+        " <= "
+    };
+    var against: u8[>..] = [];
+    if obj >= 0 {
+        format(against, f"{str_text(expr_text(obj))}.len");
+    } else {
+        format(against, f"{core::text(arr_name)}.len");
+    }
+    if is_idx && obj >= 0 {
+        let t_arr = name_of_ix_arr(ty);
+        // An instance's pool is reached by calling its member.
+        var shown: u8[>..] = [];
+        shown.append(core::text(t_arr));
+        for i in 0..core::display_len() {
+            if core::display_from(i) == t_arr {
+                let to = core::text(core::display_to(i));
+                var dot = -1;
+                for k in 0..to.len {
+                    if dot < 0 && to[k] == '.' {
+                        dot = k;
+                    }
+                }
+                if dot >= 0 {
+                    shown.resize(0);
+                    format(shown, f"{to[..dot]}::{to[dot + 1..]}()");
+                }
+                break;
+            }
+        }
+        format(t, f"nothing shows {xs}{rel}{against[..]}; {xs} is a {str_text(type_name(ty))}, so showing `{str_text(expr_text(obj))}.len >= {shown[..]}.len` where neither changes after it would settle it");
+        return str_of(t[..]);
+    }
+    format(t, f"nothing shows {xs}{rel}{against[..]}");
+    return str_of(t[..]);
+}
+
+fn why_slice_kept(se: i64, obj: i64, lent: Term, lot: Term, hit: Term) -> i64 {
+    var t: u8[>..] = [];
+    if !lent.ok {
+        format(t, f"the length of {str_text(expr_text(obj))} is not one the analysis tracks here");
+    } else if !lot.ok || !hit.ok {
+        t.append("the analysis cannot relate the slice's bounds to the length");
+    } else if !query(zero(), lot.b, lot.off) {
+        t.append("nothing shows the lower bound >= 0");
+    } else if !query(lot.b, hit.b, sat_sub(hit.off, lot.off)) {
+        t.append("nothing shows the lower bound <= the upper bound");
+    } else {
+        format(t, f"nothing shows the upper bound <= {str_text(expr_text(obj))}.len");
+    }
+    return str_of(t[..]);
+}
+
+// checkfree_error: the CheckFree failures as errors; honk0 returns a CompileError
+// whose diags the caller extends the program's diagnostics with.
+fn checkfree_error() {
+    let fails = bce::Bc::checkfree_fails();
+    for i in 0..fails.len {
+        let f = fails[i];
+        let why = core::display_names(core::intern(str_text(f.why)));
+        var d = core::diag_new(f.line.file_idx, f.line.line, f.line.col, why);
+        d.text = core::diagnostic_text(d, true);
+        core::Core::diagnostics().push(d);
+    }
+}
