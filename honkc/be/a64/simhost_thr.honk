@@ -1,0 +1,242 @@
+// Threads and typed queues on the simulator (the runtime calls be/lower's
+// thr.honk makes; the C runtime's threads.rs), scheduled as be/lower's
+// host schedules them on the interpreter (hostthr.honk): one thread at a
+// time, a schedule the language allows (§11.2). A spawned worker waits
+// until a thread_wait on it or a qget on an empty queue needs it; then
+// the registers are saved with pc at the call's HLT and the worker's
+// thunk runs on a stack of its own, its catch frames from the ones there
+// are (Host.cfloor); when it returns (THREAD_RET), or a contained one
+// fails, the registers come back and the call that needed it runs again.
+// Memory the C runtime would allocate comes from the host's heap.
+namespace a64host;
+import demand.be_a64_host;
+import be.a64.sim;
+import .simhost;
+import .simhost_rt;
+
+// Starts pending worker id: the call that needed it runs again once it ends.
+fn start_worker(s: a64sim::Sim&, h: Host&, id: i64) -> i64 {
+    let w = h.ws[id];
+    let r = Running {
+        id: id, cfloor: h.cfloor, ncatch: h.ncatch, contained: h.contained, lo: h.lo, hi: h.hi, limit: h.limit,
+        nstk: h.nstk,
+    };
+    s.pc -= 4;
+    save_ctx(s, h.run_ctx, h.nrun * CTX);
+    if h.nrun < h.run.len {
+        h.run[h.nrun] = r;
+    } else {
+        h.run.push(r);
+    }
+    h.nrun++;
+    h.ws[id].state = T_RUNNING;
+    h.cfloor = h.ncatch;
+    h.contained = w.contained;
+    let base = take_va(s, h, THREAD_STACK, 0);
+    h.lo = base;
+    h.hi = base + (THREAD_STACK as! u64);
+    h.limit = h.lo + HEADROOM;
+    s.sp = h.hi;
+    s.x[0] = w.args;
+    s.x[30] = THREAD_RET;
+    s.pc = w.entry;
+    return JUMPED;
+}
+
+// The running worker's end: returned, or failed with its message in
+// h.cmsg (a contained one).
+fn end_worker(s: a64sim::Sim&, h: Host&, aborted: bool) {
+    h.nrun--;
+    let r = h.run[h.nrun];
+    load_ctx(s, h.run_ctx, h.nrun * CTX);
+    h.cfloor = r.cfloor;
+    h.ncatch = r.ncatch;
+    h.contained = r.contained;
+    h.lo = r.lo;
+    h.hi = r.hi;
+    h.limit = r.limit;
+    h.nstk = r.nstk;
+    h.ws[r.id].state = T_DONE;
+    if aborted {
+        h.ws[r.id].aborted = true;
+        let n = h.cmsg.len - h.cmsg_from;
+        let a = halloc(h, n);
+        if a != 0 && a64sim::put_bytes(s, a, h.cmsg[h.cmsg_from..]) {
+            h.ws[r.id].msg = a;
+            h.ws[r.id].msglen = n;
+        }
+    }
+}
+
+fn first_pending(h: Host&) -> i64 {
+    for i in 0..h.ws.len {
+        if h.ws[i].state == T_PENDING {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The thread running now: -1 for main.
+fn current(h: Host&) -> i64 {
+    return if h.nrun > 0 {
+        h.run[h.nrun - 1].id
+    } else {
+        -1
+    };
+}
+
+// The queue whose data object is at q (its number + 1 there), or -1.
+fn queue_no(s: a64sim::Sim&, h: Host&, q: u64) -> i64 {
+    if !a64sim::mapped(s, q, 8) {
+        return -1;
+    }
+    let k = (a64sim::read(s, q, 8) as! i64) - 1;
+    return if k >= 0 && k < h.qlimit.len {
+        k
+    } else {
+        -1
+    };
+}
+
+// The first message waiting in queue k, as an index of h.items, or -1.
+fn first_item(h: Host&, k: i64) -> i64 {
+    for i in h.qlo..h.items.len {
+        if !h.items[i].taken && h.items[i].q == k {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn take_item(h: Host&, i: i64) -> u64 {
+    h.items[i].taken = true;
+    h.qcount[h.items[i].q] -= 1;
+    let n = h.items[i].node;
+    while h.qlo < h.items.len && h.items[h.qlo].taken {
+        h.qlo++;
+    }
+    return n;
+}
+
+// Serves the thread and queue functions (RT_NAMES from FIRST_THR).
+fn serve_thr(s: a64sim::Sim&, h: Host&, c: i64, a: const u64[:], res: u64[>..]&) -> i64 {
+    if c == 49 {
+        // gs_ir_thread_spawn(entry, args, size, contained)
+        let size = sx(a[2]);
+        let args = halloc(h, size);
+        if args == 0 || !copy(s, args, a[1], size) {
+            return host_fail(s, h, "a worker cannot spawn");
+        }
+        res.push(h.ws.len as! u64);
+        h.ws.push(Worker { entry: a[0], args: args, contained: a[3] != 0 });
+        return GO;
+    }
+    if c == 50 {
+        // gs_ir_thread_stacks(n, bytes): n data stacks' tops after a count
+        let n = sx(a[0]);
+        let bytes = sx(a[1]);
+        let t = halloc(h, (n + 1) * 8);
+        if t == 0 || n < 0 || bytes < 0 {
+            return host_fail(s, h, "no room for a worker's data stacks");
+        }
+        let base = take_va(s, h, n * bytes, 0);
+        a64sim::write(s, t, 8, a[0]);
+        for i in 0..n {
+            a64sim::write(s, t + 8 + ((i * 8) as! u64), 8, base + ((i * bytes) as! u64));
+        }
+        res.push(t + 8);
+        return GO;
+    }
+    if c == 51 || c == 53 || c == 54 || c == 61 {
+        // (Memory the host gave is not given back.)
+        return GO;
+    }
+    if c == 52 {
+        // gs_thread_wait(id, msg, len, file, line)
+        let id = sx(a[0]);
+        if id < 0 || id >= h.ws.len || id == current(h) {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail(s, h, lower::err_msg(if id >= 0 && id == current(h) {
+                9
+            } else {
+                8
+            }), a[3], a[4]);
+        }
+        let st = h.ws[id].state;
+        if st == T_PENDING {
+            return start_worker(s, h, id);
+        }
+        if st == T_RUNNING {
+            return host_fail(s, h, "threads that wait on each other");
+        }
+        if a[1] != 0 {
+            a64sim::write(s, a[1], 8, h.ws[id].msg);
+            a64sim::write(s, a[2], 8, h.ws[id].msglen as! u64);
+            h.ws[id].msg = 0;
+            h.ws[id].msglen = 0;
+        }
+        res.push(if h.ws[id].aborted {
+            0
+        } else {
+            1
+        });
+        return GO;
+    }
+    if c == 55 {
+        a64sim::write(s, a[0], 8, (h.qlimit.len + 1) as! u64);
+        h.qlimit.push(9223372036854775807);
+        h.qcount.push(0);
+        return GO;
+    }
+    let k = queue_no(s, h, a[0]);
+    if k < 0 {
+        return host_fail(s, h, "a queue it does not know");
+    }
+    if c == 60 {
+        let n = sx(a[1]);
+        if n <= 0 {
+            fail_kind(h, 0, 0, 0, 0);
+            return fail(s, h, lower::err_msg(16), a[2], a[3]);
+        }
+        h.qlimit[k] = n;
+        return GO;
+    }
+    if c == 56 {
+        // gs_qput(q, data, size)
+        let size = sx(a[2]);
+        if h.qcount[k] >= h.qlimit[k] {
+            res.push(0);
+            return GO;
+        }
+        let nd = halloc(h, 16 + size);
+        if nd == 0 || !copy(s, nd + 16, a[1], size) {
+            return host_fail(s, h, "no room for a queue's message");
+        }
+        a64sim::write(s, nd + 8, 8, a[2]);
+        h.items.push(QItem { q: k, node: nd });
+        h.qcount[k] += 1;
+        res.push(1);
+        return GO;
+    }
+    // gs_qget(q), gs_qpoll(q), gs_qwait(q, ms)
+    let i = first_item(h, k);
+    if i >= 0 {
+        res.push(take_item(h, i));
+        return GO;
+    }
+    if c == 58 {
+        res.push(0);
+        return GO;
+    }
+    let p = first_pending(h);
+    if p >= 0 {
+        return start_worker(s, h, p);
+    }
+    if c == 59 {
+        // No thread can answer within the wait: it times out.
+        res.push(0);
+        return GO;
+    }
+    return host_fail(s, h, "a qget no thread can ever answer");
+}
