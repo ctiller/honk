@@ -2,7 +2,8 @@
 
 `tests/errors_tc/return_const_parameter.honk`,
 `dispatch_result_writable.honk`, `dispatch_result_positions.honk` and
-`slice_move_source_shrink.honk` (all `tests/errors_tc/`) need honki to
+`slice_move_source_shrink.honk` (all `tests/errors_tc/`), and
+`tests/codegen/forward_adaptation.honk` (69:34), need honki to
 accept a callee such as `fn f(xs: const u8[:]) -> u8[:] { return xs; }`,
 which `docs/design/language/09.5-writability.md` (§9.5) allows: its
 result is read-only "if any return path is read-only"
