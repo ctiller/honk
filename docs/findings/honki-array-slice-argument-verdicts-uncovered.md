@@ -1,20 +1,20 @@
-# An array given for a slice parameter: call verdicts no case pins
+# Array-to-slice store summaries retain unrelated parameter roots
 
-An array reaching a slice parameter converts to `a[..]` (language §3.10,
-`docs/design/language/03.10-slices.md`). `honki/check/storesum.honk`
-(`outlives_store`) judges a callee's recorded store from such a
-parameter by where the array lies, as it judges `a[..]`. With
-`fn g(s: const u8[:], kept: Fragment[>..]&) { kept.push(Fragment {
-text: s[..1] }); }` and `kept` declared outside the block of `word`:
+`docs/design/language/03.10-slices.md` converts an array argument to a
+whole-array slice. `tests/errors_tc/array_slice_fixed_store_outlives_reject.honk`
+and its growing-array neighbor cover storing that view past its array's
+scope under §9.2. The reference checker rejects both, but points at the
+whole Fragment literal rather than its stored slice expression.
 
-* `g(word, kept)`, `word: u8[>..]` or `u8[5]`, is rejected at 3:15
-  ("storing a reference rooted at s, which does not outlive the
-  destination ... g is called with one rooted at word"). §9.2 Store
-  rejects it. Needs a reject case (the cycle form is
-  `tests/errors_tc/cycle_holder_backedge_outlives.honk`).
-* With the body `kept.push(Fragment { text: if s.len > 0 { "a" } else {
-  "b" } })`, or `fn g(s: Fragment[:], ...) { kept.push(s[0]); }` given
-  `frags: Fragment[>..]` holding static views, `honki` rejects the call
-  the same way, as it rejects the `word[..]` and `frags[..]` spellings:
-  the store summary records every parameter a stored value names. §9.2
-  accepts both. Needs an ok case before the summary may be narrowed.
+`tests/lifetimes/array_slice_argument_static_stores_ok.honk` chooses a
+static string using an array parameter's length, and
+`tests/lifetimes/array_slice_argument_static_fields_ok.honk` copies a
+holder of a static string out of an array parameter. Both use the result
+after the source array's block ends; their static views outlive it.
+The reference checker rejects both as storing a reference rooted at its
+array parameter, including with explicit slice arguments.
+
+Narrow `honki/check/storesum.honk` summaries to roots actually held in
+stored values: a scalar condition does not become a reference root, and
+a holder read preserves the roots of its fields. Keep the two outlives
+rejections when the stored view really does point into the source array.
