@@ -1,16 +1,18 @@
-# A type parameter accepts an explicit function argument
+# A function-value parameter accepts an explicit type argument it never calls
 
-`docs/design/language/07.1-declarations-and-generics.md` requires each
-explicit generic argument to bind as a type or function name according to
-its parameter. In `honki/check/generic.honk`, `infer_call` tries
-`fn_type_arg` for every position without checking that parameter's kind.
+`docs/design/language/07.1-declarations-and-generics.md` binds each
+explicit generic argument as a type or function name according to its
+parameter, and `docs/design/language/07.6-static-function-values.md` makes
+passing a non-function to a function-value parameter a compile-time error.
+`honki/check/generic.honk` (`infer_call`) now resolves an explicit argument
+to a type parameter as a type, and rejects a function name there
+(`tests/errors_tc/explicit_function_in_type_slot_reject.honk`). The
+opposite direction is still judged only where the callee calls `F`.
 
-An invented program defined `fn answer() -> i64 { 19 }` and
-`fn call<T>() -> i64 { 0 }`, then printed `call<answer>()`.
-Honki accepted it and printed 0 (exit 0), though `answer` is a function and
-`T` is a type parameter. The opposite mismatch, `call<i64>()` for
-`fn call<{F}>() -> i64 { F() }`, was rejected.
+An invented program declared `fn call<{F}>() -> i64 { 0 }` and printed
+`call<i64>()`: honki accepts it and prints 0 (exit 0). With the body
+`{ F() }` honki rejects it at the callee, 3:25, "type parameter F is bound
+to the type i64, not a function".
 
-Check the declared generic parameter's kind before resolving its explicit
-argument. `tests/errors_tc/explicit_function_in_type_slot_reject.honk`
-keeps the type parameter unused so later use cannot hide the missing check.
+Fix: reject a type argument to a braced parameter at the argument. No
+acceptance case pins this; a reject case with `F` unused is needed first.
