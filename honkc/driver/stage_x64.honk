@@ -1,0 +1,117 @@
+// The hidden `--backend x64` of `run` and `test` (stage_ir.honk's IR path
+// to machine code): the module be/lower makes (native) compiled by be/x64
+// into an ELF object, linked by the host C compiler with the C runtime's
+// object (as the C path links a program) and a small C unit of glue (the
+// be/lower functions demand/be_lower.honk names, and `main`), then run.
+namespace stage;
+import os;
+import be.ir.ir;
+import be.obj.obj;
+import be.obj.elf;
+import be.x64.x64;
+import be.x64.emit_obj;
+import cg.runtime;
+import .stage_state;
+import .stage_util;
+import .stage_tool;
+import .stage_process;
+
+// (No prefix: compile_module gives it to the undefined runtime functions too.)
+let X64_PREFIX: const u8[:] = "";
+
+// The glue unit: the runtime's header, the functions be/lower calls
+// that are static helpers there, and main.
+fn x64_glue(out: u8[>..]&) {
+    out.append("#define GS_SEPARATE_RUNTIME 1\n#define GS_RUNTIME_VERSION ");
+    rt::version(out);
+    out.append("\n");
+    rt::sections(["runtime.h"], out);
+    out.append("""
+        void gs_ir_memcpy(void *d, const void *s, int64_t n) { if (n > 0) memmove(d, s, (size_t)n); }
+        void gs_ir_memset(void *d, int64_t c, int64_t n) { if (n > 0) memset(d, (int)c, (size_t)n); }
+        int64_t gs_ir_f2iwrap(double d) { return gs_f2iwrap(d); }
+        int64_t gs_ir_f2ichk(double d, int f32, int64_t lo, int64_t hi, const char *t, const char *f, int l) {
+            return gs_f2ichk(d, f32, lo, hi, t, f, l);
+        }
+        uint64_t gs_ir_f2uchk(double d, int f32, const char *f, int l) { return gs_f2uchk(d, f32, f, l); }
+        void *gs_ir_dstack(int64_t n) {
+            void *p = calloc(1, (size_t)n);
+            if (!p) gs_panic("out of memory for the data stacks");
+            return p;
+        }
+        int64_t gs_main(void);
+        int main(int argc, char **argv) {
+            gs_rt_init(argc, argv, 1, 1, 0);
+            int64_t s = gs_main();
+            gs_rt_stats();
+            return (int)s;
+        }
+
+        """);
+}
+
+// Compiles the verified module of ir::Ir to an executable in dir and
+// runs it: its status and output, and whether it ran (else why).
+fn x64_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64, bool {
+    var o = obj::Obj {};
+    obj::init(o, obj::Machine.X86_64);
+    var m = x64::Module {};
+    var failed = false;
+    with Abort {
+        effect abort(msg) {
+            format(why, f"{lower::UNSUPPORTED}x64: {msg}");
+            failed = true;
+            unwind
+        }
+    } {
+        x64::compile_module(o, X64_PREFIX, x64::Alloc.Ra, m);
+    }
+    if failed {
+        return 0, false;
+    }
+    if m.ra_errors.len > 0 {
+        format(why, f"x64: the allocation does not check:\n{m.ra_errors}");
+        return 0, false;
+    }
+    var po: u8[>..] = [];
+    var pc: u8[>..] = [];
+    var exe: u8[>..] = [];
+    format(po, f"{dir}/prog.o");
+    format(pc, f"{dir}/glue.c");
+    format(exe, f"{dir}/prog");
+    if !obj::write(o, po) {
+        format(why, f"x64: cannot write {po}");
+        return 0, false;
+    }
+    var glue: u8[>..] = [];
+    x64_glue(glue);
+    if !write_all(pc, glue) {
+        format(why, f"x64: cannot write {pc}");
+        return 0, false;
+    }
+    var cc: u8[>..] = [];
+    var rt_obj: u8[>..] = [];
+    var cerr: u8[>..] = [];
+    if !find_cc(cc, cerr) || !runtime_object(cc, rt_obj, cerr) {
+        format(why, f"x64: no C toolchain: {cerr}");
+        return 0, false;
+    }
+    var a: const u8[:][>..] = [];
+    cc_program_args(a, cc, "-O1");
+    a.push(pc);
+    a.push(po);
+    a.push(rt_obj);
+    var fe: u8[>..] = [];
+    push_link_exe(a, cc, exe, fe);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = run_proc(a[..], "", so, se);
+    if st != 0 {
+        format(why, f"x64: linking failed:\n{so}{se}");
+        return 0, false;
+    }
+    var argv: i64[>..] = [];
+    argv.push(suite::str_of(exe));
+    let status = suite::run_bounded(dir, argv, 20, out, err);
+    return status, true;
+}
