@@ -22,18 +22,30 @@ import .call;
 import .rz;
 import .dump;
 import .fv;
+import .facts;
+import .img;
+import .vint;
+import .thr;
 
-fn lower_program(native: bool) / { core::Core, ir::Ir } {
+fn lower_program(native: bool, tiers: const i64[:]) / { core::Core, ir::Ir } {
     with Own(State {}) {
         lower::Lw::sc().native = native;
+        lower::Lw::tiers().append(tiers);
         with Abort {
             effect abort(msg) {
                 // Where the lowering was, for the message.
                 let n = lower::Lw::sc().last;
                 var at: u8[>..] = [];
-                if n >= 0 && !(msg.len >= UNSUPPORTED.len && msg[..UNSUPPORTED.len] == UNSUPPORTED) {
+                if n >= 0 {
+                    // (On a line of its own after an unsupported construct's
+                    // message, which the suite's tally reads alone.)
                     let l = core::Core::nodes()[n].line;
-                    format(at, f" (lowering spec {lower::Lw::sc().cur}, node {n} at line {l.line})");
+                    let sep: const u8[:] = if msg.len >= UNSUPPORTED.len && msg[..UNSUPPORTED.len] == UNSUPPORTED {
+                        "\n "
+                    } else {
+                        ""
+                    };
+                    format(at, f"{sep} (lowering spec {lower::Lw::sc().cur}, node {n} at line {l.line})");
                 }
                 abort(f"{msg}{at}")
             }
@@ -45,9 +57,10 @@ fn lower_program(native: bool) / { core::Core, ir::Ir } {
 
 // lower_program without the message's place, so that a failed check in
 // the lowering reports its own (a debugging aid, HONKC_IR_NOCATCH).
-fn lower_program_raw(native: bool) / { core::Core, ir::Ir } {
+fn lower_program_raw(native: bool, tiers: const i64[:]) / { core::Core, ir::Ir } {
     with Own(State {}) {
         lower::Lw::sc().native = native;
+        lower::Lw::tiers().append(tiers);
         lower_all();
     }
 }
@@ -87,6 +100,9 @@ fn lower_all() {
         }
         lower_globals();
         lower_entry();
+        lower_thunks();
+        lower_size_funcs();
+        lower_vint_funcs();
     }
 }
 
@@ -124,7 +140,7 @@ fn declare_spec(sp: i64) {
         } else if is_fat_ref(pt) {
             ps.push(be::Ty.I64);
             ps.push(be::Ty.I64);
-        } else if is_fixed(pt) || is_var_array(pt) {
+        } else if is_fixed(pt) || is_image(pt) {
             ps.push(be::Ty.I64);
         } else {
             unsupported(f"a parameter of type {type_desc(pt)}");
@@ -136,6 +152,7 @@ fn declare_spec(sp: i64) {
     format(name, f"s{sp}_{core::text(f.qname)}");
     let id = ir::declare_func(name, ir::sig(ps, rs));
     lower::Lw::spec_func()[sp] = id;
+    spec_facts(sp, id);
 }
 
 // Forgets the variables' slots of the last function.
@@ -148,6 +165,8 @@ fn reset_vars() {
     lower::Lw::trim_exits(0);
     lower::Lw::trim_saves(0);
     lower::Lw::sc().stknext = 0;
+    lower::Lw::sc().scope = 0;
+    lower::Lw::sc().selfbase = -1;
 }
 
 // Opens function f's body at its entry block; the entry's parameters
@@ -160,7 +179,14 @@ fn open_body(f: i64) -> i64 {
     for i in 0..sg.params.n {
         ir::block_param(entry, ir::Ir::tys()[sg.params.first + i]);
     }
-    ir::switch_to(entry);
+    // The entry stays open until finish_body, which puts the save slots
+    // Lw::einit() lists there and then jumps to body0.
+    let body0 = ir::create_block();
+    ir::switch_to(body0);
+    lower::Lw::sc().entry = entry;
+    lower::Lw::sc().body0 = body0;
+    lower::Lw::sc().dummy = -1;
+    lower::Lw::trim_einit(0);
     lower::Lw::sc().dead = false;
     lower::Lw::sc().sp = slot(8);
     store_slot(lower::Lw::sc().sp, ir::param(entry, 0));
@@ -328,6 +354,21 @@ fn lower_globals() {
                 continue;
             }
             let t = core::Core::vardefs()[d].ty;
+            if is_image(t) {
+                // Its image on its own stack; the data holds its address.
+                let stk = slot(8);
+                store_slot(stk, stack_at(k64(global_stack(d))));
+                let s = img_begin(stk, t);
+                here();
+                store_v(load_slot(s, be::Ty.I64), ir::data_addr(global_data(d), 0), 0);
+                let dd = Dst { kind: D_STACK, slot: s, ty: t, stk: stk };
+                if di < core::len(inits) {
+                    construct(core::at(inits, di), dd);
+                } else {
+                    img_zero(t, stk);
+                }
+                continue;
+            }
             let a = var_addr(d);
             if is_resz(t) {
                 let stk = stack_at(k64(global_stack(d)));
@@ -363,12 +404,15 @@ fn lower_entry() {
     if lower::Lw::sc().native {
         mem = rt_call("gs_ir_dstack", [k64(NSTACKS * sb)], 1);
     } else {
-        mem = ir::data_addr(lower::Lw::sc().gs_dstack, 0);
+        mem = k64(ir::DSTK_BASE);
     }
     for i in 0..NSTACKS {
         store_v(bin(ir::Op.Iadd, mem, k64(i * sb)), tops, i * 8);
     }
-    let first = k64(lower::Lw::sc().nglobal_stacks);
+    here();
+    init_queues();
+    here();
+    let first = ir::data_addr(stacks_data(), lower::Lw::sc().nglobal_stacks * 8);
     ir::call(lower::Lw::sc().init_func, [first]);
     var status = k64(0);
     let mainsf = core::main_function();

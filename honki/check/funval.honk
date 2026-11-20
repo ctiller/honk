@@ -12,6 +12,7 @@
 namespace hchk;
 import .statestore;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .blockstore;
 import .lend;
@@ -30,6 +31,8 @@ import .infer;
 import .relref;
 import .relresult;
 import .constness;
+import .refresult;
+import .places;
 
 // A block literal's place: where it was written and what it saw there.
 struct BlockT { node: i64, outer: i64, return_to: i64, snap_first: i64, snap_n: i64, tlo: i64, thi: i64, dlo: i64 = 0, dn: i64 = 0 }
@@ -190,6 +193,153 @@ fn local_views(g: Prog&, a: hast::Ast&, args: hast::List) -> bool {
     return false;
 }
 
+// A block instance's parameters from first, given args by the function
+// being checked: it, and what each argument is rooted at there (PInfo by
+// and from).
+fn bound_from(g: Prog&, a: hast::Ast&, src: const u8[:], first: i64, args: hast::List, ptemp: bool) {
+    for i in 0..args.n {
+        let x = hast::at(a, args, i);
+        // (a typed parameter's argument is checked after: a place, or `&`
+        // of one, is checked now, as an untyped one's argument is)
+        var px = x;
+        match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { px = u.expr; } }, _ => {} }
+        if g.nty[x] < 0 && is_place_form(a, px) { settle(g, check(g, a, src, x, -1)); }
+        g.pinfo[first + i].by = g.cur;
+        g.pinfo[first + i].from = if ptemp { arg_local(g, a, x) } else { arg_param(g, a, x) };
+    }
+}
+
+// Whether e is written as a place: a name, or a field or element of one.
+fn is_place_form(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { return true; },
+        Dot d => { return is_place_form(a, d.obj); },
+        Index i => { return is_place_form(a, i.obj); },
+        _ => {},
+    }
+    return false;
+}
+
+// The local of the calling function argument x views, as local_views
+// finds it, or -1.
+fn arg_local(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    let xt = g.nty[x];
+    if xt < 0 { return -1; }
+    let r = if holds_view(g, xt) { root(g, a, x) } else if is_place(g, a, x) { owner(g, a, x) } else { Root { depth: 0, name: -1 } };
+    return if r.depth >= 1 { r.name } else { -1 };
+}
+
+// The parameter of the calling function whose caller's storage argument
+// x is rooted at, as note_args reads it, or -1.
+fn arg_param(g: Prog&, a: hast::Ast&, x: i64) -> i64 {
+    let xt = g.nty[x];
+    if xt < 0 { return -1; }
+    let via_root = g.types[xt].k == TK.Ref || g.types[xt].k == TK.Slice || !is_place(g, a, x);
+    return param_index(g, if via_root { root(g, a, x) } else { owner(g, a, x) });
+}
+
+// Call of instance k, whose generic parameters bound from hb (Prog.fha)
+// include a block written here: per parameter given an argument (the
+// receiver first when extra is 1), this caller, and the local of its own
+// storage the argument is rooted at, or -1 (PInfo by and from).
+fn note_block_call(g: Prog&, a: hast::Ast&, k: i64, hb: i64, ng: i64, recv: i64, args: hast::List, extra: i64, nv: i64) {
+    var blk = false;
+    for j in 0..ng { if g.fha[hb + 1 + 2 * j] == H_FRAME { blk = true; } }
+    if !blk || g.cur < 0 { return; }
+    for i in 0..nv + extra {
+        if i >= g.fns[k].n { continue; }
+        let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
+        let xt = g.nty[x];
+        let pt = g.pinfo[g.fns[k].first + i].ty;
+        // (a reference parameter: the storage the argument names; one
+        // holding views by value: what they view, or the array given for
+        // a slice)
+        var r = Root { depth: 0, name: -1 };
+        if xt >= 0 && g.types[pt].k == TK.Ref { r = if g.types[xt].k == TK.Ref || !is_place(g, a, x) { root(g, a, x) } else { owner(g, a, x) }; }
+        else if xt >= 0 && holds_view(g, pt) { r = if holds_view(g, xt) || !is_place(g, a, x) { root(g, a, x) } else { owner(g, a, x) }; }
+        g.pinfo[g.fns[k].first + i].by = g.cur;
+        g.pinfo[g.fns[k].first + i].from = if r.depth >= 1 { r.name } else { -1 };
+    }
+}
+
+// A block's lexical return of v, a reference result rooted at its
+// parameter p: what the instance calling it gives p is rooted at that
+// instance's parameter, which the call in the block's home, the function
+// it returns from, gives its argument's root; one of that function's own
+// storage dies with it (§9.2 Return, §7.6), reported at the return (pos).
+fn block_return_param(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, pos: i64) {
+    if failed(g) || g.cur < 0 || g.fns[g.cur].ptemp || g.nty[v] < 0 { return; }
+    let vt = g.nty[v];
+    if g.types[vt].k != TK.Ref && !is_place(g, a, v) { return; }
+    let r = if g.types[vt].k == TK.Ref { root(g, a, v) } else { narrowed_owner(g, a, v) };
+    let p = param_index(g, r);
+    if r.depth != 0 || p < 0 { return; }
+    let bp = g.pinfo[g.fns[g.cur].first + p];
+    let u = bp.by;
+    let q = bp.from;
+    // (only an instance the home called itself, handing it this block)
+    if u < 0 || q < 0 || g.fns[u].blk >= 0 || q >= g.fns[u].n { return; }
+    let hp = g.pinfo[g.fns[u].first + q];
+    if hp.by < 0 || hp.by != g.fns[g.cur].outer || hp.from < 0 { return; }
+    var m: u8[>..] = [];
+    format(m, f"returning a reference rooted in {name_text(a, src, hp.from)}, which dies with this function");
+    error(g, pos, m);
+}
+
+// A block's lexical return of v from a function whose result is rt (§7.6
+// lexical return, checked as `return ... from` it is, §7.9): a reference
+// result's value is judged where it is returned (pos).
+fn block_return_value(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64, pos: i64) {
+    if rt < 0 || g.types[rt].k != TK.Ref { expect(g, a, src, v, rt); return; }
+    let t = check(g, a, src, v, g.types[rt].a);
+    if t == g.t_never || block_return_dies(g, a, src, v, rt, pos) { return; }
+    want_ref(g, a, src, v, rt);
+    block_return_param(g, a, src, v, pos);
+}
+
+// Where want_ref would find v (of reference result type rt) rooted in
+// storage dying with the function (§9.2 Return), in a block: the block's
+// own storage, or the storage of the function whose call gave it its
+// parameter, dies with the call the return leaves (§7.6), reported at the
+// return (pos). Whether it was reported.
+fn block_return_dies(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64, pos: i64) -> bool {
+    if failed(g) || g.cur < 0 || g.fns[g.cur].blk < 0 || g.fns[g.cur].n < 1 || g.nty[v] < 0 { return false; }
+    match a.nodes[v].e { Block _ => { return false; }, If _ => { return false; }, Match _ => { return false; }, ProofBy _ => { return false; }, _ => {} }
+    let vt = g.nty[v];
+    var r = Root { depth: 0, name: -1 };
+    if g.types[vt].k == TK.Ref {
+        if g.types[vt].a != g.types[rt].a { return false; }
+        r = root(g, a, v);
+        if r.name < 0 { return false; }
+    } else {
+        if !is_place(g, a, v) || settle(g, vt) != g.types[rt].a { return false; }
+        if g.types[rt].b >= 2 && !is_varint(g, g.types[rt].a) && read_only_path(g, a, v) { return false; }
+        r = narrowed_owner(g, a, v);
+    }
+    if r.depth < 1 { return false; }
+    let fi = g.fns[g.cur];
+    var nm = r.name;
+    if nm < 0 {
+        // (a parameter given a view of the calling function's own storage)
+        if !fi.ptemp { return false; }
+        match a.nodes[v].e { Ident _ => {}, _ => { return false; } }
+        let k = scope_of(g, v);
+        if k < 0 { return false; }
+        for i in 0..fi.n { if g.pinfo[fi.first + i].name == g.scopes[k].name { nm = g.pinfo[fi.first + i].from; } }
+        if nm < 0 { return false; }
+    }
+    // (the function the block was handed to: the innermost named one
+    // calling it, through blocks calling it)
+    var hof = g.pinfo[fi.first].by;
+    var steps = 0;
+    while hof >= 0 && g.fns[hof].blk >= 0 && g.fns[hof].n >= 1 && steps < 64 { hof = g.pinfo[g.fns[hof].first].by; steps++; }
+    if hof < 0 || g.fns[hof].name < 0 || g.fns[hof].blk >= 0 { return false; }
+    var m: u8[>..] = [];
+    format(m, f"returning a reference rooted in {name_text(a, src, nm)}, which dies with the call of {name_text(a, src, g.fns[hof].name)} that this return leaves");
+    error(g, pos, m);
+    return true;
+}
+
 // The instance of block template bi for args' types: made and checked
 // now (its result types the call), where the block was written.
 fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, args: hast::List, ptemp: bool) -> i64 {
@@ -251,6 +401,7 @@ fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, ar
         g.pinfo.push(PInfo { name: p.name, ty: g.tpool[base + i], offset: off, pred: -1, pos: p.pos, cval: g.targs[quals + i].cval });
         off += size(g, g.tpool[base + i]);
     }
+    bound_from(g, a, src, first, args, ptemp);
     let k = g.fns.len;
     g.fns.push(FnInfo { proven: false, decl: a.decls.len - 1, name: -1, first: first, n: count, ret: -1, frame: off, rslot: 0, old_first: 0, old_n: 0,
         kind: hast::FnKind.Plain, verified: false, total: false, pos: a.nodes[b.node].pos,

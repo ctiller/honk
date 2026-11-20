@@ -2,11 +2,12 @@
 // cg_stacks.honk, cg_construct_*.honk, cg_builtins_arr_pool.honk).
 //
 // The module's data stacks: the data object gs_stacks holds each stack's
-// top (an I64 address, `gs_stack.top`), gs_dstack their memory, STACK_BYTES
-// a stack. A stack's address (C's `gs_stack *`) is that of its top in
-// gs_stacks. The resizable globals own stacks 0..n; a spec's own stacks
-// are its `sp` parameter plus the relative indices it takes, in scopes
-// (Lw::sc().stknext), as cg takes them. A resizable value's header
+// top (an I64 address, `gs_stack.top`); their memory is the interpreter's
+// data-stack region or gs_ir_dstack's, stack_bytes() a stack. A stack's
+// address (C's `gs_stack *`) is that of its top. The resizable globals own
+// stacks 0..n; a spec's own stacks follow the one its `sp` parameter
+// addresses (a worker thread's tops are its own), at the relative indices
+// it takes, in scopes (Lw::sc().stknext), as cg takes them. A resizable value's header
 // (`gs_rhdr { base, len }`) lives in the frame; its elements from base at
 // the top of its stack.
 namespace lower;
@@ -21,6 +22,7 @@ import demand.be_lower;
 import be.types;
 import be.ir.ir;
 import be.ir.build;
+import be.ir.interp;
 import .state;
 import .vars;
 import .types;
@@ -31,17 +33,22 @@ import .place;
 import .stmt;
 import .call;
 import .bi;
+import .img;
+import .render;
+import .rel;
+import .vint;
+import .place2;
 
 let NSTACKS: i64 = 64;
-let STACK_BYTES: i64 = 262144;
 
-// Each data stack's bytes: on the interpreter, a part of its memory; in
-// machine code, where gs_ir_dstack's reservation commits them on use.
+// Each data stack's bytes: on the interpreter, its span in the data
+// stacks' region (ir::DSTK_BASE, taken as used); in machine code, where
+// gs_ir_dstack's reservation commits them on use.
 fn stack_bytes() -> i64 {
     return if lower::Lw::sc().native {
         NATIVE_STACK_BYTES
     } else {
-        STACK_BYTES
+        ir::DSTK_SPAN
     };
 }
 
@@ -50,9 +57,6 @@ let NATIVE_STACK_BYTES: i64 = 16 << 20;
 fn stacks_data() -> i64 {
     if lower::Lw::sc().gs_stacks < 0 {
         lower::Lw::sc().gs_stacks = ir::declare_data("gs_stacks", NSTACKS * 8, 8, []);
-        if !lower::Lw::sc().native {
-            lower::Lw::sc().gs_dstack = ir::declare_data("gs_dstack", NSTACKS * STACK_BYTES, 16, []);
-        }
     }
     return lower::Lw::sc().gs_stacks;
 }
@@ -64,16 +68,17 @@ fn stack_at(i: i64) -> i64 {
     return bin(ir::Op.Iadd, base, bin(ir::Op.Imul, i, k64(8)));
 }
 
-// The spec's stack sp + rel.
+// The spec's stack sp + rel (sp is the address of its first stack's
+// top: in gs_stacks, or in a worker thread's own tops).
 fn own_stack(rel: i64) -> i64 {
     let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
-    return stack_at(bin(ir::Op.Iadd, sp, k64(rel)));
+    return addr_off(sp, rel * 8);
 }
 
-// The data stack index the callee of a call made now starts at.
+// The first data stack (its top's address) of the callee of a call made now.
 fn callee_sp() -> i64 {
     let sp = load_slot(lower::Lw::sc().sp, be::Ty.I64);
-    return bin(ir::Op.Iadd, sp, k64(lower::Lw::sc().stknext));
+    return addr_off(sp, lower::Lw::sc().stknext * 8);
 }
 
 // A fresh stack of the spec's for a value of this scope: its address, in
@@ -96,12 +101,24 @@ fn save_top(stk: i64) {
     let b = slot(8);
     store_slot(b, top_of(load_slot(stk, be::Ty.I64)));
     lower::Lw::saves().push(Save { stk: stk, base: b });
+    if lower::Lw::sc().entry >= 0 {
+        if lower::Lw::sc().dummy < 0 {
+            lower::Lw::sc().dummy = slot(8);
+        }
+        lower::Lw::einit().push(stk);
+    }
 }
 
 // Puts back the tops saved since mark and runs the `defer`s registered
 // since, the latest first (without forgetting them). A defer's body runs
 // once on each way out, not again from inside itself.
 fn restore_tops(mark: i64) {
+    restore_tops_k(mark, false);
+}
+
+// restore_tops, but when keep the data stacks' tops stay where they are
+// (a view of what the scope built leaves it).
+fn restore_tops_k(mark: i64, keep: bool) {
     var i = lower::Lw::saves().len - 1;
     while i >= mark {
         if is_dead() {
@@ -113,11 +130,31 @@ fn restore_tops(mark: i64) {
             let d = ir::data_addr(sv.pool, 0);
             copy_bytes(d, slot_addr(sv.base), 16);
         } else if sv.stk >= 0 {
+            if keep {
+                i--;
+                continue;
+            }
             store_v(load_slot(sv.base, be::Ty.I64), load_slot(sv.stk, be::Ty.I64), 0);
         } else if sv.base >= 0 {
-            lower::Lw::saves()[i].base = -1;
+            // While its body runs, it and the older defers of its block do
+            // not run again on a way out of the body (§6.6 rule 2).
+            var j = i;
+            while j >= 0 && j >= sv.scope {
+                if lower::Lw::saves()[j].stk < 0 && lower::Lw::saves()[j].pool < 0 && lower::Lw::saves()[j].scope == sv.scope {
+                    lower::Lw::saves()[j].stk = -2 - lower::Lw::saves()[j].base;
+                    lower::Lw::saves()[j].base = -1;
+                }
+                j--;
+            }
             defer_body(sv.base);
-            lower::Lw::saves()[i].base = sv.base;
+            j = i;
+            while j >= 0 && j >= sv.scope {
+                if lower::Lw::saves()[j].stk <= -2 {
+                    lower::Lw::saves()[j].base = -2 - lower::Lw::saves()[j].stk;
+                    lower::Lw::saves()[j].stk = -1;
+                }
+                j--;
+            }
         }
         i--;
     }
@@ -125,7 +162,7 @@ fn restore_tops(mark: i64) {
 
 // Registers defer node d with the innermost scope.
 fn register_defer(d: i64) {
-    lower::Lw::saves().push(Save { stk: -1, base: d });
+    lower::Lw::saves().push(Save { stk: -1, base: d, scope: lower::Lw::sc().scope });
 }
 
 fn defer_body(d: i64) {
@@ -154,16 +191,40 @@ fn defer_body(d: i64) {
 }
 
 // A scope: the saves and stack count at its start.
-struct Scope { saves: i64, stknext: i64 }
+struct Scope { saves: i64, stknext: i64, scope: i64 }
 
 fn open_scope() -> Scope {
-    return Scope { saves: lower::Lw::saves().len, stknext: lower::Lw::sc().stknext };
+    let s = Scope { saves: lower::Lw::saves().len, stknext: lower::Lw::sc().stknext, scope: lower::Lw::sc().scope };
+    lower::Lw::sc().scope = s.saves;
+    return s;
+}
+
+// Whether a value sent to d may view what a scope built on its data
+// stacks (a slice or a reference).
+fn is_view_dst(d: Dst) -> bool {
+    return d.kind != D_NONE && d.ty >= 0 && (slice_sub(d.ty) >= 0 || is_plain_ref(d.ty) || is_fat_ref(d.ty));
+}
+
+// Closes scope s whose value views what it built: its defers run and its
+// borrowed pools are put back, but its data stacks are left to the
+// enclosing scope, which restores their tops.
+fn keep_scope(s: Scope) {
+    restore_tops_k(s.saves, true);
+    for i in s.saves..lower::Lw::saves().len {
+        if lower::Lw::saves()[i].stk < 0 {
+            lower::Lw::saves()[i].stk = -1;
+            lower::Lw::saves()[i].base = -1;
+            lower::Lw::saves()[i].pool = -1;
+        }
+    }
+    lower::Lw::sc().scope = s.scope;
 }
 
 fn close_scope(s: Scope) {
     restore_tops(s.saves);
     lower::Lw::trim_saves(s.saves);
     lower::Lw::sc().stknext = s.stknext;
+    lower::Lw::sc().scope = s.scope;
 }
 
 // --- resizable places -----------------------------------------------------------
@@ -216,7 +277,7 @@ fn rz_place(n: i64) -> i64, i64 {
                 let off = root_field_off(obt, node.field_idx);
                 return load64(a, off), load64(a, off + 8);
             }
-            if node.variant < 0 && core::member_of(n) < 0 && obt >= 0 && is_frame_obj(obt) {
+            if node.variant < 0 && core::member_of(n) < 0 && obt >= 0 && is_frame_obj(obt) && is_grown(field_type(obt, node.field_idx)) {
                 // The tail of a frame object: on its stack.
                 let h, st = rz_place(d.obj);
                 let off, ft = field_at(obt, node.field_idx);
@@ -323,11 +384,15 @@ fn image_new(stk: i64, t: i64) -> i64 {
 // A temporary resizable value (or variable array) of node n's type on a
 // fresh stack of the scope: its header's (image's) address.
 fn rz_temp_of(n: i64) -> i64 {
-    let t = core::Core::nodes()[n].expr_type;
-    if is_var_array(t) {
+    return rz_temp_as(n, core::Core::nodes()[n].expr_type);
+}
+
+// rz_temp_of with node n's value made a value of type t.
+fn rz_temp_as(n: i64, t: i64) -> i64 {
+    if is_image(t) {
         let stk = take_stack();
         save_top(stk);
-        let img = image_new(stk, t);
+        let img = img_begin(stk, t);
         construct(n, Dst { kind: D_STACK, slot: img, ty: t, stk: stk });
         return load_slot(img, be::Ty.I64);
     }
@@ -479,14 +544,36 @@ fn append_elems(d: Dst, src: i64, count: i64, esz: i64) {
 // Appends node e's value as one element of type sub; the new element's
 // address.
 fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
+    if is_varint(sub) {
+        // (Its elements' reads and text walk fixed strides yet.)
+        return unsupported("a store of a varint");
+    }
+    if is_image(sub) {
+        // Built in place at the top, as its own image.
+        let s = img_begin(d.stk, sub);
+        construct(e, Dst { kind: D_STACK, slot: s, ty: sub, stk: d.stk });
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
+        return load_slot(s, be::Ty.I64);
+    }
+    let esz = size_of(sub);
+    // The value first (it may grow the array itself: push's order), then
+    // the slot; a large one is built where it goes.
+    var tmp = -1;
+    if esz <= NATIVE_VALUE_LIMIT && !rel_here(sub, e) {
+        tmp = slot(esz);
+        store_typed(e, sub, slot_addr(tmp));
+    }
     let stk0 = load_slot(d.stk, be::Ty.I64);
     let top = top_of(stk0);
-    let esz = size_of(sub);
-    // The element is built where it goes, the top moved past it after.
     let at = slot(8);
     store_slot(at, top);
     store_v(bin(ir::Op.Iadd, top, k64(esz)), stk0, 0);
-    store_typed(e, sub, load_slot(at, be::Ty.I64));
+    if tmp >= 0 {
+        copy_val(load_slot(at, be::Ty.I64), slot_addr(tmp), sub);
+    } else {
+        store_typed(e, sub, load_slot(at, be::Ty.I64));
+    }
     let h = load_slot(d.slot, be::Ty.I64);
     len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
     return load_slot(at, be::Ty.I64);
@@ -500,6 +587,10 @@ fn construct(n: i64, d: Dst) {
         fo_construct(n, d);
         return;
     }
+    if is_image(d.ty) && !is_var_array(d.ty) {
+        img_construct(n, d);
+        return;
+    }
     let ak, sub, isarr = array_kind(d.ty);
     if !isarr || !(ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink || ak == core::ArrayKind.Var) {
         unsupported(f"a resizable value of type {type_desc(d.ty)}");
@@ -508,7 +599,7 @@ fn construct(n: i64, d: Dst) {
     match node.kind {
         ArrayLit a => {
             if a.fill_val >= 0 {
-                unsupported("a fill literal into a resizable array");
+                fill_construct(d, a.fill_val, a.fill_count, sub);
                 return;
             }
             for i in 0..core::len(a.elems) {
@@ -525,6 +616,15 @@ fn construct(n: i64, d: Dst) {
             return;
         },
         Call c => {
+            let rt = call_ret_type(n);
+            if rt >= 0 && is_grown(rt) && !same_type(rt, d.ty) {
+                // A result of another array kind: built aside, its
+                // elements appended (cg's call_builds_at).
+                let h = rz_temp_as_type(n, rt);
+                let e, len = elems_len(h, rt);
+                append_elems_of(d, e, len, sub);
+                return;
+            }
             call_construct(n, d);
             return;
         },
@@ -536,7 +636,7 @@ fn construct(n: i64, d: Dst) {
             let s = slot(16);
             slice_into(n, slot_addr(s));
             let sa = slot_addr(s);
-            append_elems(d, load64(sa, 0), load64(sa, 8), size_of(sub));
+            append_elems_of(d, load64(sa, 0), load64(sa, 8), sub);
             return;
         },
         Block x => {
@@ -570,5 +670,54 @@ fn construct(n: i64, d: Dst) {
     }
     let a, t = place_deref(n);
     let e, len = elems_len(a, t);
-    append_elems(d, e, len, size_of(sub));
+    append_elems_of(d, e, len, sub);
+}
+
+// Appends count elements of type sub from src (images walked).
+fn append_elems_of(d: Dst, src: i64, count: i64, sub: i64) {
+    if is_fixed(sub) {
+        append_elems(d, src, count, size_of(sub));
+        return;
+    }
+    let ss = slot(8);
+    store_slot(ss, src);
+    let cs = slot(8);
+    store_slot(cs, count);
+    let nb = elems_bytes(src, count, sub);
+    let h = load_slot(d.slot, be::Ty.I64);
+    let stk = load_slot(d.stk, be::Ty.I64);
+    let bs = slot(8);
+    store_slot(bs, nb);
+    let top = top_of(stk);
+    copy_bytes_dyn(top, load_slot(ss, be::Ty.I64), load_slot(bs, be::Ty.I64));
+    store_v(bin(ir::Op.Iadd, top_of(load_slot(d.stk, be::Ty.I64)), load_slot(bs, be::Ty.I64)), load_slot(d.stk, be::Ty.I64), 0);
+    let h2 = load_slot(d.slot, be::Ty.I64);
+    len_set(h2, d.ty, bin(ir::Op.Iadd, len_get(h2, d.ty), load_slot(cs, be::Ty.I64)));
+}
+
+fn field_type(t: i64, k: i64) -> i64 {
+    let fields, ftypes = struct_fields(t);
+    return core::at(ftypes, k);
+}
+
+// The first result type of call n as its spec (or builtin) makes it, -1
+// if unknown.
+fn call_ret_type(n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return -1;
+    }
+    let info = core::Core::callinfos()[ci];
+    if info.builtin >= 0 || info.fv_body >= 0 || core::len(info.ret_types) == 0 {
+        return -1;
+    }
+    return core::at(info.ret_types, 0);
+}
+
+// A temporary of grown type t holding call n's result, the call making it
+// directly: its header's (image's) address.
+fn rz_temp_as_type(n: i64, t: i64) -> i64 {
+    let d = temp_dst(t);
+    call_construct(n, d);
+    return load_slot(d.slot, be::Ty.I64);
 }

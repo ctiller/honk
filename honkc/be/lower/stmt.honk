@@ -23,7 +23,10 @@ import .place;
 import .call;
 import .bi;
 import .rz;
+import .nlr;
 import .adt;
+import .img;
+import .rel;
 
 let IK_RANGE: i64 = 0;
 let IK_COUNT: i64 = 1;
@@ -177,7 +180,11 @@ fn block_to(n: i64, d: Dst) {
             expr_to(tail, d);
         }
     }
-    close_scope(sc);
+    if is_view_dst(d) {
+        keep_scope(sc);
+    } else {
+        close_scope(sc);
+    }
 }
 
 fn if_to(cond: i64, then_b: i64, else_b: i64, d: Dst) {
@@ -349,6 +356,10 @@ fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
         store_slot(ctr, k64(0));
         cty = t_i64();
         esz = size_of(sub);
+        if is_image(sub) {
+            // Its elements' sizes walked: base moves past each in turn.
+            esz = -1;
+        }
     }
     let ity = scalar_or_abort(cty);
     let ix = slot(8);
@@ -358,6 +369,14 @@ fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
     let cnt = new_block();
     let brk = new_block();
     start(head);
+    if esz >= 0 && base >= 0 && pure_place(iter) {
+        // The array read again each time round, as the C loop's bound and
+        // elements are (a body may rebind a reference it is read through).
+        let a, t = place_deref(iter);
+        let e, len = elems_len(a, t);
+        store_slot(base, e);
+        store_slot(hi, len);
+    }
     let cv = load_slot(ctr, ity);
     let hv = load_slot(hi, ity);
     branch(icmp(if is_signed_int(cty) {
@@ -373,9 +392,26 @@ fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
         bind_slot(vd);
         store_v(cvt(c2, cty, operand_t(vt)), var_addr(vd), 0);
     } else {
-        let ea = bin(ir::Op.Iadd, load_slot(base, be::Ty.I64), bin(ir::Op.Imul, c2, k64(esz)));
+        let ea = if esz < 0 {
+            load_slot(base, be::Ty.I64)
+        } else {
+            bin(ir::Op.Iadd, load_slot(base, be::Ty.I64), bin(ir::Op.Imul, c2, k64(esz)))
+        };
         let vt0 = core::Core::vardefs()[vd].ty;
-        if by_ref && is_plain_ref(vt0) {
+        if is_rel_ref(sub) && !by_ref {
+            // A relative reference element: what it names.
+            let es = slot(8);
+            store_slot(es, ea);
+            let p = rel_load(load_slot(es, be::Ty.I64), sub);
+            let ps = slot(8);
+            store_slot(ps, p);
+            bind_slot(vd);
+            if is_rel_ref(vt0) {
+                rel_store(var_addr(vd), vt0, load_slot(ps, be::Ty.I64));
+            } else {
+                store_v(coerce(load_slot(ps, be::Ty.I64), sub, vt0), var_addr(vd), 0);
+            }
+        } else if is_plain_ref(vt0) && (by_ref || !is_plain_ref(sub)) {
             // A reference variable: its slot holds the element's address.
             bind_slot(vd);
             store_v(ea, var_addr(vd), 0);
@@ -389,8 +425,12 @@ fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
             let ty, isc2 = scalar(vt);
             if isc2 {
                 store_v(coerce(load_scalar(sub, ea), sub, vt), var_addr(vd), 0);
+            } else if is_rel_ref(sub) {
+                let es = slot(8);
+                store_slot(es, ea);
+                rel_store(var_addr(vd), vt, rel_load(load_slot(es, be::Ty.I64), sub));
             } else {
-                copy_bytes(var_addr(vd), ea, size_of(sub));
+                copy_val(var_addr(vd), ea, sub);
             }
         }
     }
@@ -403,6 +443,10 @@ fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
     pop_exit();
     close_scope(isc);
     start(cnt);
+    if esz < 0 {
+        let b = load_slot(base, be::Ty.I64);
+        store_slot(base, bin(ir::Op.Iadd, b, img_size(sub, b)));
+    }
     store_slot(ctr, bin(ir::Op.Iadd, load_slot(ctr, ity), kc(ity, 1)));
     store_slot(ix, bin(ir::Op.Iadd, load_slot(ix, be::Ty.I64), k64(1)));
     goto_(head);
@@ -468,7 +512,7 @@ fn break_stmt(v: i64) {
     if v >= 0 {
         expr_to(v, e.dst);
     }
-    restore_tops(e.saves);
+    restore_tops_k(e.saves, v >= 0 && is_view_dst(e.dst));
     goto_(e.brk);
 }
 
@@ -492,7 +536,7 @@ fn return_stmt(n: i64, vals: core::List) {
             if core::len(vals) > 0 {
                 expr_to(core::at(vals, 0), e.dst);
             }
-            restore_tops(e.saves);
+            restore_tops_k(e.saves, core::len(vals) > 0 && is_view_dst(e.dst));
             goto_(e.brk);
             return;
         }
@@ -500,7 +544,7 @@ fn return_stmt(n: i64, vals: core::List) {
     }
     let cur = lower::Lw::sc().cur;
     if cur < 0 || target != core::spec_at(cur).sf {
-        unsupported("a return from an enclosing function");
+        return_from(n, vals);
         return;
     }
     if core::len(vals) == 1 && core::len(core::spec_at(cur).rets) > 1 {
@@ -531,4 +575,32 @@ fn return_stmt(n: i64, vals: core::List) {
         lower::Lw::sc().dead = true;
     }
     lower::Lw::trim_scratch(mark);
+}
+
+// Whether node n is a variable or a chain of fields of one: a place whose
+// evaluation has no effects.
+fn pure_place(n: i64) -> bool {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Ident x => {
+            return node.vdef >= 0;
+        },
+        Dot d => {
+            return node.variant < 0 && core::member_of(n) < 0 && pure_place(d.obj);
+        },
+        Index x => {
+            // (An element by a variable or constant index.)
+            return pure_place(x.obj) && (pure_place(x.idx) || is_int_lit(x.idx));
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn is_int_lit(n: i64) -> bool {
+    return match core::Core::nodes()[n].kind {
+        IntLit x => true,
+        _ => false,
+    };
 }

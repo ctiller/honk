@@ -1,0 +1,682 @@
+// Images (language §13.2's variable class; cg's size_x, field_ptr,
+// gen_struct_lit and gen_field_inits): a value whose size its bytes tell,
+// held as one run of bytes on a data stack and passed by its address. A
+// variable array is its length then its elements; a runtime-capacity
+// limited array (`T[..]`) its capacity (u32), its length (u32), then
+// capacity elements; a variable struct or variant its fields in order,
+// each in place (a bare `pad` inserts nothing); a variable ADT its tag
+// then its variant's fields. An image's size is walked by a size function
+// per type (`gs_size<n>`, emitted after the specs).
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .bi;
+import .rz;
+import .adt;
+import .lower;
+import .render;
+import .rel;
+import .vint;
+
+// Whether values of type t are images.
+fn is_image(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return a.akind == core::ArrayKind.Var || (a.akind == core::ArrayKind.Limited && a.size < 0);
+        },
+        Struct s => {
+            return core::Core::structinsts()[si(t)].sclass == core::SizeClass.Variable;
+        },
+        Enum e => {
+            return e.varmode && core::Core::enuminsts()[ei_of(t)].var_class == core::SizeClass.Variable;
+        },
+        Variant v => {
+            if v.variant < 0 || is_fixed(t) {
+                return false;
+            }
+            let fields, ftypes = variant_fields(v.adt, v.variant);
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 && !is_fixed(ft) && !is_image(ft) && !is_varint(ft) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// A limited array whose capacity is known only at run time.
+fn is_dyn_limited(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return a.akind == core::ArrayKind.Limited && a.size < 0;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn u32_at(a: i64, off: i64) -> i64 {
+    return resize_int(load_ty(be::Ty.I32, a, off), be::Ty.I64, false);
+}
+
+// The size (an I64) of the value of type t at a.
+fn img_size(t: i64, a: i64) -> i64 {
+    if is_fixed(t) {
+        return k64(size_of(t));
+    }
+    if is_varint(t) {
+        return vint_size(a);
+    }
+    if !is_image(t) {
+        return unsupported(f"the size of a {type_desc(t)}");
+    }
+    let ak, sub, isarr = array_kind(t);
+    if isarr && is_fixed(sub) {
+        let esz = size_of(sub);
+        if ak == core::ArrayKind.Limited {
+            return bin(ir::Op.Iadd, k64(8), bin(ir::Op.Imul, u32_at(a, 0), k64(esz)));
+        }
+        let psz = var_prefix(t);
+        let n = resize_int(load_ty(ty_of_size(psz), a, 0), be::Ty.I64, false);
+        return bin(ir::Op.Iadd, k64(psz), bin(ir::Op.Imul, n, k64(esz)));
+    }
+    return call1(size_func(t), [a]);
+}
+
+// The size function of image type t, declared once.
+fn size_func(t: i64) -> i64 {
+    let u = strip(t);
+    for i in 0..lower::Lw::szty().len {
+        if lower::Lw::szty()[i] == u {
+            return lower::Lw::szfn()[i];
+        }
+    }
+    var name: u8[>..] = [];
+    format(name, f"gs_size{lower::Lw::szty().len}");
+    let f = ir::declare_func(name, ir::sig([be::Ty.I64], [be::Ty.I64]));
+    lower::Lw::szty().push(u);
+    lower::Lw::szfn().push(f);
+    return f;
+}
+
+// The bodies of the size functions, those they call included.
+fn lower_size_funcs() {
+    var i = 0;
+    while i < lower::Lw::szty().len {
+        let t = lower::Lw::szty()[i];
+        let f = lower::Lw::szfn()[i];
+        open_body(f);
+        lower::Lw::sc().cur = -1;
+        let p = lower::Lw::sc().sp;
+        let q = slot(8);
+        store_slot(q, load_slot(p, be::Ty.I64));
+        size_walk(t, q);
+        let r = bin(ir::Op.Isub, load_slot(q, be::Ty.I64), load_slot(p, be::Ty.I64));
+        ir::ret([r]);
+        lower::Lw::sc().dead = true;
+        finish_body();
+        i++;
+    }
+}
+
+// Moves the address in slot q on by n (an I64).
+fn walk_by(q: i64, n: i64) {
+    store_slot(q, bin(ir::Op.Iadd, load_slot(q, be::Ty.I64), n));
+}
+
+// Moves the address in slot q past the value of type t there.
+fn size_walk(t: i64, q: i64) {
+    if is_fixed(t) {
+        walk_by(q, k64(size_of(t)));
+        return;
+    }
+    if is_varint(t) {
+        walk_by(q, vint_size(load_slot(q, be::Ty.I64)));
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if is_dyn_limited(t) || is_fixed(a.sub) {
+                walk_by(q, img_size(t, load_slot(q, be::Ty.I64)));
+                return;
+            }
+            let psz = var_prefix(t);
+            let n = slot(8);
+            store_slot(n, resize_int(load_ty(ty_of_size(psz), load_slot(q, be::Ty.I64), 0), be::Ty.I64, false));
+            walk_by(q, k64(psz));
+            let head = new_block();
+            let body = new_block();
+            let done = new_block();
+            start(head);
+            branch(icmp(ir::Cond.Sgt, load_slot(n, be::Ty.I64), k64(0)), body, done);
+            start(body);
+            walk_by(q, img_size(a.sub, load_slot(q, be::Ty.I64)));
+            store_slot(n, bin(ir::Op.Isub, load_slot(n, be::Ty.I64), k64(1)));
+            goto_(head);
+            start(done);
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            run_walk(fields, ftypes, core::len(fields), q);
+        },
+        Variant v => {
+            let fields, ftypes = variant_fields(v.adt, variant_of(t));
+            run_walk(fields, ftypes, core::len(fields), q);
+        },
+        Enum e => {
+            let en = core::Core::enuminsts()[ei_of(t)].en;
+            let ts = tag_size(en);
+            let tag = slot(8);
+            store_slot(tag, resize_int(load_ty(ty_of_size(ts), load_slot(q, be::Ty.I64), 0), be::Ty.I64, false));
+            walk_by(q, k64(ts));
+            let done = new_block();
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let this = new_block();
+                let next = new_block();
+                branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
+                start(this);
+                let fields, ftypes = variant_fields(t, vi);
+                run_walk(fields, ftypes, core::len(fields), q);
+                goto_(done);
+                start(next);
+            }
+            goto_(done);
+            start(done);
+        },
+        _ => {
+            unsupported(f"the size of a {type_desc(t)}");
+        },
+    }
+}
+
+// Moves the address in slot q past the first k fields of a run.
+fn run_walk(fields: core::List, ftypes: core::List, k: i64, q: i64) {
+    var off = 0;
+    for i in 0..k {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            if f.pad_size > 0 {
+                off += f.pad_size;
+            }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if is_fixed(ft) {
+            off += size_of(ft);
+            continue;
+        }
+        if off != 0 {
+            walk_by(q, k64(off));
+            off = 0;
+        }
+        walk_by(q, img_size(ft, load_slot(q, be::Ty.I64)));
+    }
+    if off != 0 {
+        walk_by(q, k64(off));
+    }
+}
+
+// The address of field k of the image run of fields at a.
+fn run_field_addr(a: i64, fields: core::List, ftypes: core::List, k: i64) -> i64 {
+    let q = slot(8);
+    store_slot(q, a);
+    run_walk(fields, ftypes, k, q);
+    return load_slot(q, be::Ty.I64);
+}
+
+// The address of element i (an I64) of elements of type sub from base.
+fn elem_at(base: i64, i: i64, sub: i64) -> i64 {
+    if is_fixed(sub) {
+        let esz = size_of(sub);
+        return bin(ir::Op.Iadd, base, if esz == 1 {
+            i
+        } else {
+            bin(ir::Op.Imul, i, k64(esz))
+        });
+    }
+    let q = slot(8);
+    store_slot(q, base);
+    let n = slot(8);
+    store_slot(n, i);
+    let head = new_block();
+    let body = new_block();
+    let done = new_block();
+    start(head);
+    branch(icmp(ir::Cond.Sgt, load_slot(n, be::Ty.I64), k64(0)), body, done);
+    start(body);
+    walk_by(q, img_size(sub, load_slot(q, be::Ty.I64)));
+    store_slot(n, bin(ir::Op.Isub, load_slot(n, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(done);
+    return load_slot(q, be::Ty.I64);
+}
+
+// The bytes of n (an I64) elements of type sub from base.
+fn elems_bytes(base: i64, n: i64, sub: i64) -> i64 {
+    if is_fixed(sub) {
+        return bin(ir::Op.Imul, n, k64(size_of(sub)));
+    }
+    let bs = slot(8);
+    store_slot(bs, base);
+    let e = elem_at(base, n, sub);
+    return bin(ir::Op.Isub, e, load_slot(bs, be::Ty.I64));
+}
+
+// --- building ------------------------------------------------------------------
+
+// Where an image of type t is to start on the stack whose address is in
+// slot stk: a slot holding the address (a variable array's length written
+// there, 0, the top past it; else the top).
+fn img_begin(stk: i64, t: i64) -> i64 {
+    if is_var_array(t) {
+        return image_new(stk, t);
+    }
+    let s = slot(8);
+    store_slot(s, top_of(load_slot(stk, be::Ty.I64)));
+    return s;
+}
+
+// Moves the top of the stack whose address is in slot stk on by n.
+fn bump(stk: i64, n: i64) {
+    let s = load_slot(stk, be::Ty.I64);
+    store_v(bin(ir::Op.Iadd, top_of(s), n), s, 0);
+}
+
+fn top_at(stk: i64) -> i64 {
+    return top_of(load_slot(stk, be::Ty.I64));
+}
+
+// Writes the value of node n, converted to fixed type t, at the top and
+// moves the top past it.
+fn push_fixed(n: i64, t: i64, stk: i64) {
+    let at = slot(8);
+    store_slot(at, top_at(stk));
+    bump(stk, k64(size_of(t)));
+    if n < 0 || is_null(n) {
+        zero_bytes(load_slot(at, be::Ty.I64), size_of(t));
+        return;
+    }
+    store_typed(n, t, load_slot(at, be::Ty.I64));
+}
+
+// Builds the value of node n (of image type t, not a variable array) at
+// the top of d's stack (cg's gen_construct on an image).
+fn img_construct(n: i64, d: Dst) {
+    let t = d.ty;
+    let node = core::Core::nodes()[n];
+    let stk = d.stk;
+    if is_dyn_limited(t) && !is_ctl(n) {
+        dyn_limited_construct(n, t, stk);
+        return;
+    }
+    match node.kind {
+        StructLit sl => {
+            let sb = open_self(top_at(stk));
+            img_lit(n, t, stk);
+            close_self(sb);
+            return;
+        },
+        Dot x => {
+            if node.variant >= 0 && is_enum(t) {
+                let ts = enum_tag_size(t);
+                store_v(kc(ty_of_size(ts), node.variant), top_at(stk), 0);
+                bump(stk, k64(ts));
+                return;
+            }
+        },
+        Call c => {
+            let from = adt_from(n);
+            if from < 0 {
+                call_construct(n, d);
+                return;
+            }
+            // A call making a variant (or another ADT) of t: built aside.
+            var a = -1;
+            if is_fixed(from) {
+                let s = slot(size_of(from));
+                call_into(n, slot_addr(s));
+                a = slot_addr(s);
+            } else {
+                let tstk = take_stack();
+                save_top(tstk);
+                let s = img_begin(tstk, from);
+                call_construct(n, Dst { kind: D_STACK, slot: s, ty: from, stk: tstk });
+                a = load_slot(s, be::Ty.I64);
+            }
+            img_copy(a, from, t, stk);
+            return;
+        },
+        Block x => {
+            expr_to(n, d);
+            return;
+        },
+        IfExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        InlineBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        EarlyBlock x => {
+            expr_to(n, d);
+            return;
+        },
+        LoopExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        MatchExpr x => {
+            expr_to(n, d);
+            return;
+        },
+        _ => {},
+    }
+    // A copy of a value of this type (or of a variant of it).
+    let a, at = place_deref(n);
+    img_copy(a, at, t, stk);
+}
+
+// A struct, variant or ADT literal n of image type t built at the top.
+fn img_lit(n: i64, t: i64, stk: i64) {
+    if is_enum(t) {
+        let vi = core::Core::nodes()[n].variant;
+        if vi < 0 {
+            unsupported("an ADT literal without its variant");
+            return;
+        }
+        let ts = enum_tag_size(t);
+        let at = top_at(stk);
+        store_v(kc(ty_of_size(ts), vi), at, 0);
+        bump(stk, k64(ts));
+        let fields, ftypes = variant_fields(t, vi);
+        fields_construct(n, fields, ftypes, stk);
+        return;
+    }
+    let vi = variant_of(t);
+    if vi >= 0 {
+        match core::Core::types()[strip(t)].kind {
+            Variant v => {
+                let fields, ftypes = variant_fields(v.adt, vi);
+                fields_construct(n, fields, ftypes, stk);
+            },
+            _ => {},
+        }
+        return;
+    }
+    let fields, ftypes = struct_fields(t);
+    fields_construct(n, fields, ftypes, stk);
+    return;
+}
+
+// Copies the value of type from at a to the top as a value of image type
+// to (a variant's value made its ADT's: the tag, then the payload).
+fn img_copy(a: i64, from: i64, to: i64, stk: i64) {
+    let as_ = slot(8);
+    store_slot(as_, a);
+    var src_t = from;
+    if is_enum(to) && variant_of(from) >= 0 {
+        let ts = enum_tag_size(to);
+        store_v(kc(ty_of_size(ts), variant_of(from)), top_at(stk), 0);
+        bump(stk, k64(ts));
+    } else if is_enum(from) && variant_of(to) >= 0 {
+        // An ADT known to hold variant `to`: its payload.
+        store_slot(as_, addr_off(load_slot(as_, be::Ty.I64), enum_tag_size(from)));
+        src_t = to;
+    } else if !same_type(from, to) {
+        unsupported(f"a {type_desc(from)} made a {type_desc(to)}");
+        return;
+    }
+    let sz = slot(8);
+    store_slot(sz, img_size(src_t, load_slot(as_, be::Ty.I64)));
+    let top = top_at(stk);
+    copy_bytes_dyn(top, load_slot(as_, be::Ty.I64), load_slot(sz, be::Ty.I64));
+    bump(stk, load_slot(sz, be::Ty.I64));
+}
+
+// The fields of a struct or variant literal n built in order at the top.
+fn fields_construct(n: i64, fields: core::List, ftypes: core::List, stk: i64) {
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            if f.pad_size > 0 {
+                zero_bytes(top_at(stk), f.pad_size);
+                bump(stk, k64(f.pad_size));
+            }
+            continue;
+        }
+        let init = lit_init(n, i);
+        let ft = core::at(ftypes, i);
+        if is_fixed(ft) {
+            push_fixed(init, ft, stk);
+            continue;
+        }
+        if is_varint(ft) {
+            vint_push(if init < 0 {
+                k64(0)
+            } else {
+                val_as(init, t_i64())
+            }, stk);
+            continue;
+        }
+        if !is_image(ft) {
+            unsupported(f"a field of type {type_desc(ft)} in an image");
+            return;
+        }
+        let s = img_begin(stk, ft);
+        if init < 0 {
+            img_zero(ft, stk);
+            continue;
+        }
+        construct(init, Dst { kind: D_STACK, slot: s, ty: ft, stk: stk });
+    }
+}
+
+// The initializer of field i in struct literal n, -1 if none.
+fn lit_init(n: i64, i: i64) -> i64 {
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => {
+            inits = sl.inits;
+        },
+        _ => {},
+    }
+    let fis = core::field_indices_of(n);
+    var init = -1;
+    for kk in 0..core::len(fis) {
+        if core::at(fis, kk) == i && kk < core::len(inits) {
+            init = core::Core::inits()[core::at(inits, kk)].val;
+        }
+    }
+    return init;
+}
+
+// The zero value of image type t at the top (after img_begin): an empty
+// array, a struct of zero fields.
+fn img_zero(t: i64, stk: i64) {
+    if is_var_array(t) {
+        return;
+    }
+    if is_dyn_limited(t) {
+        zero_bytes(top_at(stk), 8);
+        bump(stk, k64(8));
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(fields) {
+                let f = core::Core::fields()[core::at(fields, i)];
+                if f.is_pad {
+                    if f.pad_size > 0 {
+                        zero_bytes(top_at(stk), f.pad_size);
+                        bump(stk, k64(f.pad_size));
+                    }
+                    continue;
+                }
+                let ft = core::at(ftypes, i);
+                if is_fixed(ft) {
+                    push_fixed(-1, ft, stk);
+                } else if is_varint(ft) {
+                    vint_push(k64(0), stk);
+                } else {
+                    img_begin(stk, ft);
+                    img_zero(ft, stk);
+                }
+            }
+        },
+        _ => {
+            unsupported(f"the zero of a {type_desc(t)}");
+        },
+    }
+}
+
+// A runtime-capacity limited array built at the top: `[..n]` (capacity
+// n, empty), a literal's or another array's elements (capacity = length).
+fn dyn_limited_construct(n: i64, t: i64, stk: i64) {
+    let ak, sub, isarr = array_kind(t);
+    let esz = size_of(sub);
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        ArrayLit al => {
+            if al.cap_expr >= 0 {
+                let c = index_val(al.cap_expr);
+                let cs = slot(8);
+                store_slot(cs, c);
+                let cv = load_slot(cs, be::Ty.I64);
+                let bad = bin(ir::Op.Bor, icmp(ir::Cond.Slt, cv, k64(0)), icmp(ir::Cond.Sgt, cv, k64(4294967295)));
+                fail_if(bad, "gs_checkfail", [kc(be::Ty.I32, 3), cv, k64(0), k64(0), kc(be::Ty.I32, 4)], node.line);
+                let at = slot(8);
+                store_slot(at, top_at(stk));
+                let c2 = load_slot(cs, be::Ty.I64);
+                store_v(resize_int(c2, be::Ty.I32, false), load_slot(at, be::Ty.I64), 0);
+                store_v(kc(be::Ty.I32, 0), load_slot(at, be::Ty.I64), 4);
+                let bytes = bin(ir::Op.Imul, load_slot(cs, be::Ty.I64), k64(esz));
+                let bs = slot(8);
+                store_slot(bs, bytes);
+                rt_call("gs_ir_memset", [addr_off(load_slot(at, be::Ty.I64), 8), k64(0), load_slot(bs, be::Ty.I64)], 0);
+                bump(stk, bin(ir::Op.Iadd, k64(8), load_slot(bs, be::Ty.I64)));
+                return;
+            }
+            if al.fill_val >= 0 {
+                unsupported("a fill literal as a runtime-capacity limited array");
+                return;
+            }
+            let cnt = core::len(al.elems);
+            let at = top_at(stk);
+            store_v(kc(be::Ty.I32, cnt), at, 0);
+            store_v(kc(be::Ty.I32, cnt), at, 4);
+            bump(stk, k64(8));
+            for i in 0..cnt {
+                push_fixed(core::at(al.elems, i), sub, stk);
+            }
+            return;
+        },
+        StrLit sl => {
+            var bytes: u8[>..] = [];
+            for i in 0..core::len(sl.val) {
+                bytes.push(core::at(sl.val, i) as! u8);
+            }
+            let at = top_at(stk);
+            store_v(kc(be::Ty.I32, bytes.len), at, 0);
+            store_v(kc(be::Ty.I32, bytes.len), at, 4);
+            copy_bytes(addr_off(top_at(stk), 8), bytes_addr(bytes, false), bytes.len);
+            bump(stk, k64(8 + bytes.len));
+            return;
+        },
+        Call c => {
+            call_construct(n, Dst { kind: D_STACK, slot: img_begin(stk, t), ty: t, stk: stk });
+            return;
+        },
+        _ => {},
+    }
+    let a, at = place_deref(n);
+    if strip(at) == strip(t) {
+        img_copy(a, at, t, stk);
+        return;
+    }
+    let e, len = elems_len(a, at);
+    let es = slot(8);
+    store_slot(es, e);
+    let ls = slot(8);
+    store_slot(ls, len);
+    let top = top_at(stk);
+    let l32 = resize_int(load_slot(ls, be::Ty.I64), be::Ty.I32, false);
+    store_v(l32, top, 0);
+    store_v(l32, top, 4);
+    let nb = bin(ir::Op.Imul, load_slot(ls, be::Ty.I64), k64(esz));
+    copy_bytes_dyn(addr_off(top_at(stk), 8), load_slot(es, be::Ty.I64), nb);
+    bump(stk, bin(ir::Op.Iadd, k64(8), bin(ir::Op.Imul, load_slot(ls, be::Ty.I64), k64(esz))));
+}
+
+// Binds vd (of image type) to a copy of the value of type from at a, on a
+// fresh stack of the scope.
+fn bind_image_copy(vd: i64, a: i64, from: i64) {
+    let t = core::Core::vardefs()[vd].ty;
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let stk = take_stack();
+    save_top(stk);
+    let img = slot(8);
+    store_slot(img, top_at(stk));
+    lower::Lw::vslot()[vd] = -1;
+    lower::Lw::vaddr()[vd] = img;
+    lower::Lw::vstk()[vd] = stk;
+    img_copy(load_slot(as_, be::Ty.I64), from, t, stk);
+}
+
+// Whether node n is a control construct (its value sent on by expr_to).
+fn is_ctl(n: i64) -> bool {
+    return match core::Core::nodes()[n].kind {
+        Block x => true,
+        IfExpr x => true,
+        InlineBlock x => true,
+        EarlyBlock x => true,
+        LoopExpr x => true,
+        MatchExpr x => true,
+        _ => false,
+    };
+}
+
+// `dest = rhs` for a runtime-capacity limited array at dest (§4.2): rhs's
+// elements copied into dest's slots, within its capacity.
+fn dyn_limited_assign(dest: i64, t: i64, rhs: i64) {
+    let ds = slot(8);
+    store_slot(ds, dest);
+    let src = rz_temp_as(rhs, t);
+    let ss = slot(8);
+    store_slot(ss, src);
+    let len = slot(8);
+    store_slot(len, u32_at(load_slot(ss, be::Ty.I64), 4));
+    let cap = u32_at(load_slot(ds, be::Ty.I64), 0);
+    let l = load_slot(len, be::Ty.I64);
+    fail_if(icmp(ir::Cond.Sgt, l, cap), "gs_checkfail", [kc(be::Ty.I32, 3), l, cap, k64(0), kc(be::Ty.I32, GS_E_CAPACITY)], cur_line());
+    let ak, sub, isarr = array_kind(t);
+    let nb = bin(ir::Op.Imul, load_slot(len, be::Ty.I64), k64(size_of(sub)));
+    copy_bytes_dyn(addr_off(load_slot(ds, be::Ty.I64), 8), addr_off(load_slot(ss, be::Ty.I64), 8), nb);
+    store_v(resize_int(load_slot(len, be::Ty.I64), be::Ty.I32, false), load_slot(ds, be::Ty.I64), 4);
+}

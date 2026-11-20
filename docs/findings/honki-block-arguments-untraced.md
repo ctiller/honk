@@ -19,6 +19,13 @@ that:
   such roots are the parameters', which callers map onto their
   arguments).
 
+A block instance is checked at the first `F(...)` giving its argument
+types and reused unjudged by later ones (`honki/check/funval.honk`
+`block_instance`): with `fn h2<{F}>(a: const i64[:], b: const i64[:]) {
+F(&a[0]); F(&b[0]); }`, `h2(G, loc) { x: const i64& => return x; };` in a
+function returning `const i64&` (`G` a global, `loc` a local) is
+accepted, `h2(loc, G)` rejected.
+
 Fix: trace a nested body's block parameter to the arguments its
 function passes (in the nested-body scan, `honki/check/storesum.honk`
 `apply_nested`), and root a block's `return` at the home function's

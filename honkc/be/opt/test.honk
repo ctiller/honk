@@ -1,0 +1,215 @@
+// be/opt's tests: each `<case>.clif` under honkc/be/testdata/opt is a
+// module in be/ir's text with `;` lines:
+//   `; trust: none|proven|all` and `; passes: verified|all` configure
+//   be/opt (default proven, all);
+//   `; run: %f(a) == r` claims checked on the interpreter before and
+//   after the passes (each must hold both times);
+//   `; stats: folded N, ...` (optional) what the passes did.
+// The optimized module must verify and print as `<case>.opt` (the
+// expected text, worked by hand from each pass's rules in
+// demand/be_opt.honk). Prints each failure and a summary; 1 if any failed.
+import os;
+import std;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.ir.print;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.opt;
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn strip(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+// One `; run:` claim `%f(a, b) == r`: the outcome's text, and the claim's.
+fn run_claim(c: const u8[:], got: u8[>..]&, want: u8[>..]&) / { ir::Ir } {
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if c.len == 0 || c[0] != '%' || eq + 1 >= c.len {
+        got.append("malformed run line");
+        return;
+    }
+    want.append(strip(c[eq + 2..]));
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        got.append("no such function");
+        return;
+    }
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    var from = open + 1;
+    for i in open + 1..close + 1 {
+        if i == close || c[i] == ',' {
+            let t = strip(c[from..i]);
+            if t.len > 0 {
+                let v, ok = ir::parse_value(t, ir::Ir::tys()[s.params.first + args.len]);
+                args.push(v);
+            }
+            from = i + 1;
+        }
+    }
+    var results: u64[>..] = [];
+    let outcome = ir::run(f, args, results, 1000000);
+    if outcome == ir::RUN_RETURNED {
+        for k in 0..results.len {
+            if k > 0 {
+                got.append(", ");
+            }
+            ir::format_value(got, ir::Ir::tys()[s.results.first + k], results[k]);
+        }
+    } else {
+        got.append("trap ");
+        ir::trap_name(outcome, got);
+    }
+}
+
+fn check(name: const u8[:], src: const u8[:], want_text: const u8[:], why: u8[>..]&) {
+    var cfg = beopt::Config {};
+    var runs: i64[>..] = [];
+    var stats: const u8[:] = "";
+    var from = 0;
+    for i in 0..src.len + 1 {
+        if i < src.len && src[i] != '\n' {
+            continue;
+        }
+        let t = strip(src[from..i]);
+        let start = from;
+        from = i + 1;
+        if t == "; trust: none" {
+            cfg.facts = false;
+        } else if t == "; trust: all" {
+            cfg.min = ir::Tier.Sorry;
+        } else if t == "; passes: verified" {
+            cfg.verified_only = true;
+        } else if t.len > 9 && t[..9] == "; stats: " {
+            stats = t[9..];
+        } else if t.len > 6 && t[..6] == "; run:" {
+            runs.push(start);
+            runs.push(i);
+        }
+    }
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) > 0 {
+            format(why, f"rejected:\n{err}");
+            return;
+        }
+        for k in 0..runs.len / 2 {
+            let c = strip(strip(src[runs[2 * k]..runs[2 * k + 1]])[6..]);
+            var got: u8[>..] = [];
+            var want: u8[>..] = [];
+            run_claim(c, got, want);
+            if got[..] != want[..] {
+                format(why, f"before: {c}: got {got}");
+                return;
+            }
+        }
+        var st = beopt::Stats {};
+        beopt::optimize(cfg, st);
+        if ir::verify(err) > 0 {
+            format(why, f"the optimized module does not verify:\n{err}");
+            return;
+        }
+        var got: u8[>..] = [];
+        ir::print_module(got);
+        if got[..] != want_text {
+            format(why, f"prints differently:\n{got}");
+            return;
+        }
+        for k in 0..runs.len / 2 {
+            let c = strip(strip(src[runs[2 * k]..runs[2 * k + 1]])[6..]);
+            var g: u8[>..] = [];
+            var w: u8[>..] = [];
+            run_claim(c, g, w);
+            if g[..] != w[..] {
+                format(why, f"after: {c}: got {g}");
+                return;
+            }
+        }
+        var line: u8[>..] = [];
+        format(line, f"folded {st.folded}, plain {st.plain}, unsigned {st.unsigned}, extends {st.extends}, dead insts {st.dead_insts}, dead blocks {st.dead_blocks}, merged {st.merged}, cse {st.cse}, hoisted {st.hoisted}, invalid {st.invalid}");
+        if stats.len > 0 && line[..] != stats {
+            format(why, f"stats: {line}");
+        }
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } stack(64 << 20) {
+    let dir: const u8[:] = "honkc/be/testdata/opt";
+    var names: u8[>..] = [];
+    match Fs::list_dir(dir) {
+        Ok v => {
+            names.append(v.value);
+        },
+        Err e => {
+            Stdio::write_err(f"{dir}: error: cannot read the directory\n");
+            return 1;
+        },
+    }
+    for k in 0..beopt::pass_count() {
+        print(f"pass {beopt::pass_name(k)}: {beopt::status_name(beopt::pass_status(k))} ({beopt::pass_note(k)})\n");
+    }
+    var cases = 0;
+    var failed = 0;
+    var from = 0;
+    for i in 0..names.len + 1 {
+        if i < names.len && names[i] != '\n' {
+            continue;
+        }
+        let name = names[from..i];
+        from = i + 1;
+        if name.len <= 5 || name[name.len - 5..] != ".clif" {
+            continue;
+        }
+        cases++;
+        var src: u8[>..] = [];
+        var want: u8[>..] = [];
+        var why: u8[>..] = [];
+        if !slurp(f"{dir}/{name}", src) || !slurp(f"{dir}/{name[..name.len - 5]}.opt", want) {
+            why.append("cannot read it or its .opt");
+        } else {
+            check(name, src, want, why);
+        }
+        if why.len > 0 {
+            failed++;
+            Stdio::write_err(f"{name}: {why}\n");
+        }
+    }
+    print(f"{cases} cases, {failed} failed\n");
+    return if failed > 0 {
+        1
+    } else {
+        0
+    };
+}

@@ -9,10 +9,20 @@ import demand.be_ir;
 import be.types;
 import .ir;
 import .interp_ops;
+import .interp_facts;
 
 let FUNC_BASE: i64 = 0x100000000;
-let MAX_FRAMES: i64 = 10000;
-let MAX_MEM: i64 = 64 << 20;
+let MAX_FRAMES: i64 = 1 << 17;   // about the 8 MiB native stack's depth of small frames
+let MAX_MEM: i64 = 256 << 20;
+
+// Data stacks (be/lower's, for its host): stack k's bytes are at
+// DSTK_BASE + k * DSTK_SPAN, held apart from memory in Machine.dmem,
+// where each takes room as a store reaches it (a read past what it has
+// gives zeros), DSTK_MAX stacks and MAX_DMEM bytes in all.
+let DSTK_BASE: i64 = 1 << 40;
+let DSTK_SPAN: i64 = 1 << 32;
+let DSTK_MAX: i64 = 4096;
+let MAX_DMEM: i64 = 1 << 30;
 
 struct Frame {
     func: i64,
@@ -31,6 +41,14 @@ root struct Machine {
     frame_size: i64[>..<] = [],   // each function's
     data_at: i64[>..<] = [],   // each data object's address
     tmp: u64[>..<] = [],   // arguments in flight
+    dmem: u8[>..<] = [],   // the data stacks' bytes (DSTK_BASE)
+    doff: i64[>..<] = [],   // each data stack's offset in dmem
+    dcap: i64[>..<] = [],   // and the bytes it has there
+    fcheck: bool = false,   // asserting facts (FactCfg), of tier fmin or stronger
+    fmin: Tier = Tier.Proven,
+    fbad: i64 = -1,   // the value whose fact failed, -1 if none or an instruction's
+    ro: i64 = -1,   // the frame of the outermost ReadOnly or ReadNone call, -1 if none
+    ro_snap: u8[>..<] = [],   // the restored data object's bytes at its entry
 }
 
 fn align_up(x: i64, a: i64) -> i64 {
@@ -39,6 +57,10 @@ fn align_up(x: i64, a: i64) -> i64 {
 
 // Lays out the data objects and every function's slots.
 fn setup(m: Machine&) / { Ir } {
+    m.doff.resize(DSTK_MAX, 0);
+    m.dcap.resize(DSTK_MAX, 0);
+    m.fcheck = Ir::fact_cfg().check;
+    m.fmin = Ir::fact_cfg().min;
     for d in 0..Ir::datas().len {
         let dt = Ir::datas()[d];
         let off = align_up(m.mem.len, dt.align);
@@ -91,11 +113,18 @@ fn enter(m: Machine&, f: i64) -> i64 / { Ir } {
         m.regs[base + at(ps, k) - fr.vbase] = m.tmp[k];
     }
     m.frames.push(Frame { func: f, inst: Ir::blocks()[entry].first, base: base, vbase: fr.vbase, sp: sp, fp: MEM_BASE + top });
+    if m.fcheck {
+        if !values_ok(m, m.frames[m.frames.len - 1], ps) {
+            return RUN_FACT;
+        }
+        watch_call(m, f);
+    }
     return 0;
 }
 
-// Takes block call c from the top frame: its arguments, then its target.
-fn branch(m: excl Machine&, c: i64) / { Ir } {
+// Takes block call c from the top frame: its arguments, then its target;
+// -1, or RUN_FACT when a fact of the target's parameters is false.
+fn branch(m: excl Machine&, c: i64) -> i64 / { Ir } {
     let fr = m.frames[m.frames.len - 1];
     let bc = Ir::calls()[c];
     m.tmp.clear();
@@ -107,15 +136,116 @@ fn branch(m: excl Machine&, c: i64) / { Ir } {
         set(m, fr, at(ps, k), m.tmp[k]);
     }
     m.frames[m.frames.len - 1].inst = Ir::blocks()[bc.dest].first;
+    if m.fcheck && !values_ok(m, fr, ps) {
+        return RUN_FACT;
+    }
+    return -1;
 }
 
-// Whether `size` bytes at addr lie in memory.
+// Whether `size` bytes at addr lie in memory (or in one data stack's span).
 fn in_mem(m: Machine&, addr: u64, size: i64) -> bool {
+    if addr >= (DSTK_BASE as! u64) {
+        let rel = addr - (DSTK_BASE as! u64);
+        let o = rel & ((DSTK_SPAN - 1) as! u64);
+        return rel >> 32 < (DSTK_MAX as! u64) && size >= 0 && o + (size as! u64) <= (DSTK_SPAN as! u64);
+    }
     let lo = MEM_BASE as! u64;
     return addr >= lo && addr - lo <= (m.mem.len as! u64) && (m.mem.len as! u64) - (addr - lo) >= (size as! u64);
 }
 
+// Makes the `size` bytes at addr (in_mem) writable: a data stack takes the
+// room; false past MAX_DMEM.
+fn ensure(m: Machine&, addr: u64, size: i64) -> bool {
+    if addr < (DSTK_BASE as! u64) {
+        return true;
+    }
+    let rel = addr - (DSTK_BASE as! u64);
+    let k = (rel >> 32) as! i64;
+    let need = ((rel & ((DSTK_SPAN - 1) as! u64)) as! i64) + size;
+    let cap = m.dcap[k];
+    if need <= cap {
+        return true;
+    }
+    var nc = cap * 2;
+    if nc < need {
+        nc = need;
+    }
+    if nc < 65536 {
+        nc = 65536;
+    }
+    nc = align_up(nc, 4096);
+    let old = m.doff[k];
+    if cap > 0 && old + cap == m.dmem.len {
+        if old + nc > MAX_DMEM {
+            return false;
+        }
+        m.dmem.resize(old + nc, 0);
+    } else {
+        // Moved to the end (its old room stays unused).
+        let no = m.dmem.len;
+        if no + nc > MAX_DMEM {
+            return false;
+        }
+        m.dmem.resize(no + nc, 0);
+        for i in 0..cap {
+            m.dmem[no + i] = m.dmem[old + i];
+        }
+        m.doff[k] = no;
+    }
+    m.dcap[k] = nc;
+    return true;
+}
+
+// The byte at addr (in_mem).
+fn rd(m: Machine&, addr: u64) -> u8 {
+    if addr >= (DSTK_BASE as! u64) {
+        let rel = addr - (DSTK_BASE as! u64);
+        let k = (rel >> 32) as! i64;
+        let o = (rel & ((DSTK_SPAN - 1) as! u64)) as! i64;
+        return if o < m.dcap[k] {
+            m.dmem[m.doff[k] + o]
+        } else {
+            0
+        };
+    }
+    return m.mem[(addr - (MEM_BASE as! u64)) as! i64];
+}
+
+// Writes the byte at addr (in_mem; a data stack takes the room, the byte
+// dropped past MAX_DMEM).
+fn wr(m: Machine&, addr: u64, b: u8) {
+    if addr >= (DSTK_BASE as! u64) {
+        if !ensure(m, addr, 1) {
+            return;
+        }
+        let rel = addr - (DSTK_BASE as! u64);
+        let k = (rel >> 32) as! i64;
+        m.dmem[m.doff[k] + ((rel & ((DSTK_SPAN - 1) as! u64)) as! i64)] = b;
+        return;
+    }
+    m.mem[(addr - (MEM_BASE as! u64)) as! i64] = b;
+}
+
+// Appends the n bytes at addr (in_mem) to out.
+fn bytes_at(m: Machine&, addr: u64, n: i64, out: u8[>..]&) {
+    if addr < (DSTK_BASE as! u64) {
+        let o = (addr - (MEM_BASE as! u64)) as! i64;
+        out.append(m.mem[o..o + n]);
+        return;
+    }
+    for i in 0..n {
+        out.push(rd(m, addr + (i as! u64)));
+    }
+}
+
 fn load_bytes(m: Machine&, addr: u64, size: i64) -> u64 {
+    if addr >= (DSTK_BASE as! u64) {
+        var y: u64 = 0;
+        for k in 0..size {
+            y |= (rd(m, addr + (k as! u64)) as u64) << (8 * k);
+        }
+        return y;
+    }
     let off = (addr - (MEM_BASE as! u64)) as! i64;
     var x: u64 = 0;
     for k in 0..size {
@@ -124,7 +254,14 @@ fn load_bytes(m: Machine&, addr: u64, size: i64) -> u64 {
     return x;
 }
 
+// Writes the low `size` bytes of x at addr (in_mem, ensured).
 fn store_bytes(m: Machine&, addr: u64, size: i64, x: u64) {
+    if addr >= (DSTK_BASE as! u64) {
+        for k in 0..size {
+            wr(m, addr + (k as! u64), ((x >> (8 * k)) & 0xff) as! u8);
+        }
+        return;
+    }
     let off = (addr - (MEM_BASE as! u64)) as! i64;
     for k in 0..size {
         m.mem[off + k] = ((x >> (8 * k)) & 0xff) as! u8;
@@ -141,8 +278,11 @@ fn func_at(a: u64) -> i64 / { Ir } {
 }
 
 // Returns from the top frame with m.tmp's values; true when that was the
-// outermost frame.
+// outermost frame. A false fact (RUN_FACT) is left in m.fbad as -2.
 fn leave(m: excl Machine&) -> bool / { Ir } {
+    if m.ro == m.frames.len - 1 && !unwatch_ok(m) {
+        m.fbad = -2;
+    }
     let fr = m.frames.pop();
     m.regs.resize(fr.base);
     m.mem.resize(fr.sp);
@@ -153,6 +293,9 @@ fn leave(m: excl Machine&) -> bool / { Ir } {
     let call = Ir::insts()[caller.inst];
     for k in 0..call.results.n {
         set(m, caller, at(call.results, k), m.tmp[k]);
+    }
+    if m.fcheck && !values_ok(m, caller, call.results) {
+        m.fbad = -2;
     }
     m.frames[m.frames.len - 1].inst = call.next;
     return false;
@@ -200,6 +343,9 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
     let n = Ir::insts()[fr.inst];
     var r: u64 = 0;
     var code = 0;
+    if m.fcheck && n.facts >= 0 && !inst_ok(m, fr, n) {
+        return RUN_FACT;
+    }
     match n.op {
         Iconst => {
             r = mask(n.ty, n.imm as! u64);
@@ -326,8 +472,11 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
         },
         Store => {
             let addr = opnd(m, fr, n, 1) + (n.imm as! u64);
-            if !in_mem(m, addr, n.size) {
+            if !in_mem(m, addr, n.size) || !ensure(m, addr, n.size) {
                 return TRAP_HEAP_OOB;
+            }
+            if m.ro >= 0 && !store_ok(m, addr, n.size) {
+                return RUN_FACT;
             }
             store_bytes(m, addr, n.size, opnd(m, fr, n, 0));
         },
@@ -362,8 +511,7 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
             return -1;
         },
         Jump => {
-            branch(excl m, n.calls.first);
-            return -1;
+            return branch(excl m, n.calls.first);
         },
         Brif => {
             let k = if opnd(m, fr, n, 0) != 0 {
@@ -371,8 +519,7 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
             } else {
                 1
             };
-            branch(excl m, n.calls.first + k);
-            return -1;
+            return branch(excl m, n.calls.first + k);
         },
         BrTable => {
             let x = opnd(m, fr, n, 0);
@@ -381,15 +528,18 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
             } else {
                 0
             };
-            branch(excl m, n.calls.first + k);
-            return -1;
+            return branch(excl m, n.calls.first + k);
         },
         Return => {
             m.tmp.clear();
             for k in 0..n.args.n {
                 m.tmp.push(opnd(m, fr, n, k));
             }
-            return if leave(excl m) {
+            let outer = leave(excl m);
+            if m.fbad == -2 {
+                return RUN_FACT;
+            }
+            return if outer {
                 RUN_RETURNED
             } else {
                 -1
@@ -411,6 +561,9 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
     }
     if n.results.n > 0 {
         set(m, fr, at(n.results, 0), r);
+        if m.fcheck && !values_ok(m, fr, n.results) {
+            return RUN_FACT;
+        }
     }
     m.frames[fi].inst = n.next;
     return -1;

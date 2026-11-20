@@ -14,6 +14,7 @@ import be.types;
 import be.ir.ir;
 import be.ir.build;
 import .state;
+import .facts;
 import .types;
 import .emit;
 import .ops;
@@ -22,10 +23,12 @@ import .place;
 import .stmt;
 import .call;
 import .rz;
+import .img;
+import .rel;
 
 // An array a builtin works on: slot h holds a resizable one's header
 // address (stk its stack's address) or a limited one's storage address.
-struct Recv { t: i64, sub: i64, rz: bool, h: i64, stk: i64 }
+struct Recv { t: i64, sub: i64, rz: bool, h: i64, stk: i64, dynl: bool = false }   // dynl: a runtime-capacity limited array (img.honk)
 
 fn recv_of(n: i64) -> Recv {
     var t = core::Core::nodes()[n].expr_type;
@@ -49,7 +52,7 @@ fn recv_of(n: i64) -> Recv {
     }
     let a, at = place_deref(n);
     store_slot(hs, a);
-    return Recv { t: t, sub: sub, rz: false, h: hs, stk: -1 };
+    return Recv { t: t, sub: sub, rz: false, h: hs, stk: -1, dynl: is_dyn_limited(t) };
 }
 
 fn r_h(r: Recv) -> i64 {
@@ -64,6 +67,9 @@ fn r_len(r: Recv) -> i64 {
     if r.rz {
         return load64(r_h(r), 8);
     }
+    if r.dynl {
+        return u32_at(r_h(r), 4);
+    }
     let lsz = limited_len_size(r.t);
     return resize_int(load_ty(ty_of_size(lsz), r_h(r), 0), be::Ty.I64, false);
 }
@@ -71,6 +77,10 @@ fn r_len(r: Recv) -> i64 {
 fn r_set_len(r: Recv, v: i64) {
     if r.rz {
         store_v(v, r_h(r), 8);
+        return;
+    }
+    if r.dynl {
+        store_v(resize_int(v, be::Ty.I32, false), r_h(r), 4);
         return;
     }
     store_v(resize_int(v, ty_of_size(limited_len_size(r.t)), false), r_h(r), 0);
@@ -82,6 +92,8 @@ fn r_elem(r: Recv, i: i64) -> i64 {
     var base = -1;
     if r.rz {
         base = load64(r_h(r), 0);
+    } else if r.dynl {
+        base = addr_off(r_h(r), 8);
     } else {
         base = addr_off(r_h(r), limited_len_size(r.t));
     }
@@ -89,8 +101,15 @@ fn r_elem(r: Recv, i: i64) -> i64 {
 }
 
 fn check_cap(r: Recv, need: i64, ln: core::Line) {
-    let cap = k64(array_len(r.t));
-    fail_if(icmp(ir::Cond.Sgt, need, cap), "gs_checkfail", [kc(be::Ty.I32, 3), need, cap, k64(0), kc(be::Ty.I32, GS_E_CAPACITY)], ln);
+    let ns = slot(8);
+    store_slot(ns, need);
+    let cap = if r.dynl {
+        u32_at(r_h(r), 0)
+    } else {
+        k64(array_len(r.t))
+    };
+    let need2 = load_slot(ns, be::Ty.I64);
+    fail_if(icmp(ir::Cond.Sgt, need2, cap), "gs_checkfail", [kc(be::Ty.I32, 3), need2, cap, k64(0), kc(be::Ty.I32, GS_E_CAPACITY)], ln);
 }
 
 // recv.push(e): the new element's address.
@@ -99,13 +118,25 @@ fn arr_push(recv: i64, e: i64, ln: core::Line) -> i64 {
     if r.rz {
         return append_one(stack_dst_at(r_h(r), r_stk(r), r.t), e, r.sub);
     }
+    // The argument first (it may push to the array itself), unless its
+    // self-relative references must be made at the element's place.
+    let inplace = !is_fixed(r.sub) || rel_here(r.sub, e);
+    var tmp = -1;
+    if !inplace {
+        tmp = slot(size_of(r.sub));
+        store_typed(e, r.sub, slot_addr(tmp));
+    }
     let len = r_len(r);
     let ls = slot(8);
     store_slot(ls, len);
     check_cap(r, bin(ir::Op.Iadd, len, k64(1)), ln);
     let at = slot(8);
     store_slot(at, r_elem(r, load_slot(ls, be::Ty.I64)));
-    store_typed(e, r.sub, load_slot(at, be::Ty.I64));
+    if inplace {
+        store_typed(e, r.sub, load_slot(at, be::Ty.I64));
+    } else {
+        copy_val(load_slot(at, be::Ty.I64), slot_addr(tmp), r.sub);
+    }
     r_set_len(r, bin(ir::Op.Iadd, load_slot(ls, be::Ty.I64), k64(1)));
     return load_slot(at, be::Ty.I64);
 }
@@ -136,9 +167,11 @@ fn arr_append(recv: i64, src: i64, ln: core::Line) {
 fn arr_pop(c: i64, recv: i64, ln: core::Line) -> i64 {
     let r = recv_of(recv);
     let len = r_len(r);
-    if !core::Core::nodes()[c].nobc {
-        fail_if(icmp(ir::Cond.Sle, len, k64(0)), "gs_checkfail", [kc(be::Ty.I32, 2), k64(-1), k64(0), k64(0), kc(be::Ty.I32, GS_E_POP)], ln);
+    let empty = icmp(ir::Cond.Sle, len, k64(0));
+    if core::Core::nodes()[c].nobc {
+        closed(empty, false);
     }
+    fail_if(empty, "gs_checkfail", [kc(be::Ty.I32, 2), k64(-1), k64(0), k64(0), kc(be::Ty.I32, GS_E_POP)], ln);
     let nl = bin(ir::Op.Isub, r_len(r), k64(1));
     r_set_len(r, nl);
     if r.rz {
@@ -158,10 +191,14 @@ fn arr_pop_n(c: i64, recv: i64, cnt: i64, ln: core::Line) {
     let ol = r_len(r);
     let os = slot(8);
     store_slot(os, ol);
-    if !core::Core::nodes()[c].nobc {
+    {
         let o = load_slot(os, be::Ty.I64);
         let n2 = load_slot(ns, be::Ty.I64);
-        fail_if(icmp(ir::Cond.Ugt, n2, o), "gs_checkfail", [kc(be::Ty.I32, 2), bin(ir::Op.Isub, o, n2), o, o, kc(be::Ty.I32, GS_E_POPN)], ln);
+        let over = icmp(ir::Cond.Ugt, n2, o);
+        if core::Core::nodes()[c].nobc {
+            closed(over, false);
+        }
+        fail_if(over, "gs_checkfail", [kc(be::Ty.I32, 2), bin(ir::Op.Isub, o, n2), o, o, kc(be::Ty.I32, GS_E_POPN)], ln);
     }
     let n3 = load_slot(ns, be::Ty.I64);
     r_set_len(r, bin(ir::Op.Isub, load_slot(os, be::Ty.I64), n3));
@@ -187,8 +224,7 @@ fn arr_resize(recv: i64, cnt: i64, fill: i64, ln: core::Line) {
     store_slot(ns, index_val(cnt));
     var fv = -1;
     if fill >= 0 {
-        fv = slot(esz);
-        store_typed(fill, r.sub, slot_addr(fv));
+        fv = fill_tmp(fill, r.sub);
     }
     let os = slot(8);
     store_slot(os, r_len(r));
@@ -232,7 +268,7 @@ fn arr_resize(recv: i64, cnt: i64, fill: i64, ln: core::Line) {
         start(head);
         branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(ns, be::Ty.I64)), body, out);
         start(body);
-        copy_bytes(r_elem(r, load_slot(i, be::Ty.I64)), slot_addr(fv), esz);
+        fill_at(r_elem(r, load_slot(i, be::Ty.I64)), fv, r.sub);
         store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
         goto_(head);
         start(out);
