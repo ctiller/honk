@@ -73,3 +73,23 @@ This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`:
 aarch64 code runs only in the test simulator until one is available.
 End to end, `honkc test` with the native backend selected runs the
 acceptance suite (the contract), as the C backend does today.
+
+## Toward proving refinement
+
+Once `honki` is complete, the backend's goal is a proof that compiled code
+refines `honki`'s big-step semantics (targets §5.1, §5.3). Translation
+validation comes first, proved passes later. Work here keeps that open:
+
+* **Formal semantics per level.** `be/ir`'s interpreter is the IR's
+  executable semantics (to go to Lean as `honki` does, via `honkic`); the
+  A64 simulator in `be/a64`'s tests is the seed of a machine model.
+* **Small passes, each with a validator.** `be/ra`'s checker validates
+  register allocation; isel and `be/opt` get the same (symbolic
+  per-block equivalence, facts justified at each use).
+* **Facts keep their justification.** A backend fact names the obligation
+  and evidence tier that established it, so refinement can be stated as
+  "unless a `sorry` or `fuzz` fact was false" (§5.3's holes).
+* **Explicit traces.** Externs (output, platform capabilities, the tape)
+  are the events refinement relates, as `honki`'s output trace does.
+* **Differential testing now.** Each program in the acceptance suite run
+  under `honki` and under `--backend ir` and `--backend x64` agrees.
