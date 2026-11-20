@@ -251,6 +251,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     name: g.clone(),
                     bound: None,
                     default: None,
+                    braced: false,
                     line,
                 });
             }
@@ -429,6 +430,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 name,
                 bound,
                 default,
+                braced,
                 line: l,
             });
             if self.lex.token == TType::Comma {

@@ -189,6 +189,7 @@ fn generic(ast: &mut Ast, c: EffectId) -> GenericParam {
         name: qname,
         bound: Some(bound),
         default: None,
+        braced: false,
         line,
     }
 }
