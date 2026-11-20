@@ -171,11 +171,26 @@ fn emit_arith(c: Code&, e: Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&
                 shift_ri(c, Shift.Shr, be::Ty.I64, d, 8 * be::ty_size(t));
             }
         },
-        Ovf => emit_ovf(c, m, opg(rf, o, i, 1), opg(rf, o, i, 2), opg(rf, o, i, 3)),
+        Ovf => {
+            // The flag operand follows the def, unless a BrFlag reads the flags.
+            var k = 3;
+            if m.has_imm {
+                emit_ovf_imm(c, m, opg(rf, o, i, 1));
+                k = 2;
+            } else {
+                emit_ovf(c, m, opg(rf, o, i, 1), opg(rf, o, i, 2));
+            }
+            if m.aux != 1 {
+                setcc(c, ovf_cond(m.iop, t), opg(rf, o, i, k));
+            }
+        },
         UmulOvf64 => {
             muldiv(c, MulDiv.Mul, be::Ty.I64, opg(rf, o, i, 1));
-            setcc(c, Cond.O, opg(rf, o, i, 4));
+            if m.aux != 1 {
+                setcc(c, Cond.O, opg(rf, o, i, 4));
+            }
         },
+        DivPow2 => emit_div_pow2(c, m, opg(rf, o, i, 1)),
         Icmp => {
             alu_rr(c, Alu.Cmp, m.from, opg(rf, o, i, 0), opg(rf, o, i, 1));
             setcc(c, icc(m.cc), opg(rf, o, i, 2));
@@ -267,11 +282,14 @@ fn emit_bits(c: Code&, m: MInst, a: Gpr, d: Gpr) {
 }
 
 // sdiv, udiv, srem, urem: the dividend in rax (high half rdx), divisor d.
+// With has_imm the divisor is a constant other than 0 and -1: no checks.
 fn emit_div(c: Code&, e: Em&, m: MInst, d: Gpr) {
     let t = m.ty;
     let narrow = be::ty_size(t) < 4;
-    test_rr(c, t, d, d);
-    jcc(c, Cond.E, stub(c, e, ir::TRAP_INT_DIVZ));
+    if !m.has_imm {
+        test_rr(c, t, d, d);
+        jcc(c, Cond.E, stub(c, e, ir::TRAP_INT_DIVZ));
+    }
     if m.iop == ir::Op.Udiv || m.iop == ir::Op.Urem {
         if narrow {
             movzx_rr(c, t, be::Ty.I32, RAX, RAX);
@@ -281,6 +299,18 @@ fn emit_div(c: Code&, e: Em&, m: MInst, d: Gpr) {
         } else {
             alu_rr(c, Alu.Xor, be::Ty.I32, RDX, RDX);
             muldiv(c, MulDiv.Div, t, d);
+        }
+        return;
+    }
+    if m.has_imm {
+        if narrow {
+            movsx_rr(c, t, be::Ty.I32, RAX, RAX);
+            movsx_rr(c, t, be::Ty.I32, R11, d);
+            ext_ax(c, be::Ty.I32);
+            muldiv(c, MulDiv.Idiv, be::Ty.I32, R11);
+        } else {
+            ext_ax(c, t);
+            muldiv(c, MulDiv.Idiv, t, d);
         }
         return;
     }
@@ -315,37 +345,45 @@ fn emit_div(c: Code&, e: Em&, m: MInst, d: Gpr) {
     bind(c, done);
 }
 
-// The overflow ops but I64 umul: d (holding a) = d op b, flag = overflow.
-fn emit_ovf(c: Code&, m: MInst, b: Gpr, d: Gpr, flag: Gpr) {
+// The condition the flags an overflow operation (of type t) leaves
+// satisfy when it overflowed (emit_ovf, emit_ovf_imm, UmulOvf64).
+fn ovf_cond(op: ir::Op, t: be::Ty) -> Cond {
+    return match op {
+        SaddOverflow,
+        SsubOverflow => Cond.O,
+        UaddOverflow,
+        UsubOverflow => Cond.B,
+        SmulOverflow => if t != be::Ty.I8 {
+            Cond.O
+        } else {
+            Cond.Ne
+        },
+        _ => if t == be::Ty.I64 {
+            Cond.O
+        } else {
+            Cond.Ne
+        },
+    };
+}
+
+// The overflow ops but I64 umul: d (holding a) = d op b, the flags set
+// as ovf_cond says.
+fn emit_ovf(c: Code&, m: MInst, b: Gpr, d: Gpr) {
     let t = m.ty;
     match m.iop {
-        SaddOverflow => {
-            alu_rr(c, Alu.Add, t, d, b);
-            setcc(c, Cond.O, flag);
-        },
-        UaddOverflow => {
-            alu_rr(c, Alu.Add, t, d, b);
-            setcc(c, Cond.B, flag);
-        },
-        SsubOverflow => {
-            alu_rr(c, Alu.Sub, t, d, b);
-            setcc(c, Cond.O, flag);
-        },
-        UsubOverflow => {
-            alu_rr(c, Alu.Sub, t, d, b);
-            setcc(c, Cond.B, flag);
-        },
+        SaddOverflow,
+        UaddOverflow => alu_rr(c, Alu.Add, t, d, b),
+        SsubOverflow,
+        UsubOverflow => alu_rr(c, Alu.Sub, t, d, b),
         SmulOverflow => {
             if t != be::Ty.I8 {
                 imul_rr(c, t, d, b);
-                setcc(c, Cond.O, flag);
             } else {
                 movsx_rr(c, t, be::Ty.I32, R11, b);
                 movsx_rr(c, t, be::Ty.I32, d, d);
                 imul_rr(c, be::Ty.I32, d, R11);
                 movsx_rr(c, t, be::Ty.I32, R11, d);
                 alu_rr(c, Alu.Cmp, be::Ty.I32, R11, d);
-                setcc(c, Cond.Ne, flag);
             }
         },
         _ => {
@@ -366,7 +404,36 @@ fn emit_ovf(c: Code&, m: MInst, b: Gpr, d: Gpr, flag: Gpr) {
                 };
                 test_ri(c, be::Ty.I32, d, high);
             }
-            setcc(c, Cond.Ne, flag);
         },
+    }
+}
+
+// An I32 or I64 overflow op (not umul) with the immediate m.imm: d op= imm.
+fn emit_ovf_imm(c: Code&, m: MInst, d: Gpr) {
+    match m.iop {
+        SaddOverflow,
+        UaddOverflow => alu_ri(c, Alu.Add, m.ty, d, m.imm),
+        SsubOverflow,
+        UsubOverflow => alu_ri(c, Alu.Sub, m.ty, d, m.imm),
+        _ => imul_rri(c, m.ty, d, d, m.imm),
+    }
+}
+
+// sdiv or srem of an I32 or I64 d by 2^k (m.imm), rounding toward zero:
+// a negative dividend is biased by 2^k - 1 first (r11 = the bias).
+fn emit_div_pow2(c: Code&, m: MInst, d: Gpr) {
+    let t = m.ty;
+    let w = 8 * be::ty_size(t);
+    let k = m.imm;
+    mov_rr(c, be::Ty.I64, R11, d);
+    shift_ri(c, Shift.Sar, t, R11, w - 1);
+    shift_ri(c, Shift.Shr, t, R11, w - k);
+    if m.iop == ir::Op.Sdiv {
+        alu_rr(c, Alu.Add, t, d, R11);
+        shift_ri(c, Shift.Sar, t, d, k);
+    } else {
+        alu_rr(c, Alu.Add, t, R11, d);
+        alu_ri(c, Alu.And, t, R11, -(1 << k));
+        alu_rr(c, Alu.Sub, t, d, R11);
     }
 }

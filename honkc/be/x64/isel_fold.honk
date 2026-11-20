@@ -1,0 +1,203 @@
+// Instruction selection (demand/be_x64_isel.honk): what folds into its
+// user. A constant into an x86 immediate (a commutative operation's
+// either operand); an address computation into the memory operand of
+// the load or store that alone uses it ([base + index * scale + disp],
+// x86's SIB form); an overflow operation's flag into the conditional
+// branch right after it, which reads the flags it left (jo, jb, jne)
+// instead of a setcc and a test. Each decision depends only on the IR
+// and the use counts, so count (isel.honk) and lowering make it alike.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .isel;
+
+fn commutes(op: ir::Op) -> bool {
+    return match op {
+        Iadd,
+        Imul,
+        Band,
+        Bor,
+        Bxor,
+        SaddOverflow,
+        UaddOverflow,
+        SmulOverflow => true,
+        _ => false,
+    };
+}
+
+// Which argument of instruction i (an ALU, icmp or overflow operation) is
+// an immediate: 1, 0 (a commutative operation's constant first operand),
+// or -1. Overflow operations take one only at I32 and I64, and not umul.
+fn imm_arg(i: i64) -> i64 / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let ok = match n.op {
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor,
+        Imul,
+        Icmp => true,
+        SaddOverflow,
+        UaddOverflow,
+        SsubOverflow,
+        UsubOverflow,
+        SmulOverflow => {
+            let t = ir::ty_of(ir::arg(i, 0));
+            t == be::Ty.I32 || t == be::Ty.I64
+        },
+        _ => false,
+    };
+    if !ok {
+        return -1;
+    }
+    if imm_const(ir::arg(i, 1)) {
+        return 1;
+    }
+    if commutes(n.op) && imm_const(ir::arg(i, 0)) {
+        return 0;
+    }
+    return -1;
+}
+
+// The parts of a memory operand folded from load or store i's address:
+// base and index values (-1: none; an index only with a base), scale,
+// displacement (the instruction's own offset included), and the iadd and
+// scaling instructions folded (-1: none). With no iadd folded, the
+// address is the base itself.
+struct Amode {
+    base: i64,
+    index: i64 = -1,
+    scale: i64 = 0,
+    disp: i64,
+    add: i64 = -1,
+    mul: i64 = -1,
+}
+
+// The scale a single-use I64 imul by 1, 2, 4 or 8 or ishl by 0..3 in
+// block blk gives value v (its scaled operand), or 0.
+fn scaled(vc: const VCode&, v: i64, blk: i64) -> i64, i64 / { ir::Ir } {
+    let d = def_inst(v);
+    if d < 0 || vc.uses[vidx(vc, v)] != 1 || ir::Ir::insts()[d].blk != blk {
+        return 0, -1;
+    }
+    let n = ir::Ir::insts()[d];
+    if !def_op(ir::arg(d, 1), ir::Op.Iconst) {
+        return 0, -1;
+    }
+    let k = const_of(ir::arg(d, 1));
+    if n.op == ir::Op.Imul && (k == 1 || k == 2 || k == 4 || k == 8) {
+        return k, ir::arg(d, 0);
+    }
+    if n.op == ir::Op.Ishl && k >= 0 && k <= 3 {
+        return 1 << k, ir::arg(d, 0);
+    }
+    return 0, -1;
+}
+
+fn amode(vc: const VCode&, i: i64) -> Amode / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let ak = if n.op == ir::Op.Load {
+        0
+    } else {
+        1
+    };
+    let a = ir::arg(i, ak);
+    let none = Amode { base: a, disp: n.imm };
+    let d = def_inst(a);
+    if slot_addr(a) || d < 0 || ir::Ir::insts()[d].op != ir::Op.Iadd || vc.uses[vidx(vc, a)] != 1 || ir::Ir::insts()[d].blk != n.blk {
+        return none;
+    }
+    let x = ir::arg(d, 0);
+    let y = ir::arg(d, 1);
+    if imm_const(y) && fits_imm32(const_of(y) + n.imm) {
+        return Amode { base: x, disp: const_of(y) + n.imm, add: d };
+    }
+    if imm_const(x) && fits_imm32(const_of(x) + n.imm) {
+        return Amode { base: y, disp: const_of(x) + n.imm, add: d };
+    }
+    let sy, iy = scaled(vc, y, n.blk);
+    if sy > 0 {
+        return Amode { base: x, index: iy, scale: sy, disp: n.imm, add: d, mul: def_inst(y) };
+    }
+    let sx, ix = scaled(vc, x, n.blk);
+    if sx > 0 {
+        return Amode { base: y, index: ix, scale: sx, disp: n.imm, add: d, mul: def_inst(x) };
+    }
+    return Amode { base: x, index: y, scale: 1, disp: n.imm, add: d };
+}
+
+// Whether overflow operation i's flag is read only by the brif right
+// after it.
+fn flag_to_branch(vc: const VCode&, i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if !ir::is_overflow(n.op) || n.next < 0 {
+        return false;
+    }
+    let flag = ir::res(i, 1);
+    let b = ir::Ir::insts()[n.next];
+    return b.op == ir::Op.Brif && ir::arg(n.next, 0) == flag && vc.uses[vidx(vc, flag)] == 1;
+}
+
+// The folding decisions over function f, once uses are counted: address
+// computations a memory operand takes are marked fused (not lowered),
+// flags a branch reads are marked in flag_br.
+fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            if n.op == ir::Op.Load || n.op == ir::Op.Store {
+                let m = amode(vc, i);
+                if m.add >= 0 {
+                    vc.fused[m.add - vc.ibase] = true;
+                }
+                if m.mul >= 0 {
+                    vc.fused[m.mul - vc.ibase] = true;
+                }
+            } else if flag_to_branch(vc, i) {
+                vc.flag_br[i - vc.ibase] = true;
+            }
+            i = n.next;
+        }
+    }
+}
+
+// Whether v is a power of two 2^k with 1 <= k <= 30: k, else 0.
+fn pow2(v: i64) -> i64 {
+    var k = 1;
+    while k <= 30 {
+        if v == 1 << k {
+            return k;
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+// Division i by a constant 2^k that selection does without a division
+// (lower_div_const): k, else 0. Unsigned ones at any width up to
+// 2^(w-2), signed ones at I32 and I64.
+fn div_pow2(i: i64) -> i64 / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(ir::arg(i, 0));
+    let dv = ir::arg(i, 1);
+    if !def_op(dv, ir::Op.Iconst) {
+        return 0;
+    }
+    let k = pow2(const_of(dv));
+    if k == 0 || k >= 8 * be::ty_size(t) - 1 {
+        return 0;
+    }
+    let signed = n.op == ir::Op.Sdiv || n.op == ir::Op.Srem;
+    if signed && t != be::Ty.I32 && t != be::Ty.I64 {
+        return 0;
+    }
+    return k;
+}
