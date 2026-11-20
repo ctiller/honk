@@ -1,0 +1,467 @@
+// mem2reg's validator (m2r.honk; translation validation per compilation).
+// From the function as it was (a Snap) and as it is, with only the
+// pass's witness (each new block parameter's field: slot, offset, size),
+// it finds on its own the slots' accesses (addresses a stack_addr plus
+// constants makes, used only as a load's or store's address in the
+// slot), which accesses the pass removed, and checks that
+//   * the CFG, every other instruction and every operand are unchanged,
+//     but for uses of a removed load's result and new zero constants;
+//   * a removed access's slot does not escape, it lies in the slot and is
+//     full-width, no kept access and no other removed field overlaps it;
+//   * a forward dataflow over the fields (a slot starts zeroed; a store
+//     sets its field's value; a block's new parameter is its field's
+//     value on entry, other fields join their predecessors') gives each
+//     replaced load the value it now has, and each block call the
+//     values it passes to the new parameters;
+//   * a new parameter's Range facts hold of every value passed to it.
+// Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .m2r_ssa;
+
+// Value v's constant (local number in function f) and whether it is an
+// iconst.
+fn vconst(f: i64, v: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[ir::Ir::funcs()[f].vbase + v];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != ir::Op.Iconst {
+        return 0, false;
+    }
+    return ir::Ir::insts()[d.at].imm, true;
+}
+
+// The field key of (slot, off, size), and whether it has one.
+fn field_key(slot: i64, off: i64, size: i64) -> i64, bool {
+    let ok = slot >= 0 && slot < 1 << 22 && off >= 0 && off < 1 << 36 && size > 0 && size < 16;
+    return (slot << 40) + (off << 4) + size, ok;
+}
+
+// Whether a Range fact of tier at least t, within [lo, hi], holds of
+// local value v of function f (or v is a constant within it).
+fn range_within(f: i64, v: i64, t: ir::Tier, lo: i64, hi: i64) -> bool / { ir::Ir } {
+    let k, isk = vconst(f, v);
+    if isk {
+        return k >= lo && k <= hi;
+    }
+    var x = ir::Ir::values()[ir::Ir::funcs()[f].vbase + v].facts;
+    while x >= 0 {
+        let g = ir::Ir::facts()[x];
+        if g.kind == ir::FactKind.Range && ir::admits(g.tier, t) && g.a >= lo && g.b <= hi {
+            return true;
+        }
+        x = g.next;
+    }
+    return false;
+}
+
+fn m2r_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    ir::reverse_postorder(f, order, rpo);
+    if order.len != s.blocks.len {
+        return 1;
+    }
+    // Addresses (old local values: the slot they point into, the offset)
+    // and the accesses, in reverse postorder (definitions first).
+    var base: i64[>..<] = [];
+    var aoff: i64[>..<] = [];
+    base.resize(s.nvals, -1);
+    aoff.resize(s.nvals, 0);
+    var esc: bool[>..<] = [];
+    esc.resize(s.slots.len, false);
+    var ak: i64[>..<] = [];   // per access: its snapshot index
+    var aslot: i64[>..<] = [];
+    var ao: i64[>..<] = [];
+    var gone: bool[>..<] = [];   // removed (a load: unlinked or made a bitcast)
+    var evs: i64[>..<] = [];   // per layout position: its accesses' run
+    var eve: i64[>..<] = [];
+    evs.resize(s.blocks.len, 0);
+    eve.resize(s.blocks.len, 0);
+    for b in order {
+        let p = s.pos[b - fr.bbase];
+        evs[p] = ak.len;
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            let x = s.recs[k];
+            let o0 = s.ostart[k];
+            for j in 0..s.ostart[k + 1] - o0 {
+                let sl = base[s.ops[o0 + j]];
+                if sl < 0 {
+                    continue;
+                }
+                var ok = j < x.args.n && ((x.op == ir::Op.Load && j == 0) || (x.op == ir::Op.Store && j == 1));
+                if x.op == ir::Op.Iadd && j < 2 {
+                    let c, isk = vconst(f, s.ops[o0 + 1 - j]);
+                    ok = isk;
+                }
+                if !ok {
+                    esc[sl] = true;
+                }
+            }
+            let r0 = if s.rstart[k + 1] > s.rstart[k] {
+                s.res[s.rstart[k]]
+            } else {
+                -1
+            };
+            if x.op == ir::Op.StackAddr {
+                base[r0] = x.ref - fr.sbase;
+                aoff[r0] = x.imm;
+            } else if x.op == ir::Op.Iadd {
+                for j in 0..2 {
+                    let a = s.ops[o0 + j];
+                    let c, isk = vconst(f, s.ops[o0 + 1 - j]);
+                    if base[a] >= 0 && isk && base[r0] < 0 && aoff[a] < 1 << 40 && aoff[a] > -(1 << 40) && c < 1 << 40 && c > -(1 << 40) {
+                        base[r0] = base[a];
+                        aoff[r0] = aoff[a] + c;
+                    }
+                }
+            } else if x.op == ir::Op.Load || x.op == ir::Op.Store {
+                let ai = if x.op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                };
+                let a = s.ops[o0 + ai];
+                let sl = base[a];
+                if sl >= 0 {
+                    let o = aoff[a] + x.imm;
+                    if o < 0 || o + x.size > s.slots[sl] {
+                        esc[sl] = true;
+                    }
+                    let i = s.insts[k];
+                    let here = hm_get(keys, vals, i) >= 0;
+                    let op = ir::Ir::insts()[i].op;
+                    ak.push(k);
+                    aslot.push(sl);
+                    ao.push(o);
+                    gone.push(!here || op != x.op);
+                    if here && op != x.op && (x.op == ir::Op.Store || op != ir::Op.Bitcast) {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        eve[p] = ak.len;
+    }
+    // The fields of the removed accesses, and their checks.
+    var fkeys: i64[>..] = [];
+    var fvals: i64[>..] = [];
+    hm_init(fkeys, fvals, ak.len);
+    var avar: i64[>..<] = [];
+    var fslot: i64[>..<] = [];
+    var foff: i64[>..<] = [];
+    var fsize: i64[>..<] = [];
+    var loadres: bool[>..<] = [];   // per old local: a removed load's result
+    loadres.resize(s.nvals, false);
+    var removed: bool[>..<] = [];   // per snapshot index
+    removed.resize(s.insts.len, false);
+    for e in 0..ak.len {
+        avar.push(-1);
+        if !gone[e] {
+            continue;
+        }
+        let x = s.recs[ak[e]];
+        let key, kok = field_key(aslot[e], ao[e], x.size);
+        if esc[aslot[e]] || !kok || x.size != be::ty_size(x.ty) {
+            bad += 1;
+            continue;
+        }
+        var v = hm_get(fkeys, fvals, key);
+        if v < 0 {
+            v = fslot.len;
+            hm_put(fkeys, fvals, key, v);
+            fslot.push(aslot[e]);
+            foff.push(ao[e]);
+            fsize.push(x.size);
+        }
+        avar[e] = v;
+        removed[ak[e]] = true;
+        if x.op == ir::Op.Load {
+            loadres[s.res[s.rstart[ak[e]]]] = true;
+        }
+    }
+    let nv = fslot.len;
+    // No kept access and no other field overlaps a field; a slot whose
+    // size changed is now 0 and has no kept access.
+    var fstart: i64[>..<] = [];
+    var fitems: i64[>..<] = [];
+    bucket_runs(fslot, s.slots.len, fstart, fitems);
+    for e in 0..ak.len {
+        let sl = aslot[e];
+        let x = s.recs[ak[e]];
+        if gone[e] {
+            continue;
+        }
+        if ir::Ir::slots()[fr.sbase + sl].size != s.slots[sl] {
+            bad += 1;
+        }
+        for q in fstart[sl]..fstart[sl + 1] {
+            let v = fitems[q];
+            if ao[e] < foff[v] + fsize[v] && foff[v] < ao[e] + x.size {
+                bad += 1;
+            }
+        }
+    }
+    for sl in 0..s.slots.len {
+        let now = ir::Ir::slots()[fr.sbase + sl].size;
+        if now != s.slots[sl] && (now != 0 || esc[sl]) {
+            bad += 1;
+        }
+        for q in fstart[sl]..fstart[sl + 1] {
+            for q2 in q + 1..fstart[sl + 1] {
+                let v = fitems[q];
+                let w = fitems[q2];
+                if foff[v] < foff[w] + fsize[w] && foff[w] < foff[v] + fsize[v] {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    // Only accesses went; what is new is a constant.
+    for k in 0..s.insts.len {
+        if !removed[k] && hm_get(keys, vals, s.insts[k]) < 0 {
+            bad += 1;
+        }
+    }
+    for b in order {
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if hm_get(s.hkeys, s.hvals, i) < 0 && op != ir::Op.Iconst && op != ir::Op.F32const && op != ir::Op.F64const {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    var m: i64[>..] = [];
+    bad += check_ops(f, s, keys, vals, loadres, m);
+    var used: bool[>..] = [];
+    used_now(f, used);
+    for e in 0..ak.len {
+        let x = s.recs[ak[e]];
+        if avar[e] >= 0 && x.op == ir::Op.Load && hm_get(keys, vals, s.insts[ak[e]]) < 0 {
+            let r = s.res[s.rstart[ak[e]]];
+            if used[r] || (m[r] >= 0 && ir::ty_of(vb + m[r]) != x.ty) {
+                bad += 1;
+            }
+        }
+    }
+    // The witness: each new parameter's field.
+    var pkeys: i64[>..] = [];   // (layout position * nv + field) -> parameter
+    var pvals: i64[>..] = [];
+    hm_init(pkeys, pvals, wit.len / 4);
+    var pfield: i64[>..<] = [];   // per witness entry: its field
+    var nnew = 0;
+    for p in 0..s.blocks.len {
+        let ps = ir::Ir::blocks()[s.blocks[p]].params;
+        let old = s.pstart[p + 1] - s.pstart[p];
+        if ps.n < old {
+            return bad + 1;
+        }
+        nnew += ps.n - old;
+        for j in 0..old {
+            if ir::at(ps, j) - vb != s.params[s.pstart[p] + j] {
+                bad += 1;
+            }
+        }
+    }
+    if nnew != wit.len / 4 {
+        bad += 1;
+    }
+    for q in 0..wit.len / 4 {
+        let pv = wit[4 * q];
+        let key, kok = field_key(wit[4 * q + 1], wit[4 * q + 2], wit[4 * q + 3]);
+        let v = if kok {
+            hm_get(fkeys, fvals, key)
+        } else {
+            -1
+        };
+        pfield.push(v);
+        let d = ir::Ir::values()[vb + pv];
+        if v < 0 || d.def != ir::Def.Param || s.pos[d.at - fr.bbase] < 0 {
+            bad += 1;
+            continue;
+        }
+        let p = s.pos[d.at - fr.bbase];
+        if d.idx < s.pstart[p + 1] - s.pstart[p] || hm_get(pkeys, pvals, p * nv + v) >= 0 {
+            bad += 1;
+            continue;
+        }
+        hm_put(pkeys, pvals, p * nv + v, pv);
+    }
+    if bad > 0 || nv == 0 {
+        return bad;
+    }
+    return bad + m2r_flow(f, s, order, ak, avar, evs, eve, nv, pkeys, pvals, loadres, m, keys, vals) + m2r_param_facts(f, wit);
+}
+
+// The value old local v has in the dataflow: a removed load's what the
+// flow gave it, else itself.
+fn flow_val(f: i64, v: i64, loadres: const bool[:], loadval: const i64[:]) -> i64 / { ir::Ir } {
+    return if loadres[v] {
+        loadval[v]
+    } else {
+        canon(f, v)
+    };
+}
+
+// The dataflow (m2r_check), to its fixed point and then checked.
+fn m2r_flow(f: i64, s: Snap&, order: const i64[:], ak: const i64[:], avar: const i64[:], evs: const i64[:], eve: const i64[:], nv: i64,
+    pkeys: const i64[:], pvals: const i64[:], loadres: const bool[:], m: const i64[:], keys: const i64[:], vals: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let nb = s.blocks.len;
+    var inv: i64[>..<] = [];
+    inv.resize(nb * nv, V_TOP);
+    for b in order {
+        let p = s.pos[b - fr.bbase];
+        for x in 0..nv {
+            let pv = hm_get(pkeys, pvals, p * nv + x);
+            if pv >= 0 {
+                inv[p * nv + x] = pv;
+            }
+        }
+    }
+    let p0 = s.pos[order[0] - fr.bbase];
+    for x in 0..nv {
+        inv[p0 * nv + x] = V_ZERO;
+    }
+    var loadval: i64[>..<] = [];
+    loadval.resize(s.nvals, V_TOP);
+    var cur: i64[>..<] = [];
+    cur.resize(nv, V_TOP);
+    var bad = 0;
+    var sweeps = 0;
+    var changed = true;
+    var checking = false;
+    while changed || !checking {
+        if !changed {
+            checking = true;
+        }
+        changed = false;
+        sweeps += 1;
+        if sweeps > 200 {
+            return 1;
+        }
+        for b in order {
+            let p = s.pos[b - fr.bbase];
+            for x in 0..nv {
+                cur[x] = inv[p * nv + x];
+            }
+            for e in evs[p]..eve[p] {
+                let x = avar[e];
+                if x < 0 {
+                    continue;
+                }
+                let k = ak[e];
+                let rec = s.recs[k];
+                if rec.op == ir::Op.Load {
+                    let r = s.res[s.rstart[k]];
+                    let i = s.insts[k];
+                    let cast = hm_get(keys, vals, i) >= 0;
+                    let lv = if cast {
+                        r
+                    } else {
+                        cur[x]
+                    };
+                    if loadval[r] != lv {
+                        loadval[r] = lv;
+                        changed = true;
+                    }
+                    if checking {
+                        let got = if cast {
+                            canon(f, ir::at(ir::Ir::insts()[i].args, 0) - vb)
+                        } else if m[r] >= 0 {
+                            canon(f, claimed(m, r))
+                        } else {
+                            cur[x]
+                        };
+                        if got != cur[x] || cur[x] == V_TOP || cur[x] == V_BOT {
+                            if cast || m[r] >= 0 {
+                                bad += 1;
+                            }
+                        }
+                    }
+                } else {
+                    cur[x] = flow_val(f, s.ops[s.ostart[k]], loadres, loadval);
+                }
+            }
+            let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+            for c in cs.first..cs.first + cs.n {
+                let bc = ir::Ir::calls()[c];
+                let d = s.pos[bc.dest - fr.bbase];
+                let dps = ir::Ir::blocks()[bc.dest].params;
+                for x in 0..nv {
+                    let pv = hm_get(pkeys, pvals, d * nv + x);
+                    if pv < 0 {
+                        let j = vjoin(inv[d * nv + x], cur[x]);
+                        if j != inv[d * nv + x] {
+                            inv[d * nv + x] = j;
+                            changed = true;
+                        }
+                    } else if checking {
+                        let idx = ir::Ir::values()[vb + pv].idx;
+                        if canon(f, ir::at(bc.args, idx) - vb) != cur[x] || cur[x] == V_TOP || cur[x] == V_BOT {
+                            bad += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if checking {
+            break;
+        }
+    }
+    return bad;
+}
+
+// Each witnessed parameter's facts: Range ones, each holding of every
+// other value a block call passes to it.
+fn m2r_param_facts(f: i64, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    var bad = 0;
+    for q in 0..wit.len / 4 {
+        let pv = wit[4 * q];
+        var x = ir::Ir::values()[vb + pv].facts;
+        if x < 0 {
+            continue;
+        }
+        let blk = ir::Ir::values()[vb + pv].at;
+        let idx = ir::Ir::values()[vb + pv].idx;
+        while x >= 0 {
+            let ft = ir::Ir::facts()[x];
+            if ft.kind != ir::FactKind.Range {
+                bad += 1;
+            }
+            for k in 0..fr.layout.n {
+                let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+                for c in cs.first..cs.first + cs.n {
+                    let bc = ir::Ir::calls()[c];
+                    if bc.dest != blk {
+                        continue;
+                    }
+                    let a = ir::at(bc.args, idx) - vb;
+                    if a != pv && !range_within(f, a, ft.tier, ft.a, ft.b) {
+                        bad += 1;
+                    }
+                }
+            }
+            x = ft.next;
+        }
+    }
+    return bad;
+}

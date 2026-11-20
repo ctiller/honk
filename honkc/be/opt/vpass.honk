@@ -1,0 +1,297 @@
+// Validators of dce, cse and licm (translation validation per
+// compilation): each compares function f as it was (a Snap) with what the
+// pass left, and returns how many checks fail.
+//   dce:  each placed block is an old reachable block, its instructions
+//         the old ones in order, less removed pure instructions whose
+//         results nothing uses, continued through a jump without
+//         arguments into a parameterless block (not the entry) whose
+//         only predecessor it was; every old reachable block is kept or
+//         merged so; operands are unchanged.
+//   cse:  each removed instruction is in the pass's witness with the one
+//         whose results replaced its uses: equal opcode, immediates and
+//         operands (under the replacements), the kept one dominating it,
+//         or, for a load or a call of a function trusted not to write,
+//         earlier in the same block with no store or writing call between.
+//   licm: no instruction comes or goes; one that changed blocks neither
+//         traps nor touches memory (util's pure_op) and carries no facts
+//         now; each block keeps its other instructions in order; operands
+//         are unchanged. (The verifier checks that operands dominate.)
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .cse;
+
+// Per snapshot instruction, its block's layout position.
+fn snap_blocks(s: Snap&, kb: i64[>..<]&) {
+    kb.resize(s.insts.len, 0);
+    for p in 0..s.blocks.len {
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            kb[k] = p;
+        }
+    }
+}
+
+// Whether old block p's parameters are its parameters now.
+fn same_params(f: i64, s: Snap&, p: i64) -> bool / { ir::Ir } {
+    let ps = ir::Ir::blocks()[s.blocks[p]].params;
+    if ps.n != s.pstart[p + 1] - s.pstart[p] {
+        return false;
+    }
+    for j in 0..ps.n {
+        if ir::at(ps, j) - ir::Ir::funcs()[f].vbase != s.params[s.pstart[p] + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn dce_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var used: bool[>..] = [];
+    used_now(f, used);
+    let nb = s.blocks.len;
+    // The old CFG: reachability from the entry, predecessor counts.
+    var reach: bool[>..<] = [];
+    reach.resize(nb, false);
+    var npred: i64[>..<] = [];
+    npred.resize(nb, 0);
+    var work: i64[>..<] = [0];
+    reach[0] = true;
+    while work.len > 0 {
+        let p = work.pop();
+        let last = s.bstart[p + 1] - 1;
+        for q in s.cstart[last]..s.cstart[last + 1] {
+            let d = s.pos[s.cdest[q] - fr.bbase];
+            if !reach[d] {
+                reach[d] = true;
+                work.push(d);
+            }
+        }
+    }
+    for p in 0..nb {
+        if !reach[p] {
+            continue;
+        }
+        let last = s.bstart[p + 1] - 1;
+        for q in s.cstart[last]..s.cstart[last + 1] {
+            npred[s.pos[s.cdest[q] - fr.bbase]] += 1;
+        }
+    }
+    var now: bool[>..<] = [];   // per old position: placed now
+    now.resize(nb, false);
+    var done: bool[>..<] = [];   // per old position: kept or merged
+    done.resize(nb, false);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let p = s.pos[b - fr.bbase];
+        if p < 0 || !reach[p] || now[p] {
+            return bad + 1;
+        }
+        now[p] = true;
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var p = s.pos[b - fr.bbase];
+        done[p] = true;
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[b].first;
+        var ok = true;
+        while ok && (i >= 0 || q < s.bstart[p + 1]) {
+            if q == s.bstart[p + 1] {
+                ok = false;
+            } else if i >= 0 && s.insts[q] == i {
+                if ir::Ir::insts()[i].op != s.recs[q].op {
+                    ok = false;
+                }
+                q += 1;
+                i = ir::Ir::insts()[i].next;
+            } else if hm_get(keys, vals, s.insts[q]) >= 0 {
+                ok = false;
+            } else if q == s.bstart[p + 1] - 1 && s.recs[q].op == ir::Op.Jump && s.cn[s.cstart[q]] == 0 {
+                // A merge: on into the jump's target.
+                let d = s.pos[s.cdest[s.cstart[q]] - fr.bbase];
+                if d == p || d == 0 || npred[d] != 1 || s.pstart[d + 1] > s.pstart[d] || now[d] || done[d] {
+                    ok = false;
+                } else {
+                    p = d;
+                    done[d] = true;
+                    q = s.bstart[d];
+                }
+            } else {
+                // Removed: pure, its results unused.
+                ok = pure_inst(cfg, s.insts[q]);
+                for r in s.rstart[q]..s.rstart[q + 1] {
+                    if used[s.res[r]] {
+                        ok = false;
+                    }
+                }
+                q += 1;
+            }
+        }
+        if !ok {
+            bad += 1;
+        }
+    }
+    for p in 0..nb {
+        if reach[p] && !done[p] {
+            bad += 1;
+        }
+    }
+    var none: bool[>..] = [];
+    var m: i64[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}
+
+fn cse_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var kb: i64[>..<] = [];
+    snap_blocks(s, kb);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var m: i64[>..] = [];
+    m.resize(s.nvals, -1);
+    var paired: bool[>..<] = [];
+    paired.resize(s.insts.len, false);
+    for q in 0..wit.len / 2 {
+        let ki = hm_get(s.hkeys, s.hvals, wit[2 * q]);
+        let kj = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
+        if ki < 0 || kj < 0 || hm_get(keys, vals, wit[2 * q]) >= 0 || hm_get(keys, vals, wit[2 * q + 1]) < 0
+            || s.rstart[ki + 1] - s.rstart[ki] != s.rstart[kj + 1] - s.rstart[kj] {
+            return bad + 1;
+        }
+        paired[ki] = true;
+        for t in 0..s.rstart[ki + 1] - s.rstart[ki] {
+            m[s.res[s.rstart[ki] + t]] = s.res[s.rstart[kj] + t];
+        }
+    }
+    for k in 0..s.insts.len {
+        if !paired[k] && hm_get(keys, vals, s.insts[k]) < 0 {
+            bad += 1;
+        }
+    }
+    var none: bool[>..] = [];
+    bad += check_ops(f, s, keys, vals, none, m);
+    for q in 0..wit.len / 2 {
+        let ki = hm_get(s.hkeys, s.hvals, wit[2 * q]);
+        let kj = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
+        let a = s.recs[ki];
+        let b = s.recs[kj];
+        var ok = a.op == b.op && a.ty == b.ty && a.cc == b.cc && a.size == b.size && a.signed == b.signed && a.imm == b.imm && a.ref == b.ref
+            && a.args.n == b.args.n && a.calls.n == 0 && b.calls.n == 0;
+        for t in 0..a.args.n {
+            if ok && claimed(m, s.ops[s.ostart[ki] + t]) != claimed(m, s.ops[s.ostart[kj] + t]) {
+                ok = false;
+            }
+        }
+        let bi = kb[ki];
+        let bj = kb[kj];
+        if !ok {
+            bad += 1;
+        } else if pure_inst(cfg, wit[2 * q + 1]) {
+            let lj = s.blocks[bj] - fr.bbase;
+            let li = s.blocks[bi] - fr.bbase;
+            if (bi == bj && kj >= ki) || (bi != bj && !ir::dominates(lj, li, idom)) {
+                bad += 1;
+            }
+        } else if a.op == ir::Op.Load || (a.op == ir::Op.Call && !call_writes(cfg, wit[2 * q + 1])) {
+            if bi != bj || kj >= ki {
+                bad += 1;
+            } else {
+                for k in kj + 1..ki {
+                    let op = s.recs[k].op;
+                    if op == ir::Op.Store || ((op == ir::Op.Call || op == ir::Op.CallIndirect) && call_writes(cfg, s.insts[k])) {
+                        bad += 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+fn licm_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    if placed_now(f, keys, vals) != s.insts.len {
+        bad += 1;
+    }
+    var kb: i64[>..<] = [];
+    snap_blocks(s, kb);
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        // Old and new sequences, less what moved out and in.
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        loop {
+            while q < s.bstart[p + 1] && hm_get(keys, vals, s.insts[q]) != s.blocks[p] - fr.bbase {
+                q += 1;
+            }
+            while i >= 0 {
+                let k = hm_get(s.hkeys, s.hvals, i);
+                if k < 0 {
+                    bad += 1;
+                } else if kb[k] == p {
+                    break;
+                } else {
+                    let x = ir::Ir::insts()[i];
+                    var ok = pure_op(x.op) && x.op == s.recs[k].op && x.facts < 0;
+                    for j in 0..x.results.n {
+                        if ir::Ir::values()[ir::at(x.results, j)].facts >= 0 {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        bad += 1;
+                    }
+                }
+                i = ir::Ir::insts()[i].next;
+            }
+            if i < 0 || q == s.bstart[p + 1] {
+                if i >= 0 || q < s.bstart[p + 1] {
+                    bad += 1;
+                }
+                break;
+            }
+            if s.insts[q] != i {
+                bad += 1;
+                break;
+            }
+            q += 1;
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    var none: bool[>..] = [];
+    var m: i64[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}
