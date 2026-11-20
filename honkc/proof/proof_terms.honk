@@ -1,0 +1,281 @@
+// The prover's term arenas between declarations: the atom index
+// (intern_atom, the structural lookups by kind), saved environments' rows,
+// and releasing the terms a declaration's check made once it ends.
+namespace pr;
+import core.core;
+import demand.core;
+import core.list;
+import core.core_ast_vec;
+import dictionary;
+import .proof_state;
+import .proof_omega_work;
+
+// Whether intern_atom makes atoms of this kind (named by a sym alone).
+fn interned_kind(kind: i64) -> bool {
+    return kind == ATOM_VAR || kind == ATOM_LEN;
+}
+
+// Indexes the atoms made since the last call: the first id of each
+// interned atom's fields, and each kind's atoms in id order.
+fn index_atoms() / { Pr } {
+    while Pr::st().atoms_indexed < Pr::atoms().len {
+        let i = Pr::st().atoms_indexed;
+        let a = Pr::atoms()[i];
+        if interned_kind(a.kind) {
+            let key = AtomKey { kind: a.kind, name: a.name, base: a.base, arg2: a.arg2 };
+            if !Pr::atom_keys().contains(key) {
+                Pr::atom_keys().insert(key, i);
+            }
+        }
+        Pr::atom_next().push(-1);
+        Pr::atom_prev().push(-1);
+        if a.kind >= 0 {
+            while Pr::atom_head().len <= a.kind {
+                Pr::atom_head().push(-1);
+                Pr::atom_tail().push(-1);
+            }
+            let t = Pr::atom_tail()[a.kind];
+            if t < 0 {
+                Pr::atom_head()[a.kind] = i;
+            } else {
+                Pr::atom_next()[t] = i;
+            }
+            Pr::atom_prev()[i] = t;
+            Pr::atom_tail()[a.kind] = i;
+        }
+        Pr::st().atoms_indexed = i + 1;
+    }
+}
+
+// Drops atoms from n on from the index, last first.
+fn unindex_atoms(n: i64) / { Pr } {
+    while Pr::st().atoms_indexed > n {
+        let i = Pr::st().atoms_indexed - 1;
+        let a = Pr::atoms()[i];
+        if interned_kind(a.kind) {
+            let key = AtomKey { kind: a.kind, name: a.name, base: a.base, arg2: a.arg2 };
+            let found = Pr::atom_keys().get(key);
+            if found && found == i {
+                Pr::atom_keys().remove(key);
+            }
+        }
+        if a.kind >= 0 {
+            let p = Pr::atom_prev()[i];
+            if p < 0 {
+                Pr::atom_head()[a.kind] = -1;
+            } else {
+                Pr::atom_next()[p] = -1;
+            }
+            Pr::atom_tail()[a.kind] = p;
+        }
+        Pr::st().atoms_indexed = i;
+    }
+}
+
+// The first atom of kind `kind` (-1 if none); next_atom_of gives the rest
+// in id order.
+fn first_atom_of(kind: i64) -> i64 / { Pr } {
+    index_atoms();
+    if kind < 0 || kind >= Pr::atom_head().len {
+        return -1;
+    }
+    return Pr::atom_head()[kind];
+}
+
+fn next_atom_of(aid: i64) -> i64 / { Pr } {
+    return Pr::atom_next()[aid];
+}
+
+fn env_len(r: EnvRun) -> i64 {
+    return r.n;
+}
+
+fn env_at(r: EnvRun, i: i64) -> i64 / { Pr } {
+    return Pr::env_data()[r.first + i];
+}
+
+// ---- releasing a declaration's terms ----
+
+fn term_marks() -> TermMarks / { Pr } {
+    return TermMarks { atoms: Pr::atoms().len, terms: Pr::terms().len, lins: Pr::lins().len,
+        props: Pr::props().len, cache_atoms: Pr::cache_atoms().len, cache_rows: Pr::cache_rows().len };
+}
+
+// Appends lin l to out, to be made again past m: one made before m as
+// (0, l); a known one as (1, c0, n, then n (atom, coeff) pairs), its atoms
+// renumbered by amap. False when l is unknown or names a dropped atom: no
+// later lin can then equal it.
+fn save_term_lin(l: i64, m: TermMarks, amap: const i64[:], out: i64[>..<]&) -> bool / { Pr, core::Core } {
+    if l < m.lins {
+        out.push(0);
+        out.push(l);
+        return true;
+    }
+    let v = Pr::lins()[l];
+    if !v.known {
+        return false;
+    }
+    let n = core::len(v.terms);
+    out.push(1);
+    out.push(v.c0);
+    out.push(n);
+    for i in 0..n {
+        let t = Pr::terms()[core::at(v.terms, i)];
+        var a = t.atom;
+        if a >= m.atoms {
+            a = amap[a - m.atoms];
+            if a < 0 {
+                return false;
+            }
+        }
+        out.push(a);
+        out.push(t.coeff);
+    }
+    return true;
+}
+
+// The lin save_term_lin wrote at d[k..], made again, and where the next
+// one starts.
+fn load_term_lin(d: const i64[:], k: i64) -> i64, i64 / { Pr, core::Core } {
+    if d[k] == 0 {
+        return d[k + 1], k + 2;
+    }
+    let c0 = d[k + 1];
+    let n = d[k + 2];
+    let mark = core::Core::scratch().len;
+    for i in 0..n {
+        core::Core::scratch().push(new_term(d[k + 3 + 2 * i], d[k + 4 + 2 * i]));
+    }
+    Pr::lins().push(SymLin { known: true, c0: c0, terms: core::close(mark) });
+    return Pr::lins().len - 1, k + 3 + 2 * n;
+}
+
+// Whether cached prop p's lists end before m's.
+fn prop_cache_within(p: i64, m: TermMarks) -> bool / { Pr } {
+    let c = Pr::prop_cache()[p];
+    if c.has_atoms && c.atoms_first + c.atoms_n > m.cache_atoms {
+        return false;
+    }
+    if c.has_rows && c.rows_first + c.rows_len > m.cache_rows {
+        return false;
+    }
+    if c.has_neg && c.neg_first + c.neg_len > m.cache_rows {
+        return false;
+    }
+    return true;
+}
+
+// Releases the terms a declaration's check made since m: what it computed
+// is in the obligations it recorded, and no binding outside it names them
+// (check_fn_decl_spec restores the environment). An atom a later lin could
+// still equal is kept, in order: one intern_atom names, and one whose lins
+// name only kept atoms (the others hold a value no later lin can equal).
+// The caches made since m go; omega's work system is loaded afresh.
+fn release_terms(m: TermMarks) / { Pr, core::Core } {
+    if Pr::st().keep_terms {
+        return;
+    }
+    if Pr::atoms().len == m.atoms && Pr::terms().len == m.terms && Pr::lins().len == m.lins
+        && Pr::props().len == m.props && Pr::cache_atoms().len == m.cache_atoms
+        && Pr::cache_rows().len == m.cache_rows {
+        return;
+    }
+    var amap: i64[>..] = [];
+    var saved: i64[>..<] = [];
+    var next = m.atoms;
+    for i in m.atoms..Pr::atoms().len {
+        let a = Pr::atoms()[i];
+        let start = saved.len;
+        var keep = false;
+        saved.push(a.kind);
+        saved.push(a.name);
+        if interned_kind(a.kind) {
+            saved.push(a.base);
+            saved.push(a.arg2);
+            keep = true;
+        } else if a.kind == ATOM_DIV || a.kind == ATOM_MOD {
+            keep = save_term_lin(a.base, m, amap[..], saved);
+            saved.push(a.arg2);
+        } else if a.kind == ATOM_BITS || a.kind == ATOM_QUOT {
+            keep = save_term_lin(a.base, m, amap[..], saved) && save_term_lin(a.arg2, m, amap[..], saved);
+        } else if a.kind == ATOM_CALL || a.kind == ATOM_QUANT {
+            let values = core::pair_list(a.base);
+            saved.push(core::len(values));
+            keep = true;
+            for j in 0..core::len(values) {
+                if keep {
+                    keep = save_term_lin(core::at(values, j), m, amap[..], saved);
+                }
+            }
+            saved.push(a.arg2);
+        } else if a.kind != ATOM_PATH {
+            return;
+        }
+        if keep {
+            amap.push(next);
+            next++;
+        } else {
+            amap.push(-1);
+            saved.resize(start);
+        }
+    }
+    w_truncate(0);
+    let np = if Pr::prop_cache().len < m.props {
+        Pr::prop_cache().len
+    } else {
+        m.props
+    };
+    for p in 0..np {
+        if !prop_cache_within(p, m) {
+            Pr::prop_cache()[p] = PropCache {
+                atoms_first: 0, atoms_n: 0, rows_first: 0, rows_len: 0,
+                vacuous: false, has_atoms: false, has_rows: false,
+                neg_first: 0, neg_len: 0, has_neg: false,
+            };
+        }
+    }
+    let nl = if Pr::lin_cache().len < m.lins {
+        Pr::lin_cache().len
+    } else {
+        m.lins
+    };
+    for l in 0..nl {
+        let c = Pr::lin_cache()[l];
+        if c.has && c.first + c.n > m.cache_atoms {
+            Pr::lin_cache()[l] = LinCache { first: 0, n: 0, has: false };
+        }
+    }
+    unindex_atoms(m.atoms);
+    Pr::trim_terms(m);
+    var k = 0;
+    while k < saved.len {
+        let kind = saved[k];
+        let name = saved[k + 1];
+        k += 2;
+        if interned_kind(kind) {
+            Pr::atoms().push(SymAtom { kind: kind, name: name, base: saved[k], arg2: saved[k + 1] });
+            k += 2;
+        } else if kind == ATOM_DIV || kind == ATOM_MOD {
+            let base, k1 = load_term_lin(saved[..], k);
+            Pr::atoms().push(SymAtom { kind: kind, name: name, base: base, arg2: saved[k1] });
+            k = k1 + 1;
+        } else if kind == ATOM_BITS || kind == ATOM_QUOT {
+            let base, k1 = load_term_lin(saved[..], k);
+            let arg2, k2 = load_term_lin(saved[..], k1);
+            Pr::atoms().push(SymAtom { kind: kind, name: name, base: base, arg2: arg2 });
+            k = k2;
+        } else {
+            let n = saved[k];
+            k++;
+            let mark = core::Core::scratch().len;
+            for j in 0..n {
+                let l, k1 = load_term_lin(saved[..], k);
+                core::Core::scratch().push(l);
+                k = k1;
+            }
+            let values = core::close(mark);
+            Pr::atoms().push(SymAtom { kind: kind, name: name, base: core::list_pair(values), arg2: saved[k] });
+            k++;
+        }
+    }
+}
