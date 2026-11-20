@@ -14,3 +14,7 @@ Accepted:
    (main: "do not fill Txt[1]", "requires operands of the same type").
    §4.2 (`docs/design/language/04.2-construction-contexts.md`): a literal
    of variable elements is a `T[]`; §4.5 compares arrays by length.
+3. `Two { a: 1.5, const for <C> in [1] { b: x, } }` (`x: u8`, `struct
+   Two<A, B> { a: A, b: B }`) as `Two<f64, u8>` (main: "cannot infer
+   generic parameter"). §6.5 (`docs/design/language/06.5-for.md`):
+   fragments expand as struct initializer fields before semantic checks.
