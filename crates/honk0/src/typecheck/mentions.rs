@@ -7,12 +7,8 @@ use super::state::*;
 
 impl<'a> TypeCheck<'a> {
     pub(super) fn clear_node_memo(memo: &mut MentionCache, n: NodeId) {
-        if n < memo.nodes.len() {
-            memo.nodes[n] = None;
-        }
-        if n < memo.blocks.len() {
-            memo.blocks[n] = None;
-        }
+        memo.nodes.remove(&n);
+        memo.blocks.remove(&n);
         memo.used_after_cache.clear();
     }
 
@@ -28,7 +24,7 @@ impl<'a> TypeCheck<'a> {
                     let f = &self.ast.functions[sf];
                     if f.is_nested
                         && let Some(body) = f.body
-                        && let Some(Some(bm)) = memo.nodes.get(body).cloned()
+                        && let Some(bm) = memo.nodes.get(&body).cloned()
                     {
                         for &id in &bm.idents {
                             let is_param = f
@@ -70,7 +66,7 @@ impl<'a> TypeCheck<'a> {
             let Some(&sym) = memo.sym_to_id.get(name) else {
                 return false;
             };
-            let m = memo.nodes[n].as_ref().unwrap();
+            let m = &memo.nodes[&n];
             if m.idents.binary_search(&sym).is_ok() {
                 return true;
             }
@@ -80,7 +76,7 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
         let memo = self.mention_memo.borrow();
-        let m = memo.nodes[n].as_ref().unwrap();
+        let m = &memo.nodes[&n];
         memo.reach_by_name[&sym]
             .iter()
             .any(|c| m.callees.binary_search(c).is_ok())
@@ -124,7 +120,7 @@ impl<'a> TypeCheck<'a> {
             let Some(body) = f.body.filter(|_| f.is_nested) else {
                 continue;
             };
-            let bm = memo.nodes[body].as_ref().unwrap().clone();
+            let bm = memo.nodes[&body].clone();
             for &id in &bm.idents {
                 let is_param = f
                     .params
@@ -175,13 +171,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub(super) fn ensure_node_mentions(&self, n: NodeId) {
-        if self
-            .mention_memo
-            .borrow()
-            .nodes
-            .get(n)
-            .is_some_and(Option::is_some)
-        {
+        if self.mention_memo.borrow().nodes.contains_key(&n) {
             return;
         }
         let (mut m, mut seen) = (NodeMentions::default(), HashSet::new());
@@ -193,11 +183,7 @@ impl<'a> TypeCheck<'a> {
             v.dedup();
         }
         let mut memo = self.mention_memo.borrow_mut();
-        if memo.nodes.len() <= n {
-            memo.nodes
-                .resize_with(self.ast.nodes.len().max(n + 1), || None);
-        }
-        memo.nodes[n] = Some(m);
+        memo.nodes.insert(n, m);
     }
 
     pub(super) fn visit_mentions_in(
@@ -207,7 +193,7 @@ impl<'a> TypeCheck<'a> {
         on_ident: &mut dyn FnMut(u32),
         on_callee: &mut dyn FnMut(u32),
     ) {
-        if let Some(Some(cached)) = self.mention_memo.borrow().nodes.get(n) {
+        if let Some(cached) = self.mention_memo.borrow().nodes.get(&n) {
             cached.idents.iter().for_each(|&id| on_ident(id));
             cached.callees.iter().for_each(|&c| on_callee(c));
             return;
@@ -215,7 +201,7 @@ impl<'a> TypeCheck<'a> {
         if matches!(self.ast.nodes[n].kind, NodeKind::Block { .. }) {
             self.ensure_block_mentions(n);
             let memo = self.mention_memo.borrow();
-            let cached_b = memo.blocks[n].as_ref().unwrap();
+            let cached_b = &memo.blocks[&n];
             cached_b.idents.iter().for_each(|&(id, _, _)| on_ident(id));
             cached_b.callees.iter().for_each(|&(c, _, _)| on_callee(c));
             return;
@@ -226,7 +212,7 @@ impl<'a> TypeCheck<'a> {
                 if let Some(body) = self.ast.functions[*sf].body {
                     self.ensure_node_mentions(body);
                     let memo = self.mention_memo.borrow();
-                    let bm = memo.nodes[body].as_ref().unwrap();
+                    let bm = &memo.nodes[&body];
                     let captured = |id| {
                         !self.ast.functions[*sf]
                             .params
@@ -277,7 +263,7 @@ impl<'a> TypeCheck<'a> {
             }
             self.ensure_node_mentions(item);
             let memo = self.mention_memo.borrow();
-            let m = memo.nodes[item].as_ref().unwrap();
+            let m = &memo.nodes[&item];
             later.extend(m.idents.iter().chain(m.callees.iter()).copied());
         }
     }
@@ -294,13 +280,7 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub(super) fn ensure_block_mentions(&self, b: NodeId) {
-        if self
-            .mention_memo
-            .borrow()
-            .blocks
-            .get(b)
-            .is_some_and(Option::is_some)
-        {
+        if self.mention_memo.borrow().blocks.contains_key(&b) {
             return;
         }
         let mut bm = BlockMentions::default();
@@ -309,7 +289,7 @@ impl<'a> TypeCheck<'a> {
             let mut add_item = |item: NodeId, idx: usize| {
                 self.ensure_node_mentions(item);
                 let memo = self.mention_memo.borrow();
-                let m = memo.nodes[item].as_ref().unwrap();
+                let m = &memo.nodes[&item];
                 bm.idents.extend(m.idents.iter().map(|&id| (id, idx, idx)));
                 bm.callees.extend(m.callees.iter().map(|&c| (c, idx, idx)));
             };
@@ -357,11 +337,7 @@ impl<'a> TypeCheck<'a> {
             }
         }
         let mut memo = self.mention_memo.borrow_mut();
-        if memo.blocks.len() <= b {
-            memo.blocks
-                .resize_with(self.ast.nodes.len().max(b + 1), || None);
-        }
-        memo.blocks[b] = Some(bm);
+        memo.blocks.insert(b, bm);
     }
 
     pub(super) fn block_mentions_in_range(
@@ -394,7 +370,7 @@ impl<'a> TypeCheck<'a> {
             let Some(&sym) = memo.sym_to_id.get(name) else {
                 return Some(false);
             };
-            let bm = memo.blocks[b].as_ref().unwrap();
+            let bm = &memo.blocks[&b];
             if check_span(&bm.idents, sym, &mut uncertain) {
                 return Some(true);
             }
@@ -402,7 +378,7 @@ impl<'a> TypeCheck<'a> {
         };
         if has_callees && self.prepare_reach_for_sym(sym, name) {
             let memo = self.mention_memo.borrow();
-            let bm = memo.blocks[b].as_ref().unwrap();
+            let bm = &memo.blocks[&b];
             if memo.reach_by_name[&sym]
                 .iter()
                 .any(|&csym| check_span(&bm.callees, csym, &mut uncertain))

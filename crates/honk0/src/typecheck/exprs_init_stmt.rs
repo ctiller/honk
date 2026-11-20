@@ -294,8 +294,11 @@ impl<'a> TypeCheck<'a> {
             .filter(|bp| bp.scopeidx == cut - 1 && self.frame_of_scope(bp.scopeidx) == frameidx)
         {
             self.ensure_block_mentions(bp.block);
-            let next = self.mention_memo.borrow().blocks[bp.block]
-                .as_ref()
+            let next = self
+                .mention_memo
+                .borrow()
+                .blocks
+                .get(&bp.block)
                 .and_then(|bm| bm.next_exit.get(bp.idx).copied())
                 .unwrap_or((usize::MAX, 0));
             let to = match next.1 {

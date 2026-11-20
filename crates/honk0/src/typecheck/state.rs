@@ -21,8 +21,8 @@ pub struct BlockMentions {
 #[derive(Debug, Clone, Default)]
 pub struct MentionCache {
     pub sym_to_id: HashMap<String, u32>,
-    pub nodes: Vec<Option<NodeMentions>>,
-    pub blocks: Vec<Option<BlockMentions>>,
+    pub nodes: HashMap<NodeId, NodeMentions>,
+    pub blocks: HashMap<NodeId, BlockMentions>,
     pub indexed_localfns: Vec<FnId>,
     pub callers_of: HashMap<u32, Vec<FnId>>,
     pub ident_fns: HashMap<u32, Vec<FnId>>,
