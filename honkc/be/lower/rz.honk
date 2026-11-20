@@ -523,13 +523,26 @@ fn rz_init(h: i64, stk: i64, t: i64) {
 // Appends count elements of esz bytes from src to the destination.
 // The element count of the value of type t whose header (or image) is at h.
 fn len_get(h: i64, t: i64) -> i64 {
+    if is_vprefix(t) {
+        return vprefix_len(h);
+    }
     if is_var_array(t) {
         return resize_int(load_ty(ty_of_size(var_prefix(t)), h, 0), be::Ty.I64, false);
     }
     return load64(h, 8);
 }
 
-fn len_set(h: i64, t: i64, v: i64) {
+// (stk: the slot holding the address of the stack the value is built
+// on, at whose top its elements end; -1 if unknown.)
+fn len_set(h: i64, t: i64, v: i64, stk: i64) {
+    if is_vprefix(t) {
+        if stk < 0 {
+            unsupported("a T[varint] length set aside from its stack");
+            return;
+        }
+        vprefix_set(h, v, stk);
+        return;
+    }
     if is_var_array(t) {
         let psz = var_prefix(t);
         if psz < 8 {
@@ -554,22 +567,29 @@ fn append_elems(d: Dst, src: i64, count: i64, esz: i64) {
     };
     copy_bytes_dyn(top, src, n);
     store_v(bin(ir::Op.Iadd, top, n), stk, 0);
-    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), count));
+    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), count), d.stk);
 }
 
 // Appends node e's value as one element of type sub; the new element's
 // address.
 fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
     if is_varint(sub) {
-        // (Its elements' reads and text walk fixed strides yet.)
-        return unsupported("a store of a varint");
+        // Its value encoded at the top (the element's address).
+        let v = slot(8);
+        store_slot(v, val_as(e, t_i64()));
+        let at = slot(8);
+        store_slot(at, top_at(d.stk));
+        vint_push(load_slot(v, be::Ty.I64), d.stk);
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk);
+        return load_slot(at, be::Ty.I64);
     }
     if is_image(sub) {
         // Built in place at the top, as its own image.
         let s = img_begin(d.stk, sub);
         construct(e, Dst { kind: D_STACK, slot: s, ty: sub, stk: d.stk });
         let h = load_slot(d.slot, be::Ty.I64);
-        len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
+        len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk);
         return load_slot(s, be::Ty.I64);
     }
     let esz = size_of(sub);
@@ -591,7 +611,7 @@ fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
         store_typed(e, sub, load_slot(at, be::Ty.I64));
     }
     let h = load_slot(d.slot, be::Ty.I64);
-    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)));
+    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk);
     return load_slot(at, be::Ty.I64);
 }
 
@@ -642,6 +662,14 @@ fn construct(n: i64, d: Dst) {
                 // elements appended (cg's call_builds_at).
                 let h = rz_temp_as_type(n, rt);
                 let e, len = elems_len(h, rt);
+                append_elems_of(d, e, len, sub);
+                return;
+            }
+            if rt >= 0 && !is_grown(rt) && is_fixed(rt) && !is_plain_ref(rt) {
+                // A slice or fixed array: its elements, from a temporary.
+                let s = slot(size_of(rt));
+                call_into(n, slot_addr(s));
+                let e, len = elems_len(slot_addr(s), rt);
                 append_elems_of(d, e, len, sub);
                 return;
             }
@@ -696,51 +724,7 @@ fn construct(n: i64, d: Dst) {
     append_elems_of(d, e, len, sub);
 }
 
-// Appends count elements of type sub from src (images walked).
-fn append_elems_of(d: Dst, src: i64, count: i64, sub: i64) {
-    if is_fixed(sub) {
-        append_elems(d, src, count, size_of(sub));
-        return;
-    }
-    let ss = slot(8);
-    store_slot(ss, src);
-    let cs = slot(8);
-    store_slot(cs, count);
-    let nb = elems_bytes(src, count, sub);
-    let h = load_slot(d.slot, be::Ty.I64);
-    let stk = load_slot(d.stk, be::Ty.I64);
-    let bs = slot(8);
-    store_slot(bs, nb);
-    let top = top_of(stk);
-    copy_bytes_dyn(top, load_slot(ss, be::Ty.I64), load_slot(bs, be::Ty.I64));
-    store_v(bin(ir::Op.Iadd, top_of(load_slot(d.stk, be::Ty.I64)), load_slot(bs, be::Ty.I64)), load_slot(d.stk, be::Ty.I64), 0);
-    let h2 = load_slot(d.slot, be::Ty.I64);
-    len_set(h2, d.ty, bin(ir::Op.Iadd, len_get(h2, d.ty), load_slot(cs, be::Ty.I64)));
-}
-
 fn field_type(t: i64, k: i64) -> i64 {
     let fields, ftypes = struct_fields(t);
     return core::at(ftypes, k);
-}
-
-// The first result type of call n as its spec (or builtin) makes it, -1
-// if unknown.
-fn call_ret_type(n: i64) -> i64 {
-    let ci = core::Core::nodes()[n].call_info;
-    if ci < 0 {
-        return -1;
-    }
-    let info = core::Core::callinfos()[ci];
-    if info.builtin >= 0 || info.fv_body >= 0 || core::len(info.ret_types) == 0 {
-        return -1;
-    }
-    return core::at(info.ret_types, 0);
-}
-
-// A temporary of grown type t holding call n's result, the call making it
-// directly: its header's (image's) address.
-fn rz_temp_as_type(n: i64, t: i64) -> i64 {
-    let d = temp_dst(t);
-    call_construct(n, d);
-    return load_slot(d.slot, be::Ty.I64);
 }

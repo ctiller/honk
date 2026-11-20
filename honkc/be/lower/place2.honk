@@ -140,6 +140,28 @@ fn slice_into(n: i64, addr: i64) {
 
 // `[v; n]` appended to d: v evaluated once, then n copies.
 fn fill_construct(d: Dst, fill: i64, count: i64, sub: i64) {
+    if count >= 0 && is_varint(sub) {
+        // The value once, encoded count times.
+        let v = slot(8);
+        store_slot(v, val_as(fill, t_i64()));
+        let cs = slot(8);
+        store_slot(cs, index_val(count));
+        let i = slot(8);
+        store_slot(i, k64(0));
+        let head = new_block();
+        let body = new_block();
+        let done = new_block();
+        start(head);
+        branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(cs, be::Ty.I64)), body, done);
+        start(body);
+        vint_push(load_slot(v, be::Ty.I64), d.stk);
+        store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+        goto_(head);
+        start(done);
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), load_slot(cs, be::Ty.I64)), d.stk);
+        return;
+    }
     if count < 0 || !is_fixed(sub) {
         unsupported("a fill literal into a resizable array");
         return;
@@ -148,23 +170,11 @@ fn fill_construct(d: Dst, fill: i64, count: i64, sub: i64) {
     let tmp = fill_tmp(fill, sub);
     let cs = slot(8);
     store_slot(cs, index_val(count));
-    let i = slot(8);
-    store_slot(i, k64(0));
-    let head = new_block();
-    let body = new_block();
-    let done = new_block();
-    start(head);
-    branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(cs, be::Ty.I64)), body, done);
-    start(body);
+    fill_elems(top_of(load_slot(d.stk, be::Ty.I64)), load_slot(cs, be::Ty.I64), tmp, sub, false);
     let stk = load_slot(d.stk, be::Ty.I64);
-    let top = top_of(stk);
-    fill_at(top, tmp, sub);
-    store_v(bin(ir::Op.Iadd, top, k64(esz)), load_slot(d.stk, be::Ty.I64), 0);
-    store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
-    goto_(head);
-    start(done);
+    store_v(bin(ir::Op.Iadd, top_of(stk), bin(ir::Op.Imul, load_slot(cs, be::Ty.I64), k64(esz))), load_slot(d.stk, be::Ty.I64), 0);
     let h = load_slot(d.slot, be::Ty.I64);
-    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), load_slot(cs, be::Ty.I64)));
+    len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), load_slot(cs, be::Ty.I64)), d.stk);
 }
 
 // Whether a reference to type a is one to a value of type b (the
@@ -402,4 +412,90 @@ fn is_inline(n: i64) -> bool {
             return false;
         },
     }
+}
+
+// count (an I64) elements of fixed type sub from base (an I64), each the
+// value fill_tmp left in slot tmp: one memset for a one-byte value or an
+// all-zero one (none at all when the bytes are zeroed already), else a
+// loop, so that the code and its run stay small however many there are.
+fn fill_elems(base: i64, count: i64, tmp: i64, sub: i64, zeroed: bool) {
+    let bs = slot(8);
+    store_slot(bs, base);
+    let cs = slot(8);
+    store_slot(cs, count);
+    let esz = size_of(sub);
+    let done = new_block();
+    if !is_rel_ref(sub) && (esz == 1 || esz == 2 || esz == 4 || esz == 8) {
+        let ty = ty_of_size(esz);
+        let v = load_ty(ty, slot_addr(tmp), 0);
+        if esz == 1 && !zeroed {
+            rt_call("gs_ir_memset", [load_slot(bs, be::Ty.I64), resize_int(v, be::Ty.I64, false), load_slot(cs, be::Ty.I64)], 0);
+            return;
+        }
+        let z = new_block();
+        let lp = new_block();
+        branch(icmp(ir::Cond.Eq, v, kc(ty, 0)), z, lp);
+        start(z);
+        if !zeroed {
+            rt_call("gs_ir_memset", [load_slot(bs, be::Ty.I64), k64(0), bin(ir::Op.Imul, load_slot(cs, be::Ty.I64), k64(esz))], 0);
+        }
+        goto_(done);
+        start(lp);
+    }
+    let i = slot(8);
+    store_slot(i, k64(0));
+    let head = new_block();
+    let body = new_block();
+    start(head);
+    branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(cs, be::Ty.I64)), body, done);
+    start(body);
+    let ea = bin(ir::Op.Iadd, load_slot(bs, be::Ty.I64), bin(ir::Op.Imul, load_slot(i, be::Ty.I64), k64(esz)));
+    fill_at(ea, tmp, sub);
+    store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(done);
+}
+
+// The first result type of call n as its spec (or builtin) makes it, -1
+// if unknown.
+fn call_ret_type(n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return -1;
+    }
+    let info = core::Core::callinfos()[ci];
+    if info.builtin >= 0 || info.fv_body >= 0 || core::len(info.ret_types) == 0 {
+        return -1;
+    }
+    return core::at(info.ret_types, 0);
+}
+
+// A temporary of grown type t holding call n's result, the call making it
+// directly: its header's (image's) address.
+fn rz_temp_as_type(n: i64, t: i64) -> i64 {
+    let d = temp_dst(t);
+    call_construct(n, d);
+    return load_slot(d.slot, be::Ty.I64);
+}
+
+// Appends count elements of type sub from src (images walked).
+fn append_elems_of(d: Dst, src: i64, count: i64, sub: i64) {
+    if is_fixed(sub) {
+        append_elems(d, src, count, size_of(sub));
+        return;
+    }
+    let ss = slot(8);
+    store_slot(ss, src);
+    let cs = slot(8);
+    store_slot(cs, count);
+    let nb = elems_bytes(src, count, sub);
+    let h = load_slot(d.slot, be::Ty.I64);
+    let stk = load_slot(d.stk, be::Ty.I64);
+    let bs = slot(8);
+    store_slot(bs, nb);
+    let top = top_of(stk);
+    copy_bytes_dyn(top, load_slot(ss, be::Ty.I64), load_slot(bs, be::Ty.I64));
+    store_v(bin(ir::Op.Iadd, top_of(load_slot(d.stk, be::Ty.I64)), load_slot(bs, be::Ty.I64)), load_slot(d.stk, be::Ty.I64), 0);
+    let h2 = load_slot(d.slot, be::Ty.I64);
+    len_set(h2, d.ty, bin(ir::Op.Iadd, len_get(h2, d.ty), load_slot(cs, be::Ty.I64)), d.stk);
 }

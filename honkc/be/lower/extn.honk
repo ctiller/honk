@@ -1,0 +1,181 @@
+// Externs in machine code and their kin (cg's cg_emit_globals_main.honk,
+// catch_ext.rs): library externs bound at startup through pointers, the
+// runtime's exported functions called as they are, catch regions'
+// _setjmp, the atomics.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .rz;
+import .nlr;
+import .rel;
+import .thr;
+import .adt;
+import .arr;
+import .bi;
+import .render;
+import .host;
+import .fv;
+import .img;
+import .disp;
+import .stk;
+import .place2;
+import .fb;
+import .call;
+
+// The data object holding library extern spec sp's function pointer.
+fn dl_data(sp: i64) -> i64 {
+    var i = 0;
+    while i < lower::Lw::dls().len {
+        if lower::Lw::dls()[i] == sp {
+            return lower::Lw::dls()[i + 1];
+        }
+        i += 2;
+    }
+    var name: u8[>..] = [];
+    format(name, f"gs_dl{lower::Lw::dls().len / 2}");
+    let d = ir::declare_data(name, 8, 8, []);
+    lower::Lw::dls().push(sp);
+    lower::Lw::dls().push(d);
+    return d;
+}
+
+// gs_main's part, before the globals' initializers: each library extern's
+// pointer bound (cg's gs_dl_bind call over gs_dllibs and gs_dlbinds: a
+// library is { name }, a binding { lib (i32), sym, slot }).
+fn dl_bind_all() {
+    let nb = lower::Lw::dls().len / 2;
+    if nb == 0 {
+        return;
+    }
+    var libs: i64[>..] = [];   // dylib symbols, in order of first use
+    var which: i64[>..] = [];
+    for k in 0..nb {
+        let d = core::Core::functions()[core::spec_at(lower::Lw::dls()[2 * k]).sf].dylib;
+        var at = -1;
+        for j in 0..libs.len {
+            if libs[j] == d {
+                at = j;
+            }
+        }
+        if at < 0 {
+            at = libs.len;
+            libs.push(d);
+        }
+        which.push(at);
+    }
+    let ls = slot(8 * libs.len);
+    for j in 0..libs.len {
+        var t: u8[>..] = [];
+        t.append(core::text(libs[j]));
+        let a = bytes_addr(t, true);
+        here();
+        store_v(a, slot_addr(ls), 8 * j);
+    }
+    let bs = slot(24 * nb);
+    for k in 0..nb {
+        let fd = core::Core::functions()[core::spec_at(lower::Lw::dls()[2 * k]).sf];
+        var t: u8[>..] = [];
+        t.append(core::text(fd.cname));
+        let a = bytes_addr(t, true);
+        here();
+        store_v(kc(be::Ty.I32, which[k]), slot_addr(bs), 24 * k);
+        store_v(a, slot_addr(bs), 24 * k + 8);
+        here();
+        store_v(ir::data_addr(lower::Lw::dls()[2 * k + 1], 0), slot_addr(bs), 24 * k + 16);
+    }
+    rt_call("gs_dl_bind", [slot_addr(ls), k64(libs.len), slot_addr(bs), k64(nb)], 0);
+}
+
+// A catch region's entry in machine code (catch_ext.rs's macros
+// gs_catch_abort and gs_catch_check): the catch frame's jmp_buf from
+// gs_catch_push, then _setjmp on it in this function's own frame; true
+// on its first return. A failure longjmps back, _setjmp returning nonzero.
+// _setjmp returns twice: be/x64 keeps no value in a register across it.
+fn catch_setjmp(check: bool) -> i64 {
+    let push = rt_func("gs_catch_push", [be::Ty.I32], [be::Ty.I64]);
+    let jb = call1(push, [kc(be::Ty.I32, if check {
+        1
+    } else {
+        0
+    })]);
+    let sj = rt_func("_setjmp", [be::Ty.I64], [be::Ty.I32]);
+    let r = call1(sj, [jb]);
+    return icmp(ir::Cond.Eq, r, kc(be::Ty.I32, 0));
+}
+
+// The runtime's atomics (catch_ext.rs gs_atomic_load, gs_atomic_cas:
+// macros over the C compiler's sequentially consistent builtins), here
+// plain loads and stores: a program of one thread.
+fn atomic_op(n: i64, s: core::FnSpec, cas: bool) -> i64 {
+    let an = arg_nodes(n, core::len(s.arg_types));
+    let p = ref_arg(core::at(an, 0));
+    let ps = slot(8);
+    store_slot(ps, p);
+    let t = ref_sub(core::at(s.arg_types, 0));
+    if lower::Lw::sc().native {
+        // In machine code, as the C compiler's sequentially consistent
+        // builtins (the glue's gs_ir_atomic_load and gs_ir_atomic_cas).
+        let ty = scalar_or_abort(t);
+        let sz = k64(be::ty_size(ty));
+        if !cas {
+            let x = rt_call("gs_ir_atomic_load", [load_slot(ps, be::Ty.I64), sz], 1);
+            return resize_int(x, ty, false);
+        }
+        let e = resize_int(val_as(core::at(an, 1), t), be::Ty.I64, false);
+        let es = slot(8);
+        store_slot(es, e);
+        let v = resize_int(val_as(core::at(an, 2), t), be::Ty.I64, false);
+        let pa = load_slot(ps, be::Ty.I64);
+        return call1(rt_func("gs_ir_atomic_cas", [be::Ty.I64, be::Ty.I64, be::Ty.I64, be::Ty.I64], [be::Ty.I8]), [pa, sz, load_slot(es, be::Ty.I64), v]);
+    }
+    if !cas {
+        return load_scalar(t, load_slot(ps, be::Ty.I64));
+    }
+    let e = val_as(core::at(an, 1), t);
+    let v = val_as(core::at(an, 2), t);
+    let old = load_scalar(t, load_slot(ps, be::Ty.I64));
+    let same = icmp(ir::Cond.Eq, old, e);
+    let r = slot(1);
+    store_slot(r, same);
+    let yes = new_block();
+    let done = new_block();
+    branch(same, yes, done);
+    start(yes);
+    store_v(v, load_slot(ps, be::Ty.I64), 0);
+    start(done);
+    return load_slot(r, be::Ty.I8);
+}
+
+// The C runtime's exported functions (GS_API, header_api.rs) a lowered
+// program may call in machine code though the interpreter's host does not
+// serve them.
+let NATIVE_EXTERNS: const u8[:][18] = [
+    "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow", "gs_trim_memory",
+    "gs_os_write_file", "gs_os_is_dir", "gs_os_make_dir", "gs_os_time_ns", "gs_os_read_file",
+    "gs_os_append_file", "gs_os_file_exists", "gs_os_getenv", "gs_os_clock_ns", "gs_os_sleep_ms",
+    "gs_os_rename_file", "gs_os_write_stdout", "gs_find_any", "gs_find_pair",
+];
+
+fn native_extern(name: const u8[:]) -> bool {
+    for x in NATIVE_EXTERNS {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}

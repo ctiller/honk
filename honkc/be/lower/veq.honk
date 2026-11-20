@@ -1,0 +1,178 @@
+// Equality of values of variable size (language §4.5: structs and ADTs
+// memberwise, arrays element by element, pads ignored, floats by their
+// values; cg's cg_types_eq.honk): images walked field by field, frame
+// objects by their fixed fields and then their tails, resizable images
+// (rimg.honk) by their fields before the last and then its elements,
+// arrays of variable-size elements by walking both runs.
+namespace lower;
+import core.core;
+import core.list;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .place;
+import .img;
+import .adt;
+import .vint;
+import .eq;
+import .rimg;
+
+// Whether the values of type t at the places in slots as_ and bs (a
+// header, an image's address, or a fixed value's) are equal: an I8.
+fn veq(as_: i64, bs: i64, t: i64) -> i64 {
+    if is_fixed(t) {
+        if !eq_ok(t) {
+            return unsupported(f"a comparison of {type_desc(t)} values");
+        }
+        return eq_at(as_, bs, k64(0), t);
+    }
+    if is_varint(t) {
+        let x = slot(8);
+        store_slot(x, vint_read(load_slot(as_, be::Ty.I64)));
+        return icmp(ir::Cond.Eq, load_slot(x, be::Ty.I64), vint_read(load_slot(bs, be::Ty.I64)));
+    }
+    let sub = elem_type(t);
+    if sub >= 0 {
+        let e1, l1 = elems_len(load_slot(as_, be::Ty.I64), t);
+        let es1 = slot(8);
+        store_slot(es1, e1);
+        let ls1 = slot(8);
+        store_slot(ls1, l1);
+        let e2, l2 = elems_len(load_slot(bs, be::Ty.I64), t);
+        let es2 = slot(8);
+        store_slot(es2, e2);
+        let ls2 = slot(8);
+        store_slot(ls2, l2);
+        return elems_eq(es1, ls1, es2, ls2, sub);
+    }
+    let r = slot(1);
+    store_slot(r, kc(be::Ty.I8, 1));
+    if is_frame_obj(t) {
+        let fields, ftypes = struct_fields(t);
+        for i in 0..core::len(fields) {
+            if core::Core::fields()[core::at(fields, i)].is_pad {
+                continue;
+            }
+            let fo = field_off(fields, ftypes, i);
+            let pa = slot(8);
+            store_slot(pa, addr_off(load_slot(as_, be::Ty.I64), fo));
+            let pb = slot(8);
+            store_slot(pb, addr_off(load_slot(bs, be::Ty.I64), fo));
+            and_into(r, veq(pa, pb, core::at(ftypes, i)));
+        }
+        return load_slot(r, be::Ty.I8);
+    }
+    let rimg = is_rimg(t);
+    if !rimg && !is_image(t) {
+        return unsupported(f"a comparison of {type_desc(t)} values");
+    }
+    // Where the fields start in each (a resizable image's after its header).
+    let a0 = slot(8);
+    let b0 = slot(8);
+    if rimg {
+        store_slot(a0, load64(load_slot(as_, be::Ty.I64), 0));
+        store_slot(b0, load64(load_slot(bs, be::Ty.I64), 0));
+    } else {
+        store_slot(a0, load_slot(as_, be::Ty.I64));
+        store_slot(b0, load_slot(bs, be::Ty.I64));
+    }
+    if !is_enum(t) {
+        let fields, ftypes = if_run(t);
+        run_eq(r, as_, bs, a0, b0, fields, ftypes, rimg);
+        return load_slot(r, be::Ty.I8);
+    }
+    let ts = enum_tag_size(t);
+    let tag = slot(8);
+    store_slot(tag, resize_int(load_ty(ty_of_size(ts), load_slot(a0, be::Ty.I64), 0), be::Ty.I64, false));
+    let tb = resize_int(load_ty(ty_of_size(ts), load_slot(b0, be::Ty.I64), 0), be::Ty.I64, false);
+    store_slot(r, icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), tb));
+    store_slot(a0, addr_off(load_slot(a0, be::Ty.I64), ts));
+    store_slot(b0, addr_off(load_slot(b0, be::Ty.I64), ts));
+    let done = new_block();
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    for vi in 0..core::len(core::Core::enums()[en].variants) {
+        let fields, ftypes = variant_fields(t, vi);
+        if core::len(fields) == 0 {
+            continue;
+        }
+        let this = new_block();
+        let next = new_block();
+        branch(bin(ir::Op.Band, icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), load_slot(r, be::Ty.I8)), this, next);
+        start(this);
+        run_eq(r, as_, bs, a0, b0, fields, ftypes, rimg);
+        goto_(done);
+        start(next);
+    }
+    goto_(done);
+    start(done);
+    return load_slot(r, be::Ty.I8);
+}
+
+fn if_run(t: i64) -> core::List, core::List {
+    if variant_of(t) >= 0 {
+        return rimg_run(t);
+    }
+    return struct_fields(t);
+}
+
+fn and_into(r: i64, e: i64) {
+    store_slot(r, bin(ir::Op.Band, load_slot(r, be::Ty.I8), e));
+}
+
+// A run of fields from the addresses in slots a0 and b0, into r; when
+// rimg, the last resizable one is the header's (after 8 bytes at the
+// places in slots as_ and bs).
+fn run_eq(r: i64, as_: i64, bs: i64, a0: i64, b0: i64, fields: core::List, ftypes: core::List, rimg: bool) {
+    let k = last_real(fields);
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        let pa = slot(8);
+        let pb = slot(8);
+        if rimg && i == k && is_resz(ft) {
+            store_slot(pa, addr_off(load_slot(as_, be::Ty.I64), 8));
+            store_slot(pb, addr_off(load_slot(bs, be::Ty.I64), 8));
+        } else {
+            store_slot(pa, run_field_addr(load_slot(a0, be::Ty.I64), fields, ftypes, i));
+            store_slot(pb, run_field_addr(load_slot(b0, be::Ty.I64), fields, ftypes, i));
+        }
+        and_into(r, veq(pa, pb, ft));
+    }
+}
+
+// Two runs of elements of type sub (starts and counts in slots) equal.
+fn elems_eq(es1: i64, ls1: i64, es2: i64, ls2: i64, sub: i64) -> i64 {
+    let r = slot(1);
+    store_slot(r, icmp(ir::Cond.Eq, load_slot(ls1, be::Ty.I64), load_slot(ls2, be::Ty.I64)));
+    let i = slot(8);
+    store_slot(i, k64(0));
+    let head = new_block();
+    let body = new_block();
+    let done = new_block();
+    start(head);
+    let more = bin(ir::Op.Band, icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(ls1, be::Ty.I64)), load_slot(r, be::Ty.I8));
+    branch(more, body, done);
+    start(body);
+    and_into(r, veq(es1, es2, sub));
+    // On to the next of each.
+    store_slot(es1, bin(ir::Op.Iadd, load_slot(es1, be::Ty.I64), elem_step(load_slot(es1, be::Ty.I64), sub)));
+    store_slot(es2, bin(ir::Op.Iadd, load_slot(es2, be::Ty.I64), elem_step(load_slot(es2, be::Ty.I64), sub)));
+    store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(done);
+    return load_slot(r, be::Ty.I8);
+}
+
+fn elem_step(a: i64, sub: i64) -> i64 {
+    if is_fixed(sub) {
+        return k64(size_of(sub));
+    }
+    return img_size(sub, a);
+}
