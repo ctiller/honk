@@ -20,4 +20,10 @@ The same case then needs a `match` arm (`match c5.v { 105 => null, _ =>
 c5 }`, 100:77, "branches have mismatched types") and a block with a
 statement at a non-optional reference destination (101:9, "a reference
 to a temporary", `branch_place` in `honki/check/roots.honk` takes only
-bare blocks).
+bare blocks). With those three declarations rewritten as `mk(102)`, an
+`if` and `cells[11]`, `honki check` stops at 115:9 ("does not define
+this yet: a reference to a temporary", a `match` at a non-optional
+reference destination: `honki-branch-storage-forms.md`); with that one
+an `if` too, `honki run` prints `132` for `far` (line 132, `if last.v >
+0 { cells[32] } else { last }` into a `u8` offset) and exits 0, where
+the case expects the range check to abort (exit 70).

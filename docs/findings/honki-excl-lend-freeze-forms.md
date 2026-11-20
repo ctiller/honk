@@ -11,7 +11,8 @@ A whole assignment through `d.r` reports its right-hand side's use of
 `d.own` as frozen ("cannot use d.own: it is lent exclusively to d.r", §4.4:
 "reported as that use"; `field_lend` in `honki/check/wholeassign.honk`)
 only where the `.=` is the last statement naming `d` before it and no call
-lies between; with `let k = d.n;` between, honki gives §4.4's own "cannot
+lies between (also a `.=` under `if c { ... }`, where the field may hold
+the lend: main gave §4.4's wording there; no case pins it); with `let k = d.n;` between, honki gives §4.4's own "cannot
 use d.own in the value assigned to d.r: d.own may refer to d.r" instead.
 
 Fix: record a freeze at a field's `.=` of an `excl` lend, with the holder
