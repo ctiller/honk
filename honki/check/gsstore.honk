@@ -2,6 +2,7 @@
 // array a stored value may point into, and the store's rejection.
 namespace hchk;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .decls;
 import .expr;
@@ -371,17 +372,39 @@ fn taint(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64) {
     }
     g.gstaint.push(f);
     g.gstaint.push(i);
-    gs_scan(g, a, src, f, i, false);
 }
 
-// Whether node x is the identifier of parameter i of function f.
-fn is_param(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, f: i64, i: i64) -> bool {
+// Whether expression x has an array type that coerces to a slice into its storage.
+fn is_arr_expr(g: Prog&, x: i64) -> bool {
+    if x < 0 || g.nty[x] < 0 { return true; }
+    let k = g.types[settle(g, g.nty[x])].k;
+    return k == TK.Array || k == TK.Arr;
+}
+
+// Whether node x names a view into grow-shrink parameter i of function f:
+// `Ident`, `Excl`, and `Slice` always view it; `Unary(&)` takes its address;
+// `Index` and `Dot` view it when binding a reference (`dest_k == 2`), coercing
+// an array field/element to a slice (`dest_k == 1 && is_arr_expr`), or loading
+// a self-relative link (§3.9, §5.2, §9.5).
+fn is_param(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, f: i64, i: i64, dest_k: i64) -> bool {
     match a.nodes[x].e {
         Ident q => {
             return q.name.parts == 1 && !q.name.global && name_text(a, src, q.name.tok) == name_text(a, src, g.pinfo[g.fns[f].first + i].name);
         },
         Excl y => {
-            return is_param(g, a, src, y.expr, f, i);
+            return is_param(g, a, src, y.expr, f, i, dest_k);
+        },
+        Slice y => {
+            return is_param(g, a, src, y.obj, f, i, 2);
+        },
+        Unary u => {
+            return u.op == htok::Kind.BitAnd && is_param(g, a, src, u.expr, f, i, 2);
+        },
+        Index y => {
+            return (dest_k == 2 || (dest_k == 1 && is_arr_expr(g, x)) || loads_link(g, x)) && is_param(g, a, src, y.obj, f, i, 2);
+        },
+        Dot d => {
+            return (dest_k == 2 || (dest_k == 1 && is_arr_expr(g, x)) || loads_link(g, x)) && is_param(g, a, src, d.obj, f, i, 2);
         },
         _ => {},
     }
@@ -395,9 +418,105 @@ fn is_param(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, f: i64, i: i64) -
 fn gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     var w = 0;
     while w < g.gstaint.len && !failed(g) {
-        gs_scan(g, a, src, g.gstaint[w], g.gstaint[w + 1], true);
+        gs_scan(g, a, src, g.gstaint[w], g.gstaint[w + 1], false);
+        if !failed(g) {
+            gs_scan(g, a, src, g.gstaint[w], g.gstaint[w + 1], true);
+        }
         w += 2;
     }
+}
+
+// Destination view kind of type t: 2 for reference/optional/unknown, 1 for
+// slice (accepts array-to-slice coercion), 0 otherwise.
+fn ty_dest_kind(g: Prog&, t: i64) -> i64 {
+    if t < 0 {
+        return 2;
+    }
+    let k = g.types[settle(g, t)].k;
+    if k == TK.Ref || k == TK.Opt { return 2; }
+    if k == TK.Slice { return 1; }
+    return 0;
+}
+
+// Destination view kind of an array/slice type's element.
+fn elem_dest_kind(g: Prog&, t: i64) -> i64 {
+    if t < 0 {
+        return 2;
+    }
+    var st = settle(g, t);
+    if g.types[st].k == TK.Ref {
+        st = settle(g, g.types[st].a);
+    }
+    let u = g.types[st];
+    if u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice {
+        return ty_dest_kind(g, u.a);
+    }
+    return 2;
+}
+
+// Destination view kind of field initializer q of StructLit node k.
+fn init_dest_kind(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, q: i64, fi: hast::FieldInit) -> i64 {
+    let st = g.nty[k];
+    if st < 0 {
+        return 2;
+    }
+    let u = g.types[settle(g, st)];
+    if u.k == TK.Struct {
+        let s = g.structs[u.a];
+        if fi.name >= 0 {
+            let nm = name_text(a, src, fi.name);
+            for idx in 0..s.n {
+                if name_text(a, src, g.flds[s.first + idx].name) == nm {
+                    return ty_dest_kind(g, g.flds[s.first + idx].ty);
+                }
+            }
+        } else if q < s.n {
+            return ty_dest_kind(g, g.flds[s.first + q].ty);
+        }
+    }
+    return ty_dest_kind(g, st);
+}
+
+// Destination view kind of store node k (2=ref/opt, 1=slice, 0=none).
+fn dest_kind(g: Prog&, a: hast::Ast&, k: i64) -> i64 {
+    match a.nodes[k].e {
+        Assign s => {
+            if s.op == htok::Kind.DotAssign { return 2; }
+            return if s.lhs.n == 1 { ty_dest_kind(g, g.nty[hast::at(a, s.lhs, 0)]) } else { 0 };
+        },
+        StructLit _ => {
+            return ty_dest_kind(g, g.nty[k]);
+        },
+        ArrayLit _ => {
+            return elem_dest_kind(g, g.nty[k]);
+        },
+        Call c => {
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    return elem_dest_kind(g, g.nty[d.obj]);
+                },
+                _ => {},
+            }
+            return 2;
+        },
+        _ => {},
+    }
+    return 2;
+}
+
+// Whether store node k may bind a reference or coerce an array to a slice.
+fn dest_holds_ref(g: Prog&, a: hast::Ast&, k: i64) -> bool {
+    return dest_kind(g, a, k) > 0;
+}
+
+// Whether expression v is a view/reference value tainted by grow-shrink
+// parameter i of function f (retrieving a non-relative slice/reference from an
+// element or field by value never points into a grow-shrink array, §5.2).
+fn is_gs_param(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, f: i64, i: i64, dest_k: i64) -> bool {
+    if v < 0 {
+        return false;
+    }
+    return is_param(g, a, src, v, f, i, dest_k);
 }
 
 // Function f's stores of its parameter i; with pass_on, its calls passing
@@ -423,24 +542,27 @@ fn gs_scan(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, pass_on: b
         match n.e {
             StructLit x => {
                 for q in 0..x.inits.n {
-                    let v = a.inits[hast::at(a, x.inits, q)].val;
-                    if v >= 0 && is_param(g, a, src, v, f, i) {
+                    let fi = a.inits[hast::at(a, x.inits, q)];
+                    let v = fi.val;
+                    if v >= 0 && is_gs_param(g, a, src, v, f, i, init_dest_kind(g, a, src, k, q, fi)) {
                         stored = v;
                     }
                 }
             },
             ArrayLit x => {
+                let dk = dest_kind(g, a, k);
                 for q in 0..x.elems.n {
-                    if is_param(g, a, src, hast::at(a, x.elems, q), f, i) {
+                    if is_gs_param(g, a, src, hast::at(a, x.elems, q), f, i, dk) {
                         stored = hast::at(a, x.elems, q);
                     }
                 }
-                if x.fill >= 0 && is_param(g, a, src, x.fill, f, i) {
+                if x.fill >= 0 && is_gs_param(g, a, src, x.fill, f, i, dk) {
                     stored = x.fill;
                 }
             },
             Assign s => {
-                if s.lhs.n == 1 && s.rhs.n == 1 && is_param(g, a, src, hast::at(a, s.rhs, 0), f, i) {
+                let dk = dest_kind(g, a, k);
+                if s.lhs.n == 1 && s.rhs.n == 1 && is_gs_param(g, a, src, hast::at(a, s.rhs, 0), f, i, dk) {
                     match a.nodes[hast::at(a, s.lhs, 0)].e {
                         Ident _ => {},
                         _ => {
@@ -454,8 +576,10 @@ fn gs_scan(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, pass_on: b
                     Dot d => {
                         let m = name_text(a, src, d.name);
                         if m == "push" || m == "append" || m == "resize" {
+                            let dk = dest_kind(g, a, k);
                             for q in 0..c.args.n {
-                                if is_param(g, a, src, hast::at(a, c.args, q), f, i) {
+                                if m == "resize" && q == 0 { continue; }
+                                if is_gs_param(g, a, src, hast::at(a, c.args, q), f, i, dk) {
                                     stored = hast::at(a, c.args, q);
                                 }
                             }
@@ -463,9 +587,11 @@ fn gs_scan(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, pass_on: b
                     },
                     Ident q => {
                         if pass_on && g.nres[k] == R_FN && g.naux[k] >= 0 {
+                            let cf = g.naux[k];
                             for p in 0..c.args.n {
-                                if is_param(g, a, src, hast::at(a, c.args, p), f, i) {
-                                    taint(g, a, src, g.naux[k], p);
+                                let dk = if p >= g.fns[cf].n { 2 } else { ty_dest_kind(g, g.pinfo[g.fns[cf].first + p].ty) };
+                                if is_gs_param(g, a, src, hast::at(a, c.args, p), f, i, dk) {
+                                    taint(g, a, src, cf, p);
                                 }
                             }
                         }
