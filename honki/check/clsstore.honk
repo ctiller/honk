@@ -1,0 +1,552 @@
+// A callee's store between the storages one struct parameter leads to
+// (language §9.2 Store, §9.5 read-back candidates): a top function storing,
+// through a reference or slice field `p.f` of its reference parameter p,
+// a value made from p itself stores, at each call, a value that may point
+// into any storage the argument's records lead to that could hold what the
+// value views (or into the argument itself, where p is used whole), into
+// any of those records that can contain f's pointee by value. Each such
+// source must outlive each such destination. Store summaries drop a
+// parameter's store from itself; these are kept here (Prog.scls: quads of
+// top function, parameter, field token, whole), found with them.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .roots;
+import .places;
+import .storesum;
+import .holdlocal;
+import .retfrom;
+
+// The field token f of destination place x of top function t, a path
+// `p.f...` from parameter d named directly; -1 if none.
+fn self_field(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, x: i64, d: i64) -> i64 {
+    var q = strip_lend(a, x);
+    var f = -1;
+    var going = true;
+    while going {
+        match a.nodes[q].e {
+            Dot y => {
+                f = y.name;
+                q = y.obj;
+            },
+            Index y => {
+                f = -1;
+                q = y.obj;
+            },
+            Slice y => {
+                f = -1;
+                q = y.obj;
+            },
+            _ => {
+                going = false;
+            },
+        }
+    }
+    if f < 0 {
+        return -1;
+    }
+    match a.nodes[q].e {
+        Ident n => {
+            if n.name.parts == 1 && !n.name.global && (name_mask(g, a, src, t, n.name.tok, g.salias.len, true) >> d) & 1 == 1 {
+                return f;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// How expression x of top function t uses parameter d: 0 not at all, 1
+// through a field read (`p.g`), 2 otherwise (itself), directly or through
+// a local bound once before it whose initializer does (holdlocal.honk
+// sole_local; any other local made from it counts as 2). A use given to a
+// call whose callee's result does not name it (unreturned_arg) is none.
+fn self_use(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, x: i64, d: i64) -> i64 {
+    if x < 0 {
+        return 0;
+    }
+    let lo = a.nodes[x].pos;
+    let hi = a.nodes[x].end;
+    var out = 0;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        if a.nodes[k].pos < lo || a.nodes[k].end > hi {
+            continue;
+        }
+        match a.nodes[k].e {
+            Ident n => {
+                if n.name.parts != 1 || n.name.global {
+                    continue;
+                }
+                if (name_mask(g, a, src, t, n.name.tok, g.salias.len, false) >> d) & 1 == 1 {
+                    let dn = field_of(g, t, a, k);
+                    // (a field holding no view gives none)
+                    if dn >= 0 && !field_views(g, a, src, t, d, dn) {
+                        continue;
+                    }
+                    let u = if dn >= 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    if u > out && !unreturned_arg(g, a, src, t, if dn >= 0 {
+                        dn
+                    } else {
+                        k
+                    }) {
+                        out = u;
+                    }
+                    continue;
+                }
+                // (a local made from the parameter: what its initializer uses)
+                if (name_mask(g, a, src, t, n.name.tok, g.amarks[t], false) >> d) & 1 == 0 {
+                    continue;
+                }
+                let v = sole_local(g, a, src, t, n.name.tok);
+                if v < 0 || a.nodes[v].end > a.nodes[k].pos {
+                    return 2;
+                }
+                match a.nodes[v].e {
+                    VarDecl y => {
+                        if y.inits.n != 1 || y.rebind {
+                            return 2;
+                        }
+                        let u = self_use(g, a, src, t, hast::at(a, y.inits, 0), d);
+                        if u > out {
+                            out = u;
+                        }
+                    },
+                    _ => {
+                        return 2;
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+    return out;
+}
+
+// Whether field read dn (`p.g`) of parameter d of top function t may give
+// a view: g's declared type holds one, or the type is not known here (a
+// generic function's).
+fn field_views(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, dn: i64) -> bool {
+    var ftok = -1;
+    match a.nodes[dn].e {
+        Dot y => {
+            ftok = y.name;
+        },
+        _ => {
+            return true;
+        },
+    }
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.decl != g.tops[t] || fi.tmpl >= 0 || fi.generic || d >= fi.n {
+            continue;
+        }
+        var st = settle(g, g.pinfo[fi.first + d].ty);
+        if g.types[st].k == TK.Ref {
+            st = settle(g, g.types[st].a);
+        }
+        if g.types[st].k != TK.Struct {
+            return true;
+        }
+        let si = g.structs[g.types[st].a];
+        for i in 0..si.n {
+            if name_text(a, src, g.flds[si.first + i].name) == name_text(a, src, ftok) {
+                return holds_view(g, g.flds[si.first + i].ty);
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
+// The field read (`k.g`) node k of top function t is the object of, or -1.
+fn field_of(g: Prog&, t: i64, a: hast::Ast&, k: i64) -> i64 {
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            Dot y => {
+                if y.obj == k {
+                    return g.tnodes[j];
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// Whether node k of top function t is an argument of a call whose callee,
+// a top-level function its name alone finds (one function of that name,
+// the name bound nowhere in t), returns nothing that names the parameter
+// it is given for, by its returns' syntax (retfrom.honk).
+fn unreturned_arg(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, k: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            Call c => {
+                var at = -1;
+                for i in 0..c.args.n {
+                    if strip_lend(a, hast::at(a, c.args, i)) == k {
+                        at = i;
+                    }
+                }
+                if at < 0 {
+                    continue;
+                }
+                var tok = -1;
+                match a.nodes[c.callee].e {
+                    Ident n => {
+                        if n.name.parts == 1 && !n.name.global {
+                            tok = n.name.tok;
+                        }
+                    },
+                    _ => {},
+                }
+                if tok < 0 {
+                    return false;
+                }
+                var uses = 0;
+                for j2 in g.toff[t]..g.toff[t + 1] {
+                    match a.nodes[g.tnodes[j2]].e {
+                        Ident n => {
+                            if same_name(a, src, n.name.tok, tok) {
+                                uses += 1;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                // (a name bound in t has one token more than its uses)
+                if !sole_token(g, a, src, t, tok, uses - 1) {
+                    return false;
+                }
+                var f = -1;
+                for u in 0..g.tops.len {
+                    match a.decls[g.tops[u]].d {
+                        Fn x => {
+                            if x.f.name.tok >= 0 && x.f.name.parts == 1 && same_name(a, src, x.f.name.tok, tok) {
+                                if f != -1 {
+                                    return false;
+                                }
+                                f = -2 - u;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if f == -1 {
+                    return false;
+                }
+                let d = g.tops[-2 - f];
+                var fi = -1;
+                for q in 0..g.fns.len {
+                    if g.fns[q].decl == d && g.fns[q].tmpl < 0 && !g.fns[q].generic && g.fns[q].outer < 0 {
+                        fi = q;
+                    }
+                }
+                if fi < 0 || at >= 62 {
+                    return false;
+                }
+                let bits = ret_from(g, a, src, fi);
+                return bits != RF_ALL && (bits >> at) & 1 == 0;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Top function t stores value v (or the values vs of a call, -1 none)
+// into destination place x: for each parameter in both masks, the field
+// it is stored through.
+fn note_self(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, dm: u64, sm: u64, x: i64, vs: i64[>..]&) -> bool {
+    var changed = false;
+    for d in 0..g.sum_n[t] {
+        if d >= 64 || (dm >> d) & 1 == 0 || (sm >> d) & 1 == 0 {
+            continue;
+        }
+        let f = self_field(g, a, src, t, x, d);
+        if f < 0 {
+            continue;
+        }
+        var use = 0;
+        for v in vs {
+            let u = self_use(g, a, src, t, v, d);
+            if u > use {
+                use = u;
+            }
+        }
+        if use > 0 && add_self(g, t, d, f, use == 2) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fn add_self(g: Prog&, t: i64, d: i64, f: i64, whole: bool) -> bool {
+    var q = 0;
+    while q < g.scls.len {
+        if g.scls[q] == t && g.scls[q + 1] == d && g.scls[q + 2] == f {
+            if whole && g.scls[q + 3] == 0 {
+                g.scls[q + 3] = 1;
+                return true;
+            }
+            return false;
+        }
+        q += 4;
+    }
+    g.scls.push(t);
+    g.scls.push(d);
+    g.scls.push(f);
+    g.scls.push(if whole {
+        1
+    } else {
+        0
+    });
+    return true;
+}
+
+// Call c of top function u in top function t (receiver recv, args, na
+// of them): u's own such stores into parameter d' given t's parameter
+// directly are t's too.
+fn carry_self(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, u: i64, recv: i64, args: hast::List, na: i64) -> bool {
+    var changed = false;
+    var q = 0;
+    let n = g.scls.len;
+    while q < n {
+        if g.scls[q] == u && g.scls[q + 1] < na {
+            let x = arg_at(a, recv, args, g.scls[q + 1]);
+            if x >= 0 {
+                match a.nodes[strip_lend(a, x)].e {
+                    Ident y => {
+                        if y.name.parts == 1 && !y.name.global {
+                            let pm = name_mask(g, a, src, t, y.name.tok, g.salias.len, true);
+                            for d in 0..g.sum_n[t] {
+                                if d < 64 && (pm >> d) & 1 == 1 && add_self(g, t, d, g.scls[q + 2], g.scls[q + 3] == 1) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        q += 4;
+    }
+    return changed;
+}
+
+// Call e of user function f (top function t): each such store of f's
+// into reference parameter d, of a struct, given a local holder: judged
+// between the storages the holder's records lead to (§9.2 Store).
+fn self_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List, t: i64) {
+    if failed(g) || f == g.cur {
+        return;
+    }
+    let fi = g.fns[f];
+    var q = 0;
+    while q < g.scls.len {
+        let d = g.scls[q + 1];
+        let ftok = g.scls[q + 2];
+        let whole = g.scls[q + 3] == 1;
+        q += 4;
+        if g.scls[q - 4] != t || d >= fi.n {
+            continue;
+        }
+        let pt = g.types[settle(g, g.pinfo[fi.first + d].ty)];
+        if pt.k != TK.Ref || g.types[settle(g, pt.a)].k != TK.Struct {
+            continue;
+        }
+        // (what the field refers to or views: what its storage holds)
+        let s = g.structs[g.types[settle(g, pt.a)].a];
+        var ft = -1;
+        for i in 0..s.n {
+            if name_text(a, src, g.flds[s.first + i].name) == name_text(a, src, ftok) {
+                ft = settle(g, g.flds[s.first + i].ty);
+            }
+        }
+        if ft < 0 || (g.types[ft].k != TK.Ref && g.types[ft].k != TK.Slice) || g.types[ft].c != 0 {
+            continue;
+        }
+        let target = settle(g, g.types[ft].a);
+        let dx = arg_at(a, recv, args, d);
+        if dx < 0 {
+            continue;
+        }
+        let px = strip_lend(a, dx);
+        let pr = place_root(a, px);
+        let k0 = if pr >= 0 && pr == px {
+            scope_of(g, pr)
+        } else {
+            -1
+        };
+        if k0 < 0 || g.scopes[k0].is_ref {
+            continue;
+        }
+        var viewed: i64[>..] = [];
+        viewed_types(g, target, viewed);
+        let h = g.scopes[k0];
+        var rs: i64[>..] = [h.rdepth, h.rname, h.rdepth2, h.rname2];
+        var x = h.xr;
+        while x >= 0 {
+            rs.push(g.xroots[x]);
+            rs.push(g.xroots[x + 1]);
+            x = g.xroots[x + 2];
+        }
+        // The outermost storage the store may land in, and the deepest
+        // the stored value may point into.
+        var dst = Root { depth: -1, name: -2 };
+        var from = if whole {
+            Root { depth: h.depth, name: h.name }
+        } else {
+            Root { depth: -1, name: -2 }
+        };
+        var j = 0;
+        while j < rs.len {
+            if rs[j + 1] >= 0 {
+                let r = Root { depth: rs[j], name: rs[j + 1] };
+                for c in g.scopes {
+                    // (a local, or a reference parameter: the caller's
+                    // storage behind it, rooted at it, depth 0)
+                    let local = !c.is_ref && c.name == r.name && c.depth == r.depth;
+                    let ph = c.is_ref && c.rdepth == 0 && c.rname == c.name && r.name == c.name && r.depth == 0;
+                    if c.fnv || (!local && !ph) {
+                        continue;
+                    }
+                    let ct = settle(g, c.ty);
+                    if contains_val(g, ct, target) && (dst.name == -2 || r.depth < dst.depth) {
+                        dst = r;
+                    }
+                    var holds = false;
+                    for v in viewed {
+                        holds = holds || contains_val(g, ct, v);
+                    }
+                    if holds && (from.name == -2 || r.depth > from.depth) {
+                        from = r;
+                    }
+                }
+            }
+            j += 2;
+        }
+        if dst.name < 0 || from.name < 0 || from.depth <= dst.depth {
+            continue;
+        }
+        var m: u8[>..] = [];
+        let rn = name_text(a, src, from.name);
+        format(m, f"call {name_text(a, src, fi.name)} stores a reference rooted at {rn} into what its parameter {name_text(a, src, g.pinfo[fi.first + d].name)} leads to, which may be {name_text(a, src, dst.name)}, which {rn} does not outlive (§9.2)");
+        error(g, a.nodes[e].pos, m);
+        return;
+    }
+}
+
+// Whether a value of type t contains one of type x by value (an array or
+// struct holding it, or it), not behind a reference or view.
+fn contains_val(g: Prog&, t: i64, x: i64) -> bool {
+    var todo: i64[>..] = [t];
+    var seen: i64[>..] = [];
+    while todo.len > 0 {
+        let c = settle(g, todo[todo.len - 1]);
+        todo.pop();
+        var known = false;
+        for s in seen {
+            known = known || s == c;
+        }
+        if c < 0 || known {
+            continue;
+        }
+        if c == x {
+            return true;
+        }
+        seen.push(c);
+        let u = g.types[c];
+        match u.k {
+            Array => {
+                todo.push(u.a);
+            },
+            Arr => {
+                todo.push(u.a);
+            },
+            Struct => {
+                let s = g.structs[u.a];
+                for i in 0..s.n {
+                    todo.push(g.flds[s.first + i].ty);
+                }
+            },
+            Enum => {
+                let en = g.enums[u.a];
+                for v in 0..en.n {
+                    let vi = g.vars[en.first + v];
+                    for i in 0..vi.fn_ {
+                        todo.push(g.flds[vi.ffirst + i].ty);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The types a value of type t holds views or (non-relative) references
+// of, onto out, each once.
+fn viewed_types(g: Prog&, t: i64, out: i64[>..]&) {
+    var todo: i64[>..] = [t];
+    var seen: i64[>..] = [];
+    while todo.len > 0 {
+        let c = settle(g, todo[todo.len - 1]);
+        todo.pop();
+        var known = false;
+        for s in seen {
+            known = known || s == c;
+        }
+        if c < 0 || known {
+            continue;
+        }
+        seen.push(c);
+        let u = g.types[c];
+        match u.k {
+            Slice => {
+                out.push(settle(g, u.a));
+                todo.push(u.a);
+            },
+            Ref => {
+                if u.c == 0 {
+                    out.push(settle(g, u.a));
+                }
+                todo.push(u.a);
+            },
+            Opt => {
+                if u.c == 0 && u.a >= 0 {
+                    out.push(settle(g, u.a));
+                    todo.push(u.a);
+                }
+            },
+            Array => {
+                todo.push(u.a);
+            },
+            Arr => {
+                todo.push(u.a);
+            },
+            Struct => {
+                let s = g.structs[u.a];
+                for i in 0..s.n {
+                    todo.push(g.flds[s.first + i].ty);
+                }
+            },
+            Enum => {
+                let en = g.enums[u.a];
+                for v in 0..en.n {
+                    let vi = g.vars[en.first + v];
+                    for i in 0..vi.fn_ {
+                        todo.push(g.flds[vi.ffirst + i].ty);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}

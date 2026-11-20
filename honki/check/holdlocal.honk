@@ -1,0 +1,208 @@
+// Store summaries through a local holder (language §9.5 read-back rule 2,
+// §9.2 Store): a top function pushing a value read out of a parameter into
+// a local array, and then storing a value read back out of that array into
+// what another parameter refers to, stores that parameter's views there.
+// The holder is known by its declaration: a `var` or `let` that is the only
+// binding of its name in the function, every use of the name inside its
+// block (else no holder is recorded, as before).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .places;
+import .storesum;
+
+// The holders of top function t (Prog.slocal: entries of t, declaration
+// scope start, scope end, name token, the parameters' bits stored there),
+// recorded from its pushes before its stores are summarized.
+fn holder_stores(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, amark: i64) {
+    while g.slfirst.len <= t {
+        g.slfirst.push(g.slocal.len);
+    }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e {
+            Call c => {
+                var recv = -1;
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let mname = name_text(a, src, d.name);
+                        if mname == "push" || mname == "append" || mname == "resize" {
+                            recv = d.obj;
+                        }
+                    },
+                    _ => {},
+                }
+                if recv < 0 || c.args.n == 0 {
+                    continue;
+                }
+                var tok = -1;
+                match a.nodes[recv].e {
+                    Ident q => {
+                        if q.name.parts == 1 && !q.name.global {
+                            tok = q.name.tok;
+                        }
+                    },
+                    _ => {},
+                }
+                // (a local referring to a parameter's storage is that
+                // parameter's: summarized as it is)
+                if tok < 0 || name_mask(g, a, src, t, tok, amark, true) != 0 {
+                    continue;
+                }
+                // What is pushed: a place read out of a parameter itself
+                // (not out of a local made from one).
+                var sm: u64 = 0;
+                for i in 0..c.args.n {
+                    let pr = place_root(a, strip_lend(a, hast::at(a, c.args, i)));
+                    if pr < 0 {
+                        continue;
+                    }
+                    match a.nodes[pr].e {
+                        Ident q => {
+                            if q.name.parts == 1 && !q.name.global {
+                                sm = sm | name_mask(g, a, src, t, q.name.tok, g.salias.len, false);
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if sm == 0 {
+                    continue;
+                }
+                let v = sole_local(g, a, src, t, tok);
+                if v < 0 || a.nodes[k].pos < a.nodes[v].end || a.nodes[k].end > decl_scope_end(g, a, t, v) {
+                    continue;
+                }
+                var found = false;
+                var q = g.slfirst[t];
+                while q < g.slocal.len {
+                    if g.slocal[q] == a.nodes[v].pos {
+                        g.slocal[q + 3] = (g.slocal[q + 3] as! u64 | sm) as! i64;
+                        found = true;
+                    }
+                    q += 4;
+                }
+                if !found {
+                    g.slocal.push(a.nodes[v].pos);
+                    g.slocal.push(decl_scope_end(g, a, t, v));
+                    g.slocal.push(tok);
+                    g.slocal.push(sm as! i64);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// The parameters' bits value x of top function t was read out of a holder
+// of t's holds: x a place rooted at the holder's name, within its block.
+fn holder_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, x: i64) -> u64 {
+    if x < 0 || t >= g.slfirst.len {
+        return 0;
+    }
+    let pr = place_root(a, strip_lend(a, x));
+    if pr < 0 || pr == strip_lend(a, x) {
+        return 0;
+    }
+    var tok = -1;
+    match a.nodes[pr].e {
+        Ident q => {
+            if q.name.parts == 1 && !q.name.global {
+                tok = q.name.tok;
+            }
+        },
+        _ => {},
+    }
+    if tok < 0 {
+        return 0;
+    }
+    let pos = a.nodes[pr].pos;
+    let hi = if t + 1 < g.slfirst.len {
+        g.slfirst[t + 1]
+    } else {
+        g.slocal.len
+    };
+    var m: u64 = 0;
+    var q = g.slfirst[t];
+    while q < hi {
+        if g.slocal[q] <= pos && pos < g.slocal[q + 1] && same_name(a, src, g.slocal[q + 2], tok) {
+            m = m | (g.slocal[q + 3] as! u64);
+        }
+        q += 4;
+    }
+    return m;
+}
+
+// The declaration (a one-name `var` or `let`) that is the only binding of
+// the name at token tok in top function t, each identifier token of that
+// name there being that declaration's or a use of it inside its block: its
+// node, or -1.
+fn sole_local(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64) -> i64 {
+    var v = -1;
+    var uses = 0;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e {
+            VarDecl x => {
+                for i in 0..x.names.n {
+                    if same_name(a, src, hast::at(a, x.names, i), tok) {
+                        if v >= 0 || x.names.n != 1 {
+                            return -1;
+                        }
+                        v = k;
+                    }
+                }
+            },
+            Ident q => {
+                if same_name(a, src, q.name.tok, tok) {
+                    uses += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    if v < 0 {
+        return -1;
+    }
+    let lo = a.nodes[v].end;
+    let hi = decl_scope_end(g, a, t, v);
+    for j in g.toff[t]..g.toff[t + 1] {
+        let k = g.tnodes[j];
+        match a.nodes[k].e {
+            Ident q => {
+                if same_name(a, src, q.name.tok, tok) && (q.name.parts != 1 || q.name.global || a.nodes[k].pos < lo || a.nodes[k].end > hi) {
+                    return -1;
+                }
+            },
+            _ => {},
+        }
+    }
+    // (no other identifier token of the name: a parameter, a field, a
+    // block's or a loop's or a pattern's binding)
+    return if sole_token(g, a, src, t, tok, uses) {
+        v
+    } else {
+        -1
+    };
+}
+
+// Whether top function t spells token tok's name in identifier tokens
+// only at its uses (uses of them) and once more, where it is bound: its
+// declaration's text lexed again (Ast.toks holds an interpolated
+// literal's tokens after its file's, out of order).
+fn sole_token(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64, uses: i64) -> bool {
+    let d = a.decls[g.tops[t]];
+    var toks: htok::Tok[>..] = [];
+    hlex::lex(src[..d.end], d.pos, toks);
+    let name = name_text(a, src, tok);
+    var n = 0;
+    for k in toks {
+        if k.kind == htok::Kind.Ident && src[k.pos..k.end] == name {
+            n += 1;
+        }
+    }
+    return n == uses + 1;
+}
