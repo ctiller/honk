@@ -11,8 +11,7 @@ checked, so a rebinding that reaches it later is missed:
   `loop_block_rebind_feedback`, `nested_fn_reused_block_loop`,
   `nested_fn_reused_init_block`, `inpool_null_nested_read_loop`,
   `inpool_null_nested_read_init` (which first meets
-  `honki/check/globals.honk`'s initializer abstention),
-  `rebind_root_identity` (as `honki-relative-loop-rebind-read.md`);
+  `honki/check/globals.honk`'s initializer abstention);
 * a nested function or block checked once and not again where it is
   called after a rebinding: `inpool_null_nested_read`,
   `nested_fn_reused_pool_link`;
