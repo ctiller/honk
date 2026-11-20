@@ -1,0 +1,316 @@
+// mem2reg's renaming (m2r.honk): with the variables' block parameters
+// placed, a walk of the dominator tree keeps each variable's current
+// value, gives it to each load (a load of another type, or one whose
+// result carries facts, becomes a bitcast of it: an identity one keeps
+// the facts where they were stated) and to each block call into a block
+// with its parameters, and removes the stores. Then each new parameter
+// takes the Range facts every value passed to it has: their join, at
+// the weakest tier joined (a parameter passed back to itself counts as
+// no other value).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.facts;
+import .util;
+
+fn ty_slot(t: be::Ty) -> i64 {
+    return match t {
+        I8 => 0,
+        I16 => 1,
+        I32 => 2,
+        I64 => 3,
+        F32 => 4,
+        F64 => 5,
+    };
+}
+
+// The zero of type ty, made once at the start of the entry block of the
+// reopened function f; sub grows with the values made.
+fn zero_val(f: i64, ty: be::Ty, zeros: i64[>..<]&, sub: i64[>..<]&) -> i64 / { ir::Ir } {
+    let k = ty_slot(ty);
+    if zeros[k] >= 0 {
+        return zeros[k];
+    }
+    let entry = ir::at(ir::Ir::funcs()[f].layout, 0);
+    let term = ir::Ir::blocks()[entry].last;
+    ir::switch_to(entry);
+    let v = if ty == be::Ty.F32 {
+        ir::f32const(0)
+    } else if ty == be::Ty.F64 {
+        ir::f64const(0)
+    } else {
+        ir::iconst(ty, 0)
+    };
+    ir::hoist_last_to_start(entry, term);
+    sub.push(-1);
+    zeros[k] = v;
+    return v;
+}
+
+// Sets variable vr's current value, logging the old one.
+fn set_cur(cur: i64[>..<]&, log: i64[>..<]&, vr: i64, v: i64) {
+    log.push(vr);
+    log.push(cur[vr]);
+    cur[vr] = v;
+}
+
+// The walk over the reopened function f (m2r.honk's m2r_func gives the
+// accesses as parallel arrays, the parameters as (pblk, pvar) pairs);
+// closes the body, substitutes, and joins the parameters' facts.
+fn rename(f: i64, order: const i64[:], idom: const i64[:], preds: const i64[:], pstart: const i64[:],
+    accinst: const i64[:], accvar: const i64[:], accload: const bool[:], accblk: const i64[:],
+    vtys: const be::Ty[:], pblk: const i64[:], pvar: const i64[:], st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = order[0];
+    // The parameters, made in (pblk, pvar) order, and their runs by block.
+    var pval: i64[>..<] = [];
+    for q in 0..pblk.len {
+        pval.push(ir::block_param(pblk[q] + fr.bbase, vtys[pvar[q]]));
+    }
+    st.params += pblk.len;
+    var bstart: i64[>..<] = [];
+    var bitems: i64[>..<] = [];
+    bucket_runs(pblk, fr.nblocks, bstart, bitems);
+    // The accesses of each block, a run of the arrays (block-major).
+    var afirst: i64[>..<] = [];
+    var aend: i64[>..<] = [];
+    afirst.resize(fr.nblocks, 0);
+    aend.resize(fr.nblocks, 0);
+    for k in 0..accinst.len {
+        let l = accblk[k];
+        if aend[l] == 0 {
+            afirst[l] = k;
+        }
+        aend[l] = k + 1;
+    }
+    var sub: i64[>..<] = [];
+    sub.resize(ir::Ir::values().len - ir::Ir::funcs()[f].vbase, -1);
+    var cur: i64[>..<] = [];
+    cur.resize(vtys.len, -1);
+    var zeros: i64[>..<] = [];
+    zeros.resize(6, -1);
+    var log: i64[>..<] = [];
+    // The dominator tree's children, as runs.
+    var keys: i64[>..<] = [];
+    keys.resize(fr.nblocks, -1);
+    for b in order {
+        let l = b - fr.bbase;
+        if idom[l] != l {
+            keys[l] = idom[l];
+        }
+    }
+    var kstart: i64[>..<] = [];
+    var kids: i64[>..<] = [];
+    bucket_runs(keys, fr.nblocks, kstart, kids);
+    var stack: i64[>..<] = [];
+    var marks: i64[>..<] = [];
+    stack.push(entry - fr.bbase);
+    while stack.len > 0 {
+        let l = stack.pop();
+        if l < 0 {
+            let m = marks.pop();
+            while log.len > m {
+                let old = log.pop();
+                let vr = log.pop();
+                cur[vr] = old;
+            }
+            continue;
+        }
+        marks.push(log.len);
+        stack.push(-1);
+        for q in kstart[l]..kstart[l + 1] {
+            stack.push(kids[q]);
+        }
+        let b = l + fr.bbase;
+        for q in bstart[l]..bstart[l + 1] {
+            set_cur(cur, log, pvar[bitems[q]], pval[bitems[q]]);
+        }
+        var prev = -1;
+        var k = afirst[l];
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            var gone = false;
+            if k < aend[l] && accinst[k] == i {
+                let vr = accvar[k];
+                let load = accload[k];
+                k += 1;
+                if vr >= 0 && load {
+                    var v = cur[vr];
+                    if v < 0 {
+                        v = zero_val(f, vtys[vr], zeros, sub);
+                        if b == entry && prev < 0 {
+                            prev = ir::Ir::blocks()[b].first;
+                        }
+                    }
+                    let r = ir::at(x.results, 0);
+                    if x.ty == ir::ty_of(v) && ir::Ir::values()[r].facts < 0 {
+                        sub[r - ir::Ir::funcs()[f].vbase] = v;
+                        unlink(i, prev);
+                        gone = true;
+                    } else {
+                        let args: i64[1] = [v];
+                        ir::Ir::insts()[i].op = ir::Op.Bitcast;
+                        ir::Ir::insts()[i].args = ir::list_of(args);
+                        ir::Ir::insts()[i].size = 0;
+                        ir::Ir::insts()[i].imm = 0;
+                        ir::Ir::insts()[i].signed = false;
+                        ir::Ir::insts()[i].facts = -1;
+                    }
+                } else if vr >= 0 {
+                    set_cur(cur, log, vr, resolve(f, sub, ir::at(x.args, 0)));
+                    unlink(i, prev);
+                    gone = true;
+                }
+            }
+            if !gone {
+                prev = i;
+            }
+            i = next;
+        }
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+        for c in cs.first..cs.first + cs.n {
+            let d = ir::Ir::calls()[c].dest - fr.bbase;
+            if bstart[d] == bstart[d + 1] {
+                continue;
+            }
+            var args: i64[>..] = [];
+            let old = ir::Ir::calls()[c].args;
+            for j in 0..old.n {
+                args.push(ir::at(old, j));
+            }
+            for q in bstart[d]..bstart[d + 1] {
+                let vr = pvar[bitems[q]];
+                var v = cur[vr];
+                if v < 0 {
+                    v = zero_val(f, vtys[vr], zeros, sub);
+                }
+                args.push(v);
+            }
+            ir::Ir::calls()[c].args = ir::list_of(args);
+        }
+    }
+    ir::close_reopened();
+    apply_subst(f, sub);
+    join_facts(f, preds, pstart, pblk, pval);
+}
+
+// A stable counting sort: indices 0..keys.len grouped by key (each in
+// 0..n; -1 left out), key k's at items[start[k]..start[k + 1]]; start
+// and items come empty.
+fn bucket_runs(keys: const i64[:], n: i64, start: i64[>..<]&, items: i64[>..<]&) {
+    start.resize(n + 1, 0);
+    for k in keys {
+        if k >= 0 {
+            start[k + 1] += 1;
+        }
+    }
+    for k in 0..n {
+        start[k + 1] += start[k];
+    }
+    var fill: i64[>..<] = [];
+    fill.append(start[..n]);
+    items.resize(start[n], 0);
+    for j in 0..keys.len {
+        let k = keys[j];
+        if k >= 0 {
+            items[fill[k]] = j;
+            fill[k] += 1;
+        }
+    }
+}
+
+let ALL_TIERS_DOWN: ir::Tier[3] = [ir::Tier.Proven, ir::Tier.Fuzz, ir::Tier.Sorry];
+
+// The narrowest Range fact on value v of tier t or stronger: its bounds,
+// and whether there is one.
+fn narrowest(v: i64, t: ir::Tier) -> i64, i64, bool / { ir::Ir } {
+    var lo = 0;
+    var hi = 0;
+    var found = false;
+    var x = ir::Ir::values()[v].facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if ft.kind == ir::FactKind.Range && ir::admits(ft.tier, t) && (!found || (ft.a >= lo && ft.b <= hi)) {
+            lo = ft.a;
+            hi = ft.b;
+            found = true;
+        }
+        x = ft.next;
+    }
+    return lo, hi, found;
+}
+
+// Each new parameter (pval, of block pblk) without facts takes the join
+// of the Range facts of the values passed to it, per tier; rounds until
+// none changes, as one parameter's facts may feed another's.
+fn join_facts(f: i64, preds: const i64[:], pstart: const i64[:], pblk: const i64[:], pval: const i64[:]) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var changed = true;
+    var rounds = 0;
+    while changed && rounds < 8 {
+        changed = false;
+        rounds += 1;
+        for q in 0..pval.len {
+            let p = pval[q];
+            if ir::Ir::values()[p].facts >= 0 {
+                continue;
+            }
+            let y = pblk[q] + fr.bbase;
+            let j = ir::Ir::values()[p].idx;
+            var plo = 0;
+            var phi = 0;
+            var have = false;
+            for t in ALL_TIERS_DOWN {
+                var lo = 0;
+                var hi = 0;
+                var n = 0;
+                var ok = true;
+                for e in pstart[pblk[q]]..pstart[pblk[q] + 1] {
+                    let cs = ir::Ir::insts()[ir::Ir::blocks()[preds[e] + fr.bbase].last].calls;
+                    for c in cs.first..cs.first + cs.n {
+                        if !ok || ir::Ir::calls()[c].dest != y {
+                            continue;
+                        }
+                        let a = ir::at(ir::Ir::calls()[c].args, j);
+                        if a == p {
+                            continue;
+                        }
+                        let alo, ahi, found = narrowest(a, t);
+                        if !found {
+                            ok = false;
+                        } else if n == 0 {
+                            lo = alo;
+                            hi = ahi;
+                            n = 1;
+                        } else {
+                            lo = if alo < lo {
+                                alo
+                            } else {
+                                lo
+                            };
+                            hi = if ahi > hi {
+                                ahi
+                            } else {
+                                hi
+                            };
+                        }
+                    }
+                }
+                if !ok || n == 0 || (have && lo <= plo && hi >= phi) {
+                    continue;
+                }
+                ir::value_fact(p, ir::FactKind.Range, t, lo, hi);
+                plo = lo;
+                phi = hi;
+                have = true;
+                changed = true;
+            }
+        }
+    }
+}

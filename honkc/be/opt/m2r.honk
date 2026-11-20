@@ -1,0 +1,388 @@
+// Stack slots to SSA values (mem2reg; Unverified), after LLVM's
+// PromoteMemToReg and Cranelift's SSA construction. A slot whose address
+// does not escape (each stack_addr of it, plus constants by iadd, reaches
+// only the address operand of loads and stores within the slot) splits
+// into fields, one per distinct byte range its accesses touch. A field
+// no other range of its slot overlaps, whose accesses are all full-width
+// and whose stores all store one type, becomes a variable: its block
+// parameters go where it is live on entry and the iterated dominance
+// frontier of its stores' blocks reaches (pruned SSA), and a walk of the
+// dominator tree (m2r_ssa.honk) gives each load the value the field
+// holds there, each block call its targets' new parameters' values, and
+// removes the stores. A frame's slots start zeroed (be/ir's interpreter),
+// so a load no store reaches reads zero. A function whose entry block
+// has predecessors is left alone.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.verify;
+import .util;
+import .dce;
+import .m2r_ssa;
+
+// A load or store of a slot: its instruction and block (local number),
+// the slot (local), the byte offset and size, and the variable it reads
+// or writes, vr (-1: it stays in memory).
+struct Acc { inst: i64, blk: i64, slot: i64, off: i64, size: i64, load: bool, ty: be::Ty, vr: i64 = -1 }
+
+// A variable: bytes [off, off + size) of a slot (local), of type ty (its
+// stores' type, else its first load's).
+struct Var { slot: i64, off: i64, size: i64, ty: be::Ty, ok: bool = true, stored: bool = false }
+
+// Most fields one slot may have before it is left alone.
+let MAX_FIELDS: i64 = 64;
+
+// The constant value v is (an iconst's result), and whether it is one
+// small enough to add to an offset.
+fn small_const(v: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != ir::Op.Iconst {
+        return 0, false;
+    }
+    let k = ir::Ir::insts()[d.at].imm;
+    return k, k > -(1 << 32) && k < 1 << 32;
+}
+
+// Function f's loads and stores of its slots (accs, in the order of
+// `order`'s blocks), and which slots escape (esc, per local slot).
+fn find_accesses(f: i64, order: const i64[:], accs: Acc[>..<]&, esc: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    var base: i64[>..<] = [];   // per value: the slot an address points into, or -1
+    var off: i64[>..<] = [];   // and its offset there
+    base.resize(fr.nvals, -1);
+    off.resize(fr.nvals, 0);
+    esc.resize(fr.nslots, false);
+    for b in order {
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let s = base[ir::at(x.args, j) - vb];
+                if s < 0 {
+                    continue;
+                }
+                var addr = (x.op == ir::Op.Load && j == 0) || (x.op == ir::Op.Store && j == 1);
+                if x.op == ir::Op.Iadd {
+                    let k, ok = small_const(ir::at(x.args, 1 - j));
+                    addr = ok && off[ir::at(x.args, j) - vb] < 1 << 40 && off[ir::at(x.args, j) - vb] > -(1 << 40);
+                }
+                if !addr {
+                    esc[s] = true;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    let s = base[ir::at(a, j) - vb];
+                    if s >= 0 {
+                        esc[s] = true;
+                    }
+                }
+            }
+            if x.op == ir::Op.StackAddr {
+                let r = ir::at(x.results, 0) - vb;
+                base[r] = x.ref - fr.sbase;
+                off[r] = x.imm;
+            } else if x.op == ir::Op.Iadd {
+                for j in 0..2 {
+                    let a = ir::at(x.args, j) - vb;
+                    let k, ok = small_const(ir::at(x.args, 1 - j));
+                    if base[a] >= 0 && ok && off[a] < 1 << 40 && off[a] > -(1 << 40) {
+                        let r = ir::at(x.results, 0) - vb;
+                        base[r] = base[a];
+                        off[r] = off[a] + k;
+                    }
+                }
+            } else if x.op == ir::Op.Load || x.op == ir::Op.Store {
+                let p = ir::at(x.args, if x.op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                }) - vb;
+                let s = base[p];
+                if s >= 0 {
+                    let o = off[p] + x.imm;
+                    if o < 0 || o > ir::Ir::slots()[s + fr.sbase].size - x.size {
+                        esc[s] = true;
+                    }
+                    accs.push(Acc { inst: i, blk: b - fr.bbase, slot: s, off: o, size: x.size, load: x.op == ir::Op.Load, ty: x.ty });
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// The variables of the slots that do not escape (vars); each access gets
+// its field's variable, or keeps -1 when that field cannot be one.
+fn find_vars(f: i64, accs: Acc[>..<]&, esc: const bool[:], vars: Var[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..<] = [];
+    for a in accs {
+        keys.push(a.slot);
+    }
+    var start: i64[>..<] = [];
+    var items: i64[>..<] = [];
+    bucket_runs(keys, fr.nslots, start, items);
+    for s in 0..fr.nslots {
+        if esc[s] || start[s] == start[s + 1] {
+            continue;
+        }
+        let v0 = vars.len;
+        var many = false;
+        for q in start[s]..start[s + 1] {
+            let a = accs[items[q]];
+            var v = v0;
+            while v < vars.len && !(vars[v].off == a.off && vars[v].size == a.size) {
+                v++;
+            }
+            if v == vars.len {
+                if vars.len - v0 >= MAX_FIELDS {
+                    many = true;
+                    break;
+                }
+                vars.push(Var { slot: s, off: a.off, size: a.size, ty: a.ty });
+            }
+            accs[items[q]].vr = v;
+            if a.size != be::ty_size(a.ty) {
+                vars[v].ok = false;
+            }
+            if !a.load {
+                if vars[v].stored && vars[v].ty != a.ty {
+                    vars[v].ok = false;
+                }
+                vars[v].stored = true;
+                vars[v].ty = a.ty;
+            }
+        }
+        // Overlapping ranges stay in memory.
+        for v in v0..vars.len {
+            for w in v + 1..vars.len {
+                if vars[v].off < vars[w].off + vars[w].size && vars[w].off < vars[v].off + vars[v].size {
+                    vars[v].ok = false;
+                    vars[w].ok = false;
+                }
+            }
+            if many {
+                vars[v].ok = false;
+            }
+        }
+    }
+    for k in 0..accs.len {
+        let v = accs[k].vr;
+        if v >= 0 && !vars[v].ok {
+            accs[k].vr = -1;
+        }
+    }
+}
+
+// Predecessors of function f's blocks (local numbers), as runs:
+// pstart[l]..pstart[l + 1] of preds, over the blocks of `order`.
+fn pred_runs(f: i64, order: const i64[:], pstart: i64[>..<]&, preds: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..<] = [];
+    var from: i64[>..<] = [];
+    var succ: i64[>..<] = [];
+    for b in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for s in succ {
+            keys.push(s - fr.bbase);
+            from.push(b - fr.bbase);
+        }
+    }
+    var items: i64[>..<] = [];
+    bucket_runs(keys, fr.nblocks, pstart, items);
+    for e in items {
+        preds.push(from[e]);
+    }
+}
+
+// Dominance frontiers (Cooper, Harvey and Kennedy): block l's at
+// dfs[dstart[l]..dstart[l + 1]] (local numbers).
+fn frontiers(f: i64, order: const i64[:], idom: const i64[:], pstart: const i64[:], preds: const i64[:],
+    dstart: i64[>..<]&, dfs: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..<] = [];
+    var to: i64[>..<] = [];
+    var stamp: i64[>..<] = [];
+    stamp.resize(fr.nblocks, -1);
+    for b in order {
+        let l = b - fr.bbase;
+        if pstart[l + 1] - pstart[l] < 2 {
+            continue;
+        }
+        for q in pstart[l]..pstart[l + 1] {
+            var r = preds[q];
+            while r != idom[l] && stamp[r] != l {
+                stamp[r] = l;
+                keys.push(r);
+                to.push(l);
+                r = idom[r];
+            }
+        }
+    }
+    var items: i64[>..<] = [];
+    bucket_runs(keys, fr.nblocks, dstart, items);
+    for e in items {
+        dfs.push(to[e]);
+    }
+}
+
+// Where each variable needs a block parameter: pairs of (block, var) in
+// pblk and pvar, by variable. Pruned: only where the variable is live on
+// entry (a load reached before any store), on the iterated dominance
+// frontier of its stores' blocks and the entry.
+fn place_params(f: i64, entry: i64, accs: const Acc[:], nvars: i64, pstart: const i64[:], preds: const i64[:],
+    dstart: const i64[:], dfs: const i64[:], pblk: i64[>..<]&, pvar: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..<] = [];
+    for a in accs {
+        keys.push(a.vr);
+    }
+    var vstart: i64[>..<] = [];
+    var items: i64[>..<] = [];
+    bucket_runs(keys, nvars, vstart, items);
+    // Marks per block, each the variable's number + 1 when set for it.
+    var def: i64[>..<] = [];
+    var live: i64[>..<] = [];
+    var seen: i64[>..<] = [];
+    var queued: i64[>..<] = [];
+    def.resize(fr.nblocks, 0);
+    live.resize(fr.nblocks, 0);
+    seen.resize(fr.nblocks, 0);
+    queued.resize(fr.nblocks, 0);
+    var work: i64[>..<] = [];
+    var defs: i64[>..<] = [];
+    for v in 0..nvars {
+        let mk = v + 1;
+        work.clear();
+        defs.clear();
+        var prevb = -1;
+        for q in vstart[v]..vstart[v + 1] {
+            let a = accs[items[q]];
+            if a.blk != prevb {
+                prevb = a.blk;
+                if a.load {
+                    live[a.blk] = mk;
+                    work.push(a.blk);
+                }
+            }
+            if !a.load && def[a.blk] != mk {
+                def[a.blk] = mk;
+                defs.push(a.blk);
+            }
+        }
+        if work.len == 0 {
+            continue;
+        }
+        while work.len > 0 {
+            let x = work.pop();
+            for q in pstart[x]..pstart[x + 1] {
+                let p = preds[q];
+                if live[p] != mk && def[p] != mk {
+                    live[p] = mk;
+                    work.push(p);
+                }
+            }
+        }
+        if def[entry] != mk {
+            defs.push(entry);
+        }
+        for d in defs {
+            queued[d] = mk;
+            work.push(d);
+        }
+        while work.len > 0 {
+            let x = work.pop();
+            for q in dstart[x]..dstart[x + 1] {
+                let y = dfs[q];
+                if seen[y] == mk {
+                    continue;
+                }
+                seen[y] = mk;
+                if live[y] == mk {
+                    pblk.push(y);
+                    pvar.push(v);
+                }
+                if queued[y] != mk {
+                    queued[y] = mk;
+                    work.push(y);
+                }
+            }
+        }
+    }
+}
+
+fn m2r_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    drop_unreachable(f, st);
+    let fr = ir::Ir::funcs()[f];
+    if fr.nslots == 0 {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var pstart: i64[>..<] = [];
+    var preds: i64[>..<] = [];
+    pred_runs(f, order, pstart, preds);
+    let entry = order[0] - fr.bbase;
+    if pstart[entry + 1] > pstart[entry] {
+        return;
+    }
+    var accs: Acc[>..<] = [];
+    var esc: bool[>..<] = [];
+    find_accesses(f, order, accs, esc);
+    var vars: Var[>..<] = [];
+    find_vars(f, accs, esc, vars);
+    var any = false;
+    for v in vars {
+        if v.ok {
+            any = true;
+            st.promoted += 1;
+        }
+    }
+    if !any {
+        return;
+    }
+    var dstart: i64[>..<] = [];
+    var dfs: i64[>..<] = [];
+    frontiers(f, order, idom, pstart, preds, dstart, dfs);
+    var pblk: i64[>..<] = [];
+    var pvar: i64[>..<] = [];
+    place_params(f, entry, accs, vars.len, pstart, preds, dstart, dfs, pblk, pvar);
+    var vtys: be::Ty[>..<] = [];
+    for v in vars {
+        vtys.push(v.ty);
+    }
+    var accinst: i64[>..<] = [];
+    var accvar: i64[>..<] = [];
+    var accload: bool[>..<] = [];
+    var accblk: i64[>..<] = [];
+    for a in accs {
+        accinst.push(a.inst);
+        accvar.push(a.vr);
+        accload.push(a.load);
+        accblk.push(a.blk);
+    }
+    ir::reopen_body(f);
+    rename(f, order, idom, preds, pstart, accinst, accvar, accload, accblk, vtys, pblk, pvar, st);
+    // A slot all of whose accesses were promoted takes no room.
+    var whole: bool[>..<] = [];
+    whole.resize(fr.nslots, true);
+    for a in accs {
+        if a.vr < 0 {
+            whole[a.slot] = false;
+        }
+    }
+    for a in accs {
+        if whole[a.slot] && !esc[a.slot] {
+            ir::Ir::slots()[fr.sbase + a.slot].size = 0;
+        }
+    }
+}
