@@ -505,7 +505,9 @@ def verdict(honki, f, root, limit=BASE_LIMIT):
     TIMES[f] = time.monotonic() - t0
     lines = [l for l in out.splitlines() if ": warning: " not in l and l.strip()]
     first = lines[0] if lines else ""
-    first = first.replace(str(f.parent) + "/", "").replace(f.name, "<case>").replace(str(root) + "/", "").replace(str(R) + "/", "")
+    for parent in (f.parent, root, R):
+        first = first.replace(str(parent) + os.sep, "").replace(parent.as_posix() + "/", "")
+    first = first.replace(f.name, "<case>")
     return str(rc), first
 
 
@@ -621,7 +623,7 @@ def main(argv):
         counts = {t: 0 for t in only}
         for (t, c, f), v in zip(work, got):
             counts[t] += 1
-            key = (t, str(c.relative_to(R)))
+            key = (t, c.relative_to(R).as_posix())
             if same(MODE[t], base[c], v):
                 if key in known:
                     gone += 1

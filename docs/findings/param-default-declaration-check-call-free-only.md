@@ -1,27 +1,18 @@
-# honk0 and honkc check only call-free parameter defaults at the declaration
+# A parameter default's declaration-site effect context is unstated
 
-`docs/design/language/07.1-declarations-and-generics.md` ("Default
-parameter values"): "A default on a non-generic function is typechecked
-against the parameter's type at the declaration (whether or not a call
-omits it) and at each call that omits it". `tests/errors_tc/param_default_mistyped.honk`
-(`fn f(a: i64 = true)`, every call passing `a`) pins the declaration check
-for a literal.
+`docs/design/language/07.1-declarations-and-generics.md` requires every
+non-generic parameter default to be typechecked at its declaration, even
+when no call omits the argument. The type obligation for a default that
+calls is covered by `tests/errors_tc/param_default_call_mistyped_reject.honk`
+and its valid neighbor `tests/typing/param_default_call_checked_ok.honk`.
 
-honk0 (`check_decl_defaults`, typecheck/roots_unreached.rs) and honkc
-(`check_decl_defaults`, tc/tc_roots_exemplars.honk) check a default at the
-declaration only when it is built of literals, names, operators, casts,
-fields, indices and array literals. A default that calls (or constructs a
-struct, whose field defaults may call) is checked only at the calls that
-omit it, because their checker resolves such a call in the context of a
-call site: a capability member (`v: const u8[:] = St::bs()[0].name[..]` in
-`tests/errors_tc/shrink_global_default_view.honk`), a `return … from` a
-handler, a cycle through defaults
-(`tests/errors_tc/field_default_param_default.honk`). So
-`fn f(a: i64 = g())` with `g` returning `bool` and no call omitting `a` is
-accepted.
+The effect context for that declaration check is not stated. A default may
+call a capability member although the function's own row does not name the
+capability; the default runs at the caller when its argument is omitted.
+For example, should `fn take(x: i64 = Value::get()) -> i64 { x }` be valid
+when every caller supplies x, or handles Value when omitting x?
 
-No case covers a mistyped default that calls and that no call omits. If
-the spec means every default, the cases needed: such a default rejected at
-the declaration ("expected a value of type i64, got bool"), and one naming
-a capability member of a capability the function's row does not name
-(what the declaration check reports there is not stated).
+Specify whether declaration checking verifies only the default's type and
+resolves its effects at omitted-argument call sites, or requires those
+effects in the declared function's row. Add unused-default and handled-call
+neighbors for that decision.
