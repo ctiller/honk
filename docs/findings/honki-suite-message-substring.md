@@ -8,9 +8,9 @@ frontmatter, requiring the valid counterpart to compile and the invalid
 input to exit 1 with an appropriate diagnostic"; it says "containing" only
 of `warnings` ("each message containing its text") and of `stderr` lines
 ("must match somewhere in stderr"). So a diagnostic with any extra text
-around the expected message passes: a debug suffix appended to honki's
-grow-shrink store errors (" ARG false 14 ...") passed every affected
-case's `message` check.
+around the expected message passes: a branch that left a debug suffix
+(" ARG false 14 ...") on honki's grow-shrink store errors passed every
+affected case's `message` check.
 
 The cases rely on the substring reading: most `message` keys omit the
 "(§5.1)"-style suffix or the clause after a colon that honki and the
