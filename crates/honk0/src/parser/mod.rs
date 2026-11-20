@@ -26,6 +26,10 @@ pub struct Parser<'a, 'b> {
     pub file_ns: String,
     pub current_ns: String,
     pub current_generics: Vec<String>,
+    /// By position in `current_generics`: whether that parameter has a
+    /// capability bound (effects §3.7). An entry is written as its
+    /// parameter is pushed, after cutting this to the push position.
+    pub current_generic_capability: Vec<bool>,
     /// The `const for` binders around the parse position (§6.5).
     pub binders: Vec<String>,
     pub cur_fn: Option<usize>,
@@ -73,6 +77,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             file_ns: String::new(),
             current_ns: String::new(),
             current_generics: Vec::new(),
+            current_generic_capability: Vec::new(),
             binders: Vec::new(),
             cur_fn: None,
             fn_depth: 0,
@@ -227,31 +232,38 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     /// A block-local declaration's own type parameters, then those of the
-    /// enclosing functions (`outer`, the names around it) that its types
-    /// from `first_type` on name: it is generic over them too, each bound
-    /// as the enclosing instance binds it (language §3.2).
+    /// enclosing functions (`outer`, the names around it): every type and
+    /// static-function parameter for a struct or enum (`all`), whose
+    /// nominal identity includes every enclosing argument, used or not;
+    /// otherwise, and for a capability parameter, those its types from
+    /// `first_type` on name. It is generic over them too, each bound as the
+    /// enclosing instance binds it (language §3.2).
     pub fn with_enclosing_generics(
         &self,
         first_type: usize,
         outer: &[String],
         mut generics: Vec<GenericParam>,
         line: Line,
+        all: bool,
     ) -> Vec<GenericParam> {
-        for g in outer {
+        for (k, g) in outer.iter().enumerate() {
             if generics.iter().any(|p| &p.name == g) {
                 continue;
             }
-            let named = (first_type..self.ast.types.len()).any(|i| {
-                matches!(&self.ast.types[i].kind,
+            let capability = self.current_generic_capability.get(k) == Some(&true);
+            let named = (all && !capability)
+                || (first_type..self.ast.types.len()).any(|i| {
+                    matches!(&self.ast.types[i].kind,
                     crate::ast::TypeKind::Unresolved { name, .. }
                     | crate::ast::TypeKind::Generic { name, .. } if name == g)
-            });
+                });
             if named {
                 generics.push(GenericParam {
                     name: g.clone(),
                     bound: None,
                     default: None,
                     braced: false,
+                    captured: true,
                     line,
                 });
             }
@@ -422,6 +434,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 None
             };
+            self.current_generic_capability
+                .truncate(self.current_generics.len());
+            self.current_generic_capability
+                .push(bound.is_some() && !braced);
             self.current_generics.push(name.clone());
             if braced {
                 self.expect(TType::RCurly);
@@ -431,6 +447,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 bound,
                 default,
                 braced,
+                captured: false,
                 line: l,
             });
             if self.lex.token == TType::Comma {

@@ -28,6 +28,27 @@ impl<'a> TypeCheck<'a> {
             w
         };
         let mut b: Vec<(String, TypeId)> = Vec::new();
+        // An enclosing function's parameter a block-local type takes on
+        // means what the enclosing instance binds, never what its fields'
+        // values suggest (language §3.2).
+        for g in generics.iter().filter(|g| g.captured) {
+            let line = self.ast.nodes[n].line;
+            let gt = self.ast.new_type(
+                TypeKind::Generic {
+                    name: g.name.clone(),
+                    ns: String::new(),
+                    args: Vec::new(),
+                    varmode: false,
+                    expansion_binding: 0,
+                    expansion_error: String::new(),
+                },
+                line,
+            );
+            let bound = self.subst(gt);
+            if bound != gt {
+                b.push((g.name.clone(), bound));
+            }
+        }
         let named = !written.is_empty() && !written[0].name.is_empty();
         let mut pos = 0usize;
         for fi in written {

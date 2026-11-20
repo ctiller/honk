@@ -255,6 +255,44 @@ impl<'a> TypeCheck<'a> {
         None
     }
 
+    /// A static-function parameter's argument where a type argument goes:
+    /// a block-local struct or enum takes on its enclosing functions'
+    /// static-function arguments as part of its identity (language §3.2),
+    /// told apart by the function each names.
+    fn fn_value_identity(&mut self, name: &str, line: crate::diag::Line) -> Option<TypeId> {
+        if self.bindonly
+            || self.frames.is_empty()
+            || self
+                .ownexclude
+                .as_ref()
+                .is_some_and(|oe| oe.iter().any(|g| g.name == name))
+        {
+            return None;
+        }
+        let mut fb = None;
+        self.lookup_type_param(name, &mut fb);
+        let fb = fb?;
+        let mut shown = match (fb.named, fb.fv) {
+            (Some(f), _) => self.ast.functions[f].qname.clone(),
+            (None, Some(v)) => format!("fn@{v}"),
+            (None, None) => return None,
+        };
+        if let Some(env) = fb.env {
+            shown = format!("{shown}@{env}");
+        }
+        Some(self.ast.new_type(
+            TypeKind::Generic {
+                name: shown,
+                ns: FN_IDENTITY_NS.to_string(),
+                args: Vec::new(),
+                varmode: false,
+                expansion_binding: 0,
+                expansion_error: String::new(),
+            },
+            line,
+        ))
+    }
+
     pub fn subst(&mut self, t: TypeId) -> TypeId {
         let cq = self.ast.types[t].cq;
         let n = self.subst_raw(t);
@@ -280,7 +318,7 @@ impl<'a> TypeCheck<'a> {
                     self.error_line(line, expansion_error);
                 }
                 let Some(b) = self.lookup_binding_outer(&name) else {
-                    return t;
+                    return self.fn_value_identity(&name, line).unwrap_or(t);
                 };
                 if !args.is_empty() {
                     self.error_line(
