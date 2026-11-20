@@ -1,0 +1,342 @@
+// ADTs in fixed mode (language §3.5, §13.2: the tag, u8 up to 256
+// variants else u16, then the largest payload; a variant type's value is
+// its payload alone) and `match` (cg's cg_nodes_match.honk,
+// cg_construct_lits.honk, cg_construct_adt_fo.honk): variant literals,
+// a variant made an ADT value, and the arms over a tag, a variant or an
+// integer's ranges.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .rz;
+
+let GS_E_TAG: i64 = 10;
+
+fn is_enum(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Enum e => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn variant_of(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Variant v => {
+            if v.variant >= 0 {
+                return v.variant;
+            }
+            let en = core::Core::enuminsts()[ei_of(v.adt)].en;
+            return core::find_variant(core::Core::enums()[en], v.name);
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+fn enum_tag_size(t: i64) -> i64 {
+    return tag_size(core::Core::enuminsts()[ei_of(t)].en);
+}
+
+// Writes the fields of a variant literal (node n, variant vi of ADT type
+// t) at addr: the payload's fields from the literal's inits, the rest 0.
+fn payload_into(n: i64, t: i64, vi: i64, addr: i64) {
+    let fields, ftypes = variant_fields(t, vi);
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => {
+            inits = sl.inits;
+        },
+        _ => {},
+    }
+    let fis = core::field_indices_of(n);
+    zero_bytes(addr, run_size(fields, ftypes));
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            continue;
+        }
+        var init = -1;
+        for kk in 0..core::len(fis) {
+            if core::at(fis, kk) == i && kk < core::len(inits) {
+                init = core::Core::inits()[core::at(inits, kk)].val;
+            }
+        }
+        if init >= 0 {
+            store_typed(init, core::at(ftypes, i), addr_off(addr, field_off(fields, ftypes, i)));
+        }
+    }
+}
+
+// A literal of a variant (`E.V { ... }`), of ADT or variant type et.
+fn variant_lit_into(n: i64, et: i64, addr: i64) {
+    if is_enum(et) {
+        if !is_fixed(et) {
+            unsupported("a literal of a variable ADT");
+            return;
+        }
+        let vi = core::Core::nodes()[n].variant;
+        if vi < 0 {
+            unsupported("an ADT literal without its variant");
+            return;
+        }
+        let ts = enum_tag_size(et);
+        zero_bytes(addr, size_of(et));
+        store_v(kc(ty_of_size(ts), vi), addr, 0);
+        payload_into(n, et, vi, addr_off(addr, ts));
+        return;
+    }
+    let vi = variant_of(et);
+    match core::Core::types()[strip(et)].kind {
+        Variant v => {
+            payload_into(n, v.adt, vi, addr);
+        },
+        _ => {},
+    }
+}
+
+// The type a call or inline block of ADT type et makes before it is et's
+// (cg's adt_from): a variant, or another ADT; -1 when it makes et itself.
+fn adt_from(n: i64) -> i64 {
+    let et = core::Core::nodes()[n].expr_type;
+    if et < 0 || !is_enum(et) {
+        return -1;
+    }
+    var from = -1;
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 {
+                let info = core::Core::callinfos()[ci];
+                if info.fv_body >= 0 {
+                    from = core::Core::nodes()[info.fv_body].expr_type;
+                } else if info.builtin < 0 && core::len(info.ret_types) > 0 {
+                    from = core::at(info.ret_types, 0);
+                }
+            }
+        },
+        InlineBlock ib => {
+            let rets = core::spec_at(ib.spec_).rets;
+            if core::len(rets) > 0 {
+                from = core::at(rets, 0);
+            }
+        },
+        _ => {},
+    }
+    if from >= 0 && is_plain_ref(from) {
+        from = ref_sub(from);
+    }
+    if from < 0 || strip(from) == strip(et) {
+        return -1;
+    }
+    if variant_of(from) < 0 && !is_enum(from) {
+        return -1;
+    }
+    return from;
+}
+
+// A value of variant type `from` at src, made a value of ADT type `to`
+// at addr: its tag, then the payload.
+fn variant_to_adt(src: i64, from: i64, to: i64, addr: i64) {
+    let vi = variant_of(from);
+    if vi < 0 {
+        copy_bytes(addr, src, size_of(to));
+        return;
+    }
+    let ts = enum_tag_size(to);
+    zero_bytes(addr, size_of(to));
+    store_v(kc(ty_of_size(ts), vi), addr, 0);
+    copy_bytes(addr_off(addr, ts), src, size_of(from));
+}
+
+// --- match ---------------------------------------------------------------------
+
+fn match_to(n: i64, scr: i64, arms: core::List, d: Dst) {
+    let st = core::Core::nodes()[scr].expr_type;
+    var pt = st;
+    var by_ref = false;
+    if is_plain_ref(st) {
+        pt = ref_sub(st);
+        by_ref = true;
+    }
+    let done = new_block();
+    let vi = variant_of(pt);
+    if vi >= 0 {
+        // A variant: the one arm that takes it.
+        let a, t = place_deref(scr);
+        let ps = slot(8);
+        store_slot(ps, a);
+        for i in 0..core::len(arms) {
+            let arm = core::Core::arms()[core::at(arms, i)];
+            let wild = arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard;
+            if !wild && !core::contains(arm.variants, vi) {
+                continue;
+            }
+            arm_to(arm, pt, ps, false, d);
+            goto_(done);
+            start(done);
+            return;
+        }
+        unsupported("a match of a variant no arm takes");
+        return;
+    }
+    if is_enum(pt) && !is_tag_only(pt) {
+        if !is_fixed(pt) {
+            unsupported("a match of a variable ADT");
+            return;
+        }
+        let a, t = place_deref(scr);
+        let ps = slot(8);
+        store_slot(ps, a);
+        let ts = enum_tag_size(pt);
+        let tag = resize_int(load_ty(ty_of_size(ts), load_slot(ps, be::Ty.I64), 0), be::Ty.I64, false);
+        let tg = slot(8);
+        store_slot(tg, tag);
+        for i in 0..core::len(arms) {
+            let arm = core::Core::arms()[core::at(arms, i)];
+            let wild = arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard;
+            let body = new_block();
+            let next = new_block();
+            if wild {
+                goto_(body);
+            } else {
+                var c = kc(be::Ty.I8, 0);
+                for kk in 0..core::len(arm.variants) {
+                    let eq = icmp(ir::Cond.Eq, load_slot(tg, be::Ty.I64), k64(core::at(arm.variants, kk)));
+                    c = bin(ir::Op.Bor, c, eq);
+                }
+                branch(c, body, next);
+            }
+            start(body);
+            arm_to(arm, pt, ps, true, d);
+            goto_(done);
+            start(next);
+        }
+        fail_at("gs_abort", [kc(be::Ty.I32, GS_E_TAG)], core::Core::nodes()[n].line);
+        start(done);
+        return;
+    }
+    // An integer (or a tag-only enum, or a bool): its ranges.
+    let ty, sc = scalar(pt);
+    if !sc {
+        unsupported(f"a match of a {type_desc(pt)}");
+        return;
+    }
+    let x = val_as(scr, pt);
+    let xs = slot(8);
+    store_slot(xs, resize_int(x, be::Ty.I64, is_signed_int(pt)));
+    let signed = is_signed_int(pt);
+    for i in 0..core::len(arms) {
+        let arm = core::Core::arms()[core::at(arms, i)];
+        let wild = arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard;
+        let body = new_block();
+        let next = new_block();
+        if wild {
+            goto_(body);
+        } else {
+            var c = kc(be::Ty.I8, 0);
+            for kk in 0..core::len(arm.ranges) {
+                let r = core::Core::armranges()[core::at(arm.ranges, kk)];
+                let v = load_slot(xs, be::Ty.I64);
+                var inr = -1;
+                if r.lo == r.hi {
+                    inr = icmp(ir::Cond.Eq, v, k64(r.lo));
+                } else {
+                    let ge = icmp(if signed {
+                        ir::Cond.Sge
+                    } else {
+                        ir::Cond.Uge
+                    }, v, k64(r.lo));
+                    let le = icmp(if signed {
+                        ir::Cond.Sle
+                    } else {
+                        ir::Cond.Ule
+                    }, v, k64(r.hi));
+                    inr = bin(ir::Op.Band, ge, le);
+                }
+                c = bin(ir::Op.Bor, c, inr);
+            }
+            if is_tag_only(pt) {
+                for kk in 0..core::len(arm.variants) {
+                    let eq = icmp(ir::Cond.Eq, load_slot(xs, be::Ty.I64), k64(core::at(arm.variants, kk)));
+                    c = bin(ir::Op.Bor, c, eq);
+                }
+            }
+            branch(c, body, next);
+        }
+        start(body);
+        let sc2 = open_scope();
+        if arm.body >= 0 {
+            expr_to(arm.body, d);
+        }
+        close_scope(sc2);
+        goto_(done);
+        start(next);
+    }
+    trap_here(1);
+    start(done);
+}
+
+// An arm over an ADT (or variant) at the address in slot ps: its binder
+// bound to the payload, then its body.
+fn arm_to(arm: core::MatchArm, pt: i64, ps: i64, tagged: bool, d: Dst) {
+    let sc = open_scope();
+    if arm.binder >= 0 {
+        let vd = arm.binder;
+        let vt = core::Core::vardefs()[vd].ty;
+        let off = if tagged {
+            enum_tag_size(pt)
+        } else {
+            0
+        };
+        let payload = addr_off(load_slot(ps, be::Ty.I64), off);
+        var by_ref = false;
+        if arm.pat >= 0 {
+            by_ref = core::Core::patterns()[arm.pat].by_ref;
+        }
+        if by_ref || is_plain_ref(vt) {
+            if is_plain_ref(vt) {
+                bind_slot(vd);
+                store_v(payload, var_addr(vd), 0);
+            } else {
+                let s = slot(8);
+                store_slot(s, payload);
+                lower::Lw::vaddr()[vd] = s;
+            }
+        } else {
+            if !is_fixed(vt) {
+                unsupported(f"a match binder of type {type_desc(vt)}");
+                return;
+            }
+            bind_slot(vd);
+            let ty, issc = scalar(vt);
+            if issc {
+                store_v(load_scalar(vt, payload), var_addr(vd), 0);
+            } else {
+                copy_bytes(var_addr(vd), payload, size_of(vt));
+            }
+        }
+    }
+    if arm.body >= 0 {
+        expr_to(arm.body, d);
+    }
+    close_scope(sc);
+}
