@@ -1,0 +1,268 @@
+// Elementwise operators (language §6.1; cg's gen_elemwise_into and
+// gen_elemwise_neg_into): unary minus and the arithmetic operators over
+// fixed aggregates of numbers (structs member by member, fixed arrays
+// element by element, pads skipped), a number operand standing for each
+// leaf, and their compound assignments. Each leaf reads its operands
+// before the destination's same leaf is written, so a value may be
+// operated on in place.
+namespace lower;
+import core.core;
+import core.list;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .rz;
+import .rel;
+
+// One operand: a slot holding its address (agg), or a slot holding a
+// number's value of type t.
+struct EwOp { s: i64, agg: bool, t: i64 }
+
+// What every leaf does: op (Minus with neg for a negation), where it was.
+struct EwHow { op: core::TType, neg: bool, ln: core::Line, nobc: bool }
+
+// Whether fixed type t is an aggregate of numbers elementwise operators
+// take.
+fn ew_type(t0: i64) -> bool {
+    let t = strip(t0);
+    let ty, sc = scalar(t);
+    if sc {
+        let isf, is32 = float_of(t);
+        let s, isint = int_of(t);
+        return isf || isint;
+    }
+    match core::Core::types()[t].kind {
+        Struct x => {
+            if !is_fixed(t) {
+                return false;
+            }
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(fields) {
+                let ft = core::at(ftypes, i);
+                if !core::Core::fields()[core::at(fields, i)].is_pad && ft >= 0 && !ew_type(ft) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Array a => {
+            return a.akind == core::ArrayKind.Fixed && a.size >= 0 && ew_type(a.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// An operand node of an elementwise operator whose result is of type et.
+fn ew_operand(n: i64, et: i64) -> EwOp {
+    let t = operand_t(core::Core::nodes()[n].expr_type);
+    let ty, sc = scalar(t);
+    if sc && !(scalar_t(et)) {
+        let s = slot(be::ty_size(ty));
+        store_slot(s, val_as(n, t));
+        return EwOp { s: s, agg: false, t: t };
+    }
+    let a, at = place_deref(n);
+    let s = slot(8);
+    store_slot(s, a);
+    return EwOp { s: s, agg: true, t: at };
+}
+
+// Operand o, copied aside when evaluating node later may change it.
+fn ew_settle(o: EwOp, later: i64) -> EwOp {
+    if !o.agg || ew_pure(later) {
+        return o;
+    }
+    let tmp = slot(size_of(o.t));
+    copy_bytes(slot_addr(tmp), load_slot(o.s, be::Ty.I64), size_of(o.t));
+    let s = slot(8);
+    store_slot(s, slot_addr(tmp));
+    return EwOp { s: s, agg: true, t: o.t };
+}
+
+// Whether evaluating node n writes nothing: a literal, or a variable or
+// a chain of fields and constant indexes of one.
+fn ew_pure(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IntLit x => {
+            return true;
+        },
+        FltLit x => {
+            return true;
+        },
+        _ => {},
+    }
+    return pure_place(n);
+}
+
+fn scalar_t(t: i64) -> bool {
+    let ty, sc = scalar(t);
+    return sc;
+}
+
+// The value of node n (op applied to lhs and rhs, or `-lhs` when rhs is
+// -1), of fixed type et, written at addr.
+fn ew_into(n: i64, op: core::TType, lhs: i64, rhs: i64, et: i64, addr: i64) {
+    let ds = slot(8);
+    store_slot(ds, addr);
+    var a = ew_operand(lhs, et);
+    var b = EwOp { s: -1, agg: false, t: -1 };
+    if rhs >= 0 {
+        // The left operand's value is read before the right one is
+        // evaluated (cg's elemwise_operands).
+        a = ew_settle(a, rhs);
+        b = ew_operand(rhs, et);
+    }
+    let node = core::Core::nodes()[n];
+    ew_leaves(strip(et), ds, 0, a, b, EwHow { op: op, neg: rhs < 0, ln: node.line, nobc: node.nobc });
+}
+
+// `place op= rhs` for a place of fixed type t at the address in slot pa.
+fn ew_compound(n: i64, op: core::TType, pa: i64, t: i64, rhs: i64) {
+    let a = ew_settle(EwOp { s: pa, agg: true, t: t }, rhs);
+    let b = ew_operand(rhs, t);
+    let node = core::Core::nodes()[n];
+    ew_leaves(strip(t), pa, 0, a, b, EwHow { op: base_op(op), neg: false, ln: node.line, nobc: node.nobc });
+}
+
+// The leaves of type t at offset off from the addresses in slot ds and
+// the aggregate operands' slots.
+fn ew_leaves(t: i64, ds: i64, off: i64, a: EwOp, b: EwOp, how: EwHow) {
+    let ty, sc = scalar(t);
+    if sc {
+        let x = ew_leaf_operand(a, t, off);
+        if how.neg {
+            store_v(ew_neg(x, t, how.ln), addr_off(load_slot(ds, be::Ty.I64), off), 0);
+            return;
+        }
+        let y = ew_leaf_operand(b, t, off);
+        store_v(arith(how.op, t, x, y, how.ln, how.nobc), addr_off(load_slot(ds, be::Ty.I64), off), 0);
+        return;
+    }
+    match core::Core::types()[t].kind {
+        Struct x => {
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(fields) {
+                let ft = core::at(ftypes, i);
+                if !core::Core::fields()[core::at(fields, i)].is_pad && ft >= 0 {
+                    ew_leaves(strip(ft), ds, off + field_off(fields, ftypes, i), a, b, how);
+                }
+            }
+        },
+        Array ar => {
+            let esz = size_of(ar.sub);
+            if ar.size <= 16 {
+                for k in 0..ar.size {
+                    ew_leaves(strip(ar.sub), ds, off + k * esz, a, b, how);
+                }
+                return;
+            }
+            // A loop over the elements, each address advanced by one.
+            let d2 = ew_base(ds, off);
+            let a2 = ew_op_base(a, off);
+            let b2 = ew_op_base(b, off);
+            let i = slot(8);
+            store_slot(i, k64(0));
+            let head = new_block();
+            let body = new_block();
+            let done = new_block();
+            goto_(head);
+            start(head);
+            branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), k64(ar.size)), body, done);
+            start(body);
+            ew_leaves(strip(ar.sub), d2, 0, a2, b2, how);
+            ew_step(d2, esz);
+            if a2.agg {
+                ew_step(a2.s, esz);
+            }
+            if b2.agg {
+                ew_step(b2.s, esz);
+            }
+            store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+            goto_(head);
+            start(done);
+        },
+        _ => {
+            unsupported(f"an elementwise operator on a {type_desc(t)}");
+        },
+    }
+}
+
+// A slot holding the address in slot s plus off.
+fn ew_base(s: i64, off: i64) -> i64 {
+    let r = slot(8);
+    store_slot(r, addr_off(load_slot(s, be::Ty.I64), off));
+    return r;
+}
+
+fn ew_op_base(o: EwOp, off: i64) -> EwOp {
+    if !o.agg {
+        return o;
+    }
+    return EwOp { s: ew_base(o.s, off), agg: true, t: o.t };
+}
+
+fn ew_step(s: i64, n: i64) {
+    store_slot(s, addr_off(load_slot(s, be::Ty.I64), n));
+}
+
+// Operand o's leaf of type t at offset off (a number operand converted).
+fn ew_leaf_operand(o: EwOp, t: i64, off: i64) -> i64 {
+    if o.agg {
+        return load_scalar(t, addr_off(load_slot(o.s, be::Ty.I64), off));
+    }
+    let ty, sc = scalar(o.t);
+    return cvt(load_slot(o.s, ty), o.t, t);
+}
+
+// -x for a leaf of number type t (gs_neg_<t>: only the type's minimum
+// overflows).
+fn ew_neg(x: i64, t: i64, ln: core::Line) -> i64 {
+    let isf, is32 = float_of(t);
+    if isf {
+        return un(ir::Op.Fneg, x);
+    }
+    let s, ok = int_of(t);
+    let z = kc(tyof(x), 0);
+    if core::intstorage_is_unsigned(s) {
+        return bin(ir::Op.Isub, z, x);
+    }
+    let xs = slot(be::ty_size(tyof(x)));
+    store_slot(xs, x);
+    let lo, hi = core::int_range(s);
+    let bad = icmp(ir::Cond.Eq, load_slot(xs, tyof(x)), kc(tyof(x), lo));
+    fail_if(bad, "gs_ovf_neg", [resize_int(load_slot(xs, tyof(x)), be::Ty.I64, true), cstr(int_name(s))], ln);
+    return bin(ir::Op.Isub, kc(tyof(x), 0), load_slot(xs, tyof(x)));
+}
+
+// The value of unary node n (op on e), of a type no scalar holds, at addr.
+fn unary_into(n: i64, op: core::TType, e: i64, et: i64, addr: i64) {
+    if op == core::TType.BitAnd && is_fat_ref(et) {
+        let h, st = rz_place(e);
+        store_v(h, addr, 0);
+        store_v(st, addr, 8);
+        return;
+    }
+    if op == core::TType.BitAnd && !is_plain_ref(et) && !is_rel_ref(et) {
+        // A reference where its referent's value goes: that value.
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        store_typed(e, et, load_slot(as_, be::Ty.I64));
+        return;
+    }
+    if op == core::TType.Minus && ew_type(et) {
+        ew_into(n, op, e, -1, et, addr);
+        return;
+    }
+    unsupported(f"a unary operator on a {type_desc(et)}");
+}
