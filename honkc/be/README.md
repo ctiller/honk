@@ -91,5 +91,11 @@ validation comes first, proved passes later. Work here keeps that open:
   "unless a `sorry` or `fuzz` fact was false" (§5.3's holes).
 * **Explicit traces.** Externs (output, platform capabilities, the tape)
   are the events refinement relates, as `honki`'s output trace does.
+* **Verified and unverified output** (owner, 2026-11-20). Each pass
+  declares its status: proved, validated per compilation, or unverified.
+  A verified build runs only the first two and can carry its evidence;
+  an unverified build may also run desirable passes that are hard to
+  prove. This axis is independent of which evidence tiers facts may come
+  from (`docs/findings/optimization-levels-evidence.md`).
 * **Differential testing now.** Each program in the acceptance suite run
   under `honki` and under `--backend ir` and `--backend x64` agrees.

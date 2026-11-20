@@ -26,5 +26,10 @@ check) may require a stronger tier than others, and how `--admit` (every
 proof `by sorry`) combines with the levels. Levels change only what
 compiled code owes after a hole, never which programs are accepted.
 
+A second axis (owner, 2026-11-20): a verified output option, running
+only passes that are proved or validated per compilation, and an
+unverified one that may also run hard-to-prove passes; option names
+and defaults to settle.
+
 honkc records each fact's evidence tier and, until text exists, uses only
 proven facts by default.
