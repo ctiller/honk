@@ -15,3 +15,10 @@ rejected at the read, as the case expects.
 
 Fix: bind such a reference as deferred (its first `.=` assigns it, its
 root that binding's), run it, and let `dflow.honk` judge its reads.
+
+No other case under `tests/` declares a reference without a value, so
+defining the form makes honki accept such declarations (`var r: T&;`
+then `r .= x;`) with no ok case pinning them, and its root before the
+first `.=`, what a merge of a bound and an unbound path gives, and its
+reads in nested functions all need judging; an ok case under
+`tests/typing/` for the accepted form should exist with the fix.

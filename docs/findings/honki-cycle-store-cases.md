@@ -1,33 +1,25 @@
-# honki misses recursive-cycle store and back-edge root rules
+# honki misses two recursive-cycle store judgments
 
-Language §7.8 (`docs/design/language/07.8-recursion.md`, cycle store
-rule, forwarded parameters, iterative return-root fixpoint) rejects these
-`tests/errors_tc/` cases; `honki check` accepts:
+Language §7.8 (`docs/design/language/07.8-recursion.md`) and §9.2
+(`docs/design/language/09.2-roots-and-depth-check.md`) reject these
+`tests/errors_tc/` cases where `honki check` does not:
 
-* `cycle_holder_backedge_outlives`, `cycle_holder_growshrink`,
-  `cycle_holder_growshrink_store` (a back edge's holder result holds what
-  the return before it holds)
-* `cycle_store_before_join_funval` (a store relying on a parameter the
-  back edge passes a local for, made in a block apply runs)
-* `cycle_read_through_target`, `cycle_read_through_two_pools`
-* `growshrink_slot_holder_rec_merge` (a holder that may be a back edge's
-  result, stored)
+* `cycle_read_through_two_pools` (expects 38:29 "call expr stores a
+  reference rooted at c into what its parameter c leads to, which may be
+  pa"): accepted. `rest` stores a node read through `c.b` (main's inner
+  `pb`) into `c.a` (the outer `pa`). The store summaries
+  (`honki/check/storesum.honk`) drop a store from a parameter into what
+  the same parameter leads to (`trim_self_mask`,
+  `honki/check/nestcall.honk`), and `held_class_store` there judges a
+  by-value holder parameter only.
+* `cycle_read_through_local` (expects 25:55 "storing a reference rooted
+  at left_node, which does not outlive the destination"): rejected first
+  at 22:5, "returning a reference rooted in mine". `rest` returns
+  `made`, a node pushed into `c.nodes`, yet its return summary
+  (`honki/check/retterms.honk`) roots `rest(c, mine)` at `mine`;
+  removing the store at 25:55, the call to `expr` in `rest`, or binding
+  `made` with `var` leaves that error.
 
-and rejects these at another position or naming another root:
-
-* `cycle_holder_static_param` (21:5, "rooted in local"; expects
-  `<recursive result>`)
-* `cycle_read_through_global` (21:25, "rooted at nodes"; expects 25:13,
-  `left_node`)
-* `cycle_read_through_local` (22:5, "rooted in mine"; expects 25:55)
-* `cycle_unknown_root_store` (26:26, "storing a reference rooted at p, which
-  does not outlive the destination"; expects 26:24)
-
-`honki/check/cyclestore.honk` (the cycle store rule) and
-`honki/check/retroots.honk` (return-root rounds) give none of these the
-judgment the cases expect.
-
-Fix: judge each cycle member's stores under the union of the roots its
-entry call and its back edges give each parameter (a back edge's local
-making the parameter one no store may keep, §7.8), with back-edge results
-taken from the previous round's return roots.
+Fix: record a store from what a parameter leads to into what it leads
+to, judged at a call by the storages its argument's records name; root a
+pushed element returned through a local at the array's parameter.

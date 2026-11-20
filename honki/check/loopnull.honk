@@ -316,3 +316,301 @@ fn null_link_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
     }
     g.nlrel_n = keep;
 }
+
+// At loop e's end: each link its body judged through a var reference
+// declared before the loop (relref.honk note_loop_link) and not rebound
+// before the read in its pass, against the roots the body left the
+// reference: one another root reaches the read on the next pass, where
+// the reference's root is then not known exactly (§9.2 Rebinding and
+// loops), which a relative link needs (§3.9).
+fn var_link_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    let lo = a.nodes[e].pos;
+    let hi = a.nodes[e].end;
+    var q = 0;
+    while q + 4 < g.lrel_n && !failed(g) {
+        let k = g.lrel[q];
+        let v = g.lrel[q + 2];
+        let at = a.nodes[v].pos;
+        let dn = g.lrel[q + 3];
+        let dd = g.lrel[q + 4];
+        if at >= lo && at < hi && k < g.scopes.len && g.scopes[k].name == g.lrel[q + 1] && a.toks[g.scopes[k].name].pos < lo && !rebound_to(g, a, g.scopes[k].offset, loop_body(a, e), at) && !calls_unseen(g, a, lo, hi) {
+            let s = g.scopes[k];
+            // (another parameter's pointee: a requirement on each call
+            // to give the two one storage, as rel_root's, §9.2)
+            let r1 = Root { depth: s.rdepth, name: s.rname };
+            let r2 = Root { depth: s.rdepth2, name: s.rname2 };
+            let o1 = r1.name >= 0 && (r1.name != dn || r1.depth != dd);
+            let o2 = r2.name >= 0 && (r2.name != dn || r2.depth != dd);
+            let pd = param_index(g, Root { depth: dd, name: dn });
+            let p1 = if o1 {
+                param_index(g, r1)
+            } else {
+                -1
+            };
+            let p2 = if o2 {
+                param_index(g, r2)
+            } else {
+                -1
+            };
+            if pd >= 0 && (!o1 || p1 >= 0) && (!o2 || p2 >= 0) {
+                if p1 >= 0 {
+                    add_pair_requirement(g, g.cur, pd, p1, v);
+                }
+                if p2 >= 0 {
+                    add_pair_requirement(g, g.cur, pd, p2, v);
+                }
+            } else if o1 || o2 {
+                var m: u8[>..] = [];
+                format(m, f"a relative reference must point within the same root as its location (§3.9); this reference's root is not known exactly, only that it outlives {name_text(a, src, dn)}");
+                error(g, at, m);
+                return;
+            }
+        }
+        q += 5;
+    }
+    if g.loops <= 1 {
+        g.lrel_n = 0;
+    }
+}
+
+// Whether [lo, hi) calls code whose rebindings of the variables it
+// captures are not seen here: a nested function, a function value, a
+// block literal, or a handler's member.
+fn calls_unseen(g: Prog&, a: hast::Ast&, lo: i64, hi: i64) -> bool {
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi {
+            continue;
+        }
+        match n.e {
+            FunVal _ => {
+                return true;
+            },
+            With _ => {
+                return true;
+            },
+            DeclStmt _ => {
+                return true;
+            },
+            Call _ => {
+                if g.nres[k] == R_FCALL || g.nres[k] == R_PERFORM {
+                    return true;
+                }
+                if g.nres[k] == R_FN && g.naux[k] >= 0 && g.naux[k] < g.fns.len && g.fns[g.naux[k]].outer >= 0 {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The body of loop node e, or -1.
+fn loop_body(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        For f => {
+            return f.body;
+        },
+        While w => {
+            return w.body;
+        },
+        Loop l => {
+            return l.body;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether node y spans position at.
+fn spans(a: hast::Ast&, y: i64, at: i64) -> bool {
+    return y >= 0 && a.nodes[y].pos <= at && at < a.nodes[y].end;
+}
+
+// Whether every path from the start of node x (a loop body, or a
+// statement of one) to position at within it passes a `.=` rebinding
+// the variable at frame offset off: statements before the one holding at
+// that rebind it on every path through them (rebinds), or the same
+// within that one (a branch, an arm, a block, an inner loop's body).
+fn rebound_to(g: Prog&, a: hast::Ast&, off: i64, x: i64, at: i64) -> bool {
+    if x < 0 {
+        return false;
+    }
+    match a.nodes[x].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                if spans(a, s, at) {
+                    return rebound_to(g, a, off, s, at);
+                }
+                if rebinds(g, a, off, s) {
+                    return true;
+                }
+            }
+            return spans(a, b.tail, at) && rebound_to(g, a, off, b.tail, at);
+        },
+        If c => {
+            if spans(a, c.then_b, at) {
+                return rebound_to(g, a, off, c.then_b, at);
+            }
+            return spans(a, c.else_b, at) && rebound_to(g, a, off, c.else_b, at);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let b = a.arms[hast::at(a, m.arms, i)].body;
+                if spans(a, b, at) {
+                    return rebound_to(g, a, off, b, at);
+                }
+            }
+        },
+        For f => {
+            return spans(a, f.body, at) && rebound_to(g, a, off, f.body, at);
+        },
+        While w => {
+            return spans(a, w.body, at) && rebound_to(g, a, off, w.body, at);
+        },
+        Loop l => {
+            return spans(a, l.body, at) && rebound_to(g, a, off, l.body, at);
+        },
+        With w => {
+            return spans(a, w.body, at) && rebound_to(g, a, off, w.body, at);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether statement s, wherever control leaves it for what follows it,
+// has rebound the variable at frame offset off with `.=`: such a
+// rebinding itself; a block holding one (a `block` or `loop` before any
+// statement that may break out of it); an `if` with an `else` or a
+// `match` each of whose branches does; a `with` body that does. A
+// `continue` or `return` never reaches what follows, nor does a `break`,
+// whose `block` or `loop` (holding the statement) is judged by its own
+// statements. A `while` or `for` may run its body no time.
+fn rebinds(g: Prog&, a: hast::Ast&, off: i64, s: i64) -> bool {
+    if s < 0 {
+        return false;
+    }
+    match a.nodes[s].e {
+        Assign x => {
+            if x.op != htok::Kind.DotAssign || x.lhs.n != 1 {
+                return false;
+            }
+            let l = hast::at(a, x.lhs, 0);
+            match a.nodes[l].e {
+                Ident _ => {
+                    return g.nres[l] == R_LOCAL && g.naux[l] == off;
+                },
+                _ => {}
+            }
+        },
+        Continue => {
+            return true;
+        },
+        Return _ => {
+            return true;
+        },
+        Break _ => {
+            return true;
+        },
+        Block b => {
+            for i in 0..b.stmts.n {
+                let t = hast::at(a, b.stmts, i);
+                if b.keyword && breaks_from(a, t) {
+                    return false;
+                }
+                if rebinds(g, a, off, t) {
+                    return true;
+                }
+            }
+            return !(b.keyword && breaks_from(a, b.tail)) && rebinds(g, a, off, b.tail);
+        },
+        Loop l => {
+            match a.nodes[l.body].e {
+                Block b => {
+                    for i in 0..b.stmts.n {
+                        let t = hast::at(a, b.stmts, i);
+                        if breaks_from(a, t) {
+                            return false;
+                        }
+                        if rebinds(g, a, off, t) {
+                            return true;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        If c => {
+            return c.else_b >= 0 && rebinds(g, a, off, c.then_b) && rebinds(g, a, off, c.else_b);
+        },
+        Match m => {
+            if m.arms.n == 0 {
+                return false;
+            }
+            for i in 0..m.arms.n {
+                if !rebinds(g, a, off, a.arms[hast::at(a, m.arms, i)].body) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        With w => {
+            return rebinds(g, a, off, w.body);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether node x holds a `break` leaving it: one in no `while`, `for`,
+// `loop` or `block` within x.
+fn breaks_from(a: hast::Ast&, x: i64) -> bool {
+    if x < 0 {
+        return false;
+    }
+    let lo = a.nodes[x].pos;
+    let hi = a.nodes[x].end;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi {
+            continue;
+        }
+        match n.e {
+            Break _ => {},
+            _ => {
+                continue;
+            }
+        }
+        var inner = false;
+        for j in 0..a.nodes.len {
+            let y = a.nodes[j];
+            if y.pos < lo || y.end > hi || y.pos > n.pos || y.end < n.end || j == k {
+                continue;
+            }
+            match y.e {
+                While _ => {
+                    inner = true;
+                },
+                For _ => {
+                    inner = true;
+                },
+                Loop _ => {
+                    inner = true;
+                },
+                Block b => {
+                    if b.keyword {
+                        inner = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !inner {
+            return true;
+        }
+    }
+    return false;
+}
