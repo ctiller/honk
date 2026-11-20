@@ -16,6 +16,7 @@ import .generic;
 import .globals;
 import .floats;
 import .constfor_arms;
+import .nonneg;
 
 let CB_TYPE: i64 = 1;
 let CB_CONST: i64 = 2;   // x: the constant's expression
@@ -138,20 +139,29 @@ fn constant(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> bool {
     }
     match a.nodes[x].e {
         Ident q => {
-            // A named constant (§3.1), of any type.
-            let gq = if q.name.parts == 1 && lookup(g, a, src, q.name.tok) < 0 {
+            // A named constant (§3.1), local or global, of any type.
+            let lk = if q.name.parts == 1 && !q.name.global {
+                lookup(g, a, src, q.name.tok)
+            } else {
+                -1
+            };
+            if lk >= 0 {
+                let s = g.scopes[lk];
+                if !s.mutable && !s.is_ref && s.init >= 0 && named_const(g, a, src, s.init, 0) && let_only_read(g, a, src, s.name, a.toks[s.name].pos) {
+                    return true;
+                }
+                var m: u8[>..] = [];
+                format(m, f"const for source {name_text(a, src, q.name.tok)} names a local variable, not a constant");
+                error(g, a.nodes[x].pos, m);
+                return false;
+            }
+            let gq = if q.name.parts == 1 {
                 find_global(g, a, src, q.name.tok)
             } else {
                 -1
             };
             if gq >= 0 && g.globals[gq].kind != G_ATOMIC && g.globals[gq].init >= 0 && named_const(g, a, src, g.globals[gq].init, 0) {
                 return true;
-            }
-            if lookup(g, a, src, q.name.tok) >= 0 {
-                var m: u8[>..] = [];
-                format(m, f"const for source {name_text(a, src, q.name.tok)} names a local variable, not a constant");
-                error(g, a.nodes[x].pos, m);
-                return false;
             }
         },
         StrLit _ => {
@@ -237,6 +247,21 @@ fn named_const(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, depth: i64) ->
             return named_const(g, a, src, b.lhs, depth + 1) && named_const(g, a, src, b.rhs, depth + 1);
         },
         Ident q => {
+            var lk = -1;
+            if q.name.parts == 1 && !q.name.global {
+                var j = g.scopes.len - 1;
+                while j >= g.sfloor {
+                    if !g.scopes[j].fnv && same_name(a, src, g.scopes[j].name, q.name.tok) && (g.scopes[j].name < 0 || a.toks[g.scopes[j].name].pos < a.nodes[x].pos) {
+                        lk = j;
+                        break;
+                    }
+                    j--;
+                }
+            }
+            if lk >= 0 {
+                let s = g.scopes[lk];
+                return !s.mutable && !s.is_ref && s.init >= 0 && let_only_read(g, a, src, s.name, a.nodes[s.init].end) && named_const(g, a, src, s.init, depth + 1);
+            }
             let gq = if q.name.parts == 1 {
                 find_global(g, a, src, q.name.tok)
             } else {
@@ -321,6 +346,89 @@ fn check_binder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, k: i64, want:
     if kind == CB_CONST {
         match a.nodes[x].e {
             Ident q => {
+                var lk = -1;
+                if q.name.parts == 1 && !q.name.global {
+                    var j = g.cenv_mark[k / 4] - 1;
+                    while j >= g.sfloor {
+                        if same_name(a, src, g.scopes[j].name, q.name.tok) {
+                            lk = j;
+                            break;
+                        }
+                        j--;
+                    }
+                }
+                var ci_init = -1;
+                var ci_ty = -1;
+                var ci_adapt = false;
+                if lk >= 0 {
+                    if !is_int(g, g.scopes[lk].ty) {
+                        res(g, e, R_LOCAL, g.scopes[lk].offset);
+                        note_decl(g, e, -2);
+                        return set(g, e, g.scopes[lk].ty);
+                    }
+                    ci_init = g.scopes[lk].init;
+                    ci_ty = g.scopes[lk].ty;
+                    ci_adapt = g.scopes[lk].cadapt;
+                }
+                if lk < 0 && q.name.parts == 1 && !q.name.global && g.no_up == 0 {
+                    var f = g.cur;
+                    var lv = 1;
+                    while f >= 0 && g.fns[f].outer >= 0 {
+                        let fi = g.fns[f];
+                        var i = fi.snap_first + fi.snap_n - 1;
+                        while i >= fi.snap_first {
+                            let s = g.snaps[i];
+                            if !s.fnv && scope_named(a, src, s, q.name.tok) && (s.name < 0 || a.toks[s.name].pos < a.nodes[x].pos) {
+                                if is_int(g, s.ty) {
+                                    ci_init = s.init;
+                                    ci_ty = s.ty;
+                                    ci_adapt = s.cadapt;
+                                    break;
+                                }
+                                if !capture_ok(g, a, src, e, lv, i) {
+                                    return g.t_unit;
+                                }
+                                res(g, e, R_UPVAL, s.offset);
+                                note_decl(g, e, -2);
+                                g.nx[e] = lv;
+                                g.ncapture[e] = i;
+                                g.nref[e] = s.is_ref;
+                                return set(g, e, s.ty);
+                            }
+                            i--;
+                        }
+                        if ci_init >= 0 {
+                            break;
+                        }
+                        f = fi.outer;
+                        lv++;
+                    }
+                }
+                if ci_init >= 0 {
+                    let ok, iv = const_int(g, a, src, ci_init, "a constant", 0);
+                    if ok {
+                        let neg = iv < 0;
+                        let mag = if neg {
+                            ((0 - (iv + 1)) as! u64) + 1
+                        } else {
+                            iv as! u64
+                        };
+                        let ty = if ci_adapt && want >= 0 && is_int(g, want) {
+                            if !const_fits(g, want, neg, mag) {
+                                var m: u8[>..] = [];
+                                format(m, f"constant {iv} does not fit ");
+                                type_name(g, a, src, want, m);
+                                error(g, a.nodes[e].pos, m);
+                                return g.t_unit;
+                            }
+                            want
+                        } else {
+                            ci_ty
+                        };
+                        res(g, e, R_CONSTV, iv);
+                        return set(g, e, ty);
+                    }
+                }
                 let gq = find_global(g, a, src, q.name.tok);
                 // (an untyped constant global of a literal is that
                 // literal, later or not: a compile-time use resolves in
