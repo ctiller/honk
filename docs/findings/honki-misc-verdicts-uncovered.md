@@ -18,3 +18,8 @@ Accepted:
    Two<A, B> { a: A, b: B }`) as `Two<f64, u8>` (main: "cannot infer
    generic parameter"). §6.5 (`docs/design/language/06.5-for.md`):
    fragments expand as struct initializer fields before semantic checks.
+4. Rejected: `f(excl ww)` with `fn f(w: excl W&)` only reading
+   `w.h.r.len`, `ww` holding `excl hh`, `hh` holding `excl a`, and `k =
+   ww.h.r[..]` used after: "cannot call f: it shrinks a while k is still
+   used". `docs/design/language/05.1-grow-only-arrays.md` (§5.1): the
+   call is an excl use whatever its body does.
