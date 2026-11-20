@@ -1,0 +1,247 @@
+// The array builtins on a receiver (cg's cg_builtins_arr_pool.honk,
+// cg_builtins_core2.honk): push, append, pop, pop_n, resize and clear on
+// grow-only and grow-shrink arrays (a header and a data stack) and on
+// limited ones (their length and slots in place), with the runtime's
+// checks (gs_checkfail with GS_E_CAPACITY, GS_E_POP, GS_E_POPN, ...).
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .rz;
+
+// An array a builtin works on: slot h holds a resizable one's header
+// address (stk its stack's address) or a limited one's storage address.
+struct Recv { t: i64, sub: i64, rz: bool, h: i64, stk: i64 }
+
+fn recv_of(n: i64) -> Recv {
+    var t = core::Core::nodes()[n].expr_type;
+    while is_plain_ref(t) || is_fat_ref(t) {
+        t = ref_sub(t);
+    }
+    let ak, sub, isarr = array_kind(t);
+    if !isarr {
+        unsupported(f"an array builtin on a {type_desc(t)}");
+    }
+    let hs = slot(8);
+    if ak == core::ArrayKind.Grow || ak == core::ArrayKind.GrowShrink {
+        let h, st = rz_place(n);
+        store_slot(hs, h);
+        let ss = slot(8);
+        store_slot(ss, st);
+        return Recv { t: t, sub: sub, rz: true, h: hs, stk: ss };
+    }
+    if ak != core::ArrayKind.Limited {
+        unsupported(f"an array builtin on a {type_desc(t)}");
+    }
+    let a, at = place_deref(n);
+    store_slot(hs, a);
+    return Recv { t: t, sub: sub, rz: false, h: hs, stk: -1 };
+}
+
+fn r_h(r: Recv) -> i64 {
+    return load_slot(r.h, be::Ty.I64);
+}
+
+fn r_stk(r: Recv) -> i64 {
+    return load_slot(r.stk, be::Ty.I64);
+}
+
+fn r_len(r: Recv) -> i64 {
+    if r.rz {
+        return load64(r_h(r), 8);
+    }
+    let lsz = limited_len_size(r.t);
+    return resize_int(load_ty(ty_of_size(lsz), r_h(r), 0), be::Ty.I64, false);
+}
+
+fn r_set_len(r: Recv, v: i64) {
+    if r.rz {
+        store_v(v, r_h(r), 8);
+        return;
+    }
+    store_v(resize_int(v, ty_of_size(limited_len_size(r.t)), false), r_h(r), 0);
+}
+
+// The address of element i (an I64).
+fn r_elem(r: Recv, i: i64) -> i64 {
+    let esz = size_of(r.sub);
+    var base = -1;
+    if r.rz {
+        base = load64(r_h(r), 0);
+    } else {
+        base = addr_off(r_h(r), limited_len_size(r.t));
+    }
+    return bin(ir::Op.Iadd, base, bin(ir::Op.Imul, i, k64(esz)));
+}
+
+fn check_cap(r: Recv, need: i64, ln: core::Line) {
+    let cap = k64(array_len(r.t));
+    fail_if(icmp(ir::Cond.Sgt, need, cap), "gs_checkfail", [kc(be::Ty.I32, 3), need, cap, k64(0), kc(be::Ty.I32, GS_E_CAPACITY)], ln);
+}
+
+// recv.push(e): the new element's address.
+fn arr_push(recv: i64, e: i64, ln: core::Line) -> i64 {
+    let r = recv_of(recv);
+    if r.rz {
+        return append_one(stack_dst_at(r_h(r), r_stk(r), r.t), e, r.sub);
+    }
+    let len = r_len(r);
+    let ls = slot(8);
+    store_slot(ls, len);
+    check_cap(r, bin(ir::Op.Iadd, len, k64(1)), ln);
+    let at = slot(8);
+    store_slot(at, r_elem(r, load_slot(ls, be::Ty.I64)));
+    store_typed(e, r.sub, load_slot(at, be::Ty.I64));
+    r_set_len(r, bin(ir::Op.Iadd, load_slot(ls, be::Ty.I64), k64(1)));
+    return load_slot(at, be::Ty.I64);
+}
+
+// recv.append(src).
+fn arr_append(recv: i64, src: i64, ln: core::Line) {
+    let r = recv_of(recv);
+    if r.rz {
+        construct(src, stack_dst_at(r_h(r), r_stk(r), r.t));
+        return;
+    }
+    let p, pt = place_deref(src);
+    let e, n = elems_len(p, pt);
+    let es = slot(8);
+    store_slot(es, e);
+    let ns = slot(8);
+    store_slot(ns, n);
+    let len = r_len(r);
+    let ls = slot(8);
+    store_slot(ls, len);
+    check_cap(r, bin(ir::Op.Iadd, len, load_slot(ns, be::Ty.I64)), ln);
+    let nv = load_slot(ns, be::Ty.I64);
+    copy_bytes_dyn(r_elem(r, load_slot(ls, be::Ty.I64)), load_slot(es, be::Ty.I64), bin(ir::Op.Imul, nv, k64(size_of(r.sub))));
+    r_set_len(r, bin(ir::Op.Iadd, load_slot(ls, be::Ty.I64), nv));
+}
+
+// recv.pop(): the address of the element taken off (still readable).
+fn arr_pop(c: i64, recv: i64, ln: core::Line) -> i64 {
+    let r = recv_of(recv);
+    let len = r_len(r);
+    if !core::Core::nodes()[c].nobc {
+        fail_if(icmp(ir::Cond.Sle, len, k64(0)), "gs_checkfail", [kc(be::Ty.I32, 2), k64(-1), k64(0), k64(0), kc(be::Ty.I32, GS_E_POP)], ln);
+    }
+    let nl = bin(ir::Op.Isub, r_len(r), k64(1));
+    r_set_len(r, nl);
+    if r.rz {
+        let stk = r_stk(r);
+        let top = bin(ir::Op.Isub, top_of(stk), k64(size_of(r.sub)));
+        store_v(top, stk, 0);
+        return top;
+    }
+    return r_elem(r, nl);
+}
+
+fn arr_pop_n(c: i64, recv: i64, cnt: i64, ln: core::Line) {
+    let r = recv_of(recv);
+    let nn = index_val(cnt);
+    let ns = slot(8);
+    store_slot(ns, nn);
+    let ol = r_len(r);
+    let os = slot(8);
+    store_slot(os, ol);
+    if !core::Core::nodes()[c].nobc {
+        let o = load_slot(os, be::Ty.I64);
+        let n2 = load_slot(ns, be::Ty.I64);
+        fail_if(icmp(ir::Cond.Ugt, n2, o), "gs_checkfail", [kc(be::Ty.I32, 2), bin(ir::Op.Isub, o, n2), o, o, kc(be::Ty.I32, GS_E_POPN)], ln);
+    }
+    let n3 = load_slot(ns, be::Ty.I64);
+    r_set_len(r, bin(ir::Op.Isub, load_slot(os, be::Ty.I64), n3));
+    if r.rz {
+        let stk = r_stk(r);
+        store_v(bin(ir::Op.Isub, top_of(stk), bin(ir::Op.Imul, n3, k64(size_of(r.sub)))), stk, 0);
+    }
+}
+
+fn arr_clear(recv: i64) {
+    let r = recv_of(recv);
+    if r.rz {
+        store_v(load64(r_h(r), 0), r_stk(r), 0);
+    }
+    r_set_len(r, k64(0));
+}
+
+// recv.resize(n[, fill]) (cg's bi_resize): shrinks, or grows with fill.
+fn arr_resize(recv: i64, cnt: i64, fill: i64, ln: core::Line) {
+    let r = recv_of(recv);
+    let esz = size_of(r.sub);
+    let ns = slot(8);
+    store_slot(ns, index_val(cnt));
+    var fv = -1;
+    if fill >= 0 {
+        fv = slot(esz);
+        store_typed(fill, r.sub, slot_addr(fv));
+    }
+    let os = slot(8);
+    store_slot(os, r_len(r));
+    let nn = load_slot(ns, be::Ty.I64);
+    let ol = load_slot(os, be::Ty.I64);
+    fail_if(icmp(ir::Cond.Slt, nn, k64(0)), "gs_checkfail", [kc(be::Ty.I32, 2), nn, ol, ol, kc(be::Ty.I32, GS_E_RESIZENEG)], ln);
+    let down = new_block();
+    let notdown = new_block();
+    let up = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Slt, load_slot(ns, be::Ty.I64), load_slot(os, be::Ty.I64)), down, notdown);
+    start(down);
+    if fill >= 0 {
+        let o = load_slot(os, be::Ty.I64);
+        fail_at("gs_checkfail", [kc(be::Ty.I32, 2), o, load_slot(ns, be::Ty.I64), o, kc(be::Ty.I32, GS_E_RESIZEDOWN)], ln);
+    } else {
+        let n2 = load_slot(ns, be::Ty.I64);
+        r_set_len(r, n2);
+        if r.rz {
+            store_v(r_elem(r, n2), r_stk(r), 0);
+        }
+        goto_(done);
+    }
+    start(notdown);
+    branch(icmp(ir::Cond.Sgt, load_slot(ns, be::Ty.I64), load_slot(os, be::Ty.I64)), up, done);
+    start(up);
+    if fill < 0 {
+        let n2 = load_slot(ns, be::Ty.I64);
+        let o = load_slot(os, be::Ty.I64);
+        fail_at("gs_checkfail", [kc(be::Ty.I32, 2), n2, o, o, kc(be::Ty.I32, GS_E_RESIZEFILL)], ln);
+    } else {
+        if !r.rz {
+            check_cap(r, load_slot(ns, be::Ty.I64), ln);
+        }
+        // Each new slot gets the fill value.
+        let i = slot(8);
+        store_slot(i, load_slot(os, be::Ty.I64));
+        let head = new_block();
+        let body = new_block();
+        let out = new_block();
+        start(head);
+        branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(ns, be::Ty.I64)), body, out);
+        start(body);
+        copy_bytes(r_elem(r, load_slot(i, be::Ty.I64)), slot_addr(fv), esz);
+        store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+        goto_(head);
+        start(out);
+        let n2 = load_slot(ns, be::Ty.I64);
+        r_set_len(r, n2);
+        if r.rz {
+            store_v(r_elem(r, n2), r_stk(r), 0);
+        }
+        goto_(done);
+    }
+    start(done);
+}

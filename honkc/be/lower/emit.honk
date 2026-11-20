@@ -1,0 +1,404 @@
+// Emitting IR for the lowering: the open block (an instruction after a
+// terminator opens an unreachable block), constants, memory, slots, the
+// runtime functions the module calls, literal data, and the failure calls
+// of the runtime's checks (language §9.3) with their source locations.
+namespace lower;
+import core.core;
+import core.sym;
+import core.core_ast_names;
+import core.core_ast_vec;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+
+// --- blocks ------------------------------------------------------------------
+
+// Opens a block for the instructions to come when the last one ended its
+// block.
+fn here() {
+    if lower::Lw::sc().dead {
+        let b = ir::create_block();
+        ir::switch_to(b);
+        lower::Lw::sc().dead = false;
+    }
+}
+
+fn is_dead() -> bool {
+    return lower::Lw::sc().dead;
+}
+
+fn new_block() -> i64 {
+    return ir::create_block();
+}
+
+// Continues in block b, falling into it from an open block.
+fn start(b: i64) {
+    if !lower::Lw::sc().dead {
+        ir::jump(b, []);
+    }
+    ir::switch_to(b);
+    lower::Lw::sc().dead = false;
+}
+
+fn goto_(b: i64) {
+    if !lower::Lw::sc().dead {
+        ir::jump(b, []);
+        lower::Lw::sc().dead = true;
+    }
+}
+
+// Branches on c (an I8 0 or 1, or any int) to t or f.
+fn branch(c: i64, t: i64, f: i64) {
+    here();
+    ir::brif(c, t, [], f, []);
+    lower::Lw::sc().dead = true;
+}
+
+fn trap_here(code: i64) {
+    here();
+    ir::trap(code);
+    lower::Lw::sc().dead = true;
+}
+
+// Ends the open function's body: every block without a terminator (an
+// unreachable one, or one never filled) ends in a trap.
+fn finish_body() {
+    if !lower::Lw::sc().dead {
+        ir::trap(1);
+        lower::Lw::sc().dead = true;
+    }
+    let f = ir::Ir::cursor().func;
+    let fr = ir::Ir::funcs()[f];
+    let nb = ir::Ir::blocks().len;
+    for b in fr.bbase..nb {
+        let blk = ir::Ir::blocks()[b];
+        if blk.first < 0 || !ir::is_terminator(ir::Ir::insts()[blk.last].op) {
+            ir::switch_to(b);
+            ir::trap(1);
+        }
+    }
+    ir::end_body();
+}
+
+// --- values ------------------------------------------------------------------
+
+fn kc(ty: be::Ty, v: i64) -> i64 {
+    here();
+    return ir::iconst(ty, v);
+}
+
+// The zero of scalar type ty.
+fn zero_of(ty: be::Ty) -> i64 {
+    here();
+    if ty == be::Ty.F32 {
+        return ir::f32const(0);
+    }
+    if ty == be::Ty.F64 {
+        return ir::f64const(0);
+    }
+    return ir::iconst(ty, 0);
+}
+
+fn k64(v: i64) -> i64 {
+    return kc(be::Ty.I64, v);
+}
+
+fn bin(op: ir::Op, a: i64, b: i64) -> i64 {
+    here();
+    return ir::binary(op, a, b);
+}
+
+fn un(op: ir::Op, a: i64) -> i64 {
+    here();
+    return ir::unary(op, a);
+}
+
+fn icmp(cc: ir::Cond, a: i64, b: i64) -> i64 {
+    here();
+    return ir::icmp(cc, a, b);
+}
+
+fn fcmp(cc: ir::Cond, a: i64, b: i64) -> i64 {
+    here();
+    return ir::fcmp(cc, a, b);
+}
+
+fn conv(op: ir::Op, ty: be::Ty, a: i64) -> i64 {
+    here();
+    return ir::convert(op, ty, a);
+}
+
+fn tyof(v: i64) -> be::Ty {
+    return ir::ty_of(v);
+}
+
+// v at width ty: extended (by `signed`) or reduced.
+fn resize_int(v: i64, ty: be::Ty, signed: bool) -> i64 {
+    let from = tyof(v);
+    let a = be::ty_size(from);
+    let b = be::ty_size(ty);
+    if a == b {
+        return v;
+    }
+    if a < b {
+        return conv(if signed {
+            ir::Op.Sextend
+        } else {
+            ir::Op.Uextend
+        }, ty, v);
+    }
+    return conv(ir::Op.Ireduce, ty, v);
+}
+
+// An address plus a byte offset.
+fn addr_off(a: i64, off: i64) -> i64 {
+    if off == 0 {
+        return a;
+    }
+    return bin(ir::Op.Iadd, a, k64(off));
+}
+
+// --- memory ------------------------------------------------------------------
+
+fn slot(size: i64) -> i64 {
+    return ir::stack_slot(if size < 1 {
+        1
+    } else {
+        size
+    }, 8);
+}
+
+fn slot_addr(s: i64) -> i64 {
+    here();
+    return ir::stack_addr(s, 0);
+}
+
+fn load_ty(ty: be::Ty, addr: i64, off: i64) -> i64 {
+    here();
+    return ir::load(ty, be::ty_size(ty), false, addr, off);
+}
+
+fn store_v(v: i64, addr: i64, off: i64) {
+    here();
+    ir::store(be::ty_size(tyof(v)), v, addr, off);
+}
+
+fn load64(addr: i64, off: i64) -> i64 {
+    return load_ty(be::Ty.I64, addr, off);
+}
+
+fn load_slot(s: i64, ty: be::Ty) -> i64 {
+    return load_ty(ty, slot_addr(s), 0);
+}
+
+fn store_slot(s: i64, v: i64) {
+    store_v(v, slot_addr(s), 0);
+}
+
+// A scalar of core type t at addr.
+fn load_scalar(t: i64, addr: i64) -> i64 {
+    return load_ty(scalar_or_abort(t), addr, 0);
+}
+
+// Copies n bytes from src to dst (addresses); short constant runs inline.
+fn copy_bytes(dst: i64, src: i64, n: i64) {
+    if n <= 64 {
+        var off = 0;
+        while off < n {
+            let left = n - off;
+            let w = if left >= 8 {
+                8
+            } else if left >= 4 {
+                4
+            } else if left >= 2 {
+                2
+            } else {
+                1
+            };
+            let ty = ty_of_size(w);
+            let v = load_ty(ty, src, off);
+            store_v(v, dst, off);
+            off += w;
+        }
+        return;
+    }
+    rt_call("gs_ir_memcpy", [dst, src, k64(n)], 0);
+}
+
+fn copy_bytes_dyn(dst: i64, src: i64, n: i64) {
+    rt_call("gs_ir_memcpy", [dst, src, n], 0);
+}
+
+fn zero_bytes(dst: i64, n: i64) {
+    if n > 128 {
+        rt_call("gs_ir_memset", [dst, k64(0), k64(n)], 0);
+        return;
+    }
+    let z = k64(0);
+    var off = 0;
+    while off + 8 <= n {
+        store_v(z, dst, off);
+        off += 8;
+    }
+    while off < n {
+        store_v(kc(be::Ty.I8, 0), dst, off);
+        off += 1;
+    }
+}
+
+// --- the runtime ---------------------------------------------------------------
+
+// The runtime function named name with params int arguments of I64 and
+// nres I64 results (or the f64 or f32 ones the formatting functions
+// take); declared once.
+fn rt_func(name: const u8[:], params: const be::Ty[:], results: const be::Ty[:]) -> i64 {
+    let sym = core::intern(name);
+    for r in lower::Lw::rt() {
+        if r.name == sym {
+            return r.id;
+        }
+    }
+    let s = ir::sig(params, results);
+    let f = ir::declare_func(name, s);
+    lower::Lw::rt().push(RtFunc { name: sym, id: f });
+    return f;
+}
+
+// Calls the runtime function name on args (I64s unless the function was
+// declared otherwise first) with nres I64 results; the first result, or
+// the call.
+fn rt_call(name: const u8[:], args: const i64[:], nres: i64) -> i64 {
+    var ps: be::Ty[>..] = [];
+    for a in args {
+        ps.push(tyof(a));
+    }
+    var rs: be::Ty[>..] = [];
+    for i in 0..nres {
+        rs.push(be::Ty.I64);
+    }
+    let f = rt_func(name, ps, rs);
+    return call1(f, args);
+}
+
+// A call of f: its first result, or the call when it has none.
+fn call1(f: i64, args: const i64[:]) -> i64 {
+    here();
+    let i = ir::call(f, args);
+    if ir::Ir::insts()[i].results.n > 0 {
+        return ir::res(i, 0);
+    }
+    return i;
+}
+
+// A runtime function that does not return: its call, then a trap.
+fn rt_fail(name: const u8[:], args: const i64[:]) {
+    rt_call(name, args, 0);
+    trap_here(1);
+}
+
+// --- data ------------------------------------------------------------------------
+
+// The address of a data object holding bytes (made once per text), with a
+// NUL after them when cstr.
+fn bytes_addr(bytes: const u8[:], cstr: bool) -> i64 {
+    var key: u8[>..] = [];
+    key.push(if cstr {
+        'c'
+    } else {
+        'b'
+    });
+    key.append(bytes);
+    let sym = core::intern(key);
+    for r in lower::Lw::strs() {
+        if r.name == sym {
+            here();
+            return ir::data_addr(r.id, 0);
+        }
+    }
+    var init: u8[>..] = [];
+    init.append(bytes);
+    if cstr || init.len == 0 {
+        init.push(0);
+    }
+    let n = lower::Lw::sc().strn;
+    lower::Lw::sc().strn = n + 1;
+    var name: u8[>..] = [];
+    format(name, f"gs_str{n}");
+    let d = ir::declare_data(name, init.len, 1, init);
+    lower::Lw::strs().push(RtFunc { name: sym, id: d });
+    here();
+    return ir::data_addr(d, 0);
+}
+
+fn cstr(text: const u8[:]) -> i64 {
+    return bytes_addr(text, true);
+}
+
+// The name the C gives a source file (cg's c_file_name).
+fn c_file_name(file_idx: i64, out: u8[>..]&) {
+    let name = core::text(core::source_name(file_idx));
+    var from = 0;
+    if core::stdlib_file(file_idx) {
+        let root = core::text(core::Core::packages()[core::file_pkg_at(file_idx)].root);
+        if name.len > root.len && name[..root.len] == root {
+            out.append("<stdlib>");
+            from = root.len;
+            if name[from] != '/' && name[from] != '\\' {
+                out.push('/');
+            }
+        }
+    }
+    for b in name[from..] {
+        out.push(if b == '\\' {
+            '/'
+        } else {
+            b
+        });
+    }
+}
+
+// A failure's location arguments: the file's name (a C string) and the
+// line, as cg's loc_args.
+fn loc(l: core::Line) -> i64, i64 {
+    if l.file_idx < 0 {
+        // A node the compiler made: no place (a null file).
+        return k64(0), kc(be::Ty.I32, 0);
+    }
+    var f: u8[>..] = [];
+    c_file_name(l.file_idx, f);
+    let a = cstr(f);
+    return a, kc(be::Ty.I32, l.line);
+}
+
+// The line of the node last lowered.
+fn cur_line() -> core::Line {
+    let n = lower::Lw::sc().last;
+    if n < 0 {
+        return core::Core::nodes()[0].line;
+    }
+    return core::Core::nodes()[n].line;
+}
+
+// Calls a check failure: name(args..., file, line), which does not return.
+fn fail_at(name: const u8[:], args: const i64[:], l: core::Line) {
+    let f, ln = loc(l);
+    var all: i64[>..] = [];
+    all.append(args);
+    all.push(f);
+    all.push(ln);
+    rt_fail(name, all);
+}
+
+// When c (an I8) is nonzero, the failure name(args..., loc); else on.
+fn fail_if(c: i64, name: const u8[:], args: const i64[:], l: core::Line) {
+    let bad = new_block();
+    let ok = new_block();
+    branch(c, bad, ok);
+    start(bad);
+    fail_at(name, args, l);
+    start(ok);
+}

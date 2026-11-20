@@ -1,0 +1,547 @@
+// Calls (cg's cg_calls.honk, cg_emit_globals_main.honk's extern calls,
+// cg_builtins_core.honk): calls of the program's specs in the module's
+// convention (demand/be_lower.honk), of `extern fn`s in the C ABI's (a
+// slice or fat reference as its two words), and the builtins.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .rz;
+import .adt;
+import .arr;
+import .bi;
+import .render;
+import .host;
+import .fv;
+
+fn call_info(n: i64) -> core::CallInfo {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        unsupported("a call without its call info");
+    }
+    return core::Core::callinfos()[ci];
+}
+
+// The call's arguments for a spec of nparams parameters (cg's
+// call_arg_nodes), as a run of Lw::scratch().
+fn arg_nodes(n: i64, nparams: i64) -> core::List {
+    let an = core::arg_nodes(n);
+    if core::len(an) <= nparams {
+        return an;
+    }
+    return core::List { first: an.first, n: nparams };
+}
+
+// --- calls of specs ----------------------------------------------------------------
+
+// Emits call n of spec sp with its results going to the destinations
+// rdst[first..first + nret] (D_NONE where the result is a scalar or
+// discarded); the call instruction, its scalar results in order.
+fn spec_call(n: i64, sp: i64, first: i64) -> i64 {
+    return spec_call_then(n, sp, first, false);
+}
+
+// spec_call, `become`'s way when tail: the arguments evaluated, then the
+// function's `defer`s run and its data stacks restored, then the call.
+fn spec_call_then(n: i64, sp: i64, first: i64, tail: bool) -> i64 {
+    let f = lower::Lw::spec_func()[sp];
+    if f < 0 {
+        unsupported("a call of a spec that was not lowered");
+        return -1;
+    }
+    let s = core::spec_at(sp);
+    if core::len(s.cycle_members) > 0 || s.in_cycle {
+        // (Recursive calls are fine; nothing extra is passed.)
+    }
+    let an = arg_nodes(n, core::len(s.params));
+    if core::len(an) != core::len(s.params) {
+        unsupported("a call with defaulted arguments");
+        return -1;
+    }
+    let mark = lower::Lw::scratch().len;
+    // Fixed aggregate results and resizable ones: their addresses first.
+    let rets = s.rets;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            continue;
+        }
+        let d = lower::Lw::rdst()[first + k];
+        if is_grown(rt) {
+            if d.kind != D_STACK {
+                unsupported("a resizable result without its destination");
+                return -1;
+            }
+            let h = load_slot(d.slot, be::Ty.I64);
+            lower::Lw::scratch().push(h);
+            let st = load_slot(d.stk, be::Ty.I64);
+            lower::Lw::scratch().push(st);
+        } else if is_fixed(rt) {
+            var a = -1;
+            if d.kind == D_MEM {
+                a = load_slot(d.slot, be::Ty.I64);
+            } else {
+                a = slot_addr(slot(size_of(rt)));
+            }
+            lower::Lw::scratch().push(a);
+        } else {
+            unsupported(f"a result of type {type_desc(rt)}");
+            return -1;
+        }
+    }
+    for i in 0..core::len(an) {
+        push_arg(core::at(an, i), core::at(s.arg_types, i));
+    }
+    fv_args(n, sp);
+    let csp = callee_sp();
+    if tail {
+        restore_tops(0);
+    }
+    var args: i64[>..] = [csp];
+    args.append(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    here();
+    return ir::call(f, args);
+}
+
+// `become call` (§7.12) from the spec being lowered: its results are the
+// call's.
+fn become_call(c: i64) -> bool {
+    return call_returns(c, true);
+}
+
+// Returns the results of call c from the spec being lowered: after the
+// call (`return f(...)` of several results), or `become`'s way when tail.
+fn call_returns(c: i64, tail: bool) -> bool {
+    if call_kind(c) != 2 {
+        return false;
+    }
+    let info = call_info(c);
+    let cur = lower::Lw::sc().cur;
+    let rets = core::spec_at(cur).rets;
+    let crets = core::spec_at(info.spec_).rets;
+    if core::len(rets) != core::len(crets) {
+        return false;
+    }
+    let first = lower::Lw::rdst().len;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        let ty2, sc2 = scalar(core::at(crets, k));
+        if sc != sc2 || (!sc && strip(rt) != strip(core::at(crets, k))) {
+            lower::Lw::trim_rdst(first);
+            return false;
+        }
+        lower::Lw::rdst().push(if sc {
+            dst_none()
+        } else {
+            lower::Lw::rdst()[lower::Lw::sc().rets + k]
+        });
+    }
+    let i = spec_call_then(c, info.spec_, first, tail);
+    if !tail {
+        restore_tops(0);
+    }
+    let mark = lower::Lw::scratch().len;
+    var j = 0;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            let v = coerce(ir::res(i, j), core::at(crets, k), rt);
+            lower::Lw::scratch().push(v);
+            j++;
+        }
+    }
+    ir::ret(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    lower::Lw::sc().dead = true;
+    return true;
+}
+
+// Pushes the IR arguments of node a for a parameter of type pt onto
+// Lw::scratch().
+fn push_arg(a: i64, pt: i64) {
+    let ty, sc = scalar(pt);
+    if sc && !is_plain_ref(pt) {
+        let v = val_as(a, pt);
+        lower::Lw::scratch().push(v);
+        return;
+    }
+    if is_plain_ref(pt) {
+        let v = ref_arg(a);
+        lower::Lw::scratch().push(v);
+        return;
+    }
+    if is_fat_ref(pt) {
+        let h, st = rz_ref_arg(a);
+        lower::Lw::scratch().push(h);
+        lower::Lw::scratch().push(st);
+        return;
+    }
+    if is_var_array(pt) {
+        // Its image's address.
+        let p, t = place_deref(a);
+        lower::Lw::scratch().push(p);
+        return;
+    }
+    if is_fixed(pt) {
+        // A copy the callee owns.
+        let s = slot(size_of(pt));
+        let addr = slot_addr(s);
+        store_typed(a, pt, addr);
+        let a2 = slot_addr(s);
+        lower::Lw::scratch().push(a2);
+        return;
+    }
+    unsupported(f"a parameter of type {type_desc(pt)}");
+}
+
+// The address a reference argument passes.
+fn ref_arg(a: i64) -> i64 {
+    if is_null(a) {
+        return k64(0);
+    }
+    let et = core::Core::nodes()[a].expr_type;
+    if et >= 0 && is_plain_ref(et) {
+        return val(a);
+    }
+    let p, t = place_deref(a);
+    return p;
+}
+
+// A fat reference argument's header and stack addresses.
+fn rz_ref_arg(a: i64) -> i64, i64 {
+    match core::Core::nodes()[a].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                return rz_place(u.expr);
+            }
+        },
+        _ => {},
+    }
+    return rz_place(a);
+}
+
+// An extern call (cg's emit_extern_call): its result, or the call.
+fn extern_call(n: i64, sp: i64) -> i64 {
+    let s = core::spec_at(sp);
+    let fd = core::Core::functions()[s.sf];
+    if fd.dylib != 0 || fd.takes_loc || fd.reads_all_tops {
+        unsupported("an extern of a library, or one that takes the caller's place");
+        return -1;
+    }
+    let name = core::text(fd.cname);
+    if name == "gs_atomic_load" || name == "gs_atomic_cas" {
+        return atomic_op(n, s, name == "gs_atomic_cas");
+    }
+    if !host_has(name) {
+        unsupported(f"the extern {name}");
+        return -1;
+    }
+    if lower::Lw::sc().native && (name == "gs_catch_abort" || name == "gs_catch_check") {
+        // Macros over setjmp in C: a region machine code cannot enter yet.
+        unsupported("a with Abort or with Check region in machine code");
+        return -1;
+    }
+    let an = arg_nodes(n, core::len(s.arg_types));
+    let mark = lower::Lw::scratch().len;
+    for i in 0..core::len(an) {
+        let pt = core::at(s.arg_types, i);
+        let a = core::at(an, i);
+        let ty, sc = scalar(pt);
+        if sc {
+            let v = if is_plain_ref(pt) {
+                ref_arg(a)
+            } else {
+                val_as(a, pt)
+            };
+            lower::Lw::scratch().push(v);
+        } else if is_fat_ref(pt) {
+            let h, st = rz_ref_arg(a);
+            lower::Lw::scratch().push(h);
+            lower::Lw::scratch().push(st);
+        } else if slice_sub(pt) >= 0 {
+            let p, t = place_val(a);
+            let e, l = elems_len(p, t);
+            lower::Lw::scratch().push(e);
+            lower::Lw::scratch().push(l);
+        } else {
+            unsupported(f"an extern parameter of type {type_desc(pt)}");
+            return -1;
+        }
+    }
+    var ps: be::Ty[>..] = [];
+    for v in lower::Lw::scratch()[mark..] {
+        ps.push(tyof(v));
+    }
+    var rs: be::Ty[>..] = [];
+    if core::len(s.rets) > 1 {
+        unsupported("an extern of several results");
+        return -1;
+    }
+    if core::len(s.rets) == 1 {
+        rs.push(scalar_or_abort(core::at(s.rets, 0)));
+    }
+    let f = rt_func(name, ps, rs);
+    var args: i64[>..] = [];
+    args.append(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    return call1(f, args);
+}
+
+// The runtime's atomics (catch_ext.rs gs_atomic_load, gs_atomic_cas:
+// macros over the C compiler's sequentially consistent builtins), here
+// plain loads and stores: a program of one thread.
+fn atomic_op(n: i64, s: core::FnSpec, cas: bool) -> i64 {
+    let an = arg_nodes(n, core::len(s.arg_types));
+    let p = ref_arg(core::at(an, 0));
+    let ps = slot(8);
+    store_slot(ps, p);
+    let t = ref_sub(core::at(s.arg_types, 0));
+    if !cas {
+        return load_scalar(t, load_slot(ps, be::Ty.I64));
+    }
+    let e = val_as(core::at(an, 1), t);
+    let v = val_as(core::at(an, 2), t);
+    let old = load_scalar(t, load_slot(ps, be::Ty.I64));
+    let same = icmp(ir::Cond.Eq, old, e);
+    let r = slot(1);
+    store_slot(r, same);
+    let yes = new_block();
+    let done = new_block();
+    branch(same, yes, done);
+    start(yes);
+    store_v(v, load_slot(ps, be::Ty.I64), 0);
+    start(done);
+    return load_slot(r, be::Ty.I8);
+}
+
+// The kind of call n: 0 a builtin, 1 an extern, 2 a spec; aborts on the
+// others.
+fn call_kind(n: i64) -> i64 {
+    let info = call_info(n);
+    if info.builtin >= 0 {
+        return 0;
+    }
+    if info.fv_body >= 0 {
+        return 3;
+    }
+    if core::len(info.dispatch) > 0 {
+        unsupported("a dispatching call");
+    }
+    if info.spec_ < 0 {
+        unsupported("a call without its spec");
+    }
+    if info.spec_ >= core::Core::fnspecs().len {
+        unsupported(f"a call of spec {info.spec_} of {core::Core::fnspecs().len}");
+    }
+    if core::Core::functions()[core::spec_at(info.spec_).sf].is_extern {
+        return 1;
+    }
+    return 2;
+}
+
+// Destinations for a spec's results: none, but for aggregates, temps.
+fn rdst_none(nret: i64) -> i64 {
+    let first = lower::Lw::rdst().len;
+    for k in 0..nret {
+        lower::Lw::rdst().push(dst_none());
+    }
+    return first;
+}
+
+// The value of call n (its first result, a scalar).
+fn call_val(n: i64) -> i64 {
+    let kind = call_kind(n);
+    if kind == 3 {
+        return fv_val(n);
+    }
+    if kind == 0 {
+        return builtin_call(n, true);
+    }
+    let info = call_info(n);
+    if kind == 1 {
+        return extern_call(n, info.spec_);
+    }
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    let c = spec_call(n, info.spec_, first);
+    let ty, sc = scalar(core::at(rets, 0));
+    if !sc {
+        unsupported("a call's value of an aggregate type");
+        return -1;
+    }
+    return coerce(ir::res(c, 0), core::at(rets, 0), core::Core::nodes()[n].expr_type);
+}
+
+fn call_stmt(n: i64) {
+    let kind = call_kind(n);
+    if kind == 3 {
+        fv_call(n, dst_none());
+        return;
+    }
+    if kind == 0 {
+        builtin_call(n, false);
+        return;
+    }
+    let info = call_info(n);
+    if kind == 1 {
+        extern_call(n, info.spec_);
+        return;
+    }
+    let rets = core::spec_at(info.spec_).rets;
+    for k in 0..core::len(rets) {
+        if is_grown(core::at(rets, k)) {
+            let a, t = place_of(n);
+            return;
+        }
+    }
+    let first = rdst_none(core::len(rets));
+    spec_call(n, info.spec_, first);
+}
+
+// Call n's (fixed aggregate) value written to addr.
+fn call_into(n: i64, addr: i64) {
+    let kind = call_kind(n);
+    if kind == 3 {
+        fv_call(n, mem_dst(addr, core::Core::nodes()[n].expr_type));
+        return;
+    }
+    if kind == 0 {
+        builtin_into(n, addr);
+        return;
+    }
+    if kind != 2 {
+        unsupported("an aggregate value of an extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    lower::Lw::rdst()[first] = mem_dst(addr, core::at(rets, 0));
+    spec_call(n, info.spec_, first);
+}
+
+// Call n's resizable value appended to d.
+fn call_construct(n: i64, d: Dst) {
+    let kind = call_kind(n);
+    if kind == 3 {
+        fv_call(n, d);
+        return;
+    }
+    if kind == 0 {
+        builtin_construct(n, d);
+        return;
+    }
+    if kind != 2 {
+        unsupported("a resizable value of an extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    lower::Lw::rdst()[first] = d;
+    spec_call(n, info.spec_, first);
+}
+
+// --- static function values (§7.6; cg's emit_fv_call) -----------------------------
+
+// A call of a function value known where it is made: its body, inline,
+// its parameters bound to the call's arguments; its value to d.
+fn fv_call(n: i64, d: Dst) {
+    let info = call_info(n);
+    var args = core::empty();
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            args = c.args;
+        },
+        _ => {},
+    }
+    let sc = open_scope();
+    for i in 0..core::len(info.fv_params) {
+        bind_local(core::at(info.fv_params, i), if i < core::len(args) {
+            core::at(args, i)
+        } else {
+            -1
+        });
+    }
+    let body = info.fv_body;
+    let et = core::Core::nodes()[body].expr_type;
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            for i in 0..core::len(b.stmts) {
+                stmt(core::at(b.stmts, i));
+            }
+            if b.tail >= 0 {
+                expr_to(b.tail, if is_void(et) {
+                    dst_none()
+                } else {
+                    d
+                });
+            }
+        },
+        _ => {
+            expr_to(body, if is_void(et) {
+                dst_none()
+            } else {
+                d
+            });
+        },
+    }
+    close_scope(sc);
+}
+
+fn fv_val(n: i64) -> i64 {
+    let et = core::Core::nodes()[n].expr_type;
+    let ty = scalar_or_abort(et);
+    let s = slot(be::ty_size(ty));
+    fv_call(n, Dst { kind: D_SLOT, slot: s, ty: et, stk: -1 });
+    return load_slot(s, ty);
+}
+
+// Call n's results bound to the variables defs (each with its slot).
+fn call_multi(n: i64, defs: core::List) {
+    let kind = call_kind(n);
+    if kind != 2 {
+        unsupported("several results of a builtin or extern");
+        return;
+    }
+    let info = call_info(n);
+    let rets = core::spec_at(info.spec_).rets;
+    let first = rdst_none(core::len(rets));
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if !sc {
+            lower::Lw::rdst()[first + k] = mem_dst(var_addr(core::at(defs, k)), rt);
+        }
+    }
+    let c = spec_call(n, info.spec_, first);
+    var j = 0;
+    for k in 0..core::len(rets) {
+        let rt = core::at(rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            let vd = core::at(defs, k);
+            let v = ir::res(c, j);
+            store_v(coerce(v, rt, core::Core::vardefs()[vd].ty), var_addr(vd), 0);
+            j++;
+        }
+    }
+}

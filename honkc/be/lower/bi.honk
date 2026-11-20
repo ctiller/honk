@@ -1,0 +1,327 @@
+// The builtins (cg's cg_builtins_core.honk, cg_render.honk): print and
+// format writing text at a data stack's top, the array builtins (arr.honk),
+// the checks and aborts.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .rz;
+import .adt;
+import .arr;
+import .render;
+import .host;
+
+import .call;
+
+// --- builtins ----------------------------------------------------------------------
+
+// A builtin call: its value when `want` (else -1).
+fn builtin_call(n: i64, want: bool) -> i64 {
+    let info = call_info(n);
+    let def = core::builtin_def(info.builtin);
+    let an = core::arg_nodes(n);
+    let ln = core::Core::nodes()[n].line;
+    match def.kind {
+        Print => {
+            print_call(n, an);
+            return -1;
+        },
+        Push => {
+            return arr_push(core::at(an, 0), core::at(an, 1), ln);
+        },
+        Format => {
+            format_call(n, an);
+            return -1;
+        },
+        Append => {
+            arr_append(core::at(an, 0), core::at(an, 1), ln);
+            return -1;
+        },
+        Pop => {
+            let a = arr_pop(n, core::at(an, 0), ln);
+            if !want {
+                return -1;
+            }
+            let r = recv_type(core::at(an, 0));
+            return load_as(a, elem_type(r), core::Core::nodes()[n].expr_type);
+        },
+        PopN => {
+            arr_pop_n(n, core::at(an, 0), core::at(an, 1), ln);
+            return -1;
+        },
+        Clear => {
+            arr_clear(core::at(an, 0));
+            return -1;
+        },
+        Resize => {
+            arr_resize(core::at(an, 0), core::at(an, 1), if core::len(an) > 2 {
+                core::at(an, 2)
+            } else {
+                -1
+            }, ln);
+            return -1;
+        },
+        Len => {
+            return member_val(n, core::at(an, 0), info.builtin);
+        },
+        Assume => {
+            return -1;
+        },
+        Default => {
+            let ty = core::at(info.ret_types, 0);
+            if info.default_init >= 0 {
+                return val_as(info.default_init, ty);
+            }
+            let st, sc = scalar(ty);
+            if !sc {
+                return unsupported(f"the default of a {type_desc(ty)}");
+            }
+            return zero_of(st);
+        },
+        Assert => {
+            let c = truth(core::at(an, 0));
+            let bad = icmp(ir::Cond.Eq, c, kc(tyof(c), 0));
+            fail_if(bad, "gs_abort", [kc(be::Ty.I32, GS_E_ASSERT)], ln);
+            return -1;
+        },
+        Abort => {
+            let p, t = place_val(core::at(an, 0));
+            let e, l = elems_len(p, t);
+            fail_at("gs_abort_msg", [e, l], ln);
+            return -1;
+        },
+        ContractFail => {
+            let p, t = place_val(core::at(an, 0));
+            let e, l = elems_len(p, t);
+            fail_at("gs_contract_fail", [e, l], ln);
+            return -1;
+        },
+        Exit => {
+            let x = val_as(core::at(an, 0), t_i64());
+            rt_fail("gs_exit", [x]);
+            return -1;
+        },
+        _ => {
+            return unsupported(f"the builtin {def.name}");
+        },
+    }
+    return -1;
+}
+
+fn builtin_into(n: i64, addr: i64) {
+    let info = call_info(n);
+    let def = core::builtin_def(info.builtin);
+    let an = core::arg_nodes(n);
+    let ln = core::Core::nodes()[n].line;
+    match def.kind {
+        Pop => {
+            let a = arr_pop(n, core::at(an, 0), ln);
+            let r = recv_type(core::at(an, 0));
+            copy_bytes(addr, a, size_of(elem_type(r)));
+        },
+        Default => {
+            // default<T>(): zero, or the type's own defaults.
+            let ty = core::at(info.ret_types, 0);
+            zero_bytes(addr, size_of(ty));
+            let di = info.default_init;
+            if di < 0 {
+                return;
+            }
+            let ak, sub, isarr = array_kind(ty);
+            if isarr && ak == core::ArrayKind.Fixed {
+                let esz = size_of(sub);
+                let as_ = slot(8);
+                store_slot(as_, addr);
+                for i in 0..array_len(ty) {
+                    store_typed(di, sub, addr_off(load_slot(as_, be::Ty.I64), i * esz));
+                }
+                return;
+            }
+            store_typed(di, ty, addr);
+        },
+        _ => {
+            unsupported(f"the value of the builtin {def.name}");
+        },
+    }
+}
+
+// The array type of a builtin's receiver node.
+fn recv_type(n: i64) -> i64 {
+    var t = core::Core::nodes()[n].expr_type;
+    while is_plain_ref(t) || is_fat_ref(t) {
+        t = ref_sub(t);
+    }
+    return t;
+}
+
+// print(pieces...) (cg's emit_builtin Print): the text built on a fresh
+// data stack of the scope, then gs_out_bytes.
+fn print_call(n: i64, an: core::List) {
+    let sc = open_scope();
+    let stk = take_stack();
+    let base = slot(8);
+    store_slot(base, top_of(load_slot(stk, be::Ty.I64)));
+    let cur = slot(8);
+    store_slot(cur, load_slot(base, be::Ty.I64));
+    let saved_c, saved_s = text_on(n, stk);
+    for i in 0..core::len(an) {
+        format_piece(core::at(an, i), cur);
+    }
+    text_off(saved_c, saved_s);
+    let c = load_slot(cur, be::Ty.I64);
+    store_v(kc(be::Ty.I8, 10), c, 0);
+    let b = load_slot(base, be::Ty.I64);
+    let len = bin(ir::Op.Isub, bin(ir::Op.Iadd, c, k64(1)), b);
+    rt_call("gs_out_bytes", [b, len], 0);
+    close_scope(sc);
+}
+
+// format(recv, pieces...) (cg's Format): the text appended to a resizable
+// u8 array, at its stack's top.
+fn format_call(n: i64, an: core::List) {
+    let r = recv_of(core::at(an, 0));
+    if !r.rz {
+        unsupported("format into a limited array");
+        return;
+    }
+    let cur = slot(8);
+    store_slot(cur, top_of(r_stk(r)));
+    let start = slot(8);
+    store_slot(start, load_slot(cur, be::Ty.I64));
+    let saved_c, saved_s = text_on(n, r.stk);
+    for i in 1..core::len(an) {
+        format_piece(core::at(an, i), cur);
+    }
+    text_off(saved_c, saved_s);
+    let c = load_slot(cur, be::Ty.I64);
+    let stk = r_stk(r);
+    // From where the text began (a type's own format moves the top).
+    let added = bin(ir::Op.Isub, c, load_slot(start, be::Ty.I64));
+    store_v(c, stk, 0);
+    let h = r_h(r);
+    store_v(bin(ir::Op.Iadd, load64(h, 8), added), h, 8);
+}
+
+// A builtin's value appended to the resizable (or variable array)
+// destination d: str(...)'s text (cg's emit_str).
+fn builtin_construct(n: i64, d: Dst) {
+    let info = call_info(n);
+    let def = core::builtin_def(info.builtin);
+    let an = core::arg_nodes(n);
+    match def.kind {
+        Str => {
+            let sub = elem_type(d.ty);
+            if sub < 0 || !core::is_u8(core::Core::types()[strip(sub)]) {
+                unsupported(f"str into a {type_desc(d.ty)}");
+                return;
+            }
+            let cur = slot(8);
+            store_slot(cur, top_of(load_slot(d.stk, be::Ty.I64)));
+            let start = slot(8);
+            store_slot(start, load_slot(cur, be::Ty.I64));
+            let saved_c, saved_s = text_on(n, d.stk);
+            for i in 0..core::len(an) {
+                format_piece(core::at(an, i), cur);
+            }
+            text_off(saved_c, saved_s);
+            let c = load_slot(cur, be::Ty.I64);
+            let stk = load_slot(d.stk, be::Ty.I64);
+            let added = bin(ir::Op.Isub, c, load_slot(start, be::Ty.I64));
+            store_v(c, stk, 0);
+            let h = load_slot(d.slot, be::Ty.I64);
+            len_set(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), added));
+        },
+        Default => {
+            let di = info.default_init;
+            if di >= 0 {
+                construct(di, d);
+            }
+        },
+        _ => {
+            unsupported(f"a resizable value of the builtin {def.name}");
+        },
+    }
+}
+
+// The text call n writes on the stack whose address is in slot stk, while
+// its pieces are written (for its types' own formats); what it was before.
+fn text_on(n: i64, stk: i64) -> i64, i64 {
+    let c = lower::Lw::sc().tcall;
+    let s = lower::Lw::sc().tstk;
+    lower::Lw::sc().tcall = n;
+    lower::Lw::sc().tstk = stk;
+    return c, s;
+}
+
+fn text_off(c: i64, s: i64) {
+    lower::Lw::sc().tcall = c;
+    lower::Lw::sc().tstk = s;
+}
+
+// Writes the text of node a at the address in slot cur, which moves past it.
+fn format_piece(a: i64, cur: i64) {
+    let t = operand_t(core::Core::nodes()[a].expr_type);
+    if fmt_spec_for(t) >= 0 {
+        let p, pt = place_deref(a);
+        render_at(cur, p, pt, false, 0);
+        return;
+    }
+    let s, isint = int_of(t);
+    if isint {
+        let v = val_as(a, t);
+        let at = load_slot(cur, be::Ty.I64);
+        let wide = resize_int(v, be::Ty.I64, !core::intstorage_is_unsigned(s));
+        let len = rt_call(if s == core::IntStorage.U64 {
+            "gs_fmt_u64"
+        } else {
+            "gs_fmt_i64"
+        }, [at, wide], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    if is_bool(t) {
+        let v = val_as(a, t);
+        let at = load_slot(cur, be::Ty.I64);
+        let len = rt_call("gs_fmt_bool", [at, resize_int(v, be::Ty.I64, false)], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    let isf, is32 = float_of(t);
+    if isf {
+        let v = val_as(a, t);
+        let at = load_slot(cur, be::Ty.I64);
+        let len = rt_call(if is32 {
+            "gs_fmt_f32"
+        } else {
+            "gs_fmt_f64"
+        }, [at, v], 1);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), len));
+        return;
+    }
+    let sub = elem_type(t);
+    if sub >= 0 && core::is_u8(core::Core::types()[strip(sub)]) {
+        let p, pt = place_val(a);
+        let e, l = elems_len(p, pt);
+        let at = load_slot(cur, be::Ty.I64);
+        copy_bytes_dyn(at, e, l);
+        store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), l));
+        return;
+    }
+    // Anything else: its text by its type.
+    let p, pt = place_deref(a);
+    render_at(cur, p, pt, false, 0);
+}

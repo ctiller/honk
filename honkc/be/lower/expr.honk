@@ -1,0 +1,624 @@
+// Scalar values (cg's cg_x, cg_nodes_expr.honk and cg_values_*.honk):
+// literals, variables, operators with honk's checks (language §6.2, §9.3:
+// signed overflow calls gs_ovf, a zero divisor gs_divfail, i64.min / -1
+// gs_divovf, as the runtime's checked arithmetic does), conversions
+// (§6.3), comparisons, and the values of control constructs.
+namespace lower;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.builtins;
+import binary;
+import front.p0_float;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .ops;
+import .place;
+import .stmt;
+import .call;
+import .bi;
+
+fn node_ty(n: i64) -> i64 {
+    return core::Core::nodes()[n].expr_type;
+}
+
+fn node_line(n: i64) -> core::Line {
+    return core::Core::nodes()[n].line;
+}
+
+// The value of t without its plain-reference layers (cg's operand_t).
+fn operand_t(t: i64) -> i64 {
+    if t >= 0 && is_plain_ref(t) {
+        return ref_sub(t);
+    }
+    return t;
+}
+
+// v, a scalar of core type from, as C's cast to core type to makes it.
+fn cvt(v: i64, from: i64, to: i64) -> i64 {
+    let tt = scalar_or_abort(to);
+    let ft = tyof(v);
+    let fflt, f32a = float_of(from);
+    let tflt, f32b = float_of(to);
+    if fflt && tflt {
+        if f32a == f32b {
+            return v;
+        }
+        return conv(if f32b {
+            ir::Op.Fdemote
+        } else {
+            ir::Op.Fpromote
+        }, tt, v);
+    }
+    if tflt {
+        if is_bool(from) {
+            return conv(ir::Op.FcvtFromUint, tt, v);
+        }
+        return conv(if is_signed_int(from) {
+            ir::Op.FcvtFromSint
+        } else {
+            ir::Op.FcvtFromUint
+        }, tt, v);
+    }
+    if fflt {
+        // C's cast truncates; out of range is undefined there, saturated here.
+        let s, ok = int_of(to);
+        let signed = ok && !core::intstorage_is_unsigned(s);
+        let w = conv(if signed {
+            ir::Op.FcvtToSintSat
+        } else {
+            ir::Op.FcvtToUintSat
+        }, be::Ty.I64, v);
+        return resize_int(w, tt, signed);
+    }
+    if be::ty_is_float(ft) {
+        return v;
+    }
+    return resize_int(v, tt, is_signed_int(from));
+}
+
+// v converted to `to` as an implicit conversion (or a no-op).
+fn coerce(v0: i64, from0: i64, to: i64) -> i64 {
+    var v = v0;
+    var from = from0;
+    if from < 0 || to < 0 || from == to {
+        return v;
+    }
+    let wref = is_plain_ref(to);
+    while is_plain_ref(from) && !wref {
+        // A reference where its referent's value is wanted.
+        from = ref_sub(from);
+        v = load_scalar(from, v);
+    }
+    if from == to {
+        return v;
+    }
+    let tt, ok = scalar(to);
+    if !ok {
+        return v;
+    }
+    let ft = tyof(v);
+    if ft == tt && be::ty_is_float(ft) == be::ty_is_float(tt) {
+        return v;
+    }
+    return cvt(v, from, to);
+}
+
+// The value of scalar-typed node n, as type `to`.
+fn val_as(n: i64, to: i64) -> i64 {
+    var v = val(n);
+    var t = node_ty(n);
+    let wref = to >= 0 && is_plain_ref(to);
+    while t >= 0 && is_plain_ref(t) && !wref {
+        // A reference where its referent's value is wanted.
+        t = ref_sub(t);
+        v = load_scalar(t, v);
+    }
+    return coerce(v, t, to);
+}
+
+// The truth of n: an I8 that is nonzero when n holds.
+fn truth(n: i64) -> i64 {
+    return val(n);
+}
+
+fn float_bits(x: f64, is32: bool) -> u64 {
+    if is32 {
+        return ::binary::bits_of_f32(x as f32);
+    }
+    return ::binary::bits_of_f64(x);
+}
+
+// The value of node n, a scalar (or a plain reference).
+fn val(n: i64) -> i64 {
+    lower::Lw::sc().last = n;
+    let node = core::Core::nodes()[n];
+    let et = node.expr_type;
+    match node.kind {
+        IntLit il => {
+            return kc(scalar_or_abort(et), il.val);
+        },
+        FltLit fl => {
+            let isf, is32 = float_of(et);
+            if !isf {
+                return unsupported("a float literal of a non-float type");
+            }
+            here();
+            if is32 {
+                return ir::f32const(::binary::bits_of_f32(::p0::flt_at_f32(fl.val, fl.attr) as f32));
+            }
+            return ir::f64const(::binary::bits_of_f64(fl.val));
+        },
+        BoolLit b => {
+            return kc(be::Ty.I8, if b.v {
+                1
+            } else {
+                0
+            });
+        },
+        NullLit => {
+            if is_plain_ref(et) {
+                return k64(0);
+            }
+            return unsupported("a null of a non-plain reference");
+        },
+        Ident i => {
+            let a, t = place_val(n);
+            return load_as(a, t, et);
+        },
+        Unary u => {
+            let r = unary(n, u.op, u.expr);
+            let ety, esc = scalar(et);
+            if esc && ety != tyof(r) && u.op != core::TType.Not {
+                return cvt(r, operand_t(node_ty(u.expr)), et);
+            }
+            return r;
+        },
+        Binary b => {
+            return binary(n, b.op, b.lhs, b.rhs);
+        },
+        AsCast ac => {
+            var to = core::to_type_of(n);
+            if to < 0 {
+                to = ac.ty;
+            }
+            return coerce(as_cast(n, ac.expr, ac.ty, ac.unchecked), to, et);
+        },
+        Dot d => {
+            if node.variant >= 0 {
+                if is_tag_only(et) {
+                    return kc(scalar_or_abort(et), node.variant);
+                }
+                return unsupported("an ADT variant value");
+            }
+            let m = core::member_of(n);
+            if m >= 0 {
+                return member_val(n, d.obj, m);
+            }
+            let a, t = place_val(n);
+            return load_as(a, t, et);
+        },
+        Index x => {
+            let a, t = place_val(n);
+            return load_as(a, t, et);
+        },
+        Call c => {
+            if node.no_value {
+                // A call that does not return (abort, exit, ...): a
+                // placeholder for the unreachable rest.
+                call_stmt(n);
+                let pty, psc = scalar(et);
+                return zero_of(if psc {
+                    pty
+                } else {
+                    be::Ty.I64
+                });
+            }
+            return call_val(n);
+        },
+        Block b => {
+            return ctl_val(n);
+        },
+        IfExpr i => {
+            return ctl_val(n);
+        },
+        MatchExpr m => {
+            return ctl_val(n);
+        },
+        EarlyBlock e => {
+            return ctl_val(n);
+        },
+        InlineBlock ib => {
+            return ctl_val(n);
+        },
+        LoopExpr l => {
+            return ctl_val(n);
+        },
+        _ => {
+            return unsupported(f"a value of node kind {kind_name(n)}");
+        },
+    }
+    return 0;
+}
+
+// The scalar of type t at a, as type et (a variable read at a wider type
+// than its own: C's conversion of the value).
+fn load_as(a: i64, t: i64, et: i64) -> i64 {
+    let v = load_scalar(t, a);
+    if et < 0 || et == t || is_plain_ref(t) || is_plain_ref(et) {
+        return v;
+    }
+    let ty, sc = scalar(et);
+    if !sc {
+        return v;
+    }
+    return cvt(v, t, et);
+}
+
+// A control construct's value: into a slot, then read.
+fn ctl_val(n: i64) -> i64 {
+    let et = node_ty(n);
+    let ty = scalar_or_abort(et);
+    let s = slot(be::ty_size(ty));
+    expr_to(n, Dst { kind: D_SLOT, slot: s, ty: et });
+    if core::Core::nodes()[n].no_value {
+        here();
+    }
+    return load_slot(s, ty);
+}
+
+fn kind_name(n: i64) -> const u8[:] {
+    return match core::Core::nodes()[n].kind {
+        IntLit x => "IntLit",
+        FltLit x => "FltLit",
+        StrLit x => "StrLit",
+        BoolLit x => "BoolLit",
+        NullLit => "NullLit",
+        SelfRef => "SelfRef",
+        Ident x => "Ident",
+        Unary x => "Unary",
+        Binary x => "Binary",
+        AsCast x => "AsCast",
+        Dot x => "Dot",
+        Index x => "Index",
+        SliceExpr x => "SliceExpr",
+        Call x => "Call",
+        ArrayLit x => "ArrayLit",
+        StructLit x => "StructLit",
+        FunVal x => "FunVal",
+        Block x => "Block",
+        EarlyBlock x => "EarlyBlock",
+        IfExpr x => "IfExpr",
+        While x => "While",
+        LoopExpr x => "LoopExpr",
+        ForLoop x => "ForLoop",
+        RangeExpr x => "RangeExpr",
+        MatchExpr x => "MatchExpr",
+        ConstFor x => "ConstFor",
+        Return x => "Return",
+        Break x => "Break",
+        Continue => "Continue",
+        Defer x => "Defer",
+        Assign x => "Assign",
+        IncDec x => "IncDec",
+        InlineBlock x => "InlineBlock",
+        VarDecl x => "VarDecl",
+        StructDecl x => "StructDecl",
+        EnumDecl x => "EnumDecl",
+        AliasDecl x => "AliasDecl",
+        FnDecl x => "FnDecl",
+        EffectDecl x => "EffectDecl",
+        HandlerDecl x => "HandlerDecl",
+        WithExpr x => "WithExpr",
+        ProofBy x => "ProofBy",
+        AssertStmt x => "AssertStmt",
+        ContractStmt x => "ContractStmt",
+        CalcStmt x => "CalcStmt",
+        RevealStmt x => "RevealStmt",
+    };
+}
+
+// --- operators ---------------------------------------------------------------
+
+fn unary(n: i64, op: core::TType, e: i64) -> i64 {
+    let et = node_ty(n);
+    let ln = node_line(n);
+    if op == core::TType.BitAnd {
+        if is_plain_ref(et) {
+            let a, t = place_deref(e);
+            return a;
+        }
+        return val(e);
+    }
+    let ot = operand_t(node_ty(e));
+    let x = val_as(e, ot);
+    if op == core::TType.Not {
+        return icmp(ir::Cond.Eq, x, kc(tyof(x), 0));
+    }
+    if op == core::TType.BitNot {
+        return un(ir::Op.Bnot, x);
+    }
+    if op == core::TType.Minus {
+        let isf, is32 = float_of(ot);
+        if isf {
+            return un(ir::Op.Fneg, x);
+        }
+        let s, ok = int_of(ot);
+        if !ok {
+            return unsupported("a negation of a non-number");
+        }
+        let z = kc(tyof(x), 0);
+        if core::intstorage_is_unsigned(s) || core::Core::nodes()[n].nobc {
+            return bin(ir::Op.Isub, z, x);
+        }
+        // gs_neg_<t>: only the type's minimum overflows.
+        let lo, hi = core::int_range(s);
+        let bad = icmp(ir::Cond.Eq, x, kc(tyof(x), lo));
+        fail_if(bad, "gs_ovf_neg", [resize_int(x, be::Ty.I64, true), cstr(int_name(s))], ln);
+        return bin(ir::Op.Isub, z, x);
+    }
+    return unsupported("a unary operator");
+}
+
+fn int_name(s: core::IntStorage) -> const u8[:] {
+    return match s {
+        I8 => "i8",
+        I16 => "i16",
+        I32 => "i32",
+        I64 => "i64",
+        U8 => "u8",
+        U16 => "u16",
+        U32 => "u32",
+        U64 => "u64",
+        Varint => "varint",
+    };
+}
+
+fn int_cond(op: core::TType, signed: bool) -> ir::Cond {
+    return match op {
+        Eq => ir::Cond.Eq,
+        Neq => ir::Cond.Ne,
+        Lt => if signed {
+            ir::Cond.Slt
+        } else {
+            ir::Cond.Ult
+        },
+        Gt => if signed {
+            ir::Cond.Sgt
+        } else {
+            ir::Cond.Ugt
+        },
+        LtEq => if signed {
+            ir::Cond.Sle
+        } else {
+            ir::Cond.Ule
+        },
+        _ => if signed {
+            ir::Cond.Sge
+        } else {
+            ir::Cond.Uge
+        },
+    };
+}
+
+fn float_cond(op: core::TType) -> ir::Cond {
+    return match op {
+        Eq => ir::Cond.Eq,
+        Neq => ir::Cond.Ne,
+        Lt => ir::Cond.Lt,
+        Gt => ir::Cond.Gt,
+        LtEq => ir::Cond.Le,
+        _ => ir::Cond.Ge,
+    };
+}
+
+fn is_compare(op: core::TType) -> bool {
+    return match op {
+        Eq,
+        Neq,
+        Lt,
+        Gt,
+        LtEq,
+        GtEq => true,
+        _ => false,
+    };
+}
+
+fn binary(n: i64, op: core::TType, lhs: i64, rhs: i64) -> i64 {
+    let ln = node_line(n);
+    if op == core::TType.AndAnd || op == core::TType.OrOr {
+        // The left operand decides, or the right one does.
+        let s = slot(1);
+        let a = truth(lhs);
+        let one = icmp(ir::Cond.Ne, a, kc(tyof(a), 0));
+        store_slot(s, one);
+        let more = new_block();
+        let done = new_block();
+        if op == core::TType.AndAnd {
+            branch(one, more, done);
+        } else {
+            branch(one, done, more);
+        }
+        start(more);
+        let b = truth(rhs);
+        store_slot(s, icmp(ir::Cond.Ne, b, kc(tyof(b), 0)));
+        start(done);
+        return load_slot(s, be::Ty.I8);
+    }
+    if op == core::TType.DotEq || op == core::TType.DotNeq {
+        let a, at = place_deref(lhs);
+        let b, bt = place_deref(rhs);
+        return icmp(if op == core::TType.DotEq {
+            ir::Cond.Eq
+        } else {
+            ir::Cond.Ne
+        }, a, b);
+    }
+    let lt = operand_t(node_ty(lhs));
+    let lnull = is_null(lhs);
+    let rnull = is_null(rhs);
+    if lnull || rnull {
+        if lnull && rnull {
+            return kc(be::Ty.I8, if op == core::TType.Eq {
+                1
+            } else {
+                0
+            });
+        }
+        let o = if lnull {
+            rhs
+        } else {
+            lhs
+        };
+        let p = val(o);
+        return icmp(if op == core::TType.Eq {
+            ir::Cond.Eq
+        } else {
+            ir::Cond.Ne
+        }, p, k64(0));
+    }
+    let _ts, isint = int_of(lt);
+    let isflt, is32 = float_of(lt);
+    let isbool = is_bool(lt);
+    if !(isint || isflt || isbool || is_tag_only(lt) || is_plain_ref(node_ty(lhs))) {
+        if op == core::TType.Eq || op == core::TType.Neq {
+            let eq = agg_eq(lhs, rhs);
+            if op == core::TType.Eq {
+                return eq;
+            }
+            return icmp(ir::Cond.Eq, eq, kc(be::Ty.I8, 0));
+        }
+        if is_compare(op) {
+            return unsupported(f"a comparison of {type_desc(lt)} values");
+        }
+        return unsupported(f"an operator on {type_desc(lt)} values");
+    }
+    let a = val_as(lhs, lt);
+    let rt = operand_t(node_ty(rhs));
+    var b = val_as(rhs, rt);
+    let shift = op == core::TType.Shl || op == core::TType.Shr;
+    if !shift {
+        b = cvt(b, rt, lt);
+    }
+    if is_compare(op) {
+        if isflt {
+            return fcmp(float_cond(op), a, b);
+        }
+        return icmp(int_cond(op, is_signed_int(lt)), a, b);
+    }
+    if isint && core::Core::nodes()[n].constant_zero_divisor {
+        fail_at("gs_checkfail_msg", [kc(be::Ty.I32, 5), k64(n + 1), k64(0), k64(0), bytes_addr("division by zero", false), k64(16)], ln);
+        here();
+        return kc(tyof(a), 0);
+    }
+    let nonneg = core::Core::nodes()[n].nonneg || core::Core::nodes()[n].nobc;
+    let r = arith(op, lt, a, b, ln, nonneg);
+    // At the operands' type; the node's may be wider (C converts it).
+    let et = node_ty(n);
+    let ety, esc = scalar(et);
+    if esc && ety != tyof(r) {
+        return cvt(r, lt, et);
+    }
+    return r;
+}
+
+// Whether a value of type t is equal exactly when its bytes are: ints,
+// bools, plain references, tag-only enums, and fixed structs, arrays and
+// ADTs of them without padding (language §4.5).
+fn bytewise_eq(t0: i64) -> bool {
+    let t = strip(t0);
+    let s, isint = int_of(t);
+    if isint || is_bool(t) || is_tag_only(t) {
+        return true;
+    }
+    match core::Core::types()[t].kind {
+        Struct x => {
+            if !is_fixed(t) {
+                return false;
+            }
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(fields) {
+                if core::Core::fields()[core::at(fields, i)].is_pad || !bytewise_eq(core::at(ftypes, i)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Array a => {
+            return a.akind == core::ArrayKind.Fixed && bytewise_eq(a.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// lhs == rhs for arrays, slices and structs (an I8): their lengths, then
+// their bytes (gs_ir_memeq), where bytes decide.
+fn agg_eq(lhs: i64, rhs: i64) -> i64 {
+    let a, at = place_deref(lhs);
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let b, bt = place_deref(rhs);
+    let bs = slot(8);
+    store_slot(bs, b);
+    let sub = elem_type(at);
+    if sub >= 0 {
+        if !bytewise_eq(sub) {
+            return unsupported(f"a comparison of arrays of {type_desc(sub)}");
+        }
+        let e1, l1 = elems_len(load_slot(as_, be::Ty.I64), at);
+        let e2, l2 = elems_len(load_slot(bs, be::Ty.I64), bt);
+        let r = slot(1);
+        store_slot(r, kc(be::Ty.I8, 0));
+        let same_len = new_block();
+        let done = new_block();
+        let n = bin(ir::Op.Imul, l1, k64(size_of(sub)));
+        branch(icmp(ir::Cond.Eq, l1, l2), same_len, done);
+        start(same_len);
+        let eq = rt_call("gs_ir_memeq", [e1, e2, n], 1);
+        store_slot(r, icmp(ir::Cond.Ne, eq, k64(0)));
+        start(done);
+        return load_slot(r, be::Ty.I8);
+    }
+    if bytewise_eq(at) && strip(at) == strip(bt) {
+        let eq = rt_call("gs_ir_memeq", [load_slot(as_, be::Ty.I64), load_slot(bs, be::Ty.I64), k64(size_of(at))], 1);
+        return icmp(ir::Cond.Ne, eq, k64(0));
+    }
+    return unsupported(f"a comparison of {type_desc(at)} values");
+}
+
+fn is_null(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        NullLit => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn base_op(op: core::TType) -> core::TType {
+    return match op {
+        PlusEq => core::TType.Plus,
+        MinusEq => core::TType.Minus,
+        MulEq => core::TType.Mul,
+        DivEq => core::TType.Div,
+        ModEq => core::TType.Mod,
+        AndEq => core::TType.BitAnd,
+        OrEq => core::TType.BitOr,
+        XorEq => core::TType.Xor,
+        ShlEq => core::TType.Shl,
+        ShrEq => core::TType.Shr,
+        _ => op,
+    };
+}

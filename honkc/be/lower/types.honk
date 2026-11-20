@@ -1,0 +1,725 @@
+// Core types as the lowering sees them: their IR value types, sizes and
+// layouts (language §13.2: scalars little-endian at their width, bool one
+// byte, fixed structs and arrays packed in declaration order), as cg's
+// cg_types_layout.honk computes them.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_ints;
+import core.core_ast_vec;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import .state;
+
+// t without its refinements.
+fn strip(t0: i64) -> i64 {
+    var t = t0;
+    loop {
+        match core::Core::types()[t].kind {
+            Refined r => {
+                t = r.base;
+            },
+            _ => {
+                return t;
+            },
+        }
+    }
+    return t;
+}
+
+fn int_size(s: core::IntStorage) -> i64 {
+    return core::int_bits(s) / 8;
+}
+
+fn int_ty(s: core::IntStorage) -> be::Ty {
+    return match int_size(s) {
+        1 => be::Ty.I8,
+        2 => be::Ty.I16,
+        4 => be::Ty.I32,
+        _ => be::Ty.I64,
+    };
+}
+
+fn ty_of_size(n: i64) -> be::Ty {
+    return match n {
+        1 => be::Ty.I8,
+        2 => be::Ty.I16,
+        4 => be::Ty.I32,
+        _ => be::Ty.I64,
+    };
+}
+
+// t's integer storage, and whether it is a (non-varint) integer type.
+fn int_of(t0: i64) -> core::IntStorage, bool {
+    if t0 < 0 {
+        return core::IntStorage.I64, false;
+    }
+    let t = strip(t0);
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return p.v, p.v != core::IntStorage.Varint;
+        },
+        _ => {
+            return core::IntStorage.I64, false;
+        },
+    }
+}
+
+fn is_signed_int(t: i64) -> bool {
+    let s, ok = int_of(t);
+    return ok && !core::intstorage_is_unsigned(s);
+}
+
+fn is_bool(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        PrimBool => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether t is a float type, and whether f32.
+fn float_of(t: i64) -> bool, bool {
+    if t < 0 {
+        return false, false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        PrimFloat f => {
+            return true, f.is_f32;
+        },
+        _ => {
+            return false, false;
+        },
+    }
+}
+
+fn is_void(t: i64) -> bool {
+    if t < 0 {
+        return true;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Void => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// A plain (single-pointer) reference: not relative, not to a resizable
+// container.
+fn is_plain_ref(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return !r.has_len && !is_resz(r.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn ref_sub(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return r.sub;
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// The IR type of a value of core type t held in one IR value, and whether
+// it is one: integers, bool (I8), floats, plain references (I64).
+fn scalar(t: i64) -> be::Ty, bool {
+    if t < 0 {
+        return be::Ty.I64, false;
+    }
+    let u = strip(t);
+    match core::Core::types()[u].kind {
+        PrimInt p => {
+            if p.v == core::IntStorage.Varint {
+                return be::Ty.I64, false;
+            }
+            return int_ty(p.v), true;
+        },
+        PrimBool => {
+            return be::Ty.I8, true;
+        },
+        PrimFloat f => {
+            return if f.is_f32 {
+                be::Ty.F32
+            } else {
+                be::Ty.F64
+            }, true;
+        },
+        Ref r => {
+            if r.has_len || is_resz(r.sub) {
+                return be::Ty.I64, false;
+            }
+            return be::Ty.I64, true;
+        },
+        Enum e => {
+            if is_tag_only(u) {
+                return ty_of_size(tag_size(core::Core::enuminsts()[ei_of(u)].en)), true;
+            }
+            return be::Ty.I64, false;
+        },
+        _ => {
+            return be::Ty.I64, false;
+        },
+    }
+}
+
+fn scalar_or_abort(t: i64) -> be::Ty {
+    let ty, ok = scalar(t);
+    if !ok {
+        unsupported(f"a value of type {type_desc(t)}");
+    }
+    return ty;
+}
+
+// --- structs, enums, arrays ------------------------------------------------
+
+fn ty_args_eq(x: core::List, y: core::List) -> bool {
+    if core::len(x) != core::len(y) {
+        return false;
+    }
+    for i in 0..core::len(x) {
+        if core::at(x, i) != core::at(y, i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The struct instance of struct type t.
+fn si(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            if s.inst >= 0 {
+                return s.inst;
+            }
+            let insts = core::Core::structs()[s.st].insts;
+            for i in 0..core::len(insts) {
+                let id = core::at(insts, i);
+                if ty_args_eq(core::Core::structinsts()[id].args, s.args) {
+                    return id;
+                }
+            }
+            return unsupported("a struct type without its instance");
+        },
+        _ => {
+            return abort("lower: si of a non-struct");
+        },
+    }
+}
+
+// The enum instance of enum type t.
+fn ei_of(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Enum e => {
+            if e.inst >= 0 {
+                return e.inst;
+            }
+            let insts = core::Core::enums()[e.en].insts;
+            for i in 0..core::len(insts) {
+                let id = core::at(insts, i);
+                if ty_args_eq(core::Core::enuminsts()[id].args, e.args) {
+                    return id;
+                }
+            }
+            return unsupported("an enum type without its instance");
+        },
+        Variant v => {
+            return ei_of(v.adt);
+        },
+        _ => {
+            return abort("lower: ei_of of a non-enum");
+        },
+    }
+}
+
+fn tag_size(en: i64) -> i64 {
+    return if core::len(core::Core::enums()[en].variants) <= 256 {
+        1
+    } else {
+        2
+    };
+}
+
+// Whether enum type t's variants carry no payload at all.
+fn is_tag_only(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Enum e => {
+            if e.varmode {
+                return false;
+            }
+            let vs = core::Core::enums()[e.en].variants;
+            for k in 0..core::len(vs) {
+                if core::len(core::Core::variants()[core::at(vs, k)].fields) > 0 {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn array_kind(t: i64) -> core::ArrayKind, i64, bool {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return a.akind, a.sub, true;
+        },
+        _ => {
+            return core::ArrayKind.Fixed, -1, false;
+        },
+    }
+}
+
+fn array_len(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if a.size < 0 {
+                unsupported("an array of unknown size");
+            }
+            return a.size;
+        },
+        _ => {
+            return abort("lower: array_len of a non-array");
+        },
+    }
+}
+
+fn slice_sub(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Slice s => {
+            return s.sub;
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// Whether t lives on a data stack and grows there (grow-only and
+// grow-shrink arrays, and the structs and ADTs holding one).
+fn is_resz(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return a.akind == core::ArrayKind.Grow || a.akind == core::ArrayKind.GrowShrink;
+        },
+        Struct s => {
+            return core::Core::structinsts()[si(t)].sclass == core::SizeClass.Resizable;
+        },
+        Enum e => {
+            return e.varmode && core::Core::enuminsts()[ei_of(t)].var_class == core::SizeClass.Resizable;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether t is of fixed size (its bytes held in place).
+fn is_fixed(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        PrimInt p => {
+            return p.v != core::IntStorage.Varint;
+        },
+        PrimFloat f => {
+            return true;
+        },
+        PrimBool => {
+            return true;
+        },
+        Ref r => {
+            return !(r.has_len && r.len_storage == core::IntStorage.Varint);
+        },
+        Slice s => {
+            return true;
+        },
+        Array a => {
+            return a.akind == core::ArrayKind.Fixed || (a.akind == core::ArrayKind.Limited && a.size >= 0);
+        },
+        Struct s => {
+            return core::Core::structinsts()[si(t)].sclass == core::SizeClass.Fixed;
+        },
+        Enum e => {
+            return !e.varmode || core::Core::enuminsts()[ei_of(t)].var_class == core::SizeClass.Fixed;
+        },
+        Variant v => {
+            if v.variant < 0 {
+                return false;
+            }
+            let fields, ftypes = variant_fields(v.adt, v.variant);
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if ft >= 0 && !is_fixed(ft) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The bytes a limited array's length takes.
+fn limited_len_size(t: i64) -> i64 {
+    let k = array_len(t);
+    return if k <= 255 {
+        1
+    } else if k <= 65535 {
+        2
+    } else if k <= 4294967295 {
+        4
+    } else {
+        8
+    };
+}
+
+// The offset of field k of a run of fields with types ftypes (pad fields
+// included, as cg's layout_fields); k = the field count gives the run's
+// size.
+fn field_off(fields: core::List, ftypes: core::List, kk: i64) -> i64 {
+    var off = 0;
+    let n = core::len(fields);
+    for i in 0..kk {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            if f.pad_size >= 0 {
+                off += f.pad_size;
+            } else {
+                var j = i + 1;
+                while j < n && core::Core::fields()[core::at(fields, j)].is_pad {
+                    j += 1;
+                }
+                var a = 1;
+                if j < n && core::at(ftypes, j) >= 0 {
+                    a = pad_align(core::at(ftypes, j));
+                }
+                off = (off + a - 1) / a * a;
+            }
+        } else {
+            let ft = core::at(ftypes, i);
+            if ft < 0 {
+                abort("lower: a field without its type");
+            }
+            off += if is_resz(ft) {
+                resz_size(ft)
+            } else {
+                size_of(ft)
+            };
+        }
+    }
+    return off;
+}
+
+fn run_size(fields: core::List, ftypes: core::List) -> i64 {
+    return field_off(fields, ftypes, core::len(fields));
+}
+
+fn pad_align(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        PrimInt p => {
+            return if p.v == core::IntStorage.Varint {
+                1
+            } else {
+                int_size(p.v)
+            };
+        },
+        Ref r => {
+            if r.has_len {
+                return if r.len_storage == core::IntStorage.Varint {
+                    1
+                } else {
+                    int_size(r.len_storage)
+                };
+            }
+            return 8;
+        },
+        PrimFloat f => {
+            return if f.is_f32 {
+                4
+            } else {
+                8
+            };
+        },
+        Slice s => {
+            return 8;
+        },
+        _ => {
+            return 1;
+        },
+    }
+}
+
+fn struct_fields(t: i64) -> core::List, core::List {
+    let id = si(t);
+    return core::Core::structs()[core::Core::structinsts()[id].st].fields, core::Core::structinsts()[id].ftypes;
+}
+
+fn variant_fields(t: i64, vi: i64) -> core::List, core::List {
+    let ei = ei_of(t);
+    let en = core::Core::enuminsts()[ei].en;
+    let v = core::at(core::Core::enums()[en].variants, vi);
+    return core::Core::variants()[v].fields, core::pair_list(core::at(core::Core::enuminsts()[ei].vftypes, vi));
+}
+
+// The offset and type of field k of struct type t.
+fn field_at(t: i64, k: i64) -> i64, i64 {
+    let fields, ftypes = struct_fields(t);
+    return field_off(fields, ftypes, k), core::at(ftypes, k);
+}
+
+// A frame object (§13.2): a struct of fixed fields and then a resizable
+// tail, laid out in the frame with the tail's header in place of it.
+fn is_frame_obj(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            return core::Core::structinsts()[si(t)].frame_obj;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// A variable array (§13.2): its length (of its declared width, u32 by
+// default) and then its elements, as one image on a data stack.
+fn is_var_array(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return a.akind == core::ArrayKind.Var;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The bytes of a variable array's length.
+fn var_prefix(t: i64) -> i64 {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if a.has_len {
+                if a.len_storage == core::IntStorage.Varint {
+                    unsupported("a variable array of a varint length");
+                }
+                return int_size(a.len_storage);
+            }
+            return 4;
+        },
+        _ => {
+            return 0;
+        },
+    }
+}
+
+// A value built by appending at a data stack's top: a resizable one, or
+// a variable array's image.
+fn is_grown(t: i64) -> bool {
+    return is_resz(t) || is_var_array(t);
+}
+
+// A root struct (§13.2): its fields stored apart, each a variable of its
+// own (a component); its value a descriptor of references to them, here
+// each field's storage address (and a grown one's stack's), in order.
+fn is_root_struct(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            return core::Core::structinsts()[si(t)].sclass == core::SizeClass.Root;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The offset of field k's reference in root struct t's descriptor; k =
+// the field count gives the descriptor's size.
+fn root_field_off(t: i64, k: i64) -> i64 {
+    let fields, ftypes = struct_fields(t);
+    var off = 0;
+    for i in 0..k {
+        let ft = core::at(ftypes, i);
+        off += if ft >= 0 && is_grown(ft) {
+            16
+        } else {
+            8
+        };
+    }
+    return off;
+}
+
+// What a resizable value takes in place: a header, or a frame object's
+// fields with its tail's header.
+fn resz_size(t: i64) -> i64 {
+    if is_frame_obj(t) {
+        return size_of(t);
+    }
+    return 16;
+}
+
+// The offset of frame object t's innermost tail header, and that tail's
+// type.
+fn fo_tail(t: i64) -> i64, i64 {
+    let fields, ftypes = struct_fields(t);
+    var i = core::len(fields) - 1;
+    while i >= 0 && core::Core::fields()[core::at(fields, i)].is_pad {
+        i--;
+    }
+    let off = field_off(fields, ftypes, i);
+    let ft = core::at(ftypes, i);
+    if is_frame_obj(ft) {
+        let o2, t2 = fo_tail(ft);
+        return off + o2, t2;
+    }
+    return off, ft;
+}
+
+// The size of a value of fixed type t (cg's fixed_size).
+fn size_of(t0: i64) -> i64 {
+    let t = strip(t0);
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return int_size(p.v);
+        },
+        PrimFloat f => {
+            return if f.is_f32 {
+                4
+            } else {
+                8
+            };
+        },
+        PrimBool => {
+            return 1;
+        },
+        Ref r => {
+            if r.has_len {
+                return int_size(r.len_storage);
+            }
+            return if is_resz(r.sub) {
+                16
+            } else {
+                8
+            };
+        },
+        Slice s => {
+            return 16;
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            let sz = run_size(fields, ftypes);
+            return if sz == 0 {
+                1
+            } else {
+                sz
+            };
+        },
+        Enum e => {
+            let ei = ei_of(t);
+            let en = core::Core::enuminsts()[ei].en;
+            var maxp = 0;
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let fields, ftypes = variant_fields(t, vi);
+                let sz = run_size(fields, ftypes);
+                if sz > maxp {
+                    maxp = sz;
+                }
+            }
+            return tag_size(en) + maxp;
+        },
+        Variant v => {
+            if v.variant < 0 {
+                abort("lower: an unresolved variant");
+            }
+            let fields, ftypes = variant_fields(v.adt, v.variant);
+            return run_size(fields, ftypes);
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Fixed {
+                return array_len(t) * size_of(a.sub);
+            }
+            if a.akind == core::ArrayKind.Limited {
+                return limited_len_size(t) + array_len(t) * size_of(a.sub);
+            }
+            return 0;
+        },
+        _ => {
+            return 0;
+        },
+    }
+}
+
+// A short description of type t, for messages.
+fn type_desc(t0: i64) -> const u8[:] {
+    if t0 < 0 {
+        return "none";
+    }
+    let t = strip(t0);
+    return match core::Core::types()[t].kind {
+        Unresolved k => "unresolved",
+        Generic k => "generic",
+        Struct k => if is_fixed(t) {
+            "struct"
+        } else if is_frame_obj(t) {
+            "frame-object struct"
+        } else {
+            match core::Core::structinsts()[si(t)].sclass {
+                Fixed => "struct",
+                Variable => "variable struct",
+                Resizable => "resizable struct",
+                Root => "root struct",
+            }
+        },
+        Enum k => if is_tag_only(t) {
+            "enum"
+        } else if k.varmode {
+            "variable ADT"
+        } else {
+            "ADT"
+        },
+        PrimInt k => if k.v == core::IntStorage.Varint {
+            "varint"
+        } else {
+            "int"
+        },
+        PrimFloat k => "float",
+        PrimBool => "bool",
+        Void => "void",
+        Array k => match k.akind {
+            Fixed => "fixed array",
+            Var => "variable array",
+            Limited => "limited array",
+            Grow => "grow-only array",
+            GrowShrink => "grow-shrink array",
+        },
+        Slice k => "slice",
+        Ref k => if k.has_len {
+            "relative reference"
+        } else if is_resz(k.sub) {
+            "fat reference"
+        } else {
+            "reference"
+        },
+        Variant k => "variant",
+        Fn k => "function",
+        Refined k => "refined",
+    };
+}

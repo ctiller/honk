@@ -1,0 +1,374 @@
+// A value's text (cg's cg_render.honk, language §12's print and format):
+// numbers and bools by the runtime's gs_fmt_*, u8 arrays as their bytes
+// (quoted, gs_fmt_quoted, inside another value), other arrays as
+// `[a, b]`, a struct as `Name { a, b }`, a variant as `V { a }` or
+// `E.V`, a reference as what it names (`null` when optional and null).
+// The text is written at the address in a slot, which moves past it.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.d0_type;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .bi;
+import .rz;
+import .adt;
+import .fv;
+
+// Whether types a and b are one type: the same id, or the same struct or
+// enum instance, or the same scalar.
+fn same_type(a0: i64, b0: i64) -> bool {
+    let a = strip(a0);
+    let b = strip(b0);
+    if a == b {
+        return true;
+    }
+    match core::Core::types()[a].kind {
+        Struct x => {
+            match core::Core::types()[b].kind {
+                Struct y => {
+                    return si(a) == si(b);
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        Enum x => {
+            match core::Core::types()[b].kind {
+                Enum y => {
+                    return ei_of(a) == ei_of(b);
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {},
+    }
+    let s1, i1 = int_of(a);
+    let s2, i2 = int_of(b);
+    if i1 && i2 {
+        return s1 == s2;
+    }
+    return false;
+}
+
+// The spec of type t's own format in the text being written (cg's
+// fmt_spec_for), -1 if none.
+fn fmt_spec_for(t: i64) -> i64 {
+    let c = lower::Lw::sc().tcall;
+    if c < 0 || t < 0 {
+        return -1;
+    }
+    let ci = core::Core::nodes()[c].call_info;
+    if ci < 0 {
+        return -1;
+    }
+    let specs = core::Core::callinfos()[ci].fmt_specs;
+    for i in 0..core::len(specs) {
+        let p = core::Core::pairs()[core::at(specs, i)];
+        if same_type(p.a, t) {
+            return p.b;
+        }
+    }
+    return -1;
+}
+
+// A value's text by its type's own format, spec sp(out, value) (cg's
+// emit_user_format): out a header over what follows cur on the text's
+// stack, whose top it grows.
+fn user_format(cur: i64, a: i64, t: i64, sp: i64) {
+    let f = lower::Lw::spec_func()[sp];
+    if f < 0 {
+        unsupported("a type's own format that was not lowered");
+        return;
+    }
+    let s = core::spec_at(sp);
+    if core::len(s.arg_types) != 2 || core::len(s.rets) != 0 {
+        unsupported("a type's own format of another shape");
+        return;
+    }
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let stk = load_slot(lower::Lw::sc().tstk, be::Ty.I64);
+    let h = slot(16);
+    let ha = slot_addr(h);
+    store_v(load_slot(cur, be::Ty.I64), ha, 0);
+    store_v(k64(0), ha, 8);
+    store_v(load_slot(cur, be::Ty.I64), stk, 0);
+    let mark = lower::Lw::scratch().len;
+    let csp = callee_sp();
+    lower::Lw::scratch().push(csp);
+    let ha2 = slot_addr(h);
+    lower::Lw::scratch().push(ha2);
+    let st2 = load_slot(lower::Lw::sc().tstk, be::Ty.I64);
+    lower::Lw::scratch().push(st2);
+    let pt = core::at(s.arg_types, 1);
+    if is_fat_ref(pt) {
+        unsupported("a type's own format of a resizable value");
+        return;
+    }
+    let va = load_slot(as_, be::Ty.I64);
+    let ty, sc = scalar(pt);
+    if is_plain_ref(pt) {
+        lower::Lw::scratch().push(va);
+    } else if sc {
+        let v = load_scalar(t, va);
+        let cv = coerce(v, t, pt);
+        lower::Lw::scratch().push(cv);
+    } else if is_fixed(pt) {
+        let tmp = slot(size_of(pt));
+        copy_bytes(slot_addr(tmp), va, size_of(pt));
+        let ta = slot_addr(tmp);
+        lower::Lw::scratch().push(ta);
+    } else {
+        unsupported(f"a format of a {type_desc(pt)} value");
+        return;
+    }
+    fv_args(lower::Lw::sc().tcall, sp);
+    here();
+    ir::call(f, lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    let hb = slot_addr(h);
+    store_slot(cur, bin(ir::Op.Iadd, load64(hb, 0), load64(hb, 8)));
+}
+
+// Writes literal text at cur.
+fn render_lit(cur: i64, text: const u8[:]) {
+    if text.len == 0 {
+        return;
+    }
+    let at = load_slot(cur, be::Ty.I64);
+    copy_bytes(at, bytes_addr(text, false), text.len);
+    store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), k64(text.len)));
+}
+
+// Moves cur past n bytes (an I64).
+fn render_bump(cur: i64, n: i64) {
+    store_slot(cur, bin(ir::Op.Iadd, load_slot(cur, be::Ty.I64), n));
+}
+
+// Writes scalar v of type t at cur.
+fn render_scalar(cur: i64, v: i64, t: i64) {
+    let s, isint = int_of(t);
+    let at = load_slot(cur, be::Ty.I64);
+    if isint {
+        let wide = resize_int(v, be::Ty.I64, !core::intstorage_is_unsigned(s));
+        render_bump(cur, rt_call(if s == core::IntStorage.U64 {
+            "gs_fmt_u64"
+        } else {
+            "gs_fmt_i64"
+        }, [at, wide], 1));
+        return;
+    }
+    if is_bool(t) {
+        render_bump(cur, rt_call("gs_fmt_bool", [at, resize_int(v, be::Ty.I64, false)], 1));
+        return;
+    }
+    let isf, is32 = float_of(t);
+    if isf {
+        render_bump(cur, rt_call(if is32 {
+            "gs_fmt_f32"
+        } else {
+            "gs_fmt_f64"
+        }, [at, v], 1));
+        return;
+    }
+    unsupported(f"text of a {type_desc(t)}");
+}
+
+fn type_name(t: i64) -> const u8[:] {
+    var name: u8[>..] = [];
+    d0::dump_type(name, t);
+    return core::text(core::intern(name));
+}
+
+// Writes the text of the value of type t at address a; depth bounds the
+// nesting this renders inline.
+fn render_at(cur: i64, a: i64, t0: i64, nested: bool, depth: i64) {
+    if depth > 12 {
+        unsupported("text of a value nested this deep (a recursive type)");
+        return;
+    }
+    let t = strip(t0);
+    let hook = fmt_spec_for(t0);
+    if hook >= 0 {
+        user_format(cur, a, t0, hook);
+        return;
+    }
+    let ty, sc = scalar(t);
+    if sc && !is_plain_ref(t) && !is_tag_only(t) {
+        render_scalar(cur, load_scalar(t, a), t);
+        return;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if is_fat_ref(t) {
+                render_at(cur, load64(a, 0), r.sub, nested, depth + 1);
+                return;
+            }
+            let p = load64(a, 0);
+            if r.optional {
+                let ps = slot(8);
+                store_slot(ps, p);
+                let isnull = new_block();
+                let some = new_block();
+                let done = new_block();
+                branch(icmp(ir::Cond.Eq, load_slot(ps, be::Ty.I64), k64(0)), isnull, some);
+                start(isnull);
+                render_lit(cur, "null");
+                goto_(done);
+                start(some);
+                render_at(cur, load_slot(ps, be::Ty.I64), r.sub, nested, depth + 1);
+                goto_(done);
+                start(done);
+                return;
+            }
+            render_at(cur, p, r.sub, nested, depth + 1);
+        },
+        Array x => {
+            render_array(cur, a, t, nested, depth);
+        },
+        Slice x => {
+            render_array(cur, a, t, nested, depth);
+        },
+        Struct s => {
+            render_lit(cur, type_name(t));
+            render_lit(cur, " { ");
+            let fields, ftypes = struct_fields(t);
+            render_fields(cur, a, fields, ftypes, depth);
+        },
+        Variant v => {
+            render_variant(cur, a, v.adt, variant_of(t), depth);
+        },
+        Enum e => {
+            render_enum(cur, a, t, depth);
+        },
+        _ => {
+            unsupported(f"text of a {type_desc(t)}");
+        },
+    }
+}
+
+fn render_fields(cur: i64, a: i64, fields: core::List, ftypes: core::List, depth: i64) {
+    var first = true;
+    let as_ = slot(8);
+    store_slot(as_, a);
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        if !first {
+            render_lit(cur, ", ");
+        }
+        first = false;
+        let ft = core::at(ftypes, i);
+        if !is_fixed(ft) {
+            unsupported(f"text of a field of type {type_desc(ft)}");
+            return;
+        }
+        render_at(cur, addr_off(load_slot(as_, be::Ty.I64), field_off(fields, ftypes, i)), ft, true, depth + 1);
+    }
+    render_lit(cur, " }");
+}
+
+fn render_variant(cur: i64, a: i64, adt: i64, vi: i64, depth: i64) {
+    let ei = ei_of(adt);
+    let en = core::Core::enuminsts()[ei].en;
+    let vr = core::Core::variants()[core::at(core::Core::enums()[en].variants, vi)];
+    if core::len(vr.fields) == 0 {
+        render_lit(cur, core::text(core::Core::enums()[en].name));
+        render_lit(cur, ".");
+        render_lit(cur, core::text(vr.name));
+        return;
+    }
+    render_lit(cur, core::text(vr.name));
+    render_lit(cur, " { ");
+    let fields, ftypes = variant_fields(adt, vi);
+    render_fields(cur, a, fields, ftypes, depth);
+}
+
+// An ADT (or a tag-only enum): the variant its tag names.
+fn render_enum(cur: i64, a: i64, t: i64, depth: i64) {
+    if !is_fixed(t) {
+        unsupported("text of a variable ADT");
+        return;
+    }
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    let ts = tag_size(en);
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let tag = slot(8);
+    store_slot(tag, resize_int(load_ty(ty_of_size(ts), a, 0), be::Ty.I64, false));
+    let done = new_block();
+    let nv = core::len(core::Core::enums()[en].variants);
+    for vi in 0..nv {
+        let this = new_block();
+        let next = new_block();
+        branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
+        start(this);
+        render_variant(cur, addr_off(load_slot(as_, be::Ty.I64), ts), t, vi, depth + 1);
+        goto_(done);
+        start(next);
+    }
+    goto_(done);
+    start(done);
+}
+
+fn render_array(cur: i64, a: i64, t: i64, nested: bool, depth: i64) {
+    let sub = elem_type(t);
+    let e, len = elems_len(a, t);
+    if core::is_u8(core::Core::types()[strip(sub)]) {
+        let at = load_slot(cur, be::Ty.I64);
+        if nested {
+            render_bump(cur, rt_call("gs_fmt_quoted", [at, e, len], 1));
+        } else {
+            copy_bytes_dyn(at, e, len);
+            render_bump(cur, len);
+        }
+        return;
+    }
+    if !is_fixed(sub) {
+        unsupported(f"text of an array of {type_desc(sub)}");
+        return;
+    }
+    let es = slot(8);
+    store_slot(es, e);
+    let ls = slot(8);
+    store_slot(ls, len);
+    render_lit(cur, "[");
+    let i = slot(8);
+    store_slot(i, k64(0));
+    let head = new_block();
+    let body = new_block();
+    let sep = new_block();
+    let elem = new_block();
+    let done = new_block();
+    start(head);
+    branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(ls, be::Ty.I64)), body, done);
+    start(body);
+    branch(load_slot(i, be::Ty.I64), sep, elem);
+    start(sep);
+    render_lit(cur, ", ");
+    goto_(elem);
+    start(elem);
+    let ea = bin(ir::Op.Iadd, load_slot(es, be::Ty.I64), bin(ir::Op.Imul, load_slot(i, be::Ty.I64), k64(size_of(sub))));
+    render_at(cur, ea, sub, true, depth + 1);
+    store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(done);
+    render_lit(cur, "]");
+}

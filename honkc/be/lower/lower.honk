@@ -1,0 +1,390 @@
+// be/lower's entry (demand/be_lower.honk): one IR function per live spec,
+// the globals' initializer function, and the entry gs_main.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import core.core_ast_vec;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .rz;
+import .dump;
+import .fv;
+
+fn lower_program(native: bool) / { core::Core, ir::Ir } {
+    with Own(State {}) {
+        lower::Lw::sc().native = native;
+        with Abort {
+            effect abort(msg) {
+                // Where the lowering was, for the message.
+                let n = lower::Lw::sc().last;
+                var at: u8[>..] = [];
+                if n >= 0 && !(msg.len >= UNSUPPORTED.len && msg[..UNSUPPORTED.len] == UNSUPPORTED) {
+                    let l = core::Core::nodes()[n].line;
+                    format(at, f" (lowering spec {lower::Lw::sc().cur}, node {n} at line {l.line})");
+                }
+                abort(f"{msg}{at}")
+            }
+        } {
+            lower_all();
+        }
+    }
+}
+
+// lower_program without the message's place, so that a failed check in
+// the lowering reports its own (a debugging aid, HONKC_IR_NOCATCH).
+fn lower_program_raw(native: bool) / { core::Core, ir::Ir } {
+    with Own(State {}) {
+        lower::Lw::sc().native = native;
+        lower_all();
+    }
+}
+
+fn lower_all() {
+    {
+        let nv = core::Core::vardefs().len;
+        for i in 0..nv {
+            lower::Lw::vslot().push(-1);
+            lower::Lw::vaddr().push(-1);
+            lower::Lw::vstk().push(-1);
+            lower::Lw::gdata().push(-1);
+            lower::Lw::gstk().push(-1);
+            lower::Lw::gdecl().push(false);
+        }
+        for gi in 0..core::globals_len() {
+            let defs = core::defs_of(core::globals_at(gi));
+            for di in 0..core::len(defs) {
+                lower::Lw::gdecl()[core::at(defs, di)] = true;
+            }
+        }
+        let ns = core::Core::fnspecs().len;
+        for sp in 0..ns {
+            lower::Lw::spec_func().push(-1);
+        }
+        stacks_data();
+        collect_fvs();
+        for sp in 0..ns {
+            if lowered(sp) {
+                declare_spec(sp);
+            }
+        }
+        for sp in 0..ns {
+            if lowered(sp) {
+                lower_spec(sp);
+            }
+        }
+        lower_globals();
+        lower_entry();
+    }
+}
+
+// Whether spec sp gets an IR function: a live one with a body.
+fn lowered(sp: i64) -> bool {
+    let s = core::spec_at(sp);
+    return s.live && s.body >= 0 && !core::Core::functions()[s.sf].is_extern;
+}
+
+// The IR parameter types of spec sp: its first data stack, its aggregate
+// results' destinations, then its parameters.
+fn declare_spec(sp: i64) {
+    let s = core::spec_at(sp);
+    var ps: be::Ty[>..] = [be::Ty.I64];
+    var rs: be::Ty[>..] = [];
+    for k in 0..core::len(s.rets) {
+        let rt = core::at(s.rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            rs.push(ty);
+        } else if is_grown(rt) {
+            ps.push(be::Ty.I64);
+            ps.push(be::Ty.I64);
+        } else if is_fixed(rt) {
+            ps.push(be::Ty.I64);
+        } else {
+            unsupported(f"a result of type {type_desc(rt)}");
+        }
+    }
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        let ty, sc = scalar(pt);
+        if sc {
+            ps.push(ty);
+        } else if is_fat_ref(pt) {
+            ps.push(be::Ty.I64);
+            ps.push(be::Ty.I64);
+        } else if is_fixed(pt) || is_var_array(pt) {
+            ps.push(be::Ty.I64);
+        } else {
+            unsupported(f"a parameter of type {type_desc(pt)}");
+        }
+    }
+    fv_param_tys(sp, ps);
+    var name: u8[>..] = [];
+    let f = core::Core::functions()[s.sf];
+    format(name, f"s{sp}_{core::text(f.qname)}");
+    let id = ir::declare_func(name, ir::sig(ps, rs));
+    lower::Lw::spec_func()[sp] = id;
+}
+
+// Forgets the variables' slots of the last function.
+fn reset_vars() {
+    for i in 0..lower::Lw::vslot().len {
+        lower::Lw::vslot()[i] = -1;
+        lower::Lw::vaddr()[i] = -1;
+        lower::Lw::vstk()[i] = -1;
+    }
+    lower::Lw::trim_exits(0);
+    lower::Lw::trim_saves(0);
+    lower::Lw::sc().stknext = 0;
+}
+
+// Opens function f's body at its entry block; the entry's parameters
+// (made from f's signature).
+fn open_body(f: i64) -> i64 {
+    reset_vars();
+    ir::begin_body(f);
+    let entry = ir::create_block();
+    let sg = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    for i in 0..sg.params.n {
+        ir::block_param(entry, ir::Ir::tys()[sg.params.first + i]);
+    }
+    ir::switch_to(entry);
+    lower::Lw::sc().dead = false;
+    lower::Lw::sc().sp = slot(8);
+    store_slot(lower::Lw::sc().sp, ir::param(entry, 0));
+    return entry;
+}
+
+fn lower_spec(sp: i64) {
+    let s = core::spec_at(sp);
+    let f = lower::Lw::spec_func()[sp];
+    lower::Lw::sc().cur = sp;
+    let entry = open_body(f);
+    var pi = 1;
+    // The results' destinations.
+    let first = lower::Lw::rdst().len;
+    lower::Lw::sc().rets = first;
+    for k in 0..core::len(s.rets) {
+        let rt = core::at(s.rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            lower::Lw::rdst().push(dst_none());
+        } else if is_grown(rt) {
+            lower::Lw::rdst().push(stack_dst_at(ir::param(entry, pi), ir::param(entry, pi + 1), rt));
+            pi += 2;
+        } else {
+            lower::Lw::rdst().push(mem_dst(ir::param(entry, pi), rt));
+            pi += 1;
+        }
+    }
+    // The parameters.
+    for i in 0..core::len(s.params) {
+        let vd = core::at(s.params, i);
+        let pt = core::at(s.arg_types, i);
+        let ty, sc = scalar(pt);
+        if sc {
+            bind_slot(vd);
+            store_v(coerce(ir::param(entry, pi), pt, core::Core::vardefs()[vd].ty), var_addr(vd), 0);
+            pi += 1;
+        } else if is_fat_ref(pt) {
+            lower::Lw::vslot()[vd] = slot(16);
+            let a = var_addr(vd);
+            store_v(ir::param(entry, pi), a, 0);
+            store_v(ir::param(entry, pi + 1), a, 8);
+            pi += 2;
+        } else {
+            let as_ = slot(8);
+            store_slot(as_, ir::param(entry, pi));
+            lower::Lw::vaddr()[vd] = as_;
+            pi += 1;
+        }
+    }
+    fv_bind_params(sp, entry, pi);
+    // The body: a scalar result from its tail, or one through its
+    // destination.
+    let nret = core::len(s.rets);
+    if nret == 1 {
+        let rt = core::at(s.rets, 0);
+        let ty, sc = scalar(rt);
+        if sc {
+            let r = slot(be::ty_size(ty));
+            expr_to(s.body, Dst { kind: D_SLOT, slot: r, ty: rt, stk: -1 });
+            if !is_dead() {
+                let v = load_slot(r, ty);
+                ir::ret([v]);
+                lower::Lw::sc().dead = true;
+            }
+        } else {
+            expr_to(s.body, lower::Lw::rdst()[first]);
+            if !is_dead() {
+                ir::ret([]);
+                lower::Lw::sc().dead = true;
+            }
+        }
+    } else {
+        expr_to(s.body, dst_none());
+        if !is_dead() && nret == 0 {
+            ir::ret([]);
+            lower::Lw::sc().dead = true;
+        }
+    }
+    finish_body();
+    lower::Lw::sc().cur = -1;
+}
+
+// --- globals ------------------------------------------------------------------------
+
+// Declares the data of every global a lowered global's initializer
+// reaches, until there are no more.
+fn reach_globals() {
+    var changed = true;
+    var work: i64[>..] = [];
+    var ks: i64[>..] = [];
+    while changed {
+        changed = false;
+        for gi in 0..core::globals_len() {
+            let g = core::globals_at(gi);
+            var inits = core::empty();
+            match core::Core::nodes()[g].kind {
+                VarDecl v => {
+                    inits = v.inits;
+                },
+                _ => {
+                    continue;
+                },
+            }
+            let defs = core::defs_of(g);
+            for di in 0..core::len(defs) {
+                let d = core::at(defs, di);
+                if lower::Lw::gdata()[d] < 0 || di >= core::len(inits) {
+                    continue;
+                }
+                work.clear();
+                work.push(core::at(inits, di));
+                while work.len > 0 {
+                    let n = work.pop();
+                    let vd = core::Core::nodes()[n].vdef;
+                    if vd >= 0 && core::Core::vardefs()[vd].is_global && lower::Lw::gdata()[vd] < 0 {
+                        global_data(vd);
+                        changed = true;
+                    }
+                    let ci = core::Core::nodes()[n].call_info;
+                    if ci >= 0 {
+                        let sp = core::Core::callinfos()[ci].spec_;
+                        if sp >= core::Core::fnspecs().len {
+                            unsupported(f"a global initializer's call of spec {sp} of {core::Core::fnspecs().len}");
+                        }
+                        if sp >= 0 && lower::Lw::spec_func()[sp] < 0 && !core::Core::functions()[core::spec_at(sp).sf].is_extern {
+                            unsupported("a global initializer calling a function not lowered");
+                        }
+                    }
+                    ks.clear();
+                    kids(n, ks);
+                    for c in ks {
+                        if c >= 0 {
+                            work.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// gs_init_globals(sp): each lowered global's initializer, in order.
+fn lower_globals() {
+    reach_globals();
+    let f = ir::declare_func("gs_init_globals", ir::sig([be::Ty.I64], []));
+    lower::Lw::sc().init_func = f;
+    open_body(f);
+    lower::Lw::sc().cur = -1;
+    for gi in 0..core::globals_len() {
+        let g = core::globals_at(gi);
+        var inits = core::empty();
+        match core::Core::nodes()[g].kind {
+            VarDecl v => {
+                inits = v.inits;
+            },
+            _ => {
+                continue;
+            },
+        }
+        let defs = core::defs_of(g);
+        for di in 0..core::len(defs) {
+            let d = core::at(defs, di);
+            if lower::Lw::gdata()[d] < 0 || is_borrowed_pool(d) {
+                continue;
+            }
+            let t = core::Core::vardefs()[d].ty;
+            let a = var_addr(d);
+            if is_resz(t) {
+                let stk = stack_at(k64(global_stack(d)));
+                rz_init(a, stk, t);
+                if di < core::len(inits) {
+                    construct(core::at(inits, di), stack_dst_at(a, stk, t));
+                }
+            } else if di < core::len(inits) {
+                store_typed(core::at(inits, di), t, a);
+            }
+        }
+    }
+    if !is_dead() {
+        ir::ret([]);
+        lower::Lw::sc().dead = true;
+    }
+    finish_body();
+}
+
+// gs_main() -> status: the stacks' tops set, the globals initialized, the
+// main spec called.
+fn lower_entry() {
+    let f = ir::declare_func("gs_main", ir::sig([], [be::Ty.I64]));
+    reset_vars();
+    ir::begin_body(f);
+    let entry = ir::create_block();
+    ir::switch_to(entry);
+    lower::Lw::sc().dead = false;
+    here();
+    let tops = ir::data_addr(stacks_data(), 0);
+    let sb = stack_bytes();
+    var mem = -1;
+    if lower::Lw::sc().native {
+        mem = rt_call("gs_ir_dstack", [k64(NSTACKS * sb)], 1);
+    } else {
+        mem = ir::data_addr(lower::Lw::sc().gs_dstack, 0);
+    }
+    for i in 0..NSTACKS {
+        store_v(bin(ir::Op.Iadd, mem, k64(i * sb)), tops, i * 8);
+    }
+    let first = k64(lower::Lw::sc().nglobal_stacks);
+    ir::call(lower::Lw::sc().init_func, [first]);
+    var status = k64(0);
+    let mainsf = core::main_function();
+    if mainsf >= 0 && core::len(core::Core::functions()[mainsf].specs) > 0 {
+        let sp = core::at(core::Core::functions()[mainsf].specs, 0);
+        let mf = lower::Lw::spec_func()[sp];
+        if mf < 0 {
+            unsupported("a program whose main was not lowered");
+        }
+        let c = ir::call(mf, [first]);
+        let rets = core::spec_at(sp).rets;
+        if core::len(rets) == 1 {
+            status = resize_int(ir::res(c, 0), be::Ty.I64, true);
+        }
+    }
+    ir::ret([status]);
+    lower::Lw::sc().dead = true;
+    finish_body();
+}

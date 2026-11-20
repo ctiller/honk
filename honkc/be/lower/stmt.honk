@@ -1,0 +1,534 @@
+// Statements and control (cg's cg_nodes_stmt.honk, cg_stmts_*.honk,
+// cg_nodes_for.honk): values sent to destinations, blocks, `if`, loops,
+// `break`, `continue`, `return` (also out of an inline block), variables
+// and assignments.
+namespace lower;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .call;
+import .bi;
+import .rz;
+import .adt;
+
+let IK_RANGE: i64 = 0;
+let IK_COUNT: i64 = 1;
+
+// Sends the value of node n to d.
+fn expr_to(n: i64, d: Dst) {
+    lower::Lw::sc().last = n;
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Block b => {
+            block_to(n, d);
+            return;
+        },
+        IfExpr i => {
+            if_to(i.cond, i.then_b, i.else_b, d);
+            return;
+        },
+        InlineBlock ib => {
+            inline_to(n, ib.sf, ib.body, d);
+            return;
+        },
+        EarlyBlock e => {
+            early_to(n, e.v, d);
+            return;
+        },
+        LoopExpr l => {
+            loop_to(n, l.body, d);
+            return;
+        },
+        While w => {
+            stmt(n);
+            return;
+        },
+        ForLoop f => {
+            stmt(n);
+            return;
+        },
+        Return r => {
+            stmt(n);
+            return;
+        },
+        Break b => {
+            stmt(n);
+            return;
+        },
+        Continue => {
+            stmt(n);
+            return;
+        },
+        VarDecl v => {
+            stmt(n);
+            return;
+        },
+        Assign a => {
+            stmt(n);
+            return;
+        },
+        IncDec i => {
+            stmt(n);
+            return;
+        },
+        FnDecl f => {
+            return;
+        },
+        MatchExpr m => {
+            match_to(n, m.scrutinee, m.arms, d);
+            return;
+        },
+        _ => {},
+    }
+    let et = node.expr_type;
+    if d.kind == D_NONE {
+        discard(n);
+        return;
+    }
+    if d.kind == D_SLOT {
+        let v = val_as(n, d.ty);
+        if !node.no_value {
+            store_slot(d.slot, v);
+        }
+        return;
+    }
+    if d.kind == D_MEM {
+        store_typed(n, d.ty, load_slot(d.slot, be::Ty.I64));
+        return;
+    }
+    construct(n, d);
+}
+
+// Evaluates n for its effects.
+fn discard(n: i64) {
+    let node = core::Core::nodes()[n];
+    let et = node.expr_type;
+    match node.kind {
+        Call c => {
+            call_stmt(n);
+            return;
+        },
+        IntLit x => {
+            return;
+        },
+        BoolLit x => {
+            return;
+        },
+        StrLit x => {
+            return;
+        },
+        Ident x => {
+            return;
+        },
+        _ => {},
+    }
+    if is_void(et) {
+        unsupported(f"a statement of node kind {kind_name(n)}");
+        return;
+    }
+    let ty, sc = scalar(et);
+    if sc {
+        val(n);
+        return;
+    }
+    let a, t = place_of(n);
+}
+
+fn block_to(n: i64, d: Dst) {
+    var stmts = core::empty();
+    var tail = -1;
+    match core::Core::nodes()[n].kind {
+        Block b => {
+            stmts = b.stmts;
+            tail = b.tail;
+        },
+        _ => {},
+    }
+    let sc = open_scope();
+    for i in 0..core::len(stmts) {
+        let st = core::at(stmts, i);
+        if i + 1 < core::len(stmts) && is_call(st) && void_become(core::at(stmts, i + 1)) {
+            // `become f(...)` of no result: the call, then the return.
+            if become_call(st) {
+                break;
+            }
+        }
+        stmt(st);
+    }
+    if tail >= 0 {
+        let tt = core::Core::nodes()[tail].expr_type;
+        if is_void(tt) || d.kind == D_NONE {
+            expr_to(tail, dst_none());
+        } else {
+            expr_to(tail, d);
+        }
+    }
+    close_scope(sc);
+}
+
+fn if_to(cond: i64, then_b: i64, else_b: i64, d: Dst) {
+    let c = truth(cond);
+    let tb = new_block();
+    let done = new_block();
+    if else_b >= 0 {
+        let eb = new_block();
+        branch(c, tb, eb);
+        start(eb);
+        expr_to(else_b, d);
+        goto_(done);
+    } else {
+        branch(c, tb, done);
+    }
+    start(tb);
+    expr_to(then_b, d);
+    goto_(done);
+    start(done);
+}
+
+fn push_exit(kind: i64, node: i64, sf: i64, brk: i64, cnt: i64, d: Dst) {
+    lower::Lw::exits().push(Exit { kind: kind, node: node, sf: sf, brk: brk, cnt: cnt, dst: d, saves: lower::Lw::saves().len });
+}
+
+fn pop_exit() {
+    lower::Lw::trim_exits(lower::Lw::exits().len - 1);
+}
+
+fn inline_to(n: i64, sf: i64, body: i64, d: Dst) {
+    let brk = new_block();
+    push_exit(EX_INLINE, n, sf, brk, -1, d);
+    expr_to(body, d);
+    pop_exit();
+    start(brk);
+}
+
+fn early_to(n: i64, body: i64, d: Dst) {
+    let brk = new_block();
+    push_exit(EX_BLOCK, n, -1, brk, -1, d);
+    expr_to(body, d);
+    pop_exit();
+    start(brk);
+}
+
+fn loop_to(n: i64, body: i64, d: Dst) {
+    let head = new_block();
+    let brk = new_block();
+    start(head);
+    push_exit(EX_LOOP, n, -1, brk, head, d);
+    expr_to(body, dst_none());
+    goto_(head);
+    pop_exit();
+    start(brk);
+}
+
+// --- statements ----------------------------------------------------------------
+
+fn stmt(n: i64) {
+    lower::Lw::sc().last = n;
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        VarDecl v => {
+            var_decl(n, v.inits);
+        },
+        Assign a => {
+            assign(n, a.op, a.lhs, a.rhs);
+        },
+        IncDec i => {
+            let a, t = place_deref(i.lhs);
+            let old = load_scalar(t, a);
+            let one = kc(tyof(old), 1);
+            let op = if i.op == core::TType.Inc {
+                core::TType.Plus
+            } else {
+                core::TType.Minus
+            };
+            store_v(arith(op, t, old, one, node.line, node.nobc), a, 0);
+        },
+        FnDecl f => {},
+        While w => {
+            while_stmt(n, w.cond, w.body);
+        },
+        ForLoop f => {
+            for_stmt(n, f.iter, f.body, f.by_ref);
+        },
+        Return r => {
+            if core::text(r.ns) == "#become" && core::len(r.vals) == 1 && is_call(core::at(r.vals, 0)) && own_return(n) {
+                if become_call(core::at(r.vals, 0)) {
+                    return;
+                }
+            }
+            return_stmt(n, r.vals);
+        },
+        Break b => {
+            break_stmt(b.v);
+        },
+        Continue => {
+            continue_stmt();
+        },
+        Defer d => {
+            register_defer(n);
+        },
+        _ => {
+            expr_to(n, dst_none());
+        },
+    }
+}
+
+fn while_stmt(n: i64, cond: i64, body: i64) {
+    let head = new_block();
+    let bodyb = new_block();
+    let brk = new_block();
+    start(head);
+    let c = truth(cond);
+    branch(c, bodyb, brk);
+    start(bodyb);
+    push_exit(EX_LOOP, n, -1, brk, head, dst_none());
+    expr_to(body, dst_none());
+    goto_(head);
+    pop_exit();
+    start(brk);
+}
+
+fn for_stmt(n: i64, iter: i64, body: i64, by_ref: bool) {
+    let vd = core::Core::nodes()[n].vdef;
+    let idxd = core::idx_def_of(n);
+    let kind = core::iter_kind_of(n);
+    let sc = open_scope();
+    let ctr = slot(8);
+    var hi = -1;
+    var cty = -1;
+    var base = -1;
+    var esz = 0;
+    var sub = -1;
+    if kind == IK_RANGE || kind == IK_COUNT {
+        var lo = -1;
+        var h = iter;
+        match core::Core::nodes()[iter].kind {
+            RangeExpr r => {
+                lo = r.lo;
+                h = r.hi;
+            },
+            _ => {},
+        }
+        cty = operand_t(core::Core::nodes()[iter].expr_type);
+        let ty = scalar_or_abort(cty);
+        let lov = if lo >= 0 {
+            val_as(lo, cty)
+        } else {
+            kc(ty, 0)
+        };
+        let hiv = val_as(h, cty);
+        hi = slot(8);
+        store_slot(hi, hiv);
+        store_slot(ctr, lov);
+    } else {
+        let a, t = place_deref(iter);
+        sub = elem_type(t);
+        if sub < 0 {
+            unsupported(f"a for over a {type_desc(t)}");
+            return;
+        }
+        let e, len = elems_len(a, t);
+        base = slot(8);
+        store_slot(base, e);
+        hi = slot(8);
+        store_slot(hi, len);
+        store_slot(ctr, k64(0));
+        cty = t_i64();
+        esz = size_of(sub);
+    }
+    let ity = scalar_or_abort(cty);
+    let ix = slot(8);
+    store_slot(ix, k64(0));
+    let head = new_block();
+    let bodyb = new_block();
+    let cnt = new_block();
+    let brk = new_block();
+    start(head);
+    let cv = load_slot(ctr, ity);
+    let hv = load_slot(hi, ity);
+    branch(icmp(if is_signed_int(cty) {
+        ir::Cond.Slt
+    } else {
+        ir::Cond.Ult
+    }, cv, hv), bodyb, brk);
+    start(bodyb);
+    let isc = open_scope();
+    let c2 = load_slot(ctr, ity);
+    if base < 0 {
+        let vt = core::Core::vardefs()[vd].ty;
+        bind_slot(vd);
+        store_v(cvt(c2, cty, operand_t(vt)), var_addr(vd), 0);
+    } else {
+        let ea = bin(ir::Op.Iadd, load_slot(base, be::Ty.I64), bin(ir::Op.Imul, c2, k64(esz)));
+        let vt0 = core::Core::vardefs()[vd].ty;
+        if by_ref && is_plain_ref(vt0) {
+            // A reference variable: its slot holds the element's address.
+            bind_slot(vd);
+            store_v(ea, var_addr(vd), 0);
+        } else if by_ref || !is_fixed(sub) {
+            let s = slot(8);
+            store_slot(s, ea);
+            lower::Lw::vaddr()[vd] = s;
+        } else {
+            bind_slot(vd);
+            let vt = core::Core::vardefs()[vd].ty;
+            let ty, isc2 = scalar(vt);
+            if isc2 {
+                store_v(coerce(load_scalar(sub, ea), sub, vt), var_addr(vd), 0);
+            } else {
+                copy_bytes(var_addr(vd), ea, size_of(sub));
+            }
+        }
+    }
+    if idxd >= 0 {
+        bind_slot(idxd);
+        store_v(cvt(load_slot(ix, be::Ty.I64), t_i64(), core::Core::vardefs()[idxd].ty), var_addr(idxd), 0);
+    }
+    push_exit(EX_LOOP, n, -1, brk, cnt, dst_none());
+    expr_to(body, dst_none());
+    pop_exit();
+    close_scope(isc);
+    start(cnt);
+    store_slot(ctr, bin(ir::Op.Iadd, load_slot(ctr, ity), kc(ity, 1)));
+    store_slot(ix, bin(ir::Op.Iadd, load_slot(ix, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(brk);
+    close_scope(sc);
+}
+
+// Whether return n leaves the spec being lowered (not an inline block).
+fn own_return(n: i64) -> bool {
+    let target = core::target_of(n);
+    for e in lower::Lw::exits() {
+        if e.kind == EX_INLINE && e.sf == target {
+            return false;
+        }
+    }
+    let cur = lower::Lw::sc().cur;
+    return cur >= 0 && target == core::spec_at(cur).sf;
+}
+
+// Whether n is the return of a `become` of no result.
+fn void_become(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Return r => {
+            return core::text(r.ns) == "#become" && core::len(r.vals) == 0 && own_return(n);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn is_call(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The innermost exit of kind (EX_LOOP also takes EX_BLOCK when `blocks`).
+fn find_exit(loop_or_block: bool) -> i64 {
+    var i = lower::Lw::exits().len - 1;
+    while i >= 0 {
+        let e = lower::Lw::exits()[i];
+        if e.kind == EX_LOOP || (loop_or_block && e.kind == EX_BLOCK) {
+            return i;
+        }
+        i--;
+    }
+    return -1;
+}
+
+fn break_stmt(v: i64) {
+    let i = find_exit(true);
+    if i < 0 {
+        unsupported("break outside a loop");
+        return;
+    }
+    let e = lower::Lw::exits()[i];
+    if v >= 0 {
+        expr_to(v, e.dst);
+    }
+    restore_tops(e.saves);
+    goto_(e.brk);
+}
+
+fn continue_stmt() {
+    let i = find_exit(false);
+    if i < 0 {
+        unsupported("continue outside a loop");
+        return;
+    }
+    let e = lower::Lw::exits()[i];
+    restore_tops(e.saves);
+    goto_(e.cnt);
+}
+
+fn return_stmt(n: i64, vals: core::List) {
+    let target = core::target_of(n);
+    var i = lower::Lw::exits().len - 1;
+    while i >= 0 {
+        let e = lower::Lw::exits()[i];
+        if e.kind == EX_INLINE && e.sf == target {
+            if core::len(vals) > 0 {
+                expr_to(core::at(vals, 0), e.dst);
+            }
+            restore_tops(e.saves);
+            goto_(e.brk);
+            return;
+        }
+        i--;
+    }
+    let cur = lower::Lw::sc().cur;
+    if cur < 0 || target != core::spec_at(cur).sf {
+        unsupported("a return from an enclosing function");
+        return;
+    }
+    if core::len(vals) == 1 && core::len(core::spec_at(cur).rets) > 1 {
+        // `return f(...)` of several results: the call's.
+        if !is_call(core::at(vals, 0)) || !call_returns(core::at(vals, 0), false) {
+            unsupported("a return of several results from one value");
+        }
+        return;
+    }
+    // Scalar results go back as IR results; the others to their
+    // destinations.
+    let rets = core::spec_at(cur).rets;
+    let mark = lower::Lw::scratch().len;
+    for k in 0..core::len(vals) {
+        let rt = core::at(rets, k);
+        let d = lower::Lw::rdst()[lower::Lw::sc().rets + k];
+        let ty, sc = scalar(rt);
+        if sc {
+            let v = val_as(core::at(vals, k), rt);
+            lower::Lw::scratch().push(v);
+        } else {
+            expr_to(core::at(vals, k), d);
+        }
+    }
+    restore_tops(0);
+    if !is_dead() {
+        ir::ret(lower::Lw::scratch()[mark..]);
+        lower::Lw::sc().dead = true;
+    }
+    lower::Lw::trim_scratch(mark);
+}

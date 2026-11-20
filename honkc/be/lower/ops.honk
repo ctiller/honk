@@ -1,0 +1,259 @@
+// Arithmetic with honk's checks (language §6.2, §9.3; cg's arith_x) and
+// `as` conversions (§6.3; cg's cast_int), as the runtime's checked
+// operations (header_api.rs) do them.
+namespace lower;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.builtins;
+import binary;
+import front.p0_float;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .place;
+import .stmt;
+import .call;
+
+import .expr;
+
+// a op b at type t (cg's arith_x): b is at t already, but for a shift.
+fn arith(op0: core::TType, t: i64, a: i64, b0: i64, ln: core::Line, nonneg: bool) -> i64 {
+    let op = base_op(op0);
+    let isf, is32 = float_of(t);
+    if isf {
+        return match op {
+            Plus => bin(ir::Op.Fadd, a, b0),
+            Minus => bin(ir::Op.Fsub, a, b0),
+            Mul => bin(ir::Op.Fmul, a, b0),
+            Div => bin(ir::Op.Fdiv, a, b0),
+            Mod => fmod(a, b0, is32),
+            _ => unsupported("a float operator"),
+        };
+    }
+    let s, ok = int_of(t);
+    if !ok {
+        if is_bool(t) {
+            return match op {
+                BitAnd => bin(ir::Op.Band, a, b0),
+                BitOr => bin(ir::Op.Bor, a, b0),
+                Xor => bin(ir::Op.Bxor, a, b0),
+                _ => unsupported("a bool operator"),
+            };
+        }
+        return unsupported("arithmetic on a non-number");
+    }
+    let uns = core::intstorage_is_unsigned(s);
+    let ty = tyof(a);
+    if op == core::TType.Shl || op == core::TType.Shr {
+        // gs_shl_<t>, gs_shr_<t>: the count masked to the width.
+        let w = be::ty_size(ty) * 8;
+        let cnt = bin(ir::Op.Band, resize_int(b0, be::Ty.I64, true), k64(w - 1));
+        let c = resize_int(cnt, ty, false);
+        if op == core::TType.Shl {
+            return bin(ir::Op.Ishl, a, c);
+        }
+        return bin(if uns || nonneg {
+            ir::Op.Ushr
+        } else {
+            ir::Op.Sshr
+        }, a, c);
+    }
+    let b = b0;
+    if op == core::TType.BitAnd {
+        return bin(ir::Op.Band, a, b);
+    }
+    if op == core::TType.BitOr {
+        return bin(ir::Op.Bor, a, b);
+    }
+    if op == core::TType.Xor {
+        return bin(ir::Op.Bxor, a, b);
+    }
+    if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul {
+        let wrap = if op == core::TType.Plus {
+            ir::Op.Iadd
+        } else if op == core::TType.Minus {
+            ir::Op.Isub
+        } else {
+            ir::Op.Imul
+        };
+        if uns || nonneg {
+            return bin(wrap, a, b);
+        }
+        let ovop = if op == core::TType.Plus {
+            ir::Op.SaddOverflow
+        } else if op == core::TType.Minus {
+            ir::Op.SsubOverflow
+        } else {
+            ir::Op.SmulOverflow
+        };
+        here();
+        let r, o = ir::overflow(ovop, a, b);
+        let sym = if op == core::TType.Plus {
+            "+"
+        } else if op == core::TType.Minus {
+            "-"
+        } else {
+            "*"
+        };
+        fail_if(o, "gs_ovf", [resize_int(a, be::Ty.I64, true), cstr(sym), resize_int(b, be::Ty.I64, true), cstr(int_name(s))], ln);
+        return r;
+    }
+    if op == core::TType.Div || op == core::TType.Mod {
+        let div = op == core::TType.Div;
+        if nonneg && !uns {
+            // Both operands are known nonnegative: unsigned division.
+            return bin(if div {
+                ir::Op.Udiv
+            } else {
+                ir::Op.Urem
+            }, a, b);
+        }
+        let z = icmp(ir::Cond.Eq, b, kc(ty, 0));
+        fail_if(z, "gs_divfail", [], ln);
+        if uns {
+            return bin(if div {
+                ir::Op.Udiv
+            } else {
+                ir::Op.Urem
+            }, a, b);
+        }
+        let lo, hi = core::int_range(s);
+        let m1 = icmp(ir::Cond.Eq, b, kc(ty, -1));
+        if !div {
+            // x % -1 is 0, i64.min's included.
+            let res = slot(8);
+            let neg1 = new_block();
+            let other = new_block();
+            let done = new_block();
+            branch(m1, neg1, other);
+            start(neg1);
+            store_slot(res, kc(ty, 0));
+            goto_(done);
+            start(other);
+            store_slot(res, bin(ir::Op.Srem, a, b));
+            start(done);
+            return load_slot(res, ty);
+        }
+        let isminv = icmp(ir::Cond.Eq, a, kc(ty, lo));
+        let bad = bin(ir::Op.Band, m1, isminv);
+        if s == core::IntStorage.I64 {
+            fail_if(bad, "gs_divovf", [], ln);
+        } else {
+            fail_if(bad, "gs_ovf", [resize_int(a, be::Ty.I64, true), cstr("/"), resize_int(b, be::Ty.I64, true), cstr(int_name(s))], ln);
+        }
+        return bin(ir::Op.Sdiv, a, b);
+    }
+    return unsupported("an integer operator");
+}
+
+fn fmod(a: i64, b: i64, is32: bool) -> i64 {
+    let ty = tyof(a);
+    let f = rt_func(if is32 {
+        "fmodf"
+    } else {
+        "fmod"
+    }, [ty, ty], [ty]);
+    return call1(f, [a, b]);
+}
+
+// --- conversions -----------------------------------------------------------
+
+fn as_cast(n: i64, e: i64, ty0: i64, unchecked0: bool) -> i64 {
+    var to = core::to_type_of(n);
+    if to < 0 {
+        to = ty0;
+    }
+    let ln = node_line(n);
+    let st = operand_t(node_ty(e));
+    let x = val_as(e, st);
+    let ix = core::Core::types()[to].ix;
+    if ix >= 0 && !core::Core::nodes()[n].nobc {
+        // An index type (§3.11): the value within its array's length (or
+        // up to it), else gs_idxfail.
+        let arr = core::Core::typeindexes()[ix].arr;
+        if arr < 0 {
+            return unsupported("an index type without its array");
+        }
+        let a = var_addr(arr);
+        let el, len = elems_len(a, core::Core::vardefs()[arr].ty);
+        let w = resize_int(x, be::Ty.I64, is_signed_int(st));
+        let bad = icmp(if core::Core::typeindexes()[ix].upto {
+            ir::Cond.Ugt
+        } else {
+            ir::Cond.Uge
+        }, w, len);
+        fail_if(bad, "gs_idxfail", [w, len], ln);
+    }
+    let unchk = unchecked0 || (ix < 0 && core::Core::nodes()[n].nobc);
+    let ts, isint = int_of(to);
+    if !isint {
+        let isf, is32 = float_of(to);
+        if isf {
+            return cvt(x, st, to);
+        }
+        if is_bool(to) || is_tag_only(to) {
+            return cvt(x, st, to);
+        }
+        return unsupported(f"a cast to {type_desc(to)}");
+    }
+    let tty = scalar_or_abort(to);
+    let rlo, rhi = core::int_range(ts);
+    let sflt, sf32 = float_of(st);
+    if sflt {
+        let d = if sf32 {
+            conv(ir::Op.Fpromote, be::Ty.F64, x)
+        } else {
+            x
+        };
+        if unchk {
+            // gs_f2iwrap: truncation, wrapped modulo 2^64; NaN and the
+            // infinities 0.
+            let w = rt_func("gs_ir_f2iwrap", [be::Ty.F64], [be::Ty.I64]);
+            return resize_int(call1(w, [d]), tty, false);
+        }
+        let fz = kc(be::Ty.I32, if sf32 {
+            1
+        } else {
+            0
+        });
+        if ts == core::IntStorage.U64 {
+            let f = rt_func("gs_ir_f2uchk", [be::Ty.F64, be::Ty.I32, be::Ty.I64, be::Ty.I32], [be::Ty.I64]);
+            let fa, la = loc(ln);
+            return call1(f, [d, fz, fa, la]);
+        }
+        let f = rt_func("gs_ir_f2ichk", [be::Ty.F64, be::Ty.I32, be::Ty.I64, be::Ty.I64, be::Ty.I64, be::Ty.I64, be::Ty.I32], [be::Ty.I64]);
+        let fa, la = loc(ln);
+        let tn = cstr(int_name(ts));
+        return resize_int(call1(f, [d, fz, k64(rlo), k64(rhi), tn, fa, la]), tty, false);
+    }
+    let ss, sint = int_of(st);
+    if !sint {
+        return cvt(x, st, to);
+    }
+    let slo, shi = core::int_range(ss);
+    let safe = slo >= rlo && shi <= rhi;
+    if unchk || st == to || safe {
+        return cvt(x, st, to);
+    }
+    if ss == core::IntStorage.U64 {
+        // GS_RANGE_U: the value as a u64 at most the target's maximum.
+        let bad = icmp(ir::Cond.Ugt, x, k64(rhi));
+        fail_if(bad, "gs_asfail_u", [cstr("out of range"), x, cstr(int_name(ts))], ln);
+        return cvt(x, st, to);
+    }
+    // GS_RANGE: the value as an i64 within lo..hi.
+    let w = resize_int(x, be::Ty.I64, !core::intstorage_is_unsigned(ss));
+    let below = icmp(ir::Cond.Slt, w, k64(rlo));
+    let above = icmp(ir::Cond.Sgt, w, k64(rhi));
+    let bad = bin(ir::Op.Bor, below, above);
+    fail_if(bad, "gs_asfail_i", [cstr("out of range"), w, cstr(int_name(ts))], ln);
+    return cvt(x, st, to);
+}
