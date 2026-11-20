@@ -333,7 +333,6 @@ impl<'a> TypeCheck<'a> {
 
     pub fn new(ast: &'a mut Ast, library: bool, nomain: bool) -> Self {
         diag_subst::ensure_tc_panic_hook();
-        let nodes_cap = ast.nodes.len();
         let temproot = ast.new_var_def("<temporary>".to_string(), Line::default());
         ast.vardefs[temproot].is_temp = true;
         ast.vardefs[temproot].depth = i32::MAX;
@@ -364,7 +363,7 @@ impl<'a> TypeCheck<'a> {
             scopes: Vec::new(),
             blockpos: Vec::new(),
             expansionsize: 0,
-            nodevals: HashMap::with_capacity(nodes_cap),
+            nodevals: HashMap::new(),
             vars: Vec::new(),
             localfns: Vec::new(),
             localfns_version: Default::default(),
