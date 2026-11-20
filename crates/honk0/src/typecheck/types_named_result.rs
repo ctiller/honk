@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::clone::walk::{frame_locals, run_children};
+use crate::clone::walk::frame_locals;
 use crate::token::ArrayKind;
 
 use super::state::*;
@@ -61,52 +61,12 @@ impl<'a> TypeCheck<'a> {
         true
     }
 
-    pub fn named_result_of(&mut self, spec: FnSpecId) -> Option<VarDefId> {
+    /// The local built where `spec`'s result goes (§7.3): every return
+    /// hands it back, or an independent value that does not access it.
+    pub fn named_result_of(&self, spec: FnSpecId) -> Option<VarDefId> {
         let body = self.ast.fnspecs[spec].body?;
-        let top = frame_locals(self.ast, body);
-        let mut cand = None;
-        let mut ok = true;
-        let consider = |ast: &Ast, v: NodeId, cand: &mut Option<VarDefId>, ok: &mut bool| {
-            if !*ok {
-                return;
-            }
-            if let NodeKind::Ident { .. } = ast.nodes[v].kind
-                && let Some(vd) = ast.nodes[v].vdef
-                && top.contains(&vd)
-                && (cand.is_none() || *cand == Some(vd))
-            {
-                *cand = Some(vd);
-                return;
-            }
-            *ok = false;
-        };
         let sf = self.ast.fnspecs[spec].sf;
-        let mut walk_stack = vec![body];
-        while let Some(n) = walk_stack.pop() {
-            if !ok {
-                break;
-            }
-            if let NodeKind::Return { vals, .. } = &self.ast.nodes[n].kind {
-                let target = self.ast.nodes[n].target;
-                if target == Some(sf) || target.is_none() {
-                    if vals.len() != 1 {
-                        ok = false;
-                    } else {
-                        consider(self.ast, vals[0], &mut cand, &mut ok);
-                    }
-                }
-            }
-            run_children(self.ast, n, |child| walk_stack.push(child));
-        }
-        if let NodeKind::Block { tail: Some(t), .. } = self.ast.nodes[body].kind {
-            let is_void = self.ast.nodes[t]
-                .expr_type
-                .is_some_and(|et| matches!(self.ast.types[et].kind, TypeKind::Void));
-            if !is_void {
-                consider(self.ast, t, &mut cand, &mut ok);
-            }
-        }
-        if ok { cand } else { None }
+        crate::clone::walk::named_result_of(self.ast, body, sf, 1, 0, None)
     }
 
     pub fn check_named_result_uses(&mut self, spec: FnSpecId) {
