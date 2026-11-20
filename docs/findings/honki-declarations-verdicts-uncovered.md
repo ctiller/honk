@@ -1,4 +1,4 @@
-# honki verdicts on explicit generic arguments no case pins
+# honki verdicts on explicit generic arguments and binders no case pins
 
 Each needs an acceptance case under `tests/`. Programs use
 `fn answer() -> i64 { 19 }` and `fn call<T>() -> i64 { 0 }`.
@@ -26,3 +26,10 @@ Not defined yet (main accepted, printing 0): `call<::answer>()` gives
 "honki does not define this yet: unknown type: answer", as does a plain
 `call<answer>()` when the program declares `answer` as a global, or
 anywhere as a type, namespace, capability, handler or program.
+
+Rejected (main accepted, printing 7), by `honki/check/patterns.honk`
+(`var_owned`; `docs/design/language/08-adts-in-use.md` binds a resizable
+ADT's payload by value only): with `enum E { One, Many { xs: i64[>..] },
+Value { n: i64 } }` and `struct Holder { r: E..& }`, `match h.r { Value &m
+=> { print(f"{m.n}"); }, ... }` in `fn show(h: Holder)` with no assignment
+in the arm: "cannot bind the payload of resizable E by reference".
