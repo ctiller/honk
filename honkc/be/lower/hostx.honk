@@ -1,0 +1,736 @@
+// The host's spec code exact numbers (crates/honk0/src/runtime/exact.rs,
+// exact_real.rs): `int` and `nat` values are integers of any size, `real`
+// ones rationals, held by generated code as u64 handles. An odd handle is a
+// small integer, its value shifted left once (|v| < 2^61); an even one,
+// nonzero, indexes the table of interned values (an integer's sign and
+// limbs, or a real's numerator and denominator handles in lowest terms).
+// Equal values have equal handles, because generated code compares handles
+// with ==. The table only grows. This file is the big integers and the
+// integer operations; hostx2.honk the reals and serving the calls.
+namespace lower;
+
+let X_LIM: i64 = 1 << 61;
+
+// A big integer: its sign and base-2^32 limbs, least significant first,
+// with no zero limbs on top (zero has none, and is not negative).
+struct Xn {
+    neg: bool = false,
+    d: u32[>..] = [],
+}
+
+// An interned value: kind 0 an integer (its limbs at off, n of them in
+// the pool), kind 1 a real (num, den handles).
+struct XObj {
+    kind: i64 = 0,
+    neg: bool = false,
+    off: i64 = 0,
+    n: i64 = 0,
+    num: u64 = 0,
+    den: u64 = 0,
+    hash: u64 = 0,
+}
+
+// What an operation failed with (X_FAIL_*), serve_x reports it: the
+// operation returns 0 and its caller returns at once.
+let X_FAIL_NONE: i64 = 0;
+let X_FAIL_DIVZERO: i64 = 1;
+let X_FAIL_NOT_FINITE: i64 = 2;
+let X_FAIL_NEGATIVE: i64 = 3;
+let X_FAIL_NOFIT: i64 = 4;   // with fail_arg the type code
+let X_FAIL_SHIFT: i64 = 5;   // a panic, which no catch frame takes
+
+root struct XState {
+    objs: XObj[>..] = [],   // index 0 is none
+    pool: u32[>..] = [],
+    slots: i64[>..] = [],   // open addressing: object index, 0 empty
+    fail: i64 = 0,
+    fail_arg: i64 = 0,
+}
+
+// ---- magnitudes: trimmed limb arrays, as slices ----
+
+fn mag_norm(t: const u32[:]) -> u32[>..] {
+    var n = t.len;
+    while n > 0 && t[n - 1] == 0 {
+        n--;
+    }
+    var r: u32[>..] = [];
+    r.append(t[0..n]);
+    return r;
+}
+
+fn mag_of_u64(m: u64) -> u32[>..] {
+    var r: u32[>..] = [];
+    if m != 0 {
+        r.push(m as! u32);
+        if (m >> 32) != 0 {
+            r.push((m >> 32) as! u32);
+        }
+    }
+    return r;
+}
+
+// The value of a magnitude of at most two limbs.
+fn mag_u64(a: const u32[:]) -> u64 {
+    if a.len == 0 {
+        return 0;
+    }
+    if a.len == 1 {
+        return a[0] as u64;
+    }
+    return ((a[1] as u64) << 32) | (a[0] as u64);
+}
+
+fn mag_cmp(a: const u32[:], b: const u32[:]) -> i64 {
+    if a.len != b.len {
+        return if a.len < b.len {
+            -1
+        } else {
+            1
+        };
+    }
+    var i = a.len - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] {
+                -1
+            } else {
+                1
+            };
+        }
+        i--;
+    }
+    return 0;
+}
+
+fn mag_bitlen(a: const u32[:]) -> i64 {
+    if a.len == 0 {
+        return 0;
+    }
+    var top = a[a.len - 1];
+    var b = (a.len - 1) * 32;
+    while top != 0 {
+        b++;
+        top >>= 1;
+    }
+    return b;
+}
+
+fn mag_add(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    let n = if a.len > b.len {
+        a.len
+    } else {
+        b.len
+    };
+    var t: u32[>..] = [];
+    var c: u64 = 0;
+    for i in 0..n {
+        var s: u64 = c;
+        if i < a.len {
+            s += a[i];
+        }
+        if i < b.len {
+            s += b[i] as u64;
+        }
+        t.push(s as! u32);
+        c = s >> 32;
+    }
+    t.push(c as! u32);
+    return mag_norm(t);
+}
+
+// a - b, for a >= b.
+fn mag_sub(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    var t: u32[>..] = [];
+    var brw: u64 = 0;
+    for i in 0..a.len {
+        var s: u64 = a[i];
+        var sub: u64 = brw;
+        if i < b.len {
+            sub += b[i] as u64;
+        }
+        if s < sub {
+            s += 4294967296;
+            brw = 1;
+        } else {
+            brw = 0;
+        }
+        t.push((s - sub) as! u32);
+    }
+    return mag_norm(t);
+}
+
+fn mag_mul(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    var t: u32[>..] = [];
+    t.resize(a.len + b.len + 1, 0);
+    for i in 0..a.len {
+        var c: u64 = 0;
+        for j in 0..b.len {
+            let p = (a[i] as u64) * b[j] + t[i + j] + c;
+            t[i + j] = p as! u32;
+            c = p >> 32;
+        }
+        t[i + b.len] = c as! u32;
+    }
+    return mag_norm(t);
+}
+
+// a * 2^s, s >= 0.
+fn mag_shl(a: const u32[:], s: i64) -> u32[>..] {
+    var t: u32[>..] = [];
+    if a.len == 0 {
+        return t;
+    }
+    let w = s / 32;
+    let b = s % 32;
+    t.resize(a.len + w + 1, 0);
+    for i in 0..a.len {
+        let v = (a[i] as u64) << b;
+        t[i + w] |= v as! u32;
+        t[i + w + 1] |= (v >> 32) as! u32;
+    }
+    return mag_norm(t);
+}
+
+// floor(a / 2^s), s >= 0.
+fn mag_shr(a: const u32[:], s: i64) -> u32[>..] {
+    var t: u32[>..] = [];
+    let w = s / 32;
+    let b = s % 32;
+    let n = a.len - w;
+    for i in 0..n {
+        var v: u64 = a[i + w] as u64;
+        if i + w + 1 < a.len {
+            v |= (a[i + w + 1] as u64) << 32;
+        }
+        t.push((v >> b) as! u32);
+    }
+    return mag_norm(t);
+}
+
+// The quotient and remainder of a by b (b nonzero), pushed onto the empty
+// q and r.
+fn mag_divmod(q: u32[>..]&, r: u32[>..]&, a: const u32[:], b: const u32[:]) {
+    var qq: u32[>..] = [];
+    qq.resize(a.len, 0);
+    var rr: u32[>..] = [];
+    var rn: i64 = 0;
+    if b.len == 1 {
+        let d = b[0] as u64;
+        var rem: u64 = 0;
+        var i = a.len - 1;
+        while i >= 0 {
+            let cur = (rem << 32) | a[i];
+            qq[i] = (cur / d) as! u32;
+            rem = cur % d;
+            i--;
+        }
+        if rem != 0 {
+            rr.push(rem as! u32);
+            rn = 1;
+        }
+    } else {
+        rr.resize(b.len + 2, 0);
+        var i = mag_bitlen(a) - 1;
+        while i >= 0 {
+            var c: u32 = (a[i / 32] >> (i % 32)) & 1;
+            for k in 0..rn {
+                let hi = rr[k] >> 31;
+                rr[k] = (rr[k] << 1) | c;
+                c = hi;
+            }
+            if c != 0 {
+                rr[rn] = c;
+                rn++;
+            }
+            if mag_cmp(rr[0..rn], b) >= 0 {
+                var brw: u64 = 0;
+                for k in 0..rn {
+                    var s: u64 = rr[k] as u64;
+                    var sub: u64 = brw;
+                    if k < b.len {
+                        sub += b[k] as u64;
+                    }
+                    if s < sub {
+                        s += 4294967296;
+                        brw = 1;
+                    } else {
+                        brw = 0;
+                    }
+                    rr[k] = (s - sub) as! u32;
+                }
+                while rn > 0 && rr[rn - 1] == 0 {
+                    rn--;
+                }
+                qq[i / 32] |= (1 as u32) << (i % 32);
+            }
+            i--;
+        }
+    }
+    var qn = qq.len;
+    while qn > 0 && qq[qn - 1] == 0 {
+        qn--;
+    }
+    q.append(qq[0..qn]);
+    r.append(rr[0..rn]);
+}
+
+fn mag_quot(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    var q: u32[>..] = [];
+    var r: u32[>..] = [];
+    mag_divmod(q, r, a, b);
+    return q;
+}
+
+fn mag_rem(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    var q: u32[>..] = [];
+    var r: u32[>..] = [];
+    mag_divmod(q, r, a, b);
+    return r;
+}
+
+fn mag_gcd(a: const u32[:], b: const u32[:]) -> u32[>..] {
+    var x: u32[>..] = [];
+    x.append(a);
+    var y: u32[>..] = [];
+    y.append(b);
+    while y.len > 0 {
+        let m = mag_rem(x, y);
+        x = copy(y);
+        y = copy(m);
+    }
+    return x;
+}
+
+// ---- signed big integers ----
+
+fn xn_of(neg: bool, d: const u32[:]) -> Xn {
+    var r = Xn {};
+    r.d.append(d);
+    r.neg = neg && d.len > 0;
+    return r;
+}
+
+fn xn_of_u64(m: u64, neg: bool) -> Xn {
+    let t = mag_of_u64(m);
+    return xn_of(neg, t);
+}
+
+// a + (-1)^bneg |b|.
+fn xn_addsg(a: const Xn&, b: const Xn&, bneg: bool) -> Xn {
+    if a.neg == bneg {
+        let t = mag_add(a.d, b.d);
+        return xn_of(a.neg, t);
+    }
+    if mag_cmp(a.d, b.d) >= 0 {
+        let t = mag_sub(a.d, b.d);
+        return xn_of(a.neg, t);
+    }
+    let t = mag_sub(b.d, a.d);
+    return xn_of(bneg, t);
+}
+
+fn xn_mul(a: const Xn&, b: const Xn&) -> Xn {
+    let t = mag_mul(a.d, b.d);
+    return xn_of(a.neg != b.neg, t);
+}
+
+fn xn_negated(a: const Xn&) -> Xn {
+    return xn_of(!a.neg, a.d);
+}
+
+// ---- the table ----
+
+fn x_hash(kind: i64, neg: bool, d: const u32[:], num: u64, den: u64) -> u64 {
+    var h: u64 = 14695981039346656037;
+    h = (h ^ (kind as! u64)) * 1099511628211;
+    if kind != 0 {
+        h = (h ^ num) * 1099511628211;
+        return (h ^ den) * 1099511628211;
+    }
+    h = (h ^ (if neg {
+        1
+    } else {
+        0
+    })) * 1099511628211;
+    for v in d {
+        h = (h ^ (v as u64)) * 1099511628211;
+    }
+    return h;
+}
+
+fn x_init(x: XState&) {
+    if x.objs.len == 0 {
+        x.objs.push(XObj {});
+    }
+}
+
+fn x_rehash(x: XState&) {
+    let ns = if x.slots.len > 0 {
+        x.slots.len * 2
+    } else {
+        256
+    };
+    for i in 0..x.slots.len {
+        x.slots[i] = 0;
+    }
+    x.slots.resize(ns, 0);
+    for i in 1..x.objs.len {
+        var k = (x.objs[i].hash & ((ns - 1) as! u64)) as! i64;
+        while x.slots[k] != 0 {
+            k = (k + 1) & (ns - 1);
+        }
+        x.slots[k] = i;
+    }
+}
+
+fn x_same(x: const XState&, o: const XObj&, kind: i64, neg: bool, d: const u32[:], num: u64, den: u64, hash: u64) -> bool {
+    if o.kind != kind || o.hash != hash {
+        return false;
+    }
+    if kind != 0 {
+        return o.num == num && o.den == den;
+    }
+    if o.neg != neg || o.n != d.len {
+        return false;
+    }
+    for i in 0..d.len {
+        if x.pool[o.off + i] != d[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The handle of the value, interning it.
+fn x_intern(x: XState&, kind: i64, neg: bool, d: const u32[:], num: u64, den: u64) -> u64 {
+    x_init(x);
+    let hash = x_hash(kind, neg, d, num, den);
+    if (x.objs.len + 1) * 2 > x.slots.len {
+        x_rehash(x);
+    }
+    let mask = x.slots.len - 1;
+    var k = (hash & (mask as! u64)) as! i64;
+    while x.slots[k] != 0 {
+        let i = x.slots[k];
+        if x_same(x, x.objs[i], kind, neg, d, num, den, hash) {
+            return (i as! u64) << 1;
+        }
+        k = (k + 1) & mask;
+    }
+    let idx = x.objs.len;
+    let off = x.pool.len;
+    x.pool.append(d);
+    x.objs.push(XObj { kind: kind, neg: neg, off: off, n: d.len, num: num, den: den, hash: hash });
+    x.slots[k] = idx;
+    return (idx as! u64) << 1;
+}
+
+// The integer handle of a.
+fn x_put(x: XState&, a: const Xn&) -> u64 {
+    if a.d.len <= 2 {
+        let m = mag_u64(a.d);
+        if m < (X_LIM as! u64) {
+            var v = m as! i64;
+            if a.neg {
+                v = -v;
+            }
+            return ((v as! u64) << 1) | 1;
+        }
+    }
+    return x_intern(x, 0, a.neg, a.d, 0, 0);
+}
+
+fn x_handle(v: i64) -> u64 {
+    return ((v as! u64) << 1) | 1;
+}
+
+fn x_val(h: u64) -> i64 {
+    return (h as! i64) >> 1;
+}
+
+fn x_smalls(a: u64, b: u64) -> bool {
+    return (a & b & 1) == 1;
+}
+
+// The integer at handle h.
+fn x_get(x: const XState&, h: u64) -> Xn {
+    if (h & 1) == 1 {
+        let v = x_val(h);
+        let m = if v < 0 {
+            (~(v as! u64)) + 1
+        } else {
+            v as! u64
+        };
+        return xn_of_u64(m, v < 0);
+    }
+    let o = x.objs[(h >> 1) as i64];
+    return xn_of(o.neg, x.pool[o.off..o.off + o.n]);
+}
+
+fn x_fail(x: XState&, code: i64) -> u64 {
+    x.fail = code;
+    return 0;
+}
+
+// ---- the integer operations ----
+
+fn x_i64(x: XState&, v: i64) -> u64 {
+    if v > -X_LIM && v < X_LIM {
+        return x_handle(v);
+    }
+    let m = if v < 0 {
+        (~(v as! u64)) + 1
+    } else {
+        v as! u64
+    };
+    let a = xn_of_u64(m, v < 0);
+    return x_put(x, a);
+}
+
+fn x_u64(x: XState&, v: u64) -> u64 {
+    let a = xn_of_u64(v, false);
+    return x_put(x, a);
+}
+
+fn x_add(x: XState&, p: u64, q: u64) -> u64 {
+    if x_smalls(p, q) {
+        let v = x_val(p) + x_val(q);
+        if v > -X_LIM && v < X_LIM {
+            return x_handle(v);
+        }
+    }
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    let r = xn_addsg(a, b, b.neg);
+    return x_put(x, r);
+}
+
+fn x_sub(x: XState&, p: u64, q: u64) -> u64 {
+    if x_smalls(p, q) {
+        let v = x_val(p) - x_val(q);
+        if v > -X_LIM && v < X_LIM {
+            return x_handle(v);
+        }
+    }
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    let r = xn_addsg(a, b, !b.neg && b.d.len > 0);
+    return x_put(x, r);
+}
+
+fn x_mul(x: XState&, p: u64, q: u64) -> u64 {
+    if x_smalls(p, q) {
+        let a = x_val(p);
+        let b = x_val(q);
+        let l: i64 = 1 << 30;
+        if a > -l && a < l && b > -l && b < l {
+            return x_handle(a * b);
+        }
+    }
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    let r = xn_mul(a, b);
+    return x_put(x, r);
+}
+
+// Truncating toward zero, as language §6.2's.
+fn x_divmod(x: XState&, p: u64, q: u64, rem: bool) -> u64 {
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    if b.d.len == 0 {
+        return x_fail(x, X_FAIL_DIVZERO);
+    }
+    var qq: u32[>..] = [];
+    var rr: u32[>..] = [];
+    mag_divmod(qq, rr, a.d, b.d);
+    if rem {
+        let r = xn_of(a.neg, rr);
+        return x_put(x, r);
+    }
+    let r = xn_of(a.neg != b.neg, qq);
+    return x_put(x, r);
+}
+
+fn x_neg(x: XState&, p: u64) -> u64 {
+    if (p & 1) == 1 {
+        return x_handle(-x_val(p));
+    }
+    let a = x_get(x, p);
+    let r = xn_negated(a);
+    return x_put(x, r);
+}
+
+fn x_cmp(x: XState&, p: u64, q: u64) -> i64 {
+    if p == q {
+        return 0;
+    }
+    if x_smalls(p, q) {
+        return if x_val(p) < x_val(q) {
+            -1
+        } else {
+            1
+        };
+    }
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    if a.neg != b.neg {
+        return if a.neg {
+            -1
+        } else {
+            1
+        };
+    }
+    let c = mag_cmp(a.d, b.d);
+    return if a.neg {
+        -c
+    } else {
+        c
+    };
+}
+
+// Infinite two's complement (proofs §4.6): a in w limbs, w > a's.
+fn x_tc(a: const Xn&, w: i64) -> u32[>..] {
+    var t: u32[>..] = [];
+    for i in 0..w {
+        t.push(if i < a.d.len {
+            a.d[i]
+        } else {
+            0
+        });
+    }
+    if a.neg {
+        var c: u64 = 1;
+        for i in 0..w {
+            let s = ((~t[i]) as u64) + c;
+            t[i] = s as! u32;
+            c = s >> 32;
+        }
+    }
+    return t;
+}
+
+fn x_untc(x: XState&, v: u32[>..]&, w: i64) -> u64 {
+    let neg = (v[w - 1] >> 31) == 1;
+    if neg {
+        var c: u64 = 1;
+        for i in 0..w {
+            let s = ((~v[i]) as u64) + c;
+            v[i] = s as! u32;
+            c = s >> 32;
+        }
+    }
+    let t = mag_norm(v);
+    let r = xn_of(neg, t);
+    return x_put(x, r);
+}
+
+fn x_bitop(x: XState&, p: u64, q: u64, op: i64) -> u64 {
+    let a = x_get(x, p);
+    let b = x_get(x, q);
+    let w = (if a.d.len > b.d.len {
+        a.d.len
+    } else {
+        b.d.len
+    }) + 1;
+    var u = x_tc(a, w);
+    let v = x_tc(b, w);
+    for i in 0..w {
+        u[i] = if op == 0 {
+            u[i] & v[i]
+        } else if op == 1 {
+            u[i] | v[i]
+        } else {
+            u[i] ^ v[i]
+        };
+    }
+    return x_untc(x, u, w);
+}
+
+fn x_not(x: XState&, p: u64) -> u64 {
+    let n = x_neg(x, p);
+    return x_sub(x, n, 3);
+}
+
+// floor(p * 2^n) for any integer n (proofs §4.6).
+fn x_shl(x: XState&, p: u64, n: u64) -> u64 {
+    if p == 1 {
+        return 1;
+    }
+    let s = x_get(x, n);
+    let big = mag_bitlen(s.d) > 40;
+    let k = if big {
+        0
+    } else {
+        mag_u64(s.d) as! i64
+    };
+    let a = x_get(x, p);
+    if !s.neg {
+        if big {
+            return x_fail(x, X_FAIL_SHIFT);
+        }
+        let t = mag_shl(a.d, k);
+        let r = xn_of(a.neg, t);
+        return x_put(x, r);
+    }
+    if !a.neg {
+        if big {
+            return 1;
+        }
+        let t = mag_shr(a.d, k);
+        let r = xn_of(false, t);
+        return x_put(x, r);
+    }
+    // floor(-m / 2^k) = -((m - 1) >> k) - 1
+    if big {
+        return x_i64(x, -1);
+    }
+    let one = mag_of_u64(1);
+    let t = mag_sub(a.d, one);
+    let t2 = mag_shr(t, k);
+    let r = xn_of(false, t2);
+    let h = x_put(x, r);
+    let nh = x_neg(x, h);
+    return x_sub(x, nh, 3);
+}
+
+fn x_shr(x: XState&, p: u64, n: u64) -> u64 {
+    let m = x_neg(x, n);
+    return x_shl(x, p, m);
+}
+
+// Machine integer types by code: 0..3 i8..i64, 4..7 u8..u64.
+fn x_in(x: XState&, p: u64, code: i64) -> bool {
+    let a = x_get(x, p);
+    if a.d.len > 2 {
+        return false;
+    }
+    let w = 8 << (code & 3);
+    let m = mag_u64(a.d);
+    let one: u64 = 1;
+    if code >= 4 {
+        return !a.neg && (w == 64 || m < (one << w));
+    }
+    if a.neg {
+        return m <= (one << (w - 1));
+    }
+    return m < (one << (w - 1));
+}
+
+// p's two's complement bits modulo 2^64 (`as!`, language §6.3).
+fn x_bits(x: XState&, p: u64) -> u64 {
+    let a = x_get(x, p);
+    let m = mag_u64(a.d);
+    if a.neg {
+        return (~m) + 1;
+    }
+    return m;
+}
+
+fn x_to(x: XState&, p: u64, code: i64) -> u64 {
+    if !x_in(x, p, code) {
+        x.fail_arg = code & 7;
+        return x_fail(x, X_FAIL_NOFIT);
+    }
+    return x_bits(x, p);
+}

@@ -24,6 +24,8 @@ import .call;
 import .bi;
 import .rz;
 import .adt;
+import .img;
+import .rel;
 
 // The core type i64.
 fn t_i64() -> i64 {
@@ -50,7 +52,8 @@ fn var_addr(vd: i64) -> i64 {
     if core::Core::vardefs()[vd].is_global {
         here();
         let da = ir::data_addr(global_data(vd), 0);
-        if is_borrowed_pool(vd) {
+        if is_borrowed_pool(vd) || is_image(core::Core::vardefs()[vd].ty) {
+            // (A pool's reference; an image's address on its stack.)
             return load64(da, 0);
         }
         return da;
@@ -71,6 +74,8 @@ fn global_data(vd: i64) -> i64 {
     var size = 0;
     if is_borrowed_pool(vd) {
         size = 16;
+    } else if is_image(t) {
+        size = 8;
     } else if is_resz(t) {
         size = resz_size(t);
     } else if is_fixed(t) {
@@ -109,6 +114,10 @@ fn place_of(n: i64) -> i64, i64 {
                 }
                 match core::Core::types()[strip(t)].kind {
                     Struct s => {
+                        if is_image(t) {
+                            let fields, ftypes = struct_fields(t);
+                            return run_field_addr(a, fields, ftypes, node.field_idx), core::at(ftypes, node.field_idx);
+                        }
                         if !is_fixed(t) && !is_frame_obj(t) {
                             unsupported("a field of a nonfixed struct");
                             return 0, 0;
@@ -117,12 +126,15 @@ fn place_of(n: i64) -> i64, i64 {
                         return addr_off(a, off), ft;
                     },
                     Variant v => {
+                        let vi = variant_of(t);
+                        let fields, ftypes = variant_fields(v.adt, vi);
+                        if is_image(t) {
+                            return run_field_addr(a, fields, ftypes, node.field_idx), core::at(ftypes, node.field_idx);
+                        }
                         if !is_fixed(t) {
                             unsupported("a field of a nonfixed variant");
                             return 0, 0;
                         }
-                        let vi = variant_of(t);
-                        let fields, ftypes = variant_fields(v.adt, vi);
                         let ft = core::at(ftypes, node.field_idx);
                         return addr_off(a, field_off(fields, ftypes, node.field_idx)), ft;
                     },
@@ -166,10 +178,20 @@ fn place_of(n: i64) -> i64, i64 {
 // place_of without its plain-reference layers.
 fn place_deref(n: i64) -> i64, i64 {
     let a0, t0 = place_of(n);
+    return deref_all(a0, t0);
+}
+
+// The place a value of type t0 at a0 refers to, through every reference
+// layer (plain, fat or relative).
+fn deref_all(a0: i64, t0: i64) -> i64, i64 {
     var a = a0;
     var t = t0;
-    while is_plain_ref(t) || is_fat_ref(t) {
-        a = load64(a, 0);
+    while is_plain_ref(t) || is_fat_ref(t) || is_rel_ref(t) {
+        a = if is_rel_ref(t) {
+            rel_load(a, t)
+        } else {
+            load64(a, 0)
+        };
         t = ref_sub(t);
     }
     return a, t;
@@ -181,9 +203,13 @@ fn place_val(n: i64) -> i64, i64 {
     var a = a0;
     var t = t0;
     let want = core::Core::nodes()[n].expr_type;
-    let wref = want >= 0 && (is_plain_ref(want) || is_fat_ref(want));
-    while (is_plain_ref(t) || is_fat_ref(t)) && !wref {
-        a = load64(a, 0);
+    let wref = want >= 0 && (is_plain_ref(want) || is_fat_ref(want) || is_rel_ref(want));
+    while (is_plain_ref(t) || is_fat_ref(t) || is_rel_ref(t)) && !wref {
+        a = if is_rel_ref(t) {
+            rel_load(a, t)
+        } else {
+            load64(a, 0)
+        };
         t = ref_sub(t);
     }
     return a, t;
@@ -192,12 +218,7 @@ fn place_val(n: i64) -> i64, i64 {
 // An array's or slice's elements and length (I64 values), from the
 // address of its storage.
 fn elems_len(a0: i64, t0: i64) -> i64, i64 {
-    var a = a0;
-    var t = t0;
-    while is_plain_ref(t) || is_fat_ref(t) {
-        a = load64(a, 0);
-        t = ref_sub(t);
-    }
+    let a, t = deref_all(a0, t0);
     let ak, sub, isarr = array_kind(t);
     if !isarr {
         if slice_sub(t) >= 0 {
@@ -208,6 +229,9 @@ fn elems_len(a0: i64, t0: i64) -> i64, i64 {
     }
     if ak == core::ArrayKind.Fixed {
         return a, k64(array_len(t));
+    }
+    if ak == core::ArrayKind.Limited && is_dyn_limited(t) {
+        return addr_off(a, 8), u32_at(a, 4);
     }
     if ak == core::ArrayKind.Limited {
         let lsz = limited_len_size(t);
@@ -268,13 +292,7 @@ fn index_place(n: i64, obj: i64, idx: i64) -> i64, i64 {
     if !core::Core::nodes()[n].nobc && !known {
         check_index(i, len, core::Core::nodes()[n].line);
     }
-    let esz = size_of(sub);
-    let off = if esz == 1 {
-        i
-    } else {
-        bin(ir::Op.Imul, i, k64(esz))
-    };
-    return bin(ir::Op.Iadd, base, off), sub;
+    return elem_at(base, i, sub), sub;
 }
 
 // The value of builtin member m (len, cap) of obj.
@@ -288,6 +306,9 @@ fn member_val(n: i64, obj: i64, m: i64) -> i64 {
     if name == "cap" {
         let ak, sub, isarr = array_kind(t);
         if isarr && ak == core::ArrayKind.Limited {
+            if is_dyn_limited(t) {
+                return coerce(u32_at(a, 0), t_i64(), core::Core::nodes()[n].expr_type);
+            }
             return coerce(k64(array_len(t)), t_i64(), core::Core::nodes()[n].expr_type);
         }
     }
@@ -300,6 +321,10 @@ fn member_val(n: i64, obj: i64, m: i64) -> i64 {
 fn val_into(n: i64, addr: i64) {
     let node = core::Core::nodes()[n];
     let et = node.expr_type;
+    if is_rel_ref(et) {
+        rel_store_node(n, et, addr);
+        return;
+    }
     let ty, sc = scalar(et);
     if sc {
         store_v(val(n), addr, 0);
@@ -341,6 +366,10 @@ fn val_into(n: i64, addr: i64) {
         },
         Call c => {
             call_into(n, addr);
+            return;
+        },
+        NullLit => {
+            zero_bytes(addr, size_of(et));
             return;
         },
         Ident i => {},
@@ -474,6 +503,7 @@ fn struct_lit_into(n: i64, t: i64, addr: i64) {
     }
     let fis = core::field_indices_of(n);
     zero_bytes(addr, size);
+    let sb = open_self(addr);
     for i in 0..core::len(fields) {
         let f = core::Core::fields()[core::at(fields, i)];
         if f.is_pad {
@@ -492,10 +522,21 @@ fn struct_lit_into(n: i64, t: i64, addr: i64) {
         let fa = addr_off(addr, field_off(fields, ftypes, i));
         store_typed(init, ft, fa);
     }
+    close_self(sb);
 }
 
 // Writes node n's value, converted to type t, at addr.
 fn store_typed(n: i64, t: i64, addr: i64) {
+    if is_rel_ref(t) {
+        rel_store_node(n, t, addr);
+        return;
+    }
+    if is_plain_ref(t) {
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        store_v(ref_arg(n), load_slot(as_, be::Ty.I64), 0);
+        return;
+    }
     let nt = operand_t(core::Core::nodes()[n].expr_type);
     if slice_sub(t) >= 0 && nt >= 0 && slice_sub(nt) < 0 && elem_type(nt) >= 0 {
         // An array where a slice goes: its elements and length.
@@ -547,6 +588,19 @@ fn array_lit_into(n: i64, t: i64, addr: i64) {
         _ => {},
     }
     if !isarr || !(ak == core::ArrayKind.Fixed || ak == core::ArrayKind.Limited) {
+        if slice_sub(t) >= 0 && fill < 0 && is_fixed(slice_sub(t)) {
+            // Its elements in a temporary of the frame (cg's
+            // gen_fixed_array_lit), the slice over them.
+            let sub2 = slice_sub(t);
+            let cnt = core::len(elems);
+            let tmp = slot(cnt * size_of(sub2));
+            for i in 0..cnt {
+                store_typed(core::at(elems, i), sub2, addr_off(slot_addr(tmp), i * size_of(sub2)));
+            }
+            store_v(slot_addr(tmp), addr, 0);
+            store_v(k64(cnt), addr, 8);
+            return;
+        }
         if slice_sub(t) >= 0 {
             unsupported("an array literal as a slice");
             return;
@@ -684,3 +738,7 @@ let GS_E_POPN: i64 = 15;
 let GS_E_RESIZEFILL: i64 = 5;
 let GS_E_RESIZENEG: i64 = 6;
 let GS_E_RESIZEDOWN: i64 = 20;
+let GS_E_ARRAYLEN: i64 = 17;
+let GS_E_ARRAYSLICE: i64 = 18;
+let GS_E_RELOFF: i64 = 2;
+let GS_E_RELNULL: i64 = 14;

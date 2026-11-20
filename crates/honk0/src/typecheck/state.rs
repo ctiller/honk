@@ -21,8 +21,8 @@ pub struct BlockMentions {
 #[derive(Debug, Clone, Default)]
 pub struct MentionCache {
     pub sym_to_id: HashMap<String, u32>,
-    pub nodes: Vec<Option<NodeMentions>>,
-    pub blocks: Vec<Option<BlockMentions>>,
+    pub nodes: HashMap<NodeId, NodeMentions>,
+    pub blocks: HashMap<NodeId, BlockMentions>,
     pub indexed_localfns: Vec<FnId>,
     pub callers_of: HashMap<u32, Vec<FnId>>,
     pub ident_fns: HashMap<u32, Vec<FnId>>,
@@ -120,7 +120,10 @@ pub struct DeclSite {
     pub vars: Vec<VarDefId>,
     pub fns: Vec<OuterFn>,
     pub local_types: Vec<LocalTypeName>,
-    pub fn_by_name: HashMap<String, Vec<OuterFn>>,
+    /// Positions in `fns`, ordered by function name and, within one name,
+    /// by position: a site can list thousands of functions, so a sorted
+    /// index takes far less room than a map of names to copies.
+    pub by_name: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]

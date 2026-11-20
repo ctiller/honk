@@ -121,7 +121,7 @@ impl<'a> TailRecursion<'a> {
             doc: String::new(),
         };
         let vd = self.stmt(kind, ln);
-        self.ast.nodes[vd].defs = vec![def];
+        self.ast.nodes[vd].defs = vec![def].into();
         vd
     }
 

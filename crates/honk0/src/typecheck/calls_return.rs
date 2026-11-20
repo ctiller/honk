@@ -518,7 +518,7 @@ impl<'a> TypeCheck<'a> {
         f.scopebase = self.scopes.len();
         f.varbase = self.vars.len();
         f.callline = c_line;
-        f.expansiontrace = self.ast.nodes[c].expansion_trace.clone();
+        f.expansiontrace = self.ast.nodes[c].expansion_trace.to_string();
         f.isfunval = true;
         f.bodyidx = self.outerbodies.len();
         self.frames.push(f);

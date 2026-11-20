@@ -333,7 +333,6 @@ impl<'a> TypeCheck<'a> {
 
     pub fn new(ast: &'a mut Ast, library: bool, nomain: bool) -> Self {
         diag_subst::ensure_tc_panic_hook();
-        let nodes_cap = ast.nodes.len();
         let temproot = ast.new_var_def("<temporary>".to_string(), Line::default());
         ast.vardefs[temproot].is_temp = true;
         ast.vardefs[temproot].depth = i32::MAX;
@@ -364,7 +363,7 @@ impl<'a> TypeCheck<'a> {
             scopes: Vec::new(),
             blockpos: Vec::new(),
             expansionsize: 0,
-            nodevals: HashMap::with_capacity(nodes_cap),
+            nodevals: HashMap::new(),
             vars: Vec::new(),
             localfns: Vec::new(),
             localfns_version: Default::default(),
@@ -483,7 +482,7 @@ impl<'a> TypeCheck<'a> {
                 tc.ast.vardefs[vd].reusable = reusable;
                 defs.push(vd);
             }
-            tc.ast.nodes[g].defs = defs;
+            tc.ast.nodes[g].defs = defs.into();
         }
 
         let init_ok = tc.check_root(
@@ -680,9 +679,10 @@ pub fn typecheck_program(ast: &mut Ast, unlowered: &Ast, library: bool, nomain: 
         let _tc = TypeCheck::new(ast, library, nomain);
         if time_passes {
             eprintln!(
-                "  typecheck pass {}: {:.1} ms",
+                "  typecheck pass {}: {:.1} ms{}",
                 pass_num,
-                t0.elapsed().as_secs_f64() * 1000.0
+                t0.elapsed().as_secs_f64() * 1000.0,
+                crate::runner::mem_status()
             );
         }
         // Check again only if something read a function as not recursive

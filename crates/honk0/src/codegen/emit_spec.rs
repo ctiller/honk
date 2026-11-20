@@ -170,7 +170,7 @@ impl<'a> CodeGen<'a> {
         while let Some(n) = stack.pop() {
             let pairs: Option<(Vec<VarDefId>, Vec<NodeId>)> = match &self.ast.nodes[n].kind {
                 NodeKind::VarDecl { inits, .. } if self.ast.nodes[n].defs.len() == inits.len() => {
-                    Some((self.ast.nodes[n].defs.clone(), inits.clone()))
+                    Some((self.ast.nodes[n].defs.to_vec(), inits.clone()))
                 }
                 NodeKind::Call { args, .. } => self.ast.nodes[n]
                     .call_info
