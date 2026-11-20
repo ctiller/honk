@@ -1,0 +1,164 @@
+// The facts be/lower records and the be/opt passes that use them, for
+// `--backend ir` and `--backend x64` (stage_ir.honk). Hidden knobs, not
+// options until spec text exists (docs/findings/optimization-levels-evidence.md):
+//   HONKC_OPT_TRUST=none|proven|all  facts used: none, proven ones (the
+//                                    default), or any tier (sorry, fuzz);
+//   HONKC_OPT_PASSES=verified|all    run only proved and validated passes,
+//                                    or every pass (the default);
+//   HONKC_OPT=0                      no be/opt at all;
+//   HONKC_FACT_CHECK=1               no be/opt; the interpreter asserts every
+//                                    fact of a trusted tier (a debug oracle);
+//   HONKC_OPT_STATS=1                what the passes did, on stderr.
+// With `--admit` every obligation is assumed (tier sorry), so `--admit`
+// with HONKC_OPT_TRUST=all is the "speed of light" configuration.
+namespace stage;
+import os;
+import core.core_all;
+import front.clone_walk;
+import proof.proof_state;
+import be.ir.ir;
+import be.ir.facts;
+import be.ir.verify;
+import be.ir.print;
+import be.opt.opt;
+import .stage_state;
+import .stage_util;
+
+// An obligation's tier as a fact tier's rank (ir::Tier: 0 sorry, 1 fuzz,
+// 2 proven): proven and checked obligations are proven; sorry, unverified
+// (`--admit`) and unimplemented ones sorry.
+fn ob_rank(t: i64) -> i64 {
+    return if t >= pr::TIER_PROVEN {
+        2
+    } else if t == pr::TIER_FUZZ {
+        1
+    } else {
+        0
+    };
+}
+
+// Per core function, the tier rank of the checks honkc closed in it: the
+// weakest of its own obligations and, through the calls and inlinings
+// its specs' bodies make, of every function it reaches (a callee's
+// `ensures` and what it rests on feed the caller's facts).
+fn fact_tiers(out: i64[>..]&) {
+    let nf = core::Core::functions().len;
+
+    out.resize(nf, 2);
+    for ob in pr::Pr::obs() {
+        let r = ob_rank(ob.tier);
+        if r == 2 {
+            continue;
+        }
+        for f in 0..nf {
+            if core::Core::functions()[f].qname == ob.fn_name && out[f] > r {
+                out[f] = r;
+            }
+        }
+    }
+    // Call edges, (caller, callee) pairs of core functions.
+    var edges: i64[>..] = [];
+    var work: i64[>..] = [];
+    for sp in 0..core::Core::fnspecs().len {
+        let s = core::spec_at(sp);
+        if !s.live || s.body < 0 {
+            continue;
+        }
+        work.push(s.body);
+        while work.len > 0 {
+            let n = work.pop();
+            var callee = -1;
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
+                callee = core::spec_at(core::Core::callinfos()[ci].spec_).sf;
+            }
+            match core::Core::nodes()[n].kind {
+                InlineBlock ib => {
+                    callee = ib.sf;
+                },
+                _ => {},
+            }
+            if callee >= 0 && callee != s.sf {
+                edges.push(s.sf);
+                edges.push(callee);
+            }
+            clone::children(n) {
+                c => work.push(c)
+            };
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for k in 0..edges.len / 2 {
+            let a = edges[2 * k];
+            let b = edges[2 * k + 1];
+            if a >= 0 && b >= 0 && a < nf && b < nf && out[b] < out[a] {
+                out[a] = out[b];
+                changed = true;
+            }
+        }
+    }
+}
+
+// The knobs: be/opt's configuration, whether be/opt runs, and whether the
+// interpreter asserts facts instead.
+fn opt_knobs() -> beopt::Config, bool, bool {
+    var cfg = beopt::Config {};
+    var t: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_TRUST", t) {
+        if t[..] == "none" {
+            cfg.facts = false;
+        } else if t[..] == "all" {
+            cfg.min = ir::Tier.Sorry;
+        }
+    }
+    var p: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_PASSES", p) && p[..] == "verified" {
+        cfg.verified_only = true;
+    }
+    var o: u8[>..] = [];
+    let off = suite::env_text("HONKC_OPT", o) && o[..] == "0";
+    var c: u8[>..] = [];
+    let check = suite::env_text("HONKC_FACT_CHECK", c) && c[..] != "0";
+    return cfg, !off && !check, check;
+}
+
+// After the lowered module verified: arms the fact check, or runs be/opt
+// and verifies again. False (with why) if the optimized module does not
+// verify or a validator failed.
+fn opt_module(why: u8[>..]&) -> bool {
+    let cfg, run, check = opt_knobs();
+    ir::Ir::fact_cfg().min = cfg.min;
+    if check {
+        ir::Ir::fact_cfg().check = true;
+        ir::Ir::fact_cfg().scratch = ir::data_named("gs_dstack");
+        ir::Ir::fact_cfg().restore = ir::data_named("gs_dtop");
+        return true;
+    }
+    if !run {
+        return true;
+    }
+    var st = beopt::Stats {};
+    beopt::optimize(cfg, st);
+    var s: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_STATS", s) {
+        Stdio::write_err(f"be/opt: folded {st.folded}, plain {st.plain}, unsigned {st.unsigned}, extends {st.extends}, dead insts {st.dead_insts}, dead blocks {st.dead_blocks}, merged {st.merged}, cse {st.cse}, hoisted {st.hoisted}, invalid {st.invalid}\n");
+    }
+    var d: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_DUMP", d) {
+        var text: u8[>..] = [];
+        ir::print_module(text);
+        Stdio::write_err(text);
+    }
+    if st.invalid > 0 {
+        format(why, f"be/opt: {st.invalid} rewrites their facts do not justify");
+        return false;
+    }
+    var errs: u8[>..] = [];
+    if ir::verify(errs) > 0 {
+        format(why, f"the optimized module does not verify:\n{errs}");
+        return false;
+    }
+    return true;
+}

@@ -1,0 +1,172 @@
+// The interpreter's assertion of facts (demand/be_ir.honk, FactCfg.check):
+// a value's facts when it is defined, an instruction's before it runs, and
+// a ReadOnly or ReadNone call's stores while it runs. A false fact makes
+// the step return RUN_FACT.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .facts;
+import .interp;
+import .interp_ops;
+
+// Whether every admitted fact of value v holds of its bits x.
+fn value_ok(m: Machine&, v: i64, x: u64) -> bool / { Ir } {
+    var f = Ir::values()[v].facts;
+    while f >= 0 {
+        let ft = Ir::facts()[f];
+        if admits(ft.tier, m.fmin) && !value_fact_holds(ft, Ir::values()[v].ty, x) {
+            m.fbad = v;
+            return false;
+        }
+        f = ft.next;
+    }
+    return true;
+}
+
+// Whether the facts of the values in run r (in Ir::lists()) hold in frame fr.
+fn values_ok(m: Machine&, fr: Frame, r: Run) -> bool / { Ir } {
+    for k in 0..r.n {
+        let v = at(r, k);
+        if Ir::values()[v].facts >= 0 && !value_ok(m, v, get(m, fr, v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether instruction n's admitted facts hold of its operands in frame fr.
+fn inst_ok(m: Machine&, fr: Frame, n: Inst) -> bool / { Ir } {
+    var f = n.facts;
+    while f >= 0 {
+        let ft = Ir::facts()[f];
+        if admits(ft.tier, m.fmin) && !inst_fact_holds(m, fr, n, ft.kind) {
+            return false;
+        }
+        f = ft.next;
+    }
+    return true;
+}
+
+// The overflow op checking n's wrapping op, or n's own.
+fn overflow_op(op: Op) -> Op {
+    return match op {
+        Iadd => Op.SaddOverflow,
+        Isub => Op.SsubOverflow,
+        Imul => Op.SmulOverflow,
+        _ => op,
+    };
+}
+
+fn inst_fact_holds(m: Machine&, fr: Frame, n: Inst, kind: FactKind) -> bool / { Ir } {
+    match kind {
+        NoWrap => {
+            if n.op == Op.Ineg {
+                return get(m, fr, at(n.args, 0)) != smin_bits(n.ty);
+            }
+            let op = overflow_op(n.op);
+            if !is_overflow(op) {
+                return true;
+            }
+            let a = get(m, fr, at(n.args, 0));
+            let b = get(m, fr, at(n.args, 1));
+            let x, o = int_overflow(op, n.ty, a, b);
+            return !o;
+        },
+        NonZero => {
+            let a = get(m, fr, at(n.args, 0));
+            let b = get(m, fr, at(n.args, 1));
+            if b == 0 {
+                return false;
+            }
+            if n.op == Op.Sdiv || n.op == Op.Srem {
+                return !(a == smin_bits(n.ty) && b == mask(n.ty, 0xffffffffffffffff));
+            }
+            return true;
+        },
+        NonNeg => {
+            let a = get(m, fr, at(n.args, 0));
+            if is_neg(n.ty, a) {
+                return false;
+            }
+            if n.op == Op.Sshr || n.op == Op.Ushr {
+                return true;
+            }
+            return !is_neg(n.ty, get(m, fr, at(n.args, 1)));
+        },
+        NoTrap => {
+            let ai = if n.op == Op.Store {
+                1
+            } else {
+                0
+            };
+            let addr = get(m, fr, at(n.args, ai)) + (n.imm as! u64);
+            return in_mem(m, addr, n.size);
+        },
+        _ => {
+            return true;
+        },
+    }
+}
+
+// The memory [lo, hi) of data object d (empty for none).
+fn data_span(m: Machine&, d: i64) -> u64, u64 / { Ir } {
+    if d < 0 || d >= m.data_at.len {
+        return 0, 0;
+    }
+    let lo = m.data_at[d] as! u64;
+    return lo, lo + (Ir::datas()[d].size as! u64);
+}
+
+// Called as function f's frame is pushed: starts watching its stores when
+// it is the outermost ReadOnly or ReadNone call.
+fn watch_call(m: Machine&, f: i64) / { Ir } {
+    if m.ro >= 0 && m.ro < m.frames.len - 1 {
+        return;
+    }
+    if !has_func_fact(f, FactKind.ReadOnly, -1, m.fmin) && !has_func_fact(f, FactKind.ReadNone, -1, m.fmin) {
+        return;
+    }
+    m.ro = m.frames.len - 1;
+    let lo, hi = data_span(m, Ir::fact_cfg().restore);
+    let base = (lo - (MEM_BASE as! u64)) as! i64;
+    let n = (hi - lo) as! i64;
+    if m.ro_snap.len < n {
+        m.ro_snap.resize(n, 0);
+    }
+    for k in 0..n {
+        m.ro_snap[k] = m.mem[base + k];
+    }
+}
+
+// Whether a store of size bytes at addr keeps the watched call's promise:
+// to its own frames, or a scratch or restored data object.
+fn store_ok(m: Machine&, addr: u64, size: i64) -> bool / { Ir } {
+    if m.ro < 0 || m.ro >= m.frames.len {
+        return true;
+    }
+    let mine = (MEM_BASE + m.frames[m.ro].sp) as! u64;
+    if addr >= mine {
+        return true;
+    }
+    let slo, shi = data_span(m, Ir::fact_cfg().scratch);
+    if addr >= slo && addr + (size as! u64) <= shi {
+        return true;
+    }
+    let rlo, rhi = data_span(m, Ir::fact_cfg().restore);
+    return addr >= rlo && addr + (size as! u64) <= rhi;
+}
+
+// Called as the watched call's frame is popped: whether the restored data
+// object holds its old bytes again.
+fn unwatch_ok(m: Machine&) -> bool / { Ir } {
+    m.ro = -1;
+    let lo, hi = data_span(m, Ir::fact_cfg().restore);
+    let base = (lo - (MEM_BASE as! u64)) as! i64;
+    for k in 0..(hi - lo) as! i64 {
+        if m.mem[base + k] != m.ro_snap[k] {
+            return false;
+        }
+    }
+    return true;
+}

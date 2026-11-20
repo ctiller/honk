@@ -12,7 +12,7 @@ implementation, measured by the acceptance suite. Inspiration: Cranelift
 checked, effect-lowered program (honkc core AST, as cg consumes it)
   -> be/lower:  AST -> IR                  (mirrors honkc/cg, per node kind)
   -> be/ir:     SSA IR, verified           (printer, interpreter for tests)
-  -> be/opt:    IR passes (later)
+  -> be/opt:    IR passes using facts: fold, dce, cse, licm (optional)
   -> be/x64, be/a64: instruction selection -> VCode (virtual registers)
   -> be/ra:     register allocation (linear scan first) -> physical regs
   -> be/x64, be/a64: encoding -> Code (bytes + relocations + labels)
@@ -35,7 +35,21 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   and offset, `stack_addr`, `sym_addr`, `call`, `call_indirect`, `return`,
   `trap`). Builder API, verifier (SSA dominance, types), a text printer and
   parser (`.clif`-like, for golden tests), and an interpreter (the oracle
-  for `be/lower` and the target pipelines).
+  for `be/lower` and the target pipelines). A fact side table (after
+  Cranelift's proof-carrying code): value ranges and known bits,
+  instruction flags (no wrap, nonzero divisor, nonnegative operands, no
+  trap), function attributes (memory effects, willreturn, nounwind,
+  per-parameter noalias and no-write), each with its evidence tier
+  (`proven`, `fuzz`, `sorry`); printed and parsed, checked by the verifier,
+  and asserted at run time by the interpreter in its fact-check mode.
+* **`be/opt`**: passes between `be/lower` and selection, each declaring its
+  status (proved, validated, unverified; "Toward proving refinement"):
+  `fold` (validated: each rewrite re-checked against the fact it used)
+  removes the checks `be/lower` emits with the facts that close them;
+  `dce`, `cse`, `licm` are unverified. Hidden knobs until spec text exists
+  (`docs/findings/optimization-levels-evidence.md`): `HONKC_OPT_TRUST=
+  none|proven|all` (default proven), `HONKC_OPT_PASSES=verified|all`,
+  `HONKC_OPT=0`, `HONKC_FACT_CHECK=1` (driver: `stage_ir_opt.honk`).
 * **`be/x64`**, **`be/a64`**: an assembler layer first (encode one machine
   instruction into `Code`, labels and fixups, relocations), then
   instruction selection from IR to VCode and emission after allocation.
@@ -61,7 +75,8 @@ compiler's `run`); every check states its oracle.
 
 | entry | oracle |
 |---|---|
-| `be/ir/test.honk` | hand-worked `; run:` lines, text round-trips |
+| `be/ir/test.honk` | hand-worked `; run:` lines (facts asserted under `; check-facts:`), text round-trips |
+| `be/opt/test.honk` | hand-worked `.opt` goldens; `; run:` lines on the interpreter before and after |
 | `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
 | `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
 | `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |
