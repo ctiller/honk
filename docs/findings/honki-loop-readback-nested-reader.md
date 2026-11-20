@@ -32,7 +32,17 @@ import os;
 The store may be a nested function's too:
 `tests/errors_tc/shrink_copy_readback_loop_nested.honk` (`keep()`,
 called after the shrink, stores `out[..]` into `h`, read as `s = h.s`
-on the next pass) is accepted.
+on the next pass) is accepted. There `out` is a captured `excl`
+reference parameter, and `honki/check/storesum.honk` (`store_from_at`,
+through `captured`) records no store for a captured reference binding:
+without a loop, `keep(); out.clear(); print(f"{h.s}");` in the same
+`emit` is accepted too, while `h.s = out[..];` in place of `keep();` is
+rejected. When the call is judged, the nested body is not yet checked,
+so its free names have no resolution to read; resolving `out` there by
+declaration (the snapshot where `keep` is declared, unless its body
+declares the name) is what the store record needs.
 
-Fix: count a call after the shrink of a nested function naming the
-local; add this under `tests/errors_tc/`.
+Fix: record a nested function's store of a view of a captured
+reference to an array as one into what the reference names; count a
+call after the shrink of a nested function naming the local; add both
+under `tests/errors_tc/`.
