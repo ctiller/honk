@@ -24,31 +24,51 @@ let GUARD: u64 = 1 << 20;
 let VA_BASE: u64 = 0x10_0000_0000;
 let HEAP_SIZE: i64 = 1 << 32;
 let MEM_MAX: i64 = 1 << 30;
-let CATCH_MAX: i64 = 64;   // GS_CATCH_MAX
+let CATCH_MAX: i64 = 64;   // GS_CATCH_MAX, per thread
+let STK_MAX: i64 = 64;   // gs_on_stack's entered at once, per thread
 let JB_SIZE: u64 = 256;
+let SLICE: i64 = 100000;   // the instructions a thread runs before the next may
 
 // What serving a call came to.
 let GO: i64 = 0;   // its results go to the registers and the stub returns
 let ENDED: i64 = 1;   // the program ended with Host.status
 let JUMPED: i64 = 2;   // the registers were set otherwise (a catch, a stack, a worker)
 
-let T_PENDING: i64 = 0;
-let T_RUNNING: i64 = 1;
-let T_DONE: i64 = 2;
+let T_PENDING: i64 = 0;   // a worker not started
+let T_RUNNABLE: i64 = 1;
+let T_BLOCKED: i64 = 2;   // waiting for what wait and warg say
+let T_DONE: i64 = 3;
+let W_THREAD: i64 = 1;   // thread warg's end
+let W_QUEUE: i64 = 2;   // a message in queue warg
+let W_TIMED: i64 = 3;   // the same, or the wait's end
 
-struct Worker {
-    entry: u64,
-    args: u64,
-    contained: bool,
-    state: i64 = 0,
+// A thread: main (0), or a worker (its id + 1). The running one's
+// registers are the simulator's and its catch depth, stacks and on-stack
+// count Host's; the others keep theirs here and in Host.t_ctx.
+struct Thread {
+    entry: u64 = 0,
+    args: u64 = 0,
+    contained: bool = false,
+    state: i64 = 1,
+    wait: i64 = 0,
+    warg: i64 = 0,
+    timed_out: bool = false,
     aborted: bool = false,
     msg: u64 = 0,
     msglen: i64 = 0,
+    ncatch: i64 = 0,
+    nstk: i64 = 0,
+    lo: u64 = 0,
+    hi: u64 = 0,
+    limit: u64 = 0,
+    caught_from: i64 = 0,   // what its last catch caught (thread-local in catch.rs)
+    caught_n: i64 = 0,
+    caught_k: i64 = 0,
+    caught_fail_k: i64 = 0,
+    caught_a0: i64 = 0,
+    caught_a1: i64 = 0,
+    caught_a2: i64 = 0,
 }
-
-// A worker running and what its start replaced (its saved registers are
-// Host.run_ctx's entry of the same index).
-struct Running { id: i64, cfloor: i64, ncatch: i64, contained: bool, lo: u64, hi: u64, limit: u64, nstk: i64 }
 
 // A message in a queue: its queue and its node (next, size, then bytes).
 struct QItem { q: i64, node: u64, taken: bool = false }
@@ -59,17 +79,18 @@ root struct Host {
     out: u8[>..] = [],
     err: u8[>..] = [],
     status: i64 = 0,
-    // Catch frames (catch.rs): per frame whether a Check one, whether its
-    // _setjmp ran, its saved registers (CTX words) and stacks (STK words).
+    // Catch frames (catch.rs), CATCH_MAX per thread from thread * CATCH_MAX:
+    // whether a Check one, whether its _setjmp ran, its saved registers
+    // (CTX words) and stacks (STK words).
     c_check: bool[>..] = [],
     c_set: bool[>..] = [],
     c_ctx: u64[>..] = [],
     c_stk: u64[>..] = [],
-    ncatch: i64 = 0,
-    cfloor: i64 = 0,   // the running thread's first frame
+    ncatch: i64 = 0,   // the running thread's
     jb_base: u64 = 0,
     caught: u8[>..] = [],   // the texts caught; the last at caught_from
     caught_from: i64 = 0,
+    caught_n: i64 = 0,
     caught_k: i64 = 0,
     caught_fail_k: i64 = 0,
     caught_a: i64[3] = [0, 0, 0],
@@ -78,7 +99,8 @@ root struct Host {
     contained: bool = false,   // whether the running thread is a contained worker
     cmsg: u8[>..] = [],   // a contained worker's failure, from cmsg_from
     cmsg_from: i64 = 0,
-    // The current stack and its limit; gs_on_stack's entered and not left.
+    // The current stack and its limit; gs_on_stack's entered and not left
+    // (STK_MAX per thread).
     lo: u64 = 0,
     hi: u64 = 0,
     limit: u64 = 0,
@@ -90,10 +112,9 @@ root struct Host {
     heap: u64 = 0,
     heap_end: u64 = 0,
     // Threads and queues.
-    ws: Worker[>..] = [],
-    run_ctx: u64[>..] = [],
-    run: Running[>..] = [],
-    nrun: i64 = 0,
+    ts: Thread[>..] = [],
+    t_ctx: u64[>..] = [],   // CTX words per thread
+    cur: i64 = 0,   // the running thread
     qlimit: i64[>..] = [],
     qcount: i64[>..] = [],
     items: QItem[>..] = [],
@@ -232,14 +253,13 @@ fn fail_kind(h: Host&, k: i64, a: i64, b: i64, c: i64) {
 
 // gs_catch_push: a frame, and the address its _setjmp names it by.
 fn catch_push(h: Host&, check: bool) -> u64 {
-    let i = h.ncatch;
-    if i < h.c_check.len {
-        h.c_check[i] = check;
-        h.c_set[i] = false;
-    } else {
-        h.c_check.push(check);
-        h.c_set.push(false);
+    let i = h.cur * CATCH_MAX + h.ncatch;
+    if h.c_check.len <= i {
+        h.c_check.resize(i + 1, false);
+        h.c_set.resize(i + 1, false);
     }
+    h.c_check[i] = check;
+    h.c_set[i] = false;
     h.ncatch++;
     return h.jb_base + (i as! u64) * JB_SIZE;
 }
@@ -250,7 +270,7 @@ fn catch_set(s: a64sim::Sim&, h: Host&, jb: u64) -> bool {
         return false;
     }
     let i = ((jb - h.jb_base) / JB_SIZE) as! i64;
-    if i >= h.ncatch {
+    if i < h.cur * CATCH_MAX || i >= h.cur * CATCH_MAX + h.ncatch {
         return false;
     }
     save_ctx(s, h.c_ctx, i * CTX);
@@ -269,18 +289,19 @@ fn catch_set(s: a64sim::Sim&, h: Host&, jb: u64) -> bool {
 // that it and an abort to the nearest Abort frame, whose _setjmp then
 // returns 1. Whether one took it.
 fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
+    let base = h.cur * CATCH_MAX;
     var at = -1;
     if h.kind != 0 {
-        var i = h.ncatch - 1;
-        while i >= h.cfloor && at < 0 {
+        var i = base + h.ncatch - 1;
+        while i >= base && at < 0 {
             if h.c_check[i] {
                 at = i;
             }
             i--;
         }
     }
-    var j = h.ncatch - 1;
-    while j >= h.cfloor && at < 0 {
+    var j = base + h.ncatch - 1;
+    while j >= base && at < 0 {
         if !h.c_check[j] {
             at = j;
         }
@@ -292,6 +313,7 @@ fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
         return false;
     }
     h.caught_from = h.caught.len;
+    h.caught_n = msg.len;
     h.caught.append(msg);
     h.caught_k = if h.c_check[at] {
         kind
@@ -302,7 +324,7 @@ fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
     for k in 0..3 {
         h.caught_a[k] = h.args[k];
     }
-    h.ncatch = at;
+    h.ncatch = at - base;
     load_ctx(s, h.c_ctx, at * CTX);
     h.lo = h.c_stk[at * STK];
     h.hi = h.c_stk[at * STK + 1];
@@ -345,8 +367,7 @@ fn fail(s: a64sim::Sim&, h: Host&, msg: const u8[:], file: u64, line: u64) -> i6
     if h.contained {
         h.cmsg_from = h.cmsg.len;
         h.cmsg.append(t);
-        end_worker(s, h, true);
-        return JUMPED;
+        return end_thread(s, h, true);
     }
     h.err.append("honk runtime error: ");
     h.err.append(t);
@@ -377,15 +398,21 @@ fn on_stack(s: a64sim::Sim&, h: Host&, budget: i64, f: u64, arg: u64) -> i64 {
         h.status = EXIT_RUNTIME_ERROR;
         return ENDED;
     }
+    if h.nstk >= STK_MAX {
+        h.err.append("honk runtime error: a64 host: too many programs with stack(n) entered at once\n");
+        h.status = EXIT_RUNTIME_ERROR;
+        return ENDED;
+    }
     let total = (page + (HEADROOM as! i64) + need + page - 1) / page * page;
     let base = take_va(s, h, total, page);
-    save_ctx(s, h.stk_ctx, h.nstk * CTX);
-    if h.stk_save.len < (h.nstk + 1) * 3 {
-        h.stk_save.resize((h.nstk + 1) * 3, 0);
+    let e = h.cur * STK_MAX + h.nstk;
+    save_ctx(s, h.stk_ctx, e * CTX);
+    if h.stk_save.len < (e + 1) * 3 {
+        h.stk_save.resize((e + 1) * 3, 0);
     }
-    h.stk_save[h.nstk * 3] = h.lo;
-    h.stk_save[h.nstk * 3 + 1] = h.hi;
-    h.stk_save[h.nstk * 3 + 2] = h.limit;
+    h.stk_save[e * 3] = h.lo;
+    h.stk_save[e * 3 + 1] = h.hi;
+    h.stk_save[e * 3 + 2] = h.limit;
     h.nstk++;
     h.lo = base + (page as! u64);
     h.hi = base + (total as! u64);
@@ -400,10 +427,11 @@ fn on_stack(s: a64sim::Sim&, h: Host&, budget: i64, f: u64, arg: u64) -> i64 {
 // The thunk of the innermost gs_on_stack returned: its call returns.
 fn leave_stack(s: a64sim::Sim&, h: Host&) {
     h.nstk--;
-    load_ctx(s, h.stk_ctx, h.nstk * CTX);
-    h.lo = h.stk_save[h.nstk * 3];
-    h.hi = h.stk_save[h.nstk * 3 + 1];
-    h.limit = h.stk_save[h.nstk * 3 + 2];
+    let e = h.cur * STK_MAX + h.nstk;
+    load_ctx(s, h.stk_ctx, e * CTX);
+    h.lo = h.stk_save[e * 3];
+    h.hi = h.stk_save[e * 3 + 1];
+    h.limit = h.stk_save[e * 3 + 2];
 }
 
 // --- the run --------------------------------------------------------------------------------
@@ -455,7 +483,8 @@ fn run_program(elf: const u8[:], fs: const i64[:], fuel: i64, out: u8[>..]&, err
     h.limit = h.lo + HEADROOM;
     h.heap = take_va(s, h, HEAP_SIZE, 0);
     h.heap_end = h.heap + (HEAP_SIZE as! u64);
-    h.jb_base = take_va(s, h, CATCH_MAX * (JB_SIZE as! i64), 0);
+    h.jb_base = take_va(s, h, 1 << 32, 0);   // (only named, never touched)
+    h.ts.push(Thread {});
     var xs = lower::XState {};
     s.r[a64sim::R_PC] = entry;
     s.r[a64sim::R_SP] = h.hi;
@@ -466,7 +495,18 @@ fn run_program(elf: const u8[:], fs: const i64[:], fuel: i64, out: u8[>..]&, err
             crash(s, h, "out of fuel");
             break;
         }
-        let r = a64sim::proceed(s, left);
+        let r = a64sim::proceed(s, if left < SLICE {
+            left
+        } else {
+            SLICE
+        });
+        if r == a64sim::OUT_FUEL && left > SLICE {
+            // The thread's slice is over: the next that can run runs.
+            if h.ts.len > 1 {
+                yield_now(s, h);
+            }
+            continue;
+        }
         if r == a64sim::OUT_HOST {
             if host_call(s, h, xs) == ENDED {
                 break;
@@ -482,8 +522,10 @@ fn run_program(elf: const u8[:], fs: const i64[:], fuel: i64, out: u8[>..]&, err
                 leave_stack(s, h);
                 continue;
             }
-            if s.r[a64sim::R_PC] == THREAD_RET && h.nrun > 0 {
-                end_worker(s, h, false);
+            if s.r[a64sim::R_PC] == THREAD_RET && h.cur > 0 {
+                if end_thread(s, h, false) == ENDED {
+                    break;
+                }
                 continue;
             }
             crash(s, h, "a return to no frame");
