@@ -6,7 +6,8 @@ argument names where the callee stores that reference parameter itself
 (by `.=`, as `&` of it, or as a literal's field declared a reference or
 optional), but not a call in a recursive cycle (the callee reaching
 the caller by the calls written in them) whose store the cycle store
-rule judges, which gets that rule's error (§7.8). Language §9.2
+rule judges, which gets that rule's error (§7.8); a narrowed optional
+argument is judged at what it names. Language §9.2
 (`docs/design/language/09.2-roots-and-depth-check.md`: Store;
 parameters inherit roots from each call site) settles each rejection
 this gives; only `tests/errors_tc/cycle_read_through_local.honk` pins
