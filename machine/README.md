@@ -75,6 +75,32 @@ model's outcome the right one:
   Refinement needs that for *every* machine tape, which is why the fuzzer
   samples many `t_m` and searches for a matching `t_h` for each.
 
+## Evidence: fuzz cases checked in and proved
+
+The fuzz cases the campaign keeps are checked in as evidence, in
+`machine/<arch>/evidence/<id>.honk`. That covers every instruction form at
+least once, every undefined-result case, the faults, and every shrunk
+regression. Each file holds:
+
+* the program's bytes;
+* its initial state;
+* the observed final state: the CPU's on this machine for x86-64, and for
+  now the `honkc/be/a64` simulator's for aarch64;
+* a `proof` that a tape exists, proved with the witness the fuzzer found:
+
+```honk
+proof case_0042() exists t: u64[], x64m::run(CODE, INIT, t, FUEL) == OBSERVED
+    by { use [1, 0, 1]; };
+```
+
+So the model takes its tape as data and has no capabilities. Proofs may
+call executable functions with their `honki` meaning (proofs §4.1), and
+`use e;` proves `exists` (proofs §4.1). What is left after `use` is a
+closed obligation, which honkc's automation decides by evaluating it. Each
+case is then a checked theorem about the model rather than a log line.
+Rerunning the fuzzer against the CPU regenerates the observations and
+checks them again.
+
 ## Toward the refinement proof
 
 The statement: for every program the checker accepts, every machine tape

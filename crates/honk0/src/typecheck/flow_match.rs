@@ -267,9 +267,15 @@ impl<'a> TypeCheck<'a> {
                             }
                         }
                         if self.class_of(enum_ty) == SizeClass::Resizable {
-                            let msg = format!(
-                                "cannot bind the payload of resizable {en_name} by reference: a whole assignment may replace its variant (§3.5); bind by value: {vi0_name} {pat_binder}"
-                            );
+                            let msg = if self.has_rel_ref_t(vt, false) {
+                                format!(
+                                    "cannot bind the payload of resizable {en_name} by reference: a whole assignment may replace its variant (§3.5); the payload of {vi0_name} holds self-relative references, which a copy does not keep (§3.9), so it cannot be bound: match {vi0_name} without a binder"
+                                )
+                            } else {
+                                format!(
+                                    "cannot bind the payload of resizable {en_name} by reference: a whole assignment may replace its variant (§3.5); bind by value: {vi0_name} {pat_binder}"
+                                )
+                            };
                             match binder_at {
                                 Some(l) => self.error_line(l, msg),
                                 None => self.error(arm_body, msg),
@@ -283,9 +289,16 @@ impl<'a> TypeCheck<'a> {
                         }
                     } else {
                         if self.has_rel_ref_t(vt, false) {
-                            let msg = format!(
-                                "payload of {vi0_name} contains self-relative references; bind it by reference (&{pat_binder})"
-                            );
+                            let msg = if self.class_of(enum_ty) == SizeClass::Resizable {
+                                let en_name = self.ast.enums[en].name.clone();
+                                format!(
+                                    "payload of {vi0_name} contains self-relative references, which a copy does not keep (§3.9), and resizable {en_name} binds its payloads only by value (§3.5, §8.1), so it cannot be bound: match {vi0_name} without a binder"
+                                )
+                            } else {
+                                format!(
+                                    "payload of {vi0_name} contains self-relative references; bind it by reference (&{pat_binder})"
+                                )
+                            };
                             match binder_at {
                                 Some(l) => self.error_line(l, msg),
                                 None => self.error(arm_body, msg),

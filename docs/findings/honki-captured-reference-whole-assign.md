@@ -16,7 +16,13 @@ captured references name. honki accepts both reject cases:
 
 Retargeting `gs` in main (`gs .= spare;` in place of `aim()`) is
 accepted too, so the miss is at `fill`'s call: what `gs` names there is
-not judged against the whole assignment `fill` makes. Fix: at a call of
+not judged against the whole assignment `fill` makes. So is a nested
+shrink with `gs` used after the call, which needs a reject case: `fn
+fill() { spare.clear(); }`, `gs .= spare; fill(); print(f"{gs[0].v}");`
+(with `spare.clear();` written in main, honki rejects: "it borrows it
+whole"); `nested_shrink` (`honki/check/nestsum.honk`) does not take a
+reference to the whole array as a borrow, as `whole_borrows`
+(`honki/check/shrinks.honk`) does for a direct shrink. Fix: at a call of
 a nested function that assigns a captured array whole, count each
 captured reference its callees read or grow through as a use of what
 that reference names at the call.
