@@ -16,7 +16,6 @@ binder of that payload an error, not the declaration. The `_generic`
 and `_nested` programs never bind it: they print `bad` (variant `B`)
 and `Doc.Empty`. `honki run` accepts both and prints `B { [1] }` and
 `Doc.Empty`; `honki/` has no such rejection.
-`docs/findings/honki-assigned-literal-location.md` assumes the rule.
 
 Options: state the declaration-site rejection in §3.5/§3.9 (the cases
 stand; the generic one needs per-instance wording), or leave the error

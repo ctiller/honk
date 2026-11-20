@@ -10,6 +10,7 @@ import .nested;
 import .instances;
 
 let P_NULL: i64 = -4;   // what null points into (pool_of)
+let P_PARAM: i64 = -16;   // P_PARAM - p: what plain reference parameter p's calls give it (pool_of)
 
 // A reference v stored into storage relative to pool `code` (language
 // §3.9): it must point into that pool. What v is rooted at is judged where
@@ -25,6 +26,11 @@ fn into_pool(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, code: i64) {
         flow_link(g, a, src, v, code);
     }
     if at == -1 || at == P_NULL || at == code {
+        return;
+    }
+    // (what the calls give a plain reference parameter, judged at each)
+    if at <= P_PARAM {
+        add_pool_requirement(g, g.cur, P_PARAM - at, v, code);
         return;
     }
     var m: u8[>..] = [];
@@ -220,6 +226,20 @@ fn pool_of(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, code: i64, depth: 
     match a.nodes[x].e {
         Ident _ => {
             let k = scope_of(g, x);
+            // (a generic instance's plain reference: a parameter, what its
+            // calls give it; a let reference bound to one, the same)
+            let p = plain_param(g, a, src, g.cur, k);
+            if p >= 0 {
+                return P_PARAM - p;
+            }
+            if k >= 0 && g.scopes[k].is_ref && !g.scopes[k].mutable && g.scopes[k].rinit >= 0 && g.cur >= 0 && g.fns[g.cur].tmpl >= 0 {
+                let r = pool_of(g, a, src, g.scopes[k].rinit, code, depth + 1);
+                return if r <= P_PARAM {
+                    r
+                } else {
+                    -1
+                };
+            }
             if k >= 0 && !g.scopes[k].mutable && !g.scopes[k].is_ref && g.scopes[k].init >= 0 {
                 return pool_of(g, a, src, g.scopes[k].init, code, depth + 1);
             }
@@ -227,6 +247,140 @@ fn pool_of(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, code: i64, depth: 
         _ => {},
     }
     return at;
+}
+
+// The parameter of generic instance f that scope k (this function's, or
+// -1) is, when declared with a type parameter bound to a pool-relative
+// reference: it holds the plain reference its caller gives (§3.9, generic
+// code operates on plain references); else -1.
+fn plain_param(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, k: i64) -> i64 {
+    if f < 0 || k < 0 || g.fns[f].tmpl < 0 || g.fns[f].decl < 0 {
+        return -1;
+    }
+    let fi = g.fns[f];
+    // (the parameters are the function's first scopes, call.honk)
+    let p = k - g.sfloor;
+    if p < 0 || p >= fi.n || g.pinfo[fi.first + p].name != g.scopes[k].name || g.scopes[k].depth != 1 {
+        return -1;
+    }
+    let pt = g.pinfo[fi.first + p].ty;
+    if pt < 0 || (g.types[pt].k != TK.Ref && g.types[pt].k != TK.Opt) || g.types[pt].d <= 0 {
+        return -1;
+    }
+    return if type_param_named(g, a, src, f, p) {
+        p
+    } else {
+        -1
+    };
+}
+
+// Whether function f's parameter p is declared with one of f's own type
+// parameters, by name.
+fn type_param_named(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, p: i64) -> bool {
+    match a.decls[g.fns[f].decl].d {
+        Fn d => {
+            if p >= d.f.params.n {
+                return false;
+            }
+            let tn = a.params[hast::at(a, d.f.params, p)].ty;
+            if tn < 0 {
+                return false;
+            }
+            match a.types[tn].t {
+                Named n => {
+                    if n.name.parts != 1 || n.args.n > 0 {
+                        return false;
+                    }
+                    for i in 0..d.f.generics.n {
+                        if same_name(a, src, a.generics[hast::at(a, d.f.generics, i)].name, n.name.tok) {
+                            return true;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn add_pool_requirement(g: Prog&, f: i64, p: i64, v: i64, code: i64) {
+    var i = 0;
+    while i < g.plreq.len {
+        if g.plreq[i] == f && g.plreq[i + 1] == p && g.plreq[i + 3] == code {
+            return;
+        }
+        i += 4;
+    }
+    g.plreq.push(f);
+    g.plreq.push(p);
+    g.plreq.push(v);
+    g.plreq.push(code);
+}
+
+// Call e of f, from the function being checked: what each plain
+// reference parameter of f's is given points into (pool_of).
+fn note_pool_args(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, nargs: i64) {
+    if failed(g) || g.cur < 0 || f < 0 || g.fns[f].tmpl < 0 || g.fns[f].decl < 0 {
+        return;
+    }
+    let fi = g.fns[f];
+    let extra = if recv >= 0 {
+        1
+    } else {
+        0
+    };
+    for k in 0..nargs + extra {
+        if k >= fi.n {
+            break;
+        }
+        let pt = g.pinfo[fi.first + k].ty;
+        if pt < 0 || (g.types[pt].k != TK.Ref && g.types[pt].k != TK.Opt) || g.types[pt].d <= 0 || !type_param_named(g, a, src, f, k) {
+            continue;
+        }
+        let x = if k < extra {
+            recv
+        } else {
+            hast::at(a, args, k - extra)
+        };
+        g.plarg.push(f);
+        g.plarg.push(k);
+        g.plarg.push(pool_of(g, a, src, x, g.types[pt].d, 0));
+        g.plarg.push(g.cur);
+    }
+}
+
+// Every pool-relative store of a plain reference parameter against what
+// the calls give it: a reference into another pool is reported at the
+// store, and one the caller's own such parameter gives is judged at its
+// calls (§3.9).
+fn pool_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.plreq.len && !failed(g) {
+        let f = g.plreq[i];
+        let p = g.plreq[i + 1];
+        let v = g.plreq[i + 2];
+        let code = g.plreq[i + 3];
+        i += 4;
+        var c = 0;
+        while c < g.plarg.len && !failed(g) {
+            let ap = g.plarg[c + 2];
+            let caller = g.plarg[c + 3];
+            let mine = g.plarg[c] == f && g.plarg[c + 1] == p;
+            c += 4;
+            if !mine || ap == -1 || ap == P_NULL || ap == code {
+                continue;
+            }
+            if ap <= P_PARAM {
+                add_pool_requirement(g, caller, P_PARAM - ap, v, code);
+                continue;
+            }
+            var m: u8[>..] = [];
+            pool_msg(g, a, src, code, m);
+            error(g, a.nodes[v].pos, m);
+        }
+    }
 }
 
 // Two branches' pools: one that is not `code` wins (it may be taken), null

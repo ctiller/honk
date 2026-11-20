@@ -16,3 +16,12 @@ Open: through `t: Nest&` (or `a`) the storage root is the caller's, which may ho
 `Node`s outside `t.nodes` that a link in `t.links` reaches (§3.9 "same
 enclosing array or storage root"), so honk0's acceptance there may be the
 defect; the nested local form has no such doubt.
+honki also rejects a link a `let` loads from a local array's element,
+`let n = nodes[0].next; if n { print(f"{nodes.index_of(n)}"); }` with
+`var nodes: Node[>..]` and `struct Node { v: i64, next: Node&<u8>? }`
+("rooted at n"), while `let n = &nodes[0].next;` there is accepted
+(`tests/codegen/relative_reference_of.honk`). §3.9 settles both local
+forms (the link points within the local's own storage root), but no
+case pins them: an ok case for each (`o.n` and `nodes[0].next`), and a
+reject case with the link read out of another local, are needed before
+honki changes.
