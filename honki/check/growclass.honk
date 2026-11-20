@@ -1,0 +1,211 @@
+// Two reference parameters a call site passes one array to, or arrays it
+// cannot tell apart, may be one array (language §9.6: such borrows "may
+// alias their owner and each other"), so growth through one while a value
+// is built in the other is growth during construction (§1.3(4), §4.2),
+// judged once every call is seen (postuse.honk, judge_grow).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .places;
+import .shrinks;
+import .storesum;
+
+// The storages argument x may name onto out (depth, name pairs): a local
+// or a reference's target, a holder's records for a reference read out of
+// its field (§9.5 read-back rule 2), each branch's for a conditional
+// (§4.1); false where not known.
+fn arg_roots(g: Prog&, a: hast::Ast&, x: i64, out: i64[>..]&) -> bool {
+    let y = strip_excl(a, x);
+    match a.nodes[y].e {
+        If b => {
+            return b.else_b >= 0 && arg_roots(g, a, b.then_b, out) && arg_roots(g, a, b.else_b, out);
+        },
+        Block b => {
+            return b.tail >= 0 && arg_roots(g, a, b.tail, out);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if !arg_roots(g, a, a.arms[hast::at(a, m.arms, i)].body, out) {
+                    return false;
+                }
+            }
+            return m.arms.n > 0;
+        },
+        _ => {},
+    }
+    let pr = place_root(a, y);
+    let k = if pr >= 0 {
+        scope_of(g, pr)
+    } else {
+        -1
+    };
+    if k < 0 {
+        return false;
+    }
+    let s = g.scopes[k];
+    if pr == y {
+        if !s.is_ref {
+            out.push(s.depth);
+            out.push(s.name);
+            return true;
+        }
+    } else {
+        // (a reference field of a local holder: what its records name)
+        match a.nodes[y].e {
+            Dot d => {
+                if d.obj != pr || !g.nref[y] || s.is_ref {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+    let n = out.len;
+    if s.rname >= 0 {
+        out.push(s.rdepth);
+        out.push(s.rname);
+    }
+    if s.rname2 >= 0 {
+        out.push(s.rdepth2);
+        out.push(s.rname2);
+    }
+    var q = s.xr;
+    while q >= 0 {
+        out.push(g.xroots[q]);
+        out.push(g.xroots[q + 1]);
+        q = g.xroots[q + 2];
+    }
+    return out.len > n;
+}
+
+// Call e of f (recv, args): the storages each reference parameter's
+// argument may name (Prog.galias records: length, parameter, call, caller,
+// then depth, name pairs).
+fn note_alias_args(g: Prog&, a: hast::Ast&, e: i64, f: i64, recv: i64, args: hast::List) {
+    if g.rs_at != g.cur || g.cur < 0 {
+        return;
+    }
+    let fi = g.fns[f];
+    for i in 0..fi.n {
+        let pt = g.pinfo[fi.first + i].ty;
+        let x = arg_at(a, recv, args, i);
+        if x < 0 || pt < 0 || g.types[pt].k != TK.Ref {
+            continue;
+        }
+        var rs: i64[>..] = [];
+        if !arg_roots(g, a, x, rs) {
+            continue;
+        }
+        g.galias.push(4 + rs.len);
+        g.galias.push(fi.first + i);
+        g.galias.push(e);
+        g.galias.push(g.cur);
+        g.galias.append(rs[..]);
+    }
+}
+
+// The parameter of function f named xn (a token's name), as a Prog.pinfo
+// index, or -1.
+fn named_param(g: Prog&, f: i64, xn: i64) -> i64 {
+    for p in g.fns[f].first..g.fns[f].first + g.fns[f].n {
+        if g.pinfo[p].name == xn {
+            return p;
+        }
+    }
+    return -1;
+}
+
+// Whether a call may pass reference parameters px and py of one function
+// one array: 2 where a call passes both the same one storage, 1 where
+// they may be one, else 0 (a call none of whose arguments are known
+// passes distinct ones, as before any call is seen). seen: the pairs
+// asked already (a recursive cycle adds none).
+fn param_alias(g: Prog&, px: i64, py: i64, seen: i64[>..]&) -> i64 {
+    var i = 0;
+    while i + 1 < seen.len {
+        if seen[i] == px && seen[i + 1] == py {
+            return 0;
+        }
+        i += 2;
+    }
+    seen.push(px);
+    seen.push(py);
+    var best = 0;
+    var j = 0;
+    while j < g.galias.len {
+        if g.galias[j + 1] == px {
+            var k = 0;
+            while k < g.galias.len {
+                if g.galias[k + 1] == py && g.galias[k + 2] == g.galias[j + 2] {
+                    let c = pair_alias(g, j, k, seen);
+                    if c > best {
+                        best = c;
+                    }
+                }
+                k += g.galias[k];
+            }
+        }
+        j += g.galias[j];
+    }
+    return best;
+}
+
+// One call's records j and k (Prog.galias), as param_alias judges them.
+fn pair_alias(g: Prog&, j: i64, k: i64, seen: i64[>..]&) -> i64 {
+    let one = g.galias[j] == 6 && g.galias[k] == 6;
+    let caller = g.galias[j + 3];
+    var best = 0;
+    var p = j + 4;
+    while p < j + g.galias[j] {
+        var q = k + 4;
+        while q < k + g.galias[k] {
+            let d1 = g.galias[p];
+            let n1 = g.galias[p + 1];
+            let d2 = g.galias[q];
+            let n2 = g.galias[q + 1];
+            var c = 0;
+            if d1 == d2 && n1 == n2 {
+                c = if one {
+                    2
+                } else {
+                    1
+                };
+            }
+            // (two of the caller's reference parameters: as its calls pass them)
+            else if d1 == 0 && d2 == 0 && caller >= 0 {
+                let cx = named_param(g, caller, n1);
+                let cy = named_param(g, caller, n2);
+                if cx >= 0 && cy >= 0 {
+                    c = param_alias(g, cx, cy, seen);
+                    if c == 2 && !one {
+                        c = 1;
+                    }
+                }
+            }
+            if c > best {
+                best = c;
+            }
+            q += 2;
+        }
+        p += 2;
+    }
+    return best;
+}
+
+// Whether the function whose construction is judged (Prog.gfn) may be
+// passed one array for its reference parameters named xn (under
+// construction) and yn (grown): as param_alias.
+fn gf_alias(g: Prog&, xn: i64, yn: i64) -> i64 {
+    if g.gfn < 0 {
+        return 0;
+    }
+    let px = named_param(g, g.gfn, xn);
+    let py = named_param(g, g.gfn, yn);
+    if px < 0 || py < 0 {
+        return 0;
+    }
+    var seen: i64[>..] = [];
+    return param_alias(g, px, py, seen);
+}
