@@ -20,3 +20,9 @@ store rule and forwarded parameters
   rejected there as that case's `r` is: a push's result is rooted where
   its array is (§3.3) and `left_node` is not passed on. Needs reject
   cases.
+* `tests/errors_tc/cycle_read_through_global.honk` with main also
+  declaring `var outer: Node..[>..] = [];` and `var c0 = Ctx { depth: 0,
+  nodes: outer };` beside `keep`, and calling `expr(c0)` where it calls
+  `expr(c)`, is accepted: `expr`'s parameter `c` is not main's inner `c`
+  (§7.5), and the node kept lies in `outer`, declared in `keep`'s block
+  (§9.2 Store). Needs an ok case.

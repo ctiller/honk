@@ -1,4 +1,4 @@
-# honki misses three recursive-cycle store judgments
+# honki misses two recursive-cycle store judgments
 
 Language §7.8 (`docs/design/language/07.8-recursion.md`) and §9.2
 (`docs/design/language/09.2-roots-and-depth-check.md`) reject these
@@ -19,12 +19,7 @@ Language §7.8 (`docs/design/language/07.8-recursion.md`) and §9.2
   (`honki/check/retterms.honk`) roots `rest(c, mine)` at `mine`;
   removing the store at 25:55, the call to `expr` in `rest`, or binding
   `made` with `var` leaves that error.
-* `cycle_read_through_global` (expects 25:13, "rooted at left_node"):
-  rejected first at 21:25, "rooted at nodes". Renaming `expr`'s
-  parameter `c`, or main's `c`, gives the expected error: a nested
-  body's parameter is read as the caller's variable of its name.
 
 Fix: record a store from what a parameter leads to into what it leads
 to, judged at a call by the storages its argument's records name; root a
-pushed element returned through a local at the array's parameter; read
-a nested body's names by declaration.
+pushed element returned through a local at the array's parameter.
