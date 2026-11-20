@@ -1,0 +1,703 @@
+// A64 emission of one VCode instruction (demand/be_a64_isel.honk), its
+// operands in the registers ra gave them. Pseudo-instructions expand to
+// their sequences here; X16 and X17 are free inside one instruction.
+namespace a64;
+import binary;
+import demand.be_a64;
+import demand.be_a64_isel;
+import demand.be_ir;
+import be.types;
+import demand.be_ra;
+import .isel;
+import .emit;
+
+// The hardware register of operand k of instruction i.
+fn opr(vc: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> i64 {
+    let at = o.allocs[vc.insns[i].op_start + k];
+    if ra::is_slot(at) {
+        abort("a64: an operand in a spill slot");
+    }
+    return hw(at);
+}
+
+// Sets the flags for m's comparison, whose operands start at operand k.
+fn emit_cmp(m: MInst, vc: const ra::Func&, o: const ra::Out&, i: i64, k: i64) / { Asm } {
+    match m.ck {
+        Reg => {
+            let a = opr(vc, o, i, k);
+            let b = opr(vc, o, i, k + 1);
+            emit(if m.cext_on {
+                subs_ext(m.cw, 31, a, b, m.cext, 0)
+            } else {
+                cmp_reg(m.cw, a, b)
+            });
+        },
+        Imm => {
+            let a = opr(vc, o, i, k);
+            emit(if m.cimm >= 0 {
+                cmp_imm(m.cw, a, m.cimm, false)
+            } else {
+                cmn_imm(m.cw, a, 0 - m.cimm, false)
+            });
+        },
+        Test => {
+            let a = opr(vc, o, i, k);
+            emit(if m.cimm != 0 {
+                tst_imm(m.cw, a, m.cimm as! u64)
+            } else {
+                cmp_imm(m.cw, a, 0, false)
+            });
+        },
+        FReg => {
+            emit(fcmp(m.cfs, opr(vc, o, i, k), opr(vc, o, i, k + 1)));
+        },
+        FZero => {
+            emit(fcmp_zero(m.cfs, opr(vc, o, i, k)));
+        },
+        None => {},
+    }
+}
+
+// How many operands m's comparison has.
+fn cmp_count(m: MInst) -> i64 {
+    return match m.ck {
+        None => 0,
+        Reg => 2,
+        FReg => 2,
+        _ => 1,
+    };
+}
+
+// Whether m's comparison is a register against zero (CBZ/CBNZ for a branch).
+fn is_zero_test(m: MInst) -> bool {
+    return m.ck == CmpKind.Test && m.cimm == 0;
+}
+
+// Branches to l when m's condition holds; its operands start at operand k.
+fn branch_if(em: Em&, m: MInst, vc: const ra::Func&, o: const ra::Out&, i: i64, k: i64, l: i64) / { Asm } {
+    if is_zero_test(m) {
+        cbzr(em, m.cc == Cond.Ne, m.cw, opr(vc, o, i, k), l);
+        return;
+    }
+    emit_cmp(m, vc, o, i, k);
+    cbr(em, m.cc, l);
+    if m.cc2 != Cond.Al {
+        cbr(em, m.cc2, l);
+    }
+}
+
+// The float with bits x into V rd at fs: FMOV (immediate), FMOV from XZR
+// for +0.0, else through X17.
+fn fconst(fs: FSz, rd: i64, x: u64) / { Asm } {
+    let k = fp_imm8(x, fs);
+    if k >= 0 {
+        emit(fmov_imm(fs, rd, k));
+    } else if x == 0 {
+        emit(fmov_from_gpr(fs, rd, 31));
+    } else {
+        mov_imm(if fs == FSz.S {
+            Width.W
+        } else {
+            Width.X
+        }, 17, x);
+        emit(fmov_from_gpr(fs, rd, 17));
+    }
+}
+
+// The bits of x at fs.
+fn fbits(fs: FSz, x: f64) -> u64 {
+    return if fs == FSz.S {
+        ::binary::bits_of_f32(x as f32)
+    } else {
+        ::binary::bits_of_f64(x)
+    };
+}
+
+// 2^k.
+fn pow2f(k: i64) -> f64 {
+    var r = 1.0;
+    for j in 0..k {
+        r *= 2.0;
+    }
+    return r;
+}
+
+// The low n bits set (n in 1..64).
+fn low_ones(n: i64) -> u64 {
+    return if n >= 64 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        ((1 as u64) << (n as! u64)) - 1
+    };
+}
+
+fn emit_inst(em: Em&, vc: const ra::Func&, vf: const VFunc&, o: const ra::Out&, syms: const i64[:], i: i64) / { Asm } {
+    let m = vf.insts[i];
+    match m.op {
+        Args => {},
+        LoadArg => {
+            mem_op(true, m.acc, opr(vc, o, i, 0), 29, 16 + m.imm);
+        },
+        Ret => {
+            epilogue(em);
+        },
+        Move => {
+            let rd = opr(vc, o, i, 0);
+            let rn = opr(vc, o, i, 1);
+            if rd != rn {
+                emit(if vc.classes[vc.ops[vc.insns[i].op_start].vreg] == ra::Class.Float {
+                    fmov(FSz.D, rd, rn)
+                } else {
+                    mov_reg(Width.X, rd, rn)
+                });
+            }
+        },
+        MovImm => {
+            mov_imm(m.w, opr(vc, o, i, 0), m.imm as! u64);
+        },
+        FImm => {
+            fconst(m.fs, opr(vc, o, i, 0), m.imm as! u64);
+        },
+        Alu3 => {
+            emit(alu3(m.alu, m.w, opr(vc, o, i, 0), opr(vc, o, i, 1), opr(vc, o, i, 2)));
+        },
+        AluImm => {
+            emit(alu_imm(m.alu, m.w, opr(vc, o, i, 0), opr(vc, o, i, 1), m.imm));
+        },
+        Alu2 => {
+            let rd = opr(vc, o, i, 0);
+            let rn = opr(vc, o, i, 1);
+            match m.alu {
+                Neg => emit(neg(m.w, rd, rn)),
+                Mvn => emit(mvn(m.w, rd, rn)),
+                Clz => emit(clz(m.w, rd, rn)),
+                Rbit => emit(rbit(m.w, rd, rn)),
+                _ => {
+                    emit(cmp_imm(m.w, rn, 0, false));
+                    emit(cneg(m.w, rd, rn, Cond.Lt));
+                },
+            }
+        },
+        Alu4 => {
+            let rd = opr(vc, o, i, 0);
+            emit(if m.alu == Alu.Madd {
+                madd(m.w, rd, opr(vc, o, i, 1), opr(vc, o, i, 2), opr(vc, o, i, 3))
+            } else {
+                msub(m.w, rd, opr(vc, o, i, 1), opr(vc, o, i, 2), opr(vc, o, i, 3))
+            });
+        },
+        Ext => {
+            emit_ext(m, opr(vc, o, i, 0), opr(vc, o, i, 1));
+        },
+        Bits => {
+            emit_bits(m, opr(vc, o, i, 0), opr(vc, o, i, 1), if m.alu == Alu.Popcnt {
+                opr(vc, o, i, 2)
+            } else {
+                -1
+            });
+        },
+        CSet => {
+            let rd = opr(vc, o, i, 0);
+            emit_cmp(m, vc, o, i, 1);
+            emit(cset(m.w, rd, m.cc));
+            if m.cc2 != Cond.Al {
+                emit(csinc(m.w, rd, rd, 31, invert(m.cc2)));
+            }
+        },
+        CSel,
+        FCSel => {
+            let rd = opr(vc, o, i, 0);
+            emit_cmp(m, vc, o, i, 1);
+            let k = 1 + cmp_count(m);
+            let a = opr(vc, o, i, k);
+            let b = opr(vc, o, i, k + 1);
+            if m.op == MOp.CSel {
+                emit(csel(m.w, rd, a, b, m.cc));
+                if m.cc2 != Cond.Al {
+                    emit(csel(m.w, rd, a, rd, m.cc2));
+                }
+            } else {
+                emit(fcsel(m.fs, rd, a, b, m.cc));
+                if m.cc2 != Cond.Al {
+                    emit(fcsel(m.fs, rd, a, rd, m.cc2));
+                }
+            }
+        },
+        Overflow => {
+            emit_overflow(m, opr(vc, o, i, 0), opr(vc, o, i, 1), opr(vc, o, i, 2), opr(vc, o, i, 3), opr(vc, o, i, 4));
+        },
+        DivCheck => {
+            let a = opr(vc, o, i, 0);
+            let b = opr(vc, o, i, 1);
+            let skip = new_label();
+            emit(cmn_imm(m.w, b, 1, false));
+            b_cond_to(Cond.Ne, skip);
+            if m.imm < 32 {
+                emit(cmn_imm(Width.W, a, 1 << (m.imm - 1), false));
+                cbr(em, Cond.Eq, trap_to(em, m.trap));
+            } else {
+                emit(cmp_reg(m.w, 31, a));
+                cbr(em, Cond.Vs, trap_to(em, m.trap));
+            }
+            bind(skip);
+        },
+        TrapIf => {
+            branch_if(em, m, vc, o, i, 0, trap_to(em, m.trap));
+        },
+        Load => {
+            mem_op(true, m.acc, opr(vc, o, i, 0), opr(vc, o, i, 1), m.imm);
+        },
+        Store => {
+            mem_op(false, m.acc, opr(vc, o, i, 0), opr(vc, o, i, 1), m.imm);
+        },
+        StackAddr => {
+            addr_sp(opr(vc, o, i, 0), em.slot_base + vf.slot_off[m.imm] + m.imm2);
+        },
+        SymAddr => {
+            let rd = opr(vc, o, i, 0);
+            adrp_sym(rd, syms[m.sym], m.imm);
+            add_lo12_sym(rd, rd, syms[m.sym], m.imm);
+        },
+        StoreArg => {
+            mem_op(false, m.acc, opr(vc, o, i, 0), 31, m.imm);
+        },
+        RetAddr => {
+            addr_sp(opr(vc, o, i, 0), em.ret_base);
+        },
+        LoadRet => {
+            mem_op(true, m.acc, opr(vc, o, i, 0), 31, em.ret_base + m.imm);
+        },
+        StoreRet => {
+            mem_op(false, m.acc, opr(vc, o, i, 0), opr(vc, o, i, 1), m.imm);
+        },
+        Call => {
+            bl_sym(syms[m.sym], 0);
+        },
+        CallInd => {
+            emit(blr(opr(vc, o, i, 0)));
+        },
+        FAlu3 => {
+            let rd = opr(vc, o, i, 0);
+            let rn = opr(vc, o, i, 1);
+            let rm = opr(vc, o, i, 2);
+            emit(match m.alu {
+                Fadd => fadd(m.fs, rd, rn, rm),
+                Fsub => fsub(m.fs, rd, rn, rm),
+                Fmul => fmul(m.fs, rd, rn, rm),
+                _ => fdiv(m.fs, rd, rn, rm),
+            });
+        },
+        FAlu2 => {
+            let rd = opr(vc, o, i, 0);
+            let rn = opr(vc, o, i, 1);
+            emit(match m.alu {
+                Fneg => fneg(m.fs, rd, rn),
+                Fabs => fabs(m.fs, rd, rn),
+                Fsqrt => fsqrt(m.fs, rd, rn),
+                Frintn => frintn(m.fs, rd, rn),
+                Frintp => frintp(m.fs, rd, rn),
+                Frintm => frintm(m.fs, rd, rn),
+                Frintz => frintz(m.fs, rd, rn),
+                FcvtS => fcvt(FSz.S, rd, rn),
+                _ => fcvt(FSz.D, rd, rn),
+            });
+        },
+        FMinMax => {
+            let rd = opr(vc, o, i, 0);
+            let a = opr(vc, o, i, 1);
+            let b = opr(vc, o, i, 2);
+            let t = opr(vc, o, i, 3);
+            emit(fcmp(m.fs, a, b));
+            emit(if m.alu == Alu.Fmin {
+                fmin(m.fs, rd, a, b)
+            } else {
+                fmax(m.fs, rd, a, b)
+            });
+            if m.fs == FSz.S {
+                mov_imm(Width.W, 17, 0x7fc00000);
+            } else {
+                mov_imm(Width.X, 17, 0x7ff8000000000000);
+            }
+            emit(fmov_from_gpr(m.fs, t, 17));
+            emit(fcsel(m.fs, rd, t, rd, Cond.Vs));
+        },
+        FCopysign => {
+            let rd = opr(vc, o, i, 0);
+            let t1 = opr(vc, o, i, 3);
+            let t2 = opr(vc, o, i, 4);
+            let w = if m.fs == FSz.S {
+                Width.W
+            } else {
+                Width.X
+            };
+            let sb = if m.fs == FSz.S {
+                31
+            } else {
+                63
+            };
+            emit(fmov_to_gpr(m.fs, t1, opr(vc, o, i, 1)));
+            emit(fmov_to_gpr(m.fs, t2, opr(vc, o, i, 2)));
+            emit(lsr_imm(w, t2, t2, sb));
+            emit(bfi(w, t1, t2, sb, 1));
+            emit(fmov_from_gpr(m.fs, rd, t1));
+        },
+        IntToFp => {
+            let rd = opr(vc, o, i, 0);
+            let rn = opr(vc, o, i, 1);
+            emit(if m.imm2 == 1 {
+                scvtf(m.fs, m.w, rd, rn)
+            } else {
+                ucvtf(m.fs, m.w, rd, rn)
+            });
+        },
+        FpToInt => {
+            emit_fp_to_int(em, m, opr(vc, o, i, 0), opr(vc, o, i, 1), opr(vc, o, i, 2));
+        },
+        FpToIntSat => {
+            emit_fp_to_int_sat(m, opr(vc, o, i, 0), opr(vc, o, i, 1));
+        },
+        FmovToGpr => {
+            emit(fmov_to_gpr(m.fs, opr(vc, o, i, 0), opr(vc, o, i, 1)));
+        },
+        FmovFromGpr => {
+            emit(fmov_from_gpr(m.fs, opr(vc, o, i, 0), opr(vc, o, i, 1)));
+        },
+        Jump => {
+            if !falls_through(em, vc, m.e0) {
+                b_to(edge_target(em, vc, m.e0));
+            }
+        },
+        CondBr => {
+            emit_condbr(em, m, vc, o, i);
+        },
+        BrTable => {
+            emit_br_table(em, m, vc, opr(vc, o, i, 0));
+        },
+        Trap => {
+            udf_trap(em, m.trap);
+        },
+    }
+}
+
+fn alu3(a: Alu, w: Width, rd: i64, rn: i64, rm: i64) -> u32 {
+    return match a {
+        Add => add_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Sub => sub_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        And => and_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Orr => orr_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Eor => eor_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Bic => bic_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Orn => orn_reg(w, rd, rn, rm, Shift.Lsl, 0),
+        Lsl => lsl_reg(w, rd, rn, rm),
+        Lsr => lsr_reg(w, rd, rn, rm),
+        Asr => asr_reg(w, rd, rn, rm),
+        Ror => ror_reg(w, rd, rn, rm),
+        Mul => mul(w, rd, rn, rm),
+        Umulh => umulh(rd, rn, rm),
+        Smulh => smulh(rd, rn, rm),
+        Udiv => udiv(w, rd, rn, rm),
+        Sdiv => sdiv(w, rd, rn, rm),
+        _ => {
+            abort("a64: not a three-register op");
+            0
+        },
+    };
+}
+
+fn alu_imm(a: Alu, w: Width, rd: i64, rn: i64, imm: i64) -> u32 {
+    return match a {
+        Add => add_imm(w, rd, rn, imm, false),
+        Sub => sub_imm(w, rd, rn, imm, false),
+        And => and_imm(w, rd, rn, imm as! u64),
+        Orr => orr_imm(w, rd, rn, imm as! u64),
+        Eor => eor_imm(w, rd, rn, imm as! u64),
+        Lsl => lsl_imm(w, rd, rn, imm),
+        Lsr => lsr_imm(w, rd, rn, imm),
+        Asr => asr_imm(w, rd, rn, imm),
+        Ror => ror_imm(w, rd, rn, imm),
+        _ => {
+            abort("a64: not an immediate op");
+            0
+        },
+    };
+}
+
+fn emit_ext(m: MInst, rd: i64, rn: i64) / { Asm } {
+    if m.imm2 == 1 {
+        emit(match m.imm {
+            8 => sxtb(m.w, rd, rn),
+            16 => sxth(m.w, rd, rn),
+            _ => sxtw(rd, rn),
+        });
+    } else {
+        emit(match m.imm {
+            8 => uxtb(rd, rn),
+            16 => uxth(rd, rn),
+            _ => mov_reg(Width.W, rd, rn),
+        });
+    }
+}
+
+// Clz (of a narrow int), Ctz and Popcnt of the imm-bit value in rn.
+fn emit_bits(m: MInst, rd: i64, rn: i64, t: i64) / { Asm } {
+    let bits = m.imm;
+    let w = m.w;
+    match m.alu {
+        Clz => {
+            emit(and_imm(Width.W, rd, rn, low_ones(bits)));
+            emit(clz(Width.W, rd, rd));
+            emit(sub_imm(Width.W, rd, rd, 32 - bits, false));
+        },
+        Ctz => {
+            if bits < 32 {
+                emit(orr_imm(Width.W, rd, rn, (1 as u64) << (bits as! u64)));
+                emit(rbit(Width.W, rd, rd));
+            } else {
+                emit(rbit(w, rd, rn));
+            }
+            emit(clz(w, rd, rd));
+        },
+        _ => {
+            // SWAR: pairs, nibbles, bytes, then the bytes summed
+            var s = rn;
+            if bits < 32 {
+                emit(and_imm(Width.W, rd, rn, low_ones(bits)));
+                s = rd;
+            }
+            let all: u64 = if w == Width.X {
+                0xffff_ffff_ffff_ffff
+            } else {
+                0xffff_ffff
+            };
+            emit(lsr_imm(w, t, s, 1));
+            emit(and_imm(w, t, t, 0x5555_5555_5555_5555 & all));
+            emit(sub_reg(w, rd, s, t, Shift.Lsl, 0));
+            emit(lsr_imm(w, t, rd, 2));
+            emit(and_imm(w, t, t, 0x3333_3333_3333_3333 & all));
+            emit(and_imm(w, rd, rd, 0x3333_3333_3333_3333 & all));
+            emit(add_reg(w, rd, rd, t, Shift.Lsl, 0));
+            emit(add_reg(w, rd, rd, rd, Shift.Lsr, 4));
+            emit(and_imm(w, rd, rd, 0x0f0f_0f0f_0f0f_0f0f & all));
+            emit(add_reg(w, rd, rd, rd, Shift.Lsr, 8));
+            emit(add_reg(w, rd, rd, rd, Shift.Lsr, 16));
+            if w == Width.X {
+                emit(add_reg(w, rd, rd, rd, Shift.Lsr, 32));
+            }
+            emit(and_imm(w, rd, rd, 0x7f));
+        },
+    }
+}
+
+// The sign or zero extension of an int of `bits` into rd at W.
+fn ext_w(signed: bool, bits: i64, rd: i64, rn: i64) -> u32 {
+    return if signed {
+        if bits == 8 {
+            sxtb(Width.W, rd, rn)
+        } else {
+            sxth(Width.W, rd, rn)
+        }
+    } else if bits == 8 {
+        uxtb(rd, rn)
+    } else {
+        uxth(rd, rn)
+    };
+}
+
+// The overflow ops: rd the wrapped value, fl the flag; t and fl serve as
+// temporaries before the flag is set.
+fn emit_overflow(m: MInst, rd: i64, fl: i64, a: i64, b: i64, t: i64) / { Asm } {
+    let bits = be::ty_size(m.ty) * 8;
+    let signed = m.iop == ir::Op.SaddOverflow || m.iop == ir::Op.SsubOverflow || m.iop == ir::Op.SmulOverflow;
+    let add = m.iop == ir::Op.SaddOverflow || m.iop == ir::Op.UaddOverflow;
+    let mulop = m.iop == ir::Op.SmulOverflow || m.iop == ir::Op.UmulOverflow;
+    let x = if bits == 8 {
+        Extend.Sxtb
+    } else {
+        Extend.Sxth
+    };
+    if bits < 32 {
+        emit(ext_w(signed, bits, t, a));
+        emit(ext_w(signed, bits, fl, b));
+        emit(if mulop {
+            mul(Width.W, rd, t, fl)
+        } else if add {
+            add_reg(Width.W, rd, t, fl, Shift.Lsl, 0)
+        } else {
+            sub_reg(Width.W, rd, t, fl, Shift.Lsl, 0)
+        });
+        emit(if signed {
+            subs_ext(Width.W, 31, rd, rd, x, 0)
+        } else {
+            tst_imm(Width.W, rd, 0xffff_ffff & ~low_ones(bits))
+        });
+        emit(cset(Width.W, fl, Cond.Ne));
+        return;
+    }
+    if !mulop {
+        emit(if add {
+            adds_reg(m.w, rd, a, b, Shift.Lsl, 0)
+        } else {
+            subs_reg(m.w, rd, a, b, Shift.Lsl, 0)
+        });
+        emit(cset(Width.W, fl, if signed {
+            Cond.Vs
+        } else if add {
+            Cond.Hs
+        } else {
+            Cond.Lo
+        }));
+        return;
+    }
+    if bits == 64 {
+        emit(mul(Width.X, rd, a, b));
+        if signed {
+            emit(smulh(t, a, b));
+            emit(subs_reg(Width.X, 31, t, rd, Shift.Asr, 63));
+        } else {
+            emit(umulh(t, a, b));
+            emit(cmp_imm(Width.X, t, 0, false));
+        }
+    } else if signed {
+        emit(sxtw(t, a));
+        emit(sxtw(fl, b));
+        emit(mul(Width.X, rd, t, fl));
+        emit(subs_ext(Width.X, 31, rd, rd, Extend.Sxtw, 0));
+    } else {
+        emit(mov_reg(Width.W, t, a));
+        emit(mov_reg(Width.W, fl, b));
+        emit(mul(Width.X, rd, t, fl));
+        emit(subs_reg(Width.X, 31, 31, rd, Shift.Lsr, 32));
+    }
+    emit(cset(Width.W, fl, Cond.Ne));
+}
+
+// A checked conversion: NaN traps bad_toint, a value whose truncation
+// is out of the imm-bit int's range traps int_ovf.
+fn emit_fp_to_int(em: Em&, m: MInst, rd: i64, rn: i64, t: i64) / { Asm } {
+    let n = m.imm;
+    let signed = m.imm2 == 1;
+    emit(fcmp(m.fs, rn, rn));
+    cbr(em, Cond.Vs, trap_to(em, ir::TRAP_BAD_TOINT));
+    // below: x <= L - 1 when that is exact at fs, else x < L
+    var lo = -1.0;
+    var below = Cond.Le;
+    if signed {
+        let exact = if m.fs == FSz.D {
+            n <= 32
+        } else {
+            n <= 16
+        };
+        lo = 0.0 - pow2f(n - 1);
+        if exact {
+            lo = lo - 1.0;
+        } else {
+            below = Cond.Lt;
+        }
+    }
+    fconst(m.fs, t, fbits(m.fs, lo));
+    emit(fcmp(m.fs, rn, t));
+    cbr(em, below, trap_to(em, ir::TRAP_INT_OVF));
+    fconst(m.fs, t, fbits(m.fs, pow2f(if signed {
+        n - 1
+    } else {
+        n
+    })));
+    emit(fcmp(m.fs, rn, t));
+    cbr(em, Cond.Ge, trap_to(em, ir::TRAP_INT_OVF));
+    emit(if signed {
+        fcvtzs(m.w, m.fs, rd, rn)
+    } else {
+        fcvtzu(m.w, m.fs, rd, rn)
+    });
+}
+
+// A saturating conversion; below 32 bits, clamped to the int's range.
+fn emit_fp_to_int_sat(m: MInst, rd: i64, rn: i64) / { Asm } {
+    let n = m.imm;
+    let signed = m.imm2 == 1;
+    emit(if signed {
+        fcvtzs(m.w, m.fs, rd, rn)
+    } else {
+        fcvtzu(m.w, m.fs, rd, rn)
+    });
+    if n >= 32 {
+        return;
+    }
+    if signed {
+        mov_imm(Width.W, 17, low_ones(n - 1));
+        emit(cmp_reg(Width.W, rd, 17));
+        emit(csel(Width.W, rd, rd, 17, Cond.Lt));
+        mov_imm(Width.W, 17, 0xffff_ffff & ~low_ones(n - 1));
+        emit(cmp_reg(Width.W, rd, 17));
+        emit(csel(Width.W, rd, rd, 17, Cond.Gt));
+    } else {
+        mov_imm(Width.W, 17, low_ones(n));
+        emit(cmp_reg(Width.W, rd, 17));
+        emit(csel(Width.W, rd, rd, 17, Cond.Lo));
+    }
+}
+
+// A two-way branch: edge e0 when the condition holds, else e0 + 1; a
+// target that is the next block is fallen into.
+fn emit_condbr(em: Em&, m: MInst, vc: const ra::Func&, o: const ra::Out&, i: i64) / { Asm } {
+    let t = edge_target(em, vc, m.e0);
+    let f = edge_target(em, vc, m.e0 + 1);
+    let tnext = falls_through(em, vc, m.e0);
+    let fnext = falls_through(em, vc, m.e0 + 1);
+    if is_zero_test(m) {
+        let r = opr(vc, o, i, 0);
+        let nz = m.cc == Cond.Ne;
+        if tnext && !fnext {
+            cbzr(em, !nz, m.cw, r, f);
+        } else {
+            cbzr(em, nz, m.cw, r, t);
+            if !fnext {
+                b_to(f);
+            }
+        }
+        return;
+    }
+    emit_cmp(m, vc, o, i, 0);
+    if m.cc2 == Cond.Al && tnext && !fnext {
+        cbr(em, invert(m.cc), f);
+        return;
+    }
+    cbr(em, m.cc, t);
+    if m.cc2 != Cond.Al {
+        cbr(em, m.cc2, t);
+    }
+    if !fnext {
+        b_to(f);
+    }
+}
+
+// The bounds check, then ADR of the table, LDRSW of the entry, ADD, BR;
+// the table's 32-bit entries are each target's offset from the table.
+fn emit_br_table(em: Em&, m: MInst, vc: const ra::Func&, idx: i64) / { Asm } {
+    let n = m.nedges - 1;
+    let dflt = edge_target(em, vc, m.e0);
+    if n == 0 {
+        if !falls_through(em, vc, m.e0) {
+            b_to(dflt);
+        }
+        return;
+    }
+    if n < 4096 {
+        emit(cmp_imm(Width.X, idx, n, false));
+    } else {
+        mov_imm(Width.X, 17, n as! u64);
+        emit(cmp_reg(Width.X, idx, 17));
+    }
+    cbr(em, Cond.Hs, dflt);
+    emit(adr(16, 16));
+    emit(ldr_reg(Acc.Sw, 17, 16, idx, Extend.Uxtx, true));
+    emit(add_reg(Width.X, 16, 16, 17, Shift.Lsl, 0));
+    emit(br(16));
+    let base = pos();
+    for k in 1..m.nedges {
+        em.jt_at.push(pos());
+        em.jt_label.push(edge_target(em, vc, m.e0 + k));
+        em.jt_base.push(base);
+        emit(0);
+    }
+}

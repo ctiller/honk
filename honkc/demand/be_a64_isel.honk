@@ -1,0 +1,222 @@
+// Demand: AArch64 instruction selection and emission for honk's own
+// backend (honkc/be/README.md, be/a64), modelled on Cranelift's aarch64
+// backend (lower.isle, abi.rs, emit.rs). select turns one function of a
+// verified be/ir module into VCode: be/ra's input (ra::Func, virtual
+// registers with constraints) plus a parallel list of A64 machine
+// instructions (MInst), one per ra instruction. After ra::allocate gives
+// each operand a location, emit_func writes the function's machine code
+// with the be/a64 assembler (capability Asm); compile_module does this for
+// every function of the module and writes them, the module's data objects
+// and a trap table to an ELF object (be/obj).
+//
+// ## Values in registers
+//
+// An IR value lives in one vreg: ints (I8..I64) in the Int class, floats
+// (F32, F64) in the Float class. An int narrower than 64 bits occupies the
+// low bits of its register and the bits above its width are undefined (as
+// in Cranelift's aarch64 backend): what reads them (comparisons, division,
+// right shifts, extensions, bit counts, conversions, branches on a value,
+// table indices) extends first. Comparisons yield 0 or 1.
+//
+// ## Registers
+//
+// ra's register numbers (target, as be/ra's tests number aarch64): 0..30
+// are X0..X30, 31..62 are V0..V31. Allocatable, in order:
+// X0..X15, X19..X28; V0..V7, V16..V30, V8..V15. X16 (IP0) is ra's Int
+// scratch, V31 its Float scratch; X17 (IP1) is the emitter's own scratch
+// (large offsets and constants inside one instruction's expansion), X18
+// is the platform register; X29, X30 and SP are the frame's.
+//
+// ## Calling convention (AAPCS64, Cranelift's extension for many results)
+//
+// Parameters: ints in X0..X7, floats in V0..V7, counted separately, the
+// rest on the stack in 8-byte slots in order from the caller's SP.
+// Results likewise in X0..X7 and V0..V7; the rest go through memory: the
+// caller passes in X8 the address of an area of 8-byte slots, one per
+// such result in order, and the callee stores them there. X19..X29, SP
+// and D8..D15 are preserved; every other register is clobbered by a call.
+//
+// ## The frame (fixed size, SP-relative)
+//
+//   FP + 16 ...         incoming stack arguments
+//   FP + 0, FP + 8      the frame record: the caller's FP, LR
+//   below FP            callee-saved registers in pairs (STP), 16 bytes each
+//   SP + slot_base ...  IR stack slots, each at its alignment (at most 16)
+//   SP + spill_base ... ra's spill slots, 8 bytes each
+//   SP + ret_base ...   the result area of calls with memory results
+//   SP + 0 ...          outgoing stack arguments
+//
+// SP stays 16-byte aligned. Prologue: STP X29, X30, [SP, #-16]!; MOV X29,
+// SP; the callee-saved pairs pushed; SUB SP by the rest. The epilogue
+// undoes it before RET.
+//
+// ## Code
+//
+// A block's VCode is laid out in IR layout order (unreachable IR blocks
+// are dropped); a jump to the next block is omitted, a two-way branch
+// branches once when one target is next. Edge moves ra places on an edge
+// (ra::Out::edge_edits) get a block of their own after the function's
+// blocks. Conditional traps branch to a `UDF #code` after the code, one
+// per trap code; `trap` is an inline UDF #code; each UDF's offset and
+// code go to the trap table. br_table is a bounds check, then ADR of an
+// inline table of 32-bit offsets, LDRSW, ADD, BR. Constants: MOVZ/MOVN/
+// MOVK/ORR (mov_imm_words); floats by FMOV (immediate) when encodable,
+// FMOV from XZR for +0.0, else the bits through X17 and FMOV.
+// A conditional branch (B.cond, CBZ, CBNZ) whose target lies beyond its
+// reach (opts.cond_range bytes, at most 1 MiB) is emitted as the inverted
+// branch over an unconditional B: emission is repeated, widening those
+// sites, until every one reaches.
+namespace a64;
+
+import be.types;
+import demand.be_a64;
+import demand.be_ir;
+import demand.be_obj;
+import demand.be_ra;
+
+// --- VCode ---------------------------------------------------------------
+
+// A machine instruction or pseudo-instruction. Its register operands are
+// its ra instruction's operands, in the order given here (D a def, E an
+// early def, U a use); every other field is in the MInst.
+enum MOp {
+    Args,   // D*: the function's register arguments (fixed); ra Normal
+    LoadArg,   // D rd: the incoming stack argument at FP + 16 + imm
+    Ret,   // U*: the results (fixed); epilogue and RET; ra Ret
+    Move,   // D rd, U rn: a copy (ra Move); class by the vreg
+    MovImm,   // D rd: the constant imm (bits) at width w
+    FImm,   // D rd: the float of bits imm at fs
+    Alu3,   // D rd, U rn, U rm: alu at w
+    AluImm,   // D rd, U rn: alu at w with immediate imm (and LSL #12 when imm2 is 1)
+    Alu2,   // D rd, U rn: alu (Neg, Mvn, Clz, Rbit, Abs) at w
+    Alu4,   // D rd, U rn, U rm, U ra: Madd or Msub at w
+    Ext,   // D rd, U rn: extend the low imm bits (8, 16, 32) to w; signed when imm2 is 1
+    Bits,   // E rd, U rn (, E t for Popcnt): alu Popcnt, Ctz, Clz of the imm-bit value at w
+    CSet,   // D rd, cmp operands: rd = cc || cc2
+    CSel,   // E rd, cmp operands, U a, U b: rd = (cc || cc2) ? a : b (D rd when cc2 is Al)
+    FCSel,   // E rd, cmp operands, U a, U b: the same for floats at fs
+    Overflow,   // E rd, E flag, U a, U b, E t: iop (an ir overflow op) at ty
+    DivCheck,   // U a, U b: traps INT_OVF when a is MIN and b is -1 at imm bits
+    TrapIf,   // cmp operands: traps with code `trap` when cc || cc2
+    Load,   // D rd, U base: acc at base + imm
+    Store,   // U val, U base: acc at base + imm
+    StackAddr,   // D rd: the address of IR slot imm (function-relative) plus imm2
+    SymAddr,   // D rd: the address of symbol sym plus imm
+    StoreArg,   // U val: acc to the outgoing argument at SP + imm
+    RetAddr,   // D rd: the address of the call result area (SP + ret_base)
+    LoadRet,   // D rd: acc from the call result area at imm
+    StoreRet,   // U val, U ptr: acc to the caller's result area at ptr + imm
+    Call,   // U* args (fixed), D* results (fixed): BL sym; clobbers
+    CallInd,   // U callee, U* args, D* results: BLR callee; clobbers
+    FAlu3,   // D rd, U rn, U rm: falu (Fadd, Fsub, Fmul, Fdiv) at fs
+    FAlu2,   // D rd, U rn: falu (Fneg, Fabs, Fsqrt, Frintn/p/m/z, FcvtS/FcvtD) at fs (FcvtX: to that size)
+    FMinMax,   // E rd, U a, U b, E t: falu Fmin or Fmax at fs, a NaN made the default NaN
+    FCopysign,   // E rd, U a, U b, E t1, E t2 (ints): at fs
+    IntToFp,   // D rd, U rn: SCVTF (imm2 1) or UCVTF of the w-wide int to fs
+    FpToInt,   // E rd, U rn, E t (float): checked FCVTZS (imm2 1) or FCVTZU to an imm-bit int via w, traps
+    FpToIntSat,   // D rd, U rn: saturating, to an imm-bit int via w
+    FmovToGpr,   // D rd, U rn: the fs float's bits
+    FmovFromGpr,   // D rd, U rn: an fs float from bits
+    Jump,   // ra Branch: edge e0
+    CondBr,   // ra Branch, cmp operands: edges e0 (taken when cc || cc2), e0 + 1
+    BrTable,   // ra Branch, U idx (64-bit, zero-extended): edges e0 (default), e0 + 1 .. e0 + n - 1
+    Trap,   // ra Ret: UDF #trap
+}
+
+// Integer and FP operations named by MOp's alu and falu fields.
+enum Alu {
+    Add, Sub, And, Orr, Eor, Bic, Orn, Lsl, Lsr, Asr, Ror, Mul, Umulh, Smulh, Udiv, Sdiv,
+    Madd, Msub, Neg, Mvn, Clz, Rbit, Abs, Popcnt, Ctz,
+    Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fneg, Fabs, Fsqrt, Frintn, Frintp, Frintm, Frintz, FcvtS, FcvtD,
+}
+
+// The comparison an instruction makes before its condition (cc, cc2): its
+// operands come right after its defs.
+enum CmpKind {
+    None,   // no comparison, no operands
+    Reg,   // U a, U b: CMP a, b at cw; b extended (cext) when cext_on
+    Imm,   // U a: CMP a, #cimm (CMN #-cimm when cimm < 0) at cw
+    Test,   // U a: TST a, #cimm at cw; cimm 0: a compared with 0 (CBZ/CBNZ for branches)
+    FReg,   // U a, U b: FCMP a, b at cfs
+    FZero,   // U a: FCMP a, #0.0 at cfs
+}
+
+struct MInst {
+    op: MOp,
+    alu: Alu = Alu.Add,
+    w: Width = Width.X,
+    fs: FSz = FSz.D,
+    acc: Acc = Acc.X,
+    ck: CmpKind = CmpKind.None,
+    cw: Width = Width.X,
+    cfs: FSz = FSz.D,
+    cimm: i64 = 0,
+    cext: Extend = Extend.Uxtx,
+    cext_on: bool = false,
+    cc: Cond = Cond.Al,
+    cc2: Cond = Cond.Al,   // Al: none
+    iop: ir::Op = ir::Op.Iadd,   // Overflow
+    ty: be::Ty = be::Ty.I64,   // Overflow
+    imm: i64 = 0,
+    imm2: i64 = 0,
+    sym: i64 = -1,   // SymAddr, Call: a module function id, or nfuncs + a data id
+    trap: i64 = 0,   // TrapIf, Trap, FpToInt (its range trap), DivCheck
+    e0: i64 = -1,   // the first of a branch's edges (ra edge ids, consecutive)
+    nedges: i64 = 0,
+}
+
+// One function's VCode beside its ra::Func: insts[i] is ra instruction i.
+root struct VFunc {
+    func: i64 = -1,   // the IR function
+    insts: MInst[>..] = [],
+    slot_off: i64[>..] = [],   // per IR slot of the function: its offset in the slot area
+    slot_size: i64 = 0,   // the slot area's bytes (a multiple of 16)
+    out_size: i64 = 0,   // outgoing stack argument bytes (a multiple of 16)
+    ret_size: i64 = 0,   // the call result area's bytes (a multiple of 16)
+    // select's working state: per IR value (from the function's vbase) its
+    // vreg or -1 and its uses that need it in a register; per IR block its
+    // VCode block or -1 (unreachable); the vreg of X8 on entry, or -1.
+    vreg_of: i64[>..] = [],
+    nuses: i64[>..] = [],
+    vblock: i64[>..] = [],
+    retptr: i64 = -1,
+}
+
+// ra's register file for A64 (above).
+fn target(t: ra::Target&);
+// An ra register's hardware number (0..31) and whether it is a V register.
+fn hw(p: i64) -> i64;
+fn is_vreg_class(p: i64) -> bool;
+// ra's number of X n and of V n.
+fn xreg(n: i64) -> i64;
+fn vreg(n: i64) -> i64;
+
+// The VCode of function f (which has a body) of the verified module into
+// the empty vc and vf. An IR construct it cannot select aborts naming it
+// (a stack slot aligned above 16).
+fn select(f: i64, vc: ra::Func&, vf: VFunc&) / { ir::Ir };
+
+// --- emission ----------------------------------------------------------------
+
+// A trap site: the byte offset of its UDF in the function's code, and its code.
+struct TrapSite { at: i64, code: i64 }
+
+struct EmitOpts {
+    cond_range: i64 = 1 << 20,   // the reach of a conditional branch, in bytes
+}
+
+// Appends the function's code at pos() of the Asm buffer, given
+// its VCode and allocation: labels resolved, relocations against syms
+// (an obj symbol id per module function, then per data object), its trap
+// sites appended to traps. Aborts if a fixup stays unresolved.
+fn emit_func(vc: const ra::Func&, vf: const VFunc&, o: const ra::Out&, syms: const i64[:], traps: TrapSite[>..]&,
+    opts: EmitOpts) / { Asm };
+
+// The whole verified module into the empty obj::Obj o (aarch64): a global
+// function symbol per function with a body in .text (16-byte aligned), an
+// undefined one per declared function, the data objects in .data in order
+// at their alignment as global objects, and the trap table in section
+// .honk_traps: per trap site, its address (R_AARCH64_ABS64) and its code
+// as a u64. Each function is selected, allocated with ra::allocate on
+// target() and emitted.
+fn compile_module(o: obj::Obj&, opts: EmitOpts) / { ir::Ir };

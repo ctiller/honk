@@ -56,12 +56,20 @@ A64AdrPrelPgHi21, A64AddAbsLo12Nc, A64LdSt64AbsLo12Nc }`, and
 
 ## Testing
 
-`honk0 run honkc/be/test.honk` runs every module's unit tests (golden
-files under `honkc/be/testdata/<module>/`):
-* x64 encodings are checked against GNU `objdump -d` where installed;
-* ELF objects are linked with the system `cc` and run (x86-64);
-* aarch64 and SpirV need `qemu-aarch64`, aarch64 binutils and
-  `spirv-val`, which this host lacks: their tests check fixed encodings
-  from the architecture manuals until those tools are present;
-* end to end, `honkc test` with the native backend selected runs the
-  acceptance suite (the contract), as the C backend does today.
+Each module's tests are a program run with `honk0 run` (or a honkc-built
+compiler's `run`); every check states its oracle.
+
+| entry | oracle |
+|---|---|
+| `be/ir/test.honk` | hand-worked `; run:` lines, text round-trips |
+| `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
+| `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
+| `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |
+| `be/a64/test_isel.honk` | IR interpreter vs an A64 simulator decoding the words; ld.lld + llvm-objdump-20 |
+| `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
+| `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
+
+This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`:
+aarch64 code runs only in the test simulator until one is available.
+End to end, `honkc test` with the native backend selected runs the
+acceptance suite (the contract), as the C backend does today.

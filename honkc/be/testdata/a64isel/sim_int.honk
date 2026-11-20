@@ -1,0 +1,659 @@
+// The simulator's integer instructions (sim.honk), decoded by the Arm ARM's
+// A64 encoding index: "Data Processing -- Immediate", "Branches, Exception
+// Generating and System instructions", "Loads and Stores" and "Data
+// Processing -- Register", with the manual's pseudocode for each
+// (AddWithCarry, DecodeBitMasks, ShiftReg, ExtendReg, ConditionHolds).
+namespace a64sim;
+import .sim;
+
+fn ones(n: i64) -> u64 {
+    return if n >= 64 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        ((1 as u64) << (n as! u64)) - 1
+    };
+}
+
+fn ror(x: u64, r: i64, size: i64) -> u64 {
+    if r == 0 {
+        return x & ones(size);
+    }
+    return ((x >> (r as! u64)) | (x << ((size - r) as! u64))) & ones(size);
+}
+
+// AddWithCarry at width sf, setting NZCV when `flags`: the sum.
+fn awc(s: Sim&, sf: bool, x: u64, y: u64, c: u64, flags: bool) -> u64 {
+    var r: u64 = 0;
+    var cout = false;
+    var ov = false;
+    if sf {
+        let r1 = x + y;
+        r = r1 + c;
+        cout = r1 < x || r < r1;
+        ov = ((x ^ r) & (y ^ r)) >> 63 != 0;
+    } else {
+        let full = lo32(x) + lo32(y) + c;
+        r = lo32(full);
+        cout = full >> 32 != 0;
+        ov = ((lo32(x) ^ r) & (lo32(y) ^ r)) >> 31 & 1 != 0;
+    }
+    if flags {
+        s.nf = (if sf {
+            r >> 63
+        } else {
+            r >> 31
+        }) & 1 != 0;
+        s.zf = r == 0;
+        s.cf = cout;
+        s.vf = ov;
+    }
+    return r;
+}
+
+fn set_nz(s: Sim&, sf: bool, r: u64) {
+    s.nf = (if sf {
+        r >> 63
+    } else {
+        r >> 31
+    }) & 1 != 0;
+    s.zf = r == 0;
+    s.cf = false;
+    s.vf = false;
+}
+
+// ConditionHolds(cond).
+fn holds(s: const Sim&, cond: i64) -> bool {
+    let r = match cond >> 1 {
+        0 => s.zf,
+        1 => s.cf,
+        2 => s.nf,
+        3 => s.vf,
+        4 => s.cf && !s.zf,
+        5 => s.nf == s.vf,
+        6 => s.nf == s.vf && !s.zf,
+        _ => true,
+    };
+    return if cond & 1 == 1 && cond != 15 {
+        !r
+    } else {
+        r
+    };
+}
+
+// DecodeBitMasks(N, imms, immr, TRUE) at width sf: the mask, or false
+// when reserved.
+fn bitmask(n: i64, immr: i64, imms: i64, sf: bool) -> u64, bool {
+    let comb = (n << 6) | ((~imms) & 0x3f);
+    var len = -1;
+    for k in 0..7 {
+        if (comb >> k) & 1 == 1 {
+            len = k;
+        }
+    }
+    if len < 1 || (!sf && n == 1) {
+        return 0, false;
+    }
+    let esize = 1 << len;
+    let levels = esize - 1;
+    let sv = imms & levels;
+    let rv = immr & levels;
+    if sv == levels {
+        return 0, false;
+    }
+    let elem = ror(ones(sv + 1), rv, esize);
+    var m: u64 = 0;
+    var k = 0;
+    while k < 64 {
+        m |= elem << (k as! u64);
+        k += esize;
+    }
+    return wval(sf, m), true;
+}
+
+// --- data processing (immediate) ----------------------------------------------
+
+fn dp_imm(s: Sim&, w: u32, at: u64) {
+    let sf = fld(w, 31, 1) == 1;
+    let rd = fld(w, 0, 5);
+    let rn = fld(w, 5, 5);
+    let kind = fld(w, 23, 3);
+    if fld(w, 24, 5) == 16 {
+        // ADR, ADRP
+        let imm = sext(((fld(w, 5, 19) << 2) | fld(w, 29, 2)) as! u64, 21);
+        set_x(s, rd, if sf {
+            (at & ~(0xfff as u64)) + (imm << 12)
+        } else {
+            at + imm
+        });
+        return;
+    }
+    match kind {
+        2 => {
+            // add/sub (immediate)
+            if fld(w, 23, 1) != 0 {
+                undecoded(s);
+                return;
+            }
+            var imm = fld(w, 10, 12) as! u64;
+            if fld(w, 22, 1) == 1 {
+                imm = imm << 12;
+            }
+            let sub = fld(w, 30, 1) == 1;
+            let flags = fld(w, 29, 1) == 1;
+            let x = wval(sf, xs(s, rn));
+            let r = if sub {
+                awc(s, sf, x, wval(sf, ~imm), 1, flags)
+            } else {
+                awc(s, sf, x, imm, 0, flags)
+            };
+            if flags {
+                set_x(s, rd, r);
+            } else {
+                set_xs(s, rd, r);
+            }
+        },
+        4 => {
+            // logical (immediate)
+            let m, ok = bitmask(fld(w, 22, 1), fld(w, 16, 6), fld(w, 10, 6), sf);
+            if !ok {
+                undecoded(s);
+                return;
+            }
+            let x = wval(sf, xr(s, rn));
+            match fld(w, 29, 2) {
+                0 => set_xs(s, rd, x & m),
+                1 => set_xs(s, rd, x | m),
+                2 => set_xs(s, rd, x ^ m),
+                _ => {
+                    set_nz(s, sf, x & m);
+                    set_x(s, rd, x & m);
+                },
+            }
+        },
+        5 => {
+            // move wide
+            let hw = fld(w, 21, 2);
+            let imm = (fld(w, 5, 16) as! u64) << ((16 * hw) as! u64);
+            match fld(w, 29, 2) {
+                0 => set_x(s, rd, wval(sf, ~imm)),
+                2 => set_x(s, rd, imm),
+                3 => set_x(s, rd, wval(sf, (xr(s, rd) & ~((0xffff as u64) << ((16 * hw) as! u64))) | imm)),
+                _ => undecoded(s),
+            }
+        },
+        6 => {
+            bitfield(s, w, sf, rd, rn);
+        },
+        7 => {
+            // EXTR
+            let size = if sf {
+                64
+            } else {
+                32
+            };
+            let lsb = fld(w, 10, 6);
+            let hi = wval(sf, xr(s, rn));
+            let lo = wval(sf, xr(s, fld(w, 16, 5)));
+            let r = if lsb == 0 {
+                lo
+            } else {
+                (lo >> (lsb as! u64)) | (hi << ((size - lsb) as! u64))
+            };
+            set_x(s, rd, wval(sf, r));
+        },
+        _ => undecoded(s),
+    }
+}
+
+// SBFM, BFM, UBFM read as the manual's aliases do: imms >= immr extracts
+// bits immr..imms to the bottom (SBFX/BFXIL/UBFX); imms < immr inserts
+// bits 0..imms at datasize - immr (SBFIZ/BFI/UBFIZ). SBFM sign-extends
+// from the field's top bit; BFM keeps the other bits of Rd.
+fn bitfield(s: Sim&, w: u32, sf: bool, rd: i64, rn: i64) {
+    let size = if sf {
+        64
+    } else {
+        32
+    };
+    let opc = fld(w, 29, 2);
+    let immr = fld(w, 16, 6);
+    let imms = fld(w, 10, 6);
+    if opc == 3 || immr >= size || imms >= size {
+        undecoded(s);
+        return;
+    }
+    let src = wval(sf, xr(s, rn));
+    var field: u64 = 0;
+    var pos = 0;
+    var width = 0;
+    if imms >= immr {
+        width = imms - immr + 1;
+        field = (src >> (immr as! u64)) & ones(width);
+    } else {
+        width = imms + 1;
+        pos = size - immr;
+        field = src & ones(width);
+    }
+    let fmask = ones(width) << (pos as! u64);
+    var r: u64 = 0;
+    if opc == 1 {
+        r = (xr(s, rd) & ~fmask) | (field << (pos as! u64));
+    } else if opc == 2 {
+        r = field << (pos as! u64);
+    } else {
+        r = sext(field, width) << (pos as! u64);
+    }
+    set_x(s, rd, wval(sf, r));
+}
+
+// --- branches --------------------------------------------------------------------
+
+fn branch(s: Sim&, w: u32, at: u64) {
+    let top6 = fld(w, 26, 6);
+    if top6 == 5 || top6 == 37 {
+        if top6 == 37 {
+            s.x[30] = at + 4;
+        }
+        s.pc = at + (sext(fld(w, 0, 26) as! u64, 26) << 2);
+        return;
+    }
+    if fld(w, 24, 8) == 0x54 && fld(w, 4, 1) == 0 {
+        if holds(s, fld(w, 0, 4)) {
+            s.pc = at + (sext(fld(w, 5, 19) as! u64, 19) << 2);
+        }
+        return;
+    }
+    if fld(w, 25, 6) == 26 {
+        // CBZ, CBNZ
+        let x = wval(fld(w, 31, 1) == 1, xr(s, fld(w, 0, 5)));
+        if (x == 0) == (fld(w, 24, 1) == 0) {
+            s.pc = at + (sext(fld(w, 5, 19) as! u64, 19) << 2);
+        }
+        return;
+    }
+    if w & 0xffff_fc1f == 0xd61f_0000 {
+        s.pc = xr(s, fld(w, 5, 5));
+        return;
+    }
+    if w & 0xffff_fc1f == 0xd63f_0000 {
+        let t = xr(s, fld(w, 5, 5));
+        s.x[30] = at + 4;
+        s.pc = t;
+        return;
+    }
+    if w & 0xffff_fc1f == 0xd65f_0000 {
+        s.pc = xr(s, fld(w, 5, 5));
+        return;
+    }
+    if w == 0xd503_201f {
+        return;
+    }
+    if w & 0xffe0_001f == 0xd420_0000 {
+        s.stop = fld(w, 5, 16);
+        return;
+    }
+    undecoded(s);
+}
+
+// --- loads and stores --------------------------------------------------------
+
+// Moves `size` bytes between memory at addr and register rt: a load
+// zero-extends (into a W register when !to64, V registers clear above),
+// or sign-extends when signed.
+fn transfer(s: Sim&, vreg: bool, load: bool, signed: bool, to64: bool, size: i64, rt: i64, addr: u64) {
+    if !load {
+        let x = if vreg {
+            s.v[rt]
+        } else {
+            xr(s, rt)
+        };
+        write(s, addr, size, x & ones(8 * size));
+        return;
+    }
+    var x = read(s, addr, size);
+    if vreg {
+        s.v[rt] = x;
+        return;
+    }
+    if signed {
+        x = sext(x, 8 * size);
+    }
+    set_x(s, rt, if to64 {
+        x
+    } else {
+        lo32(x)
+    });
+}
+
+// ExtendReg(m, option, shift).
+fn ext_reg(x: u64, option: i64, shift: i64) -> u64 {
+    let len = 8 << (option & 3);
+    var v = x & ones(len);
+    if option >= 4 {
+        v = sext(v, len);
+    }
+    return v << (shift as! u64);
+}
+
+fn ldst(s: Sim&, w: u32, at: u64) {
+    let vreg = fld(w, 26, 1) == 1;
+    let rt = fld(w, 0, 5);
+    let rn = fld(w, 5, 5);
+    if fld(w, 27, 3) == 5 {
+        pair(s, w, vreg, rt, rn);
+        return;
+    }
+    if fld(w, 27, 3) != 7 {
+        undecoded(s);
+        return;
+    }
+    let sz = fld(w, 30, 2);
+    let opc = fld(w, 22, 2);
+    var size = 1 << sz;
+    var load = opc != 0;
+    var signed = false;
+    var to64 = sz == 3;
+    if vreg {
+        if opc >= 2 {
+            undecoded(s);
+            return;
+        }
+        load = opc == 1;
+    } else if opc >= 2 {
+        signed = true;
+        to64 = opc == 2;
+        if sz == 3 || (sz == 2 && opc == 3) {
+            undecoded(s);
+            return;
+        }
+    }
+    let base = xs(s, rn);
+    if fld(w, 24, 2) == 1 {
+        transfer(s, vreg, load, signed, to64, size, rt, base + ((fld(w, 10, 12) * size) as! u64));
+        return;
+    }
+    if fld(w, 24, 2) != 0 {
+        undecoded(s);
+        return;
+    }
+    if fld(w, 21, 1) == 1 {
+        if fld(w, 10, 2) != 2 {
+            undecoded(s);
+            return;
+        }
+        let option = fld(w, 13, 3);
+        let shift = if fld(w, 12, 1) == 1 {
+            sz
+        } else {
+            0
+        };
+        transfer(s, vreg, load, signed, to64, size, rt, base + ext_reg(xr(s, fld(w, 16, 5)), option, shift));
+        return;
+    }
+    let imm = sext(fld(w, 12, 9) as! u64, 9);
+    match fld(w, 10, 2) {
+        0 => transfer(s, vreg, load, signed, to64, size, rt, base + imm),
+        1 => {
+            transfer(s, vreg, load, signed, to64, size, rt, base);
+            set_xs(s, rn, base + imm);
+        },
+        3 => {
+            transfer(s, vreg, load, signed, to64, size, rt, base + imm);
+            set_xs(s, rn, base + imm);
+        },
+        _ => undecoded(s),
+    }
+}
+
+// LDP, STP (and LDPSW): offset, pre- and post-index.
+fn pair(s: Sim&, w: u32, vreg: bool, rt: i64, rn: i64) {
+    let opc = fld(w, 30, 2);
+    let mode = fld(w, 23, 2);
+    let load = fld(w, 22, 1) == 1;
+    var size = 0;
+    var signed = false;
+    if vreg {
+        size = 4 << opc;
+    } else {
+        size = if opc == 2 {
+            8
+        } else {
+            4
+        };
+        signed = opc == 1;
+    }
+    if opc == 3 || mode == 0 || size > 8 || (signed && !load) {
+        undecoded(s);
+        return;
+    }
+    let off = sext(fld(w, 15, 7) as! u64, 7) * (size as! u64);
+    let base = xs(s, rn);
+    let addr = if mode == 1 {
+        base
+    } else {
+        base + off
+    };
+    let rt2 = fld(w, 10, 5);
+    transfer(s, vreg, load, signed, size == 8 || signed, size, rt, addr);
+    transfer(s, vreg, load, signed, size == 8 || signed, size, rt2, addr + (size as! u64));
+    if mode != 2 {
+        set_xs(s, rn, base + off);
+    }
+}
+
+// --- data processing (register) -------------------------------------------------
+
+// ShiftReg(m, type, amount) at width sf.
+fn shift_reg(x: u64, sh: i64, amt: i64, sf: bool) -> u64 {
+    let size = if sf {
+        64
+    } else {
+        32
+    };
+    let v = wval(sf, x);
+    let a = amt as! u64;
+    return wval(sf, match sh {
+        0 => v << a,
+        1 => v >> a,
+        2 => ((sext(v, size) as! i64) >> a) as! u64,
+        _ => ror(v, amt, size),
+    });
+}
+
+fn asr_w(sf: bool, x: u64, amt: i64) -> u64 {
+    let size = if sf {
+        64
+    } else {
+        32
+    };
+    return wval(sf, ((sext(wval(sf, x), size) as! i64) >> (amt as! u64)) as! u64);
+}
+
+// The high 64 bits of the product of a and b.
+fn mulhi_u(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xffff_ffff;
+    let a1 = a >> 32;
+    let b0 = b & 0xffff_ffff;
+    let b1 = b >> 32;
+    let lo = a0 * b0;
+    let m1 = a1 * b0 + (lo >> 32);
+    let m2 = a0 * b1 + (m1 & 0xffff_ffff);
+    return a1 * b1 + (m1 >> 32) + (m2 >> 32);
+}
+
+fn dp_reg(s: Sim&, w: u32) {
+    let sf = fld(w, 31, 1) == 1;
+    let rd = fld(w, 0, 5);
+    let rn = fld(w, 5, 5);
+    let rm = fld(w, 16, 5);
+    let size = if sf {
+        64
+    } else {
+        32
+    };
+    if fld(w, 24, 5) == 10 {
+        // logical (shifted register)
+        let sh = fld(w, 22, 2);
+        let amt = fld(w, 10, 6);
+        var y = shift_reg(xr(s, rm), sh, amt, sf);
+        if fld(w, 21, 1) == 1 {
+            y = wval(sf, ~y);
+        }
+        let x = wval(sf, xr(s, rn));
+        match fld(w, 29, 2) {
+            0 => set_x(s, rd, x & y),
+            1 => set_x(s, rd, x | y),
+            2 => set_x(s, rd, x ^ y),
+            _ => {
+                set_nz(s, sf, x & y);
+                set_x(s, rd, x & y);
+            },
+        }
+        return;
+    }
+    if fld(w, 24, 5) == 11 {
+        // add/sub, shifted or extended register
+        let sub = fld(w, 30, 1) == 1;
+        let flags = fld(w, 29, 1) == 1;
+        var x: u64 = 0;
+        var y: u64 = 0;
+        if fld(w, 21, 1) == 0 {
+            let sh = fld(w, 22, 2);
+            let amt = fld(w, 10, 6);
+            if sh == 3 {
+                undecoded(s);
+                return;
+            }
+            x = wval(sf, xr(s, rn));
+            y = shift_reg(xr(s, rm), sh, amt, sf);
+        } else {
+            x = wval(sf, xs(s, rn));
+            y = wval(sf, ext_reg(xr(s, rm), fld(w, 13, 3), fld(w, 10, 3)));
+        }
+        let r = if sub {
+            awc(s, sf, x, wval(sf, ~y), 1, flags)
+        } else {
+            awc(s, sf, x, y, 0, flags)
+        };
+        if flags || fld(w, 21, 1) == 0 {
+            set_x(s, rd, r);
+        } else {
+            set_xs(s, rd, r);
+        }
+        return;
+    }
+    if fld(w, 21, 8) == 0xd6 {
+        dp_src(s, w, sf, rd, rn, rm, size);
+        return;
+    }
+    if fld(w, 21, 8) == 0xd4 {
+        // conditional select
+        let op = fld(w, 30, 1);
+        let op2 = fld(w, 10, 2);
+        if fld(w, 29, 1) == 1 || op2 >= 2 {
+            undecoded(s);
+            return;
+        }
+        if holds(s, fld(w, 12, 4)) {
+            set_x(s, rd, wval(sf, xr(s, rn)));
+        } else {
+            let y = xr(s, rm);
+            set_x(s, rd, wval(sf, if op == 0 && op2 == 0 {
+                y
+            } else if op == 0 {
+                y + 1
+            } else if op2 == 0 {
+                ~y
+            } else {
+                0 - y
+            }));
+        }
+        return;
+    }
+    if fld(w, 24, 5) == 27 {
+        // three sources
+        let op31 = fld(w, 21, 3);
+        let o0 = fld(w, 15, 1);
+        let a = xr(s, fld(w, 10, 5));
+        let x = xr(s, rn);
+        let y = xr(s, rm);
+        if op31 == 0 {
+            set_x(s, rd, wval(sf, if o0 == 0 {
+                a + x * y
+            } else {
+                a - x * y
+            }));
+        } else if op31 == 6 && sf && o0 == 0 {
+            set_x(s, rd, mulhi_u(x, y));
+        } else if op31 == 2 && sf && o0 == 0 {
+            var hi = mulhi_u(x, y);
+            if (x as! i64) < 0 {
+                hi -= y;
+            }
+            if (y as! i64) < 0 {
+                hi -= x;
+            }
+            set_x(s, rd, hi);
+        } else {
+            undecoded(s);
+        }
+        return;
+    }
+    undecoded(s);
+}
+
+// Data processing, one or two sources.
+fn dp_src(s: Sim&, w: u32, sf: bool, rd: i64, rn: i64, rm: i64, size: i64) {
+    let opcode = fld(w, 10, 6);
+    let x = wval(sf, xr(s, rn));
+    if fld(w, 30, 1) == 1 {
+        if rm != 0 {
+            undecoded(s);
+            return;
+        }
+        match opcode {
+            0 => {
+                var r: u64 = 0;
+                for k in 0..size {
+                    r |= ((x >> (k as! u64)) & 1) << ((size - 1 - k) as! u64);
+                }
+                set_x(s, rd, r);
+            },
+            4 => {
+                var n = 0;
+                while n < size && (x >> ((size - 1 - n) as! u64)) & 1 == 0 {
+                    n++;
+                }
+                set_x(s, rd, n as! u64);
+            },
+            _ => undecoded(s),
+        }
+        return;
+    }
+    let y = wval(sf, xr(s, rm));
+    match opcode {
+        2 => set_x(s, rd, if y == 0 {
+            0
+        } else {
+            x / y
+        }),
+        3 => {
+            let a = sext(x, size) as! i64;
+            let b = sext(y, size) as! i64;
+            var q: u64 = 0;
+            if b == 0 {
+                q = 0;
+            } else if b == -1 {
+                q = 0 - (a as! u64);
+            } else {
+                q = (a / b) as! u64;
+            }
+            set_x(s, rd, wval(sf, q));
+        },
+        8 => set_x(s, rd, wval(sf, x << ((y % (size as! u64)) as! u64))),
+        9 => set_x(s, rd, x >> (y % (size as! u64))),
+        10 => set_x(s, rd, asr_w(sf, x, (y % (size as! u64)) as! i64)),
+        11 => set_x(s, rd, ror(x, (y % (size as! u64)) as! i64, size)),
+        _ => undecoded(s),
+    }
+}

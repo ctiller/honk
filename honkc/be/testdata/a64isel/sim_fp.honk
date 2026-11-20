@@ -1,0 +1,443 @@
+// The simulator's scalar floating-point instructions (sim.honk), decoded
+// by the Arm ARM's "Data Processing -- Scalar Floating-Point and Advanced
+// SIMD" tables, with the manual's FP pseudocode where it matters and the
+// host's IEEE 754 arithmetic (round to nearest even) for the rest:
+// FPProcessNaNs (a signalling NaN operand first, quietened, then a quiet
+// one, Rn before Rm); an invalid operation gives the default NaN (FPCR.DN
+// is 0 under Linux, so only invalid operations make it); FPMin/FPMax order
+// -0.0 below +0.0; FPCompare's NZCV; FPRoundInt; FPConvertNaN; FPToFixed
+// saturates and gives 0 for NaN; VFPExpandImm.
+namespace a64sim;
+import .sim;
+import binary;
+import math;
+
+// A float's bits at single (low 32) or double precision.
+fn nan_of(single: bool, x: u64) -> bool {
+    return if single {
+        x & 0x7f80_0000 == 0x7f80_0000 && x & 0x7f_ffff != 0
+    } else {
+        x & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && x & 0xf_ffff_ffff_ffff != 0
+    };
+}
+
+fn quiet_bit(single: bool) -> u64 {
+    return if single {
+        0x40_0000
+    } else {
+        0x8_0000_0000_0000
+    };
+}
+
+fn snan_of(single: bool, x: u64) -> bool {
+    return nan_of(single, x) && x & quiet_bit(single) == 0;
+}
+
+fn default_nan(single: bool) -> u64 {
+    return if single {
+        0x7fc0_0000
+    } else {
+        0x7ff8_0000_0000_0000
+    };
+}
+
+fn sign_bit(single: bool) -> u64 {
+    return if single {
+        0x8000_0000
+    } else {
+        0x8000_0000_0000_0000
+    };
+}
+
+// FPProcessNaNs: the NaN result of an operation on a and b, if any.
+fn process_nans(single: bool, a: u64, b: u64) -> u64, bool {
+    if snan_of(single, a) {
+        return a | quiet_bit(single), true;
+    }
+    if snan_of(single, b) {
+        return b | quiet_bit(single), true;
+    }
+    if nan_of(single, a) {
+        return a, true;
+    }
+    if nan_of(single, b) {
+        return b, true;
+    }
+    return 0, false;
+}
+
+fn val(single: bool, x: u64) -> f64 {
+    return if single {
+        ::binary::f32_of_bits(x as! u32)
+    } else {
+        ::binary::f64_of_bits(x)
+    };
+}
+
+// x (exactly representable at the precision) as bits.
+fn bits(single: bool, x: f64) -> u64 {
+    return if single {
+        ::binary::bits_of_f32(x as f32)
+    } else {
+        ::binary::bits_of_f64(x)
+    };
+}
+
+fn is_zero(single: bool, x: u64) -> bool {
+    return x & ~sign_bit(single) == 0;
+}
+
+// Fadd/Fsub/Fmul/Fdiv (op 2, 3, 0, 1) with rounding at the precision.
+fn arith(single: bool, op: i64, a: u64, b: u64) -> u64 {
+    let n, isn = process_nans(single, a, b);
+    if isn {
+        return n;
+    }
+    var r: u64 = 0;
+    if single {
+        let p = ::binary::f32_of_bits(a as! u32);
+        let q = ::binary::f32_of_bits(b as! u32);
+        let y = match op {
+            0 => p * q,
+            1 => p / q,
+            2 => p + q,
+            _ => p - q,
+        };
+        r = ::binary::bits_of_f32(y);
+    } else {
+        let p = ::binary::f64_of_bits(a);
+        let q = ::binary::f64_of_bits(b);
+        let y = match op {
+            0 => p * q,
+            1 => p / q,
+            2 => p + q,
+            _ => p - q,
+        };
+        r = ::binary::bits_of_f64(y);
+    }
+    return if nan_of(single, r) {
+        default_nan(single)
+    } else {
+        r
+    };
+}
+
+// FPMin (max when !min).
+fn minmax(single: bool, min: bool, a: u64, b: u64) -> u64 {
+    let n, isn = process_nans(single, a, b);
+    if isn {
+        return n;
+    }
+    if is_zero(single, a) && is_zero(single, b) {
+        return if min {
+            a | b
+        } else {
+            a & b
+        };
+    }
+    let lt = val(single, a) < val(single, b);
+    return if lt == min {
+        a
+    } else {
+        b
+    };
+}
+
+// FPRoundInt of x: mode 0 nearest even, 1 toward +inf, 2 toward -inf, 3 toward zero.
+fn round_int(single: bool, mode: i64, a: u64) -> u64 {
+    if nan_of(single, a) {
+        return a | quiet_bit(single);
+    }
+    let x = val(single, a);
+    if x != x || x >= 4503599627370496.0 || x <= -4503599627370496.0 || is_zero(single, a) {
+        return a;
+    }
+    let t: f64 = x as! i64;
+    let frac = x - t;
+    var r = t;
+    match mode {
+        0 => {
+            let d = if frac < 0.0 {
+                0.0 - frac
+            } else {
+                frac
+            };
+            let odd = (t as! i64) % 2 != 0;
+            if d > 0.5 || (d == 0.5 && odd) {
+                r = if x < 0.0 {
+                    t - 1.0
+                } else {
+                    t + 1.0
+                };
+            }
+        },
+        1 => {
+            if frac > 0.0 {
+                r = t + 1.0;
+            }
+        },
+        2 => {
+            if frac < 0.0 {
+                r = t - 1.0;
+            }
+        },
+        _ => {},
+    }
+    let rb = bits(single, r);
+    return if r == 0.0 {
+        rb | (a & sign_bit(single))
+    } else {
+        rb
+    };
+}
+
+// FPToFixed toward zero into an int of n bits (32 or 64), saturating.
+fn to_int(single: bool, a: u64, signed: bool, n: i64) -> u64 {
+    if nan_of(single, a) {
+        return 0;
+    }
+    let x = val(single, a);
+    var hi = 1.0;
+    for k in 0..(if signed {
+        n - 1
+    } else {
+        n
+    }) {
+        hi *= 2.0;
+    }
+    if signed {
+        if x >= hi {
+            return ones(n - 1);
+        }
+        if x <= 0.0 - hi {
+            return ones(n) & ~ones(n - 1);
+        }
+        return ones(n) & ((x as! i64) as! u64);
+    }
+    if x >= hi {
+        return ones(n);
+    }
+    if x <= -1.0 {
+        return 0;
+    }
+    if x < 0.0 {
+        return 0;
+    }
+    return x as! u64;
+}
+
+// VFPExpandImm(imm8) at the precision.
+fn expand_imm(single: bool, imm8: i64) -> u64 {
+    let sign = ((imm8 >> 7) & 1) as! u64;
+    let b6 = ((imm8 >> 6) & 1) as! u64;
+    let e = if single {
+        8
+    } else {
+        11
+    };
+    let f = if single {
+        23
+    } else {
+        52
+    };
+    var exp = (1 - b6) << ((e - 1) as! u64);
+    if b6 == 1 {
+        exp |= ones(e - 3) << 2;
+    }
+    exp |= ((imm8 >> 4) & 3) as! u64;
+    let frac = ((imm8 & 15) as! u64) << ((f - 4) as! u64);
+    return (sign << ((e + f) as! u64)) | (exp << (f as! u64)) | frac;
+}
+
+fn set_v(s: Sim&, single: bool, rd: i64, x: u64) {
+    s.v[rd] = if single {
+        lo32(x)
+    } else {
+        x
+    };
+}
+
+fn vget(s: const Sim&, single: bool, r: i64) -> u64 {
+    return if single {
+        lo32(s.v[r])
+    } else {
+        s.v[r]
+    };
+}
+
+fn fp(s: Sim&, w: u32) {
+    if fld(w, 24, 5) != 30 || fld(w, 21, 1) != 1 || fld(w, 29, 1) != 0 || fld(w, 23, 1) != 0 {
+        undecoded(s);
+        return;
+    }
+    let single = fld(w, 22, 1) == 0;
+    let rd = fld(w, 0, 5);
+    let rn = fld(w, 5, 5);
+    let rm = fld(w, 16, 5);
+    if fld(w, 10, 6) == 0 {
+        fp_int(s, w, single, rd, rn);
+        return;
+    }
+    if fld(w, 30, 1) != 0 || fld(w, 31, 1) != 0 {
+        undecoded(s);
+        return;
+    }
+    let a = vget(s, single, rn);
+    if fld(w, 10, 5) == 16 {
+        let opcode = fld(w, 15, 6);
+        match opcode {
+            0 => set_v(s, single, rd, a),
+            1 => set_v(s, single, rd, a & ~sign_bit(single)),
+            2 => set_v(s, single, rd, a ^ sign_bit(single)),
+            3 => {
+                var r: u64 = 0;
+                if nan_of(single, a) {
+                    r = a | quiet_bit(single);
+                } else if !is_zero(single, a) && a & sign_bit(single) != 0 {
+                    r = default_nan(single);
+                } else if single {
+                    r = ::binary::bits_of_f32(::sqrt(::binary::f32_of_bits(a as! u32)));
+                } else {
+                    r = ::binary::bits_of_f64(::sqrt(::binary::f64_of_bits(a)));
+                }
+                set_v(s, single, rd, r);
+            },
+            4,
+            5 => {
+                convert(s, single, opcode == 4, rd, a);
+            },
+            8 => set_v(s, single, rd, round_int(single, 0, a)),
+            9 => set_v(s, single, rd, round_int(single, 1, a)),
+            10 => set_v(s, single, rd, round_int(single, 2, a)),
+            11 => set_v(s, single, rd, round_int(single, 3, a)),
+            _ => undecoded(s),
+        }
+        return;
+    }
+    if fld(w, 10, 4) == 8 && fld(w, 14, 2) == 0 {
+        // FCMP
+        let op2 = fld(w, 0, 5);
+        let b = if op2 == 8 {
+            0
+        } else {
+            vget(s, single, rm)
+        };
+        if (op2 != 0 && op2 != 8) || (op2 == 8 && rm != 0) {
+            undecoded(s);
+            return;
+        }
+        if nan_of(single, a) || nan_of(single, b) {
+            s.nf = false;
+            s.zf = false;
+            s.cf = true;
+            s.vf = true;
+        } else {
+            let x = val(single, a);
+            let y = val(single, b);
+            s.nf = x < y;
+            s.zf = x == y;
+            s.cf = !(x < y);
+            s.vf = false;
+        }
+        return;
+    }
+    if fld(w, 10, 3) == 4 && fld(w, 5, 5) == 0 {
+        set_v(s, single, rd, expand_imm(single, fld(w, 13, 8)));
+        return;
+    }
+    if fld(w, 10, 2) == 2 {
+        let b = vget(s, single, rm);
+        let opcode = fld(w, 12, 4);
+        if opcode <= 3 {
+            set_v(s, single, rd, arith(single, opcode, a, b));
+        } else if opcode == 4 || opcode == 5 {
+            set_v(s, single, rd, minmax(single, opcode == 5, a, b));
+        } else {
+            undecoded(s);
+        }
+        return;
+    }
+    if fld(w, 10, 2) == 3 {
+        set_v(s, single, rd, if holds(s, fld(w, 12, 4)) {
+            a
+        } else {
+            vget(s, single, rm)
+        });
+        return;
+    }
+    undecoded(s);
+}
+
+// FCVT from the precision `single` says to the other: to single when `to_single`.
+fn convert(s: Sim&, single: bool, to_single: bool, rd: i64, a: u64) {
+    if to_single == single {
+        undecoded(s);
+        return;
+    }
+    if to_single {
+        if nan_of(false, a) {
+            s.v[rd] = ((a >> 32) & 0x8000_0000) | 0x7fc0_0000 | ((a >> 29) & 0x3f_ffff);
+        } else {
+            s.v[rd] = ::binary::bits_of_f32(::binary::f64_of_bits(a) as f32);
+        }
+        return;
+    }
+    if nan_of(true, a) {
+        s.v[rd] = ((a & 0x8000_0000) << 32) | 0x7ff8_0000_0000_0000 | ((a & 0x3f_ffff) << 29);
+    } else {
+        s.v[rd] = ::binary::bits_of_f64(::binary::f32_of_bits(a as! u32));
+    }
+}
+
+// Conversions between FP and general registers: SCVTF, UCVTF, FCVTZS,
+// FCVTZU, FMOV.
+fn fp_int(s: Sim&, w: u32, single: bool, rd: i64, rn: i64) {
+    let sf = fld(w, 31, 1) == 1;
+    let rmode = fld(w, 19, 2);
+    let opcode = fld(w, 16, 3);
+    let n = if sf {
+        64
+    } else {
+        32
+    };
+    if rmode == 0 && (opcode == 2 || opcode == 3) {
+        let x = wval(sf, xr(s, rn));
+        let signed = opcode == 2;
+        let iv = if sf {
+            x as! i64
+        } else {
+            sext(x, 32) as! i64
+        };
+        if single {
+            var y: f32 = 0.0;
+            if signed {
+                y = iv;
+            } else {
+                y = x;
+            }
+            set_v(s, true, rd, ::binary::bits_of_f32(y));
+        } else {
+            var y: f64 = 0.0;
+            if signed {
+                y = iv;
+            } else {
+                y = x;
+            }
+            set_v(s, false, rd, ::binary::bits_of_f64(y));
+        }
+        return;
+    }
+    if rmode == 3 && (opcode == 0 || opcode == 1) {
+        set_x(s, rd, to_int(single, vget(s, single, rn), opcode == 0, n));
+        return;
+    }
+    if rmode == 0 && (opcode == 6 || opcode == 7) && sf != single {
+        if opcode == 6 {
+            set_x(s, rd, vget(s, single, rn));
+        } else {
+            set_v(s, single, rd, wval(sf, xr(s, rn)));
+        }
+        return;
+    }
+    undecoded(s);
+}

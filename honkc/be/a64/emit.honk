@@ -1,0 +1,453 @@
+// A64 emission after register allocation (demand/be_a64_isel.honk): the
+// frame and its prologue and epilogue, blocks in order with ra's edits
+// around their instructions, edge blocks, trap islands, jump tables and
+// the relaxation of conditional branches that do not reach; and
+// compile_module, the whole pipeline to an ELF object. emit_inst.honk
+// emits each instruction.
+namespace a64;
+import binary;
+import demand.be_a64;
+import demand.be_a64_isel;
+import demand.be_ir;
+import demand.be_obj;
+import be.types;
+import demand.be_ra;
+import .isel;
+import .emit_inst;
+import be.obj.obj;
+import be.ra.ra;
+
+// Emission's state: the frame, labels, the conditional branch sites (and
+// which are emitted long), jump table entries and trap sites.
+root struct Em {
+    saved_x: i64[>..] = [],   // callee-saved X registers to save, increasing
+    saved_v: i64[>..] = [],   // and V registers (their D halves)
+    frame: i64 = 0,   // bytes below the saved registers
+    ret_base: i64 = 0,
+    spill_base: i64 = 0,
+    slot_base: i64 = 0,
+    blabel: i64[>..] = [],   // per VCode block
+    elabel: i64[>..] = [],   // per edge with edge edits, else -1
+    trap_code: i64[>..] = [],   // trap islands: code and label
+    trap_label: i64[>..] = [],
+    traps: TrapSite[>..] = [],
+    long: bool[>..] = [],   // per conditional branch site: emitted long
+    site: i64 = 0,   // the next site's number
+    short_site: i64[>..] = [],   // short sites emitted: number, word offset, label
+    short_at: i64[>..] = [],
+    short_label: i64[>..] = [],
+    jt_at: i64[>..] = [],   // jump table entries: offset, label, table start
+    jt_label: i64[>..] = [],
+    jt_base: i64[>..] = [],
+    cur: i64 = 0,   // the block being emitted
+}
+
+// --- the frame -------------------------------------------------------------------
+
+fn frame_layout(em: Em&, vf: const VFunc&, o: const ra::Out&) {
+    for p in o.callee_saved {
+        if is_vreg_class(p) {
+            em.saved_v.push(hw(p));
+        } else {
+            em.saved_x.push(hw(p));
+        }
+    }
+    em.ret_base = vf.out_size;
+    em.spill_base = vf.out_size + vf.ret_size;
+    em.slot_base = round16(em.spill_base + 8 * o.slots);
+    em.frame = em.slot_base + vf.slot_size;
+}
+
+// SP -= n (or += n when !down).
+fn sp_adjust(n: i64, down: bool) / { Asm } {
+    if n == 0 {
+        return;
+    }
+    if n < 1 << 24 {
+        let hi = n >> 12;
+        let lo = n & 0xfff;
+        if hi > 0 {
+            emit(if down {
+                sub_imm(Width.X, 31, 31, hi, true)
+            } else {
+                add_imm(Width.X, 31, 31, hi, true)
+            });
+        }
+        if lo > 0 {
+            emit(if down {
+                sub_imm(Width.X, 31, 31, lo, false)
+            } else {
+                add_imm(Width.X, 31, 31, lo, false)
+            });
+        }
+        return;
+    }
+    mov_imm(Width.X, 17, n as! u64);
+    emit(if down {
+        sub_ext(Width.X, 31, 31, 17, Extend.Uxtx, 0)
+    } else {
+        add_ext(Width.X, 31, 31, 17, Extend.Uxtx, 0)
+    });
+}
+
+// Pushes (or pops, in reverse) the registers rs of access a in pairs.
+fn push_regs(a: Acc, rs: const i64[:]) / { Asm } {
+    var k = 0;
+    while k < rs.len {
+        if k + 1 < rs.len {
+            emit(stp(a, rs[k], rs[k + 1], 31, -16, Idx.Pre));
+        } else {
+            emit(str_idx(a, rs[k], 31, -16, Idx.Pre));
+        }
+        k += 2;
+    }
+}
+
+fn pop_regs(a: Acc, rs: const i64[:]) / { Asm } {
+    var k = (rs.len + 1) / 2 * 2 - 2;
+    while k >= 0 {
+        if k + 1 < rs.len {
+            emit(ldp(a, rs[k], rs[k + 1], 31, 16, Idx.Post));
+        } else {
+            emit(ldr_idx(a, rs[k], 31, 16, Idx.Post));
+        }
+        k -= 2;
+    }
+}
+
+fn prologue(em: const Em&) / { Asm } {
+    emit(stp(Acc.X, 29, 30, 31, -16, Idx.Pre));
+    emit(mov_sp(29, 31));
+    push_regs(Acc.X, em.saved_x);
+    push_regs(Acc.D, em.saved_v);
+    sp_adjust(em.frame, true);
+}
+
+fn epilogue(em: const Em&) / { Asm } {
+    sp_adjust(em.frame, false);
+    pop_regs(Acc.D, em.saved_v);
+    pop_regs(Acc.X, em.saved_x);
+    emit(ldp(Acc.X, 29, 30, 31, 16, Idx.Post));
+    emit(ret());
+}
+
+// A load (or store) of a at rn + off, through X17 when no immediate form
+// reaches.
+fn mem_op(load: bool, a: Acc, rt: i64, rn: i64, off: i64) / { Asm } {
+    let size = acc_size(a);
+    if off >= 0 && off % size == 0 && off / size < 4096 {
+        emit(if load {
+            ldr_uoff(a, rt, rn, off)
+        } else {
+            str_uoff(a, rt, rn, off)
+        });
+    } else if off >= -256 && off < 256 {
+        emit(if load {
+            ldur(a, rt, rn, off)
+        } else {
+            stur(a, rt, rn, off)
+        });
+    } else {
+        mov_imm(Width.X, 17, off as! u64);
+        emit(if load {
+            ldr_reg(a, rt, rn, 17, Extend.Uxtx, false)
+        } else {
+            str_reg(a, rt, rn, 17, Extend.Uxtx, false)
+        });
+    }
+}
+
+// rd = SP + off.
+fn addr_sp(rd: i64, off: i64) / { Asm } {
+    if off >= 0 && off < 4096 {
+        emit(add_imm(Width.X, rd, 31, off, false));
+    } else {
+        mov_imm(Width.X, 17, off as! u64);
+        emit(add_ext(Width.X, rd, 31, 17, Extend.Uxtx, 0));
+    }
+}
+
+// --- edits -------------------------------------------------------------------
+
+fn emit_edit(em: const Em&, e: ra::Edit) / { Asm } {
+    if e.from == e.to {
+        return;
+    }
+    let fl = e.cls == ra::Class.Float;
+    let a = if fl {
+        Acc.D
+    } else {
+        Acc.X
+    };
+    if ra::is_slot(e.from) {
+        mem_op(true, a, hw(e.to), 31, em.spill_base + 8 * ra::slot_of(e.from));
+    } else if ra::is_slot(e.to) {
+        mem_op(false, a, hw(e.from), 31, em.spill_base + 8 * ra::slot_of(e.to));
+    } else if fl {
+        emit(fmov(FSz.D, hw(e.to), hw(e.from)));
+    } else {
+        emit(mov_reg(Width.X, hw(e.to), hw(e.from)));
+    }
+}
+
+// --- branches ------------------------------------------------------------------
+
+// The label edge e's branch goes to: its edge block's, else its target's.
+fn edge_target(em: const Em&, vc: const ra::Func&, e: i64) -> i64 {
+    return if em.elabel[e] >= 0 {
+        em.elabel[e]
+    } else {
+        em.blabel[vc.edges[e].to]
+    };
+}
+
+// Whether edge e falls through from the block being emitted.
+fn falls_through(em: const Em&, vc: const ra::Func&, e: i64) -> bool {
+    return em.elabel[e] < 0 && vc.edges[e].to == em.cur + 1;
+}
+
+// The next conditional branch site's number, and whether it is long.
+fn next_site(em: Em&) -> i64, bool {
+    let k = em.site;
+    em.site++;
+    if em.long.len <= k {
+        em.long.resize(k + 1, false);
+    }
+    return k, em.long[k];
+}
+
+fn mark_short(em: Em&, k: i64, l: i64) / { Asm } {
+    em.short_site.push(k);
+    em.short_at.push(pos());
+    em.short_label.push(l);
+}
+
+// B.c to label l: short, or B.!c over a B when the site is long.
+fn cbr(em: Em&, c: Cond, l: i64) / { Asm } {
+    let k, long = next_site(em);
+    if long {
+        emit(b_cond(invert(c), 8));
+        b_to(l);
+    } else {
+        mark_short(em, k, l);
+        b_cond_to(c, l);
+    }
+}
+
+// CBNZ rt, l (CBZ when !nz), relaxed the same way.
+fn cbzr(em: Em&, nz: bool, w: Width, rt: i64, l: i64) / { Asm } {
+    let k, long = next_site(em);
+    if long {
+        emit(if nz {
+            cbz(w, rt, 8)
+        } else {
+            cbnz(w, rt, 8)
+        });
+        b_to(l);
+    } else {
+        mark_short(em, k, l);
+        if nz {
+            cbnz_to(w, rt, l);
+        } else {
+            cbz_to(w, rt, l);
+        }
+    }
+}
+
+// The label of the trap island for code.
+fn trap_to(em: Em&, code: i64) -> i64 / { Asm } {
+    for k in 0..em.trap_code.len {
+        if em.trap_code[k] == code {
+            return em.trap_label[k];
+        }
+    }
+    em.trap_code.push(code);
+    let l = new_label();
+    em.trap_label.push(l);
+    return l;
+}
+
+// UDF #code, recorded as a trap site.
+fn udf_trap(em: Em&, code: i64) / { Asm } {
+    em.traps.push(TrapSite { at: pos(), code: code });
+    emit(udf(code));
+}
+
+// --- the function -------------------------------------------------------------
+
+// One emission of the function into the current (empty) buffer.
+fn emit_body(em: excl Em&, vc: const ra::Func&, vf: const VFunc&, o: const ra::Out&, syms: const i64[:]) / { Asm } {
+    em.blabel.clear();
+    em.elabel.clear();
+    em.trap_code.clear();
+    em.trap_label.clear();
+    em.traps.clear();
+    em.site = 0;
+    em.short_site.clear();
+    em.short_at.clear();
+    em.short_label.clear();
+    em.jt_at.clear();
+    em.jt_label.clear();
+    em.jt_base.clear();
+    for b in 0..vc.blocks.len {
+        em.blabel.push(new_label());
+    }
+    em.elabel.resize(vc.edges.len, -1);
+    for e in o.edge_edits {
+        if em.elabel[e.edge] < 0 {
+            em.elabel[e.edge] = new_label();
+        }
+    }
+    prologue(em);
+    var ed = 0;
+    for b in 0..vc.blocks.len {
+        em.cur = b;
+        bind(em.blabel[b]);
+        let blk = vc.blocks[b];
+        for i in blk.first..blk.end {
+            while ed < o.edits.len && o.edits[ed].point <= 2 * i {
+                if o.edits[ed].point < 2 * i {
+                    abort("a64: ra's edits are out of order");
+                }
+                emit_edit(em, o.edits[ed]);
+                ed++;
+            }
+            emit_inst(em, vc, vf, o, syms, i);
+            while ed < o.edits.len && o.edits[ed].point == 2 * i + 1 {
+                emit_edit(em, o.edits[ed]);
+                ed++;
+            }
+        }
+    }
+    if ed < o.edits.len {
+        abort("a64: ra's edits are out of order");
+    }
+    em.cur = -1;
+    var k = 0;
+    while k < o.edge_edits.len {
+        let e = o.edge_edits[k].edge;
+        bind(em.elabel[e]);
+        while k < o.edge_edits.len && o.edge_edits[k].edge == e {
+            emit_edit(em, o.edge_edits[k]);
+            k++;
+        }
+        b_to(em.blabel[vc.edges[e].to]);
+    }
+    for t in 0..em.trap_code.len {
+        bind(em.trap_label[t]);
+        udf_trap(em, em.trap_code[t]);
+    }
+    for j in 0..em.jt_at.len {
+        let d = Asm::labels()[em.jt_label[j]] - em.jt_base[j];
+        patch(em.jt_at[j], (d & 0xffff_ffff) as! u32);
+    }
+}
+
+// Marks every short site whose target is out of reach long: whether any was.
+fn widen(em: Em&, range: i64) -> bool / { Asm } {
+    var grew = false;
+    for j in 0..em.short_site.len {
+        let d = Asm::labels()[em.short_label[j]] - em.short_at[j];
+        if d >= range || d < 0 - range || !fix_fits(FixKind.Imm19, d) {
+            em.long[em.short_site[j]] = true;
+            grew = true;
+        }
+    }
+    return grew;
+}
+
+fn emit_func(vc: const ra::Func&, vf: const VFunc&, o: const ra::Out&, syms: const i64[:], traps: TrapSite[>..]&,
+    opts: EmitOpts) {
+    var em = Em {};
+    frame_layout(em, vf, o);
+    var bytes: u8[>..] = [];
+    var relocs: be::Reloc[>..] = [];
+    var done = false;
+    while !done {
+        with Own(Code {}) {
+            emit_body(excl em, vc, vf, o, syms);
+            if !widen(em, opts.cond_range) {
+                if resolve() != 0 {
+                    abort("a64: a branch does not reach its label");
+                }
+                bytes.append(Asm::bytes());
+                relocs.append(Asm::relocs());
+                done = true;
+            }
+        }
+    }
+    let base = pos();
+    Asm::bytes().append(bytes);
+    for r in relocs {
+        Asm::relocs().push(be::Reloc { at: base + r.at, kind: r.kind, sym: r.sym, addend: r.addend });
+    }
+    for t in em.traps {
+        traps.push(TrapSite { at: base + t.at, code: t.code });
+    }
+}
+
+// --- the module ------------------------------------------------------------------
+
+fn name_of(r: ir::Run) -> const u8[:] / { ir::Ir } {
+    return ir::Ir::bytes()[r.first..r.first + r.n];
+}
+
+fn compile_module(o: obj::Obj&, opts: EmitOpts) {
+    obj::init(o, obj::Machine.Aarch64);
+    let text = obj::add_section(o, ".text", obj::SecKind.Text, 16);
+    let data = obj::add_section(o, ".data", obj::SecKind.Data, 16);
+    let tsec = obj::add_section(o, ".honk_traps", obj::SecKind.Rodata, 8);
+    var syms: i64[>..] = [];
+    let nf = ir::Ir::funcs().len;
+    for f in 0..nf {
+        let fr = ir::Ir::funcs()[f];
+        if fr.has_body {
+            syms.push(obj::declare(o, name_of(fr.name), obj::Bind.Global, obj::SymKind.Func));
+        } else {
+            syms.push(obj::add_undefined(o, name_of(fr.name)));
+        }
+    }
+    for d in 0..ir::Ir::datas().len {
+        let dt = ir::Ir::datas()[d];
+        obj::align_section(o, data, dt.align);
+        let at = if dt.init.n > 0 {
+            obj::append(o, data, ir::Ir::bytes()[dt.init.first..dt.init.first + dt.init.n])
+        } else {
+            obj::reserve(o, data, dt.size)
+        };
+        syms.push(obj::add_symbol(o, name_of(dt.name), data, at, dt.size, obj::Bind.Global, obj::SymKind.Object));
+    }
+    let tsym = obj::section_symbol(o, text);
+    for f in 0..nf {
+        if !ir::Ir::funcs()[f].has_body {
+            continue;
+        }
+        var vc = ra::Func {};
+        var vf = VFunc {};
+        select(f, vc, vf);
+        var t = ra::Target {};
+        target(t);
+        var out = ra::Out {};
+        ra::allocate(vc, t, out);
+        var bytes: u8[>..] = [];
+        var relocs: be::Reloc[>..] = [];
+        var traps: TrapSite[>..] = [];
+        with Own(Code {}) {
+            emit_func(vc, vf, out, syms, traps, opts);
+            bytes.append(Asm::bytes());
+            relocs.append(Asm::relocs());
+        }
+        obj::align_section(o, text, 16);
+        let at = obj::add_code(o, text, bytes, relocs);
+        obj::define(o, syms[f], text, at, bytes.len);
+        for tr in traps {
+            let e = obj::reserve(o, tsec, 8);
+            obj::add_reloc(o, tsec, be::Reloc { at: e, kind: be::RelocKind.Abs64, sym: tsym, addend: at + tr.at });
+            var code: u8[>..] = [];
+            for k in 0..8 {
+                code.push(((tr.code >> (8 * k)) & 0xff) as! u8);
+            }
+            obj::append(o, tsec, code);
+        }
+    }
+}

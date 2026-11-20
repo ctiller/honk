@@ -1,0 +1,205 @@
+// The register allocator tests' harness (test.honk): reports, the
+// targets the tests allocate for, and the oracle runs.
+namespace ra;
+
+import os;
+import demand.be_ra;
+import .test_exec;
+
+struct Report {
+    checks: i64 = 0,
+    failed: i64 = 0,
+}
+
+fn fail(r: Report&, msg: const u8[:]) {
+    Stdio::write_err(f"ra: {msg}\n");
+    r.failed++;
+}
+
+fn expect(r: Report&, what: const u8[:], got: i64, want: i64) {
+    r.checks++;
+    if got != want {
+        fail(r, f"{what}: {got}, want {want}");
+    }
+}
+
+fn expect_true(r: Report&, what: const u8[:], ok: bool) {
+    r.checks++;
+    if !ok {
+        fail(r, what);
+    }
+}
+
+// x86-64 under the System V psABI: 0..15 the GPRs by hardware number
+// (rax rcx rdx rbx rsp rbp rsi rdi r8..r15), 16..31 xmm0..xmm15. rsp and
+// rbp are not allocated, r11 and xmm15 are the scratch registers;
+// caller-saved registers come first in preference.
+fn x64_target(t: Target&) {
+    for n in 0..16 {
+        add_preg(t, Class.Int, n == 3 || n == 4 || n == 5 || n >= 12);
+    }
+    for n in 0..16 {
+        add_preg(t, Class.Float, false);
+    }
+    for n in [0, 1, 2, 6, 7, 8, 9, 10, 3, 12, 13, 14, 15] {
+        allocatable(t, n);
+    }
+    for n in 0..15 {
+        allocatable(t, 16 + n);
+    }
+    set_scratch(t, Class.Int, 11);
+    set_scratch(t, Class.Float, 31);
+}
+
+let RAX = 0;
+let RCX = 1;
+let RDX = 2;
+let RBX = 3;
+let RSI = 6;
+let RDI = 7;
+let R8 = 8;
+let R11 = 11;
+let XMM0 = 16;
+let XMM1 = 17;
+
+// The x64 caller-saved registers: what a call clobbers.
+fn x64_clobber_call(f: Func&) {
+    for n in [0, 1, 2, 6, 7, 8, 9, 10, 11] {
+        clobber(f, n);
+    }
+    for n in 0..16 {
+        clobber(f, 16 + n);
+    }
+}
+
+// aarch64 under AAPCS64: 0..30 x0..x30, 31..62 v0..v31. x16 is the
+// scratch, x17, x18 (platform), x29 (frame) and x30 (link) are not
+// allocated; x19..x28 and v8..v15 are callee-saved; v31 is the scratch.
+fn a64_target(t: Target&) {
+    for n in 0..31 {
+        add_preg(t, Class.Int, n >= 19 && n <= 30);
+    }
+    for n in 0..32 {
+        add_preg(t, Class.Float, n >= 8 && n <= 15);
+    }
+    for n in 0..16 {
+        allocatable(t, n);
+    }
+    for n in 19..29 {
+        allocatable(t, n);
+    }
+    for n in 0..8 {
+        allocatable(t, 31 + n);
+    }
+    for n in 16..31 {
+        allocatable(t, 31 + n);
+    }
+    for n in 8..16 {
+        allocatable(t, 31 + n);
+    }
+    set_scratch(t, Class.Int, 16);
+    set_scratch(t, Class.Float, 62);
+}
+
+// A small machine for pressure: int r0..r2 (r2 callee-saved) and float
+// f0..f1 allocatable (4..5), scratches r3 and f2 (6).
+fn tiny_target(t: Target&) {
+    add_preg(t, Class.Int, false);
+    add_preg(t, Class.Int, false);
+    add_preg(t, Class.Int, true);
+    add_preg(t, Class.Int, false);
+    add_preg(t, Class.Float, false);
+    add_preg(t, Class.Float, false);
+    add_preg(t, Class.Float, false);
+    for n in [0, 1, 2, 4, 5] {
+        allocatable(t, n);
+    }
+    set_scratch(t, Class.Int, 3);
+    set_scratch(t, Class.Float, 6);
+}
+
+// Allocates f for t and runs both oracles on the result: check, and
+// execution from a few seeds. Whether both passed.
+fn alloc_checked(r: Report&, name: const u8[:], f: const Func&, t: const Target&, o: Out&) -> bool {
+    var err: u8[>..] = [];
+    verify(f, t, err);
+    r.checks++;
+    if err.len > 0 {
+        fail(r, f"{name}: verify: {err}");
+        return false;
+    }
+    allocate(f, t, o);
+    check(f, t, o, err);
+    r.checks++;
+    if err.len > 0 {
+        fail(r, f"{name}: check: {err}");
+        return false;
+    }
+    for seed in 0..3 {
+        exec_compare(f, t, o, seed, 400, err);
+    }
+    r.checks++;
+    if err.len > 0 {
+        fail(r, f"{name}: execution: {err}");
+        return false;
+    }
+    return true;
+}
+
+// The allocation of f's operand k of instruction i.
+fn alloc_of(f: const Func&, o: const Out&, i: i64, k: i64) -> i64 {
+    return o.allocs[f.insns[i].op_start + k];
+}
+
+// The number of edits (renames aside) on instructions and edges.
+fn edit_count(o: const Out&) -> i64 {
+    return o.moves + o.stores + o.loads;
+}
+
+fn cons_text(op: Operand) -> u8[] {
+    return match op.cons {
+        Reg => "reg",
+        Any => "any",
+        Stack => "stack",
+        Fixed => f"r{op.preg}",
+        Reuse => f"reuse{op.input}",
+    };
+}
+
+// f as text, for failure messages.
+fn func_text(f: const Func&, out: u8[>..]&) {
+    for b in 0..f.blocks.len {
+        let blk = f.blocks[b];
+        out.append(f"b{b}(");
+        for k in 0..blk.param_count {
+            out.append(f" v{f.params[blk.param_start + k]}");
+        }
+        out.append(" ):\n");
+        for i in blk.first..blk.end {
+            let ins = f.insns[i];
+            out.append(f"  {i} {ins.kind}");
+            for j in ins.op_start..ins.op_start + ins.op_count {
+                let op = f.ops[j];
+                let c = if f.classes[op.vreg] == Class.Int {
+                    "i"
+                } else {
+                    "f"
+                };
+                out.append(f" {op.kind}:v{op.vreg}{c}:{cons_text(op)}");
+            }
+            if ins.clob_count > 0 {
+                out.append(f" clobbers {ins.clob_count}");
+            }
+            out.push('\n');
+        }
+        for e in 0..f.edges.len {
+            if f.edges[e].from == b {
+                out.append(f"  edge {e} -> b{f.edges[e].to}:");
+                for k in 0..f.edges[e].arg_count {
+                    out.append(f" v{f.args[f.edges[e].arg_start + k]}");
+                }
+                out.push('\n');
+            }
+        }
+    }
+}

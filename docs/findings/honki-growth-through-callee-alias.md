@@ -22,6 +22,8 @@ nor `let r .= ws; return f6(r);` with `f6` pushing, nor a chain of six
 calls each passing `ws` on (the same with two calls is rejected). Nor
 `tests/errors_tc/holder_param_callee_grow.honk`: `ws.push(mk(H { r: ws
 }))`, `mk` calling `g(v)`, which pushes through `id(v).r`, its by-value
-holder's reference field. Fix:
+holder's reference field. Nor, with a pool, `Pools::first().push(extra<Pools>())`
+where `extra<G: Pools>()` pushes through `let Q .= G::first();`
+(`grow_root` in `judge_grow` follows only a member's call itself). Fix:
 follow what a reference parameter's local aliases grow and lend, with no
 depth cut-off; add these as cases under `tests/errors_tc/`.

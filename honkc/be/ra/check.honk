@@ -1,0 +1,494 @@
+// The allocation checker (demand/be_ra.honk), after regalloc2's: it knows
+// nothing of how the allocator works. Each location (register or slot)
+// holds a vreg's value symbolically, or nothing known (UNK). Instructions,
+// clobbers and edits transform that state along the CFG; states meet at
+// block entries (a location keeps a vreg only if every predecessor agrees)
+// until a fixpoint; then one more pass checks every operand and edit
+// against the fixpoint states. Blocks never reached are not checked.
+namespace ra;
+
+import demand.be_ra;
+
+let UNK = -1;
+
+root struct Chk {
+    np: i64 = 0,
+    nloc: i64 = 0,
+    ins: i64[>..] = [],   // per block: its entry state, nloc each
+    seen: bool[>..] = [],
+    cur: i64[>..] = [],
+    edge: i64[>..] = [],   // the state after a block's branch
+    fresh: bool[>..] = [],   // per location: written by a rename in the group at hand
+    efresh: bool[>..] = [],
+    // o.edits at point p: pbeg[p]..pbeg[p + 1]; edge e's: gbeg[e]..gbeg[e + 1].
+    pbeg: i64[>..] = [],
+    gbeg: i64[>..] = [],
+    sbeg: i64[>..] = [],
+    sedge: i64[>..] = [],
+    npred: i64[>..] = [],
+    param_block: i64[>..] = [],   // per vreg: the block it is a parameter of, or -1
+    param_index: i64[>..] = [],
+    errors: i64 = 0,
+}
+
+fn chk_fail(c: Chk&, err: u8[>..]&, msg: const u8[:]) {
+    c.errors++;
+    if c.errors <= 20 {
+        err.append(msg);
+        err.push('\n');
+    }
+}
+
+// The state index of a location, or -1 if it is none.
+fn lidx(c: const Chk&, loc: i64) -> i64 {
+    if loc >= 0 && loc < c.np {
+        return loc;
+    }
+    if is_slot(loc) && slot_of(loc) < c.nloc - c.np {
+        return c.np + slot_of(loc);
+    }
+    return -1;
+}
+
+fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
+    var c = Chk {};
+    c.np = t.pregs.len;
+    c.nloc = c.np + o.slots;
+    if o.allocs.len != f.ops.len || o.param_locs.len != f.params.len {
+        chk_fail(c, err, "allocs or param_locs do not match the function");
+        return;
+    }
+    if !index_edits(f, t, o, c, err) {
+        return;
+    }
+    let nb = f.blocks.len;
+    c.ins.resize(nb * c.nloc, UNK);
+    c.seen.resize(nb, false);
+    c.cur.resize(c.nloc, UNK);
+    c.edge.resize(c.nloc, UNK);
+    c.fresh.resize(c.nloc, false);
+    c.efresh.resize(c.nloc, false);
+    if nb == 0 {
+        return;
+    }
+    c.seen[0] = true;
+    var changed = true;
+    while changed {
+        changed = false;
+        for b in 0..nb {
+            if c.seen[b] && flow_block(f, t, o, c, b, false, err) {
+                changed = true;
+            }
+        }
+    }
+    for b in 0..nb {
+        if c.seen[b] {
+            flow_block(f, t, o, c, b, true, err);
+        }
+    }
+    check_callee_saved(f, t, o, c, err);
+}
+
+// Checks the edits' places and ends, and indexes them by point and edge.
+fn index_edits(f: const Func&, t: const Target&, o: const Out&, c: Chk&, err: u8[>..]&) -> bool {
+    let npt = 2 * f.insns.len;
+    c.pbeg.resize(npt + 1, 0);
+    var last = 0;
+    for x in 0..o.edits.len {
+        let ed = o.edits[x];
+        if ed.point < last || ed.point >= npt || ed.edge != -1 {
+            chk_fail(c, err, f"edit {x} is out of order or place");
+            return false;
+        }
+        last = ed.point;
+        c.pbeg[ed.point + 1]++;
+        edit_ends_ok(t, c, ed, f"edit {x}", err);
+    }
+    for p in 0..npt {
+        c.pbeg[p + 1] += c.pbeg[p];
+    }
+    for blk in f.blocks {
+        let p = 2 * blk.end - 1;
+        if blk.end > blk.first && c.pbeg[p + 1] > c.pbeg[p] {
+            chk_fail(c, err, f"edits after the branch at instruction {blk.end - 1}");
+        }
+    }
+    c.gbeg.resize(f.edges.len + 1, 0);
+    last = 0;
+    for x in 0..o.edge_edits.len {
+        let ed = o.edge_edits[x];
+        if ed.edge < last || ed.edge >= f.edges.len || ed.point != -1 {
+            chk_fail(c, err, f"edge edit {x} is out of order or place");
+            return false;
+        }
+        last = ed.edge;
+        c.gbeg[ed.edge + 1]++;
+        edit_ends_ok(t, c, ed, f"edge edit {x}", err);
+    }
+    for e in 0..f.edges.len {
+        c.gbeg[e + 1] += c.gbeg[e];
+    }
+    let nb = f.blocks.len;
+    c.sbeg.resize(nb + 1, 0);
+    c.npred.resize(nb, 0);
+    for e in f.edges {
+        c.sbeg[e.from + 1]++;
+        c.npred[e.to]++;
+    }
+    for b in 0..nb {
+        c.sbeg[b + 1] += c.sbeg[b];
+    }
+    var fill: i64[>..] = [];
+    for b in 0..nb {
+        fill.push(c.sbeg[b]);
+    }
+    c.sedge.resize(f.edges.len, 0);
+    for e in 0..f.edges.len {
+        c.sedge[fill[f.edges[e].from]] = e;
+        fill[f.edges[e].from]++;
+    }
+    c.param_block.resize(f.classes.len, -1);
+    c.param_index.resize(f.classes.len, -1);
+    for b in 0..nb {
+        let blk = f.blocks[b];
+        for k in 0..blk.param_count {
+            c.param_block[f.params[blk.param_start + k]] = b;
+            c.param_index[f.params[blk.param_start + k]] = k;
+        }
+    }
+    return c.errors == 0;
+}
+
+fn edit_ends_ok(t: const Target&, c: Chk&, ed: Edit, what: const u8[:], err: u8[>..]&) {
+    let a = lidx(c, ed.from);
+    let b = lidx(c, ed.to);
+    if a < 0 || b < 0 {
+        chk_fail(c, err, f"{what}: no such location");
+        return;
+    }
+    if ed.from != ed.to && is_slot(ed.from) && is_slot(ed.to) {
+        chk_fail(c, err, f"{what}: from one slot to another");
+    }
+    if (a < c.np && t.pregs[a].class != ed.cls) || (b < c.np && t.pregs[b].class != ed.cls) {
+        chk_fail(c, err, f"{what}: a register of another class");
+    }
+}
+
+// Runs block b from its entry state, then each edge out of it, merging
+// into the successors' entry states: whether one changed. With report,
+// checks as it goes. Edits come in groups (those at one point, those on
+// one edge), each a sequenced parallel move; a rename in a group defines
+// its block parameter afresh, so when the group ends, older copies of the
+// parameter are void. So are they after an edge, but for fresh renames
+// made on it or just before its branch.
+fn flow_block(f: const Func&, t: const Target&, o: const Out&, c: Chk&, b: i64, report: bool, err: u8[>..]&) -> bool {
+    for l in 0..c.nloc {
+        c.cur[l] = c.ins[b * c.nloc + l];
+        c.fresh[l] = false;
+    }
+    let blk = f.blocks[b];
+    for i in blk.first..blk.end {
+        group(f, o, c, c.pbeg[2 * i], c.pbeg[2 * i + 1], i, -1, report, err);
+        run_insn(f, t, o, c, i, report, err);
+        if i + 1 < blk.end {
+            group(f, o, c, c.pbeg[2 * i + 1], c.pbeg[2 * i + 2], -1, -1, report, err);
+        }
+    }
+    for l in 0..c.nloc {
+        c.edge[l] = c.cur[l];
+        c.efresh[l] = c.fresh[l];
+    }
+    var changed = false;
+    for k in c.sbeg[b]..c.sbeg[b + 1] {
+        let e = c.sedge[k];
+        for l in 0..c.nloc {
+            c.cur[l] = c.edge[l];
+            c.fresh[l] = c.efresh[l];
+        }
+        group(f, o, c, c.gbeg[e], c.gbeg[e + 1], -1, e, report, err);
+        let tb = f.blocks[f.edges[e].to];
+        for k2 in tb.param_start..tb.param_start + tb.param_count {
+            void_stale(c, f.params[k2]);
+        }
+        if !report && meet(c, f.edges[e].to) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Locations holding a copy of v made before the fresh ones lose it.
+fn void_stale(c: Chk&, v: i64) {
+    for l in 0..c.nloc {
+        if c.cur[l] == v && !c.fresh[l] {
+            c.cur[l] = UNK;
+        }
+    }
+}
+
+// Edits [lo, hi) of o.edits before instruction `before` (-1: after one),
+// or of o.edge_edits on edge `edge`.
+fn group(f: const Func&, o: const Out&, c: Chk&, lo: i64, hi: i64, before: i64, edge: i64, report: bool, err: u8[>..]&) {
+    if edge < 0 {
+        for l in 0..c.nloc {
+            c.fresh[l] = false;
+        }
+    }
+    for x in lo..hi {
+        let ed = if edge >= 0 {
+            o.edge_edits[x]
+        } else {
+            o.edits[x]
+        };
+        apply(f, c, ed, before, edge, report, err);
+    }
+    for x in lo..hi {
+        let ed = if edge >= 0 {
+            o.edge_edits[x]
+        } else {
+            o.edits[x]
+        };
+        if is_rename(f, c, ed, before, edge) {
+            void_stale(c, ed.vreg);
+        }
+    }
+}
+
+fn meet(c: Chk&, s: i64) -> bool {
+    let base = s * c.nloc;
+    if !c.seen[s] {
+        c.seen[s] = true;
+        for l in 0..c.nloc {
+            c.ins[base + l] = c.cur[l];
+        }
+        return true;
+    }
+    var changed = false;
+    for l in 0..c.nloc {
+        if c.ins[base + l] != UNK && c.ins[base + l] != c.cur[l] {
+            c.ins[base + l] = UNK;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Whether the edit passes an argument to its parameter (which may be the
+// parameter itself, passed around a loop).
+fn is_rename(f: const Func&, c: const Chk&, ed: Edit, before: i64, edge: i64) -> bool {
+    if ed.vreg != ed.src {
+        return true;
+    }
+    if c.param_index[ed.vreg] < 0 {
+        return false;
+    }
+    return if edge >= 0 {
+        passes(f, c, edge, ed.src, ed.vreg)
+    } else {
+        before >= 0 && rename_here(f, c, ed, before)
+    };
+}
+
+// One edit: before instruction `before`, after one (both -1), or on `edge`.
+fn apply(f: const Func&, c: Chk&, ed: Edit, before: i64, edge: i64, report: bool, err: u8[>..]&) {
+    let a = lidx(c, ed.from);
+    let b = lidx(c, ed.to);
+    if a < 0 || b < 0 {
+        return;
+    }
+    let ok = c.cur[a] == ed.src;
+    let rename = is_rename(f, c, ed, before, edge);
+    if report && !ok {
+        chk_fail(c, err, f"edit {ed.from} -> {ed.to} at point {ed.point} on edge {edge}: {loc_name(ed.from)} holds {val_name(c.cur[a])}, not v{ed.src}");
+    }
+    if report && rename {
+        let legal = if edge >= 0 {
+            passes(f, c, edge, ed.src, ed.vreg)
+        } else {
+            before >= 0 && rename_here(f, c, ed, before)
+        };
+        if !legal {
+            chk_fail(c, err, f"edit at point {ed.point} on edge {edge}: v{ed.src} becomes v{ed.vreg} where no edge passes it so");
+        }
+    }
+    c.cur[b] = if ok {
+        ed.vreg
+    } else {
+        UNK
+    };
+    // A copy of a fresh value is fresh too.
+    c.fresh[b] = ok && (rename || c.fresh[a]);
+}
+
+// Whether edge e passes a as parameter p.
+fn passes(f: const Func&, c: const Chk&, e: i64, a: i64, p: i64) -> bool {
+    let ed = f.edges[e];
+    let k = c.param_index[p];
+    return k >= 0 && c.param_block[p] == ed.to && f.args[ed.arg_start + k] == a;
+}
+
+// Whether a rename edit before instruction i stands for one edge: i is
+// the first of the parameter's block and that block's only predecessor
+// edge passes the argument, or i is the branch of a block whose only
+// edge does.
+fn rename_here(f: const Func&, c: const Chk&, ed: Edit, i: i64) -> bool {
+    let b = f.insns[i].blk;
+    let pb = c.param_block[ed.vreg];
+    if pb == b && i == f.blocks[b].first && c.npred[b] == 1 {
+        for e in 0..f.edges.len {
+            if f.edges[e].to == b {
+                return passes(f, c, e, ed.src, ed.vreg);
+            }
+        }
+    }
+    if i == f.blocks[b].end - 1 && c.sbeg[b + 1] - c.sbeg[b] == 1 {
+        return passes(f, c, c.sedge[c.sbeg[b]], ed.src, ed.vreg);
+    }
+    return false;
+}
+
+fn loc_name(loc: i64) -> u8[] {
+    return if is_slot(loc) {
+        f"slot {slot_of(loc)}"
+    } else {
+        f"r{loc}"
+    };
+}
+
+fn val_name(v: i64) -> u8[] {
+    return if v < 0 {
+        "nothing known"
+    } else {
+        f"v{v}"
+    };
+}
+
+// Whether loc meets operand op's constraint (Reuse is checked apart).
+fn cons_ok(f: const Func&, t: const Target&, c: const Chk&, op: Operand, loc: i64) -> bool {
+    let reg = loc >= 0 && loc < c.np && t.pregs[loc].allocatable && t.pregs[loc].class == f.classes[op.vreg];
+    let slot = is_slot(loc) && lidx(c, loc) >= 0;
+    return match op.cons {
+        Reg => reg,
+        Any => reg || slot,
+        Stack => slot,
+        Fixed => loc == op.preg,
+        Reuse => reg,
+    };
+}
+
+fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, report: bool, err: u8[>..]&) {
+    let ins = f.insns[i];
+    let j0 = ins.op_start;
+    let j1 = ins.op_start + ins.op_count;
+    for j in j0..j1 {
+        let op = f.ops[j];
+        let loc = o.allocs[j];
+        if op.kind != Kind.Use || !report {
+            continue;
+        }
+        if !cons_ok(f, t, c, op, loc) {
+            chk_fail(c, err, f"insn {i}: use of v{op.vreg} at {loc_name(loc)} breaks its constraint");
+            continue;
+        }
+        let l = lidx(c, loc);
+        if c.cur[l] != op.vreg {
+            chk_fail(c, err, f"insn {i}: v{op.vreg} read from {loc_name(loc)}, which holds {val_name(c.cur[l])}");
+        }
+    }
+    for j in j0..j1 {
+        let op = f.ops[j];
+        if op.kind == Kind.Use {
+            continue;
+        }
+        if report {
+            def_ok(f, t, o, c, i, j, err);
+        }
+    }
+    for pass in 0..3 {
+        // Early defs, then clobbers, then defs.
+        if pass == 1 {
+            for k in ins.clob_start..ins.clob_start + ins.clob_count {
+                c.cur[f.clobbers[k]] = UNK;
+            }
+            continue;
+        }
+        let kind = if pass == 0 {
+            Kind.EarlyDef
+        } else {
+            Kind.Def
+        };
+        for j in j0..j1 {
+            let l = lidx(c, o.allocs[j]);
+            if f.ops[j].kind == kind && l >= 0 {
+                // A definition voids the copies of the vreg's last value.
+                for l2 in 0..c.nloc {
+                    if c.cur[l2] == f.ops[j].vreg {
+                        c.cur[l2] = UNK;
+                    }
+                }
+                c.cur[l] = f.ops[j].vreg;
+            }
+        }
+    }
+}
+
+// Def operand j of instruction i: its constraint, and no collision with
+// another def or (an early def) with a use.
+fn def_ok(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, j: i64, err: u8[>..]&) {
+    let ins = f.insns[i];
+    let op = f.ops[j];
+    let loc = o.allocs[j];
+    if !cons_ok(f, t, c, op, loc) {
+        chk_fail(c, err, f"insn {i}: def of v{op.vreg} at {loc_name(loc)} breaks its constraint");
+    }
+    if op.cons == Cons.Reuse && loc != o.allocs[ins.op_start + op.input] {
+        chk_fail(c, err, f"insn {i}: v{op.vreg} at {loc_name(loc)} is not where operand {op.input} is");
+    }
+    for k in ins.op_start..ins.op_start + ins.op_count {
+        if k == j || o.allocs[k] != loc {
+            continue;
+        }
+        let other = f.ops[k];
+        if other.kind != Kind.Use && k < j {
+            chk_fail(c, err, f"insn {i}: two defs at {loc_name(loc)}");
+        }
+        if other.kind == Kind.Use && op.kind == Kind.EarlyDef {
+            chk_fail(c, err, f"insn {i}: early def v{op.vreg} at {loc_name(loc)}, where a use is read");
+        }
+    }
+}
+
+// Every callee-saved register the code writes is listed, and only those
+// registers are.
+fn check_callee_saved(f: const Func&, t: const Target&, o: const Out&, c: Chk&, err: u8[>..]&) {
+    var listed: bool[>..] = [];
+    listed.resize(c.np, false);
+    for r in o.callee_saved {
+        if r < 0 || r >= c.np || !t.pregs[r].callee_saved {
+            chk_fail(c, err, f"callee_saved lists r{r}, which is not callee-saved");
+            continue;
+        }
+        listed[r] = true;
+    }
+    for j in 0..f.ops.len {
+        let r = o.allocs[j];
+        if f.ops[j].kind != Kind.Use && r >= 0 && r < c.np && t.pregs[r].callee_saved && !listed[r] {
+            chk_fail(c, err, f"r{r} is written by a def but not listed callee-saved");
+            listed[r] = true;
+        }
+    }
+    for ed in o.edits {
+        written_ok(t, c, ed, listed, err);
+    }
+    for ed in o.edge_edits {
+        written_ok(t, c, ed, listed, err);
+    }
+}
+
+fn written_ok(t: const Target&, c: Chk&, ed: Edit, listed: bool[>..]&, err: u8[>..]&) {
+    let r = ed.to;
+    if ed.from != r && r >= 0 && r < c.np && t.pregs[r].callee_saved && !listed[r] {
+        chk_fail(c, err, f"r{r} is written by an edit but not listed callee-saved");
+        listed[r] = true;
+    }
+}

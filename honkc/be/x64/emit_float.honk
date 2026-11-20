@@ -1,0 +1,359 @@
+// Emission of floating point (demand/be_x64_isel.honk): SSE2 scalar
+// arithmetic, comparisons by ucomiss/ucomisd's flags, fmin and fmax with
+// the IR's NaN and signed-zero rules, sign operations through pool masks,
+// SSE4.1 rounding, and the conversions, whose checks follow Cranelift's
+// sequences (cvttsd2si gives 0x8000... for NaN and out-of-range inputs).
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import .x64;
+import .x64_regs;
+import .emit;
+import .emit_enc;
+import .emit_ops;
+
+// The flags of comparing a and b by fcmp cc, and how they decide it: the
+// condition alone (0), it and not parity (1: eq), it or parity (2: ne).
+// Ordered less-than comparisons swap the operands so that unordered
+// (ZF, PF and CF all set) reads as false.
+fn fcmp_flags(c: Code&, t: be::Ty, cc: ir::Cond, a: Xmm, b: Xmm) -> Cond, i64 {
+    let swap = match cc {
+        Lt,
+        Le,
+        Ugt,
+        Uge => true,
+        _ => false,
+    };
+    if swap {
+        ucomis_rr(c, t, b, a);
+    } else {
+        ucomis_rr(c, t, a, b);
+    }
+    return match cc {
+        Eq => Cond.E,
+        Ne => Cond.Ne,
+        Ord => Cond.Np,
+        Uno => Cond.P,
+        One => Cond.Ne,
+        Ueq => Cond.E,
+        Gt,
+        Lt => Cond.A,
+        Ge,
+        Le => Cond.Ae,
+        Ult,
+        Ugt => Cond.B,
+        Ule,
+        Uge => Cond.Be,
+        _ => abort("x64: not a float condition"),
+    }, match cc {
+        Eq => 1,
+        Ne => 2,
+        _ => 0,
+    };
+}
+
+fn pool_mem(e: const Em&, k: i64) -> Mem {
+    return Mem.RipLabel { label: e.plabels[k], disp: 0 };
+}
+
+// The integer type of a float's bits.
+fn bits_ty(t: be::Ty) -> be::Ty {
+    return if t == be::Ty.F32 {
+        be::Ty.I32
+    } else {
+        be::Ty.I64
+    };
+}
+
+// xmm15 = the float of type t with the given bits.
+fn const15(c: Code&, t: be::Ty, bits: i64) {
+    mov_ri(c, be::Ty.I64, R11, bits);
+    mov_xg(c, bits_ty(t), XMM15, R11);
+}
+
+fn emit_float(c: Code&, e: Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, i: i64) {
+    let t = m.ty;
+    match m.op {
+        Fconst => {
+            let d = opx(rf, o, i, 0);
+            if m.aux < 0 {
+                logic_rr(c, Logic.Xor, t, d, d);
+            } else {
+                movs_rm(c, t, d, pool_mem(e, m.aux));
+            }
+        },
+        Bitcast => {
+            if be::ty_is_float(t) {
+                mov_xg(c, m.from, opx(rf, o, i, 1), opg(rf, o, i, 0));
+            } else {
+                mov_gx(c, t, opg(rf, o, i, 1), opx(rf, o, i, 0));
+            }
+        },
+        CvtFF => cvts2s(c, m.from, t, opx(rf, o, i, 1), opx(rf, o, i, 0)),
+        CvtIF => emit_cvt_if(c, m, rf, o, i),
+        CvtFI => emit_cvt_fi(c, e, m, opx(rf, o, i, 0), opg(rf, o, i, 1)),
+        Falu => {
+            let op = match m.iop {
+                Fadd => Sse.Add,
+                Fsub => Sse.Sub,
+                Fmul => Sse.Mul,
+                _ => Sse.Div,
+            };
+            sse_rr(c, op, t, opx(rf, o, i, 2), opx(rf, o, i, 1));
+        },
+        FMinMax => {
+            let b = opx(rf, o, i, 1);
+            let d = opx(rf, o, i, 2);
+            let nan = new_label(c);
+            let differ = new_label(c);
+            let done = new_label(c);
+            let min = m.iop == ir::Op.Fmin;
+            ucomis_rr(c, t, d, b);
+            jcc(c, Cond.P, nan);
+            jcc(c, Cond.Ne, differ);
+            // equal: -0.0 and +0.0 differ only in the sign bit
+            logic_rr(c, if min {
+                Logic.Or
+            } else {
+                Logic.And
+            }, t, d, b);
+            jmp(c, done);
+            bind(c, differ);
+            sse_rr(c, if min {
+                Sse.Min
+            } else {
+                Sse.Max
+            }, t, d, b);
+            jmp(c, done);
+            bind(c, nan);
+            let canon = if t == be::Ty.F32 {
+                0x7fc00000
+            } else {
+                0x7ff8000000000000
+            };
+            mov_ri(c, be::Ty.I64, R11, canon);
+            mov_xg(c, bits_ty(t), d, R11);
+            bind(c, done);
+        },
+        FSign => {
+            let op = if m.iop == ir::Op.Fneg {
+                Logic.Xor
+            } else {
+                Logic.And
+            };
+            logic_rm(c, op, t, opx(rf, o, i, 1), pool_mem(e, m.aux));
+        },
+        Fcopysign => {
+            let d = opx(rf, o, i, 2);
+            movaps(c, XMM15, opx(rf, o, i, 1));
+            logic_rm(c, Logic.And, t, XMM15, pool_mem(e, m.aux));
+            logic_rm(c, Logic.And, t, d, pool_mem(e, m.imm));
+            logic_rr(c, Logic.Or, t, d, XMM15);
+        },
+        FUnary => {
+            let a = opx(rf, o, i, 0);
+            let d = opx(rf, o, i, 1);
+            match m.iop {
+                Sqrt => sse_rr(c, Sse.Sqrt, t, d, a),
+                Ceil => round_rr(c, t, d, a, ROUND_CEIL),
+                Floor => round_rr(c, t, d, a, ROUND_FLOOR),
+                Trunc => round_rr(c, t, d, a, ROUND_TRUNC),
+                _ => round_rr(c, t, d, a, ROUND_NEAREST),
+            }
+        },
+        Fcmp => {
+            let d = opg(rf, o, i, 2);
+            let cond, kind = fcmp_flags(c, m.from, m.cc, opx(rf, o, i, 0), opx(rf, o, i, 1));
+            setcc(c, cond, d);
+            if kind == 1 {
+                setcc(c, Cond.Np, R11);
+                alu_rr(c, Alu.And, be::Ty.I8, d, R11);
+            } else if kind == 2 {
+                setcc(c, Cond.P, R11);
+                alu_rr(c, Alu.Or, be::Ty.I8, d, R11);
+            }
+        },
+        _ => abort("x64: no emission for this VCode instruction"),
+    }
+}
+
+// fcvt_from_sint and fcvt_from_uint. A u64 with its top bit set converts
+// halved (its low bit or-ed in, so rounding stays right) and doubled.
+fn emit_cvt_if(c: Code&, m: MInst, rf: const ra::Func&, o: const ra::Out&, i: i64) {
+    let a = opg(rf, o, i, 0);
+    let d = opx(rf, o, i, 1);
+    let t = m.ty;
+    if m.signed {
+        if be::ty_size(m.from) < 4 {
+            movsx_rr(c, m.from, be::Ty.I64, R11, a);
+            cvtsi2s(c, be::Ty.I64, t, d, R11);
+        } else {
+            cvtsi2s(c, m.from, t, d, a);
+        }
+        return;
+    }
+    if m.from != be::Ty.I64 {
+        movzx_rr(c, m.from, be::Ty.I64, R11, a);
+        cvtsi2s(c, be::Ty.I64, t, d, R11);
+        return;
+    }
+    let tmp = opg(rf, o, i, 2);
+    let big = new_label(c);
+    let done = new_label(c);
+    test_rr(c, be::Ty.I64, a, a);
+    jcc(c, Cond.S, big);
+    cvtsi2s(c, be::Ty.I64, t, d, a);
+    jmp(c, done);
+    bind(c, big);
+    mov_rr(c, be::Ty.I64, R11, a);
+    shift_ri(c, Shift.Shr, be::Ty.I64, R11, 1);
+    mov_rr(c, be::Ty.I64, tmp, a);
+    alu_ri(c, Alu.And, be::Ty.I64, tmp, 1);
+    alu_rr(c, Alu.Or, be::Ty.I64, R11, tmp);
+    cvtsi2s(c, be::Ty.I64, t, d, R11);
+    sse_rr(c, Sse.Add, t, d, d);
+    bind(c, done);
+}
+
+// 2^63 and -2^63 as floats of type t.
+fn two63(t: be::Ty, neg: bool) -> i64 {
+    if t == be::Ty.F32 {
+        return if neg {
+            0xdf000000
+        } else {
+            0x5f000000
+        };
+    }
+    return if neg {
+        0xc3e0000000000000 as! i64
+    } else {
+        0x43e0000000000000
+    };
+}
+
+let MIN64: i64 = 0x8000000000000000 as! i64;
+let MAX64: i64 = 0x7fffffffffffffff;
+
+// After cvtts2si into d: when d is the indefinite 0x8000..., makes it what
+// saturation wants: 0 for NaN, the largest i64 for a positive s.
+fn saturate_indefinite(c: Code&, t: be::Ty, s: Xmm, d: Gpr) {
+    let ok = new_label(c);
+    let zero = new_label(c);
+    alu_ri(c, Alu.Cmp, be::Ty.I64, d, 1);
+    jcc(c, Cond.No, ok);
+    ucomis_rr(c, t, s, s);
+    jcc(c, Cond.P, zero);
+    logic_rr(c, Logic.Xor, t, XMM15, XMM15);
+    ucomis_rr(c, t, s, XMM15);
+    jcc(c, Cond.B, ok);
+    mov_ri(c, be::Ty.I64, d, MAX64);
+    jmp(c, ok);
+    bind(c, zero);
+    alu_rr(c, Alu.Xor, be::Ty.I32, d, d);
+    bind(c, ok);
+}
+
+// fcvt_to_sint, fcvt_to_uint and their saturating forms, from s to d.
+fn emit_cvt_fi(c: Code&, e: Em&, m: MInst, s: Xmm, d: Gpr) {
+    let from = m.from;
+    let to = m.ty;
+    let w = 8 * be::ty_size(to);
+    if to != be::Ty.I64 {
+        // exact in 64 bits, then checked or clamped to the narrow range
+        cvtts2si(c, from, be::Ty.I64, d, s);
+        if m.sat {
+            saturate_indefinite(c, from, s, d);
+            let lo = if m.signed {
+                -(1 << (w - 1))
+            } else {
+                0
+            };
+            let hi = if m.signed {
+                (1 << (w - 1)) - 1
+            } else {
+                (1 << w) - 1
+            };
+            mov_ri(c, be::Ty.I64, R11, hi);
+            alu_rr(c, Alu.Cmp, be::Ty.I64, d, R11);
+            cmov_rr(c, Cond.G, be::Ty.I64, d, R11);
+            mov_ri(c, be::Ty.I64, R11, lo);
+            alu_rr(c, Alu.Cmp, be::Ty.I64, d, R11);
+            cmov_rr(c, Cond.L, be::Ty.I64, d, R11);
+            return;
+        }
+        let done = new_label(c);
+        if m.signed {
+            movsx_rr(c, to, be::Ty.I64, R11, d);
+            alu_rr(c, Alu.Cmp, be::Ty.I64, R11, d);
+        } else {
+            mov_rr(c, be::Ty.I64, R11, d);
+            shift_ri(c, Shift.Shr, be::Ty.I64, R11, w);
+        }
+        jcc(c, Cond.E, done);
+        ucomis_rr(c, from, s, s);
+        jcc(c, Cond.P, stub(c, e, ir::TRAP_BAD_TOINT));
+        jmp(c, stub(c, e, ir::TRAP_INT_OVF));
+        bind(c, done);
+        return;
+    }
+    if m.signed {
+        cvtts2si(c, from, be::Ty.I64, d, s);
+        if m.sat {
+            saturate_indefinite(c, from, s, d);
+            return;
+        }
+        // the indefinite value is right only for exactly -2^63
+        let done = new_label(c);
+        alu_ri(c, Alu.Cmp, be::Ty.I64, d, 1);
+        jcc(c, Cond.No, done);
+        ucomis_rr(c, from, s, s);
+        jcc(c, Cond.P, stub(c, e, ir::TRAP_BAD_TOINT));
+        const15(c, from, two63(from, true));
+        ucomis_rr(c, from, s, XMM15);
+        jcc(c, Cond.Ne, stub(c, e, ir::TRAP_INT_OVF));
+        bind(c, done);
+        return;
+    }
+    // u64: below 2^63 (or NaN) directly; at or above it as -(2^63 - s) + 2^63
+    let big = new_label(c);
+    let done = new_label(c);
+    let max = new_label(c);
+    const15(c, from, two63(from, false));
+    ucomis_rr(c, from, s, XMM15);
+    jcc(c, Cond.Ae, big);
+    if !m.sat {
+        jcc(c, Cond.P, stub(c, e, ir::TRAP_BAD_TOINT));
+    }
+    cvtts2si(c, from, be::Ty.I64, d, s);
+    test_rr(c, be::Ty.I64, d, d);
+    if m.sat {
+        jcc(c, Cond.Ns, done);
+        alu_rr(c, Alu.Xor, be::Ty.I32, d, d);
+    } else {
+        jcc(c, Cond.S, stub(c, e, ir::TRAP_INT_OVF));
+    }
+    jmp(c, done);
+    bind(c, big);
+    sse_rr(c, Sse.Sub, from, XMM15, s);
+    cvtts2si(c, from, be::Ty.I64, d, XMM15);
+    unary(c, Unary.Neg, be::Ty.I64, d);
+    if m.sat {
+        jcc(c, Cond.S, max);
+    } else {
+        jcc(c, Cond.S, stub(c, e, ir::TRAP_INT_OVF));
+    }
+    mov_ri(c, be::Ty.I64, R11, MIN64);
+    alu_rr(c, Alu.Add, be::Ty.I64, d, R11);
+    if m.sat {
+        jmp(c, done);
+        bind(c, max);
+        mov_ri(c, be::Ty.I64, d, -1);
+    } else {
+        bind(c, max);
+    }
+    bind(c, done);
+}
