@@ -21,11 +21,8 @@ and §3.9 (a link's exact root or pool):
   where the caller's links leave `pool`;
 * a key `dictionary.each` reads out of `freq` (rule 3) rebinding `best`,
   bound to a view of `text`, is accepted
-  (`tests/errors_tc/rebind_callee_read_depth.honk`), and a store through
-  `h.r` after `h.r .= &s` (`tests/errors_tc/slice_ref_store_read_back_explicit.honk`)
-  is not judged as a store into `s` (honki rejects the later `b.clear()`
-  instead).
+  (`tests/errors_tc/rebind_callee_read_depth.honk`).
 
 Fix: give each form its candidates per rule 2, 3 and 6 as
-`honki/check/roots.honk` does for a local holder, and judge the link,
-rebind or store against all of them.
+`honki/check/roots.honk` does for a local holder, and judge the link or
+rebind against all of them.
