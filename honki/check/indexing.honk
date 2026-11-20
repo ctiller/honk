@@ -12,6 +12,7 @@ import .roots;
 import .names;
 import .relref;
 import .relresult;
+import .call;
 
 let IX_INDEX_OF: i64 = 1;
 let IX_RANGE: i64 = 2;
@@ -136,10 +137,15 @@ fn exact_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, x: i
     // either of its roots (§9.5).
     if (xt >= 0 && g.types[xt].k == TK.Ref) || g.nref[x] {
         let k = base_scope(g, a, x);
-        if k >= 0 && g.scopes[k].rname2 != -2 && !(g.scopes[k].rname == g.scopes[k].rname2 && g.scopes[k].rdepth == g.scopes[k].rdepth2) {
+        // (or out of a holder stores gave several roots, §9.5 rule 2)
+        var one = Root { depth: 0, name: -2 };
+        var other = Root { depth: 0, name: -2 };
+        if k >= 0 && g.scopes[k].rname2 != -2 && !(g.scopes[k].rname == g.scopes[k].rname2 && g.scopes[k].rdepth == g.scopes[k].rdepth2) { one = Root { depth: g.scopes[k].rdepth, name: g.scopes[k].rname }; other = Root { depth: g.scopes[k].rdepth2, name: g.scopes[k].rname2 }; }
+        else if k >= 0 && !g.scopes[k].is_ref { one, other = two_roots_of(g, g.scopes[k], elem); }
+        if k >= 0 && other.name >= 0 {
             let s = g.scopes[k];
             var m: u8[>..] = [];
-            format(m, f".index_of needs a reference rooted at the array itself (§3.3); it was read out of {name_text(a, src, s.name)} and may point into {root_name(a, src, Root { depth: s.rdepth, name: s.rname })} or {root_name(a, src, Root { depth: s.rdepth2, name: s.rname2 })}");
+            format(m, f".index_of needs a reference rooted at the array itself (§3.3); it was read out of {name_text(a, src, s.name)} and may point into {root_name(a, src, one)} or {root_name(a, src, other)}");
             error(g, a.nodes[e].pos, m);
             return;
         }
@@ -297,10 +303,79 @@ fn note_args(g: Prog&, a: hast::Ast&, recv: i64, args: hast::List, n: i64, extra
         let xt = g.nty[x];
         let via_root = (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Slice)) || !is_place(g, a, x);
         let r = if via_root { root(g, a, x) } else { owner(g, a, x) };
-        g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push(if one_storage(g, a, x) { 1 } else { 0 });
+        g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push((if one_storage(g, a, x) { 1 } else { 0 }) + (if two_roots(g, a, x, 0) { 2 } else { 0 }));
         rt_push(g.ixterm, node_term(g, a, x, via_root, r));
         g.ixex.push(exact_arg(g, a, x));
     }
+}
+
+// f's reference variable (named at token nm) rebound at node l from what
+// its parameter pa names to what pb names (§9.2: only to a root at the
+// same scope depth), judged at each call.
+fn add_rebind_requirement(g: Prog&, f: i64, pa: i64, pb: i64, l: i64, nm: i64) {
+    var i = 0;
+    while i < g.rbreq.len { if g.rbreq[i] == f && g.rbreq[i + 1] == pa && g.rbreq[i + 2] == pb && g.rbreq[i + 3] == l { return; } i += 5; }
+    g.rbreq.push(f); g.rbreq.push(pa); g.rbreq.push(pb); g.rbreq.push(l); g.rbreq.push(nm);
+}
+
+// Each call of a function rebinding a reference from one parameter's
+// root to another's gives the two roots at one depth (a caller giving its
+// own two parameters is not judged).
+fn rebind_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var i = 0;
+    while i < g.rbreq.len && !failed(g) {
+        let f = g.rbreq[i]; let pa = g.rbreq[i + 1]; let pb = g.rbreq[i + 2]; let l = g.rbreq[i + 3]; let nm = g.rbreq[i + 4];
+        i += 5;
+        var c = 0;
+        while c < g.ixcall.len && !failed(g) {
+            let callee = g.ixcall[c]; let caller = g.ixcall[c + 1]; let n = g.ixcall[c + 2]; let at = g.ixcall[c + 3];
+            c += 5;
+            if callee != f || pa >= n || pb >= n { continue; }
+            let ra = Root { depth: g.ixarg[at + pa * 6], name: g.ixarg[at + pa * 6 + 1] };
+            let rb = Root { depth: g.ixarg[at + pb * 6], name: g.ixarg[at + pb * 6 + 1] };
+            let qa = g.ixarg[at + pa * 6 + 2];
+            let qb = g.ixarg[at + pb * 6 + 2];
+            if qa >= 0 && qb >= 0 { continue; }   // (the caller's own two parameters: not judged here)
+            if ra.name < 0 || rb.name < 0 || ra.depth == rb.depth { continue; }
+            var m: u8[>..] = [];
+            let v = name_text(a, src, nm);
+            format(m, f"re-binding {v} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {v} is bound to one rooted at {name_text(a, src, ra.name)}, and this one is rooted at {name_text(a, src, rb.name)}, where {name_text(a, src, g.fns[f].name)} is called");
+            error(g, a.nodes[l].pos, m);
+            return;
+        }
+    }
+}
+
+// Whether value x holds a view a conditional chose from two storages
+// (in a literal's field, or itself), so it is known to be into neither
+// (2 added in ixarg's storage slot, judged by index_of only, §9.2).
+fn two_roots(g: Prog&, a: hast::Ast&, x: i64, depth: i64) -> bool {
+    if x < 0 || depth > 8 { return false; }
+    match a.nodes[x].e {
+        If c => {
+            if c.else_b < 0 { return false; }
+            let p = tail_of(a, c.then_b);
+            let q = tail_of(a, c.else_b);
+            if p < 0 || q < 0 { return false; }
+            if two_roots(g, a, p, depth + 1) || two_roots(g, a, q, depth + 1) { return true; }
+            let rp = leaf_root(g, a, p);
+            let rq = leaf_root(g, a, q);
+            return rp.name >= 0 && rq.name >= 0 && (rp.name != rq.name || rp.depth != rq.depth);
+        },
+        Block b => { return b.tail >= 0 && two_roots(g, a, b.tail, depth + 1); },
+        StructLit s => {
+            for i in 0..s.inits.n { let v = a.inits[hast::at(a, s.inits, i)].val; if v >= 0 && two_roots(g, a, v, depth + 1) { return true; } }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// What a branch's value y is rooted at: storage it names, or what it holds.
+fn leaf_root(g: Prog&, a: hast::Ast&, y: i64) -> Root {
+    let t = g.nty[y];
+    if is_place(g, a, y) && !g.nref[y] && t >= 0 && g.types[t].k != TK.Ref && g.types[t].k != TK.Slice && g.types[t].k != TK.Opt { return owner(g, a, y); }
+    return root(g, a, y);
 }
 
 // Whether the views value x holds are known to be into one storage: it
@@ -340,7 +415,7 @@ fn rel_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         while c < g.ixcall.len && !failed(g) {
             let at = g.ixcall[c + 3];
             let caller = g.ixcall[c + 1];
-            let ok = g.ixcall[c] != f || p >= g.ixcall[c + 2] || g.ixarg[at + p * 6 + 5] == 1;
+            let ok = g.ixcall[c] != f || p >= g.ixcall[c + 2] || g.ixarg[at + p * 6 + 5] % 2 == 1;
             let q = if g.ixcall[c] == f && p < g.ixcall[c + 2] { g.ixarg[at + p * 6 + 2] } else { -1 };
             c += 5;
             if q >= 0 {
@@ -503,6 +578,7 @@ fn index_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     rel_requirements(g, a, src);
     pair_requirements(g, a, src);
     carry_requirements(g, a, src);
+    rebind_requirements(g, a, src);
     self_result_calls(g, a, src);
     var i = 0;
     while i < g.ixreq.len && !failed(g) {
@@ -530,6 +606,14 @@ fn index_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             if qa >= 0 && qr >= 0 && (qa != qr || comp >= 0) { add_requirement(g, caller, qa, qr, e, elem, comp); continue; }
             let saved = g.cur;
             g.cur = caller;
+            // (a holder given views a conditional chose from two storages)
+            if g.ixarg[at + pr * 6 + 5] >= 2 {
+                var m: u8[>..] = [];
+                format(m, f".index_of needs a reference rooted at the array itself (§3.3); it was read out of {name_text(a, src, g.pinfo[g.fns[f].first + pr].name)}, which a call gives views a conditional chose from two storages");
+                error(g, a.nodes[e].pos, m);
+                g.cur = saved;
+                return;
+            }
             // A library's index_of is reported where the program calls it,
             // naming the argument.
             let lib = lib_at(g, a, a.nodes[e].pos) && !lib_at(g, a, a.nodes[call].pos);

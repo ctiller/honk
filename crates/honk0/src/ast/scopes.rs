@@ -258,6 +258,27 @@ impl Ast {
     pub fn std_at(&self, l: crate::diag::Line) -> bool {
         self.stdlib_file(l.file_idx)
     }
+
+    /// Whether `f` is a handler's copy of a top-level function (effects
+    /// §3.1): declared where the handler is installed, it still names only
+    /// what its source does, plus the operations and copies made for it,
+    /// and no local there (§11.1).
+    pub fn is_top_level_copy(&self, f: FnId) -> bool {
+        let Some(mut root) = self.functions[f].handled_original else {
+            return false;
+        };
+        while let Some(g) = self.functions[root].handled_original {
+            root = g;
+        }
+        self.functions[f].is_nested && !self.functions[root].is_nested
+    }
+
+    /// Whether `f` is generated where a handler is installed: one of its
+    /// operations or a copy made for it (effects §3.1).
+    pub fn is_handler_generated(&self, f: FnId) -> bool {
+        let sf = &self.functions[f];
+        sf.handled_original.is_some() || sf.name.starts_with("__honk_op_")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
