@@ -74,8 +74,64 @@ let RUN_FUEL: i64 = 256;
 let RUN_EXTERN: i64 = 257;
 let RUN_BAD_CALL: i64 = 258;
 
+// A fact the interpreter found false (FactCfg.check).
+let RUN_FACT: i64 = 259;
+
 // The interpreter's first memory address (run).
 let MEM_BASE: i64 = 0x10000;
+
+// --- facts -------------------------------------------------------------------
+//
+// A side table of claims about the program (Cranelift's proof-carrying
+// code is the model): be/lower makes them from what honkc's checker, bce
+// and prover established, be/opt uses them. A fact never changes what an
+// instruction does; it says what a run will find. Each carries the tier
+// of the evidence it rests on, and a pass uses only facts whose tier
+// FactCfg.min admits. The interpreter, with FactCfg.check, asserts each
+// such fact where it applies and ends the run with RUN_FACT on a false one.
+//
+// Text: a value's facts follow it where it is defined
+// (`v3 ! range(0, 9) proven = iadd v1, v2`, `block1(v4: i64 ! urange(0, 7) fuzz)`);
+// an instruction's follow it (`v5 = sdiv v1, v2 ! nonzero proven`); a
+// function's follow its signature (`function %f(i64) -> i64 ! readonly proven {`).
+
+// The evidence a fact rests on, weakest first: `sorry` (also `--admit`
+// and an unverified obligation), `fuzz`, `proven` (a proof the kernel or
+// the prover's automation checked, bce, or the type checker).
+enum Tier { Sorry, Fuzz, Proven }
+
+enum FactKind {
+    // On an int value, wherever it is defined:
+    Range,   // a <= v <= b, v sign-extended from its type
+    URange,   // a <= v <= b unsigned, v zero-extended (a, b as u64)
+    Known,   // v & a == b: the bits of mask a are b's
+    // On an instruction, each time it runs:
+    NoWrap,   // iadd, isub, imul, ineg: no signed overflow; an *_overflow: the flag is 0
+    NonZero,   // sdiv, udiv, srem, urem: the divisor is not 0, nor -1 with the dividend the type's minimum
+    NonNeg,   // sdiv, srem (udiv, urem): both operands >= 0 (signed); sshr (ushr): the shifted value >= 0
+    NoTrap,   // load, store: the access lies in memory
+    // On a function (a: its parameter, for NoAlias and ParamReadOnly):
+    ReadNone,   // reads and writes no memory a caller can see but constants
+    ReadOnly,   // writes no memory live in its caller (its own slots and scratch above its data stacks' tops aside)
+    ArgMem,   // touches only memory its pointer parameters reach (and scratch)
+    WillReturn,   // every call returns or aborts: no call runs forever
+    NoUnwind,   // no call aborts (unwinds to a catch frame)
+    NoAlias,   // parameter a's memory is reached by no other pointer the function uses
+    ParamReadOnly,   // the function writes nothing through parameter a
+}
+
+// One fact; facts on one value, instruction or function form a list
+// through `next` (-1 ends it), in the order made. `why` names what
+// established it, for its producer (be/lower: the core node whose check
+// bce or the prover closed, or -1); the text does not carry it.
+struct Fact { kind: FactKind, tier: Tier, a: i64 = 0, b: i64 = 0, next: i64 = -1, why: i64 = -1 }
+
+// Which facts count, and the interpreter's checking of them: facts of
+// tier `min` or stronger are used (be/opt) and, with `check`, asserted
+// (run). `scratch` and `restore` are data objects (-1: none) a ReadOnly
+// or ReadNone function may write: scratch freely, restore if it holds
+// its old bytes when the call returns (a data stack's memory and tops).
+struct FactCfg { check: bool = false, min: Tier = Tier.Proven, scratch: i64 = -1, restore: i64 = -1 }
 
 // --- the records -------------------------------------------------------------
 
@@ -94,6 +150,7 @@ struct Func {
     sbase: i64, nslots: i64,
     gbase: i64, nsigrefs: i64,   // signature references, for call_indirect
     layout: Run,   // the blocks in order, in Ir::lists(); the first is the entry
+    facts: i64 = -1,   // its facts' list in Ir::facts()
 }
 
 // A data object: `size` bytes aligned to `align`, the first init.n of
@@ -107,6 +164,7 @@ struct Value {
     def: Def,
     at: i64,   // the block (Param) or instruction (Result)
     idx: i64,   // its position among the block's params or the instruction's results
+    facts: i64 = -1,
 }
 
 struct Block {
@@ -134,6 +192,7 @@ struct Inst {
     results: Run,   // in Ir::lists()
     blk: i64,
     next: i64,   // the next instruction in the block, -1 at the end
+    facts: i64 = -1,
 }
 
 // What the builder is building.
@@ -153,6 +212,8 @@ capability Ir {
     fn slots() -> append Slot[>..]&;
     fn sigrefs() -> append i64[>..]&;   // a signature reference's module signature
     fn cursor() -> Cursor&;
+    fn facts() -> append Fact[>..]&;
+    fn fact_cfg() -> FactCfg&;
 }
 
 // --- building ------------------------------------------------------------
@@ -209,6 +270,11 @@ fn ret(args: const i64[:]) -> i64 / { Ir };
 fn trap(code: i64) -> i64 / { Ir };
 fn cond_trap(op: Op, c: i64, code: i64) -> i64 / { Ir };   // Trapz or Trapnz
 
+// Adds a fact to value v, instruction i or function f; returns it.
+fn value_fact(v: i64, kind: FactKind, tier: Tier, a: i64, b: i64) -> i64 / { Ir };
+fn inst_fact(i: i64, kind: FactKind, tier: Tier) -> i64 / { Ir };
+fn func_fact(f: i64, kind: FactKind, tier: Tier, a: i64) -> i64 / { Ir };
+
 // --- reading ---------------------------------------------------------------
 
 fn at(r: Run, k: i64) -> i64 / { Ir };   // the k-th id of a run of Ir::lists()
@@ -222,6 +288,11 @@ fn is_terminator(op: Op) -> bool;
 fn op_name(op: Op) -> const u8[:];   // Load and Store: their full-width names
 fn cond_name(cc: Cond) -> const u8[:];
 fn ty_name(t: be::Ty) -> const u8[:];
+// The first fact of `kind` in list `first` whose tier is `min` or
+// stronger, or -1.
+fn find_fact(first: i64, kind: FactKind, min: Tier) -> i64 / { Ir };
+fn fact_kind_name(k: FactKind) -> const u8[:];
+fn tier_name(t: Tier) -> const u8[:];
 
 // --- checking, text and running ------------------------------------------
 
@@ -230,8 +301,10 @@ fn ty_name(t: be::Ty) -> const u8[:];
 // dominate a use; a block that is empty, lacks a terminator or has one
 // before its end; a block call's argument count or types against the
 // target's parameters; operand and result types per opcode; calls against
-// signatures; slot, signature, function and data references. Returns how
-// many it appended.
+// signatures; slot, signature, function and data references; facts that
+// are malformed (a kind on what it cannot describe, a range or mask that
+// does not fit the value's type, an empty range, a parameter that is not
+// a pointer). Returns how many it appended.
 fn verify_func(f: i64, errs: u8[>..]&) -> i64 / { Ir };
 fn verify(errs: u8[>..]&) -> i64 / { Ir };
 
@@ -256,6 +329,12 @@ fn parse(src: const u8[:], err: u8[>..]&) -> bool / { Ir };
 // was one.
 fn parse_value(text: const u8[:], ty: be::Ty) -> u64, bool;
 
+// With Ir::fact_cfg().check, run also asserts the facts of tier
+// fact_cfg().min or stronger: a value's when it is defined, an
+// instruction's before it runs, a function's memory facts (ReadOnly,
+// ReadNone) against the stores of a call's own instructions, and returns
+// RUN_FACT on the first false one. WillReturn, NoUnwind, ArgMem, NoAlias
+// and ParamReadOnly are not asserted.
 // Runs function f of a verified module on args (bits: an int's at its
 // type's width, a float's) and appends its results' bits to results.
 // Memory is bytes addressed from ir::MEM_BASE: the data objects, then
