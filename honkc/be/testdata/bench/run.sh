@@ -14,7 +14,10 @@
 # median user+system CPU milliseconds, the spread (max-min over the
 # median, in percent) after each, and FAIL/BAD for a build or output
 # that failed; the raw times are in the out dir (<name>.<cfg>.ms). With -r
-# it only prints the table again from an earlier run's out dir.
+# it only prints the table again from an earlier run's out dir. Builds
+# run under build/cap.sh; the timed runs too, unless BENCH_RUNCAP is set:
+# then each runs in its own 2 GB scope in honk.slice (still capped, but
+# not waiting for one of cap.sh's slots, which long jobs may hold).
 set -u
 RUNS=5
 CFGS="c none proven all admit"
@@ -36,6 +39,10 @@ me=$(realpath $0)
 here=$(dirname $me)
 cd "$here/../../../.."
 CAP=build/cap.sh
+RUNCAP="$CAP 4G"
+if [ -n "${BENCH_RUNCAP:-}" ]; then
+  RUNCAP="systemd-run --user --scope -q --slice=honk.slice -p MemoryMax=2G -p MemorySwapMax=0"
+fi
 PORTS=(ports/digest/bench.honk)
 progs=("$@")
 if [ ${#progs[@]} -eq 0 ]; then
@@ -89,7 +96,7 @@ for p in "${progs[@]}"; do
   if [ -f $here/$n.out ]; then
     cp $here/$n.out $exp
   elif [ -x $O/$n.c.exe ]; then
-    $CAP 4G timeout 300 $O/$n.c.exe </dev/null > $O/$n.c.oracle 2>/dev/null
+    $RUNCAP timeout 300 $O/$n.c.exe </dev/null > $O/$n.c.oracle 2>/dev/null
     filtered $O/$n.c.oracle $n > $exp
   else
     : > $exp
@@ -98,7 +105,7 @@ for p in "${progs[@]}"; do
     for cfg in $CFGS; do
       exe=$O/$n.$cfg.exe
       [ -x $exe ] || continue
-      $CAP 4G /usr/bin/time -o $O/$n.$cfg.t -f "%U %S %x" timeout 300 $exe </dev/null > $O/$n.$cfg.run 2>/dev/null
+      $RUNCAP /usr/bin/time -o $O/$n.$cfg.t -f "%U %S %x" timeout 300 $exe </dev/null > $O/$n.$cfg.run 2>/dev/null
       if ! filtered $O/$n.$cfg.run $n | cmp -s - $exp || [ "$(awk '{print $3}' $O/$n.$cfg.t | tail -1)" != 0 ]; then
         touch $O/$n.$cfg.bad
       fi
