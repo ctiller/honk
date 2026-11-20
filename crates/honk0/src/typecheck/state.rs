@@ -126,32 +126,6 @@ pub struct DeclSite {
     pub by_name: Vec<u32>,
 }
 
-impl DeclSite {
-    /// Indexes `fns` by name (`by_name`).
-    pub fn index_names(&mut self, functions: &[SFunction]) {
-        let fns = &self.fns;
-        let mut idx: Vec<u32> = (0..fns.len() as u32).collect();
-        idx.sort_by(|&a, &b| {
-            functions[fns[a as usize].sf]
-                .name
-                .cmp(&functions[fns[b as usize].sf].name)
-        });
-        self.by_name = idx;
-    }
-
-    /// The functions `fns` lists named `name`, in their order there.
-    pub fn named<'s>(
-        &'s self,
-        functions: &'s [SFunction],
-        name: &'s str,
-    ) -> impl Iterator<Item = OuterFn> + 's {
-        let key = |i: &u32| functions[self.fns[*i as usize].sf].name.as_str();
-        let lo = self.by_name.partition_point(|i| key(i) < name);
-        let hi = lo + self.by_name[lo..].partition_point(|i| key(i) == name);
-        self.by_name[lo..hi].iter().map(|&i| self.fns[i as usize])
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct BodyExits {
     pub vars: Vec<VarDefId>,

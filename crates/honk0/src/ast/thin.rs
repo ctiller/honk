@@ -7,7 +7,11 @@ use std::ops::{Deref, DerefMut};
 
 /// A list that is one word until something is put in it.
 #[derive(Clone)]
-pub struct Thin<T>(Option<Box<Vec<T>>>);
+pub struct Thin<T>(Option<Box<List<T>>>);
+
+/// The boxed list: a box of it is the one word an empty `Thin` costs.
+#[derive(Clone, Default)]
+struct List<T>(Vec<T>);
 
 impl<T: PartialEq> PartialEq for Thin<T> {
     fn eq(&self, o: &Self) -> bool {
@@ -34,18 +38,18 @@ impl<T> Thin<T> {
 
     pub fn retain(&mut self, f: impl FnMut(&T) -> bool) {
         if let Some(v) = &mut self.0 {
-            v.retain(f);
+            v.0.retain(f);
         }
     }
 
     pub fn truncate(&mut self, len: usize) {
         if let Some(v) = &mut self.0 {
-            v.truncate(len);
+            v.0.truncate(len);
         }
     }
 
     pub fn into_vec(self) -> Vec<T> {
-        self.0.map_or_else(Vec::new, |b| *b)
+        self.0.map_or_else(Vec::new, |b| b.0)
     }
 
     pub fn take(&mut self) -> Vec<T> {
@@ -53,7 +57,7 @@ impl<T> Thin<T> {
     }
 
     pub fn capacity(&self) -> usize {
-        self.0.as_ref().map_or(0, |v| v.capacity())
+        self.0.as_ref().map_or(0, |v| v.0.capacity())
     }
 }
 
@@ -67,7 +71,7 @@ impl<T> Deref for Thin<T> {
     type Target = Vec<T>;
     fn deref(&self) -> &Vec<T> {
         match &self.0 {
-            Some(v) => v,
+            Some(v) => &v.0,
             None => const { &Vec::new() },
         }
     }
@@ -75,7 +79,7 @@ impl<T> Deref for Thin<T> {
 
 impl<T> DerefMut for Thin<T> {
     fn deref_mut(&mut self) -> &mut Vec<T> {
-        self.0.get_or_insert_with(Default::default)
+        &mut self.0.get_or_insert_with(|| Box::new(List(Vec::new()))).0
     }
 }
 
@@ -90,7 +94,7 @@ impl<T> From<Vec<T>> for Thin<T> {
         if v.is_empty() {
             Thin(None)
         } else {
-            Thin(Some(Box::new(v)))
+            Thin(Some(Box::new(List(v))))
         }
     }
 }
@@ -140,7 +144,11 @@ impl<'a, T> IntoIterator for &'a Thin<T> {
 
 /// A string that is one word while empty.
 #[derive(Clone, Default)]
-pub struct ThinString(Option<Box<String>>);
+pub struct ThinString(Option<Box<Text>>);
+
+/// The boxed string of a nonempty `ThinString`.
+#[derive(Clone, Default)]
+struct Text(String);
 
 impl PartialEq for ThinString {
     fn eq(&self, o: &Self) -> bool {
@@ -166,11 +174,11 @@ impl ThinString {
     }
 
     pub fn into_string(self) -> String {
-        self.0.map_or_else(String::new, |b| *b)
+        self.0.map_or_else(String::new, |b| b.0)
     }
 
     pub fn capacity(&self) -> usize {
-        self.0.as_ref().map_or(0, |s| s.capacity())
+        self.0.as_ref().map_or(0, |s| s.0.capacity())
     }
 }
 
@@ -178,7 +186,7 @@ impl Deref for ThinString {
     type Target = String;
     fn deref(&self) -> &String {
         match &self.0 {
-            Some(s) => s,
+            Some(s) => &s.0,
             None => const { &String::new() },
         }
     }
@@ -186,7 +194,7 @@ impl Deref for ThinString {
 
 impl DerefMut for ThinString {
     fn deref_mut(&mut self) -> &mut String {
-        self.0.get_or_insert_with(Default::default)
+        &mut self.0.get_or_insert_with(Default::default).0
     }
 }
 
@@ -207,7 +215,7 @@ impl From<String> for ThinString {
         if s.is_empty() {
             ThinString(None)
         } else {
-            ThinString(Some(Box::new(s)))
+            ThinString(Some(Box::new(Text(s))))
         }
     }
 }
