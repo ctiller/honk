@@ -8,7 +8,7 @@ r: null };` in `main` and, in an inner block, `var loc: Cell[>..] =
 [Cell { key: 7 }]; var v: Cell&? = null; v .= loc[0];`, `honki check`
 accepts `let x: K&? = &outer; if x { x.r .= v; }`, which keeps a
 reference into `loc` in `outer` past the block, while `outer.r .= v;`
-there is rejected ("storing a reference rooted at loc").
+there is rejected ("storing a reference rooted at v").
 `honki/check/rebind.honk` (`rebind_slot`) takes the destination from
 `store_dest` on `x`, which `honki/check/destroot.honk` (`dest_owner`)
 roots at `x`'s own slot, in the same block as `loc`; its `Dot` branch
