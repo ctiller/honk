@@ -1,23 +1,14 @@
-# No rule rejects a resizable enum with a self-relative payload
+# The reference checker admits a resizable self-relative payload binder
 
-`tests/errors_tc/enum_self_relative_resizable.honk`,
-`tests/errors_tc/enum_self_relative_resizable_generic.honk` and
-`tests/errors_tc/enum_self_relative_resizable_nested.honk` expect an
-enum to be rejected where it is declared ("enum Doc is resizable (its
-variant Body's payload is)") when one variant makes it resizable and
-another's payload holds a self-relative reference.
+`docs/design/language/03.5-algebraic-data-types.md` and
+`docs/design/language/08-adts-in-use.md` allow a resizable enum declaration
+with self-relative payloads but forbid binding those payloads: value
+binding would copy links; reference binding is forbidden on resizable ADTs.
 
-No sentence says so. `docs/design/language/08-adts-in-use.md` (§8.1)
-makes a resizable ADT bind payloads "by-value binding only" and a
-payload holding self-relative references bind "by reference only"
-(§3.9, `docs/design/language/03.9-relative-references.md`, which also
-only requires such ADTs to "use variable mode"). Together they make any
-binder of that payload an error, not the declaration. The `_generic`
-and `_nested` programs never bind it: they print `bad` (variant `B`)
-and `Doc.Empty`. `honki run` accepts both and prints `B { [1] }` and
-`Doc.Empty`; `honki/` has no such rejection.
-
-Options: state the declaration-site rejection in §3.5/§3.9 (the cases
-stand; the generic one needs per-instance wording), or leave the error
-at each binder (none of the three programs binds that payload, so
-all three become ok cases or gain a binder to reject).
+`tests/errors_tc/resizable_enum_relative_value_binder_reject.honk` pins
+the value restriction. The reference checker rejects it, but accepts
+`tests/errors_tc/resizable_enum_relative_reference_binder_reject.honk`.
+`honki/check/patterns.honk` excludes `payload_self_rel` from its resizable
+reference-binder rejection. Remove that exception. The generic and nested
+positive cases under `tests/storage/resizable_enum_relative_generic_ok.honk`
+and `tests/storage/resizable_enum_relative_nested_ok.honk` must remain valid.

@@ -16,6 +16,15 @@ and field-assignment neighbors (`borrow_move_assignment_updates_ok.honk`
 and `borrow_move_field_assignment_updates_ok.honk` in that directory)
 print 16 in honki; the compilers reject their moves while borrowed.
 
+Scalar-field borrows also need retargeting:
+`tests/resources/scalar_borrow_local_move_ok.honk` and its assignment,
+field, and held-slot neighbors borrow `t.value`, move `t`, and change
+the destination's value to 9.
+Each expects 18; honki prints 16. The adjacent
+`tests/resources/scalar_borrow_consume_reject.honk` and
+`tests/resources/scalar_borrow_consume_after_last_use_ok.honk` distinguish
+a surviving scalar borrow from one whose last use precedes consumption.
+
 Retarget the reference interpreter's stored references when resource
 storage moves (`honki/run/linear.honk`, `honki/run/stmt.honk`). Preserve
 the checker restrictions on destinations that die before a borrow and on

@@ -1,24 +1,26 @@
-# honki's cycle store rule judges the destination's roots, not the value's
+# The cycle store check restricts destination roots instead of stored roots
 
-`docs/design/language/07.8-recursion.md` (cycle store rule): "a
-reference rooted at a local variable of any function in the cycle ...
-may never be stored into memory", and forwarded parameters are rooted
-outside the cycle. `honki/check/cyclestore.honk` (`cycle_stores`) also
-rejects a store of a value rooted outside the cycle when the
-destination parameter is not (`dp >= 0 && !ok[dp]`).
+`docs/design/language/07.8-recursion.md` forbids storing a reference rooted
+at a cycle activation's local variable, and exempts external pools and
+forwarded parameters. `honki/check/cyclestore.honk` (`cycle_stores`) also
+rejects an externally rooted value when the destination parameter is not
+forwarded (`dp >= 0 && !ok[dp]`).
 
-`tests/errors_tc/store_inexact_back_edge.honk` stores `pool[0]` (`pool`
-forwarded) into `s`, which the back edge passes `q`, maybe a local
-`loc`; it expects the store accepted and `arr.clear()` rejected while
-`a` is used (30:5). honki rejects the store at 17:12 ("references may
-only be passed down, not stored, inside a recursive cycle").
-`tests/errors_tc/cycle_threaded_destination.honk` relies on that clause:
-a view of `run`'s `text` stored into `d`, which the back edge passes
-main's `spare`, is rejected at the store (24:14).
+`tests/lifetimes/cycle_push_result_direct_store_ok.honk` and
+`tests/lifetimes/cycle_push_result_local_store_ok.honk` store a push result
+into another element of the same external pool. The pool is allocated in
+main and reached through the context forwarded on every recursive path;
+the result retains that root directly or through an alias (§3.3). Both
+stores are valid, but honki rejects them at the source operand.
 
-What separates them is §9.2's store rule (`spare` outlives `text`;
-`loc` and `a` do not outlive `arr`), which the text does not tie to the
-cycle rule. Options: judge each back edge's destination by §9.2's store
-rule and drop the clause, recording the store in every destination
-(then the case also needs the store traced to `a` through `q`); or
-state in §7.8 which rule rejects `cycle_threaded_destination`.
+`tests/errors_tc/store_inexact_back_edge.honk` similarly stores `pool[0]`
+into `s`, whose back-edge argument may be a local `loc`. It expects the
+store accepted and `arr.clear()` rejected while `a` is used (30:5); honki
+rejects the store (17:12). In contrast,
+`tests/errors_tc/cycle_threaded_destination.honk` stores a view of run's
+`text` through a destination that may be main's longer-lived `spare`.
+That store violates §9.2, independently of the cycle rule.
+
+Judge each back-edge destination by §9.2 and trace stores to all possible
+destinations, while applying the cycle rule to the stored reference's
+roots. The blanket destination clause cannot replace these checks.
