@@ -10,10 +10,13 @@ accepts these reject cases:
 * `tests/errors_tc/class_field_whole_assign_view.honk`: `fill(excl s)`
   assigns `s.text` whole while `s.refs`, read after, holds `s.text[0]`.
 * `cycle_binding_shrink_aliased.honk`: `run(ops, excl tape)`, `ops` a
-  slice of a pool holding `tape.ops[0..1]`. With a plain array
-  (`run(ops, excl text)`, the pool holding `text[0..1]`) honki rejects
-  at the call; lending the struct `tape` owning `ops`, it accepts, also
-  without recursion in `run`.
+  slice of a pool holding `Op.Loop { body: tape.ops[0..1] }`. honki
+  accepts it without recursion in `run`, and with a plain array lent
+  (`run(ops, excl text)`, `text: Op[>..]`, the pool holding `Op.Loop {
+  body: text[0..1] }`) too; with `pool: Op[:][>..]` holding
+  `tape.ops[0..1]` itself, `ops = pool[0]`, it rejects the call ("cannot
+  lend tape exclusively: it is also lent to another argument"): the
+  miss comes with the view held in a variant literal's payload.
 * `held_ref_tail_path_view.honk`: `go(excl b)` stores `b.keys[0..1]`
   (`b.keys .= b.r`) into `b.vars.s`, then `run(excl b)` clears `b.r`.
 

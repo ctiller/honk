@@ -20,3 +20,11 @@ Fix: for a non-recursive callee, judge such a shrink per call, with the
 read-back's root taken from the argument holder's store records when
 they name one root (as `honki/check/indexing.honk` does for `index_of`
 requirements), and keep the class-wide judgment otherwise.
+
+`follow`'s body is judged before `main`'s call is checked.
+`honki/check/heldfield.honk` defers a like judgment for a reference
+parameter's field until every call is checked (`PU_HELD`, against
+`Prog.pprec`), but `note_precision` (`honki/check/postuse.honk`) raises
+`pprec` only for an argument that is a plain local; a call passing
+anything else, a recursive callee or one used as a function value would
+have to keep the class-wide judgment here.

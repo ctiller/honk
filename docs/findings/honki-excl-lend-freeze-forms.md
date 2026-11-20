@@ -1,23 +1,22 @@
-# honki does not freeze what some excl lends hold
+# honki does not freeze what an excl lend to a field holds
 
 Language §9.6 (`docs/design/language/09.6-borrow-rights.md`): an `excl`
-borrow's target "stays frozen while the holder is live", and §9.2 merges a
-conditional's roots. honki misses two such holders:
+borrow's target "stays frozen while the holder is live". honki misses it
+for a field rebound by `d.r .= excl d.own;` (`d.r: excl u8[>..<]&`):
+`d.own` can still be read and assigned while `d.r` lives
+(`tests/errors_tc/construct_use_ref_field_pointee_local.honk` gets §4.4's
+"cannot use d.own in the value assigned to d.r" at 27:17 instead of
+"cannot use d.own: it is lent exclusively to d.r"; `let k = d.own.len;`
+right after the rebind is accepted).
 
-* a field rebound by `d.r .= excl d.own;` (`d.r: excl u8[>..<]&`):
-  `d.own` can still be read and assigned while `d.r` lives
-  (`tests/errors_tc/construct_use_ref_field_pointee_local.honk` gets §4.4's
-  "cannot use d.own in the value assigned to d.r" instead of "cannot use
-  d.own: it is lent exclusively to d.r"; `let k = d.own.len;` right after
-  the rebind is accepted);
-* a conditional lend of a reference parameter's field, `let r: excl
-  i64[>..]& = if c { excl z } else { excl pp.y };`: `pp.y` is not frozen
-  (`tests/errors_tc/shrink_readback_param_merged.honk`, accepted).
+`honki/check/lend.honk` (`note_freeze`) records freezes only for a `let`
+or `var` holder (a local), and the case's §4.4 error is reported while
+the assignment is checked (`honki/check/wholeassign.honk`), before the
+function's freezes are judged (`judge_freeze` in
+`honki/check/carried.honk`, after the body).
 
-`honki/check/lend.honk` (`note_freeze`) records a freeze of a whole local
-that is not a reference (`local_at`), and a use is judged frozen by its
-variable alone, so freezing `d` or `pp` would also reject uses of their
-other fields.
-
-Fix: record these freezes by field path and judge a use against it as
-`paths_meet` in `honki/check/frozen.honk` does.
+Fix: record a freeze at a field's `.=` of an `excl` lend, with the
+holder and the target as field paths (as `frozen.honk`'s
+`freeze_ref_paths` and `use_place` do for a target path), judge uses of
+`d` against both paths, and report a use the freeze covers before §4.4's
+rule; `let k = d.own.len;` then needs a reject case.
