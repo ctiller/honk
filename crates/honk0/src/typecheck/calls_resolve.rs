@@ -419,18 +419,17 @@ impl<'a> TypeCheck<'a> {
         }
         if !local {
             if let Some(decl_idx) = self.frames[top].decl {
-                let len = self.declsites[decl_idx]
-                    .fn_by_name
-                    .get(name)
-                    .map_or(0, |c| c.len());
+                let candidates: Vec<OuterFn> = self.declsites[decl_idx]
+                    .named(&self.ast.functions, name)
+                    .collect();
+                let len = candidates.len();
                 if len > 0 {
-                    let first_o = self.declsites[decl_idx].fn_by_name[name][0];
+                    let first_o = candidates[0];
                     let serial = first_o.scopeserial;
                     *env = first_o.env;
                     if len == 1 {
                         found.push(first_o);
                     } else {
-                        let candidates = self.declsites[decl_idx].fn_by_name[name].clone();
                         for o in candidates {
                             if o.scopeserial == serial {
                                 add_outer_fn(self, &mut found, o);

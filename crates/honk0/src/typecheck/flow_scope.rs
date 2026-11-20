@@ -207,8 +207,10 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
             }
-            if let Some(os) = self.declsites[ds_idx].fn_by_name.get(name)
-                && !os.is_empty()
+            if self.declsites[ds_idx]
+                .named(&self.ast.functions, name)
+                .next()
+                .is_some()
             {
                 err(self, &format!("{name}, a nested function"));
             }
@@ -320,8 +322,8 @@ impl<'a> TypeCheck<'a> {
                 if !self.declsite_fn_names.contains(n) {
                     self.declsite_fn_names.insert(n.clone());
                 }
-                site.fn_by_name.entry(n.clone()).or_default().push(*o);
             }
+            site.index_names(&self.ast.functions);
             self.declsites.push(site);
             idx
         };
