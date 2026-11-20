@@ -11,3 +11,12 @@ Each program needs an acceptance case under `tests/`; `honki` now gives:
    (`docs/design/language/03.9-relative-references.md`): generic code
    operates on plain references and re-encodes on writeback, so the
    reference stored must point into the pool.
+3. Accepted, was rejected ("rooted at n"): `fn relink(pool:
+   Node[>..]&)` storing `let n = pool[0].plain;` (narrowed) as
+   `pool[1].next .= n;`, called only through `fn mid(p: Node[>..]&) {
+   relink(p); }` from a `main` whose `pool` records only
+   `pool[0].plain .= pool[1];`. §9.5 read-back rule 3: caller precision
+   in non-recursive functions, here through the forwarding parameter.
+   honki takes a callee as recursive, so without caller precision,
+   when `recursive` (`honki/check/postuse.honk`) reaches 4096 functions
+   from it without deciding; no spec text states that bound.

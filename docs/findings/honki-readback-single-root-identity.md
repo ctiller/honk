@@ -1,12 +1,10 @@
-# honki loses a read-back's single recorded root where identity needs it
+# honki loses a local holder's single recorded root where identity needs it
 
-Language §9.5 read-back rules 2, 3 and 6
-(`docs/design/language/09.5-writability.md`) let a reference read out of
-a holder whose recorded stores all target one root keep that root, and
-`index_of` (§3.3) and relative links (§3.9) need it. `honki` roots such a
-read at the holder itself, or, through a narrowed optional, at the
-optional's own slot (`honki/check/roots.honk` `owner`, `Ident`), so it
-rejects:
+Language §9.5 read-back rule 2
+(`docs/design/language/09.5-writability.md`) lets a reference read out
+of a local holder whose recorded stores all target one root keep that
+root, and `index_of` (§3.3) needs it. `honki` roots such a read at the
+holder itself (`honki/check/roots.honk` `owner`), so it rejects:
 
 ```honk
 struct Cell { v: i64 }
@@ -20,15 +18,13 @@ import os;
 ```
 
 (6:14, "this one is rooted at slots"). The same gap fails
-`tests/lifetimes/growshrink_slot_stores.honk` (105:14) and
-`tests/lifetimes/relative_readback_param.honk` (15:21, the link store
-`pool[1].next .= n` for `let n = pool[0].plain`, `pool` a parameter:
-`slot_owner` in `honki/check/roots.honk` keeps a narrowed optional's own
-slot where identity is judged). Rooting it at what it names there
-accepts `tests/errors_tc/relative_readback_*.honk` and
+`tests/lifetimes/growshrink_slot_stores.honk` (105:14). Rooting it at
+what it names by `root` accepts `tests/errors_tc/relative_readback_*.honk` and
 `index_of_*_other_root.honk`: `root` folds a holder's several store
-roots into the deepest (`deeper`), and a parameter's read-back is exact
-only per call, so the multiplicity is gone.
+roots into the deepest (`deeper`), so the multiplicity is gone. honki
+keeps one root where the holder is a let holder given by value
+(`hold_one_root` in `honki/check/indexing.honk`), not for a local holder
+read in place.
 
 The same rooting rejects valid returns, in a function `-> i64&` taking
 `p: i64&`, of what a local holds only `p`'s root for (rule 2, §9.2
