@@ -10,6 +10,8 @@ pub struct GenericParam {
     pub bound: Option<TypeId>,
     /// `<T = ()>` (language §7.1).
     pub default: Option<TypeId>,
+    /// `<{F}>`: a function-value parameter (language §7.6).
+    pub braced: bool,
     pub line: Line,
 }
 

@@ -263,6 +263,18 @@ impl<'a> TypeCheck<'a> {
             return false;
         }
         for (i, &t) in tyargs.iter().enumerate() {
+            let g = &self.ast.functions[sf].generics[i];
+            if g.braced {
+                let gname = g.name.clone();
+                let Some(fb) = self.fn_value_tyarg(t) else {
+                    *why = format!(
+                        "{gname} is a function-value parameter: its explicit argument names a function (§7.6)"
+                    );
+                    return false;
+                };
+                mi.fnvals.push((gname, fb));
+                continue;
+            }
             let st = self.subst(t);
             self.validate_type(st, self.ast.nodes[c].line, ValidPos::Local as i32);
             mi.bindings
@@ -456,7 +468,9 @@ impl<'a> TypeCheck<'a> {
         }
         let mut unbound = Vec::new();
         for g in &self.ast.functions[sf].generics {
-            if !mi.bindings.iter().any(|(n, _)| n == &g.name) {
+            if !mi.bindings.iter().any(|(n, _)| n == &g.name)
+                && !mi.fnvals.iter().any(|(n, _)| n == &g.name)
+            {
                 unbound.push(g.name.clone());
             }
         }
@@ -547,5 +561,48 @@ impl<'a> TypeCheck<'a> {
             mi.paramtypes[i] = ct;
         }
         true
+    }
+
+    /// An explicit generic argument naming a function, not a type, binds
+    /// a function-value parameter to it; the name resolves where written,
+    /// so nested functions and qualified names count (language §7.6).
+    fn fn_value_tyarg(&mut self, t: TypeId) -> Option<FnValBind> {
+        let TypeKind::Generic { name, ns, args, .. } = &self.ast.types[t].kind else {
+            return None;
+        };
+        if !args.is_empty() || self.ast.types[t].cq {
+            return None;
+        }
+        let (name, ns) = (name.clone(), ns.clone());
+        // A qualified name (`::h`) skips the scopes around the call (§11.1).
+        if ns.is_empty() && !split_name(&name, &ns).2 {
+            let mut fb = None;
+            if self.lookup_type_param(&name, &mut fb).is_some() {
+                return None;
+            }
+            if fb.is_some() {
+                return fb;
+            }
+            // A name means its innermost declaration (§11.1).
+            if self.lookup_var(&name, "", None).is_some() {
+                let l = self.ast.types[t].line;
+                self.error_line(l, format!("{name} is a value, not a function (§7.6)"));
+            }
+            let mut env = None;
+            let fns = self.lookup_local_fns(&name, &mut env);
+            if !fns.is_empty() {
+                return Some(self.local_fn_value(&fns, env));
+            }
+        }
+        let std = self.std_here();
+        let cands = self.ast.lookup_functions_in(&name, &ns, std).to_vec();
+        if cands.is_empty() {
+            return None;
+        }
+        Some(FnValBind {
+            named: Some(cands[0]),
+            set: if cands.len() > 1 { cands } else { Vec::new() },
+            ..Default::default()
+        })
     }
 }

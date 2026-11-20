@@ -204,6 +204,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             line,
                         );
                         self.ast.finish(callee, self.prev_loc());
+                        self.ast.surface.call_tyargs.extend(tyargs.iter().copied());
                         return self.parse_call_rest(callee, tyargs, line);
                     }
                     let t = self.ast.new_type(

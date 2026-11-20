@@ -4,6 +4,40 @@ use super::diag_subst::is_branch_construct;
 use super::state::*;
 
 impl<'a> TypeCheck<'a> {
+    /// Whether the default of `sf`'s parameter `param` is being written out
+    /// around this call already.
+    pub(super) fn default_in_place(&mut self, sf: FnId, param: usize) -> bool {
+        let mut found = false;
+        self.each_default_in_place(|_, fr| {
+            found |= fr.defaultfn == Some(sf) && fr.defaultparam == param as isize;
+        });
+        found
+    }
+
+    /// A default that recurs (§7.1, §7.8): the call to the function returning
+    /// its value, in place of writing it out again.
+    pub(super) fn recurring_default(&mut self, c: NodeId, sf: FnId, param: usize) -> NodeId {
+        let Some(&th) = self.ast.surface.default_thunks.get(&(sf, param)) else {
+            let pname = &self.ast.functions[sf].params[param].name;
+            let qname = &self.ast.functions[sf].qname;
+            self.error(c, format!("the default of parameter {pname} of {qname} leads to this call, which takes it again (§7.1)"));
+        };
+        let p_def = self.ast.functions[sf].params[param].default_val.unwrap();
+        let line = self.ast.nodes[p_def].line;
+        let (name, ns) = (
+            self.ast.functions[th].name.clone(),
+            self.ast.functions[th].ns.clone(),
+        );
+        let callee = self.ast.new_node(NodeKind::Ident { name, ns }, line);
+        let call = NodeKind::Call {
+            callee,
+            tyargs: Vec::new(),
+            args: Vec::new(),
+            trailing: None,
+        };
+        self.ast.new_node(call, line)
+    }
+
     /// Candidate functions and their lexical environments have matching positions.
     pub fn resolve_call(
         &mut self,

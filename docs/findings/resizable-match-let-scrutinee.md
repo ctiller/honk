@@ -19,3 +19,9 @@ Options: §8.1 forbids the binder only where a whole assignment can reach
 the scrutinee (the case stands; implementations narrow the rule), or it
 forbids it everywhere (the case binds `Many m` by value, and honki drops
 the `var_owned` condition).
+
+The payload also holds self-relative links (`T.at: P&<u8>?`), and §8.1
+says such a payload "binds by reference only (§3.9)", while
+`docs/design/language/03.9-relative-references.md` makes by-value match
+binders of such values compile errors. Under the second option the case has
+no valid binder at all.

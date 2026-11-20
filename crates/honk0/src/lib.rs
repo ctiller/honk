@@ -9,6 +9,7 @@ pub mod cli_build;
 pub mod clone;
 pub mod codegen;
 pub mod counterpart;
+pub mod default_thunks;
 pub mod diag;
 pub mod dump;
 pub mod erase_proofs;
