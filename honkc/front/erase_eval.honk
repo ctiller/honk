@@ -1,0 +1,261 @@
+// Proof by evaluation (proof/proof_eval.honk): each `proof` whose claim is
+// closed gets an executable copy of the claim, `fn p#eval() -> bool`,
+// exported as `honk_proof_eval_<id>` so the evaluating program can call it
+// (driver/proof_eval_run.honk). Executable functions called in a claim
+// have their `honki` semantics (proofs §4.1), so the copy is an ordinary
+// function the checker types and the code generator compiles.
+//
+// Closed: a top-level `proof` with no parameters, generics or contracts,
+// whose body's statements are `let`s; whose `by` block holds only `use e;`
+// (and `reveal`/`hide`), each `use` the witness of the next single-binder
+// `exists x: T,` of the claim (`let x: T = e;` in the copy); and in which,
+// after those binders, no quantifier is left and every call is of a
+// function that is not a `spec fn`, a `proof`, an `extern fn` or one with
+// capabilities. A claim with neither a `use` nor a call is left to the rest
+// of the automation.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_names;
+import core.core_ast_nodes;
+import core.core_ast_scopes;
+import core.core_ast_decls;
+import .clone;
+import .clone_walk;
+import .runtime_contracts;
+import proof.proof_state;
+
+// Gives each closed `proof` its executable copy.
+fn add_proof_evals() {
+    let first = core::Core::functions().len;
+    for f in 0..first {
+        let sf = core::Core::functions()[f];
+        if sf.is_proof && !sf.is_nested && !sf.is_by_only && sf.body >= 0
+            && core::len(sf.params) == 0 && core::len(sf.generics) == 0 && core::len(sf.contracts) == 0
+            && !core::stdlib_file(sf.line.file_idx) && core::Core::sc().prelude_file != sf.line.file_idx {
+            eval_copy(f);
+        }
+    }
+}
+
+// The copies are no declarations of their own to proof checking.
+fn hide_proof_evals() {
+    for f in 0..pr::Pr::fn_info().len {
+        let e = pr::Pr::fn_info()[f].eval_fn;
+        if e >= 0 {
+            pr::Pr::fn_info()[e].is_topdecl = false;
+        }
+    }
+}
+
+// The witnesses of the `use` statements of by block b, if it holds no
+// other evidence.
+fn eval_witnesses(b: i64) -> core::List, bool {
+    if b < 0 {
+        return core::empty(), true;
+    }
+    var stmts = core::empty();
+    match core::Core::nodes()[b].kind {
+        Block x => {
+            if x.tail >= 0 {
+                return core::empty(), false;
+            }
+            stmts = x.stmts;
+        },
+        _ => {
+            return core::empty(), false;
+        },
+    }
+    let mark = core::Core::scratch().len;
+    var ok = true;
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        match core::Core::nodes()[s].kind {
+            RevealStmt _ => {},
+            Call c => {
+                var is_use = false;
+                match core::Core::nodes()[c.callee].kind {
+                    Ident id => {
+                        is_use = id.name == core::intern("use") && core::len(c.args) == 1;
+                    },
+                    _ => {},
+                }
+                if is_use {
+                    core::Core::scratch().push(core::at(c.args, 0));
+                } else {
+                    ok = false;
+                }
+            },
+            _ => {
+                ok = false;
+            },
+        }
+    }
+    return core::close(mark), ok;
+}
+
+// The binder of `exists x: T, P` (its declaration) and P, or -1.
+fn eval_exists(n: i64) -> i64, i64 {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    if id.name == core::intern("exists") && id.ns == 0 && core::len(c.args) == 2 {
+                        return core::at(c.args, 0), core::at(c.args, 1);
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1, -1;
+}
+
+// Whether n calls only functions a claim may run (beyond what
+// contract_decidable asks), counting its calls.
+fn eval_calls_ok(n: i64, calls: i64&) -> bool {
+    if n < 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        FnDecl _ => {
+            return false;
+        },
+        Ident id => {
+            if id.name == core::intern("result") {
+                return false;
+            }
+        },
+        Call c => {
+            calls++;
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    let std = core::std_at(core::Core::nodes()[n].line);
+                    let fs = core::lookup_functions_in(id.name, id.ns, std);
+                    for i in 0..core::len(fs) {
+                        let g = core::Core::functions()[core::at(fs, i)];
+                        if g.is_extern || g.is_spec || g.is_proof || g.is_property || g.is_by_only
+                            || (g.has_effect_row && core::len(g.effects) > 0) {
+                            return false;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) {
+        c => if !eval_calls_ok(c, calls) {
+            ok = false;
+        }
+    };
+    return ok;
+}
+
+// Makes proof f's executable copy when its claim is closed.
+fn eval_copy(f: i64) {
+    let sf = core::Core::functions()[f];
+    var stmts = core::empty();
+    var goal = -1;
+    match core::Core::nodes()[sf.body].kind {
+        Block b => {
+            stmts = b.stmts;
+            goal = b.tail;
+        },
+        _ => {},
+    }
+    let ws, ok = eval_witnesses(sf.by_block);
+    if goal < 0 || !ok {
+        return;
+    }
+    var calls = 0;
+    for i in 0..core::len(stmts) {
+        let s = core::at(stmts, i);
+        var is_let = false;
+        match core::Core::nodes()[s].kind {
+            VarDecl v => {
+                is_let = !v.is_var && !v.is_global && core::len(v.inits) == 1;
+            },
+            _ => {},
+        }
+        if !is_let || !contract_decidable(s, sf.ns, core::empty()) || !eval_calls_ok(s, calls) {
+            return;
+        }
+    }
+    // Each witness binds the next binder; the claim is what is left.
+    var binders: i64[>..] = [];
+    for i in 0..core::len(ws) {
+        let d, p = eval_exists(goal);
+        if d < 0 || !contract_decidable(core::at(ws, i), sf.ns, core::empty()) || !eval_calls_ok(core::at(ws, i), calls) {
+            return;
+        }
+        binders.push(d);
+        goal = p;
+    }
+    if !contract_decidable(goal, sf.ns, core::empty()) || !eval_calls_ok(goal, calls) {
+        return;
+    }
+    if calls == 0 && core::len(ws) == 0 {
+        return;
+    }
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(stmts) {
+        let c = clone::clone_tree(core::at(stmts, i));
+        core::Core::scratch().push(c);
+    }
+    for i in 0..binders.len {
+        let w = clone::clone_tree(core::at(ws, i));
+        let d = eval_witness_decl(binders[i], w);
+        core::Core::scratch().push(d);
+    }
+    let body_stmts = core::close(mark);
+    let tail = clone::clone_tree(goal);
+    let body = core::new_node(core::NodeKind.Block { stmts: body_stmts, tail: tail, broken_at: -1 }, sf.line);
+    var tw = sf;
+    tw.name = core::intern(f"{core::text(sf.name)}#eval");
+    tw.qname = core::qualified(sf.ns, tw.name);
+    let fid = core::Core::functions().len;
+    tw.cname = core::intern(f"honk_proof_eval_{fid}");
+    tw.is_export = true;
+    tw.is_proof = false;
+    tw.is_demand = false;
+    tw.broken = false;
+    tw.broken_sig = false;
+    tw.is_pub = false;
+    tw.is_rec = false;
+    tw.checkfree = false;
+    tw.verified_props = core::empty();
+    tw.has_effect_row = true;
+    tw.effects = core::empty();
+    tw.by_block = -1;
+    tw.has_rets = true;
+    tw.rets = core::one(core::Core::sc().bool_type);
+    tw.body = body;
+    tw.specs = core::empty();
+    core::Core::functions().push(tw);
+    core::topdecls_push(core::new_node(core::NodeKind.FnDecl { v: fid }, sf.line));
+    core::ns_add_function(sf.ns, tw.name, fid);
+    pr::pr_ensure_fn(fid);
+    pr::pr_ensure_fn(f);
+    pr::Pr::fn_info()[f].eval_fn = fid;
+}
+
+// `let x: T = w;` for the binder declaration d of `exists x: T,`.
+fn eval_witness_decl(d: i64, w: i64) -> i64 {
+    let line = core::Core::nodes()[d].line;
+    match core::Core::nodes()[d].kind {
+        VarDecl v => {
+            let n = core::new_node(core::NodeKind.VarDecl { is_var: false, is_const: false, is_global: false,
+                is_pub: false, by_ref: false, results: false, names: v.names, ns: v.ns, ty: v.ty,
+                inits: core::one(w), doc: 0 }, line);
+            return core::finish(n, core::Core::nodes()[d].end);
+        },
+        _ => {},
+    }
+    return -1;
+}
