@@ -22,6 +22,9 @@ pub struct PoolInstallation {
 
 #[derive(Debug, Clone, Default)]
 pub struct Surface {
+    /// The explicit generic arguments of calls, which may name functions
+    /// (§7.6).
+    pub call_tyargs: HashSet<super::TypeId>,
     /// By function and parameter: the function returning that parameter's
     /// default, for a default that may recur (§7.1, §7.8).
     pub default_thunks: HashMap<(FnId, usize), FnId>,

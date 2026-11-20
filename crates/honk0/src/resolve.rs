@@ -394,6 +394,22 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 *e = exp_err;
             }
         } else if qualified
+            && r.ast.surface.call_tyargs.contains(&tid)
+            && r.ast
+                .find_ns(&q_ns)
+                .is_some_and(|t| t.function_map.contains_key(&leaf))
+        {
+            // A call's explicit argument may name a function (§7.6): the
+            // callee's parameter decides, when the call is checked.
+            r.ast.types[tid].kind = TypeKind::Generic {
+                name: written_name,
+                ns: String::new(),
+                args,
+                varmode,
+                expansion_binding: exp_bind,
+                expansion_error: exp_err,
+            };
+        } else if qualified
             && !r
                 .ast
                 .find_ns(&q_ns)
