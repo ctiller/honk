@@ -1,31 +1,30 @@
 # honki renders a printed interpolated literal through a `u8[:]&` hook
 
 `docs/design/language/03.7-strings.md` (§3.7): an interpolated literal
-"constructs a fresh string, a `u8[>..]`", and "An overload taking `T` by
-reference receives the storage holding `T` (preserving writability, §9.5)".
-`honki/check/expr.honk` (`printable`) treats `print(f"…")`'s literal, which
-it types `u8[:]`, as a read-only temporary handed to a program's `u8[:]&`
-hook, so any such hook that writes its parameter is rejected once an
-interpolated literal is printed: `tests/codegen/rendered_reference_results.honk`
-and `tests/lifetimes/format_reference_pointees.honk` (both ok).
+"constructs a fresh string", and `print(text)` writes it
+(`docs/design/03.5-platform-effects.md`). `honki/check/call.honk` (print)
+hands `print(f"…")`'s literal, typed `u8[:]`, to `printable`, which
+treats it as a read-only temporary given to a program's `u8[:]&` hook, so
+a hook writing its parameter is rejected once a literal is printed:
+`tests/codegen/rendered_reference_results.honk` and
+`tests/lifetimes/format_reference_pointees.honk` (both ok).
 
-Skipping the literal there (observed on a branch build) exposes two more
-gaps. (1) The holes' own read-only origins go unjudged, so these reject
-cases, rejected today only through the literal, are accepted:
-`tests/errors_tc/format_slice_ref_binder.honk` (a by-value `for` binder),
-`format_slice_ref_const_slices.honk` (elements of a `const` slice),
-`format_slice_ref_match.honk` (a by-value `match` binder's field),
-`format_shrinks_later_arg_format.honk` (reported at 24:14, not 24:5).
-(2) The run then hands some hooks a copy: in `format_reference_pointees`,
-parts of values rendered through reference parameters (`arrays(sa)`
-leaves `11 21`, expects `12 22`); in `rendered_reference_results`,
-`views.push(h[..])`'s result renders `0`, expects `4`.
+A build skipping the literal there (as `format` does), with by-value
+binders (`binder_view`) and `const` slice elements made read-only in
+`note_render`/`render_reach` (`honki/check/constness.honk`), keeps
+`format_slice_ref_binder` and `format_slice_ref_const_slices` rejected,
+but in `tests/errors_tc/`:
 
-It also stops `tests/errors_tc/format_slice_ref_elem_store.honk` and
-`format_slice_ref_field_store.honk` at their hooks' writes (15:56, 16:56).
-Without printed literals (`format(o, f"{ss}")`, `print(z)`) honki
-accepts both: the hook re-pointing the element to `B::bytes()[1..]` is
-no store of a view of `g`.
+* accepts `format_slice_ref_match.honk` (a by-value `match` binder's
+  field) and the five cases the hook's store must reject:
+  `format_slice_ref_elem_store`, `_field_store`, `_var_store`,
+  `_call_store`, `_ref_store`
+  (`docs/findings/honki-format-hook-reference-stores.md`);
+* runs `rendered_reference_results` with `P { 1, 2 }` for `P { 1, 9 }`,
+  and `format_reference_pointees` with `11 21`, `100`, `Q { a } Q { a }`,
+  `3`, `Inner { 30 }` and `30` for `12 22`, `101`, `Q { a } Q { b }`,
+  `1`, `Inner { 300 }` and `300` (lines 27 and 29 to 33).
 
-Fix: never render the literal through a hook; judge each hole's origin
-(binders, `const` slice elements) and hand hooks the storage in the run.
+Fix: skip the literal, judge each hole's origin (a match binder's
+fields too), carry a hook's stores to the rendering call, then hand
+hooks the storage in those run cases.
