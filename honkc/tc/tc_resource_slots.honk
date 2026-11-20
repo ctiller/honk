@@ -303,15 +303,25 @@ fn bind_unknown(s: Slots, vd: i64) -> Slots {
 // exact slot of a variable `u` outlives: the move updates those borrows to
 // target `u` (language §9.8). `t`, or -1.
 fn local_move_follows(n: i64, inits: core::List, by_ref: bool, s: Slots) -> i64 {
-    if by_ref || !resources::Rs::cx().track || core::len(inits) != 1 {
+    if by_ref || core::len(inits) != 1 {
         return -1;
     }
     let defs = core::defs_of(n);
     if core::len(defs) != 1 {
         return -1;
     }
-    let dst = core::at(defs, 0);
-    let init = core::at(inits, 0);
+    return move_follows(core::at(inits, 0), resource_place::id(core::at(defs, 0), 0), s);
+}
+
+// A tracked local `t` (node `init`) moving to the in-scope local place `dst`
+// (`let u = t;`, `u = t;`, `pair.first = t;`) whose root outlives every live
+// borrow of `t` (§9.2), each a plain reference held in an exact slot and
+// targeting an exact place in `t`: the move updates those borrows to target
+// `dst` (language §9.8). `t`, or -1.
+fn move_follows(init: i64, dst: i64, s: Slots) -> i64 {
+    if !resources::Rs::cx().track {
+        return -1;
+    }
     match core::Core::nodes()[init].kind {
         Ident _ => {},
         _ => {
@@ -322,52 +332,103 @@ fn local_move_follows(n: i64, inits: core::List, by_ref: bool, s: Slots) -> i64 
     if src < 0 || core::Core::vardefs()[src].is_param || core::Core::vardefs()[src].is_global {
         return -1;
     }
+    // The destination is local storage: a local and struct fields, not a
+    // reference's pointee.
+    let root = core::Core::pairs()[dst].a;
+    if root < 0 || root == src || ref_type(core::Core::vardefs()[root].ty) || !exact_slot(dst) {
+        return -1;
+    }
     let live = core::resource_live_at(init);
     for i in 0..core::len(s.refs) {
         let p = core::Core::pairs()[core::at(s.refs, i)];
-        var is_live = false;
-        for j in 0..core::len(live) {
-            if resource_place::overlaps(p.a, core::at(live, j)) {
-                is_live = true;
-                break;
-            }
-        }
-        if !is_live {
+        if !follows_from(p.a, p.b, src, live) {
             continue;
         }
         let t = resource_data::decode(p.b);
-        var reaches = t.unknown;
-        for j in 0..core::len(t.places) {
-            if core::Core::pairs()[core::at(t.places, j)].a == src {
-                reaches = true;
-            }
-        }
-        if !reaches {
-            continue;
-        }
         let slot_root = core::Core::pairs()[p.a].a;
         // The destination outlives the borrow (§9.2): declared in its block
         // or an enclosing one.
-        if slot_root < 0 || core::Core::vardefs()[dst].depth > core::Core::vardefs()[slot_root].depth {
+        if slot_root < 0 || core::Core::vardefs()[root].depth > core::Core::vardefs()[slot_root].depth {
             return -1;
         }
-        if t.unknown || core::len(t.places) != 1 || !exact_slot(p.a) || !exact_slot(core::at(t.places, 0)) {
+        if t.unknown || core::len(t.places) != 1 || !exact_slot(core::at(t.places, 0)) || slot_root == src
+            || resource_place::overlaps(p.a, dst) {
+            return -1;
+        }
+        let st = place_type(p.a);
+        if st < 0 || !plain_ref(st) {
             return -1;
         }
     }
     return src;
 }
 
+// Whether slot `slot`, holding targets `targets`, is live at a move of `src`
+// whose borrows `live` names and may reach `src`.
+fn follows_from(slot: i64, targets: i64, src: i64, live: core::List) -> bool {
+    var is_live = false;
+    for j in 0..core::len(live) {
+        if resource_place::overlaps(slot, core::at(live, j)) {
+            is_live = true;
+            break;
+        }
+    }
+    if !is_live {
+        return false;
+    }
+    let t = resource_data::decode(targets);
+    var reaches = t.unknown;
+    for j in 0..core::len(t.places) {
+        if core::Core::pairs()[core::at(t.places, j)].a == src {
+            reaches = true;
+        }
+    }
+    return reaches;
+}
+
+// A plain reference, which a rebind (`.=`) retargets.
+fn plain_ref(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            return !r.optional && !r.has_len && r.pool < 0 && r.pool_name == 0;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The borrows of `src` that follow its move (node `init`) to `dst`
+// (move_follows): each slot's place and then its new target.
+fn follow_slots(init: i64, src: i64, dst: i64, s: Slots) -> core::List {
+    let live = core::resource_live_at(init);
+    var out = core::empty();
+    for i in 0..core::len(s.refs) {
+        let p = core::Core::pairs()[core::at(s.refs, i)];
+        if follows_from(p.a, p.b, src, live) {
+            let target = core::Core::pairs()[core::at(resource_data::decode(p.b).places, 0)];
+            out = core::push(out, p.a);
+            out = core::push(out, resource_place::project(dst, target.b));
+        }
+    }
+    return out;
+}
+
 // A slot named by a local and struct fields, never an element, a variant's
 // payload or a parameter's pointee.
 fn exact_slot(place: i64) -> bool {
+    return place_type(place) >= 0;
+}
+
+// The type of exact slot `place` (exact_slot), or -1.
+fn place_type(place: i64) -> i64 {
     let pr = core::Core::pairs()[place];
     if pr.a < 0 || core::Core::vardefs()[pr.a].is_global {
-        return false;
+        return -1;
     }
     var t = core::Core::vardefs()[pr.a].ty;
     if t < 0 {
-        return false;
+        return -1;
     }
     let path = if pr.b == 0 {
         ""
@@ -377,7 +438,7 @@ fn exact_slot(place: i64) -> bool {
     var i = 0;
     while i < path.len {
         if path[i] != '.' {
-            return false;
+            return -1;
         }
         i++;
         var f = 0;
@@ -388,7 +449,7 @@ fn exact_slot(place: i64) -> bool {
             digits++;
         }
         if digits == 0 {
-            return false;
+            return -1;
         }
         var next = -1;
         match core::Core::types()[t].kind {
@@ -400,14 +461,15 @@ fn exact_slot(place: i64) -> bool {
             _ => {},
         }
         if next < 0 {
-            return false;
+            return -1;
         }
         t = next;
     }
-    return true;
+    return t;
 }
 
-// Every reference to `src` or a place inside it targets `dst` instead.
+// Every reference to `src` or a place inside it targets the same place in
+// `dst` instead.
 fn retarget(s: Slots, src: i64, dst: i64) -> Slots {
     var out = s;
     for i in 0..core::len(s.refs) {
@@ -418,7 +480,7 @@ fn retarget(s: Slots, src: i64, dst: i64) -> Slots {
         for j in 0..core::len(t.places) {
             let q = core::Core::pairs()[core::at(t.places, j)];
             if q.a == src {
-                places = core::push(places, resource_place::id(dst, q.b));
+                places = core::push(places, resource_place::project(dst, q.b));
                 moved = true;
             } else {
                 places = core::push(places, core::at(t.places, j));

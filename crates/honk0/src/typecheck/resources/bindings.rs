@@ -40,13 +40,14 @@ impl Check<'_> {
                 (value, !by_ref && self.moves_to(dest))
             })
             .collect::<Vec<_>>();
-        let follow = self.local_move_follows(n, &initializers, by_ref, &s);
-        self.retarget = follow.map(|f| f.0);
+        let follow = self.decl_move_follows(n, &initializers, by_ref, &s);
+        self.retarget = follow.as_ref().map(|f| f.0);
         let mut out = self.sequence(inputs, s);
         self.retarget = None;
         if let Some(s) = &mut out.next {
-            if let Some((_, src, dst)) = follow {
-                s.3.retarget(src, dst);
+            if let Some((_, src, dst, slots)) = follow {
+                s.3.retarget(src, &dst);
+                self.record_follow(n, slots);
             }
             for (i, &v) in self.ast.nodes[n].defs.iter().enumerate() {
                 if self.track_slots {
@@ -83,29 +84,51 @@ impl Check<'_> {
     }
     /// `let u = t;` with `t` a tracked local whose every live borrow sits in
     /// an exact slot: the move updates those borrows to target `u` (§9.8).
-    /// The initializer, `t` and `u`.
-    fn local_move_follows(
+    /// The initializer, `t`, `u` and the borrows' slots with their new
+    /// targets.
+    fn decl_move_follows(
         &mut self,
         n: NodeId,
         inits: &[NodeId],
         by_ref: bool,
         s: &State,
-    ) -> Option<(NodeId, VarDefId, VarDefId)> {
-        if by_ref || !self.track_slots || inits.len() != 1 {
+    ) -> Option<Follow> {
+        if by_ref || inits.len() != 1 {
             return None;
         }
         let [dst] = self.ast.nodes[n].defs[..] else {
             return None;
         };
-        let init = inits[0];
-        if !matches!(self.ast.nodes[init].kind, NodeKind::Ident { .. }) {
+        self.local_move_follows(inits[0], (dst, Vec::new()), s)
+    }
+
+    /// A tracked local `t` moving to the in-scope local place `dst` (`let u
+    /// = t;`, `u = t;`, `pair.first = t;`) whose root outlives every live
+    /// borrow of `t` (§9.2), each held in an exact slot and targeting an
+    /// exact place in `t`: the move updates those borrows to target `dst`
+    /// (§9.8). The source node, `t`, `dst` and each borrow's slot with its
+    /// new target.
+    pub(super) fn local_move_follows(
+        &mut self,
+        init: NodeId,
+        dst: FieldPath,
+        s: &State,
+    ) -> Option<Follow> {
+        if !self.track_slots || !matches!(self.ast.nodes[init].kind, NodeKind::Ident { .. }) {
             return None;
         }
         let src = self.binding(init)?;
         if self.ast.vardefs[src].is_param || self.ast.vardefs[src].is_global {
             return None;
         }
+        // The destination is local storage: a local and struct fields, not
+        // a reference's pointee.
+        let root = self.ast.vardefs[dst.0].ty?;
+        if dst.0 == src || self.ast.types[root].is_ref_or_slice() || !self.exact_slot(&dst) {
+            return None;
+        }
         let live = self.live_after.get(&init).cloned().unwrap_or_default();
+        let mut slots = Vec::new();
         for (p, t) in &s.3.refs {
             if !live
                 .iter()
@@ -114,21 +137,71 @@ impl Check<'_> {
                 continue;
             }
             let reaches = t.unknown || t.places.iter().any(|q| q.0 == src);
+            if !reaches {
+                continue;
+            }
             // The destination outlives the borrow (§9.2): declared in its
             // block or an enclosing one.
-            if reaches && self.ast.vardefs[dst].depth > self.ast.vardefs[p.0].depth {
+            if self.ast.vardefs[dst.0].depth > self.ast.vardefs[p.0].depth {
                 return None;
             }
-            if reaches
-                && (t.unknown
-                    || t.places.len() != 1
-                    || !self.exact_slot(p)
-                    || !self.exact_slot(t.places.iter().next()?))
+            if t.unknown || t.places.len() != 1 || !self.exact_slot(p) {
+                return None;
+            }
+            let target = t.places.iter().next()?;
+            if !self.exact_slot(target)
+                || p.0 == src
+                || crate::typecheck::resource_places::overlaps(p, &dst)
+                || !self.slot_is_plain_ref(p)
             {
                 return None;
             }
+            let mut moved = dst.clone();
+            moved.1.extend(&target.1);
+            slots.push((p.clone(), moved));
         }
-        Some((init, src, dst))
+        Some((init, src, dst, slots))
+    }
+
+    /// The type of exact slot `p` is a plain reference, which a rebind
+    /// (`.=`) can retarget.
+    fn slot_is_plain_ref(&self, p: &FieldPath) -> bool {
+        let Some(mut t) = self.ast.vardefs[p.0].ty else {
+            return false;
+        };
+        for &f in &p.1 {
+            let TypeKind::Struct { inst: Some(i), .. } = self.ast.types[t].kind else {
+                return false;
+            };
+            let Some(Some(ft)) = self.ast.structinsts[i].ftypes.get(f) else {
+                return false;
+            };
+            t = *ft;
+        }
+        matches!(
+            &self.ast.types[t].kind,
+            TypeKind::Ref {
+                optional: false,
+                len_storage: None,
+                pool: None,
+                pool_name,
+                ..
+            } if pool_name.is_empty()
+        )
+    }
+
+    /// Records that statement `n` moves a value whose borrows in `slots`
+    /// follow it: the program rebinds each after `n` (`apply_follows`).
+    fn record_follow(&mut self, n: NodeId, slots: Vec<(FieldPath, FieldPath)>) {
+        if self.collecting || slots.is_empty() {
+            return;
+        }
+        let known = self.follows.entry(n).or_default();
+        for slot in slots {
+            if !known.contains(&slot) {
+                known.push(slot);
+            }
+        }
     }
 
     /// A slot named by a local and struct fields, never an element, a
@@ -155,6 +228,7 @@ impl Check<'_> {
 
     pub(super) fn assign(
         &mut self,
+        n: NodeId,
         op: crate::token::TType,
         lhs: NodeId,
         rhs: NodeId,
@@ -173,7 +247,15 @@ impl Check<'_> {
             Default::default()
         };
         let moving = op != crate::token::TType::DotAssign;
+        let follow = if op == crate::token::TType::Assign && lhs_linear {
+            super::super::resource_places::place(self.ast, lhs)
+                .and_then(|dst| self.local_move_follows(rhs, dst, &s))
+        } else {
+            None
+        };
+        self.retarget = follow.as_ref().map(|f| f.0);
         let mut out = self.eval(rhs, s, moving);
+        self.retarget = None;
         if let Some(mut s) = out.next.take() {
             if self.track_slots
                 && (op == crate::token::TType::DotAssign
@@ -185,6 +267,10 @@ impl Check<'_> {
                 }
                 let value = s.3.converted(self.ast, rhs, lt);
                 s.3.store(&at, &value);
+            }
+            if let Some((_, src, dst, slots)) = follow {
+                s.3.retarget(src, &dst);
+                self.record_follow(n, slots);
             }
             let assigned = super::super::resource_places::place(self.ast, lhs)
                 .filter(|_| lt.is_some_and(|t| self.linear(t)));

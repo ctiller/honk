@@ -330,13 +330,22 @@ impl Slots {
                             .any(|(q, t)| overlaps(p, q) && self.reaches(t, target, seen)))
             })
     }
-    /// Every reference to `src` or a place inside it targets `dst` instead.
-    pub fn retarget(&mut self, src: VarDefId, dst: VarDefId) {
+    /// Every reference to `src` or a place inside it targets the same place
+    /// in `dst` instead.
+    pub fn retarget(&mut self, src: VarDefId, dst: &FieldPath) {
         for t in self.refs.values_mut() {
             t.places = t
                 .places
                 .drain()
-                .map(|(v, p)| if v == src { (dst, p) } else { (v, p) })
+                .map(|(v, p)| {
+                    if v == src {
+                        let mut moved = dst.clone();
+                        moved.1.extend(p);
+                        moved
+                    } else {
+                        (v, p)
+                    }
+                })
                 .collect();
         }
     }

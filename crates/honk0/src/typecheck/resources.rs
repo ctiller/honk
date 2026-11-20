@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 mod bindings;
 mod calls;
 mod discharge;
+mod follows;
 mod length_facts;
 mod place_state;
 mod projections;
@@ -61,7 +62,14 @@ struct Check<'a> {
     /// A tracked local moving to an in-scope local whose live borrows all
     /// sit in exact slots: they follow it (language §9.8).
     retarget: Option<NodeId>,
+    /// Statements moving a value whose exact borrows follow it: each
+    /// borrow's slot and its new target (language §9.8).
+    follows: HashMap<NodeId, Vec<(FieldPath, FieldPath)>>,
 }
+
+/// A tracked local's move whose borrows follow it: the source node, the
+/// source, the destination place and each borrow's slot with its new target.
+type Follow = (NodeId, VarDefId, FieldPath, Vec<(FieldPath, FieldPath)>);
 
 impl Check<'_> {
     fn linear(&mut self, t: TypeId) -> bool {
@@ -383,7 +391,7 @@ impl Check<'_> {
                 ..Exits::default()
             },
             NodeKind::Call { callee, args, .. } => self.call(n, callee, args, s, moving),
-            NodeKind::Assign { op, lhs, rhs } => self.assign(op, lhs, rhs, s),
+            NodeKind::Assign { op, lhs, rhs } => self.assign(n, op, lhs, rhs, s),
             NodeKind::StructLit { inits, .. } => {
                 let inputs = inits
                     .into_iter()
@@ -431,6 +439,7 @@ pub(super) fn is_linear(ast: &Ast, t: TypeId) -> bool {
         collecting: false,
         addresses: HashMap::new(),
         retarget: None,
+        follows: HashMap::new(),
     }
     .linear(t)
 }
@@ -453,6 +462,7 @@ pub fn check(ast: &mut Ast) {
         collecting: false,
         addresses: HashMap::new(),
         retarget: None,
+        follows: HashMap::new(),
     };
     checker.collecting = true;
     for spec in ast.fnspecs.iter() {
@@ -510,12 +520,16 @@ pub fn check(ast: &mut Ast) {
             checker.exit_scope(&out, &spec.params, body);
         }
     }
+    let follows = std::mem::take(&mut checker.follows);
     let mut errors = checker.errors;
     errors.extend(pool_errors);
     errors.sort_by_key(|(l, _)| (l.file_idx, l.line, l.col));
     errors.dedup_by(|a, b| {
         a.0.file_idx == b.0.file_idx && a.0.line == b.0.line && a.0.col == b.0.col && a.1 == b.1
     });
+    if errors.is_empty() {
+        follows::apply(ast, &follows);
+    }
     for (l, message) in errors {
         ast.report(Diagnostic::new(l.file_idx, l.line, l.col, message));
     }
