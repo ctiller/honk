@@ -22,9 +22,8 @@ a handler). The 20 shown now are facts honki's own source does not state:
    check/relref.honk 544.
 2. A loop invariant is needed: driver/suite.honk 65 (`end >= 4` after a
    `while`); check/optional.honk 191 (`t >= 0` past a binary search).
-One more is honkc's: check/relref.honk 304 (`hast::at(a, names, i)` in
-`for i in 0..names.n`) has `i < names.n` among its hypotheses, and the
-automation's search does not find it.
+The last honkc miss (check/relref.honk 304, `i < names.n` in a `for` over
+`0..names.n`) is closed: the automation's search now finds it.
 
 honk0 assumes every proof; honkc rejects honki without `--admit`
 (`honkc build --admit` builds it). honki is not edited.
