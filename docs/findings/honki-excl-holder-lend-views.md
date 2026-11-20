@@ -17,6 +17,13 @@ accepts these reject cases:
 * `held_ref_tail_path_view.honk`: `go(excl b)` stores `b.keys[0..1]`
   (`b.keys .= b.r`) into `b.vars.s`, then `run(excl b)` clears `b.r`.
 
+No call into `s` is needed: with `fill(excl s)` replaced by `s.text =
+['a', 'b'];`, or by `fill(excl s.text)` of a `fill(t: excl u8[>..]&)`
+clearing `t`, honki still accepts; each form needs a reject case.
+`honki/check/shrinks.honk` (`note_shrink`) removes from a shrink's
+candidates any holder whose reference field it is made through, whatever
+its other fields hold.
+
 The calls' shrinks are made in `honki/check/lend.honk`
 (`note_call_shrinks`); what each holder's own fields or a view of a
 pool reach is not among the holders judged there. Fix: count, at such a

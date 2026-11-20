@@ -1,20 +1,27 @@
-# honki roots a dictionary lookup's result in its key argument
+# honki roots a method call's result in its other arguments, not its receiver
 
-`tests/stdlib/stdlib_dictionary_model.honk` (77:21) binds
-`let g = d.get(F(k));`, where `stdlib/dictionary.honk`'s
-`fn get<K, V>(d: dictionary<K, V>&, key: K) -> V?` returns
-`d.slots[i].val`, a reference into `d`'s storage, and `F(k)` is a
-by-value key built for the call. Language §9.2
-(`docs/design/language/09.2-roots-and-depth-check.md`, Return and
-Temporaries) roots that result in `d`, the caller's local, so binding it
-is valid whatever the key is.
+`tests/stdlib/stdlib_dictionary_model.honk` (77:21) binds `let g =
+d.get(F(k));` for `stdlib/dictionary.honk`'s `fn get<K, V>(d:
+dictionary<K, V>&, key: K) -> V?`; `honki check` rejects it ("binding g
+to a value holding references rooted at a temporary") where `K` is
+`u8[..16]`. `honki/check/retroots.honk` (`call_roots`) takes a result its
+callee roots in a method call's receiver as rooted in every written
+argument instead, the receiver not among them, and the key, an array
+given by value, is a temporary there: `d.get(mk())` (`mk() -> u8[..16]`)
+is rejected so, `get(d, mk())` accepted.
 
-`honki check` rejects the binding: "binding g to a value holding
-references rooted at a temporary, which does not outlive it". The
-temporary is the call's key argument: the result is taken as rooted in
-it. Which of `honki/check/retroots.honk`'s result terms for `get` (or
-the fallback of every argument's root) names the key was not isolated.
+The same miss accepts what §9.2
+(`docs/design/language/09.2-roots-and-depth-check.md`, Return) rejects:
+with `fn get(d: dc&, key: i64) -> i64? { return d.slots[0].val; }`,
+`return d.get(k);` from a function whose local is `d` is accepted, while
+`return get(d, k);` is rejected ("returning a reference rooted in d").
 
-Fix: find why `get`'s summary gives its result the `key` parameter's
-root (the index `i` it computes from `key` is a scalar, §9.2), and root
-the result in `d` alone; then the case binds `g` to `d`'s storage.
+Rooting the result at the receiver as at a written argument
+(`arg_root`) was observed on a branch build to reject both and to check
+the case, but also to reject `tests/stdlib/stdlib_slice_pool.honk`
+(39:51, ".index_of needs a reference rooted at the array itself"), and
+the case's run needs more fuel than "short" gives: it printed the oracle
+with `honki run --fuel 480000000` and ran out at 100000000.
+Fix: give the case `timeout: "long"` (testing.md); root a receiver's
+result as a written argument's, keeping `index_of`'s exact roots; add a
+reject case for the `return d.get(k);` program.
