@@ -388,9 +388,10 @@ impl<'a> TypeCheck<'a> {
     /// A non-generic function's parameter defaults, each checked against its
     /// parameter's type at the declaration, whether or not a call omits it
     /// (§7.1). Run after the calls, so a call leaving a parameter out reports
-    /// its default there first. A default that calls or constructs is checked
-    /// at the calls alone: what it calls may need a call's context (a
-    /// capability member, a handler, a cycle through defaults).
+    /// its default there first. A default that calls or constructs is held to
+    /// its parameter's type alone here: what it calls may need a call's
+    /// context (a capability member, a handler), so its other errors are
+    /// the calls'.
     /// The unreached functions' checks end before it, so no `return … from`
     /// is taken as foreign any more.
     pub fn check_decl_defaults(&mut self) {
@@ -408,9 +409,6 @@ impl<'a> TypeCheck<'a> {
                 let (Some(def), Some(pty)) = (p.default_val, p.ty) else {
                     continue;
                 };
-                if !self.call_free(def) {
-                    continue;
-                }
                 let cp = self.checkpoint();
                 self.check_root(|tc| tc.check_decl_default(sf, i, def, pty), true);
                 self.restore_checkpoint(cp);
@@ -432,9 +430,18 @@ impl<'a> TypeCheck<'a> {
         };
         let env = self.param_default_env(&mi);
         let d = crate::clone::clone_node(self.ast, def, &mut None);
+        let call_free = self.call_free(def);
         self.in_param_default(d, &mi, env, i, |tc| {
-            let mut v = tc.check_v(d, Some(pt));
-            tc.must_fit(&mut v, d, pt);
+            let mut v = Val::default();
+            let checked = if call_free {
+                v = tc.check_v(d, Some(pt));
+                true
+            } else {
+                tc.check_root(|tc| v = tc.check_v(d, Some(pt)), false)
+            };
+            if checked {
+                tc.must_fit(&mut v, d, pt);
+            }
         });
     }
 
