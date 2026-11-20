@@ -16,13 +16,6 @@ The owner has not answered these. The letters are options, not decisions.
   so `let p = &d;` in tests/typing/float_literal_lets.honk stands (honk0 does
   this now); (b) `&k` itself is the error.
 
-## From honk0
-
-- **NQ4: "returned by name" when a `return` and the function's tail hand back
-  different locals.** Does §6.6 rule 3 (a `defer` may not name a result
-  returned by name) apply? (a) No: two different locals mean there is no
-  guaranteed NRVO (§7.3). (b) The one occupying the slot counts.
-
 ## Typecheck
 
 - **QN12: `.==` on scalar lvalues.** `x .== y`, with `let x = 1`, is
