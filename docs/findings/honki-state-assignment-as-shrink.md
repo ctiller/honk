@@ -17,5 +17,12 @@ whatever the type, and `render_states` treats a part rooted at that state
 as referring into it.
 
 Fix: count as a shrink only an assignment whose place is (or holds by
-value) a resizable array, and judge a rendered slice against the storage
-it views rather than the slot it was read from.
+value) a resizable array, typed from the handler's parameters. Made
+alone, that fix has no revert artifact: honki then rejects the case at
+126:9, `format(out, Rig::get())`, "no matching overload for call to
+format", passing no call result to the `u8[:]&` overload. §9.2
+(Temporaries) bars views into temporaries only from `.=` and "mutable
+reference parameters", and §9.5 specializes `T&` to the caller's
+constness; no text says outright that a call's result binds a `T&`
+parameter its callee only reads. That needs settling (or a case of its
+own) before both land together.
