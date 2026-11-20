@@ -17,12 +17,14 @@ inner block's local, inside `with H(&g)`, `honki check` now:
   ("non-writable provenance"): `format(o, s)`, `format(out, st)` of a
   struct holding `s`, `show2(s)` passing on to `fn show(r: u8[:]&)
   { print(f"{r}"); }`, `show(arr[..])` with `fn show(v: u8[:][:])`, an
-  overload calling `put(p)` that stores, and a member returning `g[1..]`;
+  overload calling `put(p)` that stores, a member returning `g[1..]`,
+  and `print(f"{B::slot()}")`, `slot` returning a handler's `&s`;
 * reports "does not define this yet" where main stopped there too: a
   state the handler keeps (`handler Own(var g: …)`), an instance a caller
-  installs, a value through a local (`let q = B::bytes()[1..]; p = q;`);
-* accepts, where main stopped there, `print(f"{s}")` with `s` and `g`
-  at one depth and no later shrink of `g` (§9.2).
+  installs, a value through a local (`let q = B::bytes()[1..]; p = q;`),
+  a slot another call's result names;
+* accepts, where main stopped there, `print(f"{s}")` (or `B::slot()`
+  naming `s`) with `s` and `g` at one depth, `g` not shrunk (§9.2).
 
 Each needs a case: a reject case for each rejection, an ok case for the
 last.

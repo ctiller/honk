@@ -1,11 +1,11 @@
-# honki does not judge a hook's store into the slot a call's reference result names
+# Where a call's reference result reaching handler state is rooted is unstated
 
 A format overload taking `T` by reference "receives the storage holding
-`T`" (language §3.7, `docs/design/language/03.7-strings.md`), and a call's
-reference result renders where it points. `honki/check/hookapply.honk`
-(`render_hook_stores`) places such a slot by `owner` of the rendered
-part; for a call whose result is no argument's (a capability member's, a
-function value's), that names no local, so the store is not judged:
+`T`" (language §3.7, `docs/design/language/03.7-strings.md`). When the
+storage is a call's reference result, its function reaching a handler's
+borrowed state through its capability, not a parameter, honki
+(`honki/check/hookapply.honk`, `slot_root`) does not know the slot, and `honki check`
+reports "does not define this yet" at the literal:
 
 ```honk
 capability B { fn bytes() -> u8[>..]&; fn slot() -> u8[:]&; }
@@ -26,16 +26,19 @@ program main(args: const u8[:][:]) / { Stdio, Foreign } { var g: u8[>..] = [];
 import os;
 ```
 
-The hook re-points `s` to a view of `g` (§9.2: `s` is bound to `local`,
-another depth), then `g` is cleared while `s` is read (§5.1). honki on
-`hk5-p5b` (0635454df) accepts it and `run` prints `Q` then `121`, a
-read of the cleared array; main (6a551e928) rejects it at the overload's
-assignment, 3:56 "non-writable provenance", only because it rendered the
-printed literal itself. `apply<{F}>()`'s `F()` in
-`tests/codegen/rendered_reference_results.honk` is such a part, valid.
+(11:32; main rejects it at 3:56, "non-writable provenance", only by
+rendering the printed literal). A nested `get2()` gets the same; `print(f"{B::slot()}")` is judged (11:32 "storing a slice
+rooted at g into s"), the member's result rooted at the `with`'s `&s`.
 
-Options: root a member's or function value's reference result at the
-storage it names (the handler parameter's `with` argument, the block's
-body), so the slot is judged; or report such a store "does not define
-this yet", which that case's `apply(get)` would then also get. The
-program needs a reject case.
+§9.2 (`docs/design/language/09.2-roots-and-depth-check.md`) says
+"parameters inherit roots from each call site" and that a returned
+reference's root "must be visible to the caller", but not which root a
+call's result has when the callee reaches it through an ambient
+capability (effects §3.7, `docs/design/03.7-capability-instances.md`).
+`tests/codegen/rendered_reference_results.honk` renders such results
+(`get()`) and stays listed: honki stops at
+143:15 with the same message.
+
+Fix: §9.2 states where such a result is rooted (at the installed state
+the callee returns, or elsewhere), and honki follows a function's
+returns to its performs to judge the slot; then the case can pass.
