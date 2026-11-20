@@ -1,4 +1,4 @@
-# honki verdicts on single-value results and literals that no case pins
+# honki verdicts on results, literals, holders and pool links no case pins
 
 Each program needs an acceptance case under `tests/`.
 
