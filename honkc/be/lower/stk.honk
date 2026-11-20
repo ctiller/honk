@@ -1,0 +1,222 @@
+// Tail calls and the native call stack's budget. A `become` (§7.12) whose
+// frame holds nothing its call needs ends in a return_call (tail_ok).
+// The budget (language §9.3, §10.4, §11.3; cg's native_stack): the
+// Check::stack a call re-entering its own recursive
+// cycle performs first (the runtime's gs_stack_check), and the stack a
+// program with `stack(n)` runs on. Such a program's IR function is a
+// wrapper: it stores its arguments in a frame of 8-byte fields and calls
+// the runtime's gs_on_stack(n, thunk, frame), which runs the thunk
+// `gs_stk<spec>` on a stack of n bytes; the thunk calls the body,
+// `<name>_stk`, on the arguments and stores its results after them, which
+// the wrapper returns. The interpreter's host serves both (stk_serve).
+namespace lower;
+import core.core;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.interp;
+import cg.cg_native_stack;
+import .state;
+import .types;
+import .emit;
+import .host;
+import .rz;
+import core.list;
+
+// Check::stack before a call of callee that re-enters the recursive cycle
+// the spec being lowered belongs to (cg's cycle_stack_check).
+fn cycle_check(callee: i64) {
+    let cur = lower::Lw::sc().cur;
+    if cur < 0 || !core::spec_at(cur).in_cycle || !core::spec_at(callee).in_cycle {
+        return;
+    }
+    if cg::cycle_head(callee) == cg::cycle_head(cur) {
+        rt_call("gs_stack_check", [], 0);
+    }
+}
+
+let TAIL_CALLED: i64 = -2;
+
+// Whether `become` of spec sp (IR function f), its results' destinations
+// rdst[first..], can end the frame in a return_call (§7.12: the frame is
+// gone before the call): every argument a value or a reference (none a
+// copy in this frame, no free variables' addresses), every aggregate
+// result built at the caller's destination, f's scalar results the
+// function's own, and no `return ... from` to check after it.
+fn tail_ok(sp: i64, f: i64, first: i64) -> bool {
+    let cur = lower::Lw::sc().cur;
+    if cur < 0 || core::len(core::spec_at(sp).needs) > 0 {
+        return false;
+    }
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] == sp {
+            return false;
+        }
+    }
+    let s = core::spec_at(sp);
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        let ty, sc = scalar(pt);
+        if !sc && !is_fat_ref(pt) {
+            return false;
+        }
+    }
+    for k in 0..core::len(s.rets) {
+        let rt = core::at(s.rets, k);
+        let ty, sc = scalar(rt);
+        if !sc && is_fixed(rt) && !is_grown(rt) && lower::Lw::rdst()[first + k].kind != D_MEM {
+            return false;
+        }
+    }
+    let mine = ir::Ir::sigs()[ir::Ir::funcs()[lower::Lw::spec_func()[cur]].sig].results;
+    let theirs = ir::Ir::sigs()[ir::Ir::funcs()[f].sig].results;
+    if mine.n != theirs.n {
+        return false;
+    }
+    for k in 0..mine.n {
+        if ir::Ir::tys()[mine.first + k] != ir::Ir::tys()[theirs.first + k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The IR function name of spec sp's body: `<name>_stk` when sp is a
+// program with a `stack(n)` budget, else name.
+fn stk_name(sp: i64, name: const u8[:], out: u8[>..]&) {
+    out.append(name);
+    let b, has = cg::program_budget(sp);
+    if has {
+        out.append("_stk");
+    }
+}
+
+// The IR function spec sp's body is lowered into: f itself, or f's body
+// function when sp has a budget (declared here, with f's signature).
+fn body_func(sp: i64, f: i64) -> i64 {
+    let b, has = cg::program_budget(sp);
+    if !has {
+        return f;
+    }
+    var name: u8[>..] = [];
+    stk_name(sp, ir::name_of(ir::Ir::funcs()[f].name), name);
+    let g = ir::func_named(name);
+    if g >= 0 {
+        return g;
+    }
+    return ir::declare_func(name, ir::Ir::funcs()[f].sig);
+}
+
+// The wrapper f and the thunk of spec sp, whose body is function body.
+fn stk_wrap(sp: i64, f: i64, body: i64) {
+    let budget, has = cg::program_budget(sp);
+    if !has {
+        return;
+    }
+    var tn: u8[>..] = [];
+    format(tn, f"gs_stk{sp}");
+    let thunk = ir::declare_func(tn, ir::sig([be::Ty.I64], []));
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    let np = s.params.n;
+    // The wrapper.
+    ir::begin_body(f);
+    let entry = ir::create_block();
+    for k in 0..np {
+        ir::block_param(entry, ir::Ir::tys()[s.params.first + k]);
+    }
+    ir::switch_to(entry);
+    let fr = ir::stack_slot(8 * (np + s.results.n) + 8, 8);
+    for k in 0..np {
+        let v = ir::param(entry, k);
+        ir::store(be::ty_size(ir::ty_of(v)), v, ir::stack_addr(fr, 0), 8 * k);
+    }
+    let run = rt_func("gs_on_stack", [be::Ty.I64, be::Ty.I64, be::Ty.I64], []);
+    ir::call(run, [ir::iconst(be::Ty.I64, budget), ir::func_addr(thunk), ir::stack_addr(fr, 0)]);
+    var rs: i64[>..] = [];
+    for k in 0..s.results.n {
+        let t = ir::Ir::tys()[s.results.first + k];
+        rs.push(ir::load(t, be::ty_size(t), false, ir::stack_addr(fr, 0), 8 * (np + k)));
+    }
+    ir::ret(rs);
+    ir::end_body();
+    // The thunk.
+    ir::begin_body(thunk);
+    let te = ir::create_block();
+    let p = ir::block_param(te, be::Ty.I64);
+    ir::switch_to(te);
+    var args: i64[>..] = [];
+    for k in 0..np {
+        let t = ir::Ir::tys()[s.params.first + k];
+        args.push(ir::load(t, be::ty_size(t), false, p, 8 * k));
+    }
+    let c = ir::call(body, args);
+    for k in 0..s.results.n {
+        let r = ir::res(c, k);
+        ir::store(be::ty_size(ir::ty_of(r)), r, p, 8 * (np + k));
+    }
+    ir::ret([]);
+    ir::end_body();
+}
+
+// --- the interpreter's host ------------------------------------------------------
+
+// The interpreter's native stack, counted in frames: a call that would
+// take the frames past h.stk_limit fails Check::stack, as one past the
+// runtime's limit does (HEADROOM frames are left for its handler). A
+// budget of n bytes allows n / FRAME_BYTES frames above its program's.
+let FRAME_BYTES: i64 = 64;
+let HEADROOM: i64 = 1024;
+
+fn stk_has(name: const u8[:]) -> bool {
+    return name == "gs_stack_check" || name == "gs_on_stack";
+}
+
+// Drops the budgets whose programs have returned or been unwound.
+fn stk_settle(m: ir::Machine&, h: Host&) {
+    if h.stk_limit < 0 {
+        h.stk_limit = ir::MAX_FRAMES - HEADROOM;
+    }
+    while h.nbudget > 0 && h.budgets[h.nbudget - 3] >= m.frames.len {
+        m.max_frames = h.budgets[h.nbudget - 1];
+        h.stk_limit = h.budgets[h.nbudget - 2];
+        h.nbudget -= 3;
+    }
+}
+
+// Serves gs_stack_check and gs_on_stack (a: the call's arguments): the
+// latter enters the thunk, whose return completes the call.
+fn stk_serve(m: excl ir::Machine&, h: Host&, name: const u8[:], a: const u64[:]) -> Served / { ir::Ir } {
+    stk_settle(m, h);
+    if name == "gs_stack_check" {
+        if m.frames.len >= h.stk_limit {
+            fail_kind(h, 7, 0, 0, 0);
+            return fail_msg(excl m, h, "native call stack overflow", 0, 0);
+        }
+        return go_on();
+    }
+    let f = ir::func_at(a[1]);
+    if f < 0 {
+        return fail_msg(excl m, h, "be/ir host: gs_on_stack of no function", 0, 0);
+    }
+    let n = (a[0] as! i64) / FRAME_BYTES;
+    if h.budgets.len < h.nbudget + 3 {
+        h.budgets.resize(h.nbudget + 3, 0);
+    }
+    h.budgets[h.nbudget] = m.frames.len;
+    h.budgets[h.nbudget + 1] = h.stk_limit;
+    h.budgets[h.nbudget + 2] = m.max_frames;
+    h.nbudget += 3;
+    h.stk_limit = m.frames.len + n;
+    if h.stk_limit + HEADROOM > m.max_frames {
+        m.max_frames = h.stk_limit + HEADROOM;
+    }
+    m.tmp.clear();
+    m.tmp.push(a[2]);
+    let c = ir::enter(m, f);
+    if c != 0 {
+        return fail_msg(excl m, h, "be/ir host: gs_on_stack could not enter its function", 0, 0);
+    }
+    return Served { ended: false, status: 0, thrown: true };
+}

@@ -129,6 +129,7 @@ fn pure(op: ir::Op) -> bool {
         Brif,
         BrTable,
         Return,
+        ReturnCall,
         Trap,
         Trapz,
         Trapnz => false,
@@ -395,6 +396,17 @@ fn lower(f: i64, vc: VCode&, rf: ra::Func&) / { ir::Ir } {
 // --- calls, returns and control -------------------------------------------------
 
 fn lower_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    var rv: i64[>..] = [];
+    let n = ir::Ir::insts()[i];
+    for k in 0..n.results.n {
+        rv.push(vreg_of(vc, rf, ir::res(i, k)));
+    }
+    call_into(vc, rf, i, rv);
+}
+
+// Call i (call, call_indirect, or a return_call made a call), its results
+// defined in the vregs rv.
+fn call_into(vc: VCode&, rf: ra::Func&, i: i64, rv: const i64[:]) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     let ind = n.op == ir::Op.CallIndirect;
     let sg = if ind {
@@ -453,7 +465,7 @@ fn lower_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
     if !hidden {
         ret_locs(s.results, rl);
         for k in 0..s.results.n {
-            ra::def_fixed(rf, vreg_of(vc, rf, ir::res(i, k)), rl[k]);
+            ra::def_fixed(rf, rv[k], rl[k]);
         }
     }
     for r in SYSV_CALLER_SAVED {
@@ -480,7 +492,7 @@ fn lower_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
     if hidden {
         for k in 0..s.results.n {
             normal(vc, rf, MInst { op: MOp.LoadRet, ty: ir::Ir::tys()[s.results.first + k], imm: 8 * k });
-            ra::def_reg(rf, vreg_of(vc, rf, ir::res(i, k)));
+            ra::def_reg(rf, rv[k]);
         }
     }
 }
@@ -503,23 +515,81 @@ fn fixed_def(rl: const i64[:], p: i64) -> bool {
 
 fn lower_return(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
+    var vs: i64[>..] = [];
+    for k in 0..n.args.n {
+        vs.push(vreg_of(vc, rf, ir::arg(i, k)));
+    }
+    return_vregs(vc, rf, vs);
+}
+
+// Returns the vregs vs, of the function's result types.
+fn return_vregs(vc: VCode&, rf: ra::Func&, vs: const i64[:]) / { ir::Ir } {
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[vc.func].sig];
     if vc.hidden >= 0 {
-        for k in 0..n.args.n {
-            let v = ir::arg(i, k);
-            normal(vc, rf, MInst { op: MOp.StoreRet, ty: ir::ty_of(v), imm: 8 * k });
+        for k in 0..vs.len {
+            normal(vc, rf, MInst { op: MOp.StoreRet, ty: ir::Ir::tys()[s.results.first + k], imm: 8 * k });
             ra::use_reg(rf, vc.hidden);
-            ra::use_reg(rf, vreg_of(vc, rf, v));
+            ra::use_reg(rf, vs[k]);
         }
         ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Ret });
         ra::use_fixed(rf, vc.hidden, rg(RAX));
         return;
     }
-    let s = ir::Ir::sigs()[ir::Ir::funcs()[vc.func].sig];
     var rl: i64[>..] = [];
     ret_locs(s.results, rl);
     ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Ret });
-    for k in 0..n.args.n {
-        ra::use_fixed(rf, vreg_of(vc, rf, ir::arg(i, k)), rl[k]);
+    for k in 0..vs.len {
+        ra::use_fixed(rf, vs[k], rl[k]);
+    }
+}
+
+// How many stack arguments a signature's parameters take.
+fn stack_args(params: ir::Run, hidden: bool) -> i64 / { ir::Ir } {
+    var locs: i64[>..] = [];
+    arg_locs(params, hidden, locs);
+    var ns = 0;
+    for l in locs {
+        if l < 0 {
+            ns++;
+        }
+    }
+    return ns;
+}
+
+// return_call i: its stack arguments over the function's own incoming
+// ones, its register arguments (and the function's own result area) in
+// place, then the epilogue and a jump. A callee wanting more stack
+// arguments than the function has is called, and its results returned.
+fn lower_return_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[n.ref].sig];
+    let own = ir::Ir::sigs()[ir::Ir::funcs()[vc.func].sig];
+    let hidden = s.results.n > 2;
+    if stack_args(s.params, hidden) > stack_args(own.params, own.results.n > 2) {
+        var rv: i64[>..] = [];
+        for k in 0..s.results.n {
+            rv.push(ra::new_vreg(rf, class_of(ir::Ir::tys()[s.results.first + k])));
+        }
+        call_into(vc, rf, i, rv);
+        return_vregs(vc, rf, rv);
+        return;
+    }
+    var locs: i64[>..] = [];
+    arg_locs(s.params, hidden, locs);
+    for k in 0..s.params.n {
+        if locs[k] < 0 {
+            normal(vc, rf, MInst { op: MOp.StoreTailArg, ty: ir::Ir::tys()[s.params.first + k], imm: 8 * (-1 - locs[k]) });
+            ra::use_reg(rf, vreg_of(vc, rf, ir::arg(i, k)));
+        }
+    }
+    ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.TailCall, aux: n.ref });
+    if hidden {
+        ra::use_fixed(rf, vc.hidden, rg(RDI));
+    }
+    for k in 0..s.params.n {
+        if locs[k] >= 0 {
+            ra::use_fixed(rf, vreg_of(vc, rf, ir::arg(i, k)), locs[k]);
+        }
     }
 }
 
@@ -578,6 +648,7 @@ fn lower_control(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
         Brif => lower_brif(vc, rf, vb, i),
         BrTable => lower_br_table(vc, rf, vb, i),
         Return => lower_return(vc, rf, i),
+        ReturnCall => lower_return_call(vc, rf, i),
         Trap => {
             ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Trap, imm: n.imm });
         },

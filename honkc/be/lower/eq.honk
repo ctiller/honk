@@ -14,10 +14,12 @@ import .types;
 import .emit;
 import .expr;
 import .place;
+import .rel;
+import .adt;
 
 // Whether eq_at compares values of type t.
 fn eq_ok(t: i64) -> bool {
-    if bytewise_eq(t) {
+    if bytewise_eq(t) || is_rel_ref(t) || is_plain_ref(t) {
         return true;
     }
     let isf, is32 = float_of(t);
@@ -40,9 +42,48 @@ fn eq_ok(t: i64) -> bool {
         Array a => {
             return a.akind == core::ArrayKind.Fixed && eq_ok(a.sub);
         },
+        Variant v => {
+            let vf, vt = variant_fields(v.adt, variant_of(t));
+            return is_fixed(t) && fields_eq_ok(vf, vt);
+        },
+        Enum e => {
+            if !is_fixed(t) {
+                return false;
+            }
+            let en = core::Core::enuminsts()[ei_of(t)].en;
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let vf, vt = variant_fields(t, vi);
+                if !fields_eq_ok(vf, vt) {
+                    return false;
+                }
+            }
+            return true;
+        },
         _ => {
             return false;
         },
+    }
+}
+
+fn fields_eq_ok(fields: core::List, ftypes: core::List) -> bool {
+    for i in 0..core::len(fields) {
+        if !core::Core::fields()[core::at(fields, i)].is_pad && !eq_ok(core::at(ftypes, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The fields of a struct or variant at offset off (in slot os) compared
+// into r.
+fn fields_eq(as_: i64, bs: i64, os: i64, fields: core::List, ftypes: core::List, r: i64) {
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        let fo = field_off(fields, ftypes, i);
+        let e = eq_at(as_, bs, addr_off(load_slot(os, be::Ty.I64), fo), core::at(ftypes, i));
+        store_slot(r, bin(ir::Op.Band, load_slot(r, be::Ty.I8), e));
     }
 }
 
@@ -51,6 +92,22 @@ fn eq_ok(t: i64) -> bool {
 fn eq_at(as_: i64, bs: i64, off: i64, t: i64) -> i64 {
     let os = slot(8);
     store_slot(os, off);
+    if is_rel_ref(t) {
+        // A relative reference: equal when both name the same place (or
+        // both are null), wherever each is stored.
+        let x = rel_load(bin(ir::Op.Iadd, load_slot(as_, be::Ty.I64), load_slot(os, be::Ty.I64)), t);
+        let xs = slot(8);
+        store_slot(xs, x);
+        let y = rel_load(bin(ir::Op.Iadd, load_slot(bs, be::Ty.I64), load_slot(os, be::Ty.I64)), t);
+        return icmp(ir::Cond.Eq, load_slot(xs, be::Ty.I64), y);
+    }
+    if is_plain_ref(t) {
+        let x = load64(bin(ir::Op.Iadd, load_slot(as_, be::Ty.I64), load_slot(os, be::Ty.I64)), 0);
+        let xs = slot(8);
+        store_slot(xs, x);
+        let y = load64(bin(ir::Op.Iadd, load_slot(bs, be::Ty.I64), load_slot(os, be::Ty.I64)), 0);
+        return icmp(ir::Cond.Eq, load_slot(xs, be::Ty.I64), y);
+    }
     let isf, is32 = float_of(t);
     if isf {
         let ty = scalar_or_abort(t);
@@ -71,14 +128,41 @@ fn eq_at(as_: i64, bs: i64, off: i64, t: i64) -> i64 {
     match core::Core::types()[strip(t)].kind {
         Struct x => {
             let fields, ftypes = struct_fields(t);
-            for i in 0..core::len(fields) {
-                if core::Core::fields()[core::at(fields, i)].is_pad {
+            fields_eq(as_, bs, os, fields, ftypes, r);
+        },
+        Variant v => {
+            let fields, ftypes = variant_fields(v.adt, variant_of(t));
+            fields_eq(as_, bs, os, fields, ftypes, r);
+        },
+        Enum e => {
+            // The tags, then the payload of the variant they name.
+            let ts = enum_tag_size(t);
+            let tt = ty_of_size(ts);
+            let ta = resize_int(load_ty(tt, bin(ir::Op.Iadd, load_slot(as_, be::Ty.I64), load_slot(os, be::Ty.I64)), 0), be::Ty.I64, false);
+            let tag = slot(8);
+            store_slot(tag, ta);
+            let tb = resize_int(load_ty(tt, bin(ir::Op.Iadd, load_slot(bs, be::Ty.I64), load_slot(os, be::Ty.I64)), 0), be::Ty.I64, false);
+            store_slot(r, icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), tb));
+            let po = slot(8);
+            store_slot(po, addr_off(load_slot(os, be::Ty.I64), ts));
+            let done = new_block();
+            let en = core::Core::enuminsts()[ei_of(t)].en;
+            for vi in 0..core::len(core::Core::enums()[en].variants) {
+                let fields, ftypes = variant_fields(t, vi);
+                if core::len(fields) == 0 {
                     continue;
                 }
-                let fo = field_off(fields, ftypes, i);
-                let e = eq_at(as_, bs, addr_off(load_slot(os, be::Ty.I64), fo), core::at(ftypes, i));
-                store_slot(r, bin(ir::Op.Band, load_slot(r, be::Ty.I8), e));
+                let this = new_block();
+                let next = new_block();
+                let hit = bin(ir::Op.Band, icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), load_slot(r, be::Ty.I8));
+                branch(hit, this, next);
+                start(this);
+                fields_eq(as_, bs, po, fields, ftypes, r);
+                goto_(done);
+                start(next);
             }
+            goto_(done);
+            start(done);
         },
         Array a => {
             let esz = size_of(a.sub);
