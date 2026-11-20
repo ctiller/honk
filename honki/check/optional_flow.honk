@@ -1,0 +1,161 @@
+// Optional references, narrowing at a loop's end and across defers (language
+// §3.8, §6.4): what holds after a loop, what a defer runs with, and an
+// instance's unnarrowing. Split from optional.honk.
+namespace hchk;
+import syntax.ast;
+import .refresult;
+import syntax.token;
+import .types;
+import .expr;
+import .stmt;
+import .decls;
+import .instances;
+import .rows;
+import .formats;
+
+// After the loop: what held at every break holds; its record is spent
+// and the enclosing loop's (saved at p) is back.
+fn loop_breaks_end(g: Prog&, p: i64) {
+    for i in g.lb_base..g.lbr.len {
+        if g.lb_seen && g.lbr[i] >= 0 {
+            g.narrowed.push(g.lbr[i]);
+        }
+        g.lbr[i] = -1;
+    }
+    g.lb_base = g.lsv[p];
+    g.lb_seen = g.lsv[p + 1] != 0;
+    g.lb_level = g.lsv[p + 2];
+    g.lb_smark = g.lsv[p + 3];
+    g.lb_fn = g.lsv[p + 4];
+    g.lb_depth = g.lsv[p + 5];
+    g.lb_pos = g.lsv[p + 6];
+}
+
+// A defer at pos, its statement stmt (§6.6): none outside a function, and
+// a block literal in it returns from none (its returns are lexical, §7.6).
+// The enclosing defer's loop level is returned; this one's begins.
+fn defer_begin(g: Prog&, a: hast::Ast&, pos: i64, stmt: i64) -> i64 {
+    if (g.cur < 0 || g.fns[g.cur].init) && !failed(g) {
+        error(g, pos, "defer outside of a function: a global initializer has no scope exit (§6.6)");
+    }
+    let from = a.nodes[stmt].pos;
+    let to = a.nodes[stmt].end;
+    for e in 0..a.nodes.len {
+        if failed(g) {
+            break;
+        }
+        if a.nodes[e].pos < from || a.nodes[e].end > to {
+            continue;
+        }
+        match a.nodes[e].e {
+            FunVal v => {
+                let bf = a.nodes[v.body].pos;
+                let bt = a.nodes[v.body].end;
+                for r in 0..a.nodes.len {
+                    if a.nodes[r].pos < bf || a.nodes[r].end > bt {
+                        continue;
+                    }
+                    match a.nodes[r].e {
+                        Return x => {
+                            if x.from.tok < 0 {
+                                error(g, a.nodes[r].pos, "return cannot leave a defer body (§6.6)");
+                                break;
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let was = g.dloops;
+    g.dloops = g.loops;
+    // A var's narrowing does not hold in the body: a rebinding between the
+    // defer and an exit may undo it (§6.6). (Masked as -2 - k until
+    // defer_end.)
+    for i in 0..g.narrowed.len {
+        let k = g.narrowed[i];
+        if nlocal(k) && g.scopes[k].mutable {
+            g.narrowed[i] = -2 - k;
+        }
+    }
+    return was;
+}
+
+// After a defer body: the narrowings it hid hold again (the first nm).
+fn defer_end(g: Prog&, nm: i64) {
+    for i in 0..nm {
+        if i < g.narrowed.len && g.narrowed[i] <= -2 {
+            g.narrowed[i] = -2 - g.narrowed[i];
+        }
+    }
+}
+
+// Whether a break or continue at pos leaves the defer body it is in, its
+// loop being outside it (§6.6): reported.
+fn defer_left(g: Prog&, pos: i64, what: const u8[:]) -> bool {
+    if g.in_defer == 0 || g.dloops < 0 || g.loops != g.dloops || failed(g) {
+        return false;
+    }
+    var m: u8[>..] = [];
+    format(m, f"{what} cannot leave a defer body (§6.6)");
+    error(g, pos, m);
+    return true;
+}
+
+// A member call through instance inst (effects §3.1): each narrowed local
+// its handler's members may write, however they write it, is an optional
+// again (§3.8).
+fn unnarrow_inst(g: Prog&, a: hast::Ast&, src: const u8[:], inst: i64) {
+    if inst < 0 {
+        return;
+    }
+    let ii = g.insts[inst];
+    var lo = -1;
+    var hi = -1;
+    if ii.han >= 0 && g.hans[ii.han].decl >= 0 {
+        lo = a.decls[g.hans[ii.han].decl].pos;
+        hi = a.decls[g.hans[ii.han].decl].end;
+    } else if ii.node >= 0 {
+        match a.nodes[ii.node].e {
+            With w => {
+                lo = a.nodes[ii.node].pos;
+                hi = a.nodes[w.body].pos;
+            },
+            _ => {}
+        }
+    }
+    if lo < 0 {
+        return;
+    }
+    for i in 0..g.narrowed.len {
+        let k = g.narrowed[i];
+        if !nlocal(k) {
+            continue;
+        }
+        let nm = name_text(a, src, g.scopes[k].name);
+        for q in 0..a.nodes.len {
+            let n = a.nodes[q];
+            if n.pos < lo || n.end > hi {
+                continue;
+            }
+            match n.e {
+                Assign x => {
+                    if x.lhs.n == 1 {
+                        let l = hast::at(a, x.lhs, 0);
+                        match a.nodes[l].e {
+                            Ident v => {
+                                if v.name.parts == 1 && name_text(a, src, v.name.tok) == nm {
+                                    g.narrowed[i] = -1;
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
